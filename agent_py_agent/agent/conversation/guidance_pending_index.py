@@ -67,6 +67,22 @@ class GuidanceIndexIncomplete(DataCorruptionError):
 
 # LLM: 仅复用私有日志字节协议，不使用观察业务的ack/pending/迁移入口；独立路径、表与原锁序。
 # 类用途: 管理插话的可丢弃定位投影和不可丢弃退休日志。
+def _unlink_legacy_transition_locks(directory: Path) -> None:
+    if not directory.is_dir():
+        return
+    try:
+        with os.scandir(directory) as entries:
+            for item in entries:
+                if (
+                    item.name.startswith(".")
+                    and item.name.endswith(".transition.lock")
+                    and item.is_file(follow_symlinks=False)
+                ):
+                    Path(item.path).unlink(missing_ok=True)
+    except FileNotFoundError:  # absent: legacy guidance directory vanished concurrently before lock cleanup
+        return
+
+
 class GuidancePendingIndex(ObservationIndex):
     # LLM: 构造不产生IO；ledger提供原回执锁内的规范读取和迁移。
     # 函数用途: 绑定唯一插话存储上下文。
@@ -311,6 +327,8 @@ class GuidancePendingIndex(ObservationIndex):
                 pass
         unlink_sqlite_family_quietly(self.path)
         unlink_sqlite_family_quietly(self.storage.guidance_reply_obligations_path)
+        _unlink_legacy_transition_locks(self.storage.guidance_dedupe_dir)
+        _unlink_legacy_transition_locks(self.storage.guidance_turn_index_dir)
 
     def switch_to_runtime_db(self, *, _crash_hook=None) -> dict[str, int]:
         if self._db_scope is None:
@@ -377,6 +395,8 @@ class GuidancePendingIndex(ObservationIndex):
         has_replies = _identity(self.storage.guidance_reply_obligations_path) is not None
         has_old_db = os.path.lexists(self.path)
         has_dirty = self.dirty_dir.is_dir()
+        _unlink_legacy_transition_locks(self.storage.guidance_dedupe_dir)
+        _unlink_legacy_transition_locks(self.storage.guidance_turn_index_dir)
         if not (queue_files or has_journal or has_replies or has_old_db or has_dirty):
             return
         if queue_files or has_journal or has_replies:
