@@ -3866,22 +3866,79 @@ def _snapshot_lock_proof(home, lock, current, *, moving=False):
         return ""
 
 
+def _is_iso_day(name: str) -> bool:
+    if len(name) != 10 or name[4] != "-" or name[7] != "-":
+        return False
+    try:
+        return date.fromisoformat(name).isoformat() == name
+    except ValueError:
+        return False
+
+
+def _kept_day_latest_json_key(conn, day: str) -> str | None:
+    row = conn.execute(
+        "SELECT key FROM kept_files "
+        "WHERE family='user_context_bundle' AND key >= ? AND key < ? AND key LIKE '%.json' "
+        "ORDER BY mtime_ns DESC, "
+        "(substr(key, instr(key, '/') + 1) = 'latest_context_bundle.json') DESC, "
+        "key DESC LIMIT 1",
+        (f"{day}/", f"{day}0"),
+    ).fetchone()
+    return None if row is None else str(row[0])
+
+
+def _kept_snapshot_sha256(conn, key: str, body_len: int) -> str | None:
+    digest = hashlib.sha256()
+    if body_len <= 0:
+        row = conn.execute(
+            "SELECT body FROM kept_files WHERE family='user_context_bundle' AND key=?",
+            (key,),
+        ).fetchone()
+        if row is None:
+            return None
+        digest.update(bytes(row[0]))
+        return digest.hexdigest()
+    chunk = 65536
+    offset = 1
+    while offset <= body_len:
+        row = conn.execute(
+            "SELECT substr(body, ?, ?) FROM kept_files "
+            "WHERE family='user_context_bundle' AND key=?",
+            (offset, chunk, key),
+        ).fetchone()
+        if row is None or row[0] is None:
+            return None
+        part = bytes(row[0])
+        if not part:
+            break
+        digest.update(part)
+        offset += len(part)
+    return digest.hexdigest()
+
+
 def _plan_kept_snapshot_row(
     context: _RetentionScanContext,
     actions: list[MemoryRetentionAction],
     kept: list[Path],
     path: Path,
-    body: bytes,
+    *,
     mtime_ns: int,
     cutoff: float,
+    is_day_latest: bool,
+    fingerprint_fn,
 ) -> None:
     keep = (
         path.name.startswith(_CONTEXT_BUNDLE_LATEST_PREFIX)
+        or is_day_latest
         or (mtime_ns / 1_000_000_000) >= cutoff
         or _snapshot_task_held(context, path)
     )
     if keep:
-        kept.append(path)
+        if path.suffix == ".json":
+            kept.append(path)
+        return
+    digest = fingerprint_fn()
+    if digest is None:
         return
     actions.append(
         _action(
@@ -3896,7 +3953,7 @@ def _plan_kept_snapshot_row(
                 now=context.now,
             ),
             proof=_ActionProof(
-                source_fingerprint=hashlib.sha256(body).hexdigest(),
+                source_fingerprint=digest,
                 cutoff_timestamp=cutoff,
             ),
         )
@@ -3904,9 +3961,11 @@ def _plan_kept_snapshot_row(
 
 
 # LLM: 快照范围 = memory_archive/snapshots/context_bundles/<日期>/ 下的 <请求>.json 与 .md；latest 副本
-#   永不参与删除（但它的引用照算）。30 天内改过的都保留，进行中回合的快照天然安全；命中 30 天的交给
-#   trash_file 移进回收站，不做永久删除。清单引用只从"不会被移走的剩余 .json"里读，被移走的那批不算。
-# LLM: 预算模式以相对路径全序选有界窗口；每个文件计条目/字节，未读完只返回部分发现。
+#   与每日最后一份快照永不参与删除（但它们的引用照算）。30 天内改过的都保留，进行中回合的快照天然安全；
+#   命中 30 天的交给 trash_file 移进回收站，不做永久删除。清单引用只从"不会被移走的剩余 .json"里读，
+#   被移走的那批不算。
+# LLM: 预算模式先查 key/length(body)/mtime_ns，先按 8 MiB 字节预算裁片再按需流式摘要，不把整页正文
+#   一次性拉进内存；单条超片预算的过期行也在片首分块计算摘要，保留可继续处理的路径。
 # 函数用途: 扫描过期快照（数据库保管行与遗留散件），返回动作与本片保留的JSON引用来源。
 def _snapshot_retention_actions(
     context: _RetentionScanContext,
@@ -3936,6 +3995,7 @@ def _snapshot_retention_actions(
             after_key = raw_cursor.get("kept_after", "") if isinstance(raw_cursor, dict) else ""
             if not isinstance(after_key, str):
                 after_key = ""
+            day_latest: dict[str, str | None] = {}
             budget = context.scan_budget
             if budget is not None:
                 if budget.exhausted():
@@ -3945,30 +4005,44 @@ def _snapshot_retention_actions(
                 limit = min(RETENTION_SCAN_SLICE_ENTRIES, max(0, budget.max_entries - budget.entries))
                 with kept_files._borrow_read_connection(kept_ref.root, "user") as conn:
                     rows = conn.execute(
-                        "SELECT key, body, mtime_ns FROM kept_files "
+                        "SELECT key, length(body), mtime_ns FROM kept_files "
                         "WHERE family='user_context_bundle' AND key > ? ORDER BY key LIMIT ?",
                         (after_key, limit + 1),
                     ).fetchall()
-                for raw_key, raw_body, mtime_ns in rows[:limit]:
-                    if budget.exhausted():
-                        context.scan_partial = True
-                        context.scan_cursor[cursor_key] = {"kept_after": after_key}
-                        return actions, tuple(kept)
-                    body_bytes = bytes(raw_body)
-                    if len(body_bytes) > budget.max_bytes:
-                        budget.charge(entries=1)
-                        after_key = str(raw_key)
-                        context.errors.append(_state_error("MEMORY_RETENTION_SCAN_ENTRY_TOO_LARGE", root / after_key))
-                        continue
-                    if len(body_bytes) > budget.max_bytes - budget.size:
-                        context.scan_partial = True
-                        context.scan_cursor[cursor_key] = {"kept_after": after_key}
-                        return actions, tuple(kept)
-                    budget.charge(entries=1, size=len(body_bytes))
-                    after_key = str(raw_key)
-                    _plan_kept_snapshot_row(
-                        context, actions, kept, root / after_key, body_bytes, int(mtime_ns), cutoff
-                    )
+                    for raw_key, raw_len, mtime_ns in rows[:limit]:
+                        if budget.exhausted():
+                            context.scan_partial = True
+                            context.scan_cursor[cursor_key] = {"kept_after": after_key}
+                            return actions, tuple(kept)
+                        key_text = str(raw_key)
+                        body_len = int(raw_len or 0)
+                        if body_len > budget.max_bytes:
+                            if budget.size > 0:
+                                context.scan_partial = True
+                                context.scan_cursor[cursor_key] = {"kept_after": after_key}
+                                return actions, tuple(kept)
+                            budget.charge(entries=1, size=budget.max_bytes)
+                        elif body_len > budget.max_bytes - budget.size:
+                            context.scan_partial = True
+                            context.scan_cursor[cursor_key] = {"kept_after": after_key}
+                            return actions, tuple(kept)
+                        else:
+                            budget.charge(entries=1, size=body_len)
+                        after_key = key_text
+                        day, sep, _ = key_text.partition("/")
+                        if sep and _is_iso_day(day) and day not in day_latest:
+                            day_latest[day] = _kept_day_latest_json_key(conn, day)
+                        is_day_latest = bool(sep and day_latest.get(day) == key_text)
+                        _plan_kept_snapshot_row(
+                            context,
+                            actions,
+                            kept,
+                            root / key_text,
+                            mtime_ns=int(mtime_ns),
+                            cutoff=cutoff,
+                            is_day_latest=is_day_latest,
+                            fingerprint_fn=lambda k=key_text, n=body_len: _kept_snapshot_sha256(conn, k, n),
+                        )
                 if len(rows) > limit:
                     context.scan_partial = True
                     context.scan_cursor[cursor_key] = {"kept_after": after_key}
@@ -3978,17 +4052,30 @@ def _snapshot_retention_actions(
                 while True:
                     with kept_files._borrow_read_connection(kept_ref.root, "user") as conn:
                         rows = conn.execute(
-                            "SELECT key, body, mtime_ns FROM kept_files "
+                            "SELECT key, length(body), mtime_ns FROM kept_files "
                             "WHERE family='user_context_bundle' AND key > ? ORDER BY key LIMIT ?",
                             (after_key, RETENTION_SCAN_SLICE_ENTRIES),
                         ).fetchall()
-                    if not rows:
-                        break
-                    for raw_key, raw_body, mtime_ns in rows:
-                        after_key = str(raw_key)
-                        _plan_kept_snapshot_row(
-                            context, actions, kept, root / after_key, bytes(raw_body), int(mtime_ns), cutoff
-                        )
+                        if not rows:
+                            break
+                        for raw_key, raw_len, mtime_ns in rows:
+                            key_text = str(raw_key)
+                            body_len = int(raw_len or 0)
+                            after_key = key_text
+                            day, sep, _ = key_text.partition("/")
+                            if sep and _is_iso_day(day) and day not in day_latest:
+                                day_latest[day] = _kept_day_latest_json_key(conn, day)
+                            is_day_latest = bool(sep and day_latest.get(day) == key_text)
+                            _plan_kept_snapshot_row(
+                                context,
+                                actions,
+                                kept,
+                                root / key_text,
+                                mtime_ns=int(mtime_ns),
+                                cutoff=cutoff,
+                                is_day_latest=is_day_latest,
+                                fingerprint_fn=lambda k=key_text, n=body_len: _kept_snapshot_sha256(conn, k, n),
+                            )
                     if len(rows) < RETENTION_SCAN_SLICE_ENTRIES:
                         break
         if not root.exists():
