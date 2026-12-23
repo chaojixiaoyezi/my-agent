@@ -16,7 +16,7 @@ from pathlib import Path
 from threading import RLock
 
 from . import nofollow_fs
-from .nofollow_fs import open_directory_beneath
+from .nofollow_fs import open_directory_beneath, open_directory_stream_beneath
 
 
 @dataclass(frozen=True)
@@ -304,9 +304,13 @@ def directory_page(root: Path, parts: tuple, cursor: dict, limit: int, *,
             raise NoFollowPathError('directory changed during portable enumeration')
         return result
     try:
-        descriptor = open_directory(root, parts, require_dir_fd=True)
-        if open_directory is open_directory_beneath:
-            descriptor = nofollow_fs._detach_directory_stream(descriptor)
+        if (
+            open_directory is nofollow_fs.open_directory_beneath
+            and open_directory_beneath is nofollow_fs.open_directory_beneath
+        ):
+            descriptor = open_directory_stream_beneath(root, parts, require_dir_fd=True)
+        else:
+            descriptor = open_directory(root, parts, require_dir_fd=True)
     except (FileNotFoundError, NotADirectoryError):  # absent: missing directory finishes paging cleanly with zero items
         return [], {}, True
     try:

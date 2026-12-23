@@ -33,11 +33,13 @@ _O_DIRECTORY = int(os.__dict__.get("O_DIRECTORY", 0))
 _O_NOFOLLOW = int(os.__dict__.get("O_NOFOLLOW", 0))
 _O_NONBLOCK = int(os.__dict__.get("O_NONBLOCK", 0))
 _O_CLOEXEC = int(os.__dict__.get("O_CLOEXEC", 0))
+_FCHMOD = os.__dict__.get("fchmod")
 
-# measured: 2026-12-23 count.sh base-8b2cd7dc5 BY FILE has ~20 dirs per user per question + 16 gateway dirs; 20 * 12 users + 16 = 256 entries
-# 已核对文件夹句柄表上限（单位：目录条目数）；满表后不再放入新目录，不做淘汰以避免关闭在用句柄。
-_HELD_DIR_MAX_ENTRIES = 256
-_HELD_DIRS: dict[str, tuple[int, int, int, bytes | None]] = {}
+# measured: 2026-12-23 count.sh base-8b2cd7dc5 BY FILE has ~16 hot dirs per loaded user + 16 gateway dirs; 16 * 3 users + 16 = 64 entries
+# 已核对文件夹句柄表上限（单位：目录条目数）；仅记录实际文件读写与锁目录，分页扫描不入表，满表不淘汰。
+_HELD_DIR_MAX_ENTRIES = 64
+_HeldDirEntry = tuple[int, int, int, bytes | None, dict[str, tuple[tuple[int, int], ...]]]
+_HELD_DIRS: dict[str, _HeldDirEntry] = {}
 
 
 def _can_hold_directories() -> bool:
@@ -52,7 +54,7 @@ def _close_evicted_fd(descriptor: int) -> None:
             raise
 
 
-def _evict_held_directory(key: str, expected: tuple[int, int, int, bytes | None]) -> None:
+def _evict_held_directory(key: str, expected: _HeldDirEntry) -> None:
     if _HELD_DIRS.get(key) is expected:
         popped = _HELD_DIRS.pop(key, None)
         if popped is not None:
@@ -69,7 +71,7 @@ def _acquire_held_directory(key: str) -> int | None:
     entry = _HELD_DIRS.get(key)
     if entry is None:
         return None
-    held_fd, dev, ino, real_path = entry
+    held_fd, dev, ino, real_path, _chains = entry
     try:
         observed = os.stat(key, follow_symlinks=False)
     except OSError:
@@ -101,7 +103,14 @@ def _acquire_held_directory(key: str) -> int | None:
     return None
 
 
-def _remember_held_directory(key: str, descriptor: int, opened: os.stat_result | None = None) -> None:
+def _remember_held_directory(
+    key: str,
+    descriptor: int,
+    opened: os.stat_result | None = None,
+    *,
+    chain_root: str | None = None,
+    chain_identities: tuple[tuple[int, int], ...] | None = None,
+) -> None:
     if key == os.path.sep or not _can_hold_directories():
         return
     info = os.fstat(descriptor) if opened is None else opened
@@ -111,6 +120,8 @@ def _remember_held_directory(key: str, descriptor: int, opened: os.stat_result |
     real_path = directory_real_path(descriptor)
     existing = _HELD_DIRS.get(key)
     if existing is not None and existing[1] == dev and existing[2] == ino and existing[3] == real_path:
+        if chain_root is not None and chain_identities is not None and len(existing[4]) < 4:
+            existing[4][chain_root] = chain_identities
         return
     if existing is None and len(_HELD_DIRS) >= _HELD_DIR_MAX_ENTRIES:
         return
@@ -120,7 +131,10 @@ def _remember_held_directory(key: str, descriptor: int, opened: os.stat_result |
         if exc.errno not in (errno.EMFILE, errno.ENFILE):
             raise
         return
-    new_entry = (held_fd, dev, ino, real_path)
+    chains: dict[str, tuple[tuple[int, int], ...]] = {}
+    if chain_root is not None and chain_identities is not None:
+        chains[chain_root] = chain_identities
+    new_entry: _HeldDirEntry = (held_fd, dev, ino, real_path, chains)
     previous = _HELD_DIRS.get(key)
     if previous is None and len(_HELD_DIRS) >= _HELD_DIR_MAX_ENTRIES:
         os.close(held_fd)
@@ -141,7 +155,7 @@ def sync_held_directory(directory: str) -> bool:
     entry = _HELD_DIRS.get(directory)
     if entry is None:
         return False
-    held_fd, dev, ino, real_path = entry
+    held_fd, dev, ino, real_path, _chains = entry
     try:
         info = os.fstat(held_fd)
     except OSError as exc:
@@ -158,6 +172,55 @@ def sync_held_directory(directory: str) -> bool:
         return False
     os.fsync(held_fd)
     return True
+
+
+def open_directory_stream_beneath(
+    root: str | Path,
+    relative_parts: tuple[str, ...],
+    *,
+    require_dir_fd: bool = False,
+) -> int:
+    _validate_relative_parts(relative_parts, allow_empty=True)
+    if require_dir_fd and not _can_hold_directories():
+        raise NoFollowPathError("strict no-follow opening is unavailable")
+    expanded = Path(root).expanduser()
+    root_key = os.path.abspath(os.path.normpath(str(expanded)))
+    target_key = os.path.join(root_key, *relative_parts) if relative_parts else root_key
+    if _can_hold_directories():
+        entry = _HELD_DIRS.get(target_key)
+        if entry is not None:
+            _held_fd, dev, ino, real_path, _chains = entry
+            try:
+                stream_fd = os.open(target_key, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+            except OSError:
+                _evict_held_directory(target_key, entry)
+            else:
+                try:
+                    opened = os.fstat(stream_fd)
+                    if (
+                        stat.S_ISDIR(opened.st_mode)
+                        and (opened.st_dev, opened.st_ino) == (dev, ino)
+                        and (real_path is None or directory_real_path(stream_fd) == real_path)
+                    ):
+                        return stream_fd
+                except BaseException:
+                    os.close(stream_fd)
+                    raise
+                os.close(stream_fd)
+                _evict_held_directory(target_key, entry)
+    return _open_directory_beneath_impl(
+        expanded,
+        root_key,
+        target_key,
+        relative_parts,
+        create=False,
+        mode=0o700,
+        require_dir_fd=require_dir_fd,
+        observations=None,
+        expected_identities=None,
+        remember=False,
+        detach_stream=True,
+    )
 
 
 def _detach_directory_stream(descriptor: int) -> int:
@@ -735,6 +798,13 @@ def regular_file_exists_beneath(
             if target.is_symlink() or not target.is_file():
                 return False
             return int(target.stat().st_nlink) == 1
+        if _can_hold_directories():
+            root_key = os.path.abspath(os.path.normpath(str(Path(root).expanduser())))
+            parent_key = os.path.join(root_key, *relative_parts[:-1]) if len(relative_parts) > 1 else root_key
+            if parent_key in _HELD_DIRS:
+                leaf_info = os.stat(os.path.join(parent_key, relative_parts[-1]), follow_symlinks=False)
+                if not stat.S_ISREG(leaf_info.st_mode) or int(leaf_info.st_nlink) != 1:
+                    return False
         parent_fd = open_directory_beneath(root, relative_parts[:-1])
         try:
             stat_regular_leaf(parent_fd, relative_parts[-1])
@@ -1079,6 +1149,66 @@ def open_private_lock_beneath_tightened(root: str | Path, relative_parts: tuple[
     return descriptor
 
 
+def _tighten_lock_descriptor(descriptor: int) -> None:
+    try:
+        if os.name != "nt" and _FCHMOD is not None and stat.S_IMODE(os.fstat(descriptor).st_mode) & 0o077:
+            _FCHMOD(descriptor, 0o600)
+    except OSError:  # keep: lock acquisition stays valid if tightening existing mode is denied
+        pass
+
+
+def open_verified_lock_leaf_tightened(lock_path: str | Path) -> tuple[int, bytes | None]:
+    if _can_hold_directories():
+        target_str = os.path.abspath(os.fspath(lock_path))
+        parent_str, leaf_name = os.path.split(target_str)
+        entry = _HELD_DIRS.get(parent_str)
+        if entry is not None and entry[3] is not None:
+            held_fd, dev, ino, real_path, _chains = entry
+            dup_fd = -1
+            try:
+                dup_fd = os.dup(held_fd)
+            except OSError as exc:
+                if exc.errno == errno.EBADF:
+                    _evict_held_directory(parent_str, entry)
+                else:
+                    raise
+            if dup_fd >= 0:
+                try:
+                    opened = os.fstat(dup_fd)
+                    if (
+                        stat.S_ISDIR(opened.st_mode)
+                        and opened.st_nlink > 0
+                        and (opened.st_dev, opened.st_ino) == (dev, ino)
+                        and directory_real_path(dup_fd) == real_path
+                    ):
+                        descriptor = _open_lock_leaf(dup_fd, leaf_name, exclusive=False)
+                        _tighten_lock_descriptor(descriptor)
+                        return descriptor, directory_real_path(descriptor)
+                except FileNotFoundError:  # absent: parent vanished; evict and fall through to full open
+                    pass
+                finally:
+                    os.close(dup_fd)
+                _evict_held_directory(parent_str, entry)
+        elif parent_str and parent_str != os.path.sep:
+            parent_path = Path(parent_str)
+            parent_fd = -1
+            try:
+                parent_fd = open_directory_beneath(
+                    Path(parent_path.anchor), parent_path.parts[1:], require_dir_fd=True,
+                )
+            except (FileNotFoundError, NoFollowPathError):  # absent: missing parent or symlink anchor uses standard lock opener
+                parent_fd = -1
+            if parent_fd >= 0:
+                try:
+                    descriptor = _open_lock_leaf(parent_fd, leaf_name, exclusive=False)
+                    _tighten_lock_descriptor(descriptor)
+                    return descriptor, directory_real_path(descriptor)
+                finally:
+                    os.close(parent_fd)
+    descriptor = open_private_lock_at_path_tightened(lock_path)
+    return descriptor, directory_real_path(descriptor)
+
+
 def open_private_lock_at_path_tightened(lock_path: str | Path) -> int:
     target = Path(os.path.abspath(lock_path))
     parent = target.parent
@@ -1188,7 +1318,7 @@ def list_names_beneath(root: str | Path, relative_parts: tuple[str, ...], *, lim
             return []
         return names(base)
     try:
-        descriptor = _detach_directory_stream(open_directory_beneath(root, relative_parts))
+        descriptor = open_directory_stream_beneath(root, relative_parts)
     except FileNotFoundError:  # absent: missing managed directory yields no child entries
         return []
     try:
@@ -1220,16 +1350,60 @@ def open_directory_beneath(
     expanded = Path(root).expanduser()
     root_key = os.path.abspath(os.path.normpath(str(expanded)))
     target_key = os.path.join(root_key, *relative_parts) if relative_parts else root_key
-    use_held = not verify_identities and _can_hold_directories()
-    if use_held:
-        cached = _acquire_held_directory(target_key)
-        if cached is not None:
-            return cached
+    return _open_directory_beneath_impl(
+        expanded,
+        root_key,
+        target_key,
+        relative_parts,
+        create=create,
+        mode=mode,
+        require_dir_fd=require_dir_fd,
+        observations=observations,
+        expected_identities=expected_identities,
+        remember=True,
+        detach_stream=False,
+    )
+
+
+def _open_directory_beneath_impl(
+    expanded: Path,
+    root_key: str,
+    target_key: str,
+    relative_parts: tuple[str, ...],
+    *,
+    create: bool,
+    mode: int,
+    require_dir_fd: bool,
+    observations: list[tuple[int, int]] | None,
+    expected_identities: tuple[tuple[int, int], ...] | None,
+    remember: bool,
+    detach_stream: bool,
+) -> int:
+    verify_identities = observations is not None or expected_identities is not None
+    can_hold = _can_hold_directories()
+    if can_hold:
+        entry = _HELD_DIRS.get(target_key)
+        if entry is not None:
+            if not verify_identities:
+                cached = _acquire_held_directory(target_key)
+                if cached is not None:
+                    return _detach_directory_stream(cached) if detach_stream else cached
+            elif entry[3] is not None:
+                recorded_chain = entry[4].get(root_key)
+                if recorded_chain is not None and len(recorded_chain) == len(relative_parts) + 1:
+                    if expected_identities is None or recorded_chain == expected_identities:
+                        cached = _acquire_held_directory(target_key)
+                        if cached is not None:
+                            if observations is not None:
+                                observations.extend(recorded_chain)
+                            return _detach_directory_stream(cached) if detach_stream else cached
+    use_prefix = not verify_identities and can_hold
     checked: list[tuple[int, int]] = []
-    options = {"observations": checked} if verify_identities else {}
+    need_chain = verify_identities or (remember and can_hold)
+    options = {"observations": checked} if need_chain else {}
     start_depth = 0
     descriptor = -1
-    if use_held and relative_parts:
+    if use_prefix and relative_parts:
         for depth in range(len(relative_parts) - 1, 0, -1):
             prefix_key = os.path.join(root_key, *relative_parts[:depth])
             if prefix_key in _HELD_DIRS:
@@ -1237,10 +1411,18 @@ def open_directory_beneath(
                 if prefix_fd is not None:
                     descriptor = prefix_fd
                     start_depth = depth
+                    need_chain = False
+                    options = {}
                     break
     if descriptor < 0:
         if expected_identities is None:
-            descriptor = _open_verified_root(expanded, **options)
+            if verify_identities:
+                descriptor = _open_verified_root(expanded, observations=checked)
+            else:
+                descriptor = _open_verified_root(expanded, remember=remember)
+                if need_chain:
+                    root_info = os.fstat(descriptor)
+                    checked.append((root_info.st_dev, root_info.st_ino))
         else:
             descriptor = _reopen_observed_directory(Path(root_key), expected_identities[0], checked)
     try:
@@ -1252,7 +1434,7 @@ def open_directory_beneath(
                 except FileExistsError:  # absent: directory segment already exists under verified parent
                     pass
             if expected_identities is None:
-                step_target = os.path.join(root_key, *relative_parts[:depth]) if use_held else None
+                step_target = os.path.join(root_key, *relative_parts[:depth]) if use_prefix else None
                 child = _openat_directory(descriptor, part, target_path=step_target, **options)
             else:
                 child = _reopen_observed_directory(part, expected_identities[depth], checked, parent_fd=descriptor)
@@ -1260,9 +1442,15 @@ def open_directory_beneath(
             descriptor = child
         if observations is not None:
             observations.extend(checked)
-        if use_held:
-            _remember_held_directory(target_key, descriptor)
-        return descriptor
+        if remember and can_hold:
+            chain_tuple = tuple(checked) if len(checked) == len(relative_parts) + 1 else None
+            _remember_held_directory(
+                target_key,
+                descriptor,
+                chain_root=root_key if chain_tuple is not None else None,
+                chain_identities=chain_tuple,
+            )
+        return _detach_directory_stream(descriptor) if detach_stream else descriptor
     except BaseException:
         os.close(descriptor)
         raise
@@ -1283,7 +1471,12 @@ def _validate_relative_parts(parts: tuple[str, ...], *, allow_empty: bool = Fals
 #   OPT-O2：带 observations 的调用（快照链遍历等）出错时按 _close_snapshot_fds 归还 FD，次生 close 错误不盖过首因；
 #   不带 observations 的普通调用保持原清理行为。
 # 函数用途: 安全打开受信根目录并验证打开前后仍是同一目录。
-def _open_verified_root(root: Path, *, observations: list[tuple[int, int]] | None = None) -> int:
+def _open_verified_root(
+    root: Path,
+    *,
+    observations: list[tuple[int, int]] | None = None,
+    remember: bool = True,
+) -> int:
     root_str = os.path.abspath(os.path.normpath(str(root.expanduser())))
     if observations is None and _can_hold_directories():
         cached = _acquire_held_directory(root_str)
@@ -1301,8 +1494,14 @@ def _open_verified_root(root: Path, *, observations: list[tuple[int, int]] | Non
             raise NoFollowPathError("managed root changed during open")
         if observations is not None:
             observations.append((opened.st_dev, opened.st_ino))
-        elif _can_hold_directories():
-            _remember_held_directory(root_str, descriptor, opened)
+        elif remember and _can_hold_directories():
+            _remember_held_directory(
+                root_str,
+                descriptor,
+                opened,
+                chain_root=root_str,
+                chain_identities=((opened.st_dev, opened.st_ino),),
+            )
     except BaseException as error:
         if observations is None:
             os.close(descriptor)
@@ -1689,9 +1888,11 @@ __all__ = [
     "split_existing_anchor",
     "open_private_lock_at_path_tightened",
     "open_private_lock_beneath",
+    "open_verified_lock_leaf_tightened",
     "open_verified_nofollow_directory",
     "list_names_beneath",
     "open_directory_beneath",
+    "open_directory_stream_beneath",
     "open_readonly_file_beneath",
     "publish_exclusive",
     "stat_regular_file_beneath",

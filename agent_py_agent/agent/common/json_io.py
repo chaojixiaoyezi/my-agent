@@ -27,10 +27,12 @@ from .fast_dataclass import fast_frozen
 from .home_paths import canonical_task_root
 from .nofollow_fs import (
     NoFollowPathError,
+    directory_real_path,
     ensure_private_dir,
     held_directory_identity,
     open_directory_beneath,
     open_private_lock_at_path_tightened,
+    open_verified_lock_leaf_tightened,
     read_bytes_beneath,
     sync_held_directory,
 )
@@ -250,33 +252,39 @@ def write_json_file(path: Path, payload: object, *, sort_keys: bool = True) -> N
     )
 
 
+def _write_stage_text_default_mode(tmp: Path, content: str) -> None:
+    data = _encode_text(content)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_BINARY
+    try:
+        fd = os.open(tmp, flags, 0o666)
+    except FileNotFoundError:
+        tmp.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(tmp, flags, 0o666)
+    try:
+        _write_all_bytes(fd, data)
+    finally:
+        os.close(fd)
+
+
 def write_text_file_atomic(path: Path, content: str) -> None:
     """原子写任意文本:temp+replace,与 JSON 原子写同一把 per-path 锁。
     LocalStore blob 等"半写即损坏"的内容写入统一走这里(体检实锤:records
     的 write_text 非原子,崩溃可留半截内容文件)。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
     replaced = False
     with _locked_json_path(path):
         try:
-            tmp.write_text(content, encoding="utf-8")
+            _write_stage_text_default_mode(tmp, content)
             _replace_with_retry(tmp, path)
             replaced = True
         finally:
             if not replaced:
-                tmp.unlink(missing_ok=True)
+                _unlink_tmp_file(tmp)
 
 
 def write_text_file_atomic_unlocked(path: Path, content: str) -> None:
-    """Atomically replace a text file when the caller already holds ``locked_json_path``.
+    """Atomically replace a text file when the caller already holds ``locked_json_path``."""
 
-    Read-modify-write repositories use this companion to
-    :func:`write_text_file_atomic`.  Keeping the lock acquisition outside lets
-    validation and the final replace share one critical section without trying
-    to re-enter the non-reentrant per-path lock.
-    """
-
-    path.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write_text_unlocked(path, content)
 
 
@@ -290,26 +298,12 @@ def write_json_file_atomic(path: Path, payload: object, *, sort_keys: bool = Tru
 
 
 def write_json_file_atomic_unlocked(path: Path, payload: object, *, sort_keys: bool = True) -> None:
-    """temp+replace 原子写,但【不】自己取 per-path 锁。
+    """temp+replace 原子写,但【不】自己取 per-path 锁。"""
 
-    用途:调用方已经通过 locked_json_path(path) 持有同一把锁,需要在一个更大的
-    读-改-写临界区里复用原子落盘。threading.Lock
-    不可重入,所以临界区内严禁再调 write_json_file_atomic(会自死锁),改调本函数。
-    """
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
-    replaced = False
-    try:
-        tmp.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=sort_keys) + "\n",
-            encoding="utf-8",
-        )
-        _replace_with_retry(tmp, path)
-        replaced = True
-    finally:
-        if not replaced:
-            _unlink_tmp_file(tmp)
+    _atomic_write_text_unlocked(
+        path,
+        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=sort_keys) + "\n",
+    )
 
 
 # LLM: JSONL 的记录边界只有一个：物理 LF。禁止用 str.splitlines()——它会在
@@ -418,7 +412,7 @@ def _atomic_write_text_unlocked(path: Path, content: str) -> None:
     tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
     replaced = False
     try:
-        tmp.write_text(content, encoding="utf-8")
+        _write_stage_text_default_mode(tmp, content)
         _replace_with_retry(tmp, path)
         replaced = True
     finally:
@@ -1410,6 +1404,24 @@ def terminal_json_path(path: Path, *, blocking: bool = True):
 #   被清理器换掉，关闭后重开重试；取锁本身异常时关闭描述符再冒泡；超上限抛 BlockingIOError。
 # LLM: 每轮重开都重新调用原birth_commit；不扩大原5次身份重试、不在callback内flock或校验。
 # 函数用途: 在原最多五轮中取得同路径真实锁FD，出生来源每次重新核。
+def lock_descriptor_still_current(
+    descriptor: int,
+    lock_path: Path,
+    opened_real_path: bytes | None,
+) -> bool:
+    if opened_real_path is not None:
+        try:
+            fd_stat = os.fstat(descriptor)
+        except OSError:  # absent: closed or unreadable descriptor cannot certify lock ownership
+            return False
+        return (
+            stat.S_ISREG(fd_stat.st_mode)
+            and fd_stat.st_nlink == 1
+            and directory_real_path(descriptor) == opened_real_path
+        )
+    return _descriptor_matches_lock_path(descriptor, lock_path)
+
+
 def _acquire_verified_lock_descriptor(path: Path, *, blocking: bool = True, birth_commit: Callable | None = None,
                                       deadline_s: float | None = None, shared: bool = False) -> int:
     lock_path = path.with_name(path.name + ".lock")
@@ -1418,8 +1430,11 @@ def _acquire_verified_lock_descriptor(path: Path, *, blocking: bool = True, birt
     while deadline_s is not None or attempts < _JSON_LOCK_IDENTITY_RETRY_COUNT:
         check_io_deadline(deadline_s)
         attempts += 1
-        descriptor = (_open_private_lock_descriptor(lock_path) if birth_commit is None
-                      else birth_commit(lambda: _open_private_lock_descriptor(lock_path)))
+        if birth_commit is None:
+            descriptor, opened_real = open_verified_lock_leaf_tightened(lock_path)
+        else:
+            descriptor = birth_commit(lambda: _open_private_lock_descriptor(lock_path))
+            opened_real = directory_real_path(descriptor)
         try:
             if deadline_s is None:
                 flock(descriptor, blocking=blocking)
@@ -1432,7 +1447,7 @@ def _acquire_verified_lock_descriptor(path: Path, *, blocking: bool = True, birt
         except BaseException:
             os.close(descriptor)
             raise
-        if _descriptor_matches_lock_path(descriptor, lock_path):
+        if lock_descriptor_still_current(descriptor, lock_path, opened_real):
             return descriptor
         os.close(descriptor)
     raise BlockingIOError("锁文件身份反复变化，放弃取锁")
