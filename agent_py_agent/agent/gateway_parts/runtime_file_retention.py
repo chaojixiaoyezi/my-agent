@@ -1027,6 +1027,23 @@ def _migrate_legacy_segment_index(paths: GatewayPaths) -> None:
     _unlink_legacy_segment_index(index)
 
 
+def _segments_dir_stamp(paths: GatewayPaths) -> tuple | None:
+    folder = paths.root.joinpath(*_SEGMENTS)
+    try:
+        info = folder.lstat()
+    # absent: archive/segments 目录不存在，没有需要扫描的段文件。
+    except FileNotFoundError:
+        return None
+    entries = []
+    with os.scandir(folder) as it:
+        for entry in it:
+            if _SEGMENT.fullmatch(entry.name):
+                st = entry.stat(follow_symlinks=False)
+                entries.append((entry.name, st.st_size, st.st_mtime_ns))
+    entries.sort()
+    return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, tuple(entries))
+
+
 def _ensure_gw_seg_ready(paths: GatewayPaths) -> None:
     from ..user_space import kept_files
 
@@ -1042,19 +1059,33 @@ def _ensure_gw_seg_ready(paths: GatewayPaths) -> None:
             db.execute(statement)
         has_scan = db.execute("SELECT 1 FROM gw_seg_scan WHERE id=1").fetchone() is not None
         has_files = db.execute("SELECT 1 FROM gw_seg_files LIMIT 1").fetchone() is not None
-        if not has_scan:
-            seed_after = None
-            if not has_files and _present(paths.root / "archive" / "segments"):
-                seed_after = ""  # 重新登记过的终态也要重新排进保留期清理
-                restored = db.executemany(
-                    "INSERT OR REPLACE INTO gw_seg_files VALUES(?,?,?,?,?,?,?,?,?)", _archived_rows(paths)
-                ).rowcount
-                logger.warning(
-                    "GATEWAY_SEGMENT_INDEX_REBUILT path=%s records=%s",
-                    kept_files.db_path_for_root(paths.root, "gateway"),
-                    max(restored, 0),
-                )
-            db.execute("INSERT OR IGNORE INTO gw_seg_scan VALUES(1,?)", (json.dumps({"seed_after": seed_after}),))
+        if not has_scan and (has_files or not _present(paths.root / "archive" / "segments")):
+            db.execute("INSERT OR IGNORE INTO gw_seg_scan VALUES(1,?)", (json.dumps({"seed_after": None}),))
+            has_scan = True
+    if not has_scan:
+        # 扫段文件并攒齐待插行全部在写事务外完成，避免持网关写锁做磁盘 IO。
+        while True:
+            before_stamp = _segments_dir_stamp(paths)
+            rows = list(_archived_rows(paths)) if before_stamp is not None else []
+            if _segments_dir_stamp(paths) != before_stamp:
+                continue
+            with kept_files.transaction(paths.root, scope="gateway", durable=True) as db:
+                if db.execute("SELECT 1 FROM gw_seg_scan WHERE id=1").fetchone() is not None:
+                    break
+                if _segments_dir_stamp(paths) != before_stamp:
+                    continue
+                restored = 0
+                if rows:
+                    restored = db.executemany(
+                        "INSERT OR REPLACE INTO gw_seg_files VALUES(?,?,?,?,?,?,?,?,?)", rows
+                    ).rowcount
+                db.execute("INSERT OR IGNORE INTO gw_seg_scan VALUES(1,?)", (json.dumps({"seed_after": ""}),))
+            logger.warning(
+                "GATEWAY_SEGMENT_INDEX_REBUILT path=%s records=%s",
+                kept_files.db_path_for_root(paths.root, "gateway"),
+                max(restored, 0),
+            )
+            break
     with _terminal_loose_roots_lock:
         _GW_SEG_READY_ROOTS.add(root_key)
 
