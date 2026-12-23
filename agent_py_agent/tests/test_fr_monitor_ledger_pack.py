@@ -513,7 +513,8 @@ def test_an_interrupted_unindex_is_finished_before_either_rule_deletes(tmp_path,
         if not any(p.exists() for p in sched.ledgers([plain])[::2]):
             break
     assert not any(p.exists() for p in sched.ledgers([plain])[::2]) and located(plain[0]) == 0
-    # 段退役后同样：没有指向空处的定位。
+    # 段退役后同样：没有指向空处的定位。隔了两周，头一天只记日期，第二天起照常清。
+    _maintain(env, now + 15 * 86400)
     _maintain(env, now + 16 * 86400)
     assert _lookup_rows(env) == [] and root_wake_pending(storage, runs, "", 64) is False
 
