@@ -84,8 +84,7 @@ def storage_has_turn_or_batch_rows(storage: ConversationStorage) -> bool:
         if not _kept_files().is_writable_process():
             return True
         GuidanceLedger(storage).pending_index().ensure_db_active()
-    obs_marked = is_conv_table_marked(owner_root, observations_table_marker(conv_scope))
-    return query_conv_turn_flags(owner_root, conv_scope, obs_marked=obs_marked).has_guidance_turn_or_batches
+    return query_conv_turn_flags(owner_root, conv_scope, storage=storage).has_guidance_turn_or_batches
 
 
 def list_kept_or_dir_json_paths(directory: Path) -> list[Path]:

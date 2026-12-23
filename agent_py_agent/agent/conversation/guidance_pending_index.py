@@ -363,6 +363,8 @@ class GuidancePendingIndex(ObservationIndex):
         if _crash_hook is not None:
             _crash_hook("before_unlink")
         self._unlink_legacy_guidance_artifacts(queue_files)
+        if _crash_hook is None:
+            ObservationIndex(self.storage).ensure_obs_db_active()
         return {"imported": imported}
 
     def _reconcile_legacy_files(self, owner_root: Path, conv_scope: str) -> None:
@@ -827,8 +829,7 @@ class GuidancePendingIndex(ObservationIndex):
         if db_scope is not None:
             owner_root, conv_scope = db_scope
             self.last_work = {'bytes_read': 0, 'bytes_written': 0, 'json_decodes': 0}
-            obs_marked = is_conv_table_marked(owner_root, observations_table_marker(conv_scope))
-            flags = query_conv_turn_flags(owner_root, conv_scope, obs_marked=obs_marked)
+            flags = query_conv_turn_flags(owner_root, conv_scope, storage=self.storage)
             if not flags.has_pending_guidance:
                 return True
             self._resolve_db_unknown_rows(owner_root, conv_scope, target_type, target_id)
@@ -998,8 +999,7 @@ class GuidancePendingIndex(ObservationIndex):
         if db_scope is not None:
             owner_root, conv_scope = db_scope
             self.last_work = {'bytes_read': 0, 'bytes_written': 0, 'json_decodes': 0}
-            obs_marked = is_conv_table_marked(owner_root, observations_table_marker(conv_scope))
-            flags = query_conv_turn_flags(owner_root, conv_scope, obs_marked=obs_marked)
+            flags = query_conv_turn_flags(owner_root, conv_scope, storage=self.storage)
             if not include_delivered and not flags.has_pending_guidance and not flags.has_guidance_errors:
                 return [], []
             if not include_delivered and flags.has_pending_guidance:
@@ -1161,8 +1161,7 @@ class GuidancePendingIndex(ObservationIndex):
         db_scope = self.ensure_db_active()
         if db_scope is not None:
             owner_root, conv_scope = db_scope
-            obs_marked = is_conv_table_marked(owner_root, observations_table_marker(conv_scope))
-            flags = query_conv_turn_flags(owner_root, conv_scope, obs_marked=obs_marked)
+            flags = query_conv_turn_flags(owner_root, conv_scope, storage=self.storage)
             if not flags.has_pending_guidance and not flags.has_guidance_errors:
                 return False
             queue_name = self.storage.guidance_path(target_type, target_id).name
@@ -1234,8 +1233,7 @@ class GuidancePendingIndex(ObservationIndex):
         db_scope = self.ensure_db_active()
         if db_scope is not None:
             owner_root, conv_scope = db_scope
-            obs_marked = is_conv_table_marked(owner_root, observations_table_marker(conv_scope))
-            flags = query_conv_turn_flags(owner_root, conv_scope, obs_marked=obs_marked)
+            flags = query_conv_turn_flags(owner_root, conv_scope, storage=self.storage)
             if not flags.has_pending_guidance:
                 return False
             if target_type and target_id:
@@ -1300,8 +1298,7 @@ class GuidancePendingIndex(ObservationIndex):
         db_scope = self.ensure_db_active()
         if db_scope is not None:
             owner_root, conv_scope = db_scope
-            obs_marked = is_conv_table_marked(owner_root, observations_table_marker(conv_scope))
-            flags = query_conv_turn_flags(owner_root, conv_scope, obs_marked=obs_marked)
+            flags = query_conv_turn_flags(owner_root, conv_scope, storage=self.storage)
             if not flags.has_pending_guidance:
                 return []
             if target_type and target_id:

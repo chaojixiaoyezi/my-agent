@@ -131,8 +131,7 @@ def pending(storage, thread_id, task_id, *, limit=PENDING_REPLY_PAGE_SIZE) -> tu
     db_scope = _active_db_scope(storage)
     if db_scope is not None:
         owner_root, conv_scope = db_scope
-        obs_marked = is_conv_table_marked(owner_root, observations_table_marker(conv_scope))
-        flags = query_conv_turn_flags(owner_root, conv_scope, obs_marked=obs_marked)
+        flags = query_conv_turn_flags(owner_root, conv_scope, storage=storage)
         if not flags.has_pending_replies:
             return ()
         with kept_files._borrow_read_connection(owner_root, "user") as conn:

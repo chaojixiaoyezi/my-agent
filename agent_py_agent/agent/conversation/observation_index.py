@@ -10,11 +10,13 @@ import math
 import os
 import sqlite3
 import stat
+import sys
 import threading
 import time
+import uuid
 from collections import OrderedDict
 from contextlib import ExitStack, contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from weakref import WeakValueDictionary
 
@@ -140,6 +142,105 @@ def unlink_sqlite_family_quietly(db_path: Path) -> None:
             pass
 
 
+def _current_obs_planning_rev(obs_dir: Path) -> int:
+    wakes_mod = sys.modules.get("agent_py_agent.agent.conversation.store_wakes")
+    if wakes_mod is None:
+        return 0
+    fn = wakes_mod.__dict__.get("planning_dir_revision")
+    return int(fn(obs_dir)) if callable(fn) else 0
+
+
+def _atomic_export_obs_bytes(dest: Path, body: bytes) -> None:
+    ensure_private_dir(dest.parent)
+    tmp = dest.parent / f".{dest.name}.{uuid.uuid4().hex}.tmp"
+    replaced = False
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(body)
+            handle.flush()
+            os.fsync(handle.fileno())
+        tmp.replace(dest)
+        replaced = True
+        kept_files._sync_parent_dir(dest.parent)
+    finally:
+        if not replaced:
+            try:
+                tmp.unlink()
+            except FileNotFoundError:  # absent: temporary observation export file never created or already removed
+                pass
+
+
+def export_observations_to_files(owner_root: Path, *, target_root: Path | None = None) -> list[Path]:
+    """退回 1208 导回：把 runtime.db 中的观察行与确认行还原为 1208 原格式 JSONL 文件。"""
+    owner_root = Path(owner_root)
+    dest_root = owner_root if target_root is None else Path(target_root)
+    in_place = target_root is None or dest_root.resolve(strict=False) == owner_root.resolve(strict=False)
+    db_path = kept_files.db_path_for_root(owner_root, "user")
+    if not os.path.exists(db_path):
+        return []
+    with kept_files._borrow_read_connection(owner_root, "user", writable_hint=False) as conn:
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_observations' LIMIT 1"
+        ).fetchone() is None:
+            return []
+        obs_rows = conn.execute(
+            "SELECT conv_scope, thread_id, is_corrupt, event_json "
+            "FROM conversation_observations ORDER BY conv_scope, seq ASC"
+        ).fetchall()
+        ack_rows = conn.execute(
+            "SELECT conv_scope, observation_id, handled_at "
+            "FROM conversation_observation_acks ORDER BY conv_scope, rowid ASC"
+        ).fetchall()
+        has_markers = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_families' LIMIT 1"
+        ).fetchone() is not None and conn.execute(
+            "SELECT 1 FROM kept_families WHERE family LIKE 'user_observations_table:%' LIMIT 1"
+        ).fetchone() is not None
+
+    if not obs_rows and not ack_rows and not (in_place and has_markers):
+        return []
+
+    written: list[Path] = []
+    by_thread: dict[tuple[str, str], list[bytes]] = {}
+    for scope_val, tid, is_corrupt, ej in obs_rows:
+        if int(is_corrupt):
+            line_bytes = str(ej).encode("utf-8", errors="surrogateescape")
+            if not line_bytes.endswith(b"\n"):
+                line_bytes += b"\n"
+        else:
+            payload = json.loads(str(ej))
+            if isinstance(payload, dict) and float(payload.get("handled_at") or 0.0) > 0:
+                payload = {**payload, "handled_at": 0.0}
+            line_bytes = (json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+        by_thread.setdefault((str(scope_val), str(tid)), []).append(line_bytes)
+
+    for (scope_val, tid), chunks in by_thread.items():
+        conv_dir = dest_root.joinpath(*scope_val.split("/"))
+        odest = conv_dir / "observations" / f"{tid}.jsonl"
+        _atomic_export_obs_bytes(odest, b"".join(chunks))
+        written.append(odest)
+
+    by_acks: dict[str, list[str]] = {}
+    for scope_val, oid, ts in ack_rows:
+        by_acks.setdefault(str(scope_val), []).append(
+            json.dumps({"id": str(oid), "at": float(ts)}, ensure_ascii=False) + "\n"
+        )
+    for scope_val, lines in by_acks.items():
+        conv_dir = dest_root.joinpath(*scope_val.split("/"))
+        adest = conv_dir.parent / f".{conv_dir.name}-observation-acks.jsonl"
+        _atomic_export_obs_bytes(adest, "".join(lines).encode("utf-8"))
+        written.append(adest)
+
+    if in_place:
+        with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
+            conn.execute("DELETE FROM conversation_observations")
+            conn.execute("DELETE FROM conversation_observation_acks")
+            conn.execute("DELETE FROM kept_families WHERE family LIKE 'user_observations_table:%'")
+        kept_files.close_connections(owner_root, scope="user")
+    return written
+
+
 def _turn_batch_family_query_params(conv_scope: str) -> tuple[tuple[str, str, str], str, str | None]:
     if conv_scope == "conversations":
         return (
@@ -161,10 +262,11 @@ def query_conv_turn_flags(
     owner_root: Path,
     conv_scope: str,
     *,
-    obs_plan_rev: int = 0,
-    obs_marked: bool = False,
+    storage=None,
 ) -> ConvTurnFlags:
     """同一回合连接作用域内最多执行 1 次索引存在性查询，无变更时复用同一快照。"""
+    obs_plan_rev = _current_obs_planning_rev(storage.observations_dir) if storage is not None else 0
+    obs_marked = is_conv_table_marked(owner_root, observations_table_marker(conv_scope))
     mut_seq = local_conv_mutation_seq(owner_root, conv_scope)
     token = (mut_seq, obs_plan_rev, obs_marked)
     scope = current_connection_scope() if owns_connection_scope() else None
@@ -429,6 +531,279 @@ class ObservationIndex:
         self._empty_parent_stamp: tuple[int, int, int, int] | None = None
         self._thread_batches = OrderedDict()
         self._state_lock = threading.Lock()
+        self._obs_db_scope = resolve_conv_db_scope(storage.root)
+        self._last_ingested_plan_rev = 0
+        self._expect_next_plan_bump = False
+
+    def has_no_legacy_obs_archive(self, owner_root: Path, conv_scope: str) -> bool:
+        scope_id = _conv_scope_cache_id(owner_root, conv_scope)
+        if scope_id in _NO_OBS_ARCHIVE_SCOPES:
+            return True
+        exists_now = os.path.exists(self.storage.observations_dir / "archive")
+        if not exists_now:
+            _NO_OBS_ARCHIVE_SCOPES.add(scope_id)
+            return True
+        return False
+
+    def ensure_obs_db_active(self, *, _crash_hook=None) -> tuple[Path, str] | None:
+        if type(self) is not ObservationIndex or self._obs_db_scope is None:
+            return None
+        owner_root, conv_scope = self._obs_db_scope
+        marker = observations_table_marker(conv_scope)
+        fam_key = f"user:{owner_root}:{marker}"
+        if fam_key in kept_files._ENABLED_FAMILIES or is_conv_table_marked(owner_root, marker):
+            if kept_files.is_writable_process():
+                plan_rev = _current_obs_planning_rev(self.storage.observations_dir)
+                if self._expect_next_plan_bump and fam_key in kept_files._CHECKED_LEGACY_FAMILIES:
+                    self._last_ingested_plan_rev = plan_rev
+                    self._expect_next_plan_bump = False
+                elif fam_key not in kept_files._CHECKED_LEGACY_FAMILIES or plan_rev != self._last_ingested_plan_rev:
+                    self._reconcile_legacy_obs_files(owner_root, conv_scope, plan_rev=plan_rev)
+            return self._obs_db_scope
+        if not kept_files.is_writable_process():
+            return None
+        self.switch_obs_to_runtime_db(_crash_hook=_crash_hook)
+        return self._obs_db_scope
+
+    def _collect_legacy_obs_acks(self) -> list[tuple[str, float]]:
+        pairs: list[tuple[str, float]] = []
+        legacy_map_path = self.storage.observation_handled_path
+        if _identity(legacy_map_path) is not None:
+            with _reader(legacy_map_path) as handle:
+                raw_map = json.loads(handle.read().decode("utf-8"))
+            if isinstance(raw_map, dict):
+                for key, val in raw_map.items():
+                    oid = str(key or "").strip()
+                    ts = float(val or 0.0)
+                    if oid and math.isfinite(ts) and ts > 0:
+                        pairs.append((oid, ts))
+        if _identity(self.journal_path) is not None:
+            with _reader(self.journal_path) as handle:
+                while raw := handle.readline(_ACK_READ_BYTES + 1):
+                    if len(raw) > _ACK_READ_BYTES or not raw.endswith(b"\n"):
+                        raise ObservationIndexError("observation ack journal has an incomplete or oversized record")
+                    if not raw.strip():
+                        continue
+                    try:
+                        payload = json.loads(raw)
+                        oid = str(payload["id"] or "").strip()
+                        ts = float(payload["at"])
+                        if not oid or not math.isfinite(ts):
+                            raise ValueError("invalid ack")
+                    except (ValueError, KeyError, TypeError) as exc:
+                        raise ObservationIndexError("observation ack journal is unreadable") from exc
+                    pairs.append((oid, ts))
+        return pairs
+
+    def _collect_legacy_obs_files(self) -> list[Path]:
+        odir = self.storage.observations_dir
+        if not odir.is_dir():
+            return []
+        found: list[Path] = []
+        try:
+            with os.scandir(odir) as entries:
+                for item in entries:
+                    if item.name.endswith(".jsonl") and not item.name.startswith(".") and item.is_file(follow_symlinks=False):
+                        found.append(Path(item.path))
+        except FileNotFoundError:  # absent: legacy observations directory vanished concurrently before scan
+            return []
+        found.sort(key=lambda p: p.name)
+        return found
+
+    def _import_legacy_obs_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        conv_scope: str,
+        ack_pairs: list[tuple[str, float]],
+        obs_files: list[Path],
+    ) -> int:
+        changed = 0
+        for oid, ts in ack_pairs:
+            conn.execute(
+                """INSERT INTO conversation_observation_acks(conv_scope, observation_id, handled_at)
+                   VALUES (?, ?, ?)
+                   ON CONFLICT(conv_scope, observation_id) DO UPDATE SET
+                       handled_at = excluded.handled_at
+                   WHERE conversation_observation_acks.handled_at <= 0""",
+                (conv_scope, oid, ts),
+            )
+            if ts > 0:
+                conn.execute(
+                    "UPDATE conversation_observations SET handled_at = ? "
+                    "WHERE conv_scope = ? AND observation_id = ? AND handled_at <= 0",
+                    (ts, conv_scope, oid),
+                )
+            changed += 1
+
+        for opath in obs_files:
+            if _identity(opath) is None:
+                continue
+            thread_fallback = opath.stem
+            with _reader(opath) as handle:
+                start = handle.tell()
+                while raw := handle.readline():
+                    cur_offset = start
+                    start = handle.tell()
+                    if not raw.strip():
+                        continue
+                    try:
+                        text = raw.decode("utf-8")
+                        payload = json.loads(text)
+                        if not isinstance(payload, dict):
+                            raise ValueError("observation row must be an object")
+                        event = ObservationEvent.from_dict(payload)
+                        if not event.observation_id:
+                            raise ValueError("observation_id is required")
+                    except (UnicodeDecodeError, ValueError, TypeError, KeyError):
+                        corrupt_id = f"__corrupt__:{thread_fallback}:{cur_offset}"
+                        present = conn.execute(
+                            "SELECT 1 FROM conversation_observations WHERE conv_scope=? AND observation_id=? LIMIT 1",
+                            (conv_scope, corrupt_id),
+                        ).fetchone()
+                        if present is None:
+                            conn.execute(
+                                """INSERT INTO conversation_observations(
+                                       conv_scope, observation_id, thread_id, needs_main,
+                                       observed_at, handled_at, wake_signal_id, is_corrupt, event_json)
+                                   VALUES (?, ?, ?, 0, 0, 0, '', 1, ?)""",
+                                (conv_scope, corrupt_id, thread_fallback, raw.decode("utf-8", errors="surrogateescape")),
+                            )
+                            changed += 1
+                        continue
+                    ack_row = conn.execute(
+                        "SELECT handled_at FROM conversation_observation_acks WHERE conv_scope=? AND observation_id=?",
+                        (conv_scope, event.observation_id),
+                    ).fetchone()
+                    eff_handled = (
+                        float(ack_row[0])
+                        if ack_row is not None and float(ack_row[0]) > 0
+                        else float(event.handled_at or 0.0)
+                    )
+                    if eff_handled > 0 and (ack_row is None or float(ack_row[0]) <= 0):
+                        conn.execute(
+                            """INSERT INTO conversation_observation_acks(conv_scope, observation_id, handled_at)
+                               VALUES (?, ?, ?)
+                               ON CONFLICT(conv_scope, observation_id) DO UPDATE SET
+                                   handled_at = excluded.handled_at
+                               WHERE conversation_observation_acks.handled_at <= 0""",
+                            (conv_scope, event.observation_id, eff_handled),
+                        )
+                    present = conn.execute(
+                        "SELECT 1 FROM conversation_observations WHERE conv_scope=? AND observation_id=? LIMIT 1",
+                        (conv_scope, event.observation_id),
+                    ).fetchone()
+                    if present is None:
+                        stored_ev = replace(event, handled_at=eff_handled) if eff_handled != event.handled_at else event
+                        needs_main = int(bool(stored_ev.requires_main_agent or stored_ev.requires_llm_report))
+                        ej = json.dumps(stored_ev.to_dict(), ensure_ascii=False, sort_keys=True)
+                        conn.execute(
+                            """INSERT INTO conversation_observations(
+                                   conv_scope, observation_id, thread_id, needs_main,
+                                   observed_at, handled_at, wake_signal_id, is_corrupt, event_json)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)""",
+                            (
+                                conv_scope,
+                                stored_ev.observation_id,
+                                stored_ev.thread_id or thread_fallback,
+                                needs_main,
+                                float(stored_ev.observed_at or 0.0),
+                                eff_handled,
+                                str(stored_ev.wake_signal_id or ""),
+                                ej,
+                            ),
+                        )
+                        changed += 1
+        return changed
+
+    def _unlink_legacy_obs_artifacts(self, obs_files: list[Path]) -> None:
+        for opath in obs_files:
+            kept_files._unlink_legacy_file_and_lock(opath)
+        kept_files._unlink_legacy_file_and_lock(self.journal_path)
+        kept_files._unlink_legacy_file_and_lock(self.storage.observation_handled_path)
+        unlink_sqlite_family_quietly(self.path)
+
+    def switch_obs_to_runtime_db(self, *, _crash_hook=None) -> dict[str, int]:
+        if self._obs_db_scope is None:
+            return {"imported": 0}
+        from ..user_space.kept_file_families import FAMILIES
+
+        owner_root, conv_scope = self._obs_db_scope
+        marker = observations_table_marker(conv_scope)
+        fam_key = f"user:{owner_root}:{marker}"
+        already_marked = False
+        imported = 0
+        obs_files: list[Path] = []
+        try:
+            with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
+                row = conn.execute(
+                    "SELECT enabled FROM kept_families WHERE family=?",
+                    (marker,),
+                ).fetchone()
+                if row is not None and int(row[0]) == 1:
+                    already_marked = True
+                else:
+                    ack_pairs = self._collect_legacy_obs_acks()
+                    obs_files = self._collect_legacy_obs_files()
+                    imported = self._import_legacy_obs_in_tx(conn, conv_scope, ack_pairs, obs_files)
+                    if _crash_hook is not None:
+                        _crash_hook("after_import")
+                    conn.execute(
+                        """INSERT INTO kept_families(family, enabled, changes)
+                           VALUES (?, 1, ?)
+                           ON CONFLICT(family) DO UPDATE SET
+                               enabled = 1,
+                               changes = kept_families.changes + excluded.changes""",
+                        (marker, imported),
+                    )
+        except (sqlite3.OperationalError, OSError) as exc:
+            kept_files._raise_clear_switch_error(FAMILIES["user_guidance_dedupe"], exc)
+
+        mark_conv_table_cached(owner_root, marker)
+        self.has_no_legacy_obs_archive(owner_root, conv_scope)
+        self._last_ingested_plan_rev = _current_obs_planning_rev(self.storage.observations_dir)
+        self._expect_next_plan_bump = False
+        note_conv_db_mutation(owner_root, conv_scope)
+        if already_marked:
+            if fam_key not in kept_files._CHECKED_LEGACY_FAMILIES:
+                self._reconcile_legacy_obs_files(owner_root, conv_scope, plan_rev=self._last_ingested_plan_rev)
+            return {"imported": 0}
+
+        kept_files._CHECKED_LEGACY_FAMILIES.add(fam_key)
+        if _crash_hook is not None:
+            _crash_hook("after_marker")
+        if _crash_hook is not None:
+            _crash_hook("before_unlink")
+        self._unlink_legacy_obs_artifacts(obs_files)
+        return {"imported": imported}
+
+    def _reconcile_legacy_obs_files(self, owner_root: Path, conv_scope: str, *, plan_rev: int) -> None:
+        marker = observations_table_marker(conv_scope)
+        fam_key = f"user:{owner_root}:{marker}"
+        kept_files._CHECKED_LEGACY_FAMILIES.add(fam_key)
+        self._last_ingested_plan_rev = plan_rev
+        self._expect_next_plan_bump = False
+        obs_files = self._collect_legacy_obs_files()
+        has_acks = _identity(self.journal_path) is not None or _identity(self.storage.observation_handled_path) is not None
+        has_old_db = os.path.lexists(self.path)
+        if not (obs_files or has_acks or has_old_db):
+            return
+        if obs_files or has_acks:
+            with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
+                ack_pairs = self._collect_legacy_obs_acks()
+                fresh_files = self._collect_legacy_obs_files()
+                changed = self._import_legacy_obs_in_tx(conn, conv_scope, ack_pairs, fresh_files)
+                if changed:
+                    conn.execute(
+                        """INSERT INTO kept_families(family, enabled, changes)
+                           VALUES (?, 1, ?)
+                           ON CONFLICT(family) DO UPDATE SET
+                               enabled = 1,
+                               changes = kept_families.changes + excluded.changes""",
+                        (marker, changed),
+                    )
+                obs_files = fresh_files
+            note_conv_db_mutation(owner_root, conv_scope)
+        self._unlink_legacy_obs_artifacts(obs_files)
 
     def _db_and_journal_absent(self) -> bool:
         parent_ok, parent_stamp = _real_dir_stamp(self.path.parent)
@@ -961,6 +1336,42 @@ class ObservationIndex:
         current = float(current)
         if not math.isfinite(current):
             raise ValueError("observation handled time must be finite")
+        db_scope = self.ensure_obs_db_active()
+        if db_scope is not None:
+            owner_root, conv_scope = db_scope
+            self.last_work = {"bytes_read": 0, "bytes_written": 0, "json_decodes": 0}
+            unique_ids = tuple(dict.fromkeys(str(k) for k in ids if str(k or "").strip()))
+            if not unique_ids:
+                return
+            marker = observations_table_marker(conv_scope)
+            with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
+                changed = 0
+                for key in unique_ids:
+                    existing = conn.execute(
+                        "SELECT handled_at FROM conversation_observation_acks WHERE conv_scope=? AND observation_id=?",
+                        (conv_scope, key),
+                    ).fetchone()
+                    if existing is not None and float(existing[0]) > 0:
+                        continue
+                    conn.execute(
+                        """INSERT INTO conversation_observation_acks(conv_scope, observation_id, handled_at)
+                           VALUES (?, ?, ?)
+                           ON CONFLICT(conv_scope, observation_id) DO UPDATE SET
+                               handled_at = excluded.handled_at
+                           WHERE conversation_observation_acks.handled_at <= 0""",
+                        (conv_scope, key, current),
+                    )
+                    if current > 0:
+                        conn.execute(
+                            "UPDATE conversation_observations SET handled_at = ? "
+                            "WHERE conv_scope = ? AND observation_id = ? AND handled_at <= 0",
+                            (current, conv_scope, key),
+                        )
+                    changed += 1
+                if changed:
+                    kept_files._bump_family_changes_in_tx(conn, marker)
+            note_conv_db_mutation(owner_root, conv_scope)
+            return
         work = {"bytes_read": 0, "bytes_written": 0, "json_decodes": 0}
         complete = False
         with self._connection() as conn:
@@ -985,6 +1396,24 @@ class ObservationIndex:
     def handled(self, ids):
         ids = list(dict.fromkeys(ids))
         work = {"bytes_read": 0, "bytes_written": 0, "json_decodes": 0}
+        db_scope = self.ensure_obs_db_active()
+        if db_scope is not None:
+            self.last_work = work
+            if not ids:
+                return {}
+            owner_root, conv_scope = db_scope
+            found: dict[str, float] = {}
+            with kept_files._borrow_read_connection(owner_root, "user") as conn:
+                for key in ids:
+                    if not key:
+                        continue
+                    row = conn.execute(
+                        "SELECT handled_at FROM conversation_observation_acks WHERE conv_scope=? AND observation_id=?",
+                        (conv_scope, key),
+                    ).fetchone()
+                    if row is not None:
+                        found[key] = float(row[0])
+            return found
         if self._is_empty_without_db():
             self.last_work = work
             return {}
@@ -1191,6 +1620,19 @@ class ObservationIndex:
     # LLM: 显式维护与普通查询使用相同固定预算；恢复进度在返回 partial 前已经提交。
     # 函数用途: 推进一次恢复并返回真实覆盖与 IO 计数。
     def maintenance(self):
+        db_scope = self.ensure_obs_db_active()
+        if db_scope is not None:
+            owner_root, conv_scope = db_scope
+            query_conv_turn_flags(owner_root, conv_scope, storage=self.storage)
+            work = {
+                "bytes_read": 0,
+                "bytes_written": 0,
+                "json_decodes": 0,
+                "load_errors": [],
+                "coverage": "complete",
+            }
+            self.last_work = work
+            return work
         if self._is_empty_without_db():
             work = {
                 "bytes_read": 0,
@@ -1320,6 +1762,68 @@ class ObservationIndex:
 
     def _pending_result(self, limit, *, wake=None, thread_id=None, after=None, paging=False, deadline=None,
                         observation_ids=None):
+        db_scope = self.ensure_obs_db_active()
+        if db_scope is not None:
+            check_io_deadline(deadline)
+            owner_root, conv_scope = db_scope
+            flags = query_conv_turn_flags(owner_root, conv_scope, storage=self.storage)
+            if not flags.has_unhandled_observations:
+                self.last_work = {"bytes_read": 0, "bytes_written": 0, "json_decodes": 0, "candidate_rows": 0}
+                return [], None
+            events: list[ObservationEvent] = []
+            cursor: tuple[float, str] | None = None
+            with kept_files._borrow_read_connection(owner_root, "user") as conn:
+                if observation_ids is not None:
+                    raw_rows = []
+                    for key in dict.fromkeys(observation_ids):
+                        row = conn.execute(
+                            "SELECT observed_at, observation_id, event_json FROM conversation_observations "
+                            "WHERE conv_scope=? AND observation_id=? AND thread_id=? "
+                            "AND handled_at <= 0 AND is_corrupt = 0 AND needs_main = 1",
+                            (conv_scope, key, thread_id),
+                        ).fetchone()
+                        if row is not None:
+                            raw_rows.append(row)
+                else:
+                    args: list[object] = [conv_scope]
+                    where = "conv_scope=? AND handled_at <= 0 AND is_corrupt = 0"
+                    if wake is not None:
+                        where += " AND wake_signal_id = ?"
+                        args.append(wake)
+                    else:
+                        where += " AND needs_main = 1"
+                    if thread_id is not None:
+                        where += " AND thread_id = ?"
+                        args.append(thread_id)
+                    if after is not None:
+                        where += " AND (observed_at, observation_id) > (?, ?)"
+                        args.extend((after[0], after[1]))
+                    sql = (
+                        f"SELECT observed_at, observation_id, event_json "
+                        f"FROM conversation_observations WHERE {where} "
+                        f"ORDER BY observed_at, observation_id"
+                    )
+                    fetch_limit = (limit + 1) if paging else limit
+                    if fetch_limit > 0:
+                        sql += " LIMIT ?"
+                        args.append(fetch_limit)
+                    raw_rows = conn.execute(sql, args).fetchall()
+            if paging and len(raw_rows) > limit:
+                raw_rows = raw_rows[:limit]
+                cursor = (float(raw_rows[-1][0]), str(raw_rows[-1][1]))
+            for row in raw_rows:
+                ev = ObservationEvent.from_dict(json.loads(str(row[2])))
+                if ev.handled_at > 0:
+                    ev = replace(ev, handled_at=0.0)
+                events.append(ev)
+            self.last_work = {
+                "bytes_read": 0,
+                "bytes_written": 0,
+                "json_decodes": len(events),
+                "candidate_rows": len(raw_rows),
+            }
+            check_io_deadline(deadline)
+            return events, cursor
         work = {"bytes_read": 0, "bytes_written": 0, "json_decodes": 0}
         # 精确复核既不能拿整线程快照充数，也不能把小集合覆盖到整线程缓存。
         cacheable = not paging and observation_ids is None
