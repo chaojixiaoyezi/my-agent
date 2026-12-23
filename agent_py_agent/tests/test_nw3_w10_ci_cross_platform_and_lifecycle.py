@@ -256,6 +256,7 @@ def test_ci2a_subagent_run_index_unavailable_recoverable_and_transient_pending_r
             calls["count"] += 1
             return [], ["run-pending"]
 
+        service.workspace_has_no_subagents = lambda **_kw: False
         service.run_index.readiness = lambda: {"complete": True, "pending": True}
         service.run_index.request_ids_with_pending = pending_selection
         started = time.monotonic()

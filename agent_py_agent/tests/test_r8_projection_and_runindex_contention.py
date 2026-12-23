@@ -387,7 +387,9 @@ def test_reconcile_process_completions_retries_and_suppresses_single_tick_scan_i
     ])
 
     orig = process_events._pending_completion_report
+    orig_has_sessions = process_events.process_root_has_sessions
     try:
+        process_events.process_root_has_sessions = lambda _root: True
         process_events._pending_completion_report = lambda *_a, **_k: next(reports)
         with caplog.at_level(logging.WARNING):
             assert process_events.reconcile_process_completions(agent) == 0
@@ -410,6 +412,7 @@ def test_reconcile_process_completions_retries_and_suppresses_single_tick_scan_i
             assert len([r for r in caplog.records if "PROCESS_COMPLETION_STORE_ERRORS" in r.getMessage()]) == 1
     finally:
         process_events._pending_completion_report = orig
+        process_events.process_root_has_sessions = orig_has_sessions
 
 
 def test_background_main_and_scheduler_store_busy_handling(tmp_path, monkeypatch, capsys):
