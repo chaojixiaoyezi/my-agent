@@ -256,7 +256,15 @@ def _cleanup_loaded_runtime_safety(agent) -> None:
         _cleanup_runtime_repositories([agent, *(pool.active_agents() if pool is not None else [])])
 
 
-def _cleanup_runtime_repositories(agents, *, first=False):
+def _check_what_the_last_process_left(agent) -> None:
+    """领旧唤醒之前做一次，做不成就抛出，由规划退避后再来：被强杀的后台一步先逐项核对，再做通用清理（清理会把超过一天的直接结清）。"""
+    repo = getattr(getattr(agent, "subagents", None), "runtime_db", None)
+    if repo is not None:
+        repo.recover_stale_attempts()
+        resume_killed_background_turns(agent)
+
+
+def _cleanup_runtime_repositories(agents):
     seen = set()
     for item in agents:
         repo = getattr(getattr(item, "subagents", None), "runtime_db", None)
@@ -264,7 +272,7 @@ def _cleanup_runtime_repositories(agents, *, first=False):
         if callable(cleanup) and id(repo) not in seen:
             seen.add(id(repo))
             try:
-                if cleanup()["recovered"] or first:
+                if cleanup()["recovered"]:
                     resume_killed_background_turns(item)
             except Exception as exc:
                 logging.getLogger(__name__).warning("owner runtime cleanup failed: %s", type(exc).__name__)
@@ -5197,8 +5205,8 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                 return None
             checked = self.__dict__.setdefault("_leftovers_checked", {})
             if checked.get(owner_key) is not scheduler:
-                # 先核对上一个进程留下的执行，再领旧唤醒；不然接着做的那一步不知道前面做过什么。
-                _cleanup_runtime_repositories([agent], first=True)
+                # 接着做的那一步要知道上一个进程做到哪里。
+                _check_what_the_last_process_left(agent)
                 with changing_loop_tables():
                     checked[owner_key] = scheduler
             with self._planner_sqlite_scope(owner_key), nonblocking_sqlite_checkout():
@@ -6059,8 +6067,8 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                 peek = getattr(target, "peek", None)
                 options = {"planner": True} if type(target) is OwnerScopedAgentPool else {}
                 # 受管用户换代时，这一眼会顺手关掉旧实例，要动他的目录。
-                peeked = (_owner_steps(self).run(("peek", key), partial(peek, owner)) if is_managed
-                          else peek(owner, **options) if callable(peek) else None)
+                peeked = (None if not callable(peek) else peek(owner, **options) if not is_managed
+                          else _owner_steps(self).run(("peek", key), partial(peek, owner)))
                 if not callable(peek) or peeked is not None:
                     agent = _owner_steps(self).run(("resident", key), partial(
                         self._resident_owner_agent, target, owner, is_managed, peeked, options))

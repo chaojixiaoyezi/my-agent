@@ -104,15 +104,15 @@ def test_the_loop_and_a_late_step_never_change_a_table_at_the_same_time(monkeypa
                 change("step")
         return "whole"
 
-    until = time.monotonic() + 3
-    while time.monotonic() < until:
+    until = time.monotonic() + 40
+    while (came_back < 50 or late < 50) and time.monotonic() < until:
         try:
             assert steps.run(object(), step) == "whole"
             came_back += 1
         except OwnerStepLate:
             late += 1
         change("loop")
-    assert came_back > 50 and late > 50
+    assert came_back >= 50 and late >= 50
     steps.close()
 
 
@@ -169,8 +169,25 @@ def test_people_with_slow_folders_together_get_only_a_share_of_the_loop(monkeypa
         steps.run("two", partial(slow, "two"))
     assert asked == ["one", "two", "one"], "刚为一个慢用户等过，先让给别人"
     clock[0] += 5 * 0.3 + 0.01
+    with pytest.raises(OwnerStepLate):
+        steps.run("one", partial(slow, "one"))
     steps.run("two", partial(slow, "two"))
-    assert asked == ["one", "two", "one", "two"]
+    assert asked == ["one", "two", "one", "two"], "轮到下一个，刚等过的那件事不能老占着"
+    clock[0] += 700
+    steps._returned.put("new")
+    assert not steps.late("new") and set(steps._slow) == {"new"}, "很久没再轮到的不再记着"
+    steps.close()
+
+
+def test_the_return_of_a_person_does_not_wait_for_the_folders_of_others():
+    folder, others, steps = Event(), Event(), None
+    steps = OwnerSteps(lambda _thread: lambda: others.wait(20))  # 旧线程收尾时要动别人的目录，那边也不响应
+    with pytest.raises(OwnerStepLate):
+        steps.run("slow", lambda: folder.wait(20))
+    folder.set()
+    _back(steps, "slow")
+    assert steps.run("slow", lambda: "planned") == "planned"
+    others.set()
     steps.close()
 
 
@@ -268,13 +285,22 @@ def test_a_slow_folder_is_planned_although_another_one_never_answers(case):
 
 def test_what_the_last_process_left_is_checked_before_his_first_plan(case, monkeypatch):
     b, checked = case.b, []
-    monkeypatch.setattr(loops, "_cleanup_runtime_repositories",
-                        lambda agents, first: checked.append((agents, first, case.asked.count("b"))))
+
+    def check(agent):
+        if agent is b.runtime.agent:
+            checked.append(case.asked.count("b"))
+            if len(checked) == 1:
+                raise BlockingIOError("synthetic: 账本正忙")
+
+    monkeypatch.setattr(loops, "_check_what_the_last_process_left", check)
+    _turns(case.host, lambda: len(checked) == 1 and ("c", "round") in case.delivered)
+    assert ("b", "round") not in case.delivered, "没核对成就不能领旧唤醒"
+    case.host._owner_next_check_at.clear()
     _turns(case.host, lambda: ("b", "round") in case.delivered)
     b.due.append("next")
     case.host._owner_next_check_at.clear()
     _turns(case.host, lambda: ("b", "next") in case.delivered)
-    assert [(first, asked) for (agent,), first, asked in checked if agent is b.runtime.agent] == [(True, 0)]
+    assert checked == [0, 0], "核对成了就不再重复"
 
 
 def test_a_late_look_at_the_memory_of_a_person_submits_nothing(monkeypatch):

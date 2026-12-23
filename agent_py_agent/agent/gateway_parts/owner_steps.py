@@ -18,6 +18,9 @@ OWNER_STEP_NEXT_PATIENCE_SECONDS = 1.0
 # 等过一个慢用户多久，就隔这么多倍的时间再等下一个慢用户。
 # measured: 12-22 目录正常时一步 0.02 秒，隔 0.1 秒就轮到下一个；慢用户再多，合起来也只占循环六分之一的时间。
 _SLOW_OWNERS_REST_COUNT = 5
+# 这么久没再轮到的慢用户不再记着（他已经离开，或者没有事做了）。
+# measured: 12-22 闲置用户最多 10 秒规划一次，整理记忆 60 秒看一次；留十倍。
+_SLOW_OWNER_FORGET_SECONDS = 600.0
 
 
 class OwnerStepLate(Exception):
@@ -110,21 +113,22 @@ class OwnerSteps:
         self._on_handover = on_handover
         self._line = None
         self._late, self._returned = set(), SimpleQueue()
-        # 目录又有回应、但还没证明跟得上的用户：轮到他时等满时间，不然别人的目录一直不响应，他就一直做不完一步。
-        self._slow, self._slow_due = set(), 0.0
+        # 目录又有回应、但还没证明跟得上的用户，和各自最早什么时候再轮到。轮到时等满时间，不然别人的目录一直不响应，他就一直做不完一步。
+        self._slow, self._slow_due = {}, 0.0
 
     def late(self, key) -> bool:
         while not self._returned.empty():
-            back = self._returned.get()
+            back, now = self._returned.get(), monotonic()
             self._late.discard(back)
-            self._slow.add(back)
+            self._slow = {name: due for name, due in self._slow.items() if now - due < _SLOW_OWNER_FORGET_SECONDS}
+            self._slow[back] = now
         return key in self._late
 
     def run(self, key, work):
         if _STEP.get() is not None:
             return work()
         late, slow, began = self.late(key), key in self._slow, monotonic()
-        if late or (slow and began < self._slow_due):
+        if late or (slow and began < max(self._slow_due, self._slow[key])):
             raise OwnerStepLate(key)
         if self._line is None:
             self._line = _Line()
@@ -143,18 +147,21 @@ class OwnerSteps:
         finally:
             took = monotonic() - began
             if slow:
-                self._slow_due = began + took + took * _SLOW_OWNERS_REST_COUNT
+                # 所有慢用户轮流：刚等过的排到最后，同一个人的几件事也不能老是第一件占着。
+                rest = took * _SLOW_OWNERS_REST_COUNT
+                self._slow_due = began + took + rest
+                self._slow[key] = began + took + rest * len(self._slow)
         if took < OWNER_STEP_NEXT_PATIENCE_SECONDS:
-            self._slow.discard(key)
+            self._slow.pop(key, None)
         return step.outcome()
 
     def _hand_over(self, key):
         line, self._line = self._line, None
         self._late.add(key)
+        # 迟到的一步作废，回来以后从头再做：它的结果是目录不响应之前的，不能再用。先报到再收尾，收尾要动别人的目录。
+        line.steps.put(_Step(partial(self._returned.put, key)))
         if self._on_handover is not None:
             line.steps.put(_Step(self._on_handover(line.thread)))
-        # 迟到的一步作废，回来以后从头再做：它的结果是目录不响应之前的，不能再用。
-        line.steps.put(_Step(partial(self._returned.put, key)))
         line.steps.put(None)
 
     def close(self):
