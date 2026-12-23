@@ -7,7 +7,7 @@ from functools import partial
 
 from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 
-# 840 简报：20 个邻居，0.3 秒/次，2 秒内完成；一人占住时需另 4 席（每席 5 次）。
+# measured: 12-22 本机替身，每次发送 0.3 秒、20 个会话要在 2 秒内发完；一个会话卡住时还要剩 4 路（每路 5 次）。
 _REPLY_WORKERS_COUNT = 5
 
 

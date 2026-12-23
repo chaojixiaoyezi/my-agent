@@ -6,6 +6,7 @@ import os
 
 import pytest
 
+from agent_py_agent.agent.common import cleanup_calendar
 from agent_py_agent.agent.user_space import owner_maintenance as maintenance
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_resolver import (
@@ -100,3 +101,14 @@ def test_legacy_future_marker_replans_from_today_without_reusing_future_cursors(
     assert doc['maintenance_epoch'] == doc['storage_maintenance']['maintenance_epoch'] == 24
     assert doc['storage_maintenance']['pass_started_at'] == START
     assert temporary.exists()
+
+
+def test_a_person_who_is_reached_every_third_day_is_still_cleaned():
+    day, last, held, seen = cleanup_calendar.DAY_SECONDS, 0.0, None, []
+    for visit in range(1, 7):
+        now = visit * 3 * day
+        due, reason = cleanup_calendar.cleanup_date(last, held, now)
+        assert due <= now
+        seen.append(reason)
+        last, held = now, now if reason == "clock_gap_preserved" else None
+    assert seen == ["ordinary", "clock_gap_preserved", "clock_resume", "clock_gap_preserved", "clock_resume", "clock_gap_preserved"]

@@ -602,7 +602,9 @@ def test_controller_wires_all_lanes_and_preserves_second_owner(lane_world, monke
         # 在实际完整周期结束时收口；下一拍可能合法开新周期，不能用新周期partial否认本轮完成。
         if not marker['maintenance_partial'] and not orphan_exists and repeated_all:
             break
-        next_now = now + (1 if marker['maintenance_partial'] else
+        # 隔了七天才又轮到：这一拍只记日期，续片也要等到第二天。
+        noted_only = marker.get('clock_gap_preserved_at') == marker['last_attempt_at']
+        next_now = now + (1 if marker['maintenance_partial'] and not noted_only else
                           MemoryRetentionPolicy().maintenance_interval_seconds)
         if proof is not None and orphan_exists and now < grace_due_at:
             # 发现可跨拍。先驱动保护期末的核验，再到足期，并尊重维护的原续片间隔。

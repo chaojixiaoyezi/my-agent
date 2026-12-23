@@ -375,7 +375,9 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
             cursor = storage.get("cursors", {}).get("task_call_telemetry", {})
             lane_complete = ("task_call_telemetry" in storage.get("completed", ())
                              or cursor.get("complete") is True)
-            if (marker.get("maintenance_partial") is True
+            # 隔了两天以上才又轮到的那一拍只记日期，下一次按到期时刻走。
+            noted_only = marker.get("clock_gap_preserved_at") == marker.get("last_attempt_at")
+            if (marker.get("maintenance_partial") is True and not noted_only
                     and marker.get("maintenance_partial_stalled") is not True and not lane_complete):
                 return retention_now
             last_attempt = marker.get("last_attempt_at", 0)
