@@ -877,44 +877,6 @@ def _active_owner_dedupe_target(path: Path, *, for_write: bool = False) -> tuple
     return resolved
 
 
-class _RuntimeDedupeAdapter:
-    """兼容直接通过 _hot_dedupe_db 操作旧表名的单测，底层直连 owner runtime.db 对应 transcript_key。"""
-
-    def __init__(self, conn: sqlite3.Connection, transcript_key: str) -> None:
-        self._conn = conn
-        self._tkey = transcript_key
-
-    def execute(self, sql: str, params: tuple = ()):
-        normalized = " ".join(sql.strip().split())
-        if normalized.startswith("UPDATE transcript_rotation_lineage SET "):
-            suffix = normalized[len("UPDATE transcript_rotation_lineage ") :]
-            if " WHERE " in suffix:
-                return self._conn.execute(
-                    f"UPDATE message_dedupe_rotations {suffix} AND transcript_key=?",
-                    (*params, self._tkey),
-                )
-            return self._conn.execute(
-                f"UPDATE message_dedupe_rotations {suffix} WHERE transcript_key=?",
-                (*params, self._tkey),
-            )
-        if "name='frontier'" in normalized and normalized.startswith("SELECT 1 FROM sqlite_"):
-            return self._conn.execute(
-                "SELECT 1 FROM message_dedupe_state WHERE transcript_key=? AND kind GLOB 'frontier:*' LIMIT 1",
-                (self._tkey,),
-            )
-        if normalized == "SELECT offset FROM frontier WHERE slot=0":
-            return self._conn.execute(
-                "SELECT offset_bytes FROM message_dedupe_state WHERE transcript_key=? AND kind='frontier:0'",
-                (self._tkey,),
-            )
-        if normalized == "UPDATE frontier SET chain=zeroblob(32) WHERE slot=0":
-            return self._conn.execute(
-                "UPDATE message_dedupe_state SET chain=zeroblob(32) WHERE transcript_key=? AND kind='frontier:0'",
-                (self._tkey,),
-            )
-        return self._conn.execute(sql, params)
-
-
 @contextmanager
 def _hot_dedupe_db(path: Path, *, create=False, read_only=False):
     from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
@@ -923,18 +885,6 @@ def _hot_dedupe_db(path: Path, *, create=False, read_only=False):
 
     if not _plain_hot_source(_path_generation(path)):
         raise OSError("热消息源必须是普通单链接文件")
-    target = _active_owner_dedupe_target(path, for_write=not read_only)
-    if target is not None:
-        from ..user_space import kept_files
-
-        owner_root, tkey = target
-        if read_only:
-            with kept_files._borrow_read_connection(owner_root, "user") as conn:
-                yield _RuntimeDedupeAdapter(conn, tkey)
-        else:
-            with kept_files.transaction(owner_root, scope="user", durable=False) as conn:
-                yield _RuntimeDedupeAdapter(conn, tkey)
-        return
     db = legacy_dedupe_sqlite_paths(path)[0]
     try:
         require_plain_sqlite_files(db, beneath=path.parent)

@@ -488,9 +488,15 @@ def test_factory_frontier_makes_progress_with_256_competing_threads(tmp_path, mo
         assert result.partial
         if not legacy and not checkpoint_restarted:
             # 真实时间片可能先让步，等原派生库发表实际水位再清除进程状态。
-            with message_scan._hot_dedupe_db(path, read_only=True) as db:
-                table = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='frontier'").fetchone()
-                frontier = db.execute("SELECT offset FROM frontier WHERE slot=0").fetchone() if table else None
+            from agent_py_agent.agent.conversation.transcript_position_index import resolve_transcript_owner_dedupe
+            from agent_py_agent.agent.user_space import kept_files
+
+            owner_root, tkey = resolve_transcript_owner_dedupe(path)
+            with kept_files._borrow_read_connection(owner_root, "user") as db:
+                frontier = db.execute(
+                    "SELECT offset_bytes FROM message_dedupe_state WHERE transcript_key=? AND kind='frontier:0'",
+                    (tkey,),
+                ).fetchone()
             if frontier is not None:
                 offset, = frontier
                 assert 0 < offset <= scanned_bytes
@@ -519,8 +525,15 @@ def test_damaged_frontier_checkpoint_rechecks_original_sha_before_reporting_corr
         return store.messages.after_slice_report(thread.thread_id, after_message_id=rows[-2]["message_id"], limit=1,
                                                  budget=message_scan_budget(_budget(8192)))
     assert read().partial
-    with message_scan._hot_dedupe_db(path) as db:
-        assert db.execute("UPDATE frontier SET chain=zeroblob(32) WHERE slot=0").rowcount == 1
+    from agent_py_agent.agent.conversation.transcript_position_index import resolve_transcript_owner_dedupe
+    from agent_py_agent.agent.user_space import kept_files
+
+    owner_root, tkey = resolve_transcript_owner_dedupe(path)
+    with kept_files.transaction(owner_root, scope="user", durable=False) as db:
+        assert db.execute(
+            "UPDATE message_dedupe_state SET chain=zeroblob(32) WHERE transcript_key=? AND kind='frontier:0'",
+            (tkey,),
+        ).rowcount == 1
     monkeypatch.setattr(message_scan, "_TRANSCRIPT_FRONTIERS", CursorCache(message_scan._TRANSCRIPT_FRONTIERS.limit))
     monkeypatch.setattr(message_cursor_slice, "_pending_reads", message_scan._PendingReads())
     for _ in range(2 * path.stat().st_size // 8192 + 30):
@@ -766,12 +779,17 @@ def test_cross_process_append_preserves_frontier_and_locate_progress(tmp_path, m
                 thread.thread_id, after_message_id=target, limit=1, budget=message_scan_budget(
                     InterleavedBudget(32, 512 * 1024, time.monotonic() + 30)))
             assert not result.load_errors, result.load_errors
-            with message_scan._hot_dedupe_db(path, read_only=True) as db:
-                checkpoint_table = db.execute("SELECT 1 FROM sqlite_master WHERE name='frontier'").fetchone()
-                if checkpoint_table:
-                    offset = db.execute("SELECT offset FROM frontier WHERE slot=0").fetchone()
-                    if offset:
-                        progress.append(offset[0])
+            from agent_py_agent.agent.conversation.transcript_position_index import resolve_transcript_owner_dedupe
+            from agent_py_agent.agent.user_space import kept_files
+
+            owner_root, tkey = resolve_transcript_owner_dedupe(path)
+            with kept_files._borrow_read_connection(owner_root, "user") as db:
+                offset = db.execute(
+                    "SELECT offset_bytes FROM message_dedupe_state WHERE transcript_key=? AND kind='frontier:0'",
+                    (tkey,),
+                ).fetchone()
+                if offset:
+                    progress.append(offset[0])
             if result.continuation and result.continuation.phase == 'locate':
                 offsets.append(result.continuation.offset)
             if result.rows:
