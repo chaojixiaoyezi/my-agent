@@ -6,6 +6,7 @@ from __future__ import annotations
 
 """Bridge durable owner schedules into the existing same-thread wake queue."""
 
+import json
 import logging
 import sqlite3
 import threading
@@ -232,6 +233,7 @@ class SchedulerService:
         self.task_run_closeout = task_run_closeout
         self._gateway_due_registry = None
         self._dispatch_checks = OrderedDict()
+        self._service_idle_state: tuple | None = None
         from .monitor_pool import MonitorPool
         self.monitor_pool = monitor_pool if monitor_pool is not None else MonitorPool()
         self.monitor_jitter_window_seconds = monitor_jitter_window_seconds
@@ -269,29 +271,128 @@ class SchedulerService:
         if self._gateway_due_registry is not None:
             return self._gateway_due_registry.begin_scheduler_check(scheduler_due_owner_key(self.repository.due_owner))
 
+    def _supervision_clean(self, generation: str | None) -> bool:
+        supervisor = self.__dict__.get("round_supervision")
+        repo = self.repository
+        if supervisor is not None:
+            if supervisor.future is not None or supervisor._next_at != 0:
+                return False
+            if generation is not None and supervisor._generation != generation:
+                return False
+        hint = repo.__dict__.get("_round_check_hint")
+        if hint is not None:
+            if not isinstance(hint, tuple) or len(hint) != 2:
+                return False
+            if generation is None:
+                return hint[1] == 0
+            if hint[0] == generation and hint[1] != 0:
+                return False
+        return True
+
+    def _record_service_idle_state(self, progress) -> None:
+        from ..common import cache_freshness
+
+        self._service_idle_state = None
+        if progress._idle_proof is not None:
+            return
+        repo = self.repository
+        if (not isinstance(repo, SchedulerRepository)
+                or progress.pending()
+                or progress.cancel_retries
+                or progress.settle_retries
+                or repo._monitor_aliases_deferred):
+            return
+        summary = repo._last_tick_idle_summary
+        if summary is None:
+            return
+        generation, has_jobs, can_idle, min_due = summary
+        if not can_idle or not self._supervision_clean(generation):
+            return
+        if progress._has_pending_asset_batch(repo) or progress._has_pending_recovery_intent(repo):
+            return
+        store_stat = repo._fast_store_stat_signature()
+        if generation is None:
+            if store_stat is not None:
+                return
+        else:
+            if (store_stat is None
+                    or not cache_freshness.cache_entry_trustworthy(max(store_stat[3], store_stat[4]))
+                    or json.dumps(store_stat) != generation):
+                return
+        history_token = progress._history_idle_token(repo)
+        if history_token is None:
+            return
+        self._service_idle_state = (
+            store_stat,
+            repo._inproc_mutation_seq,
+            history_token,
+            min_due,
+            progress._attention_seen,
+            has_jobs,
+            generation,
+        )
+
+    def _verify_service_idle_state(self, progress, *, now: float) -> bool:
+        state = self.__dict__.get("_service_idle_state")
+        repo = self.repository
+        if state is None or not isinstance(repo, SchedulerRepository):
+            return False
+        store_stat, mutation_seq, history_token, min_due, attention_seen, has_jobs, generation = state
+        if (repo._inproc_mutation_seq != mutation_seq
+                or progress.pending()
+                or progress.cancel_retries
+                or progress.settle_retries
+                or repo._monitor_aliases_deferred
+                or not self._supervision_clean(generation)
+                or now >= min_due
+                or progress.attention_request is not attention_seen
+                or (has_jobs and time.monotonic() >= progress._attention_scan_after)):
+            self._service_idle_state = None
+            return False
+        # 跨进程兜底：只做单次 store.json stat（加 .asset-batch.json 缺失单次 lstat），不重读正文。
+        if repo._fast_store_stat_signature() != store_stat or repo._foreign_asset_batch_visible():
+            self._service_idle_state = None
+            return False
+        if has_jobs and (progress._has_pending_recovery_intent(repo)
+                         or progress._history_idle_token(repo) != history_token):
+            self._service_idle_state = None
+            return False
+        return True
+
     def prepare_tick_slice(self, *, now, deadline, limit, notify=None, direct_history=False) -> list[str]:
         from ..user_space.storage_lanes import STORAGE_LANE_SLICE_MS
         from .dispatch import SchedulerTickProgress
 
         deadline = min(deadline, time.monotonic() + STORAGE_LANE_SLICE_MS / 1000.0)
-        progress = getattr(self, "_tick_progress", None)
+        progress = self.__dict__.get("_tick_progress")
         if progress is None:
             progress = self._tick_progress = SchedulerTickProgress()
+        if notify is None and (progress._try_idle_fast_path(self, self.repository, now=now)
+                               or self._verify_service_idle_state(progress, now=now)):
+            check = self._begin_due_check()
+            if check is not None:
+                check.empty = True
+            return []
         ready_wake_ids: list[str] = []
-        with sqlite_owner_lane(getattr(self.repository, "root", None)):
+        with sqlite_owner_lane(self.repository.__dict__.get("root")):
             progress.run(self, now=now, deadline=deadline, limit=limit, notify=notify, ready_wake_ids=ready_wake_ids,
                          direct_history=direct_history)
+            if not ready_wake_ids and not progress.pending():
+                self._record_service_idle_state(progress)
         return ready_wake_ids
 
     def tick_slice_pending(self) -> bool:
-        progress = getattr(self, "_tick_progress", None)
+        progress = self.__dict__.get("_tick_progress")
         return progress is not None and progress.pending()
 
     # 函数用途: 规划线程只读同一空闲证明；已证明空闲的 owner 不必提交调度车道。
     def tick_slice_idle(self, *, now) -> bool:
-        progress = getattr(self, "_tick_progress", None)
+        progress = self.__dict__.get("_tick_progress")
         check = self._begin_due_check()
-        idle = progress is not None and progress._try_idle_fast_path(self, self.repository, now=now)
+        idle = progress is not None and (
+            progress._try_idle_fast_path(self, self.repository, now=now)
+            or self._verify_service_idle_state(progress, now=now)
+        )
         if check is not None:
             check.empty = idle
         return idle
