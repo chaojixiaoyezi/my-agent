@@ -2,7 +2,10 @@
 
 import os
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from threading import Event
+from unittest.mock import Mock
 
 import pytest
 
@@ -34,7 +37,7 @@ def _read(path):
 
 
 def test_one_chain_verification_and_two_main_stats_per_reuse(database, monkeypatch):
-    observed, levels, opens = [], [], []
+    observed, levels = [], []
     original_stat, original_level, connect = os.stat, reader._chain_level_stat, sqlite3.connect
 
     def observe(path, *, dir_fd=None, follow_symlinks=True):
@@ -45,10 +48,7 @@ def test_one_chain_verification_and_two_main_stats_per_reuse(database, monkeypat
         levels.append(directory)
         return original_level(directory, parent_fd)
 
-    def opening(uri, **options):
-        opens.append(uri)
-        return connect(uri, **options)
-
+    opening = Mock(wraps=connect)
     monkeypatch.setattr(reader, "_chain_level_stat", level)
     monkeypatch.setattr(sqlite3, "connect", opening)
     with sqlite_connection_scope(True):
@@ -56,7 +56,7 @@ def test_one_chain_verification_and_two_main_stats_per_reuse(database, monkeypat
         assert len(levels) == len(database.parent.parts)
         monkeypatch.setattr(os, "stat", observe)
         assert _read(database) == 1
-        assert len(opens) == 1
+        assert opening.call_count == 1
         assert [item for item in observed if item[0] == database] == [(database, False)] * 2
         assert len(observed) <= 3
         assert len(levels) == len(database.parent.parts)
@@ -74,3 +74,39 @@ def test_replace_and_link_back_to_moved_directory(database):
         parent.symlink_to(moved, target_is_directory=True)
         with pytest.raises(reader.ProjectionReadUnavailableError):
             _read(database)
+
+
+@pytest.mark.parametrize("intent,consume", [(True, False), (False, True), (False, False)])
+def test_exclusive_retires_idle_reader_in_other_thread(database, intent, consume):
+    idle, resume = Event(), Event()
+
+    def worker():
+        with sqlite_connection_scope(True):
+            assert _read(database) == 1
+            idle.set()
+            assert resume.wait(10)
+            return _read(database)
+
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(worker)
+        try:
+            assert idle.wait(10)
+            if consume:
+                guard.request_runtime_db_recovery(database)
+            with guard.runtime_db_generation_guard(database, exclusive=True, create_intent=intent,
+                                                  consume_intent=consume):
+                with closing(sqlite3.connect(database)) as db:
+                    db.execute("PRAGMA user_version=2")
+        finally:
+            resume.set()
+        assert future.result() == 2
+
+
+def test_external_intent_releases_reader_before_scope_exit(database):
+    with sqlite_connection_scope(True), ThreadPoolExecutor(1) as pool:
+        assert _read(database) == 1
+        pool.submit(guard.request_runtime_db_recovery, database).result()
+        with pytest.raises(reader.ProjectionReadUnavailableError) as caught:
+            _read(database)
+        assert caught.value.reason == "recovery_pending"
+        assert database not in guard._records()[1]

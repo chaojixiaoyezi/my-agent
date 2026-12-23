@@ -903,6 +903,24 @@ def mark_runtime_connection_shareable(conn, key, opened_facts=None) -> bool:
     return True
 
 
+def bind_projection_reader(conn, key):
+    """只读租期独占借用，空闲时交给现有停放栈，让 EX 和额度回收都能取走。"""
+    record = _records()[0][id(conn)]
+    if not record["readonly"] or runtime_db_exclusive_owned(record["path"]):
+        return
+    with _PARKED_LOCK:
+        epoch = _PARKED_EPOCHS.get(record["path"], 0)
+    record.update(shared=key, epoch=epoch, attributes=(conn.row_factory, conn.text_factory, conn.isolation_level))
+
+
+def discard_projection_reader(key):
+    """作用域只拥有自己的停放键；已经被其它线程收走的连接没有第二个关闭者。"""
+    with _PARKED_LOCK:
+        record = _parked_pop_locked(key)
+    if record is not None:
+        _close_parked(record)
+
+
 # LLM: S3-7 的归还清单：有语句错误的不复用；先清空授权、进度与跟踪回调（否则借用者装的授权会拒绝 ROLLBACK、进度回调
 #   会中断它）；再回滚未结束事务、关闭本次游标；行/文本工厂与 isolation_level 恢复为打开时的值。任何 sqlite3.Error 都返回假，
 #   由调用方物理关闭；其它异常照常上抛。
@@ -931,7 +949,9 @@ def _scrub_for_parking(conn, record) -> bool:
 # LLM: 停放前的核对：无恢复意图、库与代次锁身份未变、额度票据拿到缓存名额（只有 ordinary 车道能拿到，控制面连接从不停放）。
 # 函数用途: 判断一条已复位的连接此刻能否停放。
 def _parkable(record) -> bool:
-    if runtime_db_recovery_pending(record["path"]) or _parked_facts(record["path"]) != record["facts"]:
+    # 投影读有自己的读前、读后核验。刚验过的主库不在归还时重复取样。
+    if not record["readonly"] and (runtime_db_recovery_pending(record["path"])
+                                   or _parked_facts(record["path"]) != record["facts"]):
         return False
     return bool(record["capacity"].offer_cache())
 
@@ -1018,10 +1038,10 @@ def checkout_parked_runtime_connection(key):
             _INHERITED_PARKED.append({key: [record]})
             continue
         if (record["epoch"] != epoch or time.monotonic() - record["parked_since"] >= SQLITE_POOL_IDLE_TIMEOUT_SECONDS
-                or runtime_db_recovery_pending(path)):
+                or (not record["readonly"] and runtime_db_recovery_pending(path))):
             _close_parked_quietly(record)
             continue
-        if _parked_facts(path) != record["facts"]:
+        if not record["readonly"] and _parked_facts(path) != record["facts"]:
             _close_parked_quietly(record)
             retire_parked_runtime_connections(path)
             return None
