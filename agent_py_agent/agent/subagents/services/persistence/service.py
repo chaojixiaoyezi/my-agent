@@ -150,6 +150,10 @@ _EMPTY_WORKSPACE_ALLOWED_FILES = frozenset({
     ".run-index.sqlite3-wal",
     ".run-index.sqlite3-shm",
     ".run-index.sqlite3-journal",
+    ".run-index.v2.sqlite3",
+    ".run-index.v2.sqlite3-wal",
+    ".run-index.v2.sqlite3-shm",
+    ".run-index.v2.sqlite3-journal",
     ".run-index-access.guard",
     ".run-index-access.guard.lock",
     ".run-index-maintenance.guard",
@@ -536,7 +540,7 @@ class SubAgentPersistenceService:
         ws_tag = _empty_ws_dir_tag(self.workspace)
         idx_path = (
             kept_files.db_path_for_root(self.run_index._owner_root, "user")
-            if getattr(self.run_index, "uses_runtime_db", False) and self.run_index._owner_root is not None
+            if self.run_index._owner_root is not None
             else self.run_index.path
         )
         idx_tag = _empty_idx_file_tag(idx_path)
@@ -668,7 +672,7 @@ class SubAgentPersistenceService:
             worker.join(retry_remaining_seconds())
 
     def _run_index_identity(self):
-        if getattr(self.run_index, "uses_runtime_db", False):
+        if self.run_index._owner_root is not None:
             return ("runtime_db", self.run_index.root_key, self.run_index.index_generation_id() or "lazy_empty")
         try:
             info = self.run_index.path.lstat()

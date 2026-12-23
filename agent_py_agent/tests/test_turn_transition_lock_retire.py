@@ -34,15 +34,14 @@ from agent_py_agent.agent.gateway_parts.request_execution import _run_gateway_as
 from agent_py_agent.agent.io.projection_read_error import ProjectionReadUnavailableError
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.settings import AgentConfig
-from agent_py_agent.tests.kept_helpers import kept_bytes, kept_json, put_kept
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.storage_lanes import (
     StorageLaneBudget,
     StorageLaneRequest,
     resolve_storage_lane,
     validate_lane_receipt,
 )
-from agent_py_agent.agent.user_space import kept_files
-from agent_py_agent.tests.kept_helpers import kept_bytes, kept_text
+from agent_py_agent.tests.kept_helpers import kept_bytes, kept_json, kept_text, put_kept
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX directory fd and flock lifecycle")
 

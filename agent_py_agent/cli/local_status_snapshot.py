@@ -24,7 +24,7 @@ from ..agent.common.nofollow_fs import (
 from ..agent.contracts.owner_capacity_residual import (
     OWNER_CAPACITY_DATABASE_NAME,
     owner_capacity_directory,
-    read_unsupervised_residual,
+    read_owner_unsupervised_residual,
 )
 from ..agent.gateway_parts.daemon_control import RunningPidReport
 from ..agent.gateway_parts.daemon_metadata import complete_process_identity
@@ -295,28 +295,20 @@ def _capacity_residual(agent, coverage):
     workspace = getattr(getattr(agent, "home_paths", None), "owner_workspace_dir", None)
     if not isinstance(workspace, str | Path) or not str(workspace).strip():
         return
-    path = owner_capacity_directory(workspace) / OWNER_CAPACITY_DATABASE_NAME
+    sources: list[Path] = []
     deadline = time.monotonic() + _STATUS_SQLITE_SECONDS
     try:
-        try:
-            mode = path.stat().st_mode
-        except FileNotFoundError:
-            return
-        if not stat.S_ISREG(mode):
-            return
-        with readonly_sqlite_connection(path, blocking=False, deadline=deadline, stable_wal_snapshot=True) as connection:
-            connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
-            try:
-                connection.execute("BEGIN")
-                residual = read_unsupervised_residual(connection)
-            finally:
-                connection.set_progress_handler(None, 0)
-                connection.rollback()
-    except (OSError, sqlite3.Error, ValueError) as exc:
+        residual = read_owner_unsupervised_residual(
+            workspace, blocking=False, deadline=deadline, source_out=sources,
+        )
+    except (OSError, sqlite3.Error, ValueError) as exc:  # keep: 状态快照只读容量余留，读失败按区块上报不可用
+        source = sources[-1] if sources else owner_capacity_directory(workspace) / OWNER_CAPACITY_DATABASE_NAME
         error = runtime_error_report(exc, context="cli.status.capacity_residual.read")
         coverage["capacity_residual_unsupervised"] = _status_load_issue(
-            "STATUS_CAPACITY_RESIDUAL_UNAVAILABLE", error, facts={"source": str(path)},
+            "STATUS_CAPACITY_RESIDUAL_UNAVAILABLE", error, facts={"source": str(source)},
         )
+        return
+    if residual is None:
         return
     if residual["active_runs"]:
         coverage["capacity_residual_unsupervised"] = snapshot_issue(

@@ -26,7 +26,6 @@ from agent_py_agent.agent.conversation.turn_resume_notice import TURN_RESUME_LIM
 from agent_py_agent.agent.gateway_parts import daemon_metadata, read_json_file, request_execution
 from agent_py_agent.agent.gateway_parts.http_handlers import _public_result
 from agent_py_agent.agent.gateway_parts.progress_reader import read_progress_lines
-from agent_py_agent.tests.kept_helpers import kept_exists
 from agent_py_agent.agent.gateway_parts.queue_service import claim_request
 from agent_py_agent.agent.gateway_parts.recovery import (
     MAX_UNPLANNED_RESUME_COUNT,
@@ -34,6 +33,7 @@ from agent_py_agent.agent.gateway_parts.recovery import (
 )
 from agent_py_agent.agent.gateway_parts.request_worker import _finish_claimed_gateway_request
 from agent_py_agent.cli.chat_parts.tui_worker_paths import _gateway_outcome
+from agent_py_agent.tests.kept_helpers import kept_exists
 from agent_py_agent.tests.test_shutdown_turn_resume import (
     _MARKER,
     _echo_agent,

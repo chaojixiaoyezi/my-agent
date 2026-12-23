@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from contextlib import closing
 import json
 import multiprocessing
 import os
 import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -91,7 +91,7 @@ def _concurrency_worker(owner_root_str: str, worker_idx: int, err_path_str: str)
                 idx.upsert(task)
                 with cap.connect(write=True) as conn:
                     conn.execute(
-                        "INSERT OR REPLACE INTO occupancy(project, run_id, active, generation, intent, version, intent_pid, intent_at, deleted, tombstone_at) "
+                        "INSERT OR REPLACE INTO cap_occupancy(project, run_id, active, generation, intent, version, intent_pid, intent_at, deleted, tombstone_at) "
                         "VALUES (?, ?, 1, 'uuid:test', NULL, ?, ?, ?, 0, 0.0)",
                         (str(ws_root), run_id, step + 1, os.getpid(), 1000.0 + step),
                     )
@@ -121,7 +121,7 @@ def _crash_worker(owner_root_str: str, mode: str) -> None:
             idx.upsert(task)
             with cap.connect(write=True) as conn:
                 conn.execute(
-                    "INSERT OR REPLACE INTO occupancy(project, run_id, active, generation, intent, version, intent_pid, intent_at, deleted, tombstone_at) "
+                    "INSERT OR REPLACE INTO cap_occupancy(project, run_id, active, generation, intent, version, intent_pid, intent_at, deleted, tombstone_at) "
                     "VALUES (?, 'run_crash_committed', 1, 'uuid:test', '1', 1, ?, 2000.0, 0, 0.0)",
                     (str(ws_root), os.getpid()),
                 )
@@ -444,7 +444,7 @@ def test_owner_capacity_in_runtime_db_migration_and_export(tmp_path: Path) -> No
 
     cap = _CapacityIndex(cap_dir)
     with cap.committed() as conn:
-        assert conn.execute("SELECT value FROM active_total").fetchone()[0] == 1
+        assert conn.execute("SELECT value FROM cap_active_total").fetchone()[0] == 1
     assert not legacy_db.exists()
     assert not legacy_ledger.exists()
 

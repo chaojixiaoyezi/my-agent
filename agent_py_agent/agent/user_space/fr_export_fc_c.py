@@ -8,16 +8,22 @@
 
 from __future__ import annotations
 
-from contextlib import closing
 import json
 import os
 import sqlite3
 import tempfile
+from contextlib import closing
 from pathlib import Path
 
-from ..io.sqlite_pool import invalidate as invalidate_sqlite_pool
-from ..subagents.services.persistence.owner_capacity import _CapacityIndex, _LEDGER_NAME
-from ..subagents.services.persistence.run_index import SubagentRunIndex
+from ..subagents.services.persistence.owner_capacity import (
+    _LEDGER_NAME,
+    OWNER_CAPACITY_DATABASE_NAME,
+    install_legacy_cap_schema,
+)
+from ..subagents.services.persistence.run_index import (
+    LEGACY_RUN_INDEX_FILENAME,
+    install_legacy_run_schema,
+)
 from . import kept_files
 
 DOMAIN_RUN_INDEX = "fc_c_subagent_run_index"
@@ -91,18 +97,10 @@ def export_subagent_run_index(
             dest_file.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix=".export-run-", dir=str(dest_file.parent)) as scratch:
                 scratch_dir = Path(scratch)
-                legacy_idx = SubagentRunIndex(scratch_dir)
-                try:
-                    with legacy_idx.connect(write=True) as dst:
-                        dst.execute(
-                            "CREATE TABLE IF NOT EXISTS creation_root_retirement ("
-                            "task_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_epoch INTEGER NOT NULL, "
-                            "store_root TEXT NOT NULL, due REAL NOT NULL DEFAULT 0)"
-                        )
-                        dst.execute(
-                            "CREATE INDEX IF NOT EXISTS creation_root_retirement_due "
-                            "ON creation_root_retirement(due, task_id)"
-                        )
+                tmp_db = scratch_dir / LEGACY_RUN_INDEX_FILENAME
+                with closing(sqlite3.connect(str(tmp_db))) as dst:
+                    install_legacy_run_schema(dst)
+                    with dst:
                         for src_table, dst_table in _RUN_TABLES:
                             if dst.execute(
                                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
@@ -165,15 +163,9 @@ def export_subagent_run_index(
                                 "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
                                 meta_rows,
                             )
-                    invalidate_sqlite_pool(legacy_idx.path)
-                    with closing(sqlite3.connect(str(legacy_idx.path))) as chk:
-                        chk.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                        chk.execute("PRAGMA journal_mode=DELETE")
-                    os.chmod(legacy_idx.path, 0o600)
-                    os.replace(legacy_idx.path, dest_file)
-                    exported.append(dest_file)
-                finally:
-                    invalidate_sqlite_pool(legacy_idx.path)
+                os.chmod(tmp_db, 0o600)
+                os.replace(tmp_db, dest_file)
+                exported.append(dest_file)
     return exported
 
 
@@ -207,9 +199,10 @@ def export_owner_capacity(
         # 1. capacity.sqlite3
         with tempfile.TemporaryDirectory(prefix=".export-cap-", dir=str(cap_dir)) as scratch:
             scratch_dir = Path(scratch)
-            legacy_cap = _CapacityIndex(scratch_dir)
-            try:
-                with legacy_cap.connect(write=True) as dst:
+            tmp_cap = scratch_dir / OWNER_CAPACITY_DATABASE_NAME
+            with closing(sqlite3.connect(str(tmp_cap))) as dst:
+                install_legacy_cap_schema(dst)
+                with dst:
                     for src_table, dst_table in _CAP_TABLES:
                         if dst.execute(
                             "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
@@ -230,22 +223,18 @@ def export_owner_capacity(
                                 f"INSERT OR REPLACE INTO {dst_table}({col_list}) VALUES ({marks})",
                                 rows,
                             )
+                    dst.execute("INSERT OR IGNORE INTO active_total(only_row, value) VALUES (1, 0)")
+                    dst.execute("INSERT OR IGNORE INTO residual_total(only_row, value) VALUES (1, 0)")
                     act = src.execute("SELECT value FROM cap_active_total WHERE only_row=1").fetchone()
                     if act is not None:
                         dst.execute("UPDATE active_total SET value=?", (int(act[0]),))
                     res = src.execute("SELECT value FROM cap_residual_total WHERE only_row=1").fetchone()
                     if res is not None:
                         dst.execute("UPDATE residual_total SET value=?", (int(res[0]),))
-                invalidate_sqlite_pool(legacy_cap.path)
-                with closing(sqlite3.connect(str(legacy_cap.path))) as chk:
-                    chk.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                    chk.execute("PRAGMA journal_mode=DELETE")
-                dest_db = cap_dir / _CapacityIndex.filename
-                os.chmod(legacy_cap.path, 0o600)
-                os.replace(legacy_cap.path, dest_db)
-                exported.append(dest_db)
-            finally:
-                invalidate_sqlite_pool(legacy_cap.path)
+            dest_db = cap_dir / OWNER_CAPACITY_DATABASE_NAME
+            os.chmod(tmp_cap, 0o600)
+            os.replace(tmp_cap, dest_db)
+            exported.append(dest_db)
 
         # 2. ledger.json
         ledger_row = src.execute("SELECT payload FROM cap_ledger WHERE only_row=1").fetchone()
@@ -262,10 +251,10 @@ def export_owner_capacity(
                 os.chmod(tmp_l_name, 0o600)
                 os.replace(tmp_l_name, dest_ledger)
                 exported.append(dest_ledger)
-            except Exception:
+            except BaseException:
                 try:
                     os.unlink(tmp_l_name)
-                except OSError:
+                except OSError:  # absent: 临时导出文件在异常清理前可能尚未落盘或已被移除。
                     pass
                 raise
 
