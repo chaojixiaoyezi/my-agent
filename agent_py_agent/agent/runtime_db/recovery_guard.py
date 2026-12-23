@@ -37,6 +37,8 @@ _UNGATED_OPENINGS: Counter[Path] = Counter()
 # S3-11a：跨线程停放的受守护连接，键为 (库绝对路径, 是否只读, 开启方标签)，值为后进先出的登记记录列表。
 #   停放中的记录不属于任何线程（不在任何线程的 _CONNECTIONS 里），仍留在 _HELD_CONNECTIONS 里按闲置计入 /status。
 _PARKED = OrderedDict()
+# 仅活跃作用域持有引用，最后一个使用者离开时关闭该模式唯一的空闲读连接。
+_READER_USERS = Counter()
 # 在同一把 _PARKED_LOCK 下维护“库路径 -> 分组键表”与“库路径 -> 精确停放连接数”，避免持全局锁线性扫描 _PARKED。
 _PARKED_BY_PATH: dict[Path, dict[tuple, None]] = {}
 _PARKED_PATH_COUNTS: dict[Path, int] = {}
@@ -106,10 +108,10 @@ def _parked_pop_path_locked(path: Path) -> list:
 def _after_fork():
     global _HELD_FEED, _HELD_LOCK, _PARKED, _PARKED_BY_PATH, _PARKED_PATH_COUNTS
     global _PARKED_LRU, _PARKED_LOCK, _UNCLOSED_PARKED, _UNCLOSED_RETIREMENT_CURSOR
-    global _EXCLUSIVE_PATHS, _UNGATED_OPENINGS
+    global _EXCLUSIVE_PATHS, _UNGATED_OPENINGS, _READER_USERS
     _HELD_LOCK = threading.Lock()
     _HELD_FEED = GaugeFeed()
-    _EXCLUSIVE_PATHS, _UNGATED_OPENINGS = {}, Counter()
+    _EXCLUSIVE_PATHS, _UNGATED_OPENINGS, _READER_USERS = {}, Counter(), Counter()
     _INHERITED_PARKED.extend((_PARKED, _UNCLOSED_PARKED))
     _PARKED, _PARKED_LRU, _UNCLOSED_PARKED = OrderedDict(), OrderedDict(), []
     _PARKED_BY_PATH, _PARKED_PATH_COUNTS = {}, {}
@@ -923,9 +925,18 @@ def bind_projection_reader(conn, key):
     record.update(shared=key, epoch=epoch, attributes=(conn.row_factory, conn.text_factory, conn.isolation_level))
 
 
-def discard_projection_reader(key):
-    """作用域只拥有自己的停放键；已经被其它线程收走的连接没有第二个关闭者。"""
+def retain_projection_reader(key):
     with _PARKED_LOCK:
+        _READER_USERS[key] += 1
+
+
+def discard_projection_reader(key):
+    """最后一个作用域关闭时摘下空闲连接。已被 EX 收走的连接没有第二个关闭者。"""
+    with _PARKED_LOCK:
+        _READER_USERS[key] -= 1
+        if _READER_USERS[key]:
+            return
+        del _READER_USERS[key]
         record = _parked_pop_locked(key)
     if record is not None:
         _close_parked(record)
@@ -1003,7 +1014,8 @@ def park_runtime_connection(conn) -> bool:
         same_db = _PARKED_PATH_COUNTS.get(path, 0)
         total = len(_PARKED_LRU)
         retired = _PARKED_EPOCHS.get(path, 0) != record["epoch"]
-        parked = not retired and same_db < SQLITE_PARKED_PER_DB_COUNT and total < capacity
+        duplicate = record["readonly"] and record["shared"] in _PARKED
+        parked = not retired and not duplicate and same_db < SQLITE_PARKED_PER_DB_COUNT and total < capacity
         if parked:
             record["parked_since"] = time.monotonic()
             _parked_push_locked(record["shared"], record)

@@ -189,3 +189,24 @@ def test_active_reader_keeps_fence_until_return(database):
             assert active.execute("PRAGMA user_version").fetchone() == (1,)
         assert physical_sqlite_close_confirmed(active._target)
         assert pool.submit(try_generation).result()
+
+
+def test_lanes_share_only_idle_connections(database, monkeypatch):
+    from agent_py_agent.agent.io.sqlite_scope import sqlite_lane_read_scope
+
+    opening = Mock(wraps=sqlite3.connect)
+    monkeypatch.setattr(sqlite3, "connect", opening)
+
+    def other_lane():
+        with sqlite_lane_read_scope():
+            return _read(database)
+
+    with sqlite_lane_read_scope(), ThreadPoolExecutor(1) as pool:
+        assert _read(database) == 1
+        assert pool.submit(other_lane).result() == 1
+        assert _read(database) == 1
+        assert opening.call_count == 1
+        with reader.readonly_sqlite_connection(database) as active:
+            assert pool.submit(other_lane).result() == 1
+            assert opening.call_count == 2
+            assert active.execute("PRAGMA user_version").fetchone() == (1,)
