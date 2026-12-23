@@ -21,6 +21,7 @@ from agent_py_agent.agent.memory_store.retention import (
     MemoryRetentionService,
     apply_owner_retention,
 )
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 
 NOW = datetime(2026, 11, 5, tzinfo=timezone.utc)
@@ -387,31 +388,32 @@ def test_stopped_plan_does_not_save_cursor(tmp_path, kind):
 def test_snapshot_cursor_is_global_order_and_preserves_manifest_refs(tmp_path, monkeypatch):
     from agent_py_agent.agent.memory_store import retention_scan_budget as budgets
 
-    home, _ = _runtime(tmp_path)
-    root = Path(home.owner_home_dir) / "memory_archive/snapshots"
-    snapshots = root / "context_bundles"
-    paths = [snapshots / name for name in ("z.json", "a/one.json", "b/two.md", "b/three.json", "latest_context_bundle.json")]
-    digest = "a" * 64
-    for path in paths:
-        write_private_json_file_atomic(path, {"tools": {"manifest_sha256": digest,
-            "manifest_ref": f"memory_archive/snapshots/tool_manifests/{digest}.json"}})
-        os.utime(path, (1, 1))
-    manifest = root / "tool_manifests" / f"{digest}.json"
-    write_private_json_file_atomic(manifest, {"tools": []})
-    os.utime(manifest, (1, 1))
-    monkeypatch.setattr(budgets.RetentionScanBudget, "default", classmethod(lambda cls, config=None: cls(2, 1000000, float("inf"))))
-    retired = set()
-    partials = []
-    for _ in range(512):
-        report = apply_owner_retention(home, now=NOW, scan_budget=True)
-        retired.update(action.path for action in report.actions if action.category == "context_bundle_snapshot" and action.status == "trashed")
-        assert not any(action.path == manifest for action in report.actions)
-        assert manifest.exists() and paths[-1].exists()
-        partials.append(report.scan_partial)
-        if not report.scan_partial:
-            break
-    assert any(partials) and not report.scan_partial
-    assert retired == set(paths[:-1]) and not any(path.exists() for path in paths[:-1])
+    with kept_files.writable_process_scope(False):
+        home, _ = _runtime(tmp_path)
+        root = Path(home.owner_home_dir) / "memory_archive/snapshots"
+        snapshots = root / "context_bundles"
+        paths = [snapshots / name for name in ("z.json", "a/one.json", "b/two.md", "b/three.json", "latest_context_bundle.json")]
+        digest = "a" * 64
+        for path in paths:
+            write_private_json_file_atomic(path, {"tools": {"manifest_sha256": digest,
+                "manifest_ref": f"memory_archive/snapshots/tool_manifests/{digest}.json"}})
+            os.utime(path, (1, 1))
+        manifest = root / "tool_manifests" / f"{digest}.json"
+        write_private_json_file_atomic(manifest, {"tools": []})
+        os.utime(manifest, (1, 1))
+        monkeypatch.setattr(budgets.RetentionScanBudget, "default", classmethod(lambda cls, config=None: cls(2, 1000000, float("inf"))))
+        retired = set()
+        partials = []
+        for _ in range(512):
+            report = apply_owner_retention(home, now=NOW, scan_budget=True)
+            retired.update(action.path for action in report.actions if action.category == "context_bundle_snapshot" and action.status == "trashed")
+            assert not any(action.path == manifest for action in report.actions)
+            assert manifest.exists() and paths[-1].exists()
+            partials.append(report.scan_partial)
+            if not report.scan_partial:
+                break
+        assert any(partials) and not report.scan_partial
+        assert retired == set(paths[:-1]) and not any(path.exists() for path in paths[:-1])
 
 
 # LLM: 子树隔离和错误合并不能丢失scan_partial/scan_cursor，回执必须保留实际续点。
@@ -491,20 +493,21 @@ def test_oversized_authority_is_preserved_without_parsing(tmp_path, monkeypatch)
 def test_completed_domain_is_not_restarted_before_pending_domain(tmp_path, monkeypatch):
     from agent_py_agent.agent.memory_store import retention_scan_budget as budgets
 
-    home, _ = _runtime(tmp_path)
-    active = [_thread(home, f"thread-{index:04d}", active=("running",))[1] for index in range(2)]
-    snapshot = Path(home.owner_home_dir) / "memory_archive/snapshots/context_bundles/2020-01-01/old.json"
-    write_private_json_file_atomic(snapshot, {})
-    os.utime(snapshot, (1, 1))
-    monkeypatch.setattr(budgets.RetentionScanBudget, "default", classmethod(lambda cls, config=None: cls(2, 1000000, float("inf"))))
-    first = apply_owner_retention(home, now=NOW, scan_budget=True)
-    assert first.scan_partial and snapshot.exists()
-    for _ in range(512):
-        report = apply_owner_retention(home, now=NOW, scan_budget=True)
-        if not report.scan_partial:
-            break
-    assert not snapshot.exists() and not report.scan_partial
-    assert all(path.exists() for path in active)
+    with kept_files.writable_process_scope(False):
+        home, _ = _runtime(tmp_path)
+        active = [_thread(home, f"thread-{index:04d}", active=("running",))[1] for index in range(2)]
+        snapshot = Path(home.owner_home_dir) / "memory_archive/snapshots/context_bundles/2020-01-01/old.json"
+        write_private_json_file_atomic(snapshot, {})
+        os.utime(snapshot, (1, 1))
+        monkeypatch.setattr(budgets.RetentionScanBudget, "default", classmethod(lambda cls, config=None: cls(2, 1000000, float("inf"))))
+        first = apply_owner_retention(home, now=NOW, scan_budget=True)
+        assert first.scan_partial and snapshot.exists()
+        for _ in range(512):
+            report = apply_owner_retention(home, now=NOW, scan_budget=True)
+            if not report.scan_partial:
+                break
+        assert not snapshot.exists() and not report.scan_partial
+        assert all(path.exists() for path in active)
 
 
 # LLM: 必须保留全序窗口以安全续读；不能重复慢枚举同一域并永远零解析，也不能跳过未读的小名字。
@@ -591,38 +594,39 @@ def test_failed_domain_does_not_block_new_healthy_cycles(tmp_path, monkeypatch):
 def test_unreadable_snapshot_branch_preserves_other_progress(tmp_path, monkeypatch):
     from agent_py_agent.agent.memory_store import retention_scan_budget as budgets
 
-    home, _ = _runtime(tmp_path)
-    root = Path(home.owner_home_dir) / "memory_archive/snapshots"
-    snapshots = root / "context_bundles"
-    good = snapshots / "z-good.json"
-    blocked = snapshots / "a-blocked"
-    unknown = blocked / "kept.json"
-    digest = "b" * 64
-    write_private_json_file_atomic(good, {})
-    write_private_json_file_atomic(unknown, {"tools": {"manifest_sha256": digest, "manifest_ref": "kept"}})
-    manifest = root / "tool_manifests" / f"{digest}.json"
-    write_private_json_file_atomic(manifest, {})
-    for path in (good, unknown, manifest):
-        os.utime(path, (1, 1))
-    monkeypatch.setattr(budgets.RetentionScanBudget, "default", classmethod(lambda cls, config=None: cls(128, 1000000, float("inf"))))
-    original = os.scandir
+    with kept_files.writable_process_scope(False):
+        home, _ = _runtime(tmp_path)
+        root = Path(home.owner_home_dir) / "memory_archive/snapshots"
+        snapshots = root / "context_bundles"
+        good = snapshots / "z-good.json"
+        blocked = snapshots / "a-blocked"
+        unknown = blocked / "kept.json"
+        digest = "b" * 64
+        write_private_json_file_atomic(good, {})
+        write_private_json_file_atomic(unknown, {"tools": {"manifest_sha256": digest, "manifest_ref": "kept"}})
+        manifest = root / "tool_manifests" / f"{digest}.json"
+        write_private_json_file_atomic(manifest, {})
+        for path in (good, unknown, manifest):
+            os.utime(path, (1, 1))
+        monkeypatch.setattr(budgets.RetentionScanBudget, "default", classmethod(lambda cls, config=None: cls(128, 1000000, float("inf"))))
+        original = os.scandir
 
-    # LLM: 只让目标子目录真实scandir报错，保留其他枚举、hash和执行入口。
-    # 函数用途: 模拟单个快照分支的读取故障。
-    def denied(path):
-        if not isinstance(path, int) and Path(path) == blocked:
-            raise PermissionError(13, "simulated snapshot listing failure", str(blocked))
-        return original(path)
+        # LLM: 只让目标子目录真实scandir报错，保留其他枚举、hash和执行入口。
+        # 函数用途: 模拟单个快照分支的读取故障。
+        def denied(path):
+            if not isinstance(path, int) and Path(path) == blocked:
+                raise PermissionError(13, "simulated snapshot listing failure", str(blocked))
+            return original(path)
 
-    monkeypatch.setattr(scan.os, "scandir", denied)
-    for _ in range(256):
-        report = apply_owner_retention(home, now=NOW, scan_budget=True)
-        if not good.exists() and report.errors:
-            break
-    assert not good.exists()
-    assert report.scan_partial and report.errors
-    assert unknown.exists() and manifest.exists()
-    assert not any(action.category == "tool_manifest" for action in report.actions)
+        monkeypatch.setattr(scan.os, "scandir", denied)
+        for _ in range(256):
+            report = apply_owner_retention(home, now=NOW, scan_budget=True)
+            if not good.exists() and report.errors:
+                break
+        assert not good.exists()
+        assert report.scan_partial and report.errors
+        assert unknown.exists() and manifest.exists()
+        assert not any(action.category == "tool_manifest" for action in report.actions)
 
 
 # LLM: 用真实公共writer生成canonical JSONL及合法SQLite，回收后仍能校验库；不是用占位文本冒充用量库。

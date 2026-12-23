@@ -29,6 +29,7 @@ from agent_py_agent.agent.owner_activity_index import OwnerActivityIndex, next_h
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.scheduler.due_index import SchedulerDueIndex
 from agent_py_agent.cli import adapter, gateway_loops
+from agent_py_agent.tests.kept_helpers import kept_json
 
 
 def _mark(path):
@@ -54,7 +55,7 @@ def test_role_index_skip_and_repair(tmp_path):
 
 
 def test_ack_replay_does_not_dirty_rollback_database(tmp_path):
-    storage = NS(guidance_reply_obligations_path=tmp_path / "obligations.sqlite3")
+    storage = NS(root=tmp_path, guidance_reply_obligations_path=tmp_path / "obligations.sqlite3")
 
     def publish(key):
         entry = NS(guidance_id=key, target_type="task", target_id="job",
@@ -287,24 +288,27 @@ def test_terminal_rotates_during_coalescing_and_flushes_debt_change(tmp_path, mo
 
 
 def test_terminal_archive_scan_progress_is_not_rewritten_each_page(tmp_path):
-    paths = gateway_paths_from_root(tmp_path / "gateway")
-    ensure_gateway_folders(paths)
-    segments.start_gateway_terminal_packing(paths, deadline=time.monotonic() + 5)
-    folder = paths.root / "input_receipts"
-    folder.mkdir(exist_ok=True)
-    for i in range(4):
-        (folder / f".ignored-{i}").touch()
+    from agent_py_agent.agent.user_space import kept_files
 
-    def tick(now):
-        result = segments.compact_legacy_gateway_terminal_slice(paths, max_entries=1, max_ms=5000,
-                                                                now=now, unlink_grace_seconds=0)
-        assert not result["errors"] and result["scanned_entries"] == 1
-        with segments._segment_index(paths) as db:
-            return db.execute("SELECT state FROM scan WHERE id=1").fetchone()[0]
+    with kept_files.writable_process_scope(False):
+        paths = gateway_paths_from_root(tmp_path / "gateway")
+        ensure_gateway_folders(paths)
+        segments.start_gateway_terminal_packing(paths, deadline=time.monotonic() + 5)
+        folder = paths.root / "input_receipts"
+        folder.mkdir(exist_ok=True)
+        for i in range(4):
+            (folder / f".ignored-{i}").touch()
 
-    first = tick(200.)
-    assert tick(210.) == first
-    assert tick(260.) != first
+        def tick(now):
+            result = segments.compact_legacy_gateway_terminal_slice(paths, max_entries=1, max_ms=5000,
+                                                                    now=now, unlink_grace_seconds=0)
+            assert not result["errors"] and result["scanned_entries"] == 1
+            with segments._segment_index(paths) as db:
+                return db.execute("SELECT state FROM gw_seg_scan WHERE id=1").fetchone()[0]
+
+        first = tick(200.)
+        assert tick(210.) == first
+        assert tick(260.) != first
 
 
 def test_collaboration_cold_install_one_commit_then_no_write(tmp_path, monkeypatch):
@@ -593,7 +597,7 @@ def test_terminal_durability_publishes_closeout_debt_before_derived_work(tmp_pat
     payload = {TERMINAL_COMMIT_TOKEN: "fixture-token", "capability_closeout": {"acknowledged": False}}
     canonical.write_text(json.dumps(payload), encoding="utf-8")
     recovery._confirm_terminal_durability(canonical, payload, trusted_root=paths.root)
-    marker = json.loads(terminal_confirmation_path(canonical).read_bytes())
+    marker = kept_json(terminal_confirmation_path(canonical))
     assert marker[TERMINAL_COMMIT_TOKEN] == "fixture-token" and marker["capability_closeout_pending"] is True
     assert not recovery._terminal_projection_marker_matches(paths, canonical)
 

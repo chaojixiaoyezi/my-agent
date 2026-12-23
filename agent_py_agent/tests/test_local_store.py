@@ -38,6 +38,7 @@ from agent_py_agent.agent.memory_store import JsonlMemory, MemoryRecord
 from agent_py_agent.agent.memory_store.read_index import MemoryReadIndex
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.cli.local_doctor import build_local_doctor_report, rebuild_local_store
+from agent_py_agent.tests.kept_helpers import kept_exists, kept_text
 
 
 def test_local_store_records_events_and_searches():
@@ -328,8 +329,8 @@ def test_gateway_request_writes_runtime_fact_when_saved():
             / request_id
             / "task.json"
         )
-        assert fact_path.exists()
-        payload = json.loads(fact_path.read_text(encoding="utf-8"))
+        assert kept_exists(fact_path)
+        payload = json.loads(kept_text(fact_path))
         assert payload["request_id"] == request_id
         assert payload["runtime_progress"]["source"] == "gateway"
 

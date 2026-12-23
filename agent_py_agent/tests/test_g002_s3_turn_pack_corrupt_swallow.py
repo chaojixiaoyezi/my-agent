@@ -7,8 +7,16 @@ from __future__ import annotations
 import os
 import time
 
-from agent_py_agent.agent.user_space import turn_file_pack
+import pytest
+
+from agent_py_agent.agent.user_space import kept_files, turn_file_pack
 from agent_py_agent.tests.test_fr_pack_bundles_facts import GRACE, _env, _maintain, _turn
+
+
+@pytest.fixture(autouse=True)
+def _legacy_loose_turn_pack_fixture():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 def test_corrupt_turn_fact_json_is_counted_with_typed_reason_not_treated_as_absent(tmp_path):

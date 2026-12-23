@@ -10,8 +10,14 @@ from pathlib import Path
 
 import pytest
 
-from agent_py_agent.agent.user_space import owner_maintenance
+from agent_py_agent.agent.user_space import kept_files, owner_maintenance
 from agent_py_agent.tests.test_fr_pack_bundles_facts import CHANNELS, GRACE, _env, _turn
+
+
+@pytest.fixture(autouse=True)
+def _legacy_loose_turn_pack_fixture():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 @pytest.mark.parametrize("channel", CHANNELS)

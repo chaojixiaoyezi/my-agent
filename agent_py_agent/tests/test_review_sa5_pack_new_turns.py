@@ -28,7 +28,7 @@ from agent_py_agent.agent.memory_archive.runtime_fact_source import (
 from agent_py_agent.agent.memory_store import retention_scan
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
-from agent_py_agent.agent.user_space import context_bundle, owner_state
+from agent_py_agent.agent.user_space import context_bundle, kept_files, owner_state
 from agent_py_agent.agent.user_space import turn_file_pack as pack
 from agent_py_agent.agent.user_space.context_bundle_tool_manifest import (
     build_tool_manifest_summary,
@@ -95,7 +95,8 @@ def test_existing_k0_cannot_authorize_selection_of_a_preupgrade_turn(tmp_path, c
     # The incumbent software can write turns after its first K0 domain import. No packing-specific
     # activation has occurred. This matches an existing database when the new software first opens it.
     request = RuntimeFactSourceRequest(root=root, request_id='incumbent', status='ok', phase='final')
-    fact = Path(write_runtime_fact_source(request)) / 'task.json'
+    with kept_files.writable_process_scope(False):
+        fact = Path(write_runtime_fact_source(request)) / 'task.json'
     # Make the ordering deterministic even on filesystems with coarse mtime resolution.
     import os
 

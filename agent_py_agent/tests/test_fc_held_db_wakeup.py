@@ -151,17 +151,20 @@ def test_inbox_writer_resets_timeout_and_changes(database, opens):
 def test_segment_index_independent_commits_share_connection(database, opens):
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
     from agent_py_agent.agent.gateway_parts.runtime_file_retention import _segment_index
+    from agent_py_agent.agent.user_space import kept_files
 
     paths = gateway_paths_from_root(database.parent)
     with _segment_index(paths, write=True):
         pass
     opens.clear()
-    with sqlite_connection_scope(True):
-        for _ in range(2):
-            with _segment_index(paths, write=True) as db, db:
-                assert db.execute("PRAGMA user_version").fetchone() == (2,)
-                db.execute("BEGIN IMMEDIATE")
-        assert len(opens) <= 1
+    try:
+        with sqlite_connection_scope(True):
+            for _ in range(2):
+                with _segment_index(paths, write=True) as db, db:
+                    assert db.execute("SELECT 1 FROM gw_seg_scan WHERE id=1").fetchone() == (1,)
+            assert len(opens) <= 1
+    finally:
+        kept_files.close_connections(paths.root)
 
 
 def test_history_ledger_independent_writes_reuse_in_request(database, opens):
