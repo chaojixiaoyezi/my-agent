@@ -100,7 +100,40 @@ _DISCOVERY_CONFIRMED: OrderedDict[tuple, str] = OrderedDict()
 _DISCOVERY_CONFIRMED_MAX_ENTRIES = 512
 # 进程内已知待核键集合与已结清库身份，与扫描游标同用 _INPROC_SCAN_CURSORS_LOCK。
 _INPROC_PENDING_DEBT: OrderedDict[tuple[str, str], tuple[tuple[int, int], dict[str, int]]] = OrderedDict()
-_INPROC_CLEAN_STATE: OrderedDict[tuple[str, str], tuple[int, int]] = OrderedDict()
+_INPROC_CLEAN_STATE: OrderedDict[tuple[str, str], tuple[tuple[int, int], object, object, float | None]] = OrderedDict()
+_INPROC_TERMINAL_PUBLISHING: dict[tuple[str, str], list] = {}
+
+
+@contextmanager
+def publishing_terminal_projection(root: Path, request_id: str):
+    key = (str(Path(root)), request_id)
+    with _INPROC_SCAN_CURSORS_LOCK:
+        state = _INPROC_TERMINAL_PUBLISHING.get(key)
+        if state is None:
+            _INPROC_TERMINAL_PUBLISHING[key] = [1, False]
+        else:
+            state[0] += 1
+    try:
+        yield
+    finally:
+        fire = False
+        with _INPROC_SCAN_CURSORS_LOCK:
+            state = _INPROC_TERMINAL_PUBLISHING.get(key)
+            if state is not None:
+                state[0] -= 1
+                if state[0] <= 0:
+                    _INPROC_TERMINAL_PUBLISHING.pop(key, None)
+                    fire = bool(state[1])
+        if fire:
+            for waker in _CHANGE_WAKERS.get((key[0], "terminal"), ()):
+                waker()
+            for waker in _CHANGE_WAKERS.get((key[0], "terminal_target"), ()):
+                waker(request_id)
+
+
+def is_terminal_projection_publishing(root: Path, request_id: str) -> bool:
+    with _INPROC_SCAN_CURSORS_LOCK:
+        return (str(Path(root)), request_id) in _INPROC_TERMINAL_PUBLISHING
 
 
 # 函数用途: 取一个库（或库内类别）当前的进程内写代次令牌；首次取时登记一个新令牌。
@@ -851,6 +884,7 @@ class RecoveryPendingIndex:
         self._changed_kinds: dict[str, str] = {}
         self._pending_added: list[tuple[str, str, int]] = []
         self._pending_cleared: list[tuple[str, str, int]] = []
+        self._meta_touched_kinds: set[str] = set()
         if _initial_change is not None:
             self.begin(*_initial_change)
 
@@ -885,12 +919,20 @@ class RecoveryPendingIndex:
                     if identity is not None:
                         note_projection_write((*identity, kind))
                     self._remember_progress(kind, identity, progress)
+            if self._meta_touched_kinds:
+                db_key = _resolved_db_key(self.path)
+                for kind in tuple(self._meta_touched_kinds):
+                    if tx_identity is not None:
+                        note_projection_write((f"{kind}_idle", *tx_identity))
+                    with _INPROC_SCAN_CURSORS_LOCK:
+                        _INPROC_CLEAN_STATE.pop((db_key, kind), None)
             if self._pending_added or self._pending_cleared:
                 self._apply_inproc_pending_changes(tx_identity)
         finally:
             self._changed_kinds.clear()
             self._pending_added.clear()
             self._pending_cleared.clear()
+            self._meta_touched_kinds.clear()
 
     # 函数用途: 复用原快照的 progress_<kind>，外进程写入也能在下一次维护读时复位节拍。
     def _remember_progress(self, kind: str, identity: tuple[int, int] | None, progress: str) -> None:
@@ -922,9 +964,7 @@ class RecoveryPendingIndex:
                 return
             for kind, request_id, progress in self._pending_added:
                 key = (db_key, kind)
-                saved_clean = _INPROC_CLEAN_STATE.get(key)
-                if saved_clean is not None and saved_clean != tx_identity:
-                    _INPROC_CLEAN_STATE.pop(key, None)
+                _INPROC_CLEAN_STATE.pop(key, None)
                 entry = _INPROC_PENDING_DEBT.get(key)
                 if entry is None or entry[0] != tx_identity:
                     debt_map: dict[str, int] = {}
@@ -956,20 +996,43 @@ class RecoveryPendingIndex:
                     if not debt_map:
                         _INPROC_PENDING_DEBT.pop(key, None)
 
-    def _note_inproc_clean(self, kind: str, identity: tuple[int, int] | None) -> None:
+    def _note_inproc_clean(self, kind: str, identity: tuple[int, int] | None, *,
+                           scan_after: float | None = None) -> None:
         if identity is None:
             return
         key = (_resolved_db_key(self.path), kind)
+        if scan_after is not None and not (0 < scan_after - time.time() <= _RECOVERY_FULL_AUDIT_SECONDS):
+            with _INPROC_SCAN_CURSORS_LOCK:
+                _INPROC_CLEAN_STATE.pop(key, None)
+            return
+        kind_token = projection_write_token((*identity, kind))
+        idle_token = projection_write_token((f"{kind}_idle", *identity))
         with _INPROC_SCAN_CURSORS_LOCK:
             entry = _INPROC_PENDING_DEBT.get(key)
             if entry is not None:
                 if entry[0] == identity and entry[1]:
                     return
                 _INPROC_PENDING_DEBT.pop(key, None)
-            _INPROC_CLEAN_STATE[key] = identity
+            scan_entry = _INPROC_SCAN_CURSORS.get(key)
+            if scan_entry is not None and scan_entry[0] == identity and scan_entry[2]:
+                return
+            _INPROC_CLEAN_STATE[key] = (identity, kind_token, idle_token, scan_after)
             _INPROC_CLEAN_STATE.move_to_end(key)
             while len(_INPROC_CLEAN_STATE) > _INPROC_AUDIT_MAX_CURSORS:
                 _INPROC_CLEAN_STATE.popitem(last=False)
+
+    def invalidate_external_directory(self, kind: str) -> None:
+        """外部进程直接改写目录或库后作废进程内已结清与目录确认缓存。"""
+        db_key = _resolved_db_key(self.path)
+        with _INPROC_SCAN_CURSORS_LOCK:
+            clean_entry = _INPROC_CLEAN_STATE.pop((db_key, kind), None)
+            if clean_entry is not None:
+                _WRITE_TOKENS[(f"{kind}_idle", *clean_entry[0])] = object()
+            stale_keys = [k for k in _DISCOVERY_CONFIRMED if len(k) == 2 and k[1] == kind]
+            for k in stale_keys:
+                _DISCOVERY_CONFIRMED.pop(k, None)
+                if k[0] is not None:
+                    _WRITE_TOKENS[(f"{kind}_idle", *k[0])] = object()
 
     def inproc_pending_state(self, kind: str, *, check_identity: bool = False) -> tuple[bool | None, tuple[str, ...]]:
         """返回进程内已知待核状态：(True, ids) 有债，(False, ()) 已确认清零，(None, ()) 未知。"""
@@ -978,10 +1041,25 @@ class RecoveryPendingIndex:
             debt_entry = _INPROC_PENDING_DEBT.get(key)
             debt_identity = debt_entry[0] if debt_entry is not None else None
             debt_ids = tuple(debt_entry[1]) if debt_entry is not None and debt_entry[1] else ()
-            saved_identity = _INPROC_CLEAN_STATE.get(key)
-        if not debt_ids and saved_identity is None:
+            clean_entry = _INPROC_CLEAN_STATE.get(key)
+            scan_entry = _INPROC_SCAN_CURSORS.get(key)
+        if not debt_ids and clean_entry is not None:
+            saved_identity, saved_kind_token, saved_idle_token, saved_scan_after = clean_entry
+            has_active_scan = scan_entry is not None and scan_entry[0] == saved_identity and bool(scan_entry[2])
+            scan_due = (
+                saved_scan_after is not None
+                and not (0 < saved_scan_after - time.time() <= _RECOVERY_FULL_AUDIT_SECONDS)
+            )
+            if (has_active_scan or scan_due
+                    or projection_write_token((*saved_identity, kind)) is not saved_kind_token
+                    or projection_write_token((f"{kind}_idle", *saved_identity)) is not saved_idle_token):
+                with _INPROC_SCAN_CURSORS_LOCK:
+                    if _INPROC_CLEAN_STATE.get(key) is clean_entry:
+                        _INPROC_CLEAN_STATE.pop(key, None)
+                clean_entry = None
+        if not debt_ids and clean_entry is None:
             return None, ()
-        expected_identity = debt_identity if debt_ids else saved_identity
+        expected_identity = debt_identity if debt_ids else clean_entry[0]
         if check_identity:
             try:
                 info = self.path.stat()
@@ -993,7 +1071,7 @@ class RecoveryPendingIndex:
                 with _INPROC_SCAN_CURSORS_LOCK:
                     if _INPROC_PENDING_DEBT.get(key) is debt_entry and debt_entry is not None:
                         _INPROC_PENDING_DEBT.pop(key, None)
-                    if _INPROC_CLEAN_STATE.get(key) == saved_identity:
+                    if _INPROC_CLEAN_STATE.get(key) is clean_entry:
                         _INPROC_CLEAN_STATE.pop(key, None)
                 return None, ()
         if debt_ids:
@@ -1049,6 +1127,10 @@ class RecoveryPendingIndex:
     # LLM: 不重写相同元数据，避免稳态轮询制造无效数据库写入。
     # 函数用途: 单点更新一个游标或维护时间。
     def _set(self, db, key: str, value) -> None:
+        if key.endswith("_receipt"):
+            self._meta_touched_kinds.add("receipt")
+        elif key.endswith("_terminal"):
+            self._meta_touched_kinds.add("terminal")
         db.execute("INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value "
                    "WHERE meta.value!=excluded.value", (key, str(value)))
 
@@ -1475,13 +1557,13 @@ class RecoveryPendingIndex:
                         cached_idle = self._idle_count_for_position(kind, directory, pos, db_id, q_count)
                         if cached_idle is not None:
                             self._remember_kind_idle(proof, pos, cached_idle)
-                            self._note_inproc_clean(kind, db_id)
+                            self._note_inproc_clean(kind, db_id, scan_after=float(pos[5] or 0))
                             return (), cached_idle
                 if snapshot is None:
                     snapshot = self._read_refresh_snapshot(kind, idle_directory=None if audit_due else directory)
             if isinstance(snapshot, tuple) and len(snapshot) == 4 and snapshot[0] == "idle_meta":
                 self._remember_kind_idle(proof, snapshot[1], snapshot[3])
-                self._note_inproc_clean(kind, snapshot[2])
+                self._note_inproc_clean(kind, snapshot[2], scan_after=float(snapshot[1][5] or 0))
                 return (), snapshot[3]
             fetched: list[tuple[tuple[str, int], ...]] = []
             self._refresh_from_snapshot(
@@ -1525,7 +1607,7 @@ class RecoveryPendingIndex:
             idle_count = self._idle_count_for_position(kind, directory, pos, db_id, q_count)
             if idle_count is not None:
                 self._remember_kind_idle(proof, pos, idle_count)
-                self._note_inproc_clean(kind, db_id)
+                self._note_inproc_clean(kind, db_id, scan_after=float(pos[5] or 0))
             return (), idle_count
         with self._read_connection() as db:
             page = self._page(db, kind, after, limit)
@@ -1545,7 +1627,10 @@ class RecoveryPendingIndex:
             count = int(self._get(db, "quarantined_terminal", "0") or "0")
             caught = self._caught_up(db, "terminal")
             if caught:
-                self._note_inproc_clean("terminal", _regular_identity(self.path))
+                pos = self._refresh_position(db, "terminal")
+                db_id = _regular_identity(self.path)
+                if self._idle_count(db, "terminal", self.root / "requests" / "terminal", pos, db_id) is not None:
+                    self._note_inproc_clean("terminal", db_id, scan_after=float(pos[5] or 0))
             return page, (caught, count)
 
     def _idle_count(self, db, kind, directory, position, database_identity) -> int | None:
@@ -1711,11 +1796,12 @@ class RecoveryPendingIndex:
             return False
         with self._read_connection() as db:
             db_id = _regular_identity(self.path)
+            scan_after = float(self._get(db, f"scan_after_{kind}", "0") or 0)
             is_settled = self._caught_up(db, kind) and _discovery_covers(
                 db_id, kind, self._get(db, f"directory_{kind}"), info,
             )
             if is_settled:
-                self._note_inproc_clean(kind, db_id)
+                self._note_inproc_clean(kind, db_id, scan_after=scan_after)
             return is_settled
 
     # LLM: 追平只表示当前已知pending为空且发现页已到EOF，不是业务全部成功的证明。
@@ -1746,6 +1832,12 @@ def record_canonical_change(path: Path, *, blocking: bool = True, deadline: floa
     else:
         return
     RecoveryPendingIndex(root, blocking=blocking, deadline=deadline, _initial_change=(kind, path.stem))
+    if kind == "terminal":
+        with _INPROC_SCAN_CURSORS_LOCK:
+            pub_state = _INPROC_TERMINAL_PUBLISHING.get((str(root), path.stem))
+            if pub_state is not None:
+                pub_state[1] = True
+                return
     # S4-5：登记已提交，唤醒本进程对应维护车道（空载退避中也立即醒来）。
     for waker in _CHANGE_WAKERS.get((str(root), kind), ()):
         waker()
