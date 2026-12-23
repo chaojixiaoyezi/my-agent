@@ -15,8 +15,9 @@ def cleanup_date(last, held_at, current):
     """返回本次日期的预约及原因；同一长停机的保全期从首次看见它算，不随续片滑动。"""
     if last > current:
         return current, 'clock_rollback'
-    # 上次已经保全过，这次照常清：用户多、隔两天以上才轮到一次时，也不会一直只记时、永远不清。
-    if last and held_at == last:
+    # 上次已经保全过，一周内又轮到就照常清：用户多、隔几天才轮到一次时，不会一直只记时、永远不清。
+    # 隔得更久仍可能是日期又被设错，再保全一次。
+    if last and held_at == last and current <= last + 7 * DAY_SECONDS:
         return max(current, last + DAY_SECONDS), 'clock_resume'
     # 现场误设 +400 天已触发过期清理；超过两天只记时，次日再正常清是约定的业务规则。
     if 0 < last < current - 2 * DAY_SECONDS:

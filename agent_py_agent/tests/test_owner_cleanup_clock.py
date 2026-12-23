@@ -103,6 +103,19 @@ def test_legacy_future_marker_replans_from_today_without_reusing_future_cursors(
     assert temporary.exists()
 
 
+def test_a_wrong_date_right_after_a_kept_day_keeps_once_more(owner):
+    seed(owner)
+    snapshot = piece(owner.owner_home_dir / 'memory_archive/snapshots/context_bundles/2027-01-15/turn.md', START + 13 * DAY)
+    temporary = piece(owner.owner_tmp_dir / 'turn.tmp', START + 13 * DAY)
+    assert maintenance.run_owner_retention_if_due(owner, now=START + 13 * DAY).status == 'clock_gap_preserved'
+    wrong = START + 413 * DAY
+    assert maintenance.run_owner_retention_if_due(owner, now=wrong).status == 'clock_gap_preserved'
+    assert snapshot.exists() and temporary.exists()
+    corrected = START + 14 * DAY
+    maintenance.run_owner_retention_if_due(owner, now=corrected)
+    assert snapshot.exists() and temporary.exists()
+
+
 def test_a_person_who_is_reached_every_third_day_is_still_cleaned():
     day, last, held, seen = cleanup_calendar.DAY_SECONDS, 0.0, None, []
     for visit in range(1, 7):
