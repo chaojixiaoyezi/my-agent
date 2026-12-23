@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2175,
+  "count": 2178,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -7594,6 +7594,30 @@
       "unit": "秒",
       "category": "其它",
       "description": "全池轮转之间至少五秒。单户写回提示不改变轮转时刻。"
+    },
+    {
+      "name": "OWNER_STEP_NEXT_PATIENCE_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/owner_steps.py",
+      "value": 1.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "measured: 12-22 一块网络盘上有 50 个用户一起不响应时，每人等 5 秒循环要停 4 分钟，每人 1 秒不到 1 分钟。"
+    },
+    {
+      "name": "OWNER_STEP_PATIENCE_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/owner_steps.py",
+      "value": 5.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "measured: 12-22 本机 1,142 个用户，一步平时不到 0.25 秒；5 秒内回来的慢盘不必换线程。"
+    },
+    {
+      "name": "_LINE_IDLE_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/owner_steps.py",
+      "value": 600.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "measured: 12-22 循环空闲时最长每 60 秒复查一次用户。"
     },
     {
       "name": "_APPROVAL_LEGACY_CHUNK_TAIL_BYTES",

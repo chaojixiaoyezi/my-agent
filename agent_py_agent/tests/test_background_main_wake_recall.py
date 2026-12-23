@@ -852,7 +852,7 @@ def test_process_completion_preserves_patched_status_contract(tmp_path, monkeypa
 def test_thread_tick_planning_reuses_sqlite_and_releases_scope(tmp_path, failure_stage):
     from agent_py_agent.agent.io import sqlite_scope
     from agent_py_agent.cli.gateway_lane_retry import BackgroundLaneRetry
-    from agent_py_agent.cli.gateway_loops import _BackgroundMainSupervisor
+    from agent_py_agent.cli.gateway_loops import _BackgroundMainSupervisor, _owner_steps
 
     database = tmp_path / 'runtime.db'
     initial = sqlite3.connect(database)
@@ -921,8 +921,9 @@ def test_thread_tick_planning_reuses_sqlite_and_releases_scope(tmp_path, failure
     assert submitted_scopes == [None, None]
     assert failures == ([failure_stage, failure_stage] if failure_stage else [])
     retained = list(connections)
-    for connection in retained:
-        assert connection.execute('SELECT 1').fetchone()[0] == 1
+    # 规划连接只属于规划那条线程，在它上面核对还能用。
+    assert _owner_steps(supervisor).run('check', lambda: [
+        connection.execute('SELECT 1').fetchone()[0] for connection in retained]) == [1, 1]
     supervisor._shutdown_control = SimpleNamespace(stop=lambda: None, wait=lambda: None)
     supervisor._executor = supervisor._curator_executor = None
     supervisor.shutdown()

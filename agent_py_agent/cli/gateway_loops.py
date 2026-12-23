@@ -26,6 +26,7 @@ from collections.abc import Callable
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import partial
 from itertools import islice
 from operator import attrgetter
 from pathlib import Path
@@ -89,6 +90,7 @@ from ..agent.gateway_parts.loop_health import (
     loop_health,
 )
 from ..agent.gateway_parts.loop_threads import start_gateway_loop_thread
+from ..agent.gateway_parts.owner_steps import OWNER_STEP_NEXT_PATIENCE_SECONDS, OwnerStepLate, OwnerSteps
 from ..agent.gateway_parts.queue_service import GatewayClaim
 from ..agent.gateway_parts.recovery import (
     ProcessingRecoveryScan,
@@ -4482,6 +4484,15 @@ def _memory_curator_workers(agent: object) -> int:
 
 # LLM: 此混入类只拥有进程内规划及执行槽位；持久会话来源和运行认领仍属于BackgroundMainAgentScheduler及存储层。
 # 类用途: 为单 Gateway 按 owner 公平提交独立的 thread 后台车道。
+# LLM: 只有后台循环的线程使用；一个用户的目录不响应时只留住他自己的线程，见 owner_steps 模块说明。
+# 函数用途: 取得这个后台循环替单个用户读写文件时用的执行者。
+def _owner_steps(supervisor) -> OwnerSteps:
+    steps = getattr(supervisor, "_owner_step_runner", None)
+    if steps is None:
+        steps = supervisor._owner_step_runner = OwnerSteps(getattr(supervisor, "_leave_planner_scopes", None))
+    return steps
+
+
 class _BackgroundOwnerPlannerMixin:
     # LLM: 只读取原store/数据库已声明路径的stat和登记本活动代次；未知或拒读时禁用退避，不扫描正文或创建新权威。
     #   S4-5g：活动代次取登记表的活动时刻（真实入站、到期调度认领），Gateway 自己的周期发现补登记不算新活动；
@@ -4687,7 +4698,8 @@ class _BackgroundOwnerPlannerMixin:
         scopes = self.__dict__.setdefault("_owner_planner_sqlite_scopes", {})
         used_at = self.__dict__.setdefault("_owner_planner_scope_used_at", OrderedDict())
         scope = scopes.get(owner_key)
-        if scope is None or scope.closed:
+        if scope is None or scope.closed or scope.thread is not threading.current_thread():
+            # 换过线程：旧线程的连接由它自己关，这里重开。
             scope = new_persistent_sqlite_scope()
             scopes[owner_key] = scope
         used_at.pop(owner_key, None)
@@ -4703,8 +4715,36 @@ class _BackgroundOwnerPlannerMixin:
 
         scope = getattr(self, "_owner_planner_sqlite_scopes", {}).pop(owner_key, None)
         getattr(self, "_owner_planner_scope_used_at", {}).pop(owner_key, None)
-        if scope is not None:
-            close_persistent_sqlite_scope(scope)
+        if scope is None:
+            return
+        close = partial(close_persistent_sqlite_scope, scope)
+        if scope.thread is threading.current_thread():
+            close()
+            return
+        try:
+            _owner_steps(self).run(("close", id(scope)), close)
+        except OwnerStepLate:
+            pass  # keep: 这个用户的目录没响应，关连接的那一步留在他自己的线程上，回来就关。
+
+    # 函数用途: 换线程时取走旧线程的全部规划连接，返回由旧线程执行的关闭动作。
+    def _leave_planner_scopes(self):
+        from ..agent.runtime_db.sqlite_scope import close_persistent_sqlite_scope
+
+        scopes = self.__dict__.setdefault("_owner_planner_sqlite_scopes", {})
+        left = tuple(scopes.values())
+
+        def close_mine():
+            mine = threading.current_thread()
+            # 迟到的那一步可能在换线程之后才为自己建连接，所以现有的表也看一遍。
+            for key, scope in tuple(scopes.items()):
+                if scope.thread is mine:
+                    del scopes[key]
+                    close_persistent_sqlite_scope(scope)
+            for scope in left:
+                if scope.thread is mine and not scope.closed:
+                    close_persistent_sqlite_scope(scope)
+
+        return close_mine
 
     # LLM: 表只跟随当前owner调度器，60秒未使用即退役；逐owner收集错误后继续清理，最后传播首错。
     # 函数用途: 有界保留当前规划者并释放退出或长期未规划的owner连接。
@@ -5055,16 +5095,27 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                         agent = getattr(getattr(scheduler, "runtime", None), "agent", None)
                         if any(pool.is_agent_pinned(agent) for pool in leased_pools):
                             active_agents.add(id(agent))
-                    pending = self._plan_owner_threads(
+                    pending = _owner_steps(self).run(("plan", owner_key), partial(
+                        self._plan_owner_threads,
                         owner_key,
                         scheduler,
                         owner_limit,
-                        active_threads=active_by_owner.get(owner_key, set()),
+                        active_threads=set(active_by_owner.get(owner_key, ())),
                         active_agents=active_agents,
                         planned_at=planned_at,
                         planned_mono=planned_mono,
                         deadline=plan_deadline,
-                    )
+                    ))
+                    if pending:
+                        # 上一步迟到时，交回的是那时的候选；期间已经在跑的不再交一次。
+                        busy = active_by_owner.get(owner_key, ())
+                        pending = [thread_id for thread_id in pending if str(thread_id) not in busy]
+                except OwnerStepLate:
+                    # 只有他自己等：一秒后再问，结果回来了就接着用。
+                    pending, later = None, time.monotonic() + OWNER_STEP_NEXT_PATIENCE_SECONDS
+                    self.__dict__.setdefault("_owner_next_check_at", {})[owner_key] = later
+                    self.__dict__.setdefault("_owner_signature_probes", {})[owner_key] = later
+                    self.__dict__.setdefault("_owner_plan_signatures", {})[owner_key] = None
                 finally:
                     self._project_owner_readiness(ready, owner_key, time.monotonic())
                 if proof:
@@ -5479,6 +5530,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                 for key in soft_ids:
                     _evict_soft_curator_agent(owner_pool, key, managed_pool=managed_pool)
                 self._retain_owner_planner_scopes(set())
+                _owner_steps(self).close()
 
             try:
                 _cleanup_preserving_error(self._shutdown_scheduler_planning, body_error)
@@ -5958,8 +6010,16 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             activated = set()
             # 只记录两槽预热中的活动；收割、失败或离表时交给规划队列或原复核队列。
             warming = self.__dict__.setdefault("_active_warmups", set())
+            steps, late_checks = _owner_steps(self), self.__dict__.setdefault("_late_owner_checks", {})
+            for key in tuple(late_checks):
+                if not steps.late(("resident", key)):
+                    registry.retry_scheduler_checks((key,), activated=(key,) if late_checks.pop(key) else ())
             arrivals, gone, checks = changes(_OWNER_SYNC_SLICE_COUNT, audit=audit, activated=activated)
             retired = exits.keys() | gone.keys()
+            for identity in tuple(self.__dict__.get("_late_retirements", ())):
+                if not steps.late(("plan", identity)):
+                    self._late_retirements.remove(identity)
+                    retired.add(identity)
             if not hasattr(self, "_retire_lane_counts"):
                 # 旧适配器自行移除在途项；正常车道则在最后一个任务被收割时交接。
                 retired.update(self._retiring_schedulers)
@@ -5992,13 +6052,8 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                 options = {"planner": True} if type(target) is OwnerScopedAgentPool else {}
                 peeked = peek(owner, **options) if callable(peek) else None
                 if not callable(peek) or peeked is not None:
-                    if is_managed:
-                        self._reconcile_managed_owner(managed, owner)
-                    cached_only = getattr(target, "get_cached_only", None)
-                    if peeked is None or not callable(cached_only):
-                        agent = managed.get(owner) if is_managed else pool.get(owner, hard=True, touch=False)
-                    else:
-                        agent = cached_only(owner, hard=True, touch=False, **options)
+                    agent = _owner_steps(self).run(("resident", key), partial(
+                        self._resident_owner_agent, target, owner, is_managed, peeked, options))
                     if agent is not None:
                         if changes is not None:
                             self._attach_owner_scheduler(key, owner, target, agent, active=key in activated)
@@ -6018,6 +6073,10 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                 warmups[key] = self._get_owner_warmup_executor().submit(self._warm_owner, target, owner, is_managed)
                 if changes is not None and key in activated:
                     warming.add(key)
+            except OwnerStepLate:
+                # 他的目录还没响应：原调度器留着不动，等这一步回来再核对。
+                if changes is not None:
+                    self._late_owner_checks[key] = key in activated
             except BackgroundCommitRefused:
                 if changes is not None:
                     registry.retry_scheduler_checks(tuple(checks)[index:], activated=activated)
@@ -6082,6 +6141,14 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             for identity, agent in active.items():
                 self._install_owner_scheduler(identity, agent)
 
+    def _resident_owner_agent(self, target, owner, is_managed, peeked, options):
+        if is_managed:
+            self._reconcile_managed_owner(target, owner)
+        cached_only = getattr(target, "get_cached_only", None)
+        if peeked is None or not callable(cached_only):
+            return target.get(owner) if is_managed else target.get(owner, hard=True, touch=False)
+        return cached_only(owner, hard=True, touch=False, **options)
+
     def _take_pool_exits(self, pool, managed):
         exits = {}
         for target in (pool, managed):
@@ -6128,7 +6195,8 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
     def _install_owner_scheduler(self, identity, agent):
         if identity not in self._owner_schedulers:
             try:
-                self._owner_schedulers[identity] = self._new_owner_scheduler(agent)
+                self._owner_schedulers[identity] = _owner_steps(self).run(
+                    ("scheduler", identity), partial(self._new_owner_scheduler, agent))
             except Exception as exc:
                 logging.getLogger(__name__).warning(
                     "GATEWAY_OWNER_SCHEDULER_INIT_FAILED owner_instance=%x error_type=%s "
@@ -6156,10 +6224,13 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                 if removed is not None:
                     previous, _ = removed
                 self._idle_rotation = (None, 0, math.inf)
-            if identity in busy:
+            planning = _owner_steps(self).late(("plan", identity))
+            if identity in busy or planning:
                 if retiring is not None:
                     # 异步摘除可能已删主表。每个忙实例只保留一项，条目数不超过在途车道。
                     retiring.setdefault(identity, self._owner_schedulers.get(identity, previous))
+                    if planning:
+                        self.__dict__.setdefault("_late_retirements", set()).add(identity)
                 continue
             if retiring is not None:
                 previous = retiring.pop(identity, previous)
@@ -7610,49 +7681,59 @@ def _submit_due_curators(
             continue
         index = (index + 1) % len(candidates)
         examined += 1
-        if (kind != "owner" and _startup_grace_active(supervisor)
-                and not supervisor._curator_has_pending_reason(candidate) and not _skill_learning_pending(candidate)):
+        try:
+            available -= _owner_steps(supervisor).run(
+                ("curator", _curator_candidate_dedup_key(candidate)),
+                partial(_consider_curator_candidate, supervisor, kind, candidate, soft_agent_ids, pool))
+        except OwnerStepLate:
             _ack_curator_candidate(supervisor, candidate, retry=True)
-            continue
-        if kind != "owner":
-            with _curator_state_lock(supervisor):
-                running = id(candidate) in getattr(supervisor, "_curator_inflight", {})
-            if running:
-                _ack_curator_candidate(supervisor, candidate, retry=True)
-                continue
-        agent, is_soft = _resolve_curator_candidate(kind, candidate, pool, supervisor=supervisor)
-        if agent is None:
-            _ack_curator_candidate(supervisor, candidate, retry=True)
-            continue
-        if not _curator_candidate_is_admitted(
-            supervisor,
-            agent,
-            is_soft=is_soft,
-            pool=pool,
-        ):
-            _ack_curator_candidate(supervisor, candidate, retry=is_soft)
-            with _curator_state_lock(supervisor):
-                still_inflight = id(agent) in getattr(supervisor, "_curator_inflight", {})
-            if not still_inflight:
-                _release_curator_pin(supervisor, id(agent))
-                if is_soft:
-                    _evict_soft_curator_agent(
-                        pool,
-                        id(agent),
-                        managed_pool=getattr(supervisor, "_managed_owner_pool", None),
-                    )
-            continue
-        ticket = _ack_curator_candidate(supervisor, candidate, retry=True)
-        _submit_curator_candidate(
-            supervisor,
-            agent,
-            is_soft=is_soft,
-            soft_agent_ids=soft_agent_ids,
-            pool=pool,
-            ticket=ticket,
-        )
-        available -= 1
     return index
+
+
+# 函数用途: 核对一个候选并在准入时提交策展，返回占用的工位数（0 或 1）。
+def _consider_curator_candidate(supervisor, kind, candidate, soft_agent_ids, pool) -> int:
+    if (kind != "owner" and _startup_grace_active(supervisor)
+            and not supervisor._curator_has_pending_reason(candidate) and not _skill_learning_pending(candidate)):
+        _ack_curator_candidate(supervisor, candidate, retry=True)
+        return 0
+    if kind != "owner":
+        with _curator_state_lock(supervisor):
+            running = id(candidate) in getattr(supervisor, "_curator_inflight", {})
+        if running:
+            _ack_curator_candidate(supervisor, candidate, retry=True)
+            return 0
+    agent, is_soft = _resolve_curator_candidate(kind, candidate, pool, supervisor=supervisor)
+    if agent is None:
+        _ack_curator_candidate(supervisor, candidate, retry=True)
+        return 0
+    if not _curator_candidate_is_admitted(
+        supervisor,
+        agent,
+        is_soft=is_soft,
+        pool=pool,
+    ):
+        _ack_curator_candidate(supervisor, candidate, retry=is_soft)
+        with _curator_state_lock(supervisor):
+            still_inflight = id(agent) in getattr(supervisor, "_curator_inflight", {})
+        if not still_inflight:
+            _release_curator_pin(supervisor, id(agent))
+            if is_soft:
+                _evict_soft_curator_agent(
+                    pool,
+                    id(agent),
+                    managed_pool=getattr(supervisor, "_managed_owner_pool", None),
+                )
+        return 0
+    ticket = _ack_curator_candidate(supervisor, candidate, retry=True)
+    _submit_curator_candidate(
+        supervisor,
+        agent,
+        is_soft=is_soft,
+        soft_agent_ids=soft_agent_ids,
+        pool=pool,
+        ticket=ticket,
+    )
+    return 1
 
 
 class _RunningFutureSentinel:

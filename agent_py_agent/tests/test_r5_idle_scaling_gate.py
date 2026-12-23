@@ -45,7 +45,16 @@ def _isolate(patch, root):
     patch.setenv("TMPDIR", str(root))
     patch.setenv("MY_AGENT_GIT_SHA", "0" * 40)  # 构建身份只用合成值，不起 Git。
     patch.setattr(subprocess.Popen, "__init__", _forbid)
-    patch.setattr(threading.Thread, "start", _forbid)
+    start, lines = threading.Thread.start, []
+
+    def only_the_owner_step_line(thread):
+        # 后台循环替用户读目录的那条常驻线程只起一条，见 owner_steps。
+        if not thread.name.startswith("gateway-owner-step") or lines:
+            _forbid()
+        lines.append(thread)
+        start(thread)
+
+    patch.setattr(threading.Thread, "start", only_the_owner_step_line)
     patch.setattr(socket.socket, "connect", _forbid)
     patch.setattr(socket.socket, "bind", _forbid)
     for name in ("fork", "forkpty", "posix_spawn", "posix_spawnp", "system"):
