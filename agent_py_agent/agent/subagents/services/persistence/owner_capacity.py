@@ -2538,12 +2538,15 @@ def initialize_owner_capacity(service):
                                     (_workspace_key(service.workspace),)).fetchone()
             incomplete = db.execute("SELECT 1 FROM cap_projects WHERE complete=0 LIMIT 1").fetchone()
             intents = db.execute("SELECT 1 FROM cap_occupancy WHERE intent IS NOT NULL LIMIT 1").fetchone()
-        has_outbox = service.run_index.has_pending_capacity_outbox()
+        own_lazy_empty = service.run_index.is_lazy_empty()
+        has_outbox = False if own_lazy_empty else service.run_index.has_pending_capacity_outbox()
         has_expired = _has_expired_reservations(directory, min_expires_at=1_000_000_000.0)
+        own_ready = own_lazy_empty or (
+            registered is not None and tuple(registered) == (_index_generation(service.run_index), 1)
+        )
         if (
             discovered
-            and registered is not None
-            and tuple(registered) == (_index_generation(service.run_index), 1)
+            and own_ready
             and not incomplete
             and not intents
             and not has_outbox
@@ -2555,7 +2558,8 @@ def initialize_owner_capacity(service):
             _portable_discovery(projection, first_page_only=True)
         if _capacity_for_workspace(service.workspace.resolve()) != directory:
             service.run_index.bind_capacity_directory(directory)
-        _seed_project_capacity(projection, service.run_index)
+        if not own_lazy_empty:
+            _seed_project_capacity(projection, service.run_index)
     except (OSError, sqlite3.Error, SubagentRunIndexUnavailable, OwnerCapacityUnavailable) as error:
         logger.warning("subagent capacity initialization deferred: %s", type(error).__name__)
     _start_owner_capacity_maintenance(directory, ensure_followup=True)
@@ -3968,10 +3972,13 @@ def reserve_owner_batch(manager: object, *, count: int, run_ids: list[str], caps
         raise ValueError("reservation run IDs exceed the requested slot count")
     clock = time.time() if now is None else float(now)
     own = _workspace_key(manager.workspace)
-    if manager.persistence.run_index.is_lazy_empty():
+    was_lazy_empty = manager.persistence.run_index.is_lazy_empty()
+    if was_lazy_empty:
         manager.persistence.run_index.ensure_initialized()
     if _is_cap_lazy_empty(directory):
         initialize_owner_capacity(manager.persistence)
+    elif was_lazy_empty:
+        _seed_project_capacity(_capacity_index(directory), manager.persistence.run_index)
     project_generation = _index_generation(manager.persistence.run_index)
     required_project = (own, project_generation)
     creator_pid = os.getpid()
@@ -4072,7 +4079,11 @@ def owner_active_count(manager: object) -> int | None:
     if manager.persistence.run_index.is_lazy_empty() and _is_cap_lazy_empty(directory):
         return 0
     ledger = _read_ledger(directory)
-    required_project = (_workspace_key(manager.workspace), _index_generation(manager.persistence.run_index))
+    required_project = (
+        None
+        if manager.persistence.run_index.is_lazy_empty()
+        else (_workspace_key(manager.workspace), _index_generation(manager.persistence.run_index))
+    )
     active, reserved = _read_capacity_snapshot(
         directory, lambda db: _owner_occupancy(
             db, ledger, exclude=_BOUND_RESERVATION.get(), required_project=required_project,
