@@ -15,7 +15,10 @@ from ..gateway_parts.io import (
 )
 from ..runtime_errors import DataCorruptionError
 from .models import GuidanceEntry, MessageLogEntry
-from .store_guidance_ledger import GuidanceLedger
+from .store_guidance_ledger import (
+    GuidanceLedger,
+    list_kept_or_dir_json_paths,
+)
 from .store_guidance_submission import GuidanceSubmissions
 
 
@@ -159,8 +162,7 @@ class GuidanceAcknowledgements:
             if not key:
                 continue
             receipt_path = self.storage.guidance_dedupe_path(key)
-            transition = receipt_path.with_name(f".{receipt_path.name}.transition")
-            with locked_file_transition(transition):
+            with self.ledger.receipt_guard(receipt_path):
                 receipt = self.ledger.read_receipt(receipt_path)
                 from .guidance_reply_obligations import register
 
@@ -227,7 +229,7 @@ class GuidanceAcknowledgements:
     def repair_locked(self, turn_id: str) -> int:
         turn_digest = hashlib.sha256(turn_id.encode("utf-8")).hexdigest()
         errors = 0
-        for path in sorted((self.storage.guidance_ack_batches_dir / turn_digest).glob("*.json")):
+        for path in list_kept_or_dir_json_paths(self.storage.guidance_ack_batches_dir / turn_digest):
             try:
                 report = read_json_file_report(path, context="conversation.guidance_ack_batch.read")
                 payload = report.payload

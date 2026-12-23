@@ -24,8 +24,11 @@ from ..gateway_parts.io import (
     try_existing_file_transition_at,
 )
 from ..memory_store.retired_thread_journal import iter_retired_threads, retired_thread_state
+from ..runtime_db.repository import RuntimeRepository
 from ..runtime_errors import DataCorruptionError
+from ..user_space import kept_files
 from ..user_space.directory_paging import directory_page
+from ..user_space.kept_file_families import resolve_kept_dir_ref
 from ..user_space.storage_lanes import (
     STORAGE_LANE_CURSOR_MAX_BYTES,
     STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT,
@@ -109,7 +112,7 @@ class _LedgerPass:
         self.run_write = run_write
         self.result = _receipt({}) if receipt is None else receipt
         self.budget = budget
-        self.anchor = os.lstat(self.root)
+        self.anchor = os.lstat(self.root) if os.path.lexists(self.root) else None
 
     # LLM: 逐级lstat而不是resolve；目录或叶不是预期类型时抛保护，不跟随另一owner的路径。
     # 函数用途: 返回owner内叶信息，明确不存在才返回None。
@@ -128,7 +131,7 @@ class _LedgerPass:
                 return None
             if not stat.S_ISDIR(info.st_mode):
                 raise _Keep("unsafe_path")
-        if (self.anchor.st_dev, self.anchor.st_ino) != (os.lstat(self.root).st_dev, os.lstat(self.root).st_ino):
+        if self.anchor is not None and (self.anchor.st_dev, self.anchor.st_ino) != (os.lstat(self.root).st_dev, os.lstat(self.root).st_ino):
             raise _Keep("root_changed")
         try:
             info = os.lstat(path)
@@ -144,6 +147,25 @@ class _LedgerPass:
     # LLM: 单个JSON读取也服从字节/时间封顶；解析器不迁移；读取期间换inode或内容则保护。
     # 函数用途: 读一个安全普通JSON文件并计量，坏内容与缺失分开返回。
     def read(self, path, context):
+        if kept_files.active_ref(path) is not None:
+            found = kept_files.read_with_stat(path)
+            if found is None:
+                return None, None
+            raw_bytes, st = found
+            if st.st_size > STORAGE_LANE_SLICE_BYTES:
+                raise _Keep("oversize")
+            if self.budget is not None:
+                if self.budget.remaining_ms() <= 0 or self.result["bytes"] + st.st_size > self.budget.max_bytes:
+                    raise _SliceEnd
+            report = read_json_object_report(path, context=context)
+            self.result["bytes"] += st.st_size
+            try:
+                latest_st = kept_files.stat(path)
+            except FileNotFoundError:
+                raise _Keep("changed") from None
+            if latest_st != st:
+                raise _Keep("changed")
+            return (None if report.load_error is not None else report.payload), st
         info = self.info(path)
         if info is None:
             return None, None
@@ -162,6 +184,17 @@ class _LedgerPass:
     # LLM: 只在成功unlink后计物理释放；ENOENT是已消失而不是本片删除，其他错误原样传播。
     # 函数用途: 再核身份后删除单个普通文件。
     def unlink(self, path, expected):
+        if kept_files.active_ref(path) is not None:
+            found = kept_files.read_with_stat(path)
+            if found is None:
+                return
+            latest_st = found[1]
+            if latest_st != expected:
+                raise _Keep("changed")
+            if kept_files.remove(path, missing_ok=True):
+                self.result["deleted_items"] += 1
+                self.result["freed_bytes"] += latest_st.st_size
+            return
         latest = self.info(path)
         if latest is None:
             return
@@ -405,6 +438,7 @@ class _LedgerPass:
     # 函数用途: 退休一个已清空回收站线程的已结算guidance侧记录。
     def guidance(self, name, thread_ids, verify):
         path = self.storage.guidance_dedupe_dir / name
+        is_kept = kept_files.active_ref(path) is not None
         receipt, _ = self.guidance_record(path, thread_ids)
         if not verify(receipt):
             raise _Keep("journal_changed")
@@ -412,26 +446,47 @@ class _LedgerPass:
         if turn:
             digest = hashlib.sha256(turn.encode("utf-8")).hexdigest()
             for directory in (self.storage.guidance_submission_batches_dir, self.storage.guidance_ack_batches_dir):
-                if self.info(directory / digest, directory=True) is not None:
+                batch_dir = directory / digest
+                if kept_files.active_dir(batch_dir) is not None:
+                    if kept_files.listing(batch_dir, "*.json", page_size=1):
+                        self.result["skipped"]["guidance_batches"] += 1
+                elif self.info(batch_dir, directory=True) is not None:
                     self.result["skipped"]["guidance_batches"] += 1
 
         # LLM: 原精确回合锁保护同回合提交/确认；每次仅持一个receipt锁，读完所有索引后再逐个删。
         # 函数用途: 复读并按引用到权威的顺序执行guidance退休。
         def operation():
+            from .store_guidance_ledger import GuidanceLedger
+
+            ledger = GuidanceLedger(self.storage) if is_kept else None
             with ExitStack() as locks:
-                if turn:
-                    turn_lock = self.storage.guidance_turn_index_dir / ("." + hashlib.sha256(turn.encode("utf-8")).hexdigest() + ".transition")
-                    self.info(turn_lock)
-                    locks.enter_context(locked_file_transition(turn_lock, blocking=False))
-                receipt_lock = path.with_name("." + path.name + ".transition")
-                self.info(receipt_lock)
-                locks.enter_context(locked_file_transition(receipt_lock, blocking=False))
+                if is_kept:
+                    assert ledger is not None
+                    if turn:
+                        locks.enter_context(ledger.turn_guard(turn, blocking=False))
+                    locks.enter_context(ledger.receipt_guard(path, blocking=False))
+                else:
+                    if turn:
+                        turn_lock = self.storage.guidance_turn_index_dir / ("." + hashlib.sha256(turn.encode("utf-8")).hexdigest() + ".transition")
+                        self.info(turn_lock)
+                        locks.enter_context(locked_file_transition(turn_lock, blocking=False))
+                    receipt_lock = path.with_name("." + path.name + ".transition")
+                    self.info(receipt_lock)
+                    locks.enter_context(locked_file_transition(receipt_lock, blocking=False))
                 current, info = self.guidance_record(path, thread_ids)
                 if current.to_dict() != receipt.to_dict():
                     raise _Keep("changed")
                 _, references = self.guidance_references(current)
                 if not verify(current):
                     raise _Keep("journal_changed")
+                if is_kept:
+                    kept_ref = kept_files.active_ref(path)
+                    assert kept_ref is not None
+                    with kept_files.transaction(kept_ref.root, scope="user", durable=True):
+                        for reference, reference_info in references:
+                            self.unlink(reference, reference_info)
+                        self.unlink(path, info)
+                    return "retired"
                 for reference, reference_info in references:
                     self.unlink(reference, reference_info)
                 self.unlink(path, info)
@@ -477,9 +532,39 @@ class _LedgerPass:
         return self.run_write(operation)
 
 
+def _kept_directory_page(directory: Path, cursor: dict, limit: int) -> tuple[list[str], dict, bool]:
+    dir_ref = resolve_kept_dir_ref(directory)
+    if dir_ref is None:
+        return [], {}, True
+    prefix = dir_ref.key_prefix
+    upper = (prefix[:-1] + chr(ord(prefix[-1]) + 1)) if prefix else None
+    after_leaf = cursor.get("kept_after", "") if isinstance(cursor, dict) and isinstance(cursor.get("kept_after"), str) else ""
+    after_key = (prefix + after_leaf) if after_leaf else ""
+    repo = RuntimeRepository(kept_files.db_path_for_root(dir_ref.root, "user"))
+    with repo._kept_read_connection() as conn:
+        if upper is not None:
+            rows = conn.execute(
+                "SELECT key FROM kept_files WHERE family=? AND key >= ? AND key < ? AND key > ? "
+                "ORDER BY key LIMIT ?",
+                (dir_ref.family.name, prefix, upper, after_key, limit + 1),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT key FROM kept_files WHERE family=? AND key > ? ORDER BY key LIMIT ?",
+                (dir_ref.family.name, after_key, limit + 1),
+            ).fetchall()
+    has_more = len(rows) > limit
+    selected = rows[:limit]
+    names = [str(row[0])[len(prefix):] for row in selected if "/" not in str(row[0])[len(prefix):]]
+    next_scan = {"kept_after": str(selected[-1][0])[len(prefix):]} if selected and has_more else {}
+    return names, next_scan, not has_more
+
+
 # LLM: 目录逐级no-follow复核，窗口只保留有限名称；不递归、不建立第二份索引。
 # 函数用途: 读取续点之后的一片JSON名称。
 def _window(scope, directory, cursor, limit):
+    if kept_files.active_dir(directory) is not None:
+        return _kept_directory_page(directory, cursor, limit)
     if scope.info(directory, directory=True) is None:
         return [], {}, True
     # The journal may already use half the receipt; keep room for the independent monitor page.
@@ -655,7 +740,8 @@ def _maintain_ledger_retirement_page(request: StorageLaneRequest, *, roots: tupl
         if root not in scopes:
             scopes[root] = _LedgerPass(ConversationStorage(root, initialize=False), request.now, request.run_write,
                 owner=owner, receipt=result, budget=budget)
-            scopes[root].info(root, directory=True)
+            if kept_files.active_dir(scopes[root].storage.guidance_dedupe_dir) is None or os.path.lexists(root):
+                scopes[root].info(root, directory=True)
         return scopes[root]
 
     while not budget.exhausted(result["items"], result["bytes"]):

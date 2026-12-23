@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from ..common.json_io import check_io_deadline, write_private_text_file_atomic_unlocked
@@ -23,6 +24,40 @@ from .store_guidance_records import (
 )
 from .store_io import unlink_quietly
 from .store_layout import ConversationStorage
+
+_KEPT_FILES_MOD = None
+
+
+def _kept_files():
+    global _KEPT_FILES_MOD
+    if _KEPT_FILES_MOD is None:
+        from ..user_space import kept_files as mod
+        _KEPT_FILES_MOD = mod
+    return _KEPT_FILES_MOD
+
+
+def path_exists_kept_or_file(path: Path) -> bool:
+    kept = _kept_files()
+    if kept.active_ref(path) is not None:
+        return kept.exists(path)
+    return path.exists()
+
+
+def remove_kept_or_file(path: Path) -> None:
+    kept = _kept_files()
+    if kept.active_ref(path) is not None:
+        kept.remove(path, missing_ok=True)
+        return
+    unlink_quietly(path)
+
+
+def list_kept_or_dir_json_paths(directory: Path) -> list[Path]:
+    kept = _kept_files()
+    if kept.active_dir(directory) is not None:
+        return [directory / name for name in kept.listing(directory, "*.json")]
+    if not directory.is_dir():
+        return []
+    return sorted(directory.glob("*.json"))
 
 
 # LLM: 维护回执与队列、索引投影；读取可能执行显式迁移，修改须核对幂等及崩溃恢复测试。
@@ -43,6 +78,15 @@ class GuidanceLedger:
     # 函数用途: 原子发布规范回执并在同一原锁内维护pending投影。
     def write_receipt(self, path, payload, *, writer=None, blocking=True, deadline=None):
         options = {} if blocking and deadline is None else {"blocking": blocking, **({} if deadline is None else {"deadline": deadline})}
+        kept = _kept_files()
+        ref = kept.active_ref(path)
+        if ref is not None and (writer is None or writer is write_json_file_atomic):
+            check_io_deadline(deadline)
+            with kept.transaction(ref.root, scope="user", durable=True):
+                write_json_file_atomic(path, payload, **options)
+                self.repair_projections(GuidanceOnceReceipt.from_dict(payload), **options)
+            check_io_deadline(deadline)
+            return
         marker = self._pending.dirty_path(path)
         check_io_deadline(deadline)
         write_private_text_file_atomic_unlocked(marker, json.dumps({"receipt": str(path)}), replace_once=True)
@@ -57,6 +101,20 @@ class GuidanceLedger:
     def delivered_at(self, guidance_id, *, blocking=True, deadline=None):
         return self._pending.delivered(guidance_id, blocking=blocking, deadline=deadline)
 
+    # 函数用途: 为单条 guidance 回执提供进程内有序锁与数据库乐观版本作用域，登记类启用时不落伴生锁文件。
+    @contextmanager
+    def receipt_guard(self, receipt_path: Path, *, blocking: bool = True):
+        kept = _kept_files()
+        if kept.active_ref(receipt_path) is not None:
+            lock_key = receipt_path.with_name(f"__transition_{receipt_path.name}")
+            with locked_file_transition(lock_key, blocking=blocking), kept.locked_path_scope(receipt_path):
+                yield
+            return
+        transition = receipt_path.with_name(f".{receipt_path.name}.transition")
+        lock_options = {} if blocking else {"blocking": False}
+        with locked_file_transition(transition, **lock_options):
+            yield
+
     # LLM: GuidanceLedger：运行循环与终态结算共用精确回合锁；不得改变与 Gateway 外锁、回执锁的获取顺序。
     # 函数用途: 返回一个精确活动回合的补充消息状态转换锁。
     def turn_guard(self, expected_turn_id: str, *, blocking: bool = True):
@@ -64,6 +122,10 @@ class GuidanceLedger:
         if not turn_id:
             raise ValueError("guidance turn transition requires expected_turn_id")
         digest = hashlib.sha256(turn_id.encode("utf-8")).hexdigest()
+        kept = _kept_files()
+        turn_probe = self.storage.guidance_turn_index_dir / digest / "__turn_transition.json"
+        if kept.active_ref(turn_probe) is not None:
+            return locked_file_transition(turn_probe, blocking=blocking)
         return locked_file_transition(
             self.storage.guidance_turn_index_dir / f".{digest}.transition", blocking=blocking
         )
@@ -82,7 +144,7 @@ class GuidanceLedger:
         if report.load_error is not None:
             raise DataCorruptionError(f"conversation guidance receipt is unreadable: {path.name}")
         if not report.payload:
-            if path.exists():
+            if path_exists_kept_or_file(path):
                 raise DataCorruptionError(
                     f"conversation guidance receipt is empty or invalid: {path.name}"
                 )
@@ -201,7 +263,7 @@ class GuidanceLedger:
         for old_turn in _guidance_rebound_from_turn_ids(receipt):
             check_io_deadline(deadline)
             if old_turn and old_turn != current_turn:
-                unlink_quietly(
+                remove_kept_or_file(
                     self.storage.guidance_turn_index_path(old_turn, receipt.dedupe_key)
                 )
 
@@ -232,8 +294,7 @@ class GuidanceLedger:
                 raise DataCorruptionError(f"conversation guidance {label} receipt key conflicts")
             seen_keys.add(dedupe_key)
             receipt_path = self.storage.guidance_dedupe_path(dedupe_key)
-            transition = receipt_path.with_name(f".{receipt_path.name}.transition")
-            with locked_file_transition(transition):
+            with self.receipt_guard(receipt_path):
                 receipt = self.read_receipt(receipt_path)
                 metadata = (
                     receipt.entry.metadata
