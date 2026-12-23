@@ -21,15 +21,19 @@ from pathlib import Path
 
 from ..common.nofollow_fs import ensure_private_dir, tighten_private_dir
 from ..io.readonly_sqlite import ProjectionReadUnavailableError, readonly_sqlite_connection
-from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, sqlite_error_details
-from ..io.sqlite_probe import require_plain_sqlite_files
+from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, TrackedSQLiteConnection, sqlite_error_details
+from ..io.sqlite_probe import lowest_free_descriptor, require_plain_sqlite_files
 from ..io.sqlite_schema import schema_fingerprint, schema_is_current, stamp_schema
 from ..io.sqlite_scope import (
     ensure_private_sqlite_birth,
+    owns_connection_scope,
     scoped_connection,
+    shareable_open_requested,
     sqlite_connection_factory,
 )
-from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred, suppress_close_checkpoint
+from ..runtime_db.recovery_guard import (
+    RuntimeDatabaseDeferred, current_sqlite_wakeup, parked_runtime_facts, suppress_close_checkpoint,
+)
 from ..settings.defaults import MAX_GATEWAY_CONVERSATION_STATUS_WAIT_SECONDS
 from .body_chunks import BODY_SCHEMA_SQL, body_folder_private, body_table_locations
 from .diagnostics import LocalStoreConnectionTimingStack, local_store_stage
@@ -425,7 +429,14 @@ class LocalStoreSchemaMixin:
         _private_sqlite_files(self.db_path, create=True)
         fresh = os.stat(self.db_path).st_size == 0
         timeout = _LOCAL_CONNECTION_TIMEOUT.get()
-        conn = sqlite3.connect(self.db_path, timeout=timeout, factory=sqlite_connection_factory())
+        shareable = shareable_open_requested(self.db_path)
+        if shareable:
+            # 停放只转移无事务、无在用游标的连接。跨线程不得留创建线程的语句缓存。
+            facts, near = parked_runtime_facts(self.db_path), lowest_free_descriptor()
+            conn = sqlite3.connect(self.db_path, timeout=timeout, factory=TrackedSQLiteConnection,
+                                   check_same_thread=False, cached_statements=0)
+        else:
+            conn = sqlite3.connect(self.db_path, timeout=timeout, factory=sqlite_connection_factory())
         try:
             # 最后一条短连接关闭也只还资源。回填仍由 SQLite 自动检查点和显式维护负责。
             suppress_close_checkpoint(conn)
@@ -449,6 +460,9 @@ class LocalStoreSchemaMixin:
                 if self._ensure_schema(conn, _local_schema_fingerprint(self.enable_fts)):
                     logger.warning("SQLITE_SCHEMA_REINSTALLED store=local_store path=%s", self.db_path)
             _private_sqlite_files(self.db_path)
+            if shareable:
+                conn._cross_thread_shareable = True
+                conn._shareable_facts, conn._header_fd_near = facts, near
             return conn
         except BaseException as exc:
             _retire_local_connection(conn, exc)
@@ -487,9 +501,21 @@ class LocalStoreSchemaMixin:
             with local_store_stage("local_store_connection_acquire_ms"):
                 timeout = _LOCAL_CONNECTION_TIMEOUT.get()
                 deadline = time.monotonic() + timeout
+                # 只为托管请求保留热页。离线检查、独立工具与维护的短连接寿命不变。
+                reuse = os.name == "posix" and self._operations_elsewhere and owns_connection_scope()
+
+                def prepare(db):
+                    wakeup = current_sqlite_wakeup()
+                    if wakeup is None or vars(state).get("verified_wakeup") is not wakeup:
+                        _private_sqlite_files(self.db_path)
+                        state.verified_wakeup = wakeup
+                    db.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}").close()
+
                 conn = resources.enter_context(_shadow_aware_connection(self.db_path, lambda: scoped_connection(
                     self.db_path, False, self._connect, rebuild_projection=self._operations_elsewhere and self._start_empty,
-                    admission_wait_seconds=timeout, database_deadline=deadline)))
+                    admission_wait_seconds=timeout, database_deadline=deadline,
+                    shared=(LocalStoreSchemaMixin, self.enable_fts) if reuse else None,
+                    prepare=prepare if reuse else None)))
             yield conn
 
     # 托管执行的用户，操作账在 runtime.db，对话在会话目录；这里是检索记录、工具正文和任务投影，文件丢了本来就从空库开始。
