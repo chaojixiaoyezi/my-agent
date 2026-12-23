@@ -42,10 +42,17 @@ from ..io.readonly_sqlite import (
     _projection_directory,
     _regular_identity,
     _verify_sidefiles,
+    projection_writer_directory,
     readonly_sqlite_connection,
 )
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
-from ..io.sqlite_scope import connect_projection_sqlite, ensure_private_sqlite_birth
+from ..io.sqlite_scope import (
+    connect_projection_sqlite,
+    ensure_private_projection_birth,
+    ensure_private_sqlite_birth,
+    projection_writer_lease,
+    sqlite_lane_read_scope,
+)
 from ..local_storage import cold_segment_engine
 from ..runtime_errors import DataCorruptionError
 from ..user_space.directory_paging import directory_page
@@ -901,15 +908,21 @@ def _segment_index(paths, *, write=False, deadline=None, wait_for_index: bool = 
     check_io_deadline(deadline)
     if not write:
         archived = _present(index.parent / "segments")
-        if not archived and not _present(index):
+        try:
+            index_size = index.lstat().st_size
+        # absent: 文件不存在才按未建索引处理；有旧段仍重建，其他读取错误照常上抛。
+        except FileNotFoundError:
+            index_size = None
+        if not archived and index_size is None:
             yield None
             return
         try:
-            if archived and (not _present(index) or index.lstat().st_size == 0):
+            if archived and index_size in (None, 0):
                 with _segment_index(paths, write=True):
                     pass
-            with _archive_index_connection(index, readonly_sqlite_connection, deadline=deadline,
-                                           wait_for_index=wait_for_index) as db:
+            with sqlite_lane_read_scope(), _archive_index_connection(
+                index, readonly_sqlite_connection, deadline=deadline, wait_for_index=wait_for_index,
+            ) as db:
                 yield db
         except sqlite3.Error as exc:
             code = getattr(exc, "sqlite_errorcode", 0) & 0xff
@@ -921,15 +934,18 @@ def _segment_index(paths, *, write=False, deadline=None, wait_for_index: bool = 
         check_io_deadline(deadline)
         return
     os.close(open_directory_beneath(paths.root, ("archive",), create=True, require_dir_fd=True))
-    with _projection_directory(index, read_only=True, require_private_directory=False) as (parent, verify):
+    with projection_writer_directory(index, read_only=True, require_private_directory=False) as (
+            parent, verify, before_open):
         _verify_sidefiles(index, transient_unlinked=True)
         identity = _regular_identity(index, require_owner=True)
         if identity is None:
-            ensure_private_sqlite_birth(index, parent_fd=parent)
+            ensure_private_projection_birth(index, parent_fd=parent)
             identity = _regular_identity(index, require_owner=True)
         timeout = (max(0, min(_ARCHIVE_INDEX_LOCK_WAIT_SECONDS, deadline - time.monotonic()))
                    if deadline is not None else _ARCHIVE_INDEX_LOCK_WAIT_SECONDS)
-        with closing(connect_projection_sqlite(index, timeout=timeout, budgeted=True)) as db:
+        writer = (projection_writer_lease(index, timeout=timeout, opener=_segment_index, before_open=before_open)
+                  if os.name == "posix" else closing(connect_projection_sqlite(index, timeout=timeout, budgeted=True)))
+        with writer as db:
             verify()
             if not identity or _regular_identity(index, require_owner=True) != identity:
                 raise DataCorruptionError("gateway_terminal_segment_index_replaced")

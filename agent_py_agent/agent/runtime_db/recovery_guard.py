@@ -26,7 +26,15 @@ _STAT_BY_DIR_FD = os.stat in os.supports_dir_fd
 
 T = TypeVar("T")
 _EXCLUSIVE = ContextVar("runtime_database_exclusive", default=None)
-_CONNECTIONS = threading.local()
+
+
+class _ThreadConnections(threading.local):
+    intent_samples: dict[Path, object] | None = None
+
+
+_CONNECTIONS = _ThreadConnections()
+# 只有本进程发表或清理恢复意图时才换令牌。跨进程变化在下一次唤醒重新取样。
+_INTENT_REVISION = object()
 _HELD_CONNECTIONS = {}
 _HELD_FEED = GaugeFeed()
 _HELD_LOCK = threading.Lock()
@@ -37,6 +45,9 @@ _UNGATED_OPENINGS: Counter[Path] = Counter()
 # S3-11a：跨线程停放的受守护连接，键为 (库绝对路径, 是否只读, 开启方标签)，值为后进先出的登记记录列表。
 #   停放中的记录不属于任何线程（不在任何线程的 _CONNECTIONS 里），仍留在 _HELD_CONNECTIONS 里按闲置计入 /status。
 _PARKED = OrderedDict()
+# 仅活跃作用域持有引用，最后一个使用者离开时关闭该模式唯一的空闲读连接。
+_READER_USERS = Counter()
+_OPENING_READERS = Counter()
 # 在同一把 _PARKED_LOCK 下维护“库路径 -> 分组键表”与“库路径 -> 精确停放连接数”，避免持全局锁线性扫描 _PARKED。
 _PARKED_BY_PATH: dict[Path, dict[tuple, None]] = {}
 _PARKED_PATH_COUNTS: dict[Path, int] = {}
@@ -106,10 +117,12 @@ def _parked_pop_path_locked(path: Path) -> list:
 def _after_fork():
     global _HELD_FEED, _HELD_LOCK, _PARKED, _PARKED_BY_PATH, _PARKED_PATH_COUNTS
     global _PARKED_LRU, _PARKED_LOCK, _UNCLOSED_PARKED, _UNCLOSED_RETIREMENT_CURSOR
-    global _EXCLUSIVE_PATHS, _UNGATED_OPENINGS
+    global _EXCLUSIVE_PATHS, _UNGATED_OPENINGS, _READER_USERS, _OPENING_READERS
     _HELD_LOCK = threading.Lock()
     _HELD_FEED = GaugeFeed()
-    _EXCLUSIVE_PATHS, _UNGATED_OPENINGS = {}, Counter()
+    _EXCLUSIVE_PATHS, _UNGATED_OPENINGS, _READER_USERS = {}, Counter(), Counter()
+    _OPENING_READERS = Counter()
+    _CONNECTIONS.intent_samples = None
     _INHERITED_PARKED.extend((_PARKED, _UNCLOSED_PARKED))
     _PARKED, _PARKED_LRU, _UNCLOSED_PARKED = OrderedDict(), OrderedDict(), []
     _PARKED_BY_PATH, _PARKED_PATH_COUNTS = {}, {}
@@ -408,7 +421,35 @@ def _intent_path(path):
     return _path(path).with_name(Path(path).name + ".recovery-intent.json")
 
 
+@contextmanager
+def sqlite_wakeup(enabled=True):
+    """同一线程的一次请求、车道拍或步骤共享无意图的观测。嵌套不延长寿命。"""
+    previous = _CONNECTIONS.intent_samples
+    if os.name != "posix" or (enabled and previous is not None):
+        yield
+        return
+    _CONNECTIONS.intent_samples = {} if enabled else None
+    try:
+        yield
+    finally:
+        _CONNECTIONS.intent_samples = previous
+
+
 def runtime_db_recovery_pending(path, *, parent_fd: int | None = None):
+    samples = _CONNECTIONS.intent_samples
+    if samples is None or _EXCLUSIVE.get() is not None:
+        return _intent_present(path, parent_fd)
+    key = path if isinstance(path, Path) and path.is_absolute() else _path(path)
+    revision = _INTENT_REVISION
+    if samples.get(key) is revision:
+        return False
+    if _intent_present(key, parent_fd):
+        return True
+    samples[key] = revision
+    return False
+
+
+def _intent_present(path, parent_fd):
     if parent_fd is not None and _STAT_BY_DIR_FD:
         try:
             os.stat(Path(path).name + ".recovery-intent.json", dir_fd=parent_fd, follow_symlinks=False)
@@ -474,6 +515,7 @@ def ungated_opening_in_progress(path) -> bool:
 
 def request_runtime_db_recovery(path, *, reason=None):
     """意图跨进程持久保留；失败的 EX 不清除它，也不借 TTL 推断执行体死亡。"""
+    global _INTENT_REVISION
     intent = _intent_path(path)
     try:
         with json_io.locked_json_path(intent, blocking=False):
@@ -484,6 +526,9 @@ def request_runtime_db_recovery(path, *, reason=None):
                 json_io.write_private_json_file_atomic_unlocked(intent, payload)
     except BlockingIOError as error:
         raise RuntimeDatabaseDeferred("recovery_intent_busy") from error
+    finally:
+        # 原子替换后的同步失败也可能已发表，不能让先前的无意图观测继续生效。
+        _INTENT_REVISION = object()
 
 
 def runtime_db_recovery_requested_for(path, reason: str) -> bool:
@@ -538,7 +583,7 @@ def runtime_db_generation_guard(
     path: Path, *, exclusive: bool = False, blocking: bool = False, create_intent: bool = True,
     readonly_parent_fd: int | None = None, readonly_existing: bool = False, consume_intent: bool = False,
     readonly_deadline: float | None = None,
-) -> ContextManager[None]:
+) -> ContextManager[int]:
     """锁侧车永不换 inode；各平台以 SH 保连接、EX 证明恢复前已排空。"""
     path = _path(path)
     owner = (os.getpid(), threading.current_thread())
@@ -547,7 +592,7 @@ def runtime_db_generation_guard(
         # 同一 EX 内的 salvage 子连接仍持有同一 open-file-description，外层退出也不能提前解锁。
         descriptor = os.dup(active[2])
         try:
-            yield
+            yield descriptor
         finally:
             os.close(descriptor)
         return
@@ -616,7 +661,7 @@ def runtime_db_generation_guard(
         elif runtime_db_recovery_pending(path, parent_fd=readonly_parent_fd):
             raise RuntimeDatabaseDeferred("recovery_pending")
         with ungated_openings_refused(path) if exclusive else nullcontext():
-            yield
+            yield descriptor
         completed = True
     finally:
         if token is not None:
@@ -661,7 +706,7 @@ def guarded_runtime_connect(
             path, readonly_parent_fd=readonly_parent_fd, readonly_existing=readonly,
             readonly_deadline=readonly_deadline,
         ) if generation_present else nullcontext())
-        guard.__enter__()
+        descriptor = guard.__enter__()
     except BaseException:
         capacity.release()
         raise
@@ -689,6 +734,8 @@ def guarded_runtime_connect(
             capacity.release()
         raise
     capacity.opened()
+    if readonly and readonly_parent_fd is not None:
+        conn._generation_fd = descriptor
     return _register_runtime_connection(path, conn, guard, capacity, readonly=readonly)
 
 
@@ -839,11 +886,21 @@ def retire_idle_runtime_connections(path):
     S3-11a：同时关闭该库在跨线程停放栈里的全部连接（任何线程都能关），并使该库停放代次加一。
     """
     retire_parked_runtime_connections(_path(path))
-    return retire_local_idle_runtime_connections(path)
+    return _retire_thread_idle(path)
 
 
 def retire_local_idle_runtime_connections(path):
-    """只退役当前线程持有的同库闲置项；读门发现恢复意图不接管其它线程或停放栈。"""
+    """读门在进入投影层前也可能看到恢复意图，收齐同库的空闲读模式，保留其它线程的写租期。"""
+    path = _path(path)
+    with _PARKED_LOCK:
+        readers = [_parked_pop_locked(key) for key in tuple(_PARKED_BY_PATH.get(path, ()))
+                   if _PARKED[key][-1]["readonly"]]
+    for record in readers:
+        _close_parked_quietly(record)
+    return _retire_thread_idle(path)
+
+
+def _retire_thread_idle(path):
     group = _records()[1].get(_path(path), {})
     for record in tuple(group.values()):
         if record["pid"] != os.getpid() or record["thread"] is not threading.current_thread() or not record["idle"]:
@@ -901,6 +958,43 @@ def mark_runtime_connection_shareable(conn, key, opened_facts=None) -> bool:
     return True
 
 
+def connect_projection_reader(connect, key):
+    """SH 到连接登记之间也可能有人取 EX。先记住开库前的代次，期间退役则归还即关。"""
+    path = key[0]
+    with _PARKED_LOCK:
+        _OPENING_READERS[path] += 1
+        epoch = _PARKED_EPOCHS.get(path, 0)
+    try:
+        conn = connect()
+    finally:
+        with _PARKED_LOCK:
+            _OPENING_READERS[path] -= 1
+            if not _OPENING_READERS[path]:
+                del _OPENING_READERS[path]
+        _prune_parked_epoch(path)
+    record = _records()[0][id(conn)]
+    if record["readonly"] and not runtime_db_exclusive_owned(path):
+        record.update(shared=key, epoch=epoch, attributes=(conn.row_factory, conn.text_factory, conn.isolation_level))
+    return conn
+
+
+def retain_projection_reader(key):
+    with _PARKED_LOCK:
+        _READER_USERS[key] += 1
+
+
+def discard_projection_reader(key):
+    """最后一个作用域关闭时摘下空闲连接。已被 EX 收走的连接没有第二个关闭者。"""
+    with _PARKED_LOCK:
+        _READER_USERS[key] -= 1
+        if _READER_USERS[key]:
+            return
+        del _READER_USERS[key]
+        record = _parked_pop_locked(key)
+    if record is not None:
+        _close_parked(record)
+
+
 # LLM: S3-7 的归还清单：有语句错误的不复用；先清空授权、进度与跟踪回调（否则借用者装的授权会拒绝 ROLLBACK、进度回调
 #   会中断它）；再回滚未结束事务、关闭本次游标；行/文本工厂与 isolation_level 恢复为打开时的值。任何 sqlite3.Error 都返回假，
 #   由调用方物理关闭；其它异常照常上抛。
@@ -929,7 +1023,9 @@ def _scrub_for_parking(conn, record) -> bool:
 # LLM: 停放前的核对：无恢复意图、库与代次锁身份未变、额度票据拿到缓存名额（只有 ordinary 车道能拿到，控制面连接从不停放）。
 # 函数用途: 判断一条已复位的连接此刻能否停放。
 def _parkable(record) -> bool:
-    if runtime_db_recovery_pending(record["path"]) or _parked_facts(record["path"]) != record["facts"]:
+    # 投影读有自己的读前、读后核验。刚验过的主库不在归还时重复取样。
+    if not record["readonly"] and (runtime_db_recovery_pending(record["path"])
+                                   or _parked_facts(record["path"]) != record["facts"]):
         return False
     return bool(record["capacity"].offer_cache())
 
@@ -971,7 +1067,8 @@ def park_runtime_connection(conn) -> bool:
         same_db = _PARKED_PATH_COUNTS.get(path, 0)
         total = len(_PARKED_LRU)
         retired = _PARKED_EPOCHS.get(path, 0) != record["epoch"]
-        parked = not retired and same_db < SQLITE_PARKED_PER_DB_COUNT and total < capacity
+        duplicate = record["readonly"] and record["shared"] in _PARKED
+        parked = not retired and not duplicate and same_db < SQLITE_PARKED_PER_DB_COUNT and total < capacity
         if parked:
             record["parked_since"] = time.monotonic()
             _parked_push_locked(record["shared"], record)
@@ -1016,10 +1113,10 @@ def checkout_parked_runtime_connection(key):
             _INHERITED_PARKED.append({key: [record]})
             continue
         if (record["epoch"] != epoch or time.monotonic() - record["parked_since"] >= SQLITE_POOL_IDLE_TIMEOUT_SECONDS
-                or runtime_db_recovery_pending(path)):
+                or (not record["readonly"] and runtime_db_recovery_pending(path))):
             _close_parked_quietly(record)
             continue
-        if _parked_facts(path) != record["facts"]:
+        if not record["readonly"] and _parked_facts(path) != record["facts"]:
             _close_parked_quietly(record)
             retire_parked_runtime_connections(path)
             return None
@@ -1110,7 +1207,7 @@ def _prune_parked_epoch(path) -> None:
     if live:
         return
     with _PARKED_LOCK:
-        if path not in _PARKED_PATH_COUNTS:
+        if path not in _PARKED_PATH_COUNTS and path not in _OPENING_READERS:
             _PARKED_EPOCHS.pop(path, None)
 
 

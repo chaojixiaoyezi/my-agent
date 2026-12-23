@@ -58,8 +58,9 @@ from ..conversation.control_commands import (
 )
 from ..conversation.conversation_actor import ActorCurrency, Admit, TurnFinished
 from ..conversation.run_claim import ConversationLaneDeferred
-from ..io.sqlite_scope import sqlite_connection_scope
+from ..io.sqlite_scope import sqlite_connection_reuse, sqlite_connection_scope, sqlite_lane_read_scope, sqlite_request_scope
 from ..io.verified_read_cache import registry_directory_key
+from ..runtime_db.recovery_guard import sqlite_wakeup
 from ..observability import health_metrics
 from ..observability.concurrency_metrics import (
     gateway_admission_blocked_set,
@@ -335,6 +336,8 @@ class _DispatchWork:
     started: float = field(default=0.0, init=False)
     future: Future | None = field(default=None, init=False)
 
+    @sqlite_wakeup()
+    @sqlite_lane_read_scope()
     def run(self):
         self.started = time.monotonic()
         return self.operation()
@@ -2251,6 +2254,7 @@ def _owner_pool(agent):
         return pool
 
 
+@sqlite_request_scope()
 def _process_gateway_request_path(
     agent: SimpleAgent,
     paths: GatewayPaths,
@@ -2279,6 +2283,7 @@ def _process_gateway_request_path(
 
 # LLM: 同词法pending槽涵盖handler后收尾；已有cause保持，finish或读回失败不签接收，原Future继续持同outer债务。
 # 函数用途: 处理准确claim并固定owner租用；业务前容量不足回队，其余异常保留原终态与清理责任。
+@sqlite_request_scope()
 def _process_claimed_gateway_request_path(
     agent: SimpleAgent,
     paths: GatewayPaths,
@@ -2860,7 +2865,7 @@ def _execute_claimed_gateway_request_steps(context: _ClaimedGatewayRequestContex
 
     with (request_stage_timing_scope(timing), register_interruptible(conversation_request_interrupt_name(request_id)),
           foreground_activity(),
-          (nullcontext() if park else sqlite_connection_scope(True)),
+          (nullcontext() if park else sqlite_connection_reuse() if os.name == "posix" else sqlite_connection_scope(True)),
           approval_retirement_request_observation(request_agent, processing_path, request_payload,
               gateway_request_fingerprint(request_payload, request_id), receiver=True) as retirement_observation):
         try:

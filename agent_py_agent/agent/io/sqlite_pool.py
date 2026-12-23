@@ -1500,6 +1500,10 @@ def open_budgeted_sqlite(
 
 def discard_budgeted_writer(path: Path) -> None:
     """退休当前路径的投影写连接，已借出的物理连接留给借用者归还。"""
+    from ..runtime_db.recovery_guard import retire_idle_runtime_connections
+
+    # 同一投影还可能经代次门借出。清退时两处都要收回，防止旧页留在 SQLite 页缓存里。
+    retire_idle_runtime_connections(path)
     registry = _REGISTRY
     with registry.lock:
         entries = tuple(registry.entries.get(_absolute(path), ()))

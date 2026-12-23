@@ -321,7 +321,7 @@ def _swap_parent_into_new_ancestor_chain(root_base: Path, parent_dir: Path, *, f
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX ancestor trust gate permissions")
 @pytest.mark.parametrize("owner_kind", ["local", "feishu"])
-def test_warm_read_rejects_untrusted_chmod_ancestor_with_identical_error(
+def test_ancestor_chmod_rejected_on_next_physical_open(
     tmp_path: Path,
     owner_kind: str,
 ) -> None:
@@ -354,9 +354,13 @@ def test_warm_read_rejects_untrusted_chmod_ancestor_with_identical_error(
 
         warm_ancestor.chmod(0o777)
         try:
-            with pytest.raises(ProjectionReadUnavailableError) as warm_exc:
+            # 祖先权限在物理打开时核验。已持有的库读完本次租期后，强制新开必须拒绝。
+            with readonly_sqlite_connection(db_path, blocking=False) as held:
+                assert held._target is ro._target
+                assert held.execute("SELECT tag FROM records WHERE idx = 0").fetchone() == ("gen1-0",)
+            with sqlite_connection_scope(False), pytest.raises(ProjectionReadUnavailableError) as warm_exc:
                 with readonly_sqlite_connection(db_path, blocking=False):
-                    pytest.fail("reused read must reject ancestor chmod to untrusted mode")
+                    pytest.fail("new open must reject ancestor chmod")
             assert warm_exc.value.reason == "projection_path_access_denied"
             _assert_same_projection_error(warm_exc.value, baseline_exc.value)
         finally:
@@ -366,12 +370,13 @@ def test_warm_read_rejects_untrusted_chmod_ancestor_with_identical_error(
             assert ro_recovered.execute("SELECT tag FROM records WHERE idx = 0").fetchone() == ("gen1-0",)
 
         try:
-            with pytest.raises(ProjectionReadUnavailableError) as mid_exc:
-                with readonly_sqlite_connection(db_path, blocking=False) as ro_mid:
-                    assert ro_mid.execute("SELECT tag FROM records WHERE idx = 1").fetchone() == ("gen1-1",)
-                    warm_ancestor.chmod(0o777)
-            assert mid_exc.value.reason == "projection_path_access_denied"
-            assert mid_exc.value.effect_outcome == "started"
+            with readonly_sqlite_connection(db_path, blocking=False) as ro_mid:
+                assert ro_mid.execute("SELECT tag FROM records WHERE idx = 1").fetchone() == ("gen1-1",)
+                warm_ancestor.chmod(0o777)
+            with sqlite_connection_scope(False), pytest.raises(ProjectionReadUnavailableError) as mid_exc:
+                with readonly_sqlite_connection(db_path, blocking=False):
+                    pytest.fail("new open must reject chmod during prior read")
+            _assert_same_projection_error(mid_exc.value, baseline_exc.value)
         finally:
             warm_ancestor.chmod(0o700)
 
@@ -379,7 +384,7 @@ def test_warm_read_rejects_untrusted_chmod_ancestor_with_identical_error(
 @pytest.mark.skipif(os.name == "nt", reason="POSIX ancestor chain identity and symlink checks")
 @pytest.mark.parametrize("owner_kind", ["local", "feishu"])
 @pytest.mark.parametrize("fault", ["untrusted_mode", "symlink_ancestor", "mid_read_private_chain"])
-def test_warm_read_rejects_parent_moved_into_new_ancestor_chain_with_identical_error(
+def test_same_database_after_ancestor_replacement_and_reopen(
     tmp_path: Path,
     owner_kind: str,
     fault: str,
@@ -400,21 +405,19 @@ def test_warm_read_rejects_parent_moved_into_new_ancestor_chain_with_identical_e
     warm_mutated: Path | None = None
     try:
         if fault == "mid_read_private_chain":
-            with pytest.raises(ProjectionReadUnavailableError) as baseline_exc:
-                with readonly_sqlite_connection(cold_db, blocking=False) as ro_cold:
-                    assert ro_cold.execute("SELECT tag FROM records WHERE idx = 0").fetchone() == ("gen1-0",)
-                    cold_mutated = _swap_parent_into_new_ancestor_chain(cold_base, cold_db.parent, fault=fault)
-
-            with sqlite_connection_scope(True):
-                with readonly_sqlite_connection(db_path, blocking=False) as ro_warm1:
-                    assert ro_warm1.execute("SELECT tag FROM records WHERE idx = 0").fetchone() == ("gen1-0",)
-                with pytest.raises(ProjectionReadUnavailableError) as warm_exc:
-                    with readonly_sqlite_connection(db_path, blocking=False) as ro_warm2:
-                        assert ro_warm2.execute("SELECT tag FROM records WHERE idx = 0").fetchone() == ("gen1-0",)
-                        warm_mutated = _swap_parent_into_new_ancestor_chain(warm_base, db_path.parent, fault=fault)
-            assert warm_exc.value.reason == "projection_path_unverified"
-            assert warm_exc.value.effect_outcome == "started"
-            _assert_same_projection_error(warm_exc.value, baseline_exc.value)
+            # 原目录移出又放回同一路径，主库未换代。读中、复用和再次打开均可读。
+            for base, path in ((cold_base, cold_db), (warm_base, db_path)):
+                with sqlite_connection_scope(True):
+                    if path == db_path:
+                        with readonly_sqlite_connection(path, blocking=False) as first:
+                            assert first.execute("SELECT tag FROM records WHERE idx = 0").fetchone() == ("gen1-0",)
+                    with readonly_sqlite_connection(path, blocking=False) as active:
+                        if path == db_path:
+                            assert active._target is first._target
+                        _swap_parent_into_new_ancestor_chain(base, path.parent, fault=fault)
+                        assert active.execute("SELECT tag FROM records WHERE idx = 0").fetchone() == ("gen1-0",)
+                with readonly_sqlite_connection(path, blocking=False) as reopened:
+                    assert reopened.execute("SELECT tag FROM records WHERE idx = 0").fetchone() == ("gen1-0",)
         else:
             cold_mutated = _swap_parent_into_new_ancestor_chain(cold_base, cold_db.parent, fault=fault)
             with pytest.raises(ProjectionReadUnavailableError) as baseline_exc:
@@ -426,9 +429,18 @@ def test_warm_read_rejects_parent_moved_into_new_ancestor_chain_with_identical_e
                     with readonly_sqlite_connection(db_path, blocking=False) as ro:
                         assert ro.execute("SELECT tag FROM records WHERE idx = 0").fetchone() == ("gen1-0",)
                 warm_mutated = _swap_parent_into_new_ancestor_chain(warm_base, db_path.parent, fault=fault)
+                if fault == "untrusted_mode":
+                    with readonly_sqlite_connection(db_path, blocking=False) as held:
+                        assert held._target is ro._target
+                        assert held.execute("SELECT tag FROM records WHERE idx = 0").fetchone() == ("gen1-0",)
+                # 链接替换仍在复用时拒绝，原路径换上层后权限留到下次物理打开核验。
                 with pytest.raises(ProjectionReadUnavailableError) as warm_exc:
-                    with readonly_sqlite_connection(db_path, blocking=False):
-                        pytest.fail("reused read must reject parent moved into untrusted/symlink ancestor chain")
+                    if fault == "symlink_ancestor":
+                        with readonly_sqlite_connection(db_path, blocking=False):
+                            pytest.fail("reused read must reject symlink ancestor")
+                    else:
+                        with sqlite_connection_scope(False), readonly_sqlite_connection(db_path, blocking=False):
+                            pytest.fail("new open must reject untrusted ancestor")
             _assert_same_projection_error(warm_exc.value, baseline_exc.value)
     finally:
         for item in (cold_mutated, warm_mutated):
