@@ -700,12 +700,12 @@ def append_private_text_unlocked(path: Path, content: str, *, deadline: float | 
 
 # 函数用途: 锁内私有追加的共用叶；newline="" 时按 content 的 UTF-8 字节原样落盘（不做平台换行转换）。
 def _append_private_unlocked(path: Path, content: str, *, deadline: float | None, newline: str | None) -> None:
-    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | _O_BINARY
+    flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0)
     try:
-        descriptor = os.open(path, flags, 0o600)
-    except FileNotFoundError:
-        ensure_private_dir(path.parent)
-        descriptor = os.open(path, flags, 0o600)
+        descriptor = os.open(path, flags)
+    except FileNotFoundError:  # absent: the first line creates the file, private from birth; a missing folder stays an error
+        _ensure_private_file(path)
+        descriptor = os.open(path, flags)
     try:
         if os.name == "nt":
             _tighten_private_file(path)
@@ -730,41 +730,27 @@ def append_private_jsonl_records_unlocked(path: Path, records: list[dict[str, ob
     check_io_deadline(deadline)
     blob = "".join(json.dumps(record, ensure_ascii=False, sort_keys=sort_keys) + "\n" for record in records)
     check_io_deadline(deadline)
+    # 尾部完整时一次打开就写完；没有文件、是链接、有半行时走下面原来的路。写用追加模式，不按先前看到的大小定位。
     if os.name != "nt":
-        flags = os.O_RDWR | os.O_CREAT | _O_NOFOLLOW | _O_BINARY
-        descriptor = -1
         try:
-            descriptor = os.open(path, flags, 0o600)
-        except FileNotFoundError:
-            ensure_private_dir(path.parent)
-            try:
-                descriptor = os.open(path, flags, 0o600)
-            except OSError as exc:
-                if exc.errno not in {errno.ELOOP, errno.EINVAL}:
-                    raise
+            descriptor = os.open(path, os.O_RDWR | os.O_APPEND | _O_NOFOLLOW | getattr(os, "O_BINARY", 0))
+        except FileNotFoundError:  # absent: the general way below creates the file
+            descriptor = -1
         except OSError as exc:
             if exc.errno not in {errno.ELOOP, errno.EINVAL} or not path.is_symlink():
                 raise
+            descriptor = -1
         if descriptor >= 0:
-            clean_tail = False
             try:
                 info = os.fstat(descriptor)
                 size = int(info.st_size)
-                if size == 0:
-                    clean_tail = True
-                else:
+                if size:
                     os.lseek(descriptor, size - 1, os.SEEK_SET)
-                    clean_tail = os.read(descriptor, 1) == b"\n"
-                if clean_tail:
-                    if _FCHMOD is not None and stat.S_IMODE(info.st_mode) & 0o077:
-                        try:
-                            _FCHMOD(descriptor, 0o600)
-                        except OSError:  # keep: append still proceeds when existing owner cannot fchmod
-                            pass
-                    check_io_deadline(deadline)
+                if not size or os.read(descriptor, 1) == b"\n":
+                    if stat.S_IMODE(info.st_mode) & 0o077:
+                        _tighten_private_file(path)
                     data = _encode_text(blob, newline="")
                     check_io_deadline(deadline)
-                    os.lseek(descriptor, size, os.SEEK_SET)
                     _write_all_bytes(descriptor, data)
                     return
             finally:
@@ -778,37 +764,24 @@ def append_private_jsonl_records_unlocked(path: Path, records: list[dict[str, ob
 # 函数用途: 与 store_messages._seal_torn_jsonl_tail 同算法封住崩溃残尾；按大小预记偏移的调用方须先封再量。
 def seal_private_jsonl_tail_unlocked(path: Path, *, before_repair: Callable[[int, Path | None, int], None] | None = None) -> str:
     try:
-        descriptor = os.open(path, os.O_RDWR | _O_NOFOLLOW | _O_BINARY)
-    except FileNotFoundError:  # absent: brand-new JSONL file has no tail to seal
+        handle = os.fdopen(os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)), "r+b", buffering=0)
+    except FileNotFoundError:
         return ""
     except OSError as exc:
         if exc.errno in {errno.ELOOP, errno.EINVAL} and path.is_symlink():
             return ""
         raise
-    try:
-        size = int(os.fstat(descriptor).st_size)
-        if not size:
-            os.close(descriptor)
-            descriptor = -1
-            return ""
-        os.lseek(descriptor, size - 1, os.SEEK_SET)
-        if os.read(descriptor, 1) == b"\n":
-            os.close(descriptor)
-            descriptor = -1
-            return ""
-        handle = os.fdopen(descriptor, "r+b", buffering=0)
-        descriptor = -1
-    except BaseException:
-        if descriptor >= 0:
-            os.close(descriptor)
-        raise
     with handle:
+        size = os.fstat(handle.fileno()).st_size
+        handle.seek(max(size - 1, 0))
+        if not size or handle.read(1) == b"\n":
+            return ""
         end = complete_jsonl_end(handle, size)
         handle.seek(end)
         tail = handle.read(size - end)
         try:
             completed = isinstance(json.loads(tail.decode("utf-8")), dict)
-        except (ValueError, UnicodeError, RecursionError):  # keep: torn non-JSON tail is quarantined into sidecar below
+        except (ValueError, UnicodeError, RecursionError):
             completed = False
         if completed:
             if before_repair is not None:
@@ -819,12 +792,10 @@ def seal_private_jsonl_tail_unlocked(path: Path, *, before_repair: Callable[[int
             sidecar = path.with_name(f".{path.name}.torn-{time.time_ns() // 1_000_000}")
             if before_repair is not None:
                 before_repair(end, sidecar, len(tail))
-            kept_fd = os.open(sidecar, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY, 0o600)
-            try:
-                _write_all_bytes(kept_fd, tail)
-                os.fsync(kept_fd)
-            finally:
-                os.close(kept_fd)
+            with os.fdopen(os.open(sidecar, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600), "wb") as kept:
+                kept.write(tail)
+                kept.flush()
+                os.fsync(kept.fileno())
             handle.truncate(end)
         os.fsync(handle.fileno())
     return "completed" if completed else "quarantined"
@@ -1472,10 +1443,8 @@ def terminal_json_path(path: Path, *, blocking: bool = True):
                         lock_path.unlink()
 
 
-# LLM: 取锁重试循环独立成函数（压平临界区的嵌套）：每轮"打开→取锁→核对身份"；身份不符说明锁文件
-#   被清理器换掉，关闭后重开重试；取锁本身异常时关闭描述符再冒泡；超上限抛 BlockingIOError。
-# LLM: 每轮重开都重新调用原birth_commit；不扩大原5次身份重试、不在callback内flock或校验。
-# 函数用途: 在原最多五轮中取得同路径真实锁FD，出生来源每次重新核。
+# LLM: 锁文件还是刚打开的那一个：没被删、没被改名；真实路径由系统报，不再按路径重新查一遍。
+# 函数用途: 取到锁以后确认这把锁仍是这个路径上的锁。
 def lock_descriptor_still_current(
     descriptor: int,
     lock_path: Path,
@@ -1494,6 +1463,10 @@ def lock_descriptor_still_current(
     return _descriptor_matches_lock_path(descriptor, lock_path)
 
 
+# LLM: 取锁重试循环独立成函数（压平临界区的嵌套）：每轮"打开→取锁→核对身份"；身份不符说明锁文件
+#   被清理器换掉，关闭后重开重试；取锁本身异常时关闭描述符再冒泡；超上限抛 BlockingIOError。
+# LLM: 每轮重开都重新调用原birth_commit；不扩大原5次身份重试、不在callback内flock或校验。
+# 函数用途: 在原最多五轮中取得同路径真实锁FD，出生来源每次重新核。
 def _acquire_verified_lock_descriptor(path: Path, *, blocking: bool = True, birth_commit: Callable | None = None,
                                       deadline_s: float | None = None, shared: bool = False) -> int:
     lock_path = path.with_name(path.name + ".lock")
@@ -1502,11 +1475,8 @@ def _acquire_verified_lock_descriptor(path: Path, *, blocking: bool = True, birt
     while deadline_s is not None or attempts < _JSON_LOCK_IDENTITY_RETRY_COUNT:
         check_io_deadline(deadline_s)
         attempts += 1
-        if birth_commit is None:
-            descriptor = open_private_lock_at_path_tightened(lock_path)
-        else:
-            descriptor = birth_commit(lambda: _open_private_lock_descriptor(lock_path))
-        opened_real = directory_real_path(descriptor)
+        descriptor = (_open_private_lock_descriptor(lock_path) if birth_commit is None
+                      else birth_commit(lambda: _open_private_lock_descriptor(lock_path)))
         try:
             if deadline_s is None:
                 flock(descriptor, blocking=blocking)
@@ -1519,7 +1489,7 @@ def _acquire_verified_lock_descriptor(path: Path, *, blocking: bool = True, birt
         except BaseException:
             os.close(descriptor)
             raise
-        if lock_descriptor_still_current(descriptor, lock_path, opened_real):
+        if _descriptor_matches_lock_path(descriptor, lock_path):
             return descriptor
         os.close(descriptor)
     raise BlockingIOError("锁文件身份反复变化，放弃取锁")
