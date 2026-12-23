@@ -127,7 +127,6 @@ class _StagedThreadOverlay:
     needs_publish: bool
 
 
-_THREAD_OVERLAYS_LOCK = threading.Lock()
 _THREAD_OVERLAYS: dict[str, _StagedThreadOverlay] = {}
 _ACTIVE_TURN_LANES: dict[str, int] = {}
 
@@ -159,8 +158,7 @@ def enter_thread_turn_lane(store: object, thread_id: str) -> None:
     if storage is None or not selected:
         return
     key = _thread_path_key(storage.thread_path(selected))
-    with _THREAD_OVERLAYS_LOCK:
-        _ACTIVE_TURN_LANES[key] = _ACTIVE_TURN_LANES.get(key, 0) + 1
+    _ACTIVE_TURN_LANES[key] = _ACTIVE_TURN_LANES.get(key, 0) + 1
 
 
 def exit_thread_turn_lane(store: object, thread_id: str) -> None:
@@ -169,17 +167,15 @@ def exit_thread_turn_lane(store: object, thread_id: str) -> None:
     if storage is None or not selected:
         return
     key = _thread_path_key(storage.thread_path(selected))
-    with _THREAD_OVERLAYS_LOCK:
-        remaining = _ACTIVE_TURN_LANES.get(key, 0) - 1
-        if remaining > 0:
-            _ACTIVE_TURN_LANES[key] = remaining
-        else:
-            _ACTIVE_TURN_LANES.pop(key, None)
+    remaining = _ACTIVE_TURN_LANES.get(key, 0) - 1
+    if remaining > 0:
+        _ACTIVE_TURN_LANES[key] = remaining
+    else:
+        _ACTIVE_TURN_LANES.pop(key, None)
 
 
 def _is_thread_lane_active(path_key: str) -> bool:
-    with _THREAD_OVERLAYS_LOCK:
-        return _ACTIVE_TURN_LANES.get(path_key, 0) > 0
+    return _ACTIVE_TURN_LANES.get(path_key, 0) > 0
 
 
 def coalesced_thread_closeout_tx(store: object, thread_id: str):
@@ -192,29 +188,24 @@ def coalesced_thread_closeout_tx(store: object, thread_id: str):
 
 def flush_staged_thread_path(path: Path, *, threads_store: ThreadStore | None = None) -> bool:
     path_key = _thread_path_key(path)
-    with _THREAD_OVERLAYS_LOCK:
-        if path_key not in _THREAD_OVERLAYS:
-            return False
+    if path_key not in _THREAD_OVERLAYS:
+        return False
     ref = kept_files.active_ref(path)
     if ref is None:
-        with _THREAD_OVERLAYS_LOCK:
-            _THREAD_OVERLAYS.pop(path_key, None)
+        _THREAD_OVERLAYS.pop(path_key, None)
         return False
     with locked_json_path(path):
-        with _THREAD_OVERLAYS_LOCK:
-            overlay = _THREAD_OVERLAYS.get(path_key)
+        overlay = _THREAD_OVERLAYS.get(path_key)
         if overlay is None:
             return False
         try:
             st = kept_files.stat(path)
         except FileNotFoundError:  # absent: canonical thread deleted before deferred overlay flush
-            with _THREAD_OVERLAYS_LOCK:
-                _THREAD_OVERLAYS.pop(path_key, None)
+            _THREAD_OVERLAYS.pop(path_key, None)
             _drop_cached_thread(path)
             return False
         if st.revision != overlay.base_revision:
-            with _THREAD_OVERLAYS_LOCK:
-                _THREAD_OVERLAYS.pop(path_key, None)
+            _THREAD_OVERLAYS.pop(path_key, None)
             return False
         encoded = json.dumps(overlay.payload, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
         with kept_files.transaction(ref.root, scope="user", durable=False):
@@ -222,8 +213,7 @@ def flush_staged_thread_path(path: Path, *, threads_store: ThreadStore | None = 
 
             dir_before = _stamp(path.parent)
             new_rev = kept_files.write(path, encoded, durable=False)
-            with _THREAD_OVERLAYS_LOCK:
-                _THREAD_OVERLAYS.pop(path_key, None)
+            _THREAD_OVERLAYS.pop(path_key, None)
             _store_cached_thread_version(path, new_rev, len(encoded), overlay.thread)
             target_store = threads_store if threads_store is not None else ThreadStore(ConversationStorage(path.parent.parent, initialize=False))
             publish_thread(target_store, path, source_before=dir_before)
@@ -239,8 +229,7 @@ def flush_thread_overlay(store: object, thread_id: str) -> bool:
 
 
 def _drop_thread_overlay(path: Path) -> None:
-    with _THREAD_OVERLAYS_LOCK:
-        _THREAD_OVERLAYS.pop(_thread_path_key(path), None)
+    _THREAD_OVERLAYS.pop(_thread_path_key(path), None)
 
 
 _THREAD_RECORD_CACHE: ShardedByteBudgetCache = ShardedByteBudgetCache(
@@ -465,8 +454,7 @@ def _drop_cached_thread(path: Path) -> None:
 # 函数用途: 清空线程缓存时同步归零预算，供缓存生命周期和测试使用。
 def _clear_cached_threads() -> None:
     global _THREAD_RECORD_CACHE_TOTAL_BYTES
-    with _THREAD_OVERLAYS_LOCK:
-        _THREAD_OVERLAYS.clear()
+    _THREAD_OVERLAYS.clear()
     cache = _THREAD_RECORD_CACHE
     if isinstance(cache, ShardedByteBudgetCache):
         cache.clear()
@@ -493,11 +481,10 @@ def _read_thread_record_report(
                 _drop_thread_overlay(path)
                 _drop_cached_thread(path)
                 return None, None
-            with _THREAD_OVERLAYS_LOCK:
-                overlay = _THREAD_OVERLAYS.get(path_key)
-                if overlay is not None and overlay.base_revision != st.revision:
-                    _THREAD_OVERLAYS.pop(path_key, None)
-                    overlay = None
+            overlay = _THREAD_OVERLAYS.get(path_key)
+            if overlay is not None and overlay.base_revision != st.revision:
+                _THREAD_OVERLAYS.pop(path_key, None)
+                overlay = None
             if overlay is not None and overlay.thread_id == actual_thread_id:
                 return (_clone_cached_thread(overlay.thread) if clone else overlay.thread), None
             if st.st_size <= _THREAD_RECORD_CACHE_MAX_RECORD_BYTES:
@@ -521,11 +508,10 @@ def _read_thread_record_report(
             _drop_cached_thread(path)
             return None, None
         raw_bytes, found_st = found
-        with _THREAD_OVERLAYS_LOCK:
-            overlay = _THREAD_OVERLAYS.get(path_key)
-            if overlay is not None and overlay.base_revision != found_st.revision:
-                _THREAD_OVERLAYS.pop(path_key, None)
-                overlay = None
+        overlay = _THREAD_OVERLAYS.get(path_key)
+        if overlay is not None and overlay.base_revision != found_st.revision:
+            _THREAD_OVERLAYS.pop(path_key, None)
+            overlay = None
         if overlay is not None and overlay.thread_id == actual_thread_id:
             return (_clone_cached_thread(overlay.thread) if clone else overlay.thread), None
         try:
@@ -1195,8 +1181,7 @@ class ThreadStore:
                 if len(raw_bytes) > max_bytes:
                     raise ValueError("thread record exceeds read slice byte limit")
                 path_key = _thread_path_key(path)
-                with _THREAD_OVERLAYS_LOCK:
-                    overlay = _THREAD_OVERLAYS.get(path_key)
+                overlay = _THREAD_OVERLAYS.get(path_key)
                 if overlay is not None and overlay.base_revision == st.revision and overlay.thread_id == thread_id:
                     thread = _clone_cached_thread(overlay.thread)
                 else:
@@ -1708,11 +1693,10 @@ class ThreadStore:
                         _drop_cached_thread(path)
                         raise FileNotFoundError(path)
                     raw_bytes, st = found
-                    with _THREAD_OVERLAYS_LOCK:
-                        overlay = _THREAD_OVERLAYS.get(path_key)
-                        if overlay is not None and overlay.base_revision != st.revision:
-                            _THREAD_OVERLAYS.pop(path_key, None)
-                            overlay = None
+                    overlay = _THREAD_OVERLAYS.get(path_key)
+                    if overlay is not None and overlay.base_revision != st.revision:
+                        _THREAD_OVERLAYS.pop(path_key, None)
+                        overlay = None
                     if overlay is not None:
                         base_payload = copy.deepcopy(overlay.payload)
                         prior_publish = overlay.needs_publish
@@ -1770,8 +1754,7 @@ class ThreadStore:
                             thread=_clone_cached_thread(updated_thread),
                             needs_publish=total_publish,
                         )
-                        with _THREAD_OVERLAYS_LOCK:
-                            _THREAD_OVERLAYS[path_key] = staged
+                        _THREAD_OVERLAYS[path_key] = staged
                         return _clone_cached_thread(updated_thread)
                     encoded = json.dumps(result_payload, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
                     with kept_files.transaction(ref.root, scope="user", durable=False):
@@ -1779,8 +1762,7 @@ class ThreadStore:
 
                         dir_before = _stamp(self.storage.threads_dir)
                         new_rev = kept_files.write(path, encoded, durable=False)
-                        with _THREAD_OVERLAYS_LOCK:
-                            _THREAD_OVERLAYS.pop(path_key, None)
+                        _THREAD_OVERLAYS.pop(path_key, None)
                         _store_cached_thread_version(path, new_rev, len(encoded), updated_thread)
                         publish_thread(self, path, source_before=dir_before)
                     return _clone_cached_thread(updated_thread)
