@@ -3465,11 +3465,15 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         refresh_live_switches(config)
     # 同一维护拍用一次部署配置快照；关闭只影响之后发表的段。
     monthly_receipts = getattr(config, 'gateway_receipt_monthly_partitions', False) is True
+    from . import kept_files
+
     root = runtime_paths_for_agent(None, home.owner_home_dir, home)['gateway_workspace']
     paths = gateway_paths_from_root(root)
+    kept_enabled = kept_files.is_enabled(paths.root, scope='gateway')
 
     def runtime_directory_pending(name):
         return (is_real_directory_within(home.owner_home_dir, paths.root / name)
+                or (name == 'input_receipts' and kept_enabled)
                 or not (paths.root / 'archive' / 'runtime-files.sqlite3').is_file()
                 and is_real_directory_within(home.owner_home_dir, paths.root / 'archive' / name))
 
@@ -3579,7 +3583,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         # 活跃续点独立于可选 locator 草稿清理。终态目录被删时仍沿原锁清掉已失效的计费副本。
         safe_capture = (is_real_directory_within(home.owner_home_dir, archive)
                         and is_real_directory_within(home.owner_home_dir, home.owner_home_dir.joinpath(*_RECEIPT_CAPTURE_DIRECTORY)))
-        if not (safe_terminal or safe_archive or safe_capture):
+        if not (safe_terminal or kept_enabled or safe_archive or safe_capture):
             runtime_pending = any(map(runtime_directory_pending, ('input_receipts', 'client_outbox')))
             return {'cursor': {**cursor, 'complete': not runtime_pending, 'runtime_directory': 'input_receipts',
                                'deferred_reason': 'no_safe_gateway_terminal'},
@@ -3595,7 +3599,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
             report = seal_gateway_receipts_slice(
                 paths, before=now - 7 * 86400, max_entries=budget['items'],
                 max_bytes=budget['bytes'], max_ms=max_ms, remove_loose=True,
-                rebuild_only=not safe_terminal, resume_after=str(cursor.get('resume_after') or ''),
+                rebuild_only=not (safe_terminal or kept_enabled), resume_after=str(cursor.get('resume_after') or ''),
                 deadline=budget['deadline'], owner_root=home.owner_home_dir, quota_config=config, **options,
             )
         except GatewayArchiveCoveragePending as exc:

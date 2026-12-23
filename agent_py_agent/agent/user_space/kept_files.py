@@ -21,7 +21,7 @@ import stat as _stat_mod
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
@@ -2195,11 +2195,11 @@ def delete_batch_cas(
     *,
     scope: KeptScope = "gateway",
     durable: bool = True,
-) -> int:
-    """在单个写事务里按 revision CAS 批量删行（版本变了的不删），返回实际删除行数。"""
+) -> list[tuple[str, str]]:
+    """在单个写事务里按 revision CAS 批量删行（版本变了的不删），返回实际删除的 (family, key) 列表。"""
     if not items:
-        return 0
-    deleted = 0
+        return []
+    deleted: list[tuple[str, str]] = []
     touched_families: set[str] = set()
     with transaction(root, scope=scope, durable=durable) as conn:
         for fam, key, expected_rev in items:
@@ -2208,7 +2208,7 @@ def delete_batch_cas(
                 (fam, key, int(expected_rev)),
             )
             if cursor.rowcount:
-                deleted += int(cursor.rowcount)
+                deleted.append((fam, key))
                 touched_families.add(fam)
         for fam in touched_families:
             _bump_family_changes_in_tx(conn, fam)
