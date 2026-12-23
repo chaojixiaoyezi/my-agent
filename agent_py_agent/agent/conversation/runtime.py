@@ -2533,9 +2533,12 @@ def _background_active_turn_tool_calls(
     from ..memory_archive.compact_tool_output_refs import CarriedToolCallRead
 
     if killed:
-        # 上一步被强杀：不管由哪条唤醒接着做，它做过的都要让这一步看到。
-        ids = dict.fromkeys((*killed["requests"], *_background_active_turn_request_ids(request)))
-        return killed_step_carry({**killed, "requests": list(ids)}, str(request.task_id or ""))
+        # 上一步被强杀：不管由哪条唤醒接着做，它做过的都要让这一步看到；核对时有、现在读不到的，如实记为没读全。
+        own, before = _background_active_turn_tool_calls(request, context, scheduled), killed_step_carry(killed, request.task_id)
+        known = {row["operation_id"] for row in before.records if "operation_id" in row}
+        lost = [{"source": "killed_step", "error_type": "records_missing"}] if set(killed["operations"]) - known else []
+        return CarriedToolCallRead([*before.records, *(row for row in own.records if row.get("operation_id") not in known)],
+                                   unreadable_sources=(*before.unreadable_sources, *own.unreadable_sources, *lost))
     # 被重启打断、由同一唤醒再次领取的定时轮次：上一次已经做过的工具同样交给模型，它才不会再做一遍。
     resumed = (scheduled is not None and request.reason == "scheduled_job_due" and scheduled["claim_epoch"] > 1)
     if not resumed and not _is_active_turn_lifecycle_continuation(request, context.task_objective):

@@ -2015,18 +2015,16 @@ class RuntimeRepository(
                 "JOIN agent_runs ar ON ar.agent_run_id=at.agent_run_id AND ar.current_attempt_id=at.attempt_id "
                 "JOIN task_runs tr ON tr.task_run_id=ar.task_run_id "
                 "WHERE at.status IN ('running','created','unknown') AND at.status='unknown' AND ar.role='main' "
-                "AND substr(ar.run_id,1,5)!='srun_' "
-                "AND json_extract(at.metadata_json,'$.invocation_source')='background_main_agent'")]
+                "AND substr(ar.run_id,1,5)!='srun_' AND CASE WHEN json_valid(at.metadata_json) "
+                "THEN json_extract(at.metadata_json,'$.invocation_source') END='background_main_agent'")]
 
     def told_by_killed_step(self, task_id: str) -> dict:
         """上一步被强杀并已核对清楚时，它做过的事记在哪里；下一步开工后当前执行就换成新的，只交这一次。"""
         with self._runtime_connection() as conn:
-            row = conn.execute(
-                "SELECT json_extract(at.metadata_json,'$.next_step_is_told') AS told FROM task_runs tr "
-                "JOIN agent_runs ar ON ar.task_run_id=tr.task_run_id AND ar.role='main' "
-                "JOIN agent_attempts at ON at.attempt_id=ar.current_attempt_id AND at.status=? "
-                "WHERE tr.task_id=? ORDER BY ar.created_at DESC LIMIT 1", (ATTEMPT_STATUS_RECOVERED, task_id)).fetchone()
-        return _json_object(row["told"]) if row is not None and row["told"] else {}
+            run = self._main_agent_run_for_task_conn(conn, task_id)
+            attempt = conn.execute("SELECT metadata_json FROM agent_attempts WHERE attempt_id=? AND status=?",
+                                   (run["current_attempt_id"], ATTEMPT_STATUS_RECOVERED)).fetchone() if run is not None else None
+        return _json_object(attempt["metadata_json"]).get("next_step_is_told", {}) if attempt is not None else {}
 
     # LLM: 调用方已证实原进程死亡。声明只读的脚本除自身输出外不改任何东西，被打断等同失败、没有外部效果
     #   （与 classify_started_failure 的 declared_read_only 同口径）；其它启动过又没有回执的操作原样保留为未知。

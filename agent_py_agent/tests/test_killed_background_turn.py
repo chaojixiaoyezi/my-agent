@@ -6,10 +6,15 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.cli.gateway_loops import _cleanup_runtime_repositories
+from agent_py_agent.agent.conversation import killed_turns
+from agent_py_agent.cli.gateway_loops import (
+    _check_what_the_last_process_left,
+    _cleanup_runtime_repositories,
+)
 from agent_py_agent.cli.gateway_process import _recover_gateway_stale_attempts
 from agent_py_agent.tests import test_scheduled_round_after_sudden_death as lives
 
@@ -74,7 +79,7 @@ def test_whichever_wake_goes_on_is_told_what_was_done(tmp_path, reason, arrives)
     (first,) = case.store.wakes.pending()
 
     def another():
-        case.store.wakes.raise_signal({"thread_id": first.thread_id, "reason": "thread_goal_continue", "root_task_id": "task-bg"})
+        case.store.wakes.raise_signal({"thread_id": first.thread_id, "reason": "test", "root_task_id": "task-bg"})
 
     if arrives == "before_the_check":
         another()
@@ -91,12 +96,42 @@ def test_a_step_whose_records_cannot_be_read_waits_and_is_checked_again(tmp_path
     _die(tmp_path, "tool_done", FINISHED)
     case = lives._open(tmp_path, lives.ANSWER)
     with monkeypatch.context() as broken:
-        broken.setattr(case.store.wakes, "pending", lambda **_options: (_ for _ in ()).throw(OSError("synthetic")))
+        broken.setattr(killed_turns, "_hand_back", lambda *_args: (_ for _ in ()).throw(OSError("synthetic")))
         _cleanup_runtime_repositories([case.agent])
     assert "status=unreadable" in caplog.text and case.agent.subagents.runtime_db.main_agent_recovery_block_for_task("task-bg")
-    _cleanup_runtime_repositories([case.agent], first=True)
+    _check_what_the_last_process_left(case.agent)
     _later(case)
     assert len(case.model.seen) == 1 and "mail.txt" in case.model.seen[0]
+
+
+def test_a_machine_that_was_off_for_days_still_tells_the_next_step(tmp_path, monkeypatch):
+    _die(tmp_path, "tool_done", FINISHED)
+    case = lives._open(tmp_path, lives.ANSWER)
+    repo = case.agent.subagents.runtime_db
+    with repo.transaction() as conn:
+        conn.execute("UPDATE agent_attempts SET started_at=started_at-300000")
+        conn.execute("UPDATE agent_runs SET created_at=created_at-300000, updated_at=updated_at-300000")
+    _check_what_the_last_process_left(case.agent)
+    _cleanup_runtime_repositories([case.agent])
+    _later(case)
+    assert len(case.model.seen) == 1 and "mail.txt" in case.model.seen[0]
+    assert (tmp_path / "owners/local/main/mail.txt").read_text(encoding="utf-8") == "第一封\n"
+
+
+def test_records_that_are_gone_when_the_next_step_starts_are_named(tmp_path):
+    from agent_py_agent.agent.conversation.runtime import _background_active_turn_tool_calls
+
+    _die(tmp_path, "tool_done", FINISHED)
+    case = lives._open(tmp_path, lives.ANSWER)
+    _cleanup_runtime_repositories([case.agent])
+    told = case.agent.subagents.runtime_db.told_by_killed_step("task-bg")
+    request = SimpleNamespace(reason="thread_goal_continue", task_id="task-bg", wake_signal={})
+    context = SimpleNamespace(task_objective="", task_path="")
+    assert len(told["operations"]) == 1
+    whole = _background_active_turn_tool_calls(request, context, None, told)
+    assert [row["operation_id"] for row in whole.records] == told["operations"] and not whole.unreadable_sources
+    later = _background_active_turn_tool_calls(request, context, None, {**told, "operations": [*told["operations"], "gone"]})
+    assert later.unreadable_sources == ({"source": "killed_step", "error_type": "records_missing"},)
 
 
 def test_a_stopped_step_is_not_taken_up_again(tmp_path):
