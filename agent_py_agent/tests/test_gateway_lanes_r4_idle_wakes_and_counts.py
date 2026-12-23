@@ -24,11 +24,10 @@ from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
 )
 from agent_py_agent.cli import gateway_loops
 from agent_py_agent.cli.gateway_loops import (
+    _RECONCILE_SITE,
     LaneIdle,
     LoopErrorBackoff,
     _DispatcherMaintenanceLanes,
-    _LinuxRecoveryWaiter,
-    _RECONCILE_SITE,
     _RequestDispatcher,
 )
 
@@ -107,83 +106,6 @@ class TestGatewayLanesR4IdleWakesAndCounts(unittest.TestCase):
             self.assertEqual(received, [rid])
         finally:
             unregister()
-
-    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux inotify waiter")
-    def test_linux_waiter_spends_zero_stats_when_quiet_and_discovers_external_write(self) -> None:
-        dispatcher = _RequestDispatcher.__new__(_RequestDispatcher)
-        dispatcher.paths = self.paths
-        dispatcher.bootstrap_agent = SimpleNamespace(config=SimpleNamespace())
-        dispatcher._reconcile_backoff = LoopErrorBackoff()
-        dispatcher._inbox_recheck_wait = None
-        dispatcher._input_reconcile_startup = False
-        lanes = _DispatcherMaintenanceLanes(dispatcher)
-
-        wake = lanes._reconcile_wake
-        waiter = _LinuxRecoveryWaiter.create(self.paths, _RECONCILE_SITE, wake)
-        self.assertIsNotNone(waiter)
-        assert waiter is not None
-        lanes._linux_waiters[_RECONCILE_SITE] = waiter
-        try:
-            # 1. Quiet wait: mock poller.poll + monotonic advance so zero wall-clock sleep occurs,
-            #    and lock stat/lstat count to 0 during arm() + wait().
-            waiter.arm()
-            stat_calls: list[str] = []
-            orig_stat, orig_lstat = os.stat, os.lstat
-            fake_clock = [100.0]
-
-            def fake_poll(_timeout_ms: int):
-                fake_clock[0] += 30.0
-                return []
-
-            with patch.object(waiter._poller, "poll", side_effect=fake_poll), \
-                 patch.object(gateway_loops.time, "monotonic", side_effect=lambda: fake_clock[0]), \
-                 patch("os.stat", side_effect=lambda *a, **kw: (stat_calls.append("stat"), orig_stat(*a, **kw))[1]), \
-                 patch("os.lstat", side_effect=lambda *a, **kw: (stat_calls.append("lstat"), orig_lstat(*a, **kw))[1]):
-                waiter.arm()
-                woken = lanes._wait_recovery_lane(_RECONCILE_SITE, 25.0, None, wake, None)
-
-            self.assertFalse(woken)
-            self.assertEqual(stat_calls, [])
-
-            # 2. External process creates missing input_receipts/ and drops a receipt without in-proc notice.
-            index = RecoveryPendingIndex(self.root)
-            with index.connect():
-                pass
-            info = index.path.stat()
-            index._note_inproc_clean("receipt", (info.st_dev, info.st_ino))
-            waiter.arm()
-
-            def external_drop_on_poll(_timeout_ms: int):
-                receipts_dir = self.root / "input_receipts"
-                receipts_dir.mkdir(parents=True, exist_ok=True)
-                prepared = {
-                    "id": "ext-req-1",
-                    "kind": "ask",
-                    "goal": "external",
-                    "metadata": {"client_input_digest": "digest-ext-req-1"},
-                }
-                rec = delivery.GatewayInputReceipt(
-                    request_id="ext-req-1",
-                    client_input_digest=delivery._prepared_request_digest(prepared),
-                    client_message_id="ext-req-1",
-                    state="consumed",
-                    prepared_request=prepared,
-                    prepared_payload_digest=delivery._prepared_payload_digest(prepared),
-                    guidance_dedupe_key="ext-req-1",
-                )
-                # Write directly without write_json_file_atomic / record_canonical_change to simulate external writer.
-                (receipts_dir / "ext-req-1.json").write_text(json.dumps(rec.to_dict()), encoding="utf-8")
-                return [(waiter._ifd, 1)]
-
-            with patch.object(waiter._poller, "poll", side_effect=external_drop_on_poll):
-                woken_ext = lanes._wait_recovery_lane(_RECONCILE_SITE, 60.0, None, wake, None)
-
-            self.assertTrue(woken_ext)
-            self.assertTrue(lanes._reconcile_external_wake)
-            self.assertEqual(index.inproc_pending_state("receipt"), (None, ()))
-        finally:
-            lanes._linux_waiters.pop(_RECONCILE_SITE, None)
-            waiter.close()
 
 
 if __name__ == "__main__":

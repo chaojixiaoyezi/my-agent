@@ -15,10 +15,8 @@ import logging
 import math
 import os
 import random
-import select
 import sqlite3
 import stat as stat_mode
-import struct
 import sys
 import threading
 import time
@@ -113,6 +111,7 @@ from ..agent.gateway_parts.request_worker import (
     terminalize_unhandled_claimed_gateway_request,
 )
 from ..agent.gateway_parts.restart_service import RESTART_DRAIN_HOLD_REASON, restart_draining
+from ..agent.io.sqlite_scope import sqlite_lane_read_scope
 from ..agent.local_storage.owner_read_index import schedule_changes_pending, take_schedule_changes
 from ..agent.observability import gc_pause_meter
 from ..agent.observability.concurrency_metrics import background_tick_inflight
@@ -141,7 +140,6 @@ from ..agent.owner_wake_discovery import (
     record_discovery_page,
     scheduler_warm_candidate,
 )
-from ..agent.io.sqlite_scope import sqlite_lane_read_scope
 from ..agent.runtime_db.recovery_guard import sqlite_wakeup
 from ..agent.runtime_errors import DataCorruptionError, runtime_error_report
 from ..agent.scheduler import SchedulerDueIndex
@@ -1311,267 +1309,6 @@ def _maintain_gateway_history_repairs() -> None:
 #   从本段实际结束时刻起算，一段卡住只拖它自己；车道运行期间派发 tick 不再执行任何维护段。跳过构造器的测试替身没有车道，
 #   直接调 tick 的用例不启动车道，维护段仍在 tick 内按原顺序内联。
 # 类用途: 派发者维护段的独立车道：启动后接管维护段，随派发循环停止有界回收。
-class _LinuxRecoveryWaiter:
-    """Linux 下用 inotify + 自唤醒管道在内核单次等待长退避，空闲期零 stat 轮询。"""
-
-    _HEADER = struct.Struct("iIII")
-    _IN_MODIFY = 0x00000002
-    _IN_ATTRIB = 0x00000004
-    _IN_MOVED_FROM = 0x00000040
-    _IN_MOVED_TO = 0x00000080
-    _IN_CREATE = 0x00000100
-    _IN_DELETE = 0x00000200
-    _IN_DELETE_SELF = 0x00000400
-    _IN_MOVE_SELF = 0x00000800
-    _IN_UNMOUNT = 0x00002000
-    _IN_Q_OVERFLOW = 0x00004000
-    _IN_IGNORED = 0x00008000
-    _IN_DONT_FOLLOW = 0x02000000
-    _WATCH_MASK = (
-        _IN_MODIFY | _IN_ATTRIB | _IN_MOVED_FROM | _IN_MOVED_TO
-        | _IN_CREATE | _IN_DELETE | _IN_DELETE_SELF | _IN_MOVE_SELF | _IN_DONT_FOLLOW
-    )
-    _DROP_MASK = _IN_IGNORED | _IN_DELETE_SELF | _IN_MOVE_SELF | _IN_UNMOUNT
-
-    @classmethod
-    def create(cls, paths, site, wake: threading.Event) -> _LinuxRecoveryWaiter | None:
-        if not sys.platform.startswith("linux") or type(wake) is not threading.Event:
-            return None
-        pipe2 = getattr(os, "pipe2", None)
-        poll_cls = getattr(select, "poll", None)
-        if pipe2 is None or poll_cls is None:
-            return None
-        try:
-            root = Path(paths.root)
-            terminal = Path(paths.terminal)
-            if site is _RECONCILE_SITE:
-                _ = Path(paths.inbox), Path(paths.processing)
-        except (AttributeError, TypeError, ValueError):
-            return None
-        try:
-            import ctypes
-
-            libc = ctypes.CDLL(None, use_errno=True)
-            inotify_init = libc.inotify_init
-            inotify_init.argtypes = []
-            inotify_init.restype = ctypes.c_int
-            add_watch = libc.inotify_add_watch
-            add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
-            add_watch.restype = ctypes.c_int
-            r_fd, w_fd = pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
-            ifd = inotify_init()
-            if ifd < 0:
-                os.close(r_fd)
-                os.close(w_fd)
-                return None
-            os.set_inheritable(ifd, False)
-            os.set_blocking(ifd, False)
-        except Exception:
-            return None
-        return cls(paths, site, wake, r_fd, w_fd, ifd, add_watch, poll_cls)
-
-    def __init__(self, paths, site, wake: threading.Event, r_fd: int, w_fd: int, ifd: int, add_watch, poll_cls) -> None:
-        self.paths = paths
-        self.site = site
-        self.wake_event = wake
-        self._r_fd = r_fd
-        self._w_fd = w_fd
-        self._ifd = ifd
-        self._add_watch = add_watch
-        self._poller = poll_cls()
-        self._poller.register(r_fd, select.POLLIN)
-        self._poller.register(ifd, select.POLLIN)
-        self._path_to_wd: dict[bytes, int] = {}
-        self._wd_to_rule: dict[int, tuple] = {}
-        self._closed = False
-        self._orig_set = wake.set
-        self._orig_clear = wake.clear
-
-        def _set_with_pipe() -> None:
-            self._orig_set()
-            if not self._closed:
-                try:
-                    os.write(self._w_fd, b"\x01")
-                except OSError:
-                    return
-
-        def _clear_with_pipe() -> None:
-            self._orig_clear()
-            if not self._closed:
-                self._drain_pipe()
-
-        wake.set = _set_with_pipe
-        wake.clear = _clear_with_pipe
-        if wake.is_set():
-            try:
-                os.write(self._w_fd, b"\x01")
-            except OSError:
-                pass
-
-    def _drain_pipe(self) -> None:
-        while True:
-            try:
-                if not os.read(self._r_fd, 64):
-                    break
-            except OSError:
-                break
-
-    def _watch_specs(self) -> list[tuple[Path, tuple]]:
-        root = Path(self.paths.root)
-        terminal = Path(self.paths.terminal)
-        requests_dir = terminal.parent
-        proj_dir = root / "projection_state"
-        if self.site is _PROJECTION_SITE:
-            specs: list[tuple[Path, tuple]] = [
-                (terminal, ("dir",)),
-                (requests_dir, ("parent", frozenset({b"terminal"}), ())),
-                (proj_dir, ("parent", frozenset(), (b"recovery_pending.sqlite3",))),
-                (root, ("parent", frozenset({b"requests", b"projection_state"}), ())),
-            ]
-        else:
-            inbox = Path(self.paths.inbox)
-            processing = Path(self.paths.processing)
-            receipts = root / "input_receipts"
-            specs = [
-                (receipts, ("dir",)),
-                (inbox, ("dir",)),
-                (processing, ("dir",)),
-                (terminal, ("dir",)),
-                (requests_dir, ("parent", frozenset({b"pending", b"processing", b"terminal"}), (b"inbox-admission.sqlite3",))),
-                (proj_dir, ("parent", frozenset(), (b"recovery_pending.sqlite3",))),
-                (root, ("parent", frozenset({b"input_receipts", b"requests", b"projection_state"}), ())),
-            ]
-        return specs
-
-    def _ensure_watches(self) -> None:
-        any_registered = False
-        for target_path, rule in self._watch_specs():
-            raw = os.fsencode(target_path)
-            if raw in self._path_to_wd:
-                any_registered = True
-                continue
-            wd = self._add_watch(self._ifd, raw, self._WATCH_MASK)
-            if wd >= 0:
-                self._path_to_wd[raw] = wd
-                self._wd_to_rule[wd] = (raw, rule)
-                any_registered = True
-        if not any_registered:
-            cur = Path(self.paths.root)
-            while True:
-                parent = cur.parent
-                if parent == cur:
-                    break
-                raw_parent = os.fsencode(parent)
-                child_name = os.fsencode(cur.name)
-                if raw_parent in self._path_to_wd:
-                    break
-                wd = self._add_watch(self._ifd, raw_parent, self._WATCH_MASK)
-                if wd >= 0:
-                    self._path_to_wd[raw_parent] = wd
-                    self._wd_to_rule[wd] = (raw_parent, ("parent", frozenset({child_name}), ()))
-                    break
-                cur = parent
-
-    def _drain_relevant(self) -> bool:
-        relevant = False
-        rearm_needed = False
-        header_size = self._HEADER.size
-        unpack = self._HEADER.unpack_from
-        while True:
-            try:
-                buf = os.read(self._ifd, 8192)
-            except OSError:
-                break
-            if not buf:
-                break
-            offset = 0
-            limit = len(buf)
-            while offset + header_size <= limit:
-                wd, mask, _cookie, name_len = unpack(buf, offset)
-                offset += header_size
-                raw_name = buf[offset:offset + name_len].rstrip(b"\x00")
-                offset += name_len
-                if mask & self._IN_Q_OVERFLOW:
-                    relevant = True
-                    continue
-                entry = self._wd_to_rule.get(wd)
-                if entry is None:
-                    continue
-                raw_path, rule = entry
-                if mask & self._DROP_MASK:
-                    self._wd_to_rule.pop(wd, None)
-                    if self._path_to_wd.get(raw_path) == wd:
-                        self._path_to_wd.pop(raw_path, None)
-                    rearm_needed = True
-                    if not (mask & self._IN_IGNORED) or rule[0] == "dir":
-                        relevant = True
-                if raw_name.endswith(b".lock"):
-                    continue
-                if rule[0] == "dir":
-                    relevant = True
-                else:
-                    _, names, prefixes = rule
-                    if raw_name in names:
-                        relevant = True
-                        rearm_needed = True
-                    elif prefixes and any(raw_name.startswith(p) for p in prefixes):
-                        relevant = True
-        if rearm_needed:
-            self._ensure_watches()
-        return relevant
-
-    def arm(self) -> None:
-        if self._closed:
-            return
-        self._ensure_watches()
-        self._drain_relevant()
-
-    def wait(self, wait_seconds: float, stop_event) -> tuple[bool, bool]:
-        if self.wake_event.is_set():
-            return True, False
-        if wait_seconds <= 0.75:
-            return self.wake_event.wait(wait_seconds), False
-        if self._drain_relevant():
-            return True, not self.wake_event.is_set()
-        deadline = time.monotonic() + wait_seconds
-        while not stop_event.is_set():
-            if self.wake_event.is_set():
-                return True, False
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return self.wake_event.is_set(), False
-            timeout_ms = max(1, int(math.ceil(remaining * 1000.0)))
-            try:
-                events = self._poller.poll(timeout_ms)
-            except OSError:
-                break
-            if self.wake_event.is_set():
-                return True, False
-            if any(fd == self._r_fd for fd, _ev in events):
-                self._drain_pipe()
-                if self.wake_event.is_set():
-                    return True, False
-            if self._drain_relevant():
-                return True, not self.wake_event.is_set()
-            if stop_event.is_set():
-                return False, False
-        return self.wake_event.is_set(), False
-
-    def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        self.wake_event.set = self._orig_set
-        self.wake_event.clear = self._orig_clear
-        for fd in (self._ifd, self._r_fd, self._w_fd):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        self._path_to_wd.clear()
-        self._wd_to_rule.clear()
-
-
 class _DispatcherMaintenanceLanes:
     # LLM: S5-2a：停止事件可订阅唤醒，车道在事件中心信号上等待时停止即醒，不再每 20 ms 轮询它。
     # 函数用途: 绑定派发者；车道线程在 start 时才创建。
@@ -1602,7 +1339,6 @@ class _DispatcherMaintenanceLanes:
         self._projection_step_audit_due = False
         self._reconcile_step_woken = False
         self._reconcile_step_audit_due = False
-        self._linux_waiters: dict[object, _LinuxRecoveryWaiter] = {}
         # S4-5d：就绪索引车道正处在超过平常节拍的空载退避等待中（目录变化提示只在此时唤醒它，负载下节拍与原来一致）。
         self._ready_backed_off = False
         # T4-01：本步开始之后到来的目录变化提示（与 _ready_backed_off 同在 _ready_hint_gate 下读写）；步后据此不进退避。
@@ -1727,12 +1463,6 @@ class _DispatcherMaintenanceLanes:
                 self._reconcile_inbox_needed = True
 
     def _wait_recovery_lane(self, site, wait, database, wake, before):
-        waiter = self.__dict__.get("_linux_waiters", {}).get(site)
-        if waiter is not None and wake is waiter.wake_event:
-            woken, external = waiter.wait(wait, self._stop)
-            if external:
-                self._note_external_recovery_wake(site)
-            return woken
         now = time.monotonic()
         deadline, audit = now + wait, now + _RECOVERY_OBSERVE_SECONDS
         while not self._stop.is_set():
@@ -1949,11 +1679,6 @@ class _DispatcherMaintenanceLanes:
             # 写前登记携带精确 request_id 唤醒对应车道；hub 满额、关闭或未开启都不影响。
             paths = self._dispatcher.paths
             with ExitStack() as hooks:
-                linux_waiter = _LinuxRecoveryWaiter.create(paths, site, wake)
-                if linux_waiter is not None:
-                    self._linux_waiters[site] = linux_waiter
-                    hooks.callback(lambda: self._linux_waiters.pop(site, None))
-                    hooks.callback(linux_waiter.close)
                 hooks.callback(self._stop.subscribe_wake(wake.set))
                 if site is _PROJECTION_SITE:
                     hooks.callback(register_recovery_target_waker(paths.root, "terminal", _note_projection_target))
@@ -1965,8 +1690,6 @@ class _DispatcherMaintenanceLanes:
                 if hub is not None:
                     hooks.callback(hub.subscribe((topic,), wake_event=wake).close)
                 unregister = hooks.pop_all().close
-        else:
-            linux_waiter = None
         backoff = LoopErrorBackoff()
         idle = IdleBackoff(cap_seconds=_RECOVERY_IDLE_AUDIT_SECONDS) if site is _RECONCILE_SITE else IdleBackoff()
         audit_interval = _RECOVERY_IDLE_AUDIT_SECONDS
@@ -1994,13 +1717,8 @@ class _DispatcherMaintenanceLanes:
                         self._ready_inbox_hint = False
                 earliest = time.monotonic() + poll
                 if topic is not None:
-                    if linux_waiter is not None and wake is linux_waiter.wake_event:
-                        linux_waiter.arm()
-                        before = None
-                        database = None
-                    else:
-                        before = self._recovery_idle_stamp(site)
-                        database = self._recovery_database_stamp(site) if observe else None
+                    before = self._recovery_idle_stamp(site)
+                    database = self._recovery_database_stamp(site) if observe else None
                 else:
                     before = None
                     database = None
