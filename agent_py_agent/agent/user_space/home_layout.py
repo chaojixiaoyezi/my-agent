@@ -203,7 +203,12 @@ def _write_seed_json(path: Path, payload: Mapping[str, object]) -> None:
 
 def reset_damaged_quota(path: Path) -> None:
     """配额文件坏了（断电后空的或半截），这个人的定时轮次会全部停住。坏文件另存，换成新用户的默认配额；能读懂的设置一律不动。"""
-    raw = path.read_bytes()
+    try:
+        raw = path.read_bytes()
+    # absent: 现在读不到（属主或权限不对、磁盘报错）不等于内容坏了：文件不动，只有他自己的写入照旧被配额核验拒绝并说明原因
+    except OSError as error:
+        _LOGGER.warning("OWNER_QUOTA_UNREADABLE path=%s reason=%s 配额文件读不到，没有改动它；请检查文件的属主和权限", path, error)
+        return
     try:
         if not isinstance(decode_json_document(raw), dict):
             raise ValueError("quota root is not an object")

@@ -47,3 +47,15 @@ def test_readable_quota_and_managed_local_users_are_left_alone(tmp_path):
     ensure_my_agent_home(tmp_path)
     ensure_owner_home(managed.root, OwnerIdentity("local", "user", "7"))
     assert main.owner_quota_json.read_text() == '{"max_disk_mb": 512}' and managed.owner_quota_json.read_bytes() == b""
+
+
+@pytest.mark.parametrize("identity", [OwnerIdentity.local_main(), OwnerIdentity("feishu", "user", "ou_fixture")])
+def test_a_quota_file_that_cannot_be_read_stops_neither_the_start_nor_that_person(tmp_path, caplog, identity):
+    """管理员用 sudo 改过以后属主不对，服务读不到它：不能因此起不来，也不能把它当成坏文件换掉。"""
+    home = _home(tmp_path, identity)
+    path = home.owner_quota_json
+    path.unlink()
+    path.symlink_to(tmp_path / "nowhere.json")  # 测试以 root 运行时 chmod 拦不住读取，断开的链接同样是“有这个文件、读不到”
+    with caplog.at_level(logging.WARNING, logger=home_layout.__name__):
+        ensure_my_agent_home(tmp_path) if identity == OwnerIdentity.local_main() else ensure_owner_home(home.root, identity)
+    assert path.is_symlink() and not list(path.parent.glob("quota.json.damaged-*")) and str(path) in caplog.text
