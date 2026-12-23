@@ -288,6 +288,36 @@ def test_undelivered_reply_stays_pending_and_redelivers_without_model_turn(tmp_p
     assert final_rows[0].metadata["conversation_request_id"] == native_request
 
 
+@pytest.mark.parametrize("cut", [BlockingIOError("projection is busy"), SystemExit("killed")], ids=["busy", "killed"])
+def test_sub_agent_result_cut_off_while_going_out_is_sent_later_without_model_turn(tmp_path, cut) -> None:
+    """外发账本正忙、或进程死在外发这一步：子任务汇总已经写好，本人最终必须收到，且只收到一次。"""
+    agent, backend = _agent(tmp_path, "子任务都回来了。")
+    store = agent.conversation_store
+    thread = store.threads.get_or_create({"canonical_user_id": "owner-im", "channel": "feishu",
+        "channel_conversation_id": "chat-im", "channel_user_id": "open-id-im", "now": 1.0})
+    store.tasks.bind({"thread_id": thread.thread_id, "task_id": "task-im", "goal": "派两个子任务", "status": "active"})
+    channels, cuts = _ScriptedDelivery(proactive=True, status="sent"), [cut]
+    send = channels.deliver
+
+    def deliver(context, envelope):
+        if cuts:
+            raise cuts.pop()
+        return send(context, envelope)
+
+    channels.deliver = deliver
+    scheduler = BackgroundMainAgentScheduler(
+        {"runtime": BackgroundMainAgentRuntime(agent=agent, store=store, channels=channels), "store": store})
+    signal = store.wakes.raise_signal({"thread_id": thread.thread_id, "reason": "subagent_runner_finished",
+                                       "root_task_id": "task-im", "now": 2.0})
+    with pytest.raises(type(cut)):
+        scheduler.tick(now=20.0)
+    assert store.tasks.load("task-im").status == "completed" and channels.sent == []
+
+    scheduler.tick(now=_wake_retry_at(store, signal, 51.0))
+    assert channels.sent == ["子任务都回来了。"] and len(backend.prompts) == 1
+    assert store.wakes.pending_one(signal.wake_signal_id) is None
+
+
 def test_background_report_log_carries_real_delivery_facts(capsys) -> None:
     """后台报告日志必须能回答“答复到底出没出去、落在哪里”。"""
     from agent_py_agent.agent.conversation.models import BackgroundMainAgentReport
