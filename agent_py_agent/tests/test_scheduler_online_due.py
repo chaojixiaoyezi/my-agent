@@ -32,9 +32,10 @@ def interval(due_job, tmp_path):
 
 def _register(repo, started, monkeypatch):
     # 注册用另一实例，与 Gateway 的全局调度入口和各 owner 仓库共享同一个物理索引。
-    # 墙钟在整个用例里停在注册时刻，各步时间由 now 传入，不构成一次拨动。
+    # 各步时间由 now 传入。墙钟从注册时刻起随单调钟一起走，机器再慢也不会被看成一次拨动。
     index = SchedulerDueIndex(repo.due_index.path)
-    monkeypatch.setattr(time, "time", lambda: started)
+    offset = started - time.monotonic()
+    monkeypatch.setattr(time, "time", lambda: offset + time.monotonic())
     return index.add_gateway_due_consumer(lambda *args: None, lambda *args: None)
 
 
