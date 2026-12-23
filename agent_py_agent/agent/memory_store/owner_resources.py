@@ -7,6 +7,7 @@ from pathlib import Path
 
 from ..capability.persona_repository import PersonaRepository
 from ..local_storage import LocalStore
+from ..runtime_db.execution_mode import ExecutionMode, resolve_execution_mode
 from ..user_space.owner_quota import OwnerQuotaEnforcer
 from ..user_space.runtime_paths import RuntimePathResolution
 from .candidates import CandidateService
@@ -71,6 +72,10 @@ def build_owner_local_store(config: object, paths: dict[str, object] | RuntimePa
         event_segment_period=getattr(config, "cold_segment_period", "day"),
         event_segment_max_bytes=getattr(config, "cold_segment_max_bytes", None),
         _managed_owner_root=managed_owner_root,
+        # 与 operation_store_selector 同一口径：只有托管执行把操作账记在 runtime.db。
+        # absent: 没写执行方式的配置按有没有用户目录推断，这是 resolve_execution_mode 对 None 的约定。
+        _operations_elsewhere=resolve_execution_mode(getattr(config, "execution_mode", None),
+                                                     has_home_dir=owner_home_dir is not None) is ExecutionMode.MANAGED,
     )
     # 只让规范 owner 工作区观察已在其 local.db 发布的 K2a 读票，不继承维护写票。
     store._foreground_short_body_reads = (

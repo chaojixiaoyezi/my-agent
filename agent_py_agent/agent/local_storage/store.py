@@ -52,6 +52,7 @@ class LocalStore(
         event_segment_period: Period = "day",
         event_segment_max_bytes: int | None = None,
         _managed_owner_root: str | Path | None = None,
+        _operations_elsewhere: bool = False,
     ):
         self.db_path = Path(db_path)
         self.root = self.db_path.parent
@@ -70,7 +71,7 @@ class LocalStore(
         self.scan_slice_ms = normalize_scan_slice_ms(scan_slice_ms)
         self._fts_available = False
         self._connection_local = local()
-        self._managed_owner_root = _managed_owner_root
+        self._operations_elsewhere = _operations_elsewhere
         self._init_schema(managed_owner_root=_managed_owner_root)
         self.task_registry = TaskRegistry(self)
 

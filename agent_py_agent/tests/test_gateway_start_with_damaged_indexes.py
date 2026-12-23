@@ -141,10 +141,10 @@ def _note(store, name):
 @SEEN_AT_OPEN
 def test_a_damaged_store_of_a_person_starts_empty_and_keeps_the_damaged_file(tmp_path, caplog, damage):
     path = tmp_path / "home" / "local_store" / "local.db"
-    assert _note(LocalStore(path, _managed_owner_root=tmp_path / "home"), "before") == 1
+    assert _note(LocalStore(path, _operations_elsewhere=True), "before") == 1
     content = _break(path, damage)
 
-    started = LocalStore(path, _managed_owner_root=tmp_path / "home")
+    started = LocalStore(path, _operations_elsewhere=True)
 
     assert _note(started, "after") == 1, "旧记录在坏文件里，新记录照常写"
     assert _kept(path) == [content] and f"LOCAL_STORE_DAMAGED path={path}" in caplog.text
@@ -158,6 +158,16 @@ def test_a_store_without_a_home_holds_the_operation_ledger_and_is_not_emptied(tm
     with pytest.raises(sqlite3.DatabaseError):
         LocalStore(path)
     assert path.read_bytes() == content
+
+
+def test_a_home_without_managed_execution_keeps_its_operation_ledger(tmp_path):
+    config = AgentConfig(model_backend="echo", my_agent_home=str(tmp_path / "home"), execution_mode="local_unmanaged")
+    path = SimpleAgent(config, tmp_path).local_store.db_path
+    content = _break(path, _random)
+
+    with pytest.raises(sqlite3.DatabaseError):
+        SimpleAgent(config, tmp_path)
+    assert path.read_bytes() == content and not _kept(path)
 
 
 def test_the_agent_of_the_administrator_starts_with_a_damaged_store(tmp_path):

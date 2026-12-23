@@ -324,6 +324,7 @@ class SubagentRunIndex:
         self._pool = _RunIndexPool(self)
         self._reader = self if read_only else type(self)(self.workspace, read_only=True)
         if not read_only:
+            opening = self._main_inode()
             try:
                 with self.connect():
                     pass
@@ -331,15 +332,20 @@ class SubagentRunIndex:
                 if sqlite_error_details(error).get("category") != "structural":
                     raise
                 # 构造 Agent 时就打开本索引，它写坏了不能让网关或这位用户起不来；各 run 的 task.json 才是原件，新库按原库存流程回填。
-                # 两个线程可能同时在构造：沿原打开门一个接一个，后来的看到库已换过就不再动它。
-                broken = self.path.lstat().st_ino
+                # 两个线程可能同时在构造：沿原打开门一个接一个，后来的看到库在自己打开之后换过就不再动它。
                 with locked_json_path(self.workspace / ".run-index-access.guard"):
-                    if self.path.lstat().st_ino == broken:
+                    if self._main_inode() == opening:
                         retire_idle_connections(now=float("inf"), path=self.path)
                         rebuild_damaged_projection(self.path, error, lambda: {"source": "subagent_canonical_runs"})
                 logger.warning("SUBAGENT_RUN_INDEX_REBUILT path=%s reason=%s", self.path, error)
                 with self.connect():
                     pass
+
+    def _main_inode(self):
+        try:
+            return self.path.lstat().st_ino
+        except FileNotFoundError:  # absent: 新工作区还没有索引，打开时才建。
+            return None
 
     # LLM: 只复用原DDL和八项旧源采样，原始运行目录保留且partial不得冒充完整覆盖。
     # 函数用途: 在当前连接重装查找表与原覆盖元数据，不同步扫描历史。
