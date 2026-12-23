@@ -25,14 +25,18 @@ from .session_messaging import (
     SESSION_TASK_ORIGIN_KIND,
 )
 from .store_guidance_acknowledgements import GuidanceAcknowledgements, transcript_dedupe_key
-from .store_guidance_ledger import GuidanceLedger
+from .store_guidance_ledger import (
+    GuidanceLedger,
+    list_kept_or_dir_json_paths,
+    remove_kept_or_file,
+    storage_has_turn_or_batch_rows,
+)
 from .store_guidance_records import (
     GuidanceOnceReceipt,
     _legacy_prompt_submission_unknown_receipt,
     _rebound_guidance_receipt,
 )
 from .store_guidance_submission import GuidanceSubmissions
-from .store_io import unlink_quietly
 from .wake_poison import WAKE_VERDICT_FAILURE, verdict_for_error
 
 
@@ -101,8 +105,7 @@ class GuidanceRebinding:
         if not dedupe_key:
             return ""
         receipt_path = self.storage.guidance_dedupe_path(dedupe_key)
-        transition = receipt_path.with_name(f".{receipt_path.name}.transition")
-        with locked_file_transition(transition):
+        with self.ledger.receipt_guard(receipt_path):
             receipt = self.ledger.read_receipt(receipt_path)
             if receipt is None or receipt.entry.guidance_id != entry.guidance_id:
                 raise DataCorruptionError("conversation guidance receipt entry mismatch")
@@ -150,7 +153,7 @@ class GuidanceRebinding:
         self.ledger.write_receipt(self.storage.guidance_dedupe_path(receipt.dedupe_key), rebound.to_dict(), writer=write_json_file_atomic)
         self.ledger.ensure_turn_index(rebound)
         self.ledger.rebind_input_index(rebound, old_turn_id=old_turn_id)
-        unlink_quietly(self.storage.guidance_turn_index_path(old_turn_id, receipt.dedupe_key))
+        remove_kept_or_file(self.storage.guidance_turn_index_path(old_turn_id, receipt.dedupe_key))
         return rebound
 
 
@@ -234,9 +237,11 @@ class GuidanceRecovery:
             summary["errors"] += self.submissions.repair_locked(
                 turn_id
             )
+            if not storage_has_turn_or_batch_rows(self.storage):
+                return summary
             turn_digest = hashlib.sha256(turn_id.encode("utf-8")).hexdigest()
             index_dir = self.storage.guidance_turn_index_dir / turn_digest
-            for index_path in sorted(index_dir.glob("*.json")):
+            for index_path in list_kept_or_dir_json_paths(index_dir):
                 self._release_reserved_index_locked(
                     index_path, turn_id=turn_id, expected_attempt=expected_attempt, summary=summary,
                 )
@@ -258,7 +263,7 @@ class GuidanceRecovery:
             if errors:
                 raise DataCorruptionError("guidance replay batch repair is incomplete")
             receipt_path = self.storage.guidance_dedupe_path(dedupe_key)
-            with locked_file_transition(receipt_path.with_name(f".{receipt_path.name}.transition")):
+            with self.ledger.receipt_guard(receipt_path):
                 receipt = self.ledger.read_receipt(receipt_path)
                 if receipt is None or receipt.dedupe_key != dedupe_key:
                     raise DataCorruptionError("guidance replay receipt is unavailable")
@@ -288,9 +293,8 @@ class GuidanceRecovery:
             summary["errors"] += 1
             return
         receipt_path = self.storage.guidance_dedupe_path(dedupe_key)
-        transition = receipt_path.with_name(f".{receipt_path.name}.transition")
         try:
-            with locked_file_transition(transition):
+            with self.ledger.receipt_guard(receipt_path):
                 receipt = self.ledger.read_receipt(receipt_path)
                 metadata = (
                     receipt.entry.metadata
@@ -386,8 +390,12 @@ class GuidanceRecovery:
         summary["errors"] += self.acknowledgements.repair_locked(turn_id)
         turn_digest = hashlib.sha256(turn_id.encode("utf-8")).hexdigest()
         index_dir = self.storage.guidance_turn_index_dir / turn_digest
-        indexes = (sorted(index_dir.glob("*.json")) if settlement.dedupe_keys is None else
-                   tuple(self.storage.guidance_turn_index_path(turn_id, key) for key in sorted(settlement.dedupe_keys)))
+        if settlement.dedupe_keys is not None:
+            indexes = tuple(self.storage.guidance_turn_index_path(turn_id, key) for key in sorted(settlement.dedupe_keys))
+        elif not storage_has_turn_or_batch_rows(self.storage):
+            indexes = ()
+        else:
+            indexes = tuple(list_kept_or_dir_json_paths(index_dir))
         for index_path in indexes:
             index_report = read_json_file_report(
                 index_path,
@@ -405,7 +413,7 @@ class GuidanceRecovery:
                 outcomes = ("errors",)
             if "released" in outcomes:
                 # 已释放给下一回合：这一回合的索引不再指向它，下一回合认领时会绑到自己名下。
-                unlink_quietly(index_path)
+                remove_kept_or_file(index_path)
             _count_outcomes(summary, outcomes)
         # Internal non-idempotent request guidance has no receipt state. The
         # delivered projection is its only durable retirement fact, so close it
@@ -441,7 +449,7 @@ class GuidanceRecovery:
     # 函数用途: 回合收尾时结算本回合索引里的一条补充消息回执。
     def _settle_turn_receipt(self, dedupe_key: str, turn_id: str, settlement: TurnEndSettlement) -> tuple[str, ...]:
         receipt_path = self.storage.guidance_dedupe_path(dedupe_key)
-        with locked_file_transition(receipt_path.with_name(f".{receipt_path.name}.transition")):
+        with self.ledger.receipt_guard(receipt_path):
             receipt = self.ledger.read_receipt(receipt_path)
             metadata = receipt.entry.metadata if receipt is not None and isinstance(receipt.entry.metadata, dict) else {}
             if receipt is None or str(metadata.get("expected_turn_id") or "").strip() != turn_id:
@@ -460,14 +468,14 @@ class GuidanceRecovery:
     # 函数用途: 列出本回合被收口拒收、还没定下有没有接续的插话回执。
     def closeout_replay_receipts(self, turn_id: str) -> list[GuidanceOnceReceipt]:
         normalized = str(turn_id or "").strip()
-        if not normalized:
+        if not normalized or not storage_has_turn_or_batch_rows(self.storage):
             return []
         bucket = self.storage.guidance_turn_index_dir / hashlib.sha256(
             normalized.encode("utf-8")
         ).hexdigest()
-        if not bucket.is_dir():
+        paths = list_kept_or_dir_json_paths(bucket)
+        if not paths:
             return []
-        paths = sorted(bucket.glob("*.json"))
         with self.ledger.turn_guard(normalized):
             receipts = (self._read_closeout_replay_receipt(path, normalized) for path in paths)
             return [receipt for receipt in receipts if receipt is not None]
@@ -480,7 +488,7 @@ class GuidanceRecovery:
         if not dedupe_key or not outcome:
             return
         receipt_path = self.storage.guidance_dedupe_path(dedupe_key)
-        with locked_file_transition(receipt_path.with_name(f".{receipt_path.name}.transition")):
+        with self.ledger.receipt_guard(receipt_path):
             receipt = self.ledger.read_receipt(receipt_path)
             if receipt is None or receipt.migration.get("closeout_replay") != CLOSEOUT_REPLAY_PENDING:
                 return
@@ -495,7 +503,7 @@ class GuidanceRecovery:
         if report.load_error is not None or not dedupe_key:
             return None
         receipt_path = self.storage.guidance_dedupe_path(dedupe_key)
-        with locked_file_transition(receipt_path.with_name(f".{receipt_path.name}.transition")):
+        with self.ledger.receipt_guard(receipt_path):
             receipt = self.ledger.read_receipt(receipt_path)
         if receipt is None or not closeout_replay_pending(receipt, turn_id):
             return None
@@ -505,15 +513,16 @@ class GuidanceRecovery:
     # 函数用途: 回合结束时释放仍未被任何轮次认领的补充消息，使其可被后续轮次接手。
     def release_unclaimed(self, turn_id: str) -> int:
         normalized = str(turn_id or "").strip()
-        if not normalized:
+        if not normalized or not storage_has_turn_or_batch_rows(self.storage):
             return 0
         bucket = self.storage.guidance_turn_index_dir / hashlib.sha256(
             normalized.encode("utf-8")
         ).hexdigest()
-        if not bucket.is_dir():
+        paths = list_kept_or_dir_json_paths(bucket)
+        if not paths:
             return 0
         released = 0
-        for path in sorted(bucket.glob("*.json")):
+        for path in paths:
             try:
                 report = read_json_file_report(
                     path, context="conversation.guidance_turn_index.read"
@@ -525,8 +534,7 @@ class GuidanceRecovery:
                 if not dedupe_key or str(payload.get("expected_turn_id") or "") != normalized:
                     continue
                 receipt_path = self.storage.guidance_dedupe_path(dedupe_key)
-                transition = receipt_path.with_name(f".{receipt_path.name}.transition")
-                with locked_file_transition(transition):
+                with self.ledger.receipt_guard(receipt_path):
                     receipt = self.ledger.read_receipt(receipt_path)
                     if receipt is None or receipt.status != "pending":
                         continue
@@ -551,7 +559,7 @@ class GuidanceRecovery:
                     )
                     self.ledger.write_receipt(receipt_path, updated.to_dict(), writer=write_json_file_atomic)
                     released += 1
-                unlink_quietly(path)
+                remove_kept_or_file(path)
             except Exception:
                 # 释放是兜底恢复动作：单条损坏不能打断回合收口，也不能影响其他插话。
                 continue

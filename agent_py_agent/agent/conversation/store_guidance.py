@@ -141,10 +141,8 @@ class GuidanceStore:
             raise ValueError("guidance dedupe_key is required")
         digest = _guidance_input_digest(request)
         receipt_path = self.storage.guidance_dedupe_path(key)
-        transition = receipt_path.with_name(f".{receipt_path.name}.transition")
         check_io_deadline(deadline)
-        lock_options = {} if blocking else {"blocking": False}
-        with locked_file_transition(transition, **lock_options):
+        with self.ledger.receipt_guard(receipt_path, blocking=blocking):
             check_io_deadline(deadline)
             receipt = self.ledger.read_receipt(receipt_path, **options)
             check_io_deadline(deadline)
@@ -188,8 +186,7 @@ class GuidanceStore:
         if not key:
             return None
         receipt_path = self.storage.guidance_dedupe_path(key)
-        transition = receipt_path.with_name(f".{receipt_path.name}.transition")
-        with locked_file_transition(transition):
+        with self.ledger.receipt_guard(receipt_path):
             receipt = self.ledger.read_receipt(receipt_path)
             if receipt is None:
                 return None
@@ -208,8 +205,7 @@ class GuidanceStore:
         if not key or normalized not in {"submitted", "consumed", "rejected"}:
             raise ValueError("guidance receipt requires submitted, consumed, or rejected status")
         receipt_path = self.storage.guidance_dedupe_path(key)
-        transition = receipt_path.with_name(f".{receipt_path.name}.transition")
-        with locked_file_transition(transition):
+        with self.ledger.receipt_guard(receipt_path):
             receipt = self.ledger.read_receipt(receipt_path)
             if receipt is None:
                 raise KeyError(f"conversation guidance receipt not found: {key}")
@@ -247,8 +243,7 @@ class GuidanceStore:
         if not dedupe_key:
             return True
         receipt_path = self.storage.guidance_dedupe_path(dedupe_key)
-        transition = receipt_path.with_name(f".{receipt_path.name}.transition")
-        with locked_file_transition(transition):
+        with self.ledger.receipt_guard(receipt_path):
             receipt = self.ledger.read_receipt(receipt_path)
             if receipt is None or receipt.entry.guidance_id != entry.guidance_id:
                 raise DataCorruptionError("conversation guidance receipt entry mismatch")

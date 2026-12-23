@@ -615,6 +615,93 @@ _BASE_RUNTIME_SQL = (
         changes INTEGER NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS conversation_guidance_entries (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        conv_scope TEXT NOT NULL,
+        guidance_id TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        dedupe_key TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'pending',
+        entry_json TEXT NOT NULL,
+        created_at REAL NOT NULL DEFAULT 0,
+        UNIQUE(conv_scope, guidance_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_conv_guidance_recent "
+    "ON conversation_guidance_entries(conv_scope, target_type, target_id, seq DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_conv_guidance_pending "
+    "ON conversation_guidance_entries(conv_scope, status, target_type, target_id, seq DESC) "
+    "WHERE status IN ('pending', 'unknown')",
+    """
+    CREATE TABLE IF NOT EXISTS conversation_guidance_delivered (
+        conv_scope TEXT NOT NULL,
+        guidance_id TEXT NOT NULL,
+        delivered_at REAL NOT NULL,
+        PRIMARY KEY(conv_scope, guidance_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS conversation_guidance_errors (
+        conv_scope TEXT NOT NULL,
+        queue_name TEXT NOT NULL,
+        byte_offset INTEGER NOT NULL,
+        error_text TEXT NOT NULL,
+        PRIMARY KEY(conv_scope, queue_name, byte_offset)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS conversation_guidance_replies (
+        conv_scope TEXT NOT NULL,
+        input_id TEXT NOT NULL CHECK(length(input_id) > 0),
+        thread_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        dedupe_key TEXT NOT NULL,
+        delivery_committed INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(conv_scope, input_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_conv_guidance_replies_scope "
+    "ON conversation_guidance_replies(conv_scope, thread_id, task_id, delivery_committed)",
+    """
+    CREATE TABLE IF NOT EXISTS conversation_observations (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        conv_scope TEXT NOT NULL,
+        observation_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        needs_main INTEGER NOT NULL DEFAULT 0,
+        observed_at REAL NOT NULL DEFAULT 0,
+        handled_at REAL NOT NULL DEFAULT 0,
+        wake_signal_id TEXT NOT NULL DEFAULT '',
+        is_corrupt INTEGER NOT NULL DEFAULT 0,
+        event_json TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_conv_obs_id "
+    "ON conversation_observations(conv_scope, observation_id)",
+    "CREATE INDEX IF NOT EXISTS idx_conv_obs_thread_seq "
+    "ON conversation_observations(conv_scope, thread_id, seq DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_conv_obs_unhandled "
+    "ON conversation_observations(conv_scope, seq) "
+    "WHERE handled_at <= 0 AND is_corrupt = 0",
+    "CREATE INDEX IF NOT EXISTS idx_conv_obs_pending_all "
+    "ON conversation_observations(conv_scope, observed_at, observation_id) "
+    "WHERE handled_at <= 0 AND is_corrupt = 0 AND needs_main = 1",
+    "CREATE INDEX IF NOT EXISTS idx_conv_obs_pending_thread "
+    "ON conversation_observations(conv_scope, thread_id, observed_at, observation_id) "
+    "WHERE handled_at <= 0 AND is_corrupt = 0 AND needs_main = 1",
+    "CREATE INDEX IF NOT EXISTS idx_conv_obs_pending_wake "
+    "ON conversation_observations(conv_scope, wake_signal_id, observed_at, observation_id) "
+    "WHERE handled_at <= 0 AND is_corrupt = 0 AND wake_signal_id != ''",
+    """
+    CREATE TABLE IF NOT EXISTS conversation_observation_acks (
+        conv_scope TEXT NOT NULL,
+        observation_id TEXT NOT NULL,
+        handled_at REAL NOT NULL,
+        PRIMARY KEY(conv_scope, observation_id)
+    )
+    """,
 )
 
 

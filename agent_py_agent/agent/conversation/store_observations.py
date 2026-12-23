@@ -10,12 +10,18 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from ..common.bounded_read import read_at_most
-from ..common.json_io import append_private_jsonl_records_unlocked, locked_json_path
+from ..common.json_io import (
+    _lock_order_entry_points,
+    append_private_jsonl_records_unlocked,
+    locked_json_path,
+    path_thread_lock,
+)
 from ..common.nofollow_fs import (
     file_descriptor_change_ns,
     file_identity_snapshot,
@@ -23,13 +29,20 @@ from ..common.nofollow_fs import (
     read_tail_snapshot_beneath,
 )
 from ..runtime_errors import DataCorruptionError, runtime_error_report
+from ..user_space import kept_files
 from ..user_space.storage_lanes import STORAGE_LANE_SLICE_BYTES
 from .models import (
     ConversationThread,
     ObservationEvent,
     new_id,
 )
-from .observation_index import ObservationIndex, ObservationIndexError
+from .observation_index import (
+    ObservationIndex,
+    ObservationIndexError,
+    note_conv_db_mutation,
+    observations_table_marker,
+    query_conv_turn_flags,
+)
 from .store_index import _file_fingerprint
 from .store_io import (
     json_row,
@@ -48,6 +61,15 @@ from .thread_ledger_segments import (
 )
 
 _SHARD_MAIN_EVENTS_CACHE_MAX_ENTRIES_COUNT = 512
+
+
+@contextmanager
+def _in_process_observation_guard(path: Path):
+    category_for_path, ordered_lock, _, _ = _lock_order_entry_points()
+    handle = path_thread_lock(path)
+    level = category_for_path(path, None)
+    with ordered_lock(level, handle.lock, blocking=True, observed_path=path):
+        yield
 
 
 # LLM: 事件冻结不代表metadata不可变；只复制可变成员，不重新from_dict，也不暴露索引原始负载。
@@ -213,6 +235,62 @@ class ObservationStore:
         thread_id = str(request.get("thread_id") or "")
         thread = self._require_thread(thread_id)
         event, current = observation_from_request(thread.thread_id, request)
+        db_scope = self._index.ensure_obs_db_active()
+        if db_scope is not None:
+            owner_root, conv_scope = db_scope
+            path = self.storage.observation_path(thread_id)
+            marker = observations_table_marker(conv_scope)
+            with _in_process_observation_guard(path):
+                self._require_thread(thread_id)
+                with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
+                    ack_row = conn.execute(
+                        "SELECT handled_at FROM conversation_observation_acks WHERE conv_scope=? AND observation_id=?",
+                        (conv_scope, event.observation_id),
+                    ).fetchone()
+                    eff_handled = (
+                        float(ack_row[0])
+                        if ack_row is not None and float(ack_row[0]) > 0
+                        else float(event.handled_at or 0.0)
+                    )
+                    if eff_handled > 0 and (ack_row is None or float(ack_row[0]) <= 0):
+                        conn.execute(
+                            """INSERT INTO conversation_observation_acks(conv_scope, observation_id, handled_at)
+                               VALUES (?, ?, ?)
+                               ON CONFLICT(conv_scope, observation_id) DO UPDATE SET
+                                   handled_at = excluded.handled_at
+                               WHERE conversation_observation_acks.handled_at <= 0""",
+                            (conv_scope, event.observation_id, eff_handled),
+                        )
+                    stored_event = replace(event, handled_at=eff_handled) if eff_handled != event.handled_at else event
+                    needs_main = int(bool(stored_event.requires_main_agent or stored_event.requires_llm_report))
+                    ej = json.dumps(stored_event.to_dict(), ensure_ascii=False, sort_keys=True)
+                    conn.execute(
+                        """INSERT INTO conversation_observations(
+                               conv_scope, observation_id, thread_id, needs_main,
+                               observed_at, handled_at, wake_signal_id, is_corrupt, event_json)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)""",
+                        (
+                            conv_scope,
+                            stored_event.observation_id,
+                            thread.thread_id,
+                            needs_main,
+                            float(stored_event.observed_at or 0.0),
+                            eff_handled,
+                            str(stored_event.wake_signal_id or ""),
+                            ej,
+                        ),
+                    )
+                    kept_files._bump_family_changes_in_tx(conn, marker)
+            self._index._expect_next_plan_bump = True
+            note_conv_db_mutation(owner_root, conv_scope)
+            self._update_thread_atomic(
+                thread.thread_id,
+                lambda latest: replace(
+                    latest,
+                    updated_at=max(latest.updated_at, current),
+                ),
+            )
+            return event
         # 私有追加：0600/0700，存量宽权限观察账本下次写入即收紧；内容逐字节不变。
         path = self.storage.observation_path(thread_id)
         with locked_json_path(path):
@@ -278,6 +356,76 @@ class ObservationStore:
 
     # 近期有限窗口优先读尾；全量与未处理筛选仍读全账，ack 仅查询实际读到的精确 ID。
     # 尾窗没有覆盖范围信息，事件不足时保守回退，避免坏行或空白块遮住较早的有效事件。
+    def _db_active_thread_report(
+        self,
+        owner_root: Path,
+        conv_scope: str,
+        thread_id: str,
+        path: Path,
+        *,
+        limit: int,
+        include_handled: bool,
+    ) -> tuple[list[ObservationEvent], list[dict[str, Any]]]:
+        with kept_files._borrow_read_connection(owner_root, "user") as conn:
+            has_corrupt = (
+                conn.execute(
+                    "SELECT 1 FROM conversation_observations WHERE conv_scope=? AND thread_id=? AND is_corrupt=1 LIMIT 1",
+                    (conv_scope, thread_id),
+                ).fetchone()
+                is not None
+            )
+            if not has_corrupt:
+                args: list[object] = [conv_scope, thread_id]
+                sql = (
+                    "SELECT handled_at, event_json FROM conversation_observations "
+                    "WHERE conv_scope=? AND thread_id=?"
+                )
+                if not include_handled:
+                    sql += " AND handled_at <= 0"
+                sql += " ORDER BY seq DESC"
+                if limit > 0:
+                    sql += " LIMIT ?"
+                    args.append(limit)
+                fetched = conn.execute(sql, args).fetchall()
+                events: list[ObservationEvent] = []
+                for h_at, ej in reversed(fetched):
+                    ev = ObservationEvent.from_dict(json.loads(str(ej)))
+                    eff = float(h_at or ev.handled_at or 0.0)
+                    events.append(ev if eff == ev.handled_at else replace(ev, handled_at=eff))
+                return events, []
+            full_rows = conn.execute(
+                "SELECT is_corrupt, handled_at, event_json FROM conversation_observations "
+                "WHERE conv_scope=? AND thread_id=? ORDER BY seq ASC",
+                (conv_scope, thread_id),
+            ).fetchall()
+        events = []
+        errors: list[dict[str, Any]] = []
+        valid_idx = 0
+        for line_no, (is_c, h_at, ej) in enumerate(full_rows, start=1):
+            if int(is_c):
+                clean_line = str(ej).rstrip("\r\n")
+                row_obj, row_err = json_row(
+                    clean_line, context="conversation.observations.read", path=path, line_number=line_no
+                )
+                if row_err is not None:
+                    errors.append(row_err)
+                elif row_obj is not None:
+                    valid_idx += 1
+                    parsed_evs, parse_errs = _observation_events([row_obj], {})
+                    for pe in parse_errs:
+                        pe["row_index"] = valid_idx
+                        errors.append(pe)
+                    events.extend(parsed_evs)
+                continue
+            valid_idx += 1
+            ev = ObservationEvent.from_dict(json.loads(str(ej)))
+            eff = float(h_at or ev.handled_at or 0.0)
+            ev = ev if eff == ev.handled_at else replace(ev, handled_at=eff)
+            if include_handled or ev.handled_at <= 0:
+                events.append(ev)
+        selected = events if limit <= 0 else events[-limit:]
+        return selected, errors
+
     def recent_report(
         self,
         thread_id: str,
@@ -286,6 +434,51 @@ class ObservationStore:
         include_handled: bool = True,
     ) -> tuple[list[ObservationEvent], list[dict[str, Any]]]:
         path = self.storage.observation_path(thread_id)
+        db_scope = self._index.ensure_obs_db_active()
+        if db_scope is not None:
+            owner_root, conv_scope = db_scope
+            events, errors = self._db_active_thread_report(
+                owner_root, conv_scope, thread_id, path, limit=limit, include_handled=include_handled
+            )
+            if (
+                not include_handled
+                or (limit > 0 and len(events) >= limit)
+                or self._index.has_no_legacy_obs_archive(owner_root, conv_scope)
+            ):
+                return events, errors
+            directory = archive_dir_for(path)
+            if not directory.exists():
+                return events, errors
+            header = read_manifest_header(directory) if limit > 0 else None
+            if header is not None:
+                last = header["last_seq"]
+                lower = max(0, last - max(128, limit))
+                paths = (directory / f"seg-{sequence:06d}.jsonl" for sequence in range(last, lower, -1))
+                manifest = header
+            else:
+                manifest = read_manifest(directory)
+                paths = (directory / entry["file"] for entry in reversed(manifest["segments"]))
+                lower = 0
+            errors.extend(manifest.get("load_errors", []))
+            if manifest["coverage"] == "partial" and not manifest.get("load_errors"):
+                errors.append({"coverage": "partial", "path": str(directory / "manifest.json"),
+                               "message": "thread ledger manifest was rebuilt"})
+            chunks = [events]
+            count = len(events)
+            for segment in paths:
+                if file_stamp(segment) is None:
+                    errors.append({"coverage": "partial", "path": str(segment), "message": "thread ledger segment is missing"})
+                    continue
+                older, load_errors = self._recent_path_report(segment, limit=max(0, limit - count), include_handled=True)
+                errors.extend(load_errors)
+                chunks.append(older)
+                count += len(older)
+                if limit > 0 and count >= limit:
+                    break
+            if lower and count < limit:
+                errors.append({"coverage": "partial", "path": str(directory),
+                               "message": "thread ledger recent window exceeds bounded archive probe"})
+            return [event for chunk in reversed(chunks) for event in chunk], errors
         directory = archive_dir_for(path)
         if not path.exists() and not directory.exists():
             return [], []
@@ -339,6 +532,141 @@ class ObservationStore:
                 or type(max_segments) is not int or not 0 <= max_segments <= 128):
             raise ValueError("观察窗口需要1至128条、1至1048576字节及0至128段预算")
         path = self.storage.observation_path(thread_id)
+        db_scope = self._index.ensure_obs_db_active()
+        if db_scope is not None:
+            owner_root, conv_scope = db_scope
+            directory = archive_dir_for(path)
+            has_archive = (not self._index.has_no_legacy_obs_archive(owner_root, conv_scope)) and directory.exists()
+            errors: list[dict[str, Any]] = []
+            reasons: list[str] = []
+            chunks: list[list[ObservationEvent]] = []
+            remaining, segments, count = max_bytes, 0, 0
+
+            def db_partial(code: str, target: Path) -> None:
+                if code not in reasons:
+                    reasons.append(code)
+                errors.append({"coverage": "partial", "reason_code": code, "path": str(target)})
+
+            header = None
+            if has_archive:
+                if remaining < 512:
+                    db_partial("byte_budget_exhausted", directory)
+                else:
+                    remaining -= 512
+                    try:
+                        navigation_before = file_stamp(directory / "manifest.json")
+                        header = read_manifest_header(directory)
+                        if navigation_before != file_stamp(directory / "manifest.json"):
+                            db_partial("archive_navigation_changed", directory)
+                            header = None
+                    except (OSError, ValueError, TypeError, DataCorruptionError) as exc:
+                        errors.append(runtime_error_report(exc, context="conversation.observations.window"))
+                    if header is None or header.get("pending") is not None:
+                        db_partial("archive_navigation_unknown", directory)
+                        header = None
+                    elif header["coverage"] != "complete":
+                        db_partial("archive_coverage_partial", directory)
+
+            truncated = False
+            all_ranges_read = True
+            with kept_files._borrow_read_connection(owner_root, "user") as conn:
+                db_rows = conn.execute(
+                    "SELECT is_corrupt, handled_at, event_json FROM conversation_observations "
+                    "WHERE conv_scope=? AND thread_id=? ORDER BY seq DESC LIMIT ?",
+                    (conv_scope, thread_id, limit + 1),
+                ).fetchall()
+            has_more_db = len(db_rows) > limit
+            selected_db = db_rows[:limit]
+            kept_db: list[tuple[int, float, str]] = []
+            cut_by_bytes = False
+            for is_c, h_at, ej in selected_db:
+                row_len = len(str(ej).encode("utf-8", errors="surrogateescape")) + 1
+                if row_len > remaining:
+                    cut_by_bytes = True
+                    break
+                remaining -= row_len
+                kept_db.append((int(is_c), float(h_at or 0.0), str(ej)))
+            active_events: list[ObservationEvent] = []
+            for is_c, h_at, ej in reversed(kept_db):
+                if is_c:
+                    row_obj, row_err = json_row(
+                        ej.rstrip("\r\n"), context="conversation.observations.window", path=path, line_number=0
+                    )
+                    if row_err is not None:
+                        errors.append(row_err)
+                        db_partial("unreadable_rows", path)
+                    elif row_obj is not None:
+                        parsed_evs, parse_errs = _observation_events([row_obj], {})
+                        errors.extend(parse_errs)
+                        if parse_errs:
+                            db_partial("unreadable_events", path)
+                        active_events.extend(parsed_evs)
+                else:
+                    ev = ObservationEvent.from_dict(json.loads(ej))
+                    eff = float(h_at or ev.handled_at or 0.0)
+                    active_events.append(ev if eff == ev.handled_at else replace(ev, handled_at=eff))
+            chunks.append(active_events)
+            count += len(active_events)
+            cut = cut_by_bytes or has_more_db
+            all_ranges_read = not cut
+            if cut and count < limit:
+                truncated = True
+                db_partial("tail_range_incomplete", path)
+
+            if not truncated and header is not None:
+                last = header["last_seq"]
+                for seq in range(last, max(0, last - max_segments), -1):
+                    target = directory / f"seg-{seq:06d}.jsonl"
+                    if count >= limit:
+                        all_ranges_read = False
+                        break
+                    if remaining <= 0:
+                        db_partial("byte_budget_exhausted", target)
+                        all_ranges_read = False
+                        break
+                    segments += 1
+                    rows, load_errors, seg_cut, consumed, missing = _observation_tail_window(
+                        target, remaining, limit - count
+                    )
+                    remaining -= consumed
+                    all_ranges_read = all_ranges_read and not seg_cut
+                    errors.extend(load_errors)
+                    if load_errors:
+                        db_partial("unreadable_rows", target)
+                    if missing:
+                        db_partial("archive_segment_missing", target)
+                    handled = (
+                        self._read_handled([str(row.get("observation_id") or "") for row in rows])
+                        if rows
+                        else {}
+                    )
+                    evs, parse_errors = _observation_events(rows, handled)
+                    errors.extend(parse_errors)
+                    if parse_errors:
+                        db_partial("unreadable_events", target)
+                    chunks.append(evs)
+                    count += len(evs)
+                    if seg_cut and count < limit:
+                        truncated = True
+                        db_partial("tail_range_incomplete", target)
+                        break
+
+            if count < limit and header is not None and header["last_seq"] > segments and not truncated:
+                db_partial("archive_segment_budget_exhausted", directory)
+            if has_archive and count < limit and not reasons:
+                db_partial("archive_history_unverified", directory)
+            source_exhausted = not reasons and all_ranges_read and not has_archive
+            coverage = {
+                "status": "partial" if reasons else "complete",
+                "reason_codes": reasons,
+                "requested_window_complete": not reasons and (count >= limit or source_exhausted),
+                "source_exhausted": source_exhausted,
+                "history_coverage": "complete" if source_exhausted else "unknown",
+                "limit": limit,
+                "bytes_read_upper_bound": max_bytes - remaining,
+                "segments_read": segments,
+            }
+            return [event for chunk in reversed(chunks) for event in chunk][-limit:], errors, coverage
         directory = archive_dir_for(path)
         errors, reasons, chunks = [], [], []
         remaining, segments, count = max_bytes, 0, 0
@@ -453,6 +781,8 @@ class ObservationStore:
             if not isinstance(thread_id, str) or not thread_id.strip():
                 raise ValueError("未处理观察需要准确线程身份")
             return self._index.pending(limit, thread_id=thread_id)
+        if self._index.ensure_obs_db_active() is not None:
+            return self._index.pending(limit)
         if not self._small_observation_snapshot():
             return self._index.pending(limit)
         index = self.storage.indexes.get("observations")
@@ -544,6 +874,8 @@ class ObservationStore:
             self._index.ack(ids, current)
 
     def _read_handled(self, observation_ids=()) -> dict[str, float]:
+        if self._index.ensure_obs_db_active() is not None:
+            return self._index.handled(observation_ids)
         with self._memo_lock:
             before = _file_fingerprint(self._index.journal_path)
             handled = self._index.handled(observation_ids)

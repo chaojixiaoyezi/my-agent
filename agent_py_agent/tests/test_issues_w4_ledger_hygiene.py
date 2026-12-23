@@ -261,6 +261,42 @@ def _guidance(store, key, *, target="thread-a", status="consumed"):
     return store.storage.guidance_dedupe_path(key), store.storage.guidance_turn_index_path(turn, key), store.storage.guidance_input_index_path(input_id)
 
 
+def _guidance_exists(path: Path) -> bool:
+    from agent_py_agent.agent.user_space import kept_files
+
+    return kept_files.exists(path) if kept_files.active_ref(path) is not None else path.exists()
+
+
+def _guidance_batch_snapshots(store) -> dict[Path, bytes]:
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+    from agent_py_agent.agent.user_space import kept_files
+    from agent_py_agent.agent.user_space.kept_file_families import resolve_kept_dir_ref
+
+    snapshots: dict[Path, bytes] = {}
+    for directory in (
+        store.storage.guidance_ack_batches_dir,
+        store.storage.guidance_submission_batches_dir,
+    ):
+        dir_ref = resolve_kept_dir_ref(directory)
+        if dir_ref is not None and kept_files.active_dir(directory) is not None:
+            prefix = dir_ref.key_prefix
+            repo = RuntimeRepository(kept_files.db_path_for_root(dir_ref.root, "user"))
+            with repo._kept_read_connection() as conn:
+                rows = conn.execute(
+                    "SELECT key, body FROM kept_files WHERE family=? ORDER BY key",
+                    (dir_ref.family.name,),
+                ).fetchall()
+            for key, body in rows:
+                key_str = str(key)
+                if key_str.startswith(prefix) and key_str.endswith(".json"):
+                    rel = key_str[len(prefix):]
+                    snapshots[directory.joinpath(*rel.split("/"))] = bytes(body)
+        else:
+            for path in directory.rglob("*.json"):
+                snapshots[path] = path.read_bytes()
+    return snapshots
+
+
 # LLM: 只在本例临时home中删除线程并写正式退休journal，waiting由真实trash目录表示。
 # 函数用途: 构造可验证的purged或waiting退休证明。
 def _retired(home, store, thread_id="thread-a", *, waiting=False):
@@ -279,24 +315,33 @@ def _retired(home, store, thread_id="thread-a", *, waiting=False):
 # LLM: 只清已结算侧记录，顺序为turn/input引用再receipt，pending和模型批次权威都保留。
 # 函数用途: 验证guidance退休的精确对象、顺序和保留集。
 def test_guidance_requires_purged_proof_and_unlinks_references_first(tmp_path, monkeypatch, status):
+    from agent_py_agent.agent.user_space import kept_files
+
     home, store = _owner(tmp_path)
     receipt, turn, input_path = _guidance(store, "settled", status=status)
     pending, _, _ = _guidance(store, "pending", status="pending")
-    batches = {path: path.read_bytes() for directory in (store.storage.guidance_ack_batches_dir,
-        store.storage.guidance_submission_batches_dir) for path in directory.rglob("*.json")}
+    batches = _guidance_batch_snapshots(store)
     _retired(home, store)
     original, removed = Path.unlink, []
+    original_kept_remove = kept_files.remove
 
     def unlink(path, *args, **kwargs):
         if path in (receipt, turn, input_path):
             removed.append(path)
         return original(path, *args, **kwargs)
 
+    def kept_remove(path, *args, **kwargs):
+        p = Path(path)
+        if p in (receipt, turn, input_path):
+            removed.append(p)
+        return original_kept_remove(path, *args, **kwargs)
+
     monkeypatch.setattr(Path, "unlink", unlink)
+    monkeypatch.setattr(kept_files, "remove", kept_remove)
     rows = _drain(home, time.time() + 31 * DAY)
     assert removed == [turn, input_path, receipt]
-    assert pending.exists() and _count(rows, "protected", "guidance_unsettled") == 1
-    assert {path: path.read_bytes() for path in batches} == batches
+    assert _guidance_exists(pending) and _count(rows, "protected", "guidance_unsettled") == 1
+    assert _guidance_batch_snapshots(store) == batches
     if batches:
         assert _count(rows, "skipped", "guidance_batches") >= 1
 
@@ -312,11 +357,11 @@ def test_guidance_waiting_watermark_and_later_purge(tmp_path):
     second = _guidance(store, "second", target="thread-b")
     trash = _retired(home, store, "thread-b", waiting=True)
     rows = _drain(home, time.time() + 31 * DAY)
-    assert not first[0].exists() and second[0].exists()
+    assert not _guidance_exists(first[0]) and _guidance_exists(second[0])
     assert rows[-1]["cursor"]["journal_offset"] == boundary
     trash.rmdir()
     following = _drain(home, time.time() + 31 * DAY, cursor=rows[-1]["cursor"])
-    assert not second[0].exists()
+    assert not _guidance_exists(second[0])
     assert following[-1]["cursor"]["journal_offset"] > boundary
 
 
@@ -327,7 +372,7 @@ def test_absent_thread_without_journal_never_authorizes_guidance_retirement(tmp_
     receipt, _, _ = _guidance(store, "untracked")
     store.storage.thread_path("thread-a").unlink()
     _drain(home, time.time() + 366 * DAY)
-    assert receipt.exists()
+    assert _guidance_exists(receipt)
 
 
 # LLM: 不同workspace根都应被处理，单条预算每片不超量且游标受正式校验。
@@ -466,11 +511,13 @@ def test_guidance_unlink_failure_preserves_journal_retry(tmp_path, monkeypatch):
     from agent_py_agent.agent.conversation.store_ledger_retention import (
         maintain_conversation_ledgers_lane,
     )
+    from agent_py_agent.agent.user_space import kept_files
 
     home, store = _owner(tmp_path)
     receipt, turn, input_path = _guidance(store, "retry")
     _retired(home, store)
     original, failed = Path.unlink, []
+    original_kept_remove = kept_files.remove
 
     def fail_once(path, *args, **kwargs):
         if path == receipt and not failed:
@@ -478,17 +525,24 @@ def test_guidance_unlink_failure_preserves_journal_retry(tmp_path, monkeypatch):
             raise OSError("simulated guidance receipt failure")
         return original(path, *args, **kwargs)
 
+    def kept_fail_once(path, *args, **kwargs):
+        if Path(path) == receipt and not failed:
+            failed.append(True)
+            raise OSError("simulated guidance receipt failure")
+        return original_kept_remove(path, *args, **kwargs)
+
     monkeypatch.setattr(Path, "unlink", fail_once)
+    monkeypatch.setattr(kept_files, "remove", kept_fail_once)
     cursor = None
     for _ in range(32):
         row = maintain_conversation_ledgers_lane(_request(home, now=time.time() + 31 * DAY, cursor=cursor))
         cursor = row["cursor"]
         if row.get("errors"):
             break
-    assert failed and receipt.exists() and not turn.exists() and not input_path.exists()
+    assert failed and _guidance_exists(receipt) and not _guidance_exists(turn) and not _guidance_exists(input_path)
     assert row["cursor"]["journal_offset"] == 0
     _drain(home, time.time() + 31 * DAY, cursor=row["cursor"])
-    assert not receipt.exists()
+    assert not _guidance_exists(receipt)
 
 
 # LLM: 恢复batch不能只信游标中的线程ID，必须重新读原退休证明。
@@ -508,10 +562,10 @@ def test_guidance_restored_between_slices_is_preserved(tmp_path):
         cursor = row["cursor"]
         if cursor.get("inner", {}).get("batch"):
             break
-    assert cursor["inner"]["batch"] and receipt.exists()
+    assert cursor["inner"]["batch"] and _guidance_exists(receipt)
     store.threads.write(ConversationThread(thread_id="thread-a", canonical_user_id="test"))
     _drain(home, time.time() + 31 * DAY, cursor=cursor)
-    assert receipt.exists()
+    assert _guidance_exists(receipt)
 
 
 # LLM: 相同线程ID在不同会话根不是同一权威，只有journal点名的根获准退休。
@@ -523,7 +577,7 @@ def test_guidance_purged_proof_is_root_specific(tmp_path):
     second_receipt, _, _ = _guidance(second, "same-key", status="rejected")
     _retired(home, first)
     _drain(home, time.time() + 31 * DAY)
-    assert not first_receipt.exists() and second_receipt.exists()
+    assert not _guidance_exists(first_receipt) and _guidance_exists(second_receipt)
 
 
 @pytest.mark.parametrize("stamp", [None, 0, True, float("nan"), float("inf"), "invalid"])
@@ -593,6 +647,7 @@ def test_guidance_directory_error_preserves_journal_retry(tmp_path, monkeypatch)
     from agent_py_agent.agent.conversation import store_ledger_retention
 
     original, failed = store_ledger_retention.directory_page, []
+    original_kept_page = store_ledger_retention._kept_directory_page
 
     def fail_once(root, parts, cursor, limit, **kwargs):
         if root.joinpath(*parts) == store.storage.guidance_dedupe_dir and not failed:
@@ -600,17 +655,24 @@ def test_guidance_directory_error_preserves_journal_retry(tmp_path, monkeypatch)
             raise OSError("simulated guidance directory read failure")
         return original(root, parts, cursor, limit, **kwargs)
 
+    def kept_fail_once(directory, cursor, limit):
+        if Path(directory) == store.storage.guidance_dedupe_dir and not failed:
+            failed.append(True)
+            raise OSError("simulated guidance directory read failure")
+        return original_kept_page(directory, cursor, limit)
+
     monkeypatch.setattr(store_ledger_retention, "directory_page", fail_once)
+    monkeypatch.setattr(store_ledger_retention, "_kept_directory_page", kept_fail_once)
     cursor = None
     for _ in range(32):
         row = maintain_conversation_ledgers_lane(_request(home, now=time.time() + 31 * DAY, cursor=cursor))
         cursor = row["cursor"]
         if failed:
             break
-    assert failed and receipt.exists()
+    assert failed and _guidance_exists(receipt)
     assert cursor["journal_offset"] == 0
     _drain(home, time.time() + 31 * DAY, cursor=cursor)
-    assert not receipt.exists()
+    assert not _guidance_exists(receipt)
 
 
 # LLM: 候选预读后线程可能恢复，写门内第一处unlink前仍须复核原证明四态。
@@ -630,7 +692,7 @@ def test_guidance_restored_at_commit_keeps_all_references(tmp_path):
     _drain(home, time.time() + 31 * DAY, commit=commit,
            cursor={'version': 2, 'discovery': 'guidance', 'inner': {'phase': 'guidance'}})
     assert commits == [True]
-    assert all(path.exists() for path in paths)
+    assert all(_guidance_exists(path) for path in paths)
 
 
 # LLM: 证明集合很小不代表物理行很小；超大journal行不能突破本片8MiB读取上限。
@@ -649,7 +711,7 @@ def test_journal_raw_line_obeys_byte_budget(tmp_path):
     row = maintain_conversation_ledgers_lane(_request(home, now=time.time() + 31 * DAY))
     validate_lane_receipt(row)
     assert row["bytes"] <= STORAGE_LANE_SLICE_BYTES
-    assert row["cursor"]["journal_offset"] == 0 and receipt.exists()
+    assert row["cursor"]["journal_offset"] == 0 and _guidance_exists(receipt)
 
 
 # LLM: 原try-flock/inode清扫协议不变，但提供给它的候选也必须在单片预算内。
@@ -694,7 +756,7 @@ def test_oversize_input_cursor_resets_without_losing_proof(tmp_path):
     validate_lane_receipt(row)
     assert len(json.dumps(row["cursor"]).encode()) <= STORAGE_LANE_CURSOR_MAX_BYTES
     _drain(home, time.time() + 31 * DAY, cursor=row["cursor"])
-    assert not receipt.exists()
+    assert not _guidance_exists(receipt)
 
 
 # LLM: 每行状态检查前后都应核同一个deadline，不能整页处理完才发现已经超时。
