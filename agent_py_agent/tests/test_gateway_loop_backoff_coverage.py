@@ -301,7 +301,7 @@ def test_young_orphan_schedules_the_next_pass_at_its_retention_age(tmp_path) -> 
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 
     paths = gateway_paths_from_root((tmp_path / "gateway").resolve())
-    receipts = paths.root / "input_receipts"
+    receipts = paths.root / "client_outbox"
     receipts.mkdir(parents=True)
     now, min_age = time.time(), gateway_io._ORPHAN_LOCK_MIN_AGE_SECONDS
     young_orphan, live_lock, live_data = (receipts / name for name in ("young.json.lock", "live.json.lock", "live.json"))
@@ -356,7 +356,7 @@ def test_lock_sidecar_sweeper_removes_only_old_orphans(tmp_path) -> None:
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 
     paths = gateway_paths_from_root((tmp_path / "gateway").resolve())
-    receipts = paths.root / "input_receipts"
+    receipts = paths.root / "client_outbox"
     receipts.mkdir(parents=True)
     old = time.time() - 3 * 24 * 3600
     orphan = receipts / "gone.json.lock"
