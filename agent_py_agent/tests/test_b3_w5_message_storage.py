@@ -488,7 +488,9 @@ def test_factory_frontier_makes_progress_with_256_competing_threads(tmp_path, mo
         assert result.partial
         if not legacy and not checkpoint_restarted:
             # 真实时间片可能先让步，等原派生库发表实际水位再清除进程状态。
-            from agent_py_agent.agent.conversation.transcript_position_index import resolve_transcript_owner_dedupe
+            from agent_py_agent.agent.conversation.transcript_position_index import (
+                resolve_transcript_owner_dedupe,
+            )
             from agent_py_agent.agent.user_space import kept_files
 
             owner_root, tkey = resolve_transcript_owner_dedupe(path)
@@ -525,7 +527,9 @@ def test_damaged_frontier_checkpoint_rechecks_original_sha_before_reporting_corr
         return store.messages.after_slice_report(thread.thread_id, after_message_id=rows[-2]["message_id"], limit=1,
                                                  budget=message_scan_budget(_budget(8192)))
     assert read().partial
-    from agent_py_agent.agent.conversation.transcript_position_index import resolve_transcript_owner_dedupe
+    from agent_py_agent.agent.conversation.transcript_position_index import (
+        resolve_transcript_owner_dedupe,
+    )
     from agent_py_agent.agent.user_space import kept_files
 
     owner_root, tkey = resolve_transcript_owner_dedupe(path)
@@ -779,7 +783,9 @@ def test_cross_process_append_preserves_frontier_and_locate_progress(tmp_path, m
                 thread.thread_id, after_message_id=target, limit=1, budget=message_scan_budget(
                     InterleavedBudget(32, 512 * 1024, time.monotonic() + 30)))
             assert not result.load_errors, result.load_errors
-            from agent_py_agent.agent.conversation.transcript_position_index import resolve_transcript_owner_dedupe
+            from agent_py_agent.agent.conversation.transcript_position_index import (
+                resolve_transcript_owner_dedupe,
+            )
             from agent_py_agent.agent.user_space import kept_files
 
             owner_root, tkey = resolve_transcript_owner_dedupe(path)

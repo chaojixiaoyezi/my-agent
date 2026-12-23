@@ -15,6 +15,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from itertools import takewhile
 from pathlib import Path
+from types import MethodType
 from typing import Any, TypeVar
 
 from ..common.cache_freshness import cache_stat_signature
@@ -42,7 +43,6 @@ from .message_scan import (
     cached_append_rotation_token,
     cold_message_lookup,
     complete_message_offset,
-    locked_transcript_path,
     manifest_absent_in_settled_dir,
     message_source_changed,
     owner_message_write_transaction,
@@ -73,6 +73,7 @@ _READ_CONTEXT = "conversation.messages.read"
 _PARSE_CONTEXT = "conversation.messages.parse"
 _O_BINARY = int(os.__dict__.get("O_BINARY", 0))
 _O_NOFOLLOW = int(os.__dict__.get("O_NOFOLLOW", 0))
+_O_DIRECTORY = int(os.__dict__.get("O_DIRECTORY", 0))
 _FCHMOD = os.__dict__.get("fchmod")
 _PREAD = os.__dict__.get("pread")
 _EXPECTED_UNSET = object()
@@ -91,7 +92,7 @@ def _write_all_fd(descriptor: int, data: bytes) -> None:
 def _fsync_parent_dir(parent: Path) -> None:
     if os.name != "posix":
         return
-    dir_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _O_NOFOLLOW)
+    dir_fd = os.open(parent, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
     try:
         os.fsync(dir_fd)
     finally:
@@ -787,11 +788,13 @@ class MessageStore:
         )
 
     def _is_thread_store_updater(self) -> bool:
-        bound = getattr(self._update_thread_atomic, "__self__", None)
+        if not isinstance(self._update_thread_atomic, MethodType):
+            return False
+        from .store_threads import ThreadStore
+
         return (
-            bound is not None
-            and getattr(self._update_thread_atomic, "__name__", "") == "update_atomic"
-            and hasattr(bound, "_update_atomic_impl")
+            isinstance(self._update_thread_atomic.__self__, ThreadStore)
+            and self._update_thread_atomic.__func__ is ThreadStore.update_atomic
         )
 
     def _call_update_thread_atomic(
@@ -804,6 +807,18 @@ class MessageStore:
         if thread_locked and self._is_thread_store_updater():
             return self._update_thread_atomic(thread_id, updater, thread_locked=True)
         return self._update_thread_atomic(thread_id, updater)
+
+    def _backfill_existing_thread_activity(
+        self, existing: MessageLogEntry, *, thread_locked: bool = False
+    ) -> None:
+        try:
+            self._call_update_thread_atomic(
+                existing.thread_id,
+                lambda latest: _merge_existing_thread_activity(latest, existing),
+                thread_locked=thread_locked,
+            )
+        except FileNotFoundError:  # absent: legacy transcript without thread record
+            pass
 
     @contextmanager
     def _thread_and_tx_scope(self, thread_id: str, path: Path) -> Iterator[tuple[bool, bool]]:
@@ -1018,14 +1033,7 @@ class MessageStore:
                             )
                         existing_hit = existing
                         if in_owner_tx:
-                            try:
-                                self._call_update_thread_atomic(
-                                    existing_hit.thread_id,
-                                    lambda latest: _merge_existing_thread_activity(latest, existing_hit),
-                                    thread_locked=thread_locked,
-                                )
-                            except FileNotFoundError:  # absent: legacy transcript without thread record
-                                pass
+                            self._backfill_existing_thread_activity(existing_hit, thread_locked=thread_locked)
                     else:
                         metadata = request.get("metadata")
                         request = {
@@ -1045,13 +1053,7 @@ class MessageStore:
                         )
                 if existing_hit is not None:
                     if not in_owner_tx:
-                        try:
-                            self._call_update_thread_atomic(
-                                existing_hit.thread_id,
-                                lambda latest: _merge_existing_thread_activity(latest, existing_hit),
-                            )
-                        except FileNotFoundError:  # absent: legacy transcript without thread record
-                            pass
+                        self._backfill_existing_thread_activity(existing_hit)
                     return existing_hit
                 if not in_owner_tx:
                     self._call_update_thread_atomic(

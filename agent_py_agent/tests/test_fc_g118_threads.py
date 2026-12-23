@@ -36,8 +36,8 @@ from agent_py_agent.agent.conversation.store_threads import (
     _clear_cached_threads,
     _evict_binding_cache_for_path,
 )
-from agent_py_agent.agent.runtime_db.salvage import salvage_runtime_db
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+from agent_py_agent.agent.runtime_db.salvage import salvage_runtime_db
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, ensure_owner_home

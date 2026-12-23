@@ -42,10 +42,8 @@ from .models import (
 from .session_list_index import (
     _resolve_root_path,
     _stamp,
-    clear_display_dir_transitions,
     clear_display_dir_transitions_key,
     record_display_dir_transition,
-    record_display_dir_transition_key,
 )
 from .store_index import _file_fingerprint
 from .store_io import (

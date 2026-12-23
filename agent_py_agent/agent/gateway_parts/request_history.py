@@ -1168,7 +1168,7 @@ def _repair_gateway_conversation_messages(
                 )
                 return
         if thread_id and not migrate_only:
-            reopen_conn = connection is not None and getattr(connection, "in_transaction", False)
+            reopen_conn = connection is not None and connection.in_transaction
             if reopen_conn:
                 connection.commit()
             try:

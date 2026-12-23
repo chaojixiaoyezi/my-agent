@@ -38,7 +38,6 @@ from .store_io import ImmutableIndexNodeMissing
 from .transcript_position_index import (
     legacy_dedupe_sqlite_paths,
     resolve_transcript_owner_dedupe,
-    transcript_derived_paths,
 )
 
 logger = logging.getLogger(__name__)
@@ -2913,7 +2912,7 @@ def rotate_committed_transcript(
                     with _hot_dedupe_db(path, create=True) as conn:
                         generation = _record_transcript_rotation(conn, current_source, rotated, before, after)
                 _HOT_APPEND_GENERATIONS.put((os.path.abspath(path), after["rotation_id"]), generation)
-        except (OSError, sqlite3.Error, ValueError):
+        except (OSError, sqlite3.Error, ValueError):  # keep: rotation lineage is derived index; canonical manifest and hot file are already committed
             logger.debug("TRANSCRIPT_ROTATION_LINEAGE_DEFERRED thread=%s", path.stem, exc_info=True)
     result['rotated_rows'] = count
     publish_coverage_proof(compact_root, thread, positions, end, cut, (new_stat.st_dev, new_stat.st_ino), coverage)

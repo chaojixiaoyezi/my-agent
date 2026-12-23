@@ -242,7 +242,9 @@ def test_unverified_history_still_resets(owner_case, damage):
     if damage in {"lineage", "cold"}:
         _compact(case, rows)
         if damage == "lineage":
-            from agent_py_agent.agent.conversation.transcript_position_index import resolve_transcript_owner_dedupe
+            from agent_py_agent.agent.conversation.transcript_position_index import (
+                resolve_transcript_owner_dedupe,
+            )
             from agent_py_agent.agent.user_space import kept_files
 
             owner_root, tkey = resolve_transcript_owner_dedupe(case.path)
