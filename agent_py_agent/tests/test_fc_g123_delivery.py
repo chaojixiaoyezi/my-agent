@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -17,6 +18,7 @@ import pytest
 from agent_py_agent.agent.adapter.delivery import (
     GatewayReplyDeliveryStore,
     PendingGatewayReply,
+    _maintain_spool_receipt,
     deliver_host_envelope,
     read_shared_host_discard_summary,
 )
@@ -24,7 +26,7 @@ from agent_py_agent.agent.adapter.ingress import (
     GatewayIngressStore,
     build_gateway_ingress_record,
 )
-from agent_py_agent.agent.adapter.ingress_index import INGRESS_PENDING_AUTH
+from agent_py_agent.agent.adapter.ingress_index import INGRESS_PENDING_AUTH, open_retired_sqlite
 from agent_py_agent.agent.common.json_io import (
     locked_json_path,
     read_json_object_report,
@@ -602,3 +604,71 @@ kept_files.close_connections()
         assert ids_now == ["om_restored_1"]
     finally:
         kept_files.close_connections()
+
+
+def _other_thread(work) -> None:
+    worker = threading.Thread(target=work)
+    worker.start()
+    worker.join()
+
+
+def test_receipt_changed_while_it_is_being_retired_is_kept(tmp_path, monkeypatch):
+    """七天前的回执正要清理时，另一边刚写进新结果：保留新回执。"""
+    gw = tmp_path / "gateway"
+    gw.mkdir()
+    kept_files.enable_gateway_on_startup(gw)
+    spool = gw / "channel-delivery"
+    name = "a" * 64 + ".json"
+    sent = spool / "sent" / name
+    old = time.time() - 9 * 86400
+    with kept_files.writable_process_scope():
+        GatewayReplyDeliveryStore(spool)
+        kept_files.write(sent, json.dumps({"request_id": "r1", "sent_at": old}).encode())
+        with kept_files.transaction(gw) as conn:
+            conn.execute("UPDATE kept_files SET mtime_ns=? WHERE key=?", (int(old * 1e9), name))
+        fresh = json.dumps({"request_id": "r1", "sent_at": old, "urgent": "delivered"}).encode()
+        real_read = kept_files.read_with_stat
+
+        def read_then_changed(path, **options):
+            found = real_read(path, **options)
+            _other_thread(lambda: kept_files.write(sent, fresh))
+            return found
+
+        monkeypatch.setattr(kept_files, "read_with_stat", read_then_changed)
+        assert _maintain_spool_receipt(spool, 1 << 20, name, time.time() - 7 * 86400)[0] == "identity_changed"
+        monkeypatch.undo()
+        assert kept_files.read(sent) == fresh
+        with kept_files.transaction(gw) as conn:
+            conn.execute("UPDATE kept_files SET mtime_ns=? WHERE key=?", (int(old * 1e9), name))
+        assert _maintain_spool_receipt(spool, 1 << 20, name, time.time() - 7 * 86400)[0] == "deleted"
+        assert not kept_files.exists(sent)
+    kept_files.close_connections(gw)
+
+
+def test_expired_inbound_message_and_its_index_go_in_one_pass(tmp_path):
+    """七天前处理完的消息：正文和索引同一轮清掉，不留空行占着下一轮。"""
+    gw = tmp_path / "gateway"
+    gw.mkdir()
+    kept_files.enable_gateway_on_startup(gw)
+    with kept_files.writable_process_scope():
+        store = GatewayIngressStore(gw / "channel-delivery")
+        old = time.time() - 9 * 86400
+        saved, _created, _conflict = store.put_if_absent(build_gateway_ingress_record(
+            channel="feishu", user_id="ou_a", conversation_id="oc_a", provider_message_id="om_1",
+            content="hi", metadata={"owner_id": "local/main"}, timestamp=1.0, now=old,
+        ))
+        assert store.compare_and_swap(saved, replace(saved, state="completed", updated_at=old))
+
+        def left() -> tuple[int, int]:
+            with kept_files.transaction(gw) as conn:
+                return tuple(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                             for table in ("kept_files", "gw_ingress_entries"))
+
+        assert left() == (1, 1)
+        store.prune_terminal_records()
+        assert left() == (0, 0)
+    kept_files.close_connections(gw)
+
+
+def test_small_database_already_moved_by_the_other_process_is_not_an_error(tmp_path):
+    assert open_retired_sqlite(tmp_path / "gone.sqlite3") is None

@@ -30,6 +30,7 @@ from ..common.nofollow_fs import ensure_private_dir
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
 from ..io.sqlite_pool import open_budgeted_sqlite
 from ..io.sqlite_scope import SQLiteCommitDurability, sqlite_commit_durability
+from ..runtime_db.recovery_guard import sqlite_attempt_busy_timeout
 from ..runtime_db.repository import RuntimeRepository
 from .kept_file_families import (
     FAMILIES,
@@ -91,6 +92,7 @@ _IDLE_POOLS: dict[str, queue.SimpleQueue[sqlite3.Connection]] = {}
 _USER_REPOS: dict[str, RuntimeRepository] = {}
 _ENABLED_ROOTS: dict[str, str] = {}
 _ENABLED_FAMILIES: set[str] = set()
+_GATEWAY_SCHEMA_READY: set[str] = set()  # 本进程已经建好表的网关库；关掉或换了库时去掉
 _CHECKED_LEGACY_FAMILIES: set[str] = set()
 _NO_LEGACY_ARCHIVE_ROOTS: set[str] = set()
 _CLOSE_HOOKS: list[Callable[[Path | None], None]] = []
@@ -191,13 +193,16 @@ def _adopt_legacy_gateway_meta_in_tx(conn: sqlite3.Connection) -> None:
             )
 
 
-def _ensure_gateway_schema(conn: sqlite3.Connection) -> None:
+def _ensure_gateway_schema(conn: sqlite3.Connection, db_key: str) -> None:
+    if db_key in _GATEWAY_SCHEMA_READY:
+        return
     conn.execute("BEGIN IMMEDIATE")
     try:
         for stmt in _SCHEMA_SQL:
             conn.execute(stmt)
         _adopt_legacy_gateway_meta_in_tx(conn)
         conn.execute("COMMIT")
+        _GATEWAY_SCHEMA_READY.add(db_key)
     except BaseException:
         if conn.in_transaction:
             conn.execute("ROLLBACK")
@@ -215,6 +220,8 @@ def _create_gateway_connection(db_path: Path, *, initialize: bool) -> sqlite3.Co
     if initialize:
         ensure_private_dir(db_path.parent)
     created = initialize and not os.path.lexists(db_path)
+    if created:
+        _GATEWAY_SCHEMA_READY.discard(str(db_path))
     conn = open_budgeted_sqlite(
         db_path,
         str(db_path),
@@ -227,7 +234,7 @@ def _create_gateway_connection(db_path: Path, *, initialize: bool) -> sqlite3.Co
             os.chmod(db_path, 0o600)
         _configure_gateway_connection(conn)
         if initialize:
-            _ensure_gateway_schema(conn)
+            _ensure_gateway_schema(conn, str(db_path))
     except BaseException:
         conn.close()
         raise
@@ -245,7 +252,7 @@ def _checkout_gateway_connection(db_path: Path, *, initialize: bool) -> tuple[sq
     except queue.Empty:  # absent: no idle gateway connection currently in pool
         return _create_gateway_connection(db_path, initialize=initialize), True
     if initialize:
-        _ensure_gateway_schema(conn)
+        _ensure_gateway_schema(conn, key)
     return conn, True
 
 
@@ -332,6 +339,7 @@ def close_connections(root: Path | None = None, *, scope: KeptScope | None = Non
         _USER_REPOS.clear()
         _ENABLED_ROOTS.clear()
         _ENABLED_FAMILIES.clear()
+        _GATEWAY_SCHEMA_READY.clear()
         _CHECKED_LEGACY_FAMILIES.clear()
         _NO_LEGACY_ARCHIVE_ROOTS.clear()
         for hook in tuple(_CLOSE_HOOKS):
@@ -348,6 +356,7 @@ def close_connections(root: Path | None = None, *, scope: KeptScope | None = Non
         elif conn is not None:
             conn.close()
         pool = _IDLE_POOLS.pop(db_key, None)
+        _GATEWAY_SCHEMA_READY.discard(db_key)
         if pool is not None:
             _drain_pool(pool)
         _USER_REPOS.pop(db_key, None)
@@ -524,14 +533,32 @@ def _require_ref(
     return ref
 
 
+# 函数用途: 拿到写权再开始；给了 wait_ms 就最多等这么久，等不到报 BlockingIOError，由调用方留到下一次。
+def _begin_write(conn: sqlite3.Connection, db_path: Path, wait_ms: int | None) -> None:
+    if wait_ms is None:
+        conn.execute("BEGIN IMMEDIATE")
+        return
+    with sqlite_attempt_busy_timeout(conn, wait_ms):
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode & 0xFF != sqlite3.SQLITE_BUSY:
+                raise
+            raise BlockingIOError(errno.EAGAIN, "another writer holds the database", str(db_path)) from exc
+
+
 @contextmanager
 def transaction(
     root: Path,
     *,
     scope: KeptScope = "gateway",
     durable: bool = True,
+    wait_ms: int | None = None,
 ) -> Iterator[sqlite3.Connection]:
-    """合并同一线程内的多次读写为一个事务，嵌套时并入外层；每次写使用 BEGIN IMMEDIATE。"""
+    """合并同一线程内的多次读写为一个事务，嵌套时并入外层；每次写使用 BEGIN IMMEDIATE。
+
+    不能等的调用方传 wait_ms（0 为不等）：别人正在写时报 BlockingIOError；不传就按库的统一设置等。
+    """
     db_path = db_path_for_root(root, scope)
     db_key = str(db_path)
     depth = _LOCAL.txn_depth.get(db_key, 0)
@@ -549,7 +576,7 @@ def transaction(
         conn, _ = _checkout_gateway_connection(db_path, initialize=True)
         try:
             conn.execute(f"PRAGMA synchronous={durability.value}")
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn, db_path, wait_ms)
         except BaseException:
             _release_gateway_connection(db_key, conn)
             raise
@@ -581,7 +608,7 @@ def transaction(
     try:
         stack.enter_context(sqlite_commit_durability(durability))
         conn = stack.enter_context(repo.transaction())
-        conn.execute("BEGIN IMMEDIATE")
+        _begin_write(conn, db_path, wait_ms)
     except BaseException:
         stack.close()
         raise

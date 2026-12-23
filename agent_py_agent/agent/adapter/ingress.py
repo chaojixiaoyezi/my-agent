@@ -894,7 +894,7 @@ class GatewayIngressStore:
                     record = self._read_record(path) if exists else None
                     if record is not None and record.state == "completed" and record.updated_at < cutoff:
                         kept_files.remove(path, missing_ok=True, durable=False)
-                        record = None
+                        exists, record = False, None
                     if not exists or record is not None:
                         kidx.settle_in_tx(conn, ingress_id, record)
             for ingress_id in kidx.expired_auth_keys(cutoff):

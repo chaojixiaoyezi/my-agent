@@ -40,7 +40,7 @@ from ..gateway_parts.recovery_pending_index import directory_page, private_proje
 from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..io.readonly_sqlite import _regular_identity
 from ..runtime_db.schema import CH_DELIVERY_SQL
-from .ingress_index import refresh_gateway_kept_db_identity, unlink_legacy_sqlite_and_empty_dirs
+from .ingress_index import open_retired_sqlite, refresh_gateway_kept_db_identity, unlink_legacy_sqlite_and_empty_dirs
 from .reply_lanes import ReplyLanes
 
 _LOGGER = logging.getLogger(__name__)
@@ -2998,9 +2998,10 @@ def _settle_kept_delivery_pending_in_tx(
 
 
 def _read_legacy_pending_db_cookie(old_db: Path) -> str | None:
-    if not old_db.is_file():
+    source = open_retired_sqlite(old_db)
+    if source is None:
         return None
-    with closing(sqlite3.connect(f"{old_db.as_uri()}?mode=ro", uri=True, timeout=1.0)) as db:
+    with closing(source) as db:
         has_mig = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='migration'").fetchone()
         if has_mig is None:
             return None
@@ -3270,11 +3271,13 @@ def _maintain_kept_spool_receipt(
             sent_at = stamp if type(stamp) in (int, float) and math.isfinite(stamp) else cur_mtime
             if sent_at > cutoff:
                 return "young", 0, 0.0
+            # LLM: 另一个进程（加急结果、补发）可能刚改过这张回执；删除和重核必须在同一个事务里。
             with kept_files.transaction(db_root, scope=scope, durable=False):
-                try:
-                    kept_files.remove(path, missing_ok=False, durable=False)
-                except BlockingIOError:  # keep: concurrent revision change during receipt reclamation reports identity_changed
+                if kept_files.stat(path).revision != cur.revision:
                     return "identity_changed", 0, 0.0
+                if kept_files.exists(pending):
+                    return "pending_active", 0, 0.0
+                kept_files.remove(path, missing_ok=False, durable=False)
             return "deleted", cur.st_size, max(0.0, cutoff - sent_at)
     except InterruptedError:
         raise

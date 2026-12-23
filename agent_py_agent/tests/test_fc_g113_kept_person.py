@@ -632,3 +632,31 @@ def test_first_switch_thousands_of_files_synthetic_timing(tmp_path):
     assert [item["files"] for item in results] == [1000, 4000]
 
 
+
+
+@pytest.mark.parametrize("scope", ["user", "gateway"])
+def test_a_write_that_must_not_wait_says_so_at_once(tmp_path, scope):
+    """别人正在写时，声明了不等的写当场报忙，不占着公用线程；没声明的写照常等到。"""
+    root = ensure_my_agent_home(tmp_path / "home").owner_home_dir if scope == "user" else tmp_path / "gateway"
+    root.mkdir(parents=True, exist_ok=True)
+    holding, release, seen = threading.Event(), threading.Event(), []
+
+    def hold() -> None:
+        with kept_files.transaction(root, scope=scope):
+            holding.set()
+            release.wait(10)
+
+    other = threading.Thread(target=hold)
+    with kept_files.writable_process_scope():
+        with kept_files.transaction(root, scope=scope):
+            pass
+        other.start()
+        assert holding.wait(10)
+        with pytest.raises(BlockingIOError), kept_files.transaction(root, scope=scope, wait_ms=0):
+            seen.append("entered")
+        release.set()
+        with kept_files.transaction(root, scope=scope) as conn:
+            seen.append(conn.execute("PRAGMA busy_timeout").fetchone()[0] > 0)
+        other.join()
+    assert seen == [True]
+    kept_files.close_connections(root, scope=scope)

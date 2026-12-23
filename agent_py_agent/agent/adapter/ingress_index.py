@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import re
 import sqlite3
 from contextlib import contextmanager
@@ -507,8 +508,6 @@ def _ensure_close_hook() -> None:
 
 def refresh_gateway_kept_db_identity(gw_root: Path) -> tuple[int, int] | None:
     """一次 stat 核验 gateway_state.sqlite3 的 (dev, ino)；库文件被替换时立即作废本进程旧连接与启用缓存。"""
-    import os
-
     from ..user_space import kept_files
 
     _ensure_close_hook()
@@ -532,9 +531,18 @@ def refresh_gateway_kept_db_identity(gw_root: Path) -> tuple[int, int] | None:
     return cur_id
 
 
-def unlink_legacy_sqlite_and_empty_dirs(db_file: Path, empty_dirs: tuple[Path, ...]) -> None:
-    import os
+# LLM: 升级后网关和飞书转接进程同时启动，另一个可能刚搬完并删掉这个小库；文件不在就是没有要搬的，不算出错。
+# 函数用途: 只读打开退役的小库；文件已经没有时返回 None。
+def open_retired_sqlite(db_file: Path) -> sqlite3.Connection | None:
+    try:
+        return sqlite3.connect(f"{db_file.as_uri()}?mode=ro", uri=True, timeout=1.0)
+    except sqlite3.OperationalError:
+        if os.path.lexists(db_file):
+            raise
+        return None  # absent: the other process has already moved and removed it
 
+
+def unlink_legacy_sqlite_and_empty_dirs(db_file: Path, empty_dirs: tuple[Path, ...]) -> None:
     for suffix in _LEGACY_SQLITE_SIDECAR_SUFFIXES:
         target = Path(f"{db_file}{suffix}")
         try:
@@ -590,9 +598,10 @@ def _read_legacy_ingress_db(
     old_meta: dict[str, str] = {}
     old_auth: dict[str, tuple[str, str, float]] = {}
     old_quarantine: dict[str, float] = {}
-    if not old_db.is_file():
+    source = open_retired_sqlite(old_db)
+    if source is None:
         return old_meta, old_auth, old_quarantine
-    with closing(sqlite3.connect(f"{old_db.as_uri()}?mode=ro", uri=True, timeout=1.0)) as db:
+    with closing(source) as db:
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if "meta" in tables:
             for k, v in db.execute(
@@ -631,8 +640,6 @@ class KeptIngressIndex:
         conn.execute("INSERT OR REPLACE INTO gw_ingress_meta(key, value) VALUES ('synced_changes', ?)", (token,))
 
     def ensure_ready(self, decode_record, *, cur_id: tuple[int, int] | None = None) -> None:
-        import os
-
         from ..user_space import kept_files
 
         db_path = kept_files.db_path_for_root(self.gw_root, "gateway")
