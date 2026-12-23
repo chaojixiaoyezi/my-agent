@@ -73,6 +73,12 @@ _IDLE_POOLS: dict[str, queue.SimpleQueue[sqlite3.Connection]] = {}
 # 已确认启用的根缓存：key = f"{scope}:{root}" -> str(db_path)。不加锁，单键读写原子。
 _ENABLED_ROOTS: dict[str, str] = {}
 _BACKGROUND_MIGRATIONS: dict[str, threading.Thread] = {}
+_CLOSE_HOOKS: list[Callable[[Path | None], None]] = []
+
+
+def register_close_hook(hook: Callable[[Path | None], None]) -> None:
+    if hook not in _CLOSE_HOOKS:
+        _CLOSE_HOOKS.append(hook)
 
 
 def db_path_for_root(root: Path, scope: KeptScope = "gateway") -> Path:
@@ -183,6 +189,8 @@ def close_connections(root: Path | None = None, *, scope: KeptScope | None = Non
         for pool in list(_IDLE_POOLS.values()):
             _drain_pool(pool)
         _IDLE_POOLS.clear()
+        for hook in tuple(_CLOSE_HOOKS):
+            hook(None)
         return
     scopes: tuple[KeptScope, ...] = (scope,) if scope is not None else ("gateway", "user")
     for item_scope in scopes:
@@ -195,6 +203,9 @@ def close_connections(root: Path | None = None, *, scope: KeptScope | None = Non
         if pool is not None:
             _drain_pool(pool)
         _ENABLED_ROOTS.pop(_root_cache_key(root, item_scope), None)
+        if item_scope == "gateway":
+            for hook in tuple(_CLOSE_HOOKS):
+                hook(root)
 
 
 def is_enabled(root: Path, *, scope: KeptScope = "gateway") -> bool:

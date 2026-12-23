@@ -5521,13 +5521,21 @@ def _recent_progress(paths: GatewayPaths, request_id: str) -> str:
 # LLM: 尾部读取以字节数限制，防止 /status 把无界流文件全部载入内存。
 # 函数用途:读取进度文件末尾至多 64 KiB 的 JSON 行。
 def _tail_json_rows(path: Path, max_bytes: int = 64 * 1024) -> list[dict[str, object]]:
-    try:
-        with path.open("rb") as handle:
-            size = handle.seek(0, 2)
-            handle.seek(max(0, size - max_bytes))
-            data = read_at_most(handle, max_bytes)
-    except OSError:
-        return []
+    from .progress_reader import snapshot_inmem_chunk_for_path
+
+    inmem = snapshot_inmem_chunk_for_path(path)
+    if inmem is not None:
+        body = inmem[0]
+        size = len(body)
+        data = body[max(0, size - max_bytes):]
+    else:
+        try:
+            with path.open("rb") as handle:
+                size = handle.seek(0, 2)
+                handle.seek(max(0, size - max_bytes))
+                data = read_at_most(handle, max_bytes)
+        except OSError:  # absent: missing or unreadable disk chunk stream yields empty progress tail
+            return []
     text = data.decode("utf-8", "replace")
     if size > max_bytes and "\n" in text:
         text = text.split("\n", 1)[1]
