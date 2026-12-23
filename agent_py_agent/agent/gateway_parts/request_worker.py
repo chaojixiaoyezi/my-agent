@@ -3507,6 +3507,7 @@ def _try_retire_settled_turn_locks(paths, rid, attempt, store, agent, archive, r
         from ..io.projection_read_error import ProjectionReadUnavailableError
         from ..runtime_db.repository import RuntimeRepository
         from ..runtime_db.schema import runtime_db_path
+        from ..user_space import kept_files
         from .durable_commit import TERMINAL_COMMIT_TOKEN
 
         canonical = paths.terminal / f"{rid}.json"
@@ -3523,6 +3524,10 @@ def _try_retire_settled_turn_locks(paths, rid, attempt, store, agent, archive, r
                 return
 
         def read(root, path, limit=1024 * 1024):
+            if kept_files.active_ref(path) is not None:
+                raw = kept_files.read(path)
+                if raw is not None:
+                    return b"" if limit == 0 else (raw if len(raw) <= limit else None)
             return read_bytes_beneath(root, path.relative_to(root).parts, require_dir_fd=True, max_bytes=limit)
 
         home = agent.home_paths

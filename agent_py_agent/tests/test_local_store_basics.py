@@ -25,6 +25,7 @@ from agent_py_agent.agent.gateway_parts.request_worker import _process_gateway_r
 from agent_py_agent.agent.local_storage import LocalStore
 from agent_py_agent.agent.memory_store import JsonlMemory
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.tests.kept_helpers import kept_exists, kept_text
 
 
 def test_jsonl_memory_can_backfill_existing_records():
@@ -133,8 +134,8 @@ def test_gateway_request_writes_runtime_fact_when_saved():
             / request_id
             / "task.json"
         )
-        assert fact_path.exists()
-        payload = json.loads(fact_path.read_text(encoding="utf-8"))
+        assert kept_exists(fact_path)
+        payload = json.loads(kept_text(fact_path))
         assert payload["request_id"] == request_id
         assert payload["runtime_progress"]["source"] == "gateway"
 

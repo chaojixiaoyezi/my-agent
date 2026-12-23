@@ -39,7 +39,10 @@ from ..agent.observability.task_call_retention import (
     _ROLLBACK_PREPARED,
     _SEGMENT,
     _SEGMENTS,
+    _has_pack_index,
+    _has_runtime_telemetry_state,
     _pack_db,
+    _runtime_owner_root,
     downgrade_task_call_pack_for_rollback,
 )
 from ..agent.runtime_db.recovery_guard import (
@@ -350,15 +353,18 @@ def _prepare_projection_paths(root: Path, paths: tuple[Path, ...], receipt: dict
 
 def _task_call_pack_present(owner_home: Path, *, apply: bool) -> bool:
     """只检查当前 owner 的活动包入口；不打开 SQLite 或创建遥测目录。"""
-    path = owner_home.absolute().joinpath(*_PACK_INDEX)
-    segments = owner_home.absolute().joinpath(*_SEGMENTS)
+    owner = owner_home.absolute()
+    owner_root = _runtime_owner_root(owner)
+    in_runtime_db = owner_root is not None and _has_runtime_telemetry_state(owner_root)
+    path = owner.joinpath(*_PACK_INDEX)
+    segments = owner.joinpath(*_SEGMENTS)
     with ExitStack() as stack:
         try:
             parent_fd, verify = stack.enter_context(
                 _projection_directory(path, read_only=True, require_private_directory=False),
             )
         except FileNotFoundError:
-            return False
+            return in_runtime_db
         verify()
         identity = _regular_identity(path, require_owner=True)
         sidecars = _projection_sidecar_identities(path, require_owner=True)
@@ -378,8 +384,8 @@ def _task_call_pack_present(owner_home: Path, *, apply: bool) -> bool:
             or (os.name != "nt" and segments_info.st_uid != os.geteuid())
         ):
             raise RuntimeDatabaseDeferred("task_pack_segments_unsafe")
-        if identity is None and segments_info is not None and any(
-            _SEGMENT.fullmatch(name) for name in list_names_beneath(owner_home.absolute(), _SEGMENTS)
+        if identity is None and not in_runtime_db and segments_info is not None and any(
+            _SEGMENT.fullmatch(name) for name in list_names_beneath(owner, _SEGMENTS)
         ):
             raise RuntimeDatabaseDeferred("task_pack_index_missing")
         if apply and identity is not None:
@@ -388,7 +394,7 @@ def _task_call_pack_present(owner_home: Path, *, apply: bool) -> bool:
         verify()
         if _regular_identity(path, require_owner=True) != identity:
             raise RuntimeDatabaseDeferred("connection_generation_conflict")
-        return identity is not None or segments_info is not None
+        return in_runtime_db or identity is not None or segments_info is not None
 
 
 def _task_call_pack_stamp(path: Path) -> tuple[int, int, int, int, int] | None:
@@ -432,7 +438,7 @@ def _task_call_pack_effect_stamp(paths) -> tuple:
 
 def _task_call_pack_effect_paths(owner_home: Path) -> list[Path]:
     paths = [owner_home.joinpath(*parts) for parts in (_LEGACY, _PACK_INDEX, _SEGMENTS)]
-    if not os.path.lexists(paths[1]):
+    if not _has_pack_index(owner_home.absolute()):
         return paths
     # 已登记的恢复意图最多涉及一个在位确认的段和一个归档目录。
     # 只取这两条有界记录。读取失败交由正式展开流程报告原因。

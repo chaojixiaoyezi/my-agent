@@ -124,15 +124,24 @@ def _assert_artifact_readback_report(output: Path) -> None:
 
 
 def _latest_artifact_readback_fact_id(fixture_root: Path) -> str:
-    facts_root = (
-        fixture_root / ".my_agent" / "home" / "owners" / "local" / "main" / "memory_archive" / "runtime_facts"
-    )
-    roots = sorted(facts_root.glob("*/task.json"))
-    matches = [
-        (path.stat().st_mtime, str(path.parent.name))
-        for path in roots
-        if "TRACE-ARTIFACT-991" in _read_text(path)
-    ]
+    from agent_py_agent.agent.user_space import kept_files
+
+    owner_home = fixture_root / ".my_agent" / "home" / "owners" / "local" / "main"
+    facts_root = owner_home / "memory_archive" / "runtime_facts"
+    matches: list[tuple[int, str]] = []
+    if kept_files.db_path_for_root(owner_home, "user").exists():
+        with kept_files._borrow_read_connection(owner_home, "user") as conn:
+            rows = conn.execute(
+                "SELECT key, body, mtime_ns FROM kept_files WHERE family='user_runtime_fact_task'"
+            ).fetchall()
+        for raw_key, body, mtime_ns in rows:
+            fact_id = str(raw_key).partition("/")[0]
+            text = bytes(body).decode("utf-8", errors="replace") if body else ""
+            if fact_id and "TRACE-ARTIFACT-991" in text:
+                matches.append((int(mtime_ns), fact_id))
+    for path in sorted(facts_root.glob("*/task.json")):
+        if "TRACE-ARTIFACT-991" in _read_text(path):
+            matches.append((path.stat().st_mtime_ns, str(path.parent.name)))
     if not matches:
         raise RuntimeError("没有找到 main_artifact_readback 的 runtime fact source。")
     return sorted(matches)[-1][1]

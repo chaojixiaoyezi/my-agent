@@ -306,11 +306,19 @@ def _test_payload(source: dict[str, Any], *, partial_source: bool) -> dict[str, 
 
 
 def _candidate_files(root: Path, file_names: tuple[str, ...]) -> list[Path]:
-    from ...user_space import TurnFileSource
+    from ...user_space import TurnFileSource, kept_files
 
-    # 运行事实 task.json 结算后可能只在本户月段里；同一路径照旧作为来源。
-    return [candidate for name in file_names if (candidate := root / name).is_file()
-            or (name == "task.json" and not candidate.exists() and TurnFileSource(candidate).exists())]
+    # 运行事实 task.json 可能已在 runtime.db 或本户月段里；同一路径照旧作为来源。
+    found: list[Path] = []
+    for name in file_names:
+        candidate = root / name
+        if name == "task.json" and kept_files.active_ref(candidate) is not None:
+            if kept_files.exists(candidate) or candidate.is_file() or TurnFileSource(candidate).exists():
+                found.append(candidate)
+            continue
+        if candidate.is_file() or (name == "task.json" and not candidate.exists() and TurnFileSource(candidate).exists()):
+            found.append(candidate)
+    return found
 
 
 def _items_from_file(path: Path, json_keys: tuple[str, ...], *, reader: Callable | None = None,
@@ -383,8 +391,18 @@ def _path_root(workspace: Path, value: str) -> Path:
     return resolved if resolved.is_dir() else resolved.parent
 
 
+def _has_kept_task_json(path: Path) -> bool:
+    from ...user_space import kept_files
+
+    task_path = path / "task.json"
+    return kept_files.active_ref(task_path) is not None and kept_files.exists(task_path)
+
+
 def _existing_dirs(paths: list[Path], workspace: Path) -> list[Path]:
-    return [path for path in paths if path.exists() and path.is_dir() and _inside_workspace(path, workspace)]
+    return [
+        path for path in paths
+        if _inside_workspace(path, workspace) and (_has_kept_task_json(path) or (path.exists() and path.is_dir()))
+    ]
 
 
 def _read_json_dict(path: Path, *, reader: Callable | None = None) -> dict[str, Any]:
@@ -398,8 +416,13 @@ def _read_json_dict(path: Path, *, reader: Callable | None = None) -> dict[str, 
 
 
 def _task_json_payload(path: Path) -> object:
-    from ...user_space import read_packed_bytes
+    from ...user_space import kept_files, read_packed_bytes
 
+    if kept_files.active_ref(path) is not None:
+        try:
+            return json.loads(kept_files.read(path).decode("utf-8"))
+        except FileNotFoundError:  # absent: kept task.json not in db, check legacy disk/packed fallback
+            pass
     try:
         return read_agent_state_payload(path)
     except FileNotFoundError:

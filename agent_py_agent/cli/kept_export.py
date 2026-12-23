@@ -11,8 +11,7 @@ TableExport = tuple[tuple[str, ...], Callable[[Path], list[Path]]]
 
 # 只是定位行、能从小文件重建的表：退回前清空，以后再升级时重建，不留过期的行。
 PERSON_PROJECTIONS = (
-    "ch_delivery_pending", "ch_delivery_meta", "runtime_fact_locators",
-    "message_dedupe", "message_dedupe_state", "message_dedupe_rotations",
+    "ch_delivery_pending", "ch_delivery_meta", "message_dedupe", "message_dedupe_state", "message_dedupe_rotations",
 )
 GATEWAY_PROJECTIONS = (
     "ch_delivery_pending", "ch_delivery_meta", "gw_ingress_entries", "gw_ingress_lanes", "gw_ingress_lane_heads",
@@ -27,6 +26,7 @@ def person_table_exports() -> tuple[TableExport, ...]:
     from ..agent.conversation.observation_index import export_observations_to_files
     from ..agent.gateway_parts.history_ledger import export_gateway_history_for_1208
     from ..agent.observability.task_call_retention import export_task_calls_sqlite_for_rollback
+    from ..agent.run_intent_index import export_runtime_fact_locators
     from ..agent.user_space import fr_export_fc_b as history, fr_export_fc_c as runs
     from ..agent.user_space.fr_export import export_model_usage
 
@@ -38,6 +38,7 @@ def person_table_exports() -> tuple[TableExport, ...]:
         (("conversation_guidance_entries", "conversation_guidance_delivered", "conversation_guidance_errors",
           "conversation_guidance_replies"), export_guidance_to_files),
         (("conversation_observations", "conversation_observation_acks"), export_observations_to_files),
+        (("runtime_fact_locators",), export_runtime_fact_locators),
         (("telemetry_segments", "telemetry_task_calls", "telemetry_rounds", "telemetry_legacy", "telemetry_pieces",
           "telemetry_verified", "telemetry_progress"), call_records),
         (("model_usage_events", "model_usage_legacy_retirements"), export_model_usage),

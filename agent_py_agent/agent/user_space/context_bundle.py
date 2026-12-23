@@ -230,7 +230,11 @@ def build_main_context_bundle(request: MainContextBundleRequest) -> MainContextB
                 archive_clean=snapshots_absent,
             )
             if "tool_index_marks" in bundle:
-                bundle = _carried_tool_index_window(bundle, candidate_json)
+                bundle = _carried_tool_index_window(
+                    bundle,
+                    candidate_json,
+                    archive_clean=snapshots_absent,
+                )
             prompt_section = render_prompt_section(bundle, json_path=str(candidate_json))
             bundle = finalize_context_bundle_contracts(bundle, prompt_section, path_resolver=resolver)
             prompt_section = render_prompt_section(bundle, json_path=str(candidate_json))
@@ -269,15 +273,19 @@ def build_main_context_bundle(request: MainContextBundleRequest) -> MainContextB
 # LLM: Compact 自动续跑按同一 stem 重写快照（跨零点则落到新日期目录）；同 scope 旧快照在时沿用其标记与起点，
 #   明确来源保留首片标记并合入新来源；旧件不可读时保留来源并报告不完整，不静默展开历史目录。
 # 函数用途: 让同一 scope 重建的上下文包继承最早一片的工具索引读取窗口。
-def _carried_tool_index_window(bundle: dict[str, object], json_path: Path) -> dict[str, object]:
+def _carried_tool_index_window(
+    bundle: dict[str, object],
+    json_path: Path,
+    *,
+    archive_clean: bool = False,
+) -> dict[str, object]:
     try:
         earlier = json_path.parent.with_name((date.fromisoformat(json_path.parent.name) - timedelta(days=1)).isoformat())
     except ValueError:
         earlier = json_path.parent
     from . import read_packed_turn_files
-    from .turn_file_pack import TurnFile
-
     from .kept_file_families import resolve_kept_path
+    from .turn_file_pack import TurnFile
 
     priors = tuple(dict.fromkeys((json_path, earlier / json_path.name)))
     kept_hits: dict[Path, TurnFile] = {}
@@ -289,6 +297,8 @@ def _carried_tool_index_window(bundle: dict[str, object], json_path: Path) -> di
             if hit is not None:
                 kept_hits[prior] = TurnFile(prior, hit[0], hit[1].st_mtime_ns, 0o600, False)
                 continue
+            if archive_clean:
+                continue
         if not prior.exists():
             missing_for_packed.append(prior)
     try:
@@ -297,7 +307,7 @@ def _carried_tool_index_window(bundle: dict[str, object], json_path: Path) -> di
         packed = {}
     for prior in priors:
         kept_hit = kept_hits.get(prior)
-        loose = kept_hit is None and prior.exists()
+        loose = kept_hit is None and not archive_clean and prior.exists()
         if kept_hit is None and not loose and prior not in packed:
             continue
         source = kept_hit if kept_hit is not None else (prior if loose else packed[prior])
@@ -328,6 +338,34 @@ def _carried_tool_index_window(bundle: dict[str, object], json_path: Path) -> di
     return bundle
 
 
+def _kept_day_latest_bundle_path(json_path: Path) -> Path | None:
+    from .kept_file_families import resolve_kept_path
+
+    if json_path.name != "latest_context_bundle.json":
+        return None
+    ref = resolve_kept_path(json_path)
+    if ref is None or not kept_files.is_family_marked(ref.root, ref.family):
+        return None
+    day_prefix = json_path.parent.name + "/"
+    upper = day_prefix[:-1] + chr(ord("/") + 1)
+    with kept_files._borrow_read_connection(ref.root, "user") as conn:
+        row = conn.execute(
+            """SELECT key FROM kept_files
+                WHERE family = 'user_context_bundle'
+                  AND key >= ? AND key < ?
+                  AND key LIKE '%.json'
+             ORDER BY mtime_ns DESC,
+                      revision DESC,
+                      (substr(key, instr(key, '/') + 1) != 'latest_context_bundle.json') DESC,
+                      key DESC
+                LIMIT 1""",
+            (day_prefix, upper),
+        ).fetchone()
+    if row is None:
+        return None
+    return json_path.parent.parent / str(row[0])
+
+
 def latest_main_context_bundle_path(home_paths: Any | None) -> str:
     if home_paths is None:
         return ""
@@ -340,9 +378,11 @@ def latest_main_context_bundle_path(home_paths: Any | None) -> str:
             row = conn.execute(
                 """SELECT key FROM kept_files
                     WHERE family = 'user_context_bundle'
+                      AND key LIKE '%.json'
                  ORDER BY mtime_ns DESC,
+                          revision DESC,
                           substr(key, 1, instr(key, '/') - 1) DESC,
-                          (substr(key, instr(key, '/') + 1) = 'latest_context_bundle.json') DESC,
+                          (substr(key, instr(key, '/') + 1) != 'latest_context_bundle.json') DESC,
                           substr(key, instr(key, '/') + 1) DESC
                     LIMIT 1"""
             ).fetchone()
@@ -356,32 +396,13 @@ def latest_main_context_bundle_path(home_paths: Any | None) -> str:
 
 def read_context_bundle_markdown(path: str | Path) -> str:
     """现场生成或读取上下文包 Markdown：只存 JSON 一行，有人查看时当场渲染。"""
-    from .kept_file_families import resolve_kept_path
-
     target = Path(path)
-    if target.suffix == ".md" and target.is_file():
-        return target.read_text(encoding="utf-8")
     json_path = target.with_suffix(".json") if target.suffix == ".md" else target
-    if json_path.name == "latest_context_bundle.json":
-        base = json_path.parent.parent
-        probe_ref = resolve_kept_path(base / "2000-01-01" / "probe.json")
-        if (
-            probe_ref is not None
-            and kept_files.is_family_marked(probe_ref.root, probe_ref.family)
-            and not kept_files.exists(json_path)
-        ):
-            with kept_files._borrow_read_connection(probe_ref.root, "user") as conn:
-                day_prefix = json_path.parent.name + "/"
-                upper = day_prefix[:-1] + chr(ord("/") + 1)
-                row = conn.execute(
-                    """SELECT key FROM kept_files
-                        WHERE family = 'user_context_bundle' AND key >= ? AND key < ?
-                     ORDER BY mtime_ns DESC, key DESC
-                        LIMIT 1""",
-                    (day_prefix, upper),
-                ).fetchone()
-            if row is not None:
-                json_path = base / str(row[0])
+    resolved_latest = _kept_day_latest_bundle_path(json_path)
+    if resolved_latest is not None:
+        json_path = resolved_latest
+    elif target.suffix == ".md" and target.is_file():
+        return target.read_text(encoding="utf-8")
     from .turn_file_pack import TurnFileSource
 
     raw = TurnFileSource(json_path).read_bytes()

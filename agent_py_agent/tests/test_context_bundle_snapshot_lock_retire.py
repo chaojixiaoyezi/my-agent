@@ -15,7 +15,7 @@ from agent_py_agent.agent.gateway_parts import io as gateway_io
 from agent_py_agent.agent.memory_store import retention_apply, retention_scan_budget
 from agent_py_agent.agent.memory_store.candidates import CandidateService
 from agent_py_agent.agent.memory_store.retention import MemoryRetentionService
-from agent_py_agent.agent.user_space import context_bundle
+from agent_py_agent.agent.user_space import context_bundle, kept_files
 from agent_py_agent.agent.user_space.owner_resolver import (
     OwnerIdentity,
     ensure_owner_home,
@@ -69,35 +69,36 @@ def test_commit_retires_only_the_two_original_locks_and_writer_reopens(tmp_path,
             return NOW.date()
 
     monkeypatch.setattr(context_bundle, "date", FixedDay)
-    request = context_bundle.MainContextBundleRequest(
-        root=tmp_path, home_paths=home, request_id="req-repeat", user_prompt="测试", created_at=NOW.isoformat())
-    first = context_bundle.build_main_context_bundle(request)
-    bodies = (Path(first.json_path), Path(first.markdown_path))
-    original = {body: body.read_bytes() for body in bodies}
-    latest = {}
-    for body in bodies:
-        copy = body.with_name("latest_context_bundle" + body.suffix)
-        for path in (body, _sidecar(body), copy, _sidecar(copy)):
-            os.utime(path, (OLD, OLD))
-        latest[_sidecar(copy)] = _sidecar(copy).stat().st_ino
-    assert {action.path for action in service.plan(now=NOW).actions} == set(bodies)
-    assert all(_sidecar(body).exists() for body in bodies)
-    result = service.apply(now=NOW, commit_transition=lambda operation: operation())
-    assert result.ok and {action.status for action in result.actions} == {"trashed"}
-    for body in bodies:
-        payload = _trash_payload_for(home, "context_bundle_snapshot", body)
-        assert payload and payload.read_bytes() == original[body]
-        assert not body.exists() and not _sidecar(body).exists()
-    for container in _trash_containers(home, "context_bundle_snapshot"):
-        assert (container / "tombstone.json.lock").is_file()
-    assert all(path.stat().st_ino == ino for path, ino in latest.items())
+    with kept_files.writable_process_scope(False):
+        request = context_bundle.MainContextBundleRequest(
+            root=tmp_path, home_paths=home, request_id="req-repeat", user_prompt="测试", created_at=NOW.isoformat())
+        first = context_bundle.build_main_context_bundle(request)
+        bodies = (Path(first.json_path), Path(first.markdown_path))
+        original = {body: body.read_bytes() for body in bodies}
+        latest = {}
+        for body in bodies:
+            copy = body.with_name("latest_context_bundle" + body.suffix)
+            for path in (body, _sidecar(body), copy, _sidecar(copy)):
+                os.utime(path, (OLD, OLD))
+            latest[_sidecar(copy)] = _sidecar(copy).stat().st_ino
+        assert {action.path for action in service.plan(now=NOW).actions} == set(bodies)
+        assert all(_sidecar(body).exists() for body in bodies)
+        result = service.apply(now=NOW, commit_transition=lambda operation: operation())
+        assert result.ok and {action.status for action in result.actions} == {"trashed"}
+        for body in bodies:
+            payload = _trash_payload_for(home, "context_bundle_snapshot", body)
+            assert payload and payload.read_bytes() == original[body]
+            assert not body.exists() and not _sidecar(body).exists()
+        for container in _trash_containers(home, "context_bundle_snapshot"):
+            assert (container / "tombstone.json.lock").is_file()
+        assert all(path.stat().st_ino == ino for path, ino in latest.items())
 
-    # 调用原发布版未改动的真实入口，不能在测试里手工补建锁。
-    again = context_bundle.build_main_context_bundle(request)
-    assert (again.json_path, again.markdown_path) == (first.json_path, first.markdown_path)
-    for body in bodies:
-        assert body.read_bytes() == original[body]
-        assert _sidecar(body).is_file()
+        # 调用原发布版未改动的真实入口，不能在测试里手工补建锁。
+        again = context_bundle.build_main_context_bundle(request)
+        assert (again.json_path, again.markdown_path) == (first.json_path, first.markdown_path)
+        for body in bodies:
+            assert body.read_bytes() == original[body]
+            assert _sidecar(body).is_file()
 
 
 def _hold_lock(body, pipe):

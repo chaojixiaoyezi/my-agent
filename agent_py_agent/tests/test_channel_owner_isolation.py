@@ -45,6 +45,7 @@ from agent_py_agent.agent.user_space.admin_channel_identity import (
 )
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 from agent_py_agent.tests._tool_runtime_harness import execute_registry_test_call
+from agent_py_agent.tests.kept_helpers import kept_json, kept_paths
 from agent_py_agent.tests.test_gateway_conversation_control import _free_port
 
 
@@ -125,7 +126,7 @@ def test_adapter_ingress_records_frozen_owner_before_media_gateway_or_reply(tmp_
         msg = IncomingMessage(channel='feishu', user_id=actor, message_id='om_'+actor, content='合成内容',
             conversation_id=chat, metadata={'chat_type': kind, 'chat_id': chat})
         assert manager.route_message(msg)
-    records = [json.loads(p.read_text()) for p in (gateway_paths(base).root/'channel-delivery').rglob('*.json') if 'records' in p.parts]
+    records = [kept_json(p) for p in kept_paths(gateway_paths(base).root/'channel-delivery'/'ingress'/'records', '*.json')]
     assert len(records) == 2
     assert {r['owner_id'] for r in records} == {'providers/feishu/users/ou_one', 'providers/feishu/groups/oc_group'}
     assert all(r['metadata'][REQUEST_OWNER_KEY]['provider'] == 'feishu' for r in records)

@@ -40,6 +40,8 @@ from agent_py_agent.agent.user_space.storage_lanes import (
     resolve_storage_lane,
     validate_lane_receipt,
 )
+from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.tests.kept_helpers import kept_bytes, kept_text
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX directory fd and flock lifecycle")
 
@@ -129,14 +131,21 @@ def _finish(agent, paths, path, row):
         execution_agent=agent, expected_execution_attempt_id=row["execution_attempt_id"],
         expected_lease_epoch=row.get("lease_epoch", 0),
     )
-    assert json.loads((paths.terminal / path.name).read_text())["terminal_response"]["response"] == "synthetic reply"
-    assert json.loads((paths.responses / path.name).read_text())["response"] == "synthetic reply"
+    assert json.loads(kept_text(paths.terminal / path.name))["terminal_response"]["response"] == "synthetic reply"
+    assert json.loads(kept_text(paths.responses / path.name))["response"] == "synthetic reply"
 
 
 def _locks(store, rid, task):
     digest = hashlib.sha256(rid.encode()).hexdigest()
     return (store.storage.guidance_turn_index_dir / f".{digest}.transition.lock",
             store.storage.tasks_dir / f".{task}.transition.lock")
+
+
+def _disk_locks(store, rid, task):
+    turn_lock, task_lock = _locks(store, rid, task)
+    digest = hashlib.sha256(rid.encode()).hexdigest()
+    probe = store.storage.guidance_turn_index_dir / digest / "__turn_transition.json"
+    return (task_lock,) if kept_files.active_ref(probe) is not None else (turn_lock, task_lock)
 
 
 def _files(root):
@@ -174,7 +183,7 @@ def test_two_continuing_turns_remove_exactly_their_two_locks(tmp_path, monkeypat
         paths, path, row = _prepare(agent, channel, number)
         rid = row["id"]
         task = row["runtime_authority"]["task_id"]
-        locks = _locks(agent.conversation_store, rid, task)
+        locks = _disk_locks(agent.conversation_store, rid, task)
         threads.add(row["conversation_claim"]["thread_id"])
         counts_before = _skip_counts()
         _finish(agent, paths, path, row)
@@ -273,7 +282,7 @@ def test_unproved_or_in_use_is_left_for_l24(tmp_path, monkeypatch, condition):
         _finish(agent, paths, path, row)
         assert lock.exists() and not waits
         _assert_skip(before, "release_pending" if condition == "unconfirmed_actor" else "proof_missing")
-        if pending:
+        if pending and turn_lock in _disk_locks(agent.conversation_store, row["id"], task):
             assert turn_lock.exists()
         if condition == "symlink":
             assert lock.is_symlink() and extra.read_text() == "owned target"
@@ -286,7 +295,7 @@ def test_retained_attempt_only_retires_after_original_intent_clears(tmp_path, mo
     paths, path, row = _prepare(agent, "tui", 1)
     row.update(lease_epoch=1, lease_owner="synthetic-worker")
     io.write_json_file_atomic(path, row)
-    locks = _locks(agent.conversation_store, row["id"], row["runtime_authority"]["task_id"])
+    locks = _disk_locks(agent.conversation_store, row["id"], row["runtime_authority"]["task_id"])
     visited = []
     native = request_worker.terminal_closeout_intent.clear_committed_terminal_closeout
 
@@ -331,7 +340,7 @@ def test_uncommitted_archive_does_not_release_or_retire(tmp_path, monkeypatch):
     store = agent.conversation_store
     with store.guidance.ledger.turn_guard(row["id"]):
         pass
-    locks = _locks(store, row["id"], row["runtime_authority"]["task_id"])
+    locks = _disk_locks(store, row["id"], row["runtime_authority"]["task_id"])
     monkeypatch.setattr(request_worker, "archive_request",
                         lambda *_a, **_kw: GatewayArchiveResult(GatewayArchiveDisposition.RETRYABLE_IO))
     monkeypatch.setattr(request_worker, "_release_claimed_gateway_actor",
@@ -396,7 +405,7 @@ def test_deferred_retire_preserves_reply_until_owner_l24(tmp_path, monkeypatch, 
     scheduler = request_worker.gateway_conversation_scheduler(paths, agent)
     owner, key = request_worker.request_user_key(row), request_worker.request_conversation_key(row) or row["id"]
     identity = owner, key, row["id"], row["execution_attempt_id"]
-    locks = _locks(agent.conversation_store, row["id"], row["runtime_authority"]["task_id"])
+    locks = _disk_locks(agent.conversation_store, row["id"], row["runtime_authority"]["task_id"])
     release_seen, binding_seen, held_drains = [], [], []
     native_retire = request_worker._try_retire_settled_turn_locks
     native_proof = RuntimeRepository.closed_gateway_task_binding
@@ -441,7 +450,7 @@ def test_deferred_retire_preserves_reply_until_owner_l24(tmp_path, monkeypatch, 
     assert release_seen[0][0].result(timeout=0).action == "finished"
     assert scheduler.sequencer.snapshot(key)["active"] is None
     published = (paths.terminal / path.name, paths.responses / path.name)
-    before_sweep = tuple(path.read_bytes() for path in published)
+    before_sweep = tuple(kept_bytes(p) for p in published)
     stamp = int(time.time()) - 24 * 3600
     for lock in locks:
         os.utime(lock, (stamp, stamp))
@@ -449,7 +458,7 @@ def test_deferred_retire_preserves_reply_until_owner_l24(tmp_path, monkeypatch, 
     assert all(p.is_file() for p in locks)
     _sweep_owner_ledgers(agent.home_paths, stamp + 24 * 3600)
     assert not any(p.exists() for p in locks)
-    assert tuple(path.read_bytes() for path in published) == before_sweep
+    assert tuple(kept_bytes(p) for p in published) == before_sweep
     _assert_skip(before, reason)
 
 
