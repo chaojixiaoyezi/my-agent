@@ -801,10 +801,12 @@ class SubagentRunIndex:
                                 gate.condition.wait_for(lambda: gate.active_writers == 0, timeout=rem)
                             else:
                                 gate.condition.wait(timeout=min(rem, 0.05))
+            before_changes = db.total_changes
             db.run_creation_basis_changed = False
             db.owner_capacity_changes = {}
             db.owner_capacity_versions = {}
             yield db
+            wrote_index = immediate or db.total_changes != before_changes
             changed = db.run_creation_basis_changed
             post_changes = dict(db.owner_capacity_changes)
             post_versions = dict(db.owner_capacity_versions)
@@ -814,6 +816,10 @@ class SubagentRunIndex:
                         raced_actual[rid] = db.execute(
                             "SELECT active FROM runs WHERE run_id=?", (rid,),
                         ).fetchone()
+        if wrote_index:
+            from .service import invalidate_empty_subagent_workspace
+
+            invalidate_empty_subagent_workspace(self.workspace)
         remaining_changes = dict(post_changes)
         confirmed_versions: dict[str, int] = {}
         if pre_intent is not None:
@@ -1080,6 +1086,9 @@ class SubagentRunIndex:
     # LLM: 每次规范提交先登记 pending；旧 pending 无恢复凭据仍视为可能已发表，不能重试后降格为未发表。
     # 函数用途: 在规范文件写入前留下精确 run 未结记录及首存没有 locator 时的恢复定位字段。
     def mark_pending(self, run_id: str, *, task=None) -> None:
+        from .service import note_subagent_created
+
+        note_subagent_created(self.workspace)
         run_id = validate_opaque_id(run_id, kind="run_id")
         recovery_json, published, can_reactivate = None, False, False
         if task is not None:
@@ -1129,6 +1138,9 @@ class SubagentRunIndex:
     # LLM: 调用方持有原 canonical guard；可复用迁移批次连接，但不接受模型提供的投影。
     # 函数用途: 规范状态发表后原子更新计数、谱系、系统展示编号及三种精确复用身份。
     def upsert(self, task, *, connection=None) -> None:
+        from .service import note_subagent_created
+
+        note_subagent_created(self.workspace)
         if connection is None:
             with self.upserting(task):
                 pass
@@ -1142,6 +1154,9 @@ class SubagentRunIndex:
     @contextmanager
     def upserting(self, task):
         """先从规范快照准备列，再在同一写事务中发表投影和调用方的 SQL。"""
+        from .service import note_subagent_created
+
+        note_subagent_created(self.workspace)
         projection = self._prepare_projection(task)
         watch = self._watch_creation_basis()
         pre_changes = self._pre_stage_changes_for_active(projection.run[0], projection.run[1])

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import os
+import stat
 import threading
 from collections import OrderedDict
 from collections.abc import Callable
@@ -41,26 +42,99 @@ _CREATION_GENERATION_MAX_ENTRIES = 1024
 _CREATION_GENERATIONS: OrderedDict[str, list[int]] = OrderedDict()
 _CREATION_GENERATIONS_LOCK = threading.Lock()
 _CREATION_GENERATION_SEQUENCE = itertools.count(1)
+_GUARD_PATHS: OrderedDict[str, tuple[str, Path]] = OrderedDict()
+_MIRRORED_EMPTY_WORKSPACES: OrderedDict[str, tuple[str, str, str]] = OrderedDict()
+_DEFAULT_OS_REALPATH = os.path.realpath
+
+
+def _workspace_dir_tag(raw_path: str) -> str:
+    try:
+        info = os.lstat(raw_path)
+    except OSError:
+        return "missing"
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return "non_dir"
+    return f"{info.st_dev}:{info.st_ino}:{info.st_mode}"
+
+
+def _guard_file_tag(path: Path) -> str:
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return "absent"
+    except OSError:
+        return "unreadable"
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        return "irregular"
+    return f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_ctime_ns}:{info.st_mode}"
+
+
+def _unadmitted_empty_mirror_signature(workspace: str | Path, project: Path) -> tuple[str, str, str] | None:
+    ws = Path(os.path.abspath(workspace))
+    if ws.name != "subagents" or ws.parts[-5:-2] != ("workspace", "runtime", "workspaces"):
+        return None
+    if project.parent != ws:
+        return None
+    home = ws.parents[4]
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        if _guard_file_tag(home / f"owner_state.sqlite3{suffix}") != "absent":
+            return None
+    sig = (
+        _guard_file_tag(project),
+        _guard_file_tag(project.with_name(project.name + ".lock")),
+        _guard_file_tag(project.with_name(".creation-exclusive-generation.lock")),
+    )
+    if "unreadable" in sig or "irregular" in sig:
+        return None
+    return sig
 
 
 def _guard_path(workspace: str | Path) -> Path:
-    return (Path(workspace) / ".create-subagents.guard").resolve()
+    if os.name == "nt" or os.path.realpath is not _DEFAULT_OS_REALPATH:
+        return (Path(workspace) / ".create-subagents.guard").resolve()
+    raw_key = os.fspath(workspace)
+    tag = _workspace_dir_tag(raw_key)
+    if tag not in ("missing", "non_dir"):
+        with _CREATION_GENERATIONS_LOCK:
+            cached = _GUARD_PATHS.get(raw_key)
+            if cached is not None and cached[0] == tag:
+                _GUARD_PATHS.move_to_end(raw_key)
+                return cached[1]
+    resolved = (Path(raw_key) / ".create-subagents.guard").resolve()
+    if tag not in ("missing", "non_dir") and _workspace_dir_tag(str(resolved.parent)) == tag:
+        with _CREATION_GENERATIONS_LOCK:
+            _GUARD_PATHS[raw_key] = (tag, resolved)
+            _GUARD_PATHS.move_to_end(raw_key)
+            while len(_GUARD_PATHS) > _CREATION_GENERATION_MAX_ENTRIES:
+                _GUARD_PATHS.popitem(last=False)
+    return resolved
 
+
+def _root_guard_path_at(project: Path, root_id: str) -> Path:
+    digest = hashlib.sha256(root_id.encode("utf-8")).hexdigest()
+    return project.parent / ".creation-roots" / digest[:2] / digest
 
 
 def _root_guard_path(workspace: str | Path, root_id: str) -> Path:
-    digest = hashlib.sha256(root_id.encode("utf-8")).hexdigest()
-    return _guard_path(workspace).parent / ".creation-roots" / digest[:2] / digest
+    return _root_guard_path_at(_guard_path(workspace), root_id)
+
+
+def _active_creation_root_at(project: Path) -> str:
+    return _HELD_GUARDS.roots.get((os.getpid(), str(project)), "")
 
 
 def active_creation_root(workspace: str | Path) -> str:
-    return _HELD_GUARDS.roots.get((os.getpid(), str(_guard_path(workspace))), "")
+    return _active_creation_root_at(_guard_path(workspace))
+
+
+def _creation_guard_held_at(project: Path) -> bool:
+    return (os.getpid(), str(project)) in _HELD_GUARDS.paths
 
 
 # LLM: 只读线程本地重入表，不取锁、不创建文件；用于热读判断“已在收口短事务里”，从而可在锁内点修而不新等锁。
 # 函数用途: 判断当前线程是否已持某工作区的子代理创建锁。
 def creation_guard_held(workspace: str | Path) -> bool:
-    return (os.getpid(), str(_guard_path(workspace))) in _HELD_GUARDS.paths
+    return _creation_guard_held_at(_guard_path(workspace))
 
 
 @contextmanager
@@ -138,7 +212,7 @@ def _mirror_creation_root(
 # 函数用途: 读取工作区子代理创建事务的当前代次。
 def creation_generation(workspace: str | Path, *, root_id: str = "") -> tuple:
     project = _guard_path(workspace)
-    path = _root_guard_path(workspace, root_id) if root_id else project
+    path = _root_guard_path_at(project, root_id) if root_id else project
     _mirror_creation_root(workspace, project, path if root_id else None, root_id)
     with _CREATION_GENERATIONS_LOCK:
         local = _generation_entry_locked(str(path))[0]
@@ -160,7 +234,8 @@ def _guard_stamp(path: Path) -> tuple | None:
 # 函数用途: 钉住工作区创建代次条目，并给出准备开始前的代次。
 @contextmanager
 def pinned_creation_generation(workspace: str | Path, *, root_id: str = ""):
-    key = str(_root_guard_path(workspace, root_id) if root_id else _guard_path(workspace))
+    project = _guard_path(workspace)
+    key = str(_root_guard_path_at(project, root_id) if root_id else project)
     _pin_generation(key)
     try:
         yield creation_generation(workspace, root_id=root_id)
@@ -175,8 +250,9 @@ def note_creation_commit(workspace: str | Path) -> None:
     held = _HELD_GUARDS.paths
     if not held:
         return
-    root_id = active_creation_root(workspace)
-    path = _root_guard_path(workspace, root_id) if root_id else _guard_path(workspace)
+    project = _guard_path(workspace)
+    root_id = _active_creation_root_at(project)
+    path = _root_guard_path_at(project, root_id) if root_id else project
     key = (os.getpid(), str(path))
     if key in held:
         _HELD_GUARDS.dirty.add(key)
@@ -188,6 +264,7 @@ def note_creation_commit(workspace: str | Path) -> None:
 def _bump_creation_generation(path: Path) -> None:
     with _CREATION_GENERATIONS_LOCK:
         _generation_entry_locked(str(path))[0] = next(_CREATION_GENERATION_SEQUENCE)
+        _MIRRORED_EMPTY_WORKSPACES.pop(str(path), None)
     write_private_json_file_atomic_unlocked(path, {})
 
 
@@ -222,7 +299,7 @@ def subagent_creation_guard(workspace: str | Path, *, blocking: bool = True, _em
     if key in held:
         yield
         return
-    if active_creation_root(workspace):
+    if _active_creation_root_at(path):
         raise RuntimeError("根级子代理创建锁禁止升级为项目排他锁")
 
     with _creation_guard_exit_scope(), ExitStack() as stack:
@@ -236,7 +313,7 @@ def subagent_creation_guard(workspace: str | Path, *, blocking: bool = True, _em
         anchor, observed = "", None
         if _empty_observation is not None:
             anchor, unused = _empty_observation
-            observed = _root_guard_path(workspace, anchor)
+            observed = _root_guard_path_at(path, anchor)
             if _root_sidecars_present(observed) or not unused():
                 # Optional observation only. Release this try-lock before the caller takes
                 # the ordinary root guard; a rejected probe must not write another K7 head.
@@ -246,10 +323,26 @@ def subagent_creation_guard(workspace: str | Path, *, blocking: bool = True, _em
         try:
             # For an empty-root closeout observe the actual absence under this same exclusive
             # barrier. K7 still derives both heads from files in one operation; it grants nothing.
-            _mirror_creation_root(workspace, path, observed, anchor, acquired=True)
+            skip_mirror = False
+            empty_sig = _unadmitted_empty_mirror_signature(workspace, path) if _empty_observation is not None else None
+            if empty_sig is not None:
+                with _CREATION_GENERATIONS_LOCK:
+                    if _MIRRORED_EMPTY_WORKSPACES.get(key[1]) == empty_sig:
+                        _MIRRORED_EMPTY_WORKSPACES.move_to_end(key[1])
+                        skip_mirror = True
+            if not skip_mirror:
+                _mirror_creation_root(workspace, path, observed, anchor, acquired=True)
+                if empty_sig is not None:
+                    with _CREATION_GENERATIONS_LOCK:
+                        _MIRRORED_EMPTY_WORKSPACES[key[1]] = empty_sig
+                        _MIRRORED_EMPTY_WORKSPACES.move_to_end(key[1])
+                        while len(_MIRRORED_EMPTY_WORKSPACES) > _CREATION_GENERATION_MAX_ENTRIES:
+                            _MIRRORED_EMPTY_WORKSPACES.popitem(last=False)
             yield True if _empty_observation is not None else None
         finally:
             if _exit_guard(key, held, path):
+                with _CREATION_GENERATIONS_LOCK:
+                    _MIRRORED_EMPTY_WORKSPACES.pop(key[1], None)
                 write_private_json_file_atomic_unlocked(path.with_name(".creation-exclusive-generation.lock"), {})
                 _mirror_creation_root(workspace, path, None, "", mutation=True)
 
@@ -257,18 +350,18 @@ def subagent_creation_guard(workspace: str | Path, *, blocking: bool = True, _em
 @contextmanager
 def subagent_root_creation_guard(workspace: str | Path, root_id: str, *, blocking: bool = True):
     """共享项目屏障，排他持有同一业务根；原全局写者与所有根互斥。"""
-    if not root_id or creation_guard_held(workspace):
+    workspace_path = _guard_path(workspace)
+    if not root_id or _creation_guard_held_at(workspace_path):
         with subagent_creation_guard(workspace, blocking=blocking):
             yield
         return
-    current_root = active_creation_root(workspace)
+    current_root = _active_creation_root_at(workspace_path)
     if current_root:
         if current_root != root_id:
             raise RuntimeError("不允许在一个子代理创建事务中持有两个业务根")
         yield
         return
-    workspace_path = _guard_path(workspace)
-    root_path = _root_guard_path(workspace, root_id)
+    root_path = _root_guard_path_at(workspace_path, root_id)
     workspace_key = (os.getpid(), str(workspace_path))
     root_key = (os.getpid(), str(root_path))
     held = _HELD_GUARDS.paths
@@ -296,8 +389,10 @@ def subagent_root_creation_guard(workspace: str | Path, root_id: str, *, blockin
 def bind_creation_root_creator(workspace: str | Path, root_id: str, run_id: str, parent_id: str, *,
                                confirmed: bool = False) -> None:
     """Attach the actual prepared identity while the original root guard pins its reservation."""
-    if root_id and active_creation_root(workspace) == root_id:
-        _mirror_creation_root(workspace, _guard_path(workspace), _root_guard_path(workspace, root_id),
+    if root_id:
+        project = _guard_path(workspace)
+        if _active_creation_root_at(project) == root_id:
+            _mirror_creation_root(workspace, project, _root_guard_path_at(project, root_id),
                                   root_id, creator=(run_id, parent_id, confirmed), mutation=True)
 
 
@@ -313,27 +408,31 @@ def empty_closeout_barrier(workspace: str | Path, root_id: str, *, unused: Calla
     Never wait for it, delete a lock, advance a generation, or treat a missing TaskLink as
     authority. The caller enters its ordinary root guard inside this scope on *all* paths.
     """
-    if fcntl is not None and root_id and not creation_guard_held(workspace) and not active_creation_root(workspace):
-        root = _root_guard_path(workspace, root_id)
-        # A hint only. Recheck under the stronger, nonblocking guard; never replace an
-        # existing root transaction with a workspace transaction, including a bare reservation.
-        with ExitStack() as locks:
-            suitable = False
-            try:
-                if not _root_sidecars_present(root):
-                    suitable = locks.enter_context(subagent_creation_guard(
-                        workspace, blocking=False, _empty_observation=(root_id, unused)))
-            except OSError:
-                pass  # Busy/unreadable means try the original guard. Errors from the body are not caught.
-            if suitable:
-                yield
-                return
+    if fcntl is not None and root_id:
+        project = _guard_path(workspace)
+        if not _creation_guard_held_at(project) and not _active_creation_root_at(project):
+            root = _root_guard_path_at(project, root_id)
+            # A hint only. Recheck under the stronger, nonblocking guard; never replace an
+            # existing root transaction with a workspace transaction, including a bare reservation.
+            with ExitStack() as locks:
+                suitable = False
+                try:
+                    if not _root_sidecars_present(root):
+                        suitable = locks.enter_context(subagent_creation_guard(
+                            workspace, blocking=False, _empty_observation=(root_id, unused)))
+                # absent: 锁忙或读不到只说明这条捷径走不了，下面照旧进原来的根锁
+                except OSError:
+                    pass  # Busy/unreadable means try the original guard. Errors from the body are not caught.
+                if suitable:
+                    yield
+                    return
     yield
 
 
 def creation_root_sidecars_exist(workspace: str | Path, root_id: str) -> bool:
-    path = _root_guard_path(workspace, root_id)
-    _mirror_creation_root(workspace, _guard_path(workspace), path, root_id)
+    project = _guard_path(workspace)
+    path = _root_guard_path_at(project, root_id)
+    _mirror_creation_root(workspace, project, path, root_id)
     return _root_sidecars_present(path)
 
 
