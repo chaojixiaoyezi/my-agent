@@ -235,8 +235,9 @@ def _restore_watermark(conn, last_seq):
     return error
 
 
-def salvage_runtime_db(source: Path, target: Path, *, batch_rows: int | None = None) -> RuntimeSalvageReceipt:
-    """读取只读源库并创建独立目标；事件尾部可截断，任一核心表失败均禁止接受目标。"""
+def salvage_runtime_db(source: Path, target: Path, *, batch_rows: int | None = None,
+                       read_from: Path | None = None) -> RuntimeSalvageReceipt:
+    """读取只读源库并创建独立目标；事件尾部可截断，任一核心表失败均禁止接受目标。read_from 是源库内容相同的副本，给了就读它。"""
     source, target = Path(source).absolute(), Path(target).absolute()
     if not source.exists():
         raise FileNotFoundError(f"源数据库不存在：{source}")
@@ -264,7 +265,7 @@ def salvage_runtime_db(source: Path, target: Path, *, batch_rows: int | None = N
             try:
                 # 文件比头部写的页数短（断电截断）时，SQLite 默认整份拒读；这样前半段仍读得出来。源库只读挂载，不会被改。
                 _execute(conn, "PRAGMA writable_schema=ON")
-                _execute(conn, "ATTACH DATABASE ? AS src", (source.as_uri() + "?mode=ro",))
+                _execute(conn, "ATTACH DATABASE ? AS src", ((read_from or source).as_uri() + "?mode=ro",))
                 attached = True
                 source_tables = set(_tables(conn, "src"))
             except sqlite3.DatabaseError as error:
@@ -655,8 +656,8 @@ def _recover_locked(db, state, expected_identity, batch_rows):
         state["identity"] = list(current)
     if _refused_newer_schema(state):
         raise _RecoveryStopped({**state, "status": "requires_recovery", "path": str(db)})
-    if state.get("phase") == "requires_recovery":
-        # 旧版本抢救不全就停在这里，这个人从此打不开。源库还在原地没动过，从头再抢救一次。
+    if state.get("phase") not in {"requested", "candidate_ready"}:
+        # 上一次被打断，或旧版本抢救不全停在这里。源库还在原地没动过：收走那次的副本，从头再抢救一次。
         _remove_artifacts(db, state)
         state.clear()
         state["identity"] = list(current)
@@ -668,7 +669,10 @@ def _recover_locked(db, state, expected_identity, batch_rows):
         _copy_backup(db, _artifact(db, state, "backup"))
         _save_state(db, state, "backed_up")
         _save_state(db, state, "building_candidate")
-        receipt = salvage_runtime_db(db, _artifact(db, state, "candidate"), batch_rows=batch_rows)
+        # SQLite 把磁盘读错（EIO）也报成“库坏了”，从源库读就分不清。备份刚用普通读写抄好，读错在那一步会直接抛出、本次推迟；
+        #   从它抢救，少掉的只会是真正坏掉的部分。
+        receipt = salvage_runtime_db(db, _artifact(db, state, "candidate"), batch_rows=batch_rows,
+                                     read_from=_artifact(db, state, "backup"))
         state["receipt"] = receipt.to_dict()
         try:
             state["facts"] = _source_facts(db)
@@ -729,6 +733,9 @@ def recover_runtime_database(path: Path, *, expected_identity: tuple[int, int], 
                     if report["status"] == "requires_recovery":
                         # 持 EX 和 marker 锁记录失败源，不能在解锁后覆写另一恢复者的阶段。
                         _save_state(db, report, "requires_recovery")
+                    elif state.get("phase") in {"backing_up", "backed_up", "building_candidate"}:
+                        # 磁盘满等原因没做成，下次打开从头来。两份副本留着只会把所有人共用的磁盘占满。
+                        _remove_artifacts(db, state)
                     raise _RecoveryStopped(report) from error
     except _RecoveryStopped as stopped:
         return stopped.report
