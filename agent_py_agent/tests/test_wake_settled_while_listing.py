@@ -71,3 +71,14 @@ def test_a_second_wake_of_the_same_task_and_a_damaged_file_still_hold_it_back(tm
     (store.storage.wake_queue_dir / "normal" / "wake-broken.json").write_text("{not json", encoding="utf-8")
 
     assert conversation_task_has_unseen_lifecycle_wakes(store, mine.root_task_id, active_wake_signal_ids=active) is True
+
+
+def test_a_dangling_link_is_still_an_unreadable_entry(tmp_path):
+    store, (mine, neighbour) = _store_with_two_windows(tmp_path)
+    queue = store.storage.wake_queue_dir / "normal"
+    (queue / "wake-ghost.json").symlink_to(queue / "never-existed.json")
+
+    signals, errors = store.wakes.pending_report(limit=0)
+
+    assert {item.wake_signal_id for item in signals} == {mine.wake_signal_id, neighbour.wake_signal_id}
+    assert [error["path"].rsplit("/", 1)[-1] for error in errors] == ["wake-ghost.json"]

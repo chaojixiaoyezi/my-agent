@@ -146,17 +146,13 @@ def _wake_kinds(include_normal: bool) -> tuple[str, ...]:
 # LLM: 解析与建模拆成两步,唯一目的是让读取侧增量索引能缓存"磁盘原始负载"而仍然复用
 # 同一份错误口径(runtime_error_report + context + path,逐字与旧实现相同,不含 traceback,
 # 因此错误字典对同一份字节是确定性的、可缓存)。任何一步失败都返回同一种结构化错误。
-# 列目录之后文件已不在 = 那条唤醒刚被自己的一轮结案移走,不是"读不出来":同一个人另一个窗口恰在此时
-# 核对收件箱,把它记成错误就会把写好的子代理报告当成"还有未读"压下,而且不再补发。
-# 函数用途: 读取并解析一条唤醒信号文件,返回磁盘原始负载或结构化错误;文件已移走时两者都为空。
+# 函数用途: 读取并解析一条唤醒信号文件,返回磁盘原始负载或结构化错误。
 def _read_wake_signal_payload(path: Path) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(payload, dict):
             raise ValueError(f"wake signal file is {type(payload).__name__}, expected object")
         return payload, None
-    except FileNotFoundError:
-        return None, None
     except Exception as exc:
         report = runtime_error_report(exc, context="conversation.wake_signal.read")
         report["path"] = str(path)
@@ -238,6 +234,10 @@ def _read_wake_signal_entry(
     path: Path,
 ) -> tuple[bool, dict[str, Any] | None, dict[str, Any] | None]:
     payload, error = _read_wake_signal_payload(path)
+    # 列目录之后名字已不在 = 那条唤醒刚被自己的一轮结案移走,不是"读不出来":同一个人另一个窗口恰在此时
+    # 核对收件箱,把它记成错误就会把写好的子代理报告当成"还有未读"压下,而且不再补发。
+    if error is not None and not os.path.lexists(path):
+        return False, None, None
     return payload is not None, payload, error
 
 
