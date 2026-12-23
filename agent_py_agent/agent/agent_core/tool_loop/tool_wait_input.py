@@ -25,6 +25,11 @@ from ...conversation.auxiliary_model_call import (
     generate_auxiliary_model_response,
 )
 from ...conversation.guidance_reply_obligations import pending, settle
+from ...conversation.observation_index import (
+    ConvDbWatermark,
+    conv_db_watermark_for_storage,
+    conv_db_watermark_stamp,
+)
 from ...conversation.user_visible_text import sanitize_user_visible_text
 from ...io.sqlite_scope import release_idle_scope_connections
 from ..model.call_runtime import model_call_ledger
@@ -58,6 +63,8 @@ _WATERMARK_BATCH_DELAY = 0.05
 
 
 def _stamp(path):
+    if isinstance(path, ConvDbWatermark):
+        return conv_db_watermark_stamp(path)
     try:
         stat = path.lstat()
     except OSError as error:
@@ -77,11 +84,15 @@ def _input_watermark_paths(request):
     attributes = getattr(params, "task_attributes", None) or {}
     paths = []
     if callable(guidance_path) and (run_id or not child):
-        thread_id = (attributes.get("agent_thread_id") if child else
-                     _thread_id_for_task(store, task_id)[0] or attributes.get("conversation_thread_id"))
-        targets = (("request", request_id), ("request", task_id if not child else ""),
-                   ("agent_run", run_id), ("task", task_id), ("thread", thread_id))
-        paths.extend(guidance_path(kind, target) for kind, target in targets if target)
+        db_watermark = conv_db_watermark_for_storage(store.storage)
+        if db_watermark is not None:
+            paths.append(db_watermark)
+        else:
+            thread_id = (attributes.get("agent_thread_id") if child else
+                         _thread_id_for_task(store, task_id)[0] or attributes.get("conversation_thread_id"))
+            targets = (("request", request_id), ("request", task_id if not child else ""),
+                       ("agent_run", run_id), ("task", task_id), ("thread", thread_id))
+            paths.extend(guidance_path(kind, target) for kind, target in targets if target)
     paths.extend(approval_watermarks(agent, params))
     return tuple(dict.fromkeys(paths))
 

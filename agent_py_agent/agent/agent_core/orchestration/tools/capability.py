@@ -25,6 +25,7 @@ from ....common.log_redaction import redact_sensitive_output_text
 from ....common.owner_memory import CHILD_MEMORY_PARENT_NOTICE, CHILD_MEMORY_WRITE_DENIED
 from ....common.strict_json import load_strict_json
 from ....contracts.protocol_status import SUBAGENT_TERMINAL_STATUSES
+from ....conversation.observation_index import ConvDbWatermark, conv_db_watermark_stamp
 from ....runtime_errors import runtime_error_report
 from ....subagents.capability_route_service import (
     append_capability_resolution_guidance,
@@ -985,13 +986,16 @@ def _review_decisions(response, count):
 def _review_stamp(paths):
     if not paths:
         return None
+    first = paths[0]
+    if isinstance(first, ConvDbWatermark):
+        return conv_db_watermark_stamp(first)
     try:
-        info = paths[0].lstat()
+        info = first.lstat()
     except FileNotFoundError:
-        return (str(paths[0]),)
+        return (str(first),)
     except OSError:
         return None
-    return str(paths[0]), info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
+    return str(first), info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
 
 
 def _parent_review_stamp(agent, params, available):

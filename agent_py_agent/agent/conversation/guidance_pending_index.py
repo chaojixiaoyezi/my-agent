@@ -12,7 +12,9 @@ import stat
 import threading
 import uuid
 from contextlib import closing, contextmanager
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from ..common.bounded_read import read_at_most
 from ..common.cache_freshness import cache_entry_trustworthy
@@ -24,7 +26,7 @@ from ..common.json_io import (
 from ..common.nofollow_fs import ensure_private_dir
 from ..gateway_parts.io import locked_file_transition
 from ..io.sqlite_scope import connect_projection_sqlite, scoped_connection
-from ..runtime_errors import DataCorruptionError
+from ..runtime_errors import DataCorruptionError, runtime_error_report
 from ..user_space import kept_files
 from ..user_space.home_indexes import is_sqlite_busy
 from ..user_space.kept_file_families import FAMILIES
@@ -35,6 +37,7 @@ from .observation_index import (
     _directory_stamp,
     _forget_schema,
     _identity,
+    _interleave_export_lines,
     _ObservationReadSnapshotChanged,
     _path_is_absent,
     _quiet_sources_settled,
@@ -98,6 +101,67 @@ class GuidancePendingIndex(ObservationIndex):
         self._state_lock = threading.Lock()
         self._db_scope = resolve_conv_db_scope(storage.root)
 
+    def is_db_marked_readonly(self) -> bool:
+        if self._db_scope is None:
+            return False
+        owner_root, conv_scope = self._db_scope
+        return is_conv_table_marked(owner_root, guidance_table_marker(conv_scope))
+
+    def readonly_db_recent_entries(
+        self, target_type: str, target_id: str, *, limit: int = 20
+    ) -> tuple[list[GuidanceEntry], list[dict[str, Any]]] | None:
+        if not self.is_db_marked_readonly():
+            return None
+        assert self._db_scope is not None
+        owner_root, conv_scope = self._db_scope
+        queue_path = self.storage.guidance_path(target_type, target_id)
+        args: list[object] = [conv_scope, target_type, target_id]
+        sql = (
+            "SELECT e.guidance_id, e.target_type, e.target_id, e.entry_json, "
+            "COALESCE(d.delivered_at, 0.0) "
+            "FROM conversation_guidance_entries e "
+            "LEFT JOIN conversation_guidance_delivered d "
+            "ON d.conv_scope = e.conv_scope AND d.guidance_id = e.guidance_id "
+            "WHERE e.conv_scope = ? AND e.target_type = ? AND e.target_id = ? "
+            "ORDER BY e.seq DESC"
+        )
+        if limit > 0:
+            sql += " LIMIT ?"
+            args.append(limit)
+        with kept_files._borrow_read_connection(owner_root, "user", writable_hint=False) as conn:
+            fetched = conn.execute(sql, args).fetchall()
+            err_rows = conn.execute(
+                "SELECT byte_offset, error_text FROM conversation_guidance_errors "
+                "WHERE conv_scope = ? AND queue_name = ? ORDER BY byte_offset",
+                (conv_scope, queue_path.name),
+            ).fetchall()
+        errors: list[dict[str, Any]] = [
+            {
+                "code": "GUIDANCE_QUEUE_INVALID",
+                "context": "conversation.guidance.read",
+                "path": str(queue_path),
+                "offset": int(erow[0]),
+                "message": str(erow[1]),
+            }
+            for erow in err_rows
+        ]
+        entries: list[GuidanceEntry] = []
+        for gid, ttype, tid, ej, deliv_at in reversed(fetched):
+            try:
+                parsed = GuidanceEntry.from_dict(json.loads(str(ej)))
+                if (parsed.guidance_id, parsed.target_type, parsed.target_id) != (
+                    str(gid),
+                    str(ttype),
+                    str(tid),
+                ):
+                    raise DataCorruptionError("guidance indexed row identity mismatch")
+                entries.append(replace(parsed, delivered_at=float(deliv_at or 0.0)))
+            except (ValueError, TypeError, KeyError, DataCorruptionError) as exc:
+                err = runtime_error_report(exc, context="conversation.guidance.readonly")
+                err["guidance_id"] = str(gid)
+                errors.append(err)
+        return entries, errors
+
     def ensure_db_active(self, *, _crash_hook=None) -> tuple[Path, str] | None:
         if self._db_scope is None:
             return None
@@ -140,35 +204,47 @@ class GuidancePendingIndex(ObservationIndex):
             if f"user:{owner_root}:{name}" not in kept_files._ENABLED_FAMILIES:
                 kept_files.switch_family(owner_root, fam)
 
-    def _collect_legacy_delivered_pairs(self) -> list[tuple[str, float]]:
+    def _collect_legacy_delivered_pairs(
+        self,
+    ) -> tuple[list[tuple[str, float]], list[tuple[str, int, str, bytes]]]:
         pairs: list[tuple[str, float]] = []
+        journal_errors: list[tuple[str, int, str, bytes]] = []
         legacy_map_path = self.storage.guidance_delivered_path
         if _identity(legacy_map_path) is not None:
             with _reader(legacy_map_path) as handle:
-                raw_map = json.loads(handle.read().decode("utf-8"))
-            if isinstance(raw_map, dict):
+                raw_map_bytes = handle.read()
+            try:
+                raw_map = json.loads(raw_map_bytes.decode("utf-8"))
+                if not isinstance(raw_map, dict):
+                    raise ValueError("guidance delivered map must be an object")
                 for key, val in raw_map.items():
                     gid = str(key or "").strip()
                     ts = float(val or 0.0)
                     if gid and math.isfinite(ts) and ts > 0:
                         pairs.append((gid, ts))
+            except (UnicodeDecodeError, ValueError, TypeError) as exc:
+                journal_errors.append((legacy_map_path.name, 0, str(exc), raw_map_bytes))
         if _identity(self.journal_path) is not None:
             with _reader(self.journal_path) as handle:
-                while True:
-                    raw = handle.readline(65537)
-                    if not raw:
-                        break
-                    if len(raw) > 65536 or not raw.endswith(b"\n"):
-                        raise DataCorruptionError("guidance delivered journal has incomplete or oversized row")
+                start = handle.tell()
+                while raw := handle.readline():
+                    cur_offset = start
+                    start = handle.tell()
                     if not raw.strip():
                         continue
-                    payload = json.loads(raw)
-                    gid = str(payload["id"] or "").strip()
-                    ts = float(payload["at"])
-                    if not gid or not math.isfinite(ts):
-                        raise DataCorruptionError("guidance delivered journal row is invalid")
+                    try:
+                        payload = json.loads(raw.decode("utf-8"))
+                        if not isinstance(payload, dict):
+                            raise ValueError("guidance delivered journal row must be an object")
+                        gid = str(payload["id"] or "").strip()
+                        ts = float(payload["at"])
+                        if not gid or not math.isfinite(ts):
+                            raise ValueError("guidance delivered journal row is invalid")
+                    except (UnicodeDecodeError, ValueError, TypeError, KeyError) as exc:
+                        journal_errors.append((self.journal_path.name, cur_offset, str(exc), raw))
+                        continue
                     pairs.append((gid, ts))
-        return pairs
+        return pairs, journal_errors
 
     def _collect_legacy_queue_files(self) -> list[Path]:
         gdir = self.storage.guidance_dir
@@ -217,8 +293,18 @@ class GuidancePendingIndex(ObservationIndex):
         delivered_pairs: list[tuple[str, float]],
         queue_files: list[Path],
         reply_rows: list[tuple[str, str, str, str, int]],
+        *,
+        journal_errors: list[tuple[str, int, str, bytes]] = (),
     ) -> int:
         changed = 0
+        for qname, boffset, etext, rbytes in journal_errors:
+            conn.execute(
+                """INSERT OR REPLACE INTO conversation_guidance_errors(
+                       conv_scope, queue_name, byte_offset, error_text, raw_bytes)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (conv_scope, qname, boffset, etext, sqlite3.Binary(rbytes)),
+            )
+            changed += 1
         for gid, ts in delivered_pairs:
             conn.execute(
                 """INSERT INTO conversation_guidance_delivered(conv_scope, guidance_id, delivered_at)
@@ -238,26 +324,24 @@ class GuidancePendingIndex(ObservationIndex):
                 continue
             with _reader(qpath) as handle:
                 start = handle.tell()
-                while raw := handle.readline(1048577):
-                    if len(raw) > 1048576 or not raw.endswith(b"\n"):
-                        raise DataCorruptionError("guidance queue has oversized or incomplete row")
+                while raw := handle.readline():
                     cur_offset = start
                     start = handle.tell()
                     if not raw.strip():
                         continue
                     try:
-                        payload = json.loads(raw)
+                        payload = json.loads(raw.decode("utf-8"))
                         if not isinstance(payload, dict):
                             raise ValueError("guidance queue row must be an object")
                         entry = GuidanceEntry.from_dict(payload)
                         if self.storage.guidance_path(entry.target_type, entry.target_id).name != qpath.name:
                             raise ValueError("guidance queue scope mismatch")
-                    except (ValueError, TypeError, KeyError) as exc:
+                    except (UnicodeDecodeError, ValueError, TypeError, KeyError, DataCorruptionError) as exc:
                         conn.execute(
                             """INSERT OR REPLACE INTO conversation_guidance_errors(
-                                   conv_scope, queue_name, byte_offset, error_text)
-                               VALUES (?, ?, ?, ?)""",
-                            (conv_scope, qpath.name, cur_offset, str(exc)),
+                                   conv_scope, queue_name, byte_offset, error_text, raw_bytes)
+                               VALUES (?, ?, ?, ?, ?)""",
+                            (conv_scope, qpath.name, cur_offset, str(exc), sqlite3.Binary(raw)),
                         )
                         changed += 1
                         continue
@@ -349,11 +433,17 @@ class GuidancePendingIndex(ObservationIndex):
                 if row is not None and int(row[0]) == 1:
                     already_marked = True
                 else:
-                    delivered_pairs = self._collect_legacy_delivered_pairs()
+                    delivered_pairs, journal_errors = self._collect_legacy_delivered_pairs()
                     queue_files = self._collect_legacy_queue_files()
                     reply_rows = self._read_legacy_replies()
                     imported = self._import_legacy_guidance_in_tx(
-                        conn, owner_root, conv_scope, delivered_pairs, queue_files, reply_rows
+                        conn,
+                        owner_root,
+                        conv_scope,
+                        delivered_pairs,
+                        queue_files,
+                        reply_rows,
+                        journal_errors=journal_errors,
                     )
                     if _crash_hook is not None:
                         _crash_hook("after_import")
@@ -401,11 +491,17 @@ class GuidancePendingIndex(ObservationIndex):
             return
         if queue_files or has_journal or has_replies:
             with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
-                delivered_pairs = self._collect_legacy_delivered_pairs()
+                delivered_pairs, journal_errors = self._collect_legacy_delivered_pairs()
                 fresh_queues = self._collect_legacy_queue_files()
                 reply_rows = self._read_legacy_replies()
                 changed = self._import_legacy_guidance_in_tx(
-                    conn, owner_root, conv_scope, delivered_pairs, fresh_queues, reply_rows
+                    conn,
+                    owner_root,
+                    conv_scope,
+                    delivered_pairs,
+                    fresh_queues,
+                    reply_rows,
+                    journal_errors=journal_errors,
                 )
                 if changed:
                     conn.execute(
@@ -905,15 +1001,8 @@ class GuidancePendingIndex(ObservationIndex):
         db_scope = self.ensure_db_active()
         if db_scope is not None:
             owner_root, conv_scope = db_scope
-            queue_name = self.storage.guidance_path(entry.target_type, entry.target_id).name
             marker = guidance_table_marker(conv_scope)
             with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
-                has_err = conn.execute(
-                    "SELECT 1 FROM conversation_guidance_errors WHERE conv_scope=? AND queue_name=? LIMIT 1",
-                    (conv_scope, queue_name),
-                ).fetchone()
-                if has_err is not None:
-                    raise DataCorruptionError('guidance queue is unreadable')
                 existing_row = conn.execute(
                     "SELECT target_type, target_id, entry_json FROM conversation_guidance_entries "
                     "WHERE conv_scope=? AND guidance_id=?",
@@ -1418,13 +1507,14 @@ def _atomic_export_bytes(dest: Path, body: bytes) -> None:
 
 
 def export_guidance_to_files(owner_root: Path, *, target_root: Path | None = None) -> list[Path]:
-    """退回 1208 导回：把 runtime.db 中的引导队列、送达日志及未结回复欠账还原为 1208 原格式文件。"""
+    """退回 1208 导回：把 runtime.db 中的引导队列、送达日志、坏行原始字节及未结回复欠账还原为 1208 原格式文件。"""
     owner_root = Path(owner_root)
     dest_root = owner_root if target_root is None else Path(target_root)
     in_place = target_root is None or dest_root.resolve(strict=False) == owner_root.resolve(strict=False)
     db_path = kept_files.db_path_for_root(owner_root, "user")
     if not os.path.exists(db_path):
         return []
+    error_rows: list[tuple[str, str, int, bytes]] = []
     with kept_files._borrow_read_connection(owner_root, "user", writable_hint=False) as conn:
         if conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_guidance_entries' LIMIT 1"
@@ -1438,6 +1528,23 @@ def export_guidance_to_files(owner_root: Path, *, target_root: Path | None = Non
             "SELECT conv_scope, guidance_id, delivered_at "
             "FROM conversation_guidance_delivered ORDER BY conv_scope, rowid ASC"
         ).fetchall()
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_guidance_errors' LIMIT 1"
+        ).fetchone() is not None:
+            err_cols = {
+                row[1] for row in conn.execute("PRAGMA table_info(conversation_guidance_errors)").fetchall()
+            }
+            if "raw_bytes" in err_cols:
+                error_rows = [
+                    (str(r[0]), str(r[1]), int(r[2]), bytes(r[3]))
+                    for r in conn.execute(
+                        "SELECT conv_scope, queue_name, byte_offset, raw_bytes "
+                        "FROM conversation_guidance_errors "
+                        "WHERE queue_name NOT LIKE '.%-observation-acks.jsonl' "
+                        "ORDER BY conv_scope, queue_name, byte_offset ASC"
+                    ).fetchall()
+                    if bytes(r[3])
+                ]
         replies = conn.execute(
             "SELECT conv_scope, input_id, thread_id, task_id, dedupe_key, delivery_committed "
             "FROM conversation_guidance_replies ORDER BY conv_scope, rowid ASC"
@@ -1448,29 +1555,50 @@ def export_guidance_to_files(owner_root: Path, *, target_root: Path | None = Non
             "SELECT 1 FROM kept_families WHERE family LIKE 'user_guidance_table:%' LIMIT 1"
         ).fetchone() is not None
 
-    if not entries and not delivered and not replies and not (in_place and has_markers):
+    if not entries and not delivered and not error_rows and not replies and not (in_place and has_markers):
         return []
 
     written: list[Path] = []
-    by_queue: dict[tuple[str, str, str], list[str]] = {}
+    by_queue: dict[tuple[str, str], list[bytes]] = {}
     for scope_val, ttype, tid, ej in entries:
-        by_queue.setdefault((str(scope_val), str(ttype), str(tid)), []).append(str(ej).rstrip("\n") + "\n")
-    for (scope_val, ttype, tid), lines in by_queue.items():
+        qname = f"{safe_file_stem(str(ttype))}.{safe_file_stem(str(tid))}.jsonl"
+        by_queue.setdefault((str(scope_val), qname), []).append((str(ej).rstrip("\n") + "\n").encode("utf-8"))
+
+    by_queue_errs: dict[tuple[str, str], list[tuple[int, bytes]]] = {}
+    by_deliv_errs: dict[str, list[tuple[int, bytes]]] = {}
+    by_deliv_map_errs: dict[str, bytes] = {}
+    for scope_val, qname, boffset, rbytes in error_rows:
+        if qname == ".guidance-delivered.jsonl":
+            by_deliv_errs.setdefault(scope_val, []).append((boffset, rbytes))
+        elif qname == "guidance_delivered.json":
+            by_deliv_map_errs[scope_val] = rbytes
+        else:
+            by_queue_errs.setdefault((scope_val, qname), []).append((boffset, rbytes))
+
+    for key in dict.fromkeys([*by_queue.keys(), *by_queue_errs.keys()]):
+        scope_val, qname = key
         conv_dir = dest_root.joinpath(*scope_val.split("/"))
-        qdest = conv_dir / "guidance" / f"{safe_file_stem(ttype)}.{safe_file_stem(tid)}.jsonl"
-        _atomic_export_bytes(qdest, "".join(lines).encode("utf-8"))
+        qdest = conv_dir / "guidance" / qname
+        body = _interleave_export_lines(by_queue.get(key, []), by_queue_errs.get(key, []))
+        _atomic_export_bytes(qdest, body)
         written.append(qdest)
 
-    by_deliv: dict[str, list[str]] = {}
+    by_deliv: dict[str, list[bytes]] = {}
     for scope_val, gid, ts in delivered:
         by_deliv.setdefault(str(scope_val), []).append(
-            json.dumps({"id": str(gid), "at": float(ts)}, ensure_ascii=False) + "\n"
+            (json.dumps({"id": str(gid), "at": float(ts)}, ensure_ascii=False) + "\n").encode("utf-8")
         )
-    for scope_val, lines in by_deliv.items():
+    for scope_val in dict.fromkeys([*by_deliv.keys(), *by_deliv_errs.keys()]):
         conv_dir = dest_root.joinpath(*scope_val.split("/"))
         jdest = conv_dir / ".guidance-delivered.jsonl"
-        _atomic_export_bytes(jdest, "".join(lines).encode("utf-8"))
+        body = _interleave_export_lines(by_deliv.get(scope_val, []), by_deliv_errs.get(scope_val, []))
+        _atomic_export_bytes(jdest, body)
         written.append(jdest)
+    for scope_val, raw_map in by_deliv_map_errs.items():
+        conv_dir = dest_root.joinpath(*scope_val.split("/"))
+        mdest = conv_dir / "guidance_delivered.json"
+        _atomic_export_bytes(mdest, raw_map)
+        written.append(mdest)
 
     by_replies: dict[str, list[tuple[str, str, str, str, int]]] = {}
     for scope_val, iid, thid, tkid, dkey, comm in replies:
@@ -1504,7 +1632,10 @@ def export_guidance_to_files(owner_root: Path, *, target_root: Path | None = Non
         with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
             conn.execute("DELETE FROM conversation_guidance_entries")
             conn.execute("DELETE FROM conversation_guidance_delivered")
-            conn.execute("DELETE FROM conversation_guidance_errors")
+            conn.execute(
+                "DELETE FROM conversation_guidance_errors "
+                "WHERE queue_name NOT LIKE '.%-observation-acks.jsonl'"
+            )
             conn.execute("DELETE FROM conversation_guidance_replies")
             conn.execute("DELETE FROM kept_families WHERE family LIKE 'user_guidance_table:%'")
         kept_files.close_connections(owner_root, scope="user")

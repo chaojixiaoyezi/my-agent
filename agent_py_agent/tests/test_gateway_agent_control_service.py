@@ -641,8 +641,11 @@ def test_consumed_guidance_http_replay_does_not_queue_another_attempt(tmp_path) 
 
 @pytest.mark.parametrize("status", ["reserved", "submitted", "consumed", "rejected", "submitted_batch", "consumed_batch"])
 def test_guidance_replay_refreshes_receipt_before_reserving_successor(tmp_path, monkeypatch, status):
-    """旧 pending 快照与独立消费者交错，重放不能为已接纳消息多预留一轮。"""
+    """旧 pending 快照与独立消费者交错，重放不能为已接纳消息多预留一轮；投影失败时整笔回滚，重放后只送一次。"""
+    import hashlib
+
     from agent_py_agent.agent.conversation import agent_control
+    from agent_py_agent.tests.kept_helpers import kept_paths
 
     agent, scope, child = _bound_agent_tree(tmp_path)
     args = dict(scope=scope, run_id=child.id, message="确认收到后继续等待。", message_id="racing-replay")
@@ -651,6 +654,9 @@ def test_guidance_replay_refreshes_receipt_before_reserving_successor(tmp_path, 
     key = "user-agent-guidance:racing-replay"
     entry = guidance.receipt(key).entry
     turn_id = entry.metadata["expected_turn_id"]
+    turn_digest = hashlib.sha256(turn_id.encode("utf-8")).hexdigest()
+    sub_dir = guidance.storage.guidance_submission_batches_dir / turn_digest
+    ack_dir = guidance.storage.guidance_ack_batches_dir / turn_digest
     repo = agent.subagents.runtime_db
     agent_run_id = repo.agent_run_for_run_id(child.id)["agent_run_id"]
     assert repo.settle_agent_attempt(agent_run_id=agent_run_id, attempt_id=turn_id)["settled"]
@@ -660,6 +666,10 @@ def test_guidance_replay_refreshes_receipt_before_reserving_successor(tmp_path, 
     prior_read, changed = threading.Event(), threading.Event()
     errors, starts = [], []
     outcome = status.removesuffix("_batch")
+    expected_status = {
+        "submitted_batch": "reserved",
+        "consumed_batch": "submitted",
+    }.get(status, outcome)
 
     def consume():
         try:
@@ -710,7 +720,7 @@ def test_guidance_replay_refreshes_receipt_before_reserving_successor(tmp_path, 
             assert exc_info.value.error_code == "AGENT_GUIDANCE_REJECTED"
         else:
             replay = send_agent_guidance(agent, **args)
-            assert replay["status"] == outcome
+            assert replay["status"] == expected_status
             assert replay["guidance_id"] == accepted["guidance_id"]
             assert replay["expected_turn_id"] == turn_id
     finally:
@@ -718,8 +728,32 @@ def test_guidance_replay_refreshes_receipt_before_reserving_successor(tmp_path, 
     assert not consumer.is_alive() and not errors
     assert not starts
     assert len(repo.attempts_for_run(agent_run_id)) == 1
-    assert guidance.receipt(key).status == outcome
+    assert guidance.receipt(key).status == expected_status
     assert guidance.receipt(key).entry.metadata["expected_turn_id"] == turn_id
+    if status == "submitted_batch":
+        # 投影失败时整笔都没提交（无残留提交批次），恢复后只送达消费一次。
+        assert kept_paths(sub_dir, "*.json") == []
+        assert kept_paths(ack_dir, "*.json") == []
+        monkeypatch.setattr(agent_control, "_read_guidance_receipt", read)
+        assert guidance.submissions.mark_submitted(turn_id, [entry], attempt_id=turn_id) == (entry.guidance_id,)
+        assert guidance.acknowledgements.consume_submitted(turn_id, [entry]) == (entry.guidance_id,)
+        assert len(kept_paths(sub_dir, "*.json")) == 1
+        assert len(kept_paths(ack_dir, "*.json")) == 1
+        after = send_agent_guidance(agent, **args)
+        assert after["status"] == "consumed" and not starts
+        assert len(repo.attempts_for_run(agent_run_id)) == 1
+    elif status == "consumed_batch":
+        # 投影失败时整笔确认都没提交（无确认批次、未标 delivered），恢复后只消费一次。
+        assert len(kept_paths(sub_dir, "*.json")) == 1
+        assert kept_paths(ack_dir, "*.json") == []
+        assert guidance.ledger.delivered_at(entry.guidance_id) == 0.0
+        monkeypatch.setattr(agent_control, "_read_guidance_receipt", read)
+        assert guidance.acknowledgements.consume_submitted(turn_id, [entry]) == (entry.guidance_id,)
+        assert len(kept_paths(sub_dir, "*.json")) == 1
+        assert len(kept_paths(ack_dir, "*.json")) == 1
+        after = send_agent_guidance(agent, **args)
+        assert after["status"] == "consumed" and not starts
+        assert len(repo.attempts_for_run(agent_run_id)) == 1
 
 
 # LLM: 使用真实临时 DB/邮箱建立已结束原轮中的 pending 消息，不预留后继；后续故障只注入正式写入边界。
@@ -801,14 +835,13 @@ def test_guidance_replay_locks_both_turns_in_order_and_rebinds_only_one_message(
 
 
 def test_consumer_cannot_claim_old_message_during_successor_reservation(tmp_path, monkeypatch):
-    from agent_py_agent.agent.conversation import agent_control, store_guidance
-    from agent_py_agent.agent.gateway_parts import io
+    from agent_py_agent.agent.conversation import agent_control
 
     state = _idle_guidance_replay_state(tmp_path)
     reserving, attempted, release = (threading.Event() for _ in range(3))
     errors, claimed, replies, lock_states = [], [], [], []
     queue = state.repo.queue_pending_attempt
-    transition = store_guidance.locked_file_transition
+    guard = state.guidance.ledger.receipt_guard
 
     def slow_reserve(*args, **kwargs):
         reserving.set()
@@ -816,11 +849,15 @@ def test_consumer_cannot_claim_old_message_during_successor_reservation(tmp_path
         return queue(*args, **kwargs)
 
     @contextmanager
-    def observed_transition(path):
+    def observed_guard(path, *, blocking=True):
         if threading.current_thread().name == "late-guidance-consumer":
-            lock_states.append(io._path_lock(path).locked())
+            try:
+                with guard(path, blocking=False):
+                    lock_states.append(False)
+            except BlockingIOError:
+                lock_states.append(True)
             attempted.set()
-        with transition(path):
+        with guard(path, blocking=blocking):
             yield
 
     def replay():
@@ -837,7 +874,7 @@ def test_consumer_cannot_claim_old_message_during_successor_reservation(tmp_path
             errors.append(exc)
 
     monkeypatch.setattr(state.agent.subagents.runtime_db, "queue_pending_attempt", slow_reserve)
-    monkeypatch.setattr(store_guidance, "locked_file_transition", observed_transition)
+    monkeypatch.setattr(state.guidance.ledger, "receipt_guard", observed_guard)
     monkeypatch.setattr(agent_control, "_resume_agent_for_guidance", lambda *a, **kw: {"status": "started"})
     controller = threading.Thread(target=replay, daemon=True)
     consumer = threading.Thread(target=consume, daemon=True, name="late-guidance-consumer")

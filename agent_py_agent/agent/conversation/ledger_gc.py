@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import sqlite3
 import stat
 import time
 from contextlib import ExitStack
@@ -103,15 +104,16 @@ def _quiet(store, thread, current):
             or thread.pending_host_notices):
         return False
     thread_id = thread.thread_id
-    if store.storage.observation_path(thread_id).exists():
+    try:
         events, errors = store.observations.unhandled_requiring_main_report(thread_id, limit=1)
         if events or errors:
             return False
-    if store.storage.guidance_path("thread", thread_id).exists():
         pending, errors = store.guidance.pending_report("thread", thread_id, limit=1)
         if pending or errors:
             return False
-    wakes, errors = store.wakes.pending_report(limit=1, thread_id=thread_id)
+        wakes, errors = store.wakes.pending_report(limit=1, thread_id=thread_id)
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, RuntimeError):  # keep: query failure treats thread as having pending work and skips retirement
+        return False
     return not wakes and not errors
 
 

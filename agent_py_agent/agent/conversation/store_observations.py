@@ -200,6 +200,15 @@ def _read_observation_shard_entry(
     return error is None, report.rows, error
 
 
+def _decode_corrupt_obs_json(ej: object) -> tuple[str | None, UnicodeDecodeError | None]:
+    if isinstance(ej, (bytes, memoryview)):
+        try:
+            return bytes(ej).decode("utf-8").rstrip("\r\n"), None
+        except UnicodeDecodeError as exc:
+            return None, exc
+    return str(ej).rstrip("\r\n"), None
+
+
 # LLM: 只拥有观察账和处理回执；线程活动修改使用注入的原子更新能力。
 # 类用途: 提供观察追加、近期读取、待处理扫描和确认接口。
 class ObservationStore:
@@ -403,7 +412,13 @@ class ObservationStore:
         valid_idx = 0
         for line_no, (is_c, h_at, ej) in enumerate(full_rows, start=1):
             if int(is_c):
-                clean_line = str(ej).rstrip("\r\n")
+                clean_line, decode_err = _decode_corrupt_obs_json(ej)
+                if decode_err is not None:
+                    err = runtime_error_report(decode_err, context="conversation.observations.read")
+                    err.update(path=str(path), line_number=line_no)
+                    errors.append(err)
+                    continue
+                assert clean_line is not None
                 row_obj, row_err = json_row(
                     clean_line, context="conversation.observations.read", path=path, line_number=line_no
                 )
@@ -577,20 +592,33 @@ class ObservationStore:
                 ).fetchall()
             has_more_db = len(db_rows) > limit
             selected_db = db_rows[:limit]
-            kept_db: list[tuple[int, float, str]] = []
+            kept_db: list[tuple[int, float, object]] = []
             cut_by_bytes = False
             for is_c, h_at, ej in selected_db:
-                row_len = len(str(ej).encode("utf-8", errors="surrogateescape")) + 1
+                raw_len = (
+                    len(bytes(ej))
+                    if isinstance(ej, (bytes, memoryview))
+                    else len(str(ej).encode("utf-8", errors="surrogateescape"))
+                )
+                row_len = raw_len + 1
                 if row_len > remaining:
                     cut_by_bytes = True
                     break
                 remaining -= row_len
-                kept_db.append((int(is_c), float(h_at or 0.0), str(ej)))
+                kept_db.append((int(is_c), float(h_at or 0.0), ej))
             active_events: list[ObservationEvent] = []
             for is_c, h_at, ej in reversed(kept_db):
                 if is_c:
+                    clean_line, decode_err = _decode_corrupt_obs_json(ej)
+                    if decode_err is not None:
+                        err = runtime_error_report(decode_err, context="conversation.observations.window")
+                        err["path"] = str(path)
+                        errors.append(err)
+                        db_partial("unreadable_rows", path)
+                        continue
+                    assert clean_line is not None
                     row_obj, row_err = json_row(
-                        ej.rstrip("\r\n"), context="conversation.observations.window", path=path, line_number=0
+                        clean_line, context="conversation.observations.window", path=path, line_number=0
                     )
                     if row_err is not None:
                         errors.append(row_err)

@@ -97,8 +97,10 @@ def _steer(store: ConversationStore, turn_id: str, key: str, target_type: str = 
 
 # 函数用途: 按提交时间列出一个回合的模型提交批次：(调用编号, 状态, 插话编号列表)。
 def _batches(store: ConversationStore, turn_id: str) -> list[tuple[str, str, list[str]]]:
+    from agent_py_agent.tests.kept_helpers import kept_json, kept_paths
+
     folder = store.storage.guidance_submission_batches_dir / hashlib.sha256(turn_id.encode("utf-8")).hexdigest()
-    rows = sorted((json.loads(path.read_text(encoding="utf-8")) for path in folder.glob("*.json")),
+    rows = sorted((kept_json(path) for path in kept_paths(folder, "*.json")),
                   key=lambda row: float(row.get("committed_at") or 0))
     return [(row["provider_call_id"], row["status"], [item["guidance_id"] for item in row["items"]]) for row in rows]
 
@@ -367,20 +369,32 @@ def test_background_target_steer_waits_while_running_and_queues_after_the_task_e
 
 def test_active_steer_recovers_large_delivered_journal_without_terminal_unknown(tmp_path):
     """读取真实旧确认日志时保留活跃回执，追平后仍能由模型确认收成 consumed。"""
+    from agent_py_agent.agent.user_space import kept_files
+
     agent, paths, request_id = _background_input(tmp_path, "srun_large_journal")
     store = agent.conversation_store
     index = store.guidance.ledger.pending_index()
-    index._append([(f"old-{number:03}-" + "x" * 900, 10.0) for number in range(180)])
+    index.journal_path.write_bytes(
+        b"".join(
+            (json.dumps({"id": f"old-{number:03}-" + "x" * 900, "at": 10.0}) + "\n").encode("utf-8")
+            for number in range(180)
+        )
+    )
     assert index.journal_path.stat().st_size > 128 * 1024
+    kept_files._CHECKED_LEGACY_FAMILIES.clear()
     before = read_gateway_input_receipt(paths, request_id)
     for _ in range(8):
         state = reconcile_gateway_input_request(paths, request_id=request_id, conversation_store=store)
         assert state == "active_pending"
         assert read_gateway_input_receipt(paths, request_id) == before
         assert not (paths.inbox / f"{request_id}.json").exists()
-        with index._connection() as conn:
-            if index._journal_current(conn):
+        if index.ensure_db_active() is not None:
+            if store.guidance.ledger.delivered_at("old-179-" + "x" * 900) == 10.0:
                 break
+        else:
+            with index._connection() as conn:
+                if index._journal_current(conn):
+                    break
     else:
         pytest.fail("active steer did not finish bounded journal recovery")
     entry = store.guidance.receipt("steer-d").entry

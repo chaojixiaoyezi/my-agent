@@ -337,11 +337,32 @@ def test_gateway_tool_loop_injects_guidance_and_settles_real_usage(tmp_path, mon
     assert receipt.entry.guidance_id == entry.guidance_id
     pending, load_errors = store.guidance.pending_report("request", steer.request_id)
     assert not load_errors and pending == []
+    import hashlib
+
+    from agent_py_agent.agent.user_space import kept_files
+    from agent_py_agent.tests.kept_helpers import kept_json, kept_paths
+
     # 只读真实不可变批次，逐项比对身份，不能仅凭文件数或上下文可见性宣称恰好消费一次。
-    submissions = [json.loads(path.read_text())
-        for path in store.storage.guidance_submission_batches_dir.glob("*/*.json")]
-    acknowledgements = [json.loads(path.read_text())
-        for path in store.storage.guidance_ack_batches_dir.glob("*/*.json")]
+    turn_digest = hashlib.sha256(steer.request_id.encode("utf-8")).hexdigest()
+    sub_dir = store.storage.guidance_submission_batches_dir / turn_digest
+    ack_dir = store.storage.guidance_ack_batches_dir / turn_digest
+    submissions = [kept_json(path) for path in kept_paths(sub_dir, "*.json")]
+    acknowledgements = [kept_json(path) for path in kept_paths(ack_dir, "*.json")]
+    sub_active = kept_files.active_dir(sub_dir)
+    if sub_active is not None:
+        ack_active = kept_files.active_dir(ack_dir)
+        assert ack_active is not None
+        with kept_files._borrow_read_connection(sub_active[0], sub_active[1].scope) as conn:
+            total_sub = conn.execute(
+                "SELECT COUNT(*) FROM kept_files WHERE family=?", (sub_active[1].name,)
+            ).fetchone()[0]
+            total_ack = conn.execute(
+                "SELECT COUNT(*) FROM kept_files WHERE family=?", (ack_active[1].name,)
+            ).fetchone()[0]
+        assert total_sub == total_ack == 1
+    else:
+        assert len(list(store.storage.guidance_submission_batches_dir.glob("*/*.json"))) == 1
+        assert len(list(store.storage.guidance_ack_batches_dir.glob("*/*.json"))) == 1
     assert len(submissions) == len(acknowledgements) == 1
     submission, acknowledgement = submissions[0], acknowledgements[0]
     assert submission["schema_version"] == "conversation_guidance_submission_batch.v1"

@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from weakref import WeakValueDictionary
@@ -23,9 +23,11 @@ from weakref import WeakValueDictionary
 from ..common.cache_freshness import CACHE_TRUST_AGE_SECONDS, cache_entry_trustworthy
 from ..common.json_io import check_io_deadline, locked_json_path
 from ..common.nofollow_fs import ensure_private_dir
-from ..io.sqlite_connection import sqlite_error_details
+from ..io.sqlite_connection import TrackedSQLiteConnection, sqlite_error_details
+from ..io.sqlite_lease import SQLiteConnectionLease
 from ..io.sqlite_pool import open_budgeted_sqlite
 from ..io.sqlite_scope import (
+    _GuardedKey,
     connect_projection_sqlite,
     current_connection_scope,
     owns_connection_scope,
@@ -37,6 +39,7 @@ from ..runtime_db.recovery_guard import (
     RuntimeDatabaseDeferred,
     runtime_db_corruption_recovery_pending,
 )
+from ..runtime_db.schema import RuntimeWriteFence
 from ..user_space import kept_files
 from ..user_space.kept_file_families import (
     _valid_wildcard_value,
@@ -95,6 +98,94 @@ def note_conv_db_mutation(owner_root: Path, conv_scope: str) -> None:
 
 def local_conv_mutation_mark(owner_root: Path, conv_scope: str) -> object | None:
     return _LOCAL_CONV_MUTATION_MARKS.get(_conv_scope_cache_id(owner_root, conv_scope))
+
+
+_CONV_WATERMARK_OPENER = "conv_db_watermark"
+
+
+@dataclass(frozen=True, slots=True)
+class ConvDbWatermark:
+    owner_root: Path
+    conv_scope: str
+    observations_dir: Path | None = None
+
+
+def _unwrap_physical_sqlite_conn(conn: sqlite3.Connection) -> sqlite3.Connection:
+    if isinstance(conn, RuntimeWriteFence):
+        conn = conn._connection
+    if isinstance(conn, SQLiteConnectionLease):
+        conn = conn._target
+    return conn
+
+
+def _physical_conn_version(conn: sqlite3.Connection) -> tuple[object, int]:
+    physical = _unwrap_physical_sqlite_conn(conn)
+    if isinstance(physical, TrackedSQLiteConnection):
+        token = physical.__dict__.get("_conv_conn_token")
+        if token is None:
+            token = object()
+            physical.__dict__["_conv_conn_token"] = token
+    else:
+        token = object()
+    with closing(conn.execute("PRAGMA data_version")) as cur:
+        row = cur.fetchone()
+        dv = int(row[0]) if row is not None else 0
+    return token, dv
+
+
+def conv_db_watermark_for_storage(storage: object) -> ConvDbWatermark | None:
+    resolved = resolve_conv_db_scope(storage.root)
+    if resolved is None:
+        return None
+    owner_root, conv_scope = resolved
+    if not (
+        kept_files.is_writable_process()
+        or is_conv_table_marked(owner_root, guidance_table_marker(conv_scope))
+        or is_conv_table_marked(owner_root, observations_table_marker(conv_scope))
+    ):
+        return None
+    return ConvDbWatermark(
+        owner_root=owner_root,
+        conv_scope=conv_scope,
+        observations_dir=storage.observations_dir,
+    )
+
+
+def conv_db_watermark_stamp(watermark: ConvDbWatermark) -> tuple[object, ...] | None:
+    owner_root = watermark.owner_root
+    conv_scope = watermark.conv_scope
+    local_mark = local_conv_mutation_mark(owner_root, conv_scope)
+    obs_rev = (
+        _current_obs_planning_rev(watermark.observations_dir)
+        if watermark.observations_dir is not None
+        else 0
+    )
+    db_path = kept_files.db_path_for_root(owner_root, "user")
+    db_key = str(db_path)
+    active = kept_files._LOCAL.conns.get(db_key)
+    if active is not None:
+        conn_tok, dv = _physical_conn_version(active)
+        return (local_mark, conn_tok, dv, obs_rev, True)
+    if not os.path.exists(db_path):
+        return (local_mark, None, 0, obs_rev, False)
+    g_fam = f"user:{owner_root}:{guidance_table_marker(conv_scope)}"
+    o_fam = f"user:{owner_root}:{observations_table_marker(conv_scope)}"
+    try:
+        if kept_files.is_writable_process() or db_key in kept_files._USER_REPOS:
+            repo = kept_files._user_repo(owner_root, writable=True)
+            with repo._short_parked_runtime_connection(_CONV_WATERMARK_OPENER) as conn:
+                conn_tok, dv = _physical_conn_version(conn)
+                if g_fam not in kept_files._ENABLED_FAMILIES and o_fam not in kept_files._ENABLED_FAMILIES:
+                    kept_files._note_marked_families(conn, owner_root, "user")
+        else:
+            with kept_files._borrow_read_connection(owner_root, "user", writable_hint=False) as conn:
+                conn_tok, dv = _physical_conn_version(conn)
+                if g_fam not in kept_files._ENABLED_FAMILIES and o_fam not in kept_files._ENABLED_FAMILIES:
+                    kept_files._note_marked_families(conn, owner_root, "user")
+    except (OSError, sqlite3.Error, RuntimeDatabaseDeferred):  # keep: transient database busy or deferred read leaves watermark unknown so caller rechecks
+        return None
+    marked = g_fam in kept_files._ENABLED_FAMILIES or o_fam in kept_files._ENABLED_FAMILIES
+    return (local_mark, conn_tok, dv, obs_rev, marked)
 
 
 def is_conv_table_marked(owner_root: Path, marker_name: str) -> bool:
@@ -167,6 +258,37 @@ def _atomic_export_obs_bytes(dest: Path, body: bytes) -> None:
                 pass
 
 
+def _interleave_export_lines(
+    valid_chunks: list[bytes],
+    error_rows: list[tuple[int, bytes]],
+) -> bytes:
+    """按原字节偏移把无法解析的原始字节行与有效记录交织写回老流水。"""
+    if not error_rows:
+        return b"".join(valid_chunks)
+    out: list[bytes] = []
+    pos = 0
+    err_idx = 0
+    n_err = len(error_rows)
+    for chunk in valid_chunks:
+        while err_idx < n_err and error_rows[err_idx][0] <= pos:
+            raw = error_rows[err_idx][1]
+            if not raw.endswith(b"\n"):
+                raw = raw + b"\n"
+            out.append(raw)
+            pos += len(error_rows[err_idx][1])
+            err_idx += 1
+        out.append(chunk)
+        pos += len(chunk)
+    while err_idx < n_err:
+        raw = error_rows[err_idx][1]
+        if err_idx + 1 < n_err and not raw.endswith(b"\n"):
+            raw = raw + b"\n"
+        out.append(raw)
+        pos += len(error_rows[err_idx][1])
+        err_idx += 1
+    return b"".join(out)
+
+
 def export_observations_to_files(owner_root: Path, *, target_root: Path | None = None) -> list[Path]:
     """退回 1208 导回：把 runtime.db 中的观察行与确认行还原为 1208 原格式 JSONL 文件。"""
     owner_root = Path(owner_root)
@@ -175,6 +297,7 @@ def export_observations_to_files(owner_root: Path, *, target_root: Path | None =
     db_path = kept_files.db_path_for_root(owner_root, "user")
     if not os.path.exists(db_path):
         return []
+    ack_error_rows: list[tuple[str, str, int, bytes]] = []
     with kept_files._borrow_read_connection(owner_root, "user", writable_hint=False) as conn:
         if conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_observations' LIMIT 1"
@@ -188,21 +311,46 @@ def export_observations_to_files(owner_root: Path, *, target_root: Path | None =
             "SELECT conv_scope, observation_id, handled_at "
             "FROM conversation_observation_acks ORDER BY conv_scope, rowid ASC"
         ).fetchall()
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_guidance_errors' LIMIT 1"
+        ).fetchone() is not None:
+            err_cols = {
+                row[1] for row in conn.execute("PRAGMA table_info(conversation_guidance_errors)").fetchall()
+            }
+            if "raw_bytes" in err_cols:
+                ack_error_rows = [
+                    (str(r[0]), str(r[1]), int(r[2]), bytes(r[3]))
+                    for r in conn.execute(
+                        "SELECT conv_scope, queue_name, byte_offset, raw_bytes "
+                        "FROM conversation_guidance_errors "
+                        "WHERE queue_name LIKE '.%-observation-acks.jsonl' "
+                        "ORDER BY conv_scope, queue_name, byte_offset ASC"
+                    ).fetchall()
+                    if bytes(r[3])
+                ]
         has_markers = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_families' LIMIT 1"
         ).fetchone() is not None and conn.execute(
             "SELECT 1 FROM kept_families WHERE family LIKE 'user_observations_table:%' LIMIT 1"
         ).fetchone() is not None
 
-    if not obs_rows and not ack_rows and not (in_place and has_markers):
+    if not obs_rows and not ack_rows and not ack_error_rows and not (in_place and has_markers):
         return []
 
     written: list[Path] = []
     by_thread: dict[tuple[str, str], list[bytes]] = {}
-    for scope_val, tid, is_corrupt, ej in obs_rows:
+    for idx, (scope_val, tid, is_corrupt, ej) in enumerate(obs_rows):
+        next_same = (
+            idx + 1 < len(obs_rows)
+            and (str(obs_rows[idx + 1][0]), str(obs_rows[idx + 1][1])) == (str(scope_val), str(tid))
+        )
         if int(is_corrupt):
-            line_bytes = str(ej).encode("utf-8", errors="surrogateescape")
-            if not line_bytes.endswith(b"\n"):
+            line_bytes = (
+                bytes(ej)
+                if isinstance(ej, (bytes, memoryview))
+                else str(ej).encode("utf-8", errors="surrogateescape")
+            )
+            if next_same and not line_bytes.endswith(b"\n"):
                 line_bytes += b"\n"
         else:
             payload = json.loads(str(ej))
@@ -217,21 +365,28 @@ def export_observations_to_files(owner_root: Path, *, target_root: Path | None =
         _atomic_export_obs_bytes(odest, b"".join(chunks))
         written.append(odest)
 
-    by_acks: dict[str, list[str]] = {}
+    by_acks: dict[str, list[bytes]] = {}
     for scope_val, oid, ts in ack_rows:
         by_acks.setdefault(str(scope_val), []).append(
-            json.dumps({"id": str(oid), "at": float(ts)}, ensure_ascii=False) + "\n"
+            (json.dumps({"id": str(oid), "at": float(ts)}, ensure_ascii=False) + "\n").encode("utf-8")
         )
-    for scope_val, lines in by_acks.items():
+    by_ack_errs: dict[str, list[tuple[int, bytes]]] = {}
+    for scope_val, _qname, boffset, rbytes in ack_error_rows:
+        by_ack_errs.setdefault(scope_val, []).append((boffset, rbytes))
+    for scope_val in dict.fromkeys([*by_acks.keys(), *by_ack_errs.keys()]):
         conv_dir = dest_root.joinpath(*scope_val.split("/"))
         adest = conv_dir.parent / f".{conv_dir.name}-observation-acks.jsonl"
-        _atomic_export_obs_bytes(adest, "".join(lines).encode("utf-8"))
+        body = _interleave_export_lines(by_acks.get(scope_val, []), by_ack_errs.get(scope_val, []))
+        _atomic_export_obs_bytes(adest, body)
         written.append(adest)
 
     if in_place:
         with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
             conn.execute("DELETE FROM conversation_observations")
             conn.execute("DELETE FROM conversation_observation_acks")
+            conn.execute(
+                "DELETE FROM conversation_guidance_errors WHERE queue_name LIKE '.%-observation-acks.jsonl'"
+            )
             conn.execute("DELETE FROM kept_families WHERE family LIKE 'user_observations_table:%'")
         kept_files.close_connections(owner_root, scope="user")
     return written
@@ -254,25 +409,54 @@ def _turn_batch_family_query_params(conv_scope: str) -> tuple[tuple[str, str, st
     )
 
 
+def _peek_scoped_conv_db_version(owner_root: Path, scope) -> tuple[object, int] | None:
+    db_path = kept_files.db_path_for_root(owner_root, "user")
+    active = kept_files._LOCAL.conns.get(str(db_path))
+    if active is not None:
+        return _physical_conn_version(active)
+    abs_path = Path(os.path.abspath(db_path))
+    key = _GuardedKey(scope.pid, scope.thread_id, abs_path, False, None, None)
+    entry = scope.entries.get(key)
+    if (
+        entry is None
+        or entry.in_use
+        or not entry.cacheable
+        or not isinstance(entry.conn, TrackedSQLiteConnection)
+        or entry.conn._lease_error is not None
+    ):
+        return None
+    try:
+        version = _physical_conn_version(entry.conn)
+        entry.conn.close_lease_cursors()
+    except sqlite3.Error:  # keep: connection unusable; caller falls through to fresh borrow and re-query
+        return None
+    return version
+
+
 def query_conv_turn_flags(
     owner_root: Path,
     conv_scope: str,
     *,
     storage=None,
 ) -> ConvTurnFlags:
-    """同一回合连接作用域内最多执行 1 次索引存在性查询，无变更时复用同一快照。"""
+    """同一回合连接作用域内核对连接身份与 (本进程改动标记, data_version, 观察目录修订号, 是否已搬家)，跨进程提交或换连接即重查。"""
     obs_plan_rev = _current_obs_planning_rev(storage.observations_dir) if storage is not None else 0
     obs_marked = is_conv_table_marked(owner_root, observations_table_marker(conv_scope))
-    token = (local_conv_mutation_mark(owner_root, conv_scope), obs_plan_rev, obs_marked)
+    local_mark = local_conv_mutation_mark(owner_root, conv_scope)
     scope = current_connection_scope() if owns_connection_scope() else None
     cache_key = ("fc119_turn_flags", str(owner_root), conv_scope)
     if scope is not None:
         cached = scope.directories.get(cache_key)
-        if cached is not None and cached[0] == token:
-            return cached[1]
+        if cached is not None:
+            peeked = _peek_scoped_conv_db_version(owner_root, scope)
+            if peeked is not None:
+                conn_tok, dv = peeked
+                if conn_tok is cached[0] and cached[1] == (local_mark, dv, obs_plan_rev, obs_marked):
+                    return cached[2]
 
     fams, prefix, upper = _turn_batch_family_query_params(conv_scope)
     with kept_files._borrow_read_connection(owner_root, "user") as conn:
+        conn_tok, dv = _physical_conn_version(conn)
         if upper is not None:
             row = conn.execute(
                 """SELECT
@@ -329,7 +513,8 @@ def query_conv_turn_flags(
         has_unhandled_observations=bool(row[4]),
     )
     if scope is not None:
-        scope.remember_directory(cache_key, (token, flags))
+        token = (local_mark, dv, obs_plan_rev, obs_marked)
+        scope.remember_directory(cache_key, (conn_tok, token, flags))
     return flags
 
 # 安装提示按文件身份淘汰，路径锁仅在持有者或等待者存活时保留。
@@ -560,35 +745,47 @@ class ObservationIndex:
         self.switch_obs_to_runtime_db(_crash_hook=_crash_hook)
         return self._obs_db_scope
 
-    def _collect_legacy_obs_acks(self) -> list[tuple[str, float]]:
+    def _collect_legacy_obs_acks(
+        self,
+    ) -> tuple[list[tuple[str, float]], list[tuple[str, int, str, bytes]]]:
         pairs: list[tuple[str, float]] = []
+        ack_errors: list[tuple[str, int, str, bytes]] = []
         legacy_map_path = self.storage.observation_handled_path
         if _identity(legacy_map_path) is not None:
             with _reader(legacy_map_path) as handle:
-                raw_map = json.loads(handle.read().decode("utf-8"))
-            if isinstance(raw_map, dict):
+                raw_map_bytes = handle.read()
+            try:
+                raw_map = json.loads(raw_map_bytes.decode("utf-8"))
+                if not isinstance(raw_map, dict):
+                    raise ValueError("observation handled map must be an object")
                 for key, val in raw_map.items():
                     oid = str(key or "").strip()
                     ts = float(val or 0.0)
                     if oid and math.isfinite(ts) and ts > 0:
                         pairs.append((oid, ts))
+            except (UnicodeDecodeError, ValueError, TypeError) as exc:
+                ack_errors.append((legacy_map_path.name, 0, str(exc), raw_map_bytes))
         if _identity(self.journal_path) is not None:
             with _reader(self.journal_path) as handle:
-                while raw := handle.readline(_ACK_READ_BYTES + 1):
-                    if len(raw) > _ACK_READ_BYTES or not raw.endswith(b"\n"):
-                        raise ObservationIndexError("observation ack journal has an incomplete or oversized record")
+                start = handle.tell()
+                while raw := handle.readline():
+                    cur_offset = start
+                    start = handle.tell()
                     if not raw.strip():
                         continue
                     try:
-                        payload = json.loads(raw)
+                        payload = json.loads(raw.decode("utf-8"))
+                        if not isinstance(payload, dict):
+                            raise ValueError("observation ack row must be an object")
                         oid = str(payload["id"] or "").strip()
                         ts = float(payload["at"])
                         if not oid or not math.isfinite(ts):
                             raise ValueError("invalid ack")
-                    except (ValueError, KeyError, TypeError) as exc:
-                        raise ObservationIndexError("observation ack journal is unreadable") from exc
+                    except (UnicodeDecodeError, ValueError, KeyError, TypeError) as exc:
+                        ack_errors.append((self.journal_path.name, cur_offset, str(exc), raw))
+                        continue
                     pairs.append((oid, ts))
-        return pairs
+        return pairs, ack_errors
 
     def _collect_legacy_obs_files(self) -> list[Path]:
         odir = self.storage.observations_dir
@@ -611,8 +808,18 @@ class ObservationIndex:
         conv_scope: str,
         ack_pairs: list[tuple[str, float]],
         obs_files: list[Path],
+        *,
+        ack_errors: list[tuple[str, int, str, bytes]] = (),
     ) -> int:
         changed = 0
+        for qname, boffset, etext, rbytes in ack_errors:
+            conn.execute(
+                """INSERT OR REPLACE INTO conversation_guidance_errors(
+                       conv_scope, queue_name, byte_offset, error_text, raw_bytes)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (conv_scope, qname, boffset, etext, sqlite3.Binary(rbytes)),
+            )
+            changed += 1
         for oid, ts in ack_pairs:
             conn.execute(
                 """INSERT INTO conversation_observation_acks(conv_scope, observation_id, handled_at)
@@ -661,7 +868,7 @@ class ObservationIndex:
                                        conv_scope, observation_id, thread_id, needs_main,
                                        observed_at, handled_at, wake_signal_id, is_corrupt, event_json)
                                    VALUES (?, ?, ?, 0, 0, 0, '', 1, ?)""",
-                                (conv_scope, corrupt_id, thread_fallback, raw.decode("utf-8", errors="surrogateescape")),
+                                (conv_scope, corrupt_id, thread_fallback, sqlite3.Binary(raw)),
                             )
                             changed += 1
                         continue
@@ -737,9 +944,11 @@ class ObservationIndex:
                 if row is not None and int(row[0]) == 1:
                     already_marked = True
                 else:
-                    ack_pairs = self._collect_legacy_obs_acks()
+                    ack_pairs, ack_errors = self._collect_legacy_obs_acks()
                     obs_files = self._collect_legacy_obs_files()
-                    imported = self._import_legacy_obs_in_tx(conn, conv_scope, ack_pairs, obs_files)
+                    imported = self._import_legacy_obs_in_tx(
+                        conn, conv_scope, ack_pairs, obs_files, ack_errors=ack_errors
+                    )
                     if _crash_hook is not None:
                         _crash_hook("after_import")
                     conn.execute(
@@ -784,9 +993,11 @@ class ObservationIndex:
             return
         if obs_files or has_acks:
             with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
-                ack_pairs = self._collect_legacy_obs_acks()
+                ack_pairs, ack_errors = self._collect_legacy_obs_acks()
                 fresh_files = self._collect_legacy_obs_files()
-                changed = self._import_legacy_obs_in_tx(conn, conv_scope, ack_pairs, fresh_files)
+                changed = self._import_legacy_obs_in_tx(
+                    conn, conv_scope, ack_pairs, fresh_files, ack_errors=ack_errors
+                )
                 if changed:
                     conn.execute(
                         """INSERT INTO kept_families(family, enabled, changes)
