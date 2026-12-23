@@ -116,6 +116,27 @@ def test_a_full_disk_is_not_taken_for_lost_records(tmp_path, monkeypatch):
     assert db.read_bytes() == before and runtime_db_identity(db) == identity
 
 
+def test_a_disk_that_reads_badly_during_the_repair_loses_no_more_than_the_damage(tmp_path, monkeypatch):
+    """SQLite 把磁盘读错也报成库坏了。备份抄好以后源库读不出来，不能算成这个人的记录全丢了。"""
+    db = tmp_path / "runtime.db"
+    _worked_on(db)
+    _break(db, "tool_operations")
+    expected = salvage.salvage_runtime_db(db, tmp_path / "calm/runtime.db").to_dict()["tables"]
+    copied, original = [], salvage._copy_backup
+
+    def copy_then_the_disk_fails(source, backup):
+        original(source, backup)
+        info = source.stat()
+        source.write_bytes(b"\0" * info.st_size)
+        os.utime(source, ns=(info.st_atime_ns, info.st_mtime_ns))
+        copied.append(backup)
+
+    monkeypatch.setattr(salvage, "_copy_backup", copy_then_the_disk_fails)
+    report = salvage.recover_runtime_database(db, expected_identity=runtime_db_identity(db))
+    assert copied and report["status"] == "recovered" and report["receipt"]["tables"] == expected, report
+    assert expected["tasks"]["copied"] == 2
+
+
 def test_a_refusal_left_by_the_older_version_does_not_block_the_next_start(tmp_path):
     db = tmp_path / "runtime.db"
     _worked_on(db, operations=1200)
