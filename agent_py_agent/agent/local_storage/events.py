@@ -422,39 +422,41 @@ class LocalStoreEventMixin:
     # LLM: 事件先落 SQLite、再私有追加 JSONL（0600/0700）；两条通道用同一 event 构造，JSONL 失败不静默。
     # LLM: append_records仅内部同events_path原已持锁叶；默认仍原自取锁追加，SQL INSERT→JSONL→调用方commit顺序不变。
     # 函数用途: 用同一原事件构造登记SQL并追加JSONL，C只替换重复取锁的末叶。
-    def _record_event(
+    def _record_events(
         self,
         conn: sqlite3.Connection,
-        event_type: str,
-        record_id: str,
-        payload: dict[str, Any],
+        entries: tuple[tuple[str, str, dict[str, Any]], ...],
         *,
         append_records=None,
-    ) -> LocalStoreEvent:
-        event = LocalStoreEvent(
-            event_id=str(uuid.uuid4()),
-            event_type=event_type,
-            record_id=record_id,
-            payload=payload,
-            created_at=time.time(),
-        )
-        payload_json = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    ) -> list[LocalStoreEvent]:
+        events: list[LocalStoreEvent] = []
+        records: list[dict[str, Any]] = []
         with local_store_stage("local_store_event_sql_ms"):
-            conn.execute(
-                """
-                INSERT INTO events(event_id, event_type, record_id, payload_json, created_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (event.event_id, event.event_type, event.record_id, payload_json, event.created_at),
-            )
+            for event_type, record_id, payload in entries:
+                event = LocalStoreEvent(
+                    event_id=str(uuid.uuid4()),
+                    event_type=event_type,
+                    record_id=record_id,
+                    payload=payload,
+                    created_at=time.time(),
+                )
+                payload_json = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+                conn.execute(
+                    """
+                    INSERT INTO events(event_id, event_type, record_id, payload_json, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (event.event_id, event.event_type, event.record_id, payload_json, event.created_at),
+                )
+                events.append(event)
+                records.append({
+                    "event_id": event.event_id,
+                    "event_type": event.event_type,
+                    "record_id": event.record_id,
+                    "payload": event.payload,
+                    "created_at": event.created_at,
+                })
         # 私有追加：0600/0700，存量宽权限事件流水下次写入即收紧；内容逐字节不变。
-        records = [{
-            "event_id": event.event_id,
-            "event_type": event.event_type,
-            "record_id": event.record_id,
-            "payload": event.payload,
-            "created_at": event.created_at,
-        }]
         with local_store_stage("local_store_event_jsonl_ms"):
             if append_records is None:
                 # 保持 SQL 写事务在先、JSONL 锁在后；封存和追加共用原锁，不能嵌套自取锁。
@@ -468,7 +470,22 @@ class LocalStoreEventMixin:
                     append_private_jsonl_records_unlocked(self.events_path, records, sort_keys=True)
             else:
                 append_records(self.events_path, records, sort_keys=True)
-        return event
+        return events
+
+    def _record_event(
+        self,
+        conn: sqlite3.Connection,
+        event_type: str,
+        record_id: str,
+        payload: dict[str, Any],
+        *,
+        append_records=None,
+    ) -> LocalStoreEvent:
+        return self._record_events(
+            conn,
+            ((event_type, record_id, payload),),
+            append_records=append_records,
+        )[0]
 
     def _timeline_row(self, row: sqlite3.Row) -> LocalTimelineItem:
         payload = json.loads(row["payload_json"] or "{}")

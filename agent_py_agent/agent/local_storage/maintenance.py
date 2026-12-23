@@ -494,6 +494,11 @@ class LocalStoreMaintenanceMixin:
         with self._connection() as conn:
             if self.fts_available:
                 conn.execute("DELETE FROM records_fts")
+            for body_table in ("ls_body", "ls_body_revision"):
+                if conn.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (body_table,),
+                ).fetchone() is not None:
+                    conn.execute(f"DELETE FROM {body_table}")
             conn.execute("DELETE FROM events")
             conn.execute("DELETE FROM records")
             conn.commit()
@@ -577,25 +582,18 @@ class LocalStoreMaintenanceMixin:
                     position,
                 ).fetchall()
                 for row in rows:
-                    path = self._resolve_content_path(row["content_path"])
-                    exists = path.exists()
-                    if exists and row["content_path"]:
-                        continue
                     reason = None
                     if "created_at" in row.keys() and "content_hash" in row.keys():
                         try:
                             if (offline_body_tables_allowed(self.db_path.parent)
                                     # absent: _body_table_locations 只在建库那一步设置（schema.py:290）；没走那一步的库就没有正文表位置提示
                                     and not empty_body_tables_in(conn, getattr(self, "_body_table_locations", None))):
-                                if exists and not has_body_evidence(conn, row["id"]):
-                                    continue
                                 if read_stored_body(conn, row, text=False) is not None:
                                     continue
-                            elif exists:
-                                continue
                         except BodyReadError as exc:
                             reason = exc.reason
-                    elif exists:
+                    path = self._resolve_content_path(row["content_path"])
+                    if reason is None and row["content_path"] and path.exists():
                         continue
                     if (reason is None and "content_preview" in row.keys() and "content_hash" in row.keys()
                             and managed_body(self, row) is not None and complete_preview(row) is not None):
@@ -1727,7 +1725,8 @@ def _fts_managed_path(store, row):
         raise _FtsRebuildDeferred('fts rebuild deferred: unmanaged record body identity')
     path = Path(os.path.abspath(store._resolve_content_path(row['content_path'])))
     expected = (store._content_file(record_id), store._legacy_content_file(record_id))
-    if path not in tuple(Path(os.path.abspath(candidate)) for candidate in expected):
+    if (path not in tuple(Path(os.path.abspath(candidate)) for candidate in expected)
+            and not store._is_digest_content_path(path)):
         raise _FtsRebuildDeferred('fts rebuild deferred: unmanaged body path')
     for directory in {store.files_dir, path.parent}:
         try:
