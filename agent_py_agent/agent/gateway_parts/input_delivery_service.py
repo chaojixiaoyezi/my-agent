@@ -1219,6 +1219,7 @@ def reconcile_gateway_input_receipts(
     quarantine_after_failures: int = 3,
     should_yield: Callable[[], bool] | None = None,
     deadline: float | None = None,
+    target_ids: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """发现并结算一页有界输入，批尾单独保存扫描位置。"""
     settle_seconds = None if deadline is None else max(0.0, deadline - time.monotonic())
@@ -1230,12 +1231,13 @@ def reconcile_gateway_input_receipts(
         with budget:
             return _reconcile_input_receipt_slice(
                 paths, agent, limit, quarantine_after_failures, should_yield, settle_seconds,
+                target_ids=target_ids,
             )
     finally:
         _receipt_page_versions.reset(token)
 
 
-def _reconcile_input_receipt_slice(paths, agent, limit, quarantine_after_failures, should_yield, settle_seconds):
+def _reconcile_input_receipt_slice(paths, agent, limit, quarantine_after_failures, should_yield, settle_seconds, *, target_ids: tuple[str, ...] = ()):
     deadline = gateway_cleanup_deadline()
 
     def time_expired():
@@ -1265,11 +1267,20 @@ def _reconcile_input_receipt_slice(paths, agent, limit, quarantine_after_failure
             # S1-6（V2-W11）：单进程主路径分阶段计时（candidates/settle/ack/quarantine/cursor），只在段守卫的收集作用域内
             #   生效，慢段日志据此带出 stages=；不改对账语义、返回摘要与异常。
             with segment_stage("candidates"):
-                page = _reconcile_receipt_paths(paths, limit=max(1, int(limit or 1)))
-                idle_count = _receipt_idle_count.get()
-                if not page and idle_count is not None:
-                    summary.update(quarantined=idle_count, receipt_domain_settled=True)
-                    return summary
+                if target_ids:
+                    rows = RecoveryPendingIndex(paths.root, blocking=False, deadline=deadline).versions("receipt", target_ids)
+                    pending_rows = tuple((rid, ver) for rid, ver, pending in rows if pending == 1)
+                    if not pending_rows:
+                        summary["receipt_domain_settled"] = True
+                        return summary
+                    _receipt_page_versions.set((str(paths.root), pending_rows, None))
+                    page = tuple(paths.root / "input_receipts" / f"{rid}.json" for rid, _ver in pending_rows)
+                else:
+                    page = _reconcile_receipt_paths(paths, limit=max(1, int(limit or 1)))
+                    idle_count = _receipt_idle_count.get()
+                    if not page and idle_count is not None:
+                        summary.update(quarantined=idle_count, receipt_domain_settled=True)
+                        return summary
         except BlockingIOError:
             if time_expired():
                 summary["yielded"] = True
@@ -1296,12 +1307,15 @@ def _reconcile_input_receipt_slice(paths, agent, limit, quarantine_after_failure
         budget = (nullcontext() if not page or settle_seconds is None
                   else gateway_request_deadline_scope(settle_seconds, cleanup=True))
         with budget:
-            return _settle_receipt_page(paths, agent, page, summary, quarantine_after_failures, should_yield)
+            return _settle_receipt_page(
+                paths, agent, page, summary, quarantine_after_failures, should_yield,
+                write_cursor=not target_ids, count_quarantined=not target_ids,
+            )
     finally:
         _receipt_page_quarantined.reset(quarantined_token)
 
 
-def _settle_receipt_page(paths, agent, page, summary, quarantine_after_failures, should_yield):
+def _settle_receipt_page(paths, agent, page, summary, quarantine_after_failures, should_yield, *, write_cursor: bool = True, count_quarantined: bool = True):
     deadline = gateway_cleanup_deadline()
 
     def time_expired():
@@ -1400,7 +1414,7 @@ def _settle_receipt_page(paths, agent, page, summary, quarantine_after_failures,
                 summary["yielded"] = True
                 break
         # 只有完成回执投影读页后才统计该页所在的域。终态车道可能刚创建共享库，文件存在不代表 schema 已提交。
-        if not time_expired() and _receipt_page_versions.get() is not None:
+        if count_quarantined and not time_expired() and _receipt_page_versions.get() is not None:
             prefetched_quarantined = _receipt_page_quarantined.get() if not page else None
             if prefetched_quarantined is not None:
                 summary["quarantined"] += prefetched_quarantined
@@ -1422,7 +1436,7 @@ def _settle_receipt_page(paths, agent, page, summary, quarantine_after_failures,
         raise
     finally:
         _periodic_reconcile_busy_skip.reset(busy_token)
-        if last_path is not None:
+        if write_cursor and last_path is not None:
             # 只给原子游标写入一个有界收尾窗口，保留已扫描前缀。
             cursor_budget = (nullcontext() if deadline is None else
                              gateway_request_deadline_scope(STORAGE_LANE_SLICE_MS / 1000, cleanup=True))
