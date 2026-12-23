@@ -1836,9 +1836,19 @@ def _fts_seed_witness(conn, job, parts):
                       *((name, json.dumps(version)) for name, version in parts)))
 
 
-def _fts_managed_write_begin(conn, name, before, after):
-    if before is None or after is None or before[:2] != after[:2] or name not in _RECORD_BUCKET_NAMES:
-        return None
+def _fts_managed_write_begin(conn, name=None, before=None, after=None, *, root_before=None, root_after=None):
+    updates: tuple[tuple[str, Any], ...] = ()
+    if name is not None:
+        if after is None or name not in _RECORD_BUCKET_NAMES:
+            return None
+        if before is not None:
+            if before[:2] != after[:2]:
+                return None
+            updates = ((name, after),)
+        else:
+            if root_before is None or root_after is None or root_before[:2] != root_after[:2]:
+                return None
+            updates = (('', root_after), (name, after))
     from .schema import _FTS_REBUILD_PENDING_KEY, _read_local_state
 
     if _read_local_state(conn, _FTS_REBUILD_PENDING_KEY) != 'true' or not _fts_witness_available(conn):
@@ -1848,17 +1858,31 @@ def _fts_managed_write_begin(conn, name, before, after):
     job = conn.execute('SELECT job_id,epoch,verified_epoch,phase FROM maintenance_fts_job WHERE slot=1').fetchone()
     if job is None or job['phase'] not in {'verify', 'map_gc', 'map'}:
         return None
-    ledger = dict(conn.execute('SELECT name,version FROM maintenance_fts_verify_witness WHERE name IN (?,?)',
-                               (_FTS_WITNESS_EPOCH, name)))
-    if ledger.get(_FTS_WITNESS_EPOCH) != str(job['epoch']) or ledger.get(name) != json.dumps(before):
+    check_names = [_FTS_WITNESS_EPOCH]
+    if name is not None:
+        check_names.append(name)
+        if before is None:
+            check_names.append('')
+    placeholders = ','.join('?' for _ in check_names)
+    ledger = dict(conn.execute(
+        f'SELECT name,version FROM maintenance_fts_verify_witness WHERE name IN ({placeholders})',
+        tuple(check_names),
+    ))
+    if ledger.get(_FTS_WITNESS_EPOCH) != str(job['epoch']):
         return None
-    return job, name, after
+    if name is not None:
+        if before is not None:
+            if ledger.get(name) != json.dumps(before):
+                return None
+        elif name in ledger or ledger.get('') != json.dumps(root_before):
+            return None
+    return job, updates
 
 
 def _fts_managed_write_finish(conn, witness, record_id, fts_rid):
     if witness is None or fts_rid is None:
         return
-    job, name, after = witness
+    job, updates = witness
     epoch = conn.execute('SELECT epoch FROM maintenance_fts_job WHERE slot=1').fetchone()[0]
     if epoch <= job['epoch']:
         return
@@ -1874,8 +1898,10 @@ def _fts_managed_write_finish(conn, witness, record_id, fts_rid):
                          'VALUES(?,?,?,?)', (fts_rid, job['job_id'], job['verified_epoch'], record_id))
         finally:
             conn.execute(f'PRAGMA secure_delete={secure_delete:d}')
-    conn.executemany('UPDATE maintenance_fts_verify_witness SET version=? WHERE name=?',
-                     ((str(epoch), _FTS_WITNESS_EPOCH), (json.dumps(after), name)))
+    conn.executemany(
+        'INSERT OR REPLACE INTO maintenance_fts_verify_witness(name,version) VALUES(?,?)',
+        ((_FTS_WITNESS_EPOCH, str(epoch)), *((key, json.dumps(value)) for key, value in updates)),
+    )
 
 
 # LLM: copied来自持久文档计数，不是尝试次数，也不代表整个业务执行终态。

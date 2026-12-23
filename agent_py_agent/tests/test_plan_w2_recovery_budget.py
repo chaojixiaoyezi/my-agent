@@ -184,6 +184,7 @@ def test_history_source_page_does_not_materialize_whole_directory(tmp_path, monk
 
 def test_derived_prune_resumes_bounded_scan_and_keeps_cross_batch_active_group(tmp_path):
     from agent_py_agent.agent.local_storage import LocalStore
+    from agent_py_agent.agent.local_storage.body_chunks import write_stored_body_in
     from agent_py_agent.tests.test_local_store_derived_ttl_wave6 import CUTOFF, record
 
     path = tmp_path / "local.db"
@@ -191,6 +192,12 @@ def test_derived_prune_resumes_bounded_scan_and_keeps_cross_batch_active_group(t
     protected = record(store, "old-related", metadata={"status": "done", "run_id": "shared"})
     expired = [record(store, f"old-{index}") for index in range(5)]
     active = record(store, "active", metadata={"status": "running", "run_id": "shared"})
+    with store._connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        for item in (protected, *expired, active):
+            row = conn.execute("SELECT * FROM records WHERE id=?", (item.id,)).fetchone()
+            write_stored_body_in(conn, row, item.content)
+        conn.commit()
     assert "max_scan" in __import__("inspect").signature(store.prune_derived_records).parameters
     deleted = []
     positions = []

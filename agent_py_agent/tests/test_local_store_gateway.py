@@ -31,6 +31,7 @@ from agent_py_agent.agent.gateway_parts import (
 )
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.cli.local_doctor import build_local_doctor_report, rebuild_local_store
+from agent_py_agent.tests.kept_helpers import kept_exists
 
 
 def test_local_rebuild_indexes_memory_gateway_and_subagents():
@@ -144,7 +145,7 @@ def _assert_requeued(paths, recovered: dict, request_path: Path) -> None:
 def _assert_failed(paths, recovered: dict, request_path: Path, request_id: str) -> None:
     assert recovered["failed"] == 1
     assert (paths.failed / request_path.name).exists()
-    assert (paths.responses / f"{request_id}.json").exists()
+    assert kept_exists(paths.responses / f"{request_id}.json")
 
 
 def _track_heartbeat_during_run(agent: SimpleAgent, paths, request_path: Path) -> list[float]:

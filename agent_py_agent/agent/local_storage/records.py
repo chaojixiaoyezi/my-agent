@@ -1033,7 +1033,7 @@ def _ensure_derived_mutation_lock_file(store) -> None:
     with rw_lock.exclusive(blocking=True):
         if os.path.lexists(lock_file):
             return
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
         try:
             fd = os.open(lock_file, flags, 0o600)
         except FileExistsError:  # keep: 并发维护已先建出同名锁门，沿用现有文件
@@ -1145,6 +1145,11 @@ def _upsert_record_serialized(store, params, *, extra_event: tuple[str, dict[str
         _wait_for_local_shadow_fence(store.db_path)
         long_path = None if is_short else store._long_content_file(cpu.record_id, cpu.content_hash)
         before = _fts_body_parent_version(long_path.parent) if (store.fts_available and long_path is not None) else None
+        root_before = (
+            _fts_body_parent_version(store.files_dir)
+            if (store.fts_available and long_path is not None and before is None)
+            else None
+        )
         stale_long: Path | None = None
         with store._connection() as conn:
             if ticket:
@@ -1165,11 +1170,16 @@ def _upsert_record_serialized(store, params, *, extra_event: tuple[str, dict[str
                     )
                     prepared = store._prepare_record(normalized, conn)
             witness = None
-            if before is not None and long_path is not None:
-                witness = _fts_managed_write_begin(
-                    conn, long_path.parent.name, before,
-                    _fts_body_parent_version(long_path.parent),
-                )
+            if store.fts_available:
+                if long_path is None:
+                    witness = _fts_managed_write_begin(conn)
+                else:
+                    witness = _fts_managed_write_begin(
+                        conn, long_path.parent.name, before,
+                        _fts_body_parent_version(long_path.parent),
+                        root_before=root_before,
+                        root_after=_fts_body_parent_version(store.files_dir) if before is None else None,
+                    )
             stale_long = _write_record_in_tx(store, conn, prepared, ticket=ticket, witness=witness)
             if extra_event is None:
                 store._record_upsert_event(conn, prepared)
@@ -1241,14 +1251,24 @@ def _upsert_records_batch(store, records: Sequence[LocalRecordInput]) -> list[Lo
                 is_short = len(item.content) <= PREVIEW_CHARS
                 long_path = None if is_short else store._long_content_file(cpu.record_id, cpu.content_hash)
                 before = _fts_body_parent_version(long_path.parent) if (store.fts_available and long_path is not None) else None
+                root_before = (
+                    _fts_body_parent_version(store.files_dir)
+                    if (store.fts_available and long_path is not None and before is None)
+                    else None
+                )
                 with local_store_stage("local_store_body_write_ms"):
                     prepared = store._prepare_record(item, conn, _cpu_prep=cpu)
                 witness = None
-                if before is not None and long_path is not None:
-                    witness = _fts_managed_write_begin(
-                        conn, long_path.parent.name, before,
-                        _fts_body_parent_version(long_path.parent),
-                    )
+                if store.fts_available:
+                    if long_path is None:
+                        witness = _fts_managed_write_begin(conn)
+                    else:
+                        witness = _fts_managed_write_begin(
+                            conn, long_path.parent.name, before,
+                            _fts_body_parent_version(long_path.parent),
+                            root_before=root_before,
+                            root_after=_fts_body_parent_version(store.files_dir) if before is None else None,
+                        )
                 stale = _write_record_in_tx(store, conn, prepared, ticket=ticket, witness=witness)
                 if stale is not None:
                     stale_longs.append((prepared.record_id, stale))

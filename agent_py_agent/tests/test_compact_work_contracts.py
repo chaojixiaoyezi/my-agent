@@ -67,8 +67,8 @@ def test_record_matches_checks_actual_body_and_metadata(tmp_path):
     assert not store.record_matches(record), '缺文件只有preview，不能误当整份正文一致'
     short = replace(record, content='short')
     store.upsert_record(short)
-    path.unlink()
-    assert store.record_matches(short), '短正文缺文件时沿原preview精确比较'
+    assert not path.exists(), '长正文缩成短正文后应清理旧长正文文件'
+    assert store.record_matches(short), '短正文落库后应精确比较库内正文'
 
 
 def test_reindex_changed_row_repairs_content_and_keeps_verification(tmp_path):

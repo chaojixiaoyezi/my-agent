@@ -408,7 +408,10 @@ def test_fts_revision_sync_prepare_once_after_retiring(tmp_path, monkeypatch):
 # LLM: 映射分批提交后再改SQL和正文，必须回退复核；重开应恢复同job而非换新任务。
 # 函数用途: 验证旧active映射的epoch、目录fence及持久恢复。
 def test_fts_revision_map_fences_rewind_and_resume_same_job(tmp_path):
+    from agent_py_agent.agent.local_storage.short_body_export import export_local_store_bodies
+
     store = _fts_revision_store(tmp_path, count=8)
+    export_local_store_bodies(store.db_path, clear_db_bodies=True)
     store.rebuild_fts_step(max_rows=1, max_ms=1000, start_new=True)
     for _ in range(1000):
         job = _fts_revision_job(store)

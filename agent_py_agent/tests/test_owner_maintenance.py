@@ -218,6 +218,7 @@ def test_perf_e_owner_retention_reclaims_sidecars_after_apply(tmp_path):
 
 
 def test_perf_e_sidecar_registry_is_exact_and_never_creates_paths(tmp_path):
+    from agent_py_agent.agent.user_space import kept_files
     from agent_py_agent.agent.user_space import owner_maintenance as module
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 
@@ -226,7 +227,8 @@ def test_perf_e_sidecar_registry_is_exact_and_never_creates_paths(tmp_path):
     assert callable(registry), "missing registered sidecar directories"
     expected = (home.owner_memory_dir, home.owner_memory_daily_dir, home.owner_memory_curator_runs_dir,
         home.owner_compact_dir, home.owner_cache_dir, home.owner_tmp_dir, home.owner_scheduler_dir,
-        *(home.owner_data_dir / name for name in ("decision", "context", "skill_learning", "skill_proposals")),
+        *(home.owner_data_dir / name for name in ("decision", "context", "skill_learning", "skill_proposals")
+          if name != "context" or kept_files.active_dir(home.owner_data_dir / "context") is None),
         home.owner_compact_dir / "conversations")
     assert registry(home) == expected
     before = {path for path in expected if path.exists()}
@@ -347,11 +349,11 @@ def test_perf_e_orphan_cleanup_closes_raw_fd_when_fdopen_fails(tmp_path, monkeyp
     directory_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     opened = []
 
-    def refuse(fd, *args, **kwargs):
-        opened.append(fd)
-        raise OSError("fdopen failed before ownership transfer")
+    def refuse(handle, *args, **kwargs):
+        opened.append(handle.fileno())
+        raise OSError("flock failed after raw fd open")
 
-    monkeypatch.setattr(io.os, "fdopen", refuse)
+    monkeypatch.setattr(io, "_try_flock_exclusive", refuse)
     try:
         assert not io._cleanup_orphan_lock_at(directory_fd, lock.name, current=time.time())
         assert opened and lock.exists()
