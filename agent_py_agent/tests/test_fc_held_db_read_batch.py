@@ -12,6 +12,7 @@ import pytest
 from agent_py_agent.agent.gateway_parts import runtime_file_retention
 from agent_py_agent.agent.io import verified_read_cache
 from agent_py_agent.agent.io.readonly_sqlite import readonly_sqlite_connection
+from agent_py_agent.agent.io.sqlite_scope import sqlite_owner_lane
 from agent_py_agent.agent.runtime_db.recovery_guard import runtime_db_generation_guard
 from agent_py_agent.tests.support.sqlite_cache import isolated_sqlite_cache as isolated_sqlite_cache
 
@@ -67,7 +68,7 @@ def _track_opens(monkeypatch):
 
 
 @pytest.mark.usefixtures("isolated_sqlite_cache")
-def test_three_cold_keys_use_one_connection_and_close_at_batch_end(tmp_path, monkeypatch):
+def test_three_cold_keys_count_opens_and_close_at_batch_end(tmp_path, monkeypatch):
     db = tmp_path / "example.db"
     _build_db(db, "first")
     with runtime_db_generation_guard(db):
@@ -75,7 +76,38 @@ def test_three_cold_keys_use_one_connection_and_close_at_batch_end(tmp_path, mon
     opened = _track_opens(monkeypatch)
     values = verified_read_cache.read_verified_projection_keys(db, (1, 2, 3), lambda _key: _read_label(db))
     assert values == {1: "first", 2: "first", 3: "first"}
-    assert len(opened) == 1
+    assert len(opened) == (1 if os.name == "posix" else 3)
+    for db_conn in opened:
+        with pytest.raises(sqlite3.ProgrammingError):
+            db_conn.execute("SELECT 1")
+
+
+@pytest.mark.usefixtures("isolated_sqlite_cache")
+def test_legacy_database_without_generation_sidecar_keeps_short_reads(tmp_path, monkeypatch):
+    db = tmp_path / "example.db"
+    _build_db(db, "legacy")
+    opened = _track_opens(monkeypatch)
+    assert verified_read_cache.read_verified_projection_keys(db, (1, 2), lambda _key: _read_label(db)) == {
+        1: "legacy", 2: "legacy",
+    }
+    assert len(opened) == 2
+    assert not (tmp_path / "example.db.generation.lock").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="本改动只在 POSIX 给同批查询声明可复用作用域")
+@pytest.mark.usefixtures("isolated_sqlite_cache")
+def test_existing_owner_lane_retains_its_lease_and_closes_on_exit(tmp_path, monkeypatch):
+    db = tmp_path / "example.db"
+    _build_db(db, "owner")
+    with runtime_db_generation_guard(db):
+        pass
+    opened = _track_opens(monkeypatch)
+    with sqlite_owner_lane(tmp_path):
+        for keys in ((1, 2), (3,)):
+            assert verified_read_cache.read_verified_projection_keys(db, keys, lambda _key: _read_label(db)) == {
+                key: "owner" for key in keys
+            }
+        assert len(opened) == 1
     with pytest.raises(sqlite3.ProgrammingError):
         opened[0].execute("SELECT 1")
 

@@ -11,6 +11,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Iterable
+from contextlib import nullcontext
 from pathlib import Path
 
 from ..common.cache_freshness import cache_entry_trustworthy
@@ -135,15 +136,15 @@ def read_verified_projection_keys(
     if not misses:
         return results
     started = time.monotonic()
-    if len(misses) == 1:
-        key, = misses
-        fresh = [(key, read_one(key))]
-    else:
+    if len(misses) > 1 and os.name == "posix":
         from .sqlite_scope import sqlite_connection_reuse
 
-        # 同一批未命中键逐个调用原读口；借用只包住这一批，不缓存连接或跨过原代次门。
-        with sqlite_connection_reuse():
-            fresh = [(key, read_one(key)) for key in misses]
+        # 同批逐键走原读口；Windows 保持原寿命，不让额外持有的句柄拖延替换文件。
+        batch = sqlite_connection_reuse()
+    else:
+        batch = nullcontext()
+    with batch:
+        fresh = [(key, read_one(key)) for key in misses]
     results.update(fresh)
     if not trusted:
         return results
