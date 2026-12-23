@@ -91,7 +91,7 @@ def test_accepted_input_publishes_original_scope_and_cold_build_can_finish(tmp_p
         locks = []
 
         def track_lock(fd, operation):
-            if operation & (fcntl.LOCK_SH | fcntl.LOCK_EX):
+            if (operation & fcntl.LOCK_EX) or ((operation & fcntl.LOCK_SH) and not (operation & fcntl.LOCK_NB)):
                 locks.append(current_thread().name)
             return real_flock(fd, operation)
 

@@ -133,10 +133,12 @@ def test_real_creation_service_avoids_history_and_survives_restart(tmp_path, mon
                 observed.setattr(os, "supports_dir_fd", {*os.supports_dir_fd, observe_os_open})
             observed.setattr(io, "open", observe_io_open)
             observed.setattr(builtins, "open", observe_open)
-            # 清理先前夹具的不可达对象只发生在观察开始前；调用结束不靠 GC 回收来满足零泄漏。
+            # 清理先前夹具的不可达对象与停放热连接；调用结束回收闲置与停放连接后仍须满足零描述符泄漏。
+            sqlite_pool.retire_idle_connections(now=float("inf"))
             gc.collect()
             before_fds = _fd_snapshot()
             result = CreateSubagentsTool(agent).execute({"items": [{"goal": "整理一个独立模块"}], "defer_start": True})
+            sqlite_pool.retire_idle_connections(now=float("inf"))
             after_fds = _fd_snapshot()
         fd_delta = len(after_fds) - len(before_fds)
         assert result.ok is (active < 8), result.output
