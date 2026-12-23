@@ -6,6 +6,7 @@ from __future__ import annotations
 
 """Bridge durable owner schedules into the existing same-thread wake queue."""
 
+import errno
 import logging
 import threading
 import time
@@ -401,17 +402,21 @@ class SchedulerService:
             terminal = self.finish(claim, status="skipped", error_code="SCHEDULER_QUEUE_EXPIRED", now=now)
             return SchedulerWakeClaimResult("stale" if terminal is not None else "busy")
         try:
-            task_status = self._prepare_task_link(claim, now=now)
-            terminal_status = scheduler_terminal_status_for_task(task_status)
-            if task_status != "active" and terminal_status is None:
-                raise ValueError("scheduled task link status is unknown")
-            self.repository.check_run_claim(run_id, claim.claim_id)
+            binding = self._claim_task_binding(claim, now=now)
         except Exception as exc:
             terminal = self.finish(
                 claim, status="failed", error_code="SCHEDULER_TASK_BINDING_INVALID",
                 error_message=f"定时任务绑定无法确认（{type(exc).__name__}）", now=now,
             )
             return SchedulerWakeClaimResult("stale" if terminal is not None else "busy")
+        if isinstance(binding, OSError):
+            from .monitor_attention import DISK_FULL_CODE
+
+            terminal = self.settle_disk_full(claim, now=_current_timestamp(now))
+            if terminal is not None:
+                self._after_stored_close(claim, terminal)
+            return SchedulerWakeClaimResult("stale" if terminal is not None else "busy", reason_code=DISK_FULL_CODE)
+        task_status, terminal_status = binding
         if (terminal_status == "done" and not pending_delivery and claimed["claim_epoch"] > 1
                 and not claimed.get("delivery_status") and (claimed.get("use_llm", True) or claimed.get("execution_target"))):
             # 任务已记完成，答复却既没存下也没送出：上一个进程停在两步之间。重新打开原任务，把这一轮答完。
@@ -427,6 +432,19 @@ class SchedulerService:
             )
             return SchedulerWakeClaimResult("stale" if terminal is not None else "busy")
         return SchedulerWakeClaimResult("claimed", claim)
+
+    def _claim_task_binding(self, claim, *, now):
+        try:
+            task_status = self._prepare_task_link(claim, now=now)
+            terminal_status = scheduler_terminal_status_for_task(task_status)
+            if task_status != "active" and terminal_status is None:
+                raise ValueError("scheduled task link status is unknown")
+            self.repository.check_run_claim(claim.run_id, claim.claim_id)
+        except OSError as exc:
+            if exc.errno == errno.ENOSPC:
+                return exc
+            raise
+        return task_status, terminal_status
 
     # LLM: 只从原wake队列回读精确run/job/thread/task身份，再复用原冻结校验；None表示来源不可确认，不是已交付。
     # 函数用途: 区分需要重投的原回复和普通定时工作，读取异常由领取入口释放claim后原样上抛。
@@ -647,11 +665,11 @@ class SchedulerService:
             raise
         _OWED_CLOSES.pop(claim.run_id, None)
         if late and isinstance(closed, dict) and closed["status"] != "waiting":
-            self._after_late_close(claim, closed)
+            self._after_stored_close(claim, closed)
         return closed
 
-    def _after_late_close(self, claim: SchedulerRunClaim, terminal: dict[str, object]) -> None:
-        """补写成终态之后，把正常收口接着做的事做完：结束失败轮次的任务、执行总账，发出这一轮的提醒。"""
+    def _after_stored_close(self, claim: SchedulerRunClaim, terminal: dict[str, object]) -> None:
+        """领取阶段或补写阶段先成为终态时，接回正常收口：结束失败轮次的任务、执行总账，发出这一轮的提醒。"""
         from .active_run_closeout import close_failed_run_task
         from .dispatch import _AttentionWake
 
@@ -818,6 +836,33 @@ class SchedulerService:
             if self.reconcile_waiting_run(run_id, now=now, **options) is not None:
                 settled.append(run_id)
         return settled
+
+    def settle_disk_full(self, claim: SchedulerRunClaim, *, now: float):
+        """12-22：一次性提醒尚未开工的写入报 ENOSPC，不能像周期轮一样直接结案。"""
+        from .monitor_attention import (
+            DISK_FULL_CODE,
+            DISK_FULL_MESSAGE,
+            RUN_OUTCOME_UNKNOWN_CODE,
+            one_shot_run,
+        )
+
+        job = self.repository.get_job(claim.run["job_id"], include_deleted=True)
+        if one_shot_run(job, claim.run):
+            # 领取副本早于开工；当前 claim 上的开工证据才决定能不能重做。
+            run = self.repository.get_active_run(claim.run_id, include_clock=False)
+            if run is None or run["claim_id"] != claim.claim_id:
+                return None  # 旧领取不能处理新一轮。
+            # required_notice 在 mark_run_running 前即可外发；已有运输事实时，不能只看开工时间。
+            not_started = not run.get("started_at") or (run.get("target_start") or {}).get("phase") == "not_started"
+            if (not_started and not run.get("pending_effects") and not run.get("effect_receipts")
+                    and run.get("reexecutable") is not False):
+                self._write_close(claim, methodcaller("release_run_claim", claim.run_id, claim.claim_id,
+                                                      expected_claim=run, now=now))
+                return None  # 原 wake 仍待领取；保留同一行的外发事实，交还写不成仍由既有收尾负责。
+            return self.finish(claim, status="unknown", error_code=RUN_OUTCOME_UNKNOWN_CODE, failure_kind="disk_full",
+                               error_message=DISK_FULL_MESSAGE, now=now)
+        return self.finish(claim, status="failed", error_code=DISK_FULL_CODE,
+                           error_message=DISK_FULL_MESSAGE, now=now)
 
     def release(self, claim: SchedulerRunClaim, *, now: float | None = None) -> bool:
         return self._write_close(claim, methodcaller("release_run_claim", claim.run_id, claim.claim_id, now=now)) is True

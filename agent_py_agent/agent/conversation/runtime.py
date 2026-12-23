@@ -3144,6 +3144,7 @@ def ledger_open_progress_item_count(agent: object | None, task_id: str) -> int:
 
 
 # Conversation runtime scheduler
+import errno
 import logging
 import threading
 
@@ -5677,7 +5678,16 @@ class _BackgroundSchedulerWakeMixin:
         )
 
     def _settle_wake_error(self, signal, error, claim, *, checking_park, lifecycle_reason, now):
-        _note_wake_error(self, signal, error)
+        # 存储不可写不是这条唤醒反复执行出错；复用现有的阻塞退避，不消耗毒丸次数。
+        if claim is not None and isinstance(error, OSError) and error.errno == errno.ENOSPC:
+            waiting = BlockingIOError(error.errno, "磁盘空间不足，等候原领取收尾")
+            from ..scheduler.monitor_attention import DISK_FULL_CODE
+
+            waiting.error_code = DISK_FULL_CODE
+            waiting.__cause__ = error
+            _note_wake_error(self, signal, waiting)
+        else:
+            _note_wake_error(self, signal, error)
         if checking_park:
             # 读取或发表停放续跑失败，交回原领取，保留前驱供下次重放。
             self.scheduler_service.release(claim, now=now)
@@ -5792,9 +5802,10 @@ def _claim_scheduler_wake(
         scheduler.store.wakes.mark_handled(signal.wake_signal_id, now=now)
         return _WakeClaimState(stop=True)
     if result.status != "claimed" or result.claim is None:
+        from ..scheduler.monitor_attention import DISK_FULL_CODE
         from ..scheduler.service import CLOSE_STILL_OWED_CODE
 
-        if result.reason_code == CLOSE_STILL_OWED_CODE:
+        if result.reason_code in (CLOSE_STILL_OWED_CODE, DISK_FULL_CODE):
             scheduler._wake_retry_after[signal.wake_signal_id] = now + 30.0
         return _WakeClaimState(stop=True)
     try:
@@ -6215,13 +6226,20 @@ def _handle_nonquota_wake_error(
         if is_provider_transient_error(error):
             scheduler.scheduler_service.release(claim, now=observed_at)
         else:
-            terminal = scheduler.scheduler_service.finish(
-                claim,
-                status="failed",
-                error_code="MODEL_NOT_CONFIGURED" if missing_model else fallback_error_code(error),
-                error_message="本轮没有可用的模型配置，未能完成。" if missing_model else compact_error_message(error),
-                now=observed_at,
-            )
+            disk_full = isinstance(error, OSError) and error.errno == errno.ENOSPC
+            if disk_full:
+                terminal = scheduler.scheduler_service.settle_disk_full(claim, now=observed_at)
+                if terminal is None:
+                    scheduler._wake_retry_after[signal.wake_signal_id] = observed_at + poison_backoff_seconds(1)
+                    return True
+            else:
+                terminal = scheduler.scheduler_service.finish(
+                    claim,
+                    status="failed",
+                    error_code="MODEL_NOT_CONFIGURED" if missing_model else fallback_error_code(error),
+                    error_message="本轮没有可用的模型配置，未能完成。" if missing_model else compact_error_message(error),
+                    now=observed_at,
+                )
             if terminal is not None:
                 scheduler.store.wakes.mark_handled(
                     signal.wake_signal_id,
@@ -6234,13 +6252,13 @@ def _handle_nonquota_wake_error(
                 if isinstance(run, dict):
                     from .background_delivery import flush_attention
 
-                    close_failed_run_task(
-                        scheduler.scheduler_service, run,
-                        runtime_db=getattr(getattr(scheduler.runtime.agent, "subagents", None), "runtime_db", None),
-                        ignore_wake_ids=(signal.wake_signal_id,), now=observed_at,
-                    )
+                    if terminal["status"] == "failed":
+                        close_failed_run_task(
+                            scheduler.scheduler_service, run, runtime_db=scheduler.runtime.agent.subagents.runtime_db,
+                            ignore_wake_ids=(signal.wake_signal_id,), now=observed_at,
+                        )
                     flush_attention(scheduler.runtime.agent, str(run.get("job_id") or ""))
-                if missing_model:
+                if missing_model or disk_full:
                     return True
     if lifecycle_reason != "thread_goal_continue":
         return False

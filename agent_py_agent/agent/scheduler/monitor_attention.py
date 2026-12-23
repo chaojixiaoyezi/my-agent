@@ -53,6 +53,8 @@ STOP_INTERRUPTED_CODE = 'SCHEDULED_TASK_INTERRUPTED'
 CANCEL_UNCONFIRMED_CODE = 'SCHEDULER_CANCEL_CLEANUP_UNCONFIRMED'
 # 调度恢复归档无 error_code 的旧活动 status="unknown" 行时赋予的收口码（recovery.settle_dead_run）：结果未确认。
 RUN_OUTCOME_UNKNOWN_CODE = 'SCHEDULER_RUN_OUTCOME_UNKNOWN'
+DISK_FULL_CODE = "SCHEDULER_DISK_FULL"
+DISK_FULL_MESSAGE = "磁盘空间不足，无法保存本轮记录。请释放本机磁盘空间"
 ATTENTION_DELIVERY_WAKE_FIELD = 'scheduler_attention_delivery'
 # 未确认轮次提醒里如实说明的打断原因：(放在"这一轮"之前, 之后)。
 _INTERRUPTION_CAUSES = {RUNNER_DIED_CODE: ('', '执行中网关进程退出（崩溃、被强制结束或断电），这一轮被打断，'),
@@ -460,6 +462,13 @@ def stall_decision_text(escalations, uncertain, shared=()):
     return '\n'.join(parts)
 
 
+def one_shot_run(job, run) -> bool:
+    rule_id = run.get("rule_id")
+    if rule_id:
+        return any(rule["id"] == rule_id and rule["schedule"]["kind"] == "at" for rule in job.get("rules") or ())
+    return (job.get("schedule") or {}).get("kind") == "at"
+
+
 def monitor_name(job) -> str:
     return str(job.get('name') or job.get('alias') or job.get('job_id') or '')[:60]
 
@@ -476,6 +485,8 @@ def clock_text(now) -> str:
 #   未确认的工具规则可取 handler 回执原因；固定目标的运行级说明可能只是宿主的未确认包装。
 def _short_cause(run, facts, limit, *, uncertain=False) -> str:
     code = str(facts.get('step_error_code') or facts.get('reported_error_code') or run.get('error_code') or '未知原因')
+    if code == DISK_FULL_CODE or (code == RUN_OUTCOME_UNKNOWN_CODE and run.get("failure_kind") == "disk_full"):
+        return DISK_FULL_MESSAGE
     raw = (facts.get('step_error_message') or _outcome(run).get('error_line')
            or (run.get('error_message') if not uncertain or run.get('tool') else ''))
     message = ' '.join(str(raw or '').split())[:limit].rstrip('。. ')
@@ -537,7 +548,7 @@ def _uncertain_text(job, item, facts, run, *, overflow: int = 0) -> str:
     before, after = _INTERRUPTION_CAUSES.get(str(run.get('error_code') or ''), ('', ''))
     text = (f"监控「{monitor_name(job)}」{clock_text(item['at'])} {before}这一轮{after}结果未确认（运行 {target}）。"
             f"原因：{_short_cause(run, facts, 120, uncertain=True)}。可能已经产生外部效果，系统不会自动重做"
-            f"{'' if (job.get('schedule') or {}).get('kind') == 'at' else '，后续轮次照常执行'}{_REDO_IF_WANTED}"
+            f"{'' if one_shot_run(job, run) else '，后续轮次照常执行'}{_REDO_IF_WANTED}"
             f"（监控编号 {job['job_id']}，助手调用 schedule 的 settle）")
     script_id = str(facts.get('script_id') or '')
     if facts.get('script_effects') in ('', 'undeclared') and script_id:
@@ -704,9 +715,10 @@ def apply_attention(job: dict, run: dict, *, now: float, frozen_notice_ids=(), r
                     f"监控「{monitor_name(job)}」本轮被跳过：工作流的上一次运行 {cause.partition(':')[2]} 还在等人工输入或审核，"
                     "处理前每一轮都会被跳过（同一原因不再重复提醒）。" if blocked else
                     f"监控「{monitor_name(job)}」{clock_text(now)} 这一轮执行失败（{_short_cause(run, facts, 160)}）。"
-                    "后续轮次照常执行，同一原因再失败不重复提醒"
-                    + ("，连续 3 次起自动拉长间隔" if escalate else "")
-                    + "。你可以回复「查看详情」或「暂停监控」。"))
+                    + ("这是一次性提醒。你可以回复「查看详情」。" if one_shot_run(job, run) else
+                       "后续轮次照常执行，同一原因再失败不重复提醒"
+                       + ("，连续 3 次起自动拉长间隔" if escalate else "")
+                       + "。你可以回复「查看详情」或「暂停监控」。")))
         elif uncertain and not owner_restarted and undecided_dropped and previous_overflow == 0 and policy['notify_on_uncertain']:
             notices.append(_notice('uncertain', cause, _uncertain_text(
                 job, item, facts, run, overflow=overflow), now))
