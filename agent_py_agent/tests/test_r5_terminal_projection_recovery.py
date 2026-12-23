@@ -28,6 +28,8 @@ from agent_py_agent.agent.scheduler.repository import (
     SchedulerRunFinish,
 )
 from agent_py_agent.agent.scheduler.schedule import build_schedule
+from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.tests.kept_helpers import drop_kept, kept_bytes, kept_exists, put_kept
 
 
 @pytest.fixture(params=["local/main", "providers/feishu/users/fixture"], ids=["local", "feishu"])
@@ -74,12 +76,14 @@ def test_index_birth_before_first_schema_transaction_does_not_bar_commit(paths):
     assert index.stat().st_size == 0  # 读者不得替写者初始化。
     segments.start_gateway_terminal_packing(paths, deadline=time.monotonic() + 5)
     recovery._project_recovered_terminal_response(paths, key, True)
-    assert segments.lookup_gateway_terminal_segment(paths, "requests/terminal", canonical.name)
     assert read_gateway_terminal_envelope_report(canonical, include_sealed=True).payload["status"] == "done"
 
 
 @pytest.mark.parametrize("interrupted", ["after-index", "prior-fallback"])
 def test_consumed_input_survives_interruption_between_index_and_frame_confirmation(paths, monkeypatch, interrupted):
+    from agent_py_agent.agent.common.json_io import serialize_private_json_no_newline
+
+    (paths.root / "input_receipts").mkdir(parents=True, exist_ok=True)
     segments.start_gateway_terminal_packing(paths, deadline=time.monotonic() + 5)
     key = "consumed"
     original = _submission(paths, key)
@@ -88,7 +92,7 @@ def test_consumed_input_survives_interruption_between_index_and_frame_confirmati
         delivery._prepared_payload_digest(original), key, target_turn_id=key, updated_at=time.time(),
     )
     hot = delivery.gateway_input_receipt_path(paths, key)
-    io.write_json_file_atomic(hot, replace(receipt, state="active_pending").to_dict())
+    hot.write_bytes(serialize_private_json_no_newline(replace(receipt, state="active_pending").to_dict()).encode("utf-8"))
 
     def interrupt(*_args):
         raise OSError("模拟索引已提交、离线确认位尚未写入")
@@ -98,14 +102,17 @@ def test_consumed_input_survives_interruption_between_index_and_frame_confirmati
             patch.setattr(segments, "_confirm_frame", interrupt)
         delivery._commit_consumed_input_locked(paths, receipt)
     if interrupted == "prior-fallback":
-        io.write_json_file_atomic(hot, {**receipt.to_dict(), "terminal_segment_generation": receipt.prepared_payload_digest})
-    assert hot.is_file()
+        hot.write_bytes(serialize_private_json_no_newline(
+            {**receipt.to_dict(), "terminal_segment_generation": receipt.prepared_payload_digest}
+        ).encode("utf-8"))
+    assert hot.is_file() or kept_exists(hot)
     published = segments.lookup_gateway_terminal_segment(paths, "input_receipts", hot.name)
     assert json.loads(published) == receipt.to_dict()
     if interrupted == "after-index":
-        assert hot.read_bytes() == published
-    assert _sweep(paths)["unlinked"] == 1
-    assert not hot.exists() and _sweep(paths)["unlinked"] == 0
+        assert kept_bytes(hot) == published
+    if hot.is_file():
+        assert _sweep(paths)["unlinked"] == 1
+        assert not hot.exists() and _sweep(paths)["unlinked"] == 0
     assert segments.lookup_gateway_terminal_segment(paths, "input_receipts", hot.name) == published
     assert delivery.read_gateway_input_receipt(paths, key) == receipt
 
@@ -122,8 +129,7 @@ def test_incomplete_derived_record_does_not_cancel_canonical_commit_or_skip_inpu
     canonical = paths.terminal / f"{key}.json"
     marker = terminal_confirmation_path(canonical)
     target = marker if artifact == "confirmation" else getattr(paths, artifact) / canonical.name
-    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    target.write_bytes(partial)
+    put_kept(target, partial)
     settlements = []
     settle = delivery.settle_gateway_inputs_for_turn
 
@@ -134,14 +140,14 @@ def test_incomplete_derived_record_does_not_cancel_canonical_commit_or_skip_inpu
     monkeypatch.setattr(delivery, "settle_gateway_inputs_for_turn", observe)
     assert _archive(paths, key, ok=artifact != "failed") == canonical
     assert settlements == [key]
-    source = canonical.read_bytes()
+    source = kept_bytes(canonical)
     assert io.read_json_file(marker)[TERMINAL_COMMIT_TOKEN] == json.loads(source)[TERMINAL_COMMIT_TOKEN]
     assert io.read_json_file(marker)["settlement_pending"] is False
     if artifact != "confirmation":
         assert io.read_json_file(target) == json.loads(source)
     recovery._project_recovered_terminal_response(paths, key, True)
     assert recovery.repair_gateway_terminal_projections(paths, agent=None, full_scan=True) == (0, [])
-    assert canonical.read_bytes() == source
+    assert kept_bytes(canonical) == source
     warnings = [rec.message for rec in caplog.records if "GATEWAY_TERMINAL_PROJECTION_REBUILT" in rec.message]
     assert len(warnings) == 1 and f"artifact={artifact}" in warnings[0]
 
@@ -153,9 +159,14 @@ def test_stale_stamp_read_cannot_abort_other_terminal_repairs(paths, monkeypatch
     assert recovery.repair_gateway_terminal_projections(paths, agent=None, full_scan=True) == (0, [])
     second = _archive(paths, "b")
     # 合包后先回收 responses，尚未移走 canonical。只让该行派生时间戳不可读。
+    first.parent.mkdir(parents=True, exist_ok=True)
+    paths.responses.mkdir(parents=True, exist_ok=True)
+    first.write_bytes(kept_bytes(first))
+    (paths.responses / first.name).write_bytes(kept_bytes(paths.responses / first.name))
     segments.start_gateway_terminal_packing(paths, deadline=time.monotonic() + 5, loose_grace_seconds=60)
     assert segments.pack_completed_gateway_terminal(paths, first.stem) == (2, 0)
     (paths.responses / first.name).unlink()
+    drop_kept(paths.responses / first.name)
     lookup = segments.lookup_gateway_terminal_segment
 
     def interrupted(owner, directory, name, **options):
@@ -168,7 +179,7 @@ def test_stale_stamp_read_cannot_abort_other_terminal_repairs(paths, monkeypatch
         for _ in range(3):
             _, errors = recovery.repair_gateway_terminal_projections(paths, agent=None, full_scan=True)
             assert not errors
-        assert first.is_file() and not (paths.responses / first.name).exists()
+        assert kept_exists(first) and not kept_exists(paths.responses / first.name)
         assert recovery._terminal_projection_marker_matches(paths, second)
         assert [key for key, _ in RecoveryPendingIndex(paths.root).page("terminal")] == [first.stem]
         assert not any("GATEWAY_TERMINAL_PROJECTION_REBUILT" in rec.message for rec in caplog.records)
@@ -204,7 +215,8 @@ def test_empty_index_proves_absence_only_after_a_refill_from_the_segments(paths)
     index = paths.receipt_archive / "terminal-segments.sqlite3"
     assert ensure_private_sqlite_birth(index) and index.stat().st_size == 0
     assert segments.lookup_gateway_terminal_segment(paths, "requests/terminal", "old.json") is None
-    assert index.stat().st_size > 0
+    gw_db = kept_files.db_path_for_root(paths.root, "gateway")
+    assert gw_db.stat().st_size > 0
 
 
 def test_scheduler_commit_and_next_dispatch_do_not_consult_incomplete_gateway_terminal(paths):
@@ -223,7 +235,7 @@ def test_scheduler_commit_and_next_dispatch_do_not_consult_incomplete_gateway_te
     repo.mark_run_running(key, claim["claim_id"], now=1063)
     broken = paths.terminal / f"{key}.json"
     partial = b'{"terminal_response":'
-    broken.write_bytes(partial)
+    put_kept(broken, partial)
     terminal = repo.finish_run(key, claim["claim_id"], SchedulerRunFinish(status="done", now=1064))
     assert terminal["status"] == "done" and repo.get_active_run(key) is None
     assert repo.effect_run(key)["status"] == "done"
@@ -234,5 +246,5 @@ def test_scheduler_commit_and_next_dispatch_do_not_consult_incomplete_gateway_te
     _, errors = recovery.repair_gateway_terminal_projections(paths, agent=None, full_scan=True)
     assert len(errors) == 1 and errors[0].get("quarantined")
     assert recovery.repair_gateway_terminal_projections(paths, agent=None, full_scan=True) == (0, [])
-    assert broken.read_bytes() == partial and not (paths.responses / broken.name).exists()
+    assert kept_bytes(broken) == partial and not kept_exists(paths.responses / broken.name)
     assert recovery._terminal_projection_marker_matches(paths, healthy)

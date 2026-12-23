@@ -460,14 +460,17 @@ class _Exit(BaseException):
 
 
 @pytest.fixture(params=["local/main", "providers/feishu/users/i212-user"])
-def gateway_paths(tmp_path, request):
+def gateway_paths(tmp_path, request, monkeypatch):
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
     from agent_py_agent.agent.gateway_parts.runtime_file_retention import (
         compact_legacy_gateway_terminal_slice,
     )
+    from agent_py_agent.agent.user_space import kept_files
 
+    # H17D-01 专门测老散件两阶段封段与离线回退；按老布局关掉网关库表模式。
+    monkeypatch.setattr(kept_files, "is_enabled", lambda *args, **kwargs: False)
     root = tmp_path / "owners" / request.param / "workspace/runtime/services/gateway"
-    root.mkdir(parents=True, mode=0o700)
+    (root / "input_receipts").mkdir(parents=True, mode=0o700)
     paths = gateway_paths_from_root(root)
     for _ in range(100):  # 维护片发表该 owner 的分桶与切段策略后，结算写者才直接写段
         if compact_legacy_gateway_terminal_slice(paths, now=_RB_NOW, max_entries=31, max_ms=400, period="day",
@@ -492,16 +495,15 @@ def _consumed_receipt(paths, key):
 
 # 函数用途: 以生产结算写者发表 consumed 输入回执，并在给定步骤模拟进程退出。
 def _settle_with_exit(paths, receipt, monkeypatch, step, *, hot_state=None):
+    from agent_py_agent.agent.common.json_io import serialize_private_json_no_newline
     from agent_py_agent.agent.gateway_parts import input_delivery_service as delivery
     from agent_py_agent.agent.gateway_parts import runtime_file_retention as segments
-    from agent_py_agent.agent.gateway_parts.io import (
-        gateway_turn_transition,
-        write_json_file_atomic,
-    )
+    from agent_py_agent.agent.gateway_parts.io import gateway_turn_transition
 
     path = delivery.gateway_input_receipt_path(paths, receipt.request_id)
     if hot_state is not None:
-        write_json_file_atomic(path, replace(receipt, state=hot_state).to_dict())
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(serialize_private_json_no_newline(replace(receipt, state=hot_state).to_dict()).encode("utf-8"))
 
     def leave(*args, **kwargs):
         raise _Exit
@@ -563,12 +565,11 @@ def test_h17d01_rollback_reconciles_stale_queued_preimage_behind_consumed_segmen
 def test_h17d01_rollback_still_refuses_true_conflicts_and_skips_rolled_back_tails(gateway_paths, monkeypatch):
     from agent_py_agent.agent.common.json_io import serialize_private_json_no_newline
     from agent_py_agent.agent.gateway_parts import runtime_file_retention as segments
-    from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 
     receipt = _consumed_receipt(gateway_paths, "conflict")
     path = _settle_with_exit(gateway_paths, receipt, monkeypatch, "_remove_verified", hot_state="queued")
     tampered = replace(receipt, state="queued", prepared_payload_digest="0" * 64)
-    write_json_file_atomic(path, tampered.to_dict())
+    path.write_bytes(serialize_private_json_no_newline(tampered.to_dict()).encode("utf-8"))
     refused = _offline_rollback(gateway_paths)
     assert refused["state"] == "refused" and refused["gateway_terminal_pack"]["conflicts"] == 1
     assert json.loads(path.read_bytes())["prepared_payload_digest"] == "0" * 64
@@ -614,7 +615,13 @@ def test_h17d03_obligation_connection_keeps_same_process_sqlite_record_locks(tmp
 
     root = tmp_path.joinpath(*_LAYOUTS[layout], "conversations")
     root.mkdir(parents=True)
-    storage = SimpleNamespace(root=root, guidance_reply_obligations_path=root / "guidance_reply_obligations.sqlite3")
+    storage = SimpleNamespace(
+        root=root,
+        guidance_dir=root / "guidance",
+        guidance_dedupe_dir=root / "guidance_dedupe",
+        guidance_reply_obligations_path=root / "guidance_reply_obligations.sqlite3",
+        guidance_delivered_path=root / "guidance_delivered.sqlite3",
+    )
     obligations._connection(storage).close()  # 私有新建 + 建表
     assert (storage.guidance_reply_obligations_path.stat().st_mode & 0o077) == 0
     holder = sqlite3.connect(storage.guidance_reply_obligations_path, isolation_level=None)
