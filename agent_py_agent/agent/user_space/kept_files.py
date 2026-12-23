@@ -48,6 +48,7 @@ from .kept_file_families import (
 )
 
 if TYPE_CHECKING:
+    from ..runtime_db.recovery_guard import SqliteWakeup
     from ..runtime_db.repository import RuntimeRepository
     from ..runtime_db.schema import RuntimeWriteFence
 
@@ -182,7 +183,6 @@ class _ThreadTxnState(threading.local):
 _LOCAL = _ThreadTxnState()
 _IDLE_POOLS: dict[str, collections.deque[sqlite3.Connection]] = {}
 _GATEWAY_DB_IDENTITIES: dict[str, tuple[int, int]] = {}
-_GATEWAY_LAST_WAKEUP: dict[str, object] = {}
 _USER_REPOS: dict[str, RuntimeRepository] = {}
 _ENABLED_ROOTS: dict[str, str] = {}
 _ENABLED_FAMILIES: set[str] = set()
@@ -270,7 +270,6 @@ def _configure_gateway_connection(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA busy_timeout=3000")
     page_count = conn.execute("PRAGMA page_count").fetchone()[0]
     if page_count == 0:
-        conn.execute("PRAGMA page_size=1024")
         conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=FULL")
@@ -294,7 +293,7 @@ def _adopt_legacy_gateway_meta_in_tx(conn: sqlite3.Connection) -> None:
             )
 
 
-def _current_wakeup_token() -> object | None:
+def _current_wakeup_token() -> SqliteWakeup | None:
     from ..runtime_db import recovery_guard
 
     return recovery_guard.current_sqlite_wakeup()
@@ -308,7 +307,7 @@ def _stat_db_identity(db_path: Path) -> tuple[int, int] | None:
     return int(info.st_dev), int(info.st_ino)
 
 
-def _verify_gateway_db_identity(root: Path, *, force: bool = False) -> None:
+def _verify_gateway_db_identity(root: Path) -> None:
     """每次外部唤醒核对一次网关库 (dev, ino)；被换库/回退替换时关旧连接并清启用缓存。"""
     db_path = db_path_for_root(root, "gateway")
     db_key = str(db_path)
@@ -318,10 +317,10 @@ def _verify_gateway_db_identity(root: Path, *, force: bool = False) -> None:
     if recorded is None:
         return
     wakeup = _current_wakeup_token()
-    if not force and wakeup is not None and _GATEWAY_LAST_WAKEUP.get(db_key) is wakeup:
-        return
     if wakeup is not None:
-        _GATEWAY_LAST_WAKEUP[db_key] = wakeup
+        if db_key in wakeup.checked:
+            return
+        wakeup.checked.add(db_key)
     current = _stat_db_identity(db_path)
     if current != recorded:
         close_connections(root, scope="gateway")
@@ -380,9 +379,7 @@ def _create_gateway_connection(db_path: Path, *, initialize: bool) -> sqlite3.Co
         _GATEWAY_DB_IDENTITIES[db_key] = ident
         wakeup = _current_wakeup_token()
         if wakeup is not None:
-            _GATEWAY_LAST_WAKEUP[db_key] = wakeup
-        else:
-            _GATEWAY_LAST_WAKEUP.pop(db_key, None)
+            wakeup.checked.add(db_key)
     return conn
 
 
@@ -631,7 +628,6 @@ def close_connections(root: Path | None = None, *, scope: KeptScope | None = Non
         for db_key in list(_IDLE_POOLS):
             _drain_pool(_IDLE_POOLS.pop(db_key, collections.deque()))
         _GATEWAY_DB_IDENTITIES.clear()
-        _GATEWAY_LAST_WAKEUP.clear()
         _USER_REPOS.clear()
         _ENABLED_ROOTS.clear()
         _ENABLED_FAMILIES.clear()
@@ -652,7 +648,6 @@ def close_connections(root: Path | None = None, *, scope: KeptScope | None = Non
         if pool is not None:
             _drain_pool(pool)
         _GATEWAY_DB_IDENTITIES.pop(db_key, None)
-        _GATEWAY_LAST_WAKEUP.pop(db_key, None)
         _USER_REPOS.pop(db_key, None)
         cache_key = _root_cache_key(root, item_scope)
         _ENABLED_ROOTS.pop(cache_key, None)

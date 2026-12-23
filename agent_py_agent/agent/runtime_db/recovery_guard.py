@@ -431,6 +431,15 @@ def _intent_path(path):
     return _path(path).with_name(Path(path).name + ".recovery-intent.json")
 
 
+class SqliteWakeup:
+    """一次唤醒（一次请求、车道一拍、一步）。这期间核对过没被换掉的库记在 checked 里，不再核对第二遍。"""
+
+    __slots__ = ("checked",)
+
+    def __init__(self):
+        self.checked = set()
+
+
 @contextmanager
 def sqlite_wakeup(enabled=True):
     """同一线程的一次请求、车道拍或步骤共享无意图的观测。嵌套不延长寿命。"""
@@ -440,7 +449,7 @@ def sqlite_wakeup(enabled=True):
         return
     outer = _CONNECTIONS.wakeup
     _CONNECTIONS.intent_samples = {} if enabled else None
-    _CONNECTIONS.wakeup = object() if enabled else None
+    _CONNECTIONS.wakeup = SqliteWakeup() if enabled else None
     try:
         yield
     finally:

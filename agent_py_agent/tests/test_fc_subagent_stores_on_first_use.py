@@ -8,6 +8,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.agent_core.orchestration.dispatch.capability_auto_sweep import (
+    orphan_supervision_idle,
+    supervise_stalled_orphans,
+)
 from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsTool
 from agent_py_agent.agent.collaboration.coordinator import CollaborationCoordinator
 from agent_py_agent.agent.collaboration.models import AgentCapability
@@ -63,10 +67,32 @@ def test_person_without_subagents_has_no_stores_and_reads_are_complete(home, mon
     assert _stores(home) == []
 
 
-def test_first_use_of_the_index_creates_both_stores_ready(home):
+def test_reading_the_index_answers_as_an_empty_one_and_leaves_no_store(home):
+    service = _service(home)
+    index = service.run_index
+    assert index.readiness() == {"complete": True, "pending": 0}
+    assert index.pending_record("run-1") is None
+    page = index.recovery_page(limit=1, tolerate_pending=True)
+    assert (page.run_ids, page.pending_ids, page.after, page.complete) == ((), (), "", True)
+    assert service.root_run_statuses(["root-1"], limit=10) == []
+    assert _stores(home) == []
+
+
+def test_supervision_of_a_person_without_subagents_leaves_no_store(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    agent = SimpleAgent(AgentConfig(model_backend="echo", my_agent_home=str(tmp_path / "home")), project)
+    assert orphan_supervision_idle(agent) is True
+    summary = supervise_stalled_orphans(agent)
+    assert set(summary.values()) == {0}
+    assert _stores(agent.home_paths.owner_home_dir) == []
+
+
+def test_first_write_to_the_index_creates_both_stores_ready(home):
     service = _service(home)
     assert _stores(home) == []
-    assert service.run_index.readiness() == {"complete": True, "pending": 0}
+    service.run_index.mark_pending("run-1")
+    assert service.run_index.readiness() == {"complete": True, "pending": True}
     _finish_maintenance(service)
     assert _stores(home) == [".run-index.sqlite3", "capacity.sqlite3"]
     assert owner_capacity.owner_active_count(service.manager.__class__(**vars(service.manager), persistence=service)) == 0
@@ -105,10 +131,10 @@ def test_lock_files_of_a_project_without_subagents_are_not_an_uncounted_project(
     for service in (first, second):
         with subagent_creation_guard(service.workspace):
             pass
-    assert first.run_index.readiness() == {"complete": True, "pending": 0}
+    first.open_subagent_stores()
     _finish_maintenance(first)
     assert _projects(home) == {"one": 1}
-    assert second.run_index.readiness() == {"complete": True, "pending": 0}
+    second.open_subagent_stores()
     _finish_maintenance(second)
     assert _projects(home) == {"one": 1, "two": 1}
 
@@ -119,8 +145,8 @@ def test_threads_that_come_during_the_first_opening_wait_for_the_ledger(home):
 
     def use():
         ready.wait(10)
-        index = service.run_index
-        seen.append((index is service._run_index, sorted(_projects_of(index))))
+        service.open_subagent_stores()
+        seen.append(_projects_of(service.run_index))
 
     def _projects_of(index):
         with sqlite3.connect(index.capacity_directory / "capacity.sqlite3") as db:
@@ -133,7 +159,7 @@ def test_threads_that_come_during_the_first_opening_wait_for_the_ledger(home):
     for thread in threads:
         thread.join(30)
     _finish_maintenance(service)
-    assert seen == [(True, [1])] * 8
+    assert seen == [[1]] * 8
 
 
 def test_index_built_by_someone_else_is_seen_by_an_unopened_service(home):

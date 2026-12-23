@@ -16,6 +16,7 @@ import errno
 import hashlib
 import json
 import logging
+import math
 import os
 import sqlite3
 import stat
@@ -2472,6 +2473,7 @@ class GatewayQueueCensus:
             processing_oldest = None if processing_oldest_ns is None else processing_oldest_ns / 1_000_000_000
             self.rows = (pending_count, pending_oldest, processing_count, processing_oldest)
             self.stamp = stamp
+            self.audit_at = math.inf  # 库里一次就读全，没有扫到一半的目录要接着扫；为 0 会让统计线程每 0.1 秒问一次
             return GatewayQueueStats(time.time(), pending_count, processing_count, pending_oldest, processing_oldest)
         from .request_event_hub import hub_for_paths
 

@@ -45,6 +45,7 @@ from ..common.cancellation import (
 )
 from ..common.direct_socket_io import makefile_rb
 from ..common.fast_dataclass import fast_frozen
+from ..runtime_db.recovery_guard import long_sqlite_request, sqlite_wakeup
 from ..runtime_db.schema import park_runtime_connections
 from ..runtime_errors import runtime_error_report
 from ..settings.defaults import config_value_or_default
@@ -339,7 +340,7 @@ class GatewayHTTPHandler(BaseHTTPRequestHandler):
             self._headers_committed = False
             try:
                 # 来请求的人正在用：读过的个人库连接留着，随后那句话接着用。
-                with park_runtime_connections():
+                with sqlite_wakeup(), long_sqlite_request(), park_runtime_connections():
                     self._dispatch_gateway_route(method)
             except GatewayLockDeadlineExpired as error:
                 if self._headers_committed:

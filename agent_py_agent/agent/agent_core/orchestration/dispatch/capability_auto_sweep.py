@@ -882,6 +882,8 @@ def orphan_supervision_idle(agent: Any, report: dict[str, object] | None = None)
     manager = agent.subagents
     if manager.runtime_db.has_orphan_obligations():
         return False
+    if manager.persistence.workspace_has_no_subagents(verify_disk=True):
+        return True
     page = manager.persistence.run_index.recovery_page(limit=1, tolerate_pending=True)
     if not page.complete or page.run_ids or page.pending_ids or page.after:
         return False
@@ -924,6 +926,8 @@ def supervise_stalled_orphans(agent: Any) -> dict[str, object]:
     if not isinstance(workspace, str | Path):
         with sqlite_connection_scope(True):
             return _supervise_stalled_orphans_unlocked(agent)
+    if manager.persistence.workspace_has_no_subagents(verify_disk=True):
+        return {**_new_supervision_summary(), "provider_supply_redispatched": 0, "provider_supply_waiting": 0}
     from .lock import _DispatchWatchLock
 
     stack = ExitStack()
@@ -945,10 +949,8 @@ def supervise_stalled_orphans(agent: Any) -> dict[str, object]:
         return _supervise_stalled_orphans_unlocked(agent)
 
 
-# LLM: 本入口在原 owner 锁下按序巡查并装配收口恢复的必要能力；直属父级等待先于通用孤儿复活。
-# 函数用途: 在锁内修复失联 runner、释放已满足的父级等待，再复活真正的孤儿。
-def _supervise_stalled_orphans_unlocked(agent: Any) -> dict[str, object]:
-    summary: dict[str, object] = {
+def _new_supervision_summary() -> dict[str, object]:
+    return {
         "superseded_attempts_reconciled": 0,
         "parent_closed_cancelled": 0,
         "parent_recovery_held": 0,
@@ -962,6 +964,12 @@ def _supervise_stalled_orphans_unlocked(agent: Any) -> dict[str, object]:
         "runtime_closeouts_rejected": 0,
         "canonical_row_load_errors": 0,
     }
+
+
+# LLM: 本入口在原 owner 锁下按序巡查并装配收口恢复的必要能力；直属父级等待先于通用孤儿复活。
+# 函数用途: 在锁内修复失联 runner、释放已满足的父级等待，再复活真正的孤儿。
+def _supervise_stalled_orphans_unlocked(agent: Any) -> dict[str, object]:
+    summary = _new_supervision_summary()
     canonical_errors: list[dict[str, Any]] = []
     pending_deferred: list[dict[str, Any]] = []
     prev_collector = getattr(_SUPERVISION_TLS, "canonical_errors", None)

@@ -448,8 +448,10 @@ class SubAgentPersistenceService:
         self._stores_opening = False
         self._stores_unopened = (not self.read_only and start_maintenance
                                  and _never_used_subagents(Path(manager.workspace), capacity_directory))
-        self._run_index = SubagentRunIndex(manager.workspace, read_only=self.read_only,
-                                           capacity_directory=capacity_directory, create=not self._stores_unopened)
+        self.run_index = SubagentRunIndex(manager.workspace, read_only=self.read_only,
+                                          capacity_directory=capacity_directory, create=not self._stores_unopened)
+        if self._stores_unopened:
+            self.run_index.before_write = self.open_subagent_stores
         # task.json 文件指纹未变时复用解析对象，避免每轮 dispatch 全量重读+重解析。
         # 近期 mtime 仍强制重读，以防多代替换后 inode 重用且时间戳同片；旧文件继续享有缓存收益。
         # 其余情况同时核对 inode、大小和 ctime，避免只看 mtime 漏掉原子替换。
@@ -499,23 +501,13 @@ class SubAgentPersistenceService:
     def workspace(self) -> Path:
         return self.manager.workspace
 
-    @property
-    def run_index(self) -> SubagentRunIndex:
-        self.open_subagent_stores()
-        return self._run_index
-
-    @run_index.setter
-    def run_index(self, index: SubagentRunIndex) -> None:
-        self._stores_unopened = False
-        self._run_index = index
-
     def _prepare_subagent_stores(self) -> None:
         from .owner_capacity import initialize_owner_capacity
 
         initialize_owner_capacity(self)
 
-    # LLM: 从没用过子代理的人构造时不建库；除了“没有子代理”的快路，任何一次用到索引都先走到这里，建法和以前构造时一样。
-    #   额度库登记好之前别的线程不能先用索引，所以整段在本服务原有的可重入锁里做；登记自己也要用索引，同线程直接放行。
+    # LLM: 从没用过子代理的人构造时不建库；准备创建和第一次写索引都先走到这里，建法和以前构造时一样。只读的按空索引回答，不建。
+    #   额度库登记好之前别的线程不能先写索引，所以整段在本服务原有的可重入锁里做；登记自己也要写索引，同线程直接放行。
     # 函数用途: 第一次用到子代理时建运行索引和额度库；建过的直接返回。
     def open_subagent_stores(self) -> None:
         if not self._stores_unopened:
@@ -525,8 +517,9 @@ class SubAgentPersistenceService:
                 return
             self._stores_opening = True
             try:
-                self._run_index.open()
+                self.run_index.open()
                 self._prepare_subagent_stores()
+                self.run_index.before_write = None
                 self._stores_unopened = False
             finally:
                 self._stores_opening = False
@@ -576,7 +569,7 @@ class SubAgentPersistenceService:
                     _EMPTY_SUBAGENT_WORKSPACES.move_to_end(ws_key)
                     return True
         ws_tag = _empty_ws_dir_tag(self.workspace)
-        idx_tag = _empty_idx_file_tag(self._run_index.path)
+        idx_tag = _empty_idx_file_tag(self.run_index.path)
         unopened = self._stores_unopened and idx_tag == "missing"
         if ws_tag == "non_dir" or idx_tag == "irregular" or (not unopened and "missing" in (ws_tag, idx_tag)):
             with _RUN_INDEX_MAINTENANCE_LOCK:
@@ -628,7 +621,7 @@ class SubAgentPersistenceService:
             with _RUN_INDEX_MAINTENANCE_LOCK:
                 _EMPTY_SUBAGENT_WORKSPACES.pop(ws_key, None)
             return False
-        if _empty_ws_dir_tag(self.workspace) != ws_tag or _empty_idx_file_tag(self._run_index.path) != idx_tag:
+        if _empty_ws_dir_tag(self.workspace) != ws_tag or _empty_idx_file_tag(self.run_index.path) != idx_tag:
             return False
         gen_str = idx_state.partition(":")[2] or "1"
         with _RUN_INDEX_MAINTENANCE_LOCK:
@@ -694,6 +687,7 @@ class SubAgentPersistenceService:
         return state
 
     def prepare_run_index_for_creation(self):
+        self.open_subagent_stores()
         state = self.prepare_run_index_for_read()
         if state["complete"] or self.read_only or holds_any_creation_guard():
             return
@@ -709,6 +703,8 @@ class SubAgentPersistenceService:
         try:
             info = self.run_index.path.lstat()
         except OSError as exc:
+            if isinstance(exc, FileNotFoundError) and holds_no_runs(self.workspace):
+                return None  # 还没有过子代理；中途建了索引，前后两次就不一样
             raise SubagentRunIndexUnavailable(
                 f"subagent run index identity unavailable: {type(exc).__name__}; "
                 "effect_outcome=not_started; next_action=retry after run index maintenance"

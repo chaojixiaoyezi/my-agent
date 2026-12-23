@@ -3347,6 +3347,7 @@ def reserve_owner_batch(manager: object, *, count: int, run_ids: list[str], caps
     if len(run_ids) > count:
         raise ValueError("reservation run IDs exceed the requested slot count")
     clock = time.time() if now is None else float(now)
+    manager.persistence.open_subagent_stores()
     own = _workspace_key(manager.workspace)
     project_generation = _index_generation(manager.persistence.run_index)
     required_project = (own, project_generation)

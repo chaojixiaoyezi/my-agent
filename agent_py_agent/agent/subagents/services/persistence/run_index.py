@@ -362,6 +362,7 @@ class SubagentRunIndex:
         self.path = self.workspace / self.filename
         self.capacity_directory = capacity_directory
         self.read_only = read_only
+        self.before_write = None  # 还没建库时由服务挂上：第一次写之前先把索引和额度库都建好
         self._pool = _RunIndexPool(self)
         self._reader = self if read_only else type(self)(self.workspace, read_only=True)
         if not read_only and create:
@@ -448,16 +449,21 @@ class SubagentRunIndex:
         self._ensure_index_generation_id(db)
         self._ensure_capacity_outbox(db)
         if not _schema_current(db):
-            with os.scandir(self.workspace) as entries:
-                sampled = list(islice((entry for entry in entries if entry.name not in WORKSPACE_STORE_FILES), 8))
-            legacy = (bool(db.execute("SELECT 1 FROM runs LIMIT 1").fetchone())
-                      or len(sampled) == 8 or any(entry.is_dir(follow_symlinks=False) or entry.is_symlink() for entry in sampled))
+            legacy = bool(db.execute("SELECT 1 FROM runs LIMIT 1").fetchone()) or self._holds_older_runs()
             db.executemany("INSERT OR REPLACE INTO meta VALUES (?,?)",
                            [("complete", int(not legacy)), ("offset", 0),
                             ("inventory_ready", int(not legacy)), ("schema", _RUN_INDEX_SCHEMA_GENERATION),
                             ("stop_index_ready", int(not legacy))])
             db.execute("DELETE FROM meta WHERE key='stop_projection_revision'")
         self._ensure_stop_obligation_projection(db)
+
+    def _holds_older_runs(self) -> bool:
+        try:
+            with os.scandir(self.workspace) as entries:
+                sampled = list(islice((entry for entry in entries if entry.name not in WORKSPACE_STORE_FILES), 8))
+        except FileNotFoundError:  # absent: 项目还没有子代理目录。
+            return False
+        return len(sampled) == 8 or any(entry.is_dir(follow_symlinks=False) or entry.is_symlink() for entry in sampled)
 
     _STOP_PROJECTION_DDL = (
         """CREATE TABLE IF NOT EXISTS stop_obligations (
@@ -799,6 +805,10 @@ class SubagentRunIndex:
         logger.warning("SQLITE_SCHEMA_REINSTALLED store=subagent_run_index path=%s", self.path)
         return True
 
+    def _open_before_write(self) -> None:
+        if self.before_write is not None:
+            self.before_write()
+
     def connect(self, *, write: bool = False):
         """兼容旧的延迟事务调用，新写路径显式请求 IMMEDIATE 事务。"""
         if self.read_only:
@@ -809,6 +819,7 @@ class SubagentRunIndex:
 
     @contextmanager
     def _tracked_transaction(self, *, immediate):
+        self._open_before_write()
         remaining = retry_remaining_seconds()
         gate = self._pool._write_gate
         pre_stack = getattr(_PRE_STAGED_CAPACITY, "stack", None)
@@ -958,6 +969,7 @@ class SubagentRunIndex:
 
     @contextmanager
     def _pre_stage_capacity(self, changes):
+        self._open_before_write()
         if not changes:
             try:
                 yield
@@ -1056,7 +1068,21 @@ class SubagentRunIndex:
             ) from exc
 
     def _connect_existing(self):
+        # 没有过子代理的项目按空索引回答，不为了看一眼就建库；目录里有运行却没有索引的照旧报读不出。
+        if type(self) is SubagentRunIndex and not os.path.lexists(self.path) and holds_no_runs(self.workspace):
+            return self._no_runs_yet()
         return self._pool.checkout()
+
+    @contextmanager
+    def _no_runs_yet(self):
+        db = sqlite3.connect(":memory:", cached_statements=0, factory=_RunIndexConnection)
+        try:
+            self._install(db)
+            db.commit()
+            db.execute("PRAGMA query_only=ON").close()
+            yield db
+        finally:
+            db.close()
 
     def reinstallable_after_read(self, error: SubagentRunIndexUnavailable) -> bool:
         """维护只重装缺失或支持的旧代索引，损坏和不明代次仍拒绝。"""

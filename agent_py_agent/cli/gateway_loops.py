@@ -583,7 +583,8 @@ def _run_periodic_ticks(
     backoff = LoopErrorBackoff()
     while not stop_event.is_set():
         try:
-            result = tick()
+            with sqlite_wakeup():
+                result = tick()
         except Exception as exc:
             _note_loop_tick_error(site, exc, backoff)
             delay = (
