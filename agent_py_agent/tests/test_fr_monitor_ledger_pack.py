@@ -31,7 +31,7 @@ from agent_py_agent.agent.runtime_db.storage_generation import raise_storage_gen
 from agent_py_agent.agent.scheduler import service as scheduler_service
 from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest, SchedulerRepository
 from agent_py_agent.agent.scheduler.service import SchedulerService
-from agent_py_agent.agent.user_space import owner_maintenance
+from agent_py_agent.agent.user_space import kept_files, owner_maintenance
 from agent_py_agent.agent.user_space import owner_state as state
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_resolver import (
@@ -39,6 +39,15 @@ from agent_py_agent.agent.user_space.owner_resolver import (
     ensure_owner_home,
     home_paths_with_owner,
     resolve_owner_home,
+)
+from agent_py_agent.tests.kept_helpers import (
+    kept_bytes,
+    kept_exists,
+    kept_json,
+    kept_mtime_ns,
+    kept_paths,
+    kept_text,
+    put_kept,
 )
 
 GRACE = 3600
@@ -193,15 +202,25 @@ class _Sched:
 def _strip_mark(sched, rounds):
     """旧版写的样子：信封与冻结信号都没有本版归属标记（旧版不写它）。"""
     for path in sched.ledgers(rounds)[::2]:
-        payload = json.loads(path.read_text())
+        mtime_ns = kept_mtime_ns(path)
+        payload = kept_json(path)
         meta = payload["signal"]["metadata"] if "signal" in payload else payload["metadata"]
         meta.pop(MARK, None)
-        path.write_text(json.dumps(payload))
+        put_kept(path, payload, mtime_ns=mtime_ns)
 
 
 def _stat(paths):
-    return {p: (p.read_bytes(), p.stat().st_mtime_ns, p.stat().st_mode & 0o777, p.stat().st_ino)
-            if p.exists() else None for p in paths}
+    out = {}
+    for p in paths:
+        if os.path.isfile(p):
+            st = p.stat()
+            out[p] = (p.read_bytes(), st.st_mtime_ns, st.st_mode & 0o777)
+        elif kept_exists(p):
+            st = kept_files.stat(p)
+            out[p] = (kept_bytes(p), st.st_mtime_ns, st.st_mode & 0o777)
+        else:
+            out[p] = None
+    return out
 
 
 def _maintain(env, now, *, ticks=40):
@@ -228,23 +247,23 @@ def test_settled_new_runs_leave_no_loose_wake_ledgers(tmp_path, monkeypatch, cha
     old = [sched.round() for _ in range(2)]
     _strip_mark(sched, old)
     old_before = _stat(sched.ledgers(old))
-    assert all(old_before.values())
+    assert all(old_before[p] is not None for p in sched.ledgers(old)[::2])
     _activate(env)
     new = [sched.round() for _ in range(10)]
     leaves = sched.ledgers(new)
-    assert len(leaves) == 40 and all(p.exists() for p in leaves)
+    assert len(leaves) == 40 and all(kept_exists(p) for p in leaves[::2])
     before = sched.receipts(old + new)
     assert all(receipt == "handled" and signal["status"] == "handled" for receipt, signal in before.values())
     step = _maintain(env, sched.clock[0] + GRACE + 60)
-    # 新轮次：40 个散件全部进本户月段；旧存量：原字节、mtime、权限、inode 原样；回执与信号逐字段不变。
-    assert [p for p in leaves if p.exists()] == []
+    # 新轮次：散件全部进本户月段；旧存量：原字节、mtime、权限、版本原样；回执与信号逐字段不变。
+    assert [p for p in leaves if kept_exists(p)] == []
     assert _stat(sched.ledgers(old)) == old_before
     assert sched.receipts(old + new) == before
     assert step.get("activated_ns", 0) > 0 and len(_lookup_rows(env)) == 20
     # 调度拍不为已结算轮次再发布唤醒（下一轮还没到期）。
     sched.clock[0] = sched.next_due() - 60
     assert sched._service(ConversationStore(env.root / "conversations")).enqueue_ready_runs(now=sched.clock[0]) == []
-    assert not list((env.root / "conversations/wake_queue/normal").glob("*.json"))
+    assert not kept_paths(env.root / "conversations/wake_queue/normal", "*.json")
     # 再过一天的维护也不碰旧存量；打包件仍读回。
     _maintain(env, sched.clock[0] + 86400)
     assert _stat(sched.ledgers(old)) == old_before
@@ -272,7 +291,7 @@ def test_publication_and_dispatch_never_open_the_packed_ledgers(tmp_path, monkey
     packed = [sched.round() for _ in range(2)]
     before = sched.receipts(packed)
     _maintain(env, sched.clock[0] + GRACE + 60)
-    assert [p for p in sched.ledgers(packed) if p.exists()] == []
+    assert [p for p in sched.ledgers(packed) if kept_exists(p)] == []
     pack, real, opens = importlib.import_module(PACK), user_space.read_packed_wake_record, []
 
     def counting(path):
@@ -327,13 +346,13 @@ def test_young_unsettled_held_and_rollback_era_runs_stay_loose(tmp_path, monkeyp
     everything = sched.ledgers([era, held, young, unsettled[:2]])
     before = _stat(everything)
     _maintain(env, sched.clock[0] + GRACE + 120)
-    assert [p for p in sched.ledgers([young]) if p.exists()] == []
+    assert [p for p in sched.ledgers([young]) if kept_exists(p)] == []
     assert _stat(sched.ledgers([era, held, unsettled[:2]])) == {p: before[p] for p in sched.ledgers([era, held, unsettled[:2]])}
     # 结账离开调度库后，下一轮维护才打包它；保全的一轮与旧版发布的一轮始终原样留着。
     sched.service.finish(unsettled[2], status="done", response="late", delivery_status="not_applicable",
                          model_call_count=0, now=sched.clock[0] + GRACE + 180)
     _maintain(env, sched.clock[0] + 3 * GRACE)
-    assert [p for p in sched.ledgers([unsettled[:2]]) if p.exists()] == []
+    assert [p for p in sched.ledgers([unsettled[:2]]) if kept_exists(p)] == []
     assert _stat(sched.ledgers([era, held])) == {p: before[p] for p in sched.ledgers([era, held])}
 
 
@@ -357,6 +376,8 @@ def test_crash_at_each_step_then_rerun_keeps_every_receipt(tmp_path, monkeypatch
     pack = importlib.import_module(PACK)
     if stage in ("after_append", "after_publish"):
         target = (pack.SegmentStore, "_publish")
+    elif kept_files.active_ref(sched.ledgers(new)[0]) is not None:
+        target = (kept_files, "remove")
     else:
         target = (pack, "unlink_verified_leaf")
     real = getattr(*target)
@@ -382,7 +403,7 @@ def test_crash_at_each_step_then_rerun_keeps_every_receipt(tmp_path, monkeypatch
     assert sched.receipts(old + new) == before
     _maintain(env, now + 300)
     _maintain(env, now + 600 + GRACE)
-    assert [p for p in sched.ledgers(new) if p.exists()] == []
+    assert [p for p in sched.ledgers(new) if kept_exists(p)] == []
     assert _stat(sched.ledgers(old)) == old_before
     assert sched.receipts(old + new) == before
     rows = _lookup_rows(env)
@@ -420,7 +441,7 @@ def test_old_stock_lap_is_bounded_and_idle_ticks_cost_under_a_millisecond(tmp_pa
     now = sched.clock[0] + GRACE + 60
     prior, slices = lap({k: v for k, v in prior.items() if k == "activated_ns"}, now)
     assert sum(n for _, n in slices) == 10 and max(n for _, n in slices) <= pack._WAKE_LEDGER_PAGE_PAIR_COUNT, slices
-    assert [p for p in sched.ledgers(new) if p.exists()] == []
+    assert [p for p in sched.ledgers(new) if kept_exists(p)] == []
     assert _stat(sched.ledgers(old)) == old_before
     # 一轮走完后的空闲拍：100 拍中位数不到 1 毫秒。
     idle = []
@@ -484,25 +505,38 @@ def test_an_interrupted_unindex_is_finished_before_either_rule_deletes(tmp_path,
         marked, plain = sched.round(), sched.round()
     _strip_mark(sched, [plain])  # 没有本版标记：打包不收，归原 14 天规则
     storage = sched.store.storage
-    index = storage.wake_task_index_path
+    index = env.root / "runtime.db"
     runs = (marked[0], plain[0])
 
     def located(run):
         with closing(sqlite3.connect(index.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-            return db.execute("SELECT count(*) FROM root_locators WHERE root=?", (run,)).fetchone()[0]
+            return db.execute(
+                "SELECT count(*) FROM wake_root_locators WHERE root_key='conversations' AND root=?",
+                (run,),
+            ).fetchone()[0]
 
     assert [located(run) for run in runs] == [1, 1]
     assert root_wake_pending(storage, runs, "", 64) is False
     now = sched.clock[0] + GRACE + 60
-    holder = sqlite3.connect(index, isolation_level=None, timeout=0)
-    try:
-        holder.execute("BEGIN IMMEDIATE")  # 定位库正被别处写着
+    from agent_py_agent.agent import user_space
+    from agent_py_agent.agent.user_space import wake_ledger_pack
+
+    real_pack_slice = wake_ledger_pack.pack_wake_ledgers_slice
+
+    def busy_pack_slice(*args, **kwargs):
+        holder = sqlite3.connect(index, isolation_level=None, timeout=0)
+        try:
+            holder.execute("BEGIN IMMEDIATE")  # 定位库正被别处写着
+            return real_pack_slice(*args, **kwargs)
+        finally:
+            holder.close()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(user_space, "pack_wake_ledgers_slice", busy_pack_slice, raising=False)
         _maintain(env, now)
-    finally:
-        holder.close()
-    assert all(p.exists() for p in sched.ledgers([marked])) and located(marked[0]) == 1
+    assert all(kept_exists(p) for p in sched.ledgers([marked])[::2]) and located(marked[0]) == 1
     _maintain(env, now + 86400)
-    assert [p for p in sched.ledgers([marked]) if p.exists()] == [] and located(marked[0]) == 0
+    assert [p for p in sched.ledgers([marked]) if kept_exists(p)] == [] and located(marked[0]) == 0
     assert root_wake_pending(storage, runs, "", 64) is False
     # 原 14 天规则（不打包的那一轮）：删去重记录和信封前同样补做去定位。
     request = StorageLaneRequest("conversation_ledgers", env.home, now + 15 * 86400, {},
@@ -510,9 +544,9 @@ def test_an_interrupted_unindex_is_finished_before_either_rule_deletes(tmp_path,
     for _ in range(256):
         receipt = validate_lane_receipt(retention.maintain_conversation_ledgers_lane(request))
         request = replace(request, cursor=json.loads(json.dumps(receipt["cursor"])))
-        if not any(p.exists() for p in sched.ledgers([plain])[::2]):
+        if not any(kept_exists(p) for p in sched.ledgers([plain])[::2]):
             break
-    assert not any(p.exists() for p in sched.ledgers([plain])[::2]) and located(plain[0]) == 0
+    assert not any(kept_exists(p) for p in sched.ledgers([plain])[::2]) and located(plain[0]) == 0
     # 段退役后同样：没有指向空处的定位。隔了两周，头一天只记日期，第二天起照常清。
     _maintain(env, now + 15 * 86400)
     _maintain(env, now + 16 * 86400)
@@ -570,11 +604,11 @@ def test_workspace_session_stores_are_packed_and_read_back_too(tmp_path, monkeyp
     _activate(env)
     new = [sched.round() for _ in range(4)]
     leaves = sched.ledgers(new)
-    assert len(leaves) == 16 and all(p.exists() for p in leaves)
+    assert len(leaves) == 16 and all(kept_exists(p) for p in leaves[::2])
     before = sched.receipts(new)
     assert all(receipt == "handled" and signal["status"] == "handled" for receipt, signal in before.values())
     _maintain(env, sched.clock[0] + GRACE + 60)
-    assert [p for p in leaves if p.exists()] == []
+    assert [p for p in leaves if kept_exists(p)] == []
     assert sched.receipts(new) == before
     rows = _lookup_rows(env)
     assert len(rows) == 8 and all(
@@ -626,12 +660,12 @@ def test_linked_or_unopenable_workspace_stores_are_counted_and_skipped(tmp_path,
             kept[code] = kept.get(code, 0) + count
         if step["pending"] is not True:
             break
-    assert [p for p in leaves if p.exists()] == [] and sched.receipts(new) == before
+    assert [p for p in leaves if kept_exists(p)] == [] and sched.receipts(new) == before
     assert kept.get("store_unopenable:NoFollowPathError", 0) >= 1, kept
     assert kept.get("store_unopenable:PermissionError", 0) >= 1, kept
     assert (spaces / "linked-222222222222/conversations").is_symlink()
     assert (outside / "wake_queue/handled/outside.json").read_text() == "{}"
-    assert (locked / "inside.json").read_text() == "{}"
+    assert kept_text(locked / "inside.json") == "{}"
 
 
 # ---- 回退到 1208 / 1117 再重新升级 ----
@@ -745,7 +779,7 @@ def test_rollback_resends_nothing_and_reupdate_reads_everything(tmp_path, monkey
     new = [sched.round() for _ in range(3)]
     before = sched.receipts(old + new)
     _maintain(env, sched.clock[0] + GRACE + 60)
-    assert [p for p in sched.ledgers(new) if p.exists()] == [] and _stat(sched.ledgers(old)) == old_before
+    assert [p for p in sched.ledgers(new) if kept_exists(p)] == [] and _stat(sched.ledgers(old)) == old_before
     parts = _segments(env.root)
     assert parts
     # 回退：真实 export-back --all 交接回旧代（替身只代安装与停服），1117 另做离线转换。

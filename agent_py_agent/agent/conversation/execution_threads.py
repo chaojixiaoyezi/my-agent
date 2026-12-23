@@ -131,15 +131,25 @@ def lifecycle_session_message_origin(store, thread_id, task_id, wake, *, reason)
     path = (store.storage.wake_handled_dir / f'{task_id}.json').absolute()
     if not path.is_relative_to(home):
         return None
-    try:
-        raw = read_bytes_beneath(
-            home,
-            path.relative_to(home).parts,
-            max_bytes=1024 * 1024,
-            snapshot_retries=2 if _supports_dir_fd() else 0,
-        )
-    except FileNotFoundError:
-        return None
+    from ..user_space import kept_files
+
+    if kept_files.active_ref(path) is not None:
+        try:
+            raw = kept_files.read(path)
+        except FileNotFoundError:  # absent: this task_id has no handled session_message wake in kept_files
+            return None
+        if len(raw) > 1024 * 1024:
+            raise ValueError('handled wake exceeds 1 MiB')
+    else:
+        try:
+            raw = read_bytes_beneath(
+                home,
+                path.relative_to(home).parts,
+                max_bytes=1024 * 1024,
+                snapshot_retries=2 if _supports_dir_fd() else 0,
+            )
+        except FileNotFoundError:  # absent: this task_id has no handled session_message wake file on disk
+            return None
     if raw is None:
         return None  # 其它类型根仍沿Goal/scheduler/真实对话各自的原合同。
     original = json.loads(raw)

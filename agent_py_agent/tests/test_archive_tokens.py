@@ -258,9 +258,10 @@ def tokens_1203():
         source_lines = set(source.splitlines())
         assert all(line in source_lines for line in _TOKENS_1203_IMPORTS.splitlines() if line)
     else:
-        shallow = subprocess.check_output(["git", "rev-parse", "--is-shallow-repository"], cwd=repo, text=True)
-        if shallow.strip() != "true":
-            result.check_returncode()
+        if (repo / ".git").exists():
+            shallow = subprocess.check_output(["git", "rev-parse", "--is-shallow-repository"], cwd=repo, text=True)
+            if shallow.strip() != "true":
+                result.check_returncode()
         source = "\n\n".join((_TOKENS_1203_IMPORTS, _TOKENS_1203_USAGE, _TOKENS_1203_APPEND))
     module = ModuleType("agent_py_agent.agent.memory_archive._tokens_1203")
     module.__package__ = "agent_py_agent.agent.memory_archive"
@@ -275,7 +276,11 @@ def tokens_1203():
     ids=["carry-view", "original-v1-view"],
 )
 def test_token_ledger_round_trip_through_1203(token_owner, tokens_1203, original_v1_view, expected_1203_total):
+    import os
+
     from agent_py_agent.agent.memory_archive import tokens
+    from agent_py_agent.agent.user_space import kept_files
+    from agent_py_agent.tests.kept_helpers import kept_bytes, kept_json, kept_mtime_ns
 
     session_id = "session"
     expected_ids = ["t1", "t2", "t3", "t4", "t5"]
@@ -285,50 +290,59 @@ def test_token_ledger_round_trip_through_1203(token_owner, tokens_1203, original
         ))
     assert (receipt["turn_count"], receipt["cumulative_tokens"]) == (3, 600)
     path = Path(receipt["path"])
-    projection = json.loads(path.read_text(encoding="utf-8"))
+    projection = kept_json(path)
     carry, latest = projection["turns"]
     assert carry["turn_id"] == "__sqlite_carry__"
     assert carry["synthetic_carry"] is True
     assert (carry["turn_total"], latest["turn_id"]) == (300, "t3")
+    path.parent.mkdir(parents=True, exist_ok=True)
     if original_v1_view:
         # e7b3bf0e8 的 v1 读视图只发布末轮，尚未发布合成进位或新版标记。
         path.write_text(json.dumps({
             "session_id": session_id, "turn_count": 3, "cumulative_tokens": 600,
             "created_at": latest["created_at"], "turns": [latest],
         }), encoding="utf-8")
+    else:
+        path.write_bytes(kept_bytes(path))
     old_receipt = tokens_1203.append_session_token_usage(token_owner, usage=tokens_1203.TurnTokenUsage(
         session_id, "t4", 400, 0, 0, "2026-12-04T10:04:00Z",
     ))
     assert old_receipt["path"] == str(path)
     assert old_receipt["cumulative_tokens"] == expected_1203_total
-    old_bytes = path.read_bytes()
+    path.unlink(missing_ok=True)
+    old_bytes = kept_bytes(path)
     before_append = tokens.materialize_session_token_ledger_json(token_owner, session_id)
     assert (before_append["turn_count"], before_append["cumulative_tokens"]) == (4, 1000)
     assert [turn["turn_id"] for turn in before_append["turns"]] == expected_ids[:4]
-    assert path.read_bytes() == old_bytes
-    with closing(sqlite3.connect(path.with_suffix(".sqlite3"))) as db:
-        assert db.execute("SELECT turn_id FROM token_turns WHERE turn_id = 't4'").fetchone() is None
+    assert kept_bytes(path) == old_bytes
+    with closing(sqlite3.connect(token_owner / "runtime.db")) as db:
+        assert db.execute(
+            "SELECT turn_id FROM tok_turns WHERE session_id = ? AND turn_id = 't4'", (session_id,),
+        ).fetchone() is None
 
     fifth_turn = tokens.TurnTokenUsage(session_id, "t5", 500, 0, 0, "2026-12-04T10:05:00Z")
     receipt = tokens.append_session_token_usage(token_owner, usage=fifth_turn)
     assert (receipt["turn_count"], receipt["cumulative_tokens"]) == (5, 1500)
     assert tokens.append_session_token_usage(token_owner, usage=fifth_turn) == receipt
-    with closing(sqlite3.connect(path.with_suffix(".sqlite3"))) as db:
-        assert db.execute("SELECT turn_id FROM token_turns ORDER BY ordinal").fetchall() == [
+    with closing(sqlite3.connect(token_owner / "runtime.db")) as db:
+        assert db.execute(
+            "SELECT turn_id FROM tok_turns WHERE session_id = ? ORDER BY ordinal", (session_id,),
+        ).fetchall() == [
             (turn_id,) for turn_id in expected_ids
         ]
-    view_before_read = path.read_bytes()
+    view_before_read = kept_bytes(path)
     full_ledger = tokens.materialize_session_token_ledger_json(token_owner, session_id)
     assert (full_ledger["turn_count"], full_ledger["cumulative_tokens"]) == (5, 1500)
     assert [(turn["turn_id"], turn["turn_total"]) for turn in full_ledger["turns"]] == list(zip(
         expected_ids, [100, 200, 300, 400, 500], strict=True,
     ))
-    assert path.read_bytes() == view_before_read
+    assert kept_bytes(path) == view_before_read
 
 
 def test_legacy_ledger_migrates_and_remains_readable(token_owner, monkeypatch):
     from agent_py_agent.agent.memory_archive import tokens
     from agent_py_agent.agent.memory_archive.compact import _token_summary
+    from agent_py_agent.tests.kept_helpers import kept_json
 
     path = tokens.token_ledger_dir(token_owner) / "session.json"
     path.parent.mkdir(parents=True)
@@ -350,25 +364,28 @@ def test_legacy_ledger_migrates_and_remains_readable(token_owner, monkeypatch):
     assert summary["turn_count"] == 3
     assert summary["cumulative_tokens"] == 89
     assert summary["latest"][0]["created_at"] == "2026-12-03T11:00:00Z"
-    projection = json.loads(path.read_text(encoding="utf-8"))
+    projection = kept_json(path)
     assert [turn["turn_total"] for turn in projection["turns"]] == [74, 15]
 
     def reject_legacy_read(*args, **kwargs):
         pytest.fail("已迁移的旧账不得再次全量读取")
 
     monkeypatch.setattr(tokens, "_missing_token_turns", reject_legacy_read)
+    monkeypatch.setattr(tokens, "_missing_runtime_token_turns", reject_legacy_read)
     retry = tokens.TurnTokenUsage("session", "previous", 80, 0, 0, "2026-12-03T12:00:00Z")
     receipt = tokens.append_session_token_usage(token_owner, usage=retry)
     assert (receipt["turn_total"], receipt["turn_count"], receipt["cumulative_tokens"]) == (31, 3, 89)
-    with closing(sqlite3.connect(path.with_suffix(".sqlite3"))) as db:
+    with closing(sqlite3.connect(token_owner / "runtime.db")) as db:
         rows = [json.loads(row[0]) for row in db.execute(
-            "SELECT payload FROM token_turns WHERE ordinal > ? ORDER BY ordinal LIMIT ?", (0, 2),
+            "SELECT payload FROM tok_turns WHERE session_id = ? AND ordinal > ? ORDER BY ordinal LIMIT ?",
+            ("session", 0, 2),
         )]
     assert rows == old_turns
 
 
 def test_concurrent_turns_are_committed_once_per_owner(token_owner, monkeypatch):
     from agent_py_agent.agent.memory_archive import tokens
+    from agent_py_agent.tests.kept_helpers import kept_json
 
     publish = tokens.write_private_text_file_if_changed_unlocked
     acquire = tokens.locked_json_path
@@ -408,12 +425,14 @@ def test_concurrent_turns_are_committed_once_per_owner(token_owner, monkeypatch)
         assert replayed.result(timeout=5)["turn_total"] == 10
         latest = distinct.result(timeout=5)
     assert (latest["turn_count"], latest["cumulative_tokens"]) == (2, 40)
-    written = json.loads(Path(latest["path"]).read_text(encoding="utf-8"))
+    written = kept_json(Path(latest["path"]))
     assert (written["turn_count"], written["cumulative_tokens"]) == (2, 40)
 
 
 def test_failed_token_projection_preserves_committed_history(token_owner, monkeypatch):
     from agent_py_agent.agent.memory_archive import tokens
+    from agent_py_agent.agent.user_space import kept_files
+    from agent_py_agent.tests.kept_helpers import kept_json, kept_text
 
     path = tokens.token_ledger_dir(token_owner) / "session.json"
     path.parent.mkdir(parents=True)
@@ -429,21 +448,24 @@ def test_failed_token_projection_preserves_committed_history(token_owner, monkey
         patch_publish.setattr(tokens, "write_private_text_file_if_changed_unlocked", fail_publish)
         with pytest.raises(OSError, match="TOKEN_LEDGER_PROJECTION_FAILED"):
             tokens.append_session_token_usage(token_owner, usage=current)
-    assert path.read_text(encoding="utf-8") == old_payload
-    database = path.with_suffix(".sqlite3")
+    assert kept_text(path) == old_payload
+    database = token_owner / "runtime.db"
     assert not Path(f"{database}-journal").exists()
+    kept_files.close_connections(token_owner, scope="user")
     # 获取 SQLite 原生写锁，证明失败出口没有遗留事务或句柄占用。
     db = sqlite3.connect(database, timeout=0)
     try:
         db.execute("BEGIN EXCLUSIVE")
-        assert db.execute("SELECT turn_id FROM token_turns ORDER BY ordinal").fetchall() == [
+        assert db.execute(
+            "SELECT turn_id FROM tok_turns WHERE session_id = ? ORDER BY ordinal", ("session",),
+        ).fetchall() == [
             ("previous",), ("current",),
         ]
     finally:
         db.close()
     receipt = tokens.append_session_token_usage(token_owner, usage=current)
     assert (receipt["turn_count"], receipt["cumulative_tokens"]) == (2, 26)
-    assert json.loads(path.read_text(encoding="utf-8"))["cumulative_tokens"] == 26
+    assert kept_json(path)["cumulative_tokens"] == 26
 
 
 class TestPayloadEstimation:

@@ -287,8 +287,15 @@ def archive_ledger_file(src: Path, archive_dir: Path) -> bool:
 def read_json_object_report(
     path: Path, *, context: str
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    from ..user_space import kept_files
+
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        raw_text = (
+            kept_files.read(path).decode("utf-8")
+            if kept_files.active_ref(path) is not None
+            else path.read_text(encoding="utf-8")
+        )
+        payload = json.loads(raw_text)
         if not isinstance(payload, dict):
             raise DataCorruptionError(f"{path.name} is {type(payload).__name__}, expected object")
         return payload, None
@@ -310,9 +317,14 @@ def read_json_object_report(
 # LLM: 沿用唤醒和插话索引清理的尽力删除语义，只忽略 OSError；不用于判断业务完成或成功投递。
 # 函数用途: 删除已经交接的队列文件或过期索引，保留调用方原先的失败处理边界。
 def unlink_quietly(path: Path) -> None:
+    from ..user_space import kept_files
+
+    if kept_files.active_ref(path) is not None:
+        kept_files.remove(path, missing_ok=True)
+        return
     try:
         path.unlink()
-    except OSError:  # best-effort: queue/index cleanup ignores missing or raced files
+    except OSError:  # absent: queue or index cleanup ignores already-missing file
         pass
 
 

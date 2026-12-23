@@ -15,6 +15,7 @@ from agent_py_agent.agent.conversation.store_ledger_retention import (
     maintain_conversation_ledgers_lane,
 )
 from agent_py_agent.agent.gateway_parts.io import locked_file_transition
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.owner_resolver import (
     OwnerIdentity,
     home_paths_with_owner,
@@ -26,6 +27,13 @@ from agent_py_agent.agent.user_space.storage_lanes import (
     validate_lane_receipt,
 )
 from agent_py_agent.tests._storage_page_clock import StoragePageClock
+from agent_py_agent.tests.kept_helpers import (
+    drop_kept,
+    kept_bytes,
+    kept_exists,
+    kept_mtime_ns,
+    put_kept,
+)
 
 DAY = 86_400
 # The synthetic clock and actual file mtimes advance together; no process-wide clock patch.
@@ -62,14 +70,22 @@ def publish(store, tag, when, retain=False):
     handled = store.storage.wake_handled_dir / (signal.wake_signal_id + '.json')
     dedupe = store.storage.wake_dedupe_path(signal.thread_id, signal.dedupe_key)
     paths = handled, Path(str(handled) + '.lock'), dedupe, Path(str(dedupe) + '.lock')
-    for path in paths:
-        assert path.is_file()
-        os.utime(path, (when, when))
+    stamp_ns = int(when * 1_000_000_000)
+    for body in (handled, dedupe):
+        assert kept_exists(body)
+        put_kept(body, kept_bytes(body), mtime_ns=stamp_ns)
+    for lock_path in (paths[1], paths[3]):
+        if lock_path.is_file():
+            os.utime(lock_path, (when, when))
     return paths
 
 
 def sample(paths):
-    return tuple(sum(row[i].is_file() for row in paths) for i in range(4))
+    handled_count = sum(kept_exists(row[0]) for row in paths)
+    dedupe_count = sum(kept_exists(row[2]) for row in paths)
+    handled_lock = sum(row[1].is_file() or (kept_files.active_ref(row[0]) is not None and kept_exists(row[0])) for row in paths)
+    dedupe_lock = sum(row[3].is_file() or (kept_files.active_ref(row[2]) is not None and kept_exists(row[2])) for row in paths)
+    return (handled_count, handled_lock, dedupe_count, dedupe_lock)
 
 
 def visit(request, busy, serial, *, legal_hold=False, commit=None):
@@ -104,7 +120,7 @@ def test_twenty_days_while_gc_cannot_certify_a_lap(tmp_path, provider, monkeypat
             req, _ = visit(replace(req, now=when + 60 + page), busy, f'{day}-{page}')
     # Six ordinary runs have reached 14 days. Fourteen younger runs and the old input stay intact.
     assert req.cursor['stage'] == 'gc' and req.cursor['inner']['phase'] == 'locks'
-    assert req.cursor['inner']['lock_index'] == 10
+    assert req.cursor['inner']['lock_index'] == ConversationStore(busy.parent, initialize=False).storage.lock_sidecar_dirs().index(busy)
     assert sample(rows[6:]) == (14,) * 4
     assert sample([older]) == (1,) * 4
     aged = sample(rows[:6])
@@ -120,16 +136,18 @@ def test_hold_reference_busy_and_recent_lock_do_not_authorize_removal(tmp_path, 
     held = publish(store, 'busy', START + 1)
     recent = publish(store, 'recent', START + 1)
     unknown = publish(store, 'unknown', START + 1)
-    unknown[2].write_text('{unreadable')
+    put_kept(unknown[2], '{unreadable', mtime_ns=int((START + 1) * 1_000_000_000))
     when = START + 16 * DAY
+    recent[3].parent.mkdir(parents=True, exist_ok=True)
+    recent[3].touch()
     os.utime(recent[3], (when - 60, when - 60))
-    snap = [[p.read_bytes() for p in row] for row in (retained, held, unknown)]
+    snap = [[kept_bytes(row[0]), kept_bytes(row[2])] for row in (retained, held, recent, unknown)]
     req, receipt = visit(replace(req, now=when), busy, 'held', legal_hold=True)
     assert receipt['items'] == receipt['bytes'] == 0 and sample([old]) == (1,) * 4
     with locked_file_transition(held[2]):
         for i in range(80):
             req, _ = visit(req, busy, i)
-    assert [[p.read_bytes() for p in row] for row in (retained, held, unknown)] == snap
+    assert [[kept_bytes(row[0]), kept_bytes(row[2])] for row in (retained, held, recent, unknown)] == snap
     assert recent[3].is_file()  # A lock inside its original 24h grace is never reaped.
     assert sample([old]) == (0,) * 4
 
@@ -145,29 +163,25 @@ def test_restart_with_last_published_cursor_after_dedupe_unlink(tmp_path, provid
     class LostPage(BaseException):
         pass
 
-    unlink = os.unlink
-    parent = pair[2].parent.stat()
     tripped = False
+    real_remove = kept_files.remove
 
-    def interrupt(path, *args, **kwargs):
+    def interrupt_kept(path, *args, **kwargs):
         nonlocal tripped
-        fd = kwargs.get('dir_fd')
-        linked = (Path(path) == pair[2] if fd is None else
-                  os.path.samestat(os.fstat(fd), parent) and os.fspath(path) == pair[2].name)
-        result = unlink(path, *args, **kwargs)
-        if linked and not tripped:
+        result = real_remove(path, *args, **kwargs)
+        if Path(path) == pair[2] and not tripped:
             tripped = True
             raise LostPage
         return result
 
     with monkeypatch.context() as patch:
-        patch.setattr(os, 'unlink', interrupt)
+        patch.setattr(kept_files, 'remove', interrupt_kept)
         for n in range(60):
             try:
                 req, _ = visit(req, busy, n)
             except LostPage:
                 break
-    assert tripped and pair[0].exists() and not pair[2].exists()
+    assert tripped and kept_exists(pair[0]) and not kept_exists(pair[2])
     for n in range(100):
         req, _ = visit(req, busy, f'restarted-{n}')
     assert sample([pair]) == (0,) * 4 and sample([fresh]) == (1,) * 4
@@ -180,7 +194,11 @@ def test_clean_sweep_skips_handled_directories_on_100_positive_budget_ticks(tmp_
     req, _ = visit(req, busy, 'start')
     aged = publish(store, 'eligible', START + 1)
     fresh = publish(store, 'not-yet-due', START + 15 * DAY)
-    protected = {p: (p.read_bytes(), p.stat().st_ino, p.stat().st_mtime_ns) for p in (*prior, *fresh)}
+    protected = {
+        p: (kept_bytes(p), kept_mtime_ns(p))
+        for row in (prior, fresh)
+        for p in (row[0], row[2])
+    }
     req = replace(req, now=START + 16 * DAY)
     for i in range(32):
         req, _ = visit(req, busy, f'finish-{i}')
@@ -189,13 +207,20 @@ def test_clean_sweep_skips_handled_directories_on_100_positive_budget_ticks(tmp_
     assert sleeping['due'] > req.now and sleeping['since'] == START
     opened = []
     actual = os.open
+    actual_listing = kept_files.listing_page
 
     def observed(path, *args, **kwargs):
         if isinstance(path, (str, bytes, Path)) and Path(os.fsdecode(path)).name == 'handled':
             opened.append(True)
         return actual(path, *args, **kwargs)
 
+    def observed_listing(directory, *args, **kwargs):
+        if Path(directory).name == 'handled':
+            opened.append(True)
+        return actual_listing(directory, *args, **kwargs)
+
     monkeypatch.setattr(os, 'open', observed)
+    monkeypatch.setattr(kept_files, 'listing_page', observed_listing)
     work = []
     for i in range(100):
         # 9791a523f：条数预算为正不保证拿到首项；挂起一拍，不得动游标或文件，随后主 GC 继续。
@@ -210,7 +235,7 @@ def test_clean_sweep_skips_handled_directories_on_100_positive_budget_ticks(tmp_
         work.append(receipt['items'])
     assert sum(work[:50]) >= LIMIT and sum(work[51:]) >= LIMIT
     assert not opened
-    assert {p: (p.read_bytes(), p.stat().st_ino, p.stat().st_mtime_ns) for p in protected} == protected
+    assert {p: (kept_bytes(p), kept_mtime_ns(p)) for p in protected} == protected
 
 
 @pytest.mark.parametrize('provider', ['local', 'feishu'])
@@ -230,7 +255,7 @@ def test_receipt_reader_crosses_a_settled_monitor_retirement(tmp_path, provider,
         if not crossed:
             crossed.append(frozen.wake_signal_id)
             if crossing == 'only_handled_missing':
-                pair[0].unlink()  # Synthetic one-sided storage fault, not a successful retirement.
+                drop_kept(pair[0])  # Synthetic one-sided storage fault, not a successful retirement.
             else:
                 # The reader already loaded the first receipt. Let the real original 14-day
                 # retirement finish before its next canonical read, without a thread or a sleep.
@@ -238,9 +263,9 @@ def test_receipt_reader_crosses_a_settled_monitor_retirement(tmp_path, provider,
                 for _ in range(96):
                     rep = validate_lane_receipt(maintain_conversation_ledgers_lane(req))
                     req = replace(req, cursor=rep['cursor'])
-                    if not pair[0].exists() and not pair[2].exists():
+                    if not kept_exists(pair[0]) and not kept_exists(pair[2]):
                         break
-                assert not pair[0].exists() and not pair[2].exists()
+                assert not kept_exists(pair[0]) and not kept_exists(pair[2])
                 if crossing == 'new_publication':
                     replacement.append(store.wakes.raise_signal({
                         'thread_id': 'fixture-thread', 'reason': 'scheduled_job_due',
@@ -253,7 +278,7 @@ def test_receipt_reader_crosses_a_settled_monitor_retirement(tmp_path, provider,
         if crossing == 'only_handled_missing':
             with pytest.raises(DataCorruptionError, match='published wake signal is missing'):
                 publication.published_signal(store.storage, 'fixture-thread', key)
-            assert pair[2].is_file()
+            assert kept_exists(pair[2])
         else:
             result = publication.published_signal(store.storage, 'fixture-thread', key)
             if crossing == 'both_retired':

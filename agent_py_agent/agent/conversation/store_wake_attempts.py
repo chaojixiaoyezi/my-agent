@@ -260,6 +260,9 @@ class WakeAttemptStore:
     #   task责任门先于结案锁；原canonical落盘并离开pending后才清派生引用，坏信封保留unknown。
     # 函数用途: 将失败唤醒按原顺序结案并维护责任定位；会写、删、移文件并更新观察回执。
     def quarantine(self, wake_signal_id: str, decision: QuarantineDecision, *, now: float) -> WakeQuarantineResult:
+        from ..user_space import kept_files
+        from .store_wakes import bump_planning_dir_revision
+
         target = self.storage.wake_quarantine_path(wake_signal_id)
         attempts = self.storage.wake_attempt_path(wake_signal_id)
         initial = self._find_pending_path(wake_signal_id)
@@ -271,30 +274,42 @@ class WakeAttemptStore:
         except (ValueError, TypeError):
             signal = None
         guard = signal_responsibility_guard(self.storage, signal) if signal is not None else nullcontext()
-        with guard, locked_file_transition(target):
-            pending = self._find_pending_path(wake_signal_id)
-            if pending is None:
-                return WakeQuarantineResult(None)
-            payload, error = read_json_object_report(pending, context="conversation.wake_quarantine.read")
-            if error is not None:
-                return self._quarantine_unreadable(wake_signal_id, pending, now=now)
-            ledger, preserved = self._ledger_for_quarantine(wake_signal_id, attempts)
-            provenance = {"replay_count": _archive_count(self._replay_archive_dir(wake_signal_id)),
-                          "ledger_preserved_at": preserved}
-            record = {**payload, "status": WAKE_STATUS_FAILED_PERMANENTLY, "handled_at": now,
-                      "quarantine": _quarantine_facts(decision, ledger, now, provenance=provenance)}
-            write_json_file_atomic_unlocked(target, record)
-            with changing(pending):
-                unlink_quietly(pending)
-            if preserved:
-                _move_aside(attempts, Path(preserved))
-            unlink_quietly(attempts)
-            if signal is not None:
-                remove_task_locator(self.storage, signal)
-        settled = WakeSignal.from_dict(record)
-        if settled.observation_id:
-            self._mark_observations_handled([settled.observation_id], now=now)
-        return WakeQuarantineResult(settled, ledger_preserved_at=preserved)
+        try:
+            with guard, locked_file_transition(target):
+                pending = self._find_pending_path(wake_signal_id)
+                if pending is None:
+                    return WakeQuarantineResult(None)
+                payload, error = read_json_object_report(pending, context="conversation.wake_quarantine.read")
+                if error is not None:
+                    return self._quarantine_unreadable(wake_signal_id, pending, now=now)
+                ledger, preserved = self._ledger_for_quarantine(wake_signal_id, attempts)
+                provenance = {"replay_count": _archive_count(self._replay_archive_dir(wake_signal_id)),
+                              "ledger_preserved_at": preserved}
+                record = {**payload, "status": WAKE_STATUS_FAILED_PERMANENTLY, "handled_at": now,
+                          "quarantine": _quarantine_facts(decision, ledger, now, provenance=provenance)}
+                write_json_file_atomic_unlocked(target, record)
+                ref = kept_files.active_ref(pending)
+                if ref is not None:
+                    with kept_files.transaction(ref.root, scope="user", durable=True):
+                        with changing(pending):
+                            kept_files.remove(pending, missing_ok=True)
+                        if signal is not None:
+                            remove_task_locator(self.storage, signal)
+                else:
+                    with changing(pending):
+                        unlink_quietly(pending)
+                    if signal is not None:
+                        remove_task_locator(self.storage, signal)
+                if preserved:
+                    _move_aside(attempts, Path(preserved))
+                unlink_quietly(attempts)
+            settled = WakeSignal.from_dict(record)
+            if settled.observation_id:
+                self._mark_observations_handled([settled.observation_id], now=now)
+            return WakeQuarantineResult(settled, ledger_preserved_at=preserved)
+        finally:
+            bump_planning_dir_revision(self.storage.wake_queue_dir)
+            bump_planning_dir_revision(self.storage.observations_dir)
 
     # LLM: 只列结案目录顶层（不含 replayed 留档）；逐条坏账进 load_errors，不静默跳过；unreadable/ 下的留档也列进
     #   load_errors（带 wake_signal_id 与留档路径）。只返回结构化字段，不含摘要或正文。
@@ -434,40 +449,71 @@ class WakeAttemptStore:
     def replay(
         self, wake_signal_id: str, *, now: float, domain_terminal: Callable[[WakeSignal], bool] | None = None,
     ) -> WakeReplayResult:
+        from ..user_space import kept_files
+        from .store_wakes import bump_planning_dir_revision
+
         source = self.storage.wake_quarantine_path(wake_signal_id)
         code, initial = self.replay_source(wake_signal_id)
         if code:
             return WakeReplayResult(False, code)
-        with signal_responsibility_guard(self.storage, WakeSignal.from_dict(initial)), locked_file_transition(source):
-            code, payload = self.replay_source(wake_signal_id)
-            if code:
-                return WakeReplayResult(False, code)
-            facts = payload.pop("quarantine", None)
-            facts = facts if isinstance(facts, dict) else {}
-            restored = {**payload, "status": "pending", "handled_at": 0.0}
-            signal = WakeSignal.from_dict(restored)
-            if self._find_pending_path(wake_signal_id) is not None:
-                return WakeReplayResult(False, WAKE_REPLAY_PENDING_CONFLICT, signal)
-            if domain_terminal is not None and domain_terminal(signal):
-                return WakeReplayResult(False, WAKE_REPLAY_DOMAIN_TERMINAL, signal)
-            archive = self._replay_archive_dir(wake_signal_id)
-            register_task_locator(self.storage, signal)
-            target = self.storage.wake_signal_path(signal)
-            with changing(target):
-                write_json_file_atomic(target, restored)
-            write_json_file_atomic(archive / f"{_archive_count(archive) + 1}.json",
-                                   {**payload, "quarantine": {**facts, "replayed_at": now}})
-            unlink_quietly(source)
-            unlink_quietly(self.storage.wake_attempt_path(wake_signal_id))
-        return WakeReplayResult(True, "", signal)
+        replayed_ok = False
+        try:
+            with signal_responsibility_guard(self.storage, WakeSignal.from_dict(initial)), locked_file_transition(source):
+                code, payload = self.replay_source(wake_signal_id)
+                if code:
+                    return WakeReplayResult(False, code)
+                facts = payload.pop("quarantine", None)
+                facts = facts if isinstance(facts, dict) else {}
+                restored = {**payload, "status": "pending", "handled_at": 0.0}
+                signal = WakeSignal.from_dict(restored)
+                if self._find_pending_path(wake_signal_id) is not None:
+                    return WakeReplayResult(False, WAKE_REPLAY_PENDING_CONFLICT, signal)
+                if domain_terminal is not None and domain_terminal(signal):
+                    return WakeReplayResult(False, WAKE_REPLAY_DOMAIN_TERMINAL, signal)
+                archive = self._replay_archive_dir(wake_signal_id)
+                target = self.storage.wake_signal_path(signal)
+                ref = kept_files.active_ref(target)
+                if ref is not None:
+                    with kept_files.transaction(ref.root, scope="user", durable=True):
+                        register_task_locator(self.storage, signal)
+                        with changing(target):
+                            write_json_file_atomic(target, restored)
+                else:
+                    register_task_locator(self.storage, signal)
+                    with changing(target):
+                        write_json_file_atomic(target, restored)
+                write_json_file_atomic(archive / f"{_archive_count(archive) + 1}.json",
+                                       {**payload, "quarantine": {**facts, "replayed_at": now}})
+                unlink_quietly(source)
+                unlink_quietly(self.storage.wake_attempt_path(wake_signal_id))
+                replayed_ok = True
+            return WakeReplayResult(True, "", signal)
+        finally:
+            if replayed_ok:
+                bump_planning_dir_revision(self.storage.wake_queue_dir)
 
     # LLM: 信封读不出时的结案分支（在结案记录的锁内调用）：os.replace 把原字节原样移到 unreadable/<id>.json（同一
     #   文件系统上原子改名，字节不变），删尝试账，再按观察记录上的 wake_signal_id 结掉关联观察（不读坏信封）。
     #   不写结案记录、不在坏内容上补字段；quarantined() 把留档列进 load_errors，replay 对它拒绝。
     # 函数用途: 把一条读不出的 pending 唤醒移出队列并留档；会移、删文件并更新观察回执。
     def _quarantine_unreadable(self, wake_signal_id: str, pending: Path, *, now: float) -> WakeQuarantineResult:
-        with changing(pending):
-            _move_aside(pending, self.storage.wake_quarantine_unreadable_path(wake_signal_id))
+        from ..common.json_io import write_private_bytes_file_atomic
+        from ..user_space import kept_files
+
+        unreadable_dst = self.storage.wake_quarantine_unreadable_path(wake_signal_id)
+        if kept_files.active_ref(pending) is not None:
+            raw_bytes: bytes | None = None
+            try:
+                raw_bytes = kept_files.read(pending)
+            except FileNotFoundError:  # absent: corrupt kept wake entry vanished concurrently
+                raw_bytes = None
+            if raw_bytes is not None:
+                write_private_bytes_file_atomic(unreadable_dst, raw_bytes)
+            with changing(pending):
+                kept_files.remove(pending, missing_ok=True)
+        else:
+            with changing(pending):
+                _move_aside(pending, unreadable_dst)
         unlink_quietly(self.storage.wake_attempt_path(wake_signal_id))
         if self._mark_observations_handled_for_wake is not None:
             self._mark_observations_handled_for_wake(wake_signal_id, now=now)

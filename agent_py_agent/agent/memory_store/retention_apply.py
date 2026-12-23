@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import shutil
+import sqlite3
 import stat
 from contextlib import ExitStack
 from dataclasses import replace
@@ -647,11 +648,37 @@ def _refuse_retention_copy(source, destination):
 
 # LLM: 目录一律原子replace；普通文件沿既有move入口但关闭copy回退，两者EXDEV均保持源不变。
 # 函数用途: 搬移回收payload或补偿原件，不启用跨卷复制模式。
+def _retention_path_exists(path: Path) -> bool:
+    from ..user_space import kept_files
+
+    return kept_files.exists(path) if kept_files.active_ref(path) is not None else path.exists()
+
+
 def _move_retention_payload(source, target):
-    if source.is_dir():
-        os.replace(source, target)
+    from ..common.json_io import write_private_bytes_file_atomic
+    from ..user_space import kept_files
+
+    src_path, dst_path = Path(source), Path(target)
+    src_kept = kept_files.active_ref(src_path) is not None
+    dst_kept = kept_files.active_ref(dst_path) is not None
+    if src_kept and not dst_kept:
+        found = kept_files.read_with_stat(src_path)
+        if found is None:
+            raise FileNotFoundError(str(src_path))
+        write_private_bytes_file_atomic(dst_path, found[0])
+        os.utime(dst_path, ns=(found[1].st_mtime_ns, found[1].st_mtime_ns))
+        kept_files.remove(src_path, missing_ok=False)
+        return
+    if dst_kept and not src_kept:
+        st = src_path.lstat()
+        raw = src_path.read_bytes()
+        kept_files.write(dst_path, raw, mtime_ns=int(st.st_mtime_ns))
+        src_path.unlink()
+        return
+    if src_path.is_dir():
+        os.replace(src_path, dst_path)
     else:
-        shutil.move(str(source), str(target), copy_function=_refuse_retention_copy)
+        shutil.move(str(src_path), str(dst_path), copy_function=_refuse_retention_copy)
 
 
 def _workspace_pin_move(owner: Path, revision: bytes | None, source: Path, target: Path, *, confirm=None) -> bool:
@@ -668,18 +695,22 @@ def _workspace_pin_move(owner: Path, revision: bytes | None, source: Path, targe
 # LLM: 补偿不能覆盖重新出现的源路径；逐件尽力恢复，任何失败都保留目标副本和未完成状态。
 # 函数用途: 逆序还原本次确已原子移走的文件，返回是否全部补偿成功。
 def _rollback_retention_moves(moved):
+    from ..user_space import kept_files
+
     restored = True
     for source, target in reversed(moved):
         try:
-            if not target.exists():
-                restored = restored and source.exists()
+            src_path, dst_path = Path(source), Path(target)
+            if not _retention_path_exists(dst_path):
+                restored = restored and _retention_path_exists(src_path)
                 continue
-            if source.exists():
+            if _retention_path_exists(src_path):
                 restored = False
                 continue
-            ensure_private_dir(source.parent)
-            _move_retention_payload(target, source)
-        except Exception:
+            if kept_files.active_ref(src_path) is None:
+                ensure_private_dir(src_path.parent)
+            _move_retention_payload(dst_path, src_path)
+        except (OSError, ValueError, sqlite3.Error):  # keep: retention_rollback_failed preserves partial trash payload and marks restored=False
             restored = False
     return restored
 
@@ -1294,9 +1325,12 @@ def _restore_curator_conversation(home, action, pins, *, config):
         moved = []
         try:
             for source, target in transfers:
-                ensure_private_dir(target.parent)
                 if file_fingerprint(target) != "missing":
                     raise _restore_unresolved(f"destination appeared at {target.relative_to(root)}")
+                from ..user_space import kept_files
+
+                if kept_files.active_ref(target) is None:
+                    ensure_private_dir(target.parent)
                 _move_retention_payload(source, target)
                 moved.append((source, target))
         except Exception:

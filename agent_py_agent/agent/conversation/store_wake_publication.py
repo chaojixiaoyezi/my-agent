@@ -273,7 +273,7 @@ def _has_legacy_locator_or_wake_files(storage: ConversationStorage) -> bool:
 def _runtime_wake_write_tx(owner_root: Path, *, blocking: bool = True, durable: bool = True):
     kept = _kept_files()
     try:
-        with kept.transaction(owner_root, scope="user", durable=durable) as conn:
+        with kept.transaction(owner_root, scope="user", durable=durable, blocking=blocking) as conn:
             yield conn
     except sqlite3.OperationalError as exc:
         if not blocking and is_sqlite_busy(exc):
@@ -601,6 +601,14 @@ def _scoped_task_index(storage: ConversationStorage, *, writable: bool = False, 
 
 # LLM: 纯ro只读metadata与表结构，不建表、不修账；缺失、空文件、无效字节或schema不符都返回None，锁忙原样上抛而不当成缺失。
 # 函数用途: 返回派生定位库的覆盖标记（complete/unknown），供初始化决定保留、原子新建或从canonical重建。
+def has_task_responsibility_index(storage: ConversationStorage) -> bool:
+    """只读判断当前会话根的唤醒责任定位表（runtime.db 或旧独立库）是否已存在且可读。"""
+    try:
+        return _task_index_coverage(storage, blocking=False) is not None
+    except (OSError, sqlite3.Error):  # absent: busy or unreadable locator index cannot authorize retention unlink
+        return False
+
+
 def _task_index_coverage(storage: ConversationStorage, *, blocking: bool = True) -> str | None:
     resolved = _wake_runtime_owner(storage)
     if resolved is not None and _is_wake_locator_marked(*resolved):

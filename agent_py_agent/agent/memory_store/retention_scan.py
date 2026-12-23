@@ -4878,7 +4878,7 @@ def _conversation_actions(
                     continue
             candidates, related_errors = _conversation_candidates(root, thread, wake_index=wake_index)
             errors.extend(related_errors)
-            if related_errors:
+            if related_errors or wake_index.has_pending_wake(thread.thread_id):
                 continue
             protect, curator_cursor, curator_switch = ((False, None, None) if context is None
                                                         else _uncurated_thread_check(context, root, thread))
@@ -5195,16 +5195,16 @@ def _conversation_candidates(
 
 
 def _present_conversation_paths(candidates: set[Path]) -> tuple[Path, ...]:
-    return tuple(
-        sorted(
-            {
-                path.resolve(strict=False)
-                for path in candidates
-                if path.exists() and path.is_file() and not path.is_symlink()
-            },
-            key=str,
-        )
-    )
+    from ..user_space import kept_files
+
+    present: set[Path] = set()
+    for path in candidates:
+        if kept_files.active_ref(path) is not None:
+            if kept_files.exists(path):
+                present.add(path.resolve(strict=False))
+        elif path.exists() and path.is_file() and not path.is_symlink():
+            present.add(path.resolve(strict=False))
+    return tuple(sorted(present, key=str))
 
 
 # LLM: usage路径复用原安全文件名；父目录及叶必须真实目录/普通文件，异常不当作缺失，不跟随链接。
@@ -5377,6 +5377,20 @@ class _WakeFamilyIndex:
 
     # 函数用途: 返回目录当前的列举结果；目录代次未变且已可信时复用，否则按原 glob 重新列举。
     def _listing(self, directory: Path, build):
+        from ..user_space import kept_files
+
+        if kept_files.active_dir(directory) is not None:
+            tok = kept_files.change_token(directory) or 0
+            stamp = (-1, -1, 0, 0, int(tok))
+            cached = self._listings.get(directory)
+            if cached is not None and cached[0] == stamp:
+                return cached[1]
+            listing = build(directory)
+            if (kept_files.change_token(directory) or 0) == tok:
+                self._listings[directory] = (stamp, listing)
+            else:
+                self._listings.pop(directory, None)
+            return listing
         before = _directory_signature(directory)
         cached = self._listings.get(directory)
         if before is not None and cached is not None and cached[0] == before:
@@ -5387,6 +5401,13 @@ class _WakeFamilyIndex:
         else:
             self._listings.pop(directory, None)
         return listing
+
+    def has_pending_wake(self, thread_id: str) -> bool:
+        for kind in ("urgent", "normal"):
+            owners, unreadable = self._listing(self._wake_root / kind, _wake_directory_owners)
+            if unreadable or owners.get(thread_id):
+                return True
+        return False
 
     # 函数用途: 返回线程的唤醒去重回执候选路径，匹配规则与原 glob(f"{thread_id}.*.json") 相同。
     def dedupe_paths(self, thread_id: str) -> list[Path]:
@@ -5429,6 +5450,13 @@ def _directory_signature(directory: Path) -> tuple[int, int, int, int, int] | No
 
 # 函数用途: 按原 glob 列出目录里的 *.json 名并排序，供按线程前缀二分查找。
 def _sorted_json_names(directory: Path) -> list[str]:
+    from ..user_space import kept_files
+
+    if kept_files.active_dir(directory) is not None:
+        names = set(kept_files.listing(directory, "*.json"))
+        if os.path.isdir(directory):
+            names.update(path.name for path in directory.glob("*.json"))
+        return sorted(names)
     return sorted(path.name for path in directory.glob("*.json"))
 
 
@@ -5439,8 +5467,21 @@ def _sorted_subdirectories(directory: Path) -> tuple[Path, ...]:
 
 # 函数用途: 按原 glob 列举一个唤醒目录并读出每个文件所属线程，读不出的文件记为结构化错误。
 def _wake_directory_owners(directory: Path) -> tuple[dict[str, list[Path]], tuple[MemoryRetentionError, ...]]:
+    from ..user_space import kept_files
+
     owners: dict[str, list[Path]] = {}
     unreadable: list[MemoryRetentionError] = []
+    if kept_files.active_dir(directory) is not None:
+        seen_names: set[str] = set()
+        for name in kept_files.listing(directory, "*.json"):
+            seen_names.add(name)
+            path = directory / name
+            owners.setdefault(_wake_file_thread(path, unreadable), []).append(path)
+        if os.path.isdir(directory):
+            for path in directory.glob("*.json"):
+                if path.name not in seen_names:
+                    owners.setdefault(_wake_file_thread(path, unreadable), []).append(path)
+        return owners, tuple(unreadable)
     if directory.exists():
         for path in directory.glob("*.json"):
             owners.setdefault(_wake_file_thread(path, unreadable), []).append(path)
@@ -5772,6 +5813,13 @@ def _sqlite_member_identity(path: Path) -> str | None:
 
 
 def file_fingerprint(path: Path) -> str:
+    from ..user_space import kept_files
+
+    if kept_files.active_ref(path) is not None:
+        found = kept_files.read_with_stat(path)
+        if found is None:
+            return "missing"
+        return hashlib.sha256(found[0]).hexdigest()
     observed = _transcript_sqlite_fingerprint(path)
     if observed is not None:
         return observed

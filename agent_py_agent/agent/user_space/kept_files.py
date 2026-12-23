@@ -75,6 +75,15 @@ class KeptStat:
     st_size: int
     st_mtime_ns: int
     revision: int
+    st_mode: int = 0o100600
+
+    @property
+    def st_mtime(self) -> float:
+        return self.st_mtime_ns / 1_000_000_000
+
+    @property
+    def st_ctime(self) -> float:
+        return self.st_mtime_ns / 1_000_000_000
 
 
 @dataclass
@@ -678,6 +687,7 @@ def transaction(
     *,
     scope: KeptScope = "gateway",
     durable: bool = True,
+    blocking: bool = True,
 ) -> Iterator[sqlite3.Connection]:
     """合并同一线程内的多次读写为一个事务，嵌套时并入外层；每次写使用 BEGIN IMMEDIATE。"""
     db_path = db_path_for_root(root, scope)
@@ -697,7 +707,15 @@ def transaction(
         conn, _ = _checkout_gateway_connection(db_path, initialize=True)
         try:
             conn.execute(f"PRAGMA synchronous={durability.value}")
-            conn.execute("BEGIN IMMEDIATE")
+            prev_gw_busy: int | None = None
+            if not blocking:
+                prev_gw_busy = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+                conn.execute("PRAGMA busy_timeout=0")
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+            finally:
+                if prev_gw_busy is not None:
+                    conn.execute(f"PRAGMA busy_timeout={prev_gw_busy}")
         except BaseException:
             _release_gateway_connection(db_key, conn)
             raise
@@ -728,16 +746,24 @@ def transaction(
     stack = ExitStack()
     try:
         stack.enter_context(sqlite_commit_durability(durability))
-        conn = stack.enter_context(repo.transaction())
-        conn.execute("BEGIN IMMEDIATE")
+        user_conn = stack.enter_context(repo.transaction())
+        prev_user_busy: int | None = None
+        if not blocking:
+            prev_user_busy = int(user_conn.execute("PRAGMA busy_timeout").fetchone()[0])
+            user_conn.execute("PRAGMA busy_timeout=0")
+        try:
+            user_conn.execute("BEGIN IMMEDIATE")
+        finally:
+            if prev_user_busy is not None:
+                user_conn.execute(f"PRAGMA busy_timeout={prev_user_busy}")
     except BaseException:
         stack.close()
         raise
-    _LOCAL.conns[db_key] = conn
+    _LOCAL.conns[db_key] = user_conn
     _LOCAL.txn_stacks[db_key] = stack
     _LOCAL.txn_depth[db_key] = 1
     try:
-        yield conn
+        yield user_conn
     except BaseException as exc:
         _LOCAL.txn_depth.pop(db_key, None)
         _LOCAL.conns.pop(db_key, None)
@@ -1166,6 +1192,18 @@ def _verified_legacy_directory_stat(root: Path, directory: Path) -> os.stat_resu
     return info
 
 
+def verify_directory_path(root: Path, directory: Path) -> None:
+    """核对 root 下的目标目录祖先链不含符号链接或非目录；若叶目录在磁盘上存在则校验其可打开性。"""
+    info = _verified_legacy_directory_stat(root, directory)
+    if info is None or os.name == "nt":
+        return
+    if info.st_uid == os.geteuid() and (info.st_mode & 0o400) == 0:
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(directory))
+    flags = os.O_RDONLY | int(os.__dict__.get("O_NOFOLLOW", 0)) | int(os.__dict__.get("O_CLOEXEC", 0))
+    fd = os.open(directory, flags)
+    os.close(fd)
+
+
 def legacy_dir_stat_signature(directory: Path, pattern: str = "*.json") -> tuple[Any, ...]:
     """仅看磁盘旧目录元数据签名（不打开数据库）；目录不存在时一次 lstat 返回空元组。"""
     try:
@@ -1442,13 +1480,26 @@ def stat_is_regular(info: os.stat_result) -> bool:
     return _stat_mod.S_ISREG(info.st_mode)
 
 
+def _is_real_dir_nofollow(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:  # absent: missing or inaccessible legacy directory segment is skipped
+        return False
+    reparse_flag = _stat_mod.FILE_ATTRIBUTE_REPARSE_POINT
+    # absent: POSIX stat_result does not define Windows st_file_attributes
+    return _stat_mod.S_ISDIR(info.st_mode) and not bool(getattr(info, "st_file_attributes", 0) & reparse_flag)
+
+
 def _iter_family_legacy_dirs(root: Path, relative_dir: tuple[str, ...]) -> list[tuple[tuple[str, ...], Path]]:
-    candidates: list[tuple[tuple[str, ...], Path]] = [((), Path(root))]
+    root_path = Path(root)
+    if not _is_real_dir_nofollow(root_path):
+        return []
+    candidates: list[tuple[tuple[str, ...], Path]] = [((), root_path)]
     for segment in relative_dir:
         next_candidates: list[tuple[tuple[str, ...], Path]] = []
         if segment == "*":
             for wilds, cur_dir in candidates:
-                if not cur_dir.is_dir():
+                if not _is_real_dir_nofollow(cur_dir):
                     continue
                 try:
                     with os.scandir(cur_dir) as entries:
@@ -1460,11 +1511,12 @@ def _iter_family_legacy_dirs(root: Path, relative_dir: tuple[str, ...]) -> list[
                 except FileNotFoundError:  # absent: legacy wildcard parent directory removed concurrently
                     continue
                 for seg_name, seg_path in subdirs:
-                    next_candidates.append(((*wilds, seg_name), seg_path))
+                    if _is_real_dir_nofollow(seg_path):
+                        next_candidates.append(((*wilds, seg_name), seg_path))
         else:
             for wilds, cur_dir in candidates:
                 sub = cur_dir / segment
-                if sub.is_dir():
+                if _is_real_dir_nofollow(sub):
                     next_candidates.append((wilds, sub))
         candidates = next_candidates
         if not candidates:

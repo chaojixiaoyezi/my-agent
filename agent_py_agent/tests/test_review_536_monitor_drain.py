@@ -21,6 +21,8 @@ from agent_py_agent.agent.conversation import store_wakes as wakes
 from agent_py_agent.agent.conversation.models import ConversationThread
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.conversation.store_wake_publication import root_wake_pending
+from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.agent.user_space.fr_export_fc_d import export_wake_state_to_1208
 from agent_py_agent.agent.user_space.owner_resolver import (
     OwnerIdentity,
     home_paths_with_owner,
@@ -31,6 +33,7 @@ from agent_py_agent.agent.user_space.storage_lanes import (
     StorageLaneRequest,
     validate_lane_receipt,
 )
+from agent_py_agent.tests.kept_helpers import kept_bytes, kept_exists, put_kept
 
 DAY, START, THREAD = 86400, 1720000000.0, 'thread-review'
 OLD, NOW = START + 20, START + 16 * DAY
@@ -74,24 +77,33 @@ def _pending(store, root, when, *, retain=False):
         'urgency': 'normal', 'dedupe_key': 'scheduler-run:' + root, 'retain_handled': retain, 'now': when})
 
 
-def _leaves(store, sig, when):
+def _leaves(store, sig, when, *, with_locks=False):
     h = store.storage.wake_handled_dir / (sig.wake_signal_id + '.json')
     d = store.storage.wake_dedupe_path(THREAD, sig.dedupe_key)
     files = (h, h.with_suffix('.json.lock'), d, d.with_suffix('.json.lock'))
-    for path in files:
-        assert path.is_file()
-        os.utime(path, (when, when))
+    stamp_ns = int(when * 1_000_000_000)
+    for body in (h, d):
+        assert kept_exists(body)
+        put_kept(body, kept_bytes(body), mtime_ns=stamp_ns)
+    if with_locks:
+        for lock_path in (files[1], files[3]):
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            lock_path.touch()
+            os.utime(lock_path, (when, when))
     return files
 
 
-def _settled(store, root, when, *, retain=False):
+def _settled(store, root, when, *, retain=False, with_locks=False):
     sig = _pending(store, root, when, retain=retain)
     assert store.wakes.mark_handled(sig.wake_signal_id, now=when).status == 'handled'
-    return sig, _leaves(store, sig, when)
+    return sig, _leaves(store, sig, when, with_locks=with_locks)
 
 
-def _exists(paths):
-    return tuple(p.is_file() for p in paths)
+def _exists(paths, *, include_locks=False):
+    if include_locks:
+        return (int(kept_exists(paths[0])), int(paths[1].is_file()),
+                int(kept_exists(paths[2])), int(paths[3].is_file()))
+    return (kept_exists(paths[0]), kept_exists(paths[2]))
 
 
 def _visit_until(req, busy, condition, pages=256):
@@ -160,8 +172,9 @@ def _seed_round(repo, store, job):
     h = store.storage.wake_handled_dir / (sig.wake_signal_id + '.json')
     d = store.storage.wake_dedupe_path(sig.thread_id, sig.dedupe_key)
     leaves = h, h.with_suffix('.json.lock'), d, d.with_suffix('.json.lock')
-    for path in leaves:
-        os.utime(path, (OLD, OLD))
+    stamp_ns = int(OLD * 1_000_000_000)
+    for body in (h, d):
+        put_kept(body, kept_bytes(body), mtime_ns=stamp_ns)
     return sig, leaves, control['run_id']
 
 
@@ -193,7 +206,7 @@ def test_recovery_locator_remains_resolvable_through_ordinary_retention(tmp_path
     assert store.wakes.delivery_receipt(THREAD, sig.dedupe_key) == 'handled'
     assert not root_wake_pending(store.storage, (sig.root_task_id,), '', 4)
     # Do not just wait for some file to vanish: the uninhibited control must retire on this same owner.
-    req = _visit_until(replace(req, now=NOW), arrivals, lambda _: not control[0].exists() and not control[2].exists())
+    req = _visit_until(replace(req, now=NOW), arrivals, lambda _: not kept_exists(control[0]) and not kept_exists(control[2]))
     for _ in range(48):
         req, _ = _step(req, arrivals)
     # The index legitimately existed before the ordinary settlement stopped. A later reader must not lose proof.
@@ -209,15 +222,20 @@ def test_pending_delivery_and_young_controls_survive_supplemental_drain(tmp_path
     frozen = {'external_sent': False, 'content': 'fixture-only outstanding payload'}
     assert store.wakes.cache_delivery(sig.wake_signal_id, frozen).metadata['owner_delivery'] == frozen
     live_path = store.storage.wake_signal_path(sig)
+    handled_path = store.storage.wake_handled_dir / (sig.wake_signal_id + '.json')
+    saved_handled = []
 
-    def cut_before_pending_remove(path):
-        assert path == live_path
+    def cut_before_pending_remove(path, *args, **kwargs):
+        assert Path(path) == live_path
+        saved_handled.append(kept_bytes(handled_path))
         raise _Cut
 
     with monkeypatch.context() as patch:
-        patch.setattr(wakes, 'unlink_quietly', cut_before_pending_remove)
+        patch.setattr(kept_files, 'remove', cut_before_pending_remove)
         with pytest.raises(_Cut):
             store.wakes.mark_handled(sig.wake_signal_id, now=OLD)
+    assert len(saved_handled) == 1
+    put_kept(handled_path, saved_handled[0], mtime_ns=int(OLD * 1_000_000_000))
     protected = _leaves(store, sig, OLD)
     _, fresh = _settled(store, 'srun_fixture_young', NOW - DAY)
     _, settled = _settled(store, 'srun_fixture_clean', OLD)
@@ -365,6 +383,8 @@ def test_native_older_readers_distinguish_same_source_item_from_missing_run_rece
             # retirement always runs on the original native fixture, never on re-inoded evidence.
             dest = tmp_path / f'old-read-{arm}-{label}'
             shutil.copytree(req.home.owner_home_dir, dest)
+            if label != 'current':
+                export_wake_state_to_1208(dest)
             params = {**args, 'api': label, 'ledger': str(dest / repo.root.relative_to(req.home.owner_home_dir)),
                       'root': str(dest / store.storage.root.relative_to(req.home.owner_home_dir))}
             result[label] = json.loads(subprocess.check_output([sys.executable, '-B', '-c', _READ], cwd=source_root,
@@ -393,8 +413,10 @@ import json, os, pathlib, sys
 from dataclasses import replace
 from agent_py_agent.agent.common.home_paths import home_paths
 from agent_py_agent.agent.conversation import store_ledger_retention as m
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, home_paths_with_owner, resolve_owner_home
 from agent_py_agent.agent.user_space.storage_lanes import StorageLaneBudget, StorageLaneRequest, validate_lane_receipt
+from agent_py_agent.tests.kept_helpers import kept_exists
 p=json.loads(sys.stdin.read()); base=pathlib.Path(p['base']); paths=list(map(pathlib.Path,p['paths']))
 ident=OwnerIdentity.local_main() if p['provider']=='local' else OwnerIdentity.provider_user('feishu','synthetic-owner')
 h=home_paths_with_owner(home_paths(base),resolve_owner_home(base,ident))
@@ -402,28 +424,27 @@ journal=pathlib.Path(p['journal']); phase=p['phase']
 req=StorageLaneRequest('conversation_ledgers',h,p['now'],json.loads(journal.read_text()),StorageLaneBudget(16,None,None),False,False,None,None)
 def named(fd,name,path):
     return fd is not None and name==path.name and os.path.samestat(os.fstat(fd),path.parent.stat())
-class CutOS:
-    def __getattr__(self,name):
-        return getattr(os,name)
-    def unlink(self,name,*args,**kw):
-        fd=kw.get('dir_fd')
-        if phase=='before_d' and named(fd,name,paths[2]): os._exit(74)
-        result=os.unlink(name,*args,**kw)
-        if (phase=='after_d' and named(fd,name,paths[2])) or (phase=='after_h' and named(fd,name,paths[0])): os._exit(74)
-        return result
+orig_remove=kept_files.remove
+def cut_remove(path,*args,**kw):
+    target=pathlib.Path(path)
+    if phase=='before_d' and target==paths[2]: os._exit(74)
+    result=orig_remove(path,*args,**kw)
+    if (phase=='after_d' and target==paths[2]) or (phase=='after_h' and target==paths[0]): os._exit(74)
+    return result
 orig=m._cleanup_orphan_lock_at
 def cleanup(fd,name,**kw):
     removed=orig(fd,name,**kw)
     if removed and ((phase=='after_hl' and named(fd,name,paths[1])) or (phase=='after_dl' and named(fd,name,paths[3]))): os._exit(74)
     return removed
 if phase!='resume':
-    m.os=CutOS(); m._cleanup_orphan_lock_at=cleanup
+    kept_files.remove=cut_remove; m._cleanup_orphan_lock_at=cleanup
 for i in range(192):
     (pathlib.Path(p['arrivals'])/f'child-{phase}-{i}').touch()
     row=validate_lane_receipt(m.maintain_conversation_ledgers_lane(req))
     tmp=journal.with_suffix('.next'); tmp.write_text(json.dumps(row['cursor'])); tmp.replace(journal)
     req=replace(req,cursor=row['cursor'])
-    if phase=='resume' and not any(a.exists() for a in paths) and not req.cursor.get('monitor_retire',{}).get('pending'):
+    gone=not kept_exists(paths[0]) and not paths[1].is_file() and not kept_exists(paths[2]) and not paths[3].is_file()
+    if phase=='resume' and gone and not req.cursor.get('monitor_retire',{}).get('pending'):
         sys.exit(0)
 sys.exit(75)
 """
@@ -436,9 +457,9 @@ def test_prior_cursor_recovers_each_retirement_boundary_in_a_new_process(tmp_pat
     base = tmp_path / 'base'
     store, req, tasks = _case(base, provider)
     req, _ = _step(req, tasks)
-    sig, pair = _settled(store, 'srun_fixture_cut', OLD)
-    _, keep = _settled(store, 'srun_fixture_retained', OLD, retain=True)
-    _, young = _settled(store, 'srun_fixture_recent', NOW - DAY)
+    sig, pair = _settled(store, 'srun_fixture_cut', OLD, with_locks=True)
+    _, keep = _settled(store, 'srun_fixture_retained', OLD, retain=True, with_locks=True)
+    _, young = _settled(store, 'srun_fixture_recent', NOW - DAY, with_locks=True)
     req = _visit_until(replace(req, now=NOW), tasks, lambda r: any(
         j[0] == pair[0].name for j in r.cursor.get('monitor_retire', {}).get('pending', ())))
     journal = tmp_path / 'last-receipt.json'
@@ -451,10 +472,12 @@ def test_prior_cursor_recovers_each_retirement_boundary_in_a_new_process(tmp_pat
             text=True, capture_output=True, timeout=60)
     stopped = run(phase)
     assert stopped.returncode == 74, (stopped.returncode, stopped.stderr)
-    assert _exists(pair) == cut_state
+    assert _exists(pair, include_locks=True) == cut_state
     resumed = run('resume')
     assert resumed.returncode == 0, (resumed.returncode, resumed.stderr)
     fresh = ConversationStore(store.storage.root, initialize=False)
-    assert not any(_exists(pair)) and all(_exists(keep)) and all(_exists(young))
+    assert _exists(pair, include_locks=True) == (0, 0, 0, 0)
+    assert _exists(keep, include_locks=True) == (1, 1, 1, 1)
+    assert _exists(young, include_locks=True) == (1, 1, 1, 1)
     assert fresh.wakes.pending_one(sig.wake_signal_id) is None
     assert fresh.wakes.delivery_receipt(THREAD, sig.dedupe_key) == ''

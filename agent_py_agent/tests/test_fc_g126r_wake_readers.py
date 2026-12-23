@@ -340,3 +340,282 @@ kept_files.close_connections()
         assert sig2 is not None and sig2 != sig1
         wait2, _cap2, _new_sig2, reset2 = loop._owner_plan_backoff_state("owner_k", scheduler, active=False)
         assert wait2 is False and reset2 is True
+
+
+@pytest.mark.parametrize("layout", ["local", "feishu"])
+def test_retention_cleans_expired_handled_and_dedupe_rows_in_db_and_preserves_referenced(
+    tmp_path: Path, layout: str,
+) -> None:
+    """库里过保留期的 handled/dedupe 行会被清掉；还被未处理唤醒引用的记录、子代理与会话任务绝不删。"""
+    from agent_py_agent.agent.common.home_paths import home_paths
+    from agent_py_agent.agent.conversation.session_task_report import result_report_key
+    from agent_py_agent.agent.conversation.session_task_retention import _task_keep_reason
+    from agent_py_agent.agent.conversation.session_tasks import SessionTask
+    from agent_py_agent.agent.conversation.store_ledger_retention import (
+        HANDLED_WAKE_RETENTION_DAYS,
+        maintain_conversation_ledgers_lane,
+    )
+    from agent_py_agent.agent.subagents.services.persistence.locator_hygiene import (
+        _collect_active_wake_ids,
+        _covered_active_wake_ids,
+        _has_parent_wake,
+    )
+    from agent_py_agent.agent.user_space.owner_resolver import (
+        OwnerIdentity,
+        home_paths_with_owner,
+        resolve_owner_home,
+    )
+    from agent_py_agent.agent.user_space.storage_lanes import (
+        StorageLaneBudget,
+        StorageLaneRequest,
+    )
+    from agent_py_agent.tests.kept_helpers import kept_exists, put_kept
+
+    base = tmp_path / "ret_home"
+    identity = (
+        OwnerIdentity.local_main()
+        if layout == "local"
+        else OwnerIdentity.provider_user("feishu", "u_ret_feishu")
+    )
+    home = home_paths_with_owner(home_paths(base), resolve_owner_home(base, identity))
+    owner_home = Path(home.owner_home_dir)
+    store_root = (
+        owner_home / "conversations"
+        if layout == "local"
+        else Path(home.owner_workspace_dir) / "runtime" / "workspaces" / "ws_ret" / "conversations"
+    )
+
+    t0 = 1_720_000_000.0
+    expired_at = t0 + 10.0
+    now = t0 + (HANDLED_WAKE_RETENTION_DAYS + 3) * 86400.0
+
+    with kept_files.writable_process_scope(True):
+        store = ConversationStore(store_root)
+        _seed_thread(store, "th_ret")
+        _seed_thread(store, "th_sender")
+
+        # 1) 过期的普通带去重键唤醒（retain_handled=False）+ 过期的 session_task 唤醒：两者都应从库里清掉
+        sig_exp = store.wakes.raise_signal(
+            {
+                "thread_id": "th_ret",
+                "urgency": "normal",
+                "reason": "scheduled_job_due",
+                "dedupe_key": "scheduler-run:exp_1",
+                "retain_handled": False,
+                "now": expired_at,
+            }
+        )
+        store.wakes.mark_handled(sig_exp.wake_signal_id, now=expired_at)
+        exp_handled_path = store.storage.wake_handled_dir / f"{sig_exp.wake_signal_id}.json"
+        exp_dedupe_path = store.storage.wake_dedupe_path("th_ret", "scheduler-run:exp_1")
+        # 调整库内 mtime_ns 与 handled_at 对齐过期时间
+        put_kept(exp_handled_path, kept_files.read(exp_handled_path), mtime_ns=int(expired_at * 1e9))
+        put_kept(exp_dedupe_path, kept_files.read(exp_dedupe_path), mtime_ns=int(expired_at * 1e9))
+
+        sig_stask_exp = store.wakes.raise_signal(
+            {
+                "thread_id": "th_ret",
+                "urgency": "urgent",
+                "reason": "session_task",
+                "metadata": {"session_task_id": "stask_done_1"},
+                "dedupe_key": "stask:done_1",
+                "retain_handled": False,
+                "now": expired_at,
+            }
+        )
+        store.wakes.mark_handled(sig_stask_exp.wake_signal_id, now=expired_at)
+        stask_exp_handled = store.storage.wake_handled_dir / f"{sig_stask_exp.wake_signal_id}.json"
+        stask_exp_dedupe = store.storage.wake_dedupe_path("th_ret", "stask:done_1")
+        put_kept(stask_exp_handled, kept_files.read(stask_exp_handled), mtime_ns=int(expired_at * 1e9))
+        put_kept(stask_exp_dedupe, kept_files.read(stask_exp_dedupe), mtime_ns=int(expired_at * 1e9))
+
+        # 2) 未过期的 handled/dedupe：不能删
+        young_at = now - 3600.0
+        sig_young = store.wakes.raise_signal(
+            {
+                "thread_id": "th_ret",
+                "urgency": "normal",
+                "reason": "scheduled_job_due",
+                "dedupe_key": "scheduler-run:young_1",
+                "retain_handled": False,
+                "now": young_at,
+            }
+        )
+        store.wakes.mark_handled(sig_young.wake_signal_id, now=young_at)
+        young_handled_path = store.storage.wake_handled_dir / f"{sig_young.wake_signal_id}.json"
+        young_dedupe_path = store.storage.wake_dedupe_path("th_ret", "scheduler-run:young_1")
+
+        # 3) 上一代 handled 已过期，但同一个 dedupe_key 发布了新一代且【尚未处理】（pending）：
+        #    旧代 handled 可以删，但被当前未处理唤醒引用着的 dedupe 和新 pending 唤醒绝不能删！
+        sig_old_gen = store.wakes.raise_signal(
+            {
+                "thread_id": "th_ret",
+                "urgency": "normal",
+                "reason": "goal_check",
+                "dedupe_key": "goal:active_key",
+                "retain_handled": False,
+                "now": expired_at,
+            }
+        )
+        store.wakes.mark_handled(sig_old_gen.wake_signal_id, now=expired_at)
+        old_gen_handled = store.storage.wake_handled_dir / f"{sig_old_gen.wake_signal_id}.json"
+        put_kept(old_gen_handled, kept_files.read(old_gen_handled), mtime_ns=int(expired_at * 1e9))
+        sig_live_gen = store.wakes.raise_signal(
+            {
+                "thread_id": "th_ret",
+                "urgency": "normal",
+                "reason": "goal_check",
+                "root_task_id": "run_live_child",
+                "source_agent_id": "run_live_child",
+                "dedupe_key": "goal:active_key",
+                "retain_handled": False,
+                "now": now - 10.0,
+            }
+        )
+        active_dedupe_path = store.storage.wake_dedupe_path("th_ret", "goal:active_key")
+        live_pending_path = store.storage.wake_signal_path(sig_live_gen)
+
+        # 4) 子代理投影与 SessionTask 仍被未处理唤醒引用时必须受保护
+        assert _has_parent_wake(owner_home, "run_live_child", {"task_id": "run_live_child"}) is True
+        active_refs = _collect_active_wake_ids(owner_home)
+        assert active_refs is not None and "run_live_child" in active_refs
+        covered_refs = _covered_active_wake_ids(owner_home, lambda: False)
+        assert covered_refs is not None and "run_live_child" in covered_refs
+
+        dummy_task = SessionTask(
+            task_id="stask_ref_check",
+            target_thread_id="th_ret",
+            sender_thread_id="th_sender",
+            goal="do",
+            status="done",
+            conversation_request_id="req_1",
+            metadata={"task_learning_wake_id": sig_live_gen.wake_signal_id},
+        )
+        rep_key = result_report_key(dummy_task)
+        rep_wake = store.wakes.raise_signal(
+            {
+                "thread_id": "th_sender",
+                "urgency": "normal",
+                "reason": "session_task_result",
+                "dedupe_key": rep_key,
+                "retain_handled": True,
+                "now": now - 5.0,
+            }
+        )
+        # 学习唤醒仍未处理 -> learning_pending
+        assert _task_keep_reason(store.storage, dummy_task) == "learning_pending"
+
+        # 跑保留期清理通道直到一轮完成
+        cursor: dict = {}
+        for _ in range(64):
+            req = StorageLaneRequest(
+                "conversation_ledgers",
+                home,
+                now,
+                cursor,
+                StorageLaneBudget(32, None, None),
+                False,
+                False,
+                None,
+                None,
+            )
+            rep = maintain_conversation_ledgers_lane(req)
+            cursor = rep["cursor"]
+            if rep.get("complete"):
+                break
+
+        # 过期的 handled 与 dedupe 已从库里清掉
+        assert not kept_exists(exp_handled_path)
+        assert not kept_exists(exp_dedupe_path)
+        assert not kept_exists(stask_exp_handled)
+        assert not kept_exists(stask_exp_dedupe)
+        # 旧代 handled 已删，但当前未处理新一代的 pending 与 dedupe 完好保留
+        assert not kept_exists(old_gen_handled)
+        assert kept_exists(live_pending_path)
+        assert kept_exists(active_dedupe_path)
+        assert store.wakes.pending_one(sig_live_gen.wake_signal_id) is not None
+        # 未到期的 handled/dedupe 完好保留
+        assert kept_exists(young_handled_path)
+        assert kept_exists(young_dedupe_path)
+
+        # 学习唤醒结清但回报唤醒仍未结清 -> report_pending；两者都结清 -> 可清理 ("")
+        store.wakes.mark_handled(sig_live_gen.wake_signal_id, now=now)
+        assert _task_keep_reason(store.storage, dummy_task) == "report_pending"
+        store.wakes.mark_handled(rep_wake.wake_signal_id, now=now)
+        assert _task_keep_reason(store.storage, dummy_task) == ""
+
+
+@pytest.mark.parametrize("layout", ["local", "feishu"])
+def test_poison_pill_quarantine_and_replay_from_db_consumes_at_most_once(
+    tmp_path: Path, layout: str,
+) -> None:
+    """信号在库里时：毒丸被隔离后从库里移除不再被消费，重放回库后只消费一次。"""
+    from agent_py_agent.agent.conversation.store_wake_attempts import (
+        WAKE_REPLAY_NOT_FOUND,
+        WakeAttemptStart,
+    )
+    from agent_py_agent.agent.conversation.wake_poison import (
+        WAKE_POISON_SAME_CAUSE_LIMIT_COUNT,
+        WAKE_STATUS_FAILED_PERMANENTLY,
+        WAKE_VERDICT_FAILURE,
+        WakeAttemptVerdict,
+    )
+    from agent_py_agent.tests.kept_helpers import kept_exists
+
+    _owners_dir, _owner_home, store_root = _owner_store_layout(tmp_path, layout, "u_poison")
+    verdict = WakeAttemptVerdict(WAKE_VERDICT_FAILURE, "error:SYNTHETIC_POISON_CAUSE")
+
+    with kept_files.writable_process_scope(True):
+        store = ConversationStore(store_root)
+        _seed_thread(store, "th_poison")
+        signal = store.wakes.raise_signal(
+            {
+                "thread_id": "th_poison",
+                "urgency": "normal",
+                "reason": "session_task",
+                "metadata": {"session_task_id": "stask_poison_1"},
+                "dedupe_key": "stask:poison_1",
+                "now": 100.0,
+            }
+        )
+        pending_path = store.storage.wake_signal_path(signal)
+        assert kept_exists(pending_path)
+        assert not pending_path.exists()
+
+        outcome = None
+        for idx in range(WAKE_POISON_SAME_CAUSE_LIMIT_COUNT):
+            store.wakes.attempts.begin(signal, WakeAttemptStart(f"claim_{idx}"), now=200.0 + idx)
+            outcome = store.wakes.attempts.record(
+                signal, verdict, now=200.5 + idx, error=RuntimeError("boom"),
+            )
+        assert outcome is not None and outcome.decision is not None
+
+        rev_before_q = store.wakes.planning_revision()
+        q_res = store.wakes.attempts.quarantine(signal.wake_signal_id, outcome.decision, now=300.0)
+        assert q_res.settled is not None and q_res.settled.status == WAKE_STATUS_FAILED_PERMANENTLY
+        assert q_res.source_unreadable is False
+        # 原件必须已从库里删掉，不再出现在 pending 中，也不能被消费
+        assert not kept_exists(pending_path)
+        assert store.wakes.pending_one(signal.wake_signal_id) is None
+        assert store.wakes.pending(limit=0) == []
+        assert store.wakes.mark_handled(signal.wake_signal_id, now=301.0) is None
+        assert store.wakes.planning_revision() != rev_before_q
+
+        # 人工重放：原信号写回库内 pending，且只消费一次
+        rev_before_r = store.wakes.planning_revision()
+        r_res = store.wakes.attempts.replay(signal.wake_signal_id, now=400.0)
+        assert r_res.ok is True and r_res.signal is not None
+        assert kept_exists(pending_path)
+        assert not pending_path.exists()
+        assert store.wakes.planning_revision() != rev_before_r
+        assert [w.wake_signal_id for w in store.wakes.pending(limit=0)] == [signal.wake_signal_id]
+
+        # 第一次消费成功，第二次消费为空，再次重放为 NOT_FOUND
+        handled_once = store.wakes.mark_handled(signal.wake_signal_id, now=405.0)
+        assert handled_once is not None and handled_once.status == "handled"
+        assert not kept_exists(pending_path)
+        assert store.wakes.pending(limit=0) == []
+        assert store.wakes.mark_handled(signal.wake_signal_id, now=406.0) is None
+        r_again = store.wakes.attempts.replay(signal.wake_signal_id, now=410.0)
+        assert r_again.ok is False and r_again.error_code == WAKE_REPLAY_NOT_FOUND
+

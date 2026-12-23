@@ -809,7 +809,7 @@ class WakeStore:
                         )
                         with changing(path):
                             kept.remove(path, missing_ok=False)
-                        remove_task_locator(self.storage, handled)
+                    remove_task_locator(self.storage, handled)
                 else:
                     if not (data := read_json_file(path)):
                         return None

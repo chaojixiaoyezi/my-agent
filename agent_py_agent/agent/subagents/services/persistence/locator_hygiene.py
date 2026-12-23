@@ -385,10 +385,40 @@ def _has_parent_wake(
         refs = _collect_active_wake_ids(owner_home)
         return refs is None or bool(ids & refs)
     roots.extend((owner_home / "workspace/runtime/workspaces").glob("*/conversations"))
+    from ....user_space import kept_files
+
+    seen_roots = set(roots)
+    for fam_name in ("user_ws_wake_urgent", "user_ws_wake_normal", "user_ws_wake_dedupe"):
+        for ws_name in kept_files.probe_wildcard_prefixes(owner_home, fam_name):
+            ws_root = owner_home / "workspace" / "runtime" / "workspaces" / ws_name / "conversations"
+            if ws_root not in seen_roots:
+                seen_roots.add(ws_root)
+                roots.append(ws_root)
     checked = 0
     for root in roots:
         for kind in ("urgent", "normal", "processing", "dedupe"):
             folder = root / "wake_queue" / kind
+            if kept_files.active_dir(folder) is not None:
+                for name in kept_files.listing(folder, "*.json"):
+                    checked += 1
+                    if checked > _UNTIMED_WAKE_SCAN_MAX_ENTRIES:
+                        return True
+                    try:
+                        wake = json.loads(kept_files.read(folder / name).decode("utf-8"))
+                    except FileNotFoundError:  # absent: kept wake entry settled concurrently during scan
+                        continue
+                    except (OSError, ValueError, TypeError):  # keep: unreadable wake row protects candidate projection from premature deletion
+                        return True
+                    if not isinstance(wake, dict):
+                        return True
+                    if kind == "dedupe" and wake.get("phase") != "prepared":
+                        continue
+                    if str(wake.get("status", "pending")) in {"consumed", "acked", "acknowledged", "cancelled"}:
+                        continue
+                    if _references_ids(wake, ids):
+                        return True
+                if not os.path.lexists(folder):
+                    continue
             if folder.is_symlink():
                 return True
             if not folder.is_dir():
@@ -456,25 +486,33 @@ def _collect_active_wake_ids(
     if time_expired is not None and context is None:
         return _covered_active_wake_ids(owner_home, time_expired, candidate_ids=candidate_ids)
 
+    from ....user_space import kept_files
+
     def conversation_roots():
+        seen_ws: set[str] = set()
         yield from roots
         base = owner_home / "workspace/runtime/workspaces"
         if base.is_symlink():
             raise ValueError("invalid wake workspace directory")
-        if not base.is_dir():
-            return
-        with os.scandir(base) as entries:
-            for entry in entries:
-                if time_expired is not None and time_expired():
-                    raise TimeoutError("wake lookup exceeded lane deadline")
-                if context is not None:
-                    context[2]["items"] += 1
-                    if context[1] is not None and context[1].exhausted(context[2]["items"]):
-                        raise TimeoutError("wake workspace discovery exceeded budget")
-                if entry.is_symlink():
-                    raise ValueError("invalid wake workspace entry")
-                if entry.is_dir(follow_symlinks=False):
-                    yield Path(entry.path) / "conversations"
+        if base.is_dir():
+            with os.scandir(base) as entries:
+                for entry in entries:
+                    if time_expired is not None and time_expired():
+                        raise TimeoutError("wake lookup exceeded lane deadline")
+                    if context is not None:
+                        context[2]["items"] += 1
+                        if context[1] is not None and context[1].exhausted(context[2]["items"]):
+                            raise TimeoutError("wake workspace discovery exceeded budget")
+                    if entry.is_symlink():
+                        raise ValueError("invalid wake workspace entry")
+                    if entry.is_dir(follow_symlinks=False):
+                        seen_ws.add(entry.name)
+                        yield Path(entry.path) / "conversations"
+        for fam_name in ("user_ws_wake_urgent", "user_ws_wake_normal", "user_ws_wake_dedupe"):
+            for ws_name in kept_files.probe_wildcard_prefixes(owner_home, fam_name):
+                if ws_name not in seen_ws:
+                    seen_ws.add(ws_name)
+                    yield base / ws_name / "conversations"
 
     ref_ids: set[str] = set()
     checked = 0
@@ -485,6 +523,30 @@ def _collect_active_wake_ids(
                     if time_expired is not None and time_expired():
                         return None
                     folder = root / "wake_queue" / kind
+                    if kept_files.active_dir(folder) is not None:
+                        for name in kept_files.listing(folder, "*.json"):
+                            if time_expired is not None and time_expired():
+                                return None
+                            checked += 1
+                            if context is not None:
+                                context[2]['items'] += 1
+                            if context is not None and context[1] is not None and context[1].exhausted(context[2]['items']):
+                                return None
+                            if checked > _UNTIMED_WAKE_SCAN_MAX_ENTRIES:
+                                return None
+                            try:
+                                wake = json.loads(kept_files.read(folder / name).decode("utf-8"))
+                            except FileNotFoundError:  # absent: kept wake entry settled concurrently during scan
+                                continue
+                            if not isinstance(wake, dict):
+                                return None
+                            if kind == "dedupe" and wake.get("phase") != "prepared":
+                                continue
+                            if str(wake.get("status", "pending")) in {"consumed", "acked", "acknowledged", "cancelled"}:
+                                continue
+                            _collect_wake_refs(wake, ref_ids)
+                        if not os.path.lexists(folder):
+                            continue
                     if folder.is_symlink():
                         return None
                     if not folder.is_dir():
@@ -639,10 +701,25 @@ def _wake_entry_signature(info: os.stat_result) -> str:
 # LLM: 只 lstat，不读正文；签名 (st_ino, st_size, st_mtime_ns) 未变的条目沿用原覆盖值，变化或新条目置待读。
 # 函数用途: 把目录分页中的一个名字登记进本轮覆盖。
 def _list_wake_entry(conn, directory: Path, folder: str, name: str, kind: str, sweep: int, work) -> None:
+    from ....user_space import kept_files
+
     if kind != "workspaces" and not name.endswith(".json"):
         return
+    target = directory / name
+    if kind != "workspaces" and kept_files.active_ref(target) is not None:
+        try:
+            st = kept_files.stat(target)
+        except FileNotFoundError:  # absent: kept wake entry vanished concurrently after listing
+            return
+        sig = f"kept:{st.revision}:{st.st_size}:{st.st_mtime_ns}"
+        row = conn.execute("SELECT sig FROM wake_cover_entries WHERE folder=? AND name=?", (folder, name)).fetchone()
+        if row is not None and row[0] == sig:
+            work.stage("UPDATE wake_cover_entries SET sweep=? WHERE folder=? AND name=?", (sweep, folder, name))
+        else:
+            work.stage("INSERT OR REPLACE INTO wake_cover_entries VALUES (?,?,?,?,?)", (folder, name, sig, sweep, None))
+        return
     try:
-        info = os.lstat(directory / name)
+        info = os.lstat(target)
     except FileNotFoundError:
         return
     except OSError:
@@ -666,7 +743,40 @@ def _list_wake_entry(conn, directory: Path, folder: str, name: str, kind: str, s
 # LLM: 读前后签名一致才记录结果；读中被替换则留待读，绝不把半途结果当覆盖；缺失即删条目。
 # 函数用途: 读取一个新增或变化的唤醒文件并写入覆盖值；返回 False 表示仍待读。
 def _read_wake_entry(directory: Path, folder: str, name: str, kind: str, work) -> bool:
+    from ....user_space import kept_files
+
     path = directory / name
+    if kept_files.active_ref(path) is not None:
+        found = kept_files.read_with_stat(path)
+        if found is None:
+            work.stage("DELETE FROM wake_cover_entries WHERE folder=? AND name=?", (folder, name))
+            return True
+        raw_bytes, st = found
+        size = st.st_size
+        signature = f"kept:{st.revision}:{st.st_size}:{st.st_mtime_ns}"
+        if work.budget is not None and size > work.budget.max_bytes:
+            value: str | None = _WAKE_COVER_RETRY
+        elif work.budget is not None and size > work.budget.max_bytes - work.usage["bytes"]:
+            return False
+        else:
+            work.usage["bytes"] += size
+            try:
+                parsed = json.loads(raw_bytes.decode("utf-8"))
+                value = _wake_cover_value(parsed, kind) if isinstance(parsed, dict) else _WAKE_COVER_UNKNOWN
+            except (ValueError, TypeError, RecursionError):
+                value = _WAKE_COVER_UNKNOWN
+        try:
+            after_st = kept_files.stat(path)
+        except FileNotFoundError:  # absent: kept wake entry removed concurrently after read
+            work.stage("DELETE FROM wake_cover_entries WHERE folder=? AND name=?", (folder, name))
+            return True
+        if after_st != st:
+            value = None
+        work.stage("UPDATE wake_cover_entries SET sig=?, refs=? WHERE folder=? AND name=?", (signature, value, folder, name))
+        if value not in (None, _WAKE_COVER_UNKNOWN, _WAKE_COVER_RETRY, _WAKE_COVER_TERMINAL):
+            for ref in json.loads(value):
+                work.stage("INSERT INTO wake_cover_refs VALUES (?,?,?)", (folder, name, ref))
+        return True
     try:
         before = os.lstat(path)
         value = _WAKE_COVER_UNKNOWN
@@ -747,12 +857,102 @@ class _WakeCoverWork:
         self.usage["items"] += count
 
 
+def _advance_kept_wake_folder(conn, directory: Path, folder: str, kind: str,
+                              work: _WakeCoverWork, *, verify_only: bool = False) -> str:
+    from ....user_space import kept_files
+
+    row = conn.execute("SELECT identity, cursor, sweep, start_sig, covered_sig, covered_at FROM wake_cover_folders "
+                       "WHERE folder=?", (folder,)).fetchone()
+    tok = kept_files.change_token(directory) or 0
+    identity = "kept"
+    signature = f"kept:{tok}"
+    if row is not None and row[0] != identity:
+        if verify_only:
+            return "pending"
+        _forget_wake_folder(work, folder)
+        work.flush(conn)
+        row = None
+    cursor, sweep, start_sig, covered_sig, covered_at = (
+        (None, 0, "", "", 0.0) if row is None else (json.loads(row[1]) if row[1] else None, *row[2:]))
+    if cursor is None and covered_sig == signature:
+        return "covered"
+    if verify_only:
+        if (cursor is None and start_sig == signature
+                and conn.execute("SELECT 1 FROM wake_cover_entries WHERE folder=? LIMIT 1", (folder,)).fetchone() is None):
+            names, _, _ = kept_files.listing_page(directory, "*.json", limit=1)
+            if not names and (kept_files.change_token(directory) or 0) == tok:
+                return "covered"
+        return "pending"
+    outcome = "pending"
+    recheck_changed = True
+    while limit := work.capacity():
+        if cursor is None:
+            sweep, start_sig, covered_sig = sweep + 1, signature, ""
+            cursor = {"page": {}, "durable": True}
+        if "page" in cursor:
+            names, next_after, complete = kept_files.listing_page(
+                directory, "*.json", after=cursor["page"].get("after", ""), limit=limit,
+            )
+            work.charge(len(names))
+            for name in names:
+                _list_wake_entry(conn, directory, folder, name, kind, sweep, work)
+            work.flush(conn)
+            cursor = {"durable": True, **({} if complete else {"page": {"after": next_after}})}
+            continue
+        pending = conn.execute("SELECT name FROM wake_cover_entries INDEXED BY wake_cover_pending "
+                               "WHERE folder=? AND sweep=? AND name>? "
+                               "AND (refs IS NULL OR refs = '!') ORDER BY name LIMIT ?",
+                               (folder, sweep, cursor.get("read_after", ""), limit)).fetchall()
+        if pending:
+            deferred = False
+            for (name,) in pending:
+                if not work.capacity():
+                    deferred = True
+                    break
+                work.charge(1)
+                if not _read_wake_entry(directory, folder, name, kind, work):
+                    deferred = True
+                    break
+                cursor["read_after"] = name
+            work.flush(conn)
+            if deferred:
+                break
+            continue
+        outstanding = conn.execute("SELECT refs FROM wake_cover_entries INDEXED BY wake_cover_pending "
+                                   "WHERE folder=? AND sweep=? "
+                                   "AND (refs IS NULL OR refs = '!') LIMIT 1",
+                                   (folder, sweep)).fetchone()
+        if outstanding is not None:
+            cursor.pop("read_after", None)
+            if outstanding[0] == _WAKE_COVER_RETRY or not recheck_changed:
+                break
+            recheck_changed = False
+            continue
+        work.stage("DELETE FROM wake_cover_entries WHERE folder=? AND sweep!=?", (folder, sweep))
+        work.flush(conn)
+        latest_sig = f"kept:{kept_files.change_token(directory) or 0}"
+        cursor = None
+        if latest_sig == start_sig:
+            outcome = "covered"
+            covered_sig, covered_at = start_sig, time.time()
+            break
+        signature = latest_sig
+    work.stage("INSERT OR REPLACE INTO wake_cover_folders VALUES (?,?,?,?,?,?,?)",
+               (folder, identity, None if cursor is None else json.dumps(cursor), sweep, start_sig, covered_sig,
+                covered_at))
+    work.flush(conn)
+    return outcome
+
+
 def _advance_wake_folder(conn, owner_home: Path, parts: tuple[str, ...], kind: str,
                          work: _WakeCoverWork, strict: bool, *, verify_only: bool = False) -> str:
     from ....common.cache_freshness import cache_entry_trustworthy
+    from ....user_space import kept_files
     from ....user_space.directory_paging import directory_page
 
     folder, directory = "/".join(parts), owner_home.joinpath(*parts)
+    if kind != "workspaces" and kept_files.active_dir(directory) is not None and not os.path.lexists(directory):
+        return _advance_kept_wake_folder(conn, directory, folder, kind, work, verify_only=verify_only)
     row = conn.execute("SELECT identity, cursor, sweep, start_sig, covered_sig, covered_at FROM wake_cover_folders "
                        "WHERE folder=?", (folder,)).fetchone()
     try:
