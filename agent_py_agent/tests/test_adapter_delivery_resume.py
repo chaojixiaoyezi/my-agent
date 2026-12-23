@@ -185,6 +185,44 @@ def test_a_host_message_cut_off_in_flight_goes_out_again_with_the_same_key(tmp_p
     assert len(keys) == (2 if again else 1) and len(set(keys)) == 1
 
 
+def test_a_host_message_cut_off_by_a_full_disk_goes_out_without_a_restart(tmp_path, world, monkeypatch):
+    """12-22 实测：提醒的“正在外发”刚写成磁盘就满了；网关还活着，没有人接手，这条提醒一次也没发，直到重启。"""
+    registry = ChannelAdapterRegistry()
+    registry.register_adapter("feishu", SimpleNamespace(
+        provider_idempotent_delivery=True, send_message=lambda *_: True,
+        provider_idempotency_window_seconds=FeishuAdapter.provider_idempotency_window_seconds))
+    service, store = DeliveryService(registry), GatewayReplyDeliveryStore(tmp_path)
+    write, full, sent = delivery._atomic_write_json, [], []
+
+    def disk(path, payload):
+        if full:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return write(path, payload)
+
+    def deliver(send):
+        return deliver_host_envelope(
+            service, store,
+            DeliveryContext("feishu", "ou_fixture", mode="proactive", idempotency_key="background-wake:wake-1"),
+            ReplyEnvelope(content="该开会了。"), send_prepared=send).delivery_status
+
+    def disk_fills_up_now():
+        full.append(True)
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    def send():
+        sent.append(store.pending()[0].dispatch["message_key"])
+        return SimpleNamespace(delivery_status="sent")
+
+    monkeypatch.setattr(delivery, "_atomic_write_json", disk)
+    with pytest.raises(OSError):
+        deliver(disk_fills_up_now)
+    full.clear()
+    for _ in range(4):
+        world["now"] += 30
+        status = deliver(send)
+    assert (status, len(sent)) == ("sent", 1)
+
+
 @pytest.mark.parametrize("stage", ["before_accept", "after_accept"])
 def test_dead_non_queryable_dispatch_is_unknown_without_resend(tmp_path, world, stage):
     provider = _Provider(None, idempotent=False)

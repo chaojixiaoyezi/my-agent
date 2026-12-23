@@ -625,6 +625,9 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
         self._volatile_sent: set[str] = set()
         self._volatile_receipts: dict[str, dict[str, object]] = {}
         self._volatile_durable_at: dict[str, float] = {}
+        # 外发已返回失败、结果却没写成（磁盘满）的记录：盘上仍是“正在外发”，只有发送的这个进程知道它已经结束。
+        #   放在存储上：回复由一个投递线程反复处理，提醒和告警每次投递都新建 worker，两边都要在下一次记得。
+        self.unwritten_failures: dict[str, PendingGatewayReply] = {}
         self._pending_index_identity: tuple = ()
         self._pending_storage_due_at = monotonic() + random.uniform(60.0, 75.0)
         self._pending_storage_tick_seen = False
@@ -1713,11 +1716,11 @@ class _GatewayReplyDispatchWorkerMixin:
         adapter = _delivery_adapter(self._deliver_response, record.channel)
         if not _provider_replay_allowed(adapter, record.dispatch):
             self._terminalize_without_reply(record, disposition="unknown", reason="channel_dispatch_result_unknown")
-            del self._unwritten_failures[record.stable_id]
+            self._unwritten_failures.pop(record.stable_id, None)
             return
         finished = replace(record, dispatch={**record.dispatch, "state": "retryable", "retry_reason": "provider_idempotent"})
         committed = self.store.commit_claim(record, finished, owner=self._claim_owner, epoch=record.claim_epoch, release=False)
-        del self._unwritten_failures[record.stable_id]
+        self._unwritten_failures.pop(record.stable_id, None)
         if committed is not None:
             self.store.defer_claimed(committed, owner=self._claim_owner, epoch=committed.claim_epoch)
 
@@ -1793,8 +1796,7 @@ class GatewayReplyDeliveryWorker(
         self._thread: threading.Thread | None = None
         self._cleanup_thread: threading.Thread | None = None
         self._initial_controls: list[PendingGatewayReply] = []
-        # 外发已返回失败、结果却没写成（磁盘满）的记录：盘上仍是“正在外发”，只有本投递线程知道它已经结束。
-        self._unwritten_failures: dict[str, PendingGatewayReply] = {}
+        self._unwritten_failures = store.unwritten_failures
         self._recent_initial_controls: deque[str] = deque(maxlen=_INITIAL_CONTROL_BATCH_COUNT)
         # 投递循环异常日志的限频状态：只在投递线程内访问，不需要加锁。
         self._due_after: tuple[float, float, str] | None = None
@@ -2726,7 +2728,13 @@ def _deliver_host_message(service, store, context, envelope, *, reply_policy, se
         return receipt.delivery_status == 'sent'
 
     send.delivery_adapter = service.registry.adapter_for(context.channel)
-    worker = GatewayReplyDeliveryWorker(store, poll_response=lambda _: None, deliver_response=send)
+    unwritten = store.unwritten_failures.get(stable_id)
+    worker = GatewayReplyDeliveryWorker(store, poll_response=lambda _: None, deliver_response=send,
+        lease=None if unwritten is None else GatewayClaimLeaseConfig(owner=unwritten.claim_owner))
+    if unwritten is not None:
+        # 上一次外发已经返回，结论却没写下（磁盘满）；先以原领取人补写，下一次投递再按原键重发。
+        worker._dispatch_failed(unwritten)
+        return base
     claimed = store.claim(current, owner=worker._claim_owner, now=time.time(), ttl=worker._claim_ttl)
     if claimed is None:
         return replace(base, component_receipts=tuple(current.dispatch.get('component_receipts') or ()))
