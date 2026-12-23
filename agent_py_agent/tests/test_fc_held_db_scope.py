@@ -157,3 +157,35 @@ def test_managed_projection_can_reuse_from_birth(tmp_path, monkeypatch):
             with private_projection_connection(path, read_only=True) as db:
                 assert db.execute("PRAGMA user_version").fetchone() == (1,)
         assert opening.call_count == 1
+
+
+def test_recovery_at_admission_releases_all_idle_read_modes(database):
+    from agent_py_agent.agent.io.sqlite_pool import physical_sqlite_close_confirmed
+
+    with sqlite_connection_scope(True):
+        with reader.readonly_sqlite_connection(database) as first:
+            assert first.execute("PRAGMA user_version").fetchone() == (1,)
+        with reader.readonly_sqlite_connection(database, require_private_directory=False) as second:
+            assert second.execute("PRAGMA user_version").fetchone() == (1,)
+        guard.request_runtime_db_recovery(database)
+        guard.retire_local_idle_runtime_connections(database)
+        assert physical_sqlite_close_confirmed(first._target)
+        assert physical_sqlite_close_confirmed(second._target)
+
+
+def test_active_reader_keeps_fence_until_return(database):
+    from agent_py_agent.agent.io.sqlite_pool import physical_sqlite_close_confirmed
+    from agent_py_agent.agent.io.sqlite_probe import sqlite_connections_locked_out
+
+    def try_generation():
+        with guard.runtime_db_generation_guard(database, exclusive=True, create_intent=False):
+            with sqlite_connections_locked_out(database):
+                return True
+
+    with sqlite_connection_scope(True), ThreadPoolExecutor(1) as pool:
+        with reader.readonly_sqlite_connection(database) as active:
+            with pytest.raises(guard.RuntimeDatabaseDeferred, match="generation_busy"):
+                pool.submit(try_generation).result()
+            assert active.execute("PRAGMA user_version").fetchone() == (1,)
+        assert physical_sqlite_close_confirmed(active._target)
+        assert pool.submit(try_generation).result()
