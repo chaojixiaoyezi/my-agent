@@ -79,20 +79,22 @@ class ReplyLanes:
 
     def _record_error(self, record, finished):
         if not finished.cancelled() and (error := finished.exception()) is not None:
-            self._on_error(record, error, stage='processing', delivery_outcome='unknown')
+            self._on_error(record, error)
 
     def _execute(self, key, lane, record, work):
         with self._lock:
             if self._lanes.get(key) is not lane or self._stop.is_set():
                 return
             lane.running = True
+        returned = False
         try:
             work()
+            returned = True
         finally:
             with self._lock:
                 lane.running = False
                 del lane.jobs[record.stable_id]
-                if lane.jobs and not self._stop.is_set():
+                if lane.jobs and returned and not self._stop.is_set():
                     # 一条完成，再把同会话的下一条排到池尾；不会替一整个会话霸占工位。
                     try:
                         self._submit_head(key, lane)

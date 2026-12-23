@@ -154,3 +154,29 @@ threading.Event().wait(15)
         by_target = {name: {call.body['uuid'] for call in sent if call.path.split('/')[-2] == name}
                      for name in ('om_old-a', 'om_old-b')}
         assert all(len(keys) == 1 for keys in by_target.values()) and len(service.messages) == 2
+
+
+def test_sender_interrupt_reaches_the_background_loop_without_writing_a_sent_receipt(tmp_path, monkeypatch):
+    worker = GatewayReplyDeliveryWorker(GatewayReplyDeliveryStore(tmp_path), poll_response=lambda _: 'ready',
+                                        deliver_response=lambda *_: True)
+    observed = []
+    ended = threading.Event()
+
+    def interrupted(record, *, owner, now, ttl):
+        raise InterruptedError('local sender stopped')
+
+    def note_signal(args):
+        observed.append((args.thread, args.exc_value))
+        ended.set()
+
+    monkeypatch.setattr(worker.store, 'claim', interrupted)
+    monkeypatch.setattr(threading, 'excepthook', note_signal)
+    worker.enqueue(item('signal', 'local'))
+    worker.start()
+    try:
+        assert ended.wait(2)
+    finally:
+        worker.stop()
+    assert len(observed) == 1 and observed[0][0] is worker._thread
+    assert type(observed[0][1]) is InterruptedError and str(observed[0][1]) == 'local sender stopped'
+    assert not worker.store.was_sent('signal')

@@ -1798,7 +1798,8 @@ class GatewayReplyDeliveryWorker(
         self._hub_subscriptions = {}
         self._state_lock = threading.Lock()
         self._run_lock = threading.Lock()
-        self._lanes = ReplyLanes(self._state_lock, self._stop, self._log_record_error)
+        self._send_signals = deque()
+        self._lanes = ReplyLanes(self._state_lock, self._stop, self._send_error)
         self._thread: threading.Thread | None = None
         self._cleanup_thread: threading.Thread | None = None
         self._initial_controls: list[PendingGatewayReply] = []
@@ -2276,6 +2277,8 @@ class GatewayReplyDeliveryWorker(
         try:
             while True:
                 self._wake.clear()
+                if self._send_signals:
+                    raise self._send_signals.popleft()
                 if self._stop.is_set():
                     break
                 # LLM: 单轮意外异常（例如持续落盘失败时 release_claim 抛错）不能让投递线程静默退出——
@@ -2299,12 +2302,23 @@ class GatewayReplyDeliveryWorker(
                     self._process_ready_records(initial_controls, time.time())
                 self._wake.wait(max(0.0, next_poll_at - monotonic()))
         finally:
+            self._stop.set()
+            with self._state_lock:
+                self._lanes.stop_locked()
             with self._run_lock:
                 for _, subscription in self._hub_subscriptions.values():
                     subscription.close()
                 self._hub_subscriptions.clear()
 
             self.store.close()
+
+    def _send_error(self, record, exc):
+        # 旧投递循环明确放行停止信号和 BaseException；守护池也要把它们交回原线程。
+        if isinstance(exc, InterruptedError) or not isinstance(exc, Exception):
+            self._send_signals.append(exc)
+            self._wake.set()
+        else:
+            self._log_record_error(record, exc, stage="processing", delivery_outcome="unknown")
 
     def _log_record_error(self, record: PendingGatewayReply, exc: BaseException, *, stage: str, delivery_outcome: str) -> None:
         """每项每拍最多一次尝试；复用原日志限频，不保存无界坏项字典或异常正文。"""
