@@ -2534,7 +2534,7 @@ def _background_active_turn_tool_calls(
 
     if killed:
         # 上一步被强杀：不管由哪条唤醒接着做，它做过的都要让这一步看到；核对时有、现在读不到的，如实记为没读全。
-        own, before = _background_active_turn_tool_calls(request, context, scheduled), killed_step_carry(killed, request.task_id)
+        own, before = _background_active_turn_tool_calls(request, context, scheduled), killed_step_carry(killed)
         known = {row["operation_id"] for row in before.records if "operation_id" in row}
         lost = [{"source": "killed_step", "error_type": "records_missing"}] if set(killed["operations"]) - known else []
         return CarriedToolCallRead([*before.records, *(row for row in own.records if row.get("operation_id") not in known)],
@@ -2558,12 +2558,12 @@ def _background_active_turn_tool_calls(
 
 
 # 函数用途: 读被强杀的一步做过的工具；核对执行账和告诉下一步用的是同一份。
-def killed_step_carry(told: dict, task_id: str) -> object:
+def killed_step_carry(told: dict) -> object:
     from ..memory_archive.compact_tool_output_refs import CarriedToolCallRead
 
     root = Path(told["root"]).expanduser().resolve(strict=False)
     try:
-        return _request_scoped_carry(root, told["requests"]) if told["requests"] else _legacy_task_carry(root, task_id)
+        return _request_scoped_carry(root, told["requests"])
     except (RuntimeError, ValueError) as exc:
         return CarriedToolCallRead(unreadable_sources=({"source": "active_turn_carry", "error_type": type(exc).__name__},))
 

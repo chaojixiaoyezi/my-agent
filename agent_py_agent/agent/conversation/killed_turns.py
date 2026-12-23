@@ -33,7 +33,7 @@ def _hand_back(agent, repo, step, waiting) -> dict:
 
     # 接着做的可能是这条唤醒，也可能是目标、进度或者刚到的另一条。读这些记录的地方随执行账一起交下去，谁接着做都看得到。
     told = _where_the_work_is_recorded(agent, step["task_id"], waiting)
-    records = killed_step_carry(told, step["task_id"]).records if told else ()
+    records = killed_step_carry(told).records if told else ()
     facts = {row["operation_id"]: {"status": row["tool_operation_status"], "operation_type": row["tool"]}
              for row in records if "operation_id" in row}
     return repo.recover_recorded_active_turn_attempt(
@@ -43,13 +43,12 @@ def _hand_back(agent, repo, step, waiting) -> dict:
 
 
 def _where_the_work_is_recorded(agent, task_id: str, waiting) -> dict:
-    """做过的工具记在任务目录和提问编号下面；编号写在这个任务还没处理的唤醒里。"""
-    from .runtime import _background_active_turn_request_ids, _background_task_continuation_fields
+    """做过的工具记在任务目录里，按提问编号分：编号写在这个任务还没处理的唤醒里；目标和进度没有编号，记在任务编号下面。"""
+    from .runtime import _background_active_turn_request_ids
 
-    store, told = agent.conversation_store, {}
-    for signal in waiting:
-        if signal.root_task_id == task_id:
-            _objective, root, _error = _background_task_continuation_fields(store, signal.thread_id, task_id)
-            ids = _background_active_turn_request_ids(SimpleNamespace(wake_signal={"metadata": signal.metadata}))
-            told = {"root": root or told.get("root", ""), "requests": list(dict.fromkeys((*told.get("requests", ()), *ids)))}
-    return told if told.get("root") else {}
+    link, _damaged = agent.conversation_store.tasks.load_report(task_id)
+    if link is None or not link.task_path:
+        return {}
+    ids = [name for signal in waiting if signal.root_task_id == task_id
+           for name in _background_active_turn_request_ids(SimpleNamespace(wake_signal={"metadata": signal.metadata}))]
+    return {"root": link.task_path, "requests": list(dict.fromkeys((*ids, task_id)))}

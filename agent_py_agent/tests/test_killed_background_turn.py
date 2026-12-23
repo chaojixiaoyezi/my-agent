@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.conversation import killed_turns
+from agent_py_agent.agent.conversation.goal_runtime import raise_goal_continuation_wake
 from agent_py_agent.cli.gateway_loops import (
     _check_what_the_last_process_left,
     _cleanup_runtime_repositories,
@@ -19,6 +20,7 @@ from agent_py_agent.cli.gateway_process import _recover_gateway_stale_attempts
 from agent_py_agent.tests import test_scheduled_round_after_sudden_death as lives
 
 FINISHED = "subagent_runner_finished"
+GOAL = "thread_goal_continue"
 
 
 def _first_life(root, moment, reason):
@@ -30,8 +32,12 @@ def _first_life(root, moment, reason):
     case.store.messages.append({"thread_id": thread.thread_id, "role": "user", "content": "寄信", "channel": "feishu",
                                 "metadata": {"conversation_request_id": "task-bg"}})
     case.store.tasks.bind({"task_id": "task-bg", "thread_id": thread.thread_id, "goal": "寄信", "status": "active"})
-    case.store.wakes.raise_signal({"thread_id": thread.thread_id, "reason": reason, "root_task_id": "task-bg",
-                                   "metadata": {"conversation_request_id": "task-bg"}})
+    if reason == GOAL:
+        raise_goal_continuation_wake(case.store, case.store.goals.create(
+            {"thread_id": thread.thread_id, "task_id": "task-bg", "objective": "寄信"}))
+    else:
+        case.store.wakes.raise_signal({"thread_id": thread.thread_id, "reason": reason, "root_task_id": "task-bg",
+                                       "metadata": {"conversation_request_id": "task-bg"}})
     case.scheduler.tick()
 
 
@@ -89,6 +95,27 @@ def test_whichever_wake_goes_on_is_told_what_was_done(tmp_path, reason, arrives)
     case.store.wakes.mark_handled(first.wake_signal_id)  # 原来那条还在退避，由后到的这条接着做。
     _later(case)
     assert len(case.model.seen) == 1 and "mail.txt" in case.model.seen[0] and not case.store.wakes.pending()
+    assert (tmp_path / "owners/local/main/mail.txt").read_text(encoding="utf-8") == "第一封\n"
+
+
+@pytest.mark.parametrize("waiting", ["the_goal", "the_goal_and_a_report_of_a_later_question", "nothing_until_later"])
+def test_a_killed_step_of_a_goal_is_told_too(tmp_path, waiting):
+    _die(tmp_path, "tool_done", GOAL)
+    case = lives._open(tmp_path, lives.ANSWER, lives.ANSWER, lives.ANSWER)
+    (goal_wake,) = case.store.wakes.pending()
+    if waiting == "the_goal_and_a_report_of_a_later_question":
+        case.store.messages.append({"thread_id": goal_wake.thread_id, "role": "user", "content": "再查一下", "channel": "feishu",
+                                    "metadata": {"conversation_request_id": "request-2"}})
+        case.store.wakes.raise_signal({"thread_id": goal_wake.thread_id, "reason": FINISHED, "root_task_id": "task-bg",
+                                       "metadata": {"conversation_request_id": "request-2"}})
+    if waiting == "nothing_until_later":
+        case.store.wakes.mark_handled(goal_wake.wake_signal_id)
+    _cleanup_runtime_repositories([case.agent])
+    if waiting == "nothing_until_later":
+        case.store.wakes.raise_signal({"thread_id": goal_wake.thread_id, "reason": "test", "root_task_id": "task-bg"})
+    case.scheduler.tick(now=time.time() + 5)
+    case.scheduler.tick(now=time.time() + 40)
+    assert case.model.seen and "mail.txt" in case.model.seen[0]
     assert (tmp_path / "owners/local/main/mail.txt").read_text(encoding="utf-8") == "第一封\n"
 
 
