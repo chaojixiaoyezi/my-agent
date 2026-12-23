@@ -7722,6 +7722,9 @@ class BackgroundMainAgentScheduler(
     # 租约配置仍在这里归一化，领取、续租和结算由同一 claim 域执行，联测后台及前台共享车道。
     # 函数用途: 组装单 Gateway 的后台消费者、恢复守卫及进程内退避/观测状态。
     def __init__(self, config: dict):
+        from ..user_space import kept_files
+
+        kept_files.declare_writable_process()
         self.runtime = config["runtime"]
         self.store = config["store"]
         self._diagnostics = threading.local()

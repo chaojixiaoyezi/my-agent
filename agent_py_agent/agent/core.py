@@ -596,7 +596,9 @@ class SimpleAgent(
             mark_restart_startup_phase,
             measure_restart_startup,
         )
+        from .user_space import kept_files
 
+        kept_files.declare_writable_process()
         self._skill_learning_service: SkillLearningService | None = None
         self._injected_skill_learning: object = _MISSING_SKILL_LEARNING
         config = _initialize_agent_construction(self, config, root)

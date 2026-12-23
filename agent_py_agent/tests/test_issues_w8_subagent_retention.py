@@ -252,7 +252,9 @@ def test_retirement_rechecks_protection_after_delayed_commit(tmp_path, monkeypat
 
                 # 模拟发布者先完成、队列稳定后另一维护片已覆盖；最终删除门只读复核。
                 stable_at = now - CACHE_TRUST_AGE_SECONDS
-                os.utime(conversation.storage.wake_queue_dir / signal.urgency, (stable_at, stable_at))
+                urgency_dir = conversation.storage.wake_queue_dir / signal.urgency
+                if urgency_dir.exists():
+                    os.utime(urgency_dir, (stable_at, stable_at))
                 assert "child" in hygiene._covered_active_wake_ids(home.owner_home_dir, lambda: False)
         else:
             pins.ids.add("child")

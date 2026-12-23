@@ -119,11 +119,14 @@ _CHECKED_LEGACY_FAMILIES: set[str] = set()
 _NO_LEGACY_ARCHIVE_ROOTS: set[str] = set()
 _CLOSE_HOOKS: list[Callable[[Path | None], None]] = []
 _WRITABLE_PROCESS = False
+_WRITABLE_SCOPE_OVERRIDE: bool | None = None
 
 
 def declare_writable_process() -> None:
     """由网关启动或本机直接运行主入口声明本进程允许首次触碰时切换未标记类。"""
     global _WRITABLE_PROCESS
+    if _WRITABLE_SCOPE_OVERRIDE is False:
+        return
     _WRITABLE_PROCESS = True
 
 
@@ -133,13 +136,17 @@ def is_writable_process() -> bool:
 
 @contextmanager
 def writable_process_scope(enabled: bool = True) -> Iterator[None]:
-    global _WRITABLE_PROCESS
+    global _WRITABLE_PROCESS, _WRITABLE_SCOPE_OVERRIDE
     previous = _WRITABLE_PROCESS
-    _WRITABLE_PROCESS = bool(enabled)
+    prev_override = _WRITABLE_SCOPE_OVERRIDE
+    flag = bool(enabled)
+    _WRITABLE_PROCESS = flag
+    _WRITABLE_SCOPE_OVERRIDE = flag
     try:
         yield
     finally:
         _WRITABLE_PROCESS = previous
+        _WRITABLE_SCOPE_OVERRIDE = prev_override
 
 
 @contextmanager

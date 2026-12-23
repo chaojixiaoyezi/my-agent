@@ -1362,18 +1362,16 @@ def _wake_planning_rev_for_root(root: Path) -> int:
     return planning_dir_revision(root / "wake_queue")
 
 
-def _runtime_db_freshness_nonce(owner_home: Path) -> int:
-    db_path = runtime_db_path(owner_home)
-    for target in (db_path, Path(f"{db_path}-wal")):
-        try:
-            st = target.lstat()
-        except FileNotFoundError:  # absent: runtime.db or WAL sidecar not present on disk
-            continue
-        except OSError:
-            return time.monotonic_ns()
-        if not cache_entry_trustworthy(st.st_mtime_ns):
-            return time.monotonic_ns()
-    return 0
+def _disk_only_wake_dir_signature(directory: Path) -> tuple[Any, ...]:
+    try:
+        info = os.lstat(directory)
+    except FileNotFoundError:  # absent: wake directory not present on disk
+        return ()
+    except OSError:
+        return (("scan_error",),)
+    if not S_ISDIR(info.st_mode):
+        return (("non_dir", int(info.st_mode)),)
+    return _dir_entries_signature(directory, "*.json")
 
 
 def _owner_fact_signature(owner_home: Path) -> tuple[tuple[str, tuple[Any, ...]], ...]:
@@ -1381,12 +1379,12 @@ def _owner_fact_signature(owner_home: Path) -> tuple[tuple[str, tuple[Any, ...]]
 
     parts: list[tuple[str, tuple[Any, ...]]] = []
     parts.append(("process_completions", _dir_entries_signature(process_session_store_root(owner_home, owner_home), "bg-*.json")))
-    store_roots = tuple(_store_roots(owner_home))
+    store_roots = tuple(_store_roots(owner_home, probe_db=False))
     parts.append(("store_roots", tuple(str(root) for root in store_roots)))
     for root in store_roots:
         plan_rev = _wake_planning_rev_for_root(root)
-        parts.append((f"wake_urgent:{root}", (plan_rev, *kept_files.legacy_dir_stat_signature(root / "wake_queue" / "urgent", "*.json"))))
-        parts.append((f"wake_normal:{root}", (plan_rev, *kept_files.legacy_dir_stat_signature(root / "wake_queue" / "normal", "*.json"))))
+        parts.append((f"wake_urgent:{root}", (plan_rev, *_disk_only_wake_dir_signature(root / "wake_queue" / "urgent"))))
+        parts.append((f"wake_normal:{root}", (plan_rev, *_disk_only_wake_dir_signature(root / "wake_queue" / "normal"))))
         parts.append((f"wake_attempts:{root}", _dir_own_signature(root / "wake_queue" / "attempts")))
         parts.append((f"policies:{root}", _dir_entries_signature(root / "progress_policies", "*.json")))
         parts.append((f"messages:{root}", _dir_entries_signature(root / "messages", "*.jsonl")))
@@ -1411,7 +1409,6 @@ def _owner_fact_signature(owner_home: Path) -> tuple[tuple[str, tuple[Any, ...]]
     db_path = runtime_db_path(owner_home)
     for suffix in ("", "-wal", "-shm"):
         parts.append((f"runtime_db{suffix}", _file_signature(Path(f"{db_path}{suffix}"))))
-    parts.append(("runtime_db_fresh", (_runtime_db_freshness_nonce(owner_home),)))
     for suffix in ("", "-wal", "-shm"):
         parts.append((f"data_runtime_db{suffix}", _file_signature(Path(f"{owner_home / 'data/runtime.db'}{suffix}"))))
     return tuple(parts)
@@ -1445,15 +1442,14 @@ def _owner_proof_digest(owner_home: Path) -> tuple[str, int]:
         *(_file_stamp(f"{owner_home}/{name}") for name in _PROOF_FILE_NAMES),
         *(_wal_stamp(f"{owner_home}/{name}-wal") for name in ("runtime.db", "data/runtime.db", "owner_state.sqlite3")),
     ]
-    for root in _store_roots(owner_home):
+    for root in _store_roots(owner_home, probe_db=False):
         plan_rev = _wake_planning_rev_for_root(root)
         parts.append((str(root), _dir_own_signature(root / "messages"), _dir_own_signature(root / "threads"),
                       plan_rev,
-                      kept_files.legacy_dir_stat_signature(root / "wake_queue" / "urgent", "*.json"),
-                      kept_files.legacy_dir_stat_signature(root / "wake_queue" / "normal", "*.json"),
+                      _disk_only_wake_dir_signature(root / "wake_queue" / "urgent"),
+                      _disk_only_wake_dir_signature(root / "wake_queue" / "normal"),
                       *(_entries_stamp(root / name, "", deadline) for name in (
                           "wake_queue/attempts", "progress_policies", "tasks"))))
-    parts.append(_runtime_db_freshness_nonce(owner_home))
     if (owner_home / "memory/curator/state.json").is_file():
         parts.append(_soft_revision(owner_home))
     return hashlib.blake2b(repr(parts).encode("utf-8", "surrogatepass"), digest_size=16).hexdigest(), len(parts)
@@ -2351,14 +2347,15 @@ def _owner_has_hard_facts(
 
 def _owner_runtime_wake_due(owner_home: Path, deadline_out: list[float] | None) -> bool | None:
     path = runtime_db_path(owner_home)
-    in_probe, conn = kept_files.current_readonly_probe_connection(owner_home, scope="user")
+    in_probe, _ = kept_files.current_readonly_probe_connection(owner_home, scope="user")
     if in_probe:
         try:
+            _, conn = kept_files.current_readonly_probe_connection(owner_home, scope="user")
             if conn is None:
                 return False
             deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000.0
             repo = RuntimeRepository(path, read_only=True, existing_only=True)
-            due = repo._runtime_wake_deadline_for_discovery_conn(conn, now=time.time(), deadline=deadline)
+            due = repo.runtime_wake_deadline_for_discovery(now=time.time(), deadline=deadline)
         except (OSError, StoreSchemaNewerError, TypeError, ValueError, RuntimeError, sqlite3.Error) as exc:
             _report_owner_wake_runtime_db_unreadable(owner_home, exc)
             return None
@@ -2511,15 +2508,6 @@ def _memory_read_index_pending(owner_home: Path) -> bool:
 def _has_pending_feedback_review(owner_home: Path) -> bool:
     from .memory_store.promotion import has_pending_memory_feedback_reviews
 
-    in_probe, conn = kept_files.current_readonly_probe_connection(owner_home, scope="user")
-    if in_probe:
-        try:
-            if conn is None:
-                return False
-            return has_pending_memory_feedback_reviews(conn)
-        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
-            _report_owner_wake_runtime_db_unreadable(owner_home, exc)
-            return False
     if not runtime_db_path(owner_home).is_file():
         return False
     try:
@@ -2871,7 +2859,13 @@ def _quiescent_probe_connection(
     if (database is None or database == primary) and not owner_home.is_symlink() and not primary.is_symlink() and primary.is_file():
         in_probe, shared_conn = kept_files.current_readonly_probe_connection(owner_home, scope="user")
         if in_probe and shared_conn is not None:
-            yield shared_conn
+            if shared_conn.in_transaction:
+                shared_conn.execute("ROLLBACK")
+            try:
+                yield shared_conn
+            finally:
+                if shared_conn.in_transaction:
+                    shared_conn.execute("ROLLBACK")
             return
     legacy = owner_home / "data" / "runtime.db"
     # 存量库探针除 SQLite 自身的文件围栏，还要覆盖选库前后根权威出现或更替的窗口。
@@ -5202,12 +5196,14 @@ def _has_unfinished_task_ledger(home, *, deadline_out=None, read=None):
                     _TASK_DISCOVERY_SCANS.popitem(last=False)
 
 
-def _store_roots(owner_home: Path):
+def _store_roots(owner_home: Path, *, probe_db: bool = True):
     seen: set[Path] = set()
     for pattern in _STORE_ROOT_PATTERNS:
         for found in owner_home.glob(pattern):
             seen.add(found)
             yield found
+    if not probe_db:
+        return
     err_cb = _DISCOVERY_DB_ERROR_HANDLER.get()
     try:
         with kept_files.readonly_probe_scope(owner_home, scope="user"):

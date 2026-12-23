@@ -118,9 +118,11 @@ def test_list_shows_structured_rows_with_open_reason_codes(tmp_path):
     assert _run(agent, "/wakes").message == "没有已结案的后台唤醒。"
     known = _quarantined(store, thread_id)
     novel = _quarantined(store, thread_id, code="brand:new_code")
+    from agent_py_agent.tests.kept_helpers import put_kept
+
     broken = store.wakes.raise_signal({"thread_id": thread_id, "reason": "session_task", "summary": "s", "now": 11.0})
     decision = _decision(store, broken)
-    store.storage.wake_signal_path(broken).write_bytes(b"{broken")
+    put_kept(store.storage.wake_signal_path(broken), b"{broken")
     store.wakes.attempts.quarantine(broken.wake_signal_id, decision, now=QUARANTINED_AT)
 
     listing = _run(agent, "/wakes quarantined")
@@ -168,8 +170,10 @@ def test_refusals_change_nothing(tmp_path):
     agent, store, thread_id = _agent(tmp_path)
     archived = _quarantined(store, thread_id)
     assert store.gc_stale_ledger_records(now=QUARANTINED_AT + 30 * 86400.0)["archived_wake_quarantine"] == 1
+    from agent_py_agent.tests.kept_helpers import put_kept
+
     conflicted = _quarantined(store, thread_id)
-    store.storage.wake_signal_path(conflicted).write_text(json.dumps(conflicted.to_dict()), encoding="utf-8")
+    put_kept(store.storage.wake_signal_path(conflicted), json.dumps(conflicted.to_dict()).encode("utf-8"))
 
     cases = {
         "wake-does-not-exist": WAKE_REPLAY_NOT_FOUND,

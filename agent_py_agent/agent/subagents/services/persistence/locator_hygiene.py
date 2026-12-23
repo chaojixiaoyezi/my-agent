@@ -64,6 +64,27 @@ class ProjectionInspectionBudgetExceeded(ValueError):
 # LLM: 只读nofollow普通文件；缺失可显式为空，损坏、链接和非对象均抛错，不能作删除许可。
 # 函数用途: 为发现与维护读取同一投影结构，不写文件或创建目录。
 def read_projection_object(path: Path, *, optional: bool = False, max_bytes: int | None = None) -> dict[str, Any]:
+    from ....user_space import kept_files
+
+    if kept_files.active_ref(path) is not None:
+        try:
+            raw = kept_files.read(path)
+        except FileNotFoundError:  # absent: optional kept projection or wake row is absent
+            if optional:
+                return {}
+            raise
+        context = _ADMIN_RECONCILE.get()
+        if context is not None:
+            budget = context[1]
+            context[2]['bytes'] += len(raw)
+            if budget is not None and budget.exhausted(size=context[2]['bytes']):
+                raise ProjectionInspectionBudgetExceeded('projection inspection byte/deadline budget exhausted')
+        if max_bytes is not None and len(raw) > max_bytes:
+            raise ProjectionInspectionBudgetExceeded("wake entry grew before reading")
+        value = json.loads(raw.decode("utf-8"))
+        if not isinstance(value, dict):
+            raise ValueError("投影必须是JSON对象")
+        return value
     try:
         fd = open_readonly_file_beneath(path.parent, (path.name,))
     except FileNotFoundError:
@@ -398,18 +419,18 @@ def _has_parent_wake(
     for root in roots:
         for kind in ("urgent", "normal", "processing", "dedupe"):
             folder = root / "wake_queue" / kind
+            if folder.is_symlink():
+                return True
             if kept_files.active_dir(folder) is not None:
                 for name in kept_files.listing(folder, "*.json"):
                     checked += 1
                     if checked > _UNTIMED_WAKE_SCAN_MAX_ENTRIES:
                         return True
                     try:
-                        wake = json.loads(kept_files.read(folder / name).decode("utf-8"))
+                        wake = read_projection_object(folder / name)
                     except FileNotFoundError:  # absent: kept wake entry settled concurrently during scan
                         continue
                     except (OSError, ValueError, TypeError):  # keep: unreadable wake row protects candidate projection from premature deletion
-                        return True
-                    if not isinstance(wake, dict):
                         return True
                     if kind == "dedupe" and wake.get("phase") != "prepared":
                         continue
@@ -417,8 +438,7 @@ def _has_parent_wake(
                         continue
                     if _references_ids(wake, ids):
                         return True
-                if not os.path.lexists(folder):
-                    continue
+                continue
             if folder.is_symlink():
                 return True
             if not folder.is_dir():
@@ -523,6 +543,8 @@ def _collect_active_wake_ids(
                     if time_expired is not None and time_expired():
                         return None
                     folder = root / "wake_queue" / kind
+                    if folder.is_symlink():
+                        return None
                     if kept_files.active_dir(folder) is not None:
                         for name in kept_files.listing(folder, "*.json"):
                             if time_expired is not None and time_expired():
@@ -535,18 +557,15 @@ def _collect_active_wake_ids(
                             if checked > _UNTIMED_WAKE_SCAN_MAX_ENTRIES:
                                 return None
                             try:
-                                wake = json.loads(kept_files.read(folder / name).decode("utf-8"))
+                                wake = read_projection_object(folder / name)
                             except FileNotFoundError:  # absent: kept wake entry settled concurrently during scan
                                 continue
-                            if not isinstance(wake, dict):
-                                return None
                             if kind == "dedupe" and wake.get("phase") != "prepared":
                                 continue
                             if str(wake.get("status", "pending")) in {"consumed", "acked", "acknowledged", "cancelled"}:
                                 continue
                             _collect_wake_refs(wake, ref_ids)
-                        if not os.path.lexists(folder):
-                            continue
+                        continue
                     if folder.is_symlink():
                         return None
                     if not folder.is_dir():
@@ -747,11 +766,11 @@ def _read_wake_entry(directory: Path, folder: str, name: str, kind: str, work) -
 
     path = directory / name
     if kept_files.active_ref(path) is not None:
-        found = kept_files.read_with_stat(path)
-        if found is None:
+        try:
+            st = kept_files.stat(path)
+        except FileNotFoundError:  # absent: kept wake entry vanished before read
             work.stage("DELETE FROM wake_cover_entries WHERE folder=? AND name=?", (folder, name))
             return True
-        raw_bytes, st = found
         size = st.st_size
         signature = f"kept:{st.revision}:{st.st_size}:{st.st_mtime_ns}"
         if work.budget is not None and size > work.budget.max_bytes:
@@ -761,8 +780,12 @@ def _read_wake_entry(directory: Path, folder: str, name: str, kind: str, work) -
         else:
             work.usage["bytes"] += size
             try:
-                parsed = json.loads(raw_bytes.decode("utf-8"))
-                value = _wake_cover_value(parsed, kind) if isinstance(parsed, dict) else _WAKE_COVER_UNKNOWN
+                value = _wake_cover_value(read_projection_object(path, max_bytes=size), kind)
+            except FileNotFoundError:  # absent: kept wake entry vanished concurrently during read
+                work.stage("DELETE FROM wake_cover_entries WHERE folder=? AND name=?", (folder, name))
+                return True
+            except (OSError, ProjectionInspectionBudgetExceeded):
+                value = _WAKE_COVER_RETRY
             except (ValueError, TypeError, RecursionError):
                 value = _WAKE_COVER_UNKNOWN
         try:
@@ -951,7 +974,9 @@ def _advance_wake_folder(conn, owner_home: Path, parts: tuple[str, ...], kind: s
     from ....user_space.directory_paging import directory_page
 
     folder, directory = "/".join(parts), owner_home.joinpath(*parts)
-    if kind != "workspaces" and kept_files.active_dir(directory) is not None and not os.path.lexists(directory):
+    if directory.is_symlink():
+        return "protect"
+    if kind != "workspaces" and kept_files.active_dir(directory) is not None:
         return _advance_kept_wake_folder(conn, directory, folder, kind, work, verify_only=verify_only)
     row = conn.execute("SELECT identity, cursor, sweep, start_sig, covered_sig, covered_at FROM wake_cover_folders "
                        "WHERE folder=?", (folder,)).fetchone()

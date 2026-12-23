@@ -9,6 +9,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from functools import wraps
+from pathlib import Path
 
 from ..common.strict_json import load_strict_json
 from ..owner_activity_index import next_hint_revision
@@ -216,6 +217,11 @@ class RuntimeInputLifecycleMixin:
 
     def runtime_wake_deadline_for_discovery(self, *, now, deadline):
         """已有可领取字条时返回本拍时刻，其余用同一只读快照核算下一期限。"""
+        from ..user_space import kept_files
+
+        in_probe, shared_conn = kept_files.current_readonly_probe_connection(Path(self.db_path).parent, scope="user")
+        if in_probe and shared_conn is not None:
+            return self._runtime_wake_deadline_for_discovery_conn(shared_conn, now=now, deadline=deadline)
         with self._runtime_read_snapshot(deadline=deadline) as conn:
             return self._runtime_wake_deadline_for_discovery_conn(conn, now=now, deadline=deadline)
 

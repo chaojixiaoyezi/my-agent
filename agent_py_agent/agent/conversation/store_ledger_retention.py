@@ -1024,6 +1024,7 @@ def _monitor_apply(scope, job, since):
                         path.name + '.lock',
                         current=scope.now,
                         confirm=lambda st, i=i: (job[4 + i] == [0, 0, 0, 0, 0] or _monitor_mark(st) == job[4 + i]) and st.st_size == 0,
+                        data_exists=lambda p=path: scope.entry_info(p) is not None,
                     ):
                         scope.result['deleted_items'] += 1
                 finally:
