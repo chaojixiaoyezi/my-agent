@@ -219,7 +219,14 @@ class _ConnectionScope:
     entries: OrderedDict[_ScopeKey, _ConnectionEntry] = field(default_factory=OrderedDict)
     # 同线程嵌套借用只能短开。空闲项仅记录停放键，不持裸连接。
     reads: OrderedDict[tuple, _ReadSlot] = field(default_factory=OrderedDict)
+    directories: OrderedDict[tuple, os.stat_result] = field(default_factory=OrderedDict)
     uncached: dict[int, sqlite3.Connection] = field(default_factory=dict, init=False)
+
+    def remember_directory(self, key, info):
+        self.directories[key] = info
+        self.directories.move_to_end(key)
+        if len(self.directories) > _SQLITE_SCOPE_MAX_CONNECTIONS_COUNT:
+            self.directories.popitem(last=False)
 
 
 _SQLITE_ACTIVE_SCOPE: ContextVar[_ConnectionScope | None] = ContextVar("sqlite_connection_scope", default=None)
@@ -450,6 +457,7 @@ def _close_scope(scope: _ConnectionScope) -> None:
     scope.uncached.clear()
     readers = tuple(scope.reads.values())
     scope.reads.clear()
+    scope.directories.clear()
     first_error = None
     for conn in (*connections, *readers):
         try:
@@ -750,7 +758,7 @@ def rebuild_damaged_projection(path: Path, error: BaseException, rebuild_project
 @contextmanager
 def scoped_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3.Connection],
                       *, rebuild_projection=False, admission_wait_seconds=None, shared=None,
-                      prepare=None, database_deadline: float | None = None) -> Iterator[sqlite3.Connection]:
+                      prepare=None, database_deadline: float | None = None, scope_tag=None) -> Iterator[sqlite3.Connection]:
     """每条物理连接只登记一次代次门；可重建投影显式提供canonical来源身份回调。
 
     回调缺失/返回假值不准建空候选；普通权威数据库仍必须证明全部记录无损。
@@ -799,7 +807,7 @@ def scoped_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3
     def borrow(checked: bool = False):
         return scoped_guarded_connection(path, read_only, guarded_connect, shared=shared,
                                          prepare=prepare, admission_wait_seconds=admission_wait_seconds,
-                                         _recovery_checked=checked)
+                                         _recovery_checked=checked, scope_tag=scope_tag)
 
     if prepare is None:
         with borrow(recovery_clear) as conn:
@@ -991,7 +999,9 @@ def _projection_slot(scope, key):
                 discard_projection_reader(old.parked)
                 break
         else:
-            return None
+            # 写项已占满但已经结束事务时，交还一条闲置项，避免此后每次读都重新开库。
+            if scope.owner is not None or not evict_idle_scope_connection(None):
+                return None
     # 只有网关的只读车道按路径、额度类别和打开模式共用。普通作用域仍有自己的唯一停放键。
     tag = (sqlite_lane_read_scope, *key[1:]) if scope is _LANE_READ_SCOPE.get() else object()
     slot = _ReadSlot((key[0], True, tag))
@@ -1055,7 +1065,7 @@ def projection_writer_lease(path, *, timeout, opener):
     def prepare(db):
         db.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}").close()
 
-    with scoped_guarded_connection(path, False, guarded, shared=opener, prepare=prepare,
+    with scoped_guarded_connection(path, False, guarded, scope_tag=opener, prepare=prepare,
                                    admission_wait_seconds=timeout) as db:
         yield db
 
@@ -1095,7 +1105,7 @@ def scoped_projection_read(path, connect, *, generation):
 @contextmanager
 def scoped_guarded_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3.Connection],
                               *, shared=None, prepare=None, admission_wait_seconds=None,
-                              _recovery_checked: bool = False) -> Iterator[sqlite3.Connection]:
+                              _recovery_checked: bool = False, scope_tag=None) -> Iterator[sqlite3.Connection]:
     """为已有代次门的工厂选择原请求缓存、短连接和结构错误清理；shared 与 prepare 见 scoped_connection（S3-11a/b）。"""
     if not _recovery_checked and runtime_db_recovery_pending(path) and not runtime_db_exclusive_owned(path):
         retire_idle_runtime_connections(path)
@@ -1105,9 +1115,10 @@ def scoped_guarded_connection(path: Path, read_only: bool, connect: Callable[[],
         if shared is not None:
             connect = _shared_connector(Path(os.path.abspath(path)), read_only, shared, connect)
         if scope is not None and _scope_owned(scope):
-            # 停放开启方已有固定超时合同；其余工厂按打开预算隔离，避免零等待维护借到长等待连接。
+            # 每次借用都重新设忙等的工厂可按开启方复用，不必跨请求保留。独立预算仍按原超时隔离。
+            tag = shared if shared is not None else scope_tag
             key = _GuardedKey(scope.pid, scope.thread_id, Path(os.path.abspath(path)), read_only,
-                              shared, admission_wait_seconds if shared is None else None)
+                              tag, admission_wait_seconds if tag is None else None)
             with _scope_connection(scope, key, connect) as conn:
                 if prepare is not None:
                     _prepare_borrow(conn, prepare)

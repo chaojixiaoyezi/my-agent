@@ -164,13 +164,46 @@ def test_segment_index_independent_commits_share_connection(database, opens):
         assert len(opens) <= 1
 
 
-def test_history_ledger_independent_writes_reuse_between_steps(database, opens):
+def test_history_ledger_independent_writes_reuse_in_request(database, opens):
     from types import SimpleNamespace
 
     from agent_py_agent.agent.gateway_parts.history_ledger import GatewayHistoryLedger
 
     ledger = GatewayHistoryLedger(SimpleNamespace(storage=SimpleNamespace(root=database.parent)))
-    for durable in (False, True):
-        with ledger.connection(durable=durable) as db:
-            assert db.execute("PRAGMA synchronous").fetchone()[0] == (2 if durable else 1)
-    assert len(opens) == 1
+    from agent_py_agent.agent.io.sqlite_pool import physical_sqlite_close_confirmed
+
+    with sqlite_connection_scope(True):
+        for durable, timeout in ((False, 2.0), (True, 1.0)):
+            with ledger.connection(durable=durable, sqlite_timeout=timeout) as db:
+                assert db.execute("PRAGMA synchronous").fetchone()[0] == (2 if durable else 1)
+                assert db.execute("PRAGMA busy_timeout").fetchone()[0] == int(timeout * 1000)
+        assert len(opens) == 1
+    assert physical_sqlite_close_confirmed(opens[0])
+
+
+def test_projection_writer_verifies_parent_once_then_rejects_link(database, monkeypatch):
+    from agent_py_agent.agent.gateway_parts.recovery_pending_index import private_projection_connection
+    from agent_py_agent.agent.io import readonly_sqlite as reader
+
+    path = database.parent / "state" / "events.sqlite3"
+    with private_projection_connection(path) as db:
+        db.execute("PRAGMA user_version=7")
+    observations = []
+    original = reader._chain_level_stat
+
+    def observe(directory, parent):
+        observations.append(directory)
+        return original(directory, parent)
+
+    with sqlite_connection_scope(True):
+        with private_projection_connection(path) as db:
+            assert db.execute("PRAGMA user_version").fetchone() == (7,)
+        monkeypatch.setattr(reader, "_chain_level_stat", observe)
+        with private_projection_connection(path) as db:
+            assert db.execute("PRAGMA user_version").fetchone() == (7,)
+        assert not observations
+        moved = database.parent.rename(database.parent.with_name("moved"))
+        database.parent.symlink_to(moved, target_is_directory=True)
+        with pytest.raises((OSError, ValueError)):
+            with private_projection_connection(path):
+                pytest.fail("写连接不能沿链接回到原目录")

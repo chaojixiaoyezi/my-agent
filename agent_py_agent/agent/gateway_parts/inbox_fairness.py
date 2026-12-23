@@ -217,7 +217,7 @@ def _connect(
     read_deadline: float | None = None,
 ):
     from ..io.readonly_sqlite import (
-        _projection_directory,
+        projection_writer_directory,
         _regular_identity,
         readonly_sqlite_connection,
     )
@@ -261,7 +261,7 @@ def _connect(
         deadline = min(deadline, armed.deadline)
     for _ in range(2):
         check_io_deadline(deadline)
-        with _projection_directory(path) as (_, verify):
+        with projection_writer_directory(path) as (_, verify):
             identity = _hot_identity(path, accept_birth_wait=create)
             if identity is not None:
                 for suffix in ("-journal", "-wal", "-shm"):

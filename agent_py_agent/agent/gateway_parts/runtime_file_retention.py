@@ -42,6 +42,7 @@ from ..io.readonly_sqlite import (
     _projection_directory,
     _regular_identity,
     _verify_sidefiles,
+    projection_writer_directory,
     readonly_sqlite_connection,
 )
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
@@ -933,7 +934,7 @@ def _segment_index(paths, *, write=False, deadline=None, wait_for_index: bool = 
         check_io_deadline(deadline)
         return
     os.close(open_directory_beneath(paths.root, ("archive",), create=True, require_dir_fd=True))
-    with _projection_directory(index, read_only=True, require_private_directory=False) as (parent, verify):
+    with projection_writer_directory(index, read_only=True, require_private_directory=False) as (parent, verify):
         _verify_sidefiles(index, transient_unlinked=True)
         identity = _regular_identity(index, require_owner=True)
         if identity is None:

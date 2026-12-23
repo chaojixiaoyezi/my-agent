@@ -398,7 +398,7 @@ class GatewayHistoryLedger:
             while True:
                 cm = scoped_connection(
                     self.path, False, connect, admission_wait_seconds=sqlite_timeout,
-                    shared=(type(self).__qualname__, "write") if os.name == "posix" else None,
+                    scope_tag=(type(self).__qualname__, "write") if os.name == "posix" else None,
                     prepare=prepare,
                 )
                 conn = None

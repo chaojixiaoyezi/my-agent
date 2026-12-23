@@ -1002,6 +1002,7 @@ class RuntimeRepository(
                         conn.rollback()
                     except Exception as cleanup:
                         error.sqlite_cleanup_error = cleanup
+                        raise error from cleanup
                     raise
         except BaseException as error:
             self._observe_runtime_db_error(error, identity)

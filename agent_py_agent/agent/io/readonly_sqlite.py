@@ -274,6 +274,49 @@ def _projection_directory(
             os.close(held)
 
 
+@contextmanager
+def projection_writer_directory(path: Path, *, read_only=False, require_private_directory=True):
+    """写租期在同一作用域内复用已核验的父目录身份。每次用自己的目录 FD，不跨调用保留句柄。"""
+    from .sqlite_scope import current_projection_scope
+
+    scope = current_projection_scope() if os.name == "posix" else None
+    key = path.parent, read_only, require_private_directory
+    expected = scope.directories.get(key) if scope is not None else None
+    if expected is not None:
+        try:
+            descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            # 目录已删除时仍由原创建路径决定能否重建。
+            descriptor = None
+        if descriptor is not None:
+            try:
+                def current():
+                    info = os.fstat(descriptor)
+                    return (_same_chain_level(info, expected) and info.st_mode == expected.st_mode
+                            and info.st_gid == expected.st_gid
+                            and _directory_real_path(descriptor) == os.fsencode(path.parent))
+
+                def verify():
+                    if not current():
+                        raise ValueError("projection parent identity or trust changed")
+
+                if current():
+                    scope.directories.move_to_end(key)
+                    yield descriptor, verify
+                    return
+            finally:
+                os.close(descriptor)
+        scope.directories.pop(key, None)
+    with _projection_directory(path, read_only=read_only,
+                               require_private_directory=require_private_directory) as (descriptor, verify):
+        initial = os.fstat(descriptor) if scope is not None and descriptor is not None else None
+        yield descriptor, verify
+        if (initial is not None and initial.st_uid == os.geteuid()
+                and not initial.st_mode & (0o077 if require_private_directory else 0o022)
+                and _directory_real_path(descriptor) == os.fsencode(path.parent)):
+            scope.remember_directory(key, initial)
+
+
 # LLM: 只读门不改权限；把“目录对组/其他用户开放、须属主写端收紧”与一般访问拒绝分开，调用方才能给出可执行的下一步。
 # 类用途: 投影父目录权限过宽、需由属主修复为 0700 时抛出的类型化拒绝（仍是 PermissionError）。
 class ProjectionPermissionRepairRequired(PermissionError):

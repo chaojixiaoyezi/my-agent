@@ -25,6 +25,7 @@ from ..io.readonly_sqlite import (
     _regular_file_stat,
     _regular_identity,
     projection_read_failure,
+    projection_writer_directory,
     readonly_sqlite_connection,
 )
 from ..io.sqlite_connection import TrackedSQLiteConnection, sqlite_error_details
@@ -384,7 +385,7 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
         lock_options = {"deadline_s": deadline} if blocking and deadline is not None else {}
         directory_options = {"read_only": True} if existing_parent else {}
         lock_attempts: list[int] = []
-        with _wait_observed_on_failure(path, asked, lambda: granted is not None), _projection_directory(
+        with _wait_observed_on_failure(path, asked, lambda: granted is not None), projection_writer_directory(
                 path, **directory_options) as (parent_fd, verify), locked_json_path(
                 path, blocking=blocking, **lock_options,
                 birth_commit=(lambda _: _existing_parent_lock(path, parent_fd, verify)) if existing_parent
