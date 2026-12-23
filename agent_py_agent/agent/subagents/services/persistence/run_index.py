@@ -770,9 +770,9 @@ def _ensure_run_migrated(owner_root: Path, root_key: str, family_name: str, work
                     )
             _ensure_runtime_meta_in_tx(conn, root_key, workspace)
             conn.execute(
-                "INSERT INTO kept_families(family, enabled, updated_at) VALUES (?, 1, ?) "
-                "ON CONFLICT(family) DO UPDATE SET enabled=1, updated_at=excluded.updated_at",
-                (family_name, time.time()),
+                "INSERT INTO kept_families(family, enabled, changes) VALUES (?, 1, 0) "
+                "ON CONFLICT(family) DO UPDATE SET enabled=1",
+                (family_name,),
             )
         _finalize_run_migration(owner_root, family_name, workspace, legacy_path, imported_sig)
         return
@@ -787,9 +787,9 @@ def _ensure_run_migrated(owner_root: Path, root_key: str, family_name: str, work
             _write_run_snapshot_into_conn(conn, root_key, snapshot)
         _ensure_runtime_meta_in_tx(conn, root_key, workspace)
         conn.execute(
-            "INSERT INTO kept_families(family, enabled, updated_at) VALUES (?, 1, ?) "
-            "ON CONFLICT(family) DO UPDATE SET enabled=1, updated_at=excluded.updated_at",
-            (family_name, time.time()),
+            "INSERT INTO kept_families(family, enabled, changes) VALUES (?, 1, 0) "
+            "ON CONFLICT(family) DO UPDATE SET enabled=1",
+            (family_name,),
         )
     # HOOK: kept_files.after_commits — 嵌套事务外层尚未提交时，不得提前置内存就绪标记或删除旧索引文件。
     if not nested:

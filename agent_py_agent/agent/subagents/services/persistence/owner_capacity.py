@@ -66,6 +66,7 @@ from .run_index import (
     CAPACITY_INVENTORY_CONTRIBUTORS,
     SubagentRunIndex,
     SubagentRunIndexUnavailable,
+    _reparse_point,
     has_capacity_inventory_index,
 )
 
@@ -310,28 +311,176 @@ def _workspace_key(workspace: str | Path) -> str:
     return str(Path(workspace).resolve())
 
 
+OWNER_CAPACITY_V2_DATABASE_NAME = "capacity.v2.sqlite3"
 _CAP_FAMILY_NAME = "owner_capacity_index"
 _CAP_ENABLED_ROOTS: set[str] = set()
-_CAP_INDEX_MAP = {
-    "projects_capacity_unproven": "idx_cap_projects_unproven",
-    "occupancy_capacity_active_key": "idx_cap_occupancy_active_key",
-    "occupancy_active": "idx_cap_occupancy_active",
-    "occupancy_intents": "idx_cap_occupancy_intents",
-    "occupancy_tombstones": "idx_cap_occupancy_tombstones",
-}
-_CAP_TABLE_MAP = {
-    "projects": "cap_projects",
-    "occupancy": "cap_occupancy",
-    "active_total": "cap_active_total",
-    "residual_total": "cap_residual_total",
-    "coverage": "cap_coverage",
-    "capacity_maintenance_progress": "cap_maintenance_progress",
-    "meta": "cap_meta",
-}
-_CAP_SQL_TOKEN_RE = re.compile(
-    r"\b(" + "|".join(sorted((*_CAP_INDEX_MAP, *_CAP_TABLE_MAP), key=len, reverse=True)) + r")\b"
-)
-_CAP_SQL_LITERAL_SPLIT_RE = re.compile(r"('(?:''|[^'])*')")
+
+_UNIFIED_CAP_SCHEMA_DDL = """
+CREATE TABLE IF NOT EXISTS cap_projects (
+    path TEXT PRIMARY KEY,
+    generation TEXT NOT NULL,
+    complete INTEGER NOT NULL DEFAULT 0,
+    after_run TEXT NOT NULL DEFAULT '',
+    retirement_registered INTEGER NOT NULL DEFAULT 0,
+    issue TEXT NOT NULL DEFAULT '',
+    capacity_slots INTEGER,
+    capacity_seeded INTEGER NOT NULL DEFAULT 0,
+    inventory_after INTEGER NOT NULL DEFAULT 0,
+    inventory_slots INTEGER NOT NULL DEFAULT 0,
+    inventory_complete_basis INTEGER NOT NULL DEFAULT 0,
+    prune_epoch INTEGER NOT NULL DEFAULT 0,
+    pruned_version_floor INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_cap_projects_incomplete ON cap_projects(complete, path);
+CREATE INDEX IF NOT EXISTS idx_cap_projects_retirement ON cap_projects(path) WHERE retirement_registered=1;
+CREATE INDEX IF NOT EXISTS idx_cap_projects_unproven ON cap_projects(path) WHERE capacity_slots IS NULL;
+CREATE TABLE IF NOT EXISTS cap_occupancy (
+    project TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    active INTEGER NOT NULL,
+    generation TEXT NOT NULL,
+    intent TEXT,
+    version INTEGER NOT NULL DEFAULT 0,
+    intent_pid INTEGER NOT NULL DEFAULT 0,
+    intent_at REAL NOT NULL DEFAULT 0,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    tombstone_at REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY(project, run_id)
+);
+CREATE INDEX IF NOT EXISTS idx_cap_occupancy_active ON cap_occupancy(active, project, run_id);
+CREATE INDEX IF NOT EXISTS idx_cap_occupancy_intents ON cap_occupancy(project, run_id) WHERE intent IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_cap_occupancy_active_key ON cap_occupancy(project, run_id) WHERE active=1;
+CREATE INDEX IF NOT EXISTS idx_cap_occupancy_tombstones ON cap_occupancy(deleted, tombstone_at) WHERE deleted=1;
+CREATE TABLE IF NOT EXISTS cap_active_total (
+    only_row INTEGER PRIMARY KEY CHECK(only_row=1),
+    value INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cap_residual_total (
+    only_row INTEGER PRIMARY KEY CHECK(only_row=1),
+    value INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cap_coverage (
+    only_row INTEGER PRIMARY KEY CHECK(only_row=1),
+    complete INTEGER NOT NULL,
+    verified_after TEXT NOT NULL,
+    discovery_generation TEXT NOT NULL DEFAULT '',
+    discovery_cursor TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS cap_maintenance_progress (
+    only_row INTEGER PRIMARY KEY CHECK(only_row=1),
+    after_project TEXT NOT NULL,
+    retry_pass INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS cap_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cap_ledger (
+    only_row INTEGER PRIMARY KEY CHECK(only_row=1),
+    payload TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS trg_cap_occupancy_active_ins
+AFTER INSERT ON cap_occupancy WHEN NEW.active=1
+BEGIN
+    UPDATE cap_active_total SET value=value+1 WHERE only_row=1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_cap_occupancy_active_del
+AFTER DELETE ON cap_occupancy WHEN OLD.active=1
+BEGIN
+    UPDATE cap_active_total SET value=value-1 WHERE only_row=1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_cap_occupancy_active_upd
+AFTER UPDATE OF active ON cap_occupancy WHEN OLD.active!=NEW.active
+BEGIN
+    UPDATE cap_active_total SET value=value+NEW.active-OLD.active WHERE only_row=1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_cap_projects_residual_ins
+AFTER INSERT ON cap_projects WHEN coalesce(NEW.capacity_slots, 0) > 0
+BEGIN
+    UPDATE cap_residual_total SET value=value+NEW.capacity_slots WHERE only_row=1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_cap_projects_residual_del
+AFTER DELETE ON cap_projects WHEN coalesce(OLD.capacity_slots, 0) > 0
+BEGIN
+    UPDATE cap_residual_total SET value=value-OLD.capacity_slots WHERE only_row=1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_cap_projects_residual_upd
+AFTER UPDATE OF capacity_slots ON cap_projects
+WHEN coalesce(OLD.capacity_slots, 0) != coalesce(NEW.capacity_slots, 0)
+BEGIN
+    UPDATE cap_residual_total
+    SET value=value+coalesce(NEW.capacity_slots, 0)-coalesce(OLD.capacity_slots, 0)
+    WHERE only_row=1;
+END;
+"""
+
+_LEGACY_CAP_SCHEMA_DDL = """
+PRAGMA auto_vacuum=INCREMENTAL;
+CREATE TABLE IF NOT EXISTS projects (
+    path TEXT PRIMARY KEY, generation TEXT NOT NULL, complete INTEGER NOT NULL DEFAULT 0,
+    after_run TEXT NOT NULL DEFAULT '', retirement_registered INTEGER NOT NULL DEFAULT 0,
+    issue TEXT NOT NULL DEFAULT '',
+    capacity_slots INTEGER,
+    capacity_seeded INTEGER NOT NULL DEFAULT 0,
+    inventory_after INTEGER NOT NULL DEFAULT 0,
+    inventory_slots INTEGER NOT NULL DEFAULT 0,
+    inventory_complete_basis INTEGER NOT NULL DEFAULT 0,
+    prune_epoch INTEGER NOT NULL DEFAULT 0,
+    pruned_version_floor INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS projects_incomplete ON projects(complete, path);
+CREATE INDEX IF NOT EXISTS projects_retirement_registered ON projects(path) WHERE retirement_registered=1;
+CREATE INDEX IF NOT EXISTS projects_capacity_unproven ON projects(path) WHERE capacity_slots IS NULL;
+CREATE TABLE IF NOT EXISTS occupancy (
+    project TEXT NOT NULL, run_id TEXT NOT NULL, active INTEGER NOT NULL,
+    generation TEXT NOT NULL, intent TEXT,
+    version INTEGER NOT NULL DEFAULT 0,
+    intent_pid INTEGER NOT NULL DEFAULT 0,
+    intent_at REAL NOT NULL DEFAULT 0,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    tombstone_at REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY(project, run_id)
+);
+CREATE INDEX IF NOT EXISTS occupancy_active ON occupancy(active, project, run_id);
+CREATE INDEX IF NOT EXISTS occupancy_intents ON occupancy(project, run_id) WHERE intent IS NOT NULL;
+CREATE INDEX IF NOT EXISTS occupancy_capacity_active_key ON occupancy(project, run_id) WHERE active=1;
+CREATE INDEX IF NOT EXISTS occupancy_tombstones ON occupancy(deleted, tombstone_at) WHERE deleted=1;
+CREATE TABLE IF NOT EXISTS active_total (
+    only_row INTEGER PRIMARY KEY CHECK(only_row=1), value INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS residual_total (
+    only_row INTEGER PRIMARY KEY CHECK(only_row=1), value INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS coverage (
+    only_row INTEGER PRIMARY KEY CHECK(only_row=1), complete INTEGER NOT NULL,
+    verified_after TEXT NOT NULL, discovery_generation TEXT NOT NULL DEFAULT '',
+    discovery_cursor TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS capacity_maintenance_progress (
+    only_row INTEGER PRIMARY KEY CHECK(only_row=1), after_project TEXT NOT NULL,
+    retry_pass INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+PRAGMA user_version=4;
+"""
+
+
+def _install_unified_cap_schema(db) -> None:
+    db.executescript(_UNIFIED_CAP_SCHEMA_DDL)
+    _ensure_cap_singletons_in_tx(db)
+
+
+def install_legacy_cap_schema(db: sqlite3.Connection) -> None:
+    """仅供 1208 回滚导出建旧无前缀 capacity 表结构，主路径不调用。"""
+    db.executescript(_LEGACY_CAP_SCHEMA_DDL)
+
+
+def _cap_file_stat_sig(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        st = path.lstat()
+    except FileNotFoundError:  # absent: 该旧容量文件尚未创建或已被清理。
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
 
 def _owner_root_for_capacity_dir(directory: Path) -> Path | None:
@@ -364,19 +513,19 @@ def _is_cap_lazy_empty(directory: Path) -> bool:
         return False
     if _is_cap_family_marked(owner_root):
         return False
-    if os.path.exists(directory / _CapacityIndex.filename) or os.path.exists(directory / _LEDGER_NAME):
+    if os.path.exists(directory / OWNER_CAPACITY_DATABASE_NAME) or os.path.exists(directory / _LEDGER_NAME):
         return False
     workspaces_dir = owner_root / "workspaces"
     try:
         with os.scandir(workspaces_dir) as entries:
             for entry in entries:
-                if entry.is_symlink() or (getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0) & 0x400):
+                if entry.is_symlink() or _reparse_point(entry.stat(follow_symlinks=False)):
                     return False
                 if entry.is_dir(follow_symlinks=False) and os.path.lexists(os.path.join(entry.path, "subagents")):
                     return False
-    except FileNotFoundError:
+    except FileNotFoundError:  # absent: 该 owner 尚未创建任何 workspaces 目录。
         pass
-    except OSError:
+    except OSError:  # keep: 目录无法扫描时保守退出懒空态并走完整检查。
         return False
     return True
 
@@ -391,18 +540,8 @@ def _clear_cap_enabled_cache(root: Path | None = None) -> None:
 kept_files.register_close_hook(_clear_cap_enabled_cache)
 
 
-def _rewrite_cap_sql(sql: str) -> str:
-    parts = _CAP_SQL_LITERAL_SPLIT_RE.split(sql)
-    for idx in range(0, len(parts), 2):
-        parts[idx] = _CAP_SQL_TOKEN_RE.sub(
-            lambda m: _CAP_INDEX_MAP.get(m.group(1)) or _CAP_TABLE_MAP[m.group(1)],
-            parts[idx],
-        )
-    return "".join(parts)
-
-
-class _CapRuntimeConnection:
-    """把原 capacity.sqlite3 7 张表与 5 个显式索引名映射到 owner runtime.db 的 cap_* 表。"""
+class _ScopedCapConnection:
+    """封装 owner runtime.db 或内存只读快照连接，直接执行统一 cap_* SQL，不做正则改写。"""
 
     def __init__(self, conn: sqlite3.Connection, *, read_snapshot: bool = False) -> None:
         self._conn = conn
@@ -410,18 +549,18 @@ class _CapRuntimeConnection:
         self._started_read_tx = False
 
     def execute(self, sql: str, parameters=()):
-        stripped = sql.strip().upper()
-        if stripped == "BEGIN":
+        if sql.strip().upper() == "BEGIN":
             if self._conn.in_transaction:
                 return self._conn.execute("SELECT 1")
             self._started_read_tx = True
             return self._conn.execute("BEGIN")
-        rewritten = _rewrite_cap_sql(sql)
-        return self._conn.execute(rewritten, parameters)
+        return self._conn.execute(sql, parameters)
 
     def executemany(self, sql: str, seq_of_parameters):
-        rewritten = _rewrite_cap_sql(sql)
-        return self._conn.executemany(rewritten, seq_of_parameters)
+        return self._conn.executemany(sql, seq_of_parameters)
+
+    def executescript(self, sql: str):
+        return self._conn.executescript(sql)
 
     def finish_read_snapshot(self) -> None:
         if self._started_read_tx and self._conn.in_transaction:
@@ -429,22 +568,38 @@ class _CapRuntimeConnection:
             self._started_read_tx = False
 
 
-def _unlink_legacy_capacity_files(directory: Path) -> None:
-    for name in (
-        OWNER_CAPACITY_DATABASE_NAME,
-        f"{OWNER_CAPACITY_DATABASE_NAME}-wal",
-        f"{OWNER_CAPACITY_DATABASE_NAME}-shm",
-        f"{OWNER_CAPACITY_DATABASE_NAME}-journal",
-        _LEDGER_NAME,
-        f"{_LEDGER_NAME}.lock",
-    ):
+def _unlink_legacy_capacity_files(
+    directory: Path,
+    *,
+    expected_db_sig: tuple[int, int, int, int] | None,
+    expected_ledger_sig: tuple[int, int, int, int] | None,
+) -> None:
+    targets: list[str] = []
+    if expected_db_sig is not None:
+        cur = _cap_file_stat_sig(directory / OWNER_CAPACITY_DATABASE_NAME)
+        if cur == expected_db_sig:
+            targets.extend((
+                OWNER_CAPACITY_DATABASE_NAME,
+                f"{OWNER_CAPACITY_DATABASE_NAME}-wal",
+                f"{OWNER_CAPACITY_DATABASE_NAME}-shm",
+                f"{OWNER_CAPACITY_DATABASE_NAME}-journal",
+            ))
+        elif cur is not None:
+            logger.warning("OWNER_CAPACITY_LEGACY_DB_CHANGED_SKIP_UNLINK dir=%s", directory)
+    if expected_ledger_sig is not None:
+        cur = _cap_file_stat_sig(directory / _LEDGER_NAME)
+        if cur == expected_ledger_sig:
+            targets.extend((_LEDGER_NAME, f"{_LEDGER_NAME}.lock"))
+        elif cur is not None:
+            logger.warning("OWNER_CAPACITY_LEGACY_LEDGER_CHANGED_SKIP_UNLINK dir=%s", directory)
+    for name in targets:
         try:
             (directory / name).unlink()
-        except FileNotFoundError:
+        except FileNotFoundError:  # absent: 该旧容量侧车或锁文件本就不存在。
             pass
 
 
-def _ensure_cap_singletons_in_tx(conn: sqlite3.Connection) -> None:
+def _ensure_cap_singletons_in_tx(conn) -> None:
     conn.execute("INSERT OR IGNORE INTO cap_active_total(only_row, value) VALUES (1, 0)")
     conn.execute("INSERT OR IGNORE INTO cap_residual_total(only_row, value) VALUES (1, 0)")
     conn.execute(
@@ -456,10 +611,19 @@ def _ensure_cap_singletons_in_tx(conn: sqlite3.Connection) -> None:
     )
 
 
-def _import_legacy_capacity_db_in_tx(conn: sqlite3.Connection, legacy_db: Path) -> None:
-    src = sqlite3.connect(str(legacy_db), timeout=5.0)
+def _read_legacy_cap_snapshot(legacy_db: Path) -> tuple[tuple[int, int, int, int] | None, dict[str, object]]:
+    """在写锁之外只读拍摄旧 capacity.sqlite3 一致快照，避免持 runtime.db 写锁读外部旧库。"""
+    sig = _cap_file_stat_sig(legacy_db)
+    if sig is None:
+        return None, {}
+    uri = legacy_db.absolute().as_uri() + "?mode=ro"
+    if not Path(f"{legacy_db}-wal").exists() and not Path(f"{legacy_db}-shm").exists() and not Path(f"{legacy_db}-journal").exists():
+        uri += "&immutable=1"
+    src = sqlite3.connect(uri, uri=True, timeout=5.0)
     try:
+        src.execute("BEGIN")
         tables = {row[0] for row in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        snapshot: dict[str, object] = {}
         if "projects" in tables:
             cols = {row[1] for row in src.execute("PRAGMA table_info(projects)")}
             select_cols = [
@@ -472,14 +636,9 @@ def _import_legacy_capacity_db_in_tx(conn: sqlite3.Connection, legacy_db: Path) 
                 "prune_epoch" if "prune_epoch" in cols else "0",
                 "pruned_version_floor" if "pruned_version_floor" in cols else "0",
             ]
-            rows = src.execute(f"SELECT {','.join(select_cols)} FROM projects").fetchall()
-            conn.executemany(
-                "INSERT OR REPLACE INTO cap_projects("
-                "path,generation,complete,after_run,retirement_registered,issue,"
-                "capacity_slots,capacity_seeded,inventory_after,inventory_slots,inventory_complete_basis,"
-                "prune_epoch,pruned_version_floor) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                rows,
-            )
+            snapshot["projects"] = src.execute(f"SELECT {','.join(select_cols)} FROM projects").fetchall()
+        else:
+            snapshot["projects"] = []
         if "occupancy" in tables:
             cols = {row[1] for row in src.execute("PRAGMA table_info(occupancy)")}
             select_cols = [
@@ -490,44 +649,80 @@ def _import_legacy_capacity_db_in_tx(conn: sqlite3.Connection, legacy_db: Path) 
                 "deleted" if "deleted" in cols else "0",
                 "tombstone_at" if "tombstone_at" in cols else "0",
             ]
-            rows = src.execute(f"SELECT {','.join(select_cols)} FROM occupancy").fetchall()
-            conn.executemany(
-                "INSERT OR REPLACE INTO cap_occupancy("
-                "project,run_id,active,generation,intent,version,intent_pid,intent_at,deleted,tombstone_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?)",
-                rows,
-            )
-        if "coverage" in tables:
-            row = src.execute(
-                "SELECT complete,verified_after,discovery_generation,discovery_cursor FROM coverage LIMIT 1"
-            ).fetchone()
-            if row is not None:
-                conn.execute(
-                    "UPDATE cap_coverage SET complete=?,verified_after=?,discovery_generation=?,discovery_cursor=? "
-                    "WHERE only_row=1",
-                    row,
-                )
-        if "capacity_maintenance_progress" in tables:
-            row = src.execute(
-                "SELECT after_project,retry_pass FROM capacity_maintenance_progress WHERE only_row=1"
-            ).fetchone()
-            if row is not None:
-                conn.execute(
-                    "UPDATE cap_maintenance_progress SET after_project=?,retry_pass=? WHERE only_row=1",
-                    row,
-                )
-        if "meta" in tables:
-            rows = src.execute("SELECT key,value FROM meta").fetchall()
-            conn.executemany("INSERT OR REPLACE INTO cap_meta(key,value) VALUES (?,?)", rows)
-        conn.execute(
-            "UPDATE cap_active_total SET value=(SELECT count(*) FROM cap_occupancy WHERE active=1) WHERE only_row=1"
+            snapshot["occupancy"] = src.execute(f"SELECT {','.join(select_cols)} FROM occupancy").fetchall()
+        else:
+            snapshot["occupancy"] = []
+        snapshot["coverage"] = (
+            src.execute("SELECT complete,verified_after,discovery_generation,discovery_cursor FROM coverage LIMIT 1").fetchone()
+            if "coverage" in tables else None
         )
-        conn.execute(
-            "UPDATE cap_residual_total SET value=(SELECT coalesce(sum(capacity_slots),0) FROM cap_projects "
-            "WHERE capacity_slots>0) WHERE only_row=1"
+        snapshot["maintenance_progress"] = (
+            src.execute("SELECT after_project,retry_pass FROM capacity_maintenance_progress WHERE only_row=1").fetchone()
+            if "capacity_maintenance_progress" in tables else None
         )
+        snapshot["meta"] = src.execute("SELECT key,value FROM meta").fetchall() if "meta" in tables else []
+        return sig, snapshot
     finally:
         src.close()
+
+
+def _write_cap_snapshot_into_conn(conn, snapshot: dict[str, object]) -> None:
+    _ensure_cap_singletons_in_tx(conn)
+    projects = snapshot.get("projects") or []
+    if projects:
+        conn.executemany(
+            "INSERT OR REPLACE INTO cap_projects("
+            "path,generation,complete,after_run,retirement_registered,issue,"
+            "capacity_slots,capacity_seeded,inventory_after,inventory_slots,inventory_complete_basis,"
+            "prune_epoch,pruned_version_floor) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            projects,
+        )
+    occupancy = snapshot.get("occupancy") or []
+    if occupancy:
+        conn.executemany(
+            "INSERT OR REPLACE INTO cap_occupancy("
+            "project,run_id,active,generation,intent,version,intent_pid,intent_at,deleted,tombstone_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            occupancy,
+        )
+    cov = snapshot.get("coverage")
+    if cov is not None:
+        conn.execute(
+            "UPDATE cap_coverage SET complete=?,verified_after=?,discovery_generation=?,discovery_cursor=? WHERE only_row=1",
+            cov,
+        )
+    prog = snapshot.get("maintenance_progress")
+    if prog is not None:
+        conn.execute(
+            "UPDATE cap_maintenance_progress SET after_project=?,retry_pass=? WHERE only_row=1",
+            prog,
+        )
+    meta_rows = snapshot.get("meta") or []
+    if meta_rows:
+        conn.executemany("INSERT OR REPLACE INTO cap_meta(key,value) VALUES (?,?)", meta_rows)
+    conn.execute("UPDATE cap_active_total SET value=(SELECT count(*) FROM cap_occupancy WHERE active=1) WHERE only_row=1")
+    conn.execute(
+        "UPDATE cap_residual_total SET value=(SELECT coalesce(sum(capacity_slots),0) FROM cap_projects WHERE capacity_slots>0) WHERE only_row=1"
+    )
+
+
+def _finalize_cap_migration(
+    owner_root: Path,
+    directory: Path,
+    *,
+    legacy_db_sig: tuple[int, int, int, int] | None,
+    legacy_ledger_sig: tuple[int, int, int, int] | None,
+) -> None:
+    _CAP_ENABLED_ROOTS.add(str(owner_root))
+    if legacy_db_sig is not None or legacy_ledger_sig is not None:
+        from ....io.sqlite_pool import invalidate
+
+        invalidate(directory / OWNER_CAPACITY_DATABASE_NAME)
+        _unlink_legacy_capacity_files(
+            directory,
+            expected_db_sig=legacy_db_sig,
+            expected_ledger_sig=legacy_ledger_sig,
+        )
 
 
 def _ensure_cap_migrated(owner_root: Path, directory: Path) -> None:
@@ -535,19 +730,72 @@ def _ensure_cap_migrated(owner_root: Path, directory: Path) -> None:
         return
     legacy_db = directory / OWNER_CAPACITY_DATABASE_NAME
     legacy_ledger = directory / _LEDGER_NAME
-    migrated_now = False
-    with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
-        row = conn.execute("SELECT enabled FROM kept_families WHERE family=?", (_CAP_FAMILY_NAME,)).fetchone()
-        if row is None or int(row[0]) != 1:
+    # 先在写锁之外拍旧库与旧账本快照，避免持 runtime.db 写锁读外部旧文件。
+    legacy_db_sig, snapshot = _read_legacy_cap_snapshot(legacy_db)
+    legacy_ledger_sig = _cap_file_stat_sig(legacy_ledger)
+    legacy_ledger_payload = _read_legacy_ledger_file(directory) if legacy_ledger_sig is not None else None
+    db_path = kept_files.db_path_for_root(owner_root, "user")
+    nested = kept_files._LOCAL.txn_depth.get(str(db_path), 0) > 0
+    if not nested and snapshot:
+        batch_size = 500
+        with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
+            row = conn.execute("SELECT enabled FROM kept_families WHERE family=?", (_CAP_FAMILY_NAME,)).fetchone()
+            if row is not None and int(row[0]) == 1:
+                _CAP_ENABLED_ROOTS.add(str(owner_root))
+                return
             _ensure_cap_singletons_in_tx(conn)
-            if legacy_db.is_file():
-                _import_legacy_capacity_db_in_tx(conn, legacy_db)
-            if legacy_ledger.is_file():
-                payload = _read_legacy_ledger_file(directory)
+        for rows, sql in (
+            (
+                snapshot.get("projects") or [],
+                "INSERT OR REPLACE INTO cap_projects("
+                "path,generation,complete,after_run,retirement_registered,issue,"
+                "capacity_slots,capacity_seeded,inventory_after,inventory_slots,inventory_complete_basis,"
+                "prune_epoch,pruned_version_floor) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ),
+            (
+                snapshot.get("occupancy") or [],
+                "INSERT OR REPLACE INTO cap_occupancy("
+                "project,run_id,active,generation,intent,version,intent_pid,intent_at,deleted,tombstone_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            ),
+        ):
+            for idx in range(0, len(rows), batch_size):
+                chunk = rows[idx : idx + batch_size]
+                with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
+                    row = conn.execute("SELECT enabled FROM kept_families WHERE family=?", (_CAP_FAMILY_NAME,)).fetchone()
+                    if row is not None and int(row[0]) == 1:
+                        _CAP_ENABLED_ROOTS.add(str(owner_root))
+                        return
+                    conn.executemany(sql, chunk)
+        with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
+            row = conn.execute("SELECT enabled FROM kept_families WHERE family=?", (_CAP_FAMILY_NAME,)).fetchone()
+            if row is not None and int(row[0]) == 1:
+                _CAP_ENABLED_ROOTS.add(str(owner_root))
+                return
+            cov = snapshot.get("coverage")
+            if cov is not None:
+                conn.execute(
+                    "UPDATE cap_coverage SET complete=?,verified_after=?,discovery_generation=?,discovery_cursor=? WHERE only_row=1",
+                    cov,
+                )
+            prog = snapshot.get("maintenance_progress")
+            if prog is not None:
+                conn.execute(
+                    "UPDATE cap_maintenance_progress SET after_project=?,retry_pass=? WHERE only_row=1",
+                    prog,
+                )
+            meta_rows = snapshot.get("meta") or []
+            if meta_rows:
+                conn.executemany("INSERT OR REPLACE INTO cap_meta(key,value) VALUES (?,?)", meta_rows)
+            conn.execute("UPDATE cap_active_total SET value=(SELECT count(*) FROM cap_occupancy WHERE active=1) WHERE only_row=1")
+            conn.execute(
+                "UPDATE cap_residual_total SET value=(SELECT coalesce(sum(capacity_slots),0) FROM cap_projects WHERE capacity_slots>0) WHERE only_row=1"
+            )
+            if legacy_ledger_payload is not None:
                 conn.execute(
                     "INSERT INTO cap_ledger(only_row, payload) VALUES (1, ?) "
                     "ON CONFLICT(only_row) DO UPDATE SET payload=excluded.payload",
-                    (json.dumps(payload, ensure_ascii=False, separators=(",", ":")),),
+                    (json.dumps(legacy_ledger_payload, ensure_ascii=False, separators=(",", ":")),),
                 )
             gen_row = conn.execute("SELECT value FROM cap_meta WHERE key='capacity_generation_id'").fetchone()
             if gen_row is None or not (isinstance(gen_row[0], str) and gen_row[0].startswith("cap:") and len(gen_row[0]) > 4):
@@ -560,13 +808,89 @@ def _ensure_cap_migrated(owner_root: Path, directory: Path) -> None:
                 "ON CONFLICT(family) DO UPDATE SET enabled=1",
                 (_CAP_FAMILY_NAME,),
             )
-            migrated_now = True
-    _CAP_ENABLED_ROOTS.add(str(owner_root))
-    if migrated_now:
-        from ....io.sqlite_pool import invalidate
+        _finalize_cap_migration(
+            owner_root, directory, legacy_db_sig=legacy_db_sig, legacy_ledger_sig=legacy_ledger_sig,
+        )
+        return
 
-        invalidate(legacy_db)
-        _unlink_legacy_capacity_files(directory)
+    with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
+        row = conn.execute("SELECT enabled FROM kept_families WHERE family=?", (_CAP_FAMILY_NAME,)).fetchone()
+        if row is not None and int(row[0]) == 1:
+            if not nested:
+                _CAP_ENABLED_ROOTS.add(str(owner_root))
+            return
+        _ensure_cap_singletons_in_tx(conn)
+        if snapshot:
+            _write_cap_snapshot_into_conn(conn, snapshot)
+        if legacy_ledger_payload is not None:
+            conn.execute(
+                "INSERT INTO cap_ledger(only_row, payload) VALUES (1, ?) "
+                "ON CONFLICT(only_row) DO UPDATE SET payload=excluded.payload",
+                (json.dumps(legacy_ledger_payload, ensure_ascii=False, separators=(",", ":")),),
+            )
+        gen_row = conn.execute("SELECT value FROM cap_meta WHERE key='capacity_generation_id'").fetchone()
+        if gen_row is None or not (isinstance(gen_row[0], str) and gen_row[0].startswith("cap:") and len(gen_row[0]) > 4):
+            conn.execute(
+                "INSERT OR REPLACE INTO cap_meta(key,value) VALUES ('capacity_generation_id', ?)",
+                (f"cap:{uuid.uuid4().hex}",),
+            )
+        conn.execute(
+            "INSERT INTO kept_families(family, enabled, changes) VALUES (?, 1, 0) "
+            "ON CONFLICT(family) DO UPDATE SET enabled=1",
+            (_CAP_FAMILY_NAME,),
+        )
+    # HOOK: kept_files.after_commits — 嵌套事务外层尚未提交时，不得提前置内存就绪标记或删除旧容量文件。
+    if not nested:
+        _finalize_cap_migration(
+            owner_root, directory, legacy_db_sig=legacy_db_sig, legacy_ledger_sig=legacy_ledger_sig,
+        )
+
+
+@contextmanager
+def _open_legacy_cap_readonly_connection(legacy_db: Path):
+    """冷只读打开尚未迁移的旧 capacity.sqlite3：装入内存统一 cap_* 表，只读不触发迁移。"""
+    _sig, snapshot = _read_legacy_cap_snapshot(legacy_db)
+    mem = sqlite3.connect(":memory:", check_same_thread=False)
+    try:
+        _install_unified_cap_schema(mem)
+        if snapshot:
+            _write_cap_snapshot_into_conn(mem, snapshot)
+        mem.commit()
+        mem.execute("PRAGMA query_only=ON").close()
+        proxy = _ScopedCapConnection(mem, read_snapshot=True)
+        try:
+            yield proxy
+        finally:
+            proxy.finish_read_snapshot()
+    finally:
+        mem.close()
+
+
+def read_owner_capacity_residual_summary(directory: Path) -> dict[str, object] | None:
+    """只读读取 owner 级容量余留汇总（供状态快照与 IM 任务状态共用，支持 runtime.db、.v2 与冷旧库）。"""
+    owner_root = _owner_root_for_capacity_dir(directory)
+    has_live = (
+        (owner_root is not None and _is_cap_family_marked(owner_root))
+        or (directory / OWNER_CAPACITY_V2_DATABASE_NAME).exists()
+        or (directory / OWNER_CAPACITY_DATABASE_NAME).exists()
+    )
+    if not has_live:
+        return None
+    with _capacity_index(directory, read_only=True).committed() as db:
+        db.execute("BEGIN")
+        cov = db.execute("SELECT complete, verified_after FROM cap_coverage WHERE only_row=1").fetchone()
+        active_row = db.execute("SELECT value FROM cap_active_total WHERE only_row=1").fetchone()
+        residual_row = db.execute("SELECT value FROM cap_residual_total WHERE only_row=1").fetchone()
+        unproven_row = db.execute("SELECT count(*) FROM cap_projects WHERE capacity_slots IS NULL").fetchone()
+        intent_row = db.execute("SELECT count(*) FROM cap_occupancy WHERE intent IS NOT NULL").fetchone()
+        return {
+            "complete": bool(cov is not None and cov[0] == 1),
+            "verified_after": cov[1] if cov is not None else "",
+            "active_total": int(active_row[0]) if active_row is not None else 0,
+            "residual_total": int(residual_row[0]) if residual_row is not None else 0,
+            "unproven_projects": int(unproven_row[0]) if unproven_row is not None else 0,
+            "open_intents": int(intent_row[0]) if intent_row is not None else 0,
+        }
 
 
 def _validate_ledger_payload(payload: object, source_label: str) -> dict:
@@ -602,7 +926,7 @@ def _read_legacy_ledger_file(directory: Path) -> dict:
             max_bytes=_OWNER_CAPACITY_MAX_LEDGER_BYTES,
             snapshot_retries=retries,
         )
-    except FileNotFoundError:
+    except FileNotFoundError:  # absent: 尚未写入任何容量预留账本时按空账本处理。
         content = None
     except (OSError, ValueError) as exc:
         raise OwnerCapacityUnavailable(f"读取 owner 容量账本失败（{type(exc).__name__}）") from exc
@@ -665,43 +989,43 @@ def registered_owner_creation_workspaces(home, *, after_project="", limit=None, 
     if limit is not None and owner_scope is None:
         owner_scope = Path(home.owner_home_dir).resolve()
     owner_root = _owner_root_for_capacity_dir(directory)
-    has_runtime_cap = owner_root is not None and _is_cap_family_marked(owner_root)
-    if not has_runtime_cap and not (directory / _CapacityIndex.filename).exists():
+    has_cap_db = (
+        (owner_root is not None and _is_cap_family_marked(owner_root))
+        or (directory / OWNER_CAPACITY_V2_DATABASE_NAME).exists()
+        or (directory / OWNER_CAPACITY_DATABASE_NAME).exists()
+    )
+    if not has_cap_db:
         paths = {Path(path) for path in _read_ledger(directory)["workspaces"]}
         if limit is None:
             return tuple(sorted(paths))
         scoped = (path for path in paths if path.is_relative_to(owner_scope))
         return tuple(sorted(scoped, key=lambda path: (str(path) <= after_project, str(path)))[:limit])
     with _capacity_index(directory, read_only=True).committed() as db:
+        db.execute("BEGIN")
         if limit is None:
-            return tuple(Path(path) for (path,) in db.execute(
-                "SELECT path FROM projects WHERE retirement_registered=1 ORDER BY path",
-            ))
-        db.execute("BEGIN").close()
-        scope = str(owner_scope)
-        first = scope if scope.endswith(os.sep) else scope + os.sep
-        last = first[:-1] + chr(ord(os.sep) + 1)
-        registered = "SELECT path FROM projects WHERE retirement_registered=1 AND "
-        root_registered = db.execute(registered + "path=?", (scope,)).fetchone()
-        paths = [Path(scope)] if root_registered and scope > after_project else []
-        lower = max(first, after_project)
-        boundary = ">" if lower in {scope, after_project} else ">="
-        paths.extend(Path(path) for (path,) in db.execute(
-            registered + f"path{boundary}? AND path<? ORDER BY path LIMIT ?",
-            (lower, last, limit - len(paths)),
-        ))
-        if len(paths) < limit:
-            if root_registered and scope <= after_project:
-                paths.append(Path(scope))
-            boundary = ">" if first == scope else ">="
-            paths.extend(Path(path) for (path,) in db.execute(
-                registered + f"path{boundary}? AND path<? AND path<=? ORDER BY path LIMIT ?",
-                (first, last, after_project, limit - len(paths)),
-            ))
-        return tuple(paths)
+            rows = db.execute("SELECT path FROM cap_projects ORDER BY path").fetchall()
+            return tuple(Path(row[0]) for row in rows)
+        rows = db.execute("SELECT path FROM cap_projects WHERE path>? ORDER BY path LIMIT ?", (after_project, limit)).fetchall()
+        if len(rows) < limit and after_project:
+            rows.extend(db.execute("SELECT path FROM cap_projects WHERE path<=? ORDER BY path LIMIT ?",
+                                   (after_project, limit - len(rows))).fetchall())
+        result = []
+        for (path_text,) in rows:
+            path = Path(path_text)
+            if path.is_relative_to(owner_scope):
+                result.append(path)
+        return tuple(result)
 
 
-# LLM: 已持根创建锁或任何不低于 owner 预留级别的锁时只尝试一次（锁序 owner 预留→根创建锁，绝不反向等待）；
+def _is_sqlite_busy_error(error: sqlite3.OperationalError) -> bool:
+    code = error.sqlite_errorcode
+    if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        return True
+    msg = str(error).lower()
+    return "locked" in msg or "busy" in msg
+
+
+# LLM: 预留锁只包短账本更新；已持任意创建门或同级/更高级锁时只能非阻塞尝试，
 #   否则在固定上限内等待。拿不到统一报忙碌，由调用方整批 not_started。
 # 函数用途: 进入 owner 级预留短事务。
 @contextmanager
@@ -713,7 +1037,9 @@ def _owner_transaction(directory: Path, *, nonblocking: bool = False):
             with kept_files.transaction(owner_root, scope="user", durable=True):
                 yield
         except sqlite3.OperationalError as error:
-            raise OwnerCapacityUnavailable("owner subagent capacity ledger is busy") from error
+            if _is_sqlite_busy_error(error):
+                raise OwnerCapacityUnavailable("owner subagent capacity ledger is busy") from error
+            raise
         return
     ledger = directory / _LEDGER_NAME
     try_only = (nonblocking or holds_any_creation_guard()
@@ -732,25 +1058,19 @@ def _owner_transaction(directory: Path, *, nonblocking: bool = False):
 
 
 class _CapacityIndex(SubagentRunIndex):
-    filename = OWNER_CAPACITY_DATABASE_NAME
+    filename = OWNER_CAPACITY_V2_DATABASE_NAME
 
-    @property
-    def _cap_owner_root(self) -> Path | None:
-        return _owner_root_for_capacity_dir(self.workspace)
-
-    @property
-    def uses_runtime_db(self) -> bool:
-        owner_root = self._cap_owner_root
-        if owner_root is None:
-            return False
-        if not self.read_only:
-            return True
-        return _is_cap_family_marked(owner_root)
+    def __init__(self, workspace: Path, *, read_only: bool = False, capacity_directory=None):
+        self._bound_generation = None
+        self._cached_capacity_generation_id = ""
+        self._cap_legacy_path = Path(workspace) / OWNER_CAPACITY_DATABASE_NAME
+        self._owner_root = _owner_root_for_capacity_dir(Path(workspace))
+        super().__init__(workspace, read_only=read_only, capacity_directory=capacity_directory)
 
     def _require_bound_generation(self):
-        if self.uses_runtime_db:
+        if self._owner_root is not None:
             return
-        expected = getattr(self, "_bound_generation", None)
+        expected = self._bound_generation
         if expected is None:
             return
         try:
@@ -764,19 +1084,18 @@ class _CapacityIndex(SubagentRunIndex):
 
     @contextmanager
     def connect(self, *, write=False):
-        if self.uses_runtime_db:
-            owner_root = self._cap_owner_root
+        if self._owner_root is not None:
             if write:
                 if self.read_only:
                     raise SubagentRunIndexUnavailable("owner capacity index is read-only")
-                _ensure_cap_migrated(owner_root, self.workspace)
-                with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
-                    yield _CapRuntimeConnection(conn)
+                _ensure_cap_migrated(self._owner_root, self.workspace)
+                with kept_files.transaction(self._owner_root, scope="user", durable=True) as conn:
+                    yield _ScopedCapConnection(conn)
                 return
             if not self.read_only:
-                _ensure_cap_migrated(owner_root, self.workspace)
-            with kept_files._borrow_read_connection(owner_root, "user", writable_hint=not self.read_only) as conn:
-                yield _CapRuntimeConnection(conn)
+                _ensure_cap_migrated(self._owner_root, self.workspace)
+            with kept_files._borrow_read_connection(self._owner_root, "user", writable_hint=not self.read_only) as conn:
+                yield _ScopedCapConnection(conn)
             return
         self._require_bound_generation()
         with super().connect(write=write) as db:
@@ -785,16 +1104,23 @@ class _CapacityIndex(SubagentRunIndex):
 
     @contextmanager
     def committed(self):
-        if self.uses_runtime_db:
-            owner_root = self._cap_owner_root
+        if self._owner_root is not None:
             if not self.read_only:
-                _ensure_cap_migrated(owner_root, self.workspace)
-            with kept_files._borrow_read_connection(owner_root, "user", writable_hint=not self.read_only) as conn:
-                proxy = _CapRuntimeConnection(conn, read_snapshot=True)
+                _ensure_cap_migrated(self._owner_root, self.workspace)
+            if self.read_only and not _is_cap_family_marked(self._owner_root) and self._cap_legacy_path.exists():
+                with _open_legacy_cap_readonly_connection(self._cap_legacy_path) as proxy:
+                    yield proxy
+                return
+            with kept_files._borrow_read_connection(self._owner_root, "user", writable_hint=not self.read_only) as conn:
+                proxy = _ScopedCapConnection(conn, read_snapshot=True)
                 try:
                     yield proxy
                 finally:
                     proxy.finish_read_snapshot()
+            return
+        if not self.path.exists() and self._cap_legacy_path.exists():
+            with _open_legacy_cap_readonly_connection(self._cap_legacy_path) as proxy:
+                yield proxy
             return
         self._require_bound_generation()
         with super().committed() as db:
@@ -813,12 +1139,12 @@ class _CapacityIndex(SubagentRunIndex):
         return db
 
     def checkpoint_oversized_wal(self):
-        if self.uses_runtime_db:
+        if self._owner_root is not None:
             return
         wal = self.path.with_name(self.path.name + "-wal")
         try:
             size = wal.lstat().st_size
-        except FileNotFoundError:
+        except FileNotFoundError:  # absent: 独立容量库尚未生成 WAL 文件。
             return
         if size > _OWNER_CAPACITY_JOURNAL_SIZE_LIMIT_BYTES:
             # 复用受配额管理的写连接，无写事务；PASSIVE 不等待读写者。
@@ -828,49 +1154,38 @@ class _CapacityIndex(SubagentRunIndex):
     @staticmethod
     def schema_current(db):
         row = db.execute("PRAGMA user_version").fetchone()
-        return row is not None and row[0] == 4
+        return row is not None and row[0] == 5
 
     def _runtime_schema_current(self, db):
         if self.read_only:
             return True
-        row = db.execute(
-            "SELECT count(*) FROM pragma_table_info('projects') WHERE name IN ('prune_epoch','pruned_version_floor')",
-        ).fetchone()
-        if row is None or row[0] != 2:
-            return False
         if db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'",
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cap_meta'",
         ).fetchone() is None:
             return False
         return db.execute(
-            "SELECT 1 FROM meta WHERE key='capacity_generation_id'",
+            "SELECT 1 FROM cap_meta WHERE key='capacity_generation_id'",
         ).fetchone() is not None
 
     @staticmethod
     def _ensure_capacity_generation_id(db) -> tuple[bool, str]:
-        if not isinstance(db, _CapRuntimeConnection):
-            db.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        row = db.execute("SELECT value FROM meta WHERE key='capacity_generation_id'").fetchone()
+        row = db.execute("SELECT value FROM cap_meta WHERE key='capacity_generation_id'").fetchone()
         if row is not None and isinstance(row[0], str) and row[0].startswith("cap:") and len(row[0]) > 4:
             return False, row[0]
         gen_id = f"cap:{uuid.uuid4().hex}"
         db.execute(
-            "INSERT OR REPLACE INTO meta(key,value) VALUES ('capacity_generation_id', ?)",
+            "INSERT OR REPLACE INTO cap_meta(key,value) VALUES ('capacity_generation_id', ?)",
             (gen_id,),
         )
         return True, gen_id
 
     def capacity_generation_id(self, db=None) -> str:
         """读取跨重启稳定的 capacity 持久代次标识。"""
-        cached = getattr(self, "_cached_capacity_generation_id", None)
-        if cached and db is None:
-            return cached
+        if self._cached_capacity_generation_id and db is None:
+            return self._cached_capacity_generation_id
 
         def _read(conn) -> str:
-            if not isinstance(conn, _CapRuntimeConnection):
-                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone() is None:
-                    return ""
-            row = conn.execute("SELECT value FROM meta WHERE key='capacity_generation_id'").fetchone()
+            row = conn.execute("SELECT value FROM cap_meta WHERE key='capacity_generation_id'").fetchone()
             return row[0] if row is not None and isinstance(row[0], str) and row[0].startswith("cap:") else ""
 
         if db is not None:
@@ -894,160 +1209,23 @@ class _CapacityIndex(SubagentRunIndex):
         if self.schema_current(db):
             if self.read_only:
                 return False
-            columns = {row[1] for row in db.execute("PRAGMA table_info(projects)")}
-            added = False
-            for name, declaration in (
-                ("prune_epoch", "INTEGER NOT NULL DEFAULT 0"),
-                ("pruned_version_floor", "INTEGER NOT NULL DEFAULT 0"),
-            ):
-                if name not in columns:
-                    db.execute(f"ALTER TABLE projects ADD COLUMN {name} {declaration}")
-                    added = True
             gen_added, _ = self._ensure_capacity_generation_id(db)
-            return bool(added or gen_added)
+            return bool(gen_added)
         if self.read_only:
             raise OwnerCapacityUnavailable("owner 容量库存尚未初始化")
-        db.executescript("""
-            PRAGMA auto_vacuum=INCREMENTAL;
-            CREATE TABLE IF NOT EXISTS projects (
-                path TEXT PRIMARY KEY, generation TEXT NOT NULL, complete INTEGER NOT NULL DEFAULT 0,
-                after_run TEXT NOT NULL DEFAULT '', retirement_registered INTEGER NOT NULL DEFAULT 0,
-                issue TEXT NOT NULL DEFAULT ''
-            );
-            CREATE INDEX IF NOT EXISTS projects_incomplete ON projects(complete,path);
-            CREATE INDEX IF NOT EXISTS projects_retirement_registered ON projects(path) WHERE retirement_registered=1;
-            CREATE TABLE IF NOT EXISTS occupancy (
-                project TEXT NOT NULL, run_id TEXT NOT NULL, active INTEGER NOT NULL,
-                generation TEXT NOT NULL, intent TEXT,
-                version INTEGER NOT NULL DEFAULT 0,
-                intent_pid INTEGER NOT NULL DEFAULT 0,
-                intent_at REAL NOT NULL DEFAULT 0,
-                deleted INTEGER NOT NULL DEFAULT 0,
-                tombstone_at REAL NOT NULL DEFAULT 0,
-                PRIMARY KEY (project,run_id)
-            );
-            CREATE INDEX IF NOT EXISTS occupancy_active ON occupancy(active,project) WHERE active=1;
-            CREATE INDEX IF NOT EXISTS occupancy_intents ON occupancy(project,run_id) WHERE intent IS NOT NULL;
-            CREATE TABLE IF NOT EXISTS active_total (value INTEGER NOT NULL);
-            INSERT INTO active_total SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM active_total);
-            CREATE TRIGGER IF NOT EXISTS capacity_active_insert AFTER INSERT ON occupancy WHEN NEW.active=1
-                BEGIN UPDATE active_total SET value=value+1; END;
-            CREATE TRIGGER IF NOT EXISTS capacity_active_delete AFTER DELETE ON occupancy WHEN OLD.active=1
-                BEGIN UPDATE active_total SET value=value-1; END;
-            CREATE TRIGGER IF NOT EXISTS capacity_active_update AFTER UPDATE OF active ON occupancy
-                WHEN OLD.active!=NEW.active
-                BEGIN UPDATE active_total SET value=value+NEW.active-OLD.active; END;
-            CREATE TABLE IF NOT EXISTS coverage (
-                complete INTEGER NOT NULL, verified_after TEXT NOT NULL DEFAULT '',
-                discovery_generation TEXT NOT NULL DEFAULT '', discovery_cursor TEXT NOT NULL DEFAULT ''
-            );
-            INSERT INTO coverage(complete) SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM coverage);
-        """)
-        occ_columns = {row[1] for row in db.execute("PRAGMA table_info(occupancy)")}
-        for name, declaration in (
-            ("version", "INTEGER NOT NULL DEFAULT 0"),
-            ("intent_pid", "INTEGER NOT NULL DEFAULT 0"),
-            ("intent_at", "REAL NOT NULL DEFAULT 0"),
-            ("deleted", "INTEGER NOT NULL DEFAULT 0"),
-            ("tombstone_at", "REAL NOT NULL DEFAULT 0"),
-        ):
-            if name not in occ_columns:
-                db.execute(f"ALTER TABLE occupancy ADD COLUMN {name} {declaration}")
-        columns = {row[1] for row in db.execute("PRAGMA table_info(projects)")}
-        for name, declaration in (
-            ("capacity_slots", "INTEGER"),
-            ("capacity_seeded", "INTEGER NOT NULL DEFAULT 0"),
-            ("inventory_after", "INTEGER NOT NULL DEFAULT 0"),
-            ("inventory_slots", "INTEGER NOT NULL DEFAULT 0"),
-            ("inventory_complete_basis", "INTEGER NOT NULL DEFAULT 0"),
-            ("prune_epoch", "INTEGER NOT NULL DEFAULT 0"),
-            ("pruned_version_floor", "INTEGER NOT NULL DEFAULT 0"),
-        ):
-            if name not in columns:
-                db.execute(f"ALTER TABLE projects ADD COLUMN {name} {declaration}")
-        db.executescript("""
-            CREATE INDEX IF NOT EXISTS occupancy_capacity_active_key ON occupancy(project,run_id) WHERE active=1;
-            CREATE INDEX IF NOT EXISTS occupancy_tombstones ON occupancy(project,tombstone_at,run_id)
-                WHERE deleted=1 AND active=0 AND intent IS NULL;
-            CREATE INDEX IF NOT EXISTS projects_capacity_unproven ON projects(path)
-                WHERE complete=0 AND capacity_slots IS NULL;
-            CREATE TABLE IF NOT EXISTS residual_total (value INTEGER NOT NULL);
-            INSERT INTO residual_total SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM residual_total);
-            CREATE TRIGGER IF NOT EXISTS capacity_residual_insert AFTER INSERT ON projects
-                WHEN NEW.capacity_slots>0
-                BEGIN UPDATE residual_total SET value=value+NEW.capacity_slots; END;
-            CREATE TRIGGER IF NOT EXISTS capacity_residual_update AFTER UPDATE OF capacity_slots ON projects
-                WHEN coalesce(NEW.capacity_slots,0)!=coalesce(OLD.capacity_slots,0)
-                BEGIN UPDATE residual_total SET value=value+coalesce(NEW.capacity_slots,0)
-                    -coalesce(OLD.capacity_slots,0); END;
-            CREATE TRIGGER IF NOT EXISTS capacity_residual_delete AFTER DELETE ON projects
-                WHEN OLD.capacity_slots>0
-                BEGIN UPDATE residual_total SET value=value-OLD.capacity_slots; END;
-            CREATE TABLE IF NOT EXISTS capacity_maintenance_progress (
-                only_row INTEGER PRIMARY KEY CHECK(only_row=1), after_project TEXT NOT NULL DEFAULT '',
-                retry_pass INTEGER NOT NULL DEFAULT 0
-            );
-            INSERT OR IGNORE INTO capacity_maintenance_progress(only_row) VALUES(1);
-            CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-            PRAGMA user_version=4;
-        """)
+        db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+        _install_unified_cap_schema(db)
+        if self._owner_root is None and self._cap_legacy_path.exists():
+            _sig, snapshot = _read_legacy_cap_snapshot(self._cap_legacy_path)
+            if snapshot:
+                _write_cap_snapshot_into_conn(db, snapshot)
         self._ensure_capacity_generation_id(db)
+        db.execute("PRAGMA user_version=5")
         return True
 
 
-
-_CAPACITY_INDEX_LOCK = threading.Lock()
-_CAPACITY_INDEXES = OrderedDict()
-_INDEX_GENERATION_LOCK = threading.Lock()
-_INDEX_GENERATION_CACHE: OrderedDict[tuple[str, int, int, bool], str] = OrderedDict()
-_legacy_dev_ino_re = re.compile(r"^(?:\d+|legacy-ino):(\d+)$")
-
-
-def _file_identity(path):
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return None
-    return info.st_dev, info.st_ino
-
-
-def _capacity_generation(directory):
-    owner_root = _owner_root_for_capacity_dir(Path(directory))
-    if owner_root is not None and (_is_cap_family_marked(owner_root) or not (Path(directory) / _CapacityIndex.filename).exists()):
-        return ("runtime_db", str(owner_root))
-    return _file_identity(directory), _file_identity(directory / _CapacityIndex.filename)
-
-
-def _capacity_index(directory, *, read_only=False):
-    """缓存索引及其路径绑定，SQLite 连接仍受共享池配额和代次检查。"""
-    directory = Path(os.path.abspath(directory))
-    key = directory, read_only
-    generation = _capacity_generation(directory)
-    with _CAPACITY_INDEX_LOCK:
-        current = _CAPACITY_INDEXES.get(key)
-        if current is not None and current[0] == generation:
-            _CAPACITY_INDEXES.move_to_end(key)
-            return current[1]
-
-    index = _CapacityIndex(directory, read_only=read_only)
-    observed = _capacity_generation(directory)
-    if generation[0] != "runtime_db" and generation[1] is not None and generation != observed:
-        raise SubagentRunIndexUnavailable("owner capacity index generation changed during lookup")
-    index._bound_generation = observed
-    with _CAPACITY_INDEX_LOCK:
-        current = _CAPACITY_INDEXES.get(key)
-        if current is not None and current[0] == observed:
-            _CAPACITY_INDEXES.move_to_end(key)
-            return current[1]
-        _CAPACITY_INDEXES[key] = observed, index
-        _CAPACITY_INDEXES.move_to_end(key)
-        if len(_CAPACITY_INDEXES) > _MIGRATION_PAGE:
-            _CAPACITY_INDEXES.popitem(last=False)
-    return index
-
-
 def _index_generation(index):
-    if isinstance(index, SubagentRunIndex) and getattr(index, "uses_runtime_db", False):
+    if isinstance(index, SubagentRunIndex) and index._owner_root is not None:
         try:
             gen_id = index.index_generation_id()
         except (OSError, sqlite3.Error, SubagentRunIndexUnavailable) as exc:
@@ -1058,7 +1236,7 @@ def _index_generation(index):
     path = Path(index.path)
     if not isinstance(index, SubagentRunIndex):
         reader = SubagentRunIndex(path.parent, read_only=True)
-        if getattr(reader, "uses_runtime_db", False):
+        if reader._owner_root is not None:
             try:
                 gen_id = reader.index_generation_id()
             except (OSError, sqlite3.Error, SubagentRunIndexUnavailable) as exc:
@@ -1126,12 +1304,12 @@ def _migrate_project_generation_in_tx(db, project: str, recorded: str, new_gener
     if not _legacy_generation_matches_inode(recorded, Path(project) / SubagentRunIndex.filename, new_generation):
         return False
     if not db.execute(
-        "UPDATE projects SET generation=? WHERE path=? AND generation=?",
+        "UPDATE cap_projects SET generation=? WHERE path=? AND generation=?",
         (new_generation, project, recorded),
     ).rowcount:
         return False
     db.execute(
-        "UPDATE occupancy SET generation=? WHERE project=? AND generation=?",
+        "UPDATE cap_occupancy SET generation=? WHERE project=? AND generation=?",
         (new_generation, project, recorded),
     )
     _bump_health({"generation_migrations": 1})
@@ -1147,23 +1325,23 @@ def _capacity_for_workspace(workspace):
 
 
 def _register_project(db, project, generation):
-    existing = db.execute("SELECT generation FROM projects WHERE path=?", (project,)).fetchone()
+    existing = db.execute("SELECT generation FROM cap_projects WHERE path=?", (project,)).fetchone()
     if existing is not None and existing[0] != generation:
         if _migrate_project_generation_in_tx(db, project, existing[0], generation):
             return
     db.execute(
-        "INSERT INTO projects(path,generation) VALUES (?,?) ON CONFLICT(path) DO UPDATE SET "
+        "INSERT INTO cap_projects(path,generation) VALUES (?,?) ON CONFLICT(path) DO UPDATE SET "
         "generation=excluded.generation,complete=0,after_run='',issue='',capacity_slots=NULL,"
         "capacity_seeded=0,inventory_after=0,inventory_slots=0,inventory_complete_basis=0,"
         "prune_epoch=projects.prune_epoch+1,pruned_version_floor=0 "
-        "WHERE projects.generation!=excluded.generation",
+        "WHERE cap_projects.generation!=excluded.generation",
         (project, generation),
     )
 
 
 def _project_prune_fences(db, project: str) -> tuple[str, int, int]:
     row = db.execute(
-        "SELECT generation,prune_epoch,pruned_version_floor FROM projects WHERE path=?",
+        "SELECT generation,prune_epoch,pruned_version_floor FROM cap_projects WHERE path=?",
         (project,),
     ).fetchone()
     if row is None:
@@ -1183,7 +1361,7 @@ def _read_project_prune_epoch(directory: Path | None, project: str) -> tuple[str
         projection = _capacity_index(directory, read_only=True)
         with projection.committed() as db:
             db.execute("BEGIN")
-            row = db.execute("SELECT prune_epoch FROM projects WHERE path=?", (project,)).fetchone()
+            row = db.execute("SELECT prune_epoch FROM cap_projects WHERE path=?", (project,)).fetchone()
             return (project, int(row[0])) if row is not None else (project, 0)
     except (OSError, sqlite3.Error, SubagentRunIndexUnavailable):
         return None
@@ -1193,31 +1371,31 @@ def _set_run_occupancy(db, project, generation, run_id, row, *, version=None, no
     if row is None:
         if version is None:
             existing = db.execute(
-                "SELECT version FROM occupancy WHERE project=? AND run_id=?",
+                "SELECT version FROM cap_occupancy WHERE project=? AND run_id=?",
                 (project, run_id),
             ).fetchone()
             if existing is not None and existing[0] > 0:
                 ts = float(time.time() if now is None else now)
                 db.execute(
-                    "UPDATE occupancy SET active=0,intent=NULL,intent_pid=0,intent_at=0,"
+                    "UPDATE cap_occupancy SET active=0,intent=NULL,intent_pid=0,intent_at=0,"
                     "deleted=1,tombstone_at=CASE WHEN tombstone_at>0 THEN tombstone_at ELSE ? END "
                     "WHERE project=? AND run_id=? AND version>0",
                     (ts, project, run_id),
                 )
             else:
-                db.execute("DELETE FROM occupancy WHERE project=? AND run_id=?", (project, run_id))
+                db.execute("DELETE FROM cap_occupancy WHERE project=? AND run_id=?", (project, run_id))
         else:
             ver = int(version)
             ts = float(time.time() if now is None else now)
             db.execute(
-                "INSERT INTO occupancy(project,run_id,active,generation,intent,version,intent_pid,intent_at,"
+                "INSERT INTO cap_occupancy(project,run_id,active,generation,intent,version,intent_pid,intent_at,"
                 "deleted,tombstone_at) VALUES (?,?,0,?,NULL,?,0,0,1,?) "
                 "ON CONFLICT(project,run_id) DO UPDATE SET "
                 "active=0,generation=excluded.generation,intent=NULL,"
                 "version=CASE WHEN occupancy.generation=excluded.generation "
                 "THEN max(occupancy.version,excluded.version) ELSE excluded.version END,"
                 "intent_pid=0,intent_at=0,deleted=1,tombstone_at=excluded.tombstone_at "
-                "WHERE occupancy.generation!=excluded.generation "
+                "WHERE cap_occupancy.generation!=excluded.generation "
                 "OR occupancy.version<excluded.version "
                 "OR (occupancy.version=excluded.version AND "
                 "(occupancy.deleted=0 OR occupancy.active!=0 OR occupancy.intent IS NOT NULL))",
@@ -1226,14 +1404,14 @@ def _set_run_occupancy(db, project, generation, run_id, row, *, version=None, no
     else:
         ver = int(version) if version is not None else 0
         db.execute(
-            "INSERT INTO occupancy(project,run_id,active,generation,intent,version,intent_pid,intent_at,"
+            "INSERT INTO cap_occupancy(project,run_id,active,generation,intent,version,intent_pid,intent_at,"
             "deleted,tombstone_at) VALUES (?,?,?,?,NULL,?,0,0,0,0) "
             "ON CONFLICT(project,run_id) DO UPDATE SET "
             "active=excluded.active,generation=excluded.generation,intent=NULL,"
             "version=CASE WHEN occupancy.generation=excluded.generation "
             "THEN max(occupancy.version,excluded.version) ELSE excluded.version END,"
             "intent_pid=0,intent_at=0,deleted=0,tombstone_at=0 "
-            "WHERE occupancy.generation!=excluded.generation "
+            "WHERE cap_occupancy.generation!=excluded.generation "
             "OR occupancy.version<excluded.version "
             "OR (occupancy.version=excluded.version AND occupancy.intent IS NOT NULL) "
             "OR (?=0 AND occupancy.intent IS NOT NULL)",
@@ -1247,17 +1425,11 @@ def stage_capacity_changes(index, local, changes):
         return None
     directory = index.capacity_directory
     if directory is None:
-        if getattr(local, "uses_runtime_db", False):
-            binding = local.execute(
-                "SELECT directory FROM run_owner_capacity_binding WHERE root_key=?",
-                (local.root_key,),
-            ).fetchone()
-            directory = Path(binding[0]) if binding else None
-        elif local.execute(
-            "SELECT 1 FROM sqlite_master WHERE name='owner_capacity_binding' AND type='table'",
-        ).fetchone():
-            binding = local.execute("SELECT directory FROM owner_capacity_binding").fetchone()
-            directory = Path(binding[0]) if binding else None
+        binding = local.execute(
+            "SELECT directory FROM run_owner_capacity_binding WHERE root_key=?",
+            (local.root_key,),
+        ).fetchone()
+        directory = Path(binding[0]) if binding else None
     if directory is None:
         directory = _capacity_for_workspace(workspace)
     if directory is None:
@@ -1301,7 +1473,7 @@ def stage_capacity_changes(index, local, changes):
             for row in unversioned_rows:
                 staged_changes[row[1]] = changes[row[1]]
             db.executemany(
-                "INSERT INTO occupancy(project,run_id,active,generation,intent,version,intent_pid,intent_at,"
+                "INSERT INTO cap_occupancy(project,run_id,active,generation,intent,version,intent_pid,intent_at,"
                 "deleted,tombstone_at) VALUES (?,?,?,?,?,0,?,?,0,0) ON CONFLICT(project,run_id) DO UPDATE SET "
                 "active=max(occupancy.active,excluded.active),"
                 "generation=CASE WHEN occupancy.generation=excluded.generation OR "
@@ -1322,7 +1494,7 @@ def stage_capacity_changes(index, local, changes):
             for row in versioned_rows:
                 staged_changes[row[1]] = changes[row[1]]
             db.executemany(
-                "INSERT INTO occupancy(project,run_id,active,generation,intent,version,intent_pid,intent_at,"
+                "INSERT INTO cap_occupancy(project,run_id,active,generation,intent,version,intent_pid,intent_at,"
                 "deleted,tombstone_at) VALUES (?,?,?,?,?,0,?,?,0,0) ON CONFLICT(project,run_id) DO UPDATE SET "
                 "active=max(occupancy.active,excluded.active),"
                 "generation=CASE WHEN occupancy.generation=excluded.generation OR "
@@ -1337,7 +1509,7 @@ def stage_capacity_changes(index, local, changes):
                 "(occupancy.active=0 AND occupancy.intent IS NULL)) THEN 0 ELSE occupancy.deleted END,"
                 "tombstone_at=CASE WHEN excluded.active=1 AND (occupancy.generation=excluded.generation OR "
                 "(occupancy.active=0 AND occupancy.intent IS NULL)) THEN 0 ELSE occupancy.tombstone_at END "
-                "WHERE occupancy.generation!=excluded.generation OR occupancy.version<?",
+                "WHERE cap_occupancy.generation!=excluded.generation OR cap_occupancy.version<?",
                 versioned_rows,
             )
     intent = (projection, project, generation, token, staged_changes)
@@ -1372,7 +1544,7 @@ def _apply_versioned_occupancy(
     if proj_gen == generation and version is not None and int(version) <= current_pruned_floor:
         return False
     existing = db.execute(
-        "SELECT active,generation,intent,version,intent_pid,intent_at,deleted FROM occupancy "
+        "SELECT active,generation,intent,version,intent_pid,intent_at,deleted FROM cap_occupancy "
         "WHERE project=? AND run_id=?",
         (project, run_id),
     ).fetchone()
@@ -1417,7 +1589,7 @@ def _settle_run_intent(db, project, generation, run_id, token, row):
             if confirmed is not None:
                 confirmed[run_id] = version
         return
-    existing_intent = db.execute("SELECT generation,intent FROM occupancy WHERE project=? AND run_id=?",
+    existing_intent = db.execute("SELECT generation,intent FROM cap_occupancy WHERE project=? AND run_id=?",
                                  (project, run_id)).fetchone()
     if existing_intent is not None and tuple(existing_intent) == (generation, token):
         _set_run_occupancy(db, project, generation, run_id, row)
@@ -1440,7 +1612,7 @@ def _read_capacity_snapshot(directory, reader):
 def _read_reservation_settlement_evidence(directory, local, workspace, generation, run_ids):
     """基于本项目 occupancy + .run-index 核实指定 run_ids 的发布/结清证明；允许 sibling/自身 complete=0。"""
     def _read_occ(db):
-        registered = db.execute("SELECT generation,complete FROM projects WHERE path=?", (workspace,)).fetchone()
+        registered = db.execute("SELECT generation,complete FROM cap_projects WHERE path=?", (workspace,)).fetchone()
         actual = _index_generation(local)
         if not registered or actual != generation:
             raise OwnerCapacityUnavailable("本项目的容量索引代次已变化，请等待库存维护核实")
@@ -1451,7 +1623,7 @@ def _read_reservation_settlement_evidence(directory, local, workspace, generatio
         in_flight = set()
         for run_id in run_ids:
             row = db.execute(
-                "SELECT generation,intent FROM occupancy WHERE project=? AND run_id=?",
+                "SELECT generation,intent FROM cap_occupancy WHERE project=? AND run_id=?",
                 (workspace, run_id),
             ).fetchone()
             if row is None:
@@ -1469,29 +1641,17 @@ def _read_reservation_settlement_evidence(directory, local, workspace, generatio
     remaining = set(run_ids) - settled - in_flight
     with local.committed() as db:
         db.execute("BEGIN")
-        if getattr(db, "uses_runtime_db", False):
-            rk = db.root_key
-            meta = dict(db.execute("SELECT key,value FROM run_meta WHERE root_key=? AND key IN ('complete','inventory_ready')", (rk,)))
-            has_pending_inv = db.execute("SELECT 1 FROM run_inventory WHERE root_key=? AND done=0 LIMIT 1", (rk,)).fetchone() is not None
-            local_complete = meta.get("complete") == 1 and not has_pending_inv
-            for run_id in remaining:
-                run_row = db.execute("SELECT active,pending FROM run_runs WHERE root_key=? AND run_id=?", (rk, run_id)).fetchone()
-                pending_row = db.execute("SELECT 1 FROM run_pending_commits WHERE root_key=? AND run_id=?", (rk, run_id)).fetchone()
-                if run_row is not None and tuple(run_row) == (0, 0) and pending_row is None:
-                    settled.add(run_id)
-                elif run_row is not None or pending_row is not None:
-                    in_flight.add(run_id)
-        else:
-            meta = dict(db.execute("SELECT key,value FROM meta WHERE key IN ('complete','inventory_ready')"))
-            has_pending_inv = db.execute("SELECT 1 FROM inventory WHERE done=0 LIMIT 1").fetchone() is not None
-            local_complete = meta.get("complete") == 1 and not has_pending_inv
-            for run_id in remaining:
-                run_row = db.execute("SELECT active,pending FROM runs WHERE run_id=?", (run_id,)).fetchone()
-                pending_row = db.execute("SELECT 1 FROM pending_commits WHERE run_id=?", (run_id,)).fetchone()
-                if run_row is not None and tuple(run_row) == (0, 0) and pending_row is None:
-                    settled.add(run_id)
-                elif run_row is not None or pending_row is not None:
-                    in_flight.add(run_id)
+        rk = db.root_key
+        meta = dict(db.execute("SELECT key,value FROM run_meta WHERE root_key=? AND key IN ('complete','inventory_ready')", (rk,)))
+        has_pending_inv = db.execute("SELECT 1 FROM run_inventory WHERE root_key=? AND done=0 LIMIT 1", (rk,)).fetchone() is not None
+        local_complete = meta.get("complete") == 1 and not has_pending_inv
+        for run_id in remaining:
+            run_row = db.execute("SELECT active,pending FROM run_runs WHERE root_key=? AND run_id=?", (rk, run_id)).fetchone()
+            pending_row = db.execute("SELECT 1 FROM run_pending_commits WHERE root_key=? AND run_id=?", (rk, run_id)).fetchone()
+            if run_row is not None and tuple(run_row) == (0, 0) and pending_row is None:
+                settled.add(run_id)
+            elif run_row is not None or pending_row is not None:
+                in_flight.add(run_id)
     if _index_generation(local) != generation:
         raise OwnerCapacityUnavailable("核实预留发表时项目索引代次已变化")
     return settled, in_flight, local_complete
@@ -1500,7 +1660,7 @@ def _read_reservation_settlement_evidence(directory, local, workspace, generatio
 def _require_owner_coverage(db, required_project=None, *, publication=False):
     if required_project is not None:
         project, generation = required_project
-        registered = db.execute("SELECT generation,complete FROM projects WHERE path=?", (project,)).fetchone()
+        registered = db.execute("SELECT generation,complete FROM cap_projects WHERE path=?", (project,)).fetchone()
         try:
             actual = _index_generation(SimpleNamespace(path=Path(project) / SubagentRunIndex.filename))
         except (OSError, OwnerCapacityUnavailable):
@@ -1515,7 +1675,7 @@ def _require_owner_coverage(db, required_project=None, *, publication=False):
             raise OwnerCapacityUnavailable("本项目的容量索引代次已变化，请等待库存维护核实")
         if publication and registered[1] != 1:
             raise OwnerCapacityUnavailable("本项目的发表库存未核实，请保留预留并等待维护")
-    cov_row = db.execute("SELECT complete FROM coverage").fetchone()
+    cov_row = db.execute("SELECT complete FROM cap_coverage").fetchone()
     if cov_row is None or cov_row[0] != 1:
         raise OwnerCapacityUnavailable(
             "owner 子代理项目清单迁移未完成，请等待维护核实项目库存后再试"
@@ -1524,7 +1684,7 @@ def _require_owner_coverage(db, required_project=None, *, publication=False):
         return 0
     # 非请求项目由原有分页代次巡检核对。正常写者在本地提交前先通过 owner 库登记代次。
     fault = db.execute(
-        "SELECT path,issue FROM projects INDEXED BY projects_capacity_unproven "
+        "SELECT path,issue FROM cap_projects INDEXED BY idx_cap_projects_unproven "
         "WHERE complete=0 AND capacity_slots IS NULL ORDER BY path LIMIT 1",
     ).fetchone()
     if fault:
@@ -1532,14 +1692,14 @@ def _require_owner_coverage(db, required_project=None, *, publication=False):
         raise OwnerCapacityUnavailable(
             f"项目 {Path(path).parent.name} 未取得容量上界（{issue or 'inventory_unverified'}），请核查运行索引并等待维护"
         )
-    return db.execute("SELECT value FROM residual_total").fetchone()[0]
+    return db.execute("SELECT value FROM cap_residual_total").fetchone()[0]
 
 
 def _known_ids(db, workspace, run_ids, *, generation=None):
     return {
         run_id for run_id in run_ids
         if db.execute(
-            "SELECT 1 FROM occupancy WHERE project=? AND run_id=? AND (intent IS NULL OR active=1) "
+            "SELECT 1 FROM cap_occupancy WHERE project=? AND run_id=? AND (intent IS NULL OR active=1) "
             "AND (? IS NULL OR generation=?)",
             (workspace, run_id, generation, generation),
         ).fetchone()
@@ -1548,11 +1708,11 @@ def _known_ids(db, workspace, run_ids, *, generation=None):
 
 def _owner_occupancy(db, ledger, *, exclude="", required_project=None):
     residual = _require_owner_coverage(db, required_project)
-    active = db.execute("SELECT value FROM active_total").fetchone()[0] + residual
+    active = db.execute("SELECT value FROM cap_active_total").fetchone()[0] + residual
     reserved = 0
     for reservation_id, row in ledger["reservations"].items():
         if reservation_id != exclude:
-            project = db.execute("SELECT generation FROM projects WHERE path=?", (row["workspace"],)).fetchone()
+            project = db.execute("SELECT generation FROM cap_projects WHERE path=?", (row["workspace"],)).fetchone()
             known = _known_ids(db, row["workspace"], row["run_ids"], generation=project[0]) if project else ()
             reserved += max(0, row["count"] - len(known))
     return active, reserved
@@ -1599,7 +1759,7 @@ def _inspect_project(path):
 
 
 def _discovery_state(db):
-    return db.execute("SELECT complete,discovery_generation,discovery_cursor FROM coverage").fetchone()
+    return db.execute("SELECT complete,discovery_generation,discovery_cursor FROM cap_coverage").fetchone()
 
 
 def _project_source(projection):
@@ -1728,11 +1888,11 @@ def _publish_discovery_page(projection, source, previous, generation, cursor, na
                 if observation:
                     _register_project(db, path, observation)
                 elif observation == "":
-                    db.execute("INSERT OR IGNORE INTO projects(path,generation) VALUES (?, '')", (path,))
+                    db.execute("INSERT OR IGNORE INTO cap_projects(path,generation) VALUES (?, '')", (path,))
                 if path in registered:
-                    db.execute("UPDATE projects SET retirement_registered=1 WHERE path=?", (path,))
+                    db.execute("UPDATE cap_projects SET retirement_registered=1 WHERE path=?", (path,))
             if last:
-                db.execute("UPDATE coverage SET complete=?,discovery_generation=?,discovery_cursor=?",
+                db.execute("UPDATE cap_coverage SET complete=?,discovery_generation=?,discovery_cursor=?",
                            (int(finished), generation, "" if finished else cursor))
         return True
 
@@ -1751,30 +1911,15 @@ def _publish_discovery_page(projection, source, previous, generation, cursor, na
 
 def _capacity_inventory_page(local, after):
     # 两个稀疏索引按同一个 seq 上界推进。封闭名单中未知项结项后的占用只会减少。
-    if getattr(local, "uses_runtime_db", False):
-        rk = local.root_key
-        rows = local.execute(
-            "SELECT seq,done,error_type FROM ("
-            "SELECT seq,done,error_type FROM run_inventory INDEXED BY idx_run_inventory_remaining "
-            "WHERE root_key=? AND done=0 AND seq>? ORDER BY seq LIMIT ?) "
-            "UNION ALL SELECT seq,done,error_type FROM (SELECT seq,done,error_type FROM run_inventory "
-            f"INDEXED BY idx_run_inventory_capacity_contributors WHERE root_key=? AND {CAPACITY_INVENTORY_CONTRIBUTORS} AND seq>? ORDER BY seq LIMIT ?) ORDER BY seq LIMIT ?",
-            (rk, after, _MIGRATION_PAGE, rk, after, _MIGRATION_PAGE, _MIGRATION_PAGE),
-        ).fetchall()
-    else:
-        if has_capacity_inventory_index(local):
-            indexed = f"inventory_capacity_contributors WHERE {CAPACITY_INVENTORY_CONTRIBUTORS}"
-        else:
-            # 热初始化不安装旧库索引。维护到来前仍可用原稀疏库存页有界推进。
-            indexed = "inventory_skipped WHERE done=1 AND error_type!=''"
-        rows = local.execute(
-            "SELECT seq,done,error_type FROM ("
-            "SELECT seq,done,error_type FROM inventory INDEXED BY inventory_remaining "
-            "WHERE done=0 AND seq>? ORDER BY seq LIMIT ?) "
-            "UNION ALL SELECT seq,done,error_type FROM (SELECT seq,done,error_type FROM inventory "
-            f"INDEXED BY {indexed} AND seq>? ORDER BY seq LIMIT ?) ORDER BY seq LIMIT ?",
-            (after, _MIGRATION_PAGE, after, _MIGRATION_PAGE, _MIGRATION_PAGE),
-        ).fetchall()
+    rk = local.root_key
+    rows = local.execute(
+        "SELECT seq,done,error_type FROM ("
+        "SELECT seq,done,error_type FROM run_inventory INDEXED BY idx_run_inventory_remaining "
+        "WHERE root_key=? AND done=0 AND seq>? ORDER BY seq LIMIT ?) "
+        "UNION ALL SELECT seq,done,error_type FROM (SELECT seq,done,error_type FROM run_inventory "
+        f"INDEXED BY idx_run_inventory_capacity_contributors WHERE root_key=? AND {CAPACITY_INVENTORY_CONTRIBUTORS} AND seq>? ORDER BY seq LIMIT ?) ORDER BY seq LIMIT ?",
+        (rk, after, _MIGRATION_PAGE, rk, after, _MIGRATION_PAGE, _MIGRATION_PAGE),
+    ).fetchall()
     slots = 0
     for seq, done, error_type in rows:
         if not done or error_type == "InventoryCanonicalMismatch":
@@ -1789,9 +1934,9 @@ def _capacity_inventory_page(local, after):
 def _owner_rows_for_seed(db, project: str, after_run: str) -> list[tuple[str]]:
     page = _MIGRATION_PAGE
     return db.execute(
-        "SELECT run_id FROM (SELECT run_id FROM occupancy INDEXED BY occupancy_capacity_active_key "
+        "SELECT run_id FROM (SELECT run_id FROM cap_occupancy INDEXED BY idx_cap_occupancy_active_key "
         "WHERE active=1 AND project=? AND run_id>? ORDER BY run_id LIMIT ?) "
-        "UNION SELECT run_id FROM (SELECT run_id FROM occupancy INDEXED BY occupancy_intents "
+        "UNION SELECT run_id FROM (SELECT run_id FROM cap_occupancy INDEXED BY idx_cap_occupancy_intents "
         "WHERE intent IS NOT NULL AND project=? AND run_id>? ORDER BY run_id LIMIT ?) "
         "ORDER BY run_id LIMIT ?", (project, after_run, page, project, after_run, page, page),
     ).fetchall()
@@ -1799,39 +1944,22 @@ def _owner_rows_for_seed(db, project: str, after_run: str) -> list[tuple[str]]:
 
 def _read_local_seed_entries(local, owner_rows, after_run: str):
     page = _MIGRATION_PAGE
-    if getattr(local, "uses_runtime_db", False):
-        rk = local.root_key
-        local_rows = local.execute(
-            "SELECT run_id FROM (SELECT run_id FROM run_runs INDEXED BY idx_run_runs_active "
-            "WHERE root_key=? AND active=1 AND run_id>? ORDER BY run_id LIMIT ?) "
-            "UNION SELECT run_id FROM (SELECT run_id FROM run_pending_commits WHERE root_key=? AND run_id>? ORDER BY run_id LIMIT ?) "
-            "ORDER BY run_id LIMIT ?", (rk, after_run, page, rk, after_run, page, page),
-        ).fetchall()
-        run_ids = sorted({row[0] for row in list(local_rows) + list(owner_rows)})[:page]
-        entries = []
-        for run_id in run_ids:
-            row = local.execute("SELECT active FROM run_runs WHERE root_key=? AND run_id=?", (rk, run_id)).fetchone()
-            has_pending = (
-                row is None and local.execute("SELECT 1 FROM run_pending_commits WHERE root_key=? AND run_id=?", (rk, run_id)).fetchone() is not None
-            )
-            if row is not None or has_pending:
-                entries.append((run_id, row[0] if row is not None else 1, row is not None))
-    else:
-        local_rows = local.execute(
-            "SELECT run_id FROM (SELECT run_id FROM runs INDEXED BY runs_active "
-            "WHERE active=1 AND run_id>? ORDER BY run_id LIMIT ?) "
-            "UNION SELECT run_id FROM (SELECT run_id FROM pending_commits WHERE run_id>? ORDER BY run_id LIMIT ?) "
-            "ORDER BY run_id LIMIT ?", (after_run, page, after_run, page, page),
-        ).fetchall()
-        run_ids = sorted({run_id for (run_id,) in local_rows + owner_rows})[:page]
-        entries = []
-        for run_id in run_ids:
-            row = local.execute("SELECT active FROM runs WHERE run_id=?", (run_id,)).fetchone()
-            has_pending = (
-                row is None and local.execute("SELECT 1 FROM pending_commits WHERE run_id=?", (run_id,)).fetchone() is not None
-            )
-            if row is not None or has_pending:
-                entries.append((run_id, row[0] if row is not None else 1, row is not None))
+    rk = local.root_key
+    local_rows = local.execute(
+        "SELECT run_id FROM (SELECT run_id FROM run_runs INDEXED BY idx_run_runs_active "
+        "WHERE root_key=? AND active=1 AND run_id>? ORDER BY run_id LIMIT ?) "
+        "UNION SELECT run_id FROM (SELECT run_id FROM run_pending_commits WHERE root_key=? AND run_id>? ORDER BY run_id LIMIT ?) "
+        "ORDER BY run_id LIMIT ?", (rk, after_run, page, rk, after_run, page, page),
+    ).fetchall()
+    run_ids = sorted({row[0] for row in list(local_rows) + list(owner_rows)})[:page]
+    entries = []
+    for run_id in run_ids:
+        row = local.execute("SELECT active FROM run_runs WHERE root_key=? AND run_id=?", (rk, run_id)).fetchone()
+        has_pending = (
+            row is None and local.execute("SELECT 1 FROM run_pending_commits WHERE root_key=? AND run_id=?", (rk, run_id)).fetchone() is not None
+        )
+        if row is not None or has_pending:
+            entries.append((run_id, row[0] if row is not None else 1, row is not None))
     next_after = run_ids[-1] if run_ids else after_run
     return next_after, len(run_ids) < page, entries
 
@@ -1839,7 +1967,7 @@ def _read_local_seed_entries(local, owner_rows, after_run: str):
 def _apply_seed_entries(db, project, generation, entries):
     for run_id, active, has_run_row in entries:
         current = db.execute(
-            "SELECT generation,intent,version FROM occupancy WHERE project=? AND run_id=?",
+            "SELECT generation,intent,version FROM cap_occupancy WHERE project=? AND run_id=?",
             (project, run_id),
         ).fetchone()
         if current is None or (current[1] is None and current[2] == 0 and (current[0] == generation or active and has_run_row)):
@@ -1847,7 +1975,7 @@ def _apply_seed_entries(db, project, generation, entries):
             _set_run_occupancy(db, project, generation, run_id, (active,))
         elif current[0] != generation and active:
             db.execute(
-                "UPDATE occupancy SET active=1,deleted=0,tombstone_at=0 WHERE project=? AND run_id=? AND active=0",
+                "UPDATE cap_occupancy SET active=1,deleted=0,tombstone_at=0 WHERE project=? AND run_id=? AND active=0",
                 (project, run_id),
             )
 
@@ -1892,7 +2020,7 @@ def _reconcile_prior_generation_occupancy_in_tx(
     preserved = 0
     for run_id, occ_active, occ_gen, occ_intent, _occ_ver, intent_pid, intent_at in prior_rows:
         current = db.execute(
-            "SELECT active,generation,intent FROM occupancy WHERE project=? AND run_id=?",
+            "SELECT active,generation,intent FROM cap_occupancy WHERE project=? AND run_id=?",
             (project, run_id),
         ).fetchone()
         if current is None or current[1] == generation:
@@ -1912,7 +2040,7 @@ def _reconcile_prior_generation_occupancy_in_tx(
             out_ver, out_active = out_entry
             target_active = int(out_active) if out_active is not None else 0
             db.execute(
-                "UPDATE occupancy SET active=?,generation=?,intent=NULL,version=?,intent_pid=0,intent_at=0,"
+                "UPDATE cap_occupancy SET active=?,generation=?,intent=NULL,version=?,intent_pid=0,intent_at=0,"
                 "deleted=?,tombstone_at=? WHERE project=? AND run_id=? AND generation=?",
                 (target_active, generation, int(out_ver), int(out_active is None),
                  now if out_active is None else 0.0, project, run_id, occ_gen),
@@ -1923,7 +2051,7 @@ def _reconcile_prior_generation_occupancy_in_tx(
         if in_pending or (run_row is not None and run_row[0] == 1):
             # 规范仍为活跃（或正在提交）：将代次移交给当前代次，保留 active=1 占位。
             db.execute(
-                "UPDATE occupancy SET active=1,generation=?,intent=NULL,version=0,intent_pid=0,intent_at=0,"
+                "UPDATE cap_occupancy SET active=1,generation=?,intent=NULL,version=0,intent_pid=0,intent_at=0,"
                 "deleted=0,tombstone_at=0 WHERE project=? AND run_id=? AND generation=?",
                 (generation, project, run_id, occ_gen),
             )
@@ -1934,7 +2062,7 @@ def _reconcile_prior_generation_occupancy_in_tx(
         if run_row is not None and tuple(run_row) == (0, 0) and not in_pending:
             # 本代运行索引已证明该 run 结项且非未决提交：结清旧代占位（version 重置为 0，留待正常更新）。
             db.execute(
-                "UPDATE occupancy SET active=0,generation=?,intent=NULL,version=0,intent_pid=0,intent_at=0,"
+                "UPDATE cap_occupancy SET active=0,generation=?,intent=NULL,version=0,intent_pid=0,intent_at=0,"
                 "deleted=0,tombstone_at=0 WHERE project=? AND run_id=? AND generation=?",
                 (generation, project, run_id, occ_gen),
             )
@@ -1945,7 +2073,7 @@ def _reconcile_prior_generation_occupancy_in_tx(
         if run_row is None and not in_pending:
             if disk_state == "ended":
                 db.execute(
-                    "UPDATE occupancy SET active=0,generation=?,intent=NULL,version=0,intent_pid=0,intent_at=0,"
+                    "UPDATE cap_occupancy SET active=0,generation=?,intent=NULL,version=0,intent_pid=0,intent_at=0,"
                     "deleted=0,tombstone_at=0 WHERE project=? AND run_id=? AND generation=?",
                     (generation, project, run_id, occ_gen),
                 )
@@ -1954,14 +2082,14 @@ def _reconcile_prior_generation_occupancy_in_tx(
                 reconciled += 1
             elif disk_state == "active":
                 db.execute(
-                    "UPDATE occupancy SET active=1,generation=?,intent=NULL,version=0,intent_pid=0,intent_at=0,"
+                    "UPDATE cap_occupancy SET active=1,generation=?,intent=NULL,version=0,intent_pid=0,intent_at=0,"
                     "deleted=0,tombstone_at=0 WHERE project=? AND run_id=? AND generation=?",
                     (generation, project, run_id, occ_gen),
                 )
                 reconciled += 1
             elif disk_state == "absent" and (local_complete or occ_intent is not None):
                 db.execute(
-                    "DELETE FROM occupancy WHERE project=? AND run_id=? AND generation=?",
+                    "DELETE FROM cap_occupancy WHERE project=? AND run_id=? AND generation=?",
                     (project, run_id, occ_gen),
                 )
                 if occ_intent is not None:
@@ -1990,13 +2118,13 @@ def _seed_project_capacity_impl(projection, index, *, project: str, _recheck_dep
         try:
             proj_row = db.execute(
                 "SELECT generation,complete,after_run,issue,capacity_slots,capacity_seeded,"
-                "inventory_after,inventory_slots,inventory_complete_basis,prune_epoch FROM projects WHERE path=?",
+                "inventory_after,inventory_slots,inventory_complete_basis,prune_epoch FROM cap_projects WHERE path=?",
                 (project,),
             ).fetchone()
         except sqlite3.OperationalError:
             proj_row = db.execute(
                 "SELECT generation,complete,after_run,issue,capacity_slots,capacity_seeded,"
-                "inventory_after,inventory_slots,inventory_complete_basis FROM projects WHERE path=?",
+                "inventory_after,inventory_slots,inventory_complete_basis FROM cap_projects WHERE path=?",
                 (project,),
             ).fetchone()
         step1_prune_epoch = int(proj_row[9] or 0) if proj_row is not None and len(proj_row) > 9 else 0
@@ -2007,18 +2135,18 @@ def _seed_project_capacity_impl(projection, index, *, project: str, _recheck_dep
         )
         effective_gen = proj_row[0] if migrating_legacy else generation
         intents = db.execute(
-            "SELECT run_id,intent,version,intent_pid,intent_at FROM occupancy INDEXED BY occupancy_intents "
+            "SELECT run_id,intent,version,intent_pid,intent_at FROM cap_occupancy INDEXED BY idx_cap_occupancy_intents "
             "WHERE project=? AND generation=? AND intent IS NOT NULL "
             "ORDER BY run_id LIMIT ?", (project, effective_gen, _MIGRATION_PAGE),
         ).fetchall()
         prior_rows = db.execute(
-            "SELECT run_id,active,generation,intent,version,intent_pid,intent_at FROM occupancy "
+            "SELECT run_id,active,generation,intent,version,intent_pid,intent_at FROM cap_occupancy "
             "WHERE project=? AND generation!=? AND generation!=? AND (active=1 OR intent IS NOT NULL) "
             "ORDER BY run_id LIMIT ?",
             (project, generation, effective_gen, _MIGRATION_PAGE),
         ).fetchall()
         has_expired_tombstones = db.execute(
-            "SELECT 1 FROM occupancy INDEXED BY occupancy_tombstones "
+            "SELECT 1 FROM cap_occupancy INDEXED BY idx_cap_occupancy_tombstones "
             "WHERE project=? AND deleted=1 AND active=0 AND intent IS NULL "
             "AND tombstone_at>0 AND tombstone_at<=? LIMIT 1",
             (project, tombstone_cutoff),
@@ -2038,74 +2166,34 @@ def _seed_project_capacity_impl(projection, index, *, project: str, _recheck_dep
     # 2) 只读快照读取 .run-index.sqlite3 的 outbox、runs 及 inventory（严格不嵌套写入两库）。
     with index.committed() as local:
         local.execute("BEGIN")
-        uses_rt = getattr(local, "uses_runtime_db", False)
-        rk = local.root_key if uses_rt else ""
-        if uses_rt:
-            seq_row = local.execute("SELECT value FROM run_meta WHERE root_key=? AND key='capacity_version_seq'", (rk,)).fetchone()
-            seq_before = seq_row[0] if seq_row is not None else 0
-            has_outbox_table = True
-            outbox_rows = [tuple(r) for r in local.execute(
-                "SELECT run_id,version,active FROM run_capacity_outbox WHERE root_key=? ORDER BY run_id LIMIT ?",
-                (rk, _MIGRATION_PAGE),
-            ).fetchall()]
-            local_intent_runs = {}
-            local_intent_outbox = {}
-            for run_id, _token, _occ_ver, _pid, _at in intents:
-                r_row = local.execute("SELECT active FROM run_runs WHERE root_key=? AND run_id=?", (rk, run_id)).fetchone()
-                local_intent_runs[run_id] = tuple(r_row) if r_row is not None else None
-                o_row = local.execute("SELECT version,active FROM run_capacity_outbox WHERE root_key=? AND run_id=?", (rk, run_id)).fetchone()
-                local_intent_outbox[run_id] = tuple(o_row) if o_row is not None else None
-            local_prior_evidence = {}
-            for run_id, _occ_active, _occ_gen, _occ_intent, _occ_ver, _pid, _at in prior_rows:
-                o_row = local.execute("SELECT version,active FROM run_capacity_outbox WHERE root_key=? AND run_id=?", (rk, run_id)).fetchone()
-                out_entry = tuple(o_row) if o_row is not None else None
-                r_row = local.execute("SELECT active,pending FROM run_runs WHERE root_key=? AND run_id=?", (rk, run_id)).fetchone()
-                run_row = tuple(r_row) if r_row is not None else None
-                in_pending = local.execute("SELECT 1 FROM run_pending_commits WHERE root_key=? AND run_id=?", (rk, run_id)).fetchone() is not None
-                disk_state = "skipped"
-                if out_entry is None and run_row is None and not in_pending:
-                    disk_state = _classify_disk_task_state(index.workspace, run_id)
-                local_prior_evidence[run_id] = (out_entry, run_row, in_pending, disk_state)
-            meta = dict(local.execute("SELECT key,value FROM run_meta WHERE root_key=? AND key IN ('complete','inventory_ready')", (rk,)))
-            has_pending_inv = local.execute("SELECT 1 FROM run_inventory WHERE root_key=? AND done=0 LIMIT 1", (rk,)).fetchone() is not None
-        else:
-            seq_row = local.execute("SELECT value FROM meta WHERE key='capacity_version_seq'").fetchone()
-            seq_before = seq_row[0] if seq_row is not None else 0
-            has_outbox_table = local.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='capacity_outbox'",
-            ).fetchone() is not None
-            outbox_rows = (
-                local.execute(
-                    "SELECT run_id,version,active FROM capacity_outbox ORDER BY run_id LIMIT ?",
-                    (_MIGRATION_PAGE,),
-                ).fetchall()
-                if has_outbox_table
-                else []
-            )
-            local_intent_runs = {}
-            local_intent_outbox = {}
-            for run_id, _token, _occ_ver, _pid, _at in intents:
-                local_intent_runs[run_id] = local.execute("SELECT active FROM runs WHERE run_id=?", (run_id,)).fetchone()
-                local_intent_outbox[run_id] = (
-                    local.execute("SELECT version,active FROM capacity_outbox WHERE run_id=?", (run_id,)).fetchone()
-                    if has_outbox_table
-                    else None
-                )
-            local_prior_evidence = {}
-            for run_id, _occ_active, _occ_gen, _occ_intent, _occ_ver, _pid, _at in prior_rows:
-                out_entry = (
-                    local.execute("SELECT version,active FROM capacity_outbox WHERE run_id=?", (run_id,)).fetchone()
-                    if has_outbox_table
-                    else None
-                )
-                run_row = local.execute("SELECT active,pending FROM runs WHERE run_id=?", (run_id,)).fetchone()
-                in_pending = local.execute("SELECT 1 FROM pending_commits WHERE run_id=?", (run_id,)).fetchone() is not None
-                disk_state = "skipped"
-                if out_entry is None and run_row is None and not in_pending:
-                    disk_state = _classify_disk_task_state(index.workspace, run_id)
-                local_prior_evidence[run_id] = (out_entry, run_row, in_pending, disk_state)
-            meta = dict(local.execute("SELECT key,value FROM meta WHERE key IN ('complete','inventory_ready')"))
-            has_pending_inv = local.execute("SELECT 1 FROM inventory WHERE done=0 LIMIT 1").fetchone() is not None
+        rk = local.root_key
+        seq_row = local.execute("SELECT value FROM run_meta WHERE root_key=? AND key='capacity_version_seq'", (rk,)).fetchone()
+        seq_before = seq_row[0] if seq_row is not None else 0
+        has_outbox_table = True
+        outbox_rows = [tuple(r) for r in local.execute(
+            "SELECT run_id,version,active FROM run_capacity_outbox WHERE root_key=? ORDER BY run_id LIMIT ?",
+            (rk, _MIGRATION_PAGE),
+        ).fetchall()]
+        local_intent_runs = {}
+        local_intent_outbox = {}
+        for run_id, _token, _occ_ver, _pid, _at in intents:
+            r_row = local.execute("SELECT active FROM run_runs WHERE root_key=? AND run_id=?", (rk, run_id)).fetchone()
+            local_intent_runs[run_id] = tuple(r_row) if r_row is not None else None
+            o_row = local.execute("SELECT version,active FROM run_capacity_outbox WHERE root_key=? AND run_id=?", (rk, run_id)).fetchone()
+            local_intent_outbox[run_id] = tuple(o_row) if o_row is not None else None
+        local_prior_evidence = {}
+        for run_id, _occ_active, _occ_gen, _occ_intent, _occ_ver, _pid, _at in prior_rows:
+            o_row = local.execute("SELECT version,active FROM run_capacity_outbox WHERE root_key=? AND run_id=?", (rk, run_id)).fetchone()
+            out_entry = tuple(o_row) if o_row is not None else None
+            r_row = local.execute("SELECT active,pending FROM run_runs WHERE root_key=? AND run_id=?", (rk, run_id)).fetchone()
+            run_row = tuple(r_row) if r_row is not None else None
+            in_pending = local.execute("SELECT 1 FROM run_pending_commits WHERE root_key=? AND run_id=?", (rk, run_id)).fetchone() is not None
+            disk_state = "skipped"
+            if out_entry is None and run_row is None and not in_pending:
+                disk_state = _classify_disk_task_state(index.workspace, run_id)
+            local_prior_evidence[run_id] = (out_entry, run_row, in_pending, disk_state)
+        meta = dict(local.execute("SELECT key,value FROM run_meta WHERE root_key=? AND key IN ('complete','inventory_ready')", (rk,)))
+        has_pending_inv = local.execute("SELECT 1 FROM run_inventory WHERE root_key=? AND done=0 LIMIT 1", (rk,)).fetchone() is not None
         local_complete = meta.get("complete") == 1 and not has_pending_inv
         seed_needed = meta.get("inventory_ready") == 1 and not (complete and local_complete)
         seed_after = after_run
@@ -2164,7 +2252,7 @@ def _seed_project_capacity_impl(projection, index, *, project: str, _recheck_dep
                 run_row = local_intent_runs.get(run_id)
                 if run_row is not None:
                     occ_row = db.execute(
-                        "SELECT generation,intent FROM occupancy WHERE project=? AND run_id=?",
+                        "SELECT generation,intent FROM cap_occupancy WHERE project=? AND run_id=?",
                         (project, run_id),
                     ).fetchone()
                     if occ_row is not None and tuple(occ_row) == (generation, token):
@@ -2174,7 +2262,7 @@ def _seed_project_capacity_impl(projection, index, *, project: str, _recheck_dep
                     preserved_in_flight += 1
                     continue
                 occ_row = db.execute(
-                    "SELECT generation,intent FROM occupancy WHERE project=? AND run_id=?",
+                    "SELECT generation,intent FROM cap_occupancy WHERE project=? AND run_id=?",
                     (project, run_id),
                 ).fetchone()
                 if occ_row is not None and tuple(occ_row) == (generation, token):
@@ -2195,12 +2283,12 @@ def _seed_project_capacity_impl(projection, index, *, project: str, _recheck_dep
 
             previous = db.execute(
                 "SELECT complete,after_run,issue,capacity_slots,capacity_seeded,inventory_after,inventory_slots,"
-                "inventory_complete_basis FROM projects WHERE path=?", (project,),
+                "inventory_complete_basis FROM cap_projects WHERE path=?", (project,),
             ).fetchone()
             more_intents = len(intents) == _MIGRATION_PAGE and preserved_in_flight < len(intents)
             if meta.get("inventory_ready") != 1:
                 if previous[0] or previous[4] or previous[5] or previous[3] is not None:
-                    db.execute("UPDATE projects SET complete=0,after_run='',capacity_slots=NULL,capacity_seeded=0,"
+                    db.execute("UPDATE cap_projects SET complete=0,after_run='',capacity_slots=NULL,capacity_seeded=0,"
                                "inventory_after=0,inventory_slots=0,inventory_complete_basis=0 WHERE path=?", (project,))
                 seeded_out = True
             elif previous == step1_state and not (previous[0] and local_complete):
@@ -2226,9 +2314,9 @@ def _seed_project_capacity_impl(projection, index, *, project: str, _recheck_dep
                 if new_seeded and cur_cursor == -1:
                     # 原写入协议先投影 active，再提交本地 runs。已发表但世代无法衔接的责任保留。
                     uncovered_prior = db.execute(
-                        "SELECT 1 FROM occupancy INDEXED BY occupancy_active "
+                        "SELECT 1 FROM cap_occupancy INDEXED BY idx_cap_occupancy_active "
                         "WHERE project=? AND generation!=? AND active=1 UNION ALL "
-                        "SELECT 1 FROM occupancy INDEXED BY occupancy_intents "
+                        "SELECT 1 FROM cap_occupancy INDEXED BY idx_cap_occupancy_intents "
                         "WHERE project=? AND generation!=? AND intent IS NOT NULL LIMIT 1",
                         (project, generation, project, generation),
                     ).fetchone()
@@ -2241,7 +2329,7 @@ def _seed_project_capacity_impl(projection, index, *, project: str, _recheck_dep
                     cur_seeded, cur_cursor, cur_slots, cur_complete_basis,
                 )
                 if current != previous:
-                    db.execute("UPDATE projects SET complete=?,after_run=?,issue=?,capacity_slots=?,capacity_seeded=?,"
+                    db.execute("UPDATE cap_projects SET complete=?,after_run=?,issue=?,capacity_slots=?,capacity_seeded=?,"
                                "inventory_after=?,inventory_slots=?,inventory_complete_basis=? WHERE path=?",
                                (*current, project))
                 seeded_out = bool(cur_seeded)
@@ -2253,7 +2341,7 @@ def _seed_project_capacity_impl(projection, index, *, project: str, _recheck_dep
                     concurrent_snapshot = _ACTIVE_CAPACITY_SNAPSHOTS.get(project, 0) > 1
                 if not concurrent_snapshot:
                     prune_targets = db.execute(
-                        "SELECT run_id,version FROM occupancy INDEXED BY occupancy_tombstones "
+                        "SELECT run_id,version FROM cap_occupancy INDEXED BY idx_cap_occupancy_tombstones "
                         "WHERE project=? AND deleted=1 AND active=0 AND intent IS NULL "
                         "AND tombstone_at>0 AND tombstone_at<=? ORDER BY tombstone_at, run_id LIMIT ?",
                         (project, tombstone_cutoff, _MIGRATION_PAGE),
@@ -2261,16 +2349,16 @@ def _seed_project_capacity_impl(projection, index, *, project: str, _recheck_dep
                     if prune_targets:
                         pruned_max_ver = max(int(ver or 0) for _run_id, ver in prune_targets)
                         db.executemany(
-                            "DELETE FROM occupancy WHERE project=? AND run_id=?",
+                            "DELETE FROM cap_occupancy WHERE project=? AND run_id=?",
                             [(project, run_id) for run_id, _ver in prune_targets],
                         )
                         db.execute(
-                            "UPDATE projects SET prune_epoch=prune_epoch+1,"
+                            "UPDATE cap_projects SET prune_epoch=prune_epoch+1,"
                             "pruned_version_floor=max(pruned_version_floor, ?) WHERE path=?",
                             (pruned_max_ver, project),
                         )
                         more_tombstones = db.execute(
-                            "SELECT 1 FROM occupancy INDEXED BY occupancy_tombstones "
+                            "SELECT 1 FROM cap_occupancy INDEXED BY idx_cap_occupancy_tombstones "
                             "WHERE project=? AND deleted=1 AND active=0 AND intent IS NULL "
                             "AND tombstone_at>0 AND tombstone_at<=? LIMIT 1",
                             (project, tombstone_cutoff),
@@ -2286,41 +2374,22 @@ def _seed_project_capacity_impl(projection, index, *, project: str, _recheck_dep
     if deleted_orphaned_intents or seed_entries_applied:
         with index.committed() as local:
             local.execute("BEGIN")
-            uses_rt_recheck = getattr(local, "uses_runtime_db", False)
-            rk_recheck = local.root_key if uses_rt_recheck else ""
+            rk_recheck = local.root_key
             if deleted_orphaned_intents:
                 marks = ",".join("?" for _ in deleted_orphaned_intents)
-                if uses_rt_recheck:
-                    if (
-                        local.execute(
-                            f"SELECT 1 FROM run_runs WHERE root_key=? AND run_id IN ({marks}) LIMIT 1",
-                            [rk_recheck, *deleted_orphaned_intents],
-                        ).fetchone() is not None
-                        or local.execute(
-                            f"SELECT 1 FROM run_capacity_outbox WHERE root_key=? AND run_id IN ({marks}) LIMIT 1",
-                            [rk_recheck, *deleted_orphaned_intents],
-                        ).fetchone() is not None
-                    ):
-                        race_detected = True
-                elif (
+                if (
                     local.execute(
-                        f"SELECT 1 FROM runs WHERE run_id IN ({marks}) LIMIT 1",
-                        deleted_orphaned_intents,
+                        f"SELECT 1 FROM run_runs WHERE root_key=? AND run_id IN ({marks}) LIMIT 1",
+                        [rk_recheck, *deleted_orphaned_intents],
                     ).fetchone() is not None
-                    or (
-                        has_outbox_table
-                        and local.execute(
-                            f"SELECT 1 FROM capacity_outbox WHERE run_id IN ({marks}) LIMIT 1",
-                            deleted_orphaned_intents,
-                        ).fetchone() is not None
-                    )
+                    or local.execute(
+                        f"SELECT 1 FROM run_capacity_outbox WHERE root_key=? AND run_id IN ({marks}) LIMIT 1",
+                        [rk_recheck, *deleted_orphaned_intents],
+                    ).fetchone() is not None
                 ):
                     race_detected = True
             if not race_detected and seed_entries_applied:
-                if uses_rt_recheck:
-                    seq_after_row = local.execute("SELECT value FROM run_meta WHERE root_key=? AND key='capacity_version_seq'", (rk_recheck,)).fetchone()
-                else:
-                    seq_after_row = local.execute("SELECT value FROM meta WHERE key='capacity_version_seq'").fetchone()
+                seq_after_row = local.execute("SELECT value FROM run_meta WHERE root_key=? AND key='capacity_version_seq'", (rk_recheck,)).fetchone()
                 seq_after = seq_after_row[0] if seq_after_row is not None else 0
                 if seq_after != seq_before:
                     race_detected = True
@@ -2328,7 +2397,7 @@ def _seed_project_capacity_impl(projection, index, *, project: str, _recheck_dep
         if seed_entries_applied:
             with projection.connect(write=True) as db:
                 db.execute(
-                    "UPDATE projects SET complete=0,after_run='',capacity_seeded=0 WHERE path=? AND generation=?",
+                    "UPDATE cap_projects SET complete=0,after_run='',capacity_seeded=0 WHERE path=? AND generation=?",
                     (project, generation),
                 )
         return _seed_project_capacity(projection, index, _recheck_depth=_recheck_depth + 1)
@@ -2409,12 +2478,12 @@ def initialize_owner_capacity(service):
     try:
         projection = _capacity_index(directory)
         with projection.committed() as db:
-            cov_row = db.execute("SELECT complete FROM coverage").fetchone()
+            cov_row = db.execute("SELECT complete FROM cap_coverage").fetchone()
             discovered = cov_row is not None and cov_row[0] == 1
-            registered = db.execute("SELECT generation,complete FROM projects WHERE path=?",
+            registered = db.execute("SELECT generation,complete FROM cap_projects WHERE path=?",
                                     (_workspace_key(service.workspace),)).fetchone()
-            incomplete = db.execute("SELECT 1 FROM projects WHERE complete=0 LIMIT 1").fetchone()
-            intents = db.execute("SELECT 1 FROM occupancy WHERE intent IS NOT NULL LIMIT 1").fetchone()
+            incomplete = db.execute("SELECT 1 FROM cap_projects WHERE complete=0 LIMIT 1").fetchone()
+            intents = db.execute("SELECT 1 FROM cap_occupancy WHERE intent IS NOT NULL LIMIT 1").fetchone()
         has_outbox = service.run_index.has_pending_capacity_outbox()
         has_expired = _has_expired_reservations(directory, min_expires_at=1_000_000_000.0)
         if (
@@ -2455,8 +2524,8 @@ def _legacy_project_service(directory, path, prepare_inventory_index=True):
 
 def _verify_project_generations(projection, *, commit=None):
     with projection.committed() as db:
-        position = db.execute("SELECT verified_after FROM coverage").fetchone()[0]
-        page = db.execute("SELECT path,generation FROM projects WHERE path>? ORDER BY path LIMIT ?",
+        position = db.execute("SELECT verified_after FROM cap_coverage").fetchone()[0]
+        page = db.execute("SELECT path,generation FROM cap_projects WHERE path>? ORDER BY path LIMIT ?",
                           (position, _MIGRATION_PAGE)).fetchall()
     mismatches = []
     migrations = []
@@ -2482,12 +2551,12 @@ def _verify_project_generations(projection, *, commit=None):
             for path, recorded, new_gen in migrations:
                 _migrate_project_generation_in_tx(db, path, recorded, new_gen)
             db.executemany(
-                "UPDATE projects SET complete=0,after_run='',capacity_slots=NULL,capacity_seeded=0,"
+                "UPDATE cap_projects SET complete=0,after_run='',capacity_slots=NULL,capacity_seeded=0,"
                 "inventory_after=0,inventory_slots=0,inventory_complete_basis=0 WHERE path=? AND generation=? "
                 "AND (complete!=0 OR after_run!='' OR capacity_slots IS NOT NULL OR capacity_seeded!=0 "
                 "OR inventory_after!=0 OR inventory_slots!=0 OR inventory_complete_basis!=0)", mismatches,
             )
-            db.execute("UPDATE coverage SET verified_after=? WHERE verified_after=? AND verified_after!=?",
+            db.execute("UPDATE cap_coverage SET verified_after=? WHERE verified_after=? AND verified_after!=?",
                        (next_position, position, next_position))
 
     _capacity_write(commit, publish)
@@ -2527,20 +2596,20 @@ def _settle_vanished_project(projection, path: str, *, commit=None) -> bool:
             has_reservation = any(row["workspace"] == path for row in ledger["reservations"].values())
             now = time.time()
             with projection.connect(write=True) as db:
-                if db.execute("SELECT 1 FROM projects WHERE path=?", (path,)).fetchone() is None and not db.execute(
-                    "SELECT 1 FROM occupancy WHERE project=? LIMIT 1", (path,),
+                if db.execute("SELECT 1 FROM cap_projects WHERE path=?", (path,)).fetchone() is None and not db.execute(
+                    "SELECT 1 FROM cap_occupancy WHERE project=? LIMIT 1", (path,),
                 ).fetchone():
                     return False, False
                 if has_reservation:
                     db.execute(
-                        "UPDATE projects SET capacity_slots=coalesce(capacity_slots, 0),"
+                        "UPDATE cap_projects SET capacity_slots=coalesce(capacity_slots, 0),"
                         "issue=CASE WHEN issue IN ('', 'OwnerCapacityUnavailable') THEN 'workspace_missing' ELSE issue END "
                         "WHERE path=? AND (capacity_slots IS NULL OR issue IN ('', 'OwnerCapacityUnavailable'))",
                         (path,),
                     )
                     return False, False
                 intent_rows = db.execute(
-                    "SELECT run_id,intent,intent_pid,intent_at FROM occupancy "
+                    "SELECT run_id,intent,intent_pid,intent_at FROM cap_occupancy "
                     "WHERE project=? AND intent IS NOT NULL LIMIT ?",
                     (path, _MIGRATION_PAGE),
                 ).fetchall()
@@ -2555,19 +2624,19 @@ def _settle_vanished_project(projection, path: str, *, commit=None) -> bool:
                         stale_intent_ids.append(run_id)
                 if stale_intent_ids:
                     db.executemany(
-                        "DELETE FROM occupancy WHERE project=? AND run_id=? AND intent IS NOT NULL",
+                        "DELETE FROM cap_occupancy WHERE project=? AND run_id=? AND intent IS NOT NULL",
                         [(path, run_id) for run_id in stale_intent_ids],
                     )
                 if fresh_intent or len(intent_rows) == _MIGRATION_PAGE:
                     db.execute(
-                        "UPDATE projects SET capacity_slots=coalesce(capacity_slots, 0),"
+                        "UPDATE cap_projects SET capacity_slots=coalesce(capacity_slots, 0),"
                         "issue=CASE WHEN issue IN ('', 'OwnerCapacityUnavailable') THEN 'workspace_missing' ELSE issue END "
                         "WHERE path=? AND (capacity_slots IS NULL OR issue IN ('', 'OwnerCapacityUnavailable'))",
                         (path,),
                     )
                     return False, True
-                db.execute("DELETE FROM occupancy WHERE project=?", (path,))
-                retired = bool(db.execute("DELETE FROM projects WHERE path=?", (path,)).rowcount)
+                db.execute("DELETE FROM cap_occupancy WHERE project=?", (path,))
+                retired = bool(db.execute("DELETE FROM cap_projects WHERE path=?", (path,)).rowcount)
                 return retired, False
 
     retired, pending = _capacity_write(commit, _apply)
@@ -2582,15 +2651,15 @@ def _maintenance_pass(projection, after_project, *, commit=None, on_progress=Non
         # RF-W8：库存已完成、仍有活跃占用的项目也进页，只做无人监管核查；子查询自带上限，页成本不随活跃行数增长。
         projects = db.execute(
             "SELECT q.path,coalesce(p.issue,''),"
-            "EXISTS(SELECT 1 FROM occupancy o WHERE o.project=q.path AND o.intent IS NOT NULL),"
+            "EXISTS(SELECT 1 FROM cap_occupancy o WHERE o.project=q.path AND o.intent IS NOT NULL),"
             "coalesce(p.complete,0),"
-            "EXISTS(SELECT 1 FROM occupancy o INDEXED BY occupancy_capacity_active_key "
+            "EXISTS(SELECT 1 FROM cap_occupancy o INDEXED BY idx_cap_occupancy_active_key "
             "WHERE o.project=q.path AND o.active=1) "
-            "FROM (SELECT path FROM projects WHERE complete=0 AND path>? "
-            "UNION SELECT project FROM occupancy WHERE intent IS NOT NULL AND project>? "
-            "UNION SELECT project FROM (SELECT DISTINCT project FROM occupancy INDEXED BY occupancy_active "
+            "FROM (SELECT path FROM cap_projects WHERE complete=0 AND path>? "
+            "UNION SELECT project FROM cap_occupancy WHERE intent IS NOT NULL AND project>? "
+            "UNION SELECT project FROM (SELECT DISTINCT project FROM cap_occupancy INDEXED BY idx_cap_occupancy_active "
             "WHERE active=1 AND project>? ORDER BY project LIMIT ?) ORDER BY 1 LIMIT ?) q "
-            "LEFT JOIN projects p ON p.path=q.path ORDER BY q.path",
+            "LEFT JOIN cap_projects p ON p.path=q.path ORDER BY q.path",
             (after_project, after_project, after_project, _MIGRATION_PAGE + 1, _MIGRATION_PAGE + 1),
         ).fetchall()
     page = projects[:_MIGRATION_PAGE]
@@ -2626,10 +2695,7 @@ def _maintenance_pass(projection, after_project, *, commit=None, on_progress=Non
             state = service.run_index.readiness()
             if not state["complete"] or state["pending"]:
                 with service.run_index.committed() as local:
-                    if getattr(local, "uses_runtime_db", False):
-                        before = local.execute("SELECT value FROM run_meta WHERE root_key=? AND key='offset'", (local.root_key,)).fetchone()
-                    else:
-                        before = local.execute("SELECT value FROM meta WHERE key='offset'").fetchone()
+                    before = local.execute("SELECT value FROM run_meta WHERE root_key=? AND key='offset'", (local.root_key,)).fetchone()
                 report = (service.backfill_run_index(batch_size=_MIGRATION_PAGE) if commit is None else
                           service.backfill_run_index(batch_size=_MIGRATION_PAGE, commit=commit))
                 if on_progress and (report["loaded"] or report["recovered"] or report["discarded"]
@@ -2670,7 +2736,7 @@ def _maintenance_pass(projection, after_project, *, commit=None, on_progress=Non
 
 def _set_project_issue(projection, path, issue):
     with projection.connect(write=True) as db:
-        return bool(db.execute("UPDATE projects SET issue=? WHERE path=? AND complete=0 AND issue!=?",
+        return bool(db.execute("UPDATE cap_projects SET issue=? WHERE path=? AND complete=0 AND issue!=?",
                                (issue, path, issue)).rowcount)
 
 
@@ -2755,7 +2821,7 @@ def _active_planning_version(service, key, home):
     generation = _index_generation(service.run_index)
     with _capacity_index(directory).committed() as db:
         row = db.execute(
-            "SELECT o.generation,o.version FROM occupancy o JOIN projects p ON p.path=o.project "
+            "SELECT o.generation,o.version FROM cap_occupancy o JOIN cap_projects p ON p.path=o.project "
             "WHERE o.project=? AND o.run_id=? AND o.active=1 AND o.deleted=0 AND o.intent IS NULL "
             "AND p.complete=1 AND p.generation=o.generation AND o.generation=? AND o.version>0",
             (str(service.workspace), key, generation),
@@ -2896,19 +2962,15 @@ def _settle_or_classify_run(service, run_id, now, blocking=True):
     if not (service.workspace / run_id / "task.json").is_file():
         with service.run_index.committed() as local:
             local.execute("BEGIN")
-            if getattr(local, "uses_runtime_db", False):
-                row = local.execute("SELECT active,pending FROM run_runs WHERE root_key=? AND run_id=?", (local.root_key, run_id)).fetchone()
-                pending = local.execute("SELECT 1 FROM run_pending_commits WHERE root_key=? AND run_id=?", (local.root_key, run_id)).fetchone()
-            else:
-                row = local.execute("SELECT active,pending FROM runs WHERE run_id=?", (run_id,)).fetchone()
-                pending = local.execute("SELECT 1 FROM pending_commits WHERE run_id=?", (run_id,)).fetchone()
+            row = local.execute("SELECT active,pending FROM run_runs WHERE root_key=? AND run_id=?", (local.root_key, run_id)).fetchone()
+            pending = local.execute("SELECT 1 FROM run_pending_commits WHERE root_key=? AND run_id=?", (local.root_key, run_id)).fetchone()
         if row is not None and tuple(row) == (0, 0) and pending is None:
             return "settled_local_closed"
         return "unsupervised"
     with locked_json_path(_canonical_state_guard_path(service.workspace, SimpleNamespace(id=run_id)), blocking=blocking):
         try:
             task = service.load(run_id)
-        except Exception:  # noqa: BLE001 坏/缺规范记录不能证明终态，按无人监管保留并列出
+        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, NoFollowPathError, RecoverableRuntimeError, LookupError):  # keep: 坏/缺规范记录不能证明终态，按无人监管保留并列出
             return "unsupervised"
         if task.id != run_id:
             return "unsupervised"
@@ -2980,7 +3042,7 @@ def _supervise_project(projection, path, old_issue, window, *, commit=None, allo
             service = _capacity_maintenance_service(projection.workspace, path, commit)
         with projection.committed() as db:
             run_ids = [run_id for (run_id,) in db.execute(
-                "SELECT run_id FROM occupancy INDEXED BY occupancy_capacity_active_key "
+                "SELECT run_id FROM cap_occupancy INDEXED BY idx_cap_occupancy_active_key "
                 "WHERE active=1 AND project=? AND run_id>? AND intent IS NULL ORDER BY run_id LIMIT ?",
                 (path, after_run, _MIGRATION_PAGE),
             )]
@@ -3002,7 +3064,7 @@ def _supervise_project(projection, path, old_issue, window, *, commit=None, allo
                     cleared = 0
                     for rid in local_closed_ids:
                         cleared += db.execute(
-                            "UPDATE occupancy SET active=0,deleted=0,tombstone_at=0 "
+                            "UPDATE cap_occupancy SET active=0,deleted=0,tombstone_at=0 "
                             "WHERE project=? AND run_id=? AND active=1 AND intent IS NULL",
                             (path, rid),
                         ).rowcount
@@ -3041,9 +3103,9 @@ def _set_unsupervised_issue(projection, path, unsupervised):
     with projection.connect(write=True) as db:
         if unsupervised:
             # 只占用空问题位；库存维护写下的其它问题码优先保留。
-            return bool(db.execute("UPDATE projects SET issue=? WHERE path=? AND complete=1 AND issue=''",
+            return bool(db.execute("UPDATE cap_projects SET issue=? WHERE path=? AND complete=1 AND issue=''",
                                    (UNSUPERVISED_ACTIVE_RUNS_ISSUE, path)).rowcount)
-        return bool(db.execute("UPDATE projects SET issue='' WHERE path=? AND issue=?",
+        return bool(db.execute("UPDATE cap_projects SET issue='' WHERE path=? AND issue=?",
                                (path, UNSUPERVISED_ACTIVE_RUNS_ISSUE)).rowcount)
 
 
@@ -3112,8 +3174,8 @@ def maintain_owner_capacity(home, *, commit_transition=None, source=None, on_pro
             # 未就绪的原库存、跨库意图仍由原索引承载；下拍保留真实维护责任。
             with projection.committed() as db:
                 unresolved = db.execute(
-                    "SELECT 1 FROM projects WHERE complete=0 UNION ALL "
-                    "SELECT 1 FROM occupancy WHERE intent IS NOT NULL LIMIT 1"
+                    "SELECT 1 FROM cap_projects WHERE complete=0 UNION ALL "
+                    "SELECT 1 FROM cap_occupancy WHERE intent IS NOT NULL LIMIT 1"
                 ).fetchone()
             return unresolved is None
         except (BlockingIOError, sqlite3.OperationalError, SubagentRunIndexUnavailable) as error:
@@ -3423,15 +3485,15 @@ def _capacity_idle_proof(projection):
         if start is None:
             return None
         with projection.committed() as db:
-            covered = db.execute("SELECT complete,verified_after FROM coverage").fetchone()
+            covered = db.execute("SELECT complete,verified_after FROM cap_coverage").fetchone()
             progress = db.execute(
-                "SELECT after_project,retry_pass FROM capacity_maintenance_progress WHERE only_row=1",
+                "SELECT after_project,retry_pass FROM cap_maintenance_progress WHERE only_row=1",
             ).fetchone()
             if (not covered or not covered[0] or covered[1] or not progress or progress[0] or progress[1]
-                    or db.execute("SELECT 1 FROM occupancy WHERE active=1 LIMIT 1").fetchone()
-                    or db.execute("SELECT 1 FROM occupancy WHERE intent IS NOT NULL LIMIT 1").fetchone()):
+                    or db.execute("SELECT 1 FROM cap_occupancy WHERE active=1 LIMIT 1").fetchone()
+                    or db.execute("SELECT 1 FROM cap_occupancy WHERE intent IS NOT NULL LIMIT 1").fetchone()):
                 return None
-            rows = db.execute("SELECT path,generation,complete,issue FROM projects LIMIT 2").fetchall()
+            rows = db.execute("SELECT path,generation,complete,issue FROM cap_projects LIMIT 2").fetchall()
         if len(rows) > 1:
             return None
         project = None
@@ -3593,9 +3655,9 @@ def _maintain_capacity_slice(projection, *, page_limit=_MIGRATION_PAGE, commit=N
 
     with projection.committed() as db:
         progress = db.execute(
-            "SELECT after_project,retry_pass FROM capacity_maintenance_progress WHERE only_row=1",
+            "SELECT after_project,retry_pass FROM cap_maintenance_progress WHERE only_row=1",
         ).fetchone()
-        incomplete_count = db.execute("SELECT count(*) FROM projects WHERE complete=0").fetchone()[0]
+        incomplete_count = db.execute("SELECT count(*) FROM cap_projects WHERE complete=0").fetchone()[0]
     _set_health({"stuck_incomplete_projects": int(incomplete_count or 0), "last_maintenance_at": time.time()})
     if progress is None:
         raise OwnerCapacityUnavailable("owner 容量维护游标缺失；请核查容量库存 schema")
@@ -3608,7 +3670,7 @@ def _maintain_capacity_slice(projection, *, page_limit=_MIGRATION_PAGE, commit=N
             def publish_cursor(following, progress):
                 with projection.connect(write=True) as db:
                     return db.execute(
-                        "UPDATE capacity_maintenance_progress SET after_project=?,retry_pass=? "
+                        "UPDATE cap_maintenance_progress SET after_project=?,retry_pass=? "
                         "WHERE only_row=1 AND after_project=? AND retry_pass=?",
                         (*following, *progress),
                     ).rowcount
@@ -3620,7 +3682,7 @@ def _maintain_capacity_slice(projection, *, page_limit=_MIGRATION_PAGE, commit=N
                 return True
         if not after_project and not retry:
             with projection.committed() as db:
-                incomplete_final = db.execute("SELECT count(*) FROM projects WHERE complete=0").fetchone()[0]
+                incomplete_final = db.execute("SELECT count(*) FROM cap_projects WHERE complete=0").fetchone()[0]
             _set_health({"stuck_incomplete_projects": int(incomplete_final or 0), "last_maintenance_at": time.time()})
             return reclaim_more
         progress = following
@@ -3704,13 +3766,13 @@ def _reservation_creator_gone(row):
 
 def _missing_reservation_evidence(db, workspace, generation, run_ids):
     _require_owner_coverage(db, publication=True)
-    gen_row = db.execute("SELECT generation FROM projects WHERE path=?", (workspace,)).fetchone()
+    gen_row = db.execute("SELECT generation FROM cap_projects WHERE path=?", (workspace,)).fetchone()
     if gen_row is None or gen_row[0] != generation:
         return None
     known, unresolved = set(), set()
     for run_id in run_ids:
         publication = db.execute(
-            "SELECT generation,intent FROM occupancy WHERE project=? AND run_id=?",
+            "SELECT generation,intent FROM cap_occupancy WHERE project=? AND run_id=?",
             (workspace, run_id),
         ).fetchone()
         if publication is not None and tuple(publication) == (generation, None):
@@ -3865,11 +3927,11 @@ def reserve_owner_batch(manager: object, *, count: int, run_ids: list[str], caps
         ledger = _read_ledger(directory)
         projection = _capacity_index(directory)
         with projection.connect(write=True) as db:
-            existing_own = db.execute("SELECT generation FROM projects WHERE path=?", (own,)).fetchone()
+            existing_own = db.execute("SELECT generation FROM cap_projects WHERE path=?", (own,)).fetchone()
             if existing_own is not None and existing_own[0] != project_generation:
                 _migrate_project_generation_in_tx(db, own, existing_own[0], project_generation)
             active, reserved = _owner_occupancy(db, ledger, required_project=required_project)
-            db.execute("UPDATE projects SET retirement_registered=1 WHERE path=? AND retirement_registered=0", (own,))
+            db.execute("UPDATE cap_projects SET retirement_registered=1 WHERE path=? AND retirement_registered=0", (own,))
             owner_active = active + reserved
             available = max(0, min(cap - owner_active for cap in caps.values()))
             reservation = None
@@ -3882,7 +3944,7 @@ def reserve_owner_batch(manager: object, *, count: int, run_ids: list[str], caps
                     "project_generation": project_generation,
                     "creator_domain": creator_domain, "creator_start_time": creator_start_time,
                 }
-                own_complete = db.execute("SELECT complete FROM projects WHERE path=?", (own,)).fetchone()
+                own_complete = db.execute("SELECT complete FROM cap_projects WHERE path=?", (own,)).fetchone()
                 if own_complete is not None and own_complete[0] == 1:
                     # 项目消失后巡检会撤销当下覆盖。此前完整的同代投影仍能证明本批 ID 的发表状态。
                     ledger["reservations"][reservation.reservation_id]["publication_basis"] = (
