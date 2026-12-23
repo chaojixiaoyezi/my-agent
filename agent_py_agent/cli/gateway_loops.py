@@ -121,6 +121,7 @@ from ..agent.owner_activity_index import (
     OwnerActivityIndex,
     next_hint_revision,
     orphan_changes,
+    register_gateway_root_for_home,
 )
 from ..agent.owner_scoped_pool import (
     ActiveOwnerRegistry,
@@ -3118,7 +3119,14 @@ class _OwnerWakeHints:
         # owner -> (维护代次, 各存储通道游标, 本代次的续片决定)；只在通知锁内读写，owner 不再部分维护或被遗忘即丢弃。
         self._continuation_seen = {}
         self.timer = TimerService(resample_seconds=self.backstop)
-        self.index = OwnerActivityIndex(self.home.global_index_dir / "owner_activity.sqlite3")
+        gw_paths = getattr(context, "paths", None)
+        gw_root = getattr(gw_paths, "root", None) if gw_paths is not None else None
+        legacy_activity = self.home.global_index_dir / "owner_activity.sqlite3"
+        if gw_root is not None:
+            register_gateway_root_for_home(self.home.root, gw_root)
+            self.index = OwnerActivityIndex(Path(gw_root) / "gateway_state.sqlite3", legacy_path=legacy_activity)
+        else:
+            self.index = OwnerActivityIndex(legacy_activity)
         self.due_index = getattr(getattr(self.base, "scheduler_repository", None), "due_index", None)
         if self.due_index is None:
             self.due_index = SchedulerDueIndex(self.home.global_index_dir / "scheduler_due.sqlite3")
@@ -3219,6 +3227,10 @@ class _OwnerWakeHints:
             event.set()
         if getattr(self.base, "_owner_wake_hints", None) is self:
             del self.base._owner_wake_hints
+        if getattr(self.index, "_use_gateway_db", False) and self.index._gateway_root is not None:
+            from ..agent.user_space import kept_files
+
+            kept_files.close_connections(self.index._gateway_root, scope="gateway")
 
     def _publish(self, owner, kind, due, *, force=False):
         key = (owner, kind)
@@ -9053,7 +9065,13 @@ class _GatewayOrphanReconciler:
         self._owners_dir = getattr(getattr(self._base_agent, "home_paths", None), "owners_dir", None)
         # 规范根：符号链接/别名写进来的提示与持久标记都落到同一 owner 键。
         self._root = Path(os.path.realpath(self._owners_dir)).parent if self._owners_dir else None
-        self._journal = OrphanJournalReader(self._root) if self._root is not None else None
+        gw_paths = getattr(context, "paths", None)
+        gw_root = getattr(gw_paths, "root", None) if gw_paths is not None else None
+        if self._root is not None and gw_root is not None:
+            register_gateway_root_for_home(self._root, gw_root)
+        self._journal = (
+            OrphanJournalReader(self._root, gateway_root=gw_root) if self._root is not None else None
+        )
         self._journal_cursor = 0
         self._journal_seen: int | None = None
         self._journal_startup: int | None = None

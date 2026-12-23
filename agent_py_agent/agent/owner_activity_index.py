@@ -22,6 +22,8 @@ _DEADLINE_READY_FACTS = f"({_KNOWN_FACTS} OR facts_checked_at IS NULL)"
 _LAST_FACT_ATTEMPT = "COALESCE(facts_checked_at,0)"
 _REVISION_LOCK = threading.Lock()
 _REVISION = time.time_ns()
+_GATEWAY_ROOT_BY_HOME: dict[Path, Path] = {}
+_ORPHAN_SCHEMA_READY: set[Path] = set()
 
 
 def next_hint_revision() -> int:
@@ -32,6 +34,20 @@ def next_hint_revision() -> int:
         return _REVISION
 
 
+def register_gateway_root_for_home(home_root: Path | str, gateway_root: Path | str) -> None:
+    """登记 agent home 对应的 gateway 根目录，让孤儿日志复用 gateway_state.sqlite3 连接池。"""
+    home_key = Path(os.path.realpath(home_root))
+    gw_key = Path(os.path.realpath(gateway_root))
+    with _REVISION_LOCK:
+        _GATEWAY_ROOT_BY_HOME[home_key] = gw_key
+
+
+def _gateway_root_for_home(home_root: Path | str) -> Path | None:
+    home_key = Path(os.path.realpath(home_root))
+    with _REVISION_LOCK:
+        return _GATEWAY_ROOT_BY_HOME.get(home_key)
+
+
 # 跨进程未结标记：每个 owner 一行，seq 取单行计数器（只增不减，删行不会让新标记落在读者游标之后）。
 # 写者在提交后覆盖本 owner 的 seq；网关按 seq 游标翻页，证实空闲后按所见 seq CAS 删行。c5 不读这两张表。
 _ORPHAN_JOURNAL_SCHEMA = (
@@ -39,10 +55,25 @@ _ORPHAN_JOURNAL_SCHEMA = (
     "CREATE TABLE IF NOT EXISTS orphan_changes (owner_ref TEXT PRIMARY KEY, seq INTEGER NOT NULL)",
     "CREATE INDEX IF NOT EXISTS orphan_changes_seq ON orphan_changes(seq)",
 )
+_GW_ORPHAN_JOURNAL_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS gw_orphan_meta (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS gw_orphan_changes (owner_ref TEXT PRIMARY KEY, seq INTEGER NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS gw_orphan_changes_seq ON gw_orphan_changes(seq)",
+)
 # 提交路径只做尽力标记：忙等上限内写不进，进程内提示和冷兜底仍在。
 _ORPHAN_JOURNAL_TIMEOUT_SECONDS = 1.0
 # 网关每拍至多读取的持久未结标记行数（一页）；更多变化留到下一拍续读。
 ORPHAN_JOURNAL_PAGE = 256
+
+
+def _ensure_gw_orphan_schema(conn: sqlite3.Connection, gw_root: Path) -> None:
+    with _REVISION_LOCK:
+        if gw_root in _ORPHAN_SCHEMA_READY:
+            return
+    for statement in _GW_ORPHAN_JOURNAL_SCHEMA:
+        conn.execute(statement)
+    with _REVISION_LOCK:
+        _ORPHAN_SCHEMA_READY.add(gw_root)
 
 
 def orphan_owner_ref(home):
@@ -94,6 +125,29 @@ def _orphan_writer(path, *, install):
 
 
 def _note_orphan_journal(root, ref) -> bool:
+    gw_root = _gateway_root_for_home(root)
+    if gw_root is not None:
+        from .user_space import kept_files
+
+        try:
+            with kept_files.transaction(gw_root, scope="gateway", durable=False) as conn:
+                _ensure_gw_orphan_schema(conn, gw_root)
+                conn.execute(
+                    "INSERT INTO gw_orphan_meta(id, seq) VALUES(1, 1) "
+                    "ON CONFLICT(id) DO UPDATE SET seq=seq+1"
+                )
+                conn.execute(
+                    "INSERT INTO gw_orphan_changes(owner_ref, seq) "
+                    "VALUES(?, (SELECT seq FROM gw_orphan_meta WHERE id=1)) "
+                    "ON CONFLICT(owner_ref) DO UPDATE SET seq=excluded.seq",
+                    (ref,),
+                )
+            return True
+        except (sqlite3.Error, OSError):
+            with _REVISION_LOCK:
+                _ORPHAN_SCHEMA_READY.discard(gw_root)
+            return False
+
     path = orphan_journal_path(root)
     for install in (False, True):
         try:
@@ -113,10 +167,28 @@ def _note_orphan_journal(root, ref) -> bool:
 class OrphanJournalReader:
     """控制线程独占的一条读连接；库被替换（inode 变化）或读错后下次重开。"""
 
-    def __init__(self, root):
-        self.path = orphan_journal_path(root)
+    def __init__(self, root, *, gateway_root: Path | str | None = None):
+        gw = Path(os.path.realpath(gateway_root)) if gateway_root is not None else _gateway_root_for_home(root)
+        self._gateway_root = gw
+        if gw is not None:
+            from .user_space import kept_files
+
+            self.path = kept_files.db_path_for_root(gw, "gateway")
+        else:
+            self.path = orphan_journal_path(root)
         self._conn = None
         self._identity = None
+
+    def _ensure_gw_ready(self) -> None:
+        if self._gateway_root is None:
+            return
+        with _REVISION_LOCK:
+            if self._gateway_root in _ORPHAN_SCHEMA_READY:
+                return
+        from .user_space import kept_files
+
+        with kept_files.transaction(self._gateway_root, scope="gateway", durable=False) as conn:
+            _ensure_gw_orphan_schema(conn, self._gateway_root)
 
     def _connection(self):
         try:
@@ -133,6 +205,13 @@ class OrphanJournalReader:
         return conn
 
     def last_seq(self) -> int:
+        if self._gateway_root is not None:
+            from .user_space import kept_files
+
+            self._ensure_gw_ready()
+            with kept_files._borrow_read_connection(self._gateway_root, "gateway") as conn:
+                row = conn.execute("SELECT seq FROM gw_orphan_meta WHERE id=1").fetchone()
+            return int(row[0]) if row else 0
         try:
             row = self._connection().execute("SELECT seq FROM orphan_journal_meta WHERE id=1").fetchone()
         except sqlite3.Error:
@@ -141,6 +220,15 @@ class OrphanJournalReader:
         return int(row[0]) if row else 0
 
     def read(self, after: int):
+        if self._gateway_root is not None:
+            from .user_space import kept_files
+
+            self._ensure_gw_ready()
+            with kept_files._borrow_read_connection(self._gateway_root, "gateway") as conn:
+                return conn.execute(
+                    "SELECT owner_ref, seq FROM gw_orphan_changes WHERE seq>? ORDER BY seq LIMIT ?",
+                    (after, ORPHAN_JOURNAL_PAGE),
+                ).fetchall()
         try:
             return self._connection().execute(
                 "SELECT owner_ref, seq FROM orphan_changes WHERE seq>? ORDER BY seq LIMIT ?",
@@ -151,6 +239,13 @@ class OrphanJournalReader:
 
     def clear(self, ref: str, seq: int) -> None:
         """只删读者见过的那一版；写者其后覆盖的更新 seq 保留。"""
+        if self._gateway_root is not None:
+            from .user_space import kept_files
+
+            self._ensure_gw_ready()
+            with kept_files.transaction(self._gateway_root, scope="gateway", durable=False) as conn:
+                conn.execute("DELETE FROM gw_orphan_changes WHERE owner_ref=? AND seq<=?", (ref, seq))
+            return
         conn = self._connection()
         try:
             with conn:
@@ -221,75 +316,209 @@ class _WakePriorityCursor:
     positions: dict[str, tuple]
 
 
+def _create_activity_schema(conn: sqlite3.Connection, table: str, rev_table: str, idx_prefix: str) -> None:
+    conn.execute(f"""CREATE TABLE IF NOT EXISTS {table} (
+        provider TEXT NOT NULL, owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL,
+        next_wake_at REAL, next_job_due_at REAL, next_maintenance_at REAL,
+        hard_facts INTEGER, soft_facts INTEGER,
+        facts_revision INTEGER NOT NULL DEFAULT 0, facts_checked_at REAL,
+        last_activity_at REAL, PRIMARY KEY(provider, owner_kind, owner_id))""")
+    # 各kind独立CAS；不能让较新的job通知吞掉较旧但尚未发表的runtime通知。
+    conn.execute(f"""CREATE TABLE IF NOT EXISTS {rev_table} (
+        provider TEXT NOT NULL, owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL,
+        kind TEXT NOT NULL, revision INTEGER NOT NULL,
+        PRIMARY KEY(provider, owner_kind, owner_id, kind))""")
+    conn.execute(f"CREATE INDEX IF NOT EXISTS {idx_prefix}_checked ON {table}(facts_checked_at)")
+    conn.execute(f"""CREATE INDEX IF NOT EXISTS {idx_prefix}_unknown
+        ON {table}(provider,owner_kind,owner_id)
+        WHERE hard_facts IS NULL OR soft_facts IS NULL OR facts_checked_at IS NULL""")
+    for column in _DEADLINES.values():
+        conn.execute(f"CREATE INDEX IF NOT EXISTS {idx_prefix}_{column} ON {table}({column})")
+    conn.execute(f"""CREATE INDEX IF NOT EXISTS {idx_prefix}_unknown_attempt
+        ON {table}({_LAST_FACT_ATTEMPT},provider,owner_kind,owner_id) WHERE {_UNKNOWN_FACTS}""")
+    conn.execute(f"""CREATE INDEX IF NOT EXISTS {idx_prefix}_known_checked
+        ON {table}(facts_checked_at) WHERE {_KNOWN_FACTS}""")
+    conn.execute(f"""CREATE INDEX IF NOT EXISTS {idx_prefix}_signalled
+        ON {table}(facts_checked_at) WHERE {_SIGNALLED_FACTS}""")
+    for column in _DEADLINES.values():
+        conn.execute(f"""CREATE INDEX IF NOT EXISTS {idx_prefix}_ready_{column}
+            ON {table}({column}) WHERE {_DEADLINE_READY_FACTS} AND {column} IS NOT NULL""")
+
+
+def _unlink_sqlite_family(path: Path) -> None:
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        Path(f"{path}{suffix}").unlink(missing_ok=True)
+
+
 class OwnerActivityIndex:
     """持久化期限和事实，供发现路径筛选候选。"""
 
-    def __init__(self, path):
+    def __init__(self, path, *, legacy_path: Path | str | None = None):
         global _REVISION
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        from .io.sqlite_connection import sqlite_error_details
-        from .io.sqlite_scope import rebuild_damaged_projection
+        self._use_gateway_db = self.path.name == "gateway_state.sqlite3"
+        self._gateway_root = Path(os.path.realpath(self.path.parent)) if self._use_gateway_db else None
+        self._legacy_path = Path(legacy_path) if legacy_path is not None else None
+        self._table = "gw_owner_activity" if self._use_gateway_db else "owner_activity"
+        self._rev_table = "gw_deadline_revisions" if self._use_gateway_db else "deadline_revisions"
+        self._idx_prefix = "gw_owner_activity" if self._use_gateway_db else "owner_activity"
+        self._cached_identity: tuple[int, int] | None = None
 
-        # SQLite 会把既有零字节文件当新库。保留这种快照但不声称它原来一定有数据；真正首次创建不备份。
-        try:
-            empty = self.path.lstat().st_size == 0
-        except FileNotFoundError:  # absent: 规范路径尚不存在，本次是首次建库，没有旧快照要保存。
-            empty = False
-
-        def source():
-            return {"source": "owner_homes_and_scheduler_ledgers"}
-
-        if empty:
-            rebuild_damaged_projection(self.path, ValueError("preexisting_empty_projection"), source,
-                                       keep_empty_source=True)
-        try:
-            persisted = self._initialize()
-        except sqlite3.DatabaseError as error:
-            if sqlite_error_details(error).get("category") != "structural":
-                raise
-            # 这里只存发现提示，各 owner 的目录、调度账本和运行记录由原分页发现补齐。
-            rebuild_damaged_projection(self.path, error, source)
-            persisted = self._initialize()
-            logging.getLogger(__name__).warning("OWNER_ACTIVITY_INDEX_REBUILT path=%s reason=%s", self.path, error)
+        if self._use_gateway_db:
+            persisted = self._initialize_gateway()
+            if self._legacy_path is not None:
+                migrated_rev = self._migrate_legacy_owner_activity(self._legacy_path)
+                if migrated_rev is not None:
+                    persisted = max(int(persisted or 0), int(migrated_rev))
+            status = self.path.stat()
+            self._cached_identity = (status.st_dev, status.st_ino)
         else:
+            from .io.sqlite_connection import sqlite_error_details
+            from .io.sqlite_scope import rebuild_damaged_projection
+
+            # SQLite 会把既有零字节文件当新库。保留这种快照但不声称它原来一定有数据；真正首次创建不备份。
+            try:
+                empty = self.path.lstat().st_size == 0
+            except FileNotFoundError:  # absent: 规范路径尚不存在，本次是首次建库，没有旧快照要保存。
+                empty = False
+
+            def source():
+                return {"source": "owner_homes_and_scheduler_ledgers"}
+
             if empty:
-                logging.getLogger(__name__).warning("OWNER_ACTIVITY_EMPTY_SNAPSHOT path=%s", self.path)
+                rebuild_damaged_projection(self.path, ValueError("preexisting_empty_projection"), source,
+                                           keep_empty_source=True)
+            try:
+                persisted = self._initialize()
+            except sqlite3.DatabaseError as error:
+                if sqlite_error_details(error).get("category") != "structural":
+                    raise
+                # 这里只存发现提示，各 owner 的目录、调度账本和运行记录由原分页发现补齐。
+                rebuild_damaged_projection(self.path, error, source)
+                persisted = self._initialize()
+                logging.getLogger(__name__).warning("OWNER_ACTIVITY_INDEX_REBUILT path=%s reason=%s", self.path, error)
+            else:
+                if empty:
+                    logging.getLogger(__name__).warning("OWNER_ACTIVITY_EMPTY_SNAPSHOT path=%s", self.path)
         # 重启恰遇墙钟回退时，也不能用较低的进程序号覆盖已持久化修订。
         with _REVISION_LOCK:
             _REVISION = max(_REVISION, int(persisted or 0))
 
+    def _initialize_gateway(self):
+        from .user_space import kept_files
+
+        with kept_files.transaction(self._gateway_root, scope="gateway", durable=False) as conn:
+            _create_activity_schema(conn, self._table, self._rev_table, self._idx_prefix)
+            _ensure_gw_orphan_schema(conn, self._gateway_root)
+            row = conn.execute(
+                f"SELECT MAX(revision) FROM ("
+                f"SELECT MAX(facts_revision) AS revision FROM {self._table} "
+                f"UNION ALL SELECT MAX(revision) FROM {self._rev_table})"
+            ).fetchone()
+            return row[0] if row else 0
+
+    def _migrate_legacy_owner_activity(self, legacy_path: Path) -> int | None:
+        from .io.sqlite_connection import sqlite_error_details
+        from .io.sqlite_scope import rebuild_damaged_projection
+        from .user_space import kept_files
+
+        try:
+            st = legacy_path.lstat()
+        # absent: 旧 owner_activity.sqlite3 不存在，无需迁移。
+        except FileNotFoundError:
+            return None
+
+        def source():
+            return {"source": "owner_homes_and_scheduler_ledgers"}
+
+        if st.st_size == 0:
+            rebuild_damaged_projection(legacy_path, ValueError("preexisting_empty_projection"), source,
+                                       keep_empty_source=True)
+            logging.getLogger(__name__).warning("OWNER_ACTIVITY_EMPTY_SNAPSHOT path=%s", legacy_path)
+            _unlink_sqlite_family(legacy_path)
+            return None
+
+        activity_rows = []
+        revision_rows = []
+        orphan_meta_seq = None
+        orphan_change_rows = []
+        try:
+            with closing(sqlite3.connect(str(legacy_path), timeout=_ORPHAN_JOURNAL_TIMEOUT_SECONDS)) as src:
+                tables = {
+                    row[0]
+                    for row in src.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+                if "owner_activity" in tables:
+                    activity_rows = src.execute(
+                        "SELECT provider, owner_kind, owner_id, next_wake_at, next_job_due_at, "
+                        "next_maintenance_at, hard_facts, soft_facts, facts_revision, "
+                        "facts_checked_at, last_activity_at FROM owner_activity"
+                    ).fetchall()
+                if "deadline_revisions" in tables:
+                    revision_rows = src.execute(
+                        "SELECT provider, owner_kind, owner_id, kind, revision FROM deadline_revisions"
+                    ).fetchall()
+                if "orphan_journal_meta" in tables:
+                    meta_row = src.execute("SELECT seq FROM orphan_journal_meta WHERE id=1").fetchone()
+                    if meta_row is not None:
+                        orphan_meta_seq = int(meta_row[0])
+                if "orphan_changes" in tables:
+                    orphan_change_rows = src.execute(
+                        "SELECT owner_ref, seq FROM orphan_changes"
+                    ).fetchall()
+        except sqlite3.DatabaseError as error:
+            if sqlite_error_details(error).get("category") != "structural":
+                raise
+            rebuild_damaged_projection(legacy_path, error, source)
+            logging.getLogger(__name__).warning("OWNER_ACTIVITY_INDEX_REBUILT path=%s reason=%s", legacy_path, error)
+            _unlink_sqlite_family(legacy_path)
+            return None
+
+        with kept_files.transaction(self._gateway_root, scope="gateway", durable=True) as conn:
+            if activity_rows:
+                conn.executemany(
+                    f"INSERT OR IGNORE INTO {self._table}("
+                    "provider, owner_kind, owner_id, next_wake_at, next_job_due_at, "
+                    "next_maintenance_at, hard_facts, soft_facts, facts_revision, "
+                    "facts_checked_at, last_activity_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    activity_rows,
+                )
+            if revision_rows:
+                conn.executemany(
+                    f"INSERT OR IGNORE INTO {self._rev_table}("
+                    "provider, owner_kind, owner_id, kind, revision) VALUES(?,?,?,?,?)",
+                    revision_rows,
+                )
+            if orphan_meta_seq is not None:
+                conn.execute(
+                    "INSERT INTO gw_orphan_meta(id, seq) VALUES(1, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET seq=MAX(seq, excluded.seq)",
+                    (orphan_meta_seq,),
+                )
+            if orphan_change_rows:
+                conn.executemany(
+                    "INSERT INTO gw_orphan_changes(owner_ref, seq) VALUES(?, ?) "
+                    "ON CONFLICT(owner_ref) DO UPDATE SET seq=MAX(seq, excluded.seq)",
+                    orphan_change_rows,
+                )
+            row = conn.execute(
+                f"SELECT MAX(revision) FROM ("
+                f"SELECT MAX(facts_revision) AS revision FROM {self._table} "
+                f"UNION ALL SELECT MAX(revision) FROM {self._rev_table})"
+            ).fetchone()
+            persisted = row[0] if row else 0
+        _unlink_sqlite_family(legacy_path)
+        return int(persisted or 0)
+
     def _initialize(self):
         with closing(self._connect()) as conn, conn:
             ensure_sqlite_wal(conn)
-            conn.execute("""CREATE TABLE IF NOT EXISTS owner_activity (
-                provider TEXT NOT NULL, owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL,
-                next_wake_at REAL, next_job_due_at REAL, next_maintenance_at REAL,
-                hard_facts INTEGER, soft_facts INTEGER,
-                facts_revision INTEGER NOT NULL DEFAULT 0, facts_checked_at REAL,
-                last_activity_at REAL, PRIMARY KEY(provider, owner_kind, owner_id))""")
-            # 各kind独立CAS；不能让较新的job通知吞掉较旧但尚未发表的runtime通知。
-            conn.execute("""CREATE TABLE IF NOT EXISTS deadline_revisions (
-                provider TEXT NOT NULL, owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL,
-                kind TEXT NOT NULL, revision INTEGER NOT NULL,
-                PRIMARY KEY(provider, owner_kind, owner_id, kind))""")
-            conn.execute("CREATE INDEX IF NOT EXISTS owner_activity_checked ON owner_activity(facts_checked_at)")
-            conn.execute("""CREATE INDEX IF NOT EXISTS owner_activity_unknown
-                ON owner_activity(provider,owner_kind,owner_id)
-                WHERE hard_facts IS NULL OR soft_facts IS NULL OR facts_checked_at IS NULL""")
-            for column in _DEADLINES.values():
-                conn.execute(f"CREATE INDEX IF NOT EXISTS owner_activity_{column} ON owner_activity({column})")
-            conn.execute(f"""CREATE INDEX IF NOT EXISTS owner_activity_unknown_attempt
-                ON owner_activity({_LAST_FACT_ATTEMPT},provider,owner_kind,owner_id) WHERE {_UNKNOWN_FACTS}""")
-            conn.execute(f"""CREATE INDEX IF NOT EXISTS owner_activity_known_checked
-                ON owner_activity(facts_checked_at) WHERE {_KNOWN_FACTS}""")
-            conn.execute(f"""CREATE INDEX IF NOT EXISTS owner_activity_signalled
-                ON owner_activity(facts_checked_at) WHERE {_SIGNALLED_FACTS}""")
-            for column in _DEADLINES.values():
-                conn.execute(f"""CREATE INDEX IF NOT EXISTS owner_activity_ready_{column}
-                    ON owner_activity({column}) WHERE {_DEADLINE_READY_FACTS} AND {column} IS NOT NULL""")
-            return conn.execute("SELECT MAX(revision) FROM (SELECT MAX(facts_revision) AS revision FROM owner_activity "
-                "UNION ALL SELECT MAX(revision) FROM deadline_revisions)").fetchone()[0]
+            _create_activity_schema(conn, self._table, self._rev_table, self._idx_prefix)
+            return conn.execute(
+                f"SELECT MAX(revision) FROM (SELECT MAX(facts_revision) AS revision FROM {self._table} "
+                f"UNION ALL SELECT MAX(revision) FROM {self._rev_table})"
+            ).fetchone()[0]
 
     def _connect(self, *, timeout=None):
         from .io.sqlite_pool import close_sqlite_on_error, open_budgeted_sqlite
@@ -299,17 +528,35 @@ class OwnerActivityIndex:
             return conn
 
     @contextmanager
-    def _write(self, timeout=None):
+    def _write(self, timeout=None, *, immediate: bool = False):
+        if self._use_gateway_db:
+            from .user_space import kept_files
+
+            with kept_files.transaction(self._gateway_root, scope="gateway", durable=False) as conn:
+                prev_factory = conn.row_factory
+                conn.row_factory = sqlite3.Row
+                try:
+                    yield conn
+                finally:
+                    conn.row_factory = prev_factory
+            return
+
         from .io.sqlite_scope import owns_connection_scope, projection_writer_lease
 
         if os.name == "posix" and owns_connection_scope() and self.path.is_file():
             # measured: 原 sqlite3.connect 默认忙等 5 秒，显式预算逐次传入。
             with projection_writer_lease(self.path, timeout=5.0 if timeout is None else timeout, opener=type(self)) as conn:
                 conn.row_factory = sqlite3.Row
-                yield conn
+                with conn:
+                    if immediate:
+                        conn.execute("BEGIN IMMEDIATE")
+                    yield conn
         else:
             with closing(self._connect() if timeout is None else self._connect(timeout=timeout)) as conn:
-                yield conn
+                with conn:
+                    if immediate:
+                        conn.execute("BEGIN IMMEDIATE")
+                    yield conn
 
     def note_deadline(self, owner, kind, due_wall: float | None, *, revision: int,
                       timeout=None, is_current=None, clear_existing=False):
@@ -317,47 +564,94 @@ class OwnerActivityIndex:
         if due_wall is not None and not math.isfinite(due_wall):
             raise ValueError("deadline must be finite or None")
         key = owner_key(owner)
-        with self._write(timeout) as conn, conn:
-            if is_current is not None:
-                # 先占 SQLite 写事务，再检查内存代次。忘记 owner 先撤销代次，再删投影。
-                conn.execute("BEGIN IMMEDIATE")
-                if not is_current():
+        if self._use_gateway_db and is_current is None:
+            with self._read_connection() as rconn:
+                if clear_existing:
+                    existing_val = rconn.execute(
+                        f"SELECT {column} FROM {self._table} WHERE provider=? AND owner_kind=? AND owner_id=?",
+                        key,
+                    ).fetchone()
+                    if existing_val is None or existing_val[0] is None:
+                        return
+                rev_row = rconn.execute(
+                    f"SELECT revision FROM {self._rev_table} "
+                    "WHERE provider=? AND owner_kind=? AND owner_id=? AND kind=?",
+                    (*key, kind),
+                ).fetchone()
+                if rev_row is not None and rev_row[0] >= revision:
                     return
+        with self._write(timeout, immediate=is_current is not None) as conn:
+            if is_current is not None and not is_current():
+                return
             if clear_existing and conn.execute(
-                f"SELECT 1 FROM owner_activity WHERE provider=? AND owner_kind=? AND owner_id=? AND {column} IS NOT NULL",
+                f"SELECT 1 FROM {self._table} WHERE provider=? AND owner_kind=? AND owner_id=? AND {column} IS NOT NULL",
                 key,
             ).fetchone() is None:
                 return
-            changed = conn.execute("""INSERT INTO deadline_revisions VALUES(?,?,?,?,?)
-                ON CONFLICT(provider,owner_kind,owner_id,kind) DO UPDATE SET revision=excluded.revision
-                WHERE excluded.revision > deadline_revisions.revision""", (*key, kind, revision)).rowcount
+            changed = conn.execute(
+                f"INSERT INTO {self._rev_table} VALUES(?,?,?,?,?) "
+                "ON CONFLICT(provider,owner_kind,owner_id,kind) DO UPDATE SET revision=excluded.revision "
+                f"WHERE excluded.revision > {self._rev_table}.revision",
+                (*key, kind, revision),
+            ).rowcount
             if changed:
-                conn.execute(f"""INSERT INTO owner_activity(provider,owner_kind,owner_id,{column}) VALUES(?,?,?,?)
-                    ON CONFLICT(provider,owner_kind,owner_id) DO UPDATE SET {column}=excluded.{column}""", (*key, due_wall))
+                conn.execute(
+                    f"INSERT INTO {self._table}(provider,owner_kind,owner_id,{column}) VALUES(?,?,?,?) "
+                    f"ON CONFLICT(provider,owner_kind,owner_id) DO UPDATE SET {column}=excluded.{column}",
+                    (*key, due_wall),
+                )
 
     def note_facts(self, owner, hard: bool | None, soft: bool | None, *, revision: int):
         self.note_facts_page([(owner, hard, soft)], revision=revision)
 
     def note_facts_page(self, rows, *, revision: int):
         """同一轮核对过的一页 owner 一次提交；各行仍按自己的修订拒绝旧结果。"""
+        rows = list(rows)
+        if not rows:
+            return
         checked = time.time()
-        with self._write() as conn, conn:
-            conn.executemany("""INSERT INTO owner_activity(provider,owner_kind,owner_id,hard_facts,soft_facts,facts_revision,facts_checked_at)
-                VALUES(?,?,?,?,?,?,?) ON CONFLICT(provider,owner_kind,owner_id) DO UPDATE SET
-                hard_facts=excluded.hard_facts,soft_facts=excluded.soft_facts,
-                facts_revision=excluded.facts_revision,facts_checked_at=excluded.facts_checked_at
-                WHERE excluded.facts_revision > owner_activity.facts_revision""",
-                [(*owner_key(owner), hard, soft, revision, checked) for owner, hard, soft in rows])
+        with self._write() as conn:
+            conn.executemany(
+                f"INSERT INTO {self._table}(provider,owner_kind,owner_id,hard_facts,soft_facts,facts_revision,facts_checked_at) "
+                "VALUES(?,?,?,?,?,?,?) ON CONFLICT(provider,owner_kind,owner_id) DO UPDATE SET "
+                "hard_facts=excluded.hard_facts,soft_facts=excluded.soft_facts,"
+                "facts_revision=excluded.facts_revision,facts_checked_at=excluded.facts_checked_at "
+                f"WHERE excluded.facts_revision > {self._table}.facts_revision",
+                [(*owner_key(owner), hard, soft, revision, checked) for owner, hard, soft in rows],
+            )
 
     def note_activity(self, owner, at):
-        with self._write() as conn, conn:
-            conn.execute("""INSERT INTO owner_activity(provider,owner_kind,owner_id,last_activity_at) VALUES(?,?,?,?)
-                ON CONFLICT(provider,owner_kind,owner_id) DO UPDATE SET
-                last_activity_at=MAX(COALESCE(last_activity_at,excluded.last_activity_at),excluded.last_activity_at)""",
-                (*owner_key(owner), at))
+        key = owner_key(owner)
+        if self._use_gateway_db:
+            with self._read_connection() as rconn:
+                row = rconn.execute(
+                    f"SELECT last_activity_at FROM {self._table} WHERE provider=? AND owner_kind=? AND owner_id=?",
+                    key,
+                ).fetchone()
+                if row is not None and row[0] is not None and row[0] >= at:
+                    return
+        with self._write() as conn:
+            conn.execute(
+                f"INSERT INTO {self._table}(provider,owner_kind,owner_id,last_activity_at) VALUES(?,?,?,?) "
+                "ON CONFLICT(provider,owner_kind,owner_id) DO UPDATE SET "
+                "last_activity_at=MAX(COALESCE(last_activity_at,excluded.last_activity_at),excluded.last_activity_at)",
+                (*key, at),
+            )
 
     @contextmanager
     def _read_connection(self):
+        if self._use_gateway_db:
+            from .user_space import kept_files
+
+            with kept_files._borrow_read_connection(self._gateway_root, "gateway") as conn:
+                prev_factory = conn.row_factory
+                conn.row_factory = sqlite3.Row
+                try:
+                    yield conn
+                finally:
+                    conn.row_factory = prev_factory
+            return
+
         from .io.readonly_sqlite import readonly_sqlite_connection
 
         with readonly_sqlite_connection(
@@ -369,10 +663,14 @@ class OwnerActivityIndex:
     def row(self, owner):
         key = owner_key(owner)
         with self._read_connection() as conn:
-            row = conn.execute("SELECT * FROM owner_activity WHERE provider=? AND owner_kind=? AND owner_id=?", key).fetchone()
+            row = conn.execute(
+                f"SELECT * FROM {self._table} WHERE provider=? AND owner_kind=? AND owner_id=?", key
+            ).fetchone()
             if row is None:
                 return None
-            revisions = conn.execute("SELECT kind,revision FROM deadline_revisions WHERE provider=? AND owner_kind=? AND owner_id=?", key).fetchall()
+            revisions = conn.execute(
+                f"SELECT kind,revision FROM {self._rev_table} WHERE provider=? AND owner_kind=? AND owner_id=?", key
+            ).fetchall()
         return {**dict(row), "deadline_revisions": {row["kind"]: row["revision"] for row in revisions}}
 
     def due_owners(self, kind, *, now, limit):
@@ -380,7 +678,7 @@ class OwnerActivityIndex:
         column = _DEADLINES[kind]
         with self._read_connection() as conn:
             return [tuple(row) for row in conn.execute(
-                f"SELECT provider,owner_kind,owner_id FROM owner_activity WHERE {column}<=? ORDER BY {column} LIMIT ?",
+                f"SELECT provider,owner_kind,owner_id FROM {self._table} WHERE {column}<=? ORDER BY {column} LIMIT ?",
                 (now, max(1, int(limit))),
             )]
 
@@ -390,6 +688,8 @@ class OwnerActivityIndex:
         return owners
 
     def wake_database_identity(self) -> tuple[int, int]:
+        if self._use_gateway_db and self._cached_identity is not None:
+            return self._cached_identity
         # 同库 note_facts 会推进修改时间，不能据此让常驻到期项重复占据表头。
         status = self.path.stat()
         return status.st_dev, status.st_ino
@@ -416,7 +716,7 @@ class OwnerActivityIndex:
             def frontier(index, predicate, stamp, ceiling, *, by_owner=False):
                 if positions and index not in positions:
                     return deque()  # 这一前沿已经耗尽。
-                rows = _frontier_rows(conn, index, predicate, stamp, ceiling, positions.get(index),
+                rows = _frontier_rows(conn, self._table, index, predicate, stamp, ceiling, positions.get(index),
                                       limit + int(paging), by_owner=by_owner)
                 if len(rows) > limit:
                     rows.pop()
@@ -424,14 +724,14 @@ class OwnerActivityIndex:
                     following[index] = (last[3], last[:3] if by_owner else (last[4],))
                 return deque(row[:3] for row in rows)
 
-            unknown = frontier("owner_activity_unknown_attempt", _UNKNOWN_FACTS,
+            unknown = frontier(f"{self._idx_prefix}_unknown_attempt", _UNKNOWN_FACTS,
                                _LAST_FACT_ATTEMPT, max(0, facts_before), by_owner=True)
             # 即使外部进程只更新活动库而未发本机通知，正事实仍保留原复核上界。
-            stale = (frontier("owner_activity_known_checked", _KNOWN_FACTS, "facts_checked_at", facts_before)
-                     if include_stale else frontier("owner_activity_signalled", _SIGNALLED_FACTS,
+            stale = (frontier(f"{self._idx_prefix}_known_checked", _KNOWN_FACTS, "facts_checked_at", facts_before)
+                     if include_stale else frontier(f"{self._idx_prefix}_signalled", _SIGNALLED_FACTS,
                                                     "facts_checked_at", facts_before))
             deadlines = [
-                frontier(f"owner_activity_ready_{column}", _DEADLINE_READY_FACTS, column, now)
+                frontier(f"{self._idx_prefix}_ready_{column}", _DEADLINE_READY_FACTS, column, now)
                 for kind, column in _DEADLINES.items() if not paging or kind != "maintenance"
             ]
 
@@ -449,15 +749,97 @@ class OwnerActivityIndex:
     def forget_owner(self, owner):
         """只清失效投影，不删除任何owner权威文件。"""
         key = owner_key(owner)
-        with self._write() as conn, conn:
-            conn.execute("DELETE FROM owner_activity WHERE provider=? AND owner_kind=? AND owner_id=?", key)
-            conn.execute("DELETE FROM deadline_revisions WHERE provider=? AND owner_kind=? AND owner_id=?", key)
+        if self._use_gateway_db:
+            with self._read_connection() as rconn:
+                has_act = rconn.execute(
+                    f"SELECT 1 FROM {self._table} WHERE provider=? AND owner_kind=? AND owner_id=?",
+                    key,
+                ).fetchone()
+                has_rev = rconn.execute(
+                    f"SELECT 1 FROM {self._rev_table} WHERE provider=? AND owner_kind=? AND owner_id=? LIMIT 1",
+                    key,
+                ).fetchone()
+                if has_act is None and has_rev is None:
+                    return
+        with self._write() as conn:
+            conn.execute(f"DELETE FROM {self._table} WHERE provider=? AND owner_kind=? AND owner_id=?", key)
+            conn.execute(f"DELETE FROM {self._rev_table} WHERE provider=? AND owner_kind=? AND owner_id=?", key)
 
 
-def _frontier_rows(conn, index, predicate, stamp, ceiling, after, count, *, by_owner):
+def export_owner_activity_to_legacy(gateway_root: Path | str, legacy_path: Path | str) -> int:
+    """将 gateway_state.sqlite3 中的唤醒索引与孤儿日志导出为旧版 owner_activity.sqlite3（供回滚读回）。"""
+    from .user_space import kept_files
+
+    gw_root = Path(os.path.realpath(gateway_root))
+    target = Path(legacy_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with kept_files._borrow_read_connection(gw_root, "gateway") as src:
+        tables = {row[0] for row in src.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        activity_rows = (
+            src.execute(
+                "SELECT provider, owner_kind, owner_id, next_wake_at, next_job_due_at, "
+                "next_maintenance_at, hard_facts, soft_facts, facts_revision, "
+                "facts_checked_at, last_activity_at FROM gw_owner_activity"
+            ).fetchall()
+            if "gw_owner_activity" in tables
+            else []
+        )
+        revision_rows = (
+            src.execute(
+                "SELECT provider, owner_kind, owner_id, kind, revision FROM gw_deadline_revisions"
+            ).fetchall()
+            if "gw_deadline_revisions" in tables
+            else []
+        )
+        orphan_meta = (
+            src.execute("SELECT id, seq FROM gw_orphan_meta").fetchall()
+            if "gw_orphan_meta" in tables
+            else []
+        )
+        orphan_changes_rows = (
+            src.execute("SELECT owner_ref, seq FROM gw_orphan_changes").fetchall()
+            if "gw_orphan_changes" in tables
+            else []
+        )
+
+    _unlink_sqlite_family(target)
+    with closing(sqlite3.connect(str(target), timeout=_ORPHAN_JOURNAL_TIMEOUT_SECONDS)) as dst:
+        ensure_sqlite_wal(dst)
+        with dst:
+            _create_activity_schema(dst, "owner_activity", "deadline_revisions", "owner_activity")
+            for stmt in _ORPHAN_JOURNAL_SCHEMA:
+                dst.execute(stmt)
+            if activity_rows:
+                dst.executemany(
+                    "INSERT OR REPLACE INTO owner_activity("
+                    "provider, owner_kind, owner_id, next_wake_at, next_job_due_at, "
+                    "next_maintenance_at, hard_facts, soft_facts, facts_revision, "
+                    "facts_checked_at, last_activity_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    activity_rows,
+                )
+            if revision_rows:
+                dst.executemany(
+                    "INSERT OR REPLACE INTO deadline_revisions("
+                    "provider, owner_kind, owner_id, kind, revision) VALUES(?,?,?,?,?)",
+                    revision_rows,
+                )
+            if orphan_meta:
+                dst.executemany(
+                    "INSERT OR REPLACE INTO orphan_journal_meta(id, seq) VALUES(?, ?)",
+                    orphan_meta,
+                )
+            if orphan_changes_rows:
+                dst.executemany(
+                    "INSERT OR REPLACE INTO orphan_changes(owner_ref, seq) VALUES(?, ?)",
+                    orphan_changes_rows,
+                )
+    return len(activity_rows)
+
+
+def _frontier_rows(conn, table, index, predicate, stamp, ceiling, after, count, *, by_owner):
     """沿已有部分索引定位。相同时间可能覆盖整库，先精确续完同值段，再取更晚的时间段。"""
     tie = "provider,owner_kind,owner_id" if by_owner else "rowid"
-    query = (f"SELECT provider,owner_kind,owner_id,{stamp},rowid FROM owner_activity "
+    query = (f"SELECT provider,owner_kind,owner_id,{stamp},rowid FROM {table} "
              f"INDEXED BY {index} WHERE {predicate} AND {stamp}<=?")
     rows = []
     args = [ceiling]
