@@ -704,8 +704,46 @@ def append_private_jsonl_records_unlocked(path: Path, records: list[dict[str, ob
         return
     check_io_deadline(deadline)
     blob = "".join(json.dumps(record, ensure_ascii=False, sort_keys=sort_keys) + "\n" for record in records)
-    # 编码可能耗尽预算；封口也会改源文件，必须在它之前重新检查。
     check_io_deadline(deadline)
+    if os.name != "nt":
+        flags = os.O_RDWR | os.O_CREAT | _O_NOFOLLOW | _O_BINARY
+        descriptor = -1
+        try:
+            descriptor = os.open(path, flags, 0o600)
+        except FileNotFoundError:
+            ensure_private_dir(path.parent)
+            try:
+                descriptor = os.open(path, flags, 0o600)
+            except OSError as exc:
+                if exc.errno not in {errno.ELOOP, errno.EINVAL}:
+                    raise
+        except OSError as exc:
+            if exc.errno not in {errno.ELOOP, errno.EINVAL} or not path.is_symlink():
+                raise
+        if descriptor >= 0:
+            clean_tail = False
+            try:
+                info = os.fstat(descriptor)
+                size = int(info.st_size)
+                if size == 0:
+                    clean_tail = True
+                else:
+                    os.lseek(descriptor, size - 1, os.SEEK_SET)
+                    clean_tail = os.read(descriptor, 1) == b"\n"
+                if clean_tail:
+                    if _FCHMOD is not None and stat.S_IMODE(info.st_mode) & 0o077:
+                        try:
+                            _FCHMOD(descriptor, 0o600)
+                        except OSError:  # keep: append still proceeds when existing owner cannot fchmod
+                            pass
+                    check_io_deadline(deadline)
+                    data = _encode_text(blob, newline="")
+                    check_io_deadline(deadline)
+                    os.lseek(descriptor, size, os.SEEK_SET)
+                    _write_all_bytes(descriptor, data)
+                    return
+            finally:
+                os.close(descriptor)
     seal_private_jsonl_tail_unlocked(path)
     # 按大小/长度记行定位的调用方（如调度历史索引）要求物理字节与 UTF-8 长度一致；Windows 文本模式会把 LF 写成 CRLF。
     _append_private_unlocked(path, blob, deadline=deadline, newline="")

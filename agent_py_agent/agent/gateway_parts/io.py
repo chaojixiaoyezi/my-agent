@@ -1810,12 +1810,13 @@ def sweep_orphan_lock_name(directory: Path, name: str, *, current: float) -> tup
         return False, None
     lock_path = directory / name
     try:
+        if os.path.lexists(lock_path.with_name(name[: -len(".lock")])):
+            return False, None
         info = lock_path.lstat()
         modified_at = info.st_mtime
-        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                or os.path.lexists(lock_path.with_name(name[: -len(".lock")]))):
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             return False, None
-    except OSError:
+    except OSError:  # absent: vanished or unreadable lock candidate is skipped cleanly
         return False, None
     eligible_at = modified_at + _ORPHAN_LOCK_MIN_AGE_SECONDS
     if current < eligible_at:
@@ -1931,11 +1932,11 @@ def _remove_orphan_lock_file(lock_path: Path, *, current: float | None = None) -
 # 函数用途: 删除已移走队列文件留下的 <name>.lock sidecar，避免 5Hz 调度目录累积。
 def release_moved_lock_sidecar(source: Path) -> bool:
     lock_path = source.with_name(source.name + ".lock")
-    if not os.path.lexists(lock_path):
-        return False
     try:
         return _remove_orphan_lock_file(lock_path)
-    except Exception:  # noqa: BLE001 回收只是减负，失败留给周期清理巡
+    except FileNotFoundError:  # absent: moved request had no lock sidecar to retire
+        return False
+    except OSError:  # keep: sidecar cleanup is best-effort after atomic move; periodic sweep retries
         return False
 
 
@@ -1953,13 +1954,24 @@ def read_complete_utf8_rows(
     max_bytes: int,
 ) -> tuple[tuple[str, ...], int, bool]:
     start = max(0, int(offset or 0))
-    with path.open("rb") as handle:
-        handle.seek(0, 2)
-        size = handle.tell()
+    limit = max(1, int(max_bytes))
+    descriptor = os.open(path, os.O_RDONLY | _O_BINARY)
+    try:
+        size = int(os.fstat(descriptor).st_size)
         if start > size:
             start = 0
-        handle.seek(start)
-        data = read_at_most(handle, max(1, int(max_bytes)))
+        os.lseek(descriptor, start, os.SEEK_SET)
+        chunks: list[bytes] = []
+        remaining = limit
+        while remaining > 0:
+            piece = os.read(descriptor, min(65536, remaining))
+            if not piece:
+                break
+            chunks.append(piece)
+            remaining -= len(piece)
+        data = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+    finally:
+        os.close(descriptor)
     boundary = data.rfind(b"\n")
     if boundary < 0:
         return (), start, False

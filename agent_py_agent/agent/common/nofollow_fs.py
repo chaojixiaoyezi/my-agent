@@ -35,11 +35,15 @@ _O_NONBLOCK = int(os.__dict__.get("O_NONBLOCK", 0))
 _O_CLOEXEC = int(os.__dict__.get("O_CLOEXEC", 0))
 _FCHMOD = os.__dict__.get("fchmod")
 
-# measured: 2026-12-23 count.sh base-8b2cd7dc5 BY FILE has ~16 hot dirs per loaded user + 16 gateway dirs; 16 * 3 users + 16 = 64 entries
-# 已核对文件夹句柄表上限（单位：目录条目数）；仅记录实际文件读写与锁目录，分页扫描不入表，满表不淘汰。
-_HELD_DIR_MAX_ENTRIES = 64
+# measured: 2026-12-23 count.sh base-8b2cd7dc5 BY FILE has ~20 hot dirs per loaded user + 18 gateway dirs; 20 * 5 users + 28 = 128 entries
+# 已核对文件夹句柄表上限（单位：目录条目数）；分页流首次扫描仅记路径名、二次访问才入表，满表不淘汰。
+_HELD_DIR_MAX_ENTRIES = 128
+# measured: 2026-12-23 count.sh home-hang has 859 files across ~220 folders; 2048 string keys bounds cold scan memory under 160 KiB
+# 分页流首次扫描见过的目录路径集合上限（单位：路径条目数），仅存字符串不占文件句柄。
+_SEEN_STREAM_DIR_MAX_ENTRIES = 2048
 _HeldDirEntry = tuple[int, int, int, bytes | None, dict[str, tuple[tuple[int, int], ...]]]
 _HELD_DIRS: dict[str, _HeldDirEntry] = {}
+_SEEN_STREAM_DIRS: set[str] = set()
 
 
 def _can_hold_directories() -> bool:
@@ -186,6 +190,7 @@ def open_directory_stream_beneath(
     expanded = Path(root).expanduser()
     root_key = os.path.abspath(os.path.normpath(str(expanded)))
     target_key = os.path.join(root_key, *relative_parts) if relative_parts else root_key
+    promote = False
     if _can_hold_directories():
         entry = _HELD_DIRS.get(target_key)
         if entry is not None:
@@ -208,6 +213,10 @@ def open_directory_stream_beneath(
                     raise
                 os.close(stream_fd)
                 _evict_held_directory(target_key, entry)
+        if target_key in _SEEN_STREAM_DIRS:
+            promote = True
+        elif len(_SEEN_STREAM_DIRS) < _SEEN_STREAM_DIR_MAX_ENTRIES:
+            _SEEN_STREAM_DIRS.add(target_key)
     return _open_directory_beneath_impl(
         expanded,
         root_key,
@@ -218,7 +227,7 @@ def open_directory_stream_beneath(
         require_dir_fd=require_dir_fd,
         observations=None,
         expected_identities=None,
-        remember=False,
+        remember=promote,
         detach_stream=True,
     )
 
@@ -247,6 +256,7 @@ def open_verified_nofollow_directory(directory: str | Path) -> int:
             descriptor = -1
         if descriptor >= 0:
             if directory_real_path(descriptor) == os.fsencode(str(target)):
+                _remember_held_directory(str(target), descriptor)
                 return descriptor
             os.close(descriptor)
     return open_directory_beneath(Path(target.anchor), target.parts[1:], require_dir_fd=True)
@@ -1190,16 +1200,15 @@ def open_verified_lock_leaf_tightened(lock_path: str | Path) -> tuple[int, bytes
                     os.close(dup_fd)
                 _evict_held_directory(parent_str, entry)
         elif parent_str and parent_str != os.path.sep:
-            parent_path = Path(parent_str)
-            parent_fd = -1
+            dir_flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
             try:
-                parent_fd = open_directory_beneath(
-                    Path(parent_path.anchor), parent_path.parts[1:], require_dir_fd=True,
-                )
-            except (FileNotFoundError, NoFollowPathError):  # absent: missing parent or symlink anchor uses standard lock opener
+                parent_fd = os.open(parent_str, dir_flags)
+            except OSError:  # absent: missing parent or symlink anchor falls back to standard lock opener
                 parent_fd = -1
             if parent_fd >= 0:
                 try:
+                    if directory_real_path(parent_fd) == os.fsencode(parent_str):
+                        _remember_held_directory(parent_str, parent_fd)
                     descriptor = _open_lock_leaf(parent_fd, leaf_name, exclusive=False)
                     _tighten_lock_descriptor(descriptor)
                     return descriptor, directory_real_path(descriptor)
