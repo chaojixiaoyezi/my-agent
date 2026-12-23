@@ -1,6 +1,7 @@
 # LLM: 版本账本整批提交，失败仅回收私有暂存；不能截断已发布账本或覆盖并发外部写入。
 # 模块用途: 原子发布人格版本记录并保留可恢复的事务边界。
 """Persona版本账本的整批发布；失败只丢弃私有暂存，不截断正式账本。"""
+import errno
 import os
 import stat
 from dataclasses import dataclass
@@ -169,14 +170,12 @@ class _VersionReadImage:
     path: Path
     data: bytes | None
 
-    # LLM: 缺失只取已冻结的读取结果，不重复观察路径。
-    # 函数用途: 为JSONL解析器提供存在状态。
-    def exists(self):
-        return self.data is not None
-
-    # LLM: decode错误保留给既有诊断器，不静默裁剪或清洗。
-    # 函数用途: 返回已安全读出的原文。
+    # LLM: 缺失只取已冻结的读取结果，不重复观察路径；和真文件一样报"不存在"，读口据此当作零条记录。
+    #   decode错误保留给既有诊断器，不静默裁剪或清洗。
+    # 函数用途: 返回已安全读出的原文；冻结时文件不存在则抛 FileNotFoundError。
     def read_text(self, *, encoding):
+        if self.data is None:
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(self.path))
         return self.data.decode(encoding)
 
     # LLM: 路径只用于既有错误诊断，不参与后续I/O。
