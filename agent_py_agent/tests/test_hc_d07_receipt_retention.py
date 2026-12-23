@@ -265,6 +265,9 @@ def test_deployment_cli_switch_changes_next_owner_maintenance_and_keeps_mixed_re
 
     def maintenance_cycle(key, now):
         _, response, _ = _settled(paths, key=key)
+        # 离上次清理隔了一个月：头一天只记日期、什么都不清，第二天起照常。
+        run_owner_retention_if_due(home, now=now - 86400, config=config, include_global_indexes=False,
+                                   quota_max_ms=1000, quota_max_entries=4096)
         for offset in range(len(LANE_BINDINGS) + 4):
             result = run_owner_retention_if_due(home, now=now + offset, config=config,
                                                 include_global_indexes=False, quota_max_ms=1000, quota_max_entries=4096)
