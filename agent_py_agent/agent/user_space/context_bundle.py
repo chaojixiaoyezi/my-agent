@@ -230,7 +230,11 @@ def build_main_context_bundle(request: MainContextBundleRequest) -> MainContextB
                 archive_clean=snapshots_absent,
             )
             if "tool_index_marks" in bundle:
-                bundle = _carried_tool_index_window(bundle, candidate_json)
+                bundle = _carried_tool_index_window(
+                    bundle,
+                    candidate_json,
+                    archive_clean=snapshots_absent,
+                )
             prompt_section = render_prompt_section(bundle, json_path=str(candidate_json))
             bundle = finalize_context_bundle_contracts(bundle, prompt_section, path_resolver=resolver)
             prompt_section = render_prompt_section(bundle, json_path=str(candidate_json))
@@ -269,15 +273,19 @@ def build_main_context_bundle(request: MainContextBundleRequest) -> MainContextB
 # LLM: Compact 自动续跑按同一 stem 重写快照（跨零点则落到新日期目录）；同 scope 旧快照在时沿用其标记与起点，
 #   明确来源保留首片标记并合入新来源；旧件不可读时保留来源并报告不完整，不静默展开历史目录。
 # 函数用途: 让同一 scope 重建的上下文包继承最早一片的工具索引读取窗口。
-def _carried_tool_index_window(bundle: dict[str, object], json_path: Path) -> dict[str, object]:
+def _carried_tool_index_window(
+    bundle: dict[str, object],
+    json_path: Path,
+    *,
+    archive_clean: bool = False,
+) -> dict[str, object]:
     try:
         earlier = json_path.parent.with_name((date.fromisoformat(json_path.parent.name) - timedelta(days=1)).isoformat())
     except ValueError:
         earlier = json_path.parent
     from . import read_packed_turn_files
-    from .turn_file_pack import TurnFile
-
     from .kept_file_families import resolve_kept_path
+    from .turn_file_pack import TurnFile
 
     priors = tuple(dict.fromkeys((json_path, earlier / json_path.name)))
     kept_hits: dict[Path, TurnFile] = {}
@@ -289,6 +297,8 @@ def _carried_tool_index_window(bundle: dict[str, object], json_path: Path) -> di
             if hit is not None:
                 kept_hits[prior] = TurnFile(prior, hit[0], hit[1].st_mtime_ns, 0o600, False)
                 continue
+            if archive_clean:
+                continue
         if not prior.exists():
             missing_for_packed.append(prior)
     try:
@@ -297,7 +307,7 @@ def _carried_tool_index_window(bundle: dict[str, object], json_path: Path) -> di
         packed = {}
     for prior in priors:
         kept_hit = kept_hits.get(prior)
-        loose = kept_hit is None and prior.exists()
+        loose = kept_hit is None and not archive_clean and prior.exists()
         if kept_hit is None and not loose and prior not in packed:
             continue
         source = kept_hit if kept_hit is not None else (prior if loose else packed[prior])
