@@ -112,21 +112,7 @@ def format_usage_revision(last_offset: int, total_bytes: int, max_created_at: fl
 
 
 def is_space_marked(owner_root: Path, space: str) -> bool:
-    fam_key = _family_cache_key(owner_root, space)
-    if fam_key in kept_files._ENABLED_FAMILIES:
-        return True
-    db_path = kept_files.db_path_for_root(owner_root, "user")
-    if not os.path.exists(db_path):
-        return False
-    family_name = family_name_for_space(space)
-    with kept_files._borrow_read_connection(owner_root, "user", writable_hint=False) as conn:
-        marked = kept_files._query_family_enabled_in_db(conn, family_name, "user")
-        if marked:
-            kept_files._note_marked_families(conn, owner_root, "user")
-    if marked:
-        kept_files._ENABLED_FAMILIES.add(fam_key)
-        kept_files._ENABLED_ROOTS[kept_files._root_cache_key(owner_root, "user")] = str(db_path)
-    return marked
+    return kept_files.is_name_marked(owner_root, family_name_for_space(space))
 
 
 def _mark_space_cached(owner_root: Path, space: str) -> None:

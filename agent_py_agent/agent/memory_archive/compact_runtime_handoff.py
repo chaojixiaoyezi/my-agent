@@ -219,16 +219,18 @@ def _marked_guidance_dirs_in_workspace(workspace: Path) -> list[Path]:
     db_path = kept_files.db_path_for_root(owner_root, "user")
     if not db_path.exists():
         return []
+
+    def ask(conn: sqlite3.Connection) -> list:
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_families' LIMIT 1"
+        ).fetchone() is None:
+            return []
+        return conn.execute(
+            "SELECT family FROM kept_families WHERE family LIKE 'user_guidance_table:%' AND enabled=1"
+        ).fetchall()
+
     try:
-        with kept_files._borrow_read_connection(owner_root, "user", writable_hint=False) as conn:
-            has_tbl = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_families' LIMIT 1"
-            ).fetchone()
-            if has_tbl is None:
-                return []
-            rows = conn.execute(
-                "SELECT family FROM kept_families WHERE family LIKE 'user_guidance_table:%' AND enabled=1"
-            ).fetchall()
+        rows = kept_files.peek(owner_root, ask)
     except (OSError, ValueError, sqlite3.Error):  # keep: unreadable runtime.db falls back to legacy disk scan
         return []
     prefix_len = len("user_guidance_table:")

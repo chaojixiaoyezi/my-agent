@@ -26,7 +26,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from ..common.nofollow_fs import ensure_private_dir
 from ..io.projection_read_error import ProjectionReadUnavailableError
@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from ..runtime_db.schema import RuntimeWriteFence
 
 _LOGGER = logging.getLogger(__name__)
+_Answer = TypeVar("_Answer")
 
 # measured: 2026-12-23 3.0s busy timeout absorbs local gateway WAL contention without stalling lanes
 _GATEWAY_SQLITE_TIMEOUT_SECONDS = 3.0
@@ -582,16 +583,9 @@ def _borrow_read_connection(
         return
     writable = _WRITABLE_PROCESS if writable_hint is None else writable_hint
     if not writable and db_key not in _USER_REPOS:
-        with ExitStack() as stack:
-            try:
-                conn = stack.enter_context(_user_repo(root, writable=False)._runtime_connection())
-            except ProjectionReadUnavailableError:
-                # 别的进程正好在开或关这个库的日志，只看一眼的打开不等它；会写的进程改走平常的连接，按统一预算等。
-                if not _WRITABLE_PROCESS:
-                    raise
-            else:
-                yield conn
-                return
+        with _user_repo(root, writable=False)._runtime_connection() as conn:
+            yield conn
+        return
     repo = _user_repo(root, writable=True)
     with repo._kept_read_connection() as conn:
         yield conn
@@ -605,6 +599,18 @@ def read_connection(
 ) -> Iterator[sqlite3.Connection]:
     with _borrow_read_connection(root, scope) as conn:
         yield conn
+
+
+def peek(root: Path, question: Callable[[sqlite3.Connection], _Answer], *, scope: KeptScope = "user") -> _Answer:
+    """只看一眼就走：能只读打开就只读，不给冷用户留连接和日志文件。"""
+    try:
+        with _borrow_read_connection(root, scope, writable_hint=False) as conn:
+            return question(conn)
+    except ProjectionReadUnavailableError:  # keep: 别的进程正在开或关这个库的日志，只读看到一半作废；会写的进程走平常的连接再问一次
+        if not _WRITABLE_PROCESS:
+            raise
+    with _borrow_read_connection(root, scope, writable_hint=True) as conn:
+        return question(conn)
 
 
 def _drain_pool(pool: collections.deque[sqlite3.Connection]) -> None:
@@ -693,6 +699,22 @@ def _note_marked_families(conn: sqlite3.Connection, root: Path, scope: KeptScope
         _ENABLED_FAMILIES.add(f"{scope}:{root}:{name}")
 
 
+def is_name_marked(root: Path, name: str, *, scope: KeptScope = "user") -> bool:
+    """某个类名是否已打标；缓存里没有时一次读出这个根全部已启用的类。"""
+    key = f"{scope}:{root}:{name}"
+    if key in _ENABLED_FAMILIES:
+        return True
+    db_path = db_path_for_root(root, scope)
+    opened = open_transaction(db_path)
+    if opened is not None:
+        # 本线程正开着写事务：看到的标记可能还没提交，回滚就不算数，不记进缓存。
+        return _query_family_enabled_in_db(opened, name, scope)
+    if not os.path.exists(db_path):
+        return False
+    peek(root, lambda conn: _note_marked_families(conn, root, scope), scope=scope)
+    return key in _ENABLED_FAMILIES
+
+
 def _in_readonly_probe(root: Path, scope: KeptScope) -> _ReadonlyProbeState | None:
     return _LOCAL.readonly_probes.get(str(db_path_for_root(root, scope)))
 
@@ -710,10 +732,14 @@ def is_family_marked(root: Path, family: KeptFileFamily) -> bool:
     db_path = db_path_for_root(root, family.scope)
     if not os.path.exists(db_path):
         return False
-    with _borrow_read_connection(root, family.scope, writable_hint=False) as conn:
-        marked = _query_family_enabled_in_db(conn, family.name, family.scope)
-        if marked:
+
+    def ask(conn: sqlite3.Connection) -> bool:
+        found = _query_family_enabled_in_db(conn, family.name, family.scope)
+        if found:
             _note_marked_families(conn, root, family.scope)
+        return found
+
+    marked = peek(root, ask, scope=family.scope)
     if marked:
         _ENABLED_FAMILIES.add(fam_key)
         _ENABLED_ROOTS[_root_cache_key(root, family.scope)] = str(db_path)
@@ -746,19 +772,18 @@ def is_enabled(root: Path, *, scope: KeptScope = "gateway") -> bool:
     db_path = db_path_for_root(root, scope)
     if not os.path.exists(db_path):
         return False
-    with _borrow_read_connection(root, scope, writable_hint=False) as conn:
-        enabled = False
+
+    def ask(conn: sqlite3.Connection) -> bool:
         has_table = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_families' LIMIT 1"
         ).fetchone()
-        if has_table is not None:
-            row = conn.execute(
-                "SELECT 1 FROM kept_families WHERE enabled=1 LIMIT 1"
-            ).fetchone()
-            enabled = row is not None
-        if not enabled and scope == "gateway":
-            enabled = _query_family_enabled_in_db(conn, "", "gateway")
-    if enabled:
+        if has_table is not None and conn.execute(
+            "SELECT 1 FROM kept_families WHERE enabled=1 LIMIT 1"
+        ).fetchone() is not None:
+            return True
+        return scope == "gateway" and _query_family_enabled_in_db(conn, "", "gateway")
+
+    if peek(root, ask, scope=scope):
         _ENABLED_ROOTS[cache_key] = str(db_path)
         if scope == "gateway" and not os.path.exists(Path(root) / "archive"):
             _NO_LEGACY_ARCHIVE_ROOTS.add(cache_key)

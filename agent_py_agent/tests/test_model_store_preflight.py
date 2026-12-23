@@ -45,7 +45,7 @@ class _Store(operations.RuntimeOperationsMixin):
             raise RuntimeDatabaseDeferred("sqlite_connection_capacity_database", effect_outcome="not_started")
 
     @contextmanager
-    def _short_parked_runtime_connection(self, opener):
+    def _short_parked_runtime_connection(self):
         self.borrowed = True
         try:
             self.read("fence")

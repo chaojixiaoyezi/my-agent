@@ -12,15 +12,12 @@ from __future__ import annotations
 import time
 import uuid
 from contextlib import ExitStack, contextmanager
-from contextvars import ContextVar
 from dataclasses import field, replace
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-
-from .wake_attempt_tracking import _EXPLICIT_BACKGROUND_CLOCK as _EXPLICIT_BACKGROUND_CLOCK
 
 from ..agent_core.orchestration.coordinator_policy import coordinator_tool_boundary_text
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
@@ -154,6 +151,7 @@ from .store_wakes import (
     planning_dir_revision,
 )
 from .technical_continuation import USER_INPUT_YIELD_WAKE_REASON
+from .wake_attempt_tracking import _EXPLICIT_BACKGROUND_CLOCK as _EXPLICIT_BACKGROUND_CLOCK
 from .wake_attempt_tracking import (
     current_wake_attempt,
     isolate_wake_batch,
@@ -4587,6 +4585,7 @@ def _consume_due_policies(
 
 def _planner_dir_stat_stamp(path: Path) -> tuple[int, int, int, int, int] | None:
     import stat as _stat
+
     from ..user_space import kept_files
     from .store_io import kept_dir_read_active
 
@@ -5526,7 +5525,7 @@ class _BackgroundSchedulerThreadLaneMixin:
         token = _EXPLICIT_BACKGROUND_CLOCK.set(now is not None)
         try:
             # 仅复用短借用；领取事务仍独立，模型/工具长等待沿用既有闲置连接释放点。
-            with parked_runtime_connection_reuse("conversation.tick_thread"), self._scheduler_sqlite_lane():
+            with parked_runtime_connection_reuse(), self._scheduler_sqlite_lane():
                 return self._consume_ready_sources(now=current, target_thread_id=normalized)
         finally:
             _EXPLICIT_BACKGROUND_CLOCK.reset(token)

@@ -186,16 +186,16 @@ def is_owner_gateway_history_marked(owner_root: Path) -> bool:
     db_path = kept_files.db_path_for_root(owner_root, "user")
     if not os.path.exists(db_path):
         return False
-    with kept_files._borrow_read_connection(owner_root, "user", writable_hint=False) as conn:
-        has_table = conn.execute(
+
+    def ask(conn: sqlite3.Connection) -> bool:
+        if conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata' LIMIT 1"
-        ).fetchone()
-        if has_table is None:
+        ).fetchone() is None:
             return False
-        row = conn.execute(
-            "SELECT value FROM metadata WHERE key=?", (_GATEWAY_HISTORY_SWITCH_META_KEY,),
-        ).fetchone()
-        marked = row is not None and str(row[0]) == "1"
+        row = conn.execute("SELECT value FROM metadata WHERE key=?", (_GATEWAY_HISTORY_SWITCH_META_KEY,)).fetchone()
+        return row is not None and str(row[0]) == "1"
+
+    marked = kept_files.peek(owner_root, ask)
     if marked:
         _switched_gw_history_owners.add(key)
     return marked

@@ -27,7 +27,6 @@ from agent_py_agent.agent.io import sqlite_pool, sqlite_scope
 from agent_py_agent.agent.runtime_db import recovery_guard, schema
 from agent_py_agent.agent.runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
-from agent_py_agent.agent.subagents.runner_control import RUNNER_STOP_PROBE_SQLITE_OPENER
 from agent_py_agent.cli import gateway_process
 
 GIB = 1024 ** 3
@@ -96,18 +95,21 @@ def test_heartbeat_stop_probe_reuses_one_parked_runtime_connection_across_ticks(
     assert len(opens.connections) == 1
     assert recovery_guard.parked_runtime_connections_present()
 
-    # 对照：不声明停放的普通无作用域借用照旧每次新开、归还即关。
+    # 普通借用接着用心跳停放的那一条；谁都没停放时才新开，用完即关。
     def plain():
         with sqlite_scope.sqlite_connection_reuse():
             return repo.agent_run_for_run_id("run-1")
 
     assert [_in_thread(plain) for _ in range(2)] == [None, None]
-    assert len(opens.connections) == 3
-    assert all(sqlite_pool.physical_sqlite_close_confirmed(conn) for conn in opens.connections[1:])
+    assert len(opens.connections) == 1
 
     for path in {key[0] for key in tuple(recovery_guard._PARKED)}:
         recovery_guard.retire_parked_runtime_connections(path)
     assert sqlite_pool.physical_sqlite_close_confirmed(opens.connections[0])
+    assert [_in_thread(plain) for _ in range(2)] == [None, None]
+    assert len(opens.connections) == 3
+    assert not recovery_guard.parked_runtime_connections_present()
+    assert all(sqlite_pool.physical_sqlite_close_confirmed(conn) for conn in opens.connections)
     assert _ordinary_held(repo) == 0
 
 
@@ -118,7 +120,7 @@ def test_stop_probe_inside_an_owned_scope_merges_without_parking(tmp_path, monke
     def turn():
         with sqlite_scope.sqlite_connection_scope(True):
             repo.agent_run_for_run_id("run-1")
-            with schema.parked_runtime_connection_reuse(RUNNER_STOP_PROBE_SQLITE_OPENER):
+            with schema.parked_runtime_connection_reuse():
                 assert schema._RUNTIME_PARKING_OPENER.get() is None
                 return repo.agent_run_for_run_id("run-1"), repo.get_attempt("attempt-1")
 
@@ -134,7 +136,7 @@ def test_stop_probe_connection_failing_mid_borrow_is_closed_not_parked(tmp_path,
     opens = _Opens(monkeypatch)
 
     def failing():
-        with schema.parked_runtime_connection_reuse(RUNNER_STOP_PROBE_SQLITE_OPENER):
+        with schema.parked_runtime_connection_reuse():
             with repo._runtime_connection() as conn:
                 conn.execute("SELECT * FROM no_such_table")
 

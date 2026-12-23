@@ -6,9 +6,6 @@ import time
 
 from ..contracts.protocol_status import SUBAGENT_HANDLED_TERMINAL_STATUSES
 
-# 60TUI-W1：runner 停止事实探针借用 runtime.db 停放连接时用的开启方标签（S3-11a shared 键的一部分）。
-RUNNER_STOP_PROBE_SQLITE_OPENER = "runner_control.stop_probe"
-
 
 def scheduled_remaining(task: object) -> float | None:
     """原轮的绝对期限，不能因排队、角色超时关闭或重新领取而重置。"""
@@ -29,7 +26,7 @@ def runner_attempt_cancelled(manager: object, run_id: str, attempt_id: str) -> b
         return False
     repo = manager.runtime_db
     if repo is not None:
-        with parked_runtime_connection_reuse(RUNNER_STOP_PROBE_SQLITE_OPENER):
+        with parked_runtime_connection_reuse():
             read_stop = getattr(repo, "runner_attempt_stop_status", None)
             row = read_stop(run_id, attempt_id) if callable(read_stop) else repo.agent_run_for_run_id(run_id)
             if row is None:

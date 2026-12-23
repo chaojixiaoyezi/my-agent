@@ -54,6 +54,7 @@ from .identity import runtime_db_identity
 from .maintenance import execute_runtime_statement
 from .operation_index_contract import TOOL_OPERATION_CREATED_INDEX_SQL
 from .recovery_guard import (
+    RUNTIME_PARKED_TAG,
     RuntimeDatabaseDeferred,
     _runtime_sqlite_error_details,
     classify_sqlite_operational_error,
@@ -130,25 +131,28 @@ def _close_runtime_after_error(conn, original=None):
             raise
         original.sqlite_cleanup_error = cleanup
 
-# 60TUI-W1：本段 runtime.db 读写借用的停放开启方标签（S3-11a shared，常量）；None 时沿原行为（归还或作用域结束即物理关闭）。
+# 本段借用用完后把连接停放在哪个标签下；None 时只借别人停放的，没有就新开一条、用完即关，不给冷用户留连接。
 _RUNTIME_PARKING_OPENER: ContextVar[object | None] = ContextVar("runtime_db_parking_opener", default=None)
 
 
-# LLM: 60TUI-W1：runner 心跳等高频短探针跑在没有自有连接作用域的池线程上，原先每次都新开一条 runtime.db 物理连接（准入、
-#   代次门、schema 核对、PRAGMA），读完即关；几十个 runner 每 5 s 一拍就是每秒数次开关，挤占每库准入。这里只给这段借用
-#   声明开启方标签，由 _runtime_connection_scope 交给 S3-11a 停放栈：先借停放连接，归还时复位、核对后再停放（每库至多
-#   SQLITE_PARKED_PER_DB_COUNT 条，闲置到期即关，准入受压时最先被回收，所以不跨拍挤占额度）。本线程已有自有作用域时
-#   不声明：借用并入原作用域缓存项，不多占一条连接。事务、逐次代次核对与错误分型都不变。
-# 函数用途: 让一段 runtime.db 短读在无自有作用域的线程上复用停放连接，并在同一作用域里共用一条物理连接。
+# LLM: 每次新开一条 runtime.db 要核代次、读完整张表清单、设 PRAGMA，约六十次系统调用；停放的连接换线程接着用，借出时复核身份。
+#   每库至多停放 SQLITE_PARKED_PER_DB_COUNT 条，闲置到期即关，额度紧时最先被回收。事务、代次核对与错误分型都不变。
+# 函数用途: 正在跟这个人打交道的一段（一句话、一次网页请求、一条心跳）用完把连接留下，给下一次借用。
 @contextmanager
-def parked_runtime_connection_reuse(opener: object) -> Iterator[None]:
-    token = None if owns_connection_scope() else _RUNTIME_PARKING_OPENER.set(opener)
+def park_runtime_connections(opener: object = RUNTIME_PARKED_TAG) -> Iterator[None]:
+    token = _RUNTIME_PARKING_OPENER.set(opener)
     try:
-        with sqlite_connection_reuse():
-            yield
+        yield
     finally:
-        if token is not None:
-            _RUNTIME_PARKING_OPENER.reset(token)
+        _RUNTIME_PARKING_OPENER.reset(token)
+
+
+# LLM: 本线程已有自有作用域时不声明停放：借用并入原作用域的那一条，不多占。
+# 函数用途: 同上，并让这一段里的借用共用一条物理连接。
+@contextmanager
+def parked_runtime_connection_reuse(opener: object = RUNTIME_PARKED_TAG) -> Iterator[None]:
+    with nullcontext() if owns_connection_scope() else park_runtime_connections(opener), sqlite_connection_reuse():
+        yield
 
 
 #: 每个 owner 的权威库文件名，位于 owner home 根（A.1 唯一 runtime.db）。
@@ -2391,7 +2395,8 @@ class RuntimeSchemaMixin:
         busy_timeout_ms = 30000
         if existing_only:
             busy_timeout_ms = 0 if read_only else getattr(self, "_existing_write_busy_timeout_ms", 0)
-        factory = sqlite_connection_factory()
+        # 读写连接都经租期借出，归还时要能关掉没读完的游标。
+        factory = sqlite_connection_factory() if read_only or existing_only else TrackedSQLiteConnection
         if (read_only or existing_only) and factory is TrackedSQLiteConnection:
             factory = _RuntimeReadConnection
         # 60TUI-W1：停放打开（只在 _shared_connector 为本库调用工厂期间）用可跟踪游标并允许异线程独占借用；原生打开之前
@@ -2480,7 +2485,7 @@ class RuntimeSchemaMixin:
         return None if self.read_only else kept_files.open_transaction(self.db_path)
 
     @contextmanager
-    def _short_parked_runtime_connection(self, opener: str) -> Iterator[sqlite3.Connection]:
+    def _short_parked_runtime_connection(self, opener: object = RUNTIME_PARKED_TAG) -> Iterator[sqlite3.Connection]:
         """独立短租，退出即归还停放栈；不能并入调用者可能跨网络等待的连接缓存。"""
         with (sqlite_connection_scope(enabled=False), parked_runtime_connection_reuse(opener),
               self._runtime_connection() as conn):
@@ -2565,7 +2570,7 @@ class RuntimeSchemaMixin:
             raise
 
     @contextmanager
-    def _runtime_connection_scope(self, identity=None, *, scope_tag=None) -> Iterator[sqlite3.Connection]:
+    def _runtime_connection_scope(self, identity=None) -> Iterator[sqlite3.Connection]:
         # 只读借用由 _runtime_connection 直接打开，不经过可触发恢复写入的通用作用域。
         if self.existing_only:
             conn = self._runtime_connect()
@@ -2580,7 +2585,7 @@ class RuntimeSchemaMixin:
             finally:
                 _close_runtime_after_error(conn, original)
             return
-        shared_tag = _RUNTIME_PARKING_OPENER.get()
+        opener = _RUNTIME_PARKING_OPENER.get()
         # 本次借用若刚新开物理连接，_runtime_connect 已在同一连接核过代际；复用时核对物理连接上的已验证版本。
         fresh = []
 
@@ -2589,9 +2594,9 @@ class RuntimeSchemaMixin:
             fresh.append(conn)
             return conn
 
-        # 60TUI-W1：只有 parked_runtime_connection_reuse 声明了开启方标签的读写借用走停放复用；只读借用从不停放。
         with scoped_guarded_connection(
-            self.db_path, False, connect, shared=shared_tag, scope_tag=scope_tag, verified_identity=identity,
+            self.db_path, False, connect, shared=opener or RUNTIME_PARKED_TAG, park_new=opener is not None,
+            verified_identity=identity,
         ) as conn:
             remaining = model_read_timeout_ms()
             with sqlite_attempt_busy_timeout(conn, remaining) if remaining is not None else nullcontext():

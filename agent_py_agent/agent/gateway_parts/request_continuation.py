@@ -379,7 +379,7 @@ class _RequestContinuation:
 
     def advance(self) -> None:
         # 一句话分成好几片跑，片与片之间归还的个人库连接停放着，下一片接着用，不再每片重开。
-        with continuation_interrupt_scope(self.interrupt), parked_runtime_connection_reuse("gateway.question"):
+        with continuation_interrupt_scope(self.interrupt), parked_runtime_connection_reuse():
             if self.parked is not None and not self._prepare(may_start=False):
                 return
             outcome, self.outcome = self.outcome, None

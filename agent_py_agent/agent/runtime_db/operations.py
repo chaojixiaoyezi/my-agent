@@ -373,7 +373,7 @@ def model_transport_scope(agent, attempt_id, *, runner_admission=None, remaining
 
         def read_stop():
             # 与上层请求缓存隔离；短租、超时复原和归还都在排队/发送之前完成。
-            with repo._short_parked_runtime_connection("runtime_db.stop_fence_probe") as conn:
+            with repo._short_parked_runtime_connection() as conn:
                 if _model_attempt_name(repo, attempt_id) != name:
                     raise RuntimeDatabaseDeferred("connection_generation_conflict")
                 return conn.execute("SELECT 1 FROM thread_stop_fences WHERE attempt_id=?", (attempt_id,)).fetchone()

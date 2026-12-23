@@ -276,14 +276,14 @@ def test_pragmas_set_only_on_new_connection(store, monkeypatch):
     assert statements.count("PRAGMA foreign_keys=ON") == 1
 
 
-def test_runtime_transaction_stays_independent_inside_scope(tmp_path, connect_events):
+def test_runtime_transaction_shares_the_scope_connection(tmp_path, connect_events):
     repo = RuntimeRepository(tmp_path / "runtime.db")
     connect_events.clear()
     with sqlite_connection_scope(True):
         with repo._runtime_connection() as cached:
             pass
         with repo.transaction() as explicit:
-            assert physical_connection(explicit) is not physical_connection(cached)
+            assert_reused_lease(explicit, cached)
             explicit.execute("INSERT INTO metadata(key,value) VALUES('tx','committed')")
         with pytest.raises(sqlite3.ProgrammingError):
             explicit.execute("SELECT 1")
@@ -295,5 +295,5 @@ def test_runtime_transaction_stays_independent_inside_scope(tmp_path, connect_ev
             assert_reused_lease(reused, cached)
             assert reused.execute("SELECT value FROM metadata WHERE key='tx'").fetchone()[0] == "committed"
             assert reused.execute("SELECT value FROM metadata WHERE key='failed'").fetchone() is None
-    # 普通借用与显式事务独立，连续事务可复用已提交或回滚完毕的物理连接。
-    assert len(connect_events) == 2
+    # 读、提交、回滚先后借同一条连接：上一租期失效，回滚掉的行不留下。
+    assert len(connect_events) == 1

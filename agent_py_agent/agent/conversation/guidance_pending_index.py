@@ -50,7 +50,6 @@ from .observation_index import (
     is_conv_table_marked,
     mark_conv_table_cached,
     note_conv_db_mutation,
-    observations_table_marker,
     query_conv_turn_flags,
     resolve_conv_db_scope,
     unlink_sqlite_family_quietly,
@@ -128,7 +127,7 @@ class GuidancePendingIndex(ObservationIndex):
         if limit > 0:
             sql += " LIMIT ?"
             args.append(limit)
-        with kept_files._borrow_read_connection(owner_root, "user", writable_hint=False) as conn:
+        with kept_files._borrow_read_connection(owner_root, "user") as conn:
             fetched = conn.execute(sql, args).fetchall()
             err_rows = conn.execute(
                 "SELECT byte_offset, error_text FROM conversation_guidance_errors "

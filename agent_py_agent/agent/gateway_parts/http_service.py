@@ -45,6 +45,7 @@ from ..common.cancellation import (
 )
 from ..common.direct_socket_io import makefile_rb
 from ..common.fast_dataclass import fast_frozen
+from ..runtime_db.schema import park_runtime_connections
 from ..runtime_errors import runtime_error_report
 from ..settings.defaults import config_value_or_default
 from . import http_handlers, openai_compat_routes
@@ -337,7 +338,9 @@ class GatewayHTTPHandler(BaseHTTPRequestHandler):
             deadline.post_action_commit_seconds = getattr(self.server, "request_queue_timeout", None)
             self._headers_committed = False
             try:
-                self._dispatch_gateway_route(method)
+                # 来请求的人正在用：读过的个人库连接留着，随后那句话接着用。
+                with park_runtime_connections():
+                    self._dispatch_gateway_route(method)
             except GatewayLockDeadlineExpired as error:
                 if self._headers_committed:
                     # 流式响应已经发表，只能结束连接，不能再送一套 HTTP 状态行。

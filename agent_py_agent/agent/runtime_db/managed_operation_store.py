@@ -234,7 +234,7 @@ class ManagedOperationStore:
                 f"MANAGED 工具调用缺少调用者 attempt: {request.run_id}"
             )
         # RPC 工位不能借用父线程的连接。复核结束就把本次短读归还停放栈，下一次仍按原身份查库。
-        with parked_runtime_connection_reuse("runtime_db.tool_authority"), self._repo._runtime_connection() as conn:
+        with parked_runtime_connection_reuse(), self._repo._runtime_connection() as conn:
             row = conn.execute(
                 """
                 SELECT ar.current_attempt_id, ar.current_attempt_generation,

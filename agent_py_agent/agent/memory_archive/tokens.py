@@ -102,24 +102,10 @@ def _is_token_turns_marked(owner_root: Path, root_key: str) -> bool:
     cache_key = _token_cache_key(owner_root, root_key)
     if cache_key in _ENABLED_TOKEN_ROOTS:
         return True
-    db_path = kept_files.db_path_for_root(owner_root, "user")
-    if not os.path.exists(db_path):
+    if not kept_files.is_name_marked(owner_root, _token_mark_name(root_key)):
         return False
-    mark_name = _token_mark_name(root_key)
-    with kept_files._borrow_read_connection(owner_root, "user", writable_hint=False) as conn:
-        has_table = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_families' LIMIT 1"
-        ).fetchone()
-        if has_table is None:
-            return False
-        row = conn.execute(
-            "SELECT enabled FROM kept_families WHERE family=?",
-            (mark_name,),
-        ).fetchone()
-    if row is not None and int(row[0]) == 1:
-        _ENABLED_TOKEN_ROOTS.add(cache_key)
-        return True
-    return False
+    _ENABLED_TOKEN_ROOTS.add(cache_key)
+    return True
 
 
 # LLM: 同一sort/default JSON序列按结构上界选择有界直接编码或流式累计；估算数值及异常回退不变，最大单值/字典排序仍需内存。
@@ -371,10 +357,15 @@ def _ensure_token_turns_active(owner_root: Path, root_key: str, tok_dir: Path) -
                        changes = kept_families.changes + excluded.changes""",
                 (mark_name, len(session_ids)),
             )
-    _ENABLED_TOKEN_ROOTS.add(cache_key)
-    _CLEANED_LEGACY_TOKEN_ROOTS.add(cache_key)
-    for db_file in to_unlink:
-        _unlink_legacy_token_sqlite(db_file)
+
+    def publish() -> None:
+        _ENABLED_TOKEN_ROOTS.add(cache_key)
+        _CLEANED_LEGACY_TOKEN_ROOTS.add(cache_key)
+        for db_file in to_unlink:
+            _unlink_legacy_token_sqlite(db_file)
+
+    # 并在外层事务里时，等最外层提交了才算数、才删旧文件。
+    kept_files.after_commit(owner_root, publish, scope="user")
 
 
 def append_session_token_usage(

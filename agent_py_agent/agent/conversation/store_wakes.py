@@ -64,7 +64,6 @@ except ImportError:  # Windows 沿原锁协议保留 sidecar，不尝试即时�
 
 
 _KEPT_FILES_MOD = None
-_WAKE_PLANNING_OPENER = object()
 
 
 def _kept_files():
@@ -501,7 +500,7 @@ class WakeStore:
             return base + saved[2]
         if stamp == (None, None, None) and not kept.is_writable_process():
             return base
-        with parked_runtime_connection_reuse(_WAKE_PLANNING_OPENER):
+        with parked_runtime_connection_reuse():
             urgent_tok = kept.change_token(urgent_dir) or 0
             normal_tok = kept.change_token(self.storage.wake_queue_dir / "normal") or 0
         changes = urgent_tok + normal_tok

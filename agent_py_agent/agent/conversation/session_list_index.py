@@ -741,14 +741,10 @@ class SessionListIndex:
         if not write and not os.path.isdir(t.owner_root):
             return False
         db_path = t.owner_root / "runtime.db"
-        if db_path.is_file():
-            with kept_files._borrow_read_connection(t.owner_root, "user", writable_hint=False) as conn:
-                if kept_files._query_family_enabled_in_db(conn, t.marker_family, "user"):
-                    kept_files._note_marked_families(conn, t.owner_root, "user")
-                    kept_files._ENABLED_FAMILIES.add(cache_key)
-                    if kept_files.is_writable_process():
-                        self._unlink_legacy_projection_files()
-                    return True
+        if db_path.is_file() and kept_files.is_name_marked(t.owner_root, t.marker_family):
+            if kept_files.is_writable_process():
+                self._unlink_legacy_projection_files()
+            return True
         if not kept_files.is_writable_process():
             return False
         self._switch_to_runtime_db()

@@ -21,6 +21,7 @@ from agent_py_agent.agent.gateway_parts.control_operation_service import (
 )
 from agent_py_agent.agent.gateway_parts.io import read_json_file
 from agent_py_agent.agent.io import sqlite_pool
+from agent_py_agent.agent.runtime_db.schema import park_runtime_connections
 from agent_py_agent.agent.subagents.models import SubAgentTask
 from agent_py_agent.agent.subagents.services.persistence.run_index import (
     SubagentRunIndex,
@@ -643,7 +644,8 @@ def test_sixty_roots_with_thirty_thousand_unrelated_host_slots_freezes_bounded(h
     try:
         sql_count[0] = 0
         t0 = time.perf_counter()
-        manifest = stop_convergence.freeze_stop_manifest(hot.agent, hot.paths, hot.control_scope)
+        with park_runtime_connections():  # 网关的停止请求都在这个范围里跑
+            manifest = stop_convergence.freeze_stop_manifest(hot.agent, hot.paths, hot.control_scope)
         elapsed_freeze = time.perf_counter() - t0
         assert manifest["complete"] is True, manifest
         assert ["target-root-30", child.id, attempt, session["session_id"]] in manifest["runner_refs"]

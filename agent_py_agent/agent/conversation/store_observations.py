@@ -44,7 +44,6 @@ from .observation_index import (
     note_conv_db_mutation,
     observations_table_marker,
     query_conv_table_changes,
-    query_conv_turn_flags,
 )
 from .store_index import _file_fingerprint
 from .store_io import (
@@ -240,7 +239,6 @@ class ObservationStore:
     def planning_revision(self, *, db_stamp: Any = ...) -> int:
         from ..runtime_db.schema import parked_runtime_connection_reuse
         from .store_wakes import (
-            _WAKE_PLANNING_OPENER,
             _kept_db_family_stamp,
             _kept_stamp_data_same,
             _kept_stamp_trustworthy,
@@ -260,7 +258,7 @@ class ObservationStore:
         if stamp == (None, None, None) and not kept_files.is_writable_process():
             return base
         marker = observations_table_marker(conv_scope)
-        with parked_runtime_connection_reuse(_WAKE_PLANNING_OPENER):
+        with parked_runtime_connection_reuse():
             changes = query_conv_table_changes(owner_root, marker)
         after = _kept_db_family_stamp(db_path)
         if _kept_stamp_data_same(stamp, after) and _kept_stamp_trustworthy(after):

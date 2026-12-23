@@ -215,29 +215,7 @@ def conv_db_watermark_stamp(watermark: ConvDbWatermark) -> tuple[object, ...] | 
 
 
 def is_conv_table_marked(owner_root: Path, marker_name: str) -> bool:
-    fam_key = f"user:{owner_root}:{marker_name}"
-    if fam_key in kept_files._ENABLED_FAMILIES:
-        return True
-    db_path = kept_files.db_path_for_root(owner_root, "user")
-    if not os.path.exists(db_path):
-        return False
-    with kept_files._borrow_read_connection(owner_root, "user", writable_hint=False) as conn:
-        has_table = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_families' LIMIT 1"
-        ).fetchone()
-        if has_table is None:
-            return False
-        row = conn.execute(
-            "SELECT enabled FROM kept_families WHERE family=?",
-            (marker_name,),
-        ).fetchone()
-        marked = row is not None and int(row[0]) == 1
-        if marked:
-            kept_files._note_marked_families(conn, owner_root, "user")
-    if marked:
-        kept_files._ENABLED_FAMILIES.add(fam_key)
-        kept_files._ENABLED_ROOTS[f"user:{owner_root}"] = str(db_path)
-    return marked
+    return kept_files.is_name_marked(owner_root, marker_name)
 
 
 def mark_conv_table_cached(owner_root: Path, marker_name: str) -> None:
@@ -251,7 +229,8 @@ def query_conv_table_changes(owner_root: Path, marker_name: str) -> int:
     db_path = kept_files.db_path_for_root(owner_root, "user")
     if not os.path.exists(db_path):
         return 0
-    with kept_files._borrow_read_connection(owner_root, "user", writable_hint=False) as conn:
+
+    def ask(conn: sqlite3.Connection) -> int:
         if conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_families' LIMIT 1"
         ).fetchone() is None:
@@ -260,7 +239,9 @@ def query_conv_table_changes(owner_root: Path, marker_name: str) -> int:
             "SELECT changes FROM kept_families WHERE family=? AND enabled=1",
             (marker_name,),
         ).fetchone()
-    return int(row[0]) if row is not None else 0
+        return int(row[0]) if row is not None else 0
+
+    return kept_files.peek(owner_root, ask)
 
 
 def mark_obs_direct_db_write(owner_root: Path, conv_scope: str) -> None:

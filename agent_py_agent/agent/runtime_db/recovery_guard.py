@@ -71,6 +71,8 @@ _UNCLOSED_RETIREMENT_CURSOR = 0
 _INHERITED_PARKED = []
 # 每个库最多停放的空闲受守护连接条数（各开启方合计）。
 SQLITE_PARKED_PER_DB_COUNT = 3
+#: 同一个人的运行库连接停放时共用的标签：谁留下的，别的线程都能接着用。
+RUNTIME_PARKED_TAG = "runtime_db"
 
 
 def _parked_push_locked(key: tuple, record: dict) -> None:
@@ -1116,7 +1118,7 @@ def park_runtime_connection(conn) -> bool:
         duplicate = record["readonly"] and record["shared"] in _PARKED
         parked = not retired and not duplicate and same_db < SQLITE_PARKED_PER_DB_COUNT and total < capacity
         if parked:
-            record["parked_since"] = time.monotonic()
+            record["parked_since"] = record.pop("idle_from", None) or time.monotonic()
             _parked_push_locked(record["shared"], record)
     if not parked:
         _close_parked(record)
@@ -1145,7 +1147,8 @@ def parked_process_capacity() -> int:
 #   未变。身份不符即视为换库：关闭它并退役该库全部停放连接（I6），返回 None 让调用方走原新开路径（重新探库头）。
 #   成功后记录转入本线程登记，之后由本线程照常归还、停放或关闭；"事务内不等待"与损坏登记都看本线程登记，不受影响。
 # 函数用途: 从跨线程停放栈借出一条可用的受守护连接；没有可用的返回 None。
-def checkout_parked_runtime_connection(key):
+def checkout_parked_runtime_connection(key, *, renew=True):
+    """renew 为假时只是借用一下，归还后仍按原来的停放时刻算闲置。"""
     from ..io.sqlite_pool import SQLITE_POOL_IDLE_TIMEOUT_SECONDS
 
     while True:
@@ -1169,7 +1172,9 @@ def checkout_parked_runtime_connection(key):
         record.update(thread=threading.current_thread(), idle=False, leased_since=health_metrics.monotonic())
         with _HELD_LOCK:
             _note_held_locked(record)
-        record.pop("parked_since", None)
+        parked_since = record.pop("parked_since")
+        if not renew:
+            record["idle_from"] = parked_since
         by_id, by_path = _records()
         conn = record["conn"]
         by_id[id(conn)] = record

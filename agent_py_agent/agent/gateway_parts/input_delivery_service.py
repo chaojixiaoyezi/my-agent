@@ -41,6 +41,7 @@ from ..conversation.store_guidance_recovery import (
 from ..conversation.task_state import conversation_task_link_is_terminal
 from ..plugin_host.errors import HostAPIError
 from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
+from ..runtime_db.schema import parked_runtime_connection_reuse
 from ..runtime_errors import DataCorruptionError, RecoverableRuntimeError, runtime_error_report
 from ..user_space import kept_files
 from ..user_space.local_user_store import LocalUserStore
@@ -1849,7 +1850,7 @@ def _reconcile_unsettled_receipt(
     from .request_worker import OwnerScopeUnavailableError
 
     effective_busy_skip = busy_skip or _periodic_reconcile_busy_skip.get()
-    with ExitStack() as leases:
+    with parked_runtime_connection_reuse(), ExitStack() as leases:
         try:
             store = _resolve_receipt_conversation_store(paths, agent, receipt, leases)
         except OwnerScopeUnavailableError as error:

@@ -209,25 +209,10 @@ def _is_wake_locator_marked(owner_root: Path, root_key: str) -> bool:
     cache_key = _wake_locator_cache_key(owner_root, root_key)
     if cache_key in _ENABLED_WAKE_LOCATOR_ROOTS:
         return True
-    kept = _kept_files()
-    db_path = kept.db_path_for_root(owner_root, "user")
-    if not os.path.exists(db_path):
+    if not _kept_files().is_name_marked(owner_root, _wake_locator_mark_name(root_key)):
         return False
-    mark_name = _wake_locator_mark_name(root_key)
-    with kept._borrow_read_connection(owner_root, "user", writable_hint=False) as conn:
-        has_table = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_families' LIMIT 1"
-        ).fetchone()
-        if has_table is None:
-            return False
-        row = conn.execute(
-            "SELECT enabled FROM kept_families WHERE family=?",
-            (mark_name,),
-        ).fetchone()
-    if row is not None and int(row[0]) == 1:
-        _ENABLED_WAKE_LOCATOR_ROOTS.add(cache_key)
-        return True
-    return False
+    _ENABLED_WAKE_LOCATOR_ROOTS.add(cache_key)
+    return True
 
 
 def _will_use_runtime_wake_locator(storage: ConversationStorage) -> bool:

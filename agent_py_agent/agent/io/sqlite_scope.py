@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from ..runtime_db.recovery_guard import (
+    RUNTIME_PARKED_TAG,
     RuntimeDatabaseDeferred,
     begin_sqlite_borrow,
     checkout_parked_runtime_connection,
@@ -387,7 +388,7 @@ def _acquire_entry(
                 scope.pressure = key.path
             return None
         # 关闭最后一条连接可能触发 WAL 检查点，短于常规准入上限的借用不为缓存付出这次同步 I/O。
-        if (not isinstance(key, _GuardedKey) or key.read_only or key.shared is not None
+        if (not isinstance(key, _GuardedKey) or key.read_only or key.shared not in (None, RUNTIME_PARKED_TAG)
                 or (key.timeout is not None and key.timeout < sqlite_pool.SQLITE_POOLED_CAPACITY_WAIT_SECONDS)
                 or not sqlite_pool.reclaim_scope_cache_slot(key[2])):
             return None
@@ -857,17 +858,21 @@ def scoped_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3
 #   关闭都不做 checkpoint（否则最后一条连接关闭时会把 WAL 写进损坏的主文件、改掉坏库头，新开反而探不出来），
 #   然后改走下面的新开：新开再探库头，结构错误照旧进恢复，损坏字节与 WAL 原样进备份。
 # 函数用途: 返回"先复用、后新开"的连接工厂，作用域与短连接路径共用。
-def _shared_connector(path: Path, read_only: bool, tag, connect: Callable[[], sqlite3.Connection]) -> Callable[[], sqlite3.Connection]:
+def _shared_connector(path: Path, read_only: bool, tag, connect: Callable[[], sqlite3.Connection],
+                      *, park_new: bool = True) -> Callable[[], sqlite3.Connection]:
+    """park_new 为假时只借别人停放的；没有就照常新开，用完即关，不给冷用户留连接。"""
     key = (path, read_only, tag)
 
     def shared_connect() -> sqlite3.Connection:
-        conn = checkout_parked_runtime_connection(key)
+        conn = checkout_parked_runtime_connection(key, renew=park_new)
         if conn is not None:
             if _parked_header_intact(path, near=getattr(conn, "_header_fd_near", None)):
                 return conn
             suppress_close_checkpoint(conn)
             close_runtime_connection(conn)
             retire_parked_runtime_connections(path, damaged=True)
+        if not park_new:
+            return connect()
         token = _SHAREABLE_OPEN.set(path)
         try:
             conn = connect()
@@ -1139,7 +1144,7 @@ def scoped_projection_read(path, connect, *, generation):
 # 函数用途: 为已有代次门的工厂选择作用域缓存、停放复用或短连接。
 @contextmanager
 def scoped_guarded_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3.Connection],
-                              *, shared=None, prepare=None, admission_wait_seconds=None,
+                              *, shared=None, park_new: bool = True, prepare=None, admission_wait_seconds=None,
                               _recovery_checked: bool = False, scope_tag=None,
                               verified_identity: tuple[int, int] | None = None) -> Iterator[sqlite3.Connection]:
     """为已有代次门的工厂选择原请求缓存、短连接和结构错误清理；shared 与 prepare 见 scoped_connection（S3-11a/b）。"""
@@ -1151,7 +1156,7 @@ def scoped_guarded_connection(path: Path, read_only: bool, connect: Callable[[],
     try:
         scope = _SQLITE_ACTIVE_SCOPE.get()
         if shared is not None:
-            connect = _shared_connector(Path(os.path.abspath(path)), read_only, shared, connect)
+            connect = _shared_connector(Path(os.path.abspath(path)), read_only, shared, connect, park_new=park_new)
         if scope is not None and _scope_owned(scope):
             # 每次借用都重新设忙等的工厂可按开启方复用，不必跨请求保留。独立预算仍按原超时隔离。
             tag = shared if shared is not None else scope_tag
