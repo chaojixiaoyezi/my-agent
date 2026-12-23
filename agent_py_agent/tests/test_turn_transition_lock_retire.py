@@ -34,6 +34,7 @@ from agent_py_agent.agent.gateway_parts.request_execution import _run_gateway_as
 from agent_py_agent.agent.io.projection_read_error import ProjectionReadUnavailableError
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.tests.kept_helpers import kept_bytes, kept_json, put_kept
 from agent_py_agent.agent.user_space.storage_lanes import (
     StorageLaneBudget,
     StorageLaneRequest,
@@ -130,7 +131,7 @@ def _finish(agent, paths, path, row):
         expected_lease_epoch=row.get("lease_epoch", 0),
     )
     assert json.loads((paths.terminal / path.name).read_text())["terminal_response"]["response"] == "synthetic reply"
-    assert json.loads((paths.responses / path.name).read_text())["response"] == "synthetic reply"
+    assert kept_json(paths.responses / path.name)["response"] == "synthetic reply"
 
 
 def _locks(store, rid, task):
@@ -235,7 +236,7 @@ def test_unproved_or_in_use_is_left_for_l24(tmp_path, monkeypatch, condition):
                                                "task_id": task, "status": "active"})
         elif condition == "settlement":
             marker = paths.root / "projection_state" / "terminal_complete" / path.name
-            io.update_json_file_atomic(marker, lambda old: {**old, "settlement_pending": True})
+            put_kept(marker, {**kept_json(marker), "settlement_pending": True})
         elif condition == "unconfirmed_actor":
             return SimpleNamespace(done=lambda: False, result=lambda: waits.append("waited"))
         elif condition == "failed_actor":
@@ -441,7 +442,7 @@ def test_deferred_retire_preserves_reply_until_owner_l24(tmp_path, monkeypatch, 
     assert release_seen[0][0].result(timeout=0).action == "finished"
     assert scheduler.sequencer.snapshot(key)["active"] is None
     published = (paths.terminal / path.name, paths.responses / path.name)
-    before_sweep = tuple(path.read_bytes() for path in published)
+    before_sweep = tuple(kept_bytes(path) for path in published)
     stamp = int(time.time()) - 24 * 3600
     for lock in locks:
         os.utime(lock, (stamp, stamp))
@@ -449,7 +450,7 @@ def test_deferred_retire_preserves_reply_until_owner_l24(tmp_path, monkeypatch, 
     assert all(p.is_file() for p in locks)
     _sweep_owner_ledgers(agent.home_paths, stamp + 24 * 3600)
     assert not any(p.exists() for p in locks)
-    assert tuple(path.read_bytes() for path in published) == before_sweep
+    assert tuple(kept_bytes(path) for path in published) == before_sweep
     _assert_skip(before, reason)
 
 
