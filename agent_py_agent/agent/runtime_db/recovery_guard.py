@@ -26,7 +26,13 @@ _STAT_BY_DIR_FD = os.stat in os.supports_dir_fd
 
 T = TypeVar("T")
 _EXCLUSIVE = ContextVar("runtime_database_exclusive", default=None)
-_CONNECTIONS = threading.local()
+
+
+class _ThreadConnections(threading.local):
+    intent_samples: dict[Path, object] | None = None
+
+
+_CONNECTIONS = _ThreadConnections()
 # 只有本进程发表或清理恢复意图时才换令牌。跨进程变化在下一次唤醒重新取样。
 _INTENT_REVISION = object()
 _HELD_CONNECTIONS = {}
@@ -418,7 +424,7 @@ def _intent_path(path):
 @contextmanager
 def sqlite_wakeup(enabled=True):
     """同一线程的一次请求、车道拍或步骤共享无意图的观测。嵌套不延长寿命。"""
-    previous = getattr(_CONNECTIONS, "intent_samples", None)
+    previous = _CONNECTIONS.intent_samples
     if os.name != "posix" or (enabled and previous is not None):
         yield
         return
@@ -430,7 +436,7 @@ def sqlite_wakeup(enabled=True):
 
 
 def runtime_db_recovery_pending(path, *, parent_fd: int | None = None):
-    samples = getattr(_CONNECTIONS, "intent_samples", None)
+    samples = _CONNECTIONS.intent_samples
     if samples is None or _EXCLUSIVE.get() is not None:
         return _intent_present(path, parent_fd)
     key = path if isinstance(path, Path) and path.is_absolute() else _path(path)

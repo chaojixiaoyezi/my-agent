@@ -1044,6 +1044,23 @@ def borrow_reused_projection_read(
 
 
 @contextmanager
+def projection_writer_lease(path, *, timeout, opener):
+    """只借现存写投影。各开启方隔离，按本次借用刷新忙等，提交仍由调用方控制。"""
+    def connect():
+        return connect_projection_sqlite(path, timeout=timeout, reusable=True)
+
+    def guarded():
+        return guarded_runtime_connect(path, connect, admission_wait_seconds=timeout)
+
+    def prepare(db):
+        db.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}").close()
+
+    with scoped_guarded_connection(path, False, guarded, shared=opener, prepare=prepare,
+                                   admission_wait_seconds=timeout) as db:
+        yield db
+
+
+@contextmanager
 def scoped_projection_read(path, connect, *, generation):
     """代次门已存在才复用。POSIX 使用可退役的独占租期，Windows 保留线程私有连接。"""
     scope = current_projection_scope()

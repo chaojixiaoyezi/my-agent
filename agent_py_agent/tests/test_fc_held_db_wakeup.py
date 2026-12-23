@@ -79,3 +79,98 @@ def test_idle_reader_yields_on_next_dispatch_work(database):
             _DispatchWork(lambda: _read(database)).run()
         assert caught.value.reason == "recovery_pending"
         assert physical_sqlite_close_confirmed(conn)
+
+
+@pytest.fixture
+def opens(monkeypatch):
+    native = sqlite3.connect
+    opened = []
+
+    def track(path, **options):
+        connection = native(path, **options)
+        opened.append(connection)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", track)
+    return opened
+
+
+def test_request_transactions_return_to_scope(database, opens):
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+
+    repo = RuntimeRepository(database.parent / "runtime.db")
+    opens.clear()
+    with sqlite_connection_scope(True):
+        with repo.transaction() as db:
+            db.execute("CREATE TABLE lease_proof (id INTEGER PRIMARY KEY)")
+        with pytest.raises(ValueError):
+            with repo.transaction() as db:
+                db.execute("INSERT INTO lease_proof VALUES (1)")
+                raise ValueError("撤销本次写入")
+        with repo.transaction() as db:
+            assert db.execute("SELECT count(*) FROM lease_proof").fetchone()[0] == 0
+        assert len(opens) == 1
+        with repo.transaction() as outer, repo.transaction() as inner:
+            assert outer.execute("SELECT 1").fetchone() == inner.execute("SELECT 1").fetchone()
+            assert len(opens) == 2
+
+
+def test_activity_index_reuses_writes_and_refreshes_reads(database, opens):
+    from agent_py_agent.agent.owner_activity_index import OwnerActivityIndex
+
+    index = OwnerActivityIndex(database.parent / "activity.sqlite3")
+    opens.clear()
+    owner = ("test", "owner", "example")
+    with sqlite_connection_scope(True):
+        index.note_activity(owner, 3.0)
+        index.note_activity(owner, 4.0)
+        assert len(opens) <= 1
+        assert index.row(owner)["last_activity_at"] == 4.0
+        index.note_activity(owner, 6.0)
+        assert index.row(owner)["last_activity_at"] == 6.0
+        assert len(opens) <= 2
+
+
+def test_inbox_writer_resets_timeout_and_changes(database, opens):
+    from agent_py_agent.agent.gateway_parts import inbox_fairness
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+
+    paths = gateway_paths_from_root(database.parent)
+    with inbox_fairness._connect(paths, create=True):
+        pass
+    opens.clear()
+    with sqlite_connection_scope(True):
+        with inbox_fairness._connect(paths, wait=2) as db:
+            db.execute("INSERT INTO inbox_usage VALUES ('test',1,1)")
+        with inbox_fairness._connect(paths, wait=1) as db:
+            assert db.execute("PRAGMA busy_timeout").fetchone()[0] <= 1000
+            assert db.execute("SELECT units FROM inbox_usage WHERE scope='test'").fetchone() == (1,)
+        assert len(opens) <= 1
+
+
+def test_segment_index_independent_commits_share_connection(database, opens):
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.agent.gateway_parts.runtime_file_retention import _segment_index
+
+    paths = gateway_paths_from_root(database.parent)
+    with _segment_index(paths, write=True):
+        pass
+    opens.clear()
+    with sqlite_connection_scope(True):
+        for _ in range(2):
+            with _segment_index(paths, write=True) as db, db:
+                assert db.execute("PRAGMA user_version").fetchone() == (2,)
+                db.execute("BEGIN IMMEDIATE")
+        assert len(opens) <= 1
+
+
+def test_history_ledger_independent_writes_reuse_between_steps(database, opens):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.gateway_parts.history_ledger import GatewayHistoryLedger
+
+    ledger = GatewayHistoryLedger(SimpleNamespace(storage=SimpleNamespace(root=database.parent)))
+    for durable in (False, True):
+        with ledger.connection(durable=durable) as db:
+            assert db.execute("PRAGMA synchronous").fetchone()[0] == (2 if durable else 1)
+    assert len(opens) == 1

@@ -49,6 +49,7 @@ from ..io.sqlite_scope import (
     connect_projection_sqlite,
     ensure_private_projection_birth,
     ensure_private_sqlite_birth,
+    projection_writer_lease,
     sqlite_lane_read_scope,
 )
 from ..local_storage import cold_segment_engine
@@ -940,7 +941,9 @@ def _segment_index(paths, *, write=False, deadline=None, wait_for_index: bool = 
             identity = _regular_identity(index, require_owner=True)
         timeout = (max(0, min(_ARCHIVE_INDEX_LOCK_WAIT_SECONDS, deadline - time.monotonic()))
                    if deadline is not None else _ARCHIVE_INDEX_LOCK_WAIT_SECONDS)
-        with closing(connect_projection_sqlite(index, timeout=timeout, budgeted=True)) as db:
+        writer = (projection_writer_lease(index, timeout=timeout, opener=_segment_index)
+                  if os.name == "posix" else closing(connect_projection_sqlite(index, timeout=timeout, budgeted=True)))
+        with writer as db:
             verify()
             if not identity or _regular_identity(index, require_owner=True) != identity:
                 raise DataCorruptionError("gateway_terminal_segment_index_replaced")

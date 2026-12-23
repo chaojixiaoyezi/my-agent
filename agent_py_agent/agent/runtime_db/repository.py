@@ -967,7 +967,25 @@ class RuntimeRepository(
                 self._init_runtime_schema()
 
     # ------------------------------------------------------------------ 事务
-    # LLM: 原独立连接/提交/回滚寿命不变；首写由原库写锁后同事务代际核验保护，显式BEGIN也走同一栅栏。
+    @contextmanager
+    def _transaction_connection(self, identity):
+        from ..io.sqlite_scope import owns_connection_scope
+
+        # 只合并普通作用域内的物理打开。嵌套事务的外层租期仍在用，会独立取连接。
+        if os.name == "posix" and not self.read_only and not self.existing_only and owns_connection_scope():
+            with self._runtime_connection_scope(identity) as conn:
+                yield conn
+            return
+        conn = self._runtime_connect()
+        original = None
+        try:
+            yield RuntimeWriteFence(conn, self.db_path) if not self.read_only else conn
+        except BaseException as error:
+            original = error
+            raise
+        finally:
+            _close_runtime_after_error(conn, original)
+
     # 函数用途: 为多实体操作提供不可被并发升级穿透的写事务。
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -975,20 +993,16 @@ class RuntimeRepository(
         self._heal_runtime_db_before_open()
         identity = runtime_db_identity(self.db_path)
         try:
-            conn = self._runtime_connect()
-            original = None
-            try:
-                yield RuntimeWriteFence(conn, self.db_path) if not self.read_only else conn
-                conn.commit()
-            except BaseException as error:
-                original = error
+            with self._transaction_connection(identity) as conn:
                 try:
-                    conn.rollback()
-                except Exception as cleanup:
-                    error.sqlite_cleanup_error = cleanup
-                raise
-            finally:
-                _close_runtime_after_error(conn, original)
+                    yield conn
+                    conn.commit()
+                except BaseException as error:
+                    try:
+                        conn.rollback()
+                    except Exception as cleanup:
+                        error.sqlite_cleanup_error = cleanup
+                    raise
         except BaseException as error:
             self._observe_runtime_db_error(error, identity)
             raise
