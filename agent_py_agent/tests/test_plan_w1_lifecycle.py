@@ -269,8 +269,9 @@ def standalone_entry(context, tmp_path, monkeypatch, worker):
 
 @pytest.mark.parametrize("hanging", ["record_standalone_stop_observation", "record_standalone_stop"])
 def test_an_ordinary_stop_does_not_wait_for_a_user_folder_that_does_not_answer(tmp_path, monkeypatch, caplog, hanging):
-    context, answers, asked = fixture_context(tmp_path, monkeypatch), threading.Event(), []
+    context, answers, asked, ends = fixture_context(tmp_path, monkeypatch), threading.Event(), [], []
     standalone_entry(context, tmp_path, monkeypatch, threading.Thread())
+    monkeypatch.setattr(process, "end_process_by", lambda deadline, code: ends.append((round(deadline - time.monotonic()), code)))
     monkeypatch.setattr(process, "_run_gateway_service_loop", lambda *_a, **_k: {"stop_request": {
         "requested_at": time.time(), "reason": "received SIGTERM", "source": "signal", "target_process": context.process_identity}})
     monkeypatch.setattr(process, "_cmd_gateway_run_cleanup", lambda _request: {"drain_complete": True, "alive_threads": []})
@@ -281,6 +282,7 @@ def test_an_ordinary_stop_does_not_wait_for_a_user_folder_that_does_not_answer(t
     try:
         assert process._run_standalone_gateway(SimpleNamespace(config=tmp_path / "agent.yaml"), object()) == 0
         assert time.monotonic() - began < 5 and asked[-1] == hanging and "GATEWAY_CLOSEOUT_LATE steps=1" in caplog.text
+        assert ends == [(10, 0)], "他的目录还占着线程，进程也要在期限内结束"
     finally:
         answers.set()
     assert read_json_file(context.paths.state)["status"] == "stopped"

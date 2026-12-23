@@ -42,6 +42,7 @@ from ..agent.auth.configuration import (
 from ..agent.auth.configuration import (
     build_gateway_auth_middleware as _build_gateway_auth_middleware,
 )
+from ..agent.common.process_end import end_process_by
 from ..agent.common.startup_checkpoint import startup_checkpoint
 from ..agent.concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ..agent.conversation.background_shutdown import SHUTDOWN_WAIT_SECONDS
@@ -408,8 +409,7 @@ def _recover_gateway_stale_attempts(agent: object) -> dict[str, object]:
         return {"run_ids": [], "count": 0, "error": None, "unidentified": []}
     try:
         run_ids = [str(item) for item in (recover() or []) if str(item)]
-        if run_ids:
-            resume_killed_background_turns(agent, run_ids)
+        resume_killed_background_turns(agent)
     except Exception as exc:  # noqa: BLE001 Gateway 仍需启动并暴露结构化恢复错误
         return {
             "run_ids": [],
@@ -936,6 +936,8 @@ def _has_live_model_calls() -> bool:
 # 停机时等 observe 后台执行器落账的上限（秒）：被取消的调用不再等网络（排队的不发送，在途的立即停等），正常几毫秒就写完；
 # 这个等待只是防止丢掉最后一行结果和用量。
 _NONBLOCKING_DRAIN_SECONDS = 2.0
+# measured: 12-22 真网关、21 个用户，停机期限之后到进程结束最多 1 秒；留十倍。接班的进程最多等 60 秒。
+_EXIT_GRACE_SECONDS = 10.0
 
 
 # LLM: 决策线停机第一步：只取消本进程内登记的在途决策句柄，让等待中的可选增强立即回到原方案；随后最多等
@@ -1093,6 +1095,7 @@ def _cmd_gateway_run_cleanup(request: GatewayRunCleanupRequest) -> dict[str, obj
             from ..agent.agent_core.model.call_runtime import begin_model_call_shutdown
 
             host_stop.cleanup_deadline = host_stop.update_deadline
+            end_process_by(host_stop.cleanup_deadline + _EXIT_GRACE_SECONDS, 2)
             candidates = background.checkpoint_for_update(deadline=host_stop.cleanup_deadline)
             begin_model_call_shutdown()
         elif natural_drain:
@@ -1107,6 +1110,7 @@ def _cmd_gateway_run_cleanup(request: GatewayRunCleanupRequest) -> dict[str, obj
             # 给停止请求投递、最终回执及进程退出各留轮询余量。
             host_stop.cleanup_deadline = now + timeout - 2 * min(_RESTART_POLL_SECONDS, reserve)
             host_stop.natural_drain_deadline = host_stop.cleanup_deadline - reserve
+            end_process_by(host_stop.cleanup_deadline + _EXIT_GRACE_SECONDS, 2)
             begin_model_call_shutdown()
         # 普通停止同样立即中断在跑回合，不再空等它们自然结束；收尾仍受上面的 gateway_stop_timeout 期限约束，
         # 被宿主停机中断的回合留在 processing，由下一代 Gateway 启动恢复按原安全核对重排续跑。
@@ -1243,8 +1247,11 @@ def _finish_gateway_run_cleanup(
             host_shutdown_executors, surviving_background_sessions, _ = _closeout_in_owner_homes(host_stop.cleanup_deadline, (
                 _mark_host_shutdown_executors, partial(_record_surviving_background_sessions, request), _flush_decision_reach_counts))
     else:
-        host_shutdown_executors, surviving_background_sessions, _ = _closeout_in_owner_homes(time.monotonic() + SHUTDOWN_WAIT_SECONDS, (
-            _mark_host_shutdown_executors, partial(_record_surviving_background_sessions, request), _flush_decision_reach_counts))
+        deadline = time.monotonic() + SHUTDOWN_WAIT_SECONDS
+        # 迟到的那一步在期限之后不再写用户目录：那时接班的进程可能已经在跑。
+        with gateway_terminal_cleanup_scope(deadline=deadline):
+            host_shutdown_executors, surviving_background_sessions, _ = _closeout_in_owner_homes(deadline, (
+                _mark_host_shutdown_executors, partial(_record_surviving_background_sessions, request), _flush_decision_reach_counts))
     if host_stop is None or (host_stop.pending_http_stop is None
                              and (not checkpoint or time.monotonic() < host_stop.cleanup_deadline)):
         paths = request.context.paths
@@ -2000,6 +2007,8 @@ def _run_standalone_gateway(args, lifecycle) -> int:
         )
         with ExitStack() as shutdown:
             if isinstance(stop_event, _GatewayHostStop):
+                if restart_publish_deadline is not None:
+                    end_process_by(restart_publish_deadline + _EXIT_GRACE_SECONDS, 2)
                 if stop_event.planned_handover:
                     shutdown.callback(_restore_gateway_signal_handlers, previous_signal_handlers)
                 shutdown.callback(_finish_deferred_http_stop, cleanup_request, stop_event)
@@ -2069,6 +2078,8 @@ def _run_standalone_gateway(args, lifecycle) -> int:
             write_start_files=lambda new_pid, successor: _write_gateway_start_files(
                 paths, pid=new_pid, command=successor, spawned_at=spawned_at),
         )
+    # 之后只剩等线程退出和关数据库。
+    end_process_by(time.monotonic() + _EXIT_GRACE_SECONDS, exit_code)
     return exit_code
 
 
