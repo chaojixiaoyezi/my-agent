@@ -1333,7 +1333,7 @@ def _register_project(db, project, generation):
         "INSERT INTO cap_projects(path,generation) VALUES (?,?) ON CONFLICT(path) DO UPDATE SET "
         "generation=excluded.generation,complete=0,after_run='',issue='',capacity_slots=NULL,"
         "capacity_seeded=0,inventory_after=0,inventory_slots=0,inventory_complete_basis=0,"
-        "prune_epoch=projects.prune_epoch+1,pruned_version_floor=0 "
+        "prune_epoch=cap_projects.prune_epoch+1,pruned_version_floor=0 "
         "WHERE cap_projects.generation!=excluded.generation",
         (project, generation),
     )
@@ -1392,13 +1392,13 @@ def _set_run_occupancy(db, project, generation, run_id, row, *, version=None, no
                 "deleted,tombstone_at) VALUES (?,?,0,?,NULL,?,0,0,1,?) "
                 "ON CONFLICT(project,run_id) DO UPDATE SET "
                 "active=0,generation=excluded.generation,intent=NULL,"
-                "version=CASE WHEN occupancy.generation=excluded.generation "
-                "THEN max(occupancy.version,excluded.version) ELSE excluded.version END,"
+                "version=CASE WHEN cap_occupancy.generation=excluded.generation "
+                "THEN max(cap_occupancy.version,excluded.version) ELSE excluded.version END,"
                 "intent_pid=0,intent_at=0,deleted=1,tombstone_at=excluded.tombstone_at "
                 "WHERE cap_occupancy.generation!=excluded.generation "
-                "OR occupancy.version<excluded.version "
-                "OR (occupancy.version=excluded.version AND "
-                "(occupancy.deleted=0 OR occupancy.active!=0 OR occupancy.intent IS NOT NULL))",
+                "OR cap_occupancy.version<excluded.version "
+                "OR (cap_occupancy.version=excluded.version AND "
+                "(cap_occupancy.deleted=0 OR cap_occupancy.active!=0 OR cap_occupancy.intent IS NOT NULL))",
                 (project, run_id, generation, ver, ts),
             )
     else:
@@ -1408,13 +1408,13 @@ def _set_run_occupancy(db, project, generation, run_id, row, *, version=None, no
             "deleted,tombstone_at) VALUES (?,?,?,?,NULL,?,0,0,0,0) "
             "ON CONFLICT(project,run_id) DO UPDATE SET "
             "active=excluded.active,generation=excluded.generation,intent=NULL,"
-            "version=CASE WHEN occupancy.generation=excluded.generation "
-            "THEN max(occupancy.version,excluded.version) ELSE excluded.version END,"
+            "version=CASE WHEN cap_occupancy.generation=excluded.generation "
+            "THEN max(cap_occupancy.version,excluded.version) ELSE excluded.version END,"
             "intent_pid=0,intent_at=0,deleted=0,tombstone_at=0 "
             "WHERE cap_occupancy.generation!=excluded.generation "
-            "OR occupancy.version<excluded.version "
-            "OR (occupancy.version=excluded.version AND occupancy.intent IS NOT NULL) "
-            "OR (?=0 AND occupancy.intent IS NOT NULL)",
+            "OR cap_occupancy.version<excluded.version "
+            "OR (cap_occupancy.version=excluded.version AND cap_occupancy.intent IS NOT NULL) "
+            "OR (?=0 AND cap_occupancy.intent IS NOT NULL)",
             (project, run_id, row[0], generation, ver, int(version is not None)),
         )
 
@@ -1475,19 +1475,19 @@ def stage_capacity_changes(index, local, changes):
             db.executemany(
                 "INSERT INTO cap_occupancy(project,run_id,active,generation,intent,version,intent_pid,intent_at,"
                 "deleted,tombstone_at) VALUES (?,?,?,?,?,0,?,?,0,0) ON CONFLICT(project,run_id) DO UPDATE SET "
-                "active=max(occupancy.active,excluded.active),"
-                "generation=CASE WHEN occupancy.generation=excluded.generation OR "
-                "(occupancy.active=0 AND occupancy.intent IS NULL) THEN excluded.generation ELSE occupancy.generation END,"
-                "intent=CASE WHEN occupancy.generation=excluded.generation OR "
-                "(occupancy.active=0 AND occupancy.intent IS NULL) THEN excluded.intent ELSE occupancy.intent END,"
-                "intent_pid=CASE WHEN occupancy.generation=excluded.generation OR "
-                "(occupancy.active=0 AND occupancy.intent IS NULL) THEN excluded.intent_pid ELSE occupancy.intent_pid END,"
-                "intent_at=CASE WHEN occupancy.generation=excluded.generation OR "
-                "(occupancy.active=0 AND occupancy.intent IS NULL) THEN excluded.intent_at ELSE occupancy.intent_at END,"
-                "deleted=CASE WHEN excluded.active=1 AND (occupancy.generation=excluded.generation OR "
-                "(occupancy.active=0 AND occupancy.intent IS NULL)) THEN 0 ELSE occupancy.deleted END,"
-                "tombstone_at=CASE WHEN excluded.active=1 AND (occupancy.generation=excluded.generation OR "
-                "(occupancy.active=0 AND occupancy.intent IS NULL)) THEN 0 ELSE occupancy.tombstone_at END",
+                "active=max(cap_occupancy.active,excluded.active),"
+                "generation=CASE WHEN cap_occupancy.generation=excluded.generation OR "
+                "(cap_occupancy.active=0 AND cap_occupancy.intent IS NULL) THEN excluded.generation ELSE cap_occupancy.generation END,"
+                "intent=CASE WHEN cap_occupancy.generation=excluded.generation OR "
+                "(cap_occupancy.active=0 AND cap_occupancy.intent IS NULL) THEN excluded.intent ELSE cap_occupancy.intent END,"
+                "intent_pid=CASE WHEN cap_occupancy.generation=excluded.generation OR "
+                "(cap_occupancy.active=0 AND cap_occupancy.intent IS NULL) THEN excluded.intent_pid ELSE cap_occupancy.intent_pid END,"
+                "intent_at=CASE WHEN cap_occupancy.generation=excluded.generation OR "
+                "(cap_occupancy.active=0 AND cap_occupancy.intent IS NULL) THEN excluded.intent_at ELSE cap_occupancy.intent_at END,"
+                "deleted=CASE WHEN excluded.active=1 AND (cap_occupancy.generation=excluded.generation OR "
+                "(cap_occupancy.active=0 AND cap_occupancy.intent IS NULL)) THEN 0 ELSE cap_occupancy.deleted END,"
+                "tombstone_at=CASE WHEN excluded.active=1 AND (cap_occupancy.generation=excluded.generation OR "
+                "(cap_occupancy.active=0 AND cap_occupancy.intent IS NULL)) THEN 0 ELSE cap_occupancy.tombstone_at END",
                 unversioned_rows,
             )
         if versioned_rows:
@@ -1496,19 +1496,19 @@ def stage_capacity_changes(index, local, changes):
             db.executemany(
                 "INSERT INTO cap_occupancy(project,run_id,active,generation,intent,version,intent_pid,intent_at,"
                 "deleted,tombstone_at) VALUES (?,?,?,?,?,0,?,?,0,0) ON CONFLICT(project,run_id) DO UPDATE SET "
-                "active=max(occupancy.active,excluded.active),"
-                "generation=CASE WHEN occupancy.generation=excluded.generation OR "
-                "(occupancy.active=0 AND occupancy.intent IS NULL) THEN excluded.generation ELSE occupancy.generation END,"
-                "intent=CASE WHEN occupancy.generation=excluded.generation OR "
-                "(occupancy.active=0 AND occupancy.intent IS NULL) THEN excluded.intent ELSE occupancy.intent END,"
-                "intent_pid=CASE WHEN occupancy.generation=excluded.generation OR "
-                "(occupancy.active=0 AND occupancy.intent IS NULL) THEN excluded.intent_pid ELSE occupancy.intent_pid END,"
-                "intent_at=CASE WHEN occupancy.generation=excluded.generation OR "
-                "(occupancy.active=0 AND occupancy.intent IS NULL) THEN excluded.intent_at ELSE occupancy.intent_at END,"
-                "deleted=CASE WHEN excluded.active=1 AND (occupancy.generation=excluded.generation OR "
-                "(occupancy.active=0 AND occupancy.intent IS NULL)) THEN 0 ELSE occupancy.deleted END,"
-                "tombstone_at=CASE WHEN excluded.active=1 AND (occupancy.generation=excluded.generation OR "
-                "(occupancy.active=0 AND occupancy.intent IS NULL)) THEN 0 ELSE occupancy.tombstone_at END "
+                "active=max(cap_occupancy.active,excluded.active),"
+                "generation=CASE WHEN cap_occupancy.generation=excluded.generation OR "
+                "(cap_occupancy.active=0 AND cap_occupancy.intent IS NULL) THEN excluded.generation ELSE cap_occupancy.generation END,"
+                "intent=CASE WHEN cap_occupancy.generation=excluded.generation OR "
+                "(cap_occupancy.active=0 AND cap_occupancy.intent IS NULL) THEN excluded.intent ELSE cap_occupancy.intent END,"
+                "intent_pid=CASE WHEN cap_occupancy.generation=excluded.generation OR "
+                "(cap_occupancy.active=0 AND cap_occupancy.intent IS NULL) THEN excluded.intent_pid ELSE cap_occupancy.intent_pid END,"
+                "intent_at=CASE WHEN cap_occupancy.generation=excluded.generation OR "
+                "(cap_occupancy.active=0 AND cap_occupancy.intent IS NULL) THEN excluded.intent_at ELSE cap_occupancy.intent_at END,"
+                "deleted=CASE WHEN excluded.active=1 AND (cap_occupancy.generation=excluded.generation OR "
+                "(cap_occupancy.active=0 AND cap_occupancy.intent IS NULL)) THEN 0 ELSE cap_occupancy.deleted END,"
+                "tombstone_at=CASE WHEN excluded.active=1 AND (cap_occupancy.generation=excluded.generation OR "
+                "(cap_occupancy.active=0 AND cap_occupancy.intent IS NULL)) THEN 0 ELSE cap_occupancy.tombstone_at END "
                 "WHERE cap_occupancy.generation!=excluded.generation OR cap_occupancy.version<?",
                 versioned_rows,
             )
@@ -2451,10 +2451,12 @@ def _tighten_legacy_capacity_directory(service, directory):
             info = ancestor.lstat()
             if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
                 raise PermissionError("capacity owner directory is not trusted")
-        if not _sqlite_family_absent(database):
-            files = _verify_sqlite_files(directory, database, before, _sqlite_file_infos(database))
-            if any(stat.S_IMODE(info.st_mode) != 0o600 for info in files.values()):
-                return
+        for db_name in (OWNER_CAPACITY_V2_DATABASE_NAME, OWNER_CAPACITY_DATABASE_NAME):
+            candidate = directory / db_name
+            if not _sqlite_family_absent(candidate):
+                files = _verify_sqlite_files(directory, candidate, before, _sqlite_file_infos(candidate))
+                if any(stat.S_IMODE(info.st_mode) != 0o600 for info in files.values()):
+                    return
         verify()
         current = os.fstat(fd)
         if (current.st_uid != before.st_uid or current.st_mode != before.st_mode

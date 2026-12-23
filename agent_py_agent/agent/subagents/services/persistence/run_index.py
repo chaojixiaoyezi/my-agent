@@ -2743,14 +2743,9 @@ class SubagentRunIndex:
                 self._require_coverage(db)
             else:
                 self._require_complete(db)
-            if rk is not None:
-                rows = list(db.execute(
-                    f"WITH selected AS ({sql}) SELECT s.run_id,r.pending FROM selected s "
-                    "LEFT JOIN run_runs r ON r.root_key=? AND r.run_id=s.run_id ORDER BY s.run_id", (*values, rk)))
-            else:
-                rows = list(db.execute(
-                    f"WITH selected AS ({sql}) SELECT s.run_id,r.pending FROM selected s "
-                    "LEFT JOIN runs r ON r.run_id=s.run_id ORDER BY s.run_id", values))
+            rows = list(db.execute(
+                f"WITH selected AS ({sql}) SELECT s.run_id,r.pending FROM selected s "
+                "LEFT JOIN run_runs r ON r.root_key=? AND r.run_id=s.run_id ORDER BY s.run_id", (*values, rk)))
             generation = self._membership_revision(db)
         window = rows[:limit]
         return CandidatePage(

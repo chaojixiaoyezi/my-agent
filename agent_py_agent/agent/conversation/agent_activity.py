@@ -1665,7 +1665,7 @@ def owner_has_active_subagents(home, scoped, workspace):
 
     from ..common.nofollow_fs import open_directory_beneath
     from ..subagents.services.persistence.owner_capacity import registered_owner_creation_workspaces
-    from ..subagents.services.persistence.run_index import SubagentRunIndex
+    from ..subagents.services.persistence.run_index import LEGACY_RUN_INDEX_FILENAME, SubagentRunIndex
     from ..user_space.local_user_store import LocalUserStore
 
     accounts = LocalUserStore(home.root)
@@ -1690,10 +1690,13 @@ def owner_has_active_subagents(home, scoped, workspace):
     for project in {workspace, *registered_owner_creation_workspaces(scoped)}:
         if not project.is_relative_to(home.home_dir) or project.resolve() != project:
             raise ValueError("unverified workspace")
-        index = project / SubagentRunIndex.filename
-        if index.is_symlink():
+        if (project / SubagentRunIndex.filename).is_symlink() or (project / LEGACY_RUN_INDEX_FILENAME).is_symlink():
             raise ValueError("unverified run index")
-        if index.exists() and SubagentRunIndex(project, read_only=True).active_counts()[0]:
+        reader = SubagentRunIndex(project, read_only=True)
+        if reader._owner_root is not None:
+            if not reader.is_lazy_empty() and reader.active_counts()[0]:
+                return True
+        elif (reader.path.exists() or reader._legacy_path.exists()) and reader.active_counts()[0]:
             return True
     return False
 

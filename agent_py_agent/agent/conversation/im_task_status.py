@@ -133,26 +133,16 @@ def _unsupervised_capacity_residual(home) -> int:
     import sqlite3
     from pathlib import Path
 
-    from ..contracts.owner_capacity_residual import (
-        OWNER_CAPACITY_DATABASE_NAME,
-        owner_capacity_directory,
-        read_unsupervised_residual,
-    )
-    from ..io.readonly_sqlite import readonly_sqlite_connection
+    from ..contracts.owner_capacity_residual import read_owner_unsupervised_residual
 
     workspace = getattr(home, "owner_workspace_dir", None)
     if not isinstance(workspace, str | Path) or not str(workspace).strip():
         return 0
-    path = owner_capacity_directory(workspace) / OWNER_CAPACITY_DATABASE_NAME
     try:
-        if not path.is_file():
-            return 0
-        with readonly_sqlite_connection(path, blocking=False, stable_wal_snapshot=True) as connection:
-            connection.execute("BEGIN")
-            try:
-                count = read_unsupervised_residual(connection)["active_runs"]
-            finally:
-                connection.rollback()
-    except (OSError, sqlite3.Error, ValueError):
+        residual = read_owner_unsupervised_residual(workspace, blocking=False)
+    except (OSError, sqlite3.Error, ValueError):  # keep: 附加诊断读失败不让整块后台状态变成不可用。
         return 0
+    if residual is None:
+        return 0
+    count = residual["active_runs"]
     return count if type(count) is int and count > 0 else 0
