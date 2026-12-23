@@ -554,12 +554,21 @@ def _compact_evidence_count(root: Path) -> tuple[int, bool]:
     return indexed, bool(indexed or has_volume)
 
 
-def _gateway_terminal_count(paths) -> tuple[int, bool]:
+def _gateway_terminal_entries(paths) -> list[tuple[str, str, str]] | None:
     with runtime_file_retention._segment_index(paths) as index:
-        count = runtime_file_retention._segment_lookup(paths, index, "SELECT COUNT(*) FROM files")
-        if count is None:
-            return 0, False
-        indexed, = count
+        if index is None:
+            return None
+        if (index.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gw_seg_files'").fetchone() is None
+                and not runtime_file_retention._present(paths.root / "archive" / "segments")):
+            return None
+        return list(index.execute("SELECT directory,name,sha256 FROM gw_seg_files"))
+
+
+def _gateway_terminal_count(paths) -> tuple[int, bool]:
+    entries = _gateway_terminal_entries(paths)
+    if entries is None:
+        return 0, False
+    indexed = len(entries)
     has_volume = any(runtime_file_retention._SEGMENT.fullmatch(name)
                      for name in list_names_beneath(paths.root, runtime_file_retention._SEGMENTS))
     return indexed, bool(indexed or has_volume)
@@ -578,18 +587,14 @@ def _verify_compact_evidence_loose(root: Path) -> None:
 
 
 def _verify_gateway_terminal_loose(paths) -> None:
-    with runtime_file_retention._segment_index(paths) as index:
-        if index is None:
-            raise FileNotFoundError("gateway_terminal_segment_index_missing")
-        for directory, name, expected in index.execute("SELECT directory,name,sha256 FROM files"):
-            parts = runtime_file_retention._key(directory, name)
-            snapshot = runtime_file_retention._snapshot(paths, parts)
-            if snapshot is None or hashlib.sha256(snapshot.content).hexdigest() != expected:
-                break
-        else:
-            return
-    # 退出索引读事务，再报告领域拒绝，避免被 SQLite 锁错误适配器改写。
-    raise RuntimeDatabaseDeferred("gateway_terminal_loose_digest_mismatch")
+    entries = _gateway_terminal_entries(paths)
+    if entries is None:
+        raise FileNotFoundError("gateway_terminal_segment_index_missing")
+    for directory, name, expected in entries:
+        parts = runtime_file_retention._key(directory, name)
+        snapshot = runtime_file_retention._snapshot(paths, parts)
+        if snapshot is None or hashlib.sha256(snapshot.content).hexdigest() != expected:
+            raise RuntimeDatabaseDeferred("gateway_terminal_loose_digest_mismatch")
 
 
 def _prepare_cold_pack(root, receipt: dict, *, apply: bool, key: str, name: str, count, unpack,
