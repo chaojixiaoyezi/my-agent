@@ -5,9 +5,10 @@
 from __future__ import annotations
 
 import os
-import select
 import threading
 import time
+
+from .fd_wait import fd_ready
 
 _ALLOWED = threading.Event()
 
@@ -28,7 +29,7 @@ def _end(deadline: float, code: int) -> None:
     time.sleep(max(0.0, deadline - time.monotonic()))
     try:
         # 日志和标准输出的锁可能正在没回来的线程手里，只能直接写描述符；管道满了没人读就不写。
-        if select.select([], [2], [], 0)[1]:
+        if fd_ready(2, write=True, timeout=0):
             os.write(2, f"PROCESS_END_FORCED pid={os.getpid()} code={code} next_action=check the folders of the users\n".encode())
     finally:
         os._exit(code)

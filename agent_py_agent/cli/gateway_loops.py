@@ -273,8 +273,10 @@ def _cleanup_runtime_repositories(agents):
         if callable(cleanup) and id(repo) not in seen:
             seen.add(id(repo))
             try:
-                if cleanup()["recovered"]:
+                # 先核对再清理：清理会把超过一天的直接结清，接着做的那一步就不知道做过什么了。
+                if repo.recover_stale_attempts():
                     resume_killed_background_turns(item)
+                cleanup()
             except Exception as exc:
                 logging.getLogger(__name__).warning("owner runtime cleanup failed: %s", type(exc).__name__)
 

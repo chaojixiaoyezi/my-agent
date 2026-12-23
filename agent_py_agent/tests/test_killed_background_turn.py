@@ -104,14 +104,16 @@ def test_a_step_whose_records_cannot_be_read_waits_and_is_checked_again(tmp_path
     assert len(case.model.seen) == 1 and "mail.txt" in case.model.seen[0]
 
 
-def test_a_machine_that_was_off_for_days_still_tells_the_next_step(tmp_path, monkeypatch):
+@pytest.mark.parametrize("first", ["planning", "maintenance"])
+def test_a_machine_that_was_off_for_days_still_tells_the_next_step(tmp_path, first):
     _die(tmp_path, "tool_done", FINISHED)
     case = lives._open(tmp_path, lives.ANSWER)
     repo = case.agent.subagents.runtime_db
     with repo.transaction() as conn:
         conn.execute("UPDATE agent_attempts SET started_at=started_at-300000")
         conn.execute("UPDATE agent_runs SET created_at=created_at-300000, updated_at=updated_at-300000")
-    _check_what_the_last_process_left(case.agent)
+    if first == "planning":
+        _check_what_the_last_process_left(case.agent)
     _cleanup_runtime_repositories([case.agent])
     _later(case)
     assert len(case.model.seen) == 1 and "mail.txt" in case.model.seen[0]

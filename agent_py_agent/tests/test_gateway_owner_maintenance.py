@@ -330,8 +330,9 @@ def test_h10_h11_cleanup_failure_isolated_before_retention(tmp_path, monkeypatch
         calls.append("broken")
         raise OSError("synthetic cleanup failure")
 
-    good_repo = SimpleNamespace(cleanup_stale_runtime=lambda: calls.append("good"))
-    controller._base_agent.subagents = SimpleNamespace(runtime_db=SimpleNamespace(cleanup_stale_runtime=broken))
+    good_repo = SimpleNamespace(recover_stale_attempts=list, cleanup_stale_runtime=lambda: calls.append("good"))
+    controller._base_agent.subagents = SimpleNamespace(
+        runtime_db=SimpleNamespace(recover_stale_attempts=list, cleanup_stale_runtime=broken))
     controller._base_agent._owner_pool = SimpleNamespace(active_agents=lambda: [
         SimpleNamespace(subagents=SimpleNamespace(runtime_db=good_repo)),
         SimpleNamespace(subagents=SimpleNamespace(runtime_db=good_repo))])
