@@ -736,19 +736,33 @@ def _validate_first_user_append_preflight(
         raise HistoryIndexPending("GATEWAY_HISTORY_REPAIR_QUEUE_FULL: user append not_started")
 
 
-def _append_message_with_revision(store: object, payload: dict, expected_revision: object) -> object:
+def _append_message_with_revision(
+    store: object,
+    payload: dict,
+    expected_revision: object,
+    *,
+    after_append_in_tx=None,
+) -> object:
     """在持有规范修订时透传 CAS 期望版本，同时兼容无 kwargs 的单参测试替身。"""
-    append_fn = store.messages.append
-    if expected_revision is not None:
-        try:
-            params = inspect.signature(append_fn).parameters
-            accepts_cas = "expected_history_revision" in params or any(
-                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
-            )
-        except (TypeError, ValueError):
-            accepts_cas = True
-        if accepts_cas:
-            return append_fn(payload, expected_history_revision=expected_revision)
+    from ..conversation.store_messages import MessageStore
+
+    messages = store.messages
+    append_fn = messages.append
+    if isinstance(messages, MessageStore) and "append" not in messages.__dict__:
+        return append_fn(
+            payload,
+            expected_history_revision=expected_revision,
+            after_append_in_tx=after_append_in_tx,
+        )
+    params = inspect.signature(append_fn).parameters
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: dict[str, object] = {}
+    if expected_revision is not None and ("expected_history_revision" in params or has_var_kw):
+        kwargs["expected_history_revision"] = expected_revision
+    if after_append_in_tx is not None and ("after_append_in_tx" in params or has_var_kw):
+        kwargs["after_append_in_tx"] = after_append_in_tx
+    if kwargs:
+        return append_fn(payload, **kwargs)
     return append_fn(payload)
 
 
@@ -921,9 +935,15 @@ def append_gateway_conversation_message(
                     "channel_message_id": channel_message_id,
                     "metadata": entry_metadata,
                 }
-                # 必须在退出 ledger.connection() 释放 SQLite 写锁之后再执行 transcript 落盘 I/O。
+                # 必须在退出 ledger.connection() 释放 SQLite 写锁之后再执行 transcript 落盘 I/O；
+                # owner runtime.db 模式下由 after_append_in_tx 在消息去重同一个事务内一并登记网关历史。
                 try:
-                    entry = _append_message_with_revision(store, payload, expected_revision)
+                    entry = _append_message_with_revision(
+                        store,
+                        payload,
+                        expected_revision,
+                        after_append_in_tx=ledger.record_appended_entry_in_tx if ledger.uses_runtime_db else None,
+                    )
                     break
                 except ConversationHistoryChanged:
                     if defer_index_pending:

@@ -879,6 +879,97 @@ _BASE_RUNTIME_SQL = (
         PRIMARY KEY(space, thread_id)
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS message_dedupe (
+        transcript_key TEXT NOT NULL,
+        slot INTEGER NOT NULL,
+        key_digest BLOB NOT NULL,
+        start_offset INTEGER NOT NULL,
+        byte_size INTEGER NOT NULL,
+        row_digest BLOB NOT NULL,
+        PRIMARY KEY(transcript_key, slot, key_digest)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS message_dedupe_state (
+        transcript_key TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        slot INTEGER NOT NULL DEFAULT 0,
+        source_json TEXT NOT NULL DEFAULT '',
+        offset_bytes INTEGER NOT NULL DEFAULT 0,
+        lines INTEGER NOT NULL DEFAULT 0,
+        token TEXT NOT NULL DEFAULT '',
+        origin_json TEXT NOT NULL DEFAULT '',
+        layout TEXT NOT NULL DEFAULT '',
+        chain BLOB NOT NULL DEFAULT X'',
+        PRIMARY KEY(transcript_key, kind)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS message_dedupe_rotations (
+        transcript_key TEXT NOT NULL,
+        new_identity TEXT NOT NULL,
+        old_identity TEXT NOT NULL,
+        old_source TEXT NOT NULL,
+        new_source TEXT NOT NULL,
+        old_token TEXT,
+        old_origin TEXT,
+        new_token TEXT NOT NULL,
+        old_layout TEXT,
+        new_layout TEXT NOT NULL,
+        PRIMARY KEY(transcript_key, new_identity)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS gateway_history_coverage (
+        conv_scope TEXT NOT NULL,
+        thread TEXT NOT NULL,
+        identity TEXT,
+        cursor INTEGER,
+        stamp TEXT,
+        PRIMARY KEY(conv_scope, thread)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS gateway_history_coverage_revision (
+        conv_scope TEXT NOT NULL,
+        thread TEXT NOT NULL,
+        revision TEXT NOT NULL,
+        PRIMARY KEY(conv_scope, thread)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS gateway_history_facts (
+        conv_scope TEXT NOT NULL,
+        thread TEXT NOT NULL,
+        request TEXT NOT NULL,
+        role TEXT NOT NULL,
+        part TEXT NOT NULL,
+        attempt TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        channel_message TEXT NOT NULL,
+        PRIMARY KEY(conv_scope, thread, request, role, part, attempt, reason, channel_message)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_gateway_history_completed "
+    "ON gateway_history_facts(conv_scope, thread, request, role, part, reason, attempt)",
+    "CREATE INDEX IF NOT EXISTS idx_gateway_history_channel "
+    "ON gateway_history_facts(conv_scope, thread, role, channel_message)",
+    """
+    CREATE TABLE IF NOT EXISTS gateway_history_repairs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        conv_scope TEXT NOT NULL,
+        source TEXT NOT NULL,
+        thread TEXT NOT NULL,
+        request TEXT NOT NULL,
+        final INTEGER NOT NULL,
+        queued INTEGER NOT NULL,
+        payload TEXT NOT NULL,
+        UNIQUE(conv_scope, source)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_gateway_history_repair_order "
+    "ON gateway_history_repairs(conv_scope, thread, queued, id)",
 )
 
 

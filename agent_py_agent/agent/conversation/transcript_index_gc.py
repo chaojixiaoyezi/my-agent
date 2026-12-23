@@ -31,7 +31,7 @@ from .hamt_reachability import (
     mark_reachable_nodes,
 )
 from .immutable_node_store import ImmutableNodeStore
-from .message_scan import transcript_manifest
+from .message_scan import locked_transcript_path, transcript_manifest
 from .transcript_position_index import (
     quiesce_transcript_derived,
     transcript_derived_hot,
@@ -135,8 +135,8 @@ def _thread_slice(work, messages, tid, pending):
     packed = _packed_due(nodes, result.reachable, cutoff)
     if not packed and not work.preview(namespace, result.reachable, started):
         return pending if work.sweep_state is not None else None
-    with locked_json_path(
-        messages / (tid + ".jsonl"), blocking=False, birth_commit=work.request.run_write
+    with locked_transcript_path(
+        messages / (tid + ".jsonl"), blocking=False
     ):
         _owner_path(work.request.home, namespace)
         result, digest = _mark_current(work, messages, tid)
@@ -365,7 +365,7 @@ def _try_derived_orphan(work, hot):
         if not proof:
             return
         with ExitStack() as locks:
-            locks.enter_context(locked_json_path(hot, blocking=False, birth_commit=work.request.run_write))
+            locks.enter_context(locked_transcript_path(hot, blocking=False))
             if _exists(thread.parent):
                 _owner_path(work.request.home, thread.parent)
                 locks.enter_context(locked_json_path(thread, blocking=False, birth_commit=work.request.run_write))

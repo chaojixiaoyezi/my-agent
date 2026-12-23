@@ -62,7 +62,14 @@ from ..memory_store.learning_exclusions import (
 from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from . import request_binding, request_history
-from .history_ledger import GatewayHistoryLedger, HistoryLedgerChanged
+from ..conversation import transcript_generation
+from .history_ledger import (
+    GatewayHistoryLedger,
+    HistoryLedgerChanged,
+    is_owner_gateway_history_marked,
+    read_runtime_gateway_history_state,
+    resolve_gateway_history_owner_scope,
+)
 from .request_owner_binding import MANAGED_BUSINESS_INGRESS_KEY
 from .stream_events import CONTEXT_USAGE_SCHEMA
 from .workspace_scope import gateway_request_workspace_scope, path_is_within
@@ -819,14 +826,26 @@ def _verified_history_progress(store, thread_id, *, revision=None,
             if legacy is not False:
                 return None, "legacy_scan_unverified" if legacy is None else "legacy_repairs_pending"
         raw_path = store.storage.message_path(thread_id)
-        try:
-            with raw_path.open("rb") as hot:
-                if hot.seek(0, os.SEEK_END) and hot.seek(-1, os.SEEK_END) >= 0 and hot.read(1) != b"\n":
-                    return None, "transcript_tail_unsealed"
-        except FileNotFoundError:
-            pass
+        known_clean = (
+            revision is not None
+            and isinstance(revision, tuple)
+            and len(revision) == 2
+            and revision[1] is not None
+            and transcript_generation.is_known_clean_head(revision[1][:5])
+        )
+        if not known_clean:
+            try:
+                with raw_path.open("rb") as hot:
+                    if hot.seek(0, os.SEEK_END) and hot.seek(-1, os.SEEK_END) >= 0 and hot.read(1) != b"\n":
+                        return None, "transcript_tail_unsealed"
+            except FileNotFoundError:  # absent: transcript file not created yet
+                pass
         ledger = GatewayHistoryLedger(store)
-        pending, coverage, covered_revision = _ledger_read_state(ledger.path, thread_id, include_revision=True)
+        pending, coverage, covered_revision = (
+            ledger.read_thread_state(thread_id, include_revision=True)
+            if ledger.uses_runtime_db
+            else _ledger_read_state(ledger.path, thread_id, include_revision=True)
+        )
         if pending:
             return None, "queued_repairs_pending"
         if request_history._legacy_source_stamp(repair_dir) != stamp:
@@ -883,6 +902,14 @@ def _same_ledger(path, before):
 
 
 def _ledger_read_state(path: Path, thread_id: str, *, include_revision=False, retry=True):
+    scope_info = resolve_gateway_history_owner_scope(path.parent)
+    if scope_info is not None:
+        from ..user_space import kept_files
+
+        if kept_files.is_writable_process() or is_owner_gateway_history_marked(scope_info[0]):
+            return read_runtime_gateway_history_state(
+                scope_info[0], scope_info[1], thread_id, include_revision=include_revision,
+            )
     # 前台在同一个短预算内最多再读两次；后台由原有的修复队列退避，不在维护片里循环。
     deadline = time.monotonic() + _LEDGER_READ_TIMEOUT_SECONDS
     before = _ledger_member(path)
@@ -1026,6 +1053,8 @@ def history_repair_status(store, thread_id, *, required_revision=None):
 def _history_repair_generation(store):
     """文件替换后旧发布失败不再占用本线程；同库其它线程写入不会重置。"""
     ledger = GatewayHistoryLedger(store)
+    if ledger.uses_runtime_db:
+        return ledger.generation_identity()
     identities = []
     for path in (ledger.path.parent, ledger.path):
         try:
@@ -1263,7 +1292,8 @@ def _catch_up_history_index(store, thread_id):
     with _HISTORY_REPAIR_LOCK:
         legacy_verified = stamp is None or _HISTORY_LEGACY_VERIFIED.get(str(ledger.path.parent)) == stamp
     migrated_owner = False
-    present = _ledger_member(ledger.path)
+    use_runtime = ledger.uses_runtime_db
+    present = None if use_runtime else _ledger_member(ledger.path)
     if present is not None and present.st_size:
         try:
             _ledger_read_state(ledger.path, thread_id, include_revision=True, retry=False)
@@ -1273,7 +1303,7 @@ def _catch_up_history_index(store, thread_id):
             # 新账本在 WAL 事务提交前也可能尚未看到表；先排除同 owner 正在初始化。
             with locked_json_path(ledger.path, blocking=False):
                 _ledger_read_state(ledger.path, thread_id, include_revision=True, retry=False)
-    if not legacy_verified or present is None or not present.st_size:
+    if not legacy_verified or (not use_runtime and (present is None or not present.st_size)):
         with ledger.connection(blocking=False, sqlite_timeout=_LEDGER_READ_TIMEOUT_SECONDS, durable=not legacy_verified) as conn:
             if not legacy_verified:
                 # 排在同一 owner 锁后的线程须重核，不能重复消费目录游标。
@@ -1309,7 +1339,7 @@ def _catch_up_history_index(store, thread_id):
         return progress
     try:
         with ledger.connection(blocking=False, sqlite_timeout=_LEDGER_READ_TIMEOUT_SECONDS, repair_thread=thread_id) as conn:
-            if not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='coverage_revision'").fetchone():
+            if not use_runtime and not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='coverage_revision'").fetchone():
                 conn.rollback()
                 with ledger.connection(blocking=False, sqlite_timeout=_LEDGER_READ_TIMEOUT_SECONDS):
                     pass

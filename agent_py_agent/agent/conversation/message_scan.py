@@ -22,7 +22,7 @@ from uuid import uuid4
 from weakref import WeakValueDictionary
 
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
-from ..common.json_io import complete_jsonl_end, locked_json_path
+from ..common.json_io import complete_jsonl_end
 from ..common.nofollow_fs import (
     NoFollowPathError,
     file_descriptor_change_ns,
@@ -35,7 +35,11 @@ from . import transcript_generation
 from .display_checkpoint import is_display_checkpoint
 from .models import MessageLogEntry
 from .store_io import ImmutableIndexNodeMissing
-from .transcript_position_index import transcript_derived_paths
+from .transcript_position_index import (
+    legacy_dedupe_sqlite_paths,
+    resolve_transcript_owner_dedupe,
+    transcript_derived_paths,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -55,10 +59,116 @@ _MAX_DEDUPE_INDEX_FILES = 64
 _MAX_DEDUPE_KEYS_PER_FILE = 16384
 # 显式null是损坏证据，不可与调用方未提供前缀参数混为一谈。
 _TRANSCRIPT_FRONTIER_UNSET = object()
+_TRANSCRIPT_MANIFEST_UNSET = object()
 # 每代只驻留摘要状态与偏移，不保存原始消息或文件句柄。
 _TRANSCRIPT_FRONTIERS = CursorCache(256)
 _TRANSCRIPT_FRONTIER_PUBLISH = threading.Lock()
 _HOT_APPEND_GENERATIONS = CursorCache(256)
+_settled_absent_manifests = CursorCache(256)
+_O_BINARY = int(os.__dict__.get("O_BINARY", 0))
+_O_NOFOLLOW = int(os.__dict__.get("O_NOFOLLOW", 0))
+
+
+@contextmanager
+def locked_transcript_path(path: Path, *, blocking: bool = True):
+    """进程内复用既有按路径互斥锁，不再创建或 flock 磁盘 .lock 旁文件。"""
+    from ..common.json_io import _lock_order_entry_points, path_thread_lock
+
+    category_for_path, ordered_lock, _, _ = _lock_order_entry_points()
+    handle = path_thread_lock(path)
+    level = category_for_path(path, None)
+    with ordered_lock(level, handle.lock, blocking=blocking, observed_path=path) as acquired:
+        if not acquired:
+            raise BlockingIOError("共享消息文件线程锁繁忙")
+        yield
+
+
+def manifest_absent_in_settled_dir(path: Path) -> bool:
+    """父目录已过粗时间窗且指纹未变、此前已确认本会话无 manifest.json 时，跳过对旁文件的重复读取。"""
+    key = str(path.with_suffix(".manifest.json"))
+    cached = _settled_absent_manifests.get(key)
+    if cached is None:
+        return False
+    try:
+        info = path.parent.lstat()
+    except FileNotFoundError:  # absent: parent directory removed
+        _settled_absent_manifests.put(key, None)
+        return False
+    current = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+    if stat.S_ISDIR(info.st_mode) and current == cached:
+        return True
+    _settled_absent_manifests.put(key, None)
+    return False
+
+
+_unsettled_manifest_dirs: dict[str, float] = {}
+
+
+def _note_manifest_absent(path: Path) -> None:
+    parent = path.parent
+    dir_key = str(parent)
+    now_mono = time.monotonic()
+    retry_at = _unsettled_manifest_dirs.get(dir_key, 0.0)
+    if now_mono < retry_at:
+        return
+    try:
+        info = parent.lstat()
+    except FileNotFoundError:  # absent: transcript directory not created yet
+        return
+    if (
+        stat.S_ISDIR(info.st_mode)
+        and cache_entry_trustworthy(info.st_mtime_ns)
+        and cache_entry_trustworthy(info.st_ctime_ns)
+    ):
+        _unsettled_manifest_dirs.pop(dir_key, None)
+        _settled_absent_manifests.put(
+            str(path.with_suffix(".manifest.json")),
+            (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns),
+        )
+    else:
+        _unsettled_manifest_dirs[dir_key] = now_mono + 0.25
+
+
+def invalidate_manifest_dir(path: Path) -> None:
+    _unsettled_manifest_dirs.pop(str(path.parent), None)
+    _settled_absent_manifests.put(str(path.with_suffix(".manifest.json")), None)
+
+
+def _read_local_manifest_bytes(path: Path) -> bytes | None:
+    manifest_path = path.with_suffix(".manifest.json")
+    if os.name == "nt":
+        try:
+            pre = manifest_path.lstat()
+        except FileNotFoundError:  # absent: unsegmented transcript has no manifest sidecar
+            _note_manifest_absent(path)
+            return None
+        if not stat.S_ISREG(pre.st_mode) or pre.st_nlink != 1:
+            raise NoFollowPathError(f"transcript manifest must be a regular single-link file: {manifest_path}")
+    try:
+        fd = os.open(manifest_path, os.O_RDONLY | _O_NOFOLLOW | _O_BINARY)
+    except FileNotFoundError:  # absent: unsegmented transcript has no manifest sidecar
+        _note_manifest_absent(path)
+        return None
+    try:
+        if path.parent.is_symlink():
+            raise NoFollowPathError(f"transcript parent directory must not be a symlink: {path.parent}")
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise NoFollowPathError(f"transcript manifest must be a regular single-link file: {manifest_path}")
+        if info.st_size > 65536:
+            raise ValueError("transcript manifest exceeds 65536 byte bound")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536 + 1 - total)
+            if not chunk:
+                return b"".join(chunks)
+            total += len(chunk)
+            if total > 65536:
+                raise ValueError("transcript manifest exceeds 65536 byte bound")
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
 # 每个热分卷的派生 SQLite 页数换算为最多 64 MiB，超限回到规范 JSONL 核验。
 _HOT_INDEX_MAX_BYTES = 64 * 1024 * 1024
 # 分块证明只保存固定大小的摘要；原 SHA-256 和行数仍随轮转清单一起封印。
@@ -405,6 +515,368 @@ def _scan_dedupe_tail(handle: BinaryIO, end: int, key: str, key_offsets: Ordered
     return existing
 
 
+_DEDUPE_SWITCH_META_KEY = "fc120.message_dedupe.switched"
+_switched_dedupe_owners: set[str] = set()
+_reconciled_dedupe_owners: set[str] = set()
+_dedupe_close_hook_registered = False
+
+
+def _clear_switched_dedupe_owners(root: Path | None) -> None:
+    if root is None:
+        _switched_dedupe_owners.clear()
+        _reconciled_dedupe_owners.clear()
+        return
+    key = str(Path(root))
+    _switched_dedupe_owners.discard(key)
+    _reconciled_dedupe_owners.discard(key)
+
+
+def _register_dedupe_close_hook() -> None:
+    global _dedupe_close_hook_registered
+    if not _dedupe_close_hook_registered:
+        from ..user_space import kept_files
+
+        kept_files.register_close_hook(_clear_switched_dedupe_owners)
+        _dedupe_close_hook_registered = True
+
+
+def is_owner_message_dedupe_marked(owner_root: Path) -> bool:
+    _register_dedupe_close_hook()
+    key = str(owner_root)
+    if key in _switched_dedupe_owners:
+        return True
+    from ..user_space import kept_files
+
+    db_path = kept_files.db_path_for_root(owner_root, "user")
+    if not os.path.exists(db_path):
+        return False
+    with kept_files._borrow_read_connection(owner_root, "user", writable_hint=False) as conn:
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata' LIMIT 1"
+        ).fetchone()
+        if has_table is None:
+            return False
+        row = conn.execute(
+            "SELECT value FROM metadata WHERE key=?", (_DEDUPE_SWITCH_META_KEY,),
+        ).fetchone()
+        marked = row is not None and str(row[0]) == "1"
+    if marked:
+        _switched_dedupe_owners.add(key)
+    return marked
+
+
+def _iter_owner_legacy_dedupe_dbs(owner_root: Path) -> list[tuple[str, Path]]:
+    from ..user_space.kept_file_families import _valid_wildcard_value
+
+    message_dirs: list[tuple[str, Path]] = []
+    primary = owner_root / "conversations" / "messages"
+    if primary.is_dir():
+        message_dirs.append(("conversations/messages", primary))
+    ws_root = owner_root / "workspace" / "runtime" / "workspaces"
+    if ws_root.is_dir():
+        try:
+            with os.scandir(ws_root) as entries:
+                ws_names = sorted(
+                    entry.name
+                    for entry in entries
+                    if _valid_wildcard_value(entry.name) and entry.is_dir(follow_symlinks=False)
+                )
+        except FileNotFoundError:  # absent: workspaces directory removed concurrently
+            ws_names = []
+        for ws_name in ws_names:
+            candidate = ws_root / ws_name / "conversations" / "messages"
+            if candidate.is_dir():
+                message_dirs.append((f"workspace/runtime/workspaces/{ws_name}/conversations/messages", candidate))
+    found: list[tuple[str, Path]] = []
+    for prefix, msg_dir in message_dirs:
+        try:
+            with os.scandir(msg_dir) as entries:
+                names = sorted(
+                    entry.name
+                    for entry in entries
+                    if entry.name.startswith(".")
+                    and entry.name.endswith(".jsonl.dedupe.sqlite3")
+                    and len(entry.name) > len(".jsonl.dedupe.sqlite3") + 1
+                    and entry.is_file(follow_symlinks=False)
+                )
+        except FileNotFoundError:  # absent: messages directory removed concurrently
+            continue
+        for name in names:
+            hot_name = name[1 : -len(".dedupe.sqlite3")]
+            found.append((f"{prefix}/{hot_name}", msg_dir / name))
+    return found
+
+
+def _read_legacy_dedupe_snapshot(db_path: Path) -> dict | None:
+    try:
+        info = db_path.lstat()
+    except FileNotFoundError:  # absent: legacy dedupe db removed concurrently
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        return None
+    uri = db_path.absolute().as_uri() + "?mode=ro"
+    try:
+        with closing(sqlite3.connect(uri, uri=True, timeout=1.0)) as conn:
+            tables = {
+                row[0]
+                for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            rotations = (
+                conn.execute(
+                    "SELECT new_identity,old_identity,old_source,new_source,old_token,old_origin,"
+                    "new_token,old_layout,new_layout FROM transcript_rotation_lineage"
+                ).fetchall()
+                if "transcript_rotation_lineage" in tables
+                else []
+            )
+            hot_gen = (
+                conn.execute("SELECT token,origin,source,layout FROM hot_generation WHERE id=1").fetchone()
+                if "hot_generation" in tables
+                else None
+            )
+            head = (
+                conn.execute("SELECT slot,source FROM dedupe_head WHERE id=1").fetchone()
+                if "dedupe_head" in tables
+                else None
+            )
+            build = (
+                conn.execute("SELECT slot,source,offset FROM dedupe_build WHERE id=1").fetchone()
+                if "dedupe_build" in tables
+                else None
+            )
+            frontiers = (
+                conn.execute("SELECT slot,identity,offset,lines,chain FROM frontier").fetchall()
+                if "frontier" in tables
+                else []
+            )
+            rows = (
+                conn.execute("SELECT slot,key,start,size,digest FROM dedupe_rows").fetchall()
+                if "dedupe_rows" in tables
+                else []
+            )
+    except sqlite3.DatabaseError as exc:
+        logger.warning("TRANSCRIPT_LEGACY_DEDUPE_SKIPPED path=%s error=%s", db_path, exc)
+        return {"status": "corrupt", "error": type(exc).__name__}
+    return {
+        "status": "ok",
+        "rotations": rotations,
+        "hot_gen": hot_gen,
+        "head": head,
+        "build": build,
+        "frontiers": frontiers,
+        "rows": rows,
+    }
+
+
+def _import_legacy_dedupe_into_tx(conn: sqlite3.Connection, transcript_key: str, snap: dict) -> None:
+    for rot in snap["rotations"]:
+        conn.execute(
+            "INSERT OR IGNORE INTO message_dedupe_rotations("
+            "transcript_key,new_identity,old_identity,old_source,new_source,"
+            "old_token,old_origin,new_token,old_layout,new_layout) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (transcript_key, *rot),
+        )
+    existing_gen = conn.execute(
+        "SELECT 1 FROM message_dedupe_state WHERE transcript_key=? AND kind='hot_gen'",
+        (transcript_key,),
+    ).fetchone()
+    if snap["hot_gen"] is not None and existing_gen is None:
+        token, origin, source, layout = snap["hot_gen"]
+        conn.execute(
+            "INSERT OR REPLACE INTO message_dedupe_state("
+            "transcript_key,kind,token,origin_json,source_json,layout) VALUES (?,'hot_gen',?,?,?,?)",
+            (transcript_key, token, origin, source, layout),
+        )
+    existing_head = conn.execute(
+        "SELECT 1 FROM message_dedupe_state WHERE transcript_key=? AND kind='head'",
+        (transcript_key,),
+    ).fetchone()
+    if snap["head"] is not None and existing_head is None:
+        slot, source = snap["head"]
+        conn.execute(
+            "INSERT OR REPLACE INTO message_dedupe_state(transcript_key,kind,slot,source_json) "
+            "VALUES (?,'head',?,?)",
+            (transcript_key, int(slot), source),
+        )
+        for row_slot, key_blob, start_off, byte_sz, digest_blob in snap["rows"]:
+            conn.execute(
+                "INSERT OR IGNORE INTO message_dedupe("
+                "transcript_key,slot,key_digest,start_offset,byte_size,row_digest) "
+                "VALUES (?,?,?,?,?,?)",
+                (transcript_key, int(row_slot), bytes(key_blob), int(start_off), int(byte_sz), bytes(digest_blob)),
+            )
+    if snap["build"] is not None and existing_head is None:
+        b_slot, b_source, b_offset = snap["build"]
+        conn.execute(
+            "INSERT OR IGNORE INTO message_dedupe_state(transcript_key,kind,slot,source_json,offset_bytes) "
+            "VALUES (?,'build',?,?,?)",
+            (transcript_key, int(b_slot), b_source, int(b_offset)),
+        )
+    for f_slot, f_ident, f_offset, f_lines, f_chain in snap["frontiers"]:
+        conn.execute(
+            "INSERT OR IGNORE INTO message_dedupe_state("
+            "transcript_key,kind,slot,source_json,offset_bytes,lines,chain) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (transcript_key, f"frontier:{int(f_slot)}", int(f_slot), f_ident, int(f_offset), int(f_lines), bytes(f_chain)),
+        )
+
+
+def _unlink_legacy_dedupe_db(db_path: Path) -> None:
+    hot_name = db_path.name[1 : -len(".dedupe.sqlite3")]
+    hot_path = db_path.with_name(hot_name)
+    for candidate in (*legacy_dedupe_sqlite_paths(hot_path), db_path.with_name(db_path.name + ".lock")):
+        try:
+            candidate.unlink()
+        except FileNotFoundError:  # absent: legacy dedupe sidecar not present
+            pass
+
+
+def switch_owner_message_dedupe(owner_root: Path, *, crash_hook=None) -> int:
+    """单写事务切换 owner 消息去重库：查标记 -> 读旧库 -> 导入 -> 写标记 -> 提交 -> 删旧库。"""
+    from ..user_space import kept_files
+
+    _register_dedupe_close_hook()
+    owner_root = Path(owner_root)
+    key = str(owner_root)
+    discovered = _iter_owner_legacy_dedupe_dbs(owner_root)
+    snapshots: list[tuple[str, Path, dict | None]] = [
+        (tkey, db_file, _read_legacy_dedupe_snapshot(db_file)) for tkey, db_file in discovered
+    ]
+    already_marked = False
+    with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
+        row = conn.execute(
+            "SELECT value FROM metadata WHERE key=?", (_DEDUPE_SWITCH_META_KEY,),
+        ).fetchone()
+        if row is not None and str(row[0]) == "1":
+            already_marked = True
+        else:
+            for tkey, _db_file, snap in snapshots:
+                if snap is not None and snap.get("status") == "ok":
+                    _import_legacy_dedupe_into_tx(conn, tkey, snap)
+            if crash_hook is not None:
+                crash_hook("after_import")
+            conn.execute(
+                "INSERT OR REPLACE INTO metadata(key, value) VALUES (?, '1')",
+                (_DEDUPE_SWITCH_META_KEY,),
+            )
+    _switched_dedupe_owners.add(key)
+    if already_marked:
+        if key not in _reconciled_dedupe_owners:
+            _reconcile_owner_message_dedupe(owner_root)
+        return 0
+    _reconciled_dedupe_owners.add(key)
+    if crash_hook is not None:
+        crash_hook("before_unlink")
+    for _tkey, db_file, snap in snapshots:
+        if snap is None or snap.get("status") == "ok":
+            _unlink_legacy_dedupe_db(db_file)
+    return len(snapshots)
+
+
+def _reconcile_owner_message_dedupe(owner_root: Path) -> None:
+    from ..user_space import kept_files
+
+    key = str(owner_root)
+    _reconciled_dedupe_owners.add(key)
+    discovered = _iter_owner_legacy_dedupe_dbs(owner_root)
+    if not discovered:
+        return
+    snapshots = [(tkey, db_file, _read_legacy_dedupe_snapshot(db_file)) for tkey, db_file in discovered]
+    with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
+        for tkey, _db_file, snap in snapshots:
+            if snap is not None and snap.get("status") == "ok":
+                _import_legacy_dedupe_into_tx(conn, tkey, snap)
+    for _tkey, db_file, snap in snapshots:
+        if snap is None or snap.get("status") == "ok":
+            _unlink_legacy_dedupe_db(db_file)
+
+
+def ensure_owner_message_dedupe(owner_root: Path, *, for_write: bool = True) -> bool:
+    from ..user_space import kept_files
+
+    _register_dedupe_close_hook()
+    key = str(owner_root)
+    if key in _switched_dedupe_owners:
+        if kept_files.is_writable_process() and key not in _reconciled_dedupe_owners:
+            _reconcile_owner_message_dedupe(owner_root)
+        return True
+    if is_owner_message_dedupe_marked(owner_root):
+        if kept_files.is_writable_process() and key not in _reconciled_dedupe_owners:
+            _reconcile_owner_message_dedupe(owner_root)
+        return True
+    if not kept_files.is_writable_process():
+        return False
+    if not for_write and not _iter_owner_legacy_dedupe_dbs(owner_root):
+        return True
+    switch_owner_message_dedupe(owner_root)
+    return True
+
+
+@contextmanager
+def owner_message_write_transaction(path: Path, *, durable: bool = False):
+    """在首次切换完成后进入 owner runtime.db 写事务，供追加、去重登记和网关历史同事务提交。"""
+    resolved = resolve_transcript_owner_dedupe(path)
+    if resolved is None:
+        yield None
+        return
+    owner_root, _transcript_key = resolved
+    if not ensure_owner_message_dedupe(owner_root, for_write=True):
+        yield None
+        return
+    from ..user_space import kept_files
+
+    with kept_files.transaction(owner_root, scope="user", durable=durable) as conn:
+        yield conn
+
+
+def _active_owner_dedupe_target(path: Path, *, for_write: bool = False) -> tuple[Path, str] | None:
+    resolved = resolve_transcript_owner_dedupe(path)
+    if resolved is None:
+        return None
+    if not ensure_owner_message_dedupe(resolved[0], for_write=for_write):
+        return None
+    return resolved
+
+
+class _RuntimeDedupeAdapter:
+    """兼容直接通过 _hot_dedupe_db 操作旧表名的单测，底层直连 owner runtime.db 对应 transcript_key。"""
+
+    def __init__(self, conn: sqlite3.Connection, transcript_key: str) -> None:
+        self._conn = conn
+        self._tkey = transcript_key
+
+    def execute(self, sql: str, params: tuple = ()):
+        normalized = " ".join(sql.strip().split())
+        if normalized.startswith("UPDATE transcript_rotation_lineage SET "):
+            suffix = normalized[len("UPDATE transcript_rotation_lineage ") :]
+            if " WHERE " in suffix:
+                return self._conn.execute(
+                    f"UPDATE message_dedupe_rotations {suffix} AND transcript_key=?",
+                    (*params, self._tkey),
+                )
+            return self._conn.execute(
+                f"UPDATE message_dedupe_rotations {suffix} WHERE transcript_key=?",
+                (*params, self._tkey),
+            )
+        if "name='frontier'" in normalized and normalized.startswith("SELECT 1 FROM sqlite_"):
+            return self._conn.execute(
+                "SELECT 1 FROM message_dedupe_state WHERE transcript_key=? AND kind GLOB 'frontier:*' LIMIT 1",
+                (self._tkey,),
+            )
+        if normalized == "SELECT offset FROM frontier WHERE slot=0":
+            return self._conn.execute(
+                "SELECT offset_bytes FROM message_dedupe_state WHERE transcript_key=? AND kind='frontier:0'",
+                (self._tkey,),
+            )
+        if normalized == "UPDATE frontier SET chain=zeroblob(32) WHERE slot=0":
+            return self._conn.execute(
+                "UPDATE message_dedupe_state SET chain=zeroblob(32) WHERE transcript_key=? AND kind='frontier:0'",
+                (self._tkey,),
+            )
+        return self._conn.execute(sql, params)
+
+
 @contextmanager
 def _hot_dedupe_db(path: Path, *, create=False, read_only=False):
     from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
@@ -413,7 +885,19 @@ def _hot_dedupe_db(path: Path, *, create=False, read_only=False):
 
     if not _plain_hot_source(_path_generation(path)):
         raise OSError("热消息源必须是普通单链接文件")
-    db = transcript_derived_paths(path)[1]
+    target = _active_owner_dedupe_target(path, for_write=not read_only)
+    if target is not None:
+        from ..user_space import kept_files
+
+        owner_root, tkey = target
+        if read_only:
+            with kept_files._borrow_read_connection(owner_root, "user") as conn:
+                yield _RuntimeDedupeAdapter(conn, tkey)
+        else:
+            with kept_files.transaction(owner_root, scope="user", durable=False) as conn:
+                yield _RuntimeDedupeAdapter(conn, tkey)
+        return
+    db = legacy_dedupe_sqlite_paths(path)[0]
     try:
         require_plain_sqlite_files(db, beneath=path.parent)
     except FileNotFoundError:
@@ -469,12 +953,30 @@ class HotReadFence:
                 and (self.lineage == lineage or (lineage is None and self.origin == source)))
 
 
+def _read_hot_generation_row(path: Path) -> tuple | None:
+    target = _active_owner_dedupe_target(path)
+    if target is not None:
+        from ..user_space import kept_files
+
+        owner_root, tkey = target
+        db_path = kept_files.db_path_for_root(owner_root, "user")
+        if not os.path.exists(db_path):
+            return None
+        with kept_files._borrow_read_connection(owner_root, "user") as conn:
+            return conn.execute(
+                "SELECT token,origin_json,source_json,layout FROM message_dedupe_state "
+                "WHERE transcript_key=? AND kind='hot_gen'",
+                (tkey,),
+            ).fetchone()
+    with _hot_dedupe_db(path, read_only=True) as conn:
+        return conn.execute("SELECT token,origin,source,layout FROM hot_generation WHERE id=1").fetchone()
+
+
 def _hot_fence_locked(path, handle, layout):
     fence = _metadata_hot_fence(path, handle)
     source = fence.source
     try:
-        with _hot_dedupe_db(path, read_only=True) as conn:
-            row = conn.execute("SELECT token,origin,source,layout FROM hot_generation WHERE id=1").fetchone()
+        row = _read_hot_generation_row(path)
         if (row is not None and row[2:] == (dumps(source), dumps(layout))
                 and isinstance(row[0], str) and len(row[0]) == 32):
             origin = json.loads(row[1])
@@ -510,9 +1012,12 @@ def _metadata_hot_fence(path, handle):
 
 
 def _hot_manifest_stamp(path):
+    if manifest_absent_in_settled_dir(path):
+        return None
     try:
         return cache_stat_signature(path.with_suffix(".manifest.json").lstat())
-    except FileNotFoundError:
+    except FileNotFoundError:  # absent: unsegmented transcript has no manifest sidecar
+        _note_manifest_absent(path)
         return None
 
 
@@ -526,14 +1031,56 @@ def hot_read_fence(path, handle, layout, *, previous=None):
     registered = _HOT_APPEND_GENERATIONS.get(key)
     if registered is not None and observed.source == registered.source:
         return replace(registered, manifest_stamp=observed.manifest_stamp)
-    if not transcript_derived_paths(path)[1].exists():
+    if _active_owner_dedupe_target(path) is None and not legacy_dedupe_sqlite_paths(path)[0].exists():
         return observed
     try:
-        with locked_json_path(path, blocking=False):
+        with locked_transcript_path(path, blocking=False):
             return _hot_fence_locked(path, handle, layout)
-    except BlockingIOError:
+    except BlockingIOError:  # keep: concurrent writer owns in-process transcript lock; caller falls back to observed fence
         # 例如归档在同一把锁内检查整理进度；此支不碰派生库。
         return observed
+
+
+def _advance_hot_generation_runtime(conn: sqlite3.Connection, tkey: str, before, after, layout):
+    current = conn.execute(
+        "SELECT token,origin_json,source_json,layout FROM message_dedupe_state "
+        "WHERE transcript_key=? AND kind='hot_gen'",
+        (tkey,),
+    ).fetchone()
+    encoded_layout = dumps(layout)
+    if (
+        before is not None
+        and before[-1] is not None
+        and before[-1] % 1_000_000_000
+        and after[-1] != before[-1]
+        and before[5:7] == after[5:7]
+        and current is not None
+        and current[2:] == (dumps(before), encoded_layout)
+    ):
+        token, origin = current[:2]
+    else:
+        token = uuid4().hex
+        if before is None and layout is None:
+            origin = dumps(())
+        else:
+            origin = dumps(before if _settled_hot_source(before) and before[5:7] == after[5:7] else after)
+    conn.execute(
+        "INSERT OR REPLACE INTO message_dedupe_state("
+        "transcript_key,kind,token,origin_json,source_json,layout) VALUES (?,'hot_gen',?,?,?,?)",
+        (tkey, token, origin, dumps(after), encoded_layout),
+    )
+    return HotReadFence(after, token, tuple(json.loads(origin)))
+
+
+def _rotation_generation_runtime(conn: sqlite3.Connection, tkey: str, source, layout):
+    record = conn.execute(
+        "SELECT token,origin_json,source_json,layout FROM message_dedupe_state "
+        "WHERE transcript_key=? AND kind='hot_gen'",
+        (tkey,),
+    ).fetchone()
+    if record is None or record[2:] != (dumps(source), dumps(layout)) or not _valid_rotation_token(record[0]):
+        return None, None
+    return record[:2]
 
 
 def _ensure_hot_generation_table(conn):
@@ -594,6 +1141,14 @@ def _rotation_generation(conn, source, layout):
     return record[:2]
 
 
+def cached_append_rotation_token(path: Path, after_source, manifest) -> str | None:
+    layout = manifest.get("rotation_id") if manifest else None
+    fence = _HOT_APPEND_GENERATIONS.get((os.path.abspath(path), layout))
+    if fence is not None and fence.source == after_source and _valid_rotation_token(fence.lineage):
+        return fence.lineage
+    return None
+
+
 def transcript_coverage_generation(path: Path, identity: str, stamp: str) -> tuple[str, str | None] | None:
     """从同一规范快照取得可随覆盖水位持久化的追加代次。"""
     try:
@@ -609,8 +1164,15 @@ def transcript_coverage_generation(path: Path, identity: str, stamp: str) -> tup
         if cached is not None and cached.source == source:
             token, origin = cached.lineage, list(cached.origin or ())
         else:
-            with _hot_dedupe_db(path, read_only=True) as conn:
-                token, raw_origin = _rotation_generation(conn, source, layout)
+            row = _read_hot_generation_row(path)
+            if (
+                row is not None
+                and row[2:] == (dumps(source), dumps(layout))
+                and _valid_rotation_token(row[0])
+            ):
+                token, raw_origin = row[:2]
+            else:
+                token, raw_origin = None, None
             origin = json.loads(raw_origin) if raw_origin is not None else None
         if (not _valid_rotation_token(token) or _path_generation(path) != source
                 or _hot_manifest_stamp(path) != manifest_stamp):
@@ -620,6 +1182,91 @@ def transcript_coverage_generation(path: Path, identity: str, stamp: str) -> tup
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError,
             DataCorruptionError, MessageReadDeferred):
         return None
+
+
+def _record_transcript_rotation_runtime(conn: sqlite3.Connection, tkey: str, old_source, new_source, before, after):
+    old_layout = before.get("rotation_id") if before else None
+    old_base = before["hot_base"] if before else 0
+    old_chain = before["chain_sha256"] if before else ""
+    old_identity = dumps((*old_source[:2], old_base, old_chain))
+    new_identity = dumps((*new_source[:2], after["hot_base"], after["chain_sha256"]))
+    old_token, old_origin = _rotation_generation_runtime(conn, tkey, old_source, old_layout)
+    generation = _advance_hot_generation_runtime(conn, tkey, None, new_source, after["rotation_id"])
+    conn.execute(
+        "INSERT OR IGNORE INTO message_dedupe_rotations("
+        "transcript_key,new_identity,old_identity,old_source,new_source,"
+        "old_token,old_origin,new_token,old_layout,new_layout) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (
+            tkey,
+            new_identity,
+            old_identity,
+            dumps(old_source),
+            dumps(new_source),
+            old_token,
+            old_origin,
+            generation.lineage,
+            old_layout,
+            after["rotation_id"],
+        ),
+    )
+    return generation
+
+
+def _walk_transcript_rotations_runtime(
+    conn: sqlite3.Connection, tkey: str, old_identity, new_identity, source, layout, old_stamp, old_generation
+):
+    next_token, next_origin = _rotation_generation_runtime(conn, tkey, source, layout)
+    old = _rotation_identity(old_identity)
+    current = new_identity
+    for _ in range(_DEDUPE_PAGE_ROWS):
+        if next_token is None:
+            return False
+        row = conn.execute(
+            "SELECT old_identity,old_source,new_source,old_token,old_origin,new_token,old_layout,new_layout "
+            "FROM message_dedupe_rotations WHERE transcript_key=? AND new_identity=?",
+            (tkey, current),
+        ).fetchone()
+        if row is None:
+            return False
+        previous, before_raw, after_raw, prior_token, origin_raw, token, prior_layout, recorded_layout = row
+        before, after = json.loads(before_raw), json.loads(after_raw)
+        previous_id, current_id = _rotation_identity(previous), _rotation_identity(current)
+        delta = current_id[2] - previous_id[2]
+        if (
+            recorded_layout != layout
+            or token != next_token
+            or after_raw != next_origin
+            or previous_id[0] != current_id[0]
+            or previous_id[1] == current_id[1]
+            or not _rotation_source_matches(before, previous_id)
+            or not _rotation_source_matches(after, current_id)
+            or not 0 < delta <= before[2]
+            or before[2] - delta != after[2]
+            or not after[2] <= source[2]
+            or previous_id[2] < old[2]
+        ):
+            return False
+        if previous == old_identity:
+            if old_stamp is None or dumps(before[2:5]) == old_stamp:
+                return True
+            origin = json.loads(origin_raw) if origin_raw is not None else None
+            if not _rotation_source_matches(origin, old):
+                return False
+            if origin[2] <= before[2] and dumps(origin[2:5]) == old_stamp:
+                return True
+            covered = json.loads(old_stamp)
+            return (
+                _valid_rotation_token(old_generation)
+                and old_generation == prior_token
+                and type(covered) is list
+                and len(covered) == 3
+                and all(type(value) is int for value in covered)
+                and origin[2] <= covered[0] <= before[2]
+            )
+        current, source, layout = previous, before, prior_layout
+        next_token, next_origin = prior_token, origin_raw
+    return False
 
 
 def _record_transcript_rotation(conn, old_source, new_source, before, after):
@@ -719,11 +1366,26 @@ def is_verified_transcript_rotation_predecessor(
                     or reader.base != new[2] or manifest['chain_sha256'] != new[3]
                     or manifest.get('hot_identity') != list(new[:2])):
                 return False
-            with _hot_dedupe_db(path, read_only=True) as conn:
-                conn.execute('BEGIN')
-                if not _walk_transcript_rotations(conn, old_identity, new_identity, reader.opened_source,
-                                                  reader.layout_id, old_stamp, old_generation):
+            target = _active_owner_dedupe_target(path)
+            if target is not None:
+                from ..user_space import kept_files
+
+                owner_root, tkey = target
+                db_path = kept_files.db_path_for_root(owner_root, "user")
+                if not os.path.exists(db_path):
                     return False
+                with kept_files._borrow_read_connection(owner_root, "user") as conn:
+                    if not _walk_transcript_rotations_runtime(
+                        conn, tkey, old_identity, new_identity, reader.opened_source,
+                        reader.layout_id, old_stamp, old_generation,
+                    ):
+                        return False
+            else:
+                with _hot_dedupe_db(path, read_only=True) as conn:
+                    conn.execute('BEGIN')
+                    if not _walk_transcript_rotations(conn, old_identity, new_identity, reader.opened_source,
+                                                      reader.layout_id, old_stamp, old_generation):
+                        return False
             return (_rotation_cold_chain_matches(reader, old, new)
                     and manifest_stamp == _hot_manifest_stamp(path)
                     and reader.opened_source == _path_generation(path) == _descriptor_generation(reader.hot))
@@ -739,14 +1401,36 @@ def _key_digest(key):
 def _projected_dedupe(path, source, key):
     """索引必须完整发表本代。命中地址在 SQLite 连接关闭后回读规范记录。"""
     try:
-        with _hot_dedupe_db(path, read_only=True) as conn:
-            head = conn.execute("SELECT slot FROM dedupe_head WHERE id=1 AND source=?", (dumps(source),)).fetchone()
-            if head is None:
+        target = _active_owner_dedupe_target(path)
+        if target is not None:
+            from ..user_space import kept_files
+
+            owner_root, tkey = target
+            db_path = kept_files.db_path_for_root(owner_root, "user")
+            if not os.path.exists(db_path):
                 return False, None
-            address = conn.execute("SELECT start,size,digest FROM dedupe_rows WHERE slot=? AND key=?",
-                                   (head[0], _key_digest(key))).fetchone()
-        if address is None:
+            with kept_files._borrow_read_connection(owner_root, "user") as conn:
+                row = conn.execute(
+                    "SELECT r.key_digest IS NOT NULL,r.start_offset,r.byte_size,r.row_digest "
+                    "FROM message_dedupe_state AS h "
+                    "LEFT JOIN message_dedupe AS r "
+                    "ON r.transcript_key=h.transcript_key AND r.slot=h.slot AND r.key_digest=? "
+                    "WHERE h.transcript_key=? AND h.kind='head' AND h.source_json=?",
+                    (_key_digest(key), tkey, dumps(source)),
+                ).fetchone()
+        else:
+            with _hot_dedupe_db(path, read_only=True) as conn:
+                # 同一条查询既确认已发表代次又定位地址，不能把另一槽位的地址配到本代。
+                row = conn.execute(
+                    "SELECT r.key IS NOT NULL,r.start,r.size,r.digest FROM dedupe_head AS h "
+                    "LEFT JOIN dedupe_rows AS r ON r.slot=h.slot AND r.key=? "
+                    "WHERE h.id=1 AND h.source=?", (_key_digest(key), dumps(source)),
+                ).fetchone()
+        if row is None:
+            return False, None
+        if not row[0]:
             return True, None
+        address = (int(row[1]), int(row[2]), bytes(row[3]))
         if not 0 <= address[0] < address[0] + address[1] <= source[2]:
             return False, None
         return True, address
@@ -781,12 +1465,75 @@ def _dedupe_address_page(handle, end, key):
     return rows, existing
 
 
+def _reset_dedupe_slot_runtime(conn: sqlite3.Connection, tkey: str, slot: int) -> bool:
+    conn.execute(
+        "DELETE FROM message_dedupe WHERE rowid IN ("
+        "SELECT rowid FROM message_dedupe WHERE transcript_key=? AND slot=? LIMIT ?)",
+        (tkey, slot, _DEDUPE_PAGE_ROWS),
+    )
+    return conn.execute(
+        "SELECT 1 FROM message_dedupe WHERE transcript_key=? AND slot=? LIMIT 1",
+        (tkey, slot),
+    ).fetchone() is None
+
+
 def _rebuild_hot_dedupe(path, handle, source, start, end, rows):
     """只在短事务内提交已准备的地址。完整旧槽位一直可见到新槽位发布。"""
     try:
-        with locked_json_path(path):
+        with locked_transcript_path(path):
             if _optional_hot_source(path) != source or _descriptor_generation(handle) != source:
                 return False
+            target = _active_owner_dedupe_target(path, for_write=True)
+            if target is not None:
+                from ..user_space import kept_files
+
+                owner_root, tkey = target
+                encoded = dumps(source)
+                with kept_files.transaction(owner_root, scope="user", durable=False) as conn:
+                    head = conn.execute(
+                        "SELECT slot,source_json FROM message_dedupe_state WHERE transcript_key=? AND kind='head'",
+                        (tkey,),
+                    ).fetchone()
+                    if head is not None and head[1] == encoded:
+                        return True
+                    slot = 1 - int(head[0]) if head else 0
+                    build = conn.execute(
+                        "SELECT slot,source_json,offset_bytes FROM message_dedupe_state "
+                        "WHERE transcript_key=? AND kind='build'",
+                        (tkey,),
+                    ).fetchone()
+                    if build is None or (int(build[0]), build[1]) != (slot, encoded):
+                        if not _reset_dedupe_slot_runtime(conn, tkey, slot):
+                            return True
+                        conn.execute(
+                            "INSERT OR REPLACE INTO message_dedupe_state("
+                            "transcript_key,kind,slot,source_json,offset_bytes) VALUES (?,'build',?,?,0)",
+                            (tkey, slot, encoded),
+                        )
+                        build = (slot, encoded, 0)
+                    if int(build[2]) == start:
+                        conn.executemany(
+                            "INSERT OR IGNORE INTO message_dedupe("
+                            "transcript_key,slot,key_digest,start_offset,byte_size,row_digest) "
+                            "VALUES (?,?,?,?,?,?)",
+                            [(tkey, slot, *row) for row in rows],
+                        )
+                        conn.execute(
+                            "UPDATE message_dedupe_state SET offset_bytes=? "
+                            "WHERE transcript_key=? AND kind='build'",
+                            (end, tkey),
+                        )
+                        if end == source[2]:
+                            conn.execute(
+                                "INSERT OR REPLACE INTO message_dedupe_state("
+                                "transcript_key,kind,slot,source_json) VALUES (?,'head',?,?)",
+                                (tkey, slot, encoded),
+                            )
+                            conn.execute(
+                                "DELETE FROM message_dedupe_state WHERE transcript_key=? AND kind='build'",
+                                (tkey,),
+                            )
+                return True
             with _hot_dedupe_db(path, create=True) as conn:
                 encoded = dumps(source)
                 head = conn.execute("SELECT slot,source FROM dedupe_head WHERE id=1").fetchone()
@@ -822,6 +1569,43 @@ def _reset_dedupe_slot(conn, slot):
 
 def _advance_hot_dedupe(path, before, after, key, address, layout):
     try:
+        target = _active_owner_dedupe_target(path, for_write=True)
+        if target is not None:
+            from ..user_space import kept_files
+
+            owner_root, tkey = target
+            with kept_files.transaction(owner_root, scope="user", durable=False) as conn:
+                generation = _advance_hot_generation_runtime(conn, tkey, before, after, layout)
+                head = conn.execute(
+                    "SELECT slot,source_json FROM message_dedupe_state WHERE transcript_key=? AND kind='head'",
+                    (tkey,),
+                ).fetchone()
+                slot = None
+                if not address[0]:
+                    opening = 1 - int(head[0]) if head else 0
+                    if _reset_dedupe_slot_runtime(conn, tkey, opening):
+                        conn.execute(
+                            "DELETE FROM message_dedupe_state WHERE transcript_key=? AND kind='build'",
+                            (tkey,),
+                        )
+                        slot = opening
+                elif head is not None and head[1] == dumps(before):
+                    slot = int(head[0])
+                if slot is not None:
+                    if key:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO message_dedupe("
+                            "transcript_key,slot,key_digest,start_offset,byte_size,row_digest) "
+                            "VALUES (?,?,?,?,?,?)",
+                            (tkey, slot, _key_digest(key), *address),
+                        )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO message_dedupe_state("
+                        "transcript_key,kind,slot,source_json) VALUES (?,'head',?,?)",
+                        (tkey, slot, dumps(after)),
+                    )
+            _HOT_APPEND_GENERATIONS.put((os.path.abspath(path), layout), generation)
+            return
         with _hot_dedupe_db(path, create=True) as conn:
             generation = _advance_hot_generation(conn, before, after, layout)
             head = conn.execute("SELECT slot,source FROM dedupe_head WHERE id=1").fetchone()
@@ -930,7 +1714,7 @@ def prepare_message_dedupe(path, key):
 def _prepare_message_dedupe(path, key, snapshot):
     manifest_stamp = _hot_manifest_stamp(path)
     manifest = transcript_manifest(path) if manifest_stamp is not None else None
-    with locked_json_path(path):
+    with locked_transcript_path(path):
         if _hot_manifest_stamp(path) != manifest_stamp:
             return None
         source = _optional_hot_source(path)
@@ -1050,6 +1834,87 @@ def _cached_dedupe_match(handle, key, offsets, seen, cursor):
         return None, False
     _promote_dedupe_key(offsets, seen, key, address)
     return existing, True
+
+
+def record_direct_message_append(
+    path: Path,
+    before,
+    after,
+    raw: bytes,
+    entry: MessageLogEntry,
+    *,
+    manifest=None,
+    dedupe_key_checked: str = "",
+) -> None:
+    """单次 O_APPEND 写入后直接用同一打开句柄的写前/写后 fstat 更新代次与内存索引，不再重开读回文件。"""
+    cache_key = str(path)
+    with _dedupe_file_lock(cache_key):
+        with _DEDUPE_INDEX_LOCK:
+            index = _DEDUPE_INDEX_CACHE.pop(cache_key, None)
+        transcript_generation.record_append_signatures(
+            before[:5] if before is not None else None,
+            after[:5] if after is not None else None,
+        )
+        _record_direct_append_unlocked(
+            path, cache_key, index, before, after, raw, entry, manifest, dedupe_key_checked,
+        )
+
+
+def _record_direct_append_unlocked(
+    path: Path,
+    cache_key: str,
+    index,
+    before,
+    after,
+    raw: bytes,
+    entry: MessageLogEntry,
+    manifest,
+    dedupe_key_checked: str,
+) -> None:
+    start = before[2] if before is not None else 0
+    if not start:
+        index = _TranscriptDedupeIndex((), 0, hashlib.sha256(), False, OrderedDict(), bytearray(65536))
+    elif index is not None and (not index.trusted or index.source != before or index.scanned_offset != start):
+        index = None
+    if (
+        after is None
+        or (before is not None and before[:2] != after[:2])
+        or after[2] != start + len(raw)
+        or not _plain_hot_source(after)
+        or after[-1] is None
+    ):
+        return
+    key = entry.metadata.get("dedupe_key") if isinstance(entry.metadata, dict) else None
+    if key and not is_display_checkpoint(entry):
+        if not isinstance(key, str):
+            parsed = _dedupe_message_from_line(raw)
+            key = str(parsed.metadata.get("dedupe_key") or "") if parsed is not None else ""
+        key = key.strip()
+    else:
+        key = ""
+    row_digest = hashlib.sha256(raw).digest()
+    address = (start, len(raw), row_digest)
+    if index is not None and key:
+        if dedupe_key_checked == key:
+            _promote_dedupe_key(index.key_offsets, index.historical_seen, key, address)
+        elif key not in index.key_offsets:
+            if _dedupe_seen(index.historical_seen, key):
+                index = None
+            else:
+                _promote_dedupe_key(index.key_offsets, index.historical_seen, key, address)
+    _advance_hot_dedupe(path, before, after, key, address, manifest.get("rotation_id") if manifest else None)
+    if manifest is not None:
+        frontier_key = _frontier_key(path, manifest.get("rotation_id"), manifest["hot_frontier"])
+        frontier = _TRANSCRIPT_FRONTIERS.get(frontier_key)
+        if frontier is not None and frontier.matches is True and frontier.source == before:
+            _publish_frontier_progress(frontier_key, replace(frontier, source=after))
+    if index is not None:
+        index.prefix.update(raw)
+        index.source, index.scanned_offset, index.trusted = after, after[2], True
+        _publish_dedupe_index(cache_key, index)
+    from .message_selection import note_appended_position_row
+
+    note_appended_position_row(before, after, raw, row_digest, entry)
 
 
 @contextmanager
@@ -1222,10 +2087,71 @@ def _publish_frontier_progress(key, progress, *, invalidate=None):
 def _frontier_checkpoint(path, key, handle, fence, slot, *, progress=None, invalidate=None):
     """两个持久水位按规范追加代次和原清单锚点发布，迟到读取无权倒退。"""
     try:
-        with locked_json_path(path, blocking=False):
+        with locked_transcript_path(path, blocking=False):
             current = _hot_fence_locked(path, handle, key[1])
             if (current.manifest_stamp != fence.manifest_stamp
                     or not current.accepts(fence.source, fence.lineage)):
+                return None
+            read_only = progress is None and invalidate is None
+            target = _active_owner_dedupe_target(path, for_write=not read_only)
+            if target is not None:
+                from ..user_space import kept_files
+
+                owner_root, tkey = target
+                kind = f"frontier:{int(slot)}"
+                if read_only:
+                    db_path = kept_files.db_path_for_root(owner_root, "user")
+                    if not os.path.exists(db_path):
+                        return None
+                    ctx = kept_files._borrow_read_connection(owner_root, "user")
+                else:
+                    ctx = kept_files.transaction(owner_root, scope="user", durable=False)
+                with ctx as conn:
+                    row = conn.execute(
+                        "SELECT source_json,offset_bytes,lines,chain FROM message_dedupe_state "
+                        "WHERE transcript_key=? AND kind=?",
+                        (tkey, kind),
+                    ).fetchone()
+                    previous = None
+                    if row is not None:
+                        identity, offset, lines, chain = row[0], int(row[1]), int(row[2]), bytes(row[3])
+                        observed = json.loads(identity)
+                        if (
+                            isinstance(observed, list)
+                            and len(observed) == 3
+                            and isinstance(observed[0], list)
+                            and isinstance(observed[1], list)
+                            and len(observed[1]) == len(current.source)
+                            and all(type(value) is int for value in observed[1][:-1])
+                            and tuple(observed[0]) == key[1:]
+                            and 0 < offset < key[2]
+                            and offset % _FRONTIER_CHUNK_BYTES == 0
+                            and 0 <= lines <= min(offset, key[3])
+                            and len(chain) == 32
+                            and current.accepts(tuple(observed[1]), observed[2])
+                        ):
+                            previous = _FrontierProgress(
+                                current.source, offset, lines, None, chain=chain, lineage=current.lineage,
+                            )
+                    if invalidate is not None:
+                        if previous is not None and (previous.offset, previous.chain) == (
+                            invalidate.offset,
+                            invalidate.chain,
+                        ):
+                            conn.execute(
+                                "DELETE FROM message_dedupe_state WHERE transcript_key=? AND kind=?",
+                                (tkey, kind),
+                            )
+                    elif progress is None:
+                        return previous
+                    elif previous is None or previous.offset < progress.offset:
+                        identity = dumps((key[1:], current.source, current.lineage), separators=(",", ":"))
+                        conn.execute(
+                            "INSERT OR REPLACE INTO message_dedupe_state("
+                            "transcript_key,kind,slot,source_json,offset_bytes,lines,chain) "
+                            "VALUES (?,?,?,?,?,?,?)",
+                            (tkey, kind, int(slot), identity, progress.offset, progress.lines, progress.chain),
+                        )
                 return None
             with _hot_dedupe_db(path, create=progress is not None, read_only=progress is None and invalidate is None) as conn:
                 if progress is not None:
@@ -1486,9 +2412,14 @@ def _hot_transcript_identity(path: Path, root: Path | None):
 def transcript_manifest(path: Path, *, root: Path | None = None, read_budget=None):
     from ..common.nofollow_fs import read_bytes_beneath
 
-    base, parts = _transcript_base(path, root)
-    manifest_parts = (*parts, path.with_suffix('.manifest.json').name)
-    raw = read_bytes_beneath(base, manifest_parts, max_bytes=65536, require_dir_fd=root is not None)
+    if root is None:
+        if manifest_absent_in_settled_dir(path):
+            return None
+        raw = _read_local_manifest_bytes(path)
+    else:
+        base, parts = _transcript_base(path, root)
+        manifest_parts = (*parts, path.with_suffix('.manifest.json').name)
+        raw = read_bytes_beneath(base, manifest_parts, max_bytes=65536, require_dir_fd=True)
     if raw is None:
         return None
     try:
@@ -1505,8 +2436,12 @@ def transcript_manifest(path: Path, *, root: Path | None = None, read_budget=Non
                                                      path=path, read_budget=read_budget)
                     new = _transcript_prefix_matches(handle, state['after'], path=path, read_budget=read_budget)
                     if old == new:
-                        if (_descriptor_generation(handle) != source or read_bytes_beneath(
-                                base, manifest_parts, max_bytes=65536, require_dir_fd=root is not None) != raw):
+                        latest_raw = (
+                            _read_local_manifest_bytes(path)
+                            if root is None
+                            else read_bytes_beneath(base, manifest_parts, max_bytes=65536, require_dir_fd=True)
+                        )
+                        if _descriptor_generation(handle) != source or latest_raw != raw:
                             raise message_source_changed(path.stem, 'pending transcript changed during selection',
                                                          invariant='stable_layout_during_snapshot_open')
                         raise ValueError('pending transcript frontiers do not select a unique generation')
@@ -1531,10 +2466,12 @@ def transcript_manifest(path: Path, *, root: Path | None = None, read_budget=Non
 # LLM: writer必须已持原消息锁；内容校验后更新物理观察，正常读不写；prepared只完成被前缀选中的布局。
 # 函数用途: 在后续追加前收口冷热转换并平滑更新设备观察，不覆盖迟到追加。
 def recover_transcript_transition(path: Path, *, prepared: PreparedMessageDedupe | None = None):
-    from ..common.nofollow_fs import read_bytes_beneath, write_text_atomic_beneath
+    from ..common.nofollow_fs import write_text_atomic_beneath
 
+    if manifest_absent_in_settled_dir(path):
+        return None
     name = path.with_suffix('.manifest.json').name
-    raw = read_bytes_beneath(path.parent, (name,), max_bytes=65536)
+    raw = _read_local_manifest_bytes(path)
     if raw is None:
         return
     state = _manifest_chunk_witness(json.loads(raw), encode=False)
@@ -1563,6 +2500,7 @@ def recover_transcript_transition(path: Path, *, prepared: PreparedMessageDedupe
                                          invariant='stable_layout_during_recovery')
     selected['hot_identity'] = identity
     if pending or selected != state:
+        invalidate_manifest_dir(path)
         write_text_atomic_beneath(path.parent, (name,), dumps(_manifest_chunk_witness(selected, encode=True), sort_keys=True) + '\n')
     return selected
 
@@ -1583,7 +2521,16 @@ class TranscriptReader:
     # LLM: 默认冻结完整LF尾界；先核逻辑前缀，同次FD/路径复核防打开竞态，不将持久dev/ino当新布局身份。
     #   可选受信root：热文件、清单、冷段与索引全部从该存储根逐段no-follow读取（拒链接与硬链接）；省略时原路径语义不变。
     # 函数用途: 冻结当前冷热布局及两种尾界，后续轮转不重绑定这个读取快照。
-    def __init__(self, path: Path, *, complete_only=True, root: Path | None = None, read_budget=None):
+    def __init__(
+        self,
+        path: Path,
+        *,
+        complete_only=True,
+        root: Path | None = None,
+        read_budget=None,
+        manifest=_TRANSCRIPT_MANIFEST_UNSET,
+        expected_hot_identity: tuple[int, int] | None = None,
+    ):
         from .store_io import ImmutableJsonIndex
 
         self.path, self.root = path, root
@@ -1594,15 +2541,28 @@ class TranscriptReader:
         options = {"root": root} if root is not None else {}
         if read_budget is not None:
             options["read_budget"] = read_budget
-        def manifest():
+
+        def fetch_manifest():
             return transcript_manifest(path, **options)
-        for _attempt in range(4):
-            self.manifest = manifest()
-            self.hot = _open_hot_transcript(path, root)
+
+        for attempt_idx in range(4):
             try:
-                current = manifest()
+                self.hot = _open_hot_transcript(path, root)
+            except FileNotFoundError:
+                # 缺失热文件前仍核一次清单：损坏清单按原合同报 DataCorruptionError，正常缺失原样上抛。
+                if not (attempt_idx == 0 and manifest is not _TRANSCRIPT_MANIFEST_UNSET):
+                    fetch_manifest()
+                raise
+            try:
                 stamp = os.fstat(self.hot.fileno())
-                if current == self.manifest and (stamp.st_dev, stamp.st_ino) == _hot_transcript_identity(path, root):
+                if attempt_idx == 0 and manifest is not _TRANSCRIPT_MANIFEST_UNSET and (
+                    (manifest is not None and manifest.get("hot_identity") == [stamp.st_dev, stamp.st_ino])
+                    or (manifest is None and expected_hot_identity == (stamp.st_dev, stamp.st_ino))
+                ):
+                    self.manifest = manifest
+                else:
+                    self.manifest = fetch_manifest()
+                if (stamp.st_dev, stamp.st_ino) == _hot_transcript_identity(path, root):
                     self.opened_source = _source_generation(stamp, file_descriptor_change_ns(self.hot.fileno(), stamp))
                     self.layout_id = self.manifest.get("rotation_id") if self.manifest else None
                     self.opened_fence = None
@@ -1613,7 +2573,7 @@ class TranscriptReader:
                                                       opened_fence=self.opened_fence):
                         if (_descriptor_generation(self.hot) != self.opened_source
                                 or self.opened_source[:2] != _hot_transcript_identity(path, root)
-                                or manifest() != self.manifest):
+                                or fetch_manifest() != self.manifest):
                             raise message_source_changed(path.stem, 'canonical transcript changed during verification',
                                                          invariant='stable_source_during_prefix_verification')
                         raise DataCorruptionError('canonical hot transcript prefix mismatches')
@@ -1919,6 +2879,7 @@ def rotate_committed_transcript(
     pending = {'phase': 'prepared', 'before': before, 'after': after,
                'old_frontier': old_frontier,
                'old_identity': [old_stat.st_dev, old_stat.st_ino], 'new_identity': [new_stat.st_dev, new_stat.st_ino]}
+    invalidate_manifest_dir(path)
     write_text_atomic_beneath(path.parent, (path.with_suffix('.manifest.json').name,), dumps(_manifest_chunk_witness(pending, encode=True), sort_keys=True) + '\n')
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -1926,6 +2887,7 @@ def rotate_committed_transcript(
         os.fsync(directory)
     finally:
         os.close(directory)
+    invalidate_manifest_dir(path)
     write_text_atomic_beneath(path.parent, (path.with_suffix('.manifest.json').name,), dumps(_manifest_chunk_witness(after, encode=True), sort_keys=True) + '\n')
     try:
         rotated = _path_generation(path)
@@ -1933,8 +2895,16 @@ def rotate_committed_transcript(
                 and old_source[:2] == (old_stat.st_dev, old_stat.st_ino)
                 and rotated[:3] == (new_stat.st_dev, new_stat.st_ino, len(tail))
                 and old_source[2] == cut + len(tail)):
-            with _hot_dedupe_db(path, create=True) as conn:
-                generation = _record_transcript_rotation(conn, old_source, rotated, before, after)
+            target = _active_owner_dedupe_target(path, for_write=True)
+            if target is not None:
+                from ..user_space import kept_files
+
+                owner_root, tkey = target
+                with kept_files.transaction(owner_root, scope="user", durable=False) as conn:
+                    generation = _record_transcript_rotation_runtime(conn, tkey, old_source, rotated, before, after)
+            else:
+                with _hot_dedupe_db(path, create=True) as conn:
+                    generation = _record_transcript_rotation(conn, old_source, rotated, before, after)
             _HOT_APPEND_GENERATIONS.put((os.path.abspath(path), after["rotation_id"]), generation)
     except (OSError, sqlite3.Error, ValueError):
         logger.debug("TRANSCRIPT_ROTATION_LINEAGE_DEFERRED thread=%s", path.stem, exc_info=True)

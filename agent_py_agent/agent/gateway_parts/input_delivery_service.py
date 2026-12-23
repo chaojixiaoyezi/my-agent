@@ -997,7 +997,12 @@ def _steer_replay_user_message_committed(receipt: GatewayInputReceipt, store: ob
     if store is None:
         return False
     metadata = receipt.prepared_request["metadata"]
-    path = GatewayHistoryLedger(store).path
+    ledger = GatewayHistoryLedger(store)
+    if ledger.uses_runtime_db:
+        return ledger.has_user_channel_fact(
+            metadata["thread_id"], receipt.request_id, receipt.client_message_id,
+        )
+    path = ledger.path
     if not path.is_file():
         return False
     with readonly_sqlite_connection(path, blocking=False, require_private_directory=False) as conn:

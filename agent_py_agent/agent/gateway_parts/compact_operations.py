@@ -731,7 +731,8 @@ def _compact_snapshot(base_agent, pool, snapshot, cursor, now, *, scoped=False):
             from .history_ledger import GatewayHistoryLedger
             ledger = GatewayHistoryLedger(store)
             repair_thread = None
-            if ledger.path.exists() or (Path(store.storage.root) / 'message_repairs').exists():
+            has_ledger_work = ledger.has_any_repairs() if ledger.uses_runtime_db else ledger.path.exists()
+            if has_ledger_work or (Path(store.storage.root) / 'message_repairs').exists():
                 pin = pool.pin(agent, touch=False) if pool is not None and agent is not base_agent else nullcontext()
                 with pin:
                     migration = {}

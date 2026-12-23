@@ -9,17 +9,21 @@ import sqlite3
 import stat
 import threading
 import time
+import uuid
 from collections import OrderedDict
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from pathlib import Path
 
+from ..common.cache_freshness import cache_stat_signature
 from ..common.json_io import locked_json_path
 from ..common.nofollow_fs import ensure_private_dir
 from ..concurrency.retry import jittered_backoff
+from ..conversation import transcript_generation
 from ..conversation.message_scan import (
     TRANSCRIPT_MAX_SEGMENT_BYTES,
     TranscriptReader,
     is_verified_transcript_rotation_predecessor,
+    manifest_absent_in_settled_dir,
     transcript_coverage_generation,
     transcript_manifest,
 )
@@ -127,14 +131,730 @@ def _is_transient_sqlite_lock_error(exc: BaseException) -> bool:
     return "database is locked" in msg or "database table is locked" in msg
 
 
+_GATEWAY_HISTORY_SWITCH_META_KEY = "fc120.gateway_history.switched"
+_switched_gw_history_owners: set[str] = set()
+_reconciled_gw_history_owners: set[str] = set()
+_gw_history_close_hook_registered = False
+
+
+def _clear_switched_gw_history_owners(root: Path | None) -> None:
+    if root is None:
+        _switched_gw_history_owners.clear()
+        _reconciled_gw_history_owners.clear()
+        return
+    key = str(Path(root))
+    _switched_gw_history_owners.discard(key)
+    _reconciled_gw_history_owners.discard(key)
+
+
+def _register_gw_history_close_hook() -> None:
+    global _gw_history_close_hook_registered
+    if not _gw_history_close_hook_registered:
+        from ..user_space import kept_files
+
+        kept_files.register_close_hook(_clear_switched_gw_history_owners)
+        _gw_history_close_hook_registered = True
+
+
+def resolve_gateway_history_owner_scope(storage_root: Path) -> tuple[Path, str] | None:
+    """用 extract_user_owner_root 解析会话根目录所属 owner 与会话域相对键，不做系统调用。"""
+    from ..user_space.kept_file_families import _valid_wildcard_value, extract_user_owner_root
+
+    split = extract_user_owner_root(Path(storage_root).parts)
+    if split is None:
+        return None
+    owner_root, remainder = split
+    if remainder == ("conversations",):
+        return owner_root, "conversations"
+    if (
+        len(remainder) == 5
+        and remainder[:3] == ("workspace", "runtime", "workspaces")
+        and _valid_wildcard_value(remainder[3])
+        and remainder[4] == "conversations"
+    ):
+        return owner_root, "/".join(remainder)
+    return None
+
+
+def is_owner_gateway_history_marked(owner_root: Path) -> bool:
+    _register_gw_history_close_hook()
+    key = str(owner_root)
+    if key in _switched_gw_history_owners:
+        return True
+    from ..user_space import kept_files
+
+    db_path = kept_files.db_path_for_root(owner_root, "user")
+    if not os.path.exists(db_path):
+        return False
+    with kept_files._borrow_read_connection(owner_root, "user", writable_hint=False) as conn:
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata' LIMIT 1"
+        ).fetchone()
+        if has_table is None:
+            return False
+        row = conn.execute(
+            "SELECT value FROM metadata WHERE key=?", (_GATEWAY_HISTORY_SWITCH_META_KEY,),
+        ).fetchone()
+        marked = row is not None and str(row[0]) == "1"
+    if marked:
+        _switched_gw_history_owners.add(key)
+    return marked
+
+
+def _iter_owner_legacy_gateway_ledgers(owner_root: Path) -> list[tuple[str, Path]]:
+    from ..user_space.kept_file_families import _valid_wildcard_value
+
+    candidates: list[tuple[str, Path]] = [("conversations", owner_root / "conversations" / ".gateway-history.sqlite3")]
+    ws_root = owner_root / "workspace" / "runtime" / "workspaces"
+    if ws_root.is_dir():
+        try:
+            with os.scandir(ws_root) as entries:
+                ws_names = sorted(
+                    entry.name
+                    for entry in entries
+                    if _valid_wildcard_value(entry.name) and entry.is_dir(follow_symlinks=False)
+                )
+        except FileNotFoundError:  # absent: workspaces directory removed concurrently
+            ws_names = []
+        for ws_name in ws_names:
+            candidates.append(
+                (
+                    f"workspace/runtime/workspaces/{ws_name}/conversations",
+                    ws_root / ws_name / "conversations" / ".gateway-history.sqlite3",
+                )
+            )
+    found: list[tuple[str, Path]] = []
+    for scope_key, db_file in candidates:
+        try:
+            info = db_file.lstat()
+        except FileNotFoundError:  # absent: legacy gateway history sqlite not present
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise DataCorruptionError("GATEWAY_LEDGER_PATH_UNSAFE: expected private regular file")
+        found.append((scope_key, db_file))
+    return found
+
+
+def _read_legacy_gateway_ledger_snapshot(db_file: Path) -> dict | None:
+    try:
+        info = db_file.lstat()
+    except FileNotFoundError:  # absent: legacy gateway history sqlite removed concurrently
+        return None
+    if info.st_size == 0 and not Path(f"{db_file}-wal").exists():
+        return {"repairs": [], "coverage": [], "revisions": [], "facts": []}
+    uri = db_file.absolute().as_uri() + "?mode=ro"
+    try:
+        with closing(sqlite3.connect(uri, uri=True, timeout=2.0)) as conn:
+            tables = {
+                row[0]
+                for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if not tables:
+                return {"repairs": [], "coverage": [], "revisions": [], "facts": []}
+            if not (_LEDGER_CORE_TABLES <= tables):
+                raise DataCorruptionError(
+                    "GATEWAY_HISTORY_REPAIR_SCHEMA_MISSING: preserve original ledger for repair"
+                )
+            repairs = conn.execute(
+                "SELECT source,thread,request,final,queued,payload FROM repairs ORDER BY queued,id"
+            ).fetchall()
+            coverage = conn.execute("SELECT thread,identity,cursor,stamp FROM coverage").fetchall()
+            revisions = (
+                conn.execute("SELECT thread,revision FROM coverage_revision").fetchall()
+                if "coverage_revision" in tables
+                else []
+            )
+            facts = conn.execute(
+                "SELECT thread,request,role,part,attempt,reason,channel_message FROM facts"
+            ).fetchall()
+    except sqlite3.DatabaseError as exc:
+        raise DataCorruptionError(
+            "GATEWAY_HISTORY_REPAIR_MIGRATION_FAILED: preserve original ledger for repair"
+        ) from exc
+    return {
+        "repairs": repairs,
+        "coverage": coverage,
+        "revisions": revisions,
+        "facts": facts,
+    }
+
+
+def _import_legacy_gateway_ledger_into_tx(conn: sqlite3.Connection, scope_key: str, snap: dict) -> int:
+    imported_repairs = 0
+    for source, thread, request, final, queued, payload in snap["repairs"]:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO gateway_history_repairs("
+            "conv_scope,source,thread,request,final,queued,payload) VALUES (?,?,?,?,?,?,?)",
+            (scope_key, source, thread, request, int(final), int(queued), payload),
+        )
+        imported_repairs += cur.rowcount
+    for thread, identity, cursor_val, stamp in snap["coverage"]:
+        conn.execute(
+            "INSERT OR IGNORE INTO gateway_history_coverage(conv_scope,thread,identity,cursor,stamp) "
+            "VALUES (?,?,?,?,?)",
+            (scope_key, thread, identity, cursor_val, stamp),
+        )
+    for thread, revision in snap["revisions"]:
+        conn.execute(
+            "INSERT OR IGNORE INTO gateway_history_coverage_revision(conv_scope,thread,revision) "
+            "VALUES (?,?,?)",
+            (scope_key, thread, revision),
+        )
+    for thread, request, role, part, attempt, reason, channel_msg in snap["facts"]:
+        conn.execute(
+            "INSERT OR IGNORE INTO gateway_history_facts("
+            "conv_scope,thread,request,role,part,attempt,reason,channel_message) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (scope_key, thread, request, role, part, attempt, reason, channel_msg),
+        )
+    return imported_repairs
+
+
+def _unlink_legacy_gateway_ledger(db_file: Path) -> None:
+    for suffix in ("", "-wal", "-shm", "-journal", ".lock"):
+        try:
+            Path(f"{db_file}{suffix}").unlink()
+        except FileNotFoundError:  # absent: legacy gateway history sidecar not present
+            pass
+
+
+def switch_owner_gateway_history(owner_root: Path, *, crash_hook=None) -> int:
+    """单写事务切换 owner 网关历史小库：无损搬迁 repairs/coverage/facts -> 打标 -> 提交 -> 删旧库。"""
+    from ..user_space import kept_files
+
+    _register_gw_history_close_hook()
+    owner_root = Path(owner_root)
+    key = str(owner_root)
+    discovered = _iter_owner_legacy_gateway_ledgers(owner_root)
+    snapshots = [(scope_key, db_file, _read_legacy_gateway_ledger_snapshot(db_file)) for scope_key, db_file in discovered]
+    already_marked = False
+    imported = 0
+    with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
+        row = conn.execute(
+            "SELECT value FROM metadata WHERE key=?", (_GATEWAY_HISTORY_SWITCH_META_KEY,),
+        ).fetchone()
+        if row is not None and str(row[0]) == "1":
+            already_marked = True
+        else:
+            for scope_key, _db_file, snap in snapshots:
+                if snap is not None:
+                    imported += _import_legacy_gateway_ledger_into_tx(conn, scope_key, snap)
+            if crash_hook is not None:
+                crash_hook("after_import")
+            conn.execute(
+                "INSERT OR REPLACE INTO metadata(key, value) VALUES (?, '1')",
+                (_GATEWAY_HISTORY_SWITCH_META_KEY,),
+            )
+    _switched_gw_history_owners.add(key)
+    if already_marked:
+        if key not in _reconciled_gw_history_owners:
+            _reconcile_owner_gateway_history(owner_root)
+        return 0
+    _reconciled_gw_history_owners.add(key)
+    if crash_hook is not None:
+        crash_hook("before_unlink")
+    for _scope_key, db_file, _snap in snapshots:
+        _unlink_legacy_gateway_ledger(db_file)
+    return imported
+
+
+def _reconcile_owner_gateway_history(owner_root: Path) -> None:
+    from ..user_space import kept_files
+
+    key = str(owner_root)
+    _reconciled_gw_history_owners.add(key)
+    discovered = _iter_owner_legacy_gateway_ledgers(owner_root)
+    if not discovered:
+        return
+    snapshots = [(scope_key, db_file, _read_legacy_gateway_ledger_snapshot(db_file)) for scope_key, db_file in discovered]
+    with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
+        for scope_key, _db_file, snap in snapshots:
+            if snap is not None:
+                _import_legacy_gateway_ledger_into_tx(conn, scope_key, snap)
+    for _scope_key, db_file, _snap in snapshots:
+        _unlink_legacy_gateway_ledger(db_file)
+
+
+def ensure_owner_gateway_history(owner_root: Path, *, for_write: bool = True) -> bool:
+    from ..user_space import kept_files
+
+    _register_gw_history_close_hook()
+    key = str(owner_root)
+    if key in _switched_gw_history_owners:
+        if kept_files.is_writable_process() and key not in _reconciled_gw_history_owners:
+            _reconcile_owner_gateway_history(owner_root)
+        return True
+    if is_owner_gateway_history_marked(owner_root):
+        if kept_files.is_writable_process() and key not in _reconciled_gw_history_owners:
+            _reconcile_owner_gateway_history(owner_root)
+        return True
+    if not kept_files.is_writable_process():
+        return False
+    if not for_write and not _iter_owner_legacy_gateway_ledgers(owner_root):
+        return True
+    switch_owner_gateway_history(owner_root)
+    return True
+
+
+def export_gateway_history_for_1208(owner_root: Path, *, target_root: Path | None = None) -> list[Path]:
+    """退回 1208 导回：把待补交 repairs 与覆盖事实写回原位 .gateway-history.sqlite3，不丢未落盘正文。"""
+    from ..runtime_db.repository import RuntimeRepository
+    from ..user_space import kept_files
+
+    owner_root = Path(owner_root)
+    dest_root = owner_root if target_root is None else Path(target_root)
+    in_place = target_root is None or dest_root.resolve(strict=False) == owner_root.resolve(strict=False)
+    db_path = kept_files.db_path_for_root(owner_root, "user")
+    if not os.path.exists(db_path):
+        return []
+    repo = RuntimeRepository(db_path, read_only=True, existing_only=True)
+    with repo._runtime_connection() as conn:
+        tables = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "gateway_history_repairs" not in tables:
+            return []
+        scopes = [
+            str(sc)
+            for (sc,) in conn.execute(
+                "SELECT DISTINCT conv_scope FROM gateway_history_repairs ORDER BY conv_scope"
+            ).fetchall()
+        ]
+        by_scope: dict[str, dict] = {}
+        for sc in scopes:
+            by_scope[sc] = {
+                "repairs": [
+                    tuple(r)
+                    for r in conn.execute(
+                        "SELECT id,source,thread,request,final,queued,payload "
+                        "FROM gateway_history_repairs WHERE conv_scope=? ORDER BY queued,id",
+                        (sc,),
+                    ).fetchall()
+                ],
+                "coverage": (
+                    [
+                        tuple(r)
+                        for r in conn.execute(
+                            "SELECT thread,identity,cursor,stamp FROM gateway_history_coverage WHERE conv_scope=?",
+                            (sc,),
+                        ).fetchall()
+                    ]
+                    if "gateway_history_coverage" in tables
+                    else []
+                ),
+                "revisions": (
+                    [
+                        tuple(r)
+                        for r in conn.execute(
+                            "SELECT thread,revision FROM gateway_history_coverage_revision WHERE conv_scope=?",
+                            (sc,),
+                        ).fetchall()
+                    ]
+                    if "gateway_history_coverage_revision" in tables
+                    else []
+                ),
+                "facts": (
+                    [
+                        tuple(r)
+                        for r in conn.execute(
+                            "SELECT thread,request,role,part,attempt,reason,channel_message "
+                            "FROM gateway_history_facts WHERE conv_scope=?",
+                            (sc,),
+                        ).fetchall()
+                    ]
+                    if "gateway_history_facts" in tables
+                    else []
+                ),
+            }
+
+    written: list[Path] = []
+    for sc, data in by_scope.items():
+        if not (data["repairs"] or data["coverage"] or data["facts"]):
+            continue
+        dest_db = dest_root.joinpath(*sc.split("/"), ".gateway-history.sqlite3")
+        ensure_private_dir(dest_db.parent)
+        tmp_db = dest_db.parent / f".gateway-history.{uuid.uuid4().hex}.tmp.sqlite3"
+        replaced = False
+        try:
+            from ..io.sqlite_scope import ensure_private_sqlite_birth
+
+            ensure_private_sqlite_birth(tmp_db)
+            with closing(sqlite3.connect(tmp_db)) as out_conn:
+                out_conn.execute("PRAGMA journal_mode=DELETE")
+                out_conn.execute("PRAGMA synchronous=FULL")
+                _prepare_history_schema(out_conn, empty_birth=True)
+                with out_conn:
+                    out_conn.executemany(
+                        "INSERT OR REPLACE INTO repairs(id,source,thread,request,final,queued,payload) "
+                        "VALUES (?,?,?,?,?,?,?)",
+                        data["repairs"],
+                    )
+                    out_conn.executemany(
+                        "INSERT OR REPLACE INTO coverage(thread,identity,cursor,stamp) VALUES (?,?,?,?)",
+                        data["coverage"],
+                    )
+                    out_conn.executemany(
+                        "INSERT OR REPLACE INTO coverage_revision(thread,revision) VALUES (?,?)",
+                        data["revisions"],
+                    )
+                    out_conn.executemany(
+                        "INSERT OR IGNORE INTO facts(thread,request,role,part,attempt,reason,channel_message) "
+                        "VALUES (?,?,?,?,?,?,?)",
+                        data["facts"],
+                    )
+            if os.name == "posix":
+                os.chmod(tmp_db, 0o600)
+            tmp_db.replace(dest_db)
+            replaced = True
+            kept_files._sync_parent_dir(dest_db.parent)
+            written.append(dest_db)
+        finally:
+            for suffix in ("", "-journal", "-wal", "-shm"):
+                if not replaced or suffix:
+                    try:
+                        Path(f"{tmp_db}{suffix}").unlink()
+                    except FileNotFoundError:  # absent: temporary export sqlite sidecar not created
+                        pass
+
+    if in_place:  # 没有待补交的也要清掉覆盖记录和“已进库”标记，再升级时才会重新导入旧版写的小库
+        with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
+            tables = {
+                row[0]
+                for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            for tbl in (
+                "gateway_history_repairs",
+                "gateway_history_coverage",
+                "gateway_history_coverage_revision",
+                "gateway_history_facts",
+            ):
+                if tbl in tables:
+                    conn.execute(f"DELETE FROM {tbl}")
+            if "metadata" in tables:
+                conn.execute(
+                    "DELETE FROM metadata WHERE key=?", (_GATEWAY_HISTORY_SWITCH_META_KEY,),
+                )
+        kept_files.close_connections(owner_root, scope="user")
+        _clear_switched_gw_history_owners(owner_root)
+    return written
+
+
+class _TupleCursor:
+    """将 RuntimeRepository 的 sqlite3.Row 游标归一化为原历史小库一致的 tuple 行。"""
+
+    __slots__ = ("_cursor",)
+
+    def __init__(self, cursor) -> None:
+        self._cursor = cursor
+
+    @property
+    def rowcount(self) -> int:
+        return int(self._cursor.rowcount)
+
+    def fetchone(self):
+        row = self._cursor.fetchone()
+        return tuple(row) if row is not None else None
+
+    def fetchall(self):
+        return [tuple(row) for row in self._cursor.fetchall()]
+
+    def __iter__(self):
+        for row in self._cursor:
+            yield tuple(row)
+
+
+class _RuntimeGatewayHistoryAdapter:
+    """将 GatewayHistoryLedger 连接调用透明映射至 owner runtime.db 的 gateway_history_* 表。"""
+
+    def __init__(self, conn, conv_scope: str, *, read_only: bool = False) -> None:
+        self._conn = conn
+        self._scope = conv_scope
+        self._read_only = read_only
+
+    @property
+    def in_transaction(self) -> bool:
+        return bool(self._conn.in_transaction)
+
+    def commit(self) -> None:
+        if not self._read_only and self._conn.in_transaction:
+            self._conn.commit()
+
+    def rollback(self) -> None:
+        if not self._read_only and self._conn.in_transaction:
+            self._conn.rollback()
+
+    def _exec(self, sql: str, params: tuple = ()) -> _TupleCursor:
+        return _TupleCursor(self._conn.execute(sql, params))
+
+    def execute(self, sql: str, params: tuple | list = ()):
+        normalized = " ".join(sql.strip().split())
+        upper = normalized.upper()
+        tup = tuple(params)
+        if upper in ("BEGIN", "BEGIN IMMEDIATE"):
+            if not self._read_only and not self._conn.in_transaction:
+                return self._exec(normalized)
+            return self._exec("SELECT 1")
+        if upper == "COMMIT":
+            self.commit()
+            return self._exec("SELECT 1")
+        if upper == "ROLLBACK":
+            self.rollback()
+            return self._exec("SELECT 1")
+        if "name='coverage_revision'" in normalized and upper.startswith("SELECT 1 FROM SQLITE_"):
+            return self._exec("SELECT 1")
+        if normalized == "SELECT identity,cursor,stamp FROM coverage WHERE thread=?":
+            return self._exec(
+                "SELECT identity,cursor,stamp FROM gateway_history_coverage WHERE conv_scope=? AND thread=?",
+                (self._scope, *tup),
+            )
+        if normalized == "INSERT OR REPLACE INTO coverage VALUES(?,?,?,?)":
+            return self._exec(
+                "INSERT OR REPLACE INTO gateway_history_coverage(conv_scope,thread,identity,cursor,stamp) "
+                "VALUES(?,?,?,?,?)",
+                (self._scope, *tup),
+            )
+        if normalized == "DELETE FROM coverage WHERE thread=?":
+            return self._exec(
+                "DELETE FROM gateway_history_coverage WHERE conv_scope=? AND thread=?",
+                (self._scope, *tup),
+            )
+        if " FROM coverage WHERE " in normalized:
+            rewritten = normalized.replace(
+                " FROM coverage WHERE ",
+                " FROM gateway_history_coverage WHERE conv_scope=? AND ",
+                1,
+            )
+            return self._exec(rewritten, (self._scope, *tup))
+        if normalized.startswith("UPDATE coverage SET "):
+            suffix = normalized[len("UPDATE coverage ") :]
+            if " WHERE " in suffix:
+                return self._exec(
+                    f"UPDATE gateway_history_coverage {suffix} AND conv_scope=?",
+                    (*tup, self._scope),
+                )
+            return self._exec(
+                f"UPDATE gateway_history_coverage {suffix} WHERE conv_scope=?",
+                (*tup, self._scope),
+            )
+        if normalized == "SELECT revision FROM coverage_revision WHERE thread=?":
+            return self._exec(
+                "SELECT revision FROM gateway_history_coverage_revision WHERE conv_scope=? AND thread=?",
+                (self._scope, *tup),
+            )
+        if normalized == "INSERT OR REPLACE INTO coverage_revision VALUES(?,?)":
+            return self._exec(
+                "INSERT OR REPLACE INTO gateway_history_coverage_revision(conv_scope,thread,revision) "
+                "VALUES(?,?,?)",
+                (self._scope, *tup),
+            )
+        if normalized == "DELETE FROM coverage_revision WHERE thread=?":
+            return self._exec(
+                "DELETE FROM gateway_history_coverage_revision WHERE conv_scope=? AND thread=?",
+                (self._scope, *tup),
+            )
+        if normalized == (
+            "DELETE FROM facts WHERE rowid IN (SELECT rowid FROM facts WHERE thread=? LIMIT 500)"
+        ):
+            return self._exec(
+                "DELETE FROM gateway_history_facts WHERE rowid IN ("
+                "SELECT rowid FROM gateway_history_facts WHERE conv_scope=? AND thread=? LIMIT 500)",
+                (self._scope, *tup),
+            )
+        if normalized == "INSERT OR IGNORE INTO facts VALUES(?,?,?,?,?,?,?)":
+            return self._exec(
+                "INSERT OR IGNORE INTO gateway_history_facts("
+                "conv_scope,thread,request,role,part,attempt,reason,channel_message) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (self._scope, *tup),
+            )
+        if " FROM facts WHERE thread=?" in normalized:
+            rewritten = normalized.replace(
+                " FROM facts WHERE thread=?",
+                " FROM gateway_history_facts WHERE conv_scope=? AND thread=?",
+                1,
+            )
+            return self._exec(rewritten, (self._scope, *tup))
+        if normalized == (
+            "INSERT OR IGNORE INTO repairs(source,thread,request,final,queued,payload) VALUES(?,?,?,?,?,?)"
+        ):
+            return self._exec(
+                "INSERT OR IGNORE INTO gateway_history_repairs("
+                "conv_scope,source,thread,request,final,queued,payload) VALUES(?,?,?,?,?,?,?)",
+                (self._scope, *tup),
+            )
+        if normalized == "DELETE FROM repairs WHERE id=?":
+            return self._exec(
+                "DELETE FROM gateway_history_repairs WHERE conv_scope=? AND id=?",
+                (self._scope, *tup),
+            )
+        if " FROM repairs WHERE " in normalized:
+            rewritten = normalized.replace(
+                " FROM repairs WHERE ",
+                " FROM gateway_history_repairs WHERE conv_scope=? AND ",
+                1,
+            )
+            return self._exec(rewritten, (self._scope, *tup))
+        if normalized.endswith(" FROM repairs"):
+            rewritten = normalized[: -len(" FROM repairs")] + " FROM gateway_history_repairs WHERE conv_scope=?"
+            return self._exec(rewritten, (self._scope, *tup))
+        return self._exec(sql, tup)
+
+
+def read_runtime_gateway_history_state(owner_root: Path, conv_scope: str, thread_id: str, *, include_revision: bool = False):
+    if not ensure_owner_gateway_history(owner_root, for_write=False):
+        return (False, None, None) if include_revision else (False, None)
+    from ..user_space import kept_files
+
+    db_path = kept_files.db_path_for_root(owner_root, "user")
+    if not os.path.exists(db_path):
+        return (False, None, None) if include_revision else (False, None)
+    with kept_files._borrow_read_connection(owner_root, "user") as conn:
+        adapter = _RuntimeGatewayHistoryAdapter(conn, conv_scope, read_only=True)
+        pending = adapter.execute("SELECT 1 FROM repairs WHERE thread=? LIMIT 1", (thread_id,)).fetchone()
+        coverage = adapter.execute(
+            "SELECT identity,cursor,stamp FROM coverage WHERE thread=?", (thread_id,),
+        ).fetchone()
+        covered = (
+            GatewayHistoryLedger.covered_revision(adapter, thread_id, coverage)
+            if include_revision and coverage is not None
+            else None
+        )
+    return (pending is not None, coverage, covered) if include_revision else (pending is not None, coverage)
+
+
 class GatewayHistoryLedger:
     def __init__(self, store):
         self.store = store
         self.path = Path(store.storage.root) / '.gateway-history.sqlite3'
+        self._owner_scope = resolve_gateway_history_owner_scope(Path(store.storage.root))
+
+    @property
+    def uses_runtime_db(self) -> bool:
+        if self._owner_scope is None:
+            return False
+        from ..user_space import kept_files
+
+        if kept_files.is_writable_process():
+            return True
+        return is_owner_gateway_history_marked(self._owner_scope[0])
+
+    def _active_owner_target(self, *, for_write: bool = False) -> tuple[Path, str] | None:
+        if self._owner_scope is None:
+            return None
+        if not ensure_owner_gateway_history(self._owner_scope[0], for_write=for_write):
+            return None
+        return self._owner_scope
+
+    def read_thread_state(self, thread_id: str, *, include_revision: bool = False):
+        target = self._active_owner_target()
+        if target is None:
+            return (False, None, None) if include_revision else (False, None)
+        return read_runtime_gateway_history_state(target[0], target[1], thread_id, include_revision=include_revision)
+
+    def generation_identity(self) -> tuple:
+        from ..user_space import kept_files
+
+        owner_root = self._owner_scope[0] if self._owner_scope is not None else self.path.parent
+        db_path = kept_files.db_path_for_root(owner_root, "user")
+        identities = []
+        for candidate in (self.path.parent, db_path):
+            try:
+                info = candidate.lstat()
+            except OSError:  # absent: directory or runtime.db not created yet
+                identities.append(None)
+            else:
+                identities.append((info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode)))
+        return tuple(identities)
+
+    def has_user_channel_fact(self, thread_id: str, request_id: str, client_message_id: str) -> bool:
+        target = self._active_owner_target()
+        if target is None:
+            return False
+        from ..user_space import kept_files
+
+        owner_root, conv_scope = target
+        db_path = kept_files.db_path_for_root(owner_root, "user")
+        if not os.path.exists(db_path):
+            return False
+        with kept_files._borrow_read_connection(owner_root, "user") as conn:
+            row = conn.execute(
+                "SELECT 1 FROM gateway_history_facts "
+                "WHERE conv_scope=? AND thread=? AND request=? AND role='user' AND channel_message=? LIMIT 1",
+                (conv_scope, thread_id, request_id, client_message_id),
+            ).fetchone()
+        return row is not None
+
+    def has_any_repairs(self) -> bool:
+        target = self._active_owner_target()
+        if target is None:
+            return False
+        from ..user_space import kept_files
+
+        owner_root, conv_scope = target
+        db_path = kept_files.db_path_for_root(owner_root, "user")
+        if not os.path.exists(db_path):
+            return False
+        with kept_files._borrow_read_connection(owner_root, "user") as conn:
+            row = conn.execute(
+                "SELECT 1 FROM gateway_history_repairs WHERE conv_scope=? LIMIT 1",
+                (conv_scope,),
+            ).fetchone()
+        return row is not None
+
+    def record_appended_entry_in_tx(
+        self,
+        entry: MessageLogEntry,
+        post_revision: tuple | None = None,
+        post_snapshot: tuple | None = None,
+        rot_token: str | None = None,
+    ) -> None:
+        """在消息追加所在的同一个 runtime.db 事务内直接登记事实并推进覆盖水位。"""
+        target = self._active_owner_target(for_write=True)
+        if target is None:
+            return
+        with self.connection(durable=False) as conn:
+            metadata = entry.metadata if isinstance(entry.metadata, dict) else {}
+            conn.execute(
+                "INSERT OR IGNORE INTO facts VALUES(?,?,?,?,?,?,?)",
+                (
+                    entry.thread_id,
+                    str(metadata.get("gateway_request_id") or ""),
+                    entry.role,
+                    str(metadata.get("assistant_part_id") or "final").strip() or "final",
+                    str(metadata.get("gateway_execution_attempt_id") or ""),
+                    normalize_turn_end_reason(metadata.get("turn_end_reason")),
+                    entry.channel_message_id,
+                ),
+            )
+            revision = self.store.messages.history_revision(entry.thread_id) if post_revision is None else post_revision
+            identity, end, stamp = self._snapshot(entry.thread_id) if post_snapshot is None else post_snapshot
+            conn.execute("INSERT OR REPLACE INTO coverage VALUES(?,?,?,?)", (entry.thread_id, identity, end, stamp))
+            proof: dict[str, object] = {"revision": revision, "coverage": (identity, end, stamp)}
+            if rot_token is not None:
+                proof["rotation_generation"] = rot_token
+            elif post_snapshot is None:
+                source_path = self.store.storage.message_path(entry.thread_id)
+                generation = transcript_coverage_generation(source_path, identity, stamp)
+                if generation is not None:
+                    proof["rotation_generation"] = generation[0]
+            conn.execute("INSERT OR REPLACE INTO coverage_revision VALUES(?,?)", (entry.thread_id, json.dumps(proof)))
 
     @contextmanager
     def read_connection(self, *, blocking=True, sqlite_timeout=5.0):
         """无文件锁借用只读 WAL 快照连接；库未建好或 WAL 过渡中时返回 None，不写盘、不提交。"""
+        target = self._active_owner_target()
+        if target is not None:
+            from ..user_space import kept_files
+
+            owner_root, conv_scope = target
+            db_path = kept_files.db_path_for_root(owner_root, "user")
+            if not os.path.exists(db_path):
+                yield None
+                return
+            with kept_files._borrow_read_connection(owner_root, "user") as conn:
+                yield _RuntimeGatewayHistoryAdapter(conn, conv_scope, read_only=True)
+            return
         abs_path = self.path.absolute()
         wait_s = 0.0 if not blocking else max(0.0, float(sqlite_timeout))
 
@@ -335,6 +1055,24 @@ class GatewayHistoryLedger:
             with self.read_connection(blocking=blocking, sqlite_timeout=sqlite_timeout) as conn:
                 yield conn
             return
+        target = self._active_owner_target(for_write=True)
+        if target is not None:
+            from ..io.sqlite_scope import SQLiteCommitDurability, sqlite_commit_durability
+            from ..user_space import kept_files
+
+            owner_root, conv_scope = target
+            db_path = kept_files.db_path_for_root(owner_root, "user")
+            db_key = str(db_path)
+            if kept_files._LOCAL.txn_depth.get(db_key, 0) > 0:
+                with kept_files.transaction(owner_root, scope="user", durable=durable) as conn:
+                    yield _RuntimeGatewayHistoryAdapter(conn, conv_scope)
+                return
+            repo = kept_files._user_repo(owner_root, writable=True)
+            durability = SQLiteCommitDurability.PRE_EFFECT if durable else SQLiteCommitDurability.POST_EFFECT
+            with sqlite_commit_durability(durability), repo.transaction() as conn:
+                conn.execute("BEGIN" if repair_thread is not None else "BEGIN IMMEDIATE")
+                yield _RuntimeGatewayHistoryAdapter(conn, conv_scope)
+            return
         ensure_private_dir(self.path.parent)
         abs_path = self.path.absolute()
         needs_birth_lock = False
@@ -440,13 +1178,26 @@ class GatewayHistoryLedger:
 
     def _snapshot(self, thread):
         path = self.store.storage.message_path(thread)
+        if manifest_absent_in_settled_dir(path):
+            try:
+                info = path.lstat()
+            except FileNotFoundError:  # absent: unsegmented transcript not created yet
+                return 'missing', 0, 'missing'
+            if (
+                stat.S_ISREG(info.st_mode)
+                and info.st_nlink == 1
+                and transcript_generation.is_known_clean_head(cache_stat_signature(info))
+            ):
+                identity = json.dumps([info.st_dev, info.st_ino, 0, ""])
+                stamp = json.dumps([info.st_size, info.st_mtime_ns, info.st_ctime_ns])
+                return identity, info.st_size, stamp
         if not path.exists() and transcript_manifest(path) is None:
             return 'missing', 0, 'missing'
         with TranscriptReader(path) as reader:
-            stat = os.fstat(reader.hot.fileno())
-            identity = json.dumps([stat.st_dev, stat.st_ino, reader.base,
+            stat_info = os.fstat(reader.hot.fileno())
+            identity = json.dumps([stat_info.st_dev, stat_info.st_ino, reader.base,
                                    (reader.manifest or {}).get('chain_sha256', '')])
-            return identity, reader.end, json.dumps([stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns])
+            return identity, reader.end, json.dumps([stat_info.st_size, stat_info.st_mtime_ns, stat_info.st_ctime_ns])
 
     @staticmethod
     def _coverage_proof(conn, thread, coverage):
@@ -465,10 +1216,25 @@ class GatewayHistoryLedger:
 
     def append_index_ready(self, conn, thread, *, progress=None, read_only: bool = False):
         """提交者只追加已经覆盖的账本及紧随原正常提交的小尾段。"""
-        identity, end, stamp = self._snapshot(thread)
+        revision = self.store.messages.history_revision(thread)
+        manifest_rev, hot_rev = (
+            revision if isinstance(revision, tuple) and len(revision) == 2 else (object(), None)
+        )
+        if manifest_rev is None and hot_rev is None:
+            identity, end, stamp = "missing", 0, "missing"
+        elif (
+            manifest_rev is None
+            and isinstance(hot_rev, tuple)
+            and len(hot_rev) >= 5
+            and transcript_generation.is_known_clean_head(hot_rev[:5])
+        ):
+            identity = json.dumps([hot_rev[0], hot_rev[1], 0, ""])
+            end = hot_rev[2]
+            stamp = json.dumps([hot_rev[2], hot_rev[3], hot_rev[4]])
+        else:
+            identity, end, stamp = self._snapshot(thread)
         row = conn.execute('SELECT identity,cursor,stamp FROM coverage WHERE thread=?', (thread,)).fetchone()
         if row is not None and tuple(row) == (identity, end, stamp):
-            revision = self.store.messages.history_revision(thread)
             if self.covered_revision(conn, thread, row) == json.dumps(revision):
                 if progress is not None:
                     progress["verified_revision"] = revision
@@ -679,12 +1445,14 @@ def legacy_repair_page(directory, limit=1000, *, progress=None):
                 rows.append(next(item[2]))
         except StopIteration:
             item[1].close()
+            rows.sort(key=lambda entry: entry.name)
             if progress is not None:
                 progress.update(legacy_entries_advanced=len(rows), legacy_source_stamp=identity)
             return rows, True
         except BaseException:
             item[1].close()
             raise
+        rows.sort(key=lambda entry: entry.name)
         _DISCOVERY[key] = (item[0], item[1], item[2], now)
         if progress is not None:
             progress.update(legacy_entries_advanced=len(rows), legacy_source_stamp=identity)

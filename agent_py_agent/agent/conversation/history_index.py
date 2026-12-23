@@ -5,6 +5,7 @@ from __future__ import annotations
 """Derived search index for owner-scoped authoritative conversation messages."""
 
 import json
+from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
 from ..local_storage.records import LocalRecordInput
@@ -15,6 +16,10 @@ from .models import MessageLogEntry
 if TYPE_CHECKING:
     from ..core import SimpleAgent
     from .store import ConversationStore
+
+_active_index_batch: ContextVar[tuple[object, list[LocalRecordInput]] | None] = ContextVar(
+    "_active_index_batch", default=None,
+)
 
 
 # 水位保存在派生索引所在的 local.db；代理回收后继续增量读取，失败不推进，也不标记本轮完成。
@@ -33,15 +38,6 @@ def ensure_thread_history_indexed(
     key = "conversation_history_indexed:" + thread_id
     pending_batch: list[LocalRecordInput] = []
 
-    def _collect(row: MessageLogEntry) -> None:
-        record = _build_conversation_record(agent, store, row)
-        if record is None or local.record_matches(record):
-            return
-        pending_batch.append(record)
-        if len(pending_batch) >= 64:
-            local.upsert_records(pending_batch)
-            pending_batch.clear()
-
     with local.connection_batch():
         with local._connection() as conn:
             value = _read_local_state(conn, key)
@@ -49,9 +45,13 @@ def ensure_thread_history_indexed(
             watermark = json.loads(value) if value is not None else None
         except (ValueError, TypeError):
             watermark = None
-        errors, watermark = store.messages.visit_from_report(
-            thread_id, watermark, _collect,
-        )
+        token = _active_index_batch.set((local, pending_batch))
+        try:
+            errors, watermark = store.messages.visit_from_report(
+                thread_id, watermark, lambda row: index_conversation_message(agent, store, row),
+            )
+        finally:
+            _active_index_batch.reset(token)
         if errors:
             raise OSError("conversation transcript could not be indexed reliably")
         if pending_batch:
@@ -108,9 +108,18 @@ def index_conversation_message(
     row: MessageLogEntry,
 ) -> None:
     record = _build_conversation_record(agent, store, row)
-    if record is None or agent.local_store.record_matches(record):
+    local = agent.local_store
+    if record is None or local.record_matches(record):
         return
-    agent.local_store.upsert_record(record)
+    active = _active_index_batch.get()
+    if active is not None and active[0] is local and "upsert_record" not in local.__dict__:
+        batch = active[1]
+        batch.append(record)
+        if len(batch) >= 64:
+            local.upsert_records(batch)
+            batch.clear()
+        return
+    local.upsert_record(record)
 
 
 __all__ = ["ensure_thread_history_indexed", "index_conversation_message"]

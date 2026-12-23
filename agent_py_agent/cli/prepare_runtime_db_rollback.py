@@ -692,12 +692,11 @@ def _prepare_rollback(args, budget) -> dict:
     receipt["gateway_projections"] = gateway
     # 记在库里的先写回旧文件、旧小库：后面几步（切回 DELETE 日志、展开封段）处理的就是写回来的这些文件。
     if receipt["state"] in allowed_states:
-        from ..agent.user_space import kept_files
-        from .kept_export import export_gateway, export_person
+        from .kept_export import count_gateway, count_person, export_gateway, export_person
 
-        owner_rows, owner_fams = kept_files.count_kept_state(owner_home, scope="user")
+        owner_rows, owner_fams = count_person(owner_home)
         gw_rows, gw_fams = (
-            kept_files.count_kept_state(gateway_root, scope="gateway")
+            count_gateway(gateway_root)
             if gateway_root is not None
             else (0, 0)
         )

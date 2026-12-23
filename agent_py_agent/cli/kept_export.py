@@ -9,7 +9,10 @@ from ..agent.user_space import kept_files
 TableExport = tuple[tuple[str, ...], Callable[[Path], list[Path]]]
 
 # 只是定位行、能从小文件重建的表：退回前清空，以后再升级时重建，不留过期的行。
-PERSON_PROJECTIONS = ("ch_delivery_pending", "ch_delivery_meta", "runtime_fact_locators")
+PERSON_PROJECTIONS = (
+    "ch_delivery_pending", "ch_delivery_meta", "runtime_fact_locators",
+    "message_dedupe", "message_dedupe_state", "message_dedupe_rotations",
+)
 GATEWAY_PROJECTIONS = (
     "ch_delivery_pending", "ch_delivery_meta", "gw_ingress_entries", "gw_ingress_lanes", "gw_ingress_lane_heads",
     "gw_ingress_auth", "gw_ingress_correlation", "gw_ingress_quarantine", "gw_ingress_meta",
@@ -21,6 +24,7 @@ GATEWAY_PROJECTIONS = (
 def person_table_exports() -> tuple[TableExport, ...]:
     from ..agent.conversation.guidance_pending_index import export_guidance_to_files
     from ..agent.conversation.observation_index import export_observations_to_files
+    from ..agent.gateway_parts.history_ledger import export_gateway_history_for_1208
     from ..agent.observability.task_call_retention import export_task_calls_sqlite_for_rollback
     from ..agent.user_space.fr_export import export_model_usage
 
@@ -35,6 +39,8 @@ def person_table_exports() -> tuple[TableExport, ...]:
         (("telemetry_segments", "telemetry_task_calls", "telemetry_rounds", "telemetry_legacy", "telemetry_pieces",
           "telemetry_verified", "telemetry_progress"), call_records),
         (("model_usage_events", "model_usage_legacy_retirements"), export_model_usage),
+        (("gateway_history_repairs", "gateway_history_coverage", "gateway_history_coverage_revision",
+          "gateway_history_facts"), export_gateway_history_for_1208),
     )
 
 
@@ -57,6 +63,28 @@ def gateway_table_exports() -> tuple[tuple[tuple[str, ...], Callable[[Path], obj
         (("gw_seg_files", "gw_seg_tails", "gw_seg_scan", "gw_seg_policy", "gw_seg_cohort"),
          lambda root: export_terminal_segments_to_legacy(gateway_paths_from_root(root))),
     )
+
+
+# LLM: 有的专用表不在 kept_families 里留标记（例如网关历史的待补交），只数小文件会以为这个人没有要导的。
+# 函数用途: 数一处库里要导回的内容：（小文件行加专用表的行，已进库的类数）；(0, 0) 就是不用导。
+def _count(root: Path, scope: str, tables: Iterable[str]) -> tuple[int, int]:
+    rows, families = kept_files.count_kept_state(root, scope=scope)
+    if not kept_files.db_path_for_root(root, scope).exists():
+        return rows, families
+    with kept_files._borrow_read_connection(root, scope, writable_hint=False) as conn:
+        present = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        counted = [conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] for table in tables if table in present]
+    return rows + sum(counted), families
+
+
+# 函数用途: 数一个人还有多少内容要导回。
+def count_person(owner_home: Path) -> tuple[int, int]:
+    return _count(owner_home, "user", [table for tables, _export in person_table_exports() for table in tables])
+
+
+# 函数用途: 数网关自己还有多少内容要导回。
+def count_gateway(gateway_root: Path) -> tuple[int, int]:
+    return _count(gateway_root, "gateway", [table for tables, _export in gateway_table_exports() for table in tables])
 
 
 # 函数用途: 清空一处库里能重建的定位表；没建过的表跳过。

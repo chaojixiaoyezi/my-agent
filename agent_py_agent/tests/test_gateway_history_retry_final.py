@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.tests.kept_helpers import kept_exists, kept_text
 from agent_py_agent.agent.gateway_parts import request_history as history
 from agent_py_agent.tests.support.slice_clock import module_clock
 
@@ -373,7 +374,7 @@ def test_cold_gateway_index_defers_same_request_then_executes_once(tmp_path, mon
     params = GatewayAskParams(prompt='开头', save=False, chat_session_id='cold-index', agent=agent)
     _, _, response = submit_gateway_ask(paths, params=params)
     _process_gateway_requests(agent, paths)
-    assert json.loads(response.read_text())['ok']
+    assert json.loads(kept_text(response))['ok']
     store = agent.conversation_store
     thread = store.threads.resolve(channel='chat', channel_conversation_id='cold-index', channel_user_id='local-agent')
     request_id, request_path, response = submit_gateway_ask(paths, params=GatewayAskParams(
@@ -382,8 +383,14 @@ def test_cold_gateway_index_defers_same_request_then_executes_once(tmp_path, mon
         store.messages.append({'thread_id': thread.thread_id, 'role': 'user', 'content': f'旧消息 {index}',
             'metadata': {'gateway_request_id': request_id if historical_same_request and index == 1199 else f'old-{index}'}})
     ledger = GatewayHistoryLedger(store)
-    for suffix in ('', '-wal', '-shm'):
-        type(ledger.path)(str(ledger.path) + suffix).unlink(missing_ok=True)
+    if ledger.uses_runtime_db:
+        with ledger.connection() as conn:
+            conn.execute("DELETE FROM coverage_revision WHERE thread=?", (thread.thread_id,))
+            conn.execute("DELETE FROM coverage WHERE thread=?", (thread.thread_id,))
+            conn.execute("DELETE FROM facts WHERE rowid IN (SELECT rowid FROM facts WHERE thread=? LIMIT 500)", (thread.thread_id,))
+    else:
+        for suffix in ('', '-wal', '-shm'):
+            type(ledger.path)(str(ledger.path) + suffix).unlink(missing_ok=True)
     calls = []
     original = agent.run
     def request_user_rows():
@@ -450,7 +457,7 @@ def test_cold_gateway_index_defers_same_request_then_executes_once(tmp_path, mon
         step_start = len(steps)
         ro_start = len(ro_steps)
         processed = _process_gateway_requests(agent, paths)
-        if response.exists():
+        if kept_exists(response):
             break
         pending = json.loads(request_path.read_text())
         assert pending['status'] == 'pending' and pending['id'] == request_id
@@ -491,8 +498,8 @@ def test_cold_gateway_index_defers_same_request_then_executes_once(tmp_path, mon
             assert observed == pending
             if not repaired_count:
                 time.sleep(.01)
-    assert response.is_file(), (request_id, previous_pending)
-    result = json.loads(response.read_text())
+    assert kept_exists(response), (request_id, previous_pending)
+    result = json.loads(kept_text(response))
     if cancel_before_requeue:
         assert result['status'] == 'interrupted', result
         assert not calls and not (paths.processing / (request_id + '.json')).exists()
@@ -625,8 +632,8 @@ def test_gateway_tool_effect_then_unsettled_refresh_never_requeues_business(tmp_
             archive_tool_calls=[], active_turn_user_inputs=[])
     monkeypatch.setattr(agent, 'run', tool_then_overflow)
     _process_gateway_requests(agent, paths)
-    assert response.exists()
-    result = json.loads(response.read_text())
+    assert kept_exists(response)
+    result = json.loads(kept_text(response))
     assert result['ok'] is False, result
     assert calls == [request_id]
     assert refresh_flags and all(flag is False for flag in refresh_flags), '已执行工具的刷新必须保持禁止未执行defer'

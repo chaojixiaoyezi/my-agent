@@ -934,14 +934,13 @@ def rollback(args, *, prefix=None, expected=None):
 
         batch.restore_memory_migration_backups(roots, check_backup_handoff)
         from ..agent.runtime_db.offline_generation_adoption import discover_runtime_db_targets
-        from ..agent.user_space import kept_files
-        from .kept_export import export_gateway, export_person
+        from .kept_export import count_gateway, count_person, export_gateway, export_person
 
         kept_exported = False
         gw_root = services.paths.root
         if gw_root is not None:
             check_backup_handoff()
-            if kept_files.count_kept_state(gw_root, scope="gateway") != (0, 0):
+            if count_gateway(gw_root) != (0, 0):
                 export_gateway(gw_root)
                 kept_exported = True
         seen_owners: set[Path] = set()
@@ -954,7 +953,7 @@ def rollback(args, *, prefix=None, expected=None):
                     continue
                 seen_owners.add(owner_key)
                 check_backup_handoff()
-                if kept_files.count_kept_state(db_target.owner_home, scope="user") != (0, 0):
+                if count_person(db_target.owner_home) != (0, 0):
                     export_person(db_target.owner_home)
                     kept_exported = True
         try:
