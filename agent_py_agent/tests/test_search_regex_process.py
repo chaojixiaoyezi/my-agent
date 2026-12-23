@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import re
+import sys
 import threading
 
 import pytest
 
+from agent_py_agent.agent.common import regex_process
 from agent_py_agent.agent.common.cancellation import (
     CancellationToken,
     ToolCancelled,
@@ -174,3 +176,16 @@ def test_answers_stop_where_the_process_was_ended():
     finally:
         regex.process.stdin.close()
         regex.process.stdout.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="系统没有按进程限 CPU 时间的接口")
+def test_a_child_that_nobody_ends_any_more_ends_itself(monkeypatch):
+    """12-22 实测：慢正则正在算时宿主进程被强杀或退出，子进程没有人结束，一直占满一个核。"""
+    monkeypatch.setattr(regex_process, "_JUDGE_SECONDS", 0.5)
+    regex = RegexProcess(re.compile("(a+)+$"))
+    try:
+        regex.process.stdin.write(regex.request(["a" * 60 + "!"]))
+        assert regex.process.wait(60) != 0
+    finally:
+        regex.process.kill()
+        regex.process.communicate()
