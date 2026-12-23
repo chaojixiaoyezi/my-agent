@@ -453,13 +453,19 @@ class PackedRuntimeFile(bytes):
 
 def lookup_runtime_file(paths, directory: str, name: str, *, deadline=None,
                         wait_for_segment_index: bool = False) -> Path | PackedRuntimeFile | None:
+    from ..user_space import kept_files
+
     if directory == "client_outbox":
         return _lookup_monthly_file(paths, directory, name, deadline=deadline)
     if directory not in ("input_receipts", "responses", "requests/terminal") or Path(name).name != name:
         raise ValueError("invalid_runtime_archive_key")
     check_io_deadline(deadline)
     hot = paths.root / directory / name
-    if os.path.lexists(hot):
+    if kept_files.active_ref(hot) is not None:
+        found = kept_files.read_with_stat(hot)
+        if found is not None:
+            return PackedRuntimeFile(found[0])
+    elif os.path.lexists(hot):
         return hot
     if directory == "input_receipts":
         try:
@@ -1004,6 +1010,10 @@ def _segment_lookup(paths, db, query, params=()):
 
 def gateway_terminal_packing_policy(paths, *, deadline=None):
     """读取该 owner 最近一次显式发表的分桶与切段参数。"""
+    from ..user_space import kept_files
+
+    if kept_files.is_enabled(paths.root, scope="gateway"):
+        return None
     with _segment_index(paths, deadline=deadline) as db:
         return _segment_lookup(paths, db, "SELECT period,max_bytes FROM policy WHERE id=1")
 
@@ -1016,6 +1026,10 @@ def _release_terminal_loose_root(root, queue):
 
 def start_gateway_terminal_packing(paths, *, deadline, loose_grace_seconds=0.0):
     """在 Gateway 开始受理前初始化终态写口与重启后的散件回收队列。"""
+    from ..user_space import kept_files
+
+    if kept_files.is_enabled(paths.root, scope="gateway"):
+        return
     with _terminal_loose_roots_lock:
         queue = _terminal_loose_roots.get(paths.root)
         seed = queue is None
@@ -1107,6 +1121,10 @@ def _read_row(paths, row, relative, *, stamp_only=False, deadline=None, expected
 
 def lookup_gateway_terminal_segment(paths, directory, name, *, deadline=None, stamp_only=False,
                                     wait_for_index: bool = False):
+    from ..user_space import kept_files
+
+    if kept_files.is_enabled(paths.root, scope="gateway") and not kept_files.has_legacy_archive(paths.root):
+        return None
     relative = "/".join(_key(directory, name))
     with _segment_index(paths, deadline=deadline, wait_for_index=wait_for_index) as db:
         row = _segment_lookup(paths, db, _ROW, (directory, name))
@@ -2096,6 +2114,13 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
                 directory = directories[idx]
                 if not pending:
                     if finished:
+                        idx += 1
+                        cursor, finished = {}, False
+                        continue
+                    from ..user_space import kept_files as _kept_mod
+
+                    dir_path = paths.root.joinpath(*directory.split("/"))
+                    if _kept_mod.active_dir(dir_path) is not None and not dir_path.is_dir():
                         idx += 1
                         cursor, finished = {}, False
                         continue

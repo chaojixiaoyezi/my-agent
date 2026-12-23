@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import math
 import os
@@ -313,6 +314,13 @@ def _cursor_source(path, paths, request_id):
         with _request_progress_source(paths, request_id) as source:
             yield source
     else:
+        from .progress_reader import snapshot_inmem_chunk_for_path
+
+        inmem = snapshot_inmem_chunk_for_path(path)
+        if inmem is not None:
+            with io.BytesIO(inmem[0]) as handle:
+                yield handle, inmem[1]
+            return
         with _open_chunk_file(path) as handle:
             yield handle, os.fstat(handle.fileno())
 

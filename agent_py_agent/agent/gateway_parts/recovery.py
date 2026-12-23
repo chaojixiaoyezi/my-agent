@@ -574,6 +574,8 @@ def _deferred_closeout_moot(paths: GatewayPaths, request_path: Path, payload: di
 
 
 def _ensure_recovery_dirs(paths: GatewayPaths) -> None:
+    from ..user_space import kept_files
+
     for folder in (
         paths.inbox,
         paths.processing,
@@ -582,7 +584,8 @@ def _ensure_recovery_dirs(paths: GatewayPaths) -> None:
         paths.terminal,
         paths.responses,
     ):
-        folder.mkdir(parents=True, exist_ok=True)
+        if kept_files.active_dir(folder) is None:
+            folder.mkdir(parents=True, exist_ok=True)
 
 
 def _recover_and_release_actor(paths, request_path, payload, context, operation, *, operation_scope=nullcontext):
@@ -1550,8 +1553,12 @@ class _TerminalResponseAlreadyPacked(Exception):
 
 def publish_terminal_response_projection(paths: GatewayPaths, request_id: str, projection: dict) -> None:
     """只补写规范终答的派生结果。相同热件/冷件不可因重放获得新时间戳。"""
+    from ..user_space import kept_files
+
     path = gateway_response_path(paths, request_id)
-    if os.path.lexists(path) or (paths.receipt_archive / "segments").is_dir():
+    is_kept = kept_files.active_ref(path) is not None
+    has_archive = kept_files.has_legacy_archive(paths.root) if is_kept else (paths.receipt_archive / "segments").is_dir()
+    if (kept_files.exists(path) if is_kept else os.path.lexists(path)) or has_archive:
         report = read_json_snapshot(path, trusted_root=paths.root, deadline=gateway_cleanup_deadline())
         if isinstance(report.source_error, (json.JSONDecodeError, UnicodeDecodeError)):
             repair_incomplete_terminal_projection(paths.root, path, projection)
@@ -1564,7 +1571,7 @@ def publish_terminal_response_projection(paths: GatewayPaths, request_id: str, p
             return
     def update(current):
         # 821 两个正规写者读到未发布：第二个落锁时，第一份可能已留热或已清退为冷件。
-        if not current and (paths.receipt_archive / "segments").is_dir():
+        if not current and (kept_files.has_legacy_archive(paths.root) if is_kept else (paths.receipt_archive / "segments").is_dir()):
             from .runtime_file_retention import lookup_gateway_terminal_segment
 
             raw = lookup_gateway_terminal_segment(paths, "responses", path.name, deadline=gateway_cleanup_deadline())
@@ -1575,9 +1582,10 @@ def publish_terminal_response_projection(paths: GatewayPaths, request_id: str, p
     try:
         update_json_file_atomic(path, update, deadline=gateway_cleanup_deadline())
     except _TerminalResponseAlreadyPacked:
-        from .io import release_moved_lock_sidecar
+        if not is_kept:
+            from .io import release_moved_lock_sidecar
 
-        release_moved_lock_sidecar(path)
+            release_moved_lock_sidecar(path)
 
 
 def _update_terminal_marker(marker, merge, *, deadline):
@@ -1709,7 +1717,10 @@ def mark_gateway_terminal_projection_complete(
         }
 
     completed = _update_terminal_marker(marker, complete, deadline=gateway_cleanup_deadline())
-    if (token and canonical_report.payload.get("terminal_segment_generation") == token
+    from ..user_space import kept_files as _kept_mod
+
+    if (not _kept_mod.is_enabled(paths.root, scope="gateway")
+            and token and canonical_report.payload.get("terminal_segment_generation") == token
             and not completed["settlement_pending"] and not closeout_pending):
         from .runtime_file_retention import (
             gateway_terminal_packing_policy,
@@ -1880,7 +1891,30 @@ def _required_terminal_stamp(path):
 # use an explicit zero stamp so marker validation fails closed without raising in the hot loop.
 # 函数用途: 返回投影文件的大小与纳秒修改时间，用于低成本发现丢失或外部改写。
 def _terminal_projection_file_stamp(path: Path) -> dict[str, int]:
+    from ..user_space import kept_files
+
     check_io_deadline(gateway_cleanup_deadline())
+    if kept_files.active_ref(path) is not None:
+        found = kept_files.read_with_stat(path)
+        if found is not None:
+            return {"size": int(found[1].st_size), "mtime_ns": int(found[1].st_mtime_ns)}
+        if path.parent.name in ("terminal", "done", "failed") and path.parent.parent.name == "requests":
+            root, directory = path.parent.parent.parent, f"requests/{path.parent.name}"
+        elif path.parent.name == "responses":
+            root, directory = path.parent.parent, "responses"
+        else:
+            return {"size": 0, "mtime_ns": 0}
+        if path.suffix == ".json" and kept_files.has_legacy_archive(root):
+            try:
+                stamp = lookup_sealed_terminal_stamp(gateway_paths_from_root(root), directory, path.name,
+                                                     deadline=gateway_cleanup_deadline())
+            except (DataCorruptionError, ValueError, FileNotFoundError, PermissionError) as exc:
+                raise _TerminalStampUnavailable(path) from exc
+            if stamp is not None:
+                if not _valid_terminal_stamp(stamp):
+                    raise _TerminalStampUnavailable(path) from None
+                return stamp
+        return {"size": 0, "mtime_ns": 0}
     try:
         stat = path.stat()
     except FileNotFoundError:
@@ -3396,19 +3430,27 @@ def _publish_gateway_failure_response(
 ) -> None:
     request_path = context["request_path"]
     payload = context["payload"]
+    from ..user_space import kept_files
+
     request_id = request_path.stem
     response_path = gateway_response_path(paths, request_id)
-    if not response_path.exists():
+    has_response = (
+        kept_files.exists(response_path)
+        if kept_files.active_ref(response_path) is not None
+        else response_path.exists()
+    )
+    if not has_response:
         write_json_file_atomic(response_path, response)
     append_gateway_history_once(paths, response)
     # #4: recovery 失败也向 chunks 流写终态事件(对齐 会话运行时 TurnAborted)——纯 chunks
     # 消费者(rich TUI 等)收到即复位, 不依赖 response 文件轮询。
     try:
         from .paths import claimed_request_chunk_path
+        from .progress_reader import is_inmem_gateway_chunk_path
         from .stream_writer import write_chunk_event
 
         chunk_path = claimed_request_chunk_path(request_path, request_id)
-        if chunk_path.exists() or chunk_path.parent.exists():
+        if is_inmem_gateway_chunk_path(chunk_path) is not None or chunk_path.exists() or chunk_path.parent.exists():
             write_chunk_event(
                 chunk_path,
                 {
@@ -4268,10 +4310,12 @@ def _same_terminal_response(paths, request_id, left, right) -> bool:
 
 def gateway_terminal_response_projection(paths, request_id, response):
     """流文件位置是由请求和终态目录推导的展示字段。"""
+    from .progress_reader import has_inmem_chunk
+
     projection = dict(response)
     projection.pop("chunk_stream_path", None)
     target = _terminal_chunk_target(paths, request_id, response)
-    if target.is_file():
+    if not has_inmem_chunk(paths.root, request_id) and target.is_file():
         projection["chunk_stream_path"] = str(target)
     return projection
 
@@ -4290,10 +4334,14 @@ def repair_gateway_chunk_projection(
     *,
     turn_locked: bool = False,
 ) -> Path | None:
+    from .progress_reader import has_inmem_chunk
+
     deadline = gateway_cleanup_deadline()
     check_io_deadline(deadline)
     source = gateway_chunk_path(paths, request_id)
     target = _validated_terminal_chunk_target(paths, request_id, terminal_response)
+    if has_inmem_chunk(paths.root, request_id):
+        return None
     source_version, target_version = versions = (_chunk_path_version(source), _chunk_path_version(target))
     if source_version is None:
         _forget_chunk_comparison(source, target)

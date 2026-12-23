@@ -145,10 +145,20 @@ def verified_bot_request(agent, request, thread_id, policy):
     constraints = bot_execution_constraints(home, (policy.get("budgets") or {}).get("max_tool_calls"), readonly)
     if policy.get("bot_execution_policy") != constraints:
         raise HostAPIError("BOT_TOOL_DENIED", 403)
+    from ..user_space import kept_files
+
     validate_opaque_id(request.get("id"), kind="request")
     parts = (*paths["gateway_workspace"].resolve().relative_to(home.home_dir).parts,
              "input_receipts", request["id"] + ".json")
-    receipt = strict_json(read_bytes_beneath(home.home_dir, parts, max_bytes=4 * 1024 * 1024), 4 * 1024 * 1024)
+    receipt_path = home.home_dir.joinpath(*parts)
+    if kept_files.active_ref(receipt_path) is not None:
+        try:
+            raw_receipt = kept_files.read(receipt_path)
+        except FileNotFoundError:  # absent: missing kept input receipt falls back to disk/archive check
+            raw_receipt = read_bytes_beneath(home.home_dir, parts, max_bytes=4 * 1024 * 1024)
+    else:
+        raw_receipt = read_bytes_beneath(home.home_dir, parts, max_bytes=4 * 1024 * 1024)
+    receipt = strict_json(raw_receipt, 4 * 1024 * 1024)
     prepared = receipt.get("prepared_request", {})
     if (receipt.get("schema_version") not in {"gateway_input_receipt.v2", "gateway_input_receipt.v3"}
             or receipt.get("request_id") != request["id"] or prepared.get("id") != request["id"]

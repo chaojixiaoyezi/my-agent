@@ -43,16 +43,18 @@ def test_receipt_read_preserves_reported_lock_errno(tmp_path, monkeypatch):
 
 
 def test_receipt_read_disk_fault_is_still_reported_as_io_error(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import io as gateway_io
+
     paths = _receipts(tmp_path, ["consumed"])
     fault_path = delivery.gateway_input_receipt_path(paths, "receipt-000")
-    read = Path.read_bytes
+    raw_read = gateway_io._read_raw_file_bytes
 
     def fail_receipt_read(path):
-        if path == fault_path:
+        if Path(path) == fault_path:
             raise OSError(errno.EIO, "test receipt read failure")
-        return read(path)
+        return raw_read(path)
 
-    monkeypatch.setattr(Path, "read_bytes", fail_receipt_read)
+    monkeypatch.setattr(gateway_io, "_read_raw_file_bytes", fail_receipt_read)
     summary = delivery.reconcile_gateway_input_receipts(paths, object())
     assert summary["errors"] == 1 and summary["deferred_busy"] == summary["quarantined"] == 0
     with pytest.raises(delivery.GatewayInputReconcileUnsettledError):

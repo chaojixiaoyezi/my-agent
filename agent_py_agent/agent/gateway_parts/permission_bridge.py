@@ -162,10 +162,33 @@ def _approval_sweep_page(root: Path, *, command_root: bool = False) -> list[Path
 
 
 def _legacy_approval_deadline(target: Path, receipt: Mapping[str, object]) -> float | None:
+    from .progress_reader import snapshot_inmem_chunk_for_path
+
     request_id = receipt.get("request_id")
     if not isinstance(request_id, str) or Path(request_id).name != request_id or "\\" in request_id:
         return None
     chunk = target.parent.parent.parent / f"{request_id}.chunks.jsonl"
+    inmem = snapshot_inmem_chunk_for_path(chunk)
+    if inmem is not None:
+        body = inmem[0]
+        tail = body[max(0, len(body) - _APPROVAL_LEGACY_CHUNK_TAIL_BYTES):]
+        inmem_lines = tail.splitlines()
+        if len(body) > len(tail):
+            inmem_lines = inmem_lines[1:]
+        for line in reversed(inmem_lines):
+            try:
+                event = json.loads(line)
+                if not isinstance(event, dict) or event.get("kind") != "permission_requested":
+                    continue
+                value = event.get("permission")
+                if not isinstance(value, dict) or "requested_at" not in value:
+                    continue
+                request = ToolApprovalRequest.from_mapping(value)
+                if (_verified_gateway_decision(request, receipt) is not None
+                        and gateway_permission_decision_path(chunk, request) == target):
+                    return approval_deadline(request)
+            except (TypeError, ValueError, OverflowError, RecursionError):  # keep: malformed chunk event ignored
+                continue
     for candidate in gateway_chunk_path_candidates(chunk):
         try:
             snapshot = read_tail_snapshot_beneath(

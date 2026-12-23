@@ -17,6 +17,7 @@ import hashlib
 import json
 import logging
 import os
+import sqlite3
 import stat
 import sys
 import threading
@@ -32,7 +33,6 @@ from pathlib import Path
 from typing import Literal
 
 from ..common import nofollow_fs
-from ..common.bounded_read import read_at_most
 from ..common.fast_dataclass import fast_frozen
 from ..common.json_io import (
     _descriptor_matches_lock_path,
@@ -76,6 +76,17 @@ except ImportError:  # pragma: no cover - POSIX import guard.
     msvcrt = None
 
 _path_lock = path_thread_lock
+_KEPT_FILES_MOD = None
+
+
+def _kept_files():
+    global _KEPT_FILES_MOD
+    if _KEPT_FILES_MOD is None:
+        from ..user_space import kept_files as mod
+        _KEPT_FILES_MOD = mod
+    return _KEPT_FILES_MOD
+
+
 _O_DIRECTORY = int(os.__dict__.get("O_DIRECTORY", 0))
 _O_NOFOLLOW = int(os.__dict__.get("O_NOFOLLOW", 0))
 _O_NONBLOCK = int(os.__dict__.get("O_NONBLOCK", 0))
@@ -120,6 +131,8 @@ class _LockDescriptorHandle:
 
     def __exit__(self, exc_type=None, exc=None, tb=None) -> None:
         self.close()
+
+
 GATEWAY_REQUEST_FINGERPRINT_SCHEMA = "gateway_request_fingerprint.v1"
 _GATEWAY_REQUEST_FINGERPRINT_KEYS = (
     "kind",
@@ -288,24 +301,27 @@ def write_json_file_atomic(
             write_stage("validate")
         current, _readable, _raw, _version = _read_json_dict_unlocked_report(path)
         require_schema_generation(current)
+        kept = _kept_files()
+        is_kept = kept.active_ref(path) is not None
         if (prepared_path is not None or gateway_initial_write_path.get() == path) and (
-            _version is not None or (os.name == "nt" and os.path.lexists(path))
+            _version is not None or (kept.exists(path) if is_kept else (os.name == "nt" and os.path.lexists(path)))
         ):
             raise GatewayInitialWriteConflict(path)
         check_io_deadline(deadline)
-        from .recovery_pending_index import record_canonical_change
+        if not is_kept:
+            from .recovery_pending_index import record_canonical_change
 
-        armed = _armed_request_deadline() if blocking else None
-        if armed is not None and (armed.http or armed.cleanup):
-            armed_deadline = _effective_request_lock_deadline(armed)
-            projection_deadline = armed_deadline if deadline is None else min(armed_deadline, deadline)
-            try:
-                record_canonical_change(path, blocking=blocking, deadline=projection_deadline)
-            except BlockingIOError as error:
-                # 原 SQLite 写事务尚未提交并已退出，canonical 写入尚未进入。
-                raise GatewayLockDeadlineExpired() from error
-        else:
-            record_canonical_change(path, blocking=blocking, deadline=deadline)
+            armed = _armed_request_deadline() if blocking else None
+            if armed is not None and (armed.http or armed.cleanup):
+                armed_deadline = _effective_request_lock_deadline(armed)
+                projection_deadline = armed_deadline if deadline is None else min(armed_deadline, deadline)
+                try:
+                    record_canonical_change(path, blocking=blocking, deadline=projection_deadline)
+                except BlockingIOError as error:
+                    # 原 SQLite 写事务尚未提交并已退出，canonical 写入尚未进入。
+                    raise GatewayLockDeadlineExpired() from error
+            else:
+                record_canonical_change(path, blocking=blocking, deadline=deadline)
         with _ready_projection_scope(path, payload, blocking=blocking, deadline=deadline, after_ready=ready.callback,
                                      directory_before=directory_before):
             # 先完成两种索引的可恢复登记，再标记进入 canonical 写入。
@@ -324,6 +340,9 @@ def write_json_file_atomic(
             try:
                 if prepared_path is None:
                     write_private_json_file_atomic_no_newline_unlocked(path, payload, sort_keys=sort_keys, **options)
+                elif is_kept:
+                    kept.write(path, prepared_path.read_bytes())
+                    _unlink_tmp_file(prepared_path)
                 else:
                     # 首次发布的私有文件已经刷盘，仍通过原事务核对目标、代次和截止时间。
                     prepared_path.replace(path)
@@ -353,8 +372,38 @@ def repair_incomplete_terminal_projection(
     else:
         raise ValueError("expected a derived gateway terminal record")
     deadline = gateway_cleanup_deadline()
-    parents = []
     check_io_deadline(deadline)
+    kept = _kept_files()
+    if kept.active_ref(path) is not None:
+        with _private_json_lock(path):
+            check_io_deadline(deadline)
+            found = kept.read_with_stat(path)
+            if found is None:
+                raise BlockingIOError("gateway terminal projection moved before repair")
+            try:
+                current = json.loads(found[0])
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                if duplicate is not None:
+                    raise BlockingIOError("gateway terminal projection changed before repair") from exc
+                reason = type(exc).__name__
+            else:
+                if (payload is not None or duplicate is None
+                        or serialize_private_json_no_newline(current) != serialize_private_json_no_newline(duplicate)):
+                    raise BlockingIOError("gateway terminal projection changed before repair")
+                require_schema_generation(current)
+                reason = None
+            check_io_deadline(deadline)
+            if payload is None:
+                kept.remove(path, missing_ok=True)
+            else:
+                require_schema_generation(payload)
+                kept.write(path, serialize_private_json_no_newline(payload).encode("utf-8"))
+        if reason:
+            logging.getLogger(__name__).warning(
+                "GATEWAY_TERMINAL_PROJECTION_REBUILT artifact=%s reason=%s", kind, reason,
+            )
+        return
+    parents = []
     os.close(open_directory_beneath(root, parts[:-1], observations=parents, require_dir_fd=True))
     with _private_json_lock(path):
         check_io_deadline(deadline)
@@ -447,7 +496,17 @@ def read_json_file_report(path: Path, *, context: str = "gateway.json.read", blo
     check_io_deadline(deadline)
     archive_budget = {} if deadline is None else {"deadline": deadline}
     try:
-        if not path.exists():
+        kept = _kept_files()
+        if kept.active_ref(path) is not None:
+            try:
+                raw = kept.read(path)
+            except FileNotFoundError:
+                archived = lookup_gateway_receipt_bytes(path, no_repair=True, **archive_budget)
+                if archived is None:
+                    return GatewayJsonReadReport({})
+                raw = archived
+            payload = json.loads(raw)
+        elif not path.exists():
             archived = lookup_gateway_receipt_bytes(path, no_repair=True, **archive_budget)
             if archived is None:
                 return GatewayJsonReadReport({})
@@ -472,7 +531,7 @@ def read_json_file_report(path: Path, *, context: str = "gateway.json.read", blo
         #   识别：锁忙（含身份核对重试耗尽）要保持“可重试的锁失败”语义，调用方按锁失败处理，
         #   不能当成数据损坏；load_error 仍带上诊断，其余只认 load_error 的调用方行为不变。
         return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context), lock_busy=True, source_error=exc)
-    except (OSError, DataCorruptionError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+    except (OSError, sqlite3.Error, DataCorruptionError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context),
                                      transient=_transient_read_failure(exc), source_error=exc)
     check_io_deadline(deadline)
@@ -510,23 +569,33 @@ def _transient_read_failure(exc: BaseException) -> bool:
 def read_json_snapshot(path: Path, *, context: str = "gateway.json.snapshot", trusted_root: Path | None = None,
                        deadline: float | None = None, wait_for_archive_index: bool = False) -> GatewayJsonReadReport:
     check_io_deadline(deadline)
-    path = Path(os.path.abspath(path))
-    root = Path(path.anchor) if trusted_root is None else Path(os.path.abspath(trusted_root))
-    try:
-        parts = path.relative_to(root).parts
+    kept = _kept_files()
+    if kept.active_ref(path) is not None:
         try:
-            raw = read_bytes_beneath(root, parts)
-        except nofollow_fs.NoFollowPathError as exc:
-            # 普通读取只打开一次目录链；仅对安全叶的原子替换交错使用原严格重验。
-            if not exc.transient_open_race or not nofollow_fs._supports_dir_fd():
-                raise
-            raw = read_bytes_beneath(root, parts, snapshot_retries=2)
-    except FileNotFoundError:
-        raw = None
-    except (OSError, ValueError) as exc:
-        return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context),
-                                     lock_busy=isinstance(exc, BlockingIOError),
-                                     transient=_transient_read_failure(exc), source_error=exc)
+            found = kept.read_with_stat(path)
+            raw = None if found is None else found[0]
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context),
+                                         lock_busy=isinstance(exc, BlockingIOError),
+                                         transient=_transient_read_failure(exc), source_error=exc)
+    else:
+        path = Path(os.path.abspath(path))
+        root = Path(path.anchor) if trusted_root is None else Path(os.path.abspath(trusted_root))
+        try:
+            parts = path.relative_to(root).parts
+            try:
+                raw = read_bytes_beneath(root, parts)
+            except nofollow_fs.NoFollowPathError as exc:
+                # 普通读取只打开一次目录链；仅对安全叶的原子替换交错使用原严格重验。
+                if not exc.transient_open_race or not nofollow_fs._supports_dir_fd():
+                    raise
+                raw = read_bytes_beneath(root, parts, snapshot_retries=2)
+        except FileNotFoundError:  # absent: live hot file does not exist; fall through to sealed archive lookup
+            raw = None
+        except (OSError, ValueError) as exc:
+            return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context),
+                                         lock_busy=isinstance(exc, BlockingIOError),
+                                         transient=_transient_read_failure(exc), source_error=exc)
     check_io_deadline(deadline)
     if raw is None:
         archive_budget = {} if deadline is None else {"deadline": deadline}
@@ -619,6 +688,8 @@ def update_json_file_atomic(
     check_io_deadline(deadline)
     ready = ExitStack()
     directory_before = pending_ready_directory_stamp(path)
+    kept = _kept_files()
+    is_kept = kept.active_ref(path) is not None
     with _locked_json_path(path, blocking=blocking):
         check_io_deadline(deadline)
         current, current_readable, raw_text, read_version = _read_json_dict_unlocked_report(
@@ -633,7 +704,7 @@ def update_json_file_atomic(
             not force_write
             and current_readable
             and _serialized_matches(updated, raw_text)
-            and _skip_write_is_safe(path, read_version)
+            and (is_kept or _skip_write_is_safe(path, read_version))
         ):
             check_io_deadline(deadline)
             return updated
@@ -690,6 +761,21 @@ def _skip_write_is_safe(path: Path, read_version: os.stat_result | None) -> bool
 def _read_json_dict_unlocked_report(
     path: Path, *, require_existing: bool = False,
 ) -> tuple[dict, bool, str, os.stat_result | None]:
+    kept = _kept_files()
+    if kept.active_ref(path) is not None:
+        try:
+            raw_text = kept.read(path).decode("utf-8")
+        except FileNotFoundError:
+            if require_existing:
+                raise FileNotFoundError(path) from None
+            return {}, False, "", None
+        try:
+            current = json.loads(raw_text)
+        except json.JSONDecodeError:
+            return {}, False, "", None
+        if not isinstance(current, dict):
+            return {}, False, raw_text, None
+        return current, True, raw_text, None
     after: os.stat_result | None = None
     raw_text = ""
     try:
@@ -1073,6 +1159,31 @@ def _private_json_lock(path: Path, *, blocking: bool = True):
 def _locked_json_path(path: Path, *, blocking: bool = True, category=None):
     from ..concurrency.lock_order import category_for_path, check_order, ordered_lock
 
+    if _kept_files().active_ref(path) is not None or (
+        len(path.parts) >= 3
+        and path.parts[-2] in ("turn_transitions", "terminal_replays")
+        and _kept_files().is_enabled(Path(*path.parts[:-2]), scope="gateway")
+    ):
+        handle = path_thread_lock(path)
+        level = category_for_path(path, category)
+        armed = _armed_request_deadline() if blocking else None
+        if armed is None:
+            with ordered_lock(level, handle.lock, blocking=blocking, observed_path=path) as acquired:
+                if not acquired:
+                    raise BlockingIOError("original_file_transition_busy")
+                with _held_gateway_lock():
+                    yield
+            return
+        with _scoped_commit_deadline(armed):
+            deadline = _effective_request_lock_deadline(armed)
+            _check_http_lock_deadline(armed, deadline)
+            with ordered_lock(level, handle.lock, blocking=True, observed_path=path, deadline_s=deadline) as acquired:
+                if not acquired:
+                    raise GatewayLockDeadlineExpired()
+                _check_http_lock_deadline(armed, deadline)
+                with _held_gateway_lock():
+                    yield
+        return
     if not blocking:
         with try_locked_file_transition(path, category=category) as acquired:
             if not acquired:
@@ -1159,6 +1270,26 @@ def try_locked_file_transition(path: Path, *, category=None, create: bool = True
         yield False
         return
     thread_acquired = time.monotonic_ns() if thread_started is not None else None
+    is_kept_turn_lock = (
+        len(path.parts) >= 3
+        and path.parts[-2] in ("turn_transitions", "terminal_replays")
+        and _kept_files().is_enabled(Path(*path.parts[:-2]), scope="gateway")
+    )
+    if _kept_files().active_ref(path) is not None or is_kept_turn_lock:
+        record_lock_timing(level, "thread", thread_started, thread_acquired)
+        try:
+            if not is_kept_turn_lock and not create and not _kept_files().exists(path):
+                yield False
+                return
+            note_acquired(level, id(handle.lock), try_acquire=True)
+            try:
+                with _held_gateway_lock():
+                    yield True
+            finally:
+                note_released(id(handle.lock))
+        finally:
+            handle.lock.release()
+        return
     file_started = lock_wait_start("file")
     file_acquired = None
     file_handle = None
@@ -1247,6 +1378,7 @@ def gateway_lock_retirement_scope(paths: GatewayPaths, lifecycle, *, recheck_inv
 
 def gateway_startup_retirement_scope(paths: GatewayPaths, lifecycle, *, recheck_inventory):
     """启动阶段只登记清单；本代就绪后才由宿主显式启动复核。"""
+    _kept_files().enable_gateway_on_startup(paths.root)
     return _lock_retirement_scope(paths, lifecycle, recheck_inventory, None)
 
 
@@ -1434,6 +1566,8 @@ def _turn_birth_gate(transition):
 
 
 def retire_gateway_turn_transition(paths: GatewayPaths, request_id: str) -> bool:
+    if _kept_files().is_enabled(paths.root, scope="gateway"):
+        return False
     turn = _TURN_LOCK.get()
     if (turn is None or turn.paths != paths or turn.request_id != request_id or turn.owner_thread != threading.get_ident()
             or not gateway_lock_writers_drained(paths)):
@@ -2033,7 +2167,8 @@ def gateway_response_path(paths: GatewayPaths, request_id: str) -> Path:
 #   新增别的锁目录要同步加进来。清理只删孤儿（见 cleanup_orphan_lock_files），活锁与在用文件不动。
 # 函数用途: 列出会积累锁 sidecar 的 Gateway 目录，供周期清理。
 def gateway_lock_sidecar_dirs(paths: GatewayPaths) -> tuple[Path, ...]:
-    return (
+    kept = _kept_files()
+    candidates = (
         paths.inbox,
         paths.processing,
         paths.done,
@@ -2044,6 +2179,7 @@ def gateway_lock_sidecar_dirs(paths: GatewayPaths) -> tuple[Path, ...]:
         paths.root / "client_outbox",
         paths.root / "control_operations",
     )
+    return tuple(folder for folder in candidates if kept.active_dir(folder) is None)
 
 
 # LLM: 队列计数只投影目录事实，不读取请求或参与准入；scandir 复用目录类型，避免逐文件 stat 抢占状态线程。
@@ -2052,6 +2188,7 @@ def gateway_request_counts(
     paths: GatewayPaths, *, include_archives: bool = False, require_readable: bool = False,
     count_directory: Callable[[Path], int] | None = None,
 ) -> dict[str, int]:
+    kept = _kept_files()
 
     # LLM: 保持只计 JSON 普通文件的原语义；有界迭代，不把队列正文或所有 Path 常驻内存。
     # 函数用途: 一次目录遍历计数，避免高并发时重复释放和争抢 GIL。
@@ -2059,6 +2196,8 @@ def gateway_request_counts(
         try:
             if count_directory is not None:
                 return count_directory(path)
+            if kept.active_dir(path) is not None:
+                return len(kept.listing(path, "*.json"))
             with os.scandir(path) as entries:
                 return sum(1 for item in entries if item.name.endswith(".json") and item.is_file())
         except OSError:
@@ -2419,9 +2558,11 @@ def write_gateway_request_once(paths: GatewayPaths, payload: dict, *, commit_tra
     if created:
         from .request_event_hub import notify_committed
         notify_committed(paths, request_id, "written", payload=payload)
+    kept = _kept_files()
     for folder in (paths.inbox, paths.processing, paths.done, paths.failed):
         candidate = folder / f"{request_id}.json"
-        if candidate.is_file():
+        present = kept.exists(candidate) if kept.active_ref(candidate) is not None else candidate.is_file()
+        if present:
             return candidate, created
     return gateway_response_path(paths, receipt.request_id), created
 

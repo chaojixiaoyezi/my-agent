@@ -8,6 +8,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import sqlite3
 import stat
 import threading
 import time
@@ -37,6 +38,17 @@ from .nofollow_fs import (
     sync_held_directory,
 )
 from .value_parsing import decode_json_document
+
+_KEPT_FILES_MOD = None
+
+
+def _kept_files():
+    global _KEPT_FILES_MOD
+    if _KEPT_FILES_MOD is None:
+        from ..user_space import kept_files as mod
+        _KEPT_FILES_MOD = mod
+    return _KEPT_FILES_MOD
+
 
 _O_BINARY = int(os.__dict__.get("O_BINARY", 0))
 _O_NOFOLLOW = int(os.__dict__.get("O_NOFOLLOW", 0))
@@ -219,14 +231,18 @@ def read_json_object_report(
     """Read a JSON object and preserve a model-visible error for malformed files."""
 
     try:
-        # 3.14t：普通路径直接用原始 FD 二进制一次读完，不新建 TextIOWrapper / io.BufferedReader。
-        raw = _read_raw_file_bytes(path) if isinstance(path, (str, os.PathLike)) else path.read_bytes()
+        kept = _kept_files() if isinstance(path, Path) else None
+        if kept is not None and kept.active_ref(path) is not None:
+            raw = kept.read(path)
+        else:
+            # 3.14t：普通路径直接用原始 FD 二进制一次读完，不新建 TextIOWrapper / io.BufferedReader。
+            raw = _read_raw_file_bytes(path) if isinstance(path, (str, os.PathLike)) else path.read_bytes()
         payload = decode_json_document(raw)
         if parse_nested_string and isinstance(payload, str):
             payload = json.loads(payload)
     except FileNotFoundError:
         return JsonObjectReadReport({})
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+    except (OSError, sqlite3.Error, json.JSONDecodeError, UnicodeDecodeError) as exc:
         return JsonObjectReadReport({}, _json_object_load_error(path, exc, context))
     if isinstance(payload, dict):
         return JsonObjectReadReport(payload)
@@ -270,16 +286,8 @@ def write_text_file_atomic(path: Path, content: str) -> None:
     """原子写任意文本:temp+replace,与 JSON 原子写同一把 per-path 锁。
     LocalStore blob 等"半写即损坏"的内容写入统一走这里(体检实锤:records
     的 write_text 非原子,崩溃可留半截内容文件)。"""
-    tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
-    replaced = False
     with _locked_json_path(path):
-        try:
-            _write_stage_text_default_mode(tmp, content)
-            _replace_with_retry(tmp, path)
-            replaced = True
-        finally:
-            if not replaced:
-                _unlink_tmp_file(tmp)
+        _atomic_write_text_unlocked(path, content)
 
 
 def write_text_file_atomic_unlocked(path: Path, content: str) -> None:
@@ -300,6 +308,10 @@ def write_json_file_atomic(path: Path, payload: object, *, sort_keys: bool = Tru
 def write_json_file_atomic_unlocked(path: Path, payload: object, *, sort_keys: bool = True) -> None:
     """temp+replace 原子写,但【不】自己取 per-path 锁。"""
 
+    kept = _kept_files()
+    if kept.active_ref(path) is not None:
+        kept.write(path, (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=sort_keys) + "\n").encode("utf-8"))
+        return
     _atomic_write_text_unlocked(
         path,
         json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=sort_keys) + "\n",
@@ -409,6 +421,10 @@ def _jsonl_load_error(path: Path, exc: BaseException, context: str, *, line_no: 
 
 def _atomic_write_text_unlocked(path: Path, content: str) -> None:
     """temp+replace 原子写文本,不自取锁(调用方已持 _locked_json_path,锁不可重入)。"""
+    kept = _kept_files()
+    if kept.active_ref(path) is not None:
+        kept.write(path, _encode_text(content))
+        return
     tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
     replaced = False
     try:
@@ -437,6 +453,11 @@ def write_private_text_file_atomic_unlocked(
     preserve_bytes: bool = False,
     durable: bool = True,
 ) -> None:
+    kept = _kept_files()
+    if kept.active_ref(path) is not None:
+        data = (_encode_text(content, newline="", errors="surrogateescape") if preserve_bytes else _encode_text(content))
+        kept.write(path, data)
+        return
     tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
     replaced = False
     try:
@@ -604,6 +625,14 @@ def write_private_json_file_atomic_no_newline_unlocked(
     replace_once: bool = False, durable: bool = False, commit_barrier=None,
 ) -> None:
     check_io_deadline(deadline)
+    kept = _kept_files()
+    if kept.active_ref(path) is not None:
+        data = _encode_text(serialize_private_json_no_newline(payload, sort_keys=sort_keys))
+        check_io_deadline(deadline)
+        kept.write(path, data)
+        if durable and commit_barrier is not None:
+            commit_barrier(path)
+        return
     content = serialize_private_json_no_newline(payload, sort_keys=sort_keys) if deadline is not None else None
     check_io_deadline(deadline)
     tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
@@ -1211,7 +1240,16 @@ def path_thread_lock(path: Path) -> _PathLock:
         return handle
 
 
+def _is_kept_gateway_lock_only_path(path: Path) -> bool:
+    parts = path.parts
+    if len(parts) < 3 or parts[-2] not in ("turn_transitions", "terminal_replays"):
+        return False
+    return _kept_files().is_enabled(Path(*parts[:-2]), scope="gateway")
+
+
 def _path_lock_key(path: Path) -> tuple[int, int, str] | str:
+    if _kept_files().active_ref(path) is not None or _is_kept_gateway_lock_only_path(path):
+        return os.path.abspath(os.fspath(path))
     # 保留 Windows 实际大小写/挂载点及非常规路径的原解析；文件夹存在时用 (父目录 dev, ino, 文件名) 而不做 realpath。
     if os.name == "nt" or path.name in ("", ".", ".."):
         return str(path.resolve())
@@ -1327,6 +1365,9 @@ def _locked_json_path(path: Path, *, blocking: bool = True, birth_commit: Callab
         if not acquired:
             reason = "共享文件线程锁繁忙" if deadline_s is None else "共享文件线程锁取锁超时"
             raise BlockingIOError(reason)
+        if _kept_files().active_ref(path) is not None or _is_kept_gateway_lock_only_path(path):
+            yield
+            return
         options = {} if birth_commit is None else {"birth_commit": birth_commit}
         if level is not None:
             options["category"] = level

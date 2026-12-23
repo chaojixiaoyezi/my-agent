@@ -17,6 +17,7 @@ from ..contracts.pack_handoff import PENDING_PACK_HANDOFF
 from ..io.sqlite_scope import sqlite_owner_lane
 from ..local_storage.segment_store import SegmentStore
 from ..local_storage.stream_frames import SegmentError
+from . import kept_files as kept_store
 from . import owner_state as state
 from . import run_dir_pack as runs
 from . import task_record_pack as tasks
@@ -292,6 +293,8 @@ def _sources(db):
 
 
 def has_rows(db):
+    if kept_store.has_kept_rows(db):
+        return True
     rows, segments = _sources(db)
     return rows and (segments or db.execute('SELECT 1 FROM fr_namespace LIMIT 1').fetchone() is not None)
 
