@@ -38,6 +38,7 @@ from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.agent.settings.model_profiles import execute_model_profile_operation
 from agent_py_agent.agent.turn_end import normalize_turn_end_reason, result_turn_end_reason
 from agent_py_agent.cli.chat_parts.tui_worker_paths import _gateway_outcome
+from agent_py_agent.tests.kept_helpers import kept_json
 from agent_py_agent.tests.test_model_profiles import add
 
 _ALLOWED_ASSISTANT_METADATA_KEYS = frozenset(
@@ -131,7 +132,7 @@ def _enqueue_and_run_quota_turn(
     write_json_file_atomic(paths.inbox / f"{request_id}.json", payload)
     processed = _process_gateway_requests(agent, paths)
     assert processed == 1
-    return json.loads((paths.responses / f"{request_id}.json").read_text(encoding="utf-8"))
+    return kept_json(paths.responses / f"{request_id}.json")
 
 
 def test_evidence_c_quota_cut_dto_persists_unfinished_and_never_titles_turn_completed() -> None:

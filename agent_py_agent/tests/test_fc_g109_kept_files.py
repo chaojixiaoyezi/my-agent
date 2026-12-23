@@ -71,8 +71,6 @@ def test_file_and_db_modes_have_identical_behavior(tmp_path, monkeypatch, use_db
     monkeypatch.setattr(kept_files, "_WRITABLE_PROCESS", use_db)
     if use_db:
         kept_files.enable_root(root, scope="gateway")
-    else:
-        monkeypatch.setattr(kept_files, "_WRITABLE_PROCESS", False)
     try:
         receipt_path = root / "input_receipts" / "req-1.json"
         marker_path = root / "projection_state" / "terminal_complete" / "req-1.json"
@@ -145,6 +143,7 @@ def test_file_and_db_modes_have_identical_behavior(tmp_path, monkeypatch, use_db
             assert report.load_error is not None
     finally:
         kept_files.close_connections(root, scope="gateway")
+        scope_ctx.__exit__(None, None, None)
 
 
 def test_concurrent_updates_no_lost_writes_and_multi_family_rollback(tmp_path):

@@ -108,7 +108,7 @@ def test_transient_directory_error_retries_only_that_directory(env, monkeypatch)
 
     def transient(folder):
         visits[folder] += 1
-        if folder == env.paths.responses and visits[folder] == 1:
+        if folder == env.paths.inbox and visits[folder] == 1:
             raise PermissionError("temporary")
         return scan(folder)
 
@@ -116,7 +116,7 @@ def test_transient_directory_error_retries_only_that_directory(env, monkeypatch)
     sweep.tick(now=10_000)
     sweep.tick(now=10_061)
     sweep.close()
-    assert visits[env.paths.responses] == 2
+    assert visits[env.paths.inbox] == 2
     assert visits[env.paths.processing] == 1
 
 

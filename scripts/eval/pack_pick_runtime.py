@@ -31,6 +31,7 @@ from agent_py_agent.agent.gateway_parts import (
     gateway_paths,
     submit_gateway_ask,
 )
+from agent_py_agent.agent.gateway_parts.io import read_json_file
 from agent_py_agent.agent.settings.config_io import set_simple_yaml_raw
 from agent_py_agent.agent.settings.thread_model_selection import thread_model_profile_id
 from scripts.eval.pack_pick_results import judge, judge_packages, usage_fields
@@ -215,7 +216,7 @@ def run_case(agent: object, case: BenchCase) -> list[dict]:
         request_id, _, response_path = submit_gateway_ask(paths, params=GatewayAskParams(
             prompt=case.question["query"], save=False, chat_session_id=session, agent=agent))
         _process_gateway_requests(agent, paths)
-    response = json.loads(response_path.read_text(encoding="utf-8"))
+    response = read_json_file(response_path)
     if response.get("tool_calls"):
         raise RuntimeError("BENCH_TOOL_EXECUTED")
     rows = _case_rows(agent, case, tap, (request_id, thread.thread_id))

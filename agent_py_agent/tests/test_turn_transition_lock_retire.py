@@ -34,6 +34,7 @@ from agent_py_agent.agent.gateway_parts.request_execution import _run_gateway_as
 from agent_py_agent.agent.io.projection_read_error import ProjectionReadUnavailableError
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.tests.kept_helpers import kept_bytes, kept_json, put_kept
 from agent_py_agent.agent.user_space.storage_lanes import (
     StorageLaneBudget,
     StorageLaneRequest,
@@ -244,7 +245,7 @@ def test_unproved_or_in_use_is_left_for_l24(tmp_path, monkeypatch, condition):
                                                "task_id": task, "status": "active"})
         elif condition == "settlement":
             marker = paths.root / "projection_state" / "terminal_complete" / path.name
-            io.update_json_file_atomic(marker, lambda old: {**old, "settlement_pending": True})
+            put_kept(marker, {**kept_json(marker), "settlement_pending": True})
         elif condition == "unconfirmed_actor":
             return SimpleNamespace(done=lambda: False, result=lambda: waits.append("waited"))
         elif condition == "failed_actor":

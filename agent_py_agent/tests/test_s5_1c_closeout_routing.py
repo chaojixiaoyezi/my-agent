@@ -23,6 +23,7 @@ from agent_py_agent.agent.gateway_parts.request_worker import _process_gateway_r
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.cli import gateway_loops
 from agent_py_agent.cli.gateway_loop_backoff import LoopErrorBackoff
+from agent_py_agent.tests.kept_helpers import drop_kept, kept_exists
 
 _SCOPED_USER = "s51c-user"
 _SCOPED_OWNER = f"providers/web/users/{_SCOPED_USER}"
@@ -344,9 +345,9 @@ def test_idle_projection_step_does_constant_fs_work(tmp_path, monkeypatch):
 
     # 派生文件一变，下一拍的已知键审计就发现并补齐（stat 指纹，不等一小时）。
     damaged = request_ids[1]
-    (paths.responses / f"{damaged}.json").unlink()
+    drop_kept(paths.responses / f"{damaged}.json")
     assert repair_gateway_terminal_projections(paths, agent=agent, limit=16) == (1, [])
-    assert (paths.responses / f"{damaged}.json").is_file()
+    assert kept_exists(paths.responses / f"{damaged}.json")
 
     # 每小时完整复核：一小时后每条已确认行的 marker 至少完整重读一次。
     marker_reads.clear()

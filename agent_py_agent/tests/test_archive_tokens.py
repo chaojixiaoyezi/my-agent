@@ -18,6 +18,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from agent_py_agent.tests.kept_helpers import kept_json, kept_text
+
 
 class TestEstimateTokensEdge:
     """测试 token 估算的边界情况。"""

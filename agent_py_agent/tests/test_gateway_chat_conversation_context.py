@@ -112,6 +112,7 @@ from agent_py_agent.agent.task_progress import (
     write_task_progress,
 )
 from agent_py_agent.tests._gateway_history_helpers import context_history, history_source_of
+from agent_py_agent.tests.kept_helpers import kept_exists, kept_json
 from agent_py_agent.tests._tool_runtime_harness import canonical_test_call
 from agent_py_agent.tests.kept_helpers import kept_exists, kept_json, put_kept
 from agent_py_agent.tests.support.home_records import index_rows

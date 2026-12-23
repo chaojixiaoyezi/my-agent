@@ -15,6 +15,7 @@ from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensu
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
 from agent_py_agent.agent.io.readonly_sqlite import ProjectionReadUnavailableError
 from agent_py_agent.agent.runtime_db.recovery_guard import runtime_db_generation_guard
+from agent_py_agent.tests.kept_helpers import kept_bytes
 
 
 def _existing_generation(index):
@@ -133,7 +134,7 @@ def test_cursor_timeout_keeps_successor_and_one_reply_across_restart(tmp_path, m
         )
         recovery._project_recovered_terminal_response(paths, key, True)
         for file in (canonical, paths.responses / canonical.name):
-            evidence[file] = file.read_bytes()
+            evidence[file] = kept_bytes(file)
 
     index = RecoveryPendingIndex(paths.root)
     index.refresh("terminal", paths.terminal, force=True)
@@ -187,4 +188,4 @@ def test_cursor_timeout_keeps_successor_and_one_reply_across_restart(tmp_path, m
         assert complete["caught_up"] and not complete["settlement_pending"]
     assert [json.loads(line)["id"] for line in paths.history.read_bytes().splitlines()] == list(keys)
     assert not list(paths.inbox.glob("*.json")) and not list(paths.processing.glob("*.json"))
-    assert all(file.read_bytes() == data for file, data in evidence.items())
+    assert all(kept_bytes(file) == data for file, data in evidence.items())

@@ -38,6 +38,7 @@ from agent_py_agent.agent.gateway_parts import (
     submit_gateway_ask,
 )
 from agent_py_agent.agent.settings.config import AgentConfig
+from agent_py_agent.tests.kept_helpers import kept_json
 
 _SESSION = "goal-fuse-session"
 
@@ -69,7 +70,7 @@ def _ask(agent, paths, prompt: str) -> dict:
     _request_id, _request_path, response_path = submit_gateway_ask(
         paths, params=GatewayAskParams(prompt=prompt, save=False, chat_session_id=_SESSION, agent=agent))
     _process_gateway_requests(agent, paths)
-    return json.loads(response_path.read_text(encoding="utf-8"))
+    return kept_json(response_path)
 
 
 def _fuse(world) -> tuple[str, int, str]:

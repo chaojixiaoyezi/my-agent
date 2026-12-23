@@ -123,13 +123,17 @@ def _settle_projection_replay(case):
 def _retire_idle_closeout_pools(case):
     _settle_projection_replay(case)
     from agent_py_agent.agent.gateway_parts.gateway_history_index import GatewayHistoryIndex
+    from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
     from agent_py_agent.agent.io.sqlite_pool import held_connections_by_db
     from agent_py_agent.agent.runtime_db.recovery_guard import retire_idle_runtime_connections
+    from agent_py_agent.agent.user_space import kept_files
     from agent_py_agent.tests.test_v13_w4_capability_request_closeout import (
         _retire_idle_gateway_fixture_path,
     )
 
     _retire_idle_gateway_fixture_path(GatewayHistoryIndex(case.paths).path)
+    _retire_idle_gateway_fixture_path(RecoveryPendingIndex(case.paths.root).path)
+    kept_files.close_connections(case.paths.root, scope="gateway")
     guidance = case.agent.conversation_store.guidance.ledger.pending_index().path
     assert held_connections_by_db().get(str(guidance), {}).get("in_use", 0) == 0
     assert retire_idle_runtime_connections(guidance)
