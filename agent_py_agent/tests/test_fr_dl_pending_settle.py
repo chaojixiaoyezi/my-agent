@@ -22,6 +22,7 @@ from agent_py_agent.agent.delivery import (
     DeliveryService,
     ReplyEnvelope,
 )
+from agent_py_agent.agent.io.sqlite_pool import discard_budgeted_writer
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.storage_lanes import (
     StorageLaneBudget,
@@ -232,6 +233,8 @@ def test_serialized_owner_cursor_resumes_bounded_pages_and_then_sleeps(tmp_path)
         case.store.put_if_absent(row)
     tick(case, now, limit=3)
     assert len(case.store.pending()) >= len(rows) - 3
+    case.store.close()
+    kept_files.close_connections(case.home.owner_home_dir, scope='user')
     case.store = GatewayReplyDeliveryStore(case.root)
     case.cursor = json.loads(json.dumps(case.cursor))
     for _ in range(90):
@@ -272,6 +275,7 @@ def test_receipt_written_before_interruption_is_resumed_without_rewriting_it(tmp
         path = case.store._sent_path(row.stable_id)
         proof = path.read_bytes(), path.stat().st_mtime_ns
         assert case.store._pending_path(row.stable_id).is_file()
+    discard_budgeted_writer(case.root / 'pending.sqlite3')
     case.store.close()
     case.store = GatewayReplyDeliveryStore(case.root)
     case.cursor = {}  # previous tick did not publish its cursor at the simulated restart
@@ -318,6 +322,7 @@ def test_projection_uncertainty_keeps_the_same_pending_record(tmp_path, state):
             before = pending.read_bytes()
             with private_projection_connection(case.root / 'pending.sqlite3') as db:
                 db.execute('INSERT INTO intents VALUES (?)', (pending.stem,))
+        discard_budgeted_writer(case.root / 'pending.sqlite3')
     else:
         case.store.put_if_absent(row)
         before = kept_bytes(pending)
