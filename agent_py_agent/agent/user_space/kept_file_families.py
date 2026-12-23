@@ -60,6 +60,13 @@ _DEFAULT_FAMILIES: tuple[KeptFileFamily, ...] = (
         filename_suffix=".json",
         move_group=None,
     ),
+    KeptFileFamily(
+        name="gateway_response",
+        scope="gateway",
+        relative_dir=("responses",),
+        filename_suffix=".json",
+        move_group=None,
+    ),
 )
 
 FAMILIES: Mapping[str, KeptFileFamily] = MappingProxyType({

@@ -949,6 +949,7 @@ def _settle_terminal_queued_input(paths: GatewayPaths, receipt: GatewayInputRece
 
 
 def _commit_consumed_input_locked(paths, receipt):
+    from ..user_space import kept_files
     from .io import _return_inbox_after_receipt, _transient_read_failure
     from .runtime_file_retention import (
         consumed_input_fallback_locked,
@@ -956,6 +957,10 @@ def _commit_consumed_input_locked(paths, receipt):
         write_consumed_gateway_input_locked,
     )
 
+    receipt_path = gateway_input_receipt_path(paths, receipt.request_id)
+    if kept_files.active_ref(receipt_path) is not None:
+        write_json_file_atomic(receipt_path, receipt.to_dict(), durability="state", inbox_paths=paths)
+        return
     policy = gateway_terminal_packing_policy(paths, deadline=gateway_cleanup_deadline())
     failure = None
     try:
@@ -2022,11 +2027,17 @@ def _materialize_prepared_request_locked(
     _validate_prepared_request(receipt)
     archive_deadline = _admission_archive_wait_deadline()
     archive_options = {} if archive_deadline is None else {"archive_wait_deadline": archive_deadline}
+    from ..user_space import kept_files
+
     for folder in (paths.inbox, paths.processing, paths.terminal):
         candidate = folder / f"{receipt.request_id}.json"
         # 终态未知上报原物化失败，不能越过封存终态重新创建 inbox。
-        exists = (gateway_terminal_exists(paths, candidate.name, **archive_options)
-                  if folder == paths.terminal else candidate.is_file())
+        if folder == paths.terminal:
+            exists = gateway_terminal_exists(paths, candidate.name, **archive_options)
+        elif kept_files.active_ref(candidate) is not None:
+            exists = kept_files.exists(candidate)
+        else:
+            exists = candidate.is_file()
         if not exists:
             continue
         report = read_json_file_report(candidate, context="gateway.input_request.read")
@@ -2040,7 +2051,10 @@ def _materialize_prepared_request_locked(
         paths.failed / f"{receipt.request_id}.json",
         gateway_response_path(paths, receipt.request_id),
     )
-    if any(path.exists() for path in orphan_projections):
+    if any(
+        kept_files.exists(path) if kept_files.active_ref(path) is not None else path.exists()
+        for path in orphan_projections
+    ):
         raise DataCorruptionError(
             "gateway terminal projection exists without canonical authority"
         )

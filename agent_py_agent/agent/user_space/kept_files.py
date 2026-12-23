@@ -72,6 +72,7 @@ _LOCAL = _ThreadTxnState()
 _IDLE_POOLS: dict[str, queue.SimpleQueue[sqlite3.Connection]] = {}
 # 已确认启用的根缓存：key = f"{scope}:{root}" -> str(db_path)。不加锁，单键读写原子。
 _ENABLED_ROOTS: dict[str, str] = {}
+_NO_LEGACY_ARCHIVE_ROOTS: set[str] = set()
 _BACKGROUND_MIGRATIONS: dict[str, threading.Thread] = {}
 _CLOSE_HOOKS: list[Callable[[Path | None], None]] = []
 
@@ -189,6 +190,7 @@ def close_connections(root: Path | None = None, *, scope: KeptScope | None = Non
         for pool in list(_IDLE_POOLS.values()):
             _drain_pool(pool)
         _IDLE_POOLS.clear()
+        _NO_LEGACY_ARCHIVE_ROOTS.clear()
         for hook in tuple(_CLOSE_HOOKS):
             hook(None)
         return
@@ -202,7 +204,9 @@ def close_connections(root: Path | None = None, *, scope: KeptScope | None = Non
         pool = _IDLE_POOLS.pop(db_key, None)
         if pool is not None:
             _drain_pool(pool)
-        _ENABLED_ROOTS.pop(_root_cache_key(root, item_scope), None)
+        cache_key = _root_cache_key(root, item_scope)
+        _ENABLED_ROOTS.pop(cache_key, None)
+        _NO_LEGACY_ARCHIVE_ROOTS.discard(cache_key)
         if item_scope == "gateway":
             for hook in tuple(_CLOSE_HOOKS):
                 hook(root)
@@ -227,8 +231,21 @@ def is_enabled(root: Path, *, scope: KeptScope = "gateway") -> bool:
         ).fetchone()
     if row is not None and row[0] == "1":
         _ENABLED_ROOTS[cache_key] = str(db_path)
+        if scope == "gateway" and not os.path.exists(Path(root) / "archive"):
+            _NO_LEGACY_ARCHIVE_ROOTS.add(cache_key)
         return True
     return False
+
+
+def has_legacy_archive(root: Path) -> bool:
+    """判断已启用 kept_files 的网关根是否存在旧版 archive 冷段目录（无旧档时 0 次系统调用）。"""
+    cache_key = _root_cache_key(root, "gateway")
+    if cache_key in _NO_LEGACY_ARCHIVE_ROOTS:
+        return False
+    exists_now = os.path.exists(Path(root) / "archive")
+    if not exists_now and cache_key in _ENABLED_ROOTS:
+        _NO_LEGACY_ARCHIVE_ROOTS.add(cache_key)
+    return exists_now
 
 
 def active_ref(
@@ -622,10 +639,14 @@ def enable_root(
                 "INSERT OR REPLACE INTO kept_files_meta(key, value) VALUES ('enabled', '1')"
             )
         _ENABLED_ROOTS[_root_cache_key(root, scope)] = str(db_path)
+        if scope == "gateway" and not os.path.exists(root / "archive"):
+            _NO_LEGACY_ARCHIVE_ROOTS.add(_root_cache_key(root, scope))
         if after_marker is not None:
             after_marker()
     else:
         _ENABLED_ROOTS[_root_cache_key(root, scope)] = str(db_path)
+        if scope == "gateway" and not os.path.exists(root / "archive"):
+            _NO_LEGACY_ARCHIVE_ROOTS.add(_root_cache_key(root, scope))
 
     removed = 0
     for family, file_path in legacy:

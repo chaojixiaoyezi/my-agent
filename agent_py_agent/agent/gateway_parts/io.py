@@ -33,7 +33,6 @@ from pathlib import Path
 from typing import Literal
 
 from ..common import nofollow_fs
-from ..common.bounded_read import read_at_most
 from ..common.fast_dataclass import fast_frozen
 from ..common.json_io import (
     _descriptor_matches_lock_path,
@@ -373,8 +372,38 @@ def repair_incomplete_terminal_projection(
     else:
         raise ValueError("expected a derived gateway terminal record")
     deadline = gateway_cleanup_deadline()
-    parents = []
     check_io_deadline(deadline)
+    kept = _kept_files()
+    if kept.active_ref(path) is not None:
+        with _private_json_lock(path):
+            check_io_deadline(deadline)
+            found = kept.read_with_stat(path)
+            if found is None:
+                raise BlockingIOError("gateway terminal projection moved before repair")
+            try:
+                current = json.loads(found[0])
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                if duplicate is not None:
+                    raise BlockingIOError("gateway terminal projection changed before repair") from exc
+                reason = type(exc).__name__
+            else:
+                if (payload is not None or duplicate is None
+                        or serialize_private_json_no_newline(current) != serialize_private_json_no_newline(duplicate)):
+                    raise BlockingIOError("gateway terminal projection changed before repair")
+                require_schema_generation(current)
+                reason = None
+            check_io_deadline(deadline)
+            if payload is None:
+                kept.remove(path, missing_ok=True)
+            else:
+                require_schema_generation(payload)
+                kept.write(path, serialize_private_json_no_newline(payload).encode("utf-8"))
+        if reason:
+            logging.getLogger(__name__).warning(
+                "GATEWAY_TERMINAL_PROJECTION_REBUILT artifact=%s reason=%s", kind, reason,
+            )
+        return
+    parents = []
     os.close(open_directory_beneath(root, parts[:-1], observations=parents, require_dir_fd=True))
     with _private_json_lock(path):
         check_io_deadline(deadline)
@@ -2138,7 +2167,8 @@ def gateway_response_path(paths: GatewayPaths, request_id: str) -> Path:
 #   新增别的锁目录要同步加进来。清理只删孤儿（见 cleanup_orphan_lock_files），活锁与在用文件不动。
 # 函数用途: 列出会积累锁 sidecar 的 Gateway 目录，供周期清理。
 def gateway_lock_sidecar_dirs(paths: GatewayPaths) -> tuple[Path, ...]:
-    return (
+    kept = _kept_files()
+    candidates = (
         paths.inbox,
         paths.processing,
         paths.done,
@@ -2149,6 +2179,7 @@ def gateway_lock_sidecar_dirs(paths: GatewayPaths) -> tuple[Path, ...]:
         paths.root / "client_outbox",
         paths.root / "control_operations",
     )
+    return tuple(folder for folder in candidates if kept.active_dir(folder) is None)
 
 
 # LLM: 队列计数只投影目录事实，不读取请求或参与准入；scandir 复用目录类型，避免逐文件 stat 抢占状态线程。
@@ -2157,6 +2188,7 @@ def gateway_request_counts(
     paths: GatewayPaths, *, include_archives: bool = False, require_readable: bool = False,
     count_directory: Callable[[Path], int] | None = None,
 ) -> dict[str, int]:
+    kept = _kept_files()
 
     # LLM: 保持只计 JSON 普通文件的原语义；有界迭代，不把队列正文或所有 Path 常驻内存。
     # 函数用途: 一次目录遍历计数，避免高并发时重复释放和争抢 GIL。
@@ -2164,6 +2196,8 @@ def gateway_request_counts(
         try:
             if count_directory is not None:
                 return count_directory(path)
+            if kept.active_dir(path) is not None:
+                return len(kept.listing(path, "*.json"))
             with os.scandir(path) as entries:
                 return sum(1 for item in entries if item.name.endswith(".json") and item.is_file())
         except OSError:
@@ -2524,9 +2558,11 @@ def write_gateway_request_once(paths: GatewayPaths, payload: dict, *, commit_tra
     if created:
         from .request_event_hub import notify_committed
         notify_committed(paths, request_id, "written", payload=payload)
+    kept = _kept_files()
     for folder in (paths.inbox, paths.processing, paths.done, paths.failed):
         candidate = folder / f"{request_id}.json"
-        if candidate.is_file():
+        present = kept.exists(candidate) if kept.active_ref(candidate) is not None else candidate.is_file()
+        if present:
             return candidate, created
     return gateway_response_path(paths, receipt.request_id), created
 
