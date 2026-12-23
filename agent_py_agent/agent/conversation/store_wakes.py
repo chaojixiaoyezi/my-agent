@@ -581,21 +581,38 @@ class WakeStore:
     # LLM: 无键不承诺幂等，但定位必须先于canonical；原非阻塞队列锁/私有写不变。
     # 函数用途: 将无键唤醒纳入task责任定位，仍发布独立原事件。
     def _publish_unkeyed(self, signal: WakeSignal, *, blocking: bool = True) -> WakeSignal:
+        kept = _kept_files()
         try:
             with signal_responsibility_guard(self.storage, signal, blocking=blocking):
-                register_task_locator(self.storage, signal, blocking=blocking)
                 path = self.storage.wake_signal_path(signal)
-                with changing(path):
-                    if not blocking:
-                        from ..common.json_io import (
-                            locked_json_path,
-                            write_private_json_file_atomic_no_newline_unlocked,
-                        )
+                ref = kept.active_ref(path)
+                if ref is not None:
+                    with kept.transaction(ref.root, scope="user", durable=True):
+                        register_task_locator(self.storage, signal, blocking=blocking)
+                        with changing(path):
+                            if not blocking:
+                                from ..common.json_io import (
+                                    locked_json_path,
+                                    write_private_json_file_atomic_no_newline_unlocked,
+                                )
 
-                        with locked_json_path(path, blocking=False):
-                            write_private_json_file_atomic_no_newline_unlocked(path, signal.to_dict())
-                    else:
-                        write_json_file_atomic(path, signal.to_dict())
+                                with locked_json_path(path, blocking=False):
+                                    write_private_json_file_atomic_no_newline_unlocked(path, signal.to_dict())
+                            else:
+                                write_json_file_atomic(path, signal.to_dict())
+                else:
+                    register_task_locator(self.storage, signal, blocking=blocking)
+                    with changing(path):
+                        if not blocking:
+                            from ..common.json_io import (
+                                locked_json_path,
+                                write_private_json_file_atomic_no_newline_unlocked,
+                            )
+
+                            with locked_json_path(path, blocking=False):
+                                write_private_json_file_atomic_no_newline_unlocked(path, signal.to_dict())
+                        else:
+                            write_json_file_atomic(path, signal.to_dict())
                 from ..local_storage.owner_read_index import note_pending_projection_dirty
 
                 note_pending_projection_dirty(self.storage.root, "schedule")
