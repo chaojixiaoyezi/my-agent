@@ -1810,7 +1810,7 @@ def _inspect_project(path):
 
 
 def _discovery_state(db):
-    return db.execute("SELECT complete,discovery_generation,discovery_cursor FROM cap_coverage").fetchone()
+    return tuple(db.execute("SELECT complete,discovery_generation,discovery_cursor FROM cap_coverage").fetchone())
 
 
 def _project_source(projection):
@@ -2332,10 +2332,11 @@ def _seed_project_capacity_impl(projection, index, *, project: str, _recheck_dep
                 )
                 more_prior = len(prior_rows) == _MIGRATION_PAGE and reconciled_prior > 0
 
-            previous = db.execute(
+            previous_row = db.execute(
                 "SELECT complete,after_run,issue,capacity_slots,capacity_seeded,inventory_after,inventory_slots,"
                 "inventory_complete_basis FROM cap_projects WHERE path=?", (project,),
             ).fetchone()
+            previous = tuple(previous_row) if previous_row is not None else None
             more_intents = len(intents) == _MIGRATION_PAGE and preserved_in_flight < len(intents)
             if meta.get("inventory_ready") != 1:
                 if previous[0] or previous[4] or previous[5] or previous[3] is not None:

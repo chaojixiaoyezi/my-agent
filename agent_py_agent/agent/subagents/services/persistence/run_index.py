@@ -1135,6 +1135,9 @@ class SubagentRunIndex:
             return False
         self._lazy_empty_cached = True
         self._lazy_empty_stamp = stamp
+        if self._reader is not self:
+            self._reader._lazy_empty_cached = True
+            self._reader._lazy_empty_stamp = stamp
         return True
 
     def _clear_lazy_empty(self) -> None:
@@ -1549,7 +1552,7 @@ class SubagentRunIndex:
             matched = {}
             for rid, staged_row in pre_changes.items():
                 actual_row = post_changes[rid] if rid in post_changes else raced_actual.get(rid)
-                if actual_row == staged_row:
+                if actual_row is not None and tuple(actual_row) == staged_row:
                     matched[rid] = staged_row
                     remaining_changes.pop(rid, None)
             if matched:
