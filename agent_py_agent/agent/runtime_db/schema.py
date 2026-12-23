@@ -58,6 +58,7 @@ from .operation_index_contract import TOOL_OPERATION_CREATED_INDEX_SQL
 from .recovery_guard import (
     RuntimeDatabaseDeferred,
     _runtime_sqlite_error_details,
+    begin_sqlite_borrow,
     classify_sqlite_operational_error,
     close_runtime_connection,
     guarded_runtime_connect,
@@ -1449,10 +1450,11 @@ class RuntimeSchemaMixin:
                 _close_runtime_after_error(conn, original)
             return
         shared_tag = _RUNTIME_PARKING_OPENER.get() if scope_tag is None else None
-        if identity is not None and shared_tag is None and scope_tag is None and owns_connection_scope():
+        if identity is not None and shared_tag is None and owns_connection_scope():
             scope = current_connection_scope()
             abs_path = Path(os.path.abspath(self.db_path))
-            key = _GuardedKey(scope.pid, scope.thread_id, abs_path, False, None, None)
+            begin_sqlite_borrow(abs_path)
+            key = _GuardedKey(scope.pid, scope.thread_id, abs_path, False, scope_tag, None)
             entry = scope.entries.get(key)
             if (entry is not None and not entry.in_use and entry.cacheable
                     and isinstance(entry.conn, TrackedSQLiteConnection)

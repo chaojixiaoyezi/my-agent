@@ -515,14 +515,23 @@ def test_file_call_budget_durability_and_samples_zero_sidecars(tmp_path, monkeyp
                     repeat_read_calls = list(calls)
                     assert len(repeat_read_calls) == 0, repeat_read_calls
 
-                    # 写：<= 3 次文件调用
+                    # 同一回合里第二次写：仅 1 次 lstat 核对 runtime.db 身份，不再重复 stat/stat
                     calls.clear()
                     kept_files.write(cal_path, json.dumps({
                         "schema": "owner_context_calibration.v1",
                         "entries": {"tok-key": {"raw_estimated_tokens": 12_000, "provider_input_tokens": 9_000, "observed_at": 3.0}},
                     }).encode("utf-8"), durable=False)
                     write_calls = list(calls)
-                    assert len(write_calls) <= 3, " ".join(write_calls)  # 核对库的身份和有没有待恢复
+                    assert write_calls == ["lstat"], " ".join(write_calls)
+
+                    # 走 json_io 完整锁与原子写入口的同回合后续写同样只有 1 次 lstat
+                    calls.clear()
+                    write_private_json_file_atomic(cal_path, {
+                        "schema": "owner_context_calibration.v1",
+                        "entries": {"tok-key": {"raw_estimated_tokens": 14_000, "provider_input_tokens": 10_500, "observed_at": 4.0}},
+                    }, durable=False)
+                    json_io_write_calls = list(calls)
+                    assert json_io_write_calls == ["lstat"], " ".join(json_io_write_calls)
 
             # 新一轮（新 sqlite_connection_scope，回合本来已持有着 runtime.db 连接）：首次读 <= 2 次，第二次读 0 次
             turn_repo = RuntimeRepository(owner / "runtime.db")
@@ -537,13 +546,89 @@ def test_file_call_budget_durability_and_samples_zero_sidecars(tmp_path, monkeyp
                     mp.setattr(os, "lstat", wrap("lstat", real_lstat))
                     mp.setattr(os, "scandir", wrap("scandir", real_scandir))
 
-                    assert cal_carry.read_owner_ratio(fake_agent, "tok-key")["raw_estimated_tokens"] == 12_000
+                    assert cal_carry.read_owner_ratio(fake_agent, "tok-key")["raw_estimated_tokens"] == 14_000
                     first_read_calls = list(calls)
                     assert len(first_read_calls) <= 2, first_read_calls
 
                     calls.clear()
-                    assert cal_carry.read_owner_ratio(fake_agent, "tok-key")["provider_input_tokens"] == 9_000
+                    assert cal_carry.read_owner_ratio(fake_agent, "tok-key")["provider_input_tokens"] == 10_500
                     second_read_calls = list(calls)
                     assert len(second_read_calls) == 0, second_read_calls
     finally:
         kept_files.close_connections()
+
+
+def test_first_switch_thousands_of_files_synthetic_timing(tmp_path):
+    import time
+
+    fams = _wildcard_families()
+    fam = fams["user_ws_threads"]
+    results: list[dict[str, object]] = []
+
+    for total_files, ws_count, lock_stride in ((1000, 4, 4), (4000, 8, 4)):
+        owner = _owner_root(tmp_path, f"owners/local/synth_{total_files}")
+        # 先建好该用户的 runtime.db（模拟已有用户的运行库首次切换到 kept_files）
+        repo = RuntimeRepository(owner / "runtime.db")
+        with repo._runtime_connection():
+            pass
+
+        per_ws = total_files // ws_count
+        ws_dirs = [
+            owner / "workspace" / "runtime" / "workspaces" / f"ws{w}" / "conversations" / "threads"
+            for w in range(ws_count)
+        ]
+        for d in ws_dirs:
+            d.mkdir(parents=True, exist_ok=True)
+
+        padding = "x" * 760
+        lock_count = 0
+        for idx in range(total_files):
+            d = ws_dirs[idx % ws_count]
+            p = d / f"thread-{idx:05d}.json"
+            p.write_bytes(
+                f'{{"thread_id":"thread-{idx:05d}","workspace":"ws{idx % ws_count}","title":"synthetic-{idx}","pad":"{padding}"}}\n'.encode(
+                    "utf-8"
+                )
+            )
+            if idx % lock_stride == 0:
+                (d / f"thread-{idx:05d}.json.lock").write_bytes(b"")
+                lock_count += 1
+
+        try:
+            with kept_files.writable_process_scope():
+                t_start = time.perf_counter()
+                t_commit_done = 0.0
+
+                def mark_commit(stage: str) -> None:
+                    nonlocal t_commit_done
+                    if stage == "before_unlink":
+                        t_commit_done = time.perf_counter()
+
+                summary = kept_files.switch_family(owner, fam, _crash_hook=mark_commit)
+                t_end = time.perf_counter()
+
+                assert summary == {"imported": total_files, "removed": total_files}
+                assert kept_files.change_token(ws_dirs[0], families=fams) == total_files
+                assert len(kept_files.listing(ws_dirs[0], "*.json", families=fams)) == per_ws
+                for d in ws_dirs:
+                    assert list(d.iterdir()) == []
+
+                import_tx_ms = round((t_commit_done - t_start) * 1000.0, 2)
+                unlink_ms = round((t_end - t_commit_done) * 1000.0, 2)
+                total_ms = round((t_end - t_start) * 1000.0, 2)
+                per_1k_ms = round(total_ms * 1000.0 / total_files, 2)
+                results.append({
+                    "files": total_files,
+                    "locks": lock_count,
+                    "workspaces": ws_count,
+                    "import_tx_ms": import_tx_ms,
+                    "unlink_ms": unlink_ms,
+                    "total_ms": total_ms,
+                    "per_1k_ms": per_1k_ms,
+                })
+        finally:
+            kept_files.close_connections(owner, scope="user")
+
+    assert [item["files"] for item in results] == [1000, 4000]
+
+

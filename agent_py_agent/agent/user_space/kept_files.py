@@ -1042,15 +1042,15 @@ def _insert_switched_family_rows(
     family: KeptFileFamily,
     records: list[tuple[str, Path, bytes, int]],
 ) -> int:
-    imported = 0
-    for key, _file_path, body, mtime_ns in records:
-        cursor = conn.execute(
-            """INSERT OR IGNORE INTO kept_files(family, key, body, mtime_ns, revision)
-               VALUES (?, ?, ?, ?, 1)""",
-            (family.name, key, body, mtime_ns),
-        )
-        imported += cursor.rowcount
-    return imported
+    if not records:
+        return 0
+    before = conn.total_changes
+    conn.executemany(
+        """INSERT OR IGNORE INTO kept_files(family, key, body, mtime_ns, revision)
+           VALUES (?, ?, ?, ?, 1)""",
+        [(family.name, key, body, mtime_ns) for key, _file_path, body, mtime_ns in records],
+    )
+    return int(conn.total_changes - before)
 
 
 def _raise_clear_switch_error(family: KeptFileFamily, exc: BaseException) -> None:
@@ -1090,6 +1090,7 @@ def switch_family(
         with transaction(root, scope=family.scope, durable=True) as conn:
             if _query_family_enabled_in_db(conn, family.name, family.scope):
                 already_marked = True
+                _note_marked_families(conn, root, family.scope)
             else:
                 scanned = _scan_family_legacy_files(root, family)
                 records = _read_legacy_records(scanned)
