@@ -200,8 +200,13 @@ def _snapshot_summary(root: Path, options: MemoryCompactPlanOptions) -> dict[str
 
 
 def _token_summary(root: Path, session_id: str) -> dict[str, Any]:
+    from ..user_space import kept_files
+
     directory = token_ledger_dir(root)
-    files = sorted(directory.glob("*.json")) if directory.exists() else []
+    if kept_files.active_dir(directory) is not None:
+        files = [directory / name for name in kept_files.listing(directory, "*.json")]
+    else:
+        files = sorted(directory.glob("*.json")) if directory.exists() else []
     payloads, invalid = _read_json_files(files, session_id=session_id)
     total_turns = sum(int(item.get("turn_count", 0) or 0) for item in payloads)
     cumulative = sum(int(item.get("cumulative_tokens", 0) or 0) for item in payloads)
@@ -225,9 +230,16 @@ def _read_json_files(
     payloads: list[dict[str, Any]] = []
     invalid = 0
     effective_session_id = options.session_id if options else session_id
+    from ..user_space import kept_files
+
     for path in files:
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            raw_text = (
+                kept_files.read(path).decode("utf-8")
+                if kept_files.active_ref(path) is not None
+                else path.read_text(encoding="utf-8")
+            )
+            payload = json.loads(raw_text)
         except (OSError, json.JSONDecodeError):
             invalid += 1
             continue
@@ -361,9 +373,13 @@ def _total_size(paths: list[Path]) -> int:
 
 
 def _safe_size(path: Path) -> int:
+    from ..user_space import kept_files
+
     try:
+        if kept_files.active_ref(path) is not None:
+            return kept_files.stat(path).st_size
         return path.stat().st_size
-    except OSError:
+    except OSError:  # absent: missing or unreadable file contributes 0 bytes to dry-run summary
         return 0
 
 

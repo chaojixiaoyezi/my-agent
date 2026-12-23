@@ -1143,8 +1143,10 @@ def _run_scoped_steps(agent, user_prompt: str, params: RunParams, *, park: bool)
     from ..backends.provider_headers import provider_runtime_scope
     from ..backends.request_scope import foreground_model_scope
     from ..conversation.model_execution_scope import selected_model_scope
+    from ..user_space import kept_files
 
     attrs = params.task_attributes or {}
+    kept_files.declare_writable_process()  # 跑回合的进程就是会写的进程；不随回合撤回，并行的子代理才看到同一个答案。
     with provider_runtime_scope(agent, params), selected_model_scope(
         agent, inherited=params.context_scope == "task_local",
         thread_id=str(attrs.get("conversation_thread_id") or ""),

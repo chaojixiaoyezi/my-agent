@@ -78,6 +78,15 @@ _KNOWN_ALIAS_MODULES: dict[int, dict[int, tuple[str, Any]]] = {}
 # LLM: 默认固定Python回退，保证本机构建过helper也不改变既有argv断言；只有显式opt-in fixture可使用原生路径。
 # 函数用途: 在每条测试里关闭helper自动发现，同时覆盖已加载的旧包导入别名。
 @pytest.fixture(autouse=True)
+def _writing_process():
+    """跑网关、跑回合的进程都会写，测试也按这个状态跑；只读命令的测试自己用 writable_process_scope(False)。"""
+    from agent_py_agent.agent.user_space import kept_files
+
+    with kept_files.writable_process_scope():
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _sandbox_helper_python_fallback(monkeypatch, request):
     if "sandbox_helper_opt_in" in request.fixturenames:
         return
