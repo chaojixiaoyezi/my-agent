@@ -1327,6 +1327,10 @@ class _DispatcherMaintenanceLanes:
         self._projection_targets: dict[str, None] = {}
         self._reconcile_targets: dict[str, None] = {}
         self._reconcile_inbox_needed = False
+        self._projection_step_woken = False
+        self._projection_step_audit_due = False
+        self._reconcile_step_woken = False
+        self._reconcile_step_audit_due = False
         # S4-5d：就绪索引车道正处在超过平常节拍的空载退避等待中（目录变化提示只在此时唤醒它，负载下节拍与原来一致）。
         self._ready_backed_off = False
         # T4-01：本步开始之后到来的目录变化提示（与 _ready_backed_off 同在 _ready_hint_gate 下读写）；步后据此不进退避。
@@ -1340,8 +1344,8 @@ class _DispatcherMaintenanceLanes:
             (_CLOSING_SITE, self._stop_and_closing_step),
             (_CONTROL_RETENTION_SITE, dispatcher._retention_lane_step),
             (_RECOVERY_SITE, dispatcher._recovery_lane_step),
-            (_PROJECTION_SITE, dispatcher._projection_lane_step),
-            (_RECONCILE_SITE, dispatcher._reconcile_lane_step),
+            (_PROJECTION_SITE, self._projection_step),
+            (_RECONCILE_SITE, self._reconcile_step),
             (_HISTORY_REPAIR_SITE, dispatcher._history_repair_lane_step),
             (_READY_INDEX_SITE, self._repair_ready_slice),
         )
@@ -1457,6 +1461,31 @@ class _DispatcherMaintenanceLanes:
                     break
                 self._ready_hints[name] = None
         self._ready_wake.set()
+
+    def _projection_step(self) -> float:
+        with self._ready_hint_gate:
+            targets = tuple(self._projection_targets)
+            self._projection_targets.clear()
+        return self._dispatcher._projection_lane_step(
+            woken=self._projection_step_woken,
+            target_ids=targets,
+            periodic_audit=self._projection_step_audit_due,
+        )
+
+    def _reconcile_step(self) -> float:
+        with self._ready_hint_gate:
+            targets = tuple(self._reconcile_targets)
+            self._reconcile_targets.clear()
+            inbox_needed = self._reconcile_inbox_needed
+            self._reconcile_inbox_needed = False
+        if not self._reconcile_step_woken and not inbox_needed and self._dispatcher.__dict__.get("_inbox_recheck_wait") is not None:
+            inbox_needed = True
+        return self._dispatcher._reconcile_lane_step(
+            woken=self._reconcile_step_woken,
+            target_ids=targets,
+            inbox_needed=inbox_needed,
+            periodic_audit=self._reconcile_step_audit_due,
+        )
 
     def _repair_ready_slice(self) -> float:
         with self._ready_hint_gate:
@@ -1595,27 +1624,14 @@ class _DispatcherMaintenanceLanes:
                 earliest = time.monotonic() + poll
                 before = None
                 database = None
+                if site is _PROJECTION_SITE:
+                    self._projection_step_woken = woken
+                    self._projection_step_audit_due = audit_due
+                elif site is _RECONCILE_SITE:
+                    self._reconcile_step_woken = woken
+                    self._reconcile_step_audit_due = audit_due
                 try:
-                    if site is _PROJECTION_SITE:
-                        with self._ready_hint_gate:
-                            targets = tuple(self._projection_targets)
-                            self._projection_targets.clear()
-                        wait = self._dispatcher._projection_lane_step(
-                            woken=woken, target_ids=targets, periodic_audit=audit_due,
-                        )
-                    elif site is _RECONCILE_SITE:
-                        with self._ready_hint_gate:
-                            targets = tuple(self._reconcile_targets)
-                            self._reconcile_targets.clear()
-                            inbox_needed = self._reconcile_inbox_needed
-                            self._reconcile_inbox_needed = False
-                        if not woken and not inbox_needed and self._dispatcher.__dict__.get("_inbox_recheck_wait") is not None:
-                            inbox_needed = True
-                        wait = self._dispatcher._reconcile_lane_step(
-                            woken=woken, target_ids=targets, inbox_needed=inbox_needed, periodic_audit=audit_due,
-                        )
-                    else:
-                        wait = step()
+                    wait = step()
                 except BackgroundCommitRefused:
                     wait = poll
                 except Exception as exc:
@@ -2219,7 +2235,7 @@ class _RequestDispatcher:
                 if has_debt is False:
                     skip_receipts = True
                     known_receipt_state = True
-                elif has_debt is True:
+                elif has_debt is True and woken:
                     effective_targets = debt_ids
                     known_receipt_state = True
         skip_inbox = bool(not periodic_audit and not inbox_needed and known_receipt_state)

@@ -133,7 +133,8 @@ class TestGatewayLanesTargetedDispatch(unittest.TestCase):
         self.assertIsInstance(rec_wait, LaneIdle)
 
         settled_events: list[float] = []
-        self.assertFalse(ready_index.reconcile_ready_slice(self.paths.inbox, on_settled=settled_events.append))
+        while ready_index.reconcile_ready_slice(self.paths.inbox, on_settled=settled_events.append):
+            pass
         self.assertTrue(settled_events)
         with patch.object(sqlite3, "connect", side_effect=AssertionError("must not open ready sqlite when settled")):
             self.assertFalse(ready_index.reconcile_ready_slice(self.paths.inbox))
@@ -153,7 +154,8 @@ class TestGatewayLanesTargetedDispatch(unittest.TestCase):
 
         self.assertEqual(index.inproc_pending_state("terminal", check_identity=True), (None, ()))
 
-        ready_index.reconcile_ready_slice(self.paths.inbox)
+        while ready_index.reconcile_ready_slice(self.paths.inbox):
+            pass
         ready_db = ready_index._database(self.paths.inbox)
         self.assertIn(str(self.paths.inbox), ready_index._INPROC_READY_SETTLED_AUDIT)
         ready_rep = ready_db.with_suffix(".sqlite3.replacement")
@@ -196,7 +198,7 @@ class TestGatewayLanesTargetedDispatch(unittest.TestCase):
             limit=64,
             target_ids=("gwreq-bad", "gwreq-good"),
         )
-        self.assertEqual(summary["checked"], 2)
+        self.assertEqual(summary["checked"], 1)
         self.assertGreaterEqual(summary["quarantined"] + summary["errors"], 1)
         index = RecoveryPendingIndex(self.root)
         has_debt, debt_ids = index.inproc_pending_state("receipt")

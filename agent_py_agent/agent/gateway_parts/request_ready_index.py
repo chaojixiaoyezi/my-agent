@@ -270,15 +270,9 @@ def _note_inbox_managed_mtime(inbox: Path, stamp: tuple[str, str] | None) -> Non
     if len(parts) < 3:
         return
     key = str(inbox)
-    db_identity = _ready_db_file_identity(_database(inbox))
     with _COALESCED_LOCK:
         _INPROC_READY_MANAGED_MTIME[key] = int(parts[2])
-        entry = _INPROC_READY_SETTLED_AUDIT.get(key)
-        if entry is not None and key not in _INPROC_READY_DIRTY:
-            if db_identity is None:
-                _INPROC_READY_SETTLED_AUDIT.pop(key, None)
-            else:
-                _INPROC_READY_SETTLED_AUDIT[key] = (entry[0], db_identity, stamp[0])
+        _INPROC_READY_SETTLED_AUDIT.pop(key, None)
 
 
 def note_external_inbox_change(inbox: Path) -> None:
@@ -774,44 +768,45 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
             _wake_ready_dirty(path.parent)
             raise
         # 原 canonical 结果已经提交。确认失败由持久 dirty 登记负责补偿。
-        published_due = None
-        stamp = projection_file_stamp(path)
-        directory_after = pending_ready_directory_stamp(path)
-        terminal_present = (projection_file_stamp(path.parent.parent / "terminal" / path.name) != "missing"
-                            if payload is not None and stamp != "missing" else None)
-        with private_projection_connection(db_path, blocking=blocking, deadline=deadline) as db:
-            if intent is not None:
-                resolve_active_intent(db, path, intent, payload)
-            if stamp == "missing":
-                _forget(db, path.name, revision)
-                _advance_managed_directory_stamp(db, directory_before, directory_after)
-            elif payload is not None:
-                db.execute("INSERT OR IGNORE INTO requests(name, revision) VALUES(?,?)", (path.name, revision))
-                published_due = _publish(db, path, payload, revision, stamp, terminal=bool(terminal_present))
-                if published_due is not None:
-                    _advance_managed_directory_stamp(db, directory_before, directory_after)
-        if _defer_changed_sources(path.parent, {path.name: (revision, stamp, terminal_present)}, deadline=deadline):
+        try:
             published_due = None
-            _wake_ready_dirty(path.parent)
-        elif stamp == "missing" or published_due is not None:
-            _note_inbox_managed_mtime(path.parent, directory_after)
-    except _RETRYABLE:
-        _log.debug("Gateway pending ready confirmation deferred for %s", path.name, exc_info=True)
-        # 原件已经提交，保留精确名字并在原锁释放后同时唤醒派发器。
-        enqueue_coalesced_ready_names(path.parent, (path.name,), wake=True)
-        if observe_readiness:
-            from .request_event_hub import notify_dispatch_ready
+            stamp = projection_file_stamp(path)
+            directory_after = pending_ready_directory_stamp(path)
+            terminal_present = (projection_file_stamp(path.parent.parent / "terminal" / path.name) != "missing"
+                                if payload is not None and stamp != "missing" else None)
+            with private_projection_connection(db_path, blocking=blocking, deadline=deadline) as db:
+                if intent is not None:
+                    resolve_active_intent(db, path, intent, payload)
+                if stamp == "missing":
+                    _forget(db, path.name, revision)
+                    _advance_managed_directory_stamp(db, directory_before, directory_after)
+                elif payload is not None:
+                    db.execute("INSERT OR IGNORE INTO requests(name, revision) VALUES(?,?)", (path.name, revision))
+                    published_due = _publish(db, path, payload, revision, stamp, terminal=bool(terminal_present))
+                    if published_due is not None:
+                        _advance_managed_directory_stamp(db, directory_before, directory_after)
+            if _defer_changed_sources(path.parent, {path.name: (revision, stamp, terminal_present)}, deadline=deadline):
+                published_due = None
+                _wake_ready_dirty(path.parent)
+            elif stamp == "missing" or published_due is not None:
+                _note_inbox_managed_mtime(path.parent, directory_after)
+        except _RETRYABLE:
+            _log.debug("Gateway pending ready confirmation deferred for %s", path.name, exc_info=True)
+            # 原件已经提交，保留精确名字并在原锁释放后同时唤醒派发器。
+            enqueue_coalesced_ready_names(path.parent, (path.name,), wake=True)
+            if observe_readiness:
+                from .request_event_hub import notify_dispatch_ready
 
-            after_ready(notify_dispatch_ready, path.parents[2])
-        if intent is not None:
-            wake_active_index(path.parent)
-    else:
-        now = time.time()
-        previously_ready = previous_readiness is not None and not previous_readiness[1] and previous_readiness[0] <= now
-        if observe_readiness and not previously_ready and published_due is not None and published_due <= now:
-            from .request_event_hub import notify_dispatch_ready
+                after_ready(notify_dispatch_ready, path.parents[2])
+            if intent is not None:
+                wake_active_index(path.parent)
+        else:
+            now = time.time()
+            previously_ready = previous_readiness is not None and not previous_readiness[1] and previous_readiness[0] <= now
+            if observe_readiness and not previously_ready and published_due is not None and published_due <= now:
+                from .request_event_hub import notify_dispatch_ready
 
-            after_ready(notify_dispatch_ready, path.parents[2])
+                after_ready(notify_dispatch_ready, path.parents[2])
     finally:
         _exit_inbox_writer(path.parent)
 
