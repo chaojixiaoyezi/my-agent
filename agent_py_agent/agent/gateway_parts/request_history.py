@@ -742,6 +742,7 @@ def _append_message_with_revision(
     expected_revision: object,
     *,
     after_append_in_tx=None,
+    durable: bool = False,
 ) -> object:
     """在持有规范修订时透传 CAS 期望版本，同时兼容无 kwargs 的单参测试替身。"""
     from ..conversation.store_messages import MessageStore
@@ -753,6 +754,7 @@ def _append_message_with_revision(
             payload,
             expected_history_revision=expected_revision,
             after_append_in_tx=after_append_in_tx,
+            durable=durable,
         )
     params = inspect.signature(append_fn).parameters
     has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
@@ -761,6 +763,8 @@ def _append_message_with_revision(
         kwargs["expected_history_revision"] = expected_revision
     if after_append_in_tx is not None and ("after_append_in_tx" in params or has_var_kw):
         kwargs["after_append_in_tx"] = after_append_in_tx
+    if durable and ("durable" in params or has_var_kw):
+        kwargs["durable"] = True
     if kwargs:
         return append_fn(payload, **kwargs)
     return append_fn(payload)
@@ -1114,7 +1118,7 @@ def _repair_gateway_conversation_messages(
     max_bytes=None, deadline=None, migrate_only=False, connection=None, blocking=True,
     legacy_verified=False, expected_legacy_stamp=None,
 ):
-    from ..conversation.store_messages import ConversationHistoryChanged
+    from ..conversation.store_messages import ConversationHistoryChanged, fsync_transcript_file
 
     report = dict(repair_thread_id=thread_id, legacy_complete=False,
                   legacy_source_stamp=None, legacy_entries_advanced=0, repairs_imported=0,
@@ -1279,6 +1283,7 @@ def _repair_gateway_conversation_messages(
                         channel_message_id=channel_msg_id, assistant_part_id=part_id,
                         execution_attempt_id=attempt_id, turn_end_reason=end_reason,
                     ):
+                        fsync_transcript_file(store.storage.message_path(thread_id))
                         row_resolved = True
                         break
                     # 先提交并释放 SQLite 写锁，避免在最多 100 条补交的 transcript I/O 期间长持写锁。
@@ -1287,7 +1292,7 @@ def _repair_gateway_conversation_messages(
                     prev_append_attempted = append_attempted
                     append_attempted = True
                     try:
-                        _append_message_with_revision(store, payload, verified_revision)
+                        _append_message_with_revision(store, payload, verified_revision, durable=True)
                         report["transcript_appended"] += 1
                         _rebegin_ledger_transaction(conn, immediate=(connection is None), blocking=blocking)
                         step_progress: dict[str, object] = {}
@@ -1310,6 +1315,7 @@ def _repair_gateway_conversation_messages(
                             channel_message_id=channel_msg_id, assistant_part_id=part_id,
                             execution_attempt_id=attempt_id, turn_end_reason=end_reason,
                         ):
+                            fsync_transcript_file(store.storage.message_path(thread_id))
                             row_resolved = True
                             break
                         if not caught_up:

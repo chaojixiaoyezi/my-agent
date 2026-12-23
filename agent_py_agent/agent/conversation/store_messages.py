@@ -87,6 +87,30 @@ def _write_all_fd(descriptor: int, data: bytes) -> None:
         view = view[written:]
 
 
+def _fsync_parent_dir(parent: Path) -> None:
+    if os.name != "posix":
+        return
+    dir_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _O_NOFOLLOW)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def fsync_transcript_file(path: Path) -> None:
+    """补交命中已存在行但尚未确认正文落盘时，在删 repairs 前确保热正文已 fsync。"""
+    if os.name == "nt" and path.is_symlink():
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW | _O_BINARY)
+    except FileNotFoundError:  # absent: transcript file does not exist
+        return
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _last_byte_is_lf(fd: int, size: int) -> bool:
     if size <= 0:
         return True
@@ -562,8 +586,9 @@ def _append_entry_single_open(
     manifest=None,
     dedupe_key_checked: str = "",
     before_write: Callable[[], None] | None = None,
+    durable: bool = False,
 ) -> tuple:
-    """单次 os.open(O_APPEND) + 单次 os.write + close 追加完整 LF 行；原写本不要求落盘，仅修补残尾时 fsync。"""
+    """单次 os.open(O_APPEND) + 单次 os.write + close 追加完整 LF 行；常规写不落盘，仅修补残尾或补交最后副本时 fsync。"""
     raw = (json.dumps(entry.to_dict(), ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
     if os.name == "nt" and path.is_symlink():
         raise DataCorruptionError("CONVERSATION_TRANSCRIPT_UNSAFE: expected a private regular file")
@@ -589,6 +614,8 @@ def _append_entry_single_open(
             if before_write is not None:
                 before_write()
             _write_all_fd(fd, raw)
+            if durable:
+                os.fsync(fd)
             wrote = True
             after_stat = os.fstat(fd)
             after_source = _source_generation(after_stat, file_descriptor_change_ns(fd, after_stat))
@@ -596,6 +623,8 @@ def _append_entry_single_open(
             os.close(fd)
             if not wrote:
                 path.unlink(missing_ok=True)
+        if durable:
+            _fsync_parent_dir(path.parent)
         record_direct_message_append(
             path, None, after_source, raw, entry, manifest=manifest, dedupe_key_checked=dedupe_key_checked,
         )
@@ -677,13 +706,18 @@ def _append_entry_single_open(
             if before_stat.st_size == 0 and manifest is None and not _settled_hot_source(raw_before)
             else raw_before
         )
+        created_new = before_stat.st_size == 0
         if before_write is not None:
             before_write()
         _write_all_fd(fd, raw)
+        if durable:
+            os.fsync(fd)
         after_stat = os.fstat(fd)
         after_source = _source_generation(after_stat, file_descriptor_change_ns(fd, after_stat))
     finally:
         os.close(fd)
+    if durable and created_new:
+        _fsync_parent_dir(path.parent)
     record_direct_message_append(
         path, before_source, after_source, raw, entry, manifest=manifest, dedupe_key_checked=dedupe_key_checked,
     )
@@ -740,6 +774,7 @@ class MessageStore:
         *,
         expected_history_revision: tuple | None = None,
         after_append_in_tx: Callable[[MessageLogEntry], None] | None = None,
+        durable: bool = False,
     ) -> MessageLogEntry:
         path = self.storage.message_path(str(request.get('thread_id') or ''))
         with transcript_write_lock(path):
@@ -770,6 +805,7 @@ class MessageStore:
                 manifest_id=manifest_id,
                 expected_hot=expected_hot,
                 after_append_in_tx=after_append_in_tx,
+                durable=durable,
             )
         request_event_hub.publish_notice_hint(self.storage.root, "message", thread_id=entry.thread_id)
         return entry
@@ -794,6 +830,7 @@ class MessageStore:
         in_owner_tx: bool = False,
         defer_activity: bool = False,
         after_append_in_tx: Callable[..., None] | None = None,
+        durable: bool = False,
     ) -> MessageLogEntry:
         request = _sanitize_message_request_for_turn(self.storage.root, request)
         thread_id = str(request.get("thread_id") or "")
@@ -837,6 +874,7 @@ class MessageStore:
                 expected_hot=expected_hot,
                 manifest=manifest,
                 dedupe_key_checked=dedupe_key_checked,
+                durable=durable,
             )
             if after_append_in_tx is not None:
                 resolved_manifest_id = (
