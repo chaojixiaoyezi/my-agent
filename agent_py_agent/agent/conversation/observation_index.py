@@ -27,6 +27,7 @@ from ..io.sqlite_connection import TrackedSQLiteConnection, sqlite_error_details
 from ..io.sqlite_lease import SQLiteConnectionLease
 from ..io.sqlite_pool import open_budgeted_sqlite
 from ..io.sqlite_scope import (
+    _GuardedKey,
     connect_projection_sqlite,
     current_connection_scope,
     owns_connection_scope,
@@ -344,25 +345,54 @@ def _turn_batch_family_query_params(conv_scope: str) -> tuple[tuple[str, str, st
     )
 
 
+def _peek_scoped_conv_db_version(owner_root: Path, scope) -> tuple[object, int] | None:
+    db_path = kept_files.db_path_for_root(owner_root, "user")
+    active = kept_files._LOCAL.conns.get(str(db_path))
+    if active is not None:
+        return _physical_conn_version(active)
+    abs_path = Path(os.path.abspath(db_path))
+    key = _GuardedKey(scope.pid, scope.thread_id, abs_path, False, None, None)
+    entry = scope.entries.get(key)
+    if (
+        entry is None
+        or entry.in_use
+        or not entry.cacheable
+        or not isinstance(entry.conn, TrackedSQLiteConnection)
+        or entry.conn._lease_error is not None
+    ):
+        return None
+    try:
+        version = _physical_conn_version(entry.conn)
+        entry.conn.close_lease_cursors()
+    except sqlite3.Error:  # keep: connection unusable; caller falls through to fresh borrow and re-query
+        return None
+    return version
+
+
 def query_conv_turn_flags(
     owner_root: Path,
     conv_scope: str,
     *,
     storage=None,
 ) -> ConvTurnFlags:
-    """同一回合连接作用域内最多执行 1 次索引存在性查询，无变更时复用同一快照。"""
+    """同一回合连接作用域内核对连接身份与 (本进程改动标记, data_version, 观察目录修订号, 是否已搬家)，跨进程提交或换连接即重查。"""
     obs_plan_rev = _current_obs_planning_rev(storage.observations_dir) if storage is not None else 0
     obs_marked = is_conv_table_marked(owner_root, observations_table_marker(conv_scope))
-    token = (local_conv_mutation_mark(owner_root, conv_scope), obs_plan_rev, obs_marked)
+    local_mark = local_conv_mutation_mark(owner_root, conv_scope)
     scope = current_connection_scope() if owns_connection_scope() else None
     cache_key = ("fc119_turn_flags", str(owner_root), conv_scope)
     if scope is not None:
         cached = scope.directories.get(cache_key)
-        if cached is not None and cached[0] == token:
-            return cached[1]
+        if cached is not None:
+            peeked = _peek_scoped_conv_db_version(owner_root, scope)
+            if peeked is not None:
+                conn_tok, dv = peeked
+                if conn_tok is cached[0] and cached[1] == (local_mark, dv, obs_plan_rev, obs_marked):
+                    return cached[2]
 
     fams, prefix, upper = _turn_batch_family_query_params(conv_scope)
     with kept_files._borrow_read_connection(owner_root, "user") as conn:
+        conn_tok, dv = _physical_conn_version(conn)
         if upper is not None:
             row = conn.execute(
                 """SELECT
@@ -419,7 +449,8 @@ def query_conv_turn_flags(
         has_unhandled_observations=bool(row[4]),
     )
     if scope is not None:
-        scope.remember_directory(cache_key, (token, flags))
+        token = (local_mark, dv, obs_plan_rev, obs_marked)
+        scope.remember_directory(cache_key, (conn_tok, token, flags))
     return flags
 
 # 安装提示按文件身份淘汰，路径锁仅在持有者或等待者存活时保留。

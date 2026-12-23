@@ -291,3 +291,145 @@ def test_p2_3_capability_review_wakes_and_reviews_second_child_on_db_observation
     finally:
         release_tool.set()
         steps.close()
+
+
+@pytest.mark.parametrize("channel", ["local", "feishu"])
+def test_p1_3_cross_process_writes_visible_in_same_turn_scope_within_file_call_budget(
+    tmp_path: Path, channel: str
+) -> None:
+    import os
+    from collections import Counter
+
+    from agent_py_agent.agent.conversation.observation_index import (
+        query_conv_turn_flags,
+        resolve_conv_db_scope,
+    )
+    from agent_py_agent.agent.io.sqlite_scope import (
+        release_idle_scope_connections,
+        sqlite_connection_scope,
+    )
+    from agent_py_agent.agent.runtime_db.recovery_guard import (
+        long_sqlite_request,
+        sqlite_wakeup,
+    )
+
+    agent, home = _make_agent(tmp_path, channel)
+    store = agent.conversation_store
+    thread = store.threads.get_or_create(
+        {
+            "canonical_user_id": "u-p13",
+            "channel": channel,
+            "owner_id": agent.home_paths.owner_id,
+            "channel_conversation_id": "conv-p13",
+            "channel_user_id": "u-p13",
+        }
+    )
+    tid = thread.thread_id
+    resolved = resolve_conv_db_scope(store.storage.root)
+    assert resolved is not None
+    owner_root, conv_scope = resolved
+    repo_root = str(Path(__file__).resolve().parents[2])
+
+    pindex = store.guidance.ledger.pending_index()
+    with sqlite_wakeup(True), long_sqlite_request(), sqlite_connection_scope(True):
+        assert store.guidance.pending("thread", tid) == []
+        assert pindex.has_pending("thread", tid) is False
+        assert pindex.pending_presence("thread", tid) is False
+        assert store.observations.planning_pending_page(limit=16) == ([], None)
+
+        # 量度同一回合作用域内连续 8 次重复检查产生的文件调用数（必须 <= 5，实际应为 0）
+        home_prefix = str(home.resolve())
+        tracked = {"os.stat", "os.lstat", "open", "os.scandir", "sqlite3.connect"}
+        calls = Counter()
+        counting = True
+
+        def audit_hook(event: str, args: tuple) -> None:
+            if not counting or event not in tracked or not args:
+                return
+            arg0 = args[0]
+            if not isinstance(arg0, (str, bytes, os.PathLike)):
+                return
+            text = os.fsdecode(arg0)
+            if text.startswith("file://"):
+                text = text[7:]
+            if text.startswith(home_prefix):
+                calls[event] += 1
+
+        sys.addaudithook(audit_hook)
+        try:
+            for _ in range(8):
+                flags = query_conv_turn_flags(owner_root, conv_scope, storage=store.storage)
+                assert not flags.has_pending_guidance
+                assert not flags.has_unhandled_observations
+        finally:
+            counting = False
+        assert sum(calls.values()) <= 5, f"expected <= 5 extra file calls, got {dict(calls)}"
+
+        # 另一进程向同一 runtime.db 提交新插话与新观察，当前连接作用域不退出就必须立即可见
+        writer_code = (
+            "import sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from pathlib import Path\n"
+            "from agent_py_agent.agent.user_space import kept_files\n"
+            "kept_files.declare_writable_process()\n"
+            "from agent_py_agent.agent.conversation.store import ConversationStore\n"
+            "s = ConversationStore(Path(sys.argv[2]))\n"
+            "s.guidance.append_once("
+            "{'target_type': 'thread', 'target_id': sys.argv[3], 'message': sys.argv[4]},"
+            " dedupe_key=sys.argv[5])\n"
+            "s.observations.append("
+            "{'thread_id': sys.argv[3], 'requires_main_agent': True, 'summary': sys.argv[6]})\n"
+        )
+        proc1 = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                writer_code,
+                repo_root,
+                str(store.storage.root),
+                tid,
+                "同回合跨进程插话-1",
+                "dk-p13-1",
+                "同回合跨进程观察-1",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert proc1.returncode == 0, proc1.stderr
+
+        assert pindex.has_pending("thread", tid) is True
+        assert pindex.pending_presence("thread", tid) is True
+        assert [e.message for e in store.guidance.pending("thread", tid)] == ["同回合跨进程插话-1"]
+        obs_events, _ = store.observations.planning_pending_page(limit=16)
+        assert [e.summary for e in obs_events] == ["同回合跨进程观察-1"]
+
+        # 消费掉第 1 条后释放当前空闲连接（模拟模型调用/等待导致连接换了一条），另一进程再写第 2 条也必须重查可见
+        store.guidance.mark_status("dk-p13-1", "rejected")
+        store.observations.mark_handled([obs_events[0].observation_id])
+        assert pindex.has_pending("thread", tid) is False
+        release_idle_scope_connections()
+
+        proc2 = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                writer_code,
+                repo_root,
+                str(store.storage.root),
+                tid,
+                "换连接后跨进程插话-2",
+                "dk-p13-2",
+                "换连接后跨进程观察-2",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert proc2.returncode == 0, proc2.stderr
+        assert [e.message for e in store.guidance.pending("thread", tid)] == ["换连接后跨进程插话-2"]
+        obs_events2, _ = store.observations.planning_pending_page(limit=16)
+        assert [e.summary for e in obs_events2] == ["换连接后跨进程观察-2"]
+
