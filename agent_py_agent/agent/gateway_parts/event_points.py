@@ -3,22 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
 from functools import partial
-from pathlib import Path
 
 from ..plugin_events.points import EventPointContext, emit_event, warn_event_assembly_failure
+from ..user_space.owner_resolver import owner_identity_from_owner_id, resolve_owner_home
 
 # 固定结构化原因码；不携带线程或渠道身份。
 PLUGIN_EVENT_THREAD_UNRESOLVED = 'PLUGIN_EVENT_THREAD_UNRESOLVED'
-
-
-# LLM: 复用宿主已冻结的路径，提供 B3 安装读取与连接需要的两个字段；这里不解析或检查文件系统。
-# 类用途: 给后台事件中心传当前用户的既有插件地址，不创建目录或读取安装表。
-@dataclass(frozen=True)
-class _EventOwner:
-    home_dir: Path
-    plugins_dir: Path
 
 
 # LLM: 安全读取可选观察开关，严格 True 才继续；缺配置或 getter 异常只关闭观察，不能包住权限或业务执行。
@@ -47,7 +38,7 @@ def gateway_event_context(agent, routing: dict, *, server=None) -> EventPointCon
         server = server if server is not None else http_service._server_instance
         if server is None or server.agent is None or server.agent.home_paths.root != home.root:
             return None
-        owner = _EventOwner(home.owner_home_dir, home.owner_plugins_dir)
+        owner = resolve_owner_home(home.root, owner_identity_from_owner_id(home.owner_id))
         return EventPointContext(config, partial(plugin_panels_http.publish_plugin_event, server, owner),
             str(routing.get('channel') or ''), thread_id.strip(), str(routing.get('actor') or 'main'),
             str(routing.get('channel_conversation_id') or ''))
