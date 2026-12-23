@@ -33,6 +33,7 @@ from agent_py_agent.agent.user_space.storage_lanes import (
     resolve_storage_lane,
 )
 from agent_py_agent.tests._fake_feishu import fake_feishu
+from agent_py_agent.tests.kept_helpers import kept_json, put_kept
 
 TO_ZHANG = DeliveryContext('feishu', 'ou_zhang', idempotency_key='alarm-1')
 ALARM = ReplyEnvelope('磁盘快满了', urgent=('phone', 'app'))
@@ -192,7 +193,9 @@ def test_stored_outcomes_are_told_even_when_the_bot_is_no_longer_configured(tmp_
 
     # 已发但上次没来得及加急，而现在凭据读不到：照实说没有加急，不影响消息已送达。
     path = store._sent_path('host-delivery:alarm-1')
-    path.write_text(json.dumps({key: value for key, value in json.loads(path.read_text()).items() if key != 'urgent'}))
+    stored = kept_json(path)
+    del stored['urgent']
+    put_kept(path, stored)
     late = deliver_host_envelope(without, store, TO_ZHANG, ReplyEnvelope('告警', urgent=('app',)))
     assert late.delivery_status == 'sent' and len(feishu.rings()) == 1
     assert late.urgent == (UrgentOutcome('app', 'rejected', reason='机器人的凭据现在读不到，所以没有加急'),)
