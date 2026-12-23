@@ -11,7 +11,6 @@
 # 模块用途: 用原运行账、任务保存和通知能力推进 runner 收口及恢复，保持原持久事实与交付顺序。
 from __future__ import annotations
 
-import errno
 import json
 import logging
 import sqlite3
@@ -23,6 +22,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
+from ...common.disk_full import is_disk_full
 from ...runtime_db.operations import AGENT_RUN_TERMINAL_STATUSES, RuntimeConflictError
 from ..models import SUBAGENT_FAILURE_STATUSES, SubAgentRunnerResult, TaskStatus
 from .persistence.run_index import SubagentRunIndexUnavailable
@@ -352,8 +352,8 @@ def _store_closeout(save_task: Callable[[SubAgentTask], object], task: Any, fact
     task.attributes = attrs
     try:
         save_task(task)
-    except OSError as exc:
-        if exc.errno == errno.ENOSPC:
+    except (OSError, sqlite3.Error) as exc:
+        if is_disk_full(exc):
             raise
         return False
     except Exception:  # noqa: BLE001 - 事实落盘失败不能反过来伪造完成

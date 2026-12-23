@@ -199,6 +199,7 @@ class TestError:
         (_sqlite_error(None), "error:sqlite_uncertain:OperationalError"),
         (_sqlite_error(1), "error:sqlite_uncertain:OperationalError"),
         (OSError(5, "input/output error"), "error:io:OSError"),
+        (_sqlite_error(10), "error:sqlite_uncertain:OperationalError"),
     ], ids=lambda value: value if isinstance(value, str) else type(value).__name__)
     def test_other_errors_count_with_a_structured_code(self, error, code):
         assert verdict_for_error(error) == _failure(code)

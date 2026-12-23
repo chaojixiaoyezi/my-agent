@@ -29,6 +29,7 @@ from ..backends.errors import (
     is_provider_transient_error,
     is_provider_usage_limit_error,
 )
+from ..common.disk_full import is_disk_full
 from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..concurrency.daemon_executor import job_result
 from ..concurrency.interrupt import is_interrupted as is_interrupted
@@ -5679,8 +5680,8 @@ class _BackgroundSchedulerWakeMixin:
 
     def _settle_wake_error(self, signal, error, claim, *, checking_park, lifecycle_reason, now):
         # 存储不可写不是这条唤醒反复执行出错；复用现有的阻塞退避，不消耗毒丸次数。
-        if claim is not None and isinstance(error, OSError) and error.errno == errno.ENOSPC:
-            waiting = BlockingIOError(error.errno, "磁盘空间不足，等候原领取收尾")
+        if claim is not None and is_disk_full(error):
+            waiting = BlockingIOError(errno.ENOSPC, "磁盘空间不足，等候原领取收尾")
             from ..scheduler.monitor_attention import DISK_FULL_CODE
 
             waiting.error_code = DISK_FULL_CODE
@@ -6226,7 +6227,7 @@ def _handle_nonquota_wake_error(
         if is_provider_transient_error(error):
             scheduler.scheduler_service.release(claim, now=observed_at)
         else:
-            disk_full = isinstance(error, OSError) and error.errno == errno.ENOSPC
+            disk_full = is_disk_full(error)
             if disk_full:
                 terminal = scheduler.scheduler_service.settle_disk_full(claim, now=observed_at)
                 if terminal is None:

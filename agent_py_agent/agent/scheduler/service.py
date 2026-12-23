@@ -6,8 +6,8 @@ from __future__ import annotations
 
 """Bridge durable owner schedules into the existing same-thread wake queue."""
 
-import errno
 import logging
+import sqlite3
 import threading
 import time
 from collections import OrderedDict
@@ -18,6 +18,7 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+from ..common.disk_full import is_disk_full
 from ..conversation.learning_source import LEARNING_SOURCE_KEY, schedule_projection
 from ..io.sqlite_scope import sqlite_owner_lane
 from ..runtime_errors import DataCorruptionError
@@ -409,7 +410,7 @@ class SchedulerService:
                 error_message=f"定时任务绑定无法确认（{type(exc).__name__}）", now=now,
             )
             return SchedulerWakeClaimResult("stale" if terminal is not None else "busy")
-        if isinstance(binding, OSError):
+        if isinstance(binding, Exception):
             from .monitor_attention import DISK_FULL_CODE
 
             terminal = self.settle_disk_full(claim, now=_current_timestamp(now))
@@ -440,8 +441,8 @@ class SchedulerService:
             if task_status != "active" and terminal_status is None:
                 raise ValueError("scheduled task link status is unknown")
             self.repository.check_run_claim(claim.run_id, claim.claim_id)
-        except OSError as exc:
-            if exc.errno == errno.ENOSPC:
+        except (OSError, sqlite3.Error) as exc:
+            if is_disk_full(exc):
                 return exc
             raise
         return task_status, terminal_status

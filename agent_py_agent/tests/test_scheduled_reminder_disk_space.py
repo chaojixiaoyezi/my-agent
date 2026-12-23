@@ -1,5 +1,6 @@
 """磁盘空间错误只用 OSError 模拟，不外发；保留原到期信号、首次内容和不确定边界。"""
 import errno
+import sqlite3
 import time
 from contextlib import suppress
 from datetime import datetime, timezone
@@ -21,6 +22,18 @@ from agent_py_agent.tests.test_scheduler_quota_settle import _NoticeDelivery
 from agent_py_agent.tests.test_scheduler_runtime import _Backend
 
 make = scripts.make
+
+
+def _full(said_by):
+    """文件调用和数据库各用自己的方式说磁盘写满。"""
+    if said_by == "file":
+        return OSError(errno.ENOSPC, "synthetic write")
+    error = sqlite3.OperationalError("database or disk is full")
+    error.sqlite_errorcode = sqlite3.SQLITE_FULL
+    return error
+
+
+SAID_BY = pytest.mark.parametrize("said_by", ["file", "database"])
 
 
 def _reminder(tmp_path, monkeypatch, kind, now):
@@ -48,7 +61,8 @@ def _reminder(tmp_path, monkeypatch, kind, now):
     return agent, scheduler, delivery
 
 
-def test_a_one_time_reminder_survives_a_disk_that_stays_full_while_it_is_claimed(tmp_path, monkeypatch):
+@SAID_BY
+def test_a_one_time_reminder_survives_a_disk_that_stays_full_while_it_is_claimed(tmp_path, monkeypatch, said_by):
     now = [1_800_000_000.]
     agent, scheduler, delivery = _reminder(tmp_path, monkeypatch, "at", now)
     repo, claim, refused = agent.scheduler_repository, agent.scheduler_repository.claim_run, []
@@ -56,12 +70,12 @@ def test_a_one_time_reminder_survives_a_disk_that_stays_full_while_it_is_claimed
     def claim_run(*args, **kwargs):
         if len(refused) < 8:  # 同因计数失败满 5 次就会结案，写满时一次也不能算。
             refused.append(now[0])
-            raise OSError(errno.ENOSPC, "synthetic claim write")
+            raise _full(said_by)
         return claim(*args, **kwargs)
 
     monkeypatch.setattr(repo, "claim_run", claim_run)
     for _ in range(60):
-        with suppress(OSError):
+        with suppress(OSError, sqlite3.Error):
             scheduler.tick(now=now[0])
         now[0] += 60
     rows, errors = repo.history(limit=10)
@@ -105,9 +119,10 @@ def test_a_one_time_script_that_had_not_started_is_not_left_running(make, monkey
         assert [text for text in case.transport.texts() if "库存只剩 3 件" in text] != []
 
 
+@SAID_BY
 @pytest.mark.parametrize("kind", ["at", "every"])
 @pytest.mark.parametrize("stage", ["bind", "start"])
-def test_due_disk_full_before_running_uses_the_original_wake(tmp_path, monkeypatch, kind, stage):
+def test_due_disk_full_before_running_uses_the_original_wake(tmp_path, monkeypatch, kind, stage, said_by):
     now = [1_800_000_000.]
     agent, scheduler, delivery = _reminder(tmp_path, monkeypatch, kind, now)
     store, repo, start_attempts = agent.conversation_store, agent.scheduler_repository, []
@@ -115,7 +130,7 @@ def test_due_disk_full_before_running_uses_the_original_wake(tmp_path, monkeypat
     def first_write(run_id):
         start_attempts.append(run_id)
         if len(start_attempts) == 1:
-            raise OSError(errno.ENOSPC, "synthetic start write")
+            raise _full(said_by)
 
     if stage == "start":
         original = repo.mark_run_running

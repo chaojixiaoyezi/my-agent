@@ -7,7 +7,6 @@ from __future__ import annotations
 
 """Runner result recording and debrief persistence service."""
 
-import errno
 import logging
 import sqlite3
 import time
@@ -15,6 +14,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 
+from ...common.disk_full import is_disk_full
 from ...runtime_db.executor_liveness import (
     attempt_result_owed,
     retain_attempt_result,
@@ -326,8 +326,8 @@ class SubAgentRunnerResultService:
         finished_at = time.time()
         try:
             return self._record_runner_result(params, finished_at)
-        except OSError as exc:
-            if exc.errno != errno.ENOSPC or params.dry_run or not params.attempt_id:
+        except (OSError, sqlite3.Error) as exc:
+            if not is_disk_full(exc) or params.dry_run or not params.attempt_id:
                 raise
             retain_attempt_result(self.manager.workspace, params, finished_at)
             raise RunnerResultStorageFull(
