@@ -587,6 +587,24 @@ def check_update_storage(roots: Sequence[Path], *, readonly_shm: bool = False) -
                 if not wal_coverage_unavailable(exc):
                     raise
                 incomplete = True  # 继续盘点；其他失败不能按缺旁件处理。
+        seen_gw_dbs: set[Path] = set()
+        for home_root in roots:
+            for candidate in (Path(home_root) / "gateway" / "gateway_state.sqlite3", Path(home_root) / "gateway_state.sqlite3"):
+                resolved_gw = candidate.resolve(strict=False)
+                if resolved_gw in seen_gw_dbs or not candidate.is_file():
+                    continue
+                seen_gw_dbs.add(resolved_gw)
+                try:
+                    with readonly_sqlite_connection(
+                        candidate, blocking=False, require_private_directory=False, stable_wal_snapshot=True,
+                        readonly_shm=readonly_shm,
+                    ) as gw_conn:
+                        if kept_files.has_kept_state(gw_conn):
+                            raised = True
+                except OSError as exc:
+                    if not wal_coverage_unavailable(exc):
+                        raise
+                    incomplete = True
     except (_AdoptionFailure, sqlite3.Error, OSError, ValueError, RuntimeError):
         return "storage_inventory_unknown"
     if incomplete:

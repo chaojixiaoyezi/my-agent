@@ -21,6 +21,7 @@ from agent_py_agent.agent.gateway_parts.request_binding import (
     GatewayTaskBindingWriter,
 )
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.tests.kept_helpers import kept_bytes, kept_exists
 from agent_py_agent.tests.test_gateway_c_http_wait import request
 from agent_py_agent.tests.test_gateway_prepared_route_immutability import _fingerprint
 from agent_py_agent.tests.test_runtime_guidance import _tool_loop_params
@@ -124,10 +125,10 @@ def test_probe_then_original_safe_point_appends_and_original_provider_ack_consum
         assert code == 202
         params = params_for(agent, claim, thread)
         path = inputs.gateway_input_receipt_path(paths, status["request_id"])
-        before = path.read_bytes()
+        before = kept_bytes(path)
         assert guidance.has_pending_turn_input(agent, params)
         assert (
-            path.read_bytes() == before
+            kept_bytes(path) == before
             and len(agent.conversation_store.guidance.pending("request", claim.request_id)) == 1
         )
         assert guidance.inject_pending_turn_input(agent, params)
@@ -176,7 +177,7 @@ def test_non_text_or_inequivalent_options_keep_complete_original_queue(
             assert code == 400 and status["error_code"] == "GATEWAY_WORKSPACE_INVALID", status
             assert status["effect_outcome"] == "not_started" and status["request_id"]
             assert inputs.read_gateway_input_receipt(paths, status["request_id"]) is None
-            assert not (paths.inbox / (status["request_id"] + ".json")).exists()
+            assert not kept_exists(paths.inbox / (status["request_id"] + ".json"))
             return
         assert code == 202 and status["input_state"] == "queued", status
         receipt = inputs.read_gateway_input_receipt(paths, status["request_id"])
@@ -193,12 +194,12 @@ def test_presentation_only_turn_does_not_drain_or_claim_new_input(tmp_path, monk
         code, status = send(server)
         assert code == 202 and status["input_state"] == "active_pending"
         path = inputs.gateway_input_receipt_path(paths, status["request_id"])
-        before = path.read_bytes()
+        before = kept_bytes(path)
         params = params_for(agent, claim, thread)
         presentation = replace(params, consume_pending_turn_input=False, active_turn_user_inputs=[])
         build_tool_loop_prompt(agent, presentation)
         assert not presentation.active_turn_user_inputs
-        assert path.read_bytes() == before
+        assert kept_bytes(path) == before
         assert len(agent.conversation_store.guidance.pending("request", claim.request_id)) == 1
         build_tool_loop_prompt(agent, params)
         assert len(params.active_turn_user_inputs) == 1
@@ -228,10 +229,10 @@ def test_explicit_defaults_and_replayed_input_keep_exact_original_guidance(tmp_p
         receipt = inputs.read_gateway_input_receipt(paths, rid)
         assert receipt.target_turn_id == claim.request_id and receipt.prepared_request["goal"] == text
         path = inputs.gateway_input_receipt_path(paths, rid)
-        before = path.read_bytes()
+        before = kept_bytes(path)
         code, replay = send(server, **options)
         assert code == 202 and replay["request_id"] == rid
-        assert path.read_bytes() == before and not (paths.inbox / (rid + ".json")).exists()
+        assert kept_bytes(path) == before and not kept_exists(paths.inbox / (rid + ".json"))
         entry, = agent.conversation_store.guidance.pending("request", claim.request_id)
         assert entry.message == text.strip()
 

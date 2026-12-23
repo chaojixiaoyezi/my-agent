@@ -58,9 +58,13 @@ from ..conversation.control_commands import (
 )
 from ..conversation.conversation_actor import ActorCurrency, Admit, TurnFinished
 from ..conversation.run_claim import ConversationLaneDeferred
-from ..io.sqlite_scope import sqlite_connection_reuse, sqlite_connection_scope, sqlite_lane_read_scope, sqlite_request_scope
+from ..io.sqlite_scope import (
+    sqlite_connection_reuse,
+    sqlite_connection_scope,
+    sqlite_lane_read_scope,
+    sqlite_request_scope,
+)
 from ..io.verified_read_cache import registry_directory_key
-from ..runtime_db.recovery_guard import sqlite_wakeup
 from ..observability import health_metrics
 from ..observability.concurrency_metrics import (
     gateway_admission_blocked_set,
@@ -70,6 +74,7 @@ from ..observability.concurrency_metrics import (
 )
 from ..owner_scoped_pool import PoolCapacityExceededError
 from ..plugin_host import errors as worker_errors
+from ..runtime_db.recovery_guard import sqlite_wakeup
 from ..runtime_db.repository import request_stage_timing_scope
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from ..settings.defaults import config_value_or_default, default_config_int
@@ -77,6 +82,7 @@ from ..user_space import (
     admin_channel_identity,
     admin_password,
     approval_mode,
+    kept_files,
     managed_owner_generation,
     owner_access,
     owner_resolver,
@@ -107,13 +113,13 @@ from . import (
     terminal_closeout_due,
     terminal_closeout_intent,
 )
-from ..user_space import kept_files
 from . import logging as side_effect_logging
 from .inbox_fairness import GatewayLaneFairness, gateway_inbox_owner
 from .io import (
     GatewayLockDeadlineExpired,
     append_gateway_history_once,
     gateway_cleanup_deadline,
+    gateway_record_exists,
     gateway_request_deadline_scope,
     gateway_request_fingerprint,
     read_json_file_report,
@@ -2847,8 +2853,7 @@ def _history_preparation_failure_response(context, code):
 
 
 def _execute_claimed_gateway_request_steps(context: _ClaimedGatewayRequestContext, paths: GatewayPaths, timing: dict, expected: tuple, *, park=True):
-    with io.active_turn_buffer_scope(context.processing_path):
-        return (yield from _execute_claimed_gateway_request_steps_body(context, paths, timing, expected, park=park))
+    return (yield from _execute_claimed_gateway_request_steps_body(context, paths, timing, expected, park=park))
 
 
 def _execute_claimed_gateway_request_steps_body(context: _ClaimedGatewayRequestContext, paths: GatewayPaths, timing: dict, expected: tuple, *, park=True):
@@ -3105,7 +3110,7 @@ def _settle_missing_provider_guidance(
 
     try:
         with gateway_turn_transition(paths, request_id):
-            if not (path.exists() or (paths.inbox / path.name).exists() or gateway_terminal_exists(paths, path.name)):
+            if not (gateway_record_exists(path) or gateway_record_exists(paths.inbox / path.name) or gateway_terminal_exists(paths, path.name)):
                 recovery._settle_turn_guidance(store, request_id, response)
     except Exception as error:  # noqa: BLE001 原答复的归档仍须尝试，单独保留插话结算异常。
         side_effect_logging._report_gateway_side_effect_error("settle_missing_provider_guidance", request_id, error)
@@ -3379,23 +3384,17 @@ def _finish_claimed_gateway_request_impl(
         _publish_claimed_gateway_terminal, paths, processing_path, request_id, response,
         conversation_store, execution_agent, epoch_binding, expected_execution_attempt_id, expected_lease_epoch,
     )
-    tx_scope = (
-        kept_files.transaction(paths.root, scope="gateway", durable=True)
-        if kept_files.is_enabled(paths.root, scope="gateway")
-        else nullcontext()
-    )
-    with tx_scope:
-        if retain_intent and expected_execution_attempt_id and expected_lease_epoch:
-            if not _terminal_owner_epoch_current(
-                paths, processing_path, request_id, expected_execution_attempt_id, epoch_binding, lock_turn=False,
-            ):
-                return
-            committed = _retain_and_publish_claimed_terminal(
-                paths, processing_path, request_id, response, expected_execution_attempt_id, expected_lease_epoch, publish,
-                owner_epoch=epoch_binding[1] if epoch_binding is not None else None,
-            )
-        else:
-            committed = publish()
+    if retain_intent and expected_execution_attempt_id and expected_lease_epoch:
+        if not _terminal_owner_epoch_current(
+            paths, processing_path, request_id, expected_execution_attempt_id, epoch_binding, lock_turn=False,
+        ):
+            return
+        committed = _retain_and_publish_claimed_terminal(
+            paths, processing_path, request_id, response, expected_execution_attempt_id, expected_lease_epoch, publish,
+            owner_epoch=epoch_binding[1] if epoch_binding is not None else None,
+        )
+    else:
+        committed = publish()
     if committed is not None:
         _try_retire_settled_turn_locks(paths, request_id, expected_execution_attempt_id,
                                       conversation_store, execution_agent, *committed)

@@ -9,6 +9,8 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
+from agent_py_agent.tests.kept_helpers import kept_exists, kept_text
+
 
 class Recorder:
     # LLM: Raw HTTP/files/provider payloads remain on disk; trace projection retains identity, epochs and outcomes.
@@ -105,9 +107,9 @@ class Recorder:
             self.session_offsets[path.resolve()] = len(lines)
         for directory in (paths.processing, paths.done, paths.failed):
             chunk = directory / f"{request_id}.chunks.jsonl"
-            if not chunk.exists():
+            if not kept_exists(chunk):
                 continue
-            for line in chunk.read_text().splitlines():
+            for line in kept_text(chunk).splitlines():
                 row = json.loads(line)
                 progress = row.get("progress", {})
                 if row.get("kind") == "tool_progress" and progress.get("phase") in {"started", "finished"}:

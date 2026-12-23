@@ -1082,9 +1082,15 @@ class _ReceiptFailureCache:
     entries: OrderedDict[str, _ReceiptFailure] = OrderedDict()
 
 
+def _stat_gateway_path(path: Path):
+    if kept_files.active_ref(path) is not None:
+        return kept_files.stat_file(path)
+    return path.stat()
+
+
 def _receipt_failure_stamp(path: Path) -> tuple[int, int] | None:
     try:
-        status = path.stat()
+        status = _stat_gateway_path(path)
         return status.st_mtime_ns, status.st_size
     except OSError:
         return None
@@ -1098,10 +1104,8 @@ def _receipt_failure_stamp_from(status: os.stat_result | None) -> tuple[int, int
 # LLM: 周期对账每条回执只取这一次 stat：失败计数指纹、已消费与已物化快速路径都复用它；文件缺失单独标出。
 # 函数用途: 取一次回执 stat，返回（stat 结果或 None，是否文件缺失）。
 def _receipt_stat(path: Path) -> tuple[os.stat_result | None, bool]:
-    if kept_files.active_ref(path) is not None:
-        return None, not kept_files.exists(path)
     try:
-        return path.stat(), False
+        return _stat_gateway_path(path), False
     except FileNotFoundError:
         return None, True
     except OSError:
@@ -1491,7 +1495,7 @@ def _ack_reconciled_receipt(paths: GatewayPaths, agent: object, path: Path, *, c
     if not consumed_only:
         # queued 回执永远不会被确认；指纹未变的已物化 queued 回执直接返回，不再加锁重读与重算摘要。
         try:
-            stamp_now = _json_file_version(path.stat())
+            stamp_now = _json_file_version(_stat_gateway_path(path))
         except OSError:
             stamp_now = None
         if _cached_queued_materialized(str(path), stamp_now) is not None:
@@ -1592,7 +1596,7 @@ def _cached_queued_materialized(cache_key: str, receipt_version: tuple | None,
     refreshed = entry
     if hot_stamp is None or entry.hot_stamp != hot_stamp:
         try:
-            current = cache_stat_signature(os.stat(entry.request_path))
+            current = cache_stat_signature(_stat_gateway_path(Path(entry.request_path)))
         except OSError:
             return None
         if current != entry.request_stamp:
@@ -1616,7 +1620,7 @@ def _remember_queued_materialized(paths: GatewayPaths, path: Path, cache_key: st
     for folder in (paths.inbox, paths.processing):
         candidate = folder / f"{receipt.request_id}.json"
         try:
-            request_stat = candidate.stat()
+            request_stat = _stat_gateway_path(candidate)
         except OSError:
             continue
         request_path = candidate
@@ -1656,7 +1660,7 @@ def _remember_consumed_receipt_stamp(path: Path, cache_key: str, before_stamp: t
     if before_stamp is None:
         return
     try:
-        after_stat = path.stat()
+        after_stat = _stat_gateway_path(path)
     except OSError:
         return
     if cache_stat_signature(after_stat) != before_stamp or not cache_entry_trustworthy(after_stat.st_mtime_ns):
@@ -2338,26 +2342,19 @@ def _gateway_turn_lifecycle_locked(paths: GatewayPaths, target_turn_id: str) -> 
 # LLM: 原last_name仅定位；有界共享维护核实规范consumed后CAS确认，原页仍交consumer；不借cursor结算或改其writer来源。
 #   已有逐行确认的普通consumer在其原读序中确认；冻结C consumer仍由本共享入口维护，不重复提前读整个普通页。
 # 函数用途: 从pending部分索引领取有界回执页，按原持久位置避免新前缀饿死旧积压。
-_KEPT_RECONCILE_CURSORS: dict[str, dict[str, Any]] = {}
-
-
 def _reconcile_receipt_paths(paths: GatewayPaths, *, limit: int) -> tuple[Path, ...]:
     _receipt_page_versions.set(None)
     receipt_dir = paths.root / "input_receipts"
     kept_active = kept_files.active_dir(receipt_dir) is not None
     if (not kept_active and not receipt_dir.is_dir()) or limit <= 0:
         return ()
+    cursor_path = receipt_dir / "state" / "reconcile_cursor.json"
     deadline = gateway_cleanup_deadline()
     check_io_deadline(deadline)
-    if kept_active:
-        with _RECEIPT_DIR_CACHE_LOCK:
-            previous = _KEPT_RECONCILE_CURSORS.get(str(paths.root), {}).get("last_name", "")
-    else:
-        cursor_path = receipt_dir / "state" / "reconcile_cursor.json"
-        report = read_json_snapshot(cursor_path, context="gateway.input_reconcile_cursor.read", deadline=deadline)
-        check_io_deadline(deadline)
-        _raise_for_input_read_report(report, "gateway input reconcile cursor is unreadable")
-        previous = report.payload.get("last_name", "")
+    report = read_json_snapshot(cursor_path, context="gateway.input_reconcile_cursor.read", deadline=deadline)
+    check_io_deadline(deadline)
+    _raise_for_input_read_report(report, "gateway input reconcile cursor is unreadable")
+    previous = report.payload.get("last_name", "")
     if (not isinstance(previous, str) or previous and
             ("/" in previous or "\\" in previous or not previous.endswith(".json"))):
         raise _receipt_corruption("gateway input reconcile cursor has an invalid last_name",
@@ -2423,13 +2420,6 @@ def _cached_receipt_candidates(directory: Path, *, after: str = "", limit: int =
 # LLM: 保存调用方最后扫描的回执位置，崩溃可重复扫描幂等批次；位置不代表业务已结算，不能跳过本批未扫描行。
 # 函数用途: 在批次退出或原producer安全点，原子保存下一轮回执扫描起点。
 def _commit_reconcile_cursor(paths: GatewayPaths, processed_path: Path) -> None:
-    if kept_files.active_dir(paths.root / "input_receipts") is not None:
-        with _RECEIPT_DIR_CACHE_LOCK:
-            _KEPT_RECONCILE_CURSORS[str(paths.root)] = {
-                "last_name": processed_path.name,
-                "updated_at": time.time(),
-            }
-        return
     cursor_path = paths.root / "input_receipts" / "state" / "reconcile_cursor.json"
     write_json_file_atomic(
         cursor_path,

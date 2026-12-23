@@ -11,6 +11,7 @@ from datetime import date
 from itertools import islice
 from pathlib import Path
 
+from agent_py_agent.tests.kept_helpers import kept_exists, kept_json, kept_text
 from agent_py_agent.tests.slo.fake_provider import FakeProvider
 from agent_py_agent.tests.slo.load import GatewayProcess, durable_receipt, json_request, wait_until
 
@@ -165,7 +166,7 @@ def _before_model_post_gate(path, alias):
         if phase != "prepared" or Path(path).exists():
             return record_wait(claim, model_call_id, phase, **kwargs)
         try:
-            row = json.loads(claim.path.read_bytes())
+            row = kept_json(claim.path)
         except FileNotFoundError:
             return record_wait(claim, model_call_id, phase, **kwargs)
         if row.get("metadata", {}).get("message_id") == alias:
@@ -312,7 +313,7 @@ class Replayer:
         name = f"{request_id}.json"
         if not terminal:
             try:
-                return json.loads((paths.processing / name).read_bytes())
+                return kept_json(paths.processing / name)
             except FileNotFoundError:
                 pass
 
@@ -326,7 +327,7 @@ class Replayer:
 
         # 仅在原终态确实不存在时读取入队原件，避免残留记录遮住已提交结果。
         try:
-            return json.loads((paths.inbox / name).read_bytes())
+            return kept_json(paths.inbox / name)
         except FileNotFoundError:
             return None
 
@@ -555,9 +556,9 @@ class Replayer:
             terminal = self.payload(request_id, terminal=True)
             if terminal is not None:
                 raise AssertionError(f"tool completed without publishing approval: {terminal.get('terminal_response', {}).get('channel_delivery')}")
-            if not chunk.exists():
+            if not kept_exists(chunk):
                 return None
-            for line in chunk.read_text().splitlines():
+            for line in kept_text(chunk).splitlines():
                 row = json.loads(line)
                 if row.get("kind") == "permission_requested":
                     return ToolApprovalRequest.from_mapping(row["permission"])
@@ -570,7 +571,7 @@ class Replayer:
             operation_id=permission.binding["operation_id"], round=permission.round, call_index=permission.call_index)
         decision = ToolApprovalDecision(permission.permission_id, step["decision"])
         decision_path = write_gateway_permission_decision(chunk, permission, decision)
-        self.recorder.raw("approval_decision", json.loads(decision_path.read_text()))
+        self.recorder.raw("approval_decision", kept_json(decision_path))
         self.recorder.event("approval", "effect", **self.fence(row), receipt_id=permission.permission_id,
             operation_id=permission.binding["operation_id"], decision=decision.decision,
             effect_kind="approval_decision", count=1)
@@ -725,7 +726,7 @@ class Replayer:
             assert self.fence(terminal) == self.fence(row)
             assert terminal["terminal_response"]["error_code"] == "ACTIVE_TURN_OUTCOME_UNCERTAIN"
             paths = self.gateway.paths()
-            wait_until(lambda: not any((base / f"{request_id}.json").exists()
+            wait_until(lambda: not any(kept_exists(base / f"{request_id}.json")
                                       for base in (paths.processing, paths.inbox)),
                        self.bounds["condition_seconds"], self.bounds["poll_seconds"])
             assert sum(not record["is_probe"] for record in self.provider.records) == (
@@ -776,7 +777,7 @@ class Replayer:
             for name in ("inbox", "processing", "terminal"):
                 path = getattr(paths, name) / f"{request_id}.json"
                 try:
-                    current = json.loads(path.read_bytes())
+                    current = kept_json(path)
                 except FileNotFoundError:
                     continue
                 except (OSError, ValueError) as error:

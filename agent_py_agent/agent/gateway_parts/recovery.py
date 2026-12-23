@@ -44,7 +44,6 @@ from .io import (
     GATEWAY_REQUEST_FINGERPRINT_SCHEMA,
     _transient_read_failure,
     append_gateway_history_once,
-    discard_active_turn_buffer,
     gateway_cleanup_deadline,
     gateway_record_exists,
     gateway_request_deadline_scope,
@@ -3671,7 +3670,6 @@ def _retire_confirmed_hot_request(paths, path, canonical, payload, *, verify_ide
                     and payload.get("execution_attempt_id") and not _terminal_lease_matches(payload, report.payload)):
                 raise DataCorruptionError(f"gateway hot request belongs to a different execution attempt: {canonical.stem}")
         check_io_deadline(gateway_cleanup_deadline())
-        discard_active_turn_buffer(path)
         if is_kept:
             kept_files.remove(path)
         else:
@@ -4705,7 +4703,7 @@ def rearm_history_preparation(paths, pending_path, *, episode_id, proof) -> bool
             if (report.load_error is not None or report.lock_busy or current.get("id") != request_id
                     or current.get("status") != "pending" or current.get("cancel_requested")
                     or not history_preparation_waiting(current)
-                    or (paths.processing / pending_path.name).exists()
+                    or gateway_record_exists(paths.processing / pending_path.name)
                     or gateway_terminal_exists(paths, pending_path.name)):
                 return False
             require_standalone_request(current)

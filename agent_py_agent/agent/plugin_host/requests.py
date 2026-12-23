@@ -38,7 +38,8 @@ def _read_record(paths, parts, *, sealed=False, allow_missing_path=False):
         else:
             target = paths.root.joinpath(*parts)
             if kept_files.active_ref(target) is not None:
-                raw = kept_files.read(target)
+                kept_entry = kept_files.read_with_stat(target)
+                raw = None if kept_entry is None else kept_entry[0]
             else:
                 raw = read_bytes_beneath(paths.root, parts, max_bytes=_MAX_RECORD_BYTES,
                                          require_dir_fd=True, snapshot_retries=2)

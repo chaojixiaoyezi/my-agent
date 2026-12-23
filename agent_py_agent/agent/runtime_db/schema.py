@@ -36,11 +36,8 @@ from types import EllipsisType
 from ..common.strict_json import load_strict_json
 from ..contracts.optimization_contracts import require_schema_generation
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, TrackedSQLiteConnection
-from ..io.sqlite_lease import SQLiteConnectionLease
 from ..io.sqlite_schema import schema_fingerprint, schema_is_current, stamp_schema
 from ..io.sqlite_scope import (
-    _GuardedKey,
-    _release_entry,
     current_commit_durability,
     current_connection_scope,
     owns_connection_scope,
@@ -58,7 +55,6 @@ from .operation_index_contract import TOOL_OPERATION_CREATED_INDEX_SQL
 from .recovery_guard import (
     RuntimeDatabaseDeferred,
     _runtime_sqlite_error_details,
-    begin_sqlite_borrow,
     classify_sqlite_operational_error,
     close_runtime_connection,
     guarded_runtime_connect,
@@ -641,7 +637,8 @@ _BASE_RUNTIME_SQL = (
     CREATE TABLE IF NOT EXISTS kept_families (
         family TEXT PRIMARY KEY,
         enabled INTEGER NOT NULL,
-        changes INTEGER NOT NULL
+        changes INTEGER NOT NULL,
+        switched_ns INTEGER NOT NULL DEFAULT 0
     )
     """,
     """
@@ -927,6 +924,11 @@ _RUNTIME_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
         "artifact_record_id",
         "artifact_records",
         "ALTER TABLE artifact_records RENAME COLUMN artifact_id TO artifact_record_id",
+    ),
+    (
+        "switched_ns",
+        "kept_families",
+        "ALTER TABLE kept_families ADD COLUMN switched_ns INTEGER NOT NULL DEFAULT 0",
     ),
 )
 
@@ -1714,41 +1716,6 @@ class RuntimeSchemaMixin:
                 _close_runtime_after_error(conn, original)
             return
         shared_tag = _RUNTIME_PARKING_OPENER.get() if scope_tag is None else None
-        if identity is not None and shared_tag is None and owns_connection_scope():
-            scope = current_connection_scope()
-            abs_path = Path(os.path.abspath(self.db_path))
-            begin_sqlite_borrow(abs_path)
-            key = _GuardedKey(scope.pid, scope.thread_id, abs_path, False, scope_tag, None)
-            entry = scope.entries.get(key)
-            if (entry is not None and not entry.in_use and entry.cacheable
-                    and isinstance(entry.conn, TrackedSQLiteConnection)
-                    and entry.file_identity == identity
-                    and not runtime_db_recovery_pending(abs_path)):
-                entry.in_use = True
-                mark_runtime_connection_idle(entry.conn, False)
-                lease = SQLiteConnectionLease(entry.conn, owns_connection_scope)
-                body_error = None
-                try:
-                    remaining = model_read_timeout_ms()
-                    with sqlite_attempt_busy_timeout(lease, remaining) if remaining is not None else nullcontext():
-                        _verify_runtime_borrow(lease, identity)
-                        yield RuntimeWriteFence(lease, self.db_path)
-                except BaseException as exc:
-                    body_error = exc
-                    raise
-                finally:
-                    lease._invalidate()
-                    if (body_error is None and entry.conn._lease_error is None
-                            and not runtime_db_recovery_pending(abs_path)):
-                        if entry.conn.in_transaction:
-                            entry.conn.rollback()
-                        entry.conn.close_lease_cursors()
-                        entry.in_use = False
-                        scope.entries.move_to_end(key)
-                        mark_runtime_connection_idle(entry.conn, True)
-                    else:
-                        _release_entry(scope, key, entry, error=body_error)
-                return
         # 本次借用若刚新开物理连接，_runtime_connect 已在同一连接核过代际；复用时核对物理连接上的已验证版本。
         fresh = []
 
@@ -1758,7 +1725,9 @@ class RuntimeSchemaMixin:
             return conn
 
         # 60TUI-W1：只有 parked_runtime_connection_reuse 声明了开启方标签的读写借用走停放复用；只读借用从不停放。
-        with scoped_guarded_connection(self.db_path, False, connect, shared=shared_tag, scope_tag=scope_tag) as conn:
+        with scoped_guarded_connection(
+            self.db_path, False, connect, shared=shared_tag, scope_tag=scope_tag, verified_identity=identity,
+        ) as conn:
             remaining = model_read_timeout_ms()
             with sqlite_attempt_busy_timeout(conn, remaining) if remaining is not None else nullcontext():
                 if not fresh:

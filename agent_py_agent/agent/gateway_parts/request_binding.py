@@ -22,6 +22,7 @@ from ..conversation.run_claim import (
 from ..runtime_errors import DataCorruptionError
 from . import request_timeline
 from .io import (
+    gateway_record_exists,
     gateway_turn_transition,
     read_json_file_report,
     try_gateway_turn_transition,
@@ -964,7 +965,7 @@ def _project_current_holder_pin(store, thread_id, holder, payload):
 def _gateway_pin_holder_state(paths, holder_id: str) -> str:
     name = f"{holder_id}.json"
     try:
-        if (paths.inbox / name).exists() or (paths.processing / name).exists():
+        if gateway_record_exists(paths.inbox / name) or gateway_record_exists(paths.processing / name):
             return "active"
         return "settled" if gateway_terminal_exists(paths, name) else "missing"
     except (OSError, ValueError, DataCorruptionError):

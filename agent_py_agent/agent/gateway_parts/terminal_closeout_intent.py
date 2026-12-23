@@ -20,7 +20,7 @@ from ..common.nofollow_fs import (
 from ..io.verified_read_cache import registry_directory_key
 from ..runtime_errors import DataCorruptionError
 from ..user_space import kept_files
-from .io import read_buffered_active_payload, read_json_snapshot, validated_gateway_request_fingerprint
+from .io import read_json_snapshot, validated_gateway_request_fingerprint
 
 _SCHEMA = "gateway_terminal_closeout_intent.v1"
 _ATTEMPTS_LOCK = Lock()
@@ -67,9 +67,6 @@ def read_closeout_processing_snapshot(paths, path, request_id):
 
 
 def _read_snapshot(paths, path):
-    buffered = read_buffered_active_payload(path)
-    if buffered is not None:
-        return buffered
     if kept_files.active_ref(path) is not None:
         try:
             raw = kept_files.read(path)

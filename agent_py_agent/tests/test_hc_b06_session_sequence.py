@@ -14,6 +14,7 @@ from agent_py_agent.agent.session.manager import SessionManager
 from agent_py_agent.cli import chat
 from agent_py_agent.cli.chat_parts.chat_prompt_queue import pop_all_matching
 from agent_py_agent.cli.chat_parts.plain_state import ChatJob
+from agent_py_agent.tests.kept_helpers import kept_exists, kept_json
 
 
 @pytest.mark.parametrize("intervening", ["newer_touch", "delete", "recreate"])
@@ -305,7 +306,7 @@ def test_isolated_gateway_stream_steer_stop_new_next(tmp_path, monkeypatch):
             running = worker.submit(_process_gateway_requests, agent, paths)
             try:
                 assert entered.wait(120)
-                record = json.loads((paths.processing / f"{first_id}.json").read_text())
+                record = kept_json(paths.processing / f"{first_id}.json")
                 conversation = request_conversation_key(record)
                 binding = scheduler.sequencer.snapshot(conversation)["active"]
                 assert binding[:2] == (first_id, record["execution_attempt_id"])
@@ -329,10 +330,10 @@ def test_isolated_gateway_stream_steer_stop_new_next(tmp_path, monkeypatch):
             finally:
                 release.set()
             assert running.result(timeout=75) == 1
-        assert not (paths.processing / f"{first_id}.json").exists()
+        assert not kept_exists(paths.processing / f"{first_id}.json")
         assert read_gateway_execution_target(paths, agent.conversation_store, thread_id) is None
         assert agent.conversation_store.claims.load(thread_id).get("status") != "running"
-        first = json.loads(first_response.read_text())
+        first = kept_json(first_response)
         assert first["status"] == "interrupted" and first["error_code"] == "INTERRUPTED", first
         marker = scheduler.post(actor.TurnFinished("local-agent", conversation, "marker"))
         marker.result(timeout=5)
@@ -343,7 +344,7 @@ def test_isolated_gateway_stream_steer_stop_new_next(tmp_path, monkeypatch):
         next_id, _next_chunks, next_response = submit("开始下一轮")
         assert next_id != first_id
         assert _process_gateway_requests(agent, paths) >= 1
-        next_result = json.loads(next_response.read_text())
+        next_result = kept_json(next_response)
         assert next_result["ok"] is True
         current, error = agent.conversation_store.threads.resolve_report(
             channel="chat", channel_conversation_id=session, channel_user_id="local-agent",

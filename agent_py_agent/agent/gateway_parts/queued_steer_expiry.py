@@ -6,8 +6,10 @@ import time
 from pathlib import Path
 
 from ..runtime_errors import DataCorruptionError
+from ..user_space import kept_files
 from .io import (
     GatewayLockDeadlineExpired,
+    gateway_record_exists,
     gateway_request_fingerprint,
     gateway_turn_transition,
     read_json_file_report,
@@ -80,7 +82,7 @@ def expire_queued_steer_locked(
     if report.load_error is not None:
         raise DataCorruptionError("queued_steer_unreadable")
     current = report.payload
-    if not current or current != expected or (paths.processing / path.name).exists():
+    if not current or current != expected or gateway_record_exists(paths.processing / path.name):
         return None
     _require_never_started(current)
     from .input_delivery_service import require_gateway_prepared_identity
@@ -124,7 +126,7 @@ def project_expired_steer(paths: GatewayPaths, request_id: str) -> bool:
             raise DataCorruptionError("queued_steer_terminal_unavailable")
         payload = current.payload or terminal.payload
         canonical = _committed_expiry(paths, payload)
-        if canonical is None or (paths.processing / path.name).exists():
+        if canonical is None or gateway_record_exists(paths.processing / path.name):
             raise DataCorruptionError("queued_steer_terminal_conflict")
         _require_never_started(payload)
         inputs.require_gateway_prepared_identity(paths, payload)
@@ -143,7 +145,10 @@ def project_expired_steer(paths: GatewayPaths, request_id: str) -> bool:
                 settled = False
         _project_recovered_terminal_response(paths, request_id, settled)
         if settled and current.payload:
-            path.unlink()
+            if kept_files.active_ref(path) is not None:
+                kept_files.remove(path)
+            else:
+                path.unlink()
             forget_finished_active_request(paths.inbox, path.name)  # B5A：与终态提交路径一样摘掉已结束成员。
         return settled
 
@@ -155,8 +160,8 @@ def _queued_receipt_target_ended(paths, receipt, canonical):
     if (not isinstance(target, str) or not target or target != expected
             or target in {'.', '..'} or any(char in target for char in ('/', '\\', '\x00'))):
         return False
-    if ((paths.processing / (target + '.json')).exists()
-            or (paths.inbox / (target + '.json')).exists()):
+    if (gateway_record_exists(paths.processing / (target + '.json'))
+            or gateway_record_exists(paths.inbox / (target + '.json'))):
         return False
     report = read_gateway_terminal_envelope_report(paths.terminal / (target + '.json'),
         request_id=target, include_sealed=True)

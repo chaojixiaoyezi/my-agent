@@ -406,10 +406,12 @@ def extract_user_owner_root(parts: tuple[str, ...]) -> tuple[Path, tuple[str, ..
 
 
 def resolve_kept_path(
-    path: Path,
+    path: Path | str,
     families: Mapping[str, KeptFileFamily] = FAMILIES,
 ) -> KeptFileRef | None:
     """纯路径分量匹配，不做任何文件系统系统调用。"""
+    if not isinstance(path, Path):
+        path = Path(path)
     parts = path.parts
     if len(parts) < 3 or ".." in parts:
         return None
@@ -451,10 +453,12 @@ def resolve_kept_path(
 
 
 def resolve_kept_dirs(
-    directory: Path,
+    directory: Path | str,
     families: Mapping[str, KeptFileFamily] = FAMILIES,
 ) -> tuple[KeptDirRef, ...] | None:
     """返回匹配同一目录的全部已登记类（如 requests/done 同时含 .json 与 .chunks.jsonl）。"""
+    if not isinstance(directory, Path):
+        directory = Path(directory)
     parts = directory.parts
     if len(parts) < 2 or ".." in parts:
         return None

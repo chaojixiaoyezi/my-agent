@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Literal
 
 from ..io.sqlite_connection import sqlite_error_details
+from ..user_space import kept_files
 from ._due_waker_index import register_ordered_waker
 from .loop_health import segment_stage
 from .paths import GatewayPaths, gateway_paths_from_root
@@ -50,7 +51,6 @@ from .request_ready_schema import (
 from .request_ready_schema import (
     initialize_ready_index as _initialize,
 )
-from ..user_space import kept_files
 from .request_ready_schema import (
     ready_index_database as _database,
 )
@@ -1898,7 +1898,7 @@ def _select_ready_requests_kept(
         if not isinstance(payload, dict):
             continue
         path = inbox / name
-        stamp = f"kept:{mtime_ns}"
+        stamp = f"kept:{_rev}:{len(body)}:{mtime_ns}"
         terminal_missing = not kept_files.exists(terminal_dir / name)
         rank, queued, _owner = _ready_order(path, payload, stamp)
         if include_pins:

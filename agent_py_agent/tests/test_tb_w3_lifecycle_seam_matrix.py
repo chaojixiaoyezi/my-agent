@@ -34,6 +34,7 @@ from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.cli.chat_client_context import GatewayChatClientAgent
 from agent_py_agent.cli.chat_parts import tui_actions, tui_worker, tui_worker_paths
 from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime
+from agent_py_agent.tests.kept_helpers import kept_exists
 from agent_py_agent.tests.test_local_ask_owner_transport import _http_case
 
 PHASES = ("P1_queued", "P2_prep", "P3_between_tools", "P4_final_stream",
@@ -486,8 +487,8 @@ class _Cell:
     # 函数用途: 只认领真实首条已接收请求，已被真实停止的请求不再执行。
     def start_first(self):
         path = self.paths.inbox / f"{self.first_id}.json"
-        if not path.exists():
-            assert (self.paths.terminal / path.name).exists()
+        if not kept_exists(path):
+            assert kept_exists(self.paths.terminal / path.name)
             return
         submitted = []
         worker.dispatch_pending_requests(self.paths, worker.AdmissionLimits(1, 1),
@@ -588,7 +589,7 @@ class _Cell:
     # LLM: Only already acknowledged producer files drive test-owned dispatch; no payload is written.
     # 函数用途: 等真实客户端确认接收后，再让测试调度器消费该请求。
     def accepted_inbox_ready(self):
-        return any((self.paths.inbox / f"{row['body']['request_id']}.json").exists()
+        return any(kept_exists(self.paths.inbox / f"{row['body']['request_id']}.json")
                    for row in self.ledger["accepted"])
 
     # LLM: An empty dispatch tick is not quiescence while async producers still own work.
@@ -605,7 +606,7 @@ class _Cell:
             rid = row["body"]["request_id"]
             self.ledger["receipts"][rid] = inputs.read_gateway_input_receipt(self.paths, rid)
             path = self.paths.terminal / f"{rid}.json"
-            if path.exists():
+            if kept_exists(path):
                 self.ledger["terminals"][rid] = read_json_file(path)
         threads = self.agent.conversation_store.threads.list(limit=0)
         self.ledger["threads"] = {thread.thread_id: thread for thread in threads}
@@ -665,7 +666,7 @@ def test_lifecycle_seam_matrix(tmp_path, monkeypatch, request, phase, action, en
         case.until(case.first_submitted.is_set, "first /ask accepted")
         if phase == "P1_queued":
             case.until(case.reached.is_set, "queued phase before client running-state publication")
-            assert (case.paths.inbox / f"{case.first_id}.json").exists()
+            assert kept_exists(case.paths.inbox / f"{case.first_id}.json")
             case.act(action)
             case.start_first()
         else:

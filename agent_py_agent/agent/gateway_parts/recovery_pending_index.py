@@ -1510,8 +1510,12 @@ class RecoveryPendingIndex:
     def page(self, kind: str, *, after: str = "", limit: int = 128) -> tuple[tuple[str, int], ...]:
         if self._is_kept():
             fam = _kept_family_for_kind(kind)
+            count = max(0, min(128, int(limit)))
             after_key = f"{after}.json" if after else ""
-            rows = kept_files.pending_page(self.root, fam, pending_state=1, after=after_key, limit=max(0, min(128, int(limit))))
+            rows = kept_files.pending_page(self.root, fam, pending_state=1, after=after_key, limit=count)
+            if len(rows) < count and after_key:
+                wrap_rows = kept_files.pending_page(self.root, fam, pending_state=1, after="", limit=count - len(rows))
+                rows = (*rows, *(r for r in wrap_rows if r[0] <= after_key))
             return tuple((_from_kept_key(k), ver) for k, _m, ver, _b in rows)
         with self._read_connection() as db:
             return self._page(db, kind, after, limit)

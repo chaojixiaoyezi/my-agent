@@ -85,21 +85,7 @@ def _kept_files():
     return _KEPT_FILES_MOD
 
 
-@dataclass
-class _ActiveTurnBuffer:
-    raw_text: str
-    dirty: bool = False
-    depth: int = 0
-
-
-_ACTIVE_TURN_LOCK = threading.Lock()
-_ACTIVE_TURN_BUFFERS: dict[Path, _ActiveTurnBuffer] = {}
-
-
 def gateway_record_exists(path: Path) -> bool:
-    with _ACTIVE_TURN_LOCK:
-        if path in _ACTIVE_TURN_BUFFERS:
-            return True
     kept = _kept_files()
     if kept.active_ref(path) is not None:
         return kept.exists(path)
@@ -109,96 +95,10 @@ def gateway_record_exists(path: Path) -> bool:
 def list_gateway_json_files(directory: Path) -> list[Path]:
     kept = _kept_files()
     if kept.active_dir(directory) is not None:
-        return kept.listing(directory, "*.json")
+        return [directory / name for name in kept.listing(directory, "*.json")]
     if not directory.exists():
         return []
     return sorted(directory.glob("*.json"))
-
-
-def read_buffered_active_payload(path: Path) -> dict | None:
-    with _ACTIVE_TURN_LOCK:
-        entry = _ACTIVE_TURN_BUFFERS.get(path)
-        raw = None if entry is None else entry.raw_text
-    if raw is None:
-        return None
-    parsed = json.loads(raw)
-    return parsed if isinstance(parsed, dict) else None
-
-
-def _read_buffered_active_text(path: Path) -> str | None:
-    with _ACTIVE_TURN_LOCK:
-        entry = _ACTIVE_TURN_BUFFERS.get(path)
-        return None if entry is None else entry.raw_text
-
-
-def _stage_active_turn_text(path: Path, raw_text: str) -> bool:
-    with _ACTIVE_TURN_LOCK:
-        entry = _ACTIVE_TURN_BUFFERS.get(path)
-        if entry is None:
-            return False
-        entry.raw_text = raw_text
-        entry.dirty = True
-        return True
-
-
-def flush_active_turn_buffer(path: Path, *, durable: bool = True) -> bool:
-    with _ACTIVE_TURN_LOCK:
-        entry = _ACTIVE_TURN_BUFFERS.get(path)
-        if entry is None or not entry.dirty:
-            return False
-        raw_bytes = entry.raw_text.encode("utf-8")
-    _kept_files().write(path, raw_bytes, durable=durable)
-    with _ACTIVE_TURN_LOCK:
-        current = _ACTIVE_TURN_BUFFERS.get(path)
-        if current is entry and current.raw_text.encode("utf-8") == raw_bytes:
-            current.dirty = False
-    return True
-
-
-def discard_active_turn_buffer(path: Path) -> None:
-    with _ACTIVE_TURN_LOCK:
-        _ACTIVE_TURN_BUFFERS.pop(path, None)
-
-
-@contextmanager
-def active_turn_buffer_scope(path: Path):
-    kept = _kept_files()
-    if kept.active_ref(path) is None:
-        yield
-        return
-    with _ACTIVE_TURN_LOCK:
-        existing = _ACTIVE_TURN_BUFFERS.get(path)
-        if existing is not None:
-            existing.depth += 1
-        else:
-            existing = None
-    if existing is None:
-        try:
-            raw_text = kept.read(path).decode("utf-8")
-        except FileNotFoundError:  # absent: processing record removed before scope entered
-            yield
-            return
-        with _ACTIVE_TURN_LOCK:
-            entry = _ACTIVE_TURN_BUFFERS.get(path)
-            if entry is None:
-                entry = _ActiveTurnBuffer(raw_text=raw_text, dirty=False, depth=1)
-                _ACTIVE_TURN_BUFFERS[path] = entry
-            else:
-                entry.depth += 1
-    try:
-        yield
-    finally:
-        flush_bytes: bytes | None = None
-        with _ACTIVE_TURN_LOCK:
-            entry = _ACTIVE_TURN_BUFFERS.get(path)
-            if entry is not None:
-                entry.depth -= 1
-                if entry.depth <= 0:
-                    _ACTIVE_TURN_BUFFERS.pop(path, None)
-                    if entry.dirty:
-                        flush_bytes = entry.raw_text.encode("utf-8")
-        if flush_bytes is not None and kept.exists(path):
-            kept.write(path, flush_bytes, durable=True)
 
 
 _O_DIRECTORY = int(os.__dict__.get("O_DIRECTORY", 0))
@@ -453,12 +353,7 @@ def write_json_file_atomic(
                 write_stage("write")
             try:
                 if prepared_path is None:
-                    staged = False
-                    if is_kept and not durability:
-                        serialized = serialize_private_json_no_newline(payload, sort_keys=sort_keys)
-                        staged = _stage_active_turn_text(path, serialized)
-                    if not staged:
-                        write_private_json_file_atomic_no_newline_unlocked(path, payload, sort_keys=sort_keys, **options)
+                    write_private_json_file_atomic_no_newline_unlocked(path, payload, sort_keys=sort_keys, **options)
                 elif is_kept:
                     kept.write(path, prepared_path.read_bytes())
                     _unlink_tmp_file(prepared_path)
@@ -615,10 +510,7 @@ def read_json_file_report(path: Path, *, context: str = "gateway.json.read", blo
     check_io_deadline(deadline)
     archive_budget = {} if deadline is None else {"deadline": deadline}
     try:
-        buffered = _read_buffered_active_text(path)
-        if buffered is not None:
-            payload = json.loads(buffered)
-        elif _kept_files().active_ref(path) is not None:
+        if _kept_files().active_ref(path) is not None:
             kept = _kept_files()
             try:
                 raw = kept.read(path)
@@ -691,11 +583,8 @@ def _transient_read_failure(exc: BaseException) -> bool:
 def read_json_snapshot(path: Path, *, context: str = "gateway.json.snapshot", trusted_root: Path | None = None,
                        deadline: float | None = None, wait_for_archive_index: bool = False) -> GatewayJsonReadReport:
     check_io_deadline(deadline)
-    buffered = _read_buffered_active_text(path)
     kept = _kept_files()
-    if buffered is not None:
-        raw = buffered.encode("utf-8")
-    elif kept.active_ref(path) is not None:
+    if kept.active_ref(path) is not None:
         try:
             found = kept.read_with_stat(path)
             raw = None if found is None else found[0]
@@ -840,12 +729,7 @@ def update_json_file_atomic(
             _mark_gateway_request_started()
             # 可选提交门只包最后的真实替换；原始读取、严格代次校验及写入去重保持原语义。
             with commit_scope() if commit_scope is not None else nullcontext():
-                staged = False
-                if is_kept and commit_scope is None:
-                    serialized = serialize_private_json_no_newline(updated, sort_keys=True)
-                    staged = _stage_active_turn_text(path, serialized)
-                if not staged:
-                    write_private_json_file_atomic_no_newline_unlocked(path, updated, sort_keys=True, **options)
+                write_private_json_file_atomic_no_newline_unlocked(path, updated, sort_keys=True, **options)
     ready.close()
     _return_inbox_after_receipt(path, updated)
     return updated
@@ -891,25 +775,22 @@ def _skip_write_is_safe(path: Path, read_version: os.stat_result | None) -> bool
 def _read_json_dict_unlocked_report(
     path: Path, *, require_existing: bool = False,
 ) -> tuple[dict, bool, str, os.stat_result | None]:
-    buffered = _read_buffered_active_text(path)
     kept = _kept_files()
-    if buffered is not None or kept.active_ref(path) is not None:
-        if buffered is not None:
-            raw_text = buffered
-        else:
-            try:
-                raw_text = kept.read(path).decode("utf-8")
-            except FileNotFoundError:  # absent: missing kept JSON returns empty baseline unless require_existing
-                if require_existing:
-                    raise FileNotFoundError(path) from None
-                return {}, False, "", None
+    if kept.active_ref(path) is not None:
+        found = kept.read_with_stat(path)
+        if found is None:
+            if require_existing:
+                raise FileNotFoundError(path) from None
+            return {}, False, "", None
+        raw_text = found[0].decode("utf-8")
+        kstat = found[1]
         try:
             current = json.loads(raw_text)
         except json.JSONDecodeError:  # absent: corrupt kept JSON falls back to empty baseline for rewrite
-            return {}, False, "", None
+            return {}, False, "", kstat
         if not isinstance(current, dict):
-            return {}, False, raw_text, None
-        return current, True, raw_text, None
+            return {}, False, raw_text, kstat
+        return current, True, raw_text, kstat
     after: os.stat_result | None = None
     raw_text = ""
     try:
@@ -1311,7 +1192,12 @@ def _locked_json_path(path: Path, *, blocking: bool = True, category=None):
         with _scoped_commit_deadline(armed):
             deadline = _effective_request_lock_deadline(armed)
             _check_http_lock_deadline(armed, deadline)
-            with ordered_lock(level, handle.lock, blocking=True, observed_path=path, deadline_s=deadline) as acquired:
+            with ExitStack() as held:
+                acquired = held.enter_context(ordered_lock(level, handle.lock, blocking=False, observed_path=path))
+                if not acquired:
+                    acquired = held.enter_context(
+                        ordered_lock(level, handle.lock, blocking=True, observed_path=path, deadline_s=deadline)
+                    )
                 if not acquired:
                     raise GatewayLockDeadlineExpired()
                 _check_http_lock_deadline(armed, deadline)
