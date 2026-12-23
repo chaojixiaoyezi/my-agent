@@ -18,7 +18,7 @@ from agent_py_agent.agent.adapter.progress_draft import GatewayProgressBatch
 from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.io.readonly_sqlite import readonly_sqlite_connection
 from agent_py_agent.agent.user_space import kept_files
-from agent_py_agent.tests.kept_helpers import kept_exists
+from agent_py_agent.tests.kept_helpers import kept_bytes, kept_exists
 
 
 @pytest.mark.parametrize("channel,user", [("local", "main"), ("feishu", "ou_fixture")])
@@ -225,35 +225,51 @@ def test_optional_read_retry_retains_existing_write_intent_until_next_tick(tmp_p
     from agent_py_agent.agent.adapter import delivery
 
     store = GatewayReplyDeliveryStore(tmp_path / "channel-delivery")
-    row, _ = store.put_if_absent(PendingGatewayReply("fixture-wait", "local", "main", "fixture-message"))
-    key = store._pending_path(row.stable_id).stem
-    store._begin_pending(key)
-    index = store.root / "pending.sqlite3"
-    worker = GatewayReplyDeliveryWorker(store, poll_response=lambda _: None,
-        deliver_response=lambda *_: pytest.fail("pending observation must not deliver"))
+    kept_files.close_connections(tmp_path, scope="gateway")
+    # 只有旧投影有 intents 表；先按真实旧写法布置，再用正常写进程导入。
+    with kept_files.writable_process_scope(False):
+        row, _ = store.put_if_absent(PendingGatewayReply("fixture-wait", "local", "main", "fixture-message"))
+        path = store._pending_path(row.stable_id)
+        key = path.stem
+        store._begin_pending(key)
+        index = store.root / "pending.sqlite3"
+        worker = GatewayReplyDeliveryWorker(store, poll_response=lambda _: None,
+            deliver_response=lambda *_: pytest.fail("pending observation must not deliver"))
+        try:
+            with closing(sqlite3.connect(index.as_uri() + "?mode=ro", uri=True, isolation_level=None)) as db:
+                before = db.execute("PRAGMA data_version").fetchone()
+                if cut == "reader":
+                    visits = _expire_one_read(monkeypatch, delivery, "private_projection_connection", index)
+                else:
+                    # Simulate preemption immediately after choosing a read budget. The wrapper itself
+                    # checks it before entering the typed reader; the next tick sees the original clock.
+                    clock = delivery._io_clock
+                    visits = []
+
+                    def resumed():
+                        visits.append(None)
+                        return clock() - 1 if len(visits) == 1 else clock()
+
+                    monkeypatch.setattr(delivery, "_io_clock", resumed)
+                assert worker.run_once() == 0 and visits
+                assert db.execute("SELECT key FROM intents").fetchall() == [(key,)]
+                assert db.execute("PRAGMA data_version").fetchone() == before
+                assert worker.run_once() == 0 and not db.execute("SELECT key FROM intents").fetchall()
+                assert store.pending() == [row]
+                # 再留下一项真实的旧意图：新布局接管时既不能丢这条待发，也不能把它当作已发。
+                store._begin_pending(key)
+                assert db.execute("SELECT key FROM intents").fetchall() == [(key,)]
+                original = path.read_bytes()
+        finally:
+            store.close()
+    sqlite_pool.discard_budgeted_writer(index)
+    reopened = GatewayReplyDeliveryStore(store.root)
     try:
-        with closing(sqlite3.connect(index.as_uri() + "?mode=ro", uri=True, isolation_level=None)) as db:
-            before = db.execute("PRAGMA data_version").fetchone()
-            if cut == "reader":
-                visits = _expire_one_read(monkeypatch, delivery, "private_projection_connection", index)
-            else:
-                # Simulate preemption immediately after choosing a read budget. The wrapper itself
-                # checks it before entering the typed reader; the next tick sees the original clock.
-                clock = delivery._io_clock
-                visits = []
-
-                def resumed():
-                    visits.append(None)
-                    return clock() - 1 if len(visits) == 1 else clock()
-
-                monkeypatch.setattr(delivery, "_io_clock", resumed)
-            assert worker.run_once() == 0 and visits
-            assert db.execute("SELECT key FROM intents").fetchall() == [(key,)]
-            assert db.execute("PRAGMA data_version").fetchone() == before
-            assert worker.run_once() == 0 and not db.execute("SELECT key FROM intents").fetchall()
-            assert store.pending() == [row]
+        assert reopened.pending() == [row]
+        assert kept_bytes(path) == original and not reopened.was_sent(row.stable_id)
+        assert kept_files.db_path_for_root(tmp_path).is_file() and not index.exists()
     finally:
-        store.close()
+        reopened.close()
 
 
 def test_due_page_read_is_not_optional_maintenance(tmp_path, monkeypatch):
@@ -282,23 +298,38 @@ def test_due_page_read_is_not_optional_maintenance(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("signal", ["unverified", "interrupted"])
 def test_optional_read_only_defers_an_identified_budget(monkeypatch, tmp_path, signal):
-    from agent_py_agent.agent.adapter import delivery
+    from agent_py_agent.agent.adapter import delivery, host_delivery_settlement
     from agent_py_agent.agent.io.projection_read_error import ProjectionReadUnavailableError
 
     store = GatewayReplyDeliveryStore(tmp_path / "channel-delivery")
-    row, _ = store.put_if_absent(PendingGatewayReply("fixture-wait", "local", "main", "fixture-message"))
+    index = store.root / "pending.sqlite3"
     error = (InterruptedError("fixture stop") if signal == "interrupted" else
              ProjectionReadUnavailableError("fixture observation unavailable", reason="unverified_read", retryable=False))
 
-    def unavailable(path, **options):
-        assert path == store.root / "pending.sqlite3" and options.get("read_only")
+    def unavailable_legacy(path, **options):
+        assert path == index and options.get("read_only")
+        raise error
+
+    def unavailable_kept(db_root, scope, *, writable_hint=None):
+        assert db_root == tmp_path and scope == "gateway"
         raise error
 
     try:
+        kept_files.close_connections(tmp_path, scope="gateway")
+        with kept_files.writable_process_scope(False):
+            row, _ = store.put_if_absent(PendingGatewayReply("fixture-wait", "local", "main", "fixture-message"))
+            with monkeypatch.context() as patch:
+                patch.setattr(delivery, "private_projection_connection", unavailable_legacy)
+                with pytest.raises(type(error)) as observed:
+                    store.maintain_pending()
+            assert observed.value is error and store.pending() == [row]
+        # 原先的待核对意图已并入行事务；共用维护现在实际读取的是新库中的清点游标。
+        sqlite_pool.discard_budgeted_writer(index)
+        assert store.pending() == [row] and not index.exists()
         with monkeypatch.context() as patch:
-            patch.setattr(delivery, "private_projection_connection", unavailable)
+            patch.setattr(kept_files, "_borrow_read_connection", unavailable_kept)
             with pytest.raises(type(error)) as observed:
-                store.maintain_pending()
+                host_delivery_settlement.advance_shared(delivery._HostSettlementIO, store, delivery.time.time())
         assert observed.value is error and store.pending() == [row]
     finally:
         store.close()
