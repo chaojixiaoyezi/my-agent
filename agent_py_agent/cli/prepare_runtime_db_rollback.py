@@ -708,6 +708,7 @@ def _prepare_rollback(args, budget) -> dict:
             _ROLLBACK_SEGMENT_HANDLERS[lane](root, receipt, apply=apply)
     if receipt["state"] in allowed_states:
         from ..agent.user_space import kept_files
+        from .kept_export import export_person
 
         owner_rows, owner_fams = kept_files.count_kept_state(owner_home, scope="user")
         gw_rows, gw_fams = (
@@ -723,7 +724,7 @@ def _prepare_rollback(args, budget) -> dict:
                     else []
                 )
                 owner_written = (
-                    kept_files.export_all(owner_home, scope="user")
+                    export_person(owner_home)
                     if (owner_rows or owner_fams)
                     else []
                 )

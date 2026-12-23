@@ -935,6 +935,7 @@ def rollback(args, *, prefix=None, expected=None):
         batch.restore_memory_migration_backups(roots, check_backup_handoff)
         from ..agent.runtime_db.offline_generation_adoption import discover_runtime_db_targets
         from ..agent.user_space import kept_files
+        from .kept_export import export_person
 
         kept_exported = False
         gw_root = services.paths.root
@@ -954,7 +955,7 @@ def rollback(args, *, prefix=None, expected=None):
                 seen_owners.add(owner_key)
                 check_backup_handoff()
                 if kept_files.count_kept_state(db_target.owner_home, scope="user") != (0, 0):
-                    kept_files.export_all(db_target.owner_home, scope="user")
+                    export_person(db_target.owner_home)
                     kept_exported = True
         try:
             frozen = batch.freeze(roots)

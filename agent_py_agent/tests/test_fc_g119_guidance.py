@@ -593,7 +593,7 @@ def test_corrupt_runtime_db_salvage_preserves_guidance_and_observation_rows(tmp_
 def test_rollback_export_1208_readback_and_reupgrade(tmp_path: Path) -> None:
     owner, conv_root = _owner_and_conv(tmp_path, "feishu")
     repo_root = Path(__file__).resolve().parents[2]
-    src_1208 = Path("/private/tmp/xh/1208src")
+    src_1208 = os.environ.get("MY_AGENT_RELEASE_1208_EXPORT", "")  # 旧版源码目录；没给时用本版的纯文件读法核对
     try:
         store = ConversationStore(conv_root)
         thread = store.threads.get_or_create({"canonical_user_id": "u-1208", "now": 100.0})
@@ -672,11 +672,10 @@ def test_rollback_export_1208_readback_and_reupgrade(tmp_path: Path) -> None:
 import json, sys
 from pathlib import Path
 
-use_1208 = sys.argv[3] == "1"
-if use_1208:
-    sys.path.insert(0, "/private/tmp/xh/1208src")
+if sys.argv[3]:
+    sys.path.insert(0, sys.argv[3])
     import agent_py_agent
-    assert str(Path(agent_py_agent.__file__).resolve()).startswith("/private/tmp/xh/1208src")
+    assert Path(agent_py_agent.__file__).resolve().is_relative_to(Path(sys.argv[3]).resolve())
     from agent_py_agent.agent.conversation.store import ConversationStore
     from agent_py_agent.agent.conversation import guidance_reply_obligations
     ctx = None
@@ -720,13 +719,14 @@ finally:
                 readback_1208,
                 str(conv_root),
                 tid,
-                "1" if src_1208.is_dir() else "0",
+                src_1208,
             ],
             cwd=repo_root,
             capture_output=True,
             text=True,
-            check=True,
+            check=False,
         )
+        assert proc.returncode == 0, proc.stderr[-3000:]
         out = json.loads(proc.stdout.strip().splitlines()[-1])
         assert out["pend_g"] == [g_pending.guidance_id]
         assert out["all_g"] == [[g_pending.guidance_id, 0.0], [g_consumed.guidance_id, 106.0]]

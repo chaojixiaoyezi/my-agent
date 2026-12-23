@@ -45,8 +45,8 @@ from ..user_space.kept_file_families import (
 from .models import ObservationEvent
 from .projection_sqlite import close_failed_factory, readonly_rows
 
-_CONV_MUTATION_LOCK = threading.Lock()
-_LOCAL_CONV_MUTATION_SEQ: dict[str, int] = {}
+# 每个会话库最近一次本进程改动的标记：改一次换一个新对象，写一个字典项本身就是原子的，不需要锁。
+_LOCAL_CONV_MUTATION_MARKS: dict[str, object] = {}
 _NO_OBS_ARCHIVE_SCOPES: set[str] = set()
 
 
@@ -90,15 +90,11 @@ def _conv_scope_cache_id(owner_root: Path, conv_scope: str) -> str:
 
 
 def note_conv_db_mutation(owner_root: Path, conv_scope: str) -> None:
-    key = _conv_scope_cache_id(owner_root, conv_scope)
-    with _CONV_MUTATION_LOCK:
-        _LOCAL_CONV_MUTATION_SEQ[key] = _LOCAL_CONV_MUTATION_SEQ.get(key, 0) + 1
+    _LOCAL_CONV_MUTATION_MARKS[_conv_scope_cache_id(owner_root, conv_scope)] = object()
 
 
-def local_conv_mutation_seq(owner_root: Path, conv_scope: str) -> int:
-    key = _conv_scope_cache_id(owner_root, conv_scope)
-    with _CONV_MUTATION_LOCK:
-        return _LOCAL_CONV_MUTATION_SEQ.get(key, 0)
+def local_conv_mutation_mark(owner_root: Path, conv_scope: str) -> object | None:
+    return _LOCAL_CONV_MUTATION_MARKS.get(_conv_scope_cache_id(owner_root, conv_scope))
 
 
 def is_conv_table_marked(owner_root: Path, marker_name: str) -> bool:
@@ -267,8 +263,7 @@ def query_conv_turn_flags(
     """同一回合连接作用域内最多执行 1 次索引存在性查询，无变更时复用同一快照。"""
     obs_plan_rev = _current_obs_planning_rev(storage.observations_dir) if storage is not None else 0
     obs_marked = is_conv_table_marked(owner_root, observations_table_marker(conv_scope))
-    mut_seq = local_conv_mutation_seq(owner_root, conv_scope)
-    token = (mut_seq, obs_plan_rev, obs_marked)
+    token = (local_conv_mutation_mark(owner_root, conv_scope), obs_plan_rev, obs_marked)
     scope = current_connection_scope() if owns_connection_scope() else None
     cache_key = ("fc119_turn_flags", str(owner_root), conv_scope)
     if scope is not None:
