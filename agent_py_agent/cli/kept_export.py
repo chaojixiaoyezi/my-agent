@@ -14,11 +14,15 @@ TableExport = tuple[tuple[str, ...], Callable[[Path], list[Path]]]
 def person_table_exports() -> tuple[TableExport, ...]:
     from ..agent.conversation.guidance_pending_index import export_guidance_to_files
     from ..agent.conversation.observation_index import export_observations_to_files
+    from ..agent.user_space.fr_export_fc_d import export_wake_state_to_1208
+    from ..agent.user_space.fr_export_fc_e import export_token_ledgers_to_1208
 
     return (
         (("conversation_guidance_entries", "conversation_guidance_delivered", "conversation_guidance_errors",
           "conversation_guidance_replies"), export_guidance_to_files),
         (("conversation_observations", "conversation_observation_acks"), export_observations_to_files),
+        (("wake_locators", "wake_root_locators", "wake_meta"), export_wake_state_to_1208),
+        (("tok_turns", "tok_summary"), export_token_ledgers_to_1208),
     )
 
 

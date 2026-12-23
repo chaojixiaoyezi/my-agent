@@ -194,6 +194,62 @@ _DEFAULT_FAMILIES: tuple[KeptFileFamily, ...] = (
         filename_suffix=".json",
         move_group=None,
     ),
+    KeptFileFamily(
+        name="user_wake_dedupe",
+        scope="user",
+        relative_dir=("conversations", "wake_queue", "dedupe"),
+        filename_suffix=".json",
+        move_group=None,
+    ),
+    KeptFileFamily(
+        name="user_wake_handled",
+        scope="user",
+        relative_dir=("conversations", "wake_queue", "handled"),
+        filename_suffix=".json",
+        move_group=None,
+    ),
+    KeptFileFamily(
+        name="user_wake_normal",
+        scope="user",
+        relative_dir=("conversations", "wake_queue", "normal"),
+        filename_suffix=".json",
+        move_group=None,
+    ),
+    KeptFileFamily(
+        name="user_wake_urgent",
+        scope="user",
+        relative_dir=("conversations", "wake_queue", "urgent"),
+        filename_suffix=".json",
+        move_group=None,
+    ),
+    KeptFileFamily(
+        name="user_ws_wake_dedupe",
+        scope="user",
+        relative_dir=("workspace", "runtime", "workspaces", "*", "conversations", "wake_queue", "dedupe"),
+        filename_suffix=".json",
+        move_group=None,
+    ),
+    KeptFileFamily(
+        name="user_ws_wake_handled",
+        scope="user",
+        relative_dir=("workspace", "runtime", "workspaces", "*", "conversations", "wake_queue", "handled"),
+        filename_suffix=".json",
+        move_group=None,
+    ),
+    KeptFileFamily(
+        name="user_ws_wake_normal",
+        scope="user",
+        relative_dir=("workspace", "runtime", "workspaces", "*", "conversations", "wake_queue", "normal"),
+        filename_suffix=".json",
+        move_group=None,
+    ),
+    KeptFileFamily(
+        name="user_ws_wake_urgent",
+        scope="user",
+        relative_dir=("workspace", "runtime", "workspaces", "*", "conversations", "wake_queue", "urgent"),
+        filename_suffix=".json",
+        move_group=None,
+    ),
 )
 
 FAMILIES: Mapping[str, KeptFileFamily] = MappingProxyType({
