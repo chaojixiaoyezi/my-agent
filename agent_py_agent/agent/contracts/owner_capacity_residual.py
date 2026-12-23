@@ -11,10 +11,10 @@ UNSUPERVISED_ACTIVE_RUNS_ISSUE = "unsupervised_active_runs"
 UNSUPERVISED_LISTED_IDS = 8
 
 
-# LLM: 唯一路径公式：owner 容量投影固定放在 owner 工作区下 .my-agent/subagent_capacity，不扫其它目录。
+# LLM: 唯一路径公式：owner 容量投影固定放在 owner 工作区下 runtime/services/subagent_capacity，不扫其它目录。
 # 函数用途: 返回该 owner 容量投影目录。
 def owner_capacity_directory(owner_workspace_dir: str | Path) -> Path:
-    return Path(owner_workspace_dir) / ".my-agent" / "subagent_capacity"
+    return Path(owner_workspace_dir) / "runtime" / "services" / "subagent_capacity"
 
 
 # LLM: 只在已持只读事务的 SQLite 连接上查 projects 与 occupancy；按 cap_prefixed 切统一运行库/v2 库或旧库表名。
@@ -22,22 +22,16 @@ def owner_capacity_directory(owner_workspace_dir: str | Path) -> Path:
 def read_unsupervised_residual(db, *, cap_prefixed: bool = False) -> dict:
     projects_table = "cap_projects" if cap_prefixed else "projects"
     occupancy_table = "cap_occupancy" if cap_prefixed else "occupancy"
-    row = db.execute(
-        f"SELECT COUNT(DISTINCT p.path), COUNT(o.run_id) "
-        f"FROM {projects_table} p JOIN {occupancy_table} o ON o.project=p.path AND o.active=1 "
-        f"WHERE p.issue=?",
-        (UNSUPERVISED_ACTIVE_RUNS_ISSUE,),
-    ).fetchone()
-    ids = db.execute(
-        f"SELECT o.run_id FROM {projects_table} p JOIN {occupancy_table} o "
-        f"ON o.project=p.path AND o.active=1 WHERE p.issue=? "
-        f"ORDER BY o.updated_at ASC, o.run_id ASC LIMIT ?",
+    joined = f"FROM {projects_table} p JOIN {occupancy_table} o ON o.project=p.path AND o.active=1 WHERE p.issue=?"
+    row = db.execute(f"SELECT count(DISTINCT p.path),count(*) {joined}", (UNSUPERVISED_ACTIVE_RUNS_ISSUE,)).fetchone()
+    listed = db.execute(
+        f"SELECT p.path,o.run_id {joined} ORDER BY p.path,o.run_id LIMIT ?",
         (UNSUPERVISED_ACTIVE_RUNS_ISSUE, UNSUPERVISED_LISTED_IDS),
     ).fetchall()
     return {
         "projects": int(row[0] or 0) if row is not None else 0,
         "active_runs": int(row[1] or 0) if row is not None else 0,
-        "run_ids": [str(item[0]) for item in ids],
+        "run_ids": [f"{Path(path).parent.name}/{run_id}" for path, run_id in listed],
     }
 
 
@@ -82,7 +76,7 @@ def read_owner_unsupervised_residual(
                     ).fetchone() is not None
                     if has_families:
                         fam = connection.execute(
-                            "SELECT enabled FROM kept_families WHERE family='owner_capacity_index'",
+                            "SELECT enabled FROM kept_families WHERE family='subagent_owner_capacity'",
                         ).fetchone()
                         if fam is not None and int(fam[0]) == 1:
                             return read_unsupervised_residual(connection, cap_prefixed=True)
