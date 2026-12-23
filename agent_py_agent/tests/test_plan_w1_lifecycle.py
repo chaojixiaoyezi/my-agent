@@ -254,15 +254,9 @@ def test_old_generation_late_write_cannot_replace_successor(tmp_path, monkeypatc
     assert read_json_file(context.paths.state) == successor
 
 
-@pytest.mark.parametrize("forced", [False, True])
-@pytest.mark.parametrize("cleanup_error", [False, True])
-def test_standalone_entry_never_spawns_after_unexpected_cleanup(tmp_path, monkeypatch, forced, cleanup_error):
-    context = fixture_context(tmp_path, monkeypatch)
+def standalone_entry(context, tmp_path, monkeypatch, worker):
+    """真实入口 _run_standalone_gateway，只换掉建代理、线程和信号；服务循环与清理由各用例给出。"""
     context.agent.root = tmp_path
-    entered, release = threading.Event(), threading.Event()
-    worker = threading.Thread(target=lambda: (entered.set(), release.wait(5)))
-    worker.start()
-    spawned = []
     monkeypatch.setattr(process, "make_agent", lambda _args: context.agent)
     monkeypatch.setattr(process, "gateway_paths", lambda _agent: context.paths)
     monkeypatch.setattr(process, "_gateway_run_context_from_args", lambda _args: context)
@@ -271,6 +265,36 @@ def test_standalone_entry_never_spawns_after_unexpected_cleanup(tmp_path, monkey
     monkeypatch.setattr(process, "_install_gateway_signal_handlers", lambda *a: {})
     monkeypatch.setattr(process, "_restore_gateway_signal_handlers", lambda *a: None)
     monkeypatch.setattr(process, "_cmd_gateway_run_threads", lambda *a, **k: (threading.Event(), worker, worker, worker, None))
+
+
+@pytest.mark.parametrize("hanging", ["record_standalone_stop_observation", "record_standalone_stop"])
+def test_an_ordinary_stop_does_not_wait_for_a_user_folder_that_does_not_answer(tmp_path, monkeypatch, caplog, hanging):
+    context, answers, asked = fixture_context(tmp_path, monkeypatch), threading.Event(), []
+    standalone_entry(context, tmp_path, monkeypatch, threading.Thread())
+    monkeypatch.setattr(process, "_run_gateway_service_loop", lambda *_a, **_k: {"stop_request": {
+        "requested_at": time.time(), "reason": "received SIGTERM", "source": "signal", "target_process": context.process_identity}})
+    monkeypatch.setattr(process, "_cmd_gateway_run_cleanup", lambda _request: {"drain_complete": True, "alive_threads": []})
+    for name in ("record_standalone_stop_observation", "record_standalone_stop"):
+        monkeypatch.setattr(process, name, lambda *_a, name=name: asked.append(name) or name == hanging and answers.wait(10))
+    monkeypatch.setattr(process, "SHUTDOWN_WAIT_SECONDS", 0.2)
+    began = time.monotonic()
+    try:
+        assert process._run_standalone_gateway(SimpleNamespace(config=tmp_path / "agent.yaml"), object()) == 0
+        assert time.monotonic() - began < 5 and asked[-1] == hanging and "GATEWAY_CLOSEOUT_LATE steps=1" in caplog.text
+    finally:
+        answers.set()
+    assert read_json_file(context.paths.state)["status"] == "stopped"
+
+
+@pytest.mark.parametrize("forced", [False, True])
+@pytest.mark.parametrize("cleanup_error", [False, True])
+def test_standalone_entry_never_spawns_after_unexpected_cleanup(tmp_path, monkeypatch, forced, cleanup_error):
+    context = fixture_context(tmp_path, monkeypatch)
+    entered, release = threading.Event(), threading.Event()
+    worker = threading.Thread(target=lambda: (entered.set(), release.wait(5)))
+    worker.start()
+    spawned = []
+    standalone_entry(context, tmp_path, monkeypatch, worker)
     def cleanup(request):
         if cleanup_error:
             raise OSError("single controlled cleanup failure")

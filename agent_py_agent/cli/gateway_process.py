@@ -1156,6 +1156,11 @@ def _closeout_in_owner_homes(deadline: float, steps: tuple[Callable[[], object],
     return [None if step in late else step.result() for step in running]
 
 
+def _record_standalone_stop(run_context, lifecycle, cleanup_report) -> None:
+    record_standalone_stop_observation(lifecycle, run_context, cleanup_report)
+    record_standalone_stop(run_context, lifecycle, cleanup_report)
+
+
 def _finish_deferred_http_stop(request: GatewayRunCleanupRequest, host_stop: _GatewayHostStop) -> None:
     worker = host_stop.pending_http_stop
     if worker is not None:
@@ -1229,7 +1234,8 @@ def _finish_gateway_run_cleanup(
     if checkpoint:
         # Neither optional diagnostics nor an all-owner inventory may delay publication.
         # Scope tokens and registered sessions survive in their original owner stores.
-        host_shutdown_executors = _mark_host_shutdown_executors(deadline=host_stop.cleanup_deadline)
+        host_shutdown_executors, = _closeout_in_owner_homes(
+            host_stop.cleanup_deadline, (partial(_mark_host_shutdown_executors, deadline=host_stop.cleanup_deadline),))
         surviving_background_sessions = None
     elif natural_drain:
         # 业务结算与失败证据不依赖诊断。可选工作共用剩余时间，不为每个 owner 重新授时。
@@ -1237,9 +1243,8 @@ def _finish_gateway_run_cleanup(
             host_shutdown_executors, surviving_background_sessions, _ = _closeout_in_owner_homes(host_stop.cleanup_deadline, (
                 _mark_host_shutdown_executors, partial(_record_surviving_background_sessions, request), _flush_decision_reach_counts))
     else:
-        host_shutdown_executors = _mark_host_shutdown_executors()
-        surviving_background_sessions = _record_surviving_background_sessions(request)
-        _flush_decision_reach_counts()
+        host_shutdown_executors, surviving_background_sessions, _ = _closeout_in_owner_homes(time.monotonic() + SHUTDOWN_WAIT_SECONDS, (
+            _mark_host_shutdown_executors, partial(_record_surviving_background_sessions, request), _flush_decision_reach_counts))
     if host_stop is None or (host_stop.pending_http_stop is None
                              and (not checkpoint or time.monotonic() < host_stop.cleanup_deadline)):
         paths = request.context.paths
@@ -2043,8 +2048,8 @@ def _run_standalone_gateway(args, lifecycle) -> int:
                 if limit is not None:
                     cutoff = min(cutoff, limit)
             with gateway_terminal_cleanup_scope(deadline=cutoff):
-                record_standalone_stop_observation(lifecycle, run_context, cleanup_report)
-                record_standalone_stop(run_context, lifecycle, cleanup_report)
+                # 盘点要打开每个用户的目录。
+                _closeout_in_owner_homes(cutoff, (partial(_record_standalone_stop, run_context, lifecycle, cleanup_report),))
         except Exception as stop_obs_exc:
             logging.getLogger(__name__).warning("gateway stop observation failed: %s", stop_obs_exc)
     if termination_kind == "planned_restart" and exit_code == 0 and handover_result and handover_result.get("handover_allowed"):
