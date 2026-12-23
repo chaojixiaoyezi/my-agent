@@ -28,6 +28,15 @@ from .fr_export_files import directory, install_output, matches, run_destination
 from .fr_export_old import FrozenReaders, OldReader, Probe
 from .fr_export_state import Output, Page, Refusal, Source, need
 from .fr_export_state import Watermark as Watermark
+from .fr_export_state import (
+    count_model_usage_state as count_model_usage_state,
+)
+from .fr_export_state import (
+    export_model_usage as export_model_usage,
+)
+from .fr_export_state import (
+    has_model_usage_rows as has_model_usage_rows,
+)
 
 
 @dataclass(frozen=True)
