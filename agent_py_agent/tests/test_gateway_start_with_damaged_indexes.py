@@ -4,7 +4,10 @@ import random
 
 import pytest
 
+from agent_py_agent.agent.collaboration.store import CollaborationStore
+from agent_py_agent.agent.io.sqlite_pool import retire_idle_connections
 from agent_py_agent.agent.scheduler.repository import SchedulerRepository
+from agent_py_agent.agent.subagents.manager import SubAgentManager
 from agent_py_agent.tests.test_res_w14_scheduler_history_self_heal import (
     _create_job,
     _finish_due_run,
@@ -59,3 +62,42 @@ def test_damaged_scheduler_history_index_is_rebuilt_from_the_ledger(tmp_path, ca
     kept = [file for file in index.parent.glob(index.name + ".damaged-*") if not file.name.endswith(("-wal", "-shm", ".lock"))]
     assert [file.read_bytes() for file in kept] == [content]
     assert f"SCHEDULER_HISTORY_INDEX_REBUILT path={index}" in caplog.text
+
+
+def _kept(index):
+    return [file.read_bytes() for file in index.parent.glob(index.name + ".damaged-*")
+            if not file.name.endswith(("-wal", "-shm", ".lock"))]
+
+
+@DAMAGE
+def test_damaged_collaboration_index_is_rebuilt_from_the_cases(tmp_path, caplog, damage):
+    before = CollaborationStore(tmp_path / "collaboration")
+    case = before.open_case({"thread_id": "thread"})
+    index = before.history_index.path
+    del before
+    content = _break(index, damage)
+
+    started = CollaborationStore(tmp_path / "collaboration")
+
+    while not (report := started.backfill_history_index())["complete"]:
+        assert not report["errors"]
+    assert started.history_index.case_signature(case.case_id) == started._history_signature(case.case_id)
+    assert _kept(index) == [content] and f"COLLABORATION_INDEX_REBUILT path={index}" in caplog.text
+
+
+# 只登记了一个 run 的小库砍掉后半，打开时读到的页都还在，起步和查询照常，不在这里重建。
+@pytest.mark.parametrize("damage", [_schema_page, _random], ids=["schema_page", "random_bytes"])
+def test_damaged_subagent_run_index_is_rebuilt_from_the_runs(tmp_path, caplog, damage):
+    before = SubAgentManager(tmp_path / "subagents")
+    run_id = before.create_run(goal="查资料", thought="", plan=[]).id
+    index = before.persistence.run_index.path
+    del before
+    retire_idle_connections(now=float("inf"), path=index)
+    content = _break(index, damage)
+
+    started = SubAgentManager(tmp_path / "subagents")
+
+    while not (report := started.persistence.run_index.backfill(started.persistence.load))["complete"]:
+        assert not report["errors"]
+    assert started.persistence.run_index.known_ids([run_id]) == {run_id}
+    assert _kept(index) == [content] and f"SUBAGENT_RUN_INDEX_REBUILT path={index}" in caplog.text

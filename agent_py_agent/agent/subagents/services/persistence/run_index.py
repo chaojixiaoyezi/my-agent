@@ -34,14 +34,14 @@ from ....common.opaque_id import validate_opaque_id
 from ....common.value_parsing import text_value
 from ....concurrency.retry import retry_remaining_seconds
 from ....conversation.authority import CONVERSATION_REQUEST_ID_ATTR
-from ....io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, TrackedSQLiteConnection
+from ....io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, TrackedSQLiteConnection, sqlite_error_details
 from ....io.sqlite_pool import (
     PooledSqlite,
     nonblocking_sqlite_checkout,
     retire_idle_connections,
     sqlite_checkout_may_wait,
 )
-from ....io.sqlite_scope import ensure_private_sqlite_birth
+from ....io.sqlite_scope import ensure_private_sqlite_birth, rebuild_damaged_projection
 from ....runtime_errors import RecoverableRuntimeError
 from ...coordination import active_creation_root, creation_guard_held, note_creation_commit
 from ...direct_parent_lifecycle import parent_wait_blocks_dispatch
@@ -324,8 +324,17 @@ class SubagentRunIndex:
         self._pool = _RunIndexPool(self)
         self._reader = self if read_only else type(self)(self.workspace, read_only=True)
         if not read_only:
-            with self.connect():
-                pass
+            try:
+                with self.connect():
+                    pass
+            except sqlite3.DatabaseError as error:
+                if sqlite_error_details(error).get("category") != "structural":
+                    raise
+                # 构造 Agent 时就打开本索引，它写坏了不能让网关或这位用户起不来；各 run 的 task.json 才是原件，新库按原库存流程回填。
+                rebuild_damaged_projection(self.path, error, lambda: {"source": "subagent_canonical_runs"})
+                logger.warning("SUBAGENT_RUN_INDEX_REBUILT path=%s reason=%s", self.path, error)
+                with self.connect():
+                    pass
 
     # LLM: 只复用原DDL和八项旧源采样，原始运行目录保留且partial不得冒充完整覆盖。
     # 函数用途: 在当前连接重装查找表与原覆盖元数据，不同步扫描历史。

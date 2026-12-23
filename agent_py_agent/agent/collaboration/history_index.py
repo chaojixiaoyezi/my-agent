@@ -24,7 +24,8 @@ from ..io.readonly_sqlite import (
     ProjectionReadUnavailableError,
     readonly_sqlite_connection,
 )
-from ..io.sqlite_scope import ensure_private_sqlite_birth
+from ..io.sqlite_connection import sqlite_error_details
+from ..io.sqlite_scope import ensure_private_sqlite_birth, rebuild_damaged_projection
 from .identity import agent_identity_keys
 from .models import AGENT_CAPABILITY_STATUS_AVAILABLE, AgentCapability
 from .request_status import is_blocked_request_status, is_declined_request_status
@@ -51,8 +52,19 @@ class CollaborationHistoryIndex:
         ensure_private_dir(self.root)
         self.path = self.root / ".history-index.sqlite3"
         with locked_json_path(self.root / ".history-init"):
-            with self.connect() as db:
-                self._install(db)
+            try:
+                self._open()
+            except sqlite3.DatabaseError as error:
+                if sqlite_error_details(error).get("category") != "structural":
+                    raise
+                # 主身份的 Agent 构造时就打开本索引，它写坏了不能让整个网关起不来；case、请求、证据和交接账本都是原件，由后台回填。
+                rebuild_damaged_projection(self.path, error, lambda: {"source": "collaboration_ledgers"})
+                logger.warning("COLLABORATION_INDEX_REBUILT path=%s reason=%s", self.path, error)
+                self._open()
+
+    def _open(self):
+        with self.connect() as db:
+            self._install(db)
 
     # LLM: 原case和名册不动，缺cases目录视为无旧case；尚有来源时保持partial并沿原后台回填。
     # 函数用途: 在当前连接安装原投影表和覆盖标记。
