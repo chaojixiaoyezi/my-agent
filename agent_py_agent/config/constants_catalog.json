@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2177,
+  "count": 2181,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -50,6 +50,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "既保留\"还在失败\"的可观测性，又不把日志刷爆。"
+    },
+    {
+      "name": "_SENDS_IN_FLIGHT_WAIT_SECONDS",
+      "file": "agent_py_agent/agent/adapter/delivery.py",
+      "value": 1.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "measured: 12-22 故障测试的 459 条回复，对方收下以后到记完账中位数 2 毫秒；对方一直卡住时，停机仍要在 5 秒内结束。"
     },
     {
       "name": "_SENT_RECEIPT_MAINTENANCE_INTERVAL_SECONDS",
@@ -7610,6 +7618,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "measured: 12-22 本机 1,142 个用户，一步平时不到 0.25 秒；5 秒内回来的慢盘不必换线程。"
+    },
+    {
+      "name": "_SLOW_OWNERS_REST_COUNT",
+      "file": "agent_py_agent/agent/gateway_parts/owner_steps.py",
+      "value": 5,
+      "unit": "个",
+      "category": "其它",
+      "description": "measured: 12-22 目录正常时一步 0.02 秒，隔 0.1 秒就轮到下一个；慢用户再多，合起来也只占循环六分之一的时间。"
     },
     {
       "name": "_APPROVAL_LEGACY_CHUNK_TAIL_BYTES",
@@ -15260,6 +15276,14 @@
       "description": "函数用途: 让出执行权的行间隔。"
     },
     {
+      "name": "_FOREIGN_ROWS_BLOCK_BYTES",
+      "file": "agent_py_agent/agent/user_space/home_index_rebuild.py",
+      "value": 262144,
+      "unit": "字节",
+      "category": "其它",
+      "description": "measured: 12-22 本机 1,142 个用户，两份共享索引共 142 MB。逐行解析每人每天 1.84 秒、分 61 拍；按 256 KB 一块找，0.05 秒、一两拍。"
+    },
+    {
       "name": "_INDEX_WRITE_CACHE_BUDGET_PERCENT",
       "file": "agent_py_agent/agent/user_space/home_indexes.py",
       "value": 15,
@@ -17274,6 +17298,14 @@
       "unit": "秒",
       "category": "上限预算",
       "description": "后台主循环每拍规划就绪会话（逐 owner 的 prepare/ready 查询）的时间预算秒数；用尽后下一拍从 owner 游标处继续。"
+    },
+    {
+      "name": "_EXIT_GRACE_SECONDS",
+      "file": "agent_py_agent/cli/gateway_process.py",
+      "value": 10.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "measured: 12-22 真网关、21 个用户，停机期限之后到进程结束最多 1 秒；留十倍。接班的进程最多等 60 秒。"
     },
     {
       "name": "_NONBLOCKING_DRAIN_SECONDS",
