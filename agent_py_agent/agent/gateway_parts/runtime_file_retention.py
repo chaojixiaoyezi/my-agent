@@ -901,11 +901,16 @@ def _segment_index(paths, *, write=False, deadline=None, wait_for_index: bool = 
     check_io_deadline(deadline)
     if not write:
         archived = _present(index.parent / "segments")
-        if not archived and not _present(index):
+        try:
+            index_size = index.lstat().st_size
+        # absent: 文件不存在才按未建索引处理；有旧段仍重建，其他读取错误照常上抛。
+        except FileNotFoundError:
+            index_size = None
+        if not archived and index_size is None:
             yield None
             return
         try:
-            if archived and (not _present(index) or index.lstat().st_size == 0):
+            if archived and index_size in (None, 0):
                 with _segment_index(paths, write=True):
                     pass
             with _archive_index_connection(index, readonly_sqlite_connection, deadline=deadline,
