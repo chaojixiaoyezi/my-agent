@@ -935,14 +935,14 @@ def rollback(args, *, prefix=None, expected=None):
         batch.restore_memory_migration_backups(roots, check_backup_handoff)
         from ..agent.runtime_db.offline_generation_adoption import discover_runtime_db_targets
         from ..agent.user_space import kept_files
-        from .kept_export import export_person
+        from .kept_export import export_gateway, export_person
 
         kept_exported = False
         gw_root = services.paths.root
         if gw_root is not None:
             check_backup_handoff()
             if kept_files.count_kept_state(gw_root, scope="gateway") != (0, 0):
-                kept_files.export_all(gw_root, scope="gateway")
+                export_gateway(gw_root)
                 kept_exported = True
         seen_owners: set[Path] = set()
         for home_root in roots:

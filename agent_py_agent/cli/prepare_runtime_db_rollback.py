@@ -708,7 +708,7 @@ def _prepare_rollback(args, budget) -> dict:
             _ROLLBACK_SEGMENT_HANDLERS[lane](root, receipt, apply=apply)
     if receipt["state"] in allowed_states:
         from ..agent.user_space import kept_files
-        from .kept_export import export_person
+        from .kept_export import export_gateway, export_person
 
         owner_rows, owner_fams = kept_files.count_kept_state(owner_home, scope="user")
         gw_rows, gw_fams = (
@@ -719,7 +719,7 @@ def _prepare_rollback(args, budget) -> dict:
         if owner_rows or owner_fams or gw_rows or gw_fams:
             if apply:
                 gw_written = (
-                    kept_files.export_all(gateway_root, scope="gateway")
+                    export_gateway(gateway_root)
                     if gateway_root is not None and (gw_rows or gw_fams)
                     else []
                 )

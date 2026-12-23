@@ -1,12 +1,19 @@
-"""退回旧版前，把一个人记在自己库里的小文件和专用表放回旧版认得的文件里：所有导出函数都登记在这一处。"""
+"""退回旧版前，把记在库里的小文件和专用表放回旧版认得的文件里：每个人、网关各有一张登记表，所有导出都从这里走。"""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 from ..agent.user_space import kept_files
 
 TableExport = tuple[tuple[str, ...], Callable[[Path], list[Path]]]
+
+# 只是定位行、能从小文件重建的表：退回前清空，以后再升级时重建，不留过期的行。
+PERSON_PROJECTIONS = ("ch_delivery_pending", "ch_delivery_meta")
+GATEWAY_PROJECTIONS = (
+    "ch_delivery_pending", "ch_delivery_meta", "gw_ingress_entries", "gw_ingress_lanes", "gw_ingress_lane_heads",
+    "gw_ingress_auth", "gw_ingress_correlation", "gw_ingress_quarantine", "gw_ingress_meta",
+)
 
 
 # LLM: 新增旧版没有的表时在这里加一行（表名、导出函数）；漏加的表退回旧版后就看不到了，由 test_fc_kept_export 逐表核对。
@@ -22,8 +29,27 @@ def person_table_exports() -> tuple[TableExport, ...]:
     )
 
 
-# LLM: 专用表先导，小文件表最后导：它在最后一步才擦掉全部“已进库”标记，中途被杀时剩下的下次还会导。
+# 函数用途: 清空一处库里能重建的定位表；没建过的表跳过。
+def _forget_projections(root: Path, scope: str, tables: Iterable[str]) -> None:
+    if not kept_files.db_path_for_root(root, scope).exists():
+        return
+    with kept_files.transaction(root, scope=scope, durable=True) as conn:
+        present = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        for table in tables:
+            if table in present:
+                conn.execute(f"DELETE FROM {table}")
+    kept_files.close_connections(root, scope=scope)
+
+
+# LLM: 定位表和专用表在前，小文件表最后导：它在最后一步才擦掉全部“已进库”标记，中途被杀时剩下的下次还会导。
 # 函数用途: 导出一个人的全部内容，返回写回的文件。
 def export_person(owner_home: Path) -> list[Path]:
+    _forget_projections(owner_home, "user", PERSON_PROJECTIONS)
     written = [path for _tables, export in person_table_exports() for path in export(owner_home)]
     return [*written, *kept_files.export_all(owner_home, scope="user")]
+
+
+# 函数用途: 导出网关自己的全部内容，返回写回的文件。
+def export_gateway(gateway_root: Path) -> list[Path]:
+    _forget_projections(gateway_root, "gateway", GATEWAY_PROJECTIONS)
+    return kept_files.export_all(gateway_root, scope="gateway")

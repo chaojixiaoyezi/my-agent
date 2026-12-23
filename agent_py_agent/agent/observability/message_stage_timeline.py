@@ -68,9 +68,27 @@ def _iso(at: float) -> str:
 # LLM: 读失败、非对象或解析失败都返回None，由调用方记coverage；不跟随异常回显路径。
 # 函数用途: 尽力读取一个JSON对象文件。
 def _read_object(path: Path) -> dict | None:
+    from ..adapter.ingress_index import refresh_gateway_kept_db_identity
+    from ..user_space import kept_files
+
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, UnicodeDecodeError):
+        ref = kept_files.resolve_kept_path(path)
+        if ref is not None:
+            if ref.family.scope == "gateway":
+                refresh_gateway_kept_db_identity(ref.root)
+            if kept_files.is_family_marked(ref.root, ref.family):
+                with kept_files._borrow_read_connection(ref.root, ref.family.scope, writable_hint=False) as conn:
+                    row = conn.execute(
+                        "SELECT body FROM kept_files WHERE family=? AND key=?",
+                        (ref.family.name, ref.key),
+                    ).fetchone()
+                if row is None:
+                    return None
+                data = json.loads(bytes(row[0]).decode("utf-8"))
+                return data if isinstance(data, dict) else None
+        text = path.read_text(encoding="utf-8")
+        data = json.loads(text)
+    except (OSError, sqlite3.Error, ValueError, UnicodeDecodeError):  # absent: missing or unreadable stage record is recorded in coverage
         return None
     return data if isinstance(data, dict) else None
 

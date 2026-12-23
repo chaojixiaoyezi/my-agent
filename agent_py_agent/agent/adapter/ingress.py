@@ -39,8 +39,10 @@ from .ingress_index import (
     INGRESS_PENDING_AUTH,
     INGRESS_STOP_REPLY_PENDING,
     IngressIndex,
+    KeptIngressIndex,
     ingress_due_at,
     ingress_lane,
+    resolve_kept_ingress_root,
 )
 
 if TYPE_CHECKING:
@@ -320,6 +322,8 @@ class GatewayIngressStore:
         self._scan_lock = threading.Lock()
         self._native_directory_stamps: dict[str, str] = {}
         self._index: IngressIndex | None = None
+        self._kept_idx: KeptIngressIndex | None = None
+        self._kept_symlink_checked = False
         self._index_storage_due_at = time.monotonic() + random.uniform(60.0, 75.0)
         self.audit_slice_ms = DEFAULT_RETENTION_SCAN_SLICE_MS
         self._audit_due_at = time.monotonic() + _DRIFT_AUDIT_INTERVAL_SECONDS + random.uniform(0, 60)
@@ -362,42 +366,89 @@ class GatewayIngressStore:
                 else:
                     return current, False, False
         else:
-            self._ensure_dirs()
-            path = self._record_path(record.ingress_id)
-            if replay_only and not path.exists():
-                return None, False, False
-            with locked_json_path(path):
-                current = self._read_record(path) if path.exists() else None
-                if path.exists() and current is None:
-                    raise RuntimeError("gateway ingress record is unreadable")
-                if current is None:
-                    if replay_only:
-                        return None, False, False
-                    if awaiting_auth:
-                        assert self._index is not None and auth_limits is not None
-                        if not self._index.reserve_auth(record, auth_limits):
+            kept_ctx = self._resolve_kept(create=not replay_only)
+            if kept_ctx is not None:
+                from ..user_space import kept_files
+
+                gw_root, kidx = kept_ctx
+                if kidx is None:
+                    return None, False, False
+                path = self._record_path(record.ingress_id)
+                if replay_only and not kept_files.exists(path):
+                    return None, False, False
+                with locked_json_path(path), kept_files.transaction(gw_root, scope="gateway", durable=True) as conn:
+                    current = self._read_kept_record_or_raise(path)
+                    if current is None:
+                        if replay_only:
                             return None, False, False
-                    self._write_indexed(path, record, intent_reserved=awaiting_auth)
-                    return record, True, False
-                if not _same_ingress_body(current, record):
-                    conflict = (current, record)
-                else:
-                    now = time.time()
-                    if _pending_auth_expired(current, now):
-                        return self._complete_auth_expiry(path, current, now), False, False
-                    if awaiting_auth or current.state == INGRESS_PENDING_AUTH or current.auth_expired:
-                        assert self._index is not None
-                        if self._index.auth_projection_needs_sync(
-                            current.ingress_id, awaiting_auth=current.state == INGRESS_PENDING_AUTH,
-                        ):
-                            _sync_ingress_directory(path.parent)
-                            self._index.settle(current.ingress_id, current)
-                    return current, False, False
+                        if awaiting_auth:
+                            assert auth_limits is not None
+                            if not kidx.reserve_auth_in_tx(conn, record, auth_limits):
+                                return None, False, False
+                        self._write_kept_indexed_in_tx(conn, kidx, path, record)
+                        return record, True, False
+                    if not _same_ingress_body(current, record):
+                        conflict = (current, record)
+                    else:
+                        now = time.time()
+                        if _pending_auth_expired(current, now):
+                            terminal = replace(current, state="completed", updated_at=now, auth_expired=True)
+                            self._write_kept_indexed_in_tx(conn, kidx, path, terminal)
+                            return terminal, False, False
+                        return current, False, False
+            else:
+                self._ensure_dirs()
+                path = self._record_path(record.ingress_id)
+                if replay_only and not path.exists():
+                    return None, False, False
+                with locked_json_path(path):
+                    current = self._read_record(path) if path.exists() else None
+                    if path.exists() and current is None:
+                        raise RuntimeError("gateway ingress record is unreadable")
+                    if current is None:
+                        if replay_only:
+                            return None, False, False
+                        if awaiting_auth:
+                            assert self._index is not None and auth_limits is not None
+                            if not self._index.reserve_auth(record, auth_limits):
+                                return None, False, False
+                        self._write_indexed(path, record, intent_reserved=awaiting_auth)
+                        return record, True, False
+                    if not _same_ingress_body(current, record):
+                        conflict = (current, record)
+                    else:
+                        now = time.time()
+                        if _pending_auth_expired(current, now):
+                            return self._complete_auth_expiry(path, current, now), False, False
+                        if awaiting_auth or current.state == INGRESS_PENDING_AUTH or current.auth_expired:
+                            assert self._index is not None
+                            if self._index.auth_projection_needs_sync(
+                                current.ingress_id, awaiting_auth=current.state == INGRESS_PENDING_AUTH,
+                            ):
+                                _sync_ingress_directory(path.parent)
+                                self._index.settle(current.ingress_id, current)
+                        return current, False, False
         assert conflict is not None
         self._quarantine_conflict(*conflict)
         return conflict[0], False, True
 
     def pending_auth(self, channel: str, user_id: str, *, limit: int) -> list[GatewayIngressRecord]:
+        kept_ctx = self._resolve_kept(create=False)
+        if kept_ctx is not None:
+            _gw_root, kidx = kept_ctx
+            if kidx is None:
+                return []
+            now = time.time()
+            rows = kidx.auth_keys(channel, user_id, cutoff=now - _TERMINAL_RETENTION_SECONDS, limit=limit)
+            records = (self._decode_record_bytes(raw, key) for key, raw in rows)
+            return [
+                record
+                for record in records
+                if record is not None
+                and record.state == INGRESS_PENDING_AUTH
+                and (record.channel, record.user_id) == (channel, user_id)
+                and not _pending_auth_expired(record, now)
+            ]
         self._ensure_dirs()
         assert self._index is not None
         now = time.time()
@@ -407,11 +458,22 @@ class GatewayIngressStore:
                 and (record.channel, record.user_id) == (channel, user_id) and not _pending_auth_expired(record, now)]
 
     def pending_auth_users(self, channel: str, *, limit: int) -> list[str]:
+        kept_ctx = self._resolve_kept(create=False)
+        if kept_ctx is not None:
+            _gw_root, kidx = kept_ctx
+            return [] if kidx is None else kidx.auth_users(channel, limit=limit)
         self._ensure_dirs()
         assert self._index is not None
         return self._index.auth_users(channel, limit=limit)
 
     def confirm_pending_auth(self, record: GatewayIngressRecord) -> bool:
+        kept_ctx = self._resolve_kept(create=False)
+        if kept_ctx is not None:
+            _gw_root, kidx = kept_ctx
+            if kidx is None or record.state != INGRESS_PENDING_AUTH:
+                return False
+            current = self._read_record(self._record_path(record.ingress_id))
+            return current == record and not _pending_auth_expired(record, time.time())
         self._ensure_dirs()
         return (record.state == INGRESS_PENDING_AUTH and self._project_id(record.ingress_id) == record
                 and not _pending_auth_expired(record, time.time()))
@@ -440,6 +502,25 @@ class GatewayIngressStore:
                 if current != expected:
                     return False
                 self._volatile_records[expected.ingress_id] = replacement
+                return True
+        kept_ctx = self._resolve_kept(create=True)
+        if kept_ctx is not None:
+            from ..user_space import kept_files
+
+            gw_root, kidx = kept_ctx
+            assert kidx is not None
+            path = self._record_path(expected.ingress_id)
+            with locked_json_path(path), kept_files.transaction(gw_root, scope="gateway", durable=True) as conn:
+                current = self._read_kept_record_or_raise(path)
+                if current != expected:
+                    return False
+                if current.state == INGRESS_PENDING_AUTH and replacement.state == "prepared":
+                    now = time.time()
+                    if _pending_auth_expired(current, now):
+                        terminal = replace(current, state="completed", updated_at=now, auth_expired=True)
+                        self._write_kept_indexed_in_tx(conn, kidx, path, terminal)
+                        return False
+                self._write_kept_indexed_in_tx(conn, kidx, path, replacement)
                 return True
         self._ensure_dirs()
         path = self._record_path(expected.ingress_id)
@@ -486,6 +567,27 @@ class GatewayIngressStore:
                 )
                 self._volatile_records[current.ingress_id] = claimed
                 return claimed
+        kept_ctx = self._resolve_kept(create=True)
+        if kept_ctx is not None:
+            from ..user_space import kept_files
+
+            gw_root, kidx = kept_ctx
+            assert kidx is not None
+            path = self._record_path(observed.ingress_id)
+            with locked_json_path(path), kept_files.transaction(gw_root, scope="gateway", durable=True) as conn:
+                current = self._read_record(path)
+                if current != observed or current is None or current.state in _NON_DISPATCHABLE_STATES:
+                    return None
+                if current.claim_owner and current.claim_expires_at > now:
+                    return None
+                claimed = replace(
+                    current,
+                    claim_owner=normalized_owner,
+                    claim_epoch=current.claim_epoch + 1,
+                    claim_expires_at=expires_at,
+                )
+                self._write_kept_indexed_in_tx(conn, kidx, path, claimed)
+                return claimed
         self._ensure_dirs()
         path = self._record_path(observed.ingress_id)
         with locked_json_path(path):
@@ -529,6 +631,19 @@ class GatewayIngressStore:
                 if current != expected:
                     return None
                 self._volatile_records[expected.ingress_id] = committed
+                return committed
+        kept_ctx = self._resolve_kept(create=True)
+        if kept_ctx is not None:
+            from ..user_space import kept_files
+
+            gw_root, kidx = kept_ctx
+            assert kidx is not None
+            path = self._record_path(expected.ingress_id)
+            with locked_json_path(path), kept_files.transaction(gw_root, scope="gateway", durable=True) as conn:
+                current = self._read_record(path)
+                if current != expected:
+                    return None
+                self._write_kept_indexed_in_tx(conn, kidx, path, committed)
                 return committed
         self._ensure_dirs()
         path = self._record_path(expected.ingress_id)
@@ -604,6 +719,15 @@ class GatewayIngressStore:
                                and (after is None or (r.created_at, r.ingress_id) > after)),
                               key=lambda r: (r.created_at, r.ingress_id))[:limit]
                 return rows, (rows[-1].created_at, rows[-1].ingress_id) if len(rows) == limit else None
+        kept_ctx = self._resolve_kept(create=False)
+        if kept_ctx is not None:
+            _gw_root, kidx = kept_ctx
+            if kidx is None:
+                return [], None
+            raw_rows, next_after = kidx.pending_rows(limit=limit, after=after)
+            records = (self._decode_record_bytes(raw, key) for key, raw in raw_rows)
+            page = [record for record in records if record is not None and record.state not in _NON_DISPATCHABLE_STATES]
+            return page, next_after
         keys = IngressIndex.pending_keys(self.root / "ingress" / "index.sqlite3", limit=limit, after=after)
         records = (self._read_record(self._record_path(key)) for _, key in keys)
         page = [record for record in records if record is not None and record.state not in _NON_DISPATCHABLE_STATES]
@@ -626,6 +750,21 @@ class GatewayIngressStore:
                             heads.setdefault(scope, row)
                 return sorted((item for item in heads.values() if ingress_due_at(item) <= now),
                               key=lambda item: (ingress_due_at(item), item.ingress_id))[:limit]
+        kept_ctx = self._resolve_kept(create=False)
+        if kept_ctx is not None:
+            _gw_root, kidx = kept_ctx
+            if kidx is None:
+                return []
+            raw_rows = kidx.lane_head_rows(now=now, urgent=urgent, limit=limit)
+            rows = (self._decode_record_bytes(raw, key) for key, raw in raw_rows)
+            return [
+                row
+                for row in rows
+                if row is not None
+                and row.state not in _NON_DISPATCHABLE_STATES
+                and ingress_due_at(row) <= now
+                and ingress_lane(row)[1] == urgent
+            ]
         self._ensure_dirs()
         assert self._index is not None
         keys = self._index.lane_heads(now=now, urgent=urgent, limit=limit)
@@ -644,6 +783,22 @@ class GatewayIngressStore:
                     rows = [r for r in rows if r.next_attempt_at <= now
                             and (not r.claim_owner or r.claim_expires_at <= now)]
                 return rows[:128]
+        kept_ctx = self._resolve_kept(create=False)
+        if kept_ctx is not None:
+            _gw_root, kidx = kept_ctx
+            if kidx is None:
+                return []
+            result = []
+            for ingress_id, raw in kidx.candidate_rows(kind, now=now):
+                if not raw:
+                    continue
+                record = self._decode_record_bytes(raw, ingress_id)
+                if record is not None and record.state not in _NON_DISPATCHABLE_STATES:
+                    if kind != "due" or (
+                        record.next_attempt_at <= now and (not record.claim_owner or record.claim_expires_at <= now)
+                    ):
+                        result.append(record)
+            return result
         self._ensure_dirs()
         assert self._index is not None
         result = []
@@ -663,12 +818,26 @@ class GatewayIngressStore:
             with self._lock:
                 records = list(self._volatile_records.values())
         else:
-            self._ensure_dirs()
-            records = [
-                record
-                for path in sorted((self.root / "ingress" / "records").glob("*.json"))
-                if (record := self._read_record(path)) is not None
-            ]
+            kept_ctx = self._resolve_kept(create=False)
+            if kept_ctx is not None:
+                from ..user_space import kept_files
+
+                _gw_root, kidx = kept_ctx
+                if kidx is None:
+                    return []
+                rec_dir = self.root / "ingress" / "records"
+                records = [
+                    record
+                    for name in kept_files.listing(rec_dir, "*.json")
+                    if (record := self._read_record(rec_dir / name)) is not None
+                ]
+            else:
+                self._ensure_dirs()
+                records = [
+                    record
+                    for path in sorted((self.root / "ingress" / "records").glob("*.json"))
+                    if (record := self._read_record(path)) is not None
+                ]
         return sorted(records, key=lambda item: (item.created_at, item.ingress_id))
 
     # LLM: Conflict evidence is a separate projection and cannot become executable ingress state.
@@ -677,8 +846,25 @@ class GatewayIngressStore:
         if self.root is None:
             with self._lock:
                 return [dict(item) for item in self._volatile_quarantine]
+        kept_ctx = self._resolve_kept(create=False)
+        if kept_ctx is not None:
+            from ..user_space import kept_files
+
+            _gw_root, kidx = kept_ctx
+            if kidx is None:
+                return []
+            quar_dir = self.root / "ingress" / "quarantine"
+            rows: list[dict[str, object]] = []
+            for name in kept_files.listing(quar_dir, "*.json"):
+                try:
+                    payload = json.loads(kept_files.read(quar_dir / name).decode("utf-8"))
+                except (OSError, json.JSONDecodeError, UnicodeDecodeError):  # keep: unreadable quarantine diagnostic row is skipped without hiding readable ones
+                    continue
+                if isinstance(payload, dict):
+                    rows.append(payload)
+            return rows
         self._ensure_dirs()
-        rows: list[dict[str, object]] = []
+        rows = []
         for path in sorted((self.root / "ingress" / "quarantine").glob("*.json")):
             try:
                 payload = json.loads(path.read_text(encoding="utf-8"))
@@ -694,6 +880,52 @@ class GatewayIngressStore:
             return
         current_time = time.time() if now is None else float(now)
         cutoff = current_time - _TERMINAL_RETENTION_SECONDS
+        kept_ctx = self._resolve_kept(create=False)
+        if kept_ctx is not None:
+            from ..user_space import kept_files
+
+            gw_root, kidx = kept_ctx
+            if kidx is None:
+                return
+            for ingress_id, _raw in kidx.candidate_rows("expires", now=current_time):
+                path = self._record_path(ingress_id)
+                with locked_json_path(path), kept_files.transaction(gw_root, scope="gateway", durable=False) as conn:
+                    exists = kept_files.exists(path)
+                    record = self._read_record(path) if exists else None
+                    if record is not None and record.state == "completed" and record.updated_at < cutoff:
+                        kept_files.remove(path, missing_ok=True, durable=False)
+                        record = None
+                    if not exists or record is not None:
+                        kidx.settle_in_tx(conn, ingress_id, record)
+            for ingress_id in kidx.expired_auth_keys(cutoff):
+                path = self._record_path(ingress_id)
+                try:
+                    with locked_json_path(path), kept_files.transaction(gw_root, scope="gateway", durable=True) as conn:
+                        record = self._read_record(path)
+                        if record is not None and _pending_auth_expired(record, current_time):
+                            terminal = replace(record, state="completed", updated_at=current_time, auth_expired=True)
+                            self._write_kept_indexed_in_tx(conn, kidx, path, terminal)
+                        elif not kept_files.exists(path):
+                            kidx.settle_in_tx(conn, ingress_id, None)
+                except (OSError, ValueError) as exc:  # keep: unreadable or busy pending-auth row stays preserved for next prune pass
+                    _LOGGER.warning("cannot expire pending gateway ingress id=%r error=%s", ingress_id, exc)
+            for name in kidx.quarantine_expired(current_time):
+                if re.fullmatch(r"[0-9a-f]{64}-[0-9a-f]{16}\.json", name) is None:
+                    raise ValueError("invalid ingress quarantine projection key")
+                path = self.root / "ingress" / "quarantine" / name
+                with locked_json_path(path), kept_files.transaction(gw_root, scope="gateway", durable=False) as conn:
+                    try:
+                        st = kept_files.stat(path)
+                    except FileNotFoundError:  # absent: quarantine row already removed
+                        kidx.quarantine_drop_in_tx(conn, name)
+                    else:
+                        mtime_s = st.st_mtime_ns / 1_000_000_000.0
+                        if mtime_s < cutoff:
+                            kept_files.remove(path, missing_ok=True, durable=False)
+                            kidx.quarantine_drop_in_tx(conn, name)
+                        else:
+                            kidx.quarantine_put_in_tx(conn, name, mtime_s + _TERMINAL_RETENTION_SECONDS)
+            return
         self._ensure_dirs()
         assert self._index is not None
         for ingress_id in self._index.candidates("expires", now=current_time):
@@ -728,6 +960,9 @@ class GatewayIngressStore:
 
     def maintenance(self) -> None:
         if self.root is None:
+            return
+        kept_ctx = self._resolve_kept(create=False)
+        if kept_ctx is not None:
             return
         self._ensure_dirs()
         with self._scan_lock:
@@ -943,8 +1178,70 @@ class GatewayIngressStore:
 
     # LLM: 损坏记录和路径身份不符只记诊断并保留原文件，不把投影当作执行或删除许可。
     # 函数用途: 读取并校验单条入站记录，损坏时保留原文件供修复。
-    def _read_record(self, path: Path) -> GatewayIngressRecord | None:
+    def _decode_record_bytes(self, raw: bytes, expected_stem: str) -> GatewayIngressRecord | None:
         try:
+            payload = json.loads(raw.decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("gateway ingress JSON root must be an object")
+            record = GatewayIngressRecord.from_dict(payload)
+            if record.ingress_id != expected_stem:
+                raise ValueError("gateway ingress canonical path identity mismatch")
+            return record
+        except (ValueError, TypeError, KeyError, UnicodeDecodeError, OverflowError, RecursionError) as exc:  # keep: malformed persisted record logs error and stays quarantined/unreadable without crashing caller
+            _LOGGER.error("gateway ingress record unreadable id=%s error=%s", expected_stem, exc)
+            return None
+
+    def _read_kept_record_or_raise(self, path: Path) -> GatewayIngressRecord | None:
+        from ..user_space import kept_files
+
+        try:
+            raw = kept_files.read(path)
+        except FileNotFoundError:  # absent: ingress record row does not exist yet
+            return None
+        record = self._decode_record_bytes(raw, path.stem)
+        if record is None:
+            raise RuntimeError("gateway ingress record is unreadable")
+        return record
+
+    @staticmethod
+    def _write_kept_indexed_in_tx(conn, kidx: KeptIngressIndex, path: Path, record: GatewayIngressRecord) -> None:
+        from ..user_space import kept_files
+
+        encoded = json.dumps(record.to_dict(), ensure_ascii=False, sort_keys=True).encode("utf-8")
+        kept_files.write(path, encoded, durable=True)
+        kidx.settle_in_tx(conn, record.ingress_id, record)
+
+    def _resolve_kept(self, *, create: bool = True) -> tuple[Path, KeptIngressIndex | None] | None:
+        if self.root is None:
+            return None
+        if not self._kept_symlink_checked:
+            for path in (self.root / "ingress", self.root / "ingress" / "records", self.root / "ingress" / "quarantine"):
+                if path.is_symlink():
+                    raise ValueError("ingress directory link rejected")
+            self._kept_symlink_checked = True
+        resolved = resolve_kept_ingress_root(self.root, create=create)
+        if resolved is None:
+            return None
+        gw_root, active, cur_id = resolved
+        if not active:
+            return gw_root, None
+        with self._lock:
+            if self._kept_idx is None or self._kept_idx.gw_root != gw_root:
+                self._kept_idx = KeptIngressIndex(gw_root, self.root)
+            kidx = self._kept_idx
+        kidx.ensure_ready(self._decode_record_bytes, cur_id=cur_id)
+        return gw_root, kidx
+
+    def _read_record(self, path: Path) -> GatewayIngressRecord | None:
+        from ..user_space import kept_files
+
+        try:
+            if kept_files.active_ref(path) is not None:
+                try:
+                    raw = kept_files.read(path)
+                except FileNotFoundError:  # absent: kept ingress row missing
+                    return None
+                return self._decode_record_bytes(raw, path.stem)
             payload = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(payload, dict):
                 raise ValueError("gateway ingress JSON root must be an object")
@@ -982,9 +1279,21 @@ class GatewayIngressStore:
                 if evidence not in self._volatile_quarantine:
                     self._volatile_quarantine.append(evidence)
             return
-        self._ensure_dirs()
         suffix = candidate.canonical_payload_digest[:16]
         path = self.root / "ingress" / "quarantine" / f"{candidate.ingress_id}-{suffix}.json"
+        kept_ctx = self._resolve_kept(create=True)
+        if kept_ctx is not None:
+            from ..user_space import kept_files
+
+            gw_root, kidx = kept_ctx
+            assert kidx is not None
+            encoded = json.dumps(evidence, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            now_ns = time.time_ns()
+            with locked_json_path(path), kept_files.transaction(gw_root, scope="gateway", durable=True) as conn:
+                kept_files.write(path, encoded, mtime_ns=now_ns, durable=True)
+                kidx.quarantine_put_in_tx(conn, path.name, now_ns / 1_000_000_000.0 + _TERMINAL_RETENTION_SECONDS)
+            return
+        self._ensure_dirs()
         with locked_json_path(path):
             _write_private_json(path, evidence)
             assert self._index is not None
@@ -995,6 +1304,8 @@ class GatewayIngressStore:
     # 函数用途: 创建入站目录并懒加载当前 spool 的私有投影。
     def _ensure_dirs(self) -> None:
         assert self.root is not None
+        if self._resolve_kept(create=True) is not None:
+            return
         for path in (self.root / "ingress", self.root / "ingress" / "records", self.root / "ingress" / "quarantine"):
             if path.is_symlink():
                 raise ValueError("ingress directory link rejected")

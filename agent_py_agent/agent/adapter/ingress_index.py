@@ -395,3 +395,601 @@ class IngressIndex:
     def quarantine_drop(self, name: str) -> None:
         with self.connect() as db:
             db.execute("DELETE FROM quarantine WHERE name = ?", (name,))
+
+
+# measured: 2026-12-23 7 days matches _TERMINAL_RETENTION_SECONDS for ingress dedupe and quarantine pruning
+_KEPT_INGRESS_RETENTION_SECONDS = 7 * 24 * 60 * 60
+_KEPT_INGRESS_RECORD_FAMILY = "gateway_channel_ingress_record"
+_KEPT_INGRESS_QUARANTINE_FAMILY = "gateway_channel_ingress_quarantine"
+_LEGACY_SQLITE_SIDECAR_SUFFIXES = (
+    "",
+    "-wal",
+    "-shm",
+    "-journal",
+    ".lock",
+    ".generation.lock",
+    ".recovery-intent.json",
+    ".recovery-intent.json.lock",
+)
+
+_LAST_GW_DB_IDENTITY: dict[str, tuple[int, int]] = {}
+_KEPT_INGRESS_READY: dict[str, tuple[int, int]] = {}
+_CLOSE_HOOK_REGISTERED = False
+
+_GW_INGRESS_DDL = (
+    """CREATE TABLE IF NOT EXISTS gw_ingress_entries (
+        ingress_id TEXT PRIMARY KEY,
+        state TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        due_at REAL NOT NULL,
+        expires_at REAL
+    )""",
+    """CREATE INDEX IF NOT EXISTS idx_gw_ingress_pending
+        ON gw_ingress_entries(created_at, ingress_id) WHERE state != 'completed'""",
+    """CREATE INDEX IF NOT EXISTS idx_gw_ingress_due
+        ON gw_ingress_entries(due_at, created_at, ingress_id) WHERE state != 'completed'""",
+    """CREATE INDEX IF NOT EXISTS idx_gw_ingress_expires
+        ON gw_ingress_entries(expires_at, ingress_id) WHERE state = 'completed'""",
+    """CREATE TABLE IF NOT EXISTS gw_ingress_lanes (
+        ingress_id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL,
+        urgent INTEGER NOT NULL,
+        due_at REAL NOT NULL,
+        created_at REAL NOT NULL
+    )""",
+    """CREATE INDEX IF NOT EXISTS idx_gw_ingress_lane_order
+        ON gw_ingress_lanes(scope, created_at, ingress_id)""",
+    """CREATE TABLE IF NOT EXISTS gw_ingress_lane_heads (
+        scope TEXT PRIMARY KEY,
+        ingress_id TEXT NOT NULL,
+        urgent INTEGER NOT NULL,
+        due_at REAL NOT NULL
+    )""",
+    """CREATE INDEX IF NOT EXISTS idx_gw_ingress_lane_due
+        ON gw_ingress_lane_heads(urgent, due_at, ingress_id)""",
+    """CREATE TABLE IF NOT EXISTS gw_ingress_auth (
+        ingress_id TEXT PRIMARY KEY,
+        channel TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        created_at REAL NOT NULL
+    )""",
+    """CREATE INDEX IF NOT EXISTS idx_gw_ingress_auth_scope
+        ON gw_ingress_auth(channel, user_id, created_at, ingress_id)""",
+    """CREATE INDEX IF NOT EXISTS idx_gw_ingress_auth_age
+        ON gw_ingress_auth(created_at, ingress_id)""",
+    """CREATE TABLE IF NOT EXISTS gw_ingress_correlation (
+        ingress_id TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL,
+        message_ref TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        request_ref TEXT NOT NULL,
+        target_turn_id TEXT NOT NULL
+    )""",
+    """CREATE INDEX IF NOT EXISTS idx_gw_ingress_corr_message_ref
+        ON gw_ingress_correlation(message_ref, ingress_id)""",
+    """CREATE INDEX IF NOT EXISTS idx_gw_ingress_corr_request_id
+        ON gw_ingress_correlation(request_id, ingress_id)""",
+    """CREATE INDEX IF NOT EXISTS idx_gw_ingress_corr_request_ref
+        ON gw_ingress_correlation(request_ref, ingress_id)""",
+    """CREATE TABLE IF NOT EXISTS gw_ingress_quarantine (
+        name TEXT PRIMARY KEY,
+        expires_at REAL NOT NULL
+    )""",
+    """CREATE INDEX IF NOT EXISTS idx_gw_ingress_quarantine_expires
+        ON gw_ingress_quarantine(expires_at, name)""",
+    """CREATE TABLE IF NOT EXISTS gw_ingress_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    )""",
+)
+
+
+def _on_kept_close(root: Path | None) -> None:
+    if root is None:
+        _LAST_GW_DB_IDENTITY.clear()
+        _KEPT_INGRESS_READY.clear()
+        return
+    from ..user_space import kept_files
+
+    db_key = str(kept_files.db_path_for_root(root, "gateway"))
+    _LAST_GW_DB_IDENTITY.pop(db_key, None)
+    _KEPT_INGRESS_READY.pop(db_key, None)
+
+
+def _ensure_close_hook() -> None:
+    global _CLOSE_HOOK_REGISTERED
+    if not _CLOSE_HOOK_REGISTERED:
+        from ..user_space import kept_files
+
+        kept_files.register_close_hook(_on_kept_close)
+        _CLOSE_HOOK_REGISTERED = True
+
+
+def refresh_gateway_kept_db_identity(gw_root: Path) -> tuple[int, int] | None:
+    """一次 stat 核验 gateway_state.sqlite3 的 (dev, ino)；库文件被替换时立即作废本进程旧连接与启用缓存。"""
+    import os
+
+    from ..user_space import kept_files
+
+    _ensure_close_hook()
+    db_path = kept_files.db_path_for_root(gw_root, "gateway")
+    db_key = str(db_path)
+    if kept_files._LOCAL.txn_depth.get(db_key, 0) > 0:
+        return _LAST_GW_DB_IDENTITY.get(db_key)
+    try:
+        info = os.stat(db_path)
+        cur_id: tuple[int, int] | None = (info.st_dev, info.st_ino)
+    except FileNotFoundError:  # absent: gateway_state.sqlite3 has not been created yet or was removed
+        cur_id = None
+    prev_id = _LAST_GW_DB_IDENTITY.get(db_key)
+    if prev_id is not None and cur_id != prev_id:
+        kept_files.close_connections(gw_root, scope="gateway")
+        _KEPT_INGRESS_READY.pop(db_key, None)
+    if cur_id is not None:
+        _LAST_GW_DB_IDENTITY[db_key] = cur_id
+    else:
+        _LAST_GW_DB_IDENTITY.pop(db_key, None)
+    return cur_id
+
+
+def unlink_legacy_sqlite_and_empty_dirs(db_file: Path, empty_dirs: tuple[Path, ...]) -> None:
+    import os
+
+    for suffix in _LEGACY_SQLITE_SIDECAR_SUFFIXES:
+        target = Path(f"{db_file}{suffix}")
+        try:
+            target.unlink()
+        except FileNotFoundError:  # absent: legacy sqlite file or sidecar does not exist
+            pass
+    for directory in empty_dirs:
+        try:
+            os.rmdir(directory)
+        except OSError:  # absent: directory missing or still contains unmigrated files
+            pass
+
+
+def resolve_kept_ingress_root(
+    spool_root: Path | None, *, create: bool = True
+) -> tuple[Path, bool, tuple[int, int] | None] | None:
+    """判断入站 spool 是否归 gateway_state.sqlite3 保管，返回 (gw_root, initialized, db_id) 或 None。"""
+    if spool_root is None:
+        return None
+    from ..user_space import kept_files
+
+    records_dir = spool_root / "ingress" / "records"
+    quarantine_dir = spool_root / "ingress" / "quarantine"
+    rec_ref = kept_files.resolve_kept_dir_ref(records_dir)
+    quar_ref = kept_files.resolve_kept_dir_ref(quarantine_dir)
+    if rec_ref is None or quar_ref is None:
+        return None
+    gw_root = rec_ref.root
+    cur_id = refresh_gateway_kept_db_identity(gw_root)
+    rec_marked = kept_files.is_family_marked(gw_root, rec_ref.family)
+    quar_marked = kept_files.is_family_marked(gw_root, quar_ref.family)
+    if rec_marked and quar_marked:
+        if kept_files.is_writable_process():
+            kept_files.active_dir(records_dir)
+            kept_files.active_dir(quarantine_dir)
+        return gw_root, True, cur_id
+    if not kept_files.is_writable_process():
+        if rec_marked or quar_marked:
+            return gw_root, True, cur_id
+        return None
+    if not create and not rec_marked and not quar_marked and not (spool_root / "ingress").exists():
+        return gw_root, False, cur_id
+    kept_files.active_dir(records_dir)
+    kept_files.active_dir(quarantine_dir)
+    return gw_root, True, cur_id
+
+
+def _read_legacy_ingress_db(
+    old_db: Path,
+) -> tuple[dict[str, str], dict[str, tuple[str, str, float]], dict[str, float]]:
+    from contextlib import closing
+
+    old_meta: dict[str, str] = {}
+    old_auth: dict[str, tuple[str, str, float]] = {}
+    old_quarantine: dict[str, float] = {}
+    if not old_db.is_file():
+        return old_meta, old_auth, old_quarantine
+    with closing(sqlite3.connect(f"{old_db.as_uri()}?mode=ro", uri=True, timeout=1.0)) as db:
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "meta" in tables:
+            for k, v in db.execute(
+                "SELECT key, value FROM meta WHERE key='auth_expiry_cursor' OR key LIKE 'auth_cursor:%'"
+            ):
+                old_meta[str(k)] = str(v)
+        if "ingress_auth" in tables:
+            for iid, ch, uid, cat in db.execute("SELECT ingress_id, channel, user_id, created_at FROM ingress_auth"):
+                old_auth[str(iid)] = (str(ch), str(uid), float(cat))
+        if "quarantine" in tables:
+            for qname, exp in db.execute("SELECT name, expires_at FROM quarantine"):
+                old_quarantine[str(qname)] = float(exp)
+    return old_meta, old_auth, old_quarantine
+
+
+class KeptIngressIndex:
+    """存入 gateway_state.sqlite3 的入站索引表族，与 kept_files 入站记录行同事务提交。"""
+
+    def __init__(self, gw_root: Path, spool_root: Path) -> None:
+        self.gw_root = gw_root
+        self.spool_root = spool_root
+
+    @staticmethod
+    def _changes_token_in_tx(conn: sqlite3.Connection) -> str:
+        rows = dict(
+            conn.execute(
+                "SELECT family, changes FROM kept_families WHERE family IN (?, ?)",
+                (_KEPT_INGRESS_RECORD_FAMILY, _KEPT_INGRESS_QUARANTINE_FAMILY),
+            ).fetchall()
+        )
+        return f"{int(rows.get(_KEPT_INGRESS_RECORD_FAMILY, 0))}:{int(rows.get(_KEPT_INGRESS_QUARANTINE_FAMILY, 0))}"
+
+    @staticmethod
+    def _sync_token_in_tx(conn: sqlite3.Connection) -> None:
+        token = KeptIngressIndex._changes_token_in_tx(conn)
+        conn.execute("INSERT OR REPLACE INTO gw_ingress_meta(key, value) VALUES ('synced_changes', ?)", (token,))
+
+    def ensure_ready(self, decode_record, *, cur_id: tuple[int, int] | None = None) -> None:
+        import os
+
+        from ..user_space import kept_files
+
+        db_path = kept_files.db_path_for_root(self.gw_root, "gateway")
+        db_key = str(db_path)
+        if cur_id is None:
+            cur_id = refresh_gateway_kept_db_identity(self.gw_root)
+        if cur_id is not None and _KEPT_INGRESS_READY.get(db_key) == cur_id:
+            return
+        if not kept_files.is_writable_process():
+            return
+        old_db = self.spool_root / "ingress" / "index.sqlite3"
+        old_exists = os.path.lexists(old_db)
+        old_meta, old_auth, old_quarantine = _read_legacy_ingress_db(old_db) if old_exists else ({}, {}, {})
+        with kept_files.transaction(self.gw_root, scope="gateway", durable=True) as conn:
+            for stmt in _GW_INGRESS_DDL:
+                conn.execute(stmt)
+            token = self._changes_token_in_tx(conn)
+            synced_row = conn.execute("SELECT value FROM gw_ingress_meta WHERE key='synced_changes'").fetchone()
+            synced = str(synced_row[0]) if synced_row is not None else None
+            if synced != token or old_exists:
+                conn.execute("DELETE FROM gw_ingress_entries")
+                conn.execute("DELETE FROM gw_ingress_lanes")
+                conn.execute("DELETE FROM gw_ingress_lane_heads")
+                conn.execute("DELETE FROM gw_ingress_auth")
+                conn.execute("DELETE FROM gw_ingress_correlation")
+                conn.execute("DELETE FROM gw_ingress_quarantine")
+                for key, body in conn.execute(
+                    "SELECT key, body FROM kept_files WHERE family=? ORDER BY key",
+                    (_KEPT_INGRESS_RECORD_FAMILY,),
+                ).fetchall():
+                    stem = str(key)[:-5] if str(key).endswith(".json") else str(key)
+                    record = decode_record(bytes(body), stem)
+                    if record is not None:
+                        self.settle_in_tx(conn, stem, record, update_token=False)
+                    elif stem in old_auth:
+                        ch, uid, cat = old_auth[stem]
+                        conn.execute(
+                            "INSERT OR REPLACE INTO gw_ingress_auth VALUES (?, ?, ?, ?)",
+                            (stem, ch, uid, cat),
+                        )
+                for qkey, mtime_ns in conn.execute(
+                    "SELECT key, mtime_ns FROM kept_files WHERE family=? ORDER BY key",
+                    (_KEPT_INGRESS_QUARANTINE_FAMILY,),
+                ).fetchall():
+                    qname = str(qkey)
+                    exp = old_quarantine.get(qname, int(mtime_ns) / 1_000_000_000.0 + _KEPT_INGRESS_RETENTION_SECONDS)
+                    conn.execute("INSERT OR REPLACE INTO gw_ingress_quarantine VALUES (?, ?)", (qname, exp))
+                for mk, mv in old_meta.items():
+                    conn.execute("INSERT OR REPLACE INTO gw_ingress_meta(key, value) VALUES (?, ?)", (mk, mv))
+                conn.execute("INSERT OR REPLACE INTO gw_ingress_meta(key, value) VALUES ('auth_coverage', '1')")
+                conn.execute("INSERT OR REPLACE INTO gw_ingress_meta(key, value) VALUES ('synced_changes', ?)", (token,))
+        unlink_legacy_sqlite_and_empty_dirs(
+            old_db,
+            (
+                self.spool_root / "ingress" / "records",
+                self.spool_root / "ingress" / "quarantine",
+                self.spool_root / "ingress",
+                self.spool_root,
+            ),
+        )
+        post_id = refresh_gateway_kept_db_identity(self.gw_root)
+        if post_id is not None:
+            _KEPT_INGRESS_READY[db_key] = post_id
+
+    @staticmethod
+    def _lane_head_in_tx(conn: sqlite3.Connection, scope: str):
+        return conn.execute(
+            "SELECT scope, ingress_id, urgent, due_at FROM gw_ingress_lanes WHERE scope = ? "
+            "ORDER BY created_at, ingress_id LIMIT 1",
+            (scope,),
+        ).fetchone()
+
+    def reserve_auth_in_tx(self, conn: sqlite3.Connection, record, limits: tuple[int, int]) -> bool:
+        per_user, total = limits
+        already = conn.execute("SELECT 1 FROM gw_ingress_auth WHERE ingress_id = ?", (record.ingress_id,)).fetchone()
+        if not already:
+            scoped = conn.execute(
+                "SELECT 1 FROM gw_ingress_auth WHERE channel = ? AND user_id = ? LIMIT 1 OFFSET ?",
+                (record.channel, record.user_id, per_user - 1),
+            ).fetchone()
+            full = conn.execute("SELECT 1 FROM gw_ingress_auth LIMIT 1 OFFSET ?", (total - 1,)).fetchone()
+            if scoped or full:
+                return False
+            conn.execute(
+                "INSERT OR REPLACE INTO gw_ingress_auth VALUES (?, ?, ?, ?)",
+                (record.ingress_id, record.channel, record.user_id, record.created_at),
+            )
+        return True
+
+    def settle_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        ingress_id: str,
+        record,
+        *,
+        update_token: bool = True,
+    ) -> None:
+        awaiting_auth = record is not None and record.state == INGRESS_PENDING_AUTH
+        auth = (record.channel, record.user_id, record.created_at) if awaiting_auth else None
+        ingress = correlation = lane = None
+        if record is not None and not awaiting_auth:
+            due = max(record.created_at, record.next_attempt_at, record.claim_expires_at if record.claim_owner else 0.0)
+            expires = record.updated_at + _KEPT_INGRESS_RETENTION_SECONDS if record.state == "completed" else None
+            ingress = (record.state, record.created_at, due, expires)
+            if not record.auth_expired:
+                from .protocol import provider_message_reference
+
+                submission = record.submission or {}
+                request_id = str(submission.get("request_id") or "")
+                correlation = (
+                    record.owner_id,
+                    provider_message_reference(record.provider_message_id),
+                    request_id,
+                    provider_message_reference(request_id),
+                    str(submission.get("target_turn_id") or ""),
+                )
+            if record.state != "completed":
+                scope, urgent = ingress_lane(record)
+                lane = (scope, urgent, ingress_due_at(record), record.created_at)
+
+        old_lane = conn.execute(
+            "SELECT scope, urgent, due_at, created_at FROM gw_ingress_lanes WHERE ingress_id = ?",
+            (ingress_id,),
+        ).fetchone()
+        scopes = {row[0] for row in (old_lane, lane) if row is not None}
+        if auth is None:
+            conn.execute("DELETE FROM gw_ingress_auth WHERE ingress_id = ?", (ingress_id,))
+        else:
+            conn.execute(
+                "INSERT OR REPLACE INTO gw_ingress_auth VALUES (?, ?, ?, ?)",
+                (ingress_id, *auth),
+            )
+        if ingress is None:
+            conn.execute("DELETE FROM gw_ingress_entries WHERE ingress_id = ?", (ingress_id,))
+        else:
+            conn.execute(
+                "INSERT INTO gw_ingress_entries(ingress_id, state, created_at, due_at, expires_at) "
+                "VALUES (?, ?, ?, ?, ?) ON CONFLICT(ingress_id) DO UPDATE SET "
+                "state=excluded.state, created_at=excluded.created_at, "
+                "due_at=excluded.due_at, expires_at=excluded.expires_at",
+                (ingress_id, *ingress),
+            )
+        if correlation is None:
+            conn.execute("DELETE FROM gw_ingress_correlation WHERE ingress_id = ?", (ingress_id,))
+        else:
+            conn.execute(
+                "INSERT OR REPLACE INTO gw_ingress_correlation"
+                "(ingress_id, owner_id, message_ref, request_id, request_ref, target_turn_id) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (ingress_id, *correlation),
+            )
+        if lane is None:
+            conn.execute("DELETE FROM gw_ingress_lanes WHERE ingress_id = ?", (ingress_id,))
+        else:
+            conn.execute("INSERT OR REPLACE INTO gw_ingress_lanes VALUES (?, ?, ?, ?, ?)", (ingress_id, *lane))
+        for scope in scopes:
+            head = self._lane_head_in_tx(conn, scope)
+            if head is None:
+                conn.execute("DELETE FROM gw_ingress_lane_heads WHERE scope = ?", (scope,))
+            else:
+                conn.execute("INSERT OR REPLACE INTO gw_ingress_lane_heads VALUES (?, ?, ?, ?)", head)
+        if update_token:
+            self._sync_token_in_tx(conn)
+
+    def quarantine_put_in_tx(self, conn: sqlite3.Connection, name: str, expires_at: float) -> None:
+        conn.execute("INSERT OR REPLACE INTO gw_ingress_quarantine VALUES (?, ?)", (name, expires_at))
+        self._sync_token_in_tx(conn)
+
+    def quarantine_drop_in_tx(self, conn: sqlite3.Connection, name: str) -> None:
+        conn.execute("DELETE FROM gw_ingress_quarantine WHERE name = ?", (name,))
+        self._sync_token_in_tx(conn)
+
+    @staticmethod
+    def _has_table(conn: sqlite3.Connection, table_name: str) -> bool:
+        return (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+                (table_name,),
+            ).fetchone()
+            is not None
+        )
+
+    def auth_keys(self, channel: str, user_id: str, *, cutoff: float, limit: int) -> list[tuple[str, bytes]]:
+        from ..user_space import kept_files
+
+        with kept_files._borrow_read_connection(self.gw_root, "gateway") as conn:
+            if not self._has_table(conn, "gw_ingress_auth"):
+                return []
+            rows = conn.execute(
+                "SELECT a.ingress_id, k.body FROM gw_ingress_auth a "
+                "JOIN kept_files k ON k.family = ? AND k.key = a.ingress_id || '.json' "
+                "WHERE a.channel = ? AND a.user_id = ? AND a.created_at >= ? "
+                "ORDER BY a.created_at, a.ingress_id LIMIT ?",
+                (_KEPT_INGRESS_RECORD_FAMILY, channel, user_id, cutoff, limit),
+            ).fetchall()
+            return [(str(r[0]), bytes(r[1])) for r in rows]
+
+    def expired_auth_keys(self, cutoff: float, *, limit: int = 128) -> list[str]:
+        from ..user_space import kept_files
+
+        with kept_files._borrow_read_connection(self.gw_root, "gateway") as rconn:
+            if not self._has_table(rconn, "gw_ingress_auth"):
+                return []
+            has_expired = rconn.execute(
+                "SELECT 1 FROM gw_ingress_auth WHERE created_at < ? LIMIT 1", (cutoff,)
+            ).fetchone()
+            has_cursor = rconn.execute(
+                "SELECT 1 FROM gw_ingress_meta WHERE key = 'auth_expiry_cursor' LIMIT 1"
+            ).fetchone()
+            if has_expired is None and has_cursor is None:
+                return []
+
+        with kept_files.transaction(self.gw_root, scope="gateway", durable=False) as conn:
+            found = conn.execute("SELECT value FROM gw_ingress_meta WHERE key = 'auth_expiry_cursor'").fetchone()
+            cursor: tuple[float, str] = (float("-inf"), "")
+            if found:
+                try:
+                    value = json.loads(found[0])
+                    if (
+                        not isinstance(value, list)
+                        or len(value) != 2
+                        or type(value[0]) not in (int, float)
+                        or not math.isfinite(value[0])
+                        or not isinstance(value[1], str)
+                        or re.fullmatch(r"[0-9a-f]{64}", value[1]) is None
+                    ):
+                        raise ValueError("invalid pending authentication expiry cursor")
+                    cursor = (float(value[0]), str(value[1]))
+                except (ValueError, TypeError, OverflowError, RecursionError):  # keep: malformed persisted cursor resets to start of auth table with warning
+                    logger.warning("reset malformed gw_ingress auth expiry cursor root=%s", self.gw_root)
+            rows = conn.execute(
+                "SELECT created_at, ingress_id FROM gw_ingress_auth "
+                "WHERE (created_at, ingress_id) > (?, ?) AND created_at < ? "
+                "ORDER BY created_at, ingress_id LIMIT ?",
+                (*cursor, cutoff, limit),
+            ).fetchall()
+            if rows:
+                conn.execute(
+                    "INSERT OR REPLACE INTO gw_ingress_meta VALUES ('auth_expiry_cursor', ?)",
+                    (json.dumps(rows[-1]),),
+                )
+            elif found:
+                conn.execute("DELETE FROM gw_ingress_meta WHERE key = 'auth_expiry_cursor'")
+            return [str(row[1]) for row in rows]
+
+    def auth_users(self, channel: str, *, limit: int) -> list[str]:
+        from ..user_space import kept_files
+
+        key = f"auth_cursor:{channel}"
+        with kept_files.transaction(self.gw_root, scope="gateway", durable=False) as conn:
+            for stmt in _GW_INGRESS_DDL:
+                conn.execute(stmt)
+            row = conn.execute("SELECT value FROM gw_ingress_meta WHERE key = ?", (key,)).fetchone()
+            cursor = str(row[0]) if row else ""
+            users = [
+                str(item[0])
+                for item in conn.execute(
+                    "SELECT DISTINCT user_id FROM gw_ingress_auth WHERE channel = ? AND user_id > ? "
+                    "ORDER BY user_id LIMIT ?",
+                    (channel, cursor, limit),
+                )
+            ]
+            next_cursor = users[-1] if len(users) == limit else ""
+            if next_cursor != cursor:
+                conn.execute("INSERT OR REPLACE INTO gw_ingress_meta VALUES (?, ?)", (key, next_cursor))
+            return users
+
+    def lane_head_rows(self, *, now: float, urgent: bool, limit: int) -> list[tuple[str, bytes]]:
+        from ..user_space import kept_files
+
+        with kept_files._borrow_read_connection(self.gw_root, "gateway") as conn:
+            if not self._has_table(conn, "gw_ingress_lane_heads"):
+                return []
+            rows = conn.execute(
+                "SELECT h.ingress_id, k.body FROM gw_ingress_lane_heads h "
+                "JOIN kept_files k ON k.family = ? AND k.key = h.ingress_id || '.json' "
+                "WHERE h.urgent = ? AND h.due_at <= ? "
+                "ORDER BY h.due_at, h.ingress_id LIMIT ?",
+                (_KEPT_INGRESS_RECORD_FAMILY, int(bool(urgent)), now, limit),
+            ).fetchall()
+            return [(str(r[0]), bytes(r[1])) for r in rows]
+
+    def pending_rows(
+        self, *, limit: int, after: tuple[float, str] | None
+    ) -> tuple[list[tuple[str, bytes]], tuple[float, str] | None]:
+        from ..user_space import kept_files
+
+        cursor = after or (float("-inf"), "")
+        with kept_files._borrow_read_connection(self.gw_root, "gateway") as conn:
+            if not self._has_table(conn, "gw_ingress_entries"):
+                return [], None
+            keys = conn.execute(
+                "SELECT created_at, ingress_id FROM gw_ingress_entries "
+                "WHERE state != 'completed' AND (created_at, ingress_id) > (?, ?) "
+                "ORDER BY created_at, ingress_id LIMIT ?",
+                (*cursor, limit),
+            ).fetchall()
+            if not keys:
+                return [], None
+            file_keys = [f"{row[1]}.json" for row in keys]
+            placeholders = ",".join("?" for _ in file_keys)
+            bodies = dict(
+                conn.execute(
+                    f"SELECT key, body FROM kept_files WHERE family = ? AND key IN ({placeholders})",
+                    (_KEPT_INGRESS_RECORD_FAMILY, *file_keys),
+                ).fetchall()
+            )
+            items = [
+                (str(iid), bytes(bodies[f"{iid}.json"]))
+                for _cat, iid in keys
+                if f"{iid}.json" in bodies
+            ]
+            next_after = (float(keys[-1][0]), str(keys[-1][1])) if len(keys) == limit else None
+            return items, next_after
+
+    def candidate_rows(self, kind: str, *, now: float = 0.0, limit: int = 128) -> list[tuple[str, bytes]]:
+        from ..user_space import kept_files
+
+        queries = {
+            "pending": (
+                "SELECT e.ingress_id, k.body FROM gw_ingress_entries e "
+                "LEFT JOIN kept_files k ON k.family = ? AND k.key = e.ingress_id || '.json' "
+                "WHERE e.state != 'completed' ORDER BY e.created_at, e.ingress_id LIMIT ?",
+                (_KEPT_INGRESS_RECORD_FAMILY, limit),
+            ),
+            "due": (
+                "SELECT e.ingress_id, k.body FROM gw_ingress_entries e "
+                "LEFT JOIN kept_files k ON k.family = ? AND k.key = e.ingress_id || '.json' "
+                "WHERE e.state != 'completed' AND e.due_at <= ? "
+                "ORDER BY e.due_at, e.created_at, e.ingress_id LIMIT ?",
+                (_KEPT_INGRESS_RECORD_FAMILY, now, limit),
+            ),
+            "expires": (
+                "SELECT e.ingress_id, k.body FROM gw_ingress_entries e "
+                "LEFT JOIN kept_files k ON k.family = ? AND k.key = e.ingress_id || '.json' "
+                "WHERE e.state = 'completed' AND e.expires_at < ? "
+                "ORDER BY e.expires_at, e.ingress_id LIMIT ?",
+                (_KEPT_INGRESS_RECORD_FAMILY, now, limit),
+            ),
+        }
+        sql, args = queries[kind]
+        with kept_files._borrow_read_connection(self.gw_root, "gateway") as conn:
+            if not self._has_table(conn, "gw_ingress_entries"):
+                return []
+            return [(str(r[0]), bytes(r[1]) if r[1] is not None else b"") for r in conn.execute(sql, args).fetchall()]
+
+    def quarantine_expired(self, now: float) -> list[str]:
+        from ..user_space import kept_files
+
+        with kept_files._borrow_read_connection(self.gw_root, "gateway") as conn:
+            if not self._has_table(conn, "gw_ingress_quarantine"):
+                return []
+            return [
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT name FROM gw_ingress_quarantine WHERE expires_at < ? ORDER BY expires_at, name LIMIT 128",
+                    (now,),
+                ).fetchall()
+            ]
+

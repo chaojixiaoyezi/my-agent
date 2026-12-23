@@ -194,6 +194,48 @@ _DEFAULT_FAMILIES: tuple[KeptFileFamily, ...] = (
         filename_suffix=".json",
         move_group=None,
     ),
+    KeptFileFamily(
+        name="gateway_channel_delivery_pending",
+        scope="gateway",
+        relative_dir=("channel-delivery", "pending"),
+        filename_suffix=".json",
+        move_group=None,
+    ),
+    KeptFileFamily(
+        name="gateway_channel_delivery_sent",
+        scope="gateway",
+        relative_dir=("channel-delivery", "sent"),
+        filename_suffix=".json",
+        move_group=None,
+    ),
+    KeptFileFamily(
+        name="gateway_channel_ingress_quarantine",
+        scope="gateway",
+        relative_dir=("channel-delivery", "ingress", "quarantine"),
+        filename_suffix=".json",
+        move_group=None,
+    ),
+    KeptFileFamily(
+        name="gateway_channel_ingress_record",
+        scope="gateway",
+        relative_dir=("channel-delivery", "ingress", "records"),
+        filename_suffix=".json",
+        move_group=None,
+    ),
+    KeptFileFamily(
+        name="user_channel_delivery_pending",
+        scope="user",
+        relative_dir=("data", "channel-delivery", "pending"),
+        filename_suffix=".json",
+        move_group=None,
+    ),
+    KeptFileFamily(
+        name="user_channel_delivery_sent",
+        scope="user",
+        relative_dir=("data", "channel-delivery", "sent"),
+        filename_suffix=".json",
+        move_group=None,
+    ),
 )
 
 FAMILIES: Mapping[str, KeptFileFamily] = MappingProxyType({

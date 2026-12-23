@@ -216,6 +216,35 @@ _AGENT_RUNS_ACTIVE_TREE_INDEX_SQL = (
 )
 
 
+# 投递排期的定位行：网关自己的投递在 gateway_state.sqlite3，个人主动投递在本人 runtime.db，两处同一份建表语句。
+CH_DELIVERY_SQL = (
+    """CREATE TABLE IF NOT EXISTS ch_delivery_pending (
+        key TEXT PRIMARY KEY,
+        stable_id TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        due_at REAL NOT NULL,
+        watch_kind TEXT NOT NULL,
+        request_id TEXT NOT NULL
+    )""",
+    """CREATE INDEX IF NOT EXISTS idx_ch_delivery_pending_order
+        ON ch_delivery_pending(created_at, stable_id)""",
+    """CREATE INDEX IF NOT EXISTS idx_ch_delivery_pending_request
+        ON ch_delivery_pending(request_id, created_at, stable_id)""",
+    """CREATE INDEX IF NOT EXISTS idx_ch_delivery_pending_due
+        ON ch_delivery_pending(due_at, created_at, stable_id)
+        WHERE watch_kind != 'host_delivery'""",
+    """CREATE INDEX IF NOT EXISTS idx_ch_delivery_pending_cleanup_due
+        ON ch_delivery_pending(due_at, created_at, stable_id)
+        WHERE watch_kind = 'interrupted_cleanup'""",
+    """CREATE INDEX IF NOT EXISTS idx_ch_delivery_pending_delivery_due
+        ON ch_delivery_pending(due_at, created_at, stable_id)
+        WHERE watch_kind != 'host_delivery' AND watch_kind != 'interrupted_cleanup'""",
+    """CREATE TABLE IF NOT EXISTS ch_delivery_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    )""",
+)
+
 _BASE_RUNTIME_SQL = (
     """
     CREATE TABLE IF NOT EXISTS metadata (
@@ -702,6 +731,7 @@ _BASE_RUNTIME_SQL = (
         PRIMARY KEY(conv_scope, observation_id)
     )
     """,
+    *CH_DELIVERY_SQL,
 )
 
 
