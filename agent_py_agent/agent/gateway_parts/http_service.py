@@ -894,6 +894,9 @@ class GatewayHTTPServer:
         close_plugin_channel(self)
         if publisher is not None:
             publisher.join(timeout)
+        from ..user_space import kept_files
+
+        kept_files.close_connections(self.paths.root, scope="gateway")
         _server_instance = None
 
 
