@@ -113,16 +113,18 @@ def test_slow_terminal_settlement_resumes_at_the_last_attempted_canonical(tmp_pa
 
 @contextmanager
 def _hold_canonical_reader(canonical, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import io as gateway_io
+
     reading, release = threading.Event(), threading.Event()
-    read_bytes = Path.read_bytes
+    read_bytes = gateway_io._read_raw_file_bytes
 
     def pause_original_reader(path):
-        if path == canonical and not reading.is_set():
+        if Path(path) == canonical and not reading.is_set():
             reading.set()
             assert release.wait(20)
         return read_bytes(path)
 
-    monkeypatch.setattr(Path, "read_bytes", pause_original_reader)
+    monkeypatch.setattr(gateway_io, "_read_raw_file_bytes", pause_original_reader)
     with ThreadPoolExecutor(max_workers=1) as reader:
         original = reader.submit(read_json_file_report, canonical)
         try:
@@ -162,11 +164,15 @@ def test_busy_turn_keeps_its_ticket_while_the_same_slice_projects_a_healthy_turn
 
     monkeypatch.setattr(EchoBackend, "generate", count_generate)
     originals = {}
+    from agent_py_agent.agent.user_space import kept_files
     for turn_id in turn_ids:
         assert _submit_real_terminal(agent, paths) == turn_id
         canonical = paths.terminal / f"{turn_id}.json"
         originals[canonical] = canonical.read_bytes()
-        _marker_path(paths, turn_id).unlink()
+        marker = _marker_path(paths, turn_id)
+        if kept_files.will_use_kept(marker):
+            kept_files.remove(marker, missing_ok=True)
+        marker.unlink(missing_ok=True)
         _projection_path(paths, turn_id).unlink()
     call_count = len(model_calls)
     assert call_count >= len(turn_ids)
@@ -216,7 +222,7 @@ def test_busy_turn_keeps_its_ticket_while_the_same_slice_projects_a_healthy_turn
             with io.try_gateway_turn_transition(paths, turn_ids[0]) as acquired:
                 assert acquired
         assert index.page("terminal") == ((turn_ids[0], first_ticket[0]),)
-        assert not _marker_path(paths, turn_ids[0]).exists()
+        assert not recovery._terminal_projection_marker_matches(paths, canonical)
         assert recovery._terminal_projection_marker_matches(paths, paths.terminal / "replay-w02.json")
         cursor = read_json_file_report(paths.root / "projection_state" / "terminal_cursor.json").payload
         assert cursor["last_name"] == "replay-w02.json" and not cursor["caught_up"]
@@ -226,7 +232,7 @@ def test_busy_turn_keeps_its_ticket_while_the_same_slice_projects_a_healthy_turn
     assert version == first_ticket[0] and retry_at > now[0]
     assert tick() == (0, [])
     assert index.page("terminal") == ((turn_ids[0], version),)
-    assert not _marker_path(paths, turn_ids[0]).exists()
+    assert not recovery._terminal_projection_marker_matches(paths, canonical)
 
     now[0] = retry_at
     assert tick() == (1, [])

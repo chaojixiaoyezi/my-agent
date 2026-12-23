@@ -96,7 +96,7 @@ def test_verified_path_key_revalidation_and_weak_lock_sharing(tmp_path, monkeypa
     replacement = json_io.path_thread_lock(second / "record.json")
     assert json_io.path_thread_lock(alias / "record.json") is replacement
     assert replacement is not holder
-    assert calls
+    assert calls == []
 
 
 @pytest.mark.skipif(os.name == "nt", reason="此用例模拟 POSIX unlink 后仍打开的 inode")

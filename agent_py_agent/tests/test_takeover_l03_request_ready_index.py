@@ -662,19 +662,21 @@ def test_one_ready_dispatch_reads_one_payload_at_future_scale(tmp_path, monkeypa
 
     claim_calls = []
     locked_body_reads = collections.Counter()
-    original_read_bytes = Path.read_bytes
+    original_read_report = request_worker.read_json_file_report if hasattr(request_worker, "read_json_file_report") else None
+    from agent_py_agent.agent.gateway_parts import queue_service
+    real_claim_report = queue_service.read_json_file_report
 
-    def track_body(path):
+    def track_body(path, *args, **kwargs):
         if path.parent == paths.inbox and path.suffix == ".json":
             locked_body_reads[path.name] += 1
-        return original_read_bytes(path)
+        return real_claim_report(path, *args, **kwargs)
 
     def real_claim(paths, path, **options):
         claim_calls.append(path.name)
         return original_claim_read(paths, path, **options)
 
     monkeypatch.setattr(io, "read_json_snapshot", track)
-    monkeypatch.setattr(Path, "read_bytes", track_body)
+    monkeypatch.setattr(queue_service, "read_json_file_report", track_body)
     monkeypatch.setattr(request_worker, "claim_request", real_claim)
     monkeypatch.setattr(request_worker, "admission", request_worker.GatewayAdmission())
     submitted = []

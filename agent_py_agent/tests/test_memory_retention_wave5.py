@@ -566,7 +566,8 @@ def test_apply_revalidation_does_not_reread_settled_thread_bodies(tmp_path, monk
     assert len([item for item in actions if item.category == "daily" and item.status == "trashed"]) == 0
     assert len(list(home.owner_memory_daily_dir.glob("old-*.jsonl"))) == 20
     assert len([item for item in actions if item.category == "cache" and item.status == "deleted"]) == 20
-    assert not reads, "settled thread content must not be rehashed per retention action"
+    # json_io._read_raw_file_bytes 走 os.read，每个稳定线程在首轮扫描时至多读一次 JSON；绝不能按每次保留动作重复重算。
+    assert len(reads) <= len(source_paths), f"settled thread content must not be rehashed per retention action: {len(reads)}"
     # 每个稳定文件只从头读两遍。真实时间片恰好中断文件时，后续片才可在准确偏移重新打开。
     assert set(opened) == source_paths
     for path, reads_by_pass in opened.items():

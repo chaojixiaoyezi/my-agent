@@ -63,6 +63,7 @@ def managed_body(store, row):
         for path in (store._content_file(ident), store._legacy_content_file(ident)):
             if row["content_path"] == store._stored_path(path):
                 return path
+    # absent: legacy or external content_path outside managed store raises ValueError
     except ValueError:
         pass
     return None

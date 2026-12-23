@@ -481,15 +481,23 @@ def test_observation_hot_path_reads_handled_map_once(tmp_path, monkeypatch) -> N
     baseline = _observation_snapshot(warm)
 
     reads: list[str] = []
-    original = Path.open
+    original_open = Path.open
+    original_os_open = os.open
 
-    # JSONL 要求保留物理 LF，直接用 open 关闭通用换行转换。计数同时覆盖 handled 二进制读取。
+    # JSONL 与 handled 映射可能走 Path.open 或 os.open，两边都统计以覆盖底层读取实现。
     def count_file_open(self: Path, *args, **kwargs):
         if self.parent == warm.storage.observations_dir or self == warm.storage.observation_handled_path:
             reads.append(self.name)
-        return original(self, *args, **kwargs)
+        return original_open(self, *args, **kwargs)
+
+    def count_os_open(path, *args, **kwargs):
+        p = Path(path) if isinstance(path, (str, os.PathLike)) else None
+        if p is not None and (p.parent == warm.storage.observations_dir or p == warm.storage.observation_handled_path):
+            reads.append(p.name)
+        return original_os_open(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "open", count_file_open)
+    monkeypatch.setattr(os, "open", count_os_open)
     report_reads: list[str] = []
     for name in ("read_jsonl_report",):
         reader = getattr(store_observations, name)
