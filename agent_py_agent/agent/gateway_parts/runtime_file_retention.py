@@ -652,7 +652,7 @@ def _archive_kept_inputs_slice(paths, *, cutoff, max_entries, max_bytes, deadlin
     marker = b'{"schema_version":"gateway_runtime_files_published.v1"}\n'
     while result['scanned_entries'] < max_entries and time.monotonic() < deadline:
         page_limit = min(max_entries - result['scanned_entries'], 64)
-        page = kept_files.older_than_page(
+        page, page_reached_end = kept_files.older_than_page(
             folder, cutoff_ns, after_mtime_ns=after_mtime_ns, after_key=after_key,
             limit=page_limit, pattern='*.json',
         )
@@ -660,11 +660,11 @@ def _archive_kept_inputs_slice(paths, *, cutoff, max_entries, max_bytes, deadlin
             reached_end = True
             break
         snapshot = kept_files.read_batch(
-            paths.root, [('gateway_input_receipt', name) for name, _ in page], scope='gateway',
+            paths.root, [('gateway_input_receipt', name) for name, _, _ in page], scope='gateway',
         )
         pending_index = []
         cas_items = []
-        for name, mtime_ns in page:
+        for name, mtime_ns, _ in page:
             if time.monotonic() >= deadline:
                 hit_budget = True
                 break
@@ -721,7 +721,7 @@ def _archive_kept_inputs_slice(paths, *, cutoff, max_entries, max_bytes, deadlin
                 connection.close()
             deleted = kept_files.delete_batch_cas(paths.root, cas_items, scope='gateway', durable=True)
             result['archived_entries'] += len(deleted)
-        if hit_budget or len(page) < page_limit:
+        if hit_budget or page_reached_end:
             if not hit_budget:
                 reached_end = True
             break

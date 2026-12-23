@@ -2728,7 +2728,7 @@ def _seal_kept_gateway_receipts_slice(paths, *, locator, before, max_entries, ma
     hit_budget = False
     while result['scanned_entries'] < max_entries and time.monotonic() < deadline:
         page_limit = min(max_entries - result['scanned_entries'], 64)
-        page = kept_files.older_than_page(
+        page, page_reached_end = kept_files.older_than_page(
             paths.terminal, before_ns, after_mtime_ns=last_mtime_ns, after_key=last_key,
             limit=page_limit, pattern='*.json',
         )
@@ -2736,7 +2736,7 @@ def _seal_kept_gateway_receipts_slice(paths, *, locator, before, max_entries, ma
             reached_end = True
             break
         read_items = []
-        for key, _ in page:
+        for key, _, _ in page:
             req_id = key[:-5]
             chunk_key = f'{req_id}.chunks.jsonl'
             for fam in ('gateway_request_terminal', 'gateway_request_done', 'gateway_request_failed',
@@ -2750,7 +2750,7 @@ def _seal_kept_gateway_receipts_slice(paths, *, locator, before, max_entries, ma
         to_publish_meta = []
         to_delete_only = []
         batch_bytes = 0
-        for key, mtime_ns in page:
+        for key, mtime_ns, _ in page:
             if time.monotonic() >= deadline:
                 hit_budget = True
                 break
@@ -2874,7 +2874,7 @@ def _seal_kept_gateway_receipts_slice(paths, *, locator, before, max_entries, ma
                             _receipt_deferral(result, req_id, rel, 'receipt_chunk_replay_not_ready')
             deleted = kept_files.delete_batch_cas(paths.root, cas_items, scope='gateway', durable=True)
             result['sealed_requests'] += sum(1 for fam, _ in deleted if fam == 'gateway_request_terminal')
-        if hit_budget or len(page) < page_limit:
+        if hit_budget or page_reached_end:
             if not hit_budget:
                 reached_end = True
             break
