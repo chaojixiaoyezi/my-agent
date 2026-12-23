@@ -17,6 +17,14 @@ from ..gateway_parts.io import (
 from ..runtime_errors import DataCorruptionError
 from .guidance_pending_index import GuidancePendingIndex
 from .models import GuidanceEntry
+from .observation_index import (
+    guidance_table_marker,
+    is_conv_table_marked,
+    note_conv_db_mutation,
+    observations_table_marker,
+    query_conv_turn_flags,
+    resolve_conv_db_scope,
+)
 from .store_guidance_records import (
     GuidanceOnceReceipt,
     _guidance_rebound_from_turn_ids,
@@ -45,10 +53,39 @@ def path_exists_kept_or_file(path: Path) -> bool:
 
 def remove_kept_or_file(path: Path) -> None:
     kept = _kept_files()
-    if kept.active_ref(path) is not None:
+    ref = kept.active_ref(path)
+    if ref is not None:
         kept.remove(path, missing_ok=True)
+        resolved = resolve_conv_db_scope(
+            path.parent.parent
+            if path.parent.parent.name in ("guidance_turn_index", "guidance_submission_batches", "guidance_ack_batches")
+            else path.parent
+        )
+        if resolved is None and len(path.parents) > 2:
+            resolved = resolve_conv_db_scope(path.parents[2])
+        if resolved is not None:
+            note_conv_db_mutation(*resolved)
         return
     unlink_quietly(path)
+
+
+def note_storage_guidance_mutation(storage: ConversationStorage) -> None:
+    resolved = resolve_conv_db_scope(storage.root)
+    if resolved is not None:
+        note_conv_db_mutation(*resolved)
+
+
+def storage_has_turn_or_batch_rows(storage: ConversationStorage) -> bool:
+    resolved = resolve_conv_db_scope(storage.root)
+    if resolved is None:
+        return True
+    owner_root, conv_scope = resolved
+    if not is_conv_table_marked(owner_root, guidance_table_marker(conv_scope)):
+        if not _kept_files().is_writable_process():
+            return True
+        GuidanceLedger(storage).pending_index().ensure_db_active()
+    obs_marked = is_conv_table_marked(owner_root, observations_table_marker(conv_scope))
+    return query_conv_turn_flags(owner_root, conv_scope, obs_marked=obs_marked).has_guidance_turn_or_batches
 
 
 def list_kept_or_dir_json_paths(directory: Path) -> list[Path]:
@@ -85,6 +122,7 @@ class GuidanceLedger:
             with kept.transaction(ref.root, scope="user", durable=True):
                 write_json_file_atomic(path, payload, **options)
                 self.repair_projections(GuidanceOnceReceipt.from_dict(payload), **options)
+            note_storage_guidance_mutation(self.storage)
             check_io_deadline(deadline)
             return
         marker = self._pending.dirty_path(path)
@@ -208,6 +246,7 @@ class GuidanceLedger:
                 raise DataCorruptionError("conversation guidance turn index conflicts")
             return
         write_json_file_atomic(index_path, expected, **options)
+        note_storage_guidance_mutation(self.storage)
 
         check_io_deadline(deadline)
     # LLM: GuidanceLedger：Gateway 输入反查只接受同一幂等身份；仅回执内明确改绑链可授权修复旧回合引用。
@@ -250,6 +289,7 @@ class GuidanceLedger:
             if not same_identity or existing_turn not in rebound_from:
                 raise DataCorruptionError("conversation guidance input index conflicts")
         write_json_file_atomic(index_path, expected, **options)
+        note_storage_guidance_mutation(self.storage)
 
         check_io_deadline(deadline)
     # LLM: GuidanceLedger：调用方已修好新投影；只按回执改绑链删除旧引用，不扫描文字或猜测旧尝试。
@@ -345,3 +385,4 @@ class GuidanceLedger:
                 "expected_turn_id": str(metadata.get("expected_turn_id") or ""),
             },
         )
+        note_storage_guidance_mutation(self.storage)

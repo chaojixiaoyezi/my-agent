@@ -480,12 +480,23 @@ class _LedgerPass:
                 if not verify(current):
                     raise _Keep("journal_changed")
                 if is_kept:
+                    from .observation_index import note_conv_db_mutation, resolve_conv_db_scope
+
                     kept_ref = kept_files.active_ref(path)
                     assert kept_ref is not None
-                    with kept_files.transaction(kept_ref.root, scope="user", durable=True):
+                    resolved_scope = resolve_conv_db_scope(self.storage.root)
+                    with kept_files.transaction(kept_ref.root, scope="user", durable=True) as conn:
                         for reference, reference_info in references:
                             self.unlink(reference, reference_info)
                         self.unlink(path, info)
+                        if resolved_scope is not None:
+                            conn.execute(
+                                "DELETE FROM conversation_guidance_entries "
+                                "WHERE conv_scope=? AND guidance_id=? AND status IN ('consumed', 'rejected')",
+                                (resolved_scope[1], current.entry.guidance_id),
+                            )
+                    if resolved_scope is not None:
+                        note_conv_db_mutation(*resolved_scope)
                     return "retired"
                 for reference, reference_info in references:
                     self.unlink(reference, reference_info)

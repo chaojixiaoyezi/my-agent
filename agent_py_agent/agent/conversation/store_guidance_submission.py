@@ -21,6 +21,8 @@ from .store_guidance_ledger import (
     GuidanceLedger,
     _kept_files,
     list_kept_or_dir_json_paths,
+    note_storage_guidance_mutation,
+    storage_has_turn_or_batch_rows,
 )
 
 
@@ -119,6 +121,7 @@ class GuidanceSubmissions:
                     with kept.transaction(batch_ref.root, scope="user", durable=True):
                         write_json_file_atomic(batch_path, batch)
                         self.apply_locked(batch)
+                    note_storage_guidance_mutation(self.storage)
                 else:
                     write_json_file_atomic(batch_path, batch)
                     self.apply_locked(batch)
@@ -213,6 +216,7 @@ class GuidanceSubmissions:
                     batch["rejected_at"] = time.time()
                     write_json_file_atomic(batch_path, batch)
                 self.apply_locked(batch)
+            note_storage_guidance_mutation(self.storage)
             return
         if str(batch.get("status") or "") == "submitted":
             batch["status"] = "rejected"
@@ -307,6 +311,8 @@ class GuidanceSubmissions:
     # LLM: GuidanceSubmissions：调用方持回合锁；按原提交次序修批次后才能解释回执，坏批次计数且不影响其它回合。
     # 函数用途: 修复精确回合的模型提交批次投影，并返回发现的损坏批次数。
     def repair_locked(self, turn_id: str) -> int:
+        if not storage_has_turn_or_batch_rows(self.storage):
+            return 0
         turn_digest = hashlib.sha256(turn_id.encode("utf-8")).hexdigest()
         errors = 0
         batches: list[dict[str, Any]] = []

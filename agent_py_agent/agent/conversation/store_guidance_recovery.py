@@ -29,6 +29,7 @@ from .store_guidance_ledger import (
     GuidanceLedger,
     list_kept_or_dir_json_paths,
     remove_kept_or_file,
+    storage_has_turn_or_batch_rows,
 )
 from .store_guidance_records import (
     GuidanceOnceReceipt,
@@ -236,6 +237,8 @@ class GuidanceRecovery:
             summary["errors"] += self.submissions.repair_locked(
                 turn_id
             )
+            if not storage_has_turn_or_batch_rows(self.storage):
+                return summary
             turn_digest = hashlib.sha256(turn_id.encode("utf-8")).hexdigest()
             index_dir = self.storage.guidance_turn_index_dir / turn_digest
             for index_path in list_kept_or_dir_json_paths(index_dir):
@@ -387,8 +390,12 @@ class GuidanceRecovery:
         summary["errors"] += self.acknowledgements.repair_locked(turn_id)
         turn_digest = hashlib.sha256(turn_id.encode("utf-8")).hexdigest()
         index_dir = self.storage.guidance_turn_index_dir / turn_digest
-        indexes = (list_kept_or_dir_json_paths(index_dir) if settlement.dedupe_keys is None else
-                   tuple(self.storage.guidance_turn_index_path(turn_id, key) for key in sorted(settlement.dedupe_keys)))
+        if settlement.dedupe_keys is not None:
+            indexes = tuple(self.storage.guidance_turn_index_path(turn_id, key) for key in sorted(settlement.dedupe_keys))
+        elif not storage_has_turn_or_batch_rows(self.storage):
+            indexes = ()
+        else:
+            indexes = tuple(list_kept_or_dir_json_paths(index_dir))
         for index_path in indexes:
             index_report = read_json_file_report(
                 index_path,
@@ -461,7 +468,7 @@ class GuidanceRecovery:
     # 函数用途: 列出本回合被收口拒收、还没定下有没有接续的插话回执。
     def closeout_replay_receipts(self, turn_id: str) -> list[GuidanceOnceReceipt]:
         normalized = str(turn_id or "").strip()
-        if not normalized:
+        if not normalized or not storage_has_turn_or_batch_rows(self.storage):
             return []
         bucket = self.storage.guidance_turn_index_dir / hashlib.sha256(
             normalized.encode("utf-8")
@@ -506,7 +513,7 @@ class GuidanceRecovery:
     # 函数用途: 回合结束时释放仍未被任何轮次认领的补充消息，使其可被后续轮次接手。
     def release_unclaimed(self, turn_id: str) -> int:
         normalized = str(turn_id or "").strip()
-        if not normalized:
+        if not normalized or not storage_has_turn_or_batch_rows(self.storage):
             return 0
         bucket = self.storage.guidance_turn_index_dir / hashlib.sha256(
             normalized.encode("utf-8")

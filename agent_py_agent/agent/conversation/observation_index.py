@@ -14,6 +14,7 @@ import threading
 import time
 from collections import OrderedDict
 from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from weakref import WeakValueDictionary
 
@@ -24,6 +25,8 @@ from ..io.sqlite_connection import sqlite_error_details
 from ..io.sqlite_pool import open_budgeted_sqlite
 from ..io.sqlite_scope import (
     connect_projection_sqlite,
+    current_connection_scope,
+    owns_connection_scope,
     retire_borrowed_connection,
     scoped_connection,
     sqlite_connection_factory,
@@ -32,8 +35,205 @@ from ..runtime_db.recovery_guard import (
     RuntimeDatabaseDeferred,
     runtime_db_corruption_recovery_pending,
 )
+from ..user_space import kept_files
+from ..user_space.kept_file_families import (
+    _valid_wildcard_value,
+    extract_user_owner_root,
+)
 from .models import ObservationEvent
 from .projection_sqlite import close_failed_factory, readonly_rows
+
+_CONV_MUTATION_LOCK = threading.Lock()
+_LOCAL_CONV_MUTATION_SEQ: dict[str, int] = {}
+_NO_OBS_ARCHIVE_SCOPES: set[str] = set()
+
+
+@dataclass(frozen=True, slots=True)
+class ConvTurnFlags:
+    has_pending_guidance: bool
+    has_guidance_errors: bool
+    has_guidance_turn_or_batches: bool
+    has_pending_replies: bool
+    has_unhandled_observations: bool
+
+
+def resolve_conv_db_scope(storage_root: Path) -> tuple[Path, str] | None:
+    """从会话根纯路径分量识别 (owner_root, conv_scope)，不做任何系统调用。"""
+    split = extract_user_owner_root(Path(storage_root).parts)
+    if split is None:
+        return None
+    owner_root, remainder = split
+    if remainder == ("conversations",):
+        return owner_root, "conversations"
+    if (
+        len(remainder) == 5
+        and remainder[:3] == ("workspace", "runtime", "workspaces")
+        and _valid_wildcard_value(remainder[3])
+        and remainder[4] == "conversations"
+    ):
+        return owner_root, "/".join(remainder)
+    return None
+
+
+def guidance_table_marker(conv_scope: str) -> str:
+    return f"user_guidance_table:{conv_scope}"
+
+
+def observations_table_marker(conv_scope: str) -> str:
+    return f"user_observations_table:{conv_scope}"
+
+
+def _conv_scope_cache_id(owner_root: Path, conv_scope: str) -> str:
+    return f"{owner_root}:{conv_scope}"
+
+
+def note_conv_db_mutation(owner_root: Path, conv_scope: str) -> None:
+    key = _conv_scope_cache_id(owner_root, conv_scope)
+    with _CONV_MUTATION_LOCK:
+        _LOCAL_CONV_MUTATION_SEQ[key] = _LOCAL_CONV_MUTATION_SEQ.get(key, 0) + 1
+
+
+def local_conv_mutation_seq(owner_root: Path, conv_scope: str) -> int:
+    key = _conv_scope_cache_id(owner_root, conv_scope)
+    with _CONV_MUTATION_LOCK:
+        return _LOCAL_CONV_MUTATION_SEQ.get(key, 0)
+
+
+def is_conv_table_marked(owner_root: Path, marker_name: str) -> bool:
+    fam_key = f"user:{owner_root}:{marker_name}"
+    if fam_key in kept_files._ENABLED_FAMILIES:
+        return True
+    db_path = kept_files.db_path_for_root(owner_root, "user")
+    if not os.path.exists(db_path):
+        return False
+    with kept_files._borrow_read_connection(owner_root, "user", writable_hint=False) as conn:
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_families' LIMIT 1"
+        ).fetchone()
+        if has_table is None:
+            return False
+        row = conn.execute(
+            "SELECT enabled FROM kept_families WHERE family=?",
+            (marker_name,),
+        ).fetchone()
+        marked = row is not None and int(row[0]) == 1
+        if marked:
+            kept_files._note_marked_families(conn, owner_root, "user")
+    if marked:
+        kept_files._ENABLED_FAMILIES.add(fam_key)
+        kept_files._ENABLED_ROOTS[f"user:{owner_root}"] = str(db_path)
+    return marked
+
+
+def mark_conv_table_cached(owner_root: Path, marker_name: str) -> None:
+    fam_key = f"user:{owner_root}:{marker_name}"
+    kept_files._ENABLED_FAMILIES.add(fam_key)
+    kept_files._ENABLED_ROOTS[f"user:{owner_root}"] = str(kept_files.db_path_for_root(owner_root, "user"))
+
+
+def unlink_sqlite_family_quietly(db_path: Path) -> None:
+    for suffix in ("", "-wal", "-shm", "-journal", ".lock", ".generation.lock", ".recovery-intent.json"):
+        target = Path(f"{db_path}{suffix}") if suffix else db_path
+        try:
+            target.unlink()
+        except FileNotFoundError:  # absent: legacy projection sqlite or sidecar does not exist
+            pass
+
+
+def _turn_batch_family_query_params(conv_scope: str) -> tuple[tuple[str, str, str], str, str | None]:
+    if conv_scope == "conversations":
+        return (
+            ("user_guidance_turn_index", "user_guidance_submission_batch", "user_guidance_ack_batch"),
+            "",
+            None,
+        )
+    ws_id = conv_scope.split("/")[3]
+    prefix = f"{ws_id}/"
+    upper = prefix[:-1] + chr(ord(prefix[-1]) + 1)
+    return (
+        ("user_ws_guidance_turn_index", "user_ws_guidance_submission_batch", "user_ws_guidance_ack_batch"),
+        prefix,
+        upper,
+    )
+
+
+def query_conv_turn_flags(
+    owner_root: Path,
+    conv_scope: str,
+    *,
+    obs_plan_rev: int = 0,
+    obs_marked: bool = False,
+) -> ConvTurnFlags:
+    """同一回合连接作用域内最多执行 1 次索引存在性查询，无变更时复用同一快照。"""
+    mut_seq = local_conv_mutation_seq(owner_root, conv_scope)
+    token = (mut_seq, obs_plan_rev, obs_marked)
+    scope = current_connection_scope() if owns_connection_scope() else None
+    cache_key = ("fc119_turn_flags", str(owner_root), conv_scope)
+    if scope is not None:
+        cached = scope.directories.get(cache_key)
+        if cached is not None and cached[0] == token:
+            return cached[1]
+
+    fams, prefix, upper = _turn_batch_family_query_params(conv_scope)
+    with kept_files._borrow_read_connection(owner_root, "user") as conn:
+        if upper is not None:
+            row = conn.execute(
+                """SELECT
+                    EXISTS(SELECT 1 FROM conversation_guidance_entries
+                           WHERE conv_scope=? AND status IN ('pending', 'unknown') LIMIT 1),
+                    EXISTS(SELECT 1 FROM conversation_guidance_errors
+                           WHERE conv_scope=? LIMIT 1),
+                    EXISTS(SELECT 1 FROM kept_files
+                           WHERE family IN (?, ?, ?) AND key >= ? AND key < ? LIMIT 1),
+                    EXISTS(SELECT 1 FROM conversation_guidance_replies
+                           WHERE conv_scope=? AND delivery_committed=0 LIMIT 1),
+                    CASE WHEN ? THEN EXISTS(
+                        SELECT 1 FROM conversation_observations
+                        WHERE conv_scope=? AND handled_at <= 0 AND is_corrupt = 0 LIMIT 1
+                    ) ELSE 1 END""",
+                (
+                    conv_scope,
+                    conv_scope,
+                    fams[0], fams[1], fams[2], prefix, upper,
+                    conv_scope,
+                    1 if obs_marked else 0,
+                    conv_scope,
+                ),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                """SELECT
+                    EXISTS(SELECT 1 FROM conversation_guidance_entries
+                           WHERE conv_scope=? AND status IN ('pending', 'unknown') LIMIT 1),
+                    EXISTS(SELECT 1 FROM conversation_guidance_errors
+                           WHERE conv_scope=? LIMIT 1),
+                    EXISTS(SELECT 1 FROM kept_files
+                           WHERE family IN (?, ?, ?) LIMIT 1),
+                    EXISTS(SELECT 1 FROM conversation_guidance_replies
+                           WHERE conv_scope=? AND delivery_committed=0 LIMIT 1),
+                    CASE WHEN ? THEN EXISTS(
+                        SELECT 1 FROM conversation_observations
+                        WHERE conv_scope=? AND handled_at <= 0 AND is_corrupt = 0 LIMIT 1
+                    ) ELSE 1 END""",
+                (
+                    conv_scope,
+                    conv_scope,
+                    fams[0], fams[1], fams[2],
+                    conv_scope,
+                    1 if obs_marked else 0,
+                    conv_scope,
+                ),
+            ).fetchone()
+    flags = ConvTurnFlags(
+        has_pending_guidance=bool(row[0]),
+        has_guidance_errors=bool(row[1]),
+        has_guidance_turn_or_batches=bool(row[2]),
+        has_pending_replies=bool(row[3]),
+        has_unhandled_observations=bool(row[4]),
+    )
+    if scope is not None:
+        scope.remember_directory(cache_key, (token, flags))
+    return flags
 
 # 安装提示按文件身份淘汰，路径锁仅在持有者或等待者存活时保留。
 _INSTALLED_MAX_ENTRIES_COUNT = 1024
