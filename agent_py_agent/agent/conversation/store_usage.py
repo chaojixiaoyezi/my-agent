@@ -11,7 +11,7 @@ import sqlite3
 import threading
 import time
 import weakref
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager, nullcontext
 from contextvars import Context
@@ -385,6 +385,9 @@ class ModelUsageStore:
         self._usage_combiner: UsageProjectionCombiner | None = None
         # 冷汇总共享：按账本路径保存最近一次已核代次的前缀折叠结果；同路径并发强读串行在单飞锁上复用同一计算。
         self._cold_summaries: dict[Path, tuple[tuple, int, dict[str, Any]]] = {}
+        self._committed_events: OrderedDict[
+            tuple[str, str], tuple[tuple[int, ...], ThreadModelUsageEvent]
+        ] = OrderedDict()
         self._cold_guard = threading.Lock()
         self._cold_locks: weakref.WeakValueDictionary[Path, _ColdSummaryLock] = weakref.WeakValueDictionary()
 
@@ -445,11 +448,49 @@ class ModelUsageStore:
         return self._update_thread_display_atomic(thread_id, apply)
 
     # LLM: 新投影逐ID去重；迁移未完成只对本线程沿原精确路径，原追加锁覆盖整个判定和提交。
+    def _try_committed_replay(
+        self,
+        snapshot: ThreadModelUsageEvent,
+        *, is_snapshot: bool,
+    ) -> ThreadModelUsageEvent | None:
+        cache_key = (snapshot.thread_id, snapshot.event_id)
+        with self._cold_guard:
+            cached = self._committed_events.get(cache_key)
+            if cached is not None:
+                self._committed_events.move_to_end(cache_key)
+        if cached is None:
+            return None
+        saved_rev, saved_event = cached
+        current_rev = self.revision(snapshot.thread_id)
+        if not current_rev or current_rev != saved_rev:
+            return None
+        return self._replay(saved_event, snapshot, is_snapshot)
+
+    def _remember_committed_event(
+        self,
+        thread_id: str,
+        event: ThreadModelUsageEvent,
+    ) -> None:
+        current_rev = self.revision(thread_id)
+        if not current_rev:
+            return
+        cache_key = (thread_id, event.event_id)
+        with self._cold_guard:
+            self._committed_events[cache_key] = (current_rev, event)
+            self._committed_events.move_to_end(cache_key)
+            while len(self._committed_events) > _UNKNOWN_PURPOSE_KEY_MAX_COUNT:
+                self._committed_events.popitem(last=False)
+
     # 函数用途: 幂等追加精确用量，不在正常热路扫描历史。
     def append_once(self, request: dict[str, Any]) -> ThreadModelUsageEvent:
         event = _thread_model_usage_event(request)
         self._require_thread(event.thread_id)
-        return self._append_indexed(event)
+        replayed = self._try_committed_replay(event, is_snapshot=False)
+        if replayed is not None:
+            return replayed
+        committed = self._append_indexed(event)
+        self._remember_committed_event(event.thread_id, committed)
+        return committed
 
     # LLM: 仍按同范围摘要计算单调delta；点查和投影更新在原追加协议内，不改变迟到事实口径。
     # 函数用途: 保存累计用量的新事实并保留重放冲突检查。
@@ -460,7 +501,12 @@ class ModelUsageStore:
         request = _snapshot_event_request(request)
         snapshot = _thread_model_usage_event(request)
         self._require_thread(snapshot.thread_id)
-        return self._append_indexed(snapshot, snapshot_request=request)
+        replayed = self._try_committed_replay(snapshot, is_snapshot=True)
+        if replayed is not None:
+            return replayed
+        committed = self._append_indexed(snapshot, snapshot_request=request)
+        self._remember_committed_event(snapshot.thread_id, committed)
+        return committed
 
     # LLM: 局部导入避免数字求和器与投影初始化形成模块循环；不缓存可变事件。
     # 函数用途: 取得当前线程独立的用量定位器。
@@ -529,18 +575,20 @@ class ModelUsageStore:
         path = self._path(thread_id)
         transition = path.with_name(f".{path.name}.append-once")
         intent, after = None, None
+        state = [False]
         try:
             with locked_file_transition(transition), locked_json_path(path):
                 # 修复者使用同一原始账本锁，不能在 canonical 追加前消费刚出生的凭据。
                 self._require_thread(thread_id)
                 intent = self._begin_usage_source(thread_id)
-                yield
-                try:
-                    after = self._source_index().stamps()
-                except (OSError, ValueError):
-                    pass  # The drainer will verify coverage if the writer cannot capture its stamp.
+                yield state
+                if state[0]:
+                    try:
+                        after = self._source_index().stamps()
+                    except (OSError, ValueError):  # keep: 规范用量已落盘，排空器在缺戳时自行核对覆盖
+                        pass
         finally:
-            if intent is not None:
+            if intent is not None and state[0]:
                 self._refresh_usage_source(thread_id, *intent, after)
 
     def prepare_window_sources(self, *, limit=16, deadline=None):
@@ -613,7 +661,7 @@ class ModelUsageStore:
     # 函数用途: 执行一轮原追加协议；prefix 为 None 时投影未完整则冻结代次后退出，否则使用锁外前缀只补增量。
     def _append_indexed_pass(self, snapshot, snapshot_request, max_bytes, prefix):
         path = self._path(snapshot.thread_id)
-        with self._usage_source_write(snapshot.thread_id):
+        with self._usage_source_write(snapshot.thread_id) as write_state:
             recover_pending(path)
             seal_private_jsonl_tail_unlocked(path)
             index = self._index(snapshot.thread_id)
@@ -626,6 +674,7 @@ class ModelUsageStore:
                     prior = index.prior(conn, snapshot) if snapshot_request is not None else []
                     event = self._delta_event(snapshot, snapshot_request, prior)
                     offset = path.stat().st_size if path.exists() else 0
+                    write_state[0] = True
                     append_private_jsonl_records_unlocked(path, [event.to_dict()], sort_keys=True)
                     index.committed(conn, event, offset)
                     self._seal_indexed(path, index, conn, max_bytes)
@@ -646,6 +695,7 @@ class ModelUsageStore:
             if existing is not None:
                 return self._replay(existing, snapshot, snapshot_request is not None)
             event = self._delta_event(snapshot, snapshot_request, [prior])
+            write_state[0] = True
             append_private_jsonl_records_unlocked(path, [event.to_dict()], sort_keys=True)
             with index._connection() as conn:
                 # 旧账按原 128 行预算续跑；投影未完整不能签发 carry，也不扩大单拍扫描。

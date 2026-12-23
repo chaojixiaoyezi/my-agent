@@ -5,12 +5,14 @@ from __future__ import annotations
 import copy
 import hashlib
 import logging
+import os
 import sqlite3
 import stat
 import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -24,6 +26,7 @@ from ..gateway_parts.io import (
     update_json_file_atomic,
     write_json_file_atomic,
 )
+from ..io.sqlite_scope import current_connection_scope, owns_connection_scope
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from .compact_headroom import CompactSurfaceCAS, FloorProof, exposure_revision
 from .models import (
@@ -32,7 +35,12 @@ from .models import (
     ConversationThread,
     new_id,
 )
-from .session_list_index import _stamp, clear_display_dir_transitions, record_display_dir_transition
+from .session_list_index import (
+    _resolve_root_path,
+    _stamp,
+    clear_display_dir_transitions_key,
+    record_display_dir_transition_key,
+)
 from .store_index import _file_fingerprint
 from .store_io import (
     LEDGER_ARCHIVE_DIR,
@@ -120,7 +128,67 @@ _BINDING_LOOKUP_CACHE_MAX_ENTRIES = 4096
 # 单条会话绑定的缓存体积上界，超出时直接读取权威记录。
 _BINDING_LOOKUP_CACHE_MAX_ENTRY_BYTES = 8192
 _BINDING_LOOKUP_CACHE: OrderedDict[tuple[str, str], tuple[tuple[int, int, int, int], str]] = OrderedDict()
+_VERIFIED_BINDING_WRITES: OrderedDict[tuple[str, str], tuple[tuple[int, int, int, int], str]] = OrderedDict()
 _BINDING_LOOKUP_CACHE_LOCK = threading.Lock()
+
+
+def _private_regular_file_fingerprint(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        info = path.lstat()
+    except OSError:  # absent: 绑定索引文件不存在或不可访问时退回原子写入
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        return None
+    if os.name == "posix":
+        if stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.geteuid():
+            return None
+    return (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+class _ScopedThreadBuffer:
+    """单次执行片作用域内复用已核验线程快照并合并连续展示更新，退出作用域自动落盘。"""
+
+    def __init__(self) -> None:
+        self.verified_reads: dict[str, _CachedThread] = {}
+        self.bound_keys: set[tuple[str, str]] = set()
+        self.pending_display: dict[
+            str, tuple[ThreadStore, str, list[Callable[[ConversationThread], ConversationThread]]]
+        ] = {}
+
+    def flush_path(self, key: str) -> None:
+        pending = self.pending_display.pop(key, None)
+        if pending is None:
+            return
+        store, thread_id, updaters = pending
+        store._flush_display_updaters(thread_id, updaters)
+
+    def close(self) -> None:
+        items = list(self.pending_display.values())
+        self.pending_display.clear()
+        self.verified_reads.clear()
+        self.bound_keys.clear()
+        if not items:
+            return
+        from contextlib import ExitStack
+
+        with ExitStack() as stack:
+            for store, thread_id, updaters in reversed(items):
+                stack.callback(store._flush_display_updaters, thread_id, updaters)
+
+
+def _active_scoped_thread_buffer(*, create: bool = False) -> _ScopedThreadBuffer | None:
+    if not owns_connection_scope():
+        return None
+    scope = current_connection_scope()
+    if scope is None:
+        return None
+    buf = scope.__dict__.get("_g103_thread_buffer")
+    if buf is None and create:
+        buf = _ScopedThreadBuffer()
+        scope.__dict__["_g103_thread_buffer"] = buf
+        scope.uncached[id(buf)] = buf
+    return buf
+
 
 # 进程内 threads_dir 非展示变更追踪（有界 LRU），防止并发创建/删除/排序修改混入纯展示目录戳转移。
 _DIR_MUTATION_MAX_DIRS = 4096
@@ -129,7 +197,7 @@ _DIR_MUTATION_STATE: OrderedDict[str, list[int]] = OrderedDict()
 
 
 def _dir_mutation_key(threads_dir: Path) -> str:
-    return str(threads_dir.resolve(strict=False))
+    return str(_resolve_root_path(threads_dir, strict=False))
 
 
 def _evict_idle_dir_mutation_roots() -> None:
@@ -143,7 +211,7 @@ def _evict_idle_dir_mutation_roots() -> None:
 
 
 def _enter_non_display_mutation(root_key: str) -> None:
-    clear_display_dir_transitions(root_key)
+    clear_display_dir_transitions_key(root_key)
     with _DIR_MUTATION_LOCK:
         state = _DIR_MUTATION_STATE.get(root_key)
         if state is None:
@@ -157,7 +225,7 @@ def _enter_non_display_mutation(root_key: str) -> None:
 
 def _exit_non_display_mutation(root_key: str, *, mutated: bool = True) -> None:
     if mutated:
-        clear_display_dir_transitions(root_key)
+        clear_display_dir_transitions_key(root_key)
     with _DIR_MUTATION_LOCK:
         state = _DIR_MUTATION_STATE.get(root_key)
         if state is None:
@@ -179,7 +247,7 @@ def _snapshot_dir_mutation(root_key: str) -> tuple[int, int]:
 
 
 def _bump_dir_mutation_seq(root_key: str) -> None:
-    clear_display_dir_transitions(root_key)
+    clear_display_dir_transitions_key(root_key)
     with _DIR_MUTATION_LOCK:
         state = _DIR_MUTATION_STATE.get(root_key)
         if state is None:
@@ -226,9 +294,34 @@ def _clone_cached_thread(thread: ConversationThread) -> ConversationThread:
 # LLM: 默认使用分片字节预算缓存；测试把 _THREAD_RECORD_CACHE 替换为普通 OrderedDict / NoValues 时，
 #   完整保留原 _THREAD_RECORD_CACHE_LOCK 路径与精确 LRU / O(1) 字节累计语义。
 # 函数用途: 保存独立线程快照，按字节与条目双预算淘汰旧记录并同步累计估算字节数。
+def _cache_lookup_entry(key: str) -> _CachedThread | None:
+    cache = _THREAD_RECORD_CACHE
+    if isinstance(cache, ShardedByteBudgetCache):
+        return cache.get(key)
+    with _THREAD_RECORD_CACHE_LOCK:
+        return cache.get(key)
+
+
+def _apply_pending_display_overlay(
+    thread: ConversationThread,
+    buf: _ScopedThreadBuffer | None,
+    key: str,
+    *, clone: bool,
+) -> ConversationThread:
+    if buf is None:
+        return _clone_cached_thread(thread) if clone else thread
+    pending = buf.pending_display.get(key)
+    if pending is None:
+        return _clone_cached_thread(thread) if clone else thread
+    overlay = _clone_cached_thread(thread)
+    for display_fn in pending[2]:
+        overlay = display_fn(overlay)
+    return _clone_cached_thread(overlay) if clone else overlay
+
+
 def _store_cached_thread(
     path: Path, fingerprint: tuple[int, int, int, int] | None, thread: ConversationThread,
-) -> None:
+) -> _CachedThread | None:
     global _THREAD_RECORD_CACHE_TOTAL_BYTES
     cache = _THREAD_RECORD_CACHE
     if fingerprint is None or fingerprint[1] > _THREAD_RECORD_CACHE_MAX_RECORD_BYTES:
@@ -237,21 +330,25 @@ def _store_cached_thread(
         if (isinstance(cache, ShardedByteBudgetCache) and fingerprint is not None
                 and _THREAD_RECORD_CACHE_MAX_RECORD_BYTES > 0):
             cache.put(str(path), None, size_bytes=fingerprint[1])
+            buf = _active_scoped_thread_buffer()
+            if buf is not None:
+                buf.verified_reads.pop(str(path), None)
         else:
             _drop_cached_thread(path)
-        return
+        return None
     snapshot = _clone_cached_thread(thread)
     key = str(path)
+    entry = _CachedThread(fingerprint, snapshot, fingerprint[1])
     if isinstance(cache, ShardedByteBudgetCache):
-        cache.put(key, _CachedThread(fingerprint, snapshot, fingerprint[1]), size_bytes=fingerprint[1])
-        return
+        cache.put(key, entry, size_bytes=fingerprint[1])
+        return entry if cache.get(key) is entry else None
     with _THREAD_RECORD_CACHE_LOCK:
         if not cache:
             _THREAD_RECORD_CACHE_TOTAL_BYTES = 0
         previous = cache.pop(key, None)
         if previous is not None:
             _THREAD_RECORD_CACHE_TOTAL_BYTES -= previous.size_bytes
-        cache[key] = _CachedThread(fingerprint, snapshot, fingerprint[1])
+        cache[key] = entry
         _THREAD_RECORD_CACHE_TOTAL_BYTES += fingerprint[1]
         while cache and (
             len(cache) > _THREAD_RECORD_CACHE_MAX_ENTRIES_COUNT
@@ -259,18 +356,23 @@ def _store_cached_thread(
         ):
             _key, removed = cache.popitem(last=False)
             _THREAD_RECORD_CACHE_TOTAL_BYTES -= removed.size_bytes
+        return entry if cache.get(key) is entry else None
 
 
 # LLM: 写入、超大记录、空记录与读取失败都丢弃旧投影；同锁或分片扣除实际移除的字节，不更改原错误。
 # 函数用途: 幂等移除指定路径的线程缓存条目并维护累计字节数。
 def _drop_cached_thread(path: Path) -> None:
     global _THREAD_RECORD_CACHE_TOTAL_BYTES
+    key = str(path)
+    buf = _active_scoped_thread_buffer()
+    if buf is not None:
+        buf.verified_reads.pop(key, None)
     cache = _THREAD_RECORD_CACHE
     if isinstance(cache, ShardedByteBudgetCache):
-        cache.pop(str(path), None)
+        cache.pop(key, None)
         return
     with _THREAD_RECORD_CACHE_LOCK:
-        previous = cache.pop(str(path), None)
+        previous = cache.pop(key, None)
         if previous is not None:
             _THREAD_RECORD_CACHE_TOTAL_BYTES -= previous.size_bytes
 
@@ -279,6 +381,9 @@ def _drop_cached_thread(path: Path) -> None:
 # 函数用途: 清空线程缓存时同步归零预算，供缓存生命周期和测试使用。
 def _clear_cached_threads() -> None:
     global _THREAD_RECORD_CACHE_TOTAL_BYTES
+    buf = _active_scoped_thread_buffer()
+    if buf is not None:
+        buf.verified_reads.clear()
     cache = _THREAD_RECORD_CACHE
     if isinstance(cache, ShardedByteBudgetCache):
         cache.clear()
@@ -295,23 +400,38 @@ def _read_thread_record_report(
     path: Path, *, thread_id: str = "", clone: bool = True, use_cache: bool = True,
 ) -> tuple[ConversationThread | None, dict[str, Any] | None]:
     actual_thread_id = str(thread_id or path.stem)
+    key = str(path)
+    buf = _active_scoped_thread_buffer() if use_cache else None
+    if buf is not None:
+        scoped_entry = buf.verified_reads.get(key)
+        if (
+            scoped_entry is not None
+            and scoped_entry.thread.thread_id == actual_thread_id
+            and _cache_lookup_entry(key) is scoped_entry
+        ):
+            return _apply_pending_display_overlay(scoped_entry.thread, buf, key, clone=clone), None
+        if scoped_entry is not None:
+            buf.verified_reads.pop(key, None)
     before_fp = _file_fingerprint(path) if use_cache else None
-    cached_thread = None
+    cached_entry: _CachedThread | None = None
     if use_cache and before_fp is not None and before_fp[1] <= _THREAD_RECORD_CACHE_MAX_RECORD_BYTES:
         cache = _THREAD_RECORD_CACHE
-        key = str(path)
         if isinstance(cache, ShardedByteBudgetCache):
             cached = cache.get(key)
             if cached is not None and cached.fingerprint == before_fp and cached.thread.thread_id == actual_thread_id:
-                cached_thread = cached.thread
+                cached_entry = cached
         else:
             with _THREAD_RECORD_CACHE_LOCK:
                 cached = cache.get(key)
                 if cached is not None and cached.fingerprint == before_fp and cached.thread.thread_id == actual_thread_id:
                     cache.move_to_end(key)
-                    cached_thread = cached.thread
-    if cached_thread is not None:
-        return (_clone_cached_thread(cached_thread) if clone else cached_thread), None
+                    cached_entry = cached
+    if cached_entry is not None:
+        if buf is None:
+            buf = _active_scoped_thread_buffer(create=True) if use_cache else None
+        if buf is not None:
+            buf.verified_reads[key] = cached_entry
+        return _apply_pending_display_overlay(cached_entry.thread, buf, key, clone=clone), None
     payload, error = read_json_object_report(path, context="conversation.thread.read")
     if error is not None:
         _drop_cached_thread(path)
@@ -329,18 +449,23 @@ def _read_thread_record_report(
         after_fp = _file_fingerprint(path)
         if (before_fp is not None and after_fp == before_fp
                 and before_fp[1] <= _THREAD_RECORD_CACHE_MAX_RECORD_BYTES):
-            _store_cached_thread(path, after_fp, thread)
-            return (_clone_cached_thread(thread) if clone else thread), None
+            stored = _store_cached_thread(path, after_fp, thread)
+            if stored is not None:
+                if buf is None:
+                    buf = _active_scoped_thread_buffer(create=True)
+                if buf is not None:
+                    buf.verified_reads[key] = stored
+            return _apply_pending_display_overlay(thread, buf, key, clone=clone), None
         if before_fp is not None and after_fp == before_fp:
             _store_cached_thread(path, after_fp, thread)
         else:
             _drop_cached_thread(path)
-        return thread, None
-    except Exception as exc:
+        return _apply_pending_display_overlay(thread, buf, key, clone=False), None
+    except (DataCorruptionError, KeyError, TypeError, ValueError) as exc:
         _drop_cached_thread(path)
         report = runtime_error_report(exc, context="conversation.thread.read")
         report["thread_id"] = actual_thread_id
-        report["path"] = str(path)
+        report["path"] = key
         return None, report
 
 
@@ -423,7 +548,7 @@ def _quarantine_thread_resolution_error(store, error, *, blocking=True):
                 or current_error.get("error_type") not in {"JSONDecodeError", "UnicodeDecodeError", "DataCorruptionError"}):
             raise DataCorruptionError(str(error))
         if context == "conversation.thread.read":
-            root_key = _dir_mutation_key(store.storage.threads_dir)
+            root_key = store._dir_key() if isinstance(store, ThreadStore) else _dir_mutation_key(store.storage.threads_dir)
             _enter_non_display_mutation(root_key)
             try:
                 archived = archive_ledger_file(path, archive)
@@ -504,7 +629,9 @@ def _get_or_create_bound_thread(store, request: dict, *, blocking: bool = True, 
 
 
 def _normalized_workspace_key(value: str) -> str:
-    return str(Path(value).expanduser().resolve(strict=False)) if value else ""
+    if not value:
+        return ""
+    return str(_resolve_root_path(Path(value).expanduser(), strict=False))
 
 
 def _thread_index_keys_preserved(previous: ConversationThread, updated: ConversationThread) -> bool:
@@ -512,6 +639,8 @@ def _thread_index_keys_preserved(previous: ConversationThread, updated: Conversa
         return False
     if float(previous.updated_at or 0) != float(updated.updated_at or 0):
         return False
+    if previous.workspace_root == updated.workspace_root:
+        return True
     return _normalized_workspace_key(previous.workspace_root) == _normalized_workspace_key(updated.workspace_root)
 
 
@@ -542,7 +671,7 @@ def _apply_thread_update(
     updater: Callable,
     *,
     publish_index: bool = True,
-    on_publish_decision: Callable[[bool], None] | None = None,
+    on_publish_decision: Callable[[bool, bool], None] | None = None,
 ) -> dict:
     thread = ConversationThread.from_dict(payload)
     if not thread.thread_id:
@@ -565,7 +694,7 @@ def _apply_thread_update(
         skip_publish = noop or (
             _thread_index_keys_preserved(thread, updated) and (not publish_index or is_display_only)
         )
-        on_publish_decision(not skip_publish)
+        on_publish_decision(not skip_publish, noop)
     serialized = updated.to_dict()
     omitted = {item.name for item in fields(updated) if item.metadata.get("omit_empty") and item.name not in serialized}
     return {**{key: value for key, value in payload.items() if key not in omitted}, **serialized}
@@ -668,6 +797,22 @@ class ThreadStore:
     ) -> None:
         self.storage = storage
         self.model_default = model_default
+        self._threads_dir_resolved_path = _resolve_root_path(storage.threads_dir, strict=False)
+        self._threads_dir_resolved = str(self._threads_dir_resolved_path)
+        self._read_index: Any = None
+
+    def _dir_key(self) -> str:
+        return self._threads_dir_resolved
+
+    def _get_read_index(self):
+        from . import thread_read_index
+
+        cls = thread_read_index.ThreadReadIndex
+        current = self._read_index
+        if current is None or type(current) is not cls:
+            current = cls(self, resolved_root=self._threads_dir_resolved_path)
+            self._read_index = current
+        return current
 
     # LLM: 创建无通道绑定的主线程，沿原原子创建钩子；上层负责授权，索引不会切走源会话。
     # 函数用途: 创建目录独立线程并冻结默认模型，不创建项目文件。
@@ -844,9 +989,7 @@ class ThreadStore:
     ) -> tuple[list[ConversationThread], list[dict[str, Any]]]:
         if limit <= 0:
             return _workspace_thread_report(self, limit=limit, workspace_dir=workspace_dir)
-        from .thread_read_index import ThreadReadIndex
-
-        return ThreadReadIndex(self).report(limit=limit, workspace_dir=workspace_dir)
+        return self._get_read_index().report(limit=limit, workspace_dir=workspace_dir)
 
     def page_report(self, *, cursor: dict | None = None, limit: int = 16, budget):
         """后台只分页发现规范ID；正文由同一Store的快照读口在剩余预算读取。"""
@@ -888,6 +1031,9 @@ class ThreadStore:
         from .store_io import json_row
 
         path = self.storage.thread_path(thread_id)
+        buf = _active_scoped_thread_buffer()
+        if buf is not None:
+            buf.flush_path(str(path))
         parts = ("threads", path.name)
         try:
             snapshot = read_bytes_snapshot_beneath(self.storage.root, parts, max_bytes=max_bytes)
@@ -903,13 +1049,19 @@ class ThreadStore:
                 raise DataCorruptionError("conversation thread identity is invalid")
             observation = ThreadRecordObservation(parts, snapshot.stat, snapshot.parents, snapshot.changed_ns)
             return ThreadRecordSnapshot(thread, observation, _thread_predecessor(thread)), None
-        except Exception as exc:
+        except (DataCorruptionError, KeyError, OSError, TypeError, UnicodeDecodeError, ValueError) as exc:
             return None, {"thread_id": thread_id, **runtime_error_report(exc, context="conversation.thread.read", path=path)}
 
     # LLM: 用户活动独立于updated_at；同请求去重，原线程锁内只更新活动字段，不把后台元数据当新输入。
     # 函数用途: 登记真实用户发言时间和单调代次，供闲置压缩提交核验。
     def record_user_activity(self, thread_id: str, *, request_id: str = "", now: float | None = None,
                              validate: Callable[[ConversationThread], None] | None = None) -> ConversationThread:
+        if request_id:
+            cached, load_error = self.load_report(thread_id)
+            if load_error is None and cached is not None and (cached.metadata or {}).get("last_user_activity_request_id") == request_id:
+                if validate is not None:
+                    validate(cached)
+                return cached
         current = float(time.time() if now is None else now)
 
         # LLM: 同锁合并最新metadata，保留设置、摘要及并发信息；重复请求不重置计时。
@@ -1144,7 +1296,7 @@ class ThreadStore:
                 return thread
             return replace(thread, provider_context_observation=payload)
 
-        return self.update_atomic(thread_id, apply)
+        return self.update_display_atomic(thread_id, apply)
 
     # LLM: 失败只改原熔断账，不动摘要/游标/检查点；闲置按消息追加锁→线程锁核消息尾、活动及压缩代，竞争原样上抛。
     # 函数用途: 原子记录仍属于本次基线的失败；闲置旧候选让位，普通压缩保留原代数检查合同。
@@ -1272,8 +1424,12 @@ class ThreadStore:
         """与 load_report 共用解析与继任可见性校验，不读写 _THREAD_RECORD_CACHE、不做缓存深拷贝。"""
         if not thread_id:
             return None, None
+        path = self.storage.thread_path(thread_id)
+        buf = _active_scoped_thread_buffer()
+        if buf is not None:
+            buf.flush_path(str(path))
         return self._load_path_report(
-            self.storage.thread_path(thread_id), thread_id=thread_id, clone=False, use_cache=False
+            path, thread_id=thread_id, clone=False, use_cache=False
         )
 
     def load_published_predecessor_report(
@@ -1308,7 +1464,11 @@ class ThreadStore:
     # 函数用途: 原子保存线程并丢弃旧投影，下次读取从磁盘建立新缓存。
     def write(self, thread: ConversationThread, *, blocking: bool = True, prepared_path: Path | None = None) -> None:
         path = self.storage.thread_path(thread.thread_id)
-        root_key = _dir_mutation_key(self.storage.threads_dir)
+        buf = _active_scoped_thread_buffer()
+        if buf is not None:
+            buf.pending_display.pop(str(path), None)
+            buf.verified_reads.pop(str(path), None)
+        root_key = self._dir_key()
         _enter_non_display_mutation(root_key)
         try:
             options = {} if blocking else {"blocking": False}
@@ -1321,6 +1481,22 @@ class ThreadStore:
         from .thread_read_index import publish_thread
         publish_thread(self, path)
 
+    def _flush_display_updaters(
+        self,
+        thread_id: str,
+        updaters: list[Callable[[ConversationThread], ConversationThread]],
+    ) -> ConversationThread:
+        if not updaters:
+            return self.require(thread_id)
+
+        def apply_all(latest: ConversationThread) -> ConversationThread:
+            state = latest
+            for fn in updaters:
+                state = fn(state)
+            return state
+
+        return self._update_atomic_impl(thread_id, apply_all, blocking=True, publish_index=False)
+
     def _update_atomic_impl(
         self,
         thread_id: str,
@@ -1330,51 +1506,113 @@ class ThreadStore:
         publish_index: bool = True,
     ) -> ConversationThread:
         path = self.storage.thread_path(thread_id)
+        key = str(path)
+        buf = _active_scoped_thread_buffer()
+        effective_updater = updater
+        if buf is not None:
+            pending = buf.pending_display.pop(key, None)
+            if pending is not None and pending[2]:
+                prior_updaters = tuple(pending[2])
+
+                def merged_updater(latest: ConversationThread) -> ConversationThread:
+                    state = latest
+                    for fn in prior_updaters:
+                        state = fn(state)
+                    return updater(state)
+
+                effective_updater = merged_updater
         threads_dir = self.storage.threads_dir
-        root_key = _dir_mutation_key(threads_dir)
+        root_key = self._dir_key()
         needs_publish = True
+        is_noop = False
         marked_non_display = False
         dir_stamp_before: str | None = None
         seq_before = 0
+        did_write = False
+        committed_fp: tuple[int, int, int, int] | None = None
+        committed_thread: ConversationThread | None = None
+        stored_entry: _CachedThread | None = None
 
-        def record_decision(value: bool) -> None:
-            nonlocal needs_publish, marked_non_display, dir_stamp_before, seq_before
+        def record_decision(value: bool, noop: bool) -> None:
+            nonlocal needs_publish, is_noop, marked_non_display, dir_stamp_before, seq_before
             needs_publish = value
+            is_noop = noop
             if value:
                 if not marked_non_display:
                     _enter_non_display_mutation(root_key)
                     marked_non_display = True
                 return
-            if path.parent == threads_dir:
+            if not noop and path.parent == threads_dir:
                 active_before, seq_before = _snapshot_dir_mutation(root_key)
                 if active_before == 0:
                     try:
                         dir_stamp_before = _stamp(threads_dir)
-                    except (OSError, ValueError):
+                    except (OSError, ValueError):  # absent: 线程目录不可取戳时跳过展示转移边登记
                         dir_stamp_before = None
 
+        def apply_and_capture(value: dict) -> dict:
+            nonlocal committed_thread
+            result = _apply_thread_update(
+                value,
+                thread_id,
+                effective_updater,
+                publish_index=publish_index,
+                on_publish_decision=record_decision,
+            )
+            committed_thread = ConversationThread.from_dict(result)
+            return result
+
+        @contextmanager
+        def on_commit():
+            nonlocal did_write, committed_fp, stored_entry
+            yield
+            did_write = True
+            committed_fp = _file_fingerprint(path)
+            if committed_thread is not None and committed_fp is not None:
+                stored_entry = _store_cached_thread(path, committed_fp, committed_thread)
+            else:
+                _drop_cached_thread(path)
+
+        update_options: dict[str, Any] = {}
+        if not blocking:
+            update_options["blocking"] = False
+        if update_json_file_atomic.__module__.endswith(".gateway_parts.io"):
+            update_options["commit_scope"] = on_commit
+        else:
+            on_commit_used = False
+        on_commit_used = "commit_scope" in update_options
         try:
             payload = update_json_file_atomic(
                 path,
-                lambda value: _apply_thread_update(
-                    value,
-                    thread_id,
-                    updater,
-                    publish_index=publish_index,
-                    on_publish_decision=record_decision,
-                ),
+                apply_and_capture,
                 require_existing=True,
-                **({} if blocking else {"blocking": False}),
+                **update_options,
             )
         except BaseException:
             if not marked_non_display:
                 _bump_dir_mutation_seq(root_key)
+            _drop_cached_thread(path)
             raise
         finally:
             if marked_non_display:
-                _exit_non_display_mutation(root_key, mutated=True)
+                _exit_non_display_mutation(root_key, mutated=did_write or not on_commit_used)
+        if not on_commit_used:
             _drop_cached_thread(path)
-        if not needs_publish and dir_stamp_before is not None and path.parent == threads_dir:
+        elif did_write:
+            if buf is None:
+                buf = _active_scoped_thread_buffer(create=True)
+            if buf is not None:
+                if stored_entry is not None and _file_fingerprint(path) == committed_fp:
+                    buf.verified_reads[key] = stored_entry
+                else:
+                    buf.verified_reads.pop(key, None)
+        if (
+            (did_write or not on_commit_used)
+            and not is_noop
+            and not needs_publish
+            and dir_stamp_before is not None
+            and path.parent == threads_dir
+        ):
             active_after, seq_after = _snapshot_dir_mutation(root_key)
             if active_after == 0 and seq_after == seq_before:
                 try:
@@ -1383,13 +1621,13 @@ class ThreadStore:
                         validate_opaque_id(path.stem, kind="thread_id")
                         dir_stamp_after = _stamp(threads_dir)
                         if dir_stamp_after != dir_stamp_before:
-                            record_display_dir_transition(threads_dir, dir_stamp_before, dir_stamp_after)
-                except (OSError, ValueError):
+                            record_display_dir_transition_key(root_key, dir_stamp_before, dir_stamp_after)
+                except (OSError, ValueError):  # absent: 写后文件或目录状态已变化时不补记展示转移边
                     pass
         if needs_publish:
             from .thread_read_index import publish_thread
             publish_thread(self, path)
-        thread = ConversationThread.from_dict(payload)
+        thread = committed_thread if committed_thread is not None else ConversationThread.from_dict(payload)
         return _clone_cached_thread(thread)
 
     # LLM: Compact/设置/选择沿原锁与CAS，C显式非阻塞不变；锁已在writer返回时释放，只失效缓存避免并发旧值配新指纹。
@@ -1411,6 +1649,24 @@ class ThreadStore:
         *, blocking: bool = True,
     ) -> ConversationThread:
         if type(self).update_atomic is ThreadStore.update_atomic and "update_atomic" not in self.__dict__:
+            if blocking:
+                buf = _active_scoped_thread_buffer(create=True)
+                if buf is not None:
+                    current = self.require(thread_id)
+                    candidate = updater(current)
+                    if candidate.thread_id == thread_id and "plugin_host_v2" not in current.metadata:
+                        _validate_model_selection_update(current, candidate)
+                        candidate = _validate_workspace_update(current, candidate)
+                        if candidate == current:
+                            return _clone_cached_thread(current)
+                        if _is_display_only_thread_change(current, candidate):
+                            key = str(self.storage.thread_path(thread_id))
+                            bucket = buf.pending_display.get(key)
+                            if bucket is None:
+                                buf.pending_display[key] = (self, thread_id, [updater])
+                            else:
+                                bucket[2].append(updater)
+                            return _clone_cached_thread(candidate)
             return self._update_atomic_impl(thread_id, updater, blocking=blocking, publish_index=False)
         return self.update_atomic(thread_id, updater, blocking=blocking)
 
@@ -1475,10 +1731,54 @@ class ThreadStore:
     # 函数用途: 把已确认的线程身份带入通道绑定更新，保持原目录更新语义。
     def _bind_existing(self, thread_id: str, kwargs: dict, *, blocking: bool = True,
                        validate: Callable[[ConversationThread], None] | None = None) -> ConversationThread:
+        bkey = _binding_key(
+            kwargs.get("channel", ""),
+            kwargs.get("channel_conversation_id", ""),
+            kwargs.get("channel_user_id", ""),
+        )
+        buf = _active_scoped_thread_buffer(create=True) if blocking and kwargs.get("now") is None else None
+        if buf is not None:
+            existing, load_err = self.load_report(thread_id)
+            if load_err is None and existing is not None and not metadata_workspace_is_unbound(existing):
+                matched = existing.channel_bindings[-1] if existing.channel_bindings else None
+                requested_cwd = str(kwargs.get("cwd") or "").strip()
+                raw_roots = kwargs.get("runtime_workspace_roots")
+                requested_roots = tuple(
+                    str(item)
+                    for item in (raw_roots if isinstance(raw_roots, (list, tuple)) else [])
+                    if str(item or "").strip()
+                )
+                activity_at = (existing.metadata or {}).get("last_user_activity_at")
+                already_active = (
+                    (thread_id, bkey) in buf.bound_keys
+                    or (
+                        matched is not None
+                        and type(activity_at) in (int, float)
+                        and float(activity_at) >= matched.last_active_at > 0
+                    )
+                )
+                if (
+                    already_active
+                    and matched is not None
+                    and _binding_key(matched.channel, matched.channel_conversation_id, matched.channel_user_id) == bkey
+                    and matched.canonical_user_id == kwargs.get("canonical_user_id", "")
+                    and matched.thread_id == thread_id
+                    and (kwargs.get("canonical_user_id") or existing.canonical_user_id) == existing.canonical_user_id
+                    and str(kwargs.get("owner_id") or existing.owner_id or "") == existing.owner_id
+                    and str(kwargs.get("owner_home") or existing.owner_home or "") == existing.owner_home
+                    and (requested_cwd or existing.cwd) == existing.cwd
+                    and str(kwargs.get("workspace_root") or requested_cwd or existing.workspace_root) == existing.workspace_root
+                    and (requested_roots or existing.runtime_workspace_roots) == existing.runtime_workspace_roots
+                ):
+                    if validate is not None:
+                        validate(_workspace_thread_for_binding(self, existing))
+                    self._write_binding_indexes(matched, blocking=blocking)
+                    buf.bound_keys.add((thread_id, bkey))
+                    return existing
         options = {} if blocking else {"blocking": False}
         if validate is not None:
             options["validate"] = validate
-        return self.bind_channel(
+        updated = self.bind_channel(
             {
                 "thread_id": thread_id,
                 "canonical_user_id": kwargs.get("canonical_user_id", ""),
@@ -1494,6 +1794,9 @@ class ThreadStore:
             },
             **options,
         )
+        if buf is not None:
+            buf.bound_keys.add((thread_id, bkey))
+        return updated
 
     # LLM: C首次模型元数据仅显式blocking=False透传原锁链；默认True不改调用形状、规范路径、创建/绑定次序或CAS。
     # LLM: 新 thread 同次保存真实默认绑定事件；没有默认引用仍为未知，既有线程不补造初始化或手动事件。
@@ -1531,18 +1834,58 @@ class ThreadStore:
     # LLM: C首次模型元数据仅显式blocking=False透传原锁链；默认True不改调用形状、规范路径、创建/绑定次序或CAS。
     # LLM: store_threads 的持久化合同：先原子更新通道索引，再更新用户最近线程索引，保持提交顺序；修改须同步本领域调用方与存储回归。
     # 函数用途: 先原子更新通道索引，再更新用户最近线程索引，保持提交顺序。
+    def _write_single_binding_index(
+        self,
+        path: Path,
+        entry_key: str,
+        thread_id: str,
+        *,
+        blocking: bool,
+        update_lookup_cache: bool,
+    ) -> None:
+        cache_key = (str(path), entry_key)
+        before = _private_regular_file_fingerprint(path)
+        if before is not None:
+            with _BINDING_LOOKUP_CACHE_LOCK:
+                verified = _VERIFIED_BINDING_WRITES.get(cache_key)
+                if verified is not None and verified[0] == before and verified[1] == thread_id:
+                    _VERIFIED_BINDING_WRITES.move_to_end(cache_key)
+                    return
+        update_json_file_atomic(
+            path,
+            lambda data: {**data, entry_key: thread_id},
+            **({} if blocking else {"blocking": False}),
+        )
+        after = _private_regular_file_fingerprint(path)
+        if after is not None and sum(len(v.encode("utf-8")) for v in (*cache_key, thread_id)) <= _BINDING_LOOKUP_CACHE_MAX_ENTRY_BYTES:
+            with _BINDING_LOOKUP_CACHE_LOCK:
+                _VERIFIED_BINDING_WRITES[cache_key] = (after, thread_id)
+                _VERIFIED_BINDING_WRITES.move_to_end(cache_key)
+                while len(_VERIFIED_BINDING_WRITES) > _BINDING_LOOKUP_CACHE_MAX_ENTRIES:
+                    _VERIFIED_BINDING_WRITES.popitem(last=False)
+                if update_lookup_cache:
+                    _BINDING_LOOKUP_CACHE[cache_key] = (after, thread_id)
+                    _BINDING_LOOKUP_CACHE.move_to_end(cache_key)
+                    while len(_BINDING_LOOKUP_CACHE) > _BINDING_LOOKUP_CACHE_MAX_ENTRIES:
+                        _BINDING_LOOKUP_CACHE.popitem(last=False)
+
     def _write_binding_indexes(self, binding: ChannelBinding, *, blocking: bool = True) -> None:
         key = _binding_key(
             binding.channel, binding.channel_conversation_id, binding.channel_user_id
         )
-        update_json_file_atomic(
-            self.storage.bindings_path, lambda data: {**data, key: binding.thread_id},
-            **({} if blocking else {"blocking": False}),
+        self._write_single_binding_index(
+            self.storage.bindings_path,
+            key,
+            binding.thread_id,
+            blocking=blocking,
+            update_lookup_cache=True,
         )
-        update_json_file_atomic(
+        self._write_single_binding_index(
             self.storage.user_latest_path,
-            lambda data: {**data, binding.canonical_user_id: binding.thread_id},
-            **({} if blocking else {"blocking": False}),
+            binding.canonical_user_id,
+            binding.thread_id,
+            blocking=blocking,
+            update_lookup_cache=False,
         )
 
     # LLM: clone=False只供模块内部列表只读投影；公开load默认独立对象，坏账立即失效，错误上下文保持。
@@ -1748,7 +2091,7 @@ def _workspace_thread_report(threads: ThreadStore, *, limit: int,
                              workspace_dir: str | None) -> tuple[list[ConversationThread], list[dict[str, Any]]]:
     selected: list[ConversationThread] = []
     load_errors: list[dict[str, Any]] = []
-    root = str(Path(workspace_dir).expanduser().resolve(strict=False)) if workspace_dir is not None else None
+    root = _normalized_workspace_key(workspace_dir) if workspace_dir is not None else None
     for path in sorted(threads.storage.threads_dir.glob("*.json")):
         try:
             validate_opaque_id(path.stem, kind="thread_id")
@@ -1757,7 +2100,7 @@ def _workspace_thread_report(threads: ThreadStore, *, limit: int,
             continue
         thread, error = threads._load_path_report(path, clone=False)
         if thread is not None and (root is None or (thread.workspace_root
-                and str(Path(thread.workspace_root).expanduser().resolve(strict=False)) == root)):
+                and _normalized_workspace_key(thread.workspace_root) == root)):
             selected.append(thread)
         if error is not None:
             load_errors.append(error)
@@ -1846,7 +2189,7 @@ def create_thread_atomic(threads: ThreadStore, thread: ConversationThread) -> Co
             raise FileExistsError("conversation thread already exists")
         return thread.to_dict()
 
-    root_key = _dir_mutation_key(threads.storage.threads_dir)
+    root_key = threads._dir_key() if isinstance(threads, ThreadStore) else _dir_mutation_key(threads.storage.threads_dir)
     _enter_non_display_mutation(root_key)
     try:
         result = update_json_file_atomic(path, create)
