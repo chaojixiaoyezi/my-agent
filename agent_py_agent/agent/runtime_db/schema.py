@@ -623,6 +623,110 @@ _BASE_RUNTIME_SQL = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_runtime_fact_locators_updated ON runtime_fact_locators(updated_at_ns DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS telemetry_segments (
+        name TEXT PRIMARY KEY,
+        bucket TEXT NOT NULL,
+        serial INTEGER NOT NULL UNIQUE,
+        size INTEGER NOT NULL,
+        packed_at REAL NOT NULL,
+        mtime_ns INTEGER NOT NULL,
+        last_offset INTEGER NOT NULL,
+        tail_sha TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_telemetry_segment_bucket ON telemetry_segments(bucket, serial)",
+    """
+    CREATE TABLE IF NOT EXISTS telemetry_task_calls (
+        task_id TEXT PRIMARY KEY,
+        segment TEXT NOT NULL,
+        offset INTEGER NOT NULL,
+        length INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        original_relpath TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        packed_at REAL NOT NULL,
+        owner_id TEXT,
+        status TEXT,
+        trigger_kind TEXT,
+        started_at REAL,
+        ended_at REAL,
+        partial INTEGER NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_telemetry_partial_tasks ON telemetry_task_calls(task_id) WHERE partial=1",
+    "CREATE INDEX IF NOT EXISTS idx_telemetry_task_order ON telemetry_task_calls(started_at, task_id)",
+    "CREATE INDEX IF NOT EXISTS idx_telemetry_task_owner ON telemetry_task_calls(owner_id)",
+    "CREATE INDEX IF NOT EXISTS idx_telemetry_task_status ON telemetry_task_calls(status, started_at, task_id)",
+    "CREATE INDEX IF NOT EXISTS idx_telemetry_task_trigger ON telemetry_task_calls(trigger_kind, started_at, task_id)",
+    "CREATE INDEX IF NOT EXISTS idx_telemetry_task_segment ON telemetry_task_calls(segment, task_id)",
+    """
+    CREATE TABLE IF NOT EXISTS telemetry_rounds (
+        task_id TEXT NOT NULL,
+        generation TEXT NOT NULL,
+        pos INTEGER NOT NULL,
+        first_seq INTEGER NOT NULL,
+        last_seq INTEGER NOT NULL,
+        raw_size INTEGER NOT NULL,
+        segment TEXT NOT NULL,
+        offset INTEGER NOT NULL,
+        length INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        original_relpath TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        packed_at REAL NOT NULL,
+        PRIMARY KEY(task_id, generation, pos)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_telemetry_round_page ON telemetry_rounds(task_id, generation, last_seq)",
+    "CREATE INDEX IF NOT EXISTS idx_telemetry_round_segment ON telemetry_rounds(segment, task_id)",
+    """
+    CREATE TABLE IF NOT EXISTS telemetry_legacy (
+        name TEXT PRIMARY KEY,
+        stamp TEXT NOT NULL,
+        segment TEXT NOT NULL,
+        offset INTEGER NOT NULL,
+        length INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        original_relpath TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        packed_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_telemetry_legacy_segment ON telemetry_legacy(segment)",
+    """
+    CREATE TABLE IF NOT EXISTS telemetry_pieces (
+        name TEXT NOT NULL,
+        pos INTEGER NOT NULL,
+        raw_size INTEGER NOT NULL,
+        generation TEXT NOT NULL,
+        first_seq INTEGER NOT NULL,
+        last_seq INTEGER NOT NULL,
+        segment TEXT NOT NULL,
+        offset INTEGER NOT NULL,
+        length INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        original_relpath TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        packed_at REAL NOT NULL,
+        PRIMARY KEY(name, pos)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_telemetry_piece_segment ON telemetry_pieces(segment)",
+    """
+    CREATE TABLE IF NOT EXISTS telemetry_verified (
+        name TEXT NOT NULL,
+        segment TEXT NOT NULL,
+        stamp TEXT NOT NULL,
+        PRIMARY KEY(name, segment)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS telemetry_progress (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    )
+    """,
 )
 
 

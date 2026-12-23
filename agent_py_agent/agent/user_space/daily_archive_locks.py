@@ -166,7 +166,39 @@ class _Day:
         if os.fstat(fd).st_mtime_ns > self.cutoff:
             # A recently created but not catalogued native file cannot be excluded on a partial directory page.
             raise _KeepDay("uncatalogued_segment_not_excluded")
-        path = self.root.joinpath(*self.parts, *_TELEMETRY, "task_calls.sqlite3")
+        owner_root = self.root.joinpath(*self.parts)
+        path = owner_root.joinpath(*_TELEMETRY, "task_calls.sqlite3")
+        from ..observability.task_call_retention import _TELEMETRY_MARKER_FAMILY
+        from . import kept_files
+
+        if not os.path.lexists(path) and kept_files.is_family_marked(owner_root, _TELEMETRY_MARKER_FAMILY):
+            with kept_files._borrow_read_connection(owner_root, "user") as db:
+                n = 0
+                for bucket in (prefix[:-1], prefix[:-1] + ":heads"):
+                    rows = db.execute(
+                        "SELECT name, size, mtime_ns FROM telemetry_segments INDEXED BY idx_telemetry_segment_bucket "
+                        "WHERE bucket=? ORDER BY serial LIMIT ?",
+                        (bucket, _DAY_SEGMENTS + 1 - n),
+                    )
+                    for name, size, mtime in rows:
+                        n += 1
+                        token = name.removeprefix(prefix).removesuffix(".jsonl") if isinstance(name, str) else ""
+                        if (
+                            n > _DAY_SEGMENTS
+                            or not (len(token) == 16 and token.isascii() and token.isdigit())
+                            or name != prefix + token + ".jsonl"
+                        ):
+                            raise _KeepDay("unproved_segment_inventory")
+                        info = _info(fd, name)
+                        if (
+                            info is None
+                            or not _regular(info)
+                            or info.st_size != size
+                            or info.st_mtime_ns != mtime
+                            or info.st_mtime_ns > self.cutoff
+                        ):
+                            raise _KeepDay("segment_recent_or_unverified")
+            return
         # Original publisher creates a new file exclusively, and otherwise reopens only a catalogued segment
         # (task_call_retention._append_frame). An old unregistered segment cannot receive a later append.
         # Use the physically read-only mode; never repair an index or create SQLite companions to perform GC.

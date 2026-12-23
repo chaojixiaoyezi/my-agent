@@ -26,6 +26,13 @@ def _invoke(capsys, owner_home, *args):
 
 @pytest.mark.parametrize("owner_id", OWNERS)
 def test_cli_downgrades_task_call_pack_only_after_offline_apply(tmp_path, capsys, monkeypatch, owner_id):
+    from agent_py_agent.agent.user_space import kept_files
+
+    with kept_files.writable_process_scope(False):
+        _check_cli_downgrades_legacy_pack_db(tmp_path, capsys, monkeypatch, owner_id)
+
+
+def _check_cli_downgrades_legacy_pack_db(tmp_path, capsys, monkeypatch, owner_id):
     owner_home = tmp_path / "owners" / owner_id
     owner_home.mkdir(parents=True)
     db_path = owner_home / "runtime.db"
@@ -169,19 +176,20 @@ def test_append_refuses_changed_packed_round_watermark(tmp_path, owner_id):
     second = {"round_id": "call-2"}
     inspector.upsert_task_call({"task_id": task_id, "started_at": 1})
     inspector.append_round(task_id, first, include_rounds=False)
-    index = owner_home / "data" / "telemetry" / "task_calls.sqlite3"
+    assert not (owner_home / "data" / "telemetry" / "task_calls.sqlite3").exists()
+    index = owner_home / "runtime.db"
 
     with closing(sqlite3.connect(index)) as db:
         # 保留真实帧与摘要，仅制造索引尾轮次与摘要已确认水位不一致。
         with db:
-            changed = db.execute("UPDATE rounds SET last_seq=2 WHERE task_id=? AND last_seq=1", (task_id,))
+            changed = db.execute("UPDATE telemetry_rounds SET last_seq=2 WHERE task_id=? AND last_seq=1", (task_id,))
             assert changed.rowcount == 1
         before = _telemetry_files(owner_home)
         with pytest.raises(ValueError, match="^TASK_PACK_ROUND_WATERMARK_CHANGED$"):
             inspector.append_round(task_id, second, include_rounds=False)
         assert _telemetry_files(owner_home) == before
         with db:
-            restored = db.execute("UPDATE rounds SET last_seq=1 WHERE task_id=? AND last_seq=2", (task_id,))
+            restored = db.execute("UPDATE telemetry_rounds SET last_seq=1 WHERE task_id=? AND last_seq=2", (task_id,))
             assert restored.rowcount == 1
 
     inspector.append_round(task_id, second, include_rounds=False)

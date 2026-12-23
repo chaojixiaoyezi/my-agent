@@ -88,6 +88,8 @@ class _TurnPathResolver:
                 cur_real = known_dir
                 continue
             candidate = cur_real / part
+            if self._exists_by_resolved.get(os.fspath(candidate)) is False:
+                return candidate.joinpath(*rel_parts[idx + 1:]), False
             try:
                 info = os.lstat(candidate)
             except FileNotFoundError:  # absent: missing subdirectory or file means remainder is not on disk
@@ -149,14 +151,32 @@ class MainContextBundleResult:
     bundle: dict[str, object] | None = None
 
 
-def _archive_chain_state(anchor: Path, rel_parts: tuple[str, ...]) -> tuple[bool, bool]:
+def _archive_chain_state(
+    anchor: Path,
+    rel_parts: tuple[str, ...],
+    *,
+    resolver: _TurnPathResolver | None = None,
+) -> tuple[bool, bool]:
     """检查归档目录链是否存在符号链接；同时返回 snapshots 目录是否尚未落盘。"""
+    if resolver is not None and anchor.parent in resolver._resolved_dirs:
+        if resolver._resolved_dirs[anchor.parent] != anchor.parent:
+            return True, False
     try:
         anchor_info = os.lstat(anchor)
     except FileNotFoundError:  # absent: archive root not yet created on disk has no symlinks and no snapshots dir
+        if resolver is not None and anchor.parent in resolver._resolved_dirs:
+            resolver._exists_by_resolved[os.fspath(anchor)] = False
         return False, True
     if stat.S_ISLNK(anchor_info.st_mode):
         return True, False
+    if (
+        resolver is not None
+        and stat.S_ISDIR(anchor_info.st_mode)
+        and anchor.parent in resolver._resolved_dirs
+        and resolver._resolved_dirs[anchor.parent] == anchor.parent
+    ):
+        resolver._resolved_dirs[anchor] = anchor
+        resolver._exists_by_resolved[os.fspath(anchor)] = True
     snapshots_absent = False
     cur = anchor
     for idx, part in enumerate(rel_parts):
@@ -178,7 +198,8 @@ def _archive_chain_state(anchor: Path, rel_parts: tuple[str, ...]) -> tuple[bool
 def build_main_context_bundle(request: MainContextBundleRequest) -> MainContextBundleResult:
     resolver = _TurnPathResolver()
     if request.home_paths is not None:
-        resolver.resolve_and_check(request.home_paths.root)
+        owner_home = getattr(request.home_paths, "owner_home_dir", None)  # absent: minimal fixtures omit owner_home_dir
+        resolver.resolve_and_check(owner_home if owner_home else request.home_paths.root)
     if not request.save or request.home_paths is None:
         bundle = _bundle_payload(request, path_resolver=resolver)
         prompt_section = render_prompt_section(bundle, json_path="")
@@ -189,7 +210,11 @@ def build_main_context_bundle(request: MainContextBundleRequest) -> MainContextB
 
     archive = _memory_archive_root(request.home_paths)
     today = date.today().isoformat()
-    has_symlink, snapshots_absent = _archive_chain_state(archive, ("snapshots", "context_bundles", today))
+    has_symlink, snapshots_absent = _archive_chain_state(
+        archive,
+        ("snapshots", "context_bundles", today),
+        resolver=resolver,
+    )
     candidate_base = archive / "snapshots" / "context_bundles" / today
     stem = _bundle_stem(request)
     candidate_json = candidate_base / f"{stem}.json"

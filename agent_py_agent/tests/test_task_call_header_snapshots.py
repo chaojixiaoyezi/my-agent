@@ -227,6 +227,13 @@ def test_sparse_round_publication_recovers_after_interruption(tmp_path, monkeypa
 
 @pytest.mark.parametrize('owner_id', OWNERS)
 def test_sparse_pack_version_is_durable_before_first_incompatible_write(tmp_path, monkeypatch, owner_id):
+    from agent_py_agent.agent.user_space import kept_files
+
+    with kept_files.writable_process_scope(False):
+        _check_legacy_sparse_pack_version_fence(tmp_path, monkeypatch, owner_id)
+
+
+def _check_legacy_sparse_pack_version_fence(tmp_path, monkeypatch, owner_id):
     owner = tmp_path / 'owners' / owner_id
     owner.mkdir(parents=True)
     inspector = TaskCallInspector(owner, owner_id=owner_id)
@@ -344,23 +351,18 @@ def test_pending_sparse_publication_can_be_confirmed_before_committed_tail(tmp_p
         stream.write(later + physical_tail)
         stream.flush()
         os.fsync(stream.fileno())
-    with closing(sqlite3.connect(owner.joinpath(*packed._PACK_INDEX))) as db, db:
+    with closing(sqlite3.connect(owner / 'runtime.db')) as db, db:
         if old_receipt:
-            db.execute('BEGIN IMMEDIATE')
-            db.execute('ALTER TABLE task_calls_v2 RENAME TO task_calls')
-            db.execute('ALTER TABLE rounds_v2 RENAME TO rounds')
-            db.execute('PRAGMA user_version=1')
             db.execute(
-                'UPDATE progress SET value=? WHERE key=?',
+                'UPDATE telemetry_progress SET value=? WHERE key=?',
                 (_encode((name, offset, length)), packed._PENDING_PUBLICATION),
             )
         db.execute(
-            'UPDATE segments SET size=?,mtime_ns=?,last_offset=?,tail_sha=? WHERE name=?',
+            'UPDATE telemetry_segments SET size=?,mtime_ns=?,last_offset=?,tail_sha=? WHERE name=?',
             (len(original) + len(later), path.stat().st_mtime_ns, len(original), packed.sha256_hex(later), name),
         )
 
     with packed._pack_db(owner, write=True) as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 2
         assert db.execute('SELECT 1 FROM progress WHERE key=?', (packed._PENDING_PUBLICATION,)).fetchone() is None
         tail = db.execute('SELECT * FROM segments WHERE name=?', (name,)).fetchone()
         assert tail['tail_sha'] == packed.sha256_hex(later)

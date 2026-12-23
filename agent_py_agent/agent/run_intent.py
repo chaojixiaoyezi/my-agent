@@ -64,9 +64,12 @@ def reference_roots_from_prompt(
 ) -> list[str]:
     if not desired_outputs:
         return []
+    matches = _PATH_RE.findall(user_prompt or "")
+    if not matches:
+        return []
     desired_paths = [_resolve_path(path, workspace_root) for path in desired_outputs]
     roots: list[str] = []
-    for raw in _PATH_RE.findall(user_prompt or ""):
+    for raw in matches:
         candidate = _resolve_path(raw, workspace_root)
         if not candidate.exists() or not candidate.is_dir():
             continue
@@ -187,17 +190,22 @@ def _resolve_path(path: str, workspace_root: Path) -> Path:
     return raw.resolve(strict=False)
 
 
-def _runtime_fact_dirs(workspace_root: Path, fact_roots: list[Path] | None) -> list[Path]:
+def _runtime_fact_dirs(workspace_root: Path, fact_roots: list[Path] | None):
+    from .user_space.kept_file_families import resolve_kept_path
+
     roots = [*(fact_roots or []), workspace_root]
-    dirs: list[Path] = []
     seen: set[str] = set()
     for root in roots:
-        key = str(Path(root).expanduser().resolve(strict=False))
+        expanded = Path(os.path.abspath(os.path.expanduser(str(root))))
+        probe_ref = resolve_kept_path(expanded / "memory_archive" / "runtime_facts" / "run" / "task.json")
+        if probe_ref is not None and kept_files.is_family_marked(probe_ref.root, probe_ref.family):
+            key = str(expanded)
+        else:
+            key = str(expanded.resolve(strict=False))
         if key in seen:
             continue
         seen.add(key)
-        dirs.append(Path(key) / "memory_archive" / "runtime_facts")
-    return dirs
+        yield Path(key) / "memory_archive" / "runtime_facts"
 
 
 # LLM: 候选路径仅由同根目录名产生，逐级no-follow；原子task.json一次读取保证意图字段不混代。
