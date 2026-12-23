@@ -96,6 +96,7 @@ class _LockDescriptorHandle:
     """轻量原始锁文件描述符包装，省去每次取锁的 os.fdopen(io.open) 缓冲分配。"""
 
     __slots__ = ("_fd", "opened_real_path")
+    mode = "r+b"
 
     def __init__(self, descriptor: int, opened_real_path: bytes | None = None) -> None:
         self._fd = int(descriptor)
@@ -2309,7 +2310,7 @@ class GatewayQueueCensus:
         self._close_held_dirs()
 
     def _directory_stat_info(self, index: int, directory: Path) -> os.stat_result:
-        if sys.platform == "linux" and nofollow_fs._can_hold_directories():
+        if sys.platform == "linux" and nofollow_fs._supports_dir_fd() and _O_DIRECTORY and _O_NOFOLLOW:
             descriptor = self._held_fds[index]
             expected_real = self._held_reals[index]
             if descriptor is not None and expected_real is not None:

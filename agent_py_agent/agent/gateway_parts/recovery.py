@@ -1717,10 +1717,7 @@ def mark_gateway_terminal_projection_complete(
         }
 
     completed = _update_terminal_marker(marker, complete, deadline=gateway_cleanup_deadline())
-    from ..user_space import kept_files as _kept_mod
-
-    if (not _kept_mod.is_enabled(paths.root, scope="gateway")
-            and token and canonical_report.payload.get("terminal_segment_generation") == token
+    if (token and canonical_report.payload.get("terminal_segment_generation") == token
             and not completed["settlement_pending"] and not closeout_pending):
         from .runtime_file_retention import (
             gateway_terminal_packing_policy,
@@ -3446,11 +3443,10 @@ def _publish_gateway_failure_response(
     # 消费者(rich TUI 等)收到即复位, 不依赖 response 文件轮询。
     try:
         from .paths import claimed_request_chunk_path
-        from .progress_reader import is_inmem_gateway_chunk_path
         from .stream_writer import write_chunk_event
 
         chunk_path = claimed_request_chunk_path(request_path, request_id)
-        if is_inmem_gateway_chunk_path(chunk_path) is not None or chunk_path.exists() or chunk_path.parent.exists():
+        if chunk_path.exists() or chunk_path.parent.exists():
             write_chunk_event(
                 chunk_path,
                 {
@@ -4310,12 +4306,10 @@ def _same_terminal_response(paths, request_id, left, right) -> bool:
 
 def gateway_terminal_response_projection(paths, request_id, response):
     """流文件位置是由请求和终态目录推导的展示字段。"""
-    from .progress_reader import has_inmem_chunk
-
     projection = dict(response)
     projection.pop("chunk_stream_path", None)
     target = _terminal_chunk_target(paths, request_id, response)
-    if not has_inmem_chunk(paths.root, request_id) and target.is_file():
+    if target.is_file():
         projection["chunk_stream_path"] = str(target)
     return projection
 
@@ -4334,14 +4328,10 @@ def repair_gateway_chunk_projection(
     *,
     turn_locked: bool = False,
 ) -> Path | None:
-    from .progress_reader import has_inmem_chunk
-
     deadline = gateway_cleanup_deadline()
     check_io_deadline(deadline)
     source = gateway_chunk_path(paths, request_id)
     target = _validated_terminal_chunk_target(paths, request_id, terminal_response)
-    if has_inmem_chunk(paths.root, request_id):
-        return None
     source_version, target_version = versions = (_chunk_path_version(source), _chunk_path_version(target))
     if source_version is None:
         _forget_chunk_comparison(source, target)

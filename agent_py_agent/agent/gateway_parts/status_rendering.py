@@ -1270,12 +1270,8 @@ def _processing_request_row(
     _add_age(row, "lease_age_seconds", payload.get("lease_started_at"), now)
     _add_age(row, "lease_heartbeat_age_seconds", payload.get("lease_heartbeat_at"), now)
     _add_age(row, "updated_age_seconds", payload.get("updated_at"), now)
-    from .progress_reader import has_inmem_chunk
-
     chunk_path = gateway_chunk_path(paths, resolved_id)
-    if has_inmem_chunk(paths.root, resolved_id, non_empty=True) or (
-        not has_inmem_chunk(paths.root, resolved_id) and chunk_path.exists()
-    ):
+    if chunk_path.exists():
         row["chunk_stream_path"] = str(chunk_path)
     return row
 

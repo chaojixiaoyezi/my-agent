@@ -181,6 +181,10 @@ class WakeAttemptTracker:
 
     # 函数用途: 按调度器的时间基准给出"现在"。
     def _clock(self) -> float:
+        from .runtime import _EXPLICIT_BACKGROUND_CLOCK
+
+        if _EXPLICIT_BACKGROUND_CLOCK.get():
+            return self._now
         return self._now + max(0.0, time.monotonic() - self._started)
 
     # 函数用途: 执行路径交回报告和路径（claim / 只重投 / 额度通知）。

@@ -1012,7 +1012,9 @@ def gateway_terminal_packing_policy(paths, *, deadline=None):
     """读取该 owner 最近一次显式发表的分桶与切段参数。"""
     from ..user_space import kept_files
 
-    if kept_files.is_enabled(paths.root, scope="gateway"):
+    if (kept_files.is_enabled(paths.root, scope="gateway")
+            and paths.root not in _terminal_loose_roots
+            and not _present(paths.root / "archive" / _INDEX)):
         return None
     with _segment_index(paths, deadline=deadline) as db:
         return _segment_lookup(paths, db, "SELECT period,max_bytes FROM policy WHERE id=1")
@@ -1123,7 +1125,9 @@ def lookup_gateway_terminal_segment(paths, directory, name, *, deadline=None, st
                                     wait_for_index: bool = False):
     from ..user_space import kept_files
 
-    if kept_files.is_enabled(paths.root, scope="gateway") and not kept_files.has_legacy_archive(paths.root):
+    if (kept_files.is_enabled(paths.root, scope="gateway")
+            and not kept_files.has_legacy_archive(paths.root)
+            and not _present(paths.root / "archive" / _INDEX)):
         return None
     relative = "/".join(_key(directory, name))
     with _segment_index(paths, deadline=deadline, wait_for_index=wait_for_index) as db:
@@ -1385,6 +1389,7 @@ def _pack_input_locked(paths, name, *, now, period, max_bytes, grace, allow_unli
 
 def _pack_pair_locked(paths, name, *, now, period, max_bytes, grace, allow_unlink=True, unlink_guard=None,
                       unlink_scope=None, deadline=None, database=None, loose_grace=0.0, defer_loose=None):
+    from ..user_space import kept_files
     from .durable_commit import TERMINAL_COMMIT_TOKEN
     from .owner_retention import _aged_archived_terminal
     from .recovery import _same_terminal_response, _terminal_projection_current_marker
@@ -1392,21 +1397,33 @@ def _pack_pair_locked(paths, name, *, now, period, max_bytes, grace, allow_unlin
 
     canonical = paths.terminal / name
     response = paths.responses / name
-    if _in_flight(paths, name) or not (_present(canonical) or _present(response)):
+    response_kept = kept_files.active_ref(response) is not None
+    canonical_present = _present(canonical)
+    response_present = kept_files.exists(response) if response_kept else _present(response)
+    if _in_flight(paths, name) or not (canonical_present or response_present):
         return 0, 0
-    for directory, path in (("requests/terminal", canonical), ("responses", response)):
-        if not _present(path) and lookup_gateway_terminal_segment(paths, directory, name, deadline=deadline) is None:
+    for directory, present in (("requests/terminal", canonical_present), ("responses", response_present)):
+        if not present and lookup_gateway_terminal_segment(paths, directory, name, deadline=deadline) is None:
             return 0, 0
-    with locked_json_path(canonical, blocking=False), locked_json_path(response, blocking=False):
+    response_lock = locked_file_transition(response, blocking=False) if response_kept else locked_json_path(response, blocking=False)
+    with locked_json_path(canonical, blocking=False), response_lock:
         items = []
         for directory in ("requests/terminal", "responses"):
             parts = _key(directory, name)
-            snapshot = _snapshot(paths, parts)
-            raw = (lookup_gateway_terminal_segment(paths, directory, name, deadline=deadline)
-                   if snapshot is None else snapshot.content)
+            if directory == "responses" and response_kept:
+                found = kept_files.read_with_stat(response)
+                snapshot = None
+                raw = (lookup_gateway_terminal_segment(paths, directory, name, deadline=deadline)
+                       if found is None else found[0])
+                mtime_ns = None if found is None else int(found[1].st_mtime_ns)
+            else:
+                snapshot = _snapshot(paths, parts)
+                raw = (lookup_gateway_terminal_segment(paths, directory, name, deadline=deadline)
+                       if snapshot is None else snapshot.content)
+                mtime_ns = None if snapshot is None else snapshot.stat.st_mtime_ns
             if raw is None:
                 return 0, 0
-            items.append((directory, parts, snapshot, raw))
+            items.append((directory, parts, snapshot, raw, mtime_ns))
         terminal, projected = (json.loads(item[3]) for item in items)
         marker = _terminal_projection_current_marker(paths, canonical)
         if (not marker or marker.get("capability_closeout_pending", False) is not False
@@ -1418,8 +1435,8 @@ def _pack_pair_locked(paths, name, *, now, period, max_bytes, grace, allow_unlin
             return 0, 0
         token = terminal.get(TERMINAL_COMMIT_TOKEN)
         legacy = not (token and terminal.get("terminal_segment_generation") == token)
-        hot = [item for item in items if item[2] is not None]
-        members = [(directory, name, raw, snap.stat.st_mtime_ns) for directory, _, snap, raw in hot]
+        hot = [item for item in items if item[4] is not None]
+        members = [(directory, name, raw, mtime_ns) for directory, _, _, raw, mtime_ns in hot]
         rows, created = _publish(paths, members, legacy=legacy, now=now, period=period, max_bytes=max_bytes,
                                  deadline=deadline, database=database, cohort=(name, terminal["completed_at"]))
         if not legacy and loose_grace > 0:
@@ -1434,12 +1451,15 @@ def _pack_pair_locked(paths, name, *, now, period, max_bytes, grace, allow_unlin
         if not _legacy_unlink_permission(rows, unlink_guard, unlink_scope):
             return created, 0
         # 先移投影。中断时 canonical 仍可被既有恢复链补出 response。
-        for _, parts, snapshot, _ in reversed(hot):
-            _remove_verified(paths, parts, snapshot)
-    for path in (canonical, response):
+        unlinked = 0
+        for _, parts, snapshot, _, _ in reversed(hot):
+            if snapshot is not None:
+                _remove_verified(paths, parts, snapshot)
+                unlinked += 1
+    for path in (canonical, *(() if response_kept else (response,))):
         release_moved_lock_sidecar(path)
     retire_gateway_turn_transition(paths, canonical.stem)
-    return created, len(hot)
+    return created, unlinked
 
 
 def write_consumed_gateway_input_locked(paths, receipt, *, period, max_bytes):

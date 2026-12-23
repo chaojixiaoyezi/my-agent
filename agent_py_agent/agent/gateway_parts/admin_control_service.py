@@ -308,16 +308,10 @@ def _unresolved_permission_requests(chunk_path: Path, since: float) -> list[Tool
 
 # 仅从本次执行的结构化事件恢复原审批 DTO。结算事件不能替代桥接层的首决回执。
 def _permission_requests(chunk_path: Path, since: float) -> list[tuple[ToolApprovalRequest, bool]]:
-    from .progress_reader import snapshot_inmem_chunk_for_path
-
-    inmem = snapshot_inmem_chunk_for_path(chunk_path)
-    if inmem is not None:
-        lines = jsonl_lines(inmem[0].decode("utf-8", "replace"))
-    else:
-        try:
-            lines = jsonl_lines(chunk_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError):  # absent: missing or unreadable disk chunk stream yields no pending approvals
-            return []
+    try:
+        lines = jsonl_lines(chunk_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError):
+        return []
     requested: dict[str, tuple[ToolApprovalRequest, bool]] = {}
     for line in lines:
         try:
