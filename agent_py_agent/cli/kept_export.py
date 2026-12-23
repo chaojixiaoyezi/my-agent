@@ -29,6 +29,27 @@ def person_table_exports() -> tuple[TableExport, ...]:
     )
 
 
+# LLM: 和个人的登记表同一个规矩：网关库里旧版没有的表，不在这里导出，就要在 GATEWAY_PROJECTIONS 里清空。
+# 函数用途: 列出网关库里的专用表，以及把它们写回旧小库的函数。
+def gateway_table_exports() -> tuple[tuple[tuple[str, ...], Callable[[Path], object]], ...]:
+    from ..agent.gateway_parts.http_handlers import export_status_counts_to_legacy
+    from ..agent.gateway_parts.paths import gateway_paths_from_root
+    from ..agent.gateway_parts.runtime_file_retention import export_terminal_segments_to_legacy
+    from ..agent.owner_activity_index import export_owner_activity_to_legacy, orphan_journal_path
+
+    def owner_activity(gateway_root: Path) -> None:
+        homes = [folder.parent for folder in gateway_root.parents if folder.name == "owners"]
+        if homes:  # 放在自定目录里的网关没有对应的全局索引，旧版启动时自己重建。
+            export_owner_activity_to_legacy(gateway_root, orphan_journal_path(homes[-1]))
+
+    return (
+        (("gw_owner_activity", "gw_deadline_revisions", "gw_orphan_meta", "gw_orphan_changes"), owner_activity),
+        (("gw_status_counts",), lambda root: export_status_counts_to_legacy(gateway_paths_from_root(root))),
+        (("gw_seg_files", "gw_seg_tails", "gw_seg_scan", "gw_seg_policy", "gw_seg_cohort"),
+         lambda root: export_terminal_segments_to_legacy(gateway_paths_from_root(root))),
+    )
+
+
 # 函数用途: 清空一处库里能重建的定位表；没建过的表跳过。
 def _forget_projections(root: Path, scope: str, tables: Iterable[str]) -> None:
     if not kept_files.db_path_for_root(root, scope).exists():
@@ -51,5 +72,9 @@ def export_person(owner_home: Path) -> list[Path]:
 
 # 函数用途: 导出网关自己的全部内容，返回写回的文件。
 def export_gateway(gateway_root: Path) -> list[Path]:
+    if kept_files.db_path_for_root(gateway_root, "gateway").exists():
+        for tables, export in gateway_table_exports():
+            export(gateway_root)
+            _forget_projections(gateway_root, "gateway", tables)
     _forget_projections(gateway_root, "gateway", GATEWAY_PROJECTIONS)
     return kept_files.export_all(gateway_root, scope="gateway")

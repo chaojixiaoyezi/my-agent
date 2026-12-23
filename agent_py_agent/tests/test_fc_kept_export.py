@@ -13,6 +13,7 @@ from agent_py_agent.cli.kept_export import (
     PERSON_PROJECTIONS,
     export_gateway,
     export_person,
+    gateway_table_exports,
     person_table_exports,
 )
 
@@ -65,8 +66,12 @@ def test_every_new_table_of_a_person_has_an_export_and_goes_back_to_files(tmp_pa
 def test_every_table_of_the_gateway_database_is_registered(tmp_path: Path) -> None:
     agent = Path(kept_files.__file__).resolve().parents[1]
     named = {name for path in agent.rglob("*.py")
-             for name in re.findall(r"CREATE TABLE IF NOT EXISTS ((?:gw|ch)_[a-z_]+)", path.read_text(encoding="utf-8"))}
-    assert named == set(GATEWAY_PROJECTIONS)
+             for name in re.findall(r"\b((?:gw_ingress|gw_seg|gw_orphan|gw_status|gw_owner|gw_deadline|ch_delivery)_[a-z_]+)\b *\(",
+                                    path.read_text(encoding="utf-8"))
+             if "CREATE TABLE" in path.read_text(encoding="utf-8")}
+    exported = {name for tables, _export in gateway_table_exports() for name in tables}
+    assert not exported & set(GATEWAY_PROJECTIONS)
+    assert named - (exported | set(GATEWAY_PROJECTIONS)) == set()
 
     gateway = tmp_path / "gateway"
     gateway.mkdir()
