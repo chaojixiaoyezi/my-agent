@@ -415,11 +415,6 @@ def append_session_token_usage(
                     proj_error = exc
                 else:
                     conn.execute("RELEASE SAVEPOINT tok_projection")
-                    if os.path.isfile(path):
-                        try:
-                            path.unlink()
-                        except FileNotFoundError:  # absent: disk legacy json file already removed concurrently
-                            pass
             if proj_error is not None:
                 raise OSError(
                     "TOKEN_LEDGER_PROJECTION_FAILED：轮次已提交，使用原 turn_id 重试以修复 JSON 读视图"
@@ -458,7 +453,7 @@ def materialize_session_token_ledger_json(root: str | Path, session_id: str) -> 
         if kept_files.is_writable_process():
             _ensure_token_turns_active(owner_root, root_key, path.parent)
         with locked_json_path(path):
-            legacy = _read_token_ledger_json(path, session_id, prefer_newer_disk=True)
+            legacy = _read_token_ledger_json(path, session_id)
             with kept_files._borrow_read_connection(owner_root, "user") as conn:
                 summary = _read_runtime_token_summary(conn, root_key, session_id)
                 if summary is None:
@@ -507,7 +502,7 @@ def _commit_runtime_token_turn(
     session_id: str,
     turn: dict[str, Any],
 ) -> tuple[int, dict[str, Any]]:
-    legacy = _read_token_ledger_json(path, session_id, prefer_newer_disk=True)
+    legacy = _read_token_ledger_json(path, session_id)
     summary = _read_runtime_token_summary(conn, root_key, session_id)
     ready = summary is not None
     if summary is None:

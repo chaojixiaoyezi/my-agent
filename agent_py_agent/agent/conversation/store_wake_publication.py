@@ -143,6 +143,8 @@ class _InProcessRWGuard:
 
 _IN_PROCESS_INDEX_GUARDS: dict[str, _InProcessRWGuard] = {}
 _IN_PROCESS_INDEX_GUARDS_LOCK = threading.Lock()
+_IN_PROCESS_TASK_LOCKS: dict[tuple[str, str, str], threading.Lock] = {}
+_IN_PROCESS_TASK_LOCKS_LOCK = threading.Lock()
 
 
 def _in_process_index_guard_for(storage: ConversationStorage) -> _InProcessRWGuard:
@@ -157,6 +159,30 @@ def _in_process_index_guard_for(storage: ConversationStorage) -> _InProcessRWGua
                     if k != key:
                         _IN_PROCESS_INDEX_GUARDS.pop(k, None)
         return guard
+
+
+@contextmanager
+def _task_slot_guard(storage: ConversationStorage, thread_id: str, task_id: str, *, blocking: bool):
+    if not _will_use_runtime_wake_locator(storage):
+        with locked_file_transition(storage.wake_task_lock_path(thread_id, task_id), blocking=blocking):
+            yield
+        return
+    key = (os.path.abspath(storage.root), thread_id, task_id)
+    with _IN_PROCESS_TASK_LOCKS_LOCK:
+        lock = _IN_PROCESS_TASK_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _IN_PROCESS_TASK_LOCKS[key] = lock
+            if len(_IN_PROCESS_TASK_LOCKS) > 16384:
+                for old_k, old_lock in list(_IN_PROCESS_TASK_LOCKS.items())[:2048]:
+                    if old_k != key and not old_lock.locked():
+                        _IN_PROCESS_TASK_LOCKS.pop(old_k, None)
+    if not lock.acquire(blocking=blocking):
+        raise BlockingIOError(errno.EAGAIN, "wake task responsibility lock busy")
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 def _wake_runtime_owner(storage: ConversationStorage) -> tuple[Path, str] | None:
@@ -246,48 +272,13 @@ def _has_legacy_locator_or_wake_files(storage: ConversationStorage) -> bool:
 @contextmanager
 def _runtime_wake_write_tx(owner_root: Path, *, blocking: bool = True, durable: bool = True):
     kept = _kept_files()
-    db_key = str(kept.db_path_for_root(owner_root, "user"))
-    if blocking or kept._LOCAL.txn_depth.get(db_key, 0) > 0:
-        try:
-            with kept.transaction(owner_root, scope="user", durable=durable) as conn:
-                yield conn
-        except sqlite3.OperationalError as exc:
-            if not blocking and is_sqlite_busy(exc):
-                raise BlockingIOError(errno.EAGAIN, "wake locator runtime.db is busy") from exc
-            raise
-        return
-    with kept._borrow_read_connection(owner_root, "user", writable_hint=True) as conn:
-        sync_mode = "FULL" if durable else "NORMAL"
-        conn.execute("PRAGMA busy_timeout=0")
-        try:
-            conn.execute(f"PRAGMA synchronous={sync_mode}")
-            conn.execute("BEGIN IMMEDIATE")
-        except sqlite3.OperationalError as exc:
-            conn.execute("PRAGMA busy_timeout=3000")
-            if is_sqlite_busy(exc):
-                raise BlockingIOError(errno.EAGAIN, "wake locator runtime.db is busy") from exc
-            raise
-        kept._LOCAL.conns[db_key] = conn
-        kept._LOCAL.txn_depth[db_key] = 1
-        try:
+    try:
+        with kept.transaction(owner_root, scope="user", durable=durable) as conn:
             yield conn
-        except BaseException:
-            kept._LOCAL.txn_depth.pop(db_key, None)
-            kept._LOCAL.conns.pop(db_key, None)
-            try:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-            finally:
-                conn.execute("PRAGMA busy_timeout=3000")
-            raise
-        else:
-            kept._LOCAL.txn_depth.pop(db_key, None)
-            kept._LOCAL.conns.pop(db_key, None)
-            try:
-                if conn.in_transaction:
-                    conn.execute("COMMIT")
-            finally:
-                conn.execute("PRAGMA busy_timeout=3000")
+    except sqlite3.OperationalError as exc:
+        if not blocking and is_sqlite_busy(exc):
+            raise BlockingIOError(errno.EAGAIN, "wake locator runtime.db is busy") from exc
+        raise
 
 
 @contextmanager
@@ -532,7 +523,7 @@ def task_responsibility_guard(storage: ConversationStorage, thread_id: str, task
             pass
     with (_publication_guard(storage.root, blocking=blocking),
           _task_index_guard(storage, exclusive=False, blocking=blocking),
-          locked_file_transition(storage.wake_task_lock_path(thread_id, task_id), blocking=blocking)):
+          _task_slot_guard(storage, thread_id, task_id, blocking=blocking)):
         token = _TASK_GUARDS.set((*active, identity))
         try:
             yield
