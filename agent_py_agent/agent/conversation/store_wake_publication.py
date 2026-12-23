@@ -57,6 +57,16 @@ _SCHEMA = "wake_dedupe.v2"
 _SEALED_SEQ_FIELD = "observation_sealed_through_seq"
 _TASK_GUARDS = ContextVar("wake_task_responsibility_guards", default=())
 _LOG = logging.getLogger(__name__)
+_KEPT_FILES_MOD = None
+
+
+def _kept_files():
+    global _KEPT_FILES_MOD
+    if _KEPT_FILES_MOD is None:
+        from ..user_space import kept_files as mod
+
+        _KEPT_FILES_MOD = mod
+    return _KEPT_FILES_MOD
 
 
 @dataclass(frozen=True)
@@ -362,6 +372,13 @@ def _initialize_task_index(storage: ConversationStorage, *, blocking: bool) -> N
 
 
 def _wake_generation(path: Path) -> _WakeGeneration | None:
+    kept = _kept_files()
+    if kept.active_ref(path) is not None:
+        try:
+            st = kept.stat(path)
+        except FileNotFoundError:  # absent: kept wake record absent cannot suppress recovery for that generation
+            return None
+        return 0, st.revision, st.st_mtime_ns, st.st_mtime_ns, st.st_size
     try:
         observed = path.lstat()
     # absent: 原件或投影已不存在，不能再抑制该代次的恢复。
@@ -617,9 +634,18 @@ def advance_root_wake_index_report(storage, limit, *, rebuild=False):
         return page
 
 
+def _wake_dir_generation(directory: Path) -> _WakeDirectoryGeneration:
+    from ..io.bounded_directory import directory_generation
+
+    tok = _kept_files().change_token(directory)
+    if tok is not None:
+        return 0, 0, int(tok), int(tok)
+    return directory_generation(directory)
+
+
 def _advance_root_page(storage, conn, directories, limit, debt):
     from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_MS
-    from ..io.bounded_directory import directory_entry_page, directory_generation
+    from ..io.bounded_directory import directory_entry_page
 
     checkpoint = tuple(conn.execute('SELECT part,cookie,generation FROM root_upgrade').fetchone())
     if checkpoint[0] < 0:
@@ -630,7 +656,7 @@ def _advance_root_page(storage, conn, directories, limit, debt):
 
     debt = debt if debt is not None and debt.checkpoint == checkpoint else None
     inspection = debt.inspection if debt is not None else None
-    stamps = tuple(directory_generation(directory) for directory in directories)
+    stamps = tuple(_wake_dir_generation(directory) for directory in directories)
     if inspection is not None and stamps != inspection.stamps:
         return _refresh_root_page(storage, conn, directories, limit, stamps, inspection, debt.failures)
 
@@ -655,8 +681,35 @@ def _advance_root_page(storage, conn, directories, limit, debt):
     directory = directories[part]
     examined = []
     first_error = None
+    kept = _kept_files()
     if current is None:
         done, next_cookie = True, ''
+    elif kept.active_dir(directory) is not None:
+        start_after = cookie if generation == stamp else ''
+        all_names = [n for n in kept.listing(directory, '*.json') if n > start_after]
+        batch = all_names[:limit]
+        consumed = 0
+        for name in batch:
+            if time.monotonic() >= deadline:
+                break
+            consumed += 1
+            path = directory / name
+            try:
+                rev = kept.stat(path).revision
+            except FileNotFoundError:  # absent: kept wake record concurrently removed before page projection
+                continue
+            if inspection.examined[part].get(name) == rev:
+                continue
+            if path in faults:
+                continue
+            failure = _project_wake_source(storage, conn, path, receipt=part == 2)
+            if failure is not None:
+                faults[path] = failure
+                first_error = first_error or failure.error
+            else:
+                examined.append((part, name, rev))
+        done = consumed == len(batch) and len(all_names) <= limit
+        next_cookie = '' if done else (batch[consumed - 1] if consumed > 0 else start_after)
     else:
         page = directory_entry_page(directory, cookie if generation == stamp else '', limit=limit)
         consumed = 0
@@ -686,6 +739,7 @@ def _advance_root_page(storage, conn, directories, limit, debt):
 def _root_names(directories, stamps, inspection, limit, previous_faults):
     from ..io.bounded_directory import open_native_directory
 
+    kept = _kept_files()
     examined = tuple({} for _ in directories)
     pending, unchecked, faults = [], 0, {}
     for part, (directory, stamp, previous) in enumerate(zip(directories, stamps, inspection.stamps, strict=True)):
@@ -693,6 +747,22 @@ def _root_names(directories, stamps, inspection, limit, previous_faults):
             continue
         # 设备或目录身份换了，原 d_ino 不属于新目录；沿原 native 页的 no-follow 打开。
         checked = inspection.examined[part] if previous is not None and previous[:2] == stamp[:2] else {}
+        if kept.active_dir(directory) is not None:
+            for name in kept.listing(directory, '*.json'):
+                path = directory / name
+                try:
+                    rev = kept.stat(path).revision
+                except FileNotFoundError:  # absent: kept wake record concurrently removed during refresh listing
+                    continue
+                if checked.get(name) == rev:
+                    examined[part][name] = rev
+                    continue
+                unchecked += 1
+                if len(pending) < limit:
+                    pending.append((part, name, rev))
+                if previous_faults and path in previous_faults:
+                    faults[path] = previous_faults[path]
+            continue
         descriptor = open_native_directory(directory)
         try:
             with os.scandir(descriptor) as entries:
@@ -765,12 +835,10 @@ def _settle_root_page(conn, checkpoint, following, finished, faults, first_error
     return _RootPageAdvance(False, (), following, inspection=inspection, examined=tuple(examined))
 
 def _check_partial_root_coverage(storage, roots, ignore_id):
-    from ..io.bounded_directory import directory_generation
-
     # 清点和最终收口不在同一事务；进入原门复核时，旧代次不能证明当前没有待办。
     debt = _unknown_index_rebuild(storage)
     if (debt is None or not debt.failures or debt.inspection is None or debt.following is not None
-            or debt.inspection.stamps != tuple(directory_generation(path) for path in _root_source_directories(storage))):
+            or debt.inspection.stamps != tuple(_wake_dir_generation(path) for path in _root_source_directories(storage))):
         raise WakeRootCoveragePending('wake root migration incomplete')
     unattributed = None
     for error, binding in _scope_wake_failures(debt.failures):
@@ -864,9 +932,14 @@ def _try_remove_task_locator(storage: ConversationStorage, signal: WakeSignal, *
     identity = session_task_identity(signal)
     if not (identity or signal.root_task_id or signal.source_agent_id):
         return True
+    kept = _kept_files()
     for kind in ("urgent", "normal"):
+        position = storage.wake_queue_dir / kind / f"{signal.wake_signal_id}.json"
+        if kept.active_ref(position) is not None:
+            if kept.exists(position):
+                return False
+            continue
         try:
-            position = storage.wake_queue_dir / kind / f"{signal.wake_signal_id}.json"
             if blocking:
                 position.stat()
             else:
@@ -925,8 +998,14 @@ def require_removed_task_locator(storage: ConversationStorage, signal: WakeSigna
 # LLM: 原文件通过原子替换发布，查询可直接读完整快照；不创建锁文件，只有不存在才是空账。
 # 函数用途: 严格读取发布或信号记录，损坏、权限或其它读取错误均向调用方报错。
 def _read_record(path: Path) -> dict[str, Any] | None:
+    kept = _kept_files()
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        raw_text = (
+            kept.read(path).decode("utf-8")
+            if kept.active_ref(path) is not None
+            else path.read_text(encoding="utf-8")
+        )
+        payload = json.loads(raw_text)
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as exc:
@@ -1374,7 +1453,13 @@ def task_responsibility_report(storage: ConversationStorage, thread_id: str, tas
 
 # 非阻塞初始化只需证明目录为空；实测无 JSON 时，16/128 个发布侧车被全部读了一遍。
 def _wake_source_paths(storage: ConversationStorage, *, only_json: bool = True):
+    kept = _kept_files()
     for directory in (storage.wake_queue_dir / "urgent", storage.wake_queue_dir / "normal", storage.wake_dedupe_dir):
+        if kept.active_dir(directory) is not None:
+            pattern = "*.json" if only_json else "*"
+            for name in kept.listing(directory, pattern):
+                yield directory / name, directory == storage.wake_dedupe_dir
+            continue
         try:
             entries = os.scandir(directory)
         # absent: 旧库/尚未发布的目录确实不存在，不是列目录失败。
@@ -1425,7 +1510,13 @@ def _projection_source(storage, path, *, receipt):
     except (OSError, ValueError, TypeError, DataCorruptionError) as exc:
         raise _WakeSourceError(path, exc) from exc
     if signal.status == "pending" and (signal.root_task_id or signal.source_agent_id or session_task_identity(signal)):
-        required = receipt or bool(signal.dedupe_key and storage.wake_dedupe_path(signal.thread_id, signal.dedupe_key).is_file())
+        dedupe_path = storage.wake_dedupe_path(signal.thread_id, signal.dedupe_key) if signal.dedupe_key else None
+        kept = _kept_files()
+        dedupe_exists = bool(
+            dedupe_path is not None
+            and (kept.exists(dedupe_path) if kept.active_ref(dedupe_path) is not None else dedupe_path.is_file())
+        )
+        required = receipt or dedupe_exists
         return signal, required
     return None
 
