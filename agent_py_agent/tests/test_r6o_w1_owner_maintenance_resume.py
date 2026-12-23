@@ -54,8 +54,13 @@ def test_full_pass_resumes_both_paged_store_cursors(tmp_path, monkeypatch, inclu
                  local_store_events_maintenance={"executed": True, "partial": True, "cursor": events})
     state_path.write_text(json.dumps(state), encoding="utf-8")
     seen.clear()
+    after_shutdown = 1_000_000.0 + 10 * 86400
     assert om.run_owner_retention_if_due(
-        home, now=1_000_000.0 + 10 * 86400, include_global_indexes=include_global_indexes,
+        home, now=after_shutdown, include_global_indexes=include_global_indexes,
+    ).status == 'clock_gap_preserved'
+    assert not seen
+    assert om.run_owner_retention_if_due(
+        home, now=after_shutdown + 86400, include_global_indexes=include_global_indexes,
     ).ran
     assert seen == {"derived": derived, "events": events}
 

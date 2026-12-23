@@ -55,7 +55,12 @@ from ..workflows.models import redact_bearer_values
 from . import CoreStateIO
 from .directory_paging import directory_page
 from .home_layout import MyAgentHomePaths
-from .home_retention import OwnerRetentionPlan, apply_owner_retention, maintenance_fence
+from .home_retention import (
+    OwnerRetentionPlan,
+    apply_owner_retention,
+    maintenance_fence,
+    require_maintenance_fence,
+)
 from .storage_lanes import (
     STORAGE_LANE_SLICE_BYTES,
     STORAGE_LANE_SLICE_MS,
@@ -565,18 +570,21 @@ def owner_retention_maintenance_at(
     marker: dict[str, Any] | None = None,
 ) -> float | None:
     """返回留存维护的绝对到期时间，包含已提交的停滞续片期限。"""
+    return _owner_retention_schedule(Path(owner_home), now=now, marker=marker)[0]
+
+
+def _owner_retention_schedule(home: Path, *, now, marker) -> tuple[float | None, str]:
     from .owner_quota import owner_quota_reconcile_pending
 
-    home = Path(owner_home)
     policy = read_json_object_report(
         home / "retention.json",
         context="owner_maintenance.policy",
     ).payload
     if not bool(policy.get("maintenance_enabled", True)):
-        return None
+        return None, ''
     interval = _positive_interval(policy.get("maintenance_interval_seconds"))
     if interval <= 0:
-        return None
+        return None, ''
     if marker is None:
         try:
             marker = _maintenance_marker(_maintenance_state_path(home), context="owner_maintenance.state")
@@ -584,19 +592,27 @@ def owner_retention_maintenance_at(
             if CoreStateIO.maintenance.route(_maintenance_state_path(home)).scoped:
                 raise
             _logger.warning("%s: 本户维护状态不可用，暂缓排期", exc.code)
-            return None
+            return None, ''
     maintenance_fence(marker)
     maintenance_fence(marker.get('storage_maintenance', {}))
     last_attempt = _timestamp(marker.get("last_attempt_at"))
     current = float(now if now is not None else time.time())
+    last = max(last_attempt, _last_daily_cleanup_at(marker), _timestamp(marker.get('last_success_at')))
+    if last > current:
+        return current, 'clock_rollback'
+    # 现场前跳 400 天后首次维护移走 1 个任务和 42 份快照；约定超过两天只记时，次日才清。
+    if 0 < last < current - 2 * _DEFAULT_INTERVAL_SECONDS:
+        return current, 'clock_gap_preserved'
+    if last and marker.get('clock_gap_preserved_at') == last:
+        return max(current, last + _DEFAULT_INTERVAL_SECONDS), 'clock_resume'
     if _storage_fence_lagging(marker):
         # 落后的storage快照是待偿欠账：立即到期，由完整维护丢弃旧续点并发表同轮快照，不等配额续片撞围栏。
-        return current
+        return current, ''
     pin_held = _pin_scan_held(marker, current, interval)
     daily_anchor = last_attempt if pin_held else min(last_attempt, _last_daily_cleanup_at(marker))
     daily_at = max(current, daily_anchor + interval) if daily_anchor > 0 else current
     if pin_held and not _retention_policy_matches(home, marker):
-        return current
+        return current, ''
     retry_at = _partial_retry_at(marker, last_attempt)
     partial_at = _partial_continuation_at(marker, current, retry_at, pin_held=pin_held)
     if partial_at is not None and _only_source_recheck(marker):
@@ -604,7 +620,7 @@ def owner_retention_maintenance_at(
 
         partial_at = UsageSourcePaths.owner_retry_at(home, current)
     if partial_at is not None and partial_at <= current:
-        return current
+        return current, ''
     # 新出现的配额欠账可以独立到期。已经尝试且停滞的配额欠账沿同一退避，避免锁忙时绕过它。
     storage = marker.get('storage_maintenance', {})
     pending = storage.get('pending_kinds')
@@ -617,10 +633,10 @@ def owner_retention_maintenance_at(
     if isinstance(observation, dict) and _timestamp(observation.get('quota_retry_at')) > current:
         quota_at = _timestamp(observation['quota_retry_at'])
     if quota_at is None and owner_quota_reconcile_pending(home, require_ledger=True):
-        return current
+        return current, ''
     if _maintenance_pressure_due(home, marker, current, last_attempt):
-        return current
-    return min(at for at in (daily_at, partial_at, quota_at) if at is not None)
+        return current, ''
+    return min(at for at in (daily_at, partial_at, quota_at) if at is not None), ''
 
 
 def _maintenance_pressure_due(home: Path, marker: dict, current: float, last_attempt: float) -> bool:
@@ -928,6 +944,20 @@ def run_owner_retention_if_due(
         return OwnerMaintenanceResult(False, exc.code)
 
 
+def _preserve_clock_gap(path, previous, current):
+    generation, epoch = expected = maintenance_fence(previous)
+    payload = {**previous, 'schema_generation': generation, 'schema_version': 'owner-maintenance.v1',
+               'maintenance_epoch': epoch + 1, 'last_attempt_at': current, 'last_daily_cleanup_at': current,
+               'clock_gap_preserved_at': current,
+               'clock_gap_preserved_count': previous.get('clock_gap_preserved_count', 0) + 1}
+    storage = previous.get('storage_maintenance')
+    if storage is not None and not _storage_fence_lagging(previous):
+        require_maintenance_fence(storage, expected)
+        payload['storage_maintenance'] = {**storage, 'maintenance_epoch': epoch + 1}
+    _publish_marker(path, payload, expected)
+    return OwnerMaintenanceResult(True, 'clock_gap_preserved')
+
+
 def _run_due_retention(home, current, include_global_indexes, quota_max_ms, quota_max_entries, config):
     state_path = _maintenance_state_path(home.owner_home_dir)
     state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -936,10 +966,26 @@ def _run_due_retention(home, current, include_global_indexes, quota_max_ms, quot
         previous = _read_fts_maintenance_state(state_path)
         maintenance_fence(previous)
         maintenance_fence(previous.get('storage_maintenance', {}))
+        due_at, clock = _owner_retention_schedule(home.owner_home_dir, now=current, marker=previous)
+        retention_due = due_at is not None and due_at <= current
+        if clock == 'clock_gap_preserved':
+            return _preserve_clock_gap(state_path, previous, current)
+        if clock == 'clock_rollback':
+            from ..memory_store.retention_scan import discard_future_execution_plan
+
+            # 重新执行清理而不是沿用未来的分片、删除票据和重试时间；原写者围栏、统计与扩展字段仍在。
+            if 'storage_maintenance' in previous and not _storage_fence_lagging(previous):
+                require_maintenance_fence(previous['storage_maintenance'], maintenance_fence(previous))
+            discard_future_execution_plan(home.owner_home_dir)
+            previous = previous.copy()
+            for key in ('last_attempt_at', 'last_daily_cleanup_at', 'last_success_at', 'last_applied_at',
+                        'clock_gap_preserved_at', 'maintenance_independent_attempt_at', 'storage_maintenance',
+                        'local_store_fts_upgrade', 'retention_pin_pacing', 'daily_archive_locks', 'run_workspace_locks',
+                        'derived_records_pruned', 'local_store_events_maintenance'):
+                previous.pop(key, None)
         retirement = None
         if retirement_due(Path(home.owner_home_dir), now=current):
             retirement = _advance_business_retirement_isolated(home, now=current)
-        retention_due = _retention_maintenance_due(home.owner_home_dir, now=current)
         try:
             projection = _advance_local_fts_projection(home, previous, current)
         except PermissionError:
@@ -959,7 +1005,7 @@ def _run_due_retention(home, current, include_global_indexes, quota_max_ms, quot
             previous = {key: value for key, value in previous.items() if key != 'storage_maintenance'}
         if projection is not None:
             previous = {**previous, 'local_store_fts_upgrade': projection}
-        daily_due = _daily_cleanup_due(home.owner_home_dir, previous, current)
+        daily_due = clock == 'clock_resume' or _daily_cleanup_due(home.owner_home_dir, previous, current)
         archive_cursor = _partial_store_cursor(previous, 'daily_archive_locks')
         runs_cursor = _partial_store_cursor(previous, 'run_workspace_locks')
         if (not daily_due and _quota_only_continuation_due(home.owner_home_dir, previous, current)

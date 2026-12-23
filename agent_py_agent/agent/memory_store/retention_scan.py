@@ -960,6 +960,12 @@ def _collect_retention_actions(context: _RetentionScanContext) -> list[MemoryRet
 
 
 
+def discard_future_execution_plan(owner):
+    """回拨后不续办旧时钟授权的删除；没有对应热计划的持久令牌由正常规划入口重新扫描。"""
+    with _PIN_BUILDS_LOCK:
+        _EXECUTION_PLANS.pop(Path(owner), None)
+
+
 def _resume_execution_actions(context):
     """执行未开始的原动作先续办；下一片不能用重新规划抹掉其引用核验进度。"""
     owner = Path(context.home.owner_home_dir)
