@@ -296,6 +296,8 @@ def salvage_runtime_db(source: Path, target: Path, *, batch_rows: int | None = N
 
 
 _RECOVERY_SUFFIXES = ("", "-wal", "-shm", "-journal")
+# 代次门给每个候选建的两个空锁文件。候选名只用一次，证明没有连接还用着它以后可以一起收走。
+_CANDIDATE_LOCK_SUFFIXES = (".generation.lock", ".recovery-intent.json.lock")
 
 
 class _RecoveryStopped(Exception):
@@ -516,12 +518,12 @@ def _sync_closed_candidate(candidate):
     json_io._sync_parent_directory(candidate)
 
 
-def _remove_artifacts(db, state):
+def _remove_artifacts(db, state, suffixes=_RECOVERY_SUFFIXES):
     """只移除本次 journal 明确列出的产物，不扫描历史归档。"""
     for key in ("candidate", "backup"):
         if key in state:
             artifact = _artifact(db, state, key)
-            for suffix in _RECOVERY_SUFFIXES:
+            for suffix in suffixes:
                 Path(f"{artifact}{suffix}").unlink(missing_ok=True)
 
 
@@ -658,7 +660,8 @@ def _recover_locked(db, state, expected_identity, batch_rows):
         raise _RecoveryStopped({**state, "status": "requires_recovery", "path": str(db)})
     if state.get("phase") not in {"requested", "candidate_ready"}:
         # 上一次被打断，或旧版本抢救不全停在这里。源库还在原地没动过：收走那次的副本，从头再抢救一次。
-        _remove_artifacts(db, state)
+        #   上面刚独占过旧候选，锁文件也收走；否则一直做不成时，每次打开都多出两个空文件。
+        _remove_artifacts(db, state, (*_RECOVERY_SUFFIXES, *_CANDIDATE_LOCK_SUFFIXES))
         state.clear()
         state["identity"] = list(current)
     if state.get("phase") != "candidate_ready":
