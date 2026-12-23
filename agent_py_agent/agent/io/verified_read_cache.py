@@ -135,7 +135,15 @@ def read_verified_projection_keys(
     if not misses:
         return results
     started = time.monotonic()
-    fresh = [(key, read_one(key)) for key in misses]
+    if len(misses) == 1:
+        key, = misses
+        fresh = [(key, read_one(key))]
+    else:
+        from .sqlite_scope import sqlite_connection_reuse
+
+        # 同一批未命中键逐个调用原读口；借用只包住这一批，不缓存连接或跨过原代次门。
+        with sqlite_connection_reuse():
+            fresh = [(key, read_one(key)) for key in misses]
     results.update(fresh)
     if not trusted:
         return results

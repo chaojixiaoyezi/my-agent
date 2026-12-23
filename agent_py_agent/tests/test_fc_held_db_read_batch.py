@@ -1,11 +1,16 @@
 """同一投影的公开读入口：只数与真实合成数据直接相关的文件观测和 SQLite 打开。"""
 
 import os
+import sqlite3
+from contextlib import closing
 from unittest.mock import Mock
 
 import pytest
 
 from agent_py_agent.agent.io import verified_read_cache
+from agent_py_agent.agent.io.readonly_sqlite import readonly_sqlite_connection
+from agent_py_agent.agent.runtime_db.recovery_guard import runtime_db_generation_guard
+from agent_py_agent.tests.support.sqlite_cache import isolated_sqlite_cache as isolated_sqlite_cache
 
 
 def test_no_queries_need_no_stamp(tmp_path, monkeypatch):
@@ -31,3 +36,62 @@ def test_missing_main_file_needs_only_its_own_stat(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "stat", count_stat)
     assert verified_read_cache.projection_file_stamp(tmp_path / name) is None
     assert leaves == [name]
+
+
+def _build_db(path, label):
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE example(label TEXT)")
+        db.execute("INSERT INTO example VALUES(?)", (label,))
+    path.chmod(0o600)
+
+
+def _read_label(path):
+    with readonly_sqlite_connection(path, blocking=False) as db:
+        db.execute("BEGIN")
+        return db.execute("SELECT label FROM example").fetchone()[0]
+
+
+def _track_opens(monkeypatch):
+    original, opened = sqlite3.connect, []
+
+    def open_and_count(*args, **kwargs):
+        db = original(*args, **kwargs)
+        opened.append(db)
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", open_and_count)
+    return opened
+
+
+@pytest.mark.usefixtures("isolated_sqlite_cache")
+def test_three_cold_keys_use_one_connection_and_close_at_batch_end(tmp_path, monkeypatch):
+    db = tmp_path / "example.db"
+    _build_db(db, "first")
+    with runtime_db_generation_guard(db):
+        pass
+    opened = _track_opens(monkeypatch)
+    values = verified_read_cache.read_verified_projection_keys(db, (1, 2, 3), lambda _key: _read_label(db))
+    assert values == {1: "first", 2: "first", 3: "first"}
+    assert len(opened) == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        opened[0].execute("SELECT 1")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows 不允许对本测试中仍打开的文件执行同样的 POSIX 换名")
+@pytest.mark.usefixtures("isolated_sqlite_cache")
+def test_replacing_normal_database_between_keys_reopens_for_new_rows(tmp_path, monkeypatch):
+    db, staged = tmp_path / "example.db", tmp_path / "next.db"
+    _build_db(db, "first")
+    _build_db(staged, "next")
+    with runtime_db_generation_guard(db):
+        pass
+    opened = _track_opens(monkeypatch)
+
+    def read(key):
+        if key == 2:
+            os.replace(staged, db)
+        return _read_label(db)
+
+    values = verified_read_cache.read_verified_projection_keys(db, (1, 2, 3), read)
+    assert values == {1: "first", 2: "next", 3: "next"}
+    assert len(opened) == 2
