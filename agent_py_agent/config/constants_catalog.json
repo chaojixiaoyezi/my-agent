@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2174,
+  "count": 2175,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -460,10 +460,10 @@
       "description": "入站记录保留 7 天：足够排查与审计，又不长期占用存储。"
     },
     {
-      "name": "_REPLY_WORKERS",
+      "name": "_REPLY_WORKERS_COUNT",
       "file": "agent_py_agent/agent/adapter/reply_lanes.py",
       "value": 5,
-      "unit": "",
+      "unit": "个",
       "category": "其它",
       "description": "840 简报：20 个邻居，0.3 秒/次，2 秒内完成；一人占住时需另 4 席（每席 5 次）。"
     },
@@ -10338,6 +10338,14 @@
       "unit": "个文件",
       "category": "其它",
       "description": "维护节拍每轮最多补建的 Daily 日期分片数，超出部分下一轮从日期游标续补。"
+    },
+    {
+      "name": "DAILY_INDEX_DAY_PAGE_ROWS",
+      "file": "agent_py_agent/agent/memory_store/daily_index.py",
+      "value": 512,
+      "unit": "行",
+      "category": "其它",
+      "description": "measured: 12-22 本机一个账号一天最多 5,416 条，512 行一页是 11 次开库，原来一条开一次。"
     },
     {
       "name": "DAILY_INDEX_PRUNE_SLICE_ROWS",

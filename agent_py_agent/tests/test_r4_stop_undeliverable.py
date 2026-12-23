@@ -48,6 +48,9 @@ def _retention_after_deadline(gateway, operation_id):
         operations.prune_terminal_control_operations(paths, now=now, retention_days=365, max_ms=1000)
         assert receipt.is_file()
         after_retain = _obligations(gateway)
+        # 离上次清理隔了一年多：头一天只记日期、什么都不清，第二天起照常。
+        operations.prune_terminal_control_operations(paths, now=now + 399 * 86400, retention_days=365, max_ms=1000)
+        assert receipt.is_file()
         retired = operations.prune_terminal_control_operations(
             paths, now=now + 400 * 86400, retention_days=365, max_ms=1000)
         assert row["state"] == projection["control_state"] == "physical_exit_unconfirmed" and code == 200

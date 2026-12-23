@@ -1,6 +1,8 @@
 """主身份的 Agent 在构造时就打开的可重建索引：写坏了先保全再重建，不能让整个网关起不来，也不能丢历史和到期轮次。"""
 import gc
 import random
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -38,6 +40,7 @@ def _repository(home, due=None):
 def _break(path, damage):
     """上一代进程已退出，它的 WAL 已并回主文件；留下的主文件写坏了。"""
     gc.collect()
+    retire_idle_connections(now=float("inf"), path=path)
     for tail in ("-wal", "-shm"):
         path.with_name(path.name + tail).unlink(missing_ok=True)
     content = damage(path.read_bytes())
@@ -92,7 +95,6 @@ def test_damaged_subagent_run_index_is_rebuilt_from_the_runs(tmp_path, caplog, d
     run_id = before.create_run(goal="查资料", thought="", plan=[]).id
     index = before.persistence.run_index.path
     del before
-    retire_idle_connections(now=float("inf"), path=index)
     content = _break(index, damage)
 
     started = SubAgentManager(tmp_path / "subagents")
@@ -101,3 +103,23 @@ def test_damaged_subagent_run_index_is_rebuilt_from_the_runs(tmp_path, caplog, d
         assert not report["errors"]
     assert started.persistence.run_index.known_ids([run_id]) == {run_id}
     assert _kept(index) == [content] and f"SUBAGENT_RUN_INDEX_REBUILT path={index}" in caplog.text
+
+
+def test_two_threads_that_meet_the_same_damaged_run_index_both_go_on(tmp_path):
+    before = SubAgentManager(tmp_path / "subagents")
+    run_id = before.create_run(goal="查资料", thought="", plan=[]).id
+    index = before.persistence.run_index.path
+    del before
+    _break(index, _random)
+    start = threading.Barrier(2)
+
+    def build():
+        start.wait(10)
+        return SubAgentManager(tmp_path / "subagents")
+
+    with ThreadPoolExecutor(2) as pool:
+        first, second = [future.result(60) for future in [pool.submit(build), pool.submit(build)]]
+
+    while not first.persistence.run_index.backfill(first.persistence.load)["complete"]:
+        pass
+    assert second.persistence.run_index.known_ids([run_id]) == {run_id}

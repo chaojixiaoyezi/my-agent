@@ -8,7 +8,7 @@ from functools import partial
 from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 
 # 840 简报：20 个邻居，0.3 秒/次，2 秒内完成；一人占住时需另 4 席（每席 5 次）。
-_REPLY_WORKERS = 5
+_REPLY_WORKERS_COUNT = 5
 
 
 @dataclass
@@ -27,7 +27,7 @@ class ReplyLanes:
 
     def start_locked(self):
         if self._pool is None:
-            self._pool = DurableDaemonThreadPoolExecutor(max_workers=_REPLY_WORKERS, thread_name_prefix='reply-send')
+            self._pool = DurableDaemonThreadPoolExecutor(max_workers=_REPLY_WORKERS_COUNT, thread_name_prefix='reply-send')
 
     def stop_locked(self):
         # 正在渠道调用中的工位不能撤回。尚未开工的没有领取，下次启动从规范 pending 重新观察。

@@ -1,6 +1,7 @@
 """同一网关代次下的排队耗时不算停机，真实重启仍按原策略认定过期。"""
 from __future__ import annotations
 
+import math
 import time
 
 import pytest
@@ -32,10 +33,10 @@ def interval(due_job, tmp_path):
 
 def _register(repo, started, monkeypatch):
     # 注册用另一实例，与 Gateway 的全局调度入口和各 owner 仓库共享同一个物理索引。
-    # 各步时间由 now 传入。墙钟从注册时刻起随单调钟一起走，机器再慢也不会被看成一次拨动。
+    # 各步时间由 now 传入。墙钟从注册时刻起随单调钟整秒地走：注册时刻正好是 started，机器再慢也不会被看成一次拨动。
     index = SchedulerDueIndex(repo.due_index.path)
     offset = started - time.monotonic()
-    monkeypatch.setattr(time, "time", lambda: offset + time.monotonic())
+    monkeypatch.setattr(time, "time", lambda: float(math.floor(offset + time.monotonic())))
     return index.add_gateway_due_consumer(lambda *args: None, lambda *args: None)
 
 

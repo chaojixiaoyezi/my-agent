@@ -331,7 +331,12 @@ class SubagentRunIndex:
                 if sqlite_error_details(error).get("category") != "structural":
                     raise
                 # 构造 Agent 时就打开本索引，它写坏了不能让网关或这位用户起不来；各 run 的 task.json 才是原件，新库按原库存流程回填。
-                rebuild_damaged_projection(self.path, error, lambda: {"source": "subagent_canonical_runs"})
+                # 两个线程可能同时在构造：沿原打开门一个接一个，后来的看到库已换过就不再动它。
+                broken = self.path.lstat().st_ino
+                with locked_json_path(self.workspace / ".run-index-access.guard"):
+                    if self.path.lstat().st_ino == broken:
+                        retire_idle_connections(now=float("inf"), path=self.path)
+                        rebuild_damaged_projection(self.path, error, lambda: {"source": "subagent_canonical_runs"})
                 logger.warning("SUBAGENT_RUN_INDEX_REBUILT path=%s reason=%s", self.path, error)
                 with self.connect():
                     pass

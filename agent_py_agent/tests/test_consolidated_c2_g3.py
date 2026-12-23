@@ -580,9 +580,10 @@ def test_real_dispatch_exit_proof_uses_original_attempt_and_stdout_inode(tmp_pat
     assert row['run_ids'] == ['run'] and row['attempt_ids'] == {'run': 'attempt'}
     assert tuple(row['identity']) == process._my_agent_background_log_identity
     cutoff_clock = time.time() + 31 * 86400
-    # 退出线程可能已用正常时间留下续扫点。第二片从新一轮读取老化后的全部证据。
-    for _ in range(2):
-        retire_dispatch_logs_slice(folder, now=cutoff_clock, max_ms=500)
+    # 退出线程可能已用正常时间清过一次：隔了一个月，头一天只记日期，第二天起照常。
+    # 它也可能留下续扫点，第二片从新一轮读取老化后的全部证据。
+    for clock in (cutoff_clock - 86400, cutoff_clock, cutoff_clock):
+        retire_dispatch_logs_slice(folder, now=clock, max_ms=500)
     assert not actual_log.exists() and not marker.exists()
     assert not actual_log.with_suffix('.capture.json').exists()
 

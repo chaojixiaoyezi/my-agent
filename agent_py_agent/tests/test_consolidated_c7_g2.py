@@ -259,14 +259,21 @@ def run_background(state):
         thread.join(1)
 
 
-@pytest.mark.parametrize("failure", ["once", "persistent", "corrupt"])
+def test_damaged_activity_index_is_rebuilt_and_keeps_its_hints(runtime):
+    path = runtime.context.agent.home_paths.global_index_dir / "owner_activity.sqlite3"
+    path.write_bytes(b"not a sqlite database")
+
+    run_background(runtime)
+
+    assert runtime.errors == []
+    assert [file.read_bytes() for file in path.parent.glob(path.name + ".damaged-*")] == [b"not a sqlite database"]
+
+
+@pytest.mark.parametrize("failure", ["once", "persistent"])
 def test_activity_index_failure_starts_all_loops_hint_free(runtime, monkeypatch, failure):
     attempts = []
     original_connect = loops.OwnerActivityIndex._connect
     error = OSError("simulated owner activity index I/O error")
-    if failure == "corrupt":
-        path = runtime.context.agent.home_paths.global_index_dir / "owner_activity.sqlite3"
-        path.write_bytes(b"not a sqlite database")
 
     def connect(index):
         attempts.append(index.path)
@@ -280,8 +287,7 @@ def test_activity_index_failure_starts_all_loops_hint_free(runtime, monkeypatch,
     assert len(runtime.hints) == 1 and len(runtime.timers) == 1
     assert len(runtime.errors) == 1
     assert runtime.errors[0][:2] == ("gateway_owner_wake_hints.initialize", "background-main")
-    if failure != "corrupt":
-        assert runtime.errors[0][2] is error
+    assert runtime.errors[0][2] is error
     assert runtime.context.agent._owner_wake_hints is None
     assert getattr(runtime.supervisors[0], "_wake_hints", None) is None
     assert all(getattr(controller, "_wake_hints", None) is None for controller in runtime.controllers.values())
