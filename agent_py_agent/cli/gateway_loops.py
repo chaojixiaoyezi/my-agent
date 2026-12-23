@@ -1338,8 +1338,10 @@ class _DispatcherMaintenanceLanes:
         self._reconcile_external_wake = False
         self._projection_step_woken = False
         self._projection_step_audit_due = False
+        self._projection_step_full_checked = False
         self._reconcile_step_woken = False
         self._reconcile_step_audit_due = False
+        self._reconcile_step_full_checked = False
         # S4-5d：就绪索引车道正处在超过平常节拍的空载退避等待中（目录变化提示只在此时唤醒它，负载下节拍与原来一致）。
         self._ready_backed_off = False
         # T4-01：本步开始之后到来的目录变化提示（与 _ready_backed_off 同在 _ready_hint_gate 下读写）；步后据此不进退避。
@@ -1532,7 +1534,7 @@ class _DispatcherMaintenanceLanes:
                 targets = tuple(ready)
                 has_more = bool(self._projection_targets)
                 publishing_in_progress = deferred_publishing and not targets
-        return self._dispatcher._projection_lane_step(
+        wait = self._dispatcher._projection_lane_step(
             woken=self._projection_step_woken,
             target_ids=targets,
             periodic_audit=self._projection_step_audit_due,
@@ -1541,6 +1543,8 @@ class _DispatcherMaintenanceLanes:
             external_wake=external_wake,
             publishing_in_progress=publishing_in_progress,
         )
+        self._projection_step_full_checked = bool(self._dispatcher.__dict__.get("_projection_last_full_checked", False))
+        return wait
 
     def _reconcile_step(self) -> float:
         config = getattr(getattr(self._dispatcher, "bootstrap_agent", None), "config", None)
@@ -1563,7 +1567,7 @@ class _DispatcherMaintenanceLanes:
             self._reconcile_inbox_needed = False
         if not self._reconcile_step_woken and not inbox_needed and self._dispatcher.__dict__.get("_inbox_recheck_wait") is not None:
             inbox_needed = True
-        return self._dispatcher._reconcile_lane_step(
+        wait = self._dispatcher._reconcile_lane_step(
             woken=self._reconcile_step_woken,
             target_ids=targets,
             inbox_needed=inbox_needed,
@@ -1572,6 +1576,8 @@ class _DispatcherMaintenanceLanes:
             overflow=overflow,
             external_wake=external_wake,
         )
+        self._reconcile_step_full_checked = bool(self._dispatcher.__dict__.get("_reconcile_last_full_checked", False))
+        return wait
 
     def _repair_ready_slice(self) -> float:
         with self._ready_hint_gate:
@@ -1695,7 +1701,8 @@ class _DispatcherMaintenanceLanes:
         idle = IdleBackoff(cap_seconds=_RECOVERY_IDLE_AUDIT_SECONDS) if site is _RECONCILE_SITE else IdleBackoff()
         audit_interval = _RECOVERY_IDLE_AUDIT_SECONDS
         next_audit_at = time.monotonic() + audit_interval
-        observe = woken = audit_due = False
+        observe = woken = audit_due = baseline_checked = False
+        baseline_dir = baseline_db = None
         poll = GATEWAY_REQUEST_POLL_INTERVAL_SECONDS
         try:
             while not self._stop.is_set():
@@ -1704,6 +1711,18 @@ class _DispatcherMaintenanceLanes:
                     wake.clear()
                     if topic is not None:
                         woken = True
+                if topic is not None:
+                    current_dir = self._recovery_idle_stamp(site)
+                    already_external = (
+                        self._projection_external_wake if site is _PROJECTION_SITE else self._reconcile_external_wake
+                    )
+                    if baseline_checked and not already_external and (
+                        baseline_dir is None or current_dir is None or current_dir != baseline_dir
+                    ):
+                        self._note_external_recovery_wake(site)
+                        woken = True
+                else:
+                    current_dir = None
                 if woken:
                     idle.reset()
                     if site is _PROJECTION_SITE:
@@ -1717,20 +1736,22 @@ class _DispatcherMaintenanceLanes:
                     with self._ready_hint_gate:
                         self._ready_inbox_hint = False
                 earliest = time.monotonic() + poll
-                if topic is not None:
-                    before = self._recovery_idle_stamp(site)
-                    database = self._recovery_database_stamp(site) if observe else None
-                else:
-                    before = None
-                    database = None
                 if topic is not None and time.monotonic() >= next_audit_at:
                     audit_due = True
+                pre_dir = current_dir
+                pre_db = (
+                    self._recovery_database_stamp(site)
+                    if topic is not None and (baseline_db is None or observe or woken or audit_due or not baseline_checked)
+                    else None
+                )
                 if site is _PROJECTION_SITE:
                     self._projection_step_woken = woken
                     self._projection_step_audit_due = audit_due
+                    self._projection_step_full_checked = True
                 elif site is _RECONCILE_SITE:
                     self._reconcile_step_woken = woken
                     self._reconcile_step_audit_due = audit_due
+                    self._reconcile_step_full_checked = True
                 try:
                     with sqlite_wakeup():
                         wait = step()
@@ -1741,9 +1762,17 @@ class _DispatcherMaintenanceLanes:
                     wait = _wait_after_loop_error(backoff, poll)
                 else:
                     backoff.record_success()
-                    if topic is not None and (audit_due or not woken):
+                    full_checked = (
+                        self._projection_step_full_checked if site is _PROJECTION_SITE else self._reconcile_step_full_checked
+                    )
+                    if topic is not None and full_checked:
                         next_audit_at = time.monotonic() + audit_interval
                         audit_due = False
+                        baseline_checked = True
+                        post_dir = self._recovery_idle_stamp(site)
+                        baseline_dir = pre_dir if (pre_dir is not None and post_dir == pre_dir) else None
+                        post_db = self._recovery_database_stamp(site) if pre_db is not None else None
+                        baseline_db = pre_db if (pre_db is not None and post_db == pre_db) else None
                 cadence = float(wait)
                 if isinstance(wait, LaneIdle):
                     wait = idle.next_wait(wait)
@@ -1762,7 +1791,7 @@ class _DispatcherMaintenanceLanes:
                     self._stop.wait(wait)
                 elif topic is not None:
                     wait = min(wait, max(0.0, next_audit_at - time.monotonic()))
-                    woken = self._wait_recovery_lane(site, wait, database, wake, before)
+                    woken = self._wait_recovery_lane(site, wait, baseline_db, wake, baseline_dir)
                     observe = not woken and wait >= _RECOVERY_OBSERVE_SECONDS / 2
                     audit_due = time.monotonic() >= next_audit_at
                 elif wake is not None:
@@ -2313,6 +2342,7 @@ class _RequestDispatcher:
                               periodic_audit: bool = False, has_more_targets: bool = False,
                               overflow: bool = False, external_wake: bool = False,
                               publishing_in_progress: bool = False) -> float:
+        self._projection_last_full_checked = False
         if not periodic_audit and not overflow and not external_wake and not self._terminal_projection_startup:
             if publishing_in_progress and not target_ids:
                 return 0.75
@@ -2369,6 +2399,7 @@ class _RequestDispatcher:
                             wait = min(wait, max(0.75, parked_rem))
                         return wait
         delay = self._run_segment(_PROJECTION_SITE, self._projection_backoff, self._project_terminals_once, lane=True)
+        self._projection_last_full_checked = not delay and not self.__dict__.get("_projection_page_deferred", False)
         wait = max(0.75, delay, self._projection_idle_delay())
         parked_rem = self._remaining_parked_terminal_due()
         if parked_rem is not None and not delay:
@@ -2383,6 +2414,7 @@ class _RequestDispatcher:
                              inbox_needed: bool = False, periodic_audit: bool = False,
                              has_more_targets: bool = False, overflow: bool = False,
                              external_wake: bool = False) -> float:
+        self._reconcile_last_full_checked = False
         startup = bool(self.__dict__.get("_input_reconcile_startup", False))
         force_full = bool(periodic_audit or startup or external_wake)
         effective_targets = () if (force_full or overflow) else target_ids
@@ -2414,6 +2446,11 @@ class _RequestDispatcher:
                 skip_inbox=skip_inbox,
                 skip_receipts=skip_receipts,
             ),
+        )
+        self._reconcile_last_full_checked = bool(
+            not targeted and not skip_receipts and not skip_inbox and not delay and isinstance(summary, dict)
+            and not summary.get("yielded")
+            and not any(summary.get(key) for key in ("errors", "terminal_unknown_errors", "deferred_busy"))
         )
         if (startup and not delay and isinstance(summary, dict)
                 and not summary.get("yielded") and not summary.get("discovery_advanced")
