@@ -4,9 +4,11 @@ import os
 import sqlite3
 import subprocess
 import sys
+from contextlib import suppress
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -93,7 +95,7 @@ def _open(root, *steps):
 
 def _first_life(root, moment):
     steps = {"thinking": ("die",), "tool_done": (_write(root), "die"), "tool_running": (_write(root),),
-             "answered": (ANSWER,), "tool_answered": (_write(root), ANSWER), "sending": (ANSWER,),
+             "answered": (ANSWER,), "tool_answered": (_write(root), ANSWER), "sending": (ANSWER,), "quiet_stored": (ANSWER,),
              "pre_script": (), "execution_target": ()}
     case = _open(Path(root), *steps[moment])
     thread = case.store.threads.get_or_create({
@@ -108,6 +110,10 @@ def _first_life(root, moment):
         case.agent.tools.tools["write_file"].execute = lambda *_args, **_kwargs: os._exit(9)
     if moment in ("answered", "tool_answered"):
         background_delivery.project_user_reply = lambda *_args, **_kwargs: os._exit(9)
+    if moment == "quiet_stored":
+        _make_quiet(case)
+        stored = background_delivery._commit_background_response
+        background_delivery._commit_background_response = lambda *args, **kwargs: (stored(*args, **kwargs), os._exit(9))
     if moment == "pre_script":
         note = case.repo.record_pre_script
         case.repo.record_pre_script = lambda run, claim, seen: (
@@ -121,6 +127,11 @@ def _first_life(root, moment):
         case.channels.deliver = deliver
     case.agent.scheduler_service.enqueue_ready_runs(now=1_000)
     case.scheduler.tick(now=1_000)
+
+
+def _make_quiet(case):
+    job, = case.repo.list_jobs()[0]
+    case.repo.update_job(job["job_id"], patch={"delivery": {"mode": "local"}}, expected_version=job["version"], now=950)
 
 
 def _die(root, moment):
@@ -191,6 +202,31 @@ def test_a_script_that_has_ended_is_not_run_a_second_time(tmp_path, kind):
         answer, = _sent(case)
         assert SHIPPED in answer and case.model.seen == []
     assert _rounds(case)[1_000]["status"] == "done" and not _notices(case)
+
+
+@pytest.mark.parametrize("died", (True, False), ids=("sudden_death", "close_refused"))
+def test_a_quiet_round_is_closed_with_the_answer_it_has_stored(tmp_path, died):
+    """不通知人的监控：答复已留在会话里，这一轮没来得及收口。补收口，不再问模型，也不变成对外发送。"""
+    if died:
+        _die(tmp_path, "quiet_stored")
+        case = _open(tmp_path)
+    else:
+        case = _open(tmp_path, ANSWER)
+        thread = case.store.threads.get_or_create({"canonical_user_id": "user-1", "channel": "feishu",
+            "channel_conversation_id": "chat-1", "channel_user_id": "open-1", "now": 900.0})
+        _create_job(case.agent, thread.thread_id, "开会提醒")
+        _make_quiet(case)
+        close, case.repo.finish_run = case.repo.finish_run, Mock(side_effect=BlockingIOError(11, "synthetic busy"))
+        with suppress(BlockingIOError):
+            _run(case, 1_000)
+        case.repo.finish_run = close
+    asked = len(case.model.seen)
+    _run(case, 1_100, 1_140)
+    job, = case.repo.list_jobs()[0]
+    kept = [row.content for row in case.store.messages.recent(job["thread_id"], limit=20) if row.role == "assistant" and row.content]
+    assert kept == [ANSWER] and _sent(case) == [] and len(case.model.seen) == asked
+    ended = _rounds(case)[1_000]
+    assert (ended["status"], ended["delivery_status"]) == ("done", "local_only") and not _notices(case)
 
 
 def test_an_answer_cut_off_while_being_sent_goes_out_again_unchanged(tmp_path):

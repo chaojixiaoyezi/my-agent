@@ -99,8 +99,8 @@ def record_background_response(
     from ..scheduler.notice_reach import pay_frozen_debt
 
     paid = pay_frozen_debt(delivery.agent, frozen_retry, delivery.channels)
-    if frozen_retry is not None and frozen_retry.monitor_owed and frozen_retry.monitor_owed["local"]:
-        # 只留档的回复因为欠账才冻结；原轮按中断结清后查不到它的通知方式，不能变成对外发送。
+    if frozen_retry is not None and (frozen_retry.local_only or frozen_retry.monitor_owed and frozen_retry.monitor_owed["local"]):
+        # 只留档的回复：原轮收口后查不到它的通知方式，重投不能变成对外发送。
         local_transcript_only = True
     commit = _record_background_response(delivery, request, delivery_context, internal_content, dict(
         public_receipt=public_receipt, delivery_artifacts=delivery_artifacts,
@@ -285,12 +285,11 @@ def _record_background_owner_response(
         evidence_refs=evidence_refs, message_metadata=message_metadata, delivery_status='',
         target=delivery_context.target, ownership=route.ownership,
         canonical_record=bool(route.canonical_record and origin_valid),
-        persisted=False, credential_redaction_verified=cred_verified,
+        persisted=False, credential_redaction_verified=cred_verified, local_only=local_transcript_only,
         goal_slice_facts=frozen_retry.goal_slice_facts if frozen_retry is not None else goal_slice_facts)
     persist_frozen = partial(_freeze_pending_owner_delivery, delivery.store)
-    if (request.reason == "scheduled_job_due" and frozen_retry is None and delivery_observer is None
-            and not local_transcript_only):
-        # 定时轮次先存答复再外发：发送途中进程没了，下一次领取按同一正文和同一投递键补发，这一轮不用重做。
+    if request.reason == "scheduled_job_due" and frozen_retry is None and delivery_observer is None:
+        # 定时轮次先存答复再外发或留档：途中进程没了，下一次领取按同一正文和同一投递键补完，这一轮不用重做。
         gate.write("frozen_retry", PublicationWrite(freeze, persist_frozen, withheld))
     receipt, delivery_status = _background_delivery_for_origin(
         delivery, delivery_context, envelope,
@@ -432,6 +431,8 @@ class FrozenOwnerDelivery:
     goal_slice_facts: dict[str, object] | None = None
     # 回复发出时没写进监控账的转告和加急结果（私有冻结数据）；没有欠账时为 None。
     monitor_owed: dict[str, object] | None = None
+    # 不通知人、只留档的回复。
+    local_only: bool = False
 
 
 # LLM: 冻结判定所需的全部事实；target 必须用已解析的投递目标，不能回读 request.route_target。
@@ -453,6 +454,7 @@ class _OwnerDeliveryFreeze:
     credential_redaction_verified: bool = True
     goal_slice_facts: dict[str, object] | None = None
     monitor_owed: dict[str, object] | None = None
+    local_only: bool = False
 
 
 # LLM: 外发义务未完成、应有 canonical 记录未提交，或容量报告要求保留时，冻结完整载荷。
@@ -505,6 +507,7 @@ def _freeze_pending_owner_delivery(
             "created_at": time.time(),
             **({"goal_slice_facts": dict(freeze.goal_slice_facts)} if freeze.goal_slice_facts is not None else {}),
             **({"monitor_owed": freeze.monitor_owed} if freeze.monitor_owed else {}),
+            **({"local_only": True} if freeze.local_only else {}),
         },
     )
     return cached is not None
@@ -542,6 +545,7 @@ def frozen_owner_delivery(payload: dict[str, object]) -> FrozenOwnerDelivery:
         credential_redaction_verified=verified,
         goal_slice_facts=dict(goal_slice_facts) if isinstance(goal_slice_facts, dict) else None,
         monitor_owed=payload.get("monitor_owed"),
+        local_only=payload.get("local_only") is True,
     )
 
 
