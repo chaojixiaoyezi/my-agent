@@ -306,10 +306,10 @@ def _file_identity(path: Path) -> tuple[int, int, int, int] | None:
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
 
-def _sqlite_family_stat_stamp(db_path: Path) -> tuple[tuple[int, int, int, int, int] | None, ...] | None:
+def _sqlite_family_stat_stamp(db_path: Path) -> tuple[tuple[int, int, int, int] | None, ...] | None:
     parent = db_path.parent
     base = db_path.name
-    entries: list[tuple[int, int, int, int, int] | None] = []
+    entries: list[tuple[int, int, int, int] | None] = []
     for suffix in ("", "-wal", "-journal"):
         target = db_path if not suffix else parent / f"{base}{suffix}"
         try:
@@ -321,7 +321,10 @@ def _sqlite_family_stat_stamp(db_path: Path) -> tuple[tuple[int, int, int, int, 
             continue
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
             return None
-        entries.append((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+        if suffix and st.st_size == 0:
+            entries.append(None)
+            continue
+        entries.append((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
     return tuple(entries)
 
 

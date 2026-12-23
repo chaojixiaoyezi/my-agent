@@ -1574,11 +1574,21 @@ def settle_capacity_changes(intent):
     if intent is None:
         return
     projection, project, generation, token, changes = intent
+    needs_discovery = False
+    needs_seed = False
     try:
         with projection.connect(write=True) as db:
             for run_id, row in changes.items():
                 _settle_run_intent(db, project, generation, run_id, token, row)
-    except (OSError, sqlite3.Error, SubagentRunIndexUnavailable) as error:
+            cov_row = db.execute("SELECT complete FROM cap_coverage WHERE only_row=1").fetchone()
+            proj_row = db.execute("SELECT capacity_slots FROM cap_projects WHERE path=?", (project,)).fetchone()
+            needs_discovery = cov_row is None or cov_row[0] != 1
+            needs_seed = proj_row is None or proj_row[0] is None
+        if needs_discovery:
+            _portable_discovery(projection, first_page_only=True)
+        if needs_seed:
+            _seed_project_capacity(projection, SubagentRunIndex(Path(project), capacity_directory=projection.workspace))
+    except (OSError, sqlite3.Error, SubagentRunIndexUnavailable, OwnerCapacityUnavailable) as error:
         # 本地索引已经提交，保守投影保留同一恢复令牌。
         from ....io.sqlite_pool import sqlite_checkout_may_wait
 
@@ -2750,6 +2760,8 @@ def _maintenance_pass(projection, after_project, *, commit=None, on_progress=Non
         service = None
         try:
             service = _capacity_maintenance_service(projection.workspace, path, commit)
+            if service.run_index._owner_root is not None and service.run_index.is_lazy_empty():
+                service.run_index.ensure_initialized()
             state = service.run_index.readiness()
             if not state["complete"] or state["pending"]:
                 with service.run_index.committed() as local:
@@ -3975,7 +3987,8 @@ def reserve_owner_batch(manager: object, *, count: int, run_ids: list[str], caps
     was_lazy_empty = manager.persistence.run_index.is_lazy_empty()
     if was_lazy_empty:
         manager.persistence.run_index.ensure_initialized()
-    if _is_cap_lazy_empty(directory):
+    owner_root = _owner_root_for_capacity_dir(directory)
+    if _is_cap_lazy_empty(directory) or (owner_root is not None and not _is_cap_family_marked(owner_root)):
         initialize_owner_capacity(manager.persistence)
     elif was_lazy_empty:
         _seed_project_capacity(_capacity_index(directory), manager.persistence.run_index)
