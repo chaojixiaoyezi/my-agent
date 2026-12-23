@@ -359,9 +359,17 @@ def _extend_active_request_deadline(
 
 
 def _path_activity_fingerprint(path: Path) -> tuple[int, int] | None:
+    from ...agent.user_space import kept_files
+
+    if kept_files.active_ref(path) is not None:
+        try:
+            st = kept_files.stat_file(path)
+        except FileNotFoundError:  # absent: kept queue record moved or not yet created
+            return None
+        return st.revision, st.st_size
     try:
         stat = path.stat()
-    except OSError:
+    except OSError:  # absent: loose activity path not present on disk
         return None
     return stat.st_mtime_ns, stat.st_size
 

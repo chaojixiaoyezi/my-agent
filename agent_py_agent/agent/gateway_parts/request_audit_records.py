@@ -271,11 +271,24 @@ def _canonical_payload(paths, request_id, budget=None):
     import json
 
     from ..common.nofollow_fs import read_bytes_beneath
+    from ..user_space import kept_files
     from .recovery_pending_index import projection_key
     projection_key(request_id)
+    limit = min(1024 * 1024, budget["bytes"]) if budget is not None else 1024 * 1024
     for folder in (paths.terminal, paths.processing, paths.inbox, paths.done, paths.failed):
         path = folder / (request_id + ".json")
-        raw = read_bytes_beneath(paths.root, path.relative_to(paths.root).parts, max_bytes=min(1024 * 1024, budget["bytes"]) if budget is not None else 1024 * 1024)
+        kept_stamp = None
+        if kept_files.active_ref(path) is not None:
+            found = kept_files.read_with_stat(path)
+            if found is not None:
+                raw, info = found
+                if len(raw) > limit:
+                    raise ValueError("request_record_exceeds_read_limit")
+                kept_stamp = info.st_mtime_ns / 1_000_000_000
+            else:
+                raw = None
+        else:
+            raw = read_bytes_beneath(paths.root, path.relative_to(paths.root).parts, max_bytes=limit)
         if raw is None and folder == paths.terminal:
             raw = _archived_request_bytes(paths, path)
         if raw is not None:
@@ -284,10 +297,13 @@ def _canonical_payload(paths, request_id, budget=None):
             payload = json.loads(raw)
             if not isinstance(payload, dict) or str(payload.get("id") or payload.get("request_id") or "") != request_id:
                 raise ValueError("request_identity_mismatch")
-            try:
-                stamp = path.stat().st_mtime
-            except FileNotFoundError:
-                stamp = payload.get("ended_at", 0)
+            if kept_stamp is not None:
+                stamp = kept_stamp
+            else:
+                try:
+                    stamp = path.stat().st_mtime
+                except FileNotFoundError:
+                    stamp = payload.get("ended_at", 0)
             return payload, stamp, "terminal" if folder == paths.terminal else folder.name
     return None, 0, "missing"
 
@@ -498,14 +514,27 @@ def request_queue_records(paths, query):
     deadline = time.monotonic() + .05
     budget = {"bytes": 8 * 1024 * 1024}
     source_entries_scanned = 0
+    from ..user_space import kept_files
+
     try:
-        info = folder.stat()
-        generation = f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}"
+        if kept_files.active_dir(folder) is not None:
+            generation = f"kept:{kept_files.change_token(folder)}"
+        else:
+            info = folder.stat()
+            generation = f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}"
         if state.get("generation") and state.get("generation") != generation:
             raise ValueError("audit.cursor active directory changed; restart without cursor; not_started")
         tail = state.get("tail", [])
         if tail:
             names, complete = tail, state.get("end", False)
+        elif kept_files.active_dir(folder) is not None:
+            all_names = sorted(kept_files.listing(folder, "*.json"))
+            page_names = [n for n in all_names if not cookie or n > cookie]
+            batch = page_names[:128]
+            names = batch
+            complete = len(page_names) <= len(batch)
+            cookie = batch[-1] if batch and not complete else ""
+            source_entries_scanned = len(names)
         else:
             names, cookie, complete = directory_page(folder, cookie)
             source_entries_scanned = len(names)
@@ -594,9 +623,14 @@ def message_lifecycle_records(paths, query):
             from types import SimpleNamespace
 
             from ..common.nofollow_fs import read_bytes_beneath
+            from ..user_space import kept_files
             input_error = ""
             try:
-                raw = read_bytes_beneath(paths.root, ("input_receipts", request_id + ".json"), max_bytes=1024 * 1024)
+                receipt_path = paths.root / "input_receipts" / (request_id + ".json")
+                if kept_files.active_ref(receipt_path) is not None:
+                    raw = kept_files.read(receipt_path)
+                else:
+                    raw = read_bytes_beneath(paths.root, ("input_receipts", request_id + ".json"), max_bytes=1024 * 1024)
                 if raw is not None:
                     data = json.loads(raw)
                     if not isinstance(data, dict) or data.get("request_id") != request_id:

@@ -430,7 +430,22 @@ def _read_processing_lane_if_present(path: Path, stamp: tuple) -> tuple[tuple | 
 
 
 def _observe_processing_candidates(paths, names: tuple[str, ...] | None) -> list[tuple[Path, tuple]]:
+    from ..user_space import kept_files
+
     observed: list[tuple[Path, tuple]] = []
+    if kept_files.active_dir(paths.processing) is not None:
+        if names is not None:
+            for name in names:
+                path = paths.processing / name
+                try:
+                    info = kept_files.stat(path)
+                except FileNotFoundError:  # absent: active_members also holds pending turns and finished turns before forget
+                    continue
+                observed.append((path, (0, 0, info.st_size, info.st_mtime_ns, info.revision)))
+            return observed
+        for name, mtime_ns, rev, body in kept_files.list_entries(paths.processing, "*.json"):
+            observed.append((paths.processing / name, (0, 0, len(body), mtime_ns, rev)))
+        return observed
     if names is not None:
         for name in names:
             path = paths.processing / name

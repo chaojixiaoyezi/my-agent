@@ -24,6 +24,7 @@ from ..concurrency.work_item_pool import ParkedFutureGroup, WorkItemHandle
 from ..io.sqlite_scope import sqlite_connection_scope
 from ..observability.concurrency_metrics import gateway_worker_busy
 from .io import (
+    flush_active_turn_buffer,
     read_json_snapshot,
     try_gateway_turn_transition,
     update_json_file_atomic,
@@ -306,6 +307,8 @@ class _RequestContinuation:
             if self.interrupt.cancelled:
                 return True
             self.prepared = self._record("prepared")
+            if self.prepared:
+                flush_active_turn_buffer(self.claim.path, durable=True)
             if self.prepared and self.interrupt.cancelled:
                 row = read_json_snapshot(self.claim.path, context="gateway.model_wait.closeout_source").payload
                 marker = read_model_wait_closeout(row)

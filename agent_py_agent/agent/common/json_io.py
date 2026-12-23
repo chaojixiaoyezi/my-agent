@@ -357,6 +357,9 @@ def complete_jsonl_end(handle: BinaryIO, size: int) -> int:
 # 函数用途: 读一个 JSONL 文件的记录列表（仅按 LF 切分）。
 def read_jsonl_text_lines(path: Path) -> tuple[str, ...]:
     if isinstance(path, Path):
+        kept = _kept_files()
+        if kept.active_ref(path) is not None:
+            return jsonl_lines(kept.read(path).decode("utf-8"))
         # 原始字节按 UTF-8 解码，不做通用换行转换，裸 CR 保持原样。
         return jsonl_lines(_read_raw_file_bytes(path).decode("utf-8"))
     # 冻结读视图已经持有原文字节，沿其受信入口消费。

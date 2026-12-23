@@ -99,6 +99,7 @@ from ..settings.config import AgentConfig
 from ..tooling.delegated_scope import delegated_read_only_scope, is_delegated_read_only
 from ..tooling.operation_verification import public_operation_verification
 from ..turn_end import TURN_END_REASONS, result_turn_end_reason
+from ..user_space import kept_files
 from ..user_space.owner_resolver import (
     _owner_id,
     home_paths_with_owner,
@@ -185,6 +186,7 @@ from .io import (
     GatewayLockDeadlineExpired,
     bind_gateway_http_effect_reference,
     gateway_http_effect_reference,
+    gateway_record_exists,
     gateway_request_counts,
     gateway_request_deadline_scope,
     gateway_request_effect_started,
@@ -443,6 +445,9 @@ class _StatusRequestCounts(ReadView):
     def stamp(self):
         marks = []
         for folder in (self.paths.inbox, self.paths.processing):
+            if kept_files.active_dir(folder) is not None:
+                marks.append(("kept", kept_files.change_token(folder)))
+                continue
             try:
                 info = folder.stat()
             except OSError:
@@ -518,6 +523,10 @@ class _StatusRequestCounts(ReadView):
             previous = self._totals.get(folder)
             if previous is not None and previous[0] == key:
                 return previous[1]
+            if kept_files.active_dir(folder) is not None:
+                count = kept_files.count_dir(folder, "*.json")
+                self._totals[folder] = (key, count)
+                return count
             if cursor is not None and cursor[0] != key:
                 cursor[2].close()
                 cursor = None
@@ -783,8 +792,8 @@ def handle_result(handler, server, *, terminal_only: bool = False) -> None:
         # SSE 本拍未发现终态且仍有活动记录时，仅继续等待。实际交付依然经过下方原归属门。
         basename = f"{request_id}.json"
         paths = server.paths
-        if not (paths.terminal / basename).exists() and (
-            (paths.processing / basename).exists() or (paths.inbox / basename).exists()
+        if not gateway_record_exists(paths.terminal / basename) and (
+            gateway_record_exists(paths.processing / basename) or gateway_record_exists(paths.inbox / basename)
         ):
             return
     access = _result_access(handler, request_id)
@@ -857,7 +866,7 @@ def _send_archived_terminal_result(
     paths = server.paths
     archive_path = paths.terminal / f"{access.request_id}.json"
     # 原件优先；原件缺失时只有历史读口（include_sealed）才查封存索引，在途轮询不打开索引。
-    loose = archive_path.exists()
+    loose = gateway_record_exists(archive_path)
     if not loose and not include_sealed:
         return False
     terminal_report = read_gateway_terminal_envelope_report(
@@ -1393,11 +1402,11 @@ def _public_permission_request_event(row: dict, channel: str, *, preserve_host_p
 # 函数用途: 将仍在排队或处理的原请求状态与同源C等待返回已获准客户端。
 def _send_pending_state(handler, folder, status: str, access: _ResultAccessContext) -> bool:
     request_path = folder / f"{access.request_id}.json"
-    if not request_path.exists():
+    if not gateway_record_exists(request_path):
         return False
     observed = read_json_snapshot(request_path, context="gateway.http_pending.read")
     payload, request_load_error = observed.payload, observed.load_error
-    if not payload and request_load_error is None and not request_path.exists():
+    if not payload and request_load_error is None and not gateway_record_exists(request_path):
         return False  # 处理期间队列原子移出，应继续检查规范终态。
     # 请求记录损坏时无法证明 owner；普通用户必须 fail-closed，不能顺带拿到
     # load report 中的服务器路径。管理员仍保留完整诊断视图。
@@ -1593,17 +1602,15 @@ def _can_read_finished_request(paths, access: _ResultAccessContext) -> _Finished
     found_request = False
     for folder in (paths.processing, paths.inbox, paths.terminal, paths.done, paths.failed):
         request_path = folder / f"{access.request_id}.json"
-        if not request_path.exists():
+        if not gateway_record_exists(request_path):
             continue
         found_request = True
-        try:
-            payload = json.loads(request_path.read_text(encoding="utf-8"))
-        except OSError:
+        observed = read_json_snapshot(request_path, context="gateway.http_progress_access.read")
+        if observed.lock_busy or observed.transient or (observed.load_error is None and not observed.payload):
             return _FinishedRequestAccess.BUSY  # 刚被队列移到下一处，或暂时读不到：稍后再问，不是没有权限。
-        except ValueError:
+        if observed.load_error is not None or not isinstance(observed.payload, dict):
             return _FinishedRequestAccess.DENIED
-        if not isinstance(payload, dict) or not _can_read_payload(
-                payload, access.user_id, access.permission, access.channel):
+        if not _can_read_payload(observed.payload, access.user_id, access.permission, access.channel):
             return _FinishedRequestAccess.DENIED
     if found_request:
         return _FinishedRequestAccess.ALLOWED
@@ -3020,11 +3027,11 @@ def _resolve_foreground_tool_permission(server, scope, body):
     terminal_path = paths.terminal / f"{request_id}.json"
     processing_path = paths.processing / terminal_path.name
     with ExitStack() as stack:
-        active_lock = processing_path.exists() and not terminal_path.exists()
+        active_lock = gateway_record_exists(processing_path) and not gateway_record_exists(terminal_path)
         if active_lock:
             # 与原回合终态提交串行，避免发现活动审批后才归档造成空写。
             stack.enter_context(gateway_turn_transition(paths, request_id))
-        processing = processing_path.exists()
+        processing = gateway_record_exists(processing_path)
         terminal = read_gateway_terminal_envelope_report(
             terminal_path, request_id=request_id, context="gateway.http_permission_terminal.read",
             include_sealed=not processing,

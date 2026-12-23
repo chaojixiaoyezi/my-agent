@@ -50,6 +50,7 @@ from .request_ready_schema import (
 from .request_ready_schema import (
     initialize_ready_index as _initialize,
 )
+from ..user_space import kept_files
 from .request_ready_schema import (
     ready_index_database as _database,
 )
@@ -401,6 +402,8 @@ class _PendingDirectorySample(tuple[str, str]):
 def pending_ready_directory_stamp(path: Path) -> _PendingDirectorySample | None:
     """在创建原请求的锁文件之前取得已管理写入的起点。"""
     if path.suffix == ".json" and path.parent.name == "pending" and path.parent.parent.name == "requests":
+        if kept_files.active_dir(path.parent) is not None:
+            return None
         return _pending_ready_directory_stamp(path.parent)
     return None
 
@@ -787,6 +790,13 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
     if path.suffix != ".json" or path.parent.parent.name != "requests" or path.parent.name not in {"pending", "terminal"}:
         yield
         return
+    if kept_files.active_ref(path) is not None:
+        yield
+        if after_ready is not None and payload is not None and path.parent.name == "pending":
+            from .request_event_hub import notify_dispatch_ready
+
+            after_ready(notify_dispatch_ready, path.parents[2])
+        return
     terminal = path.parent.name == "terminal"
     if terminal:
         path = path.parent.with_name("pending") / path.name
@@ -871,6 +881,9 @@ def _move_claimed_pending_request(source: Path, target: Path, payload: dict | No
     """提交脏行后只持原投影写锁完成 rename，防止维护方重新发布旧正文。
 
     返回 False 表示投影锁忙、索引留给维护车道补登（陈旧行），派发窗口据此收缩。"""
+    if kept_files.active_ref(source) is not None:
+        kept_files.move(source, target, durable=False)
+        return True
     from .io import release_moved_lock_sidecar
 
     committed = moved = False
@@ -916,6 +929,9 @@ def _move_claimed_pending_request(source: Path, target: Path, payload: dict | No
 #   原样的请求用。
 # 函数用途: 领取失败后不留登记地把请求放回排队目录。
 def put_back_unclaimed_request(processing: Path, pending: Path) -> None:
+    if kept_files.active_ref(processing) is not None:
+        kept_files.move(processing, pending, durable=False)
+        return
     processing.replace(pending)
     _wake_ready_dirty(pending.parent)
 
@@ -943,6 +959,15 @@ def move_pending_request(
         and target.parent.parent.name == "requests"
         and source.parent == target.parent.with_name("processing")
     )
+    if kept_files.active_ref(source) is not None or kept_files.active_ref(target) is not None:
+        kept_files.move(source, target, durable=False)
+        if payload is not None and payload.get("id") == target.stem and is_requeue:
+            from .inbox_fairness import track_gateway_inbox_requeue
+
+            root = target.parents[2]
+            policy = inbox_paths.inbox_policy if inbox_paths is not None and inbox_paths.root == root else None
+            track_gateway_inbox_requeue(gateway_paths_from_root(root, inbox_policy=policy), payload)
+        return None
     if coalesce and is_requeue and (_in_coalesce_scope(target.parent) or _has_ready_waker(target.parent)):
         _move_requeue_with_witness(source, target)
         if not _record_in_coalesce_scope(target.parent, target.name):
@@ -1073,6 +1098,10 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
                           deadline: float | None = None,
                           on_deferred: Callable[[ReadyReconcileDeferral], None] | None = None) -> bool:
     """返回是否尚有工作。车道可给出单调时钟截止点和锁外延期回执。"""
+    if kept_files.active_dir(inbox) is not None:
+        if on_settled is not None:
+            on_settled(time.time() + 300.0)
+        return False
     if stale_names:
         enqueue_coalesced_ready_names(inbox, stale_names, wake=False)
     else:
@@ -1634,6 +1663,8 @@ class PendingReadyRecheck:
 
     def step(self, inbox: Path, page: ReadySelection, *, now: float,
              include_pins: bool, moved: frozenset[str] = frozenset()) -> ReadySelection:
+        if kept_files.active_dir(inbox) is not None:
+            return page
         from .request_worker import request_conversation_key
 
         stamp = _inbox_stamp(inbox)
@@ -1849,11 +1880,76 @@ def _rechecked_conversation_pins(inbox: Path, conversations: set[str], *,
     ) for name, stamp, rank, queued, conversation, thread, attempt, epoch in rows)
 
 
+def _select_ready_requests_kept(
+    inbox: Path, *, current: float, after: ReadyCursor | None, include_pins: bool,
+) -> ReadySelection:
+    entries = kept_files.list_entries(inbox, "*.json", include_body=True)
+    initial = (-math.inf, -1, -math.inf, "")
+    bound = after.queue if after is not None else initial
+    future_due: float | None = None
+    ready_rows: list[tuple[float, int, float, str, Path, dict]] = []
+    pin_by_conv: dict[str, tuple[int, float, str, ReadyConversationPin]] = {}
+    terminal_dir = inbox.parent / "terminal"
+    for name, mtime_ns, _rev, body in entries:
+        try:
+            payload = json.loads(body)
+        except (ValueError, UnicodeDecodeError):  # absent: malformed pending JSON skipped by ready selector
+            continue
+        if not isinstance(payload, dict):
+            continue
+        path = inbox / name
+        stamp = f"kept:{mtime_ns}"
+        terminal_missing = not kept_files.exists(terminal_dir / name)
+        rank, queued, _owner = _ready_order(path, payload, stamp)
+        if include_pins:
+            conv = str(payload.get("conversation_id") or payload.get("session_id") or "").strip()
+            if conv:
+                pin = _ready_conversation_pin(path, payload, conv)
+                if pin is not None:
+                    prev = pin_by_conv.get(conv)
+                    cand_key = (rank, queued, name)
+                    if prev is None or cand_key < prev[:3]:
+                        pin_by_conv[conv] = (*cand_key, pin)
+        if _history_dependency_waiting(payload) and terminal_missing:
+            continue
+        _bkey, _bkind, _brev, retry_deadline = payload_provider_backoff_fields(payload)
+        due = max(0.0, float(retry_deadline or 0.0))
+        if due > current:
+            future_due = due if future_due is None else min(future_due, due)
+            continue
+        key = (due, rank, queued, name)
+        if bound is not None and key <= bound:
+            continue
+        ready_rows.append((due, rank, queued, name, path, payload))
+    ready_rows.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    has_more = len(ready_rows) > _PAGE
+    page_rows = ready_rows[:_PAGE]
+    next_bound = page_rows[-1][:4] if has_more else None
+    blocked: set[str] = set()
+    pins: list[ReadyConversationPin] = []
+    if include_pins and pin_by_conv:
+        seen_convs: set[str] = set()
+        for _due, _rank, _queued, name, _path, payload in page_rows:
+            conv = str(payload.get("conversation_id") or payload.get("session_id") or "").strip()
+            pin_entry = pin_by_conv.get(conv)
+            if pin_entry is not None and pin_entry[2] != name:
+                blocked.add(name)
+                if conv not in seen_convs:
+                    seen_convs.add(conv)
+                    pins.append(pin_entry[3])
+    page_rows.sort(key=lambda item: (item[1], item[2], item[3]))
+    candidates = tuple((path, payload) for _d, _r, _q, _n, path, payload in page_rows)
+    cursor = ReadyCursor(next_bound, None) if next_bound is not None else None
+    return ReadySelection(candidates, cursor is not None, future_due, cursor, (), frozenset(blocked), tuple(pins), ())
+
+
 def select_ready_requests(inbox: Path, *, now: float | None = None,
                           after: ReadyCursor | None = None,
                           include_pins: bool = False, include_dirty: bool = False) -> ReadySelection:
     """只读就绪页。不再跨会话共享供应商退避延迟，仅依据各自请求的到期时间放行。"""
     current = time.time() if now is None else now
+    if kept_files.active_dir(inbox) is not None:
+        return _select_ready_requests_kept(inbox, current=current, after=after, include_pins=include_pins)
     initial = (-math.inf, -1, -math.inf, "")
     bound = after.queue if after is not None else initial
     owner_bound = after.owners if after is not None else initial
@@ -1952,6 +2048,24 @@ def waiting_history_page(inbox: Path, *, after: str = "", limit: int = 8) -> tup
 
     if type(limit) is not int or not 1 <= limit <= _PAGE:
         raise ValueError(f"等待历史的页大小必须在 1 到 {_PAGE} 之间")
+    if kept_files.active_dir(inbox) is not None:
+        entries = kept_files.list_entries(inbox, "*.json", include_body=True)
+        matched: list[tuple[str, Path, dict]] = []
+        for name, _mtime_ns, _rev, body in entries:
+            if after and name <= after:
+                continue
+            try:
+                payload = json.loads(body)
+            except (ValueError, UnicodeDecodeError):  # absent: malformed pending JSON skipped in waiting history page
+                continue
+            if isinstance(payload, dict) and _history_dependency_waiting(payload):
+                matched.append((name, inbox / name, payload))
+                if len(matched) > limit:
+                    break
+        has_more = len(matched) > limit
+        page = matched[:limit]
+        next_after = page[-1][0] if has_more and page else ""
+        return tuple((path, payload) for _name, path, payload in page), next_after
     db_path = _database(inbox)
 
     def _read_waiting_rows(_key):

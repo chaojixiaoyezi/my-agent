@@ -62,11 +62,13 @@ def _move_families():
 
 
 @pytest.mark.parametrize("use_db", [False, True])
-def test_file_and_db_modes_have_identical_behavior(tmp_path, use_db):
+def test_file_and_db_modes_have_identical_behavior(tmp_path, monkeypatch, use_db):
     root = tmp_path / "gw"
     root.mkdir()
     if use_db:
         kept_files.enable_root(root, scope="gateway")
+    else:
+        monkeypatch.setattr(kept_files, "_WRITABLE_PROCESS", False)
     try:
         receipt_path = root / "input_receipts" / "req-1.json"
         marker_path = root / "projection_state" / "terminal_complete" / "req-1.json"

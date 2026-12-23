@@ -34,6 +34,7 @@ from .recovery_pending_index import (
     projection_file_stamp,
     projection_key,
 )
+from ..user_space import kept_files
 from .request_owner_binding import frozen_request_owner
 from .request_ready_schema import initialize_ready_index
 from .request_ready_schema import ready_index_database as _database
@@ -245,6 +246,9 @@ def _empty_hot_spool_at_birth(spool: Path):
 
 def active_spool_is_known_empty(inbox: Path) -> bool:
     """以首次索引写入同一份有界证明确认尚无热请求原件。"""
+    if kept_files.active_dir(inbox) is not None:
+        return (kept_files.count_dir(inbox, "*.json") == 0
+                and kept_files.count_dir(inbox.with_name("processing"), "*.json") == 0)
     return _empty_hot_spool_at_birth(inbox.parent) is not None
 
 
@@ -330,7 +334,8 @@ def adopt_active_requests(db: sqlite3.Connection, requests) -> None:
 @contextmanager
 def processing_active_change(path: Path, payload: dict, *, blocking: bool = True, deadline: float | None = None):
     if (path.suffix != ".json" or path.parent.name != "processing" or path.parent.parent.name != "requests"
-            or not isinstance(payload, dict) or projection_file_stamp(path) != "missing"):
+            or not isinstance(payload, dict) or kept_files.active_ref(path) is not None
+            or projection_file_stamp(path) != "missing"):
         yield
         return
     inbox = path.parent.with_name("pending")
@@ -369,6 +374,8 @@ def _forget_finished(db: sqlite3.Connection, inbox: Path, name: str, *, now: flo
 #   一次，仍忙或出错才交后台并唤醒——普通提交冲突不再每次起一条后台线程或重排一轮全表清理。调用方都不持有本库的锁。
 # 函数用途: 终态提交移除热文件后，把已结束请求从 owner 成员里摘掉，保持读路径 O(在途条目)。
 def forget_finished_active_request(inbox: Path, name: str) -> None:
+    if kept_files.active_dir(inbox) is not None:
+        return
     db_path = _database(inbox)
     try:
         if projection_file_stamp(db_path) == "missing":
@@ -393,10 +400,38 @@ def _forget_finished_once(db_path: Path, inbox: Path, name: str, *, deadline: fl
 # LLM: S5-1b：先非阻塞读一次（无竞争时与原路径相同）；只读打开或查询撞上写者提交、检查点占锁而不可读时，按
 #   _ACTIVE_INDEX_BUSY_READ_WAIT_SECONDS 的绝对截止阻塞重读一次。仍不可读照旧给缺口码，绝不判空闲。
 # 函数用途: 读取若干 owner 分片的成员名与提交前沿；未覆盖时给出缺口诊断码。
+def _kept_active_frontiers(inbox: Path, shards: tuple[str, ...]) -> tuple[str, tuple[int, ...]]:
+    processing = inbox.with_name("processing")
+    t_pending = kept_files.change_token(inbox)
+    t_processing = kept_files.change_token(processing)
+    gen = f"kept:{t_pending}:{t_processing}"
+    seq = t_pending + t_processing
+    return gen, (seq,) * len(shards)
+
+
 def read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int | None = None,
                        include_pending: bool = False, include_cold: bool = False,
                        stop_deadline: float | None = None) -> ActiveShardRead:
     """停止可保留已持久化的旧成员作候选，启动核对前仍保留覆盖缺口。"""
+    if kept_files.active_dir(inbox) is not None:
+        shard_set = set(shards)
+        generation, frontiers = _kept_active_frontiers(inbox, shards)
+        seen: set[str] = set()
+        names: list[str] = []
+        for folder in (inbox, inbox.with_name("processing")):
+            for name, _mtime_ns, _rev, body in kept_files.list_entries(folder, "*.json", include_body=True):
+                if name in seen:
+                    continue
+                try:
+                    payload = json.loads(body)
+                except (ValueError, UnicodeDecodeError):  # absent: malformed active JSON skipped in shard scan
+                    continue
+                if isinstance(payload, dict) and active_request_shard(payload) in shard_set:
+                    seen.add(name)
+                    names.append(name)
+                    if limit is not None and len(names) >= limit:
+                        return ActiveShardRead(tuple(names), frontiers, "", generation=generation)
+        return ActiveShardRead(tuple(names), frontiers, "", generation=generation)
     view = _read_active_shards(inbox, shards, limit=limit, deadline=None, include_pending=include_pending,
                                include_cold=include_cold)
     if stop_deadline is None:
@@ -514,6 +549,8 @@ def _database_missing(error: BaseException, db_path: Path) -> bool:
 #   返回 None 时调用方必须当作前沿已变（不能当作未变）。B5A：连同索引代次一起返回，重建后数值碰巧相等也不算未变。
 # 函数用途: 复读索引代次与若干分片的提交前沿（核读原文件之后的比对用）；读不到返回 None。
 def read_active_frontiers(inbox: Path, shards: tuple[str, ...]) -> tuple[str, tuple[int, ...]] | None:
+    if kept_files.active_dir(inbox) is not None:
+        return _kept_active_frontiers(inbox, shards)
     frontiers = _read_active_frontiers(inbox, shards, deadline=None)
     if frontiers is not None:
         return frontiers
@@ -813,6 +850,8 @@ def _scan_unregistered(inbox: Path, db_path: Path, state: _Pass) -> tuple[int, s
 #   并只在本进程完成一整轮后才让读者认覆盖。wait=False 时步锁被占直接返回 True。
 # 函数用途: 执行一步活动索引重建/修复，返回是否还有剩余工作。
 def reconcile_active_slice(inbox: Path, *, wait: bool = False) -> bool:
+    if kept_files.active_dir(inbox) is not None:
+        return False
     db_path = _database(inbox)
     state = _pass_state(db_path)
     if not state.step_lock.acquire(blocking=wait):
@@ -898,6 +937,8 @@ def reconcile_active_slice(inbox: Path, *, wait: bool = False) -> bool:
 #   （ident 为 None）同样算占位，并发唤醒只合并；start 失败只撤销自己的登记再上抛。
 # 函数用途: 唤醒（必要时启动）该待派发目录对应的活动索引后台分页重建。
 def wake_active_index(inbox: Path) -> None:
+    if kept_files.active_dir(inbox) is not None:
+        return
     key = str(inbox)
     with _STATE_LOCK:
         running = _LANES.get(key)

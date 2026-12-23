@@ -80,6 +80,7 @@ from ..memory_store.lifecycle import (
 )
 from ..owner_scoped_pool import PoolCapacityExceededError
 from ..runtime_errors import DataCorruptionError
+from ..user_space import kept_files
 from ..user_space.approval_mode import read_permission_state
 from ..user_space.home_layout import home_paths
 from ..user_space.owner_resolver import (
@@ -108,7 +109,9 @@ from .execution_target import (
 )
 from .goal_control_service import GoalControlRequest, execute_goal_control_operation
 from .io import (
+    gateway_record_exists,
     gateway_turn_transition,
+    list_gateway_json_files,
     read_json_file_report,
     read_json_snapshot,
     update_json_file_atomic,
@@ -309,7 +312,7 @@ def _active_turn_request_id(active: _GatewayRequestRecord | None) -> str:
     if active.payload.get("execution_turn_id"):
         return str(active.payload["execution_turn_id"])
     linked = active.linked_request
-    if linked is not None and linked.path is not None and linked.path.exists():
+    if linked is not None and linked.path is not None and gateway_record_exists(linked.path):
         return _record_id(linked)
     return _record_id(active)
 
@@ -946,7 +949,7 @@ def _stop_queued_turns(
                     cancelled += 1
                 continue
             path = row.path
-            claimed = not path.exists()
+            claimed = not gateway_record_exists(path)
             if claimed and scope.metadata.get("pending_stop_exact_requeue"):
                 continue
             if claimed:
@@ -2319,12 +2322,15 @@ def _read_processing_activity(paths, scope):
     shards = active_index.status_scope_shards(scope)
     if not shards or scope.resolved_owner is None:
         return (), "STATUS_ACTIVE_INDEX_SCOPE_UNKEYED"
-    try:
-        source = directory_generation(paths.processing)
-        if source is None:
-            return (), ""
-    except OSError:
-        return (), "STATUS_SPOOL_UNREADABLE"
+    if kept_files.active_dir(paths.processing) is not None:
+        source = (0, 0, kept_files.change_token(paths.processing), 0)
+    else:
+        try:
+            source = directory_generation(paths.processing)
+            if source is None:
+                return (), ""
+        except OSError:
+            return (), "STATUS_SPOOL_UNREADABLE"
     # 无法从原件恢复归属的登记项也属于覆盖范围；读失败不能推断当前会话空闲。
     shards = (*shards, "unreadable:", "corrupt:")
     assisted = False
@@ -2348,10 +2354,13 @@ def _read_processing_activity(paths, scope):
             active_index.wake_active_index_after_failure(paths.inbox)
             return (), "STATUS_ACTIVE_INDEX_SHARD_TRUNCATED"
         records, gap = _read_processing_members(paths, scope.resolved_owner, view.names)
-        try:
-            current_source = directory_generation(paths.processing)
-        except OSError:
-            return (), "STATUS_SPOOL_UNREADABLE"
+        if kept_files.active_dir(paths.processing) is not None:
+            current_source = (0, 0, kept_files.change_token(paths.processing), 0)
+        else:
+            try:
+                current_source = directory_generation(paths.processing)
+            except OSError:
+                return (), "STATUS_SPOOL_UNREADABLE"
         if current_source is None or current_source[:2] != source[:2]:
             return (), "STATUS_PROCESSING_SOURCE_CHANGED"
         if active_index.read_active_frontiers(paths.inbox, shards) == (view.generation, view.committed):
@@ -2658,6 +2667,9 @@ def _linked_conversation_task_id(record: _GatewayRequestRecord | None) -> str:
 def _stop_spool_stamps(folders):
     stamps = []
     for folder in folders:
+        if kept_files.active_dir(folder) is not None:
+            stamps.append((0, 0, kept_files.change_token(folder), 0))
+            continue
         try:
             info = folder.lstat()
             if not stat.S_ISDIR(info.st_mode):
@@ -2689,6 +2701,15 @@ def _stop_spool_inventory(folders, limit, *, require_same_directories=False, con
         for folder in folders:
             if folder_names is not None:
                 folder_names.append(set())
+            if kept_files.active_dir(folder) is not None:
+                for index, name in enumerate(kept_files.listing(folder, "*.json")):
+                    if index >= limit:
+                        complete = False
+                        break
+                    names.setdefault(name, folder / name)
+                    if folder_names is not None:
+                        folder_names[-1].add(name)
+                continue
             try:
                 with os.scandir(folder) as entries:
                     for index, entry in enumerate(entries):
@@ -3007,7 +3028,7 @@ def _matching_requests(folder: Path, scope: GatewayControlScope) -> list[_Gatewa
     frozen = allowed_stop_request_ids()
     if frozen is None:
         try:
-            paths = list(folder.glob("*.json"))
+            paths = list_gateway_json_files(folder)
         except OSError:
             return records
     else:
@@ -3256,7 +3277,7 @@ def _load_open_exact_turn(
     except DataCorruptionError:
         # 终态未知按原回合不可用返回，不能向旧执行重新投递输入。
         return None
-    if record.path is None or not record.path.exists():
+    if record.path is None or not gateway_record_exists(record.path):
         return None
     report = read_json_file_report(record.path, context="gateway.control.exact_turn.read")
     if report.load_error is not None or not report.payload:
@@ -3432,7 +3453,7 @@ def _exact_gateway_turn_lifecycle_locked(
     if terminal_exists:
         return _validated_exact_turn_file_state(terminal_path, scope, turn_id, "terminal")
     processing_path = paths.processing / f"{turn_id}.json"
-    if processing_path.is_file():
+    if gateway_record_exists(processing_path):
         report = read_json_file_report(
             processing_path,
             context="gateway.control.receipt_processing.read",
@@ -3444,11 +3465,11 @@ def _exact_gateway_turn_lifecycle_locked(
             return "unknown"
         return "active" if _request_accepts_active_input(record) else "terminal"
     inbox_path = paths.inbox / f"{turn_id}.json"
-    if inbox_path.is_file():
+    if gateway_record_exists(inbox_path):
         return _validated_exact_turn_file_state(inbox_path, scope, turn_id, "recoverable")
     for folder in (paths.done, paths.failed):
         archive_path = folder / f"{turn_id}.json"
-        if archive_path.is_file():
+        if gateway_record_exists(archive_path):
             return _validated_exact_turn_file_state(archive_path, scope, turn_id, "terminal")
     return "unknown"
 
@@ -3566,11 +3587,11 @@ def _linked_request_target_state(linked: _GatewayRequestRecord, task_id: str) ->
     """Classify a claimed foreground turn without conflating handoff with corruption."""
     if linked.path is None:
         return "unavailable"
-    if not linked.path.exists():
+    if not gateway_record_exists(linked.path):
         return "retired"
     report = read_json_file_report(linked.path, context="gateway.control.linked_request.read")
     if report.load_error is not None or not report.payload:
-        return "retired" if not linked.path.exists() else "unavailable"
+        return "retired" if not gateway_record_exists(linked.path) else "unavailable"
     current = _GatewayRequestRecord(linked.path, dict(report.payload))
     matches = (
         _record_id(current) == _record_id(linked)
@@ -4381,7 +4402,7 @@ def _fresh_stop_runtime_binding(
         if not _control_decision_current(decision):
             return None
         # 运输记录可能已在同一请求锁下归档，任务锁内再取当前主执行轮。
-        if not record.path.exists() and gateway_terminal_exists(paths, f"{request_id}.json"):
+        if not gateway_record_exists(record.path) and gateway_terminal_exists(paths, f"{request_id}.json"):
             return None
         report = read_json_file_report(record.path, **({"blocking": False} if frozen_stop_request_delivery() else {}))
         if report.lock_busy and frozen_stop_request_delivery():
@@ -4523,7 +4544,9 @@ def _snapshot_status_record(paths, path, scope, *, processing, thread_id=""):
     if (_request_is_detached(record)
             or state not in (("processing", "running", "pending") if processing else ("pending",))):
         return None, True
-    if processing and (paths.terminal / path.name).is_file():
+    from .io import gateway_record_exists
+
+    if processing and gateway_record_exists(paths.terminal / path.name):
         return None, True
     return record, True
 
@@ -4536,6 +4559,10 @@ _STATUS_ACTIVE_INDEX_READ_ATTEMPTS_COUNT = 2
 #   Python 3.14 的 Path.exists() 把这类错误也当成不存在，不能用来证明“没有在途请求”。
 # 函数用途: 判断一个热目录是否确定不存在：True 不存在、False 存在、None 无法判定。
 def _spool_folder_absent(path) -> bool | None:
+    if kept_files.active_dir(path) is not None:
+        return False
+    if kept_files.active_ref(path) is not None:
+        return not kept_files.exists(path)
     try:
         os.lstat(path)
     except (FileNotFoundError, NotADirectoryError):
@@ -5521,12 +5548,14 @@ def _recent_progress(paths: GatewayPaths, request_id: str) -> str:
 # LLM: 尾部读取以字节数限制，防止 /status 把无界流文件全部载入内存。
 # 函数用途:读取进度文件末尾至多 64 KiB 的 JSON 行。
 def _tail_json_rows(path: Path, max_bytes: int = 64 * 1024) -> list[dict[str, object]]:
-    from .progress_reader import snapshot_inmem_chunk_for_path
+    from ..user_space import kept_files
 
-    inmem = snapshot_inmem_chunk_for_path(path)
-    if inmem is not None:
-        body = inmem[0]
-        size = len(body)
+    if kept_files.active_ref(path) is not None:
+        kept_entry = kept_files.read_with_stat(path)
+        if kept_entry is None:
+            return []
+        body, info = kept_entry
+        size = info.st_size
         data = body[max(0, size - max_bytes):]
     else:
         try:

@@ -59,16 +59,28 @@ def durable_writer_options(phase: str) -> dict:
 
 def sync_moved_source(source: Path) -> None:
     """目标目录已经同步。确认同一次跨目录 rename 从源目录实际删除了旧目录项。"""
+    from ..user_space import kept_files
+
+    if kept_files.active_ref(source) is not None:
+        return
     _sync_parent_directory(source)
 
 
 def reaffirm_durable_commit(path: Path, phase: str) -> None:
     """原写者退出后，只同步已核对的同一规范文件，不再执行业务。"""
+    from ..user_space import kept_files
+
+    if kept_files.active_ref(path) is not None:
+        return
     _sync_path(path, phase, data_already_synced=False)
 
 
 def _sync_path(path: Path, phase: str, *, data_already_synced: bool) -> None:
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    from ..user_space import kept_files
+
+    if kept_files.active_ref(path) is not None:
+        return
+    fd = os.open(path, os.O_RDONLY | (os.__dict__.get("O_NOFOLLOW") or 0))
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:

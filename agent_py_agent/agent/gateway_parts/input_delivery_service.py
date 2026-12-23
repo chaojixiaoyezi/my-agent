@@ -42,6 +42,7 @@ from ..conversation.task_state import conversation_task_link_is_terminal
 from ..plugin_host.errors import HostAPIError
 from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from ..runtime_errors import DataCorruptionError, RecoverableRuntimeError, runtime_error_report
+from ..user_space import kept_files
 from ..user_space.local_user_store import LocalUserStore
 from ..user_space.storage_lanes import STORAGE_LANE_SLICE_MS
 from .input_turn_retention import turn_ref_birth
@@ -54,6 +55,7 @@ from .io import (
     bind_gateway_http_effect_reference,
     gateway_cleanup_deadline,
     gateway_post_action_commit_scope,
+    gateway_record_exists,
     gateway_request_deadline_scope,
     gateway_request_remaining_seconds,
     gateway_response_path,
@@ -260,7 +262,7 @@ def _read_input_receipt_report(paths, path, *, blocking: bool = True, snapshot_o
         options.update(blocking=False, deadline=deadline)
     report = reader(path, context="gateway.input_receipt.read", **options)
     if ((report.load_error is None or isinstance(report.source_error, FileNotFoundError))
-            and not report.lock_busy and not report.payload and not path.exists()):
+            and not report.lock_busy and not report.payload and not gateway_record_exists(path)):
         from .runtime_file_retention import lookup_runtime_file
         archive_deadline = deadline if archive_wait_deadline is None else (
             archive_wait_deadline if deadline is None else min(deadline, archive_wait_deadline))
@@ -322,7 +324,7 @@ def load_or_prepare_gateway_input_request_locked(
     report = _read_input_receipt_report(paths, path, archive_wait_deadline=_admission_archive_wait_deadline())
     _raise_for_input_read_report(report, "gateway input receipt is unreadable")
     if not report.payload:
-        if path.exists():
+        if gateway_record_exists(path):
             raise _receipt_corruption(
                 "gateway input receipt is empty or invalid",
                 "INPUT_RECEIPT_EMPTY",
@@ -447,7 +449,7 @@ def read_gateway_input_receipt(
     report = _read_input_receipt_report(paths, path, **read_options)
     _raise_for_input_read_report(report, "gateway input receipt is unreadable")
     if not report.payload:
-        if path.exists():
+        if gateway_record_exists(path):
             raise _receipt_corruption(
                 "gateway input receipt is empty or invalid",
                 "INPUT_RECEIPT_EMPTY",
@@ -910,11 +912,11 @@ def reconcile_gateway_input_request(
 def _terminal_request_without_hot(paths: GatewayPaths, request_id: str) -> bool:
     name = f"{request_id}.json"
     inbox, processing = paths.inbox / name, paths.processing / name
-    if inbox.is_file() or processing.is_file():
+    if gateway_record_exists(inbox) or gateway_record_exists(processing):
         return False
     # 终态未知向原输入对账错误上报，不能返回 False 触发重新排队或投递。
     # 找到终态后复核热区，覆盖归档查询期间出现热请求的情况。
-    return gateway_terminal_exists(paths, name) and not inbox.is_file() and not processing.is_file()
+    return gateway_terminal_exists(paths, name) and not gateway_record_exists(inbox) and not gateway_record_exists(processing)
 
 
 # LLM: 调用方持原输入锁并已核canonical摘要；只有原guidance确认consumed才写消费，拒绝/缺失仍保终态未知。
@@ -1096,6 +1098,8 @@ def _receipt_failure_stamp_from(status: os.stat_result | None) -> tuple[int, int
 # LLM: 周期对账每条回执只取这一次 stat：失败计数指纹、已消费与已物化快速路径都复用它；文件缺失单独标出。
 # 函数用途: 取一次回执 stat，返回（stat 结果或 None，是否文件缺失）。
 def _receipt_stat(path: Path) -> tuple[os.stat_result | None, bool]:
+    if kept_files.active_ref(path) is not None:
+        return None, not kept_files.exists(path)
     try:
         return path.stat(), False
     except FileNotFoundError:
@@ -1111,6 +1115,9 @@ def _receipt_stat(path: Path) -> tuple[os.stat_result | None, bool]:
 def _hot_area_stamp(paths: GatewayPaths) -> tuple | None:
     stamps = []
     for folder in (paths.inbox, paths.processing):
+        if kept_files.active_dir(folder) is not None:
+            stamps.append((0, 0, kept_files.change_token(folder), 0))
+            continue
         try:
             info = folder.stat()
         except OSError:
@@ -2306,7 +2313,7 @@ def _gateway_turn_lifecycle_locked(paths: GatewayPaths, target_turn_id: str) -> 
         )
         return "terminal" if report.load_error is None and report.payload else "unknown"
     processing = paths.processing / f"{turn_id}.json"
-    if processing.exists():
+    if gateway_record_exists(processing):
         report = read_json_file_report(processing, context="gateway.input_target.processing")
         if report.load_error is not None or not report.payload:
             return "unknown"
@@ -2321,7 +2328,7 @@ def _gateway_turn_lifecycle_locked(paths: GatewayPaths, target_turn_id: str) -> 
             return "live"
         return "terminal"
     inbox = paths.inbox / f"{turn_id}.json"
-    if inbox.exists():
+    if gateway_record_exists(inbox):
         report = read_json_file_report(inbox, context="gateway.input_target.inbox")
         return "recoverable" if report.load_error is None and report.payload else "unknown"
     return "unknown"
@@ -2331,18 +2338,26 @@ def _gateway_turn_lifecycle_locked(paths: GatewayPaths, target_turn_id: str) -> 
 # LLM: 原last_name仅定位；有界共享维护核实规范consumed后CAS确认，原页仍交consumer；不借cursor结算或改其writer来源。
 #   已有逐行确认的普通consumer在其原读序中确认；冻结C consumer仍由本共享入口维护，不重复提前读整个普通页。
 # 函数用途: 从pending部分索引领取有界回执页，按原持久位置避免新前缀饿死旧积压。
+_KEPT_RECONCILE_CURSORS: dict[str, dict[str, Any]] = {}
+
+
 def _reconcile_receipt_paths(paths: GatewayPaths, *, limit: int) -> tuple[Path, ...]:
     _receipt_page_versions.set(None)
     receipt_dir = paths.root / "input_receipts"
-    if not receipt_dir.is_dir() or limit <= 0:
+    kept_active = kept_files.active_dir(receipt_dir) is not None
+    if (not kept_active and not receipt_dir.is_dir()) or limit <= 0:
         return ()
-    cursor_path = receipt_dir / "state" / "reconcile_cursor.json"
     deadline = gateway_cleanup_deadline()
     check_io_deadline(deadline)
-    report = read_json_snapshot(cursor_path, context="gateway.input_reconcile_cursor.read", deadline=deadline)
-    check_io_deadline(deadline)
-    _raise_for_input_read_report(report, "gateway input reconcile cursor is unreadable")
-    previous = report.payload.get("last_name", "")
+    if kept_active:
+        with _RECEIPT_DIR_CACHE_LOCK:
+            previous = _KEPT_RECONCILE_CURSORS.get(str(paths.root), {}).get("last_name", "")
+    else:
+        cursor_path = receipt_dir / "state" / "reconcile_cursor.json"
+        report = read_json_snapshot(cursor_path, context="gateway.input_reconcile_cursor.read", deadline=deadline)
+        check_io_deadline(deadline)
+        _raise_for_input_read_report(report, "gateway input reconcile cursor is unreadable")
+        previous = report.payload.get("last_name", "")
     if (not isinstance(previous, str) or previous and
             ("/" in previous or "\\" in previous or not previous.endswith(".json"))):
         raise _receipt_corruption("gateway input reconcile cursor has an invalid last_name",
@@ -2362,6 +2377,8 @@ def _reconcile_receipt_paths(paths: GatewayPaths, *, limit: int) -> tuple[Path, 
 # LLM: 目录失踪/拒读不使用旧投影；原glob仍决定读取错误语义，ctime和inode捕捉同名替换。
 # 函数用途: 读取回执目录的设备/inode/mtime/ctime结构指纹，不stat每条回执。
 def _receipt_directory_stamp(directory: Path) -> tuple[int, int, int, int] | None:
+    if kept_files.active_dir(directory) is not None:
+        return 0, 0, kept_files.change_token(directory), 0
     try:
         st = directory.stat()
     except OSError:
@@ -2406,6 +2423,13 @@ def _cached_receipt_candidates(directory: Path, *, after: str = "", limit: int =
 # LLM: 保存调用方最后扫描的回执位置，崩溃可重复扫描幂等批次；位置不代表业务已结算，不能跳过本批未扫描行。
 # 函数用途: 在批次退出或原producer安全点，原子保存下一轮回执扫描起点。
 def _commit_reconcile_cursor(paths: GatewayPaths, processed_path: Path) -> None:
+    if kept_files.active_dir(paths.root / "input_receipts") is not None:
+        with _RECEIPT_DIR_CACHE_LOCK:
+            _KEPT_RECONCILE_CURSORS[str(paths.root)] = {
+                "last_name": processed_path.name,
+                "updated_at": time.time(),
+            }
+        return
     cursor_path = paths.root / "input_receipts" / "state" / "reconcile_cursor.json"
     write_json_file_atomic(
         cursor_path,

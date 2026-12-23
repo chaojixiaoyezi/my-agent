@@ -38,16 +38,20 @@ from ..conversation.turn_resume_notice import TURN_RESUME_LIMIT_NOTICE, turn_res
 from ..io.bounded_directory import DirectoryCursor
 from ..io.readonly_sqlite import ProjectionReadUnavailableError
 from ..runtime_errors import DataCorruptionError, runtime_error_report
+from ..user_space import kept_files
 from .inbox_fairness import note_inbox_terminal, release_gateway_inbox
 from .io import (
     GATEWAY_REQUEST_FINGERPRINT_SCHEMA,
     _transient_read_failure,
     append_gateway_history_once,
+    discard_active_turn_buffer,
     gateway_cleanup_deadline,
+    gateway_record_exists,
     gateway_request_deadline_scope,
     gateway_response_path,
     gateway_terminal_cleanup_scope,
     gateway_turn_transition,
+    list_gateway_json_files,
     locked_file_transition,
     lookup_gateway_receipt_bytes,
     read_json_file_report,
@@ -156,6 +160,7 @@ class ProcessingRecoveryScan:
 
     def __init__(self) -> None:
         self._cursor = DirectoryCursor()
+        self._kept_iter: Iterator[Path] | None = None
         self._gate = threading.Lock()
         self._closed = False
         self._initial = True
@@ -173,6 +178,7 @@ class ProcessingRecoveryScan:
             self._retry.clear()
             self._confirmations.clear()
             self._confirmation_due.clear()
+            self._kept_iter = None
             self._cursor.close()
 
     def retry(self, path: Path, *, confirmation: _TerminalConfirmationError | None = None) -> bool:
@@ -227,17 +233,29 @@ class ProcessingRecoveryScan:
                     retries -= 1
                     self._retry_turn = False
                 elif not startup or not self._startup_eof:
-                    entry = self._cursor.next_entry(directory)
                     self._initial = False
                     self._retry_turn = True
-                    if entry is None:
-                        self._startup_eof = startup
-                        if not retries:
-                            return
-                    elif entry.name.endswith(".json"):
-                        candidate = directory / entry.name
-                        if candidate not in self._confirmations:
+                    if kept_files.active_dir(directory) is not None:
+                        if self._kept_iter is None:
+                            self._kept_iter = iter(directory / name for name in kept_files.listing(directory, "*.json"))
+                        candidate = next(self._kept_iter, None)
+                        if candidate is None:
+                            self._kept_iter = None
+                            self._startup_eof = startup
+                            if not retries:
+                                return
+                        elif candidate not in self._confirmations:
                             path = candidate
+                    else:
+                        entry = self._cursor.next_entry(directory)
+                        if entry is None:
+                            self._startup_eof = startup
+                            if not retries:
+                                return
+                        elif entry.name.endswith(".json"):
+                            candidate = directory / entry.name
+                            if candidate not in self._confirmations:
+                                path = candidate
                 else:
                     return
             if path is not None:
@@ -268,7 +286,7 @@ def gateway_stale_processing(paths: GatewayPaths, timeout_seconds: int) -> list[
     now = time.time()
     timeout_seconds = max(1, int(timeout_seconds or 1))
     context = _RecoveryContext(now, 0, timeout_seconds, False, None, None, process_lease_observations={})
-    for path in sorted(paths.processing.glob("*.json")):
+    for path in list_gateway_json_files(paths.processing):
         payload_report = read_json_file_report(path, context="gateway.stale_processing.read")
         payload = payload_report.payload
         lease_at = gateway_processing_lease_at(payload, path)
@@ -384,7 +402,7 @@ def recover_gateway_processing_requests_report(
         planned_restart=bool(startup and planned_restart),
     )
     context = replace(context, process_lease_observations={})
-    return _recover_processing_paths(paths, sorted(paths.processing.glob("*.json")), context)
+    return _recover_processing_paths(paths, list_gateway_json_files(paths.processing), context)
 
 
 def recover_gateway_processing_slice(
@@ -1950,10 +1968,15 @@ def _terminal_projection_marker_path(paths: GatewayPaths, request_id: str) -> Pa
 # LLM: 目录时间戳（mtime_ns + 条目大小）只在增删文件时变化，用作稳态节流信号；内容被改写不改目录
 #   时间戳，那种破坏交给低频全量复核。目录缺失返回 None，与"没有终态可扫"等价。
 # 函数用途: 返回终态目录的增删时间戳，供扫描节流比较。
+_KEPT_TERMINAL_CURSORS: dict[Path, dict] = {}
+
+
 def _terminal_directory_stamp(directory: Path) -> tuple[int, int] | None:
+    if kept_files.active_dir(directory) is not None:
+        return (kept_files.change_token(directory), 0)
     try:
         stat = directory.stat()
-    except OSError:
+    except OSError:  # absent: missing terminal directory yields empty stamp
         return None
     return (int(stat.st_mtime_ns), int(stat.st_size))
 
@@ -1978,18 +2001,23 @@ def _write_terminal_projection_cursor(
     state: _TerminalProjectionCursor, *, blocking: bool = True,
     step: Callable[[str], None] | None = None,
 ) -> None:
+    payload = {
+        "schema_version": "gateway_terminal_projection_cursor.v1",
+        "last_name": state.last_name,
+        "directory_stamp": list(state.directory_stamp) if state.directory_stamp is not None else None,
+        "caught_up": bool(state.caught_up),
+        "settlement_pending": bool(state.settlement_pending),
+        "quarantined": state.quarantined,
+        "full_scan_at": state.full_scan_at,
+        "updated_at": time.time(),
+    }
+    if kept_files.is_enabled(cursor_path.parent.parent, scope="gateway"):
+        with _TERMINAL_RETRY_GATE:
+            _KEPT_TERMINAL_CURSORS[cursor_path] = payload
+        return
     write_json_file_atomic(
         cursor_path,
-        {
-            "schema_version": "gateway_terminal_projection_cursor.v1",
-            "last_name": state.last_name,
-            "directory_stamp": list(state.directory_stamp) if state.directory_stamp is not None else None,
-            "caught_up": bool(state.caught_up),
-            "settlement_pending": bool(state.settlement_pending),
-            "quarantined": state.quarantined,
-            "full_scan_at": state.full_scan_at,
-            "updated_at": time.time(),
-        },
+        payload,
         blocking=blocking,
         write_stage=step,
     )
@@ -2268,19 +2296,23 @@ def _repair_gateway_terminal_projection_page(
     projected = 0
     errors: list[dict] = []
     cursor_path = paths.root / "projection_state" / "terminal_cursor.json"
-    try:
-        cursor_report = read_json_file_report(
-            cursor_path,
-            context="gateway.recovery.terminal_projector.cursor", blocking=index.blocking,
-        )
-    except BlockingIOError:
-        if deadline is None:
-            raise
-        return _terminal_page_deferred(page_report, deadline, contended=True)
-    if cursor_report.lock_busy and deadline is not None:
-        return _terminal_page_deferred(page_report, deadline, contended=True)
-    cursor = cursor_report.payload if cursor_report.load_error is None else None
-    cursor = cursor if isinstance(cursor, dict) else {}
+    if kept_files.is_enabled(paths.root, scope="gateway"):
+        with _TERMINAL_RETRY_GATE:
+            cursor = dict(_KEPT_TERMINAL_CURSORS.get(cursor_path, {}))
+    else:
+        try:
+            cursor_report = read_json_file_report(
+                cursor_path,
+                context="gateway.recovery.terminal_projector.cursor", blocking=index.blocking,
+            )
+        except BlockingIOError:
+            if deadline is None:
+                raise
+            return _terminal_page_deferred(page_report, deadline, contended=True)
+        if cursor_report.lock_busy and deadline is not None:
+            return _terminal_page_deferred(page_report, deadline, contended=True)
+        cursor = cursor_report.payload if cursor_report.load_error is None else None
+        cursor = cursor if isinstance(cursor, dict) else {}
     persisted_name = str(cursor.get("last_name") or "")
     cursor_generation = persisted_name, cursor.get("updated_at")
     with _TERMINAL_RETRY_GATE:
@@ -3446,11 +3478,10 @@ def _publish_gateway_failure_response(
     # 消费者(rich TUI 等)收到即复位, 不依赖 response 文件轮询。
     try:
         from .paths import claimed_request_chunk_path
-        from .progress_reader import is_inmem_gateway_chunk_path
         from .stream_writer import write_chunk_event
 
         chunk_path = claimed_request_chunk_path(request_path, request_id)
-        if is_inmem_gateway_chunk_path(chunk_path) is not None or chunk_path.exists() or chunk_path.parent.exists():
+        if chunk_path.exists() or chunk_path.parent.exists():
             write_chunk_event(
                 chunk_path,
                 {
@@ -3459,7 +3490,7 @@ def _publish_gateway_failure_response(
                     "status": "failed",
                 },
             )
-    except Exception:  # noqa: BLE001 - 终态事件是增强, 失败不影响 recovery 本身
+    except (OSError, ValueError):  # keep: abort chunk event is best-effort and must not block recovery
         pass
     agent = context.get("agent")
     if agent:
@@ -3619,10 +3650,15 @@ def _retire_confirmed_hot_request(paths, path, canonical, payload, *, verify_ide
     if path == canonical:
         return
     try:
-        try:
-            path.lstat()
-        except FileNotFoundError:
-            return
+        is_kept = kept_files.active_ref(path) is not None
+        if is_kept:
+            if not gateway_record_exists(path):
+                return
+        else:
+            try:
+                path.lstat()
+            except FileNotFoundError:  # absent: hot request already removed from disk
+                return
         if verify_identity:
             report = read_json_file_report(path, context="gateway.terminal_archive.hot_request.read")
             if report.load_error is not None and report.source_error is not None:
@@ -3635,8 +3671,12 @@ def _retire_confirmed_hot_request(paths, path, canonical, payload, *, verify_ide
                     and payload.get("execution_attempt_id") and not _terminal_lease_matches(payload, report.payload)):
                 raise DataCorruptionError(f"gateway hot request belongs to a different execution attempt: {canonical.stem}")
         check_io_deadline(gateway_cleanup_deadline())
-        path.unlink(missing_ok=True)
-    except (OSError, DataCorruptionError) as exc:
+        discard_active_turn_buffer(path)
+        if is_kept:
+            kept_files.remove(path)
+        else:
+            path.unlink(missing_ok=True)
+    except (OSError, sqlite3.Error, DataCorruptionError) as exc:
         kind = _TerminalConfirmationDeferred if _transient_read_failure(exc) else _TerminalConfirmationError
         raise kind(canonical, payload, payload.get(TERMINAL_COMMIT_TOKEN), "hot_retirement", exc) from exc
     forget_finished_active_request(paths.inbox, path.name)
@@ -3662,7 +3702,8 @@ def _commit_gateway_terminal_request(
     from .response_renderer import project_gateway_terminal_display
 
     display_source = terminal_payload
-    paths.terminal.mkdir(parents=True, exist_ok=True)
+    if kept_files.active_dir(paths.terminal) is None:
+        paths.terminal.mkdir(parents=True, exist_ok=True)
     canonical = paths.terminal / f"{request_id}.json"
     # 终态未知沿原提交失败路径退出，不能覆盖已封存的唯一终态。
     canonical_exists = gateway_terminal_exists(paths, canonical.name)
@@ -3700,7 +3741,7 @@ def _commit_gateway_terminal_request(
         _report_gateway_side_effect_error("release_gateway_terminal_closeout", request_id, error)
     other_folder = paths.failed if target_dir == paths.done else paths.done
     other_projection = other_folder / f"{request_id}.json"
-    if os.path.lexists(other_projection):
+    if gateway_record_exists(other_projection):
         other_report = read_json_snapshot(
             other_projection, trusted_root=paths.root, context="gateway.terminal_projection.read",
             deadline=gateway_cleanup_deadline(),
@@ -3714,9 +3755,10 @@ def _commit_gateway_terminal_request(
         else:
             repair_incomplete_terminal_projection(paths.root, other_projection, None, duplicate=other_report.payload)
 
-    target_dir.mkdir(parents=True, exist_ok=True)
+    if kept_files.active_dir(target_dir) is None:
+        target_dir.mkdir(parents=True, exist_ok=True)
     projection = target_dir / f"{request_id}.json"
-    if os.path.lexists(projection):
+    if gateway_record_exists(projection):
         projection_report = read_json_snapshot(
             projection, trusted_root=paths.root, context="gateway.terminal_projection.read",
             deadline=gateway_cleanup_deadline(),
@@ -4019,7 +4061,7 @@ def _terminalize_gateway_request_locked(paths, path, target_dir, turn_id, conver
     terminal_payload, settlement = {}, []
     retained = None
     canonical = canonical_path
-    path_exists = path.is_file()
+    path_exists = gateway_record_exists(path)
     request_report = (
         read_json_file_report(
             path,
@@ -4113,7 +4155,7 @@ def _terminalize_gateway_request_locked(paths, path, target_dir, turn_id, conver
         settlement_observation=settlement,
     ):
         terminal_payload = _terminal_gateway_request_payload(turn_id, terminal_payload, terminal_response)
-    if terminal_response is not None and path.is_file():
+    if terminal_response is not None and gateway_record_exists(path):
         write_json_file_atomic(path, terminal_payload, durability="state")
     _finish_gateway_conversation_claim(terminal_payload, turn_id, conversation_store)
     archived = _commit_gateway_terminal_request(
@@ -4310,12 +4352,10 @@ def _same_terminal_response(paths, request_id, left, right) -> bool:
 
 def gateway_terminal_response_projection(paths, request_id, response):
     """流文件位置是由请求和终态目录推导的展示字段。"""
-    from .progress_reader import has_inmem_chunk
-
     projection = dict(response)
     projection.pop("chunk_stream_path", None)
     target = _terminal_chunk_target(paths, request_id, response)
-    if not has_inmem_chunk(paths.root, request_id) and target.is_file():
+    if gateway_record_exists(target):
         projection["chunk_stream_path"] = str(target)
     return projection
 
@@ -4327,6 +4367,13 @@ def _validated_terminal_chunk_target(paths: GatewayPaths, request_id: str, respo
     return target
 
 
+def _unlink_source_chunk_after_commit(source: Path) -> None:
+    try:
+        source.unlink(missing_ok=True)
+    except OSError:  # keep: chunk bytes are already durable in kept_files; cleanup retries on next pass
+        pass
+
+
 def repair_gateway_chunk_projection(
     paths: GatewayPaths,
     request_id: str,
@@ -4334,14 +4381,25 @@ def repair_gateway_chunk_projection(
     *,
     turn_locked: bool = False,
 ) -> Path | None:
-    from .progress_reader import has_inmem_chunk
+    from .stream_writer import close_chunk_stream
 
     deadline = gateway_cleanup_deadline()
     check_io_deadline(deadline)
     source = gateway_chunk_path(paths, request_id)
     target = _validated_terminal_chunk_target(paths, request_id, terminal_response)
-    if has_inmem_chunk(paths.root, request_id):
-        return None
+    if kept_files.active_ref(target) is not None:
+        close_chunk_stream(source)
+        if not source.is_file():
+            return target if kept_files.exists(target) else None
+        raw = source.read_bytes()
+        existing = kept_files.read_with_stat(target)
+        if existing is not None:
+            if existing[0] != raw:
+                raise DataCorruptionError("gateway chunk projection conflicts with source stream")
+        else:
+            kept_files.write(target, raw, durable=True)
+        kept_files.after_commit(paths.root, lambda: _unlink_source_chunk_after_commit(source))
+        return target
     source_version, target_version = versions = (_chunk_path_version(source), _chunk_path_version(target))
     if source_version is None:
         _forget_chunk_comparison(source, target)

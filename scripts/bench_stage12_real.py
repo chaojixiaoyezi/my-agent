@@ -345,6 +345,12 @@ def populate_owner(source: Path, owner: Path, lab: Path, owner_id: str, deferred
     largest = max(local_store_dirs, default=None, key=lambda path: (path / 'local.db').stat().st_size)
     data = (*DATA, *PROTECTED_DATA) if include_protected else DATA
     paths = [(source / relative, owner / relative) for relative in data if relative not in deferred]
+    for gw_state in (
+        'workspace/runtime/services/gateway/gateway_state.sqlite3',
+        'workspace/runtime/services/gateway/gateway_state.sqlite3-wal',
+    ):
+        if (source / gw_state).is_file():
+            paths.append((source / gw_state, owner / gw_state))
     store_pairs = [] if 'data/local_store' in deferred else [(source / 'data/local_store', owner / 'data/local_store', False)]
     for original in local_store_dirs:
         if original != largest and 'second_workspace_local_store' in deferred:

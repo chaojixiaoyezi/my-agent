@@ -107,6 +107,7 @@ from . import (
     terminal_closeout_due,
     terminal_closeout_intent,
 )
+from ..user_space import kept_files
 from . import logging as side_effect_logging
 from .inbox_fairness import GatewayLaneFairness, gateway_inbox_owner
 from .io import (
@@ -795,9 +796,11 @@ class GatewayInboxScanGate:
 
     @staticmethod
     def _inbox_mtime_ns(inbox: Path) -> int | None:
+        if kept_files.active_dir(inbox) is not None:
+            return kept_files.change_token(inbox)
         try:
             return inbox.stat().st_mtime_ns
-        except OSError:
+        except OSError:  # absent: missing inbox directory yields None mtime
             return None
 
 
@@ -2771,7 +2774,7 @@ def _requeue_owner_capacity(
     transition = request_binding.GatewayActiveTurnTransition(processing_path, request_id, str(request_payload.get("execution_attempt_id") or ""))
     target = paths.inbox / processing_path.name
     with transition.scope("requeue"):
-        if processing_path != paths.processing / f"{request_id}.json" or target.exists():
+        if processing_path != paths.processing / f"{request_id}.json" or io.gateway_record_exists(target):
             raise DataCorruptionError("owner capacity requeue target conflicts with current claim")
 
         # LLM: This updater runs under T then the existing JSON lock; never replace a newer claim, changed owner/prompt or concurrent cancellation.
@@ -2844,6 +2847,11 @@ def _history_preparation_failure_response(context, code):
 
 
 def _execute_claimed_gateway_request_steps(context: _ClaimedGatewayRequestContext, paths: GatewayPaths, timing: dict, expected: tuple, *, park=True):
+    with io.active_turn_buffer_scope(context.processing_path):
+        return (yield from _execute_claimed_gateway_request_steps_body(context, paths, timing, expected, park=park))
+
+
+def _execute_claimed_gateway_request_steps_body(context: _ClaimedGatewayRequestContext, paths: GatewayPaths, timing: dict, expected: tuple, *, park=True):
 
     request_agent, processing_path = context.agent, context.processing_path
     request_payload, request_id = context.request_payload, context.request_id
@@ -3371,17 +3379,23 @@ def _finish_claimed_gateway_request_impl(
         _publish_claimed_gateway_terminal, paths, processing_path, request_id, response,
         conversation_store, execution_agent, epoch_binding, expected_execution_attempt_id, expected_lease_epoch,
     )
-    if retain_intent and expected_execution_attempt_id and expected_lease_epoch:
-        if not _terminal_owner_epoch_current(
-            paths, processing_path, request_id, expected_execution_attempt_id, epoch_binding, lock_turn=False,
-        ):
-            return
-        committed = _retain_and_publish_claimed_terminal(
-            paths, processing_path, request_id, response, expected_execution_attempt_id, expected_lease_epoch, publish,
-            owner_epoch=epoch_binding[1] if epoch_binding is not None else None,
-        )
-    else:
-        committed = publish()
+    tx_scope = (
+        kept_files.transaction(paths.root, scope="gateway", durable=True)
+        if kept_files.is_enabled(paths.root, scope="gateway")
+        else nullcontext()
+    )
+    with tx_scope:
+        if retain_intent and expected_execution_attempt_id and expected_lease_epoch:
+            if not _terminal_owner_epoch_current(
+                paths, processing_path, request_id, expected_execution_attempt_id, epoch_binding, lock_turn=False,
+            ):
+                return
+            committed = _retain_and_publish_claimed_terminal(
+                paths, processing_path, request_id, response, expected_execution_attempt_id, expected_lease_epoch, publish,
+                owner_epoch=epoch_binding[1] if epoch_binding is not None else None,
+            )
+        else:
+            committed = publish()
     if committed is not None:
         _try_retire_settled_turn_locks(paths, request_id, expected_execution_attempt_id,
                                       conversation_store, execution_agent, *committed)
@@ -3523,11 +3537,20 @@ def _try_retire_settled_turn_locks(paths, rid, attempt, store, agent, archive, r
                 return
 
         def read(root, path, limit=1024 * 1024):
+            if kept_files.active_ref(path) is not None:
+                try:
+                    return kept_files.read(path)
+                except FileNotFoundError:  # absent: kept record does not exist
+                    return None
             return read_bytes_beneath(root, path.relative_to(root).parts, require_dir_fd=True, max_bytes=limit)
 
         home = agent.home_paths
-        row = json.loads(read(paths.root, canonical))
-        marker = json.loads(read(paths.root, recovery._terminal_projection_marker_path(paths, rid)))
+        row_bytes = read(paths.root, canonical)
+        marker_bytes = read(paths.root, recovery._terminal_projection_marker_path(paths, rid))
+        if row_bytes is None or marker_bytes is None:
+            return
+        row = json.loads(row_bytes)
+        marker = json.loads(marker_bytes)
         if (row.get("schema_version") != "gateway_terminal_request.v1" or row.get("id") != rid
                 or row.get("turn_phase") != "closed" or row.get("status") not in {"done", "completed", "failed"}
                 or row.get("execution_attempt_id") != attempt or row.get("owner_id", home.owner_id) != home.owner_id
@@ -3552,9 +3575,13 @@ def _try_retire_settled_turn_locks(paths, rid, attempt, store, agent, archive, r
                 or binding.get("gateway_execution_attempt_id") != attempt
                 or (row.get("conversation_runtime") or {}).get("task_id", task) != task):
             return
-        pending = (paths.processing / canonical.name, paths.inbox / canonical.name,
-                   terminal_closeout_intent._path(paths, rid, attempt))
-        if any(read(paths.root, path, 0) is not None for path in pending) or not io.gateway_turn_input_refs_absent(paths, rid):
+        has_pending_intent = (
+            terminal_closeout_intent._read_kept_intent(paths, rid, attempt) is not None
+            if kept_files.is_enabled(paths.root, scope="gateway")
+            else read(paths.root, terminal_closeout_intent._path(paths, rid, attempt), 0) is not None
+        )
+        pending = (paths.processing / canonical.name, paths.inbox / canonical.name)
+        if has_pending_intent or any(read(paths.root, path, 0) is not None for path in pending) or not io.gateway_turn_input_refs_absent(paths, rid):
             return
         root = home.owner_home_dir
         link_bytes = read(root, store.storage.task_path(task))

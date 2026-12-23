@@ -148,6 +148,14 @@ def _live_window_requests(records, scope):
             and ("target_thread_ids" not in scope.metadata or _stop_request_owner_matches(record.payload, scope))]
 
 
+def _hot_spool_generation(folder: Path):
+    from ..user_space import kept_files
+
+    if kept_files.active_dir(folder) is not None:
+        return (0, 0, kept_files.change_token(folder), 0)
+    return directory_generation(folder)
+
+
 def _read_owner_requests(paths, owner, scopes, max_files: int, max_bytes: int):
     if max_files <= 0 or max_bytes <= 0:
         return [], [], "partial"
@@ -159,7 +167,7 @@ def _read_owner_requests(paths, owner, scopes, max_files: int, max_bytes: int):
     if not shards:
         return [], [], "partial"
     folders = (paths.processing, paths.inbox)
-    source = tuple(directory_generation(folder) for folder in folders)
+    source = tuple(_hot_spool_generation(folder) for folder in folders)
     view = read_active_shards(paths.inbox, shards, limit=max_files)
     if view.gap in {"STATUS_ACTIVE_INDEX_MISSING", "STATUS_ACTIVE_INDEX_REBUILDING"}:
         return _read_request_window(paths, max_files, max_bytes)
@@ -190,7 +198,7 @@ def _read_owner_requests(paths, owner, scopes, max_files: int, max_bytes: int):
 
     if not _frontier_matches(paths, shards, view):
         return [], [], "partial"
-    after = tuple(directory_generation(folder) for folder in folders)
+    after = tuple(_hot_spool_generation(folder) for folder in folders)
     if any((left and left[:2]) != (right and right[:2]) for left, right in zip(source, after, strict=True)):
         return [], [], "partial"
     # 未找到的成员可能在点读间反复搬动，只有目录项未变化才能证明它已离开热区。
@@ -225,27 +233,54 @@ def _read_indexed_window(folders, names, remaining: int):
 
 
 def _read_request_record(folder, name: str, remaining: int):
-    raw = read_bytes_beneath(folder, (name,), max_bytes=remaining)
-    if raw is None:
-        return None, remaining
+    from ..user_space import kept_files
+
+    target = folder / name
+    if kept_files.active_ref(target) is not None:
+        kept_entry = kept_files.read_with_stat(target)
+        if kept_entry is None:
+            return None, remaining
+        raw, info = kept_entry
+        if info.st_size > remaining:
+            raise ValueError("active request snapshot exceeds byte budget")
+    else:
+        raw = read_bytes_beneath(folder, (name,), max_bytes=remaining)
+        if raw is None:
+            return None, remaining
     payload = json.loads(raw)
     if not isinstance(payload, dict) or not payload:
         raise ValueError("invalid gateway request snapshot")
-    return _GatewayRequestRecord(folder / name, payload), remaining - len(raw)
+    return _GatewayRequestRecord(target, payload), remaining - len(raw)
 
 
 def _read_request_window(paths, max_files: int, max_bytes: int):
     """活动索引冷启动时，只有两份热目录在有界读取前后均稳定才有完整覆盖。"""
+    from ..user_space import kept_files
+
     count, remaining = 0, max_bytes
     folders = (paths.processing, paths.inbox)
-    before = tuple(directory_generation(folder) for folder in folders)
+    before = tuple(_hot_spool_generation(folder) for folder in folders)
     results = []
     for folder in folders:
         records = []
         results.append(records)
+        if kept_files.active_dir(folder) is not None:
+            names = kept_files.listing(folder, "*.json", limit=max_files + 1)
+            for name in names:
+                count += 1
+                if count > max_files:
+                    return [], [], "partial"
+                try:
+                    record, remaining = _read_request_record(folder, name, remaining)
+                except (OSError, ValueError, RecursionError):  # keep: concurrent move or oversize marks projection partial
+                    return [], [], "partial"
+                if record is None:
+                    return [], [], "partial"
+                records.append(record)
+            continue
         try:
             entries = os.scandir(folder)
-        except FileNotFoundError:
+        except FileNotFoundError:  # absent: uncreated spool folder yields empty window
             continue
         with entries:
             for entry in entries:
@@ -256,12 +291,12 @@ def _read_request_window(paths, max_files: int, max_bytes: int):
                     continue
                 try:
                     record, remaining = _read_request_record(folder, entry.name, remaining)
-                except (OSError, ValueError, RecursionError):
+                except (OSError, ValueError, RecursionError):  # keep: concurrent move or oversize marks projection partial
                     return [], [], "partial"
                 if record is None:
                     return [], [], "partial"
                 records.append(record)
-    if before != tuple(directory_generation(folder) for folder in folders):
+    if before != tuple(_hot_spool_generation(folder) for folder in folders):
         return [], [], "partial"
     return *results, "complete"
 
@@ -314,13 +349,14 @@ def _cursor_source(path, paths, request_id):
         with _request_progress_source(paths, request_id) as source:
             yield source
     else:
-        from .progress_reader import snapshot_inmem_chunk_for_path
+        from ..user_space import kept_files
 
-        inmem = snapshot_inmem_chunk_for_path(path)
-        if inmem is not None:
-            with io.BytesIO(inmem[0]) as handle:
-                yield handle, inmem[1]
-            return
+        if kept_files.active_ref(path) is not None:
+            kept_entry = kept_files.read_with_stat(path)
+            if kept_entry is not None:
+                with io.BytesIO(kept_entry[0]) as handle:
+                    yield handle, kept_entry[1]
+                return
         with _open_chunk_file(path) as handle:
             yield handle, os.fstat(handle.fileno())
 

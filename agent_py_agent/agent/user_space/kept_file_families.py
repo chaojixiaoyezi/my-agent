@@ -5,13 +5,53 @@
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+import json
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal
+from typing import Any, Literal
 
 KeptScope = Literal["user", "gateway"]
+PendingPredicate = Callable[[bytes, Any, str], int]
+
+
+def _always_settled(_body: bytes, _conn: Any, _key: str) -> int:
+    return 0
+
+
+def _always_pending(_body: bytes, _conn: Any, _key: str) -> int:
+    return 1
+
+
+def _is_input_receipt_pending(body: bytes, _conn: Any, _key: str) -> int:
+    try:
+        payload = json.loads(body)
+    except (ValueError, TypeError, UnicodeDecodeError):  # keep: malformed receipt stays pending for recovery
+        return 1
+    if not isinstance(payload, dict):
+        return 1
+    if payload.get("state") == "consumed" and not payload.get("reconcile_error"):
+        return 0
+    return 0 if payload.get("status") in {"delivered", "cancelled", "abandoned", "expired", "failed"} else 1
+
+
+def _is_terminal_request_pending(_body: bytes, conn: Any, key: str) -> int:
+    if conn is None:
+        return 1
+    row = conn.execute(
+        "SELECT body FROM kept_files WHERE family=? AND key=?",
+        ("gateway_terminal_complete", key),
+    ).fetchone()
+    if row is None:
+        return 1
+    try:
+        marker = json.loads(bytes(row[0]))
+    except (ValueError, TypeError, UnicodeDecodeError):  # keep: malformed marker leaves terminal pending
+        return 1
+    if not isinstance(marker, dict):
+        return 1
+    return 1 if marker.get("capability_closeout_pending", False) or marker.get("settlement_pending") else 0
 
 
 def _valid_dir_segment(part: str) -> bool:
@@ -29,6 +69,8 @@ class KeptFileFamily:
     relative_dir: tuple[str, ...]
     filename_suffix: str
     move_group: str | None = None
+    is_pending: PendingPredicate = _always_settled
+    terminal_marker_settles_canonical: bool = False
 
     def __post_init__(self) -> None:
         if not self.name or self.scope not in ("user", "gateway"):
@@ -95,6 +137,7 @@ _DEFAULT_FAMILIES: tuple[KeptFileFamily, ...] = (
         relative_dir=("input_receipts",),
         filename_suffix=".json",
         move_group=None,
+        is_pending=_is_input_receipt_pending,
     ),
     KeptFileFamily(
         name="gateway_terminal_complete",
@@ -102,6 +145,7 @@ _DEFAULT_FAMILIES: tuple[KeptFileFamily, ...] = (
         relative_dir=("projection_state", "terminal_complete"),
         filename_suffix=".json",
         move_group=None,
+        terminal_marker_settles_canonical=True,
     ),
     KeptFileFamily(
         name="gateway_response",
@@ -109,6 +153,58 @@ _DEFAULT_FAMILIES: tuple[KeptFileFamily, ...] = (
         relative_dir=("responses",),
         filename_suffix=".json",
         move_group=None,
+    ),
+    KeptFileFamily(
+        name="gateway_request_pending",
+        scope="gateway",
+        relative_dir=("requests", "pending"),
+        filename_suffix=".json",
+        move_group="gateway_request",
+        is_pending=_always_pending,
+    ),
+    KeptFileFamily(
+        name="gateway_request_processing",
+        scope="gateway",
+        relative_dir=("requests", "processing"),
+        filename_suffix=".json",
+        move_group="gateway_request",
+        is_pending=_always_pending,
+    ),
+    KeptFileFamily(
+        name="gateway_request_terminal",
+        scope="gateway",
+        relative_dir=("requests", "terminal"),
+        filename_suffix=".json",
+        move_group="gateway_request",
+        is_pending=_is_terminal_request_pending,
+    ),
+    KeptFileFamily(
+        name="gateway_request_done",
+        scope="gateway",
+        relative_dir=("requests", "done"),
+        filename_suffix=".json",
+        move_group="gateway_request",
+    ),
+    KeptFileFamily(
+        name="gateway_request_failed",
+        scope="gateway",
+        relative_dir=("requests", "failed"),
+        filename_suffix=".json",
+        move_group="gateway_request",
+    ),
+    KeptFileFamily(
+        name="gateway_chunk_done",
+        scope="gateway",
+        relative_dir=("requests", "done"),
+        filename_suffix=".chunks.jsonl",
+        move_group="gateway_chunk",
+    ),
+    KeptFileFamily(
+        name="gateway_chunk_failed",
+        scope="gateway",
+        relative_dir=("requests", "failed"),
+        filename_suffix=".chunks.jsonl",
+        move_group="gateway_chunk",
     ),
     KeptFileFamily(
         name="user_context_calibration",
@@ -193,14 +289,19 @@ def resolve_kept_path(
         user_root, remainder = user_split
         if len(remainder) >= 2 and remainder[-1] == name:
             dir_parts = remainder[:-1]
+            best_user: KeptFileRef | None = None
             for family in families.values():
                 if family.scope != "user":
                     continue
                 wildcards = family.match_dir_parts(dir_parts)
                 if wildcards is not None and family.matches_name(name):
-                    key = "/".join((*wildcards, name)) if wildcards else name
-                    return KeptFileRef(root=user_root, family=family, key=key)
+                    if best_user is None or len(family.filename_suffix) > len(best_user.family.filename_suffix):
+                        key = "/".join((*wildcards, name)) if wildcards else name
+                        best_user = KeptFileRef(root=user_root, family=family, key=key)
+            if best_user is not None:
+                return best_user
 
+    best_gw: KeptFileRef | None = None
     for family in families.values():
         if family.scope != "gateway":
             continue
@@ -209,17 +310,18 @@ def resolve_kept_path(
             continue
         wildcards = family.match_dir_parts(parts[-(depth + 1):-1])
         if wildcards is not None:
-            root = Path(*parts[:-(depth + 1)])
-            key = "/".join((*wildcards, name)) if wildcards else name
-            return KeptFileRef(root=root, family=family, key=key)
-    return None
+            if best_gw is None or len(family.filename_suffix) > len(best_gw.family.filename_suffix):
+                root = Path(*parts[:-(depth + 1)])
+                key = "/".join((*wildcards, name)) if wildcards else name
+                best_gw = KeptFileRef(root=root, family=family, key=key)
+    return best_gw
 
 
-def resolve_kept_dir_ref(
+def resolve_kept_dirs(
     directory: Path,
     families: Mapping[str, KeptFileFamily] = FAMILIES,
-) -> KeptDirRef | None:
-    """纯路径分量匹配目录，支持单层/多层 '*' 通配段，不做任何系统调用。"""
+) -> tuple[KeptDirRef, ...] | None:
+    """返回匹配同一目录的全部已登记类（如 requests/done 同时含 .json 与 .chunks.jsonl）。"""
     parts = directory.parts
     if len(parts) < 2 or ".." in parts:
         return None
@@ -228,14 +330,18 @@ def resolve_kept_dir_ref(
     if user_split is not None:
         user_root, remainder = user_split
         if remainder:
+            matched_user: list[KeptDirRef] = []
             for family in families.values():
                 if family.scope != "user":
                     continue
                 wildcards = family.match_dir_parts(remainder)
                 if wildcards is not None:
                     prefix = ("/".join(wildcards) + "/") if wildcards else ""
-                    return KeptDirRef(root=user_root, family=family, key_prefix=prefix)
+                    matched_user.append(KeptDirRef(root=user_root, family=family, key_prefix=prefix))
+            if matched_user:
+                return tuple(matched_user)
 
+    matched_gw: list[KeptDirRef] = []
     for family in families.values():
         if family.scope != "gateway":
             continue
@@ -246,8 +352,17 @@ def resolve_kept_dir_ref(
         if wildcards is not None:
             root = Path(*parts[:-depth])
             prefix = ("/".join(wildcards) + "/") if wildcards else ""
-            return KeptDirRef(root=root, family=family, key_prefix=prefix)
-    return None
+            matched_gw.append(KeptDirRef(root=root, family=family, key_prefix=prefix))
+    return tuple(matched_gw) if matched_gw else None
+
+
+def resolve_kept_dir_ref(
+    directory: Path,
+    families: Mapping[str, KeptFileFamily] = FAMILIES,
+) -> KeptDirRef | None:
+    """纯路径分量匹配目录，支持单层/多层 '*' 通配段，不做任何系统调用。"""
+    matched = resolve_kept_dirs(directory, families=families)
+    return matched[0] if matched else None
 
 
 def resolve_kept_dir(

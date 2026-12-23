@@ -30,12 +30,18 @@ _MAX_RECORD_BYTES = 4 * 1024 * 1024
 # LLM: 同一次只读快照不建锁/索引、不跟随链接；上限不截断后冒充完整JSON。
 # 函数用途: 严格读取一份宿主原账，明确区分缺失和损坏。
 def _read_record(paths, parts, *, sealed=False, allow_missing_path=False):
+    from ..user_space import kept_files
+
     try:
         if sealed:
             raw = lookup_gateway_receipt_bytes(paths.root.joinpath(*parts), no_repair=True)
         else:
-            raw = read_bytes_beneath(paths.root, parts, max_bytes=_MAX_RECORD_BYTES,
-                                     require_dir_fd=True, snapshot_retries=2)
+            target = paths.root.joinpath(*parts)
+            if kept_files.active_ref(target) is not None:
+                raw = kept_files.read(target)
+            else:
+                raw = read_bytes_beneath(paths.root, parts, max_bytes=_MAX_RECORD_BYTES,
+                                         require_dir_fd=True, snapshot_retries=2)
     except (OSError, ValueError, DataCorruptionError) as error:
         if not sealed and allow_missing_path and isinstance(error, FileNotFoundError):
             return None

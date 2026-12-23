@@ -201,7 +201,18 @@ _DOMAINS = (
 
 KEPT_FILES_DOMAIN = Domain(
     'kept_files', 'workspace', ('family', 'key'),
-    _paths('gateway', ('input_receipts/<request>.json', 'projection_state/terminal_complete/<request>.json')),
+    _paths('gateway', (
+        'input_receipts/<request>.json',
+        'projection_state/terminal_complete/<request>.json',
+        'responses/<request>.json',
+        'requests/pending/<request>.json',
+        'requests/processing/<request>.json',
+        'requests/terminal/<request>.json',
+        'requests/done/<request>.json',
+        'requests/failed/<request>.json',
+        'requests/done/<request>.chunks.jsonl',
+        'requests/failed/<request>.chunks.jsonl',
+    )),
     refs.RECEIPT, 'original_kept_files',
     ('exact kept file bytes and mtime_ns at original relative paths',),
 )

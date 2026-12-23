@@ -23,15 +23,19 @@ from pathlib import Path
 from typing import Any
 
 from ..common.bounded_read import read_at_most
+from ..common.json_io import serialize_private_json_no_newline
 from ..runtime_errors import DataCorruptionError, RecoverableRuntimeError, runtime_error_report
+from ..user_space import kept_files
 from .inbox_fairness import release_gateway_inbox
 from .io import (
     GATEWAY_REQUEST_FINGERPRINT_SCHEMA,
     GatewayLockDeadlineExpired,
+    gateway_record_exists,
     gateway_request_fingerprint,
     gateway_response_path,
     gateway_turn_transition,
     read_json_file_report,
+    read_json_snapshot,
     release_moved_lock_sidecar,
     write_json_file_atomic,
 )
@@ -116,9 +120,15 @@ class GatewayClaim:
 
 
 def claimed_file_identity(path: Path) -> tuple[int, int, int] | None:
+    if kept_files.active_ref(path) is not None:
+        try:
+            info = kept_files.stat_file(path)
+        except FileNotFoundError:  # absent: kept record missing when sampling claim identity
+            return None
+        return (0, 0, info.revision)
     try:
         source = path.lstat()
-    except OSError:
+    except OSError:  # absent: source file missing or inaccessible when sampling claim identity
         return None
     if not stat.S_ISREG(source.st_mode):
         return None
@@ -343,7 +353,7 @@ def settle_pending_stop_locked(
     if (path.parent != paths.inbox or payload.get("id") != path.stem
             or payload.get("status", "pending") != "pending" or payload.get("cancel_requested") is not True
             or payload.get("turn_phase") != "closing" or payload.get("execution_attempt_id")
-            or (paths.processing / path.name).exists()):
+            or gateway_record_exists(paths.processing / path.name)):
         return False
     if payload.get("conversation_claim") is not None and conversation_store is None:
         # 缺原 owner 的存储时由原停止入口重新解析归属后收口。
@@ -396,7 +406,7 @@ def claim_request(
     # unrelated requests never wait on a shared process-global claim lock.
     with gateway_turn_transition(paths, request_path.stem):
         canonical = paths.terminal / request_path.name
-        if not request_path.exists() or processing_path.exists():
+        if not gateway_record_exists(request_path) or gateway_record_exists(processing_path):
             return None
         options = {} if admission_snapshot is None else {"blocking": False}
         report = read_json_file_report(request_path, context="gateway.claim.request.read", **options)
@@ -454,31 +464,44 @@ def claim_request(
                 not_before = _pending_not_before(pending_payload)
                 if not_before > claim_now and not deadline_expired:
                     return None
-            try:
-                indexed = move_pending_request(request_path, processing_path, pending_payload)
-                claimed_payload = _gateway_claim_payload(paths, report.payload, processing_path)
-                write_json_file_atomic(processing_path, claimed_payload, durability="state")
-                sync_moved_source(request_path)
-            except OSError as exc:
-                _report_gateway_side_effect_error(
-                    "claim_gateway_request",
-                    request_path.stem,
-                    exc,
-                )
+            inbox_released = False
+            if kept_files.is_enabled(paths.root, scope="gateway"):
                 try:
-                    if processing_path.exists() and not request_path.exists():
-                        move_pending_request(processing_path, request_path, report.payload, inbox_paths=paths)
-                        sync_moved_source(request_path)
-                        sync_moved_source(processing_path)
-                except OSError as rollback_exc:
+                    claimed_payload = _gateway_claim_payload(paths, report.payload, processing_path)
+                    claimed_bytes = serialize_private_json_no_newline(claimed_payload, sort_keys=True).encode("utf-8")
+                    with kept_files.transaction(paths.root, scope="gateway", durable=False):
+                        kept_files.move(request_path, processing_path, data=claimed_bytes, durable=False)
+                        inbox_released = release_gateway_inbox(paths, request_path.stem)
+                    indexed = True
+                except (OSError, sqlite3.Error) as exc:
+                    _report_gateway_side_effect_error("claim_gateway_request", request_path.stem, exc)
+                    return None
+            else:
+                try:
+                    indexed = move_pending_request(request_path, processing_path, pending_payload)
+                    claimed_payload = _gateway_claim_payload(paths, report.payload, processing_path)
+                    write_json_file_atomic(processing_path, claimed_payload, durability="state")
+                    sync_moved_source(request_path)
+                except OSError as exc:
                     _report_gateway_side_effect_error(
-                        "rollback_gateway_request_claim",
+                        "claim_gateway_request",
                         request_path.stem,
-                        rollback_exc,
+                        exc,
                     )
-                    if processing_path.exists() and not request_path.exists():
-                        put_back_unclaimed_request(processing_path, request_path)
-                return None
+                    try:
+                        if processing_path.exists() and not request_path.exists():
+                            move_pending_request(processing_path, request_path, report.payload, inbox_paths=paths)
+                            sync_moved_source(request_path)
+                            sync_moved_source(processing_path)
+                    except OSError as rollback_exc:
+                        _report_gateway_side_effect_error(
+                            "rollback_gateway_request_claim",
+                            request_path.stem,
+                            rollback_exc,
+                        )
+                        if processing_path.exists() and not request_path.exists():
+                            put_back_unclaimed_request(processing_path, request_path)
+                    return None
             claim = GatewayClaim(
                 path=processing_path,
                 request_id=str(claimed_payload.get("id") or processing_path.stem),
@@ -491,7 +514,7 @@ def claim_request(
                 source_payload=claimed_payload,
                 contended=indexed is False,
             )
-        if claim is not None and release_gateway_inbox(paths, claim.request_id) is False and not claim.contended:
+        if claim is not None and not inbox_released and release_gateway_inbox(paths, claim.request_id) is False and not claim.contended:
             claim = replace(claim, contended=True)
     if malformed_response is not None:
         from . import request_timeline
@@ -529,11 +552,7 @@ def _terminalize_unreadable_pending(paths: GatewayPaths, request_path: Path) -> 
 
     if request_path != paths.inbox / request_path.name or gateway_terminal_exists(paths, request_path.name):
         return None
-    try:
-        (paths.processing / request_path.name).lstat()
-    except FileNotFoundError:
-        pass
-    else:
+    if gateway_record_exists(paths.processing / request_path.name):
         return None
     identity = claimed_file_identity(request_path)
     if identity is None:
@@ -663,7 +682,7 @@ def archive_request(
     from .logging import _report_gateway_side_effect_error
 
     canonical = paths.terminal / f"{request_id}.json"
-    already_committed = canonical.is_file()
+    already_committed = gateway_record_exists(canonical)
     try:
         terminal_path = terminalize_gateway_request_file(
             paths,
@@ -725,7 +744,7 @@ def _observe_pending_request_payload(paths, request_path, *, payload=None, block
     request_path = Path(request_path)
     result = {'request_id': request_path.stem, 'status': 'pending',
               'reason': 'no_terminal_proof', 'coverage': 'exact'}
-    if (paths.processing / request_path.name).exists():
+    if gateway_record_exists(paths.processing / request_path.name):
         return {**result, 'status': 'protected', 'reason': 'active_processing'}
     if payload is None:
         report = _pending_observation_report(request_path, deadline=deadline)
@@ -795,6 +814,8 @@ def _pending_observation_report(path, *, deadline=None):
     from ..common.json_io import check_io_deadline
     from .io import GatewayJsonReadReport, lookup_gateway_receipt_bytes
     check_io_deadline(deadline)
+    if kept_files.active_ref(Path(path)) is not None:
+        return read_json_snapshot(Path(path), context="gateway.pending.observe", deadline=deadline)
     try:
         try:
             descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)

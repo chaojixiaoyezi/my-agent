@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import threading
 import time
 import uuid
@@ -130,38 +131,137 @@ def publish_gateway_compact_boundary(on_chunk: object, generation: int) -> None:
         writer(generation)
 
 
-# LLM: 仅准备原请求的 chunk 目录；事件文件由首次追加创建，结束后须保留供客户端补读。
+# 活跃请求流描述符表：路径 -> (fd, byte_offset, st_dev, st_ino, generation)，由各自 path_thread_lock 互斥。
+_OPEN_CHUNK_STREAMS: dict[str, tuple[int, int, int, int, str]] = {}
+
+
+def _is_kept_processing_chunk_path(chunk_path: Path) -> bool:
+    if not chunk_path.name.endswith(".chunks.jsonl"):
+        return False
+    parent = chunk_path.parent
+    if parent.name != "processing" or parent.parent.name != "requests":
+        return False
+    from ..user_space import kept_files
+
+    gw_root = parent.parent.parent
+    if not kept_files.is_enabled(gw_root, scope="gateway"):
+        return False
+    kept_files.register_close_hook(close_all_chunk_streams)
+    return True
+
+
+def active_chunk_generation(path: Path, stamp: tuple[object, ...] | None) -> str | None:
+    if stamp is None or len(stamp) < 3:
+        return None
+    entry = _OPEN_CHUNK_STREAMS.get(os.path.abspath(os.fspath(path)))
+    if entry is None:
+        return None
+    _fd, offset, dev, ino, generation = entry
+    if (stamp[0], stamp[1]) == (dev, ino) and int(stamp[2]) <= offset:
+        return generation
+    return None
+
+
+def _open_held_chunk_fd_unlocked(chunk_path: Path) -> tuple[int, int, int, int, str]:
+    flags = (
+        os.O_WRONLY
+        | os.O_APPEND
+        | os.O_CREAT
+        | (os.__dict__.get("O_NOFOLLOW") or 0)
+        | (os.__dict__.get("O_BINARY") or 0)
+    )
+    try:
+        fd = os.open(chunk_path, flags, 0o600)
+    except FileNotFoundError:
+        ensure_private_dir(chunk_path.parent)
+        fd = os.open(chunk_path, flags, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("chunk stream must be a regular file")
+        if os.name != "nt" and stat.S_IMODE(info.st_mode) & 0o077:
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:  # keep: append still proceeds when existing owner cannot fchmod
+                pass
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, int(info.st_size), int(info.st_dev), int(info.st_ino), uuid.uuid4().hex
+
+
+def _write_held_chunk_line_unlocked(chunk_path: Path, raw: bytes) -> int:
+    key = os.path.abspath(os.fspath(chunk_path))
+    entry = _OPEN_CHUNK_STREAMS.get(key)
+    if entry is None:
+        entry = _open_held_chunk_fd_unlocked(chunk_path)
+        _OPEN_CHUNK_STREAMS[key] = entry
+    fd, offset, dev, ino, generation = entry
+    try:
+        written = 0
+        while written < len(raw):
+            step = os.write(fd, raw[written:])
+            if step <= 0:
+                raise OSError("chunk stream write made no progress")
+            written += step
+    except BaseException:
+        _OPEN_CHUNK_STREAMS.pop(key, None)
+        try:
+            os.close(fd)
+        except OSError:  # keep: preserve original write error during broken fd teardown
+            pass
+        raise
+    new_offset = offset + len(raw)
+    _OPEN_CHUNK_STREAMS[key] = (fd, new_offset, dev, ino, generation)
+    return new_offset
+
+
+def close_chunk_stream(chunk_path: Path) -> None:
+    from ..concurrency.lock_order import category_for_path, ordered_lock
+
+    key = os.path.abspath(os.fspath(chunk_path))
+    if key not in _OPEN_CHUNK_STREAMS:
+        return
+    handle = path_thread_lock(chunk_path)
+    with ordered_lock(category_for_path(chunk_path, None), handle.lock, observed_path=chunk_path):
+        entry = _OPEN_CHUNK_STREAMS.pop(key, None)
+    if entry is not None:
+        try:
+            os.close(entry[0])
+        except OSError:  # absent: fd already closed during teardown
+            pass
+
+
+def close_all_chunk_streams(gw_root: Path | None = None) -> None:
+    prefix = os.path.abspath(os.fspath(gw_root)) + os.sep if gw_root is not None else ""
+    targets = [Path(k) for k in list(_OPEN_CHUNK_STREAMS) if not prefix or k.startswith(prefix)]
+    for target in targets:
+        close_chunk_stream(target)
+
+
+# LLM: 仅准备原请求的 chunk 目录；事件文件由首次追加创建，回答期间持续持有句柄，终态收口时写入 kept_files 后删除。
 #   目录缺失时经统一私有原语逐级按 0700 新建（pbfix 口径：中间层同样 0700）；已存在的目录一律不动。
 # 函数用途: 建立流文件所在目录并返回既有路径和创建时刻。
 def open_chunk_stream(chunk_path: Path) -> tuple[Path, float]:
-    from .progress_reader import ensure_inmem_chunk_stream, is_inmem_gateway_chunk_path
-
-    inmem_target = is_inmem_gateway_chunk_path(chunk_path)
-    if inmem_target is not None:
-        ensure_inmem_chunk_stream(*inmem_target)
-        return chunk_path, time.time()
     ensure_private_dir(chunk_path.parent)
     return chunk_path, time.time()
 
 
 # LLM: 公开流事件先经共用凭据净化再落盘，kind/数字/操作身份保持；客户端不得再解析正文猜状态。
-#   追加走私有原语：新文件出生 0600、已有宽权限文件先收紧再追加、缺失目录按 0700 建；
-#   序列化格式与原来逐字节一致（ensure_ascii=False、行尾换行）。
+#   kept 模式下在 requests/processing/<id>.chunks.jsonl 持有单一追加句柄，每事件一次 write，无 .lock、无每次 stat。
 # 函数用途: 追加 typed 流事件；可选谓词在原文件锁后复核，展示故障不改变请求结果。
 def write_chunk_event(chunk_path: Path, payload: dict[str, object], *, still_current: Callable[[], bool] | None = None) -> None:
     from ..common.log_redaction import redact_sensitive_value
     from ..concurrency.lock_order import category_for_path, ordered_lock
-    from .progress_reader import append_inmem_chunk_line, is_inmem_gateway_chunk_path
 
     try:
         line = json.dumps(redact_sensitive_value({"t": time.time(), **payload}), ensure_ascii=False)
-        inmem_target = is_inmem_gateway_chunk_path(chunk_path)
-        if inmem_target is not None:
+        if _is_kept_processing_chunk_path(chunk_path):
             handle = path_thread_lock(chunk_path)
             with ordered_lock(category_for_path(chunk_path, None), handle.lock, observed_path=chunk_path):
                 if still_current is not None and not still_current():
                     return
-                new_offset = append_inmem_chunk_line(inmem_target[0], inmem_target[1], (line + "\n").encode("utf-8"))
+                new_offset = _write_held_chunk_line_unlocked(chunk_path, (line + "\n").encode("utf-8"))
         else:
             committed = [still_current is None]
 
@@ -186,7 +286,7 @@ def write_chunk_event(chunk_path: Path, payload: dict[str, object], *, still_cur
                 offset=chunk_path.stat().st_size if new_offset is None else new_offset,
                 attempt_id=str(payload.get("execution_attempt_id") or ""),
             )
-    except OSError:
+    except OSError:  # keep: display stream I/O failure never aborts canonical turn execution
         pass
 
 
@@ -860,6 +960,7 @@ class BufferedChunkStreamWriter(StreamLiveness):
                     self._thinking_credential_filter.discard()
             if not claim_deferred_closeout(self, close_sinks=True):
                 close_writer_sinks_now(self)
+                close_chunk_stream(self.chunk_path)
 
     # LLM: 在final持久化前刷新宿主事件、等待在途思考落盘并准备已确认显示快照；若跨线程活跃发布或延后收口仍在途则延后prepare_final并在锁外返回complete=False。
     # 函数用途: 给正常提交和延迟补交提供完整过程快照，候选块由最终消息按编号接替，不在在途发布未完时宣称快照complete。

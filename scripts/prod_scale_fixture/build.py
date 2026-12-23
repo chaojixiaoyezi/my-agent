@@ -48,6 +48,7 @@ _GLOB_FAMILIES = {
     "scheduler": ("data/scheduler",),
     "input_receipts": ("input_receipts", "workspace/runtime/services/gateway/input_receipts"),
     "responses": ("responses", "workspace/runtime/services/gateway/responses"),
+    "gateway_state.sqlite3": ("gateway_state.sqlite3", "workspace/runtime/services/gateway/gateway_state.sqlite3"),
     "events-daily": ("events-daily", "local_store/events-daily", "data/local_store/events-daily", "data/events-daily"),
     "event-log": ("local_store/events.jsonl", "data/local_store/events.jsonl", "data/events.jsonl"),
     "files": ("local_store/files", "data/local_store/files", "data/files"),
@@ -60,7 +61,7 @@ _GLOB_FAMILIES = {
     "runs": ("runs",),
 }
 _DB_FAMILIES = {"runtime.db", "local.db"}
-_SINGLE_FILE_FAMILIES = _DB_FAMILIES | {"event-log", "memory.md"}
+_SINGLE_FILE_FAMILIES = _DB_FAMILIES | {"event-log", "memory.md", "gateway_state.sqlite3"}
 
 
 @dataclass(frozen=True)
@@ -148,7 +149,7 @@ def _capture(source: Path, base: Path, families, *, portable: bool, preserve_sta
         initial = source / entry.path
         captured = base / entry.path
         log(f"捕获 {entry.name} {entry.path}")
-        if entry.name in _DB_FAMILIES:
+        if entry.name in _DB_FAMILIES or entry.name == "gateway_state.sqlite3":
             if entry.name == "local.db" and entry.path.parent in body_roots:
                 body_fences.setdefault(entry.path.parent, []).append((initial, _db_source_fence(initial)))
             method = clone_database(initial, captured, portable=portable)
@@ -433,6 +434,23 @@ def build(
                 dest_size = result.stat()
                 detail |= {"files": 1, "logical_bytes": dest_size.st_size,
                            "reported_blocks_bytes": dest_size.st_blocks * 512}
+            elif entry.name == "gateway_state.sqlite3":
+                clone_database(original, result, portable=portable)
+                dest_size = result.stat()
+                with closing(sqlite3.connect(result.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
+                    has_kept = conn.execute(
+                        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='kept_files'"
+                    ).fetchone() is not None
+                    kept_counts = dict(conn.execute(
+                        "SELECT family, COUNT(*) FROM kept_files GROUP BY family"
+                    ).fetchall()) if has_kept else {}
+                detail = {"files": 1, "logical_bytes": dest_size.st_size,
+                          "reported_blocks_bytes": dest_size.st_blocks * 512, "kept_families": kept_counts}
+                for kept_name, family_key in (("gateway_input_receipts", "input_receipts"), ("gateway_responses", "responses")):
+                    rows_count = int(kept_counts.get(kept_name, 0))
+                    if rows_count:
+                        counts_by_owner[entry.owner][family_key] += rows_count
+                        count_by_family[family_key] += rows_count
             elif entry.name == "event-log":
                 lines, bad, _ = _scale_jsonl(original, result, range(scale), remap, historical=False)
                 dest_size = result.stat()
