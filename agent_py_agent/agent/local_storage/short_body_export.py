@@ -164,9 +164,25 @@ def _finish(fd, temp, name, raw):
     os.fsync(fd)
 
 
-def _publish(fd, name, raw, temp, target, updated_at):
-    # 只有登记时缺席的目标走这里。即使中断后暂名已经清掉，仍须按本批产物重读验字节。
+def _publish(fd, name, raw, temp, target, updated_at, *, overwrite=False):
+    # 只有登记时缺席的目标或库有正文需强制以库覆盖的目标走这里。即使中断后暂名已清，仍须重读验字节。
     saved = _stat(fd, temp) if temp else None
+    if overwrite:
+        if target is not None:
+            _require(
+                stat.S_ISREG(target.st_mode)
+                and target.st_uid == os.geteuid()
+                and not target.st_mode & 0o077
+                and target.st_nlink == 1,
+                "NOT_PRIVATE",
+            )
+        if temp is not None:
+            _stage(fd, temp, raw, saved, updated_at)
+            _restore_sidecar(fd, name)
+            os.replace(temp, name, src_dir_fd=fd, dst_dir_fd=fd)
+            os.fsync(fd)
+        _require(_read(fd, name, _stat(fd, name), 1, raw) == raw)
+        return
     if target is None:
         _require(temp, "MISSING")
         _stage(fd, temp, raw, saved, updated_at)
@@ -240,7 +256,8 @@ def _restore_page(conn, store, rows, token, pending, writing, digest, result):
             changed = current != row["version"]
             path = managed_body(store, row)
             raw = None if changed else complete_preview(row)
-            _require(path is not None and (changed or raw is not None or stored_byte_length(conn, row) is not None),
+            db_body_len = None if changed else stored_byte_length(conn, row)
+            _require(path is not None and (changed or raw is not None or db_body_len is not None),
                      "INVENTORY_CHANGED")
             if path.parent not in directories:
                 try:
@@ -262,10 +279,10 @@ def _restore_page(conn, store, rows, token, pending, writing, digest, result):
                          and target.st_nlink == 1 and (fresh or present is not None), "INVENTORY_CHANGED")
             if fresh:
                 _require(present is None, "INTENT_CHANGED")
-                if stamp is not None:
+                if stamp is not None and db_body_len is None:
                     conn.execute("UPDATE maintenance_short_bodies SET present=? WHERE rid=?", (stamp, rid))
                     present = stamp
-            if present is not None:
+            if present is not None and db_body_len is None:
                 _require(present == stamp, "PRESENT_CHANGED")
                 # A pre-existing leaf is never opened or overwritten. Do not claim byte equality
                 # from its size when the legacy short-preview proof does not apply.
@@ -273,7 +290,7 @@ def _restore_page(conn, store, rows, token, pending, writing, digest, result):
                           else inventory.reason_for(target, raw))
                 inventory.note(result, reason, rid)
             else:
-                missing.append((rid, fd, path.name, row, target))
+                missing.append((rid, fd, path.name, row, target, db_body_len is not None))
             # 未改写行保持旧批次的摘要格式；跳过的改写行另绑定当前记录版本。
             evidence = [rid, row["version"].hex(), present]
             if changed:
@@ -282,13 +299,13 @@ def _restore_page(conn, store, rows, token, pending, writing, digest, result):
         page_digest = digest.hexdigest()
         if writing:
             nonce = _intent(conn, token, page_digest, rows, pending)
-        for rid, fd, name, row, target in missing:
+        for rid, fd, name, row, target, overwrite in missing:
             raw = _export_source(conn, row, admitted=True)
             temp = None
             if writing:
                 key = f"{token}:{nonce}:{page_digest}:{rid}".encode()
                 temp = ".export-local-" + hashlib.sha256(key).hexdigest()
-            _publish(fd, name, raw, temp, target, row["updated_at"])
+            _publish(fd, name, raw, temp, target, row["updated_at"], overwrite=overwrite)
             result["restored"] += 1
 
 
@@ -343,14 +360,31 @@ def _run(conn, store, token, epoch, verify_only, lowered, cleanup):
     receipt = json.loads(_read_local_state(conn, _EXPORT_KEY) or "{}")
     _require(lowered and receipt.get("token") == token and "complete" in receipt, "INTENT_CHANGED")
     _require(_read_local_state(conn, SHORT_BODY_CURSOR) == saved, "INVENTORY_CHANGED")
+    # 只清理本次清单中已确认原样导回、且降代后未被前台改写的记录正文，避免误删降代后新写进库的正文。
+    has_body = conn.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ls_body'",
+    ).fetchone() is not None
+    has_rev = conn.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ls_body_revision'",
+    ).fetchone() is not None
+    if has_body or has_rev:
+        exported_ids: list[str] = []
+        for mrow in conn.execute(
+            "SELECT i.version, r.id, r.content_path, r.content_hash, r.content_preview, r.created_at, r.updated_at "
+            "FROM maintenance_short_bodies i LEFT JOIN records r ON r.rowid = i.rid"
+        ).fetchall():
+            if mrow["id"] is not None and inventory.version(mrow) == mrow["version"]:
+                exported_ids.append(mrow["id"])
+        for chunk_start in range(0, len(exported_ids), 256):
+            chunk = exported_ids[chunk_start:chunk_start + 256]
+            marks = ",".join("?" for _ in chunk)
+            if has_body:
+                conn.execute(f"DELETE FROM ls_body WHERE record_id IN ({marks})", chunk)
+            if has_rev:
+                conn.execute(f"DELETE FROM ls_body_revision WHERE record_id IN ({marks})", chunk)
     if inventory.due_layout(conn, cursor):
         conn.execute("DROP TABLE maintenance_short_body_due")
     conn.execute("DROP TABLE maintenance_short_bodies")
-    for body_table in ("ls_body", "ls_body_revision"):
-        if conn.execute(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (body_table,),
-        ).fetchone() is not None:
-            conn.execute(f"DELETE FROM {body_table}")
     conn.execute("DELETE FROM metadata WHERE key IN (?,?)", (SHORT_BODY_CURSOR, _EXPORT_KEY))
     _write_local_state(conn, inventory.CLOSED_KEY, token)
     conn.commit()
@@ -408,7 +442,7 @@ def export_local_store_bodies(db_path: str | Path, *, clear_db_bodies: bool = Fa
                             directories[path.parent] = fd
                         fd = directories[path.parent]
                         target, _ = _observe(fd, path.name)
-                        if target is not None:
+                        if target is not None and stored is None:
                             _require(
                                 stat.S_ISREG(target.st_mode)
                                 and target.st_uid == os.geteuid()
@@ -421,7 +455,10 @@ def export_local_store_bodies(db_path: str | Path, *, clear_db_bodies: bool = Fa
                         temp = ".export-local-" + hashlib.sha256(
                             f"standalone:{nonce}:{row['rowid']}".encode(),
                         ).hexdigest()
-                        _publish(fd, path.name, raw, temp, None, row["updated_at"])
+                        _publish(
+                            fd, path.name, raw, temp, target, row["updated_at"],
+                            overwrite=stored is not None,
+                        )
                         restored += 1
                 after = rows[-1]["rowid"]
             if clear_db_bodies:

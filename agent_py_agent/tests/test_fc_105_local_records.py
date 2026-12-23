@@ -291,7 +291,7 @@ def test_db_first_read_order_and_legacy_txt_fallback(tmp_path: Path, owner_rel: 
 
 
 @pytest.mark.parametrize("owner_rel", OWNERS)
-def test_long_body_digest_immutable_lockless_and_refcounted_cleanup(
+def test_long_body_per_record_lockless_and_own_file_cleanup(
     tmp_path: Path, owner_rel: str,
 ) -> None:
     _, store = _store_for(tmp_path, owner_rel)
@@ -299,40 +299,44 @@ def test_long_body_digest_immutable_lockless_and_refcounted_cleanup(
     long_b = "长正文乙_digest_beta_" + ("乙" * PREVIEW_CHARS)
     sha_a = hashlib.sha256(long_a.encode("utf-8")).hexdigest()
     sha_b = hashlib.sha256(long_b.encode("utf-8")).hexdigest()
-    expected_a = store.files_dir / sha_a[:2] / f"{sha_a}.txt"
-    expected_b = store.files_dir / sha_b[:2] / f"{sha_b}.txt"
 
     r1 = store.upsert_record(source_type="doc", source_id="d1", title="长文1", content=long_a)
-    assert expected_a.is_file()
-    assert expected_a.read_text(encoding="utf-8") == long_a
-    assert r1.content_path == f"files/{sha_a[:2]}/{sha_a}.txt"
+    r1_bucket = hashlib.sha256(r1.id.encode("utf-8")).hexdigest()[:2]
+    expected_r1_a = store.files_dir / r1_bucket / f"{r1.id}.{sha_a[:16]}.txt"
+    assert expected_r1_a.is_file()
+    assert expected_r1_a.read_text(encoding="utf-8") == long_a
+    assert r1.content_path == f"files/{r1_bucket}/{r1.id}.{sha_a[:16]}.txt"
     # 严禁任何 .lock 旁件或路由锁文件
     lock_files = [p for p in _all_files_under(store.root) if ".lock" in p.name and p.is_relative_to(store.files_dir)]
     assert lock_files == []
     assert not (store.root / ".files.dir-routing.json.lock").exists()
 
-    # 相同长正文写第二次：文件名即摘要，写一次不改（inode 不变）
-    ino_before = expected_a.lstat().st_ino
+    # 同内容另一条记录各写各的独立文件，不共用也不引用计数
     r2 = store.upsert_record(source_type="doc", source_id="d2", title="长文2同内容", content=long_a)
-    assert expected_a.lstat().st_ino == ino_before
-    assert r2.content_path == r1.content_path
+    r2_bucket = hashlib.sha256(r2.id.encode("utf-8")).hexdigest()[:2]
+    expected_r2_a = store.files_dir / r2_bucket / f"{r2.id}.{sha_a[:16]}.txt"
+    expected_r2_b = store.files_dir / r2_bucket / f"{r2.id}.{sha_b[:16]}.txt"
+    assert expected_r2_a.is_file()
+    assert r2.content_path == f"files/{r2_bucket}/{r2.id}.{sha_a[:16]}.txt"
+    assert r2.content_path != r1.content_path
 
-    # 删除其中一条引用：共享摘要文件必须保留，另一条仍能完整读取
+    # 删除 r1 只清 r1 自己的文件，r2 文件不受影响
     assert store.delete_record(r1.id) is True
-    assert expected_a.is_file()
+    assert not expected_r1_a.exists()
+    assert expected_r2_a.is_file()
     assert store.get_record(r2.id).content == long_a
     assert [p for p in _all_files_under(store.files_dir) if ".lock" in p.name] == []
 
-    # 长文改另一长文：无其他引用的旧摘要文件清理，切换为新摘要文件
+    # 长文改另一长文：清理自己旧文件，切换为新文件
     r2_b = store.upsert_record(source_type="doc", source_id="d2", title="长文2改", content=long_b)
     assert r2_b.id == r2.id
-    assert not expected_a.exists()
-    assert expected_b.is_file()
+    assert not expected_r2_a.exists()
+    assert expected_r2_b.is_file()
     assert store.get_record(r2.id).content == long_b
 
-    # 长文改短文：迁入 local.db，旧摘要文件清理；再删短文无残留
+    # 长文改短文：迁入 local.db，旧文件清理；再删短文无残留
     r2_short = store.upsert_record(source_type="doc", source_id="d2", title="长文2缩成短文", content="缩回短文_short_now")
-    assert not expected_b.exists()
+    assert not expected_r2_b.exists()
     assert store.get_record(r2_short.id).content == "缩回短文_short_now"
     assert store.delete_record(r2_short.id) is True
     assert store.get_record(r2_short.id) is None
@@ -412,8 +416,12 @@ def test_search_doctor_rebuild_shadow_and_user_delete_parity(tmp_path: Path) -> 
     assert [r.id for r in store.search("parity_long_kw")] == [long_keep.id]
     assert store.missing_content_files() == []
 
-    # TTL 清理：清理过期短文（连同 ls_body）与过期长文，保留仍被 active_long_2 共享的摘要文件
+    # 普通写入路径不建 .derived-records.lock，维护路径按需现建且不因缺锁停在 dormant
+    derived_lock_file = store.db_path.with_name(store.db_path.name + ".derived-records.lock")
+    assert not derived_lock_file.exists()
+    # TTL 清理：清理过期短文（连同 ls_body）与过期长文，同内容活跃记录各自独立文件不受影响
     pruned = store.prune_derived_records(now=time.time(), protected_refs=())
+    assert derived_lock_file.is_file()
     assert set(pruned["deleted_ids"]) == {exp_short.id, exp_long_1.id}
     assert store.get_record(exp_short.id) is None
     with store._connection() as conn:
@@ -474,9 +482,9 @@ def test_export_back_restores_txt_for_1208_readers(tmp_path: Path) -> None:
     )
 
     for rec, expected_bytes in (
-        (s1, "导回短正文一 rollback_1208_one\r\n带换行".encode("utf-8")),
-        (s2_new, "激活后更新短正文 rollback_1208_two_v2".encode("utf-8")),
-        (s3, "激活后新增短正文 rollback_1208_three".encode("utf-8")),
+        (s1, "导回短正文一 rollback_1208_one\r\n带换行".encode()),
+        (s2_new, "激活后更新短正文 rollback_1208_two_v2".encode()),
+        (s3, "激活后新增短正文 rollback_1208_three".encode()),
     ):
         txt_path = store._content_file(rec.id)
         assert txt_path.is_file() and txt_path.read_bytes() == expected_bytes
@@ -487,6 +495,11 @@ def test_export_back_restores_txt_for_1208_readers(tmp_path: Path) -> None:
         source_type="note", source_id="p1", title="独立短文", content="独立导回 plain_1208_kw",
     )
     assert not plain_store._content_file(p_short.id).exists()
+    # 即使磁盘上已有同名陈旧 txt，导回也必须以库内正文覆盖磁盘，绝不跳过
+    stale_txt = plain_store._content_file(p_short.id)
+    stale_txt.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    stale_txt.write_text("stale disk body should be overwritten", encoding="utf-8")
+    stale_txt.chmod(0o600)
     plain_export = short_body_export.export_local_store_bodies(plain_store.db_path, clear_db_bodies=True)
     assert plain_export["restored"] == 1
     assert plain_store._content_file(p_short.id).read_text(encoding="utf-8") == "独立导回 plain_1208_kw"
@@ -600,6 +613,7 @@ def test_log_record_and_batch_upsert_single_tx_and_history_index_batch(
 
     # 3. ensure_thread_history_indexed: 多条会话消息通过 upsert_records 合并落库
     from types import SimpleNamespace
+
     from agent_py_agent.agent.conversation.store import ConversationStore
 
     conv_store = ConversationStore(tmp_path / "conv_batch")

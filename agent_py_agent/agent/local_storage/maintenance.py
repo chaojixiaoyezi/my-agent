@@ -38,7 +38,6 @@ from .body_chunks import (
     BodyReadError,
     SelectedBodyRow,
     empty_body_tables_in,
-    has_body_evidence,
     offline_body_tables_allowed,
     read_stored_body,
     stored_byte_length,
@@ -1726,7 +1725,7 @@ def _fts_managed_path(store, row):
     path = Path(os.path.abspath(store._resolve_content_path(row['content_path'])))
     expected = (store._content_file(record_id), store._legacy_content_file(record_id))
     if (path not in tuple(Path(os.path.abspath(candidate)) for candidate in expected)
-            and not store._is_digest_content_path(path)):
+            and not store._is_long_content_path(record_id, path)):
         raise _FtsRebuildDeferred('fts rebuild deferred: unmanaged body path')
     for directory in {store.files_dir, path.parent}:
         try:

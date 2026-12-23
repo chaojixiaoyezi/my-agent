@@ -53,7 +53,7 @@ from ..common.nofollow_fs import (
     unlink_file_beneath,
     write_text_atomic_beneath,
 )
-from ..common.sharded_dir_routing import confirm_and_mark_legacy_flat_empty, ensure_routing_manifest
+from ..common.sharded_dir_routing import confirm_and_mark_legacy_flat_empty
 from ..settings.defaults import DEFAULT_RETENTION_SCAN_SLICE_ENTRIES
 from .body_chunks import (
     SelectedBodyRow,
@@ -74,7 +74,7 @@ from .short_body_ticket import CLOSED_KEY, EXPORT_KEY, SHORT_BODY_CURSOR, Foregr
 
 _OPEN_BY_DIR_FD = os.open in os.supports_dir_fd
 _UNOBSERVED_BODY_TICKET = object()
-_DIGEST_CONTENT_NAME_RE = re.compile(r"^[0-9a-f]{64}\.txt$")
+_LONG_CONTENT_SUFFIX_RE = re.compile(r"^[0-9a-f]{16}\.txt$")
 
 DERIVED_PRUNABLE_SOURCE_TYPES: frozenset[str] = frozenset({
     "subagent_dispatch", "subagent_work_log", "subagent_channel_probe",
@@ -359,24 +359,29 @@ class _LocalStoreRecordHelpers:
     def _legacy_content_file(self, record_id: str) -> Path:
         return self.files_dir / f"{record_id}.txt"
 
-    def _digest_content_file(self, content_hash: str) -> Path:
+    def _long_content_file(self, record_id: str, content_hash: str) -> Path:
+        ident = str(record_id)
+        if not ident or ident in {".", ".."} or any(char in ident for char in ("/", "\\", "\x00")):
+            raise ValueError("local store record ID must be a single path component")
         if not isinstance(content_hash, str) or len(content_hash) != 64:
             raise ValueError("local store digest must be a 64-char hex sha256")
-        return self.files_dir / content_hash[:2] / f"{content_hash}.txt"
+        bucket = hashlib.sha256(ident.encode("utf-8")).hexdigest()[:2]
+        return self.files_dir / bucket / f"{ident}.{content_hash[:16]}.txt"
 
-    def _is_digest_content_path(self, path: Path) -> bool:
+    def _is_long_content_path(self, record_id: str, path: Path) -> bool:
+        ident = str(record_id)
+        if not ident or ident in {".", ".."} or any(char in ident for char in ("/", "\\", "\x00")):
+            return False
+        expected_bucket = hashlib.sha256(ident.encode("utf-8")).hexdigest()[:2]
         try:
             rel = Path(os.path.abspath(path)).relative_to(Path(os.path.abspath(self.files_dir)))
-        except ValueError:  # absent: 不在 files/ 下的路径不是摘要正文
+        except ValueError:  # absent: 不在 files/ 下的路径不是记录长正文
             return False
-        if len(rel.parts) != 2:
+        if len(rel.parts) != 2 or rel.parts[0] != expected_bucket:
             return False
-        bucket, filename = rel.parts
-        return (
-            len(bucket) == 2
-            and _DIGEST_CONTENT_NAME_RE.fullmatch(filename) is not None
-            and filename.startswith(bucket)
-        )
+        prefix = f"{ident}."
+        filename = rel.parts[1]
+        return filename.startswith(prefix) and _LONG_CONTENT_SUFFIX_RE.fullmatch(filename[len(prefix):]) is not None
 
 
     def _stored_path(self, path: Path) -> str:
@@ -453,17 +458,6 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
         with locked_json_path(path):
             self._write_body_unlocked(path, body)
 
-    def _write_digest_body_if_absent(self, path: Path, body: str) -> None:
-        """内容寻址长正文一次写入不可变：同摘要文件已存在且内容匹配时直接复用，不新建锁文件。"""
-        try:
-            info = path.lstat()
-        except FileNotFoundError:  # absent: 这份内容的摘要文件还没有人写过，下面接着写
-            info = None
-        if info is not None and stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-            with self._open_content(self._stored_path(path)) as handle:
-                if _content_stream_matches(handle, body):
-                    return
-        self._write_body_unlocked(path, body)
 
     # LLM: 正文的原子保存已同步桶内文件；迁移还须在 SQL 提交前同步桶在根中的目录项。
     # 函数用途: 将新桶目录项持久化后再允许提交权威路径。
@@ -502,8 +496,8 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
             content_hash=hashlib.sha256(params.content.encode("utf-8")).hexdigest(),
         )
 
-    # LLM: 短正文(<=PREVIEW_CHARS)直入 local.db 不写磁盘文件；长正文写内容寻址摘要文件，无 .lock 旁车。
-    # 函数用途: 准备记录参数；长正文按摘要路径原子落盘（已存在则复用），短正文零磁盘写入。
+    # LLM: 短正文(<=PREVIEW_CHARS)直入 local.db 不写磁盘文件；长正文按每条记录独立路径原子落盘，无 .lock 旁车。
+    # 函数用途: 准备记录参数；长正文写到本记录桶内独立文件，短正文零磁盘写入。
     def _prepare_record(
         self,
         params: LocalRecordInput,
@@ -515,7 +509,7 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
         cpu = _cpu_prep if _cpu_prep is not None else self._prepare_record_cpu(params)
         is_short = len(params.content) <= PREVIEW_CHARS
         sharded_path = self._content_file(cpu.record_id)
-        content_path = sharded_path if is_short else self._digest_content_file(cpu.content_hash)
+        content_path = sharded_path if is_short else self._long_content_file(cpu.record_id, cpu.content_hash)
         legacy_path = self._legacy_content_file(cpu.record_id)
         old = conn.execute(
             "SELECT created_at, content_path FROM records WHERE id=?", (cpu.record_id,),
@@ -532,7 +526,7 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
             if not has_db_body and os.path.lexists(sharded_path):
                 stale_body_path = sharded_path
         if write_content and not is_short:
-            self._write_digest_body_if_absent(content_path, params.content)
+            self._write_body_unlocked(content_path, params.content)
             if migrate_legacy:
                 self._sync_migrated_bucket()
         now = time.time()
@@ -630,19 +624,14 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
 
             stored_path = str(row["content_path"] or "")
             content_path = self._resolve_content_path(stored_path)
-            is_digest = self._is_digest_content_path(content_path)
-            # 内容寻址摘要文件可能被多条记录共享，提交前绝不擦写；普通老文件保留先擦后删契约。
             bodies = []
             for path in self._record_bodies(clean_id, content_path):
-                if is_digest and os.path.abspath(path) == os.path.abspath(content_path):
-                    continue
                 try:
                     path.lstat()
                 except FileNotFoundError:
                     continue
                 bodies.append(path)
-            self._wipe_record_bodies(bodies)
-            still_referenced = False
+            self._wipe_record_bodies(bodies, record_id=clean_id)
             with self._connection() as conn:
                 conn.execute("PRAGMA secure_delete=ON")
                 if active:
@@ -652,11 +641,6 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
                     _delete_record_fts_row(self, conn, clean_id)
                 delete_stored_body_in(conn, clean_id)
                 conn.execute("DELETE FROM records WHERE id = ?", (clean_id,))
-                if is_digest:
-                    still_referenced = conn.execute(
-                        "SELECT 1 FROM records WHERE content_path = ? LIMIT 1",
-                        (stored_path,),
-                    ).fetchone() is not None
                 self._record_event(
                     conn,
                     "record_deleted",
@@ -669,24 +653,10 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
                 )
                 conn.commit()
             self._unlink_wiped_record_bodies(bodies)
-            if is_digest and not still_referenced:
-                self._scrub_and_unlink_digest_body(content_path)
         checkpoint = getattr(self, "_truncate_redacted_wal", None)
         if callable(checkpoint):
             checkpoint()
         return True
-
-    def _scrub_and_unlink_digest_body(self, path: Path) -> None:
-        """无引用摘要正文在提交后擦空并脱链，不创建 .lock 旁车文件。"""
-        try:
-            path.lstat()
-        except FileNotFoundError:  # absent: 摘要文件已由别的清理删掉，没有要擦的内容
-            return
-        try:
-            self._write_body_unlocked(path, "")
-            self._unlink_body(path)
-        except OSError:  # keep: 记录已经提交；没人引用的正文由保留期清理再删，不改报这次写入失败
-            pass
 
     # LLM: 调用方已持派生记录锁；无SQL行时只检查规范单组件ID对应的分桶与旧平铺正文，不相信外部路径；擦除失败向上传递以便恢复重试。
     # 函数用途: 在已持派生锁内擦除原canonical孤立正文，失败保原异常与恢复事实。
@@ -703,10 +673,13 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
         self._unlink_wiped_record_bodies(bodies)
         return True
 
-    def _wipe_record_bodies(self, bodies: Collection[Path]) -> None:
-        # 先擦除明文；后续 unlink 失败也只会留下空文件。
+    def _wipe_record_bodies(self, bodies: Collection[Path], *, record_id: str | None = None) -> None:
+        # 先擦除明文；后续 unlink 失败也只会留下空文件。长正文路径无 .lock 旁件，直接无锁擦空。
         for path in bodies:
-            self._write_body_locked(path, "")
+            if record_id is not None and self._is_long_content_path(record_id, path):
+                self._write_body_unlocked(path, "")
+            else:
+                self._write_body_locked(path, "")
 
     def _unlink_wiped_record_bodies(self, bodies: Collection[Path]) -> None:
         for path in bodies:
@@ -930,6 +903,8 @@ class _DerivedPrunePlan:
     body_prefixes: tuple[str, ...] = ()
 
     def for_store(self, store):
+        # 维护路径按需建出派生锁门，使后续普通写入自动参与协调；正常单写/批写仍不建旁件。
+        _ensure_derived_mutation_lock_file(store)
         # 不遍历全户引用，不改 ID、旧签名或跨库差分。
         return replace(self, body_prefixes=_body_prefixes(store)) if self.protected_sources else self
 
@@ -1044,6 +1019,32 @@ def _derived_lock_path(store):
     return store.db_path.with_name(store.db_path.name + ".derived-records")
 
 
+def _ensure_derived_mutation_lock_file(store) -> None:
+    lock_path = _derived_lock_path(store)
+    lock_file = lock_path.with_name(lock_path.name + ".lock")
+    if os.path.lexists(lock_file) or not lock_path.parent.is_dir():
+        return
+    rw_lock = _weak_lock_for(
+        _DERIVED_RW_LOCKS_GUARD,
+        _DERIVED_RW_LOCKS,
+        Path(os.path.abspath(lock_path)),
+        _DerivedMutationRWLock,
+    )
+    with rw_lock.exclusive(blocking=True):
+        if os.path.lexists(lock_file):
+            return
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(lock_file, flags, 0o600)
+        except FileExistsError:  # keep: 并发维护已先建出同名锁门，沿用现有文件
+            return
+        try:
+            if stat.S_IMODE(os.fstat(fd).st_mode) != 0o600:
+                os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+
+
 # 函数用途: 串行化同库派生记录正文写入、删除与TTL清理；upsert 走共享锁（不新建 .lock 文件），删除与清理走排他锁。
 @contextmanager
 def _derived_mutation_lock(store, *, blocking=True, create_file=True):
@@ -1078,8 +1079,8 @@ def _short_body_inventory_active(conn: sqlite3.Connection) -> bool:
 
 def _write_record_in_tx(store, conn, prepared: _PreparedRecord, *, ticket=None, witness=None) -> Path | None:
     """在同一 SQLite 事务内写入 records、ls_body/删除旧库正文、回导清单与 FTS，并返回待提交后清理的无引用旧摘要路径。"""
-    from .maintenance import _fts_managed_write_finish
     from . import short_body_inventory
+    from .maintenance import _fts_managed_write_finish
 
     with local_store_stage("local_store_record_sql_ms"):
         store._upsert_record_row(conn, prepared)
@@ -1113,13 +1114,8 @@ def _write_record_in_tx(store, conn, prepared: _PreparedRecord, *, ticket=None, 
     old_path_str = prepared.old_stored_path
     if old_path_str and old_path_str != prepared.stored_path:
         old_resolved = store._resolve_content_path(old_path_str)
-        if store._is_digest_content_path(old_resolved):
-            still_ref = conn.execute(
-                "SELECT 1 FROM records WHERE content_path = ? LIMIT 1",
-                (old_path_str,),
-            ).fetchone() is not None
-            if not still_ref:
-                return old_resolved
+        if store._is_long_content_path(prepared.record_id, old_resolved):
+            return old_resolved
     return None
 
 
@@ -1147,9 +1143,9 @@ def _upsert_record_serialized(store, params, *, extra_event: tuple[str, dict[str
         )
         locks.enter_context(record_lock.lock)
         _wait_for_local_shadow_fence(store.db_path)
-        digest_path = None if is_short else store._digest_content_file(cpu.content_hash)
-        before = _fts_body_parent_version(digest_path.parent) if (store.fts_available and digest_path is not None) else None
-        stale_digest: Path | None = None
+        long_path = None if is_short else store._long_content_file(cpu.record_id, cpu.content_hash)
+        before = _fts_body_parent_version(long_path.parent) if (store.fts_available and long_path is not None) else None
+        stale_long: Path | None = None
         with store._connection() as conn:
             if ticket:
                 ticket.check_local(store, conn)
@@ -1169,12 +1165,12 @@ def _upsert_record_serialized(store, params, *, extra_event: tuple[str, dict[str
                     )
                     prepared = store._prepare_record(normalized, conn)
             witness = None
-            if before is not None and digest_path is not None:
+            if before is not None and long_path is not None:
                 witness = _fts_managed_write_begin(
-                    conn, digest_path.parent.name, before,
-                    _fts_body_parent_version(digest_path.parent),
+                    conn, long_path.parent.name, before,
+                    _fts_body_parent_version(long_path.parent),
                 )
-            stale_digest = _write_record_in_tx(store, conn, prepared, ticket=ticket, witness=witness)
+            stale_long = _write_record_in_tx(store, conn, prepared, ticket=ticket, witness=witness)
             if extra_event is None:
                 store._record_upsert_event(conn, prepared)
             else:
@@ -1197,14 +1193,12 @@ def _upsert_record_serialized(store, params, *, extra_event: tuple[str, dict[str
                 )
             with local_store_stage("local_store_commit_ms"):
                 conn.commit()
-        for cleanup_path in (prepared.legacy_path, prepared.stale_body_path):
+        for cleanup_path in (prepared.legacy_path, prepared.stale_body_path, stale_long):
             if cleanup_path is not None:
                 try:
                     store._unlink_body(cleanup_path)
                 except OSError:  # keep: 记录已经提交；留下的旧副本在删除记录时按 ID 一并擦除（T8-04）
                     pass
-        if stale_digest is not None:
-            store._scrub_and_unlink_digest_body(stale_digest)
         return store._prepared_record_result(prepared)
 
 
@@ -1238,26 +1232,26 @@ def _upsert_records_batch(store, records: Sequence[LocalRecordInput]) -> list[Lo
             locks.enter_context(record_lock.lock)
         _wait_for_local_shadow_fence(store.db_path)
         prepared_list: list[_PreparedRecord] = []
-        stale_digests: list[Path] = []
+        stale_longs: list[tuple[str, Path]] = []
         with store._connection() as conn:
             if ticket:
                 ticket.check_local(store, conn)
             event_entries: list[tuple[str, str, dict[str, Any]]] = []
             for item, cpu in zip(items, preps):
                 is_short = len(item.content) <= PREVIEW_CHARS
-                digest_path = None if is_short else store._digest_content_file(cpu.content_hash)
-                before = _fts_body_parent_version(digest_path.parent) if (store.fts_available and digest_path is not None) else None
+                long_path = None if is_short else store._long_content_file(cpu.record_id, cpu.content_hash)
+                before = _fts_body_parent_version(long_path.parent) if (store.fts_available and long_path is not None) else None
                 with local_store_stage("local_store_body_write_ms"):
                     prepared = store._prepare_record(item, conn, _cpu_prep=cpu)
                 witness = None
-                if before is not None and digest_path is not None:
+                if before is not None and long_path is not None:
                     witness = _fts_managed_write_begin(
-                        conn, digest_path.parent.name, before,
-                        _fts_body_parent_version(digest_path.parent),
+                        conn, long_path.parent.name, before,
+                        _fts_body_parent_version(long_path.parent),
                     )
                 stale = _write_record_in_tx(store, conn, prepared, ticket=ticket, witness=witness)
                 if stale is not None:
-                    stale_digests.append(stale)
+                    stale_longs.append((prepared.record_id, stale))
                 prepared_list.append(prepared)
                 event_entries.append((
                     "record_upserted",
@@ -1273,6 +1267,7 @@ def _upsert_records_batch(store, records: Sequence[LocalRecordInput]) -> list[Lo
             store._record_events(conn, tuple(event_entries))
             with local_store_stage("local_store_commit_ms"):
                 conn.commit()
+        final_paths = {prepared.record_id: prepared.stored_path for prepared in prepared_list}
         for prepared in prepared_list:
             for cleanup_path in (prepared.legacy_path, prepared.stale_body_path):
                 if cleanup_path is not None:
@@ -1280,8 +1275,12 @@ def _upsert_records_batch(store, records: Sequence[LocalRecordInput]) -> list[Lo
                         store._unlink_body(cleanup_path)
                     except OSError:  # keep: 记录已经提交；留下的旧副本在删除记录时按 ID 一并擦除（T8-04）
                         pass
-        for stale in stale_digests:
-            store._scrub_and_unlink_digest_body(stale)
+        for rid, stale in stale_longs:
+            if store._stored_path(stale) != final_paths.get(rid):
+                try:
+                    store._unlink_body(stale)
+                except OSError:  # keep: 记录已经提交；留下的旧长正文副本在删除记录时按 ID 一并清理
+                    pass
         return [store._prepared_record_result(prepared) for prepared in prepared_list]
 
 
