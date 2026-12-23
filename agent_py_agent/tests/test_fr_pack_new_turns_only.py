@@ -59,6 +59,14 @@ R1208 = "155d6e71a514093a82a6c9c988487b53176a606f"
 R1117 = "3db9d1300851c18e5ef0d3d45e9e5d9f801b3d1c"
 
 
+@pytest.fixture(autouse=True)
+def _legacy_loose_turn_pack_fixture():
+    from agent_py_agent.agent.user_space import kept_files
+
+    with kept_files.writable_process_scope(False):
+        yield
+
+
 def _seed(root):
     with RuntimeRepository(root / "runtime.db").transaction() as conn:
         conn.execute("INSERT INTO metadata VALUES('schema_generation','1')")

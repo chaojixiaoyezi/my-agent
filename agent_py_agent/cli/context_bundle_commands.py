@@ -5,7 +5,10 @@ from __future__ import annotations
 import json
 
 from ..agent.common.json_io import read_json_object_report
-from ..agent.user_space.context_bundle import latest_main_context_bundle_path
+from ..agent.user_space.context_bundle import (
+    latest_main_context_bundle_path,
+    read_context_bundle_markdown,
+)
 from ..agent.user_space.context_bundle_tool_manifest import (
     ToolManifestLoadError,
     load_bundle_tool_manifest,
@@ -24,6 +27,11 @@ def cmd_context_bundle(args) -> int:
 def _cmd_context_bundle_latest(args) -> int:
     agent = make_agent(args)
     path = latest_main_context_bundle_path(getattr(agent, "home_paths", None))
+    if getattr(args, "markdown", False):
+        if not path:
+            return 2
+        print(read_context_bundle_markdown(path))
+        return 0
     payload = _latest_payload(path)
     if getattr(args, "json", False):
         print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))

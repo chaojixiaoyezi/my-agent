@@ -9,7 +9,7 @@ from ..agent.user_space import kept_files
 TableExport = tuple[tuple[str, ...], Callable[[Path], list[Path]]]
 
 # 只是定位行、能从小文件重建的表：退回前清空，以后再升级时重建，不留过期的行。
-PERSON_PROJECTIONS = ("ch_delivery_pending", "ch_delivery_meta")
+PERSON_PROJECTIONS = ("ch_delivery_pending", "ch_delivery_meta", "runtime_fact_locators")
 GATEWAY_PROJECTIONS = (
     "ch_delivery_pending", "ch_delivery_meta", "gw_ingress_entries", "gw_ingress_lanes", "gw_ingress_lane_heads",
     "gw_ingress_auth", "gw_ingress_correlation", "gw_ingress_quarantine", "gw_ingress_meta",
@@ -21,11 +21,18 @@ GATEWAY_PROJECTIONS = (
 def person_table_exports() -> tuple[TableExport, ...]:
     from ..agent.conversation.guidance_pending_index import export_guidance_to_files
     from ..agent.conversation.observation_index import export_observations_to_files
+    from ..agent.observability.task_call_retention import export_task_calls_sqlite_for_rollback
+
+    def call_records(owner_home: Path) -> list[Path]:
+        written = export_task_calls_sqlite_for_rollback(owner_home)
+        return [] if written is None else [written]
 
     return (
         (("conversation_guidance_entries", "conversation_guidance_delivered", "conversation_guidance_errors",
           "conversation_guidance_replies"), export_guidance_to_files),
         (("conversation_observations", "conversation_observation_acks"), export_observations_to_files),
+        (("telemetry_segments", "telemetry_task_calls", "telemetry_rounds", "telemetry_legacy", "telemetry_pieces",
+          "telemetry_verified", "telemetry_progress"), call_records),
     )
 
 

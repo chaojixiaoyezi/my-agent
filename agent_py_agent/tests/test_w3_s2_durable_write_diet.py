@@ -301,14 +301,16 @@ def test_same_activation_does_not_rewrite_task_yaml(tmp_path):
 # 函数用途: 同 stem 以相同输入重建上下文包时四个快照文件都不重写（基线每次各替换一次并刷盘）。
 @_POSIX_ONLY
 def test_identical_context_bundle_rebuild_skips_all_snapshot_writes(tmp_path, fsyncs):
+    from agent_py_agent.agent.user_space import kept_files
+
     root = tmp_path / "workspace"
     root.mkdir()
     request = MainContextBundleRequest(root=root, home_paths=ensure_my_agent_home(tmp_path / "home"),
                                        user_prompt="整理报告", request_id="bundle-s2", run_id="run-b",
                                        task_id="task-b", created_at="2026-11-16T00:00:00+00:00")
     first = build_main_context_bundle(request)
-    inode = Path(first.json_path).stat().st_ino
+    revision = kept_files.stat(Path(first.json_path)).revision
     fsyncs["n"] = 0
     second = build_main_context_bundle(request)
     assert second.json_path == first.json_path and fsyncs["n"] == 0
-    assert Path(second.json_path).stat().st_ino == inode
+    assert kept_files.stat(Path(second.json_path)).revision == revision

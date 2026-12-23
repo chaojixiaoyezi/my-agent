@@ -690,22 +690,7 @@ def _prepare_rollback(args, budget) -> dict:
 
     receipt = _ROLLBACK_SEGMENT_HANDLERS["compact_legacy_tool_result_blobs_slice"](owner_home, budget=budget, apply=apply)
     receipt["gateway_projections"] = gateway
-    if "owner_projections" in preflight:
-        receipt["owner_projections"] = preflight["owner_projections"]
-        if receipt["state"] in allowed_states:
-            _prepare_projection_paths(owner_home, (owner_pending,), receipt, scope="owner", apply=apply)
-    if receipt["state"] in allowed_states and gateway_root is not None:
-        _prepare_projection_paths(gateway_root, _gateway_projection_paths(gateway_root), receipt, scope="gateway", apply=apply)
-
-    for lane, root in (
-        ("compact_legacy_compact_evidence_slice", owner_home),
-        ("compact_legacy_gateway_terminal_slice", gateway_root),
-        ("compact_legacy_task_calls_slice", owner_home),
-    ):
-        if receipt["state"] not in allowed_states:
-            break
-        if root is not None:
-            _ROLLBACK_SEGMENT_HANDLERS[lane](root, receipt, apply=apply)
+    # 记在库里的先写回旧文件、旧小库：后面几步（切回 DELETE 日志、展开封段）处理的就是写回来的这些文件。
     if receipt["state"] in allowed_states:
         from ..agent.user_space import kept_files
         from .kept_export import export_gateway, export_person
@@ -740,6 +725,22 @@ def _prepare_rollback(args, budget) -> dict:
                     "owner_rows": owner_rows,
                     "gateway_rows": gw_rows,
                 }
+    if "owner_projections" in preflight:
+        receipt["owner_projections"] = preflight["owner_projections"]
+        if receipt["state"] in allowed_states:
+            _prepare_projection_paths(owner_home, (owner_pending,), receipt, scope="owner", apply=apply)
+    if receipt["state"] in allowed_states and gateway_root is not None:
+        _prepare_projection_paths(gateway_root, _gateway_projection_paths(gateway_root), receipt, scope="gateway", apply=apply)
+
+    for lane, root in (
+        ("compact_legacy_compact_evidence_slice", owner_home),
+        ("compact_legacy_gateway_terminal_slice", gateway_root),
+        ("compact_legacy_task_calls_slice", owner_home),
+    ):
+        if receipt["state"] not in allowed_states:
+            break
+        if root is not None:
+            _ROLLBACK_SEGMENT_HANDLERS[lane](root, receipt, apply=apply)
     if args.skip_gateway and receipt["state"] in allowed_states:
         receipt["next_action"] += " 本次已明确跳过共享 Gateway，请单独核验其回退状态。"
     return receipt

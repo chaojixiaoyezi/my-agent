@@ -23,9 +23,11 @@ import pytest
 
 from agent_py_agent.agent.contracts.tool_manifest_contract import tool_manifest_payload
 from agent_py_agent.agent.tooling.registry import ToolRegistry, ToolRegistryParams
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.context_bundle import (
     MainContextBundleRequest,
     build_main_context_bundle,
+    read_context_bundle_markdown,
 )
 from agent_py_agent.agent.user_space.context_bundle_tool_manifest import (
     ToolManifestLoadError,
@@ -125,14 +127,14 @@ def test_snapshot_manifest_summary_is_small_with_real_builtin_tools(tmp_path: Pa
         _make_request(tmp_path, "home-real", "req-real", snapshot=snapshot)
     )
 
-    data = json.loads(Path(result.json_path).read_text(encoding="utf-8"))
+    data = json.loads(kept_files.read(Path(result.json_path)).decode("utf-8"))
     summary = data["tool_manifest"]
     summary_bytes = len(
         json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
     )
     assert summary_bytes < TOOL_MANIFEST_SUMMARY_MAX_BYTES
 
-    md_text = Path(result.markdown_path).read_text(encoding="utf-8")
+    md_text = read_context_bundle_markdown(result.markdown_path)
     section = md_text[md_text.index("## Tool Manifest") : md_text.index("## Acceptance Contract")]
     assert len(section.encode("utf-8")) < TOOL_MANIFEST_SUMMARY_MAX_BYTES
 
@@ -172,7 +174,7 @@ def test_repeated_requests_reuse_single_manifest_file(tmp_path: Path) -> None:
     assert len(set(refs)) == 1, "同一工具集跨请求必须复用同一个清单文件"
     manifests_dir = Path(refs[0]).parent
     assert manifests_dir.name == "tool_manifests"
-    assert [path.name for path in manifests_dir.glob("*.json")] == [Path(refs[0]).name]
+    assert list(kept_files.listing(manifests_dir, "*.json")) == [Path(refs[0]).name]
 
 
 def test_manifest_files_are_owner_isolated(tmp_path: Path) -> None:
@@ -188,12 +190,12 @@ def test_manifest_files_are_owner_isolated(tmp_path: Path) -> None:
     home_a = Path(result_a.bundle["workspace_refs"]["owner_home"]).resolve()
     home_b = Path(result_b.bundle["workspace_refs"]["owner_home"]).resolve()
 
-    assert ref_a.is_file() and ref_b.is_file()
+    assert kept_files.exists(ref_a) and kept_files.exists(ref_b)
     assert ref_a.parent == home_a / "memory_archive" / "snapshots" / "tool_manifests"
     assert ref_b.parent == home_b / "memory_archive" / "snapshots" / "tool_manifests"
     assert ref_a != ref_b
-    assert [path.name for path in ref_a.parent.glob("*.json")] == [ref_a.name]
-    assert [path.name for path in ref_b.parent.glob("*.json")] == [ref_b.name]
+    assert list(kept_files.listing(ref_a.parent, "*.json")) == [ref_a.name]
+    assert list(kept_files.listing(ref_b.parent, "*.json")) == [ref_b.name]
 
 
 def test_tampered_manifest_reports_sha256_mismatch(tmp_path: Path) -> None:
@@ -201,10 +203,11 @@ def test_tampered_manifest_reports_sha256_mismatch(tmp_path: Path) -> None:
         _make_request(tmp_path, "home-tamper", "req-tamper", snapshot=_one_tool_snapshot("run-tamper"))
     )
     manifest_ref = Path(result.bundle["tool_manifest"]["manifest_ref"])
-    content = json.loads(manifest_ref.read_text(encoding="utf-8"))
+    content = json.loads(kept_files.read(manifest_ref).decode("utf-8"))
     content["visible_tools"] = list(content["visible_tools"]) + ["tampered_tool"]
-    manifest_ref.write_text(
-        json.dumps(content, ensure_ascii=False, sort_keys=True), encoding="utf-8"
+    kept_files.write(
+        manifest_ref,
+        json.dumps(content, ensure_ascii=False, sort_keys=True).encode("utf-8"),
     )
 
     with pytest.raises(ToolManifestLoadError) as excinfo:
@@ -215,7 +218,7 @@ def test_tampered_manifest_reports_sha256_mismatch(tmp_path: Path) -> None:
 
 def test_missing_manifest_file_reports_structured_error(tmp_path: Path) -> None:
     result = build_main_context_bundle(_make_request(tmp_path, "home-missing", "req-missing"))
-    Path(result.bundle["tool_manifest"]["manifest_ref"]).unlink()
+    kept_files.remove(Path(result.bundle["tool_manifest"]["manifest_ref"]))
 
     with pytest.raises(ToolManifestLoadError) as excinfo:
         load_bundle_tool_manifest(result.bundle, snapshot_path=result.json_path)
@@ -301,17 +304,16 @@ def test_load_ignores_ref_pointing_to_other_owner(tmp_path: Path) -> None:
     )
     ref_a = Path(result_a.bundle["tool_manifest"]["manifest_ref"])
     ref_b = Path(result_b.bundle["tool_manifest"]["manifest_ref"])
-    assert ref_a != ref_b and ref_a.is_file() and ref_b.is_file()
-    # 把 B 的清单改脏，并让 A 的 ref 指向 B：若读取信任 ref，就会读错文件或报 sha 不符。
-    content_b = json.loads(ref_b.read_text(encoding="utf-8"))
+    assert ref_a != ref_b and kept_files.exists(ref_a) and kept_files.exists(ref_b)
+    content_b = json.loads(kept_files.read(ref_b).decode("utf-8"))
     content_b["visible_tools"] = list(content_b["visible_tools"]) + ["other_owner_marker"]
-    ref_b.write_text(json.dumps(content_b, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+    kept_files.write(ref_b, json.dumps(content_b, ensure_ascii=False, sort_keys=True).encode("utf-8"))
 
     loaded = load_bundle_tool_manifest(
         _bundle_with_ref(result_a, str(ref_b)), snapshot_path=result_a.json_path
     )
 
-    assert loaded == json.loads(ref_a.read_text(encoding="utf-8"))
+    assert loaded == json.loads(kept_files.read(ref_a).decode("utf-8"))
     assert "other_owner_marker" not in loaded["visible_tools"]
 
 
@@ -325,8 +327,8 @@ def test_load_missing_local_manifest_does_not_fall_back_to_ref(tmp_path: Path) -
     )
     ref_a = Path(result_a.bundle["tool_manifest"]["manifest_ref"])
     ref_b = Path(result_b.bundle["tool_manifest"]["manifest_ref"])
-    ref_a.unlink()  # 本用户归档里没有清单；另一个用户目录里有一份同内容的
-    assert ref_b.is_file()
+    kept_files.remove(ref_a)
+    assert kept_files.exists(ref_b)
 
     with pytest.raises(ToolManifestLoadError) as excinfo:
         load_bundle_tool_manifest(
@@ -336,52 +338,54 @@ def test_load_missing_local_manifest_does_not_fall_back_to_ref(tmp_path: Path) -
 
 
 def test_archive_relocation_keeps_manifest_readable(tmp_path: Path) -> None:
-    result = build_main_context_bundle(
-        _make_request(tmp_path, "home-moved", "req-moved", snapshot=_one_tool_snapshot("run-moved"))
-    )
-    snapshot_path = Path(result.json_path)
-    archive = snapshot_path.parents[3]  # <archive>/snapshots/context_bundles/<日期>/<req>.json
-    moved = tmp_path / "relocated-archive"
-    archive.rename(moved)
-    assert not Path(result.bundle["tool_manifest"]["manifest_ref"]).exists(), "旧 ref 已随搬迁失效"
+    with kept_files.writable_process_scope(False):
+        result = build_main_context_bundle(
+            _make_request(tmp_path, "home-moved", "req-moved", snapshot=_one_tool_snapshot("run-moved"))
+        )
+        snapshot_path = Path(result.json_path)
+        archive = snapshot_path.parents[3]  # <archive>/snapshots/context_bundles/<日期>/<req>.json
+        moved = tmp_path / "relocated-archive"
+        archive.rename(moved)
+        assert not Path(result.bundle["tool_manifest"]["manifest_ref"]).exists(), "旧 ref 已随搬迁失效"
 
-    moved_snapshot = moved / snapshot_path.relative_to(archive)
-    loaded = load_bundle_tool_manifest(result.bundle, snapshot_path=moved_snapshot)
+        moved_snapshot = moved / snapshot_path.relative_to(archive)
+        loaded = load_bundle_tool_manifest(result.bundle, snapshot_path=moved_snapshot)
 
-    sha = result.bundle["tool_manifest"]["manifest_sha256"]
-    expected = json.loads(
-        (moved / "snapshots" / "tool_manifests" / f"{sha}.json").read_text(encoding="utf-8")
-    )
-    assert loaded == expected
-    assert loaded["tools"]
+        sha = result.bundle["tool_manifest"]["manifest_sha256"]
+        expected = json.loads(
+            (moved / "snapshots" / "tool_manifests" / f"{sha}.json").read_text(encoding="utf-8")
+        )
+        assert loaded == expected
+        assert loaded["tools"]
 
 
 def test_symlinked_manifest_dir_outside_archive_is_rejected(tmp_path: Path) -> None:
-    result = build_main_context_bundle(
-        _make_request(tmp_path, "home-outside", "req-outside", snapshot=_one_tool_snapshot("run-outside"))
-    )
-    snapshot_path = Path(result.json_path)
-    manifests = snapshot_path.parents[3] / "snapshots" / "tool_manifests"
-    outside = tmp_path / "outside-manifests"
-    manifests.rename(outside)
-    manifests.symlink_to(outside, target_is_directory=True)
-    assert (outside / f"{result.bundle['tool_manifest']['manifest_sha256']}.json").is_file()
+    with kept_files.writable_process_scope(False):
+        result = build_main_context_bundle(
+            _make_request(tmp_path, "home-outside", "req-outside", snapshot=_one_tool_snapshot("run-outside"))
+        )
+        snapshot_path = Path(result.json_path)
+        manifests = snapshot_path.parents[3] / "snapshots" / "tool_manifests"
+        outside = tmp_path / "outside-manifests"
+        manifests.rename(outside)
+        manifests.symlink_to(outside, target_is_directory=True)
+        assert (outside / f"{result.bundle['tool_manifest']['manifest_sha256']}.json").is_file()
 
-    with pytest.raises(ToolManifestLoadError) as excinfo:
-        load_bundle_tool_manifest(result.bundle, snapshot_path=snapshot_path)
-    assert excinfo.value.code == "tool_manifest_outside_owner_archive"
+        with pytest.raises(ToolManifestLoadError) as excinfo:
+            load_bundle_tool_manifest(result.bundle, snapshot_path=snapshot_path)
+        assert excinfo.value.code == "tool_manifest_outside_owner_archive"
 
 
 def test_existing_corrupt_manifest_is_repaired_before_reference_reuse(tmp_path: Path) -> None:
     request = _make_request(tmp_path, 'home-repair', 'req-repair')
     first = build_main_context_bundle(request)
     path = Path(first.bundle['tool_manifest']['manifest_ref'])
-    expected = path.read_bytes()
-    path.write_bytes(b'{broken')
+    expected = kept_files.read(path)
+    kept_files.write(path, b'{broken')
 
     rebuilt = build_main_context_bundle(request)
 
-    assert path.read_bytes() == expected
+    assert kept_files.read(path) == expected
     assert load_bundle_tool_manifest(rebuilt.bundle, snapshot_path=rebuilt.json_path)
 
 
@@ -397,19 +401,20 @@ def test_invalid_content_digest_is_rejected(tmp_path: Path, sha: str) -> None:
 
 
 def test_reuse_does_not_touch_manifest_outside_owner_archive(tmp_path: Path) -> None:
-    request = _make_request(tmp_path, 'home-store-outside', 'req-store-outside')
-    result = build_main_context_bundle(request)
-    manifest = Path(result.bundle['tool_manifest']['manifest_ref'])
-    outside = tmp_path / 'foreign-manifests'
-    manifest.parent.rename(outside)
-    manifest.parent.symlink_to(outside, target_is_directory=True)
-    before = (outside / manifest.name).stat().st_mtime_ns
+    with kept_files.writable_process_scope(False):
+        request = _make_request(tmp_path, 'home-store-outside', 'req-store-outside')
+        result = build_main_context_bundle(request)
+        manifest = Path(result.bundle['tool_manifest']['manifest_ref'])
+        outside = tmp_path / 'foreign-manifests'
+        manifest.parent.rename(outside)
+        manifest.parent.symlink_to(outside, target_is_directory=True)
+        before = (outside / manifest.name).stat().st_mtime_ns
 
-    with pytest.raises(ToolManifestLoadError) as excinfo:
-        build_main_context_bundle(request)
+        with pytest.raises(ToolManifestLoadError) as excinfo:
+            build_main_context_bundle(request)
 
-    assert excinfo.value.code == 'tool_manifest_outside_owner_archive'
-    assert (outside / manifest.name).stat().st_mtime_ns == before
+        assert excinfo.value.code == 'tool_manifest_outside_owner_archive'
+        assert (outside / manifest.name).stat().st_mtime_ns == before
 
 
 def test_summary_preserves_current_permission_scope(tmp_path: Path) -> None:
@@ -424,19 +429,20 @@ def test_summary_preserves_current_permission_scope(tmp_path: Path) -> None:
 def test_manifest_reuse_touch_failure_does_not_publish_snapshot(tmp_path, monkeypatch):
     from agent_py_agent.agent.user_space import context_bundle_tool_manifest as manifests
 
-    first = _make_request(tmp_path, "home-touch", "req-old")
-    old = build_main_context_bundle(first)
-    manifest = Path(old.bundle["tool_manifest"]["manifest_ref"])
-    before = {path: path.read_bytes() for path in manifest.parents[1].rglob("*.json")}
-    fresh = _make_request(tmp_path, "home-touch", "req-new")
+    with kept_files.writable_process_scope(False):
+        first = _make_request(tmp_path, "home-touch", "req-old")
+        old = build_main_context_bundle(first)
+        manifest = Path(old.bundle["tool_manifest"]["manifest_ref"])
+        before = {path: path.read_bytes() for path in manifest.parents[1].rglob("*.json")}
+        fresh = _make_request(tmp_path, "home-touch", "req-new")
 
-    def refuse_touch(path, *args, **kwargs):
-        assert Path(path) == manifest
-        raise OSError("isolated keepalive failure")
+        def refuse_touch(path, *args, **kwargs):
+            assert Path(path) == manifest
+            raise OSError("isolated keepalive failure")
 
-    monkeypatch.setattr(manifests.os, "utime", refuse_touch)
-    with pytest.raises(ToolManifestLoadError, match="tool_manifest_reuse_unprotected"):
-        build_main_context_bundle(fresh)
-    after = {path: path.read_bytes() for path in manifest.parents[1].rglob("*.json")}
-    assert after == before, "无法保留清单时不得发布新快照或替换latest引用"
-    assert load_bundle_tool_manifest(old.bundle, snapshot_path=old.json_path)
+        monkeypatch.setattr(manifests.os, "utime", refuse_touch)
+        with pytest.raises(ToolManifestLoadError, match="tool_manifest_reuse_unprotected"):
+            build_main_context_bundle(fresh)
+        after = {path: path.read_bytes() for path in manifest.parents[1].rglob("*.json")}
+        assert after == before, "无法保留清单时不得发布新快照或替换latest引用"
+        assert load_bundle_tool_manifest(old.bundle, snapshot_path=old.json_path)

@@ -472,6 +472,13 @@ def _apply_action(
             referenced, complete = manifest_references or current_tool_manifest_references(home)
             if not complete or action.path.stem in referenced:
                 return replace(action, status="state_changed")
+        if not action.path.exists():
+            from ..user_space import kept_files
+            from ..user_space.kept_file_families import resolve_kept_path
+
+            kept_ref = resolve_kept_path(action.path)
+            if kept_ref is not None and kept_files.is_family_marked(kept_ref.root, kept_ref.family):
+                return _trash_kept_file(home=home, action=action, now=now)
         return _trash_file(home=home, action=action, now=now)
     if action.operation == "delete_tree":
         return _delete_tree(action, home=home, pins=pins, config=config, workspace_revision=workspace_revision)
@@ -850,6 +857,57 @@ def _retire_snapshot_lock(home, lock, proof, now):
             os.close(descriptor)
     except (OSError, ValueError, RuntimeError):  # keep: skipped is this action's recorded status; after a committed move the lock stays and the next scan plans it again
         return False
+
+
+def _trash_kept_file(
+    *,
+    home: object,
+    action: MemoryRetentionAction,
+    now: datetime,
+) -> MemoryRetentionAction:
+    from ..user_space import kept_files
+
+    try:
+        with locked_json_path(action.path, blocking=False):
+            hit = kept_files.read_with_stat(action.path)
+            if hit is None:
+                return replace(action, status="missing")
+            raw, kstat = hit
+            digest = hashlib.sha256(raw).hexdigest()
+            if (
+                not _fingerprint_matches(action.source_fingerprint, digest)
+                or action.cutoff_timestamp is None
+                or (kstat.st_mtime_ns / 1_000_000_000) >= action.cutoff_timestamp
+            ):
+                return replace(action, status="state_changed")
+            destination = _validated_destination(home, action)
+            payload = destination / "payload"
+            _begin_trash(destination, action=action, payload=payload, now=now)
+            removed_from_db = False
+            try:
+                ensure_private_dir(payload.parent)
+                fd = os.open(payload, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(raw)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                kept_files.remove(action.path)
+                removed_from_db = True
+                _commit_trash(destination, action=action, payload=payload, now=now)
+            except BaseException:
+                restored = not removed_from_db
+                if removed_from_db:
+                    kept_files.write(action.path, raw, mtime_ns=kstat.st_mtime_ns)
+                    restored = True
+                try:
+                    payload.unlink()
+                except FileNotFoundError:  # absent: trash payload file was not created before failure
+                    pass
+                _finish_failed_trash(destination, action=action, payload=payload, now=now, restored=restored)
+                raise
+            return replace(action, status="trashed")
+    except BlockingIOError:  # keep: state_changed is this action's status when a concurrent writer holds the kept row
+        return replace(action, status="state_changed")
 
 
 # LLM: 单文件摘要必须合法且相等；首次墓碑失败只删自有空目录，移动不复制，补偿失败保留payload。

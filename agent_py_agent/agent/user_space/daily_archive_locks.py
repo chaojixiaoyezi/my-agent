@@ -14,6 +14,8 @@ from pathlib import Path
 
 from ..common.nofollow_fs import NoFollowPathError, open_directory_beneath
 from ..local_storage.cold_segment_engine import file_stamp, unlink_verified_leaf
+from . import kept_files
+from .kept_file_families import FAMILIES
 
 _BUNDLES = ("memory_archive", "snapshots", "context_bundles")
 _AUDIT = ("audit",)
@@ -164,7 +166,39 @@ class _Day:
         if os.fstat(fd).st_mtime_ns > self.cutoff:
             # A recently created but not catalogued native file cannot be excluded on a partial directory page.
             raise _KeepDay("uncatalogued_segment_not_excluded")
-        path = self.root.joinpath(*self.parts, *_TELEMETRY, "task_calls.sqlite3")
+        owner_root = self.root.joinpath(*self.parts)
+        path = owner_root.joinpath(*_TELEMETRY, "task_calls.sqlite3")
+        from ..observability.task_call_retention import _TELEMETRY_MARKER_FAMILY
+        from . import kept_files
+
+        if not os.path.lexists(path) and kept_files.is_family_marked(owner_root, _TELEMETRY_MARKER_FAMILY):
+            with kept_files._borrow_read_connection(owner_root, "user") as db:
+                n = 0
+                for bucket in (prefix[:-1], prefix[:-1] + ":heads"):
+                    rows = db.execute(
+                        "SELECT name, size, mtime_ns FROM telemetry_segments INDEXED BY idx_telemetry_segment_bucket "
+                        "WHERE bucket=? ORDER BY serial LIMIT ?",
+                        (bucket, _DAY_SEGMENTS + 1 - n),
+                    )
+                    for name, size, mtime in rows:
+                        n += 1
+                        token = name.removeprefix(prefix).removesuffix(".jsonl") if isinstance(name, str) else ""
+                        if (
+                            n > _DAY_SEGMENTS
+                            or not (len(token) == 16 and token.isascii() and token.isdigit())
+                            or name != prefix + token + ".jsonl"
+                        ):
+                            raise _KeepDay("unproved_segment_inventory")
+                        info = _info(fd, name)
+                        if (
+                            info is None
+                            or not _regular(info)
+                            or info.st_size != size
+                            or info.st_mtime_ns != mtime
+                            or info.st_mtime_ns > self.cutoff
+                        ):
+                            raise _KeepDay("segment_recent_or_unverified")
+            return
         # Original publisher creates a new file exclusively, and otherwise reopens only a catalogued segment
         # (task_call_retention._append_frame). An old unregistered segment cannot receive a later append.
         # Use the physically read-only mode; never repair an index or create SQLite companions to perform GC.
@@ -266,6 +300,12 @@ def settle_daily_archive_locks(home, cursor, *, now, ports):
         return {"partial": False, "cursor": {}, "retired": 0, "scanned": 0, "kept": {"owner_unverified": 1}}
     state = cursor if isinstance(cursor, dict) else {}
     kind = "audit" if state.get("kind") == "audit" else "bundles"
+    if (
+        kind == "bundles"
+        and kept_files.is_family_marked(owner, FAMILIES["user_context_bundle"])
+        and not owner.joinpath(*_BUNDLES).is_dir()
+    ):
+        kind = "audit"
     position = state.get("page") if isinstance(state.get("page"), dict) else {}
     # A retry hint is only the observed date at this saved position, never a lock,
     # inode, proof or permission. Old cursors (and old readers) need no conversion.

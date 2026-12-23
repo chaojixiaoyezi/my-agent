@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import stat
 import time as time_module
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -19,6 +21,7 @@ from ..common.json_io import (
 )
 from ..common.tool_output_paths import tool_output_index_marks, tool_output_root
 from ..memory_archive.compact_tool_output_refs import CarriedIndexSource
+from . import kept_files
 from .context_bundle_contracts import (
     finalize_context_bundle_contracts,
     main_context_contract_sections,
@@ -27,6 +30,82 @@ from .context_bundle_rendering import render_markdown_bundle, render_prompt_sect
 from .home_layout import safe_task_slug
 
 _LOGGER = logging.getLogger(__name__)
+
+
+class _TurnPathResolver:
+    """单回合构造上下文包时的前缀解析表：同一祖先链只 lstat 一次，不跨回合留缓存。"""
+
+    __slots__ = ("_resolved_dirs", "_exists_by_resolved")
+
+    def __init__(self) -> None:
+        self._resolved_dirs: dict[Path, Path] = {}
+        self._exists_by_resolved: dict[str, bool] = {}
+
+    def resolve_and_check(self, raw: str | Path) -> tuple[str, bool]:
+        expanded = Path(os.path.abspath(os.path.expanduser(os.fspath(raw))))
+        resolved, exists = self._walk(expanded)
+        res_str = os.fspath(resolved)
+        self._exists_by_resolved[res_str] = exists
+        return res_str, exists
+
+    def resolve_str(self, raw: str | Path) -> str:
+        return self.resolve_and_check(raw)[0]
+
+    def exists_resolved(self, resolved_str: str) -> bool:
+        known = self._exists_by_resolved.get(resolved_str)
+        if known is not None:
+            return known
+        ok = os.path.exists(resolved_str)
+        self._exists_by_resolved[resolved_str] = ok
+        return ok
+
+    def _walk(self, target: Path) -> tuple[Path, bool]:
+        direct = self._resolved_dirs.get(target)
+        if direct is not None:
+            return direct, self._exists_by_resolved.get(os.fspath(direct), True)
+        anc = next((parent for parent in target.parents if parent in self._resolved_dirs), None)
+        if anc is None:
+            real = target.resolve(strict=False)
+            try:
+                info = os.stat(real)
+            except OSError:  # absent: unresolved leaf or root does not exist on disk yet
+                return real, False
+            if stat.S_ISDIR(info.st_mode):
+                self._resolved_dirs[target] = real
+                if real == target:
+                    for parent in target.parents:
+                        self._resolved_dirs[parent] = parent
+                        self._exists_by_resolved[os.fspath(parent)] = True
+            return real, True
+
+        cur_raw = anc
+        cur_real = self._resolved_dirs[anc]
+        rel_parts = target.relative_to(anc).parts
+        for idx, part in enumerate(rel_parts):
+            cur_raw = cur_raw / part
+            known_dir = self._resolved_dirs.get(cur_raw)
+            if known_dir is not None:
+                cur_real = known_dir
+                continue
+            candidate = cur_real / part
+            if self._exists_by_resolved.get(os.fspath(candidate)) is False:
+                return candidate.joinpath(*rel_parts[idx + 1:]), False
+            try:
+                info = os.lstat(candidate)
+            except FileNotFoundError:  # absent: missing subdirectory or file means remainder is not on disk
+                self._exists_by_resolved[os.fspath(candidate)] = False
+                return candidate.joinpath(*rel_parts[idx + 1:]), False
+            except OSError:  # absent: inaccessible component treated as non-existent without following symlinks
+                return candidate.joinpath(*rel_parts[idx + 1:]), False
+            if stat.S_ISLNK(info.st_mode):
+                tail_raw = cur_raw.joinpath(*rel_parts[idx + 1:])
+                real = tail_raw.resolve(strict=False)
+                return real, os.path.exists(real)
+            cur_real = candidate
+            self._exists_by_resolved[os.fspath(cur_real)] = True
+            if stat.S_ISDIR(info.st_mode):
+                self._resolved_dirs[cur_raw] = cur_real
+        return cur_real, True
 
 
 @dataclass(frozen=True)
@@ -72,23 +151,111 @@ class MainContextBundleResult:
     bundle: dict[str, object] | None = None
 
 
-# LLM: 快照只在 save 且有 owner home 时落盘；目录链只准备一次、路径先算好，渲染与定稿在内存收敛，
-#   每个快照文件（含 latest 副本）只写一遍，latest 直接用内存文本，不再读回或重写。
-# 函数用途: 构造主上下文包；按需写入私有快照，并保留原有提示段、路径和文件字节。
+def _archive_chain_state(
+    anchor: Path,
+    rel_parts: tuple[str, ...],
+    *,
+    resolver: _TurnPathResolver | None = None,
+) -> tuple[bool, bool]:
+    """检查归档目录链是否存在符号链接；同时返回 snapshots 目录是否尚未落盘。"""
+    if resolver is not None and anchor.parent in resolver._resolved_dirs:
+        if resolver._resolved_dirs[anchor.parent] != anchor.parent:
+            return True, False
+    try:
+        anchor_info = os.lstat(anchor)
+    except FileNotFoundError:  # absent: archive root not yet created on disk has no symlinks and no snapshots dir
+        if resolver is not None and anchor.parent in resolver._resolved_dirs:
+            resolver._exists_by_resolved[os.fspath(anchor)] = False
+        return False, True
+    if stat.S_ISLNK(anchor_info.st_mode):
+        return True, False
+    if (
+        resolver is not None
+        and stat.S_ISDIR(anchor_info.st_mode)
+        and anchor.parent in resolver._resolved_dirs
+        and resolver._resolved_dirs[anchor.parent] == anchor.parent
+    ):
+        resolver._resolved_dirs[anchor] = anchor
+        resolver._exists_by_resolved[os.fspath(anchor)] = True
+    snapshots_absent = False
+    cur = anchor
+    for idx, part in enumerate(rel_parts):
+        cur = cur / part
+        try:
+            info = os.lstat(cur)
+        except FileNotFoundError:  # absent: missing descendant directory cannot contain a symlink
+            if idx == 0:
+                snapshots_absent = True
+            return False, snapshots_absent
+        if stat.S_ISLNK(info.st_mode):
+            return True, False
+    return False, snapshots_absent
+
+
+# LLM: 快照只在 save 且有 owner home 时落盘；个人规范根下只存一条 JSON 行进 runtime.db（不写 .md 与 latest_* 副本，
+#   md 在读取时现场渲染，latest 即按时间倒序第一行）；归档目录存在符号链接或非个人根维持原磁盘写入语义。
+# 函数用途: 构造主上下文包；按需写入快照，并保留原有提示段与 JSON 字节。
 def build_main_context_bundle(request: MainContextBundleRequest) -> MainContextBundleResult:
-    bundle = _bundle_payload(request)
-    prompt_section = render_prompt_section(bundle, json_path="")
-    bundle = finalize_context_bundle_contracts(bundle, prompt_section)
-    prompt_section = render_prompt_section(bundle, json_path="")
-    bundle = finalize_context_bundle_contracts(bundle, prompt_section)
+    resolver = _TurnPathResolver()
+    if request.home_paths is not None:
+        owner_home = getattr(request.home_paths, "owner_home_dir", None)  # absent: minimal fixtures omit owner_home_dir
+        resolver.resolve_and_check(owner_home if owner_home else request.home_paths.root)
     if not request.save or request.home_paths is None:
+        bundle = _bundle_payload(request, path_resolver=resolver)
+        prompt_section = render_prompt_section(bundle, json_path="")
+        bundle = finalize_context_bundle_contracts(bundle, prompt_section, path_resolver=resolver)
+        prompt_section = render_prompt_section(bundle, json_path="")
+        bundle = finalize_context_bundle_contracts(bundle, prompt_section, path_resolver=resolver)
         return MainContextBundleResult(prompt_section=prompt_section, bundle=bundle)
+
+    archive = _memory_archive_root(request.home_paths)
+    today = date.today().isoformat()
+    has_symlink, snapshots_absent = _archive_chain_state(
+        archive,
+        ("snapshots", "context_bundles", today),
+        resolver=resolver,
+    )
+    candidate_base = archive / "snapshots" / "context_bundles" / today
+    stem = _bundle_stem(request)
+    candidate_json = candidate_base / f"{stem}.json"
+    candidate_md = candidate_base / f"{stem}.md"
+    kept_ref = None if has_symlink else kept_files.active_ref(candidate_json)
+
+    if kept_ref is not None:
+        kept_files.active_ref(archive / "snapshots" / "tool_manifests" / ("0" * 64 + ".json"))
+        with kept_files.transaction(kept_ref.root, scope="user", durable=False):
+            bundle = _bundle_payload(
+                request,
+                path_resolver=resolver,
+                archive_clean=snapshots_absent,
+            )
+            if "tool_index_marks" in bundle:
+                bundle = _carried_tool_index_window(bundle, candidate_json)
+            prompt_section = render_prompt_section(bundle, json_path=str(candidate_json))
+            bundle = finalize_context_bundle_contracts(bundle, prompt_section, path_resolver=resolver)
+            prompt_section = render_prompt_section(bundle, json_path=str(candidate_json))
+            bundle = finalize_context_bundle_contracts(bundle, prompt_section, path_resolver=resolver)
+            prompt_section = render_prompt_section(bundle, json_path=str(candidate_json))
+            json_text = json.dumps(bundle, ensure_ascii=False, indent=2, sort_keys=True)
+            write_private_text_file_if_changed(candidate_json, json_text, ensure_parent_private=False)
+        return MainContextBundleResult(
+            prompt_section=prompt_section,
+            json_path=str(candidate_json),
+            markdown_path=str(candidate_md),
+            bundle=bundle,
+        )
+
+    bundle = _bundle_payload(request, path_resolver=resolver)
+    prompt_section = render_prompt_section(bundle, json_path="")
+    bundle = finalize_context_bundle_contracts(bundle, prompt_section, path_resolver=resolver)
+    prompt_section = render_prompt_section(bundle, json_path="")
+    bundle = finalize_context_bundle_contracts(bundle, prompt_section, path_resolver=resolver)
     directory_result = _prepare_snapshot_directory(request)
     json_path, markdown_path = _snapshot_paths(request, directory_result)
     if "tool_index_marks" in bundle:
         bundle = _carried_tool_index_window(bundle, json_path)
     prompt_section = render_prompt_section(bundle, json_path=str(json_path))
-    bundle = finalize_context_bundle_contracts(bundle, prompt_section)
+    bundle = finalize_context_bundle_contracts(bundle, prompt_section, path_resolver=resolver)
     prompt_section = render_prompt_section(bundle, json_path=str(json_path))
     _write_bundle_files(json_path, markdown_path, bundle, directory_result)
     return MainContextBundleResult(
@@ -108,24 +275,44 @@ def _carried_tool_index_window(bundle: dict[str, object], json_path: Path) -> di
     except ValueError:
         earlier = json_path.parent
     from . import read_packed_turn_files
+    from .turn_file_pack import TurnFile
+
+    from .kept_file_families import resolve_kept_path
 
     priors = tuple(dict.fromkeys((json_path, earlier / json_path.name)))
-    # 旧片可能已结算打包：原件缺失的几片一次查本户月段，读回原字节与原 mtime；原件在时照旧读原件。
+    kept_hits: dict[Path, TurnFile] = {}
+    missing_for_packed: list[Path] = []
+    for prior in priors:
+        prior_ref = resolve_kept_path(prior)
+        if prior_ref is not None and kept_files.is_family_marked(prior_ref.root, prior_ref.family):
+            hit = kept_files.read_with_stat(prior)
+            if hit is not None:
+                kept_hits[prior] = TurnFile(prior, hit[0], hit[1].st_mtime_ns, 0o600, False)
+                continue
+        if not prior.exists():
+            missing_for_packed.append(prior)
     try:
-        packed = read_packed_turn_files(prior for prior in priors if not prior.exists())
+        packed = read_packed_turn_files(missing_for_packed) if missing_for_packed else {}
     except OSError:
         packed = {}
     for prior in priors:
-        loose = prior.exists()
-        if not loose and prior not in packed:
+        kept_hit = kept_hits.get(prior)
+        loose = kept_hit is None and prior.exists()
+        if kept_hit is None and not loose and prior not in packed:
             continue
-        source = prior if loose else packed[prior]
+        source = kept_hit if kept_hit is not None else (prior if loose else packed[prior])
         old = read_json_object_report(source, context="context_bundle.prior_window").payload or {}
         if old and old.get("scope") != bundle.get("scope"):
             continue
         marks, since = old.get("tool_index_marks"), old.get("tool_index_since_ns")
         try:
-            since = since if type(since) is int else (prior.stat().st_mtime_ns if loose else packed[prior].mtime_ns)
+            if type(since) is not int:
+                if kept_hit is not None:
+                    since = kept_hit.mtime_ns
+                elif loose:
+                    since = prior.stat().st_mtime_ns
+                else:
+                    since = packed[prior].mtime_ns
         except OSError:
             marks = None
         rest = {key: value for key, value in bundle.items() if key not in ("tool_index_marks", "tool_index_since_ns")}
@@ -144,15 +331,74 @@ def _carried_tool_index_window(bundle: dict[str, object], json_path: Path) -> di
 def latest_main_context_bundle_path(home_paths: Any | None) -> str:
     if home_paths is None:
         return ""
+    from .kept_file_families import resolve_kept_path
+
     base = _memory_archive_root(home_paths) / "snapshots" / "context_bundles"
+    probe_ref = resolve_kept_path(base / "2000-01-01" / "probe.json")
+    if probe_ref is not None and kept_files.is_family_marked(probe_ref.root, probe_ref.family):
+        with kept_files._borrow_read_connection(probe_ref.root, "user") as conn:
+            row = conn.execute(
+                """SELECT key FROM kept_files
+                    WHERE family = 'user_context_bundle'
+                 ORDER BY mtime_ns DESC,
+                          substr(key, 1, instr(key, '/') - 1) DESC,
+                          (substr(key, instr(key, '/') + 1) = 'latest_context_bundle.json') DESC,
+                          substr(key, instr(key, '/') + 1) DESC
+                    LIMIT 1"""
+            ).fetchone()
+        if row is not None:
+            return str(base / str(row[0]))
     if not base.exists():
         return ""
     candidates = _latest_bundle_candidates(base)
     return str(candidates[0]) if candidates else ""
 
 
-def _bundle_payload(request: MainContextBundleRequest) -> dict[str, object]:
+def read_context_bundle_markdown(path: str | Path) -> str:
+    """现场生成或读取上下文包 Markdown：只存 JSON 一行，有人查看时当场渲染。"""
+    from .kept_file_families import resolve_kept_path
+
+    target = Path(path)
+    if target.suffix == ".md" and target.is_file():
+        return target.read_text(encoding="utf-8")
+    json_path = target.with_suffix(".json") if target.suffix == ".md" else target
+    if json_path.name == "latest_context_bundle.json":
+        base = json_path.parent.parent
+        probe_ref = resolve_kept_path(base / "2000-01-01" / "probe.json")
+        if (
+            probe_ref is not None
+            and kept_files.is_family_marked(probe_ref.root, probe_ref.family)
+            and not kept_files.exists(json_path)
+        ):
+            with kept_files._borrow_read_connection(probe_ref.root, "user") as conn:
+                day_prefix = json_path.parent.name + "/"
+                upper = day_prefix[:-1] + chr(ord("/") + 1)
+                row = conn.execute(
+                    """SELECT key FROM kept_files
+                        WHERE family = 'user_context_bundle' AND key >= ? AND key < ?
+                     ORDER BY mtime_ns DESC, key DESC
+                        LIMIT 1""",
+                    (day_prefix, upper),
+                ).fetchone()
+            if row is not None:
+                json_path = base / str(row[0])
+    from .turn_file_pack import TurnFileSource
+
+    raw = TurnFileSource(json_path).read_bytes()
+    bundle = json.loads(raw.decode("utf-8"))
+    if not isinstance(bundle, dict):
+        raise ValueError(f"context bundle JSON root must be an object: {json_path}")
+    return render_markdown_bundle(bundle, json_path=str(json_path))
+
+
+def _bundle_payload(
+    request: MainContextBundleRequest,
+    *,
+    path_resolver: _TurnPathResolver | None = None,
+    archive_clean: bool = False,
+) -> dict[str, object]:
     home_paths = request.home_paths
+    resolver = path_resolver if path_resolver is not None else _TurnPathResolver()
     created_at = request.created_at or _now_iso()
     payload = {
         "schema": "main_context_bundle.v1",
@@ -160,17 +406,24 @@ def _bundle_payload(request: MainContextBundleRequest) -> dict[str, object]:
         "created_at": created_at,
         "identity": _identity_payload(request),
         "scope": _scope_payload(request),
-        "workspace_refs": _workspace_refs(request, home_paths),
+        "workspace_refs": _workspace_refs(request, home_paths, resolver),
         "task": _task_payload(request),
-        "memory_refs": _memory_refs(request, home_paths),
-        "recovery_refs": _recovery_refs(request, home_paths),
+        "memory_refs": _memory_refs(request, home_paths, resolver),
+        "recovery_refs": _recovery_refs(request, home_paths, resolver),
         "tooling": _tooling_payload(request),
         "next_action": {
             "expected": "build_prompt_and_run_tool_loop",
             "explanation": "Use refs first, read bodies only when needed.",
         },
     }
-    payload.update(main_context_contract_sections(request, home_paths))
+    payload.update(
+        main_context_contract_sections(
+            request,
+            home_paths,
+            path_resolver=resolver,
+            archive_clean=archive_clean,
+        )
+    )
     if request.tool_index_sources is not None:
         paths = tuple(tool_output_root(source.root) / "index.jsonl" for source in request.tool_index_sources)
         payload["tool_index_marks"] = tool_output_index_marks(request.root, index_paths=paths)
@@ -199,18 +452,24 @@ def _scope_payload(request: MainContextBundleRequest) -> dict[str, object]:
     }
 
 
-def _workspace_refs(request: MainContextBundleRequest, home_paths: Any | None) -> dict[str, object]:
-    root = str(Path(request.root).resolve())
+def _workspace_refs(
+    request: MainContextBundleRequest,
+    home_paths: Any | None,
+    resolver: _TurnPathResolver | None = None,
+) -> dict[str, object]:
+    root = resolver.resolve_str(request.root) if resolver is not None else str(Path(request.root).resolve())
     if home_paths is None:
         return {"primary_workspace_root": root}
+    my_home = resolver.resolve_str(home_paths.root) if resolver is not None else str(Path(home_paths.root).resolve())
+    raw_owner_id = getattr(home_paths, "owner_id", "")  # absent: minimal home_paths fixtures may omit owner_id
     return {
         "primary_workspace_root": root,
-        "my_agent_home": str(Path(home_paths.root).resolve()),
-        "owner_id": str(getattr(home_paths, "owner_id", "") or ""),
-        "owner_home": _resolved_home_attr(home_paths, "owner_home_dir"),
-        "owner_tasks_root": _resolved_home_attr(home_paths, "owner_tasks_dir"),
-        "owner_memory_root": _resolved_home_attr(home_paths, "owner_memory_dir"),
-        "owner_artifacts_root": _resolved_home_attr(home_paths, "owner_artifacts_dir"),
+        "my_agent_home": my_home,
+        "owner_id": str(raw_owner_id or ""),
+        "owner_home": _resolved_home_attr(home_paths, "owner_home_dir", resolver),
+        "owner_tasks_root": _resolved_home_attr(home_paths, "owner_tasks_dir", resolver),
+        "owner_memory_root": _resolved_home_attr(home_paths, "owner_memory_dir", resolver),
+        "owner_artifacts_root": _resolved_home_attr(home_paths, "owner_artifacts_dir", resolver),
     }
 
 
@@ -224,7 +483,11 @@ def _task_payload(request: MainContextBundleRequest) -> dict[str, object]:
 # LLM: 只放记忆相关的引用、计数与来源清单，不含记忆正文；recalled_refs/recall_findings 只写上下文包文件，
 #   提示段只渲染 related_memory_count，新增字段不改变模型可见字节。
 # 函数用途: 生成上下文包的 memory_refs 段，供恢复与真实验收核对本轮注入了哪些记忆、来自哪条召回路径。
-def _memory_refs(request: MainContextBundleRequest, home_paths: Any | None) -> dict[str, object]:
+def _memory_refs(
+    request: MainContextBundleRequest,
+    home_paths: Any | None,
+    resolver: _TurnPathResolver | None = None,
+) -> dict[str, object]:
     payload: dict[str, object] = {
         "related_memory_count": int(request.memory_count),
         "routed_required_read_paths": list(request.routed_required_read_paths),
@@ -235,26 +498,60 @@ def _memory_refs(request: MainContextBundleRequest, home_paths: Any | None) -> d
     if home_paths is not None:
         payload.update(
             {
-                "owner_daily_memory_root": _resolved_home_attr(home_paths, "owner_memory_daily_dir"),
-                "owner_key_memory_path": _resolved_home_attr(home_paths, "owner_memory_md"),
-                "owner_lessons_root": _resolved_home_attr(home_paths, "owner_memory_lessons_dir"),
-                "owner_indexes_root": _resolved_home_attr(home_paths, "owner_memory_indexes_dir"),
+                "owner_daily_memory_root": _resolved_home_attr(home_paths, "owner_memory_daily_dir", resolver),
+                "owner_key_memory_path": _resolved_home_attr(home_paths, "owner_memory_md", resolver),
+                "owner_lessons_root": _resolved_home_attr(home_paths, "owner_memory_lessons_dir", resolver),
+                "owner_indexes_root": _resolved_home_attr(home_paths, "owner_memory_indexes_dir", resolver),
             }
         )
     return payload
 
 
-def _resolved_home_attr(home_paths: Any, attr: str) -> str:
-    raw = getattr(home_paths, attr, None)
-    return str(Path(raw).resolve()) if raw else ""
+def _resolved_home_attr(
+    home_paths: Any,
+    attr: str,
+    resolver: _TurnPathResolver | None = None,
+) -> str:
+    raw = getattr(home_paths, attr, None)  # absent: MyAgentHomePaths and minimal fixtures omit optional legacy fields
+    if not raw:
+        return ""
+    if resolver is not None:
+        return resolver.resolve_str(raw)
+    return str(Path(raw).resolve())
 
 
-def _recovery_refs(request: MainContextBundleRequest, home_paths: Any | None) -> dict[str, object]:
+def _recovery_refs(
+    request: MainContextBundleRequest,
+    home_paths: Any | None,
+    resolver: _TurnPathResolver | None = None,
+) -> dict[str, object]:
     payload: dict[str, object] = {
         "resume_context_injected": bool(request.resume_context_injected),
     }
     if home_paths is not None:
         archive = _memory_archive_root(home_paths)
+        if resolver is not None:
+            archive_resolved, archive_exists = resolver.resolve_and_check(archive)
+            if not archive_exists:
+                archive_base = Path(archive_resolved)
+                compact_root = os.fspath(archive_base / "compact_applies")
+                resolver._exists_by_resolved[compact_root] = False
+                payload.update(
+                    {
+                        "compact_applies_root": compact_root,
+                        "snapshots_root": os.fspath(archive_base / "snapshots"),
+                        "tokens_root": os.fspath(archive_base / "tokens"),
+                    }
+                )
+                return payload
+            payload.update(
+                {
+                    "compact_applies_root": resolver.resolve_str(archive / "compact_applies"),
+                    "snapshots_root": resolver.resolve_str(archive / "snapshots"),
+                    "tokens_root": resolver.resolve_str(archive / "tokens"),
+                }
+            )
+            return payload
         payload.update(
             {
                 "compact_applies_root": str((archive / "compact_applies").resolve()),
@@ -316,8 +613,14 @@ def _write_bundle_files(
 ) -> None:
     json_text = json.dumps(bundle, ensure_ascii=False, indent=2, sort_keys=True)
     markdown_text = render_markdown_bundle(bundle, json_path=str(json_path))
-    write_private_text_file_if_changed(json_path, json_text, ensure_parent_private=False)
-    write_private_text_file_if_changed(markdown_path, markdown_text, ensure_parent_private=False)
+    target_json = json_path
+    target_md = markdown_path
+    if directory_result.warning:
+        real_dir = Path(os.path.realpath(directory_result.directory))
+        target_json = real_dir / json_path.name
+        target_md = real_dir / markdown_path.name
+    write_private_text_file_if_changed(target_json, json_text, ensure_parent_private=False)
+    write_private_text_file_if_changed(target_md, markdown_text, ensure_parent_private=False)
     _write_latest_copies(directory_result, json_text, markdown_text)
 
 
@@ -328,9 +631,13 @@ def _write_latest_copies(
     json_text: str,
     markdown_text: str,
 ) -> None:
-    relative_base = directory_result.directory.relative_to(directory_result.root)
-    latest_json = directory_result.root / relative_base / "latest_context_bundle.json"
-    latest_markdown = directory_result.root / relative_base / "latest_context_bundle.md"
+    if directory_result.warning:
+        base_dir = Path(os.path.realpath(directory_result.directory))
+    else:
+        relative_base = directory_result.directory.relative_to(directory_result.root)
+        base_dir = directory_result.root / relative_base
+    latest_json = base_dir / "latest_context_bundle.json"
+    latest_markdown = base_dir / "latest_context_bundle.md"
     write_private_text_file_if_changed(latest_json, json_text, ensure_parent_private=False)
     write_private_text_file_if_changed(latest_markdown, markdown_text, ensure_parent_private=False)
 
@@ -390,4 +697,5 @@ __all__ = [
     "MainContextBundleResult",
     "build_main_context_bundle",
     "latest_main_context_bundle_path",
+    "read_context_bundle_markdown",
 ]
