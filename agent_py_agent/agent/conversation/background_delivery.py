@@ -288,9 +288,9 @@ def _record_background_owner_response(
         persisted=False, credential_redaction_verified=cred_verified,
         goal_slice_facts=frozen_retry.goal_slice_facts if frozen_retry is not None else goal_slice_facts)
     persist_frozen = partial(_freeze_pending_owner_delivery, delivery.store)
-    if (request.reason == "scheduled_job_due" and frozen_retry is None and delivery_observer is None
-            and not local_transcript_only):
-        # 定时轮次先存答复再外发：发送途中进程没了，下一次领取按同一正文和同一投递键补发，这一轮不用重做。
+    if frozen_retry is None and delivery_observer is None and not local_transcript_only:
+        # 先存答复再外发：发送途中进程没了或外发账本正忙，下一次领取按同一正文和同一投递键补发，这一轮不用重做。
+        # 任务这时可能已经结束，没有存下的答复会被当作过期唤醒丢掉（子任务汇总）。
         gate.write("frozen_retry", PublicationWrite(freeze, persist_frozen, withheld))
     receipt, delivery_status = _background_delivery_for_origin(
         delivery, delivery_context, envelope,
