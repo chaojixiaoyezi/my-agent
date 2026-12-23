@@ -23,6 +23,7 @@ def end_process_by(deadline: float, code: int) -> None:
 
 
 def _end(deadline: float, code: int) -> None:
+    # measured: 期限由停机流程给出：12-22 真网关停机期限过后最多 1 秒就结束，这里再多等 10 秒才动手。
     time.sleep(max(0.0, deadline - time.monotonic()))
     try:
         # 日志和标准输出的锁可能正在没回来的线程手里，只能直接写描述符。
