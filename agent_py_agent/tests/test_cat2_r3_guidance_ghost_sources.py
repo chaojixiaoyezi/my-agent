@@ -35,6 +35,10 @@ def _rows(path, query, parameters=()):
 
 
 def test_missing_targets_do_not_create_null_sources(store, tmp_path):
+    seeded = store.guidance.append(
+        {"target_type": "thread", "target_id": "live-seed", "message": "保留真实来源"}
+    )
+    assert store.guidance.pending_report("thread", "live-seed", limit=5) == ([seeded], [])
     for i in range(3):
         assert store.guidance.pending_report("agent_run", f"gwreq-msg-missing{i}", limit=5) == (
             [], []

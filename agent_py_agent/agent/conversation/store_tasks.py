@@ -11,7 +11,7 @@ import os
 import threading
 import uuid
 from collections.abc import Callable, Iterable
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,6 +36,41 @@ from .capability_selection_state import TaskCapabilitySelection
 from .host_actor import HostActorError, HostChannelActor
 from .host_message_context import HostMessageContextBinding
 from .store_index import _file_fingerprint
+
+
+def _update_thread_file_atomic(
+    path: Path,
+    updater: Callable[[dict[str, Any]], dict[str, Any]],
+    *,
+    require_existing: bool = True,
+) -> dict[str, Any]:
+    from .store_threads import _drop_cached_thread
+
+    committed = False
+
+    @contextmanager
+    def on_commit():
+        nonlocal committed
+        yield
+        committed = True
+        _drop_cached_thread(path)
+
+    if update_json_file_atomic.__module__.endswith(".gateway_parts.io"):
+        try:
+            return update_json_file_atomic(
+                path,
+                updater,
+                require_existing=require_existing,
+                commit_scope=on_commit,
+            )
+        except BaseException:
+            if not committed:
+                _drop_cached_thread(path)
+            raise
+    try:
+        return update_json_file_atomic(path, updater, require_existing=require_existing)
+    finally:
+        _drop_cached_thread(path)
 
 
 # LLM: 身份只来自 typed keyword；已有主根不能被新发言人覆盖，旧未知根不自动补认。
@@ -922,7 +957,7 @@ class TaskStore:
                 return replace(latest, interrupted_task_ids=marks).to_dict()
             return replace(updated, interrupted_task_ids=marks).to_dict()
 
-        payload = update_json_file_atomic(
+        payload = _update_thread_file_atomic(
             self.storage.thread_path(thread_id),
             updater,
             require_existing=True,
@@ -950,7 +985,7 @@ class TaskStore:
                 value for value in latest.interrupted_task_ids if value != task_id)).to_dict()
 
         try:
-            update_json_file_atomic(self.storage.thread_path(thread_id), updater, require_existing=True)
+            _update_thread_file_atomic(self.storage.thread_path(thread_id), updater, require_existing=True)
         except FileNotFoundError:
             return False
         return released
@@ -987,7 +1022,7 @@ class TaskStore:
                     recent = task_history.recent(path, latest)
                     return replace(latest, task_ids=tuple(dict.fromkeys((*recent, *latest.active_task_ids))),
                                    task_history_version=1).to_dict()
-                return ConversationThread.from_dict(update_json_file_atomic(
+                return ConversationThread.from_dict(_update_thread_file_atomic(
                     self.storage.thread_path(thread.thread_id), update, require_existing=True))
             thread = write(migrate)
         marked = frozenset(thread.interrupted_task_ids)
@@ -1049,7 +1084,7 @@ class TaskStore:
             changed = True
             return replace(latest, interrupted_task_ids=marks).to_dict()
 
-        update_json_file_atomic(self.storage.thread_path(thread_id), updater, require_existing=True)
+        _update_thread_file_atomic(self.storage.thread_path(thread_id), updater, require_existing=True)
         return changed
 
     # LLM: 先无锁读一次，只有读出坏账才进原 JSON 锁（非阻塞，忙就留到下个维护周期）复核并移动；字节保留在归档目录。
@@ -1106,7 +1141,7 @@ class TaskStore:
                     task_history.initialize(thread_path, replace(latest, task_ids=kept))
             return replace(latest, task_ids=kept).to_dict() if removed else data
 
-        update_json_file_atomic(self.storage.thread_path(thread_id), updater, require_existing=True)
+        _update_thread_file_atomic(self.storage.thread_path(thread_id), updater, require_existing=True)
         if removed:
             _STORE_LOGGER.warning("TASK_LINK_GHOSTS_PRUNED thread=%s removed=%d", thread_id, removed)
         return removed
@@ -1250,7 +1285,7 @@ class TaskStore:
                 updated_at=max(latest.updated_at, current),
             ).to_dict()
 
-        payload = update_json_file_atomic(
+        payload = _update_thread_file_atomic(
             self.storage.thread_path(thread_id),
             updater,
             require_existing=True,

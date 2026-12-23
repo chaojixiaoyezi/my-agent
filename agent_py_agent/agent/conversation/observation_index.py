@@ -242,7 +242,7 @@ class ObservationIndex:
             with self._state_lock:
                 self._empty_parent_stamp = None
             return False
-        if parent_ok and parent_stamp is not None and cache_entry_trustworthy(parent_stamp[2]):
+        if parent_ok and parent_stamp is not None and cache_entry_trustworthy(max(parent_stamp[2], parent_stamp[3])):
             after_ok, after_parent = _real_dir_stamp(self.path.parent)
             if after_ok and after_parent == parent_stamp:
                 with self._state_lock:
@@ -272,7 +272,7 @@ class ObservationIndex:
                     self._empty_dir_stamp = None
             return False
         still_ok, after_stamp = _real_dir_stamp(self.storage.observations_dir)
-        if still_ok and after_stamp == stamp and cache_entry_trustworthy(stamp[2]):
+        if still_ok and after_stamp == stamp and cache_entry_trustworthy(max(stamp[2], stamp[3])):
             with self._state_lock:
                 self._empty_dir_stamp = stamp
         return True

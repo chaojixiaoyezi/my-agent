@@ -47,6 +47,15 @@ def _index(store, kind):
     return store.observations._index if kind == "observation" else store.guidance.ledger.pending_index()
 
 
+def _seeded_index(tmp_path, kind):
+    store = ConversationStore(tmp_path / "conversations")
+    if kind == "observation":
+        (store.storage.observations_dir / "seed.jsonl").touch()
+    else:
+        store.storage.guidance_path("thread", "target").touch()
+    return _index(store, kind)
+
+
 def _query(index, kind):
     return index.pending(20) if kind == "observation" else index.rows("thread", "target", 20, False)[0]
 
@@ -108,7 +117,7 @@ def _run(where, borrows):
 @pytest.mark.parametrize("kind", ["observation", "guidance"])
 @pytest.mark.usefixtures("sqlite_cache_room")
 def test_reused_fast_path_borrow_runs_its_own_read_transaction_and_busy_timeout(tmp_path, monkeypatch, kind, where):
-    index = _index(ConversationStore(tmp_path / "conversations"), kind)
+    index = _seeded_index(tmp_path, kind)
     assert _query(index, kind) == []
     # 外部写者让 -wal/-shm 留在盘上（快路前提），并在借用中途提交，检验每次借用的快照。
     keeper = sqlite3.connect(index.path, check_same_thread=False)
@@ -218,7 +227,7 @@ def test_structural_error_in_a_reused_borrows_prepare_is_rebuilt_before_yield(tm
 # (4) 只读快路在复用连接上遇到 CORRUPT/NOTADB：照旧给 None（退回写路径）、撤销安装记录、登记恢复意图，连接关闭不停放。
 @pytest.mark.parametrize("code", [sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB], ids=["corrupt", "notadb"])
 def test_reused_fast_path_corruption_still_falls_back_and_never_parks(tmp_path, monkeypatch, code):
-    index = _index(ConversationStore(tmp_path / "conversations"), "observation")
+    index = _seeded_index(tmp_path, "observation")
     assert _query(index, "observation") == []
     keeper = sqlite3.connect(index.path)
     keeper.execute("SELECT 1 FROM meta").fetchone()
@@ -258,7 +267,7 @@ def test_reused_fast_path_corruption_still_falls_back_and_never_parks(tmp_path, 
 
 # (5) 损坏意图未消费时快路照旧给 None（让写路径消费意图），并关掉该库停放着的连接。
 def test_pending_corruption_intent_still_yields_none_and_retires_parked_reads(tmp_path):
-    index = _index(ConversationStore(tmp_path / "conversations"), "guidance")
+    index = _seeded_index(tmp_path, "guidance")
     assert _query(index, "guidance") == []
     keeper = sqlite3.connect(index.path)
     keeper.execute("SELECT 1 FROM meta").fetchone()

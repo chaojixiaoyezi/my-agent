@@ -40,7 +40,12 @@ def _query(index, kind):
 
 @pytest.mark.parametrize("kind", ["observation", "guidance"])
 def test_fast_path_reads_in_one_scope_each_run_their_own_read_transaction(tmp_path, kind):
-    index = _index(ConversationStore(tmp_path / "conversations"), kind)
+    store = ConversationStore(tmp_path / "conversations")
+    if kind == "observation":
+        (store.storage.observations_dir / "seed.jsonl").touch()
+    else:
+        store.storage.guidance_path("thread", "target").touch()
+    index = _index(store, kind)
     assert _query(index, kind) == []
     seen = []
     # 外部连接让 -wal/-shm 留在盘上，快路才走只读连接（与 test_observation_index_read_path 相同）。
