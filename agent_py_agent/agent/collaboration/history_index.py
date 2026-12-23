@@ -998,54 +998,57 @@ class CollaborationHistoryIndex:
                     raise OSError("collaboration SQLite directory identity changed")
                 current = self._sqlite_files()
                 if any(not os.path.samestat(info, current[name]) for name, info in pinned.items() if name in current):
-                    raise OSError("collaboration SQLite projection file identity changed")
+                    raise OSError("collaboration SQLite file identity changed")
 
-            db = resources.enter_context(open_budgeted_sqlite(
-                self.path,
-                timeout=5 if deadline is None else max(0, deadline - time.monotonic()),
-                deadline=deadline,
-                blocking=blocking,
-                journal_mode="WAL",
-                synchronous="FULL",
-                foreign_keys=True,
-                busy_timeout_ms=5000 if deadline is None else int(max(0, deadline - time.monotonic()) * 1000),
-            ))
-            scoped = _ScopedHistoryConnection(db, self._root_key)
             verify()
-            if self._ensure_schema(scoped):
-                verify()
-                db.commit()
-            try:
+            check_io_deadline(deadline)
+            timeout = 5 if blocking else 0
+            if deadline is not None:
+                timeout = min(timeout, max(0, deadline - time.monotonic()))
+            db = open_budgeted_sqlite(self.path, self.path.absolute().as_uri() + "?mode=rw", uri=True, timeout=timeout)
+            resources.callback(db.close)
+            db.execute("PRAGMA foreign_keys=ON")
+            verify()
+            scoped = _ScopedHistoryConnection(db, self._root_key)
+            with db:
+                if self._ensure_schema(scoped):
+                    verify()
+                    db.commit()
+                    logger.warning("SQLITE_SCHEMA_REINSTALLED store=collaboration_history path=%s", self.path)
                 yield scoped
                 verify()
-                db.commit()
-            except BaseException:
-                db.rollback()
-                raise
 
     # LLM: 主库及 WAL/SHM/journal 逐个经父目录校验，避免 SQLite 之外额外打开数据库文件触发 POSIX 锁释放。
     # 函数用途: 确认协作 SQLite 文件群未替换为符号链接或硬链接，并仅在显式写门下收紧权限。
     def _sqlite_files(self, *, root_fd=None, tighten=False):
+        # POSIX 上另开再关闭主库或侧车可能释放进程内 SQLite 记录锁，权限修复也只走元数据。
         files = {}
-        for suffix in ("", "-wal", "-shm", "-journal"):
-            name = self.path.name + suffix
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            leaf = self.path.name + suffix
+            path = self.root / leaf if root_fd is None else leaf
+            options = {} if root_fd is None else {"dir_fd": root_fd}
             try:
-                info = os.lstat(name, dir_fd=root_fd) if root_fd is not None else (self.root / name).lstat()
-            except FileNotFoundError:  # absent: 该 SQLite 侧车文件尚未创建或已被清理。
+                info = os.stat(path, follow_symlinks=False, **options)
+            except FileNotFoundError:
+                if suffix:
+                    continue
+                raise
+            if suffix == "-journal" and stat.S_ISREG(info.st_mode) and info.st_nlink == 0:
                 continue
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise ValueError(f"collaboration projection requires a private single-link regular file: {name}")
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or getattr(info, "st_file_attributes", 0) & 0x400):
+                raise OSError("collaboration SQLite must be a regular single-link file")
             if os.name != "nt":
                 if info.st_uid != os.geteuid():
-                    raise PermissionError(f"collaboration projection file belongs to another identity: {name}")
+                    raise PermissionError("collaboration SQLite file belongs to another identity")
                 if info.st_mode & 0o077:
                     if not tighten:
-                        raise PermissionError(f"collaboration projection file is not private: {name}")
-                    if root_fd is not None:
-                        os.chmod(name, stat.S_IMODE(info.st_mode) & ~0o077, dir_fd=root_fd)
-                    else:
-                        os.chmod(self.root / name, stat.S_IMODE(info.st_mode) & ~0o077)
-            files[name] = info
+                        raise ProjectionPermissionRepairRequired("collaboration SQLite file requires mode 0600")
+                    os.chmod(path, stat.S_IMODE(info.st_mode) & ~0o077, follow_symlinks=False, **options)
+                    private = os.stat(path, follow_symlinks=False, **options)
+                    if not os.path.samestat(info, private) or private.st_mode & 0o077:
+                        raise PermissionError("collaboration SQLite file changed during permission repair")
+            files[leaf] = info
         return files
 
     # LLM: native 永远高于 legacy；status!=available 时只清活跃投影，不删历史身份行。
