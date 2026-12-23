@@ -11,7 +11,9 @@ import pytest
 from agent_py_agent.agent.adapter.delivery import GatewayReplyDeliveryStore, PendingGatewayReply
 from agent_py_agent.agent.delivery.registry import build_default_channel_registry
 from agent_py_agent.agent.delivery.service import DeliveryService
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
+from agent_py_agent.tests.kept_helpers import kept_bytes, kept_exists, kept_json, put_kept
 
 
 @pytest.fixture(params=(OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "ou_h13")),
@@ -81,14 +83,14 @@ def test_full_card_keeps_only_terminal_progress_in_receipt(owner_store, interrup
     record = PendingGatewayReply("card", channel, "target", "message", conversation_id="conversation",
                                  progress_draft=draft)
     claimed = _claim(store, record)
-    pending = json.loads(store._pending_path(record.stable_id).read_bytes())
+    pending = kept_json(store._pending_path(record.stable_id))
     assert pending["progress_draft"]["step_id_hashes"] == draft["step_id_hashes"]
     assert len(draft["step_id_hashes"]) == 4096 and len(draft["steps"]) == 50
     if interrupt:
         assert store.discard_interrupted(record)
     else:
         _finish(store, claimed)
-    raw = store._sent_path(record.stable_id).read_bytes()
+    raw = kept_bytes(store._sent_path(record.stable_id))
     terminal = GatewayReplyDeliveryStore(store.root).terminal_receipt(record.stable_id)
     assert terminal == json.loads(raw)
     assert terminal["disposition"] == ("discarded" if interrupt else "sent")
@@ -149,41 +151,35 @@ def test_retention_of_legacy_large_cards(owner_store):
 def test_changed_large_receipt_preserves_new_disposition(owner_store, monkeypatch):
     store, _channel = owner_store
     path = store._sent_path("race")
-    path.parent.mkdir(parents=True)
     payload = {"request_id": "race", "sent_at": 1, "disposition": "sent", "progress_draft": _card_draft()}
     old = json.dumps(payload).encode()
     replacement = json.dumps(dict(payload, disposition="quarantined")).encode()
-    path.write_bytes(old.ljust(len(replacement)))
-    os.utime(path, (1, 1))
+    put_kept(path, old.ljust(len(replacement)), mtime_ns=1_000_000_000)
     load = json.loads
 
     def finish_read(raw):
         parsed = load(raw)
         if isinstance(parsed, dict) and parsed.get("request_id") == "race":
-            # 同一 inode 和长度，读完后文件内容已换成隔离回执。
-            path.write_bytes(replacement)
-            os.utime(path, (2, 2))
+            # 同一条记录、相同字节数；读完后另一份处理结果已写入。
+            put_kept(path, replacement, mtime_ns=2_000_000_000)
         return parsed
 
     monkeypatch.setattr(json, "loads", finish_read)
     result = store.maintain_sent_receipts(now=1_000_000, force=True)
     assert result["kept"] == {"identity_changed": 1}
-    assert path.read_bytes() == replacement
+    assert kept_bytes(path) == replacement
 
 
 def test_file_beyond_receipt_limit_is_kept_without_opening(owner_store, monkeypatch):
     store, _channel = owner_store
     path = store._sent_path("large")
-    path.parent.mkdir(parents=True)
-    with path.open("wb") as stream:
-        stream.truncate(1024 * 1024 + 1)
-    os.utime(path, (1, 1))
-    real_open = os.open
+    put_kept(path, bytes(1024 * 1024 + 1), mtime_ns=1_000_000_000)
+    native = kept_files.read_with_stat
 
-    def checked_open(candidate, flags, mode=0o777, *, dir_fd=None):
-        assert candidate != path
-        return real_open(candidate, flags, mode, dir_fd=dir_fd)
+    def checked_read(candidate, **options):
+        assert candidate != path, "超限的回执只能查大小，不能先读取正文"
+        return native(candidate, **options)
 
-    monkeypatch.setattr(os, "open", checked_open)
+    monkeypatch.setattr(kept_files, "read_with_stat", checked_read)
     report = store.maintain_sent_receipts(now=1_000_000, force=True)
-    assert report["kept"] == {"oversized": 1} and path.exists()
+    assert report["kept"] == {"oversized": 1} and kept_exists(path)
