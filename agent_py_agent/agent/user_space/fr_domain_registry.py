@@ -199,6 +199,13 @@ _DOMAINS = (
            ('original composite message key and first sent-at', 'matching owner bucket, without synthesizing a send')),
 )
 
+KEPT_FILES_DOMAIN = Domain(
+    'kept_files', 'workspace', ('family', 'key'),
+    _paths('gateway', ('input_receipts/<request>.json', 'projection_state/terminal_complete/<request>.json')),
+    refs.RECEIPT, 'original_kept_files',
+    ('exact kept file bytes and mtime_ns at original relative paths',),
+)
+
 
 def _registry(domains):
     entries = {d.name: d for d in domains}

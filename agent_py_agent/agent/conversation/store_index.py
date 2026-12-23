@@ -17,6 +17,17 @@ from typing import Any
 
 from ..common.opaque_id import OpaqueIdError, validate_opaque_id
 
+_KEPT_FILES_MOD = None
+
+
+def _kept_files():
+    global _KEPT_FILES_MOD
+    if _KEPT_FILES_MOD is None:
+        from ..user_space import kept_files as mod
+        _KEPT_FILES_MOD = mod
+    return _KEPT_FILES_MOD
+
+
 _STORE_LOGGER = logging.getLogger("agent.conversation.store")
 
 _SCAN_INDEX_SCHEMA = "conversation.scan_index.v1"
@@ -134,6 +145,15 @@ def _scan_dir_match_names(
     directory: Path, pattern: str, on_entry: Callable[[Path], None] | None = None,
 ) -> frozenset[str] | None:
     _LAST_SCAN_INODES.record = None
+    kept = _kept_files()
+    if kept.active_dir(directory) is not None:
+        names = frozenset(
+            name for name in kept.listing(directory, pattern) if _canonical_scan_name(name, pattern)
+        )
+        if on_entry is not None:
+            for name in names:
+                on_entry(directory / name)
+        return names
     try:
         with os.scandir(directory) as items:
             names = set()

@@ -8,6 +8,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import sqlite3
 import stat
 import threading
 import time
@@ -33,6 +34,16 @@ from .nofollow_fs import (
     read_bytes_beneath,
 )
 from .value_parsing import decode_json_document
+
+_KEPT_FILES_MOD = None
+
+
+def _kept_files():
+    global _KEPT_FILES_MOD
+    if _KEPT_FILES_MOD is None:
+        from ..user_space import kept_files as mod
+        _KEPT_FILES_MOD = mod
+    return _KEPT_FILES_MOD
 
 
 def _ensure_private_stage_mode(fd: int, path: Path) -> None:
@@ -164,13 +175,15 @@ def read_json_object_report(
     """Read a JSON object and preserve a model-visible error for malformed files."""
 
     try:
+        kept = _kept_files() if isinstance(path, Path) else None
+        raw = kept.read(path) if (kept is not None and kept.active_ref(path) is not None) else path.read_bytes()
         # 3.14t：二进制一次读完再解析，不为每次读取新建 TextIOWrapper（_PyCodec_Lookup 驻留互斥锁热点）。
-        payload = decode_json_document(path.read_bytes())
+        payload = decode_json_document(raw)
         if parse_nested_string and isinstance(payload, str):
             payload = json.loads(payload)
     except FileNotFoundError:
         return JsonObjectReadReport({})
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+    except (OSError, sqlite3.Error, json.JSONDecodeError, UnicodeDecodeError) as exc:
         return JsonObjectReadReport({}, _json_object_load_error(path, exc, context))
     if isinstance(payload, dict):
         return JsonObjectReadReport(payload)
@@ -243,6 +256,10 @@ def write_json_file_atomic_unlocked(path: Path, payload: object, *, sort_keys: b
     不可重入,所以临界区内严禁再调 write_json_file_atomic(会自死锁),改调本函数。
     """
 
+    kept = _kept_files()
+    if kept.active_ref(path) is not None:
+        kept.write(path, (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=sort_keys) + "\n").encode("utf-8"))
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
     replaced = False
@@ -389,6 +406,11 @@ def write_private_text_file_atomic_unlocked(
     preserve_bytes: bool = False,
     durable: bool = True,
 ) -> None:
+    kept = _kept_files()
+    if kept.active_ref(path) is not None:
+        data = (_encode_text(content, newline="", errors="surrogateescape") if preserve_bytes else _encode_text(content))
+        kept.write(path, data)
+        return
     if ensure_parent_private:
         ensure_private_dir(path.parent)
     tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
@@ -558,6 +580,14 @@ def write_private_json_file_atomic_no_newline_unlocked(
     replace_once: bool = False, durable: bool = False, commit_barrier=None,
 ) -> None:
     check_io_deadline(deadline)
+    kept = _kept_files()
+    if kept.active_ref(path) is not None:
+        data = _encode_text(serialize_private_json_no_newline(payload, sort_keys=sort_keys))
+        check_io_deadline(deadline)
+        kept.write(path, data)
+        if durable and commit_barrier is not None:
+            commit_barrier(path)
+        return
     content = serialize_private_json_no_newline(payload, sort_keys=sort_keys) if deadline is not None else None
     check_io_deadline(deadline)
     if durable:
@@ -1089,6 +1119,8 @@ def path_thread_lock(path: Path) -> _PathLock:
 
 
 def _path_lock_key(path: Path) -> str:
+    if _kept_files().active_ref(path) is not None:
+        return str(path)
     # 保留 Windows 实际大小写/挂载点及非常规路径的原解析。
     if os.name == "nt" or path.name in ("", ".."):
         return str(path.resolve())
@@ -1219,6 +1251,9 @@ def _locked_json_path(path: Path, *, blocking: bool = True, birth_commit: Callab
         if not acquired:
             reason = "共享文件线程锁繁忙" if deadline_s is None else "共享文件线程锁取锁超时"
             raise BlockingIOError(reason)
+        if _kept_files().active_ref(path) is not None:
+            yield
+            return
         options = {} if birth_commit is None else {"birth_commit": birth_commit}
         if level is not None:
             options["category"] = level

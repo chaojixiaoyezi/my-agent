@@ -17,6 +17,7 @@ import hashlib
 import json
 import logging
 import os
+import sqlite3
 import stat
 import threading
 import time
@@ -70,6 +71,17 @@ except ImportError:  # pragma: no cover - POSIX import guard.
     msvcrt = None
 
 _path_lock = path_thread_lock
+_KEPT_FILES_MOD = None
+
+
+def _kept_files():
+    global _KEPT_FILES_MOD
+    if _KEPT_FILES_MOD is None:
+        from ..user_space import kept_files as mod
+        _KEPT_FILES_MOD = mod
+    return _KEPT_FILES_MOD
+
+
 GATEWAY_REQUEST_FINGERPRINT_SCHEMA = "gateway_request_fingerprint.v1"
 _GATEWAY_REQUEST_FINGERPRINT_KEYS = (
     "kind",
@@ -238,24 +250,27 @@ def write_json_file_atomic(
             write_stage("validate")
         current, _readable, _raw, _version = _read_json_dict_unlocked_report(path)
         require_schema_generation(current)
+        kept = _kept_files()
+        is_kept = kept.active_ref(path) is not None
         if (prepared_path is not None or gateway_initial_write_path.get() == path) and (
-            _version is not None or os.path.lexists(path)
+            _version is not None or (kept.exists(path) if is_kept else os.path.lexists(path))
         ):
             raise GatewayInitialWriteConflict(path)
         check_io_deadline(deadline)
-        from .recovery_pending_index import record_canonical_change
+        if not is_kept:
+            from .recovery_pending_index import record_canonical_change
 
-        armed = _armed_request_deadline() if blocking else None
-        if armed is not None and (armed.http or armed.cleanup):
-            armed_deadline = _effective_request_lock_deadline(armed)
-            projection_deadline = armed_deadline if deadline is None else min(armed_deadline, deadline)
-            try:
-                record_canonical_change(path, blocking=blocking, deadline=projection_deadline)
-            except BlockingIOError as error:
-                # 原 SQLite 写事务尚未提交并已退出，canonical 写入尚未进入。
-                raise GatewayLockDeadlineExpired() from error
-        else:
-            record_canonical_change(path, blocking=blocking, deadline=deadline)
+            armed = _armed_request_deadline() if blocking else None
+            if armed is not None and (armed.http or armed.cleanup):
+                armed_deadline = _effective_request_lock_deadline(armed)
+                projection_deadline = armed_deadline if deadline is None else min(armed_deadline, deadline)
+                try:
+                    record_canonical_change(path, blocking=blocking, deadline=projection_deadline)
+                except BlockingIOError as error:
+                    # 原 SQLite 写事务尚未提交并已退出，canonical 写入尚未进入。
+                    raise GatewayLockDeadlineExpired() from error
+            else:
+                record_canonical_change(path, blocking=blocking, deadline=deadline)
         with _ready_projection_scope(path, payload, blocking=blocking, deadline=deadline, after_ready=ready.callback,
                                      directory_before=directory_before):
             # 先完成两种索引的可恢复登记，再标记进入 canonical 写入。
@@ -274,6 +289,9 @@ def write_json_file_atomic(
             try:
                 if prepared_path is None:
                     write_private_json_file_atomic_no_newline_unlocked(path, payload, sort_keys=sort_keys, **options)
+                elif is_kept:
+                    kept.write(path, prepared_path.read_bytes())
+                    _unlink_tmp_file(prepared_path)
                 else:
                     # 首次发布的私有文件已经刷盘，仍通过原事务核对目标、代次和截止时间。
                     prepared_path.replace(path)
@@ -397,7 +415,17 @@ def read_json_file_report(path: Path, *, context: str = "gateway.json.read", blo
     check_io_deadline(deadline)
     archive_budget = {} if deadline is None else {"deadline": deadline}
     try:
-        if not path.exists():
+        kept = _kept_files()
+        if kept.active_ref(path) is not None:
+            try:
+                raw = kept.read(path)
+            except FileNotFoundError:
+                archived = lookup_gateway_receipt_bytes(path, no_repair=True, **archive_budget)
+                if archived is None:
+                    return GatewayJsonReadReport({})
+                raw = archived
+            payload = json.loads(raw)
+        elif not path.exists():
             archived = lookup_gateway_receipt_bytes(path, no_repair=True, **archive_budget)
             if archived is None:
                 return GatewayJsonReadReport({})
@@ -422,7 +450,7 @@ def read_json_file_report(path: Path, *, context: str = "gateway.json.read", blo
         #   识别：锁忙（含身份核对重试耗尽）要保持“可重试的锁失败”语义，调用方按锁失败处理，
         #   不能当成数据损坏；load_error 仍带上诊断，其余只认 load_error 的调用方行为不变。
         return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context), lock_busy=True, source_error=exc)
-    except (OSError, DataCorruptionError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+    except (OSError, sqlite3.Error, DataCorruptionError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context),
                                      transient=_transient_read_failure(exc), source_error=exc)
     check_io_deadline(deadline)
@@ -460,23 +488,33 @@ def _transient_read_failure(exc: BaseException) -> bool:
 def read_json_snapshot(path: Path, *, context: str = "gateway.json.snapshot", trusted_root: Path | None = None,
                        deadline: float | None = None, wait_for_archive_index: bool = False) -> GatewayJsonReadReport:
     check_io_deadline(deadline)
-    path = Path(os.path.abspath(path))
-    root = Path(path.anchor) if trusted_root is None else Path(os.path.abspath(trusted_root))
-    try:
-        parts = path.relative_to(root).parts
+    kept = _kept_files()
+    if kept.active_ref(path) is not None:
         try:
-            raw = read_bytes_beneath(root, parts)
-        except nofollow_fs.NoFollowPathError as exc:
-            # 普通读取只打开一次目录链；仅对安全叶的原子替换交错使用原严格重验。
-            if not exc.transient_open_race or not nofollow_fs._supports_dir_fd():
-                raise
-            raw = read_bytes_beneath(root, parts, snapshot_retries=2)
-    except FileNotFoundError:
-        raw = None
-    except (OSError, ValueError) as exc:
-        return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context),
-                                     lock_busy=isinstance(exc, BlockingIOError),
-                                     transient=_transient_read_failure(exc), source_error=exc)
+            found = kept.read_with_stat(path)
+            raw = None if found is None else found[0]
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context),
+                                         lock_busy=isinstance(exc, BlockingIOError),
+                                         transient=_transient_read_failure(exc), source_error=exc)
+    else:
+        path = Path(os.path.abspath(path))
+        root = Path(path.anchor) if trusted_root is None else Path(os.path.abspath(trusted_root))
+        try:
+            parts = path.relative_to(root).parts
+            try:
+                raw = read_bytes_beneath(root, parts)
+            except nofollow_fs.NoFollowPathError as exc:
+                # 普通读取只打开一次目录链；仅对安全叶的原子替换交错使用原严格重验。
+                if not exc.transient_open_race or not nofollow_fs._supports_dir_fd():
+                    raise
+                raw = read_bytes_beneath(root, parts, snapshot_retries=2)
+        except FileNotFoundError:  # absent: live hot file does not exist; fall through to sealed archive lookup
+            raw = None
+        except (OSError, ValueError) as exc:
+            return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context),
+                                         lock_busy=isinstance(exc, BlockingIOError),
+                                         transient=_transient_read_failure(exc), source_error=exc)
     check_io_deadline(deadline)
     if raw is None:
         archive_budget = {} if deadline is None else {"deadline": deadline}
@@ -569,9 +607,11 @@ def update_json_file_atomic(
     check_io_deadline(deadline)
     ready = ExitStack()
     directory_before = pending_ready_directory_stamp(path)
+    kept = _kept_files()
+    is_kept = kept.active_ref(path) is not None
     with _locked_json_path(path, blocking=blocking):
         check_io_deadline(deadline)
-        if require_existing and not path.is_file():
+        if require_existing and not (kept.exists(path) if is_kept else path.is_file()):
             raise FileNotFoundError(path)
         current, current_readable, raw_text, read_version = _read_json_dict_unlocked_report(path)
         require_schema_generation(current)
@@ -579,7 +619,7 @@ def update_json_file_atomic(
         updated = _updated_json_dict(updater, current)
         require_schema_generation(updated)
         check_io_deadline(deadline)
-        skip_candidate = not force_write and current_readable and _skip_write_is_safe(path, read_version)
+        skip_candidate = not force_write and current_readable and (is_kept or _skip_write_is_safe(path, read_version))
         if skip_candidate and _serialized_matches(updated, raw_text):
             check_io_deadline(deadline)
             return updated
@@ -634,6 +674,16 @@ def _skip_write_is_safe(path: Path, read_version: os.stat_result | None) -> bool
 #   首先nonblocking/nofollow打开并核实FD普通文件，最多1MiB；超限或特殊文件拒写，不能以缺失降级覆盖未知header。
 # 函数用途: 有界读回路径上的 JSON 对象、是否"存在且可正常解析为对象"，以及磁盘原文。
 def _read_json_dict_unlocked_report(path: Path) -> tuple[dict, bool, str, os.stat_result | None]:
+    kept = _kept_files()
+    if kept.active_ref(path) is not None:
+        try:
+            raw_text = kept.read(path).decode("utf-8")
+            current = json.loads(raw_text)
+        except (FileNotFoundError, json.JSONDecodeError):
+            return {}, False, "", None
+        if not isinstance(current, dict):
+            return {}, False, raw_text, None
+        return current, True, raw_text, None
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
         with os.fdopen(fd, 'rb') as handle:
@@ -991,6 +1041,15 @@ def _private_json_lock(path: Path, *, blocking: bool = True):
 def _locked_json_path(path: Path, *, blocking: bool = True, category=None):
     from ..concurrency.lock_order import category_for_path, check_order, ordered_lock
 
+    if _kept_files().active_ref(path) is not None:
+        handle = path_thread_lock(path)
+        level = category_for_path(path, category)
+        with ordered_lock(level, handle.lock, blocking=blocking, observed_path=path) as acquired:
+            if not acquired:
+                raise BlockingIOError("original_file_transition_busy")
+            with _held_gateway_lock():
+                yield
+        return
     if not blocking:
         with try_locked_file_transition(path, category=category) as acquired:
             if not acquired:
@@ -1169,6 +1228,7 @@ def gateway_lock_retirement_scope(paths: GatewayPaths, lifecycle, *, recheck_inv
 
 def gateway_startup_retirement_scope(paths: GatewayPaths, lifecycle, *, recheck_inventory):
     """启动阶段只登记清单；本代就绪后才由宿主显式启动复核。"""
+    _kept_files().enable_gateway_on_startup(paths.root)
     return _lock_retirement_scope(paths, lifecycle, recheck_inventory, None)
 
 
