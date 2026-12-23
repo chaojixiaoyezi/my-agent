@@ -589,6 +589,21 @@ def _require_background_compact_predecessor(conn, run, agent_run_id, predecessor
         raise RuntimeRecoveryRequiredError(f"后台压缩前的 {blocker[0]} 尚未核实，需先核对原执行结果")
 
 
+def _executions_of_the_step(conn, agent_run_id: str) -> list[str]:
+    """一步里上下文满了会换一次执行，被强杀后接着做的也换；从当前这次往前，到上一步正常做完为止。"""
+    step = []
+    for row in conn.execute(
+            "SELECT a.attempt_id, a.status, "
+            "(SELECT CASE WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json,'$.runtime_status') END FROM runtime_events e "
+            "WHERE e.agent_run_id=a.agent_run_id AND e.attempt_id=a.attempt_id "
+            "AND e.event_type IN ('agent_attempt.completed','agent_run.completed') ORDER BY e.seq DESC LIMIT 1) AS ended_by "
+            "FROM agent_attempts a WHERE a.agent_run_id=? ORDER BY a.attempt_generation DESC", (agent_run_id,)):
+        if step and row["status"] != ATTEMPT_STATUS_RECOVERED and row["ended_by"] != "context_overflow":
+            break
+        step.insert(0, row["attempt_id"])
+    return step
+
+
 def _closeout_evidence_revision(
     conn, row: sqlite3.Row, *, kind: str, ref: str, file_revision: tuple[int, ...],
     exit_proven: bool = False,
@@ -2007,18 +2022,17 @@ class RuntimeRepository(
             return {**result, "status": "recovered" if result.get("recovered") else "blocked", **diagnostics}
 
     def killed_background_steps(self) -> list[dict[str, Any]]:
-        """进程已证实死亡、还没核对清楚的后台一步，和它接着做的那些被强杀的执行；定时轮次由调度恢复核对，不在内。"""
+        """进程已证实死亡、还没核对清楚的后台一步，和同一步里在它之前的执行；定时轮次由调度恢复核对，不在内。"""
         with self._runtime_connection() as conn:
             rows = conn.execute(
-                "SELECT ar.agent_run_id, ar.run_id, at.attempt_id, tr.task_id, at.metadata_json "
+                "SELECT ar.agent_run_id, ar.run_id, at.attempt_id, tr.task_id "
                 "FROM agent_attempts at INDEXED BY idx_agent_attempts_stale_time "
                 "JOIN agent_runs ar ON ar.agent_run_id=at.agent_run_id AND ar.current_attempt_id=at.attempt_id "
                 "JOIN task_runs tr ON tr.task_run_id=ar.task_run_id "
                 "WHERE at.status IN ('running','created','unknown') AND at.status='unknown' AND ar.role='main' "
                 "AND substr(ar.run_id,1,5)!='srun_' AND CASE WHEN json_valid(at.metadata_json) "
                 "THEN json_extract(at.metadata_json,'$.invocation_source') END='background_main_agent'").fetchall()
-        return [{**row, "attempts": [*_json_object(row["metadata_json"]).get("restart_predecessors", ()), row["attempt_id"]]}
-                for row in rows]
+            return [{**row, "attempts": _executions_of_the_step(conn, row["agent_run_id"])} for row in rows]
 
     def told_by_killed_step(self, task_id: str) -> dict:
         """上一步被强杀并已核对清楚时，它做过的事记在哪里；下一步开工后当前执行就换成新的，只交这一次。"""

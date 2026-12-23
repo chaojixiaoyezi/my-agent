@@ -125,29 +125,44 @@ def _write_named(root, name):
             "input": {"path": str(Path(root) / f"owners/local/main/{name}.txt"), "content": f"{name}\n"}}
 
 
-def _goal_life(root, name):
+def _goal_life(root, name, run):
     case = lives._open(Path(root), *([_write_named(root, "first"), "第一步做完了"] if name == "second" else []),
                        _write_named(root, name), "die")
     if name == "second":
         thread = case.store.threads.get_or_create({"canonical_user_id": "user-1", "channel": "feishu",
                                                    "channel_conversation_id": "chat-1", "channel_user_id": "open-1"})
         case.store.tasks.bind({"task_id": "task-bg", "thread_id": thread.thread_id, "goal": "寄信", "status": "active"})
+        if run != "task-bg":  # 目标还没走第一步，本人先问了一句：任务的运行记在那次提问的编号下。
+            repo = case.agent.subagents.runtime_db
+            asked = repo.record_run_creation(owner_id="local/main", goal="寄信", conversation_task_id="task-bg", role="main",
+                                             thread_id=thread.thread_id, run_id=run, invocation_source="gateway")
+            repo.settle_agent_attempt(agent_run_id=asked["agent_run_id"], attempt_id=asked["attempt_id"],
+                                      payload={"runtime_status": "ok"})
         raise_goal_continuation_wake(case.store, case.store.goals.create(
             {"thread_id": thread.thread_id, "task_id": "task-bg", "objective": "寄信"}))
     _cleanup_runtime_repositories([case.agent])
     _later(case)
 
 
-def test_a_goal_is_told_what_its_killed_steps_did_and_not_the_finished_ones_again(tmp_path):
+@pytest.mark.parametrize("first, run", [("finished", "task-bg"), ("compacted", "task-bg"), ("finished", "request-1")])
+def test_a_goal_is_told_what_its_killed_step_did_and_not_the_finished_ones_again(tmp_path, first, run):
     code = "import sys; from agent_py_agent.tests.test_killed_background_turn import _goal_life; _goal_life(*sys.argv[1:])"
     flags = [] if sys._is_gil_enabled() else ["-X", "gil=0"]
     for name in ("second", "third"):  # 第一步做完，第二步和接着做的第三步都跑到一半没了。
-        ended = subprocess.run([sys.executable, *flags, "-B", "-c", code, str(tmp_path), name], capture_output=True, text=True, timeout=110)
+        ended = subprocess.run([sys.executable, *flags, "-B", "-c", code, str(tmp_path), name, run],
+                               capture_output=True, text=True, timeout=110)
         assert ended.returncode == 9, ended.stdout + ended.stderr
     case = lives._open(tmp_path, lives.ANSWER, lives.ANSWER)
+    repo = case.agent.subagents.runtime_db
+    if first == "compacted":  # 第一次执行不是做完了，而是上下文满了，同一步换了一次执行接着做。
+        with repo.transaction() as conn:
+            assert conn.execute(
+                "UPDATE runtime_events SET payload_json=json_set(payload_json,'$.runtime_status','context_overflow') "
+                "WHERE event_type IN ('agent_attempt.completed','agent_run.completed') AND attempt_id="
+                "(SELECT attempt_id FROM agent_attempts ORDER BY attempt_generation LIMIT 1)").rowcount == 1
     _cleanup_runtime_repositories([case.agent])
-    told = case.agent.subagents.runtime_db.told_by_killed_step("task-bg")
-    assert [Path(row["parameters"]["path"]).name for row in killed_step_carry(told).records] == ["second.txt", "third.txt"]
+    told = [Path(row["parameters"]["path"]).name for row in killed_step_carry(repo.told_by_killed_step("task-bg")).records]
+    assert told == (["first.txt"] if first == "compacted" else []) + ["second.txt", "third.txt"]
     for later in (130, 300, 600):
         case.scheduler.tick(now=time.time() + later)
     assert all(f"{name}.txt" in case.model.seen[0] for name in ("first", "second", "third"))
