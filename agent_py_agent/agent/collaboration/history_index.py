@@ -313,7 +313,7 @@ def _sqlite_family_stat_stamp(db_path: Path) -> tuple[tuple[int, int, int, int, 
     for suffix in ("", "-wal", "-journal"):
         target = db_path if not suffix else parent / f"{base}{suffix}"
         try:
-            st = target.lstat()
+            st = target.stat()
         except FileNotFoundError:  # absent: 侧车尚未建立或已清扫时记空；主库缺失则整组失效。
             if not suffix:
                 return None
@@ -349,7 +349,7 @@ def _legacy_table_exists(conn: sqlite3.Connection, table: str) -> bool:
 def _read_legacy_history_snapshot(legacy_path: Path) -> dict[str, list[tuple]]:
     """在写事务外用单一只读快照读出旧 .history-index.sqlite3 全部表行。"""
     snapshot: dict[str, list[tuple]] = {}
-    with readonly_sqlite_connection(legacy_path, blocking=True, timeout=5.0) as src:
+    with closing(sqlite3.connect(f"file:{legacy_path}?mode=ro", uri=True)) as src:
         src.execute("BEGIN")
         specs = (
             ("agents", "SELECT agent_id, payload, source FROM agents ORDER BY rowid"),

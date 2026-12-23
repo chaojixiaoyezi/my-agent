@@ -1224,6 +1224,56 @@ class _CapacityIndex(SubagentRunIndex):
         return True
 
 
+_CAPACITY_INDEX_LOCK = threading.Lock()
+_CAPACITY_INDEXES = OrderedDict()
+_INDEX_GENERATION_LOCK = threading.Lock()
+_INDEX_GENERATION_CACHE: OrderedDict[tuple[str, int, int, bool], str] = OrderedDict()
+_legacy_dev_ino_re = re.compile(r"^(?:\d+|legacy-ino):(\d+)$")
+
+
+def _file_identity(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:  # absent: 目标索引文件尚未创建，返回 None。
+        return None
+    return info.st_dev, info.st_ino
+
+
+def _capacity_generation(directory):
+    owner_root = _owner_root_for_capacity_dir(Path(directory))
+    if owner_root is not None and (_is_cap_family_marked(owner_root) or not (Path(directory) / _CapacityIndex.filename).exists()):
+        return ("runtime_db", str(owner_root))
+    return _file_identity(directory), _file_identity(directory / _CapacityIndex.filename)
+
+
+def _capacity_index(directory, *, read_only=False):
+    """缓存索引及其路径绑定，SQLite 连接仍受共享池配额和代次检查。"""
+    directory = Path(os.path.abspath(directory))
+    key = directory, read_only
+    generation = _capacity_generation(directory)
+    with _CAPACITY_INDEX_LOCK:
+        current = _CAPACITY_INDEXES.get(key)
+        if current is not None and current[0] == generation:
+            _CAPACITY_INDEXES.move_to_end(key)
+            return current[1]
+
+    index = _CapacityIndex(directory, read_only=read_only)
+    observed = _capacity_generation(directory)
+    if generation[0] != "runtime_db" and generation[1] is not None and generation != observed:
+        raise SubagentRunIndexUnavailable("owner capacity index generation changed during lookup")
+    index._bound_generation = observed
+    with _CAPACITY_INDEX_LOCK:
+        current = _CAPACITY_INDEXES.get(key)
+        if current is not None and current[0] == observed:
+            _CAPACITY_INDEXES.move_to_end(key)
+            return current[1]
+        _CAPACITY_INDEXES[key] = observed, index
+        _CAPACITY_INDEXES.move_to_end(key)
+        if len(_CAPACITY_INDEXES) > _MIGRATION_PAGE:
+            _CAPACITY_INDEXES.popitem(last=False)
+    return index
+
+
 def _index_generation(index):
     if isinstance(index, SubagentRunIndex) and index._owner_root is not None:
         try:

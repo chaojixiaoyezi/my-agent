@@ -225,7 +225,7 @@ def test_rebuild_missing_project_index_keeps_legacy_active_slot(tmp_path):
     legacy_idx = oc.SubagentRunIndex(locator.parent.parent)
     original = legacy_idx.index_generation_id()
     with legacy_idx.connect() as db:
-        rk = legacy_idx._root_key
+        rk = legacy_idx.root_key
         for tbl in ("run_runs", "run_meta", "run_inventory", "run_inventory_state", "run_skill_reference_fingerprints"):
             db.execute(f"DELETE FROM {tbl} WHERE root_key=?", (rk,))
 

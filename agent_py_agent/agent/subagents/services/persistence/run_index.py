@@ -398,7 +398,7 @@ kept_files.register_close_hook(_clear_run_enabled_cache)
 
 def _file_stat_sig(path: Path) -> tuple[int, int, int, int] | None:
     try:
-        st = path.lstat()
+        st = path.stat()
     except FileNotFoundError:  # absent: 该 SQLite 文件尚未创建或已被清理。
         return None
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
@@ -875,6 +875,8 @@ class _RunProjection:
 class _RunIndexConnection(TrackedSQLiteConnection):
     """池中的连接保留 SQLite 自身的检查点策略，归还只结束本次借用的游标。"""
 
+    root_key: str = ""
+
 
 class _RunIndexWriteGate:
     """Per-path condition variable to wake deadline-bounded writers without 20ms sleep polling."""
@@ -1008,14 +1010,17 @@ class _RunIndexPool(PooledSqlite):
             return False
         if not self._check_meta:
             return True
+        rk = db.root_key
         if self._check_stop_index:
             row = db.execute(
-                "SELECT count(*) FROM meta WHERE key IN "
-                "('current_membership_revision','skill_reference_revision','stop_index_ready','stop_projection_revision','capacity_outbox_ready','index_generation_id')"
+                "SELECT count(*) FROM run_meta WHERE root_key=? AND key IN "
+                "('current_membership_revision','skill_reference_revision','stop_index_ready','stop_projection_revision','capacity_outbox_ready','index_generation_id')",
+                (rk,),
             ).fetchone()
             return row is not None and row[0] == 6
         row = db.execute(
-            "SELECT count(*) FROM meta WHERE key IN ('current_membership_revision','skill_reference_revision')"
+            "SELECT count(*) FROM run_meta WHERE root_key=? AND key IN ('current_membership_revision','skill_reference_revision')",
+            (rk,),
         ).fetchone()
         return row is not None and row[0] == 2
 
@@ -1266,33 +1271,35 @@ class SubagentRunIndex:
             return row[0]
 
     @staticmethod
-    def _skill_reference_digest(task) -> str:
-        from ..skill_references import canonical_task_skill_reference_fingerprint
+    def _skill_reference_digest(attrs, *, active, in_recovery):
+        # 恢复范围可能含已结束的 run，其 Skill 引用不再保护 Skill。
+        if active:
+            projection = ({key: attrs[key] for key in (
+                "skill_snapshot_refs", "skill_refs", "scheduler_skill_refs", "allowed_skills",
+            ) if key in attrs} if isinstance(attrs, dict) else attrs)
+            return hashlib.sha256(_identity_key(projection).encode()).hexdigest()
+        return "closed" if in_recovery else None
 
-        raw = canonical_task_skill_reference_fingerprint(task)
-        return hashlib.sha256(raw.encode("utf-8")).hexdigest() if raw else ""
-
-    @classmethod
-    def _write_skill_reference_fingerprint(cls, db, run_id: str, digest: str) -> None:
+    @staticmethod
+    def _write_skill_reference_fingerprint(db, run_id, digest):
         rk = db.root_key
-        previous = db.execute(
-            "SELECT digest FROM run_skill_reference_fingerprints WHERE root_key=? AND run_id=?",
-            (rk, run_id),
-        ).fetchone()
-        previous_digest = previous[0] if previous is not None else ""
-        if previous_digest == digest:
-            return
-        if digest:
-            db.execute(
-                "INSERT OR REPLACE INTO run_skill_reference_fingerprints(root_key,run_id,digest) VALUES (?,?,?)",
-                (rk, run_id, digest),
-            )
-        else:
-            db.execute(
+        if digest is None:
+            changed = db.execute(
                 "DELETE FROM run_skill_reference_fingerprints WHERE root_key=? AND run_id=?",
                 (rk, run_id),
+            ).rowcount
+        else:
+            changed = db.execute(
+                "INSERT INTO run_skill_reference_fingerprints(root_key,run_id,digest) VALUES (?,?,?) "
+                "ON CONFLICT(root_key,run_id) DO UPDATE SET digest=excluded.digest "
+                "WHERE run_skill_reference_fingerprints.digest!=excluded.digest",
+                (rk, run_id, digest),
+            ).rowcount
+        if changed:
+            db.execute(
+                "UPDATE run_meta SET value=value+1 WHERE root_key=? AND key='skill_reference_revision'",
+                (rk,),
             )
-        db.execute("UPDATE run_meta SET value=value+1 WHERE root_key=? AND key='skill_reference_revision'", (rk,))
 
     @staticmethod
     def _ensure_capacity_outbox(db) -> bool:
