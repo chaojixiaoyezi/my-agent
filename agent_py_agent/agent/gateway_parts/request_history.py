@@ -1164,6 +1164,9 @@ def _repair_gateway_conversation_messages(
                 )
                 return
         if thread_id and not migrate_only:
+            reopen_conn = connection is not None and getattr(connection, "in_transaction", False)
+            if reopen_conn:
+                connection.commit()
             try:
                 store.messages.seal_torn_tail(thread_id, **({} if blocking else {"blocking": False}))
             except Exception as exc:
@@ -1171,6 +1174,8 @@ def _repair_gateway_conversation_messages(
                               repair_retryable=history_repair_error_retryable(exc))
                 _degrade(load_errors, runtime_error_report(exc, context='gateway.conversation.tail_seal'))
                 return
+            if reopen_conn:
+                _rebegin_ledger_transaction(connection, immediate=False, blocking=blocking)
         with (ledger.connection(durable=not legacy_verified) if connection is None else nullcontext(connection)) as conn:
             if legacy_verified:
                 if _legacy_source_stamp(repair_dir) != expected_legacy_stamp:

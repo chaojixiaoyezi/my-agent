@@ -135,12 +135,9 @@ def _seal_torn_open_fd(path: Path, fd: int, size: int) -> str:
     return action
 
 
-# LLM: Caller owns locked_transcript_path; inspect only the unfinished tail, preserving committed bytes and offsets.
+# LLM: Caller owns transcript_write_boundary; re-read actual file tail inside the boundary before sealing.
 # 函数用途: 完整对象补换行，坏尾先私有留档再裁剪，缺失和完整文件不动。
 def _seal_torn_jsonl_tail(path: Path) -> str:
-    sig = transcript_generation.path_signature(path)
-    if sig is None or sig[2] == 0 or transcript_generation.is_known_clean_head(sig):
-        return ""
     if os.name == "nt" and path.is_symlink():
         return ""
     try:
@@ -781,7 +778,7 @@ class MessageStore:
     # 函数用途: 在读上下文前收口当前线程半行，不扫描其他账本。
     def seal_torn_tail(self, thread_id: str, *, blocking=True) -> str:
         path = self.storage.message_path(thread_id)
-        with locked_transcript_path(path, blocking=blocking):
+        with transcript_write_boundary(path, durable=False, blocking=blocking):
             return _seal_torn_jsonl_tail(path)
 
     # LLM: 仅供已持原消息锁的普通/幂等入口调用；消息写入与活动合并使用原方向，不递归获取非重入消息锁。
