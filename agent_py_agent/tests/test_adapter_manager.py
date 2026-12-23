@@ -1002,7 +1002,8 @@ class TestChannelManagerDurableDelivery:
         ) as submit, patch.object(second, "_poll_gateway_once", return_value="恢复后的答案") as poll, \
              patch.object(second._reply_delivery, "_poll_progress", return_value=([], 0)), \
              patch.object(second_adapter, "finalize_response", return_value=True) as finalizer:
-            finalizer.side_effect = lambda *_args: delivered.set() or True
+            # 对方已经收到、返回还在路上时停机：停机要等这一条记完账，不然重启后得再核对一次。
+            finalizer.side_effect = lambda *_args: delivered.set() or not time.sleep(0.3)
             try:
                 second.start_all()
                 assert delivered.wait(1.0)

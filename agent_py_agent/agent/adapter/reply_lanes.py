@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from functools import partial
 
@@ -15,6 +16,7 @@ _REPLY_WORKERS_COUNT = 5
 class _Lane:
     jobs: OrderedDict = field(default_factory=OrderedDict)
     running: bool = False
+    head: Future | None = None
 
 
 class ReplyLanes:
@@ -29,8 +31,9 @@ class ReplyLanes:
         if self._pool is None:
             self._pool = DurableDaemonThreadPoolExecutor(max_workers=_REPLY_WORKERS_COUNT, thread_name_prefix='reply-send')
 
-    def stop_locked(self):
-        # 正在渠道调用中的工位不能撤回。尚未开工的没有领取，下次启动从规范 pending 重新观察。
+    def stop_locked(self) -> list[Future]:
+        """正在渠道调用中的工位不能撤回，交给调用方在停机期限内等它们记完账。尚未开工的没有领取，下次启动从规范 pending 重新观察。"""
+        sending = [lane.head for lane in self._lanes.values() if lane.running]
         for key, lane in tuple(self._lanes.items()):
             if lane.running:
                 current = lane.jobs.popitem(last=False)
@@ -39,6 +42,7 @@ class ReplyLanes:
             else:
                 del self._lanes[key]
         self._close_if_stopped()
+        return sending
 
     def _close_if_stopped(self):
         if not self._lanes and self._stop.is_set() and self._pool is not None:
@@ -74,8 +78,8 @@ class ReplyLanes:
 
     def _submit_head(self, key, lane):
         record, work = next(iter(lane.jobs.values()))
-        future = self._pool.submit(self._execute, key, lane, record, work)
-        future.add_done_callback(partial(self._record_error, record))
+        lane.head = self._pool.submit(self._execute, key, lane, record, work)
+        lane.head.add_done_callback(partial(self._record_error, record))
 
     def _record_error(self, record, finished):
         if not finished.cancelled() and (error := finished.exception()) is not None:
