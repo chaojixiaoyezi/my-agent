@@ -350,14 +350,21 @@ def reconcile_home_index_page(home, *, owner_id: str, apply: bool = False,
                     progress = {'owner': owner_id, 'phase': phase, 'offset': 0}
                 end = int(progress.get('end', st.st_size))
                 source.seek(offset)
+                block, block_at = b'', 0
                 while offset < end and result['items'] < cap and not spent():
                     if own_id and not progress.get('discard'):
-                        block = source.read(min(_FOREIGN_ROWS_BLOCK_BYTES, end - offset))
-                        own = block.find(own_id)
-                        foreign = block.rfind(b'\n', 0, own if own >= 0 else len(block)) + 1
-                        offset += foreign
+                        if not block_at <= offset < block_at + len(block):
+                            source.seek(offset)
+                            block, block_at = source.read(min(_FOREIGN_ROWS_BLOCK_BYTES, end - offset)), offset
+                        at = offset - block_at
+                        own = block.find(own_id, at)
+                        own_row = block.rfind(b'\n', at, own if own >= 0 else len(block)) + 1
+                        if own < 0 and at and not own_row:
+                            block = b''  # 块尾只剩半行：从这一行的行首重新读一块。
+                            continue
+                        offset = block_at + max(at, own_row)
                         source.seek(offset)
-                        if foreign and own < 0:
+                        if own < 0 and own_row:
                             advanced += 1
                             continue
                     remaining = (budget.max_bytes - result['bytes']) if budget.max_bytes is not None else 8388608
@@ -369,7 +376,7 @@ def reconcile_home_index_page(home, *, owner_id: str, apply: bool = False,
                             result['errors'].append({'code': 'INDEX_SOURCE_CHANGED'})
                         new_size = os.fstat(stamp).st_size
                         end = len(raw) if offset == 0 and new_size >= end else new_size
-                        offset = 0
+                        offset, block = 0, b''
                         progress = {'owner': owner_id, 'phase': phase, 'offset': 0}
                         source.seek(0)
                         continue
