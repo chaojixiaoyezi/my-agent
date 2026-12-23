@@ -37,6 +37,7 @@ from ..delivery.urgent import ring_sent_message, urgent_identity
 from ..gateway_parts.recovery_pending_index import directory_page, private_projection_connection
 from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..io.readonly_sqlite import _regular_identity
+from .reply_lanes import ReplyLanes
 
 _LOGGER = logging.getLogger(__name__)
 _SCHEMA_VERSION = 8
@@ -1465,6 +1466,10 @@ class _GatewayReplyReceiptWorkerMixin(_GatewayQuarantineTerminalizeMixin):
     #   （见下方该类）；本 mixin 只保留 input receipt 的对账状态机，避免单一 mixin 越过尺寸阈值。
 
 
+class _PendingStopCleanup(partial):
+    """只撤消已停止回合的本地待发项并释放领取，不调用渠道发送。"""
+
+
 # LLM: Control receipt reconciliation is separated from input receipt transitions only to keep
 # each capability auditable; both remain methods of the single concrete delivery worker loop.
 # 类用途: 集中处理控制操作轮询、目标绑定和明确终态投递，不创建线程或第二份状态源。
@@ -1752,7 +1757,7 @@ class GatewayReplyDeliveryWorker(
     _GatewayControlReceiptWorkerMixin,
     _GatewayReplyDispatchWorkerMixin,
 ):
-    """一个可恢复轮询线程，不对模型响应设置期限。"""
+    """单一轮询给就绪会话分工；模型尚未答复的记录不占发送工位。"""
 
     # LLM: 仅初始化原投递 worker；短进度上限消费宿主配置，claim/dispatch 身份与最终结果原样保持，不在此发网络请求。
     # 函数用途: 配置可恢复投递循环和流式短窗口，启动仍由原生命周期入口负责。
@@ -1793,12 +1798,13 @@ class GatewayReplyDeliveryWorker(
         self._hub_subscriptions = {}
         self._state_lock = threading.Lock()
         self._run_lock = threading.Lock()
+        self._lanes = ReplyLanes(self._state_lock, self._stop, self._log_record_error)
         self._thread: threading.Thread | None = None
         self._cleanup_thread: threading.Thread | None = None
         self._initial_controls: list[PendingGatewayReply] = []
         self._unwritten_failures = store.unwritten_failures
         self._recent_initial_controls: deque[str] = deque(maxlen=_INITIAL_CONTROL_BATCH_COUNT)
-        # 投递循环异常日志的限频状态：只在投递线程内访问，不需要加锁。
+        # 投递循环和发送工位共同记录；沿用生命周期锁更新限频计数。
         self._due_after: tuple[float, float, str] | None = None
         self._cleanup_after: tuple[float, float, str] | None = None
         self._loop_error_last = ""
@@ -1835,6 +1841,7 @@ class GatewayReplyDeliveryWorker(
             if self._cleanup_thread is not None and self._cleanup_thread.is_alive():
                 return
             self._stop.clear()
+            self._lanes.start_locked()
             self._thread = threading.Thread(target=self._run, name="gateway-reply-delivery", daemon=True)
             self._thread.start()
             if self._cleanup_interrupted is not None:
@@ -1847,6 +1854,7 @@ class GatewayReplyDeliveryWorker(
         self._wake.set()
         self._wake_cleanup.set()
         with self._state_lock:
+            self._lanes.stop_locked()
             thread = self._thread
             cleanup = self._cleanup_thread
         for running in (thread, cleanup):
@@ -1948,9 +1956,10 @@ class GatewayReplyDeliveryWorker(
     ) -> int:
         if record.watch_kind == "host_delivery" or self._stop.is_set() or _reply_due_at(record) > now:
             return 0
-        if record.stable_id in self._unwritten_failures:
-            self._dispatch_failed(self._unwritten_failures[record.stable_id])
+        if self._lanes.contains(record):
             return 0
+        if record.stable_id in self._unwritten_failures:
+            return self._lanes.submit(record, partial(self._settle_unwritten, record))
         if record.dispatch and _dispatch_claim_blocked(record):
             return 0
 
@@ -1970,6 +1979,16 @@ class GatewayReplyDeliveryWorker(
                 if ((confirmed is False and known_not_started)
                         or (confirmed is None and (known_not_started or _provider_replay_allowed(adapter, marker)))):
                     return 0
+        ready = partial(self._run_observed, record, now, dispatch_observation, work)
+        if not marker and isinstance(work, _PendingStopCleanup):
+            return ready()
+        return self._lanes.submit(record, ready)
+
+    def _settle_unwritten(self, record):
+        self._dispatch_failed(self._unwritten_failures[record.stable_id])
+        return 0
+
+    def _run_observed(self, record, now, dispatch_observation, work):
         if self._stop.is_set():
             return 0
         try:
@@ -1986,13 +2005,13 @@ class GatewayReplyDeliveryWorker(
             return 0
         if claimed is None:
             return 0
-        if marker:
+        if record.dispatch:
             before_reconciliation = claimed
             claimed, reconciled = self._reconcile_dispatch(claimed, dispatch_observation)
             if claimed is None:
                 return reconciled
-            if not poll_before_claim or claimed != before_reconciliation:
-                work = self._observe_work(claimed, initial_controls=initial_controls)
+            if dispatch_observation is None or claimed != before_reconciliation:
+                work = self._observe_work(claimed, initial_controls=None)
         if work is None:
             if claimed.dispatch.get("state") == "dispatch-started":
                 # 原进程已证实死亡，重放仍受原提供方窗口控制。只退休旧执行权一次。
@@ -2089,12 +2108,13 @@ class GatewayReplyDeliveryWorker(
             return None
         if ((result.control_kind and result.control_kind != record.control_kind)
                 or (result.target_turn_id and result.target_turn_id != record.request_id)):
-            return partial(self._process_control_receipt, result=result, initial_controls=initial_controls)
+            return partial(self._process_control_receipt, result=result, initial_controls=None)
         if result.control_state in {"prepared", "claimed", "executing", "stop_convergence_pending"}:
             if (record.control_kind == "stop" and result.delivery_status == "accepted"
                     and result.control_state == "stop_convergence_pending"
                     and self.store.needs_interrupted_discard(record)):
-                return partial(self._process_control_receipt, result=result, initial_controls=initial_controls)
+                return _PendingStopCleanup(self._process_control_receipt, result=result,
+                                           initial_controls=initial_controls if not record.dispatch else None)
             if record.claim_epoch == 0:
                 self._queue_initial_control_repoll(record, initial_controls)
             return None
@@ -2103,7 +2123,7 @@ class GatewayReplyDeliveryWorker(
             or (result.control_state == "completed" and result.delivery_status == "unknown")
         ):
             return None
-        return partial(self._process_control_receipt, result=result, initial_controls=initial_controls)
+        return partial(self._process_control_receipt, result=result, initial_controls=None)
 
     def _queue_initial_control_repoll(
         self, record: PendingGatewayReply, initial_controls: list[PendingGatewayReply] | None,
@@ -2299,26 +2319,27 @@ class GatewayReplyDeliveryWorker(
         self._log_loop_error(RuntimeError(details), key=f"record:{stage}:{type(exc).__name__}:{error_number}:{delivery_outcome}")
 
     # LLM: 同类异常按时间窗限频：轮询约每秒一轮，持续失败时不能一秒一条 warning 刷日志；
-    #   窗口内相同异常只累计计数，下一次真正记录时先输出被抑制的次数。只在投递线程内调用，不加锁。
+    #   窗口内相同异常只累计计数，下一次真正记录时先输出被抑制的次数。投递线程和发送工位共用同一组计数。
     # 函数用途: 记录投递循环的意外异常，并对持续重复的同一异常限频。
     def _log_loop_error(self, exc: BaseException, *, key: str = "") -> None:
         now = monotonic()
         message = f"{type(exc).__name__}: {exc}"
         error_key = key or message
-        if error_key == self._loop_error_key and now - self._loop_error_log_at < _LOOP_ERROR_LOG_INTERVAL_SECONDS:
-            self._loop_error_suppressed += 1
-            return
-        if self._loop_error_suppressed:
-            _LOGGER.warning(
-                "gateway reply delivery loop error repeated %d more times: %s",
-                self._loop_error_suppressed,
-                self._loop_error_last,
-            )
-        _LOGGER.warning("gateway reply delivery loop error: %s", message)
-        self._loop_error_last = message
-        self._loop_error_key = error_key
-        self._loop_error_log_at = now
-        self._loop_error_suppressed = 0
+        with self._state_lock:
+            if error_key == self._loop_error_key and now - self._loop_error_log_at < _LOOP_ERROR_LOG_INTERVAL_SECONDS:
+                self._loop_error_suppressed += 1
+                return
+            if self._loop_error_suppressed:
+                _LOGGER.warning(
+                    "gateway reply delivery loop error repeated %d more times: %s",
+                    self._loop_error_suppressed,
+                    self._loop_error_last,
+                )
+            _LOGGER.warning("gateway reply delivery loop error: %s", message)
+            self._loop_error_last = message
+            self._loop_error_key = error_key
+            self._loop_error_log_at = now
+            self._loop_error_suppressed = 0
 
 
 # LLM: Immutable route comparison covers stable id, one-way watch transition, operation receipt,
