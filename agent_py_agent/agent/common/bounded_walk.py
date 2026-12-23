@@ -305,7 +305,9 @@ def directory_page(root: Path, parts: tuple, cursor: dict, limit: int, *,
         return result
     try:
         descriptor = open_directory(root, parts, require_dir_fd=True)
-    except (FileNotFoundError, NotADirectoryError):
+        if open_directory is open_directory_beneath:
+            descriptor = nofollow_fs._detach_directory_stream(descriptor)
+    except (FileNotFoundError, NotADirectoryError):  # absent: missing directory finishes paging cleanly with zero items
         return [], {}, True
     try:
         info = os.fstat(descriptor)
