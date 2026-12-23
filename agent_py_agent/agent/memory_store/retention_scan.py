@@ -3869,10 +3869,18 @@ def _snapshot_lock_proof(home, lock, current, *, moving=False):
 def _is_iso_day(name: str) -> bool:
     if len(name) != 10 or name[4] != "-" or name[7] != "-":
         return False
-    try:
-        return date.fromisoformat(name).isoformat() == name
-    except ValueError:
+    y, m, d = name[:4], name[5:7], name[8:10]
+    if not (y.isascii() and y.isdigit() and m.isascii() and m.isdigit() and d.isascii() and d.isdigit()):
         return False
+    year, month, day = int(y), int(m), int(d)
+    if not (1 <= month <= 12):
+        return False
+    max_day = (
+        31,
+        29 if year % 4 == 0 and (year % 100 != 0 or year % 400 == 0) else 28,
+        31, 30, 31, 30, 31, 31, 30, 31, 30, 31,
+    )[month - 1]
+    return 1 <= day <= max_day
 
 
 def _kept_day_latest_json_key(conn, day: str) -> str | None:
