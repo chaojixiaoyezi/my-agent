@@ -30,6 +30,10 @@ def recover_exited_runner(manager: Any, task: Any, *, takeover_hint: bool = Fals
     facts = exited_attempt_facts(getattr(manager, "runtime_db", None), str(task.id), attempt_id)
     if facts is None:
         return None
+    from ...runtime_db.executor_liveness import attempt_result_owed
+
+    if attempt_result_owed(manager.workspace, task.id, attempt_id):
+        return {**facts, "recovery_action": "original_result_pending", "status": task.status}
     uncertain = facts["uncertain_effects"]
     if uncertain:
         mark_exited_attempt_unknown(manager.runtime_db, facts)

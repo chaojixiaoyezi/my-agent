@@ -11,6 +11,7 @@
 # 模块用途: 用原运行账、任务保存和通知能力推进 runner 收口及恢复，保持原持久事实与交付顺序。
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import sqlite3
@@ -351,6 +352,10 @@ def _store_closeout(save_task: Callable[[SubAgentTask], object], task: Any, fact
     task.attributes = attrs
     try:
         save_task(task)
+    except OSError as exc:
+        if exc.errno == errno.ENOSPC:
+            raise
+        return False
     except Exception:  # noqa: BLE001 - 事实落盘失败不能反过来伪造完成
         return False
     return True

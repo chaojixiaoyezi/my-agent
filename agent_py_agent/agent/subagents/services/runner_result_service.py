@@ -7,11 +7,19 @@ from __future__ import annotations
 
 """Runner result recording and debrief persistence service."""
 
+import errno
+import logging
 import time
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 
+from ...runtime_db.executor_liveness import (
+    attempt_result_owed,
+    retain_attempt_result,
+    retire_attempt_result,
+    unwritten_attempts,
+)
 from .. import debug_trace, runner_completion_wake
 from ..direct_parent_lifecycle import terminal_lessons, terminal_snapshot
 from ..lesson_ledger import (
@@ -49,6 +57,31 @@ from ..utils import _apply_missing_paths
 from .executor_recovery import record_takeover_hint
 from .runner_result_commit import commit_runner_result, prepare_runner_result_commit
 from .runtime_closeout import deliver_parent_wake
+
+
+class RunnerResultStorageFull(RuntimeError):
+    """业务已经结束；原结果现在由本进程的收尾车道保管，不可另造失败或重跑业务。"""
+
+    error_code = "SUBAGENT_RESULT_STORAGE_FULL"
+
+
+def recover_unwritten_runner_results(manager) -> set[tuple[str, str]]:
+    """按原 owner 监督锁推进尚未写成的原结果；准入仍由 canonical exact attempt 裁决。"""
+    workspace = manager.workspace
+    pending = set()
+    for key, record in unwritten_attempts(workspace).items():
+        params, finished_at = record
+        try:
+            manager.runner_result._record_runner_result(params, finished_at)
+        except OSError as exc:
+            if exc.errno != errno.ENOSPC:
+                raise
+            logging.getLogger(__name__).warning("subagent_result_write_deferred run=%s attempt=%s errno=%s",
+                                                *key, exc.errno)
+            pending.add(key)
+        else:
+            retire_attempt_result(workspace, record)
+    return pending
 
 
 def _runner_append_debrief(task, parsed):
@@ -283,6 +316,21 @@ class SubAgentRunnerResultService:
         self,
         params: RecordRunnerResultParams,
     ) -> SubAgentRunnerResult:
+        if params.attempt_id and attempt_result_owed(self.manager.workspace, params.run_id, params.attempt_id):
+            raise RunnerResultStorageFull(f"执行轮 {params.attempt_id} 的原结果已等候提交，不以另一份结果替换。")
+        finished_at = time.time()
+        try:
+            return self._record_runner_result(params, finished_at)
+        except OSError as exc:
+            if exc.errno != errno.ENOSPC or params.dry_run or not params.attempt_id:
+                raise
+            retain_attempt_result(self.manager.workspace, params, finished_at)
+            raise RunnerResultStorageFull(
+                f"子代理 {params.run_id} 执行轮 {params.attempt_id} 的结果尚未写入：磁盘空间不足，"
+                "恢复空间后由原收尾车道提交，不重新执行。"
+            ) from exc
+
+    def _record_runner_result(self, params, now) -> SubAgentRunnerResult:
         task = self.manager.load(params.run_id)
         stale_result = reject_stale_runner_result(self.manager.runtime_db, task, params)
         if stale_result:
@@ -291,7 +339,6 @@ class SubAgentRunnerResultService:
 
         _apply_missing_paths(task, self.manager._build_work_order_paths(task.id, task.task_dir or None))
         self.manager.save(task)
-        now = time.time()
 
         # 系统级工具失败账本(A1):在解析模型输出之前先落系统事实,
         # 后续 build/persist 链路会随任务一起落盘。None(超时/异常)不覆盖旧账本。

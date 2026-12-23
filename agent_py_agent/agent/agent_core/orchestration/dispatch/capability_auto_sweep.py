@@ -1158,6 +1158,9 @@ def _reclaim_dead_running_runs(agent: Any) -> list[dict[str, object]]:
     if manager is None:
         return []
     reclaimed: list[dict[str, object]] = []
+    from ....subagents.services.runner_result_service import recover_unwritten_runner_results
+
+    pending_results = recover_unwritten_runner_results(manager)
     running_errors: list[dict[str, Any]] = []
     tasks = _select_supervision_current_runs(
         manager,
@@ -1170,6 +1173,8 @@ def _reclaim_dead_running_runs(agent: Any) -> list[dict[str, object]]:
     decisions = conversation_lifecycle_decisions(agent, tasks)
     takeover_hint = _takeover_hint_enabled(agent)
     for task in tasks:
+        if pending_results and (task.id, task.runner_active_attempt_id) in pending_results:
+            continue
         decision = decisions.get(str(getattr(task, "id", "") or ""))
         try:
             from ....subagents.services.executor_recovery import recover_exited_runner

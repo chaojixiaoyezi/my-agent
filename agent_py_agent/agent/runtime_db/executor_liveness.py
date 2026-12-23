@@ -53,8 +53,37 @@ class _ExecutorScope:
 
 _ACTIVE: dict[str, _ExecutorScope] = {}
 _LOCK = threading.RLock()
+# 12-22 实测：已结束的执行轮写不下原结果，执行器随即退出。仅未写成的交接占位，正常结果不进表。
+_UNWRITTEN_RESULTS: dict[tuple[int, Path], dict] = {}
 _SCHEMA = "attempt-executor.v1"
 _LOGGER = logging.getLogger(__name__)
+
+
+def unwritten_attempts(workspace):
+    """快照只含该工作区的未交结果；正常巡检不取登记锁或扫描其他使用者。"""
+    if not _UNWRITTEN_RESULTS:
+        return {}
+    with _LOCK:
+        return _UNWRITTEN_RESULTS.get((os.getpid(), workspace), {}).copy()
+
+
+def attempt_result_owed(workspace, run_id, attempt_id):
+    return (run_id, attempt_id) in _UNWRITTEN_RESULTS.get((os.getpid(), workspace), {})
+
+
+def retain_attempt_result(workspace, params, finished_at):
+    with _LOCK:
+        owner = _UNWRITTEN_RESULTS.setdefault((os.getpid(), workspace), {})
+        return owner.setdefault((params.run_id, params.attempt_id), (params, finished_at))
+
+
+def retire_attempt_result(workspace, record):
+    key = (os.getpid(), workspace)
+    with _LOCK:
+        owner = _UNWRITTEN_RESULTS[key]
+        del owner[record[0].run_id, record[0].attempt_id]
+        if not owner:
+            del _UNWRITTEN_RESULTS[key]
 
 
 # LLM: 登记先于执行；finally退出事实仍消费同source，ASK/HCM来源拒绝须typed透传，不能用日志吞掉撤权。

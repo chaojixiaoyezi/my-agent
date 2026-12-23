@@ -456,8 +456,10 @@ def _raise_unsettled_worker_error(error):
     from ...backends.bounded_call import BoundedCallExitUnconfirmedError
     from ...common.owner_write_errors import ToolWriteContextUnavailable
     from ...conversation.agent_tool_approval import find_approval_retirement_error
+    from ...subagents.services.runner_result_service import RunnerResultStorageFull
 
     if find_approval_retirement_error(error) is not None:
         raise error
-    if isinstance(error, (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable, RunnerTimeoutPersistenceError)):
+    if isinstance(error, (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable,
+                          RunnerTimeoutPersistenceError, RunnerResultStorageFull)):
         raise error
