@@ -2,7 +2,6 @@
 import hashlib
 import sqlite3
 from contextlib import closing, contextmanager
-from types import SimpleNamespace
 
 import pytest
 
@@ -16,8 +15,10 @@ from agent_py_agent.agent.adapter.delivery import (
     read_shared_host_discard_summary,
 )
 from agent_py_agent.agent.adapter.progress_draft import GatewayProgressBatch
-from agent_py_agent.agent.gateway_parts.recovery_pending_index import projection_write_token
 from agent_py_agent.agent.io import sqlite_pool
+from agent_py_agent.agent.io.readonly_sqlite import readonly_sqlite_connection
+from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.tests.kept_helpers import kept_exists
 
 
 @pytest.mark.parametrize("channel,user", [("local", "main"), ("feishu", "ou_fixture")])
@@ -26,7 +27,7 @@ from agent_py_agent.agent.io import sqlite_pool
     ("request_result", "response"), ("request_result", "progress"),
     ("input_receipt", "input"), ("control_receipt", "control"),
 ])
-def test_idle_poll_has_no_writer_lease_or_native_commit(tmp_path, channel, user, unavailable, kind, field):
+def test_idle_poll_has_no_writer_lease_or_native_commit(tmp_path, monkeypatch, channel, user, unavailable, kind, field):
     store = GatewayReplyDeliveryStore(tmp_path / "gateway" / "channel-delivery")
     polls = []
 
@@ -49,28 +50,33 @@ def test_idle_poll_has_no_writer_lease_or_native_commit(tmp_path, channel, user,
         deliver_response=not_delivered, deliver_progress=not_delivered, lease=GatewayClaimLeaseConfig(owner="fixture"))
     controls = {"operation_id": "fixture-operation", "receipt_id": "fixture-operation",
                 "control_kind": "steer"} if kind == "control_receipt" else {}
+    path = kept_files.db_path_for_root(store.root.parent)
+    writers = []
+    real_begin = kept_files._begin_write
+
+    def record_begin(conn, db_path, wait_ms):
+        if db_path == path:
+            writers.append(db_path)
+        real_begin(conn, db_path, wait_ms)
+
+    monkeypatch.setattr(kept_files, "_begin_write", record_begin)
     current, created = worker.enqueue(PendingGatewayReply(
         "fixture-turn", channel, user, "fixture-message", conversation_id="fixture-chat", watch_kind=kind, **controls))
     assert created
-    path = store.root / "pending.sqlite3"
-    info = path.stat()
-    identity = info.st_dev, info.st_ino
-    token = projection_write_token(identity)
+    assert writers  # 先验证这项观测确实能看见入队写事务。
+    writers.clear()
     try:
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, isolation_level=None)) as observer:
             version = observer.execute("PRAGMA data_version").fetchone()
-            cookie = observer.execute("SELECT legacy,cookie FROM migration").fetchone()
+            meta_sql = "SELECT key, value FROM ch_delivery_meta ORDER BY key"
+            meta = observer.execute(meta_sql).fetchall()
             for _ in range(5):
                 assert worker.run_once() == 0
             assert polls == [current.request_id] * 5 and store.pending() == [current]
-            # data_version catches a real commit even when WAL leaves the main file mtime alone.
-            # The product token separately catches writer leases which do not commit a row.
-            observations = (
-                observer.execute("PRAGMA data_version").fetchone() == version,
-                observer.execute("SELECT legacy,cookie FROM migration").fetchone() == cookie,
-                projection_write_token(identity) is token,
-            )
-            assert observations == (True, True, True)
+            # data_version 看其他连接实际提交的变更；BEGIN 探针还看得到未改行的写事务。
+            assert observer.execute("PRAGMA data_version").fetchone() == version
+            assert observer.execute(meta_sql).fetchall() == meta
+            assert writers == []
     finally:
         store.close()
 
@@ -104,9 +110,11 @@ def test_independent_shared_census_still_finishes_and_survives_reopen(tmp_path, 
     assert read_shared_host_discard_summary(root / "pending.sqlite3") == summary
 
 
-def _expire_one_read(monkeypatch, owner, name, index, *, nth=1):
-    from agent_py_agent.agent.io.readonly_sqlite import readonly_sqlite_connection
+def _expired_kept_read(db_root, scope, *, writable_hint=None):
+    return readonly_sqlite_connection(kept_files.db_path_for_root(db_root, scope), blocking=False, deadline=0)
 
+
+def _expire_one_read(monkeypatch, owner, name, index, *, nth=1):
     native = getattr(owner, name)
     visited = []
 
@@ -125,11 +133,10 @@ def _expire_one_read(monkeypatch, owner, name, index, *, nth=1):
 @pytest.mark.parametrize("channel,user", [("local", "main"), ("feishu", "ou_fixture")])
 @pytest.mark.parametrize("stage", ["pending_maintenance", "after_delivery"])
 def test_optional_read_deadline_preserves_ready_delivery_and_its_receipt(tmp_path, monkeypatch, channel, user, stage):
-    from agent_py_agent.agent.adapter import delivery
+    from agent_py_agent.agent.adapter import host_delivery_settlement
     from agent_py_agent.agent.gateway_parts import daemon_metadata
 
     root = tmp_path / "gateway" / "channel-delivery"
-    index = root / "pending.sqlite3"
     store = GatewayReplyDeliveryStore(root)
     calls = []
     worker = GatewayReplyDeliveryWorker(store, poll_response=lambda _: "ready",
@@ -140,15 +147,27 @@ def test_optional_read_deadline_preserves_ready_delivery_and_its_receipt(tmp_pat
     # No process probe, service, registered adapter or provider; wall clock and elapsed clock are independent.
     monkeypatch.setattr(daemon_metadata, "build_process_identity", lambda: {"host_id": "fixture", "pid": 1,
         "start_time": "fixture-start"})
-    monkeypatch.setattr(delivery, "time", SimpleNamespace(time=delivery.time.time))
-    owner, name = ((delivery, "private_projection_connection") if stage == "pending_maintenance"
-                   else (delivery._HostSettlementIO, "projection"))
-    visits = _expire_one_read(monkeypatch, owner, name, index)
+    owner, name = ((store, "maintain_pending") if stage == "pending_maintenance"
+                   else (host_delivery_settlement, "advance_shared"))
+    native = getattr(owner, name)
+    stages, reads = [], []
+
+    def expired(db_root, scope, *, writable_hint=None):
+        reads.append(db_root)
+        return _expired_kept_read(db_root, scope, writable_hint=writable_hint)
+
+    def observe_stage(*args):
+        stages.append(stage)
+        with monkeypatch.context() as patch:
+            patch.setattr(kept_files, "_borrow_read_connection", expired)
+            return native(*args)
+
+    monkeypatch.setattr(owner, name, observe_stage)
     try:
         assert worker.run_once() == 1
-        assert visits and store.terminal_receipt(row.stable_id)["disposition"] == "sent"
-        if stage == "pending_maintenance":
-            assert visits[0].get("blocking") is False and isinstance(visits[0].get("deadline"), float)
+        assert stages == [stage] and store.terminal_receipt(row.stable_id)["disposition"] == "sent"
+        # 入库后 pending 维护不再需要读写前意图。收尾统计仍读库，超时不应使同一回复重发。
+        assert reads == ([root.parent] if stage == "after_delivery" else [])
         assert worker.run_once() == 0
         assert calls == [(row.stable_id, "ready")] and not store.pending()
     finally:
@@ -238,14 +257,21 @@ def test_optional_read_retry_retains_existing_write_intent_until_next_tick(tmp_p
 
 
 def test_due_page_read_is_not_optional_maintenance(tmp_path, monkeypatch):
-    from agent_py_agent.agent.adapter import delivery
     from agent_py_agent.agent.io.projection_read_error import ProjectionReadUnavailableError
 
     store = GatewayReplyDeliveryStore(tmp_path / "channel-delivery")
     row, _ = store.put_if_absent(PendingGatewayReply("fixture-due", "local", "main", "fixture-message"))
     worker = GatewayReplyDeliveryWorker(store, poll_response=lambda _: None,
         deliver_response=lambda *_: pytest.fail("unobserved work cannot deliver"))
-    _expire_one_read(monkeypatch, delivery, "private_projection_connection", store.root / "pending.sqlite3", nth=2)
+
+    due = store.due_page
+
+    def expired_due(*args, **options):
+        with monkeypatch.context() as patch:
+            patch.setattr(kept_files, "_borrow_read_connection", _expired_kept_read)
+            return due(*args, **options)
+
+    monkeypatch.setattr(store, "due_page", expired_due)
     try:
         with pytest.raises(ProjectionReadUnavailableError) as error:
             worker.run_once()
@@ -321,7 +347,7 @@ def test_shared_census_reopens_after_last_row_settled_before_first_page_publishe
             for row in rows:
                 for _ in range(12):
                     assert settlement.settle_before_explicit_retry(io, store, row, wall)
-                    if store.was_sent(row.stable_id) and not store._pending_path(row.stable_id).exists():
+                    if store.was_sent(row.stable_id) and not kept_exists(store._pending_path(row.stable_id)):
                         break
                 assert store.terminal_receipt(row.stable_id)["reason"] == "DELIVERY_RECIPIENT_REJECTED"
             assert not store.pending()
@@ -347,7 +373,8 @@ def test_shared_census_reopens_after_last_row_settled_before_first_page_publishe
             break
     assert summary == {"state": "last_complete_sweep", "as_of": now, "by_reason": {
         "DELIVERY_RECIPIENT_REJECTED": 4, "DELIVERY_OUTCOME_UNKNOWN_EXPIRED": 0}}
-    assert all(p.name in {"pending", "sent"} or p.name.startswith("pending.sqlite3") for p in root.iterdir())
+    assert kept_files.db_path_for_root(root.parent).is_file()
+    assert all(p.name in {"pending", "sent"} for p in root.glob("*"))
 
 
 def test_store_without_private_maintenance_clock_can_complete_census(tmp_path):
