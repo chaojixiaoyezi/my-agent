@@ -75,6 +75,11 @@ _COALESCED_WAKE_PENDING: set[str] = set()
 _COALESCE_SCOPE = threading.local()
 # 只保留一次短批容量的越时观察。取出时仍要核对行快照、原件版本和当前终态。
 _DEFERRED_OBSERVATIONS: OrderedDict[tuple[str, str], _DeferredObservation] = OrderedDict()
+# 进程内已受管提交的待派发目录 mtime_ns、脏标记与已结清审计到期时间及库/目录身份，共用 _COALESCED_LOCK。
+_INPROC_READY_MANAGED_MTIME: dict[str, int] = {}
+_INPROC_READY_DIRTY: set[str] = set()
+_INPROC_READY_SETTLED_AUDIT: dict[str, tuple[float, tuple | None, str]] = {}
+_INPROC_READY_ACTIVE_WRITERS: dict[str, int] = {}
 
 
 @dataclass(frozen=True, eq=False)
@@ -241,8 +246,82 @@ def register_ready_dirty_waker(inbox: Path, waker: Callable[[], None]) -> Callab
 
 
 # 函数用途: 唤醒登记在该待派发目录上的就绪索引维护车道（没有登记时什么也不做）。
+def _ready_db_file_identity(db_path: Path) -> tuple | None:
+    try:
+        info = db_path.stat()
+    # absent: 库读不到就没有身份，调用方不走快速路径，照旧完整核对
+    except OSError:
+        return None
+    if db_path.with_name(f"{db_path.name}.recovery-intent.json").exists():
+        return None
+    try:
+        wal = db_path.with_name(f"{db_path.name}-wal").stat()
+        wal_id = (wal.st_dev, wal.st_ino, wal.st_mtime_ns, wal.st_size)
+    # absent: 没有 -wal 是正常状态，身份里记成 None
+    except OSError:
+        wal_id = None
+    return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size, wal_id)
+
+
+def _note_inbox_managed_mtime(inbox: Path, stamp: tuple[str, str] | None) -> None:
+    if not stamp:
+        return
+    parts = stamp[0].split(":")
+    if len(parts) < 3:
+        return
+    key = str(inbox)
+    with _COALESCED_LOCK:
+        _INPROC_READY_MANAGED_MTIME[key] = int(parts[2])
+        _INPROC_READY_SETTLED_AUDIT.pop(key, None)
+
+
+def note_external_inbox_change(inbox: Path) -> None:
+    key = str(inbox)
+    with _COALESCED_LOCK:
+        _INPROC_READY_MANAGED_MTIME.pop(key, None)
+        _INPROC_READY_SETTLED_AUDIT.pop(key, None)
+
+
+def is_inbox_writer_active(inbox: Path) -> bool:
+    with _COALESCED_LOCK:
+        return _INPROC_READY_ACTIVE_WRITERS.get(str(inbox), 0) > 0
+
+
+def _enter_inbox_writer(inbox: Path) -> None:
+    key = str(inbox)
+    with _COALESCED_LOCK:
+        _INPROC_READY_ACTIVE_WRITERS[key] = _INPROC_READY_ACTIVE_WRITERS.get(key, 0) + 1
+
+
+def _exit_inbox_writer(inbox: Path) -> None:
+    key = str(inbox)
+    with _COALESCED_LOCK:
+        count = _INPROC_READY_ACTIVE_WRITERS.get(key, 0) - 1
+        if count <= 0:
+            _INPROC_READY_ACTIVE_WRITERS.pop(key, None)
+        else:
+            _INPROC_READY_ACTIVE_WRITERS[key] = count
+
+
+def is_inbox_managed_clean(inbox: Path, mtime_ns: int | None) -> bool:
+    if mtime_ns is None:
+        return False
+    key = str(inbox)
+    with _COALESCED_LOCK:
+        return (
+            _INPROC_READY_MANAGED_MTIME.get(key) == mtime_ns
+            and key not in _INPROC_READY_DIRTY
+            and not _COALESCED_NAMES.get(key)
+        )
+
+
 def _wake_ready_dirty(inbox: Path) -> None:
-    for waker in _DIRTY_WAKERS.get(str(inbox), ()):
+    key = str(inbox)
+    with _COALESCED_LOCK:
+        _INPROC_READY_DIRTY.add(key)
+        _INPROC_READY_MANAGED_MTIME.pop(key, None)
+        _INPROC_READY_SETTLED_AUDIT.pop(key, None)
+    for waker in _DIRTY_WAKERS.get(key, ()):
         waker()
 
 
@@ -681,49 +760,55 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
         # 原终态的可靠写前登记由 P0 处理；派发提示失败不能阻止原终态提交。
         yield
         return
+    _enter_inbox_writer(path.parent)
     try:
-        yield
-    except BaseException:
-        _wake_ready_dirty(path.parent)
-        raise
-    # 原 canonical 结果已经提交。确认失败由持久 dirty 登记负责补偿。
-    try:
-        published_due = None
-        stamp = projection_file_stamp(path)
-        directory_after = pending_ready_directory_stamp(path)
-        terminal_present = (projection_file_stamp(path.parent.parent / "terminal" / path.name) != "missing"
-                            if payload is not None and stamp != "missing" else None)
-        with private_projection_connection(db_path, blocking=blocking, deadline=deadline) as db:
-            if intent is not None:
-                resolve_active_intent(db, path, intent, payload)
-            if stamp == "missing":
-                _forget(db, path.name, revision)
-                _advance_managed_directory_stamp(db, directory_before, directory_after)
-            elif payload is not None:
-                db.execute("INSERT OR IGNORE INTO requests(name, revision) VALUES(?,?)", (path.name, revision))
-                published_due = _publish(db, path, payload, revision, stamp, terminal=bool(terminal_present))
-                if published_due is not None:
-                    _advance_managed_directory_stamp(db, directory_before, directory_after)
-        if _defer_changed_sources(path.parent, {path.name: (revision, stamp, terminal_present)}, deadline=deadline):
-            published_due = None
+        try:
+            yield
+        except BaseException:
             _wake_ready_dirty(path.parent)
-    except _RETRYABLE:
-        _log.debug("Gateway pending ready confirmation deferred for %s", path.name, exc_info=True)
-        # 原件已经提交，保留精确名字并在原锁释放后同时唤醒派发器。
-        enqueue_coalesced_ready_names(path.parent, (path.name,), wake=True)
-        if observe_readiness:
-            from .request_event_hub import notify_dispatch_ready
+            raise
+        # 原 canonical 结果已经提交。确认失败由持久 dirty 登记负责补偿。
+        try:
+            published_due = None
+            stamp = projection_file_stamp(path)
+            directory_after = pending_ready_directory_stamp(path)
+            terminal_present = (projection_file_stamp(path.parent.parent / "terminal" / path.name) != "missing"
+                                if payload is not None and stamp != "missing" else None)
+            with private_projection_connection(db_path, blocking=blocking, deadline=deadline) as db:
+                if intent is not None:
+                    resolve_active_intent(db, path, intent, payload)
+                if stamp == "missing":
+                    _forget(db, path.name, revision)
+                    _advance_managed_directory_stamp(db, directory_before, directory_after)
+                elif payload is not None:
+                    db.execute("INSERT OR IGNORE INTO requests(name, revision) VALUES(?,?)", (path.name, revision))
+                    published_due = _publish(db, path, payload, revision, stamp, terminal=bool(terminal_present))
+                    if published_due is not None:
+                        _advance_managed_directory_stamp(db, directory_before, directory_after)
+            if _defer_changed_sources(path.parent, {path.name: (revision, stamp, terminal_present)}, deadline=deadline):
+                published_due = None
+                _wake_ready_dirty(path.parent)
+            elif stamp == "missing" or published_due is not None:
+                _note_inbox_managed_mtime(path.parent, directory_after)
+        except _RETRYABLE:
+            _log.debug("Gateway pending ready confirmation deferred for %s", path.name, exc_info=True)
+            # 原件已经提交，保留精确名字并在原锁释放后同时唤醒派发器。
+            enqueue_coalesced_ready_names(path.parent, (path.name,), wake=True)
+            if observe_readiness:
+                from .request_event_hub import notify_dispatch_ready
 
-            after_ready(notify_dispatch_ready, path.parents[2])
-        if intent is not None:
-            wake_active_index(path.parent)
-    else:
-        now = time.time()
-        previously_ready = previous_readiness is not None and not previous_readiness[1] and previous_readiness[0] <= now
-        if observe_readiness and not previously_ready and published_due is not None and published_due <= now:
-            from .request_event_hub import notify_dispatch_ready
+                after_ready(notify_dispatch_ready, path.parents[2])
+            if intent is not None:
+                wake_active_index(path.parent)
+        else:
+            now = time.time()
+            previously_ready = previous_readiness is not None and not previous_readiness[1] and previous_readiness[0] <= now
+            if observe_readiness and not previously_ready and published_due is not None and published_due <= now:
+                from .request_event_hub import notify_dispatch_ready
 
-            after_ready(notify_dispatch_ready, path.parents[2])
+                after_ready(notify_dispatch_ready, path.parents[2])
+    finally:
+        _exit_inbox_writer(path.parent)
 
 
 # LLM: S4-5d：登记失败时原样搬运，随后唤醒就绪索引维护车道补偿；登记已提交而搬运失败仍上抛，不重试搬运。
@@ -739,6 +824,8 @@ def _move_claimed_pending_request(source: Path, target: Path, payload: dict | No
     committed = moved = False
     revision = uuid.uuid4().hex
     directory_before = pending_ready_directory_stamp(source)
+    directory_after = None
+    _enter_inbox_writer(source.parent)
     try:
         with private_projection_connection(_database(source.parent), blocking=False) as db:
             _register_pending_change(db, source, revision)
@@ -750,7 +837,8 @@ def _move_claimed_pending_request(source: Path, target: Path, payload: dict | No
             moved = True
             release_moved_lock_sidecar(source)
             _forget(db, source.name, revision)
-            _advance_managed_directory_stamp(db, directory_before, pending_ready_directory_stamp(source))
+            directory_after = pending_ready_directory_stamp(source)
+            _advance_managed_directory_stamp(db, directory_before, directory_after)
     except _RETRYABLE:
         if moved:
             _wake_ready_dirty(source.parent)
@@ -766,6 +854,9 @@ def _move_claimed_pending_request(source: Path, target: Path, payload: dict | No
     finally:
         if committed and not moved:
             _wake_ready_dirty(source.parent)
+        elif directory_after is not None:
+            _note_inbox_managed_mtime(source.parent, directory_after)
+        _exit_inbox_writer(source.parent)
     return True
 
 
@@ -932,6 +1023,30 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
     """返回是否尚有工作。车道可给出单调时钟截止点和锁外延期回执。"""
     if stale_names:
         enqueue_coalesced_ready_names(inbox, stale_names, wake=False)
+    else:
+        key = str(inbox)
+        with _COALESCED_LOCK:
+            settled_entry = (
+                _INPROC_READY_SETTLED_AUDIT.get(key)
+                if key not in _INPROC_READY_DIRTY and not _COALESCED_NAMES.get(key)
+                else None
+            )
+        if settled_entry is not None:
+            settled_until, saved_identity, saved_inbox_stamp = settled_entry
+            try:
+                current_inbox_stamp = _inbox_stamp(inbox)
+            # absent: 目录戳取不到就不等于已保存的戳，下面作废并走完整核对
+            except (OSError, ValueError):
+                current_inbox_stamp = ""
+            if (settled_until > time.time() and saved_identity is not None
+                    and current_inbox_stamp == saved_inbox_stamp
+                    and _ready_db_file_identity(_database(inbox)) == saved_identity):
+                if on_settled is not None:
+                    on_settled(settled_until)
+                return False
+            with _COALESCED_LOCK:
+                if _INPROC_READY_SETTLED_AUDIT.get(key) == settled_entry:
+                    _INPROC_READY_SETTLED_AUDIT.pop(key, None)
     budget = _ReadyDeadline(deadline)
     try:
         return _reconcile_ready_page(inbox, budget, discovered_future, on_change, on_ready, on_settled)
@@ -1288,8 +1403,15 @@ def _reconcile_ready_page(inbox: Path, budget: _ReadyDeadline, discovered_future
             db_path, budget, current, now, bool(hints), limit, hint_names=tuple(hints),
         )
     if settled:
-        if not migrating and on_settled is not None:
-            on_settled(float(audit[1]))
+        if not migrating:
+            key = str(inbox)
+            db_identity = _ready_db_file_identity(db_path)
+            with _COALESCED_LOCK:
+                _INPROC_READY_DIRTY.discard(key)
+                if db_identity is not None:
+                    _INPROC_READY_SETTLED_AUDIT[key] = (float(audit[1]), db_identity, current)
+            if on_settled is not None:
+                on_settled(float(audit[1]))
         return migrating
 
     scan, cookie, complete = sweep
@@ -1389,8 +1511,15 @@ def _reconcile_ready_page(inbox: Path, budget: _ReadyDeadline, discovered_future
 
     remaining = (migrating or partial or not next_sweep[2] or bool(dirty or audit[2] or audit_names or unresolved)
                  or coalesced_remain)
-    if on_settled is not None and not remaining and not changed and not hints:
-        on_settled(float(next_audit_at))
+    if not remaining and not changed and not hints:
+        key = str(inbox)
+        db_identity = _ready_db_file_identity(db_path)
+        with _COALESCED_LOCK:
+            _INPROC_READY_DIRTY.discard(key)
+            if db_identity is not None:
+                _INPROC_READY_SETTLED_AUDIT[key] = (float(next_audit_at), db_identity, current)
+        if on_settled is not None:
+            on_settled(float(next_audit_at))
     return remaining
 
 
@@ -1466,6 +1595,16 @@ class PendingReadyRecheck:
         proof = 0
         # 后台已核实当前目录代次且无待补条目时，直接沿权威索引放行，不在前台重扫大目录。
         if self._complete_stamp != stamp and not hints:
+            prev_parts = self._complete_stamp.split(":")
+            curr_parts = stamp.split(":")
+            if (len(prev_parts) >= 3 and len(curr_parts) >= 3
+                    and prev_parts[:2] == curr_parts[:2]
+                    and is_inbox_managed_clean(inbox, int(curr_parts[2]))):
+                proof = 2
+                self._cookie, self._unvisited, self._scan_stamp = "", (), stamp
+                self._pins.clear()
+                self._pin_overflow = False
+        if self._complete_stamp != stamp and not hints and not proof:
             try:
                 with private_projection_connection(_database(inbox), blocking=False, read_only=True) as db:
                     proof, = db.execute("""SELECT CASE

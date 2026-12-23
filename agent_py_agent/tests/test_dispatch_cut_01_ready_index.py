@@ -149,19 +149,24 @@ def test_ready_index_regression_guard_steady_zero_opens_and_hot_single_open(tmp_
     monkeypatch.setattr(verified_read_cache, "cache_entry_trustworthy", lambda _ns: True)
     paths = _make_settled_inbox(tmp_path)
 
-    # Warm the verified read cache once.
-    assert request_ready_index.reconcile_ready_slice(paths.inbox) is False
+    from agent_py_agent.agent.io.sqlite_scope import sqlite_lane_read_scope
 
-    # Steady-state cut: second unchanged pass must open 0 read-only SQLite connections.
-    opens = _spy_ro_opens(monkeypatch)
-    assert request_ready_index.reconcile_ready_slice(paths.inbox) is False
-    assert opens[0] == 0, f"expected 0 readonly SQLite opens on steady hit, got {opens[0]}"
+    # Linux 上 SQLite 首次打开 WAL 可能改变 ctime，这次观测不能写入缓存。
+    # 按常驻车道的实际寿命预热物理连接，再以稳定的文件戳验证零读及提示合并。
+    with sqlite_lane_read_scope():
+        assert request_ready_index.reconcile_ready_slice(paths.inbox) is False
+        assert request_ready_index.reconcile_ready_slice(paths.inbox) is False
 
-    # Hot-path cut: dirty hint on unchanged inbox coalesces snapshot + row_lookup into 1 readonly open (not 2).
-    opens[0] = 0
-    request_ready_index.enqueue_coalesced_ready_names(paths.inbox, ("tui-req-1.json",), wake=False)
-    request_ready_index.reconcile_ready_slice(paths.inbox, deadline=time.monotonic() + 5.0)
-    assert opens[0] == 1, f"expected 1 readonly SQLite open for snapshot+row_lookup, got {opens[0]}"
+        # Steady-state cut: second unchanged pass must open 0 read-only SQLite connections.
+        opens = _spy_ro_opens(monkeypatch)
+        assert request_ready_index.reconcile_ready_slice(paths.inbox) is False
+        assert opens[0] == 0, f"expected 0 readonly SQLite opens on steady hit, got {opens[0]}"
+
+        # Hot-path cut: dirty hint on unchanged inbox coalesces snapshot + row_lookup into 1 readonly open (not 2).
+        opens[0] = 0
+        request_ready_index.enqueue_coalesced_ready_names(paths.inbox, ("tui-req-1.json",), wake=False)
+        request_ready_index.reconcile_ready_slice(paths.inbox, deadline=time.monotonic() + 5.0)
+        assert opens[0] == 1, f"expected 1 readonly SQLite open for snapshot+row_lookup, got {opens[0]}"
 
 
 @pytest.mark.parametrize("owner,channel", [("local/main", "tui"), ("providers/feishu/users/ou_sample", "feishu")])

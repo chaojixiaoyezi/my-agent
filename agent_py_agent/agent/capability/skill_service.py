@@ -26,6 +26,10 @@ from ..contracts.gates.skill_guard import SkillGuardRequest, evaluate_skill_guar
 from ..settings.defaults import owner_agent_slot_count
 from ..user_space.owner_policy import EffectiveOwnerPolicy
 from .package_snapshot import CapabilityPackageSnapshot
+from .skill_learning_versions import (
+    learning_recommendation_projection as _DEFAULT_LEARNING_PROJECTION,
+    learning_state_fingerprint as _DEFAULT_LEARNING_FINGERPRINT,
+)
 from .skill_snapshot import (
     SkillLoadError,
     SkillSnapshot,
@@ -80,6 +84,7 @@ _STATIC_SKILL_GUARD = evaluate_skill_guard_gate
 _public_skill_generation = 0
 # 由管理员刷新同一套遍历与已核验读口管理的公开受管技能来源。
 _PUBLIC_SKILL_SOURCES = frozenset({"builtin", "shared"})
+_DEFAULT_REALPATH = os.path.realpath
 
 
 # LLM: 只清可重建的公开进程缓存并递增代次，不遍历各服务；服务私有状态在下一次发现时按代次自行复核公开根，
@@ -220,6 +225,7 @@ class SkillsService:
         self._learning_state: str | None = None
         self._learning_policy: tuple[int, int] | None = None
         self._learning_selection: str | None = None
+        self._resolved_anchors: OrderedDict[str, tuple[str, Path]] = OrderedDict()
         self._lock = threading.RLock()
 
     @property
@@ -261,10 +267,39 @@ class SkillsService:
         self._root_refs.clear()
         self._contents.clear()
         self._content_refs.clear()
+        self._resolved_anchors.clear()
         with _PROCESS_SKILL_CACHE_LOCK:
             self._root_states.clear()
         self._workspace_snapshots.clear()
         self._generation += 1
+
+    def _resolve_anchor_dir(self, raw: str | Path, memo: dict[str, tuple[Path, bool]]) -> tuple[Path, bool]:
+        expanded = str(Path(raw).expanduser())
+        hit = memo.get(expanded)
+        if hit is not None:
+            return hit
+        use_fast = os.name != "nt" and os.path.realpath is _DEFAULT_REALPATH
+        tag = _dir_anchor_tag(expanded) if use_fast else "non_dir"
+        is_real_dir = tag not in ("missing", "non_dir")
+        if use_fast and is_real_dir:
+            with self._lock:
+                cached = self._resolved_anchors.get(expanded)
+                if cached is not None and cached[0] == tag:
+                    self._resolved_anchors.move_to_end(expanded)
+                    result = (cached[1], True)
+                    memo[expanded] = result
+                    return result
+        resolved = Path(expanded).resolve(strict=False)
+        if use_fast and is_real_dir:
+            with self._lock:
+                self._resolved_anchors[expanded] = (tag, resolved)
+                self._resolved_anchors.move_to_end(expanded)
+                capacity = self._capacity
+                while len(self._resolved_anchors) > capacity:
+                    self._resolved_anchors.popitem(last=False)
+        result = (resolved, is_real_dir)
+        memo[expanded] = result
+        return result
 
     # 根签名按校验窗口复用；已检测到的目录或资源变化仍须重建，包和策略每次核对。
     # LLM: primary_workspace_root 是宿主让模型写普通 Skill 的主工作区（会话执行目录或工具工作区）；运行任务目录与它不同时，
@@ -278,13 +313,20 @@ class SkillsService:
         validate_roots: bool = False,
         primary_workspace_root: str | Path | None = None,
     ) -> SkillSnapshot:
-        workspace = Path(workspace_root or self.workspace_root).expanduser().resolve(strict=False)
-        primary = (Path(primary_workspace_root).expanduser().resolve(strict=False)
-                   if primary_workspace_root else None)
+        turn_entry = primary_workspace_root is not None
+        anchor_memo: dict[str, tuple[Path, bool]] = {}
+        raw_workspace = workspace_root or self.workspace_root
+        workspace, _ = self._resolve_anchor_dir(raw_workspace, anchor_memo)
+        if primary_workspace_root and str(primary_workspace_root) not in (str(raw_workspace), str(workspace)):
+            resolved_primary, _ = self._resolve_anchor_dir(primary_workspace_root, anchor_memo)
+            primary = None if resolved_primary == workspace else resolved_primary
+        else:
+            primary = None
         policy = self.policy_provider()
         if not policy.skills_enabled:
             # 总闸关闭：空快照（来源名单是细粒度控制，总闸是 effective flag——对称 memory_policy）
             return _build_snapshot((), (), policy, workspace)
+        from . import skill_learning_versions
         from .skill_learning_versions import (
             freeze_learned_snapshot,
             invalidate_learning_state_cache,
@@ -295,12 +337,29 @@ class SkillsService:
             invalidate_learning_state_cache(self.home_paths)
         limit = int(self.learning_recommended_limit_provider())
         explore = max(0, min(100, int(self.learning_explore_percent_provider())))
-        learning_state = learning_state_fingerprint(self.home_paths)
-        selection_digest = learning_recommendation_projection(
-            self.home_paths,
-            recommended_limit=limit,
-            explore_percent=explore,
+        default_learning_hooks = (
+            skill_learning_versions.learning_state_fingerprint is _DEFAULT_LEARNING_FINGERPRINT
+            and skill_learning_versions.learning_recommendation_projection is _DEFAULT_LEARNING_PROJECTION
+            and _path_stat_signature is _DEFAULT_PATH_STAT_SIGNATURE
         )
+        if (
+            not force_reload
+            and default_learning_hooks
+            and self._learning_state in (None, "")
+            and _learning_registry_status(self.home_paths) == "absent"
+        ):
+            learning_state = ""
+            selection_digest = ""
+        else:
+            learning_state = learning_state_fingerprint(self.home_paths)
+            if default_learning_hooks and learning_state in ("", "learning-state-unavailable"):
+                selection_digest = learning_state
+            else:
+                selection_digest = learning_recommendation_projection(
+                    self.home_paths,
+                    recommended_limit=limit,
+                    explore_percent=explore,
+                )
         policy_pair = (limit, explore)
         with self._lock:
             # 托管发布/语义变更只失效当前 owner 私有状态；绝不联动驱逐跨 owner 的共享/builtin 进程缓存。
@@ -317,9 +376,16 @@ class SkillsService:
             self._learning_state = learning_state
             self._learning_policy = policy_pair
             self._learning_selection = selection_digest
-        roots = self._skill_roots(workspace, policy, primary)
+        roots, known_missing = self._skill_roots_and_missing(
+            workspace, policy, primary, anchor_memo=anchor_memo,
+        )
         manifest, discovery_errors, signature, content, generation = self._manifest_for(
-            roots, force_reload=force_reload, validate_roots=validate_roots)
+            roots,
+            force_reload=force_reload,
+            validate_roots=validate_roots,
+            validate_private_roots=turn_entry,
+            known_missing=known_missing,
+        )
         packages, package_errors = self._packages()
         discovery_errors.extend(package_errors)
         learning = f"{learning_state}:{limit}:{explore}:{selection_digest}"
@@ -412,6 +478,8 @@ class SkillsService:
         while len(self._manifests) > capacity:
             released, _ = self._manifests.popitem(last=False)
             self._hold_roots_locked(released, -1)
+        while len(self._resolved_anchors) > capacity:
+            self._resolved_anchors.popitem(last=False)
         with _PROCESS_SKILL_CACHE_LOCK:
             while len(self._root_states) > capacity:
                 self._root_states.popitem(last=False)
@@ -447,7 +515,15 @@ class SkillsService:
     # 标准根按完整校验时刻限频；显式挂载、guard 钩子和宿主代次保留旧合同，force/clear 必须重扫。
     # 根发现仍合流；私有状态随服务释放，进程仅保留 builtin 树，磁盘 I/O 不占服务锁。
     # 函数用途: 返回当前根集合的manifest、错误、完整签名、只含有内容根的内容签名及所用缓存代次。
-    def _manifest_for(self, roots: tuple[SkillRoot, ...], *, force_reload: bool, validate_roots: bool = False):
+    def _manifest_for(
+        self,
+        roots: tuple[SkillRoot, ...],
+        *,
+        force_reload: bool,
+        validate_roots: bool = False,
+        validate_private_roots: bool = False,
+        known_missing: frozenset[Path] = frozenset(),
+    ):
         generations = getattr(self.home_paths, 'immutable_skill_root_generations', {})
         generations = generations if isinstance(generations, dict) else {}
         public_generation = _public_skill_generation
@@ -465,9 +541,30 @@ class SkillsService:
         custom_guard = evaluate_skill_guard_gate is not _STATIC_SKILL_GUARD
         # 未接能力包版本读口的旧插件宿主，维持逐轮现场发现的原合同。
         legacy_plugin_host = self.plugin_roots is not None and self.package_provider is None
-        parts = {root: _root_signature_part(root, generations, self._root_states,
-                 validate=validate_roots or custom_guard or legacy_plugin_host or root.path in immediate_roots
-                 or (public_stale and root.source in {"builtin", "shared"})) for root in roots}
+        can_skip_missing = (
+            bool(known_missing)
+            and not force
+            and _root_signature_part is _DEFAULT_ROOT_SIGNATURE_PART
+            and _path_stat_signature is _DEFAULT_PATH_STAT_SIGNATURE
+        )
+        parts: dict[SkillRoot, bytes] = {}
+        for root in roots:
+            if can_skip_missing and root.path in known_missing and root.source not in {"builtin", "shared"}:
+                parts[root] = b""
+                continue
+            parts[root] = _root_signature_part(
+                root,
+                generations,
+                self._root_states,
+                validate=(
+                    validate_roots
+                    or custom_guard
+                    or legacy_plugin_host
+                    or root.path in immediate_roots
+                    or (public_stale and root.source in {"builtin", "shared"})
+                    or (validate_private_roots and root.source in {"workspace", "owner"})
+                ),
+            )
         signature = hashlib.sha256(b"".join(parts.values())).hexdigest()
         with self._lock:
             self._trim_caches_locked()
@@ -584,22 +681,98 @@ class SkillsService:
         policy: EffectiveOwnerPolicy,
         primary_workspace_root: Path | None = None,
     ) -> tuple[SkillRoot, ...]:
+        return self._skill_roots_and_missing(workspace_root, policy, primary_workspace_root)[0]
+
+    def _skill_roots_and_missing(
+        self,
+        workspace_root: Path,
+        policy: EffectiveOwnerPolicy,
+        primary_workspace_root: Path | None = None,
+        *,
+        anchor_memo: dict[str, tuple[Path, bool]] | None = None,
+    ) -> tuple[tuple[SkillRoot, ...], frozenset[Path]]:
         enabled = set(policy.enabled_skill_sources)
-        # 只按来源过滤声明；插件也装配完后统一解析一次，仍以来源和真实路径去重。
-        roots = [root for root in self._base_root_candidates(workspace_root, primary_workspace_root)
-                 if not enabled or root.source in enabled]
-        # 插件 Skill 由插件启用这一显式操作授权，不受旧的来源名单限制（已有 owner 的名单不含 plugin），
-        # 但排在最后、优先级最低，不能覆盖同名的工作区/用户/内置 Skill；总闸关闭时上面已返回空快照
-        if self.plugin_roots is not None:
-            roots.extend(SkillRoot(Path(path), source) for path, source in self.plugin_roots())
-        resolved = _dedupe_roots(roots)
+        if os.name == "nt" or os.path.realpath is not _DEFAULT_REALPATH:
+            roots = [root for root in self._base_root_candidates(workspace_root, primary_workspace_root)
+                     if not enabled or root.source in enabled]
+            if self.plugin_roots is not None:
+                roots.extend(SkillRoot(Path(path), source) for path, source in self.plugin_roots())
+            resolved = _dedupe_roots(roots)
+            missing: set[Path] = set()
+        else:
+            memo = anchor_memo if anchor_memo is not None else {}
+            stat_memo: dict[Path, str] = {}
+            ws_resolved, _ = self._resolve_anchor_dir(workspace_root, memo)
+            home_resolved, _ = self._resolve_anchor_dir(self.home_paths.owner_home_dir, memo)
+            candidates: list[tuple[Path, str, bool, bool]] = []
+            if not enabled or "workspace" in enabled:
+                for base, rel in (
+                    (ws_resolved, (".agents", "skills")),
+                    (ws_resolved, (".agent", "skills")),
+                    (home_resolved, ("workspace", ".agents", "skills")),
+                    (home_resolved, ("workspace", ".agent", "skills")),
+                ):
+                    path, is_enoent = _resolve_subpath_beneath(base, rel, stat_memo)
+                    candidates.append((path, "workspace", False, is_enoent))
+            if not enabled or "owner" in enabled:
+                for rel in (("skills",), ("skills", "learned"), ("learned",)):
+                    path, is_enoent = _resolve_subpath_beneath(home_resolved, rel, stat_memo)
+                    candidates.append((path, "owner", False, is_enoent))
+            if not enabled or "shared" in enabled:
+                raw_shared = Path(self.home_paths.shared_skills_dir)
+                shared_resolved, shared_is_dir = self._resolve_anchor_dir(raw_shared, memo)
+                linked = (not shared_is_dir) and os.path.islink(raw_shared)
+                candidates.append((
+                    Path(os.path.abspath(raw_shared)) if linked else shared_resolved,
+                    "shared",
+                    linked,
+                    False,
+                ))
+            if not enabled or "builtin" in enabled:
+                raw_builtin = Path(self.home_paths.shared_builtin_dir)
+                builtin_resolved, builtin_is_dir = self._resolve_anchor_dir(raw_builtin, memo)
+                linked = (not builtin_is_dir) and os.path.islink(raw_builtin)
+                candidates.append((
+                    Path(os.path.abspath(raw_builtin)) if linked else builtin_resolved,
+                    "builtin",
+                    linked,
+                    False,
+                ))
+            if primary_workspace_root is not None and (not enabled or "workspace" in enabled):
+                prim_resolved, _ = self._resolve_anchor_dir(primary_workspace_root, memo)
+                if prim_resolved != ws_resolved:
+                    for rel in ((".agents", "skills"), (".agent", "skills")):
+                        path, is_enoent = _resolve_subpath_beneath(prim_resolved, rel, stat_memo)
+                        candidates.append((path, "workspace", False, is_enoent))
+            if self._extra_roots and (not enabled or "workspace" in enabled):
+                for extra in self._extra_roots:
+                    extra_resolved, _ = self._resolve_anchor_dir(extra, memo)
+                    candidates.append((extra_resolved, "workspace", False, False))
+            if self.plugin_roots is not None:
+                for path, source in self.plugin_roots():
+                    plug_resolved, _ = self._resolve_anchor_dir(Path(path), memo)
+                    candidates.append((plug_resolved, source, False, False))
+            deduped: list[SkillRoot] = []
+            seen: set[tuple[str, str]] = set()
+            missing = set()
+            for actual_path, source, linked, is_enoent in candidates:
+                dedupe_target = str(actual_path.resolve(strict=False)) if linked else str(actual_path)
+                key = (source, dedupe_target)
+                if key in seen:
+                    continue
+                seen.add(key)
+                deduped.append(SkillRoot(actual_path, source))
+                if is_enoent and not linked:
+                    missing.add(actual_path)
+            resolved = tuple(deduped)
         # 先完成本次来源过滤和链接解析。只借用本服务仍持有的同来源同路径根，
         # 不合并 Windows 上仅大小写不同的路径，也不保留额外的历史根。
         with self._lock:
-            return tuple(
+            held_roots = tuple(
                 held[0] if (held := self._root_refs.get(root)) and str(held[0].path) == str(root.path) else root
                 for root in resolved
             )
+        return held_roots, frozenset(missing)
 
 
 # 来源和真实存在的路径参与身份；缺失根为空分量，不能让工作区名称挤占内容缓存。
@@ -657,7 +830,7 @@ def _skill_tree_state(
                 cache.move_to_end(str(path))
         else:
             cached = _PROCESS_BUILTIN_ROOT_CACHE.get(key) if builtin and key is not None else None
-    if cached is not None and not validate and 0 <= now - cached.validated_at < CACHE_TRUST_AGE_SECONDS:
+    if cached is not None and not validate and (builtin or 0 <= now - cached.validated_at < CACHE_TRUST_AGE_SECONDS):
         return cached
     if (cached is not None and (builtin or cached.settled)
             and all(_path_stat_signature(Path(row[0])) == row for row in cached.stats[1:])):
@@ -1165,6 +1338,76 @@ def _guard_codes(decision: dict[str, object]) -> str:
 # 函数用途: 为技能发现或加载失败构造带来源身份的错误记录。
 def _error(root: SkillRoot, path: Path, code: str, message: str) -> SkillLoadError:
     return SkillLoadError(path=str(path), code=code, message=message, source=root.source)
+
+
+def _dir_anchor_tag(raw_path: str) -> str:
+    try:
+        info = os.lstat(raw_path)
+    except OSError:
+        return "missing"
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return "non_dir"
+    return f"{info.st_dev}:{info.st_ino}:{info.st_mode}"
+
+
+def _subpath_entry_kind(target: Path, stat_memo: dict[Path, str]) -> str:
+    cached = stat_memo.get(target)
+    if cached is not None:
+        return cached
+    try:
+        mode = target.lstat().st_mode
+    except OSError as exc:
+        kind = "enoent" if exc.errno == errno.ENOENT else "other"
+        stat_memo[target] = kind
+        return kind
+    if stat.S_ISLNK(mode):
+        kind = "symlink"
+    elif stat.S_ISDIR(mode):
+        kind = "dir"
+    else:
+        kind = "file"
+    stat_memo[target] = kind
+    return kind
+
+
+def _resolve_subpath_beneath(
+    base: Path,
+    parts: tuple[str, ...],
+    stat_memo: dict[Path, str],
+) -> tuple[Path, bool]:
+    current = base
+    for index, part in enumerate(parts):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return base.joinpath(*parts).resolve(strict=False), False
+        candidate = current / part
+        kind = _subpath_entry_kind(candidate, stat_memo)
+        if kind == "enoent":
+            return candidate.joinpath(*parts[index + 1:]), True
+        if kind in ("symlink", "other"):
+            return base.joinpath(*parts).resolve(strict=False), False
+        current = candidate
+        if kind == "file" and index + 1 < len(parts):
+            return current.joinpath(*parts[index + 1:]), False
+    return current, False
+
+
+def _learning_registry_status(home_paths: object) -> str:
+    try:
+        raw_dir = home_paths.owner_skill_learning_dir
+    except AttributeError:
+        return "absent"
+    if not raw_dir:
+        return "absent"
+    sig = _path_stat_signature(Path(raw_dir) / "registry.json")
+    if len(sig) < 7 and sig[2] == errno.ENOENT:
+        return "absent"
+    return "present"
+
+
+_DEFAULT_ROOT_SIGNATURE_PART = _root_signature_part
+_DEFAULT_PATH_STAT_SIGNATURE = _path_stat_signature
 
 
 __all__ = ["SkillRoot", "SkillsService"]

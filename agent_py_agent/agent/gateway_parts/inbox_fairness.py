@@ -217,11 +217,12 @@ def _connect(
     read_deadline: float | None = None,
 ):
     from ..io.readonly_sqlite import (
-        _projection_directory,
+        projection_writer_directory,
         _regular_identity,
         readonly_sqlite_connection,
     )
     from ..io.sqlite_pool import open_budgeted_sqlite
+    from ..io.sqlite_scope import projection_writer_lease
     from .io import _armed_request_deadline
     from .recovery_pending_index import (
         note_projection_write,
@@ -260,16 +261,20 @@ def _connect(
         deadline = min(deadline, armed.deadline)
     for _ in range(2):
         check_io_deadline(deadline)
-        with _projection_directory(path) as (_, verify):
+        with projection_writer_directory(path) as (_, verify, before_open):
             identity = _hot_identity(path, accept_birth_wait=create)
             if identity is not None:
                 for suffix in ("-journal", "-wal", "-shm"):
                     _regular_identity(path.with_name(path.name + suffix))
-                options = {"uri": True, "timeout": max(0.0, deadline - time.monotonic())}
+                timeout = max(0.0, deadline - time.monotonic())
                 # R5-D：本连接改过行时，在事务退出（提交或回滚）后换新账本的进程内写代次令牌，使空载探测证明失效。
                 changed = False
                 try:
-                    with closing(open_budgeted_sqlite(path, path.as_uri() + "?mode=rw", **options)) as conn, conn:
+                    writer = (projection_writer_lease(path, timeout=timeout, opener=_connect, before_open=before_open)
+                              if os.name == "posix"
+                              else closing(open_budgeted_sqlite(path, path.as_uri() + "?mode=rw", uri=True,
+                                                                 timeout=timeout)))
+                    with writer as conn, conn:
                         verify()
                         if _regular_identity(path) != identity:
                             raise OSError("gateway inbox ledger changed during connect")
@@ -282,10 +287,11 @@ def _connect(
                                 check_io_deadline(deadline)
                                 remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
                                 conn.execute(f"PRAGMA busy_timeout={remaining_ms}")
+                            before = conn.total_changes
                             try:
                                 yield conn
                             finally:
-                                changed = _connection_changed(conn)
+                                changed = _connection_changed(conn, before)
                             verify()
                             if _regular_identity(path) != identity:
                                 raise OSError("gateway inbox ledger changed during transaction")
@@ -317,9 +323,9 @@ def _ledger_ready(conn: sqlite3.Connection) -> bool:
 
 
 # 函数用途: 判断账本连接是否改过行；读不到计数（连接已坏）时按改过处理。
-def _connection_changed(conn: sqlite3.Connection) -> bool:
+def _connection_changed(conn: sqlite3.Connection, before: int) -> bool:
     try:
-        return conn.total_changes > 0
+        return conn.total_changes != before
     except sqlite3.Error:
         return True
 

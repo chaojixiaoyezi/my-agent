@@ -7,6 +7,7 @@ from sqlite3 import OperationalError
 from typing import TYPE_CHECKING
 
 from ..user_space.storage_lanes import STORAGE_LANE_SLICE_ENTRIES, STORAGE_LANE_SLICE_MS
+from .history_index import CollaborationHistoryIndex
 from .models import CaseDecision, new_decision_id
 from .request_status import (
     CollaborationRequestStatus,
@@ -69,6 +70,10 @@ class CollaborationCoordinator:
             return []
         limits = (self.policy.urgent_min_evidence_packets, self.policy.normal_min_evidence_packets)
         index = self.store.history_index
+        is_history_index = isinstance(index, CollaborationHistoryIndex)
+        if is_history_index and index.coordinator_can_skip_tick(now=now, limits=limits):
+            return []
+        write_revision = index._write_revision if is_history_index else 0
         try:
             previous, rows, partial, dirty = index.tick_page(
                 now=now, limits=limits, limit=STORAGE_LANE_SLICE_ENTRIES, deadline=deadline,
@@ -127,6 +132,9 @@ class CollaborationCoordinator:
             if len(rows) < STORAGE_LANE_SLICE_ENTRIES:
                 cursor = None
                 if previous in (None, ("null",)) and not checks:
+                    if (is_history_index and not partial and not dirty and not decisions
+                            and index._last_tick_min_due is not None):
+                        index.record_coordinator_idle_state(write_revision, limits, index._last_tick_min_due)
                     return decisions
         try:
             index.save_tick_progress(previous=previous, cursor=cursor, checks=checks, limits=limits)

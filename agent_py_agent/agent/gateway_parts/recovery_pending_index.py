@@ -25,6 +25,7 @@ from ..io.readonly_sqlite import (
     _regular_file_stat,
     _regular_identity,
     projection_read_failure,
+    projection_writer_directory,
     readonly_sqlite_connection,
 )
 from ..io.sqlite_connection import TrackedSQLiteConnection, sqlite_error_details
@@ -96,6 +97,9 @@ _IDLE_PROOF_MAX_AGE_SECONDS = 30.0
 _DISCOVERY_CONFIRMED: OrderedDict[tuple, str] = OrderedDict()
 # 发现确认表的容量上限，超出按最久未用淘汰；淘汰只会让该库回到精确目录戳比对。
 _DISCOVERY_CONFIRMED_MAX_ENTRIES = 512
+# 进程内已知待核键集合与已结清库身份，与扫描游标同用 _INPROC_SCAN_CURSORS_LOCK。
+_INPROC_PENDING_DEBT: OrderedDict[tuple[str, str], set[str]] = OrderedDict()
+_INPROC_CLEAN_STATE: OrderedDict[tuple[str, str], tuple[int, int]] = OrderedDict()
 
 
 # 函数用途: 取一个库（或库内类别）当前的进程内写代次令牌；首次取时登记一个新令牌。
@@ -221,10 +225,7 @@ def _confirm_discovery(database_identity, kind: str, directory_identity: str) ->
 
 
 def _resolved_db_key(path: Path) -> str:
-    try:
-        return str(path.resolve())
-    except OSError:
-        return str(path.absolute())
+    return str(path.absolute())
 
 
 def _clear_inproc_scan_cursor(path: Path, db_identity: tuple[int, int] | None, kind: str) -> None:
@@ -327,9 +328,16 @@ def register_recovery_change_waker(root: Path, kind: str, waker: Callable[[], No
     return register_ordered_waker(_CHANGE_WAKERS_LOCK, _CHANGE_WAKERS, (str(Path(root)), kind), waker)
 
 
+def register_recovery_target_waker(root: Path, kind: str, waker: Callable[[str], None]) -> Callable[[], None]:
+    """与原投影通知共用锁和注销协议；按类别向消费者传精确 request_id。"""
+    if kind not in {"terminal", "receipt"}:
+        raise ValueError("invalid recovery projection kind")
+    return register_ordered_waker(_CHANGE_WAKERS_LOCK, _CHANGE_WAKERS, (str(Path(root)), f"{kind}_target"), waker)
+
+
 def register_terminal_target_waker(root: Path, waker: Callable[[str], None]) -> Callable[[], None]:
     """与原投影通知共用锁和注销协议；只给需要精确提示的消费者传原请求文件名。"""
-    return register_ordered_waker(_CHANGE_WAKERS_LOCK, _CHANGE_WAKERS, (str(Path(root)), "terminal_target"), waker)
+    return register_recovery_target_waker(root, "terminal", waker)
 
 
 # LLM: B5B：写等待“含失败”。with 体在拿到写权之前抛出（锁等待截止、忙、连接前核验失败）时，按请求到失败的时长
@@ -384,8 +392,8 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
         lock_options = {"deadline_s": deadline} if blocking and deadline is not None else {}
         directory_options = {"read_only": True} if existing_parent else {}
         lock_attempts: list[int] = []
-        with _wait_observed_on_failure(path, asked, lambda: granted is not None), _projection_directory(
-                path, **directory_options) as (parent_fd, verify), locked_json_path(
+        with _wait_observed_on_failure(path, asked, lambda: granted is not None), projection_writer_directory(
+                path, **directory_options) as (parent_fd, verify, before_open), locked_json_path(
                 path, blocking=blocking, **lock_options,
                 birth_commit=(lambda _: _existing_parent_lock(path, parent_fd, verify)) if existing_parent
                 else ((lambda fallback: _parent_fd_lock_birth(parent_fd, path.name + ".lock", fallback, lock_attempts))
@@ -408,9 +416,9 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
                         sidecars = _projection_sidecar_identities(path)
                     # 先退休旧库，避免旧 SQLite 连接仍持有已摘除库的侧车。
                     discard_budgeted_writer(path)
-                    from ..io.sqlite_scope import ensure_private_sqlite_birth
+                    from ..io.sqlite_scope import ensure_private_projection_birth
 
-                    ensure_private_sqlite_birth(path, parent_fd=parent_fd)
+                    ensure_private_projection_birth(path, parent_fd=parent_fd)
                     info = _regular_file_stat(path)
                 if info is None:
                     raise ValueError("projection identity missing before connect")
@@ -428,7 +436,7 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
                     path, identity,
                     open_connection=lambda: _open_projection_writer(
                         path, identity, verify, info.st_size, timeout, active_wal=_has_projection_wal(sidecars),
-                        is_wal_projection=is_wal_projection,
+                        is_wal_projection=is_wal_projection, before_open=before_open,
                     ),
                     prepare_close=lambda db: _prepare_projection_writer_close(db, path, identity),
                     retain_connection=lambda db: db._projection_checkpoint_disabled,
@@ -600,7 +608,9 @@ def _projection_busy_timeout(blocking: bool, deadline: float | None) -> float:
 
 
 def _open_projection_writer(path: Path, identity: tuple, verify: Callable[[], None], size: int, timeout: float, *,
-                            active_wal: bool, is_wal_projection: bool):
+                            active_wal: bool, is_wal_projection: bool, before_open=None):
+    if before_open is not None:
+        before_open()
     # 淘汰上一代连接可能刚刚登记了混代意图；在打开 SQLite 之前再看一次。
     verify()
     _require_projection_generation(path)
@@ -837,6 +847,8 @@ class RecoveryPendingIndex:
         self.terminal_held_review: tuple[tuple[str, int], ...] = ()
         # R5-D：本实例写事务里记过进展的类别；事务退出后换新该类别的进程内写代次令牌。
         self._changed_kinds: dict[str, str] = {}
+        self._pending_added: list[tuple[str, str]] = []
+        self._pending_cleared: list[tuple[str, str]] = []
         if _initial_change is not None:
             self.begin(*_initial_change)
 
@@ -870,8 +882,12 @@ class RecoveryPendingIndex:
                     if identity is not None:
                         note_projection_write((*identity, kind))
                     self._remember_progress(kind, identity, progress)
+            if self._pending_added or self._pending_cleared:
+                self._apply_inproc_pending_changes()
         finally:
             self._changed_kinds.clear()
+            self._pending_added.clear()
+            self._pending_cleared.clear()
 
     # 函数用途: 复用原快照的 progress_<kind>，外进程写入也能在下一次维护读时复位节拍。
     def _remember_progress(self, kind: str, identity: tuple[int, int] | None, progress: str) -> None:
@@ -884,6 +900,62 @@ class RecoveryPendingIndex:
             _PROGRESS_VIEWS.move_to_end(key)
             while len(_PROGRESS_VIEWS) > _WRITE_TOKEN_MAX_ENTRIES:
                 _PROGRESS_VIEWS.popitem(last=False)
+
+    def _apply_inproc_pending_changes(self) -> None:
+        db_key = _resolved_db_key(self.path)
+        with _INPROC_SCAN_CURSORS_LOCK:
+            for kind, request_id in self._pending_added:
+                key = (db_key, kind)
+                debt = _INPROC_PENDING_DEBT.get(key)
+                if debt is None:
+                    debt = set()
+                    _INPROC_PENDING_DEBT[key] = debt
+                debt.add(request_id)
+                _INPROC_PENDING_DEBT.move_to_end(key)
+                while len(_INPROC_PENDING_DEBT) > _INPROC_AUDIT_MAX_CURSORS:
+                    _INPROC_PENDING_DEBT.popitem(last=False)
+            for kind, request_id in self._pending_cleared:
+                key = (db_key, kind)
+                debt = _INPROC_PENDING_DEBT.get(key)
+                if debt is not None:
+                    debt.discard(request_id)
+                    if not debt:
+                        _INPROC_PENDING_DEBT.pop(key, None)
+
+    def _note_inproc_clean(self, kind: str, identity: tuple[int, int] | None) -> None:
+        if identity is None:
+            return
+        key = (_resolved_db_key(self.path), kind)
+        with _INPROC_SCAN_CURSORS_LOCK:
+            if not _INPROC_PENDING_DEBT.get(key):
+                _INPROC_CLEAN_STATE[key] = identity
+                _INPROC_CLEAN_STATE.move_to_end(key)
+                while len(_INPROC_CLEAN_STATE) > _INPROC_AUDIT_MAX_CURSORS:
+                    _INPROC_CLEAN_STATE.popitem(last=False)
+
+    def inproc_pending_state(self, kind: str, *, check_identity: bool = False) -> tuple[bool | None, tuple[str, ...]]:
+        """返回进程内已知待核状态：(True, ids) 有债，(False, ()) 已确认清零，(None, ()) 未知。"""
+        key = (_resolved_db_key(self.path), kind)
+        with _INPROC_SCAN_CURSORS_LOCK:
+            debt = _INPROC_PENDING_DEBT.get(key)
+            if debt:
+                return True, tuple(debt)
+            saved_identity = _INPROC_CLEAN_STATE.get(key)
+        if saved_identity is None:
+            return None, ()
+        if check_identity:
+            try:
+                info = self.path.stat()
+                current = (info.st_dev, info.st_ino)
+            # absent: 取不到库的身份就当作不知道，下面作废“已清零”，改走完整核对
+            except OSError:
+                current = None
+            if current != saved_identity:
+                with _INPROC_SCAN_CURSORS_LOCK:
+                    if _INPROC_CLEAN_STATE.get(key) == saved_identity:
+                        _INPROC_CLEAN_STATE.pop(key, None)
+                return None, ()
+        return False, ()
 
     # 函数用途: 只决定车道节拍，不开库、不探文件；同进程并发登记在快照后也会换代。
     def pending_signature(self, kind: str) -> tuple | None:
@@ -979,6 +1051,7 @@ class RecoveryPendingIndex:
         db.execute("INSERT INTO entries VALUES (?,?,?,1,'') ON CONFLICT(kind,request_id) "
                    "DO UPDATE SET version=excluded.version,pending=1", (kind, request_id, version))
         self._note_progress(db, kind)
+        self._pending_added.append((kind, request_id))
         return version
 
     # LLM: 审计观察只唤醒变化行；相同stat不能反复制造新版本而饿死原恢复页。
@@ -996,6 +1069,7 @@ class RecoveryPendingIndex:
                    "DO UPDATE SET version=excluded.version,pending=1,stamp=excluded.stamp",
                    (kind, request_id, version, stamp))
         self._note_progress(db, kind)
+        self._pending_added.append((kind, request_id))
         return version, 1
 
     def _refresh_position(self, db, kind):
@@ -1358,11 +1432,13 @@ class RecoveryPendingIndex:
                         cached_idle = self._idle_count_for_position(kind, directory, pos, db_id, q_count)
                         if cached_idle is not None:
                             self._remember_kind_idle(proof, pos, cached_idle)
+                            self._note_inproc_clean(kind, db_id)
                             return (), cached_idle
                 if snapshot is None:
                     snapshot = self._read_refresh_snapshot(kind, idle_directory=None if audit_due else directory)
             if isinstance(snapshot, tuple) and len(snapshot) == 4 and snapshot[0] == "idle_meta":
                 self._remember_kind_idle(proof, snapshot[1], snapshot[3])
+                self._note_inproc_clean(kind, snapshot[2])
                 return (), snapshot[3]
             fetched: list[tuple[tuple[str, int], ...]] = []
             self._refresh_from_snapshot(
@@ -1406,6 +1482,7 @@ class RecoveryPendingIndex:
             idle_count = self._idle_count_for_position(kind, directory, pos, db_id, q_count)
             if idle_count is not None:
                 self._remember_kind_idle(proof, pos, idle_count)
+                self._note_inproc_clean(kind, db_id)
             return (), idle_count
         with self._read_connection() as db:
             page = self._page(db, kind, after, limit)
@@ -1423,7 +1500,10 @@ class RecoveryPendingIndex:
             if page:
                 return page, None
             count = int(self._get(db, "quarantined_terminal", "0") or "0")
-            return page, (self._caught_up(db, "terminal"), count)
+            caught = self._caught_up(db, "terminal")
+            if caught:
+                self._note_inproc_clean("terminal", _regular_identity(self.path))
+            return page, (caught, count)
 
     def _idle_count(self, db, kind, directory, position, database_identity) -> int | None:
         _, identity, cookie, stamp, _, scan_after = position
@@ -1454,6 +1534,8 @@ class RecoveryPendingIndex:
                 self._adjust_quarantined_count(db, kind, -1)
             if result.rowcount == 1 and row is not None and row[0] != 0:
                 self._note_progress(db, kind)
+            if result.rowcount == 1:
+                self._pending_cleared.append((kind, key))
             return result.rowcount == 1
 
     def forget_unpublished_terminal(self, request_id: str, version: int) -> bool:
@@ -1484,6 +1566,8 @@ class RecoveryPendingIndex:
             self._adjust_quarantined_count(db, kind, -1)
         if result.rowcount == 1 and row is not None and row[0] != 0:
             self._note_progress(db, kind)
+        if result.rowcount == 1:
+            self._pending_cleared.append((kind, key))
 
     # LLM: 标记/答复损坏只唤醒已知键；不构造终态、不发业务IO、不清其它待办。
     # 函数用途: 将已知完成投影重新排入有界恢复队列。
@@ -1498,6 +1582,8 @@ class RecoveryPendingIndex:
                 self._adjust_quarantined_count(db, kind, -1)
             if result.rowcount == 1 and row is not None and row[0] != 1:
                 self._note_progress(db, kind)
+            if result.rowcount == 1:
+                self._pending_added.append((kind, key))
 
     # LLM: 隔离只更新本页领取版本且仍待核的记录；同一事务维护O(1)隔离计数，不升schema版以保回滚兼容。
     # 函数用途: CAS把连续确定性坏账的待核项移出活跃页，等待文件指纹变化后再唤醒。
@@ -1515,6 +1601,7 @@ class RecoveryPendingIndex:
             if result.rowcount == 1:
                 self._adjust_quarantined_count(db, kind, 1)
                 self._note_progress(db, kind)
+                self._pending_cleared.append((kind, key))
                 return True
             return False
 
@@ -1565,9 +1652,13 @@ class RecoveryPendingIndex:
         if not stat.S_ISDIR(info.st_mode):
             return False
         with self._read_connection() as db:
-            return self._caught_up(db, kind) and _discovery_covers(
-                _regular_identity(self.path), kind, self._get(db, f"directory_{kind}"), info,
+            db_id = _regular_identity(self.path)
+            is_settled = self._caught_up(db, kind) and _discovery_covers(
+                db_id, kind, self._get(db, f"directory_{kind}"), info,
             )
+            if is_settled:
+                self._note_inproc_clean(kind, db_id)
+            return is_settled
 
     # LLM: 追平只表示当前已知pending为空且发现页已到EOF，不是业务全部成功的证明。
     # 函数用途: 返回本根本类发现与恢复队列的当前排空提示。
@@ -1600,6 +1691,5 @@ def record_canonical_change(path: Path, *, blocking: bool = True, deadline: floa
     # S4-5：登记已提交，唤醒本进程对应维护车道（空载退避中也立即醒来）。
     for waker in _CHANGE_WAKERS.get((str(root), kind), ()):
         waker()
-    if kind == "terminal":
-        for waker in _CHANGE_WAKERS.get((str(root), "terminal_target"), ()):
-            waker(path.stem)
+    for waker in _CHANGE_WAKERS.get((str(root), f"{kind}_target"), ()):
+        waker(path.stem)

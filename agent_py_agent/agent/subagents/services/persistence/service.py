@@ -15,8 +15,12 @@ import hashlib
 import json
 import logging
 import math
+import os
+import sqlite3
+import stat
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack, contextmanager
 from contextvars import Context
@@ -138,6 +142,77 @@ _RUN_INDEX_MAINTENANCE_ACTIVE = {}
 _PROJECTION_REPLAY_ACTIVE = {}
 # 冷路径只持有 workspace，让已存在的写服务接手重放。内外两层弱引用随最后一个服务退出释放。
 _PROJECTION_REPLAY_SERVICES = WeakValueDictionary()
+# 重启后首次核实无子代理的工作区 -> (工作区目录指纹, 运行索引文件身份, membership代次)；建子代理时即时清除。
+_EMPTY_SUBAGENT_WORKSPACES: OrderedDict[str, tuple[str, str, str]] = OrderedDict()
+_EMPTY_WORKSPACE_ALLOWED_FILES = frozenset({
+    ".run-index.sqlite3",
+    ".run-index.sqlite3-wal",
+    ".run-index.sqlite3-shm",
+    ".run-index.sqlite3-journal",
+    ".run-index-access.guard",
+    ".run-index-access.guard.lock",
+    ".run-index-maintenance.guard",
+    ".run-index-maintenance.guard.lock",
+    ".create-subagents.guard",
+    ".create-subagents.guard.lock",
+    ".creation-exclusive-generation.lock",
+    ".creation-exclusive-generation.lock.lock",
+    ".DS_Store",
+})
+
+
+def _empty_ws_dir_tag(path: Path) -> str:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return "missing"
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return "non_dir"
+    return f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_ctime_ns}:{info.st_mode}"
+
+
+def _empty_idx_file_tag(path: Path) -> str:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return "missing"
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        return "irregular"
+    return f"{info.st_dev}:{info.st_ino}:{info.st_mode}"
+
+
+def _manager_owner_home_text(manager: Any) -> str:
+    try:
+        value = manager.owner_home_dir
+    except AttributeError:
+        return "absent"
+    text = str(value or "").strip()
+    return text if text else "absent"
+
+
+def _manager_runtime_repo(manager: Any) -> Any:
+    try:
+        repo = manager.runtime_db
+    except AttributeError:
+        return "absent"
+    return "absent" if repo is None else repo
+
+
+def invalidate_empty_subagent_workspace(workspace: str | Path) -> None:
+    ws_path = Path(workspace).absolute()
+    with _RUN_INDEX_MAINTENANCE_LOCK:
+        _EMPTY_SUBAGENT_WORKSPACES.pop(str(ws_path), None)
+
+
+def note_subagent_created(workspace: str | Path) -> None:
+    ws_path = Path(workspace).absolute()
+    ws_key = str(ws_path)
+    with _RUN_INDEX_MAINTENANCE_LOCK:
+        _EMPTY_SUBAGENT_WORKSPACES.pop(ws_key, None)
+        services = _PROJECTION_REPLAY_SERVICES.get(ws_path)
+        live_services = tuple(services.values()) if services is not None else ()
+    for svc in live_services:
+        svc._has_subagents_observed = True
 # 运行索引后台维护的常驻工位上限：不同工作区可并行维护，同一工作区仍单飞；池满时排队，不另建线程。
 _RUN_INDEX_MAINTENANCE_WORKERS_COUNT = 16
 # S4-1f：维护改由常驻池执行，工位空闲超时才退役；原先每次维护新建一个线程（60 会话负载下约 52 次/min）。
@@ -285,6 +360,8 @@ def _list_runs_for_root_report(
         report = runtime_error_report(exc, context="subagents.load_root")
         report["root_task_id"] = str(root_task_id or "")
         return SubAgentListRunsReport(load_errors=[report])
+    if service.workspace_has_no_subagents(verify_disk=True):
+        return SubAgentListRunsReport(coverage="complete", complete=True)
 
     # 2.1：热读只读已提交索引，绝不新取创建锁、不在请求线程里轮询等待；本作用域的未结行按 pending 报告。
     try:
@@ -385,6 +462,8 @@ class SubAgentPersistenceService:
         self._projection_replay_busy: frozenset[tuple[str, int]] = frozenset()
         self._projection_replay_followup = False
         self._projection_replay = None
+        self._has_subagents_observed = False
+        self._stale_eligibility_cursor = None
         self._run_index_maintenance_thread: _RunIndexMaintenanceRun | None = None
         self._run_index_maintenance_report: dict[str, object] = {}
         if not self.read_only and start_maintenance:
@@ -403,6 +482,127 @@ class SubAgentPersistenceService:
     @property
     def workspace(self) -> Path:
         return self.manager.workspace
+
+    def _empty_workspace_generation(self) -> str:
+        ws_key = str(self.workspace.absolute())
+        with _RUN_INDEX_MAINTENANCE_LOCK:
+            cached = _EMPTY_SUBAGENT_WORKSPACES.get(ws_key)
+        return cached[2] if cached is not None else "1"
+
+    def _inspect_run_index_empty(self) -> str:
+        try:
+            with self.run_index.committed() as db:
+                db.execute("BEGIN")
+                if db.execute("SELECT value FROM meta WHERE key='complete'").fetchone() != (1,):
+                    return "incomplete"
+                if not self.run_index._is_stop_index_ready(db):
+                    return "incomplete"
+                if (
+                    db.execute("SELECT 1 FROM runs LIMIT 1").fetchone() is not None
+                    or db.execute("SELECT 1 FROM inventory LIMIT 1").fetchone() is not None
+                    or db.execute("SELECT 1 FROM pending_commits LIMIT 1").fetchone() is not None
+                ):
+                    return "non_empty"
+                return f"empty:{self.run_index._membership_revision(db)}"
+        except (OSError, sqlite3.Error, SubagentRunIndexUnavailable):
+            return "unavailable"
+
+    def _inspect_runtime_children_empty(self) -> str:
+        repo = _manager_runtime_repo(self.manager)
+        if repo == "absent":
+            return "empty"
+        try:
+            ids, _ = repo.unfinished_child_page(after="", limit=1)
+        except (OSError, sqlite3.Error):
+            return "unavailable"
+        return "non_empty" if ids else "empty"
+
+    def _inspect_directory_empty(self, directory: Path, allowed_files: frozenset[str]) -> str:
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if entry.is_symlink() or entry.is_dir(follow_symlinks=False):
+                        return "non_empty"
+                    if entry.name not in allowed_files:
+                        return "non_empty"
+        except FileNotFoundError:
+            return "absent"
+        except OSError:
+            return "unavailable"
+        return "empty"
+
+    def workspace_has_no_subagents(self, *, verify_disk: bool = True) -> bool:
+        if self.read_only or self._has_subagents_observed:
+            return False
+        ws_key = str(self.workspace.absolute())
+        if not verify_disk:
+            with _RUN_INDEX_MAINTENANCE_LOCK:
+                if ws_key in _EMPTY_SUBAGENT_WORKSPACES:
+                    _EMPTY_SUBAGENT_WORKSPACES.move_to_end(ws_key)
+                    return True
+        ws_tag = _empty_ws_dir_tag(self.workspace)
+        idx_tag = _empty_idx_file_tag(self.run_index.path)
+        if ws_tag in ("missing", "non_dir") or idx_tag in ("missing", "irregular"):
+            with _RUN_INDEX_MAINTENANCE_LOCK:
+                _EMPTY_SUBAGENT_WORKSPACES.pop(ws_key, None)
+            return False
+        with _RUN_INDEX_MAINTENANCE_LOCK:
+            cached = _EMPTY_SUBAGENT_WORKSPACES.get(ws_key)
+            if cached is not None and cached[0] == ws_tag and cached[1] == idx_tag:
+                _EMPTY_SUBAGENT_WORKSPACES.move_to_end(ws_key)
+                return True
+        ws_scan = self._inspect_directory_empty(self.workspace, _EMPTY_WORKSPACE_ALLOWED_FILES)
+        if ws_scan != "empty":
+            if ws_scan == "non_empty":
+                self._has_subagents_observed = True
+            with _RUN_INDEX_MAINTENANCE_LOCK:
+                _EMPTY_SUBAGENT_WORKSPACES.pop(ws_key, None)
+            return False
+        home_text = _manager_owner_home_text(self.manager)
+        if home_text != "absent":
+            agents_dir = Path(home_text) / "agents"
+            try:
+                agents_info = os.lstat(agents_dir)
+                agents_present = "symlink" if stat.S_ISLNK(agents_info.st_mode) else "dir"
+            except FileNotFoundError:
+                agents_present = "absent"
+            except OSError:
+                agents_present = "unavailable"
+            if agents_present in ("symlink", "unavailable"):
+                return False
+            if agents_present == "dir":
+                agents_scan = self._inspect_directory_empty(agents_dir, frozenset({".DS_Store"}))
+                if agents_scan not in ("empty", "absent"):
+                    if agents_scan == "non_empty":
+                        self._has_subagents_observed = True
+                    with _RUN_INDEX_MAINTENANCE_LOCK:
+                        _EMPTY_SUBAGENT_WORKSPACES.pop(ws_key, None)
+                    return False
+        idx_state = self._inspect_run_index_empty()
+        if not idx_state.startswith("empty:"):
+            if idx_state == "non_empty":
+                self._has_subagents_observed = True
+            with _RUN_INDEX_MAINTENANCE_LOCK:
+                _EMPTY_SUBAGENT_WORKSPACES.pop(ws_key, None)
+            return False
+        rt_state = self._inspect_runtime_children_empty()
+        if rt_state != "empty":
+            if rt_state == "non_empty":
+                self._has_subagents_observed = True
+            with _RUN_INDEX_MAINTENANCE_LOCK:
+                _EMPTY_SUBAGENT_WORKSPACES.pop(ws_key, None)
+            return False
+        if _empty_ws_dir_tag(self.workspace) != ws_tag or _empty_idx_file_tag(self.run_index.path) != idx_tag:
+            return False
+        gen_str = idx_state.partition(":")[2] or "1"
+        with _RUN_INDEX_MAINTENANCE_LOCK:
+            if self._has_subagents_observed:
+                return False
+            _EMPTY_SUBAGENT_WORKSPACES[ws_key] = (ws_tag, idx_tag, gen_str)
+            _EMPTY_SUBAGENT_WORKSPACES.move_to_end(ws_key)
+            while len(_EMPTY_SUBAGENT_WORKSPACES) > self._MAX_RUN_CACHE_ENTRIES:
+                _EMPTY_SUBAGENT_WORKSPACES.popitem(last=False)
+        return True
 
     # LLM: 原manager与冷C只读同一canonical reader，不初始化manager或生成投影；坏记录不能回退主任务。
     # 函数用途: 读取精确run并沿原规范化恢复任务。
@@ -955,6 +1155,14 @@ class SubAgentPersistenceService:
         tolerate_pending: bool = False,
     ) -> SubAgentListRunsReport:
         """索引仅选当前身份；逐ID重读规范状态，覆盖未知保持结构化错误。"""
+        if self.workspace_has_no_subagents(verify_disk=False):
+            if not tolerate_pending:
+                return SubAgentListRunsReport()
+            return SubAgentListRunsReport(
+                coverage="complete",
+                generation=self._empty_workspace_generation(),
+                complete=True,
+            )
         pending_ids: list[str] = []
         generation, complete = "unknown", False
         try:
@@ -1006,7 +1214,19 @@ class SubAgentPersistenceService:
                                  include_open_capabilities: bool = False,
                                  tolerate_pending: bool = False) -> SubAgentListRunsReport:
         """按现有索引分页选当前义务，精确重读 canonical 并保留变化/缺失的错误事实。"""
-        selection = dict(statuses=statuses, thread_id=str(thread_id or "").strip(),
+        clean_statuses = tuple(dict.fromkeys(str(item or "").strip() for item in statuses))
+        clean_thread = str(thread_id or "").strip()
+        if (
+            not any(not item for item in clean_statuses)
+            and (clean_statuses or include_open_capabilities or clean_thread)
+            and self.workspace_has_no_subagents(verify_disk=False)
+        ):
+            return SubAgentListRunsReport(
+                coverage="complete",
+                generation=self._empty_workspace_generation() if tolerate_pending else "unknown",
+                complete=True,
+            )
+        selection = dict(statuses=statuses, thread_id=clean_thread,
                          include_unbound_thread=include_unbound_thread,
                          include_open_capabilities=include_open_capabilities)
         try:
@@ -1050,7 +1270,7 @@ class SubAgentPersistenceService:
     def root_run_statuses(self, root_task_ids: Iterable[str], *, limit: int) -> list[tuple[str, str]]:
         """点读规范任务的身份和状态，避免为状态计数复制正文。"""
         roots = tuple(sorted({validate_opaque_id(root, kind="root_task_id") for root in root_task_ids}))
-        if not roots:
+        if not roots or self.workspace_has_no_subagents(verify_disk=False):
             return []
         index_identity = self._run_index_identity()
         candidates = self.run_index.root_status_candidates(roots, limit=limit)
@@ -1214,6 +1434,7 @@ class SubAgentPersistenceService:
 
         if self.read_only:
             raise PermissionError("read-only subagent persistence")
+        note_subagent_created(self.workspace)
 
         if initial is not None:
             _finish_initial_publication(self, task, initial)
@@ -1263,6 +1484,7 @@ class SubAgentPersistenceService:
     ) -> SubAgentTask:
         if self.read_only:
             raise PermissionError("read-only subagent persistence")
+        note_subagent_created(self.workspace)
         normalized_run_id = validate_opaque_id(run_id, kind="run_id")
         initial = self.load(normalized_run_id)
         # 默认在返回前发表派生投影。停止和取消调用方可明确交给后台重放。
@@ -1330,6 +1552,7 @@ class SubAgentPersistenceService:
 
         if self.read_only:
             raise PermissionError("read-only subagent persistence")
+        note_subagent_created(self.workspace)
 
         run_id = validate_opaque_id(run_id, kind="run_id")
         locator_path = self.workspace / run_id / "task.json"
@@ -1505,6 +1728,7 @@ def _bounded_canonical_guard(guard_path: Path, *, blocking: bool = True):
 # 函数用途: 在子代理状态锁内更新选定字段，并保留未知字段。
 def mutate_existing_subagent_metadata(workspace: Path, run_id: str, reducer: Callable[[SubAgentTask], None], *,
                                       selection=None, blocking: bool = True) -> SubAgentTask:
+    note_subagent_created(workspace)
     run_id = validate_opaque_id(run_id, kind="run_id")
     locator_path = Path(workspace) / run_id / "task.json"
     initial = load_subagent_task(workspace, run_id)
@@ -1662,6 +1886,7 @@ def stage_initial_run(service: SubAgentPersistenceService, task: SubAgentTask, s
 
     if service.read_only:
         raise PermissionError("read-only subagent persistence")
+    note_subagent_created(service.workspace)
     _advance_task_revision(service, task, None, True, None)
     pending, manifest = stage_agent_run_workspace(service.workspace, task, stack)
     directory = pending / "run"

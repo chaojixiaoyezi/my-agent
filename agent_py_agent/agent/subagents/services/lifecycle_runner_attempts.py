@@ -723,6 +723,33 @@ def _stale_projection(home, key):
     return row.get("status") in _PARENT_SETTLE_STATUSES | {"RUNNING"} and row.get("run_id") == key
 
 
+def _persistence_for_orphan_check(manager: object) -> Any:
+    try:
+        return manager.persistence
+    except AttributeError:
+        return "absent"
+
+
+def _stale_cursor_of(service: Any) -> Any:
+    try:
+        cursor = service._stale_eligibility_cursor
+    except AttributeError:
+        return "absent"
+    return "absent" if cursor is None else cursor
+
+
+def _service_workspace_empty(service: Any) -> bool:
+    if service == "absent":
+        return False
+    try:
+        checker = service.workspace_has_no_subagents
+    except AttributeError:
+        checker = "absent"
+    if checker == "absent":
+        return False
+    return bool(checker(verify_disk=False))
+
+
 def advance_stale_eligibility(agent, *, deadline, limit=_STALE_ELIGIBILITY_PAGE_LIMIT_COUNT):
     """True 表示还欠一页；一个 owner 的原巡检单飞，冷重启重新取当前索引。"""
     from ...common.opaque_id import validate_opaque_id
@@ -732,11 +759,15 @@ def advance_stale_eligibility(agent, *, deadline, limit=_STALE_ELIGIBILITY_PAGE_
     if getattr(manager, "execution_mode", None) is not ExecutionMode.MANAGED:
         return False
     home = Path(agent.home_paths.owner_home_dir)
-    if (manager.owner_home_dir != str(home) or manager.runtime_db is None
-            or not Path(manager.workspace).resolve().is_relative_to(home.resolve())):
+    if manager.owner_home_dir != str(home) or manager.runtime_db is None:
         return False
-    service = manager.persistence
-    cursor = getattr(service, "_stale_eligibility_cursor", None)
+    service = _persistence_for_orphan_check(manager)
+    raw_cursor = _stale_cursor_of(service)
+    cursor = None if raw_cursor == "absent" else raw_cursor
+    if cursor is None and _service_workspace_empty(service):
+        return False
+    if not Path(manager.workspace).resolve().is_relative_to(home.resolve()):
+        return False
     if cursor is None:
         cursor = _StaleEligibilityCursor()
         # 只有旧版本留下的投影可能完全不在两个当前索引里。每个实例启动一次，兜底不早于两小时。
@@ -789,6 +820,8 @@ def settle_orphaned_running_page(
     from .persistence.run_index import SubagentRunIndexUnavailable
 
     if getattr(manager, "runtime_db", None) is None or getattr(manager, "execution_mode", None) is not ExecutionMode.MANAGED:
+        return None
+    if _service_workspace_empty(_persistence_for_orphan_check(manager)):
         return None
     try:
         if not Path(manager.workspace).resolve().is_relative_to(Path(str(owner_home)).resolve()):

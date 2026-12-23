@@ -9,6 +9,7 @@ import os
 import stat
 import threading
 import time
+import types
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import replace
@@ -38,7 +39,8 @@ from .store_io import (
     unlink_quietly,
 )
 from .store_layout import ConversationStorage, wake_urgency
-from .store_observations import observation_from_request
+from .store_observations import ObservationStore, observation_from_request
+from .store_progress import ProgressStore
 from .store_wake_attempts import WakeAttemptStore
 from .store_wake_publication import (
     attach_root_migration,
@@ -165,6 +167,64 @@ _WAKE_SIGNAL_MODEL_CACHE_LOCK = threading.Lock()
 _WAKE_SIGNAL_MODEL_CACHE: OrderedDict[str, tuple[dict[str, Any], WakeSignal]] = OrderedDict()
 # 唤醒记录对象进程内缓存的最大条目数。
 _WAKE_OBJ_CACHE_MAX_ENTRIES_COUNT = 512
+# 进程内按目录记录唤醒、观察与进度策略规划修订号的最大常驻目录数。
+# measured: 12-23 单机常驻活跃用户按 5,000 户计，8,192 个目录槽位覆盖全部加载用户且内存不足 1 MB。
+_PLANNING_DIR_REVISIONS_MAX_DIRS = 8192
+_PLANNING_DIR_REVISIONS_LOCK = threading.Lock()
+_PLANNING_DIR_REVISIONS: OrderedDict[Path, int] = OrderedDict()
+
+
+def bump_planning_dir_revision(directory: Path) -> int:
+    with _PLANNING_DIR_REVISIONS_LOCK:
+        revision = _PLANNING_DIR_REVISIONS.get(directory, 0) + 1
+        _PLANNING_DIR_REVISIONS[directory] = revision
+        _PLANNING_DIR_REVISIONS.move_to_end(directory)
+        while len(_PLANNING_DIR_REVISIONS) > _PLANNING_DIR_REVISIONS_MAX_DIRS:
+            _PLANNING_DIR_REVISIONS.popitem(last=False)
+        return revision
+
+
+def planning_dir_revision(directory: Path) -> int:
+    with _PLANNING_DIR_REVISIONS_LOCK:
+        return _PLANNING_DIR_REVISIONS.get(directory, 0)
+
+
+def install_observation_planner_notifier(observations: object) -> None:
+    if not isinstance(observations, ObservationStore):
+        return
+    if observations.__dict__.get("_planner_append_hooked"):
+        return
+    original_append = observations.append
+    obs_dir = observations.storage.observations_dir
+
+    def _notifying_append(request: dict, *, max_bytes: int | None = None):
+        try:
+            if max_bytes is None:
+                return original_append(request)
+            return original_append(request, max_bytes=max_bytes)
+        finally:
+            bump_planning_dir_revision(obs_dir)
+
+    observations.__dict__["_planner_append_hooked"] = True
+    observations.__dict__["append"] = _notifying_append
+
+
+def install_progress_planner_notifier(progress: object) -> None:
+    if not isinstance(progress, ProgressStore):
+        return
+    if progress.__dict__.get("_planner_write_hooked"):
+        return
+    original_write = progress._write_policy
+    policies_dir = progress.storage.policies_dir
+
+    def _notifying_write_policy(policy):
+        try:
+            return original_write(policy)
+        finally:
+            bump_planning_dir_revision(policies_dir)
+
+    progress.__dict__["_planner_write_hooked"] = True
+    progress.__dict__["_write_policy"] = _notifying_write_policy
 
 
 # LLM: WakeSignal 的 metadata 为可变字典；缓存保存与返回边界必须克隆该字典，防止调用方原地修改污染增量索引或模型缓存。
@@ -330,6 +390,8 @@ class WakeStore:
         self._require_thread = require_thread
         self._update_thread_atomic = update_thread_atomic
         self._mark_observations_handled = mark_observations_handled
+        if isinstance(mark_observations_handled, types.MethodType):
+            install_observation_planner_notifier(mark_observations_handled.__self__)
         self._wake_obj_cache_lock = threading.RLock()
         self._wake_obj_cache: OrderedDict[str, tuple[dict[str, Any], WakeSignal]] = OrderedDict()
         self._orphan_lock_swept_dirs: set[Path] = set()
@@ -338,6 +400,9 @@ class WakeStore:
         self.attempts = WakeAttemptStore(
             storage, find_pending_path=self._find_path, mark_observations_handled=mark_observations_handled,
         )
+
+    def planning_revision(self) -> int:
+        return planning_dir_revision(self.storage.wake_queue_dir)
 
     # LLM: 回执纯读，prepared 不冒充完整交付，坏账显式报错；重试和保留 handled 由发布锁内裁决。
     # 函数用途: 查询某个键的完整发布是否 pending/handled，不迁移或修复任何记录。
@@ -390,17 +455,21 @@ class WakeStore:
             "metadata": wake_request.get("metadata") or {},
         }
         signal = _wake_signal(thread.thread_id, now(wake_request.get("now")), kwargs)
-        if signal.dedupe_key:
-            linked, selected = publish_deduped(
-                self.storage, signal, observation=observation,
-                retain_handled=wake_request.get("retain_handled", False),
-            )
-            assert linked is not None
-        else:
-            selected = self._write_new(signal)
-            linked = replace(observation, wake_signal_id=selected.wake_signal_id)
-            # 私有追加：0600/0700，存量宽权限观察账本下次写入即收紧；内容逐字节不变。
-            append_private_jsonl_records(self.storage.observation_path(thread_id), [linked.to_dict()], sort_keys=True)
+        try:
+            if signal.dedupe_key:
+                linked, selected = publish_deduped(
+                    self.storage, signal, observation=observation,
+                    retain_handled=wake_request.get("retain_handled", False),
+                )
+                assert linked is not None
+            else:
+                selected = self._write_new(signal)
+                linked = replace(observation, wake_signal_id=selected.wake_signal_id)
+                # 私有追加：0600/0700，存量宽权限观察账本下次写入即收紧；内容逐字节不变。
+                append_private_jsonl_records(self.storage.observation_path(thread_id), [linked.to_dict()], sort_keys=True)
+        finally:
+            bump_planning_dir_revision(self.storage.wake_queue_dir)
+            bump_planning_dir_revision(self.storage.observations_dir)
         self._update_thread_atomic(
             thread.thread_id,
             lambda latest: replace(latest, updated_at=max(latest.updated_at, linked.observed_at)),
@@ -415,24 +484,27 @@ class WakeStore:
     # LLM: 无键不承诺幂等，但定位必须先于canonical；原非阻塞队列锁/私有写不变。
     # 函数用途: 将无键唤醒纳入task责任定位，仍发布独立原事件。
     def _publish_unkeyed(self, signal: WakeSignal, *, blocking: bool = True) -> WakeSignal:
-        with signal_responsibility_guard(self.storage, signal, blocking=blocking):
-            register_task_locator(self.storage, signal, blocking=blocking)
-            path = self.storage.wake_signal_path(signal)
-            with changing(path):
-                if not blocking:
-                    from ..common.json_io import (
-                        locked_json_path,
-                        write_private_json_file_atomic_no_newline_unlocked,
-                    )
+        try:
+            with signal_responsibility_guard(self.storage, signal, blocking=blocking):
+                register_task_locator(self.storage, signal, blocking=blocking)
+                path = self.storage.wake_signal_path(signal)
+                with changing(path):
+                    if not blocking:
+                        from ..common.json_io import (
+                            locked_json_path,
+                            write_private_json_file_atomic_no_newline_unlocked,
+                        )
 
-                    with locked_json_path(path, blocking=False):
-                        write_private_json_file_atomic_no_newline_unlocked(path, signal.to_dict())
-                else:
-                    write_json_file_atomic(path, signal.to_dict())
-            from ..local_storage.owner_read_index import note_pending_projection_dirty
+                        with locked_json_path(path, blocking=False):
+                            write_private_json_file_atomic_no_newline_unlocked(path, signal.to_dict())
+                    else:
+                        write_json_file_atomic(path, signal.to_dict())
+                from ..local_storage.owner_read_index import note_pending_projection_dirty
 
-            note_pending_projection_dirty(self.storage.root, "schedule")
-            return signal
+                note_pending_projection_dirty(self.storage.root, "schedule")
+                return signal
+        finally:
+            bump_planning_dir_revision(self.storage.wake_queue_dir)
 
     # LLM: 稳定键沿原发布锁冻结信号，显式 retain_handled 控制已消费重发；无键仍直接发布。
     # 函数用途: 创建或恢复一个信号，普通 Goal 在上一代处理后仍能正常继续。
@@ -456,10 +528,13 @@ class WakeStore:
         }
         signal = _wake_signal(thread.thread_id, now(request.get("now")), kwargs)
         if signal.dedupe_key:
-            return publish_deduped(
-                self.storage, signal, retain_handled=request.get("retain_handled", False), blocking=blocking,
-                supersedes=str(request.get("supersedes") or ""),
-            )[1]
+            try:
+                return publish_deduped(
+                    self.storage, signal, retain_handled=request.get("retain_handled", False), blocking=blocking,
+                    supersedes=str(request.get("supersedes") or ""),
+                )[1]
+            finally:
+                bump_planning_dir_revision(self.storage.wake_queue_dir)
         return self._publish_unkeyed(signal, blocking=blocking)
 
     # LLM: 保留调用方只取结果的原接口，严格错误处理须调用 pending_report。
@@ -514,8 +589,11 @@ class WakeStore:
             cached = replace(signal, metadata=metadata)
             return cached.to_dict()
 
-        with changing(path):
-            update_json_file_atomic(path, updater, require_existing=True)
+        try:
+            with changing(path):
+                update_json_file_atomic(path, updater, require_existing=True)
+        finally:
+            bump_planning_dir_revision(self.storage.wake_queue_dir)
         return cached
 
     # LLM: 仅宿主typed工具结果调用；原pending wake锁内核exact task/thread，首次义务不可覆盖，正文仍归owner_delivery。
@@ -546,8 +624,11 @@ class WakeStore:
             frozen = replace(signal, metadata=metadata)
             return frozen.to_dict()
 
-        with changing(path):
-            update_json_file_atomic(path, updater, require_existing=True)
+        try:
+            with changing(path):
+                update_json_file_atomic(path, updater, require_existing=True)
+        finally:
+            bump_planning_dir_revision(self.storage.wake_queue_dir)
         return frozen
 
     # LLM: 紧急级别和创建时间排序、limit 及逐条错误必须保持原语义。
@@ -587,28 +668,32 @@ class WakeStore:
         if path is None or not (data := read_json_file(path)):
             return None
         original = WakeSignal.from_dict(data)
-        with signal_responsibility_guard(self.storage, original):
-            path = self._find_path(wake_signal_id)
-            if path is None or not (data := read_json_file(path)):
-                return None
-            selected = WakeSignal.from_dict(data)
-            if session_task_identity(selected) != session_task_identity(original):
-                raise DataCorruptionError("wake task identity changed while settling")
-            current = now if now is not None else time.time()
-            handled = replace(selected, status="handled", handled_at=current)
-            write_json_file_atomic(
-                self.storage.wake_handled_dir / f"{handled.wake_signal_id}.json", handled.to_dict()
-            )
-            with changing(path):
-                unlink_quietly(path)
-                _discard_orphan_lock(path)
-            remove_task_locator(self.storage, handled)
-        from ..local_storage.owner_read_index import note_pending_projection_dirty
+        try:
+            with signal_responsibility_guard(self.storage, original):
+                path = self._find_path(wake_signal_id)
+                if path is None or not (data := read_json_file(path)):
+                    return None
+                selected = WakeSignal.from_dict(data)
+                if session_task_identity(selected) != session_task_identity(original):
+                    raise DataCorruptionError("wake task identity changed while settling")
+                current = now if now is not None else time.time()
+                handled = replace(selected, status="handled", handled_at=current)
+                write_json_file_atomic(
+                    self.storage.wake_handled_dir / f"{handled.wake_signal_id}.json", handled.to_dict()
+                )
+                with changing(path):
+                    unlink_quietly(path)
+                    _discard_orphan_lock(path)
+                remove_task_locator(self.storage, handled)
+            from ..local_storage.owner_read_index import note_pending_projection_dirty
 
-        note_pending_projection_dirty(self.storage.root, "schedule")
-        if handled.observation_id:
-            self._mark_observations_handled([handled.observation_id], now=handled.handled_at)
-        return handled
+            note_pending_projection_dirty(self.storage.root, "schedule")
+            if handled.observation_id:
+                self._mark_observations_handled([handled.observation_id], now=handled.handled_at)
+            return handled
+        finally:
+            bump_planning_dir_revision(self.storage.wake_queue_dir)
+            bump_planning_dir_revision(self.storage.observations_dir)
 
     # LLM: 只在两个原队列查找精确文件名，不访问归档或使用文本匹配。
     # 函数用途: 定位一个待处理唤醒的现存路径。

@@ -80,11 +80,24 @@ def _open_orphan_journal(path, *, install):
         return conn
 
 
+@contextmanager
+def _orphan_writer(path, *, install):
+    from .io.sqlite_scope import owns_connection_scope, projection_writer_lease
+
+    if os.name == "posix" and not install and owns_connection_scope() and path.is_file():
+        with projection_writer_lease(path, timeout=_ORPHAN_JOURNAL_TIMEOUT_SECONDS, opener=_orphan_writer) as conn:
+            conn.execute("PRAGMA synchronous=NORMAL")
+            yield conn
+    else:
+        with closing(_open_orphan_journal(path, install=install)) as conn:
+            yield conn
+
+
 def _note_orphan_journal(root, ref) -> bool:
     path = orphan_journal_path(root)
     for install in (False, True):
         try:
-            with closing(_open_orphan_journal(path, install=install)) as conn, conn:
+            with _orphan_writer(path, install=install) as conn, conn:
                 conn.execute("BEGIN IMMEDIATE")
                 conn.execute("INSERT INTO orphan_journal_meta(id, seq) VALUES(1, 1) "
                              "ON CONFLICT(id) DO UPDATE SET seq=seq+1")
@@ -285,13 +298,26 @@ class OwnerActivityIndex:
             conn.row_factory = sqlite3.Row
             return conn
 
+    @contextmanager
+    def _write(self, timeout=None):
+        from .io.sqlite_scope import owns_connection_scope, projection_writer_lease
+
+        if os.name == "posix" and owns_connection_scope() and self.path.is_file():
+            # measured: 原 sqlite3.connect 默认忙等 5 秒，显式预算逐次传入。
+            with projection_writer_lease(self.path, timeout=5.0 if timeout is None else timeout, opener=type(self)) as conn:
+                conn.row_factory = sqlite3.Row
+                yield conn
+        else:
+            with closing(self._connect() if timeout is None else self._connect(timeout=timeout)) as conn:
+                yield conn
+
     def note_deadline(self, owner, kind, due_wall: float | None, *, revision: int,
                       timeout=None, is_current=None, clear_existing=False):
         column = _DEADLINES[kind]
         if due_wall is not None and not math.isfinite(due_wall):
             raise ValueError("deadline must be finite or None")
         key = owner_key(owner)
-        with closing(self._connect() if timeout is None else self._connect(timeout=timeout)) as conn, conn:
+        with self._write(timeout) as conn, conn:
             if is_current is not None:
                 # 先占 SQLite 写事务，再检查内存代次。忘记 owner 先撤销代次，再删投影。
                 conn.execute("BEGIN IMMEDIATE")
@@ -315,7 +341,7 @@ class OwnerActivityIndex:
     def note_facts_page(self, rows, *, revision: int):
         """同一轮核对过的一页 owner 一次提交；各行仍按自己的修订拒绝旧结果。"""
         checked = time.time()
-        with closing(self._connect()) as conn, conn:
+        with self._write() as conn, conn:
             conn.executemany("""INSERT INTO owner_activity(provider,owner_kind,owner_id,hard_facts,soft_facts,facts_revision,facts_checked_at)
                 VALUES(?,?,?,?,?,?,?) ON CONFLICT(provider,owner_kind,owner_id) DO UPDATE SET
                 hard_facts=excluded.hard_facts,soft_facts=excluded.soft_facts,
@@ -324,7 +350,7 @@ class OwnerActivityIndex:
                 [(*owner_key(owner), hard, soft, revision, checked) for owner, hard, soft in rows])
 
     def note_activity(self, owner, at):
-        with closing(self._connect()) as conn, conn:
+        with self._write() as conn, conn:
             conn.execute("""INSERT INTO owner_activity(provider,owner_kind,owner_id,last_activity_at) VALUES(?,?,?,?)
                 ON CONFLICT(provider,owner_kind,owner_id) DO UPDATE SET
                 last_activity_at=MAX(COALESCE(last_activity_at,excluded.last_activity_at),excluded.last_activity_at)""",
@@ -423,7 +449,7 @@ class OwnerActivityIndex:
     def forget_owner(self, owner):
         """只清失效投影，不删除任何owner权威文件。"""
         key = owner_key(owner)
-        with closing(self._connect()) as conn, conn:
+        with self._write() as conn, conn:
             conn.execute("DELETE FROM owner_activity WHERE provider=? AND owner_kind=? AND owner_id=?", key)
             conn.execute("DELETE FROM deadline_revisions WHERE provider=? AND owner_kind=? AND owner_id=?", key)
 

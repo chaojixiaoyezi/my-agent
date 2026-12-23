@@ -18,8 +18,10 @@ from typing import NamedTuple
 
 from ..runtime_db.recovery_guard import (
     RuntimeDatabaseDeferred,
+    connect_projection_reader,
     checkout_parked_runtime_connection,
     close_runtime_connection,
+    discard_projection_reader,
     guarded_runtime_connect,
     mark_runtime_connection_idle,
     mark_runtime_connection_shareable,
@@ -27,11 +29,13 @@ from ..runtime_db.recovery_guard import (
     park_runtime_connection,
     parked_runtime_facts,
     request_runtime_db_recovery,
+    retain_projection_reader,
     retire_idle_runtime_connections,
     retire_parked_runtime_connections,
     runtime_db_corruption_recovery_pending,
     runtime_db_exclusive_owned,
     runtime_db_recovery_pending,
+    sqlite_wakeup,
     suppress_close_checkpoint,
 )
 from . import sqlite_pool
@@ -130,6 +134,13 @@ def ensure_private_sqlite_birth(path: Path, *, parent_fd: int | None = None) -> 
                 pass
 
 
+def ensure_private_projection_birth(path: Path, *, parent_fd: int | None) -> None:
+    """写端先发表现有代次门的空文件，再发表投影。只读端不建文件，旧库没有门时仍短读。"""
+    if os.name == "posix":
+        ensure_private_sqlite_birth(path.with_name(path.name + ".generation.lock"), parent_fd=parent_fd)
+    ensure_private_sqlite_birth(path, parent_fd=parent_fd)
+
+
 # LLM: 已有主库只看元数据。为了核对而另开再关它的描述符，会释放本进程其它连接在它上面的全部记录锁。
 #   受信根自身是链接时跟随一次，其下每一级和库文件本身都不跟随链接，库须为普通单链接文件；缺失目录按 0700、库按 0600 新建。
 # 函数用途: 保证受管目录里这个库的主文件存在，返回它的元数据。
@@ -188,6 +199,12 @@ class _ConnectionEntry:
     cacheable: bool = False
 
 
+@dataclass
+class _ReadSlot:
+    parked: tuple
+    active: bool = False
+
+
 # LLM: 复制Context不转移PID/Thread所有权或延长寿命；closed由创建者结束时永久置位，entries/uncached都由原scope回收。
 # 类用途: 只在一个请求的创建线程里保存少量连接，不是永久连接池。
 @dataclass
@@ -200,7 +217,16 @@ class _ConnectionScope:
     roots: frozenset[Path] = frozenset()
     pressure: Path | None = None
     entries: OrderedDict[_ScopeKey, _ConnectionEntry] = field(default_factory=OrderedDict)
+    # 同线程嵌套借用只能短开。空闲项仅记录停放键，不持裸连接。
+    reads: OrderedDict[tuple, _ReadSlot] = field(default_factory=OrderedDict)
+    directories: OrderedDict[tuple, os.stat_result] = field(default_factory=OrderedDict)
     uncached: dict[int, sqlite3.Connection] = field(default_factory=dict, init=False)
+
+    def remember_directory(self, key, info):
+        self.directories[key] = info
+        self.directories.move_to_end(key)
+        if len(self.directories) > _SQLITE_SCOPE_MAX_CONNECTIONS_COUNT:
+            self.directories.popitem(last=False)
 
 
 _SQLITE_ACTIVE_SCOPE: ContextVar[_ConnectionScope | None] = ContextVar("sqlite_connection_scope", default=None)
@@ -283,6 +309,11 @@ def release_idle_scope_connections() -> int:
     if scope is None or not _scope_owned(scope):
         return 0
     released = 0
+    for key, slot in tuple(scope.reads.items()):
+        if not slot.active:
+            del scope.reads[key]
+            discard_projection_reader(slot.parked)
+            released += 1
     for key, entry in tuple(scope.entries.items()):
         if not entry.in_use:
             _park_entry(scope, key)
@@ -336,7 +367,7 @@ def _acquire_entry(scope: _ConnectionScope, key: _ScopeKey, connect: Callable[[]
     limit = _SQLITE_SCOPE_MAX_CONNECTIONS_COUNT
     if scope.owner is not None:
         limit = min(limit, sqlite_pool._REGISTRY.owner_share(scope.owner))
-    if len(scope.entries) >= limit:
+    if len(scope.entries) + len(scope.reads) >= limit:
         return None
     if not sqlite_pool.sqlite_cache_has_room(key[2]):
         # 车道内可能正持业务锁或有很短的到期预算：只留一笔需求，片后异步清退。
@@ -370,7 +401,7 @@ def _acquire_entry(scope: _ConnectionScope, key: _ScopeKey, connect: Callable[[]
 #   原线程正常归还不提交，先前中断不能被退役 close 的后续中断覆盖。
 # 函数用途: 回滚遗留事务后标为空闲，失败连接永不复用。
 def _release_entry(scope: _ConnectionScope, key: _ScopeKey, entry: _ConnectionEntry,
-                   *, error: BaseException | None = None, identity_verified: bool = False) -> None:
+                   *, error: BaseException | None = None) -> None:
     if not _scope_owned(scope):
         return
     try:
@@ -392,7 +423,7 @@ def _release_entry(scope: _ConnectionScope, key: _ScopeKey, entry: _ConnectionEn
             if entry.conn.isolation_level is not None:
                 _discard_entry(scope, key)
                 return
-        if (not identity_verified and _scope_identity(key) != entry.file_identity) or runtime_db_recovery_pending(key[2]):
+        if _scope_identity(key) != entry.file_identity or runtime_db_recovery_pending(key[2]):
             _discard_entry(scope, key)
             return
         entry.in_use = False
@@ -424,9 +455,15 @@ def _close_scope(scope: _ConnectionScope) -> None:
     connections = tuple(entry.conn for entry in scope.entries.values()) + tuple(scope.uncached.values())
     scope.entries.clear()
     scope.uncached.clear()
+    readers = tuple(scope.reads.values())
+    scope.reads.clear()
+    scope.directories.clear()
     first_error = None
-    for conn in connections:
+    for conn in (*connections, *readers):
         try:
+            if isinstance(conn, _ReadSlot):
+                discard_projection_reader(conn.parked)
+                continue
             mark_runtime_connection_idle(conn, True)
             if id(conn) in idle:
                 park_runtime_connection(conn)
@@ -452,8 +489,17 @@ def _finish_scope(scope: _ConnectionScope | None, token: Token) -> None:
 # 函数用途: 为一个请求声明连接寿命边界。
 @contextmanager
 def sqlite_connection_scope(enabled: bool = False) -> Iterator[None]:
+    """请求或续作片段退出时，同时丢弃本次恢复意图观测。"""
+    with sqlite_wakeup(enabled), _connection_scope(enabled):
+        yield
+
+
+@contextmanager
+def _connection_scope(enabled: bool) -> Iterator[None]:
     scope = _ConnectionScope() if enabled else None
     token = _SQLITE_ACTIVE_SCOPE.set(scope)
+    # 显式关闭复用的离线检查不能借到外层车道的读连接。
+    lane_token = None if enabled else _LANE_READ_SCOPE.set(None)
     body_error = None
     try:
         yield
@@ -461,6 +507,8 @@ def sqlite_connection_scope(enabled: bool = False) -> Iterator[None]:
         body_error = exc
         raise
     finally:
+        if lane_token is not None:
+            _LANE_READ_SCOPE.reset(lane_token)
         _cleanup_preserving_error(lambda: _finish_scope(scope, token), body_error)
 
 
@@ -491,6 +539,41 @@ def sqlite_connection_reuse() -> Iterator[None]:
         return
     with sqlite_connection_scope(True):
         yield
+
+
+# 常驻车道只延长投影读连接的寿命，不能把普通写连接和冷用户的运行库留到停机。
+_LANE_READ_SCOPE: ContextVar[_ConnectionScope | None] = ContextVar("sqlite_lane_read_scope", default=None)
+
+
+@contextmanager
+def sqlite_request_scope():
+    if os.name == "posix":
+        with sqlite_connection_reuse():
+            yield
+    else:
+        yield
+
+
+@contextmanager
+def sqlite_lane_read_scope():
+    if os.name != "posix" or current_projection_scope() is not None:
+        yield
+        return
+    scope = _ConnectionScope()
+    token = _LANE_READ_SCOPE.set(scope)
+    try:
+        yield
+    finally:
+        _LANE_READ_SCOPE.reset(token)
+        _close_scope(scope)
+
+
+def current_projection_scope() -> _ConnectionScope | None:
+    scope = _SQLITE_ACTIVE_SCOPE.get()
+    if scope is not None and _scope_owned(scope):
+        return scope
+    scope = _LANE_READ_SCOPE.get()
+    return scope if scope is not None and _scope_owned(scope) else None
 
 
 # LLM: 60TUI-W1：只读本线程 Context 与作用域所有权，不建作用域、不碰连接；复制来的他线程作用域不算自有（同 _scope_owned）。
@@ -675,7 +758,7 @@ def rebuild_damaged_projection(path: Path, error: BaseException, rebuild_project
 @contextmanager
 def scoped_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3.Connection],
                       *, rebuild_projection=False, admission_wait_seconds=None, shared=None,
-                      prepare=None, database_deadline: float | None = None) -> Iterator[sqlite3.Connection]:
+                      prepare=None, database_deadline: float | None = None, scope_tag=None) -> Iterator[sqlite3.Connection]:
     """每条物理连接只登记一次代次门；可重建投影显式提供canonical来源身份回调。
 
     回调缺失/返回假值不准建空候选；普通权威数据库仍必须证明全部记录无损。
@@ -724,7 +807,7 @@ def scoped_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3
     def borrow(checked: bool = False):
         return scoped_guarded_connection(path, read_only, guarded_connect, shared=shared,
                                          prepare=prepare, admission_wait_seconds=admission_wait_seconds,
-                                         _recovery_checked=checked)
+                                         _recovery_checked=checked, scope_tag=scope_tag)
 
     if prepare is None:
         with borrow(recovery_clear) as conn:
@@ -854,7 +937,9 @@ def current_sqlite_owner() -> Path | None:
 
 
 def _lane_owner_roots(root: Path) -> frozenset[Path]:
-    resolved = root.resolve()
+    from .verified_read_cache import resolve_directory_cached
+
+    resolved = resolve_directory_cached(root) if os.name == "posix" and root.is_absolute() else root.resolve()
     if resolved.name == "scheduler":
         home = resolved.parent.parent if resolved.parent.name == "data" else resolved.parent
         return frozenset((root, resolved, home))
@@ -900,7 +985,43 @@ def scoped_budgeted_connection(path: Path, kind: str, connect, *, prepare, share
         yield conn
 
 
-# 已登记的工厂在初始化前持门；缓存命中复用同一物理连接，不再重入锁。
+def _projection_slot(scope, key):
+    slot = scope.reads.get(key)
+    if slot is not None:
+        return None if slot.active else slot
+    limit = _SQLITE_SCOPE_MAX_CONNECTIONS_COUNT
+    if scope.owner is not None:
+        limit = min(limit, sqlite_pool._REGISTRY.owner_share(scope.owner))
+    if len(scope.entries) + len(scope.reads) >= limit:
+        for old_key, old in scope.reads.items():
+            if not old.active:
+                del scope.reads[old_key]
+                discard_projection_reader(old.parked)
+                break
+        else:
+            # 写项已占满但已经结束事务时，交还一条闲置项，避免此后每次读都重新开库。
+            if scope.owner is not None or not evict_idle_scope_connection(None):
+                return None
+    # 只有网关的只读车道按路径、额度类别和打开模式共用。普通作用域仍有自己的唯一停放键。
+    tag = (sqlite_lane_read_scope, *key[1:]) if scope is _LANE_READ_SCOPE.get() else object()
+    slot = _ReadSlot((key[0], True, tag))
+    retain_projection_reader(slot.parked)
+    scope.reads[key] = slot
+    return slot
+
+
+@contextmanager
+def _projection_lease(scope, key, slot, connect):
+    slot.active = True
+    scope.reads.move_to_end(key)
+    try:
+        with _uncached_scope_connection(scope, connect) as lease:
+            yield lease
+    finally:
+        if _scope_owned(scope):
+            slot.active = False
+
+
 @contextmanager
 def borrow_reused_projection_read(
     path: Path,
@@ -908,52 +1029,75 @@ def borrow_reused_projection_read(
     generation: tuple,
     verify_before: Callable[[sqlite3.Connection], bool],
 ) -> Iterator[SQLiteConnectionLease | None]:
-    """当前自有作用域已有该库空闲连接且读前核验通过时直接借出；失配立即退役，不新开连接。"""
-    scope = _SQLITE_ACTIVE_SCOPE.get()
-    if scope is None or not _scope_owned(scope):
+    """先从停放栈独占摘下，再核验。EX、额度清退与本线程只有一个能取走它。"""
+    scope = current_projection_scope()
+    key = path, sqlite_pool.capacity_class(), generation
+    if scope is None or (key not in scope.reads and scope is not _LANE_READ_SCOPE.get()):
         yield None
         return
-    key = scope.pid, scope.thread_id, path, ("projection_read", sqlite_pool.capacity_class(), generation)
-    entry = scope.entries.get(key)
-    if entry is None or entry.in_use:
+    slot = _projection_slot(scope, key)
+    conn = checkout_parked_runtime_connection(slot.parked) if slot is not None else None
+    if conn is None:
         yield None
         return
     try:
-        reusable = verify_before(entry.conn)
-    except BaseException:
-        _discard_entry(scope, key)
+        reusable = verify_before(conn)
+    except BaseException as error:
+        _cleanup_preserving_error(lambda: close_runtime_connection(conn), error)
         raise
     if not reusable:
-        _discard_entry(scope, key)
+        close_runtime_connection(conn)
         yield None
         return
-    entry.in_use = True
-    mark_runtime_connection_idle(entry.conn, False)
-    body_error = None
-    try:
-        with _leased_connection(entry.conn, scope) as lease:
-            yield lease
-    except BaseException as exc:
-        body_error = exc
-        raise
-    finally:
-        _cleanup_preserving_error(
-            lambda: _release_entry(scope, key, entry, error=body_error, identity_verified=body_error is None),
-            body_error,
-        )
+    with _projection_lease(scope, key, slot, lambda: conn) as lease:
+        yield lease
+
+
+@contextmanager
+def projection_writer_lease(path, *, timeout, opener, before_open=None):
+    """只借现存写投影。各开启方隔离，按本次借用刷新忙等，提交仍由调用方控制。"""
+    def connect():
+        return connect_projection_sqlite(path, timeout=timeout, reusable=True)
+
+    def guarded():
+        if before_open is not None:
+            before_open()
+        return guarded_runtime_connect(path, connect, admission_wait_seconds=timeout)
+
+    def prepare(db):
+        db.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}").close()
+
+    with scoped_guarded_connection(path, False, guarded, scope_tag=opener, prepare=prepare,
+                                   admission_wait_seconds=timeout) as db:
+        yield db
 
 
 @contextmanager
 def scoped_projection_read(path, connect, *, generation):
-    """有已建代次门才可在当前请求内复用，跨 owner/线程与过期作用域均用短连接。"""
-    scope = _SQLITE_ACTIVE_SCOPE.get()
-    if generation is not None and scope is not None and _scope_owned(scope):
-        key = scope.pid, scope.thread_id, path, ("projection_read", sqlite_pool.capacity_class(), generation)
+    """代次门已存在才复用。POSIX 使用可退役的独占租期，Windows 保留线程私有连接。"""
+    scope = current_projection_scope()
+    if generation is None or scope is None:
+        with _short_connection(connect) as conn:
+            yield conn
+        return
+    mode = sqlite_pool.capacity_class(), generation
+    if os.name == "nt":
+        key = scope.pid, scope.thread_id, path, ("projection_read", *mode)
         with _scope_connection(scope, key, connect) as conn:
             yield conn
         return
-    with _short_connection(connect) as conn:
-        yield conn
+    key = path, *mode
+    slot = _projection_slot(scope, key)
+    if slot is None:
+        with _uncached_scope_connection(scope, connect) as lease:
+            yield lease
+        return
+
+    def open_reader():
+        return connect_projection_reader(connect, slot.parked)
+
+    with _projection_lease(scope, key, slot, open_reader) as lease:
+        yield lease
 
 
 # LLM: 恢复意图优先：有意图时先退役本线程闲置连接与该库全部停放连接再拒绝；shared 给出时作用域未命中与无作用域
@@ -963,7 +1107,7 @@ def scoped_projection_read(path, connect, *, generation):
 @contextmanager
 def scoped_guarded_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3.Connection],
                               *, shared=None, prepare=None, admission_wait_seconds=None,
-                              _recovery_checked: bool = False) -> Iterator[sqlite3.Connection]:
+                              _recovery_checked: bool = False, scope_tag=None) -> Iterator[sqlite3.Connection]:
     """为已有代次门的工厂选择原请求缓存、短连接和结构错误清理；shared 与 prepare 见 scoped_connection（S3-11a/b）。"""
     if not _recovery_checked and runtime_db_recovery_pending(path) and not runtime_db_exclusive_owned(path):
         retire_idle_runtime_connections(path)
@@ -973,9 +1117,10 @@ def scoped_guarded_connection(path: Path, read_only: bool, connect: Callable[[],
         if shared is not None:
             connect = _shared_connector(Path(os.path.abspath(path)), read_only, shared, connect)
         if scope is not None and _scope_owned(scope):
-            # 停放开启方已有固定超时合同；其余工厂按打开预算隔离，避免零等待维护借到长等待连接。
+            # 每次借用都重新设忙等的工厂可按开启方复用，不必跨请求保留。独立预算仍按原超时隔离。
+            tag = shared if shared is not None else scope_tag
             key = _GuardedKey(scope.pid, scope.thread_id, Path(os.path.abspath(path)), read_only,
-                              shared, admission_wait_seconds if shared is None else None)
+                              tag, admission_wait_seconds if tag is None else None)
             with _scope_connection(scope, key, connect) as conn:
                 if prepare is not None:
                     _prepare_borrow(conn, prepare)

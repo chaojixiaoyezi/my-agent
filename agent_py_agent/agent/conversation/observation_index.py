@@ -174,6 +174,24 @@ def _identity(path):
     return _stat_identity(info)
 
 
+def _path_is_absent(path: Path) -> bool:
+    try:
+        path.lstat()
+    except FileNotFoundError:  # absent: 索引库或确认日志尚未落盘时直接判空而不建库
+        return True
+    return False
+
+
+def _real_dir_stamp(path: Path) -> tuple[bool, tuple[int, int, int, int] | None]:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:  # absent: 来源目录尚未创建时视同无待处理记录
+        return True, None
+    if not stat.S_ISDIR(info.st_mode):
+        return False, None
+    return True, (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+
+
 # LLM: 不依赖普通 open 的跟随链接行为，打开后再次核对同一 inode。
 # 函数用途: 打开只读来源并关闭异常出口的 FD。
 @contextmanager
@@ -207,8 +225,57 @@ class ObservationIndex:
         self.last_work = {}
         self._probe_after = ""
         self._quiet = None
+        self._empty_dir_stamp: tuple[int, int, int, int] | None = None
+        self._empty_parent_stamp: tuple[int, int, int, int] | None = None
         self._thread_batches = OrderedDict()
         self._state_lock = threading.Lock()
+
+    def _db_and_journal_absent(self) -> bool:
+        parent_ok, parent_stamp = _real_dir_stamp(self.path.parent)
+        if parent_ok and parent_stamp is None:
+            return True
+        if parent_ok and parent_stamp is not None:
+            with self._state_lock:
+                if self._empty_parent_stamp == parent_stamp:
+                    return True
+        if not _path_is_absent(self.path) or not _path_is_absent(self.journal_path):
+            with self._state_lock:
+                self._empty_parent_stamp = None
+            return False
+        if parent_ok and parent_stamp is not None and cache_entry_trustworthy(parent_stamp[2]):
+            after_ok, after_parent = _real_dir_stamp(self.path.parent)
+            if after_ok and after_parent == parent_stamp:
+                with self._state_lock:
+                    self._empty_parent_stamp = parent_stamp
+        return True
+
+    def _is_empty_without_db(self) -> bool:
+        """无索引库、无确认日志且观察目录无分片文件时，不建库直接确认空集。"""
+        if not self._db_and_journal_absent():
+            return False
+        is_dir_or_missing, stamp = _real_dir_stamp(self.storage.observations_dir)
+        if not is_dir_or_missing:
+            return False
+        if stamp is None:
+            return True
+        with self._state_lock:
+            if self._empty_dir_stamp == stamp:
+                return True
+        try:
+            with os.scandir(self.storage.observations_dir) as iterator:
+                has_sources = any(entry.name.endswith(".jsonl") for entry in iterator)
+        except FileNotFoundError:  # absent: 观察目录在列举前被移除等同尚无观察分片
+            return True
+        if has_sources:
+            with self._state_lock:
+                if self._empty_dir_stamp == stamp:
+                    self._empty_dir_stamp = None
+            return False
+        still_ok, after_stamp = _real_dir_stamp(self.storage.observations_dir)
+        if still_ok and after_stamp == stamp and cache_entry_trustworthy(stamp[2]):
+            with self._state_lock:
+                self._empty_dir_stamp = stamp
+        return True
 
     # LLM: busy/磁盘写错不是损坏，只允许 CORRUPT/NOTADB 重建投影，且保留 ack 日志。
     # 函数用途: 在原路径锁内打开、提交和关闭连接。
@@ -718,6 +785,9 @@ class ObservationIndex:
     def handled(self, ids):
         ids = list(dict.fromkeys(ids))
         work = {"bytes_read": 0, "bytes_written": 0, "json_decodes": 0}
+        if self._is_empty_without_db():
+            self.last_work = work
+            return {}
         complete, result = False, {}
         for _ in range(3):
             fast_result = None
@@ -921,6 +991,16 @@ class ObservationIndex:
     # LLM: 显式维护与普通查询使用相同固定预算；恢复进度在返回 partial 前已经提交。
     # 函数用途: 推进一次恢复并返回真实覆盖与 IO 计数。
     def maintenance(self):
+        if self._is_empty_without_db():
+            work = {
+                "bytes_read": 0,
+                "bytes_written": 0,
+                "json_decodes": 0,
+                "load_errors": [],
+                "coverage": "complete",
+            }
+            self.last_work = work
+            return work
         for _ in range(3):
             fast_work = None
             try:
@@ -1052,6 +1132,12 @@ class ObservationIndex:
         if batch is not None:
             self.last_work = {**work, "candidate_rows": 0}
             return batch, None
+        check_io_deadline(deadline)
+        if self._is_empty_without_db():
+            self.last_work = {**work, "candidate_rows": 0}
+            if cacheable:
+                self._remember_quiet(scope, signature, math.inf)
+            return [], None
         selection = {} if observation_ids is None else {"observation_ids": observation_ids}
         for _ in range(3):
             work = {"bytes_read": 0, "bytes_written": 0, "json_decodes": 0}
