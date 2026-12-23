@@ -317,11 +317,16 @@ def _agent_state_payload(path: Path, *, state_reader: Callable[[Path], dict[str,
 
 
 def read_scoped_fact_text(path: Path, workspace: Path) -> str:
+    from ..user_space import kept_files, read_packed_turn_file
+
+    if kept_files.active_ref(path) is not None and kept_files.exists(path):
+        data = kept_files.read(path)
+        if len(data) > _AGENT_STATE_MAX_BYTES:
+            raise OSError("kept fact exceeds scoped read budget")
+        return data.decode("utf-8")
     snapshot = read_bytes_snapshot_beneath(workspace, path.absolute().relative_to(workspace).parts,
                                            max_bytes=_AGENT_STATE_MAX_BYTES)
     if snapshot is None:
-        from ..user_space import read_packed_turn_file
-
         # 原件已结算打包的运行事实读月段原字节；其它文件缺失照旧。
         packed = read_packed_turn_file(path)
         if packed is None:

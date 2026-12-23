@@ -705,10 +705,13 @@ def _source_load_errors(source_state: dict[str, Any]) -> list[dict[str, object]]
 
 
 def _all_source_paths_exist(restore_refs: dict[str, Any], packed_tool_sources: frozenset[tuple[str, ...]]) -> bool:
+    from ...user_space import kept_files
+
     # 原件仍核路径；归档只接受本次扫描的同户、同索引、同身份与正文证据，不信任落盘 exists 字段。
     return all(
         (name == "tool_outputs" and packed_tool_sources and packed_tool_source_identity(item) in packed_tool_sources)
-        or Path(path).exists()
+        or (kept_files.active_ref(target := Path(path)) is not None and kept_files.exists(target))
+        or target.exists()
         for name, group in restore_refs["source_refs"].items()
         for item in group
         if isinstance(item, dict) and (path := str(item.get("path") or ""))

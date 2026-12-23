@@ -156,8 +156,13 @@ def _resolve_ref(workspace: str | Path, ref: str | Path) -> Path:
 
 
 def _safe_size(path: Path) -> int:
-    from ..user_space import read_packed_turn_file
+    from ..user_space import kept_files, read_packed_turn_file
 
+    if kept_files.active_ref(path) is not None:
+        try:
+            return kept_files.stat_file(path).st_size
+        except FileNotFoundError:  # absent: not in kept_files, check legacy disk/packed fallback
+            pass
     try:
         return path.stat().st_size
     except FileNotFoundError:
