@@ -57,10 +57,8 @@ def test_a_killed_background_step_is_done_after_the_start(tmp_path, clean, momen
         assert (tmp_path / "owners/local/main/mail.txt").read_text(encoding="utf-8") == "第一封\n"
 
 
-@pytest.mark.parametrize("moment, reason", [("tool_running", FINISHED), ("tool_done", "test")],
-                         ids=["tool_was_running", "next_step_would_not_know"])
-def test_a_step_that_might_be_done_twice_waits_for_the_person(tmp_path, moment, reason):
-    _die(tmp_path, moment, reason)
+def test_a_step_that_might_be_done_twice_waits_for_the_person(tmp_path):
+    _die(tmp_path, "tool_running", FINISHED)
     case = lives._open(tmp_path, lives.ANSWER)
     _cleanup_runtime_repositories([case.agent])
     _later(case)
@@ -68,14 +66,37 @@ def test_a_step_that_might_be_done_twice_waits_for_the_person(tmp_path, moment, 
     assert case.agent.subagents.runtime_db.main_agent_recovery_block_for_task("task-bg")["reason"] == "unknown_run_status"
 
 
-def test_another_wake_of_the_task_that_would_not_know_what_was_done_keeps_it_waiting(tmp_path):
-    _die(tmp_path, "tool_done", FINISHED)
+@pytest.mark.parametrize("reason", [FINISHED, "test"])
+@pytest.mark.parametrize("arrives", ["before_the_check", "after_the_check"])
+def test_whichever_wake_goes_on_is_told_what_was_done(tmp_path, reason, arrives):
+    _die(tmp_path, "tool_done", reason)
     case = lives._open(tmp_path, lives.ANSWER)
     (first,) = case.store.wakes.pending()
-    case.store.wakes.raise_signal({"thread_id": first.thread_id, "reason": "thread_goal_continue", "root_task_id": "task-bg"})
+
+    def another():
+        case.store.wakes.raise_signal({"thread_id": first.thread_id, "reason": "thread_goal_continue", "root_task_id": "task-bg"})
+
+    if arrives == "before_the_check":
+        another()
     _cleanup_runtime_repositories([case.agent])
+    if arrives == "after_the_check":
+        another()
+    case.store.wakes.mark_handled(first.wake_signal_id)  # 原来那条还在退避，由后到的这条接着做。
     _later(case)
-    assert case.model.seen == [] and len(case.store.wakes.pending()) == 2
+    assert len(case.model.seen) == 1 and "mail.txt" in case.model.seen[0] and not case.store.wakes.pending()
+    assert (tmp_path / "owners/local/main/mail.txt").read_text(encoding="utf-8") == "第一封\n"
+
+
+def test_a_step_whose_records_cannot_be_read_waits_and_is_checked_again(tmp_path, monkeypatch, caplog):
+    _die(tmp_path, "tool_done", FINISHED)
+    case = lives._open(tmp_path, lives.ANSWER)
+    with monkeypatch.context() as broken:
+        broken.setattr(case.store.wakes, "pending", lambda **_options: (_ for _ in ()).throw(OSError("synthetic")))
+        _cleanup_runtime_repositories([case.agent])
+    assert "status=unreadable" in caplog.text and case.agent.subagents.runtime_db.main_agent_recovery_block_for_task("task-bg")
+    _cleanup_runtime_repositories([case.agent], first=True)
+    _later(case)
+    assert len(case.model.seen) == 1 and "mail.txt" in case.model.seen[0]
 
 
 def test_a_stopped_step_is_not_taken_up_again(tmp_path):

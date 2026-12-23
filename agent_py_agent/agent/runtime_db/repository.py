@@ -1885,6 +1885,7 @@ class RuntimeRepository(
         expected_attempt_id: str = "",
         expected_agent_run_id: str = "",
         unless_stopped: bool = False,
+        next_step_is_told: dict | None = None,
     ) -> dict[str, Any]:
         """Recover one exact root turn only when every started effect is durable.
 
@@ -2000,7 +2001,32 @@ class RuntimeRepository(
                     **operation_report,
                 },
             )
+            if next_step_is_told and result.get("recovered"):
+                conn.execute("UPDATE agent_attempts SET metadata_json=json_set(metadata_json,'$.next_step_is_told',json(?)) "
+                             "WHERE attempt_id=?", (json.dumps(next_step_is_told, ensure_ascii=False), attempt_id))
             return {**result, "status": "recovered" if result.get("recovered") else "blocked", **diagnostics}
+
+    def killed_background_steps(self) -> list[dict[str, str]]:
+        """进程已证实死亡、还没核对清楚的后台一步；定时轮次由调度恢复核对，不在内。"""
+        with self._runtime_connection() as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT ar.agent_run_id, ar.run_id, at.attempt_id, tr.task_id "
+                "FROM agent_attempts at INDEXED BY idx_agent_attempts_stale_time "
+                "JOIN agent_runs ar ON ar.agent_run_id=at.agent_run_id AND ar.current_attempt_id=at.attempt_id "
+                "JOIN task_runs tr ON tr.task_run_id=ar.task_run_id "
+                "WHERE at.status IN ('running','created','unknown') AND at.status='unknown' AND ar.role='main' "
+                "AND substr(ar.run_id,1,5)!='srun_' "
+                "AND json_extract(at.metadata_json,'$.invocation_source')='background_main_agent'")]
+
+    def told_by_killed_step(self, task_id: str) -> dict:
+        """上一步被强杀并已核对清楚时，它做过的事记在哪里；下一步开工后当前执行就换成新的，只交这一次。"""
+        with self._runtime_connection() as conn:
+            row = conn.execute(
+                "SELECT json_extract(at.metadata_json,'$.next_step_is_told') AS told FROM task_runs tr "
+                "JOIN agent_runs ar ON ar.task_run_id=tr.task_run_id AND ar.role='main' "
+                "JOIN agent_attempts at ON at.attempt_id=ar.current_attempt_id AND at.status=? "
+                "WHERE tr.task_id=? ORDER BY ar.created_at DESC LIMIT 1", (ATTEMPT_STATUS_RECOVERED, task_id)).fetchone()
+        return _json_object(row["told"]) if row is not None and row["told"] else {}
 
     # LLM: 调用方已证实原进程死亡。声明只读的脚本除自身输出外不改任何东西，被打断等同失败、没有外部效果
     #   （与 classify_started_failure 的 declared_read_only 同口径）；其它启动过又没有回执的操作原样保留为未知。

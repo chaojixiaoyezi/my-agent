@@ -2420,8 +2420,11 @@ def _run_params(
             scheduled.get("effect_policy") == "read_only" or scheduled.get("trigger") == "failure_investigation"
         ):
             effect_policy = "read_only"
+    # absent: 只供展示的替身没有执行账，也就没有被强杀的上一步。
+    repo = getattr(getattr(agent, "subagents", None), "runtime_db", None)
+    killed = repo.told_by_killed_step(request.task_id) if repo is not None and request.task_id else None
     carried_tool_calls = _active_turn_carry_records(
-        task_attributes, _background_active_turn_tool_calls(request, resolved_goal_context, scheduled),
+        task_attributes, _background_active_turn_tool_calls(request, resolved_goal_context, scheduled, killed),
     )
     _extend_background_slice_tool_budget(task_attributes, len(carried_tool_calls))
     return RunParams(
@@ -2525,9 +2528,14 @@ def _background_active_turn_tool_calls(
     request: BackgroundRunRequest,
     context: GoalRuntimeContext,
     scheduled: dict | None = None,
+    killed: dict | None = None,
 ) -> object:
     from ..memory_archive.compact_tool_output_refs import CarriedToolCallRead
 
+    if killed:
+        # 上一步被强杀：不管由哪条唤醒接着做，它做过的都要让这一步看到。
+        ids = dict.fromkeys((*killed["requests"], *_background_active_turn_request_ids(request)))
+        return killed_step_carry({**killed, "requests": list(ids)}, str(request.task_id or ""))
     # 被重启打断、由同一唤醒再次领取的定时轮次：上一次已经做过的工具同样交给模型，它才不会再做一遍。
     resumed = (scheduled is not None and request.reason == "scheduled_job_due" and scheduled["claim_epoch"] > 1)
     if not resumed and not _is_active_turn_lifecycle_continuation(request, context.task_objective):
@@ -2542,6 +2550,17 @@ def _background_active_turn_tool_calls(
         if not active_turn_request_ids:
             return _legacy_task_carry(task_root, task_id)
         return _request_scoped_carry(task_root, active_turn_request_ids)
+    except (RuntimeError, ValueError) as exc:
+        return CarriedToolCallRead(unreadable_sources=({"source": "active_turn_carry", "error_type": type(exc).__name__},))
+
+
+# 函数用途: 读被强杀的一步做过的工具；核对执行账和告诉下一步用的是同一份。
+def killed_step_carry(told: dict, task_id: str) -> object:
+    from ..memory_archive.compact_tool_output_refs import CarriedToolCallRead
+
+    root = Path(told["root"]).expanduser().resolve(strict=False)
+    try:
+        return _request_scoped_carry(root, told["requests"]) if told["requests"] else _legacy_task_carry(root, task_id)
     except (RuntimeError, ValueError) as exc:
         return CarriedToolCallRead(unreadable_sources=({"source": "active_turn_carry", "error_type": type(exc).__name__},))
 

@@ -6,47 +6,49 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 from types import SimpleNamespace
 
 _LOGGER = logging.getLogger(__name__)
 
 
-def resume_killed_background_turns(agent, agent_run_ids) -> None:
-    """只处理刚由死亡证明标成未知的执行；核不清的保持未知。"""
+def resume_killed_background_turns(agent) -> None:
+    """处理已由死亡证明标成未知的后台一步；核不清的保持未知，下次再核对。"""
     repo = agent.subagents.runtime_db
-    for agent_run_id in agent_run_ids:
-        run = repo.get_agent_run(agent_run_id)
-        attempt_id, run_id = run["current_attempt_id"], run["run_id"]
-        if (run["role"] != "main" or run_id.startswith("srun_")
-                or repo.attempt_invocation_source(attempt_id) != "background_main_agent"):
-            continue
-        task_id = repo.get_task_run(run["task_run_id"])["task_id"]
-        if repo.attempt_has_uncertain_operation_effects(attempt_id):
-            result = {"status": "blocked", "reason": "operation_effect_uncertain"}
-        else:
-            result = repo.recover_recorded_active_turn_attempt(
-                task_id=task_id, run_id=run_id, operator="background-killed-turn",
-                recorded_operation_facts=_operations_the_next_step_is_told(agent, task_id),
-                expected_attempt_id=attempt_id, expected_agent_run_id=agent_run_id, unless_stopped=True)
-        _LOGGER.warning("BACKGROUND_KILLED_TURN run=%s status=%s reason=%s", run_id, result["status"], result.get("reason", ""))
+    for step in repo.killed_background_steps():
+        try:
+            result = _hand_back(agent, repo, step)
+        except (OSError, sqlite3.Error) as exc:
+            result = {"status": "unreadable", "reason": type(exc).__name__}
+        _LOGGER.warning("BACKGROUND_KILLED_TURN run=%s status=%s reason=%s",
+                        step["run_id"], result["status"], result.get("reason", ""))
 
 
-def _operations_the_next_step_is_told(agent, task_id: str) -> dict[str, dict[str, str]]:
-    """读下一步会带给模型的操作。同一任务有几条唤醒待处理时，先轮到哪条说不准，只算每条都会带上的；
-    带不过去的操作不算有记录，恢复核对会因此拒绝。"""
-    from .runtime import _background_active_turn_tool_calls, _background_task_continuation_fields
+def _hand_back(agent, repo, step) -> dict:
+    if repo.attempt_has_uncertain_operation_effects(step["attempt_id"]):
+        return {"status": "blocked", "reason": "operation_effect_uncertain"}
+    from .runtime import killed_step_carry
 
-    store = agent.conversation_store
-    told = []
+    # 接着做的可能是这条唤醒，也可能是目标、进度或者刚到的另一条。读这些记录的地方随执行账一起交下去，谁接着做都看得到。
+    told = _where_the_work_is_recorded(agent, step["task_id"])
+    records = killed_step_carry(told, step["task_id"]).records if told else ()
+    return repo.recover_recorded_active_turn_attempt(
+        task_id=step["task_id"], run_id=step["run_id"], operator="background-killed-turn",
+        recorded_operation_facts={
+            row["operation_id"]: {"status": row["tool_operation_status"], "operation_type": row["tool"]}
+            for row in records if "operation_id" in row},
+        expected_attempt_id=step["attempt_id"], expected_agent_run_id=step["agent_run_id"],
+        next_step_is_told=told, unless_stopped=True)
+
+
+def _where_the_work_is_recorded(agent, task_id: str) -> dict:
+    """做过的工具记在任务目录和提问编号下面；编号写在这个任务还没处理的唤醒里。"""
+    from .runtime import _background_active_turn_request_ids, _background_task_continuation_fields
+
+    store, told = agent.conversation_store, {}
     for signal in store.wakes.pending(limit=0):
-        if signal.root_task_id != task_id:
-            continue
-        objective, task_path, _error = _background_task_continuation_fields(store, signal.thread_id, task_id)
-        carry = _background_active_turn_tool_calls(
-            SimpleNamespace(reason=signal.reason, task_id=task_id, wake_signal={"metadata": signal.metadata}),
-            SimpleNamespace(task_objective=objective, task_path=task_path))
-        told.append({row["operation_id"]: {"status": row["tool_operation_status"], "operation_type": row["tool"]}
-                     for row in carry.records if "operation_id" in row})
-    if not told:
-        return {}
-    return {key: facts for key, facts in told[0].items() if all(facts == other.get(key) for other in told)}
+        if signal.root_task_id == task_id:
+            _objective, root, _error = _background_task_continuation_fields(store, signal.thread_id, task_id)
+            ids = _background_active_turn_request_ids(SimpleNamespace(wake_signal={"metadata": signal.metadata}))
+            told = {"root": root or told.get("root", ""), "requests": list(dict.fromkeys((*told.get("requests", ()), *ids)))}
+    return told if told.get("root") else {}
