@@ -97,6 +97,7 @@ from . import (
     queue_service,
     queued_steer_expiry,
     recovery,
+    recovery_pending_index,
     request_binding,
     request_context,
     request_errors,
@@ -1257,20 +1258,18 @@ def _recheck_idle_folders(paths, scan_gate) -> None:
 
 def _dispatch_page(paths, limits, scan_gate, hold_reason, *, checked=False):
     if hold_reason:
-        if scan_gate is None or scan_gate.folders_recheck_due():
-            ensure_gateway_folders(paths)
-            if scan_gate is not None:
-                scan_gate.note_folders_ensured()
+        ensure_gateway_folders(paths)
+        if scan_gate is not None:
+            scan_gate.note_folders_ensured()
         requests, _, _ = _ready_dispatch_page(paths, scan_gate)
         return deque((0, gateway_inbox_owner(r.payload), r, GATEWAY_DISPATCH_LOCK_WAIT_SECONDS) for r in requests if not r.busy)
     # checked：驻留派发已在派发线程取过目录样本并决定扫描，这里不再重复取样。
     if scan_gate is not None and not checked and not scan_gate.should_scan(paths.inbox):
         _recheck_idle_folders(paths, scan_gate)
         return deque()
-    if scan_gate is None or scan_gate.folders_recheck_due():
-        ensure_gateway_folders(paths)
-        if scan_gate is not None:
-            scan_gate.note_folders_ensured()
+    ensure_gateway_folders(paths)
+    if scan_gate is not None:
+        scan_gate.note_folders_ensured()
     refresh_memory_admission_gate()
     requests, deferred, durable_pins = _ready_dispatch_page(paths, scan_gate, include_pins=True)
     pins = _reconcile_conversation_pins(paths, requests, durable_pins=durable_pins)
@@ -2595,15 +2594,16 @@ def _close_unreadable_claim(paths, claim, *, actor_target=None):
         terminal = recovery._terminal_gateway_request_payload(claim.request_id, payload, response)
         # 先按现有格式封存到原热件。终态发布中断时，恢复器看到的仍是这份确切代次。
         write_json_file_atomic(claim.path, terminal, durability="state")
-        recovery._commit_gateway_terminal_request(paths, claim.path, paths.failed, claim.request_id, terminal)
-    from ..backends.provider_backoff import release_provider_backoff_probe
+        with recovery_pending_index.publishing_terminal_projection(paths.root, claim.request_id):
+            recovery._commit_gateway_terminal_request(paths, claim.path, paths.failed, claim.request_id, terminal)
+            from ..backends.provider_backoff import release_provider_backoff_probe
 
-    release_provider_backoff_probe(claim.request_id, wake=True)
-    request_timeline.complete(claim.request_id)
-    request_event_hub.notify_committed(paths, claim.request_id, "terminal", ref={"attempt_id": claim.execution_attempt_id})
-    _release_claimed_gateway_actor(paths, claim.path, payload, claim.execution_attempt_id, terminal=True,
-                                   actor_target=actor_target)
-    _publish_claimed_terminal_projections(paths, claim.request_id, response)
+            release_provider_backoff_probe(claim.request_id, wake=True)
+            request_timeline.complete(claim.request_id)
+            request_event_hub.notify_committed(paths, claim.request_id, "terminal", ref={"attempt_id": claim.execution_attempt_id})
+            _release_claimed_gateway_actor(paths, claim.path, payload, claim.execution_attempt_id, terminal=True,
+                                           actor_target=actor_target)
+            _publish_claimed_terminal_projections(paths, claim.request_id, response)
     return True
 
 
@@ -3469,24 +3469,26 @@ def _publish_claimed_gateway_terminal(
         allow_deferred=bool(expected_execution_attempt_id and expected_lease_epoch),
     )
     target_folder = gateway_terminal_projection_folder(paths, response)
-    try:
-        if epoch_binding is not None and getattr(epoch_binding[2], "owner_epoch_fence_enabled", False):
-            archive_result = _archive_epoch_fenced(paths, processing_path, target_folder, request_id,
-                response, conversation_store, epoch_binding, expected_execution_attempt_id, expected_lease_epoch)
-        else:
-            archive_result = archive_request(
-                paths, processing_path, target_folder, request_id,
-                conversation_store=conversation_store, terminal_response=response,
-                expected_execution_attempt_id=expected_execution_attempt_id,
-                expected_lease_epoch=expected_lease_epoch,
-            )
-    except worker_owner_epoch.StaleOwnerEpoch as error:
-        _observe_stale_owner_epoch(epoch_binding, processing_path, request_id, expected_execution_attempt_id, error)
-        return
-    if not archive_result.terminal_committed:
-        return
-    release = _release_claimed_gateway_actor(paths, processing_path, payload, expected_execution_attempt_id, terminal=True)
-    _publish_claimed_terminal_projections(paths, request_id, response)
+    with recovery_pending_index.publishing_terminal_projection(paths.root, request_id):
+        try:
+            # absent: 轻量配置替身未定义 owner_epoch_fence_enabled 属性时按未启用代次围栏走普通归档
+            if epoch_binding is not None and getattr(epoch_binding[2], "owner_epoch_fence_enabled", False):
+                archive_result = _archive_epoch_fenced(paths, processing_path, target_folder, request_id,
+                    response, conversation_store, epoch_binding, expected_execution_attempt_id, expected_lease_epoch)
+            else:
+                archive_result = archive_request(
+                    paths, processing_path, target_folder, request_id,
+                    conversation_store=conversation_store, terminal_response=response,
+                    expected_execution_attempt_id=expected_execution_attempt_id,
+                    expected_lease_epoch=expected_lease_epoch,
+                )
+        except worker_owner_epoch.StaleOwnerEpoch as error:
+            _observe_stale_owner_epoch(epoch_binding, processing_path, request_id, expected_execution_attempt_id, error)
+            return
+        if not archive_result.terminal_committed:
+            return
+        release = _release_claimed_gateway_actor(paths, processing_path, payload, expected_execution_attempt_id, terminal=True)
+        _publish_claimed_terminal_projections(paths, request_id, response)
     return archive_result, release
 
 

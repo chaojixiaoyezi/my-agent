@@ -1313,9 +1313,13 @@ def _reconcile_input_receipt_slice(paths, agent, limit, quarantine_after_failure
         budget = (nullcontext() if not page or settle_seconds is None
                   else gateway_request_deadline_scope(settle_seconds, cleanup=True))
         with budget:
+            if target_ids:
+                return _settle_receipt_page(
+                    paths, agent, page, summary, quarantine_after_failures, should_yield,
+                    write_cursor=False, count_quarantined=False,
+                )
             return _settle_receipt_page(
                 paths, agent, page, summary, quarantine_after_failures, should_yield,
-                write_cursor=not target_ids, count_quarantined=not target_ids,
             )
     finally:
         _receipt_page_quarantined.reset(quarantined_token)
