@@ -22,6 +22,7 @@ from ...conversation.authority import (
 )
 from ...conversation.guidance_injection import guidance_not_yet_injected, remember_injected_guidance
 from ...conversation.models import SUBAGENT_LIFECYCLE_WAKE_REASONS, WakeSignal
+from ...conversation.observation_index import conv_db_watermark_for_storage
 from ...conversation.process_events import PROCESS_COMPLETION_REASON, reconcile_process_completions
 from ...conversation.session_messaging import (
     SESSION_MESSAGE_HOST_EVENT_MARKER,
@@ -219,6 +220,9 @@ def approval_watermarks(agent, params):
     observation = getattr(getattr(store, "storage", None), "observation_path", None)
     if not callable(observation):
         return ()
+    db_watermark = conv_db_watermark_for_storage(store.storage)
+    if db_watermark is not None:
+        return (db_watermark,)
     thread = (getattr(params, "task_attributes", None) or {}).get("conversation_thread_id")
     thread = thread or _thread_id_for_task(store, durable_task_id(params))[0]
     return (observation(thread),) if thread else ()

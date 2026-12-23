@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from weakref import WeakValueDictionary
@@ -23,7 +23,8 @@ from weakref import WeakValueDictionary
 from ..common.cache_freshness import CACHE_TRUST_AGE_SECONDS, cache_entry_trustworthy
 from ..common.json_io import check_io_deadline, locked_json_path
 from ..common.nofollow_fs import ensure_private_dir
-from ..io.sqlite_connection import sqlite_error_details
+from ..io.sqlite_connection import TrackedSQLiteConnection, sqlite_error_details
+from ..io.sqlite_lease import SQLiteConnectionLease
 from ..io.sqlite_pool import open_budgeted_sqlite
 from ..io.sqlite_scope import (
     connect_projection_sqlite,
@@ -37,6 +38,7 @@ from ..runtime_db.recovery_guard import (
     RuntimeDatabaseDeferred,
     runtime_db_corruption_recovery_pending,
 )
+from ..runtime_db.schema import RuntimeWriteFence
 from ..user_space import kept_files
 from ..user_space.kept_file_families import (
     _valid_wildcard_value,
@@ -95,6 +97,94 @@ def note_conv_db_mutation(owner_root: Path, conv_scope: str) -> None:
 
 def local_conv_mutation_mark(owner_root: Path, conv_scope: str) -> object | None:
     return _LOCAL_CONV_MUTATION_MARKS.get(_conv_scope_cache_id(owner_root, conv_scope))
+
+
+_CONV_WATERMARK_OPENER = "conv_db_watermark"
+
+
+@dataclass(frozen=True, slots=True)
+class ConvDbWatermark:
+    owner_root: Path
+    conv_scope: str
+    observations_dir: Path | None = None
+
+
+def _unwrap_physical_sqlite_conn(conn: sqlite3.Connection) -> sqlite3.Connection:
+    if isinstance(conn, RuntimeWriteFence):
+        conn = conn._connection
+    if isinstance(conn, SQLiteConnectionLease):
+        conn = conn._target
+    return conn
+
+
+def _physical_conn_version(conn: sqlite3.Connection) -> tuple[object, int]:
+    physical = _unwrap_physical_sqlite_conn(conn)
+    if isinstance(physical, TrackedSQLiteConnection):
+        token = physical.__dict__.get("_conv_conn_token")
+        if token is None:
+            token = object()
+            physical.__dict__["_conv_conn_token"] = token
+    else:
+        token = object()
+    with closing(conn.execute("PRAGMA data_version")) as cur:
+        row = cur.fetchone()
+        dv = int(row[0]) if row is not None else 0
+    return token, dv
+
+
+def conv_db_watermark_for_storage(storage: object) -> ConvDbWatermark | None:
+    resolved = resolve_conv_db_scope(storage.root)
+    if resolved is None:
+        return None
+    owner_root, conv_scope = resolved
+    if not (
+        kept_files.is_writable_process()
+        or is_conv_table_marked(owner_root, guidance_table_marker(conv_scope))
+        or is_conv_table_marked(owner_root, observations_table_marker(conv_scope))
+    ):
+        return None
+    return ConvDbWatermark(
+        owner_root=owner_root,
+        conv_scope=conv_scope,
+        observations_dir=storage.observations_dir,
+    )
+
+
+def conv_db_watermark_stamp(watermark: ConvDbWatermark) -> tuple[object, ...] | None:
+    owner_root = watermark.owner_root
+    conv_scope = watermark.conv_scope
+    local_mark = local_conv_mutation_mark(owner_root, conv_scope)
+    obs_rev = (
+        _current_obs_planning_rev(watermark.observations_dir)
+        if watermark.observations_dir is not None
+        else 0
+    )
+    db_path = kept_files.db_path_for_root(owner_root, "user")
+    db_key = str(db_path)
+    active = kept_files._LOCAL.conns.get(db_key)
+    if active is not None:
+        conn_tok, dv = _physical_conn_version(active)
+        return (local_mark, conn_tok, dv, obs_rev, True)
+    if not os.path.exists(db_path):
+        return (local_mark, None, 0, obs_rev, False)
+    g_fam = f"user:{owner_root}:{guidance_table_marker(conv_scope)}"
+    o_fam = f"user:{owner_root}:{observations_table_marker(conv_scope)}"
+    try:
+        if kept_files.is_writable_process() or db_key in kept_files._USER_REPOS:
+            repo = kept_files._user_repo(owner_root, writable=True)
+            with repo._short_parked_runtime_connection(_CONV_WATERMARK_OPENER) as conn:
+                conn_tok, dv = _physical_conn_version(conn)
+                if g_fam not in kept_files._ENABLED_FAMILIES and o_fam not in kept_files._ENABLED_FAMILIES:
+                    kept_files._note_marked_families(conn, owner_root, "user")
+        else:
+            with kept_files._borrow_read_connection(owner_root, "user", writable_hint=False) as conn:
+                conn_tok, dv = _physical_conn_version(conn)
+                if g_fam not in kept_files._ENABLED_FAMILIES and o_fam not in kept_files._ENABLED_FAMILIES:
+                    kept_files._note_marked_families(conn, owner_root, "user")
+    except (OSError, sqlite3.Error, RuntimeDatabaseDeferred):  # keep: transient database busy or deferred read leaves watermark unknown so caller rechecks
+        return None
+    marked = g_fam in kept_files._ENABLED_FAMILIES or o_fam in kept_files._ENABLED_FAMILIES
+    return (local_mark, conn_tok, dv, obs_rev, marked)
 
 
 def is_conv_table_marked(owner_root: Path, marker_name: str) -> bool:

@@ -1008,7 +1008,7 @@ class RuntimeWriteFence:
             return None
         if command == 'PRAGMA' and re.match(r'PRAGMA\s+(?:\w+\.)?(?:table_info|table_xinfo|index_list|index_info|foreign_key_list)\s*\(', statement, re.I):
             return None
-        if re.fullmatch(r'PRAGMA\s+(?:auto_vacuum|freelist_count|page_count|page_size)\s*;?\s*', statement, re.I):
+        if re.fullmatch(r'PRAGMA\s+(?:auto_vacuum|data_version|freelist_count|page_count|page_size)\s*;?\s*', statement, re.I):
             return None
         # 忙等是本连接的设置，不写库；维护片的 TRUNCATE 前后要临时改它（S2-8）。
         if re.fullmatch(r'PRAGMA\s+busy_timeout\s*(?:=\s*\d+\s*)?;?\s*', statement, re.I):

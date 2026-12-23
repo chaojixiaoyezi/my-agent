@@ -445,9 +445,11 @@ def test_waiting_parent_reviews_only_exact_children(tmp_path, monkeypatch, respo
         tool_runtime_snapshot=agent.tools.runtime_snapshot(run_id=parent, wait_for_mcp=False),
         task_attributes={"conversation_thread_id": thread.thread_id}, live_archive_state={}, tool_context=[])
     request = SimpleNamespace(agent=agent, params=params)
+    from agent_py_agent.agent.conversation.observation_index import conv_db_watermark_for_storage
+
     paths = tool_wait_input._input_watermark_paths(request)
     assert store.storage.wake_queue_dir / "urgent" not in paths
-    assert store.storage.observation_path(thread.thread_id) in paths
+    assert conv_db_watermark_for_storage(store.storage) in paths
     tool_wait_input.reply_to_pending_input(request)
     tool_wait_input.reply_to_pending_input(request)
     assert len(calls) == (0 if response == "unavailable" else 1)
