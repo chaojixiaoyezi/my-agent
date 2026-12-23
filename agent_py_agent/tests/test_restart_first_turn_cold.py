@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from threading import Event
 from time import monotonic, sleep
 from types import SimpleNamespace
 
@@ -185,3 +186,56 @@ def test_only_revoked_cold_optional_remote_refusal_detaches_cleanup(tmp_path, mo
         tools.close_mcp_clients()
         for server in starts:
             server.stop()
+
+
+def test_a_server_that_stays_away_makes_only_the_first_question_wait(tmp_path, monkeypatch):
+    """服务一直不回应：第一次提问等满时限，之后的提问不等，它在后台重连；点名要它的工具才等；恢复后工具自动回来。"""
+    def registry():
+        return ToolRegistry(ToolRegistryParams(
+            workspace_root=tmp_path, operation_owner_id="providers/feishu/users/mock", max_chars=1000, max_entries=20,
+            max_matches=10, web_max_chars=1000, http_timeout=10, catalog_limit=10, retrieval_limit=3, vector_search_enabled=False,
+            mcp_servers={"fixture": {"command": "synthetic-not-launched", "connect_timeout": 0.6, "default_effect": "read_only"}},
+        ))
+
+    healthy, starts = Event(), []
+
+    def connect(server):
+        starts.append(server)
+        if healthy.wait(0.6):
+            server._transport = SimpleNamespace(inbox=SimpleNamespace(tools_changed=False), alive=lambda: True)
+            return server._transport
+        raise mcp_client.MCPError("synthetic", code="MCP_TIMEOUT", effect_outcome="not_started")
+
+    def ask(tools, allowed=None):
+        tools.prepare_for_run()
+        started = monotonic()
+        snapshot = tools.runtime_snapshot(allowed_tools=allowed, surface="feishu")
+        return monotonic() - started, snapshot
+
+    monkeypatch.setattr(mcp_client._SharedMCPServer, "reconnect", connect)
+    monkeypatch.setattr(mcp_client._SharedMCPServer, "disconnect", lambda server, transport=None: None)
+    first, second = registry(), registry()
+    try:
+        assert ask(first)[0] > 0.4
+        server, = starts
+        for tools in (first, second):  # 第二份注册表是同一个人重建出来的，也不必先等一遍
+            assert _until(lambda: server.failure and not server.busy)
+            server.retry_at = 0.0
+            waited, snapshot = ask(tools)
+            assert waited < 0.3 and _until(lambda: len(starts) > 1)
+            assert any(item[:2] == ("mcp:fixture", "MCP_DISCOVERY_UNAVAILABLE") for item in snapshot.unavailable_tools)
+            starts[:] = starts[:1]
+        assert _until(lambda: not server.busy)
+        server.retry_at = 0.0
+        assert ask(second, ["mcp__fixture__read"])[0] > 0.4
+    finally:
+        healthy.set()
+        for tools in (first, second):
+            tools.close_mcp_clients()
+
+
+def _until(condition):
+    limit = monotonic() + 5
+    while not condition() and monotonic() < limit:
+        sleep(0.01)
+    return condition()

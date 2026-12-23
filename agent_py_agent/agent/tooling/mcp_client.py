@@ -1561,6 +1561,13 @@ class RegistryMCPClient:
             return True
 
     @property
+    def failed_before(self) -> bool:
+        """这个服务上一次没有连上；重连期间也算，连上才清掉。新注册表看同一份共享服务，不必各自先等一遍。"""
+        with _EXIT_HOOK_LOCK:
+            server = _SHARED_SERVERS.get(self.key)
+            return server is not None and server.failure is not None
+
+    @property
     def refusal(self):
         server = self._server
         if server is None or self.is_closed():

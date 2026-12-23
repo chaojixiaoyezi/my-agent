@@ -2487,17 +2487,20 @@ def _await_registry_mcp_dependencies(registry, allowed_tools, deadline, run_id, 
             expires = deadline if deadline is not None else start + config.connect_timeout
             # eager 只影响首轮展示。冻结快照前，冷目录与变更中的可见目录都要在原预算内等发现完成。
             optional = client if allowed is None and not eager and type(client) is RegistryMCPClient else None
-            if event is not None:
+            # 上一次没连上的服务照常在后台重连，但只有点名要它的工具时才等；否则它坏多久，每个人每次提问就多等多久。
+            failed = client.failed_before if type(client) is RegistryMCPClient else id(client) in owner._mcp_retry_state
+            waits = exact or not failed
+            if event is None and (not client.is_running() or client.tools_changed):
+                needed.append((client, expires, optional, waits))
+            elif event is not None and waits:
                 pending.append((event, expires, optional))
-            elif not client.is_running() or client.tools_changed:
-                needed.append((client, expires, optional))
     if needed and not cancellation_requested():
         with owner._mcp_prepare_lock:
             if registry._mcp_borrow_released or owner._mcp_closed.is_set():
                 return
-            claims = _claim_registry_connections(owner, [client for client, end, _ in needed if end > time.monotonic()])
-            pending.extend((owner._mcp_connecting[id(client)], end, optional) for client, end, optional in needed
-                           if id(client) in owner._mcp_connecting)
+            claims = _claim_registry_connections(owner, [client for client, end, *_ in needed if end > time.monotonic()])
+            pending.extend((owner._mcp_connecting[id(client)], end, optional) for client, end, optional, waits in needed
+                           if waits and id(client) in owner._mcp_connecting)
         _run_registry_connections(owner, claims, asynchronous=True)
     for event, expires_at, optional in pending:
         while not event.is_set() and not cancellation_requested():
