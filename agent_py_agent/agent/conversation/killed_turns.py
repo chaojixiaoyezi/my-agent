@@ -21,22 +21,23 @@ def resume_killed_background_turns(agent, agent_run_ids) -> None:
                 or repo.attempt_invocation_source(attempt_id) != "background_main_agent"):
             continue
         task_id = repo.get_task_run(run["task_run_id"])["task_id"]
-        if repo.main_agent_run_stop_fenced(task_id) or repo.attempt_has_uncertain_operation_effects(attempt_id):
-            result = {"status": "blocked", "reason": "stopped_or_uncertain"}
+        if repo.attempt_has_uncertain_operation_effects(attempt_id):
+            result = {"status": "blocked", "reason": "operation_effect_uncertain"}
         else:
             result = repo.recover_recorded_active_turn_attempt(
                 task_id=task_id, run_id=run_id, operator="background-killed-turn",
                 recorded_operation_facts=_operations_the_next_step_is_told(agent, task_id),
-                expected_attempt_id=attempt_id, expected_agent_run_id=agent_run_id)
+                expected_attempt_id=attempt_id, expected_agent_run_id=agent_run_id, unless_stopped=True)
         _LOGGER.warning("BACKGROUND_KILLED_TURN run=%s status=%s reason=%s", run_id, result["status"], result.get("reason", ""))
 
 
 def _operations_the_next_step_is_told(agent, task_id: str) -> dict[str, dict[str, str]]:
-    """按同一任务仍待处理的唤醒，读下一步会带给模型的操作；带不过去的操作不算有记录，恢复核对会因此拒绝。"""
+    """读下一步会带给模型的操作。同一任务有几条唤醒待处理时，先轮到哪条说不准，只算每条都会带上的；
+    带不过去的操作不算有记录，恢复核对会因此拒绝。"""
     from .runtime import _background_active_turn_tool_calls, _background_task_continuation_fields
 
     store = agent.conversation_store
-    facts = {}
+    told = []
     for signal in store.wakes.pending(limit=0):
         if signal.root_task_id != task_id:
             continue
@@ -44,6 +45,8 @@ def _operations_the_next_step_is_told(agent, task_id: str) -> dict[str, dict[str
         carry = _background_active_turn_tool_calls(
             SimpleNamespace(reason=signal.reason, task_id=task_id, wake_signal={"metadata": signal.metadata}),
             SimpleNamespace(task_objective=objective, task_path=task_path))
-        facts.update({row["operation_id"]: {"status": row["tool_operation_status"], "operation_type": row["tool"]}
-                      for row in carry.records if "operation_id" in row})
-    return facts
+        told.append({row["operation_id"]: {"status": row["tool_operation_status"], "operation_type": row["tool"]}
+                     for row in carry.records if "operation_id" in row})
+    if not told:
+        return {}
+    return {key: facts for key, facts in told[0].items() if all(facts == other.get(key) for other in told)}

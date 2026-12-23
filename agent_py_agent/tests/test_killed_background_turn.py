@@ -68,6 +68,16 @@ def test_a_step_that_might_be_done_twice_waits_for_the_person(tmp_path, moment, 
     assert case.agent.subagents.runtime_db.main_agent_recovery_block_for_task("task-bg")["reason"] == "unknown_run_status"
 
 
+def test_another_wake_of_the_task_that_would_not_know_what_was_done_keeps_it_waiting(tmp_path):
+    _die(tmp_path, "tool_done", FINISHED)
+    case = lives._open(tmp_path, lives.ANSWER)
+    (first,) = case.store.wakes.pending()
+    case.store.wakes.raise_signal({"thread_id": first.thread_id, "reason": "thread_goal_continue", "root_task_id": "task-bg"})
+    _cleanup_runtime_repositories([case.agent])
+    _later(case)
+    assert case.model.seen == [] and len(case.store.wakes.pending()) == 2
+
+
 def test_a_stopped_step_is_not_taken_up_again(tmp_path):
     _die(tmp_path, "thinking", "test")
     case = lives._open(tmp_path, lives.ANSWER)

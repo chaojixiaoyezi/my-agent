@@ -1884,6 +1884,7 @@ class RuntimeRepository(
         operator: str,
         expected_attempt_id: str = "",
         expected_agent_run_id: str = "",
+        unless_stopped: bool = False,
     ) -> dict[str, Any]:
         """Recover one exact root turn only when every started effect is durable.
 
@@ -1900,6 +1901,11 @@ class RuntimeRepository(
             return {"recovered": False, "status": "blocked", "reason": "identity_missing"}
         recorded = _normalize_recorded_operation_facts(recorded_operation_facts)
         with self.transaction() as conn:
+            if unless_stopped:
+                # 本人可能正在点停止：先拿写权再看，停止要么已经写下，要么等这笔恢复之后再写。
+                conn.execute("BEGIN IMMEDIATE")
+                if conn.execute("SELECT 1 FROM thread_stop_fences WHERE attempt_id=?", (expected_attempt_id,)).fetchone():
+                    return {"recovered": False, "status": "blocked", "reason": "stopped_by_the_person"}
             if not selected_task_id:
                 exists = conn.execute(
                     "SELECT 1 FROM agent_runs WHERE run_id = ? LIMIT 1",
