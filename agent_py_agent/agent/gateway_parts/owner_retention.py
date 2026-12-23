@@ -432,10 +432,10 @@ def _retire_detached_owner_index(agent, observed_at):
     if getattr(manager, "home_paths", None) is not paths or workspace != getattr(manager, "workspace", None):
         return
     index = getattr(getattr(manager, "persistence", None), "run_index", None)
-    if getattr(index, "uses_runtime_db", False):
+    if index is None or index._owner_root is not None:
         return
-    path = workspace / ".run-index.sqlite3"
-    if getattr(index, "workspace", None) == workspace and getattr(index, "path", None) == path:
+    path = index.path
+    if index.workspace == workspace:
         from ..io.sqlite_pool import retire_idle_connections
 
         retire_idle_connections(path=path, now=observed_at)
