@@ -8,7 +8,7 @@ import os
 import sqlite3
 import stat
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from sqlite3 import OperationalError
 
@@ -543,6 +543,8 @@ class CollaborationHistoryIndex:
                     self._materialized = True
             elif self._family_enabled_in_runtime_db():
                 self._materialized = True
+            if not self._materialized:
+                self._lazy_empty_stamp = _sqlite_family_stat_stamp(self.path)
             return
 
         self._owner_root = None

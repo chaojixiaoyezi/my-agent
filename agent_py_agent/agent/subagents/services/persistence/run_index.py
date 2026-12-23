@@ -1051,13 +1051,15 @@ class SubagentRunIndex:
     def schema_current(db):
         return _schema_current(db)
 
-    def __init__(self, workspace: Path, *, read_only: bool = False, capacity_directory=None):
+    def __init__(
+        self, workspace: Path, *, read_only: bool = False, capacity_directory=None, owner_root: Path | None = None,
+    ):
         self.workspace = Path(workspace)
         self.path = self.workspace / self.filename
         self._legacy_path = self.workspace / LEGACY_RUN_INDEX_FILENAME
         self.capacity_directory = capacity_directory
         self.read_only = read_only
-        self._owner_root: Path | None = None
+        self._owner_root: Path | None = owner_root
         self.root_key: str = ""
         self._family_name: str = ""
         self._lazy_empty_cached: bool | None = False

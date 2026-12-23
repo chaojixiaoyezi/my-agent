@@ -515,18 +515,19 @@ def _is_cap_lazy_empty(directory: Path) -> bool:
         return False
     if os.path.exists(directory / OWNER_CAPACITY_DATABASE_NAME) or os.path.exists(directory / _LEDGER_NAME):
         return False
-    workspaces_dir = owner_root / "workspaces"
-    try:
-        with os.scandir(workspaces_dir) as entries:
-            for entry in entries:
-                if entry.is_symlink() or _reparse_point(entry.stat(follow_symlinks=False)):
-                    return False
-                if entry.is_dir(follow_symlinks=False) and os.path.lexists(os.path.join(entry.path, "subagents")):
-                    return False
-    except FileNotFoundError:  # absent: 该 owner 尚未创建任何 workspaces 目录。
-        pass
-    except OSError:  # keep: 目录无法扫描时保守退出懒空态并走完整检查。
-        return False
+    candidate_dirs = (owner_root / "workspaces", Path(directory).parent.parent / "workspaces")
+    for workspaces_dir in candidate_dirs:
+        try:
+            with os.scandir(workspaces_dir) as entries:
+                for entry in entries:
+                    if entry.is_symlink() or _reparse_point(entry.stat(follow_symlinks=False)):
+                        return False
+                    if entry.is_dir(follow_symlinks=False) and os.path.lexists(os.path.join(entry.path, "subagents")):
+                        return False
+        except FileNotFoundError:  # absent: 该 owner 尚未创建该 workspaces 目录。
+            pass
+        except OSError:  # keep: 目录无法扫描时保守退出懒空态并走完整检查。
+            return False
     return True
 
 
@@ -1064,8 +1065,8 @@ class _CapacityIndex(SubagentRunIndex):
         self._bound_generation = None
         self._cached_capacity_generation_id = ""
         self._cap_legacy_path = Path(workspace) / OWNER_CAPACITY_DATABASE_NAME
-        self._owner_root = _owner_root_for_capacity_dir(Path(workspace))
-        super().__init__(workspace, read_only=read_only, capacity_directory=capacity_directory)
+        owner_root = _owner_root_for_capacity_dir(Path(workspace))
+        super().__init__(workspace, read_only=read_only, capacity_directory=capacity_directory, owner_root=owner_root)
 
     def _require_bound_generation(self):
         if self._owner_root is not None:
