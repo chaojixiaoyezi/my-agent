@@ -538,7 +538,7 @@ def runtime_db_generation_guard(
     path: Path, *, exclusive: bool = False, blocking: bool = False, create_intent: bool = True,
     readonly_parent_fd: int | None = None, readonly_existing: bool = False, consume_intent: bool = False,
     readonly_deadline: float | None = None,
-) -> ContextManager[None]:
+) -> ContextManager[int]:
     """锁侧车永不换 inode；各平台以 SH 保连接、EX 证明恢复前已排空。"""
     path = _path(path)
     owner = (os.getpid(), threading.current_thread())
@@ -547,7 +547,7 @@ def runtime_db_generation_guard(
         # 同一 EX 内的 salvage 子连接仍持有同一 open-file-description，外层退出也不能提前解锁。
         descriptor = os.dup(active[2])
         try:
-            yield
+            yield descriptor
         finally:
             os.close(descriptor)
         return
@@ -616,7 +616,7 @@ def runtime_db_generation_guard(
         elif runtime_db_recovery_pending(path, parent_fd=readonly_parent_fd):
             raise RuntimeDatabaseDeferred("recovery_pending")
         with ungated_openings_refused(path) if exclusive else nullcontext():
-            yield
+            yield descriptor
         completed = True
     finally:
         if token is not None:
@@ -661,7 +661,7 @@ def guarded_runtime_connect(
             path, readonly_parent_fd=readonly_parent_fd, readonly_existing=readonly,
             readonly_deadline=readonly_deadline,
         ) if generation_present else nullcontext())
-        guard.__enter__()
+        descriptor = guard.__enter__()
     except BaseException:
         capacity.release()
         raise
@@ -689,6 +689,8 @@ def guarded_runtime_connect(
             capacity.release()
         raise
     capacity.opened()
+    if readonly and readonly_parent_fd is not None:
+        conn._generation_fd = descriptor
     return _register_runtime_connection(path, conn, guard, capacity, readonly=readonly)
 
 
