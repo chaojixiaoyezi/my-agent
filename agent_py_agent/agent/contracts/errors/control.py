@@ -813,6 +813,11 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "子代理超时记录写入失败，原执行是否退出尚未确认。请按 attempt_id 核对持久状态与执行者退出证据，确认前不要重放。",
     ),
     error_entry(
+        "SUBAGENT_RESULT_STORAGE_FULL", "storage",
+        RecoveryAction.NONE,
+        "子代理已经做完，磁盘满了，结果暂时写不下。不要重新派发；释放本机磁盘空间后，系统会自动补写结果并通知。",
+    ),
+    error_entry(
         "RUNNER_ATTEMPT_STALE", "orchestration",
         RecoveryAction.STOP,
         "当前 runner attempt 已被监督器废弃或被新 attempt 接替；旧 attempt 必须停止，等待同一逻辑任务的新 attempt 继续。",

@@ -36,6 +36,7 @@ def _fixture(tmp_path, monkeypatch, count=1, extra=()):
         bucket = "groups" if identity.owner_kind == "group" else "users"
         home = root / "local/main" if identity == base else root / "providers/feishu" / bucket / identity.owner_id
         manager = NS(
+            workspace=home / "subagents",
             runtime_db=NS(has_orphan_obligations=lambda: identity in unresolved),
             persistence=NS(run_index=NS(recovery_page=lambda **_: NS(
                 run_ids=(), pending_ids=(), after="", complete=True))),
