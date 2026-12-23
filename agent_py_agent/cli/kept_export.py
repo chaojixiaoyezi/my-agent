@@ -9,7 +9,7 @@ from ..agent.user_space import kept_files
 TableExport = tuple[tuple[str, ...], Callable[[Path], list[Path]]]
 
 # 只是定位行、能从小文件重建的表：退回前清空，以后再升级时重建，不留过期的行。
-PERSON_PROJECTIONS = ("ch_delivery_pending", "ch_delivery_meta", "runtime_fact_locators")
+PERSON_PROJECTIONS = ("ch_delivery_pending", "ch_delivery_meta")
 GATEWAY_PROJECTIONS = (
     "ch_delivery_pending", "ch_delivery_meta", "gw_ingress_entries", "gw_ingress_lanes", "gw_ingress_lane_heads",
     "gw_ingress_auth", "gw_ingress_correlation", "gw_ingress_quarantine", "gw_ingress_meta",
@@ -22,6 +22,7 @@ def person_table_exports() -> tuple[TableExport, ...]:
     from ..agent.conversation.guidance_pending_index import export_guidance_to_files
     from ..agent.conversation.observation_index import export_observations_to_files
     from ..agent.observability.task_call_retention import export_task_calls_sqlite_for_rollback
+    from ..agent.run_intent_index import export_runtime_fact_locators
     from ..agent.user_space.fr_export import export_model_usage
 
     def call_records(owner_home: Path) -> list[Path]:
@@ -32,6 +33,7 @@ def person_table_exports() -> tuple[TableExport, ...]:
         (("conversation_guidance_entries", "conversation_guidance_delivered", "conversation_guidance_errors",
           "conversation_guidance_replies"), export_guidance_to_files),
         (("conversation_observations", "conversation_observation_acks"), export_observations_to_files),
+        (("runtime_fact_locators",), export_runtime_fact_locators),
         (("telemetry_segments", "telemetry_task_calls", "telemetry_rounds", "telemetry_legacy", "telemetry_pieces",
           "telemetry_verified", "telemetry_progress"), call_records),
         (("model_usage_events", "model_usage_legacy_retirements"), export_model_usage),

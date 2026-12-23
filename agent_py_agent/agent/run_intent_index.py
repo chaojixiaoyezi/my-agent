@@ -374,3 +374,50 @@ def intent_candidates(facts_dir: Path, *, limit: int, request_id: str = "", run_
             if row["directory"] not in names:
                 names.append(row["directory"])
     return [facts_dir / name / "task.json" for name in names[:limit]], errors
+
+
+def export_runtime_fact_locators(owner_home: Path) -> list[Path]:
+    """退回旧版前，把 runtime_fact_locators 表写回 1208 认得的 .runtime_facts.latest-run-intent.json。"""
+    owner_root = Path(owner_home).absolute()
+    if not kept_files.db_path_for_root(owner_root, "user").exists():
+        return []
+    with kept_files._borrow_read_connection(owner_root, "user") as conn:
+        has_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_fact_locators' LIMIT 1"
+        ).fetchone()
+        if has_tbl is None:
+            return []
+        raw_rows = conn.execute(
+            """SELECT directory, request_id, run_id, updated_at_ns
+                 FROM runtime_fact_locators
+             ORDER BY updated_at_ns DESC, rowid DESC"""
+        ).fetchall()
+    marked = kept_files.is_family_marked(owner_root, _LOCATOR_MARKER_FAMILY)
+    if not raw_rows and not marked:
+        return []
+    entries = [
+        {
+            "directory": str(directory),
+            "request_id": str(request_id or ""),
+            "run_id": str(run_id or ""),
+            "updated_at_ns": int(updated_at_ns),
+        }
+        for directory, request_id, run_id, updated_at_ns in raw_rows
+        if _directory(directory)
+    ]
+    written: list[Path] = []
+    if entries:
+        facts_dir = owner_root / "memory_archive" / "runtime_facts"
+        path = _locator_path(facts_dir)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_private_text_file_atomic_unlocked(
+            path,
+            json.dumps({"schema_version": "run_intent_locator.v1", "entries": entries}, ensure_ascii=False),
+            durable=True,
+        )
+        written.append(path)
+    with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
+        conn.execute("DELETE FROM runtime_fact_locators")
+        conn.execute("DELETE FROM kept_families WHERE family=?", (_LOCATOR_MARKER_FAMILY.name,))
+    kept_files._ENABLED_FAMILIES.discard(kept_files._family_cache_key(owner_root, _LOCATOR_MARKER_FAMILY))
+    return written
