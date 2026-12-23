@@ -13,6 +13,7 @@ from agent_py_agent.agent.conversation import (
     BackgroundMainAgentScheduler,
 )
 from agent_py_agent.agent.core import SimpleAgent
+from agent_py_agent.agent.scheduler.due_index import SchedulerDueIndexError
 from agent_py_agent.agent.scheduler.monitor_attention import apply_attention
 from agent_py_agent.agent.scheduler.monitor_state import MonitorAssetChange
 from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
@@ -25,15 +26,19 @@ make = scripts.make
 
 
 def _full(said_by):
-    """文件调用和数据库各用自己的方式说磁盘写满。"""
+    """文件调用和数据库各用自己的方式说磁盘写满；到期索引把数据库的错包成自己的再抛。"""
     if said_by == "file":
         return OSError(errno.ENOSPC, "synthetic write")
     error = sqlite3.OperationalError("database or disk is full")
     error.sqlite_errorcode = sqlite3.SQLITE_FULL
+    if said_by == "due_index":
+        wrapped = SchedulerDueIndexError("synthetic index write")
+        wrapped.__cause__ = error
+        return wrapped
     return error
 
 
-SAID_BY = pytest.mark.parametrize("said_by", ["file", "database"])
+SAID_BY = pytest.mark.parametrize("said_by", ["file", "database", "due_index"])
 
 
 def _reminder(tmp_path, monkeypatch, kind, now):
@@ -75,7 +80,7 @@ def test_a_one_time_reminder_survives_a_disk_that_stays_full_while_it_is_claimed
 
     monkeypatch.setattr(repo, "claim_run", claim_run)
     for _ in range(60):
-        with suppress(OSError, sqlite3.Error):
+        with suppress(OSError, sqlite3.Error, SchedulerDueIndexError):
             scheduler.tick(now=now[0])
         now[0] += 60
     rows, errors = repo.history(limit=10)
@@ -84,7 +89,7 @@ def test_a_one_time_reminder_survives_a_disk_that_stays_full_while_it_is_claimed
 
 
 @pytest.mark.parametrize("owner", scripts.SCRIPT_OWNERS)
-@pytest.mark.parametrize("ledger", ["takes_it_back", "refuses"])
+@pytest.mark.parametrize("ledger", ["takes_it_back", "takes_it_back_after_a_renewal", "refuses"])
 def test_a_one_time_script_that_had_not_started_is_not_left_running(make, monkeypatch, owner, ledger):
     case, regular = make(owner, {"finding": "库存只剩 3 件"})
     now, repo = [950.], case.repo
@@ -99,6 +104,8 @@ def test_a_one_time_script_that_had_not_started_is_not_left_running(make, monkey
     def record_start(*args):
         starts.append(args[0])
         if len(starts) == 1:
+            if ledger == "takes_it_back_after_a_renewal":  # 在监控池里排队超过一次心跳
+                assert repo.heartbeat_run(*args[:2], lease_seconds=60, now=now[0] + 20)
             raise OSError(errno.ENOSPC, "synthetic start write")
         return start(*args)
 

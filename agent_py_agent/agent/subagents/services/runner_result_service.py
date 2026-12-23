@@ -78,8 +78,9 @@ def recover_unwritten_runner_results(manager) -> set[tuple[str, str]]:
             manager.runner_result._record_runner_result(params, finished_at)
         except (OSError, ValueError, KeyError, RuntimeError, sqlite3.Error) as exc:
             # 一份写不成的结果不能挡住本人其余子代理的恢复。磁盘仍满、锁忙会过去，继续保管；
-            # 目录已删、账损坏等再等也写不成，放手给原有的死亡恢复如实结案。
-            lost = verdict_for_error(exc).kind == WAKE_VERDICT_FAILURE
+            # 目录已删、账损坏等再等也写不成，放手给原有的死亡恢复如实结案；读写报别的错（描述符用完、磁盘报错）都可能过去。
+            lost = (verdict_for_error(exc).kind == WAKE_VERDICT_FAILURE
+                    and (isinstance(exc, FileNotFoundError) or not isinstance(exc, OSError)))
             logging.getLogger(__name__).warning("subagent_result_write_%s run=%s attempt=%s error=%r",
                                                 "given_up" if lost else "deferred", *key, exc)
             if not lost:

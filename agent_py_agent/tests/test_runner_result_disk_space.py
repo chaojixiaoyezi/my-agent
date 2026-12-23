@@ -104,8 +104,10 @@ def test_a_full_disk_after_the_final_state_was_saved_still_wakes_the_parent_once
     assert not executor_liveness.unwritten_attempts(manager.workspace)
 
 
-@pytest.mark.parametrize("error, kept", [(OSError(errno.EIO, "synthetic"), False), (KeyError("synthetic"), False),
-                                         (BlockingIOError("synthetic"), True)], ids=["broken_disk", "broken_record", "busy_lock"])
+@pytest.mark.parametrize("error, kept", [
+    (FileNotFoundError("synthetic"), False), (KeyError("synthetic"), False),
+    (OSError(errno.EMFILE, "synthetic"), True), (OSError(errno.EIO, "synthetic"), True), (BlockingIOError("synthetic"), True),
+], ids=["folder_gone", "broken_record", "descriptors_used_up", "disk_error", "busy_lock"])
 def test_a_result_that_cannot_be_written_does_not_stop_the_recovery_of_the_others(tmp_path, monkeypatch, caplog, error, kept):
     manager, task, attempt, _ = _running(tmp_path)
     executor_liveness.retain_attempt_result(manager.workspace, _original(task, attempt, True), 100.)

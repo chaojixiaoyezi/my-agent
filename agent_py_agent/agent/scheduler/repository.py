@@ -2106,12 +2106,15 @@ class _SchedulerRunOperations:
 
     # LLM: Release uses the same identity/epoch CAS as heartbeat and finish, so stale owners cannot requeue a newer claim.
     # 函数用途: 只释放当前 runner 的租约，避免旧执行者把新 epoch 退回队列。
-    def release_run_claim(self, run_id: str, claim_id: str, *, now: float | None = None,
-                          expected_claim=None, retired=False, heartbeat_failed=False, delivery_only=False) -> bool:
+    def release_run_claim(self, run_id: str, claim_id: str, *, now: float | None = None, expected_claim=None,
+                          retired=False, heartbeat_failed=False, delivery_only=False, own_claim=False) -> bool:
         current = _now(now)
         with self._mutation_scope() as (store, admission):
             raw = store["runs"].get(run_id)
             run, _error = self._parse_run(raw)
+            if own_claim and run is not None:
+                # 自己的领取期间只是续了租，不算变化；别人来收回时照旧逐项比对。
+                expected_claim = {**expected_claim, "claim_expires_at": run["claim_expires_at"], "updated_at": run["updated_at"]}
             if (run is None or not _claim_matches(run, claim_id)
                     or expected_claim is not None and run != expected_claim):
                 return False
@@ -2119,7 +2122,7 @@ class _SchedulerRunOperations:
             if delivery_only and (expected_claim is None or run["status"] != "claimed" or not run.get("started_at")):
                 return False
             if (expected_claim is not None and not retired and run.get("started_at")
-                    and not self._restart_handoff_run_safe(store, run, delivery_only=delivery_only, own_claim=True)):
+                    and not self._restart_handoff_run_safe(store, run, delivery_only=delivery_only, own_claim=own_claim)):
                 return False
             # 只在原领取归还事务消耗心跳重试，普通让行、续租和换代均不计数。
             waiting = retired or bool(run.get("cancel_requested_at") and run.get("cancel_initiated_by") != "system")
