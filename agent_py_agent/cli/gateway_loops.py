@@ -258,9 +258,10 @@ def _cleanup_loaded_runtime_safety(agent) -> None:
 
 def _check_what_the_last_process_left(agent) -> None:
     """领旧唤醒之前做一次，做不成就抛出，由规划退避后再来：被强杀的后台一步先逐项核对，再做通用清理（清理会把超过一天的直接结清）。"""
-    repo = getattr(getattr(agent, "subagents", None), "runtime_db", None)
-    if repo is not None:
-        repo.recover_stale_attempts()
+    # absent: 只有调度面的宿主没有执行账，也就没有留下的执行。
+    recover = getattr(getattr(getattr(agent, "subagents", None), "runtime_db", None), "recover_stale_attempts", None)
+    if callable(recover):
+        recover()
         resume_killed_background_turns(agent)
 
 
