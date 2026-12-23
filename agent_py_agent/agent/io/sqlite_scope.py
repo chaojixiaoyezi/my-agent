@@ -132,6 +132,13 @@ def ensure_private_sqlite_birth(path: Path, *, parent_fd: int | None = None) -> 
                 pass
 
 
+def ensure_private_projection_birth(path: Path, *, parent_fd: int | None) -> None:
+    """写端先发表现有代次门的空文件，再发表投影。只读端不建文件，旧库没有门时仍短读。"""
+    if os.name == "posix":
+        ensure_private_sqlite_birth(path.with_name(path.name + ".generation.lock"), parent_fd=parent_fd)
+    ensure_private_sqlite_birth(path, parent_fd=parent_fd)
+
+
 # LLM: 已有主库只看元数据。为了核对而另开再关它的描述符，会释放本进程其它连接在它上面的全部记录锁。
 #   受信根自身是链接时跟随一次，其下每一级和库文件本身都不跟随链接，库须为普通单链接文件；缺失目录按 0700、库按 0600 新建。
 # 函数用途: 保证受管目录里这个库的主文件存在，返回它的元数据。

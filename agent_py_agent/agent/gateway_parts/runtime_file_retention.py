@@ -45,7 +45,7 @@ from ..io.readonly_sqlite import (
     readonly_sqlite_connection,
 )
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
-from ..io.sqlite_scope import connect_projection_sqlite, ensure_private_sqlite_birth
+from ..io.sqlite_scope import connect_projection_sqlite, ensure_private_projection_birth, ensure_private_sqlite_birth
 from ..local_storage import cold_segment_engine
 from ..runtime_errors import DataCorruptionError
 from ..user_space.directory_paging import directory_page
@@ -930,7 +930,7 @@ def _segment_index(paths, *, write=False, deadline=None, wait_for_index: bool = 
         _verify_sidefiles(index, transient_unlinked=True)
         identity = _regular_identity(index, require_owner=True)
         if identity is None:
-            ensure_private_sqlite_birth(index, parent_fd=parent)
+            ensure_private_projection_birth(index, parent_fd=parent)
             identity = _regular_identity(index, require_owner=True)
         timeout = (max(0, min(_ARCHIVE_INDEX_LOCK_WAIT_SECONDS, deadline - time.monotonic()))
                    if deadline is not None else _ARCHIVE_INDEX_LOCK_WAIT_SECONDS)

@@ -408,9 +408,9 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
                         sidecars = _projection_sidecar_identities(path)
                     # 先退休旧库，避免旧 SQLite 连接仍持有已摘除库的侧车。
                     discard_budgeted_writer(path)
-                    from ..io.sqlite_scope import ensure_private_sqlite_birth
+                    from ..io.sqlite_scope import ensure_private_projection_birth
 
-                    ensure_private_sqlite_birth(path, parent_fd=parent_fd)
+                    ensure_private_projection_birth(path, parent_fd=parent_fd)
                     info = _regular_file_stat(path)
                 if info is None:
                     raise ValueError("projection identity missing before connect")

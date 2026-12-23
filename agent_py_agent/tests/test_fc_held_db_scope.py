@@ -141,3 +141,19 @@ def test_worker_reuses_then_releases(database, monkeypatch, owner_step):
             assert pool.submit(_DispatchWork(work).run).result() == (1, 1)
     assert len(opened) == 1
     assert physical_sqlite_close_confirmed(opened[0])
+
+
+def test_managed_projection_can_reuse_from_birth(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts.recovery_pending_index import private_projection_connection
+    from agent_py_agent.agent.io.sqlite_scope import sqlite_lane_read_scope
+
+    path = tmp_path / "projection_state" / "recovery_pending.sqlite3"
+    with private_projection_connection(path) as db:
+        db.execute("PRAGMA user_version=1")
+    opening = Mock(wraps=sqlite3.connect)
+    monkeypatch.setattr(sqlite3, "connect", opening)
+    with sqlite_lane_read_scope():
+        for _ in range(2):
+            with private_projection_connection(path, read_only=True) as db:
+                assert db.execute("PRAGMA user_version").fetchone() == (1,)
+        assert opening.call_count == 1
