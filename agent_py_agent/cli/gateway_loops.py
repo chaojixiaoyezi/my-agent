@@ -256,7 +256,7 @@ def _cleanup_loaded_runtime_safety(agent) -> None:
         _cleanup_runtime_repositories([agent, *(pool.active_agents() if pool is not None else [])])
 
 
-def _cleanup_runtime_repositories(agents):
+def _cleanup_runtime_repositories(agents, *, first=False):
     seen = set()
     for item in agents:
         repo = getattr(getattr(item, "subagents", None), "runtime_db", None)
@@ -264,9 +264,8 @@ def _cleanup_runtime_repositories(agents):
         if callable(cleanup) and id(repo) not in seen:
             seen.add(id(repo))
             try:
-                killed = cleanup()["recovered"]
-                if killed:
-                    resume_killed_background_turns(item, killed)
+                if cleanup()["recovered"] or first:
+                    resume_killed_background_turns(item)
             except Exception as exc:
                 logging.getLogger(__name__).warning("owner runtime cleanup failed: %s", type(exc).__name__)
 
@@ -4873,7 +4872,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         if key in ready.links:
             ready.remove(key)
             for name in ("_owner_idle_streaks", "_owner_next_check_at", "_owner_plan_signatures",
-                         "_owner_signature_probes"):
+                         "_owner_signature_probes", "_leftovers_checked"):
                 getattr(self, name, {}).pop(key, None)
             self._lane_retry.discard_owner(str(key))
             self._drop_owner_planner_scope(key)
@@ -5196,6 +5195,12 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
             )
             if wait:
                 return None
+            checked = self.__dict__.setdefault("_leftovers_checked", {})
+            if checked.get(owner_key) is not scheduler:
+                # 先核对上一个进程留下的执行，再领旧唤醒；不然接着做的那一步不知道前面做过什么。
+                _cleanup_runtime_repositories([agent], first=True)
+                with changing_loop_tables():
+                    checked[owner_key] = scheduler
             with self._planner_sqlite_scope(owner_key), nonblocking_sqlite_checkout():
                 partial = False
                 try:
@@ -5642,6 +5647,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         self._owner_idle_streaks: dict[object, int] = {}
         self._owner_next_check_at: dict[object, float] = {}
         self._owner_plan_signatures: dict[object, tuple | None] = {}
+        self._leftovers_checked: dict[object, object] = {}
         self._next_owner_retire_at = 0.0
         # 后台整合按 owner + thread 分车道。持久 run claim 保证同会话单飞，
         # 进程内 in-flight 去重防止同一 thread 重复提交；不同 thread 可在有界池中并发。
@@ -6012,9 +6018,10 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             # 只记录两槽预热中的活动；收割、失败或离表时交给规划队列或原复核队列。
             warming = self.__dict__.setdefault("_active_warmups", set())
             steps, late_checks = _owner_steps(self), self.__dict__.setdefault("_late_owner_checks", {})
-            for key in tuple(late_checks):
-                if not steps.late(("resident", key)):
-                    registry.retry_scheduler_checks((key,), activated=(key,) if late_checks.pop(key) else ())
+            for key, (step, urgent) in tuple(late_checks.items()):
+                if not steps.late(step):
+                    del late_checks[key]
+                    registry.retry_scheduler_checks((key,), activated=(key,) if urgent else ())
             arrivals, gone, checks = changes(_OWNER_SYNC_SLICE_COUNT, audit=audit, activated=activated)
             retired = exits.keys() | gone.keys()
             for identity in tuple(self.__dict__.get("_late_retirements", ())):
@@ -6051,7 +6058,9 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                 target = managed if is_managed else pool
                 peek = getattr(target, "peek", None)
                 options = {"planner": True} if type(target) is OwnerScopedAgentPool else {}
-                peeked = peek(owner, **options) if callable(peek) else None
+                # 受管用户换代时，这一眼会顺手关掉旧实例，要动他的目录。
+                peeked = (_owner_steps(self).run(("peek", key), partial(peek, owner)) if is_managed
+                          else peek(owner, **options) if callable(peek) else None)
                 if not callable(peek) or peeked is not None:
                     agent = _owner_steps(self).run(("resident", key), partial(
                         self._resident_owner_agent, target, owner, is_managed, peeked, options))
@@ -6074,10 +6083,8 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                 warmups[key] = self._get_owner_warmup_executor().submit(self._warm_owner, target, owner, is_managed)
                 if changes is not None and key in activated:
                     warming.add(key)
-            except OwnerStepLate:
-                # 他的目录还没响应：原调度器留着不动，等这一步回来再核对。
-                if changes is not None:
-                    self._late_owner_checks[key] = self._late_owner_checks.get(key, False) or key in activated
+            except OwnerStepLate as late:
+                self._check_owner_later(key, late, key in activated)
             except BackgroundCommitRefused:
                 if changes is not None:
                     registry.retry_scheduler_checks(tuple(checks)[index:], activated=activated)
@@ -6098,6 +6105,8 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                 agent = resident(key) if resident is not None else pool.peek(owner)
                 if agent is not None:
                     self._attach_owner_scheduler(key, owner, pool, agent, arrival=True)
+            except OwnerStepLate as late:
+                self._check_owner_later(key, late, True)
             except Exception as exc:
                 _print_gateway_loop_error("gateway_background_main.owner_build", str(owner.owner_id), exc)
 
@@ -6129,6 +6138,8 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                             registry.retry_scheduler_checks((key,), activated=activated)
                             continue
                         self._attach_owner_scheduler(key, owner, target, agent, active=key in activated)
+                    except OwnerStepLate as late:
+                        self._check_owner_later(key, late, key in activated)
                     except Exception as exc:
                         registry.retry_scheduler_checks((key,), activated=activated)
                         _print_gateway_loop_error("gateway_background_main.owner_build", str(owner.owner_id), exc)
@@ -6140,7 +6151,16 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                       for agent in target.hard_agents() if id(agent) not in missed}
             self._retire_scheduler_batch(self._owner_schedulers.keys() - active.keys())
             for identity, agent in active.items():
-                self._install_owner_scheduler(identity, agent)
+                try:
+                    self._install_owner_scheduler(identity, agent)
+                except OwnerStepLate:
+                    pass  # keep: 旧登记表每拍都重新核对全部实例，下一拍自然再来。
+
+    # 函数用途: 某个用户的目录还没响应：原调度器留着不动，等那一步回来再核对他。
+    def _check_owner_later(self, key, late, urgent):
+        checks = self.__dict__.setdefault("_late_owner_checks", {})
+        _step, before = checks.get(key, (None, False))
+        checks[key] = late.args[0], before or urgent
 
     def _resident_owner_agent(self, target, owner, is_managed, peeked, options):
         if is_managed:
@@ -6198,6 +6218,8 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             try:
                 self._owner_schedulers[identity] = _owner_steps(self).run(
                     ("scheduler", identity), partial(self._new_owner_scheduler, agent))
+            except OwnerStepLate:
+                raise
             except Exception as exc:
                 logging.getLogger(__name__).warning(
                     "GATEWAY_OWNER_SCHEDULER_INIT_FAILED owner_instance=%x error_type=%s "
@@ -6248,7 +6270,8 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             raise first_error
 
     def _close_owner_scheduler(self, identity, scheduler):
-        for name in ("_owner_idle_streaks", "_owner_next_check_at", "_owner_plan_signatures", "_owner_signature_probes"):
+        for name in ("_owner_idle_streaks", "_owner_next_check_at", "_owner_plan_signatures", "_owner_signature_probes",
+                     "_leftovers_checked"):
             getattr(self, name, {}).pop(identity, None)
         try:
             if scheduler is not None:
@@ -7608,6 +7631,12 @@ def _record_quiet_curator(supervisor, agent, ticket, result):
 
 
 def _ack_curator_candidate(supervisor, candidate, *, retry):
+    with changing_loop_tables():
+        # 迟到的那一步到此为止：工位已经让给别人，不再登记，也不再提交。
+        return _defer_curator_candidate(supervisor, candidate, retry=retry)
+
+
+def _defer_curator_candidate(supervisor, candidate, *, retry):
     registry = getattr(supervisor, "_registry", None)
     if not hasattr(registry, "defer_curator"):
         return

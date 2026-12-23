@@ -33,12 +33,12 @@ def _back(steps, key):
 
 
 def test_a_step_that_does_not_come_back_keeps_only_its_own_thread():
-    folder, left = Event(), []
+    folder, left, mine = Event(), [], []
     steps = OwnerSteps(lambda thread: lambda: left.append((thread, current_thread())))
 
     def hanging():
+        mine.append(current_thread())
         assert folder.wait(20)
-        return current_thread()
 
     with pytest.raises(OwnerStepLate):
         steps.run("slow", hanging)
@@ -49,7 +49,7 @@ def test_a_step_that_does_not_come_back_keeps_only_its_own_thread():
 
     folder.set()
     _back(steps, "slow")
-    late = steps._late["slow"].value
+    (late,) = mine
     late.join(20)
     assert left == [(late, late)] and late not in others and not late.is_alive()
     assert steps.run("slow", current_thread) in others, "恢复后从头再做，和别人用同一条线程"
@@ -57,7 +57,7 @@ def test_a_step_that_does_not_come_back_keeps_only_its_own_thread():
 
 
 def test_a_late_step_cannot_change_the_tables_of_the_loop_any_more():
-    folder, table, steps = Event(), {}, OwnerSteps()
+    folder, table, refused, steps = Event(), {}, [], OwnerSteps()
 
     def hanging():
         with changing_loop_tables():
@@ -68,12 +68,15 @@ def test_a_late_step_cannot_change_the_tables_of_the_loop_any_more():
                 table["after"] = 1
         except Exception:
             pytest.fail("业务里的 except Exception 不能接住")
+        except OwnerStepOver:
+            refused.append(1)
+            raise
 
     with pytest.raises(OwnerStepLate):
         steps.run("slow", hanging)
     folder.set()
     _back(steps, "slow")
-    assert table == {"before": 1} and isinstance(steps._late["slow"].error, OwnerStepOver)
+    assert table == {"before": 1} and refused == [1]
     steps.run("slow", hanging)
     assert table == {"before": 1, "after": 1}
     with changing_loop_tables():
@@ -109,6 +112,59 @@ def test_the_loop_and_a_late_step_never_change_a_table_at_the_same_time(monkeypa
             late += 1
         change("loop")
     assert came_back > 50 and late > 50
+    steps.close()
+
+
+def test_a_folder_that_answers_at_the_moment_of_the_hand_over_does_not_end_the_loop(monkeypatch):
+    folder = Event()
+
+    class Step(owner_steps._Step):
+        """循环每看一眼，看到的都是目录恢复之前的样子；看完以后那一步就跑到底。"""
+
+        def _look(self, name):
+            seen = self.__dict__[name]
+            if self.__dict__.get("handing_over"):
+                folder.set()
+                while not self.__dict__["done"]:
+                    Event().wait(0.001)
+            return seen
+
+        done = property(lambda self: self._look("done"), lambda self, value: self.__dict__.__setitem__("done", value))
+        refused = property(lambda self: self._look("refused"), lambda self, value: self.__dict__.__setitem__("refused", value))
+
+        def take_back(self):
+            super().take_back()
+            self.handing_over = True
+
+    def hanging():
+        assert folder.wait(20)
+        with changing_loop_tables():
+            pytest.fail("循环已经不等了")
+
+    monkeypatch.setattr(owner_steps, "_Step", Step)
+    steps = OwnerSteps()
+    with pytest.raises(OwnerStepLate):
+        steps.run("slow", hanging)
+    steps.close()
+
+
+def test_people_with_slow_folders_together_get_only_a_share_of_the_loop():
+    steps, slow = OwnerSteps(), lambda: Event().wait(0.15) or "whole"
+    hanging = Event()
+    with pytest.raises(OwnerStepLate):
+        steps.run("hangs", lambda: hanging.wait(20))
+    for name in ("one", "two"):
+        with pytest.raises(OwnerStepLate):  # 别人的目录还没回应，先只等 0.1 秒
+            steps.run(name, slow)
+        _back(steps, name)
+    assert steps.run("one", slow) == "whole", "回来过的等满时间，不然一直做不完"
+    began = time.monotonic()
+    with pytest.raises(OwnerStepLate):
+        steps.run("two", slow)
+    assert time.monotonic() - began < 0.05, "刚为一个慢用户等过，先让给别人"
+    Event().wait(0.9)
+    assert steps.run("two", slow) == "whole"
+    hanging.set()
     steps.close()
 
 
@@ -197,6 +253,41 @@ def test_a_round_that_started_meanwhile_is_not_handed_over_again(case):
     assert ("b", "round") not in case.delivered
 
 
+def test_a_slow_folder_is_planned_although_another_one_never_answers(case):
+    ready = case.b.ready_thread_ids
+    case.b.ready_thread_ids = lambda **options: Event().wait(0.2) or ready(**options)
+    case.c.folder.clear()
+    _turns(case.host, lambda: case.asked.count("c") and ("b", "round") in case.delivered)
+
+
+def test_what_the_last_process_left_is_checked_before_his_first_plan(case, monkeypatch):
+    b, checked = case.b, []
+    monkeypatch.setattr(loops, "_cleanup_runtime_repositories",
+                        lambda agents, first: checked.append((agents, first, case.asked.count("b"))))
+    _turns(case.host, lambda: ("b", "round") in case.delivered)
+    b.due.append("next")
+    case.host._owner_next_check_at.clear()
+    _turns(case.host, lambda: ("b", "next") in case.delivered)
+    assert [(first, asked) for (agent,), first, asked in checked if agent is b.runtime.agent] == [(True, 0)]
+
+
+def test_a_late_look_at_the_memory_of_a_person_submits_nothing(monkeypatch):
+    folder, submitted, candidate = Event(), [], NS()
+    deferred = []
+    host = NS(_base_agent=NS(config=NS()), _curator_tokens={id(candidate): ("key", 1)},
+              _registry=NS(defer_curator=lambda *row: deferred.append(row)))
+    monkeypatch.setattr(loops, "_curator_candidate_is_admitted", lambda *_a, **_k: folder.wait(20))
+    monkeypatch.setattr(loops, "_submit_curator_candidate", lambda *_a, **_k: submitted.append(1))
+    look = lambda: loops._submit_due_curators(host, [("agent", candidate)], 1, set(), None)
+    look()
+    folder.set()
+    _back(loops._owner_steps(host), ("curator", loops._curator_candidate_dedup_key(candidate)))
+    assert submitted == [] and len(deferred) == 1, "工位已经让给别人，迟到的一步不能再占一个"
+    look()
+    assert submitted == [1]
+    loops._owner_steps(host).close()
+
+
 def test_a_person_who_leaves_while_his_folder_hangs_is_closed_only_afterwards(case):
     host, b, closed = case.host, case.b, []
     b.close_gateway_ready_planning = lambda: closed.append("b")
@@ -214,21 +305,27 @@ def test_a_person_who_leaves_while_his_folder_hangs_is_closed_only_afterwards(ca
 
 
 def test_connections_stay_with_the_thread_that_opened_them(case):
-    host, folder, steps = case.host, Event(), loops._owner_steps(case.host)
+    host, folder, refused, steps = case.host, Event(), [], loops._owner_steps(case.host)
 
     def scope_of(key):
         host._planner_sqlite_scope(key)
         return host._owner_planner_sqlite_scopes[key]
 
+    def hanging():
+        assert folder.wait(20)
+        with pytest.raises(OwnerStepOver):
+            scope_of("slow")
+        refused.append(1)
+
     first = steps.run("x", lambda: scope_of("other"))
     with pytest.raises(OwnerStepLate):
-        steps.run("slow", lambda: folder.wait(20) and scope_of("slow"))
+        steps.run("slow", hanging)
     second = steps.run("x", lambda: scope_of("other"))
     assert second is not first and second.thread is not first.thread and not first.closed
 
     folder.set()
     first.thread.join(20)
-    assert first.closed and isinstance(steps._late["slow"].error, OwnerStepOver)
+    assert first.closed and refused == [1]
     assert host._owner_planner_sqlite_scopes == {"other": second} and not second.closed
     host._drop_owner_planner_scope("other")
     assert second.closed
