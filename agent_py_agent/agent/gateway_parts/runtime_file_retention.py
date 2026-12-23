@@ -906,14 +906,16 @@ def _archived_rows(paths):
         logger.warning("GATEWAY_SEGMENT_FRAMES_DAMAGED count=%s 归档里有读不懂的记录，已跳过，其余照常登记", damaged)
 
 
-def _set_aside_damaged_segment_index(paths, index, error):
+def _set_aside_damaged_segment_index(paths, index, error, *, force: bool = False) -> bool:
     """定位表坏了就改名留着，下一次打开按段文件重建；不然每个人的答复都卡在这一份表上。"""
     from .recovery_pending_index import _set_aside_damaged_projection, structurally_damaged
 
-    if structurally_damaged(error):
-        with (_projection_directory(index, read_only=True, require_private_directory=False) as (parent, _),
-              locked_json_path(index, blocking=False)):
-            _set_aside_damaged_projection(index, parent, _regular_identity(index, require_owner=True), error)
+    if not force and not structurally_damaged(error):
+        return False
+    with (_projection_directory(index, read_only=True, require_private_directory=False) as (parent, _),
+          locked_json_path(index, blocking=False)):
+        _set_aside_damaged_projection(index, parent, _regular_identity(index, require_owner=True), error)
+    return True
 
 
 class _GatewaySegHandle:
@@ -977,6 +979,7 @@ def _unlink_legacy_segment_index(index: Path) -> None:
 def _migrate_legacy_segment_index(paths: GatewayPaths) -> None:
     """单次 durable 事务把旧 archive/terminal-segments.sqlite3 迁入 gateway_state.sqlite3，提交后再删旧文件。"""
     from ..user_space import kept_files
+    from .recovery_pending_index import structurally_damaged
 
     index = paths.root / "archive" / _INDEX
     try:
@@ -985,8 +988,7 @@ def _migrate_legacy_segment_index(paths: GatewayPaths) -> None:
     except FileNotFoundError:
         return
     if st.st_size == 0:
-        _set_aside_damaged_segment_index(paths, index, ValueError("preexisting_empty_segment_index"))
-        _unlink_legacy_segment_index(index)
+        _set_aside_damaged_segment_index(paths, index, ValueError("preexisting_empty_segment_index"), force=True)
         return
     files_rows, tails_rows, scan_rows, policy_rows, cohort_rows = [], [], [], [], []
     try:
@@ -1005,8 +1007,9 @@ def _migrate_legacy_segment_index(paths: GatewayPaths) -> None:
             if "terminal_cohort" in tables:
                 cohort_rows = src.execute("SELECT name,completed_at,stream_only FROM terminal_cohort").fetchall()
     except sqlite3.DatabaseError as exc:
+        if not structurally_damaged(exc):
+            raise
         _set_aside_damaged_segment_index(paths, index, exc)
-        _unlink_legacy_segment_index(index)
         return
     with kept_files.transaction(paths.root, scope="gateway", durable=True) as db:
         for statement in _GW_SEG_SCHEMA:
