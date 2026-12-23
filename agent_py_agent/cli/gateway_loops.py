@@ -59,6 +59,7 @@ from ..agent.conversation.background_shutdown import (
     BackgroundShutdown,
     commit_transition_gate,
 )
+from ..agent.conversation.killed_turns import resume_killed_background_turns
 from ..agent.conversation.observation_index import ObservationIndexIncomplete
 from ..agent.delivery import DeliveryService
 from ..agent.gateway_parts import (
@@ -258,7 +259,9 @@ def _cleanup_runtime_repositories(agents):
         if callable(cleanup) and id(repo) not in seen:
             seen.add(id(repo))
             try:
-                cleanup()
+                killed = cleanup()["recovered"]
+                if killed:
+                    resume_killed_background_turns(item, killed)
             except Exception as exc:
                 logging.getLogger(__name__).warning("owner runtime cleanup failed: %s", type(exc).__name__)
 
