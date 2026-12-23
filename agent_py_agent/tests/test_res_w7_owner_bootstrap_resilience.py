@@ -65,18 +65,31 @@ def test_bad_scheduler_store_does_not_block_agent_or_chat(tmp_path, caplog, corr
     assert path.is_dir() if corruption == 'directory' else path.read_text(encoding='utf-8') == corruption
 
 
-def test_bad_quota_preserves_write_refusal_and_original_bytes(tmp_path, caplog):
+def test_quota_that_cannot_be_read_preserves_write_refusal_and_the_file(tmp_path, caplog):
     home, construct = _agent_case(tmp_path)
-    home.owner_quota_json.write_text('{', encoding='utf-8')
+    home.owner_quota_json.unlink()
+    home.owner_quota_json.mkdir()  # 读不到（属主或权限不对、磁盘报错）的替身；测试用 root 跑时改权限不起作用
     with caplog.at_level(logging.WARNING):
         agent = construct()
-    # R2：没有待迁移的旧监控时别名迁移只做无锁预检，不再取 quota 准入；坏 quota 仍在真实写入时拒绝。
+    # R2：没有待迁移的旧监控时别名迁移只做无锁预检，不再取 quota 准入；读不到的 quota 仍在真实写入时拒绝。
     assert 'phase=aliases' not in caplog.text
     with pytest.raises(OwnerQuotaUnavailable):
         with agent.owner_quota.admission():
             pass
-    assert home.owner_quota_json.read_text(encoding='utf-8') == '{'
+    assert home.owner_quota_json.is_dir()
     assert not (home.owner_scheduler_dir / 'store.json').exists()
+
+
+def test_quota_with_damaged_content_is_kept_aside_and_writes_go_on(tmp_path, caplog):
+    home, construct = _agent_case(tmp_path)
+    home.owner_quota_json.write_text('{', encoding='utf-8')
+    with caplog.at_level(logging.WARNING):
+        agent = construct()
+    assert 'phase=aliases' not in caplog.text and 'OWNER_QUOTA_RESET' in caplog.text
+    with agent.owner_quota.admission():
+        pass
+    kept, = home.owner_quota_json.parent.glob('quota.json.damaged-*')
+    assert kept.read_text(encoding='utf-8') == '{'
 
 
 def test_next_construction_retries_after_operator_removes_bad_store(tmp_path, caplog):
