@@ -127,8 +127,10 @@ class CollaborationBaseStore:
         self.decisions_dir = self.root / "decisions"
         self.handoff_items_dir = self.root / "handoff_items"
         self.capabilities_path = self.root / "agent_capabilities.json"
-        self._ensure_dirs()
         self.history_index = CollaborationHistoryIndex(self.root)
+        self._dirs_ensured = False
+        if not self.history_index.is_lazy_empty():
+            self._ensure_dirs()
         self._history_worker_lock = threading.Lock()
         self._history_worker = None
         self._history_maintenance_report = {}
@@ -143,6 +145,7 @@ class CollaborationBaseStore:
             self.decisions_dir,
         ):
             ensure_private_dir(path)
+        self._dirs_ensured = True
 
     # LLM: 持久 dirty 先于规范发表；规范写失败不清占位，投影成功与指纹一起原子提交。
     # 函数用途: 保留原 case JSON 写入口，并增量同步 case 状态路由。
@@ -238,7 +241,7 @@ class CollaborationBaseStore:
     # LLM: 每实例至多一个后台迁移，健康库立即返回；启动不是覆盖完成证明。
     # 函数用途: 自动调度旧 case 的生产迁移，不在 hot miss 中同步枚举。
     def _start_history_maintenance(self, *, needs_work=False):
-        if not needs_work and self.history_index.coverage()["complete"]:
+        if not needs_work and (self.history_index.is_lazy_empty() or self.history_index.coverage()["complete"]):
             return
         with self._history_worker_lock:
             if self._history_worker is not None and self._history_worker.is_alive():
@@ -290,6 +293,8 @@ class CollaborationBaseStore:
     # 函数用途: 给一个 case 的状态更新加进程内与跨进程排他锁，保证每次更新都基于上一次的结果。
     @contextmanager
     def _case_update_lock(self, case_id: str):
+        if not self._dirs_ensured:
+            self._ensure_dirs()
         with locked_json_path(self.cases_dir / f"{case_id}.update"):
             yield
 
@@ -318,6 +323,8 @@ class CollaborationEvidenceStore(CollaborationBaseStore):
     # LLM: 参与人账本按 case 追加，落盘走私有追加（0600/0700）；case 各目录由构造器按 0700 建（pdp）。
     # 函数用途: 登记一名参与人并返回归一化后的记录。
     def add_participant(self, request: dict) -> CaseParticipant:
+        if not self._dirs_ensured:
+            self._ensure_dirs()
         participant = CaseParticipant(
             case_id=str(request.get("case_id") or ""),
             agent_id=str(request.get("agent_id") or ""),
@@ -378,6 +385,8 @@ class CollaborationEvidenceStore(CollaborationBaseStore):
     # LLM: 裁决记录追加写私有账本（0600/0700）；只记录结构化字段，不解析自然语言。
     # 函数用途: 把一条 case 裁决追加进裁决账。
     def append_decision(self, decision: CaseDecision) -> CaseDecision:
+        if not self._dirs_ensured:
+            self._ensure_dirs()
         # 私有追加：0600/0700，存量宽权限协作账下次写入即收紧；内容逐字节不变。
         append_private_jsonl_records(self._decisions_path(decision.case_id), [decision.to_dict()], sort_keys=True)
         return decision
@@ -1111,6 +1120,8 @@ class CollaborationStore(CollaborationPendingRequestStore):
             yield
 
     def _start_handoff_maintenance(self):
+        if self.history_index.is_lazy_empty():
+            return
         complete, dirty = self.history_index.handoff_coverage()
         if not complete or dirty:
             self._handoff_worker = threading.Thread(

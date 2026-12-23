@@ -432,6 +432,8 @@ def _retire_detached_owner_index(agent, observed_at):
     if getattr(manager, "home_paths", None) is not paths or workspace != getattr(manager, "workspace", None):
         return
     index = getattr(getattr(manager, "persistence", None), "run_index", None)
+    if getattr(index, "uses_runtime_db", False):
+        return
     path = workspace / ".run-index.sqlite3"
     if getattr(index, "workspace", None) == workspace and getattr(index, "path", None) == path:
         from ..io.sqlite_pool import retire_idle_connections
@@ -446,6 +448,7 @@ def _retire_detached_owner_capacity(agent, deferred=None):
         owner_capacity_directory,
     )
     from ..io.sqlite_pool import invalidate
+    from ..user_space.kept_file_families import extract_user_owner_root
 
     paths = getattr(agent, "home_paths", None)
     manager = getattr(agent, "subagents", None)
@@ -458,6 +461,8 @@ def _retire_detached_owner_capacity(agent, deferred=None):
     index = getattr(getattr(manager, "persistence", None), "run_index", None)
     if getattr(index, "capacity_directory", directory) == directory:
         path = directory / OWNER_CAPACITY_DATABASE_NAME
+        if extract_user_owner_root(Path(os.path.abspath(directory)).parts) is not None and not path.exists():
+            return
         if deferred is None:
             invalidate(path)
         else:

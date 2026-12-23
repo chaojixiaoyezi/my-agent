@@ -614,6 +614,532 @@ _BASE_RUNTIME_SQL = (
         changes INTEGER NOT NULL
     )
     """,
+    # ---------------------------------------------------------------- FC-125: col_* (协作历史索引)
+    """
+    CREATE TABLE IF NOT EXISTS col_agents (
+        root_key TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'legacy',
+        PRIMARY KEY(root_key, agent_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS col_active_agents (
+        root_key TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        load REAL NOT NULL,
+        PRIMARY KEY(root_key, agent_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_col_active_agents_order ON col_active_agents(root_key, load, agent_id)",
+    """
+    CREATE TABLE IF NOT EXISTS col_agent_features (
+        root_key TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        feature TEXT NOT NULL,
+        PRIMARY KEY(root_key, agent_id, feature)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_col_agent_features_feature ON col_agent_features(root_key, feature, agent_id)",
+    """
+    CREATE TABLE IF NOT EXISTS col_cases (
+        root_key TEXT NOT NULL,
+        case_id TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created REAL NOT NULL,
+        PRIMARY KEY(root_key, case_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_col_cases_status ON col_cases(root_key, status, case_id)",
+    "CREATE INDEX IF NOT EXISTS idx_col_cases_open_order ON col_cases(root_key, created, case_id) WHERE status='open'",
+    """
+    CREATE TABLE IF NOT EXISTS col_case_tick_checks (
+        root_key TEXT NOT NULL,
+        case_id TEXT NOT NULL,
+        next_due REAL,
+        urgent_min INTEGER NOT NULL,
+        normal_min INTEGER NOT NULL,
+        PRIMARY KEY(root_key, case_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS col_requests (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        root_key TEXT NOT NULL,
+        case_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        eligible INTEGER NOT NULL,
+        priority TEXT NOT NULL,
+        created REAL NOT NULL,
+        UNIQUE(root_key, case_id, request_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS col_targets (
+        root_key TEXT NOT NULL,
+        case_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        identity TEXT NOT NULL,
+        PRIMARY KEY(root_key, case_id, request_id, identity)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS col_responses (
+        root_key TEXT NOT NULL,
+        case_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        identity TEXT NOT NULL,
+        PRIMARY KEY(root_key, case_id, request_id, identity)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS col_pending (
+        root_key TEXT NOT NULL,
+        identity TEXT NOT NULL,
+        case_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        priority TEXT NOT NULL,
+        created REAL NOT NULL,
+        case_created REAL NOT NULL,
+        request_seq INTEGER NOT NULL,
+        PRIMARY KEY(root_key, identity, case_id, request_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_col_pending_order ON col_pending(root_key, identity, priority, created, case_created, case_id, request_seq)",
+    "CREATE INDEX IF NOT EXISTS idx_col_pending_case ON col_pending(root_key, case_id, request_id)",
+    """
+    CREATE TABLE IF NOT EXISTS col_dirty (
+        root_key TEXT NOT NULL,
+        case_id TEXT NOT NULL,
+        published INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(root_key, case_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS col_case_files (
+        root_key TEXT NOT NULL,
+        case_id TEXT NOT NULL,
+        signature TEXT NOT NULL,
+        PRIMARY KEY(root_key, case_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS col_case_errors (
+        root_key TEXT NOT NULL,
+        case_id TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        PRIMARY KEY(root_key, case_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS col_inventory (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        root_key TEXT NOT NULL,
+        case_id TEXT NOT NULL,
+        done INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(root_key, case_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_col_inventory_open ON col_inventory(root_key, done, seq)",
+    """
+    CREATE TABLE IF NOT EXISTS col_meta (
+        root_key TEXT NOT NULL,
+        key TEXT NOT NULL,
+        value TEXT NOT NULL,
+        PRIMARY KEY(root_key, key)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS col_roster_seen (
+        root_key TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        PRIMARY KEY(root_key, agent_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS col_handoff_rows (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        root_key TEXT NOT NULL,
+        case_id TEXT NOT NULL,
+        item_id TEXT NOT NULL,
+        state TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        UNIQUE(root_key, case_id, item_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_col_handoff_rows_case ON col_handoff_rows(root_key, case_id, seq)",
+    """
+    CREATE TABLE IF NOT EXISTS col_handoff_routes (
+        root_key TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        case_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        PRIMARY KEY(root_key, scope, case_id, seq)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS col_handoff_counts (
+        root_key TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        n INTEGER NOT NULL,
+        PRIMARY KEY(root_key, scope)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS col_handoff_sources (
+        root_key TEXT NOT NULL,
+        case_id TEXT NOT NULL,
+        signature TEXT,
+        PRIMARY KEY(root_key, case_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_col_handoff_sources_pending ON col_handoff_sources(root_key, case_id) WHERE signature IS NULL",
+    # ---------------------------------------------------------------- FC-125: run_* (子代理运行索引)
+    """
+    CREATE TABLE IF NOT EXISTS run_runs (
+        root_key TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        active INTEGER NOT NULL,
+        audit_epoch INTEGER,
+        updated REAL NOT NULL,
+        pending INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(root_key, run_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_run_runs_active ON run_runs(root_key, active, run_id)",
+    "CREATE INDEX IF NOT EXISTS idx_run_runs_pending ON run_runs(root_key, pending, run_id)",
+    """
+    CREATE TABLE IF NOT EXISTS run_membership (
+        root_key TEXT NOT NULL,
+        scope_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        PRIMARY KEY(root_key, scope_id, kind, run_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_run_membership_run ON run_membership(root_key, run_id)",
+    "CREATE INDEX IF NOT EXISTS idx_run_membership_run_scope ON run_membership(root_key, run_id, kind, scope_id)",
+    """
+    CREATE TABLE IF NOT EXISTS run_meta (
+        root_key TEXT NOT NULL,
+        key TEXT NOT NULL,
+        value INTEGER NOT NULL,
+        PRIMARY KEY(root_key, key)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS run_lookup (
+        root_key TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        parent_id TEXT NOT NULL,
+        cover_open INTEGER NOT NULL,
+        PRIMARY KEY(root_key, run_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_run_lookup_parent_cover ON run_lookup(root_key, parent_id, cover_open, run_id)",
+    """
+    CREATE TABLE IF NOT EXISTS run_system_names (
+        root_key TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        parent_id TEXT NOT NULL,
+        depth INTEGER NOT NULL,
+        ordinal TEXT NOT NULL,
+        PRIMARY KEY(root_key, run_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_run_system_names_parent ON run_system_names(root_key, parent_id, depth, length(ordinal) DESC, ordinal DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS run_reusable (
+        root_key TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        identity TEXT NOT NULL,
+        parent_id TEXT NOT NULL,
+        root_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        write_roots TEXT NOT NULL,
+        display_identity TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        updated REAL NOT NULL,
+        PRIMARY KEY(root_key, kind, run_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_run_reuse_exact ON run_reusable(root_key, kind, identity, parent_id, write_roots, root_id, role, display_identity, updated, run_id)",
+    "CREATE INDEX IF NOT EXISTS idx_run_reuse_order ON run_reusable(root_key, kind, identity, parent_id, write_roots, updated ASC, run_id DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS run_inventory (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        root_key TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        done INTEGER NOT NULL DEFAULT 0,
+        error_type TEXT NOT NULL DEFAULT '',
+        UNIQUE(root_key, run_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_run_inventory_remaining ON run_inventory(root_key, done, seq)",
+    "CREATE INDEX IF NOT EXISTS idx_run_inventory_skipped ON run_inventory(root_key, seq) WHERE done=1 AND error_type!=''",
+    "CREATE INDEX IF NOT EXISTS idx_run_inventory_capacity_contributors ON run_inventory(root_key, seq) "
+    "WHERE done=1 AND error_type!='' AND error_type NOT IN ('FileNotFoundError','NotADirectoryError','NoFollowPathError')",
+    """
+    CREATE TABLE IF NOT EXISTS run_pending_commits (
+        root_key TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        recovery TEXT,
+        was_published INTEGER NOT NULL,
+        PRIMARY KEY(root_key, run_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS run_skill_reference_fingerprints (
+        root_key TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        digest TEXT NOT NULL,
+        PRIMARY KEY(root_key, run_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS run_capacity_outbox (
+        root_key TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        active INTEGER,
+        PRIMARY KEY(root_key, run_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS run_stop_obligations (
+        root_key TEXT NOT NULL,
+        scope_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        stop_open INTEGER NOT NULL,
+        stop_exit_at REAL NOT NULL,
+        PRIMARY KEY(root_key, scope_id, kind, run_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_run_stop_obligations_run ON run_stop_obligations(root_key, run_id)",
+    "CREATE INDEX IF NOT EXISTS idx_run_stop_obligations_open ON run_stop_obligations(root_key, scope_id, kind, run_id) WHERE stop_open=1",
+    "CREATE INDEX IF NOT EXISTS idx_run_stop_obligations_exit ON run_stop_obligations(root_key, scope_id, kind, stop_exit_at DESC, run_id) WHERE stop_open=0 AND stop_exit_at>0",
+    """
+    CREATE TABLE IF NOT EXISTS run_stop_index_backfill (
+        root_key TEXT PRIMARY KEY,
+        after_run_id TEXT NOT NULL DEFAULT '',
+        had_errors INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS run_stop_dirty_runs (
+        root_key TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        dirty_rev INTEGER NOT NULL,
+        PRIMARY KEY(root_key, run_id)
+    )
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_run_stop_dirty_insert AFTER INSERT ON run_runs
+    WHEN NEW.pending = 0
+    BEGIN
+        UPDATE run_meta SET value = value + 1 WHERE root_key = NEW.root_key AND key = 'stop_dirty_seq';
+        INSERT INTO run_stop_dirty_runs(root_key, run_id, dirty_rev)
+        VALUES (NEW.root_key, NEW.run_id, COALESCE((SELECT value FROM run_meta WHERE root_key = NEW.root_key AND key = 'stop_dirty_seq'), 1))
+        ON CONFLICT(root_key, run_id) DO UPDATE SET dirty_rev = excluded.dirty_rev;
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_run_stop_dirty_update AFTER UPDATE OF active, audit_epoch, pending ON run_runs
+    WHEN NEW.pending = 0
+    BEGIN
+        UPDATE run_meta SET value = value + 1 WHERE root_key = NEW.root_key AND key = 'stop_dirty_seq';
+        INSERT INTO run_stop_dirty_runs(root_key, run_id, dirty_rev)
+        VALUES (NEW.root_key, NEW.run_id, COALESCE((SELECT value FROM run_meta WHERE root_key = NEW.root_key AND key = 'stop_dirty_seq'), 1))
+        ON CONFLICT(root_key, run_id) DO UPDATE SET dirty_rev = excluded.dirty_rev;
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_run_stop_dirty_delete AFTER DELETE ON run_runs
+    BEGIN
+        UPDATE run_meta SET value = value + 1 WHERE root_key = OLD.root_key AND key = 'stop_dirty_seq';
+        INSERT INTO run_stop_dirty_runs(root_key, run_id, dirty_rev)
+        VALUES (OLD.root_key, OLD.run_id, COALESCE((SELECT value FROM run_meta WHERE root_key = OLD.root_key AND key = 'stop_dirty_seq'), 1))
+        ON CONFLICT(root_key, run_id) DO UPDATE SET dirty_rev = excluded.dirty_rev;
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_run_stop_dirty_membership_insert AFTER INSERT ON run_membership
+    WHEN NEW.kind IN ('lineage', 'request', 'status')
+    BEGIN
+        UPDATE run_meta SET value = value + 1 WHERE root_key = NEW.root_key AND key = 'stop_dirty_seq';
+        INSERT INTO run_stop_dirty_runs(root_key, run_id, dirty_rev)
+        VALUES (NEW.root_key, NEW.run_id, COALESCE((SELECT value FROM run_meta WHERE root_key = NEW.root_key AND key = 'stop_dirty_seq'), 1))
+        ON CONFLICT(root_key, run_id) DO UPDATE SET dirty_rev = excluded.dirty_rev;
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_run_stop_dirty_membership_update AFTER UPDATE ON run_membership
+    WHEN NEW.kind IN ('lineage', 'request', 'status') OR OLD.kind IN ('lineage', 'request', 'status')
+    BEGIN
+        UPDATE run_meta SET value = value + 1 WHERE root_key = NEW.root_key AND key = 'stop_dirty_seq';
+        INSERT INTO run_stop_dirty_runs(root_key, run_id, dirty_rev)
+        VALUES (OLD.root_key, OLD.run_id, COALESCE((SELECT value FROM run_meta WHERE root_key = OLD.root_key AND key = 'stop_dirty_seq'), 1))
+        ON CONFLICT(root_key, run_id) DO UPDATE SET dirty_rev = excluded.dirty_rev;
+        INSERT INTO run_stop_dirty_runs(root_key, run_id, dirty_rev)
+        VALUES (NEW.root_key, NEW.run_id, COALESCE((SELECT value FROM run_meta WHERE root_key = NEW.root_key AND key = 'stop_dirty_seq'), 1))
+        ON CONFLICT(root_key, run_id) DO UPDATE SET dirty_rev = excluded.dirty_rev;
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_run_stop_dirty_membership_delete AFTER DELETE ON run_membership
+    WHEN OLD.kind IN ('lineage', 'request', 'status')
+    BEGIN
+        UPDATE run_meta SET value = value + 1 WHERE root_key = OLD.root_key AND key = 'stop_dirty_seq';
+        INSERT INTO run_stop_dirty_runs(root_key, run_id, dirty_rev)
+        VALUES (OLD.root_key, OLD.run_id, COALESCE((SELECT value FROM run_meta WHERE root_key = OLD.root_key AND key = 'stop_dirty_seq'), 1))
+        ON CONFLICT(root_key, run_id) DO UPDATE SET dirty_rev = excluded.dirty_rev;
+    END
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS run_owner_capacity_binding (
+        root_key TEXT PRIMARY KEY,
+        directory TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS run_creation_root_retirement (
+        root_key TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        run_epoch INTEGER NOT NULL,
+        store_root TEXT NOT NULL,
+        due REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY(root_key, task_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_run_creation_root_retirement_due ON run_creation_root_retirement(root_key, due, task_id)",
+    # ---------------------------------------------------------------- FC-125: cap_* (跨项目容量账)
+    """
+    CREATE TABLE IF NOT EXISTS cap_projects (
+        path TEXT PRIMARY KEY,
+        generation TEXT NOT NULL DEFAULT '',
+        complete INTEGER NOT NULL DEFAULT 0,
+        after_run TEXT NOT NULL DEFAULT '',
+        retirement_registered INTEGER NOT NULL DEFAULT 0,
+        issue TEXT NOT NULL DEFAULT '',
+        capacity_slots INTEGER,
+        capacity_seeded INTEGER NOT NULL DEFAULT 0,
+        inventory_after INTEGER NOT NULL DEFAULT 0,
+        inventory_slots INTEGER NOT NULL DEFAULT 0,
+        inventory_complete_basis INTEGER NOT NULL DEFAULT 0,
+        prune_epoch INTEGER NOT NULL DEFAULT 0,
+        pruned_version_floor INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_cap_projects_incomplete ON cap_projects(complete, path)",
+    "CREATE INDEX IF NOT EXISTS idx_cap_projects_retirement ON cap_projects(path) WHERE retirement_registered=1",
+    "CREATE INDEX IF NOT EXISTS idx_cap_projects_unproven ON cap_projects(path) WHERE complete=0 AND capacity_slots IS NULL",
+    """
+    CREATE TABLE IF NOT EXISTS cap_occupancy (
+        project TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        active INTEGER NOT NULL,
+        generation TEXT NOT NULL,
+        intent TEXT,
+        version INTEGER NOT NULL DEFAULT 0,
+        intent_pid INTEGER NOT NULL DEFAULT 0,
+        intent_at REAL NOT NULL DEFAULT 0,
+        deleted INTEGER NOT NULL DEFAULT 0,
+        tombstone_at REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY(project, run_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_cap_occupancy_active ON cap_occupancy(active, project) WHERE active=1",
+    "CREATE INDEX IF NOT EXISTS idx_cap_occupancy_intents ON cap_occupancy(project, run_id) WHERE intent IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_cap_occupancy_active_key ON cap_occupancy(project, run_id) WHERE active=1",
+    "CREATE INDEX IF NOT EXISTS idx_cap_occupancy_tombstones ON cap_occupancy(project, tombstone_at, run_id) WHERE deleted=1 AND active=0 AND intent IS NULL",
+    """
+    CREATE TABLE IF NOT EXISTS cap_active_total (
+        only_row INTEGER PRIMARY KEY CHECK(only_row=1),
+        value INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS cap_residual_total (
+        only_row INTEGER PRIMARY KEY CHECK(only_row=1),
+        value INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS cap_coverage (
+        only_row INTEGER PRIMARY KEY CHECK(only_row=1),
+        complete INTEGER NOT NULL,
+        verified_after TEXT NOT NULL DEFAULT '',
+        discovery_generation TEXT NOT NULL DEFAULT '',
+        discovery_cursor TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS cap_maintenance_progress (
+        only_row INTEGER PRIMARY KEY CHECK(only_row=1),
+        after_project TEXT NOT NULL DEFAULT '',
+        retry_pass INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS cap_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS cap_ledger (
+        only_row INTEGER PRIMARY KEY CHECK(only_row=1),
+        payload TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_cap_occupancy_active_ins AFTER INSERT ON cap_occupancy
+    WHEN NEW.active=1
+    BEGIN
+        UPDATE cap_active_total SET value = value + 1 WHERE only_row=1;
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_cap_occupancy_active_del AFTER DELETE ON cap_occupancy
+    WHEN OLD.active=1
+    BEGIN
+        UPDATE cap_active_total SET value = value - 1 WHERE only_row=1;
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_cap_occupancy_active_upd AFTER UPDATE OF active ON cap_occupancy
+    WHEN OLD.active!=NEW.active
+    BEGIN
+        UPDATE cap_active_total SET value = value + NEW.active - OLD.active WHERE only_row=1;
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_cap_projects_residual_ins AFTER INSERT ON cap_projects
+    WHEN NEW.capacity_slots>0
+    BEGIN
+        UPDATE cap_residual_total SET value = value + NEW.capacity_slots WHERE only_row=1;
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_cap_projects_residual_del AFTER DELETE ON cap_projects
+    WHEN OLD.capacity_slots>0
+    BEGIN
+        UPDATE cap_residual_total SET value = value - OLD.capacity_slots WHERE only_row=1;
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_cap_projects_residual_upd AFTER UPDATE OF capacity_slots ON cap_projects
+    WHEN coalesce(NEW.capacity_slots,0)!=coalesce(OLD.capacity_slots,0)
+    BEGIN
+        UPDATE cap_residual_total SET value = value + coalesce(NEW.capacity_slots,0) - coalesce(OLD.capacity_slots,0) WHERE only_row=1;
+    END
+    """,
 )
 
 

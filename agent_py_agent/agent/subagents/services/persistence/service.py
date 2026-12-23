@@ -56,6 +56,7 @@ from ....owner_activity_index import note_orphan_change
 from ....runtime_db.operations import directory_id_for_opaque
 from ....runtime_db.run_creation import RunCreationIdentity
 from ....runtime_errors import runtime_error_report
+from ....user_space import kept_files
 from ...coordination import (
     creation_guard_held,
     defer_until_creation_guards_exit,
@@ -213,6 +214,7 @@ def note_subagent_created(workspace: str | Path) -> None:
         live_services = tuple(services.values()) if services is not None else ()
     for svc in live_services:
         svc._has_subagents_observed = True
+        svc.run_index._clear_lazy_empty()
 # 运行索引后台维护的常驻工位上限：不同工作区可并行维护，同一工作区仍单飞；池满时排队，不另建线程。
 _RUN_INDEX_MAINTENANCE_WORKERS_COUNT = 16
 # S4-1f：维护改由常驻池执行，工位空闲超时才退役；原先每次维护新建一个线程（60 会话负载下约 52 次/min）。
@@ -477,7 +479,8 @@ class SubAgentPersistenceService:
                     services = _PROJECTION_REPLAY_SERVICES[key] = WeakValueDictionary()
                 services[id(self)] = self
                 self._workspace_replay_services = services
-            self._start_run_index_maintenance()
+            if not self.run_index.is_lazy_empty():
+                self._start_run_index_maintenance()
 
     @property
     def workspace(self) -> Path:
@@ -491,19 +494,7 @@ class SubAgentPersistenceService:
 
     def _inspect_run_index_empty(self) -> str:
         try:
-            with self.run_index.committed() as db:
-                db.execute("BEGIN")
-                if db.execute("SELECT value FROM meta WHERE key='complete'").fetchone() != (1,):
-                    return "incomplete"
-                if not self.run_index._is_stop_index_ready(db):
-                    return "incomplete"
-                if (
-                    db.execute("SELECT 1 FROM runs LIMIT 1").fetchone() is not None
-                    or db.execute("SELECT 1 FROM inventory LIMIT 1").fetchone() is not None
-                    or db.execute("SELECT 1 FROM pending_commits LIMIT 1").fetchone() is not None
-                ):
-                    return "non_empty"
-                return f"empty:{self.run_index._membership_revision(db)}"
+            return self.run_index.is_empty_committed()
         except (OSError, sqlite3.Error, SubagentRunIndexUnavailable):
             return "unavailable"
 
@@ -534,6 +525,8 @@ class SubAgentPersistenceService:
     def workspace_has_no_subagents(self, *, verify_disk: bool = True) -> bool:
         if self.read_only or self._has_subagents_observed:
             return False
+        if self.run_index.is_lazy_empty():
+            return True
         ws_key = str(self.workspace.absolute())
         if not verify_disk:
             with _RUN_INDEX_MAINTENANCE_LOCK:
@@ -541,7 +534,12 @@ class SubAgentPersistenceService:
                     _EMPTY_SUBAGENT_WORKSPACES.move_to_end(ws_key)
                     return True
         ws_tag = _empty_ws_dir_tag(self.workspace)
-        idx_tag = _empty_idx_file_tag(self.run_index.path)
+        idx_path = (
+            kept_files.db_path_for_root(self.run_index._owner_root, "user")
+            if getattr(self.run_index, "uses_runtime_db", False) and self.run_index._owner_root is not None
+            else self.run_index.path
+        )
+        idx_tag = _empty_idx_file_tag(idx_path)
         if ws_tag in ("missing", "non_dir") or idx_tag in ("missing", "irregular"):
             with _RUN_INDEX_MAINTENANCE_LOCK:
                 _EMPTY_SUBAGENT_WORKSPACES.pop(ws_key, None)
@@ -592,7 +590,7 @@ class SubAgentPersistenceService:
             with _RUN_INDEX_MAINTENANCE_LOCK:
                 _EMPTY_SUBAGENT_WORKSPACES.pop(ws_key, None)
             return False
-        if _empty_ws_dir_tag(self.workspace) != ws_tag or _empty_idx_file_tag(self.run_index.path) != idx_tag:
+        if _empty_ws_dir_tag(self.workspace) != ws_tag or _empty_idx_file_tag(idx_path) != idx_tag:
             return False
         gen_str = idx_state.partition(":")[2] or "1"
         with _RUN_INDEX_MAINTENANCE_LOCK:
@@ -670,6 +668,8 @@ class SubAgentPersistenceService:
             worker.join(retry_remaining_seconds())
 
     def _run_index_identity(self):
+        if getattr(self.run_index, "uses_runtime_db", False):
+            return ("runtime_db", self.run_index.root_key, self.run_index.index_generation_id() or "lazy_empty")
         try:
             info = self.run_index.path.lstat()
         except OSError as exc:
@@ -850,7 +850,7 @@ class SubAgentPersistenceService:
     # 同项目共用一个后台维护线程；持久错误结束本轮。
     # 函数用途: 自动调度旧目录及 pending 的生产维护，不在当前请求中执行目录库存。
     def _start_run_index_maintenance(self, *, state=None):
-        if self.read_only:
+        if self.read_only or self.run_index.is_lazy_empty():
             return
         if state is None:
             try:
@@ -1887,6 +1887,7 @@ def stage_initial_run(service: SubAgentPersistenceService, task: SubAgentTask, s
     if service.read_only:
         raise PermissionError("read-only subagent persistence")
     note_subagent_created(service.workspace)
+    service.run_index.ensure_initialized()
     _advance_task_revision(service, task, None, True, None)
     pending, manifest = stage_agent_run_workspace(service.workspace, task, stack)
     directory = pending / "run"
