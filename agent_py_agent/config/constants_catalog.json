@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2181,
+  "count": 2182,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -7626,6 +7626,14 @@
       "unit": "个",
       "category": "其它",
       "description": "measured: 12-22 目录正常时一步 0.02 秒，隔 0.1 秒就轮到下一个；慢用户再多，合起来也只占循环六分之一的时间。"
+    },
+    {
+      "name": "_SLOW_OWNER_FORGET_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/owner_steps.py",
+      "value": 600.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "measured: 12-22 闲置用户最多 10 秒规划一次，整理记忆 60 秒看一次；留十倍。"
     },
     {
       "name": "_APPROVAL_LEGACY_CHUNK_TAIL_BYTES",
