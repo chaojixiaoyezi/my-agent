@@ -386,7 +386,7 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
         directory_options = {"read_only": True} if existing_parent else {}
         lock_attempts: list[int] = []
         with _wait_observed_on_failure(path, asked, lambda: granted is not None), projection_writer_directory(
-                path, **directory_options) as (parent_fd, verify), locked_json_path(
+                path, **directory_options) as (parent_fd, verify, before_open), locked_json_path(
                 path, blocking=blocking, **lock_options,
                 birth_commit=(lambda _: _existing_parent_lock(path, parent_fd, verify)) if existing_parent
                 else ((lambda fallback: _parent_fd_lock_birth(parent_fd, path.name + ".lock", fallback, lock_attempts))
@@ -429,7 +429,7 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
                     path, identity,
                     open_connection=lambda: _open_projection_writer(
                         path, identity, verify, info.st_size, timeout, active_wal=_has_projection_wal(sidecars),
-                        is_wal_projection=is_wal_projection,
+                        is_wal_projection=is_wal_projection, before_open=before_open,
                     ),
                     prepare_close=lambda db: _prepare_projection_writer_close(db, path, identity),
                     retain_connection=lambda db: db._projection_checkpoint_disabled,
@@ -601,7 +601,9 @@ def _projection_busy_timeout(blocking: bool, deadline: float | None) -> float:
 
 
 def _open_projection_writer(path: Path, identity: tuple, verify: Callable[[], None], size: int, timeout: float, *,
-                            active_wal: bool, is_wal_projection: bool):
+                            active_wal: bool, is_wal_projection: bool, before_open=None):
+    if before_open is not None:
+        before_open()
     # 淘汰上一代连接可能刚刚登记了混代意图；在打开 SQLite 之前再看一次。
     verify()
     _require_projection_generation(path)

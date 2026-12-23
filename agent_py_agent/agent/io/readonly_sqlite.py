@@ -280,15 +280,15 @@ def projection_writer_directory(path: Path, *, read_only=False, require_private_
     from .sqlite_scope import current_projection_scope
 
     scope = current_projection_scope() if os.name == "posix" else None
-    key = path.parent, read_only, require_private_directory
+    key = path, read_only, require_private_directory
     expected = scope.directories.get(key) if scope is not None else None
     if expected is not None:
         try:
             descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         except FileNotFoundError:
             # 目录已删除时仍由原创建路径决定能否重建。
-            descriptor = None
-        if descriptor is not None:
+            scope.directories.pop(key)
+        else:
             try:
                 def current():
                     info = os.fstat(descriptor)
@@ -300,9 +300,15 @@ def projection_writer_directory(path: Path, *, read_only=False, require_private_
                     if not current():
                         raise ValueError("projection parent identity or trust changed")
 
+                def before_open():
+                    # 借用期间若被额度或独占方清退，新开仍按整链权限判定。
+                    with _projection_directory(path, read_only=read_only,
+                                               require_private_directory=require_private_directory):
+                        verify()
+
                 if current():
                     scope.directories.move_to_end(key)
-                    yield descriptor, verify
+                    yield descriptor, verify, before_open
                     return
             finally:
                 os.close(descriptor)
@@ -310,7 +316,7 @@ def projection_writer_directory(path: Path, *, read_only=False, require_private_
     with _projection_directory(path, read_only=read_only,
                                require_private_directory=require_private_directory) as (descriptor, verify):
         initial = os.fstat(descriptor) if scope is not None and descriptor is not None else None
-        yield descriptor, verify
+        yield descriptor, verify, None
         if (initial is not None and initial.st_uid == os.geteuid()
                 and not initial.st_mode & (0o077 if require_private_directory else 0o022)
                 and _directory_real_path(descriptor) == os.fsencode(path.parent)):

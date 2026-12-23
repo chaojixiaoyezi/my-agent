@@ -934,7 +934,8 @@ def _segment_index(paths, *, write=False, deadline=None, wait_for_index: bool = 
         check_io_deadline(deadline)
         return
     os.close(open_directory_beneath(paths.root, ("archive",), create=True, require_dir_fd=True))
-    with projection_writer_directory(index, read_only=True, require_private_directory=False) as (parent, verify):
+    with projection_writer_directory(index, read_only=True, require_private_directory=False) as (
+            parent, verify, before_open):
         _verify_sidefiles(index, transient_unlinked=True)
         identity = _regular_identity(index, require_owner=True)
         if identity is None:
@@ -942,7 +943,7 @@ def _segment_index(paths, *, write=False, deadline=None, wait_for_index: bool = 
             identity = _regular_identity(index, require_owner=True)
         timeout = (max(0, min(_ARCHIVE_INDEX_LOCK_WAIT_SECONDS, deadline - time.monotonic()))
                    if deadline is not None else _ARCHIVE_INDEX_LOCK_WAIT_SECONDS)
-        writer = (projection_writer_lease(index, timeout=timeout, opener=_segment_index)
+        writer = (projection_writer_lease(index, timeout=timeout, opener=_segment_index, before_open=before_open)
                   if os.name == "posix" else closing(connect_projection_sqlite(index, timeout=timeout, budgeted=True)))
         with writer as db:
             verify()

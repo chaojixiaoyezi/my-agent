@@ -261,7 +261,7 @@ def _connect(
         deadline = min(deadline, armed.deadline)
     for _ in range(2):
         check_io_deadline(deadline)
-        with projection_writer_directory(path) as (_, verify):
+        with projection_writer_directory(path) as (_, verify, before_open):
             identity = _hot_identity(path, accept_birth_wait=create)
             if identity is not None:
                 for suffix in ("-journal", "-wal", "-shm"):
@@ -270,7 +270,8 @@ def _connect(
                 # R5-D：本连接改过行时，在事务退出（提交或回滚）后换新账本的进程内写代次令牌，使空载探测证明失效。
                 changed = False
                 try:
-                    writer = (projection_writer_lease(path, timeout=timeout, opener=_connect) if os.name == "posix"
+                    writer = (projection_writer_lease(path, timeout=timeout, opener=_connect, before_open=before_open)
+                              if os.name == "posix"
                               else closing(open_budgeted_sqlite(path, path.as_uri() + "?mode=rw", uri=True,
                                                                  timeout=timeout)))
                     with writer as conn, conn:

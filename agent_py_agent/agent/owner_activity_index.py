@@ -85,7 +85,7 @@ def _orphan_writer(path, *, install):
     from .io.sqlite_scope import owns_connection_scope, projection_writer_lease
 
     if os.name == "posix" and not install and owns_connection_scope() and path.is_file():
-        with projection_writer_lease(path, timeout=_ORPHAN_JOURNAL_TIMEOUT_SECONDS, opener=None) as conn:
+        with projection_writer_lease(path, timeout=_ORPHAN_JOURNAL_TIMEOUT_SECONDS, opener=_orphan_writer) as conn:
             conn.execute("PRAGMA synchronous=NORMAL")
             yield conn
     else:
@@ -304,7 +304,7 @@ class OwnerActivityIndex:
 
         if os.name == "posix" and owns_connection_scope() and self.path.is_file():
             # measured: 原 sqlite3.connect 默认忙等 5 秒，显式预算逐次传入。
-            with projection_writer_lease(self.path, timeout=5.0 if timeout is None else timeout, opener=None) as conn:
+            with projection_writer_lease(self.path, timeout=5.0 if timeout is None else timeout, opener=type(self)) as conn:
                 conn.row_factory = sqlite3.Row
                 yield conn
         else:

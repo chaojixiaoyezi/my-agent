@@ -1054,12 +1054,14 @@ def borrow_reused_projection_read(
 
 
 @contextmanager
-def projection_writer_lease(path, *, timeout, opener):
+def projection_writer_lease(path, *, timeout, opener, before_open=None):
     """只借现存写投影。各开启方隔离，按本次借用刷新忙等，提交仍由调用方控制。"""
     def connect():
         return connect_projection_sqlite(path, timeout=timeout, reusable=True)
 
     def guarded():
+        if before_open is not None:
+            before_open()
         return guarded_runtime_connect(path, connect, admission_wait_seconds=timeout)
 
     def prepare(db):

@@ -207,3 +207,38 @@ def test_projection_writer_verifies_parent_once_then_rejects_link(database, monk
         with pytest.raises((OSError, ValueError)):
             with private_projection_connection(path):
                 pytest.fail("写连接不能沿链接回到原目录")
+
+
+def test_new_writer_after_retirement_checks_ancestor_permissions(database):
+    from agent_py_agent.agent.gateway_parts.recovery_pending_index import private_projection_connection
+    from agent_py_agent.agent.io.sqlite_pool import discard_budgeted_writer
+
+    path = database.parent / "state" / "events.sqlite3"
+    with sqlite_connection_scope(True):
+        with private_projection_connection(path) as db:
+            db.execute("PRAGMA user_version=7")
+        discard_budgeted_writer(path)
+        database.parent.chmod(0o707)
+        try:
+            with pytest.raises(PermissionError):
+                with private_projection_connection(path):
+                    pytest.fail("重新打开前必须重查祖先权限")
+        finally:
+            database.parent.chmod(0o700)
+
+
+def test_activity_leases_keep_durability_separate(database, opens):
+    from agent_py_agent.agent.owner_activity_index import OwnerActivityIndex, _orphan_writer, _ORPHAN_JOURNAL_TIMEOUT_SECONDS
+
+    index = OwnerActivityIndex(database.parent / "activity.sqlite3")
+    with index._write() as db:
+        original = db.execute("PRAGMA synchronous").fetchone()[0]
+    opens.clear()
+    with sqlite_connection_scope(True):
+        with _orphan_writer(index.path, install=False) as db:
+            assert db.execute("PRAGMA synchronous").fetchone()[0] == 1
+        for timeout in (_ORPHAN_JOURNAL_TIMEOUT_SECONDS, 1.0, 2.0):
+            with index._write(timeout) as db:
+                assert db.execute("PRAGMA synchronous").fetchone()[0] == original
+                assert db.execute("PRAGMA busy_timeout").fetchone()[0] == int(timeout * 1000)
+        assert len(opens) <= 2
