@@ -35,6 +35,7 @@ from ..runtime_db.recovery_guard import (
     runtime_db_corruption_recovery_pending,
     runtime_db_exclusive_owned,
     runtime_db_recovery_pending,
+    sqlite_wakeup,
     suppress_close_checkpoint,
 )
 from . import sqlite_pool
@@ -480,6 +481,13 @@ def _finish_scope(scope: _ConnectionScope | None, token: Token) -> None:
 # 函数用途: 为一个请求声明连接寿命边界。
 @contextmanager
 def sqlite_connection_scope(enabled: bool = False) -> Iterator[None]:
+    """请求或续作片段退出时，同时丢弃本次恢复意图观测。"""
+    with sqlite_wakeup(enabled), _connection_scope(enabled):
+        yield
+
+
+@contextmanager
+def _connection_scope(enabled: bool) -> Iterator[None]:
     scope = _ConnectionScope() if enabled else None
     token = _SQLITE_ACTIVE_SCOPE.set(scope)
     # 显式关闭复用的离线检查不能借到外层车道的读连接。

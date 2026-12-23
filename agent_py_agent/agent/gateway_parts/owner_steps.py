@@ -8,6 +8,7 @@ from queue import Empty, SimpleQueue
 from time import monotonic
 
 from ..io.sqlite_scope import sqlite_lane_read_scope
+from ..runtime_db.recovery_guard import sqlite_wakeup
 from .loop_threads import start_gateway_loop_thread
 
 # 等这么久还没回来，就把线程留给这个用户，循环换一条新的接着服务别人。
@@ -48,7 +49,7 @@ class _Step:
         return True  # 错误由等它的循环抛出。
 
     def perform(self):
-        with self:
+        with self, sqlite_wakeup():
             self.value = self._context.run(sqlite_lane_read_scope()(self._work))
 
     def outcome(self):

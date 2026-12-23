@@ -60,6 +60,7 @@ from ..conversation.conversation_actor import ActorCurrency, Admit, TurnFinished
 from ..conversation.run_claim import ConversationLaneDeferred
 from ..io.sqlite_scope import sqlite_connection_reuse, sqlite_connection_scope, sqlite_lane_read_scope, sqlite_request_scope
 from ..io.verified_read_cache import registry_directory_key
+from ..runtime_db.recovery_guard import sqlite_wakeup
 from ..observability import health_metrics
 from ..observability.concurrency_metrics import (
     gateway_admission_blocked_set,
@@ -332,6 +333,7 @@ class _DispatchWork:
     started: float = field(default=0.0, init=False)
     future: Future | None = field(default=None, init=False)
 
+    @sqlite_wakeup()
     @sqlite_lane_read_scope()
     def run(self):
         self.started = time.monotonic()

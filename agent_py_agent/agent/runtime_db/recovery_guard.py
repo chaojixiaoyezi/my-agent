@@ -27,6 +27,8 @@ _STAT_BY_DIR_FD = os.stat in os.supports_dir_fd
 T = TypeVar("T")
 _EXCLUSIVE = ContextVar("runtime_database_exclusive", default=None)
 _CONNECTIONS = threading.local()
+# 只有本进程发表或清理恢复意图时才换令牌。跨进程变化在下一次唤醒重新取样。
+_INTENT_REVISION = object()
 _HELD_CONNECTIONS = {}
 _HELD_FEED = GaugeFeed()
 _HELD_LOCK = threading.Lock()
@@ -114,6 +116,7 @@ def _after_fork():
     _HELD_FEED = GaugeFeed()
     _EXCLUSIVE_PATHS, _UNGATED_OPENINGS, _READER_USERS = {}, Counter(), Counter()
     _OPENING_READERS = Counter()
+    _CONNECTIONS.intent_samples = None
     _INHERITED_PARKED.extend((_PARKED, _UNCLOSED_PARKED))
     _PARKED, _PARKED_LRU, _UNCLOSED_PARKED = OrderedDict(), OrderedDict(), []
     _PARKED_BY_PATH, _PARKED_PATH_COUNTS = {}, {}
@@ -412,7 +415,35 @@ def _intent_path(path):
     return _path(path).with_name(Path(path).name + ".recovery-intent.json")
 
 
+@contextmanager
+def sqlite_wakeup(enabled=True):
+    """同一线程的一次请求、车道拍或步骤共享无意图的观测。嵌套不延长寿命。"""
+    previous = getattr(_CONNECTIONS, "intent_samples", None)
+    if os.name != "posix" or (enabled and previous is not None):
+        yield
+        return
+    _CONNECTIONS.intent_samples = {} if enabled else None
+    try:
+        yield
+    finally:
+        _CONNECTIONS.intent_samples = previous
+
+
 def runtime_db_recovery_pending(path, *, parent_fd: int | None = None):
+    samples = getattr(_CONNECTIONS, "intent_samples", None)
+    if samples is None or _EXCLUSIVE.get() is not None:
+        return _intent_present(path, parent_fd)
+    key = path if isinstance(path, Path) and path.is_absolute() else _path(path)
+    revision = _INTENT_REVISION
+    if samples.get(key) is revision:
+        return False
+    if _intent_present(key, parent_fd):
+        return True
+    samples[key] = revision
+    return False
+
+
+def _intent_present(path, parent_fd):
     if parent_fd is not None and _STAT_BY_DIR_FD:
         try:
             os.stat(Path(path).name + ".recovery-intent.json", dir_fd=parent_fd, follow_symlinks=False)
@@ -478,6 +509,7 @@ def ungated_opening_in_progress(path) -> bool:
 
 def request_runtime_db_recovery(path, *, reason=None):
     """意图跨进程持久保留；失败的 EX 不清除它，也不借 TTL 推断执行体死亡。"""
+    global _INTENT_REVISION
     intent = _intent_path(path)
     try:
         with json_io.locked_json_path(intent, blocking=False):
@@ -488,6 +520,9 @@ def request_runtime_db_recovery(path, *, reason=None):
                 json_io.write_private_json_file_atomic_unlocked(intent, payload)
     except BlockingIOError as error:
         raise RuntimeDatabaseDeferred("recovery_intent_busy") from error
+    finally:
+        # 原子替换后的同步失败也可能已发表，不能让先前的无意图观测继续生效。
+        _INTENT_REVISION = object()
 
 
 def runtime_db_recovery_requested_for(path, reason: str) -> bool:

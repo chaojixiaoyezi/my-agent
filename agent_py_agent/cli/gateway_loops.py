@@ -140,6 +140,7 @@ from ..agent.owner_wake_discovery import (
     scheduler_warm_candidate,
 )
 from ..agent.io.sqlite_scope import sqlite_lane_read_scope
+from ..agent.runtime_db.recovery_guard import sqlite_wakeup
 from ..agent.runtime_errors import DataCorruptionError, runtime_error_report
 from ..agent.scheduler import SchedulerDueIndex
 from ..agent.scheduler.timer_service import TimerService, WallClockWatch
@@ -453,6 +454,7 @@ def _note_dispatch_progress(scan_gate, *, completed: bool) -> None:
     loop_health.note_dispatch_pipeline(claims.page_submitted, claims.page_read_started, claims.claim_started)
 
 
+@sqlite_wakeup()
 def _guarded_dispatch_tick(dispatcher: _RequestDispatcher) -> float:
     loop_health.mark_tick_started()
     site = _LoopSite("dispatcher", "gateway_request_dispatch.tick", "dispatcher", GATEWAY_REQUEST_POLL_INTERVAL_SECONDS)
@@ -1594,7 +1596,8 @@ class _DispatcherMaintenanceLanes:
                 before = self._recovery_idle_stamp(site) if topic is not None else None
                 database = self._recovery_database_stamp(site) if observe else None
                 try:
-                    wait = step()
+                    with sqlite_wakeup():
+                        wait = step()
                 except BackgroundCommitRefused:
                     wait = poll
                 except Exception as exc:
