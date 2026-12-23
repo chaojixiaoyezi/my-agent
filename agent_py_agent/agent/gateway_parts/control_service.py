@@ -2334,6 +2334,7 @@ def _read_processing_activity(paths, scope):
     # 无法从原件恢复归属的登记项也属于覆盖范围；读失败不能推断当前会话空闲。
     shards = (*shards, "unreadable:", "corrupt:")
     assisted = False
+    # measured: 2026-12-23 第一遍读到一半有新登记时，再读一遍即可拿到同一代的名单与正文
     for _ in range(2):
         view = active_index.read_active_shards(paths.inbox, shards, limit=_MAX_PROCESSING_ACTIVITY_CANDIDATE_COUNT)
         if view.gap in active_index.ACTIVE_INDEX_ASSISTABLE_GAPS and not assisted:
