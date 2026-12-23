@@ -7,6 +7,9 @@ import pytest
 from agent_py_agent.agent.backends.bounded_call import BoundedCallExitUnconfirmedError
 from agent_py_agent.agent.common.global_write_commit import GlobalWriteCommitUnavailable
 from agent_py_agent.agent.local_storage import LocalStore
+from agent_py_agent.agent.local_storage.models import PREVIEW_CHARS
+
+_LONG_PAD = "x" * (PREVIEW_CHARS + 64)
 
 
 @pytest.mark.parametrize("kind", ["bounded", "common"])
@@ -18,7 +21,7 @@ def test_actual_sql_cleanup_keeps_outer_and_event_body_partial(tmp_path, monkeyp
     context = LookupError("original context")
     connections = []
     append = store._record_upsert_event
-    long_body = "新的长期记忆正文" + "x" * 600
+    long_body = "新的长期记忆正文" + _LONG_PAD
 
     def append_then_error(conn, prepared):
         append(conn, prepared)
@@ -60,10 +63,10 @@ def test_record_buckets_coexist_with_legacy_bodies_and_reset(tmp_path):
         assert store.get_record(record.id).content == body
         return record, bucket, legacy
 
-    old_body = "原正文" + "a" * 600
-    kept_body = "保留至清理的平铺正文" + "b" * 600
-    updated_body = "更新" + "c" * 600
-    new_body = "新正文" + "d" * 600
+    old_body = "原正文" + "a" * (PREVIEW_CHARS + 64)
+    kept_body = "保留至清理的平铺正文" + "b" * (PREVIEW_CHARS + 64)
+    updated_body = "更新" + "c" * (PREVIEW_CHARS + 64)
+    new_body = "新正文" + "d" * (PREVIEW_CHARS + 64)
     first, bucket, legacy = seed_flat("old", old_body)
     kept, _, flat = seed_flat("other-old", kept_body)
     legacy.unlink()
@@ -95,7 +98,7 @@ def test_record_bucket_symlink_is_neither_followed_nor_cleaned(tmp_path):
     sentry.write_text("隔离正文")
     path.parent.symlink_to(outside, target_is_directory=True)
     with pytest.raises(OSError):
-        store.upsert_record(source_type="test", source_id="new", title="新", content="不得越界" + "x" * 600)
+        store.upsert_record(source_type="test", source_id="new", title="新", content="不得越界" + _LONG_PAD)
     store.reset(remove_content_files=True)
     assert sentry.read_text() == "隔离正文"
 
@@ -104,7 +107,7 @@ def test_fts_publication_detects_atomic_body_replacement_inside_bucket(tmp_path,
     from agent_py_agent.agent.local_storage import LocalStore, maintenance
 
     store = LocalStore(tmp_path / "index.sqlite")
-    record = store.upsert_record(source_type="test", source_id="first", title="标题", content="旧正文" + "x" * 600)
+    record = store.upsert_record(source_type="test", source_id="first", title="标题", content="旧正文" + _LONG_PAD)
     path = store._resolve_content_path(record.content_path)
     original = maintenance._fts_publish
     observed_root = store.files_dir.stat()
