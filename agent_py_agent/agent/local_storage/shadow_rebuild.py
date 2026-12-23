@@ -665,28 +665,22 @@ def _decode_shadow_source(encoded, expected, stamp):
 
 
 def _shadow_source_body(conn, records, row, window):
-    # Keep the old file checks and legacy FTS policy for existing/changing physical files.
-    # Read the exact shadow candidate connection, never a reopened live DB from another epoch.
+    # 先查库内短正文（同一候选连接），无库正文时再回退读磁盘 txt，避免陈旧磁盘文件遮挡新正文。
+    if offline_body_tables_allowed(records.root):
+        try:
+            body = read_stored_body(conn, row, raw=True, text=False, writer_hint=records.writer_hint,
+                                    check=window.check if window is not None else None)
+        except BodyReadError as exc:
+            raise _ShadowBodyMissing(row["id"], row["content_path"], None, issue=exc.reason) from exc
+        if body is not None:
+            original, _ = _decode_shadow_source(body.raw, row["content_hash"], None)
+            if original is None:
+                original = body.raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+            return original, None
     content, stamp = _shadow_fts_body(records, row, window)
     if stamp is not _ABSENT_BODY:
         return content, stamp
-    if not offline_body_tables_allowed(records.root):
-        return None, None
-    try:
-        body = read_stored_body(conn, row, raw=True, text=False, writer_hint=records.writer_hint,
-                                check=window.check if window is not None else None)
-    except BodyReadError as exc:
-        raise _ShadowBodyMissing(row["id"], row["content_path"], None, issue=exc.reason) from exc
-    if body is None:
-        return None, None
-    # Shadow FTS historically retains raw CR/LF when that matches the authoritative row hash,
-    # unlike foreground TextIOWrapper. Use the same old decoding on either physical source.
-    original, _ = _decode_shadow_source(body.raw, row["content_hash"], None)
-    if original is None:
-        # Even a legacy replacement-decoded body has positive complete bytes; do not pass a
-        # truncated or unrelated historical FTS string through as the whole value.
-        original = body.raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
-    return original, None
+    return None, None
 
 
 def _record_page(conn, projection, table, after):
@@ -1696,14 +1690,20 @@ def automatic_shadow_rebuild_step(
                 return _not_started("shadow_background_files_scope_unverified")
         elif files_dir != canonical_files:
             return _not_started("shadow_background_files_scope_unverified")
+        parent_info = db.parent.lstat()
+        if not stat.S_ISDIR(parent_info.st_mode):
+            raise ValueError("local_db_shadow_parent_not_dir")
+        info = db.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("local_db_shadow_db_not_regular")
+        size = info.st_size
+        if size + _shadow_wal_bytes(db) <= SHADOW_REBUILD_AUTO_MIN_FILE_BYTES:
+            return _not_started("shadow_background_below_size", {"before_bytes": size})
         parents = []
         descriptor = open_directory_beneath(Path(db.anchor), db.parent.parts[1:], observations=parents,
                                             require_dir_fd=True)
         os.close(descriptor)
         require_plain_sqlite_files(db, beneath=db.parent)
-        size = db.lstat().st_size
-        if size + _shadow_wal_bytes(db) <= SHADOW_REBUILD_AUTO_MIN_FILE_BYTES:
-            return _not_started("shadow_background_below_size", {"before_bytes": size})
         files_parents = None
         if files_dir != canonical_files:
             observed = []
@@ -1826,8 +1826,55 @@ def prune_expired_shadow_backups(
 
     if not available(0):
         return receipt("shadow_backup_prune_window_ended")
+    lock_path = _operation_lock(db)
+    lock_file = lock_path.with_name(lock_path.name + ".lock")
+    journal_name = _journal(db).name
+    lock_name = lock_file.name
+    needs_lock = bool(resume) and (os.path.lexists(lock_file) or os.path.lexists(_journal(db)))
+    if not needs_lock:
+        # 无锁文件、无在途重建且目录内无任何备份/保留侧车时只读跳过，不空建 .rebuild-control.lock。
+        scan_resume = resume
+        scan_items = 0
+        scan_complete = False
+        if budget is None:
+            with os.scandir(db.parent) as entries:
+                for entry in entries:
+                    if (
+                        entry.name == lock_name
+                        or entry.name == journal_name
+                        or backup_pattern.fullmatch(entry.name)
+                        or retention_pattern.fullmatch(entry.name)
+                    ):
+                        needs_lock = True
+                        break
+                    scan_items += 1
+            scan_complete = not needs_lock
+        else:
+            directory_stamp = list(file_stamp(db.parent.lstat()))
+            while not budget.exhausted(scan_items):
+                page_limit = max(1, min(budget.max_items - scan_items, 64))
+                names, scan_resume, scan_complete = directory_page(db.parent, (), scan_resume, page_limit)
+                scanned = scan_resume.get("last_scanned", 0)
+                if any(
+                    n == lock_name
+                    or n == journal_name
+                    or backup_pattern.fullmatch(n)
+                    or retention_pattern.fullmatch(n)
+                    for n in names
+                ):
+                    needs_lock = True
+                    break
+                scan_items += scanned
+                if scan_complete or not scanned:
+                    break
+                if is_idle is not None and is_idle() is not True:
+                    break
+        if not needs_lock:
+            items = scan_items
+            resume, complete = scan_resume, scan_complete
+            return receipt()
     try:
-        with locked_json_path(_operation_lock(db), blocking=False):
+        with locked_json_path(lock_path, blocking=False):
             if _load(db) is not None:
                 complete = True
                 return receipt("rebuild_pending")

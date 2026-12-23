@@ -377,6 +377,9 @@ def test_search_doctor_rebuild_shadow_and_user_delete_parity(tmp_path: Path) -> 
                 "UPDATE records SET created_at=?, updated_at=? WHERE id=?",
                 (old_cutoff - 20, old_cutoff - 10, rid),
             )
+        aged_short_row = conn.execute("SELECT * FROM records WHERE id=?", (exp_short.id,)).fetchone()
+        from agent_py_agent.agent.local_storage.body_chunks import write_stored_body_in
+        write_stored_body_in(conn, aged_short_row, "过期短正文 expired_short_kw")
         conn.commit()
 
     assert store.missing_content_files() == []
@@ -393,11 +396,14 @@ def test_search_doctor_rebuild_shadow_and_user_delete_parity(tmp_path: Path) -> 
     # 强制转回 auto_vacuum=NONE 验证 shadow_rebuild_to_incremental 能完整读取库内短文与摘要长文
     with store._connection() as conn:
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    with sqlite3.connect(store.db_path) as raw_conn:
+    raw_conn = sqlite3.connect(store.db_path)
+    try:
         raw_conn.execute("PRAGMA journal_mode=DELETE")
         raw_conn.execute("PRAGMA auto_vacuum=NONE")
         raw_conn.execute("VACUUM")
         raw_conn.execute("PRAGMA journal_mode=WAL")
+    finally:
+        raw_conn.close()
     rebuilt = store.shadow_rebuild_to_incremental()
     assert rebuilt["performed"] is True and rebuilt["status"] == "switched"
     assert store.get_record(short_keep.id).content == "保留短记忆 parity_short_kw"
@@ -534,3 +540,138 @@ def test_export_back_restores_txt_for_1208_readers(tmp_path: Path) -> None:
             timeout=90,
         )
         assert proc.returncode == 0, proc.stderr
+
+
+def test_log_record_and_batch_upsert_single_tx_and_history_index_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 log_record 单事务合写、upsert_records 批量合写以及 history_index 批写入路径。"""
+    import agent_py_agent.agent.local_storage.events as events_mod
+    from agent_py_agent.agent.conversation.history_index import ensure_thread_history_indexed
+    from agent_py_agent.agent.local_storage.records import LocalRecordInput
+
+    _, store = _store_for(tmp_path, OWNERS[0])
+    store.record_event("warmup", payload={"ok": True})
+
+    jsonl_lock_calls = 0
+    real_locked = events_mod.locked_json_path
+
+    def _counting_lock(path, *args, **kwargs):
+        nonlocal jsonl_lock_calls
+        if Path(path) == store.events_path:
+            jsonl_lock_calls += 1
+        return real_locked(path, *args, **kwargs)
+
+    monkeypatch.setattr(events_mod, "locked_json_path", _counting_lock)
+
+    # 1. log_record: records + ls_body + FTS + 2 条 events 在单次锁与单次 JSONL 追加内完成
+    before_lines = len(store.events_path.read_text(encoding="utf-8").splitlines())
+    logged = store.log_record(
+        source_type="gateway_request",
+        source_id="batch-gw-1",
+        title="合事务日志",
+        content='{"prompt":"合事务验证"}',
+        metadata={"status": "completed"},
+        event_type="gateway_request_completed",
+    )
+    assert jsonl_lock_calls == 1
+    after_lines = len(store.events_path.read_text(encoding="utf-8").splitlines())
+    assert after_lines == before_lines + 2
+    assert store.get_record(logged.id).content == '{"prompt":"合事务验证"}'
+
+    # 2. upsert_records: 5 条短正文合入单次锁与单次 JSONL 追加，零磁盘正文文件
+    jsonl_lock_calls = 0
+    batch_inputs = [
+        LocalRecordInput(
+            source_type="conversation_message",
+            source_id=f"batch-msg-{i}",
+            title=f"批量消息 {i}",
+            content=f"批量短正文 batch_kw_{i}",
+            metadata={"role": "user", "thread_id": "t-batch", "message_id": f"bm-{i}"},
+        )
+        for i in range(5)
+    ]
+    results = store.upsert_records(batch_inputs)
+    assert len(results) == 5
+    assert jsonl_lock_calls == 1
+    assert list(store.files_dir.rglob("*")) == []
+    assert store.get_record(results[3].id).content == "批量短正文 batch_kw_3"
+    assert [h.id for h in store.search("batch_kw_4")] == [results[4].id]
+
+    # 3. ensure_thread_history_indexed: 多条会话消息通过 upsert_records 合并落库
+    from types import SimpleNamespace
+    from agent_py_agent.agent.conversation.store import ConversationStore
+
+    conv_store = ConversationStore(tmp_path / "conv_batch")
+    thread = conv_store.threads.create(title="sync-test")
+    for i in range(4):
+        conv_store.messages.append(
+            {
+                "thread_id": thread.thread_id,
+                "role": "user" if i % 2 == 0 else "assistant",
+                "content": f"历史同步消息 hist_sync_{i}",
+            }
+        )
+    jsonl_lock_calls = 0
+    ensure_thread_history_indexed(SimpleNamespace(local_store=store), conv_store, thread.thread_id)
+    assert jsonl_lock_calls == 1
+    assert len(store.search("hist_sync_2")) == 1
+
+
+def test_mid_write_sigkill_preserves_consistency_and_retry_no_duplicates(tmp_path: Path) -> None:
+    """模拟写到一半被 SIGKILL 强杀：已提交记录不丢、未提交记录不留半写、重试无重复。"""
+    import signal
+
+    owner_root, store = _store_for(tmp_path, OWNERS[0])
+    baseline = store.upsert_record(
+        source_type="conversation_message",
+        source_id="kill-baseline-1",
+        title="强杀前基线",
+        content="强杀前已提交正文 kill_baseline_kw",
+    )
+
+    child_code = "\n".join([
+        "import os, signal, sys",
+        "from pathlib import Path",
+        "from agent_py_agent.agent.local_storage import LocalStore",
+        "db = Path(sys.argv[1])",
+        "owner = Path(sys.argv[2])",
+        "s = LocalStore(db, _managed_owner_root=owner)",
+        "def boom(*a, **kw):",
+        "    os.kill(os.getpid(), signal.SIGKILL)",
+        "s._record_events = boom",
+        "s.log_record(source_type='gateway_request', source_id='killed-mid-2', title='中途强杀', content='不应落库半写正文', event_type='gateway_request_processing')",
+    ])
+    proc = subprocess.run(
+        [sys.executable, "-X", "gil=0", "-c", child_code, str(store.db_path), str(owner_root)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == -signal.SIGKILL
+
+    reopened = LocalStore(store.db_path, _managed_owner_root=owner_root)
+    killed_id = reopened.make_record_id("gateway_request", "killed-mid-2")
+    assert reopened.get_record(baseline.id).content == "强杀前已提交正文 kill_baseline_kw"
+    assert reopened.get_record(killed_id) is None
+    with reopened._connection() as conn:
+        assert conn.execute("SELECT 1 FROM records WHERE id=?", (killed_id,)).fetchone() is None
+        assert conn.execute("SELECT 1 FROM ls_body_revision WHERE record_id=?", (killed_id,)).fetchone() is None
+        assert conn.execute("SELECT 1 FROM ls_body WHERE record_id=?", (killed_id,)).fetchone() is None
+    assert reopened.missing_content_files() == []
+
+    # 强杀后重试同一记录，无重复、可检索、可读取
+    retried = reopened.log_record(
+        source_type="gateway_request",
+        source_id="killed-mid-2",
+        title="中途强杀重试",
+        content="重试成功正文 kill_retry_kw",
+        event_type="gateway_request_processing",
+    )
+    assert retried.id == killed_id
+    assert reopened.get_record(killed_id).content == "重试成功正文 kill_retry_kw"
+    assert [h.id for h in reopened.search("kill_retry_kw")] == [killed_id]
+    with reopened._connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM records").fetchone()[0] == 2
+        assert conn.execute("SELECT COUNT(*) FROM ls_body_revision").fetchone()[0] == 2
+
