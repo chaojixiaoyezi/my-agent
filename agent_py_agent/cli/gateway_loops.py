@@ -1329,7 +1329,9 @@ class _DispatcherMaintenanceLanes:
         self._ready_hint_gate = threading.Lock()
         self._ready_hints: dict[str, None] = {}
         self._projection_targets: dict[str, None] = {}
+        self._projection_targets_overflow = False
         self._reconcile_targets: dict[str, None] = {}
+        self._reconcile_targets_overflow = False
         self._reconcile_inbox_needed = False
         self._projection_step_woken = False
         self._projection_step_audit_due = False
@@ -1468,18 +1470,40 @@ class _DispatcherMaintenanceLanes:
 
     def _projection_step(self) -> float:
         with self._ready_hint_gate:
-            targets = tuple(self._projection_targets)
-            self._projection_targets.clear()
+            overflow = self._projection_targets_overflow
+            self._projection_targets_overflow = False
+            if overflow:
+                self._projection_targets.clear()
+                targets: tuple[str, ...] = ()
+                has_more = False
+            else:
+                targets = tuple(self._projection_targets)[:16]
+                for rid in targets:
+                    self._projection_targets.pop(rid, None)
+                has_more = bool(self._projection_targets)
         return self._dispatcher._projection_lane_step(
             woken=self._projection_step_woken,
             target_ids=targets,
             periodic_audit=self._projection_step_audit_due,
+            has_more_targets=has_more,
+            overflow=overflow,
         )
 
     def _reconcile_step(self) -> float:
+        config = getattr(getattr(self._dispatcher, "bootstrap_agent", None), "config", None)
+        page_limit = max(1, min(64, int(getattr(config, "retention_scan_slice_entries", AgentConfig.retention_scan_slice_entries))))
         with self._ready_hint_gate:
-            targets = tuple(self._reconcile_targets)
-            self._reconcile_targets.clear()
+            overflow = self._reconcile_targets_overflow
+            self._reconcile_targets_overflow = False
+            if overflow:
+                self._reconcile_targets.clear()
+                targets: tuple[str, ...] = ()
+                has_more = False
+            else:
+                targets = tuple(self._reconcile_targets)[:page_limit]
+                for rid in targets:
+                    self._reconcile_targets.pop(rid, None)
+                has_more = bool(self._reconcile_targets)
             inbox_needed = self._reconcile_inbox_needed
             self._reconcile_inbox_needed = False
         if not self._reconcile_step_woken and not inbox_needed and self._dispatcher.__dict__.get("_inbox_recheck_wait") is not None:
@@ -1489,6 +1513,8 @@ class _DispatcherMaintenanceLanes:
             target_ids=targets,
             inbox_needed=inbox_needed,
             periodic_audit=self._reconcile_step_audit_due,
+            has_more_targets=has_more,
+            overflow=overflow,
         )
 
     def _repair_ready_slice(self) -> float:
@@ -1574,14 +1600,20 @@ class _DispatcherMaintenanceLanes:
 
             def _note_projection_target(request_id: str) -> None:
                 with self._ready_hint_gate:
-                    if len(self._projection_targets) < 128:
-                        self._projection_targets[request_id] = None
+                    if request_id not in self._projection_targets:
+                        if len(self._projection_targets) >= 128:
+                            self._projection_targets_overflow = True
+                        else:
+                            self._projection_targets[request_id] = None
                 wake.set()
 
             def _note_reconcile_target(request_id: str) -> None:
                 with self._ready_hint_gate:
-                    if len(self._reconcile_targets) < 128:
-                        self._reconcile_targets[request_id] = None
+                    if request_id not in self._reconcile_targets:
+                        if len(self._reconcile_targets) >= 128:
+                            self._reconcile_targets_overflow = True
+                        else:
+                            self._reconcile_targets[request_id] = None
                 wake.set()
 
             def _note_reconcile_inbox() -> None:
@@ -1605,7 +1637,11 @@ class _DispatcherMaintenanceLanes:
                 unregister = hooks.pop_all().close
         backoff = LoopErrorBackoff()
         idle = IdleBackoff(cap_seconds=_RECOVERY_IDLE_AUDIT_SECONDS) if site is _RECONCILE_SITE else IdleBackoff()
-        observe = woken = audit_due = False
+        audit_interval = (
+            _RECOVERY_IDLE_AUDIT_SECONDS if site is _RECONCILE_SITE else GATEWAY_IDLE_BACKOFF_CAP_SECONDS
+        )
+        next_audit_at = time.monotonic() + audit_interval
+        woken = audit_due = False
         poll = GATEWAY_REQUEST_POLL_INTERVAL_SECONDS
         try:
             while not self._stop.is_set():
@@ -1629,6 +1665,8 @@ class _DispatcherMaintenanceLanes:
                 earliest = time.monotonic() + poll
                 before = None
                 database = None
+                if topic is not None and time.monotonic() >= next_audit_at:
+                    audit_due = True
                 if site is _PROJECTION_SITE:
                     self._projection_step_woken = woken
                     self._projection_step_audit_due = audit_due
@@ -1645,6 +1683,9 @@ class _DispatcherMaintenanceLanes:
                     wait = _wait_after_loop_error(backoff, poll)
                 else:
                     backoff.record_success()
+                    if topic is not None and audit_due:
+                        next_audit_at = time.monotonic() + audit_interval
+                        audit_due = False
                 cadence = float(wait)
                 if isinstance(wait, LaneIdle):
                     wait = idle.next_wait(wait)
@@ -1662,9 +1703,9 @@ class _DispatcherMaintenanceLanes:
                     woken = False
                     self._stop.wait(wait)
                 elif topic is not None:
+                    wait = min(wait, max(0.0, next_audit_at - time.monotonic()))
                     woken = self._wait_recovery_lane(site, wait, database, wake, before)
-                    audit_due = not woken and wait >= idle.cap_seconds
-                    observe = not woken and wait >= _RECOVERY_OBSERVE_SECONDS / 2
+                    audit_due = time.monotonic() >= next_audit_at
                 elif wake is not None:
                     woken = wake.wait(wait)
                 else:
@@ -1876,8 +1917,9 @@ class _RequestDispatcher:
         self._history_wait = _GatewayHistoryWaitSweep(self._scan_gate.claims.note_history_ready)
         self._next_input_reconcile_at = 0.0
         self._next_terminal_projection_at = 0.0
-        # 启动后的第一次终态投影扫描走全量（崩溃恢复保证）；之后按目录时间戳节流。
+        # 启动后的第一次终态投影与输入对账扫描均走全量（崩溃恢复保证）；之后按目录时间戳与内存态节流。
         self._terminal_projection_startup = True
+        self._input_reconcile_startup = True
         # 派发段失败与逃逸异常共用一份循环退避；三个后台修复段各自一份，失败只推迟自己的下次到期，绝不拖慢派发轮询
         #（tick 的约定：Historical projection and reconciliation scans must never sit in front of an interactive request）。
         self.backoff = LoopErrorBackoff()
@@ -2179,11 +2221,12 @@ class _RequestDispatcher:
         from ..agent.gateway_parts.recovery import _ack_terminal_projection
         from ..agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
 
+        limited_targets = tuple(target_ids)[:16]
         config = getattr(getattr(self, "bootstrap_agent", None), "config", None)
         slice_ms = getattr(config, "retention_scan_slice_ms", AgentConfig.retention_scan_slice_ms)
         deadline = time.monotonic() + slice_ms / 1000
         index = RecoveryPendingIndex(self.paths.root, blocking=False, deadline=deadline)
-        rows = index.versions("terminal", target_ids)
+        rows = index.versions("terminal", limited_targets)
         pending_rows = [(rid, ver) for rid, ver, pending in rows if pending == 1]
         if not pending_rows:
             return True
@@ -2193,12 +2236,12 @@ class _RequestDispatcher:
                 return False
         return True
 
-    # 函数用途: 终态投影车道的一步，定向唤醒只核验单条，无债唤醒零文件调用，周期兜底仍走全量。
+    # 函数用途: 终态投影车道的一步，定向唤醒按页长核验，无债唤醒零文件调用，周期兜底或溢出走分页全量。
     def _projection_lane_step(self, *, woken: bool = False, target_ids: tuple[str, ...] = (),
-                              periodic_audit: bool = False) -> float:
-        retry_targets = self.__dict__.pop("_projection_targeted_retry", ())
-        if not periodic_audit and not self._terminal_projection_startup:
-            effective_targets = target_ids or retry_targets
+                              periodic_audit: bool = False, has_more_targets: bool = False,
+                              overflow: bool = False) -> float:
+        if not periodic_audit and not overflow and not self._terminal_projection_startup:
+            effective_targets = target_ids
             if not effective_targets:
                 from ..agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
 
@@ -2208,30 +2251,32 @@ class _RequestDispatcher:
                 if has_debt is True:
                     effective_targets = debt_ids
             if effective_targets:
+                batch = tuple(effective_targets)[:16]
+                more_targets = has_more_targets or len(effective_targets) > 16
                 delay, settled = self._run_lane_segment_result(
                     _PROJECTION_SITE, self._projection_backoff,
-                    lambda: self._ack_targeted_terminal_projections(effective_targets),
+                    lambda: self._ack_targeted_terminal_projections(batch),
                 )
                 if not delay and settled:
-                    return LaneIdle(0.75)
+                    return 0.75 if more_targets else LaneIdle(0.75)
                 if delay:
                     return max(0.75, delay)
-                if woken:
-                    self._projection_targeted_retry = effective_targets
-                    return 0.75
         delay = self._run_segment(_PROJECTION_SITE, self._projection_backoff, self._project_terminals_once, lane=True)
         return max(0.75, delay, self._projection_idle_delay())
 
     # LLM: S4-5：本片没有任何待核回执（一条没看、无错、无忙、未让路），且恢复投影证明回执域已追平、目录自最近一次完整
     #   发现扫描后没有变化时声明空载。本进程写回执会经写前登记唤醒本车道；其它进程的写入由空载封顶兜底发现。
     #   拿不到摘要或证明读取失败时按有活处理，回到 0.75 秒节奏。
-    # 函数用途: 输入对账车道的一步；定向唤醒只核验对应回执，无债唤醒零文件调用，周期兜底仍走全量。
+    # 函数用途: 输入对账车道的一步；定向唤醒按页长核验，启动首拍与周期兜底走全量。
     def _reconcile_lane_step(self, *, woken: bool = False, target_ids: tuple[str, ...] = (),
-                             inbox_needed: bool = False, periodic_audit: bool = False) -> float:
-        effective_targets = target_ids
+                             inbox_needed: bool = False, periodic_audit: bool = False,
+                             has_more_targets: bool = False, overflow: bool = False) -> float:
+        startup = bool(self.__dict__.get("_input_reconcile_startup", False))
+        force_full = bool(periodic_audit or startup)
+        effective_targets = () if (force_full or overflow) else target_ids
         skip_receipts = False
         known_receipt_state = False
-        if not periodic_audit:
+        if not force_full and not overflow:
             if effective_targets:
                 known_receipt_state = True
             else:
@@ -2244,11 +2289,11 @@ class _RequestDispatcher:
                 elif has_debt is True and woken:
                     effective_targets = debt_ids
                     known_receipt_state = True
-        skip_inbox = bool(not periodic_audit and not inbox_needed and known_receipt_state)
+        skip_inbox = bool(not force_full and not inbox_needed and known_receipt_state)
         if skip_inbox and skip_receipts:
             return LaneIdle(0.75)
         previous = self.__dict__.pop("_receipt_rotation", None)
-        targeted = bool(not periodic_audit and effective_targets)
+        targeted = bool(not force_full and not overflow and effective_targets)
         delay, summary = self._run_lane_segment_result(
             _RECONCILE_SITE, self._reconcile_backoff,
             lambda: self._reconcile_inputs_once(
@@ -2258,6 +2303,10 @@ class _RequestDispatcher:
                 skip_receipts=skip_receipts,
             ),
         )
+        if (startup and not delay and isinstance(summary, dict)
+                and not summary.get("yielded") and not summary.get("discovery_advanced")
+                and not any(summary.get(key) for key in ("errors", "terminal_unknown_errors", "deferred_busy"))):
+            self._input_reconcile_startup = False
         if (not delay and isinstance(summary, dict)
                 and not any(summary.get(key) for key in ("errors", "terminal_unknown_errors", "deferred_busy",
                                                          "pending_ack", "discovery_advanced"))):
@@ -2266,6 +2315,8 @@ class _RequestDispatcher:
                 if skip_receipts:
                     return LaneIdle(0.75, wait)
                 if targeted and not summary.get("yielded"):
+                    if has_more_targets:
+                        return 0.75
                     from ..agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
 
                     checked = summary.get("checked", 0)

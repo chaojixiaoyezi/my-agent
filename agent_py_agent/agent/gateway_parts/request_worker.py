@@ -1250,14 +1250,14 @@ def _dispatch_candidate(paths, request, lane, wait, hold_reason, claims=None) ->
 
 # 函数用途: 空闲拍到期补建目录；页外钉住由派发者在处理候选之后维护。
 def _recheck_idle_folders(paths, scan_gate) -> None:
-    if scan_gate._folders_checked_at is None:
+    if scan_gate.folders_recheck_due():
         ensure_gateway_folders(paths)
         scan_gate.note_folders_ensured()
 
 
 def _dispatch_page(paths, limits, scan_gate, hold_reason, *, checked=False):
     if hold_reason:
-        if scan_gate is None or scan_gate._folders_checked_at is None:
+        if scan_gate is None or scan_gate.folders_recheck_due():
             ensure_gateway_folders(paths)
             if scan_gate is not None:
                 scan_gate.note_folders_ensured()
@@ -1267,7 +1267,7 @@ def _dispatch_page(paths, limits, scan_gate, hold_reason, *, checked=False):
     if scan_gate is not None and not checked and not scan_gate.should_scan(paths.inbox):
         _recheck_idle_folders(paths, scan_gate)
         return deque()
-    if scan_gate is None or scan_gate._folders_checked_at is None:
+    if scan_gate is None or scan_gate.folders_recheck_due():
         ensure_gateway_folders(paths)
         if scan_gate is not None:
             scan_gate.note_folders_ensured()

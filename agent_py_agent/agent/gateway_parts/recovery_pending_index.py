@@ -98,7 +98,7 @@ _DISCOVERY_CONFIRMED: OrderedDict[tuple, str] = OrderedDict()
 # 发现确认表的容量上限，超出按最久未用淘汰；淘汰只会让该库回到精确目录戳比对。
 _DISCOVERY_CONFIRMED_MAX_ENTRIES = 512
 # 进程内已知待核键集合与已结清库身份，与扫描游标同用 _INPROC_SCAN_CURSORS_LOCK。
-_INPROC_PENDING_DEBT: OrderedDict[tuple[str, str], set[str]] = OrderedDict()
+_INPROC_PENDING_DEBT: OrderedDict[tuple[str, str], tuple[tuple[int, int], dict[str, int]]] = OrderedDict()
 _INPROC_CLEAN_STATE: OrderedDict[tuple[str, str], tuple[int, int]] = OrderedDict()
 
 
@@ -847,8 +847,8 @@ class RecoveryPendingIndex:
         self.terminal_held_review: tuple[tuple[str, int], ...] = ()
         # R5-D：本实例写事务里记过进展的类别；事务退出后换新该类别的进程内写代次令牌。
         self._changed_kinds: dict[str, str] = {}
-        self._pending_added: list[tuple[str, str]] = []
-        self._pending_cleared: list[tuple[str, str]] = []
+        self._pending_added: list[tuple[str, str, int]] = []
+        self._pending_cleared: list[tuple[str, str, int]] = []
         if _initial_change is not None:
             self.begin(*_initial_change)
 
@@ -875,15 +875,16 @@ class RecoveryPendingIndex:
                         COMMIT;
                     """)
                 yield db
+                tx_identity = _regular_identity(self.path)
             # 只有成功提交才算待核进展；回滚仍由底层库写令牌与文件戳使读缓存失效。
             if self._changed_kinds:
-                identity = _regular_identity(self.path)
+                identity = tx_identity
                 for kind, progress in tuple(self._changed_kinds.items()):
                     if identity is not None:
                         note_projection_write((*identity, kind))
                     self._remember_progress(kind, identity, progress)
             if self._pending_added or self._pending_cleared:
-                self._apply_inproc_pending_changes()
+                self._apply_inproc_pending_changes(tx_identity)
         finally:
             self._changed_kinds.clear()
             self._pending_added.clear()
@@ -901,25 +902,56 @@ class RecoveryPendingIndex:
             while len(_PROGRESS_VIEWS) > _WRITE_TOKEN_MAX_ENTRIES:
                 _PROGRESS_VIEWS.popitem(last=False)
 
-    def _apply_inproc_pending_changes(self) -> None:
+    def _current_progress(self, db, kind: str) -> int:
+        if kind in self._changed_kinds:
+            return int(self._changed_kinds[kind])
+        return int(self._get(db, f"progress_{kind}", "0") or "0")
+
+    def _apply_inproc_pending_changes(self, tx_identity: tuple[int, int] | None) -> None:
         db_key = _resolved_db_key(self.path)
         with _INPROC_SCAN_CURSORS_LOCK:
-            for kind, request_id in self._pending_added:
+            if tx_identity is None:
+                for kind, _, _ in self._pending_added:
+                    _INPROC_PENDING_DEBT.pop((db_key, kind), None)
+                    _INPROC_CLEAN_STATE.pop((db_key, kind), None)
+                for kind, _, _ in self._pending_cleared:
+                    _INPROC_PENDING_DEBT.pop((db_key, kind), None)
+                    _INPROC_CLEAN_STATE.pop((db_key, kind), None)
+                return
+            for kind, request_id, progress in self._pending_added:
                 key = (db_key, kind)
-                debt = _INPROC_PENDING_DEBT.get(key)
-                if debt is None:
-                    debt = set()
-                    _INPROC_PENDING_DEBT[key] = debt
-                debt.add(request_id)
+                saved_clean = _INPROC_CLEAN_STATE.get(key)
+                if saved_clean is not None and saved_clean != tx_identity:
+                    _INPROC_CLEAN_STATE.pop(key, None)
+                entry = _INPROC_PENDING_DEBT.get(key)
+                if entry is None or entry[0] != tx_identity:
+                    debt_map: dict[str, int] = {}
+                    _INPROC_PENDING_DEBT[key] = (tx_identity, debt_map)
+                else:
+                    debt_map = entry[1]
+                if request_id not in debt_map and len(debt_map) >= 128:
+                    _INPROC_PENDING_DEBT.pop(key, None)
+                    _INPROC_CLEAN_STATE.pop(key, None)
+                    continue
+                if progress > debt_map.get(request_id, -1):
+                    debt_map[request_id] = progress
                 _INPROC_PENDING_DEBT.move_to_end(key)
                 while len(_INPROC_PENDING_DEBT) > _INPROC_AUDIT_MAX_CURSORS:
                     _INPROC_PENDING_DEBT.popitem(last=False)
-            for kind, request_id in self._pending_cleared:
+            for kind, request_id, progress in self._pending_cleared:
                 key = (db_key, kind)
-                debt = _INPROC_PENDING_DEBT.get(key)
-                if debt is not None:
-                    debt.discard(request_id)
-                    if not debt:
+                entry = _INPROC_PENDING_DEBT.get(key)
+                if entry is None:
+                    continue
+                if entry[0] != tx_identity:
+                    _INPROC_PENDING_DEBT.pop(key, None)
+                    _INPROC_CLEAN_STATE.pop(key, None)
+                    continue
+                debt_map = entry[1]
+                recorded = debt_map.get(request_id)
+                if recorded is not None and progress >= recorded:
+                    del debt_map[request_id]
+                    if not debt_map:
                         _INPROC_PENDING_DEBT.pop(key, None)
 
     def _note_inproc_clean(self, kind: str, identity: tuple[int, int] | None) -> None:
@@ -927,34 +959,43 @@ class RecoveryPendingIndex:
             return
         key = (_resolved_db_key(self.path), kind)
         with _INPROC_SCAN_CURSORS_LOCK:
-            if not _INPROC_PENDING_DEBT.get(key):
-                _INPROC_CLEAN_STATE[key] = identity
-                _INPROC_CLEAN_STATE.move_to_end(key)
-                while len(_INPROC_CLEAN_STATE) > _INPROC_AUDIT_MAX_CURSORS:
-                    _INPROC_CLEAN_STATE.popitem(last=False)
+            entry = _INPROC_PENDING_DEBT.get(key)
+            if entry is not None:
+                if entry[0] == identity and entry[1]:
+                    return
+                _INPROC_PENDING_DEBT.pop(key, None)
+            _INPROC_CLEAN_STATE[key] = identity
+            _INPROC_CLEAN_STATE.move_to_end(key)
+            while len(_INPROC_CLEAN_STATE) > _INPROC_AUDIT_MAX_CURSORS:
+                _INPROC_CLEAN_STATE.popitem(last=False)
 
     def inproc_pending_state(self, kind: str, *, check_identity: bool = False) -> tuple[bool | None, tuple[str, ...]]:
         """返回进程内已知待核状态：(True, ids) 有债，(False, ()) 已确认清零，(None, ()) 未知。"""
         key = (_resolved_db_key(self.path), kind)
         with _INPROC_SCAN_CURSORS_LOCK:
-            debt = _INPROC_PENDING_DEBT.get(key)
-            if debt:
-                return True, tuple(debt)
+            debt_entry = _INPROC_PENDING_DEBT.get(key)
+            debt_identity = debt_entry[0] if debt_entry is not None else None
+            debt_ids = tuple(debt_entry[1]) if debt_entry is not None and debt_entry[1] else ()
             saved_identity = _INPROC_CLEAN_STATE.get(key)
-        if saved_identity is None:
+        if not debt_ids and saved_identity is None:
             return None, ()
+        expected_identity = debt_identity if debt_ids else saved_identity
         if check_identity:
             try:
                 info = self.path.stat()
                 current = (info.st_dev, info.st_ino)
-            # absent: 取不到库的身份就当作不知道，下面作废“已清零”，改走完整核对
+            # absent: 取不到库的身份就当作不知道，下面作废缓存，改走完整核对
             except OSError:
                 current = None
-            if current != saved_identity:
+            if current != expected_identity:
                 with _INPROC_SCAN_CURSORS_LOCK:
+                    if _INPROC_PENDING_DEBT.get(key) is debt_entry and debt_entry is not None:
+                        _INPROC_PENDING_DEBT.pop(key, None)
                     if _INPROC_CLEAN_STATE.get(key) == saved_identity:
                         _INPROC_CLEAN_STATE.pop(key, None)
                 return None, ()
+        if debt_ids:
+            return True, debt_ids
         return False, ()
 
     # 函数用途: 只决定车道节拍，不开库、不探文件；同进程并发登记在快照后也会换代。
@@ -1051,7 +1092,7 @@ class RecoveryPendingIndex:
         db.execute("INSERT INTO entries VALUES (?,?,?,1,'') ON CONFLICT(kind,request_id) "
                    "DO UPDATE SET version=excluded.version,pending=1", (kind, request_id, version))
         self._note_progress(db, kind)
-        self._pending_added.append((kind, request_id))
+        self._pending_added.append((kind, request_id, self._current_progress(db, kind)))
         return version
 
     # LLM: 审计观察只唤醒变化行；相同stat不能反复制造新版本而饿死原恢复页。
@@ -1069,7 +1110,7 @@ class RecoveryPendingIndex:
                    "DO UPDATE SET version=excluded.version,pending=1,stamp=excluded.stamp",
                    (kind, request_id, version, stamp))
         self._note_progress(db, kind)
-        self._pending_added.append((kind, request_id))
+        self._pending_added.append((kind, request_id, self._current_progress(db, kind)))
         return version, 1
 
     def _refresh_position(self, db, kind):
@@ -1535,7 +1576,7 @@ class RecoveryPendingIndex:
             if result.rowcount == 1 and row is not None and row[0] != 0:
                 self._note_progress(db, kind)
             if result.rowcount == 1:
-                self._pending_cleared.append((kind, key))
+                self._pending_cleared.append((kind, key, self._current_progress(db, kind)))
             return result.rowcount == 1
 
     def forget_unpublished_terminal(self, request_id: str, version: int) -> bool:
@@ -1567,7 +1608,7 @@ class RecoveryPendingIndex:
         if result.rowcount == 1 and row is not None and row[0] != 0:
             self._note_progress(db, kind)
         if result.rowcount == 1:
-            self._pending_cleared.append((kind, key))
+            self._pending_cleared.append((kind, key, self._current_progress(db, kind)))
 
     # LLM: 标记/答复损坏只唤醒已知键；不构造终态、不发业务IO、不清其它待办。
     # 函数用途: 将已知完成投影重新排入有界恢复队列。
@@ -1583,7 +1624,7 @@ class RecoveryPendingIndex:
             if result.rowcount == 1 and row is not None and row[0] != 1:
                 self._note_progress(db, kind)
             if result.rowcount == 1:
-                self._pending_added.append((kind, key))
+                self._pending_added.append((kind, key, self._current_progress(db, kind)))
 
     # LLM: 隔离只更新本页领取版本且仍待核的记录；同一事务维护O(1)隔离计数，不升schema版以保回滚兼容。
     # 函数用途: CAS把连续确定性坏账的待核项移出活跃页，等待文件指纹变化后再唤醒。
@@ -1601,7 +1642,7 @@ class RecoveryPendingIndex:
             if result.rowcount == 1:
                 self._adjust_quarantined_count(db, kind, 1)
                 self._note_progress(db, kind)
-                self._pending_cleared.append((kind, key))
+                self._pending_cleared.append((kind, key, self._current_progress(db, kind)))
                 return True
             return False
 
@@ -1615,8 +1656,23 @@ class RecoveryPendingIndex:
 
     # 函数用途: 只读取指定键的当前版本与待核态，供停放到期按键复核；索引里已没有的键不返回。
     def versions(self, kind: str, keys) -> tuple[tuple[str, int, int], ...]:
+        keys_tuple = tuple(keys)
         with self._read_connection() as db:
-            rows = self._page_entries(db, kind, tuple(keys))
+            db_id = _regular_identity(self.path)
+            prog = int(self._get(db, f"progress_{kind}", "0") or "0")
+            rows = self._page_entries(db, kind, keys_tuple)
+        if db_id is not None and keys_tuple:
+            debt_key = (_resolved_db_key(self.path), kind)
+            with _INPROC_SCAN_CURSORS_LOCK:
+                entry = _INPROC_PENDING_DEBT.get(debt_key)
+                if entry is not None and entry[0] == db_id:
+                    debt_map = entry[1]
+                    for k in keys_tuple:
+                        row = rows.get(k)
+                        if (row is None or row[1] != 1) and debt_map.get(k, prog + 1) <= prog:
+                            del debt_map[k]
+                    if not debt_map:
+                        _INPROC_PENDING_DEBT.pop(debt_key, None)
         return tuple((key, version, pending) for key, (version, pending, _stamp) in rows.items())
 
     def terminal_work_state(self) -> tuple[bool, int]:

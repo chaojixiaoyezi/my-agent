@@ -1273,7 +1273,8 @@ def _reconcile_input_receipt_slice(paths, agent, limit, quarantine_after_failure
             #   生效，慢段日志据此带出 stages=；不改对账语义、返回摘要与异常。
             with segment_stage("candidates"):
                 if target_ids:
-                    rows = RecoveryPendingIndex(paths.root, blocking=False, deadline=deadline).versions("receipt", target_ids)
+                    limited_targets = tuple(target_ids)[:max(1, int(limit or 1))]
+                    rows = RecoveryPendingIndex(paths.root, blocking=False, deadline=deadline).versions("receipt", limited_targets)
                     pending_rows = tuple((rid, ver) for rid, ver, pending in rows if pending == 1)
                     if not pending_rows:
                         summary["receipt_domain_settled"] = True

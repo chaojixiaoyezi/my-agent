@@ -75,8 +75,8 @@ _COALESCED_WAKE_PENDING: set[str] = set()
 _COALESCE_SCOPE = threading.local()
 # 只保留一次短批容量的越时观察。取出时仍要核对行快照、原件版本和当前终态。
 _DEFERRED_OBSERVATIONS: OrderedDict[tuple[str, str], _DeferredObservation] = OrderedDict()
-# 进程内已受管提交的待派发目录 mtime_ns、脏标记与已结清审计到期时间及库/目录身份，共用 _COALESCED_LOCK。
-_INPROC_READY_MANAGED_MTIME: dict[str, int] = {}
+# 进程内已受管提交的待派发目录 (mtime_ns, 库核身份, 完整目录戳)、脏标记与已结清审计到期时间及库/目录身份，共用 _COALESCED_LOCK。
+_INPROC_READY_MANAGED_MTIME: dict[str, tuple[int, tuple[int, int], str]] = {}
 _INPROC_READY_DIRTY: set[str] = set()
 _INPROC_READY_SETTLED_AUDIT: dict[str, tuple[float, tuple | None, str]] = {}
 _INPROC_READY_ACTIVE_WRITERS: dict[str, int] = {}
@@ -242,7 +242,21 @@ def coalesce_ready_notifications(inbox: Path):
 #   由派发侧目录戳唤醒与车道空载封顶兜底。
 # 函数用途: 登记一个本进程就绪索引脏行的唤醒钩子，返回注销函数（可重复调用）。
 def register_ready_dirty_waker(inbox: Path, waker: Callable[[], None]) -> Callable[[], None]:
-    return register_ordered_waker(_DIRTY_WAKERS_LOCK, _DIRTY_WAKERS, str(Path(inbox)), waker)
+    key = str(Path(inbox))
+    base_unregister = register_ordered_waker(_DIRTY_WAKERS_LOCK, _DIRTY_WAKERS, key, waker)
+
+    def _unregister() -> None:
+        base_unregister()
+        with _DIRTY_WAKERS_LOCK:
+            still_active = bool(_DIRTY_WAKERS.get(key))
+        if not still_active:
+            with _COALESCED_LOCK:
+                _INPROC_READY_MANAGED_MTIME.pop(key, None)
+                _INPROC_READY_SETTLED_AUDIT.pop(key, None)
+                _INPROC_READY_DIRTY.discard(key)
+                _INPROC_READY_ACTIVE_WRITERS.pop(key, None)
+
+    return _unregister
 
 
 # 函数用途: 唤醒登记在该待派发目录上的就绪索引维护车道（没有登记时什么也不做）。
@@ -263,16 +277,52 @@ def _ready_db_file_identity(db_path: Path) -> tuple | None:
     return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size, wal_id)
 
 
-def _note_inbox_managed_mtime(inbox: Path, stamp: tuple[str, str] | None) -> None:
-    if not stamp:
-        return
-    parts = stamp[0].split(":")
-    if len(parts) < 3:
-        return
+def _ready_db_core_id(db_path: Path) -> tuple[int, int] | None:
+    try:
+        info = db_path.stat()
+    # absent: 库读不到就没有身份，无法建立受管链
+    except OSError:
+        return None
+    return (info.st_dev, info.st_ino)
+
+
+def _note_inbox_managed_mtime(
+    inbox: Path,
+    before: tuple[str, str] | None,
+    after: tuple[str, str] | None,
+) -> None:
     key = str(inbox)
+    if not before or not after or before[1] != after[1]:
+        with _COALESCED_LOCK:
+            _INPROC_READY_MANAGED_MTIME.pop(key, None)
+            _INPROC_READY_SETTLED_AUDIT.pop(key, None)
+        return
+    before_parts = before[0].split(":")
+    after_parts = after[0].split(":")
+    if len(before_parts) < 3 or len(after_parts) < 3 or before_parts[:2] != after_parts[:2]:
+        with _COALESCED_LOCK:
+            _INPROC_READY_MANAGED_MTIME.pop(key, None)
+            _INPROC_READY_SETTLED_AUDIT.pop(key, None)
+        return
+    db_core_id = _ready_db_core_id(_database(inbox))
+    if db_core_id is None:
+        with _COALESCED_LOCK:
+            _INPROC_READY_MANAGED_MTIME.pop(key, None)
+            _INPROC_READY_SETTLED_AUDIT.pop(key, None)
+        return
     with _COALESCED_LOCK:
-        _INPROC_READY_MANAGED_MTIME[key] = int(parts[2])
-        _INPROC_READY_SETTLED_AUDIT.pop(key, None)
+        managed = _INPROC_READY_MANAGED_MTIME.get(key)
+        settled = _INPROC_READY_SETTLED_AUDIT.get(key)
+        continuous = (
+            (managed is not None and managed[1] == db_core_id and managed[2] == before[0])
+            or (settled is not None and settled[1] is not None and settled[1][:2] == db_core_id and settled[2] == before[0])
+        )
+        if continuous:
+            _INPROC_READY_MANAGED_MTIME[key] = (int(after_parts[2]), db_core_id, after[0])
+            _INPROC_READY_SETTLED_AUDIT.pop(key, None)
+        else:
+            _INPROC_READY_MANAGED_MTIME.pop(key, None)
+            _INPROC_READY_SETTLED_AUDIT.pop(key, None)
 
 
 def note_external_inbox_change(inbox: Path) -> None:
@@ -308,8 +358,10 @@ def is_inbox_managed_clean(inbox: Path, mtime_ns: int | None) -> bool:
         return False
     key = str(inbox)
     with _COALESCED_LOCK:
+        managed = _INPROC_READY_MANAGED_MTIME.get(key)
         return (
-            _INPROC_READY_MANAGED_MTIME.get(key) == mtime_ns
+            managed is not None
+            and managed[0] == mtime_ns
             and key not in _INPROC_READY_DIRTY
             and not _COALESCED_NAMES.get(key)
         )
@@ -789,7 +841,7 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
                 published_due = None
                 _wake_ready_dirty(path.parent)
             elif stamp == "missing" or published_due is not None:
-                _note_inbox_managed_mtime(path.parent, directory_after)
+                _note_inbox_managed_mtime(path.parent, directory_before, directory_after)
         except _RETRYABLE:
             _log.debug("Gateway pending ready confirmation deferred for %s", path.name, exc_info=True)
             # 原件已经提交，保留精确名字并在原锁释放后同时唤醒派发器。
@@ -855,7 +907,7 @@ def _move_claimed_pending_request(source: Path, target: Path, payload: dict | No
         if committed and not moved:
             _wake_ready_dirty(source.parent)
         elif directory_after is not None:
-            _note_inbox_managed_mtime(source.parent, directory_after)
+            _note_inbox_managed_mtime(source.parent, directory_before, directory_after)
         _exit_inbox_writer(source.parent)
     return True
 
@@ -1406,10 +1458,13 @@ def _reconcile_ready_page(inbox: Path, budget: _ReadyDeadline, discovered_future
         if not migrating:
             key = str(inbox)
             db_identity = _ready_db_file_identity(db_path)
+            current_parts = current.split(":")
             with _COALESCED_LOCK:
                 _INPROC_READY_DIRTY.discard(key)
                 if db_identity is not None:
                     _INPROC_READY_SETTLED_AUDIT[key] = (float(audit[1]), db_identity, current)
+                    if len(current_parts) >= 3:
+                        _INPROC_READY_MANAGED_MTIME[key] = (int(current_parts[2]), db_identity[:2], current)
             if on_settled is not None:
                 on_settled(float(audit[1]))
         return migrating
@@ -1514,10 +1569,13 @@ def _reconcile_ready_page(inbox: Path, budget: _ReadyDeadline, discovered_future
     if not remaining and not changed and not hints:
         key = str(inbox)
         db_identity = _ready_db_file_identity(db_path)
+        current_parts = current.split(":")
         with _COALESCED_LOCK:
             _INPROC_READY_DIRTY.discard(key)
             if db_identity is not None:
                 _INPROC_READY_SETTLED_AUDIT[key] = (float(next_audit_at), db_identity, current)
+                if len(current_parts) >= 3:
+                    _INPROC_READY_MANAGED_MTIME[key] = (int(current_parts[2]), db_identity[:2], current)
         if on_settled is not None:
             on_settled(float(next_audit_at))
     return remaining
