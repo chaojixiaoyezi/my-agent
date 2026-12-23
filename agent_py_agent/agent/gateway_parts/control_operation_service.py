@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from ..common import nofollow_fs
+from ..common.cleanup_calendar import DAY_SECONDS, preserved_cleanup
 from ..common.nofollow_fs import open_directory_beneath, read_bytes_beneath, unlink_file_beneath
 from ..common.strict_json import load_strict_json
 from ..concurrency.lock_order import LockLevel
@@ -500,6 +501,8 @@ class _ControlRetentionProof:
     stamp: tuple
     oldest: float
     audit_after: float
+    sampled_at: float
+    held_until: float | None
     recheck: OrderedDict[str, tuple | None]
 
 
@@ -532,10 +535,16 @@ class _ControlRetentionScan:
         return (entry.name, None) if entry is not None else None
 
 
-def _scan_control_receipts(paths, directory, *, cutoff, max_entries, deadline, result, fence, proof):
+def _scan_control_receipts(paths, directory, *, now, cutoff, max_entries, deadline, result, fence, proof):
     key = paths.root
     info = os.fstat(directory) if fence.native else directory.lstat()
     stamp = _control_retention_stamp(info)
+    preserved = preserved_cleanup(key, ('projection_state', 'control_receipt_calendar.json'), now,
+                                  max_bytes=GATEWAY_STATE_MAX_BYTES)
+    if preserved is not None:
+        result['preserved_cleanup'] = {preserved.reason: 1}
+        # 保全期里没有任何已过期的日期，继续扫描回执、恢复未结义务，不退役原件。
+        cutoff = -math.inf
     with _CONTROL_RETENTION_SCAN_LOCK:
         scan = _CONTROL_RETENTION_SCANS.pop(key, None)
         # 仅取到同一份证明的扫描者能接管轮转表；并行片不能共享可变游标。
@@ -560,7 +569,9 @@ def _scan_control_receipts(paths, directory, *, cutoff, max_entries, deadline, r
             resumed = scan.interrupted is not None
             item = scan.take()
             if item is None:
-                _publish_control_retention_proof(key, directory, scan, fence)
+                if preserved is None or preserved.resumes_at is not None:
+                    _publish_control_retention_proof(key, directory, scan, fence, now,
+                                                     preserved.resumes_at if preserved is not None else None)
                 return
             name, damaged = item
             if not name.endswith(".json") or not _CONTROL_OPERATION_ID.fullmatch(name[:-5]):
@@ -593,14 +604,14 @@ def _scan_control_receipts(paths, directory, *, cutoff, max_entries, deadline, r
             scan.close()
 
 
-def _publish_control_retention_proof(key, directory, scan, fence):
+def _publish_control_retention_proof(key, directory, scan, fence, now, held_until):
     if scan.blocked:
         return
     info = os.fstat(directory) if fence.native else directory.lstat()
     if _control_retention_stamp(info) != scan.stamp:
         return
     audit_after = time.monotonic() + 30.0 if scan.overflowed else scan.audit_after
-    proof = _ControlRetentionProof(scan.stamp, scan.oldest, audit_after, scan.recheck)
+    proof = _ControlRetentionProof(scan.stamp, scan.oldest, audit_after, now, held_until, scan.recheck)
     with _CONTROL_RETENTION_SCAN_LOCK:
         _CONTROL_RETENTION_PROOFS[key] = proof
         while len(_CONTROL_RETENTION_PROOFS) > _CONTROL_RETENTION_MAX_CURSORS:
@@ -608,7 +619,7 @@ def _publish_control_retention_proof(key, directory, scan, fence):
 
 
 # 目录变化、最早到龄或整轮复核到期均撤销证明。仅无复核项的静置目录可以完全跳过。
-def _control_retention_proven(paths, *, cutoff):
+def _control_retention_proven(paths, *, cutoff, now):
     key = paths.root
     with _CONTROL_RETENTION_SCAN_LOCK:
         proof = _CONTROL_RETENTION_PROOFS.get(key)
@@ -619,7 +630,9 @@ def _control_retention_proven(paths, *, cutoff):
         current = _control_retention_stamp(info) if stat.S_ISDIR(info.st_mode) else None
     except OSError:
         current = None
-    if current == proof.stamp and cutoff <= proof.oldest and time.monotonic() < proof.audit_after:
+    date_valid = (now < proof.held_until if proof.held_until is not None else cutoff <= proof.oldest)
+    if (current == proof.stamp and proof.sampled_at <= now <= proof.sampled_at + 2 * DAY_SECONDS
+            and date_valid and time.monotonic() < proof.audit_after):
         return proof
     with _CONTROL_RETENTION_SCAN_LOCK:
         if _CONTROL_RETENTION_PROOFS.get(key) is proof:
@@ -632,10 +645,11 @@ def control_retention_idle_seconds(paths, *, now, retention_days):
     if retention_days <= 0 or not isinstance(getattr(paths, "root", None), Path):
         return None
     cutoff = now - retention_days * 86400
-    proof = _control_retention_proven(paths, cutoff=cutoff)
+    proof = _control_retention_proven(paths, cutoff=cutoff, now=now)
     if proof is None or proof.recheck:
         return None
-    return max(0.0, min(proof.oldest - cutoff, proof.audit_after - time.monotonic()))
+    horizon = (proof.held_until - now if proof.held_until is not None else proof.oldest - cutoff)
+    return max(0.0, min(horizon, proof.audit_after - time.monotonic()))
 
 
 # LLM: S4-5g：整轮证明成立时直接返回空结果（budget_exhausted=False），车道据此进入空载退避；证明不成立走原整片逻辑，
@@ -652,7 +666,7 @@ def prune_terminal_control_operations(
         result["budget_exhausted"] = True
         return result
     # S4-5g：上一轮干净整轮证明仍成立（目录未变、还没有回执到龄）时本片无事可做，不重扫全部回执。
-    proof = _control_retention_proven(paths, cutoff=now - retention_days * 86400)
+    proof = _control_retention_proven(paths, cutoff=now - retention_days * 86400, now=now)
     if proof is not None and not proof.recheck:
         return result
     deadline = time.monotonic() + max_ms / 1000
@@ -667,7 +681,7 @@ def prune_terminal_control_operations(
         with _control_retention_fence(paths.root, native=native) as fence:
             if fence is None:
                 return result
-            _scan_control_receipts(paths, directory, cutoff=now - retention_days * 86400,
+            _scan_control_receipts(paths, directory, now=now, cutoff=now - retention_days * 86400,
                                    max_entries=max_entries, deadline=deadline, result=result, fence=fence, proof=proof)
     except (OSError, ValueError, TypeError, KeyError):
         pass  # 无法核验回执时结束本片，保留原件。

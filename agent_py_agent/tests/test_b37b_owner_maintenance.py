@@ -93,6 +93,9 @@ def test_quota_cooldown_arms_original_owner_timer_and_retries(owner_homes, monke
         daily_attempt = _marker(marker)["last_attempt_at"]
         quota_policy.write_text(json.dumps({**_marker(quota_policy), "max_disk_mb": 64}))
         seeded = owner_quota.reconcile_owner_quota_slice(quota_root, max_entries=1, max_ms=5000)
+        # 841 的基线复跑中两类 owner 的首个单项片都恰好收尾旧盘点；需要给定时器的是一个真正未完成的新盘点。
+        if seeded["complete"]:
+            seeded = owner_quota.reconcile_owner_quota_slice(quota_root, max_entries=1, max_ms=5000)
         assert seeded["complete"] is False
         assert owner_quota.owner_quota_reconcile_pending(quota_root, require_ledger=True)
 

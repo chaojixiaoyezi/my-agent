@@ -11,6 +11,7 @@ from contextlib import closing
 from pathlib import Path
 
 from ....common import hot_json, json_io
+from ....common.cleanup_calendar import preserved_cleanup
 from ....common.nofollow_fs import open_directory_beneath, read_bytes_beneath
 from ....memory_store.retention_scan_budget import (
     RETENTION_SCAN_SLICE_ENTRIES,
@@ -258,7 +259,8 @@ def retire_dispatch_logs_slice(folder, *, owner_home=None, now=None, max_entries
         return {**result, 'complete': True}
     max_entries = RETENTION_SCAN_SLICE_ENTRIES if max_entries is None else max_entries
     max_ms = RETENTION_SCAN_SLICE_MS if max_ms is None else max_ms
-    cutoff = (time.time() if now is None else now) - 30 * 86400
+    current = time.time() if now is None else now
+    cutoff = current - 30 * 86400
     cutoff_day = time.strftime("%Y-%m-%d", time.gmtime(cutoff))
     deadline = time.monotonic() + max_ms / 1000
     handle = json_io.path_thread_lock(folder)
@@ -271,6 +273,10 @@ def retire_dispatch_logs_slice(folder, *, owner_home=None, now=None, max_entries
             return {**result, 'complete': True}
         day_fd = None
         try:
+            preserved = preserved_cleanup(folder.parent, (f'.{folder.name}.retention-clock.json',), current,
+                                          max_bytes=_PROGRESS_MAX_BYTES)
+            if preserved is not None:
+                return {**result, 'complete': preserved.resumes_at is not None, 'preserved_cleanup': {preserved.reason: 1}}
             progress = _load_progress(folder, _directory_identity(descriptor))
             page_limit = _checkpoint_page_limit(descriptor)
             progressed = False

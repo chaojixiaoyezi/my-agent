@@ -226,8 +226,10 @@ def test_resumed_cursor_skips_processed_markers_and_resets_on_identity_change(tm
     progress = json.loads((folder / log_retention._PROGRESS_NAME).read_text())
     progress["identity"] = [0, 0]
     (folder / log_retention._PROGRESS_NAME).write_text(json.dumps(progress))
-    result = log_retention.retire_dispatch_logs_slice(folder, now=time.time() + 31 * DAY, max_entries=16,
-                                                      max_ms=60_000)
+    after_shutdown = time.time() + 31 * DAY
+    held = log_retention.retire_dispatch_logs_slice(folder, now=after_shutdown, max_entries=16, max_ms=60_000)
+    assert held['deleted'] == 0 and held['preserved_cleanup'] == {'clock_gap_preserved': 1}
+    result = log_retention.retire_dispatch_logs_slice(folder, now=after_shutdown + DAY, max_entries=16, max_ms=60_000)
     assert result["complete"] and result["deleted"] == 4
     assert sorted(seen) == [f"resume-{index:03d}.exit.json" for index in range(4)]
     assert not folder.joinpath(log_retention._PROGRESS_NAME).exists() and not shard.exists()

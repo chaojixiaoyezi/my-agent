@@ -3900,6 +3900,14 @@
       "description": "子进程并发估算可占有效内存的百分比上限（对应公式 min(C, floor(40% × M / rss_p95))）。"
     },
     {
+      "name": "DAY_SECONDS",
+      "file": "agent_py_agent/agent/common/cleanup_calendar.py",
+      "value": 86400,
+      "unit": "秒",
+      "category": "其它",
+      "description": "measured: 2026-12-23 UTC，841 本机合成回执和派工日志前跳 400 天时首片各多删 1 份；次日复查按 86,400 秒换算。"
+    },
+    {
       "name": "FILE_LOCK_RETRY_INTERVAL_SECONDS",
       "file": "agent_py_agent/agent/common/directory_lock.py",
       "value": 0.02,

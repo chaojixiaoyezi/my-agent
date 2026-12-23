@@ -574,6 +574,7 @@ def owner_retention_maintenance_at(
 
 
 def _owner_retention_schedule(home: Path, *, now, marker) -> tuple[float | None, str]:
+    from ..common.cleanup_calendar import cleanup_date
     from .owner_quota import owner_quota_reconcile_pending
 
     policy = read_json_object_report(
@@ -598,13 +599,9 @@ def _owner_retention_schedule(home: Path, *, now, marker) -> tuple[float | None,
     last_attempt = _timestamp(marker.get("last_attempt_at"))
     current = float(now if now is not None else time.time())
     last = max(last_attempt, _last_daily_cleanup_at(marker), _timestamp(marker.get('last_success_at')))
-    if last > current:
-        return current, 'clock_rollback'
-    # 现场前跳 400 天后首次维护移走 1 个任务和 42 份快照；约定超过两天只记时，次日才清。
-    if 0 < last < current - 2 * _DEFAULT_INTERVAL_SECONDS:
-        return current, 'clock_gap_preserved'
-    if last and marker.get('clock_gap_preserved_at') == last:
-        return max(current, last + _DEFAULT_INTERVAL_SECONDS), 'clock_resume'
+    due, reason = cleanup_date(last, marker.get('clock_gap_preserved_at'), current)
+    if reason != 'ordinary':
+        return due, reason
     if _storage_fence_lagging(marker):
         # 落后的storage快照是待偿欠账：立即到期，由完整维护丢弃旧续点并发表同轮快照，不等配额续片撞围栏。
         return current, ''
