@@ -126,6 +126,8 @@ def test_first_claim_still_yields_after_one_bounded_slice(tmp_path):
 
 def test_stalled_repair_fails_closed_after_one_slice(tmp_path, monkeypatch):
     fixture = _history_request(tmp_path)
+    with GatewayHistoryLedger(fixture.agent.conversation_store).connection() as conn:
+        conn.execute("DELETE FROM coverage_revision WHERE thread=?", (fixture.thread_id,))
     calls = []
     # 固定本次维护时钟，区分纯无进展故障和真实预算耗尽后的退避。
     fake_time = SimpleNamespace(monotonic=lambda: 0.0, time=time.time, time_ns=time.time_ns)
@@ -149,6 +151,8 @@ def test_stalled_repair_fails_closed_after_one_slice(tmp_path, monkeypatch):
 
 def test_repair_still_progressing_at_the_deadline_tells_the_user_to_continue(tmp_path, monkeypatch):
     fixture = _history_request(tmp_path)
+    with GatewayHistoryLedger(fixture.agent.conversation_store).connection() as conn:
+        conn.execute("DELETE FROM coverage_revision WHERE thread=?", (fixture.thread_id,))
     clock, calls = [0.0], []
 
     def advancing(self, conn, thread, *, progress=None):

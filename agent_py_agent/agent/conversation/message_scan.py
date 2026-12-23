@@ -101,8 +101,16 @@ def manifest_absent_in_settled_dir(path: Path) -> bool:
     return False
 
 
+_unsettled_manifest_dirs: dict[str, float] = {}
+
+
 def _note_manifest_absent(path: Path) -> None:
     parent = path.parent
+    dir_key = str(parent)
+    now_mono = time.monotonic()
+    retry_at = _unsettled_manifest_dirs.get(dir_key, 0.0)
+    if now_mono < retry_at:
+        return
     try:
         info = parent.lstat()
     except FileNotFoundError:  # absent: transcript directory not created yet
@@ -112,13 +120,17 @@ def _note_manifest_absent(path: Path) -> None:
         and cache_entry_trustworthy(info.st_mtime_ns)
         and cache_entry_trustworthy(info.st_ctime_ns)
     ):
+        _unsettled_manifest_dirs.pop(dir_key, None)
         _settled_absent_manifests.put(
             str(path.with_suffix(".manifest.json")),
             (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns),
         )
+    else:
+        _unsettled_manifest_dirs[dir_key] = now_mono + 0.25
 
 
 def invalidate_manifest_dir(path: Path) -> None:
+    _unsettled_manifest_dirs.pop(str(path.parent), None)
     _settled_absent_manifests.put(str(path.with_suffix(".manifest.json")), None)
 
 
@@ -503,7 +515,7 @@ def _scan_dedupe_tail(handle: BinaryIO, end: int, key: str, key_offsets: Ordered
     return existing
 
 
-_DEDUPE_FAMILY_NAME = "message_dedupe"
+_DEDUPE_SWITCH_META_KEY = "fc120.message_dedupe.switched"
 _switched_dedupe_owners: set[str] = set()
 _reconciled_dedupe_owners: set[str] = set()
 _dedupe_close_hook_registered = False
@@ -540,14 +552,14 @@ def is_owner_message_dedupe_marked(owner_root: Path) -> bool:
         return False
     with kept_files._borrow_read_connection(owner_root, "user", writable_hint=False) as conn:
         has_table = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_families' LIMIT 1"
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata' LIMIT 1"
         ).fetchone()
         if has_table is None:
             return False
         row = conn.execute(
-            "SELECT enabled FROM kept_families WHERE family=?", (_DEDUPE_FAMILY_NAME,),
+            "SELECT value FROM metadata WHERE key=?", (_DEDUPE_SWITCH_META_KEY,),
         ).fetchone()
-        marked = row is not None and int(row[0]) == 1
+        marked = row is not None and str(row[0]) == "1"
     if marked:
         _switched_dedupe_owners.add(key)
     return marked
@@ -734,9 +746,9 @@ def switch_owner_message_dedupe(owner_root: Path, *, crash_hook=None) -> int:
     already_marked = False
     with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
         row = conn.execute(
-            "SELECT enabled FROM kept_families WHERE family=?", (_DEDUPE_FAMILY_NAME,),
+            "SELECT value FROM metadata WHERE key=?", (_DEDUPE_SWITCH_META_KEY,),
         ).fetchone()
-        if row is not None and int(row[0]) == 1:
+        if row is not None and str(row[0]) == "1":
             already_marked = True
         else:
             for tkey, _db_file, snap in snapshots:
@@ -745,12 +757,8 @@ def switch_owner_message_dedupe(owner_root: Path, *, crash_hook=None) -> int:
             if crash_hook is not None:
                 crash_hook("after_import")
             conn.execute(
-                """INSERT INTO kept_families(family, enabled, changes)
-                   VALUES (?, 1, ?)
-                   ON CONFLICT(family) DO UPDATE SET
-                       enabled = 1,
-                       changes = kept_families.changes + excluded.changes""",
-                (_DEDUPE_FAMILY_NAME, len(snapshots)),
+                "INSERT OR REPLACE INTO metadata(key, value) VALUES (?, '1')",
+                (_DEDUPE_SWITCH_META_KEY,),
             )
     _switched_dedupe_owners.add(key)
     if already_marked:
@@ -784,7 +792,7 @@ def _reconcile_owner_message_dedupe(owner_root: Path) -> None:
             _unlink_legacy_dedupe_db(db_file)
 
 
-def ensure_owner_message_dedupe(owner_root: Path) -> bool:
+def ensure_owner_message_dedupe(owner_root: Path, *, for_write: bool = True) -> bool:
     from ..user_space import kept_files
 
     _register_dedupe_close_hook()
@@ -799,6 +807,8 @@ def ensure_owner_message_dedupe(owner_root: Path) -> bool:
         return True
     if not kept_files.is_writable_process():
         return False
+    if not for_write and not _iter_owner_legacy_dedupe_dbs(owner_root):
+        return True
     switch_owner_message_dedupe(owner_root)
     return True
 
@@ -811,7 +821,7 @@ def owner_message_write_transaction(path: Path, *, durable: bool = False):
         yield None
         return
     owner_root, _transcript_key = resolved
-    if not ensure_owner_message_dedupe(owner_root):
+    if not ensure_owner_message_dedupe(owner_root, for_write=True):
         yield None
         return
     from ..user_space import kept_files
@@ -820,11 +830,11 @@ def owner_message_write_transaction(path: Path, *, durable: bool = False):
         yield conn
 
 
-def _active_owner_dedupe_target(path: Path) -> tuple[Path, str] | None:
+def _active_owner_dedupe_target(path: Path, *, for_write: bool = False) -> tuple[Path, str] | None:
     resolved = resolve_transcript_owner_dedupe(path)
     if resolved is None:
         return None
-    if not ensure_owner_message_dedupe(resolved[0]):
+    if not ensure_owner_message_dedupe(resolved[0], for_write=for_write):
         return None
     return resolved
 
@@ -875,7 +885,7 @@ def _hot_dedupe_db(path: Path, *, create=False, read_only=False):
 
     if not _plain_hot_source(_path_generation(path)):
         raise OSError("热消息源必须是普通单链接文件")
-    target = _active_owner_dedupe_target(path)
+    target = _active_owner_dedupe_target(path, for_write=not read_only)
     if target is not None:
         from ..user_space import kept_files
 
@@ -1129,6 +1139,14 @@ def _rotation_generation(conn, source, layout):
             or not _valid_rotation_token(record[0])):
         return None, None
     return record[:2]
+
+
+def cached_append_rotation_token(path: Path, after_source, manifest) -> str | None:
+    layout = manifest.get("rotation_id") if manifest else None
+    fence = _HOT_APPEND_GENERATIONS.get((os.path.abspath(path), layout))
+    if fence is not None and fence.source == after_source and _valid_rotation_token(fence.lineage):
+        return fence.lineage
+    return None
 
 
 def transcript_coverage_generation(path: Path, identity: str, stamp: str) -> tuple[str, str | None] | None:
@@ -1465,7 +1483,7 @@ def _rebuild_hot_dedupe(path, handle, source, start, end, rows):
         with locked_transcript_path(path):
             if _optional_hot_source(path) != source or _descriptor_generation(handle) != source:
                 return False
-            target = _active_owner_dedupe_target(path)
+            target = _active_owner_dedupe_target(path, for_write=True)
             if target is not None:
                 from ..user_space import kept_files
 
@@ -1551,7 +1569,7 @@ def _reset_dedupe_slot(conn, slot):
 
 def _advance_hot_dedupe(path, before, after, key, address, layout):
     try:
-        target = _active_owner_dedupe_target(path)
+        target = _active_owner_dedupe_target(path, for_write=True)
         if target is not None:
             from ..user_space import kept_files
 
@@ -2074,13 +2092,13 @@ def _frontier_checkpoint(path, key, handle, fence, slot, *, progress=None, inval
             if (current.manifest_stamp != fence.manifest_stamp
                     or not current.accepts(fence.source, fence.lineage)):
                 return None
-            target = _active_owner_dedupe_target(path)
+            read_only = progress is None and invalidate is None
+            target = _active_owner_dedupe_target(path, for_write=not read_only)
             if target is not None:
                 from ..user_space import kept_files
 
                 owner_root, tkey = target
                 kind = f"frontier:{int(slot)}"
-                read_only = progress is None and invalidate is None
                 if read_only:
                     db_path = kept_files.db_path_for_root(owner_root, "user")
                     if not os.path.exists(db_path):
@@ -2877,7 +2895,7 @@ def rotate_committed_transcript(
                 and old_source[:2] == (old_stat.st_dev, old_stat.st_ino)
                 and rotated[:3] == (new_stat.st_dev, new_stat.st_ino, len(tail))
                 and old_source[2] == cut + len(tail)):
-            target = _active_owner_dedupe_target(path)
+            target = _active_owner_dedupe_target(path, for_write=True)
             if target is not None:
                 from ..user_space import kept_files
 

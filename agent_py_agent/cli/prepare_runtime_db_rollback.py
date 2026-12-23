@@ -707,26 +707,37 @@ def _prepare_rollback(args, budget) -> dict:
         if root is not None:
             _ROLLBACK_SEGMENT_HANDLERS[lane](root, receipt, apply=apply)
     if receipt["state"] in allowed_states:
+        from ..agent.gateway_parts.history_ledger import (
+            count_gateway_history_repairs_for_1208,
+            export_gateway_history_for_1208,
+        )
         from ..agent.user_space import kept_files
 
         owner_rows, owner_fams = kept_files.count_kept_state(owner_home, scope="user")
+        gw_hist_repairs = count_gateway_history_repairs_for_1208(owner_home)
         gw_rows, gw_fams = (
             kept_files.count_kept_state(gateway_root, scope="gateway")
             if gateway_root is not None
             else (0, 0)
         )
-        if owner_rows or owner_fams or gw_rows or gw_fams:
+        if owner_rows or owner_fams or gw_hist_repairs or gw_rows or gw_fams:
             if apply:
                 gw_written = (
                     kept_files.export_all(gateway_root, scope="gateway")
                     if gateway_root is not None and (gw_rows or gw_fams)
                     else []
                 )
-                owner_written = (
+                gw_hist_written = (
+                    export_gateway_history_for_1208(owner_home)
+                    if gw_hist_repairs
+                    else []
+                )
+                kept_owner_written = (
                     kept_files.export_all(owner_home, scope="user")
                     if (owner_rows or owner_fams)
                     else []
                 )
+                owner_written = [*gw_hist_written, *kept_owner_written]
                 receipt["effect_outcome"] = "committed"
                 receipt["kept_files"] = {
                     "owner_exported": len(owner_written),
@@ -736,7 +747,7 @@ def _prepare_rollback(args, budget) -> dict:
                 if receipt["state"] == "ready":
                     receipt["state"] = "preview"
                 receipt["kept_files"] = {
-                    "owner_rows": owner_rows,
+                    "owner_rows": owner_rows + gw_hist_repairs,
                     "gateway_rows": gw_rows,
                 }
     if args.skip_gateway and receipt["state"] in allowed_states:

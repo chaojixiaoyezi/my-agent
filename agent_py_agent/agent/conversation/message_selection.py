@@ -391,9 +391,9 @@ def note_appended_position_row(before_source, after_source, raw: bytes, row_dige
             _POSITION_CACHE.move_to_end(identity)
 
 
-def cached_recent_projection(path: Path, limit: int, project):
+def cached_recent_projection(path: Path, limit: int, project, *, manifest_known_absent: bool = False):
     """若同句/本进程刚核验过完整热转写本且末端行内容已在轻量预算内，直接投影而不再重开文件。"""
-    if not manifest_absent_in_settled_dir(path):
+    if not manifest_known_absent and not manifest_absent_in_settled_dir(path):
         if transcript_manifest(path) is not None:
             return None
     try:

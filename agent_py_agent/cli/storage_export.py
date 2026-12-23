@@ -933,6 +933,10 @@ def rollback(args, *, prefix=None, expected=None):
             fence.check()
 
         batch.restore_memory_migration_backups(roots, check_backup_handoff)
+        from ..agent.gateway_parts.history_ledger import (
+            export_gateway_history_for_1208,
+            inspect_owner_rollback_export_readonly,
+        )
         from ..agent.runtime_db.offline_generation_adoption import discover_runtime_db_targets
         from ..agent.user_space import kept_files
 
@@ -953,7 +957,11 @@ def rollback(args, *, prefix=None, expected=None):
                     continue
                 seen_owners.add(owner_key)
                 check_backup_handoff()
-                if kept_files.count_kept_state(db_target.owner_home, scope="user") != (0, 0):
+                repairs_due, has_kept = inspect_owner_rollback_export_readonly(db_target.owner_home)
+                if repairs_due > 0:
+                    export_gateway_history_for_1208(db_target.owner_home)
+                    kept_exported = True
+                if has_kept:
                     kept_files.export_all(db_target.owner_home, scope="user")
                     kept_exported = True
         try:

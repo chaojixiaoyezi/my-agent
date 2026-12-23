@@ -38,6 +38,7 @@ from .message_scan import (
     _note_manifest_absent,
     _settled_hot_source,
     _source_generation,
+    cached_append_rotation_token,
     cold_message_lookup,
     complete_message_offset,
     locked_transcript_path,
@@ -562,7 +563,7 @@ def _append_entry_single_open(
     manifest=None,
     dedupe_key_checked: str = "",
     before_write: Callable[[], None] | None = None,
-) -> None:
+) -> tuple:
     """单次 os.open(O_APPEND) + 单次 os.write + close 追加完整 LF 行；原写本不要求落盘，仅修补残尾时 fsync。"""
     raw = (json.dumps(entry.to_dict(), ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
     if os.name == "nt" and path.is_symlink():
@@ -599,7 +600,7 @@ def _append_entry_single_open(
         record_direct_message_append(
             path, None, after_source, raw, entry, manifest=manifest, dedupe_key_checked=dedupe_key_checked,
         )
-        return
+        return after_source
 
     if expected_hot is not _EXPECTED_UNSET:
         flags = os.O_RDWR | os.O_APPEND | _O_NOFOLLOW | _O_BINARY
@@ -677,6 +678,7 @@ def _append_entry_single_open(
     record_direct_message_append(
         path, before_source, after_source, raw, entry, manifest=manifest, dedupe_key_checked=dedupe_key_checked,
     )
+    return after_source
 
 
 def _normalize_history_revision(revision: tuple | list) -> tuple:
@@ -751,10 +753,12 @@ class MessageStore:
                 expected_hot = expected[1]
                 manifest = recover_transcript_transition(path) if manifest_id is not None else None
             else:
-                manifest = recover_transcript_transition(path)
+                manifest_id = _manifest_revision_identity(path)
+                manifest = recover_transcript_transition(path) if manifest_id is not None else None
             entry = self._append_unlocked(
                 request,
                 manifest=manifest,
+                manifest_id=manifest_id,
                 expected_hot=expected_hot,
                 after_append_in_tx=after_append_in_tx,
             )
@@ -775,11 +779,12 @@ class MessageStore:
         request: dict,
         *,
         manifest=None,
+        manifest_id=_EXPECTED_UNSET,
         dedupe_key_checked="",
         expected_hot=_EXPECTED_UNSET,
         in_owner_tx: bool = False,
         defer_activity: bool = False,
-        after_append_in_tx: Callable[[MessageLogEntry], None] | None = None,
+        after_append_in_tx: Callable[..., None] | None = None,
     ) -> MessageLogEntry:
         request = _sanitize_message_request_for_turn(self.storage.root, request)
         thread_id = str(request.get("thread_id") or "")
@@ -817,7 +822,7 @@ class MessageStore:
             mark_activity()
         tx_scope = nullcontext() if in_owner_tx else owner_message_write_transaction(path, durable=False)
         with tx_scope:
-            _append_entry_single_open(
+            after_source = _append_entry_single_open(
                 path,
                 entry,
                 expected_hot=expected_hot,
@@ -825,7 +830,19 @@ class MessageStore:
                 dedupe_key_checked=dedupe_key_checked,
             )
             if after_append_in_tx is not None:
-                after_append_in_tx(entry)
+                resolved_manifest_id = (
+                    _manifest_revision_identity(path) if manifest_id is _EXPECTED_UNSET else manifest_id
+                )
+                post_revision = (resolved_manifest_id, (*after_source[:5], after_source[-1]))
+                hot_base = manifest["hot_base"] if manifest else 0
+                chain_sha = manifest.get("chain_sha256", "") if manifest else ""
+                post_snapshot = (
+                    json.dumps([after_source[0], after_source[1], hot_base, chain_sha]),
+                    hot_base + after_source[2],
+                    json.dumps(list(after_source[2:5])),
+                )
+                rot_token = cached_append_rotation_token(path, after_source, manifest)
+                after_append_in_tx(entry, post_revision, post_snapshot, rot_token)
         if entry.role != "user" and not defer_activity:
             mark_activity()
         return entry
@@ -1031,7 +1048,7 @@ class MessageStore:
         if manifest is not None:
             rows, errors = self._recent_report(path, thread_id, limit=limit, segmented=True, manifest=manifest)
             return [project(entry) for entry in reversed(rows)], errors
-        cached = cached_recent_projection(path, limit, project)
+        cached = cached_recent_projection(path, limit, project, manifest_known_absent=True)
         if cached is not None:
             return cached
         if not path.exists():

@@ -337,3 +337,310 @@ def test_cross_process_append_once_and_revision_cas_without_lock_files(tmp_path)
     assert len(store.messages.recent(thread.thread_id, limit=10)) == 2
     assert not list(path.parent.glob("*.lock"))
     assert not list(path.parent.glob(".*.dedupe.sqlite3*"))
+
+
+@pytest.mark.parametrize(
+    "owner_rel",
+    [
+        ("owners", "local", "main"),
+        ("owners", "providers", "feishu", "users", "ou_gw_turn_1"),
+    ],
+)
+def test_gateway_turn_uses_runtime_db_same_tx_zero_new_sidecars_and_bounded_calls(tmp_path, owner_rel):
+    import os
+    import sqlite3
+    from contextlib import closing
+    from pathlib import Path
+    from types import SimpleNamespace
+    from agent_py_agent.agent.conversation import ConversationStore
+    from agent_py_agent.agent.gateway_parts import request_context, request_history
+    from agent_py_agent.agent.gateway_parts.history_ledger import GatewayHistoryLedger
+    from agent_py_agent.agent.local_storage import LocalStore
+    from agent_py_agent.tests.kept_helpers import kept_exists, kept_paths
+
+    owner_root = tmp_path.joinpath(*owner_rel)
+    conv_root = owner_root / "conversations"
+    store = ConversationStore(conv_root)
+    thread = store.threads.get_or_create({"canonical_user_id": owner_rel[-1]})
+    local = LocalStore(owner_root / "local.db", enable_fts=False)
+    agent = SimpleNamespace(conversation_store=store, local_store=local)
+    path = store.storage.message_path(thread.thread_id)
+    ledger = GatewayHistoryLedger(store)
+    assert ledger.uses_runtime_db
+
+    # 首轮预热建立会话文件与 runtime.db
+    rev0 = store.messages.history_revision(thread.thread_id)
+    ctx0 = SimpleNamespace(
+        thread_id=thread.thread_id,
+        history_revision=rev0,
+        history_repair_progress={"legacy_complete": True, "legacy_source_stamp": None},
+        learning_source=None,
+    )
+    assert request_history.append_gateway_conversation_message(
+        agent, {"metadata": {"message_id": "m-u0"}}, ctx0,
+        request_id="req-0", role="user", content="首轮提问", defer_index_pending=True,
+    )
+    assert request_history.append_gateway_conversation_message(
+        agent, {}, ctx0, request_id="req-0", role="assistant", content="首轮回答",
+    )
+    settle_files([path.parent])
+
+    before_files = sorted(p.relative_to(owner_root) for p in owner_root.rglob("*") if p.is_file())
+
+    # 计量稳态第二轮：准备核验 + 用户追加 + 助手追加 + 同轮产物投影
+    msg_calls = []
+    real_open = os.open
+    real_stat = os.stat
+    real_lstat = os.lstat
+    tracked_prefix = str(conv_root / "messages")
+
+    def wrap_open(target, *args, **kwargs):
+        if str(target).startswith(tracked_prefix) or ".gateway-history" in str(target):
+            msg_calls.append(("open", Path(target).name))
+        return real_open(target, *args, **kwargs)
+
+    def wrap_stat(target, *args, **kwargs):
+        if isinstance(target, (str, os.PathLike)) and (
+            str(target).startswith(tracked_prefix) or ".gateway-history" in str(target)
+        ):
+            msg_calls.append(("stat", Path(target).name))
+        return real_stat(target, *args, **kwargs)
+
+    def wrap_lstat(target, *args, **kwargs):
+        if isinstance(target, (str, os.PathLike)) and (
+            str(target).startswith(tracked_prefix) or ".gateway-history" in str(target)
+        ):
+            msg_calls.append(("lstat", Path(target).name))
+        return real_lstat(target, *args, **kwargs)
+
+    with (
+        patch.object(os, "open", side_effect=wrap_open),
+        patch.object(os, "stat", side_effect=wrap_stat),
+        patch.object(os, "lstat", side_effect=wrap_lstat),
+    ):
+        rev1 = store.messages.history_revision(thread.thread_id)
+        ctx1 = SimpleNamespace(
+            thread_id=thread.thread_id,
+            history_revision=rev1,
+            history_repair_progress={"legacy_complete": True, "legacy_source_stamp": None},
+            learning_source=None,
+        )
+        prep = request_history.verify_gateway_history_preparation(agent, {}, ctx1)
+        assert prep["status"] == "ready"
+        assert request_history.append_gateway_conversation_message(
+            agent, {"metadata": {"message_id": "m-u1"}}, ctx1,
+            request_id="req-1", role="user", content="第二轮提问", defer_index_pending=True,
+        )
+        assert request_history.append_gateway_conversation_message(
+            agent,
+            {},
+            ctx1,
+            request_id="req-1",
+            role="assistant",
+            content="第二轮回答",
+            delivery_artifacts=[{"artifact_id": "a1", "path": "/tmp/a1.txt", "ok": True}],
+        )
+        # 同一轮刚核验完快照后读取近期产物投影不重开消息文件
+        from agent_py_agent.agent.conversation.message_selection import select_message_snapshot
+
+        snap = select_message_snapshot(store.messages, thread.thread_id)
+        assert len(snap) == 4
+        jsonl_opens_before = [item for item in msg_calls if item == ("open", path.name)]
+        manifest_opens_before = len([item for item in msg_calls if item == ("open", path.with_suffix(".manifest.json").name)])
+        artifacts = request_history.gateway_recent_artifacts(agent, thread.thread_id, "req-2", [])
+        jsonl_opens_after = [item for item in msg_calls if item == ("open", path.name)]
+        manifest_opens_after = len([item for item in msg_calls if item == ("open", path.with_suffix(".manifest.json").name)])
+        assert len(artifacts) == 1
+        assert jsonl_opens_after == jsonl_opens_before
+        assert manifest_opens_after - manifest_opens_before <= 1
+
+    after_files = sorted(p.relative_to(owner_root) for p in owner_root.rglob("*") if p.is_file())
+    assert after_files == before_files
+    assert not kept_exists(conv_root / ".gateway-history.sqlite3")
+    assert not kept_paths(path.parent, "*.lock")
+    assert not kept_paths(path.parent, ".*.dedupe.sqlite3*")
+    assert not any(".gateway-history" in name for _, name in msg_calls)
+    assert len(msg_calls) <= 25, msg_calls
+    assert request_context.history_repair_status(store, thread.thread_id)["status"] == "ready"
+
+    with closing(sqlite3.connect(owner_root / "runtime.db")) as conn:
+        fact_count = conn.execute(
+            "SELECT COUNT(*) FROM gateway_history_facts WHERE conv_scope='conversations' AND thread=?",
+            (thread.thread_id,),
+        ).fetchone()[0]
+    assert fact_count == 4
+
+
+def test_crash_after_jsonl_append_before_runtime_db_commit_never_loses_or_duplicates(tmp_path):
+    from types import SimpleNamespace
+    from agent_py_agent.agent.conversation import ConversationStore
+    from agent_py_agent.agent.gateway_parts import request_history
+    from agent_py_agent.agent.gateway_parts.history_ledger import GatewayHistoryLedger
+    from agent_py_agent.agent.local_storage import LocalStore
+
+    owner_root = tmp_path / "owners" / "local" / "main"
+    store = ConversationStore(owner_root / "conversations")
+    thread = store.threads.get_or_create({"canonical_user_id": "main"})
+    agent = SimpleNamespace(
+        conversation_store=store,
+        local_store=LocalStore(owner_root / "local.db", enable_fts=False),
+    )
+    ledger = GatewayHistoryLedger(store)
+
+    # 模拟：正文已单次 O_APPEND 写入规范 .jsonl，但在同一个 runtime.db 事务提交前进程被强杀回滚
+    def crash_before_tx_commit(*_args):
+        raise RuntimeError("killed_before_runtime_db_commit")
+
+    with pytest.raises(RuntimeError, match="killed_before_runtime_db_commit"):
+        store.messages.append(
+            {
+                "thread_id": thread.thread_id,
+                "role": "user",
+                "content": "只落了正文的一句",
+                "channel_message_id": "cm-1",
+                "metadata": {"conversation_request_id": "req-crash", "gateway_request_id": "req-crash"},
+            },
+            after_append_in_tx=crash_before_tx_commit,
+        )
+
+    # 规范文本文件是唯一权威：消息不能丢；重试同一请求时追平规范文件并判重，绝不写两遍
+    assert len(store.messages.recent(thread.thread_id, limit=10)) == 1
+    ctx = SimpleNamespace(
+        thread_id=thread.thread_id,
+        history_revision=None,
+        history_repair_progress={},
+        learning_source=None,
+    )
+    assert request_history.append_gateway_conversation_message(
+        agent, {"metadata": {"message_id": "cm-1"}}, ctx,
+        request_id="req-crash", role="user", content="只落了正文的一句",
+    )
+    rows = store.messages.recent(thread.thread_id, limit=10)
+    assert [row.content for row in rows] == ["只落了正文的一句"]
+    with ledger.read_connection() as ro_conn:
+        assert ledger.matches(
+            ro_conn, thread.thread_id, role="user", request_id="req-crash",
+            channel_message_id="cm-1", assistant_part_id="",
+        )
+
+
+@pytest.mark.parametrize("cutpoint", ["after_import", "before_unlink"])
+def test_gateway_history_repairs_survive_mid_switch_kill_and_export_back_to_1208(tmp_path, cutpoint):
+    import json
+    import sqlite3
+    import subprocess
+    import sys
+    from contextlib import closing
+    from pathlib import Path
+    from agent_py_agent.agent.conversation import ConversationStore
+    from agent_py_agent.agent.gateway_parts import history_ledger, request_history
+    from agent_py_agent.agent.gateway_parts.history_ledger import (
+        GatewayHistoryLedger,
+        _prepare_history_schema,
+    )
+    from agent_py_agent.agent.user_space import kept_files
+    from agent_py_agent.cli import prepare_runtime_db_rollback
+
+    owner_root = tmp_path / "owners" / "providers" / "feishu" / "users" / "ou_repair_1208"
+    conv_root = owner_root / "conversations"
+    with kept_files.writable_process_scope(False):
+        store = ConversationStore(conv_root)
+        thread = store.threads.get_or_create({"canonical_user_id": "ou_repair_1208"})
+        first = store.messages.append({"thread_id": thread.thread_id, "role": "user", "content": "已落盘首句"})
+
+    # 构造旧版 .gateway-history.sqlite3，内含两条尚未写回正文的唯一证据 repairs
+    legacy_ledger_path = conv_root / ".gateway-history.sqlite3"
+    with closing(sqlite3.connect(legacy_ledger_path)) as conn:
+        _prepare_history_schema(conn, empty_birth=True)
+        with conn:
+            for idx, text in enumerate(("未写回正文-1", "未写回正文-2"), start=1):
+                payload = {
+                    "thread_id": thread.thread_id,
+                    "role": "assistant",
+                    "content": text,
+                    "channel": "feishu",
+                    "channel_message_id": "",
+                    "metadata": {
+                        "conversation_request_id": f"req-rep-{idx}",
+                        "gateway_request_id": f"req-rep-{idx}",
+                        "assistant_part_id": "final",
+                        "repair": True,
+                        "gateway_repair_queued_at_ns": 1000 + idx,
+                    },
+                }
+                conn.execute(
+                    "INSERT INTO repairs(source,thread,request,final,queued,payload) VALUES(?,?,?,?,?,?)",
+                    (f"rep-{idx}.json", thread.thread_id, f"req-rep-{idx}", 1, 1000 + idx, json.dumps(payload, ensure_ascii=False)),
+                )
+
+    def simulate_kill(stage: str) -> None:
+        if stage == cutpoint:
+            raise RuntimeError(f"gw_killed_{stage}")
+
+    kept_files.close_connections()
+    with pytest.raises(RuntimeError, match=f"gw_killed_{cutpoint}"):
+        history_ledger.switch_owner_gateway_history(owner_root, crash_hook=simulate_kill)
+    assert legacy_ledger_path.exists()
+
+    # 重启恢复完成切换：两条 repairs 完整进入 runtime.db，旧 .gateway-history.sqlite3 被移除
+    kept_files.close_connections()
+    store = ConversationStore(conv_root)
+    ledger = GatewayHistoryLedger(store)
+    with ledger.read_connection() as ro_conn:
+        queued = ro_conn.execute(
+            "SELECT source FROM repairs WHERE thread=? ORDER BY queued,id", (thread.thread_id,),
+        ).fetchall()
+    assert queued == [("rep-1.json",), ("rep-2.json",)]
+    assert not legacy_ledger_path.exists()
+
+    # 执行回退导出命令，并用真实 1208 源码子进程验证能直接读取并消费导回的 repairs 写回正文！
+    kept_files.close_connections()
+    rc = prepare_runtime_db_rollback.main(["--owner-home", str(owner_root), "--skip-gateway", "--apply"])
+    assert rc == 0
+    assert legacy_ledger_path.is_file()
+
+    rel1208 = next(
+        (cand for cand in (Path("/content/w/rel1208"), Path("/private/tmp/xh/1208src")) if cand.is_dir()),
+        None,
+    )
+    assert rel1208 is not None, "1208 source tree is required on test host"
+    verify_1208 = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "from agent_py_agent.agent.conversation import ConversationStore\n"
+        "from agent_py_agent.agent.gateway_parts import history_ledger, request_history\n"
+        "assert Path(history_ledger.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve())\n"
+        "store = ConversationStore(Path(sys.argv[2]))\n"
+        "tid = sys.argv[3]\n"
+        "ledger = history_ledger.GatewayHistoryLedger(store)\n"
+        "with ledger.connection() as conn:\n"
+        "    cnt = conn.execute('SELECT COUNT(*) FROM repairs WHERE thread=?', (tid,)).fetchone()[0]\n"
+        "assert cnt == 2, cnt\n"
+        "errs = []\n"
+        "request_history.repair_gateway_conversation_messages(store, tid, errs)\n"
+        "assert not errs, errs\n"
+        "rows = [r.content for r in store.messages.recent(tid, limit=10)]\n"
+        "print(json.dumps(rows, ensure_ascii=False))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", verify_1208, str(rel1208), str(conv_root), thread.thread_id],
+        cwd=rel1208, capture_output=True, text=True, timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == [first.content, "未写回正文-1", "未写回正文-2"]
+
+    # 再次升级回当前版本：重新接管 1208 更新后的 .gateway-history.sqlite3 并删掉旧小库
+    kept_files.declare_writable_process()
+    kept_files.close_connections()
+    store_reup = ConversationStore(conv_root)
+    ledger_reup = GatewayHistoryLedger(store_reup)
+    with ledger_reup.read_connection() as ro_conn:
+        assert ledger_reup.matches(
+            ro_conn, thread.thread_id, role="assistant", request_id="req-rep-2",
+            channel_message_id="", assistant_part_id="final",
+        )
+    assert not legacy_ledger_path.exists()
+    assert [r.content for r in store_reup.messages.recent(thread.thread_id, limit=10)] == [
+        first.content, "未写回正文-1", "未写回正文-2",
+    ]
