@@ -38,6 +38,8 @@ _CONNECTIONS = _ThreadConnections()
 # 只有本进程发表或清理恢复意图时才换令牌。跨进程变化在下一次唤醒重新取样。
 _INTENT_REVISION = object()
 _HELD_CONNECTIONS = {}
+# 与实际登记同锁增减，最后一次确认物理关闭时摘掉，不能为单库清退遍历所有用户。
+_HELD_PATH_COUNTS: Counter[Path] = Counter()
 _HELD_FEED = GaugeFeed()
 _HELD_LOCK = threading.Lock()
 # 本进程正被某个线程独占的库 -> (进程号, 线程)：代次锁 EX 或换库门。代次锁只排除取了 SH 的连接，不取 SH 的短连接在
@@ -120,7 +122,9 @@ def _after_fork():
     global _HELD_FEED, _HELD_LOCK, _PARKED, _PARKED_BY_PATH, _PARKED_PATH_COUNTS
     global _PARKED_LRU, _PARKED_LOCK, _UNCLOSED_PARKED, _UNCLOSED_RETIREMENT_CURSOR
     global _EXCLUSIVE_PATHS, _UNGATED_OPENINGS, _READER_USERS, _OPENING_READERS
+    global _HELD_PATH_COUNTS, _PARKED_EPOCHS
     _HELD_LOCK = threading.Lock()
+    _HELD_PATH_COUNTS, _PARKED_EPOCHS = Counter(), {}
     _HELD_FEED = GaugeFeed()
     _EXCLUSIVE_PATHS, _UNGATED_OPENINGS, _READER_USERS = {}, Counter(), Counter()
     _OPENING_READERS = Counter()
@@ -792,6 +796,7 @@ def _register_runtime_connection(path, conn, guard, capacity, *, idle=False, rea
     # 线程退出不是物理关闭证明，未确认的连接及容量保留。
     with _HELD_LOCK:
         _HELD_CONNECTIONS[(record["pid"], id(conn))] = record
+        _HELD_PATH_COUNTS[record["path"]] += 1
         _note_held_locked(record)
     return conn
 
@@ -831,7 +836,11 @@ def mark_runtime_connection_idle(conn, idle, detach=None):
 
 def _release_confirmed_runtime_connection(record) -> None:
     with _HELD_LOCK:
-        _HELD_CONNECTIONS.pop((record["pid"], id(record["conn"])), None)
+        if _HELD_CONNECTIONS.pop((record["pid"], id(record["conn"])), None) is not None:
+            path = record["path"]
+            _HELD_PATH_COUNTS[path] -= 1
+            if not _HELD_PATH_COUNTS[path]:
+                del _HELD_PATH_COUNTS[path]
         _HELD_FEED.set(id(record["conn"]), None)
     try:
         record["guard"].__exit__(None, None, None)
@@ -1238,11 +1247,9 @@ def retire_parked_runtime_connections(path, *, damaged: bool = False) -> int:
 def _prune_parked_epoch(path) -> None:
     if path not in _PARKED_EPOCHS:
         return
-    pid = os.getpid()
     with _HELD_LOCK:
-        live = any(record["path"] == path and record["pid"] == pid for record in _HELD_CONNECTIONS.values())
-    if live:
-        return
+        if path in _HELD_PATH_COUNTS:
+            return
     with _PARKED_LOCK:
         if path not in _PARKED_PATH_COUNTS and path not in _OPENING_READERS:
             _PARKED_EPOCHS.pop(path, None)

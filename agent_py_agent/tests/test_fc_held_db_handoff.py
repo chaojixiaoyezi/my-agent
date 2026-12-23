@@ -147,3 +147,20 @@ def test_long_request_write_pool_after_external_intent(database):
         with pytest.raises(guard.RuntimeDatabaseRecoveryRequired, match="connection_generation_conflict"):
             with private_projection_connection(database):
                 pytest.fail("写池借用时必须重查外进程的意图")
+
+
+def test_per_database_epoch_cleanup_does_not_scan_other_owners(database, monkeypatch):
+    scans = []
+
+    class Registry(dict):
+        def values(self):
+            scans.append(len(self))
+            return super().values()
+
+    monkeypatch.setattr(guard, "_HELD_CONNECTIONS", Registry(guard._HELD_CONNECTIONS))
+    with sqlite_connection_scope(True):
+        with reader.readonly_sqlite_connection(database) as db:
+            assert db.execute("PRAGMA user_version").fetchone() == (7,)
+    assert database not in guard._PARKED_EPOCHS
+    assert database not in guard._HELD_PATH_COUNTS
+    assert len(scans) == 0
