@@ -12,7 +12,7 @@ import sqlite3
 import tempfile
 from pathlib import Path
 
-from ..collaboration.history_index import CollaborationHistoryIndex
+from ..collaboration.history_index import install_legacy_history_schema
 from ..io.sqlite_pool import invalidate as invalidate_sqlite_pool
 from . import kept_files
 
@@ -80,10 +80,10 @@ def export_collaboration_history_index(
             dest_file = _resolve_root_dest(dest_root, rk)
             dest_file.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix=".export-col-", dir=str(dest_file.parent)) as scratch:
-                scratch_dir = Path(scratch)
-                legacy_idx = CollaborationHistoryIndex(scratch_dir)
+                scratch_file = Path(scratch) / ".history-index.sqlite3"
                 try:
-                    with legacy_idx.connect() as dst:
+                    with closing(sqlite3.connect(str(scratch_file))) as dst:
+                        install_legacy_history_schema(dst)
                         for src_table, dst_table in _COL_TABLES:
                             dst.execute(f"DELETE FROM {dst_table}")
                             src_cols = [row[1] for row in src.execute(f"PRAGMA table_info({src_table})").fetchall()]
@@ -105,15 +105,14 @@ def export_collaboration_history_index(
                                     f"INSERT OR REPLACE INTO {dst_table}({col_list}) VALUES ({marks})",
                                     rows,
                                 )
-                    invalidate_sqlite_pool(legacy_idx.path)
-                    with closing(sqlite3.connect(str(legacy_idx.path))) as chk:
-                        chk.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                        chk.execute("PRAGMA journal_mode=DELETE")
-                    os.chmod(legacy_idx.path, 0o600)
-                    os.replace(legacy_idx.path, dest_file)
+                        dst.commit()
+                        dst.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                        dst.execute("PRAGMA journal_mode=DELETE")
+                    os.chmod(scratch_file, 0o600)
+                    os.replace(scratch_file, dest_file)
                     exported.append(dest_file)
                 finally:
-                    invalidate_sqlite_pool(legacy_idx.path)
+                    invalidate_sqlite_pool(scratch_file)
     return exported
 
 
