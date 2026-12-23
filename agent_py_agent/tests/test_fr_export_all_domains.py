@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
@@ -321,3 +322,42 @@ def test_legacy_k0_target_is_not_available_to_a_generic_exporter(toy, capsys, mo
     rc, lines = _run(capsys)
     assert rc == 1 and lines[-1]['code'] == 'EXPORT_DOMAIN_OVERLAP'
     _untouched(toy)
+
+
+class _ReusedNumbers:
+    """文件系统把换下来的库文件的编号，发给下一次退回时新建的副本。"""
+
+    def __init__(self, kept):
+        self.kept, self.files = kept, {}
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+    def replace(self, new, current, *, src_dir_fd, dst_dir_fd):
+        old = self.kept / str(os.fstat(dst_dir_fd).st_ino)
+        os.rename(current, old, src_dir_fd=dst_dir_fd)
+        self.files[os.fstat(dst_dir_fd).st_ino] = old
+        os.rename(new, current, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    def open(self, name, flags, mode=0o777, *, dir_fd):
+        old = self.files.pop(os.fstat(dir_fd).st_ino, None) if flags & os.O_CREAT else None
+        if old is not None:
+            os.truncate(old, 0)
+            os.rename(old, name, dst_dir_fd=dir_fd)
+            flags &= ~(os.O_CREAT | os.O_EXCL)
+        return os.open(name, flags, mode, dir_fd=dir_fd)
+
+
+def test_a_file_number_used_before_does_not_refuse_the_second_rollback(toy, tmp_path, monkeypatch, capsys):
+    from agent_py_agent.agent.user_space import storage_activation, storage_rebind
+
+    (tmp_path / 'kept').mkdir()
+    numbers = _ReusedNumbers(tmp_path / 'kept')
+    monkeypatch.setattr(storage_rebind, 'os', numbers)
+    assert _run(capsys)[0] == 0 and len(numbers.files) == len(toy.roots)
+    toy.runner = storage_activation.Activation(toy.home)
+    wiring.finish(toy)  # 又更新到新版，再退回第二次。
+    rc, lines = _run(capsys)
+    assert (rc, lines[-1]['step']) == (0, 'handoff'), lines[-1]
+    assert control.pending(toy.home) is False
+    assert not [p for root in toy.roots for p in root.iterdir() if p.name.startswith('.export-owner-')]

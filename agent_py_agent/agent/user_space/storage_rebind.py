@@ -143,6 +143,9 @@ def _record(owner, spec, previous, data):
 
 
 def _backup(owner, spec, data):
+    """以前退回时留下的记录按代号认，代号里有库文件的编号；文件系统会把用过的编号再发出来，撞上就返回 None，换一个文件。"""
+    from .fr_export_state import has_rows
+
     name = data["name"]
     path = owner.path.with_name(name)
     _drained(owner, name)
@@ -159,6 +162,9 @@ def _backup(owner, spec, data):
         _drained(owner, name)
 
     ticket = state._Ticket(spec.epoch, True)
+    with state._state(owner, ticket) as (src, _):
+        if has_rows(src) and src.execute("SELECT 1 FROM fr_namespace WHERE epoch=?", (new,)).fetchone():
+            return None
     with state._state(owner, ticket) as (src, _), closing(open_budgeted_sqlite(
             path, path.as_uri() + "?mode=rw", uri=True, before_connect=check_birth)) as dest:
         src.backup(dest)
@@ -216,13 +222,19 @@ def rotate(owner, ticket, spec, prior, token, fence):
     if data is None or data["candidate"] is None:
         source = _stamp(owner, state._FILE)
         _check(data is None or data["source"] == source)
-        # 出生与登记之间若中断，旧名下的件不能按名字认领或清理。换独立新名重做。
-        nonce = uuid.uuid4().hex
-        intent = dict(old=spec.epoch, grant=_grant_id(spec), prior=prior, token=token, nonce=nonce,
-                      name=_temp(token, nonce), source=source, candidate=None)
-        _record(owner, spec, data, intent)
-        data = dict(intent, candidate=_backup(owner, spec, intent))
+        candidate, taken = None, []
+        while candidate is None:
+            # 出生与登记之间若中断，旧名下的件不能按名字认领或清理。换独立新名重做。
+            nonce = uuid.uuid4().hex
+            intent = dict(old=spec.epoch, grant=_grant_id(spec), prior=prior, token=token, nonce=nonce,
+                          name=_temp(token, nonce), source=source, candidate=None)
+            _record(owner, spec, data, intent)
+            data, candidate = intent, _backup(owner, spec, intent)
+            taken.append(intent["name"])  # 没用上的先留着占住编号，下一个文件就不会再拿到它
+        data = dict(intent, candidate=candidate)
         _record(owner, spec, intent, data)
+        for name in taken[:-1]:
+            os.unlink(name, dir_fd=owner.parent_fd)
     fence.check()
     if ticket.epoch == spec.epoch:
         _install(owner, data)
