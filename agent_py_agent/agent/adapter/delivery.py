@@ -3228,6 +3228,8 @@ def _maintain_kept_spool_receipt(
         before_mtime = before.st_mtime_ns / 1_000_000_000.0
         if before_mtime >= cutoff:
             return "young", 0, 0.0
+        if before.st_size > read_limit:
+            return "oversized", 0, 0.0
         with _delivery_terminal_path(pending, blocking=False):
             snap = kept_files.read_with_stat(path)
             if snap is None:
