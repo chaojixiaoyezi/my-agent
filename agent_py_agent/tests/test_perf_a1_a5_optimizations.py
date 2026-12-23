@@ -234,7 +234,7 @@ def test_a4_empty_subagent_workspace_skips_reports_but_not_new_children(tmp_path
     with patch.object(manager.persistence, "list_runs_for_root_report", side_effect=RuntimeError("canonical probe")) as report:
         assert guidance._render_runtime_direct_children(agent, params) == ""
         assert report.call_count == 0
-        (manager.workspace / "new-child").mkdir()
+        (manager.workspace / "new-child").mkdir(parents=True)
         with pytest.raises(RuntimeError, match="canonical probe"):
             guidance._render_runtime_direct_children(agent, params)
         assert report.call_count == 1
@@ -250,6 +250,7 @@ def test_a4_empty_fast_path_rejects_unknown_or_nonregular_entries(tmp_path, shap
     from agent_py_agent.agent.subagents.manager import SubAgentManager
 
     manager = SubAgentManager(tmp_path / 'children')
+    manager.workspace.mkdir(parents=True, exist_ok=True)
     if shape == 'unknown-file':
         (manager.workspace / 'unknown-state').write_text('unknown')
     elif shape == 'index-directory':

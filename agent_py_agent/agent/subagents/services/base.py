@@ -491,6 +491,7 @@ class SubAgentBaseService:
         from .persistence.service import note_subagent_created, stage_initial_run
 
         manager = self.manager
+        manager.persistence.open_subagent_stores()
         note_subagent_created(manager.workspace)
         task = deepcopy(prepared.task)
         self._set_scheduled_deadline(task)
@@ -540,6 +541,7 @@ class SubAgentBaseService:
         from ..coordination import bind_creation_root_creator, holds_any_creation_guard
         from .persistence.service import note_subagent_created
 
+        self.manager.persistence.open_subagent_stores()
         note_subagent_created(self.manager.workspace)
         with ExitStack() as stack:
             if not holds_any_creation_guard():

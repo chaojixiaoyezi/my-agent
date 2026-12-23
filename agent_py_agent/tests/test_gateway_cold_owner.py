@@ -139,7 +139,7 @@ def test_waiter_parks_then_rechecks_claim_and_pins_current_generation(request_ow
 
 
 @pytest.mark.parametrize("local", [False, True], ids=["feishu", "local"])
-def test_owner_build_opens_stores_eagerly(tmp_path, local):
+def test_owner_build_opens_only_the_stores_everybody_uses(tmp_path, local):
     config = AgentConfig(model_backend="echo", my_agent_home=str(tmp_path / "home"))
     if local:
         agent = core.SimpleAgent(config, tmp_path)
@@ -151,7 +151,7 @@ def test_owner_build_opens_stores_eagerly(tmp_path, local):
     runs = paths["subagent_workspace"] / ".run-index.sqlite3"
     assert agent.subagents.runtime_db.db_path.is_file()
     assert agent.local_store.db_path.is_file()
-    assert collaboration.is_file() and runs.is_file()
     assert agent.subagents.collaboration_store is agent.collaboration_store
     assert agent.collaboration_store.list_cases() == []
     assert agent.subagents.list_runs() == []
+    assert not collaboration.exists() and not runs.exists()

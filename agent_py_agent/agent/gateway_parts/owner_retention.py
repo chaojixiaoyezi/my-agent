@@ -432,10 +432,8 @@ def _retire_detached_owner_index(agent, observed_at):
     if getattr(manager, "home_paths", None) is not paths or workspace != getattr(manager, "workspace", None):
         return
     index = getattr(getattr(manager, "persistence", None), "run_index", None)
-    if index is None or index._owner_root is not None:
-        return
-    path = index.path
-    if index.workspace == workspace:
+    path = workspace / ".run-index.sqlite3"
+    if getattr(index, "workspace", None) == workspace and getattr(index, "path", None) == path:
         from ..io.sqlite_pool import retire_idle_connections
 
         retire_idle_connections(path=path, now=observed_at)
@@ -445,11 +443,9 @@ def _retire_detached_owner_capacity(agent, deferred=None):
     """容量库走共享的 SQLite 池，按该户路径换代；借用者仍可用到本次归还。"""
     from ..contracts.owner_capacity_residual import (
         OWNER_CAPACITY_DATABASE_NAME,
-        OWNER_CAPACITY_V2_DATABASE_NAME,
         owner_capacity_directory,
     )
     from ..io.sqlite_pool import invalidate
-    from ..user_space.kept_file_families import extract_user_owner_root
 
     paths = getattr(agent, "home_paths", None)
     manager = getattr(agent, "subagents", None)
@@ -461,15 +457,11 @@ def _retire_detached_owner_capacity(agent, deferred=None):
     directory = owner_capacity_directory(workspace)
     index = getattr(getattr(manager, "persistence", None), "run_index", None)
     if getattr(index, "capacity_directory", directory) == directory:
-        is_owner = extract_user_owner_root(Path(os.path.abspath(directory)).parts) is not None
-        for name in (OWNER_CAPACITY_V2_DATABASE_NAME, OWNER_CAPACITY_DATABASE_NAME):
-            path = directory / name
-            if (is_owner or name == OWNER_CAPACITY_DATABASE_NAME) and not path.exists():
-                continue
-            if deferred is None:
-                invalidate(path)
-            else:
-                deferred.append(("capacity", path))
+        path = directory / OWNER_CAPACITY_DATABASE_NAME
+        if deferred is None:
+            invalidate(path)
+        else:
+            deferred.append(("capacity", path))
 
 
 def _retire_detached_owner_runtime_db(agent, deferred=None):

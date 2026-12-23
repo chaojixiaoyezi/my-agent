@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 import os
-from pathlib import Path
 import sqlite3
 import time
+from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -17,7 +17,7 @@ from agent_py_agent.agent.conversation.process_events import (
     task_has_pending_process_completion,
 )
 from agent_py_agent.agent.core import AgentConfig, SimpleAgent
-from agent_py_agent.agent.subagents.services.persistence.run_index import INDEX_FILENAME, SubagentRunIndex
+from agent_py_agent.agent.subagents.services.persistence.run_index import SubagentRunIndex
 from agent_py_agent.agent.tooling.host_output_redaction import (
     HostOutputStreamRedactor,
     active_turn_redactions_for_scope,
@@ -203,7 +203,7 @@ def test_unused_subagents_skip_run_index_and_detect_create_restart_and_replaced_
     sub_ws3 = agent3.subagents.workspace
     sub_ws3.mkdir(parents=True, exist_ok=True)
     # Force an initial empty .run-index.sqlite3 on disk and run first check so its (dev, ino) is recorded.
-    idx_path = sub_ws3 / INDEX_FILENAME
+    idx_path = sub_ws3 / SubagentRunIndex.filename
     with SubagentRunIndex(idx_path).connect():
         pass
     assert agent3.subagents.list_runs_for_root_report("root-live").runs == ()
@@ -216,7 +216,7 @@ def test_unused_subagents_skip_run_index_and_detect_create_restart_and_replaced_
         if item.is_file():
             (sub_ws3 / item.name).write_bytes(item.read_bytes())
     staged_db = sub_ws3 / ".staged-run-index.sqlite3"
-    src_conn = sqlite3.connect(src_sub_ws / INDEX_FILENAME)
+    src_conn = sqlite3.connect(src_sub_ws / SubagentRunIndex.filename)
     dst_conn = sqlite3.connect(staged_db)
     try:
         src_conn.backup(dst_conn)

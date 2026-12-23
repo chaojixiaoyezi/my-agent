@@ -71,7 +71,9 @@ def _child_process_entry(workspace_str: str, owner_home_str: str, root_id: str, 
 
 
 def _manager(tmp_path: Path) -> SubAgentManager:
-    return SubAgentManager(tmp_path / "runs", owner_home_dir=str(tmp_path / "owner"))
+    manager = SubAgentManager(tmp_path / "runs", owner_home_dir=str(tmp_path / "owner"))
+    manager.persistence.open_subagent_stores()
+    return manager
 
 
 def test_ordinary_create_run_publishes_portable_generation_when_nofollow_utime_unavailable(

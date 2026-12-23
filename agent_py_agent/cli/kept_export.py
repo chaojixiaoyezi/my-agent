@@ -28,8 +28,6 @@ def person_table_exports() -> tuple[TableExport, ...]:
     from ..agent.gateway_parts.history_ledger import export_gateway_history_for_1208
     from ..agent.observability.task_call_retention import export_task_calls_sqlite_for_rollback
     from ..agent.run_intent_index import export_runtime_fact_locators
-    from ..agent.user_space import fr_export_fc_b as history
-    from ..agent.user_space import fr_export_fc_c as runs
     from ..agent.user_space.fr_export import export_model_usage
     from ..agent.user_space.fr_export_fc_d import export_wake_state_to_1208
     from ..agent.user_space.fr_export_fc_e import export_token_ledgers_to_1208
@@ -48,9 +46,6 @@ def person_table_exports() -> tuple[TableExport, ...]:
         (("model_usage_events", "model_usage_legacy_retirements"), export_model_usage),
         (("gateway_history_repairs", "gateway_history_coverage", "gateway_history_coverage_revision",
           "gateway_history_facts"), export_gateway_history_for_1208),
-        (history.COLLABORATION_TABLES, lambda home: history.export_collaboration_history_index(home, home)),
-        (runs.RUN_TABLES, lambda home: runs.export_subagent_run_index(home, home)),
-        (runs.CAPACITY_TABLES, lambda home: runs.export_owner_capacity(home, home)),
         (("wake_locators", "wake_root_locators", "wake_meta"), export_wake_state_to_1208),
         (("tok_turns", "tok_summary"), export_token_ledgers_to_1208),
     )

@@ -8,7 +8,7 @@ import os
 import sqlite3
 import stat
 import time
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from sqlite3 import OperationalError
 
@@ -27,283 +27,17 @@ from ..io.readonly_sqlite import (
 )
 from ..io.sqlite_connection import sqlite_error_details
 from ..io.sqlite_scope import ensure_private_sqlite_birth, rebuild_damaged_projection
-from ..user_space import kept_file_families, kept_files
 from .identity import agent_identity_keys
 from .models import AGENT_CAPABILITY_STATUS_AVAILABLE, AgentCapability
 from .request_status import is_blocked_request_status, is_declined_request_status
 
 logger = logging.getLogger(__name__)
 
-_LEGACY_LOCK_FILES = (
-    ".history-init.lock",
-    ".history-access.lock",
-    ".history-roster-migration.lock",
-    ".history-inventory.lock",
-)
-
-
-_COL_SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS col_agents (
-    root_key TEXT NOT NULL,
-    agent_id TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    source TEXT NOT NULL DEFAULT 'legacy',
-    PRIMARY KEY(root_key, agent_id)
-);
-CREATE TABLE IF NOT EXISTS col_active_agents (
-    root_key TEXT NOT NULL,
-    agent_id TEXT NOT NULL,
-    load REAL NOT NULL,
-    PRIMARY KEY(root_key, agent_id)
-);
-CREATE INDEX IF NOT EXISTS idx_col_active_agents_order ON col_active_agents(root_key, load, agent_id);
-CREATE TABLE IF NOT EXISTS col_agent_features (
-    root_key TEXT NOT NULL,
-    agent_id TEXT NOT NULL,
-    feature TEXT NOT NULL,
-    PRIMARY KEY(root_key, agent_id, feature)
-);
-CREATE INDEX IF NOT EXISTS idx_col_agent_features_feature ON col_agent_features(root_key, feature, agent_id);
-CREATE TABLE IF NOT EXISTS col_cases (
-    root_key TEXT NOT NULL,
-    case_id TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    status TEXT NOT NULL,
-    created REAL NOT NULL,
-    PRIMARY KEY(root_key, case_id)
-);
-CREATE INDEX IF NOT EXISTS idx_col_cases_status ON col_cases(root_key, status, case_id);
-CREATE INDEX IF NOT EXISTS idx_col_cases_open_order ON col_cases(root_key, created, case_id) WHERE status='open';
-CREATE TABLE IF NOT EXISTS col_case_tick_checks (
-    root_key TEXT NOT NULL,
-    case_id TEXT NOT NULL,
-    next_due REAL,
-    urgent_min INTEGER NOT NULL,
-    normal_min INTEGER NOT NULL,
-    PRIMARY KEY(root_key, case_id)
-);
-CREATE TABLE IF NOT EXISTS col_requests (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    root_key TEXT NOT NULL,
-    case_id TEXT NOT NULL,
-    request_id TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    eligible INTEGER NOT NULL,
-    priority TEXT NOT NULL,
-    created REAL NOT NULL,
-    UNIQUE(root_key, case_id, request_id)
-);
-CREATE TABLE IF NOT EXISTS col_targets (
-    root_key TEXT NOT NULL,
-    case_id TEXT NOT NULL,
-    request_id TEXT NOT NULL,
-    identity TEXT NOT NULL,
-    PRIMARY KEY(root_key, case_id, request_id, identity)
-);
-CREATE TABLE IF NOT EXISTS col_responses (
-    root_key TEXT NOT NULL,
-    case_id TEXT NOT NULL,
-    request_id TEXT NOT NULL,
-    identity TEXT NOT NULL,
-    PRIMARY KEY(root_key, case_id, request_id, identity)
-);
-CREATE TABLE IF NOT EXISTS col_pending (
-    root_key TEXT NOT NULL,
-    identity TEXT NOT NULL,
-    case_id TEXT NOT NULL,
-    request_id TEXT NOT NULL,
-    priority TEXT NOT NULL,
-    created REAL NOT NULL,
-    case_created REAL NOT NULL,
-    request_seq INTEGER NOT NULL,
-    PRIMARY KEY(root_key, identity, case_id, request_id)
-);
-CREATE INDEX IF NOT EXISTS idx_col_pending_order ON col_pending(root_key, identity, priority, created, case_created, case_id, request_seq);
-CREATE INDEX IF NOT EXISTS idx_col_pending_case ON col_pending(root_key, case_id, request_id);
-CREATE TABLE IF NOT EXISTS col_dirty (
-    root_key TEXT NOT NULL,
-    case_id TEXT NOT NULL,
-    published INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY(root_key, case_id)
-);
-CREATE TABLE IF NOT EXISTS col_case_files (
-    root_key TEXT NOT NULL,
-    case_id TEXT NOT NULL,
-    signature TEXT NOT NULL,
-    PRIMARY KEY(root_key, case_id)
-);
-CREATE TABLE IF NOT EXISTS col_case_errors (
-    root_key TEXT NOT NULL,
-    case_id TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    PRIMARY KEY(root_key, case_id)
-);
-CREATE TABLE IF NOT EXISTS col_inventory (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    root_key TEXT NOT NULL,
-    case_id TEXT NOT NULL,
-    done INTEGER NOT NULL DEFAULT 0,
-    UNIQUE(root_key, case_id)
-);
-CREATE INDEX IF NOT EXISTS idx_col_inventory_open ON col_inventory(root_key, done, seq);
-CREATE TABLE IF NOT EXISTS col_meta (
-    root_key TEXT NOT NULL,
-    key TEXT NOT NULL,
-    value TEXT NOT NULL,
-    PRIMARY KEY(root_key, key)
-);
-CREATE TABLE IF NOT EXISTS col_roster_seen (
-    root_key TEXT NOT NULL,
-    agent_id TEXT NOT NULL,
-    PRIMARY KEY(root_key, agent_id)
-);
-CREATE TABLE IF NOT EXISTS col_handoff_rows (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    root_key TEXT NOT NULL,
-    case_id TEXT NOT NULL,
-    item_id TEXT NOT NULL,
-    state TEXT NOT NULL,
-    actor TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    UNIQUE(root_key, case_id, item_id)
-);
-CREATE INDEX IF NOT EXISTS idx_col_handoff_rows_case ON col_handoff_rows(root_key, case_id, seq);
-CREATE TABLE IF NOT EXISTS col_handoff_routes (
-    root_key TEXT NOT NULL,
-    scope TEXT NOT NULL,
-    case_id TEXT NOT NULL,
-    seq INTEGER NOT NULL,
-    PRIMARY KEY(root_key, scope, case_id, seq)
-);
-CREATE TABLE IF NOT EXISTS col_handoff_counts (
-    root_key TEXT NOT NULL,
-    scope TEXT NOT NULL,
-    n INTEGER NOT NULL,
-    PRIMARY KEY(root_key, scope)
-);
-CREATE TABLE IF NOT EXISTS col_handoff_sources (
-    root_key TEXT NOT NULL,
-    case_id TEXT NOT NULL,
-    signature TEXT,
-    PRIMARY KEY(root_key, case_id)
-);
-CREATE INDEX IF NOT EXISTS idx_col_handoff_sources_pending ON col_handoff_sources(root_key, case_id) WHERE signature IS NULL;
-"""
-
-
-def install_legacy_history_schema(db: sqlite3.Connection) -> None:
-    """仅供 1208 回退导出创建旧版未加前缀的 .history-index.sqlite3 表结构。"""
-    db.executescript("""
-        CREATE TABLE IF NOT EXISTS agents (
-            agent_id TEXT PRIMARY KEY, payload TEXT NOT NULL, source TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS active_agents (
-            agent_id TEXT PRIMARY KEY REFERENCES agents(agent_id) ON DELETE CASCADE,
-            load REAL NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS active_agent_order ON active_agents(load,agent_id);
-        CREATE TABLE IF NOT EXISTS agent_features (
-            agent_id TEXT NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
-            feature TEXT NOT NULL, PRIMARY KEY(agent_id,feature)
-        );
-        CREATE INDEX IF NOT EXISTS agent_feature_lookup ON agent_features(feature,agent_id);
-        CREATE TABLE IF NOT EXISTS cases (
-            case_id TEXT PRIMARY KEY, payload TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS cases_status ON cases(status,case_id);
-        CREATE INDEX IF NOT EXISTS cases_tick_order ON cases(created,case_id) WHERE status='open';
-        CREATE TABLE IF NOT EXISTS case_tick_checks (
-            case_id TEXT PRIMARY KEY, next_due REAL,
-            urgent_min INTEGER NOT NULL, normal_min INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS requests (
-            seq INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT NOT NULL, request_id TEXT NOT NULL,
-            payload TEXT NOT NULL, eligible INTEGER NOT NULL, priority TEXT NOT NULL, created REAL NOT NULL,
-            UNIQUE(case_id,request_id)
-        );
-        CREATE TABLE IF NOT EXISTS targets (
-            case_id TEXT NOT NULL, request_id TEXT NOT NULL, identity TEXT NOT NULL,
-            PRIMARY KEY(case_id,request_id,identity)
-        );
-        CREATE TABLE IF NOT EXISTS responses (
-            case_id TEXT NOT NULL, request_id TEXT NOT NULL, identity TEXT NOT NULL,
-            PRIMARY KEY(case_id,request_id,identity)
-        );
-        CREATE TABLE IF NOT EXISTS pending (
-            identity TEXT NOT NULL, case_id TEXT NOT NULL, request_id TEXT NOT NULL,
-            priority TEXT NOT NULL, created REAL NOT NULL, case_created REAL NOT NULL,
-            request_seq INTEGER NOT NULL, PRIMARY KEY(identity,case_id,request_id)
-        );
-        CREATE INDEX IF NOT EXISTS pending_target_order
-            ON pending(identity,priority,created,case_created,case_id,request_seq);
-        CREATE INDEX IF NOT EXISTS pending_case_request ON pending(case_id,request_id);
-        CREATE TABLE IF NOT EXISTS dirty (case_id TEXT PRIMARY KEY, published INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS case_files (case_id TEXT PRIMARY KEY, signature TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS case_errors (case_id TEXT PRIMARY KEY, payload TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS inventory (
-            seq INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT UNIQUE NOT NULL, done INTEGER NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS inventory_pending ON inventory(done,seq);
-        CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS roster_seen (agent_id TEXT PRIMARY KEY);
-        CREATE TABLE IF NOT EXISTS handoff_rows (
-            seq INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT NOT NULL, item_id TEXT NOT NULL,
-            state TEXT NOT NULL, actor TEXT NOT NULL, payload TEXT NOT NULL, UNIQUE(case_id,item_id)
-        );
-        CREATE INDEX IF NOT EXISTS handoff_rows_case ON handoff_rows(case_id,seq);
-        CREATE TABLE IF NOT EXISTS handoff_routes (
-            scope TEXT NOT NULL, case_id TEXT NOT NULL, seq INTEGER NOT NULL,
-            PRIMARY KEY(scope,case_id,seq)
-        );
-        CREATE TABLE IF NOT EXISTS handoff_counts (scope TEXT PRIMARY KEY, n INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS handoff_sources (case_id TEXT PRIMARY KEY, signature TEXT);
-        CREATE INDEX IF NOT EXISTS handoff_sources_dirty ON handoff_sources(case_id) WHERE signature IS NULL;
-    """)
-
-
-class _ScopedHistoryConnection:
-    """统一封装 runtime.db 与独立投影库的连接，必带 root_key 字段。"""
-
-    __slots__ = ("_conn", "root_key")
-
-    def __init__(self, conn: sqlite3.Connection, root_key: str) -> None:
-        self._conn = conn
-        self.root_key = root_key
-
-    def execute(self, sql: str, parameters=()):
-        return self._conn.execute(sql, parameters)
-
-    def executemany(self, sql: str, seq_of_parameters):
-        return self._conn.executemany(sql, seq_of_parameters)
-
-    def executescript(self, sql_script: str):
-        return self._conn.executescript(sql_script)
-
-    def commit(self):
-        return self._conn.commit()
-
-    def rollback(self):
-        return self._conn.rollback()
-
-    @property
-    def in_transaction(self) -> bool:
-        return self._conn.in_transaction
-
 
 class HandoffCoverageError(RuntimeError):
     def __init__(self, reason):
         super().__init__(f"HANDOFF_COVERAGE_UNAVAILABLE: {reason}。本次未修改账本（not_started）。"
                          "请等待协作维护核验账本并重新提交索引后重试。")
-
-
-def _file_identity(path: Path) -> tuple[int, int, int, int] | None:
-    try:
-        st = path.lstat()
-    except FileNotFoundError:  # absent: 旧库不存在或已被前一次迁移移除。
-        return None
-    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-        return None
-    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
 
 def _sqlite_family_stat_stamp(db_path: Path) -> tuple[tuple[int, int, int, int, int] | None, ...] | None:
@@ -321,199 +55,14 @@ def _sqlite_family_stat_stamp(db_path: Path) -> tuple[tuple[int, int, int, int, 
             continue
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
             return None
-        if suffix and st.st_size == 0:
-            entries.append(None)
-            continue
         entries.append((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
     return tuple(entries)
-
-
-def _unlink_quiet(path: Path) -> None:
-    try:
-        path.unlink()
-    except FileNotFoundError:  # absent: 旧锁文件或旧库侧车不存在时无需删除。
-        pass
-
-
-def _cleanup_legacy_history_files(root: Path, legacy_path: Path, expected_identity: tuple[int, int, int, int] | None) -> None:
-    if expected_identity is not None and _file_identity(legacy_path) == expected_identity:
-        for suffix in ("", "-wal", "-shm", "-journal"):
-            _unlink_quiet(Path(f"{legacy_path}{suffix}") if suffix else legacy_path)
-    for name in _LEGACY_LOCK_FILES:
-        _unlink_quiet(root / name)
-
-
-def _legacy_table_exists(conn: sqlite3.Connection, table: str) -> bool:
-    return conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1", (table,),
-    ).fetchone() is not None
-
-
-def _read_legacy_history_snapshot(legacy_path: Path) -> dict[str, list[tuple]]:
-    """在写事务外用单一只读快照读出旧 .history-index.sqlite3 全部表行。"""
-    snapshot: dict[str, list[tuple]] = {}
-    with closing(sqlite3.connect(f"file:{legacy_path}?mode=ro", uri=True)) as src:
-        src.execute("BEGIN")
-        specs = (
-            ("agents", "SELECT agent_id, payload, source FROM agents ORDER BY rowid"),
-            ("active_agents", "SELECT agent_id, load FROM active_agents"),
-            ("agent_features", "SELECT agent_id, feature FROM agent_features"),
-            ("cases", "SELECT case_id, payload, status, created FROM cases"),
-            ("case_tick_checks", "SELECT case_id, next_due, urgent_min, normal_min FROM case_tick_checks"),
-            ("requests", "SELECT seq, case_id, request_id, payload, eligible, priority, created FROM requests ORDER BY seq"),
-            ("targets", "SELECT case_id, request_id, identity FROM targets"),
-            ("responses", "SELECT case_id, request_id, identity FROM responses"),
-            ("pending", "SELECT identity, case_id, request_id, priority, created, case_created, request_seq FROM pending"),
-            ("dirty", "SELECT case_id, published FROM dirty"),
-            ("case_files", "SELECT case_id, signature FROM case_files"),
-            ("case_errors", "SELECT case_id, payload FROM case_errors"),
-            ("inventory", "SELECT case_id, done FROM inventory ORDER BY seq"),
-            ("meta", "SELECT key, value FROM meta"),
-            ("roster_seen", "SELECT agent_id FROM roster_seen"),
-            ("handoff_rows", "SELECT seq, case_id, item_id, state, actor, payload FROM handoff_rows ORDER BY seq"),
-            ("handoff_routes", "SELECT scope, case_id, seq FROM handoff_routes"),
-            ("handoff_counts", "SELECT scope, n FROM handoff_counts"),
-            ("handoff_sources", "SELECT case_id, signature FROM handoff_sources"),
-        )
-        for table, sql in specs:
-            if _legacy_table_exists(src, table):
-                snapshot[table] = [tuple(r) for r in src.execute(sql).fetchall()]
-    return snapshot
-
-
-def _write_legacy_snapshot_to_col_tables(
-    rt_db: sqlite3.Connection,
-    root_key: str,
-    snapshot: dict[str, list[tuple]],
-    *,
-    req_seq_map: dict[int, int] | None = None,
-    handoff_seq_map: dict[int, int] | None = None,
-    tables: tuple[str, ...] | None = None,
-) -> tuple[dict[int, int], dict[int, int]]:
-    """将已读取的旧库快照写入统一 col_* 表（可按表或分批调用）。"""
-    req_map = req_seq_map if req_seq_map is not None else {}
-    hof_map = handoff_seq_map if handoff_seq_map is not None else {}
-    selected = set(tables) if tables is not None else set(snapshot.keys())
-
-    if "agents" in selected and "agents" in snapshot:
-        rt_db.executemany(
-            "INSERT OR REPLACE INTO col_agents(root_key, agent_id, payload, source) VALUES (?,?,?,?)",
-            [(root_key, r[0], r[1], r[2]) for r in snapshot["agents"]],
-        )
-    if "active_agents" in selected and "active_agents" in snapshot:
-        rt_db.executemany(
-            "INSERT OR REPLACE INTO col_active_agents(root_key, agent_id, load) VALUES (?,?,?)",
-            [(root_key, r[0], r[1]) for r in snapshot["active_agents"]],
-        )
-    if "agent_features" in selected and "agent_features" in snapshot:
-        rt_db.executemany(
-            "INSERT OR IGNORE INTO col_agent_features(root_key, agent_id, feature) VALUES (?,?,?)",
-            [(root_key, r[0], r[1]) for r in snapshot["agent_features"]],
-        )
-    if "cases" in selected and "cases" in snapshot:
-        rt_db.executemany(
-            "INSERT OR REPLACE INTO col_cases(root_key, case_id, payload, status, created) VALUES (?,?,?,?,?)",
-            [(root_key, r[0], r[1], r[2], r[3]) for r in snapshot["cases"]],
-        )
-    if "case_tick_checks" in selected and "case_tick_checks" in snapshot:
-        rt_db.executemany(
-            "INSERT OR REPLACE INTO col_case_tick_checks(root_key, case_id, next_due, urgent_min, normal_min) "
-            "VALUES (?,?,?,?,?)",
-            [(root_key, r[0], r[1], r[2], r[3]) for r in snapshot["case_tick_checks"]],
-        )
-    if "requests" in selected and "requests" in snapshot:
-        for old_seq, case_id, request_id, payload, eligible, priority, created in snapshot["requests"]:
-            new_seq = rt_db.execute(
-                "INSERT INTO col_requests(root_key, case_id, request_id, payload, eligible, priority, created) "
-                "VALUES (?,?,?,?,?,?,?) "
-                "ON CONFLICT(root_key, case_id, request_id) DO UPDATE SET "
-                "payload=excluded.payload, eligible=excluded.eligible, priority=excluded.priority, created=excluded.created "
-                "RETURNING seq",
-                (root_key, case_id, request_id, payload, eligible, priority, created),
-            ).fetchone()[0]
-            req_map[int(old_seq)] = int(new_seq)
-    if "targets" in selected and "targets" in snapshot:
-        rt_db.executemany(
-            "INSERT OR IGNORE INTO col_targets(root_key, case_id, request_id, identity) VALUES (?,?,?,?)",
-            [(root_key, r[0], r[1], r[2]) for r in snapshot["targets"]],
-        )
-    if "responses" in selected and "responses" in snapshot:
-        rt_db.executemany(
-            "INSERT OR IGNORE INTO col_responses(root_key, case_id, request_id, identity) VALUES (?,?,?,?)",
-            [(root_key, r[0], r[1], r[2]) for r in snapshot["responses"]],
-        )
-    if "pending" in selected and "pending" in snapshot:
-        rt_db.executemany(
-            "INSERT OR REPLACE INTO col_pending(root_key, identity, case_id, request_id, priority, created, case_created, request_seq) "
-            "VALUES (?,?,?,?,?,?,?,?)",
-            [(root_key, r[0], r[1], r[2], r[3], r[4], r[5], req_map.get(int(r[6]), int(r[6]))) for r in snapshot["pending"]],
-        )
-    if "dirty" in selected and "dirty" in snapshot:
-        rt_db.executemany(
-            "INSERT OR REPLACE INTO col_dirty(root_key, case_id, published) VALUES (?,?,?)",
-            [(root_key, r[0], r[1]) for r in snapshot["dirty"]],
-        )
-    if "case_files" in selected and "case_files" in snapshot:
-        rt_db.executemany(
-            "INSERT OR REPLACE INTO col_case_files(root_key, case_id, signature) VALUES (?,?,?)",
-            [(root_key, r[0], r[1]) for r in snapshot["case_files"]],
-        )
-    if "case_errors" in selected and "case_errors" in snapshot:
-        rt_db.executemany(
-            "INSERT OR REPLACE INTO col_case_errors(root_key, case_id, payload) VALUES (?,?,?)",
-            [(root_key, r[0], r[1]) for r in snapshot["case_errors"]],
-        )
-    if "inventory" in selected and "inventory" in snapshot:
-        rt_db.executemany(
-            "INSERT OR IGNORE INTO col_inventory(root_key, case_id, done) VALUES (?,?,?)",
-            [(root_key, r[0], r[1]) for r in snapshot["inventory"]],
-        )
-    if "meta" in selected and "meta" in snapshot:
-        rt_db.executemany(
-            "INSERT OR REPLACE INTO col_meta(root_key, key, value) VALUES (?,?,?)",
-            [(root_key, r[0], r[1]) for r in snapshot["meta"]],
-        )
-    if "roster_seen" in selected and "roster_seen" in snapshot:
-        rt_db.executemany(
-            "INSERT OR IGNORE INTO col_roster_seen(root_key, agent_id) VALUES (?,?)",
-            [(root_key, r[0]) for r in snapshot["roster_seen"]],
-        )
-    if "handoff_rows" in selected and "handoff_rows" in snapshot:
-        for old_seq, case_id, item_id, state, actor, payload in snapshot["handoff_rows"]:
-            new_seq = rt_db.execute(
-                "INSERT INTO col_handoff_rows(root_key, case_id, item_id, state, actor, payload) "
-                "VALUES (?,?,?,?,?,?) "
-                "ON CONFLICT(root_key, case_id, item_id) DO UPDATE SET "
-                "state=excluded.state, actor=excluded.actor, payload=excluded.payload RETURNING seq",
-                (root_key, case_id, item_id, state, actor, payload),
-            ).fetchone()[0]
-            hof_map[int(old_seq)] = int(new_seq)
-    if "handoff_routes" in selected and "handoff_routes" in snapshot:
-        rt_db.executemany(
-            "INSERT OR IGNORE INTO col_handoff_routes(root_key, scope, case_id, seq) VALUES (?,?,?,?)",
-            [(root_key, r[0], r[1], hof_map[int(r[2])]) for r in snapshot["handoff_routes"] if int(r[2]) in hof_map],
-        )
-    if "handoff_counts" in selected and "handoff_counts" in snapshot:
-        rt_db.executemany(
-            "INSERT OR REPLACE INTO col_handoff_counts(root_key, scope, n) VALUES (?,?,?)",
-            [(root_key, r[0], r[1]) for r in snapshot["handoff_counts"]],
-        )
-    if "handoff_sources" in selected and "handoff_sources" in snapshot:
-        rt_db.executemany(
-            "INSERT OR REPLACE INTO col_handoff_sources(root_key, case_id, signature) VALUES (?,?,?)",
-            [(root_key, r[0], r[1]) for r in snapshot["handoff_sources"]],
-        )
-    return req_map, hof_map
-
-
-def _chunked(rows: list[tuple], size: int):
-    for idx in range(0, len(rows), size):
-        yield rows[idx : idx + size]
 
 
 # LLM: 新能力登记只在此按 agent_id 原子 upsert；历史身份永久保留，活跃投影及 pending 路由独立维护。
 # 类用途: 提供私有 SQLite 行存储、稳定迁移和单连接按目标分页查询。
 class CollaborationHistoryIndex:
+    filename = ".history-index.sqlite3"
     PAGE_SIZE = 64
     MAX_LEGACY_ITEM_CHARS = 1024 * 1024
 
@@ -521,41 +70,11 @@ class CollaborationHistoryIndex:
     # 函数用途: 建立私有库及显式覆盖元数据，不改变旧账本原件。
     def __init__(self, root):
         self.root = Path(root)
-        self._legacy_path = self.root / ".history-index.sqlite3"
+        ensure_private_dir(self.root)
+        self.path = self.root / self.filename
         self._write_revision = 0
         self._coordinator_idle_state: tuple | None = None
         self._last_tick_min_due: float | None = None
-        self._lazy_empty_stamp: tuple | None = None
-        self._cold_legacy_readonly: bool = False
-        extracted = kept_file_families.extract_user_owner_root(Path(os.path.abspath(self.root)).parts)
-        if extracted is not None:
-            owner_root, remainder = extracted
-            self._owner_root: Path | None = owner_root
-            self._root_key: str = "/".join(remainder)
-            self._family_name: str = f"col_history_index:{self._root_key}"
-            self.path = kept_files.db_path_for_root(owner_root, "user")
-            self._materialized: bool = False
-            if self._legacy_path.exists() or self._has_legacy_sources():
-                if kept_files.is_writable_process():
-                    self._ensure_materialized()
-                elif self._family_enabled_in_runtime_db():
-                    self._materialized = True
-                elif self._legacy_path.exists():
-                    self._cold_legacy_readonly = True
-                    self.path = self._legacy_path
-                    self._materialized = True
-            elif self._family_enabled_in_runtime_db():
-                self._materialized = True
-            if not self._materialized:
-                self._lazy_empty_stamp = _sqlite_family_stat_stamp(self.path)
-            return
-
-        self._owner_root = None
-        self._root_key = ""
-        self._family_name = ""
-        self._materialized = True
-        ensure_private_dir(self.root)
-        self.path = self.root / ".history-index.v2.sqlite3"
         with locked_json_path(self.root / ".history-init"):
             try:
                 self._open()
@@ -566,178 +85,6 @@ class CollaborationHistoryIndex:
                 rebuild_damaged_projection(self.path, error, lambda: {"source": "collaboration_ledgers"})
                 logger.warning("COLLABORATION_INDEX_REBUILT path=%s reason=%s", self.path, error)
                 self._open()
-        if self._legacy_path.exists():
-            legacy_id = _file_identity(self._legacy_path)
-            snapshot = _read_legacy_history_snapshot(self._legacy_path)
-            with self.connect() as db:
-                _write_legacy_snapshot_to_col_tables(db._conn, db.root_key, snapshot)
-            _cleanup_legacy_history_files(self.root, self._legacy_path, legacy_id)
-
-    def is_lazy_empty(self) -> bool:
-        """空视图绑定 runtime.db 版本：另一进程写入后下次读即失效。"""
-        if self._owner_root is None or self._materialized:
-            return False
-        current_stamp = _sqlite_family_stat_stamp(self.path)
-        if current_stamp is None:
-            self._lazy_empty_stamp = None
-            return True
-        if current_stamp != self._lazy_empty_stamp:
-            self._lazy_empty_stamp = current_stamp
-            if self._family_enabled_in_runtime_db():
-                self._materialized = True
-                return False
-        return True
-
-    def _has_legacy_sources(self) -> bool:
-        if (self.root / "agent_capabilities.json").exists():
-            return True
-        if (self.root / "handoff_items").exists():
-            return True
-        try:
-            with os.scandir(self.root / "cases") as entries:
-                if next(entries, None) is not None:
-                    return True
-        except FileNotFoundError:  # absent: 新项目尚无 cases 目录，表示没有旧 case 来源。
-            pass
-        return False
-
-    def _family_enabled_in_runtime_db(self) -> bool:
-        if self._owner_root is None:
-            return False
-        if not self.path.exists():
-            return False
-        with kept_files._borrow_read_connection(self._owner_root, "user", writable_hint=False) as conn:
-            if conn is None:
-                return False
-            if conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_families' LIMIT 1",
-            ).fetchone() is None:
-                return False
-            row = conn.execute(
-                "SELECT enabled FROM kept_families WHERE family=?", (self._family_name,),
-            ).fetchone()
-            return row is not None and int(row[0]) == 1
-
-    def _seed_meta(self, db: _ScopedHistoryConnection) -> None:
-        rk = db.root_key
-        if not db.execute("SELECT 1 FROM col_meta WHERE root_key=? AND key='handoffs_complete'", (rk,)).fetchone():
-            complete = "0" if (self.root / "handoff_items").exists() else "1"
-            db.execute("INSERT INTO col_meta(root_key, key, value) VALUES (?, 'handoffs_complete', ?)", (rk, complete))
-        if not db.execute("SELECT 1 FROM col_meta WHERE root_key=? AND key='cases_complete'", (rk,)).fetchone():
-            try:
-                with os.scandir(self.root / "cases") as entries:
-                    legacy = next(entries, None) is not None
-            except FileNotFoundError:  # absent: 新项目尚无 cases 目录，按空目录初始化完成标记。
-                legacy = False
-            db.executemany(
-                "INSERT OR IGNORE INTO col_meta(root_key, key, value) VALUES (?, ?, ?)",
-                [
-                    (rk, "cases_complete", str(int(not legacy))),
-                    (rk, "inventory_ready", str(int(not legacy))),
-                ],
-            )
-
-    def _finalize_legacy_history_migration(
-        self,
-        *,
-        imported_legacy_identity: tuple[int, int, int, int] | None,
-    ) -> None:
-        """最外层事务提交后才发布已启用并清理本次确实导入且身份核对一致的旧库。"""
-        if imported_legacy_identity is not None:
-            _cleanup_legacy_history_files(self.root, self._legacy_path, imported_legacy_identity)
-        self._materialized = True
-
-    def _ensure_materialized(self) -> None:
-        if self._owner_root is None or self._materialized:
-            return
-        db_key = str(self.path)
-        nested_in_outer_tx = kept_files._LOCAL.txn_depth.get(db_key, 0) > 0
-        legacy_identity = _file_identity(self._legacy_path)
-        snapshot: dict[str, list[tuple]] | None = None
-        if legacy_identity is not None and not self._family_enabled_in_runtime_db():
-            # 在写事务外读取旧库的一致快照，避免持整库写锁读旧库。
-            snapshot = _read_legacy_history_snapshot(self._legacy_path)
-
-        imported_identity: tuple[int, int, int, int] | None = None
-        if snapshot is not None and not nested_in_outer_tx:
-            req_map: dict[int, int] = {}
-            hof_map: dict[int, int] = {}
-            ordered_tables = (
-                "agents", "active_agents", "agent_features", "cases", "case_tick_checks",
-                "requests", "targets", "responses", "pending", "dirty", "case_files",
-                "case_errors", "inventory", "meta", "roster_seen",
-                "handoff_rows", "handoff_routes", "handoff_counts", "handoff_sources",
-            )
-            for table in ordered_tables:
-                rows = snapshot.get(table)
-                if not rows:
-                    continue
-                for batch in _chunked(rows, 500):
-                    with kept_files.transaction(self._owner_root, scope="user", durable=False) as db:
-                        row = db.execute(
-                            "SELECT enabled FROM kept_families WHERE family=?", (self._family_name,),
-                        ).fetchone()
-                        if row is not None and int(row[0]) == 1:
-                            snapshot = None
-                            break
-                        req_map, hof_map = _write_legacy_snapshot_to_col_tables(
-                            db, self._root_key, {table: batch},
-                            req_seq_map=req_map, handoff_seq_map=hof_map, tables=(table,),
-                        )
-                if snapshot is None:
-                    break
-
-        with kept_files.transaction(self._owner_root, scope="user", durable=True) as db:
-            row = db.execute(
-                "SELECT enabled FROM kept_families WHERE family=?", (self._family_name,),
-            ).fetchone()
-            already = row is not None and int(row[0]) == 1
-            if not already:
-                if snapshot is not None and nested_in_outer_tx:
-                    _write_legacy_snapshot_to_col_tables(db, self._root_key, snapshot)
-                if legacy_identity is not None and snapshot is not None:
-                    imported_identity = legacy_identity
-                self._seed_meta(_ScopedHistoryConnection(db, self._root_key))
-                db.execute(
-                    "INSERT INTO kept_families(family, enabled, changes) VALUES (?, 1, 0) "
-                    "ON CONFLICT(family) DO UPDATE SET enabled=1",
-                    (self._family_name,),
-                )
-            elif legacy_identity is not None:
-                logger.warning(
-                    "COLLABORATION_LEGACY_DB_REAPPEARED path=%s preserved=1 reason=already_migrated",
-                    self._legacy_path,
-                )
-        # HOOK: kept_files.after_commits 合入主线后，在 nested_in_outer_tx 为真时把
-        # self._finalize_legacy_history_migration 注册到外层事务的 after_commits 回调。
-        if not nested_in_outer_tx:
-            self._finalize_legacy_history_migration(imported_legacy_identity=imported_identity)
-
-    @contextmanager
-    def _read_connection(self, *, blocking=True, deadline=None):
-        if self._cold_legacy_readonly:
-            snapshot = _read_legacy_history_snapshot(self._legacy_path)
-            mem = sqlite3.connect(":memory:")
-            try:
-                mem.executescript(_COL_SCHEMA_SQL)
-                _write_legacy_snapshot_to_col_tables(mem, "", snapshot)
-                yield _ScopedHistoryConnection(mem, "")
-            finally:
-                mem.close()
-            return
-        if self._owner_root is not None:
-            with kept_files._borrow_read_connection(self._owner_root, "user", writable_hint=False) as conn:
-                if conn is None:
-                    raise FileNotFoundError(self.path)
-                yield _ScopedHistoryConnection(conn, self._root_key)
-            return
-        self._sqlite_files()
-        # 预算限制等待；本页 SQL 已完成时仍核验快照，调用方按同一截止决定是否处理该页。
-        timeout = 5 if deadline is None else max(0, deadline - time.monotonic())
-        with readonly_sqlite_connection(self.path, blocking=blocking, timeout=timeout) as db:
-            db.execute("BEGIN")
-            yield _ScopedHistoryConnection(db, self._root_key)
-            self._sqlite_files()
 
     def _note_case_write(self) -> None:
         self.__dict__["_write_revision"] = self.__dict__.get("_write_revision", 0) + 1
@@ -745,8 +92,6 @@ class CollaborationHistoryIndex:
         self._last_tick_min_due = None
 
     def coordinator_can_skip_tick(self, *, now: float, limits: tuple[int, int]) -> bool:
-        if self.is_lazy_empty():
-            return True
         state = self.__dict__.get("_coordinator_idle_state")
         if state is None:
             return False
@@ -764,8 +109,6 @@ class CollaborationHistoryIndex:
     def record_coordinator_idle_state(
         self, write_revision: int, limits: tuple[int, int], next_due_at: float,
     ) -> None:
-        if self.is_lazy_empty():
-            return
         if self.__dict__.get("_write_revision", 0) != write_revision:
             return
         stamp = _sqlite_family_stat_stamp(self.path)
@@ -781,22 +124,100 @@ class CollaborationHistoryIndex:
             self._install(db)
 
     # LLM: 原case和名册不动，缺cases目录视为无旧case；尚有来源时保持partial并沿原后台回填。
-    # 函数用途: 在当前连接安装统一 col_* 投影表和覆盖标记。
-    def _install(self, db: _ScopedHistoryConnection):
+    # 函数用途: 在当前连接安装原投影表和覆盖标记。
+    def _install(self, db):
         self._note_case_write()
-        db.executescript("BEGIN;\n" + _COL_SCHEMA_SQL)
-        self._seed_meta(db)
+        # executescript 在入口提交上一事务；两组表放在同一个显式事务里，由 connect 复核身份后提交。
+        db.executescript("""
+                    BEGIN;
+                    CREATE TABLE IF NOT EXISTS agents (
+                        agent_id TEXT PRIMARY KEY, payload TEXT NOT NULL, source TEXT NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS active_agents (
+                        agent_id TEXT PRIMARY KEY REFERENCES agents(agent_id) ON DELETE CASCADE,
+                        load REAL NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS active_agent_order ON active_agents(load,agent_id);
+                    CREATE TABLE IF NOT EXISTS agent_features (
+                        agent_id TEXT NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
+                        feature TEXT NOT NULL, PRIMARY KEY(agent_id,feature)
+                    );
+                    CREATE INDEX IF NOT EXISTS agent_feature_lookup ON agent_features(feature,agent_id);
+                    CREATE TABLE IF NOT EXISTS cases (
+                        case_id TEXT PRIMARY KEY, payload TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS cases_status ON cases(status,case_id);
+                    CREATE INDEX IF NOT EXISTS cases_tick_order
+                        ON cases(created,case_id) WHERE status='open';
+                    CREATE TABLE IF NOT EXISTS case_tick_checks (
+                        case_id TEXT PRIMARY KEY, next_due REAL,
+                        urgent_min INTEGER NOT NULL, normal_min INTEGER NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS requests (
+                        seq INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT NOT NULL, request_id TEXT NOT NULL,
+                        payload TEXT NOT NULL, eligible INTEGER NOT NULL, priority TEXT NOT NULL, created REAL NOT NULL,
+                        UNIQUE(case_id,request_id)
+                    );
+                    CREATE TABLE IF NOT EXISTS targets (
+                        case_id TEXT NOT NULL, request_id TEXT NOT NULL, identity TEXT NOT NULL,
+                        PRIMARY KEY(case_id,request_id,identity)
+                    );
+                    CREATE TABLE IF NOT EXISTS responses (
+                        case_id TEXT NOT NULL, request_id TEXT NOT NULL, identity TEXT NOT NULL,
+                        PRIMARY KEY(case_id,request_id,identity)
+                    );
+                    CREATE TABLE IF NOT EXISTS pending (
+                        identity TEXT NOT NULL, case_id TEXT NOT NULL, request_id TEXT NOT NULL,
+                        priority TEXT NOT NULL, created REAL NOT NULL, case_created REAL NOT NULL,
+                        request_seq INTEGER NOT NULL, PRIMARY KEY(identity,case_id,request_id)
+                    );
+                    CREATE INDEX IF NOT EXISTS pending_target_order
+                        ON pending(identity,priority,created,case_created,case_id,request_seq);
+                    CREATE INDEX IF NOT EXISTS pending_case_request ON pending(case_id,request_id);
+                    CREATE TABLE IF NOT EXISTS dirty (case_id TEXT PRIMARY KEY, published INTEGER NOT NULL);
+                    CREATE TABLE IF NOT EXISTS case_files (case_id TEXT PRIMARY KEY, signature TEXT NOT NULL);
+                    CREATE TABLE IF NOT EXISTS case_errors (case_id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+                    CREATE TABLE IF NOT EXISTS inventory (
+                        seq INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT NOT NULL UNIQUE, done INTEGER NOT NULL DEFAULT 0
+                    );
+                    CREATE INDEX IF NOT EXISTS remaining_inventory ON inventory(done,seq);
+                    CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                    CREATE TABLE IF NOT EXISTS roster_seen (agent_id TEXT PRIMARY KEY);
+                    CREATE TABLE IF NOT EXISTS handoff_rows (
+                        seq INTEGER PRIMARY KEY, case_id TEXT NOT NULL, item_id TEXT NOT NULL,
+                        state TEXT NOT NULL, actor TEXT NOT NULL, payload TEXT NOT NULL,
+                        UNIQUE(case_id,item_id)
+                    );
+                    CREATE INDEX IF NOT EXISTS handoff_case_order ON handoff_rows(case_id,seq);
+                    CREATE TABLE IF NOT EXISTS handoff_routes (
+                        scope TEXT NOT NULL, case_id TEXT NOT NULL, seq INTEGER NOT NULL
+                            REFERENCES handoff_rows(seq) ON DELETE CASCADE,
+                        PRIMARY KEY(scope,case_id,seq)
+                    ) WITHOUT ROWID;
+                    CREATE TABLE IF NOT EXISTS handoff_counts (scope TEXT PRIMARY KEY, n INTEGER NOT NULL);
+                    CREATE TABLE IF NOT EXISTS handoff_sources (case_id TEXT PRIMARY KEY, signature TEXT);
+                    CREATE INDEX IF NOT EXISTS handoff_dirty ON handoff_sources(case_id) WHERE signature IS NULL;
+        """)
+        if not db.execute("SELECT 1 FROM meta WHERE key='handoffs_complete'").fetchone():
+            complete = "0" if (self.root / "handoff_items").exists() else "1"
+            db.execute("INSERT INTO meta VALUES ('handoffs_complete',?)", (complete,))
+        if not db.execute("SELECT 1 FROM meta WHERE key='cases_complete'").fetchone():
+            try:
+                with os.scandir(self.root / "cases") as entries:
+                    legacy = next(entries, None) is not None
+            except FileNotFoundError:
+                legacy = False
+            db.executemany("INSERT INTO meta VALUES (?,?)", [("cases_complete", str(int(not legacy))),
+                           ("inventory_ready", str(int(not legacy)))])
 
     # LLM: 每连接只点查覆盖header；缺表或种子未完成时重用原安装器，其他SQLite错误原样拒绝。
     # 函数用途: 修复未初始化的schema，供调用者复核身份并在交给业务前提交。
-    def _ensure_schema(self, db: _ScopedHistoryConnection):
+    def _ensure_schema(self, db):
         try:
-            if db.execute(
-                "SELECT 1 FROM col_meta WHERE root_key=? AND key='cases_complete'", (db.root_key,),
-            ).fetchone():
+            if db.execute("SELECT 1 FROM meta WHERE key='cases_complete'").fetchone():
                 return False
         except OperationalError as exc:
-            if str(exc) != "no such table: col_meta":
+            if str(exc) != "no such table: meta":
                 raise
         self._install(db)
         return True
@@ -804,23 +225,26 @@ class CollaborationHistoryIndex:
     @contextmanager
     def _read_handoffs(self):
         try:
-            with self._read_connection(blocking=False) as db:
+            with self._read_snapshot(blocking=False) as db:
                 yield db
         except (OSError, sqlite3.Error, ValueError) as exc:
             raise HandoffCoverageError(f"索引读取失败（{type(exc).__name__}）") from exc
 
+    @contextmanager
+    def _read_snapshot(self, *, blocking=True, deadline=None):
+        self._sqlite_files()
+        # 预算限制等待；本页 SQL 已完成时仍核验快照，调用方按同一截止决定是否处理该页。
+        timeout = 5 if deadline is None else max(0, deadline - time.monotonic())
+        with readonly_sqlite_connection(self.path, blocking=blocking, timeout=timeout) as db:
+            db.execute("BEGIN")
+            yield db
+            self._sqlite_files()
+
     def mark_handoff_dirty(self, case_id):
         with self.connect() as db:
-            rk = db.root_key
-            previous = db.execute(
-                "SELECT signature FROM col_handoff_sources WHERE root_key=? AND case_id=?",
-                (rk, case_id),
-            ).fetchone()
-            db.execute(
-                "INSERT INTO col_handoff_sources(root_key, case_id, signature) VALUES (?,?,NULL) "
-                "ON CONFLICT(root_key, case_id) DO UPDATE SET signature=NULL",
-                (rk, case_id),
-            )
+            previous = db.execute("SELECT signature FROM handoff_sources WHERE case_id=?", (case_id,)).fetchone()
+            db.execute("INSERT INTO handoff_sources VALUES (?,NULL) ON CONFLICT(case_id) "
+                       "DO UPDATE SET signature=NULL", (case_id,))
             return previous[0] if previous else None
 
     @staticmethod
@@ -830,130 +254,70 @@ class CollaborationHistoryIndex:
 
     def publish_handoffs(self, case_id, signature, items, *, replace_case):
         with self.connect() as db:
-            rk = db.root_key
             if replace_case:
-                previous = db.execute(
-                    "SELECT seq,state,actor FROM col_handoff_rows WHERE root_key=? AND case_id=?",
-                    (rk, case_id),
-                )
+                previous = db.execute("SELECT seq,state,actor FROM handoff_rows WHERE case_id=?", (case_id,))
                 for seq, state, actor in previous.fetchall():
                     self._remove_handoff_routes(db, case_id, seq, state, actor)
-                db.execute("DELETE FROM col_handoff_rows WHERE root_key=? AND case_id=?", (rk, case_id))
+                db.execute("DELETE FROM handoff_rows WHERE case_id=?", (case_id,))
             for item in items:
-                old = db.execute(
-                    "SELECT seq,state,actor FROM col_handoff_rows WHERE root_key=? AND case_id=? AND item_id=?",
-                    (rk, case_id, item.item_id),
-                ).fetchone()
+                old = db.execute("SELECT seq,state,actor FROM handoff_rows WHERE case_id=? AND item_id=?",
+                                 (case_id, item.item_id)).fetchone()
                 if old is not None:
-                    self._remove_handoff_routes(db, case_id, old[0], old[1], old[2])
+                    self._remove_handoff_routes(db, case_id, *old)
                 seq = db.execute(
-                    "INSERT INTO col_handoff_rows(root_key,case_id,item_id,state,actor,payload) "
-                    "VALUES (?,?,?,?,?,?) "
-                    "ON CONFLICT(root_key,case_id,item_id) DO UPDATE SET "
-                    "state=excluded.state,actor=excluded.actor,payload=excluded.payload RETURNING seq",
-                    (rk, case_id, item.item_id, item.state, item.responsible_actor, _encode(item.to_dict())),
+                    "INSERT INTO handoff_rows(case_id,item_id,state,actor,payload) VALUES (?,?,?,?,?) "
+                    "ON CONFLICT(case_id,item_id) DO UPDATE SET state=excluded.state,actor=excluded.actor,"
+                    "payload=excluded.payload RETURNING seq",
+                    (case_id, item.item_id, item.state, item.responsible_actor, _encode(item.to_dict()))
                 ).fetchone()[0]
                 scopes = self._handoff_scopes(case_id, item.state, item.responsible_actor)
-                db.executemany(
-                    "INSERT INTO col_handoff_routes(root_key,scope,case_id,seq) VALUES (?,?,?,?)",
-                    ((rk, scope, case_id, seq) for scope in scopes),
-                )
-                db.executemany(
-                    "INSERT INTO col_handoff_counts(root_key,scope,n) VALUES (?,?,1) "
-                    "ON CONFLICT(root_key,scope) DO UPDATE SET n=n+1",
-                    ((rk, scope) for scope in scopes),
-                )
-            db.execute(
-                "UPDATE col_handoff_sources SET signature=? WHERE root_key=? AND case_id=?",
-                (signature, rk, case_id),
-            )
+                db.executemany("INSERT INTO handoff_routes VALUES (?,?,?)", ((scope, case_id, seq) for scope in scopes))
+                db.executemany("INSERT INTO handoff_counts VALUES (?,1) ON CONFLICT(scope) "
+                               "DO UPDATE SET n=n+1", ((scope,) for scope in scopes))
+            db.execute("UPDATE handoff_sources SET signature=? WHERE case_id=?", (signature, case_id))
 
-    def _remove_handoff_routes(self, db: _ScopedHistoryConnection, case_id, seq, state, actor):
-        rk = db.root_key
+    def _remove_handoff_routes(self, db, case_id, seq, state, actor):
         scopes = self._handoff_scopes(case_id, state, actor)
-        db.executemany(
-            "DELETE FROM col_handoff_routes WHERE root_key=? AND scope=? AND case_id=? AND seq=?",
-            ((rk, scope, case_id, seq) for scope in scopes),
-        )
-        db.executemany(
-            "UPDATE col_handoff_counts SET n=n-1 WHERE root_key=? AND scope=?",
-            ((rk, scope) for scope in scopes),
-        )
-        db.executemany(
-            "DELETE FROM col_handoff_counts WHERE root_key=? AND scope=? AND n<=0",
-            ((rk, scope) for scope in scopes),
-        )
+        db.executemany("DELETE FROM handoff_routes WHERE scope=? AND case_id=? AND seq=?",
+                       ((scope, case_id, seq) for scope in scopes))
+        db.executemany("UPDATE handoff_counts SET n=n-1 WHERE scope=?", ((scope,) for scope in scopes))
+        db.executemany("DELETE FROM handoff_counts WHERE scope=? AND n=0", ((scope,) for scope in scopes))
 
     def handoff_coverage(self):
-        if self.is_lazy_empty():
-            return True, []
-        with self._read_connection() as db:
-            rk = db.root_key
-            complete = db.execute(
-                "SELECT value FROM col_meta WHERE root_key=? AND key='handoffs_complete'", (rk,),
-            ).fetchone()
-            dirty = db.execute(
-                "SELECT case_id FROM col_handoff_sources WHERE root_key=? AND signature IS NULL "
-                "ORDER BY case_id LIMIT ?",
-                (rk, self.PAGE_SIZE),
-            ).fetchall()
-        return (complete is not None and complete[0] == "1"), [row[0] for row in dirty]
+        with self.connect() as db:
+            complete = db.execute("SELECT value FROM meta WHERE key='handoffs_complete'").fetchone()
+            dirty = db.execute("SELECT case_id FROM handoff_sources WHERE signature IS NULL "
+                               "ORDER BY case_id LIMIT ?", (self.PAGE_SIZE,)).fetchall()
+        return complete == ("1",), [row[0] for row in dirty]
 
     def complete_handoffs(self):
         with self.connect() as db:
-            db.execute(
-                "UPDATE col_meta SET value='1' WHERE root_key=? AND key='handoffs_complete'",
-                (db.root_key,),
-            )
+            db.execute("UPDATE meta SET value='1' WHERE key='handoffs_complete'")
 
     def handoff_page(self, *, case_id, state, actor, after, limit):
-        if self.is_lazy_empty():
-            if case_id is not None:
-                parts = ("handoff_items", case_id + ".jsonl")
-                current = file_signature(self.root.joinpath(*parts))
-                if current:
-                    raise HandoffCoverageError("该 case 的账本版本尚未提交")
-            return [], 0, None
         scope = _encode([case_id, state, actor])
         with self._read_handoffs() as db:
-            rk = db.root_key
             if case_id is None:
-                complete = db.execute(
-                    "SELECT value FROM col_meta WHERE root_key=? AND key='handoffs_complete'", (rk,),
-                ).fetchone()
-                dirty = db.execute(
-                    "SELECT 1 FROM col_handoff_sources WHERE root_key=? AND signature IS NULL LIMIT 1", (rk,),
-                ).fetchone()
-                if complete is None or complete[0] != "1" or dirty:
+                complete = db.execute("SELECT value FROM meta WHERE key='handoffs_complete'").fetchone()
+                dirty = db.execute("SELECT 1 FROM handoff_sources WHERE signature IS NULL LIMIT 1").fetchone()
+                if complete != ("1",) or dirty:
                     raise HandoffCoverageError("全局覆盖尚未提交")
             else:
                 parts = ("handoff_items", case_id + ".jsonl")
                 current = file_signature(self.root.joinpath(*parts))
-                indexed = db.execute(
-                    "SELECT signature FROM col_handoff_sources WHERE root_key=? AND case_id=?",
-                    (rk, case_id),
-                ).fetchone()
+                indexed = db.execute("SELECT signature FROM handoff_sources WHERE case_id=?", (case_id,)).fetchone()
                 if not _persisted_signature_matches(self.root, parts, indexed[0] if indexed else "", current):
                     raise HandoffCoverageError("该 case 的账本版本尚未提交")
-            count = db.execute(
-                "SELECT n FROM col_handoff_counts WHERE root_key=? AND scope=?", (rk, scope),
-            ).fetchone()
-            rows = [
-                (row[0], row[1], row[2])
-                for row in db.execute(
-                    "SELECT route.case_id,route.seq,item.payload FROM col_handoff_routes route "
-                    "CROSS JOIN col_handoff_rows item ON item.seq=route.seq AND item.root_key=route.root_key "
-                    "WHERE route.root_key=? AND route.scope=? AND (route.case_id,route.seq)>(?,?) "
-                    "ORDER BY route.case_id,route.seq LIMIT ?",
-                    (rk, scope, *after, limit + 1),
-                ).fetchall()
-            ]
+            count = db.execute("SELECT n FROM handoff_counts WHERE scope=?", (scope,)).fetchone()
+            rows = db.execute(
+                "SELECT route.case_id,route.seq,item.payload FROM handoff_routes route "
+                "CROSS JOIN handoff_rows item ON item.seq=route.seq "
+                "WHERE route.scope=? AND (route.case_id,route.seq)>(?,?) ORDER BY route.case_id,route.seq LIMIT ?",
+                (scope, *after, limit + 1)).fetchall()
             if case_id is None:
                 for candidate in {row[0] for row in rows}:
-                    signature = db.execute(
-                        "SELECT signature FROM col_handoff_sources WHERE root_key=? AND case_id=?",
-                        (rk, candidate),
-                    ).fetchone()
+                    signature = db.execute("SELECT signature FROM handoff_sources WHERE case_id=?",
+                                           (candidate,)).fetchone()
                     parts = ("handoff_items", candidate + ".jsonl")
                     current = file_signature(self.root.joinpath(*parts))
                     if signature is None or not _persisted_signature_matches(self.root, parts, signature[0], current):
@@ -965,12 +329,6 @@ class CollaborationHistoryIndex:
     @contextmanager
     def connect(self, *, deadline=None, blocking=True):
         """写者沿原独占门，SQLite 文件只由 SQLite 持有句柄。"""
-        if self._owner_root is not None:
-            self._ensure_materialized()
-            with kept_files.transaction(self._owner_root, scope="user", durable=True) as db:
-                yield _ScopedHistoryConnection(db, self._root_key)
-            return
-
         from ..io.sqlite_pool import open_budgeted_sqlite
         with locked_json_path(self.root / ".history-access", blocking=blocking, deadline_s=deadline), ExitStack() as resources:
             root_fd = None
@@ -1009,17 +367,14 @@ class CollaborationHistoryIndex:
             resources.callback(db.close)
             db.execute("PRAGMA foreign_keys=ON")
             verify()
-            scoped = _ScopedHistoryConnection(db, self._root_key)
             with db:
-                if self._ensure_schema(scoped):
+                if self._ensure_schema(db):
                     verify()
                     db.commit()
                     logger.warning("SQLITE_SCHEMA_REINSTALLED store=collaboration_history path=%s", self.path)
-                yield scoped
+                yield db
                 verify()
 
-    # LLM: 主库及 WAL/SHM/journal 逐个经父目录校验，避免 SQLite 之外额外打开数据库文件触发 POSIX 锁释放。
-    # 函数用途: 确认协作 SQLite 文件群未替换为符号链接或硬链接，并仅在显式写门下收紧权限。
     def _sqlite_files(self, *, root_fd=None, tighten=False):
         # POSIX 上另开再关闭主库或侧车可能释放进程内 SQLite 记录锁，权限修复也只走元数据。
         files = {}
@@ -1051,78 +406,50 @@ class CollaborationHistoryIndex:
             files[leaf] = info
         return files
 
-    # LLM: native 永远高于 legacy；status!=available 时只清活跃投影，不删历史身份行。
-    # 函数用途: 原子写入一条能力登记及其活跃/技能路由。
+    # LLM: 原子更新一个身份及活跃投影；legacy 可恢复 retired 身份，但不能覆盖 native 的后来登记。
+    # 函数用途: 按精确 agent_id 登记能力，并同步独立活跃投影。
     def upsert_agent(self, capability, *, source="native", connection=None):
         if connection is None:
             with self.connect() as db:
                 self.upsert_agent(capability, source=source, connection=db)
             return
         db = connection
-        rk = db.root_key
         if source == "legacy":
-            existing = db.execute(
-                "SELECT source FROM col_agents WHERE root_key=? AND agent_id=?",
-                (rk, capability.agent_id),
-            ).fetchone()
+            existing = db.execute("SELECT source FROM agents WHERE agent_id=?", (capability.agent_id,)).fetchone()
             if existing and existing[0] not in {"legacy", "retired"}:
                 return
-        db.execute(
-            "INSERT INTO col_agents(root_key, agent_id, payload, source) VALUES (?,?,?,?) "
-            "ON CONFLICT(root_key, agent_id) DO UPDATE SET payload=excluded.payload,source=excluded.source",
-            (rk, capability.agent_id, _encode(capability.to_dict()), source),
-        )
-        db.execute("DELETE FROM col_active_agents WHERE root_key=? AND agent_id=?", (rk, capability.agent_id))
-        db.execute("DELETE FROM col_agent_features WHERE root_key=? AND agent_id=?", (rk, capability.agent_id))
+        db.execute("INSERT INTO agents VALUES (?,?,?) ON CONFLICT(agent_id) DO UPDATE SET "
+                   "payload=excluded.payload,source=excluded.source",
+                   (capability.agent_id, _encode(capability.to_dict()), source))
+        db.execute("DELETE FROM active_agents WHERE agent_id=?", (capability.agent_id,))
+        db.execute("DELETE FROM agent_features WHERE agent_id=?", (capability.agent_id,))
         if capability.status == AGENT_CAPABILITY_STATUS_AVAILABLE:
-            db.execute(
-                "INSERT INTO col_active_agents(root_key, agent_id, load) VALUES (?,?,?)",
-                (rk, capability.agent_id, capability.load),
-            )
-            db.executemany(
-                "INSERT OR IGNORE INTO col_agent_features(root_key, agent_id, feature) VALUES (?,?,?)",
-                [(rk, capability.agent_id, item) for item in capability.capabilities],
-            )
+            db.execute("INSERT INTO active_agents VALUES (?,?)", (capability.agent_id, capability.load))
+            db.executemany("INSERT OR IGNORE INTO agent_features VALUES (?,?)",
+                           [(capability.agent_id, item) for item in capability.capabilities])
 
     # LLM: 固定页迁移旧来源；已知来源整文件消失也完成一次 retire，空签名作耐久完成标记，保留身份和 open 责任。
     # 函数用途: 可重启迁移任意大小旧名册，原件不改，重复身份遵守最后旧行及 native 优先规则。
     def migrate_roster(self):
         parts = ("agent_capabilities.json",)
         path = self.root.joinpath(*parts)
-        signature = file_signature(path)
-        if self.is_lazy_empty() and not signature:
-            return
-        with ExitStack() as stack:
-            if self._owner_root is None:
-                stack.enter_context(locked_json_path(self.root / ".history-roster-migration"))
-                signature = file_signature(path)
+        with locked_json_path(self.root / ".history-roster-migration"):
+            signature = file_signature(path)
             with self.connect() as db:
-                rk = db.root_key
-                meta = dict(db.execute(
-                    "SELECT key,value FROM col_meta WHERE root_key=? AND key LIKE 'roster_%'", (rk,),
-                ))
+                meta = dict(db.execute("SELECT key,value FROM meta WHERE key LIKE 'roster_%'"))
                 if _persisted_signature_matches(self.root, parts, meta.get("roster_complete"), signature):
                     if meta["roster_complete"] != signature:
-                        db.execute(
-                            "UPDATE col_meta SET value=? WHERE root_key=? AND key='roster_complete'",
-                            (signature, rk),
-                        )
+                        db.execute("UPDATE meta SET value=? WHERE key='roster_complete'", (signature,))
                     return
                 if not signature and "roster_complete" not in meta and not meta.get("roster_work"):
                     return
                 same_work = _persisted_signature_matches(self.root, parts, meta.get("roster_work"), signature)
                 offset = int(meta.get("roster_offset", "0")) if same_work else 0
                 if not same_work:
-                    db.execute("DELETE FROM col_roster_seen WHERE root_key=?", (rk,))
-                    db.executemany(
-                        "INSERT OR REPLACE INTO col_meta(root_key, key, value) VALUES (?,?,?)",
-                        [(rk, "roster_work", signature), (rk, "roster_offset", "0")],
-                    )
+                    db.execute("DELETE FROM roster_seen")
+                    db.executemany("INSERT OR REPLACE INTO meta VALUES (?,?)", [("roster_work", signature), ("roster_offset", "0")])
                 elif meta["roster_work"] != signature:
-                    db.execute(
-                        "UPDATE col_meta SET value=? WHERE root_key=? AND key='roster_work'",
-                        (signature, rk),
-                    )
+                    db.execute("UPDATE meta SET value=? WHERE key='roster_work'", (signature,))
             if signature:
                 descriptor = open_readonly_file_beneath(self.root, (path.name,))
                 page, count = [], 0
@@ -1139,80 +466,40 @@ class CollaborationHistoryIndex:
             if file_signature(path) != signature:
                 raise ValueError("legacy capability roster changed during migration")
             with self.connect() as db:
-                rk = db.root_key
-                retired = (
-                    "SELECT agent_id FROM col_agents WHERE root_key=? AND source='legacy' "
-                    "AND agent_id NOT IN (SELECT agent_id FROM col_roster_seen WHERE root_key=?)"
-                )
-                db.execute(f"DELETE FROM col_active_agents WHERE root_key=? AND agent_id IN ({retired})", (rk, rk, rk))
-                db.execute(f"DELETE FROM col_agent_features WHERE root_key=? AND agent_id IN ({retired})", (rk, rk, rk))
-                db.execute(
-                    "UPDATE col_agents SET source='retired' WHERE root_key=? AND source='legacy' "
-                    "AND agent_id NOT IN (SELECT agent_id FROM col_roster_seen WHERE root_key=?)",
-                    (rk, rk),
-                )
-                db.execute(
-                    "INSERT OR REPLACE INTO col_meta(root_key, key, value) VALUES (?,'roster_complete',?)",
-                    (rk, signature),
-                )
+                retired = "SELECT agent_id FROM agents WHERE source='legacy' AND agent_id NOT IN (SELECT agent_id FROM roster_seen)"
+                db.execute(f"DELETE FROM active_agents WHERE agent_id IN ({retired})")
+                db.execute(f"DELETE FROM agent_features WHERE agent_id IN ({retired})")
+                db.execute("UPDATE agents SET source='retired' WHERE source='legacy' AND agent_id NOT IN (SELECT agent_id FROM roster_seen)")
+                db.execute("INSERT OR REPLACE INTO meta VALUES ('roster_complete',?)", (signature,))
 
     # LLM: checkpoint 与本页能力行在同一事务，失败回滚整页；非对象旧值按原读取语义忽略但仍推进源序号。
     # 函数用途: 提交最多一页旧身份及耐久偏移。
     def _roster_page(self, page, offset):
         with self.connect() as db:
-            rk = db.root_key
             for item in page:
                 if not isinstance(item, dict):
                     continue
                 capability = AgentCapability.from_dict(item)
                 self.upsert_agent(capability, source="legacy", connection=db)
-                db.execute(
-                    "INSERT OR IGNORE INTO col_roster_seen(root_key, agent_id) VALUES (?,?)",
-                    (rk, capability.agent_id),
-                )
-            db.execute(
-                "INSERT OR REPLACE INTO col_meta(root_key, key, value) VALUES (?,'roster_offset',?)",
-                (rk, str(offset)),
-            )
+                db.execute("INSERT OR IGNORE INTO roster_seen VALUES (?)", (capability.agent_id,))
+            db.execute("INSERT OR REPLACE INTO meta VALUES ('roster_offset',?)", (str(offset),))
 
     # LLM: 全集读取保留公开报告语义，不能让历史身份丢失。
     # 函数用途: 返回所有已登记身份的独立能力模型。
     def agents(self):
-        if self.is_lazy_empty():
-            return []
-        if not self._cold_legacy_readonly:
-            self.migrate_roster()
-        with self._read_connection() as db:
-            return [
-                AgentCapability.from_dict(json.loads(row[0]))
-                for row in db.execute(
-                    "SELECT payload FROM col_agents WHERE root_key=? ORDER BY rowid",
-                    (db.root_key,),
-                )
-            ]
+        self.migrate_roster()
+        with self.connect() as db:
+            return [AgentCapability.from_dict(json.loads(row[0])) for row in db.execute("SELECT payload FROM agents ORDER BY rowid")]
 
     # LLM: 精确指纹读不遍历历史；写者在原 case 锁内以此核验自己将要改写的规范版本。
     # 函数用途: 读取一个已发表 case 的来源指纹。
     def case_signature(self, case_id):
-        if self.is_lazy_empty():
-            return None
-        with self._read_connection() as db:
-            row = db.execute(
-                "SELECT signature FROM col_case_files WHERE root_key=? AND case_id=?",
-                (db.root_key, case_id),
-            ).fetchone()
+        with self.connect() as db:
+            row = db.execute("SELECT signature FROM case_files WHERE case_id=?", (case_id,)).fetchone()
             return row[0] if row else None
 
     def tick_page(self, *, now, limits, limit, deadline):
         """在同一 SQLite 只读事务中扫描固定页，未安装索引时保持覆盖未完成。"""
-        if self.is_lazy_empty():
-            self._last_tick_min_due = math.inf
-            return None, [], False, False
-        if self._owner_root is not None:
-            try:
-                return self._read_tick_page(now=now, limits=limits, limit=limit, deadline=deadline)
-            except FileNotFoundError:  # absent: runtime.db 尚未创建时保持覆盖未完成。
-                return None, (), True, False
         try:
             try:
                 return self._read_tick_page(now=now, limits=limits, limit=limit, deadline=deadline)
@@ -1224,7 +511,7 @@ class CollaborationHistoryIndex:
             with self.connect(deadline=deadline, blocking=False):
                 pass
             return self._read_tick_page(now=now, limits=limits, limit=limit, deadline=deadline)
-        except FileNotFoundError:  # absent: 独立投影库尚未创建时保持覆盖未完成。
+        except FileNotFoundError:
             return None, (), True, False
         except ProjectionReadUnavailableError as exc:
             if exc.reason == "projection_file_missing":
@@ -1237,8 +524,8 @@ class CollaborationHistoryIndex:
         cache_key = ("tick_page_raw", int(limit))
 
         def _load_raw(_key):
-            with self._read_connection(deadline=deadline) as db:
-                if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='col_meta'").fetchone():
+            with self._read_snapshot(deadline=deadline) as db:
+                if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='meta'").fetchone():
                     return (False, None, (), True, False)
                 return (True, *self._tick_page_raw_from_snapshot(db, limit=limit))
 
@@ -1267,31 +554,22 @@ class CollaborationHistoryIndex:
         self._last_tick_min_due = min_due if all_checked else None
         return cursor, rows, partial, dirty
 
-    def _tick_page_raw_from_snapshot(self, db: _ScopedHistoryConnection, *, limit):
-        rk = db.root_key
-        cursor_row = db.execute(
-            "SELECT value FROM col_meta WHERE root_key=? AND key='case_tick_cursor'", (rk,),
-        ).fetchone()
-        cursor = (cursor_row[0],) if cursor_row is not None else None
+    def _tick_page_raw_from_snapshot(self, db, *, limit):
+        cursor = db.execute("SELECT value FROM meta WHERE key='case_tick_cursor'").fetchone()
         after = tuple(json.loads(cursor[0])) if cursor and cursor[0] != "null" else None
         boundary = "AND (c.created,c.case_id)>(?,?)" if after is not None else ""
-        raw_rows = tuple(
-            tuple(r) for r in db.execute(
-                "SELECT c.created,c.case_id,f.signature,d.case_id IS NOT NULL,"
-                "t.case_id IS NULL,t.urgent_min,t.normal_min,t.next_due "
-                "FROM col_cases c INDEXED BY idx_col_cases_open_order "
-                "LEFT JOIN col_case_files f ON f.root_key=c.root_key AND f.case_id=c.case_id "
-                "LEFT JOIN col_dirty d ON d.root_key=c.root_key AND d.case_id=c.case_id "
-                "LEFT JOIN col_case_tick_checks t ON t.root_key=c.root_key AND t.case_id=c.case_id "
-                f"WHERE c.root_key=? AND c.status='open' {boundary} ORDER BY c.created,c.case_id LIMIT ?",
-                (rk, *(after or ()), limit),
-            ).fetchall()
-        )
-        comp_row = db.execute(
-            "SELECT value FROM col_meta WHERE root_key=? AND key='cases_complete'", (rk,),
-        ).fetchone()
-        partial = comp_row is None or comp_row[0] != "1"
-        dirty = db.execute("SELECT 1 FROM col_dirty WHERE root_key=? LIMIT 1", (rk,)).fetchone() is not None
+        raw_rows = tuple(db.execute(
+            "SELECT c.created,c.case_id,f.signature,d.case_id IS NOT NULL,"
+            "t.case_id IS NULL,t.urgent_min,t.normal_min,t.next_due "
+            "FROM cases c INDEXED BY cases_tick_order "
+            "LEFT JOIN case_files f ON f.case_id=c.case_id "
+            "LEFT JOIN dirty d ON d.case_id=c.case_id "
+            "LEFT JOIN case_tick_checks t ON t.case_id=c.case_id "
+            f"WHERE c.status='open' {boundary} ORDER BY c.created,c.case_id LIMIT ?",
+            (*(after or ()), limit),
+        ).fetchall())
+        partial = db.execute("SELECT value FROM meta WHERE key='cases_complete'").fetchone() != ("1",)
+        dirty = db.execute("SELECT 1 FROM dirty LIMIT 1").fetchone() is not None
         return cursor, raw_rows, partial, dirty
 
     def save_tick_progress(self, *, previous, cursor, checks, limits):
@@ -1299,41 +577,27 @@ class CollaborationHistoryIndex:
         self._note_case_write()
         # 到期后仍可无等待地提交已完成页；锁忙时保留旧游标，下一轮重读。
         with self.connect(blocking=False) as db:
-            rk = db.root_key
-            encoded = json.dumps(cursor)
             db.executemany(
-                "INSERT OR REPLACE INTO col_case_tick_checks(root_key, case_id, next_due, urgent_min, normal_min) "
-                "SELECT f.root_key,f.case_id,?,?,? FROM col_case_files f "
-                "JOIN col_cases c ON c.root_key=f.root_key AND c.case_id=f.case_id "
-                "WHERE f.root_key=? AND f.case_id=? AND f.signature=? AND c.status='open' "
-                "AND NOT EXISTS(SELECT 1 FROM col_dirty d WHERE d.root_key=f.root_key AND d.case_id=f.case_id)",
-                [(next_due, *limits, rk, case_id, signature) for case_id, signature, next_due in checks],
+                "INSERT OR REPLACE INTO case_tick_checks "
+                "SELECT f.case_id,?,?,? FROM case_files f JOIN cases c ON c.case_id=f.case_id "
+                "WHERE f.case_id=? AND f.signature=? AND c.status='open' "
+                "AND NOT EXISTS(SELECT 1 FROM dirty d WHERE d.case_id=f.case_id)",
+                [(next_due, *limits, case_id, signature) for case_id, signature, next_due in checks],
             )
+            encoded = json.dumps(cursor)
             if previous is None:
-                db.execute(
-                    "INSERT OR IGNORE INTO col_meta(root_key, key, value) VALUES (?,'case_tick_cursor',?)",
-                    (rk, encoded),
-                )
+                db.execute("INSERT OR IGNORE INTO meta VALUES ('case_tick_cursor',?)", (encoded,))
             else:
-                db.execute(
-                    "UPDATE col_meta SET value=? WHERE root_key=? AND key='case_tick_cursor' AND value=?",
-                    (encoded, rk, previous[0]),
-                )
+                db.execute("UPDATE meta SET value=? WHERE key='case_tick_cursor' AND value=?", (encoded, previous[0]))
 
     # LLM: 索引未结标记先于 canonical 写；旧已发表事实只能增强，首次写失败不可释放已知旧 case。
     # 函数用途: 耐久标记一个 case 的投影正在更新。
     def mark_dirty(self, case_id, *, published):
         self._note_case_write()
         with self.connect() as db:
-            rk = db.root_key
-            published = published or bool(db.execute(
-                "SELECT 1 FROM col_cases WHERE root_key=? AND case_id=?", (rk, case_id),
-            ).fetchone())
-            db.execute(
-                "INSERT INTO col_dirty(root_key, case_id, published) VALUES (?,?,?) "
-                "ON CONFLICT(root_key, case_id) DO UPDATE SET published=max(published,excluded.published)",
-                (rk, case_id, int(published)),
-            )
+            published = published or bool(db.execute("SELECT 1 FROM cases WHERE case_id=?", (case_id,)).fetchone())
+            db.execute("INSERT INTO dirty VALUES (?,?) ON CONFLICT(case_id) DO UPDATE SET "
+                       "published=max(published,excluded.published)", (case_id, int(published)))
 
     # LLM: 物理账本 ID 是 SQL 写入边界，混入其它 case 的模型必须在任何事务修改前拒绝。
     # 函数用途: 防御性核对一个事件或恢复批次的归属。
@@ -1355,78 +619,54 @@ class CollaborationHistoryIndex:
                 self._put_request(db, request)
             if evidence is not None:
                 self._put_evidence(db, evidence)
-            rk = db.root_key
-            db.execute("INSERT OR REPLACE INTO col_case_files(root_key, case_id, signature) VALUES (?,?,?)", (rk, case_id, signature))
-            db.execute("DELETE FROM col_case_tick_checks WHERE root_key=? AND case_id=?", (rk, case_id))
-            db.execute("DELETE FROM col_dirty WHERE root_key=? AND case_id=?", (rk, case_id))
+            db.execute("INSERT OR REPLACE INTO case_files VALUES (?,?)", (case_id, signature))
+            db.execute("DELETE FROM case_tick_checks WHERE case_id=?", (case_id,))
+            db.execute("DELETE FROM dirty WHERE case_id=?", (case_id,))
 
     # LLM: case 原状态仍按字面 open 匹配；关闭时清热路由，重开时按保留的请求/回应恢复，不删除历史身份。
     # 函数用途: 更新一个 case 的规范投影及其路由状态。
-    def _put_case(self, db: _ScopedHistoryConnection, case):
-        db.execute(
-            "INSERT INTO col_cases(root_key, case_id, payload, status, created) VALUES (?,?,?,?,?) "
-            "ON CONFLICT(root_key, case_id) DO UPDATE SET "
-            "payload=excluded.payload,status=excluded.status,created=excluded.created",
-            (db.root_key, case.case_id, _encode(case.to_dict()), case.status, case.created_at),
-        )
+    def _put_case(self, db, case):
+        db.execute("INSERT INTO cases VALUES (?,?,?,?) ON CONFLICT(case_id) DO UPDATE SET "
+                   "payload=excluded.payload,status=excluded.status,created=excluded.created",
+                   (case.case_id, _encode(case.to_dict()), case.status, case.created_at))
         self._refresh_routes(db, case.case_id)
 
     # LLM: completed 没有证据时仍按原 pending 语义等待；只有 declined/blocked 排除，精确目标不扩名/角色。
     # 函数用途: 保存一条请求的最后快照、目标集合和独立热路由。
-    def _put_request(self, db: _ScopedHistoryConnection, request):
+    def _put_request(self, db, request):
         eligible = int(not (is_declined_request_status(request.status) or is_blocked_request_status(request.status)))
-        rk = db.root_key
-        db.execute(
-            "INSERT INTO col_requests(root_key,case_id,request_id,payload,eligible,priority,created) "
-            "VALUES (?,?,?,?,?,?,?) "
-            "ON CONFLICT(root_key,case_id,request_id) DO UPDATE SET payload=excluded.payload,"
-            "eligible=excluded.eligible,priority=excluded.priority,created=excluded.created",
-            (rk, request.case_id, request.request_id, _encode(request.to_dict()), eligible, request.priority, request.created_at),
-        )
-        db.execute(
-            "DELETE FROM col_targets WHERE root_key=? AND case_id=? AND request_id=?",
-            (rk, request.case_id, request.request_id),
-        )
-        db.executemany(
-            "INSERT INTO col_targets(root_key, case_id, request_id, identity) VALUES (?,?,?,?)",
-            [(rk, request.case_id, request.request_id, identity) for identity in agent_identity_keys(request.target_agent_ids)],
-        )
+        db.execute("INSERT INTO requests(case_id,request_id,payload,eligible,priority,created) VALUES (?,?,?,?,?,?) "
+                   "ON CONFLICT(case_id,request_id) DO UPDATE SET payload=excluded.payload,eligible=excluded.eligible,"
+                   "priority=excluded.priority,created=excluded.created",
+                   (request.case_id, request.request_id, _encode(request.to_dict()), eligible, request.priority, request.created_at))
+        db.execute("DELETE FROM targets WHERE case_id=? AND request_id=?", (request.case_id, request.request_id))
+        db.executemany("INSERT INTO targets VALUES (?,?,?)", [(request.case_id, request.request_id, identity)
+                       for identity in agent_identity_keys(request.target_agent_ids)])
         self._refresh_routes(db, request.case_id, request.request_id)
 
     # LLM: 任意有效回应都停止同一 source 的等待，matched 不改变该合同；回应历史永久保留供改派/重开复核。
     # 函数用途: 登记请求的精确回应身份，移除已回答的热路由。
-    def _put_evidence(self, db: _ScopedHistoryConnection, evidence):
+    def _put_evidence(self, db, evidence):
         if evidence.request_id and evidence.source_agent_id:
-            rk = db.root_key
-            db.executemany(
-                "INSERT OR IGNORE INTO col_responses(root_key, case_id, request_id, identity) VALUES (?,?,?,?)",
-                [(rk, evidence.case_id, evidence.request_id, identity) for identity in agent_identity_keys(evidence.source_agent_id)],
-            )
+            db.executemany("INSERT OR IGNORE INTO responses VALUES (?,?,?)", [
+                (evidence.case_id, evidence.request_id, identity) for identity in agent_identity_keys(evidence.source_agent_id)])
             self._refresh_routes(db, evidence.case_id, evidence.request_id)
 
     # LLM: 所有删除和重建均带 case/request 索引键；热表不包含关闭 case、拒绝/阻塞及已回应的目标。
     # 函数用途: 只重算被修改的 case 或请求的派发候选。
-    def _refresh_routes(self, db: _ScopedHistoryConnection, case_id, request_id=None):
-        rk = db.root_key
-        where, values = "root_key=? AND case_id=?", [rk, case_id]
-        selected = "t.root_key=? AND t.case_id=?"
+    def _refresh_routes(self, db, case_id, request_id=None):
+        where, values = "case_id=?", [case_id]
+        selected = "t.case_id=?"
         if request_id is not None:
             where += " AND request_id=?"
             selected += " AND t.request_id=?"
             values.append(request_id)
-        db.execute("DELETE FROM col_pending WHERE " + where, values)
-        db.execute(
-            "INSERT OR IGNORE INTO col_pending"
-            "(root_key,identity,case_id,request_id,priority,created,case_created,request_seq) "
-            "SELECT t.root_key,t.identity,t.case_id,t.request_id,r.priority,r.created,c.created,r.seq "
-            "FROM col_targets t "
-            "JOIN col_requests r ON r.root_key=t.root_key AND r.case_id=t.case_id AND r.request_id=t.request_id "
-            "JOIN col_cases c ON c.root_key=t.root_key AND c.case_id=t.case_id "
-            "WHERE " + selected + " AND c.status='open' AND r.eligible=1 "
-            "AND NOT EXISTS(SELECT 1 FROM col_responses e WHERE e.root_key=t.root_key AND e.case_id=t.case_id "
-            "AND e.request_id=t.request_id AND e.identity=t.identity)",
-            values,
-        )
+        db.execute("DELETE FROM pending WHERE " + where, values)
+        db.execute("INSERT OR IGNORE INTO pending SELECT t.identity,t.case_id,t.request_id,r.priority,r.created,c.created,r.seq "
+                   "FROM targets t JOIN requests r ON r.case_id=t.case_id AND r.request_id=t.request_id "
+                   "JOIN cases c ON c.case_id=t.case_id WHERE " + selected + " AND c.status='open' AND r.eligible=1 "
+                   "AND NOT EXISTS(SELECT 1 FROM responses e WHERE e.case_id=t.case_id "
+                   "AND e.request_id=t.request_id AND e.identity=t.identity)", values)
 
     # LLM: 仅迁移或精确 dirty 恢复走全 case 重建；规范文件错误保留在独立错误表，不冒充空账。
     # 函数用途: 在原 case 锁内原子替换一个 case 的读投影并清理耐久 pending。
@@ -1435,278 +675,245 @@ class CollaborationHistoryIndex:
         self._assert_case_rows(case.case_id, evidence)
         self._note_case_write()
         with self.connect() as db:
-            rk = db.root_key
-            for table in ("col_pending", "col_targets", "col_responses", "col_requests"):
-                db.execute(f"DELETE FROM {table} WHERE root_key=? AND case_id=?", (rk, case.case_id))
+            for table in ("pending", "targets", "responses", "requests"):
+                db.execute(f"DELETE FROM {table} WHERE case_id=?", (case.case_id,))
             self._put_case(db, case)
             for request in requests:
                 self._put_request(db, request)
             for item in evidence:
                 self._put_evidence(db, item)
-            db.execute("DELETE FROM col_case_errors WHERE root_key=? AND case_id=?", (rk, case.case_id))
+            db.execute("DELETE FROM case_errors WHERE case_id=?", (case.case_id,))
             if errors:
-                db.execute("INSERT INTO col_case_errors(root_key, case_id, payload) VALUES (?,?,?)", (rk, case.case_id, _encode(errors)))
-            db.execute("INSERT OR REPLACE INTO col_case_files(root_key, case_id, signature) VALUES (?,?,?)", (rk, case.case_id, signature))
-            db.execute("DELETE FROM col_case_tick_checks WHERE root_key=? AND case_id=?", (rk, case.case_id))
-            db.execute("DELETE FROM col_dirty WHERE root_key=? AND case_id=?", (rk, case.case_id))
+                db.execute("INSERT INTO case_errors VALUES (?,?)", (case.case_id, _encode(errors)))
+            db.execute("INSERT OR REPLACE INTO case_files VALUES (?,?)", (case.case_id, signature))
+            db.execute("DELETE FROM case_tick_checks WHERE case_id=?", (case.case_id,))
+            db.execute("DELETE FROM dirty WHERE case_id=?", (case_id := case.case_id,))
 
     # LLM: 首写尚未发表需耐久 published=0 且 canonical 缺失共同证明；旧已发表缺失一直保持未知。
     # 函数用途: 精确清除没有产生任何 case 的失败首写占位。
     def discard_unpublished(self, case_id):
         self._note_case_write()
         with self.connect() as db:
-            rk = db.root_key
-            row = db.execute("SELECT published FROM col_dirty WHERE root_key=? AND case_id=?", (rk, case_id)).fetchone()
-            if row is not None and row[0] == 0 and not db.execute("SELECT 1 FROM col_cases WHERE root_key=? AND case_id=?", (rk, case_id)).fetchone():
-                db.execute("DELETE FROM col_dirty WHERE root_key=? AND case_id=?", (rk, case_id))
+            row = db.execute("SELECT published FROM dirty WHERE case_id=?", (case_id,)).fetchone()
+            if row == (0,) and not db.execute("SELECT 1 FROM cases WHERE case_id=?", (case_id,)).fetchone():
+                db.execute("DELETE FROM dirty WHERE case_id=?", (case_id,))
                 return True
             return False
 
     # LLM: 只选固定一页已知 ID；调用方在原 case 锁内重读，不用目录发现恢复 pending。
     # 函数用途: 为生产恢复返回一页未结 case。
     def dirty_cases(self):
-        if self.is_lazy_empty():
-            return []
-        with self._read_connection() as db:
-            return [
-                row[0] for row in db.execute(
-                    "SELECT case_id FROM col_dirty WHERE root_key=? ORDER BY case_id LIMIT ?",
-                    (db.root_key, self.PAGE_SIZE),
-                )
-            ]
+        with self.connect() as db:
+            return [row[0] for row in db.execute("SELECT case_id FROM dirty ORDER BY case_id LIMIT ?", (self.PAGE_SIZE,))]
 
     # LLM: 覆盖观察不枚举目录；耐久 dirty 也是未收敛工作，不能因旧迁移完成而忽略精确恢复通知。
     # 函数用途: 返回迁移/精确修复是否完成及剩余维护工作量。
     def coverage(self):
-        if self.is_lazy_empty():
-            return {"complete": True, "remaining": 0}
-        with self._read_connection() as db:
-            rk = db.root_key
-            comp = db.execute("SELECT value FROM col_meta WHERE root_key=? AND key='cases_complete'", (rk,)).fetchone()
-            complete = comp is not None and comp[0] == "1"
-            remaining = db.execute("SELECT count(*) FROM col_inventory WHERE root_key=? AND done=0", (rk,)).fetchone()[0]
-            remaining += db.execute("SELECT count(*) FROM col_dirty WHERE root_key=?", (rk,)).fetchone()[0]
+        with self.connect() as db:
+            complete = db.execute("SELECT value FROM meta WHERE key='cases_complete'").fetchone()[0] == "1"
+            remaining = db.execute("SELECT count(*) FROM inventory WHERE done=0").fetchone()[0]
+            remaining += db.execute("SELECT count(*) FROM dirty").fetchone()[0]
             return {"complete": complete and remaining == 0, "remaining": remaining}
 
     # LLM: 后台一次发现后使用稳定 SQL seq；包括已知 SQL case，防止缺 canonical 的旧身份被静默丢弃。
     # 函数用途: 建立可重启的 case 库存，每次内存及 SQL 参数为固定页。
     def inventory_batch(self):
-        if self.is_lazy_empty():
-            return []
         self._note_case_write()
-        with ExitStack() as stack:
-            if self._owner_root is None:
-                stack.enter_context(locked_json_path(self.root / ".history-inventory"))
+        with locked_json_path(self.root / ".history-inventory"):
             with self.connect() as db:
-                rk = db.root_key
-                ready_row = db.execute("SELECT value FROM col_meta WHERE root_key=? AND key='inventory_ready'", (rk,)).fetchone()
-                ready = ready_row is not None and ready_row[0] == "1"
+                ready = db.execute("SELECT value FROM meta WHERE key='inventory_ready'").fetchone()[0] == "1"
                 if not ready:
-                    cursor = db.execute("SELECT case_id FROM col_cases WHERE root_key=? ORDER BY case_id", (rk,))
+                    cursor = db.execute("SELECT case_id FROM cases ORDER BY case_id")
                     for page in iter(lambda: cursor.fetchmany(self.PAGE_SIZE), []):
-                        db.executemany(
-                            "INSERT OR IGNORE INTO col_inventory(root_key, case_id) VALUES (?,?)",
-                            [(rk, r[0]) for r in page],
-                        )
+                        db.executemany("INSERT OR IGNORE INTO inventory(case_id) VALUES (?)", page)
             if not ready:
                 page = []
-                try:
-                    with os.scandir(self.root / "cases") as entries:
-                        for entry in entries:
-                            if entry.name.endswith(".json"):
-                                page.append((self._root_key, entry.name[:-5]))
-                            if len(page) == self.PAGE_SIZE:
-                                with self.connect() as db:
-                                    db.executemany("INSERT OR IGNORE INTO col_inventory(root_key, case_id) VALUES (?,?)", page)
-                                page.clear()
-                except FileNotFoundError:  # absent: 新项目尚无 cases 目录，直接标记库存就绪。
-                    pass
+                with os.scandir(self.root / "cases") as entries:
+                    for entry in entries:
+                        if entry.name.endswith(".json"):
+                            page.append((entry.name[:-5],))
+                        if len(page) == self.PAGE_SIZE:
+                            with self.connect() as db:
+                                db.executemany("INSERT OR IGNORE INTO inventory(case_id) VALUES (?)", page)
+                            page.clear()
                 with self.connect() as db:
-                    db.executemany("INSERT OR IGNORE INTO col_inventory(root_key, case_id) VALUES (?,?)", page)
-                    db.execute("UPDATE col_meta SET value='1' WHERE root_key=? AND key='inventory_ready'", (db.root_key,))
-            with self._read_connection() as db:
-                return [
-                    (row[0], row[1]) for row in db.execute(
-                        "SELECT seq,case_id FROM col_inventory WHERE root_key=? AND done=0 ORDER BY seq LIMIT ?",
-                        (db.root_key, self.PAGE_SIZE),
-                    )
-                ]
+                    db.executemany("INSERT OR IGNORE INTO inventory(case_id) VALUES (?)", page)
+                    db.execute("UPDATE meta SET value='1' WHERE key='inventory_ready'")
+            with self.connect() as db:
+                return list(db.execute("SELECT seq,case_id FROM inventory WHERE done=0 ORDER BY seq LIMIT ?", (self.PAGE_SIZE,)))
 
     # LLM: 只有原文件复核成功的精确 case 才完成；失败库存不跳过，后续维护可在原 seq 重试。
-    # 函数用途: 标记一条迁移库存完成，并在全部库存清空后提交完整覆盖。
+    # 函数用途: 标记一条迁移库存完成并按真实剩余数发布覆盖。
     def complete_inventory(self, seq):
-        if self.is_lazy_empty() and seq is None:
-            return
         self._note_case_write()
         with self.connect() as db:
-            rk = db.root_key
             if seq is not None:
-                db.execute("UPDATE col_inventory SET done=1 WHERE root_key=? AND seq=?", (rk, seq))
-            remaining = db.execute("SELECT 1 FROM col_inventory WHERE root_key=? AND done=0 LIMIT 1", (rk,)).fetchone()
-            ready_row = db.execute("SELECT value FROM col_meta WHERE root_key=? AND key='inventory_ready'", (rk,)).fetchone()
-            ready = ready_row is not None and ready_row[0] == "1"
-            db.execute(
-                "UPDATE col_meta SET value=? WHERE root_key=? AND key='cases_complete'",
-                (str(int(ready and not remaining)), rk),
-            )
+                db.execute("UPDATE inventory SET done=1 WHERE seq=?", (seq,))
+            remaining = db.execute("SELECT 1 FROM inventory WHERE done=0 LIMIT 1").fetchone()
+            ready = db.execute("SELECT value FROM meta WHERE key='inventory_ready'").fetchone()[0] == "1"
+            db.execute("UPDATE meta SET value=? WHERE key='cases_complete'", (str(int(ready and not remaining)),))
 
     # LLM: 一个读事务按精确身份点查；错误查询固定稀疏错误表为外层，不让优化器反向遍历所有 open case。
     # 函数用途: 获取有限目标的待回应请求及覆盖/坏账事实，关闭及已回应历史不进入候选。
     def pending_rows(self, identities, limit):
-        if self.is_lazy_empty():
-            return [], []
         identities = sorted(identities)
         selected, errors = {}, []
         slots = ",".join("?" for _ in identities)
-        with self._read_connection() as db:
-            rk = db.root_key
+        with self.connect() as db:
+            db.execute("BEGIN")
             for identity in identities:
-                sql = (
-                    "SELECT p.case_id,p.request_id,c.payload,r.payload,f.signature,p.priority,p.created,p.case_created,p.request_seq "
-                    "FROM col_pending p INDEXED BY idx_col_pending_order "
-                    "JOIN col_cases c ON c.root_key=p.root_key AND c.case_id=p.case_id "
-                    "JOIN col_requests r ON r.root_key=p.root_key AND r.case_id=p.case_id AND r.request_id=p.request_id "
-                    "LEFT JOIN col_case_files f ON f.root_key=p.root_key AND f.case_id=p.case_id "
-                    "WHERE p.root_key=? AND p.identity=? "
-                    "AND NOT EXISTS(SELECT 1 FROM col_dirty d WHERE d.root_key=p.root_key AND d.case_id=p.case_id) "
-                    "AND NOT EXISTS(SELECT 1 FROM col_responses e WHERE e.root_key=p.root_key AND e.case_id=p.case_id "
-                    f"AND e.request_id=p.request_id AND e.identity IN ({slots})) "
-                    "ORDER BY p.priority,p.created,p.case_created,p.case_id,p.request_seq"
-                )
-                values = [rk, identity, *identities]
+                sql = ("SELECT p.case_id,p.request_id,c.payload,r.payload,f.signature,p.priority,p.created,p.case_created,p.request_seq "
+                       "FROM pending p INDEXED BY pending_target_order JOIN cases c ON c.case_id=p.case_id "
+                       "JOIN requests r ON r.case_id=p.case_id AND r.request_id=p.request_id "
+                       "LEFT JOIN case_files f ON f.case_id=p.case_id WHERE p.identity=? "
+                       "AND NOT EXISTS(SELECT 1 FROM dirty d WHERE d.case_id=p.case_id) "
+                       "AND NOT EXISTS(SELECT 1 FROM responses e WHERE e.case_id=p.case_id AND e.request_id=p.request_id "
+                       f"AND e.identity IN ({slots})) ORDER BY p.priority,p.created,p.case_created,p.case_id,p.request_seq")
+                values = [identity, *identities]
                 if limit > 0:
                     sql += " LIMIT ?"
                     values.append(limit)
                 cursor = db.execute(sql, values)
                 for page in iter(lambda: cursor.fetchmany(self.PAGE_SIZE), []):
                     for row in page:
-                        row_tuple = tuple(row)
-                        selected[(row_tuple[0], row_tuple[1])] = row_tuple
-            comp = db.execute("SELECT value FROM col_meta WHERE root_key=? AND key='cases_complete'", (rk,)).fetchone()
-            if comp is None or comp[0] != "1":
+                        selected[(row[0], row[1])] = row
+            if db.execute("SELECT value FROM meta WHERE key='cases_complete'").fetchone()[0] != "1":
                 errors.append({"context": "collaboration.pending.index", "error_type": "PartialCoverage", "message": "legacy case migration is partial"})
-            dirty = list(db.execute(
-                "SELECT case_id FROM col_dirty WHERE root_key=? ORDER BY case_id LIMIT ?",
-                (rk, self.PAGE_SIZE + 1),
-            ))
+            dirty = list(db.execute("SELECT case_id FROM dirty ORDER BY case_id LIMIT ?", (self.PAGE_SIZE + 1,)))
             errors.extend({"context": "collaboration.pending.index", "error_type": "PendingCanonicalCommit", "case_id": item[0]} for item in dirty)
-            for row in db.execute(
-                "SELECT e.payload FROM col_case_errors e CROSS JOIN col_cases c ON c.root_key=e.root_key AND c.case_id=e.case_id "
-                "WHERE e.root_key=? AND c.status='open' LIMIT ?",
-                (rk, self.PAGE_SIZE + 1),
-            ):
+            for row in db.execute("SELECT e.payload FROM case_errors e CROSS JOIN cases c ON c.case_id=e.case_id "
+                                  "WHERE c.status='open' LIMIT ?", (self.PAGE_SIZE + 1,)):
                 errors.extend(json.loads(row[0]))
         rows = sorted(selected.values(), key=lambda row: (row[5], row[6], row[7], row[0], row[8]))
         return (rows if limit <= 0 else rows[:limit]), errors
 
 
+# LLM: 读写均使用同一稳定序列化，拒绝 NaN 等不能作为稳定能力/路由事实的值。
+# 函数用途: 编码私有 SQL 行及指纹，不生成解释性字段。
 def _encode(value):
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
-# LLM: 签名包含 dev/ino/size/mtime/ctime；只用 stat 检测外部替换，不读文件全文。
-# 函数用途: 返回一个来源文件的身份指纹，文件缺失返回空串。
+# LLM: 每次只 stat 精确路径；链接及非普通文件不是健康缺失，缺失用空标记供写者证明首次未发表。
+# 函数用途: 生成目录内文件的稳定身份/版本指纹。
 def file_signature(path):
     try:
         info = path.lstat()
-    except FileNotFoundError:  # absent: 来源文件尚不存在时返回空签名。
+    except FileNotFoundError:
         return ""
-    if not stat.S_ISREG(info.st_mode):
-        raise ValueError(f"collaboration source is not a regular file: {path}")
-    return f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("collaboration source must be a regular single-link file")
+    return _encode(_source_version(info))
 
 
-def _source_version(info: os.stat_result) -> tuple[int, int, int, int, int]:
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+def _source_version(info):
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
 
-def _persisted_signature_matches(root: Path, parts: tuple[str, ...], saved: str | None, current: str) -> bool:
-    """原精确指纹一致继续快放；升级后仅因旧 4 段签名缺 ctime 时，与现行 stat 核对前四项并校验文件非符号链接。"""
-    if saved is None:
-        return False
+def _persisted_signature_matches(root, parts, saved, current):
     if saved == current:
         return True
-    if not saved or not current or saved.count(":") != 3:
+    if not saved or not current:
         return False
-    return current.startswith(saved + ":")
+    try:
+        before, now = json.loads(saved), json.loads(current)
+    except ValueError:
+        return False
+    if (not isinstance(before, list) or len(before) != len(now)
+            or any(type(value) is not int for value in before)
+            or before[0] == now[0] or before[1:] != now[1:]):
+        return False
+    # 仅耐久指纹允许设备号重绑定，并在受管父目录内复核刚才采样的文件。
+    with ExitStack() as stack:
+        if nofollow_fs._supports_dir_fd():
+            parent = open_directory_beneath(root, parts[:-1], require_dir_fd=True)
+            stack.callback(os.close, parent)
+            parent_info = os.fstat(parent)
+            leaf = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+        else:
+            parent = nofollow_fs._portable_directory(root, parts[:-1], create=False)
+            parent_info = parent.lstat()
+            leaf = (parent / parts[-1]).lstat()
+        return (stat.S_ISDIR(parent_info.st_mode) and parent_info.st_dev == now[0]
+                and stat.S_ISREG(leaf.st_mode) and leaf.st_nlink == 1 and _source_version(leaf) == now)
 
 
-class _LegacyStream:
-    """固定小块流式读取旧 JSON 顶层成员，防止单次载入大名册。"""
-
+# LLM: 旧名册是一个 JSON 对象，不能按行拆或把全文件交 json.load；单值上界与固定读块避免累计整份历史。
+# 类用途: 为旧 map 提供保留 JSON 语法错误及重复键顺序的流式读取。
+class _MapReader:
+    # LLM: 缓冲只保存尚未消费的一个值及下一固定块；不缓存已经提交的旧记录。
+    # 函数用途: 初始化流式 JSON 解码器。
     def __init__(self, stream, max_chars):
-        self.stream = stream
-        self.max_chars = max_chars
-        self.buffer = ""
-        self.pos = 0
-        self.eof = False
+        self.stream, self.max_chars = stream, max_chars
+        self.buffer, self.eof = "", False
         self.decoder = json.JSONDecoder()
 
+    # LLM: 只在当前值未完整时继续固定块读取；EOF 是来源事实，不按空数据猜测成功。
+    # 函数用途: 补充一个源块。
     def _read(self):
         chunk = self.stream.read(65536)
-        if not chunk:
-            self.eof = True
-            return False
-        self.buffer = self.buffer[self.pos:] + chunk
-        self.pos = 0
-        return True
+        self.eof = not chunk
+        self.buffer += chunk
 
+    # LLM: 大片空白逐块消费，不使空白前缀累积成整份文件。
+    # 函数用途: 返回下一个 JSON 符号或显式 EOF。
     def peek(self):
-        while True:
-            while self.pos < len(self.buffer) and self.buffer[self.pos].isspace():
-                self.pos += 1
-            if self.pos < len(self.buffer):
-                return self.buffer[self.pos]
-            if self.eof or not self._read():
-                return ""
+        self.buffer = self.buffer.lstrip()
+        while not self.buffer and not self.eof:
+            self._read()
+            self.buffer = self.buffer.lstrip()
+        return self.buffer[:1]
 
+    # LLM: 严格匹配对象分隔符，不接受逗号缺失、尾逗号或把截断来源当作完整对象。
+    # 函数用途: 消费一个预期符号。
     def expect(self, symbol):
         if self.peek() != symbol:
-            raise ValueError(f"expected {symbol!r} in legacy capability roster")
-        self.pos += 1
+            raise ValueError("invalid legacy capability roster object syntax")
+        self.buffer = self.buffer[1:]
 
+    # LLM: 数字恰好结束在读块边界也需读下一块确认；错误和超大单值显式返回，不静默跳行。
+    # 函数用途: 解码一个有界 JSON 值。
+    # LLM: raw_decode 可只识别数字前缀；必须看到完整 token 的分隔符或 EOF 才提交消费位置。
+    # 函数用途: 跨固定读取块完整解出一个旧 JSON 值。
     def value(self):
+        self.peek()
         while True:
-            self.peek()
+            if len(self.buffer) > self.max_chars:
+                raise ValueError("legacy capability roster item exceeds bounded migration limit")
             try:
-                item, self.pos = self.decoder.raw_decode(self.buffer, self.pos)
-                return item
-            except json.JSONDecodeError as error:
-                if self.eof or len(self.buffer) - self.pos > self.max_chars:
-                    raise ValueError("invalid or oversized legacy capability entry") from error
-                if not self._read():
-                    raise ValueError("truncated legacy capability entry") from error
+                value, end = self.decoder.raw_decode(self.buffer)
+            except json.JSONDecodeError:
+                if self.eof:
+                    raise
+                self._read()
+                continue
+            if end == len(self.buffer) and not self.eof:
+                self._read()
+                continue
+            if (isinstance(value, (int, float)) and not isinstance(value, bool)
+                    and end < len(self.buffer) and self.buffer[end] not in " \t\r\n,}]"):
+                if self.eof:
+                    raise ValueError("invalid legacy capability roster number token")
+                self._read()
+                continue
+            self.buffer = self.buffer[end:]
+            return value
 
 
+# LLM: 按原 map 顺序产出所有值，调用方按固定页提交且保留源序号；尾部垃圾绝不标记迁移完成。
+# 函数用途: 流式迁移旧名册，保留非对象值的原忽略口径及错误边界。
 def _legacy_values(stream, max_chars):
-    reader = _LegacyStream(stream, max_chars)
-    opening = reader.peek()
-    if opening == "[":
-        reader.expect("[")
-        if reader.peek() == "]":
-            return
+    reader = _MapReader(stream, max_chars)
+    reader.expect("{")
+    if reader.peek() != "}":
         while True:
-            yield reader.value()
-            nxt = reader.peek()
-            if nxt == ",":
-                reader.pos += 1
-            elif nxt == "]":
-                return
-            else:
-                raise ValueError("malformed legacy capability array")
-    if opening == "{":
-        reader.expect("{")
-        if reader.peek() == "}":
-            return
-        while True:
-            reader.value()
+            if not isinstance(reader.value(), str):
+                raise ValueError("legacy capability roster key must be a string")
             reader.expect(":")
             yield reader.value()
-            nxt = reader.peek()
-            if nxt == ",":
-                reader.pos += 1
-            elif nxt == "}":
-                return
-            else:
-                raise ValueError("malformed legacy capability map")
-    raise ValueError("legacy capability roster must be a JSON object or array")
+            if reader.peek() == "}":
+                break
+            reader.expect(",")
+    reader.expect("}")
+    if reader.peek():
+        raise ValueError("trailing data in legacy capability roster")

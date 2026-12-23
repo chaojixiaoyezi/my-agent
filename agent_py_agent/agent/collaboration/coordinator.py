@@ -68,6 +68,8 @@ class CollaborationCoordinator:
         deadline = local_deadline if deadline is None else min(deadline, local_deadline)
         if time.monotonic() >= deadline:
             return []
+        if not self.store.has_collaborated():
+            return []
         limits = (self.policy.urgent_min_evidence_packets, self.policy.normal_min_evidence_packets)
         index = self.store.history_index
         is_history_index = isinstance(index, CollaborationHistoryIndex)

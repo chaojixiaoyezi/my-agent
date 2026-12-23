@@ -595,6 +595,8 @@ class HandoffBoardService:
                 pass
         if case_id:
             self._require_existing_case(case_id)
+        if not self.store.has_collaborated():
+            return {"items": [], "total_count": 0, "next_cursor": None}
         items, count, next_key = self.store.history_index.handoff_page(
             case_id=case_id, state=state, actor=responsible_actor, after=after, limit=bounded_limit,
         )

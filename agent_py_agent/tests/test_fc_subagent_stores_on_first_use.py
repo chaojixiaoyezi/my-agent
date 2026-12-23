@@ -1,0 +1,177 @@
+"""从没用过子代理、协作的人，磁盘上没有它们的索引库；第一次用到时照以前构造时的做法建。"""
+from __future__ import annotations
+
+import os
+import sqlite3
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsTool
+from agent_py_agent.agent.collaboration.coordinator import CollaborationCoordinator
+from agent_py_agent.agent.collaboration.models import AgentCapability
+from agent_py_agent.agent.collaboration.store import CollaborationStore
+from agent_py_agent.agent.core import SimpleAgent
+from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+from agent_py_agent.agent.runtime_db.schema import runtime_db_path
+from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.subagents.coordination import subagent_creation_guard
+from agent_py_agent.agent.subagents.services.persistence import owner_capacity
+from agent_py_agent.agent.subagents.services.persistence.service import SubAgentPersistenceService
+
+
+def _service(home, workspace_name="subagents"):
+    manager = SimpleNamespace(
+        workspace=home / "workspace" / workspace_name,
+        owner_home_dir=home,
+        runtime_db=RuntimeRepository(runtime_db_path(home)),
+        creation_guard=lambda **_: None,
+    )
+    return SubAgentPersistenceService(manager)
+
+
+@pytest.fixture
+def home(tmp_path):
+    owner = tmp_path / "owners" / "local" / "main"
+    owner.mkdir(parents=True, mode=0o700)
+    return owner
+
+
+def _stores(home):
+    names = {".run-index.sqlite3", "capacity.sqlite3", "ledger.json", ".history-index.sqlite3"}
+    return sorted(name for _root, _dirs, files in os.walk(home) for name in files if name in names)
+
+
+def _finish_maintenance(service):
+    worker = service._run_index_maintenance_thread
+    if worker is not None:
+        worker.join(30)
+
+
+def test_person_without_subagents_has_no_stores_and_reads_are_complete(home, monkeypatch):
+    service = _service(home)
+    assert service.workspace_has_no_subagents(verify_disk=True) is True
+    opened = []
+    real = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect", lambda *args, **kwargs: opened.append(args) or real(*args, **kwargs))
+    current = service.list_current_runs_report(statuses=("RUNNING",), tolerate_pending=True)
+    recovery = service.list_recovery_runs_report(tolerate_pending=True)
+    assert (current.runs, current.complete, recovery.runs, recovery.complete) == ([], True, [], True)
+    assert service.root_run_statuses(["root-1"], limit=10) == []
+    assert opened == []
+    assert _stores(home) == []
+
+
+def test_first_use_of_the_index_creates_both_stores_ready(home):
+    service = _service(home)
+    assert _stores(home) == []
+    assert service.run_index.readiness() == {"complete": True, "pending": 0}
+    _finish_maintenance(service)
+    assert _stores(home) == [".run-index.sqlite3", "capacity.sqlite3"]
+    assert owner_capacity.owner_active_count(service.manager.__class__(**vars(service.manager), persistence=service)) == 0
+
+
+def test_older_runs_without_an_index_are_opened_at_construction(home):
+    run = home / "workspace" / "subagents" / "run-1"
+    run.mkdir(parents=True, mode=0o700)
+    service = _service(home)
+    _finish_maintenance(service)
+    assert ".run-index.sqlite3" in _stores(home)
+    assert service.workspace_has_no_subagents(verify_disk=True) is False
+
+
+def test_older_runs_in_another_project_are_counted_from_the_start(home):
+    (home / "workspace" / "runtime" / "workspaces" / "old" / "subagents" / "run-1").mkdir(parents=True, mode=0o700)
+    service = _service(home)
+    _finish_maintenance(service)
+    assert "capacity.sqlite3" in _stores(home)
+
+
+def _project(home, name):
+    workspace = home / "workspace" / "runtime" / "workspaces" / name / "subagents"
+    manager = SimpleNamespace(workspace=workspace, owner_home_dir=home, runtime_db=RuntimeRepository(runtime_db_path(home)),
+                              creation_guard=lambda **_: None)
+    return SubAgentPersistenceService(manager)
+
+
+def _projects(home):
+    with sqlite3.connect(home / "workspace" / "runtime" / "services" / "subagent_capacity" / "capacity.sqlite3") as db:
+        return {row[0].split("/")[-2]: row[1] for row in db.execute("SELECT path,complete FROM projects")}
+
+
+def test_lock_files_of_a_project_without_subagents_are_not_an_uncounted_project(home):
+    first, second = _project(home, "one"), _project(home, "two")
+    for service in (first, second):
+        with subagent_creation_guard(service.workspace):
+            pass
+    assert first.run_index.readiness() == {"complete": True, "pending": 0}
+    _finish_maintenance(first)
+    assert _projects(home) == {"one": 1}
+    assert second.run_index.readiness() == {"complete": True, "pending": 0}
+    _finish_maintenance(second)
+    assert _projects(home) == {"one": 1, "two": 1}
+
+
+def test_threads_that_come_during_the_first_opening_wait_for_the_ledger(home):
+    service = _service(home)
+    ready, seen = threading.Barrier(9), []
+
+    def use():
+        ready.wait(10)
+        index = service.run_index
+        seen.append((index is service._run_index, sorted(_projects_of(index))))
+
+    def _projects_of(index):
+        with sqlite3.connect(index.capacity_directory / "capacity.sqlite3") as db:
+            return [row[0] for row in db.execute("SELECT complete FROM projects")]
+
+    threads = [threading.Thread(target=use) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    ready.wait(10)
+    for thread in threads:
+        thread.join(30)
+    _finish_maintenance(service)
+    assert seen == [(True, [1])] * 8
+
+
+def test_index_built_by_someone_else_is_seen_by_an_unopened_service(home):
+    waiting, other = _service(home), _service(home)
+    assert waiting.workspace_has_no_subagents(verify_disk=True) is True
+    other.run_index.mark_pending("run-1")
+    assert waiting.workspace_has_no_subagents(verify_disk=True) is False
+    assert waiting.run_index.pending_record("run-1") is not None
+
+
+def test_agent_builds_the_stores_with_its_first_subagent(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    agent = SimpleAgent(AgentConfig(model_backend="echo", my_agent_home=str(tmp_path / "home"), max_subagents=20,
+                                    access_mode="full-access"), project)
+    home = agent.home_paths.owner_home_dir
+    assert _stores(home) == []
+    created = CreateSubagentsTool(agent).execute({"items": [{"goal": "look"}], "defer_start": True})
+    assert created.ok, created.output
+    assert {".run-index.sqlite3", "capacity.sqlite3"} <= set(_stores(home))
+    assert len(agent.subagents.list_runs()) == 1
+    assert owner_capacity.owner_active_count(agent.subagents) == 1
+
+
+def test_project_without_collaboration_has_no_index_until_the_first_entry(home, monkeypatch):
+    root = home / "workspace" / "collaboration"
+    store = CollaborationStore(root)
+    coordinator = CollaborationCoordinator(store=store, conversation_store=SimpleNamespace())
+    assert coordinator.tick(now=1.0) == [] and store.agent_capabilities() == []
+    assert _stores(home) == []
+    second = CollaborationStore(root)
+    second.register_agent(AgentCapability(agent_id="agent-1", role="review"))
+    assert _stores(home) == [".history-index.sqlite3"]
+    assert [item.agent_id for item in store.agent_capabilities()] == ["agent-1"]
+
+
+def test_older_collaboration_ledger_is_indexed_at_construction(home):
+    root = home / "workspace" / "collaboration"
+    (root / "handoff_items").mkdir(parents=True, mode=0o700)
+    CollaborationStore(root)
+    assert _stores(home) == [".history-index.sqlite3"]

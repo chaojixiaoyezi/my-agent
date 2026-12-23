@@ -190,16 +190,14 @@ def _subagent_workspace_is_empty(manager):
         method = getattr(manager, name, None)
         if name in vars(manager) or not str(getattr(getattr(method, "__func__", None), "__module__", "")).startswith("agent_py_agent.agent.subagents"):
             return False
-    if manager.persistence.workspace_has_no_subagents(verify_disk=False):
+    if manager.persistence.workspace_has_no_subagents(verify_disk=True):
         return True
     path = Path(manager.workspace)
     try:
         if path.is_symlink():
             return False
         index_files = {".run-index.sqlite3", ".run-index.sqlite3-wal", ".run-index.sqlite3-shm",
-                       ".run-index.sqlite3-journal", ".run-index.v2.sqlite3", ".run-index.v2.sqlite3-wal",
-                       ".run-index.v2.sqlite3-shm", ".run-index.v2.sqlite3-journal",
-                       ".run-index-access.guard.lock", ".run-index-init.guard.lock"}
+                       ".run-index.sqlite3-journal", ".run-index-access.guard.lock", ".run-index-init.guard.lock"}
         with os.scandir(path) as entries:
             empty = all(entry.name in index_files and entry.is_file(follow_symlinks=False) for entry in entries)
     except FileNotFoundError:

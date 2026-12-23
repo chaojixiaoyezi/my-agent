@@ -33,8 +33,10 @@ def _manager(tmp_path, project: str) -> SubAgentManager:
     home = tmp_path / "owner-home"
     (tmp_path / project).mkdir(exist_ok=True)
     workspace = home / "workspace" / "runtime" / "workspaces" / project / "subagents"
-    return SubAgentManager(workspace, workspace_root=tmp_path / project, owner_home_dir=str(home),
-                           execution_mode="local_unmanaged")
+    manager = SubAgentManager(workspace, workspace_root=tmp_path / project, owner_home_dir=str(home),
+                              execution_mode="local_unmanaged")
+    manager.persistence.open_subagent_stores()  # 这里测额度账本本身；第一次用到才建库另有 test_fc_subagent_stores_on_first_use
+    return manager
 
 
 def _agent(manager: SubAgentManager, owner_cap: int = 50):

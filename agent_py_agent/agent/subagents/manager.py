@@ -748,7 +748,6 @@ def _attach_services(manager: SubAgentManager) -> None:
 def _init_manager_state(manager: SubAgentManager, workspace: str | Path, params: SubAgentManagerInitParams) -> None:
     manager.workspace = Path(workspace)
     manager.scheduled_child_deadline = None
-    manager.workspace.mkdir(parents=True, exist_ok=True)
     manager.cards: dict[str, SubAgentCard] = {}
     manager.local_store = params.local_store
     manager.collaboration_store = params.collaboration_store

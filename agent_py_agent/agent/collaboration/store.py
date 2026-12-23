@@ -127,14 +127,38 @@ class CollaborationBaseStore:
         self.decisions_dir = self.root / "decisions"
         self.handoff_items_dir = self.root / "handoff_items"
         self.capabilities_path = self.root / "agent_capabilities.json"
-        self.history_index = CollaborationHistoryIndex(self.root)
-        self._dirs_ensured = False
-        if not self.history_index.is_lazy_empty():
-            self._ensure_dirs()
+        self._ensure_dirs()
+        self._history_index = None
         self._history_worker_lock = threading.Lock()
         self._history_worker = None
         self._history_maintenance_report = {}
-        self._start_history_maintenance()
+        if self.has_collaborated() or self._has_older_ledger():
+            self._start_history_maintenance()
+
+    # LLM: 从没协作过的项目不建索引库；第一次用到时照以前构造时的做法打开或新建，一个 store 只有一个索引对象。
+    # 函数用途: 取协作索引。
+    @property
+    def history_index(self) -> CollaborationHistoryIndex:
+        if self._history_index is None:
+            with self._history_worker_lock:
+                if self._history_index is None:
+                    self._history_index = CollaborationHistoryIndex(self.root)
+        return self._history_index
+
+    @history_index.setter
+    def history_index(self, index: CollaborationHistoryIndex) -> None:
+        self._history_index = index
+
+    # 函数用途: 协作索引建过没有；谁写协作账都先建它，别的进程建的也看得到。
+    def has_collaborated(self) -> bool:
+        return self._history_index is not None or os.path.lexists(self.root / CollaborationHistoryIndex.filename)
+
+    # 函数用途: 有没有索引出现以前留下的协作账。
+    def _has_older_ledger(self) -> bool:
+        if self.capabilities_path.exists() or self.handoff_items_dir.exists():
+            return True
+        with os.scandir(self.cases_dir) as entries:
+            return next(entries, None) is not None
 
     def _ensure_dirs(self) -> None:
         for path in (
@@ -145,7 +169,6 @@ class CollaborationBaseStore:
             self.decisions_dir,
         ):
             ensure_private_dir(path)
-        self._dirs_ensured = True
 
     # LLM: 持久 dirty 先于规范发表；规范写失败不清占位，投影成功与指纹一起原子提交。
     # 函数用途: 保留原 case JSON 写入口，并增量同步 case 状态路由。
@@ -241,7 +264,7 @@ class CollaborationBaseStore:
     # LLM: 每实例至多一个后台迁移，健康库立即返回；启动不是覆盖完成证明。
     # 函数用途: 自动调度旧 case 的生产迁移，不在 hot miss 中同步枚举。
     def _start_history_maintenance(self, *, needs_work=False):
-        if not needs_work and (self.history_index.is_lazy_empty() or self.history_index.coverage()["complete"]):
+        if not needs_work and self.history_index.coverage()["complete"]:
             return
         with self._history_worker_lock:
             if self._history_worker is not None and self._history_worker.is_alive():
@@ -291,12 +314,12 @@ class CollaborationBaseStore:
     #   自己的写锁不同名，临界区里照常调用 append_jsonl、write_json_file_atomic 不会自锁；同一线程不能嵌套取这把锁。
     #   调用方必须先用 load_case 确认 case 存在，再取锁，避免按外部传入的 case_id 在别处建锁文件。
     # 函数用途: 给一个 case 的状态更新加进程内与跨进程排他锁，保证每次更新都基于上一次的结果。
+    #   索引新建时看 cases 目录空不空来认老账，所以先取索引再建锁文件。
     @contextmanager
     def _case_update_lock(self, case_id: str):
-        if not self._dirs_ensured:
-            self._ensure_dirs()
+        index = self.history_index
         with locked_json_path(self.cases_dir / f"{case_id}.update"):
-            yield
+            yield index
 
     def _requests_path(self, case_id: str) -> Path:
         return self.requests_dir / f"{case_id}.jsonl"
@@ -323,8 +346,6 @@ class CollaborationEvidenceStore(CollaborationBaseStore):
     # LLM: 参与人账本按 case 追加，落盘走私有追加（0600/0700）；case 各目录由构造器按 0700 建（pdp）。
     # 函数用途: 登记一名参与人并返回归一化后的记录。
     def add_participant(self, request: dict) -> CaseParticipant:
-        if not self._dirs_ensured:
-            self._ensure_dirs()
         participant = CaseParticipant(
             case_id=str(request.get("case_id") or ""),
             agent_id=str(request.get("agent_id") or ""),
@@ -385,8 +406,6 @@ class CollaborationEvidenceStore(CollaborationBaseStore):
     # LLM: 裁决记录追加写私有账本（0600/0700）；只记录结构化字段，不解析自然语言。
     # 函数用途: 把一条 case 裁决追加进裁决账。
     def append_decision(self, decision: CaseDecision) -> CaseDecision:
-        if not self._dirs_ensured:
-            self._ensure_dirs()
         # 私有追加：0600/0700，存量宽权限协作账下次写入即收紧；内容逐字节不变。
         append_private_jsonl_records(self._decisions_path(decision.case_id), [decision.to_dict()], sort_keys=True)
         return decision
@@ -424,6 +443,8 @@ class CollaborationCapabilityStore(CollaborationEvidenceStore):
     # LLM: 旧名册流式迁移错误与 SQL 错误均显式报告，不把部分迁移解释为健康空名册。
     # 函数用途: 返回全部历史能力身份及准确读错误。
     def agent_capabilities_report(self) -> tuple[list[AgentCapability], dict[str, Any] | None]:
+        if not self.has_collaborated():
+            return [], None
         try:
             return self.history_index.agents(), None
         except (OSError, UnicodeError, ValueError, sqlite3.Error) as exc:
@@ -802,6 +823,8 @@ class CollaborationPendingRequestStore(CollaborationRequestStatusStore):
     def _pending_request_rows_for_identities_report(
         self, identities: set[str], *, limit: int = 0
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        if not self.has_collaborated():
+            return [], []
         try:
             recovery_errors = self._prepare_history_read()
             for _ in range(2):
@@ -1106,21 +1129,22 @@ class CollaborationStore(CollaborationPendingRequestStore):
         return _status_payload(snapshot, groups)
 
     # LLM: 按 case 获取交接板独占文件锁，串行化读-核验-追加临界区。
-    # 函数用途: 返回针对单个 case 交接项的上下文锁。
+    # 函数用途: 返回针对单个 case 交接项的上下文锁。索引新建时看 handoff_items 在不在来认老账，所以先取索引再建目录。
     @contextmanager
     def handoff_case_lock(self, case_id: str):
         if not case_id or not isinstance(case_id, str) or "/" in case_id or "\\" in case_id or ".." in case_id:
             raise ValueError("invalid collaboration case_id")
         clean_case_id = validate_opaque_id(case_id, kind="case_id")
+        index = self.history_index
         ensure_private_dir(self.handoff_items_dir)
         # 原版本从此逻辑名派生 case.lock.lock。只要旧写者可能存在，
         # 就保留这一目录项和 inode，不能以改名或删除侧车切换锁域。
         legacy_lock_target = self.handoff_items_dir / f"{clean_case_id}.lock"
         with locked_json_path(legacy_lock_target):
-            yield
+            yield index
 
     def _start_handoff_maintenance(self):
-        if self.history_index.is_lazy_empty():
+        if not self.has_collaborated():
             return
         complete, dirty = self.history_index.handoff_coverage()
         if not complete or dirty:
@@ -1165,10 +1189,10 @@ class CollaborationStore(CollaborationPendingRequestStore):
         self.history_index.publish_handoffs(case_id, current, items, replace_case=previous != current)
 
     def append_handoff_item(self, item: HandoffBoardItem) -> None:
-        ensure_private_dir(self.handoff_items_dir)
         path = self._handoff_items_path(item.case_id)
         current = file_signature(path)
         previous = self.history_index.mark_handoff_dirty(item.case_id)
+        ensure_private_dir(self.handoff_items_dir)
         # 缺旧指纹也可能是中断恢复，整 case 投影必须以原账本重建。
         rebuild = previous != current
         if rebuild:
@@ -1228,6 +1252,8 @@ class CollaborationStore(CollaborationPendingRequestStore):
         limit: int | None = None,
     ) -> list[HandoffBoardItem]:
         results = []
+        if not self.has_collaborated():
+            return results
         after = ("", 0)
         while True:
             remaining = 200 if limit is None else min(max(1, limit - len(results)), 200)

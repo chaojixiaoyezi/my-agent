@@ -56,7 +56,6 @@ from ....owner_activity_index import note_orphan_change
 from ....runtime_db.operations import directory_id_for_opaque
 from ....runtime_db.run_creation import RunCreationIdentity
 from ....runtime_errors import runtime_error_report
-from ....user_space import kept_files
 from ...coordination import (
     creation_guard_held,
     defer_until_creation_guards_exit,
@@ -134,7 +133,14 @@ from .projections import (
     replay_pending_projections,
     try_publish_pending_projection,
 )
-from .run_index import SubagentRunIndex, SubagentRunIndexUnavailable, current_run_matches
+from .run_index import (
+    WORKSPACE_STORE_FILES,
+    SubagentRunIndex,
+    SubagentRunIndexUnavailable,
+    current_run_matches,
+    directory_state,
+    holds_no_runs,
+)
 
 # 仅保活正在维护的工作区。不同服务包装同一工作区时仍只运行一位维护者。
 _RUN_INDEX_MAINTENANCE_LOCK = threading.Lock()
@@ -145,25 +151,6 @@ _PROJECTION_REPLAY_ACTIVE = {}
 _PROJECTION_REPLAY_SERVICES = WeakValueDictionary()
 # 重启后首次核实无子代理的工作区 -> (工作区目录指纹, 运行索引文件身份, membership代次)；建子代理时即时清除。
 _EMPTY_SUBAGENT_WORKSPACES: OrderedDict[str, tuple[str, str, str]] = OrderedDict()
-_EMPTY_WORKSPACE_ALLOWED_FILES = frozenset({
-    ".run-index.sqlite3",
-    ".run-index.sqlite3-wal",
-    ".run-index.sqlite3-shm",
-    ".run-index.sqlite3-journal",
-    ".run-index.v2.sqlite3",
-    ".run-index.v2.sqlite3-wal",
-    ".run-index.v2.sqlite3-shm",
-    ".run-index.v2.sqlite3-journal",
-    ".run-index-access.guard",
-    ".run-index-access.guard.lock",
-    ".run-index-maintenance.guard",
-    ".run-index-maintenance.guard.lock",
-    ".create-subagents.guard",
-    ".create-subagents.guard.lock",
-    ".creation-exclusive-generation.lock",
-    ".creation-exclusive-generation.lock.lock",
-    ".DS_Store",
-})
 
 
 def _empty_ws_dir_tag(path: Path) -> str:
@@ -203,6 +190,25 @@ def _manager_runtime_repo(manager: Any) -> Any:
     return "absent" if repo is None else repo
 
 
+# LLM: 额度库管这个人的全部项目，别的项目里有旧子代理也要照旧在构造时建库盘点；项目多到一页看不完就当用过。
+# 函数用途: 这个人的索引和额度库都没建过、哪个项目里都没有子代理：两个库等第一次用到时再建。
+def _never_used_subagents(workspace: Path, capacity_directory: Path | None) -> bool:
+    if (capacity_directory is None or os.path.lexists(capacity_directory)
+            or _empty_idx_file_tag(workspace / SubagentRunIndex.filename) != "missing"
+            or not holds_no_runs(workspace)):
+        return False
+    try:
+        with os.scandir(capacity_directory.parent.parent / "workspaces") as entries:
+            for seen, entry in enumerate(entries):
+                if seen >= RETENTION_SCAN_SLICE_ENTRIES or entry.is_symlink():
+                    return False
+                if entry.is_dir(follow_symlinks=False) and not holds_no_runs(Path(entry.path) / "subagents"):
+                    return False
+    except FileNotFoundError:  # absent: 这个人只有主工作区，还没有别的项目。
+        return True
+    return True
+
+
 def invalidate_empty_subagent_workspace(workspace: str | Path) -> None:
     ws_path = Path(workspace).absolute()
     with _RUN_INDEX_MAINTENANCE_LOCK:
@@ -218,7 +224,8 @@ def note_subagent_created(workspace: str | Path) -> None:
         live_services = tuple(services.values()) if services is not None else ()
     for svc in live_services:
         svc._has_subagents_observed = True
-        svc.run_index._clear_lazy_empty()
+
+
 # 运行索引后台维护的常驻工位上限：不同工作区可并行维护，同一工作区仍单飞；池满时排队，不另建线程。
 _RUN_INDEX_MAINTENANCE_WORKERS_COUNT = 16
 # S4-1f：维护改由常驻池执行，工位空闲超时才退役；原先每次维护新建一个线程（60 会话负载下约 52 次/min）。
@@ -438,8 +445,11 @@ class SubAgentPersistenceService:
         from .owner_capacity import owner_capacity_dir
 
         capacity_directory = capacity_directory or owner_capacity_dir(manager)
-        self.run_index = SubagentRunIndex(manager.workspace, read_only=self.read_only,
-                                          capacity_directory=capacity_directory)
+        self._stores_opening = False
+        self._stores_unopened = (not self.read_only and start_maintenance
+                                 and _never_used_subagents(Path(manager.workspace), capacity_directory))
+        self._run_index = SubagentRunIndex(manager.workspace, read_only=self.read_only,
+                                           capacity_directory=capacity_directory, create=not self._stores_unopened)
         # task.json 文件指纹未变时复用解析对象，避免每轮 dispatch 全量重读+重解析。
         # 近期 mtime 仍强制重读，以防多代替换后 inode 重用且时间戳同片；旧文件继续享有缓存收益。
         # 其余情况同时核对 inode、大小和 ctime，避免只看 mtime 漏掉原子替换。
@@ -473,9 +483,8 @@ class SubAgentPersistenceService:
         self._run_index_maintenance_thread: _RunIndexMaintenanceRun | None = None
         self._run_index_maintenance_report: dict[str, object] = {}
         if not self.read_only and start_maintenance:
-            from .owner_capacity import initialize_owner_capacity
-
-            initialize_owner_capacity(self)
+            if not self._stores_unopened:
+                self._prepare_subagent_stores()
             with _RUN_INDEX_MAINTENANCE_LOCK:
                 key = self.workspace.absolute()
                 services = _PROJECTION_REPLAY_SERVICES.get(key)
@@ -483,12 +492,45 @@ class SubAgentPersistenceService:
                     services = _PROJECTION_REPLAY_SERVICES[key] = WeakValueDictionary()
                 services[id(self)] = self
                 self._workspace_replay_services = services
-            if not self.run_index.is_lazy_empty():
+            if not self._stores_unopened:
                 self._start_run_index_maintenance()
 
     @property
     def workspace(self) -> Path:
         return self.manager.workspace
+
+    @property
+    def run_index(self) -> SubagentRunIndex:
+        self.open_subagent_stores()
+        return self._run_index
+
+    @run_index.setter
+    def run_index(self, index: SubagentRunIndex) -> None:
+        self._stores_unopened = False
+        self._run_index = index
+
+    def _prepare_subagent_stores(self) -> None:
+        from .owner_capacity import initialize_owner_capacity
+
+        initialize_owner_capacity(self)
+
+    # LLM: 从没用过子代理的人构造时不建库；除了“没有子代理”的快路，任何一次用到索引都先走到这里，建法和以前构造时一样。
+    #   额度库登记好之前别的线程不能先用索引，所以整段在本服务原有的可重入锁里做；登记自己也要用索引，同线程直接放行。
+    # 函数用途: 第一次用到子代理时建运行索引和额度库；建过的直接返回。
+    def open_subagent_stores(self) -> None:
+        if not self._stores_unopened:
+            return
+        with self._run_cache_lock:
+            if not self._stores_unopened or self._stores_opening:
+                return
+            self._stores_opening = True
+            try:
+                self._run_index.open()
+                self._prepare_subagent_stores()
+                self._stores_unopened = False
+            finally:
+                self._stores_opening = False
+        self._start_run_index_maintenance()
 
     def _empty_workspace_generation(self) -> str:
         ws_key = str(self.workspace.absolute())
@@ -498,7 +540,19 @@ class SubAgentPersistenceService:
 
     def _inspect_run_index_empty(self) -> str:
         try:
-            return self.run_index.is_empty_committed()
+            with self.run_index.committed() as db:
+                db.execute("BEGIN")
+                if db.execute("SELECT value FROM meta WHERE key='complete'").fetchone() != (1,):
+                    return "incomplete"
+                if not self.run_index._is_stop_index_ready(db):
+                    return "incomplete"
+                if (
+                    db.execute("SELECT 1 FROM runs LIMIT 1").fetchone() is not None
+                    or db.execute("SELECT 1 FROM inventory LIMIT 1").fetchone() is not None
+                    or db.execute("SELECT 1 FROM pending_commits LIMIT 1").fetchone() is not None
+                ):
+                    return "non_empty"
+                return f"empty:{self.run_index._membership_revision(db)}"
         except (OSError, sqlite3.Error, SubagentRunIndexUnavailable):
             return "unavailable"
 
@@ -512,25 +566,9 @@ class SubAgentPersistenceService:
             return "unavailable"
         return "non_empty" if ids else "empty"
 
-    def _inspect_directory_empty(self, directory: Path, allowed_files: frozenset[str]) -> str:
-        try:
-            with os.scandir(directory) as entries:
-                for entry in entries:
-                    if entry.is_symlink() or entry.is_dir(follow_symlinks=False):
-                        return "non_empty"
-                    if entry.name not in allowed_files:
-                        return "non_empty"
-        except FileNotFoundError:
-            return "absent"
-        except OSError:
-            return "unavailable"
-        return "empty"
-
     def workspace_has_no_subagents(self, *, verify_disk: bool = True) -> bool:
         if self.read_only or self._has_subagents_observed:
             return False
-        if self.run_index.is_lazy_empty():
-            return True
         ws_key = str(self.workspace.absolute())
         if not verify_disk:
             with _RUN_INDEX_MAINTENANCE_LOCK:
@@ -538,13 +576,9 @@ class SubAgentPersistenceService:
                     _EMPTY_SUBAGENT_WORKSPACES.move_to_end(ws_key)
                     return True
         ws_tag = _empty_ws_dir_tag(self.workspace)
-        idx_path = (
-            kept_files.db_path_for_root(self.run_index._owner_root, "user")
-            if self.run_index._owner_root is not None
-            else self.run_index.path
-        )
-        idx_tag = _empty_idx_file_tag(idx_path)
-        if ws_tag in ("missing", "non_dir") or idx_tag in ("missing", "irregular"):
+        idx_tag = _empty_idx_file_tag(self._run_index.path)
+        unopened = self._stores_unopened and idx_tag == "missing"
+        if ws_tag == "non_dir" or idx_tag == "irregular" or (not unopened and "missing" in (ws_tag, idx_tag)):
             with _RUN_INDEX_MAINTENANCE_LOCK:
                 _EMPTY_SUBAGENT_WORKSPACES.pop(ws_key, None)
             return False
@@ -553,8 +587,8 @@ class SubAgentPersistenceService:
             if cached is not None and cached[0] == ws_tag and cached[1] == idx_tag:
                 _EMPTY_SUBAGENT_WORKSPACES.move_to_end(ws_key)
                 return True
-        ws_scan = self._inspect_directory_empty(self.workspace, _EMPTY_WORKSPACE_ALLOWED_FILES)
-        if ws_scan != "empty":
+        ws_scan = directory_state(self.workspace, WORKSPACE_STORE_FILES)
+        if ws_scan != "empty" and not (unopened and ws_scan == "absent"):
             if ws_scan == "non_empty":
                 self._has_subagents_observed = True
             with _RUN_INDEX_MAINTENANCE_LOCK:
@@ -573,14 +607,14 @@ class SubAgentPersistenceService:
             if agents_present in ("symlink", "unavailable"):
                 return False
             if agents_present == "dir":
-                agents_scan = self._inspect_directory_empty(agents_dir, frozenset({".DS_Store"}))
+                agents_scan = directory_state(agents_dir, frozenset({".DS_Store"}))
                 if agents_scan not in ("empty", "absent"):
                     if agents_scan == "non_empty":
                         self._has_subagents_observed = True
                     with _RUN_INDEX_MAINTENANCE_LOCK:
                         _EMPTY_SUBAGENT_WORKSPACES.pop(ws_key, None)
                     return False
-        idx_state = self._inspect_run_index_empty()
+        idx_state = "empty:1" if unopened else self._inspect_run_index_empty()
         if not idx_state.startswith("empty:"):
             if idx_state == "non_empty":
                 self._has_subagents_observed = True
@@ -594,7 +628,7 @@ class SubAgentPersistenceService:
             with _RUN_INDEX_MAINTENANCE_LOCK:
                 _EMPTY_SUBAGENT_WORKSPACES.pop(ws_key, None)
             return False
-        if _empty_ws_dir_tag(self.workspace) != ws_tag or _empty_idx_file_tag(idx_path) != idx_tag:
+        if _empty_ws_dir_tag(self.workspace) != ws_tag or _empty_idx_file_tag(self._run_index.path) != idx_tag:
             return False
         gen_str = idx_state.partition(":")[2] or "1"
         with _RUN_INDEX_MAINTENANCE_LOCK:
@@ -672,8 +706,6 @@ class SubAgentPersistenceService:
             worker.join(retry_remaining_seconds())
 
     def _run_index_identity(self):
-        if self.run_index._owner_root is not None:
-            return ("runtime_db", self.run_index.root_key, self.run_index.index_generation_id() or "lazy_empty")
         try:
             info = self.run_index.path.lstat()
         except OSError as exc:
@@ -854,7 +886,7 @@ class SubAgentPersistenceService:
     # 同项目共用一个后台维护线程；持久错误结束本轮。
     # 函数用途: 自动调度旧目录及 pending 的生产维护，不在当前请求中执行目录库存。
     def _start_run_index_maintenance(self, *, state=None):
-        if self.read_only or self.run_index.is_lazy_empty():
+        if self.read_only:
             return
         if state is None:
             try:
@@ -1891,7 +1923,6 @@ def stage_initial_run(service: SubAgentPersistenceService, task: SubAgentTask, s
     if service.read_only:
         raise PermissionError("read-only subagent persistence")
     note_subagent_created(service.workspace)
-    service.run_index.ensure_initialized()
     _advance_task_revision(service, task, None, True, None)
     pending, manifest = stage_agent_run_workspace(service.workspace, task, stack)
     directory = pending / "run"
