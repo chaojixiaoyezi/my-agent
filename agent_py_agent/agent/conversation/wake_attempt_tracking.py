@@ -12,8 +12,12 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
+
+# 每条实际车道独立保存“宿主是否注入测试时钟”；生产claim不复用整轮维护前的旧时间。
+_EXPLICIT_BACKGROUND_CLOCK = ContextVar("explicit_background_clock", default=True)
 
 from ..common import hot_json
 from ..common.fast_dataclass import fast_frozen, fast_replace
@@ -181,6 +185,8 @@ class WakeAttemptTracker:
 
     # 函数用途: 按调度器的时间基准给出"现在"。
     def _clock(self) -> float:
+        if _EXPLICIT_BACKGROUND_CLOCK.get():
+            return self._now
         return self._now + max(0.0, time.monotonic() - self._started)
 
     # 函数用途: 执行路径交回报告和路径（claim / 只重投 / 额度通知）。

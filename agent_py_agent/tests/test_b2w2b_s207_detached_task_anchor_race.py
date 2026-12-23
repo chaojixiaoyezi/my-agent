@@ -12,6 +12,7 @@ forced with events at the real append seam: no sleeps, no timing assumptions.
 from __future__ import annotations
 
 import json
+import os
 import threading
 from pathlib import Path
 
@@ -52,23 +53,27 @@ def test_detached_goal_bind_waits_for_in_flight_message_append(tmp_path, monkeyp
     half_written, release, reader_progress = threading.Event(), threading.Event(), threading.Event()
     actor: dict[str, int] = {}
     outcome: dict[str, object] = {}
-    original_append = json_io._append_private_unlocked
+    original_write = json_io._write_all_bytes
 
     # 只让写者这一行分两半落盘：前半写入后停在转录写锁内，等测试放行再写后半（含行尾 LF）。
-    def split_append(path, content, *, deadline, newline):
-        if Path(path) != transcript or threading.get_ident() != actor.get("writer"):
-            return original_append(path, content, deadline=deadline, newline=newline)
-        data = content.encode("utf-8")
+    def split_write(descriptor, data):
+        if threading.get_ident() != actor.get("writer"):
+            return original_write(descriptor, data)
+        try:
+            opened = os.fstat(descriptor)
+            target = transcript.stat()
+        except OSError:
+            return original_write(descriptor, data)
+        if (opened.st_dev, opened.st_ino) != (target.st_dev, target.st_ino):
+            return original_write(descriptor, data)
         cut = len(data) // 2
-        with open(path, "ab") as handle:
-            handle.write(data[:cut])
+        original_write(descriptor, data[:cut])
         half_written.set()
         assert release.wait(_SAFETY_WAIT_SECONDS)
-        with open(path, "ab") as handle:
-            handle.write(data[cut:])
+        original_write(descriptor, data[cut:])
         return None
 
-    monkeypatch.setattr(json_io, "_append_private_unlocked", split_append)
+    monkeypatch.setattr(json_io, "_write_all_bytes", split_write)
     real_lock = store_tasks.locked_json_path
 
     # 修复后绑定者会在转录写锁上排队：入队前报告进度，测试据此放行写者，不靠睡眠猜时序。

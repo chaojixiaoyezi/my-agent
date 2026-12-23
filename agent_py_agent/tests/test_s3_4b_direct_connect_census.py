@@ -47,7 +47,7 @@ _REGISTERED = {
     ("agent/conversation/immutable_node_store.py", "connect"): (1, "scoped_connection 工厂"),
     ("agent/gateway_parts/history_ledger.py", "connect"): (1, "scoped_connection 工厂"),
     ("agent/owner_snapshot_cache.py", "connect"): (1, "scoped_connection 工厂"),
-    ("agent/local_storage/schema.py", "_connect"): (1, "scoped_connection 工厂；协调器分支改走 _connect_coordinator 的预算连接"),
+    ("agent/local_storage/schema.py", "_connect"): (2, "scoped_connection 工厂（常规连接与只读回退分支）"),
     ("agent/common/runtime_manifest.py", "_static_manifest"): (1, ":memory: 读 SQLite 版本"),
     ("agent/common/native_repairs.py", "loaded_sqlite_source_id"): (1, ":memory: 读 SQLite 源码标识"),
     ("agent/user_space/storage_export.py", "_scratch"): (1, ":memory: 仅反序列化并只读核验独立的导回页像，不打开共享库"),

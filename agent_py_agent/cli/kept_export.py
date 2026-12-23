@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
+from ..agent.io.readonly_sqlite import readonly_sqlite_connection
 from ..agent.user_space import kept_files
 
 TableExport = tuple[tuple[str, ...], Callable[[Path], list[Path]]]
@@ -72,13 +73,20 @@ def gateway_table_exports() -> tuple[tuple[tuple[str, ...], Callable[[Path], obj
 # LLM: 有的专用表不在 kept_families 里留标记（例如网关历史的待补交），只数小文件会以为这个人没有要导的。
 # 函数用途: 数一处库里要导回的内容：（小文件行加专用表的行，已进库的类数）；(0, 0) 就是不用导。
 def _count(root: Path, scope: str, tables: Iterable[str]) -> tuple[int, int]:
-    rows, families = kept_files.count_kept_state(root, scope=scope)
-    if not kept_files.db_path_for_root(root, scope).exists():
-        return rows, families
-    with kept_files._borrow_read_connection(root, scope, writable_hint=False) as conn:
+    db_path = kept_files.db_path_for_root(root, scope)
+    if not db_path.exists():
+        return 0, 0
+    with readonly_sqlite_connection(
+        db_path, blocking=False, require_private_directory=False, stable_wal_snapshot=True, readonly_shm=True,
+    ) as conn:
         present = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        counted = [conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] for table in tables if table in present]
-    return rows + sum(counted), families
+        counted = [conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                   for table in ("kept_files", *tables) if table in present]
+        families = (conn.execute("SELECT COUNT(*) FROM kept_families WHERE enabled=1").fetchone()[0]
+                    if "kept_families" in present else 0)
+        if not any(counted) and not families and kept_files.has_kept_state(conn):
+            families = 1  # 早期版本留在 kept_files_meta 里的“已进库”标记
+    return sum(counted), families
 
 
 # 函数用途: 数一个人还有多少内容要导回。

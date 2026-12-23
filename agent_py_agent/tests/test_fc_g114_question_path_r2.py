@@ -122,7 +122,7 @@ def test_in_scope_other_thread_and_other_process_commits_immediately_visible(tmp
             root = Path(sys.argv[1])
             thread_id = sys.argv[2]
             ext_store = ConversationStore(root, initialize=False)
-            ext_store.tasks.complete({"thread_id": thread_id, "task_id": "srun_thread_commit_1"})
+            ext_store.tasks.update_status({"thread_id": thread_id, "task_id": "srun_thread_commit_1", "status": "completed"})
             ext_store.tasks.bind({"thread_id": thread_id, "task_id": "srun_proc_commit_2", "goal": "scheduled-turn-2"})
             ext_store.threads.update_atomic(thread_id, lambda t: replace(t, title="title-v2"))
             """
@@ -285,7 +285,7 @@ def test_usage_replay_without_new_usage_creates_no_pending_credential(
     first_add = store.model_usage.append_once(add_req)
     first_snap = store.model_usage.append_snapshot_once(snap_req)
     assert store.model_usage.wait_window_sources()
-    pending_dir = store.model_usage._source_index().pending_dir
+    pending_dir = store.model_usage._source_index().pending_directory
     assert list(pending_dir.glob("*.json")) == []
 
     # 重新打开全新的 Store 实例（清空进程内 _committed_events 快路），重放既有事件不得创建任何待处理凭据

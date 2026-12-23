@@ -154,30 +154,19 @@ def test_compact_thread_cas_reads_only_the_observed_header_and_sentinel(tmp_path
     agent, thread, *_ = _case(tmp_path, count=1)
     store = agent.conversation_store
     original = store.storage.thread_path(thread.thread_id).stat()
-    original_fdopen = os.fdopen
+    original_read = os.read
     requested = []
 
-    @contextmanager
-    def observe(stream):
-        with stream:
-            def read(size):
-                requested.append(size)
-                return stream.read(size)
-
-            yield SimpleNamespace(fileno=stream.fileno, read=read)
-
-    def fdopen(fd, mode='r', *args, **kwargs):
-        stream = original_fdopen(fd, mode, *args, **kwargs)
-        if mode == 'rb':
-            opened = os.fstat(fd)
-            if (opened.st_dev, opened.st_ino) == (original.st_dev, original.st_ino):
-                return observe(stream)
-        return stream
+    def observe_read(fd, size):
+        opened = os.fstat(fd)
+        if (opened.st_dev, opened.st_ino) == (original.st_dev, original.st_ino):
+            requested.append(size)
+        return original_read(fd, size)
 
     with monkeypatch.context() as patch:
-        patch.setattr(os, 'fdopen', fdopen)
+        patch.setattr(os, 'read', observe_read)
         assert store.threads.update_atomic(thread.thread_id, lambda latest: latest).thread_id == thread.thread_id
-    assert requested == [original.st_size + 1]
+    assert requested in ([original.st_size + 1], [original.st_size + 1, 1]), requested
 
 
 # LLM: 只给原入口传入同次scope和真实provider面，不替换reader/分段器/检查点/CAS；额外参数用于边界控制。

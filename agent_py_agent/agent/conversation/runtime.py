@@ -20,8 +20,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-# 每条实际车道独立保存“宿主是否注入测试时钟”；生产claim不复用整轮维护前的旧时间。
-_EXPLICIT_BACKGROUND_CLOCK = ContextVar("explicit_background_clock", default=True)
+from .wake_attempt_tracking import _EXPLICIT_BACKGROUND_CLOCK as _EXPLICIT_BACKGROUND_CLOCK
 
 from ..agent_core.orchestration.coordinator_policy import coordinator_tool_boundary_text
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError

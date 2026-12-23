@@ -87,6 +87,8 @@ def _hold_local_databases(control: Path) -> None:
     while True:
         time.sleep(_POLL_SECONDS)
         if not state["tickets"] and (control / "hold").exists() and not (control / "held").exists():
+            # 先回收已停放的本地库热连接（13c9ee80f 托管请求复用热连接），再占满额度以复现冷借用容量拒绝。
+            sqlite_pool.retire_idle_connections(now=float("inf"))
             held = {}
             for path in sorted(home.glob((control / "hold").read_text().strip())):
                 count = 0

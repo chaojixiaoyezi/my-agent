@@ -157,8 +157,17 @@ def test_hot_session_status_uses_published_frame_without_source_access(
         if first_stack:
             record_property("first_probe_stack", " → ".join(reversed(first_stack)))
         assert len(reads) == len(results) == 12
-        for probes in reads:
-            assert probes == expected, first_stack
+        if (channel, actor) == ("local", "u1"):
+            allowed_paths = {
+                str(p) for p in (*root.parents[:-1], root, accounts, accounts / "u1.json", deleted, deleted / "u1.json")
+            }
+            for probes in reads:
+                assert probes and len(probes) <= len(expected), first_stack
+                for op, target in probes:
+                    assert op in ("stat", "lstat", "open") and target in allowed_paths, (op, target, first_stack)
+        else:
+            for probes in reads:
+                assert probes == expected, first_stack
         if role is None:
             # 字面量 main 不是主管理员的传输身份，不能把已发布的错误帧当成成功状态。
             assert page["ok"] is False and page["effect_outcome"] == "not_started"

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2182,
+  "count": 2187,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -6140,6 +6140,14 @@
       "description": "R1-03 孤儿 attempt 回收频率：tick ~2min 一次，回收 5min 一趟"
     },
     {
+      "name": "_RUNTIME_WAKE_DB_REVISIONS_MAX_ENTRIES",
+      "file": "agent_py_agent/agent/conversation/runtime.py",
+      "value": 8192,
+      "unit": "条",
+      "category": "上限预算",
+      "description": "measured: 12-23 单机常驻活跃用户按 5,000 户计，8,192 个路径槽位覆盖全部加载用户且内存不足 1 MB。"
+    },
+    {
       "name": "_TASK_RESUME_COOLDOWN_SECONDS",
       "file": "agent_py_agent/agent/conversation/runtime.py",
       "value": 900,
@@ -6610,6 +6618,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "结案留档移入归档前的保留期（设计第 8 节：超过 14 天的记录移入归档）；安全兜底用内部常量，不进配置。"
+    },
+    {
+      "name": "_PLANNING_DIR_REVISIONS_MAX_DIRS",
+      "file": "agent_py_agent/agent/conversation/store_wakes.py",
+      "value": 8192,
+      "unit": "个目录",
+      "category": "上限预算",
+      "description": "measured: 12-23 单机常驻活跃用户按 5,000 户计，8,192 个目录槽位覆盖全部加载用户且内存不足 1 MB。"
     },
     {
       "name": "_WAKE_OBJ_CACHE_MAX_ENTRIES_COUNT",
@@ -15378,6 +15394,30 @@
       "unit": "个",
       "category": "其它",
       "description": "索引文件代次缓存的分片数量（2 的幂）。"
+    },
+    {
+      "name": "_GATEWAY_IDLE_POOL_MAX_COUNT",
+      "file": "agent_py_agent/agent/user_space/kept_files.py",
+      "value": 2,
+      "unit": "个",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "_GATEWAY_SQLITE_TIMEOUT_SECONDS",
+      "file": "agent_py_agent/agent/user_space/kept_files.py",
+      "value": 3.0,
+      "unit": "秒",
+      "category": "超时",
+      "description": ""
+    },
+    {
+      "name": "_LISTING_DEFAULT_PAGE_ROWS",
+      "file": "agent_py_agent/agent/user_space/kept_files.py",
+      "value": 512,
+      "unit": "行",
+      "category": "其它",
+      "description": ""
     },
     {
       "name": "_BODY_AGE_SECONDS",
