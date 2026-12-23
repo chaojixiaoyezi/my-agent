@@ -125,7 +125,8 @@ def test_task_call_pack_restore_reports_only_published_loose_file(tmp_path, monk
     temp_pattern = f".{target.name}.tmp-*"
     index = owner.joinpath(*task_call_retention._PACK_INDEX)
     segments = owner.joinpath(*task_call_retention._SEGMENTS)
-    index_before = index.read_bytes()
+    assert task_call_retention._has_pack_index(owner)
+    task_before = task_call_retention.read_task_metadata(owner, task_id, owner_id=owner_id)
     segments_before = {p.name: p.read_bytes() for p in segments.glob("*.jsonl")}
     assert segments_before and not target.exists()
 
@@ -177,7 +178,8 @@ def test_task_call_pack_restore_reports_only_published_loose_file(tmp_path, monk
         assert (restored["owner_id"], restored["task_id"]) == (owner_id, task_id)
     else:
         assert not target.exists()
-    assert index.read_bytes() == index_before
+    assert task_call_retention._has_pack_index(owner)
+    assert task_call_retention.read_task_metadata(owner, task_id, owner_id=owner_id) == task_before
     assert {p.name: p.read_bytes() for p in segments.glob("*.jsonl")} == segments_before
     assert not list(index.parent.glob("task_calls_rollback.*"))
 
@@ -258,7 +260,7 @@ def test_task_call_pack_archive_directory_survives_sync_failure(tmp_path, monkey
     [archive] = index_path.parent.glob("task_calls_rollback.*")
     assert archive.is_dir()
     assert not next(archive.iterdir(), None)
-    assert index_path.is_file() == has_index
+    assert task_call_retention._has_pack_index(owner) == has_index
     assert owner.joinpath(*task_call_retention._SEGMENTS).is_dir()
 
 
@@ -302,6 +304,7 @@ def test_task_call_pack_refusal_explains_recovery(tmp_path, owner_id, apply, suf
     owner.mkdir(parents=True)
     inspector = TaskCallInspector(owner, owner_id=owner_id)
     inspector.upsert_task_call({"task_id": "rollback-sidecar", "started_at": 1})
+    task_call_retention.export_task_calls_sqlite_for_rollback(owner)
     index = owner.joinpath(*task_call_retention._PACK_INDEX)
     index_before = index.read_bytes()
     assert index_before.startswith(b"SQLite format 3\x00")
