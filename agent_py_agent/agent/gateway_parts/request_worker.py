@@ -58,8 +58,9 @@ from ..conversation.control_commands import (
 )
 from ..conversation.conversation_actor import ActorCurrency, Admit, TurnFinished
 from ..conversation.run_claim import ConversationLaneDeferred
-from ..io.sqlite_scope import sqlite_connection_scope
+from ..io.sqlite_scope import sqlite_connection_reuse, sqlite_connection_scope, sqlite_lane_read_scope, sqlite_request_scope
 from ..io.verified_read_cache import registry_directory_key
+from ..runtime_db.recovery_guard import sqlite_wakeup
 from ..observability import health_metrics
 from ..observability.concurrency_metrics import (
     gateway_admission_blocked_set,
@@ -169,7 +170,10 @@ from .request_ready_index import (
     PendingReadyRecheck,
     ReadyConversationPin,
     ReadySelection,
+    is_inbox_managed_clean,
+    is_inbox_writer_active,
     move_pending_request,
+    note_external_inbox_change,
     payload_provider_backoff_fields,
     reconcile_ready_slice,
     select_ready_requests,
@@ -332,6 +336,8 @@ class _DispatchWork:
     started: float = field(default=0.0, init=False)
     future: Future | None = field(default=None, init=False)
 
+    @sqlite_wakeup()
+    @sqlite_lane_read_scope()
     def run(self):
         self.started = time.monotonic()
         return self.operation()
@@ -760,11 +766,13 @@ class GatewayInboxScanGate:
     def should_scan(self, inbox: Path) -> bool:
         mtime_ns = self._inbox_mtime_ns(inbox)
         self._scan_started_mtime_ns = mtime_ns
+        managed_clean = is_inbox_managed_clean(inbox, mtime_ns)
         notify = self.note_inbox_changed
-        if mtime_ns != self._last_mtime_ns and self.ready_reconcile_in_background and notify is not None:
-            # S4-5d：待派发目录有增删（外部写者、未登记的放入或搬运）就提示就绪索引车道（它只在空载退避中才据此醒来）；
-            #   这个样本派发每拍本来就取，不增加系统调用。须在下面的提前返回之前，否则与发布通知同拍到达的变化会被吞掉。
-            notify()
+        if mtime_ns != self._last_mtime_ns and not managed_clean and not is_inbox_writer_active(inbox):
+            note_external_inbox_change(inbox)
+            if self.ready_reconcile_in_background and notify is not None:
+                # S4-5d：仅对非本进程受管提交的目录变化提示就绪索引车道。
+                notify()
         if self._ready_index_changed.is_set():
             # 只在读取投影前消费，扫描期间后到的发布由下一轮处理。
             self._ready_index_changed.clear()
@@ -772,7 +780,7 @@ class GatewayInboxScanGate:
         if (self._scan_required or mtime_ns is None or mtime_ns != self._last_mtime_ns
                 or (self._next_due is not None and time.time() >= self._next_due)):
             return True
-        return (time.time() - mtime_ns / 1e9) < self._COARSE_MTIME_GUARD_SECONDS
+        return False if managed_clean else (time.time() - mtime_ns / 1e9) < self._COARSE_MTIME_GUARD_SECONDS
 
     # LLM: 基线是 should_scan 存的扫描前样本，不是现在的 mtime；这里再 stat 一次只为判"扫描期间变过"。没取过样
     #   （None）按需要重扫处理，宁多扫不漏扫。processed/deferred_present 语义不变：有活或有延迟请求下轮必扫。
@@ -1244,20 +1252,25 @@ def _dispatch_candidate(paths, request, lane, wait, hold_reason, claims=None) ->
 def _recheck_idle_folders(paths, scan_gate) -> None:
     if scan_gate.folders_recheck_due():
         ensure_gateway_folders(paths)
+        scan_gate.note_folders_ensured()
 
 
 def _dispatch_page(paths, limits, scan_gate, hold_reason, *, checked=False):
     if hold_reason:
-        ensure_gateway_folders(paths)
+        if scan_gate is None or scan_gate.folders_recheck_due():
+            ensure_gateway_folders(paths)
+            if scan_gate is not None:
+                scan_gate.note_folders_ensured()
         requests, _, _ = _ready_dispatch_page(paths, scan_gate)
         return deque((0, gateway_inbox_owner(r.payload), r, GATEWAY_DISPATCH_LOCK_WAIT_SECONDS) for r in requests if not r.busy)
     # checked：驻留派发已在派发线程取过目录样本并决定扫描，这里不再重复取样。
     if scan_gate is not None and not checked and not scan_gate.should_scan(paths.inbox):
         _recheck_idle_folders(paths, scan_gate)
         return deque()
-    ensure_gateway_folders(paths)
-    if scan_gate is not None:
-        scan_gate.note_folders_ensured()
+    if scan_gate is None or scan_gate.folders_recheck_due():
+        ensure_gateway_folders(paths)
+        if scan_gate is not None:
+            scan_gate.note_folders_ensured()
     refresh_memory_admission_gate()
     requests, deferred, durable_pins = _ready_dispatch_page(paths, scan_gate, include_pins=True)
     pins = _reconcile_conversation_pins(paths, requests, durable_pins=durable_pins)
@@ -2241,6 +2254,7 @@ def _owner_pool(agent):
         return pool
 
 
+@sqlite_request_scope()
 def _process_gateway_request_path(
     agent: SimpleAgent,
     paths: GatewayPaths,
@@ -2269,6 +2283,7 @@ def _process_gateway_request_path(
 
 # LLM: 同词法pending槽涵盖handler后收尾；已有cause保持，finish或读回失败不签接收，原Future继续持同outer债务。
 # 函数用途: 处理准确claim并固定owner租用；业务前容量不足回队，其余异常保留原终态与清理责任。
+@sqlite_request_scope()
 def _process_claimed_gateway_request_path(
     agent: SimpleAgent,
     paths: GatewayPaths,
@@ -2850,7 +2865,7 @@ def _execute_claimed_gateway_request_steps(context: _ClaimedGatewayRequestContex
 
     with (request_stage_timing_scope(timing), register_interruptible(conversation_request_interrupt_name(request_id)),
           foreground_activity(),
-          (nullcontext() if park else sqlite_connection_scope(True)),
+          (nullcontext() if park else sqlite_connection_reuse() if os.name == "posix" else sqlite_connection_scope(True)),
           approval_retirement_request_observation(request_agent, processing_path, request_payload,
               gateway_request_fingerprint(request_payload, request_id), receiver=True) as retirement_observation):
         try:

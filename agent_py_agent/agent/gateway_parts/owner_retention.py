@@ -1315,8 +1315,12 @@ def _lookup_legacy_sealed_receipt(paths, relative, *, deadline):
 def lookup_sealed_receipt(paths, relative: str, *, no_repair: bool = True, deadline=None,
                           wait_for_index: bool = False) -> bytes | None:
     """从已提交封存段读取原回执，不初始化或修复定位器。"""
+    from ..user_space import kept_files
+
     deadline = _receipt_read_deadline(deadline)
     check_io_deadline(deadline)
+    if kept_files.is_enabled(paths.root, scope="gateway") and not kept_files.has_legacy_archive(paths.root):
+        return None
     wait_options = {"wait_for_index": True} if wait_for_index else {}
     try:
         packed = _packed_terminal_bytes(paths, relative, deadline, **wait_options)

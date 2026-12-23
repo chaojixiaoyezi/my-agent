@@ -488,9 +488,10 @@ class SubAgentBaseService:
         return tasks
 
     def stage_run(self, prepared: PreparedSubagentRun, stack: ExitStack) -> PreparedSubagentRun:
-        from .persistence.service import stage_initial_run
+        from .persistence.service import note_subagent_created, stage_initial_run
 
         manager = self.manager
+        note_subagent_created(manager.workspace)
         task = deepcopy(prepared.task)
         self._set_scheduled_deadline(task)
         thread = None
@@ -537,7 +538,9 @@ class SubAgentBaseService:
     ) -> SubAgentTask:
         """Create one explicit subagent task record."""
         from ..coordination import bind_creation_root_creator, holds_any_creation_guard
+        from .persistence.service import note_subagent_created
 
+        note_subagent_created(self.manager.workspace)
         with ExitStack() as stack:
             if not holds_any_creation_guard():
                 prepared = self.stage_run(prepared or self.prepare_run(params=params), stack)

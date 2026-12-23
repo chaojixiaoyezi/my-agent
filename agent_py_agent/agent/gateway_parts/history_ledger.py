@@ -368,7 +368,9 @@ class GatewayHistoryLedger:
 
             def connect():
                 uri = abs_path.as_uri() + "?mode=rw"
-                conn = sqlite3.connect(uri, uri=True, timeout=sqlite_timeout, factory=sqlite_connection_factory())
+                conn = (connect_projection_sqlite(abs_path, timeout=sqlite_timeout, reusable=True)
+                        if os.name == "posix" else
+                        sqlite3.connect(uri, uri=True, timeout=sqlite_timeout, factory=sqlite_connection_factory()))
                 try:
                     conn.execute('PRAGMA synchronous=NORMAL')
                     conn.execute('PRAGMA journal_size_limit=1048576')
@@ -396,6 +398,7 @@ class GatewayHistoryLedger:
             while True:
                 cm = scoped_connection(
                     self.path, False, connect, admission_wait_seconds=sqlite_timeout,
+                    scope_tag=(type(self).__qualname__, "write") if os.name == "posix" else None,
                     prepare=prepare,
                 )
                 conn = None

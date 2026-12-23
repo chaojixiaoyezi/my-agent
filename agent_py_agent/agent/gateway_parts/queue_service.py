@@ -219,8 +219,14 @@ def _rebuild_gateway_request_file_index_report(agent: SimpleAgent, paths: Gatewa
 
 
 def _iter_gateway_request_files(paths: GatewayPaths):
+    from ..user_space import kept_files
+
     for folder in (paths.inbox, paths.processing, paths.done, paths.failed):
-        yield from sorted(folder.glob("*.json"))
+        if kept_files.active_dir(folder) is not None:
+            for name in kept_files.listing(folder, "*.json"):
+                yield folder / name
+        else:
+            yield from sorted(folder.glob("*.json"))
 
 
 def _index_gateway_request_file_report(
@@ -251,9 +257,16 @@ def _index_gateway_request_file_report(
 
 
 def _rebuild_gateway_response_index_report(agent: SimpleAgent, paths: GatewayPaths) -> GatewayIndexRebuildReport:
+    from ..user_space import kept_files
+
     count = 0
     load_errors: list[dict[str, Any]] = []
-    for response_path in sorted(paths.responses.glob("*.json")):
+    response_paths = (
+        [paths.responses / name for name in kept_files.listing(paths.responses, "*.json")]
+        if kept_files.active_dir(paths.responses) is not None
+        else sorted(paths.responses.glob("*.json"))
+    )
+    for response_path in response_paths:
         payload_report = read_json_file_report(response_path, context="gateway.index.response.read")
         if payload_report.load_error:
             load_errors.append(payload_report.load_error)
@@ -282,12 +295,14 @@ def _gateway_index_load_error(
 
 def ensure_gateway_folders(paths: GatewayPaths) -> None:
     from ..common.json_io import ensure_durable_private_dir
+    from ..user_space import kept_files
 
     for path in (paths.inbox, paths.processing, paths.terminal):
-        if not path.is_dir():
+        if kept_files.active_dir(path) is None and not path.is_dir():
             ensure_durable_private_dir(path)
     for path in (paths.done, paths.failed, paths.responses):
-        path.mkdir(parents=True, exist_ok=True)
+        if kept_files.active_dir(path) is None:
+            path.mkdir(parents=True, exist_ok=True)
 
 
 class QueuedStopCleanupPending(RecoverableRuntimeError):

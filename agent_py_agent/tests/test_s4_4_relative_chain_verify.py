@@ -122,7 +122,8 @@ def test_projection_verify_is_one_single_component_lookup_per_level(tmp_path, mo
     counter = _Syscalls(monkeypatch)
     counts = counter.measure(lambda: _read(path))
     verifies, remainder = divmod(counts["verify_levels"], depth)
-    assert remainder == 0 and verifies >= 3, counts
+    # POSIX 只在打开前完整核验一次，打开后和读后核对主库身份。
+    assert remainder == 0 and verifies == 1, counts
     # 旧实现：每级绝对路径 lstat + fstat（再加一次末级 fstat），内核每次从根重走 → O(深度²)。
     assert counts["verify_syscalls"] == verifies * depth, counts
     assert counts["verify_components"] == verifies * depth, counts

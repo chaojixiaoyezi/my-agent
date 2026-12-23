@@ -17,6 +17,17 @@ from typing import Any
 
 from ..common.opaque_id import OpaqueIdError, validate_opaque_id
 
+_KEPT_FILES_MOD = None
+
+
+def _kept_files():
+    global _KEPT_FILES_MOD
+    if _KEPT_FILES_MOD is None:
+        from ..user_space import kept_files as mod
+        _KEPT_FILES_MOD = mod
+    return _KEPT_FILES_MOD
+
+
 _STORE_LOGGER = logging.getLogger("agent.conversation.store")
 
 _SCAN_INDEX_SCHEMA = "conversation.scan_index.v1"
@@ -44,12 +55,12 @@ def _file_fingerprint(path: Path) -> tuple[int, int, int, int] | None:
 
 # LLM: 只给紧邻的 ordered_paths/usable 配对核对目录身份和成员版本；不能代替文件 read 的指纹校验。
 # 函数用途: 取得目录设备、inode、mtime 和 ctime，不可 stat 时禁止复用本次 listing。
-def _directory_fingerprint(directory: Path) -> tuple[int, int, int, int] | None:
+def _directory_fingerprint(directory: Path) -> tuple[int, int, int, int, int] | None:
     try:
         info = directory.stat()
     except OSError:
         return None
-    return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+    return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
 
 
 # LLM: 身份字段(file stem 与记录内主键)必须一致,否则该投影条目视为不可信并强制回到权威
@@ -134,6 +145,15 @@ def _scan_dir_match_names(
     directory: Path, pattern: str, on_entry: Callable[[Path], None] | None = None,
 ) -> frozenset[str] | None:
     _LAST_SCAN_INODES.record = None
+    kept = _kept_files()
+    if kept.active_dir(directory) is not None:
+        names = frozenset(
+            name for name in kept.listing(directory, pattern) if _canonical_scan_name(name, pattern)
+        )
+        if on_entry is not None:
+            for name in names:
+                on_entry(directory / name)
+        return names
     try:
         with os.scandir(directory) as items:
             names = set()
@@ -216,11 +236,12 @@ class ScanIndex:
         _LAST_SCAN_INODES.record = None
         names = (_scan_dir_match_names(directory, pattern) if on_entry is None
                  else _scan_dir_match_names(directory, pattern, on_entry))
+        after_stamp = stamp if on_entry is None else _directory_fingerprint(directory)
         inodes = _take_scan_inodes(directory, pattern, names)
         with self._lock:
             self._last_scan = (
                 (directory, stamp, pattern, names, inodes, threading.current_thread())
-                if stamp is not None and names is not None else None
+                if stamp is not None and stamp == after_stamp and names is not None else None
             )
         if names is None:
             if unreadable is not None:

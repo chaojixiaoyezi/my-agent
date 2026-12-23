@@ -18,7 +18,7 @@ from ..common.agent_time import now as display_now
 
 # 进度正文与代次凭据在同一原文件锁下发表。
 from ..common.json_io import append_private_text_unlocked as append_private_text
-from ..common.json_io import locked_json_path
+from ..common.json_io import locked_json_path, path_thread_lock
 from ..common.nofollow_fs import (
     ensure_private_dir,
     file_descriptor_change_ns,
@@ -134,6 +134,12 @@ def publish_gateway_compact_boundary(on_chunk: object, generation: int) -> None:
 #   目录缺失时经统一私有原语逐级按 0700 新建（pbfix 口径：中间层同样 0700）；已存在的目录一律不动。
 # 函数用途: 建立流文件所在目录并返回既有路径和创建时刻。
 def open_chunk_stream(chunk_path: Path) -> tuple[Path, float]:
+    from .progress_reader import ensure_inmem_chunk_stream, is_inmem_gateway_chunk_path
+
+    inmem_target = is_inmem_gateway_chunk_path(chunk_path)
+    if inmem_target is not None:
+        ensure_inmem_chunk_stream(*inmem_target)
+        return chunk_path, time.time()
     ensure_private_dir(chunk_path.parent)
     return chunk_path, time.time()
 
@@ -144,27 +150,42 @@ def open_chunk_stream(chunk_path: Path) -> tuple[Path, float]:
 # 函数用途: 追加 typed 流事件；可选谓词在原文件锁后复核，展示故障不改变请求结果。
 def write_chunk_event(chunk_path: Path, payload: dict[str, object], *, still_current: Callable[[], bool] | None = None) -> None:
     from ..common.log_redaction import redact_sensitive_value
+    from ..concurrency.lock_order import category_for_path, ordered_lock
+    from .progress_reader import append_inmem_chunk_line, is_inmem_gateway_chunk_path
 
     try:
         line = json.dumps(redact_sensitive_value({"t": time.time(), **payload}), ensure_ascii=False)
-        committed = [still_current is None]
+        inmem_target = is_inmem_gateway_chunk_path(chunk_path)
+        if inmem_target is not None:
+            handle = path_thread_lock(chunk_path)
+            with ordered_lock(category_for_path(chunk_path, None), handle.lock, observed_path=chunk_path):
+                if still_current is not None and not still_current():
+                    return
+                new_offset = append_inmem_chunk_line(inmem_target[0], inmem_target[1], (line + "\n").encode("utf-8"))
+        else:
+            committed = [still_current is None]
 
-        # LLM: Mirror the original predicate result under the private append lock; the hub is only touched after append exits.
-        # 函数用途: 记住原落盘末门是否通过，拒绝的迟到事件不发送唤醒。
-        def current():
-            committed[0] = bool(still_current())
-            return committed[0]
+            # LLM: Mirror the original predicate result under the private append lock; the hub is only touched after append exits.
+            # 函数用途: 记住原落盘末门是否通过，拒绝的迟到事件不发送唤醒。
+            def current():
+                committed[0] = bool(still_current())
+                return committed[0]
 
-        _append_chunk_with_witness(chunk_path, line + "\n", current if still_current is not None else None)
-        if committed[0]:
-            if payload.get("kind") in {"permission_requested", "permission_resolved"}:
-                from ..local_storage.owner_read_index import note_pending_projection_dirty
+            _append_chunk_with_witness(chunk_path, line + "\n", current if still_current is not None else None)
+            if not committed[0]:
+                return
+            new_offset = None
+        if payload.get("kind") in {"permission_requested", "permission_resolved"}:
+            from ..local_storage.owner_read_index import note_pending_projection_dirty
 
-                note_pending_projection_dirty(chunk_path.parent, "processing_approvals")
-            from .request_event_hub import hub_for_paths, notify_chunk_written
-            if hub_for_paths(chunk_path) is not None:
-                notify_chunk_written(chunk_path, offset=chunk_path.stat().st_size,
-                                     attempt_id=str(payload.get("execution_attempt_id") or ""))
+            note_pending_projection_dirty(chunk_path.parent, "processing_approvals")
+        from .request_event_hub import hub_for_paths, notify_chunk_written
+        if hub_for_paths(chunk_path) is not None:
+            notify_chunk_written(
+                chunk_path,
+                offset=chunk_path.stat().st_size if new_offset is None else new_offset,
+                attempt_id=str(payload.get("execution_attempt_id") or ""),
+            )
     except OSError:
         pass
 

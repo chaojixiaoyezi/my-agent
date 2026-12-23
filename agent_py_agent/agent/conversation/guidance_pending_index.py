@@ -25,6 +25,7 @@ from ..io.sqlite_scope import connect_projection_sqlite, scoped_connection
 from ..runtime_errors import DataCorruptionError
 from ..user_space.home_indexes import is_sqlite_busy
 from .models import GuidanceEntry
+from ..common.cache_freshness import cache_entry_trustworthy
 from .observation_index import (
     ObservationIndex,
     _bounded_seconds,
@@ -32,8 +33,10 @@ from .observation_index import (
     _forget_schema,
     _identity,
     _ObservationReadSnapshotChanged,
+    _path_is_absent,
     _quiet_sources_settled,
     _reader,
+    _real_dir_stamp,
     _remember_schema,
     _schema_installed,
     _schema_slot,
@@ -60,7 +63,43 @@ class GuidancePendingIndex(ObservationIndex):
         self.dirty_dir = storage.root / '.guidance-dirty'
         self.last_work = {}
         self._quiet = None
+        self._empty_dirty_stamp: tuple[int, int, int, int] | None = None
         self._state_lock = threading.Lock()
+
+    def _dirty_dir_is_empty(self) -> bool:
+        is_dir_or_missing, stamp = _real_dir_stamp(self.dirty_dir)
+        if not is_dir_or_missing:
+            return False
+        if stamp is None:
+            return True
+        with self._state_lock:
+            if self._empty_dirty_stamp == stamp:
+                return True
+        try:
+            with os.scandir(self.dirty_dir) as iterator:
+                has_entries = any(True for _ in iterator)
+        except FileNotFoundError:  # absent: 脏标记目录在列举前被移除等同无未决修复标记
+            return True
+        if has_entries:
+            with self._state_lock:
+                if self._empty_dirty_stamp == stamp:
+                    self._empty_dirty_stamp = None
+            return False
+        still_ok, after_stamp = _real_dir_stamp(self.dirty_dir)
+        if still_ok and after_stamp == stamp and cache_entry_trustworthy(stamp[2]):
+            with self._state_lock:
+                self._empty_dirty_stamp = stamp
+        return True
+
+    def _is_target_empty_without_db(self, target_type, target_id, *, signature=None) -> bool:
+        if not _path_is_absent(self.path) or not _path_is_absent(self.journal_path):
+            return False
+        if signature is not None:
+            if signature[0] is not None or signature[1] is not None:
+                return False
+        elif not _path_is_absent(self.storage.guidance_path(target_type, target_id)):
+            return False
+        return self._dirty_dir_is_empty()
 
     # LLM: 所有新增等待共享原blocking/deadline；busy不是损坏，不得截断；每个出口结束借用。S3-11b：工厂只做固定设置，
     #   busy_timeout 与安装核对在 prepare 里按次执行，物理连接在作用域里复用、可跨线程停放（按类区分开启方）。
@@ -181,7 +220,11 @@ class GuidancePendingIndex(ObservationIndex):
     # LLM: 同一有限候选批共用一次恢复探针，不对每个ID重复解析日志身份与legacy游标。
     # 函数用途: 批量精确查询请求涉及的退休事实。
     def delivered_many(self, ids, *, blocking=True, deadline=None):
+        check_io_deadline(deadline)
         ids = tuple(ids)
+        if _path_is_absent(self.path) and _path_is_absent(self.journal_path):
+            self.last_work = {'bytes_read': 0, 'bytes_written': 0, 'json_decodes': 0}
+            return {}
         for _ in range(3):
             check_io_deadline(deadline)
             found = None
@@ -352,6 +395,9 @@ class GuidancePendingIndex(ObservationIndex):
     # LLM: 一次调用只推进一个切片；未知回执在原锁内复读，缺失或损坏只报错，不重放提交未知消息。
     # 函数用途: 恢复一个目标的退休事实和队列状态，返回是否完整。
     def refresh(self, target_type, target_id):
+        if self._is_target_empty_without_db(target_type, target_id):
+            self.last_work = {'bytes_read': 0, 'bytes_written': 0, 'json_decodes': 0}
+            return True
         return self._refresh(target_type, target_id)[0]
 
     # LLM: 同一切片规则；给出 read 且首个事务内已追平、无未知回执时，就在该事务里读出结果并提交，
@@ -430,15 +476,15 @@ class GuidancePendingIndex(ObservationIndex):
         if quiet:
             self.last_work = {'bytes_read': 0, 'bytes_written': 0, 'json_decodes': 0}
             return [], []
+        if signature is not None and self._is_target_empty_without_db(
+            target_type, target_id, signature=signature
+        ):
+            self.last_work = {'bytes_read': 0, 'bytes_written': 0, 'json_decodes': 0}
+            self._remember_quiet(scope, signature, math.inf)
+            return [], []
 
         queue_path = self.storage.guidance_path(target_type, target_id)
-        try:
-            with os.scandir(self.dirty_dir) as it:
-                dirty_has_entries = any(True for _ in it)
-        except FileNotFoundError:
-            dirty_has_entries = False
-        except OSError:
-            dirty_has_entries = True
+        dirty_has_entries = not self._dirty_dir_is_empty()
 
         # 纯读快速通道：SQLite 索引已就绪且队列无未提交漂移时，通过只读连接查询，避免 exclusive flock
         if self.path.exists() and not dirty_has_entries:

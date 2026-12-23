@@ -9,6 +9,7 @@ from .session_list_index import (
     SessionListIndex,
     _is_readonly_fallback_sqlite_error,
     _record_probe_repair_hints,
+    _resolve_root_path,
     _stamp,
 )
 
@@ -25,7 +26,9 @@ def _is_busy_or_locked_error(exc: BaseException) -> bool:
 
 
 def _workspace(value):
-    return str(Path(value).expanduser().resolve(strict=False)) if value else ""
+    if not value:
+        return ""
+    return str(_resolve_root_path(Path(value).expanduser(), strict=False))
 
 
 class ThreadReadIndex(SessionListIndex):
@@ -34,10 +37,15 @@ class ThreadReadIndex(SessionListIndex):
     # 线程写者原子替换后只发布单条记录，目录戳随每次写入变化；持续改写时从头重扫永远走不完。
     _continues_pass = True
 
-    def __init__(self, threads):
+    def __init__(self, threads, *, resolved_root: Path | None = None):
         self.threads = threads
         self._uncached_refresh = False
-        super().__init__(threads.storage.threads_dir, kind="thread", reader=self._read)
+        super().__init__(
+            threads.storage.threads_dir,
+            kind="thread",
+            reader=self._read,
+            resolved_root=resolved_root,
+        )
 
     def _oversize(self, path):
         try:
@@ -228,14 +236,17 @@ def _publish_current_thread(threads, path):
     import logging
     import sqlite3
 
+    from .store_threads import ThreadStore
+
+    index = threads._get_read_index() if isinstance(threads, ThreadStore) else ThreadReadIndex(threads)
     try:
-        ThreadReadIndex(threads).publish(path)
+        index.publish(path)
     except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
         logging.getLogger(__name__).warning("THREAD_INDEX_PUBLISH_FAILED canonical_committed=true type=%s reason=%s",
                                            type(exc).__name__, str(exc))
         try:
-            ThreadReadIndex(threads).mark_publish_dirty()
-        except Exception:
+            index.mark_publish_dirty()
+        except OSError:  # keep: 规范线程已落盘，脏标记补写失败由后台列表维护轮询兜底
             pass
 
 

@@ -144,7 +144,16 @@ from .session_tasks import SESSION_TASK_CANCELLED, SESSION_TASK_TERMINAL_STATUSE
 from .store import ConversationStore
 
 # 连续失败次数由原 Store 持久化；普通失败达阈值后停用策略（阈值只在 store_progress 定义一次）。
-from .store_progress import _POLICY_FAILURE_RETIRE_AFTER_COUNT
+from .store_layout import ConversationStorage
+from .store_observations import ObservationStore
+from .store_progress import _POLICY_FAILURE_RETIRE_AFTER_COUNT, ProgressStore
+from .store_wakes import (
+    WakeStore,
+    forget_planning_dir_revision,
+    install_observation_planner_notifier,
+    install_progress_planner_notifier,
+    planning_dir_revision,
+)
 from .technical_continuation import USER_INPUT_YIELD_WAKE_REASON
 from .wake_attempt_tracking import (
     current_wake_attempt,
@@ -4577,31 +4586,173 @@ def _consume_due_policies(
             reports.append(report)
 
 
+def _planner_dir_stat_stamp(path: Path) -> tuple[int, int, int, int, int] | None:
+    import stat as _stat
+
+    try:
+        info = path.lstat()
+    except FileNotFoundError:  # absent: 规划目录尚未创建时以缺失戳记为空状态，目录出生后 lstat 转为非空即重扫。
+        return None
+    if not _stat.S_ISDIR(info.st_mode):
+        return (-1, -1, -1, -1, -1)
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _planner_regular_stat_stamp(path: Path) -> tuple[int, int, int, int, int] | None:
+    import stat as _stat
+
+    try:
+        info = path.lstat()
+    except FileNotFoundError:  # absent: 常规文件尚未创建或已移走时返回空戳记，文件出现即触发重扫。
+        return None
+    if not _stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        return (-1, -1, -1, -1, -1)
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _planner_sqlite_family_stamp(db_path: Path) -> tuple[tuple[int, int, int, int, int] | None, ...] | None:
+    import stat as _stat
+
+    parent = db_path.parent
+    base = db_path.name
+    entries: list[tuple[int, int, int, int, int] | None] = []
+    for suffix in ("", "-wal", "-journal"):
+        target = db_path if not suffix else parent / f"{base}{suffix}"
+        try:
+            info = target.lstat()
+        except FileNotFoundError:  # absent: SQLite 主库或侧车尚未建立或已回收时记空，文件出现即变更戳记。
+            entries.append(None)
+            continue
+        if not _stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return None
+        entries.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+    return tuple(entries)
+
+
+def _planner_stamps_trustworthy(stamps: tuple[tuple[int, int, int, int, int] | None, ...]) -> bool:
+    from ..common.cache_freshness import cache_entry_trustworthy
+
+    return all(
+        entry is None or (entry[0] != -1 and cache_entry_trustworthy(entry[3]))
+        for entry in stamps
+    )
+
+
+def _wake_queue_dir_stamps(wakes: WakeStore) -> tuple[tuple[int, int, int, int, int] | None, tuple[int, int, int, int, int] | None]:
+    root = wakes.storage.wake_queue_dir
+    return _planner_dir_stat_stamp(root / "urgent"), _planner_dir_stat_stamp(root / "normal")
+
+
+def _observations_dir_has_no_shards(obs_dir: Path) -> bool:
+    import os as _os
+
+    try:
+        with _os.scandir(obs_dir) as entries:
+            for entry in entries:
+                if entry.name.endswith(".jsonl"):
+                    return False
+    except FileNotFoundError:  # absent: 观察目录尚未创建说明物理上无任何分片。
+        return True
+    return True
+
+
+# 进程内按运行库路径记录 wake_queue 提交修订号的最大常驻条目数。
+# measured: 12-23 单机常驻活跃用户按 5,000 户计，8,192 个路径槽位覆盖全部加载用户且内存不足 1 MB。
+_RUNTIME_WAKE_DB_REVISIONS_MAX_ENTRIES = 8192
+_RUNTIME_WAKE_DB_REVISIONS_LOCK = __import__("threading").Lock()
+_RUNTIME_WAKE_DB_REVISIONS: dict[Path, int] = {}
+_RUNTIME_WAKE_LISTENER_INSTALLED = False
+
+
+def _on_runtime_wake_db_changed(path: object, revision: int) -> None:
+    key = Path(path)
+    with _RUNTIME_WAKE_DB_REVISIONS_LOCK:
+        if key in _RUNTIME_WAKE_DB_REVISIONS:
+            del _RUNTIME_WAKE_DB_REVISIONS[key]
+        _RUNTIME_WAKE_DB_REVISIONS[key] = int(revision)
+        while len(_RUNTIME_WAKE_DB_REVISIONS) > _RUNTIME_WAKE_DB_REVISIONS_MAX_ENTRIES:
+            del _RUNTIME_WAKE_DB_REVISIONS[next(iter(_RUNTIME_WAKE_DB_REVISIONS))]
+
+
+def _ensure_runtime_wake_listener() -> None:
+    global _RUNTIME_WAKE_LISTENER_INSTALLED
+    if _RUNTIME_WAKE_LISTENER_INSTALLED:
+        return
+    from ..runtime_db.input_lifecycle import add_wake_listener
+
+    with _RUNTIME_WAKE_DB_REVISIONS_LOCK:
+        if not _RUNTIME_WAKE_LISTENER_INSTALLED:
+            add_wake_listener(_on_runtime_wake_db_changed)
+            _RUNTIME_WAKE_LISTENER_INSTALLED = True
+
+
+def _runtime_wake_db_revision(path: Path) -> int:
+    _ensure_runtime_wake_listener()
+    with _RUNTIME_WAKE_DB_REVISIONS_LOCK:
+        return _RUNTIME_WAKE_DB_REVISIONS.get(path, 0)
+
+
+def _forget_runtime_wake_db_revision(path: Path) -> None:
+    with _RUNTIME_WAKE_DB_REVISIONS_LOCK:
+        _RUNTIME_WAKE_DB_REVISIONS.pop(path, None)
+
+
 def _gateway_ready_wakes(scheduler, limit, deadline, ready):
     """优先核对本拍确认的唤醒。提示占满工位时下拍先还目录一页，避免普通唤醒饥饿。"""
     from ..runtime_errors import DataCorruptionError
     from ..scheduler.service import is_scheduler_run_wake
+
+    wakes = scheduler.store.wakes
+    is_wake_store = isinstance(wakes, WakeStore)
+    hints = scheduler.__dict__.get("_gateway_scheduler_wake_ids", ())
+    page_due = scheduler.__dict__.get("_gateway_ready_page_due", False)
+    existing_cursor = scheduler.__dict__.get("_gateway_ready_wake_cursor")
+    if (is_wake_store and not hints and not page_due
+            and (existing_cursor is None or existing_cursor.done)):
+        clean_state = scheduler.__dict__.get("_gateway_wakes_clean_state")
+        if (clean_state is not None
+                and wakes.planning_revision() == clean_state[0]
+                and _wake_queue_dir_stamps(wakes) == clean_state[1]):
+            return
 
     seen = set()
 
     def directory():
         if time.monotonic() >= deadline:
             return
-        cursor = getattr(scheduler, "_gateway_ready_wake_cursor", None)
+        cursor = scheduler.__dict__.get("_gateway_ready_wake_cursor")
         if cursor is None or cursor.done:
-            cursor = scheduler.store.wakes.planning_pending_cursor()
+            cursor = wakes.planning_pending_cursor()
+            if is_wake_store:
+                cursor._started_planning_revision = wakes.planning_revision()
+                cursor._started_dir_stamps = _wake_queue_dir_stamps(wakes)
+                cursor._yielded_any = False
             scheduler._gateway_ready_wake_cursor = cursor
         # 提示已占的工位不可再次传给游标，免得提前移走来不及检查的普通唤醒。
         remaining = max(1, min(limit - len(ready), 16))
         for signal in cursor.page(limit=remaining, deadline=deadline):
+            cursor._yielded_any = True
+            scheduler._gateway_wakes_clean_state = None
             if signal.wake_signal_id not in seen:
                 seen.add(signal.wake_signal_id)
                 yield signal
+        if (is_wake_store and cursor.done
+                and not cursor.__dict__.get("_yielded_any", True)
+                and not cursor.__dict__.get("had_read_error", True)
+                and not scheduler.__dict__.get("_gateway_scheduler_wake_ids")):
+            started_rev = cursor.__dict__.get("_started_planning_revision")
+            started_stamps = cursor.__dict__.get("_started_dir_stamps")
+            end_stamps = _wake_queue_dir_stamps(wakes)
+            if (started_rev is not None
+                    and started_stamps is not None
+                    and wakes.planning_revision() == started_rev
+                    and end_stamps == started_stamps
+                    and _planner_stamps_trustworthy(end_stamps)):
+                scheduler._gateway_wakes_clean_state = (started_rev, end_stamps)
 
     page_first = scheduler.__dict__.pop("_gateway_ready_page_due", False)
     if page_first:
         yield from directory()
-    hints = getattr(scheduler, "_gateway_scheduler_wake_ids", ())
     for index, wake_id in enumerate(hints):
         if time.monotonic() >= deadline:
             break
@@ -4609,11 +4760,12 @@ def _gateway_ready_wakes(scheduler, limit, deadline, ready):
         if wake_id in seen:
             continue
         try:
-            signal = scheduler.store.wakes.pending_one(wake_id, deadline=deadline)
+            signal = wakes.pending_one(wake_id, deadline=deadline)
         except (OSError, ValueError, DataCorruptionError):
             continue  # 失效提示不接管原队列或消费资格。
         if signal is not None and signal.wake_signal_id == wake_id and is_scheduler_run_wake(signal):
             seen.add(wake_id)
+            scheduler._gateway_wakes_clean_state = None
             scheduler._gateway_ready_page_due = True
             yield signal
     if not page_first and time.monotonic() < deadline:
@@ -4680,19 +4832,52 @@ def _ready_background_thread_ids(
     elif time.monotonic() < deadline:
         from .observation_index import ObservationIndexIncomplete
 
-        after = getattr(scheduler, "_gateway_ready_observation_cursor", None)
-        try:
-            observations, cursor = scheduler.store.observations.planning_pending_page(
-                limit=max(1, min(limit, 16)), after=after, deadline=deadline,
-            )
-        except ObservationIndexIncomplete:
-            scheduler._gateway_ready_observations_incomplete = True
-            if time.monotonic() < deadline:
-                _submit_observation_planning_repair(scheduler, after)
+        obs_store = scheduler.store.observations
+        is_obs_store = isinstance(obs_store, ObservationStore)
+        if is_obs_store:
+            install_observation_planner_notifier(obs_store)
+        after = scheduler.__dict__.get("_gateway_ready_observation_cursor")
+        clean_obs = scheduler.__dict__.get("_gateway_obs_clean_state")
+        if (is_obs_store and after is None
+                and not scheduler.__dict__.get("_gateway_ready_observations_incomplete")
+                and clean_obs is not None
+                and planning_dir_revision(obs_store.storage.observations_dir) == clean_obs[0]
+                and _planner_dir_stat_stamp(obs_store.storage.observations_dir) == clean_obs[1]
+                and _planner_regular_stat_stamp(obs_store._index.journal_path) == clean_obs[2]
+                and _planner_sqlite_family_stamp(obs_store._index.path) == clean_obs[3]):
             observations = ()
         else:
-            scheduler._gateway_ready_observations_incomplete = cursor is not None
-            scheduler._gateway_ready_observation_cursor = cursor
+            rev_before = planning_dir_revision(obs_store.storage.observations_dir) if is_obs_store else 0
+            dir_before = _planner_dir_stat_stamp(obs_store.storage.observations_dir) if is_obs_store else None
+            journal_before = _planner_regular_stat_stamp(obs_store._index.journal_path) if is_obs_store else None
+            try:
+                observations, cursor = obs_store.planning_pending_page(
+                    limit=max(1, min(limit, 16)), after=after, deadline=deadline,
+                )
+            except ObservationIndexIncomplete:
+                scheduler._gateway_obs_clean_state = None
+                scheduler._gateway_ready_observations_incomplete = True
+                if time.monotonic() < deadline:
+                    _submit_observation_planning_repair(scheduler, after)
+                observations = ()
+            else:
+                scheduler._gateway_ready_observations_incomplete = cursor is not None
+                scheduler._gateway_ready_observation_cursor = cursor
+                if (is_obs_store and after is None and cursor is None and not observations
+                        and planning_dir_revision(obs_store.storage.observations_dir) == rev_before
+                        and _observations_dir_has_no_shards(obs_store.storage.observations_dir)):
+                    dir_after = _planner_dir_stat_stamp(obs_store.storage.observations_dir)
+                    journal_after = _planner_regular_stat_stamp(obs_store._index.journal_path)
+                    db_stamp = _planner_sqlite_family_stamp(obs_store._index.path)
+                    if (dir_after == dir_before
+                            and journal_after == journal_before
+                            and db_stamp is not None
+                            and _planner_stamps_trustworthy((dir_after, journal_after, *db_stamp))):
+                        scheduler._gateway_obs_clean_state = (rev_before, dir_after, journal_after, db_stamp)
+                    else:
+                        scheduler._gateway_obs_clean_state = None
+                else:
+                    scheduler._gateway_obs_clean_state = None
     else:
         return tuple(ready)
     for observation in observations:
@@ -4714,11 +4899,13 @@ def _ready_background_thread_ids(
         due = [policy for policy in enabled if policy.next_due_at <= current]
     else:
         due = _gateway_due_progress_page(scheduler, current=current, deadline=deadline)
+    runtime_obj = scheduler.runtime
+    runtime_agent = runtime_obj.__dict__.get("agent") if "__dict__" in dir(runtime_obj) else None
     runnable, suppressed = _runnable_due_policies(
         scheduler.store,
         due,
         now=current,
-        agent=getattr(scheduler.runtime, "agent", None),
+        agent=runtime_agent,
     )
     for policy, reason in suppressed:
         if reason in _LEGACY_AUDIT_POLICY_REASONS:
@@ -4728,28 +4915,62 @@ def _ready_background_thread_ids(
     return tuple(ready)
 
 
-
 def _gateway_due_progress_page(scheduler, *, current, deadline):
+    import math as _math
+
+    from ..common.cache_freshness import cache_entry_trustworthy
     from ..user_space.directory_paging import directory_page
 
     progress = scheduler.store.progress
+    is_progress_store = isinstance(progress, ProgressStore)
+    if is_progress_store:
+        install_progress_planner_notifier(progress)
     root = progress.storage.root
-    parts = progress.storage.policies_dir.relative_to(root).parts
-    pending = getattr(scheduler, "_gateway_ready_progress_names", None)
+    policies_dir = progress.storage.policies_dir
+    parts = policies_dir.relative_to(root).parts
+    pending = scheduler.__dict__.get("_gateway_ready_progress_names")
+    position = scheduler.__dict__.get("_gateway_ready_progress_position") or {}
     if not pending:
-        names, position, complete = directory_page(
-            root, parts, getattr(scheduler, "_gateway_ready_progress_position", {}),
-            16, require_dir_fd=False,
+        if is_progress_store and not position:
+            idle_state = scheduler.__dict__.get("_gateway_progress_idle_state")
+            if idle_state is not None:
+                saved_rev, saved_stamp, next_due_at = idle_state
+                if (current < next_due_at
+                        and planning_dir_revision(policies_dir) == saved_rev
+                        and _planner_dir_stat_stamp(policies_dir) == saved_stamp):
+                    return []
+                scheduler._gateway_progress_idle_state = None
+            scheduler._gateway_progress_sweep_start = (
+                planning_dir_revision(policies_dir),
+                _planner_dir_stat_stamp(policies_dir),
+                _math.inf,
+            )
+        names, next_pos, complete = directory_page(
+            root, parts, position, 16, require_dir_fd=False,
         )
-        scheduler._gateway_ready_progress_position = {} if complete else position
+        scheduler._gateway_ready_progress_position = {} if complete else next_pos
         pending = [name for name in reversed(names) if name.endswith(".json")]
         scheduler._gateway_ready_progress_names = pending
     due = []
+    sweep = scheduler.__dict__.get("_gateway_progress_sweep_start")
     while pending and time.monotonic() < deadline:
         policy_id = pending.pop()[:-5]
         policy = progress.load(policy_id)
-        if policy is not None and policy.policy_id == policy_id and policy.enabled and policy.next_due_at <= current:
-            due.append(policy)
+        if policy is not None and policy.policy_id == policy_id and policy.enabled:
+            if sweep is not None and policy.next_due_at < sweep[2]:
+                sweep = (sweep[0], sweep[1], float(policy.next_due_at))
+                scheduler._gateway_progress_sweep_start = sweep
+            if policy.next_due_at <= current:
+                due.append(policy)
+    if not pending and not scheduler.__dict__.get("_gateway_ready_progress_position"):
+        sweep = scheduler.__dict__.pop("_gateway_progress_sweep_start", None)
+        if is_progress_store and sweep is not None and not due:
+            start_rev, start_stamp, min_due = sweep
+            end_stamp = _planner_dir_stat_stamp(policies_dir)
+            if (planning_dir_revision(policies_dir) == start_rev
+                    and end_stamp == start_stamp
+                    and (end_stamp is None or cache_entry_trustworthy(end_stamp[3]))):
+                scheduler._gateway_progress_idle_state = (start_rev, end_stamp, min_due)
     return due
 
 
@@ -4811,6 +5032,65 @@ class _BackgroundSchedulerThreadLaneMixin:
     # reconciler owns that potentially slow scan; direct schedulers retain it as
     # a crash-recovery fallback. All other durable enqueue work remains unchanged.
     # 函数用途: 在分会话并发前完成低频维护和到期入队；按宿主形态选择是否同步扫描孤儿。
+    def _resolve_cached_process_root(self, agent: object) -> Path | None:
+        from .process_events import _agent_process_root
+
+        home = agent.__dict__.get("home_paths") if isinstance(agent, object) and "__dict__" in dir(agent) else None
+        owner_key = home.owner_home_dir if home is not None and "owner_home_dir" in dir(home) else None
+        ws_key = agent.__dict__.get("workspace_root") if home is not None else None
+        cached = self.__dict__.get("_cached_process_root")
+        if cached is not None and cached[0] == owner_key and cached[1] == ws_key:
+            return cached[2]
+        resolved = _agent_process_root(agent)
+        self._cached_process_root = (owner_key, ws_key, resolved)
+        return resolved
+
+    def _reconcile_process_completions_step(self, *, deadline: float | None = None) -> None:
+        import os as _os
+
+        from .process_events import reconcile_process_completions
+
+        agent = self.runtime.agent
+        agent_vars = agent.__dict__ if "__dict__" in dir(agent) else {}
+        if (deadline is not None
+                and self.__dict__.get("_process_completions_checked", False)
+                and agent_vars.get("_process_completion_sweep") is None):
+            idle_stamp = self.__dict__.get("_process_completions_idle_stamp")
+            if idle_stamp is not None:
+                process_root = self._resolve_cached_process_root(agent)
+                if process_root is not None:
+                    kind, saved_stamp = idle_stamp
+                    cur_stamp = _planner_dir_stat_stamp(process_root)
+                    if (kind == "absent" and cur_stamp is None) or (kind == "empty" and cur_stamp == saved_stamp):
+                        return
+                self._process_completions_idle_stamp = None
+        resume_kwargs = {} if deadline is None else {"deadline": deadline}
+        reconcile_process_completions(agent, **resume_kwargs)
+        self._process_completions_checked = True
+        if deadline is not None and agent_vars.get("_process_completion_sweep") is None:
+            process_root = self._resolve_cached_process_root(agent)
+            if process_root is None:
+                self._process_completions_idle_stamp = None
+                return
+            stamp = _planner_dir_stat_stamp(process_root)
+            if stamp is None:
+                self._process_completions_idle_stamp = ("absent", None)
+                return
+            has_json = False
+            try:
+                with _os.scandir(process_root) as entries:
+                    for entry in entries:
+                        if entry.name.endswith(".json") and not entry.name.startswith("."):
+                            has_json = True
+                            break
+            except OSError:  # absent: 子进程会话目录并发移除或暂不可读时不建立空目录证明，下拍重新扫描。
+                self._process_completions_idle_stamp = None
+                return
+            if not has_json and _planner_dir_stat_stamp(process_root) == stamp:
+                self._process_completions_idle_stamp = ("empty", stamp)
+            else:
+                self._process_completions_idle_stamp = None
+
     def prepare_tick(
         self,
         *,
@@ -4818,13 +5098,11 @@ class _BackgroundSchedulerThreadLaneMixin:
         include_orphan_supervision: bool = True,
         deadline: float | None = None,
     ) -> None:
-        from .process_events import reconcile_process_completions
-
         current = now if now is not None else __import__("time").time()
         # 带 deadline 的 Gateway 规划拍把同一预算交给唤醒对账，让它分片推进；无 deadline 的直接调度器保持原单次全量。
         resume_kwargs = {} if deadline is None else {"deadline": deadline}
         operations = [
-            ("process_completions", lambda: reconcile_process_completions(self.runtime.agent, **resume_kwargs)),
+            ("process_completions", lambda: self._reconcile_process_completions_step(**resume_kwargs)),
             ("collaboration_cases", lambda: self._process_collaboration_cases(now=current, **resume_kwargs)),
         ]
         if include_orphan_supervision:
@@ -4854,7 +5132,7 @@ class _BackgroundSchedulerThreadLaneMixin:
             return
         # 原准备步骤保持顺序。预算穿越发生在单个存储操作内部时，
         # 记住后继步骤，下一拍继续，避免慢步骤反复占用整个 owner 窗口。
-        position = getattr(self, "_gateway_prepare_position", 0)
+        position = self.__dict__.get("_gateway_prepare_position", 0)
         if position == len(operations):
             self._gateway_prepare_position = 0
             return  # 至少留一拍给同 owner 的 ready 读取。
@@ -4873,12 +5151,35 @@ class _BackgroundSchedulerThreadLaneMixin:
         if deadline is None:
             self._enqueue_scheduler_runs(now=now)
             return
-        submit = getattr(self, "_gateway_submit_scheduler_lane", None)
+        submit = self.__dict__.get("_gateway_submit_scheduler_lane")
         if submit is None or not submit(self, now):
             self._enqueue_scheduler_runs(now=now, deadline=deadline)
 
+    def _learning_tasks_dir(self) -> Path | None:
+        storage = self.store.__dict__.get("storage") if isinstance(self.store, object) and "__dict__" in dir(self.store) else None
+        if isinstance(storage, ConversationStorage):
+            return storage.session_tasks_dir
+        return None
+
     def _repair_completed_task_learning_wakes(self, *, deadline: float | None = None):
-        submit = getattr(self, "_gateway_submit_learning_repair", None)
+        from .session_tasks import completed_learning_repair_due
+
+        agent = self.runtime.agent
+        agent_vars = agent.__dict__ if "__dict__" in dir(agent) else {}
+        tasks_dir = self._learning_tasks_dir() if deadline is not None else None
+        if (deadline is not None
+                and tasks_dir is not None
+                and self.__dict__.get("_learning_repair_checked", False)
+                and not agent_vars.get("_completion_repair_pending")
+                and agent_vars.get("_completion_bounded_repair_cursor") is None):
+            current_stamp = _planner_dir_stat_stamp(tasks_dir)
+            if current_stamp is None and self.__dict__.get("_learning_repair_idle_stamp") is None:
+                return
+            if current_stamp is not None and not completed_learning_repair_due(agent):
+                return
+            self._learning_repair_checked = False
+            self._learning_repair_idle_stamp = None
+        submit = self.__dict__.get("_gateway_submit_learning_repair")
         if deadline is not None and submit is not None:
             submit(self, deadline)
             return
@@ -4887,11 +5188,29 @@ class _BackgroundSchedulerThreadLaneMixin:
     def _run_completed_task_learning_repair(self, *, deadline: float | None):
         from .session_tasks import repair_pending_completed_task_learning_wakes
 
+        tasks_dir = self._learning_tasks_dir() if deadline is not None else None
+        stamp_before = _planner_dir_stat_stamp(tasks_dir) if tasks_dir is not None else None
+        completed = False
         try:
             options = {} if deadline is None else {"deadline": deadline}
             repair_pending_completed_task_learning_wakes(self.runtime.agent, **options)
+            completed = True
         except Exception:
             logging.getLogger(__name__).exception("原完成任务的学习唤醒发布待重试")
+        if completed and deadline is not None and tasks_dir is not None:
+            agent = self.runtime.agent
+            agent_vars = agent.__dict__ if "__dict__" in dir(agent) else {}
+            if (not agent_vars.get("_completion_repair_pending")
+                    and agent_vars.get("_completion_bounded_repair_cursor") is None):
+                stamp_after = _planner_dir_stat_stamp(tasks_dir)
+                if stamp_before is None and stamp_after is None:
+                    self._learning_repair_idle_stamp = None
+                    self._learning_repair_checked = True
+                elif (stamp_after is not None
+                      and stamp_after == stamp_before
+                      and agent_vars.get("_completion_empty_page") is not None):
+                    self._learning_repair_idle_stamp = stamp_after
+                    self._learning_repair_checked = True
 
     def has_ready_wake(self, *, now: float) -> bool:
         """独立服务休眠期间只探测一页；完整消费仍由下一调度拍负责。"""
@@ -4930,34 +5249,57 @@ class _BackgroundSchedulerThreadLaneMixin:
         return _ready_background_thread_ids(self, current=current, limit=max(0, int(limit)), deadline=deadline)
 
     def gateway_ready_planning_incomplete(self) -> bool:
-        cursor = getattr(self, "_gateway_ready_wake_cursor", None)
-        scheduler_pending = getattr(getattr(self, "scheduler_service", None), "tick_slice_pending", None)
-        return (bool(getattr(self, "_gateway_prepare_position", 0))
+        cursor = self.__dict__.get("_gateway_ready_wake_cursor")
+        service = self.__dict__.get("scheduler_service")
+        scheduler_pending = service.tick_slice_pending if service is not None and "tick_slice_pending" in dir(service) else None
+        return (bool(self.__dict__.get("_gateway_prepare_position", 0))
                 or (callable(scheduler_pending) and scheduler_pending())
                 or self.__dict__.get("_wake_reconcile_job") is not None
                 or self.__dict__.get("_wake_reconcile_retry", False)
-                or bool(getattr(self, "_gateway_scheduler_wake_ids", ()))
-                or bool(getattr(self, "_gateway_ready_page_due", False))
+                or bool(self.__dict__.get("_gateway_scheduler_wake_ids", ()))
+                or bool(self.__dict__.get("_gateway_ready_page_due", False))
                 or (cursor is not None and not cursor.done)
-                or getattr(self, "_gateway_ready_observations_incomplete", False)
-                or bool(getattr(self, "_gateway_ready_progress_names", ()))
-                or bool(getattr(self, "_gateway_ready_progress_position", None)))
+                or self.__dict__.get("_gateway_ready_observations_incomplete", False)
+                or bool(self.__dict__.get("_gateway_ready_progress_names", ()))
+                or bool(self.__dict__.get("_gateway_ready_progress_position", None)))
 
     def close_gateway_ready_planning(self) -> None:
+        from ..runtime_db.repository import RuntimeRepository
+
         job = self.__dict__.pop("_wake_reconcile_job", None)
         if job is not None:
             job.future.cancel()
         self.__dict__.pop("_wake_reconcile_retry", None)
-        cursor = getattr(self, "_gateway_ready_wake_cursor", None)
+        cursor = self.__dict__.get("_gateway_ready_wake_cursor")
         if cursor is not None:
             cursor.close()
             self._gateway_ready_wake_cursor = None
         self.__dict__.pop("_gateway_scheduler_wake_ids", None)
         self.__dict__.pop("_gateway_ready_page_due", None)
+        self._gateway_wakes_clean_state = None
+        self._gateway_obs_clean_state = None
+        self._gateway_progress_idle_state = None
+        self._runtime_wake_idle_state = None
+        self._learning_repair_checked = False
+        self._learning_repair_idle_stamp = None
+        self._process_completions_checked = False
+        self._process_completions_idle_stamp = None
+        self.__dict__.pop("_gateway_progress_sweep_start", None)
         self._gateway_ready_observation_cursor = None
         self._gateway_ready_observations_incomplete = False
         self._gateway_ready_progress_names = []
         self._gateway_ready_progress_position = {}
+        storage = self.store.__dict__.get("storage") if isinstance(self.store, object) and "__dict__" in dir(self.store) else None
+        if isinstance(storage, ConversationStorage):
+            forget_planning_dir_revision(storage.wake_queue_dir)
+            forget_planning_dir_revision(storage.observations_dir)
+            forget_planning_dir_revision(storage.policies_dir)
+        runtime_obj = self.__dict__.get("runtime")
+        agent = runtime_obj.__dict__.get("agent") if runtime_obj is not None and "__dict__" in dir(runtime_obj) else None
+        subagents = agent.__dict__.get("subagents") if agent is not None and "__dict__" in dir(agent) else None
+        repo = subagents.__dict__.get("runtime_db") if subagents is not None and "__dict__" in dir(subagents) else None
+        if isinstance(repo, RuntimeRepository):
+            _forget_runtime_wake_db_revision(repo.db_path)
 
     # LLM: One worker may consume only one durable thread; its existing run claim
     # serializes foreground, wake, policy, and scheduled continuations for that thread.
@@ -5142,8 +5484,39 @@ class _BackgroundSchedulerTickMixin:
     #   repo 缺失/不支持/报错一律返回 True(回退原两步), 宁多查不漏查。
     # 函数用途: 判断本拍是否需要执行 wake 回收与消费两步。
     def _wake_queue_might_have_work(self, agent: object, *, now: float) -> bool:
-        repo = getattr(getattr(agent, "subagents", None), "runtime_db", None)
-        if repo is None or not callable(getattr(repo, "wakes_need_attention", None)):
+        import sqlite3
+
+        from ..runtime_db.repository import RuntimeRepository
+
+        repo = getattr(getattr(agent, "subagents", None), "runtime_db", None)  # absent: 无子代理运行时或运行库的轻量宿主沿原全检查分支处理。
+        if isinstance(repo, RuntimeRepository):
+            state = self.__dict__.get("_runtime_wake_idle_state")
+            if state is not None:
+                saved_path, saved_rev, next_due_at, saved_stamp = state
+                if (saved_path == repo.db_path
+                        and _runtime_wake_db_revision(repo.db_path) == saved_rev
+                        and now < next_due_at
+                        and _planner_sqlite_family_stamp(repo.db_path) == saved_stamp):
+                    return False
+                self._runtime_wake_idle_state = None
+            rev_before = _runtime_wake_db_revision(repo.db_path)
+            try:
+                ready_at = repo.runtime_wake_deadline_for_discovery(now=now, deadline=None)
+            except (sqlite3.Error, OSError):  # keep: WAKE_QUEUE_DEADLINE_PROBE_FALLBACK；运行库只读探针报错时退回原回收消费两步不丢字条。
+                _HEARTBEAT_LOGGER.warning(
+                    "wake queue deadline probe failed; falling back to full checks", exc_info=True
+                )
+                return True
+            if ready_at is not None and ready_at <= now:
+                return True
+            next_due = __import__("math").inf if ready_at is None else float(ready_at)
+            stamp = _planner_sqlite_family_stamp(repo.db_path)
+            if (stamp is not None
+                    and _planner_stamps_trustworthy(stamp)
+                    and _runtime_wake_db_revision(repo.db_path) == rev_before):
+                self._runtime_wake_idle_state = (repo.db_path, rev_before, next_due, stamp)
+            return False
+        if repo is None or not callable(getattr(repo, "wakes_need_attention", None)):  # absent: 替身仓库未实现合并探针时退回原两步回收与消费。
             return True
         try:
             return bool(repo.wakes_need_attention(now=now))
@@ -7184,6 +7557,18 @@ class BackgroundMainAgentScheduler(
             supervision.provider_ready_at = self._supply_backoff.next_attempt_at
         self._wake_retry_after: dict[str, float] = {}
         self._quota_fallback_wakes: set[str] = set()
+        self._gateway_wakes_clean_revision: int | None = None
+        self._gateway_obs_clean_state: tuple[int, tuple[int, int] | None] | None = None
+        self._gateway_progress_idle_state: tuple[int, tuple[int, int, int, int, int] | None, float] | None = None
+        self._process_completions_checked = False
+        self._cached_process_root: tuple[object, object, Path | None] | None = None
+        self._process_completions_idle_stamp: tuple[str, tuple[int, int, int, int, int] | None] | None = None
+        self._learning_repair_checked = False
+        self._learning_repair_idle_stamp: tuple[int, int, int, int, int] | None = None
+        self._runtime_wake_idle_state: tuple[Path, int, float, tuple[int, int]] | None = None
+        if isinstance(self.store, ConversationStore):
+            install_observation_planner_notifier(self.store.observations)
+            install_progress_planner_notifier(self.store.progress)
         # 只捕获运行时；经 self 反指调度器会让全部已退场 owner 一直等到循环回收。
         self._recovery_guard = BackgroundRecoveryGuard(partial(_background_recovery_checker, self.runtime))
 

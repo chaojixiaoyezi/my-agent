@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import sqlite3
 import stat
@@ -11,7 +12,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from sqlite3 import OperationalError
 
-from ..common import nofollow_fs
+from ..common import cache_freshness, nofollow_fs
 from ..common.json_io import check_io_deadline, locked_json_path
 from ..common.nofollow_fs import (
     ensure_private_dir,
@@ -39,6 +40,25 @@ class HandoffCoverageError(RuntimeError):
                          "请等待协作维护核验账本并重新提交索引后重试。")
 
 
+def _sqlite_family_stat_stamp(db_path: Path) -> tuple[tuple[int, int, int, int, int] | None, ...] | None:
+    parent = db_path.parent
+    base = db_path.name
+    entries: list[tuple[int, int, int, int, int] | None] = []
+    for suffix in ("", "-wal", "-journal"):
+        target = db_path if not suffix else parent / f"{base}{suffix}"
+        try:
+            st = target.lstat()
+        except FileNotFoundError:  # absent: 侧车尚未建立或已清扫时记空；主库缺失则整组失效。
+            if not suffix:
+                return None
+            entries.append(None)
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return None
+        entries.append((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+    return tuple(entries)
+
+
 # LLM: 新能力登记只在此按 agent_id 原子 upsert；历史身份永久保留，活跃投影及 pending 路由独立维护。
 # 类用途: 提供私有 SQLite 行存储、稳定迁移和单连接按目标分页查询。
 class CollaborationHistoryIndex:
@@ -51,6 +71,9 @@ class CollaborationHistoryIndex:
         self.root = Path(root)
         ensure_private_dir(self.root)
         self.path = self.root / ".history-index.sqlite3"
+        self._write_revision = 0
+        self._coordinator_idle_state: tuple | None = None
+        self._last_tick_min_due: float | None = None
         with locked_json_path(self.root / ".history-init"):
             try:
                 self._open()
@@ -62,6 +85,39 @@ class CollaborationHistoryIndex:
                 logger.warning("COLLABORATION_INDEX_REBUILT path=%s reason=%s", self.path, error)
                 self._open()
 
+    def _note_case_write(self) -> None:
+        self.__dict__["_write_revision"] = self.__dict__.get("_write_revision", 0) + 1
+        self._coordinator_idle_state = None
+        self._last_tick_min_due = None
+
+    def coordinator_can_skip_tick(self, *, now: float, limits: tuple[int, int]) -> bool:
+        state = self.__dict__.get("_coordinator_idle_state")
+        if state is None:
+            return False
+        revision, saved_limits, next_due_at, saved_stamp = state
+        if (revision != self.__dict__.get("_write_revision", 0)
+                or saved_limits != limits
+                or now >= next_due_at):
+            self._coordinator_idle_state = None
+            return False
+        if _sqlite_family_stat_stamp(self.path) != saved_stamp:
+            self._coordinator_idle_state = None
+            return False
+        return True
+
+    def record_coordinator_idle_state(
+        self, write_revision: int, limits: tuple[int, int], next_due_at: float,
+    ) -> None:
+        if self.__dict__.get("_write_revision", 0) != write_revision:
+            return
+        stamp = _sqlite_family_stat_stamp(self.path)
+        if stamp is None or not all(
+            entry is None or cache_freshness.cache_entry_trustworthy(entry[3]) for entry in stamp
+        ):
+            self._coordinator_idle_state = None
+            return
+        self._coordinator_idle_state = (write_revision, limits, next_due_at, stamp)
+
     def _open(self):
         with self.connect() as db:
             self._install(db)
@@ -69,6 +125,7 @@ class CollaborationHistoryIndex:
     # LLM: 原case和名册不动，缺cases目录视为无旧case；尚有来源时保持partial并沿原后台回填。
     # 函数用途: 在当前连接安装原投影表和覆盖标记。
     def _install(self, db):
+        self._note_case_write()
         # executescript 在入口提交上一事务；两组表放在同一个显式事务里，由 connect 复核身份后提交。
         db.executescript("""
                     BEGIN;
@@ -475,23 +532,25 @@ class CollaborationHistoryIndex:
             self.path, (cache_key,), _load_raw, scope=str(self.root),
         )[cache_key]
         if not has_meta:
+            self._last_tick_min_due = None
             return None, (), True, False
         urgent_min, normal_min = limits
-        rows = [
-            (
-                created,
-                case_id,
-                signature,
-                case_dirty,
-                int(
-                    bool(t_missing)
-                    or t_urgent != urgent_min
-                    or t_normal != normal_min
-                    or (t_next_due is not None and t_next_due <= now)
-                ),
+        rows = []
+        min_due = math.inf
+        all_checked = not partial and not dirty
+        for created, case_id, signature, case_dirty, t_missing, t_urgent, t_normal, t_next_due in raw_rows:
+            due_flag = int(
+                bool(t_missing)
+                or t_urgent != urgent_min
+                or t_normal != normal_min
+                or (t_next_due is not None and t_next_due <= now)
             )
-            for created, case_id, signature, case_dirty, t_missing, t_urgent, t_normal, t_next_due in raw_rows
-        ]
+            rows.append((created, case_id, signature, case_dirty, due_flag))
+            if case_dirty or due_flag:
+                all_checked = False
+            elif t_next_due is not None and t_next_due < min_due:
+                min_due = float(t_next_due)
+        self._last_tick_min_due = min_due if all_checked else None
         return cursor, rows, partial, dirty
 
     def _tick_page_raw_from_snapshot(self, db, *, limit):
@@ -514,6 +573,7 @@ class CollaborationHistoryIndex:
 
     def save_tick_progress(self, *, previous, cursor, checks, limits):
         """仅对未变化的规范版本登记判断结果，游标更新只接受原快照。"""
+        self._note_case_write()
         # 到期后仍可无等待地提交已完成页；锁忙时保留旧游标，下一轮重读。
         with self.connect(blocking=False) as db:
             db.executemany(
@@ -532,6 +592,7 @@ class CollaborationHistoryIndex:
     # LLM: 索引未结标记先于 canonical 写；旧已发表事实只能增强，首次写失败不可释放已知旧 case。
     # 函数用途: 耐久标记一个 case 的投影正在更新。
     def mark_dirty(self, case_id, *, published):
+        self._note_case_write()
         with self.connect() as db:
             published = published or bool(db.execute("SELECT 1 FROM cases WHERE case_id=?", (case_id,)).fetchone())
             db.execute("INSERT INTO dirty VALUES (?,?) ON CONFLICT(case_id) DO UPDATE SET "
@@ -549,6 +610,7 @@ class CollaborationHistoryIndex:
     # 函数用途: 在原账本成功写入后增量发表对应投影，不重读其它 case 或历史事件。
     def commit_event(self, case_id, signature, *, case=None, request=None, evidence=None):
         self._assert_case_rows(case_id, (case, request, evidence))
+        self._note_case_write()
         with self.connect() as db:
             if case is not None:
                 self._put_case(db, case)
@@ -610,6 +672,7 @@ class CollaborationHistoryIndex:
     def sync_case(self, case, requests, evidence, errors, signature):
         self._assert_case_rows(case.case_id, requests)
         self._assert_case_rows(case.case_id, evidence)
+        self._note_case_write()
         with self.connect() as db:
             for table in ("pending", "targets", "responses", "requests"):
                 db.execute(f"DELETE FROM {table} WHERE case_id=?", (case.case_id,))
@@ -623,11 +686,12 @@ class CollaborationHistoryIndex:
                 db.execute("INSERT INTO case_errors VALUES (?,?)", (case.case_id, _encode(errors)))
             db.execute("INSERT OR REPLACE INTO case_files VALUES (?,?)", (case.case_id, signature))
             db.execute("DELETE FROM case_tick_checks WHERE case_id=?", (case.case_id,))
-            db.execute("DELETE FROM dirty WHERE case_id=?", (case.case_id,))
+            db.execute("DELETE FROM dirty WHERE case_id=?", (case_id := case.case_id,))
 
     # LLM: 首写尚未发表需耐久 published=0 且 canonical 缺失共同证明；旧已发表缺失一直保持未知。
     # 函数用途: 精确清除没有产生任何 case 的失败首写占位。
     def discard_unpublished(self, case_id):
+        self._note_case_write()
         with self.connect() as db:
             row = db.execute("SELECT published FROM dirty WHERE case_id=?", (case_id,)).fetchone()
             if row == (0,) and not db.execute("SELECT 1 FROM cases WHERE case_id=?", (case_id,)).fetchone():
@@ -653,6 +717,7 @@ class CollaborationHistoryIndex:
     # LLM: 后台一次发现后使用稳定 SQL seq；包括已知 SQL case，防止缺 canonical 的旧身份被静默丢弃。
     # 函数用途: 建立可重启的 case 库存，每次内存及 SQL 参数为固定页。
     def inventory_batch(self):
+        self._note_case_write()
         with locked_json_path(self.root / ".history-inventory"):
             with self.connect() as db:
                 ready = db.execute("SELECT value FROM meta WHERE key='inventory_ready'").fetchone()[0] == "1"
@@ -679,6 +744,7 @@ class CollaborationHistoryIndex:
     # LLM: 只有原文件复核成功的精确 case 才完成；失败库存不跳过，后续维护可在原 seq 重试。
     # 函数用途: 标记一条迁移库存完成并按真实剩余数发布覆盖。
     def complete_inventory(self, seq):
+        self._note_case_write()
         with self.connect() as db:
             if seq is not None:
                 db.execute("UPDATE inventory SET done=1 WHERE seq=?", (seq,))

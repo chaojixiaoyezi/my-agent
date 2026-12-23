@@ -23,6 +23,7 @@ import math
 import os
 import re
 import sqlite3
+import stat
 import threading
 import time
 import uuid
@@ -2878,6 +2879,36 @@ def _thaw_store_payload(value):
 
 # LLM: 集中原解析/owner校验/配额锁顺序；缓存只交换引用与代次，不因缓存缺失推断运行结束。
 # 类用途: 提供调度账本读写、恢复、身份与同job活动运行检查。
+def _summarize_store_idle_eligibility(
+    generation: str | None, store: Mapping[str, Any],
+) -> tuple[str | None, bool, bool, float]:
+    runs = store.get("runs") or {}
+    jobs = store.get("jobs") or {}
+    has_jobs = bool(jobs)
+    if runs:
+        return generation, has_jobs, False, 0.0
+    min_due = math.inf
+    for job in jobs.values():
+        if not isinstance(job, Mapping):
+            return generation, has_jobs, False, 0.0
+        if job.get("cancel_pending_run_ids"):
+            return generation, has_jobs, False, 0.0
+        if job.get("status") != "active":
+            continue
+        if job.get("event_source") or job.get("event_source_state") or job.get("rules"):
+            return generation, has_jobs, False, 0.0
+        due = job.get("next_run_at")
+        if not isinstance(due, (int, float)) or isinstance(due, bool) or not math.isfinite(due) or due <= 0:
+            return generation, has_jobs, False, 0.0
+        backoff = job.get("backoff_until")
+        effective = float(due)
+        if isinstance(backoff, (int, float)) and not isinstance(backoff, bool) and math.isfinite(backoff):
+            effective = max(effective, float(backoff))
+        if effective < min_due:
+            min_due = effective
+    return generation, has_jobs, True, min_due
+
+
 class _SchedulerStoreSupport:
     """Private owner-store parsing, locking, quota admission, and validation support."""
 
@@ -2906,6 +2937,7 @@ class _SchedulerStoreSupport:
                 return cached
             source = committed.tick_source()
             self._bounded_store_source = source
+            self._last_tick_idle_summary = _summarize_store_idle_eligibility(source.generation, source.store)
             return source
         with self._asset_read_scope() if asset_lock else nullcontext():
             if not asset_lock and self._foreign_asset_batch_visible():
@@ -2924,6 +2956,7 @@ class _SchedulerStoreSupport:
             raise _scheduler_store_changed()
         source = _SchedulerStoreSource(generation, _freeze_store_payload(store), content, trusted_at_read=trusted)
         self._bounded_store_source = source
+        self._last_tick_idle_summary = _summarize_store_idle_eligibility(generation, store)
         return source
 
     def _tick_discovery_source(self, page):
@@ -3113,7 +3146,8 @@ class _SchedulerStoreSupport:
     # LLM: 只撤销进程内副本及待发布flight，不改事实文件；大对象释放在实例锁外。
     # 函数用途: 成功写入或恢复后递增缓存代次并丢弃旧引用。
     def _invalidate_store_payload(self) -> None:
-        lock = getattr(self, "_store_payload_cache_lock", None)
+        self.__dict__["_inproc_mutation_seq"] = self.__dict__.get("_inproc_mutation_seq", 0) + 1
+        lock = self.__dict__.get("_store_payload_cache_lock")
         if lock is not None:
             with lock:
                 discarded = self._cached_store_entry
@@ -3127,14 +3161,11 @@ class _SchedulerStoreSupport:
     # LLM: 只对原data/scheduler规范路径生效；恢复先quota→root→store，已持root的事务不递归恢复或重入quota。
     # 函数用途: 调度器独立入口自动恢复未提交资产批量，并丢弃旧内存投影。
     def _recover_pending_asset_batch(self) -> bool:
-        from ..assets import asset_root_lock, asset_root_lock_held
-        from ..assets.workspace_assets import _BATCH_FILE
+        from ..assets import asset_root_lock
 
+        if not self._foreign_asset_batch_visible():
+            return False
         home = self.root.parent.parent
-        if self.root.parts[-2:] != ('data', 'scheduler') or asset_root_lock_held(home):
-            return False
-        if not regular_file_exists_beneath(home, (_BATCH_FILE,)):
-            return False
         quota_options = {} if _SCHEDULER_TICK_DEADLINE.get() is None else {"blocking": False}
         with self.quota_enforcer.admission(**quota_options), asset_root_lock(home):
             pass
@@ -3201,6 +3232,10 @@ class _SchedulerStoreSupport:
         home = self.root.parent.parent
         if self.root.parts[-2:] != ('data', 'scheduler') or asset_root_lock_held(home):
             return False
+        try:
+            (home / _BATCH_FILE).lstat()
+        except FileNotFoundError:  # absent: 没有跨事务遗留的 .asset-batch.json 时无需逐级打开目录复核。
+            return False
         return regular_file_exists_beneath(home, (_BATCH_FILE,))
 
     # LLM: 写口：只给后台调度拍在本拍首个只读快照之前调用；整拍有界等待资产根锁，繁忙本拍跳过下一拍再试。
@@ -3245,7 +3280,11 @@ class _SchedulerStoreSupport:
                 ) from exc
             if not asset_lock and self._foreign_asset_batch_visible():
                 raise _asset_batch_pending_error()
-            yield admission
+            self.__dict__["_inproc_mutation_seq"] = self.__dict__.get("_inproc_mutation_seq", 0) + 1
+            try:
+                yield admission
+            finally:
+                self.__dict__["_inproc_mutation_seq"] = self.__dict__.get("_inproc_mutation_seq", 0) + 1
 
     @contextmanager
     def _mutation_scope(
@@ -3400,6 +3439,15 @@ class _SchedulerStoreSupport:
                     self.due_owner, next_due, now=max(time.time(), expected[1]), deadline=deadline,
                     expected_projection=expected,
                 )
+
+    def _fast_store_stat_signature(self) -> tuple[int, int, int, int, int] | None:
+        try:
+            st = self.store_path.stat(follow_symlinks=False)
+        except FileNotFoundError:  # absent: 用户尚未创建定时任务时 store.json 不存在就是真实空账状态。
+            return None
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return (-1, -1, -1, -1, -1)
+        return cache_stat_signature(st)
 
     def _claim_store_generation(self) -> str | None:
         try:
@@ -4783,6 +4831,8 @@ class SchedulerRepository(
         self._recovery_history_absent = None
         self._history_prefixes = OrderedDict()
         self._bounded_store_source: _SchedulerStoreSource | None = None
+        self._inproc_mutation_seq = 0
+        self._last_tick_idle_summary: tuple[str | None, bool, bool, float] | None = None
         self._monitor_aliases_deferred = False
         self._history_read_index: OwnerReadIndex | None = None
         self._history_source_parts: tuple[str, ...] = ()

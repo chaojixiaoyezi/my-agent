@@ -139,6 +139,8 @@ from ..agent.owner_wake_discovery import (
     record_discovery_page,
     scheduler_warm_candidate,
 )
+from ..agent.io.sqlite_scope import sqlite_lane_read_scope
+from ..agent.runtime_db.recovery_guard import sqlite_wakeup
 from ..agent.runtime_errors import DataCorruptionError, runtime_error_report
 from ..agent.scheduler import SchedulerDueIndex
 from ..agent.scheduler.timer_service import TimerService, WallClockWatch
@@ -373,6 +375,7 @@ def _gateway_request_loop(context: GatewayRunContext, paths: GatewayPaths, stop_
 # LLM: 主循环每拍走守卫版 tick：派发到东西就立刻下一拍，空闲按轮询间隔等，连续出错按 LoopErrorBackoff 退避
 #   （0.2 秒翻倍封顶 30 秒，成功清零），避免持续出错时每 0.2 秒打一条日志把磁盘再写满。关闭执行池由调用方做。
 # 函数用途: 跑派发主循环直到 stop_event 置位。
+@sqlite_lane_read_scope()
 def _run_request_dispatch(dispatcher: _RequestDispatcher, stop_event: threading.Event) -> None:
     from ..agent.backends.provider_backoff import register_provider_backoff_recovery_waker
     from ..agent.gateway_parts.request_event_hub import hub_for_paths, subscribe_dispatch_ready
@@ -451,6 +454,7 @@ def _note_dispatch_progress(scan_gate, *, completed: bool) -> None:
     loop_health.note_dispatch_pipeline(claims.page_submitted, claims.page_read_started, claims.claim_started)
 
 
+@sqlite_wakeup()
 def _guarded_dispatch_tick(dispatcher: _RequestDispatcher) -> float:
     loop_health.mark_tick_started()
     site = _LoopSite("dispatcher", "gateway_request_dispatch.tick", "dispatcher", GATEWAY_REQUEST_POLL_INTERVAL_SECONDS)
@@ -1324,6 +1328,15 @@ class _DispatcherMaintenanceLanes:
         self._ready_thread: threading.Thread | None = None
         self._ready_hint_gate = threading.Lock()
         self._ready_hints: dict[str, None] = {}
+        self._projection_targets: dict[str, None] = {}
+        self._projection_targets_overflow = False
+        self._reconcile_targets: dict[str, None] = {}
+        self._reconcile_targets_overflow = False
+        self._reconcile_inbox_needed = False
+        self._projection_step_woken = False
+        self._projection_step_audit_due = False
+        self._reconcile_step_woken = False
+        self._reconcile_step_audit_due = False
         # S4-5d：就绪索引车道正处在超过平常节拍的空载退避等待中（目录变化提示只在此时唤醒它，负载下节拍与原来一致）。
         self._ready_backed_off = False
         # T4-01：本步开始之后到来的目录变化提示（与 _ready_backed_off 同在 _ready_hint_gate 下读写）；步后据此不进退避。
@@ -1337,8 +1350,8 @@ class _DispatcherMaintenanceLanes:
             (_CLOSING_SITE, self._stop_and_closing_step),
             (_CONTROL_RETENTION_SITE, dispatcher._retention_lane_step),
             (_RECOVERY_SITE, dispatcher._recovery_lane_step),
-            (_PROJECTION_SITE, dispatcher._projection_lane_step),
-            (_RECONCILE_SITE, dispatcher._reconcile_lane_step),
+            (_PROJECTION_SITE, self._projection_step),
+            (_RECONCILE_SITE, self._reconcile_step),
             (_HISTORY_REPAIR_SITE, dispatcher._history_repair_lane_step),
             (_READY_INDEX_SITE, self._repair_ready_slice),
         )
@@ -1434,26 +1447,7 @@ class _DispatcherMaintenanceLanes:
             return None  # 跨进程提示失效不能中止兜底车道。
 
     def _wait_recovery_lane(self, site, wait, database, wake, before):
-        # 完整步仍按退避或业务到期执行。普通写者直接置位；没有写提示的目录增删也只等一个正常节拍。
-        now = time.monotonic()
-        deadline, audit = now + wait, now + _RECOVERY_OBSERVE_SECONDS
-        while not self._stop.is_set():
-            if wake.wait(min(0.75, deadline - now, audit - now)):
-                return True
-            now = time.monotonic()
-            if self._stop.is_set():
-                return False
-            if wait > 0.75 and (before is None or self._recovery_idle_stamp(site) != before):
-                return True
-            if now >= deadline:
-                return False
-            if now >= audit:
-                if database is None:
-                    return False
-                if self._recovery_database_stamp(site) != database:
-                    return True
-                audit = now + _RECOVERY_OBSERVE_SECONDS
-        return False
+        return wake.wait(wait)
 
     def _stop_and_closing_step(self):
         dispatcher = self._dispatcher
@@ -1473,6 +1467,55 @@ class _DispatcherMaintenanceLanes:
                     break
                 self._ready_hints[name] = None
         self._ready_wake.set()
+
+    def _projection_step(self) -> float:
+        with self._ready_hint_gate:
+            overflow = self._projection_targets_overflow
+            self._projection_targets_overflow = False
+            if overflow:
+                self._projection_targets.clear()
+                targets: tuple[str, ...] = ()
+                has_more = False
+            else:
+                targets = tuple(self._projection_targets)[:16]
+                for rid in targets:
+                    self._projection_targets.pop(rid, None)
+                has_more = bool(self._projection_targets)
+        return self._dispatcher._projection_lane_step(
+            woken=self._projection_step_woken,
+            target_ids=targets,
+            periodic_audit=self._projection_step_audit_due,
+            has_more_targets=has_more,
+            overflow=overflow,
+        )
+
+    def _reconcile_step(self) -> float:
+        config = getattr(getattr(self._dispatcher, "bootstrap_agent", None), "config", None)
+        page_limit = max(1, min(64, int(getattr(config, "retention_scan_slice_entries", AgentConfig.retention_scan_slice_entries))))
+        with self._ready_hint_gate:
+            overflow = self._reconcile_targets_overflow
+            self._reconcile_targets_overflow = False
+            if overflow:
+                self._reconcile_targets.clear()
+                targets: tuple[str, ...] = ()
+                has_more = False
+            else:
+                targets = tuple(self._reconcile_targets)[:page_limit]
+                for rid in targets:
+                    self._reconcile_targets.pop(rid, None)
+                has_more = bool(self._reconcile_targets)
+            inbox_needed = self._reconcile_inbox_needed
+            self._reconcile_inbox_needed = False
+        if not self._reconcile_step_woken and not inbox_needed and self._dispatcher.__dict__.get("_inbox_recheck_wait") is not None:
+            inbox_needed = True
+        return self._dispatcher._reconcile_lane_step(
+            woken=self._reconcile_step_woken,
+            target_ids=targets,
+            inbox_needed=inbox_needed,
+            periodic_audit=self._reconcile_step_audit_due,
+            has_more_targets=has_more,
+            overflow=overflow,
+        )
 
     def _repair_ready_slice(self) -> float:
         with self._ready_hint_gate:
@@ -1510,6 +1553,7 @@ class _DispatcherMaintenanceLanes:
     #   S4-5d：就绪索引车道另登记本进程脏行唤醒钩子（register_ready_dirty_waker），退出时注销；等待超过平常节拍时
     #   置 _ready_backed_off，让派发侧的目录变化提示只在退避中唤醒它。
     # 函数用途: 车道主体：跑一步、按返回的秒数等待，直到车道停止。
+    @sqlite_lane_read_scope()
     def _run(self, site: _LoopSite, step: Callable[[], float]) -> None:
         from ..agent.gateway_parts.request_event_hub import hub_for_paths
 
@@ -1548,24 +1592,56 @@ class _DispatcherMaintenanceLanes:
                 else self._projection_wake if site is _PROJECTION_SITE
                 else self._reconcile_wake if site is _RECONCILE_SITE else None)
         if topic is not None:
-            from ..agent.gateway_parts.recovery_pending_index import register_recovery_change_waker
+            from ..agent.gateway_parts.recovery_pending_index import (
+                register_recovery_change_waker,
+                register_recovery_target_waker,
+            )
             from ..agent.gateway_parts.request_event_hub import subscribe_request_wake
 
-            # 只消费唤醒位，重读持久来源。hub 满额、关闭或未开启都不能切断原写前登记、归还和停止提示。
+            def _note_projection_target(request_id: str) -> None:
+                with self._ready_hint_gate:
+                    if request_id not in self._projection_targets:
+                        if len(self._projection_targets) >= 128:
+                            self._projection_targets_overflow = True
+                        else:
+                            self._projection_targets[request_id] = None
+                wake.set()
+
+            def _note_reconcile_target(request_id: str) -> None:
+                with self._ready_hint_gate:
+                    if request_id not in self._reconcile_targets:
+                        if len(self._reconcile_targets) >= 128:
+                            self._reconcile_targets_overflow = True
+                        else:
+                            self._reconcile_targets[request_id] = None
+                wake.set()
+
+            def _note_reconcile_inbox() -> None:
+                with self._ready_hint_gate:
+                    self._reconcile_inbox_needed = True
+                wake.set()
+
+            # 写前登记携带精确 request_id 唤醒对应车道；hub 满额、关闭或未开启都不影响。
             paths = self._dispatcher.paths
             with ExitStack() as hooks:
                 hooks.callback(self._stop.subscribe_wake(wake.set))
-                hooks.callback(register_recovery_change_waker(paths.root, "terminal", wake.set))
-                if site is _RECONCILE_SITE:
-                    hooks.callback(register_recovery_change_waker(paths.root, "receipt", wake.set))
-                    hooks.callback(subscribe_request_wake(paths, "", wake.set, kinds=("inbox_return",)))
+                if site is _PROJECTION_SITE:
+                    hooks.callback(register_recovery_target_waker(paths.root, "terminal", _note_projection_target))
+                else:
+                    hooks.callback(register_recovery_target_waker(paths.root, "receipt", _note_reconcile_target))
+                    hooks.callback(register_recovery_change_waker(paths.root, "terminal", wake.set))
+                    hooks.callback(subscribe_request_wake(paths, "", _note_reconcile_inbox, kinds=("inbox_return",)))
                 hub = hub_for_paths(paths)
                 if hub is not None:
                     hooks.callback(hub.subscribe((topic,), wake_event=wake).close)
                 unregister = hooks.pop_all().close
         backoff = LoopErrorBackoff()
         idle = IdleBackoff(cap_seconds=_RECOVERY_IDLE_AUDIT_SECONDS) if site is _RECONCILE_SITE else IdleBackoff()
-        observe = woken = False
+        audit_interval = (
+            _RECOVERY_IDLE_AUDIT_SECONDS if site is _RECONCILE_SITE else GATEWAY_IDLE_BACKOFF_CAP_SECONDS
+        )
+        next_audit_at = time.monotonic() + audit_interval
+        woken = audit_due = False
         poll = GATEWAY_REQUEST_POLL_INTERVAL_SECONDS
         try:
             while not self._stop.is_set():
@@ -1587,11 +1663,19 @@ class _DispatcherMaintenanceLanes:
                     with self._ready_hint_gate:
                         self._ready_inbox_hint = False
                 earliest = time.monotonic() + poll
-                # 读前取代次，不能用读后才到达的写入为旧的“空”结果续期。
-                before = self._recovery_idle_stamp(site) if topic is not None else None
-                database = self._recovery_database_stamp(site) if observe else None
+                before = None
+                database = None
+                if topic is not None and time.monotonic() >= next_audit_at:
+                    audit_due = True
+                if site is _PROJECTION_SITE:
+                    self._projection_step_woken = woken
+                    self._projection_step_audit_due = audit_due
+                elif site is _RECONCILE_SITE:
+                    self._reconcile_step_woken = woken
+                    self._reconcile_step_audit_due = audit_due
                 try:
-                    wait = step()
+                    with sqlite_wakeup():
+                        wait = step()
                 except BackgroundCommitRefused:
                     wait = poll
                 except Exception as exc:
@@ -1599,6 +1683,9 @@ class _DispatcherMaintenanceLanes:
                     wait = _wait_after_loop_error(backoff, poll)
                 else:
                     backoff.record_success()
+                    if topic is not None and audit_due:
+                        next_audit_at = time.monotonic() + audit_interval
+                        audit_due = False
                 cadence = float(wait)
                 if isinstance(wait, LaneIdle):
                     wait = idle.next_wait(wait)
@@ -1616,8 +1703,9 @@ class _DispatcherMaintenanceLanes:
                     woken = False
                     self._stop.wait(wait)
                 elif topic is not None:
+                    wait = min(wait, max(0.0, next_audit_at - time.monotonic()))
                     woken = self._wait_recovery_lane(site, wait, database, wake, before)
-                    observe = not woken and wait >= _RECOVERY_OBSERVE_SECONDS / 2
+                    audit_due = time.monotonic() >= next_audit_at
                 elif wake is not None:
                     woken = wake.wait(wait)
                 else:
@@ -1814,6 +1902,9 @@ class _RequestDispatcher:
                 config, "gateway_pending_claim_aged_lock_timeout_ms", AgentConfig.gateway_pending_claim_aged_lock_timeout_ms,
             ),
         )
+        from ..agent.gateway_parts.queue_service import ensure_gateway_folders
+        ensure_gateway_folders(paths)
+        self._scan_gate.note_folders_ensured()
         self._scan_gate.claims = GatewayClaimContinuations(
             self._executor, running, self._future_gate, self._continuations.running_bodies,
             self._scan_gate._fairness, ready_executor=self._ready_executor, exec_stall_watch=watch,
@@ -1826,8 +1917,9 @@ class _RequestDispatcher:
         self._history_wait = _GatewayHistoryWaitSweep(self._scan_gate.claims.note_history_ready)
         self._next_input_reconcile_at = 0.0
         self._next_terminal_projection_at = 0.0
-        # 启动后的第一次终态投影扫描走全量（崩溃恢复保证）；之后按目录时间戳节流。
+        # 启动后的第一次终态投影与输入对账扫描均走全量（崩溃恢复保证）；之后按目录时间戳与内存态节流。
         self._terminal_projection_startup = True
+        self._input_reconcile_startup = True
         # 派发段失败与逃逸异常共用一份循环退避；三个后台修复段各自一份，失败只推迟自己的下次到期，绝不拖慢派发轮询
         #（tick 的约定：Historical projection and reconciliation scans must never sit in front of an interactive request）。
         self.backoff = LoopErrorBackoff()
@@ -2125,25 +2217,112 @@ class _RequestDispatcher:
         self._note_projection_woken()
         return True
 
-    # 函数用途: 终态投影车道的一步，空转时沿原倍增间隔放慢。
-    def _projection_lane_step(self) -> float:
+    def _ack_targeted_terminal_projections(self, target_ids: tuple[str, ...]) -> bool:
+        from ..agent.gateway_parts.recovery import _ack_terminal_projection
+        from ..agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
+
+        limited_targets = tuple(target_ids)[:16]
+        config = getattr(getattr(self, "bootstrap_agent", None), "config", None)
+        slice_ms = getattr(config, "retention_scan_slice_ms", AgentConfig.retention_scan_slice_ms)
+        deadline = time.monotonic() + slice_ms / 1000
+        index = RecoveryPendingIndex(self.paths.root, blocking=False, deadline=deadline)
+        rows = index.versions("terminal", limited_targets)
+        pending_rows = [(rid, ver) for rid, ver, pending in rows if pending == 1]
+        if not pending_rows:
+            return True
+        terminal_dir = self.paths.root / "requests" / "terminal"
+        for rid, ver in pending_rows:
+            if not _ack_terminal_projection(self.paths, terminal_dir / f"{rid}.json", index, ver):
+                return False
+        return True
+
+    # 函数用途: 终态投影车道的一步，定向唤醒按页长核验，无债唤醒零文件调用，周期兜底或溢出走分页全量。
+    def _projection_lane_step(self, *, woken: bool = False, target_ids: tuple[str, ...] = (),
+                              periodic_audit: bool = False, has_more_targets: bool = False,
+                              overflow: bool = False) -> float:
+        if not periodic_audit and not overflow and not self._terminal_projection_startup:
+            effective_targets = target_ids
+            if not effective_targets:
+                from ..agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
+
+                has_debt, debt_ids = RecoveryPendingIndex(self.paths.root).inproc_pending_state("terminal", check_identity=woken)
+                if has_debt is False:
+                    return LaneIdle(0.75)
+                if has_debt is True:
+                    effective_targets = debt_ids
+            if effective_targets:
+                batch = tuple(effective_targets)[:16]
+                more_targets = has_more_targets or len(effective_targets) > 16
+                delay, settled = self._run_lane_segment_result(
+                    _PROJECTION_SITE, self._projection_backoff,
+                    lambda: self._ack_targeted_terminal_projections(batch),
+                )
+                if not delay and settled:
+                    return 0.75 if more_targets else LaneIdle(0.75)
+                if delay:
+                    return max(0.75, delay)
         delay = self._run_segment(_PROJECTION_SITE, self._projection_backoff, self._project_terminals_once, lane=True)
         return max(0.75, delay, self._projection_idle_delay())
 
     # LLM: S4-5：本片没有任何待核回执（一条没看、无错、无忙、未让路），且恢复投影证明回执域已追平、目录自最近一次完整
     #   发现扫描后没有变化时声明空载。本进程写回执会经写前登记唤醒本车道；其它进程的写入由空载封顶兜底发现。
     #   拿不到摘要或证明读取失败时按有活处理，回到 0.75 秒节奏。
-    # 函数用途: 输入对账车道的一步；车道上不必为派发让路，对账片按原条数上限跑完，回执域追平时进入空载退避。
-    def _reconcile_lane_step(self) -> float:
+    # 函数用途: 输入对账车道的一步；定向唤醒按页长核验，启动首拍与周期兜底走全量。
+    def _reconcile_lane_step(self, *, woken: bool = False, target_ids: tuple[str, ...] = (),
+                             inbox_needed: bool = False, periodic_audit: bool = False,
+                             has_more_targets: bool = False, overflow: bool = False) -> float:
+        startup = bool(self.__dict__.get("_input_reconcile_startup", False))
+        force_full = bool(periodic_audit or startup)
+        effective_targets = () if (force_full or overflow) else target_ids
+        skip_receipts = False
+        known_receipt_state = False
+        if not force_full and not overflow:
+            if effective_targets:
+                known_receipt_state = True
+            else:
+                from ..agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
+
+                has_debt, debt_ids = RecoveryPendingIndex(self.paths.root).inproc_pending_state("receipt", check_identity=woken)
+                if has_debt is False:
+                    skip_receipts = True
+                    known_receipt_state = True
+                elif has_debt is True and woken:
+                    effective_targets = debt_ids
+                    known_receipt_state = True
+        skip_inbox = bool(not force_full and not inbox_needed and known_receipt_state)
+        if skip_inbox and skip_receipts:
+            return LaneIdle(0.75)
         previous = self.__dict__.pop("_receipt_rotation", None)
+        targeted = bool(not force_full and not overflow and effective_targets)
         delay, summary = self._run_lane_segment_result(
-            _RECONCILE_SITE, self._reconcile_backoff, lambda: self._reconcile_inputs_once(yield_to_dispatch=False),
+            _RECONCILE_SITE, self._reconcile_backoff,
+            lambda: self._reconcile_inputs_once(
+                yield_to_dispatch=False,
+                target_ids=effective_targets if targeted else (),
+                skip_inbox=skip_inbox,
+                skip_receipts=skip_receipts,
+            ),
         )
+        if (startup and not delay and isinstance(summary, dict)
+                and not summary.get("yielded") and not summary.get("discovery_advanced")
+                and not any(summary.get(key) for key in ("errors", "terminal_unknown_errors", "deferred_busy"))):
+            self._input_reconcile_startup = False
         if (not delay and isinstance(summary, dict)
                 and not any(summary.get(key) for key in ("errors", "terminal_unknown_errors", "deferred_busy",
                                                          "pending_ack", "discovery_advanced"))):
             wait = self.__dict__.get("_inbox_recheck_wait")
             if wait is None or wait > 0:
+                if skip_receipts:
+                    return LaneIdle(0.75, wait)
+                if targeted and not summary.get("yielded"):
+                    if has_more_targets:
+                        return 0.75
+                    from ..agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
+
+                    checked = summary.get("checked", 0)
+                    all_queued = bool(checked and summary.get("queued", 0) == checked)
+                    if all_queued or RecoveryPendingIndex(self.paths.root).inproc_pending_state("receipt")[0] is not True:
+                        return LaneIdle(0.75, wait)
                 if summary.get("checked"):
                     if not summary.get("yielded") and "cached_queued_wrapped" in summary:
                         return self._queued_rotation_wait(previous, summary["cached_queued_wrapped"], wait)
@@ -2519,19 +2698,24 @@ class _RequestDispatcher:
 
     # LLM: 对账结果里的错误（对账抛错、带错误的终态未知）要抛给段守卫：进 loop_health 计数与限流打印，并只推迟本段自己的
     #   下次到期；不能像以前那样把 summary 丢掉让坏账回执被静默重读。
-    def _reconcile_inputs_once(self, *, yield_to_dispatch: bool = True) -> dict | None:
+    def _reconcile_inputs_once(self, *, yield_to_dispatch: bool = True, target_ids: tuple[str, ...] = (),
+                               skip_inbox: bool = False, skip_receipts: bool = False) -> dict | None:
         from ..agent.gateway_parts.inbox_fairness import reconcile_gateway_inbox
 
         config = getattr(self.bootstrap_agent, "config", None)
         entries = getattr(config, "retention_scan_slice_entries", AgentConfig.retention_scan_slice_entries)
         max_ms = getattr(config, "retention_scan_slice_ms", AgentConfig.retention_scan_slice_ms)
-        # 各用独立片，入箱账本忙时仍给原输入回执完整时间。
-        self._inbox_recheck_wait = reconcile_gateway_inbox(self.paths, limit=entries, slice_ms=max_ms)
+        # 各用独立片，入箱账本忙时仍给原输入回执完整时间；定向回执唤醒无需重扫入箱账本，无回执债时不扫回执。
+        if not skip_inbox:
+            self._inbox_recheck_wait = reconcile_gateway_inbox(self.paths, limit=entries, slice_ms=max_ms)
+        if skip_receipts:
+            return {"checked": 0, "receipt_domain_settled": True}
         deadline = time.monotonic() + max_ms / 1000
 
         summary = reconcile_gateway_input_receipts(
             self.paths, self.bootstrap_agent, limit=min(64, entries), deadline=deadline,
             should_yield=self._inbox_changed_since_tick_start if yield_to_dispatch else None,
+            target_ids=target_ids,
         )
         raise_if_input_reconcile_unsettled(summary)
         # 本片推进了回执发现游标是真进展，不算仅超时的空拍。

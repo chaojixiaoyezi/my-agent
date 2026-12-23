@@ -42,10 +42,17 @@ from ..io.readonly_sqlite import (
     _projection_directory,
     _regular_identity,
     _verify_sidefiles,
+    projection_writer_directory,
     readonly_sqlite_connection,
 )
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
-from ..io.sqlite_scope import connect_projection_sqlite, ensure_private_sqlite_birth
+from ..io.sqlite_scope import (
+    connect_projection_sqlite,
+    ensure_private_projection_birth,
+    ensure_private_sqlite_birth,
+    projection_writer_lease,
+    sqlite_lane_read_scope,
+)
 from ..local_storage import cold_segment_engine
 from ..runtime_errors import DataCorruptionError
 from ..user_space.directory_paging import directory_page
@@ -446,13 +453,19 @@ class PackedRuntimeFile(bytes):
 
 def lookup_runtime_file(paths, directory: str, name: str, *, deadline=None,
                         wait_for_segment_index: bool = False) -> Path | PackedRuntimeFile | None:
+    from ..user_space import kept_files
+
     if directory == "client_outbox":
         return _lookup_monthly_file(paths, directory, name, deadline=deadline)
     if directory not in ("input_receipts", "responses", "requests/terminal") or Path(name).name != name:
         raise ValueError("invalid_runtime_archive_key")
     check_io_deadline(deadline)
     hot = paths.root / directory / name
-    if os.path.lexists(hot):
+    if kept_files.active_ref(hot) is not None:
+        found = kept_files.read_with_stat(hot)
+        if found is not None:
+            return PackedRuntimeFile(found[0])
+    elif os.path.lexists(hot):
         return hot
     if directory == "input_receipts":
         try:
@@ -901,15 +914,21 @@ def _segment_index(paths, *, write=False, deadline=None, wait_for_index: bool = 
     check_io_deadline(deadline)
     if not write:
         archived = _present(index.parent / "segments")
-        if not archived and not _present(index):
+        try:
+            index_size = index.lstat().st_size
+        # absent: 文件不存在才按未建索引处理；有旧段仍重建，其他读取错误照常上抛。
+        except FileNotFoundError:
+            index_size = None
+        if not archived and index_size is None:
             yield None
             return
         try:
-            if archived and (not _present(index) or index.lstat().st_size == 0):
+            if archived and index_size in (None, 0):
                 with _segment_index(paths, write=True):
                     pass
-            with _archive_index_connection(index, readonly_sqlite_connection, deadline=deadline,
-                                           wait_for_index=wait_for_index) as db:
+            with sqlite_lane_read_scope(), _archive_index_connection(
+                index, readonly_sqlite_connection, deadline=deadline, wait_for_index=wait_for_index,
+            ) as db:
                 yield db
         except sqlite3.Error as exc:
             code = getattr(exc, "sqlite_errorcode", 0) & 0xff
@@ -921,15 +940,18 @@ def _segment_index(paths, *, write=False, deadline=None, wait_for_index: bool = 
         check_io_deadline(deadline)
         return
     os.close(open_directory_beneath(paths.root, ("archive",), create=True, require_dir_fd=True))
-    with _projection_directory(index, read_only=True, require_private_directory=False) as (parent, verify):
+    with projection_writer_directory(index, read_only=True, require_private_directory=False) as (
+            parent, verify, before_open):
         _verify_sidefiles(index, transient_unlinked=True)
         identity = _regular_identity(index, require_owner=True)
         if identity is None:
-            ensure_private_sqlite_birth(index, parent_fd=parent)
+            ensure_private_projection_birth(index, parent_fd=parent)
             identity = _regular_identity(index, require_owner=True)
         timeout = (max(0, min(_ARCHIVE_INDEX_LOCK_WAIT_SECONDS, deadline - time.monotonic()))
                    if deadline is not None else _ARCHIVE_INDEX_LOCK_WAIT_SECONDS)
-        with closing(connect_projection_sqlite(index, timeout=timeout, budgeted=True)) as db:
+        writer = (projection_writer_lease(index, timeout=timeout, opener=_segment_index, before_open=before_open)
+                  if os.name == "posix" else closing(connect_projection_sqlite(index, timeout=timeout, budgeted=True)))
+        with writer as db:
             verify()
             if not identity or _regular_identity(index, require_owner=True) != identity:
                 raise DataCorruptionError("gateway_terminal_segment_index_replaced")
@@ -988,6 +1010,10 @@ def _segment_lookup(paths, db, query, params=()):
 
 def gateway_terminal_packing_policy(paths, *, deadline=None):
     """读取该 owner 最近一次显式发表的分桶与切段参数。"""
+    from ..user_space import kept_files
+
+    if kept_files.is_enabled(paths.root, scope="gateway"):
+        return None
     with _segment_index(paths, deadline=deadline) as db:
         return _segment_lookup(paths, db, "SELECT period,max_bytes FROM policy WHERE id=1")
 
@@ -1000,6 +1026,10 @@ def _release_terminal_loose_root(root, queue):
 
 def start_gateway_terminal_packing(paths, *, deadline, loose_grace_seconds=0.0):
     """在 Gateway 开始受理前初始化终态写口与重启后的散件回收队列。"""
+    from ..user_space import kept_files
+
+    if kept_files.is_enabled(paths.root, scope="gateway"):
+        return
     with _terminal_loose_roots_lock:
         queue = _terminal_loose_roots.get(paths.root)
         seed = queue is None
@@ -1091,6 +1121,10 @@ def _read_row(paths, row, relative, *, stamp_only=False, deadline=None, expected
 
 def lookup_gateway_terminal_segment(paths, directory, name, *, deadline=None, stamp_only=False,
                                     wait_for_index: bool = False):
+    from ..user_space import kept_files
+
+    if kept_files.is_enabled(paths.root, scope="gateway") and not kept_files.has_legacy_archive(paths.root):
+        return None
     relative = "/".join(_key(directory, name))
     with _segment_index(paths, deadline=deadline, wait_for_index=wait_for_index) as db:
         row = _segment_lookup(paths, db, _ROW, (directory, name))
@@ -2080,6 +2114,13 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
                 directory = directories[idx]
                 if not pending:
                     if finished:
+                        idx += 1
+                        cursor, finished = {}, False
+                        continue
+                    from ..user_space import kept_files as _kept_mod
+
+                    dir_path = paths.root.joinpath(*directory.split("/"))
+                    if _kept_mod.active_dir(dir_path) is not None and not dir_path.is_dir():
                         idx += 1
                         cursor, finished = {}, False
                         continue
