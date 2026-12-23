@@ -12,8 +12,12 @@ import sys
 from .process_spawn import spawn_popen
 
 # 子进程先整批读完再逐条回答，每条一个字节且立刻写出：中途被结束时，已写出的都是算完的；两边不会互相等对方腾出管道。
+# 平时由调用方按时限结束它；宿主进程被强杀或正好退出时没有人再来，算不完的正则会一直占满一个核，所以它自己也限 CPU 时间（Windows 没有这个限制）。
 _CHILD = """
 import re, struct, sys
+if sys.platform != "win32":
+    import resource
+    resource.setrlimit(resource.RLIMIT_CPU, (int(sys.argv[1]), int(sys.argv[1])))
 read, write = sys.stdin.buffer.read, sys.stdout.buffer.raw.write
 flags, size = struct.unpack("!II", read(8))
 search = re.compile(read(size).decode("utf-8", "surrogatepass"), flags).search
@@ -31,7 +35,7 @@ class RegexProcess:
     # 函数用途: 启动子进程并交给它已在宿主校验过语法的正则。
     def __init__(self, regex: re.Pattern[str]) -> None:
         self.process: subprocess.Popen[bytes] = spawn_popen(
-            [sys.executable, "-I", "-S", "-B", "-c", _CHILD],
+            [sys.executable, "-I", "-S", "-B", "-c", _CHILD, str(int(2 * _JUDGE_SECONDS))],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
         )
         pattern = regex.pattern.encode("utf-8", "surrogatepass")

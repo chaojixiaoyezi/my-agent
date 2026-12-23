@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import os
+import sqlite3
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -269,6 +270,30 @@ def test_a_reply_cut_off_by_a_full_disk_goes_out_without_a_restart(tmp_path, wor
         worker.run_once()
     assert len(provider.messages) == 1, "原进程还活着，别的进程不会接手，只能由它自己补上"
     assert worker.store.terminal_receipt("req-resume")["disposition"] == "sent"
+
+
+@pytest.mark.parametrize("nth", range(1, 5))
+def test_a_reply_whose_index_row_was_not_written_goes_out_once_without_a_restart(tmp_path, world, monkeypatch, nth):
+    """12-22 实测：“正在外发”已经写成，紧跟着的索引那一行碰上磁盘满；整次写入被当成没写，这条答复一次也没发，直到重启。"""
+    provider = _Provider(None)
+    worker = _worker(tmp_path, provider)
+    _enqueue(worker)
+    settle, calls = worker.store._settle_pending, []
+
+    def disk_full_once(*args):
+        calls.append(args)
+        if len(calls) == nth:
+            raise sqlite3.OperationalError("database or disk is full")
+        settle(*args)
+
+    monkeypatch.setattr(worker.store, "_settle_pending", disk_full_once)
+    for _ in range(4):
+        worker.run_once()
+        world["now"] += 10
+    assert len(calls) > nth
+    assert len(provider.attempts) == 1
+    assert worker.store.terminal_receipt("req-resume")["disposition"] == "sent"
+    assert worker.store.pending() == []
 
 
 def test_old_epoch_receipt_cannot_overwrite_new_unknown(tmp_path, world):

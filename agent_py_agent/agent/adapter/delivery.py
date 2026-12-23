@@ -13,6 +13,7 @@ import math
 import os
 import random
 import re
+import sqlite3
 import stat
 import sys
 import threading
@@ -818,7 +819,12 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
         _atomic_write_json(path, record.to_dict())
         if durable:
             _sync_parent_directory(path)
-        self._settle_pending(path.stem, record)
+        try:
+            self._settle_pending(path.stem, record)
+        # keep: 记录已经写成，只差索引这一行（磁盘满）。再往外抛，调用方会当成没写：盘上的“正在外发”就没有人收，也不会再发。
+        # 开头登记的待核对一项还在，下一拍 maintain_pending 照记录补上这一行。
+        except (OSError, sqlite3.Error) as exc:
+            _LOGGER.warning("reply pending index row left to the next pass error_type=%s", type(exc).__name__)
 
     def _settle_pending(self, key: str, record: PendingGatewayReply | None) -> None:
         assert self.root is not None
