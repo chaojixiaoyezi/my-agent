@@ -690,6 +690,41 @@ def _prepare_rollback(args, budget) -> dict:
 
     receipt = _ROLLBACK_SEGMENT_HANDLERS["compact_legacy_tool_result_blobs_slice"](owner_home, budget=budget, apply=apply)
     receipt["gateway_projections"] = gateway
+    # 记在库里的先写回旧文件、旧小库：后面几步（切回 DELETE 日志、展开封段）处理的就是写回来的这些文件。
+    if receipt["state"] in allowed_states:
+        from ..agent.user_space import kept_files
+        from .kept_export import export_gateway, export_person
+
+        owner_rows, owner_fams = kept_files.count_kept_state(owner_home, scope="user")
+        gw_rows, gw_fams = (
+            kept_files.count_kept_state(gateway_root, scope="gateway")
+            if gateway_root is not None
+            else (0, 0)
+        )
+        if owner_rows or owner_fams or gw_rows or gw_fams:
+            if apply:
+                gw_written = (
+                    export_gateway(gateway_root)
+                    if gateway_root is not None and (gw_rows or gw_fams)
+                    else []
+                )
+                owner_written = (
+                    export_person(owner_home)
+                    if (owner_rows or owner_fams)
+                    else []
+                )
+                receipt["effect_outcome"] = "committed"
+                receipt["kept_files"] = {
+                    "owner_exported": len(owner_written),
+                    "gateway_exported": len(gw_written),
+                }
+            else:
+                if receipt["state"] == "ready":
+                    receipt["state"] = "preview"
+                receipt["kept_files"] = {
+                    "owner_rows": owner_rows,
+                    "gateway_rows": gw_rows,
+                }
     if "owner_projections" in preflight:
         receipt["owner_projections"] = preflight["owner_projections"]
         if receipt["state"] in allowed_states:
@@ -706,39 +741,6 @@ def _prepare_rollback(args, budget) -> dict:
             break
         if root is not None:
             _ROLLBACK_SEGMENT_HANDLERS[lane](root, receipt, apply=apply)
-    if receipt["state"] in allowed_states:
-        from ..agent.user_space import kept_files
-
-        owner_rows, owner_fams = kept_files.count_kept_state(owner_home, scope="user")
-        gw_rows, gw_fams = (
-            kept_files.count_kept_state(gateway_root, scope="gateway")
-            if gateway_root is not None
-            else (0, 0)
-        )
-        if owner_rows or owner_fams or gw_rows or gw_fams:
-            if apply:
-                gw_written = (
-                    kept_files.export_all(gateway_root, scope="gateway")
-                    if gateway_root is not None and (gw_rows or gw_fams)
-                    else []
-                )
-                owner_written = (
-                    kept_files.export_all(owner_home, scope="user")
-                    if (owner_rows or owner_fams)
-                    else []
-                )
-                receipt["effect_outcome"] = "committed"
-                receipt["kept_files"] = {
-                    "owner_exported": len(owner_written),
-                    "gateway_exported": len(gw_written),
-                }
-            else:
-                if receipt["state"] == "ready":
-                    receipt["state"] = "preview"
-                receipt["kept_files"] = {
-                    "owner_rows": owner_rows,
-                    "gateway_rows": gw_rows,
-                }
     if args.skip_gateway and receipt["state"] in allowed_states:
         receipt["next_action"] += " 本次已明确跳过共享 Gateway，请单独核验其回退状态。"
     return receipt

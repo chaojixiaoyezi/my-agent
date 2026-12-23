@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from ..common.json_io import check_io_deadline, write_private_text_file_atomic_unlocked
@@ -16,6 +17,14 @@ from ..gateway_parts.io import (
 from ..runtime_errors import DataCorruptionError
 from .guidance_pending_index import GuidancePendingIndex
 from .models import GuidanceEntry
+from .observation_index import (
+    guidance_table_marker,
+    is_conv_table_marked,
+    note_conv_db_mutation,
+    observations_table_marker,
+    query_conv_turn_flags,
+    resolve_conv_db_scope,
+)
 from .store_guidance_records import (
     GuidanceOnceReceipt,
     _guidance_rebound_from_turn_ids,
@@ -23,6 +32,68 @@ from .store_guidance_records import (
 )
 from .store_io import unlink_quietly
 from .store_layout import ConversationStorage
+
+_KEPT_FILES_MOD = None
+
+
+def _kept_files():
+    global _KEPT_FILES_MOD
+    if _KEPT_FILES_MOD is None:
+        from ..user_space import kept_files as mod
+        _KEPT_FILES_MOD = mod
+    return _KEPT_FILES_MOD
+
+
+def path_exists_kept_or_file(path: Path) -> bool:
+    kept = _kept_files()
+    if kept.active_ref(path) is not None:
+        return kept.exists(path)
+    return path.exists()
+
+
+def remove_kept_or_file(path: Path) -> None:
+    kept = _kept_files()
+    ref = kept.active_ref(path)
+    if ref is not None:
+        kept.remove(path, missing_ok=True)
+        resolved = resolve_conv_db_scope(
+            path.parent.parent
+            if path.parent.parent.name in ("guidance_turn_index", "guidance_submission_batches", "guidance_ack_batches")
+            else path.parent
+        )
+        if resolved is None and len(path.parents) > 2:
+            resolved = resolve_conv_db_scope(path.parents[2])
+        if resolved is not None:
+            note_conv_db_mutation(*resolved)
+        return
+    unlink_quietly(path)
+
+
+def note_storage_guidance_mutation(storage: ConversationStorage) -> None:
+    resolved = resolve_conv_db_scope(storage.root)
+    if resolved is not None:
+        note_conv_db_mutation(*resolved)
+
+
+def storage_has_turn_or_batch_rows(storage: ConversationStorage) -> bool:
+    resolved = resolve_conv_db_scope(storage.root)
+    if resolved is None:
+        return True
+    owner_root, conv_scope = resolved
+    if not is_conv_table_marked(owner_root, guidance_table_marker(conv_scope)):
+        if not _kept_files().is_writable_process():
+            return True
+        GuidanceLedger(storage).pending_index().ensure_db_active()
+    return query_conv_turn_flags(owner_root, conv_scope, storage=storage).has_guidance_turn_or_batches
+
+
+def list_kept_or_dir_json_paths(directory: Path) -> list[Path]:
+    kept = _kept_files()
+    if kept.active_dir(directory) is not None:
+        return [directory / name for name in kept.listing(directory, "*.json")]
+    if not directory.is_dir():
+        return []
+    return sorted(directory.glob("*.json"))
 
 
 # LLM: 维护回执与队列、索引投影；读取可能执行显式迁移，修改须核对幂等及崩溃恢复测试。
@@ -43,6 +114,16 @@ class GuidanceLedger:
     # 函数用途: 原子发布规范回执并在同一原锁内维护pending投影。
     def write_receipt(self, path, payload, *, writer=None, blocking=True, deadline=None):
         options = {} if blocking and deadline is None else {"blocking": blocking, **({} if deadline is None else {"deadline": deadline})}
+        kept = _kept_files()
+        ref = kept.active_ref(path)
+        if ref is not None and (writer is None or writer is write_json_file_atomic):
+            check_io_deadline(deadline)
+            with kept.transaction(ref.root, scope="user", durable=True):
+                write_json_file_atomic(path, payload, **options)
+                self.repair_projections(GuidanceOnceReceipt.from_dict(payload), **options)
+            note_storage_guidance_mutation(self.storage)
+            check_io_deadline(deadline)
+            return
         marker = self._pending.dirty_path(path)
         check_io_deadline(deadline)
         write_private_text_file_atomic_unlocked(marker, json.dumps({"receipt": str(path)}), replace_once=True)
@@ -57,6 +138,20 @@ class GuidanceLedger:
     def delivered_at(self, guidance_id, *, blocking=True, deadline=None):
         return self._pending.delivered(guidance_id, blocking=blocking, deadline=deadline)
 
+    # 函数用途: 为单条 guidance 回执提供进程内有序锁与数据库乐观版本作用域，登记类启用时不落伴生锁文件。
+    @contextmanager
+    def receipt_guard(self, receipt_path: Path, *, blocking: bool = True):
+        kept = _kept_files()
+        if kept.active_ref(receipt_path) is not None:
+            lock_key = receipt_path.with_name(f"__transition_{receipt_path.name}")
+            with locked_file_transition(lock_key, blocking=blocking), kept.locked_path_scope(receipt_path):
+                yield
+            return
+        transition = receipt_path.with_name(f".{receipt_path.name}.transition")
+        lock_options = {} if blocking else {"blocking": False}
+        with locked_file_transition(transition, **lock_options):
+            yield
+
     # LLM: GuidanceLedger：运行循环与终态结算共用精确回合锁；不得改变与 Gateway 外锁、回执锁的获取顺序。
     # 函数用途: 返回一个精确活动回合的补充消息状态转换锁。
     def turn_guard(self, expected_turn_id: str, *, blocking: bool = True):
@@ -64,6 +159,10 @@ class GuidanceLedger:
         if not turn_id:
             raise ValueError("guidance turn transition requires expected_turn_id")
         digest = hashlib.sha256(turn_id.encode("utf-8")).hexdigest()
+        kept = _kept_files()
+        turn_probe = self.storage.guidance_turn_index_dir / digest / "__turn_transition.json"
+        if kept.active_ref(turn_probe) is not None:
+            return locked_file_transition(turn_probe, blocking=blocking)
         return locked_file_transition(
             self.storage.guidance_turn_index_dir / f".{digest}.transition", blocking=blocking
         )
@@ -82,7 +181,7 @@ class GuidanceLedger:
         if report.load_error is not None:
             raise DataCorruptionError(f"conversation guidance receipt is unreadable: {path.name}")
         if not report.payload:
-            if path.exists():
+            if path_exists_kept_or_file(path):
                 raise DataCorruptionError(
                     f"conversation guidance receipt is empty or invalid: {path.name}"
                 )
@@ -146,6 +245,7 @@ class GuidanceLedger:
                 raise DataCorruptionError("conversation guidance turn index conflicts")
             return
         write_json_file_atomic(index_path, expected, **options)
+        note_storage_guidance_mutation(self.storage)
 
         check_io_deadline(deadline)
     # LLM: GuidanceLedger：Gateway 输入反查只接受同一幂等身份；仅回执内明确改绑链可授权修复旧回合引用。
@@ -188,6 +288,7 @@ class GuidanceLedger:
             if not same_identity or existing_turn not in rebound_from:
                 raise DataCorruptionError("conversation guidance input index conflicts")
         write_json_file_atomic(index_path, expected, **options)
+        note_storage_guidance_mutation(self.storage)
 
         check_io_deadline(deadline)
     # LLM: GuidanceLedger：调用方已修好新投影；只按回执改绑链删除旧引用，不扫描文字或猜测旧尝试。
@@ -201,7 +302,7 @@ class GuidanceLedger:
         for old_turn in _guidance_rebound_from_turn_ids(receipt):
             check_io_deadline(deadline)
             if old_turn and old_turn != current_turn:
-                unlink_quietly(
+                remove_kept_or_file(
                     self.storage.guidance_turn_index_path(old_turn, receipt.dedupe_key)
                 )
 
@@ -232,8 +333,7 @@ class GuidanceLedger:
                 raise DataCorruptionError(f"conversation guidance {label} receipt key conflicts")
             seen_keys.add(dedupe_key)
             receipt_path = self.storage.guidance_dedupe_path(dedupe_key)
-            transition = receipt_path.with_name(f".{receipt_path.name}.transition")
-            with locked_file_transition(transition):
+            with self.receipt_guard(receipt_path):
                 receipt = self.read_receipt(receipt_path)
                 metadata = (
                     receipt.entry.metadata
@@ -284,3 +384,4 @@ class GuidanceLedger:
                 "expected_turn_id": str(metadata.get("expected_turn_id") or ""),
             },
         )
+        note_storage_guidance_mutation(self.storage)

@@ -12,6 +12,8 @@ import hashlib
 import io
 import json
 import os
+import sqlite3
+import stat
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -23,6 +25,7 @@ from ..contracts.tool_manifest_contract import (
     manifest_failure_fields,
     tool_manifest_payload,
 )
+from . import kept_files
 
 # 摘要形状版本：目标已有 v3 内联完整清单，v4 显式表示摘要 + manifest_ref；完整内容继续沿用原 v3 合同。
 # 旧内联快照仍由 tools 字段显式识别，不把旧 schema_version=3 静默改成引用语义。
@@ -95,14 +98,25 @@ def _manifest_matches(path: Path, parts: list[bytes]) -> bool:
         return not handle.read(1)
 
 
-# LLM: 内容相同只刷新 mtime；缺失或字节损坏时原子修复；所有路径均按当前 owner 归档解析，不能写越界链接。
-#   touch 是清理保护事实；失败时拒绝发布新快照引用，不依赖已经结束的引用扫描兜底。
-# 函数用途: 写入或复用本 owner 的内容寻址清单，返回诊断用路径；写入保持 0600 私有原子语义。
-def _store_manifest_text(home_paths: Any, sha: str, parts: list[bytes]) -> str:
+# LLM: 内容相同不重写；缺失或字节损坏时原子修复；所有路径均按当前 owner 归档解析，不能写越界链接。
+# 函数用途: 写入或复用本 owner 的内容寻址清单，返回诊断用路径；数据库保管模式下内容未变零写入。
+def _store_manifest_text(
+    home_paths: Any,
+    sha: str,
+    parts: list[bytes],
+    *,
+    archive_clean: bool = False,
+) -> str:
     archive = Path(os.path.abspath(_memory_archive_root(home_paths)))
     directory = archive.joinpath(*_TOOL_MANIFEST_DIR_PARTS)
     path = directory / f"{sha}.json"
-    _assert_manifest_owner_boundary(archive, path, str(path))
+    _assert_manifest_owner_boundary(archive, path, str(path), archive_clean=archive_clean)
+    if kept_files.active_ref(path) is not None:
+        raw = b"".join(parts)
+        hit = kept_files.read_with_stat(path)
+        if hit is None or hit[0] != raw:
+            kept_files.write(path, raw, durable=False)
+        return str(path)
     try:
         unchanged = _manifest_matches(path, parts)
     except FileNotFoundError:
@@ -123,7 +137,35 @@ def _store_manifest_text(home_paths: Any, sha: str, parts: list[bytes]) -> str:
 
 # LLM: 清单候选必须仍在当前 owner 的真实归档根内；不信 manifest_ref，也不跟随越界目录或文件链接。
 # 函数用途: 在读写清单前校验真实路径归属，返回边界内的真实路径。
-def _assert_manifest_owner_boundary(archive: Path, path: Path, ref: str) -> Path:
+def _assert_manifest_owner_boundary(
+    archive: Path,
+    path: Path,
+    ref: str,
+    *,
+    archive_clean: bool = False,
+) -> Path:
+    if archive_clean:
+        return path
+    rel_parts = path.relative_to(archive).parts if path.is_relative_to(archive) else ()
+    if rel_parts and ".." not in rel_parts:
+        has_link = False
+        try:
+            has_link = stat.S_ISLNK(os.lstat(archive).st_mode)
+        except FileNotFoundError:  # absent: non-existent archive directory cannot contain an escaping symlink
+            return path
+        if not has_link:
+            cur = archive
+            for seg in rel_parts:
+                cur = cur / seg
+                try:
+                    info = os.lstat(cur)
+                except FileNotFoundError:  # absent: missing descendant under verified archive cannot be a symlink
+                    return path
+                if stat.S_ISLNK(info.st_mode):
+                    has_link = True
+                    break
+            if not has_link:
+                return path
     resolved = Path(os.path.realpath(path))
     resolved_root = Path(os.path.realpath(archive))
     if not resolved.is_relative_to(resolved_root):
@@ -151,7 +193,12 @@ def _encoded_failure_fields() -> dict[str, bytes]:
 
 
 def build_snapshot_manifest_summary(
-    snapshot: object, home_paths: Any | None, errors: list[dict[str, Any]], *, save: bool,
+    snapshot: object,
+    home_paths: Any | None,
+    errors: list[dict[str, Any]],
+    *,
+    save: bool,
+    archive_clean: bool = False,
 ) -> dict[str, Any]:
     payload = tool_manifest_payload(snapshot, include_failure_catalog=False)
     payload["tool_load_errors"] = errors
@@ -165,7 +212,7 @@ def build_snapshot_manifest_summary(
         value = fields[key] if key in fields else manifest_content_text(content[key]).encode("utf-8")
         parts.extend((manifest_content_text(key).encode("utf-8"), b":", value))
     parts.append(b"}")
-    return _manifest_summary(payload, home_paths, parts, save=save)
+    return _manifest_summary(payload, home_paths, parts, save=save, archive_clean=archive_clean)
 
 
 # LLM: 摘要只留小字段 + 引用；只有 save=True 且存在 owner home 时才写清单文件——"不保存快照"必须
@@ -181,13 +228,18 @@ def build_tool_manifest_summary(
 
 
 def _manifest_summary(
-    payload: dict[str, Any], home_paths: Any | None, parts: list[bytes], *, save: bool,
+    payload: dict[str, Any],
+    home_paths: Any | None,
+    parts: list[bytes],
+    *,
+    save: bool,
+    archive_clean: bool = False,
 ) -> dict[str, Any]:
     sha = _sha256_bytes(parts)
     if home_paths is None or not save:
         manifest_ref = ""
     else:
-        manifest_ref = _store_manifest_text(home_paths, sha, parts)
+        manifest_ref = _store_manifest_text(home_paths, sha, parts, archive_clean=archive_clean)
     return {
         "schema_name": str(payload.get("schema_name") or ""),
         "schema_version": TOOL_MANIFEST_SUMMARY_SCHEMA_VERSION,
@@ -265,8 +317,29 @@ def _archive_root_from_snapshot_path(snapshot_path: str | Path | None) -> Path |
 
 
 # LLM: 读取失败必须转成可判断的错误码；不得换 owner 或回退 manifest_ref 指向的文件。
-# 函数用途: 读清单文件字节；读不到时抛结构化错误（文件被删/不可读）。
+# 函数用途: 读清单文件字节；数据库保管优先，读不到时抛结构化错误（被删/不可读）。
 def _read_manifest_bytes(path: Path, ref: str) -> bytes:
+    from .kept_file_families import resolve_kept_path
+
+    kept_ref = resolve_kept_path(path)
+    if kept_ref is not None and kept_files.is_family_marked(kept_ref.root, kept_ref.family):
+        try:
+            return kept_files.read(path)
+        except FileNotFoundError as exc:
+            if path.is_file():
+                try:
+                    return path.read_bytes()
+                except OSError as disk_exc:
+                    raise ToolManifestLoadError(
+                        "tool_manifest_file_missing", manifest_ref=ref, detail=str(disk_exc)
+                    ) from disk_exc
+            raise ToolManifestLoadError(
+                "tool_manifest_file_missing", manifest_ref=ref, detail=str(exc)
+            ) from exc
+        except (OSError, sqlite3.Error) as exc:
+            raise ToolManifestLoadError(
+                "tool_manifest_file_missing", manifest_ref=ref, detail=str(exc)
+            ) from exc
     try:
         return path.read_bytes()
     except OSError as exc:

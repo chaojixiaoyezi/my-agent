@@ -4,18 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
-import os
 import re
 import sqlite3
 import threading
-import time
-import weakref
-from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable
-from contextlib import contextmanager, nullcontext
-from contextvars import Context
-from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -25,15 +17,11 @@ from ..common.json_io import (
     locked_json_path,
     seal_private_jsonl_tail_unlocked,
 )
-from ..concurrency.daemon_executor import (
-    DeferredCall,
-    DurableDaemonThreadPoolExecutor,
-    SharedDeferredCalls,
-)
 from ..contracts.model_call_latency import MODEL_LATENCY_FIELDS
 from ..contracts.model_call_ledger import MODEL_CALL_LIVE_STATUSES
 from ..gateway_parts.io import locked_file_transition
 from ..runtime_errors import DataCorruptionError
+from ..user_space import kept_files
 from ..user_space.storage_lanes import STORAGE_LANE_SLICE_BYTES
 from .models import ConversationThread, ThreadModelUsageEvent
 from .observation_index import _reader
@@ -42,12 +30,23 @@ from .store_io import json_row, jsonl_error, now, safe_file_stem
 from .thread_ledger_segments import (
     archive_dir_for,
     archive_stamp,
-    file_stamp,
     read_manifest,
     recover_pending,
     seal_if_due,
 )
-from .usage_sources import UsageIntent, UsageSourcePaths
+from .usage_index import (
+    UsageIndex,
+    _scan_legacy_stems,
+    append_event_in_db,
+    build_window_plan_from_db,
+    collect_events_report_from_db,
+    ensure_space_for_read,
+    iter_exact_thread_events_from_db,
+    iter_owner_events_from_db,
+    iter_window_events_from_db,
+    query_thread_revision,
+    resolve_usage_space,
+)
 
 _PURPOSE_SCHEMA = "model_call_purpose_breakdown.v1"
 # LLM: 用途桶必须与 model_call_ledger._PURPOSE_BUCKETS 保持同一集合；探测调用独立成桶，持久账校验按同一集合放行。
@@ -132,239 +131,16 @@ def reset_unknown_purpose_key_counts() -> None:
         _UNKNOWN_PURPOSE_KEYS["overflow_count"] = 0
 
 
-# 一个慢索引不阻塞其他 owner，忙库回退不占用物理工位。所有写后义务仍由持久凭据承担。
-USAGE_SOURCE_DRAIN_WORKERS_COUNT = 2
-# 用量来源落账执行线程空闲后回收前的等待时间。
-USAGE_SOURCE_DRAIN_IDLE_SECONDS = 1.0
-# 单个用量记录路径可积压的写入意图数。
-USAGE_SOURCE_PENDING_PER_PATH_COUNT = 32_768
-# 进程内所有用量记录路径合计可积压的写入意图数。
-USAGE_SOURCE_PENDING_PROCESS_COUNT = 65_536
+class _StaticUsageWindowPlan:
+    def __init__(self, entries: tuple[tuple[str, tuple[int, ...]], ...]) -> None:
+        self._entries = entries
 
-
-class UsageProjectionCombiner:
-    """每条索引路径只有一个排空者，提交凭据由原文件保存。"""
-
-    _paths: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
-    # 排空窗口 25ms，热批限制为两页，修复继续用原 16 条预算。
-    # 忙库只重试一秒，随后交回原后台维护。
-    _window_seconds = 0.025
-    _batch_limit = 256
-    _pending_limit = USAGE_SOURCE_PENDING_PER_PATH_COUNT
-    _repair_limit = 16
-    # 每路径至多保留一次 prepare 的硬上限，分片续扫由持久游标负责。
-    _repair_cap = 128
-    _retry_seconds = 1.0
-
-    def __init__(self):
-        self._pid = os.getpid()
-        self._pending: deque[UsageIntent] = deque()
-        self._lock = threading.Lock()
-        self._idle = threading.Condition(self._lock)
-        self._active = False
-        self._inflight_count = 0
-        self._hot_until = 0.0
-
-    @classmethod
-    def for_path(cls, path: Path) -> UsageProjectionCombiner:
-        key = path.absolute()
-        with UsageSourcePaths.lock:
-            current = cls._paths.get(key)
-            if current is not None:
-                return current
-        resolved = key.resolve()
-        with UsageSourcePaths.lock:
-            current = cls._paths.get(resolved)
-            if current is None:
-                current = cls()
-                cls._paths[resolved] = current
-            cls._paths[key] = current
-            return current
-
-    def submit(self, intent: UsageIntent) -> bool:
-        with self._lock:
-            if len(self._pending) + self._inflight_count >= self._pending_limit or not _USAGE_SOURCE_INTENT_SLOTS.acquire(blocking=False):
-                return False
-            try:
-                if not self._pending and not self._inflight_count:
-                    # 迟到的热批不继承上一轮修复即将耗尽的重试时限；忙批的后续追加不续命。
-                    self._hot_until = time.monotonic() + self._retry_seconds
-                self._pending.append(intent)
-            except BaseException:
-                _USAGE_SOURCE_INTENT_SLOTS.release()
-                raise
-            if self._active:
-                return True
-            self._active = True
-        self._schedule(None, time.monotonic() + self._retry_seconds)
-        return True
-
-    def _schedule(self, repair, retry_until, *, delay=0.0):
-        # 发布者在持久凭据落盘后即返回。只有真正可执行的片进入物理池，慢库等待由到期线程管理。
-        try:
-            if delay:
-                Context().run(self._defer, repair, retry_until, delay)
-            else:
-                _USAGE_SOURCE_DRAINS.submit(Context().run, self._run, repair, retry_until)
-        except BaseException:
-            self._retire()
-            raise
-
-    def _defer(self, repair, retry_until, delay):
-        _USAGE_SOURCE_RETRIES.start(DeferredCall(lambda: self._schedule(repair, retry_until)), delay)
-
-    def _clear_pending(self):
-        if self._pending:
-            _USAGE_SOURCE_INTENT_SLOTS.release(len(self._pending))
-            self._pending.clear()
-
-    def _retire(self):
-        with self._lock:
-            self._clear_pending()
-            self._release()
-
-    def _release(self):
-        # 调用方持提交锁：当选者退役并唤醒等待本进程追加结清的读者。
-        self._active = False
-        self._idle.notify_all()
-
-    def settled(self, timeout: float) -> bool:
-        """读者有界等待本进程当选排空者退役；超时后覆盖仍由持久凭据如实判定。"""
-        with self._idle:
-            return self._idle.wait_for(lambda: not self._active, timeout)
-
-    def _run(self, repair, retry_until):
-        from ..io.sqlite_scope import sqlite_connection_reuse
-
-        # 每片排空后让出池线程；仍有工作就排到池队尾，各索引轮流前进。
-        try:
-            # S3-10：一个排水窗口内各批共用投影与索引连接（窗口结束即关闭），不再每批各开一次。
-            with sqlite_connection_reuse():
-                progressed, repair = self._drain_window(repair)
-            with self._lock:
-                # 队列复核与退役共用提交锁，迟到的提交会接棒或留给已选排空者。
-                if not self._pending and repair is None:
-                    self._release()
-                    return
-                if progressed:
-                    retry_until = time.monotonic() + self._retry_seconds
-                elif time.monotonic() >= max(retry_until, self._hot_until):
-                    self._clear_pending()
-                    self._release()
-                    return
-                # 热批直接回队；只有修复续片或忙库才借已有延时队列让出一个窗口。
-                delay = 0.0 if progressed and self._pending else self._window_seconds
-        except BaseException as error:
-            self._retire()
-            if isinstance(error, Exception):
-                _log_usage_source_error(error)
-            raise
-        self._schedule(repair, retry_until, delay=delay)
-
-    def _drain_window(self, repair):
-        deadline = time.monotonic() + self._window_seconds
-        progressed = False
-        while time.monotonic() < deadline:
-            with self._lock:
-                batch = [self._pending.popleft() for _ in range(min(len(self._pending), self._batch_limit))]
-                self._inflight_count = len(batch)
-            if not batch:
-                if repair is not None:
-                    index, store, budget = repair
-                    report = index.prepare(store, limit=min(self._repair_limit, budget), deadline=deadline)
-                    cursor, examined = report['cursor'] or {}, report['sources_examined']
-                    # 让给在途写者（忙）、未开工（预算耗尽）或窗口用尽前未核到任何来源的修复片不耗修复量、不算进展，
-                    # 按原重试窗口退让。修复量按实际核查项扣减：被窗口截断的修复片只耗已核部分，覆盖仍部分时余量留到下一窗口；
-                    # 完整、未知（交原维护）或修复量用尽即结清。
-                    if not (report['coverage'] == 'partial' and (
-                            cursor.get('busy') or cursor.get('budget_exhausted') or not examined)):
-                        budget -= examined
-                        repair = (index, store, budget) if report['coverage'] == 'partial' and budget > 0 else None
-                        progressed = True
-                break
-            requeued = False
-            try:
-                store = batch[-1].store
-                index = store._source_index()
-                try:
-                    index.apply_intents(batch, deadline=deadline)
-                except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
-                    if isinstance(error, BlockingIOError) or (
-                        isinstance(error, sqlite3.Error) and getattr(error, 'sqlite_errorcode', 0) & 255
-                        in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
-                    ):
-                        with self._lock:
-                            self._pending.extendleft(reversed(batch))
-                            self._inflight_count = 0
-                        requeued = True
-                        break
-                    # 批次可能已提交但清理未完成。原凭据和幂等来源更新负责恢复。
-                    _log_usage_source_error(error)
-                    needs_repair = True
-                else:
-                    needs_repair = index._needs_prepare
-                if needs_repair:
-                    # 多条凭据共享同一个待修路径。限的是后台补查量，不裁热批或持久凭据。
-                    credit = len(batch) * self._repair_limit + (repair[2] if repair is not None else 0)
-                    repair = index, store, min(self._repair_cap, credit)
-            finally:
-                if not requeued:
-                    with self._lock:
-                        self._inflight_count = 0
-                        _USAGE_SOURCE_INTENT_SLOTS.release(len(batch))
-            progressed = True
-        return progressed, repair
-
-
-def _reset_usage_source_drain_resources():
-    global _USAGE_SOURCE_DRAINS, _USAGE_SOURCE_RETRIES, _USAGE_SOURCE_INTENT_SLOTS
-    # fork 只复制活跃任务和同步对象的内存；父进程写后责任仍在持久凭据上。
-    UsageProjectionCombiner._paths = weakref.WeakValueDictionary()
-    UsageSourcePaths.reset_after_fork()
-    _USAGE_SOURCE_DRAINS = DurableDaemonThreadPoolExecutor(
-        max_workers=USAGE_SOURCE_DRAIN_WORKERS_COUNT, thread_name_prefix="usage-source-drain",
-        idle_timeout_seconds=USAGE_SOURCE_DRAIN_IDLE_SECONDS,
-    )
-    _USAGE_SOURCE_RETRIES = SharedDeferredCalls("usage-source-retry", resident=True)
-    _USAGE_SOURCE_INTENT_SLOTS = threading.BoundedSemaphore(USAGE_SOURCE_PENDING_PROCESS_COUNT)
-
-
-_reset_usage_source_drain_resources()
-if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_reset_usage_source_drain_resources)
-
-
-def _log_usage_source_error(error):
-    logging.getLogger(__name__).warning(
-        'USAGE_SOURCE_PROJECTION_PARTIAL error_type=%s errno=%s sqlite_code=%s '
-        'effect=canonical_preserved next=retry_pending_in_maintenance',
-        type(error).__name__, getattr(error, 'errno', None), getattr(error, 'sqlite_errorcode', None),
-    )
-
-
-# LLM: 模型计费事件与 preflight 显示分别保存，各自有唯一口径；共享 store 原子写入，不新增旁路文件。
-# 类用途: 保存模型调用的消耗账及最近上下文显示，后者不能作为费用或任务完成证据。
-# LLM: A08：投影未完整时，精确冷算不能持账本双锁全扫。首个持锁轮次只冻结源代次和逻辑末端就抛出它，
-#   原追加协议照常收尾（来源意图照旧提交），调用方在锁外读冻结前缀后重进原协议，只在锁内读末端之后的增量。
-# 类用途: 携带已冻结的账本代次与逻辑末端，让追加方先释放双锁再做冷前缀扫描。
-class _ColdUsagePrefix(Exception):
-    # 函数用途: 保存锁内冻结的源代次与逻辑末端。
-    def __init__(self, generation: tuple) -> None:
-        super().__init__("model usage projection incomplete")
-        self.generation = generation
-
-
-# 类用途: 可随弱引用回收的单账本冷汇总单飞锁。
-class _ColdSummaryLock:
-    __slots__ = ("lock", "__weakref__")
-
-    # 函数用途: 创建该账本的进程内互斥锁。
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
+    def rows(self):
+        return iter(self._entries)
 
 
 class ModelUsageStore:
-    # LLM: 依赖由 Store 一次组装；线程修改必须使用原文件锁和身份检查，组件不另开线程状态源。
+    # LLM: 依赖由 Store 一次组装；属主空间一律写入本人 runtime.db 的 model_usage_events 单表。
     # 函数用途: 接收用量目录及两个线程能力，不创建目录、不读写账本。
     def __init__(
         self,
@@ -378,35 +154,45 @@ class ModelUsageStore:
             [str, Callable[[ConversationThread], ConversationThread]], ConversationThread
         ] | None = None,
     ) -> None:
-        self._directory = directory
+        self._directory = Path(directory)
+        self._resolved_space = resolve_usage_space(self._directory)
         self._require_thread = require_thread
         self._update_thread_atomic = update_thread_atomic
         self._update_thread_display_atomic = update_thread_display_atomic or update_thread_atomic
-        self._usage_combiner: UsageProjectionCombiner | None = None
-        # 冷汇总共享：按账本路径保存最近一次已核代次的前缀折叠结果；同路径并发强读串行在单飞锁上复用同一计算。
-        self._cold_summaries: dict[Path, tuple[tuple, int, dict[str, Any]]] = {}
-        self._committed_events: OrderedDict[
-            tuple[str, str], tuple[tuple[int, ...], ThreadModelUsageEvent]
-        ] = OrderedDict()
-        self._cold_guard = threading.Lock()
-        self._cold_locks: weakref.WeakValueDictionary[Path, _ColdSummaryLock] = weakref.WeakValueDictionary()
 
     # LLM: 文件名仍来自精确 thread_id 的既有映射；路径不从提示词、cwd 或模型回复推导。
     # 函数用途: 定位本领域原有的单会话 JSONL 用量账本。
     def _path(self, thread_id: str) -> Path:
         return self._directory / f"{safe_file_stem(thread_id)}.jsonl"
 
-    # LLM: 只作显示缓存失效信号，不作计费身份或 CAS；计费仍读取原事件并遵守原追加锁。
-    # 函数用途: 在模型边界用一次 stat 判断后台用量是否更新，避免逐 token 扫描历史。
-    def revision(self, thread_id: str) -> tuple[int, ...]:
+    def _legacy_revision(self, thread_id: str) -> tuple[int, ...]:
+        path = self._path(thread_id)
         try:
-            stat = self._path(thread_id).stat()
-        except FileNotFoundError:
-            active = ()
+            info = path.stat()
+        except FileNotFoundError:  # absent: legacy usage JSONL does not exist yet
+            active: tuple[int, ...] = ()
         else:
-            active = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
-        archive = archive_stamp(self._path(thread_id))
+            active = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+        archive = archive_stamp(path)
         return (*active, *(archive[0] or ()), *(archive[1] or ()))
+
+    # LLM: 只作显示缓存失效信号与窗口预筛，不作计费身份或 CAS。
+    # 函数用途: 查询会话当前用量版本元组；属主空间直接走 runtime.db 单表双极值索引定位。
+    def revision(self, thread_id: str) -> tuple[int, ...]:
+        if self._resolved_space is not None:
+            owner_root, space = self._resolved_space
+            mode = ensure_space_for_read(
+                owner_root,
+                space,
+                self._directory,
+                scope_fn=_model_usage_scope,
+                identity_fn=_model_usage_identity_payload,
+            )
+            if mode == "empty":
+                return ()
+            if mode == "db":
+                return query_thread_revision(owner_root, space, thread_id)
+        return self._legacy_revision(thread_id)
 
     # LLM: 统计仅保存数字投影，不改活跃时间或历史；延迟到达的旧帧不得覆盖新采样。
     # 函数用途: 原子保存本代理最近模型统计，供重新打开会话读取，不作计费依据。
@@ -447,63 +233,26 @@ class ModelUsageStore:
 
         return self._update_thread_display_atomic(thread_id, apply)
 
-    def _committed_revision(self, thread_id: str) -> tuple[int, ...]:
-        path = self._path(thread_id)
-        try:
-            info = path.stat()
-        except FileNotFoundError:  # absent: 用量活跃账本尚未创建时记空活跃部分
-            active = ()
-        else:
-            active = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-        archive = archive_stamp(path)
-        return (*active, *(archive[0] or ()), *(archive[1] or ()))
-
-    # LLM: 新投影逐ID去重；迁移未完成只对本线程沿原精确路径，原追加锁覆盖整个判定和提交。
-    def _try_committed_replay(
-        self,
-        snapshot: ThreadModelUsageEvent,
-        *, is_snapshot: bool,
-    ) -> ThreadModelUsageEvent | None:
-        cache_key = (snapshot.thread_id, snapshot.event_id)
-        with self._cold_guard:
-            cached = self._committed_events.get(cache_key)
-            if cached is not None:
-                self._committed_events.move_to_end(cache_key)
-        if cached is None:
-            return None
-        saved_rev, saved_event = cached
-        current_rev = self._committed_revision(snapshot.thread_id)
-        if not current_rev or current_rev != saved_rev:
-            return None
-        return self._replay(saved_event, snapshot, is_snapshot)
-
-    def _remember_committed_event(
-        self,
-        thread_id: str,
-        event: ThreadModelUsageEvent,
-    ) -> None:
-        current_rev = self._committed_revision(thread_id)
-        if not current_rev:
-            return
-        cache_key = (thread_id, event.event_id)
-        with self._cold_guard:
-            self._committed_events[cache_key] = (current_rev, event)
-            self._committed_events.move_to_end(cache_key)
-            while len(self._committed_events) > _UNKNOWN_PURPOSE_KEY_MAX_COUNT:
-                self._committed_events.popitem(last=False)
-
-    # 函数用途: 幂等追加精确用量，不在正常热路扫描历史。
+    # 函数用途: 幂等追加精确用量，属主空间直接写入 runtime.db model_usage_events。
     def append_once(self, request: dict[str, Any]) -> ThreadModelUsageEvent:
         event = _thread_model_usage_event(request)
         self._require_thread(event.thread_id)
-        replayed = self._try_committed_replay(event, is_snapshot=False)
-        if replayed is not None:
-            return replayed
-        committed = self._append_indexed(event)
-        self._remember_committed_event(event.thread_id, committed)
-        return committed
+        if self._resolved_space is not None:
+            owner_root, space = self._resolved_space
+            return append_event_in_db(
+                owner_root,
+                space,
+                self._directory,
+                event,
+                snapshot_request=None,
+                scope_fn=_model_usage_scope,
+                identity_fn=_model_usage_identity_payload,
+                replay_fn=self._replay,
+                delta_fn=self._delta_event,
+            )
+        return self._append_unrooted_file(event, snapshot_request=None)
 
-    # LLM: 仍按同范围摘要计算单调delta；点查和投影更新在原追加协议内，不改变迟到事实口径。
+    # LLM: 按同范围摘要计算单调 delta；点查和插入在同一 runtime.db 事务内完成，重放零二次写事务。
     # 函数用途: 保存累计用量的新事实并保留重放冲突检查。
     def append_snapshot_once(
         self,
@@ -512,197 +261,38 @@ class ModelUsageStore:
         request = _snapshot_event_request(request)
         snapshot = _thread_model_usage_event(request)
         self._require_thread(snapshot.thread_id)
-        replayed = self._try_committed_replay(snapshot, is_snapshot=True)
-        if replayed is not None:
-            return replayed
-        committed = self._append_indexed(snapshot, snapshot_request=request)
-        self._remember_committed_event(snapshot.thread_id, committed)
-        return committed
+        if self._resolved_space is not None:
+            owner_root, space = self._resolved_space
+            return append_event_in_db(
+                owner_root,
+                space,
+                self._directory,
+                snapshot,
+                snapshot_request=request,
+                scope_fn=_model_usage_scope,
+                identity_fn=_model_usage_identity_payload,
+                replay_fn=self._replay,
+                delta_fn=self._delta_event,
+            )
+        return self._append_unrooted_file(snapshot, snapshot_request=request)
 
-    # LLM: 局部导入避免数字求和器与投影初始化形成模块循环；不缓存可变事件。
-    # 函数用途: 取得当前线程独立的用量定位器。
-    def _source_index(self):
-        from .usage_sources import UsageSourceIndex
-        return UsageSourceIndex(self._directory)
-
-    def _usage_source_snapshot(self, thread_id, *, prepare=False, already_locked=False):
-        try:
-            self._require_thread(thread_id)
-        except KeyError:
-            return None
-        index = self._index(thread_id)
-        def snapshot():
-            before = self.revision(thread_id)
-            minimum, maximum = index.source_bounds()
-            if self.revision(thread_id) != before:
-                raise ValueError('usage source changed during bounds read')
-            return minimum, maximum, before, True
-        try:
-            return snapshot()
-        except (OSError, ValueError, RuntimeError, sqlite3.Error):
-            if prepare:
-                path = self._path(thread_id)
-                with (nullcontext() if already_locked else locked_file_transition(path.with_name(f'.{path.name}.append-once'))), (
-                        nullcontext() if already_locked else locked_json_path(path)):
-                    recover_pending(path)
-                    with index._connection() as conn:
-                        index.prepare(conn)
-                try:
-                    return snapshot()
-                except (OSError, ValueError, RuntimeError, sqlite3.Error):
-                    pass
-            return None, None, self.revision(thread_id), False
-
-    def _begin_usage_source(self, thread_id):
-        sources = self._source_index()
-        before = sources.stamps()
-        return before, sources.begin(thread_id)
-
-    def _reconcile_usage_source(self, thread_id, *, token=None):
-        sources = self._source_index()
-        before, path = sources.stamps(), self._path(thread_id)
-        with locked_file_transition(path.with_name(f'.{path.name}.append-once'), blocking=False), locked_json_path(path, blocking=False):
-            snapshot = self._usage_source_snapshot(thread_id, prepare=True, already_locked=True)
-            if token is None:
-                token = sources.begin(thread_id)
-            sources.update(thread_id, snapshot, before_stamp=before, token=token, store=self)
-
-    def _refresh_usage_source(self, thread_id, before, token, after=None):
-        try:
-            combiner = self._usage_combiner
-            if combiner is None or combiner._pid != os.getpid():
-                combiner = UsageProjectionCombiner.for_path(self._source_index().path)
-                self._usage_combiner = combiner
-            if not combiner.submit(UsageIntent(token, thread_id, before, self, after_stamp=after)):
-                logging.getLogger(__name__).warning(
-                    "USAGE_SOURCE_QUEUE_CAPACITY effect=canonical_preserved next=retry_pending_in_maintenance",
-                )
-        except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
-            # 原事件已提交；可重建来源投影失败只失去覆盖，不能重复记费或阻断原模型回合。
-            _log_usage_source_error(error)
-
-    @contextmanager
-    def _usage_source_write(self, thread_id):
-        path = self._path(thread_id)
-        transition = path.with_name(f".{path.name}.append-once")
-        intent, after = None, None
-
-        def begin_write() -> None:
-            nonlocal intent
-            if intent is None:
-                intent = self._begin_usage_source(thread_id)
-
-        try:
-            with locked_file_transition(transition), locked_json_path(path):
-                # 修复者使用同一原始账本锁，不能在 canonical 追加前消费刚出生的凭据。
-                self._require_thread(thread_id)
-                yield begin_write
-                if intent is not None:
-                    try:
-                        after = self._source_index().stamps()
-                    except (OSError, ValueError):  # keep: 规范用量已落盘，排空器在缺戳时自行核对覆盖
-                        pass
-        finally:
-            if intent is not None:
-                self._refresh_usage_source(thread_id, *intent, after)
-
-    def prepare_window_sources(self, *, limit=16, deadline=None):
-        """仅维护写lane调用；每步最多推进一个目录项或一源128行，query绝不迁移。"""
-        return self._source_index().prepare(self, limit=limit, deadline=deadline)
-
-    def wait_window_sources(self, timeout=UsageProjectionCombiner._retry_seconds):
-        """有界等待本进程当选排空者退役（已返回追加的投影及其修复）；不迁移，超时后覆盖仍由持久凭据判定。"""
-        return UsageProjectionCombiner.for_path(self._source_index().path).settled(timeout)
-
-    def window_source_plan(self, *, since=0, until=float('inf')):
-        # 本进程已返回的追加可能仍在池上排空：读者至多等一个原重试窗口，提交者仍不等投影。
-        self.wait_window_sources()
-        return self._source_index().plan(since=since, until=until)
-
-    def _index(self, thread_id):
-        from .usage_index import UsageIndex
-
-        return UsageIndex(self._path(thread_id), thread_id)
-
-    # LLM: canonical先提交，投影后提交；中间失败的字节后缀会在下一次prepare精确重放。
-    #   投影未完整时（A08）：首轮只冻结代次就退出双锁，锁外读冻结前缀，第二轮在锁内只补读末端之后的增量再追加；
-    #   第二轮不再抛出，代次已变或锁外读失败时按原口径在锁内全扫，坏账仍原样报错。
-    # 函数用途: 在原锁内选择完整索引热路或迁移期间单线程精确回退。
-    def _append_indexed(self, snapshot, *, snapshot_request=None, max_bytes=STORAGE_LANE_SLICE_BYTES):
-        try:
-            return self._append_indexed_pass(snapshot, snapshot_request, max_bytes, None)
-        except _ColdUsagePrefix as cold:
-            prefix = self._cold_append_prefix(snapshot, snapshot_request, cold.generation)
-        return self._append_indexed_pass(snapshot, snapshot_request, max_bytes, prefix)
-
-    # LLM: 锁外只读冻结代次之内的不可变前缀（封存段不可变、活动叶只追加），不写投影、不改账本；
-    #   读到的任何错误都可能来自并发封段，交第二轮在锁内按原口径全扫判定。
-    # 函数用途: 在双锁之外计算冻结前缀里的同ID事件与同范围累计，供第二轮只补增量。
-    def _cold_append_prefix(self, snapshot, snapshot_request, generation):
-        identity, end, manifest = generation
-        if end is None:
-            return ()
-        existing, prior = None, {}
-        scope = _model_usage_scope(snapshot.to_dict())
-        try:
-            for item in self._exact_events(snapshot.thread_id, until=end, manifest=manifest):
-                if item.event_id == snapshot.event_id:
-                    existing = item
-                if snapshot_request is not None and _model_usage_scope(item.to_dict()) == scope:
-                    prior = _sum_model_call_summaries([prior, item.model_calls], count_unknown=False)
-        except (DataCorruptionError, OSError, ValueError):
-            return ()
-        return identity, end, existing, prior
-
-    # LLM: 冻结代次=封存清单戳+活动叶 dev/ino；封段、恢复或替换都会换代次，只追加不会。逻辑末端与 _event_records 的
-    #   逻辑字节游标同口径（全部封存段字节+活动叶大小），由持锁调用方读取；清单也在锁内读出并随代次交给锁外读者，
-    #   锁外绝不调用 read_manifest（它在缺段/坏清单时会重建并发布清单，只能在账本锁内发生）。清单有缺段/partial，
-    #   或活动叶末尾不是完整行（崩溃残尾，下一次追加会原地修补）时末端返回 None，调用方只能按原口径在锁内全扫。
-    # 函数用途: 读取账本当前代次、逻辑末端与冻结清单。
-    def _ledger_generation(self, path):
-        active = file_stamp(path)
-        manifest = read_manifest(archive_dir_for(path))
-        identity = (archive_stamp(path), None if active is None else active[:2])
-        if manifest.get("load_errors") or manifest["coverage"] != "complete" or manifest.get("pending") is not None:
-            return identity, None, manifest
-        if active is not None and active[2]:
-            with _reader(path) as handle:
-                handle.seek(active[2] - 1)
-                if handle.read(1) != b"\n":
-                    return identity, None, manifest
-        sealed = sum(entry["bytes"] for entry in manifest["segments"])
-        return identity, sealed + (0 if active is None else active[2]), manifest
-
-    # 函数用途: 执行一轮原追加协议；prefix 为 None 时投影未完整则冻结代次后退出，否则使用锁外前缀只补增量。
-    def _append_indexed_pass(self, snapshot, snapshot_request, max_bytes, prefix):
+    def _append_unrooted_file(
+        self,
+        snapshot: ThreadModelUsageEvent,
+        *,
+        snapshot_request: dict[str, Any] | None,
+        max_bytes: int = STORAGE_LANE_SLICE_BYTES,
+    ) -> ThreadModelUsageEvent:
         path = self._path(snapshot.thread_id)
-        with self._usage_source_write(snapshot.thread_id) as begin_write:
+        transition = path.with_name(f".{path.name}.append-once")
+        with locked_file_transition(transition), locked_json_path(path):
+            self._require_thread(snapshot.thread_id)
             recover_pending(path)
             seal_private_jsonl_tail_unlocked(path)
-            index = self._index(snapshot.thread_id)
-            with index._connection() as conn:
-                complete = index.prepare(conn)
-                if complete and index._get(conn, "coverage", "complete") == "complete":
-                    existing = index.event(conn, snapshot.event_id)
-                    if existing is not None:
-                        return self._replay(existing, snapshot, snapshot_request is not None)
-                    prior = index.prior(conn, snapshot) if snapshot_request is not None else []
-                    event = self._delta_event(snapshot, snapshot_request, prior)
-                    offset = path.stat().st_size if path.exists() else 0
-                    begin_write()
-                    append_private_jsonl_records_unlocked(path, [event.to_dict()], sort_keys=True)
-                    index.committed(conn, event, offset)
-                    self._seal_indexed(path, index, conn, max_bytes)
-                    return event
-            # 未完整的投影绝不能输出partial费用；只回退当前会话的既有精确逻辑。
-            identity, end, manifest = self._ledger_generation(path)
-            if prefix is None:
-                raise _ColdUsagePrefix((identity, end, manifest))
-            existing, prior, after = None, {}, 0
-            if prefix and end is not None and prefix[0] == identity and prefix[1] <= end:
-                existing, prior, after = prefix[2], prefix[3], prefix[1]
+            existing: ThreadModelUsageEvent | None = None
+            prior: dict[str, Any] = {}
             scope = _model_usage_scope(snapshot.to_dict())
-            for item in self._exact_events(snapshot.thread_id, after=after):
+            for item in self._iter_legacy_exact_events(snapshot.thread_id):
                 if item.event_id == snapshot.event_id:
                     existing = item
                 if snapshot_request is not None and _model_usage_scope(item.to_dict()) == scope:
@@ -710,20 +300,60 @@ class ModelUsageStore:
             if existing is not None:
                 return self._replay(existing, snapshot, snapshot_request is not None)
             event = self._delta_event(snapshot, snapshot_request, [prior])
-            begin_write()
             append_private_jsonl_records_unlocked(path, [event.to_dict()], sort_keys=True)
-            with index._connection() as conn:
-                # 旧账按原 128 行预算续跑；投影未完整不能签发 carry，也不扩大单拍扫描。
-                if path.stat().st_size >= max_bytes and index.prepare(conn, with_events=False):
-                    self._seal_indexed(path, index, conn, max_bytes)
+            if path.stat().st_size >= max_bytes:
+                seal_if_due(path, max_bytes=max_bytes, carry={"totals": [], "diagnostics": {}})
             return event
 
-    def _seal_indexed(self, path, index, conn, max_bytes):
-        if path.stat().st_size < max_bytes:
-            return
-        entry = seal_if_due(path, max_bytes=max_bytes, carry=index.carry(conn))
-        if entry is not None:
-            index.sealed(conn, entry)
+    def prepare_window_sources(self, *, limit: int = 16, deadline: float | None = None) -> dict[str, Any]:
+        if type(limit) is not int or not 1 <= limit <= 128:
+            raise ValueError("usage source prepare limit must be 1..128")
+        if self._resolved_space is not None and kept_files.is_writable_process():
+            owner_root, space = self._resolved_space
+            ensure_space_for_read(
+                owner_root,
+                space,
+                self._directory,
+                scope_fn=_model_usage_scope,
+                identity_fn=_model_usage_identity_payload,
+            )
+        return {"coverage": "complete", "sources_examined": 0, "cursor": None, "errors": []}
+
+    def wait_window_sources(self, timeout: float = 1.0) -> bool:
+        _ = timeout
+        return True
+
+    def window_source_plan(self, *, since: float = 0, until: float = float("inf")):
+        if self._resolved_space is not None:
+            owner_root, space = self._resolved_space
+            mode = ensure_space_for_read(
+                owner_root,
+                space,
+                self._directory,
+                scope_fn=_model_usage_scope,
+                identity_fn=_model_usage_identity_payload,
+            )
+            if mode == "empty":
+                return _StaticUsageWindowPlan(())
+            if mode == "db":
+                return build_window_plan_from_db(owner_root, space, since=since, until=until)
+        entries: list[tuple[float, str, tuple[int, ...]]] = []
+        for stem in _scan_legacy_stems(self._directory):
+            events = list(self._iter_legacy_exact_events(stem))
+            if not events:
+                continue
+            tid = events[0].thread_id
+            min_ts = min(e.created_at for e in events)
+            max_ts = max(e.created_at for e in events)
+            if max_ts >= since and min_ts < until:
+                entries.append((max_ts, tid, self._legacy_revision(tid)))
+        entries.sort(key=lambda item: (item[0], item[1]))
+        return _StaticUsageWindowPlan(tuple((tid, rev) for _max_ts, tid, rev in entries))
+
+    def _index(self, thread_id: str) -> UsageIndex:
+        from .usage_index import UsageIndex
+
+        return UsageIndex(self._path(thread_id), thread_id)
 
     # LLM: 快照和加法事件保留各自原冲突合同，created_at沿首次原账。
     # 函数用途: 严格核验重复事件并返回首次提交结果。
@@ -749,20 +379,31 @@ class ModelUsageStore:
         }
         return _thread_model_usage_event({**request, "model_calls": delta})
 
-    # LLM: 仅迁移未完整时使用，不能把坏账当作空用量。
-    # 函数用途: 读取本线程完整事件供过渡期精确计算。
-    def _exact_events(self, thread_id, *, after=0, until=None, manifest=None):
+    def _iter_legacy_exact_events(self, thread_id, *, after=0, until=None, manifest=None):
         for event, error in self._event_records(thread_id, after=after, until=until, manifest=manifest):
             if error is not None:
                 raise DataCorruptionError(f"conversation model usage ledger is unreadable: {thread_id}; coverage=partial")
             if event is not None:
                 yield event
 
-    # LLM: A corrupt row remains an explicit load error; consumers must never
-    # convert missing or unreadable provider usage into a zero-cost turn.
-    # LLM: A08 同口径（每轮 _previous_totals 都会整读）：持锁只恢复 prepared 并冻结代次、逻辑末端与清单，冻结前缀在
-    #   双锁之外流读；回锁核对代次后只读末端之后的增量。代次已变、清单不干净、残尾或锁外读失败时按原口径在锁内整读；
-    #   结果与原持锁整读相同（坏行照旧作为错误返回，不当作 0）。
+    # 函数用途: 读取本线程完整事件，不能把坏账当作空用量。
+    def _exact_events(self, thread_id, *, after=0, until=None, manifest=None):
+        if self._resolved_space is not None and after == 0 and until is None and manifest is None:
+            owner_root, space = self._resolved_space
+            mode = ensure_space_for_read(
+                owner_root,
+                space,
+                self._directory,
+                scope_fn=_model_usage_scope,
+                identity_fn=_model_usage_identity_payload,
+            )
+            if mode == "empty":
+                return
+            if mode == "db":
+                yield from iter_exact_thread_events_from_db(owner_root, space, thread_id)
+                return
+        yield from self._iter_legacy_exact_events(thread_id, after=after, until=until, manifest=manifest)
+
     # 函数用途: 读取用量事件及损坏记录；limit<=0 全量，after 为跨段稳定的完整行逻辑字节偏移。
     def events_report(
         self,
@@ -774,29 +415,36 @@ class ModelUsageStore:
         normalized = str(thread_id or "").strip()
         if not normalized:
             raise ValueError("thread_id is required")
+        if self._resolved_space is not None:
+            owner_root, space = self._resolved_space
+            mode = ensure_space_for_read(
+                owner_root,
+                space,
+                self._directory,
+                scope_fn=_model_usage_scope,
+                identity_fn=_model_usage_identity_payload,
+            )
+            if mode == "empty":
+                if type(after) is not int or after < 0:
+                    raise ValueError("after must be a non-negative logical byte offset")
+                if after > 0:
+                    raise ValueError("model usage cursor exceeds canonical ledger")
+                return [], []
+            if mode == "db":
+                return collect_events_report_from_db(
+                    owner_root,
+                    space,
+                    normalized,
+                    ledger_path=self._path(normalized),
+                    after=after,
+                    limit=limit,
+                )
+            return self._collect_event_records(normalized, after=after, limit=limit)
         path = self._path(normalized)
         transition = path.with_name(f".{path.name}.append-once")
         with locked_file_transition(transition), locked_json_path(path):
             recover_pending(path)
-            identity, end, manifest = self._ledger_generation(path)
-            if end is None or end <= after:
-                return self._collect_event_records(normalized, after=after, limit=limit)
-        try:
-            events, errors = self._collect_event_records(normalized, after=after, until=end, manifest=manifest,
-                                                         limit=limit)
-        except (DataCorruptionError, OSError, ValueError):
-            events = errors = None
-        with locked_file_transition(transition), locked_json_path(path):
-            recover_pending(path)
-            current, current_end, _ = self._ledger_generation(path)
-            if events is None or current != identity or current_end is None or current_end < end:
-                return self._collect_event_records(normalized, after=after, limit=limit)
-            if limit <= 0 or len(events) < limit:
-                more, more_errors = self._collect_event_records(
-                    normalized, after=end, limit=limit - len(events) if limit > 0 else 0)
-                events.extend(more)
-                errors.extend(more_errors)
-        return events, errors
+            return self._collect_event_records(normalized, after=after, limit=limit)
 
     # 函数用途: 按原口径收集一段事件与损坏记录，达到 limit 即停；读取边界与清单由调用方给定。
     def _collect_event_records(self, thread_id, *, after, limit, until=None, manifest=None):
@@ -816,20 +464,48 @@ class ModelUsageStore:
         return events, errors
 
     def events_window_report(self, thread_id, *, since=0, until=float('inf'), limit=128):
-        """公开只读范围查询，不创建索引、不恢复或扫描旧账。"""
+        """公开只读范围查询；属主空间直接走 model_usage_events 时间索引。"""
         normalized = str(thread_id or '').strip()
         if not normalized:
             raise ValueError('thread_id is required')
         try:
-            return self._index(normalized).window_events(since=since, until=until, limit=limit), []
-        except (OSError, ValueError, RuntimeError) as error:
+            if self._resolved_space is not None:
+                owner_root, space = self._resolved_space
+                mode = ensure_space_for_read(
+                    owner_root,
+                    space,
+                    self._directory,
+                    scope_fn=_model_usage_scope,
+                    identity_fn=_model_usage_identity_payload,
+                )
+                if mode == "empty":
+                    if type(limit) is not int or not 0 < limit <= 128 or until < since:
+                        raise ValueError("invalid model usage window")
+                    return iter(()), []
+                if mode == "db":
+                    return (
+                        iter_window_events_from_db(
+                            owner_root,
+                            space,
+                            normalized,
+                            since=since,
+                            until=until,
+                            limit=limit,
+                        ),
+                        [],
+                    )
+            if type(limit) is not int or not 0 < limit <= 128 or until < since:
+                raise ValueError("invalid model usage window")
+            matched = [
+                e for e in self._iter_legacy_exact_events(normalized) if since <= e.created_at < until
+            ]
+            matched.sort(key=lambda e: (e.created_at, e.event_id))
+            return iter(matched), []
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
             return [], [jsonl_error(error, 'conversation.model_usage.window', path=self._path(normalized))]
 
     def _event_records(self, thread_id, *, after=0, until=None, manifest=None):
-        """按逻辑字节游标流读封存段和活动尾巴；只物化调用方请求的事件页。
-
-        until 为冻结的逻辑末端（不含）；manifest 为持锁读出的冻结清单，锁外读者必须传入，不在锁外读/重建清单。
-        """
+        """按逻辑字节游标流读未切换旧账或无属主测试目录的封存段与活动尾。"""
         if type(after) is not int or after < 0:
             raise ValueError("after must be a non-negative logical byte offset")
         if until is not None and (type(until) is not int or until < after):
@@ -840,7 +516,6 @@ class ModelUsageStore:
         for error in manifest.get("load_errors", []):
             yield None, error
         if manifest["coverage"] != "complete" and not manifest.get("load_errors"):
-            # 重建清单仍可读出原行；用量缺少结转来源时必须显式保留未知。
             yield None, {"coverage": "partial", "path": str(directory / "manifest.json"),
                          "message": "thread ledger manifest was rebuilt without carried totals"}
         base = 0
@@ -880,7 +555,7 @@ class ModelUsageStore:
                             event = ThreadModelUsageEvent.from_dict(row)
                             if event.thread_id != thread_id:
                                 raise ValueError("thread model usage scope mismatch")
-                        except Exception as exc:
+                        except (ValueError, TypeError, KeyError) as exc:
                             yield None, jsonl_error(exc, "conversation.model_usage", path=path)
                         else:
                             yield event, None
@@ -892,78 +567,60 @@ class ModelUsageStore:
         if after > base:
             raise ValueError("model usage cursor exceeds canonical ledger")
 
-    # LLM: 完整投影输出精确数字；旧账迁移未完成仅回退该线程，不发布partial总量。
-    #   A08：投影未完整时，持锁只冻结代次与逻辑末端；冻结前缀在双锁之外折叠（同路径并发强读共用单飞锁和上次
-    #   已核代次的前缀结果），回锁核对代次后只折叠末端之后的增量再发布。代次已变、残尾或锁外读失败时按原口径
-    #   在锁内全量重算；坏账、partial 清单照旧抛错，绝不把未覆盖部分当 0。
-    # 函数用途: 读取累计用量，正常热路不再扫描JSONL。
+    # 函数用途: 从单表 model_usage_events（或未切换只读旧账）精确折叠会话累计用量。
     def summary(self, thread_id: str) -> dict[str, Any]:
         normalized = str(thread_id or "").strip()
         if not normalized:
             raise ValueError("thread_id is required")
-        path = self._path(normalized)
-        prefix = None
-        while True:
-            with locked_file_transition(path.with_name(f".{path.name}.append-once")), locked_json_path(path):
-                recover_pending(path)
-                index = self._index(normalized)
-                with index._connection() as conn:
-                    if index.prepare(conn, with_events=False):
-                        with self._cold_guard:
-                            self._cold_summaries.pop(path, None)
-                        return index.summary(conn)
-                identity, end, manifest = self._ledger_generation(path)
-                if prefix is not None:
-                    if not prefix or end is None or prefix[0] != identity or prefix[1] > end:
-                        return self._exact_summary(normalized)
-                    state = prefix[2]
-                    for event in self._exact_events(normalized, after=prefix[1]):
-                        _fold_usage_summary(state, event)
-                    self._publish_cold_summary(path, identity, end, state)
-                    return _usage_summary_result(normalized, state)
-                if end is None:
-                    return self._exact_summary(normalized)
-            prefix = self._cold_summary_prefix(normalized, path, identity, end, manifest)
-
-    # LLM: 单飞锁只串行同一账本的锁外冷算，持有它时绝不获取账本锁；缓存读写只在短守护锁内。结果按代次+末端复用，
-    #   代次不同从头折叠。锁外读失败（可能是并发封段）返回空元组，由回锁轮次按原口径全量重算判定真实坏账。
-    # 函数用途: 在账本双锁之外折叠冻结前缀，并发强读共用同一次计算。
-    def _cold_summary_prefix(self, thread_id, path, identity, end, manifest):
-        flight = self._cold_lock(path)
-        with flight.lock:
-            with self._cold_guard:
-                cached = self._cold_summaries.get(path)
-            if cached is not None and cached[0] == identity and cached[1] <= end:
-                start, state = cached[1], deepcopy(cached[2])
-            else:
-                start, state = 0, _usage_summary_state()
-            try:
-                for event in self._exact_events(thread_id, after=start, until=end, manifest=manifest):
+        if self._resolved_space is not None:
+            owner_root, space = self._resolved_space
+            mode = ensure_space_for_read(
+                owner_root,
+                space,
+                self._directory,
+                scope_fn=_model_usage_scope,
+                identity_fn=_model_usage_identity_payload,
+            )
+            if mode == "empty":
+                return _usage_summary_result(normalized, _usage_summary_state())
+            if mode == "db":
+                state = _usage_summary_state()
+                for event in iter_exact_thread_events_from_db(owner_root, space, normalized):
                     _fold_usage_summary(state, event)
-            except (DataCorruptionError, OSError, ValueError):
-                return ()
-            self._publish_cold_summary(path, identity, end, state)
-            return identity, end, state
+                return _usage_summary_result(normalized, state)
+        return self._exact_summary(normalized)
 
-    # LLM: 只在短守护锁内比较并替换（CAS），持账本锁的调用方也不会等待任何锁外冷算。
-    # 函数用途: 仅当结果比已发布的同代次前缀更新时替换冷汇总缓存（同路径单调前进）。
-    def _publish_cold_summary(self, path, identity, end, state):
-        snapshot = deepcopy(state)
-        with self._cold_guard:
-            cached = self._cold_summaries.get(path)
-            if cached is None or cached[0] != identity or cached[1] < end:
-                self._cold_summaries[path] = (identity, end, snapshot)
+    # 函数用途: 在同一张 model_usage_events 表上按人（跨全部工作区会话空间）汇总全部模型消耗。
+    def owner_summary(self) -> dict[str, Any]:
+        if self._resolved_space is None:
+            raise ValueError("owner_summary requires an owner-scoped usage directory")
+        owner_root, space = self._resolved_space
+        ensure_space_for_read(
+            owner_root,
+            space,
+            self._directory,
+            scope_fn=_model_usage_scope,
+            identity_fn=_model_usage_identity_payload,
+        )
+        state = _usage_summary_state()
+        for event in iter_owner_events_from_db(owner_root):
+            _fold_usage_summary(state, event)
+        purposes = state["calls"].get("purpose_breakdown")
+        return {
+            "schema": "owner_model_usage_summary.v1",
+            "owner_root": str(owner_root),
+            "event_count": state["count"],
+            "provider": dict(state["provider"]),
+            "estimated": dict(state["estimated"]),
+            **_model_usage_projection(state["calls"]),
+            **(
+                {"purpose_breakdown": purposes, "purpose_totals_known": state["known"]}
+                if purposes
+                else {}
+            ),
+        }
 
-    # 函数用途: 取得同一账本路径的进程内单飞锁，路径无人使用时随弱引用回收。
-    def _cold_lock(self, path):
-        with self._cold_guard:
-            flight = self._cold_locks.get(path)
-            if flight is None:
-                flight = self._cold_locks[path] = _ColdSummaryLock()
-            return flight
-
-    # LLM: 原求和口径仅用于未迁移的当前线程，保持未知用途和旧账语义。
-    # 函数用途: 在迁移期间完整重算当前线程数字。
+    # 函数用途: 完整重算当前线程数字（已切换读 model_usage_events，未切换只读态读原文件）。
     def _exact_summary(self, thread_id):
         state = _usage_summary_state()
         for event in self._exact_events(thread_id):

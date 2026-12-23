@@ -1,0 +1,89 @@
+"""退回旧版前，把记在库里的小文件和专用表放回旧版认得的文件里：每个人、网关各有一张登记表，所有导出都从这里走。"""
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+from pathlib import Path
+
+from ..agent.user_space import kept_files
+
+TableExport = tuple[tuple[str, ...], Callable[[Path], list[Path]]]
+
+# 只是定位行、能从小文件重建的表：退回前清空，以后再升级时重建，不留过期的行。
+PERSON_PROJECTIONS = ("ch_delivery_pending", "ch_delivery_meta", "runtime_fact_locators")
+GATEWAY_PROJECTIONS = (
+    "ch_delivery_pending", "ch_delivery_meta", "gw_ingress_entries", "gw_ingress_lanes", "gw_ingress_lane_heads",
+    "gw_ingress_auth", "gw_ingress_correlation", "gw_ingress_quarantine", "gw_ingress_meta",
+)
+
+
+# LLM: 新增旧版没有的表时在这里加一行（表名、导出函数）；漏加的表退回旧版后就看不到了，由 test_fc_kept_export 逐表核对。
+# 函数用途: 列出个人库里的专用表，以及把它们写回旧文件的函数。
+def person_table_exports() -> tuple[TableExport, ...]:
+    from ..agent.conversation.guidance_pending_index import export_guidance_to_files
+    from ..agent.conversation.observation_index import export_observations_to_files
+    from ..agent.observability.task_call_retention import export_task_calls_sqlite_for_rollback
+    from ..agent.user_space.fr_export import export_model_usage
+
+    def call_records(owner_home: Path) -> list[Path]:
+        written = export_task_calls_sqlite_for_rollback(owner_home)
+        return [] if written is None else [written]
+
+    return (
+        (("conversation_guidance_entries", "conversation_guidance_delivered", "conversation_guidance_errors",
+          "conversation_guidance_replies"), export_guidance_to_files),
+        (("conversation_observations", "conversation_observation_acks"), export_observations_to_files),
+        (("telemetry_segments", "telemetry_task_calls", "telemetry_rounds", "telemetry_legacy", "telemetry_pieces",
+          "telemetry_verified", "telemetry_progress"), call_records),
+        (("model_usage_events", "model_usage_legacy_retirements"), export_model_usage),
+    )
+
+
+# LLM: 和个人的登记表同一个规矩：网关库里旧版没有的表，不在这里导出，就要在 GATEWAY_PROJECTIONS 里清空。
+# 函数用途: 列出网关库里的专用表，以及把它们写回旧小库的函数。
+def gateway_table_exports() -> tuple[tuple[tuple[str, ...], Callable[[Path], object]], ...]:
+    from ..agent.gateway_parts.http_handlers import export_status_counts_to_legacy
+    from ..agent.gateway_parts.paths import gateway_paths_from_root
+    from ..agent.gateway_parts.runtime_file_retention import export_terminal_segments_to_legacy
+    from ..agent.owner_activity_index import export_owner_activity_to_legacy, orphan_journal_path
+
+    def owner_activity(gateway_root: Path) -> None:
+        homes = [folder.parent for folder in gateway_root.parents if folder.name == "owners"]
+        if homes:  # 放在自定目录里的网关没有对应的全局索引，旧版启动时自己重建。
+            export_owner_activity_to_legacy(gateway_root, orphan_journal_path(homes[-1]))
+
+    return (
+        (("gw_owner_activity", "gw_deadline_revisions", "gw_orphan_meta", "gw_orphan_changes"), owner_activity),
+        (("gw_status_counts",), lambda root: export_status_counts_to_legacy(gateway_paths_from_root(root))),
+        (("gw_seg_files", "gw_seg_tails", "gw_seg_scan", "gw_seg_policy", "gw_seg_cohort"),
+         lambda root: export_terminal_segments_to_legacy(gateway_paths_from_root(root))),
+    )
+
+
+# 函数用途: 清空一处库里能重建的定位表；没建过的表跳过。
+def _forget_projections(root: Path, scope: str, tables: Iterable[str]) -> None:
+    if not kept_files.db_path_for_root(root, scope).exists():
+        return
+    with kept_files.transaction(root, scope=scope, durable=True) as conn:
+        present = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        for table in tables:
+            if table in present:
+                conn.execute(f"DELETE FROM {table}")
+    kept_files.close_connections(root, scope=scope)
+
+
+# LLM: 定位表和专用表在前，小文件表最后导：它在最后一步才擦掉全部“已进库”标记，中途被杀时剩下的下次还会导。
+# 函数用途: 导出一个人的全部内容，返回写回的文件。
+def export_person(owner_home: Path) -> list[Path]:
+    _forget_projections(owner_home, "user", PERSON_PROJECTIONS)
+    written = [path for _tables, export in person_table_exports() for path in export(owner_home)]
+    return [*written, *kept_files.export_all(owner_home, scope="user")]
+
+
+# 函数用途: 导出网关自己的全部内容，返回写回的文件。
+def export_gateway(gateway_root: Path) -> list[Path]:
+    if kept_files.db_path_for_root(gateway_root, "gateway").exists():
+        for tables, export in gateway_table_exports():
+            export(gateway_root)
+            _forget_projections(gateway_root, "gateway", tables)
+    _forget_projections(gateway_root, "gateway", GATEWAY_PROJECTIONS)
+    return kept_files.export_all(gateway_root, scope="gateway")

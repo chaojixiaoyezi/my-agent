@@ -687,7 +687,7 @@ class ReadView:
                     current = entry.snapshot = ViewSnapshot(
                         encoded=encoded, owner=entry.owner, generation=generation, applied_seq=seq, published_at=time.time(),
                         built_monotonic=started, published_monotonic=time.monotonic(), coverage=str(coverage or "complete"), stamp=stamp)
-                    if export and self.export_dir is not None and changed and current.coverage == "complete":
+                    if export and self._has_export_target() and changed and current.coverage == "complete":
                         self._dirty[entry.key] = None
                 if attempt >= entry.last_outcome:
                     entry.last_outcome = attempt
@@ -804,6 +804,9 @@ class ReadView:
                     if not completed and current is not None and current.snapshot is not None:
                         if current.snapshot.coverage == "complete":
                             self._dirty[key] = None
+
+    def _has_export_target(self) -> bool:
+        return self.export_dir is not None
 
     # 函数用途: 计算某 scope 的导出文件路径。
     def _export_path(self, scope: str, *, owner: str = "") -> Path | None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import replace
@@ -15,7 +16,13 @@ from ..gateway_parts.io import (
 )
 from ..runtime_errors import DataCorruptionError
 from .models import GuidanceEntry, MessageLogEntry
-from .store_guidance_ledger import GuidanceLedger
+from .store_guidance_ledger import (
+    GuidanceLedger,
+    _kept_files,
+    list_kept_or_dir_json_paths,
+    note_storage_guidance_mutation,
+    storage_has_turn_or_batch_rows,
+)
 from .store_guidance_submission import GuidanceSubmissions
 
 
@@ -38,6 +45,7 @@ class GuidanceAcknowledgements:
         self.storage = ledger.storage
         self.submissions = submissions
         self._append_message_once = append_message_once
+        self._tx_local = threading.local()
 
     # LLM: GuidanceAcknowledgements：模型成功后先原子提交确认批次，再修回执和消息投影；精确回合及 provider 身份不可省略。
     # 函数用途: 模型确认收到整批补充消息后，原子提交批次并把每条回执补齐为已消费。
@@ -112,11 +120,29 @@ class GuidanceAcknowledgements:
                     raise DataCorruptionError("conversation guidance ack batch conflicts")
                 batch = dict(report.payload)
                 committed_at = float(batch.get("committed_at") or committed_at)
+                self._apply_locked(batch)
+                self.ledger.mark_delivered(guidance_ids, now=committed_at)
             else:
                 self._validate_locked(batch)
+                kept = _kept_files()
+                batch_ref = kept.active_ref(batch_path)
+                if batch_ref is not None:
+                    entries_to_project: list[GuidanceEntry] = []
+                    self._tx_local.project_out = entries_to_project
+                    try:
+                        with kept.transaction(batch_ref.root, scope="user", durable=True):
+                            write_json_file_atomic(batch_path, batch)
+                            self._apply_locked(batch)
+                            self.ledger.mark_delivered(guidance_ids, now=committed_at)
+                    finally:
+                        self._tx_local.project_out = None
+                    note_storage_guidance_mutation(self.storage)
+                    for entry in entries_to_project:
+                        self.project_transcript(entry)
+                    return guidance_ids
                 write_json_file_atomic(batch_path, batch)
-            self._apply_locked(batch)
-        self.ledger.mark_delivered(guidance_ids, now=committed_at)
+                self._apply_locked(batch)
+                self.ledger.mark_delivered(guidance_ids, now=committed_at)
         return guidance_ids
 
     # LLM: GuidanceAcknowledgements：调用方持回合锁；逐条核对消息、幂等键和已提交状态，禁止提交一份不可修复的确认批次。
@@ -154,13 +180,13 @@ class GuidanceAcknowledgements:
     # 函数用途: 把一份已校验的模型确认批次补写到各条 guidance 回执。
     def _apply_locked(self, batch: dict[str, Any]) -> None:
         self._validate_locked(batch)
+        project_out = self._tx_local.__dict__.get("project_out")
         for item in batch.get("items", []):
             key = str(item.get("dedupe_key") or "").strip()
             if not key:
                 continue
             receipt_path = self.storage.guidance_dedupe_path(key)
-            transition = receipt_path.with_name(f".{receipt_path.name}.transition")
-            with locked_file_transition(transition):
+            with self.ledger.receipt_guard(receipt_path):
                 receipt = self.ledger.read_receipt(receipt_path)
                 from .guidance_reply_obligations import register
 
@@ -170,7 +196,10 @@ class GuidanceAcknowledgements:
                 if receipt.status != "consumed":
                     receipt = replace(receipt, status="consumed", updated_at=time.time())
                     self.ledger.write_receipt(receipt_path, receipt.to_dict(), writer=write_json_file_atomic)
-                self.project_transcript(receipt.entry)
+                if project_out is not None:
+                    project_out.append(receipt.entry)
+                else:
+                    self.project_transcript(receipt.entry)
 
     # LLM: GuidanceAcknowledgements：只由已消费回执投影消息；沿 guidance ID 幂等追加原 transcript，失败返回 False 保留恢复路径。
     # LLM: 只投影原已校验媒体小引用，不在 transcript 存图片字节或引入第二份消费账本。
@@ -225,9 +254,11 @@ class GuidanceAcknowledgements:
     # LLM: GuidanceAcknowledgements：终态结算持回合锁调用；先修已提交确认批次，再允许拒绝 pending，避免崩溃后错误退回状态。
     # 函数用途: 修复精确回合中已提交但尚未逐条落完的模型确认批次，返回损坏批次数。
     def repair_locked(self, turn_id: str) -> int:
+        if not storage_has_turn_or_batch_rows(self.storage):
+            return 0
         turn_digest = hashlib.sha256(turn_id.encode("utf-8")).hexdigest()
         errors = 0
-        for path in sorted((self.storage.guidance_ack_batches_dir / turn_digest).glob("*.json")):
+        for path in list_kept_or_dir_json_paths(self.storage.guidance_ack_batches_dir / turn_digest):
             try:
                 report = read_json_file_report(path, context="conversation.guidance_ack_batch.read")
                 payload = report.payload

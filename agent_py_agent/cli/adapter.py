@@ -269,7 +269,10 @@ def _ensure_service_logging() -> None:
 # LLM: 先核对 Gateway 客户端凭据并清理遗留停止标记，再起通道/PID/状态；配置 token 优先；开关开且凭据失败时不启动无凭据客户端。
 # 函数用途: 在原适配器生命周期入口绑定宿主凭据并运行通道服务，不把秘密传给子进程或状态。
 def _run_adapter_foreground(agent, options: AdapterOptions, gpaths) -> int:
+    from ..agent.user_space import kept_files
+
     _ensure_service_logging()
+    kept_files.enable_gateway_on_startup(Path(gpaths.root))
     manager = ChannelManager(
         gateway_port=agent.config.gateway_port,
         delivery_state_dir=Path(gpaths.root) / "channel-delivery",

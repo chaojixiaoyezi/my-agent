@@ -32,8 +32,11 @@ from ..io.sqlite_scope import sqlite_owner_lane
 from ..local_storage.cold_segment_engine import file_stamp, unlink_verified_leaf
 from ..local_storage.segment_store import SegmentStore
 from ..local_storage.stream_frames import SegmentError, SegmentRecord
+from . import kept_files
 from . import owner_state as k0
+from .context_bundle_rendering import render_markdown_bundle
 from .home_layout import safe_task_slug
+from .kept_file_families import FAMILIES
 from .turn_file_source import LooseFirstTurnFile
 
 # 每轮上下文包与运行事实结算后，再等多久才由 owner 维护打包进本户月段并删除原件及其锁。
@@ -76,22 +79,67 @@ class TurnFile:
         return str(self.path)
 
 
+def _read_kept_turn_file(path: Path) -> TurnFile | None:
+    from .kept_file_families import resolve_kept_path
+
+    ref = resolve_kept_path(path)
+    if ref is not None and kept_files.is_family_marked(ref.root, ref.family):
+        hit = kept_files.read_with_stat(path)
+        if hit is not None:
+            return TurnFile(path, hit[0], hit[1].st_mtime_ns, 0o600, False)
+        return None
+    if path.suffix == ".md":
+        located = _locate(path)
+        if located is not None and located[0] == BUNDLE_STREAM:
+            json_sibling = path.with_suffix(".json")
+            sibling_ref = resolve_kept_path(json_sibling)
+            if sibling_ref is not None and kept_files.is_family_marked(sibling_ref.root, sibling_ref.family):
+                hit = kept_files.read_with_stat(json_sibling)
+                if hit is not None:
+                    bundle = json.loads(hit[0].decode("utf-8"))
+                    if not isinstance(bundle, dict):
+                        raise ValueError("turn_json_not_object")
+                    md_bytes = render_markdown_bundle(bundle, json_path=str(json_sibling)).encode("utf-8")
+                    return TurnFile(path, md_bytes, hit[1].st_mtime_ns, 0o600, False)
+    return None
+
+
 def _current_packed_turn_file(path):
     return read_packed_turn_file(path)
 
 
 class TurnFileSource(LooseFirstTurnFile):
-    """保留原构造口和读者；即使先构造，也只在散件缺失时查找打包原件。"""
+    """保留原构造口和读者；数据库行优先，其次磁盘散件，缺失才查找老月段。"""
 
     __slots__ = ()
 
     def __init__(self, path: str | Path):
         super().__init__(path, _current_packed_turn_file)
 
+    def read_bytes(self) -> bytes:
+        kept_hit = _read_kept_turn_file(self.path)
+        if kept_hit is not None:
+            return kept_hit.data
+        return super().read_bytes()
+
+    def exists(self) -> bool:
+        if _read_kept_turn_file(self.path) is not None:
+            return True
+        return super().exists()
+
+    def mtime_ns(self) -> int:
+        kept_hit = _read_kept_turn_file(self.path)
+        if kept_hit is not None:
+            return kept_hit.mtime_ns
+        return super().mtime_ns()
+
 
 def read_turn_file(path: str | Path) -> TurnFile | None:
-    """D/F 唯一读口：原件在读原件，否则读最新打包件；都没有返回 None，打包件坏抛 OSError。"""
+    """D/F 唯一读口：数据库行或原件在则直接读，否则读老月段打包件；都没有返回 None，打包件坏抛 OSError。"""
     path = Path(path)
+    kept_hit = _read_kept_turn_file(path)
+    if kept_hit is not None:
+        return kept_hit
     try:
         with open(path, "rb") as handle:
             info = os.fstat(handle.fileno())
@@ -116,23 +164,23 @@ def parse_revision(revision: str) -> tuple[int, int, str] | None:
 
 
 def read_packed_turn_file(path: str | Path) -> TurnFile | None:
-    """只读本户 owner_state 快照里同一相对路径最新的打包版本；没有返回 None，打包件坏抛 OSError。"""
+    """原件缺失回退读口：数据库行已在库里则直接返回，否则读本户老月段；都没有返回 None。"""
     return read_packed_turn_files((path,)).get(Path(path))
 
 
 def read_packed_turn_files(paths) -> dict[Path, TurnFile]:
-    """同户同流的几个路径只开一次 owner_state；只返回找到的。
-
-    原目录已不在（事实目录已按期退休、或从未有过该日目录）或本户从未打包过该流时只多一两次
-    stat。找到分片目录时只在已核实的物理户见证及同一纪元的只读快照内读取。
-    """
+    """同户同流的几个路径只开一次 owner_state；已在 runtime.db 的行直接返回，老月段照旧可读。"""
     groups: dict[tuple[str, Path], list[tuple[Path, str]]] = {}
+    found: dict[Path, TurnFile] = {}
     for path in map(Path, paths):
+        kept_hit = _read_kept_turn_file(path)
+        if kept_hit is not None and not path.is_file():
+            found[path] = kept_hit
+            continue
         located = _locate(path)
         if (located is not None and os.path.isdir(located[1] / _SEGMENT_ROOT / "segments" / located[0])
                 and path.parent.is_dir()):
             groups.setdefault(located[:2], []).append((path, located[2]))
-    found: dict[Path, TurnFile] = {}
     for (stream, root), items in groups.items():
         found.update(_read_packed(stream, root, items))
     return found
@@ -653,6 +701,26 @@ def pack_turn_files_slice(home, prior: dict, *, now: float) -> dict:
 
     def rest_for(seconds: float, reason: str, receipt: dict) -> dict:
         return {**cursor, "resume_at": now + seconds, "pending": False, "reason": reason, **receipt}
+
+    bundle_kept = kept_files.is_family_marked(root, FAMILIES["user_context_bundle"])
+    fact_kept = kept_files.is_family_marked(root, FAMILIES["user_runtime_fact_task"])
+    if (
+        (bundle_kept or not root.joinpath(*_BUNDLE_PARTS).is_dir())
+        and (fact_kept or not root.joinpath(*_FACT_PARTS).is_dir())
+        and not root.joinpath(*_BUNDLE_PARTS).is_dir()
+        and not root.joinpath(*_FACT_PARTS).is_dir()
+    ):
+        # 新回合行已经在 runtime.db 里，不再打包成月段；磁盘也没有遗留散件目录时直接休眠。
+        return {
+            **({"activated_ns": cursor["activated_ns"]} if "activated_ns" in cursor else {}),
+            "resume_at": now + TURN_FILE_PACK_GRACE_SECONDS,
+            "pending": False,
+            "packed": 0,
+            "bytes": 0,
+            "locks": 0,
+            "locks_kept": 0,
+            "kept": 0,
+        }
 
     held = _held_task_ids(home)
     if held is None:

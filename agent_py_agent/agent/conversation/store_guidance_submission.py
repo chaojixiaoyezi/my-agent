@@ -17,7 +17,13 @@ from ..gateway_parts.io import (
 )
 from ..runtime_errors import DataCorruptionError
 from .models import GuidanceEntry
-from .store_guidance_ledger import GuidanceLedger
+from .store_guidance_ledger import (
+    GuidanceLedger,
+    _kept_files,
+    list_kept_or_dir_json_paths,
+    note_storage_guidance_mutation,
+    storage_has_turn_or_batch_rows,
+)
 
 
 # LLM: 维护模型提交批次；保持回合锁先于回执锁、批次先提交后投影，修改须核对提交与重试测试。
@@ -109,8 +115,18 @@ class GuidanceSubmissions:
                 self._validate_locked(batch, allow_projected=False)
                 if accepting is not None and not accepting():
                     return ()
-                write_json_file_atomic(batch_path, batch)
-            self.apply_locked(batch)
+                kept = _kept_files()
+                batch_ref = kept.active_ref(batch_path)
+                if batch_ref is not None:
+                    with kept.transaction(batch_ref.root, scope="user", durable=True):
+                        write_json_file_atomic(batch_path, batch)
+                        self.apply_locked(batch)
+                    note_storage_guidance_mutation(self.storage)
+                else:
+                    write_json_file_atomic(batch_path, batch)
+                    self.apply_locked(batch)
+            if report.payload:
+                self.apply_locked(batch)
             if commit is not None and not commit():
                 # 本次物理调用确定未获发送资格。在释放邮箱锁前退回原批次，避免重试看到旧提交。
                 self._reject_locked(batch_path, batch)
@@ -155,8 +171,7 @@ class GuidanceSubmissions:
                 if not dedupe_key:
                     continue
                 receipt_path = self.storage.guidance_dedupe_path(dedupe_key)
-                transition = receipt_path.with_name(f".{receipt_path.name}.transition")
-                with locked_file_transition(transition):
+                with self.ledger.receipt_guard(receipt_path):
                     receipt = self.ledger.read_receipt(receipt_path)
                     receipt_metadata = (
                         receipt.entry.metadata
@@ -192,6 +207,17 @@ class GuidanceSubmissions:
         return tuple(restored)
 
     def _reject_locked(self, batch_path: Path, batch: dict[str, Any]) -> None:
+        kept = _kept_files()
+        batch_ref = kept.active_ref(batch_path)
+        if batch_ref is not None:
+            with kept.transaction(batch_ref.root, scope="user", durable=True):
+                if str(batch.get("status") or "") == "submitted":
+                    batch["status"] = "rejected"
+                    batch["rejected_at"] = time.time()
+                    write_json_file_atomic(batch_path, batch)
+                self.apply_locked(batch)
+            note_storage_guidance_mutation(self.storage)
+            return
         if str(batch.get("status") or "") == "submitted":
             batch["status"] = "rejected"
             batch["rejected_at"] = time.time()
@@ -249,8 +275,7 @@ class GuidanceSubmissions:
             if not key:
                 continue
             receipt_path = self.storage.guidance_dedupe_path(key)
-            transition = receipt_path.with_name(f".{receipt_path.name}.transition")
-            with locked_file_transition(transition):
+            with self.ledger.receipt_guard(receipt_path):
                 receipt = self.ledger.read_receipt(receipt_path)
                 if receipt.status in {"consumed", "rejected"}:
                     continue
@@ -286,10 +311,12 @@ class GuidanceSubmissions:
     # LLM: GuidanceSubmissions：调用方持回合锁；按原提交次序修批次后才能解释回执，坏批次计数且不影响其它回合。
     # 函数用途: 修复精确回合的模型提交批次投影，并返回发现的损坏批次数。
     def repair_locked(self, turn_id: str) -> int:
+        if not storage_has_turn_or_batch_rows(self.storage):
+            return 0
         turn_digest = hashlib.sha256(turn_id.encode("utf-8")).hexdigest()
         errors = 0
         batches: list[dict[str, Any]] = []
-        for path in sorted((self.storage.guidance_submission_batches_dir / turn_digest).glob("*.json")):
+        for path in list_kept_or_dir_json_paths(self.storage.guidance_submission_batches_dir / turn_digest):
             report = read_json_file_report(
                 path,
                 context="conversation.guidance_submission_batch.repair",

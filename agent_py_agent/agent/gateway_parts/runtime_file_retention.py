@@ -804,18 +804,26 @@ class _TerminalLooseQueue:
 _MAX_BODY = _DEFAULT_BYTES
 _MAX_FRAME = 2 * _MAX_BODY
 _ROW = ("SELECT segment,offset,length,sha256,original_relpath,packed_at,is_legacy "
-        "FROM files WHERE directory=? AND name=?")
-_SCHEMA = (
+        "FROM gw_seg_files WHERE directory=? AND name=?")
+_GW_SEG_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS gw_seg_files(directory TEXT,name TEXT,segment TEXT,offset INTEGER,length INTEGER,"
+    "sha256 TEXT,original_relpath TEXT,packed_at REAL,is_legacy INTEGER,PRIMARY KEY(directory,name))",
+    "CREATE TABLE IF NOT EXISTS gw_seg_tails(bucket TEXT PRIMARY KEY,segment TEXT,size INTEGER)",
+    "CREATE TABLE IF NOT EXISTS gw_seg_scan(id INTEGER PRIMARY KEY,state TEXT)",
+    "CREATE TABLE IF NOT EXISTS gw_seg_policy(id INTEGER PRIMARY KEY,period TEXT,max_bytes INTEGER)",
+    "CREATE TABLE IF NOT EXISTS gw_seg_cohort(name TEXT PRIMARY KEY,completed_at REAL NOT NULL,stream_only INTEGER NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS gw_seg_cohort_due ON gw_seg_cohort(stream_only,completed_at,name)",
+)
+_LEGACY_SEG_SCHEMA = (
     "CREATE TABLE IF NOT EXISTS files(directory TEXT,name TEXT,segment TEXT,offset INTEGER,length INTEGER,"
     "sha256 TEXT,original_relpath TEXT,packed_at REAL,is_legacy INTEGER,PRIMARY KEY(directory,name)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS tails(bucket TEXT PRIMARY KEY,segment TEXT,size INTEGER)",
     "CREATE TABLE IF NOT EXISTS scan(id INTEGER PRIMARY KEY,state TEXT)",
     "CREATE TABLE IF NOT EXISTS policy(id INTEGER PRIMARY KEY,period TEXT,max_bytes INTEGER)",
+    "CREATE TABLE IF NOT EXISTS terminal_cohort(name TEXT PRIMARY KEY,completed_at REAL NOT NULL,stream_only INTEGER NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS terminal_cohort_due ON terminal_cohort(stream_only,completed_at,name)",
 )
-_COHORT_SCHEMA = (
-    "CREATE TABLE terminal_cohort(name TEXT PRIMARY KEY,completed_at REAL NOT NULL,stream_only INTEGER NOT NULL)",
-    "CREATE INDEX terminal_cohort_due ON terminal_cohort(stream_only,completed_at,name)",
-)
+_GW_SEG_READY_ROOTS: set[Path] = set()
 
 
 def _key(directory, name):
@@ -909,91 +917,203 @@ def _set_aside_damaged_segment_index(paths, index, error):
             _set_aside_damaged_projection(index, parent, _regular_identity(index, require_owner=True), error)
 
 
+class _GatewaySegHandle:
+    """将终态段索引的短写事务与池化读连接委托给 gateway_state.sqlite3。"""
+
+    def __init__(self, root: Path):
+        self._root = root
+        self._txn_cm = None
+        self._active_conn: sqlite3.Connection | None = None
+
+    def __enter__(self):
+        from ..user_space import kept_files
+
+        self._txn_cm = kept_files.transaction(self._root, scope="gateway", durable=True)
+        self._active_conn = self._txn_cm.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        cm, self._txn_cm, self._active_conn = self._txn_cm, None, None
+        if cm is not None:
+            return cm.__exit__(exc_type, exc, tb)
+        return False
+
+    def execute(self, sql: str, params=()):
+        if self._active_conn is not None:
+            return self._active_conn.execute(sql, params)
+        from ..user_space import kept_files
+
+        with kept_files._borrow_read_connection(self._root, "gateway") as conn:
+            return _MaterializedCursor(conn.execute(sql, params).fetchall())
+
+    def executemany(self, sql: str, seq):
+        if self._active_conn is not None:
+            return self._active_conn.executemany(sql, seq)
+        raise RuntimeError("gateway_segment_executemany_requires_transaction")
+
+
+class _MaterializedCursor:
+    def __init__(self, rows: list):
+        self._rows = rows
+        self._pos = 0
+
+    def fetchone(self):
+        if self._pos < len(self._rows):
+            row = self._rows[self._pos]
+            self._pos += 1
+            return row
+        return None
+
+    def fetchall(self):
+        rest = self._rows[self._pos:]
+        self._pos = len(self._rows)
+        return rest
+
+
+def _unlink_legacy_segment_index(index: Path) -> None:
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        Path(f"{index}{suffix}").unlink(missing_ok=True)
+
+
+def _migrate_legacy_segment_index(paths: GatewayPaths) -> None:
+    """单次 durable 事务把旧 archive/terminal-segments.sqlite3 迁入 gateway_state.sqlite3，提交后再删旧文件。"""
+    from ..user_space import kept_files
+
+    index = paths.root / "archive" / _INDEX
+    try:
+        st = index.lstat()
+    # absent: 旧 archive/terminal-segments.sqlite3 不存在，无需迁移。
+    except FileNotFoundError:
+        return
+    if st.st_size == 0:
+        _set_aside_damaged_segment_index(paths, index, ValueError("preexisting_empty_segment_index"))
+        _unlink_legacy_segment_index(index)
+        return
+    files_rows, tails_rows, scan_rows, policy_rows, cohort_rows = [], [], [], [], []
+    try:
+        with closing(sqlite3.connect(str(index), timeout=_ARCHIVE_INDEX_LOCK_WAIT_SECONDS)) as src:
+            tables = {row[0] for row in src.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "files" in tables:
+                files_rows = src.execute(
+                    "SELECT directory,name,segment,offset,length,sha256,original_relpath,packed_at,is_legacy FROM files"
+                ).fetchall()
+            if "tails" in tables:
+                tails_rows = src.execute("SELECT bucket,segment,size FROM tails").fetchall()
+            if "scan" in tables:
+                scan_rows = src.execute("SELECT id,state FROM scan").fetchall()
+            if "policy" in tables:
+                policy_rows = src.execute("SELECT id,period,max_bytes FROM policy").fetchall()
+            if "terminal_cohort" in tables:
+                cohort_rows = src.execute("SELECT name,completed_at,stream_only FROM terminal_cohort").fetchall()
+    except sqlite3.DatabaseError as exc:
+        _set_aside_damaged_segment_index(paths, index, exc)
+        _unlink_legacy_segment_index(index)
+        return
+    with kept_files.transaction(paths.root, scope="gateway", durable=True) as db:
+        for statement in _GW_SEG_SCHEMA:
+            db.execute(statement)
+        if files_rows:
+            db.executemany("INSERT OR IGNORE INTO gw_seg_files VALUES(?,?,?,?,?,?,?,?,?)", files_rows)
+        if tails_rows:
+            db.executemany("INSERT OR IGNORE INTO gw_seg_tails VALUES(?,?,?)", tails_rows)
+        if scan_rows:
+            db.executemany("INSERT OR IGNORE INTO gw_seg_scan VALUES(?,?)", scan_rows)
+        if policy_rows:
+            db.executemany("INSERT OR IGNORE INTO gw_seg_policy VALUES(?,?,?)", policy_rows)
+        if cohort_rows:
+            db.executemany("INSERT OR IGNORE INTO gw_seg_cohort VALUES(?,?,?)", cohort_rows)
+    _unlink_legacy_segment_index(index)
+
+
+def _ensure_gw_seg_ready(paths: GatewayPaths) -> None:
+    from ..user_space import kept_files
+
+    root_key = Path(os.path.realpath(paths.root))
+    legacy_index = paths.root / "archive" / _INDEX
+    if _present(legacy_index):
+        _migrate_legacy_segment_index(paths)
+    with _terminal_loose_roots_lock:
+        if root_key in _GW_SEG_READY_ROOTS:
+            return
+    with kept_files.transaction(paths.root, scope="gateway", durable=True) as db:
+        for statement in _GW_SEG_SCHEMA:
+            db.execute(statement)
+        has_scan = db.execute("SELECT 1 FROM gw_seg_scan WHERE id=1").fetchone() is not None
+        has_files = db.execute("SELECT 1 FROM gw_seg_files LIMIT 1").fetchone() is not None
+        if not has_scan:
+            seed_after = None
+            if not has_files and _present(paths.root / "archive" / "segments"):
+                seed_after = ""  # 重新登记过的终态也要重新排进保留期清理
+                restored = db.executemany(
+                    "INSERT OR REPLACE INTO gw_seg_files VALUES(?,?,?,?,?,?,?,?,?)", _archived_rows(paths)
+                ).rowcount
+                logger.warning(
+                    "GATEWAY_SEGMENT_INDEX_REBUILT path=%s records=%s",
+                    kept_files.db_path_for_root(paths.root, "gateway"),
+                    max(restored, 0),
+                )
+            db.execute("INSERT OR IGNORE INTO gw_seg_scan VALUES(1,?)", (json.dumps({"seed_after": seed_after}),))
+    with _terminal_loose_roots_lock:
+        _GW_SEG_READY_ROOTS.add(root_key)
+
+
 @contextmanager
 def _segment_index(paths, *, write=False, deadline=None, wait_for_index: bool = False):
-    index = paths.root / "archive" / _INDEX
+    from ..user_space import kept_files
+
     check_io_deadline(deadline)
+    gw_db = kept_files.db_path_for_root(paths.root, "gateway")
+    legacy_index = paths.root / "archive" / _INDEX
     if not write:
-        archived = _present(index.parent / "segments")
-        try:
-            index_size = index.lstat().st_size
-        # absent: 文件不存在才按未建索引处理；有旧段仍重建，其他读取错误照常上抛。
-        except FileNotFoundError:
-            index_size = None
-        if not archived and index_size is None:
+        archived = _present(paths.root / "archive" / "segments")
+        has_legacy = _present(legacy_index)
+        has_gw = os.path.exists(gw_db)
+        if not archived and not has_legacy and not has_gw:
             yield None
             return
         try:
-            if archived and index_size in (None, 0):
-                with _segment_index(paths, write=True):
-                    pass
-            with sqlite_lane_read_scope(), _archive_index_connection(
-                index, readonly_sqlite_connection, deadline=deadline, wait_for_index=wait_for_index,
-            ) as db:
+            if has_legacy or (archived and not has_gw):
+                _ensure_gw_seg_ready(paths)
+            with kept_files._borrow_read_connection(paths.root, "gateway") as db:
+                if archived:
+                    has_table = db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gw_seg_files'"
+                    ).fetchone()
+                    has_rows = (has_table is not None
+                                and db.execute("SELECT 1 FROM gw_seg_files LIMIT 1").fetchone() is not None)
+                    if not has_rows:
+                        need_rebuild = True
+                    else:
+                        need_rebuild = False
+                else:
+                    need_rebuild = False
+                if not need_rebuild:
+                    yield db
+                    check_io_deadline(deadline)
+                    return
+            with _terminal_loose_roots_lock:
+                _GW_SEG_READY_ROOTS.discard(Path(os.path.realpath(paths.root)))
+            _ensure_gw_seg_ready(paths)
+            with kept_files._borrow_read_connection(paths.root, "gateway") as db:
                 yield db
         except sqlite3.Error as exc:
-            code = getattr(exc, "sqlite_errorcode", 0) & 0xff
-            if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            if (exc.sqlite_errorcode & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
                 raise BlockingIOError("gateway_terminal_segment_index_busy") from exc
-            _set_aside_damaged_segment_index(paths, index, exc)
             raise DataCorruptionError("gateway_terminal_segment_index_unreadable") from exc
-        # 有界忙等分支不把截止交给只读连接，读完仍按调用方截止复核。
         check_io_deadline(deadline)
         return
     os.close(open_directory_beneath(paths.root, ("archive",), create=True, require_dir_fd=True))
-    with projection_writer_directory(index, read_only=True, require_private_directory=False) as (
-            parent, verify, before_open):
-        _verify_sidefiles(index, transient_unlinked=True)
-        identity = _regular_identity(index, require_owner=True)
-        if identity is None:
-            ensure_private_projection_birth(index, parent_fd=parent)
-            identity = _regular_identity(index, require_owner=True)
-        timeout = (max(0, min(_ARCHIVE_INDEX_LOCK_WAIT_SECONDS, deadline - time.monotonic()))
-                   if deadline is not None else _ARCHIVE_INDEX_LOCK_WAIT_SECONDS)
-        writer = (projection_writer_lease(index, timeout=timeout, opener=_segment_index, before_open=before_open)
-                  if os.name == "posix" else closing(connect_projection_sqlite(index, timeout=timeout, budgeted=True)))
-        with writer as db:
-            verify()
-            if not identity or _regular_identity(index, require_owner=True) != identity:
-                raise DataCorruptionError("gateway_terminal_segment_index_replaced")
-            db.execute("PRAGMA synchronous=FULL")
-            db.execute("PRAGMA fullfsync=ON")
-            db.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
-            try:
-                version = db.execute("PRAGMA user_version").fetchone()[0]
-            except sqlite3.DatabaseError as exc:
-                _set_aside_damaged_segment_index(paths, index, exc)
-                raise
-            if version in (0, 1):
-                if version == 0:
-                    db.execute("PRAGMA auto_vacuum=INCREMENTAL")
-                with db:
-                    db.execute("BEGIN IMMEDIATE")
-                    version = db.execute("PRAGMA user_version").fetchone()[0]
-                    seed_after = None
-                    if version == 0:
-                        for statement in _SCHEMA:
-                            db.execute(statement)
-                        if _present(index.parent / "segments"):
-                            seed_after = ""  # 重新登记过的终态也要重新排进保留期清理
-                            restored = db.executemany(
-                                "INSERT OR REPLACE INTO files VALUES(?,?,?,?,?,?,?,?,?)", _archived_rows(paths)).rowcount
-                            logger.warning("GATEWAY_SEGMENT_INDEX_REBUILT path=%s records=%s", index, max(restored, 0))
-                    if version in (0, 1):
-                        for statement in _COHORT_SCHEMA:
-                            db.execute(statement)
-                        if version == 0:
-                            db.execute("INSERT INTO scan VALUES(1,?)", (json.dumps({"seed_after": seed_after}),))
-                        db.execute("PRAGMA user_version=2")
-                        version = 2
-            if version != 2:
-                raise DataCorruptionError("gateway_terminal_segment_index_schema")
-            yield db
-            verify()
+    try:
+        _ensure_gw_seg_ready(paths)
+        yield _GatewaySegHandle(paths.root)
+    except sqlite3.Error as exc:
+        if (exc.sqlite_errorcode & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise BlockingIOError("gateway_terminal_segment_index_busy") from exc
+        raise
 
 
 def _segment_lookup(paths, db, query, params=()):
-    """首次建库在建表之前已发表空文件。只在没有表、代次和段时认作尚未启用。"""
+    """未建终态段表且无旧段时认作尚未启用，避免干扰共享库其他表。"""
     if db is None:
         return None
     try:
@@ -1001,12 +1121,49 @@ def _segment_lookup(paths, db, query, params=()):
     except sqlite3.OperationalError as exc:
         if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_ERROR:
             raise
-        if (db.execute("PRAGMA user_version").fetchone() == (0,)
-                and db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None
+        if (db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gw_seg_files'").fetchone() is None
                 and not _present(paths.root / "archive" / "segments")):
             return None
-        # 检查期间首个建表事务可能已经提交。重读一次，实际的缺表/损坏仍按原异常上报。
         return db.execute(query, params).fetchone()
+
+
+def export_terminal_segments_to_legacy(paths: GatewayPaths) -> int:
+    """将 gateway_state.sqlite3 中的 gw_seg_* 表导出为旧版 archive/terminal-segments.sqlite3（供回滚读回）。"""
+    from ..user_space import kept_files
+
+    gw_db = kept_files.db_path_for_root(paths.root, "gateway")
+    if not os.path.exists(gw_db):
+        return 0
+    with kept_files._borrow_read_connection(paths.root, "gateway") as src:
+        tables = {row[0] for row in src.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "gw_seg_files" not in tables:
+            return 0
+        files_rows = src.execute(
+            "SELECT directory,name,segment,offset,length,sha256,original_relpath,packed_at,is_legacy FROM gw_seg_files"
+        ).fetchall()
+        tails_rows = src.execute("SELECT bucket,segment,size FROM gw_seg_tails").fetchall() if "gw_seg_tails" in tables else []
+        scan_rows = src.execute("SELECT id,state FROM gw_seg_scan").fetchall() if "gw_seg_scan" in tables else []
+        policy_rows = src.execute("SELECT id,period,max_bytes FROM gw_seg_policy").fetchall() if "gw_seg_policy" in tables else []
+        cohort_rows = src.execute("SELECT name,completed_at,stream_only FROM gw_seg_cohort").fetchall() if "gw_seg_cohort" in tables else []
+    target = paths.root / "archive" / _INDEX
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _unlink_legacy_segment_index(target)
+    with closing(sqlite3.connect(str(target), timeout=_ARCHIVE_INDEX_LOCK_WAIT_SECONDS)) as dst:
+        with dst:
+            for stmt in _LEGACY_SEG_SCHEMA:
+                dst.execute(stmt)
+            if files_rows:
+                dst.executemany("INSERT OR REPLACE INTO files VALUES(?,?,?,?,?,?,?,?,?)", files_rows)
+            if tails_rows:
+                dst.executemany("INSERT OR REPLACE INTO tails VALUES(?,?,?)", tails_rows)
+            if scan_rows:
+                dst.executemany("INSERT OR REPLACE INTO scan VALUES(?,?)", scan_rows)
+            if policy_rows:
+                dst.executemany("INSERT OR REPLACE INTO policy VALUES(?,?,?)", policy_rows)
+            if cohort_rows:
+                dst.executemany("INSERT OR REPLACE INTO terminal_cohort VALUES(?,?,?)", cohort_rows)
+            dst.execute("PRAGMA user_version=2")
+    return len(files_rows)
 
 
 def gateway_terminal_packing_policy(paths, *, deadline=None):
@@ -1016,7 +1173,7 @@ def gateway_terminal_packing_policy(paths, *, deadline=None):
     if kept_files.is_enabled(paths.root, scope="gateway"):
         return None
     with _segment_index(paths, deadline=deadline) as db:
-        return _segment_lookup(paths, db, "SELECT period,max_bytes FROM policy WHERE id=1")
+        return _segment_lookup(paths, db, "SELECT period,max_bytes FROM gw_seg_policy WHERE id=1")
 
 
 def _release_terminal_loose_root(root, queue):
@@ -1055,7 +1212,7 @@ def start_gateway_terminal_packing(paths, *, deadline, loose_grace_seconds=0.0):
     # 启动时索引暂忙不影响后续完成请求读取本次配置；下一启动片仍可重试原索引。
     if gateway_terminal_packing_policy(paths, deadline=deadline) is None:
         with _segment_index(paths, write=True, deadline=deadline) as db, db:
-            db.execute("INSERT OR IGNORE INTO policy VALUES(1,?,?)", ("day", _DEFAULT_BYTES))
+            db.execute("INSERT OR IGNORE INTO gw_seg_policy VALUES(1,?,?)", ("day", _DEFAULT_BYTES))
     with _terminal_loose_roots_lock:
         queue.policy_ready = True
 
@@ -1208,7 +1365,7 @@ def _publish(paths, members, *, legacy, now, period, max_bytes, deadline=None, d
         # 同 owner、同桶的一次追加最多一对。fsync 完成后才打开 SQLite 写事务。
         with locked_json_path(paths.root / "archive" / bucket, blocking=False):
             check_io_deadline(deadline)
-            tail = db.execute("SELECT segment,size FROM tails WHERE bucket=?", (bucket,)).fetchone()
+            tail = db.execute("SELECT segment,size FROM gw_seg_tails WHERE bucket=?", (bucket,)).fetchone()
             for (directory, relative, digest, raw, frame), name in frames:
                 row = db.execute(_ROW, (directory, name)).fetchone()
                 if row is None:
@@ -1223,10 +1380,10 @@ def _publish(paths, members, *, legacy, now, period, max_bytes, deadline=None, d
             if added or cohort is not None:
                 with db:
                     if added:
-                        db.executemany("INSERT INTO files VALUES(?,?,?,?,?,?,?,?,?)", added)
-                        db.execute("INSERT OR REPLACE INTO tails VALUES(?,?,?)", (bucket, *tail))
+                        db.executemany("INSERT INTO gw_seg_files VALUES(?,?,?,?,?,?,?,?,?)", added)
+                        db.execute("INSERT OR REPLACE INTO gw_seg_tails VALUES(?,?,?)", (bucket, *tail))
                     if cohort is not None:
-                        db.execute("INSERT INTO terminal_cohort VALUES(?,?,0) ON CONFLICT(name) DO UPDATE "
+                        db.execute("INSERT INTO gw_seg_cohort VALUES(?,?,0) ON CONFLICT(name) DO UPDATE "
                                    "SET stream_only=0 WHERE stream_only<>0", cohort)
             for row in rows:
                 _confirm_frame(paths, row)
@@ -1615,7 +1772,7 @@ def _seed_terminal_cohort(paths, db, name):
     terminal = json.loads(_read_row(paths, row, f"{directory}/{name}"))
     if _aged_archived_terminal(terminal, name[:-5], float("inf")):
         with db:
-            db.execute("INSERT OR IGNORE INTO terminal_cohort VALUES(?,?,0)", (name, terminal["completed_at"]))
+            db.execute("INSERT OR IGNORE INTO gw_seg_cohort VALUES(?,?,0)", (name, terminal["completed_at"]))
 
 
 def _unique_native_stream(paths, db, request_id, loose, *, snapshot=None):
@@ -1827,9 +1984,9 @@ def _retire_terminal_cohort_locked(paths, db, name, *, stream_only, before, now,
     retire_gateway_turn_transition(paths, request_id)
     with db:
         if stream_pending:
-            db.execute("UPDATE terminal_cohort SET stream_only=1 WHERE name=? AND stream_only=0", (name,))
+            db.execute("UPDATE gw_seg_cohort SET stream_only=1 WHERE name=? AND stream_only=0", (name,))
         else:
-            db.execute("DELETE FROM terminal_cohort WHERE name=?", (name,))
+            db.execute("DELETE FROM gw_seg_cohort WHERE name=?", (name,))
 
 
 def _cohort_replay_transient(exc):
@@ -2031,16 +2188,18 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
         with _segment_index(paths, write=True, deadline=deadline) as db, locked_json_path(
             paths.root / "archive" / "terminal-segment-scan", blocking=False,
         ):
-            policy = db.execute("SELECT period,max_bytes FROM policy WHERE id=1").fetchone()
+            policy = db.execute("SELECT period,max_bytes FROM gw_seg_policy WHERE id=1").fetchone()
             if policy != (period, max_bytes):
                 with db:
-                    db.execute("INSERT INTO policy VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET "
+                    db.execute("INSERT INTO gw_seg_policy VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET "
                                "period=excluded.period,max_bytes=excluded.max_bytes", (period, max_bytes))
-            existing = db.execute("SELECT state FROM scan WHERE id=1").fetchone()
+            existing = db.execute("SELECT state FROM gw_seg_scan WHERE id=1").fetchone()
             with _terminal_loose_roots_lock:
                 queue = _terminal_loose_roots.get(paths.root)
             # 只合并持有同一个库、同一份已提交续点的常驻扫描。重启从持久位置重扫，不遗漏旧页。
-            basis = (_regular_identity(paths.root / "archive" / _INDEX, require_owner=True), existing)
+            from ..user_space import kept_files as _gw_kept
+
+            basis = (_regular_identity(_gw_kept.db_path_for_root(paths.root, "gateway"), require_owner=True), existing)
             progress = queue.scan_progress if queue is not None else None
             if progress is not None and progress[0] != basis:
                 queue.scan_progress = progress = None
@@ -2118,7 +2277,7 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
                 return True
 
             def next_due(stream_only, after):
-                return db.execute("SELECT completed_at,name FROM terminal_cohort WHERE stream_only=? "
+                return db.execute("SELECT completed_at,name FROM gw_seg_cohort WHERE stream_only=? "
                                   "AND completed_at<? AND (completed_at,name)>(?,?) "
                                   "ORDER BY completed_at,name LIMIT 1", (stream_only, before, *after)).fetchone()
 
@@ -2139,7 +2298,7 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
 
             # 老索引只按原主键补登一页。结束后常规回收只遍历到期待清理键。
             if seed_after is not None and early_count < max_entries:
-                names = db.execute("SELECT name FROM files WHERE directory='requests/terminal' AND name>? "
+                names = db.execute("SELECT name FROM gw_seg_files WHERE directory='requests/terminal' AND name>? "
                                    "ORDER BY name LIMIT ?", (seed_after, min(max_entries - early_count, 32))).fetchall()
                 for (name,) in names:
                     if time.monotonic() >= deadline:
@@ -2158,7 +2317,7 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
                 if replay_ready and writers_drained:
                     name = replay_ready[0] + ".json"
                     # 发布队列可先于关联件清理落盘。重试要沿当前阶段核对所有仍在位的成员。
-                    phase = db.execute("SELECT stream_only FROM terminal_cohort WHERE name=?", (name,)).fetchone()
+                    phase = db.execute("SELECT stream_only FROM gw_seg_cohort WHERE name=?", (name,)).fetchone()
                     if phase is not None and not retire_cohort(name, phase[0]):
                         break
                     replay_ready.pop(0)
@@ -2248,7 +2407,7 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
                     queue.scan_progress = (basis, saved, progress[2])
                 else:
                     with db:
-                        db.execute("INSERT OR REPLACE INTO scan VALUES(1,?)", (saved,))
+                        db.execute("INSERT OR REPLACE INTO gw_seg_scan VALUES(1,?)", (saved,))
                     if queue is not None:
                         queue.scan_progress = ((basis[0], (saved,)), saved, timestamp)
             elif progress and progress[1] != saved:

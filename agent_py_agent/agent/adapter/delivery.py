@@ -22,6 +22,7 @@ import uuid
 from collections import deque
 from collections.abc import Callable, Iterable
 from concurrent.futures import wait
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, field, fields, replace
 from functools import partial
 from itertools import islice
@@ -38,6 +39,8 @@ from ..delivery.urgent import ring_sent_message, urgent_identity
 from ..gateway_parts.recovery_pending_index import directory_page, private_projection_connection
 from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..io.readonly_sqlite import _regular_identity
+from ..runtime_db.schema import CH_DELIVERY_SQL
+from .ingress_index import open_retired_sqlite, refresh_gateway_kept_db_identity, unlink_legacy_sqlite_and_empty_dirs
 from .reply_lanes import ReplyLanes
 
 _LOGGER = logging.getLogger(__name__)
@@ -500,6 +503,32 @@ class _GatewayReplyClaimStoreMixin:
                 )
                 self._volatile_pending[stable_id] = claimed
                 return claimed
+        kept_target = self._kept_target(create=True)
+        if kept_target is not None:
+            from ..user_space import kept_files
+
+            db_root, scope, pending_fam, _sent_fam, _active = kept_target
+            path = self._pending_path(stable_id)
+            with locked_json_path(path), kept_files.transaction(db_root, scope=scope, durable=cleanup) as conn:
+                if not cleanup and self.was_sent(stable_id):
+                    return None
+                current = self._read_pending(path, include_sent=cleanup)
+                if current != observed or current is None:
+                    return None
+                if _claim_held(current, now):
+                    return None
+                if not cleanup and _dispatch_claim_blocked(current):
+                    return None
+                if cleanup and not self.was_sent(stable_id):
+                    self._write_interrupted_receipt(current, cleanup_pending=True)
+                claimed = replace(
+                    current,
+                    claim_owner=normalized_owner,
+                    claim_epoch=current.claim_epoch + 1,
+                    claim_expires_at=expires_at,
+                )
+                self._write_kept_pending_in_tx(conn, pending_fam.name, path, claimed, durable=cleanup)
+                return claimed
         self._ensure_dirs()
         path = self._pending_path(stable_id)
         with locked_json_path(path):
@@ -561,6 +590,20 @@ class _GatewayReplyClaimStoreMixin:
                 if current != expected:
                     return None
                 self._volatile_pending[stable_id] = committed
+                return committed
+        kept_target = self._kept_target(create=True)
+        if kept_target is not None:
+            from ..user_space import kept_files
+
+            db_root, scope, pending_fam, _sent_fam, _active = kept_target
+            path = self._pending_path(stable_id)
+            with locked_json_path(path), kept_files.transaction(db_root, scope=scope, durable=cleanup) as conn:
+                if not cleanup and self.was_sent(stable_id):
+                    return None
+                current = self._read_pending(path, include_sent=cleanup)
+                if current != expected:
+                    return None
+                self._write_kept_pending_in_tx(conn, pending_fam.name, path, committed, durable=cleanup)
                 return committed
         self._ensure_dirs()
         path = self._pending_path(stable_id)
@@ -675,6 +718,31 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                     return current, False
                 self._volatile_pending[stable_id] = record
                 return record, True
+        kept_target = self._kept_target(create=True)
+        if kept_target is not None:
+            from ..user_space import kept_files
+
+            db_root, scope, pending_fam, _sent_fam, _active = kept_target
+            path = self._pending_path(stable_id)
+            with locked_json_path(path), kept_files.transaction(db_root, scope=scope, durable=False) as conn:
+                if self.was_sent(stable_id):
+                    return None, False
+                has_row = kept_files.exists(path)
+                current = self._read_pending(path) if has_row else None
+                if has_row and current is None:
+                    raise RuntimeError("pending gateway reply record is unreadable")
+                if current is not None and current.watch_kind == _INTERRUPTED_CLEANUP:
+                    return None, False
+                if current is not None:
+                    _ensure_same_pending_route(
+                        current,
+                        record,
+                        allow_initial_watch_replay=True,
+                        allow_unbound_control_replay=True,
+                    )
+                    return current, False
+                self._write_kept_pending_in_tx(conn, pending_fam.name, path, record, durable=False)
+                return record, True
         self._ensure_dirs()
         path = self._pending_path(stable_id)
         with locked_json_path(path):
@@ -719,6 +787,24 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                     return False
                 _ensure_same_pending_route(current, replacement)
                 self._volatile_pending[stable_id] = replacement
+                return True
+        kept_target = self._kept_target(create=True)
+        if kept_target is not None:
+            from ..user_space import kept_files
+
+            db_root, scope, pending_fam, _sent_fam, _active = kept_target
+            path = self._pending_path(stable_id)
+            with locked_json_path(path), kept_files.transaction(db_root, scope=scope, durable=False) as conn:
+                if self.was_sent(stable_id):
+                    return False
+                has_row = kept_files.exists(path)
+                current = self._read_pending(path) if has_row else None
+                if has_row and current is None:
+                    raise RuntimeError("pending gateway reply record is unreadable")
+                if current is None or current != expected:
+                    return False
+                _ensure_same_pending_route(current, replacement)
+                self._write_kept_pending_in_tx(conn, pending_fam.name, path, replacement, durable=False)
                 return True
         self._ensure_dirs()
         path = self._pending_path(stable_id)
@@ -782,6 +868,50 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                     and (now is None or (record.watch_kind != 'host_delivery' and _reply_due_at(record) <= now)))
                 page = sorted(records, key=sort_key)[:limit]
                 return page, sort_key(page[-1]) if len(page) == limit else None
+        kept_target = self._kept_target(create=False)
+        if kept_target is not None:
+            from ..user_space import kept_files
+
+            db_root, scope, pending_fam, sent_fam, active = kept_target
+            if not active:
+                return [], None
+            placeholders = ', '.join('?' for _ in cursor)
+            watch_filter = "p.watch_kind = 'interrupted_cleanup'" if cleanup else "p.watch_kind != 'interrupted_cleanup'"
+            order_cols = 'p.created_at, p.stable_id' if now is None else 'p.due_at, p.created_at, p.stable_id'
+            terms = [f"({order_cols}) > ({placeholders})", watch_filter]
+            args = list(cursor)
+            if now is not None:
+                terms += ["p.watch_kind != 'host_delivery'", "p.due_at <= ?"]
+                args.append(now)
+            with kept_files._borrow_read_connection(db_root, scope) as conn:
+                if conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ch_delivery_pending' LIMIT 1"
+                ).fetchone() is None:
+                    return [], None
+                rows = conn.execute(
+                    f"SELECT p.key, k.body, s.key IS NOT NULL, {order_cols} "
+                    "FROM ch_delivery_pending p "
+                    "LEFT JOIN kept_files k ON k.family = ? AND k.key = p.key || '.json' "
+                    "LEFT JOIN kept_files s ON s.family = ? AND s.key = p.key || '.json' "
+                    "WHERE " + " AND ".join(terms) + f" ORDER BY {order_cols} LIMIT ?",
+                    (pending_fam.name, sent_fam.name, *args, limit),
+                ).fetchall()
+            page: list[PendingGatewayReply] = []
+            for row in rows:
+                stem = str(row[0])
+                if not re.fullmatch(r'[a-f0-9]{64}', stem) or row[1] is None:
+                    continue
+                record = self._decode_pending_bytes(bytes(row[1]), stem, self.root / 'pending' / f'{stem}.json')
+                if record is None:
+                    continue
+                already_sent = bool(row[2]) or record.stable_id in self._volatile_sent
+                if not cleanup and already_sent:
+                    continue
+                if (record.watch_kind == _INTERRUPTED_CLEANUP) == cleanup and (
+                    now is None or _reply_due_at(record) <= now
+                ):
+                    page.append(record)
+            return page, tuple(rows[-1][3:]) if len(rows) == limit else None
         index = self.root / 'pending.sqlite3'
         if not index.exists():
             return [], None
@@ -803,9 +933,26 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                 and (now is None or _reply_due_at(record) <= now)]
         return page, tuple(rows[-1][1:]) if len(rows) == limit else None
 
-    def _read_pending(self, path: Path, *, include_sent: bool = False) -> PendingGatewayReply | None:
+    def _decode_pending_bytes(self, raw: bytes, stem: str, path: Path) -> PendingGatewayReply | None:
         try:
-            record = PendingGatewayReply.from_dict(json.loads(path.read_text(encoding="utf-8")))
+            record = PendingGatewayReply.from_dict(json.loads(raw.decode("utf-8")))
+            if stem != _record_key(record.stable_id):
+                raise ValueError('reply pending canonical key mismatch')
+            return record
+        except (ValueError, TypeError, KeyError, UnicodeDecodeError, OverflowError, RecursionError) as exc:  # keep: corrupt pending payload logs anonymized ref and returns None without crashing scan
+            _LOGGER.error("pending channel reply record unreadable record_ref=%s error_type=%s",
+                hashlib.sha256(str(path).encode()).hexdigest()[:12], type(exc).__name__)
+            return None
+
+    def _read_pending(self, path: Path, *, include_sent: bool = False) -> PendingGatewayReply | None:
+        from ..user_space import kept_files
+
+        try:
+            if kept_files.active_ref(path) is not None:
+                raw = kept_files.read(path)
+            else:
+                raw = path.read_bytes()
+            record = PendingGatewayReply.from_dict(json.loads(raw.decode("utf-8")))
             if path.stem != _record_key(record.stable_id):
                 raise ValueError('reply pending canonical key mismatch')
             return None if not include_sent and self.was_sent(record.stable_id) else record
@@ -817,12 +964,49 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                 hashlib.sha256(str(path).encode()).hexdigest()[:12], type(exc).__name__, errno_part)
             return None
 
+    @staticmethod
+    def _write_kept_pending_in_tx(
+        conn: sqlite3.Connection,
+        pending_family_name: str,
+        path: Path,
+        record: PendingGatewayReply,
+        *,
+        durable: bool = False,
+    ) -> None:
+        from ..user_space import kept_files
+
+        encoded = json.dumps(record.to_dict(), ensure_ascii=False, sort_keys=True).encode("utf-8")
+        kept_files.write(path, encoded, durable=durable)
+        _settle_kept_delivery_pending_in_tx(conn, pending_family_name, path.stem, record)
+
+    @staticmethod
+    def _remove_kept_pending_in_tx(
+        conn: sqlite3.Connection,
+        pending_family_name: str,
+        path: Path,
+        *,
+        missing_ok: bool = True,
+        durable: bool = True,
+    ) -> None:
+        from ..user_space import kept_files
+
+        kept_files.remove(path, missing_ok=missing_ok, durable=durable)
+        _settle_kept_delivery_pending_in_tx(conn, pending_family_name, path.stem, None)
+
     def _begin_pending(self, key: str) -> None:
         assert self.root is not None
         with private_projection_connection(self.root / 'pending.sqlite3') as db:
             db.execute("INSERT OR IGNORE INTO intents VALUES (?)", (key,))
 
     def _write_pending(self, path: Path, record: PendingGatewayReply, *, durable: bool = False) -> None:
+        kept_target = self._kept_target(create=True)
+        if kept_target is not None:
+            from ..user_space import kept_files
+
+            db_root, scope, pending_fam, _sent_fam, _active = kept_target
+            with kept_files.transaction(db_root, scope=scope, durable=durable) as conn:
+                self._write_kept_pending_in_tx(conn, pending_fam.name, path, record, durable=durable)
+            return
         self._begin_pending(path.stem)
         _atomic_write_json(path, record.to_dict())
         if durable:
@@ -848,6 +1032,14 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
     def maintain_pending(self) -> None:
         """修复有限写前责任，并按原目录游标发现升级前的回送。"""
         if self.root is None:
+            return
+        kept_target = self._kept_target(create=False)
+        if kept_target is not None:
+            with self._lock:
+                now = monotonic()
+                if now >= self._pending_storage_due_at:
+                    self._pending_storage_due_at = now + random.uniform(60.0, 75.0)
+                    self._pending_storage_tick_seen = True
             return
         self._ensure_dirs()
         index = self.root / 'pending.sqlite3'
@@ -917,11 +1109,20 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                 self._pending_migration_scan.close()
                 self._pending_migration_scan = None
 
+    def _kept_target(self, *, create: bool = True):
+        return _resolve_kept_delivery_target(self.root, create=create)
+
     def was_sent(self, stable_id: str) -> bool:
         if stable_id in self._volatile_sent:
             return True
         if self.root is None:
             return False
+        kept_target = self._kept_target(create=False)
+        if kept_target is not None:
+            from ..user_space import kept_files
+
+            _db_root, _scope, _p_fam, _s_fam, active = kept_target
+            return False if not active else kept_files.exists(self._sent_path(stable_id))
         return self._sent_path(stable_id).exists()
 
     def _has_host_delivery_evidence(self, stable_id: str) -> bool | str:
@@ -933,6 +1134,19 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
             if stable_id in self._volatile_sent or stable_id in self._volatile_pending:
                 return True
         if self.root is not None:
+            kept_target = self._kept_target(create=False)
+            if kept_target is not None:
+                from ..user_space import kept_files
+
+                _db_root, _scope, _p_fam, _s_fam, active = kept_target
+                if not active:
+                    return False
+                try:
+                    return kept_files.exists(self._pending_path(stable_id)) or kept_files.exists(
+                        self._sent_path(stable_id)
+                    )
+                except (OSError, sqlite3.Error):  # keep: unreadable DB state preserves conservative evidence_unreadable refusal
+                    return 'evidence_unreadable'
             # 原协议先写 sent 再删 pending，按相反的顺序检查；不可读/非普通项一律保留未知。
             for path in (self._pending_path(stable_id), self._sent_path(stable_id)):
                 try:
@@ -955,14 +1169,32 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
         if reason:
             terminal["reason"] = reason
         with self._lock:
-            # Guard the already-completed external side effect in this process even if the
-            # receipt filesystem becomes unhealthy after the channel accepted the message.
             self._volatile_sent.add(stable_id)
             self._volatile_receipts[stable_id] = terminal
             if self.root is None:
                 self._volatile_pending.pop(stable_id, None)
                 return
             self._volatile_durable_at.pop(stable_id, None)
+        kept_target = self._kept_target(create=True)
+        if kept_target is not None:
+            from ..user_space import kept_files
+
+            db_root, scope, pending_fam, _sent_fam, _active = kept_target
+            pending_path = self._pending_path(stable_id)
+            sent_payload = {
+                "schema_version": _SCHEMA_VERSION,
+                **_correlation_fields(record),
+                "sent_at": time.time(),
+                **terminal,
+            }
+            encoded_sent = json.dumps(sent_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            with _delivery_terminal_path(pending_path), kept_files.transaction(db_root, scope=scope, durable=True) as conn:
+                kept_files.write(self._sent_path(stable_id), encoded_sent, durable=True)
+                self._remove_kept_pending_in_tx(conn, pending_fam.name, pending_path, missing_ok=True, durable=True)
+            with self._lock:
+                self._volatile_durable_at.pop(stable_id, None)
+                self._volatile_durable_at[stable_id] = time.time()
+            return
         self._ensure_dirs()
         pending_path = self._pending_path(stable_id)
         with terminal_json_path(pending_path) as cleanup:
@@ -994,9 +1226,20 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                 current = self._volatile_pending.get(stable_id)
         else:
             path = self._pending_path(stable_id)
-            current = self._read_pending(path, include_sent=True)
-            if current is None and path.exists():
-                return False
+            kept_target = self._kept_target(create=False)
+            if kept_target is not None:
+                from ..user_space import kept_files
+
+                _db_root, _scope, _p_fam, _s_fam, active = kept_target
+                if not active:
+                    return True
+                current = self._read_pending(path, include_sent=True)
+                if current is None and kept_files.exists(path):
+                    return False
+            else:
+                current = self._read_pending(path, include_sent=True)
+                if current is None and path.exists():
+                    return False
         return current is None or _matches_interrupted_scope(current, scope)
 
     def discard_interrupted(self, scope: PendingGatewayReply) -> bool:
@@ -1022,6 +1265,30 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                     self._volatile_pending.pop(stable_id, None)
                 self._write_interrupted_receipt(record, cleanup_pending=needs_cleanup)
                 return True
+        kept_target = self._kept_target(create=True)
+        if kept_target is not None:
+            from ..user_space import kept_files
+
+            db_root, scope_kind, pending_fam, _sent_fam, _active = kept_target
+            path = self._pending_path(stable_id)
+            with _delivery_terminal_path(path), kept_files.transaction(db_root, scope=scope_kind, durable=True) as conn:
+                if self.was_sent(stable_id):
+                    receipt = self.terminal_receipt(stable_id)
+                    return _matches_stop_receipt(receipt, scope)
+                has_row = kept_files.exists(path)
+                current = self._read_pending(path) if has_row else None
+                if current is None and has_row:
+                    raise RuntimeError("pending gateway reply record is unreadable")
+                if current is not None and not _matches_interrupted_scope(current, scope):
+                    return False
+                record = current or target
+                needs_cleanup = bool(record.progress_handle or record.interrupted_card_id)
+                if needs_cleanup and record.watch_kind != _INTERRUPTED_CLEANUP:
+                    self._write_kept_pending_in_tx(conn, pending_fam.name, path, _interrupted_cleanup(record), durable=True)
+                self._write_interrupted_receipt(record, cleanup_pending=needs_cleanup)
+                if not needs_cleanup and current is not None:
+                    self._remove_kept_pending_in_tx(conn, pending_fam.name, path, missing_ok=True, durable=True)
+                return True
         self._ensure_dirs()
         path = self._pending_path(stable_id)
         with terminal_json_path(path) as cleanup:
@@ -1043,7 +1310,6 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                 self._write_pending(path, _interrupted_cleanup(record), durable=True)
             if needs_cleanup:
                 _sync_parent_directory(path)
-            # 清理责任先于终态落盘，崩溃后同一 pending 可以补齐回执；旧 claim 已失效。
             self._write_interrupted_receipt(record, cleanup_pending=needs_cleanup)
             if not needs_cleanup:
                 if current is not None:
@@ -1064,10 +1330,19 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
             self._volatile_sent.add(record.stable_id)
             self._volatile_receipts[record.stable_id] = receipt
         else:
+            from ..user_space import kept_files
+
             path = self._sent_path(record.stable_id)
-            _atomic_write_json(path, receipt)
-            _sync_parent_directory(path.parent)
-            _sync_parent_directory(path)
+            if kept_files.active_ref(path) is not None:
+                kept_files.write(
+                    path,
+                    json.dumps(receipt, ensure_ascii=False, sort_keys=True).encode("utf-8"),
+                    durable=True,
+                )
+            else:
+                _atomic_write_json(path, receipt)
+                _sync_parent_directory(path.parent)
+                _sync_parent_directory(path)
 
     def attach_interrupted_placeholder(self, record: PendingGatewayReply) -> bool:
         """接回在旧回合取消之后才取得的精确占位句柄。"""
@@ -1081,6 +1356,25 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                     return False
                 self._volatile_pending[stable_id] = _interrupted_cleanup(record)
                 receipt["cleanup_status"] = "pending"
+                return True
+        kept_target = self._kept_target(create=True)
+        if kept_target is not None:
+            from ..user_space import kept_files
+
+            db_root, scope_kind, pending_fam, _sent_fam, _active = kept_target
+            path = self._pending_path(stable_id)
+            receipt_path = self._sent_path(stable_id)
+            with locked_json_path(path), kept_files.transaction(db_root, scope=scope_kind, durable=True) as conn:
+                receipt = self.terminal_receipt(stable_id)
+                if not _matches_absent_stop_receipt(receipt, record) or kept_files.exists(path):
+                    return False
+                self._write_kept_pending_in_tx(conn, pending_fam.name, path, _interrupted_cleanup(record), durable=True)
+                receipt["cleanup_status"] = "pending"
+                kept_files.write(
+                    receipt_path,
+                    json.dumps(receipt, ensure_ascii=False, sort_keys=True).encode("utf-8"),
+                    durable=True,
+                )
                 return True
         self._ensure_dirs()
         path = self._pending_path(stable_id)
@@ -1111,6 +1405,30 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                 self._volatile_pending[stable_id] = resumed
                 receipt.update(cleanup_status="pending", interrupted_card_id=resumed.interrupted_card_id)
                 return True
+        kept_target = self._kept_target(create=True)
+        if kept_target is not None:
+            from ..user_space import kept_files
+
+            db_root, scope_kind, pending_fam, _sent_fam, _active = kept_target
+            path = self._pending_path(stable_id)
+            receipt_path = self._sent_path(stable_id)
+            with locked_json_path(path), kept_files.transaction(db_root, scope=scope_kind, durable=True) as conn:
+                receipt = self.terminal_receipt(stable_id)
+                has_row = kept_files.exists(path)
+                current = self._read_pending(path, include_sent=True) if has_row else None
+                if current is None and has_row:
+                    raise OSError("GATEWAY_REPLY_STOP_CLEANUP_UNREADABLE")
+                resumed = _late_interrupted_card(record, acknowledged, receipt, current)
+                if resumed is None:
+                    return False
+                self._write_kept_pending_in_tx(conn, pending_fam.name, path, resumed, durable=True)
+                receipt.update(cleanup_status="pending", interrupted_card_id=resumed.interrupted_card_id)
+                kept_files.write(
+                    receipt_path,
+                    json.dumps(receipt, ensure_ascii=False, sort_keys=True).encode("utf-8"),
+                    durable=True,
+                )
+                return True
         self._ensure_dirs()
         path = self._pending_path(stable_id)
         with locked_json_path(path):
@@ -1140,6 +1458,32 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                 receipt.update(cleanup_status=status, cleanup_claim_epoch=record.claim_epoch,
                                reaction_cleared=reaction_done, progress_card_recalled=card_done)
                 self._volatile_pending.pop(stable_id)
+                return True
+        kept_target = self._kept_target(create=True)
+        if kept_target is not None:
+            from ..user_space import kept_files
+
+            db_root, scope_kind, pending_fam, _sent_fam, _active = kept_target
+            path = self._pending_path(stable_id)
+            receipt_path = self._sent_path(stable_id)
+            with _delivery_terminal_path(path), kept_files.transaction(db_root, scope=scope_kind, durable=True) as conn:
+                if self._read_pending(path, include_sent=True) != record:
+                    return False
+                receipt = self.terminal_receipt(stable_id)
+                if receipt is None:
+                    raise OSError("GATEWAY_REPLY_STOP_RECEIPT_MISSING")
+                receipt.update(
+                    cleanup_status=status,
+                    cleanup_claim_epoch=record.claim_epoch,
+                    reaction_cleared=reaction_done,
+                    progress_card_recalled=card_done,
+                )
+                kept_files.write(
+                    receipt_path,
+                    json.dumps(receipt, ensure_ascii=False, sort_keys=True).encode("utf-8"),
+                    durable=True,
+                )
+                self._remove_kept_pending_in_tx(conn, pending_fam.name, path, missing_ok=False, durable=True)
                 return True
         path = self._pending_path(stable_id)
         with terminal_json_path(path) as cleanup:
@@ -1186,6 +1530,29 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                 self._volatile_receipts[stable_id] = dict(receipt)
                 self._volatile_pending.pop(stable_id, None)
                 return True
+        kept_target = self._kept_target(create=True)
+        if kept_target is not None:
+            from ..user_space import kept_files
+
+            db_root, scope_kind, pending_fam, _sent_fam, _active = kept_target
+            pending_path = self._pending_path(stable_id)
+            sent_path = self._sent_path(stable_id)
+            encoded_sent = json.dumps(receipt, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            with _delivery_terminal_path(pending_path), kept_files.transaction(
+                db_root, scope=scope_kind, durable=True
+            ) as conn:
+                if self.was_sent(stable_id):
+                    return False
+                current = self._read_pending(pending_path) if kept_files.exists(pending_path) else None
+                if current != record:
+                    return False
+                kept_files.write(sent_path, encoded_sent, durable=True)
+                self._remove_kept_pending_in_tx(conn, pending_fam.name, pending_path, missing_ok=True, durable=True)
+            with self._lock:
+                self._volatile_durable_at.pop(stable_id, None)
+                self._volatile_durable_at[stable_id] = time.time()
+                self._volatile_sent.add(stable_id)
+            return True
         self._ensure_dirs()
         pending_path = self._pending_path(stable_id)
         with terminal_json_path(pending_path) as cleanup:
@@ -1215,6 +1582,18 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                 receipt = self._volatile_receipts.get(stable_id)
                 return dict(receipt) if receipt is not None else None
         path = self._sent_path(stable_id)
+        kept_target = self._kept_target(create=False)
+        if kept_target is not None:
+            from ..user_space import kept_files
+
+            _db_root, _scope, _p_fam, _s_fam, active = kept_target
+            if not active:
+                return None
+            try:
+                payload = json.loads(kept_files.read(path).decode("utf-8"))
+            except (OSError, sqlite3.Error, json.JSONDecodeError, UnicodeDecodeError):  # absent: missing or unreadable receipt returns None
+                return None
+            return payload if isinstance(payload, dict) else None
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError, UnicodeDecodeError):
@@ -1233,7 +1612,25 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
 
     def _record_urgent(self, stable_id: str, outcome: UrgentOutcome, *, claim: bool) -> dict | None:
         path = self._sent_path(stable_id)
-        with terminal_json_path(self._pending_path(stable_id)) as cleanup:
+        pending_path = self._pending_path(stable_id)
+        kept_target = self._kept_target(create=True)
+        if kept_target is not None:
+            from ..user_space import kept_files
+
+            db_root, scope_kind, _p_fam, _s_fam, _active = kept_target
+            with _delivery_terminal_path(pending_path), kept_files.transaction(db_root, scope=scope_kind, durable=True):
+                receipt = json.loads(kept_files.read(path).decode("utf-8"))
+                facts = receipt.get("urgent", {})
+                taken = facts.get(outcome.kind) if claim else None
+                if taken is None:
+                    receipt["urgent"] = {**facts, outcome.kind: asdict(outcome)}
+                    kept_files.write(
+                        path,
+                        json.dumps(receipt, ensure_ascii=False, sort_keys=True).encode("utf-8"),
+                        durable=True,
+                    )
+                return taken
+        with terminal_json_path(pending_path) as cleanup:
             receipt = json.loads(path.read_text(encoding="utf-8"))
             facts = receipt.get("urgent", {})
             taken = facts.get(outcome.kind) if claim else None
@@ -1242,7 +1639,6 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                 _atomic_write_json(path, receipt)
                 _sync_parent_directory(path)
             if taken is not None or not claim:
-                # 占下之后马上还要回来记答复，锁文件留到那时再清，免得同时续收的几方反复换锁。
                 cleanup()
             return taken
 
@@ -1306,6 +1702,8 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
 
     def _ensure_dirs(self) -> None:
         assert self.root is not None
+        if self._kept_target(create=True) is not None:
+            return
         with self._lock:
             directory = self.root / "pending"
             legacy = directory.exists()
@@ -2538,12 +2936,228 @@ class _SentReceiptName(str):
 
 # LLM: Resume both discovery and selected windows across deadlines, under the store lock.
 # 函数用途: 大目录按预算续扫，选好的窗口来不及清理时留到下一拍，避免反复零进展。
+_CH_DELIVERY_DDL = CH_DELIVERY_SQL
+
+_KEPT_DELIVERY_READY: dict[str, tuple[int, int]] = {}
+_DELIVERY_CLOSE_HOOK_REGISTERED = False
+
+
+def _on_delivery_kept_close(root: Path | None) -> None:
+    if root is None:
+        _KEPT_DELIVERY_READY.clear()
+        return
+    from ..user_space import kept_files
+
+    for sc in ("gateway", "user"):
+        _KEPT_DELIVERY_READY.pop(f"{sc}:{kept_files.db_path_for_root(root, sc)}", None)
+
+
+def _ensure_delivery_close_hook() -> None:
+    global _DELIVERY_CLOSE_HOOK_REGISTERED
+    if not _DELIVERY_CLOSE_HOOK_REGISTERED:
+        from ..user_space import kept_files
+
+        kept_files.register_close_hook(_on_delivery_kept_close)
+        _DELIVERY_CLOSE_HOOK_REGISTERED = True
+
+
+@contextmanager
+def _delivery_terminal_path(path: Path, *, blocking: bool = True):
+    from ..user_space import kept_files
+
+    if kept_files.will_use_kept(path):
+        with locked_json_path(path, blocking=blocking):
+            yield lambda: None
+        return
+    with terminal_json_path(path, blocking=blocking) as cleanup:
+        yield cleanup
+
+
+def _settle_kept_delivery_pending_in_tx(
+    conn: sqlite3.Connection,
+    pending_family_name: str,
+    stem: str,
+    record: PendingGatewayReply | None,
+    *,
+    update_sync_token: bool = True,
+) -> None:
+    if record is None:
+        conn.execute("DELETE FROM ch_delivery_pending WHERE key = ?", (stem,))
+    else:
+        conn.execute(
+            "INSERT OR REPLACE INTO ch_delivery_pending VALUES (?, ?, ?, ?, ?, ?)",
+            (stem, record.stable_id, record.created_at, _reply_due_at(record), record.watch_kind, record.request_id),
+        )
+    if update_sync_token:
+        row = conn.execute("SELECT changes FROM kept_families WHERE family = ?", (pending_family_name,)).fetchone()
+        changes = int(row[0]) if row is not None else 0
+        conn.execute(
+            "INSERT OR REPLACE INTO ch_delivery_meta(key, value) VALUES ('synced_pending_changes', ?)",
+            (str(changes),),
+        )
+
+
+def _read_legacy_pending_db_cookie(old_db: Path) -> str | None:
+    source = open_retired_sqlite(old_db)
+    if source is None:
+        return None
+    with closing(source) as db:
+        has_mig = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='migration'").fetchone()
+        if has_mig is None:
+            return None
+        row = db.execute("SELECT legacy, cookie FROM migration LIMIT 1").fetchone()
+        if row is not None and int(row[0]) == 0 and isinstance(row[1], str):
+            return row[1]
+    return None
+
+
+def _ensure_kept_delivery_tables(
+    spool_root: Path,
+    db_root: Path,
+    scope: str,
+    pending_fam,
+    sent_fam,
+    *,
+    cur_id: tuple[int, int] | None = None,
+) -> None:
+    from ..user_space import kept_files
+
+    _ensure_delivery_close_hook()
+    db_path = kept_files.db_path_for_root(db_root, scope)
+    ready_key = f"{scope}:{db_path}"
+    if cur_id is None:
+        if kept_files._LOCAL.txn_depth.get(str(db_path), 0) > 0 and ready_key in _KEPT_DELIVERY_READY:
+            return
+        try:
+            st = os.stat(db_path)
+            cur_id = (st.st_dev, st.st_ino)
+        except FileNotFoundError:  # absent: target sqlite database not created yet
+            cur_id = None
+    if cur_id is not None and _KEPT_DELIVERY_READY.get(ready_key) == cur_id:
+        return
+    if not kept_files.is_writable_process():
+        return
+    old_db = spool_root / "pending.sqlite3"
+    old_exists = os.path.lexists(old_db)
+    old_cookie = _read_legacy_pending_db_cookie(old_db) if old_exists else None
+    with kept_files.transaction(db_root, scope=scope, durable=True) as conn:
+        for stmt in _CH_DELIVERY_DDL:
+            conn.execute(stmt)
+        fam_row = conn.execute("SELECT changes FROM kept_families WHERE family = ?", (pending_fam.name,)).fetchone()
+        cur_changes = str(int(fam_row[0]) if fam_row is not None else 0)
+        sync_row = conn.execute("SELECT value FROM ch_delivery_meta WHERE key = 'synced_pending_changes'").fetchone()
+        synced = str(sync_row[0]) if sync_row is not None else None
+        if synced != cur_changes or old_exists:
+            sent_keys = {
+                str(r[0])
+                for r in conn.execute("SELECT key FROM kept_files WHERE family = ?", (sent_fam.name,)).fetchall()
+            }
+            conn.execute("DELETE FROM ch_delivery_pending")
+            stale_pending_keys: list[str] = []
+            for key, body in conn.execute(
+                "SELECT key, body FROM kept_files WHERE family = ? ORDER BY key",
+                (pending_fam.name,),
+            ).fetchall():
+                kstr = str(key)
+                stem = kstr[:-5] if kstr.endswith(".json") else kstr
+                try:
+                    rec = PendingGatewayReply.from_dict(json.loads(bytes(body).decode("utf-8")))
+                    if stem != _record_key(rec.stable_id):
+                        continue
+                except (ValueError, TypeError, UnicodeDecodeError):  # keep: malformed pending row stays untouched in kept_files without projection
+                    continue
+                if rec.watch_kind != _INTERRUPTED_CLEANUP and kstr in sent_keys:
+                    stale_pending_keys.append(kstr)
+                    continue
+                _settle_kept_delivery_pending_in_tx(conn, pending_fam.name, stem, rec, update_sync_token=False)
+            for skey in stale_pending_keys:
+                conn.execute("DELETE FROM kept_files WHERE family = ? AND key = ?", (pending_fam.name, skey))
+            if stale_pending_keys:
+                conn.execute(
+                    "UPDATE kept_families SET changes = changes + ? WHERE family = ?",
+                    (len(stale_pending_keys), pending_fam.name),
+                )
+            if old_cookie is not None:
+                conn.execute(
+                    "INSERT OR IGNORE INTO ch_delivery_meta(key, value) VALUES ('host_settle_cursor', ?)",
+                    (old_cookie,),
+                )
+            fam_after = conn.execute(
+                "SELECT changes FROM kept_families WHERE family = ?", (pending_fam.name,)
+            ).fetchone()
+            final_changes = str(int(fam_after[0]) if fam_after is not None else 0)
+            conn.execute(
+                "INSERT OR REPLACE INTO ch_delivery_meta(key, value) VALUES ('synced_pending_changes', ?)",
+                (final_changes,),
+            )
+    unlink_legacy_sqlite_and_empty_dirs(
+        old_db,
+        (spool_root / "pending", spool_root / "sent", spool_root),
+    )
+    try:
+        post_st = os.stat(db_path)
+        _KEPT_DELIVERY_READY[ready_key] = (post_st.st_dev, post_st.st_ino)
+    except FileNotFoundError:  # absent: db file removed concurrently
+        pass
+
+
+def _resolve_kept_delivery_target(spool_root: Path | None, *, create: bool = True):
+    if spool_root is None:
+        return None
+    from ..user_space import kept_files
+
+    p_dir = spool_root / "pending"
+    s_dir = spool_root / "sent"
+    p_ref = kept_files.resolve_kept_dir_ref(p_dir)
+    s_ref = kept_files.resolve_kept_dir_ref(s_dir)
+    if p_ref is None or s_ref is None:
+        return None
+    db_root, scope = p_ref.root, p_ref.family.scope
+    cur_id = refresh_gateway_kept_db_identity(db_root) if scope == "gateway" else None
+    p_marked = kept_files.is_family_marked(db_root, p_ref.family)
+    s_marked = kept_files.is_family_marked(db_root, s_ref.family)
+    if p_marked and s_marked:
+        if kept_files.is_writable_process():
+            kept_files.active_dir(p_dir)
+            kept_files.active_dir(s_dir)
+        _ensure_kept_delivery_tables(spool_root, db_root, scope, p_ref.family, s_ref.family, cur_id=cur_id)
+        return db_root, scope, p_ref.family, s_ref.family, True
+    if not kept_files.is_writable_process():
+        if p_marked or s_marked:
+            return db_root, scope, p_ref.family, s_ref.family, True
+        return None
+    if not create and not p_marked and not s_marked and not spool_root.exists():
+        return db_root, scope, p_ref.family, s_ref.family, False
+    kept_files.active_dir(p_dir)
+    kept_files.active_dir(s_dir)
+    _ensure_kept_delivery_tables(spool_root, db_root, scope, p_ref.family, s_ref.family, cur_id=cur_id)
+    return db_root, scope, p_ref.family, s_ref.family, True
+
+
 def _sent_receipt_window(store: GatewayReplyDeliveryStore, deadline: float) -> list[str] | None:
     if store._sent_window is not None:
         return store._sent_window
     if monotonic() >= deadline:
         return None
     assert store.root is not None
+    kept_target = _resolve_kept_delivery_target(store.root, create=False)
+    if kept_target is not None:
+        from ..user_space import kept_files
+
+        db_root, scope, _p_fam, sent_fam, active = kept_target
+        if not active:
+            store._sent_window = []
+            store._sent_window_complete = True
+            return []
+        with kept_files._borrow_read_connection(db_root, scope) as conn:
+            rows = conn.execute(
+                "SELECT key FROM kept_files WHERE family = ? AND key > ? ORDER BY key LIMIT ?",
+                (sent_fam.name, store._sent_cursor, _SENT_RECEIPT_MAINTENANCE_SLICE_FILES),
+            ).fetchall()
+        names = [str(r[0]) for r in rows if str(r[0]).endswith(".json") and not str(r[0]).startswith(".")]
+        store._sent_window = names
+        store._sent_window_complete = len(rows) < _SENT_RECEIPT_MAINTENANCE_SLICE_FILES
+        return names
     if store._sent_scan is None:
         directory = store.root / "sent"
         try:
@@ -2593,7 +3207,99 @@ def _maintain_sent_receipt(store: GatewayReplyDeliveryStore, name: str, cutoff: 
     return _maintain_spool_receipt(store.root, store._receipt_read_limit_bytes, name, cutoff, diagnostics=diagnostics)
 
 
+def _maintain_kept_spool_receipt(
+    root: Path,
+    kept_target: tuple,
+    read_limit: int,
+    name: str,
+    cutoff: float,
+    *,
+    diagnostics: dict | None = None,
+    only_host_reasons=None,
+) -> tuple[str, int, float]:
+    from ..user_space import kept_files
+
+    db_root, scope, _p_fam, _s_fam, active = kept_target
+    if not active:
+        return "missing", 0, 0.0
+    path, pending = root / "sent" / name, root / "pending" / name
+    try:
+        before = kept_files.stat(path)
+        before_mtime = before.st_mtime_ns / 1_000_000_000.0
+        if before_mtime >= cutoff:
+            return "young", 0, 0.0
+        with _delivery_terminal_path(pending, blocking=False):
+            snap = kept_files.read_with_stat(path)
+            if snap is None:
+                return "missing", 0, 0.0
+            raw, cur = snap
+            if cur.revision != before.revision:
+                return "identity_changed", 0, 0.0
+            if kept_files.exists(pending):
+                return "pending_active", 0, 0.0
+            oversized = cur.st_size > 64 * 1024
+            if cur.st_size > read_limit:
+                return "oversized", 0, 0.0
+            cur_mtime = cur.st_mtime_ns / 1_000_000_000.0
+            if oversized and cur_mtime >= cutoff:
+                return "young", 0, 0.0
+            try:
+                payload = json.loads(raw)
+            except (ValueError, RecursionError):
+                return "oversized" if oversized else "unreadable", 0, 0.0
+            if not isinstance(payload, dict):
+                return "unreadable", 0, 0.0
+            if payload.get("disposition", "sent") not in ("sent", "discarded"):
+                return "disposition_protected", 0, 0.0
+            if only_host_reasons is not None and (
+                payload.get('disposition') != 'discarded'
+                or not isinstance(payload.get('reason'), str)
+                or payload['reason'] not in only_host_reasons
+                or payload.get('cleanup_status') == 'pending'
+                or not isinstance(payload.get('request_id'), str)
+                or not payload['request_id'].startswith('host-delivery:')
+                or _record_key(payload['request_id']) + '.json' != name
+            ):
+                return "disposition_protected", 0, 0.0
+            if oversized:
+                stable_id = payload.get("operation_id") or payload.get("request_id")
+                if not isinstance(stable_id, str) or not stable_id or _record_key(stable_id) + '.json' != name:
+                    return "identity_mismatch", 0, 0.0
+                if payload.get("cleanup_status") == "pending":
+                    return "pending_active", 0, 0.0
+            stamp = payload.get("sent_at")
+            sent_at = stamp if type(stamp) in (int, float) and math.isfinite(stamp) else cur_mtime
+            if sent_at > cutoff:
+                return "young", 0, 0.0
+            # LLM: 另一个进程（加急结果、补发）可能刚改过这张回执；删除和重核必须在同一个事务里。
+            with kept_files.transaction(db_root, scope=scope, durable=False):
+                if kept_files.stat(path).revision != cur.revision:
+                    return "identity_changed", 0, 0.0
+                if kept_files.exists(pending):
+                    return "pending_active", 0, 0.0
+                kept_files.remove(path, missing_ok=False, durable=False)
+            return "deleted", cur.st_size, max(0.0, cutoff - sent_at)
+    except InterruptedError:
+        raise
+    except (OSError, sqlite3.Error, ValueError, UnicodeDecodeError, OverflowError) as exc:
+        if diagnostics is not None:
+            diagnostics.update(error_type=type(exc).__name__, errno=exc.errno if isinstance(exc, OSError) else None)
+        reason = (
+            "lock_busy" if isinstance(exc, BlockingIOError)
+            else "missing" if isinstance(exc, FileNotFoundError)
+            else "io_error" if isinstance(exc, (OSError, sqlite3.Error))
+            else "unreadable"
+        )
+        return reason, 0, 0.0
+
+
 def _maintain_spool_receipt(root, read_limit, name, cutoff, *, diagnostics=None, only_host_reasons=None):
+    kept_target = _resolve_kept_delivery_target(Path(root), create=False)
+    if kept_target is not None:
+        return _maintain_kept_spool_receipt(
+            Path(root), kept_target, read_limit, name, cutoff,
+            diagnostics=diagnostics, only_host_reasons=only_host_reasons,
+        )
     path, pending = root / "sent" / name, root / "pending" / name
     deleted_size = None
     try:
@@ -2808,9 +3514,11 @@ class _HostSettlementIO:
     pending_record = staticmethod(PendingGatewayReply.from_dict)
     record_key = staticmethod(_record_key)
     terminal_record = staticmethod(_terminal_claim_receipt)
-    terminal_path = staticmethod(terminal_json_path)
+    terminal_path = staticmethod(_delivery_terminal_path)
     projection = staticmethod(private_projection_connection)
     reclaim = staticmethod(_maintain_spool_receipt)
+    resolve_kept_target = staticmethod(_resolve_kept_delivery_target)
+    settle_kept_pending_in_tx = staticmethod(_settle_kept_delivery_pending_in_tx)
 
     @staticmethod
     def valid_route(record):
@@ -2830,9 +3538,32 @@ def maintain_owner_host_delivery(request):
 
 
 def read_shared_host_discard_summary(index):
-    from .host_delivery_settlement import _shared_cursor, _summary
+    from ..user_space import kept_files
+    from .host_delivery_settlement import _decode_kept_shared_cursor, _shared_cursor, _summary
 
-    with private_projection_connection(index, read_only=True, blocking=False) as db:
+    index_path = Path(index)
+    spool_root = index_path.parent
+    p_ref = kept_files.resolve_kept_dir_ref(spool_root / "pending")
+    s_ref = kept_files.resolve_kept_dir_ref(spool_root / "sent")
+    if p_ref is not None and s_ref is not None:
+        db_root, scope = p_ref.root, p_ref.family.scope
+        if scope == "gateway":
+            refresh_gateway_kept_db_identity(db_root)
+        if kept_files.is_family_marked(db_root, p_ref.family) or kept_files.is_family_marked(db_root, s_ref.family):
+            with kept_files._borrow_read_connection(db_root, scope, writable_hint=False) as conn:
+                has_meta = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ch_delivery_meta' LIMIT 1"
+                ).fetchone()
+                if has_meta is None:
+                    return _summary({})
+                row = conn.execute(
+                    "SELECT value FROM ch_delivery_meta WHERE key = 'host_settle_cursor'"
+                ).fetchone()
+                raw_cookie = str(row[0]) if row is not None else ""
+                return _summary(_decode_kept_shared_cursor(raw_cookie)[1])
+        if not index_path.is_file():
+            raise FileNotFoundError(str(index_path))
+    with private_projection_connection(index_path, read_only=True, blocking=False) as db:
         return _summary(_shared_cursor(db)[1])
 
 

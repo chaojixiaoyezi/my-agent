@@ -66,6 +66,7 @@ def write_runtime_fact_start_if_enabled(agent: object, params: object) -> None:
                     source=str(getattr(params, "source", "") or "run"),
                     phase="started",
                     delivery_contract=_delivery_contract(params),
+                    durable=False,
                 )
             )
     except Exception as exc:

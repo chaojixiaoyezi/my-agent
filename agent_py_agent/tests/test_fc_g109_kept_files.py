@@ -65,6 +65,8 @@ def _move_families():
 def test_file_and_db_modes_have_identical_behavior(tmp_path, monkeypatch, use_db):
     root = tmp_path / "gw"
     root.mkdir()
+    # 没声明“会写”的进程不搬家，照旧读写文件；声明过的走数据库。
+    monkeypatch.setattr(kept_files, "_WRITABLE_PROCESS", use_db)
     if use_db:
         kept_files.enable_root(root, scope="gateway")
     else:
@@ -309,8 +311,8 @@ observed = recovery.read_json_snapshot(marker_path, trusted_root=root)
 assert observed.load_error is None and observed.payload == expected["marker"]
 """
         expected_json = json.dumps({"receipt": receipt_dict, "marker": marker_dict})
-        old_tree_env = os.environ.get("MY_AGENT_RELEASE_1208_EXPORT") or "/private/tmp/xh/exp/rel1208-155d6e71a"
-        if (Path(old_tree_env) / "agent_py_agent" / "agent").is_dir():
+        old_tree_env = os.environ.get("MY_AGENT_RELEASE_1208_EXPORT", "")
+        if old_tree_env:
             old_tree = Path(old_tree_env).resolve()
             run_env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR") if k in os.environ} | {"PYTHONPATH": str(old_tree)}
             proc = subprocess.run(

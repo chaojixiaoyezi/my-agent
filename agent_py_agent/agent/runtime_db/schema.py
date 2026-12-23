@@ -58,6 +58,7 @@ from .operation_index_contract import TOOL_OPERATION_CREATED_INDEX_SQL
 from .recovery_guard import (
     RuntimeDatabaseDeferred,
     _runtime_sqlite_error_details,
+    begin_sqlite_borrow,
     classify_sqlite_operational_error,
     close_runtime_connection,
     guarded_runtime_connect,
@@ -214,6 +215,35 @@ _AGENT_RUNS_ACTIVE_TREE_INDEX_SQL = (
     "WHERE status IN ('', 'created')"
 )
 
+
+# 投递排期的定位行：网关自己的投递在 gateway_state.sqlite3，个人主动投递在本人 runtime.db，两处同一份建表语句。
+CH_DELIVERY_SQL = (
+    """CREATE TABLE IF NOT EXISTS ch_delivery_pending (
+        key TEXT PRIMARY KEY,
+        stable_id TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        due_at REAL NOT NULL,
+        watch_kind TEXT NOT NULL,
+        request_id TEXT NOT NULL
+    )""",
+    """CREATE INDEX IF NOT EXISTS idx_ch_delivery_pending_order
+        ON ch_delivery_pending(created_at, stable_id)""",
+    """CREATE INDEX IF NOT EXISTS idx_ch_delivery_pending_request
+        ON ch_delivery_pending(request_id, created_at, stable_id)""",
+    """CREATE INDEX IF NOT EXISTS idx_ch_delivery_pending_due
+        ON ch_delivery_pending(due_at, created_at, stable_id)
+        WHERE watch_kind != 'host_delivery'""",
+    """CREATE INDEX IF NOT EXISTS idx_ch_delivery_pending_cleanup_due
+        ON ch_delivery_pending(due_at, created_at, stable_id)
+        WHERE watch_kind = 'interrupted_cleanup'""",
+    """CREATE INDEX IF NOT EXISTS idx_ch_delivery_pending_delivery_due
+        ON ch_delivery_pending(due_at, created_at, stable_id)
+        WHERE watch_kind != 'host_delivery' AND watch_kind != 'interrupted_cleanup'""",
+    """CREATE TABLE IF NOT EXISTS ch_delivery_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    )""",
+)
 
 _BASE_RUNTIME_SQL = (
     """
@@ -612,6 +642,241 @@ _BASE_RUNTIME_SQL = (
         family TEXT PRIMARY KEY,
         enabled INTEGER NOT NULL,
         changes INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS conversation_guidance_entries (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        conv_scope TEXT NOT NULL,
+        guidance_id TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        dedupe_key TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'pending',
+        entry_json TEXT NOT NULL,
+        created_at REAL NOT NULL DEFAULT 0,
+        UNIQUE(conv_scope, guidance_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_conv_guidance_recent "
+    "ON conversation_guidance_entries(conv_scope, target_type, target_id, seq DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_conv_guidance_pending "
+    "ON conversation_guidance_entries(conv_scope, status, target_type, target_id, seq DESC) "
+    "WHERE status IN ('pending', 'unknown')",
+    """
+    CREATE TABLE IF NOT EXISTS conversation_guidance_delivered (
+        conv_scope TEXT NOT NULL,
+        guidance_id TEXT NOT NULL,
+        delivered_at REAL NOT NULL,
+        PRIMARY KEY(conv_scope, guidance_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS conversation_guidance_errors (
+        conv_scope TEXT NOT NULL,
+        queue_name TEXT NOT NULL,
+        byte_offset INTEGER NOT NULL,
+        error_text TEXT NOT NULL,
+        PRIMARY KEY(conv_scope, queue_name, byte_offset)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS conversation_guidance_replies (
+        conv_scope TEXT NOT NULL,
+        input_id TEXT NOT NULL CHECK(length(input_id) > 0),
+        thread_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        dedupe_key TEXT NOT NULL,
+        delivery_committed INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(conv_scope, input_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_conv_guidance_replies_scope "
+    "ON conversation_guidance_replies(conv_scope, thread_id, task_id, delivery_committed)",
+    """
+    CREATE TABLE IF NOT EXISTS conversation_observations (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        conv_scope TEXT NOT NULL,
+        observation_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        needs_main INTEGER NOT NULL DEFAULT 0,
+        observed_at REAL NOT NULL DEFAULT 0,
+        handled_at REAL NOT NULL DEFAULT 0,
+        wake_signal_id TEXT NOT NULL DEFAULT '',
+        is_corrupt INTEGER NOT NULL DEFAULT 0,
+        event_json TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_conv_obs_id "
+    "ON conversation_observations(conv_scope, observation_id)",
+    "CREATE INDEX IF NOT EXISTS idx_conv_obs_thread_seq "
+    "ON conversation_observations(conv_scope, thread_id, seq DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_conv_obs_unhandled "
+    "ON conversation_observations(conv_scope, seq) "
+    "WHERE handled_at <= 0 AND is_corrupt = 0",
+    "CREATE INDEX IF NOT EXISTS idx_conv_obs_pending_all "
+    "ON conversation_observations(conv_scope, observed_at, observation_id) "
+    "WHERE handled_at <= 0 AND is_corrupt = 0 AND needs_main = 1",
+    "CREATE INDEX IF NOT EXISTS idx_conv_obs_pending_thread "
+    "ON conversation_observations(conv_scope, thread_id, observed_at, observation_id) "
+    "WHERE handled_at <= 0 AND is_corrupt = 0 AND needs_main = 1",
+    "CREATE INDEX IF NOT EXISTS idx_conv_obs_pending_wake "
+    "ON conversation_observations(conv_scope, wake_signal_id, observed_at, observation_id) "
+    "WHERE handled_at <= 0 AND is_corrupt = 0 AND wake_signal_id != ''",
+    """
+    CREATE TABLE IF NOT EXISTS conversation_observation_acks (
+        conv_scope TEXT NOT NULL,
+        observation_id TEXT NOT NULL,
+        handled_at REAL NOT NULL,
+        PRIMARY KEY(conv_scope, observation_id)
+    )
+    """,
+    *CH_DELIVERY_SQL,
+    """
+    CREATE TABLE IF NOT EXISTS runtime_fact_locators (
+        directory TEXT PRIMARY KEY,
+        request_id TEXT NOT NULL DEFAULT '',
+        run_id TEXT NOT NULL DEFAULT '',
+        updated_at_ns INTEGER NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_runtime_fact_locators_updated ON runtime_fact_locators(updated_at_ns DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS telemetry_segments (
+        name TEXT PRIMARY KEY,
+        bucket TEXT NOT NULL,
+        serial INTEGER NOT NULL UNIQUE,
+        size INTEGER NOT NULL,
+        packed_at REAL NOT NULL,
+        mtime_ns INTEGER NOT NULL,
+        last_offset INTEGER NOT NULL,
+        tail_sha TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_telemetry_segment_bucket ON telemetry_segments(bucket, serial)",
+    """
+    CREATE TABLE IF NOT EXISTS telemetry_task_calls (
+        task_id TEXT PRIMARY KEY,
+        segment TEXT NOT NULL,
+        offset INTEGER NOT NULL,
+        length INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        original_relpath TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        packed_at REAL NOT NULL,
+        owner_id TEXT,
+        status TEXT,
+        trigger_kind TEXT,
+        started_at REAL,
+        ended_at REAL,
+        partial INTEGER NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_telemetry_partial_tasks ON telemetry_task_calls(task_id) WHERE partial=1",
+    "CREATE INDEX IF NOT EXISTS idx_telemetry_task_order ON telemetry_task_calls(started_at, task_id)",
+    "CREATE INDEX IF NOT EXISTS idx_telemetry_task_owner ON telemetry_task_calls(owner_id)",
+    "CREATE INDEX IF NOT EXISTS idx_telemetry_task_status ON telemetry_task_calls(status, started_at, task_id)",
+    "CREATE INDEX IF NOT EXISTS idx_telemetry_task_trigger ON telemetry_task_calls(trigger_kind, started_at, task_id)",
+    "CREATE INDEX IF NOT EXISTS idx_telemetry_task_segment ON telemetry_task_calls(segment, task_id)",
+    """
+    CREATE TABLE IF NOT EXISTS telemetry_rounds (
+        task_id TEXT NOT NULL,
+        generation TEXT NOT NULL,
+        pos INTEGER NOT NULL,
+        first_seq INTEGER NOT NULL,
+        last_seq INTEGER NOT NULL,
+        raw_size INTEGER NOT NULL,
+        segment TEXT NOT NULL,
+        offset INTEGER NOT NULL,
+        length INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        original_relpath TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        packed_at REAL NOT NULL,
+        PRIMARY KEY(task_id, generation, pos)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_telemetry_round_page ON telemetry_rounds(task_id, generation, last_seq)",
+    "CREATE INDEX IF NOT EXISTS idx_telemetry_round_segment ON telemetry_rounds(segment, task_id)",
+    """
+    CREATE TABLE IF NOT EXISTS telemetry_legacy (
+        name TEXT PRIMARY KEY,
+        stamp TEXT NOT NULL,
+        segment TEXT NOT NULL,
+        offset INTEGER NOT NULL,
+        length INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        original_relpath TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        packed_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_telemetry_legacy_segment ON telemetry_legacy(segment)",
+    """
+    CREATE TABLE IF NOT EXISTS telemetry_pieces (
+        name TEXT NOT NULL,
+        pos INTEGER NOT NULL,
+        raw_size INTEGER NOT NULL,
+        generation TEXT NOT NULL,
+        first_seq INTEGER NOT NULL,
+        last_seq INTEGER NOT NULL,
+        segment TEXT NOT NULL,
+        offset INTEGER NOT NULL,
+        length INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        original_relpath TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        packed_at REAL NOT NULL,
+        PRIMARY KEY(name, pos)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_telemetry_piece_segment ON telemetry_pieces(segment)",
+    """
+    CREATE TABLE IF NOT EXISTS telemetry_verified (
+        name TEXT NOT NULL,
+        segment TEXT NOT NULL,
+        stamp TEXT NOT NULL,
+        PRIMARY KEY(name, segment)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS telemetry_progress (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS model_usage_events (
+        space TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        byte_offset INTEGER NOT NULL CHECK(byte_offset >= 0),
+        event_id TEXT NOT NULL,
+        scope_key TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        row_kind INTEGER NOT NULL DEFAULT 0,
+        raw_line BLOB NOT NULL,
+        PRIMARY KEY(space, thread_id, byte_offset),
+        UNIQUE(space, thread_id, event_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_model_usage_events_scope "
+    "ON model_usage_events(space, thread_id, scope_key, byte_offset) WHERE row_kind = 0",
+    "CREATE INDEX IF NOT EXISTS idx_model_usage_events_thread_time "
+    "ON model_usage_events(space, thread_id, created_at, event_id) WHERE row_kind = 0",
+    "CREATE INDEX IF NOT EXISTS idx_model_usage_events_space_time "
+    "ON model_usage_events(space, created_at, thread_id) WHERE row_kind = 0",
+    "CREATE INDEX IF NOT EXISTS idx_model_usage_events_corrupt "
+    "ON model_usage_events(space, thread_id) WHERE row_kind > 0",
+    """
+    CREATE TABLE IF NOT EXISTS model_usage_legacy_retirements (
+        space TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        legacy_name TEXT NOT NULL,
+        status TEXT NOT NULL,
+        event_count INTEGER NOT NULL,
+        verified_at REAL NOT NULL,
+        files TEXT NOT NULL,
+        PRIMARY KEY(space, thread_id)
     )
     """,
 )
@@ -1449,10 +1714,11 @@ class RuntimeSchemaMixin:
                 _close_runtime_after_error(conn, original)
             return
         shared_tag = _RUNTIME_PARKING_OPENER.get() if scope_tag is None else None
-        if identity is not None and shared_tag is None and scope_tag is None and owns_connection_scope():
+        if identity is not None and shared_tag is None and owns_connection_scope():
             scope = current_connection_scope()
             abs_path = Path(os.path.abspath(self.db_path))
-            key = _GuardedKey(scope.pid, scope.thread_id, abs_path, False, None, None)
+            begin_sqlite_borrow(abs_path)
+            key = _GuardedKey(scope.pid, scope.thread_id, abs_path, False, scope_tag, None)
             entry = scope.entries.get(key)
             if (entry is not None and not entry.in_use and entry.cacheable
                     and isinstance(entry.conn, TrackedSQLiteConnection)

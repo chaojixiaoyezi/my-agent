@@ -3866,23 +3866,137 @@ def _snapshot_lock_proof(home, lock, current, *, moving=False):
         return ""
 
 
+def _plan_kept_snapshot_row(
+    context: _RetentionScanContext,
+    actions: list[MemoryRetentionAction],
+    kept: list[Path],
+    path: Path,
+    body: bytes,
+    mtime_ns: int,
+    cutoff: float,
+) -> None:
+    keep = (
+        path.name.startswith(_CONTEXT_BUNDLE_LATEST_PREFIX)
+        or (mtime_ns / 1_000_000_000) >= cutoff
+        or _snapshot_task_held(context, path)
+    )
+    if keep:
+        kept.append(path)
+        return
+    actions.append(
+        _action(
+            category="context_bundle_snapshot",
+            operation="trash_file",
+            path=path,
+            reason=f"older_than_{_CONTEXT_BUNDLE_SNAPSHOT_DAYS}_days",
+            destination=_trash_destination(
+                context.home,
+                category="context_bundle_snapshot",
+                path=path,
+                now=context.now,
+            ),
+            proof=_ActionProof(
+                source_fingerprint=hashlib.sha256(body).hexdigest(),
+                cutoff_timestamp=cutoff,
+            ),
+        )
+    )
+
+
 # LLM: 快照范围 = memory_archive/snapshots/context_bundles/<日期>/ 下的 <请求>.json 与 .md；latest 副本
 #   永不参与删除（但它的引用照算）。30 天内改过的都保留，进行中回合的快照天然安全；命中 30 天的交给
 #   trash_file 移进回收站，不做永久删除。清单引用只从"不会被移走的剩余 .json"里读，被移走的那批不算。
 # LLM: 预算模式以相对路径全序选有界窗口；每个文件计条目/字节，未读完只返回部分发现。
-# 函数用途: 扫描过期快照文件，返回动作与本片保留的JSON引用来源。
+# 函数用途: 扫描过期快照（数据库保管行与遗留散件），返回动作与本片保留的JSON引用来源。
 def _snapshot_retention_actions(
     context: _RetentionScanContext,
     root: Path,
 ) -> tuple[list[MemoryRetentionAction], tuple[Path, ...]]:
-    if not root.exists():
-        context.scan_cursor.pop(_scan_cursor_key(context.home, "snapshot", root), None)
+    from ..user_space import kept_files
+    from ..user_space.kept_file_families import resolve_kept_path
+
+    cursor_key = _scan_cursor_key(context.home, "snapshot", root)
+    probe_ref = resolve_kept_path(root / "2000-01-01" / "probe.json")
+    kept_ref = (
+        probe_ref
+        if probe_ref is not None and kept_files.is_family_marked(probe_ref.root, probe_ref.family)
+        else None
+    )
+    if kept_ref is None and not root.exists():
+        context.scan_cursor.pop(cursor_key, None)
         return [], ()
     cutoff = context.now.timestamp() - _CONTEXT_BUNDLE_SNAPSHOT_DAYS * _DAY_SECONDS
     actions: list[MemoryRetentionAction] = []
     kept: list[Path] = []
+
+    if kept_ref is not None:
+        raw_cursor = context.scan_cursor.get(cursor_key)
+        disk_only = isinstance(raw_cursor, dict) and "kept_after" not in raw_cursor and bool(raw_cursor)
+        if not disk_only:
+            after_key = raw_cursor.get("kept_after", "") if isinstance(raw_cursor, dict) else ""
+            if not isinstance(after_key, str):
+                after_key = ""
+            budget = context.scan_budget
+            if budget is not None:
+                if budget.exhausted():
+                    context.scan_partial = True
+                    context.scan_cursor[cursor_key] = {"kept_after": after_key}
+                    return actions, tuple(kept)
+                limit = min(RETENTION_SCAN_SLICE_ENTRIES, max(0, budget.max_entries - budget.entries))
+                with kept_files._borrow_read_connection(kept_ref.root, "user") as conn:
+                    rows = conn.execute(
+                        "SELECT key, body, mtime_ns FROM kept_files "
+                        "WHERE family='user_context_bundle' AND key > ? ORDER BY key LIMIT ?",
+                        (after_key, limit + 1),
+                    ).fetchall()
+                for raw_key, raw_body, mtime_ns in rows[:limit]:
+                    if budget.exhausted():
+                        context.scan_partial = True
+                        context.scan_cursor[cursor_key] = {"kept_after": after_key}
+                        return actions, tuple(kept)
+                    body_bytes = bytes(raw_body)
+                    if len(body_bytes) > budget.max_bytes:
+                        budget.charge(entries=1)
+                        after_key = str(raw_key)
+                        context.errors.append(_state_error("MEMORY_RETENTION_SCAN_ENTRY_TOO_LARGE", root / after_key))
+                        continue
+                    if len(body_bytes) > budget.max_bytes - budget.size:
+                        context.scan_partial = True
+                        context.scan_cursor[cursor_key] = {"kept_after": after_key}
+                        return actions, tuple(kept)
+                    budget.charge(entries=1, size=len(body_bytes))
+                    after_key = str(raw_key)
+                    _plan_kept_snapshot_row(
+                        context, actions, kept, root / after_key, body_bytes, int(mtime_ns), cutoff
+                    )
+                if len(rows) > limit:
+                    context.scan_partial = True
+                    context.scan_cursor[cursor_key] = {"kept_after": after_key}
+                    return actions, tuple(kept)
+                context.scan_cursor.pop(cursor_key, None)
+            else:
+                while True:
+                    with kept_files._borrow_read_connection(kept_ref.root, "user") as conn:
+                        rows = conn.execute(
+                            "SELECT key, body, mtime_ns FROM kept_files "
+                            "WHERE family='user_context_bundle' AND key > ? ORDER BY key LIMIT ?",
+                            (after_key, RETENTION_SCAN_SLICE_ENTRIES),
+                        ).fetchall()
+                    if not rows:
+                        break
+                    for raw_key, raw_body, mtime_ns in rows:
+                        after_key = str(raw_key)
+                        _plan_kept_snapshot_row(
+                            context, actions, kept, root / after_key, bytes(raw_body), int(mtime_ns), cutoff
+                        )
+                    if len(rows) < RETENTION_SCAN_SLICE_ENTRIES:
+                        break
+        if not root.exists():
+            context.scan_cursor.pop(cursor_key, None)
+            return actions, tuple(kept)
+
     paths = (sorted(root.rglob("*")) if context.scan_budget is None else
-             _budgeted_scan_paths(context, root, _scan_cursor_key(context.home, "snapshot", root), recursive=True))
+             _budgeted_scan_paths(context, root, cursor_key, recursive=True))
     for path in paths:
         if path.is_symlink():
             context.errors.append(_symlink_error(path))
@@ -3944,8 +4058,11 @@ def _keep_snapshot(
 def _snapshot_task_held(context: _RetentionScanContext, path: Path) -> bool:
     if not context.held_task_ids:
         return False
+    from ..user_space import kept_files
+
     metadata_path = path.with_suffix(".json")
-    report = read_json_object_report(metadata_path, context="memory_retention.context_bundle_hold")
+    with kept_files.writable_process_scope(False):
+        report = read_json_object_report(metadata_path, context="memory_retention.context_bundle_hold")
     if report.load_error is not None:
         context.errors.append(MemoryRetentionError(
             "MEMORY_RETENTION_CONTEXT_BUNDLE_INVALID", str(metadata_path),
@@ -3965,7 +4082,12 @@ def _manifest_retention_actions(
     root: Path,
     kept: tuple[Path, ...],
 ) -> list[MemoryRetentionAction]:
-    if not root.exists():
+    from ..user_space import kept_files
+    from ..user_space.kept_file_families import resolve_kept_dir
+
+    resolved_dir = resolve_kept_dir(root)
+    kept_marked = resolved_dir is not None and kept_files.is_family_marked(resolved_dir[0], resolved_dir[1])
+    if not kept_marked and not root.exists():
         return []
     referenced, complete = _referenced_manifest_shas(kept, context.errors)
     if not complete:
@@ -3973,13 +4095,33 @@ def _manifest_retention_actions(
     cutoff = context.now.timestamp() - _CONTEXT_BUNDLE_SNAPSHOT_DAYS * _DAY_SECONDS
     actions: list[MemoryRetentionAction] = []
     packed = None
-    for path in sorted(root.glob("*.json")):
-        if path.is_symlink():
+    kept_names: set[str] = set()
+    if kept_marked:
+        with kept_files.writable_process_scope(False):
+            kept_names = set(kept_files.listing(root, "*.json"))
+    disk_paths = {path.name: path for path in sorted(root.glob("*.json"))} if root.exists() else {}
+    for name in sorted(kept_names | disk_paths.keys()):
+        path = disk_paths.get(name, root / name)
+        if name in disk_paths and path.is_symlink():
             context.errors.append(_symlink_error(path))
             continue
-        if not path.is_file() or path.stem in referenced:
+        if path.stem in referenced:
             continue
-        if _mtime(path) >= cutoff:
+        if name in kept_names and name not in disk_paths:
+            with kept_files.writable_process_scope(False):
+                hit = kept_files.read_with_stat(path)
+            if hit is None:
+                continue
+            mtime_s = hit[1].st_mtime_ns / 1_000_000_000
+            digest = hashlib.sha256(hit[0]).hexdigest()
+        else:
+            if not path.is_file():
+                continue
+            mtime_s = _mtime(path)
+            if mtime_s >= cutoff:
+                continue
+            digest = file_fingerprint(path)
+        if mtime_s >= cutoff:
             continue
         if packed is None:
             # 已打包的上下文包不进回收站，它们的引用与剩余快照同算；读不全就本轮不回收任何清单。
@@ -4001,7 +4143,7 @@ def _manifest_retention_actions(
                     now=context.now,
                 ),
                 proof=_ActionProof(
-                    source_fingerprint=file_fingerprint(path),
+                    source_fingerprint=digest,
                     cutoff_timestamp=cutoff,
                 ),
             )
@@ -4016,41 +4158,73 @@ def _referenced_manifest_shas(
     kept: tuple[Path, ...],
     errors: list[MemoryRetentionError],
 ) -> tuple[frozenset[str], bool]:
+    from ..user_space import kept_files
+
     shas: set[str] = set()
     complete = True
-    for path in kept:
-        report = read_json_object_report(path, context="memory_retention.context_bundle_snapshot")
-        if report.load_error is not None:
-            errors.append(
-                MemoryRetentionError(
-                    "MEMORY_RETENTION_CONTEXT_BUNDLE_INVALID",
-                    str(path),
-                    "snapshot summary is unreadable; tool manifests stay untouched this run",
+    with kept_files.writable_process_scope(False):
+        for path in kept:
+            report = read_json_object_report(path, context="memory_retention.context_bundle_snapshot")
+            if report.load_error is not None:
+                errors.append(
+                    MemoryRetentionError(
+                        "MEMORY_RETENTION_CONTEXT_BUNDLE_INVALID",
+                        str(path),
+                        "snapshot summary is unreadable; tool manifests stay untouched this run",
+                    )
                 )
-            )
-            complete = False
-            continue
-        manifest = report.payload.get("tool_manifest")
-        if not isinstance(manifest, dict):
-            continue
-        sha = str(manifest.get("manifest_sha256") or "").strip()
-        ref = str(manifest.get("manifest_ref") or "").strip()
-        if sha and ref:
-            shas.add(sha)
+                complete = False
+                continue
+            manifest = report.payload.get("tool_manifest")
+            if not isinstance(manifest, dict):
+                continue
+            sha = str(manifest.get("manifest_sha256") or "").strip()
+            ref = str(manifest.get("manifest_ref") or "").strip()
+            if sha and ref:
+                shas.add(sha)
     return frozenset(shas), complete
 
 
 # LLM: 执行端在快照动作结束后重读当前引用；返回值仅限本次 apply 使用，不持久化为第二份权威索引。
-# 函数用途: 汇总磁盘上仍存在的快照引用，保护移动失败、规划后变化或新增的快照所用清单。
+# 函数用途: 汇总仍存在的快照引用（数据库保管行与遗留散件），保护移动失败、规划后变化或新增的快照所用清单。
 def current_tool_manifest_references(home: object) -> tuple[frozenset[str], bool]:
+    from ..user_space import kept_files
+    from ..user_space.kept_file_families import resolve_kept_path
+
     root = Path(home.owner_home_dir) / "memory_archive" / "snapshots" / "context_bundles"
-    referenced, complete = frozenset(), True
+    candidates: list[Path] = []
+    probe_ref = resolve_kept_path(root / "2000-01-01" / "probe.json")
+    kept_ref = (
+        probe_ref
+        if probe_ref is not None and kept_files.is_family_marked(probe_ref.root, probe_ref.family)
+        else None
+    )
+    if kept_ref is not None:
+        after_key = ""
+        while True:
+            with kept_files._borrow_read_connection(kept_ref.root, "user") as conn:
+                rows = conn.execute(
+                    "SELECT key FROM kept_files WHERE family='user_context_bundle' AND key > ? ORDER BY key LIMIT ?",
+                    (after_key, RETENTION_SCAN_SLICE_ENTRIES),
+                ).fetchall()
+            if not rows:
+                break
+            for (raw_key,) in rows:
+                after_key = str(raw_key)
+                if after_key.endswith(".json"):
+                    candidates.append(root / after_key)
+            if len(rows) < RETENTION_SCAN_SLICE_ENTRIES:
+                break
     if root.exists():
-        paths = tuple(root.rglob("*.json"))
-        if root.is_symlink() or any(path.is_symlink() for path in paths):
+        disk_paths = tuple(root.rglob("*.json"))
+        if root.is_symlink() or any(path.is_symlink() for path in disk_paths):
             return frozenset(), False
+        seen = set(candidates)
+        candidates.extend(path for path in disk_paths if path not in seen)
+    referenced, complete = frozenset(), True
+    if candidates:
         errors: list[MemoryRetentionError] = []
-        referenced, complete = _referenced_manifest_shas(paths, errors)
+        referenced, complete = _referenced_manifest_shas(tuple(candidates), errors)
     packed = _packed_manifest_shas(home)
     if packed is False:
         return referenced, False

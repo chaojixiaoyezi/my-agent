@@ -103,10 +103,11 @@ def test_dual_owner_scale_and_reversible_grace(tmp_path, owner_id):
             name = frame['original_relpath'].split('/')[-1]
             new_sources[name] = raw
     assert len(new_sources) == 2 * N
-    with closing(sqlite3.connect(telemetry / 'task_calls.sqlite3')) as db:
+    assert not (telemetry / 'task_calls.sqlite3').exists()
+    with closing(sqlite3.connect(home / 'runtime.db')) as db:
         assert db.execute('PRAGMA auto_vacuum').fetchone()[0] == 2
-        assert db.execute('SELECT count(*) FROM task_calls').fetchone()[0] == N
-        assert db.execute('SELECT count(*) FROM rounds').fetchone()[0] == N
+        assert db.execute('SELECT count(*) FROM telemetry_task_calls').fetchone()[0] == N
+        assert db.execute('SELECT count(*) FROM telemetry_rounds').fetchone()[0] == N
 
     directory.mkdir(exist_ok=True)
     source = {f'old-{i}': old_task(directory, owner_id, f'old-{i}', i) for i in range(N)}
@@ -307,7 +308,7 @@ def test_indexed_page_failure_retry_and_safe_legacy_fallback(tmp_path, owner_id,
     assert ins.get_task_call("t2")["task_id"] == "t2"
     assert ins.list_task_calls_report(limit=3)["coverage"]["status"] == "partial"
     parked.rename(segment)
-    (loose.parent / "task_calls.sqlite3").rename(tmp_path / "offline-index")
+    pack._clear_runtime_telemetry_tables(home)
     assert ins.get_task_call("t2")["task_id"] == "t2"
     assert ins.list_task_calls_report(limit=3)["coverage"]["status"] == "partial"
 
@@ -438,13 +439,19 @@ def test_offline_unpack_retries_without_reading_segment_eof(tmp_path, monkeypatc
     def unexpected_decode(*_args):
         pytest.fail('cannot scan physical segment bytes without committed bounds')
 
+    from agent_py_agent.agent.runtime_db.recovery_guard import retire_local_idle_runtime_connections
+    from agent_py_agent.agent.user_space import kept_files
+
+    assert kept_files.is_family_marked(owner, pack._TELEMETRY_MARKER_FAMILY)
+    retire_local_idle_runtime_connections(owner / 'runtime.db')
     monkeypatch.setattr(sqlite_pool, '_CAPACITY', sqlite_pool._CapacityLedger())
     monkeypatch.setattr(sqlite_pool, '_APPLIED_LIMITS', sqlite_pool._AppliedSqliteLimits())
     monkeypatch.setattr(sqlite_pool, 'SQLITE_CONNECTIONS_PER_DB_COUNT', 1)
     monkeypatch.setattr(sqlite_pool, '_fd_soft_limit', lambda: 100_000)
+    target_db = owner / 'runtime.db' if capacity_key == '_PACK_INDEX' else owner.joinpath(*getattr(pack, capacity_key))
     with monkeypatch.context() as context:
         context.setattr(pack, '_decode_frame', unexpected_decode)
-        reservation = sqlite_pool.reserve_sqlite_connection(owner.joinpath(*getattr(pack, capacity_key)))
+        reservation = sqlite_pool.reserve_sqlite_connection(target_db)
         try:
             refused = unpack_segments_to_legacy(owner)
         finally:
@@ -907,5 +914,6 @@ def test_projection_only_owner_automatically_packs_at_zero_grace(tmp_path):
     volumes = list(segments.glob('week-*.jsonl'))
     assert len(volumes) > 1
     assert {path.name: path.read_bytes() for path in legacy.iterdir()} == original
-    with closing(sqlite3.connect(legacy.parent / 'task_calls.sqlite3')) as db:
-        assert db.execute('SELECT count(*) FROM legacy').fetchone()[0] == 2 * N
+    assert not (legacy.parent / 'task_calls.sqlite3').exists()
+    with closing(sqlite3.connect(Path(home.owner_home_dir) / 'runtime.db')) as db:
+        assert db.execute('SELECT count(*) FROM telemetry_legacy').fetchone()[0] == 2 * N

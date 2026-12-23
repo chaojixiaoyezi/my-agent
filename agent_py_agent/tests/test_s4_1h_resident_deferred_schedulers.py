@@ -51,15 +51,14 @@ def test_fork_reset_keeps_residency():
 def test_process_level_schedulers_are_resident():
     from agent_py_agent.agent.agent_core.tool_loop import tool_wait_input
     from agent_py_agent.agent.backends import gateway_helpers
-    from agent_py_agent.agent.conversation import compact_progress_pulse, store_usage
+    from agent_py_agent.agent.conversation import compact_progress_pulse
     from agent_py_agent.agent.gateway_parts import stream_events
     from agent_py_agent.agent.plugin_channel import pool
     from agent_py_agent.agent.tooling import _filesystem_helpers
 
     schedulers = (daemon_executor.RUNTIME_DEADLINES, _filesystem_helpers._DISCOVERY_DEADLINES, pool._IDLE_CLOSE_TICKS,
                   gateway_helpers._STREAM_WATCHDOG_CALLS, stream_events._THINKING_FLUSH_CALLS,
-                  tool_wait_input._input_watermarks._scheduler, compact_progress_pulse._SCHEDULER,
-                  store_usage._USAGE_SOURCE_RETRIES)
+                  tool_wait_input._input_watermarks._scheduler, compact_progress_pulse._SCHEDULER)
     assert all(scheduler._resident for scheduler in schedulers)
 
 
