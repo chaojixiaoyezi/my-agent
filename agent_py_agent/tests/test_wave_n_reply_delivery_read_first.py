@@ -1,4 +1,5 @@
-from contextlib import contextmanager
+import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -15,6 +16,7 @@ from agent_py_agent.agent.adapter.delivery import (
 )
 from agent_py_agent.agent.adapter.progress_draft import GatewayProgressBatch
 from agent_py_agent.agent.delivery.progress import ProgressDeliveryReceipt
+from agent_py_agent.agent.user_space import kept_files
 
 
 @pytest.fixture(params=[("local", "main", ""), ("feishu", "ou_wave_n", "oc_wave_n")])
@@ -59,29 +61,36 @@ def reply_case(request, tmp_path, monkeypatch):
 
 @pytest.fixture
 def durable_io(reply_case, monkeypatch):
-    store = reply_case.store
-    xact = delivery.private_projection_connection
-    fsync = delivery.os.fsync
-    statements = []
-    syncs = []
+    target = kept_files.db_path_for_root(reply_case.store.root.parent)
+    begin, fsync = kept_files._begin_write, delivery.os.fsync
+    statements, writes, connections = [], [], set()
 
-    @contextmanager
-    def observe_transactions(path, **options):
-        with xact(path, **options) as db:
-            if path == store.root / "pending.sqlite3" and not options.get("read_only"):
-                db.set_trace_callback(statements.append)
-            yield db
+    def record_begin(db, path, wait_ms):
+        if path == target:
+            before = db.total_changes
 
-    def observe_fsync(fd):
+            def trace(sql):
+                if sql == "COMMIT":
+                    statements.append(sql)
+                    if db.total_changes != before:
+                        writes.append("database")
+
+            connections.add(db)
+            db.set_trace_callback(trace)
+        return begin(db, path, wait_ms)
+
+    def record_fsync(fd):
         fsync(fd)
-        syncs.append(fd)
+        writes.append("file")
 
     with monkeypatch.context() as patches:
-        patches.setattr(delivery, "private_projection_connection", observe_transactions)
-        patches.setattr(delivery.os, "fsync", observe_fsync)
-        yield statements, syncs
-    with xact(store.root / "pending.sqlite3") as db:
-        db.set_trace_callback(None)
+        patches.setattr(kept_files, "_begin_write", record_begin)
+        patches.setattr(delivery.os, "fsync", record_fsync)
+        try:
+            yield statements, writes
+        finally:
+            for db in connections:
+                db.set_trace_callback(None)
 
 
 @pytest.mark.parametrize("kind,field", [
@@ -101,48 +110,50 @@ def test_unchanged_and_unreadable_reply_polls_do_zero_durable_writes(
     current, _ = case.worker.enqueue(record)
     if transient_error:
         setattr(case, field, OSError("temporary poll failure"))
-    statements, syncs = durable_io
-    assert "COMMIT" in statements and syncs
+    statements, writes = durable_io
+    assert "COMMIT" in statements and writes
     statements.clear()
-    syncs.clear()
-    index = case.store.root / "pending.sqlite3"
+    writes.clear()
+    database = kept_files.db_path_for_root(case.store.root.parent)
     path = case.store._pending_path(current.stable_id)
-    before = index.stat().st_mtime_ns, path.stat().st_mtime_ns, path.stat().st_ino
-
-    for _ in range(5):
-        assert case.worker.run_once() == 0
-        case.now += 1
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, isolation_level=None)) as db:
+        version = db.execute("PRAGMA data_version").fetchone()
+        before = kept_files.stat(path)
+        for _ in range(5):
+            assert case.worker.run_once() == 0
+            case.now += 1
+        assert db.execute("PRAGMA data_version").fetchone() == version
+        assert kept_files.stat(path) == before
 
     assert len([name for name, owner in case.polls if name == field and not owner]) == 5
     assert case.store.pending() == [current]
     assert case.io == []
-    assert "COMMIT" not in statements and syncs == []
-    assert (index.stat().st_mtime_ns, path.stat().st_mtime_ns, path.stat().st_ino) == before
+    assert "COMMIT" not in statements and writes == []
 
 
 def test_progress_and_terminal_acquire_once_and_preserve_idempotency(reply_case, durable_io):
     case = reply_case
     case.worker.enqueue(case.record)
-    statements, syncs = durable_io
+    statements, writes = durable_io
     statements.clear()
-    syncs.clear()
+    writes.clear()
     case.progress = GatewayProgressBatch(("progress",), 1, "stream")
     assert case.worker.run_once() == 0
     assert case.store.pending()[0].progress_cursor == 1
     assert case.store.pending()[0].claim_epoch == 1
-    assert "COMMIT" in statements and syncs
+    assert "COMMIT" in statements and writes
 
     statements.clear()
-    syncs.clear()
+    writes.clear()
     case.now += 2
     case.progress = GatewayProgressBatch((), 1, "stream")
     assert case.worker.run_once() == 0
-    assert "COMMIT" not in statements and syncs == []
+    assert "COMMIT" not in statements and writes == []
 
     case.response = "final"
     assert case.worker.run_once() == 1
     assert case.store.terminal_receipt("turn")["claim_epoch"] == 2
-    assert "COMMIT" in statements and syncs
+    assert "COMMIT" in statements and writes
     assert case.worker.run_once() == 0
     assert case.worker.enqueue(case.record) == (None, False)
     assert case.io == [("progress:0", "progress"), ("final", "final")]
@@ -153,22 +164,22 @@ def test_live_claim_is_skipped_and_expired_claim_is_released_once(reply_case, du
     current, _ = case.worker.enqueue(case.record)
     claimed = case.store.claim(current, owner="other", now=case.now, ttl=5)
     assert claimed is not None
-    statements, syncs = durable_io
+    statements, writes = durable_io
     statements.clear()
-    syncs.clear()
+    writes.clear()
     assert case.worker.run_once() == 0
-    assert case.polls == [] and "COMMIT" not in statements and syncs == []
+    assert case.polls == [] and "COMMIT" not in statements and writes == []
 
     case.now += 5
     assert case.worker.run_once() == 0
     assert case.store.pending()[0].claim_owner == ""
     assert case.store.pending()[0].claim_epoch == 2
-    assert statements.count("COMMIT") == 4 and len(syncs) == 2
+    assert statements.count("COMMIT") == 2 and writes == ["database", "database"]
 
     statements.clear()
-    syncs.clear()
+    writes.clear()
     assert case.worker.run_once() == 0
-    assert "COMMIT" not in statements and syncs == []
+    assert "COMMIT" not in statements and writes == []
 
 
 def test_reply_read_followed_by_concurrent_claim_cannot_send_stale_snapshot(reply_case, durable_io):
@@ -180,12 +191,12 @@ def test_reply_read_followed_by_concurrent_claim_cannot_send_stale_snapshot(repl
         return "ready"
 
     case.worker._poll_response = read
-    statements, syncs = durable_io
+    statements, writes = durable_io
     statements.clear()
-    syncs.clear()
+    writes.clear()
     assert case.worker.run_once() == 0
     assert case.store.pending()[0].claim_owner == "competing"
-    assert statements.count("COMMIT") == 2 and len(syncs) == 1
+    assert statements.count("COMMIT") == 2 and writes == ["database"]
     assert case.io == []
 
 
@@ -207,15 +218,15 @@ def test_frozen_progress_retries_when_cursor_has_already_advanced(reply_case, du
     row = case.store.pending()[0]
     assert row.progress_cursor == 1 and row.progress_draft["reconcile_pending"]
     case.progress = GatewayProgressBatch((), 1, "stream")
-    statements, syncs = durable_io
+    statements, writes = durable_io
     statements.clear()
-    syncs.clear()
+    writes.clear()
     assert case.worker.run_once() == 0
-    assert "COMMIT" not in statements and syncs == []
+    assert "COMMIT" not in statements and writes == []
 
     case.now = row.progress_draft["retry_at"]
     assert case.worker.run_once() == 0
-    assert "COMMIT" in statements and syncs
+    assert "COMMIT" in statements and writes
     assert attempts == [("progress:0", "frozen progress"), ("progress:1", "frozen progress")]
     assert case.store.pending()[0].progress_draft["display_message_id"] == "visible"
     assert case.worker.run_once() == 0
@@ -265,23 +276,23 @@ def test_expired_dispatch_is_reconciled_once_while_result_is_unavailable(
     else:
         case.response = None
     case.now += 6
-    statements, syncs = durable_io
+    statements, writes = durable_io
     statements.clear()
-    syncs.clear()
+    writes.clear()
     monkeypatch.setattr(delivery, "_dispatch_owner_live", lambda _: None)
     assert case.worker.run_once() == 0
-    assert "COMMIT" not in statements and syncs == []
+    assert "COMMIT" not in statements and writes == []
 
     monkeypatch.setattr(delivery, "_dispatch_owner_live", lambda _: False)
     assert case.worker.run_once() == 0
     row = case.store.pending()[0]
     assert row.claim_epoch == 2
     assert row.claim_owner == "" and row.dispatch["state"] == "retryable"
-    assert statements.count("COMMIT") == 4 and len(syncs) == 2
+    assert statements.count("COMMIT") == 2 and writes == ["database", "database"]
     statements.clear()
-    syncs.clear()
+    writes.clear()
     assert case.worker.run_once() == 0
-    assert "COMMIT" not in statements and syncs == []
+    assert "COMMIT" not in statements and writes == []
     assert case.store.pending() == [row]
 
     if append_progress:
@@ -306,15 +317,15 @@ def test_card_step_projection_cannot_wake_legacy_text_draft(reply_case, durable_
     case.progress = GatewayProgressBatch(
         (), 3, render_kind="card", source_revision=9, steps=({"step_id": "existing-step"},),
     )
-    statements, syncs = durable_io
+    statements, writes = durable_io
     statements.clear()
-    syncs.clear()
+    writes.clear()
 
     for _ in range(3):
         assert case.worker.run_once() == 0
         case.now += 1
     assert case.store.pending() == [current]
-    assert "COMMIT" not in statements and syncs == []
+    assert "COMMIT" not in statements and writes == []
     assert case.io == []
 
 
