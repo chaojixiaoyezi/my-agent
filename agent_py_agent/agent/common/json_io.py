@@ -1240,8 +1240,15 @@ def path_thread_lock(path: Path) -> _PathLock:
         return handle
 
 
+def _is_kept_gateway_lock_only_path(path: Path) -> bool:
+    parts = path.parts
+    if len(parts) < 3 or parts[-2] not in ("turn_transitions", "terminal_replays"):
+        return False
+    return _kept_files().is_enabled(Path(*parts[:-2]), scope="gateway")
+
+
 def _path_lock_key(path: Path) -> tuple[int, int, str] | str:
-    if _kept_files().active_ref(path) is not None:
+    if _kept_files().active_ref(path) is not None or _is_kept_gateway_lock_only_path(path):
         return os.path.abspath(os.fspath(path))
     # 保留 Windows 实际大小写/挂载点及非常规路径的原解析；文件夹存在时用 (父目录 dev, ino, 文件名) 而不做 realpath。
     if os.name == "nt" or path.name in ("", ".", ".."):
@@ -1358,7 +1365,7 @@ def _locked_json_path(path: Path, *, blocking: bool = True, birth_commit: Callab
         if not acquired:
             reason = "共享文件线程锁繁忙" if deadline_s is None else "共享文件线程锁取锁超时"
             raise BlockingIOError(reason)
-        if _kept_files().active_ref(path) is not None:
+        if _kept_files().active_ref(path) is not None or _is_kept_gateway_lock_only_path(path):
             yield
             return
         options = {} if birth_commit is None else {"birth_commit": birth_commit}

@@ -1130,14 +1130,30 @@ def _private_json_lock(path: Path, *, blocking: bool = True):
 def _locked_json_path(path: Path, *, blocking: bool = True, category=None):
     from ..concurrency.lock_order import category_for_path, check_order, ordered_lock
 
-    if _kept_files().active_ref(path) is not None:
+    if _kept_files().active_ref(path) is not None or (
+        len(path.parts) >= 3
+        and path.parts[-2] in ("turn_transitions", "terminal_replays")
+        and _kept_files().is_enabled(Path(*path.parts[:-2]), scope="gateway")
+    ):
         handle = path_thread_lock(path)
         level = category_for_path(path, category)
-        with ordered_lock(level, handle.lock, blocking=blocking, observed_path=path) as acquired:
-            if not acquired:
-                raise BlockingIOError("original_file_transition_busy")
-            with _held_gateway_lock():
-                yield
+        armed = _armed_request_deadline() if blocking else None
+        if armed is None:
+            with ordered_lock(level, handle.lock, blocking=blocking, observed_path=path) as acquired:
+                if not acquired:
+                    raise BlockingIOError("original_file_transition_busy")
+                with _held_gateway_lock():
+                    yield
+            return
+        with _scoped_commit_deadline(armed):
+            deadline = _effective_request_lock_deadline(armed)
+            _check_http_lock_deadline(armed, deadline)
+            with ordered_lock(level, handle.lock, blocking=True, observed_path=path, deadline_s=deadline) as acquired:
+                if not acquired:
+                    raise GatewayLockDeadlineExpired()
+                _check_http_lock_deadline(armed, deadline)
+                with _held_gateway_lock():
+                    yield
         return
     if not blocking:
         with try_locked_file_transition(path, category=category) as acquired:
@@ -1225,10 +1241,15 @@ def try_locked_file_transition(path: Path, *, category=None, create: bool = True
         yield False
         return
     thread_acquired = time.monotonic_ns() if thread_started is not None else None
-    if _kept_files().active_ref(path) is not None:
+    is_kept_turn_lock = (
+        len(path.parts) >= 3
+        and path.parts[-2] in ("turn_transitions", "terminal_replays")
+        and _kept_files().is_enabled(Path(*path.parts[:-2]), scope="gateway")
+    )
+    if _kept_files().active_ref(path) is not None or is_kept_turn_lock:
         record_lock_timing(level, "thread", thread_started, thread_acquired)
         try:
-            if not create and not _kept_files().exists(path):
+            if not is_kept_turn_lock and not create and not _kept_files().exists(path):
                 yield False
                 return
             note_acquired(level, id(handle.lock), try_acquire=True)
@@ -1516,6 +1537,8 @@ def _turn_birth_gate(transition):
 
 
 def retire_gateway_turn_transition(paths: GatewayPaths, request_id: str) -> bool:
+    if _kept_files().is_enabled(paths.root, scope="gateway"):
+        return False
     turn = _TURN_LOCK.get()
     if (turn is None or turn.paths != paths or turn.request_id != request_id or turn.owner_thread != threading.get_ident()
             or not gateway_lock_writers_drained(paths)):
