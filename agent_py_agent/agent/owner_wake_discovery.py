@@ -53,7 +53,7 @@ from typing import Any, Literal
 
 from .common import bounded_walk, nofollow_fs
 from .common.bounded_byte_cache import ShardedByteBudgetCache
-from .common.cache_freshness import cache_stat_signature
+from .common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
 from .common.capacity_profile import derived_cache_budget_bytes
 from .common.directory_lock import locked_private_directory
 from .common.json_io import check_io_deadline
@@ -99,7 +99,9 @@ from .runtime_db.repository import (
 from .runtime_db.schema import runtime_db_path, runtime_evidence_paths
 from .runtime_db.user_interrupt import user_interrupt_resume_until
 from .runtime_errors import DataCorruptionError
+from .user_space import kept_files
 from .user_space.directory_paging import directory_page
+from .user_space.kept_file_families import FAMILIES, resolve_kept_dir_ref, resolve_kept_path
 from .user_space.owner_directory_index import OwnerDirectoryProjection
 from .user_space.owner_quiet_revisions import QuietOwnerRevisions
 from .user_space.run_workspace import FinishRunWorkspaceRequest, finish_run_workspace
@@ -107,6 +109,7 @@ from .user_space.run_workspace import FinishRunWorkspaceRequest, finish_run_work
 _LOGGER = logging.getLogger(__name__)
 _DISCOVERY_CURATOR_CONFIG = ContextVar("owner_discovery_curator_config", default=None)
 _WAKE_REPAIR_TICK = ContextVar("owner_wake_repair_tick", default=None)
+_DISCOVERY_DB_ERROR_HANDLER: ContextVar[Any] = ContextVar("owner_discovery_db_error_handler", default=None)
 # 本次判定含未读完的页、没读出的来源、在册执行或进程内退避；结论照常返回，下一轮必须重读。
 _FACTS_UNSETTLED = ContextVar("owner_facts_unsettled", default=False)
 # 完整判定给出的最早重判时刻（墙钟）；None 表示这次没有可供下一轮复用的安静结论。
@@ -728,11 +731,39 @@ class _OwnerHomeDiagnosticLedger:
 
 
 
-def discover_wake_pending_owners(owners_dir: str | Path, *, limit: int = 64) -> list[Any]:
-    """扫 owners/providers/<provider>/{users,groups}/<id> 找「有待消费调度事实」的 owner。
+def _report_owner_wake_runtime_db_unreadable(owner_home: Path, exc: BaseException) -> None:
+    """单个 owner 的 runtime.db 损坏或不可读时仅记录本户结构化诊断，绝不波及同页其它 owner。"""
+    _FACTS_UNSETTLED.set(True)
+    db_path = runtime_db_path(owner_home)
+    if not _OwnerHomeDiagnosticLedger.claim(f"wake-runtime-db:{db_path}:{type(exc).__name__}"):
+        return
+    _LOGGER.warning(
+        "OWNER_WAKE_RUNTIME_DB_UNREADABLE owner_home=%s path=%s error_type=%s reason=%s "
+        "side_effects=not_started next_action=核对或恢复该用户runtime.db，其余用户继续正常发现",
+        owner_home,
+        db_path,
+        type(exc).__name__,
+        exc,
+        extra={
+            "owner_wake_diagnostic": {
+                "code": "OWNER_WAKE_RUNTIME_DB_UNREADABLE",
+                "owner_home": str(owner_home),
+                "path": str(db_path),
+                "error_type": type(exc).__name__,
+                "reason": str(exc),
+                "side_effects": "not_started",
+                "next_action": "核对或恢复该用户runtime.db；同页其余用户照常发现",
+            }
+        },
+    )
 
-    事实=任一会话存储根下:enabled 的 progress policy,或 wake_queue/{urgent,normal}
-    里的待处理信号文件。返回 OwnerIdentity 列表(最多 limit 个)。base(local/main)
+
+def discover_wake_pending_owners(owners_dir: str | Path, *, limit: int = 64) -> list[Any]:
+    """扫 owners/{local,providers/<provider>/{users,groups}}/<id> 找「有待消费调度事实」的 owner。
+
+    事实=任一会话存储根下:enabled 的 progress policy,或本人 runtime.db(kept_files 的
+    user_wake_{urgent,normal} / user_ws_wake_{urgent,normal})及未迁移 wake_queue/{urgent,normal}
+    里的待处理唤醒信号。返回 OwnerIdentity 列表(最多 limit 个)。base(local/main)
     不在此列——它恒被后台循环 tick,无需发现。
     """
     return list(discover_wake_pending_owner_page(owners_dir, limit=limit).owners)
@@ -1161,16 +1192,28 @@ def seed_registry_page_from_disk(
 def _owner_fact_kind(owner_home: Path) -> str:
     tick = _WAKE_REPAIR_TICK.set(False)
     paged = _FACTS_UNSETTLED.set(False)
+    err_token = _DISCOVERY_DB_ERROR_HANDLER.set(
+        lambda exc: _report_owner_wake_runtime_db_unreadable(owner_home, exc)
+    )
+    kind: str | None = None
     try:
-        # 旧账本有自己的续点与正事实复核。不能在另一个缓存里把未完页当成无活。
-        if _has_task_discovery_sources(owner_home):
-            deadlines = []
-            kind = _evaluate_owner_fact_kind(owner_home, deadlines)
-            if kind in ("none", "soft") and not _FACTS_UNSETTLED.get():
-                _FACTS_VALID_UNTIL.set(min(deadlines, default=math.inf))
+        with kept_files.readonly_probe_scope(owner_home, scope="user"):
+            # 旧账本有自己的续点与正事实复核。不能在另一个缓存里把未完页当成无活。
+            if _has_task_discovery_sources(owner_home):
+                deadlines = []
+                kind = _evaluate_owner_fact_kind(owner_home, deadlines)
+                if kind in ("none", "soft") and not _FACTS_UNSETTLED.get():
+                    _FACTS_VALID_UNTIL.set(min(deadlines, default=math.inf))
+            else:
+                kind = _owner_fact_kind_cached(owner_home)
+        return kind
+    except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error) as exc:
+        if kind in ("hard", "settling"):
             return kind
-        return _owner_fact_kind_cached(owner_home)
+        _report_owner_wake_runtime_db_unreadable(owner_home, exc)
+        return "unknown"
     finally:
+        _DISCOVERY_DB_ERROR_HANDLER.reset(err_token)
         _FACTS_UNSETTLED.reset(paged)
         _WAKE_REPAIR_TICK.reset(tick)
 
@@ -1313,6 +1356,26 @@ def _bump_fact_stat(name: str) -> None:
 # Outside the bounded agents page only metadata is read. The page parses the same workspace
 # selector inputs as orphan filtering, never SQLite rows or workspace contents.
 # 函数用途: 计算 owner home 事实相关文件的结构化签名,供判定缓存失效比较。
+def _wake_planning_rev_for_root(root: Path) -> int:
+    from .conversation.store_wakes import planning_dir_revision
+
+    return planning_dir_revision(root / "wake_queue")
+
+
+def _runtime_db_freshness_nonce(owner_home: Path) -> int:
+    db_path = runtime_db_path(owner_home)
+    for target in (db_path, Path(f"{db_path}-wal")):
+        try:
+            st = target.lstat()
+        except FileNotFoundError:  # absent: runtime.db or WAL sidecar not present on disk
+            continue
+        except OSError:
+            return time.monotonic_ns()
+        if not cache_entry_trustworthy(st.st_mtime_ns):
+            return time.monotonic_ns()
+    return 0
+
+
 def _owner_fact_signature(owner_home: Path) -> tuple[tuple[str, tuple[Any, ...]], ...]:
     from .tooling.process_session_store import process_session_store_root
 
@@ -1321,8 +1384,9 @@ def _owner_fact_signature(owner_home: Path) -> tuple[tuple[str, tuple[Any, ...]]
     store_roots = tuple(_store_roots(owner_home))
     parts.append(("store_roots", tuple(str(root) for root in store_roots)))
     for root in store_roots:
-        parts.append((f"wake_urgent:{root}", _dir_entries_signature(root / "wake_queue" / "urgent", "*.json")))
-        parts.append((f"wake_normal:{root}", _dir_entries_signature(root / "wake_queue" / "normal", "*.json")))
+        plan_rev = _wake_planning_rev_for_root(root)
+        parts.append((f"wake_urgent:{root}", (plan_rev, *kept_files.legacy_dir_stat_signature(root / "wake_queue" / "urgent", "*.json"))))
+        parts.append((f"wake_normal:{root}", (plan_rev, *kept_files.legacy_dir_stat_signature(root / "wake_queue" / "normal", "*.json"))))
         parts.append((f"wake_attempts:{root}", _dir_own_signature(root / "wake_queue" / "attempts")))
         parts.append((f"policies:{root}", _dir_entries_signature(root / "progress_policies", "*.json")))
         parts.append((f"messages:{root}", _dir_entries_signature(root / "messages", "*.jsonl")))
@@ -1347,6 +1411,7 @@ def _owner_fact_signature(owner_home: Path) -> tuple[tuple[str, tuple[Any, ...]]
     db_path = runtime_db_path(owner_home)
     for suffix in ("", "-wal", "-shm"):
         parts.append((f"runtime_db{suffix}", _file_signature(Path(f"{db_path}{suffix}"))))
+    parts.append(("runtime_db_fresh", (_runtime_db_freshness_nonce(owner_home),)))
     for suffix in ("", "-wal", "-shm"):
         parts.append((f"data_runtime_db{suffix}", _file_signature(Path(f"{owner_home / 'data/runtime.db'}{suffix}"))))
     return tuple(parts)
@@ -1381,9 +1446,14 @@ def _owner_proof_digest(owner_home: Path) -> tuple[str, int]:
         *(_wal_stamp(f"{owner_home}/{name}-wal") for name in ("runtime.db", "data/runtime.db", "owner_state.sqlite3")),
     ]
     for root in _store_roots(owner_home):
+        plan_rev = _wake_planning_rev_for_root(root)
         parts.append((str(root), _dir_own_signature(root / "messages"), _dir_own_signature(root / "threads"),
+                      plan_rev,
+                      kept_files.legacy_dir_stat_signature(root / "wake_queue" / "urgent", "*.json"),
+                      kept_files.legacy_dir_stat_signature(root / "wake_queue" / "normal", "*.json"),
                       *(_entries_stamp(root / name, "", deadline) for name in (
-                          "wake_queue/urgent", "wake_queue/normal", "wake_queue/attempts", "progress_policies", "tasks"))))
+                          "wake_queue/attempts", "progress_policies", "tasks"))))
+    parts.append(_runtime_db_freshness_nonce(owner_home))
     if (owner_home / "memory/curator/state.json").is_file():
         parts.append(_soft_revision(owner_home))
     return hashlib.blake2b(repr(parts).encode("utf-8", "surrogatepass"), digest_size=16).hexdigest(), len(parts)
@@ -1568,7 +1638,8 @@ class _RetirementRead:
     def json_object(self, parent: Path, parts: tuple[str, ...], *, witness=False):
         check_io_deadline(self.deadline)
         path = parent.joinpath(*parts)
-        if witness and self.home is not None and path.is_relative_to(self.home):
+        is_kept_path = resolve_kept_path(path) is not None
+        if witness and not is_kept_path and self.home is not None and path.is_relative_to(self.home):
             directory = path.parent
             while directory != self.home:
                 self.stamp(directory, directory=True)
@@ -1578,7 +1649,10 @@ class _RetirementRead:
             return None
         if self.home is not None and before[4] > self.bytes_left and self.bytes_left < STORAGE_LANE_SLICE_BYTES:
             raise _RetirementSlice("owner retirement byte budget exhausted")
-        raw = read_bytes_beneath(parent, parts, max_bytes=self.bytes_left)
+        if is_kept_path:
+            raw = kept_files.probe_read_bytes(path, max_bytes=self.bytes_left)
+        else:
+            raw = read_bytes_beneath(parent, parts, max_bytes=self.bytes_left)
         if raw is None or before != self.stamp(path, witness=witness):
             raise BlockingIOError("owner retirement record changed")
         self.bytes_left -= len(raw)
@@ -1590,6 +1664,11 @@ class _RetirementRead:
 
 
 def _retirement_source_stamp(path, *, directory=False):
+    if directory and resolve_kept_dir_ref(Path(path)) is not None:
+        gen = kept_files.probe_dir_generation(Path(path))
+        return None if gen is None else tuple(gen)
+    if not directory and resolve_kept_path(Path(path)) is not None:
+        return kept_files.probe_file_stamp(Path(path))
     try:
         info = path.lstat()
     except FileNotFoundError:
@@ -1838,6 +1917,7 @@ def _retirement_store_roots(home, read, current_store):
     if current_store is not None:
         roots[Path(current_store)] = None
     yield from roots
+    seen = set(roots)
     with closing(read.names(workspaces)) as names:
         for name in names:
             workspace = workspaces / name
@@ -1847,8 +1927,15 @@ def _retirement_store_roots(home, read, current_store):
             if S_ISDIR(mode):
                 read.stamp(workspace, directory=True)
                 root = workspace / "conversations"
-                if root not in roots:
+                if root not in seen:
+                    seen.add(root)
                     yield root
+    for fam_name in ("user_ws_wake_urgent", "user_ws_wake_normal"):
+        for ws_name in kept_files.probe_wildcard_prefixes(home, fam_name):
+            root = workspaces / ws_name / "conversations"
+            if root not in seen:
+                seen.add(root)
+                yield root
 
 
 def _retirement_links_present(home, root, read):
@@ -1909,9 +1996,12 @@ def _retirement_active_link(home, link, read):
 
 
 def _retirement_conversation_present(home, root, read, now):
-    if read.stamp(root, directory=True) is None:
+    root_stamp = read.stamp(root, directory=True)
+    urgent_stamp = read.stamp(root.joinpath("wake_queue", "urgent"), directory=True)
+    normal_stamp = read.stamp(root.joinpath("wake_queue", "normal"), directory=True)
+    if root_stamp is None and urgent_stamp is None and normal_stamp is None:
         return False
-    for parts in (("wake_queue", "urgent"), ("wake_queue", "normal"), ("wake_queue", "attempts"), ("progress_policies",)):
+    for parts in (("wake_queue", "attempts"), ("progress_policies",)):
         read.stamp(root.joinpath(*parts), directory=True)
     complete, signals, due = owner_wake_schedule(
         home, _pending_owner_id(home), root, advance=False, planner_deadline=read.deadline,
@@ -2158,7 +2248,14 @@ def owner_retirement_readiness(home: Path, *, current_store=None, deadline=None,
     home = Path(home)
     if deadline is None:
         deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000
-    read = _RetirementRead(deadline)
+    with kept_files.readonly_probe_scope(home, scope="user", deadline=deadline):
+        return _owner_retirement_readiness_in_scope(
+            home, current_store=current_store, deadline=deadline, recheck=recheck,
+        )
+
+
+def _owner_retirement_readiness_in_scope(home: Path, *, current_store=None, deadline: float, recheck=None) -> OwnerRetirementState:
+    read = _RetirementRead(deadline, home=home, current_store=Path(current_store) if current_store is not None else None)
     now = time.time()
     parts = _retirement_receipt_parts(current_store)
     old = None
@@ -2254,6 +2351,26 @@ def _owner_has_hard_facts(
 
 def _owner_runtime_wake_due(owner_home: Path, deadline_out: list[float] | None) -> bool | None:
     path = runtime_db_path(owner_home)
+    in_probe, conn = kept_files.current_readonly_probe_connection(owner_home, scope="user")
+    if in_probe:
+        try:
+            if conn is None:
+                return False
+            deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000.0
+            repo = RuntimeRepository(path, read_only=True, existing_only=True)
+            due = repo._runtime_wake_deadline_for_discovery_conn(conn, now=time.time(), deadline=deadline)
+        except (OSError, StoreSchemaNewerError, TypeError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            _report_owner_wake_runtime_db_unreadable(owner_home, exc)
+            return None
+        if due is None:
+            return False
+        if not math.isfinite(due):
+            return None
+        if due <= time.time():
+            return True
+        _add_deadline(deadline_out, due)
+        _FACTS_UNSETTLED.set(True)
+        return False
     try:
         if not S_ISREG(path.lstat().st_mode):
             return None
@@ -2394,6 +2511,15 @@ def _memory_read_index_pending(owner_home: Path) -> bool:
 def _has_pending_feedback_review(owner_home: Path) -> bool:
     from .memory_store.promotion import has_pending_memory_feedback_reviews
 
+    in_probe, conn = kept_files.current_readonly_probe_connection(owner_home, scope="user")
+    if in_probe:
+        try:
+            if conn is None:
+                return False
+            return has_pending_memory_feedback_reviews(conn)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            _report_owner_wake_runtime_db_unreadable(owner_home, exc)
+            return False
     if not runtime_db_path(owner_home).is_file():
         return False
     try:
@@ -2702,6 +2828,7 @@ def _runtime_repo_for_owner(owner_home: Path) -> RuntimeRepository | None:
 
     无 db 文件 → None（发现层 fail-open：无权威库时保持旧行为，不误杀）。
     """
+    kept_files.release_readonly_probe(owner_home, scope="user")
     db_path = runtime_db_path(owner_home)
     try:
         mtime_ns = db_path.stat().st_mtime_ns
@@ -2741,6 +2868,11 @@ def _quiescent_probe_connection(
     owner_home: Path, *, deadline: float | None = None, database: Path | None = None,
 ):
     primary = runtime_db_path(owner_home)
+    if (database is None or database == primary) and not owner_home.is_symlink() and not primary.is_symlink() and primary.is_file():
+        in_probe, shared_conn = kept_files.current_readonly_probe_connection(owner_home, scope="user")
+        if in_probe and shared_conn is not None:
+            yield shared_conn
+            return
     legacy = owner_home / "data" / "runtime.db"
     # 存量库探针除 SQLite 自身的文件围栏，还要覆盖选库前后根权威出现或更替的窗口。
     checking_legacy = database == legacy or (database is None and not primary.exists())
@@ -2894,8 +3026,11 @@ def _agents_stamp(owner_home: Path):
 
 
 def _pending_source_stamp(directory):
+    target = Path(directory)
+    if resolve_kept_dir_ref(target) is not None:
+        return kept_files.probe_dir_generation(target, on_db_error=_DISCOVERY_DB_ERROR_HANDLER.get())
     try:
-        info = directory.lstat()
+        info = target.lstat()
     except FileNotFoundError:
         return None
     if not S_ISDIR(info.st_mode):
@@ -3026,6 +3161,10 @@ _PLANNER_SCHEDULES: OrderedDict[tuple, _PlannerSchedule] = OrderedDict()
 
 
 def _portable_schedule_stamp(home, part):
+    target = Path(home).joinpath(*part)
+    if resolve_kept_dir_ref(target) is not None:
+        gen = kept_files.probe_dir_generation(target)
+        return None if gen is None else tuple(gen)
     # 与原分页共用受管路径校验；根本身缺失、拒读或重解析点均不能证明空闲。
     nofollow_fs._validate_relative_parts(part, allow_empty=True)
     for length in range(len(part) + 1):
@@ -3061,22 +3200,32 @@ def _schedule_leaf_stamp(parent, name):
 
 
 def _native_schedule_stamps(home, parts):
-    # 四处固定来源共享本次已核验的会话目录；没有跨次缓存或长期持有的句柄。
+    # 四处固定来源共享本次已核验的会话目录；urgent/normal 经 kept_files 合并库内代次与未迁移旧目录。
+    urgent_dir = Path(home).joinpath(*parts[0])
+    normal_dir = Path(home).joinpath(*parts[1])
+    use_kept_urgent = resolve_kept_dir_ref(urgent_dir) is not None
+    use_kept_normal = resolve_kept_dir_ref(normal_dir) is not None
+    urgent_gen = kept_files.probe_dir_generation(urgent_dir) if use_kept_urgent else None
+    normal_gen = kept_files.probe_dir_generation(normal_dir) if use_kept_normal else None
+    urgent = None if urgent_gen is None else tuple(urgent_gen)
+    normal = None if normal_gen is None else tuple(normal_gen)
     prefix = parts[2][:-1]
     identities = []
     try:
         store = open_directory_beneath(home, prefix, require_dir_fd=True, observations=identities)
     except FileNotFoundError:
-        return (None,) * 4
+        return urgent, normal, None, None
     try:
         store_stamp = _directory_metadata(os.fstat(store))
         with _schedule_directory(store, "wake_queue") as queue:
             if queue is None:
-                urgent = normal = attempts = expected = None
+                attempts = expected = None
             else:
                 expected = _directory_metadata(os.fstat(queue))
-                urgent = _schedule_leaf_stamp(queue, parts[0][-1])
-                normal = _schedule_leaf_stamp(queue, parts[1][-1])
+                if not use_kept_urgent:
+                    urgent = _schedule_leaf_stamp(queue, parts[0][-1])
+                if not use_kept_normal:
+                    normal = _schedule_leaf_stamp(queue, parts[1][-1])
                 attempts = _schedule_leaf_stamp(queue, "attempts")
             policies = _schedule_leaf_stamp(store, parts[2][-1])
             # 只认仍挂在同一已验证父链上的队列；中途变化按未完成处理。
@@ -3165,8 +3314,9 @@ def _planner_schedule(key, home, root, parts, deadline, advance):
                     page = {**page, "pending": page["pending"][index:]}
                     break
                 if not name.startswith(".") and name.endswith(".json"):
-                    if nofollow_fs._supports_dir_fd():
-                        value = _wake_source_json(home.joinpath(*part, name), home)
+                    entry_path = home.joinpath(*part, name)
+                    if nofollow_fs._supports_dir_fd() or resolve_kept_path(entry_path) is not None:
+                        value = _wake_source_json(entry_path, home)
                     else:
                         snapshot = nofollow_fs.read_bytes_snapshot_beneath(
                             home, (*part, name), max_bytes=STORAGE_LANE_SLICE_BYTES,
@@ -3207,8 +3357,9 @@ def owner_wake_schedule(owner_home, owner_id, store_root, *, planner_deadline=No
         parts = tuple(relative.parts + source for source in sources)
         if planner_deadline is None:
             planner_deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000
-        return _planner_schedule(key, owner_home, store_root, parts, planner_deadline, advance)
-    except (AttributeError, OSError, ValueError, TypeError, KeyError, OverflowError):
+        with kept_files.readonly_probe_scope(owner_home, scope="user", deadline=planner_deadline):
+            return _planner_schedule(key, owner_home, store_root, parts, planner_deadline, advance)
+    except (AttributeError, OSError, ValueError, TypeError, KeyError, OverflowError, RuntimeError, sqlite3.Error):
         with _OWNER_FACT_LOCK:
             _PLANNER_SCHEDULES.pop(key, None)
         return False, False, None
@@ -4012,6 +4163,7 @@ def _unfinished_task_scan_steps(cursor):
     runtime_db_busy = False
     if namespace_coverage.stop_reason == "complete" and ledger_coverage.stop_reason != "source_unreadable":
         try:
+            kept_files.release_readonly_probe(home, scope="user")
             db_path = runtime_db_path(home)
             if db_path.exists():
                 repo = RuntimeRepository(db_path, existing_only=True, existing_write_busy_timeout_ms=0)
@@ -5051,8 +5203,32 @@ def _has_unfinished_task_ledger(home, *, deadline_out=None, read=None):
 
 
 def _store_roots(owner_home: Path):
+    seen: set[Path] = set()
     for pattern in _STORE_ROOT_PATTERNS:
-        yield from owner_home.glob(pattern)
+        for found in owner_home.glob(pattern):
+            seen.add(found)
+            yield found
+    err_cb = _DISCOVERY_DB_ERROR_HANDLER.get()
+    try:
+        with kept_files.readonly_probe_scope(owner_home, scope="user"):
+            direct_conv = owner_home / "conversations"
+            if direct_conv not in seen and (
+                kept_files.is_family_marked(owner_home, FAMILIES["user_wake_urgent"])
+                or kept_files.is_family_marked(owner_home, FAMILIES["user_wake_normal"])
+            ):
+                seen.add(direct_conv)
+                yield direct_conv
+            for fam_name in ("user_ws_wake_urgent", "user_ws_wake_normal"):
+                for ws_name in kept_files.probe_wildcard_prefixes(owner_home, fam_name):
+                    ws_conv = owner_home / "workspace" / "runtime" / "workspaces" / ws_name / "conversations"
+                    if ws_conv not in seen:
+                        seen.add(ws_conv)
+                        yield ws_conv
+    except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error) as exc:
+        if err_cb is not None:
+            err_cb(exc)
+        else:
+            _report_owner_wake_runtime_db_unreadable(owner_home, exc)
 
 
 # LLM: Passive clients and wake discovery must share the same finite set of existing conversation
@@ -5075,9 +5251,15 @@ def _source_recovery_blocked(owner_home: Path | None, payload: dict) -> bool:
     if owner_home is None:
         return False
     database = runtime_db_path(owner_home)
+    task_id = str(payload.get("root_task_id") or payload.get("task_id") or "")
+    in_probe, conn = kept_files.current_readonly_probe_connection(owner_home, scope="user")
+    if in_probe:
+        if conn is None:
+            return False
+        repo = RuntimeRepository(database, read_only=True, existing_only=True)
+        return not repo._recovery_eligibility_conn(conn, task_id)["eligible"]
     if not database.is_file():
         return False
-    task_id = str(payload.get("root_task_id") or payload.get("task_id") or "")
     return RuntimeRepository(str(database), read_only=True).main_agent_recovery_block_for_task(task_id) is not None
 
 
@@ -5163,6 +5345,12 @@ def _publish_scan_receipt(home, parts, expected, updated, *, deadline):
 def _directory_cursor_next(home, parts, page, limit):
     if page.get("pending") or page.get("eof"):
         return page
+    target = Path(home).joinpath(*parts)
+    if resolve_kept_dir_ref(target) is not None:
+        names, cursor, eof = kept_files.probe_dir_page(
+            target, page.get("cursor", {}), limit, on_db_error=_DISCOVERY_DB_ERROR_HANDLER.get(),
+        )
+        return {"cursor": cursor, "pending": names, "eof": eof}
     names, cursor, eof = directory_page(
         home, parts, page.get("cursor", {}), limit, require_dir_fd=False,
     )
@@ -5184,10 +5372,18 @@ def _validated_directory_cursor(page):
 
 
 def _wake_source_json(path, owner_home=None):
-    root = path.parent if owner_home is None else Path(owner_home)
-    raw = read_bytes_beneath(root, path.relative_to(root).parts, max_bytes=STORAGE_LANE_SLICE_BYTES)
+    target = Path(path)
+    if resolve_kept_path(target) is not None:
+        raw = kept_files.probe_read_bytes(
+            target, max_bytes=STORAGE_LANE_SLICE_BYTES, on_db_error=_DISCOVERY_DB_ERROR_HANDLER.get(),
+        )
+        if raw is None:
+            raise FileNotFoundError(target)
+        return json.loads(raw.decode("utf-8"))
+    root = target.parent if owner_home is None else Path(owner_home)
+    raw = read_bytes_beneath(root, target.relative_to(root).parts, max_bytes=STORAGE_LANE_SLICE_BYTES)
     if raw is None:
-        raise FileNotFoundError(path)
+        raise FileNotFoundError(target)
     return json.loads(raw.decode("utf-8"))
 
 
@@ -5222,24 +5418,41 @@ def _has_pending_wake_signal(store_root: Path, *, owner_home=None, deadline_out=
     partial = False
     # 分页要看到本页已读退避的到点时刻，调用方不收集时也要有地方记。
     dues = [] if deadline_out is None else deadline_out
-    for kind in ("urgent", "normal"):
-        directory = store_root / "wake_queue" / kind
-        if owner_home is None:
-            try:
-                with os.scandir(directory) as entries:
-                    if any(entry.name.endswith(".json") for entry in entries):
-                        return True
-            except (OSError, ValueError):
-                continue
-        else:
-            matched, complete = _recovery_source_page(
-                owner_home, directory, dues, store_root=store_root, recheck_wake=True,
-                matches=lambda path: _wake_record_matches(owner_home, path)
-                and not _wake_backoff_waits(owner_home, path, dues),
-            )
-            if matched:
-                return True
-            partial |= not complete
+    probe_ctx = (
+        kept_files.readonly_probe_scope(Path(owner_home), scope="user")
+        if owner_home is not None
+        else ExitStack()
+    )
+    with probe_ctx:
+        for kind in ("urgent", "normal"):
+            directory = store_root / "wake_queue" / kind
+            if owner_home is None:
+                dir_ref = resolve_kept_dir_ref(directory)
+                if dir_ref is not None:
+                    try:
+                        names, _cur, _eof = kept_files.probe_dir_page(directory, {}, 1)
+                        if names:
+                            return True
+                        continue
+                    except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error):  # absent: isolated store_root probe treats unreadable source as non-matching
+                        continue
+                try:
+                    with os.scandir(directory) as entries:
+                        if any(entry.name.endswith(".json") for entry in entries):
+                            return True
+                except FileNotFoundError:  # absent: isolated store_root has no legacy wake_queue directory
+                    continue
+                except (OSError, ValueError):  # absent: isolated store_root probe treats unreadable directory as non-matching
+                    continue
+            else:
+                matched, complete = _recovery_source_page(
+                    owner_home, directory, dues, store_root=store_root, recheck_wake=True,
+                    matches=lambda path: _wake_record_matches(owner_home, path)
+                    and not _wake_backoff_waits(owner_home, path, dues),
+                )
+                if matched:
+                    return True
+                partial |= not complete
     return None if partial else False
 
 

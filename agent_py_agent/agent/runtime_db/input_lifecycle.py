@@ -200,21 +200,24 @@ class RuntimeInputLifecycleMixin:
         with self._runtime_read_snapshot(deadline=deadline, busy_wait=True) as conn:
             return _runtime_wake_page(conn, cursor, _RUNTIME_WAKE_READ_PAGE_COUNT)
 
+    def _runtime_wake_deadline_for_discovery_conn(self, conn, *, now, deadline):
+        candidate = _runtime_wake_candidate(self.db_path)
+        due = conn.execute(
+            "SELECT CASE WHEN EXISTS(SELECT 1 FROM wake_queue WHERE wake_id=:candidate AND "
+            "((status='claimed' AND lease_until<:now) OR "
+            "(status='pending' AND next_due_at<=:now AND retry_after<=:now))) THEN 1 "
+            "WHEN EXISTS(SELECT 1 FROM wake_queue WHERE status='claimed' AND lease_until<:now) THEN 1 "
+            "ELSE EXISTS(SELECT 1 FROM wake_queue WHERE status='pending' AND next_due_at<=:now AND retry_after<=:now) END",
+            {"candidate": candidate, "now": now},
+        ).fetchone()[0]
+        if due:
+            return now
+        return runtime_wake_ready_at(_next_runtime_wake(conn, deadline))
+
     def runtime_wake_deadline_for_discovery(self, *, now, deadline):
         """已有可领取字条时返回本拍时刻，其余用同一只读快照核算下一期限。"""
-        candidate = _runtime_wake_candidate(self.db_path)
         with self._runtime_read_snapshot(deadline=deadline) as conn:
-            due = conn.execute(
-                "SELECT CASE WHEN EXISTS(SELECT 1 FROM wake_queue WHERE wake_id=:candidate AND "
-                "((status='claimed' AND lease_until<:now) OR "
-                "(status='pending' AND next_due_at<=:now AND retry_after<=:now))) THEN 1 "
-                "WHEN EXISTS(SELECT 1 FROM wake_queue WHERE status='claimed' AND lease_until<:now) THEN 1 "
-                "ELSE EXISTS(SELECT 1 FROM wake_queue WHERE status='pending' AND next_due_at<=:now AND retry_after<=:now) END",
-                {"candidate": candidate, "now": now},
-            ).fetchone()[0]
-            if due:
-                return now
-            return runtime_wake_ready_at(_next_runtime_wake(conn, deadline))
+            return self._runtime_wake_deadline_for_discovery_conn(conn, now=now, deadline=deadline)
 
     def _wake_changed(self):
         _notify_wake_change(self.db_path)

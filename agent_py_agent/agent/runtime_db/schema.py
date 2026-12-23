@@ -700,6 +700,9 @@ _BASE_RUNTIME_SQL = (
         observation_id TEXT NOT NULL,
         handled_at REAL NOT NULL,
         PRIMARY KEY(conv_scope, observation_id)
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS wake_locators (
         root_key TEXT NOT NULL,
         thread_id TEXT NOT NULL,

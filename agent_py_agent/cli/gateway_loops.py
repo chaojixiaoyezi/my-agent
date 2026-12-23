@@ -4818,6 +4818,9 @@ class _BackgroundOwnerPlannerMixin:
     #   没有活动时刻表的旧登记表替身沿用登记时刻。新唤醒落在 wake_queue/urgent|normal 子目录，两者的 stat 也进签名。
     # 函数用途: 发现新唤醒、请求、策略与数据库写入，使空闲owner在下一拍立即恢复规划。
     def _owner_planner_signature(self, scheduler: object) -> tuple | None:
+        from ..agent.user_space import kept_files
+        from ..agent.user_space.kept_file_families import resolve_kept_dir_ref
+
         store = getattr(scheduler, "store", None)
         agent = getattr(getattr(scheduler, "runtime", None), "agent", None)
         paths = [
@@ -4830,13 +4833,28 @@ class _BackgroundOwnerPlannerMixin:
             getattr(store, "session_tasks_dir", None),
             getattr(store, "background_claims_dir", None),
         ]
+        revisions: list[tuple[str, int]] = []
         # ConversationStore 的队列路径由 storage 持有，旧适配器才直接挂在 store 上。
         wake_queue = getattr(getattr(store, "storage", None), "wake_queue_dir", None)
         if wake_queue is None:
             wake_queue = getattr(store, "wake_queue_dir", None)
+        wakes = getattr(store, "wakes", None)
+        planning_rev_fn = getattr(wakes, "planning_revision", None)
         if wake_queue is not None:
-            # S4-5g：唤醒文件写在 urgent/normal 子目录里，父目录 stat 看不到；后台发现补登记不再算活动后由这两个 stat 兜住。
-            paths.extend(Path(wake_queue) / lane for lane in ("urgent", "normal"))
+            wake_queue_path = Path(wake_queue)
+            urgent_dir = wake_queue_path / "urgent"
+            if (
+                callable(planning_rev_fn)
+                and resolve_kept_dir_ref(urgent_dir) is not None
+                and kept_files.will_use_kept(urgent_dir / "probe.json")
+            ):
+                revisions.append(("wake_planning_revision", int(planning_rev_fn())))
+            else:
+                if callable(planning_rev_fn):
+                    revisions.append(("wake_planning_revision", int(planning_rev_fn())))
+                paths.extend(wake_queue_path / lane for lane in ("urgent", "normal"))
+        elif callable(planning_rev_fn):
+            revisions.append(("wake_planning_revision", int(planning_rev_fn())))
         for repo in (getattr(getattr(agent, "subagents", None), "runtime_db", None), getattr(agent, "store", None)):
             db_path = getattr(repo, "db_path", None)
             if db_path is not None:
@@ -4857,6 +4875,7 @@ class _BackgroundOwnerPlannerMixin:
             except OSError:
                 return None
             signatures.append((str(path), stamp))
+        signatures.extend(revisions)
         if not signatures:
             return None
         return tuple(signatures), self._owner_activity(scheduler)
