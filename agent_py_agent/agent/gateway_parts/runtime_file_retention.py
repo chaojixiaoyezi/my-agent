@@ -41,23 +41,16 @@ from ..contracts.storage_lane_budget import cold_segment_bucket
 from ..io.readonly_sqlite import (
     _projection_directory,
     _regular_identity,
-    _verify_sidefiles,
-    projection_writer_directory,
-    readonly_sqlite_connection,
 )
-from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
 from ..io.sqlite_scope import (
-    connect_projection_sqlite,
-    ensure_private_projection_birth,
     ensure_private_sqlite_birth,
-    projection_writer_lease,
-    sqlite_lane_read_scope,
 )
 from ..local_storage import cold_segment_engine
 from ..runtime_errors import DataCorruptionError
 from ..user_space.directory_paging import directory_page
 from .io import (
     _transient_read_failure,
+    gateway_record_exists,
     locked_file_transition,
     release_moved_lock_sidecar,
     retire_gateway_turn_transition,
@@ -558,7 +551,7 @@ def _terminal_timestamp(paths, directory, path, row):
         keys = {receipt.request_id, receipt.target_turn_id} - {''}
         if any(Path(key).name != key or "\\" in key or "\x00" in key for key in keys):
             return None
-        if any((folder / f'{key}.json').exists() for folder in (paths.inbox, paths.processing) for key in keys):
+        if any(gateway_record_exists(folder / f'{key}.json') for folder in (paths.inbox, paths.processing) for key in keys):
             return None
     else:
         if row.get('schema_version') not in {'tui_active_input_outbox.v1', 'tui_active_input_outbox.v2',
@@ -1457,7 +1450,7 @@ def _remove_verified(paths, parts, before):
 
 
 def _in_flight(paths, name):
-    return any(_present(folder / name) for folder in (paths.inbox, paths.processing))
+    return any(gateway_record_exists(folder / name) for folder in (paths.inbox, paths.processing))
 
 
 def _legacy_unlink_permission(rows, unlink_guard, unlink_scope):
@@ -2118,6 +2111,58 @@ def _publish_cohort_replay(paths, db, pending, ready, isolated, result, *, now, 
 
 
 
+_KEPT_RETENTION_TARGETS = (
+    ("requests/terminal", "*.json"),
+    ("requests/done", "*.json"),
+    ("requests/done", "*.chunks.jsonl"),
+    ("requests/failed", "*.json"),
+    ("requests/failed", "*.chunks.jsonl"),
+    ("responses", "*.json"),
+    ("input_receipts", "*.json"),
+    ("projection_state/terminal_complete", "*.json"),
+)
+_KEPT_RETENTION_CURSORS: dict[str, tuple[int, str]] = {}
+
+
+def _purge_kept_gateway_retention_slice(
+    paths: GatewayPaths, *, cutoff_ns: int, max_entries: int, deadline: float,
+) -> tuple[int, bool]:
+    from ..user_space import kept_files
+
+    root_key = str(paths.root)
+    with _terminal_loose_roots_lock:
+        family_idx, after = _KEPT_RETENTION_CURSORS.get(root_key, (0, ""))
+    deleted = 0
+    remaining = max_entries
+    complete = False
+    while remaining > 0 and time.monotonic() < deadline:
+        if family_idx >= len(_KEPT_RETENTION_TARGETS):
+            family_idx, after = 0, ""
+            complete = True
+            break
+        rel_dir, pattern = _KEPT_RETENTION_TARGETS[family_idx]
+        count, next_after, reached_end = kept_files.delete_older_than(
+            paths.root / rel_dir,
+            cutoff_ns,
+            after=after,
+            limit=min(remaining, 64),
+            pattern=pattern,
+        )
+        deleted += count
+        remaining -= count
+        if reached_end:
+            family_idx += 1
+            after = ""
+        else:
+            after = next_after
+    if family_idx >= len(_KEPT_RETENTION_TARGETS):
+        family_idx, after = 0, ""
+        complete = True
+    with _terminal_loose_roots_lock:
+        _KEPT_RETENTION_CURSORS[root_key] = (family_idx, after)
+    return deleted, complete
+
+
 def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: int = 128, max_ms: int = 75,
                                           period: str = "day", max_bytes: int = 50 * 1024 * 1024,
                                           unlink_grace_seconds: float,
@@ -2148,6 +2193,23 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
     if not paths.root.is_dir():
         result["complete"] = True
         return result
+    from ..user_space import kept_files
+
+    if kept_files.is_enabled(paths.root, scope="gateway"):
+        deleted, complete = _purge_kept_gateway_retention_slice(
+            paths,
+            cutoff_ns=int((timestamp - _COHORT_RETENTION_SECONDS) * 1_000_000_000),
+            max_entries=max_entries,
+            deadline=deadline,
+        )
+        result["unlinked"] += deleted
+        result["scanned_entries"] += deleted
+        has_loose = kept_files.has_legacy_archive(paths.root) or any(
+            (paths.root / d).is_dir() for d in directories
+        )
+        if not has_loose:
+            result["complete"] = complete
+            return result
     try:
         with _segment_index(paths, write=True, deadline=deadline) as db, locked_json_path(
             paths.root / "archive" / "terminal-segment-scan", blocking=False,
@@ -2328,7 +2390,7 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
                     continue
                 try:
                     _key(directory, name)
-                    if directory == "responses" and (paths.terminal / name).exists():
+                    if directory == "responses" and gateway_record_exists(paths.terminal / name):
                         continue
                     with ExitStack() as unlink_scope, try_gateway_turn_transition(paths, name[:-5]) as acquired:
                         if not acquired or _in_flight(paths, name):

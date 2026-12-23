@@ -27,6 +27,7 @@ from ..observability import health_metrics
 from ..runtime_errors import DataCorruptionError
 from ..settings.defaults import DEFAULT_GATEWAY_INBOX_LEDGER_RETURN_WAIT_SECONDS
 from ..storage_backend import ensure_sqlite_wal
+from ..user_space import kept_files
 from .gateway_state_bounds import GATEWAY_INTAKE_MAX_BYTES
 from .request_owner_binding import frozen_request_owner
 
@@ -185,9 +186,11 @@ def _ledger_return_wait(paths: GatewayPaths) -> float:
 
 
 def _is_regular(path: Path) -> bool:
+    if kept_files.active_ref(path) is not None:
+        return kept_files.exists(path)
     try:
         info = path.lstat()
-    except FileNotFoundError:
+    except FileNotFoundError:  # absent: authority path does not exist on disk
         return False
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise OSError("gateway inbox authority path is not a private regular file")
@@ -217,8 +220,8 @@ def _connect(
     read_deadline: float | None = None,
 ):
     from ..io.readonly_sqlite import (
-        projection_writer_directory,
         _regular_identity,
+        projection_writer_directory,
         readonly_sqlite_connection,
     )
     from ..io.sqlite_pool import open_budgeted_sqlite
@@ -399,7 +402,62 @@ def _forbidden(policy, conn, owner, size):
 
 # LLM: 准入在入站账本的 IMMEDIATE 写事务内原子判定与登记；S5-10：BEGIN IMMEDIATE 的忙等（含失败）按库记入写等待窗口。
 # 函数用途: 为一次入站请求在共享账本里预留额度并返回票据。
+def _forbidden_kept(policy, conn: sqlite3.Connection, owner: str, size: int):
+    owner_row = conn.execute(
+        "SELECT active_count, active_bytes FROM gateway_inbox_usage WHERE owner_key=?", (owner,),
+    ).fetchone()
+    owner_units, owner_bytes = owner_row if owner_row is not None else (0, 0)
+    global_row = conn.execute(
+        "SELECT COALESCE(SUM(active_count), 0), COALESCE(SUM(active_bytes), 0) FROM gateway_inbox_usage"
+    ).fetchone()
+    global_units, global_bytes = (int(global_row[0]), int(global_row[1])) if global_row is not None else (0, 0)
+    for owner_scope, units, total_bytes, count_limit, bytes_limit in (
+        ("owner", owner_units, owner_bytes, policy.owner_count, policy.owner_bytes),
+        ("gateway", global_units, global_bytes, policy.global_count, policy.global_bytes),
+    ):
+        if count_limit and units >= count_limit:
+            return GatewayInboxRefused("GATEWAY_INBOX_SATURATED", bound=f"{owner_scope}_count",
+                                       limit=count_limit, occupied=units, requested=1)
+        if bytes_limit and total_bytes + size > bytes_limit:
+            code = "GATEWAY_INBOX_PAYLOAD_TOO_LARGE" if size > bytes_limit else "GATEWAY_INBOX_SATURATED"
+            return GatewayInboxRefused(code, bound=f"{owner_scope}_bytes",
+                                       limit=bytes_limit, occupied=total_bytes, requested=size)
+    return None
+
+
+def _admit_kept(paths, policy, request_id: str, owner: str, size: int, source: str) -> str:
+    ticket = uuid.uuid4().hex
+    with kept_files.transaction(paths.root, scope="gateway", durable=True) as conn:
+        prior = conn.execute(
+            "SELECT owner_key, bytes, source FROM gateway_inbox_reservations WHERE request_id=?",
+            (request_id,),
+        ).fetchone()
+        if prior is not None:
+            old_owner, old_size, old_source = prior
+            if (old_owner, old_source) != (owner, source):
+                raise DataCorruptionError("gateway inbox reservation owner or source mismatch")
+            if old_size == size:
+                conn.execute(
+                    "UPDATE gateway_inbox_reservations SET created_at=? WHERE request_id=?",
+                    (time.time(), request_id),
+                )
+                return ticket
+            if _reservation_has_authority(paths, request_id, source):
+                raise DataCorruptionError("gateway inbox reservation payload size mismatch")
+            conn.execute("DELETE FROM gateway_inbox_reservations WHERE request_id=?", (request_id,))
+        refusal = _forbidden_kept(policy, conn, owner, size)
+        if refusal is not None:
+            raise refusal
+        conn.execute(
+            "INSERT INTO gateway_inbox_reservations (request_id, owner_key, source, created_at, bytes) VALUES (?, ?, ?, ?, ?)",
+            (request_id, owner, source, time.time(), size),
+        )
+    return ticket
+
+
 def _admit(paths, policy, request_id, owner, size, source):
+    if kept_files.is_enabled(paths.root, scope="gateway"):
+        return _admit_kept(paths, policy, request_id, owner, size, source)
     pid = os.getpid()
     with _PROCESS_IDENTITY_LOCK:
         started = _identity(pid)
@@ -443,6 +501,10 @@ def _admit(paths, policy, request_id, owner, size, source):
 
 
 def _remove(paths, request_id: str, ticket: str | None = None) -> None:
+    if kept_files.is_enabled(paths.root, scope="gateway"):
+        with kept_files.transaction(paths.root, scope="gateway", durable=False) as conn:
+            conn.execute("DELETE FROM gateway_inbox_reservations WHERE request_id=?", (request_id,))
+        return
     # 已领取或明确未受理的请求使用独立归还预算，成功删除后继续提交。
     with _connect(paths, wait=_ledger_return_wait(paths), respect_request_deadline=False,
                   require_budget_before_commit=False) as conn:
@@ -514,6 +576,18 @@ def track_gateway_inbox_requeue(paths: GatewayPaths, payload: dict) -> bool:
         request_id = _request_id(payload)
         owner = json.dumps(gateway_inbox_owner(payload), ensure_ascii=False, separators=(",", ":"))
         path = paths.inbox / f"{request_id}.json"
+        if kept_files.is_enabled(paths.root, scope="gateway"):
+            try:
+                kstat = kept_files.stat_file(path)
+            except FileNotFoundError:  # absent: kept inbox record missing when recording requeue
+                return False
+            with kept_files.transaction(paths.root, scope="gateway", durable=False) as conn:
+                conn.execute("DELETE FROM gateway_inbox_reservations WHERE request_id=?", (request_id,))
+                conn.execute(
+                    "INSERT INTO gateway_inbox_reservations (request_id, owner_key, source, created_at, bytes) VALUES (?, ?, ?, ?, ?)",
+                    (request_id, owner, "request", time.time(), kstat.st_size),
+                )
+            return True
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             return False
@@ -757,7 +831,54 @@ class _InboxDueFound(Exception):
         self.due = due
 
 
+def _reap_page_kept(paths, limit: int, hints=None) -> tuple[bool, float | None]:
+    now = time.time()
+    cutoff = now - _PROBE_DELAY
+    hint_ids = tuple(hints.keys()) if hints else ()
+    with kept_files.read_connection(paths.root, scope="gateway") as conn:
+        rows = list(
+            conn.execute(
+                "SELECT request_id, owner_key, source, created_at FROM gateway_inbox_reservations "
+                "WHERE created_at <= ? ORDER BY created_at ASC LIMIT ?",
+                (cutoff, limit),
+            ).fetchall()
+        )
+        if hint_ids:
+            seen = {r[0] for r in rows}
+            for req_id in hint_ids:
+                if req_id not in seen:
+                    extra = conn.execute(
+                        "SELECT request_id, owner_key, source, created_at FROM gateway_inbox_reservations WHERE request_id=?",
+                        (req_id,),
+                    ).fetchone()
+                    if extra is not None:
+                        rows.append(extra)
+                        seen.add(req_id)
+        next_row = conn.execute(
+            "SELECT MIN(created_at) FROM gateway_inbox_reservations WHERE created_at > ?",
+            (cutoff,),
+        ).fetchone()
+    stale_ids: list[str] = []
+    for request_id, _owner, source, _created_at in rows:
+        if not _has_source(paths, request_id, source):
+            stale_ids.append(request_id)
+    if stale_ids:
+        with kept_files.transaction(paths.root, scope="gateway", durable=False) as conn:
+            conn.executemany(
+                "DELETE FROM gateway_inbox_reservations WHERE request_id=?",
+                [(req_id,) for req_id in stale_ids],
+            )
+    if hints:
+        _finish_hints(paths, hints, set(stale_ids), set(stale_ids), set())
+    wait = None
+    if next_row is not None and next_row[0] is not None:
+        wait = max(0.0, float(next_row[0]) + _PROBE_DELAY - time.time())
+    return bool(stale_ids), wait
+
+
 def _reap_page(paths, limit, hints=None, slice_ms=None):
+    if kept_files.is_enabled(paths.root, scope="gateway"):
+        return _reap_page_kept(paths, limit, hints)
     from ..io.verified_read_cache import read_verified_projection_keys
     from .io import _armed_request_deadline
 

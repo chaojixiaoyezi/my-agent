@@ -28,7 +28,6 @@ from typing import Literal
 
 from ..common.json_io import (
     check_io_deadline,
-    read_json_object_report,
     write_private_json_file_atomic_unlocked,
 )
 from ..common.subprocess_admission import (
@@ -1012,7 +1011,7 @@ def _fence_request_bindings(paths, scope, manifest, stop_id):
 
 def _publish_request_fence(paths, scope, manifest, stop_id, request_id, roots):
     from .control_service import _stop_request_owner_matches, _stop_request_thread_id
-    from .io import update_json_file_atomic
+    from .io import gateway_record_exists, update_json_file_atomic
     from .owner_retention import gateway_terminal_exists
     from .queue_service import mark_request_stopping_payload
     from .request_binding import gateway_runtime_authority
@@ -1021,9 +1020,9 @@ def _publish_request_fence(paths, scope, manifest, stop_id, request_id, roots):
     if gateway_terminal_exists(paths, name):
         return
     path = paths.processing / name
-    if not path.exists():
+    if not gateway_record_exists(path):
         path = paths.inbox / name
-    if not path.exists():
+    if not gateway_record_exists(path):
         return
 
     def fence(payload):
@@ -1775,9 +1774,11 @@ def _frozen_process_record(owner, manifest, session_id):
 
 
 def _record_payload(path: Path) -> dict | None:
-    if not path.is_file():
+    from .io import gateway_record_exists, read_json_snapshot
+
+    if not gateway_record_exists(path):
         return None
-    report = read_json_object_report(path, context="gateway.stop_convergence.request")
+    report = read_json_snapshot(path, context="gateway.stop_convergence.request")
     return report.payload if report.load_error is None and isinstance(report.payload, dict) else {}
 
 
@@ -2236,13 +2237,13 @@ def redeliver_stop_interrupts(paths, manifest: dict, *, agent: object = None, sc
 # 函数用途: 把已受理停止的排队目标推进到排队终态。
 def settle_marked_queued_stops(agent: object, paths, scope, manifest: dict) -> None:
     from .control_service import _request_agent_for_scope
-    from .io import try_gateway_turn_transition
+    from .io import gateway_record_exists, try_gateway_turn_transition
     from .logging import _report_gateway_side_effect_error
     from .queue_service import QueuedStopCleanupPending, settle_pending_stop_locked
 
     for request_id in (manifest.get("acted") or {}).get("requests", ()):
         path = paths.inbox / f"{request_id}.json"
-        if not path.is_file():
+        if not gateway_record_exists(path):
             continue
         try:
             with try_gateway_turn_transition(paths, request_id) as acquired:
@@ -2356,8 +2357,10 @@ def request_missing_proofs(paths, request_id: str, generations=None, *, reasons=
         if reasons is not None:
             reasons.append("original_request_generation_unavailable")
         return list(STOP_PROOF_NAMES)
-    in_processing = (paths.processing / f"{request_id}.json").exists()
-    in_inbox = (paths.inbox / f"{request_id}.json").exists()
+    from .io import gateway_record_exists
+
+    in_processing = gateway_record_exists(paths.processing / f"{request_id}.json")
+    in_inbox = gateway_record_exists(paths.inbox / f"{request_id}.json")
     terminal = _terminal_for_generation(paths, request_id, generations)
     missing = []
     if not terminal and (in_processing or in_inbox) and not _cancel_marked(paths, request_id, generations):

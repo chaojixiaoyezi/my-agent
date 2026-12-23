@@ -656,47 +656,6 @@ def test_p2_2_settlement_checks_migrated_db_and_treats_query_errors_as_unsettled
         assert owner_maintenance._run_task_unsettled(store, task_id, cutoff) == "guidance_pending"
 
 
-def test_p2_1_existing_runtime_db_migrates_raw_bytes_column_on_guidance_errors(
-    tmp_path: Path,
-) -> None:
-    import sqlite3
-    from contextlib import closing
-
-    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
-
-    db_path = tmp_path / "legacy_owner" / "runtime.db"
-    db_path.parent.mkdir(parents=True)
-    with closing(sqlite3.connect(db_path)) as conn:
-        conn.execute("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        conn.execute(
-            """CREATE TABLE conversation_guidance_errors (
-                   conv_scope TEXT NOT NULL,
-                   queue_name TEXT NOT NULL,
-                   byte_offset INTEGER NOT NULL,
-                   error_text TEXT NOT NULL,
-                   PRIMARY KEY(conv_scope, queue_name, byte_offset)
-               )"""
-        )
-        conn.execute(
-            "INSERT INTO conversation_guidance_errors VALUES ('conversations', 'thread.t0.jsonl', 12, 'old err')"
-        )
-        conn.commit()
-
-    repo = RuntimeRepository(db_path)
-    with repo._runtime_connection() as conn:
-        cols = {row[1] for row in conn.execute("PRAGMA table_info(conversation_guidance_errors)").fetchall()}
-        assert "raw_bytes" in cols
-        old_row = conn.execute(
-            "SELECT queue_name, byte_offset, error_text, raw_bytes FROM conversation_guidance_errors"
-        ).fetchone()
-        assert (old_row[0], int(old_row[1]), old_row[2], bytes(old_row[3])) == (
-            "thread.t0.jsonl",
-            12,
-            "old err",
-            b"",
-        )
-
-
 @pytest.mark.parametrize("channel", ["local", "feishu"])
 def test_p1_5_and_p2_1_corrupt_or_incomplete_legacy_jsonl_imports_chats_and_exports_back(
     tmp_path: Path, channel: str

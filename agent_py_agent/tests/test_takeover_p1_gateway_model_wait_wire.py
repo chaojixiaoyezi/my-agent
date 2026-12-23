@@ -36,6 +36,7 @@ from agent_py_agent.agent.user_space.owner_resolver import (
 from agent_py_agent.cli import gateway_loops
 from agent_py_agent.cli.chat_parts.gateway_client import NetworkGatewayObserver
 from agent_py_agent.cli.gateway_process import _build_gateway_auth_middleware
+from agent_py_agent.tests.kept_helpers import kept_json
 
 _HELD = "wire-hold-owner-a"
 _FREE = "wire-free-owner-b"
@@ -276,7 +277,7 @@ class _GatewayWire:
 
     def processing(self, request_id):
         try:
-            return json.loads((self.paths.processing / f"{request_id}.json").read_bytes())
+            return kept_json(self.paths.processing / f"{request_id}.json")
         except FileNotFoundError:
             return {}
 
@@ -569,7 +570,7 @@ def test_gateway_default_provider_transient_retry_preserves_one_tool_effect(tmp_
         def read_requeue():
             path = client.paths.inbox / f"{turn}.json"
             try:
-                row = json.loads(path.read_bytes())
+                row = kept_json(path)
             except FileNotFoundError:
                 return None
             return row if row.get("active_turn_recovery", {}).get("cause") == "provider_transient_resume" else None

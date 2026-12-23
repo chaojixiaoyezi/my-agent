@@ -14,9 +14,7 @@ import logging
 import os
 import sqlite3
 import stat
-import sys
 import threading
-import time
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -45,6 +43,11 @@ def progress_append_generation(path, stamp):
     """只认与当前原文件指纹精确匹配的已完整发表凭据；缺失或撕裂时重核原前缀。"""
     if stamp is None:
         return None
+    from .stream_writer import active_chunk_generation
+
+    active_gen = active_chunk_generation(path, stamp)
+    if active_gen is not None:
+        return active_gen
     try:
         snapshot = read_tail_snapshot_beneath(path.parent, (path.name + ".lock",), max_bytes=_CHUNK_WITNESS_LIMIT_BYTES)
         if snapshot is None or snapshot.stat.st_size != 1 + _CHUNK_WITNESS_LIMIT_BYTES:
@@ -55,19 +58,13 @@ def progress_append_generation(path, stamp):
         generation, head = json.loads(body)
         if isinstance(generation, str) and len(generation) == 32 and head == list(stamp):
             return generation
-    except (OSError, ValueError, TypeError, RecursionError):
+    except (OSError, ValueError, TypeError, RecursionError):  # absent: missing or torn witness falls back to prefix hash check
         pass
     return None
 
 
 # 缓存文件数上限：IM 并发轮询的会话量级是几十；超出按 LRU 淘汰最旧（索引可重建）。
 _MAX_INDEXED_FILES = 64
-# 内存流条数上限：与 _MAX_INDEXED_FILES 同量级，覆盖在途与刚完成的会话；超出按 LRU 淘汰（断点续看读终态正文）。
-_INMEM_STREAM_MAX_COUNT = 64  # measured: matches _MAX_INDEXED_FILES bounded active stream slots
-# 单条内存流字节上限（8 MiB）：与 STREAM_CHUNK_READ_MAX_BYTES 对齐，单请求超限仅保留最近完整事件行。
-_INMEM_STREAM_MAX_BYTES = 8_388_608  # measured: 8 MiB per-stream cap matching STREAM_CHUNK_READ_MAX_BYTES
-# 全部内存流总字节上限（32 MiB）：避免高并发长工具流占用无界常驻内存。
-_INMEM_TOTAL_MAX_BYTES = 33_554_432  # measured: 32 MiB total cap across retained in-memory streams
 # 锚点间隔行数：读 200 行时最多回退 63 行重新扫描（进度行 KB 级，最多几十 KB）。
 _ANCHOR_STRIDE_LINE_COUNT = 64
 # 每文件锚点上限：覆盖约 6.5 万行；到达上限后停增锚点，读更远的行退化为从最后锚点扫描（正确但慢）。
@@ -95,19 +92,9 @@ class _FileIndex:
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
 
-@dataclass
-class _InMemProgressStream:
-    ino: int
-    birth_ns: int
-    mtime_ns: int
-    buf: bytearray = field(default_factory=bytearray)
-
-
 _INDEX_LOCK = threading.Lock()
 # LLM: 索引表按访问顺序维护（_evict_indexes 淘汰队首 = 最久未用）；键是路径字符串。
 _INDEXES: OrderedDict[str, _FileIndex] = OrderedDict()
-_INMEM_STREAMS: OrderedDict[tuple[str, str], _InMemProgressStream] = OrderedDict()
-_INMEM_STATE: list[int] = [0, 0]  # [next_ino, total_bytes]
 
 
 # LLM: 文件身份是"截断/替换识别"的核心：POSIX 用 (st_dev, st_ino)，同长度替换也换 inode；
@@ -457,163 +444,19 @@ class _SealedVersion:
     st_ctime_ns: int = 0
 
 
-def _normalize_inmem_gw_root(gw_root: Path) -> Path:
-    parts = gw_root.parts
-    if sys.platform == "darwin" and len(parts) >= 2 and parts[0] == "/" and parts[1] in {"var", "tmp"}:
-        return Path("/private", *parts[1:])
-    return gw_root
-
-
-def parse_gateway_chunk_path(chunk_path: Path) -> tuple[Path, str] | None:
-    name = chunk_path.name
-    if not name.endswith(".chunks.jsonl"):
-        return None
-    request_id = name.removesuffix(".chunks.jsonl")
-    if not request_id or request_id in {".", ".."} or "/" in request_id or "\\" in request_id:
-        return None
-    parent = chunk_path.parent
-    if parent.name in {"processing", "done", "failed"} and parent.parent.name == "requests":
-        return _normalize_inmem_gw_root(parent.parent.parent), request_id
-    if parent.name == "responses":
-        return _normalize_inmem_gw_root(parent.parent), request_id
-    return None
-
-
-def is_inmem_gateway_chunk_path(chunk_path: Path) -> tuple[Path, str] | None:
-    parsed = parse_gateway_chunk_path(chunk_path)
-    if parsed is None:
-        return None
-    from ..user_space import kept_files
-
-    gw_root, request_id = parsed
-    if not kept_files.is_enabled(gw_root, scope="gateway"):
-        return None
-    kept_files.register_close_hook(clear_inmem_chunks)
-    return gw_root, request_id
-
-
-def _next_inmem_ino_unlocked() -> int:
-    _INMEM_STATE[0] += 1
-    return _INMEM_STATE[0]
-
-
-def _evict_inmem_streams_unlocked(keep_key: tuple[str, str] | None = None) -> None:
-    capacity = cache_capacity.global_inflight(_INMEM_STREAM_MAX_COUNT)
-    while len(_INMEM_STREAMS) > capacity:
-        first_key = next(iter(_INMEM_STREAMS))
-        if first_key == keep_key and len(_INMEM_STREAMS) == 1:
-            break
-        if first_key == keep_key:
-            _INMEM_STREAMS.move_to_end(first_key)
-            first_key = next(iter(_INMEM_STREAMS))
-        removed = _INMEM_STREAMS.pop(first_key)
-        _INMEM_STATE[1] = max(0, _INMEM_STATE[1] - len(removed.buf))
-    while _INMEM_STATE[1] > _INMEM_TOTAL_MAX_BYTES and len(_INMEM_STREAMS) > 1:
-        first_key = next(iter(_INMEM_STREAMS))
-        if first_key == keep_key:
-            _INMEM_STREAMS.move_to_end(first_key)
-            first_key = next(iter(_INMEM_STREAMS))
-            if first_key == keep_key:
-                break
-        removed = _INMEM_STREAMS.pop(first_key)
-        _INMEM_STATE[1] = max(0, _INMEM_STATE[1] - len(removed.buf))
-
-
-def ensure_inmem_chunk_stream(gw_root: Path, request_id: str) -> None:
-    key = (str(_normalize_inmem_gw_root(gw_root)), request_id)
-    with _INDEX_LOCK:
-        entry = _INMEM_STREAMS.get(key)
-        if entry is None:
-            stamp = time.time_ns()
-            _INMEM_STREAMS[key] = _InMemProgressStream(
-                ino=_next_inmem_ino_unlocked(), birth_ns=stamp, mtime_ns=stamp
-            )
-        _INMEM_STREAMS.move_to_end(key)
-        _evict_inmem_streams_unlocked(keep_key=key)
-
-
-def append_inmem_chunk_line(gw_root: Path, request_id: str, raw: bytes) -> int:
-    key = (str(_normalize_inmem_gw_root(gw_root)), request_id)
-    with _INDEX_LOCK:
-        stamp = time.time_ns()
-        entry = _INMEM_STREAMS.get(key)
-        if entry is None:
-            entry = _InMemProgressStream(
-                ino=_next_inmem_ino_unlocked(), birth_ns=stamp, mtime_ns=stamp
-            )
-            _INMEM_STREAMS[key] = entry
-        if len(entry.buf) + len(raw) > _INMEM_STREAM_MAX_BYTES and entry.buf:
-            excess = len(entry.buf) + len(raw) - _INMEM_STREAM_MAX_BYTES
-            nl = entry.buf.find(b"\n", excess)
-            drop = len(entry.buf) if nl < 0 else nl + 1
-            del entry.buf[:drop]
-            _INMEM_STATE[1] = max(0, _INMEM_STATE[1] - drop)
-            entry.ino = _next_inmem_ino_unlocked()
-            entry.birth_ns = stamp
-        entry.buf.extend(raw)
-        _INMEM_STATE[1] += len(raw)
-        entry.mtime_ns = stamp
-        _INMEM_STREAMS.move_to_end(key)
-        _evict_inmem_streams_unlocked(keep_key=key)
-        return len(entry.buf)
-
-
-def snapshot_inmem_chunk(gw_root: Path, request_id: str) -> tuple[bytes, _SealedVersion] | None:
-    key = (str(_normalize_inmem_gw_root(gw_root)), request_id)
-    with _INDEX_LOCK:
-        entry = _INMEM_STREAMS.get(key)
-        if entry is None:
-            return None
-        _INMEM_STREAMS.move_to_end(key)
-        body = bytes(entry.buf)
-        info = _SealedVersion(
-            st_size=len(body),
-            st_ino=entry.ino,
-            st_dev=-2,
-            st_mtime_ns=entry.mtime_ns,
-            st_ctime_ns=entry.birth_ns,
-        )
-        return body, info
-
-
-def has_inmem_chunk(gw_root: Path, request_id: str, *, non_empty: bool = False) -> bool:
-    key = (str(_normalize_inmem_gw_root(gw_root)), request_id)
-    with _INDEX_LOCK:
-        entry = _INMEM_STREAMS.get(key)
-        if entry is None:
-            return False
-        return len(entry.buf) > 0 if non_empty else True
-
-
-def snapshot_inmem_chunk_for_path(path: Path) -> tuple[bytes, _SealedVersion] | None:
-    target = is_inmem_gateway_chunk_path(path)
-    if target is None:
-        return None
-    return snapshot_inmem_chunk(*target)
-
-
-def clear_inmem_chunks(gw_root: Path | None = None) -> None:
-    with _INDEX_LOCK:
-        if gw_root is None:
-            _INMEM_STREAMS.clear()
-            _INMEM_STATE[1] = 0
-            return
-        prefix = str(_normalize_inmem_gw_root(gw_root))
-        for key in [item for item in _INMEM_STREAMS if item[0] == prefix]:
-            removed = _INMEM_STREAMS.pop(key)
-            _INMEM_STATE[1] = max(0, _INMEM_STATE[1] - len(removed.buf))
-
-
 # LLM: 此入口只维护进度文件的可重建位置索引，不授予读权；修改需同步替换、半行及游标回归。
 # 函数用途: 按行号读取进度流切片，返回 (行文本 tuple, next 行号)；读不了时返回 ((), since)。
 def read_progress_lines(
     path: Path, since: int, *, limit: int = 200
 ) -> tuple[tuple[str, ...], int]:
-    inmem = snapshot_inmem_chunk_for_path(path)
-    if inmem is not None:
-        body, info = inmem
-        with io.BytesIO(body) as handle:
-            return _read_with_index(handle, path, info, (since, limit))
+    from ..user_space import kept_files
+
+    if kept_files.active_ref(path) is not None:
+        kept_entry = kept_files.read_with_stat(path)
+        if kept_entry is not None:
+            body, info = kept_entry
+            with io.BytesIO(body) as handle:
+                return _read_with_index(handle, path, info, (since, limit))
     opened = _open_progress_file(path)
     if opened is None:
         return (), since
@@ -694,27 +537,21 @@ def _live_queue_record_exists(path: Path) -> bool:
 
 @contextmanager
 def _request_progress_source(paths, request_id, *, snapshot=None, strict=False, omit_loose=None):
+    from ..user_space import kept_files
+
     candidates = request_progress_candidates(paths, request_id)
     if omit_loose is not None and omit_loose not in candidates[1:]:
         raise ProgressArchiveUnavailable("invalid_retiring_progress_source")
-    if omit_loose is None:
-        from ..user_space import kept_files
-
-        if kept_files.is_enabled(paths.root, scope="gateway"):
-            inmem = snapshot_inmem_chunk(paths.root, request_id)
-            if inmem is not None:
-                body, info = inmem
+    for path in candidates:
+        if path == omit_loose:
+            continue
+        if kept_files.active_ref(path) is not None:
+            kept_entry = kept_files.read_with_stat(path)
+            if kept_entry is not None:
+                body, info = kept_entry
                 with io.BytesIO(body) as handle:
                     yield handle, info
                 return
-            if (
-                _live_queue_record_exists(paths.processing / f"{request_id}.json")
-                or _live_queue_record_exists(paths.inbox / f"{request_id}.json")
-            ):
-                yield None, None
-                return
-    for path in candidates:
-        if path == omit_loose:
             continue
         try:
             handle, info = _open_loose_progress(paths.root, path, strict=strict)
@@ -766,8 +603,20 @@ def read_request_progress_lines(paths, request_id, since, *, limit=200):
         return _read_with_index(handle, gateway_chunk_path(paths, request_id), info, (since, limit), require_readable=True)
 
 
+def _decode_complete_chunk_slice(data: bytes, start: int) -> tuple[tuple[str, ...], int, bool]:
+    boundary = data.rfind(b"\n")
+    if boundary < 0:
+        return (), start, False
+    complete = data[:boundary + 1]
+    try:
+        return tuple(complete[:-1].decode("utf-8").split("\n")), start + len(complete), False
+    except UnicodeDecodeError:
+        return tuple(complete[:-1].decode("utf-8", "replace").split("\n")), start + len(complete), True
+
+
 def read_request_progress_bytes(chunk_path, offset, *, max_bytes):
     """本地 CLI 沿原字节游标读取完整行。"""
+    from ..user_space import kept_files
     from .io import read_complete_utf8_rows
 
     if chunk_path.parent.name not in {"processing", "done", "failed"} or not chunk_path.name.endswith(".chunks.jsonl"):
@@ -777,6 +626,17 @@ def read_request_progress_bytes(chunk_path, offset, *, max_bytes):
             return (), offset, False
     paths = gateway_paths_from_root(chunk_path.parent.parent.parent)
     request_id = chunk_path.name.removesuffix(".chunks.jsonl")
+    for candidate in request_progress_candidates(paths, request_id):
+        if kept_files.active_ref(candidate) is not None:
+            try:
+                data, start = kept_files.read_slice(candidate, offset, max_bytes)
+            except FileNotFoundError:  # absent: terminal chunk row not present for this candidate
+                continue
+            return _decode_complete_chunk_slice(data, start)
+        try:
+            return read_complete_utf8_rows(candidate, offset, max_bytes=max_bytes)
+        except FileNotFoundError:  # absent: loose chunk file not present for this candidate
+            continue
     with open_request_progress(paths, request_id) as handle:
         if handle is None:
             return (), offset, False
@@ -784,11 +644,4 @@ def read_request_progress_bytes(chunk_path, offset, *, max_bytes):
         start = offset if 0 <= offset <= handle.tell() else 0
         handle.seek(start)
         data = read_at_most(handle, max_bytes)
-    boundary = data.rfind(b"\n")
-    if boundary < 0:
-        return (), start, False
-    complete = data[:boundary + 1]
-    try:
-        return tuple(complete[:-1].decode("utf-8").split("\n")), start + len(complete), False
-    except UnicodeDecodeError:
-        return tuple(complete[:-1].decode("utf-8", "replace").split("\n")), start + len(complete), True
+    return _decode_complete_chunk_slice(data, start)

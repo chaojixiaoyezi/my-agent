@@ -4,6 +4,7 @@ import hashlib
 import json
 from time import monotonic
 
+from agent_py_agent.tests.kept_helpers import kept_exists, kept_json
 from agent_py_agent.tests.test_takeover_p1_gateway_model_wait_wire import (
     _FREE,
     _HELD,
@@ -104,11 +105,11 @@ def test_steer_closeout_and_new_thread_continue_through_http(tmp_path, monkeypat
         assert not client.processing(next_turn).get("cancel_requested")
         backend.release_endpoint("p2-late-stop-rejected")
         assert client.wait_result(owner, next_turn)["ok"]
-        next_record = json.loads((client.paths.terminal / f"{next_turn}.json").read_bytes())
+        next_record = kept_json(client.paths.terminal / f"{next_turn}.json")
         assert next_record["conversation_claim"]["thread_id"] == new["details"]["thread_id"]
         assert not client.processing(turn) and not client.processing(replay_id)
         ledger = client.paths.root / "input_receipts" / f"{replay_id}.json"
-        _until(lambda: ledger.exists() and json.loads(ledger.read_bytes())["state"] == "consumed",
+        _until(lambda: kept_exists(ledger) and kept_json(ledger)["state"] == "consumed",
                "原重放入口回执")
 
 
@@ -219,7 +220,7 @@ def test_replay_recovers_after_gateway_dies_between_queue_and_guidance_mark(tmp_
             host.join(timeout=_START_SECONDS)
             assert host.exitcode == 73
             ingress = client.paths.root / "input_receipts" / f"{replay_id}.json"
-            saved = json.loads(ingress.read_bytes())
+            saved = kept_json(ingress)
             assert saved["state"] == "queued"
             assert saved["prepared_request"]["metadata"]["steer_closeout_source"] == {
                 "request_id": original, "execution_attempt_id": processing["execution_attempt_id"],
@@ -230,7 +231,7 @@ def test_replay_recovers_after_gateway_dies_between_queue_and_guidance_mark(tmp_
             result = client.wait_result(owner, replay_id, seconds=_START_SECONDS)
             assert result["ok"] and result["kind"] == "steer_closeout_replay", result
             assert client.wait_result(owner, replay_id) == result
-            _until(lambda: json.loads(ingress.read_bytes())["state"] == "consumed", "重放消费回执")
+            _until(lambda: kept_json(ingress)["state"] == "consumed", "重放消费回执")
             assert not client.processing(replay_id)
             with backend.lock:
                 matching = [payload for _, payload in backend.prompts if message in json.dumps(payload)]

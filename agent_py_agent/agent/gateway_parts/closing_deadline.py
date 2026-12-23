@@ -5,6 +5,7 @@ import logging
 import math
 import time
 from contextlib import ExitStack
+from pathlib import Path
 
 from ..common.cancellation import ToolCancelled
 from ..common.log_redaction import redact_sensitive_text
@@ -15,6 +16,7 @@ from ..conversation.agent_tool_approval import (
 )
 from ..conversation.control_commands import conversation_request_interrupt_name
 from ..conversation.run_claim import conversation_claim_interrupt_name
+from ..user_space import kept_files
 from .io import read_json_file_report, try_gateway_turn_transition, update_json_file_atomic
 from .request_binding import gateway_bound_request_task_id
 
@@ -24,6 +26,16 @@ class _DeadlineScan:
     _MAX_MS = 50.0
     _REINTERRUPT_SECONDS = 30.0
     scanner = _BoundedJsonDirectoryScan()
+    _seen: dict[Path, tuple[int | None, tuple[str, ...]]] = {}
+
+    # 函数用途: 列出正在停止的请求；处理中的记录没有改动时直接用上次的结果，不读库里的正文。
+    @classmethod
+    def stopping_names(cls, processing: Path) -> tuple[str, ...]:
+        changed = kept_files.change_token(processing)
+        seen = cls._seen.get(processing)
+        if seen is None or seen[0] != changed:
+            seen = cls._seen[processing] = (changed, kept_files.names_containing(processing, b'"stopping"'))
+        return seen[1]
 
 
 # LLM: 只读XC-3字段；原生扫描租约有界并在完成/失败/闲置时关闭，同一deadline覆盖审批；不取执行权或写claim。
@@ -50,6 +62,13 @@ def evaluate_closing_deadlines(paths, agent, *, now: float,
                 raise
             except (OSError, RuntimeError, ValueError):
                 summary["errors"] += 1
+    if kept_files.active_dir(paths.processing) is not None:
+        for name in _DeadlineScan.stopping_names(paths.processing):
+            if time.monotonic() >= deadline:
+                summary["complete"] = False
+                break
+            visit(paths.processing / name)
+        return summary
     try:
         summary["complete"] = _DeadlineScan.scanner.scan(paths.processing, visit,
             deadline=deadline, max_entries=_DeadlineScan._ENTRY_LIMIT)

@@ -201,12 +201,14 @@ def _index_gateway_payload(
 def _gateway_rebuild_expired(payload, options):
     if options.event_type != "gateway_request_rebuilt" and not (options.request_path or options.response_path):
         return False
+    from .io import gateway_record_mtime
+
     mtimes = []
     for path in (options.request_path, options.response_path):
         if path is None:
             continue
         try:
-            mtimes.append(path.stat().st_mtime)
+            mtimes.append(gateway_record_mtime(path))
         except OSError:
             continue
     return derived_terminal_expired(

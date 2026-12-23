@@ -24,8 +24,10 @@ from ..contracts.error_taxonomy import error_contract
 from ..conversation.user_visible_text import sanitize_user_visible_text
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from ..turn_end import TurnEndReason, is_gateway_turn_unfinished, result_turn_end_reason
+from ..user_space import kept_files
 from .io import (
     GatewayJsonReadReport,
+    gateway_record_exists,
     read_json_snapshot,
     validated_gateway_request_fingerprint,
 )
@@ -288,7 +290,7 @@ def read_gateway_terminal_envelope_report(
     blocking: bool = True,
 ) -> GatewayJsonReadReport:
     path = Path(terminal_path)
-    loose = path.exists()
+    loose = gateway_record_exists(path)
     # 默认原件缺失即“无终态”，轮询热路径不打开封存索引；历史读口显式include_sealed才经同一读口回读封存段。
     if not loose and not include_sealed:
         # 默认即时结果也须看见刚封段的终态；在途轮询继续走已有热路径。
@@ -296,7 +298,7 @@ def read_gateway_terminal_envelope_report(
             return GatewayJsonReadReport({})
         root = path.parent.parent.parent
         if (not (root / "archive" / "segments").exists()
-                or any((root / "requests" / area / path.name).exists() for area in ("pending", "processing"))):
+                or any(gateway_record_exists(root / "requests" / area / path.name) for area in ("pending", "processing"))):
             return GatewayJsonReadReport({})
     report = read_json_snapshot(path, context=context)
     if report.load_error is None and not report.payload and not loose:
@@ -484,7 +486,7 @@ def read_gateway_terminal_response_file_when_ready(
 ) -> dict[str, Any]:
     path = Path(terminal_path)
     try:
-        stat = path.stat()
+        stat = kept_files.stat_file(path) if kept_files.active_ref(path) is not None else path.stat()
     except FileNotFoundError:
         state.stat_signature = None
         if path.parent.name != "terminal" or path.parent.parent.name != "requests":
@@ -493,7 +495,7 @@ def read_gateway_terminal_response_file_when_ready(
 
         paths = gateway_paths_from_root(path.parent.parent.parent)
         # 在途轮询只检查热运输，冷终态沿原只读规范封存入口，避免请求删除与定位之间假空。
-        if (paths.processing / path.name).exists() or (paths.inbox / path.name).exists():
+        if gateway_record_exists(paths.processing / path.name) or gateway_record_exists(paths.inbox / path.name):
             return {}
         return _read_gateway_terminal_response_file_for_wait(
             path, request_id=request_id, context=context, include_sealed=True,

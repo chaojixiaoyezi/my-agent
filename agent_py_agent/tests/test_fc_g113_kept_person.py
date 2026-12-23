@@ -586,9 +586,7 @@ def test_first_switch_thousands_of_files_synthetic_timing(tmp_path):
             d = ws_dirs[idx % ws_count]
             p = d / f"thread-{idx:05d}.json"
             p.write_bytes(
-                f'{{"thread_id":"thread-{idx:05d}","workspace":"ws{idx % ws_count}","title":"synthetic-{idx}","pad":"{padding}"}}\n'.encode(
-                    "utf-8"
-                )
+                f'{{"thread_id":"thread-{idx:05d}","workspace":"ws{idx % ws_count}","title":"synthetic-{idx}","pad":"{padding}"}}\n'.encode()
             )
             if idx % lock_stride == 0:
                 (d / f"thread-{idx:05d}.json.lock").write_bytes(b"")
@@ -660,3 +658,336 @@ def test_a_write_that_must_not_wait_says_so_at_once(tmp_path, scope):
         other.join()
     assert seen == [True]
     kept_files.close_connections(root, scope=scope)
+
+
+@pytest.mark.parametrize("scope", ["gateway", "user"])
+def test_stage_b_1_nested_transaction_rollback_preserves_legacy_and_cache(tmp_path, scope):
+    """审查项 1：外层事务回滚时，内层切库/写库不得提前删掉旧文件或缓存已启用。"""
+    if scope == "user":
+        root = _owner_root(tmp_path, "owners/local/nest_user")
+        legacy = root / "data" / "context" / "calibration.json"
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        legacy.write_bytes(b'{"v":1}')
+        fam = FAMILIES["user_context_calibration"]
+        try:
+            with kept_files.writable_process_scope():
+                with pytest.raises(RuntimeError, match="abort-outer"):
+                    with kept_files.transaction(root, scope="user"):
+                        kept_files.switch_family(root, fam)
+                        raise RuntimeError("abort-outer")
+                assert legacy.is_file()
+                assert legacy.read_bytes() == b'{"v":1}'
+                assert f"{scope}:{root.absolute()}:{fam.name}" not in kept_files._ENABLED_FAMILIES
+                kept_files.switch_family(root, fam)
+                assert not legacy.exists()
+                assert kept_files.read(legacy) == b'{"v":1}'
+        finally:
+            kept_files.close_connections(root, scope="user")
+    else:
+        root = tmp_path / "gw_nest"
+        root.mkdir(parents=True, exist_ok=True)
+        legacy = root / "responses" / "r1.json"
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        legacy.write_bytes(b'{"ok":true}')
+        fam = FAMILIES["gateway_response"]
+        try:
+            with kept_files.writable_process_scope():
+                with pytest.raises(RuntimeError, match="abort-outer"):
+                    with kept_files.transaction(root, scope="gateway"):
+                        kept_files.switch_family(root, fam)
+                        raise RuntimeError("abort-outer")
+                assert legacy.is_file()
+                assert legacy.read_bytes() == b'{"ok":true}'
+                assert f"{scope}:{root.absolute()}:{fam.name}" not in kept_files._ENABLED_FAMILIES
+                kept_files.switch_family(root, fam)
+                assert not legacy.exists()
+                assert kept_files.read(legacy) == b'{"ok":true}'
+        finally:
+            kept_files.close_connections(root, scope="gateway")
+
+
+def test_stage_b_2_failed_commit_and_schema_init_do_not_poison_pool(tmp_path, monkeypatch):
+    """审查项 2：COMMIT 失败或建表失败时，绝不把坏连接/未结束事务的连接放回连接池。"""
+    gw = tmp_path / "gw_pool"
+    gw.mkdir(parents=True, exist_ok=True)
+    resp = gw / "responses" / "r-pool.json"
+    try:
+        db_key = str(kept_files.db_path_for_root(gw, "gateway"))
+        real_ensure = kept_files._ensure_gateway_schema
+        boom = {"raised": False}
+
+        def fail_once(conn, key):
+            if not boom["raised"]:
+                boom["raised"] = True
+                raise RuntimeError("schema-init-boom")
+            return real_ensure(conn, key)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(kept_files, "_ensure_gateway_schema", fail_once)
+            with pytest.raises(RuntimeError, match="schema-init-boom"):
+                kept_files.enable_gateway_on_startup(gw)
+        assert list(kept_files._IDLE_POOLS.get(db_key, ())) == []
+
+        kept_files.enable_gateway_on_startup(gw)
+        with kept_files.writable_process_scope():
+            real_checkout = kept_files._checkout_gateway_connection
+
+            class _FailingCommitConn:
+                def __init__(self, inner):
+                    self._inner = inner
+                    self.closed = False
+
+                @property
+                def in_transaction(self):
+                    return self._inner.in_transaction
+
+                def execute(self, sql, *args, **kwargs):
+                    if isinstance(sql, str) and sql.strip().upper() == "COMMIT":
+                        raise sqlite3.OperationalError("database or disk is full")
+                    return self._inner.execute(sql, *args, **kwargs)
+
+                def close(self):
+                    self.closed = True
+                    return self._inner.close()
+
+                def __getattr__(self, name):
+                    return getattr(self._inner, name)
+
+            wrapped_holder: list[_FailingCommitConn] = []
+
+            def checkout_failing(db_path, *, initialize=False):
+                inner, owned = real_checkout(db_path, initialize=initialize)
+                w = _FailingCommitConn(inner)
+                wrapped_holder.append(w)
+                return w, owned
+
+            with monkeypatch.context() as mp:
+                mp.setattr(kept_files, "_checkout_gateway_connection", checkout_failing)
+                with pytest.raises(sqlite3.OperationalError, match="full"):
+                    kept_files.write(resp, b'{"fail":1}')
+            assert wrapped_holder and wrapped_holder[0].closed is True
+            for pooled in kept_files._IDLE_POOLS.get(db_key, ()):
+                assert not pooled.in_transaction
+
+            kept_files.write(resp, b'{"ok":2}')
+            assert kept_files.read(resp) == b'{"ok":2}'
+    finally:
+        kept_files.close_connections(gw, scope="gateway")
+
+
+@pytest.mark.parametrize("scope", ["gateway", "user"])
+def test_stage_b_3_delete_and_recreate_monotonic_revision(tmp_path, scope):
+    """审查项 3：删除并重建同名键后 revision 严格单调递增，不回绕到 1 撞旧版本号。"""
+    if scope == "user":
+        root = _owner_root(tmp_path, "owners/local/mono_user")
+        target = root / "data" / "context" / "calibration.json"
+    else:
+        root = tmp_path / "gw_mono"
+        root.mkdir(parents=True, exist_ok=True)
+        kept_files.enable_gateway_on_startup(root)
+        target = root / "responses" / "req-mono.json"
+    try:
+        with kept_files.writable_process_scope():
+            kept_files.write(target, b'{"v":1}')
+            rev1 = kept_files.stat_file(target).revision
+            kept_files.write(target, b'{"v":2}')
+            rev2 = kept_files.stat_file(target).revision
+            assert rev2 > rev1
+            kept_files.remove(target)
+            kept_files.write(target, b'{"v":3}')
+            rev3 = kept_files.stat_file(target).revision
+            assert rev3 > rev2 > rev1
+    finally:
+        kept_files.close_connections(root, scope=scope)
+
+
+def test_stage_b_4_stale_legacy_file_does_not_resurrect_deleted_row(tmp_path):
+    """审查项 4：mtime 早于 switched_ns 的旧残件只删除不回灌，不复活已删行；更新的旧件仍导入。"""
+    owner = _owner_root(tmp_path, "owners/local/resurrect_guard")
+    cal_path = owner / "data" / "context" / "calibration.json"
+    try:
+        with kept_files.writable_process_scope():
+            kept_files.write(cal_path, b'{"v":1}')
+            kept_files.remove(cal_path)
+            repo = RuntimeRepository(owner / "runtime.db")
+            with repo._runtime_connection() as conn:
+                switched_ns = int(
+                    conn.execute(
+                        "SELECT switched_ns FROM kept_families WHERE family='user_context_calibration'"
+                    ).fetchone()[0]
+                )
+            assert switched_ns > 0
+        kept_files.close_connections(owner, scope="user")
+
+        cal_path.parent.mkdir(parents=True, exist_ok=True)
+        cal_path.write_bytes(b'{"v":"ghost"}')
+        stale_ns = switched_ns - 10_000_000_000
+        os.utime(cal_path, ns=(stale_ns, stale_ns))
+
+        with kept_files.writable_process_scope():
+            assert not kept_files.exists(cal_path)
+            assert not cal_path.exists()
+
+        kept_files.close_connections(owner, scope="user")
+        cal_path.parent.mkdir(parents=True, exist_ok=True)
+        cal_path.write_bytes(b'{"v":"fresh"}')
+        fresh_ns = switched_ns + 10_000_000_000
+        os.utime(cal_path, ns=(fresh_ns, fresh_ns))
+
+        with kept_files.writable_process_scope():
+            assert kept_files.read(cal_path) == b'{"v":"fresh"}'
+            assert not cal_path.exists()
+    finally:
+        kept_files.close_connections(owner, scope="user")
+
+
+def test_stage_b_5_checked_legacy_families_not_cached_on_failure(tmp_path, monkeypatch):
+    """审查项 5：旧目录对账失败时不得提前写入 _CHECKED_LEGACY_FAMILIES，下次必须重试。"""
+    owner = _owner_root(tmp_path, "owners/local/reconcile_retry")
+    tok_path = owner / "memory_archive" / "tokens" / "s1.json"
+    try:
+        with kept_files.writable_process_scope():
+            kept_files.write(tok_path, b'{"v":1}')
+            repo = RuntimeRepository(owner / "runtime.db")
+            with repo._runtime_connection() as conn:
+                switched_ns = int(
+                    conn.execute(
+                        "SELECT switched_ns FROM kept_families WHERE family='user_token_ledger'"
+                    ).fetchone()[0]
+                )
+        kept_files.close_connections(owner, scope="user")
+
+        tok_path.parent.mkdir(parents=True, exist_ok=True)
+        tok_path.write_bytes(b'{"v":2}')
+        fresh_ns = switched_ns + 10_000_000_000
+        os.utime(tok_path, ns=(fresh_ns, fresh_ns))
+
+        real_bump = kept_files._bump_family_changes_in_tx
+        state = {"failed": False}
+
+        def fail_once(*args, **kwargs):
+            if not state["failed"]:
+                state["failed"] = True
+                raise sqlite3.OperationalError("transient-reconcile-error")
+            return real_bump(*args, **kwargs)
+
+        with kept_files.writable_process_scope():
+            with monkeypatch.context() as mp:
+                mp.setattr(kept_files, "_bump_family_changes_in_tx", fail_once)
+                with pytest.raises(sqlite3.OperationalError, match="transient-reconcile-error"):
+                    kept_files.read(tok_path)
+            fam_key = f"user:{owner.absolute()}:user_token_ledger"
+            assert fam_key not in kept_files._CHECKED_LEGACY_FAMILIES
+            assert tok_path.is_file()
+
+            assert kept_files.read(tok_path) == b'{"v":2}'
+            assert not tok_path.exists()
+            assert fam_key in kept_files._CHECKED_LEGACY_FAMILIES
+    finally:
+        kept_files.close_connections(owner, scope="user")
+
+
+def test_stage_b_6_check_update_storage_detects_gateway_kept_state(tmp_path):
+    """审查项 6：offline_generation_adoption.check_update_storage 同时检查 gateway_state.sqlite3。"""
+    from agent_py_agent.agent.runtime_db.offline_generation_adoption import check_update_storage
+
+    clean_root = tmp_path / "clean"
+    clean_root.mkdir()
+    assert check_update_storage([clean_root]) == "ready"
+
+    gw_direct = tmp_path / "gw_direct"
+    gw_direct.mkdir()
+    gw_nested_root = tmp_path / "home_nested"
+    gw_nested = gw_nested_root / "gateway"
+    gw_nested.mkdir(parents=True)
+    try:
+        kept_files.enable_gateway_on_startup(gw_direct)
+        kept_files.enable_gateway_on_startup(gw_nested)
+        assert check_update_storage([gw_direct]) == "storage_export_required"
+        assert check_update_storage([gw_nested_root]) == "storage_export_required"
+    finally:
+        kept_files.close_connections(gw_direct, scope="gateway")
+        kept_files.close_connections(gw_nested, scope="gateway")
+
+
+def test_stage_b_7_scoped_guarded_connection_retires_on_rollback_failure(tmp_path):
+    """审查项 7：scoped_guarded_connection 传入 verified_identity 时，回滚失败必须退役连接不放回作用域缓存。"""
+    from agent_py_agent.agent.io.sqlite_scope import scoped_guarded_connection
+
+    owner = _owner_root(tmp_path, "owners/local/scope_retire")
+    db_path = owner / "runtime.db"
+    repo = RuntimeRepository(db_path)
+    with repo._runtime_connection():
+        pass
+    st = db_path.stat()
+    identity = (st.st_dev, st.st_ino)
+    opened: list[object] = []
+
+    class _BadRollbackConn:
+        def __init__(self, inner):
+            self._inner = inner
+            self.closed = False
+
+        @property
+        def in_transaction(self):
+            return True
+
+        def rollback(self):
+            raise sqlite3.OperationalError("rollback-failed")
+
+        def close(self):
+            self.closed = True
+            return self._inner.close()
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    def opener():
+        conn = sqlite3.connect(str(db_path))
+        if not opened:
+            wrapped = _BadRollbackConn(conn)
+            opened.append(wrapped)
+            return wrapped
+        opened.append(conn)
+        return conn
+
+    with sqlite_connection_scope(True):
+        with pytest.raises(RuntimeError, match="boom"):
+            with scoped_guarded_connection(db_path, False, opener, verified_identity=identity):
+                raise RuntimeError("boom")
+        assert opened[0].closed is True
+        with scoped_guarded_connection(db_path, False, opener, verified_identity=identity) as fresh:
+            assert fresh._target is opened[1]
+            assert fresh.execute("SELECT 1").fetchone() == (1,)
+
+
+def test_stage_b_8_local_user_delete_closes_kept_connections(tmp_path):
+    """审查项 8：删除本地用户时释放该用户的 kept_files 缓存与连接。"""
+    from agent_py_agent.agent.user_space.local_user_lifecycle import LocalUserLifecycle
+    from agent_py_agent.agent.user_space.local_user_store import LocalUserStore
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+
+    home_root = tmp_path / "home"
+    home_root.mkdir(parents=True, exist_ok=True)
+    store = LocalUserStore(home_root)
+    lifecycle = LocalUserLifecycle(store, revalidate=lambda: None)
+    created = lifecycle.create("bob", idempotency_key="delete-test-idem-0001")
+    owner_home = home_root / "owners" / "local" / "bob"
+    cal_path = owner_home / "data" / "context" / "calibration.json"
+    with kept_files.writable_process_scope():
+        kept_files.write(cal_path, b'{"v":1}')
+    repo_key = str(kept_files.db_path_for_root(owner_home, "user"))
+    fam_key = f"user:{owner_home.absolute()}:user_context_calibration"
+    assert repo_key in kept_files._USER_REPOS
+    assert fam_key in kept_files._ENABLED_FAMILIES
+
+    res = lifecycle.delete(
+        "bob",
+        actor_owner=OwnerIdentity.local_main(),
+        expected_revision=created.user.revision,
+        running_work=lambda _u: False,
+    )
+    assert res["status"] == "deleted"
+    assert repo_key not in kept_files._USER_REPOS
+    assert fam_key not in kept_files._ENABLED_FAMILIES
+

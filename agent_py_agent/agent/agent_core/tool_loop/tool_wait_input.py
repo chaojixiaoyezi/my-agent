@@ -32,6 +32,7 @@ from ...conversation.observation_index import (
 )
 from ...conversation.user_visible_text import sanitize_user_visible_text
 from ...io.sqlite_scope import release_idle_scope_connections
+from ...user_space import kept_files
 from ..model.call_runtime import model_call_ledger
 from ..model.response_provenance import stamp_response_provenance
 from ..model.visible_response import commit_visible_response
@@ -66,7 +67,7 @@ def _stamp(path):
     if isinstance(path, ConvDbWatermark):
         return conv_db_watermark_stamp(path)
     try:
-        stat = path.lstat()
+        stat = kept_files.stat_file(path) if kept_files.active_ref(path) is not None else path.lstat()
     except OSError as error:
         return error.errno
     return stat.st_dev, stat.st_ino, S_IFMT(stat.st_mode), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns

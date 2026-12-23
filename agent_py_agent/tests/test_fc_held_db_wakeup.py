@@ -110,9 +110,10 @@ def test_request_transactions_return_to_scope(database, opens):
         with repo.transaction() as db:
             assert db.execute("SELECT count(*) FROM lease_proof").fetchone()[0] == 0
         assert len(opens) == 1
+        # 同一线程的内层事务并进外层，不另开连接。
         with repo.transaction() as outer, repo.transaction() as inner:
             assert outer.execute("SELECT 1").fetchone() == inner.execute("SELECT 1").fetchone()
-            assert len(opens) == 2
+            assert len(opens) == 1
 
 
 def test_activity_index_reuses_writes_and_refreshes_reads(database, opens):

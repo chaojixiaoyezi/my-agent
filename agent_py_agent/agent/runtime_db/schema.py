@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import os
@@ -36,11 +37,8 @@ from types import EllipsisType
 from ..common.strict_json import load_strict_json
 from ..contracts.optimization_contracts import require_schema_generation
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, TrackedSQLiteConnection
-from ..io.sqlite_lease import SQLiteConnectionLease
 from ..io.sqlite_schema import schema_fingerprint, schema_is_current, stamp_schema
 from ..io.sqlite_scope import (
-    _GuardedKey,
-    _release_entry,
     current_commit_durability,
     current_connection_scope,
     owns_connection_scope,
@@ -58,7 +56,6 @@ from .operation_index_contract import TOOL_OPERATION_CREATED_INDEX_SQL
 from .recovery_guard import (
     RuntimeDatabaseDeferred,
     _runtime_sqlite_error_details,
-    begin_sqlite_borrow,
     classify_sqlite_operational_error,
     close_runtime_connection,
     guarded_runtime_connect,
@@ -641,7 +638,8 @@ _BASE_RUNTIME_SQL = (
     CREATE TABLE IF NOT EXISTS kept_families (
         family TEXT PRIMARY KEY,
         enabled INTEGER NOT NULL,
-        changes INTEGER NOT NULL
+        changes INTEGER NOT NULL,
+        switched_ns INTEGER NOT NULL DEFAULT 0
     )
     """,
     """
@@ -1703,11 +1701,6 @@ _RUNTIME_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
         "artifact_records",
         "ALTER TABLE artifact_records RENAME COLUMN artifact_id TO artifact_record_id",
     ),
-    (
-        "raw_bytes",
-        "conversation_guidance_errors",
-        "ALTER TABLE conversation_guidance_errors ADD COLUMN raw_bytes BLOB NOT NULL DEFAULT X''",
-    ),
 )
 
 
@@ -1946,6 +1939,9 @@ def _verify_runtime_borrow(conn, identity, *, metadata_present=None):
     physical._verified_runtime_schema = stamp if present else None
 
 
+_ROLLBACK_TO = re.compile(r'ROLLBACK\s+(?:TRANSACTION\s+)?TO\b', re.I)
+
+
 # LLM: 只包一次领域借用，不改变物理连接类型/缓存所有权；写锁与header核验同事务，拒绝隐式提交脚本绕过栅栏。
 # 类用途: 让所有原Runtime写者在首写前原子核验代际，纯查询不占写锁。
 class RuntimeWriteFence:
@@ -1954,6 +1950,8 @@ class RuntimeWriteFence:
     def __init__(self, connection, db_path=None):
         self._connection = connection
         self._write_key = None if db_path is None else str(db_path)
+        # 等这笔事务提交后才做的事；回滚就不做了。
+        self.after_commits: list[Callable[[], None]] = []
 
     # LLM: SQL分类只放行明确只读入口，其余保守获取写锁；不支持任意脚本拆分或迁移重解释。
     #   S5-10：BEGIN IMMEDIATE 的耗时（SQLite 忙等写锁，含失败）按库记入写等待窗口。
@@ -1961,7 +1959,9 @@ class RuntimeWriteFence:
     def _prepare(self, sql):
         statement = re.sub(r'\A(?:\s+|;+|--[^\n]*(?:\n|$)|/\*.*?\*/)*', '', sql, flags=re.S)
         command = statement.split(None, 1)[0].rstrip(';').upper() if statement.strip() else ''
-        if command in {'', 'SELECT', 'EXPLAIN', 'VALUES', 'COMMIT', 'END', 'ROLLBACK'}:
+        if command in {'COMMIT', 'END', 'ROLLBACK'}:
+            return self._finish_by_statement(command, statement)
+        if command in {'', 'SELECT', 'EXPLAIN', 'VALUES'}:
             return None
         if command == 'PRAGMA' and re.match(r'PRAGMA\s+(?:\w+\.)?(?:table_info|table_xinfo|index_list|index_info|foreign_key_list)\s*\(', statement, re.I):
             return None
@@ -1974,6 +1974,21 @@ class RuntimeWriteFence:
         if re.fullmatch(r'(?:VACUUM|PRAGMA\s+wal_checkpoint\((?:PASSIVE|TRUNCATE)\))\s*;?\s*', statement, re.I):
             require_runtime_schema_generation(self._connection)
             return None
+        return self._begin_write(command)
+
+    # 函数用途: 本连接自己的提交、回滚语句原样交给 SQLite 执行；整笔回滚时丢掉等提交后才做的事。
+    def _finish_by_statement(self, command, statement):
+        if command == 'ROLLBACK' and not _ROLLBACK_TO.match(statement):
+            self.after_commits.clear()
+        return None
+
+    # 函数用途: 整笔回滚，等提交后才做的事一起丢掉。
+    def rollback(self):
+        self.after_commits.clear()
+        self._connection.rollback()
+
+    # 函数用途: 还没有写事务时先拿写锁并在锁内重核代际；语句本身就是 BEGIN 时返回它的游标。
+    def _begin_write(self, command):
         if not self._connection.in_transaction:
             self._apply_commit_durability()
             asked = health_metrics.monotonic()
@@ -2058,6 +2073,65 @@ class RuntimeWriteFence:
     @row_factory.setter
     def row_factory(self, value):
         self._connection.row_factory = _FenceRowFactory.bind(self, value)
+
+
+_JOINED_SERIAL = itertools.count(1)
+
+
+# LLM: 同一线程对同一个库只能有一笔写事务，另开连接去写就是自己等自己。读直接用外层那条连接，看得到外层还没提交的改动；
+#   写先立一个保存点，commit 只释放保存点，rollback 只撤到保存点，真正的提交与落盘等级归最外层。
+# 类用途: 本线程已在这个库里开着写事务时，再借到的连接。
+class JoinedRuntimeTransaction(RuntimeWriteFence):
+    def __init__(self, outer):
+        super().__init__(outer._connection)
+        self._outer = outer
+        self.after_commits = outer.after_commits
+        self._savepoint = ''
+        self._callbacks_before = 0
+
+    # 函数用途: 外层还没拿写锁就先拿，读到的内容从此刻起固定。
+    def begin_outer(self):
+        if not self._connection.in_transaction:
+            self._outer.execute('BEGIN IMMEDIATE')
+
+    def _begin_write(self, command):
+        cursor = None
+        if not self._savepoint:
+            self.begin_outer()
+            self._savepoint = f'joined_{next(_JOINED_SERIAL)}'
+            self._callbacks_before = len(self.after_commits)
+            cursor = self._connection.execute(f'SAVEPOINT {self._savepoint}')
+        return (cursor or self._connection.execute('SELECT 1 WHERE 0')) if command == 'BEGIN' else None
+
+    def _finish_by_statement(self, command, statement):
+        if _ROLLBACK_TO.match(statement):
+            return None
+        self.rollback() if command == 'ROLLBACK' else self.commit()
+        return self._connection.execute('SELECT 1 WHERE 0')
+
+    def commit(self):
+        if self._savepoint and self._connection.in_transaction:
+            self._connection.execute(f'RELEASE {self._savepoint}')
+        self._savepoint = ''
+
+    def rollback(self):
+        if self._savepoint and self._connection.in_transaction:
+            self._connection.execute(f'ROLLBACK TO {self._savepoint}')
+            self._connection.execute(f'RELEASE {self._savepoint}')
+            del self.after_commits[self._callbacks_before:]
+        self._savepoint = ''
+
+
+# 函数用途: 并进本线程已经开着的写事务；离开时没提交的改动只撤自己的，行工厂还给外层。
+@contextmanager
+def joined_runtime_transaction(outer) -> Iterator[JoinedRuntimeTransaction]:
+    conn, row_factory = JoinedRuntimeTransaction(outer), outer.row_factory
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+    finally:
+        conn.rollback()
+        outer.row_factory = row_factory
 
 
 # LLM: sqlite3.Row与非callable原样交SQLite；回调参数再包同一栅栏，读取时还原调用方原工厂身份。
@@ -2387,6 +2461,8 @@ class RuntimeSchemaMixin:
         connection = (self._runtime_connection() if deadline is None
                       else self._runtime_connection(deadline=deadline, busy_wait=busy_wait))
         with connection as conn:
+            if isinstance(conn, JoinedRuntimeTransaction):
+                conn.begin_outer()
             if conn.in_transaction:
                 yield conn
                 return
@@ -2396,6 +2472,12 @@ class RuntimeSchemaMixin:
                 yield conn
             finally:
                 native.rollback()
+
+    # 函数用途: 返回本线程正在这个库上开着的写事务连接；只读借用不并入，仍读已提交的内容。
+    def _open_thread_transaction(self) -> RuntimeWriteFence | None:
+        from ..user_space import kept_files
+
+        return None if self.read_only else kept_files.open_transaction(self.db_path)
 
     @contextmanager
     def _short_parked_runtime_connection(self, opener: str) -> Iterator[sqlite3.Connection]:
@@ -2411,6 +2493,11 @@ class RuntimeSchemaMixin:
     def _runtime_connection(
         self, *, deadline: float | None = None, prepare_read_facilities: bool = False, busy_wait: bool = False,
     ) -> Iterator[sqlite3.Connection]:
+        outer = self._open_thread_transaction()
+        if outer is not None:
+            with joined_runtime_transaction(outer) as conn:
+                yield conn
+            return
         if not self.read_only:
             self._heal_runtime_db_before_open()
         identity = runtime_db_identity(self.db_path)
@@ -2455,7 +2542,7 @@ class RuntimeSchemaMixin:
     def _kept_read_connection(self) -> Iterator[sqlite3.Connection]:
         """同一回合连接作用域内复用已核验身份的运行库读借用，重复读不再重复核对路径。"""
         if (self.read_only or self.existing_only or not owns_connection_scope()
-                or _RUNTIME_PARKING_OPENER.get() is not None):
+                or self._open_thread_transaction() is not None):
             with self._runtime_connection() as conn:
                 yield conn
             return
@@ -2493,42 +2580,7 @@ class RuntimeSchemaMixin:
             finally:
                 _close_runtime_after_error(conn, original)
             return
-        shared_tag = _RUNTIME_PARKING_OPENER.get() if scope_tag is None else None
-        if identity is not None and shared_tag is None and owns_connection_scope():
-            scope = current_connection_scope()
-            abs_path = Path(os.path.abspath(self.db_path))
-            begin_sqlite_borrow(abs_path)
-            key = _GuardedKey(scope.pid, scope.thread_id, abs_path, False, scope_tag, None)
-            entry = scope.entries.get(key)
-            if (entry is not None and not entry.in_use and entry.cacheable
-                    and isinstance(entry.conn, TrackedSQLiteConnection)
-                    and entry.file_identity == identity
-                    and not runtime_db_recovery_pending(abs_path)):
-                entry.in_use = True
-                mark_runtime_connection_idle(entry.conn, False)
-                lease = SQLiteConnectionLease(entry.conn, owns_connection_scope)
-                body_error = None
-                try:
-                    remaining = model_read_timeout_ms()
-                    with sqlite_attempt_busy_timeout(lease, remaining) if remaining is not None else nullcontext():
-                        _verify_runtime_borrow(lease, identity)
-                        yield RuntimeWriteFence(lease, self.db_path)
-                except BaseException as exc:
-                    body_error = exc
-                    raise
-                finally:
-                    lease._invalidate()
-                    if (body_error is None and entry.conn._lease_error is None
-                            and not runtime_db_recovery_pending(abs_path)):
-                        if entry.conn.in_transaction:
-                            entry.conn.rollback()
-                        entry.conn.close_lease_cursors()
-                        entry.in_use = False
-                        scope.entries.move_to_end(key)
-                        mark_runtime_connection_idle(entry.conn, True)
-                    else:
-                        _release_entry(scope, key, entry, error=body_error)
-                return
+        shared_tag = _RUNTIME_PARKING_OPENER.get()
         # 本次借用若刚新开物理连接，_runtime_connect 已在同一连接核过代际；复用时核对物理连接上的已验证版本。
         fresh = []
 
@@ -2538,7 +2590,9 @@ class RuntimeSchemaMixin:
             return conn
 
         # 60TUI-W1：只有 parked_runtime_connection_reuse 声明了开启方标签的读写借用走停放复用；只读借用从不停放。
-        with scoped_guarded_connection(self.db_path, False, connect, shared=shared_tag, scope_tag=scope_tag) as conn:
+        with scoped_guarded_connection(
+            self.db_path, False, connect, shared=shared_tag, scope_tag=scope_tag, verified_identity=identity,
+        ) as conn:
             remaining = model_read_timeout_ms()
             with sqlite_attempt_busy_timeout(conn, remaining) if remaining is not None else nullcontext():
                 if not fresh:

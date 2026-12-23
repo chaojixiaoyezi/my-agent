@@ -58,9 +58,13 @@ from ..conversation.control_commands import (
 )
 from ..conversation.conversation_actor import ActorCurrency, Admit, TurnFinished
 from ..conversation.run_claim import ConversationLaneDeferred
-from ..io.sqlite_scope import sqlite_connection_reuse, sqlite_connection_scope, sqlite_lane_read_scope, sqlite_request_scope
+from ..io.sqlite_scope import (
+    sqlite_connection_reuse,
+    sqlite_connection_scope,
+    sqlite_lane_read_scope,
+    sqlite_request_scope,
+)
 from ..io.verified_read_cache import registry_directory_key
-from ..runtime_db.recovery_guard import sqlite_wakeup
 from ..observability import health_metrics
 from ..observability.concurrency_metrics import (
     gateway_admission_blocked_set,
@@ -70,6 +74,7 @@ from ..observability.concurrency_metrics import (
 )
 from ..owner_scoped_pool import PoolCapacityExceededError
 from ..plugin_host import errors as worker_errors
+from ..runtime_db.recovery_guard import sqlite_wakeup
 from ..runtime_db.repository import request_stage_timing_scope
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from ..settings.defaults import config_value_or_default, default_config_int
@@ -77,6 +82,7 @@ from ..user_space import (
     admin_channel_identity,
     admin_password,
     approval_mode,
+    kept_files,
     managed_owner_generation,
     owner_access,
     owner_resolver,
@@ -113,6 +119,8 @@ from .io import (
     GatewayLockDeadlineExpired,
     append_gateway_history_once,
     gateway_cleanup_deadline,
+    gateway_record_exists,
+    gateway_record_mtime,
     gateway_request_deadline_scope,
     gateway_request_fingerprint,
     read_json_file_report,
@@ -795,9 +803,11 @@ class GatewayInboxScanGate:
 
     @staticmethod
     def _inbox_mtime_ns(inbox: Path) -> int | None:
+        if kept_files.active_dir(inbox) is not None:
+            return kept_files.change_token(inbox)
         try:
             return inbox.stat().st_mtime_ns
-        except OSError:
+        except OSError:  # absent: missing inbox directory yields None mtime
             return None
 
 
@@ -1405,13 +1415,7 @@ def _prune_conversation_pin(paths: GatewayPaths, key: str, pin: ConversationPin)
     name = f"{pin.request_id}.json"
 
     def present() -> bool:
-        for directory in (paths.processing, paths.inbox):
-            try:
-                (directory / name).lstat()
-                return True
-            except FileNotFoundError:
-                continue
-        return False
+        return any(gateway_record_exists(directory / name) for directory in (paths.processing, paths.inbox))
 
     try:
         if present():
@@ -1692,7 +1696,7 @@ def _admission_wait_since(payload: dict, request_path: Path) -> float:
         if value > 0:
             return value
     try:
-        return request_path.stat().st_mtime
+        return gateway_record_mtime(request_path)
     except OSError:
         return 0.0
 
@@ -1908,7 +1912,7 @@ def _request_created_at(payload: dict, request_path: Path) -> float:
         if value:
             return value
     try:
-        return request_path.stat().st_mtime
+        return gateway_record_mtime(request_path)
     except OSError:
         return 0.0
 
@@ -2771,7 +2775,7 @@ def _requeue_owner_capacity(
     transition = request_binding.GatewayActiveTurnTransition(processing_path, request_id, str(request_payload.get("execution_attempt_id") or ""))
     target = paths.inbox / processing_path.name
     with transition.scope("requeue"):
-        if processing_path != paths.processing / f"{request_id}.json" or target.exists():
+        if processing_path != paths.processing / f"{request_id}.json" or io.gateway_record_exists(target):
             raise DataCorruptionError("owner capacity requeue target conflicts with current claim")
 
         # LLM: This updater runs under T then the existing JSON lock; never replace a newer claim, changed owner/prompt or concurrent cancellation.
@@ -3097,7 +3101,7 @@ def _settle_missing_provider_guidance(
 
     try:
         with gateway_turn_transition(paths, request_id):
-            if not (path.exists() or (paths.inbox / path.name).exists() or gateway_terminal_exists(paths, path.name)):
+            if not (gateway_record_exists(path) or gateway_record_exists(paths.inbox / path.name) or gateway_terminal_exists(paths, path.name)):
                 recovery._settle_turn_guidance(store, request_id, response)
     except Exception as error:  # noqa: BLE001 原答复的归档仍须尝试，单独保留插话结算异常。
         side_effect_logging._report_gateway_side_effect_error("settle_missing_provider_guidance", request_id, error)
@@ -3525,14 +3529,21 @@ def _try_retire_settled_turn_locks(paths, rid, attempt, store, agent, archive, r
 
         def read(root, path, limit=1024 * 1024):
             if kept_files.active_ref(path) is not None:
-                raw = kept_files.read(path)
+                try:
+                    raw = kept_files.read(path)
+                except FileNotFoundError:  # absent: kept record does not exist
+                    return None
                 if raw is not None:
                     return b"" if limit == 0 else (raw if len(raw) <= limit else None)
             return read_bytes_beneath(root, path.relative_to(root).parts, require_dir_fd=True, max_bytes=limit)
 
         home = agent.home_paths
-        row = json.loads(read(paths.root, canonical))
-        marker = json.loads(read(paths.root, recovery._terminal_projection_marker_path(paths, rid)))
+        row_bytes = read(paths.root, canonical)
+        marker_bytes = read(paths.root, recovery._terminal_projection_marker_path(paths, rid))
+        if row_bytes is None or marker_bytes is None:
+            return
+        row = json.loads(row_bytes)
+        marker = json.loads(marker_bytes)
         if (row.get("schema_version") != "gateway_terminal_request.v1" or row.get("id") != rid
                 or row.get("turn_phase") != "closed" or row.get("status") not in {"done", "completed", "failed"}
                 or row.get("execution_attempt_id") != attempt or row.get("owner_id", home.owner_id) != home.owner_id
@@ -3557,9 +3568,13 @@ def _try_retire_settled_turn_locks(paths, rid, attempt, store, agent, archive, r
                 or binding.get("gateway_execution_attempt_id") != attempt
                 or (row.get("conversation_runtime") or {}).get("task_id", task) != task):
             return
-        pending = (paths.processing / canonical.name, paths.inbox / canonical.name,
-                   terminal_closeout_intent._path(paths, rid, attempt))
-        if any(read(paths.root, path, 0) is not None for path in pending) or not io.gateway_turn_input_refs_absent(paths, rid):
+        has_pending_intent = (
+            terminal_closeout_intent._read_kept_intent(paths, rid, attempt) is not None
+            if kept_files.is_enabled(paths.root, scope="gateway")
+            else read(paths.root, terminal_closeout_intent._path(paths, rid, attempt), 0) is not None
+        )
+        pending = (paths.processing / canonical.name, paths.inbox / canonical.name)
+        if has_pending_intent or any(read(paths.root, path, 0) is not None for path in pending) or not io.gateway_turn_input_refs_absent(paths, rid):
             return
         root = home.owner_home_dir
         link_bytes = read(root, store.storage.task_path(task))

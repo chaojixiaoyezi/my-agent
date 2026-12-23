@@ -16,6 +16,7 @@ PERSON_PROJECTIONS = (
 GATEWAY_PROJECTIONS = (
     "ch_delivery_pending", "ch_delivery_meta", "gw_ingress_entries", "gw_ingress_lanes", "gw_ingress_lane_heads",
     "gw_ingress_auth", "gw_ingress_correlation", "gw_ingress_quarantine", "gw_ingress_meta",
+    "gateway_inbox_reservations", "gateway_inbox_usage",
 )
 
 
@@ -27,7 +28,8 @@ def person_table_exports() -> tuple[TableExport, ...]:
     from ..agent.gateway_parts.history_ledger import export_gateway_history_for_1208
     from ..agent.observability.task_call_retention import export_task_calls_sqlite_for_rollback
     from ..agent.run_intent_index import export_runtime_fact_locators
-    from ..agent.user_space import fr_export_fc_b as history, fr_export_fc_c as runs
+    from ..agent.user_space import fr_export_fc_b as history
+    from ..agent.user_space import fr_export_fc_c as runs
     from ..agent.user_space.fr_export import export_model_usage
     from ..agent.user_space.fr_export_fc_d import export_wake_state_to_1208
     from ..agent.user_space.fr_export_fc_e import export_token_ledgers_to_1208
@@ -73,6 +75,7 @@ def gateway_table_exports() -> tuple[tuple[tuple[str, ...], Callable[[Path], obj
     from ..agent.gateway_parts.http_handlers import export_status_counts_to_legacy
     from ..agent.gateway_parts.paths import gateway_paths_from_root
     from ..agent.gateway_parts.runtime_file_retention import export_terminal_segments_to_legacy
+    from ..agent.gateway_parts.terminal_closeout_intent import export_closeout_intents_to_files
     from ..agent.owner_activity_index import export_owner_activity_to_legacy, orphan_journal_path
 
     def owner_activity(gateway_root: Path) -> None:
@@ -82,6 +85,8 @@ def gateway_table_exports() -> tuple[tuple[tuple[str, ...], Callable[[Path], obj
 
     return (
         (("gw_owner_activity", "gw_deadline_revisions", "gw_orphan_meta", "gw_orphan_changes"), owner_activity),
+        (("gateway_closeout_intents",),
+         lambda root: export_closeout_intents_to_files(gateway_paths_from_root(root))),
         (("gw_status_counts",), lambda root: export_status_counts_to_legacy(gateway_paths_from_root(root))),
         (("gw_seg_files", "gw_seg_tails", "gw_seg_scan", "gw_seg_policy", "gw_seg_cohort"),
          lambda root: export_terminal_segments_to_legacy(gateway_paths_from_root(root))),

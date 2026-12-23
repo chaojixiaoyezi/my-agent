@@ -15,6 +15,8 @@ import pytest
 
 from agent_py_agent.agent.common.json_io import (
     read_json_object_report,
+)
+from agent_py_agent.agent.common.json_io import (
     write_json_file_atomic as common_write_json_atomic,
 )
 from agent_py_agent.agent.conversation.store_index import _scan_dir_match_names
@@ -69,6 +71,8 @@ def test_file_and_db_modes_have_identical_behavior(tmp_path, monkeypatch, use_db
     monkeypatch.setattr(kept_files, "_WRITABLE_PROCESS", use_db)
     if use_db:
         kept_files.enable_root(root, scope="gateway")
+    else:
+        monkeypatch.setattr(kept_files, "_WRITABLE_PROCESS", False)
     try:
         receipt_path = root / "input_receipts" / "req-1.json"
         marker_path = root / "projection_state" / "terminal_complete" / "req-1.json"
@@ -319,8 +323,13 @@ assert observed.load_error is None and observed.payload == expected["marker"]
             )
             assert proc.returncode == 0, proc.stderr
         else:
-            from agent_py_agent.agent.gateway_parts.input_delivery_service import read_gateway_input_receipt
-            from agent_py_agent.agent.user_space.fr_export_old import FrozenReaders, _FrozenSourceUnavailable
+            from agent_py_agent.agent.gateway_parts.input_delivery_service import (
+                read_gateway_input_receipt,
+            )
+            from agent_py_agent.agent.user_space.fr_export_old import (
+                FrozenReaders,
+                _FrozenSourceUnavailable,
+            )
 
             try:
                 with FrozenReaders() as frozen:

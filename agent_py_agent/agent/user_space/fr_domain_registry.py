@@ -206,8 +206,19 @@ _DOMAINS = (
 
 KEPT_FILES_DOMAIN = Domain(
     'kept_files', 'workspace', ('family', 'key'),
-    _paths('gateway', ('gateway_state.sqlite3:kept_files', 'input_receipts/<request>.json',
-                       'projection_state/terminal_complete/<request>.json', 'responses/<request>.json'))
+    _paths('gateway', (
+        'gateway_state.sqlite3:kept_files',
+        'input_receipts/<request>.json',
+        'projection_state/terminal_complete/<request>.json',
+        'responses/<request>.json',
+        'requests/pending/<request>.json',
+        'requests/processing/<request>.json',
+        'requests/terminal/<request>.json',
+        'requests/done/<request>.json',
+        'requests/failed/<request>.json',
+        'requests/done/<request>.chunks.jsonl',
+        'requests/failed/<request>.chunks.jsonl',
+    ))
     + _paths('owner', ('runtime.db:kept_files', 'runtime.db:tok_turns', 'runtime.db:tok_summary',
                        'data/context/calibration.json', 'memory_archive/tokens/<session>.json')),
     refs.RECEIPT, 'original_kept_files',

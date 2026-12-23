@@ -1242,9 +1242,14 @@ def _append_processing_request_lines(lines: list[str], paths: GatewayPaths, now:
 
 
 def _processing_request_facts(paths: GatewayPaths, now: float) -> tuple[list[dict], list[dict], int]:
+    from ..user_space import kept_files
+
     active_requests: list[dict] = []
     load_errors: list[dict] = []
-    request_paths = sorted(paths.processing.glob("*.json"))
+    if kept_files.active_dir(paths.processing) is not None:
+        request_paths = [paths.processing / name for name in kept_files.listing(paths.processing, "*.json")]
+    else:
+        request_paths = sorted(paths.processing.glob("*.json"))
     for request_path in request_paths[:5]:
         report = read_json_snapshot(request_path, context="gateway.status.processing.read")
         if report.load_error:
@@ -1270,12 +1275,8 @@ def _processing_request_row(
     _add_age(row, "lease_age_seconds", payload.get("lease_started_at"), now)
     _add_age(row, "lease_heartbeat_age_seconds", payload.get("lease_heartbeat_at"), now)
     _add_age(row, "updated_age_seconds", payload.get("updated_at"), now)
-    from .progress_reader import has_inmem_chunk
-
     chunk_path = gateway_chunk_path(paths, resolved_id)
-    if has_inmem_chunk(paths.root, resolved_id, non_empty=True) or (
-        not has_inmem_chunk(paths.root, resolved_id) and chunk_path.exists()
-    ):
+    if chunk_path.exists():
         row["chunk_stream_path"] = str(chunk_path)
     return row
 

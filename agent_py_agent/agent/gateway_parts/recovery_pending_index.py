@@ -45,6 +45,7 @@ from ..runtime_db.recovery_guard import (
     runtime_db_recovery_pending,
     runtime_db_recovery_requested_for,
 )
+from ..user_space import kept_files
 from ._due_waker_index import register_ordered_waker
 from .loop_health import segment_stage
 from .request_ready_schema import READY_INDEX_FILENAME
@@ -846,13 +847,43 @@ def projection_key(value: str) -> str:
 # LLM: 指纹只是调度提示，不能作为终态或输入结算证明；缺失和非普通文件均不能产生执行许可。
 # 函数用途: 无正文读取地记录规范文件的结构版本。
 def projection_file_stamp(path: Path) -> str:
+    if kept_files.active_ref(path) is not None:
+        try:
+            info = kept_files.stat_file(path)
+        except FileNotFoundError:
+            return "missing"
+        return f"kept:{info.revision}:{info.st_size}:{info.st_mtime_ns}"
     try:
         info = path.lstat()
-    except FileNotFoundError:
+    except FileNotFoundError:  # absent: canonical file not present on disk
         return "missing"
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         return "invalid"
     return f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+
+
+def _kept_family_for_kind(kind: str) -> str:
+    if kind == "receipt":
+        return "gateway_input_receipt"
+    if kind == "terminal":
+        return "gateway_request_terminal"
+    raise ValueError("invalid recovery projection kind")
+
+
+def _kept_dir_for_kind(root: Path, kind: str) -> Path:
+    if kind == "receipt":
+        return root / "input_receipts"
+    if kind == "terminal":
+        return root / "requests" / "terminal"
+    raise ValueError("invalid recovery projection kind")
+
+
+def _to_kept_key(request_id: str) -> str:
+    return f"{projection_key(request_id)}.json"
+
+
+def _from_kept_key(key: str) -> str:
+    return projection_key(key[:-5] if key.endswith(".json") else key)
 
 
 def _recovery_read_failure(reason, detail, *, retryable=False):
@@ -887,6 +918,16 @@ class RecoveryPendingIndex:
         self._meta_touched_kinds: set[str] = set()
         if _initial_change is not None:
             self.begin(*_initial_change)
+
+    def _is_kept(self) -> bool:
+        return kept_files.is_enabled(self.root, scope="gateway")
+
+    def _kept_pending_pair(self, kind: str) -> tuple[int, int]:
+        fam = _kept_family_for_kind(kind)
+        return (
+            kept_files.pending_counts(self.root, (fam,), pending_state=1).get(fam, 0),
+            kept_files.pending_counts(self.root, (fam,), pending_state=2).get(fam, 0),
+        )
 
     @contextmanager
     def connect(self):
@@ -1036,6 +1077,11 @@ class RecoveryPendingIndex:
 
     def inproc_pending_state(self, kind: str, *, check_identity: bool = False) -> tuple[bool | None, tuple[str, ...]]:
         """返回进程内已知待核状态：(True, ids) 有债，(False, ()) 已确认清零，(None, ()) 未知。"""
+        if self._is_kept():
+            rows = kept_files.pending_page(self.root, _kept_family_for_kind(kind), pending_state=1, limit=8)
+            if rows:
+                return True, tuple(_from_kept_key(k) for k, _m, _rev, _b in rows)
+            return False, ()
         key = (_resolved_db_key(self.path), kind)
         with _INPROC_SCAN_CURSORS_LOCK:
             debt_entry = _INPROC_PENDING_DEBT.get(key)
@@ -1080,6 +1126,8 @@ class RecoveryPendingIndex:
 
     # 函数用途: 只决定车道节拍，不开库、不探文件；同进程并发登记在快照后也会换代。
     def pending_signature(self, kind: str) -> tuple | None:
+        if self._is_kept():
+            return ("kept", kept_files.change_token(_kept_dir_for_kind(self.root, kind)))
         key = (self.path.absolute(), kind)
         with _INPROC_SCAN_CURSORS_LOCK:
             view = _PROGRESS_VIEWS.get(key)
@@ -1161,6 +1209,9 @@ class RecoveryPendingIndex:
     # LLM: 调用者必须先持原canonical路径锁；登记成功后即使写入/进程失败，也保留可重读责任。
     # 函数用途: 在规范提交之前登记一次可重放变更。
     def begin(self, kind: str, request_id: str) -> int:
+        if self._is_kept():
+            _kept_family_for_kind(kind)
+            return 0
         with self.connect() as db:
             return self._begin(db, kind, request_id)
 
@@ -1261,8 +1312,11 @@ class RecoveryPendingIndex:
         """锁外扫描一个目录页及一页已知键，仅在有实际变更或目录游标推进时才开单次写事务。"""
         if kind not in {"terminal", "receipt"}:
             raise ValueError("invalid recovery projection kind")
-        directory = Path(directory)
         self.terminal_held_review = ()
+        if self._is_kept():
+            self.discovery_advanced = False
+            return ()
+        directory = Path(directory)
         with segment_stage("refresh_snapshot"):
             snapshot = self._read_refresh_snapshot(kind)
         return self._refresh_from_snapshot(kind, directory, snapshot, force=force)
@@ -1454,6 +1508,15 @@ class RecoveryPendingIndex:
     # LLM: 候选只取pending部分索引并按持久调用方位置轮转；坏行或不断插入的新前缀不能重置旧积压。
     # 函数用途: 取得至多128个待核键及其确切版本。
     def page(self, kind: str, *, after: str = "", limit: int = 128) -> tuple[tuple[str, int], ...]:
+        if self._is_kept():
+            fam = _kept_family_for_kind(kind)
+            count = max(0, min(128, int(limit)))
+            after_key = f"{after}.json" if after else ""
+            rows = kept_files.pending_page(self.root, fam, pending_state=1, after=after_key, limit=count)
+            if len(rows) < count and after_key:
+                wrap_rows = kept_files.pending_page(self.root, fam, pending_state=1, after="", limit=count - len(rows))
+                rows = (*rows, *(r for r in wrap_rows if r[0] <= after_key))
+            return tuple((_from_kept_key(k), ver) for k, _m, ver, _b in rows)
         with self._read_connection() as db:
             return self._page(db, kind, after, limit)
 
@@ -1524,6 +1587,13 @@ class RecoveryPendingIndex:
         if kind not in {"terminal", "receipt"} or limit <= 0:
             raise ValueError("invalid recovery maintenance page")
         self._last_quarantined_count = None
+        if self._is_kept():
+            page = self.page(kind, after=after, limit=limit)
+            if page:
+                return page, None
+            _pending, quarantined = self._kept_pending_pair(kind)
+            self._last_quarantined_count = quarantined
+            return (), quarantined
         # 回执先发现再领取，非空时沿用同一次快照推进发现；终态先领取，不能让慢审计饿死已登记页。
         if kind == "receipt":
             snapshot = None
@@ -1620,6 +1690,12 @@ class RecoveryPendingIndex:
         self, *, after: str = "", limit: int = 128,
     ) -> tuple[tuple[tuple[str, int], ...], tuple[bool, int] | None]:
         """同一只读快照领取终态页；页为空时顺带返回 work_state，免除同拍二次建连。"""
+        if self._is_kept():
+            page = self.page("terminal", after=after, limit=limit)
+            if page:
+                return page, None
+            pending, quarantined = self._kept_pending_pair("terminal")
+            return (), (pending == 0, quarantined)
         with self._read_connection() as db:
             page = self._page(db, "terminal", after, limit)
             if page:
@@ -1652,6 +1728,8 @@ class RecoveryPendingIndex:
     # LLM: 调用方在canonical原锁内已复核当前权威；只确认领取版本，不能清掉tick期间更晚的写前登记。
     # 函数用途: CAS确认单条恢复投影，保留并发提交的新责任。
     def acknowledge(self, kind: str, request_id: str, version: int, stamp: str) -> bool:
+        if self._is_kept():
+            return kept_files.set_pending_cas(_kept_dir_for_kind(self.root, kind) / _to_kept_key(request_id), 0, expected_revision=version)
         key = projection_key(request_id)
         with self.connect() as db:
             row = db.execute("SELECT pending FROM entries WHERE kind=? AND request_id=? AND version=?",
@@ -1668,6 +1746,8 @@ class RecoveryPendingIndex:
 
     def forget_unpublished_terminal(self, request_id: str, version: int) -> bool:
         """只清已缺席的调度引用；不读取正文、不确认终态，也不删除任何锁。"""
+        if self._is_kept():
+            return kept_files.delete_row_cas(_kept_dir_for_kind(self.root, "terminal") / _to_kept_key(request_id), expected_revision=version)
         key = projection_key(request_id)
         canonical = self.root / "requests" / "terminal" / f"{key}.json"
         # 原写者先持 canonical 锁，再经同一索引写门登记，最后发表。已登记未发表的
@@ -1681,6 +1761,9 @@ class RecoveryPendingIndex:
 
     def forget(self, kind: str, request_id: str, version: int) -> None:
         """调用方在原路径锁内确认松散文件已经不存在。"""
+        if self._is_kept():
+            kept_files.delete_row_cas(_kept_dir_for_kind(self.root, kind) / _to_kept_key(request_id), expected_revision=version)
+            return
         key = projection_key(request_id)
         with self.connect() as db:
             self._forget_version(db, kind, key, version)
@@ -1700,6 +1783,9 @@ class RecoveryPendingIndex:
     # LLM: 标记/答复损坏只唤醒已知键；不构造终态、不发业务IO、不清其它待办。
     # 函数用途: 将已知完成投影重新排入有界恢复队列。
     def wake(self, kind: str, request_id: str, version: int) -> None:
+        if self._is_kept():
+            kept_files.set_pending_cas(_kept_dir_for_kind(self.root, kind) / _to_kept_key(request_id), 1, expected_revision=version)
+            return
         key = projection_key(request_id)
         with self.connect() as db:
             row = db.execute("SELECT pending FROM entries WHERE kind=? AND request_id=? AND version=?",
@@ -1718,6 +1804,8 @@ class RecoveryPendingIndex:
     def quarantine(self, kind: str, request_id: str, version: int, stamp: str) -> bool:
         if kind not in {"terminal", "receipt"}:
             raise ValueError("invalid recovery projection kind")
+        if self._is_kept():
+            return kept_files.set_pending_cas(_kept_dir_for_kind(self.root, kind) / _to_kept_key(request_id), 2, expected_revision=version)
         if kind == "terminal":
             stamp = _TERMINAL_QUARANTINE_RULE + stamp
         key = projection_key(request_id)
@@ -1738,12 +1826,18 @@ class RecoveryPendingIndex:
     def quarantined_count(self, kind: str) -> int:
         if kind not in {"terminal", "receipt"}:
             raise ValueError("invalid recovery projection kind")
+        if self._is_kept():
+            return self._kept_pending_pair(kind)[1]
         with self._read_connection() as db:
             return max(0, int(self._get(db, f"quarantined_{kind}", "0") or "0"))
 
     # 函数用途: 只读取指定键的当前版本与待核态，供停放到期按键复核；索引里已没有的键不返回。
     def versions(self, kind: str, keys) -> tuple[tuple[str, int, int], ...]:
         keys_tuple = tuple(keys)
+        if self._is_kept():
+            fam = _kept_family_for_kind(kind)
+            rows = kept_files.row_versions(self.root, fam, [_to_kept_key(k) for k in keys_tuple])
+            return tuple((_from_kept_key(k), rev, pend) for k, (_m, rev, pend) in rows.items())
         with self._read_connection() as db:
             db_id = _regular_identity(self.path)
             prog = int(self._get(db, f"progress_{kind}", "0") or "0")
@@ -1764,6 +1858,9 @@ class RecoveryPendingIndex:
 
     def terminal_work_state(self) -> tuple[bool, int]:
         """同一只读快照分别读可运行投影及隔离数量。"""
+        if self._is_kept():
+            pending, quarantined = self._kept_pending_pair("terminal")
+            return pending == 0, quarantined
         with sqlite_fd_sampling_slice(self.deadline), self._read_connection() as db:
             count = int(self._get(db, "quarantined_terminal", "0") or "0")
             return self._caught_up(db, "terminal"), count
@@ -1774,6 +1871,10 @@ class RecoveryPendingIndex:
         if kind not in {"terminal", "receipt"}:
             raise ValueError("invalid recovery projection kind")
         count = max(0, min(128, int(limit)))
+        if self._is_kept():
+            after_key = f"{after}.json" if after else ""
+            rows = kept_files.pending_page(self.root, _kept_family_for_kind(kind), pending_state=2, after=after_key, limit=count)
+            return tuple((_from_kept_key(k), ver) for k, _m, ver, _b in rows)
         with self._read_connection() as db:
             rows = db.execute(
                 "SELECT request_id,version FROM entries WHERE kind=? AND pending=2 "
@@ -1788,9 +1889,11 @@ class RecoveryPendingIndex:
     def settled(self, kind: str, directory: Path) -> bool:
         if kind not in {"terminal", "receipt"}:
             raise ValueError("invalid recovery projection kind")
+        if self._is_kept():
+            return self._kept_pending_pair(kind)[0] == 0
         try:
             info = Path(directory).lstat()
-        except FileNotFoundError:
+        except FileNotFoundError:  # absent: directory missing means recovery cannot be proven settled
             return False
         if not stat.S_ISDIR(info.st_mode):
             return False
@@ -1807,6 +1910,8 @@ class RecoveryPendingIndex:
     # LLM: 追平只表示当前已知pending为空且发现页已到EOF，不是业务全部成功的证明。
     # 函数用途: 返回本根本类发现与恢复队列的当前排空提示。
     def caught_up(self, kind: str) -> bool:
+        if self._is_kept():
+            return self._kept_pending_pair(kind)[0] == 0
         with self._read_connection() as db:
             return self._caught_up(db, kind)
 
@@ -1831,7 +1936,8 @@ def record_canonical_change(path: Path, *, blocking: bool = True, deadline: floa
         root, kind = path.parents[2], "terminal"
     else:
         return
-    RecoveryPendingIndex(root, blocking=blocking, deadline=deadline, _initial_change=(kind, path.stem))
+    if not kept_files.is_enabled(root, scope="gateway"):
+        RecoveryPendingIndex(root, blocking=blocking, deadline=deadline, _initial_change=(kind, path.stem))
     if kind == "terminal":
         with _INPROC_SCAN_CURSORS_LOCK:
             pub_state = _INPROC_TERMINAL_PUBLISHING.get((str(root), path.stem))

@@ -21,6 +21,7 @@ from agent_py_agent.agent.conversation.turn_resume_notice import PROVIDER_RESUME
 from agent_py_agent.agent.gateway_parts import recovery, request_execution
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.gateway_parts.request_worker import _finish_claimed_gateway_request
+from agent_py_agent.tests.kept_helpers import drop_kept, kept_exists, kept_json, put_kept
 from agent_py_agent.tests.test_gateway_safe_restart import _agent as _echo_agent
 
 _BUDGET_CODE = "PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED"
@@ -35,11 +36,10 @@ def _gateway(agent):
 
 def _processing(paths, request_id: str, **extra):
     path = paths.processing / f"{request_id}.json"
-    path.write_text(json.dumps({"id": request_id, "kind": "ask", "prompt": "长任务", "attempts": 1,
-                                "status": "processing", "turn_phase": "open",
-                                "lease_started_at": time.time() - 10,
-                                "execution_attempt_id": f"attempt-{uuid.uuid4().hex}", **extra}),
-                    encoding="utf-8")
+    put_kept(path, {"id": request_id, "kind": "ask", "prompt": "长任务", "attempts": 1,
+                    "status": "processing", "turn_phase": "open",
+                    "lease_started_at": time.time() - 10,
+                    "execution_attempt_id": f"attempt-{uuid.uuid4().hex}", **extra})
     return path
 
 
@@ -71,14 +71,14 @@ def _raise(exc):
 # 函数用途: 读出重排后请求在 inbox 里的 payload（不存在即测试失败）。
 def _inbox_payload(paths, request_id: str) -> dict:
     path = paths.inbox / f"{request_id}.json"
-    assert path.exists(), "重排后请求必须回到 inbox"
-    return json.loads(path.read_text(encoding="utf-8"))
+    assert kept_exists(path), "重排后请求必须回到 inbox"
+    return kept_json(path)
 
 
 # 函数用途: 断言这个请求没有留在 processing、也没有被重排回 inbox（即按失败正常收口）。
 def _assert_failed_closeout(paths, request_id: str) -> None:
-    assert not (paths.processing / f"{request_id}.json").exists()
-    assert not (paths.inbox / f"{request_id}.json").exists()
+    assert not kept_exists(paths.processing / f"{request_id}.json")
+    assert not kept_exists(paths.inbox / f"{request_id}.json")
 
 
 def _run_turn(agent, paths, request_id: str):
@@ -194,10 +194,10 @@ def test_resume_count_accumulates_and_survives_restart_marker(tmp_path, monkeypa
 
     # 模拟下一轮再失败：把请求从 inbox 取回记成 processing（换新执行编号），计数累计到 2。
     pending = paths.inbox / "gwreq-acc.json"
-    payload = {**json.loads(pending.read_text(encoding="utf-8")), "status": "processing",
+    payload = {**kept_json(pending), "status": "processing",
                "execution_attempt_id": f"attempt-{uuid.uuid4().hex}"}
-    (paths.processing / "gwreq-acc.json").write_text(json.dumps(payload), encoding="utf-8")
-    pending.unlink()
+    put_kept(paths.processing / "gwreq-acc.json", payload)
+    drop_kept(pending)
     _run_turn(agent, paths, "gwreq-acc")
     second = _inbox_payload(paths, "gwreq-acc")
     assert recovery.provider_resume_count(second) == 2
@@ -220,9 +220,9 @@ def test_mid_turn_cancel_does_not_requeue(tmp_path, monkeypatch):
     _processing(paths, "gwreq-cancel")
 
     def _fail_and_cancel(context):
-        payload = json.loads(context.request_path.read_text(encoding="utf-8"))
+        payload = kept_json(context.request_path)
         payload["cancel_requested"] = True
-        context.request_path.write_text(json.dumps(payload), encoding="utf-8")
+        put_kept(context.request_path, payload)
         return _failed_result("MODEL_STREAM_INCOMPLETE", tool_rounds=3)
 
     monkeypatch.setattr(request_execution, "_run_gateway_ask", _fail_and_cancel)
@@ -231,7 +231,7 @@ def test_mid_turn_cancel_does_not_requeue(tmp_path, monkeypatch):
 
     assert "provider_transient_resume" not in response
     assert response["status"] == "interrupted"
-    assert not (paths.inbox / "gwreq-cancel.json").exists()
+    assert not kept_exists(paths.inbox / "gwreq-cancel.json")
 
 
 # 函数用途: 钉住坏计数 fail-closed——不重排、按失败收口，不把已用次数重置成 0。
@@ -262,11 +262,11 @@ def test_requeue_failure_falls_back_to_failure_archive(tmp_path, monkeypatch):
 
     _run_turn(agent, paths, "gwreq-rqfail")
 
-    assert not (paths.processing / "gwreq-rqfail.json").exists()
-    assert (paths.failed / "gwreq-rqfail.json").exists()
+    assert not kept_exists(paths.processing / "gwreq-rqfail.json")
+    assert kept_exists(paths.failed / "gwreq-rqfail.json")
     # 重排失败退回时标记必须先清掉：不许落进终态响应与 responses 投影（ds10 初审小问题 1）。
-    responses = json.loads((paths.responses / "gwreq-rqfail.json").read_text(encoding="utf-8"))
-    terminal = json.loads((paths.terminal / "gwreq-rqfail.json").read_text(encoding="utf-8"))
+    responses = kept_json(paths.responses / "gwreq-rqfail.json")
+    terminal = kept_json(paths.terminal / "gwreq-rqfail.json")
     assert "provider_transient_resume" not in responses
     assert "provider_transient_resume" not in terminal
 
@@ -327,7 +327,7 @@ def _run_turn_with_store(agent, paths, request_id: str):
 
 # 函数用途: 造一条被本回合认领（reserved）的插话，返回请求的执行编号。
 def _reserved_steer(agent, paths, request_id: str, key: str) -> str:
-    payload = json.loads((paths.processing / f"{request_id}.json").read_text(encoding="utf-8"))
+    payload = kept_json(paths.processing / f"{request_id}.json")
     attempt_id = payload["execution_attempt_id"]
     entry = _steer_entry(agent, request_id, key)
     assert agent.conversation_store.guidance.claim_for_turn(
@@ -345,7 +345,7 @@ def test_requeue_read_failure_settles_guidance(tmp_path, monkeypatch):
                         lambda _context: _failed_result("MODEL_STREAM_INCOMPLETE", tool_rounds=3))
 
     def _fail_and_remove(*_args, **_kwargs):
-        (paths.processing / "gwreq-readfail.json").unlink()
+        drop_kept(paths.processing / "gwreq-readfail.json")
         return False
 
     monkeypatch.setattr(recovery, "requeue_provider_transient_processing", _fail_and_remove)
@@ -353,7 +353,7 @@ def test_requeue_read_failure_settles_guidance(tmp_path, monkeypatch):
     _run_turn_with_store(agent, paths, "gwreq-readfail")
 
     assert agent.conversation_store.guidance.receipt("readfail-steer").status == "rejected"
-    assert not (paths.processing / "gwreq-readfail.json").exists()
+    assert not kept_exists(paths.processing / "gwreq-readfail.json")
 
 
 # 函数用途: 钉住写盘失败退回（插话已被释放成待处理）时插话仍被收口、请求按失败归档。
@@ -372,7 +372,7 @@ def test_requeue_write_failure_settles_released_guidance(tmp_path, monkeypatch):
     _run_turn_with_store(agent, paths, "gwreq-writefail")
 
     assert agent.conversation_store.guidance.receipt("writefail-steer").status == "rejected"
-    assert (paths.failed / "gwreq-writefail.json").exists()
+    assert kept_exists(paths.failed / "gwreq-writefail.json")
 
 
 # 函数用途: 钉住重排成功时插话不被收口——留给续跑回合认领。
@@ -387,4 +387,4 @@ def test_requeue_success_keeps_guidance_for_resume(tmp_path, monkeypatch):
     _run_turn_with_store(agent, paths, "gwreq-keep")
 
     assert agent.conversation_store.guidance.receipt("keep-steer").status == "pending"
-    assert (paths.inbox / "gwreq-keep.json").exists()
+    assert kept_exists(paths.inbox / "gwreq-keep.json")

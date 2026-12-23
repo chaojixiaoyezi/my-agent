@@ -85,6 +85,40 @@ def _kept_files():
     return _KEPT_FILES_MOD
 
 
+def gateway_record_exists(path: Path) -> bool:
+    kept = _kept_files()
+    if kept.active_ref(path) is not None:
+        return kept.exists(path)
+    return path.is_file()
+
+
+# 函数用途: 返回请求、终态或收据最近一次写入的时间（秒）；没有这份记录时抛 FileNotFoundError。
+def gateway_record_mtime(path: Path) -> float:
+    kept = _kept_files()
+    return (kept.stat_file(path) if kept.active_ref(path) is not None else path.stat()).st_mtime
+
+
+# 函数用途: 读网关根下一份请求、终态或收据的原始字节；没有时返回 None，超过上限时拒绝。
+def read_gateway_record_bytes(root: Path, parts: tuple[str, ...], *, max_bytes: int) -> bytes | None:
+    kept = _kept_files()
+    path = root.joinpath(*parts)
+    if kept.active_ref(path) is None:
+        return read_bytes_beneath(root, parts, max_bytes=max_bytes)
+    found = kept.read_with_stat(path)
+    if found is not None and found[1].st_size > max_bytes:
+        raise ValueError(f"gateway record exceeds {max_bytes} bytes: {path.name}")
+    return None if found is None else found[0]
+
+
+def list_gateway_json_files(directory: Path) -> list[Path]:
+    kept = _kept_files()
+    if kept.active_dir(directory) is not None:
+        return [directory / name for name in kept.listing(directory, "*.json")]
+    if not directory.exists():
+        return []
+    return sorted(directory.glob("*.json"))
+
+
 _O_DIRECTORY = int(os.__dict__.get("O_DIRECTORY", 0))
 _O_NOFOLLOW = int(os.__dict__.get("O_NOFOLLOW", 0))
 _O_NONBLOCK = int(os.__dict__.get("O_NONBLOCK", 0))
@@ -494,11 +528,11 @@ def read_json_file_report(path: Path, *, context: str = "gateway.json.read", blo
     check_io_deadline(deadline)
     archive_budget = {} if deadline is None else {"deadline": deadline}
     try:
-        kept = _kept_files()
-        if kept.active_ref(path) is not None:
+        if _kept_files().active_ref(path) is not None:
+            kept = _kept_files()
             try:
                 raw = kept.read(path)
-            except FileNotFoundError:
+            except FileNotFoundError:  # absent: live kept record missing; fall through to sealed archive lookup
                 archived = lookup_gateway_receipt_bytes(path, no_repair=True, **archive_budget)
                 if archived is None:
                     return GatewayJsonReadReport({})
@@ -761,19 +795,20 @@ def _read_json_dict_unlocked_report(
 ) -> tuple[dict, bool, str, os.stat_result | None]:
     kept = _kept_files()
     if kept.active_ref(path) is not None:
-        try:
-            raw_text = kept.read(path).decode("utf-8")
-        except FileNotFoundError:
+        found = kept.read_with_stat(path)
+        if found is None:
             if require_existing:
                 raise FileNotFoundError(path) from None
             return {}, False, "", None
+        raw_text = found[0].decode("utf-8")
+        kstat = found[1]
         try:
             current = json.loads(raw_text)
-        except json.JSONDecodeError:
-            return {}, False, "", None
+        except json.JSONDecodeError:  # absent: corrupt kept JSON falls back to empty baseline for rewrite
+            return {}, False, "", kstat
         if not isinstance(current, dict):
-            return {}, False, raw_text, None
-        return current, True, raw_text, None
+            return {}, False, raw_text, kstat
+        return current, True, raw_text, kstat
     after: os.stat_result | None = None
     raw_text = ""
     try:
@@ -1175,7 +1210,12 @@ def _locked_json_path(path: Path, *, blocking: bool = True, category=None):
         with _scoped_commit_deadline(armed):
             deadline = _effective_request_lock_deadline(armed)
             _check_http_lock_deadline(armed, deadline)
-            with ordered_lock(level, handle.lock, blocking=True, observed_path=path, deadline_s=deadline) as acquired:
+            with ExitStack() as held:
+                acquired = held.enter_context(ordered_lock(level, handle.lock, blocking=False, observed_path=path))
+                if not acquired:
+                    acquired = held.enter_context(
+                        ordered_lock(level, handle.lock, blocking=True, observed_path=path, deadline_s=deadline)
+                    )
                 if not acquired:
                     raise GatewayLockDeadlineExpired()
                 _check_http_lock_deadline(armed, deadline)
@@ -1563,19 +1603,49 @@ def _turn_birth_gate(transition):
     return _TURN_BIRTH_GATES[int(transition.name[:2], 16)]
 
 
-def retire_gateway_turn_transition(paths: GatewayPaths, request_id: str) -> bool:
-    if _kept_files().is_enabled(paths.root, scope="gateway"):
+def _unlink_legacy_turn_sidecar_if_present(paths: GatewayPaths, transition: Path) -> bool:
+    """kept 根上不再创建新的 .transition.lock，但升级残留的旧前代锁在排空后仍核验并清除。"""
+    lock_path = transition.with_name(transition.name + ".lock")
+    try:
+        with _turn_birth_gate(transition):
+            directory = open_directory_beneath(paths.root, ("turn_transitions",), require_dir_fd=True)
+            try:
+                try:
+                    descriptor = os.open(lock_path.name, os.O_RDWR | _O_NOFOLLOW | _O_NONBLOCK, dir_fd=directory)
+                except FileNotFoundError:  # absent: no legacy transition lock sidecar exists on disk
+                    return False
+                handle = _LockDescriptorHandle(descriptor)
+                acquired = False
+                try:
+                    opened = os.fstat(handle.fileno())
+                    if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
+                        return False
+                    acquired = _try_flock_exclusive(handle)
+                    if not acquired or not _descriptor_matches_lock_path(handle.fileno(), lock_path, directory_fd=directory):
+                        return False
+                    os.unlink(lock_path.name, dir_fd=directory)
+                    return True
+                finally:
+                    _release_transition_file_handle(handle, acquired)
+            finally:
+                os.close(directory)
+    except OSError:  # keep: preserve legacy sidecar on contention or fs error for next retirement pass
         return False
+
+
+def retire_gateway_turn_transition(paths: GatewayPaths, request_id: str) -> bool:
     turn = _TURN_LOCK.get()
     if (turn is None or turn.paths != paths or turn.request_id != request_id or turn.owner_thread != threading.get_ident()
             or not gateway_lock_writers_drained(paths)):
         return False
     try:
         row = _committed_turn(paths, request_id)
-    except BlockingIOError:
+    except BlockingIOError:  # keep: archive index busy means terminal coverage cannot be confirmed yet
         return False
     if not row or not gateway_terminal_references_drained(paths, request_id, row):
         return False
+    if _kept_files().is_enabled(paths.root, scope="gateway"):
+        return _unlink_legacy_turn_sidecar_if_present(paths, turn.transition)
     turn.retired_pending = True
     return True
 
@@ -1587,7 +1657,7 @@ def gateway_terminal_references_drained(paths: GatewayPaths, request_id: str, ro
     if (row.get("status") not in {"cancelled", "completed", "done", "failed", "interrupted", "work_pending"}
             or any(row.get(key) for key in ("execution_unknown", "replay_pending", "outbox_pending",
                                            "delivery_pending", "unconsumed"))
-            or any(os.path.lexists(folder / f"{request_id}.json") for folder in (paths.inbox, paths.processing))):
+            or any(gateway_record_exists(folder / f"{request_id}.json") for folder in (paths.inbox, paths.processing))):
         return False
     return gateway_turn_input_refs_absent(paths, request_id)
 
@@ -2196,7 +2266,7 @@ def gateway_request_counts(
             if count_directory is not None:
                 return count_directory(path)
             if kept.active_dir(path) is not None:
-                return len(kept.listing(path, "*.json"))
+                return kept.count_dir(path, "*.json")
             with os.scandir(path) as entries:
                 return sum(1 for item in entries if item.name.endswith(".json") and item.is_file())
         except OSError:
@@ -2390,6 +2460,19 @@ class GatewayQueueCensus:
         return self._snapshot()
 
     def sample(self, *, before_entry=None):
+        kept = _kept_files()
+        if kept.is_enabled(self.paths.root, scope="gateway"):
+            stamp = (kept.change_token(self.paths.inbox), kept.change_token(self.paths.processing))
+            if self.rows is not None and stamp == self.stamp:
+                pending_count, pending_oldest, processing_count, processing_oldest = self.rows
+                return GatewayQueueStats(time.time(), pending_count, processing_count, pending_oldest, processing_oldest)
+            pending_count, pending_oldest_ns = kept.dir_stats(self.paths.inbox, "*.json")
+            processing_count, processing_oldest_ns = kept.dir_stats(self.paths.processing, "*.json")
+            pending_oldest = None if pending_oldest_ns is None else pending_oldest_ns / 1_000_000_000
+            processing_oldest = None if processing_oldest_ns is None else processing_oldest_ns / 1_000_000_000
+            self.rows = (pending_count, pending_oldest, processing_count, processing_oldest)
+            self.stamp = stamp
+            return GatewayQueueStats(time.time(), pending_count, processing_count, pending_oldest, processing_oldest)
         from .request_event_hub import hub_for_paths
 
         hub = hub_for_paths(self.paths)
@@ -2454,6 +2537,17 @@ def gateway_queue_stats(
     if census is not None:
         return census.sample(before_entry=before_entry)
     sampled_at = time.time()
+    kept = _kept_files()
+    if kept.is_enabled(paths.root, scope="gateway"):
+        pending_count, pending_oldest_ns = kept.dir_stats(paths.inbox, "*.json")
+        processing_count, processing_oldest_ns = kept.dir_stats(paths.processing, "*.json")
+        return GatewayQueueStats(
+            sampled_at,
+            pending_count,
+            processing_count,
+            None if pending_oldest_ns is None else pending_oldest_ns / 1_000_000_000,
+            None if processing_oldest_ns is None else processing_oldest_ns / 1_000_000_000,
+        )
 
     def scan(path: Path) -> tuple[int, float | None] | None:
         count = 0
@@ -2467,7 +2561,7 @@ def gateway_queue_stats(
                         continue
                     try:
                         info = entry.stat()
-                    except FileNotFoundError:
+                    except FileNotFoundError:  # absent: entry removed concurrently during directory scan
                         continue
                     if stat.S_ISREG(info.st_mode):
                         count += 1
@@ -2502,8 +2596,11 @@ def write_gateway_request(paths: GatewayPaths, payload: dict) -> Path:
 
     request_id = str(payload["id"])
     target = paths.inbox / f"{request_id}.json"
-    with reserve_gateway_inbox(paths, payload, source="request"):
-        write_json_file_atomic(target, payload, sort_keys=True, durability="admission")
+    kept = _kept_files()
+    tx_scope = kept.transaction(paths.root, scope="gateway", durable=True) if kept.is_enabled(paths.root, scope="gateway") else nullcontext()
+    with tx_scope:
+        with reserve_gateway_inbox(paths, payload, source="request"):
+            write_json_file_atomic(target, payload, sort_keys=True, durability="admission")
     from ..observability.concurrency_metrics import gateway_request_enqueued
 
     gateway_request_enqueued()  # §6-A 进队计数(与 claimed 对比:排队饿死 vs 认领后卡首轮一眼可分)
@@ -2548,12 +2645,15 @@ def write_gateway_request_once(paths: GatewayPaths, payload: dict, *, commit_tra
         )
         return queue_gateway_input_locked(paths, receipt)
 
+    kept = _kept_files()
     with gateway_input_transition(paths, request_id):
-        window[0] = True
-        try:
-            receipt, created = commit() if commit_transition is None else commit_transition(commit)
-        finally:
-            window[0] = False
+        tx_scope = kept.transaction(paths.root, scope="gateway", durable=True) if kept.is_enabled(paths.root, scope="gateway") else nullcontext()
+        with tx_scope:
+            window[0] = True
+            try:
+                receipt, created = commit() if commit_transition is None else commit_transition(commit)
+            finally:
+                window[0] = False
     if created:
         from .request_event_hub import notify_committed
         notify_committed(paths, request_id, "written", payload=payload)

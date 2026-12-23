@@ -21,8 +21,8 @@ from ..concurrency.interrupt import (
     continuation_interrupt_scope,
 )
 from ..concurrency.work_item_pool import ParkedFutureGroup, WorkItemHandle
-from ..io.sqlite_scope import sqlite_connection_scope
 from ..observability.concurrency_metrics import gateway_worker_busy
+from ..runtime_db.schema import parked_runtime_connection_reuse
 from .io import (
     read_json_snapshot,
     try_gateway_turn_transition,
@@ -378,7 +378,8 @@ class _RequestContinuation:
             return self._prepare(may_start=True)
 
     def advance(self) -> None:
-        with continuation_interrupt_scope(self.interrupt), sqlite_connection_scope(True):
+        # 一句话分成好几片跑，片与片之间归还的个人库连接停放着，下一片接着用，不再每片重开。
+        with continuation_interrupt_scope(self.interrupt), parked_runtime_connection_reuse("gateway.question"):
             if self.parked is not None and not self._prepare(may_start=False):
                 return
             outcome, self.outcome = self.outcome, None

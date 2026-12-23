@@ -11,27 +11,28 @@
 """
 from __future__ import annotations
 
+import collections
 import errno
+import json
 import logging
 import os
-import queue
 import sqlite3
 import stat as _stat_mod
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from ..common.nofollow_fs import ensure_private_dir
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
 from ..io.sqlite_pool import open_budgeted_sqlite
 from ..io.sqlite_scope import SQLiteCommitDurability, sqlite_commit_durability
 from ..runtime_db.recovery_guard import sqlite_attempt_busy_timeout
-from ..runtime_db.repository import RuntimeRepository
 from .kept_file_families import (
     FAMILIES,
     KeptDirRef,
@@ -40,10 +41,14 @@ from .kept_file_families import (
     KeptScope,
     db_filename_for_scope,
     families_for_scope,
-    resolve_kept_dir,
     resolve_kept_dir_ref,
+    resolve_kept_dirs,
     resolve_kept_path,
 )
+
+if TYPE_CHECKING:
+    from ..runtime_db.repository import RuntimeRepository
+    from ..runtime_db.schema import RuntimeWriteFence
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -61,13 +66,65 @@ _SCHEMA_SQL = (
         body BLOB NOT NULL,
         mtime_ns INTEGER NOT NULL,
         revision INTEGER NOT NULL CHECK(revision > 0),
+        pending INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(family, key)
     )""",
     """CREATE TABLE IF NOT EXISTS kept_families (
         family TEXT PRIMARY KEY,
         enabled INTEGER NOT NULL,
-        changes INTEGER NOT NULL
+        changes INTEGER NOT NULL,
+        switched_ns INTEGER NOT NULL DEFAULT 0
     )""",
+)
+
+_PENDING_INDEX_SQL = (
+    """CREATE INDEX IF NOT EXISTS idx_kept_files_pending
+        ON kept_files(family, key) WHERE pending = 1""",
+    """CREATE INDEX IF NOT EXISTS idx_kept_files_quarantined
+        ON kept_files(family, key) WHERE pending = 2""",
+)
+
+_GATEWAY_AUX_SCHEMA_SQL = (
+    """CREATE TABLE IF NOT EXISTS gateway_closeout_intents (
+        request_id TEXT NOT NULL,
+        attempt_id TEXT NOT NULL,
+        body BLOB NOT NULL,
+        mtime_ns INTEGER NOT NULL,
+        PRIMARY KEY(request_id, attempt_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS gateway_inbox_reservations (
+        request_id TEXT PRIMARY KEY,
+        owner_key TEXT NOT NULL,
+        source TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        bytes INTEGER NOT NULL DEFAULT 0
+    )""",
+    """CREATE INDEX IF NOT EXISTS idx_gateway_inbox_owner
+        ON gateway_inbox_reservations(owner_key)""",
+    """CREATE TABLE IF NOT EXISTS gateway_inbox_usage (
+        owner_key TEXT PRIMARY KEY,
+        active_count INTEGER NOT NULL,
+        active_bytes INTEGER NOT NULL DEFAULT 0
+    )""",
+    """CREATE TRIGGER IF NOT EXISTS trg_gateway_inbox_insert
+    AFTER INSERT ON gateway_inbox_reservations
+    BEGIN
+        INSERT INTO gateway_inbox_usage(owner_key, active_count, active_bytes)
+        VALUES (NEW.owner_key, 1, NEW.bytes)
+        ON CONFLICT(owner_key) DO UPDATE SET
+            active_count = active_count + 1,
+            active_bytes = active_bytes + NEW.bytes;
+    END""",
+    """CREATE TRIGGER IF NOT EXISTS trg_gateway_inbox_delete
+    AFTER DELETE ON gateway_inbox_reservations
+    BEGIN
+        UPDATE gateway_inbox_usage
+        SET active_count = active_count - 1,
+            active_bytes = active_bytes - OLD.bytes
+        WHERE owner_key = OLD.owner_key;
+        DELETE FROM gateway_inbox_usage
+        WHERE owner_key = OLD.owner_key AND active_count <= 0;
+    END""",
 )
 
 
@@ -77,6 +134,15 @@ class KeptStat:
     st_mtime_ns: int
     revision: int
     st_mode: int = 0o100600
+    st_dev: int = -3
+
+    @property
+    def st_ino(self) -> int:
+        return self.revision
+
+    @property
+    def st_ctime_ns(self) -> int:
+        return self.st_mtime_ns
 
     @property
     def st_mtime(self) -> float:
@@ -105,14 +171,16 @@ class _ThreadTxnState(threading.local):
     def __init__(self) -> None:
         self.conns: dict[str, sqlite3.Connection] = {}
         self.txn_depth: dict[str, int] = {}
-        self.txn_stacks: dict[str, ExitStack] = {}
+        self.after_commits: dict[str, list[Callable[[], None]]] = {}
         self.lock_scopes: dict[str, int] = {}
         self.observed_revisions: dict[str, int] = {}
         self.readonly_probes: dict[str, _ReadonlyProbeState] = {}
 
 
 _LOCAL = _ThreadTxnState()
-_IDLE_POOLS: dict[str, queue.SimpleQueue[sqlite3.Connection]] = {}
+_IDLE_POOLS: dict[str, collections.deque[sqlite3.Connection]] = {}
+_GATEWAY_DB_IDENTITIES: dict[str, tuple[int, int]] = {}
+_GATEWAY_LAST_WAKEUP: dict[str, object] = {}
 _USER_REPOS: dict[str, RuntimeRepository] = {}
 _ENABLED_ROOTS: dict[str, str] = {}
 _ENABLED_FAMILIES: set[str] = set()
@@ -224,12 +292,49 @@ def _adopt_legacy_gateway_meta_in_tx(conn: sqlite3.Connection) -> None:
             )
 
 
+def _current_wakeup_token() -> object | None:
+    from ..runtime_db import recovery_guard
+
+    return recovery_guard.current_sqlite_wakeup()
+
+
+def _stat_db_identity(db_path: Path) -> tuple[int, int] | None:
+    try:
+        info = os.stat(db_path)
+    except OSError:  # absent: gateway database file not yet created or unlinked
+        return None
+    return int(info.st_dev), int(info.st_ino)
+
+
+def _verify_gateway_db_identity(root: Path, *, force: bool = False) -> None:
+    """每次外部唤醒核对一次网关库 (dev, ino)；被换库/回退替换时关旧连接并清启用缓存。"""
+    db_path = db_path_for_root(root, "gateway")
+    db_key = str(db_path)
+    if db_key in _LOCAL.conns:
+        return
+    recorded = _GATEWAY_DB_IDENTITIES.get(db_key)
+    if recorded is None:
+        return
+    wakeup = _current_wakeup_token()
+    if not force and wakeup is not None and _GATEWAY_LAST_WAKEUP.get(db_key) is wakeup:
+        return
+    if wakeup is not None:
+        _GATEWAY_LAST_WAKEUP[db_key] = wakeup
+    current = _stat_db_identity(db_path)
+    if current != recorded:
+        close_connections(root, scope="gateway")
+
+
 def _ensure_gateway_schema(conn: sqlite3.Connection, db_key: str) -> None:
     if db_key in _GATEWAY_SCHEMA_READY:
         return
     conn.execute("BEGIN IMMEDIATE")
     try:
         for stmt in _SCHEMA_SQL:
+            conn.execute(stmt)
+        for stmt in _PENDING_INDEX_SQL:
+            conn.execute(stmt)
+        for stmt in _GATEWAY_AUX_SCHEMA_SQL:
             conn.execute(stmt)
         _adopt_legacy_gateway_meta_in_tx(conn)
         conn.execute("COMMIT")
@@ -240,11 +345,9 @@ def _ensure_gateway_schema(conn: sqlite3.Connection, db_key: str) -> None:
         raise
 
 
-def _pool_for(db_key: str) -> queue.SimpleQueue[sqlite3.Connection]:
+def _pool_for(db_key: str) -> collections.deque[sqlite3.Connection]:
     pool = _IDLE_POOLS.get(db_key)
-    if pool is None:
-        pool = _IDLE_POOLS.setdefault(db_key, queue.SimpleQueue())
-    return pool
+    return pool if pool is not None else _IDLE_POOLS.setdefault(db_key, collections.deque())
 
 
 def _create_gateway_connection(db_path: Path, *, initialize: bool) -> sqlite3.Connection:
@@ -269,6 +372,15 @@ def _create_gateway_connection(db_path: Path, *, initialize: bool) -> sqlite3.Co
     except BaseException:
         conn.close()
         raise
+    ident = _stat_db_identity(db_path)
+    if ident is not None:
+        db_key = str(db_path)
+        _GATEWAY_DB_IDENTITIES[db_key] = ident
+        wakeup = _current_wakeup_token()
+        if wakeup is not None:
+            _GATEWAY_LAST_WAKEUP[db_key] = wakeup
+        else:
+            _GATEWAY_LAST_WAKEUP.pop(db_key, None)
     return conn
 
 
@@ -277,20 +389,28 @@ def _checkout_gateway_connection(db_path: Path, *, initialize: bool) -> tuple[sq
     active = _LOCAL.conns.get(key)
     if active is not None:
         return active, False
+    _verify_gateway_db_identity(db_path.parent)
     pool = _pool_for(key)
     try:
-        conn = pool.get_nowait()
-    except queue.Empty:  # absent: no idle gateway connection currently in pool
+        conn = pool.pop()
+    except IndexError:  # absent: no idle gateway connection currently in pool
         return _create_gateway_connection(db_path, initialize=initialize), True
     if initialize:
-        _ensure_gateway_schema(conn, key)
+        try:
+            _ensure_gateway_schema(conn, key)
+        except BaseException:
+            conn.close()
+            raise
     return conn, True
 
 
 def _release_gateway_connection(db_key: str, conn: sqlite3.Connection) -> None:
+    if conn.in_transaction:
+        conn.close()
+        return
     pool = _pool_for(db_key)
-    if pool.qsize() < _GATEWAY_IDLE_POOL_MAX_COUNT:
-        pool.put(conn)
+    if len(pool) < _GATEWAY_IDLE_POOL_MAX_COUNT:
+        pool.append(conn)
     else:
         conn.close()
 
@@ -306,6 +426,8 @@ def _borrow_gateway_connection(db_path: Path, *, initialize: bool = False) -> It
 
 
 def _user_repo(root: Path, *, writable: bool) -> RuntimeRepository:
+    from ..runtime_db.repository import RuntimeRepository
+
     db_path = db_path_for_root(root, "user")
     if not writable:
         return RuntimeRepository(db_path, read_only=True, existing_only=True)
@@ -339,7 +461,7 @@ def _open_readonly_probe_conn(probe: _ReadonlyProbeState) -> sqlite3.Connection 
         if probe.scope == "gateway":
             probe.conn = probe.stack.enter_context(_borrow_gateway_connection(probe.db_path, initialize=False))
         else:
-            repo = RuntimeRepository(probe.db_path, read_only=True, existing_only=True)
+            repo = _user_repo(probe.root, writable=False)
             probe.conn = probe.stack.enter_context(repo._runtime_connection(deadline=probe.deadline))
     except BaseException as exc:
         probe.error = exc
@@ -468,28 +590,35 @@ def _borrow_read_connection(
         yield conn
 
 
-def _drain_pool(pool: queue.SimpleQueue[sqlite3.Connection]) -> None:
-    while not pool.empty():
+@contextmanager
+def read_connection(
+    root: Path,
+    *,
+    scope: KeptScope = "gateway",
+) -> Iterator[sqlite3.Connection]:
+    with _borrow_read_connection(root, scope) as conn:
+        yield conn
+
+
+def _drain_pool(pool: collections.deque[sqlite3.Connection]) -> None:
+    while pool:
         try:
-            pool.get_nowait().close()
-        except queue.Empty:  # absent: pool drained concurrently
+            conn = pool.pop()
+        except IndexError:  # absent: the last idle connection was borrowed at the same moment
             return
+        conn.close()
 
 
 def close_connections(root: Path | None = None, *, scope: KeptScope | None = None) -> None:
     """关闭空闲池与当前线程持有的数据库连接；指定 root 时同时清理该根的内存启用缓存。"""
     if root is None:
-        for stack in list(_LOCAL.txn_stacks.values()):
-            stack.close()
-        _LOCAL.txn_stacks.clear()
-        for conn in list(_LOCAL.conns.values()):
-            if conn not in _LOCAL.txn_stacks:
-                conn.close()
-        _LOCAL.conns.clear()
-        _LOCAL.txn_depth.clear()
-        for pool in list(_IDLE_POOLS.values()):
-            _drain_pool(pool)
-        _IDLE_POOLS.clear()
+        for db_key in [key for key in _LOCAL.conns if key.endswith(db_filename_for_scope("gateway"))]:
+            _LOCAL.conns.pop(db_key).close()
+            _LOCAL.txn_depth.pop(db_key, None)
+        for db_key in list(_IDLE_POOLS):
+            _drain_pool(_IDLE_POOLS.pop(db_key, collections.deque()))
+        _GATEWAY_DB_IDENTITIES.clear()
+        _GATEWAY_LAST_WAKEUP.clear()
         _USER_REPOS.clear()
         _ENABLED_ROOTS.clear()
         _ENABLED_FAMILIES.clear()
@@ -502,17 +631,15 @@ def close_connections(root: Path | None = None, *, scope: KeptScope | None = Non
     scopes: tuple[KeptScope, ...] = (scope,) if scope is not None else ("gateway", "user")
     for item_scope in scopes:
         db_key = str(db_path_for_root(root, item_scope))
-        stack = _LOCAL.txn_stacks.pop(db_key, None)
-        conn = _LOCAL.conns.pop(db_key, None)
-        _LOCAL.txn_depth.pop(db_key, None)
-        if stack is not None:
-            stack.close()
-        elif conn is not None:
-            conn.close()
+        if item_scope == "gateway" and db_key in _LOCAL.conns:
+            _LOCAL.conns.pop(db_key).close()
+            _LOCAL.txn_depth.pop(db_key, None)
         pool = _IDLE_POOLS.pop(db_key, None)
         _GATEWAY_SCHEMA_READY.discard(db_key)
         if pool is not None:
             _drain_pool(pool)
+        _GATEWAY_DB_IDENTITIES.pop(db_key, None)
+        _GATEWAY_LAST_WAKEUP.pop(db_key, None)
         _USER_REPOS.pop(db_key, None)
         cache_key = _root_cache_key(root, item_scope)
         _ENABLED_ROOTS.pop(cache_key, None)
@@ -564,10 +691,12 @@ def _in_readonly_probe(root: Path, scope: KeptScope) -> _ReadonlyProbeState | No
 
 
 def is_family_marked(root: Path, family: KeptFileFamily) -> bool:
-    """只读判断某类是否已在数据库打标启用，绝不触发切换；命中缓存时 0 次系统调用。"""
+    """只读判断某类是否已在数据库打标启用，绝不触发切换；同唤醒内命中缓存时 0 次系统调用。"""
     probe = _in_readonly_probe(root, family.scope)
     if probe is not None:
         return family.name in _probe_family_changes_map(probe)
+    if family.scope == "gateway":
+        _verify_gateway_db_identity(root)
     fam_key = _family_cache_key(root, family)
     if fam_key in _ENABLED_FAMILIES:
         return True
@@ -601,7 +730,9 @@ def will_use_kept(
 
 
 def is_enabled(root: Path, *, scope: KeptScope = "gateway") -> bool:
-    """判断该根是否已有启用标记的类（兼容网关级开关判断）。已命中缓存时 0 次系统调用。"""
+    """判断该根是否已有启用标记的类（兼容网关级开关判断）。同唤醒内命中缓存时 0 次系统调用。"""
+    if scope == "gateway":
+        _verify_gateway_db_identity(root)
     cache_key = _root_cache_key(root, scope)
     if cache_key in _ENABLED_ROOTS:
         return True
@@ -644,6 +775,8 @@ def _ensure_family_active(root: Path, family: KeptFileFamily) -> bool:
     probe = _in_readonly_probe(root, family.scope)
     if probe is not None:
         return family.name in _probe_family_changes_map(probe)
+    if family.scope == "gateway":
+        _verify_gateway_db_identity(root)
     fam_key = _family_cache_key(root, family)
     if fam_key in _ENABLED_FAMILIES:
         if _WRITABLE_PROCESS and fam_key not in _CHECKED_LEGACY_FAMILIES:
@@ -728,6 +861,8 @@ def transaction(
     depth = _LOCAL.txn_depth.get(db_key, 0)
     if depth > 0:
         conn = _LOCAL.conns[db_key]
+        if not conn.in_transaction:
+            _begin_write(conn, db_path, wait_ms)
         _LOCAL.txn_depth[db_key] = depth + 1
         try:
             yield conn
@@ -746,63 +881,129 @@ def transaction(
             raise
         _LOCAL.conns[db_key] = conn
         _LOCAL.txn_depth[db_key] = 1
+        _LOCAL.after_commits[db_key] = []
         try:
             yield conn
         except BaseException:
             _LOCAL.txn_depth.pop(db_key, None)
             _LOCAL.conns.pop(db_key, None)
+            _LOCAL.after_commits.pop(db_key, None)
+            broken = False
             try:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK")
+            except sqlite3.Error:  # keep: rollback failure retires broken connection without masking original error
+                broken = True
             finally:
-                _release_gateway_connection(db_key, conn)
+                if broken or conn.in_transaction:
+                    conn.close()
+                else:
+                    _release_gateway_connection(db_key, conn)
             raise
         else:
             _LOCAL.txn_depth.pop(db_key, None)
             _LOCAL.conns.pop(db_key, None)
+            callbacks = _LOCAL.after_commits.pop(db_key, [])
+            broken = False
             try:
                 if conn.in_transaction:
                     conn.execute("COMMIT")
+            except BaseException:
+                broken = True
+                try:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                except sqlite3.Error:  # keep: rollback failure retires broken connection without masking commit error
+                    broken = True
+                raise
             finally:
-                _release_gateway_connection(db_key, conn)
+                if broken or conn.in_transaction:
+                    conn.close()
+                else:
+                    _release_gateway_connection(db_key, conn)
+            for callback in callbacks:
+                callback()
         return
 
-    repo = _user_repo(root, writable=True)
-    stack = ExitStack()
-    try:
-        stack.enter_context(sqlite_commit_durability(durability))
-        conn = stack.enter_context(repo.transaction())
+    with sqlite_commit_durability(durability), _user_repo(root, writable=True).transaction() as conn:
         _begin_write(conn, db_path, wait_ms)
-    except BaseException:
-        stack.close()
-        raise
-    _LOCAL.conns[db_key] = conn
-    _LOCAL.txn_stacks[db_key] = stack
-    _LOCAL.txn_depth[db_key] = 1
-    try:
         yield conn
-    except BaseException as exc:
-        _LOCAL.txn_depth.pop(db_key, None)
-        _LOCAL.conns.pop(db_key, None)
-        _LOCAL.txn_stacks.pop(db_key, None)
-        stack.__exit__(type(exc), exc, exc.__traceback__)
+
+
+# 函数用途: 返回本线程正在这个库上开着的写事务连接；没有则返回 None。
+def open_transaction(db_path: Path) -> sqlite3.Connection | None:
+    return _LOCAL.conns.get(os.path.abspath(db_path))
+
+
+# LLM: 个人库的写事务不论从账目入口还是小文件入口开，都登记在这里：同一线程里再读写这个库就并进来，不另开连接自己等自己。
+#   登记在连接归还之后才摘掉，提交成功才执行 after_commit 排下的事。
+# 函数用途: 登记本线程在一个库上新开的写事务，调用方拿到连接后用返回的函数填上。
+@contextmanager
+def registered_transaction(db_path: Path) -> Iterator[Callable[[RuntimeWriteFence], None]]:
+    db_key = os.path.abspath(db_path)
+    # 摘登记认当初登记的那个线程，在别的线程收尾也摘得掉。
+    conns, depths, after_commits = _LOCAL.conns, _LOCAL.txn_depth, _LOCAL.after_commits
+
+    def register(conn: RuntimeWriteFence) -> None:
+        conns[db_key], depths[db_key], after_commits[db_key] = conn, 1, conn.after_commits
+
+    try:
+        yield register
+    except BaseException:
+        after_commits.pop(db_key, None)
         raise
+    finally:
+        conns.pop(db_key, None)
+        depths.pop(db_key, None)
+    for callback in after_commits.pop(db_key, ()):
+        callback()
+
+
+def after_commit(
+    root: Path,
+    callback: Callable[[], None],
+    *,
+    scope: KeptScope = "gateway",
+) -> None:
+    """在当前外层事务提交后执行 callback；若不在事务中则立即执行。"""
+    db_key = str(db_path_for_root(root, scope))
+    pending = _LOCAL.after_commits.get(db_key)
+    if pending is not None:
+        pending.append(callback)
     else:
-        _LOCAL.txn_depth.pop(db_key, None)
-        _LOCAL.conns.pop(db_key, None)
-        _LOCAL.txn_stacks.pop(db_key, None)
-        stack.__exit__(None, None, None)
+        callback()
 
 
-def _bump_family_changes_in_tx(conn: sqlite3.Connection, family_name: str) -> None:
-    conn.execute(
+def _bump_family_changes_in_tx(conn: sqlite3.Connection, family_name: str, delta: int = 1) -> int:
+    row = conn.execute(
         """INSERT INTO kept_families(family, enabled, changes)
-           VALUES (?, 1, 1)
+           VALUES (?, 1, ?)
            ON CONFLICT(family) DO UPDATE SET
                enabled = 1,
-               changes = kept_families.changes + 1""",
-        (family_name,),
-    )
+               changes = kept_families.changes + excluded.changes
+           RETURNING changes""",
+        (family_name, int(delta)),
+    ).fetchone()
+    return int(row[0])
+
+
+def _after_gateway_upsert_in_tx(
+    conn: sqlite3.Connection,
+    family: KeptFileFamily,
+    key: str,
+    payload: bytes,
+) -> None:
+    if not family.terminal_marker_settles_canonical:
+        return
+    try:
+        marker = json.loads(payload)
+    except (ValueError, TypeError, UnicodeDecodeError):  # keep: malformed marker leaves canonical pending
+        return
+    if isinstance(marker, dict) and not marker.get("settlement_pending"):
+        conn.execute(
+            "UPDATE kept_files SET pending = 0 WHERE family = ? AND key = ? AND pending != 0",
+            ("gateway_request_terminal", key),
+        )
 
 
 def _mark_family_cached(root: Path, family: KeptFileFamily) -> None:
@@ -852,6 +1053,40 @@ def read_with_stat(
     return body, KeptStat(st_size=len(body), st_mtime_ns=int(row[1]), revision=rev)
 
 
+def read_slice(
+    path: Path,
+    offset: int,
+    max_bytes: int,
+    *,
+    families: Mapping[str, KeptFileFamily] = FAMILIES,
+) -> tuple[bytes, int]:
+    """按字节偏移和长度上限读取大正文切片（如已收口的 .chunks.jsonl），避免整段大 BLOB 进内存。"""
+    ref = _require_ref(path, families=families)
+    if _WRITABLE_PROCESS:
+        _ensure_family_active(ref.root, ref.family)
+    start = max(0, int(offset))
+    limit = max(1, int(max_bytes))
+    with _borrow_read_connection(ref.root, ref.family.scope) as conn:
+        size_row = conn.execute(
+            "SELECT length(body) FROM kept_files WHERE family=? AND key=?",
+            (ref.family.name, ref.key),
+        ).fetchone()
+        if size_row is None:
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
+        total_size = int(size_row[0])
+        if start > total_size:
+            start = 0
+        if start == total_size:
+            return b"", start
+        chunk_row = conn.execute(
+            "SELECT substr(body, ?, ?) FROM kept_files WHERE family=? AND key=?",
+            (start + 1, limit, ref.family.name, ref.key),
+        ).fetchone()
+    if chunk_row is None or chunk_row[0] is None:
+        return b"", start
+    return bytes(chunk_row[0]), start
+
+
 def write(
     path: Path,
     data: bytes,
@@ -869,42 +1104,76 @@ def write(
     stamp = time.time_ns() if mtime_ns is None else int(mtime_ns)
     path_key = os.path.abspath(os.fspath(path))
     expected_rev = _LOCAL.observed_revisions.get(path_key)
+    is_gw = ref.family.scope == "gateway"
     with transaction(ref.root, scope=ref.family.scope, durable=durable) as conn:
+        pending_val = int(ref.family.is_pending(payload, conn, ref.key)) if is_gw else 0
+        next_rev = _bump_family_changes_in_tx(conn, ref.family.name)
         if expected_rev is None:
-            row = conn.execute(
-                """INSERT INTO kept_files(family, key, body, mtime_ns, revision)
-                   VALUES (?, ?, ?, ?, 1)
-                   ON CONFLICT(family, key) DO UPDATE SET
-                       body = excluded.body,
-                       mtime_ns = excluded.mtime_ns,
-                       revision = kept_files.revision + 1
-                   RETURNING revision""",
-                (ref.family.name, ref.key, payload, stamp),
-            ).fetchone()
+            if is_gw:
+                row = conn.execute(
+                    """INSERT INTO kept_files(family, key, body, mtime_ns, revision, pending)
+                       VALUES (?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(family, key) DO UPDATE SET
+                           body = excluded.body,
+                           mtime_ns = excluded.mtime_ns,
+                           revision = MAX(kept_files.revision + 1, excluded.revision),
+                           pending = excluded.pending
+                       RETURNING revision""",
+                    (ref.family.name, ref.key, payload, stamp, next_rev, pending_val),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """INSERT INTO kept_files(family, key, body, mtime_ns, revision)
+                       VALUES (?, ?, ?, ?, ?)
+                       ON CONFLICT(family, key) DO UPDATE SET
+                           body = excluded.body,
+                           mtime_ns = excluded.mtime_ns,
+                           revision = MAX(kept_files.revision + 1, excluded.revision)
+                       RETURNING revision""",
+                    (ref.family.name, ref.key, payload, stamp, next_rev),
+                ).fetchone()
             new_rev = int(row[0])
         elif expected_rev == 0:
-            row = conn.execute(
-                """INSERT OR IGNORE INTO kept_files(family, key, body, mtime_ns, revision)
-                   VALUES (?, ?, ?, ?, 1)
-                   RETURNING revision""",
-                (ref.family.name, ref.key, payload, stamp),
-            ).fetchone()
+            if is_gw:
+                row = conn.execute(
+                    """INSERT OR IGNORE INTO kept_files(family, key, body, mtime_ns, revision, pending)
+                       VALUES (?, ?, ?, ?, ?, ?)
+                       RETURNING revision""",
+                    (ref.family.name, ref.key, payload, stamp, next_rev, pending_val),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """INSERT OR IGNORE INTO kept_files(family, key, body, mtime_ns, revision)
+                       VALUES (?, ?, ?, ?, ?)
+                       RETURNING revision""",
+                    (ref.family.name, ref.key, payload, stamp, next_rev),
+                ).fetchone()
             if row is None:
                 raise BlockingIOError(errno.EAGAIN, "kept_files concurrent creation conflict", str(path))
             new_rev = int(row[0])
         else:
-            row = conn.execute(
-                """UPDATE kept_files
-                      SET body = ?, mtime_ns = ?, revision = revision + 1
-                    WHERE family = ? AND key = ? AND revision = ?
-                RETURNING revision""",
-                (payload, stamp, ref.family.name, ref.key, expected_rev),
-            ).fetchone()
+            if is_gw:
+                row = conn.execute(
+                    """UPDATE kept_files
+                          SET body = ?, mtime_ns = ?, revision = MAX(revision + 1, ?), pending = ?
+                        WHERE family = ? AND key = ? AND revision = ?
+                    RETURNING revision""",
+                    (payload, stamp, next_rev, pending_val, ref.family.name, ref.key, expected_rev),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """UPDATE kept_files
+                          SET body = ?, mtime_ns = ?, revision = MAX(revision + 1, ?)
+                        WHERE family = ? AND key = ? AND revision = ?
+                    RETURNING revision""",
+                    (payload, stamp, next_rev, ref.family.name, ref.key, expected_rev),
+                ).fetchone()
             if row is None:
                 raise BlockingIOError(errno.EAGAIN, "kept_files concurrent revision conflict", str(path))
             new_rev = int(row[0])
-        _bump_family_changes_in_tx(conn, ref.family.name)
-    _mark_family_cached(ref.root, ref.family)
+        if is_gw:
+            _after_gateway_upsert_in_tx(conn, ref.family, ref.key, payload)
+        after_commit(ref.root, lambda _r=ref.root, _f=ref.family: _mark_family_cached(_r, _f), scope=ref.family.scope)
     _advance_observed_revision(path, new_rev)
     return new_rev
 
@@ -920,6 +1189,7 @@ def update(
     ref = _require_ref(path, families=families)
     if _WRITABLE_PROCESS and _family_cache_key(ref.root, ref.family) not in _ENABLED_FAMILIES:
         _ensure_family_active(ref.root, ref.family)
+    is_gw = ref.family.scope == "gateway"
     with transaction(ref.root, scope=ref.family.scope, durable=durable) as conn:
         row = conn.execute(
             "SELECT body FROM kept_files WHERE family=? AND key=?",
@@ -931,18 +1201,33 @@ def update(
             raise TypeError("kept_files.update callback must return bytes")
         payload = bytes(updated)
         stamp = time.time_ns() if mtime_ns is None else int(mtime_ns)
-        saved = conn.execute(
-            """INSERT INTO kept_files(family, key, body, mtime_ns, revision)
-               VALUES (?, ?, ?, ?, 1)
-               ON CONFLICT(family, key) DO UPDATE SET
-                   body = excluded.body,
-                   mtime_ns = excluded.mtime_ns,
-                   revision = kept_files.revision + 1
-               RETURNING revision""",
-            (ref.family.name, ref.key, payload, stamp),
-        ).fetchone()
-        _bump_family_changes_in_tx(conn, ref.family.name)
-    _mark_family_cached(ref.root, ref.family)
+        next_rev = _bump_family_changes_in_tx(conn, ref.family.name)
+        if is_gw:
+            pending_val = int(ref.family.is_pending(payload, conn, ref.key))
+            saved = conn.execute(
+                """INSERT INTO kept_files(family, key, body, mtime_ns, revision, pending)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(family, key) DO UPDATE SET
+                       body = excluded.body,
+                       mtime_ns = excluded.mtime_ns,
+                       revision = MAX(kept_files.revision + 1, excluded.revision),
+                       pending = excluded.pending
+                   RETURNING revision""",
+                (ref.family.name, ref.key, payload, stamp, next_rev, pending_val),
+            ).fetchone()
+            _after_gateway_upsert_in_tx(conn, ref.family, ref.key, payload)
+        else:
+            saved = conn.execute(
+                """INSERT INTO kept_files(family, key, body, mtime_ns, revision)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(family, key) DO UPDATE SET
+                       body = excluded.body,
+                       mtime_ns = excluded.mtime_ns,
+                       revision = MAX(kept_files.revision + 1, excluded.revision)
+                   RETURNING revision""",
+                (ref.family.name, ref.key, payload, stamp, next_rev),
+            ).fetchone()
+        after_commit(ref.root, lambda _r=ref.root, _f=ref.family: _mark_family_cached(_r, _f), scope=ref.family.scope)
     _advance_observed_revision(path, int(saved[0]))
     return payload
 
@@ -987,7 +1272,7 @@ def remove(
             if cursor.rowcount == 0:
                 raise BlockingIOError(errno.EAGAIN, "kept_files concurrent revision conflict", str(path))
         _bump_family_changes_in_tx(conn, ref.family.name)
-    _mark_family_cached(ref.root, ref.family)
+        after_commit(ref.root, lambda _r=ref.root, _f=ref.family: _mark_family_cached(_r, _f), scope=ref.family.scope)
     _advance_observed_revision(path, 0)
     return True
 
@@ -996,6 +1281,9 @@ def move(
     src: Path,
     dst: Path,
     *,
+    data: bytes | None = None,
+    mtime_ns: int | None = None,
+    durable: bool = True,
     families: Mapping[str, KeptFileFamily] = FAMILIES,
 ) -> int:
     src_ref = _require_ref(src, families=families)
@@ -1007,34 +1295,90 @@ def move(
         or src_ref.family.move_group != dst_ref.family.move_group
     ):
         raise ValueError("KEPT_FILES_MOVE_GROUP_MISMATCH")
-    with transaction(src_ref.root, scope=src_ref.family.scope) as conn:
+    if _WRITABLE_PROCESS:
+        if _family_cache_key(src_ref.root, src_ref.family) not in _ENABLED_FAMILIES:
+            _ensure_family_active(src_ref.root, src_ref.family)
+        if _family_cache_key(dst_ref.root, dst_ref.family) not in _ENABLED_FAMILIES:
+            _ensure_family_active(dst_ref.root, dst_ref.family)
+    is_gw = src_ref.family.scope == "gateway"
+    with transaction(src_ref.root, scope=src_ref.family.scope, durable=durable) as conn:
         row = conn.execute(
-            "SELECT body, mtime_ns FROM kept_files WHERE family=? AND key=?",
+            "SELECT body, mtime_ns, revision FROM kept_files WHERE family=? AND key=?",
             (src_ref.family.name, src_ref.key),
         ).fetchone()
         if row is None:
             raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(src))
+        payload = bytes(row[0]) if data is None else bytes(data)
+        stamp = (int(row[1]) if data is None else time.time_ns()) if mtime_ns is None else int(mtime_ns)
+        pending_val = int(dst_ref.family.is_pending(payload, conn, dst_ref.key)) if is_gw else 0
         if src_ref == dst_ref:
-            rev = conn.execute(
-                "SELECT revision FROM kept_files WHERE family=? AND key=?",
-                (src_ref.family.name, src_ref.key),
+            if data is None and mtime_ns is None:
+                return int(row[2])
+            next_rev = _bump_family_changes_in_tx(conn, dst_ref.family.name)
+            if is_gw:
+                updated = conn.execute(
+                    """UPDATE kept_files
+                          SET body = ?, mtime_ns = ?, revision = MAX(revision + 1, ?), pending = ?
+                        WHERE family = ? AND key = ?
+                    RETURNING revision""",
+                    (payload, stamp, next_rev, pending_val, dst_ref.family.name, dst_ref.key),
+                ).fetchone()
+                _after_gateway_upsert_in_tx(conn, dst_ref.family, dst_ref.key, payload)
+            else:
+                updated = conn.execute(
+                    """UPDATE kept_files
+                          SET body = ?, mtime_ns = ?, revision = MAX(revision + 1, ?)
+                        WHERE family = ? AND key = ?
+                    RETURNING revision""",
+                    (payload, stamp, next_rev, dst_ref.family.name, dst_ref.key),
+                ).fetchone()
+            new_rev = int(updated[0])
+            after_commit(dst_ref.root, lambda _r=dst_ref.root, _f=dst_ref.family: _mark_family_cached(_r, _f), scope=dst_ref.family.scope)
+            _advance_observed_revision(dst, new_rev)
+            return new_rev
+        next_rev = _bump_family_changes_in_tx(conn, dst_ref.family.name)
+        if is_gw:
+            inserted = conn.execute(
+                """INSERT INTO kept_files(family, key, body, mtime_ns, revision, pending)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(family, key) DO UPDATE SET
+                       body = excluded.body,
+                       mtime_ns = excluded.mtime_ns,
+                       revision = MAX(kept_files.revision + 1, excluded.revision),
+                       pending = excluded.pending
+                   RETURNING revision""",
+                (dst_ref.family.name, dst_ref.key, payload, stamp, next_rev, pending_val),
             ).fetchone()
-            return int(rev[0])
-        inserted = conn.execute(
-            """INSERT INTO kept_files(family, key, body, mtime_ns, revision)
-               VALUES (?, ?, ?, ?, 1)
-               ON CONFLICT(family, key) DO UPDATE SET
-                   body = excluded.body,
-                   mtime_ns = excluded.mtime_ns,
-                   revision = kept_files.revision + 1
-               RETURNING revision""",
-            (dst_ref.family.name, dst_ref.key, row[0], row[1]),
-        ).fetchone()
+        else:
+            inserted = conn.execute(
+                """INSERT INTO kept_files(family, key, body, mtime_ns, revision)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(family, key) DO UPDATE SET
+                       body = excluded.body,
+                       mtime_ns = excluded.mtime_ns,
+                       revision = MAX(kept_files.revision + 1, excluded.revision)
+                   RETURNING revision""",
+                (dst_ref.family.name, dst_ref.key, payload, stamp, next_rev),
+            ).fetchone()
         conn.execute(
             "DELETE FROM kept_files WHERE family=? AND key=?",
             (src_ref.family.name, src_ref.key),
         )
-        return int(inserted[0])
+        _bump_family_changes_in_tx(conn, src_ref.family.name)
+        if is_gw:
+            _after_gateway_upsert_in_tx(conn, dst_ref.family, dst_ref.key, payload)
+        new_rev = int(inserted[0])
+        after_commit(
+            src_ref.root,
+            lambda _r=src_ref.root, _sf=src_ref.family, _df=dst_ref.family: (
+                _mark_family_cached(_r, _sf),
+                _mark_family_cached(_r, _df),
+            ),
+            scope=src_ref.family.scope,
+        )
+    _advance_observed_revision(src, 0)
+    _advance_observed_revision(dst, new_rev)
+    return new_rev
 
 
 def exists(
@@ -1106,6 +1450,41 @@ def change_token(
     return int(row[0]) if row is not None else 0
 
 
+def _page_of_ref(
+    conn: sqlite3.Connection,
+    ref: KeptDirRef,
+    pattern: str,
+    after: str,
+    limit: int,
+) -> tuple[list[str], str, bool]:
+    """一个目录的一类记录按 key 取一页：(文件名, 续点叶名, 是否到末尾)。"""
+    prefix = ref.key_prefix
+    upper = (prefix[:-1] + chr(ord(prefix[-1]) + 1)) if prefix else None
+    cursor_key = (prefix + after) if after else ""
+    matched: list[str] = []
+    eof = False
+    while not eof and len(matched) < limit:
+        fetch_count = (limit - len(matched)) + 1
+        if upper is not None:
+            rows = conn.execute(
+                "SELECT key FROM kept_files WHERE family=? AND key >= ? AND key < ? AND key > ? "
+                "ORDER BY key LIMIT ?",
+                (ref.family.name, prefix, upper, cursor_key, fetch_count),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT key FROM kept_files WHERE family=? AND key > ? ORDER BY key LIMIT ?",
+                (ref.family.name, cursor_key, fetch_count),
+            ).fetchall()
+        eof = len(rows) < fetch_count
+        for row in rows if eof else rows[:-1]:
+            cursor_key = str(row[0])
+            leaf = cursor_key[len(prefix):]
+            if "/" not in leaf and (pattern == "*" or fnmatchcase(leaf, pattern)):
+                matched.append(leaf)
+    return matched, cursor_key[len(prefix):] if cursor_key and not eof else "", eof
+
+
 def listing_page(
     directory: Path,
     pattern: str = "*",
@@ -1122,42 +1501,26 @@ def listing_page(
         raise ValueError(f"directory is not a registered kept family directory: {directory}")
     if _WRITABLE_PROCESS and _in_readonly_probe(resolved.root, resolved.family.scope) is None:
         _ensure_family_active(resolved.root, resolved.family)
-    prefix = resolved.key_prefix
-    upper = (prefix[:-1] + chr(ord(prefix[-1]) + 1)) if prefix else None
-    cursor_key = (prefix + after) if after else ""
-    matched: list[str] = []
-    eof = False
     with _borrow_read_connection(resolved.root, resolved.family.scope) as conn:
-        while not eof and len(matched) < limit:
-            fetch_count = (limit - len(matched)) + 1
-            if upper is not None:
-                rows = conn.execute(
-                    "SELECT key FROM kept_files WHERE family=? AND key >= ? AND key < ? AND key > ? "
-                    "ORDER BY key LIMIT ?",
-                    (resolved.family.name, prefix, upper, cursor_key, fetch_count),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT key FROM kept_files WHERE family=? AND key > ? ORDER BY key LIMIT ?",
-                    (resolved.family.name, cursor_key, fetch_count),
-                ).fetchall()
-            if not rows:
-                eof = True
-                break
-            has_more = len(rows) == fetch_count
-            batch = rows[:-1] if has_more else rows
-            for row in batch:
-                raw_key = str(row[0])
-                cursor_key = raw_key
-                leaf = raw_key[len(prefix):]
-                if "/" in leaf:
-                    continue
-                if pattern == "*" or fnmatchcase(leaf, pattern):
-                    matched.append(leaf)
-            if not has_more:
-                eof = True
-    next_after = cursor_key[len(prefix):] if cursor_key and not eof else ""
+        matched, next_after, eof = _page_of_ref(conn, resolved, pattern, after, limit)
     return tuple(matched), next_after, eof
+
+
+def _select_dir_refs(
+    refs: tuple[KeptDirRef, ...],
+    pattern: str,
+) -> tuple[KeptDirRef, ...]:
+    if pattern == "*" or len(refs) == 1:
+        return refs
+    if pattern.startswith("*") and "*" not in pattern[1:] and "?" not in pattern and "[" not in pattern:
+        suffix = pattern[1:]
+        filtered = tuple(
+            ref for ref in refs
+            if ref.family.filename_suffix.endswith(suffix) or suffix.endswith(ref.family.filename_suffix)
+        )
+        if filtered:
+            return filtered
+    return refs
 
 
 def listing(
@@ -1165,19 +1528,30 @@ def listing(
     pattern: str = "*",
     *,
     page_size: int = _LISTING_DEFAULT_PAGE_ROWS,
+    limit: int | None = None,
     families: Mapping[str, KeptFileFamily] = FAMILIES,
 ) -> tuple[str, ...]:
     """按 key 前缀做分页范围查询，不整表读取，不做文件系统系统调用。"""
     if page_size <= 0:
         raise ValueError("page_size must be positive")
+    all_refs = resolve_kept_dirs(directory, families=families)
+    if all_refs is None:
+        raise ValueError(f"directory is not a registered kept family directory: {directory}")
+    selected = _select_dir_refs(all_refs, pattern)
+    root, scope = selected[0].root, selected[0].family.scope
+    if _WRITABLE_PROCESS and _in_readonly_probe(root, scope) is None:
+        for item in selected:
+            _ensure_family_active(item.root, item.family)
     matched: list[str] = []
-    after = ""
-    eof = False
-    while not eof:
-        batch, after, eof = listing_page(
-            directory, pattern, after=after, limit=page_size, families=families,
-        )
-        matched.extend(batch)
+    with _borrow_read_connection(root, scope) as conn:
+        for item in selected:
+            after, eof = "", False
+            while not eof and (limit is None or len(matched) < limit):
+                want = page_size if limit is None else min(page_size, limit - len(matched))
+                batch, after, eof = _page_of_ref(conn, item, pattern, after, want)
+                matched.extend(batch)
+    if len(selected) > 1:
+        matched.sort()
     return tuple(matched)
 
 
@@ -1493,6 +1867,307 @@ def probe_read_bytes(
         return None
 
 
+def list_entries(
+    directory: Path,
+    pattern: str = "*",
+    *,
+    after: str = "",
+    limit: int | None = None,
+    include_body: bool = False,
+    families: Mapping[str, KeptFileFamily] = FAMILIES,
+) -> tuple[tuple[str, int, int, bytes], ...]:
+    """按 key 范围分页列出目录下已登记的文件项 (leaf_name, mtime_ns, revision, body)。"""
+    all_refs = resolve_kept_dirs(directory, families=families)
+    if all_refs is None:
+        raise ValueError(f"directory is not a registered kept family directory: {directory}")
+    selected = _select_dir_refs(all_refs, pattern)
+    if _WRITABLE_PROCESS:
+        for item in selected:
+            _ensure_family_active(item.root, item.family)
+    root = selected[0].root
+    scope = selected[0].family.scope
+    body_expr = "body" if include_body else "X''"
+    collected: list[tuple[str, int, int, bytes]] = []
+    with _borrow_read_connection(root, scope) as conn:
+        for item in selected:
+            prefix = item.key_prefix
+            upper = (prefix[:-1] + chr(ord(prefix[-1]) + 1)) if prefix else None
+            start_key = (prefix + after) if after else prefix
+            params: list[object] = [item.family.name]
+            where = ["family = ?"]
+            if after:
+                where.append("key > ?")
+                params.append(start_key)
+            elif prefix:
+                where.append("key >= ?")
+                params.append(prefix)
+            if upper is not None:
+                where.append("key < ?")
+                params.append(upper)
+            sql = f"SELECT key, mtime_ns, revision, {body_expr} FROM kept_files WHERE {' AND '.join(where)} ORDER BY key"
+            if limit is not None:
+                sql += " LIMIT ?"
+                params.append(int(limit))
+            for raw_key, mtime_ns, rev, body in conn.execute(sql, params).fetchall():
+                leaf = str(raw_key)[len(prefix):]
+                if "/" in leaf:
+                    continue
+                if pattern == "*" or fnmatchcase(leaf, pattern):
+                    collected.append((leaf, int(mtime_ns), int(rev), bytes(body) if include_body else b""))
+    if len(selected) > 1:
+        collected.sort(key=lambda item: item[0])
+    if limit is not None and len(collected) > limit:
+        return tuple(collected[:limit])
+    return tuple(collected)
+
+
+def names_containing(
+    directory: Path,
+    text: bytes,
+    *,
+    families: Mapping[str, KeptFileFamily] = FAMILIES,
+) -> tuple[str, ...]:
+    """列出目录里正文含有这段字节的记录名；在库里比对，不把正文读出来。"""
+    ref = resolve_kept_dir_ref(directory, families=families)
+    if ref is None:
+        raise ValueError(f"directory is not a registered kept family directory: {directory}")
+    prefix = ref.key_prefix
+    with _borrow_read_connection(ref.root, ref.family.scope) as conn:
+        rows = conn.execute(
+            "SELECT key FROM kept_files WHERE family=? AND substr(key, 1, ?)=? AND instr(body, ?) > 0 ORDER BY key",
+            (ref.family.name, len(prefix), prefix, text),
+        ).fetchall()
+    return tuple(name for name in (str(row[0])[len(prefix):] for row in rows) if "/" not in name)
+
+
+def dir_stats(
+    directory: Path,
+    pattern: str = "*",
+    *,
+    families: Mapping[str, KeptFileFamily] = FAMILIES,
+) -> tuple[int, int | None]:
+    """返回目录内受管文件条数与最早 mtime_ns（无记录时为 None）。"""
+    all_refs = resolve_kept_dirs(directory, families=families)
+    if all_refs is None:
+        raise ValueError(f"directory is not a registered kept family directory: {directory}")
+    selected = _select_dir_refs(all_refs, pattern)
+    if _WRITABLE_PROCESS:
+        for item in selected:
+            _ensure_family_active(item.root, item.family)
+    root = selected[0].root
+    scope = selected[0].family.scope
+    total = 0
+    oldest: int | None = None
+    with _borrow_read_connection(root, scope) as conn:
+        for item in selected:
+            prefix = item.key_prefix
+            upper = (prefix[:-1] + chr(ord(prefix[-1]) + 1)) if prefix else None
+            if upper is not None:
+                row = conn.execute(
+                    "SELECT COUNT(*), MIN(mtime_ns) FROM kept_files WHERE family=? AND key >= ? AND key < ?",
+                    (item.family.name, prefix, upper),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT COUNT(*), MIN(mtime_ns) FROM kept_files WHERE family=?",
+                    (item.family.name,),
+                ).fetchone()
+            if row is not None:
+                total += int(row[0] or 0)
+                if row[1] is not None:
+                    val = int(row[1])
+                    oldest = val if oldest is None or val < oldest else oldest
+    return total, oldest
+
+
+def count_dir(
+    directory: Path,
+    pattern: str = "*",
+    *,
+    families: Mapping[str, KeptFileFamily] = FAMILIES,
+) -> int:
+    count, _oldest = dir_stats(directory, pattern, families=families)
+    return count
+
+
+def pending_page(
+    root: Path,
+    family_name: str,
+    *,
+    after: str = "",
+    limit: int = 64,
+    pending_state: int = 1,
+) -> tuple[tuple[str, int, int, bytes], ...]:
+    """利用 idx_kept_files_pending / idx_kept_files_quarantined 部分索引分页读取未办完行。"""
+    if pending_state not in (1, 2):
+        raise ValueError("pending_state must be 1 (pending) or 2 (quarantined)")
+    root = Path(root)
+    family = FAMILIES.get(family_name)
+    if family is not None and _WRITABLE_PROCESS:
+        _ensure_family_active(root, family)
+    with _borrow_read_connection(root, "gateway") as conn:
+        if after:
+            rows = conn.execute(
+                "SELECT key, mtime_ns, revision, body FROM kept_files "
+                "WHERE family=? AND pending=? AND key > ? ORDER BY key LIMIT ?",
+                (family_name, pending_state, after, int(limit)),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT key, mtime_ns, revision, body FROM kept_files "
+                "WHERE family=? AND pending=? ORDER BY key LIMIT ?",
+                (family_name, pending_state, int(limit)),
+            ).fetchall()
+    return tuple((str(r[0]), int(r[1]), int(r[2]), bytes(r[3])) for r in rows)
+
+
+def pending_counts(
+    root: Path,
+    family_names: Iterable[str] | None = None,
+    *,
+    pending_state: int = 1,
+) -> dict[str, int]:
+    root = Path(root)
+    names = tuple(family_names) if family_names is not None else (
+        "gateway_input_receipt", "gateway_request_pending", "gateway_request_processing", "gateway_request_terminal",
+    )
+    counts = dict.fromkeys(names, 0)
+    with _borrow_read_connection(root, "gateway") as conn:
+        for name in names:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM kept_files WHERE family=? AND pending=?",
+                (name, int(pending_state)),
+            ).fetchone()
+            counts[name] = int(row[0] or 0) if row is not None else 0
+    return counts
+
+
+def set_pending_cas(
+    path: Path,
+    pending_value: int,
+    *,
+    expected_revision: int | None = None,
+    durable: bool = False,
+    families: Mapping[str, KeptFileFamily] = FAMILIES,
+) -> bool:
+    ref = _require_ref(path, families=families)
+    if ref.family.scope != "gateway":
+        raise ValueError("set_pending_cas is only supported for gateway kept_files")
+    with transaction(ref.root, scope="gateway", durable=durable) as conn:
+        if expected_revision is None:
+            cursor = conn.execute(
+                "UPDATE kept_files SET pending=? WHERE family=? AND key=?",
+                (int(pending_value), ref.family.name, ref.key),
+            )
+        else:
+            cursor = conn.execute(
+                "UPDATE kept_files SET pending=? WHERE family=? AND key=? AND revision=?",
+                (int(pending_value), ref.family.name, ref.key, int(expected_revision)),
+            )
+        return cursor.rowcount > 0
+
+
+def delete_row_cas(
+    path: Path,
+    *,
+    expected_revision: int | None = None,
+    durable: bool = False,
+    families: Mapping[str, KeptFileFamily] = FAMILIES,
+) -> bool:
+    ref = _require_ref(path, families=families)
+    with transaction(ref.root, scope=ref.family.scope, durable=durable) as conn:
+        if expected_revision is None:
+            cursor = conn.execute(
+                "DELETE FROM kept_files WHERE family=? AND key=?",
+                (ref.family.name, ref.key),
+            )
+        else:
+            cursor = conn.execute(
+                "DELETE FROM kept_files WHERE family=? AND key=? AND revision=?",
+                (ref.family.name, ref.key, int(expected_revision)),
+            )
+        if cursor.rowcount > 0:
+            _bump_family_changes_in_tx(conn, ref.family.name)
+            return True
+        return False
+
+
+def row_versions(
+    root: Path,
+    family_name: str,
+    keys: Iterable[str],
+) -> dict[str, tuple[int, int, int]]:
+    """批量读取指定 key 的 (mtime_ns, revision, pending)，不回传正文。"""
+    key_list = [str(k) for k in keys if k]
+    if not key_list:
+        return {}
+    out: dict[str, tuple[int, int, int]] = {}
+    with _borrow_read_connection(Path(root), "gateway") as conn:
+        for start in range(0, len(key_list), 200):
+            batch = key_list[start:start + 200]
+            placeholders = ",".join("?" for _ in batch)
+            rows = conn.execute(
+                f"SELECT key, mtime_ns, revision, pending FROM kept_files "
+                f"WHERE family=? AND key IN ({placeholders})",
+                (family_name, *batch),
+            ).fetchall()
+            for key, mtime_ns, rev, pend in rows:
+                out[str(key)] = (int(mtime_ns), int(rev), int(pend))
+    return out
+
+
+def delete_older_than(
+    directory: Path,
+    cutoff_ns: int,
+    *,
+    after: str = "",
+    limit: int = 64,
+    pattern: str = "*",
+    durable: bool = False,
+    families: Mapping[str, KeptFileFamily] = FAMILIES,
+) -> tuple[int, str, bool]:
+    """按 key 翻页扫描一片受管行，删除 mtime_ns < cutoff_ns 且 pending == 0 的行，返回 (删数, next_after, 是否到达末尾)。"""
+    all_refs = resolve_kept_dirs(directory, families=families)
+    if all_refs is None:
+        raise ValueError(f"directory is not a registered kept family directory: {directory}")
+    selected = _select_dir_refs(all_refs, pattern)
+    if len(selected) != 1:
+        raise ValueError("delete_older_than requires a pattern matching a single kept family")
+    item = selected[0]
+    if _WRITABLE_PROCESS:
+        _ensure_family_active(item.root, item.family)
+    deleted = 0
+    last_key = after
+    reached_end = True
+    with transaction(item.root, scope=item.family.scope, durable=durable) as conn:
+        if after:
+            rows = conn.execute(
+                "SELECT key, mtime_ns, pending FROM kept_files WHERE family=? AND key > ? ORDER BY key LIMIT ?",
+                (item.family.name, after, int(limit)),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT key, mtime_ns, pending FROM kept_files WHERE family=? ORDER BY key LIMIT ?",
+                (item.family.name, int(limit)),
+            ).fetchall()
+        reached_end = len(rows) < int(limit)
+        to_delete: list[str] = []
+        for raw_key, mtime_ns, pend in rows:
+            last_key = str(raw_key)
+            if int(pend) == 0 and int(mtime_ns) < int(cutoff_ns):
+                to_delete.append(last_key)
+        if to_delete:
+            placeholders = ",".join("?" for _ in to_delete)
+            cursor = conn.execute(
+                f"DELETE FROM kept_files WHERE family=? AND key IN ({placeholders}) AND pending=0",
+                (item.family.name, *to_delete),
+            )
+            deleted = int(cursor.rowcount or 0)
+            if deleted:
+                _bump_family_changes_in_tx(conn, item.family.name)
+    return deleted, ("" if reached_end else last_key), reached_end
+
+
 def stat_is_regular(info: os.stat_result) -> bool:
     return _stat_mod.S_ISREG(info.st_mode)
 
@@ -1595,13 +2270,26 @@ def _insert_switched_family_rows(
 ) -> int:
     if not records:
         return 0
-    before = conn.total_changes
-    conn.executemany(
-        """INSERT OR IGNORE INTO kept_files(family, key, body, mtime_ns, revision)
-           VALUES (?, ?, ?, ?, 1)""",
-        [(family.name, key, body, mtime_ns) for key, _file_path, body, mtime_ns in records],
-    )
-    return int(conn.total_changes - before)
+    imported = 0
+    for key, _file_path, body, mtime_ns in records:
+        next_rev = _bump_family_changes_in_tx(conn, family.name)
+        if family.scope == "gateway":
+            pending_val = int(family.is_pending(body, conn, key))
+            cursor = conn.execute(
+                """INSERT OR IGNORE INTO kept_files(family, key, body, mtime_ns, revision, pending)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (family.name, key, body, mtime_ns, next_rev, pending_val),
+            )
+            if cursor.rowcount:
+                _after_gateway_upsert_in_tx(conn, family, key, body)
+        else:
+            cursor = conn.execute(
+                """INSERT OR IGNORE INTO kept_files(family, key, body, mtime_ns, revision)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (family.name, key, body, mtime_ns, next_rev),
+            )
+        imported += cursor.rowcount
+    return imported
 
 
 def _raise_clear_switch_error(family: KeptFileFamily, exc: BaseException) -> None:
@@ -1635,90 +2323,115 @@ def switch_family(
     root = Path(root)
     fam_key = _family_cache_key(root, family)
     imported = 0
-    records_to_unlink: list[tuple[str, Path, bytes, int]] = []
+    removed_box = [0]
     already_marked = False
     try:
         with transaction(root, scope=family.scope, durable=True) as conn:
             if _query_family_enabled_in_db(conn, family.name, family.scope):
                 already_marked = True
                 _note_marked_families(conn, root, family.scope)
+                def _mark_already_committed() -> None:
+                    _mark_family_cached(root, family)
+                    if family.scope == "gateway" and not os.path.exists(root / "archive"):
+                        _NO_LEGACY_ARCHIVE_ROOTS.add(_root_cache_key(root, "gateway"))
+                after_commit(root, _mark_already_committed, scope=family.scope)
             else:
                 scanned = _scan_family_legacy_files(root, family)
                 records = _read_legacy_records(scanned)
                 imported = _insert_switched_family_rows(conn, family, records)
                 if _crash_hook is not None:
                     _crash_hook("after_import")
+                switched_ns = time.time_ns()
                 conn.execute(
-                    """INSERT INTO kept_families(family, enabled, changes)
-                       VALUES (?, 1, ?)
+                    """INSERT INTO kept_families(family, enabled, changes, switched_ns)
+                       VALUES (?, 1, 0, ?)
                        ON CONFLICT(family) DO UPDATE SET
                            enabled = 1,
-                           changes = kept_families.changes + excluded.changes""",
-                    (family.name, len(records)),
+                           switched_ns = CASE
+                               WHEN kept_families.switched_ns > 0 THEN kept_families.switched_ns
+                               ELSE excluded.switched_ns
+                           END""",
+                    (family.name, switched_ns),
                 )
-                records_to_unlink = records
+                def _finish_switch(recs: list[tuple[str, Path, bytes, int]] = records) -> None:
+                    _mark_family_cached(root, family)
+                    if family.scope == "gateway" and not os.path.exists(root / "archive"):
+                        _NO_LEGACY_ARCHIVE_ROOTS.add(_root_cache_key(root, "gateway"))
+                    if _crash_hook is not None:
+                        _crash_hook("after_marker")
+                    if _crash_hook is not None:
+                        _crash_hook("before_unlink")
+                    removed = 0
+                    for _key, file_path, _body, _mtime_ns in recs:
+                        if _unlink_legacy_file_and_lock(file_path):
+                            removed += 1
+                    removed_box[0] = removed
+                    _CHECKED_LEGACY_FAMILIES.add(fam_key)
+                after_commit(root, _finish_switch, scope=family.scope)
     except (sqlite3.OperationalError, OSError) as exc:
         _raise_clear_switch_error(family, exc)
-
-    _mark_family_cached(root, family)
-    if family.scope == "gateway" and not os.path.exists(root / "archive"):
-        _NO_LEGACY_ARCHIVE_ROOTS.add(_root_cache_key(root, "gateway"))
 
     if already_marked:
         if fam_key not in _CHECKED_LEGACY_FAMILIES:
             _reconcile_reappeared_legacy_files(root, family)
         return {"imported": 0, "removed": 0}
 
-    _CHECKED_LEGACY_FAMILIES.add(fam_key)
-    if _crash_hook is not None:
-        _crash_hook("after_marker")
-    if _crash_hook is not None:
-        _crash_hook("before_unlink")
-
-    removed = 0
-    for _key, file_path, _body, _mtime_ns in records_to_unlink:
-        if _unlink_legacy_file_and_lock(file_path):
-            removed += 1
-    return {"imported": imported, "removed": removed}
+    return {"imported": imported, "removed": removed_box[0]}
 
 
 def _reconcile_reappeared_legacy_files(root: Path, family: KeptFileFamily) -> int:
-    """标记已存在时每进程每类检查一次旧目录：文件 mtime 比行新则覆盖导入，否则删除旧文件。"""
+    """标记已存在时每进程每类检查一次旧目录：早于切换时刻的残文件只删不导入，晚于切换时刻且比行新则覆盖导入。"""
     fam_key = _family_cache_key(root, family)
-    _CHECKED_LEGACY_FAMILIES.add(fam_key)
     if not _scan_family_legacy_files(root, family):
+        after_commit(root, lambda: _CHECKED_LEGACY_FAMILIES.add(fam_key), scope=family.scope)
         return 0
     updated = 0
     with transaction(root, scope=family.scope, durable=True) as conn:
         # 在写事务里重新列、重新读：另一个线程刚切换完并删掉的记录，不会被先前读到的旧文件带回来。
         records = _read_legacy_records(_scan_family_legacy_files(root, family))
+        fam_row = conn.execute(
+            "SELECT switched_ns FROM kept_families WHERE family=?",
+            (family.name,),
+        ).fetchone()
+        switched_ns = int(fam_row[0]) if fam_row is not None and fam_row[0] is not None else 0
         for key, _file_path, body, file_mtime_ns in records:
+            if switched_ns > 0 and file_mtime_ns < switched_ns:
+                continue
             row = conn.execute(
                 "SELECT mtime_ns FROM kept_files WHERE family=? AND key=?",
                 (family.name, key),
             ).fetchone()
             if row is None or file_mtime_ns > int(row[0]):
-                conn.execute(
-                    """INSERT INTO kept_files(family, key, body, mtime_ns, revision)
-                       VALUES (?, ?, ?, ?, 1)
-                       ON CONFLICT(family, key) DO UPDATE SET
-                           body = excluded.body,
-                           mtime_ns = excluded.mtime_ns,
-                           revision = kept_files.revision + 1""",
-                    (family.name, key, body, file_mtime_ns),
-                )
+                next_rev = _bump_family_changes_in_tx(conn, family.name)
+                if family.scope == "gateway":
+                    pending_val = int(family.is_pending(body, conn, key))
+                    conn.execute(
+                        """INSERT INTO kept_files(family, key, body, mtime_ns, revision, pending)
+                           VALUES (?, ?, ?, ?, ?, ?)
+                           ON CONFLICT(family, key) DO UPDATE SET
+                               body = excluded.body,
+                               mtime_ns = excluded.mtime_ns,
+                               revision = MAX(kept_files.revision + 1, excluded.revision),
+                               pending = excluded.pending""",
+                        (family.name, key, body, file_mtime_ns, next_rev, pending_val),
+                    )
+                    _after_gateway_upsert_in_tx(conn, family, key, body)
+                else:
+                    conn.execute(
+                        """INSERT INTO kept_files(family, key, body, mtime_ns, revision)
+                           VALUES (?, ?, ?, ?, ?)
+                           ON CONFLICT(family, key) DO UPDATE SET
+                               body = excluded.body,
+                               mtime_ns = excluded.mtime_ns,
+                               revision = MAX(kept_files.revision + 1, excluded.revision)""",
+                        (family.name, key, body, file_mtime_ns, next_rev),
+                    )
                 updated += 1
-        if updated:
-            conn.execute(
-                """INSERT INTO kept_families(family, enabled, changes)
-                   VALUES (?, 1, ?)
-                   ON CONFLICT(family) DO UPDATE SET
-                       enabled = 1,
-                       changes = kept_families.changes + excluded.changes""",
-                (family.name, updated),
-            )
-    for _key, file_path, _body, _mtime_ns in records:
-        _unlink_legacy_file_and_lock(file_path)
+        def _unlink_and_mark(recs: list[tuple[str, Path, bytes, int]] = records) -> None:
+            for _key, file_path, _body, _mtime_ns in recs:
+                _unlink_legacy_file_and_lock(file_path)
+            _CHECKED_LEGACY_FAMILIES.add(fam_key)
+        after_commit(root, _unlink_and_mark, scope=family.scope)
     return updated
 
 
@@ -1784,21 +2497,39 @@ def enable_root(
                 continue
             with transaction(root, scope=scope) as tx:
                 for family_name, key, body, mtime_ns in records:
-                    cursor = tx.execute(
-                        """INSERT OR IGNORE INTO kept_files(family, key, body, mtime_ns, revision)
-                           VALUES (?, ?, ?, ?, 1)""",
-                        (family_name, key, body, mtime_ns),
-                    )
+                    fam_obj = families[family_name]
+                    next_rev = _bump_family_changes_in_tx(tx, family_name)
+                    if scope == "gateway":
+                        pending_val = int(fam_obj.is_pending(body, tx, key))
+                        cursor = tx.execute(
+                            """INSERT OR IGNORE INTO kept_files(family, key, body, mtime_ns, revision, pending)
+                               VALUES (?, ?, ?, ?, ?, ?)""",
+                            (family_name, key, body, mtime_ns, next_rev, pending_val),
+                        )
+                        if cursor.rowcount:
+                            _after_gateway_upsert_in_tx(tx, fam_obj, key, body)
+                    else:
+                        cursor = tx.execute(
+                            """INSERT OR IGNORE INTO kept_files(family, key, body, mtime_ns, revision)
+                               VALUES (?, ?, ?, ?, ?)""",
+                            (family_name, key, body, mtime_ns, next_rev),
+                        )
                     imported += cursor.rowcount
         if after_import is not None:
             after_import()
+        switched_ns = time.time_ns()
         with transaction(root, scope=scope) as tx:
             for family in scope_families:
                 tx.execute(
-                    """INSERT INTO kept_families(family, enabled, changes)
-                       VALUES (?, 1, 0)
-                       ON CONFLICT(family) DO UPDATE SET enabled = 1""",
-                    (family.name,),
+                    """INSERT INTO kept_families(family, enabled, changes, switched_ns)
+                       VALUES (?, 1, 0, ?)
+                       ON CONFLICT(family) DO UPDATE SET
+                           enabled = 1,
+                           switched_ns = CASE
+                               WHEN kept_families.switched_ns > 0 THEN kept_families.switched_ns
+                               ELSE excluded.switched_ns
+                           END""",
+                    (family.name, switched_ns),
                 )
         if after_marker is not None:
             after_marker()
@@ -1913,10 +2644,18 @@ def export_all(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_families' LIMIT 1"
             ).fetchone() is not None:
                 conn.execute("DELETE FROM kept_families")
-            if scope == "gateway" and conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_files_meta' LIMIT 1"
-            ).fetchone() is not None:
-                conn.execute("DELETE FROM kept_files_meta")
+            if scope == "gateway":
+                for aux_table in (
+                    "kept_files_meta",
+                    "gateway_closeout_intents",
+                    "gateway_inbox_reservations",
+                    "gateway_inbox_usage",
+                ):
+                    if conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+                        (aux_table,),
+                    ).fetchone() is not None:
+                        conn.execute(f"DELETE FROM {aux_table}")
         close_connections(root, scope=scope)
 
     return written

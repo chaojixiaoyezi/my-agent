@@ -13,6 +13,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.tests.kept_helpers import kept_bytes, kept_exists
+
 from .normalize import assert_invariants, normalize
 from .recorder import Recorder
 from .replayer import (
@@ -467,13 +469,13 @@ def test_history_preparation_rejects_wrong_crash_predecessor(tmp_path, wrong):
         "task_id": f"gateway:{request_id}", "thread_id": "" if wrong == "thread" else "original-thread",
     }
     write_json_file_atomic(claim.path, row)
-    before = claim.path.read_bytes()
+    before = kept_bytes(claim.path)
     with pytest.raises((DataCorruptionError, ConversationPersistenceError)):
         _requeue_current_processing_locked(
             paths, claim, time.time() + 1, conversation_store=object(), history_retry_limit=16,
         )
-    assert claim.path.read_bytes() == before
-    assert not pending.exists() and not (paths.terminal / claim.path.name).exists()
+    assert kept_bytes(claim.path) == before
+    assert not kept_exists(pending) and not kept_exists(paths.terminal / claim.path.name)
 
 
 @pytest.mark.parametrize("legacy_claim", ["verified", "verified-lane", "wrong-attempt", "live"])
@@ -545,10 +547,10 @@ def test_legacy_restart_uses_original_durable_lane_epoch(tmp_path, legacy_claim)
     )
     write_json_file_atomic(claim.path, row)
     if legacy_claim in ("wrong-attempt", "live"):
-        before = claim.path.read_bytes()
+        before = kept_bytes(claim.path)
         with pytest.raises(GatewayHistoryRecoveryProofUnavailable):
             _legacy_crash_predecessor_epoch(row, request_id, thread_id, store)
-        assert claim.path.read_bytes() == before and not pending.exists()
+        assert kept_bytes(claim.path) == before and not kept_exists(pending)
         return
 
     assert _legacy_crash_predecessor_epoch(row, request_id, thread_id, store) == 1

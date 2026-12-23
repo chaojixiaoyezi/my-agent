@@ -18,11 +18,13 @@ from typing import NamedTuple
 
 from ..runtime_db.recovery_guard import (
     RuntimeDatabaseDeferred,
-    connect_projection_reader,
+    begin_sqlite_borrow,
     checkout_parked_runtime_connection,
     close_runtime_connection,
+    connect_projection_reader,
     discard_projection_reader,
     guarded_runtime_connect,
+    long_sqlite_request,
     mark_runtime_connection_idle,
     mark_runtime_connection_shareable,
     offer_runtime_connection_cache,
@@ -35,8 +37,6 @@ from ..runtime_db.recovery_guard import (
     runtime_db_corruption_recovery_pending,
     runtime_db_exclusive_owned,
     runtime_db_recovery_pending,
-    begin_sqlite_borrow,
-    long_sqlite_request,
     sqlite_wakeup,
     suppress_close_checkpoint,
 )
@@ -355,11 +355,20 @@ def _retire_stale_entries(scope: _ConnectionScope) -> None:
 
 # LLM: 只借空闲且 inode 未变的项；新连接归原工厂设 PRAGMA，容量满（本作用域或进程级预算）或同库正在用时退回短连接。
 # 函数用途: 找到或建立本作用域可独占借用的缓存项。
-def _acquire_entry(scope: _ConnectionScope, key: _ScopeKey, connect: Callable[[], sqlite3.Connection]) -> _ConnectionEntry | None:
+def _acquire_entry(
+    scope: _ConnectionScope,
+    key: _ScopeKey,
+    connect: Callable[[], sqlite3.Connection],
+    *,
+    verified_identity: tuple[int, int] | None = None,
+) -> _ConnectionEntry | None:
     entry = scope.entries.get(key)
     if entry is not None and entry.in_use:
         return None
-    if entry is not None and _scope_identity(key) == entry.file_identity:
+    if entry is not None and (
+        (verified_identity is not None and entry.file_identity == verified_identity)
+        or _scope_identity(key) == entry.file_identity
+    ):
         entry.in_use = True
         mark_runtime_connection_idle(entry.conn, False)
         return entry
@@ -403,7 +412,8 @@ def _acquire_entry(scope: _ConnectionScope, key: _ScopeKey, connect: Callable[[]
 #   原线程正常归还不提交，先前中断不能被退役 close 的后续中断覆盖。
 # 函数用途: 回滚遗留事务后标为空闲，失败连接永不复用。
 def _release_entry(scope: _ConnectionScope, key: _ScopeKey, entry: _ConnectionEntry,
-                   *, error: BaseException | None = None) -> None:
+                   *, error: BaseException | None = None,
+                   verified_identity: tuple[int, int] | None = None) -> None:
     if not _scope_owned(scope):
         return
     try:
@@ -425,7 +435,10 @@ def _release_entry(scope: _ConnectionScope, key: _ScopeKey, entry: _ConnectionEn
             if entry.conn.isolation_level is not None:
                 _discard_entry(scope, key)
                 return
-        if _scope_identity(key) != entry.file_identity or runtime_db_recovery_pending(key[2]):
+        identity_ok = (
+            verified_identity is not None and entry.file_identity == verified_identity
+        ) or _scope_identity(key) == entry.file_identity
+        if not identity_ok or runtime_db_recovery_pending(key[2]):
             _discard_entry(scope, key)
             return
         entry.in_use = False
@@ -658,8 +671,14 @@ def _uncached_scope_connection(scope: _ConnectionScope, connect: Callable[[], sq
 # LLM: 启用时缓存和溢出连接都包租期，缓存归还先失效且不覆盖业务异常，默认关闭短连接不改变。
 # 函数用途: 先结束访问层，再归还物理连接或关闭溢出的短连接。
 @contextmanager
-def _scope_connection(scope: _ConnectionScope, key: _ScopeKey, connect: Callable[[], sqlite3.Connection]) -> Iterator[SQLiteConnectionLease]:
-    entry = _acquire_entry(scope, key, connect)
+def _scope_connection(
+    scope: _ConnectionScope,
+    key: _ScopeKey,
+    connect: Callable[[], sqlite3.Connection],
+    *,
+    verified_identity: tuple[int, int] | None = None,
+) -> Iterator[SQLiteConnectionLease]:
+    entry = _acquire_entry(scope, key, connect, verified_identity=verified_identity)
     if entry is None:
         with _uncached_scope_connection(scope, connect) as lease:
             yield lease
@@ -672,7 +691,10 @@ def _scope_connection(scope: _ConnectionScope, key: _ScopeKey, connect: Callable
         body_error = exc
         raise
     finally:
-        _cleanup_preserving_error(lambda: _release_entry(scope, key, entry, error=body_error), body_error)
+        _cleanup_preserving_error(
+            lambda: _release_entry(scope, key, entry, error=body_error, verified_identity=verified_identity),
+            body_error,
+        )
 
 
 # LLM: 头探针只在这次物理打开里做一次（S3-2）；S3-11a 的可停放打开只由 _SHAREABLE_OPEN 指明同一路径时生效，
@@ -1118,7 +1140,8 @@ def scoped_projection_read(path, connect, *, generation):
 @contextmanager
 def scoped_guarded_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3.Connection],
                               *, shared=None, prepare=None, admission_wait_seconds=None,
-                              _recovery_checked: bool = False, scope_tag=None) -> Iterator[sqlite3.Connection]:
+                              _recovery_checked: bool = False, scope_tag=None,
+                              verified_identity: tuple[int, int] | None = None) -> Iterator[sqlite3.Connection]:
     """为已有代次门的工厂选择原请求缓存、短连接和结构错误清理；shared 与 prepare 见 scoped_connection（S3-11a/b）。"""
     if not _recovery_checked:
         begin_sqlite_borrow(path)
@@ -1134,7 +1157,7 @@ def scoped_guarded_connection(path: Path, read_only: bool, connect: Callable[[],
             tag = shared if shared is not None else scope_tag
             key = _GuardedKey(scope.pid, scope.thread_id, Path(os.path.abspath(path)), read_only,
                               tag, admission_wait_seconds if tag is None else None)
-            with _scope_connection(scope, key, connect) as conn:
+            with _scope_connection(scope, key, connect, verified_identity=verified_identity) as conn:
                 if prepare is not None:
                     _prepare_borrow(conn, prepare)
                 yield conn

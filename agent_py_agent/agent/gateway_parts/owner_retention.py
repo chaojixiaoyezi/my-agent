@@ -1427,9 +1427,20 @@ def gateway_terminal_exists(
     archive_wait_deadline: float | None = None,
 ) -> bool:
     """优先检查热终态；活领取的恢复扫描可以跳过封存索引。"""
+    from ..user_space import kept_files
+
     if include_sealed and probe_seconds is None:
         check_io_deadline(_receipt_read_deadline(archive_wait_deadline))
     canonical = paths.terminal / name
+    if kept_files.active_ref(canonical) is not None:
+        if kept_files.exists(canonical):
+            return True
+        if not include_sealed or not kept_files.has_legacy_archive(paths.root):
+            return False
+        archive_options = {} if archive_wait_deadline is None else {"archive_wait_deadline": archive_wait_deadline}
+        return sealed_receipt_exists(
+            paths, str(canonical.relative_to(paths.root)), probe_seconds=probe_seconds, **archive_options,
+        )
     try:
         info = canonical.lstat()
     except FileNotFoundError:

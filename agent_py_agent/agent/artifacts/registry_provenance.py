@@ -12,12 +12,12 @@ from ..common import nofollow_fs as managed_fs
 from ..common.nofollow_fs import (
     inspect_file_snapshot_beneath,
     open_directory_beneath,
-    read_bytes_beneath,
     read_bytes_snapshot_beneath,
     read_tail_snapshot_beneath,
 )
 from ..common.path_segments import safe_path_segment
 from ..conversation.message_scan import _transcript_prefix_matches, _validate_transcript_manifest
+from ..gateway_parts.io import read_gateway_record_bytes
 from ..gateway_parts.owner_retention import _RECEIPT_MAX_FILE_BYTES, lookup_sealed_receipt
 from ..gateway_parts.paths import gateway_paths_from_root
 from ..gateway_parts.request_owner_binding import frozen_request_owner
@@ -56,7 +56,7 @@ def gateway_root_from_host_params(agent: object, params: object) -> Path | None:
             root = claimed.parents[2]
             if root / 'responses' / claimed.name not in candidates:
                 continue
-            raw = read_bytes_beneath(root, claimed.relative_to(root).parts, max_bytes=_RECEIPT_MAX_FILE_BYTES)
+            raw = read_gateway_record_bytes(root, claimed.relative_to(root).parts, max_bytes=_RECEIPT_MAX_FILE_BYTES)
             payload = json.loads(raw) if raw is not None else {}
             runtime = payload.get('conversation_runtime')
             if (payload.get('id') != request_id or not _same_owner(home, payload)
@@ -230,7 +230,7 @@ def _parse_recent_ids(data, thread_id, current_request_id):
 
 def _read_previous_receipt(paths, previous_id):
     relative = ('requests', 'terminal', f'{previous_id}.json')
-    raw = read_bytes_beneath(paths.root, relative, max_bytes=_RECEIPT_MAX_FILE_BYTES)
+    raw = read_gateway_record_bytes(paths.root, relative, max_bytes=_RECEIPT_MAX_FILE_BYTES)
     if raw is None:
         raw = lookup_sealed_receipt(paths, '/'.join(relative))
     if raw is None:

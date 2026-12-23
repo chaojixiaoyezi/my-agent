@@ -14,6 +14,7 @@ from agent_py_agent.agent.gateway_parts.request_worker import _resolve_request_a
 from agent_py_agent.agent.tooling.runtime_contracts import ToolResult
 from agent_py_agent.agent.user_space.local_user_lifecycle import LocalUserLifecycle
 from agent_py_agent.agent.user_space.local_user_store import LocalUserStore
+from agent_py_agent.tests.kept_helpers import kept_exists, kept_paths
 from agent_py_agent.tests.test_mega_business_api_actions import (  # noqa: F401
     background_http,
     native_request,
@@ -139,7 +140,7 @@ def test_competing_managed_first_workspaces_queue_one_scope(portal):
     winner, = [response for status, response in results if status == 202]
     loser, = [response for status, response in results if status == 400]
     assert loser["error_code"] == "GATEWAY_WORKSPACE_INVALID" and loser["effect_outcome"] == "not_started"
-    assert [path.stem for path in server.paths.inbox.glob("*.json")] == [winner["request_id"]]
+    assert [path.stem for path in kept_paths(server.paths.inbox, "*.json")] == [winner["request_id"]]
     assert threads.require(before.thread_id).cwd == winner["workspace_path"]
 
 
@@ -157,7 +158,7 @@ def test_managed_submit_cannot_first_bind_old_or_used_blank_thread(portal, used)
     before = threads.require(thread.thread_id)
     status, result = _call(portal, {"goal": "读取项目", "workspace": {"cwd": str(_workspace(accounts, "alice"))}})
     assert status == 400 and result["error_code"] == "GATEWAY_WORKSPACE_INVALID"
-    assert result["effect_outcome"] == "not_started" and not list(server.paths.inbox.glob("*.json"))
+    assert result["effect_outcome"] == "not_started" and not kept_paths(server.paths.inbox, "*.json")
     assert threads.require(thread.thread_id) == before
 
 
@@ -179,7 +180,7 @@ def test_directory_replaced_after_first_binding_reports_metadata_effect(portal, 
     status, result = _call(portal, {"goal": "读取项目", "workspace": {"cwd": str(cwd)}})
     assert status == 400 and result["error_code"] == "GATEWAY_WORKSPACE_INVALID"
     assert result["effect_outcome"] == "committed" and threads.require(before.thread_id).cwd == str(cwd)
-    assert not list(server.paths.inbox.glob("*.json")) and not list((server.paths.root / "input_receipts").glob("*.json"))
+    assert not kept_paths(server.paths.inbox, "*.json") and not kept_paths(server.paths.root / "input_receipts", "*.json")
 
 
 
@@ -320,8 +321,8 @@ def test_managed_submit_refuses_before_receipt_or_queue(portal, scenario, code):
         assert receipt["recommended_action"] == "report_blocker"
         assert receipt["retryable"] is False
         assert "管理员" in receipt["recovery_hint"]
-    assert not list(server.paths.inbox.glob("*.json"))
-    assert not list((server.paths.root / "input_receipts").glob("*.json"))
+    assert not kept_paths(server.paths.inbox, "*.json")
+    assert not kept_paths(server.paths.root / "input_receipts", "*.json")
 
 
 
@@ -362,8 +363,8 @@ def test_late_disable_reports_thread_metadata_without_queuing(portal, monkeypatc
     })
     assert status == 403 and response["error"]["code"] == "USER_DISABLED", response
     assert response["effect_outcome"] == "committed" and written
-    assert not list(server.paths.inbox.glob("*.json"))
-    assert not list((server.paths.root / "input_receipts").glob("*.json"))
+    assert not kept_paths(server.paths.inbox, "*.json")
+    assert not kept_paths(server.paths.root / "input_receipts", "*.json")
 
 
 def test_reuses_exact_managed_owner_when_shared_capacity_is_full(portal):
@@ -455,7 +456,7 @@ def test_terminal_replay_reports_original_request_identity_without_replay(portal
         assert status == 202 and replay["request_id"] == request_id
         assert replay["input_state"] == "terminal_unknown" and replay["delivery_status"] == "unknown"
         assert read_gateway_input_receipt(server.paths, request_id, snapshot_only=True) == receipt
-        assert not (server.paths.inbox / f"{request_id}.json").exists()
+        assert not kept_exists(server.paths.inbox / f"{request_id}.json")
 
 
 def test_terminal_replay_with_changed_input_still_conflicts(portal, monkeypatch):  # noqa: F811
@@ -504,7 +505,7 @@ def test_personal_controls_switch_thread_and_preserve_ordinary_entry(portal, rou
     receipt = read_gateway_control_operation(server.paths, stopped["operation_id"])
     assert (receipt.owner_provider, receipt.owner_kind, receipt.owner_id) == ("local", "user", "alice")
     assert not receipt.all_user_access and receipt.conversation_id == "portal-alice"
-    assert not (server.paths.inbox / (first["request_id"] + ".json")).exists()
+    assert not kept_exists(server.paths.inbox / (first["request_id"] + ".json"))
     route = "/ask" if route == "/client/turn-stop" else route
     code, new = _call(portal, {command_key: "/new"}, route=route, key="new")
     assert code == 200 and new["ok"] and new["details"]["binding_confirmed"], new
@@ -525,7 +526,7 @@ def test_personal_control_read_views_never_enqueue_a_message(portal, goal):
     code, result = _call(portal, {"goal": goal})
     assert code == 200 and result["kind"] == (goal[1:] if goal != "/fixture-unknown" else "unsupported"), result
     assert result["ok"] is (goal != "/fixture-unknown")
-    assert not list(server.paths.inbox.glob("*.json"))
+    assert not kept_paths(server.paths.inbox, "*.json")
     assert not base.conversation_store.threads.resolve(channel="local", channel_conversation_id="portal-alice",
                                                      channel_user_id="alice")
 
@@ -544,7 +545,7 @@ def test_personal_close_reaches_own_session_lifecycle(portal, monkeypatch):
     code, result = _call(portal, {"kind": "session_lifecycle", "event": "close"})
     assert code == 202 and result["disposition"] == "memory_curator_request", result
     assert seen == [("local/alice", "close")]
-    assert not list(portal[0].paths.inbox.glob("*.json"))
+    assert not kept_paths(portal[0].paths.inbox, "*.json")
 
 
 @pytest.mark.parametrize("stop_after_ack", [False, True], ids=["pending", "consumed"])
@@ -591,7 +592,7 @@ def test_running_personal_turn_steers_once_then_stops_and_starts_fresh(portal, r
                 fields["metadata"] = {"expected_turn_id": request_id}
             replies["join"] = _call(portal, fields, key="join", route=route)
             replies["replay"] = _call(portal, fields, key="join", route=route)
-            replies["queued_at_join"] = bool(list(server.paths.inbox.glob("*.json")))
+            replies["queued_at_join"] = bool(kept_paths(server.paths.inbox, "*.json"))
             if stop_after_ack:
                 # 原工具循环执行一次只读动作，给补充输入一个真实的下一次模型消费机会。
                 return wire._reply(request.payload, None, ("list_files", {"path": "."}))
@@ -613,7 +614,7 @@ def test_running_personal_turn_steers_once_then_stops_and_starts_fresh(portal, r
     assert not replies["queued_at_join"] and "stop" in replies
     status, stopped = replies["stop"]
     assert status in {200, 202} and stopped["kind"] == "stop" and stopped["ok"], stopped
-    assert not claim.path.exists()
+    assert not kept_exists(claim.path)
     terminal = read_json_file(server.paths.done / f"{request_id}.json")
     assert terminal["status"] == "interrupted" and terminal["cancel_requested"]
     input_id = joined["request_id"]
@@ -624,10 +625,10 @@ def test_running_personal_turn_steers_once_then_stops_and_starts_fresh(portal, r
     assert guidance.status == ("consumed" if stop_after_ack else "rejected")
     pending = server.paths.inbox / f"{input_id}.json"
     if stop_after_ack:
-        assert receipt.state == "consumed" and not pending.exists()
+        assert receipt.state == "consumed" and not kept_exists(pending)
     else:
         # 与普通入口一致：中断先到，未消费的原输入只回到同一编号、原线程的队列。
-        assert receipt.state == "queued" and list(server.paths.inbox.glob("*.json")) == [pending]
+        assert receipt.state == "queued" and kept_paths(server.paths.inbox, "*.json") == [pending]
         assert read_json_file(pending)["conversation"]["thread_id"] == old_thread
     code, switched = _call(portal, {"goal": "/new"}, key="new")
     assert code == 200 and switched["ok"] and switched["details"]["thread_id"] != old_thread, switched

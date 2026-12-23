@@ -75,10 +75,11 @@ def _detect_gateway_state(paths, summary):
 def _detect_processing_requests(paths, summary):
     """获取 processing 请求列表。"""
     from .gateway_parts import gateway_request_counts
+    from .gateway_parts.io import list_gateway_json_files
+
     request_counts = gateway_request_counts(paths)
     summary.stale_request_count = request_counts.get("processing", 0)
-    if paths.processing.exists():
-        summary.processing_requests = [f.stem for f in paths.processing.glob("*.json")]
+    summary.processing_requests = [path.stem for path in list_gateway_json_files(paths.processing)]
 
 
 def _detect_active_tasks(agent, summary):

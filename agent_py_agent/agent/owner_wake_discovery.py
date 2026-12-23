@@ -53,7 +53,7 @@ from typing import Any, Literal
 
 from .common import bounded_walk, nofollow_fs
 from .common.bounded_byte_cache import ShardedByteBudgetCache
-from .common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
+from .common.cache_freshness import cache_stat_signature
 from .common.capacity_profile import derived_cache_budget_bytes
 from .common.directory_lock import locked_private_directory
 from .common.json_io import check_io_deadline
@@ -4769,8 +4769,10 @@ def _request_still_in_gateway(owner_home: Path, attempt) -> bool:
     request_id = attempt and json.loads(attempt["metadata_json"]).get("request_stage_timing", {}).get("request_id")
     if owners is None or not request_id:
         return False
+    from .gateway_parts.io import gateway_record_exists
+
     requests = owners / "local/main/workspace/runtime/services/gateway/requests"
-    return any((requests / place / f"{request_id}.json").exists() for place in ("processing", "pending", "processing"))
+    return any(gateway_record_exists(requests / place / f"{request_id}.json") for place in ("processing", "pending", "processing"))
 
 
 # LLM: 扫描快照不是写权限；与执行器换代共用 task transition 锁，重新核对当前 attempt 与 Goal。

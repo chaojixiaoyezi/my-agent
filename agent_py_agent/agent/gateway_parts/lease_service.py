@@ -31,6 +31,7 @@ from ..runtime_errors import runtime_error_report
 from ..settings.defaults import default_config_float
 from .audit_service import audit_heartbeat_abandoned
 from .io import (
+    gateway_record_exists,
     read_json_file_report,
     try_gateway_turn_transition,
     update_json_file_atomic,
@@ -131,14 +132,14 @@ def refresh_processing_lease_report(
     execution_attempt_id: str = "",
     lease_epoch: int = 0,
 ) -> LeaseRefreshReport:
-    if not request_path.is_file():
+    if not gateway_record_exists(request_path):
         return LeaseRefreshReport(False)
     paths = gateway_paths_from_root(_gateway_root_for_processing_path(request_path))
     # 请求领取是 active T 锁的创建者。续租只能借用这个 inode，迟到 worker 不得重新创建。
     with try_gateway_turn_transition(paths, request_id, create=False) as acquired:
         if not acquired:
             return LeaseRefreshReport(False, busy=True)
-        if not request_path.is_file():
+        if not gateway_record_exists(request_path):
             return LeaseRefreshReport(False)
         read_report = read_json_file_report(request_path, context="gateway.lease.request.read", blocking=False)
         if read_report.load_error is not None:

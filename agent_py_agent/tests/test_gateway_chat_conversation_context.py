@@ -113,6 +113,7 @@ from agent_py_agent.agent.task_progress import (
 )
 from agent_py_agent.tests._gateway_history_helpers import context_history, history_source_of
 from agent_py_agent.tests._tool_runtime_harness import canonical_test_call
+from agent_py_agent.tests.kept_helpers import kept_exists, kept_json, put_kept
 from agent_py_agent.tests.support.home_records import index_rows
 from agent_py_agent.tests.test_committed_model_messages import _commit_writer_fixture
 
@@ -154,7 +155,7 @@ def test_gateway_chat_request_payload_carries_session_conversation(tmp_path):
         ),
     )
 
-    payload = json.loads(request_path.read_text(encoding="utf-8"))
+    payload = kept_json(request_path)
     assert payload["conversation"]["channel"] == "chat"
     assert payload["conversation"]["channel_conversation_id"] == "session-1"
     assert payload["conversation"]["channel_user_id"] == "local-agent"
@@ -175,7 +176,7 @@ def test_gateway_cli_request_payload_carries_default_local_conversation(tmp_path
         ),
     )
 
-    payload = json.loads(request_path.read_text(encoding="utf-8"))
+    payload = kept_json(request_path)
     assert payload["source"] == "cli_gateway"
     assert payload["conversation"]["channel"] == "gateway-cli"
     assert payload["conversation"]["channel_conversation_id"] == "default"
@@ -1113,7 +1114,7 @@ def test_same_gateway_request_keeps_task_turn_authority_after_inline_compact(
         "task_id": link.task_id,
         "task_path": link.task_path,
     }
-    stored_request = json.loads(request_path.read_text(encoding="utf-8"))
+    stored_request = kept_json(request_path)
     assert stored_request["conversation_runtime"] == runtime
     policy = agent.conversation_store.progress.create(
         {
@@ -1524,19 +1525,19 @@ def test_two_gateway_foreground_turns_share_one_lane_and_fresh_history(tmp_path,
             assert first_entered.wait(timeout=20)
             second_id, second_path, second_response = enqueue("第二轮随后运行")
             assert request_worker.dispatch_pending_requests(paths, limits, submit) == 0
-            assert len(scheduled) == 1 and second_path.is_file() and not second_entered.is_set()
+            assert len(scheduled) == 1 and kept_exists(second_path) and not second_entered.is_set()
         finally:
             release_first.set()
         assert scheduled[0].result(timeout=20)
-        assert json.loads(first_response.read_text())["ok"]
+        assert kept_json(first_response)["ok"]
         deadline = time.monotonic() + 15
-        while not second_response.exists() and time.monotonic() < deadline:
+        while not kept_exists(second_response) and time.monotonic() < deadline:
             maintain_gateway_history_repairs(limit=4)
             if request_worker.dispatch_pending_requests(paths, limits, submit):
                 assert scheduled[-1].result(timeout=20)
             else:
                 time.sleep(0.02)
-        assert second_response.is_file() and json.loads(second_response.read_text())["ok"]
+        assert kept_exists(second_response) and kept_json(second_response)["ok"]
     assert second_entered.is_set()
     assert ("user", "第一轮先运行") in second_history
     thread = agent.conversation_store.threads.resolve(
@@ -3468,7 +3469,7 @@ def test_stopped_gateway_turn_cannot_create_a_continuation_during_tool_promotion
     assert outcome is not None and outcome.error_code == "CANCELLED"
     links = agent.conversation_store.tasks.list(thread.thread_id)
     assert [(link.task_id, link.status) for link in links] == [("task-before-stop", "interrupted")]
-    payload = json.loads(request_path.read_text(encoding="utf-8"))
+    payload = kept_json(request_path)
     assert "conversation_runtime" not in payload
 
 
@@ -5357,8 +5358,8 @@ def test_gateway_runtime_binding_writer_preserves_queue_and_respects_lease(tmp_p
     elif fence == "terminal":
         terminal = root / "requests/terminal/request.json"
         terminal.parent.mkdir(parents=True)
-        terminal.write_text("{}", encoding="utf-8")
-    path.write_text(json.dumps(request), encoding="utf-8")
+        put_kept(terminal, "{}")
+    put_kept(path, request)
     live = dict(request)
     writer = GatewayTaskBindingWriter(path, "request", live, "transport-1")
     binding = {
@@ -5370,7 +5371,7 @@ def test_gateway_runtime_binding_writer_preserves_queue_and_respects_lease(tmp_p
     else:
         with pytest.raises(InterruptedError):
             writer.bind_runtime_authority(binding)
-    durable = json.loads(path.read_text(encoding="utf-8"))
+    durable = kept_json(path)
     assert durable == live
     assert durable["lease_heartbeat_at"] == 1234
     assert durable["conversation_runtime"]["task_id"] == "old-display-task"
@@ -5389,7 +5390,7 @@ def _run_claimed_gateway_ask(context):
     }
     path = context.request_path.parent / "gateway/requests/processing" / f"{context.request_id}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(request), encoding="utf-8")
+    put_kept(path, request)
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
     from agent_py_agent.agent.gateway_parts.recovery import terminalize_gateway_request_file
 

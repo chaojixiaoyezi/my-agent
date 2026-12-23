@@ -486,7 +486,11 @@ class LocalUserLifecycle:
                            "feishu_login_mapping_cleared": record["deletion"].get("had_feishu_login", False)}
                 self.store.write_json(("local_users", "deleted", f"{uid}.json"), receipt)
                 unlink_file_beneath(self.store.root, ("local_users", f"{uid}.json"))
-                persona_sources_changed(self.store.root / "owners/local" / uid)
+                from . import kept_files
+
+                owner_home = self.store.root / "owners/local" / uid
+                kept_files.close_connections(owner_home, scope="user")
+                persona_sources_changed(owner_home)
             except (OSError, ValueError, sqlite3.Error, CredentialUpdateError) as error:
                 failure = LocalUserDeletionIncomplete(revision, type(error).__name__)
                 logging.getLogger(__name__).warning("账号删除未确认完成",

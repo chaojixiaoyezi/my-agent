@@ -33,7 +33,7 @@ from ..contracts.subagent_completion import (
     DEFAULT_VISIBLE_SUBAGENT_COMPLETION_COUNT,
     subagent_completion_context_from_observations,
 )
-from ..conversation import history_projection
+from ..conversation import history_projection, transcript_generation
 from ..conversation.compact import (
     ConversationCompactOptions,
     ConversationScope,
@@ -62,7 +62,6 @@ from ..memory_store.learning_exclusions import (
 from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from . import request_binding, request_history
-from ..conversation import transcript_generation
 from .history_ledger import (
     GatewayHistoryLedger,
     HistoryLedgerChanged,
@@ -339,6 +338,20 @@ def _processing_stamp(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+# 函数用途: 取处理中请求这一刻的版本指纹；不是普通文件时返回 None，已离开处理中时抛 FileNotFoundError。
+def _observed_processing_stamp(path: Path) -> tuple | None:
+    from ..user_space import kept_files
+
+    if kept_files.active_ref(path) is not None:
+        return _kept_processing_stamp(kept_files.stat_file(path))
+    current = path.lstat()
+    return _processing_stamp(current) if stat.S_ISREG(current.st_mode) else None
+
+
+def _kept_processing_stamp(info) -> tuple:
+    return 0, 0, info.st_size, info.st_mtime_ns, info.revision
+
+
 def _read_processing_lane(path: Path, stamp: tuple) -> tuple[tuple | None, tuple]:
     from .io import read_json_file_report, read_json_snapshot
 
@@ -347,10 +360,9 @@ def _read_processing_lane(path: Path, stamp: tuple) -> tuple[tuple | None, tuple
         if report.lock_busy:
             # processing 写者原子发布。只读提示不等文件锁，后续持久领取仍须独立核验。
             report = read_json_snapshot(path, context="gateway.s11.admitted_request", trusted_root=path.parent)
-        current = path.lstat()
-        if not stat.S_ISREG(current.st_mode):
+        observed = _observed_processing_stamp(path)
+        if observed is None:
             return None, ()
-        observed = _processing_stamp(current)
         if observed == stamp:
             lane = () if report.load_error or not report.payload else _admitted_lane(report.payload, path.stem)
             return stamp, lane
@@ -437,7 +449,22 @@ def _read_processing_lane_if_present(path: Path, stamp: tuple) -> tuple[tuple | 
 
 
 def _observe_processing_candidates(paths, names: tuple[str, ...] | None) -> list[tuple[Path, tuple]]:
+    from ..user_space import kept_files
+
     observed: list[tuple[Path, tuple]] = []
+    if kept_files.active_dir(paths.processing) is not None:
+        if names is not None:
+            for name in names:
+                path = paths.processing / name
+                try:
+                    info = kept_files.stat(path)
+                except FileNotFoundError:  # absent: active_members also holds pending turns and finished turns before forget
+                    continue
+                observed.append((path, _kept_processing_stamp(info)))
+            return observed
+        for name, mtime_ns, rev, body in kept_files.list_entries(paths.processing, "*.json"):
+            observed.append((paths.processing / name, (0, 0, len(body), mtime_ns, rev)))
+        return observed
     if names is not None:
         for name in names:
             path = paths.processing / name

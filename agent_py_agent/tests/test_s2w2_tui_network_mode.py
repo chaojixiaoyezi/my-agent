@@ -28,6 +28,7 @@ from agent_py_agent.cli.chat_parts.gateway_client import (
     NetworkGatewayObserver,
     network_gateway_observer,
 )
+from agent_py_agent.tests.kept_helpers import kept_bytes, kept_paths, put_kept
 
 
 # LLM: HTTP tests own disposable queue roots/listeners and close their latest restarted instance; no daemon outside this test is modified.
@@ -104,7 +105,7 @@ def test_real_sse_twenty_thousand_chars_reconnect(live_gateway, monkeypatch, rin
     paths = state["paths"]
     text, events = text_events()
     record = paths.processing / "r.json"
-    record.write_text(json.dumps({"id": "r", "execution_attempt_id": "attempt-a", "user_id": "alice", "channel": "chat"}))
+    put_kept(record, json.dumps({"id": "r", "execution_attempt_id": "attempt-a", "user_id": "alice", "channel": "chat"}))
     gateway_chunk_path(paths, "r").write_text("".join(json.dumps(event, ensure_ascii=False) + "\n" for event in events))
     archived = archive_request(paths, record, paths.done, "r", terminal_response={"ok": True, "response": text,
         "id": "r", "request_id": "r", "user_id": "alice", "channel": "chat", "execution_attempt_id": "attempt-a"})
@@ -430,9 +431,11 @@ def _assert_fd_restored(before, *, retire_idle_sqlite=False):
             SQLITE_POOL_IDLE_TIMEOUT_SECONDS,
             retire_idle_connections,
         )
+        from agent_py_agent.agent.user_space import kept_files
 
-        # 测试只启动 HTTP 服务，按实际空闲期限执行正常维护后再核全部描述符。
+        # 测试只启动 HTTP 服务，按实际空闲期限执行正常维护、再收掉网关库常驻的两条连接，然后核全部描述符。
         retire_idle_connections(now=time.monotonic() + SQLITE_POOL_IDLE_TIMEOUT_SECONDS)
+        kept_files.close_connections()
     try:
         _wait_until(lambda: _fd_count() <= before, timeout=5)
     except AssertionError:
@@ -490,7 +493,7 @@ def test_public_readiness_is_not_authenticated_admission(startup_gateway, token)
         "metadata": {"message_id": "r2-denied"},
     }, timeout=1)
     assert status in {401, 403}
-    assert not list(startup_gateway.paths.inbox.glob("*.json"))
+    assert not kept_paths(startup_gateway.paths.inbox, "*.json")
     _assert_fd_restored(before)
 
 
@@ -558,9 +561,9 @@ def test_group_permission_uses_same_owner_as_group_history(startup_gateway, monk
         metadata={"channel_chat_type": "group", "channel_chat_id": "room-r2"})
     request_id = "r2-group-approval"
     record = startup_gateway.paths.processing / f"{request_id}.json"
-    record.write_text(json.dumps({**_scope_request_payload(scope), "id": request_id,
+    put_kept(record, json.dumps({**_scope_request_payload(scope), "id": request_id,
         "request_id": request_id, "execution_attempt_id": "r2-group-attempt",
-        "lease_started_at": time.time(), "status": "processing"}), encoding="utf-8")
+        "lease_started_at": time.time(), "status": "processing"}))
     request = build_tool_approval_request(ToolCall(call_id="r2-group-read", tool_name="read_file",
         arguments={"path": "r2-note.txt"}, source_protocol="native", schema_hash="sha256:r2",
         run_id="r2-group-run", turn_id=request_id, attempt_id="r2-group-attempt"),
@@ -682,7 +685,7 @@ def _run_network_tui_sequence(startup_gateway, monkeypatch, *, wire):
                         "id": "r2-read-note", "name": "read_file", "input": {"path": str(note)},
                     }])
                 if index == 2:
-                    record, = state.paths.processing.glob("*.json")
+                    record, = kept_paths(state.paths.processing, "*.json")
                     payload = read_json_file(record)
                     request = build_tool_approval_request(ToolCall(
                         call_id="r2-permission", tool_name="read_file", arguments={"path": str(note)},
@@ -768,8 +771,8 @@ def _run_network_tui_sequence(startup_gateway, monkeypatch, *, wire):
             while not gateway_stop.wait(0.01):
                 processed = _process_gateway_requests(state.host, state.paths, worker_id="r2-sequence")
                 if processed:
-                    for path in state.paths.terminal.glob("*.json"):
-                        terminal_snapshots.setdefault(path.stem, path.read_bytes())
+                    for path in kept_paths(state.paths.terminal, "*.json"):
+                        terminal_snapshots.setdefault(path.stem, kept_bytes(path))
         except BaseException as exc:
             failures.append(exc)
 
@@ -996,7 +999,7 @@ def _run_network_tui_sequence(startup_gateway, monkeypatch, *, wire):
     assert [body["kind"] for _payload, (_status, body) in controls] == expected_controls
     stop_payload = next(payload for payload, (_, body) in controls if body["kind"] == "stop")
     assert stop_payload["scope"] == "thread" and stop_payload["expected_turn_id"] == terminal_ids[0]
-    terminals = list(state.paths.terminal.glob("*.json"))
+    terminals = kept_paths(state.paths.terminal, "*.json")
     assert len(terminals) == 3 + len(queued)
     terminals = [path for path in terminals if path.stem not in queued.values()]
     first = state.paths.terminal / f"{terminal_ids[0]}.json"
@@ -1007,7 +1010,7 @@ def _run_network_tui_sequence(startup_gateway, monkeypatch, *, wire):
         for path in terminals if path != first]
     assert len(completed) == 2 and all(result["ok"] for result in completed)
     assert {result["response"] for result in completed} == {"下一轮完整完成。", "关闭流式后完整完成。"}
-    assert first.read_bytes() == retained
+    assert kept_bytes(first) == retained
     for thread in set(threading.enumerate()) - before_threads:
         if thread.name.startswith(("my-agent-tui", "Thread-")) and thread.daemon:
             thread.join(6)
@@ -1023,7 +1026,7 @@ def test_pending_sse_polls_only_for_terminal_result(live_gateway, monkeypatch):
 
     paths = live_gateway["paths"]
     record = paths.processing / "r.json"
-    record.write_text(json.dumps({"id": "r", "user_id": "alice", "channel": "chat",
+    put_kept(record, json.dumps({"id": "r", "user_id": "alice", "channel": "chat",
                                   "execution_attempt_id": "attempt-a"}))
     live_gateway["start"]()
     base = f"http://127.0.0.1:{live_gateway['port']}"

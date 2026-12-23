@@ -5,18 +5,22 @@ import hashlib
 import json
 import os
 import secrets
+import sqlite3
+import time
 from contextlib import contextmanager
 from threading import Lock
 
 from ..common.json_io import write_private_json_file_atomic_unlocked
 from ..common.nofollow_fs import (
     _openat_file,
+    ensure_private_dir,
     open_directory_beneath,
     publish_exclusive,
     read_bytes_beneath,
 )
 from ..io.verified_read_cache import registry_directory_key
 from ..runtime_errors import DataCorruptionError
+from ..user_space import kept_files
 from .io import read_json_snapshot, validated_gateway_request_fingerprint
 
 _SCHEMA = "gateway_terminal_closeout_intent.v1"
@@ -64,6 +68,15 @@ def read_closeout_processing_snapshot(paths, path, request_id):
 
 
 def _read_snapshot(paths, path):
+    if kept_files.active_ref(path) is not None:
+        try:
+            raw = kept_files.read(path)
+        except FileNotFoundError:  # absent: processing record already moved or removed
+            return None
+        value = json.loads(raw)
+        if not isinstance(value, dict):
+            raise DataCorruptionError("terminal closeout snapshot must be a JSON object")
+        return value
     raw = read_bytes_beneath(
         paths.root, path.relative_to(paths.root).parts, snapshot_retries=0 if os.name == "nt" else 2,
     )
@@ -73,6 +86,57 @@ def _read_snapshot(paths, path):
     if not isinstance(value, dict):
         raise DataCorruptionError("terminal closeout snapshot must be a JSON object")
     return value
+
+
+def _publish_once_kept(paths, request_id, attempt_id, record):
+    body = json.dumps(record, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    with kept_files.transaction(paths.root, scope="gateway", durable=True) as conn:
+        row = conn.execute(
+            "SELECT body FROM gateway_closeout_intents WHERE request_id = ? AND attempt_id = ?",
+            (request_id, attempt_id),
+        ).fetchone()
+        if row is not None:
+            existing = json.loads(bytes(row[0]))
+            if _digest(existing) != _digest(record):
+                raise DataCorruptionError("existing terminal closeout intent conflicts with the original result")
+            return
+        conn.execute(
+            "INSERT INTO gateway_closeout_intents (request_id, attempt_id, body, mtime_ns) VALUES (?, ?, ?, ?)",
+            (request_id, attempt_id, sqlite3.Binary(body), time.time_ns()),
+        )
+
+
+def _read_kept_intent(paths, request_id, attempt_id):
+    with kept_files.read_connection(paths.root, scope="gateway") as conn:
+        row = conn.execute(
+            "SELECT body FROM gateway_closeout_intents WHERE request_id = ? AND attempt_id = ?",
+            (request_id, attempt_id),
+        ).fetchone()
+    if row is None:
+        return None
+    value = json.loads(bytes(row[0]))
+    if not isinstance(value, dict):
+        raise DataCorruptionError("terminal closeout snapshot must be a JSON object")
+    return value
+
+
+def _delete_kept_intent(paths, request_id, attempt_id) -> None:
+    with kept_files.transaction(paths.root, scope="gateway", durable=True) as conn:
+        conn.execute(
+            "DELETE FROM gateway_closeout_intents WHERE request_id = ? AND attempt_id = ?",
+            (request_id, attempt_id),
+        )
+
+
+# LLM: 1208 按同一路径、同一 schema 读这些文件；库里的行由调用方在写完后清空。
+# 函数用途: 退回旧版前把库里留存的原终答放回各自的旧文件。
+def export_closeout_intents_to_files(paths) -> None:
+    with kept_files.read_connection(paths.root, scope="gateway") as conn:
+        rows = conn.execute("SELECT request_id, attempt_id, body FROM gateway_closeout_intents").fetchall()
+    for request_id, attempt_id, body in rows:
+        path = _path(paths, request_id, attempt_id)
+        ensure_private_dir(path.parent)
+        write_private_json_file_atomic_unlocked(path, json.loads(bytes(body)), durable=True)
 
 
 def _publish_once(paths, path, record):
@@ -109,7 +173,7 @@ def _publish_once(paths, path, record):
         try:
             try:
                 os.unlink(temporary, dir_fd=directory)
-            except FileNotFoundError:
+            except FileNotFoundError:  # absent: temporary file already published or removed
                 pass
         finally:
             os.close(directory)
@@ -154,8 +218,11 @@ def retain_terminal_closeout(paths, request, response, *, owner_epoch=None):
     if owner_epoch is not None:
         record["owner_epoch"] = owner_epoch
     try:
-        _publish_once(paths, path, record)
-    except OSError:
+        if kept_files.is_enabled(paths.root, scope="gateway"):
+            _publish_once_kept(paths, request_id, attempt_id, record)
+        else:
+            _publish_once(paths, path, record)
+    except (OSError, sqlite3.Error):
         _UNWRITTEN[path] = record
         raise
     return path
@@ -172,8 +239,13 @@ def read_terminal_closeout(paths, request, *, include_owner_epoch=False):
         return None
     path = _path(paths, request_id, attempt_id)
     record = _UNWRITTEN.get(path)
-    if record is None and path.exists():
-        record = _read_snapshot(paths, path)
+    if record is None:
+        if kept_files.is_enabled(paths.root, scope="gateway"):
+            record = _read_kept_intent(paths, request_id, attempt_id)
+            if record is None and path.exists():
+                record = _read_snapshot(paths, path)
+        elif path.exists():
+            record = _read_snapshot(paths, path)
     if record is None:
         return None
     if (record.get("schema_version") != _SCHEMA
@@ -214,6 +286,8 @@ def clear_committed_terminal_closeout(paths, request, intent_path):
     if retained is not None and (retained[0] != intent_path
             or not _same_terminal_response(paths, request_id, terminal.payload.get("terminal_response"), retained[1])):
         return False
+    if kept_files.is_enabled(paths.root, scope="gateway"):
+        _delete_kept_intent(paths, request_id, attempt_id)
     intent_path.unlink(missing_ok=True)
     return True
 
@@ -222,5 +296,8 @@ def reap_terminal_closeout(paths, request):
     request_id, attempt_id, epoch, owner = _identity(request)
     if request_id and attempt_id and epoch and owner:
         intent_path = _path(paths, request_id, attempt_id)
-        if intent_path.is_file():
+        if kept_files.is_enabled(paths.root, scope="gateway"):
+            if _read_kept_intent(paths, request_id, attempt_id) is not None or intent_path.is_file():
+                clear_committed_terminal_closeout(paths, request, intent_path)
+        elif intent_path.is_file():
             clear_committed_terminal_closeout(paths, request, intent_path)

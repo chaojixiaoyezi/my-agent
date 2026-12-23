@@ -154,6 +154,7 @@ from .schema import (
     RuntimeSchemaMixin,
     RuntimeWriteFence,
     _close_runtime_after_error,
+    joined_runtime_transaction,
     runtime_db_identity,
 )
 
@@ -990,11 +991,21 @@ class RuntimeRepository(
     # 函数用途: 为多实体操作提供不可被并发升级穿透的写事务。
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
-        """多实体权威写入的原子事务（A.9：ConversationTaskLink 需同事务）。"""
+        """多实体权威写入的原子事务（A.9：ConversationTaskLink 需同事务）。本线程已在这个库里开着写事务时并进去。"""
+        from ..user_space import kept_files
+
+        outer = self._open_thread_transaction()
+        if outer is not None:
+            with joined_runtime_transaction(outer) as conn:
+                yield conn
+                conn.commit()
+            return
         self._heal_runtime_db_before_open()
         identity = runtime_db_identity(self.db_path)
         try:
-            with self._transaction_connection(identity) as conn:
+            with kept_files.registered_transaction(self.db_path) as register, self._transaction_connection(identity) as conn:
+                if not self.read_only:
+                    register(conn)
                 try:
                     yield conn
                     conn.commit()

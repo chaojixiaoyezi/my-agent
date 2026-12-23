@@ -85,14 +85,17 @@ def test_standalone_bootstrap_retirement_uses_original_stop_evidence(tmp_path, m
 
         request_id = "bootstrap-proof-turn"
         source = paths.processing / (request_id + ".json")
+        transition = io._turn_transition_path(paths, request_id)
+        if predecessor != "fresh":
+            transition.parent.mkdir(parents=True, exist_ok=True)
+            transition.with_name(transition.name + ".lock").touch(mode=0o600)
         io.write_json_file_atomic(source, {"id": request_id, "kind": "ask", "status": "processing", "turn_phase": "open"})
         terminalize_gateway_request_file(
             paths, source, paths.done, request_id,
             terminal_response={"id": request_id, "status": "done", "ok": True},
         )
-        transition = io._turn_transition_path(paths, request_id)
         observed["sidecar"] = transition.with_name(transition.name + ".lock").exists()
-        assert (paths.terminal / source.name).is_file()
+        assert io.gateway_record_exists(paths.terminal / source.name)
         stop = gateway_process._write_gateway_stop_request(
             paths, reason="isolated Phase 1.4 bootstrap proof", target_pid=os.getpid(),
         )
@@ -113,7 +116,7 @@ def test_standalone_bootstrap_retirement_uses_original_stop_evidence(tmp_path, m
             if predecessor == "lost-state":
                 paths.state.unlink()
         assert gateway_process.cmd_gateway_run(args) == 0
-        assert observed == {"drained": predecessor == "dead", "sidecar": predecessor != "dead"}
+        assert observed == {"drained": predecessor == "dead", "sidecar": predecessor not in {"fresh", "dead"}}
         assert not io.gateway_lock_writers_drained(paths)
         stop = io.read_json_file(paths.state)["standalone_stop"]
         assert stop["process_identity"]["pid"] == os.getpid()

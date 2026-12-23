@@ -164,7 +164,9 @@ def _gateway_terminal_request_path(request_path: str) -> str:
         updated_parts = parts[:]
         updated_parts[state_index] = terminal_state
         candidates.append(Path(*updated_parts))
+    from ...gateway_parts.io import gateway_record_exists
+
     for candidate in candidates:
-        if candidate.exists():
+        if gateway_record_exists(candidate):
             return str(candidate)
     return request_path
