@@ -275,9 +275,9 @@ class SchedulerService:
         supervisor = self.__dict__.get("round_supervision")
         repo = self.repository
         if supervisor is not None:
-            if supervisor.future is not None or supervisor._next_at != 0:
+            if supervisor.future is not None:
                 return False
-            if generation is not None and supervisor._generation != generation:
+            if supervisor._generation == generation and supervisor._next_at != 0:
                 return False
         hint = repo.__dict__.get("_round_check_hint")
         if hint is not None:
@@ -285,7 +285,12 @@ class SchedulerService:
                 return False
             if generation is None:
                 return hint[1] == 0
-            if hint[0] == generation and hint[1] != 0:
+            if hint[0] == generation:
+                return hint[1] == 0
+        if supervisor is not None:
+            if supervisor._next_at != 0:
+                return False
+            if generation is not None and supervisor._generation != generation:
                 return False
         return True
 
@@ -307,6 +312,11 @@ class SchedulerService:
             return
         generation, has_jobs, can_idle, min_due = summary
         if not can_idle or not self._supervision_clean(generation):
+            return
+        if (has_jobs
+                and self.__dict__.get("round_supervision") is not None
+                and callable(self.__dict__.get("_gateway_history_repair"))
+                and progress._attention_start_generation != generation):
             return
         if progress._has_pending_asset_batch(repo) or progress._has_pending_recovery_intent(repo):
             return

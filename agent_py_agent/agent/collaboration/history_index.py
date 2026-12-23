@@ -12,7 +12,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from sqlite3 import OperationalError
 
-from ..common import nofollow_fs
+from ..common import cache_freshness, nofollow_fs
 from ..common.json_io import check_io_deadline, locked_json_path
 from ..common.nofollow_fs import (
     ensure_private_dir,
@@ -38,6 +38,25 @@ class HandoffCoverageError(RuntimeError):
     def __init__(self, reason):
         super().__init__(f"HANDOFF_COVERAGE_UNAVAILABLE: {reason}。本次未修改账本（not_started）。"
                          "请等待协作维护核验账本并重新提交索引后重试。")
+
+
+def _sqlite_family_stat_stamp(db_path: Path) -> tuple[tuple[int, int, int, int, int] | None, ...] | None:
+    parent = db_path.parent
+    base = db_path.name
+    entries: list[tuple[int, int, int, int, int] | None] = []
+    for suffix in ("", "-wal", "-journal"):
+        target = db_path if not suffix else parent / f"{base}{suffix}"
+        try:
+            st = target.lstat()
+        except FileNotFoundError:  # absent: 侧车尚未建立或已清扫时记空；主库缺失则整组失效。
+            if not suffix:
+                return None
+            entries.append(None)
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return None
+        entries.append((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+    return tuple(entries)
 
 
 # LLM: 新能力登记只在此按 agent_id 原子 upsert；历史身份永久保留，活跃投影及 pending 路由独立维护。
@@ -75,18 +94,13 @@ class CollaborationHistoryIndex:
         state = self.__dict__.get("_coordinator_idle_state")
         if state is None:
             return False
-        revision, saved_limits, next_due_at, db_dev_ino = state
+        revision, saved_limits, next_due_at, saved_stamp = state
         if (revision != self.__dict__.get("_write_revision", 0)
                 or saved_limits != limits
                 or now >= next_due_at):
             self._coordinator_idle_state = None
             return False
-        try:
-            st = self.path.lstat()
-        except FileNotFoundError:  # absent: 协作投影库被移走或删除时必须失效空闲状态并走原回填路径。
-            self._coordinator_idle_state = None
-            return False
-        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != db_dev_ino:
+        if _sqlite_family_stat_stamp(self.path) != saved_stamp:
             self._coordinator_idle_state = None
             return False
         return True
@@ -96,15 +110,13 @@ class CollaborationHistoryIndex:
     ) -> None:
         if self.__dict__.get("_write_revision", 0) != write_revision:
             return
-        try:
-            st = self.path.lstat()
-        except FileNotFoundError:  # absent: 协作投影库缺失时不能建立空闲证明。
+        stamp = _sqlite_family_stat_stamp(self.path)
+        if stamp is None or not all(
+            entry is None or cache_freshness.cache_entry_trustworthy(entry[3]) for entry in stamp
+        ):
             self._coordinator_idle_state = None
             return
-        if not stat.S_ISREG(st.st_mode):
-            self._coordinator_idle_state = None
-            return
-        self._coordinator_idle_state = (write_revision, limits, next_due_at, (st.st_dev, st.st_ino))
+        self._coordinator_idle_state = (write_revision, limits, next_due_at, stamp)
 
     def _open(self):
         with self.connect() as db:
