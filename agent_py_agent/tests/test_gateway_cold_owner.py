@@ -14,6 +14,7 @@ from agent_py_agent.agent import core, owner_scoped_pool
 from agent_py_agent.agent.gateway_parts import request_worker as worker
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+from agent_py_agent.tests.kept_helpers import kept_json, put_kept
 
 
 class _Resolved(Exception):
@@ -48,7 +49,7 @@ def request_owner(tmp_path, monkeypatch):
         payload = dict(id=channel, status="processing", execution_attempt_id="attempt",
                        lease_epoch=1, lease_owner="worker", metadata={"channel": channel},
                        user_id="local-agent" if channel == "local" else "cold")
-        path.write_text(json.dumps(payload))
+        put_kept(path, payload)
         return path, worker._process_claimed_gateway_request_path_steps(base, paths, path, "worker", claim=claim)
 
     return base, pool, steps
@@ -111,7 +112,7 @@ def test_waiter_parks_then_rechecks_claim_and_pins_current_generation(request_ow
             wait = executor.submit(next, request).result(timeout=3)
             assert not wait.ready() and not pool._pins
             if superseded:
-                path.write_text(json.dumps(dict(json.loads(path.read_text()), lease_epoch=2)))
+                put_kept(path, dict(kept_json(path), lease_epoch=2))
         finally:
             release.set()
         previous = creator.result()
