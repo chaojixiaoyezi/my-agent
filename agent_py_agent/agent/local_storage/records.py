@@ -243,6 +243,7 @@ class _LocalStoreRecordHelpers:
             return None
         if isinstance(row, SelectedBodyRow):
             if private is True and empty_body_tables_in(
+                # absent: _body_table_locations 只在建库那一步设置（schema.py:290）；没走那一步的库就没有正文表位置提示
                 row.connection, getattr(self, "_body_table_locations", None),
             ):
                 return None
@@ -366,7 +367,7 @@ class _LocalStoreRecordHelpers:
     def _is_digest_content_path(self, path: Path) -> bool:
         try:
             rel = Path(os.path.abspath(path)).relative_to(Path(os.path.abspath(self.files_dir)))
-        except ValueError:
+        except ValueError:  # absent: 不在 files/ 下的路径不是摘要正文
             return False
         if len(rel.parts) != 2:
             return False
@@ -456,7 +457,7 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
         """内容寻址长正文一次写入不可变：同摘要文件已存在且内容匹配时直接复用，不新建锁文件。"""
         try:
             info = path.lstat()
-        except FileNotFoundError:
+        except FileNotFoundError:  # absent: 这份内容的摘要文件还没有人写过，下面接着写
             info = None
         if info is not None and stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
             with self._open_content(self._stored_path(path)) as handle:
@@ -679,12 +680,12 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
         """无引用摘要正文在提交后擦空并脱链，不创建 .lock 旁车文件。"""
         try:
             path.lstat()
-        except FileNotFoundError:
+        except FileNotFoundError:  # absent: 摘要文件已由别的清理删掉，没有要擦的内容
             return
         try:
             self._write_body_unlocked(path, "")
             self._unlink_body(path)
-        except OSError:
+        except OSError:  # keep: 记录已经提交；没人引用的正文由保留期清理再删，不改报这次写入失败
             pass
 
     # LLM: 调用方已持派生记录锁；无SQL行时只检查规范单组件ID对应的分桶与旧平铺正文，不相信外部路径；擦除失败向上传递以便恢复重试。
@@ -1153,6 +1154,7 @@ def _upsert_record_serialized(store, params, *, extra_event: tuple[str, dict[str
             if ticket:
                 ticket.check_local(store, conn)
             with local_store_stage("local_store_body_write_ms"):
+                # absent: 绑定方法都有 __func__；没有的是调用方自己换上的实现，按它的旧参数调用
                 if getattr(store._prepare_record, "__func__", None) is _LocalStoreRecordWriter._prepare_record:
                     prepared = store._prepare_record(params, conn, _cpu_prep=cpu)
                 else:
@@ -1199,7 +1201,7 @@ def _upsert_record_serialized(store, params, *, extra_event: tuple[str, dict[str
             if cleanup_path is not None:
                 try:
                     store._unlink_body(cleanup_path)
-                except OSError:
+                except OSError:  # keep: 记录已经提交；留下的旧副本在删除记录时按 ID 一并擦除（T8-04）
                     pass
         if stale_digest is not None:
             store._scrub_and_unlink_digest_body(stale_digest)
@@ -1217,6 +1219,7 @@ def _upsert_records_batch(store, records: Sequence[LocalRecordInput]) -> list[Lo
     from .maintenance import _fts_body_parent_version, _fts_managed_write_begin
 
     with ExitStack() as locks:
+        # absent: _short_body_write_ticket 只在本库启用短正文后设置（local_store_short_body.py:185）；没有就是未启用
         ticket = getattr(store, "_short_body_write_ticket", None)
         token = _derived_mutation_shared.set(True)
         try:
@@ -1275,7 +1278,7 @@ def _upsert_records_batch(store, records: Sequence[LocalRecordInput]) -> list[Lo
                 if cleanup_path is not None:
                     try:
                         store._unlink_body(cleanup_path)
-                    except OSError:
+                    except OSError:  # keep: 记录已经提交；留下的旧副本在删除记录时按 ID 一并擦除（T8-04）
                         pass
         for stale in stale_digests:
             store._scrub_and_unlink_digest_body(stale)

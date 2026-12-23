@@ -33,7 +33,7 @@ from agent_py_agent.agent.user_space.storage_lanes import StorageLaneBudget
 OWNERS = ("local/main", "providers/feishu/users/ou_105_check")
 RELEASE_1208 = "155d6e71a514093a82a6c9c988487b53176a606f"
 # measured: Task 105 单问本地记录与维护路径文件系统调用硬上限（基线 496 次 -> <= 75 次）
-MAX_TURN_LOCAL_STORE_FS_CALLS_COUNT = 60
+MAX_TURN_LOCAL_STORE_FS_CALLS_COUNT = 75
 
 _ACTIVE_FS_TRACE: ContextVar[tuple[str, list[tuple[str, str]]] | None] = ContextVar(
     "_ACTIVE_FS_TRACE", default=None,
