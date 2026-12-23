@@ -297,3 +297,47 @@ def read_stored_body(conn, row, *, raw=False, text=True, compare_to=None, check=
             size, b"".join(binary) if raw else None, "".join(strings) if text else None,
             compare_to is not None and matches and num_chars == len(compare_to),
         )
+
+
+def delete_stored_body_in(conn: sqlite3.Connection, record_id: str) -> None:
+    """在调用方当前 SQLite 写事务内删除指定记录的库内正文块与版本元数据。"""
+    tables = _tables(conn)
+    if "ls_body" in tables:
+        conn.execute("DELETE FROM ls_body WHERE record_id=?", (record_id,))
+    if "ls_body_revision" in tables:
+        conn.execute("DELETE FROM ls_body_revision WHERE record_id=?", (record_id,))
+
+
+def write_stored_body_in(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row | dict[str, object],
+    content: str,
+) -> None:
+    """在调用方同一 SQLite 写事务内写入记录正文版本清单与分块字节。"""
+    if not conn.in_transaction:
+        raise ValueError("write_stored_body_in requires an active SQLite transaction")
+    tables = _tables(conn)
+    if "ls_body_revision" not in tables or "ls_body" not in tables:
+        raise BodyReadError("LS_BODY_SCHEMA_UNSUPPORTED")
+    record_id = str(row["id"])
+    conn.execute("DELETE FROM ls_body WHERE record_id=?", (record_id,))
+    conn.execute("DELETE FROM ls_body_revision WHERE record_id=?", (record_id,))
+    raw = content.encode("utf-8")
+    decoded = content.replace("\r\n", "\n").replace("\r", "\n") if "\r" in content else content
+    revision = row_revision(row)
+    digest = hashlib.sha256(raw).hexdigest()
+    chunks = [
+        raw[offset:offset + LS_BODY_CHUNK_BYTES]
+        for offset in range(0, len(raw), LS_BODY_CHUNK_BYTES)
+    ]
+    conn.execute(
+        """INSERT INTO ls_body_revision(
+               record_id, revision, total_length_bytes, total_chars, sha256, chunk_count, state
+           ) VALUES (?, ?, ?, ?, ?, ?, 'committed')""",
+        (record_id, revision, len(raw), len(decoded), digest, len(chunks)),
+    )
+    if chunks:
+        conn.executemany(
+            "INSERT INTO ls_body(record_id, revision, chunk_no, bytes) VALUES (?, ?, ?, ?)",
+            ((record_id, revision, index, piece) for index, piece in enumerate(chunks)),
+        )

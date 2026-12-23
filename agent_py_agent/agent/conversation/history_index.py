@@ -31,6 +31,17 @@ def ensure_thread_history_indexed(
         return
     local = agent.local_store
     key = "conversation_history_indexed:" + thread_id
+    pending_batch: list[LocalRecordInput] = []
+
+    def _collect(row: MessageLogEntry) -> None:
+        record = _build_conversation_record(agent, store, row)
+        if record is None or local.record_matches(record):
+            return
+        pending_batch.append(record)
+        if len(pending_batch) >= 64:
+            local.upsert_records(pending_batch)
+            pending_batch.clear()
+
     with local.connection_batch():
         with local._connection() as conn:
             value = _read_local_state(conn, key)
@@ -39,10 +50,13 @@ def ensure_thread_history_indexed(
         except (ValueError, TypeError):
             watermark = None
         errors, watermark = store.messages.visit_from_report(
-            thread_id, watermark, lambda row: index_conversation_message(agent, store, row),
+            thread_id, watermark, _collect,
         )
         if errors:
             raise OSError("conversation transcript could not be indexed reliably")
+        if pending_batch:
+            local.upsert_records(pending_batch)
+            pending_batch.clear()
         value = json.dumps(watermark, sort_keys=True)
         with local._connection() as conn:
             _write_local_state(conn, key, value)
@@ -50,15 +64,13 @@ def ensure_thread_history_indexed(
     indexed.add(thread_id)
 
 
-# LLM: 只索引原user/assistant公开正文及明确验证事实；比较实际正文、metadata，不把native信封放进搜索正文。
-# 函数用途: 精确复用未变化记录；新增或变化仍调用原upsert及审计、FTS写入。
-def index_conversation_message(
+def _build_conversation_record(
     agent: SimpleAgent,
     store: ConversationStore,
     row: MessageLogEntry,
-) -> None:
+) -> LocalRecordInput | None:
     if row.role not in {"user", "assistant"} or not row.content.strip():
-        return
+        return None
     content = project_user_reply(row.content).content if row.role == "assistant" else row.content
     source_id = f"{row.thread_id}:{row.message_id}"
     metadata = {
@@ -77,11 +89,26 @@ def index_conversation_message(
     ):
         metadata["operation_verification"] = operation_verification
     record_id = agent.local_store.make_record_id("conversation_message", source_id)
-    record = LocalRecordInput(
-        source_type='conversation_message', source_id=source_id, title=f'Conversation {row.role}',
-        content=content, metadata=metadata, visibility='private', record_id=record_id,
+    return LocalRecordInput(
+        source_type="conversation_message",
+        source_id=source_id,
+        title=f"Conversation {row.role}",
+        content=content,
+        metadata=metadata,
+        visibility="private",
+        record_id=record_id,
     )
-    if agent.local_store.record_matches(record):
+
+
+# LLM: 只索引原user/assistant公开正文及明确验证事实；比较实际正文、metadata，不把native信封放进搜索正文。
+# 函数用途: 精确复用未变化记录；新增或变化仍调用原upsert及审计、FTS写入。
+def index_conversation_message(
+    agent: SimpleAgent,
+    store: ConversationStore,
+    row: MessageLogEntry,
+) -> None:
+    record = _build_conversation_record(agent, store, row)
+    if record is None or agent.local_store.record_matches(record):
         return
     agent.local_store.upsert_record(record)
 

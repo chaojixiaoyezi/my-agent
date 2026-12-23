@@ -346,9 +346,95 @@ def _run(conn, store, token, epoch, verify_only, lowered, cleanup):
     if inventory.due_layout(conn, cursor):
         conn.execute("DROP TABLE maintenance_short_body_due")
     conn.execute("DROP TABLE maintenance_short_bodies")
+    for body_table in ("ls_body", "ls_body_revision"):
+        if conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (body_table,),
+        ).fetchone() is not None:
+            conn.execute(f"DELETE FROM {body_table}")
     conn.execute("DELETE FROM metadata WHERE key IN (?,?)", (SHORT_BODY_CURSOR, _EXPORT_KEY))
     _write_local_state(conn, inventory.CLOSED_KEY, token)
     conn.commit()
+
+
+def export_local_store_bodies(db_path: str | Path, *, clear_db_bodies: bool = False) -> dict[str, int]:
+    """将已停写 local.db 内的短正文导回磁盘 txt，供 1208 搜索、读取与体检使用。"""
+    db = Path(os.path.abspath(db_path))
+    store = _LocalStoreRecordHelpers()
+    store.root = db.parent
+    store.files_dir = db.parent / "files"
+    restored = 0
+    present = 0
+    with _projection_directory(db, read_only=True) as (_, verify):
+        before = _regular_file_stat(db, require_owner=True)
+        _require(before, "DATABASE")
+        _verify_sidefiles(db)
+        mode = "rw" if clear_db_bodies else "ro"
+        with closing(open_budgeted_sqlite(db, db.as_uri() + "?mode=" + mode, uri=True, timeout=0)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA trusted_schema=OFF")
+            conn.execute("PRAGMA synchronous=FULL")
+            if downgrade_pending(conn):
+                raise ValueError(FTS_PENDING)
+            nonce = uuid.uuid4().hex
+            after = None
+            while True:
+                where, args = ("", ()) if after is None else ("WHERE rowid>?", (after,))
+                rows = conn.execute(
+                    f"""SELECT rowid, id, content_path, content_hash, content_preview, created_at, updated_at
+                        FROM records {where} ORDER BY rowid LIMIT ?""",
+                    (*args, STORAGE_LANE_SLICE_ENTRIES),
+                ).fetchall()
+                if not rows:
+                    break
+                directories: dict[Path, int] = {}
+                with ExitStack() as stack:
+                    for row in rows:
+                        path = managed_body(store, row)
+                        if path is None:
+                            continue
+                        with body_read_view(conn):
+                            stored = read_stored_body(conn, row, raw=True, text=False)
+                        raw = stored.raw if stored is not None else complete_preview(row)
+                        if raw is None:
+                            continue
+                        if path.parent not in directories:
+                            fd = open_directory_beneath(
+                                store.root,
+                                path.parent.relative_to(store.root).parts,
+                                create=True,
+                                require_dir_fd=True,
+                            )
+                            stack.callback(os.close, fd)
+                            directories[path.parent] = fd
+                        fd = directories[path.parent]
+                        target, _ = _observe(fd, path.name)
+                        if target is not None:
+                            _require(
+                                stat.S_ISREG(target.st_mode)
+                                and target.st_uid == os.geteuid()
+                                and not target.st_mode & 0o077
+                                and target.st_nlink == 1,
+                                "NOT_PRIVATE",
+                            )
+                            present += 1
+                            continue
+                        temp = ".export-local-" + hashlib.sha256(
+                            f"standalone:{nonce}:{row['rowid']}".encode(),
+                        ).hexdigest()
+                        _publish(fd, path.name, raw, temp, None, row["updated_at"])
+                        restored += 1
+                after = rows[-1]["rowid"]
+            if clear_db_bodies:
+                conn.execute("BEGIN IMMEDIATE")
+                for body_table in ("ls_body", "ls_body_revision"):
+                    if conn.execute(
+                        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (body_table,),
+                    ).fetchone() is not None:
+                        conn.execute(f"DELETE FROM {body_table}")
+                conn.commit()
+            verify()
+            _require(os.path.samestat(before, _regular_file_stat(db, require_owner=True)), "DATABASE")
+    return {"restored": restored, "present": present}
 
 
 def export_workspace(root, workspace, token, *, epoch, verify_only, lowered=False, cleanup=False):

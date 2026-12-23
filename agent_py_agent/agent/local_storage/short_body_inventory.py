@@ -60,6 +60,22 @@ def start(conn, cursor):
     start_due(conn, cursor)
     conn.execute("DELETE FROM metadata WHERE key=?", (CLOSED_KEY,))
     cursor.update(inventory=1, entries=0, skipped={}, samples={})
+    if conn.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ls_body_revision'",
+    ).fetchone() is not None:
+        rows = conn.execute(
+            """SELECT r.rowid, r.id, r.content_path, r.content_hash, r.created_at, r.updated_at,
+                      v.revision, v.total_chars
+               FROM records r
+               JOIN ls_body_revision v ON v.record_id = r.id
+               WHERE v.state = 'committed'""",
+        ).fetchall()
+        from .models import PREVIEW_CHARS
+
+        for row in rows:
+            stamp = version(row)
+            if row["revision"] == stamp and type(row["total_chars"]) is int and row["total_chars"] <= PREVIEW_CHARS:
+                _track_version(conn, cursor, row["rowid"], stamp)
 
 
 def _track(conn, cursor, row, inline):

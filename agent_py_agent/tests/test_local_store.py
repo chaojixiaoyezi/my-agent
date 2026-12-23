@@ -45,6 +45,8 @@ def test_local_store_records_events_and_searches():
         root = Path(td)
         store = LocalStore(root / "local.db")
 
+        from agent_py_agent.agent.local_storage import PREVIEW_CHARS
+
         payload = "用户喜欢清晰的表格和可追溯测试证据。" + "正文保留完整内容。" * 100
         record = store.upsert_record(
             source_type="memory",
@@ -55,22 +57,35 @@ def test_local_store_records_events_and_searches():
         )
 
         assert record.id.startswith("rec-")
-        bucket = hashlib.sha256(record.id.encode("utf-8")).hexdigest()[:2]
-        assert Path(record.content_path) == Path("files") / bucket / f"{record.id}.txt"
-        body_path = root / record.content_path
-        assert body_path.read_bytes() == payload.encode("utf-8")
+        # 短正文直接落 local.db，不写磁盘 txt；权限与磁盘内容由长正文用例继续守住
+        assert record.content_path == ""
+        assert list(store.files_dir.rglob("*.txt")) == []
         assert record.visibility == "private"
-        if os.name != "nt":
-            assert stat.S_IMODE(body_path.stat().st_mode) == 0o600
-            assert stat.S_IMODE(body_path.parent.stat().st_mode) == 0o700
         hits = store.search("表格", source_type="memory", visibility="private")
         assert store.search("清晰的表格", source_type="memory", visibility="shared") == []
         assert len(hits) == 1
         assert hits[0].metadata["kind"] == "preference"
         assert hits[0].id == record.id
-        assert hits[0].content_path == record.content_path
+        assert hits[0].content_path == ""
         assert hits[0].content == payload
         assert hits[0].visibility == "private"
+
+        long_payload = "长正文磁盘权限校验。" + "甲" * PREVIEW_CHARS
+        long_record = store.upsert_record(
+            source_type="memory",
+            source_id="demo-long-1",
+            title="长偏好记录",
+            content=long_payload,
+            metadata={"kind": "preference"},
+        )
+        long_sha = hashlib.sha256(long_payload.encode("utf-8")).hexdigest()
+        assert Path(long_record.content_path) == Path("files") / long_sha[:2] / f"{long_sha}.txt"
+        body_path = root / long_record.content_path
+        assert body_path.read_bytes() == long_payload.encode("utf-8")
+        if os.name != "nt":
+            assert stat.S_IMODE(body_path.stat().st_mode) == 0o600
+            assert stat.S_IMODE(body_path.parent.stat().st_mode) == 0o700
+        assert store.delete_record(long_record.id) is True
 
         stats = store.stats()
         if stats["fts5_enabled"]:
@@ -80,10 +95,10 @@ def test_local_store_records_events_and_searches():
                 ).fetchall()
                 assert [row[0] for row in rows] == [record.id]
         assert stats["record_count"] == 1
-        assert stats["event_count"] == 1
+        assert stats["event_count"] == 3  # 短正文写入、长正文写入、长正文删除
 
         events = (root / "events.jsonl").read_text(encoding="utf-8").splitlines()
-        assert len(events) == 1
+        assert len(events) == 3
         assert json.loads(events[0])["event_type"] == "record_upserted"
 
 
