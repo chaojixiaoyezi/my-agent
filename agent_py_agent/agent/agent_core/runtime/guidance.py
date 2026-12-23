@@ -189,6 +189,13 @@ def _subagent_workspace_is_empty(manager):
         method = getattr(manager, name, None)
         if name in vars(manager) or not str(getattr(getattr(method, "__func__", None), "__module__", "")).startswith("agent_py_agent.agent.subagents"):
             return False
+    persistence = getattr(manager, "persistence", None)
+    if (
+        persistence is not None
+        and callable(getattr(persistence, "workspace_has_no_subagents", None))
+        and persistence.workspace_has_no_subagents(verify_disk=False)
+    ):
+        return True
     path = Path(manager.workspace)
     try:
         if path.is_symlink():

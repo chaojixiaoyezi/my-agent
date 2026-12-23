@@ -26,6 +26,7 @@ def person_table_exports() -> tuple[TableExport, ...]:
     from ..agent.conversation.observation_index import export_observations_to_files
     from ..agent.gateway_parts.history_ledger import export_gateway_history_for_1208
     from ..agent.observability.task_call_retention import export_task_calls_sqlite_for_rollback
+    from ..agent.user_space import fr_export_fc_b as history, fr_export_fc_c as runs
     from ..agent.user_space.fr_export import export_model_usage
 
     def call_records(owner_home: Path) -> list[Path]:
@@ -41,6 +42,9 @@ def person_table_exports() -> tuple[TableExport, ...]:
         (("model_usage_events", "model_usage_legacy_retirements"), export_model_usage),
         (("gateway_history_repairs", "gateway_history_coverage", "gateway_history_coverage_revision",
           "gateway_history_facts"), export_gateway_history_for_1208),
+        (history.COLLABORATION_TABLES, lambda home: history.export_collaboration_history_index(home, home)),
+        (runs.RUN_TABLES, lambda home: runs.export_subagent_run_index(home, home)),
+        (runs.CAPACITY_TABLES, lambda home: runs.export_owner_capacity(home, home)),
     )
 
 
@@ -103,7 +107,10 @@ def _forget_projections(root: Path, scope: str, tables: Iterable[str]) -> None:
 # 函数用途: 导出一个人的全部内容，返回写回的文件。
 def export_person(owner_home: Path) -> list[Path]:
     _forget_projections(owner_home, "user", PERSON_PROJECTIONS)
-    written = [path for _tables, export in person_table_exports() for path in export(owner_home)]
+    written: list[Path] = []
+    for tables, export in person_table_exports():
+        written += export(owner_home)
+        _forget_projections(owner_home, "user", tables)
     return [*written, *kept_files.export_all(owner_home, scope="user")]
 
 
