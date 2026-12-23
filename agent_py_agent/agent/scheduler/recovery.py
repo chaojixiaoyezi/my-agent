@@ -536,6 +536,7 @@ def resolve_dead_round(repository, store, run, *, now: float) -> dict:
 
 def _interrupted_read_only_script(home, run) -> str:
     """执行中被打断、并且声明只读的脚本操作名；没有这样的脚本时是空串。"""
+    from ..assets import asset_root_lock_held
     from ..assets.script_effects import script_effects
     from ..assets.script_store import ScriptStore
 
@@ -543,6 +544,9 @@ def _interrupted_read_only_script(home, run) -> str:
     if target.get("phase") == "started":
         return target["operation"] if target["effects"] == "read_only" else ""
     if (run.get("pre_script_observation") or {}).get("status") != "started":
+        return ""
+    if asset_root_lock_held(home):
+        # 手动恢复在账本写锁内裁决，脚本库要取的正是同一把资产根锁，再取会把自己锁死；查不了就按结果未知收口。
         return ""
     return "scripts" if script_effects(ScriptStore(home).get_script(run["pre_script"])) == "read_only" else ""
 
