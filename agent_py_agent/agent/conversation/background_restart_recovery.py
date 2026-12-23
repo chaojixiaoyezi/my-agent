@@ -337,6 +337,8 @@ def _recover_ref(agent, ref: dict, runner_pid: int, request_id: str, *, checkpoi
         )
         if reason:
             return reason
+        if scheduler is not None:
+            repo.hand_round_back(authority["run_id"])
     if scheduler is not None:
         if not _matching_pending_wake(store, ref):
             return "background_wake_not_pending"

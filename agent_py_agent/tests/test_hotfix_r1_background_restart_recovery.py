@@ -158,6 +158,8 @@ def test_exited_predecessor_restores_exact_runtime_and_scheduler_generation(tmp_
     assert store.claims.acquire({"thread_id": ref["thread_id"], "task_id": ref["task_id"]})["claim_id"] != ref["claim_id"]
     retry = repo.create_attempt(authority["agent_run_id"], invocation_source="background_main_agent")
     assert retry["attempt_generation"] == ref["attempt_generation"] + 1
+    # 同一轮重来：原样重复的调用取回上一次的回执。
+    assert json.loads(repo.get_attempt(retry["attempt_id"])["metadata_json"])["restart_predecessors"] == [attempt_id]
     assert recover_background_handoff(agent, marker)["recovered"] == []
     assert repo.get_attempt(retry["attempt_id"])["status"] == "running"
 
@@ -186,6 +188,9 @@ def test_thread_wake_without_root_task_recovers_its_exact_attempt(tmp_path):
     assert recover_background_handoff(agent, marker)["recovered"]
     assert repo.get_attempt(authority["attempt_id"])["status"] == "cancelled"
     assert store.wakes.pending_one(ref["pending_wake"]) is not None
+    # 会话级后台轮的下一次执行可能是另一件工作，不能取回这一次的回执。
+    later = repo.create_attempt(authority["agent_run_id"], invocation_source="background_main_agent")
+    assert "restart_predecessors" not in json.loads(repo.get_attempt(later["attempt_id"])["metadata_json"])
 
 
 @pytest.mark.parametrize("violation, reason", [

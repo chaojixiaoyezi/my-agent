@@ -508,6 +508,8 @@ def resolve_dead_round(repository, store, run, *, now: float) -> dict:
         else:
             uncertain = (result["status"] not in {"recovered", "not_required"}
                          or repo.attempt_has_uncertain_operation_effects(result["attempt_id"]))
+        if not uncertain:
+            repo.hand_round_back(run_id)
     except (OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
         if isinstance(exc, BlockingIOError) or is_transient_sqlite_busy_error(exc):
             raise SchedulerStoreBusyError(
@@ -527,7 +529,7 @@ def resolve_dead_round(repository, store, run, *, now: float) -> dict:
         return unknown
     again = _queued_after_dead_runner(run, now=now)
     if (run.get("pre_script_observation") or {}).get("status") == "started":
-        # 先跑脚本没有启动过、或只读：重来时从脚本开始。
+        # 先跑脚本没有启动过、或只读：重来时从脚本开始。已经跑完的不再跑，同一次调用取回它的回执和输出。
         del again["pre_script_observation"]
     return again
 
