@@ -42,6 +42,7 @@ from ....io.sqlite_pool import (
     sqlite_checkout_may_wait,
 )
 from ....io.sqlite_scope import ensure_private_sqlite_birth, rebuild_damaged_projection
+from ....runtime_db.schema import RuntimeWriteFence
 from ....runtime_errors import RecoverableRuntimeError
 from ...coordination import active_creation_root, creation_guard_held, note_creation_commit
 from ...direct_parent_lifecycle import parent_wait_blocks_dispatch
@@ -485,6 +486,8 @@ class _ScopedRunConnection:
             if self._conn.in_transaction:
                 return self._conn.execute("SELECT 1")
             self._started_read_tx = True
+            if self._read_snapshot and isinstance(self._conn, RuntimeWriteFence):
+                return self._conn._connection.execute("BEGIN")
             return self._conn.execute("BEGIN")
         return self._conn.execute(sql, parameters)
 
@@ -499,7 +502,8 @@ class _ScopedRunConnection:
 
     def finish_read_snapshot(self) -> None:
         if self._started_read_tx and self._conn.in_transaction:
-            self._conn.execute("ROLLBACK")
+            raw = self._conn._connection if isinstance(self._conn, RuntimeWriteFence) else self._conn
+            raw.execute("ROLLBACK")
             self._started_read_tx = False
 
 
@@ -1447,18 +1451,10 @@ class SubagentRunIndex:
             pre_changes = pre_entry[0] if pre_entry is not None else {}
             pre_intent = pre_entry[1] if pre_entry is not None else None
             raced_actual: dict[str, tuple[int] | None] = {}
-            if immediate:
-                ctx = kept_files.transaction(self._owner_root, scope="user", durable=True)
-            else:
-                ctx = kept_files._borrow_read_connection(self._owner_root, "user", writable_hint=True)
-            with ctx as raw_conn:
-                db = _ScopedRunConnection(raw_conn, self.root_key, read_snapshot=not immediate)
+            with kept_files.transaction(self._owner_root, scope="user", durable=True) as raw_conn:
+                db = _ScopedRunConnection(raw_conn, self.root_key, read_snapshot=False)
                 before_changes = db.total_changes
-                try:
-                    yield db
-                finally:
-                    if not immediate:
-                        db.finish_read_snapshot()
+                yield db
                 wrote_index = immediate or db.total_changes != before_changes
                 changed = db.run_creation_basis_changed
                 post_changes = dict(db.owner_capacity_changes)

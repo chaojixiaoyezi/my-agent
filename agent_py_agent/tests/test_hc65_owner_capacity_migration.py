@@ -224,10 +224,14 @@ def test_rebuild_missing_project_index_keeps_legacy_active_slot(tmp_path):
 
     legacy_idx = oc.SubagentRunIndex(locator.parent.parent)
     original = legacy_idx.index_generation_id()
+    from agent_py_agent.agent.subagents.services.persistence.run_index import _RUN_ENABLED_FAMILIES
+
     with legacy_idx.connect() as db:
         rk = legacy_idx.root_key
-        for tbl in ("run_runs", "run_meta", "run_inventory", "run_inventory_state", "run_skill_reference_fingerprints"):
+        for tbl in ("run_runs", "run_meta", "run_inventory", "run_skill_reference_fingerprints"):
             db.execute(f"DELETE FROM {tbl} WHERE root_key=?", (rk,))
+        db.execute("DELETE FROM kept_families WHERE family=?", (legacy_idx._family_name,))
+    _RUN_ENABLED_FAMILIES.discard((str(legacy_idx._owner_root), legacy_idx._family_name))
 
     assert oc.owner_active_count(manager) == 1, "项目索引缺失期间保留上一代的活跃占用"
     oc.maintain_owner_capacity(manager)

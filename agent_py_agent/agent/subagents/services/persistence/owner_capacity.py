@@ -52,6 +52,7 @@ from ....io.bounded_directory import (
 )
 from ....io.sqlite_pool import nonblocking_sqlite_checkout
 from ....observability import health_metrics
+from ....runtime_db.schema import RuntimeWriteFence
 from ...coordination import (
     holds_any_creation_guard,
     subagent_creation_guard,
@@ -554,6 +555,8 @@ class _ScopedCapConnection:
             if self._conn.in_transaction:
                 return self._conn.execute("SELECT 1")
             self._started_read_tx = True
+            if self._read_snapshot and isinstance(self._conn, RuntimeWriteFence):
+                return self._conn._connection.execute("BEGIN")
             return self._conn.execute("BEGIN")
         return self._conn.execute(sql, parameters)
 
@@ -565,7 +568,8 @@ class _ScopedCapConnection:
 
     def finish_read_snapshot(self) -> None:
         if self._started_read_tx and self._conn.in_transaction:
-            self._conn.execute("ROLLBACK")
+            raw = self._conn._connection if isinstance(self._conn, RuntimeWriteFence) else self._conn
+            raw.execute("ROLLBACK")
             self._started_read_tx = False
 
 
