@@ -78,7 +78,7 @@ def test_real_create_after_mixed_legacy_migration_and_direct_terminal_write(tmp_
     _wait_for_maintenance(manager)
     assert oc.owner_active_count(manager) == 1
     assert legacy.is_file()
-    assert (sidecars / ".run-index.sqlite3").is_file()
+    assert oc.SubagentRunIndex(sidecars, read_only=True).readiness()["complete"]
     first = _create(agent, "当前项目第一条任务")
     assert first.ok, first.output
     assert oc.owner_active_count(manager) == 2
@@ -102,9 +102,9 @@ def test_invalid_legacy_inventory_stays_unknown(tmp_path):
     legacy = oc.SubagentRunIndex(invalid.parent.parent)
     oc._seed_project_capacity(projection, legacy)
     with legacy.committed() as db:
-        assert db.execute("SELECT done,error_type FROM inventory WHERE run_id='legacy-run'").fetchone() == (0, "JSONDecodeError")
+        assert tuple(db.execute("SELECT done,error_type FROM run_inventory WHERE run_id='legacy-run'").fetchone()) == (0, "JSONDecodeError")
     with projection.committed() as db:
-        assert db.execute("SELECT complete FROM projects WHERE path=?", (str(legacy.workspace),)).fetchone() == (0,)
+        assert tuple(db.execute("SELECT complete FROM cap_projects WHERE path=?", (str(legacy.workspace),)).fetchone()) == (0,)
 
     refused = _create(agent, "未知旧数据按一槽计算")
     assert refused.error_code == "SUBAGENT_CAPACITY_EXCEEDED"
@@ -222,17 +222,17 @@ def test_rebuild_missing_project_index_keeps_legacy_active_slot(tmp_path):
     _wait_for_maintenance(manager)
     assert oc.owner_active_count(manager) == 1
 
-    index = locator.parent.parent / ".run-index.sqlite3"
-    original = index.stat().st_ino
-    backup = tmp_path / "retired-index"
-    backup.mkdir()
-    for file in index.parent.glob(index.name + "*"):
-        file.rename(backup / file.name)
+    legacy_idx = oc.SubagentRunIndex(locator.parent.parent)
+    original = legacy_idx.index_generation_id()
+    with legacy_idx.connect() as db:
+        rk = legacy_idx._root_key
+        for tbl in ("run_runs", "run_meta", "run_inventory", "run_inventory_state", "run_skill_reference_fingerprints"):
+            db.execute(f"DELETE FROM {tbl} WHERE root_key=?", (rk,))
 
     assert oc.owner_active_count(manager) == 1, "项目索引缺失期间保留上一代的活跃占用"
     oc.maintain_owner_capacity(manager)
     _wait_for_maintenance(manager)
-    assert index.stat().st_ino != original
+    assert oc.SubagentRunIndex(locator.parent.parent, read_only=True).index_generation_id() != original
     assert oc.owner_active_count(manager) == 1
     assert _create(agent, "已重建旧索引且仍有名额").ok
     assert _create(agent, "重建不能漏计原运行").error_code == "SUBAGENT_CAPACITY_EXCEEDED"
@@ -263,7 +263,7 @@ def _populated_project_inventory(tmp_path, *, total):
             subagents.mkdir()
             (subagents / "existing.lock").touch()
         if number < 29:
-            legacy_paths.append(project / "subagents" / ".run-index.sqlite3")
+            legacy_paths.append(project / "subagents")
     return projects.parent / "services" / "subagent_capacity", legacy_paths
 
 
@@ -301,7 +301,7 @@ os._exit(75)
         if not oc._run_owner_capacity_maintenance(directory):
             break
     assert used_cursors[0] == durable_cursor
-    assert all(index.is_file() for index in indexes)
+    assert all(oc.SubagentRunIndex(sub_dir, read_only=True).readiness()["complete"] for sub_dir in indexes)
     agent = _agent(tmp_path, cap=4)
     _wait_for_maintenance(agent.subagents)
     assert oc.owner_active_count(agent.subagents) == 3
@@ -350,7 +350,7 @@ def test_portable_directory_inventory_uses_bounded_pages(tmp_path, monkeypatch):
     assert not oc._run_owner_capacity_maintenance(directory)
     assert len(published_sizes) >= 3 and sum(published_sizes) == 132
     assert max(published_sizes) <= oc._MIGRATION_PAGE
-    assert all(index.is_file() for index in indexes)
+    assert all(oc.SubagentRunIndex(sub_dir, read_only=True).readiness()["complete"] for sub_dir in indexes)
     agent = _agent(tmp_path, cap=4)
     _wait_for_maintenance(agent.subagents)
     assert oc.owner_active_count(agent.subagents) == 3
@@ -362,7 +362,7 @@ def test_owner_snapshot_retries_a_transient_sidecar_readback(tmp_path, monkeypat
     caps = {"owner": 1}
     reserved = oc.reserve_owner_batch(manager, count=1, run_ids=["only-slot"], caps=caps).reservation
     assert reserved is not None
-    original = oc.SubagentRunIndex.committed
+    original = oc._CapacityIndex.committed
     checks = []
 
     from contextlib import contextmanager

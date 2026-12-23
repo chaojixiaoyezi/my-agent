@@ -37,8 +37,9 @@ def _legacy_source(home, project_name="old-project"):
     _write_flat_legacy_run(project, "legacy-run", "RUNNING")
     index = oc.SubagentRunIndex(project / "subagents")
     index.prepare_inventory()
-    assert index.path.is_file()
+    assert index.coverage()["inventory_ready"] is True
     assert not oc.owner_capacity_dir(home).exists()
+    assert not oc._is_cap_family_marked(home.owner_home_dir)
     return project / "subagents"
 
 
@@ -48,21 +49,22 @@ def test_plain_workspace_without_subagents_never_creates_capacity(home):
     _maintenance(home, {})
     _wait_for_maintenance(home)
     assert not oc.owner_capacity_dir(home).exists()
+    assert not oc._is_cap_family_marked(home.owner_home_dir)
 
 
 def _assert_inventory_converges(home, source, state):
-    capacity = oc.owner_capacity_dir(home) / "capacity.sqlite3"
+    directory = oc.owner_capacity_dir(home)
     for _ in range(8):
         state = _maintenance(home, state)
         _wait_for_maintenance(home)
-        if capacity.is_file():
-            with closing(sqlite3.connect(capacity.as_uri() + "?mode=ro", uri=True)) as db:
-                row = db.execute("SELECT complete FROM projects WHERE path=?", (str(source),)).fetchone()
-                if row == (1,):
-                    occupancy = db.execute("SELECT run_id,active FROM occupancy WHERE project=?", (str(source),))
-                    assert occupancy.fetchall() == [("legacy-run", 1)]
+        if oc._is_cap_family_marked(home.owner_home_dir):
+            with oc._capacity_index(directory, read_only=True).committed() as db:
+                row = db.execute("SELECT complete FROM cap_projects WHERE path=?", (str(source),)).fetchone()
+                if row is not None and tuple(row) == (1,):
+                    occupancy = db.execute("SELECT run_id,active FROM cap_occupancy WHERE project=?", (str(source),))
+                    assert [tuple(r) for r in occupancy.fetchall()] == [("legacy-run", 1)]
                     return
-    pytest.fail(f"旧项目容量未收敛，容量库存在={capacity.exists()}，续点={state.get('capacity_source_cursor')}")
+    pytest.fail(f"旧项目容量未收敛，已标记={oc._is_cap_family_marked(home.owner_home_dir)}，续点={state.get('capacity_source_cursor')}")
 
 
 def test_old_project_with_no_owner_capacity_converges_from_maintenance(home):
@@ -94,8 +96,8 @@ def test_revocation_after_source_discovery_preserves_capacity(home, monkeypatch,
     directory = oc.owner_capacity_dir(home)
     if initialized:
         with oc._capacity_index(directory).connect() as db:
-            initial = db.execute("SELECT * FROM coverage").fetchall()
-            assert db.execute("SELECT count(*) FROM projects").fetchone() == (0,)
+            initial = [tuple(r) for r in db.execute("SELECT * FROM cap_coverage").fetchall()]
+            assert tuple(db.execute("SELECT count(*) FROM cap_projects").fetchone()) == (0,)
     host = oc.resume_owner_capacity_maintenance(home.root)
     discover = oc.owner_capacity_source_page
     found = []
@@ -113,9 +115,10 @@ def test_revocation_after_source_discovery_preserves_capacity(home, monkeypatch,
     assert found == [True]
     if initialized:
         with oc._capacity_index(directory, read_only=True).committed() as db:
-            assert db.execute("SELECT * FROM coverage").fetchall() == initial
-            assert db.execute("SELECT count(*) FROM projects").fetchone() == (0,)
+            assert [tuple(r) for r in db.execute("SELECT * FROM cap_coverage").fetchall()] == initial
+            assert tuple(db.execute("SELECT count(*) FROM cap_projects").fetchone()) == (0,)
     else:
+        assert not oc._is_cap_family_marked(home.owner_home_dir)
         assert not directory.exists()
 
 
@@ -134,11 +137,12 @@ def test_source_removed_after_discovery_never_imports_vanished_project(home, mon
     monkeypatch.setattr(oc, "owner_capacity_source_page", remove_after_read)
     _maintenance(home, {})
     _wait_for_maintenance(home)
-    database = oc.owner_capacity_dir(home) / "capacity.sqlite3"
+    directory = oc.owner_capacity_dir(home)
     if remove_workspace:
-        assert not database.parent.exists()
-    elif database.exists():
-        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
-            assert db.execute("SELECT count(*) FROM occupancy").fetchone() == (0,)
-            assert not db.execute("SELECT 1 FROM projects WHERE path=?", (str(source),)).fetchall()
+        assert not oc._is_cap_family_marked(home.owner_home_dir)
+        assert not directory.exists()
+    elif oc._is_cap_family_marked(home.owner_home_dir):
+        with oc._capacity_index(directory, read_only=True).committed() as db:
+            assert tuple(db.execute("SELECT count(*) FROM cap_occupancy").fetchone()) == (0,)
+            assert not db.execute("SELECT 1 FROM cap_projects WHERE path=?", (str(source),)).fetchall()
     assert not source.exists() and retired.with_name("retired").is_dir()
