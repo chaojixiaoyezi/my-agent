@@ -200,7 +200,8 @@ def test_global_index_keeps_healthy_tail_after_error_limit_and_oversize(tmp_path
     healthy = json.dumps({
         "owner_id": home.owner_id, "task_id": "task", "task_path": str(root), "status": "active",
     }).encode() + b"\n"
-    path.write_bytes(prefix + b"x" * 15_000 + b"\n" + healthy)
+    oversize = json.dumps({"owner_id": home.owner_id, "title": "x" * 15_000}).encode() + b"\n"
+    path.write_bytes(prefix + oversize + healthy)
     original = path.read_bytes()
     cursor, repaired = "", 0
     for turn in range(16):

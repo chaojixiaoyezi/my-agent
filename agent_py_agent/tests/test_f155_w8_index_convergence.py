@@ -1,4 +1,5 @@
 import json
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -86,22 +87,31 @@ def test_reconcile_commit_gate_rechecks_resumed_generation(tmp_path):
     assert index_rows(home.global_index_active_tasks_jsonl)[0]['status'] == 'active'
 
 
-def test_sparse_long_history_bounds_visited_work(tmp_path):
+def test_the_rows_of_other_owners_are_passed_in_blocks_and_cost_only_time(tmp_path, monkeypatch):
+    from agent_py_agent.agent.user_space import home_index_rebuild
+
     home, root = setup_workspace(tmp_path)
     path = home.global_index_active_tasks_jsonl
     path.parent.mkdir(parents=True)
-    row = dict(owner_id='local/other', task_id='task', task_path=str(root), status='active')
-    path.write_text((json.dumps(row) + '\n') * 36500)
-    report = reconcile_home_index_page(home, owner_id=home.owner_id,
-                                      budget=StorageLaneBudget(7, 4096, None))
-    # 其它 owner 的行不占本 owner 的条数上限，本页只受字节预算约束（WB-P1）。
-    assert report['items'] == 0
-    assert report['bytes'] <= 4096
-    assert json.loads(report['next_cursor'])['offset'] > 7 * len(json.dumps(row) + '\n')
-    assert report['partial'] and report['next_cursor']
-    second = reconcile_home_index_page(home, owner_id=home.owner_id, cursor=report['next_cursor'],
-                                      budget=StorageLaneBudget(7, 4096, None))
-    assert json.loads(second['next_cursor'])['offset'] > json.loads(report['next_cursor'])['offset']
+    foreign = (json.dumps(dict(owner_id='local/other', task_id='task', task_path=str(root), status='active')) + '\n') * 36500
+    mine = json.dumps(dict(owner_id=home.owner_id, task_id='task', task_path=str(root), status='active')) + '\n'
+    path.write_text(foreign + mine + foreign)
+    # 12-22：1,142 个用户每人每天把 142 MB 从头解析一遍，占满一个核；别人的行不逐行读，也不占本人的条数和字节。
+    report = reconcile_home_index_page(home, owner_id=home.owner_id, budget=StorageLaneBudget(7, 4096, None))
+    assert report['items'] == 1 and report['repaired'] == 1 and report['bytes'] <= 4096 and not report['next_cursor']
+
+    # 时间片用完也每页至少前进一块，从断点接着走，最后同样找到自己的那一行。
+    monkeypatch.setattr(home_index_rebuild, '_FOREIGN_ROWS_BLOCK_BYTES', 1 << 20)
+    cursor, repaired, offsets = '', 0, []
+    for _page in range(40):
+        report = reconcile_home_index_page(home, owner_id=home.owner_id, cursor=cursor,
+                                           budget=StorageLaneBudget(7, 4096, time.monotonic() - 1))
+        repaired += report['repaired']
+        cursor = report['next_cursor']
+        if not cursor:
+            break
+        offsets.append((json.loads(cursor)['phase'], json.loads(cursor)['offset']))
+    assert not cursor and repaired == 1 and offsets == sorted(set(offsets)) and len(offsets) > 5
 
 
 def test_rebuild_snapshot_rejects_concurrent_append(tmp_path):

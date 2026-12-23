@@ -91,7 +91,7 @@ def test_index_line_larger_than_whole_page_budget_is_skipped_across_pages(tmp_pa
     home, root = setup_workspace(tmp_path)
     good = _row(home, root)
     page_budget = len(good) + 512
-    prefix, suffix = b'{"owner_id":"', b'"}\n'
+    prefix, suffix = f'{{"owner_id": "{home.owner_id}", "title": "'.encode(), b'"}\n'
     oversized = prefix + b'x' * (3 * page_budget - len(prefix) - len(suffix)) + suffix
     assert len(oversized) == 3 * page_budget
     _write_index(home, oversized + good)
@@ -219,7 +219,7 @@ def test_index_cursor_resumes_after_same_inode_torn_tail_seal_and_truncate(tmp_p
 
     # 上页处于 discard=True 时若同 inode 被截短为空文件，也必须清除旧 discard/end 并正常结束。
     page_budget = len(good) + 512
-    oversized = b'{"owner_id":"' + b'x' * (2 * page_budget) + b'"}\n'
+    oversized = f'{{"owner_id": "{home.owner_id}", "title": "'.encode() + b'x' * (2 * page_budget) + b'"}\n'
     _write_index(home, oversized)
     discard_page = reconcile_home_index_page(
         home, owner_id=home.owner_id, budget=StorageLaneBudget(128, page_budget, None)
