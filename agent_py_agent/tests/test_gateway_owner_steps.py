@@ -2,6 +2,7 @@
 import random
 import time
 from collections import OrderedDict
+from functools import partial
 from threading import Event, current_thread
 from types import SimpleNamespace as NS
 
@@ -148,23 +149,28 @@ def test_a_folder_that_answers_at_the_moment_of_the_hand_over_does_not_end_the_l
     steps.close()
 
 
-def test_people_with_slow_folders_together_get_only_a_share_of_the_loop():
-    steps, slow = OwnerSteps(), lambda: Event().wait(0.15) or "whole"
-    hanging = Event()
-    with pytest.raises(OwnerStepLate):
-        steps.run("hangs", lambda: hanging.wait(20))
+def test_people_with_slow_folders_together_get_only_a_share_of_the_loop(monkeypatch):
+    monkeypatch.setattr(owner_steps, "OWNER_STEP_PATIENCE_SECONDS", 20)
+    steps, clock, asked = OwnerSteps(), [100.0], []
+    monkeypatch.setattr(owner_steps, "monotonic", lambda: clock[0])
+
+    def slow(name):
+        asked.append(name)
+        Event().wait(0.3)
+        clock[0] += 0.3  # 他的目录每一步要这么久
+
+    steps._late.add("hangs")
     for name in ("one", "two"):
         with pytest.raises(OwnerStepLate):  # 别人的目录还没回应，先只等 0.1 秒
-            steps.run(name, slow)
+            steps.run(name, partial(slow, name))
         _back(steps, name)
-    assert steps.run("one", slow) == "whole", "回来过的等满时间，不然一直做不完"
-    began = time.monotonic()
+    steps.run("one", partial(slow, "one"))  # 回来过的等满时间，不然一直做不完
     with pytest.raises(OwnerStepLate):
-        steps.run("two", slow)
-    assert time.monotonic() - began < 0.05, "刚为一个慢用户等过，先让给别人"
-    Event().wait(0.9)
-    assert steps.run("two", slow) == "whole"
-    hanging.set()
+        steps.run("two", partial(slow, "two"))
+    assert asked == ["one", "two", "one"], "刚为一个慢用户等过，先让给别人"
+    clock[0] += 5 * 0.3 + 0.01
+    steps.run("two", partial(slow, "two"))
+    assert asked == ["one", "two", "one", "two"]
     steps.close()
 
 
