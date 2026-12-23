@@ -246,6 +246,23 @@ def test_maintenance_pages_are_bounded_and_resume_from_the_cursor(tmp_path):
     assert sum(report["backfilled"] for report in reports) == len(events)
 
 
+def test_a_day_with_many_events_is_checked_over_one_connection(tmp_path, monkeypatch):
+    store = LocalStore(tmp_path / "local.db")
+    daily = DailyMemoryStore(tmp_path / "daily")
+    for index in range(12):
+        daily.append(DailyMemoryEvent(event_type="todo", summary=f"第 {index} 件待办", actor="user", origin="user_explicit",
+                                      created_at=f"{_DAY}T00:00:00+00:00", request_id=f"request-{index}",
+                                      message_refs=[{"thread_id": f"thread-{index}", "message_id": f"msg-{index}"}]))
+    first = DailyEventIndex(store, tmp_path / "daily").maintain()
+    opened, connect = [], store._connect
+    monkeypatch.setattr(store, "_connect", lambda: opened.append(1) or connect())
+
+    again = DailyEventIndex(store, tmp_path / "daily").maintain()
+
+    assert (first["backfilled"], again["checked"], again["backfilled"]) == (12, 12, 0)
+    assert len(opened) == 2, "一页投影行一次、一天的核对一次；不是每条经历一次"
+
+
 def test_simple_agent_wires_the_daily_index_to_the_owner_local_store(tmp_path):
     from agent_py_agent.agent.core import SimpleAgent
     from agent_py_agent.agent.settings.config import AgentConfig

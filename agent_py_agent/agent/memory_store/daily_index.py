@@ -257,11 +257,13 @@ class DailyEventIndex:
             if events is None:
                 report["unreadable"] += 1
                 continue
-            for event in events.values():
-                record = daily_event_record(self.local_store, event)
-                if not self.local_store.record_matches(record):
-                    self.local_store.upsert_record(record)
-                    report["backfilled"] += 1
+            # 一天可有几千条经历：核对共用一条连接，否则每条都要重开库并重读整个 WAL；补写在归还连接之后各走原事务。
+            with self.local_store.connection_batch():
+                records = (daily_event_record(self.local_store, event) for event in events.values())
+                stale = [record for record in records if not self.local_store.record_matches(record)]
+            for record in stale:
+                self.local_store.upsert_record(record)
+                report["backfilled"] += 1
         self._backfill_after = days[-1] if len(days) >= limit else ""
 
 
