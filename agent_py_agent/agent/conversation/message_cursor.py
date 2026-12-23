@@ -170,9 +170,14 @@ def _pass_hint(key, stamp: FileStamp) -> MessageCursor | None:
 # LLM: 共享窗口外完整stamp相同才可复用；空键还必须有empty_tail证明，显式空ID定位的EOF不能代替从头空扫。
 # 函数用途: 识别稳定且已追平的命名游标或初始空尾，不把近期写入和空ID偏移当作无新增。
 def _unchanged_end(path: Path, target: str) -> bool:
+    from .message_scan import transcript_manifest
+
     blank_target = not str(target or "").strip()
     cached = _MESSAGE_CURSORS.get(cursor_key(path, "" if blank_target else target))
-    if cached is None:
+    # 没有末尾提示时直接走读取器；它会在打开热文件前后各核一次清单。
+    if cached is None or not (cached.empty_tail or (not blank_target and cached.end == cached.stamp.size)):
+        return False
+    if transcript_manifest(path) is not None:
         return False
     # Windows 路径 ctime 是出生时间；必须以同源 FD 的真实变更时间核空尾。
     if os.name == "nt":
@@ -182,16 +187,15 @@ def _unchanged_end(path: Path, target: str) -> bool:
         stamp = file_stamp(info)
     else:
         stamp = file_stamp(path.stat())
-    return (cache_entry_trustworthy(stamp.mtime_ns) and cached.stamp == stamp
-            and (cached.empty_tail or (not blank_target and cached.end == stamp.size)))
+    return cache_entry_trustworthy(stamp.mtime_ns) and cached.stamp == stamp
 
 
 # LLM: 初始空游标复用共享零位图作扫描起点；正limit/empty_tail和同fd首末stamp规则不变，不改变坏行处理。
 # 函数用途: 有界读取原消息尾部；已证从头空扫的稳定线程零打开，零预算不冒充扫描完成。
 def read_after_rows(path: Path, target: str, limit: int):
-    from .message_scan import TranscriptReader, transcript_manifest
+    from .message_scan import TranscriptReader
 
-    if (str(target or "").strip() or limit > 0) and transcript_manifest(path) is None and _unchanged_end(path, target):
+    if (str(target or "").strip() or limit > 0) and _unchanged_end(path, target):
         return [], []
     with TranscriptReader(path) as reader:
         cursor = _locate_in_transcript(reader, target) if str(target or '').strip() else None

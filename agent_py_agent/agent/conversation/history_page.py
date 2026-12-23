@@ -55,13 +55,15 @@ def read_conversation_history_page(
         if not path.exists() and before in (None, 0) and transcript_manifest(path) is None:
             return ConversationHistoryPage()
         with TranscriptReader(path, read_budget=read_budget) as handle:
-            size = handle.seek(0, 2)
-            end = complete_jsonl_end(handle, size) if before is None else int(before)
-            if end < 0 or end > size:
+            # 读取器已在同一快照上找到完整 LF 尾界，不必为首页重扫最后一块。
+            end = handle.complete_end if before is None else int(before)
+            if end < 0 or end > handle.end:
                 raise ValueError("history cursor outside transcript")
-            if end:
-                handle.seek(end - 1)
-                if handle.read(1) != b"\n":
+            if end and not _ends_in_lf(handle, end):
+                # 默认页仍能找到上一个完整行；调用方指定的游标则不能挪动。
+                if before is None:
+                    end = complete_jsonl_end(handle, end)
+                if before is not None or (end and not _ends_in_lf(handle, end)):
                     raise ValueError("history cursor must be a complete row boundary")
             selected: list[MessageLogEntry] = []
             start, oldest_group = end, ""
@@ -105,3 +107,8 @@ def _rows_backward(handle: BinaryIO, end: int) -> Iterator[tuple[int, bytes]]:
         pending = parts[0]
     if pending.strip():
         yield 0, pending
+
+
+def _ends_in_lf(handle: BinaryIO, end: int) -> bool:
+    handle.seek(end - 1)
+    return handle.read(1) == b"\n"
