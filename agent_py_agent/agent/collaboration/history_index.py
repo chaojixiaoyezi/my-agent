@@ -664,7 +664,7 @@ class CollaborationHistoryIndex:
             complete = db.execute("SELECT value FROM meta WHERE key='handoffs_complete'").fetchone()
             dirty = db.execute("SELECT case_id FROM handoff_sources WHERE signature IS NULL "
                                "ORDER BY case_id LIMIT ?", (self.PAGE_SIZE,)).fetchall()
-        return complete == ("1",), [row[0] for row in dirty]
+        return complete is not None and complete[0] == "1", [row[0] for row in dirty]
 
     def complete_handoffs(self):
         with self.connect() as db:
@@ -734,7 +734,7 @@ class CollaborationHistoryIndex:
                 if case_id is None:
                     complete = db.execute("SELECT value FROM meta WHERE key='handoffs_complete'").fetchone()
                     dirty = db.execute("SELECT 1 FROM handoff_sources WHERE signature IS NULL LIMIT 1").fetchone()
-                    if complete != ("1",) or dirty:
+                    if complete is None or complete[0] != "1" or dirty:
                         raise HandoffCoverageError("全局覆盖尚未提交")
                 else:
                     parts = ("handoff_items", case_id + ".jsonl")
@@ -1170,7 +1170,8 @@ class CollaborationHistoryIndex:
             f"WHERE c.status='open' {boundary} ORDER BY c.created,c.case_id LIMIT ?",
             (*(after or ()), limit),
         ).fetchall())
-        partial = db.execute("SELECT value FROM meta WHERE key='cases_complete'").fetchone() != ("1",)
+        comp_row = db.execute("SELECT value FROM meta WHERE key='cases_complete'").fetchone()
+        partial = comp_row is None or comp_row[0] != "1"
         dirty = db.execute("SELECT 1 FROM dirty LIMIT 1").fetchone() is not None
         return cursor, raw_rows, partial, dirty
 
@@ -1413,7 +1414,7 @@ class CollaborationHistoryIndex:
                     return True
                 return False
             row = db.execute("SELECT published FROM dirty WHERE case_id=?", (case_id,)).fetchone()
-            if row == (0,) and not db.execute("SELECT 1 FROM cases WHERE case_id=?", (case_id,)).fetchone():
+            if row is not None and row[0] == 0 and not db.execute("SELECT 1 FROM cases WHERE case_id=?", (case_id,)).fetchone():
                 db.execute("DELETE FROM dirty WHERE case_id=?", (case_id,))
                 return True
             return False

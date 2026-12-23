@@ -231,7 +231,7 @@ def _ensure_runtime_meta_in_tx(conn: sqlite3.Connection, root_key: str, workspac
     schema_row = conn.execute(
         "SELECT value FROM run_meta WHERE root_key=? AND key='schema'", (root_key,),
     ).fetchone()
-    if schema_row != (_RUN_INDEX_SCHEMA_GENERATION,):
+    if schema_row is None or schema_row[0] != _RUN_INDEX_SCHEMA_GENERATION:
         has_runs = conn.execute("SELECT 1 FROM run_runs WHERE root_key=? LIMIT 1", (root_key,)).fetchone() is not None
         legacy = has_runs or _has_legacy_subagent_dirs(workspace)
         conn.executemany(
@@ -249,9 +249,10 @@ def _ensure_runtime_meta_in_tx(conn: sqlite3.Connection, root_key: str, workspac
         "SELECT value FROM run_meta WHERE root_key=? AND key='stop_projection_revision'", (root_key,),
     ).fetchone()
     has_runs = conn.execute("SELECT 1 FROM run_runs WHERE root_key=? LIMIT 1", (root_key,)).fetchone() is not None
-    complete = conn.execute(
+    complete_row = conn.execute(
         "SELECT value FROM run_meta WHERE root_key=? AND key='complete'", (root_key,),
-    ).fetchone() == (1,)
+    ).fetchone()
+    complete = complete_row is not None and complete_row[0] == 1
     if had_rev is None:
         if has_runs:
             conn.execute("INSERT OR REPLACE INTO run_meta(root_key,key,value) VALUES (?,'stop_index_ready',0)", (root_key,))
@@ -602,13 +603,15 @@ class _RunIndexPool(PooledSqlite):
         if not self._check_meta:
             return True
         if self._check_stop_index:
-            return db.execute(
+            row = db.execute(
                 "SELECT count(*) FROM meta WHERE key IN "
                 "('current_membership_revision','skill_reference_revision','stop_index_ready','stop_projection_revision','capacity_outbox_ready','index_generation_id')"
-            ).fetchone() == (6,)
-        return db.execute(
+            ).fetchone()
+            return row is not None and row[0] == 6
+        row = db.execute(
             "SELECT count(*) FROM meta WHERE key IN ('current_membership_revision','skill_reference_revision')"
-        ).fetchone() == (2,)
+        ).fetchone()
+        return row is not None and row[0] == 2
 
     def _initialize(self, db):
         # 只有实际安装或迁移会推进整个路径的池代次。
@@ -724,7 +727,8 @@ class SubagentRunIndex:
             db.execute("BEGIN")
             if getattr(db, "uses_runtime_db", False):
                 rk = db.root_key
-                if db.execute("SELECT value FROM run_meta WHERE root_key=? AND key='complete'", (rk,)).fetchone() != (1,):
+                comp = db.execute("SELECT value FROM run_meta WHERE root_key=? AND key='complete'", (rk,)).fetchone()
+                if comp is None or comp[0] != 1:
                     return "incomplete"
                 if not self._is_stop_index_ready(db):
                     return "incomplete"
@@ -735,7 +739,8 @@ class SubagentRunIndex:
                 ):
                     return "non_empty"
                 return f"empty:{self._membership_revision(db)}"
-            if db.execute("SELECT value FROM meta WHERE key='complete'").fetchone() != (1,):
+            comp = db.execute("SELECT value FROM meta WHERE key='complete'").fetchone()
+            if comp is None or comp[0] != 1:
                 return "incomplete"
             if not self._is_stop_index_ready(db):
                 return "incomplete"
@@ -960,8 +965,9 @@ class SubagentRunIndex:
                 db.execute("DELETE FROM run_stop_dirty_runs WHERE root_key=? AND run_id=? AND dirty_rev=?", (rk, run_id, exact_rev))
             elif max_rev is not None:
                 db.execute("DELETE FROM run_stop_dirty_runs WHERE root_key=? AND run_id=? AND dirty_rev<=?", (rk, run_id, max_rev))
+            ready_row = db.execute("SELECT value FROM run_meta WHERE root_key=? AND key='stop_index_ready'", (rk,)).fetchone()
             if (
-                db.execute("SELECT value FROM run_meta WHERE root_key=? AND key='stop_index_ready'", (rk,)).fetchone() == (1,)
+                ready_row is not None and ready_row[0] == 1
                 and db.execute("SELECT 1 FROM run_stop_dirty_runs WHERE root_key=? LIMIT 1", (rk,)).fetchone() is None
                 and db.execute("SELECT 1 FROM run_stop_index_backfill WHERE root_key=?", (rk,)).fetchone() is None
             ):
@@ -976,8 +982,9 @@ class SubagentRunIndex:
             db.execute("DELETE FROM stop_dirty_runs WHERE run_id=? AND dirty_rev=?", (run_id, exact_rev))
         elif max_rev is not None:
             db.execute("DELETE FROM stop_dirty_runs WHERE run_id=? AND dirty_rev<=?", (run_id, max_rev))
+        ready_row = db.execute("SELECT value FROM meta WHERE key='stop_index_ready'").fetchone()
         if (
-            db.execute("SELECT value FROM meta WHERE key='stop_index_ready'").fetchone() == (1,)
+            ready_row is not None and ready_row[0] == 1
             and db.execute("SELECT 1 FROM stop_dirty_runs LIMIT 1").fetchone() is None
             and db.execute("SELECT 1 FROM stop_index_backfill WHERE id=1").fetchone() is None
         ):
@@ -993,7 +1000,8 @@ class SubagentRunIndex:
             rk = db.root_key
             db.execute("INSERT OR IGNORE INTO run_meta(root_key,key,value) VALUES (?,'stop_dirty_seq',1)", (rk,))
             dirty_exists = db.execute("SELECT 1 FROM run_stop_dirty_runs WHERE root_key=? LIMIT 1", (rk,)).fetchone() is not None
-            if dirty_exists and db.execute("SELECT value FROM run_meta WHERE root_key=? AND key='stop_index_ready'", (rk,)).fetchone() != (0,):
+            ready_row = db.execute("SELECT value FROM run_meta WHERE root_key=? AND key='stop_index_ready'", (rk,)).fetchone()
+            if dirty_exists and (ready_row is None or ready_row[0] != 0):
                 db.execute("INSERT OR REPLACE INTO run_meta(root_key,key,value) VALUES (?,'stop_index_ready',0)", (rk,))
                 return True
             return False
@@ -1023,7 +1031,8 @@ class SubagentRunIndex:
         for ddl in cls._STOP_PROJECTION_DDL:
             db.execute(ddl)
         has_runs = db.execute("SELECT 1 FROM runs LIMIT 1").fetchone() is not None
-        complete = db.execute("SELECT value FROM meta WHERE key='complete'").fetchone() == (1,)
+        comp_row = db.execute("SELECT value FROM meta WHERE key='complete'").fetchone()
+        complete = comp_row is not None and comp_row[0] == 1
         dirty_exists = db.execute("SELECT 1 FROM stop_dirty_runs LIMIT 1").fetchone() is not None
         changed = (not had_table) or (not had_dirty_table) or (had_rev is None) or trigger_upgraded
 
@@ -1048,15 +1057,16 @@ class SubagentRunIndex:
                 db.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('stop_index_ready', ?)", (int(complete),))
             changed = True
         elif (
-            existing_ready == (0,)
+            existing_ready[0] == 0
             and has_runs
-            and had_rev == (0,)
+            and had_rev[0] == 0
             and db.execute("SELECT 1 FROM stop_index_backfill WHERE id=1").fetchone() is None
         ):
             db.execute("INSERT OR IGNORE INTO stop_index_backfill(id,after_run_id,had_errors) VALUES (1,'',0)")
             changed = True
 
-        if dirty_exists and db.execute("SELECT value FROM meta WHERE key='stop_index_ready'").fetchone() != (0,):
+        ready_row = db.execute("SELECT value FROM meta WHERE key='stop_index_ready'").fetchone()
+        if dirty_exists and (ready_row is None or ready_row[0] != 0):
             db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES ('stop_index_ready', 0)")
             changed = True
 
@@ -1531,7 +1541,8 @@ class SubagentRunIndex:
         except SubagentRunIndexUnavailable:
             _PRE_STAGED_CAPACITY.prune_epoch = None
             return {}
-        if (prev == (1,) and active == 0) or (prev != (1,) and active == 1):
+        prev_active = prev is not None and prev[0] == 1
+        if (prev_active and active == 0) or (not prev_active and active == 1):
             return {run_id: (active,)}
         _PRE_STAGED_CAPACITY.prune_epoch = None
         return {}
@@ -1595,14 +1606,14 @@ class SubagentRunIndex:
                         "INSERT INTO run_owner_capacity_binding(root_key,directory) VALUES (?,?)",
                         (db.root_key, directory),
                     )
-                elif previous != (directory,):
+                elif previous[0] != directory:
                     raise SubagentRunIndexUnavailable("project capacity owner binding changed")
                 return
             db.execute("CREATE TABLE IF NOT EXISTS owner_capacity_binding (directory TEXT NOT NULL)")
             previous = db.execute("SELECT directory FROM owner_capacity_binding").fetchone()
             if previous is None:
                 db.execute("INSERT INTO owner_capacity_binding VALUES (?)", (directory,))
-            elif previous != (directory,):
+            elif previous[0] != directory:
                 raise SubagentRunIndexUnavailable("project capacity owner binding changed")
 
     @contextmanager
@@ -1877,7 +1888,7 @@ class SubagentRunIndex:
                     "SELECT active, audit_epoch, pending FROM runs WHERE run_id=?",
                     (run_id,),
                 ).fetchone()
-                if row != (active, epoch, 0):
+                if row is None or tuple(row) != (active, epoch, 0):
                     return False
                 if db.execute("SELECT 1 FROM pending_commits WHERE run_id=?", (run_id,)).fetchone() is not None:
                     return False
@@ -2149,7 +2160,8 @@ class SubagentRunIndex:
                 projection.reusable,
             )
         db.execute("DELETE FROM pending_commits WHERE run_id=?", (run_id,))
-        if (previous_active == (1,) and active == 0) or (previous_active != (1,) and active == 1):
+        prev_is_active = previous_active is not None and previous_active[0] == 1
+        if (prev_is_active and active == 0) or (not prev_is_active and active == 1):
             self._record_capacity_change(db, run_id)
         if before is not None and before != self._creation_basis(db, run_id):
             db.run_creation_basis_changed = True
@@ -2267,7 +2279,8 @@ class SubagentRunIndex:
             if (tuple(row) if row is not None else None) != (1,):
                 raise SubagentRunIndexUnavailable("subagent run index coverage is partial")
             return
-        if db.execute("SELECT value FROM meta WHERE key='complete'").fetchone() != (1,):
+        comp_row = db.execute("SELECT value FROM meta WHERE key='complete'").fetchone()
+        if comp_row is None or comp_row[0] != 1:
             raise SubagentRunIndexUnavailable("subagent run index coverage is partial")
 
     def _require_complete(self, db) -> None:
@@ -2376,7 +2389,7 @@ class SubagentRunIndex:
                 return {"complete": (tuple(complete) if complete is not None else None) == (1,), "pending": bool(pending)}
             complete = db.execute("SELECT value FROM meta WHERE key='complete'").fetchone()
             pending = db.execute("SELECT 1 FROM runs WHERE pending=1 LIMIT 1").fetchone()
-            return {"complete": complete == (1,), "pending": bool(pending)}
+            return {"complete": complete is not None and complete[0] == 1, "pending": bool(pending)}
 
     def stop_readiness(self) -> dict[str, bool]:
         """核对基础覆盖、未结提交与停止未结责任索引的就绪状态，不改变 readiness() 原字段集。"""
@@ -2398,7 +2411,7 @@ class SubagentRunIndex:
             pending = db.execute("SELECT 1 FROM runs WHERE pending=1 LIMIT 1").fetchone()
             stop_ready = self._is_stop_index_ready(db)
             return {
-                "complete": complete == (1,),
+                "complete": complete is not None and complete[0] == 1,
                 "pending": bool(pending),
                 "stop_ready": stop_ready,
             }
@@ -3867,7 +3880,8 @@ class SubagentRunIndex:
                 else:
                     has_backfill = db.execute("SELECT 1 FROM stop_index_backfill WHERE id=1").fetchone() is not None
                     dirty_remaining = db.execute("SELECT count(*) FROM stop_dirty_runs").fetchone()[0]
-                    complete_ok = db.execute("SELECT value FROM meta WHERE key='complete'").fetchone() == (1,)
+                    comp_row = db.execute("SELECT value FROM meta WHERE key='complete'").fetchone()
+                    complete_ok = comp_row is not None and comp_row[0] == 1
                     if not has_backfill and dirty_remaining == 0 and not had_errors and complete_ok:
                         seq = self._stop_dirty_seq(db)
                         db.execute("INSERT OR REPLACE INTO meta VALUES ('stop_index_ready',1)")
@@ -4071,7 +4085,7 @@ class SubagentRunIndex:
                         db.run_creation_basis_changed = True
                 else:
                     ready = db.execute("SELECT value FROM meta WHERE key='inventory_ready'").fetchone()
-                    if ready != (1,) or db.execute("SELECT 1 FROM runs WHERE pending=1 LIMIT 1").fetchone():
+                    if ready is None or ready[0] != 1 or db.execute("SELECT 1 FROM runs WHERE pending=1 LIMIT 1").fetchone():
                         return 0
                     if prepared is not None:
                         if not db.execute("UPDATE inventory SET done=?,error_type=? WHERE seq=? AND run_id=? AND done=0",

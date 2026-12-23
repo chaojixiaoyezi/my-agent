@@ -827,14 +827,16 @@ class _CapacityIndex(SubagentRunIndex):
 
     @staticmethod
     def schema_current(db):
-        return db.execute("PRAGMA user_version").fetchone() == (4,)
+        row = db.execute("PRAGMA user_version").fetchone()
+        return row is not None and row[0] == 4
 
     def _runtime_schema_current(self, db):
         if self.read_only:
             return True
-        if db.execute(
+        row = db.execute(
             "SELECT count(*) FROM pragma_table_info('projects') WHERE name IN ('prune_epoch','pruned_version_floor')",
-        ).fetchone() != (2,):
+        ).fetchone()
+        if row is None or row[0] != 2:
             return False
         if db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'",
@@ -1415,8 +1417,9 @@ def _settle_run_intent(db, project, generation, run_id, token, row):
             if confirmed is not None:
                 confirmed[run_id] = version
         return
-    if db.execute("SELECT generation,intent FROM occupancy WHERE project=? AND run_id=?",
-                  (project, run_id)).fetchone() == (generation, token):
+    existing_intent = db.execute("SELECT generation,intent FROM occupancy WHERE project=? AND run_id=?",
+                                 (project, run_id)).fetchone()
+    if existing_intent is not None and tuple(existing_intent) == (generation, token):
         _set_run_occupancy(db, project, generation, run_id, row)
 
 
@@ -1485,7 +1488,7 @@ def _read_reservation_settlement_evidence(directory, local, workspace, generatio
             for run_id in remaining:
                 run_row = db.execute("SELECT active,pending FROM runs WHERE run_id=?", (run_id,)).fetchone()
                 pending_row = db.execute("SELECT 1 FROM pending_commits WHERE run_id=?", (run_id,)).fetchone()
-                if run_row == (0, 0) and pending_row is None:
+                if run_row is not None and tuple(run_row) == (0, 0) and pending_row is None:
                     settled.add(run_id)
                 elif run_row is not None or pending_row is not None:
                     in_flight.add(run_id)
@@ -1512,7 +1515,8 @@ def _require_owner_coverage(db, required_project=None, *, publication=False):
             raise OwnerCapacityUnavailable("本项目的容量索引代次已变化，请等待库存维护核实")
         if publication and registered[1] != 1:
             raise OwnerCapacityUnavailable("本项目的发表库存未核实，请保留预留并等待维护")
-    if db.execute("SELECT complete FROM coverage").fetchone() != (1,):
+    cov_row = db.execute("SELECT complete FROM coverage").fetchone()
+    if cov_row is None or cov_row[0] != 1:
         raise OwnerCapacityUnavailable(
             "owner 子代理项目清单迁移未完成，请等待维护核实项目库存后再试"
         )
@@ -1927,7 +1931,7 @@ def _reconcile_prior_generation_occupancy_in_tx(
                 deleted_orphaned_intents.append(run_id)
             reconciled += 1
             continue
-        if run_row == (0, 0) and not in_pending:
+        if run_row is not None and tuple(run_row) == (0, 0) and not in_pending:
             # 本代运行索引已证明该 run 结项且非未决提交：结清旧代占位（version 重置为 0，留待正常更新）。
             db.execute(
                 "UPDATE occupancy SET active=0,generation=?,intent=NULL,version=0,intent_pid=0,intent_at=0,"
@@ -2159,19 +2163,21 @@ def _seed_project_capacity_impl(projection, index, *, project: str, _recheck_dep
                     continue
                 run_row = local_intent_runs.get(run_id)
                 if run_row is not None:
-                    if db.execute(
+                    occ_row = db.execute(
                         "SELECT generation,intent FROM occupancy WHERE project=? AND run_id=?",
                         (project, run_id),
-                    ).fetchone() == (generation, token):
+                    ).fetchone()
+                    if occ_row is not None and tuple(occ_row) == (generation, token):
                         _set_run_occupancy(db, project, generation, run_id, run_row, now=now)
                     continue
                 if _is_in_flight_pre_stage(project, run_id, token, intent_pid, intent_at, now):
                     preserved_in_flight += 1
                     continue
-                if db.execute(
+                occ_row = db.execute(
                     "SELECT generation,intent FROM occupancy WHERE project=? AND run_id=?",
                     (project, run_id),
-                ).fetchone() == (generation, token):
+                ).fetchone()
+                if occ_row is not None and tuple(occ_row) == (generation, token):
                     _set_run_occupancy(db, project, generation, run_id, None, now=now)
                     deleted_orphaned_intents.append(run_id)
 
@@ -2403,7 +2409,8 @@ def initialize_owner_capacity(service):
     try:
         projection = _capacity_index(directory)
         with projection.committed() as db:
-            discovered = db.execute("SELECT complete FROM coverage").fetchone() == (1,)
+            cov_row = db.execute("SELECT complete FROM coverage").fetchone()
+            discovered = cov_row is not None and cov_row[0] == 1
             registered = db.execute("SELECT generation,complete FROM projects WHERE path=?",
                                     (_workspace_key(service.workspace),)).fetchone()
             incomplete = db.execute("SELECT 1 FROM projects WHERE complete=0 LIMIT 1").fetchone()
@@ -2412,7 +2419,8 @@ def initialize_owner_capacity(service):
         has_expired = _has_expired_reservations(directory, min_expires_at=1_000_000_000.0)
         if (
             discovered
-            and registered == (_index_generation(service.run_index), 1)
+            and registered is not None
+            and tuple(registered) == (_index_generation(service.run_index), 1)
             and not incomplete
             and not intents
             and not has_outbox
@@ -3696,7 +3704,8 @@ def _reservation_creator_gone(row):
 
 def _missing_reservation_evidence(db, workspace, generation, run_ids):
     _require_owner_coverage(db, publication=True)
-    if db.execute("SELECT generation FROM projects WHERE path=?", (workspace,)).fetchone() != (generation,):
+    gen_row = db.execute("SELECT generation FROM projects WHERE path=?", (workspace,)).fetchone()
+    if gen_row is None or gen_row[0] != generation:
         return None
     known, unresolved = set(), set()
     for run_id in run_ids:
@@ -3704,7 +3713,7 @@ def _missing_reservation_evidence(db, workspace, generation, run_ids):
             "SELECT generation,intent FROM occupancy WHERE project=? AND run_id=?",
             (workspace, run_id),
         ).fetchone()
-        if publication == (generation, None):
+        if publication is not None and tuple(publication) == (generation, None):
             known.add(run_id)
         elif publication is not None:
             # 暂存发表或其他代次仍有精确 run 记录，保留相应预留。
@@ -3873,7 +3882,8 @@ def reserve_owner_batch(manager: object, *, count: int, run_ids: list[str], caps
                     "project_generation": project_generation,
                     "creator_domain": creator_domain, "creator_start_time": creator_start_time,
                 }
-                if db.execute("SELECT complete FROM projects WHERE path=?", (own,)).fetchone() == (1,):
+                own_complete = db.execute("SELECT complete FROM projects WHERE path=?", (own,)).fetchone()
+                if own_complete is not None and own_complete[0] == 1:
                     # 项目消失后巡检会撤销当下覆盖。此前完整的同代投影仍能证明本批 ID 的发表状态。
                     ledger["reservations"][reservation.reservation_id]["publication_basis"] = (
                         projection.capacity_generation_id(db)
