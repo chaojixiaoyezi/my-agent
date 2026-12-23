@@ -1824,12 +1824,14 @@ class _SchedulerRunOperations:
                 return None
             return run
 
-    def _restart_handoff_run_safe(self, store, run, *, delivery_only=False) -> bool:
+    def _restart_handoff_run_safe(self, store, run, *, delivery_only=False, own_claim=False) -> bool:
         # 只有原后台模型或未开工的领取可由此协议续接；原业务运行和未知运输留给原处置路径。
         if (run.get("cancel_requested_at") or run.get("pending_effects")
                 or run.get("reexecutable") is False and not delivery_only):
             return False
-        if run["status"] == "running" and (run.get("execution_target") or not run.get("use_llm", True)):
+        # 原领取者自己交回时，目标的开工事实先于调用落盘，还没开工就没有业务在跑；重启续接仍走原处置路径。
+        unstarted = own_claim and (run.get("target_start") or {}).get("phase") == "not_started"
+        if run["status"] == "running" and not unstarted and (run.get("execution_target") or not run.get("use_llm", True)):
             return False
         job, _error = self._parse_job(store["jobs"].get(run["job_id"]))
         if job is None:
@@ -2117,7 +2119,7 @@ class _SchedulerRunOperations:
             if delivery_only and (expected_claim is None or run["status"] != "claimed" or not run.get("started_at")):
                 return False
             if (expected_claim is not None and not retired and run.get("started_at")
-                    and not self._restart_handoff_run_safe(store, run, delivery_only=delivery_only)):
+                    and not self._restart_handoff_run_safe(store, run, delivery_only=delivery_only, own_claim=True)):
                 return False
             # 只在原领取归还事务消耗心跳重试，普通让行、续租和换代均不计数。
             waiting = retired or bool(run.get("cancel_requested_at") and run.get("cancel_initiated_by") != "system")

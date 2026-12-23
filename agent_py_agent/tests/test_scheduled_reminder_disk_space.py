@@ -1,6 +1,7 @@
 """磁盘空间错误只用 OSError 模拟，不外发；保留原到期信号、首次内容和不确定边界。"""
 import errno
 import time
+from contextlib import suppress
 from datetime import datetime, timezone
 
 import pytest
@@ -12,16 +13,17 @@ from agent_py_agent.agent.conversation import (
 )
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.scheduler.monitor_attention import apply_attention
+from agent_py_agent.agent.scheduler.monitor_state import MonitorAssetChange
 from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.tests import test_monitor_reach_scripts as scripts
 from agent_py_agent.tests.test_scheduler_quota_settle import _NoticeDelivery
 from agent_py_agent.tests.test_scheduler_runtime import _Backend
 
+make = scripts.make
 
-@pytest.mark.parametrize("kind", ["at", "every"])
-@pytest.mark.parametrize("stage", ["bind", "start"])
-def test_due_disk_full_before_running_uses_the_original_wake(tmp_path, monkeypatch, kind, stage):
-    now = [1_800_000_000.]
+
+def _reminder(tmp_path, monkeypatch, kind, now):
     monkeypatch.setattr(time, "time", lambda: now[0])
     monkeypatch.setattr(description_backfill_pass, "backfill_settings", lambda _agent: (False, 0))
     agent = SimpleAgent(AgentConfig(enable_tools=False, memory_path="memory.jsonl", orphan_supervision_interval_seconds=0),
@@ -43,7 +45,72 @@ def test_due_disk_full_before_running_uses_the_original_wake(tmp_path, monkeypat
         source_request_id="fixture-reminder", now=now[0] - 60))
     runtime = BackgroundMainAgentRuntime(agent=agent, store=store, channels=delivery)
     scheduler = BackgroundMainAgentScheduler({"runtime": runtime, "store": store, "scheduler_service": agent.scheduler_service})
-    start_attempts = []
+    return agent, scheduler, delivery
+
+
+def test_a_one_time_reminder_survives_a_disk_that_stays_full_while_it_is_claimed(tmp_path, monkeypatch):
+    now = [1_800_000_000.]
+    agent, scheduler, delivery = _reminder(tmp_path, monkeypatch, "at", now)
+    repo, claim, refused = agent.scheduler_repository, agent.scheduler_repository.claim_run, []
+
+    def claim_run(*args, **kwargs):
+        if len(refused) < 8:  # 同因计数失败满 5 次就会结案，写满时一次也不能算。
+            refused.append(now[0])
+            raise OSError(errno.ENOSPC, "synthetic claim write")
+        return claim(*args, **kwargs)
+
+    monkeypatch.setattr(repo, "claim_run", claim_run)
+    for _ in range(60):
+        with suppress(OSError):
+            scheduler.tick(now=now[0])
+        now[0] += 60
+    rows, errors = repo.history(limit=10)
+    assert not errors and len(refused) == 8 and [row["status"] for row in rows] == ["done"]
+    assert delivery.contents == ["已按计划完成。"] and agent.conversation_store.wakes.pending(limit=0) == []
+
+
+@pytest.mark.parametrize("owner", scripts.SCRIPT_OWNERS)
+@pytest.mark.parametrize("ledger", ["takes_it_back", "refuses"])
+def test_a_one_time_script_that_had_not_started_is_not_left_running(make, monkeypatch, owner, ledger):
+    case, regular = make(owner, {"finding": "库存只剩 3 件"})
+    now, repo = [950.], case.repo
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    job, _ = repo.create_job(SchedulerJobCreateRequest(name="一次盘点", prompt="一次盘点", thread_id=case.source.thread_id,
+        source_thread_id=case.source.thread_id, now=900., delivery=case.delivery,
+        schedule={"kind": "at", "at": datetime.fromtimestamp(now[0], timezone.utc).isoformat(), "timezone": "UTC"},
+        execution_target=regular["execution_target"], asset_change=MonitorAssetChange(description="合成一次盘点"),
+        creator={"local": True} if owner == "tui-admin" else {"channel": "feishu", "actor_id": "ou_creator"}))
+    start, release, starts = repo.record_target_start, repo.release_run_claim, []
+
+    def record_start(*args):
+        starts.append(args[0])
+        if len(starts) == 1:
+            raise OSError(errno.ENOSPC, "synthetic start write")
+        return start(*args)
+
+    monkeypatch.setattr(repo, "record_target_start", record_start)
+    if ledger == "refuses":
+        monkeypatch.setattr(repo, "release_run_claim", lambda *args, **kwargs: "expected_claim" not in kwargs and release(*args, **kwargs))
+    for later in (31., 5., 0.):  # 写不下之后隔 30 秒再领；另一个监控 1000 秒才到期，不进这几拍。
+        case.agent.scheduler_service.enqueue_ready_runs(now=now[0])
+        case.scheduler.tick(now=now[0])
+        now[0] += later
+    case.senders.settle()
+    (row,), errors = repo.history(job_id=job["job_id"], limit=10)
+    assert not errors and job["job_id"] not in repo.active_runs_by_job()[0]
+    if ledger == "refuses":
+        assert (row["status"], row["error_code"]) == ("failed", "SCHEDULER_DISK_FULL") and len(starts) == 1
+    else:
+        assert row["status"] == "done" and starts == [row["run_id"]] * 2
+        assert [text for text in case.transport.texts() if "库存只剩 3 件" in text] != []
+
+
+@pytest.mark.parametrize("kind", ["at", "every"])
+@pytest.mark.parametrize("stage", ["bind", "start"])
+def test_due_disk_full_before_running_uses_the_original_wake(tmp_path, monkeypatch, kind, stage):
+    now = [1_800_000_000.]
+    agent, scheduler, delivery = _reminder(tmp_path, monkeypatch, kind, now)
+    store, repo, start_attempts = agent.conversation_store, agent.scheduler_repository, []
 
     def first_write(run_id):
         start_attempts.append(run_id)

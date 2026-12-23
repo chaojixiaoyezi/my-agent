@@ -15,7 +15,13 @@ from agent_py_agent.agent.runtime_db import executor_liveness
 from agent_py_agent.agent.subagents.manager import SubAgentManager
 from agent_py_agent.agent.subagents.manager_runner_result_payload import RecordRunnerResultParams
 from agent_py_agent.agent.subagents.services.executor_recovery import recover_exited_runner
-from agent_py_agent.tests.test_dispatch_liveness_and_revive import _wakes_for_attempt
+from agent_py_agent.agent.subagents.services.runner_result_service import (
+    recover_unwritten_runner_results,
+)
+from agent_py_agent.tests.test_dispatch_liveness_and_revive import (
+    _recover_closeouts,
+    _wakes_for_attempt,
+)
 from agent_py_agent.tests.test_executor_exit_recovery import _running
 
 
@@ -72,6 +78,44 @@ def test_original_result_after_two_full_writes_wakes_once(tmp_path, monkeypatch,
     assert wake["metadata"]["task_id"] == task.id
     assert wake["metadata"]["completion_message"] == original.response
     assert not executor_liveness.unwritten_attempts(manager.workspace)
+
+
+def test_a_full_disk_after_the_final_state_was_saved_still_wakes_the_parent_once(tmp_path, monkeypatch):
+    manager, task, attempt, _ = _running(tmp_path)
+    original, save, final = _original(task, attempt, True), manager.save, []
+
+    def save_task(current):
+        final.append(current.status == original.status)
+        if sum(final) == 2:  # 终态与收口事实已经落盘，之后的清账写不下。
+            raise OSError(errno.ENOSPC, "synthetic closeout write")
+        return save(current)
+
+    monkeypatch.setattr(manager, "save", save_task)
+    with executor_liveness.attempt_executor(manager.runtime_db, task.id, attempt):
+        with pytest.raises(RuntimeError) as error:
+            manager.runner_result.record_runner_result(original)
+    assert error.value.error_code == "SUBAGENT_RESULT_STORAGE_FULL"
+    for _ in range(3):
+        _reclaim_dead_running_runs(SimpleNamespace(subagents=manager))
+        _recover_closeouts(manager)
+    after = manager.load(task.id)
+    assert after.status == "DONE" and after.runner_attempts == task.runner_attempts + 1
+    assert len(_wakes_for_attempt(tmp_path, task.id, attempt)) == 1
+    assert not executor_liveness.unwritten_attempts(manager.workspace)
+
+
+@pytest.mark.parametrize("error, kept", [(OSError(errno.EIO, "synthetic"), False), (KeyError("synthetic"), False),
+                                         (BlockingIOError("synthetic"), True)], ids=["broken_disk", "broken_record", "busy_lock"])
+def test_a_result_that_cannot_be_written_does_not_stop_the_recovery_of_the_others(tmp_path, monkeypatch, caplog, error, kept):
+    manager, task, attempt, _ = _running(tmp_path)
+    executor_liveness.retain_attempt_result(manager.workspace, _original(task, attempt, True), 100.)
+    with monkeypatch.context() as broken:
+        broken.setattr(manager.runner_result, "_record_runner_result", lambda *_args: (_ for _ in ()).throw(error))
+        assert recover_unwritten_runner_results(manager) == ({(task.id, attempt)} if kept else set())
+    assert f"run={task.id} attempt={attempt}" in caplog.text
+    assert bool(executor_liveness.unwritten_attempts(manager.workspace)) is kept
+    assert recover_unwritten_runner_results(manager) == set()
+    assert manager.load(task.id).status == ("DONE" if kept else "RUNNING")
 
 
 def test_losing_process_memory_uses_existing_interrupted_result_once(tmp_path, monkeypatch):

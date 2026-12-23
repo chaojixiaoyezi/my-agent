@@ -77,8 +77,8 @@
 - `RuntimeConflictError` 全族：CAS 或资源占用冲突，包括锁冲突 `RuntimeExecutionBusyError`；
   其中 `RuntimeRecoveryRequiredError` 由恢复闸接管；
 - `InterruptedError`、`BackgroundCompactSliceYield`：取消和压缩让出，本来就不算失败；
-- 本地 IO 的 `BlockingIOError`、`TimeoutError`；
-- `sqlite3.OperationalError` 仅当 `sqlite_errorcode` 是 SQLITE_BUSY 或 SQLITE_LOCKED。
+- 本地 IO 的 `BlockingIOError`、`TimeoutError`，以及磁盘写满（`OSError` 的 errno 是 ENOSPC）：腾出空间后照常执行；
+- `sqlite3.OperationalError` 仅当 `sqlite_errorcode` 是 SQLITE_BUSY、SQLITE_LOCKED 或 SQLITE_FULL。
   Python 3.10 没有这个属性，这时按计数处理。
 
 **环境级故障也不计数**（2026-09-29 裁定，二次复审补 402、404）：HTTP 401、402、403、404、407（按 `provider_error_http_status`

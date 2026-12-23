@@ -856,9 +856,12 @@ class SchedulerService:
             not_started = not run.get("started_at") or (run.get("target_start") or {}).get("phase") == "not_started"
             if (not_started and not run.get("pending_effects") and not run.get("effect_receipts")
                     and run.get("reexecutable") is not False):
-                self._write_close(claim, methodcaller("release_run_claim", claim.run_id, claim.claim_id,
-                                                      expected_claim=run, now=now))
-                return None  # 原 wake 仍待领取；保留同一行的外发事实，交还写不成仍由既有收尾负责。
+                if self._write_close(claim, methodcaller("release_run_claim", claim.run_id, claim.claim_id,
+                                                         expected_claim=run, now=now)) is not False:
+                    return None  # 原 wake 仍待领取；保留同一行的外发事实，交还写不成仍由既有收尾负责。
+                # 账本不收这次交还（订阅已换、已要求停止等）：领取还在自己名下，如实结案，不能一直停在运行中。
+                return self.finish(claim, status="failed", error_code=DISK_FULL_CODE,
+                                   error_message=DISK_FULL_MESSAGE, now=now)
             return self.finish(claim, status="unknown", error_code=RUN_OUTCOME_UNKNOWN_CODE, failure_kind="disk_full",
                                error_message=DISK_FULL_MESSAGE, now=now)
         return self.finish(claim, status="failed", error_code=DISK_FULL_CODE,

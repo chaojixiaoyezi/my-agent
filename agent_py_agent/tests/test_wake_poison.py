@@ -139,6 +139,8 @@ class TestError:
         _sqlite_error(5),
         _sqlite_error(6),
         _sqlite_error(517),
+        OSError(28, "no space left"),
+        _sqlite_error(13),
         KeyboardInterrupt(),
     ], ids=lambda error: type(error).__name__)
     def test_transient_types_are_not_counted(self, error):
@@ -196,6 +198,7 @@ class TestError:
         (KeyError("x"), "error:programmer_bug:KeyError"),
         (_sqlite_error(None), "error:sqlite_uncertain:OperationalError"),
         (_sqlite_error(1), "error:sqlite_uncertain:OperationalError"),
+        (OSError(5, "input/output error"), "error:io:OSError"),
     ], ids=lambda value: value if isinstance(value, str) else type(value).__name__)
     def test_other_errors_count_with_a_structured_code(self, error, code):
         assert verdict_for_error(error) == _failure(code)

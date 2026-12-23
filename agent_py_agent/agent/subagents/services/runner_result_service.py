@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import errno
 import logging
+import sqlite3
 import time
 from dataclasses import dataclass, field
 from functools import partial
@@ -67,20 +68,24 @@ class RunnerResultStorageFull(RuntimeError):
 
 def recover_unwritten_runner_results(manager) -> set[tuple[str, str]]:
     """按原 owner 监督锁推进尚未写成的原结果；准入仍由 canonical exact attempt 裁决。"""
+    from ...conversation.wake_poison import WAKE_VERDICT_FAILURE, verdict_for_error
+
     workspace = manager.workspace
     pending = set()
     for key, record in unwritten_attempts(workspace).items():
         params, finished_at = record
         try:
             manager.runner_result._record_runner_result(params, finished_at)
-        except OSError as exc:
-            if exc.errno != errno.ENOSPC:
-                raise
-            logging.getLogger(__name__).warning("subagent_result_write_deferred run=%s attempt=%s errno=%s",
-                                                *key, exc.errno)
-            pending.add(key)
-        else:
-            retire_attempt_result(workspace, record)
+        except (OSError, ValueError, KeyError, RuntimeError, sqlite3.Error) as exc:
+            # 一份写不成的结果不能挡住本人其余子代理的恢复。磁盘仍满、锁忙会过去，继续保管；
+            # 目录已删、账损坏等再等也写不成，放手给原有的死亡恢复如实结案。
+            lost = verdict_for_error(exc).kind == WAKE_VERDICT_FAILURE
+            logging.getLogger(__name__).warning("subagent_result_write_%s run=%s attempt=%s error=%r",
+                                                "given_up" if lost else "deferred", *key, exc)
+            if not lost:
+                pending.add(key)
+                continue
+        retire_attempt_result(workspace, record)
     return pending
 
 

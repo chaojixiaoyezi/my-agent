@@ -7,6 +7,7 @@
 # 模块用途: 按原阈值判断后台重复失败；actual未结仅不累计失败，不补成功、恢复权或自动重放。
 from __future__ import annotations
 
+import errno
 import math
 import sqlite3
 from dataclasses import asdict, dataclass, field, fields
@@ -83,8 +84,8 @@ WAKE_EXPECTED_WAIT_ADMISSIONS = frozenset({
     "wake_source_changed",
     "im_subagent_capacity",
 })
-# SQLite 主结果码 SQLITE_BUSY=5、SQLITE_LOCKED=6（扩展码的低 8 位）；锁冲突属于瞬时类。
-_SQLITE_LOCK_PRIMARY_CODES = frozenset({5, 6})
+# SQLite 主结果码 SQLITE_BUSY=5、SQLITE_LOCKED=6、SQLITE_FULL=13（扩展码的低 8 位）；锁冲突和磁盘写满属于瞬时类。
+_SQLITE_PASSING_PRIMARY_CODES = frozenset({5, 6, 13})
 
 
 # LLM: kind 取 WAKE_VERDICT_* 之一；reason_code 是结构化原因，计数失败时是比较"是否同因"的唯一依据，
@@ -497,7 +498,7 @@ def _error_reason_code(error: Exception) -> str:
 # LLM: 不计数 = 瞬时类或环境级故障，只按类型或结构化状态码判定：
 #   瞬时——供应瞬时（含限流）、供应超时、额度耗尽（compact_guard.is_provider_quota_failure，含压缩调用撞额度的包装）、
 #   模型配置暂缺、运行库冲突全族（含锁冲突与待恢复）、
-#   取消与压缩让出、本地 IO 的阻塞与超时、SQLite 忙或锁；
+#   取消与压缩让出、本地 IO 的阻塞与超时、磁盘写满、SQLite 忙或锁；
 #   环境级——统一由 backends.errors.is_provider_environment_fault 判定（与 Gateway 车道暂停同一个权威）：HTTP
 #   401/402/403/404/407，以及 ProviderConfigurationError 基类（含 ProviderConnectionError），但请求被拒
 #   （ProviderRequestRejectedError）且不是这几个状态时属于请求本身的问题，照样计数。
@@ -531,6 +532,8 @@ def _is_transient(error: Exception) -> bool:
     if isinstance(error, (InterruptedError, BlockingIOError, TimeoutError, ProviderTimeoutError,
                           RuntimeConflictError, BackgroundCompactSliceYield)):
         return True
+    if isinstance(error, OSError) and error.errno == errno.ENOSPC:
+        return True  # 磁盘写满不是这条唤醒有毒：腾出空间后照常执行，不能写不下几次就把提醒结案。
     err_code = str(getattr(error, "error_code", "") or "").strip()
     if err_code in {"OWNER_CAPACITY_UNAVAILABLE", "SUBAGENT_RUN_INDEX_UNAVAILABLE",
                     "SCHEDULER_HISTORY_INDEX_PENDING", "SCHEDULER_HISTORY_INDEX_INCOMPLETE"}:
@@ -541,14 +544,14 @@ def _is_transient(error: Exception) -> bool:
         return True
     if find_model_call_admission_error(error) is not None:
         return True
-    return isinstance(error, sqlite3.OperationalError) and _sqlite_lock_code(error)
+    return isinstance(error, sqlite3.OperationalError) and _sqlite_passing_code(error)
 
 
 # LLM: 只读整数 sqlite_errorcode 的低 8 位（主结果码），不读消息；属性缺失时按计数处理（宁可停下，不无限重试）。
 # 函数用途: 读 sqlite3 异常的结构化结果码（Python 3.11 起才有）；没有这个属性时返回 False，按计数处理。
-def _sqlite_lock_code(error: sqlite3.OperationalError) -> bool:
+def _sqlite_passing_code(error: sqlite3.OperationalError) -> bool:
     code = getattr(error, "sqlite_errorcode", None)
-    return type(code) is int and (code & 0xFF) in _SQLITE_LOCK_PRIMARY_CODES
+    return type(code) is int and (code & 0xFF) in _SQLITE_PASSING_PRIMARY_CODES
 
 
 # LLM: 原字段严格类型不变；neutral_count额外允许None代表旧账缺少证据，其余只接受非负int而非bool。
