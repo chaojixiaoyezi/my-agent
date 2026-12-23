@@ -80,8 +80,15 @@ class TurnFile:
 
 
 def _read_kept_turn_file(path: Path) -> TurnFile | None:
+    from .context_bundle import _kept_day_latest_bundle_path
     from .kept_file_families import resolve_kept_path
 
+    if path.name == f"{_LATEST_PREFIX}.json":
+        latest_target = _kept_day_latest_bundle_path(path)
+        if latest_target is not None:
+            hit = kept_files.read_with_stat(latest_target)
+            if hit is not None:
+                return TurnFile(latest_target, hit[0], hit[1].st_mtime_ns, 0o600, False)
     ref = resolve_kept_path(path)
     if ref is not None and kept_files.is_family_marked(ref.root, ref.family):
         hit = kept_files.read_with_stat(path)
@@ -92,6 +99,9 @@ def _read_kept_turn_file(path: Path) -> TurnFile | None:
         located = _locate(path)
         if located is not None and located[0] == BUNDLE_STREAM:
             json_sibling = path.with_suffix(".json")
+            resolved_latest = _kept_day_latest_bundle_path(json_sibling)
+            if resolved_latest is not None:
+                json_sibling = resolved_latest
             sibling_ref = resolve_kept_path(json_sibling)
             if sibling_ref is not None and kept_files.is_family_marked(sibling_ref.root, sibling_ref.family):
                 hit = kept_files.read_with_stat(json_sibling)

@@ -114,11 +114,12 @@ def _bundle_source(path: Path):
 
 
 def _read_bundle_report(path: Path) -> JsonObjectReadReport:
-    from .kept_file_families import resolve_kept_path
+    if path.name != "latest_context_bundle.json":
+        from .kept_file_families import resolve_kept_path
 
-    ref = resolve_kept_path(path)
-    if ref is not None and kept_files.is_family_marked(ref.root, ref.family) and kept_files.exists(path):
-        return read_json_object_report(path, context="context_bundle_artifacts.context_bundle")
+        ref = resolve_kept_path(path)
+        if ref is not None and kept_files.is_family_marked(ref.root, ref.family) and kept_files.exists(path):
+            return read_json_object_report(path, context="context_bundle_artifacts.context_bundle")
     return read_json_object_report(_bundle_source(path), context="context_bundle_artifacts.context_bundle")
 
 

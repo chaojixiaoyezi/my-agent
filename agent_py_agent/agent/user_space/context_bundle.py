@@ -328,6 +328,34 @@ def _carried_tool_index_window(bundle: dict[str, object], json_path: Path) -> di
     return bundle
 
 
+def _kept_day_latest_bundle_path(json_path: Path) -> Path | None:
+    from .kept_file_families import resolve_kept_path
+
+    if json_path.name != "latest_context_bundle.json":
+        return None
+    ref = resolve_kept_path(json_path)
+    if ref is None or not kept_files.is_family_marked(ref.root, ref.family):
+        return None
+    day_prefix = json_path.parent.name + "/"
+    upper = day_prefix[:-1] + chr(ord("/") + 1)
+    with kept_files._borrow_read_connection(ref.root, "user") as conn:
+        row = conn.execute(
+            """SELECT key FROM kept_files
+                WHERE family = 'user_context_bundle'
+                  AND key >= ? AND key < ?
+                  AND key LIKE '%.json'
+             ORDER BY mtime_ns DESC,
+                      revision DESC,
+                      (substr(key, instr(key, '/') + 1) != 'latest_context_bundle.json') DESC,
+                      key DESC
+                LIMIT 1""",
+            (day_prefix, upper),
+        ).fetchone()
+    if row is None:
+        return None
+    return json_path.parent.parent / str(row[0])
+
+
 def latest_main_context_bundle_path(home_paths: Any | None) -> str:
     if home_paths is None:
         return ""
@@ -340,9 +368,11 @@ def latest_main_context_bundle_path(home_paths: Any | None) -> str:
             row = conn.execute(
                 """SELECT key FROM kept_files
                     WHERE family = 'user_context_bundle'
+                      AND key LIKE '%.json'
                  ORDER BY mtime_ns DESC,
+                          revision DESC,
                           substr(key, 1, instr(key, '/') - 1) DESC,
-                          (substr(key, instr(key, '/') + 1) = 'latest_context_bundle.json') DESC,
+                          (substr(key, instr(key, '/') + 1) != 'latest_context_bundle.json') DESC,
                           substr(key, instr(key, '/') + 1) DESC
                     LIMIT 1"""
             ).fetchone()
@@ -356,32 +386,13 @@ def latest_main_context_bundle_path(home_paths: Any | None) -> str:
 
 def read_context_bundle_markdown(path: str | Path) -> str:
     """现场生成或读取上下文包 Markdown：只存 JSON 一行，有人查看时当场渲染。"""
-    from .kept_file_families import resolve_kept_path
-
     target = Path(path)
-    if target.suffix == ".md" and target.is_file():
-        return target.read_text(encoding="utf-8")
     json_path = target.with_suffix(".json") if target.suffix == ".md" else target
-    if json_path.name == "latest_context_bundle.json":
-        base = json_path.parent.parent
-        probe_ref = resolve_kept_path(base / "2000-01-01" / "probe.json")
-        if (
-            probe_ref is not None
-            and kept_files.is_family_marked(probe_ref.root, probe_ref.family)
-            and not kept_files.exists(json_path)
-        ):
-            with kept_files._borrow_read_connection(probe_ref.root, "user") as conn:
-                day_prefix = json_path.parent.name + "/"
-                upper = day_prefix[:-1] + chr(ord("/") + 1)
-                row = conn.execute(
-                    """SELECT key FROM kept_files
-                        WHERE family = 'user_context_bundle' AND key >= ? AND key < ?
-                     ORDER BY mtime_ns DESC, key DESC
-                        LIMIT 1""",
-                    (day_prefix, upper),
-                ).fetchone()
-            if row is not None:
-                json_path = base / str(row[0])
+    resolved_latest = _kept_day_latest_bundle_path(json_path)
+    if resolved_latest is not None:
+        json_path = resolved_latest
+    elif target.suffix == ".md" and target.is_file():
+        return target.read_text(encoding="utf-8")
     from .turn_file_pack import TurnFileSource
 
     raw = TurnFileSource(json_path).read_bytes()
