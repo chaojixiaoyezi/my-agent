@@ -73,14 +73,14 @@ def projection_file_stamp(db_path: Path | str) -> tuple | None:
                 info = os.stat(path.name + suffix, dir_fd=descriptor, follow_symlinks=False)
             except FileNotFoundError:
                 info = None
+            # 主库不能生成戳时，侧车的观测结果不会被使用；调用方仍走原读口。
+            if not suffix and (info is None or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+                return None
             leaves.append(_leaf_signature(info, identity_only=suffix in _IDENTITY_ONLY_SUFFIXES))
     except OSError:
         return None
     finally:
         os.close(descriptor)
-    main = leaves[0]
-    if main is None or main[0] != stat.S_IFREG or main[2] != 1:
-        return None
     return ((parent.st_dev, parent.st_ino, stat.S_IFMT(parent.st_mode), stat.S_IMODE(parent.st_mode),
              parent.st_uid), real, tuple(leaves))
 
@@ -112,6 +112,8 @@ def read_verified_projection_keys(
     scope: Hashable = (),
 ) -> dict:
     ordered = list(dict.fromkeys(keys))
+    if not ordered:
+        return {}
     path_key = str(db_path)
     before = projection_file_stamp(db_path)
     trusted = before is not None and _stamp_trustworthy(before)
