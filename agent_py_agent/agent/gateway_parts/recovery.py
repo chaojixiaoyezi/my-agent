@@ -1575,7 +1575,7 @@ def publish_terminal_response_projection(paths: GatewayPaths, request_id: str, p
 
     path = gateway_response_path(paths, request_id)
     is_kept = kept_files.active_ref(path) is not None
-    has_archive = kept_files.has_legacy_archive(paths.root) if is_kept else (paths.receipt_archive / "segments").is_dir()
+    has_archive = kept_files.has_archive(paths.root) if is_kept else (paths.receipt_archive / "segments").is_dir()
     if (kept_files.exists(path) if is_kept else os.path.lexists(path)) or has_archive:
         report = read_json_snapshot(path, trusted_root=paths.root, deadline=gateway_cleanup_deadline())
         if isinstance(report.source_error, (json.JSONDecodeError, UnicodeDecodeError)):
@@ -1589,7 +1589,7 @@ def publish_terminal_response_projection(paths: GatewayPaths, request_id: str, p
             return
     def update(current):
         # 821 两个正规写者读到未发布：第二个落锁时，第一份可能已留热或已清退为冷件。
-        if not current and (kept_files.has_legacy_archive(paths.root) if is_kept else (paths.receipt_archive / "segments").is_dir()):
+        if not current and (kept_files.has_archive(paths.root) if is_kept else (paths.receipt_archive / "segments").is_dir()):
             from .runtime_file_retention import lookup_gateway_terminal_segment
 
             raw = lookup_gateway_terminal_segment(paths, "responses", path.name, deadline=gateway_cleanup_deadline())
@@ -1922,7 +1922,7 @@ def _terminal_projection_file_stamp(path: Path) -> dict[str, int]:
             root, directory = path.parent.parent, "responses"
         else:
             return {"size": 0, "mtime_ns": 0}
-        if path.suffix == ".json" and kept_files.has_legacy_archive(root):
+        if path.suffix == ".json" and kept_files.has_archive(root):
             try:
                 stamp = lookup_sealed_terminal_stamp(gateway_paths_from_root(root), directory, path.name,
                                                      deadline=gateway_cleanup_deadline())

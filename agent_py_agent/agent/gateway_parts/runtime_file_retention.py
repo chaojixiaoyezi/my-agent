@@ -1307,7 +1307,7 @@ def lookup_gateway_terminal_segment(paths, directory, name, *, deadline=None, st
                                     wait_for_index: bool = False):
     from ..user_space import kept_files
 
-    if kept_files.is_enabled(paths.root, scope="gateway") and not kept_files.has_legacy_archive(paths.root):
+    if kept_files.is_enabled(paths.root, scope="gateway") and not kept_files.has_archive(paths.root):
         return None
     relative = "/".join(_key(directory, name))
     with _segment_index(paths, deadline=deadline, wait_for_index=wait_for_index) as db:
@@ -2204,7 +2204,7 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
         )
         result["unlinked"] += deleted
         result["scanned_entries"] += deleted
-        has_loose = kept_files.has_legacy_archive(paths.root) or any(
+        has_loose = kept_files.has_archive(paths.root) or any(
             (paths.root / d).is_dir() for d in directories
         )
         if not has_loose:

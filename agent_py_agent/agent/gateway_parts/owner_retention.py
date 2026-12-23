@@ -1327,7 +1327,7 @@ def lookup_sealed_receipt(paths, relative: str, *, no_repair: bool = True, deadl
 
     deadline = _receipt_read_deadline(deadline)
     check_io_deadline(deadline)
-    if kept_files.is_enabled(paths.root, scope="gateway") and not kept_files.has_legacy_archive(paths.root):
+    if kept_files.is_enabled(paths.root, scope="gateway") and not kept_files.has_archive(paths.root):
         return None
     wait_options = {"wait_for_index": True} if wait_for_index else {}
     try:
@@ -1438,7 +1438,7 @@ def gateway_terminal_exists(
     if kept_files.active_ref(canonical) is not None:
         if kept_files.exists(canonical):
             return True
-        if not include_sealed or not kept_files.has_legacy_archive(paths.root):
+        if not include_sealed or not kept_files.has_archive(paths.root):
             return False
         archive_options = {} if archive_wait_deadline is None else {"archive_wait_deadline": archive_wait_deadline}
         return sealed_receipt_exists(

@@ -83,6 +83,8 @@ _PENDING_INDEX_SQL = (
         ON kept_files(family, key) WHERE pending = 1""",
     """CREATE INDEX IF NOT EXISTS idx_kept_files_quarantined
         ON kept_files(family, key) WHERE pending = 2""",
+    """CREATE INDEX IF NOT EXISTS idx_kept_files_family_mtime
+        ON kept_files(family, mtime_ns, key)""",
 )
 
 _GATEWAY_AUX_SCHEMA_SQL = (
@@ -187,7 +189,6 @@ _ENABLED_ROOTS: dict[str, str] = {}
 _ENABLED_FAMILIES: set[str] = set()
 _GATEWAY_SCHEMA_READY: set[str] = set()  # 本进程已经建好表的网关库；关掉或换了库时去掉
 _CHECKED_LEGACY_FAMILIES: set[str] = set()
-_NO_LEGACY_ARCHIVE_ROOTS: set[str] = set()
 _CLOSE_HOOKS: list[Callable[[Path | None], None]] = []
 _WRITABLE_PROCESS = False
 _WRITABLE_SCOPE_OVERRIDE: bool | None = None
@@ -631,7 +632,6 @@ def close_connections(root: Path | None = None, *, scope: KeptScope | None = Non
         _ENABLED_FAMILIES.clear()
         _GATEWAY_SCHEMA_READY.clear()
         _CHECKED_LEGACY_FAMILIES.clear()
-        _NO_LEGACY_ARCHIVE_ROOTS.clear()
         for hook in tuple(_CLOSE_HOOKS):
             hook(None)
         return
@@ -650,7 +650,6 @@ def close_connections(root: Path | None = None, *, scope: KeptScope | None = Non
         _USER_REPOS.pop(db_key, None)
         cache_key = _root_cache_key(root, item_scope)
         _ENABLED_ROOTS.pop(cache_key, None)
-        _NO_LEGACY_ARCHIVE_ROOTS.discard(cache_key)
         prefix = f"{item_scope}:{root}:"
         for fkey in [k for k in _ENABLED_FAMILIES if k.startswith(prefix)]:
             _ENABLED_FAMILIES.discard(fkey)
@@ -717,8 +716,6 @@ def is_family_marked(root: Path, family: KeptFileFamily) -> bool:
     if marked:
         _ENABLED_FAMILIES.add(fam_key)
         _ENABLED_ROOTS[_root_cache_key(root, family.scope)] = str(db_path)
-        if family.scope == "gateway" and not os.path.exists(Path(root) / "archive"):
-            _NO_LEGACY_ARCHIVE_ROOTS.add(_root_cache_key(root, "gateway"))
     return marked
 
 
@@ -760,21 +757,13 @@ def is_enabled(root: Path, *, scope: KeptScope = "gateway") -> bool:
             enabled = _query_family_enabled_in_db(conn, "", "gateway")
     if enabled:
         _ENABLED_ROOTS[cache_key] = str(db_path)
-        if scope == "gateway" and not os.path.exists(Path(root) / "archive"):
-            _NO_LEGACY_ARCHIVE_ROOTS.add(cache_key)
         return True
     return False
 
 
-def has_legacy_archive(root: Path) -> bool:
-    """判断已启用 kept_files 的网关根是否存在旧版 archive 冷段目录（无旧档时 0 次系统调用）。"""
-    cache_key = _root_cache_key(root, "gateway")
-    if cache_key in _NO_LEGACY_ARCHIVE_ROOTS:
-        return False
-    exists_now = os.path.exists(Path(root) / "archive")
-    if not exists_now and cache_key in _ENABLED_ROOTS:
-        _NO_LEGACY_ARCHIVE_ROOTS.add(cache_key)
-    return exists_now
+def has_archive(root: Path) -> bool:
+    """判断网关根是否存在 archive 归档目录（不做负缓存，避免维护新建 archive 后读路径误判 404）。"""
+    return os.path.exists(Path(root) / "archive")
 
 
 def _ensure_family_active(root: Path, family: KeptFileFamily) -> bool:
@@ -2123,6 +2112,109 @@ def row_versions(
     return out
 
 
+def older_than_page(
+    directory: Path,
+    cutoff_ns: int,
+    *,
+    after_mtime_ns: int = -1,
+    after_key: str = "",
+    limit: int = 64,
+    pattern: str = "*",
+    families: Mapping[str, KeptFileFamily] = FAMILIES,
+) -> tuple[list[tuple[str, int, int]], bool]:
+    """走 idx_kept_files_family_mtime(family, mtime_ns, key) 索引分页挑出 mtime_ns < cutoff_ns 的行。"""
+    all_refs = resolve_kept_dirs(directory, families=families)
+    if all_refs is None:
+        raise ValueError(f"directory is not a registered kept family directory: {directory}")
+    selected = _select_dir_refs(all_refs, pattern)
+    if len(selected) != 1:
+        raise ValueError("older_than_page requires a pattern matching a single kept family")
+    item = selected[0]
+    if not is_family_marked(item.root, item.family):
+        return [], True
+    with _borrow_read_connection(item.root, item.family.scope, writable_hint=False) as conn:
+        if after_mtime_ns >= 0:
+            rows = conn.execute(
+                "SELECT key, mtime_ns, revision FROM kept_files "
+                "WHERE family=? AND mtime_ns < ? "
+                "AND (mtime_ns > ? OR (mtime_ns = ? AND key > ?)) "
+                "ORDER BY mtime_ns, key LIMIT ?",
+                (item.family.name, int(cutoff_ns), int(after_mtime_ns), int(after_mtime_ns), after_key, int(limit) + 1),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT key, mtime_ns, revision FROM kept_files "
+                "WHERE family=? AND mtime_ns < ? "
+                "ORDER BY mtime_ns, key LIMIT ?",
+                (item.family.name, int(cutoff_ns), int(limit) + 1),
+            ).fetchall()
+    reached_end = len(rows) <= int(limit)
+    page = [(str(k), int(m), int(r)) for k, m, r in rows[: int(limit)]]
+    return page, reached_end
+
+
+def read_batch(
+    root: Path,
+    items: Sequence[tuple[str, str]],
+    *,
+    scope: KeptScope = "gateway",
+) -> dict[tuple[str, str], tuple[bytes, int, int]]:
+    """在单个只读快照事务里批量取出多组 (family, key) 的 (body, mtime_ns, revision)。"""
+    if not items:
+        return {}
+    by_family: dict[str, list[str]] = {}
+    for fam, key in items:
+        by_family.setdefault(fam, []).append(key)
+    out: dict[tuple[str, str], tuple[bytes, int, int]] = {}
+    with _borrow_read_connection(root, scope, writable_hint=False) as conn:
+        started = not conn.in_transaction
+        if started:
+            conn.execute("BEGIN")
+        try:
+            for fam, keys in by_family.items():
+                unique_keys = list(dict.fromkeys(keys))
+                for offset in range(0, len(unique_keys), 256):
+                    chunk = unique_keys[offset : offset + 256]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        f"SELECT key, body, mtime_ns, revision FROM kept_files "
+                        f"WHERE family=? AND key IN ({placeholders})",
+                        (fam, *chunk),
+                    ).fetchall()
+                    for raw_key, body, mtime_ns, rev in rows:
+                        out[(fam, str(raw_key))] = (bytes(body), int(mtime_ns), int(rev))
+        finally:
+            if started and conn.in_transaction:
+                conn.execute("ROLLBACK")
+    return out
+
+
+def delete_batch_cas(
+    root: Path,
+    items: Sequence[tuple[str, str, int]],
+    *,
+    scope: KeptScope = "gateway",
+    durable: bool = True,
+) -> int:
+    """在单个写事务里按 revision CAS 批量删行（版本变了的不删），返回实际删除行数。"""
+    if not items:
+        return 0
+    deleted = 0
+    touched_families: set[str] = set()
+    with transaction(root, scope=scope, durable=durable) as conn:
+        for fam, key, expected_rev in items:
+            cursor = conn.execute(
+                "DELETE FROM kept_files WHERE family=? AND key=? AND revision=? AND pending=0",
+                (fam, key, int(expected_rev)),
+            )
+            if cursor.rowcount:
+                deleted += int(cursor.rowcount)
+                touched_families.add(fam)
+        for fam in touched_families:
+            _bump_family_changes_in_tx(conn, fam)
+    return deleted
+
+
 def delete_older_than(
     directory: Path,
     cutoff_ns: int,
@@ -2133,7 +2225,7 @@ def delete_older_than(
     durable: bool = False,
     families: Mapping[str, KeptFileFamily] = FAMILIES,
 ) -> tuple[int, str, bool]:
-    """按 key 翻页扫描一片受管行，删除 mtime_ns < cutoff_ns 且 pending == 0 的行，返回 (删数, next_after, 是否到达末尾)。"""
+    """走 idx_kept_files_family_mtime 索引分页删掉 mtime_ns < cutoff_ns 且 pending == 0 的行。"""
     all_refs = resolve_kept_dirs(directory, families=families)
     if all_refs is None:
         raise ValueError(f"directory is not a registered kept family directory: {directory}")
@@ -2149,19 +2241,21 @@ def delete_older_than(
     with transaction(item.root, scope=item.family.scope, durable=durable) as conn:
         if after:
             rows = conn.execute(
-                "SELECT key, mtime_ns, pending FROM kept_files WHERE family=? AND key > ? ORDER BY key LIMIT ?",
-                (item.family.name, after, int(limit)),
+                "SELECT key, mtime_ns, pending FROM kept_files "
+                "WHERE family=? AND mtime_ns < ? AND key > ? ORDER BY key LIMIT ?",
+                (item.family.name, int(cutoff_ns), after, int(limit)),
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT key, mtime_ns, pending FROM kept_files WHERE family=? ORDER BY key LIMIT ?",
-                (item.family.name, int(limit)),
+                "SELECT key, mtime_ns, pending FROM kept_files "
+                "WHERE family=? AND mtime_ns < ? ORDER BY mtime_ns, key LIMIT ?",
+                (item.family.name, int(cutoff_ns), int(limit)),
             ).fetchall()
         reached_end = len(rows) < int(limit)
         to_delete: list[str] = []
-        for raw_key, mtime_ns, pend in rows:
+        for raw_key, _mtime_ns, pend in rows:
             last_key = str(raw_key)
-            if int(pend) == 0 and int(mtime_ns) < int(cutoff_ns):
+            if int(pend) == 0:
                 to_delete.append(last_key)
         if to_delete:
             placeholders = ",".join("?" for _ in to_delete)
@@ -2339,8 +2433,6 @@ def switch_family(
                 _note_marked_families(conn, root, family.scope)
                 def _mark_already_committed() -> None:
                     _mark_family_cached(root, family)
-                    if family.scope == "gateway" and not os.path.exists(root / "archive"):
-                        _NO_LEGACY_ARCHIVE_ROOTS.add(_root_cache_key(root, "gateway"))
                 after_commit(root, _mark_already_committed, scope=family.scope)
             else:
                 scanned = _scan_family_legacy_files(root, family)
@@ -2362,8 +2454,6 @@ def switch_family(
                 )
                 def _finish_switch(recs: list[tuple[str, Path, bytes, int]] = records) -> None:
                     _mark_family_cached(root, family)
-                    if family.scope == "gateway" and not os.path.exists(root / "archive"):
-                        _NO_LEGACY_ARCHIVE_ROOTS.add(_root_cache_key(root, "gateway"))
                     if _crash_hook is not None:
                         _crash_hook("after_marker")
                     if _crash_hook is not None:
@@ -2545,8 +2635,6 @@ def enable_root(
         _mark_family_cached(root, family)
         _CHECKED_LEGACY_FAMILIES.add(_family_cache_key(root, family))
     _ENABLED_ROOTS[_root_cache_key(root, scope)] = str(db_path)
-    if scope == "gateway" and not os.path.exists(root / "archive"):
-        _NO_LEGACY_ARCHIVE_ROOTS.add(_root_cache_key(root, scope))
 
     removed = 0
     for family, key, file_path in legacy:
