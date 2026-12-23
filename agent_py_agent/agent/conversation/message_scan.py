@@ -740,13 +740,17 @@ def _projected_dedupe(path, source, key):
     """索引必须完整发表本代。命中地址在 SQLite 连接关闭后回读规范记录。"""
     try:
         with _hot_dedupe_db(path, read_only=True) as conn:
-            head = conn.execute("SELECT slot FROM dedupe_head WHERE id=1 AND source=?", (dumps(source),)).fetchone()
-            if head is None:
-                return False, None
-            address = conn.execute("SELECT start,size,digest FROM dedupe_rows WHERE slot=? AND key=?",
-                                   (head[0], _key_digest(key))).fetchone()
-        if address is None:
+            # 同一条查询既确认已发表代次又定位地址，不能把另一槽位的地址配到本代。
+            row = conn.execute(
+                "SELECT r.key IS NOT NULL,r.start,r.size,r.digest FROM dedupe_head AS h "
+                "LEFT JOIN dedupe_rows AS r ON r.slot=h.slot AND r.key=? "
+                "WHERE h.id=1 AND h.source=?", (_key_digest(key), dumps(source)),
+            ).fetchone()
+        if row is None:
+            return False, None
+        if not row[0]:
             return True, None
+        address = row[1:]
         if not 0 <= address[0] < address[0] + address[1] <= source[2]:
             return False, None
         return True, address
