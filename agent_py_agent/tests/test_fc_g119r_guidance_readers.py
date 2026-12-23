@@ -5,6 +5,7 @@ import contextvars
 import json
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -542,5 +543,116 @@ def test_p2_4_compact_runtime_handoff_reads_migrated_store_guidance(
     resume = build_memory_compact_resume(owner, MemoryCompactResumeOptions(apply_ref=result["apply_id"]))
     assert "最新未消费插话：写报告时逐项核对。" in resume["context_block"]
     assert "已消费约束：输出表格保留前后对比列。" in resume["context_block"]
+
+
+@pytest.mark.parametrize("channel", ["local", "feishu"])
+def test_p2_2_settlement_checks_migrated_db_and_treats_query_errors_as_unsettled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, channel: str
+) -> None:
+    import os
+
+    from agent_py_agent.agent.conversation import ledger_gc
+    from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+    from agent_py_agent.agent.user_space import owner_maintenance
+
+    import time
+
+    agent, _ = _make_agent(tmp_path, channel)
+    store = agent.conversation_store
+    base_now = time.time()
+    later_now = base_now + ledger_gc.THREAD_SETTLE_GRACE_SECONDS + 600.0
+    thread = store.threads.get_or_create(
+        {
+            "canonical_user_id": "u-p22",
+            "channel": channel,
+            "owner_id": agent.home_paths.owner_id,
+            "channel_conversation_id": "conv-p22",
+            "channel_user_id": "u-p22",
+            "now": base_now,
+        }
+    )
+    tid = thread.thread_id
+    claim_path = store.storage.background_claim_path(tid)
+    write_json_file_atomic(
+        claim_path,
+        {
+            "thread_id": tid,
+            "claim_scope_id": tid,
+            "status": "finished",
+            "reason": "observation_followup",
+            "finished_at": base_now,
+        },
+    )
+
+    # 1) 仅在 runtime.db 中有未处理观察（磁盘无 observations/<tid>.jsonl）时，claim 不能被误判为可退役
+    obs = store.observations.append(
+        {"thread_id": tid, "requires_main_agent": True, "summary": "待处理观察", "now": base_now}
+    )
+    store.threads.update_atomic(tid, lambda t: replace(t, updated_at=base_now))
+    assert not store.storage.observation_path(tid).exists()
+    assert ledger_gc.settled_claim(store, claim_path, later_now) is None
+
+    store.observations.mark_handled([obs.observation_id], now=base_now)
+    assert ledger_gc.settled_claim(store, claim_path, later_now) is not None
+
+    # 2) 仅在 runtime.db 中有未办 thread 插话（磁盘无 guidance/thread.<tid>.jsonl）时，claim 不能退役
+    g_thread = store.guidance.append_once(
+        {"target_type": "thread", "target_id": tid, "message": "未办插话", "now": base_now},
+        dedupe_key="dk-p22-thread",
+    )
+    assert not store.storage.guidance_path("thread", tid).exists()
+    assert ledger_gc.settled_claim(store, claim_path, later_now) is None
+
+    # 查询抛错时也一律当“有未办”，不清
+    store.guidance.mark_status("dk-p22-thread", "rejected")
+    assert ledger_gc.settled_claim(store, claim_path, later_now) is not None
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            store.guidance,
+            "pending_report",
+            lambda *_a, **_kw: (_ for _ in ()).throw(OSError("db read failed")),
+        )
+        assert ledger_gc.settled_claim(store, claim_path, later_now) is None
+
+    # 3) owner_maintenance._run_task_unsettled 对仅在 runtime.db 中的 task/request 插话与查询异常同样拦住
+    task_id = f"task-p22-{channel}"
+    store.tasks.bind({"thread_id": tid, "task_id": task_id, "goal": "后台任务", "status": "completed"})
+    store.tasks.update_status({"task_id": task_id, "status": "completed"})
+    tpath = store.storage.task_path(task_id)
+    os.utime(tpath, (base_now, base_now))
+    store.threads.update_atomic(
+        tid,
+        lambda t: replace(t, active_task_ids=(), updated_at=base_now),
+    )
+    claim_path.unlink()
+    cutoff = base_now + 60.0
+    assert owner_maintenance._run_task_unsettled(store, task_id, cutoff) == ""
+
+    store.guidance.append_once(
+        {"target_type": "task", "target_id": task_id, "message": "任务未办插话", "now": base_now},
+        dedupe_key="dk-p22-task",
+    )
+    assert not store.storage.guidance_path("task", task_id).exists()
+    assert owner_maintenance._run_task_unsettled(store, task_id, cutoff) == "guidance_pending"
+    store.guidance.mark_status("dk-p22-task", "rejected")
+    assert owner_maintenance._run_task_unsettled(store, task_id, cutoff) == ""
+
+    store.guidance.append_once(
+        {"target_type": "request", "target_id": task_id, "message": "请求未办插话", "now": base_now},
+        dedupe_key="dk-p22-req",
+    )
+    assert not store.storage.guidance_path("request", task_id).exists()
+    assert owner_maintenance._run_task_unsettled(store, task_id, cutoff) == "guidance_pending"
+    store.guidance.mark_status("dk-p22-req", "rejected")
+    assert owner_maintenance._run_task_unsettled(store, task_id, cutoff) == ""
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            store.guidance,
+            "pending_report",
+            lambda *_a, **_kw: (_ for _ in ()).throw(OSError("guidance db busy")),
+        )
+        assert owner_maintenance._run_task_unsettled(store, task_id, cutoff) == "guidance_pending"
+
 
 

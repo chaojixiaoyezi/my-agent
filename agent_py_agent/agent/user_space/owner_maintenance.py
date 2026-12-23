@@ -1154,11 +1154,16 @@ def _run_task_unsettled(store, task_id, cutoff):
     if execution.get("state_available") is not True or task_id in execution.get("running_task_ids", ()):
         return "execution_pending"
     for target in ("task", "request"):
-        if store.storage.guidance_path(target, task_id).exists():
+        try:
             pending, errors = store.guidance.pending_report(target, task_id, limit=1)
-            if pending or errors:
-                return "guidance_pending"
-    wakes, errors = store.wakes.pending_report(limit=0, thread_id=link.thread_id)
+        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, RuntimeError):
+            return "guidance_pending"
+        if pending or errors:
+            return "guidance_pending"
+    try:
+        wakes, errors = store.wakes.pending_report(limit=0, thread_id=link.thread_id)
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, RuntimeError):
+        return "wake_pending"
     if errors or any(signal.root_task_id == task_id for signal in wakes):
         return "wake_pending"
     return ""
