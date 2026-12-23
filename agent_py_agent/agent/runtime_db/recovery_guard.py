@@ -933,6 +933,14 @@ def parked_runtime_facts(path):
     return _parked_facts(_path(path))
 
 
+def _parked_epoch_locked(path):
+    # 删除表项代表旧租约失效。随后同路径再开也只能取到更大的显式代次。
+    epoch = _PARKED_EPOCHS.get(path)
+    if epoch is None:
+        epoch = _PARKED_EPOCHS[path] = next(_PARKED_EPOCH_SEQUENCE)
+    return epoch
+
+
 # LLM: S3-11a：只给按 shareable 打开（check_same_thread=False、可跟踪游标）的写模式受守护连接用，由打开它的线程在
 #   登记之后立即调用；只读预约（readonly_sqlite）与没有额度票据的连接不停放。绑定的是打开那一刻的身份、代次与连接属性，
 #   文件头已在这次打开里核过（S3-2），之后借出不再探针。
@@ -952,7 +960,7 @@ def mark_runtime_connection_shareable(conn, key, opened_facts=None) -> bool:
     if facts is None or facts != opened_facts:
         return False
     with _PARKED_LOCK:
-        epoch = _PARKED_EPOCHS.get(record["path"], 0)
+        epoch = _parked_epoch_locked(record["path"])
     record.update(shared=key, facts=facts, epoch=epoch,
                   attributes=(conn.row_factory, conn.text_factory, conn.isolation_level))
     return True
@@ -963,7 +971,7 @@ def connect_projection_reader(connect, key):
     path = key[0]
     with _PARKED_LOCK:
         _OPENING_READERS[path] += 1
-        epoch = _PARKED_EPOCHS.get(path, 0)
+        epoch = _parked_epoch_locked(path)
     try:
         conn = connect()
     finally:
@@ -1066,7 +1074,7 @@ def park_runtime_connection(conn) -> bool:
     with _PARKED_LOCK:
         same_db = _PARKED_PATH_COUNTS.get(path, 0)
         total = len(_PARKED_LRU)
-        retired = _PARKED_EPOCHS.get(path, 0) != record["epoch"]
+        retired = _PARKED_EPOCHS.get(path) != record["epoch"]
         duplicate = record["readonly"] and record["shared"] in _PARKED
         parked = not retired and not duplicate and same_db < SQLITE_PARKED_PER_DB_COUNT and total < capacity
         if parked:
@@ -1107,7 +1115,7 @@ def checkout_parked_runtime_connection(key):
             record = _parked_pop_locked(key, -1)
             if record is None:
                 return None
-            epoch = _PARKED_EPOCHS.get(record["path"], 0)
+            epoch = _PARKED_EPOCHS.get(record["path"])
         path = record["path"]
         if record["pid"] != os.getpid():
             _INHERITED_PARKED.append({key: [record]})
@@ -1193,9 +1201,9 @@ def retire_parked_runtime_connections(path, *, damaged: bool = False) -> int:
 
 # LLM: T4-02：该库在本进程已无活连接登记（借出中、停放中、关闭未确认的都留在 _HELD_CONNECTIONS 里）时删掉代次表项。
 #   先在 _HELD_LOCK 下看登记、再在 _PARKED_LOCK 下删，两把锁不嵌套。两步之间新开并标记的连接拿到的是删前的值，
-#   删后与缺省 0 不等，只会归还即关闭（保守）；之后再退役取到的是全局更大的新值，不会与任何旧连接的代次相等。
+#   删后与空表项不等，只会归还即关闭（保守）；之后再退役取到的是全局更大的新值，不会与任何旧连接的代次相等。
 #   退役时仍有借出中的连接，表项就留到下一次退役该库（恢复流程本就会在 EX 前再退役一次）。
-#   B5B：每次确认关闭（受守护连接与停放记录）都调用本函数；该库不在代次表里（从未退役或已删）时直接返回、不取锁，
+#   B5B：每次确认关闭（受守护连接与停放记录）都调用本函数；该库不在代次表里（未停放或已删）时直接返回、不取锁，
 #   常态只是一次字典成员查找。不取锁读成员与并发退役交错时，那次退役收尾自己还会再调一次，表项不会漏删。
 # 函数用途: 删除已无活连接的库的停放代次表项。
 def _prune_parked_epoch(path) -> None:
@@ -1299,7 +1307,7 @@ def parked_retirement_candidates(now, deadline):
             try:
                 stack = _PARKED.get(key)
                 if stack and stack[0] is record and record.get("parked_since") == parked_since:
-                    if pending and _PARKED_EPOCHS.get(key[0], 0) == record["epoch"]:
+                    if pending and _PARKED_EPOCHS.get(key[0]) == record["epoch"]:
                         _PARKED_EPOCHS[key[0]] = next(_PARKED_EPOCH_SEQUENCE)
                     _parked_pop_locked(key, 0)
                     claimed = True
