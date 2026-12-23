@@ -52,6 +52,74 @@ _ITEM_LENGTH_CACHE: OrderedDict[int, int] = OrderedDict()
 # 叶子锁只保护 LRU 的复合操作；编码、指纹计算和 I/O 都不得持有它。
 _ITEM_LENGTH_CACHE_LOCK = threading.Lock()
 _TOKEN_CARRY_TURN_ID = "__sqlite_carry__"
+_TOKEN_TURNS_MARK_PREFIX = "user_token_turns:"
+_ENABLED_TOKEN_ROOTS: set[str] = set()
+_CLEANED_LEGACY_TOKEN_ROOTS: set[str] = set()
+_TOKEN_CLOSE_HOOK_REGISTERED = False
+
+
+def _ensure_token_close_hook(kept) -> None:
+    global _TOKEN_CLOSE_HOOK_REGISTERED
+    if not _TOKEN_CLOSE_HOOK_REGISTERED:
+        _TOKEN_CLOSE_HOOK_REGISTERED = True
+        kept.register_close_hook(_on_token_kept_close)
+
+
+def _on_token_kept_close(root: Path | None) -> None:
+    if root is None:
+        _ENABLED_TOKEN_ROOTS.clear()
+        _CLEANED_LEGACY_TOKEN_ROOTS.clear()
+        return
+    prefix = f"{Path(os.path.abspath(root))}:"
+    for key in [k for k in _ENABLED_TOKEN_ROOTS if k.startswith(prefix)]:
+        _ENABLED_TOKEN_ROOTS.discard(key)
+    for key in [k for k in _CLEANED_LEGACY_TOKEN_ROOTS if k.startswith(prefix)]:
+        _CLEANED_LEGACY_TOKEN_ROOTS.discard(key)
+
+
+def _token_runtime_target(path: Path) -> tuple[Path, str] | None:
+    from ..user_space.kept_file_families import extract_user_owner_root
+
+    split = extract_user_owner_root(Path(os.path.abspath(path)).parts)
+    if split is None or len(split[1]) < 2:
+        return None
+    owner_root, remainder = split
+    return owner_root, "/".join(remainder[:-1])
+
+
+def _token_mark_name(root_key: str) -> str:
+    return f"{_TOKEN_TURNS_MARK_PREFIX}{root_key}"
+
+
+def _token_cache_key(owner_root: Path, root_key: str) -> str:
+    return f"{Path(os.path.abspath(owner_root))}:{root_key}"
+
+
+def _is_token_turns_marked(owner_root: Path, root_key: str) -> bool:
+    from ..user_space import kept_files
+
+    _ensure_token_close_hook(kept_files)
+    cache_key = _token_cache_key(owner_root, root_key)
+    if cache_key in _ENABLED_TOKEN_ROOTS:
+        return True
+    db_path = kept_files.db_path_for_root(owner_root, "user")
+    if not os.path.exists(db_path):
+        return False
+    mark_name = _token_mark_name(root_key)
+    with kept_files._borrow_read_connection(owner_root, "user", writable_hint=False) as conn:
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_families' LIMIT 1"
+        ).fetchone()
+        if has_table is None:
+            return False
+        row = conn.execute(
+            "SELECT enabled FROM kept_families WHERE family=?",
+            (mark_name,),
+        ).fetchone()
+    if row is not None and int(row[0]) == 1:
+        _ENABLED_TOKEN_ROOTS.add(cache_key)
+        return True
+    return False
 
 
 # LLM: 同一sort/default JSON序列按结构上界选择有界直接编码或流式累计；估算数值及异常回退不变，最大单值/字典排序仍需内存。
@@ -99,11 +167,223 @@ def _token_ledger_path(root: str | Path, session_id: str) -> Path:
     return token_ledger_dir(root) / f"{session_id}.json"
 
 
+def _unlink_legacy_token_sqlite(db_file: Path) -> None:
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        candidate = Path(f"{db_file}{suffix}") if suffix else db_file
+        try:
+            candidate.unlink()
+        except FileNotFoundError:  # absent: legacy session token sqlite or sidecar not present
+            pass
+
+
+def _first_runtime_token_total(conn, root_key: str, session_id: str, turn_id: str):
+    return conn.execute(
+        "SELECT turn_total FROM tok_turns "
+        "WHERE root_key = ? AND session_id = ? AND turn_id = ? ORDER BY ordinal LIMIT 1",
+        (root_key, session_id, turn_id),
+    ).fetchone()
+
+
+def _missing_runtime_token_turns(conn, root_key: str, session_id: str, ledger: dict[str, Any]):
+    seen: set[str] = set()
+    for turn in ledger.get("turns", []):
+        if _is_token_carry(turn):
+            continue
+        turn_id = str(turn.get("turn_id", ""))
+        if turn_id not in seen and _first_runtime_token_total(conn, root_key, session_id, turn_id) is None:
+            seen.add(turn_id)
+            yield turn
+
+
+def _insert_runtime_token_turn(
+    conn, root_key: str, session_id: str, summary: dict[str, Any], turn: dict[str, Any],
+) -> None:
+    _add_to_token_summary(summary, turn)
+    ordinal, turn_id, turn_total_str, payload_str = _token_turn_row(summary["turn_count"], turn)
+    conn.execute(
+        "INSERT INTO tok_turns(root_key, session_id, ordinal, turn_id, turn_total, payload) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (root_key, session_id, ordinal, turn_id, turn_total_str, payload_str),
+    )
+
+
+def _read_runtime_token_summary(conn, root_key: str, session_id: str) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT turn_count, cumulative_tokens, created_at FROM tok_summary "
+        "WHERE root_key = ? AND session_id = ?",
+        (root_key, session_id),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "session_id": session_id,
+        "turn_count": int(row[0]),
+        "cumulative_tokens": int(row[1]),
+        "created_at": str(row[2]),
+    }
+
+
+def _upsert_runtime_token_summary(conn, root_key: str, session_id: str, summary: dict[str, Any]) -> None:
+    conn.execute(
+        """INSERT INTO tok_summary(root_key, session_id, turn_count, cumulative_tokens, created_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(root_key, session_id) DO UPDATE SET
+               turn_count = excluded.turn_count,
+               cumulative_tokens = excluded.cumulative_tokens,
+               created_at = excluded.created_at""",
+        (root_key, session_id, summary["turn_count"], str(summary["cumulative_tokens"]), summary["created_at"]),
+    )
+
+
+def _import_one_legacy_session_in_tx(
+    conn,
+    owner_root: Path,
+    root_key: str,
+    tok_dir: Path,
+    session_id: str,
+) -> Path | None:
+    from ..io.sqlite_pool import open_budgeted_sqlite
+    from ..user_space import kept_files
+
+    json_path = tok_dir / f"{session_id}.json"
+    db_file = tok_dir / f"{session_id}.sqlite3"
+    legacy = _read_token_ledger_json(json_path, session_id, prefer_newer_disk=True)
+    has_db = False
+    if os.path.isfile(db_file):
+        uri = db_file.absolute().as_uri() + "?mode=ro"
+        with closing(open_budgeted_sqlite(db_file, uri, uri=True)) as old_db, old_db:
+            old_db.execute("BEGIN")
+            if old_db.execute("PRAGMA user_version").fetchone()[0]:
+                has_db = True
+                old_summary = _read_token_summary(old_db, session_id)
+                old_rows = old_db.execute(
+                    "SELECT ordinal, turn_id, turn_total, payload FROM token_turns ORDER BY ordinal"
+                ).fetchall()
+    existing_summary = _read_runtime_token_summary(conn, root_key, session_id)
+    if existing_summary is not None:
+        if has_db:
+            for _ord, _tid, _tot, raw_payload in old_rows:
+                turn_obj = json.loads(raw_payload)
+                tid = str(turn_obj.get("turn_id", ""))
+                if _first_runtime_token_total(conn, root_key, session_id, tid) is None:
+                    _insert_runtime_token_turn(conn, root_key, session_id, existing_summary, turn_obj)
+            _upsert_runtime_token_summary(conn, root_key, session_id, existing_summary)
+        return db_file if os.path.lexists(db_file) else None
+
+    if has_db:
+        conn.executemany(
+            "INSERT INTO tok_turns(root_key, session_id, ordinal, turn_id, turn_total, payload) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ((root_key, session_id, int(r[0]), str(r[1]), str(r[2]), str(r[3])) for r in old_rows),
+        )
+        summary = dict(old_summary)
+        latest = json.loads(old_rows[-1][3]) if old_rows else None
+        if legacy and legacy != _token_projection(summary, latest):
+            for missing in _missing_runtime_token_turns(conn, root_key, session_id, legacy):
+                _insert_runtime_token_turn(conn, root_key, session_id, summary, missing)
+                latest = missing
+        _upsert_runtime_token_summary(conn, root_key, session_id, summary)
+        if kept_files.active_ref(json_path) is not None and not legacy:
+            proj_text = json.dumps(
+                _token_projection(summary, latest), ensure_ascii=False, indent=2, sort_keys=True
+            )
+            kept_files.write(json_path, proj_text.encode("utf-8"))
+        return db_file
+
+    if legacy:
+        full = _full_legacy_token_ledger(legacy, session_id)
+        for ordinal, turn in enumerate(full["turns"], start=1):
+            ord_num, tid, tot_str, payload_str = _token_turn_row(ordinal, turn)
+            conn.execute(
+                "INSERT INTO tok_turns(root_key, session_id, ordinal, turn_id, turn_total, payload) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (root_key, session_id, ord_num, tid, tot_str, payload_str),
+            )
+        summary = {
+            "session_id": session_id,
+            "turn_count": full["turn_count"],
+            "cumulative_tokens": full["cumulative_tokens"],
+            "created_at": full["created_at"],
+        }
+        _upsert_runtime_token_summary(conn, root_key, session_id, summary)
+    return db_file if os.path.lexists(db_file) else None
+
+
+def _ensure_token_turns_active(owner_root: Path, root_key: str, tok_dir: Path) -> None:
+    from ..user_space import kept_files
+
+    _ensure_token_close_hook(kept_files)
+    cache_key = _token_cache_key(owner_root, root_key)
+    if cache_key in _ENABLED_TOKEN_ROOTS or _is_token_turns_marked(owner_root, root_key):
+        if kept_files.is_writable_process() and cache_key not in _CLEANED_LEGACY_TOKEN_ROOTS:
+            _CLEANED_LEGACY_TOKEN_ROOTS.add(cache_key)
+            if os.path.isdir(tok_dir):
+                sqlite_files = [
+                    Path(entry.path)
+                    for entry in os.scandir(tok_dir)
+                    if not entry.name.startswith(".")
+                    and entry.name.endswith(".sqlite3")
+                    and entry.is_file(follow_symlinks=False)
+                ]
+                if sqlite_files:
+                    with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
+                        for db_file in sorted(sqlite_files):
+                            _import_one_legacy_session_in_tx(conn, owner_root, root_key, tok_dir, db_file.stem)
+                    for db_file in sqlite_files:
+                        _unlink_legacy_token_sqlite(db_file)
+        return
+
+    kept_files.active_dir(tok_dir)
+    mark_name = _token_mark_name(root_key)
+    to_unlink: list[Path] = []
+    with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
+        row = conn.execute(
+            "SELECT enabled FROM kept_families WHERE family=?",
+            (mark_name,),
+        ).fetchone()
+        if row is None or int(row[0]) != 1:
+            session_ids: set[str] = set()
+            if root_key == "memory_archive/tokens":
+                for (key,) in conn.execute(
+                    "SELECT key FROM kept_files WHERE family='user_token_ledger'"
+                ).fetchall():
+                    key_str = str(key)
+                    if key_str.endswith(".json") and "/" not in key_str:
+                        session_ids.add(key_str[:-5])
+            if os.path.isdir(tok_dir):
+                with os.scandir(tok_dir) as entries:
+                    for entry in entries:
+                        if entry.name.startswith(".") or not entry.is_file(follow_symlinks=False):
+                            continue
+                        if entry.name.endswith(".sqlite3"):
+                            session_ids.add(entry.name[:-8])
+                        elif entry.name.endswith(".json"):
+                            session_ids.add(entry.name[:-5])
+            for sid in sorted(session_ids):
+                db_file = _import_one_legacy_session_in_tx(conn, owner_root, root_key, tok_dir, sid)
+                if db_file is not None:
+                    to_unlink.append(db_file)
+            conn.execute(
+                """INSERT INTO kept_families(family, enabled, changes)
+                   VALUES (?, 1, ?)
+                   ON CONFLICT(family) DO UPDATE SET
+                       enabled = 1,
+                       changes = kept_families.changes + excluded.changes""",
+                (mark_name, len(session_ids)),
+            )
+    _ENABLED_TOKEN_ROOTS.add(cache_key)
+    _CLEANED_LEGACY_TOKEN_ROOTS.add(cache_key)
+    for db_file in to_unlink:
+        _unlink_legacy_token_sqlite(db_file)
+
+
 def append_session_token_usage(
     root: str | Path,
     *,
     usage: TurnTokenUsage,
 ) -> dict[str, Any]:
+    from ..user_space import kept_files
+
     session_id = str(usage.session_id)
     path = _token_ledger_path(root, session_id)
     turn = {
@@ -116,15 +396,44 @@ def append_session_token_usage(
     turn["turn_total"] = turn["input_tokens"] + turn["output_tokens"] + turn["tool_tokens"]
     # 事务是轮次权威。保持原路径锁直到旧读者投影发布，防止迟到的发布覆盖更新的累计值。
     with locked_json_path(path):
-        turn_total, summary = _commit_token_turn(path, session_id, turn)
-        try:
-            write_private_text_file_if_changed_unlocked(
-                path, json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True)
-            )
-        except OSError as exc:
-            raise OSError(
-                "TOKEN_LEDGER_PROJECTION_FAILED：轮次已提交，使用原 turn_id 重试以修复 JSON 读视图"
-            ) from exc
+        ref = kept_files.active_ref(path)
+        target = _token_runtime_target(path) if ref is not None else None
+        if ref is not None and target is not None:
+            owner_root, root_key = target
+            _ensure_token_turns_active(owner_root, root_key, path.parent)
+            proj_error: OSError | None = None
+            with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
+                turn_total, summary = _commit_runtime_token_turn(conn, owner_root, root_key, path, session_id, turn)
+                conn.execute("SAVEPOINT tok_projection")
+                try:
+                    write_private_text_file_if_changed_unlocked(
+                        path, json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True)
+                    )
+                except OSError as exc:
+                    conn.execute("ROLLBACK TO SAVEPOINT tok_projection")
+                    conn.execute("RELEASE SAVEPOINT tok_projection")
+                    proj_error = exc
+                else:
+                    conn.execute("RELEASE SAVEPOINT tok_projection")
+                    if os.path.isfile(path):
+                        try:
+                            path.unlink()
+                        except FileNotFoundError:  # absent: disk legacy json file already removed concurrently
+                            pass
+            if proj_error is not None:
+                raise OSError(
+                    "TOKEN_LEDGER_PROJECTION_FAILED：轮次已提交，使用原 turn_id 重试以修复 JSON 读视图"
+                ) from proj_error
+        else:
+            turn_total, summary = _commit_token_turn(path, session_id, turn)
+            try:
+                write_private_text_file_if_changed_unlocked(
+                    path, json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True)
+                )
+            except OSError as exc:
+                raise OSError(
+                    "TOKEN_LEDGER_PROJECTION_FAILED：轮次已提交，使用原 turn_id 重试以修复 JSON 读视图"
+                ) from exc
     return {
         "path": str(path),
         "session_id": session_id,
@@ -139,9 +448,34 @@ def materialize_session_token_ledger_json(root: str | Path, session_id: str) -> 
     """展开完整 JSON 账本，包含尚未导入的降级写入，保留原持久化数据。"""
     from ..common.nofollow_fs import stat_regular_file_beneath
     from ..io.sqlite_pool import open_budgeted_sqlite
+    from ..user_space import kept_files
 
     session_id = str(session_id)
     path = _token_ledger_path(root, session_id)
+    target = _token_runtime_target(path)
+    if target is not None and (kept_files.is_writable_process() or _is_token_turns_marked(*target)):
+        owner_root, root_key = target
+        if kept_files.is_writable_process():
+            _ensure_token_turns_active(owner_root, root_key, path.parent)
+        with locked_json_path(path):
+            legacy = _read_token_ledger_json(path, session_id, prefer_newer_disk=True)
+            with kept_files._borrow_read_connection(owner_root, "user") as conn:
+                summary = _read_runtime_token_summary(conn, root_key, session_id)
+                if summary is None:
+                    return _full_legacy_token_ledger(legacy, session_id)
+                turns = [
+                    json.loads(payload)
+                    for (payload,) in conn.execute(
+                        "SELECT payload FROM tok_turns WHERE root_key = ? AND session_id = ? ORDER BY ordinal",
+                        (root_key, session_id),
+                    )
+                ]
+                if legacy != _token_projection(summary, turns[-1] if turns else None):
+                    for turn in _missing_runtime_token_turns(conn, root_key, session_id, legacy):
+                        _add_to_token_summary(summary, turn)
+                        turns.append(turn)
+                return {**summary, "turns": turns}
+
     database = path.with_suffix(".sqlite3")
     with locked_json_path(path):
         legacy = _read_token_ledger_json(path, session_id)
@@ -163,6 +497,55 @@ def materialize_session_token_ledger_json(root: str | Path, session_id: str) -> 
                     _add_to_token_summary(summary, turn)
                     turns.append(turn)
             return {**summary, "turns": turns}
+
+
+def _commit_runtime_token_turn(
+    conn,
+    owner_root: Path,
+    root_key: str,
+    path: Path,
+    session_id: str,
+    turn: dict[str, Any],
+) -> tuple[int, dict[str, Any]]:
+    legacy = _read_token_ledger_json(path, session_id, prefer_newer_disk=True)
+    summary = _read_runtime_token_summary(conn, root_key, session_id)
+    ready = summary is not None
+    if summary is None:
+        full = _full_legacy_token_ledger(legacy, session_id)
+        for ordinal, old_turn in enumerate(full["turns"], start=1):
+            ord_num, tid, tot_str, payload_str = _token_turn_row(ordinal, old_turn)
+            conn.execute(
+                "INSERT INTO tok_turns(root_key, session_id, ordinal, turn_id, turn_total, payload) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (root_key, session_id, ord_num, tid, tot_str, payload_str),
+            )
+        summary = {
+            "session_id": session_id,
+            "turn_count": full["turn_count"],
+            "cumulative_tokens": full["cumulative_tokens"],
+            "created_at": full["created_at"],
+        }
+        _upsert_runtime_token_summary(conn, root_key, session_id, summary)
+    original_count = summary["turn_count"]
+    row = conn.execute(
+        "SELECT payload FROM tok_turns WHERE root_key = ? AND session_id = ? ORDER BY ordinal DESC LIMIT 1",
+        (root_key, session_id),
+    ).fetchone()
+    latest = json.loads(row[0]) if row is not None else None
+    if ready and legacy != _token_projection(summary, latest):
+        for missing in _missing_runtime_token_turns(conn, root_key, session_id, legacy):
+            _insert_runtime_token_turn(conn, root_key, session_id, summary, missing)
+            latest = missing
+    previous = _first_runtime_token_total(conn, root_key, session_id, turn["turn_id"])
+    if previous is None:
+        _insert_runtime_token_turn(conn, root_key, session_id, summary, turn)
+        latest = turn
+        turn_total = turn["turn_total"]
+    else:
+        turn_total = int(previous[0])
+    if summary["turn_count"] != original_count:
+        _upsert_runtime_token_summary(conn, root_key, session_id, summary)
+    return turn_total, _token_projection(summary, latest)
 
 
 def _commit_token_turn(path: Path, session_id: str, turn: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -279,16 +662,29 @@ def _token_turn_row(ordinal: int, turn: dict[str, Any]) -> tuple[int, str, str, 
             json.dumps(turn, ensure_ascii=True))
 
 
-def _read_token_ledger_json(path: Path, session_id: str) -> dict[str, Any]:
+def _read_token_ledger_json(
+    path: Path, session_id: str, *, prefer_newer_disk: bool = False,
+) -> dict[str, Any]:
     from ..common.nofollow_fs import read_text_beneath
     from ..user_space import kept_files
 
     try:
         if kept_files.active_ref(path) is not None:
-            try:
-                content: str | None = kept_files.read(path).decode("utf-8")
-            except FileNotFoundError:  # absent: token ledger JSON projection row not yet created
-                content = None
+            content: str | None = None
+            kept_mtime = -1
+            found = kept_files.read_with_stat(path)
+            if found is not None:
+                content = found[0].decode("utf-8")
+                kept_mtime = found[1].st_mtime_ns
+            if prefer_newer_disk and os.path.isfile(path):
+                try:
+                    disk_mtime = path.lstat().st_mtime_ns
+                except FileNotFoundError:  # absent: disk json file removed concurrently during check
+                    disk_mtime = -1
+                if found is None or disk_mtime >= kept_mtime:
+                    disk_text = read_text_beneath(path.parent, (path.name,))
+                    if disk_text is not None:
+                        content = disk_text
         else:
             content = read_text_beneath(path.parent, (path.name,))
         legacy = json.loads(content) if content is not None else {}

@@ -644,6 +644,28 @@ _BASE_RUNTIME_SQL = (
         PRIMARY KEY(root_key, key)
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS tok_turns (
+        root_key TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        ordinal INTEGER NOT NULL,
+        turn_id TEXT NOT NULL,
+        turn_total TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        PRIMARY KEY(root_key, session_id, ordinal)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_tok_turns_by_id ON tok_turns(root_key, session_id, turn_id, ordinal)",
+    """
+    CREATE TABLE IF NOT EXISTS tok_summary (
+        root_key TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        turn_count INTEGER NOT NULL,
+        cumulative_tokens TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY(root_key, session_id)
+    )
+    """,
 )
 
 
