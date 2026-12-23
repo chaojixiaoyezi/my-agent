@@ -91,7 +91,12 @@ from ..agent.gateway_parts.loop_health import (
     loop_health,
 )
 from ..agent.gateway_parts.loop_threads import start_gateway_loop_thread
-from ..agent.gateway_parts.owner_steps import OWNER_STEP_NEXT_PATIENCE_SECONDS, OwnerStepLate, OwnerSteps
+from ..agent.gateway_parts.owner_steps import (
+    OWNER_STEP_NEXT_PATIENCE_SECONDS,
+    OwnerStepLate,
+    OwnerSteps,
+    changing_loop_tables,
+)
 from ..agent.gateway_parts.queue_service import GatewayClaim
 from ..agent.gateway_parts.recovery import (
     ProcessingRecoveryScan,
@@ -4579,14 +4584,15 @@ class _BackgroundOwnerPlannerMixin:
                 and self._owner_activity(scheduler) == previous[1]):
             return True, cap, previous, False
         signature = self._owner_planner_signature(scheduler) if cap else None
-        probes[key] = now + 2.0
-        changed = key in signatures and previous != signature
         if retries is None:
             retries = self._lane_retry.snapshot(str(key))
-        retry_due = check <= now and any(check <= row.deadline <= now for row in retries.values())
-        reset = active or changed or not cap or signature is None or retry_due
-        if reset:
-            streaks[key], checks[key] = 0, 0.0
+        with changing_loop_tables():
+            probes[key] = now + 2.0
+            changed = key in signatures and previous != signature
+            retry_due = check <= now and any(check <= row.deadline <= now for row in retries.values())
+            reset = active or changed or not cap or signature is None or retry_due
+            if reset:
+                streaks[key], checks[key] = 0, 0.0
         wait = not reset and time.monotonic() < checks.get(key, 0.0)
         return wait, cap, signature, reset
 
@@ -4682,13 +4688,14 @@ class _BackgroundOwnerPlannerMixin:
     # LLM: 空规划只改变进程内下次检查时刻，不修改wake/claim/任务；有活动或新代次时保持零退避。
     # 函数用途: 记录本owner本拍结果并递增封顶的空闲等待。
     def _note_owner_plan(self, key: object, signature: tuple | None, delay: float, planned_mono: float) -> None:
-        self._owner_plan_signatures[key] = signature
-        next_at = planned_mono + delay
-        if delay <= 0 or next_at <= time.monotonic():
-            self._owner_idle_streaks[key], self._owner_next_check_at[key] = 0, 0.0
-            return
-        self._owner_idle_streaks[key] = min(5, self._owner_idle_streaks.get(key, 0) + 1)
-        self._owner_next_check_at[key] = next_at
+        with changing_loop_tables():
+            self._owner_plan_signatures[key] = signature
+            next_at = planned_mono + delay
+            if delay <= 0 or next_at <= time.monotonic():
+                self._owner_idle_streaks[key], self._owner_next_check_at[key] = 0, 0.0
+                return
+            self._owner_idle_streaks[key] = min(5, self._owner_idle_streaks.get(key, 0) + 1)
+            self._owner_next_check_at[key] = next_at
 
     # LLM: 只在真正规划的线程创建原作用域；连接始终跨拍复用，不改变后台执行连接及owner退休清理。
     # 函数用途: 为一个owner激活跨拍复用的SQLite规划连接表。
@@ -4700,15 +4707,15 @@ class _BackgroundOwnerPlannerMixin:
 
         scopes = self.__dict__.setdefault("_owner_planner_sqlite_scopes", {})
         used_at = self.__dict__.setdefault("_owner_planner_scope_used_at", OrderedDict())
-        scope = scopes.get(owner_key)
-        if scope is None or scope.closed or scope.thread is not threading.current_thread():
-            # 换过线程：旧线程的连接由它自己关，这里重开。
-            scope = new_persistent_sqlite_scope()
-            scopes[owner_key] = scope
-        used_at.pop(owner_key, None)
-        used_at[owner_key] = time.monotonic()
-        if isinstance(used_at, OrderedDict):
-            used_at.move_to_end(owner_key)
+        with changing_loop_tables():
+            scope = scopes.get(owner_key)
+            if scope is None or scope.closed:
+                scope = new_persistent_sqlite_scope()
+                scopes[owner_key] = scope
+            used_at.pop(owner_key, None)
+            used_at[owner_key] = time.monotonic()
+            if isinstance(used_at, OrderedDict):
+                used_at.move_to_end(owner_key)
         return activate_sqlite_scope(scope)
 
     # LLM: 只回收进程内规划表，保留原持久任务；关闭失败按原日志上报，不吞中断或改owner身份。
@@ -4729,23 +4736,17 @@ class _BackgroundOwnerPlannerMixin:
         except OwnerStepLate:
             pass  # keep: 这个用户的目录没响应，关连接的那一步留在他自己的线程上，回来就关。
 
-    # 函数用途: 换线程时取走旧线程的全部规划连接，返回由旧线程执行的关闭动作。
-    def _leave_planner_scopes(self):
+    # 连接只能由打开它的线程关；迟到的一步不再往表里放连接，所以换线程时一次取完。
+    # 函数用途: 换线程时从表里取走旧线程的全部规划连接，返回由旧线程执行的关闭动作。
+    def _leave_planner_scopes(self, thread):
         from ..agent.runtime_db.sqlite_scope import close_persistent_sqlite_scope
 
         scopes = self.__dict__.setdefault("_owner_planner_sqlite_scopes", {})
-        left = tuple(scopes.values())
+        left = [scopes.pop(key) for key, scope in tuple(scopes.items()) if scope.thread is thread]
 
         def close_mine():
-            mine = threading.current_thread()
-            # 迟到的那一步可能在换线程之后才为自己建连接，所以现有的表也看一遍。
-            for key, scope in tuple(scopes.items()):
-                if scope.thread is mine:
-                    del scopes[key]
-                    close_persistent_sqlite_scope(scope)
             for scope in left:
-                if scope.thread is mine and not scope.closed:
-                    close_persistent_sqlite_scope(scope)
+                close_persistent_sqlite_scope(scope)
 
         return close_mine
 
@@ -5103,18 +5104,14 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                         owner_key,
                         scheduler,
                         owner_limit,
-                        active_threads=set(active_by_owner.get(owner_key, ())),
+                        active_threads=active_by_owner.get(owner_key, set()),
                         active_agents=active_agents,
                         planned_at=planned_at,
                         planned_mono=planned_mono,
                         deadline=plan_deadline,
                     ))
-                    if pending:
-                        # 上一步迟到时，交回的是那时的候选；期间已经在跑的不再交一次。
-                        busy = active_by_owner.get(owner_key, ())
-                        pending = [thread_id for thread_id in pending if str(thread_id) not in busy]
                 except OwnerStepLate:
-                    # 只有他自己等：一秒后再问，结果回来了就接着用。
+                    # 只有他自己等：一秒后再问，目录恢复了就从头规划。
                     pending, later = None, time.monotonic() + OWNER_STEP_NEXT_PATIENCE_SECONDS
                     self.__dict__.setdefault("_owner_next_check_at", {})[owner_key] = later
                     self.__dict__.setdefault("_owner_signature_probes", {})[owner_key] = later
@@ -5325,17 +5322,18 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         service = getattr(scheduler, "scheduler_service", None)
         if service is None or service.tick_slice_idle(now=now):
             return True
-        if len(self._inflight) + 1 >= _background_owner_workers(self._base_agent):
-            return False
-        agents_by_lane = getattr(self, "_retire_agents_by_lane", None)
-        if agents_by_lane is None:
-            self._retire_agents_by_lane = agents_by_lane = {}
-            self._retire_lane_counts = {}
-        self._inflight[lane_key] = self._get_executor().submit(self._run_scheduler_lane, scheduler, str(owner_key))
-        self.__dict__.setdefault("_scheduler_lane_owners", set()).add(owner_key)
-        agent_id = id(scheduler.runtime.agent)
-        agents_by_lane[lane_key] = agent_id
-        self._retire_lane_counts[agent_id] = self._retire_lane_counts.get(agent_id, 0) + 1
+        with changing_loop_tables():
+            if len(self._inflight) + 1 >= _background_owner_workers(self._base_agent):
+                return False
+            agents_by_lane = getattr(self, "_retire_agents_by_lane", None)
+            if agents_by_lane is None:
+                self._retire_agents_by_lane = agents_by_lane = {}
+                self._retire_lane_counts = {}
+            self._inflight[lane_key] = self._get_executor().submit(self._run_scheduler_lane, scheduler, str(owner_key))
+            self.__dict__.setdefault("_scheduler_lane_owners", set()).add(owner_key)
+            agent_id = id(scheduler.runtime.agent)
+            agents_by_lane[lane_key] = agent_id
+            self._retire_lane_counts[agent_id] = self._retire_lane_counts.get(agent_id, 0) + 1
         return True
 
     # LLM: 车道登记为原停机执行片：停机/暂停时不接新片，片间复核停止；账本写仍由原仓库事务与 CAS 裁决。
@@ -6079,7 +6077,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             except OwnerStepLate:
                 # 他的目录还没响应：原调度器留着不动，等这一步回来再核对。
                 if changes is not None:
-                    self._late_owner_checks[key] = key in activated
+                    self._late_owner_checks[key] = self._late_owner_checks.get(key, False) or key in activated
             except BackgroundCommitRefused:
                 if changes is not None:
                     registry.retry_scheduler_checks(tuple(checks)[index:], activated=activated)
@@ -6302,8 +6300,13 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         deferred = {"complete": False, "status": "deferred"}
         if self._shutdown_control.stopping or time.monotonic() >= deadline:
             return deferred
-        current_key = id(scheduler)
+        # 账本文件只在这里读，下面只改表。
         watermark = self._scheduler_history_watermark(scheduler)
+        with changing_loop_tables():
+            return self._next_scheduler_history_repair(scheduler, deadline, watermark, deferred)
+
+    def _next_scheduler_history_repair(self, scheduler, deadline, watermark, deferred):
+        current_key = id(scheduler)
         pending = self._scheduler_history_pending
         results = self._scheduler_history_results
         work = self._scheduler_history_work
@@ -6320,7 +6323,8 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                     result["error"],
                 )
             if previous is self._base_scheduler or self._owner_schedulers.get(id(previous.runtime.agent)) is previous:
-                observed = watermark if previous is scheduler else self._scheduler_history_watermark(previous)
+                # 别人的账本不在这个用户的一步里读：用工位做完那一片时读到的；之后又变了，他自己下次规划会看出来。
+                observed = watermark if previous is scheduler else result.get("watermark")
                 previous_key = id(previous)
                 complete = observed is not None and observed == submitted and result.get("complete", False)
                 if complete:
@@ -6367,6 +6371,9 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             return None
 
     def _run_scheduler_history_repair(self, scheduler, budget):
+        return {**self._scheduler_history_repair_slice(scheduler, budget), "watermark": self._scheduler_history_watermark(scheduler)}
+
+    def _scheduler_history_repair_slice(self, scheduler, budget):
         started = time.monotonic()
         try:
             with self._observe_background_repair(scheduler) as ready:
@@ -6386,6 +6393,15 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         # 学习欠账仍由原任务和 wake 自愈。此处只投递一个维护片，不在规划线程执行存储 I/O。
         if self._shutdown_control.stopping:
             return
+        from ..agent.conversation.session_tasks import completed_learning_repair_due
+
+        future = self._learning_repair_future
+        repairing = future is not None and not future.done() and scheduler is self._learning_repair_scheduler
+        due = not repairing and completed_learning_repair_due(getattr(getattr(scheduler, "runtime", None), "agent", None))
+        with changing_loop_tables():
+            self._next_learning_repair(scheduler, due, deadline)
+
+    def _next_learning_repair(self, scheduler, due: bool, deadline: float) -> None:
         future = self._learning_repair_future
         if future is not None and future.done():
             self._learning_repair_future = self._learning_repair_scheduler = None
@@ -6393,11 +6409,8 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                 job_result(future)
             except Exception:
                 logging.getLogger(__name__).warning("GATEWAY_LEARNING_REPAIR_WORKER_FAILED", exc_info=True)
-        from ..agent.conversation.session_tasks import completed_learning_repair_due
-
         pending = self._learning_repair_pending
-        agent = getattr(getattr(scheduler, "runtime", None), "agent", None)
-        if scheduler is not self._learning_repair_scheduler and completed_learning_repair_due(agent):
+        if due:
             pending.setdefault(id(scheduler), scheduler)
         budget = deadline - time.monotonic()
         if not pending or self._learning_repair_future is not None or budget <= 0:

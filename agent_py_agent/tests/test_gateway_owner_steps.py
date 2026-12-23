@@ -1,4 +1,6 @@
 """一个用户的目录不响应时，共享后台循环只跳过他：别人的监控照跑，他自己的等目录恢复后接着做一次。"""
+import random
+import time
 from collections import OrderedDict
 from threading import Event, current_thread
 from types import SimpleNamespace as NS
@@ -6,7 +8,12 @@ from types import SimpleNamespace as NS
 import pytest
 
 from agent_py_agent.agent.gateway_parts import owner_steps
-from agent_py_agent.agent.gateway_parts.owner_steps import OwnerStepLate, OwnerSteps
+from agent_py_agent.agent.gateway_parts.owner_steps import (
+    OwnerStepLate,
+    OwnerStepOver,
+    OwnerSteps,
+    changing_loop_tables,
+)
 from agent_py_agent.cli import gateway_loops as loops
 
 
@@ -17,9 +24,17 @@ def short_patience(monkeypatch):
     monkeypatch.setattr(loops, "OWNER_STEP_NEXT_PATIENCE_SECONDS", 0.0)
 
 
+def _back(steps, key):
+    for _ in range(1000):
+        if not steps.late(key):
+            return
+        Event().wait(0.02)
+    pytest.fail("迟到的一步没有回来")
+
+
 def test_a_step_that_does_not_come_back_keeps_only_its_own_thread():
     folder, left = Event(), []
-    steps = OwnerSteps(lambda: lambda: left.append(current_thread()))
+    steps = OwnerSteps(lambda thread: lambda: left.append((thread, current_thread())))
 
     def hanging():
         assert folder.wait(20)
@@ -33,11 +48,67 @@ def test_a_step_that_does_not_come_back_keeps_only_its_own_thread():
     assert steps.late("slow") and not steps.late("b") and len(others) == 1
 
     folder.set()
-    late = steps._late["slow"].result(20)
+    _back(steps, "slow")
+    late = steps._late["slow"].value
     late.join(20)
-    assert steps.run("slow", lambda: pytest.fail("做完的结果直接交还")) is late
-    assert left == [late] and late not in others and not late.is_alive()
-    assert steps.run("slow", current_thread) in others, "恢复后和别人用同一条线程"
+    assert left == [(late, late)] and late not in others and not late.is_alive()
+    assert steps.run("slow", current_thread) in others, "恢复后从头再做，和别人用同一条线程"
+    steps.close()
+
+
+def test_a_late_step_cannot_change_the_tables_of_the_loop_any_more():
+    folder, table, steps = Event(), {}, OwnerSteps()
+
+    def hanging():
+        with changing_loop_tables():
+            table["before"] = 1
+        assert folder.wait(20)
+        try:
+            with changing_loop_tables():
+                table["after"] = 1
+        except Exception:
+            pytest.fail("业务里的 except Exception 不能接住")
+
+    with pytest.raises(OwnerStepLate):
+        steps.run("slow", hanging)
+    folder.set()
+    _back(steps, "slow")
+    assert table == {"before": 1} and isinstance(steps._late["slow"].error, OwnerStepOver)
+    steps.run("slow", hanging)
+    assert table == {"before": 1, "after": 1}
+    with changing_loop_tables():
+        table["loop"] = 1
+    steps.close()
+
+
+def test_the_loop_and_a_late_step_never_change_a_table_at_the_same_time(monkeypatch):
+    monkeypatch.setattr(owner_steps, "OWNER_STEP_PATIENCE_SECONDS", 0.0005)
+    monkeypatch.setattr(owner_steps, "OWNER_STEP_NEXT_PATIENCE_SECONDS", 0.0005)
+    steps, chance, inside, came_back, late = OwnerSteps(), random.Random(7), [], 0, 0
+
+    def change(who):
+        inside.append(who)
+        assert inside == [who], "两边同时在改"
+        for _ in range(chance.randrange(200)):
+            pass
+        assert inside.pop() == who
+
+    def step():
+        for _ in range(chance.randrange(1, 6)):
+            Event().wait(chance.random() * 0.0004)
+            with changing_loop_tables():
+                change("step")
+        return "whole"
+
+    until = time.monotonic() + 3
+    while time.monotonic() < until:
+        try:
+            assert steps.run(object(), step) == "whole"
+            came_back += 1
+        except OwnerStepLate:
+            late += 1
+        change("loop")
+    assert came_back > 50 and late > 50
     steps.close()
 
 
@@ -137,7 +208,7 @@ def test_a_person_who_leaves_while_his_folder_hangs_is_closed_only_afterwards(ca
     assert closed == [] and host._retiring_schedulers == {id(b): b} and host._late_retirements == {id(b)}
 
     b.folder.set()
-    loops._owner_steps(host)._late["plan", id(b)].result(20)
+    _back(loops._owner_steps(host), ("plan", id(b)))
     host._retire_scheduler_batch({id(b)})
     assert closed == ["b"] and id(b) not in host._owner_schedulers
 
@@ -156,9 +227,8 @@ def test_connections_stay_with_the_thread_that_opened_them(case):
     assert second is not first and second.thread is not first.thread and not first.closed
 
     folder.set()
-    own = steps._late["slow"].result(20)
     first.thread.join(20)
-    assert first.closed and own.closed and own.thread is first.thread
+    assert first.closed and isinstance(steps._late["slow"].error, OwnerStepOver)
     assert host._owner_planner_sqlite_scopes == {"other": second} and not second.closed
     host._drop_owner_planner_scope("other")
     assert second.closed
