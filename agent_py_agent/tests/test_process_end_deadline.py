@@ -28,6 +28,18 @@ def test_a_thread_that_never_comes_back_does_not_keep_the_process():
     assert code == 2 and "PROCESS_END_FORCED" in said and took < 30
 
 
+def test_a_full_pipe_that_nobody_reads_does_not_keep_the_process_either():
+    fill = "import os; os.set_blocking(2, False)\ntry:\n    while True: os.write(2, b'x' * 65536)\nexcept BlockingIOError: os.set_blocking(2, True)\n"
+    flags = [] if sys._is_gil_enabled() else ["-X", "gil=0"]
+    child = subprocess.Popen([sys.executable, *flags, "-c", fill + HANGS.format(allow="allow_forced_end()", seconds=45)],
+                             stderr=subprocess.PIPE)
+    try:
+        assert child.wait(40) == 2
+    finally:
+        child.kill()
+        child.stderr.close()
+
+
 def test_only_the_entry_of_the_process_may_end_it():
     code, said, _took = _run(allow="", seconds=1)
     assert code == 0 and "PROCESS_END_FORCED" not in said

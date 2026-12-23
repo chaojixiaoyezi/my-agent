@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+import select
 import threading
 import time
 
@@ -12,7 +13,7 @@ _ALLOWED = threading.Event()
 
 
 def allow_forced_end() -> None:
-    """只由进程入口调用。网关跑在别的程序里（例如测试）时，不能替它结束进程。"""
+    """只由独占进程的入口（python -m agent_py_agent）调用。网关跑在别的程序里时，不能替它结束进程。"""
     _ALLOWED.set()
 
 
@@ -26,7 +27,8 @@ def _end(deadline: float, code: int) -> None:
     # measured: 期限由停机流程给出：12-22 真网关停机期限过后最多 1 秒就结束，这里再多等 10 秒才动手。
     time.sleep(max(0.0, deadline - time.monotonic()))
     try:
-        # 日志和标准输出的锁可能正在没回来的线程手里，只能直接写描述符。
-        os.write(2, f"PROCESS_END_FORCED pid={os.getpid()} code={code} next_action=check the folders of the users\n".encode())
+        # 日志和标准输出的锁可能正在没回来的线程手里，只能直接写描述符；管道满了没人读就不写。
+        if select.select([], [2], [], 0)[1]:
+            os.write(2, f"PROCESS_END_FORCED pid={os.getpid()} code={code} next_action=check the folders of the users\n".encode())
     finally:
         os._exit(code)

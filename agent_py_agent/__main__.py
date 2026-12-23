@@ -12,10 +12,7 @@ from .cli.parser import main as _cli_main
 
 def main(argv=None):
     from .agent.common.native_repairs import refuse_unrepaired_runtime
-    from .agent.common.process_end import allow_forced_end
     from .agent.io.bounded_process_log import bounded_stdio_from_environment
-
-    allow_forced_end()
 
     # 在改接标准输出之前检查：派工进程的日志里才看得到这句话。
     refuse_unrepaired_runtime(sys.argv[1:] if argv is None else argv)
@@ -39,4 +36,7 @@ def _end_process(code: int) -> None:
 
 
 if __name__ == "__main__":
+    from .agent.common.process_end import allow_forced_end
+
+    allow_forced_end()
     _end_process(main())

@@ -282,7 +282,7 @@ def test_an_ordinary_stop_does_not_wait_for_a_user_folder_that_does_not_answer(t
     try:
         assert process._run_standalone_gateway(SimpleNamespace(config=tmp_path / "agent.yaml"), object()) == 0
         assert time.monotonic() - began < 5 and asked[-1] == hanging and "GATEWAY_CLOSEOUT_LATE steps=1" in caplog.text
-        assert ends == [(10, 0)], "他的目录还占着线程，进程也要在期限内结束"
+        assert ends == [(25, 2), (10, 0)], "他的目录还占着线程，进程也要在期限内结束"
     finally:
         answers.set()
     assert read_json_file(context.paths.state)["status"] == "stopped"

@@ -1996,6 +1996,8 @@ def _run_standalone_gateway(args, lifecycle) -> int:
         print(str(exc), file=sys.stderr)
         exit_code = 2
     finally:
+        # 不管因为什么离开服务循环，都先定下最晚什么时候结束；普通停止自己的期限更早。
+        end_process_by((restart_publish_deadline or time.monotonic() + STOP_BUDGET_SECONDS) + _EXIT_GRACE_SECONDS, 2)
         if isinstance(stop_event, _GatewayHostStop):
             stop_event.planned_handover = termination_kind in {"planned_restart", "planned_update_stop"}
             if planned_marker and update_checkpoint_requested(planned_marker):
@@ -2007,8 +2009,6 @@ def _run_standalone_gateway(args, lifecycle) -> int:
         )
         with ExitStack() as shutdown:
             if isinstance(stop_event, _GatewayHostStop):
-                if restart_publish_deadline is not None:
-                    end_process_by(restart_publish_deadline + _EXIT_GRACE_SECONDS, 2)
                 if stop_event.planned_handover:
                     shutdown.callback(_restore_gateway_signal_handlers, previous_signal_handlers)
                 shutdown.callback(_finish_deferred_http_stop, cleanup_request, stop_event)
