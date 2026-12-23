@@ -220,6 +220,215 @@ def _settle_one(io, root, directory, name, now, deadline, expected=None, meter=N
     return _commit_one(io, root, directory, name, raw, version, row, reason, now, deadline, meter)
 
 
+def _matching_kept_receipt(sent_path, receipt, meter):
+    from ..user_space import kept_files
+
+    snap = kept_files.read_with_stat(sent_path)
+    if snap is None:
+        return 'absent'
+    raw, info = snap
+    if info.st_size > _RECORD_BYTES:
+        return 'different'
+    if meter is not None:
+        meter[0] += len(raw)
+    existing = decode_strict_json(raw)
+    if isinstance(existing, dict) and _stamp(existing.get('sent_at')):
+        if existing == {**receipt, 'sent_at': existing['sent_at']}:
+            return 'same'
+    return 'different'
+
+
+def _settle_one_kept(io, root, kept_target, name, now, deadline, expected=None, meter=None):
+    from ..user_space import kept_files
+
+    db_root, scope, pending_fam, _sent_fam, active = kept_target
+    if not active:
+        return False
+    pending_path = root / 'pending' / name
+    sent_path = root / 'sent' / name
+    snap = kept_files.read_with_stat(pending_path)
+    if snap is None or snap[1].st_size > _RECORD_BYTES:
+        return False
+    raw, info = snap
+    if meter is not None:
+        meter[0] += len(raw)
+    decision = _pending(io, raw, name, now)
+    if decision is None or (expected is not None and decision[0] != expected):
+        return False
+    row, reason = decision
+    with io.terminal_path(pending_path, blocking=False):
+        fresh_snap = kept_files.read_with_stat(pending_path)
+        if fresh_snap is None:
+            return False
+        fresh_raw, fresh_info = fresh_snap
+        if meter is not None:
+            meter[0] += len(fresh_raw)
+        if fresh_raw != raw or fresh_info.revision != info.revision:
+            return False
+        receipt = _receipt(io, row, reason, now)
+        state = _matching_kept_receipt(sent_path, receipt, meter)
+        if state == 'different':
+            return False
+        data = json.dumps(receipt, ensure_ascii=False, sort_keys=True, allow_nan=False).encode()
+        if len(data) > _RECORD_BYTES:
+            return False
+        if time.monotonic() >= deadline:
+            raise TimeoutError('host delivery settlement page budget expired')
+        with kept_files.transaction(db_root, scope=scope, durable=True) as conn:
+            entry = conn.execute(
+                'SELECT stable_id, watch_kind FROM ch_delivery_pending WHERE key = ?',
+                (pending_path.stem,),
+            ).fetchone()
+            if entry is not None and tuple(entry) != (row.stable_id, row.watch_kind):
+                return False
+            if state == 'absent' and entry is None:
+                return False
+            if state == 'absent':
+                kept_files.write(sent_path, data, durable=True)
+                if meter is not None:
+                    meter[0] += len(data)
+            kept_files.remove(pending_path, missing_ok=False, durable=True)
+            io.settle_kept_pending_in_tx(conn, pending_fam.name, pending_path.stem, None)
+        return True
+
+
+def _reclaim_or_count_kept(io, root, name, now, counters, meter):
+    from ..user_space import kept_files
+
+    snap = kept_files.read_with_stat(root / 'sent' / name)
+    if snap is None:
+        return False
+    raw, info = snap
+    if info.st_size > _RECORD_BYTES:
+        raise ValueError('unverified terminal receipt; count is partial')
+    meter[0] += len(raw)
+    payload = decode_strict_json(raw)
+    if not isinstance(payload, dict):
+        raise ValueError('unverified terminal receipt; count is partial')
+    if payload.get('disposition') != 'discarded':
+        return False
+    reason = payload.get('reason')
+    if not isinstance(reason, str) or reason not in _REASON_MESSAGES:
+        return False
+    if (not isinstance(payload.get('request_id'), str) or not payload['request_id'].startswith('host-delivery:')
+            or io.record_key(payload['request_id']) + '.json' != name):
+        return False
+    deleted = False
+    if _stamp(payload.get('sent_at')) and payload['sent_at'] <= now - io.retention_seconds:
+        outcome, _, _ = io.reclaim(
+            root, _RECORD_BYTES, name, now - io.retention_seconds, only_host_reasons=_REASON_MESSAGES
+        )
+        meter[0] += len(raw)
+        if outcome == 'lock_busy':
+            raise BlockingIOError('discarded receipt busy')
+        deleted = outcome.startswith('deleted')
+    if not deleted:
+        counters[reason] += 1
+    return deleted
+
+
+def _advance_kept_page(io, root, kept_target, cursor, now, *, items, size, deadline):
+    from ..user_space import kept_files
+
+    due = cursor.get('next_audit_at')
+    if _stamp(due) and due - _GRACE_SECONDS <= now < due:
+        return _result(cursor, True)
+    deadline = min(time.monotonic() + _PAGE_SECONDS, deadline if deadline is not None else math.inf)
+    count = min(_PAGE_NAME_COUNT, items, size // (4 * _RECORD_BYTES))
+    if not count or time.monotonic() >= deadline - _COMMIT_RESERVE_SECONDS:
+        return _result(cursor, False)
+    db_root, scope, pending_fam, sent_fam, active = kept_target
+    if not active:
+        return _result(
+            {'next_audit_at': now + _GRACE_SECONDS, 'by_reason': _counts(), 'as_of': now, 'count_complete': True},
+            True,
+        )
+    phase = 'sent' if cursor.get('phase') == 'sent' else 'pending'
+    fam_name = sent_fam.name if phase == 'sent' else pending_fam.name
+    state = dict(cursor.get('scan') or {})
+    after_key = state.get('after_key') if isinstance(state.get('after_key'), str) else ''
+    expected_changes = state.get('changes') if type(state.get('changes')) is int else None
+    counts = _counts(cursor.get('observed'))
+    unreadable = bool(cursor.get('unreadable'))
+    retry_soon = cursor.get('retry_soon') is True
+    with kept_files._borrow_read_connection(db_root, scope) as conn:
+        fam_row = conn.execute('SELECT changes FROM kept_families WHERE family = ?', (fam_name,)).fetchone()
+        start_changes = int(fam_row[0]) if fam_row is not None else 0
+        if phase == 'sent' and expected_changes is not None and start_changes != expected_changes:
+            after_key = ''
+            counts = _counts()
+            unreadable = False
+        rows = conn.execute(
+            'SELECT key FROM kept_files WHERE family = ? AND key > ? ORDER BY key LIMIT ?',
+            (fam_name, after_key, count),
+        ).fetchall()
+    visited, removed, meter = [], 0, [0]
+    for (raw_key,) in rows:
+        if time.monotonic() >= deadline - _COMMIT_RESERVE_SECONDS:
+            break
+        name = str(raw_key)
+        visited.append(name)
+        if not re.fullmatch(r'[a-f0-9]{64}\.json', name):
+            continue
+        try:
+            changed = (
+                _settle_one_kept(io, root, kept_target, name, now, deadline, meter=meter)
+                if phase == 'pending'
+                else _reclaim_or_count_kept(io, root, name, now, counts, meter)
+            )
+        except InterruptedError:
+            raise
+        except FileNotFoundError:  # absent: kept row disappeared between key listing and visit
+            changed = False
+        except (OSError, sqlite3.Error) as exc:  # keep: busy schedules minute recheck; other errors mark count partial
+            code = exc.sqlite_errorcode if isinstance(exc, sqlite3.Error) and 'sqlite_errorcode' in exc.__dict__ else 0
+            busy = isinstance(exc, (BlockingIOError, TimeoutError)) or (code & 255) in (
+                sqlite3.SQLITE_BUSY,
+                sqlite3.SQLITE_LOCKED,
+            )
+            retry_soon |= busy
+            unreadable |= phase == 'sent' or not busy
+            changed = False
+        except (ValueError, TypeError, OverflowError, RecursionError):  # keep: malformed payload stays in DB and marks count partial
+            unreadable = True
+            changed = False
+        removed += int(changed)
+    end_changes = start_changes
+    if phase == 'sent':
+        with kept_files._borrow_read_connection(db_root, scope) as conn:
+            end_row = conn.execute('SELECT changes FROM kept_families WHERE family = ?', (fam_name,)).fetchone()
+            end_changes = int(end_row[0]) if end_row is not None else 0
+    census = {k: cursor[k] for k in ('as_of', 'by_reason', 'count_complete') if k in cursor}
+    if phase == 'sent' and end_changes != start_changes + removed:
+        counts = _counts()
+        position = {'after_key': '', 'changes': end_changes}
+        complete = False
+    else:
+        complete = len(visited) == len(rows) and len(rows) < count
+        position = {'after_key': visited[-1] if visited else after_key, 'changes': end_changes}
+    if complete and phase == 'sent':
+        updated = {
+            'next_audit_at': now + (_BUSY_RECHECK_SECONDS if retry_soon else _GRACE_SECONDS),
+            'by_reason': counts,
+            'as_of': now,
+            'count_complete': not unreadable,
+        }
+    elif complete:
+        updated = {**census, 'phase': 'sent', **({'unreadable': True} if unreadable else {})}
+    else:
+        updated = {
+            **census,
+            'phase': phase,
+            'scan': position,
+            **({'unreadable': True} if phase == 'pending' and unreadable else {}),
+        }
+        if phase == 'sent':
+            updated.update(observed=counts, unreadable=unreadable)
+    if retry_soon and 'next_audit_at' not in updated:
+        updated['retry_soon'] = True
+    return _result(updated, complete and phase == 'sent', len(visited), meter[0], removed)
+
+
 def settle_before_explicit_retry(io, store, expected, now):
     """Never deliver while rechecking this observation, even if the local commit loses its race."""
     reason = discard_reason(io, expected, now)
@@ -232,6 +441,23 @@ def settle_before_explicit_retry(io, store, expected, now):
                 store._volatile_sent.add(expected.stable_id)
                 store._volatile_pending.pop(expected.stable_id)
     else:
+        kept_target = io.resolve_kept_target(store.root, create=False)
+        if kept_target is not None:
+            try:
+                _settle_one_kept(
+                    io,
+                    store.root,
+                    kept_target,
+                    io.record_key(expected.stable_id) + '.json',
+                    now,
+                    time.monotonic() + _PAGE_SECONDS,
+                    expected,
+                )
+            except InterruptedError:
+                raise
+            except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError):
+                return 'settle_unverified'
+            return True
         try:
             fd = open_verified_nofollow_directory(store.root / 'pending')
             try:
@@ -289,6 +515,11 @@ def _verified_directory_available():
 
 def advance_page(io, root, cursor, now, *, items=_PAGE_NAME_COUNT, size=8 * 1024 * 1024, deadline=None):
     """One physical domain, one phase/page. Native cursor rechecks a mutated directory before declaring it complete."""
+    kept_target = io.resolve_kept_target(Path(root), create=False)
+    if kept_target is not None:
+        return _advance_kept_page(
+            io, Path(root), kept_target, cursor, now, items=items, size=size, deadline=deadline
+        )
     if not _verified_directory_available():
         return {**_result(cursor, True), 'deferred_reason': 'host_delivery_verified_directory_unavailable'}
     due = cursor.get('next_audit_at')
@@ -352,10 +583,65 @@ def advance_owner(io, request):
     if request.legal_hold or Path(request.home.owner_data_dir) != owner / 'data':
         return _result(request.cursor, True)
     root = owner / 'data' / 'channel-delivery'
+    kept_target = io.resolve_kept_target(root, create=False)
+    if kept_target is not None:
+        if not kept_target[4]:
+            return _result(request.cursor, True)
+        return advance_page(
+            io,
+            root,
+            request.cursor,
+            request.now,
+            items=request.budget.max_items or 0,
+            size=request.budget.max_bytes or 0,
+            deadline=request.budget.deadline,
+        )
     if not root.is_dir():
         return _result(request.cursor, True)
     return advance_page(io, root, request.cursor, request.now, items=request.budget.max_items or 0,
                         size=request.budget.max_bytes or 0, deadline=request.budget.deadline)
+
+
+def _decode_kept_shared_cursor(raw_cookie):
+    if not isinstance(raw_cookie, str):
+        return None, {}
+    if not raw_cookie:
+        return '', {}
+    payload = decode_strict_json(raw_cookie)
+    if (isinstance(payload, dict) and set(payload) == {'offset', 'tail'}
+            and type(payload['offset']) is int and payload['offset'] >= 0 and payload['tail'] == ''):
+        return raw_cookie, {}
+    if not isinstance(payload, dict) or set(payload) != {'host_settle_v1'} or not isinstance(payload['host_settle_v1'], dict):
+        return None, {}
+    return raw_cookie, payload['host_settle_v1']
+
+
+def _publish_kept_shared_cursor(db_root, scope, previous, cursor):
+    from ..user_space import kept_files
+
+    encoded = json.dumps({'host_settle_v1': cursor}, separators=(',', ':'))
+    with kept_files.transaction(db_root, scope=scope, durable=False) as conn:
+        if previous == '':
+            cur = conn.execute("SELECT value FROM ch_delivery_meta WHERE key = 'host_settle_cursor'").fetchone()
+            if cur is None:
+                conn.execute(
+                    "INSERT INTO ch_delivery_meta(key, value) VALUES ('host_settle_cursor', ?)",
+                    (encoded,),
+                )
+                won = 1
+            elif cur[0] == '':
+                won = conn.execute(
+                    "UPDATE ch_delivery_meta SET value = ? WHERE key = 'host_settle_cursor' AND value = ''",
+                    (encoded,),
+                ).rowcount
+            else:
+                won = 0
+        else:
+            won = conn.execute(
+                "UPDATE ch_delivery_meta SET value = ? WHERE key = 'host_settle_cursor' AND value = ?",
+                (encoded, previous),
+            ).rowcount
+    return encoded if won == 1 else None
 
 
 def _shared_cursor(db):
@@ -365,16 +651,7 @@ def _shared_cursor(db):
     row = rows[0]
     if type(row[0]) is not int or row[0] != 0 or not isinstance(row[1], str):
         return None, {}
-    if not row[1]:
-        return '', {}
-    payload = decode_strict_json(row[1])
-    # Native legacy discovery leaves its final EOF offset, even after legacy has become zero.
-    if (isinstance(payload, dict) and set(payload) == {'offset', 'tail'}
-            and type(payload['offset']) is int and payload['offset'] >= 0 and payload['tail'] == ''):
-        return row[1], {}
-    if not isinstance(payload, dict) or set(payload) != {'host_settle_v1'} or not isinstance(payload['host_settle_v1'], dict):
-        return None, {}
-    return row[1], payload['host_settle_v1']
+    return _decode_kept_shared_cursor(row[1])
 
 
 def _publish_shared_cursor(io, path, previous, cursor, deadline):
@@ -386,7 +663,45 @@ def _publish_shared_cursor(io, path, previous, cursor, deadline):
 
 def advance_shared(io, store, now):
     """The adapter owns this store. Only use the already-completed legacy migration's idle cookie, via CAS."""
-    if store.root is None or not _verified_directory_available():
+    if store.root is None:
+        return
+    kept_target = io.resolve_kept_target(store.root, create=False)
+    if kept_target is not None:
+        from ..user_space import kept_files
+
+        db_root, scope, _p_fam, _s_fam, active = kept_target
+        if not active:
+            return
+        due = store.__dict__.get('_host_settle_due', 0)
+        if _stamp(due) and due - _GRACE_SECONDS <= now < due:
+            return
+        deadline = time.monotonic() + _PAGE_SECONDS
+        with kept_files._borrow_read_connection(db_root, scope) as conn:
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ch_delivery_meta' LIMIT 1"
+            ).fetchone() is None:
+                return
+            row = conn.execute("SELECT value FROM ch_delivery_meta WHERE key = 'host_settle_cursor'").fetchone()
+            raw_cookie = str(row[0]) if row is not None else ''
+            old, cursor = _decode_kept_shared_cursor(raw_cookie)
+            tick_seen = store.__dict__.get('_pending_storage_tick_seen', True)
+            if old is not None and not cursor and not tick_seen and not conn.execute(
+                "SELECT 1 FROM ch_delivery_pending WHERE request_id GLOB 'host-delivery:*' LIMIT 1"
+            ).fetchone():
+                return
+        if old is None:
+            return
+        if not cursor:
+            cursor = {'phase': 'pending'}
+            old = _publish_kept_shared_cursor(db_root, scope, old, cursor)
+            if old is None:
+                return
+        new = advance_page(io, store.root, cursor, now, deadline=deadline)['cursor']
+        if new != cursor and _publish_kept_shared_cursor(db_root, scope, old, new) is None:
+            return
+        store._host_settle_due = new.get('next_audit_at', 0)
+        return
+    if not _verified_directory_available():
         return
     due = getattr(store, '_host_settle_due', 0)  # absent: no settle pass has run on this store yet (or it keeps no clock), so it is due now
     if _stamp(due) and due - _GRACE_SECONDS <= now < due:
