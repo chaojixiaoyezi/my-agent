@@ -494,6 +494,7 @@ def _open_loose_progress(root: Path, path: Path, *, strict: bool) -> tuple[Binar
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode):
         raise ProgressArchiveUnavailable("invalid_progress_source")
+    # absent: O_NOFOLLOW and O_NONBLOCK flags are absent on non-POSIX platforms
     descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     try:
         current = os.fstat(descriptor)
@@ -524,6 +525,7 @@ def _request_progress_source(paths, request_id, *, snapshot=None, strict=False, 
             continue
         try:
             handle, info = _open_loose_progress(paths.root, path, strict=strict)
+        # absent: candidate progress path may not exist yet, try next candidate
         except FileNotFoundError:
             continue
         except OSError as error:

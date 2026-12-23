@@ -8,11 +8,10 @@ import stat
 
 from ..common.nofollow_fs import open_directory_beneath
 from .body_chunks import row_revision as version
-from .records import SHORT_BODY_CURSOR, complete_preview, managed_body
 from .schema import _read_local_state, _write_local_state
 from .short_body_schema import DUE_SCHEMA as _DUE_SCHEMA
 from .short_body_schema import INVENTORY_SQL
-from .short_body_ticket import CLOSED_KEY
+from .short_body_ticket import CLOSED_KEY, SHORT_BODY_CURSOR, complete_preview, managed_body
 from .short_body_ticket import EXPORT_KEY as EXPORT_KEY
 
 

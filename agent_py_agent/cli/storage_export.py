@@ -933,14 +933,28 @@ def rollback(args, *, prefix=None, expected=None):
             fence.check()
 
         batch.restore_memory_migration_backups(roots, check_backup_handoff)
+        from ..agent.io.readonly_sqlite import readonly_sqlite_connection
         from ..agent.runtime_db.offline_generation_adoption import discover_runtime_db_targets
         from ..agent.user_space import kept_files
+
+        def _has_kept_state_readonly(root: Path, *, scope: str) -> bool:
+            db_path = kept_files.db_path_for_root(root, scope)
+            if not db_path.exists():
+                return False
+            with readonly_sqlite_connection(
+                db_path,
+                blocking=False,
+                require_private_directory=False,
+                stable_wal_snapshot=True,
+                readonly_shm=True,
+            ) as conn:
+                return kept_files.has_kept_state(conn)
 
         kept_exported = False
         gw_root = services.paths.root
         if gw_root is not None:
             check_backup_handoff()
-            if kept_files.count_kept_state(gw_root, scope="gateway") != (0, 0):
+            if _has_kept_state_readonly(gw_root, scope="gateway"):
                 kept_files.export_all(gw_root, scope="gateway")
                 kept_exported = True
         seen_owners: set[Path] = set()
@@ -953,7 +967,7 @@ def rollback(args, *, prefix=None, expected=None):
                     continue
                 seen_owners.add(owner_key)
                 check_backup_handoff()
-                if kept_files.count_kept_state(db_target.owner_home, scope="user") != (0, 0):
+                if _has_kept_state_readonly(db_target.owner_home, scope="user"):
                     kept_files.export_all(db_target.owner_home, scope="user")
                     kept_exported = True
         try:

@@ -1,10 +1,13 @@
 """K2a 已发布读票的值和持久标记。不持有连接或维护/写能力。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
+
+from .models import PREVIEW_CHARS
 
 SHORT_BODY_CURSOR = "local_store_short_body.v1"
 EXPORT_KEY = "local_store_short_body_export.v1"
@@ -42,3 +45,24 @@ class ForegroundReadTicket:
 
     def check_local(self, store, conn):
         return store._short_body_ticket_in(conn) == self
+
+
+def complete_preview(row) -> bytes | None:
+    """预览须与写者保存的全文摘要相符；恰好达到上限时也不能只凭长度判断。"""
+    preview = row["content_preview"]
+    if not isinstance(preview, str) or len(preview) > PREVIEW_CHARS:
+        return None
+    raw = preview.encode("utf-8")
+    return raw if hashlib.sha256(raw).hexdigest() == row["content_hash"] else None
+
+
+def managed_body(store, row):
+    """只认该 ID 的规范桶或旧平铺相对路径，不把历史外部路径视为托管正文。"""
+    ident = row["id"]
+    try:
+        for path in (store._content_file(ident), store._legacy_content_file(ident)):
+            if row["content_path"] == store._stored_path(path):
+                return path
+    except ValueError:
+        pass
+    return None

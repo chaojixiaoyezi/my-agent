@@ -70,7 +70,14 @@ from .models import PREVIEW_CHARS, LocalSearchResult
 from .schema import LOCAL_DB_EPOCH_KEY, _ordinary_store, _wait_for_local_shadow_fence
 from .search import fts_rowid_aligned
 from .short_body_schema import projection_layout
-from .short_body_ticket import CLOSED_KEY, EXPORT_KEY, SHORT_BODY_CURSOR, ForegroundReadTicket
+from .short_body_ticket import (
+    CLOSED_KEY,
+    EXPORT_KEY,
+    SHORT_BODY_CURSOR,
+    ForegroundReadTicket,
+    complete_preview as complete_preview,
+    managed_body as managed_body,
+)
 
 _OPEN_BY_DIR_FD = os.open in os.supports_dir_fd
 _UNOBSERVED_BODY_TICKET = object()
@@ -2297,25 +2304,7 @@ def prepare_derived_index(store, now, *, deadline, idle, resume_only=False):
 
 
 # 只读核对旧短正文。样本不是删除许可；旧读者打开文件时没有参与写端的互斥。
-def complete_preview(row) -> bytes | None:
-    """预览须与写者保存的全文摘要相符；恰好达到上限时也不能只凭长度判断。"""
-    preview = row["content_preview"]
-    if not isinstance(preview, str) or len(preview) > PREVIEW_CHARS:
-        return None
-    raw = preview.encode("utf-8")
-    return raw if hashlib.sha256(raw).hexdigest() == row["content_hash"] else None
-
-
-def managed_body(store, row):
-    """只认该 ID 的规范桶或旧平铺相对路径，不把历史外部路径视为托管正文。"""
-    ident = row["id"]
-    try:
-        for path in (store._content_file(ident), store._legacy_content_file(ident)):
-            if row["content_path"] == store._stored_path(path):
-                return path
-    except ValueError:
-        pass
-    return None
+# complete_preview 与 managed_body 已迁至 short_body_ticket.py 以消除循环导入，此处仅保留兼容重导出。
 
 
 def _old_and_closed(row, metadata, plan, cutoff):

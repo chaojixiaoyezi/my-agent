@@ -5526,6 +5526,7 @@ def _tail_json_rows(path: Path, max_bytes: int = 64 * 1024) -> list[dict[str, ob
             size = handle.seek(0, 2)
             handle.seek(max(0, size - max_bytes))
             data = read_at_most(handle, max_bytes)
+    # absent: progress file may not exist yet or be rotated during tail read
     except OSError:
         return []
     text = data.decode("utf-8", "replace")

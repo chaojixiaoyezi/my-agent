@@ -310,6 +310,7 @@ def _unresolved_permission_requests(chunk_path: Path, since: float) -> list[Tool
 def _permission_requests(chunk_path: Path, since: float) -> list[tuple[ToolApprovalRequest, bool]]:
     try:
         lines = jsonl_lines(chunk_path.read_text(encoding="utf-8"))
+    # absent: chunk file may not exist yet or be mid-write during status read
     except (OSError, UnicodeError):
         return []
     requested: dict[str, tuple[ToolApprovalRequest, bool]] = {}

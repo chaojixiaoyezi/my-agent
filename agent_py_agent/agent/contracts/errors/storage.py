@@ -8,6 +8,25 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "COMPACT_TOOL_INDEX_INCOMPLETE", "storage", RecoveryAction.WAIT_FOR_LOCAL_PROGRESS,
         "原始材料已保留。等原来源恢复可读后，手动重试原请求。",
     ),
+    *(error_entry(
+        code, "contract",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "托管留存文件家族目录、作用域或后缀定义不符合约定；核对准确家族定义与允许范围，不绕过路径校验。",
+    )
+      for code in (
+        "KEPT_FAMILY_INVALID_DIR",
+        "KEPT_FAMILY_INVALID_SCOPE",
+        "KEPT_FAMILY_INVALID_SUFFIX",
+    )),
+    *(error_entry(
+        code, "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "托管留存文件迁移跨根或所属分组不匹配；核对原根目录与分组记录，不跨根覆盖或强行移动。",
+    )
+      for code in (
+        "KEPT_FILES_MOVE_CROSS_ROOT",
+        "KEPT_FILES_MOVE_GROUP_MISMATCH",
+    )),
     error_entry(
         "COLD_LOCATOR_INVALID", "storage",
         RecoveryAction.MANUAL_REVIEW,
