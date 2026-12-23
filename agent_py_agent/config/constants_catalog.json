@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2178,
+  "count": 2177,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -7610,14 +7610,6 @@
       "unit": "秒",
       "category": "其它",
       "description": "measured: 12-22 本机 1,142 个用户，一步平时不到 0.25 秒；5 秒内回来的慢盘不必换线程。"
-    },
-    {
-      "name": "_LINE_IDLE_SECONDS",
-      "file": "agent_py_agent/agent/gateway_parts/owner_steps.py",
-      "value": 600.0,
-      "unit": "秒",
-      "category": "其它",
-      "description": "measured: 12-22 循环空闲时最长每 60 秒复查一次用户。"
     },
     {
       "name": "_APPROVAL_LEGACY_CHUNK_TAIL_BYTES",
