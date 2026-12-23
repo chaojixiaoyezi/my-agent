@@ -63,8 +63,12 @@ def _move_families():
 
 @pytest.mark.parametrize("use_db", [False, True])
 def test_file_and_db_modes_have_identical_behavior(tmp_path, use_db):
+    from contextlib import nullcontext
+
     root = tmp_path / "gw"
     root.mkdir()
+    scope_ctx = nullcontext() if use_db else kept_files.writable_process_scope(False)
+    scope_ctx.__enter__()
     if use_db:
         kept_files.enable_root(root, scope="gateway")
     try:
@@ -139,6 +143,7 @@ def test_file_and_db_modes_have_identical_behavior(tmp_path, use_db):
             assert report.load_error is not None
     finally:
         kept_files.close_connections(root, scope="gateway")
+        scope_ctx.__exit__(None, None, None)
 
 
 def test_concurrent_updates_no_lost_writes_and_multi_family_rollback(tmp_path):

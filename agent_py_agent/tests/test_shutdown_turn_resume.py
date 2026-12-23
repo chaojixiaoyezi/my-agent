@@ -47,6 +47,8 @@ from agent_py_agent.agent.gateway_parts import (
     request_execution,
 )
 from agent_py_agent.agent.gateway_parts.http_handlers import _public_result
+from agent_py_agent.agent.gateway_parts.progress_reader import read_progress_lines
+from agent_py_agent.tests.kept_helpers import kept_exists
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.gateway_parts.request_worker import _finish_claimed_gateway_request
 from agent_py_agent.agent.settings import AgentConfig
@@ -115,7 +117,7 @@ def _spy_closeout(monkeypatch):
 
 def _left_in_processing(paths, request_id: str) -> bool:
     return ((paths.processing / f"{request_id}.json").exists() and not (paths.terminal / f"{request_id}.json").exists()
-            and not (paths.failed / f"{request_id}.json").exists() and not (paths.responses / f"{request_id}.json").exists())
+            and not (paths.failed / f"{request_id}.json").exists() and not kept_exists(paths.responses / f"{request_id}.json"))
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
@@ -173,7 +175,7 @@ def test_refused_turn_resumes_after_restart_with_the_same_notice_on_tui_and_im(t
     _claim_again(paths, path)
     monkeypatch.setattr(request_execution, "_run_gateway_ask", lambda _context: _done_result("续跑完成"))
     response = request_execution._handle_gateway_request(agent, path)
-    chunks = [json.loads(line) for line in (paths.processing / f"{request_id}.chunks.jsonl").read_text().splitlines()]
+    chunks = [json.loads(line) for line in read_progress_lines(paths.processing / f"{request_id}.chunks.jsonl", 0)[0]]
     _finish_claimed_gateway_request(paths, path, request_id, response)
 
     notice = response["channel_delivery"]["host_notices"][0]

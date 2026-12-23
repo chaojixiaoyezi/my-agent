@@ -25,6 +25,8 @@ from agent_py_agent.agent.conversation import store_claims
 from agent_py_agent.agent.conversation.turn_resume_notice import TURN_RESUME_LIMIT_NOTICE
 from agent_py_agent.agent.gateway_parts import daemon_metadata, read_json_file, request_execution
 from agent_py_agent.agent.gateway_parts.http_handlers import _public_result
+from agent_py_agent.agent.gateway_parts.progress_reader import read_progress_lines
+from agent_py_agent.tests.kept_helpers import kept_exists
 from agent_py_agent.agent.gateway_parts.queue_service import claim_request
 from agent_py_agent.agent.gateway_parts.recovery import (
     MAX_UNPLANNED_RESUME_COUNT,
@@ -99,7 +101,7 @@ def test_unplanned_restarts_resume_up_to_the_limit_then_stop(tmp_path, monkeypat
     response = _terminal_response(paths)
     assert (response["ok"], response["status"], response["error_code"]) == (False, "failed", "TURN_RESUME_LIMIT_EXCEEDED")
     assert (response["unplanned_resume_count"], response["max_unplanned_resume_count"]) == (3, 3)
-    assert not (paths.processing / f"{_REQUEST}.json").exists() and (paths.responses / f"{_REQUEST}.json").exists()
+    assert not (paths.processing / f"{_REQUEST}.json").exists() and kept_exists(paths.responses / f"{_REQUEST}.json")
 
 
 def test_safe_restarts_and_lease_expiry_neither_count_nor_reset(tmp_path, monkeypatch):
@@ -139,7 +141,7 @@ def test_limit_notice_is_the_same_sentence_on_tui_and_im(tmp_path, monkeypatch):
     assert summary.error == TURN_RESUME_LIMIT_NOTICE, "TUI 显示 user_error"
     assert _public_result(response)["error"] == TURN_RESUME_LIMIT_NOTICE, "IM 公开结果显示 error（取自 user_error）"
     assert response["error"] == TURN_RESUME_LIMIT_NOTICE, "管理员拿完整结果，IM 显示 error"
-    chunks = [json.loads(line) for line in (paths.processing / f"{_REQUEST}.chunks.jsonl").read_text().splitlines()]
+    chunks = [json.loads(line) for line in read_progress_lines(paths.processing / f"{_REQUEST}.chunks.jsonl", 0)[0]]
     aborted = [{key: row[key] for key in ("error_code", "status")} for row in chunks if row.get("kind") == "request_aborted"]
     assert aborted == [{"error_code": "TURN_RESUME_LIMIT_EXCEEDED", "status": "failed"}], "流消费者也收到终态"
 

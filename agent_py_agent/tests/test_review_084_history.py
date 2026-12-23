@@ -28,6 +28,7 @@ from agent_py_agent.agent.gateway_parts.response_renderer import (
 )
 from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.agent.settings.model_profiles import execute_model_profile_operation
+from agent_py_agent.tests.kept_helpers import kept_json
 
 
 def _owned_agent(tmp_path, channel):
@@ -100,7 +101,7 @@ def _dispatch(tmp_path, monkeypatch, *, stop_at_final_observation=False, channel
     report = read_gateway_terminal_envelope_report(canonical, request_id=request_id)
     assert report.load_error is None
     raw = read_gateway_terminal_response_file(canonical, request_id=request_id, require_exists=True)
-    return agent, thread_id, report.payload, raw, json.loads(response_path.read_bytes())
+    return agent, thread_id, report.payload, raw, kept_json(response_path)
 
 
 def _local_history(agent, channel="chat"):

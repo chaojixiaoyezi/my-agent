@@ -18,6 +18,7 @@ from agent_py_agent.agent.gateway_parts.inbox_fairness import (
 from agent_py_agent.agent.gateway_parts.io import write_gateway_request
 from agent_py_agent.agent.gateway_parts.paths import GatewayPaths, gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
+from agent_py_agent.tests.kept_helpers import kept_exists, kept_paths, put_kept
 
 
 def _payload(request_id, owner, text="synthetic"):
@@ -184,14 +185,14 @@ def test_real_http_ask_saturation_is_unstarted_and_receipt_replay_works(tmp_path
         with offer("original", "user-one") as response:
             assert response.status == 202
             first = json.load(response)["request_id"]
-        before = set((paths.root / "input_receipts").glob("*.json"))
+        before = set(kept_paths(paths.root / "input_receipts", "*.json"))
         with pytest.raises(HTTPError) as denied:
             offer("new", "user-one")
         with denied.value as response:
             body = json.load(response)
             assert response.code == 503 and response.headers["Retry-After"] == "2"
             assert body["error_code"] == "GATEWAY_INBOX_SATURATED" and body["effect_outcome"] == "not_started"
-        assert before == set((paths.root / "input_receipts").glob("*.json"))
+        assert before == set(kept_paths(paths.root / "input_receipts", "*.json"))
 
         with offer("original", "user-one") as response:
             assert response.status == 202 and json.load(response)["request_id"] == first
@@ -404,8 +405,7 @@ def test_cancelled_stable_id_can_reprepare_with_different_serialized_bytes(tmp_p
     fresh = _payload("stable", "owner", "new payload with a different size")
     with reserve_gateway_inbox(paths, fresh, source="receipt"):
         scope = paths.root / "input_receipts" / "stable.json"
-        scope.parent.mkdir(exist_ok=True)
-        scope.write_text("present", encoding="utf-8")
+        put_kept(scope, b"present")
     with inbox_fairness._connect(paths) as conn:
         state = conn.execute("SELECT units, bytes FROM inbox_usage WHERE scope=''").fetchone()
     assert state == (1, inbox_fairness._request_bytes(fresh))
@@ -543,10 +543,10 @@ def test_input_receipt_returns_stock_with_the_loaded_budget(configured_ledger, s
             updated = replace(receipt, state="consumed", updated_at=time())
             if settlement == "cold":
                 assert write_consumed_gateway_input_locked(paths, updated, period="day", max_bytes=1024 * 1024)
-                assert not receipt_path.exists()
+                assert not kept_exists(receipt_path)
             else:
                 delivery._commit_consumed_input_locked(paths, updated)
-                assert receipt_path.exists()
+                assert kept_exists(receipt_path)
 
     assert timeouts == pytest.approx([0.5], abs=0.05)
     assert delivery.read_gateway_input_receipt(paths, payload["id"]) == updated
@@ -641,7 +641,7 @@ def test_expired_feishu_binding_refunds_bound_or_consumed_input(configured_ledge
                 assert write_consumed_gateway_input_locked(paths, consumed, period="day", max_bytes=1024 * 1024)
             elif settlement == "hot":
                 delivery._commit_consumed_input_locked(paths, consumed)
-    assert delivery.gateway_input_receipt_path(paths, request_id).exists() == (settlement != "cold")
+    assert kept_exists(delivery.gateway_input_receipt_path(paths, request_id)) == (settlement != "cold")
     _expire_inbox_ticket(paths, request_id)
     replacement = {**payload, "id": "replacement"}
     assert write_gateway_request(paths, replacement).exists()

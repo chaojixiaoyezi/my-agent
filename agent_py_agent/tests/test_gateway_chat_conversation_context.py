@@ -112,6 +112,7 @@ from agent_py_agent.agent.task_progress import (
     write_task_progress,
 )
 from agent_py_agent.tests._gateway_history_helpers import context_history, history_source_of
+from agent_py_agent.tests.kept_helpers import kept_exists, kept_json
 from agent_py_agent.tests._tool_runtime_harness import canonical_test_call
 from agent_py_agent.tests.support.home_records import index_rows
 from agent_py_agent.tests.test_committed_model_messages import _commit_writer_fixture
@@ -1528,15 +1529,15 @@ def test_two_gateway_foreground_turns_share_one_lane_and_fresh_history(tmp_path,
         finally:
             release_first.set()
         assert scheduled[0].result(timeout=20)
-        assert json.loads(first_response.read_text())["ok"]
+        assert kept_json(first_response)["ok"]
         deadline = time.monotonic() + 15
-        while not second_response.exists() and time.monotonic() < deadline:
+        while not kept_exists(second_response) and time.monotonic() < deadline:
             maintain_gateway_history_repairs(limit=4)
             if request_worker.dispatch_pending_requests(paths, limits, submit):
                 assert scheduled[-1].result(timeout=20)
             else:
                 time.sleep(0.02)
-        assert second_response.is_file() and json.loads(second_response.read_text())["ok"]
+        assert kept_exists(second_response) and kept_json(second_response)["ok"]
     assert second_entered.is_set()
     assert ("user", "第一轮先运行") in second_history
     thread = agent.conversation_store.threads.resolve(
