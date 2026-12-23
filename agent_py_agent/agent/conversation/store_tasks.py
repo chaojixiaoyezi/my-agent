@@ -56,28 +56,30 @@ def _update_thread_file_atomic(
     from .thread_read_index import publish_thread
 
     if kept_files.active_ref(path) is not None:
+        from .session_list_index import _stamp
+
         with _owner_kept_tx(path, durable=False):
             flush_staged_thread_path(path)
-            index_changed = False
+            dir_before = _stamp(path.parent)
+            changed = False
 
             def wrapped_updater(data: dict[str, Any]) -> dict[str, Any]:
-                nonlocal index_changed
+                nonlocal changed
                 result = updater(data)
-                if result != data and data and result:
-                    try:
-                        before = ConversationThread.from_dict(data)
-                        after = ConversationThread.from_dict(result)
-                        index_changed = not _thread_index_keys_preserved(before, after)
-                    except (KeyError, TypeError, ValueError):  # keep: nonstandard payload still publishes thread index
-                        index_changed = True
+                if result != data:
+                    changed = True
                 return result
 
             try:
                 saved = update_json_file_atomic(path, wrapped_updater, require_existing=require_existing)
             finally:
                 _drop_cached_thread(path)
-            if index_changed:
-                publish_thread(ThreadStore(ConversationStorage(path.parent.parent, initialize=False)), path)
+            if changed:
+                publish_thread(
+                    ThreadStore(ConversationStorage(path.parent.parent, initialize=False)),
+                    path,
+                    source_before=dir_before,
+                )
             return saved
 
     committed = False

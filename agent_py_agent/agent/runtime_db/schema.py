@@ -614,6 +614,114 @@ _BASE_RUNTIME_SQL = (
         changes INTEGER NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS conv_list_meta (
+        index_kind TEXT NOT NULL,
+        conv_scope TEXT NOT NULL,
+        key TEXT NOT NULL,
+        value TEXT NOT NULL,
+        PRIMARY KEY(index_kind, conv_scope, key)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS threadlist_entries (
+        conv_scope TEXT NOT NULL,
+        path TEXT NOT NULL,
+        sort_at REAL NOT NULL,
+        filter_key TEXT NOT NULL,
+        stamp TEXT NOT NULL,
+        generation INTEGER NOT NULL,
+        PRIMARY KEY(conv_scope, path)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_threadlist_order ON threadlist_entries(conv_scope, filter_key, sort_at DESC, path DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_threadlist_order_all ON threadlist_entries(conv_scope, sort_at DESC, path DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_threadlist_generation ON threadlist_entries(conv_scope, generation, path)",
+    """
+    CREATE TABLE IF NOT EXISTS sessiontasklist_entries (
+        conv_scope TEXT NOT NULL,
+        path TEXT NOT NULL,
+        sort_at REAL NOT NULL,
+        filter_key TEXT NOT NULL,
+        stamp TEXT NOT NULL,
+        generation INTEGER NOT NULL,
+        PRIMARY KEY(conv_scope, path)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_sessiontasklist_order ON sessiontasklist_entries(conv_scope, filter_key, sort_at DESC, path DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_sessiontasklist_order_all ON sessiontasklist_entries(conv_scope, sort_at DESC, path DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_sessiontasklist_generation ON sessiontasklist_entries(conv_scope, generation, path)",
+    """
+    CREATE TABLE IF NOT EXISTS sessiontasklist_artifact_refs (
+        conv_scope TEXT NOT NULL,
+        artifact_id TEXT NOT NULL,
+        task_path TEXT NOT NULL,
+        PRIMARY KEY(conv_scope, artifact_id, task_path)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_sessiontasklist_artifact_task ON sessiontasklist_artifact_refs(conv_scope, task_path)",
+    """
+    CREATE TABLE IF NOT EXISTS sessiontasklist_artifact_errors (
+        conv_scope TEXT NOT NULL,
+        task_path TEXT NOT NULL,
+        PRIMARY KEY(conv_scope, task_path)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS sessiontasklist_changes (
+        conv_scope TEXT NOT NULL,
+        path TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        PRIMARY KEY(conv_scope, path),
+        UNIQUE(conv_scope, position)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS sessiontasklist_publications (
+        conv_scope TEXT NOT NULL,
+        path TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        birth INTEGER NOT NULL,
+        deleted INTEGER NOT NULL,
+        published_at REAL NOT NULL,
+        PRIMARY KEY(conv_scope, path)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_sessiontasklist_tombstones ON sessiontasklist_publications(conv_scope, published_at, path) WHERE deleted=1",
+    """
+    CREATE TABLE IF NOT EXISTS sessiontasklist_sent_sources (
+        conv_scope TEXT NOT NULL,
+        path TEXT NOT NULL,
+        stamp TEXT NOT NULL,
+        sender TEXT,
+        PRIMARY KEY(conv_scope, path)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_sessiontasklist_sent_sender ON sessiontasklist_sent_sources(conv_scope, sender, path) WHERE sender <> '' OR sender IS NULL",
+    """
+    CREATE TABLE IF NOT EXISTS learningpending_entries (
+        conv_scope TEXT NOT NULL,
+        path TEXT NOT NULL,
+        sort_at REAL NOT NULL,
+        filter_key TEXT NOT NULL,
+        stamp TEXT NOT NULL,
+        generation INTEGER NOT NULL,
+        PRIMARY KEY(conv_scope, path)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_learningpending_order ON learningpending_entries(conv_scope, filter_key, sort_at DESC, path DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_learningpending_order_all ON learningpending_entries(conv_scope, sort_at DESC, path DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_learningpending_generation ON learningpending_entries(conv_scope, generation, path)",
+    """
+    CREATE TABLE IF NOT EXISTS learningpending_references (
+        conv_scope TEXT NOT NULL,
+        path TEXT NOT NULL,
+        stamp TEXT NOT NULL,
+        generation INTEGER NOT NULL,
+        PRIMARY KEY(conv_scope, path)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_learningpending_ref_gen ON learningpending_references(conv_scope, generation, path)",
 )
 
 

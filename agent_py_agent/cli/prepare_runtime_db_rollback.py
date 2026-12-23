@@ -707,6 +707,7 @@ def _prepare_rollback(args, budget) -> dict:
         if root is not None:
             _ROLLBACK_SEGMENT_HANDLERS[lane](root, receipt, apply=apply)
     if receipt["state"] in allowed_states:
+        from ..agent.conversation.session_list_index import export_session_task_list_projections
         from ..agent.user_space import kept_files
 
         owner_rows, owner_fams = kept_files.count_kept_state(owner_home, scope="user")
@@ -727,6 +728,8 @@ def _prepare_rollback(args, budget) -> dict:
                     if (owner_rows or owner_fams)
                     else []
                 )
+                if owner_rows or owner_fams:
+                    owner_written.extend(export_session_task_list_projections(owner_home))
                 receipt["effect_outcome"] = "committed"
                 receipt["kept_files"] = {
                     "owner_exported": len(owner_written),

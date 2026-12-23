@@ -111,9 +111,86 @@ class ThreadReadIndex(SessionListIndex):
 
     def report(self, *, limit, workspace_dir=None):
         """一次最多回填128目录项和读取limit个候选；优先走无锁只读快路，未追平显式返回partial。"""
+        from ..user_space import kept_files
         from .store_threads import _clone_cached_thread
 
         key = _workspace(workspace_dir) if workspace_dir is not None else None
+        if self._rt_active():
+            t = self._rt_info
+            assert t is not None
+            where, args = ("", ()) if key is None else (" AND filter_key=?", (key,))
+            fast_candidates = None
+            fallback_candidates = None
+            initialized = False
+            with kept_files._borrow_read_connection(t.owner_root, "user") as ro_conn:
+                meta_dir = self._rt_meta(ro_conn, "directory")
+                initialized = bool(meta_dir) and "_refresh" not in self.__dict__
+                ready = (
+                    initialized
+                    and self._rt_meta(ro_conn, "complete") == "1"
+                    and meta_dir == self._rt_kept_dir_stamp(ro_conn)
+                )
+                rows = ro_conn.execute(
+                    "SELECT path, stamp, sort_at, filter_key FROM threadlist_entries "
+                    "WHERE conv_scope=?" + where + " ORDER BY sort_at DESC, path DESC LIMIT ?",
+                    (t.conv_scope, *args, limit),
+                ).fetchall()
+                if ready:
+                    fast_candidates = rows
+                else:
+                    fallback_candidates = rows
+            if fast_candidates is not None:
+                mismatched = [
+                    row["path"]
+                    for row in fast_candidates
+                    if not self._fast_row_still_matches_source(row, self.root / row["path"])
+                ]
+                if not mismatched:
+                    return self._load_candidate_rows(fast_candidates, key=key)
+                result, errors = self._load_candidate_rows(fast_candidates, key=key)
+                errors.append(self._partial_error())
+                return result, errors
+            if initialized:
+                result, errors = self._load_candidate_rows(fallback_candidates or (), key=key)
+                errors.append(self._partial_error())
+                return result, errors
+            try:
+                with kept_files.transaction(t.owner_root, scope="user", durable=False) as conn:
+                    complete = self._rt_refresh(conn)
+                    candidates = conn.execute(
+                        "SELECT path, stamp FROM threadlist_entries "
+                        "WHERE conv_scope=?" + where + " ORDER BY sort_at DESC, path DESC LIMIT ?",
+                        (t.conv_scope, *args, limit),
+                    ).fetchall()
+                    result, errors = [], []
+                    changed = False
+                    for row in candidates:
+                        path = self.root / row["path"]
+                        if _stamp(path) != row["stamp"]:
+                            self._rt_record(conn, path, int(self._rt_meta(conn, "generation", "1")))
+                            complete = False
+                            changed = True
+                        error = self._oversize(path)
+                        thread = None
+                        if error is None:
+                            thread, error = self.threads._load_path_report(path, clone=False)
+                        if error:
+                            errors.append(error)
+                        elif thread is not None and (key is None or _workspace(thread.workspace_root) == key):
+                            result.append(_clone_cached_thread(thread))
+                    if changed:
+                        self._rt_put_meta(conn, "revision", int(self._rt_meta(conn, "revision", "0")) + 1)
+                    if not complete:
+                        errors.append(self._partial_error())
+                    result.sort(key=lambda item: (item.updated_at, item.thread_id))
+                    return result, errors
+            except (BlockingIOError, sqlite3.OperationalError) as exc:
+                if not _is_busy_or_locked_error(exc):
+                    raise
+                result, errors = self._load_candidate_rows(fallback_candidates or (), key=key)
+                errors.append(self._partial_error())
+                return result, errors
+
         probed_changes: list[str] = []
         fast_candidates = None
         fallback_candidates = None
@@ -209,6 +286,29 @@ class ThreadReadIndex(SessionListIndex):
         """后台每轮只推进现有目录页；调用者负责调度抖动和轮次预算。"""
         if budget is not None and budget.exhausted():
             return {"coverage": "partial", "side_effects": "not_started"}
+        if self._rt_active():
+            from ..user_space import kept_files
+
+            t = self._rt_info
+            assert t is not None
+            with kept_files._borrow_read_connection(t.owner_root, "user") as ro_conn:
+                if (
+                    self._rt_meta(ro_conn, "complete") == "1"
+                    and self._rt_meta(ro_conn, "directory") == self._rt_kept_dir_stamp(ro_conn)
+                ):
+                    return {"coverage": "complete", "side_effects": "projection_only"}
+            with kept_files.transaction(t.owner_root, scope="user", durable=False) as conn:
+                passes = self._rt_meta(conn, "passes_completed", "0")
+                self._uncached_refresh = True
+                try:
+                    complete = self._rt_refresh(conn, budget=budget)
+                finally:
+                    self._uncached_refresh = False
+                ended = self._rt_meta(conn, "passes_completed", "0") != passes
+            outcome = {"coverage": "complete" if complete else "partial", "side_effects": "projection_only"}
+            if ended:
+                outcome["pass_complete"] = True
+            return outcome
         with self._connection(blocking=budget is None) as conn:
             passes = self._meta(conn, "passes_completed", "0")
             self._uncached_refresh = True
@@ -224,16 +324,16 @@ class ThreadReadIndex(SessionListIndex):
         return outcome
 
 
-def publish_thread(threads, path):
+def publish_thread(threads, path, *, source_before=None):
     """写后重读canonical；投影失败不把已成功业务写入伪装成未执行。"""
     from ..concurrency.creation_scope import defer_until_creation_guards_exit
 
     # 传路径，创建回滚或并发推进时同样以锁外重新读取的规范线程为准。
     if not defer_until_creation_guards_exit(lambda _: _publish_current_thread(threads, path)):
-        _publish_current_thread(threads, path)
+        _publish_current_thread(threads, path, source_before=source_before)
 
 
-def _publish_current_thread(threads, path):
+def _publish_current_thread(threads, path, *, source_before=None):
     import logging
     import sqlite3
 
@@ -241,7 +341,7 @@ def _publish_current_thread(threads, path):
 
     index = threads._get_read_index() if isinstance(threads, ThreadStore) else ThreadReadIndex(threads)
     try:
-        index.publish(path)
+        index.publish(path, source_before=source_before)
     except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
         logging.getLogger(__name__).warning("THREAD_INDEX_PUBLISH_FAILED canonical_committed=true type=%s reason=%s",
                                            type(exc).__name__, str(exc))

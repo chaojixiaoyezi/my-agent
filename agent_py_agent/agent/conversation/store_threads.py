@@ -218,15 +218,15 @@ def flush_staged_thread_path(path: Path, *, threads_store: ThreadStore | None = 
             return False
         encoded = json.dumps(overlay.payload, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
         with kept_files.transaction(ref.root, scope="user", durable=False):
+            from .thread_read_index import publish_thread
+
+            dir_before = _stamp(path.parent)
             new_rev = kept_files.write(path, encoded, durable=False)
             with _THREAD_OVERLAYS_LOCK:
                 _THREAD_OVERLAYS.pop(path_key, None)
             _store_cached_thread_version(path, new_rev, len(encoded), overlay.thread)
-            if overlay.needs_publish:
-                from .thread_read_index import publish_thread
-
-                target_store = threads_store if threads_store is not None else ThreadStore(ConversationStorage(path.parent.parent, initialize=False))
-                publish_thread(target_store, path)
+            target_store = threads_store if threads_store is not None else ThreadStore(ConversationStorage(path.parent.parent, initialize=False))
+            publish_thread(target_store, path, source_before=dir_before)
         return True
 
 
@@ -1666,12 +1666,13 @@ class ThreadStore:
                 options = {} if blocking else {"blocking": False}
                 if prepared_path is not None:
                     options["prepared_path"] = prepared_path
+                dir_before = _stamp(self.storage.threads_dir)
                 write_json_file_atomic(path, thread.to_dict(), **options)
             finally:
                 _exit_non_display_mutation(root_key, mutated=True)
                 _drop_cached_thread(path)
             from .thread_read_index import publish_thread
-            publish_thread(self, path)
+            publish_thread(self, path, source_before=dir_before)
 
     def _update_atomic_impl(
         self,
@@ -1761,14 +1762,14 @@ class ThreadStore:
                     return _clone_cached_thread(updated_thread)
                 encoded = json.dumps(result_payload, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
                 with kept_files.transaction(ref.root, scope="user", durable=False):
+                    from .thread_read_index import publish_thread
+
+                    dir_before = _stamp(self.storage.threads_dir)
                     new_rev = kept_files.write(path, encoded, durable=False)
                     with _THREAD_OVERLAYS_LOCK:
                         _THREAD_OVERLAYS.pop(path_key, None)
                     _store_cached_thread_version(path, new_rev, len(encoded), updated_thread)
-                    if total_publish:
-                        from .thread_read_index import publish_thread
-
-                        publish_thread(self, path)
+                    publish_thread(self, path, source_before=dir_before)
                 return _clone_cached_thread(updated_thread)
 
         threads_dir = self.storage.threads_dir
@@ -2349,12 +2350,13 @@ def _succeed_thread(threads, thread_id, *, title, binding, validate=None):
                         _enter_non_display_mutation(root_key)
                         try:
                             if kept_files.active_ref(candidate_path) is not None:
+                                dir_before = _stamp(threads.storage.threads_dir)
                                 kept_files.remove(candidate_path, missing_ok=True, durable=False)
                                 _drop_thread_overlay(candidate_path)
                                 _drop_cached_thread(candidate_path)
                                 from .thread_read_index import publish_thread
 
-                                publish_thread(threads, candidate_path)
+                                publish_thread(threads, candidate_path, source_before=dir_before)
                             else:
                                 from ..common.nofollow_fs import unlink_file_beneath
 
@@ -2488,11 +2490,13 @@ def create_thread_atomic(threads: ThreadStore, thread: ConversationThread) -> Co
     _drop_thread_overlay(path)
     with _owner_kept_tx(path, durable=False):
         _enter_non_display_mutation(root_key)
-        try:
-            result = update_json_file_atomic(path, create)
-        finally:
-            _exit_non_display_mutation(root_key, mutated=True)
-            _drop_cached_thread(path)
-        from .thread_read_index import publish_thread
-        publish_thread(threads, path)
+        with _owner_kept_tx(path, durable=False):
+            dir_before = _stamp(threads.storage.threads_dir)
+            try:
+                result = update_json_file_atomic(path, create)
+            finally:
+                _exit_non_display_mutation(root_key, mutated=True)
+                _drop_cached_thread(path)
+            from .thread_read_index import publish_thread
+            publish_thread(threads, path, source_before=dir_before)
     return ConversationThread.from_dict(result)

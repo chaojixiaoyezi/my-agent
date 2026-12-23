@@ -180,9 +180,17 @@ def _write_completion_metadata(host, task, updater, *, deadline=None):
             raise ValueError("COMPLETION_CONTEXT_MISMATCH")
         return replace(current, metadata=updater(current)).to_dict()
     store = host.conversation_store.session_tasks
-    saved = SessionTask.from_dict(store._update_task(task.task_id, update, deadline=deadline))
-    options = {} if deadline is None else {"blocking": False}
-    store._learning_index().publish(store._path(task.task_id), **options)
+    path = store._path(task.task_id)
+    split = extract_user_owner_root(path.parts)
+    tx_scope = (
+        kept_files.transaction(split[0], scope="user", durable=False)
+        if split is not None and kept_files.active_ref(path) is not None
+        else nullcontext()
+    )
+    with tx_scope:
+        saved = SessionTask.from_dict(store._update_task(task.task_id, update, deadline=deadline))
+        options = {} if deadline is None else {"blocking": False}
+        store._learning_index().publish(path, **options)
     return saved
 
 
@@ -850,7 +858,13 @@ class SessionTaskStore:
     def _update_task(self, task_id, updater, *, after_write=None, deadline=None):
         path = self._path(task_id)
         index = self._list_index()
-        with ExitStack() as locks:
+        split = extract_user_owner_root(path.parts)
+        tx_scope = (
+            kept_files.transaction(split[0], scope="user", durable=False)
+            if split is not None and kept_files.active_ref(path) is not None
+            else nullcontext()
+        )
+        with tx_scope, ExitStack() as locks:
             def prepare(payload):
                 updated = updater(payload)
                 # Acquire the publication lock only after the canonical read and validation.
@@ -1495,9 +1509,17 @@ class SessionTaskStore:
             )
             return updated.to_dict()
 
-        with path_category(self._path(task_id), LockLevel.TASK_STORE):
-            self._update_task(task_id, updater)
-        self._learning_index().publish(self._path(task_id))
+        path = self._path(task_id)
+        split = extract_user_owner_root(path.parts)
+        tx_scope = (
+            kept_files.transaction(split[0], scope="user", durable=False)
+            if split is not None and kept_files.active_ref(path) is not None
+            else nullcontext()
+        )
+        with tx_scope:
+            with path_category(path, LockLevel.TASK_STORE):
+                self._update_task(task_id, updater)
+            self._learning_index().publish(path)
         loaded = self.load(task_id)
         assert loaded is not None
         return loaded

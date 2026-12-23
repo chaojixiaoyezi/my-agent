@@ -933,6 +933,7 @@ def rollback(args, *, prefix=None, expected=None):
             fence.check()
 
         batch.restore_memory_migration_backups(roots, check_backup_handoff)
+        from ..agent.conversation.session_list_index import export_session_task_list_projections
         from ..agent.runtime_db.offline_generation_adoption import discover_runtime_db_targets
         from ..agent.user_space import kept_files
 
@@ -955,6 +956,7 @@ def rollback(args, *, prefix=None, expected=None):
                 check_backup_handoff()
                 if kept_files.count_kept_state(db_target.owner_home, scope="user") != (0, 0):
                     kept_files.export_all(db_target.owner_home, scope="user")
+                    export_session_task_list_projections(db_target.owner_home)
                     kept_exported = True
         try:
             frozen = batch.freeze(roots)

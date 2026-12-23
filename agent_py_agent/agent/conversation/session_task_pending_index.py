@@ -56,7 +56,10 @@ class SessionTaskPendingIndex(SessionListIndex):
 
         super().__init__(root, kind="session_task", reader=read_learning)
         self.path = self.root.parent / f".{self.root.name}-learning-pending.sqlite3"
-        self.scope = hashlib.sha256(str(self.path.resolve()).encode()).hexdigest()[:24]
+        self.scope = hashlib.sha256(str(self._resolved_root.parent / self.path.name).encode()).hexdigest()[:24]
+
+    def _runtime_index_kind(self) -> str | None:
+        return "learningpending"
 
     # LLM: 旧库没有非 owed 定位；同一原索引锁与建表写事务内幂等升级，重开有界回填而非宣称完整。
     # 函数用途: 建立只含路径、文件身份和代次的引用表，兼容既有待办数据库。
@@ -91,6 +94,8 @@ class SessionTaskPendingIndex(SessionListIndex):
 
     def refresh_page(self, *, budget) -> dict:
         """无定位行的已发布空页没有需要轮转的文件，目录、脏标记或代次变化即回原有界修复。"""
+        if self._rt_active():
+            return super().refresh_page(budget=budget)
         with self._task_page_snapshot(blocking=False) as conn:
             if conn is not None:
                 try:

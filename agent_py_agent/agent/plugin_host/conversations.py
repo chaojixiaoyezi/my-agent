@@ -376,9 +376,17 @@ class ConversationDomain:
             raise HostAPIError("INVALID_SCHEMA")
         if action != "threads.create":
             self.require_thread(store, payload["thread_id"], authorized, context)
+        from ..user_space import kept_files
+
         receipt_key = digest([context.owner_home.owner_id, authorized.binding.installation_ref, action, key])
         fingerprint = digest(payload)
-        with locked_file_transition(store.storage.threads_dir / (".plugin-" + receipt_key)), ExitStack() as activity_locks:
+        kept_lock = store.storage.threads_dir / "transitions" / f"plugin-{receipt_key}.transition"
+        lock_target = (
+            kept_lock
+            if kept_files.will_use_kept(kept_lock)
+            else (store.storage.threads_dir / (".plugin-" + receipt_key))
+        )
+        with locked_file_transition(lock_target), ExitStack() as activity_locks:
             read_context(authorized)
             for row in self.all_threads(store):
                 receipt = thread_state(row).get("receipts", {}).get(receipt_key)

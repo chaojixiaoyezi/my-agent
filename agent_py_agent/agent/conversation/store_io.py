@@ -303,7 +303,13 @@ def kept_read_active(path: Path) -> bool:
     from ..user_space.kept_file_families import resolve_kept_path
 
     resolved = resolve_kept_path(path)
-    if resolved is None or not os.path.isdir(resolved.root):
+    if resolved is None:
+        return False
+    if (
+        f"{resolved.family.scope}:{resolved.root}:{resolved.family.name}" not in kept_files._ENABLED_FAMILIES
+        and f"{resolved.family.scope}:{resolved.root}" not in kept_files._ENABLED_ROOTS
+        and not os.path.isdir(resolved.root)
+    ):
         return False
     return kept_files.active_ref(path) is not None
 
@@ -313,7 +319,13 @@ def kept_dir_read_active(directory: Path) -> bool:
     from ..user_space.kept_file_families import resolve_kept_dir_ref
 
     resolved = resolve_kept_dir_ref(directory)
-    if resolved is None or not os.path.isdir(resolved.root):
+    if resolved is None:
+        return False
+    if (
+        f"{resolved.family.scope}:{resolved.root}:{resolved.family.name}" not in kept_files._ENABLED_FAMILIES
+        and f"{resolved.family.scope}:{resolved.root}" not in kept_files._ENABLED_ROOTS
+        and not os.path.isdir(resolved.root)
+    ):
         return False
     return kept_files.active_dir(directory) is not None
 

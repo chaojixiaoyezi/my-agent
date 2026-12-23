@@ -220,7 +220,7 @@ def retire_settled_thread(store, path, found, *, current, owner_root):
                 if usage.parent.is_dir():
                     usage_dir = work.directory(usage.parent)
                     plans.extend(((usage_dir, usage), (usage_dir, usage.with_name(f".{usage.name}.append-once"))))
-                if storage.threads_dir.is_dir():
+                if kept_files.active_dir(storage.threads_dir) is None and storage.threads_dir.is_dir():
                     threads = work.directory(storage.threads_dir)
                     plans.append((threads, storage.thread_path(thread_id)))
                     for binding in thread.channel_bindings:

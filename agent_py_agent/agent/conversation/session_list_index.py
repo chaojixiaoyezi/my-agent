@@ -17,11 +17,12 @@ import time
 import uuid
 from collections import OrderedDict, deque
 from collections.abc import Callable
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
-from ..common.json_io import locked_json_path
+from ..common.json_io import check_io_deadline, locked_json_path
 from ..common.nofollow_fs import ensure_private_dir
 from ..io import sqlite_scope
 from ..io.readonly_sqlite import readonly_sqlite_connection
@@ -36,10 +37,12 @@ from ..io.sqlite_scope import (
 from ..runtime_db.recovery_guard import (
     RuntimeDatabaseDeferred,
     guarded_runtime_connect,
+    retire_idle_runtime_connections,
     runtime_db_recovery_pending,
 )
 from ..user_space import kept_files
 from ..user_space.directory_paging import directory_page
+from ..user_space.kept_file_families import resolve_kept_dir_ref
 from .projection_sqlite import close_failed_factory
 
 _REBUILD_BATCH = 128
@@ -83,6 +86,14 @@ _RESOLVED_INDEX_ROOTS: OrderedDict[str, tuple[tuple[int, int], Path]] = OrderedD
 
 def _resolve_root_path(root: Path | str, *, strict: bool = False) -> Path:
     path = root if isinstance(root, Path) else Path(root)
+    if not strict:
+        dir_ref = resolve_kept_dir_ref(path)
+        if dir_ref is not None and (
+            f"{dir_ref.family.scope}:{dir_ref.root}:{dir_ref.family.name}" in kept_files._ENABLED_FAMILIES
+            or not os.path.lexists(path)
+        ):
+            rel = path.relative_to(dir_ref.root)
+            return _resolve_root_path(dir_ref.root, strict=False).joinpath(*rel.parts)
     key = str(path)
     dev_ino: tuple[int, int] | None = None
     try:
@@ -403,6 +414,286 @@ def _stamp(path: Path) -> str:
     return f"{item.st_dev}:{item.st_ino}:{item.st_size}:{item.st_mtime_ns}:{item.st_ctime_ns}"
 
 
+def _disk_only_stamp(path: Path) -> str:
+    try:
+        item = path.lstat()
+    except FileNotFoundError:  # absent: 切换前磁盘源目录或文件不存在时返回 missing 戳记
+        return "missing"
+    if stat.S_ISLNK(item.st_mode) or (not stat.S_ISREG(item.st_mode) and not stat.S_ISDIR(item.st_mode)):
+        raise ValueError("list projection source is not a regular file/directory")
+    return f"{item.st_dev}:{item.st_ino}:{item.st_size}:{item.st_mtime_ns}:{item.st_ctime_ns}"
+
+
+@dataclass(frozen=True, slots=True)
+class _RuntimeListTarget:
+    owner_root: Path
+    index_kind: str
+    conv_scope: str
+    marker_family: str
+    kept_family_name: str
+    item_table: str
+
+
+_RT_ITEM_TABLES = {
+    "threadlist": "threadlist_entries",
+    "sessiontasklist": "sessiontasklist_entries",
+    "learningpending": "learningpending_entries",
+}
+
+_RT_LEGACY_SIDECAR_EXTS = (
+    "",
+    "-wal",
+    "-shm",
+    "-journal",
+    ".dirty",
+    ".lock",
+    ".generation.lock",
+    ".recovery-intent.json",
+    ".recovery-intent.json.lock",
+)
+
+
+def _resolve_runtime_list_target(root: Path, index_kind: str | None) -> _RuntimeListTarget | None:
+    if index_kind is None:
+        return None
+    dir_ref = resolve_kept_dir_ref(root)
+    if dir_ref is None:
+        return None
+    rel_parts = root.relative_to(dir_ref.root).parts
+    if len(rel_parts) < 2:
+        return None
+    conv_scope = "/".join(rel_parts[:-1])
+    return _RuntimeListTarget(
+        owner_root=dir_ref.root,
+        index_kind=index_kind,
+        conv_scope=conv_scope,
+        marker_family=f"idx_{index_kind}:{conv_scope}",
+        kept_family_name=dir_ref.family.name,
+        item_table=_RT_ITEM_TABLES[index_kind],
+    )
+
+
+def _kept_dir_delta_is_one(before_stamp: str, after_stamp: str) -> bool:
+    before_parts = _parse_display_dir_stamp(before_stamp)
+    after_parts = _parse_display_dir_stamp(after_stamp)
+    if (
+        before_parts is None
+        or after_parts is None
+        or before_parts[:3] != ("keptdir", "1", "0")
+        or after_parts[:3] != ("keptdir", "1", "0")
+    ):
+        return False
+    return (
+        before_parts[3].isdecimal()
+        and after_parts[3].isdecimal()
+        and int(after_parts[3]) - int(before_parts[3]) == 1
+    )
+
+
+def export_session_task_list_projections(
+    owner_home: Path,
+    *,
+    target_root: Path | None = None,
+) -> list[Path]:
+    """退回 1208 时导回标'混'的 O07 会话任务列表小库（保留游标代次、删除墓碑位置与发布时刻），原位导回时清空 runtime.db 列表投影表。"""
+    owner_home = Path(owner_home)
+    dest_root = owner_home if target_root is None else Path(target_root)
+    in_place = target_root is None or dest_root.resolve(strict=False) == owner_home.resolve(strict=False)
+    db_path = owner_home / "runtime.db"
+    if not db_path.is_file():
+        return []
+
+    scopes_data: dict[str, dict[str, list]] = {}
+    has_list_tables = False
+    with kept_files._borrow_read_connection(owner_home, "user", writable_hint=False) as conn:
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conv_list_meta' LIMIT 1"
+        ).fetchone() is None:
+            return []
+        has_list_tables = True
+        scopes = sorted(
+            {
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT DISTINCT conv_scope FROM conv_list_meta WHERE index_kind='sessiontasklist' "
+                    "UNION SELECT DISTINCT conv_scope FROM sessiontasklist_publications "
+                    "UNION SELECT DISTINCT conv_scope FROM sessiontasklist_changes "
+                    "UNION SELECT DISTINCT conv_scope FROM sessiontasklist_entries"
+                ).fetchall()
+            }
+        )
+        for scope in scopes:
+            scopes_data[scope] = {
+                "meta": list(
+                    conn.execute(
+                        "SELECT key, value FROM conv_list_meta WHERE index_kind='sessiontasklist' AND conv_scope=?",
+                        (scope,),
+                    ).fetchall()
+                ),
+                "entries": list(
+                    conn.execute(
+                        "SELECT path, sort_at, filter_key, stamp, generation FROM sessiontasklist_entries WHERE conv_scope=?",
+                        (scope,),
+                    ).fetchall()
+                ),
+                "artifact_refs": list(
+                    conn.execute(
+                        "SELECT artifact_id, task_path FROM sessiontasklist_artifact_refs WHERE conv_scope=?",
+                        (scope,),
+                    ).fetchall()
+                ),
+                "artifact_errors": list(
+                    conn.execute(
+                        "SELECT task_path FROM sessiontasklist_artifact_errors WHERE conv_scope=?",
+                        (scope,),
+                    ).fetchall()
+                ),
+                "changes": list(
+                    conn.execute(
+                        "SELECT path, position FROM sessiontasklist_changes WHERE conv_scope=? ORDER BY position",
+                        (scope,),
+                    ).fetchall()
+                ),
+                "publications": list(
+                    conn.execute(
+                        "SELECT path, position, birth, deleted, published_at FROM sessiontasklist_publications WHERE conv_scope=?",
+                        (scope,),
+                    ).fetchall()
+                ),
+                "sent_sources": list(
+                    conn.execute(
+                        "SELECT path, stamp, sender FROM sessiontasklist_sent_sources WHERE conv_scope=?",
+                        (scope,),
+                    ).fetchall()
+                ),
+            }
+
+    exported: list[Path] = []
+    for scope, data in scopes_data.items():
+        if not any(data.values()):
+            continue
+        conv_dir = dest_root.joinpath(*Path(scope).parts)
+        tasks_dir = conv_dir / "session_tasks"
+        dest_db = conv_dir / ".session_tasks-session_task-list.sqlite3"
+        ensure_private_dir(conv_dir)
+        for ext in ("", "-wal", "-shm", "-journal"):
+            candidate = Path(str(dest_db) + ext)
+            if os.path.lexists(candidate):
+                os.unlink(candidate)
+        fd = os.open(dest_db, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(fd)
+        disk_dir_stamp = _disk_only_stamp(tasks_dir)
+        meta_map = {str(k): str(v) for k, v in data["meta"]}
+        if disk_dir_stamp != "missing":
+            meta_map["directory"] = disk_dir_stamp
+            meta_map["sent_active_directory"] = disk_dir_stamp
+            if meta_map.get("task_change_epoch"):
+                meta_map["task_change_source"] = disk_dir_stamp
+        meta_map["pass_dirty_stamp"] = "missing"
+        meta_map["publish_dirty_ack"] = "missing"
+        with closing(sqlite3.connect(dest_db)) as out_conn:
+            out_conn.execute("PRAGMA journal_mode=DELETE")
+            out_conn.execute(
+                "CREATE TABLE entries (path TEXT PRIMARY KEY, sort_at REAL, filter_key TEXT, stamp TEXT, generation INTEGER)"
+            )
+            out_conn.execute("CREATE INDEX list_order ON entries(filter_key, sort_at DESC, path DESC)")
+            out_conn.execute("CREATE INDEX list_order_all ON entries(sort_at DESC, path DESC)")
+            out_conn.execute("CREATE INDEX list_generation ON entries(generation,path)")
+            out_conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+            out_conn.execute(
+                "CREATE TABLE artifact_refs (artifact_id TEXT, task_path TEXT, PRIMARY KEY(artifact_id,task_path))"
+            )
+            out_conn.execute("CREATE INDEX artifact_refs_task ON artifact_refs(task_path)")
+            out_conn.execute("CREATE TABLE artifact_errors (task_path TEXT PRIMARY KEY)")
+            out_conn.execute(
+                "CREATE TRIGGER artifact_entry_deleted AFTER DELETE ON entries BEGIN "
+                "DELETE FROM artifact_refs WHERE task_path=OLD.path; "
+                "DELETE FROM artifact_errors WHERE task_path=OLD.path; END"
+            )
+            out_conn.execute("CREATE TABLE task_changes (path TEXT PRIMARY KEY, position INTEGER NOT NULL UNIQUE)")
+            out_conn.execute(
+                "CREATE TABLE task_list_publications "
+                "(path TEXT PRIMARY KEY, position INTEGER NOT NULL, birth INTEGER NOT NULL, "
+                "deleted INTEGER NOT NULL, published_at REAL NOT NULL)"
+            )
+            out_conn.execute(
+                "CREATE INDEX task_list_tombstones ON task_list_publications(published_at,path) WHERE deleted=1"
+            )
+            out_conn.execute(
+                "CREATE TRIGGER task_change_entry_deleted AFTER DELETE ON entries BEGIN "
+                "DELETE FROM task_changes WHERE path=OLD.path; END"
+            )
+            out_conn.execute(
+                "CREATE TABLE sent_task_sources (path TEXT PRIMARY KEY, stamp TEXT NOT NULL, sender TEXT)"
+            )
+            out_conn.execute(
+                "CREATE INDEX sent_active_tasks_sender ON sent_task_sources(sender,path) "
+                "WHERE sender <> '' OR sender IS NULL"
+            )
+            out_conn.execute(
+                "CREATE TRIGGER sent_active_task_deleted AFTER DELETE ON entries BEGIN "
+                "DELETE FROM sent_task_sources WHERE path=OLD.path; END"
+            )
+            for path_rel, sort_at, filter_key, stamp, generation in data["entries"]:
+                file_stamp = _disk_only_stamp(tasks_dir / str(path_rel))
+                actual_stamp = file_stamp if file_stamp != "missing" else str(stamp)
+                out_conn.execute(
+                    "INSERT INTO entries VALUES (?,?,?,?,?)",
+                    (str(path_rel), float(sort_at), str(filter_key), actual_stamp, int(generation)),
+                )
+            for artifact_id, task_path in data["artifact_refs"]:
+                out_conn.execute("INSERT OR IGNORE INTO artifact_refs VALUES (?,?)", (str(artifact_id), str(task_path)))
+            for (task_path,) in data["artifact_errors"]:
+                out_conn.execute("INSERT OR IGNORE INTO artifact_errors VALUES (?)", (str(task_path),))
+            for path_rel, pos in data["changes"]:
+                out_conn.execute("INSERT OR REPLACE INTO task_changes VALUES (?,?)", (str(path_rel), int(pos)))
+            for path_rel, pos, birth, deleted, published_at in data["publications"]:
+                out_conn.execute(
+                    "INSERT OR REPLACE INTO task_list_publications VALUES (?,?,?,?,?)",
+                    (str(path_rel), int(pos), int(birth), int(deleted), float(published_at)),
+                )
+            for path_rel, stamp, sender in data["sent_sources"]:
+                file_stamp = _disk_only_stamp(tasks_dir / str(path_rel))
+                actual_stamp = file_stamp if file_stamp != "missing" else str(stamp)
+                out_conn.execute(
+                    "INSERT OR REPLACE INTO sent_task_sources VALUES (?,?,?)",
+                    (str(path_rel), actual_stamp, None if sender is None else str(sender)),
+                )
+            for k, v in sorted(meta_map.items()):
+                out_conn.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (k, v))
+            out_conn.commit()
+        if os.name == "posix":
+            os.chmod(dest_db, 0o600)
+        exported.append(dest_db)
+
+    if in_place and has_list_tables:
+        with kept_files.transaction(owner_home, scope="user", durable=True) as conn:
+            for tbl in (
+                "conv_list_meta",
+                "threadlist_entries",
+                "sessiontasklist_entries",
+                "sessiontasklist_artifact_refs",
+                "sessiontasklist_artifact_errors",
+                "sessiontasklist_changes",
+                "sessiontasklist_publications",
+                "sessiontasklist_sent_sources",
+                "learningpending_entries",
+                "learningpending_references",
+            ):
+                if conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+                    (tbl,),
+                ).fetchone() is not None:
+                    conn.execute(f"DELETE FROM {tbl}")
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_families' LIMIT 1"
+            ).fetchone() is not None:
+                conn.execute("DELETE FROM kept_families WHERE family LIKE 'idx_%'")
+        kept_files.close_connections(owner_home, scope="user")
+
+    return exported
+
+
 _ACTIVE_SENT_SESSION_TASK_STATUSES = frozenset({"queued", "accepted"})
 
 
@@ -417,6 +708,795 @@ class SessionListIndex:
         # OPT-O7a：留下这次解析出的规范根，子类按它计算自己的 scope，不再对同一个 root 第二次 resolve。
         self._resolved_root = resolved_root if resolved_root is not None else _resolve_root_path(self.root)
         self.scope = hashlib.sha256(f"{self._resolved_root}:{kind}".encode()).hexdigest()[:24]
+        self._rt_info = _resolve_runtime_list_target(self.root, self._runtime_index_kind())
+
+    def _runtime_index_kind(self) -> str | None:
+        if self.kind == "thread":
+            return "threadlist"
+        if self.kind == "session_task":
+            return "sessiontasklist"
+        return None
+
+    def _unlink_legacy_projection_files(self) -> None:
+        retire_idle_runtime_connections(self.path)
+        for ext in _RT_LEGACY_SIDECAR_EXTS:
+            candidate = Path(str(self.path) + ext)
+            if os.path.lexists(candidate):
+                try:
+                    os.unlink(candidate)
+                except FileNotFoundError:  # absent: 并发已清掉旧列表小库或旁文件时无需重复删除
+                    pass
+
+    def _rt_enabled_key(self) -> str:
+        assert self._rt_info is not None
+        return f"user:{self._rt_info.owner_root}:{self._rt_info.marker_family}"
+
+    def _rt_active(self, *, write: bool = False) -> bool:
+        t = self._rt_info
+        if t is None:
+            return False
+        cache_key = self._rt_enabled_key()
+        if cache_key in kept_files._ENABLED_FAMILIES:
+            return True
+        if not write and not os.path.isdir(t.owner_root):
+            return False
+        db_path = t.owner_root / "runtime.db"
+        if db_path.is_file():
+            with kept_files._borrow_read_connection(t.owner_root, "user", writable_hint=False) as conn:
+                if kept_files._query_family_enabled_in_db(conn, t.marker_family, "user"):
+                    kept_files._note_marked_families(conn, t.owner_root, "user")
+                    kept_files._ENABLED_FAMILIES.add(cache_key)
+                    if kept_files.is_writable_process():
+                        self._unlink_legacy_projection_files()
+                    return True
+        if not kept_files.is_writable_process():
+            return False
+        self._switch_to_runtime_db()
+        return True
+
+    def _rt_kept_dir_stamp(self, conn: sqlite3.Connection) -> str:
+        assert self._rt_info is not None
+        row = conn.execute(
+            "SELECT changes FROM kept_families WHERE family=?",
+            (self._rt_info.kept_family_name,),
+        ).fetchone()
+        tok = str(int(row[0])) if row is not None else "0"
+        return f"keptdir:1:0:{tok}:{tok}"
+
+    def _rt_meta(self, conn: sqlite3.Connection, key: str, default: str = "", *, index_kind: str | None = None) -> str:
+        assert self._rt_info is not None
+        row = conn.execute(
+            "SELECT value FROM conv_list_meta WHERE index_kind=? AND conv_scope=? AND key=?",
+            (index_kind or self._rt_info.index_kind, self._rt_info.conv_scope, key),
+        ).fetchone()
+        return str(row[0]) if row is not None else default
+
+    def _rt_put_meta(self, conn: sqlite3.Connection, key: str, value: object, *, index_kind: str | None = None) -> None:
+        assert self._rt_info is not None
+        conn.execute(
+            "INSERT OR REPLACE INTO conv_list_meta(index_kind, conv_scope, key, value) VALUES (?,?,?,?)",
+            (index_kind or self._rt_info.index_kind, self._rt_info.conv_scope, key, str(value)),
+        )
+
+    def _rt_delete_entry_row(self, conn: sqlite3.Connection, relative: str) -> int:
+        t = self._rt_info
+        assert t is not None
+        deleted = conn.execute(
+            f"DELETE FROM {t.item_table} WHERE conv_scope=? AND path=?",
+            (t.conv_scope, relative),
+        ).rowcount
+        if t.index_kind == "sessiontasklist":
+            conn.execute(
+                "DELETE FROM sessiontasklist_artifact_refs WHERE conv_scope=? AND task_path=?",
+                (t.conv_scope, relative),
+            )
+            conn.execute(
+                "DELETE FROM sessiontasklist_artifact_errors WHERE conv_scope=? AND task_path=?",
+                (t.conv_scope, relative),
+            )
+            conn.execute(
+                "DELETE FROM sessiontasklist_changes WHERE conv_scope=? AND path=?",
+                (t.conv_scope, relative),
+            )
+            conn.execute(
+                "DELETE FROM sessiontasklist_sent_sources WHERE conv_scope=? AND path=?",
+                (t.conv_scope, relative),
+            )
+        elif t.index_kind == "learningpending":
+            conn.execute(
+                "DELETE FROM learningpending_references WHERE conv_scope=? AND path=?",
+                (t.conv_scope, relative),
+            )
+        return deleted
+
+    def _rt_record_learning_row(
+        self,
+        conn: sqlite3.Connection,
+        conv_scope: str,
+        relative: str,
+        version: str,
+        payload: dict,
+        error: object,
+        generation: int,
+    ) -> None:
+        from .session_task_pending_index import LearningDebtShapeError, learning_repair_owed
+
+        if version == "missing":
+            conn.execute("DELETE FROM learningpending_entries WHERE conv_scope=? AND path=?", (conv_scope, relative))
+            conn.execute("DELETE FROM learningpending_references WHERE conv_scope=? AND path=?", (conv_scope, relative))
+            return
+        conn.execute(
+            "INSERT OR REPLACE INTO learningpending_references(conv_scope, path, stamp, generation) VALUES (?,?,?,?)",
+            (conv_scope, relative, version, generation),
+        )
+        owed = False
+        has_err = error is not None
+        if not has_err:
+            try:
+                owed = bool(learning_repair_owed(payload))
+            except LearningDebtShapeError:  # keep: 学习债务字段损坏按坏候选保留在待办索引中供页面报告错误
+                has_err = True
+        if has_err:
+            conn.execute(
+                "INSERT OR REPLACE INTO learningpending_entries(conv_scope, path, sort_at, filter_key, stamp, generation) VALUES (?,?,?,?,?,?)",
+                (conv_scope, relative, 0.0, "", version, generation),
+            )
+        elif owed:
+            conn.execute(
+                "INSERT OR REPLACE INTO learningpending_entries(conv_scope, path, sort_at, filter_key, stamp, generation) VALUES (?,?,?,?,?,?)",
+                (conv_scope, relative, float(payload.get("created_at") or 0.0), "", version, generation),
+            )
+        else:
+            conn.execute("DELETE FROM learningpending_entries WHERE conv_scope=? AND path=?", (conv_scope, relative))
+
+    def _rt_record(self, conn: sqlite3.Connection, path: Path, generation: int) -> None:
+        t = self._rt_info
+        assert t is not None
+        relative = str(path.relative_to(self.root))
+        version = _stamp(path)
+        if version == "missing":
+            self._rt_delete_entry_row(conn, relative)
+            return
+        payload, error = self.reader(path)
+        if t.index_kind == "learningpending":
+            self._rt_record_learning_row(conn, t.conv_scope, relative, version, payload, error, generation)
+            return
+        if error is not None:
+            sort_at, filter_key = 0.0, ""
+        else:
+            sort_at = float(payload.get("created_at" if self.kind == "session_task" else "updated_at") or 0.0)
+            filter_key = str(payload.get(self._filter_field()) or "")
+        if t.index_kind == "sessiontasklist" and self._rt_meta(conn, "page_epoch"):
+            prior = conn.execute(
+                "SELECT sort_at, filter_key FROM sessiontasklist_entries WHERE conv_scope=? AND path=?",
+                (t.conv_scope, relative),
+            ).fetchone()
+            if prior is not None and (float(prior[0]), str(prior[1])) != (sort_at, filter_key):
+                self._rt_put_meta(conn, "page_epoch", uuid.uuid4().hex)
+        conn.execute(
+            f"INSERT INTO {t.item_table}(conv_scope, path, sort_at, filter_key, stamp, generation) VALUES (?,?,?,?,?,?) "
+            "ON CONFLICT(conv_scope, path) DO UPDATE SET "
+            "sort_at=excluded.sort_at, filter_key=excluded.filter_key, stamp=excluded.stamp, generation=excluded.generation",
+            (t.conv_scope, relative, sort_at, filter_key, version, generation),
+        )
+        if t.index_kind == "sessiontasklist":
+            sender = payload.get("sender_thread_id") if payload.get("status") in _ACTIVE_SENT_SESSION_TASK_STATUSES else ""
+            conn.execute(
+                "INSERT OR REPLACE INTO sessiontasklist_sent_sources(conv_scope, path, stamp, sender) VALUES (?,?,?,?)",
+                (t.conv_scope, relative, version, None if error is not None else (sender or "")),
+            )
+            conn.execute(
+                "DELETE FROM sessiontasklist_artifact_refs WHERE conv_scope=? AND task_path=?",
+                (t.conv_scope, relative),
+            )
+            conn.execute(
+                "DELETE FROM sessiontasklist_artifact_errors WHERE conv_scope=? AND task_path=?",
+                (t.conv_scope, relative),
+            )
+            metadata = payload.get("metadata", {}) if error is None else {}
+            refs = metadata.get("result_artifacts", []) if isinstance(metadata, dict) else None
+            invalid = error is not None or not isinstance(refs, list)
+            for item in refs if isinstance(refs, list) else []:
+                identifier = item.get("artifact_id") if isinstance(item, dict) else None
+                if (
+                    not isinstance(identifier, str)
+                    or not identifier
+                    or len(identifier.encode("utf-8")) > 128
+                    or "/" in identifier
+                    or "\\" in identifier
+                ):
+                    invalid = True
+                    continue
+                conn.execute(
+                    "INSERT OR IGNORE INTO sessiontasklist_artifact_refs(conv_scope, artifact_id, task_path) VALUES (?,?,?)",
+                    (t.conv_scope, identifier, relative),
+                )
+            if invalid:
+                conn.execute(
+                    "INSERT OR IGNORE INTO sessiontasklist_artifact_errors(conv_scope, task_path) VALUES (?,?)",
+                    (t.conv_scope, relative),
+                )
+
+    def _rt_task_publication(self, conn: sqlite3.Connection, relative: str, *, deleted: bool, already_indexed: bool = False) -> None:
+        t = self._rt_info
+        assert t is not None
+        position = int(self._rt_meta(conn, "task_change_position", "0")) + 1
+        conn.execute(
+            "INSERT INTO sessiontasklist_publications(conv_scope, path, position, birth, deleted, published_at) VALUES (?,?,?,?,?,?) "
+            "ON CONFLICT(conv_scope, path) DO UPDATE SET "
+            "position=excluded.position, birth=CASE WHEN sessiontasklist_publications.deleted=1 "
+            "THEN excluded.birth ELSE sessiontasklist_publications.birth END, "
+            "deleted=excluded.deleted, published_at=excluded.published_at",
+            (t.conv_scope, relative, position, 0 if already_indexed else position, int(deleted), time.time()),
+        )
+        if deleted:
+            conn.execute(
+                "DELETE FROM sessiontasklist_changes WHERE conv_scope=? AND path=?",
+                (t.conv_scope, relative),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO sessiontasklist_changes(conv_scope, path, position) VALUES (?,?,?) "
+                "ON CONFLICT(conv_scope, path) DO UPDATE SET position=excluded.position",
+                (t.conv_scope, relative, position),
+            )
+        self._rt_put_meta(conn, "task_change_position", position)
+
+    def _switch_to_runtime_db(self) -> None:
+        t = self._rt_info
+        assert t is not None
+        had_legacy_db = False
+        old_meta: dict[str, str] = {}
+        old_entries: set[str] = set()
+        old_changes: list[tuple[str, int]] = []
+        old_pubs: list[tuple[str, int, int, int, float]] = []
+        pre_disk_stamp = _disk_only_stamp(self.root) if t.index_kind == "sessiontasklist" else "missing"
+
+        if t.index_kind == "sessiontasklist" and self.path.is_file():
+            with closing(sqlite3.connect(self.path)) as old_conn:
+                tables = {
+                    str(r[0])
+                    for r in old_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+                had_legacy_db = True
+                if "meta" in tables:
+                    old_meta = {
+                        str(k): str(v) for k, v in old_conn.execute("SELECT key, value FROM meta").fetchall()
+                    }
+                if "entries" in tables:
+                    old_entries = {str(r[0]) for r in old_conn.execute("SELECT path FROM entries").fetchall()}
+                if "task_changes" in tables:
+                    old_changes = [
+                        (str(r[0]), int(r[1]))
+                        for r in old_conn.execute("SELECT path, position FROM task_changes ORDER BY position").fetchall()
+                    ]
+                if "task_list_publications" in tables:
+                    old_pubs = [
+                        (str(r[0]), int(r[1]), int(r[2]), int(r[3]), float(r[4]))
+                        for r in old_conn.execute(
+                            "SELECT path, position, birth, deleted, published_at FROM task_list_publications"
+                        ).fetchall()
+                    ]
+
+        # 先确保底层 kept_files 文件家族已完成导入，随后在同一 runtime.db 事务内完成索引表切换与标记。
+        kept_files.active_dir(self.root)
+        names = list(kept_files.listing(self.root, "*.json"))
+        names_set = set(names)
+
+        with kept_files.transaction(t.owner_root, scope="user", durable=True) as conn:
+            if not kept_files._query_family_enabled_in_db(conn, t.marker_family, "user"):
+                conn.execute(
+                    "DELETE FROM conv_list_meta WHERE index_kind=? AND conv_scope=?",
+                    (t.index_kind, t.conv_scope),
+                )
+                conn.execute(f"DELETE FROM {t.item_table} WHERE conv_scope=?", (t.conv_scope,))
+                if t.index_kind == "sessiontasklist":
+                    for tbl in (
+                        "sessiontasklist_artifact_refs",
+                        "sessiontasklist_artifact_errors",
+                        "sessiontasklist_changes",
+                        "sessiontasklist_publications",
+                        "sessiontasklist_sent_sources",
+                    ):
+                        conn.execute(f"DELETE FROM {tbl} WHERE conv_scope=?", (t.conv_scope,))
+                elif t.index_kind == "learningpending":
+                    conn.execute("DELETE FROM learningpending_references WHERE conv_scope=?", (t.conv_scope,))
+
+                generation = max(1, int(old_meta.get("generation") or 1))
+                revision = max(1, int(old_meta.get("revision") or 1))
+                for name in names:
+                    self._rt_record(conn, self.root / name, generation)
+
+                current_dir = self._rt_kept_dir_stamp(conn)
+                page_epoch = old_meta.get("page_epoch") or uuid.uuid4().hex
+                self._rt_put_meta(conn, "directory", current_dir)
+                self._rt_put_meta(conn, "directory_cursor", "{}")
+                self._rt_put_meta(conn, "offset", len(names))
+                self._rt_put_meta(conn, "complete", 1)
+                self._rt_put_meta(conn, "generation", generation)
+                self._rt_put_meta(conn, "revision", revision)
+                self._rt_put_meta(conn, "page_epoch", page_epoch)
+                self._rt_put_meta(conn, "pass_dirty_stamp", "missing")
+                self._rt_put_meta(conn, "publish_dirty_ack", "missing")
+
+                if t.index_kind == "threadlist":
+                    self._rt_put_meta(conn, "pass_dirty", 0)
+                    self._rt_put_meta(conn, "passes_completed", 1)
+                elif t.index_kind == "learningpending":
+                    self._rt_put_meta(conn, "references_schema", 2)
+                    self._rt_put_meta(conn, "reference_probe_after", "")
+                elif t.index_kind == "sessiontasklist":
+                    for path_rel, pos, birth, deleted, pub_at in old_pubs:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO sessiontasklist_publications"
+                            "(conv_scope, path, position, birth, deleted, published_at) VALUES (?,?,?,?,?,?)",
+                            (t.conv_scope, path_rel, pos, birth, deleted, pub_at),
+                        )
+                    for path_rel, pos in old_changes:
+                        if path_rel in names_set:
+                            conn.execute(
+                                "INSERT OR REPLACE INTO sessiontasklist_changes(conv_scope, path, position) VALUES (?,?,?)",
+                                (t.conv_scope, path_rel, pos),
+                            )
+                    max_pos = max(
+                        [
+                            int(old_meta.get("task_change_position") or 0),
+                            *(pos for _, pos in old_changes),
+                            *(pos for _, pos, _, _, _ in old_pubs),
+                        ]
+                    )
+                    self._rt_put_meta(conn, "task_change_position", max_pos)
+                    caught_up = (
+                        had_legacy_db
+                        and old_meta.get("complete") == "1"
+                        and old_entries == names_set
+                        and (pre_disk_stamp == "missing" or old_meta.get("directory") == pre_disk_stamp)
+                    )
+                    if had_legacy_db and old_entries != names_set:
+                        now_ts = time.time()
+                        for missing_old in sorted(old_entries - names_set):
+                            max_pos += 1
+                            conn.execute(
+                                "INSERT INTO sessiontasklist_publications"
+                                "(conv_scope, path, position, birth, deleted, published_at) VALUES (?,?,?,?,?,?) "
+                                "ON CONFLICT(conv_scope, path) DO UPDATE SET "
+                                "position=excluded.position, deleted=1, published_at=excluded.published_at",
+                                (t.conv_scope, missing_old, max_pos, 0, 1, now_ts),
+                            )
+                            conn.execute(
+                                "DELETE FROM sessiontasklist_changes WHERE conv_scope=? AND path=?",
+                                (t.conv_scope, missing_old),
+                            )
+                        for added_new in sorted(names_set - old_entries):
+                            max_pos += 1
+                            conn.execute(
+                                "INSERT INTO sessiontasklist_publications"
+                                "(conv_scope, path, position, birth, deleted, published_at) VALUES (?,?,?,?,?,?) "
+                                "ON CONFLICT(conv_scope, path) DO UPDATE SET "
+                                "position=excluded.position, birth=0, deleted=0, published_at=excluded.published_at",
+                                (t.conv_scope, added_new, max_pos, 0, 0, now_ts),
+                            )
+                            conn.execute(
+                                "INSERT OR REPLACE INTO sessiontasklist_changes(conv_scope, path, position) VALUES (?,?,?)",
+                                (t.conv_scope, added_new, max_pos),
+                            )
+                        self._rt_put_meta(conn, "task_change_position", max_pos)
+                        self._rt_put_meta(conn, "page_epoch", uuid.uuid4().hex)
+                    change_epoch = (
+                        old_meta["task_change_epoch"]
+                        if (
+                            caught_up
+                            and old_meta.get("task_change_epoch")
+                            and old_meta.get("task_change_source") == old_meta.get("directory")
+                        )
+                        else uuid.uuid4().hex
+                    )
+                    self._rt_put_meta(conn, "task_change_epoch", change_epoch)
+                    self._rt_put_meta(conn, "task_change_source", current_dir)
+                    self._rt_put_meta(conn, "sent_active_directory", current_dir)
+                    self._rt_put_meta(conn, "artifact_backfill_complete", 1)
+
+                conn.execute(
+                    "INSERT INTO kept_families(family, enabled, changes) VALUES (?, 1, 1) "
+                    "ON CONFLICT(family) DO UPDATE SET enabled=1, changes=kept_families.changes + 1",
+                    (t.marker_family,),
+                )
+
+        kept_files._ENABLED_FAMILIES.add(self._rt_enabled_key())
+        self._unlink_legacy_projection_files()
+
+    def _rt_publish(self, path: Path, *, source_before: str | None = None) -> None:
+        t = self._rt_info
+        assert t is not None
+        relative = str(path.relative_to(self.root))
+        with kept_files.transaction(t.owner_root, scope="user", durable=False) as conn:
+            current_dir = self._rt_kept_dir_stamp(conn)
+            meta_dir = self._rt_meta(conn, "directory")
+            can_advance_dir = (
+                self._rt_meta(conn, "complete") == "1"
+                and (
+                    meta_dir == current_dir
+                    or (source_before is not None and meta_dir == source_before)
+                    or _kept_dir_delta_is_one(meta_dir, current_dir)
+                )
+            )
+            generation = int(self._rt_meta(conn, "generation", "1"))
+            version = _stamp(path)
+
+            if t.index_kind == "threadlist":
+                existing = conn.execute(
+                    "SELECT sort_at, filter_key, stamp, generation FROM threadlist_entries WHERE conv_scope=? AND path=?",
+                    (t.conv_scope, relative),
+                ).fetchone()
+                if version == "missing":
+                    if existing is not None:
+                        self._rt_delete_entry_row(conn, relative)
+                        self._rt_put_meta(conn, "revision", int(self._rt_meta(conn, "revision", "0")) + 1)
+                else:
+                    payload, pre_error = self.reader(path)
+                    sort_at = 0.0 if pre_error is not None else float(payload.get("updated_at") or 0.0)
+                    filter_key = "" if pre_error is not None else str(payload.get(self._filter_field()) or "")
+                    if existing is not None and (float(existing[0]), str(existing[1]), str(existing[2]), int(existing[3])) == (
+                        sort_at,
+                        filter_key,
+                        version,
+                        generation,
+                    ):
+                        pass
+                    elif (
+                        pre_error is None
+                        and existing is not None
+                        and (float(existing[0]), str(existing[1])) == (sort_at, filter_key)
+                        and (sort_at != 0.0 or filter_key != "")
+                    ):
+                        conn.execute(
+                            "UPDATE threadlist_entries SET stamp=?, generation=? WHERE conv_scope=? AND path=?",
+                            (version, generation, t.conv_scope, relative),
+                        )
+                    else:
+                        conn.execute(
+                            "INSERT INTO threadlist_entries(conv_scope, path, sort_at, filter_key, stamp, generation) VALUES (?,?,?,?,?,?) "
+                            "ON CONFLICT(conv_scope, path) DO UPDATE SET "
+                            "sort_at=excluded.sort_at, filter_key=excluded.filter_key, stamp=excluded.stamp, generation=excluded.generation",
+                            (t.conv_scope, relative, sort_at, filter_key, version, generation),
+                        )
+                        self._rt_put_meta(conn, "revision", int(self._rt_meta(conn, "revision", "0")) + 1)
+                if can_advance_dir and meta_dir != current_dir:
+                    self._rt_put_meta(conn, "directory", current_dir)
+                return
+
+            if t.index_kind == "learningpending":
+                existing_ref = conn.execute(
+                    "SELECT stamp, generation FROM learningpending_references WHERE conv_scope=? AND path=?",
+                    (t.conv_scope, relative),
+                ).fetchone()
+                if version == "missing" and existing_ref is None:
+                    if can_advance_dir and meta_dir != current_dir:
+                        self._rt_put_meta(conn, "directory", current_dir)
+                    return
+                if existing_ref is not None and str(existing_ref[0]) == version and int(existing_ref[1]) == generation:
+                    if can_advance_dir and meta_dir != current_dir:
+                        self._rt_put_meta(conn, "directory", current_dir)
+                    return
+                self._rt_record(conn, path, generation)
+                self._rt_put_meta(conn, "revision", int(self._rt_meta(conn, "revision", "0")) + 1)
+                if can_advance_dir and meta_dir != current_dir:
+                    self._rt_put_meta(conn, "directory", current_dir)
+                return
+
+            # sessiontasklist (O07)
+            known = conn.execute(
+                "SELECT 1 FROM sessiontasklist_entries WHERE conv_scope=? AND path=?",
+                (t.conv_scope, relative),
+            ).fetchone() is not None
+            self._rt_record(conn, path, generation)
+            self._rt_put_meta(conn, "revision", int(self._rt_meta(conn, "revision", "0")) + 1)
+            self._rt_task_publication(conn, relative, deleted=(version == "missing"), already_indexed=known)
+            task_source = self._rt_meta(conn, "task_change_source")
+            if (
+                (source_before is not None and task_source == source_before)
+                or _kept_dir_delta_is_one(task_source, current_dir)
+            ):
+                self._rt_put_meta(conn, "task_change_source", current_dir)
+            healthy = conn.execute(
+                "SELECT 1 FROM sessiontasklist_artifact_errors WHERE conv_scope=? AND task_path=?",
+                (t.conv_scope, relative),
+            ).fetchone() is None
+            if healthy and can_advance_dir:
+                self._rt_put_meta(conn, "directory", current_dir)
+                sent_dir = self._rt_meta(conn, "sent_active_directory")
+                if (
+                    sent_dir == meta_dir
+                    or (source_before is not None and sent_dir == source_before)
+                    or _kept_dir_delta_is_one(sent_dir, current_dir)
+                ):
+                    self._rt_put_meta(conn, "sent_active_directory", current_dir)
+
+            # 同事务联动更新已启用的 learningpending（O06），省去独立写事务与后台追平。
+            learning_marker = f"idx_learningpending:{t.conv_scope}"
+            if kept_files._query_family_enabled_in_db(conn, learning_marker, "user"):
+                l_gen = int(self._rt_meta(conn, "generation", "1", index_kind="learningpending"))
+                l_dir = self._rt_meta(conn, "directory", index_kind="learningpending")
+                l_complete = self._rt_meta(conn, "complete", index_kind="learningpending") == "1"
+                payload, err = ({}, None) if version == "missing" else self.reader(path)
+                self._rt_record_learning_row(conn, t.conv_scope, relative, version, payload, err, l_gen)
+                self._rt_put_meta(
+                    conn,
+                    "revision",
+                    int(self._rt_meta(conn, "revision", "0", index_kind="learningpending")) + 1,
+                    index_kind="learningpending",
+                )
+                if l_complete and (
+                    l_dir == current_dir
+                    or (source_before is not None and l_dir == source_before)
+                    or _kept_dir_delta_is_one(l_dir, current_dir)
+                ):
+                    self._rt_put_meta(conn, "directory", current_dir, index_kind="learningpending")
+
+    def _rt_start_pass(self, conn: sqlite3.Connection, directory: str) -> None:
+        self._rt_put_meta(conn, "directory", directory)
+        self._rt_put_meta(conn, "directory_cursor", "{}")
+        self._rt_put_meta(conn, "offset", 0)
+        self._rt_put_meta(conn, "complete", 0)
+        self._rt_put_meta(conn, "generation", int(self._rt_meta(conn, "generation", "0")) + 1)
+        self._rt_put_meta(conn, "revision", int(self._rt_meta(conn, "revision", "0")) + 1)
+        self._rt_put_meta(conn, "pass_dirty_stamp", "missing")
+        if self._continues_pass:
+            self._rt_put_meta(conn, "pass_dirty", 0)
+
+    def _rt_refresh_entry(self, conn: sqlite3.Connection, path: Path, generation: int) -> None:
+        t = self._rt_info
+        assert t is not None
+        relative = str(path.relative_to(self.root))
+        version = _stamp(path)
+        if version == "missing":
+            self._rt_delete_entry_row(conn, relative)
+            return
+        if t.index_kind == "learningpending":
+            known_ref = conn.execute(
+                "SELECT stamp FROM learningpending_references WHERE conv_scope=? AND path=?",
+                (t.conv_scope, relative),
+            ).fetchone()
+            if known_ref is not None and str(known_ref[0]) == version:
+                conn.execute(
+                    "UPDATE learningpending_references SET generation=? WHERE conv_scope=? AND path=?",
+                    (generation, t.conv_scope, relative),
+                )
+                conn.execute(
+                    "UPDATE learningpending_entries SET generation=? WHERE conv_scope=? AND path=?",
+                    (generation, t.conv_scope, relative),
+                )
+                return
+            self._rt_record(conn, path, generation)
+            return
+        known = conn.execute(
+            f"SELECT stamp FROM {t.item_table} WHERE conv_scope=? AND path=?",
+            (t.conv_scope, relative),
+        ).fetchone()
+        retry_source = False
+        if t.index_kind == "sessiontasklist":
+            retry_source = conn.execute(
+                "SELECT 1 FROM sessiontasklist_artifact_errors WHERE conv_scope=? AND task_path=?",
+                (t.conv_scope, relative),
+            ).fetchone() is not None
+            if known is not None and str(known[0]) == version and not retry_source:
+                retry_source = conn.execute(
+                    "SELECT 1 FROM sessiontasklist_sent_sources WHERE conv_scope=? AND path=? AND stamp=?",
+                    (t.conv_scope, relative, version),
+                ).fetchone() is None
+        if known is not None and str(known[0]) == version and not retry_source:
+            conn.execute(
+                f"UPDATE {t.item_table} SET generation=? WHERE conv_scope=? AND path=?",
+                (generation, t.conv_scope, relative),
+            )
+            return
+        self._rt_record(conn, path, generation)
+
+    def _rt_refresh(self, conn: sqlite3.Connection, *, budget=None, ensure_progress: bool = False) -> bool:
+        t = self._rt_info
+        assert t is not None
+        current = self._rt_kept_dir_stamp(conn)
+        if (
+            t.index_kind == "sessiontasklist"
+            and self._rt_meta(conn, "directory") == current
+            and self._rt_meta(conn, "complete") == "1"
+            and self._rt_meta(conn, "sent_active_directory") != current
+        ):
+            self._rt_start_pass(conn, current)
+        if self._rt_meta(conn, "directory") == current and self._rt_meta(conn, "complete", "0") == "1":
+            return True
+        prev_dir = self._rt_meta(conn, "directory")
+        same_dir_identity = prev_dir.split(":")[:2] == current.split(":")[:2]
+        if prev_dir != current or self._rt_meta(conn, "complete", "0") == "1":
+            if (
+                self._continues_pass
+                and same_dir_identity
+                and self._rt_meta(conn, "complete", "0") != "1"
+                and self._rt_meta(conn, "directory_cursor") not in ("", "{}")
+            ):
+                self._rt_put_meta(conn, "pass_dirty", 1)
+            else:
+                self._rt_start_pass(conn, current)
+        cursor_raw = self._rt_meta(conn, "directory_cursor")
+        cursor: dict = {}
+        valid_cursor = False
+        if cursor_raw:
+            try:
+                parsed = json.loads(cursor_raw)
+                if isinstance(parsed, dict):
+                    cursor = parsed
+                    valid_cursor = True
+            except (ValueError, TypeError):  # keep: 损坏的游标 JSON 回退为空起点从头回填
+                cursor = {}
+        enumerated = int(self._rt_meta(conn, "offset", "0") or 0) if valid_cursor else 0
+        generation = int(self._rt_meta(conn, "generation", "0"))
+        before = conn.total_changes
+        pending = cursor.pop("list_pending", [])
+        if pending:
+            names, exhausted = pending, bool(cursor.pop("list_exhausted", False))
+        else:
+            count = min(_REBUILD_BATCH, max(0, budget.max_entries - budget.entries)) if budget is not None else _REBUILD_BATCH
+            if ensure_progress and budget.exhausted():
+                count = min(count, 1) if self._can_refresh_one(budget, ensure_progress) else 0
+            after_name = str(cursor.get("kept_after") or "")
+            all_after = [name for name in kept_files.listing(self.root, "*.json") if name > after_name]
+            if count <= 0:
+                names, exhausted = [], not all_after
+                cursor = {} if exhausted else {"kept_after": after_name}
+            else:
+                page_names = all_after[: count + 1]
+                exhausted = len(page_names) <= count
+                names = page_names[:count]
+                cursor = {} if exhausted else {"kept_after": names[-1]}
+        consumed = 0
+        for position, name in enumerate(names):
+            if budget is not None and budget.exhausted() and not self._can_refresh_one(budget, ensure_progress):
+                cursor["list_pending"] = names[position:]
+                cursor["list_exhausted"] = exhausted
+                exhausted = False
+                break
+            path, record_bytes = self._refresh_candidate(name)
+            if ensure_progress and record_bytes > budget.max_bytes - budget.size:
+                cursor["list_pending"] = names[position:]
+                cursor["list_exhausted"] = exhausted
+                exhausted = False
+                break
+            if budget is not None:
+                budget.charge(entries=1, size=record_bytes)
+            consumed += 1
+            if path is not None:
+                self._rt_refresh_entry(conn, path, generation)
+        changed = conn.total_changes > before
+        complete = exhausted and current == self._rt_kept_dir_stamp(conn)
+        ended = complete
+        if self._continues_pass:
+            ended = exhausted
+            complete = complete and self._rt_meta(conn, "pass_dirty", "0") != "1"
+        self._rt_put_meta(conn, "directory_cursor", json.dumps(cursor))
+        self._rt_put_meta(conn, "offset", enumerated + consumed)
+        self._rt_put_meta(conn, "complete", int(complete))
+        if ended:
+            stale = conn.execute(
+                f"SELECT path FROM {t.item_table} WHERE conv_scope=? AND generation<? ORDER BY generation, path LIMIT ?",
+                (t.conv_scope, generation, _REBUILD_BATCH),
+            ).fetchall()
+            removed = 0
+            settled = True
+            for row in stale:
+                rel_name = str(row[0])
+                path = self.root / rel_name
+                if budget is not None and budget.exhausted() and not self._can_refresh_one(budget, ensure_progress):
+                    complete = settled = False
+                    self._rt_put_meta(conn, "complete", 0)
+                    break
+                if self._continues_pass:
+                    found, record_bytes = self._refresh_candidate(rel_name)
+                    exists = found is not None
+                else:
+                    exists = t.index_kind == "sessiontasklist" and _stamp(path) != "missing"
+                    record_bytes = _source_size(path) if exists else 0
+                if ensure_progress and record_bytes > budget.max_bytes - budget.size:
+                    complete = settled = False
+                    self._rt_put_meta(conn, "complete", 0)
+                    break
+                if budget is not None:
+                    budget.charge(entries=1, size=record_bytes)
+                if exists:
+                    self._rt_refresh_entry(conn, path, generation)
+                    continue
+                if t.index_kind == "sessiontasklist":
+                    self._rt_task_publication(conn, rel_name, deleted=True)
+                removed += self._rt_delete_entry_row(conn, rel_name)
+            if t.index_kind == "learningpending" and complete and (budget is None or not budget.exhausted()):
+                ref_limit = 16 if budget is None else max(1, min(16, budget.max_entries - budget.entries))
+                conn.execute(
+                    "DELETE FROM learningpending_references WHERE conv_scope=? AND path IN ("
+                    "SELECT path FROM learningpending_references WHERE conv_scope=? AND generation<? "
+                    "ORDER BY generation, path LIMIT ?)",
+                    (t.conv_scope, t.conv_scope, generation, ref_limit),
+                )
+            if len(stale) == _REBUILD_BATCH:
+                complete = settled = False
+                self._rt_put_meta(conn, "complete", 0)
+            changed = changed or removed > 0
+            if self._continues_pass and settled and not complete:
+                self._rt_put_meta(conn, "passes_completed", int(self._rt_meta(conn, "passes_completed", "0")) + 1)
+                self._rt_start_pass(conn, self._rt_kept_dir_stamp(conn))
+        if complete and t.index_kind == "sessiontasklist":
+            self._rt_put_meta(conn, "sent_active_directory", current)
+            self._rt_put_meta(conn, "artifact_backfill_complete", 1)
+        if changed:
+            self._rt_put_meta(conn, "revision", int(self._rt_meta(conn, "revision", "0")) + 1)
+        return complete
+
+    def _rt_page_generation(self, conn: sqlite3.Connection) -> str:
+        epoch = self._rt_meta(conn, "page_epoch")
+        key = "generation" if self._tracks_task_changes else "revision"
+        return f"{epoch}:{self._rt_meta(conn, key, '0')}"
+
+    def _rt_legacy_page_rows(self, conn: sqlite3.Connection, revision: str, filter_key: str | None, cursor: str | None, limit: int):
+        t = self._rt_info
+        assert t is not None
+        where = ["conv_scope=?"]
+        args: list[object] = [t.conv_scope]
+        if filter_key is not None:
+            where.append("(filter_key=? OR filter_key='')")
+            args.append(filter_key)
+        if cursor:
+            try:
+                value = json.loads(base64.urlsafe_b64decode(cursor.encode()))
+                if value[:3] != [self.scope, revision, filter_key]:
+                    return None
+                after = (float(value[3]), str(value[4]))
+            except (ValueError, TypeError, IndexError):
+                raise ValueError("invalid list cursor") from None
+            where.append("(sort_at, path)<(?, ?)")
+            args.extend(after)
+        sql = f"SELECT path, sort_at, filter_key, stamp, generation FROM {t.item_table} WHERE " + " AND ".join(where)
+        return conn.execute(sql + " ORDER BY sort_at DESC, path DESC LIMIT ?", (*args, limit + 1)).fetchall()
+
+    def _rt_read_page_rows(self, conn: sqlite3.Connection, key: str | None, after, position: int, limit: int):
+        t = self._rt_info
+        assert t is not None
+        rows = []
+        for selected in (None,) if key is None else ("", key) if key else ("",):
+            where = ["conv_scope=?"]
+            args: list[object] = [t.conv_scope]
+            if selected is not None:
+                where.append("filter_key=?")
+                args.append(selected)
+            if after is not None:
+                where.append("(sort_at, path)<(?, ?)")
+                args.extend(after)
+            if self._tracks_task_changes:
+                where.append(
+                    f"COALESCE((SELECT birth FROM sessiontasklist_publications WHERE conv_scope=? AND path={t.item_table}.path), 0)<=?"
+                )
+                args.extend((t.conv_scope, position))
+            sql = f"SELECT path, sort_at, filter_key, stamp, generation FROM {t.item_table} WHERE " + " AND ".join(where)
+            rows.extend(conn.execute(sql + " ORDER BY sort_at DESC, path DESC LIMIT ?", (*args, limit)).fetchall())
+        return sorted(rows, key=lambda row: (row["sort_at"], row["path"]), reverse=True)[:limit]
+
+    def _rt_keyed_first_page_sources(self, conn: sqlite3.Connection, keys: list[str], count: int):
+        t = self._rt_info
+        assert t is not None
+        keyed = {key: [] for key in keys}
+        query_keys = [key for key in keys if key]
+        branch = (
+            f"SELECT * FROM (SELECT path, sort_at, filter_key, stamp, generation FROM {t.item_table} "
+            "WHERE conv_scope=?2 AND filter_key=?{} ORDER BY sort_at DESC, path DESC LIMIT ?1)"
+        )
+        for start in range(0, len(query_keys), 500):
+            chunk = query_keys[start : start + 500]
+            sql = " UNION ALL ".join(branch.format(i) for i in range(3, len(chunk) + 3))
+            for row in conn.execute(sql, (count, t.conv_scope, *chunk)):
+                keyed[row["filter_key"]].append(row)
+        shared = conn.execute(
+            f"SELECT path, sort_at, filter_key, stamp, generation FROM {t.item_table} "
+            "WHERE conv_scope=? AND filter_key='' ORDER BY sort_at DESC, path DESC LIMIT ?",
+            (t.conv_scope, count),
+        ).fetchall()
+        return keyed, shared
 
     @property
     def _publish_dirty_path(self) -> Path:
@@ -424,6 +1504,8 @@ class SessionListIndex:
 
     def mark_publish_dirty(self) -> None:
         """原子写入跨进程发布失败脏标记（仅在 publish 失败异常分支调用，正常路径绝不创建）。"""
+        if self._rt_active():
+            return
         dirty_path = self._publish_dirty_path
         parent = dirty_path.parent
         tmp_path: Path | None = None
@@ -788,6 +1870,16 @@ class SessionListIndex:
     @contextmanager
     def track_task_change(self, path: Path, *, deadline=None):
         """Hold the list lock across the canonical replacement and its publication."""
+        if self._rt_active(write=True):
+            assert self._rt_info is not None
+            check_io_deadline(deadline)
+            with kept_files.transaction(self._rt_info.owner_root, scope="user", durable=False):
+                source_before = _stamp(self.root)
+                file_before = _stamp(path)
+                yield
+                if _stamp(path) != file_before or _stamp(self.root) != source_before:
+                    self._rt_publish(path, source_before=source_before)
+            return
         with locked_json_path(self.path, deadline_s=deadline):
             source_before = _stamp(self.root)
             file_before = _stamp(path)
@@ -817,6 +1909,9 @@ class SessionListIndex:
     def publish(self, path: Path, *, source_before=None, lock_held=False, blocking=True) -> None:
         """在原定位事务中发布规范变更及可排序水位。"""
         try:
+            if self._rt_active(write=True):
+                self._rt_publish(path, source_before=source_before)
+                return
             options = {} if blocking else {"blocking": False}
             self._publish_projection(path, source_before=source_before, lock_held=lock_held, **options)
         except Exception:
@@ -1039,6 +2134,42 @@ class SessionListIndex:
         A projection created, rebuilt or separated from the source by an
         unaccounted write starts a new epoch. Readers then need a canonical walk.
         """
+        if self._rt_active():
+            t = self._rt_info
+            assert t is not None
+            with kept_files._borrow_read_connection(t.owner_root, "user") as ro_conn:
+                source = self._rt_kept_dir_stamp(ro_conn)
+                current = self._rt_meta(ro_conn, "task_change_epoch")
+                task_source = self._rt_meta(ro_conn, "task_change_source")
+                if current and task_source == source:
+                    head = int(self._rt_meta(ro_conn, "task_change_position", "0"))
+                    if epoch != current or after > head:
+                        return current, head, []
+                    rows = ro_conn.execute(
+                        "SELECT position, path FROM sessiontasklist_changes "
+                        "WHERE conv_scope=? AND position>? AND position<=? ORDER BY position LIMIT ?",
+                        (t.conv_scope, after, head, limit),
+                    ).fetchall()
+                    return current, head, [(int(row[0]), str(row[1])) for row in rows]
+            if not kept_files.is_writable_process():
+                return uuid.uuid4().hex, 0, []
+            with kept_files.transaction(t.owner_root, scope="user", durable=False) as conn:
+                source = self._rt_kept_dir_stamp(conn)
+                current = self._rt_meta(conn, "task_change_epoch")
+                head = int(self._rt_meta(conn, "task_change_position", "0"))
+                if not current or self._rt_meta(conn, "task_change_source") != source:
+                    current = uuid.uuid4().hex
+                    self._rt_put_meta(conn, "task_change_epoch", current)
+                    self._rt_put_meta(conn, "task_change_source", source)
+                if epoch != current or after > head:
+                    return current, head, []
+                rows = conn.execute(
+                    "SELECT position, path FROM sessiontasklist_changes "
+                    "WHERE conv_scope=? AND position>? AND position<=? ORDER BY position LIMIT ?",
+                    (t.conv_scope, after, head, limit),
+                ).fetchall()
+                return current, head, [(int(row[0]), str(row[1])) for row in rows]
+
         source = _stamp(self.root)
         with self._task_page_snapshot() as conn:
             if conn is not None:
@@ -1528,6 +2659,49 @@ class SessionListIndex:
             options = {} if deadline is None else {"deadline": deadline}
             return self._published_pages([filter_key], limit=limit, cursor=cursor, **options)[filter_key]
 
+        if self._rt_active():
+            t = self._rt_info
+            assert t is not None
+            fast_rows = None
+            fast_revision = "0"
+            with kept_files._borrow_read_connection(t.owner_root, "user") as ro_conn:
+                if (
+                    "_refresh" not in self.__dict__
+                    and self._rt_meta(ro_conn, "complete") == "1"
+                    and self._rt_meta(ro_conn, "directory") == self._rt_kept_dir_stamp(ro_conn)
+                ):
+                    fast_revision = self._rt_meta(ro_conn, "revision", "0")
+                    fast_rows = self._rt_legacy_page_rows(ro_conn, fast_revision, filter_key, cursor, limit)
+                    if fast_rows is None:
+                        return self._expired_legacy_page()
+            if fast_rows is not None and all(
+                self._fast_row_still_matches_source(row, self.root / row["path"]) for row in fast_rows[:limit]
+            ):
+                result, errors = [], []
+                for row in fast_rows[:limit]:
+                    relative = row["path"]
+                    self._append_legacy_page_item(relative, self.root / relative, filter_key, result, errors)
+                return self._legacy_page_report(fast_rows, limit, fast_revision, filter_key, result, errors)
+            with kept_files.transaction(t.owner_root, scope="user", durable=False) as conn:
+                complete = self._rt_refresh(conn)
+                revision = self._rt_meta(conn, "revision", "0")
+                rows = self._rt_legacy_page_rows(conn, revision, filter_key, cursor, limit)
+                if rows is None:
+                    return self._expired_legacy_page()
+                result, errors = [], []
+                changed = False
+                for row in rows[:limit]:
+                    path = self.root / row["path"]
+                    if _stamp(path) != row["stamp"]:
+                        self._rt_record(conn, path, int(self._rt_meta(conn, "generation", "1")))
+                        changed = True
+                    self._append_legacy_page_item(row["path"], path, filter_key, result, errors)
+                if changed:
+                    self._rt_put_meta(conn, "revision", int(revision) + 1)
+                return self._legacy_page_report(
+                    rows, limit, revision, filter_key, result, errors, complete=complete, changed=changed
+                )
+
         fast_rows = None
         fast_revision = "0"
         probed_changes: list[str] = []
@@ -1592,6 +2766,71 @@ class SessionListIndex:
             if len(keys) > _LIST_PAGE_MAX_KEYS:
                 raise ValueError("list page accepts at most 100 filter keys")
             return self._published_pages(keys, limit=limit)
+
+        if self._rt_active():
+            t = self._rt_info
+            assert t is not None
+            fast_keyed = None
+            fast_shared: list = []
+            fast_revision = "0"
+            with kept_files._borrow_read_connection(t.owner_root, "user") as ro_conn:
+                if (
+                    "_refresh" not in self.__dict__
+                    and self._rt_meta(ro_conn, "complete") == "1"
+                    and self._rt_meta(ro_conn, "directory") == self._rt_kept_dir_stamp(ro_conn)
+                ):
+                    fast_revision = self._rt_meta(ro_conn, "revision", "0")
+                    fast_keyed, fast_shared = self._rt_keyed_first_page_sources(ro_conn, keys, limit + 1)
+            if fast_keyed is not None:
+                merged_by_key = {
+                    key: self._merge_first_page_rows(fast_keyed[key], fast_shared, limit + 1)
+                    for key in keys
+                }
+                checked_stamps: set[str] = set()
+                stale = False
+                for rows in merged_by_key.values():
+                    for row in rows[:limit]:
+                        rel = row["path"]
+                        if rel not in checked_stamps:
+                            checked_stamps.add(rel)
+                            if not self._fast_row_still_matches_source(row, self.root / rel):
+                                stale = True
+                                break
+                    if stale:
+                        break
+                if not stale:
+                    payloads, pages = {}, {}
+                    for key in keys:
+                        rows = merged_by_key[key]
+                        result, errors = [], []
+                        for row in rows[:limit]:
+                            relative = row["path"]
+                            self._append_legacy_page_item(relative, self.root / relative, key, result, errors, payloads=payloads)
+                        pages[key] = self._legacy_page_report(rows, limit, fast_revision, key, result, errors)
+                    return pages
+            with kept_files.transaction(t.owner_root, scope="user", durable=False) as conn:
+                complete = self._rt_refresh(conn)
+                revision = self._rt_meta(conn, "revision", "0")
+                keyed, shared = self._rt_keyed_first_page_sources(conn, keys, limit + 1)
+                generation = int(self._rt_meta(conn, "generation", "1"))
+                restamped, payloads, pages, any_changed = set(), {}, {}, False
+                for key in keys:
+                    rows = self._merge_first_page_rows(keyed[key], shared, limit + 1)
+                    result, errors, changed = [], [], False
+                    for row in rows[:limit]:
+                        path = self.root / row["path"]
+                        if row["path"] not in restamped and _stamp(path) != row["stamp"]:
+                            self._rt_record(conn, path, generation)
+                            restamped.add(row["path"])
+                        changed = changed or row["path"] in restamped
+                        self._append_legacy_page_item(row["path"], path, key, result, errors, payloads=payloads)
+                    any_changed = any_changed or changed
+                    pages[key] = self._legacy_page_report(
+                        rows, limit, revision, key, result, errors, complete=complete, changed=changed
+                    )
+                if any_changed:
+                    self._rt_put_meta(conn, "revision", int(revision) + 1)
+                return pages
 
         fast_keyed: dict[str, list] | None = None
         fast_shared: list = []
@@ -1695,6 +2934,47 @@ class SessionListIndex:
 
     def refresh_page(self, *, budget) -> dict:
         """维护方显式推进一片，不等待前台持有的索引写锁。"""
+        if self._rt_active():
+            t = self._rt_info
+            assert t is not None
+            cutoff = time.time() - _LIST_CURSOR_TTL_SECONDS
+            with kept_files._borrow_read_connection(t.owner_root, "user") as ro_conn:
+                epoch = self._rt_meta(ro_conn, "page_epoch")
+                complete_now = self._rt_meta(ro_conn, "complete") == "1"
+                dir_matches = self._rt_meta(ro_conn, "directory") == self._rt_kept_dir_stamp(ro_conn)
+                has_expired_tombstones = (
+                    t.index_kind == "sessiontasklist"
+                    and ro_conn.execute(
+                        "SELECT 1 FROM sessiontasklist_publications "
+                        "WHERE conv_scope=? AND deleted=1 AND published_at<? LIMIT 1",
+                        (t.conv_scope, cutoff),
+                    ).fetchone()
+                    is not None
+                )
+                if epoch and complete_now and dir_matches and not has_expired_tombstones:
+                    return {
+                        "coverage": "complete",
+                        "generation": self._rt_page_generation(ro_conn),
+                        "publication_position": int(self._rt_meta(ro_conn, "task_change_position", "0")),
+                    }
+            with kept_files.transaction(t.owner_root, scope="user", durable=False) as conn:
+                if not self._rt_meta(conn, "page_epoch"):
+                    self._rt_put_meta(conn, "page_epoch", uuid.uuid4().hex)
+                complete = self._rt_refresh(conn, budget=budget, ensure_progress=True)
+                if t.index_kind == "sessiontasklist" and complete and not budget.exhausted():
+                    conn.execute(
+                        "DELETE FROM sessiontasklist_publications WHERE conv_scope=? AND path IN ("
+                        "SELECT path FROM sessiontasklist_publications "
+                        "WHERE conv_scope=? AND deleted=1 AND published_at<? "
+                        "ORDER BY published_at, path LIMIT ?)",
+                        (t.conv_scope, t.conv_scope, cutoff, _REBUILD_BATCH),
+                    )
+                return {
+                    "coverage": "complete" if complete else "partial",
+                    "generation": self._rt_page_generation(conn),
+                    "publication_position": int(self._rt_meta(conn, "task_change_position", "0")),
+                }
+
         with self._connection(blocking=False, projection_page=True) as conn:
             generation = self._meta(conn, "page_epoch")
             if not generation:
@@ -1719,49 +2999,86 @@ class SessionListIndex:
         """从已完成的发布读取定位快照；原文复核不持有 SQLite 事务。"""
         pages = {key: {"items": [], "next_cursor": None, "coverage": "initializing", "load_errors": [],
                        "generation": None, "publication_position": 0} for key in keys}
-        try:
-            if not self.path.is_file():
+        rows_by_key = {}
+        if self._rt_active():
+            t = self._rt_info
+            assert t is not None
+            try:
+                with kept_files._borrow_read_connection(t.owner_root, "user") as conn:
+                    source = self._rt_kept_dir_stamp(conn)
+                    if not self._rt_meta(conn, "page_epoch"):
+                        return pages
+                    generation = self._rt_page_generation(conn)
+                    publication = int(self._rt_meta(conn, "task_change_position", "0"))
+                    complete = self._rt_meta(conn, "complete") == "1"
+                    stale = self._rt_meta(conn, "directory") != source
+                    now = time.time()
+                    for key, page in pages.items():
+                        page.update(generation=generation, publication_position=publication)
+                        if deadline is not None and time.monotonic() >= deadline:
+                            page.update(coverage="unavailable", load_errors=[{
+                                "code": "SESSION_LIST_PROJECTION_UNAVAILABLE", "reason": "OperationalError",
+                                "effect_outcome": "not_started", "next_action": "retry after index maintenance",
+                            }])
+                            return pages
+                        boundary = self._page_boundary(cursor, key, generation, publication, now)
+                        if boundary is None:
+                            page["coverage"] = "expired"
+                            continue
+                        position, issued, after = boundary
+                        rows = self._rt_read_page_rows(conn, key, after, position, limit + 1)
+                        rows_by_key[key] = (rows, position, issued)
+                        page["coverage"] = "stale" if stale else "complete" if complete else "partial"
+            except (OSError, sqlite3.Error) as error:
+                for page in pages.values():
+                    page.update(coverage="unavailable", load_errors=[{
+                        "code": "SESSION_LIST_PROJECTION_UNAVAILABLE", "reason": type(error).__name__,
+                        "effect_outcome": "not_started", "next_action": "retry after index maintenance",
+                    }])
                 return pages
-            source = _stamp(self.root)
-            with readonly_sqlite_connection(
-                self.path, blocking=False, stable_wal_snapshot=True, require_private_directory=False,
-            ) as conn:
-                conn.row_factory = sqlite3.Row
-                ticks_left = max(64, len(keys) * (limit + 1))
-                def meter():
-                    nonlocal ticks_left
-                    ticks_left -= 1
-                    return int(ticks_left <= 0 or (deadline is not None and time.monotonic() >= deadline))
-                conn.set_progress_handler(meter, 256)
-                conn.execute("BEGIN")
-                if not self._meta(conn, "page_epoch"):
+        else:
+            try:
+                if not self.path.is_file():
                     return pages
-                generation = self._page_generation(conn)
-                publication = int(self._meta(conn, "task_change_position", "0"))
-                complete = self._meta(conn, "complete") == "1"
-                stale = self._meta(conn, "directory") != source
-                rows_by_key = {}
-                now = time.time()
-                for key, page in pages.items():
-                    page.update(generation=generation, publication_position=publication)
-                    if source == "missing":
-                        page["coverage"] = "stale"
-                        continue
-                    boundary = self._page_boundary(cursor, key, generation, publication, now)
-                    if boundary is None:
-                        page["coverage"] = "expired"
-                        continue
-                    position, issued, after = boundary
-                    rows = self._read_page_rows(conn, key, after, position, limit + 1)
-                    rows_by_key[key] = (rows, position, issued)
-                    page["coverage"] = "stale" if stale else "complete" if complete else "partial"
-        except (OSError, sqlite3.Error) as error:
-            for page in pages.values():
-                page.update(coverage="unavailable", load_errors=[{
-                    "code": "SESSION_LIST_PROJECTION_UNAVAILABLE", "reason": type(error).__name__,
-                    "effect_outcome": "not_started", "next_action": "retry after index maintenance",
-                }])
-            return pages
+                source = _stamp(self.root)
+                with readonly_sqlite_connection(
+                    self.path, blocking=False, stable_wal_snapshot=True, require_private_directory=False,
+                ) as conn:
+                    conn.row_factory = sqlite3.Row
+                    ticks_left = max(64, len(keys) * (limit + 1))
+                    def meter():
+                        nonlocal ticks_left
+                        ticks_left -= 1
+                        return int(ticks_left <= 0 or (deadline is not None and time.monotonic() >= deadline))
+                    conn.set_progress_handler(meter, 256)
+                    conn.execute("BEGIN")
+                    if not self._meta(conn, "page_epoch"):
+                        return pages
+                    generation = self._page_generation(conn)
+                    publication = int(self._meta(conn, "task_change_position", "0"))
+                    complete = self._meta(conn, "complete") == "1"
+                    stale = self._meta(conn, "directory") != source
+                    now = time.time()
+                    for key, page in pages.items():
+                        page.update(generation=generation, publication_position=publication)
+                        if source == "missing":
+                            page["coverage"] = "stale"
+                            continue
+                        boundary = self._page_boundary(cursor, key, generation, publication, now)
+                        if boundary is None:
+                            page["coverage"] = "expired"
+                            continue
+                        position, issued, after = boundary
+                        rows = self._read_page_rows(conn, key, after, position, limit + 1)
+                        rows_by_key[key] = (rows, position, issued)
+                        page["coverage"] = "stale" if stale else "complete" if complete else "partial"
+            except (OSError, sqlite3.Error) as error:
+                for page in pages.values():
+                    page.update(coverage="unavailable", load_errors=[{
+                        "code": "SESSION_LIST_PROJECTION_UNAVAILABLE", "reason": type(error).__name__,
+                        "effect_outcome": "not_started", "next_action": "retry after index maintenance",
+                    }])
+                return pages
 
         payloads = {}
         remaining = _LIST_PAGE_SOURCE_MAX_BYTES
@@ -1871,6 +3188,68 @@ class SessionListIndex:
             raise ValueError("invalid active sent task selection")
         incomplete = {"items": [], "complete": False, "unreadable": False}
         unreadable = {**incomplete, "unreadable": True}
+        if self._rt_active():
+            t = self._rt_info
+            assert t is not None
+            try:
+                projection_reason = ""
+                rows = []
+                with kept_files._borrow_read_connection(t.owner_root, "user") as conn:
+                    source = self._rt_kept_dir_stamp(conn)
+                    if self._rt_meta(conn, "complete") != "1":
+                        projection_reason = "projection_rebuilding"
+                    elif (
+                        self._rt_meta(conn, "sent_active_directory") != source
+                        or self._rt_meta(conn, "directory") != source
+                    ):
+                        projection_reason = "projection_stale"
+                    elif conn.execute(
+                        "SELECT 1 FROM sessiontasklist_sent_sources WHERE conv_scope=? AND sender IS NULL LIMIT 1",
+                        (t.conv_scope,),
+                    ).fetchone() is not None:
+                        return {**unreadable, "reason": "canonical_task_unreadable"}
+                    else:
+                        rows = conn.execute(
+                            "SELECT path, stamp FROM sessiontasklist_sent_sources "
+                            "WHERE conv_scope=? AND sender=? AND sender<>'' ORDER BY path LIMIT ?",
+                            (t.conv_scope, sender, limit + 1),
+                        ).fetchall()
+                if projection_reason:
+                    return self._cold_active_sent_tasks(sender, limit, _stamp(self.root), "missing", projection_reason)
+                if len(rows) > limit:
+                    return {**incomplete, "reason": "sender_page_limit"}
+                remaining = _LIST_PAGE_SOURCE_MAX_BYTES
+                items = []
+                for relative, stamp in rows:
+                    rel_str = str(relative)
+                    if tuple(Path(rel_str).parts) != (rel_str,) or not rel_str.endswith(".json"):
+                        return {**unreadable, "reason": "invalid_task_locator"}
+                    path = self.root / rel_str
+                    if not stamp or _stamp(path) != str(stamp):
+                        return {**incomplete, "reason": "task_source_changed"}
+                    remaining -= _source_size(path)
+                    if remaining < 0:
+                        return {**incomplete, "reason": "source_byte_limit"}
+                    payload, error = self.reader(path)
+                    if _stamp(path) != str(stamp):
+                        return {**incomplete, "reason": "task_source_changed"}
+                    if (
+                        error is not None
+                        or payload.get("sender_thread_id") != sender
+                        or payload.get("status") not in _ACTIVE_SENT_SESSION_TASK_STATUSES
+                    ):
+                        return {**unreadable, "reason": "canonical_task_unreadable"}
+                    items.append(payload)
+                if _stamp(self.root) != source:
+                    return {**incomplete, "reason": "publication_changed"}
+                return {"items": items, "complete": True, "unreadable": False}
+            except sqlite3.OperationalError as error:
+                if sqlite_error_details(error).get("category") == "busy":
+                    return {**incomplete, "reason": "projection_busy"}
+                return {**unreadable, "reason": "projection_unreadable"}
+            except (OSError, sqlite3.Error, ValueError):
+                return {**unreadable, "reason": "task_source_unreadable"}
+
         try:
             source = _stamp(self.root)
             if source == "missing":
@@ -1976,6 +3355,85 @@ class SessionListIndex:
         """只在原session_task索引定位候选；旧行每次32条回填，返回前重读原记录。"""
         if self.kind != 'session_task' or type(limit) is not int or not 1 <= limit <= 10:
             raise ValueError('invalid artifact task lookup')
+
+        if self._rt_active():
+            t = self._rt_info
+            assert t is not None
+            fast_candidates = None
+            fast_has_errors = False
+            with kept_files._borrow_read_connection(t.owner_root, "user") as ro_conn:
+                if (
+                    self._rt_meta(ro_conn, "complete") == "1"
+                    and self._rt_meta(ro_conn, "directory") == self._rt_kept_dir_stamp(ro_conn)
+                    and self._rt_meta(ro_conn, "artifact_backfill_complete") == "1"
+                ):
+                    fast_candidates = ro_conn.execute(
+                        "SELECT e.path, e.stamp FROM sessiontasklist_artifact_refs a "
+                        "JOIN sessiontasklist_entries e ON e.conv_scope=a.conv_scope AND e.path=a.task_path "
+                        "WHERE a.conv_scope=? AND a.artifact_id=? ORDER BY e.path LIMIT ?",
+                        (t.conv_scope, artifact_id, limit + 1),
+                    ).fetchall()
+                    fast_has_errors = ro_conn.execute(
+                        "SELECT 1 FROM sessiontasklist_artifact_errors WHERE conv_scope=? LIMIT 1",
+                        (t.conv_scope,),
+                    ).fetchone() is not None
+            if fast_candidates is not None:
+                complete = len(fast_candidates) <= limit and not fast_has_errors
+                items, errors, needs_repair = [], [], False
+                for row in fast_candidates[:limit]:
+                    path = self.root / row["path"]
+                    payload, error = self.reader(path)
+                    if error is not None:
+                        errors.append("ARTIFACT_TASK_SOURCE_UNREADABLE")
+                        complete = False
+                        continue
+                    refs = payload.get("metadata", {}).get("result_artifacts", [])
+                    if not any(isinstance(item, dict) and item.get("artifact_id") == artifact_id for item in refs):
+                        needs_repair = True
+                        break
+                    items.append(payload)
+                if not needs_repair:
+                    return {
+                        "items": items,
+                        "coverage": "complete" if complete else "partial",
+                        "load_errors": errors,
+                        "truncated": len(fast_candidates) > limit,
+                    }
+            with kept_files.transaction(t.owner_root, scope="user", durable=False) as conn:
+                complete = self._rt_refresh(conn)
+                candidates = conn.execute(
+                    "SELECT e.path, e.stamp FROM sessiontasklist_artifact_refs a "
+                    "JOIN sessiontasklist_entries e ON e.conv_scope=a.conv_scope AND e.path=a.task_path "
+                    "WHERE a.conv_scope=? AND a.artifact_id=? ORDER BY e.path LIMIT ?",
+                    (t.conv_scope, artifact_id, limit + 1),
+                ).fetchall()
+                if len(candidates) > limit:
+                    complete = False
+                items, errors = [], []
+                for row in candidates[:limit]:
+                    path = self.root / row["path"]
+                    payload, error = self.reader(path)
+                    if error is not None:
+                        errors.append("ARTIFACT_TASK_SOURCE_UNREADABLE")
+                        complete = False
+                        continue
+                    refs = payload.get("metadata", {}).get("result_artifacts", [])
+                    if not any(isinstance(item, dict) and item.get("artifact_id") == artifact_id for item in refs):
+                        self._rt_record(conn, path, int(self._rt_meta(conn, "generation", "1")))
+                        complete = False
+                        continue
+                    items.append(payload)
+                if conn.execute(
+                    "SELECT 1 FROM sessiontasklist_artifact_errors WHERE conv_scope=? LIMIT 1",
+                    (t.conv_scope,),
+                ).fetchone() is not None:
+                    complete = False
+                return {
+                    "items": items,
+                    "coverage": "complete" if complete else "partial",
+                    "load_errors": errors,
+                    "truncated": len(candidates) > limit,
+                }
 
         fast_candidates = None
         fast_has_errors = False
