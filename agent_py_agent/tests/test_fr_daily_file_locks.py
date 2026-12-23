@@ -67,6 +67,14 @@ def daily_page_clock(monkeypatch):
     return proof
 
 
+@pytest.fixture(autouse=True)
+def _legacy_disk_bundle_locks():
+    from agent_py_agent.agent.user_space import kept_files
+
+    with kept_files.writable_process_scope(False):
+        yield
+
+
 @pytest.fixture(params=["local", "feishu"])
 def home(tmp_path, request):
     base = ensure_my_agent_home(tmp_path / "store")

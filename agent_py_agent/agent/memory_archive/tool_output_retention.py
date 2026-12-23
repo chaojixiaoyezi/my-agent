@@ -400,16 +400,53 @@ def _packed_fact_payload(task_path: Path, cutoff: float):
     return json.loads(packed.data)
 
 
+def _retire_kept_fact_row(task_path: Path, cutoff_ns: int, pin_snapshot, pin_errors) -> int | None:
+    from ..user_space import kept_files
+
+    try:
+        with locked_json_path(task_path, blocking=False):
+            hit = kept_files.read_with_stat(task_path)
+            if hit is None:
+                return None
+            raw, kstat = hit
+            if kstat.st_mtime_ns > cutoff_ns or kstat.st_size > _TOOL_OUTPUT_WRAPPER_MAX_BYTES:
+                return None
+            payload = json.loads(raw)
+            progress = payload.get('runtime_progress') if isinstance(payload, dict) else None
+            phase = progress.get('phase') if isinstance(progress, dict) else None
+            if (
+                not isinstance(payload, dict)
+                or payload.get('source') != 'runtime_fact_source'
+                or not isinstance(phase, str)
+                or phase not in _TERMINAL_FACT_PHASES
+            ):
+                return None
+            pins, _ = pin_snapshot.current(pin_errors, target=task_path)
+            if pins.protects(task_path.parent, pin_errors) or pins.protects(task_path, pin_errors):
+                return None
+            if not kept_files.remove(task_path, missing_ok=True):
+                return None
+            try:
+                task_path.parent.rmdir()
+            except OSError:  # absent: virtual fact directory does not exist on disk or still holds other files
+                pass
+            return kstat.st_size
+    except BlockingIOError:  # keep: busy concurrent writer defers retirement to next maintenance slice
+        return None
+
+
 # LLM: 复用原有界locator保护近期事实；按名字锚点facts_after续扫（跳过段只比名字不计时），每片检查数与时间守
 #   通道预算；获准片查找锚点后至少检查首个候选，避免前缀成本吃尽时间造成零进度，查找前缀仍非O(1)。
 #   删除逐项进写门；一轮未走完回执未完成，走完按工具正文同周期休息到facts_due_at，锚点消失则下片从头。
-# 函数用途: 分片回收Owner根下过期且未受保护的终态运行事实目录。
+# 函数用途: 分片回收Owner根下过期且未受保护的终态运行事实（数据库保管行与遗留目录）。
 def _retire_runtime_facts(request, days, cursor=None):
     from ..common.nofollow_fs import _supports_dir_fd, open_directory_beneath
     from ..memory_store.reference_pins import ReferencePinScanPending, ReferencePinSnapshot
     from ..memory_store.retention_scan import current_retention_pins
     from ..run_intent import _MAX_FACT_FILES
     from ..run_intent_index import read_locator
+    from ..user_space import kept_files
+    from ..user_space.kept_file_families import FAMILIES
     from ..user_space.storage_lanes import (
         STORAGE_LANE_SLICE_BYTES,
         STORAGE_LANE_SLICE_ENTRIES,
@@ -421,16 +458,30 @@ def _retire_runtime_facts(request, days, cursor=None):
     report = {'items': 0, 'deleted': 0, 'freed_bytes': 0, 'errors': [], 'complete': True,
               'cursor': {key: cursor[key] for key in ('facts_after', 'facts_due_at') if key in cursor}}
     parts = ('memory_archive', 'runtime_facts')
-    facts_dir = Path(request.home.owner_home_dir).joinpath(*parts)
+    owner_home = Path(request.home.owner_home_dir)
+    facts_dir = owner_home.joinpath(*parts)
     after = str(cursor.get('facts_after') or '')
-    if cursor.get('facts_due_at', 0) > request.now or not _supports_dir_fd() or not facts_dir.is_dir():
+    if cursor.get('facts_due_at', 0) > request.now or not _supports_dir_fd():
         return report
+    kept_marked = kept_files.is_family_marked(owner_home, FAMILIES['user_runtime_fact_task'])
+    has_kept_rows = False
+    if kept_marked:
+        with kept_files._borrow_read_connection(owner_home, 'user', writable_hint=False) as conn:
+            has_kept_rows = (
+                conn.execute("SELECT 1 FROM kept_files WHERE family='user_runtime_fact_task' LIMIT 1").fetchone()
+                is not None
+            )
+    has_disk_dir = facts_dir.is_dir()
+    if not has_kept_rows and not has_disk_dir:
+        return report
+    kept_root = owner_home if has_kept_rows else None
     rows, locator_errors = read_locator(facts_dir, limit=_MAX_FACT_FILES)
     if any(error.get('error_code') == 'RUN_INTENT_LOCATOR_INVALID' for error in locator_errors):
         _error(report['errors'], 'runtime_facts_locator_invalid')
         return report
     protected = {row['directory'] for row in rows}
     cutoff = request.now - days * 86400
+    cutoff_ns = int(cutoff * 1_000_000_000)
     if request.budget.remaining_ms() <= 0:
         report['complete'] = False
         return report
@@ -440,17 +491,97 @@ def _retire_runtime_facts(request, days, cursor=None):
         report.update(complete=False, cursor={'facts_after': after})
         return report
     pin_snapshot, pin_errors = None, []
+    examined, removed, finished = [], set(), True
+
+    if kept_root is not None and not after.startswith('disk:'):
+        after_key = f'{after}/task.json' if after else ''
+        if after_key:
+            with kept_files._borrow_read_connection(kept_root, 'user', writable_hint=False) as conn:
+                anchor_present = conn.execute(
+                    "SELECT 1 FROM kept_files WHERE family='user_runtime_fact_task' AND key=? LIMIT 1",
+                    (after_key,),
+                ).fetchone()
+            if anchor_present is None:
+                report.update(complete=False, cursor={'facts_after': ''})
+                return report
+        scan_after_key = after_key
+        while finished:
+            page_limit = max(1, int(budget.max_items) - report['items'] + len(protected) + 1)
+            with kept_files._borrow_read_connection(kept_root, 'user', writable_hint=False) as conn:
+                db_rows = conn.execute(
+                    "SELECT key, mtime_ns, length(body) FROM kept_files "
+                    "WHERE family='user_runtime_fact_task' AND key > ? ORDER BY key LIMIT ?",
+                    (scan_after_key, page_limit),
+                ).fetchall()
+            if not db_rows:
+                break
+            for raw_key, mtime_ns, body_len in db_rows:
+                scan_after_key = str(raw_key)
+                dir_name = scan_after_key.partition('/')[0]
+                if dir_name in protected or dir_name.startswith('.'):
+                    continue
+                if ((report['items'] > 0 and budget.remaining_ms() <= 0)
+                        or report['items'] >= budget.max_items):
+                    finished = False
+                    break
+                try:
+                    report['items'] += 1
+                    examined.append(dir_name)
+                    if int(mtime_ns) > cutoff_ns or int(body_len) > _TOOL_OUTPUT_WRAPPER_MAX_BYTES:
+                        continue
+                    if pin_snapshot is None:
+                        pin_snapshot = ReferencePinSnapshot(
+                            request.home,
+                            owner_conversation_roots(request.home),
+                            datetime.fromtimestamp(request.now, timezone.utc),
+                            current_retention_pins,
+                        )
+                    freed = request.run_write(
+                        lambda name=dir_name: _retire_kept_fact_row(
+                            facts_dir / name / 'task.json', cutoff_ns, pin_snapshot, pin_errors
+                        )
+                    )
+                    if freed is not None:
+                        removed.add(dir_name)
+                        report['deleted'] += 1
+                        report['freed_bytes'] += freed
+                except ReferencePinScanPending:
+                    examined.pop()
+                    finished = False
+                    report['deferred_reason'] = ReferencePinScanPending.code
+                    break
+                except (OSError, sqlite3.Error, ValueError):
+                    _error(report['errors'], 'runtime_fact_unreadable', '/'.join((*parts, dir_name)))
+            if len(db_rows) < page_limit:
+                break
+        if not finished:
+            _pin_error_rows(pin_errors, report['errors'])
+            anchor = next((name for name in reversed(examined) if name not in removed), after)
+            report.update(complete=False, cursor={'facts_after': anchor})
+            return report
+        if not has_disk_dir:
+            _pin_error_rows(pin_errors, report['errors'])
+            report['cursor'] = {'facts_after': '', 'facts_due_at': request.now + _TOOL_OUTPUT_PASS_INTERVAL_SECONDS}
+            return report
+        disk_after = ''
+    else:
+        disk_after = after[5:] if after.startswith('disk:') else after
+
+    if not has_disk_dir:
+        report['cursor'] = {'facts_after': '', 'facts_due_at': request.now + _TOOL_OUTPUT_PASS_INTERVAL_SECONDS}
+        return report
+
+    disk_examined, disk_removed, seeking = [], set(), bool(disk_after)
     try:
         parent = open_directory_beneath(request.home.owner_home_dir, parts, require_dir_fd=True)
     except (OSError, ValueError):
         _error(report['errors'], 'runtime_facts_unreadable')
         return report
-    examined, removed, seeking, finished = [], set(), bool(after), True
     try:
         with os.scandir(parent) as entries:
             for entry in entries:
                 if seeking:
-                    seeking = entry.name != after
+                    seeking = entry.name != disk_after
                     continue
                 if ((report['items'] > 0 and budget.remaining_ms() <= 0)
                         or report['items'] >= budget.max_items):
@@ -460,7 +591,7 @@ def _retire_runtime_facts(request, days, cursor=None):
                     if entry.name in protected or entry.name.startswith('.') or not entry.is_dir(follow_symlinks=False):
                         continue
                     report['items'] += 1
-                    examined.append(entry.name)
+                    disk_examined.append(entry.name)
                     try:
                         info = os.stat(f'{entry.name}/task.json', dir_fd=parent, follow_symlinks=False)
                     except FileNotFoundError:  # absent: the fact is already packed; the retire step judges it by the packed copy's mtime
@@ -475,16 +606,16 @@ def _retire_runtime_facts(request, days, cursor=None):
                     freed = request.run_write(lambda name=entry.name: _retire_fact_dir(
                         parent, name, cutoff, facts_dir / name / 'task.json', pin_snapshot, pin_errors))
                     if freed is not None:
-                        removed.add(entry.name)
+                        disk_removed.add(entry.name)
                         report['deleted'] += 1
                         report['freed_bytes'] += freed
                 except ReferencePinScanPending:
                     # 本候选尚未获得引用证明，不能越过名称锚点或登记一小时休息；下一片沿原证明续扫。
-                    examined.pop()
+                    disk_examined.pop()
                     finished = False
                     report['deferred_reason'] = ReferencePinScanPending.code
                     break
-                except FileNotFoundError:
+                except FileNotFoundError:  # absent: candidate fact vanished concurrently during directory scan
                     continue
                 except (OSError, ValueError):
                     _error(report['errors'], 'runtime_fact_unreadable', '/'.join((*parts, entry.name)))
@@ -492,7 +623,8 @@ def _retire_runtime_facts(request, days, cursor=None):
         os.close(parent)
     _pin_error_rows(pin_errors, report['errors'])
     if seeking or not finished:
-        anchor = '' if seeking else next((name for name in reversed(examined) if name not in removed), after)
+        raw_anchor = '' if seeking else next((name for name in reversed(disk_examined) if name not in disk_removed), disk_after)
+        anchor = (f'disk:{raw_anchor}' if (kept_root is not None and raw_anchor) else raw_anchor)
         report.update(complete=False, cursor={'facts_after': anchor})
     else:
         report['cursor'] = {'facts_after': '', 'facts_due_at': request.now + _TOOL_OUTPUT_PASS_INTERVAL_SECONDS}

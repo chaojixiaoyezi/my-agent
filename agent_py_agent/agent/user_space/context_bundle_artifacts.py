@@ -13,6 +13,7 @@ from ..common.json_io import (
     write_private_text_file_atomic,
 )
 from ..memory_archive.compact_tool_output_refs import tool_output_source_refs
+from . import kept_files
 from .run_workspace import _identity_values
 from .turn_file_source import LooseFirstTurnFile
 
@@ -106,11 +107,18 @@ def _packed_bundle(path: Path):
     return read_packed_turn_file(path)
 
 
-def _bundle_source(path: Path) -> LooseFirstTurnFile:
-    return LooseFirstTurnFile(path, _packed_bundle)
+def _bundle_source(path: Path):
+    from .turn_file_pack import TurnFileSource
+
+    return TurnFileSource(path)
 
 
 def _read_bundle_report(path: Path) -> JsonObjectReadReport:
+    from .kept_file_families import resolve_kept_path
+
+    ref = resolve_kept_path(path)
+    if ref is not None and kept_files.is_family_marked(ref.root, ref.family) and kept_files.exists(path):
+        return read_json_object_report(path, context="context_bundle_artifacts.context_bundle")
     return read_json_object_report(_bundle_source(path), context="context_bundle_artifacts.context_bundle")
 
 
@@ -122,9 +130,11 @@ def _write_bundle(path: Path, payload: dict[str, Any]) -> str:
     return text
 
 
-# LLM: latest 只在存在时刷新（语义不变），且直接用刚写入的内存文本，不再把 json 读回来。
-# 函数用途: 若同目录已有 latest 副本，用内存文本原子刷新它。
+# LLM: 数据库保管快照不另存 latest 副本（latest 即时间倒序首行）；磁盘散件模式仅在已有 latest 时用内存文本刷新。
+# 函数用途: 磁盘散件模式下若同目录已有 latest 副本，用内存文本原子刷新它。
 def _rewrite_latest_if_needed(path: Path, text: str) -> None:
+    if kept_files.active_ref(path) is not None:
+        return
     latest = path.parent / "latest_context_bundle.json"
     if latest.exists():
         write_private_text_file_atomic(latest, text, ensure_parent_private=False)

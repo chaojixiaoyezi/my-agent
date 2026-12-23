@@ -159,25 +159,44 @@ def test_manifest_referenced_by_remaining_snapshot_survives_unreferenced_goes(tm
 
 
 def test_reused_manifest_is_touched_and_survives_cleanup(tmp_path: Path):
+    from agent_py_agent.agent.user_space import kept_files
+    from agent_py_agent.agent.user_space.context_bundle import (
+        MainContextBundleRequest,
+        build_main_context_bundle,
+    )
+
     home, service = _runtime(tmp_path)
     payload = {"schema_name": "test", "visible_tools": ["read_file"], "tool_load_errors": []}
     first = build_tool_manifest_summary(payload, home, save=True)
     manifest = Path(first["manifest_ref"])
-    assert manifest.is_file()
-    original = manifest.read_bytes()
-    os.utime(manifest, (OLD, OLD))
+    original = kept_files.read(manifest)
+    old_ns = int(OLD * 1_000_000_000)
+    kept_files.write(manifest, original, mtime_ns=old_ns)
+    rev_before = kept_files.stat(manifest).revision
 
     rebuilt = build_tool_manifest_summary(payload, home, save=True)
-
     assert rebuilt["manifest_ref"] == str(manifest)
-    assert manifest.read_bytes() == original, "touch 只动时间，不动内容"
-    assert manifest.stat().st_mtime > OLD, "复用清单要把 mtime 刷新到现在"
+    assert kept_files.read(manifest) == original
+    assert kept_files.stat(manifest).revision == rev_before, "工具清单内容未变时不重复写库"
 
-    orphan = _write_manifest(home, "d" * 64, OLD)
+    # 当前仍在保留期内的上下文包引用该清单时，即使清单创建超过 30 天也不得被删；无引用的旧清单正常移入回收站。
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    bundle_res = build_main_context_bundle(
+        MainContextBundleRequest(root=ws, home_paths=home, user_prompt="hi", request_id="req-live", save=True)
+    )
+    bundle_doc = json.loads(kept_files.read(Path(bundle_res.json_path)).decode("utf-8"))
+    bundle_doc["tool_manifest"]["manifest_sha256"] = first["manifest_sha256"]
+    bundle_doc["tool_manifest"]["manifest_ref"] = str(manifest)
+    kept_files.write(Path(bundle_res.json_path), json.dumps(bundle_doc).encode("utf-8"), mtime_ns=int(FRESH * 1_000_000_000))
+
+    orphan = _snapshots_root(home) / "tool_manifests" / ("d" * 64 + ".json")
+    kept_files.write(orphan, b"{}", mtime_ns=old_ns)
     applied = service.apply(now=NOW)
 
     assert applied.ok is True
-    assert manifest.exists(), "刚被复用的清单不能被当成很久以前写的删掉"
+    assert kept_files.exists(manifest), "被保留快照引用的清单不能被删掉"
+    assert not kept_files.exists(orphan), "无人引用且超过 30 天的清单应移入回收站"
     assert not orphan.exists()
 
 

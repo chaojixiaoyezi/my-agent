@@ -14,6 +14,8 @@ from pathlib import Path
 
 from ..common.nofollow_fs import NoFollowPathError, open_directory_beneath
 from ..local_storage.cold_segment_engine import file_stamp, unlink_verified_leaf
+from . import kept_files
+from .kept_file_families import FAMILIES
 
 _BUNDLES = ("memory_archive", "snapshots", "context_bundles")
 _AUDIT = ("audit",)
@@ -266,6 +268,12 @@ def settle_daily_archive_locks(home, cursor, *, now, ports):
         return {"partial": False, "cursor": {}, "retired": 0, "scanned": 0, "kept": {"owner_unverified": 1}}
     state = cursor if isinstance(cursor, dict) else {}
     kind = "audit" if state.get("kind") == "audit" else "bundles"
+    if (
+        kind == "bundles"
+        and kept_files.is_family_marked(owner, FAMILIES["user_context_bundle"])
+        and not owner.joinpath(*_BUNDLES).is_dir()
+    ):
+        kind = "audit"
     position = state.get("page") if isinstance(state.get("page"), dict) else {}
     # A retry hint is only the observed date at this saved position, never a lock,
     # inode, proof or permission. Old cursors (and old readers) need no conversion.

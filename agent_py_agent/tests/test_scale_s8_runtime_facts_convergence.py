@@ -39,6 +39,14 @@ from agent_py_agent.agent.user_space.storage_lanes import (
 DAY = 86400
 
 
+@pytest.fixture(autouse=True)
+def _legacy_disk_runtime_facts():
+    from agent_py_agent.agent.user_space import kept_files
+
+    with kept_files.writable_process_scope(False):
+        yield
+
+
 @pytest.fixture
 def home(tmp_path):
     paths = ensure_my_agent_home(tmp_path / 'home')

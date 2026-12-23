@@ -21,22 +21,33 @@ MAIN_CONTEXT_BUNDLE_REQUIRED_FIELDS = [
 ]
 # LLM: request.save 是快照与工具清单共同的落盘控制；不保存时所有合同构造必须无写入。
 # 函数用途: 从原运行事实构造上下文合同段，保存时复用 owner 工具清单。
-def main_context_contract_sections(request: Any, home_paths: Any | None) -> dict[str, Any]:
+def main_context_contract_sections(
+    request: Any,
+    home_paths: Any | None,
+    *,
+    path_resolver: Any | None = None,
+    archive_clean: bool = False,
+) -> dict[str, Any]:
     return {
         "schema_policy": _schema_policy(),
-        "owner_model": _owner_model(request, home_paths),
-        "run_scope": _run_scope(request),
-        "tool_manifest": _tool_manifest(request, home_paths),
+        "owner_model": _owner_model(request, home_paths, path_resolver=path_resolver),
+        "run_scope": _run_scope(request, path_resolver=path_resolver),
+        "tool_manifest": _tool_manifest(request, home_paths, archive_clean=archive_clean),
         "artifact_refs": _artifact_refs(request),
         "acceptance_contract": _acceptance_contract(request),
         "prompt_budget": _prompt_budget(0),
     }
 
 
-def finalize_context_bundle_contracts(bundle: dict[str, Any], prompt_section: str) -> dict[str, Any]:
+def finalize_context_bundle_contracts(
+    bundle: dict[str, Any],
+    prompt_section: str,
+    *,
+    path_resolver: Any | None = None,
+) -> dict[str, Any]:
     result = dict(bundle)
     result["prompt_budget"] = _prompt_budget(len(prompt_section))
-    result["self_check"] = _self_check(result)
+    result["self_check"] = _self_check(result, path_resolver=path_resolver)
     return result
 
 
@@ -51,25 +62,32 @@ def _schema_policy() -> dict[str, Any]:
     }
 
 
-def _owner_model(request: Any, home_paths: Any | None) -> dict[str, Any]:
-    run_id = _text(getattr(request, "run_id", ""))
+def _owner_model(request: Any, home_paths: Any | None, *, path_resolver: Any | None = None) -> dict[str, Any]:
+    run_id = _text(getattr(request, "run_id", ""))  # absent: lightweight request objects may omit run_id
     return {
-        "owner_type": _text(getattr(request, "owner_type", "")) or "main_agent",
-        "owner_id": _text(getattr(request, "owner_id", "")) or "root",
-        "root_run_id": _text(getattr(request, "root_run_id", "")) or run_id,
-        "parent_run_id": _text(getattr(request, "parent_run_id", "")),
-        "task_workspace_refs": _task_workspace_refs(home_paths),
+        "owner_type": _text(getattr(request, "owner_type", "")) or "main_agent",  # absent: lightweight request objects may omit owner_type
+        "owner_id": _text(getattr(request, "owner_id", "")) or "root",  # absent: lightweight request objects may omit owner_id
+        "root_run_id": _text(getattr(request, "root_run_id", "")) or run_id,  # absent: lightweight request objects may omit root_run_id
+        "parent_run_id": _text(getattr(request, "parent_run_id", "")),  # absent: lightweight request objects may omit parent_run_id
+        "task_workspace_refs": _task_workspace_refs(home_paths, path_resolver=path_resolver),
         "memory_scope": "main_agent_home",
     }
 
 
-def _run_scope(request: Any) -> dict[str, Any]:
-    root = Path(getattr(request, "root", "")).expanduser().resolve()
-    workspace_roots = _paths(getattr(request, "workspace_roots", ()) or (str(root),), base=root)
-    write_boundary = getattr(request, "write_boundary", None) if isinstance(getattr(request, "write_boundary", None), dict) else {}
-    allowed = _paths(write_boundary.get("allowed_write_roots") or workspace_roots or [root], base=root)
-    forbidden = _paths(write_boundary.get("forbidden_write_roots"), base=root)
-    locked = _paths(write_boundary.get("locked_files"), base=root)
+def _run_scope(request: Any, *, path_resolver: Any | None = None) -> dict[str, Any]:
+    raw_root = Path(getattr(request, "root", "")).expanduser()  # absent: lightweight request objects may omit root
+    root = Path(path_resolver.resolve_str(raw_root)) if path_resolver is not None else raw_root.resolve()
+    raw_ws = getattr(request, "workspace_roots", ())  # absent: lightweight request objects may omit workspace_roots
+    workspace_roots = _paths(raw_ws or (str(root),), base=root, path_resolver=path_resolver)
+    raw_wb = getattr(request, "write_boundary", None)  # absent: lightweight request objects may omit write_boundary
+    write_boundary = raw_wb if isinstance(raw_wb, dict) else {}
+    allowed = _paths(
+        write_boundary.get("allowed_write_roots") or workspace_roots or [root],
+        base=root,
+        path_resolver=path_resolver,
+    )
+    forbidden = _paths(write_boundary.get("forbidden_write_roots"), base=root, path_resolver=path_resolver)
+    locked = _paths(write_boundary.get("locked_files"), base=root, path_resolver=path_resolver)
     return {
         "primary_workspace_root": str(root),
         "workspace_roots": [str(item) for item in workspace_roots],
@@ -85,26 +103,28 @@ def _run_scope(request: Any) -> dict[str, Any]:
 #   完整清单按内容哈希写入本用户目录，同一工具集跨请求复用同一个文件，不保存则没有落盘副作用。
 #   需要完整清单的读者走 context_bundle_tool_manifest.load_bundle_tool_manifest（传入快照文件自己的路径）。
 # 函数用途: 生成快照的 tool_manifest 段：投影本 run 的不可变工具快照，并按需把完整清单落到本用户目录。
-def _tool_manifest(request: Any, home_paths: Any | None) -> dict[str, Any]:
+def _tool_manifest(request: Any, home_paths: Any | None, *, archive_clean: bool = False) -> dict[str, Any]:
     from ..tooling.models import ToolRuntimeSnapshot
 
-    snapshot = getattr(request, "tool_runtime_snapshot", None)
+    snapshot = getattr(request, "tool_runtime_snapshot", None)  # absent: lightweight request objects may omit tool_runtime_snapshot
     if not isinstance(snapshot, ToolRuntimeSnapshot):
         snapshot = ToolRuntimeSnapshot(
-            run_id=_text(getattr(request, "run_id", "")),
+            run_id=_text(getattr(request, "run_id", "")),  # absent: lightweight request objects may omit run_id
             runtimes=(),
             available_tool_names=frozenset(),
             unavailable_tools=(),
             allowed_tools=None,
             owner_type=_owner_type(request),
         )
+    raw_errors = getattr(request, "tool_runtime_errors", ())  # absent: lightweight request objects may omit tool_runtime_errors
     errors = [
         dict(item)
-        for item in _sequence(getattr(request, "tool_runtime_errors", ()))
+        for item in _sequence(raw_errors)
         if isinstance(item, dict)
     ]
+    do_save = bool(getattr(request, "save", True))  # absent: lightweight request objects may omit save
     return build_snapshot_manifest_summary(
-        snapshot, home_paths, errors, save=bool(getattr(request, "save", True))
+        snapshot, home_paths, errors, save=do_save, archive_clean=archive_clean,
     )
 
 
@@ -133,10 +153,19 @@ def _acceptance_contract(request: Any) -> dict[str, Any]:
     }
 
 
-def _self_check(bundle: dict[str, Any]) -> dict[str, Any]:
+def _self_check(bundle: dict[str, Any], *, path_resolver: Any | None = None) -> dict[str, Any]:
+    existing = bundle.get("self_check")
+    cached_paths = None
+    if isinstance(existing, dict) and isinstance(existing.get("checks"), list):
+        cached = [
+            item for item in existing["checks"]
+            if isinstance(item, dict) and str(item.get("name") or "").endswith("_exists")
+        ]
+        if len(cached) == 4:
+            cached_paths = cached
     checks = [
         *_required_field_checks(bundle),
-        *_path_checks(bundle),
+        *(cached_paths if cached_paths is not None else _path_checks(bundle, path_resolver=path_resolver)),
         _prompt_budget_check(bundle),
     ]
     return {
@@ -157,14 +186,14 @@ def _required_field_checks(bundle: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
-def _path_checks(bundle: dict[str, Any]) -> list[dict[str, Any]]:
+def _path_checks(bundle: dict[str, Any], *, path_resolver: Any | None = None) -> list[dict[str, Any]]:
     workspace = _dict(bundle.get("workspace_refs"))
     recovery = _dict(bundle.get("recovery_refs"))
     return [
-        _exists_check("workspace_root_exists", workspace.get("primary_workspace_root"), "hard"),
-        _exists_check("my_agent_home_exists", workspace.get("my_agent_home"), "soft"),
-        _exists_check("owner_memory_root_exists", workspace.get("owner_memory_root"), "soft"),
-        _exists_check("compact_applies_root_exists", recovery.get("compact_applies_root"), "soft"),
+        _exists_check("workspace_root_exists", workspace.get("primary_workspace_root"), "hard", path_resolver),
+        _exists_check("my_agent_home_exists", workspace.get("my_agent_home"), "soft", path_resolver),
+        _exists_check("owner_memory_root_exists", workspace.get("owner_memory_root"), "soft", path_resolver),
+        _exists_check("compact_applies_root_exists", recovery.get("compact_applies_root"), "soft", path_resolver),
     ]
 
 
@@ -183,24 +212,34 @@ def _prompt_budget(chars: int) -> dict[str, Any]:
     }
 
 
-def _task_workspace_refs(home_paths: Any | None) -> dict[str, str]:
+def _task_workspace_refs(home_paths: Any | None, *, path_resolver: Any | None = None) -> dict[str, str]:
     if home_paths is None:
         return {}
-    owner_tasks_dir = getattr(home_paths, "owner_tasks_dir", None)
+    owner_tasks_dir = getattr(home_paths, "owner_tasks_dir", None)  # absent: minimal home_paths fixtures may omit owner_tasks_dir
     if owner_tasks_dir is None:
         return {}
-    owner_tasks = Path(owner_tasks_dir).resolve()
+    resolved = (
+        path_resolver.resolve_str(owner_tasks_dir)
+        if path_resolver is not None
+        else str(Path(owner_tasks_dir).resolve())
+    )
     return {
-        "owner_tasks_root": str(owner_tasks),
+        "owner_tasks_root": resolved,
     }
 
 
-def _exists_check(name: str, value: object, severity: str) -> dict[str, Any]:
+def _exists_check(name: str, value: object, severity: str, path_resolver: Any | None = None) -> dict[str, Any]:
     path = _text(value)
-    return {"name": name, "ok": bool(path and Path(path).exists()), "severity": severity, "path": path}
+    if not path:
+        ok = False
+    elif path_resolver is not None:
+        ok = path_resolver.exists_resolved(path)
+    else:
+        ok = Path(path).exists()
+    return {"name": name, "ok": bool(ok), "severity": severity, "path": path}
 
 
-def _paths(value: object, *, base: Path) -> list[Path]:
+def _paths(value: object, *, base: Path, path_resolver: Any | None = None) -> list[Path]:
     result: list[Path] = []
     for item in _sequence(value):
         raw = _text(item)
@@ -209,7 +248,11 @@ def _paths(value: object, *, base: Path) -> list[Path]:
         path = Path(raw).expanduser()
         if not path.is_absolute():
             path = base / path
-        resolved = path.resolve(strict=False)
+        resolved = (
+            Path(path_resolver.resolve_str(path))
+            if path_resolver is not None
+            else path.resolve(strict=False)
+        )
         if resolved not in result:
             result.append(resolved)
     return result

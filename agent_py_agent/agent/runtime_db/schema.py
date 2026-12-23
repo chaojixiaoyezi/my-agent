@@ -614,6 +614,15 @@ _BASE_RUNTIME_SQL = (
         changes INTEGER NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS runtime_fact_locators (
+        directory TEXT PRIMARY KEY,
+        request_id TEXT NOT NULL DEFAULT '',
+        run_id TEXT NOT NULL DEFAULT '',
+        updated_at_ns INTEGER NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_runtime_fact_locators_updated ON runtime_fact_locators(updated_at_ns DESC)",
 )
 
 

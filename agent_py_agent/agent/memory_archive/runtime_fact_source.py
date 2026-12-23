@@ -10,6 +10,8 @@ reconstructs attempts from prose or transport logs.
 """
 
 import json
+import os
+import sqlite3
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,6 +27,7 @@ from ..common.safe_id import safe_id
 from ..common.value_parsing import dedupe_strings
 from ..run_intent import _MAX_FACT_FILES, build_run_intent, run_intent_payload
 from ..run_intent_index import read_locator, update_locator
+from ..user_space import kept_files
 from .runtime_workspace_outputs import run_intent_has_desired_outputs, runtime_desired_outputs
 
 # 本版首次建立的每轮运行事实带这条归属标记，写入后不再改；打包只认带标记的事实。旧版写的、或建立时
@@ -87,27 +90,88 @@ def _runtime_fact_fence_path(facts_dir: Path) -> Path:
     return facts_dir.parent / f".{facts_dir.name}.lifecycle"
 
 
+def _read_existing_kept_fact(path: Path) -> tuple[dict[str, Any], bytes | None, int | None]:
+    hit = kept_files.read_with_stat(path)
+    if hit is not None:
+        raw, kstat = hit
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeError, json.JSONDecodeError):  # absent: corrupt non-durable progress row treated as empty prior
+            return {}, raw, kstat.st_mtime_ns
+        return (payload if isinstance(payload, dict) else {}), raw, kstat.st_mtime_ns
+    data = _packed_prior(path)
+    if data is None:
+        return {}, None, None
+    try:
+        payload = json.loads(data.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError):  # absent: unreadable packed prior payload treated as empty prior
+        return {}, data, None
+    return (payload if isinstance(payload, dict) else {}), data, None
+
+
+def _kept_progress_unchanged(
+    facts_dir: Path,
+    dir_name: str,
+    existing_bytes: bytes | None,
+    existing_mtime_ns: int | None,
+    target_bytes: bytes,
+) -> bool:
+    if existing_bytes is None or existing_mtime_ns is None or existing_bytes != target_bytes:
+        return False
+    rows, errors = read_locator(facts_dir, limit=_MAX_FACT_FILES)
+    return not errors and any(
+        row.get("directory") == dir_name and row.get("updated_at_ns") == existing_mtime_ns for row in rows
+    )
+
+
 # LLM: 同一owner/task-local根内先发布原子事实，再原子更新有界locator；不改变请求公开签名。
-#   request.durable=False 只用于进度投影：与磁盘逐字节相同且locator已指向当前版本时整次跳过；否则两处都原子替换但不刷盘。
-#   开始/收尾（默认 durable=True）从不跳过，保证非耐久进度之后的权威事实一定重新落盘。坏/缺 task.json 由读者按缺失处理。
+#   request.durable=False 只用于进度与回合起点投影：与已存行逐字节相同且locator已指向当前版本时整次跳过。
+#   收尾（默认 durable=True）从不跳过，保证非耐久进度之后的权威事实一定重新落盘。坏/缺 task.json 由读者按缺失处理。
 # 函数用途: 写本轮事实并让写工具能直接定位运行意图。
 def write_runtime_fact_source(request: RuntimeFactSourceRequest) -> str:
     if not request.request_id:
         return ""
     root = request.root / "memory_archive" / "runtime_facts" / _safe_id(request.request_id)
+    task_path = root / "task.json"
+    kept_ref = kept_files.active_ref(task_path)
+    if kept_ref is not None:
+        with locked_json_path(task_path):
+            existing_doc, existing_bytes, existing_mtime_ns = _read_existing_kept_fact(task_path)
+            previous = existing_doc if request.incremental else None
+            fact_doc = _runtime_fact_payload(request, previous=previous)
+            if existing_bytes is None or existing_doc.get(TURN_PACK_ORIGIN_KEY) == TURN_PACK_ORIGIN:
+                fact_doc[TURN_PACK_ORIGIN_KEY] = TURN_PACK_ORIGIN
+            encoded = _fact_text(fact_doc).encode("utf-8")
+            if not request.durable and _kept_progress_unchanged(
+                root.parent, root.name, existing_bytes, existing_mtime_ns, encoded
+            ):
+                return str(root)
+            stamp = time.time_ns()
+            with kept_files.transaction(kept_ref.root, scope="user", durable=request.durable):
+                kept_files.write(task_path, encoded, mtime_ns=stamp, durable=request.durable)
+                update_locator(
+                    root.parent,
+                    root.name,
+                    fact_doc,
+                    limit=_MAX_FACT_FILES,
+                    durable=request.durable,
+                    updated_at_ns=stamp,
+                )
+        return str(root)
+
     with locked_json_path(_runtime_fact_fence_path(root.parent)):
         # 目录退休后再获准的写者在同一互斥边界内重建目录，再发布事实与locator。
         ensure_private_dir(root)
-        previous = _read_json_dict(root / "task.json") if request.incremental else None
+        previous = _read_json_dict(task_path) if request.incremental else None
         fact_doc = _runtime_fact_payload(request, previous=previous)
-        if _turn_pack_origin(root / "task.json", previous):
+        if _turn_pack_origin(task_path, previous):
             fact_doc[TURN_PACK_ORIGIN_KEY] = TURN_PACK_ORIGIN
         if request.durable:
-            _write_json_atomic(root / "task.json", fact_doc)
+            _write_json_atomic(task_path, fact_doc)
         elif _progress_unchanged(root, _fact_text(fact_doc)):
             return str(root)
         else:
-            _write_json_atomic(root / "task.json", fact_doc, durable=False)
+            _write_json_atomic(task_path, fact_doc, durable=False)
         update_locator(root.parent, root.name, fact_doc, limit=_MAX_FACT_FILES, durable=request.durable)
     return str(root)
 
@@ -136,6 +200,30 @@ def update_runtime_fact_terminal(request: RuntimeFactTerminalRequest) -> str:
         return ""
     root = request.root / "memory_archive" / "runtime_facts" / _safe_id(request.request_id)
     path = root / "task.json"
+    kept_ref = kept_files.active_ref(path)
+    if kept_ref is not None:
+        with locked_json_path(path):
+            previous, _raw, _mtime_ns = _read_existing_kept_fact(path)
+            if not previous:
+                return ""
+            status = str(request.status or "").strip().lower()
+            if status not in {"failed", "cancelled"}:
+                raise ValueError(f"unsupported runtime fact terminal status: {request.status!r}")
+            run_status = dict(previous.get("run_status")) if isinstance(previous.get("run_status"), dict) else {}
+            run_status.update({"status": status, "response_present": False, "error": dict(request.error)})
+            progress = (
+                dict(previous.get("runtime_progress"))
+                if isinstance(previous.get("runtime_progress"), dict)
+                else {}
+            )
+            progress.update({"phase": status, "updated_at": _utc_timestamp()})
+            payload = {**previous, "run_status": run_status, "runtime_progress": progress}
+            stamp = time.time_ns()
+            with kept_files.transaction(kept_ref.root, scope="user", durable=True):
+                kept_files.write(path, _fact_text(payload).encode("utf-8"), mtime_ns=stamp, durable=True)
+                update_locator(root.parent, root.name, payload, limit=_MAX_FACT_FILES, updated_at_ns=stamp)
+        return str(root)
+
     with locked_json_path(_runtime_fact_fence_path(root.parent)):
         previous = _read_json_dict(path)
         if not previous:
@@ -171,13 +259,27 @@ def write_approved_runtime_fact_source(request: ApprovedRuntimeFactSourceRequest
     if not request.fact_id:
         return ""
     root = request.root / "memory_archive" / "runtime_facts" / _safe_id(request.fact_id)
+    task_path = root / "task.json"
+    kept_ref = kept_files.active_ref(task_path)
+    if kept_ref is not None:
+        with locked_json_path(task_path):
+            previous, existing_bytes, _mtime_ns = _read_existing_kept_fact(task_path)
+            payload = _approved_fact_payload(request, previous)
+            if existing_bytes is None or previous.get(TURN_PACK_ORIGIN_KEY) == TURN_PACK_ORIGIN:
+                payload[TURN_PACK_ORIGIN_KEY] = TURN_PACK_ORIGIN
+            stamp = time.time_ns()
+            with kept_files.transaction(kept_ref.root, scope="user", durable=True):
+                kept_files.write(task_path, _fact_text(payload).encode("utf-8"), mtime_ns=stamp, durable=True)
+                update_locator(root.parent, root.name, payload, limit=_MAX_FACT_FILES, updated_at_ns=stamp)
+        return str(root)
+
     with locked_json_path(_runtime_fact_fence_path(root.parent)):
         ensure_private_dir(root)
-        previous = _read_json_dict(root / "task.json")
+        previous = _read_json_dict(task_path)
         payload = _approved_fact_payload(request, previous)
-        if _turn_pack_origin(root / "task.json", previous):
+        if _turn_pack_origin(task_path, previous):
             payload[TURN_PACK_ORIGIN_KEY] = TURN_PACK_ORIGIN
-        _write_json_atomic(root / "task.json", payload)
+        _write_json_atomic(task_path, payload)
         update_locator(root.parent, root.name, payload, limit=_MAX_FACT_FILES)
     return str(root)
 

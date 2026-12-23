@@ -50,6 +50,14 @@ CHANNELS = ("local_main", "feishu")
 PACK = "agent_py_agent.agent.user_space.turn_file_pack"
 
 
+@pytest.fixture(autouse=True)
+def _legacy_loose_turn_pack_fixture():
+    from agent_py_agent.agent.user_space import kept_files
+
+    with kept_files.writable_process_scope(False):
+        yield
+
+
 def _seed(root):
     with RuntimeRepository(root / "runtime.db").transaction() as conn:
         conn.execute("INSERT INTO metadata VALUES('schema_generation','1')")

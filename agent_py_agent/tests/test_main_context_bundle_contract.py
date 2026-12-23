@@ -36,12 +36,15 @@ from agent_py_agent.agent.memory_archive.tool_output_externalizer import (
     externalize_tool_output_record,
 )
 from agent_py_agent.agent.user_space import context_bundle as context_bundle_module
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.context_bundle import (
     MainContextBundleRequest,
     _snapshot_paths,
     _write_bundle_files,
     build_main_context_bundle,
+    read_context_bundle_markdown,
 )
+from agent_py_agent.agent.user_space.turn_file_pack import TurnFileSource
 from agent_py_agent.agent.user_space.context_bundle_artifacts import (
     MainContextBundleArtifactUpdateRequest,
     update_main_context_bundle_artifacts,
@@ -98,21 +101,22 @@ def _expected_json_bytes(bundle: dict[str, object]) -> bytes:
 
 @_POSIX_ONLY
 def test_context_bundle_writer_preserves_exact_bytes(tmp_path: Path, open_umask) -> None:
-    request, bundle, home_paths = _private_context_bundle_inputs(tmp_path)
-    archive = Path(home_paths.owner_home_dir) / "memory_archive"
-    base = archive / "snapshots" / "context_bundles" / date.today().isoformat()
-    directory_result = ensure_private_directory_chain(archive, base)
-    json_path, markdown_path = _snapshot_paths(request, directory_result)
-    _write_bundle_files(json_path, markdown_path, bundle, directory_result)
-    latest_json = base / "latest_context_bundle.json"
-    latest_markdown = base / "latest_context_bundle.md"
-    expected_json = _expected_json_bytes(bundle)
-    expected_markdown = render_markdown_bundle(bundle, json_path=str(json_path)).encode("utf-8")
+    with kept_files.writable_process_scope(False):
+        request, bundle, home_paths = _private_context_bundle_inputs(tmp_path)
+        archive = Path(home_paths.owner_home_dir) / "memory_archive"
+        base = archive / "snapshots" / "context_bundles" / date.today().isoformat()
+        directory_result = ensure_private_directory_chain(archive, base)
+        json_path, markdown_path = _snapshot_paths(request, directory_result)
+        _write_bundle_files(json_path, markdown_path, bundle, directory_result)
+        latest_json = base / "latest_context_bundle.json"
+        latest_markdown = base / "latest_context_bundle.md"
+        expected_json = _expected_json_bytes(bundle)
+        expected_markdown = render_markdown_bundle(bundle, json_path=str(json_path)).encode("utf-8")
 
-    assert json_path.read_bytes() == expected_json
-    assert markdown_path.read_bytes() == expected_markdown
-    assert latest_json.read_bytes() == expected_json
-    assert latest_markdown.read_bytes() == expected_markdown
+        assert json_path.read_bytes() == expected_json
+        assert markdown_path.read_bytes() == expected_markdown
+        assert latest_json.read_bytes() == expected_json
+        assert latest_markdown.read_bytes() == expected_markdown
 
 
 @_POSIX_ONLY
@@ -127,8 +131,6 @@ def test_context_bundle_first_write_is_private_and_byte_stable(tmp_path: Path, o
     json_path = Path(result.json_path)
     markdown_path = Path(result.markdown_path)
     base = json_path.parent
-    snapshots = archive / "snapshots"
-    context_bundles = snapshots / "context_bundles"
     latest_json = base / "latest_context_bundle.json"
     latest_markdown = base / "latest_context_bundle.md"
     expected_json = _expected_json_bytes(bundle)
@@ -136,76 +138,77 @@ def test_context_bundle_first_write_is_private_and_byte_stable(tmp_path: Path, o
 
     assert json_path.name == "bundle-private.json"
     assert markdown_path.name == "bundle-private.md"
-    assert {_mode(path) for path in (json_path, markdown_path, latest_json, latest_markdown)} == {0o600}
-    assert {_mode(path) for path in (snapshots, context_bundles, base)} == {0o700}
+    assert not json_path.exists() and not markdown_path.exists()
+    assert not latest_json.exists() and not latest_markdown.exists()
     assert _mode(archive) == archive_mode
     assert _mode(archive.parent) == owner_home_mode
-    assert json_path.read_bytes() == expected_json
-    assert markdown_path.read_bytes() == expected_markdown
-    assert latest_json.read_bytes() == expected_json
-    assert latest_markdown.read_bytes() == expected_markdown
+    assert kept_files.read(json_path) == expected_json
+    assert read_context_bundle_markdown(markdown_path).encode("utf-8") == expected_markdown
+    assert context_bundle_module.latest_main_context_bundle_path(home_paths) == str(json_path)
 
 
 @_POSIX_ONLY
 def test_context_bundle_single_write_tightens_files_and_preserves_exact_output(tmp_path: Path) -> None:
-    request, _bundle, home_paths = _private_context_bundle_inputs(tmp_path)
-    archive = Path(home_paths.owner_home_dir) / "memory_archive"
-    result = build_main_context_bundle(replace(request, save=True))
-    bundle = result.bundle or {}
-    json_path = Path(result.json_path)
-    markdown_path = Path(result.markdown_path)
-    base = json_path.parent
-    snapshots = archive / "snapshots"
-    context_bundles = snapshots / "context_bundles"
-    latest_json = base / "latest_context_bundle.json"
-    latest_markdown = base / "latest_context_bundle.md"
-    for path in (json_path, markdown_path, latest_json, latest_markdown):
-        os.chmod(path, 0o644)
+    with kept_files.writable_process_scope(False):
+        request, _bundle, home_paths = _private_context_bundle_inputs(tmp_path)
+        archive = Path(home_paths.owner_home_dir) / "memory_archive"
+        result = build_main_context_bundle(replace(request, save=True))
+        bundle = result.bundle or {}
+        json_path = Path(result.json_path)
+        markdown_path = Path(result.markdown_path)
+        base = json_path.parent
+        snapshots = archive / "snapshots"
+        context_bundles = snapshots / "context_bundles"
+        latest_json = base / "latest_context_bundle.json"
+        latest_markdown = base / "latest_context_bundle.md"
+        for path in (json_path, markdown_path, latest_json, latest_markdown):
+            os.chmod(path, 0o644)
 
-    rewritten = json.loads(json.dumps(bundle, ensure_ascii=False))
-    rewritten["tooling"]["runtime_injection_count_before_bundle"] += 1
-    directory_result = PrivateDirectoryChainResult(archive, base, True, None)
-    _write_bundle_files(json_path, markdown_path, rewritten, directory_result)
-    expected_json = _expected_json_bytes(rewritten)
-    expected_markdown = render_markdown_bundle(rewritten, json_path=str(json_path)).encode("utf-8")
+        rewritten = json.loads(json.dumps(bundle, ensure_ascii=False))
+        rewritten["tooling"]["runtime_injection_count_before_bundle"] += 1
+        directory_result = PrivateDirectoryChainResult(archive, base, True, None)
+        _write_bundle_files(json_path, markdown_path, rewritten, directory_result)
+        expected_json = _expected_json_bytes(rewritten)
+        expected_markdown = render_markdown_bundle(rewritten, json_path=str(json_path)).encode("utf-8")
 
-    assert {_mode(path) for path in (json_path, markdown_path, latest_json, latest_markdown)} == {0o600}
-    assert {_mode(path) for path in (snapshots, context_bundles, base)} == {0o700}
-    assert json_path.read_bytes() == expected_json
-    assert markdown_path.read_bytes() == expected_markdown
-    assert latest_json.read_bytes() == expected_json
-    assert latest_markdown.read_bytes() == expected_markdown
+        assert {_mode(path) for path in (json_path, markdown_path, latest_json, latest_markdown)} == {0o600}
+        assert {_mode(path) for path in (snapshots, context_bundles, base)} == {0o700}
+        assert json_path.read_bytes() == expected_json
+        assert markdown_path.read_bytes() == expected_markdown
+        assert latest_json.read_bytes() == expected_json
+        assert latest_markdown.read_bytes() == expected_markdown
 
 
 @_POSIX_ONLY
 def test_context_bundle_write_tightens_legacy_latest_copies_and_keeps_date_directory_mode(tmp_path: Path) -> None:
-    request, _bundle, home_paths = _private_context_bundle_inputs(tmp_path)
-    archive = Path(home_paths.owner_home_dir) / "memory_archive"
-    snapshots = archive / "snapshots"
-    context_bundles = snapshots / "context_bundles"
-    base = context_bundles / date.today().isoformat()
-    base.mkdir(parents=True)
-    os.chmod(snapshots, 0o700)
-    os.chmod(context_bundles, 0o700)
-    os.chmod(base, 0o755)
-    latest_json = base / "latest_context_bundle.json"
-    latest_markdown = base / "latest_context_bundle.md"
-    for path in (latest_json, latest_markdown):
-        path.write_text("stale legacy copy", encoding="utf-8")
-        os.chmod(path, 0o644)
+    with kept_files.writable_process_scope(False):
+        request, _bundle, home_paths = _private_context_bundle_inputs(tmp_path)
+        archive = Path(home_paths.owner_home_dir) / "memory_archive"
+        snapshots = archive / "snapshots"
+        context_bundles = snapshots / "context_bundles"
+        base = context_bundles / date.today().isoformat()
+        base.mkdir(parents=True)
+        os.chmod(snapshots, 0o700)
+        os.chmod(context_bundles, 0o700)
+        os.chmod(base, 0o755)
+        latest_json = base / "latest_context_bundle.json"
+        latest_markdown = base / "latest_context_bundle.md"
+        for path in (latest_json, latest_markdown):
+            path.write_text("stale legacy copy", encoding="utf-8")
+            os.chmod(path, 0o644)
 
-    result = build_main_context_bundle(replace(request, save=True))
-    json_path = Path(result.json_path)
-    markdown_path = Path(result.markdown_path)
+        result = build_main_context_bundle(replace(request, save=True))
+        json_path = Path(result.json_path)
+        markdown_path = Path(result.markdown_path)
 
-    assert json_path.parent == base
-    assert markdown_path.parent == base
-    assert {_mode(path) for path in (json_path, markdown_path, latest_json, latest_markdown)} == {0o600}
-    assert {_mode(path) for path in (snapshots, context_bundles)} == {0o700}
-    # pdp 2026-10-03：base 是已存在的 0755 目录，私有写不再收紧它（只动自己建的东西）。
-    assert _mode(base) == 0o755
-    assert latest_json.read_bytes() == json_path.read_bytes()
-    assert latest_markdown.read_bytes() == markdown_path.read_bytes()
+        assert json_path.parent == base
+        assert markdown_path.parent == base
+        assert {_mode(path) for path in (json_path, markdown_path, latest_json, latest_markdown)} == {0o600}
+        assert {_mode(path) for path in (snapshots, context_bundles)} == {0o700}
+        # pdp 2026-10-03：base 是已存在的 0755 目录，私有写不再收紧它（只动自己建的东西）。
+        assert _mode(base) == 0o755
+        assert latest_json.read_bytes() == json_path.read_bytes()
+        assert latest_markdown.read_bytes() == markdown_path.read_bytes()
 
 
 @_POSIX_ONLY
@@ -376,7 +379,7 @@ def test_main_context_bundle_contains_contract_surfaces_and_self_check(tmp_path:
     assert "run_id:" not in result.prompt_section
     assert "task_id:" not in result.prompt_section
     assert "运行标识只供 runtime 内部关联" in result.prompt_section
-    assert Path(result.json_path).exists()
+    assert TurnFileSource(result.json_path).exists()
 
 
 def test_main_context_bundle_keeps_conversation_task_id_out_of_model_prompt(
@@ -726,7 +729,7 @@ def test_context_bundle_latest_cli_reports_observability_payload(tmp_path: Path,
     assert payload["ok"] is True
     assert payload["scope"]["context_scope"] == "default"
     assert payload["self_check"]["ok"] is True
-    assert payload["path"].endswith("latest_context_bundle.json")
+    assert payload["path"].endswith(".json") and not payload["path"].endswith("latest_context_bundle.json")
 
 
 @pytest.mark.parametrize("archive_newer_ns", [0, 1_000])
@@ -815,7 +818,7 @@ def test_main_context_bundle_artifacts_can_be_updated_from_tool_output_index(
             task_id="task-artifact",
         )
     )
-    payload = json.loads(Path(bundle.json_path).read_text(encoding="utf-8"))
+    payload = json.loads(TurnFileSource(bundle.json_path).read_bytes().decode("utf-8"))
 
     assert update["status"] == "updated"
     assert payload["artifact_refs"]["collection_phase"] == "post_tool_loop"

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,7 @@ from .common.nofollow_fs import open_readonly_file_beneath
 from .common.value_parsing import dedupe_strings
 from .run_intent_index import bootstrap_locator, intent_candidates
 from .runtime_errors import DataCorruptionError, runtime_error_report
+from .user_space import kept_files
 
 _PATH_RE = re.compile(r"(~?/[^ \t\r\n，。；;：:、)）\]】\"'<>`]+)")
 # 唤醒事实最多来自 12 个文件：限制后台唤醒读取范围，防扫描爆炸。
@@ -201,21 +203,36 @@ def _runtime_fact_dirs(workspace_root: Path, fact_roots: list[Path] | None) -> l
 # LLM: 候选路径仅由同根目录名产生，逐级no-follow；原子task.json一次读取保证意图字段不混代。
 # 函数用途: 读取一个准确事实文件，缺失/坏内容仍给原结构化诊断。
 def _runtime_fact_payload(path: Path) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    try:
-        try:
-            descriptor = open_readonly_file_beneath(path.parent.parent, (path.parent.name, path.name))
-        except FileNotFoundError:
-            # 已结算打包的事实：原件缺失时读本户月段里同一相对路径的原字节；都没有仍报原缺失。
-            from .user_space import read_packed_turn_file
+    from .user_space.kept_file_families import resolve_kept_path
 
-            packed = read_packed_turn_file(path)
-            if packed is None:
-                raise
-            payload = json.loads(packed.data.decode("utf-8"))
+    try:
+        ref = resolve_kept_path(path)
+        if ref is not None and kept_files.is_family_marked(ref.root, ref.family):
+            try:
+                raw = kept_files.read(path)
+            except FileNotFoundError:
+                from .user_space import read_packed_turn_file
+
+                packed = read_packed_turn_file(path)
+                if packed is None:
+                    raise
+                raw = packed.data
+            payload = json.loads(raw.decode("utf-8"))
         else:
-            with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
-                payload = json.load(handle)
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            try:
+                descriptor = open_readonly_file_beneath(path.parent.parent, (path.parent.name, path.name))
+            except FileNotFoundError:
+                # 已结算打包的事实：原件缺失时读本户月段里同一相对路径的原字节；都没有仍报原缺失。
+                from .user_space import read_packed_turn_file
+
+                packed = read_packed_turn_file(path)
+                if packed is None:
+                    raise
+                payload = json.loads(packed.data.decode("utf-8"))
+            else:
+                with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
+                    payload = json.load(handle)
+    except (OSError, sqlite3.Error, UnicodeError, json.JSONDecodeError) as exc:
         return {}, _load_error(exc, path)
     if not isinstance(payload, dict):
         return {}, _load_error(DataCorruptionError(f"runtime fact root must be a JSON object: {path}"), path)

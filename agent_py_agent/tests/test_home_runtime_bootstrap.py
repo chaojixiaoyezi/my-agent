@@ -368,10 +368,17 @@ def test_saved_run_writes_main_context_bundle_v1(tmp_path: Path, run_day):
     assert f"- work_dir: {task_root / 'work'}" not in result.prompt
     assert result.main_context_bundle_path
     bundle_path = Path(result.main_context_bundle_path)
-    assert bundle_path.exists()
+    from agent_py_agent.agent.user_space import kept_files
+    from agent_py_agent.agent.user_space.context_bundle import read_context_bundle_markdown
+    from agent_py_agent.agent.user_space.turn_file_pack import read_turn_file
+
+    assert kept_files.exists(bundle_path)
+    assert not bundle_path.exists()
     assert str(bundle_path).startswith(str(home / "owners" / "local" / "main" / "memory_archive"))
     assert not (home / "memory_archive" / "snapshots" / "context_bundles").exists()
-    payload = json.loads(bundle_path.read_text(encoding="utf-8"))
+    turn_row = read_turn_file(bundle_path)
+    assert turn_row is not None
+    payload = json.loads(turn_row.data.decode("utf-8"))
     assert payload["schema"] == "main_context_bundle.v1"
     assert payload["identity"]["owner_type"] == "main_agent"
     assert payload["scope"]["request_id"] == "req-ctx"
@@ -396,7 +403,8 @@ def test_saved_run_writes_main_context_bundle_v1(tmp_path: Path, run_day):
     assert "workspace_tasks_root" not in payload["owner_model"]["task_workspace_refs"]
     assert payload["task"]["user_prompt_preview"] == "做一个示例网站"
     assert result.main_context_bundle_markdown_path
-    assert Path(result.main_context_bundle_markdown_path).exists()
+    assert not Path(result.main_context_bundle_markdown_path).exists()
+    assert "# Main Agent Context Bundle v1" in read_context_bundle_markdown(result.main_context_bundle_markdown_path)
 
 
 def test_no_save_run_keeps_main_context_bundle_ephemeral(tmp_path: Path):

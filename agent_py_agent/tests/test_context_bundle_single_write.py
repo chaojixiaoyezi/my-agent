@@ -49,6 +49,14 @@ from agent_py_agent.tests._tool_runtime_harness import (
 _POSIX_ONLY = pytest.mark.skipif(os.name == "nt", reason="POSIX 权限位语义")
 
 
+@pytest.fixture(autouse=True)
+def _legacy_loose_bundle_write_fixture():
+    from agent_py_agent.agent.user_space import kept_files
+
+    with kept_files.writable_process_scope(False):
+        yield
+
+
 # LLM: sys.addaudithook 安装后不能卸载，用模块级开关控制窗口；os.replace 与 os.rename 共用
 #   "os.rename" 审计事件，只记录窗口内的替换目标。
 class _RenameTrace:

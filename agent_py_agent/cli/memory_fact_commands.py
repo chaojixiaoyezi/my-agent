@@ -18,6 +18,7 @@ from ..agent.memory_archive.runtime_fact_source import (
     ApprovedRuntimeFactSourceRequest,
     write_approved_runtime_fact_source,
 )
+from ..agent.user_space import kept_files
 from .common import make_agent
 
 
@@ -28,18 +29,19 @@ def cmd_memory_fact_write(args) -> int:
     fact_id = _completion_fact_id(args, compact_payload)
     payload = _memory_fact_write_payload(root, args, compact_payload, fact_id)
     if payload["ok"]:
-        payload["fact_source_path"] = write_approved_runtime_fact_source(
-            ApprovedRuntimeFactSourceRequest(
-                root=root,
-                fact_id=fact_id,
-                goal=payload["goal"],
-                next_actions=payload["next_actions"],
-                acceptance=_args_list(args, "acceptance"),
-                constraints=_args_list(args, "constraint"),
-                latest_tests=_args_list(args, "latest_test"),
-                source_apply_id=payload["source_apply_id"],
+        with kept_files.writable_process_scope():
+            payload["fact_source_path"] = write_approved_runtime_fact_source(
+                ApprovedRuntimeFactSourceRequest(
+                    root=root,
+                    fact_id=fact_id,
+                    goal=payload["goal"],
+                    next_actions=payload["next_actions"],
+                    acceptance=_args_list(args, "acceptance"),
+                    constraints=_args_list(args, "constraint"),
+                    latest_tests=_args_list(args, "latest_test"),
+                    source_apply_id=payload["source_apply_id"],
+                )
             )
-        )
     _print_memory_fact_write(payload, json_output=getattr(args, "json", False))
     return 0 if payload["ok"] else 2
 

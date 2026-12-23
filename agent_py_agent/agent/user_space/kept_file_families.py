@@ -124,6 +124,27 @@ _DEFAULT_FAMILIES: tuple[KeptFileFamily, ...] = (
         filename_suffix=".json",
         move_group=None,
     ),
+    KeptFileFamily(
+        name="user_context_bundle",
+        scope="user",
+        relative_dir=("memory_archive", "snapshots", "context_bundles", "*"),
+        filename_suffix=".json",
+        move_group=None,
+    ),
+    KeptFileFamily(
+        name="user_runtime_fact_task",
+        scope="user",
+        relative_dir=("memory_archive", "runtime_facts", "*"),
+        filename_suffix="task.json",
+        move_group=None,
+    ),
+    KeptFileFamily(
+        name="user_tool_manifest",
+        scope="user",
+        relative_dir=("memory_archive", "snapshots", "tool_manifests"),
+        filename_suffix=".json",
+        move_group=None,
+    ),
 )
 
 FAMILIES: Mapping[str, KeptFileFamily] = MappingProxyType({
