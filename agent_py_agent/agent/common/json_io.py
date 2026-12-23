@@ -30,12 +30,9 @@ from .nofollow_fs import (
     NoFollowPathError,
     directory_real_path,
     ensure_private_dir,
-    held_directory_identity,
     open_directory_beneath,
     open_private_lock_at_path_tightened,
-    open_verified_lock_leaf_tightened,
     read_bytes_beneath,
-    sync_held_directory,
 )
 from .value_parsing import decode_json_document
 
@@ -1257,16 +1254,13 @@ def _path_lock_key(path: Path) -> tuple[int, int, str] | str:
     parent_str, leaf_name = os.path.split(abs_str)
     if not leaf_name or leaf_name in (".", ".."):
         return str(path.resolve())
-    identity = held_directory_identity(parent_str)
-    if identity is None:
-        try:
-            root_info = os.stat(parent_str)
-        except OSError:
-            return str(path.resolve())
-        if not stat.S_ISDIR(root_info.st_mode):
-            return str(path.resolve())
-        identity = (int(root_info.st_dev), int(root_info.st_ino))
-    dev, ino = identity
+    try:
+        parent = os.stat(parent_str)
+    except OSError:
+        return str(path.resolve())
+    if not stat.S_ISDIR(parent.st_mode):
+        return str(path.resolve())
+    dev, ino = int(parent.st_dev), int(parent.st_ino)
     normalized_leaf = leaf_name.casefold() if _is_case_insensitive_device(dev, parent_str) else leaf_name
     return (dev, ino, normalized_leaf)
 
@@ -1509,10 +1503,10 @@ def _acquire_verified_lock_descriptor(path: Path, *, blocking: bool = True, birt
         check_io_deadline(deadline_s)
         attempts += 1
         if birth_commit is None:
-            descriptor, opened_real = open_verified_lock_leaf_tightened(lock_path)
+            descriptor = open_private_lock_at_path_tightened(lock_path)
         else:
             descriptor = birth_commit(lambda: _open_private_lock_descriptor(lock_path))
-            opened_real = directory_real_path(descriptor)
+        opened_real = directory_real_path(descriptor)
         try:
             if deadline_s is None:
                 flock(descriptor, blocking=blocking)
@@ -1640,8 +1634,6 @@ def _sync_parent_directory(path: Path) -> None:
     if os.name == "nt":
         return
     parent_str = os.path.abspath(os.fspath(path.parent))
-    if sync_held_directory(parent_str):
-        return
     descriptor = os.open(parent_str, os.O_RDONLY | _O_DIRECTORY)
     try:
         os.fsync(descriptor)

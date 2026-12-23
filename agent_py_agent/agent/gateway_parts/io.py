@@ -52,7 +52,6 @@ from ..common.nofollow_fs import (
     directory_real_path,
     open_directory_beneath,
     open_private_lock_at_path_tightened,
-    open_verified_lock_leaf_tightened,
     open_verified_nofollow_directory,
     read_bytes_beneath,
 )
@@ -1769,7 +1768,6 @@ def _lock_handle_matches_path(handle, lock_path: Path) -> bool:
 def _open_lock_handle(path: Path):
     lock_path = path.with_name(path.name + ".lock")
     turn = _TURN_LOCK.get()
-    opened_real: bytes | None = None
     if turn is not None and turn.transition == path and turn.owner_thread == threading.get_ident():
         try:
             return _open_existing_lock_handle(lock_path)
@@ -1783,10 +1781,10 @@ def _open_lock_handle(path: Path):
                 except FileNotFoundError:
                     if scope.sources is not None and _committed_turn(turn.paths, turn.request_id) is not None:
                         raise _RetiredTurnSidecar(str(path)) from None
-                    descriptor, opened_real = open_verified_lock_leaf_tightened(lock_path)
+                    descriptor = open_private_lock_at_path_tightened(lock_path)
     else:
-        descriptor, opened_real = open_verified_lock_leaf_tightened(lock_path)
-    return _LockDescriptorHandle(descriptor, opened_real)
+        descriptor = open_private_lock_at_path_tightened(lock_path)
+    return _LockDescriptorHandle(descriptor, directory_real_path(descriptor))
 
 
 def _open_existing_lock_handle(lock_path: Path):
