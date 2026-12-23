@@ -544,7 +544,10 @@ class OwnerActivityIndex:
         if self._use_gateway_db:
             from .user_space import kept_files
 
-            with kept_files.transaction(self._gateway_root, scope="gateway", durable=False) as conn:
+            wait_ms = None if timeout is None else max(0, int(timeout * 1000))
+            with kept_files.transaction(
+                self._gateway_root, scope="gateway", durable=False, wait_ms=wait_ms
+            ) as conn:
                 prev_factory = conn.row_factory
                 conn.row_factory = sqlite3.Row
                 try:
@@ -576,6 +579,7 @@ class OwnerActivityIndex:
         if due_wall is not None and not math.isfinite(due_wall):
             raise ValueError("deadline must be finite or None")
         key = owner_key(owner)
+        deadline = None if timeout is None else time.monotonic() + float(timeout)
         if self._use_gateway_db and is_current is None:
             with self._read_connection() as rconn:
                 if clear_existing:
@@ -592,7 +596,8 @@ class OwnerActivityIndex:
                 ).fetchone()
                 if rev_row is not None and rev_row[0] >= revision:
                     return
-        with self._write(timeout, immediate=is_current is not None) as conn:
+        remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+        with self._write(remaining, immediate=is_current is not None) as conn:
             if is_current is not None and not is_current():
                 return
             if clear_existing and conn.execute(
@@ -622,6 +627,7 @@ class OwnerActivityIndex:
         if not rows:
             return
         checked = time.time()
+        params = [(*owner_key(owner), hard, soft, revision, checked) for owner, hard, soft in rows]
         with self._write() as conn:
             conn.executemany(
                 f"INSERT INTO {self._table}(provider,owner_kind,owner_id,hard_facts,soft_facts,facts_revision,facts_checked_at) "
@@ -629,7 +635,7 @@ class OwnerActivityIndex:
                 "hard_facts=excluded.hard_facts,soft_facts=excluded.soft_facts,"
                 "facts_revision=excluded.facts_revision,facts_checked_at=excluded.facts_checked_at "
                 f"WHERE excluded.facts_revision > {self._table}.facts_revision",
-                [(*owner_key(owner), hard, soft, revision, checked) for owner, hard, soft in rows],
+                params,
             )
 
     def note_activity(self, owner, at):
