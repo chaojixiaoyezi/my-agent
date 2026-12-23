@@ -51,6 +51,7 @@ from ..common.logical_reference_ids import GATEWAY_REQUEST_ID_PREFIX
 from ..common.nofollow_fs import (
     directory_real_path,
     open_directory_beneath,
+    open_directory_stream_beneath,
     open_private_lock_at_path_tightened,
     open_verified_lock_leaf_tightened,
     open_verified_nofollow_directory,
@@ -1464,7 +1465,7 @@ def gateway_terminal_references_drained(paths: GatewayPaths, request_id: str, ro
 def gateway_turn_input_refs_absent(paths: GatewayPaths, request_id: str) -> bool:
     digest = hashlib.sha256(request_id.encode("utf-8")).hexdigest()
     try:
-        descriptor = open_directory_beneath(paths.root, ("input_receipts", "by_turn", digest), require_dir_fd=True)
+        descriptor = open_directory_stream_beneath(paths.root, ("input_receipts", "by_turn", digest), require_dir_fd=True)
     except FileNotFoundError:
         return True
     except OSError:
