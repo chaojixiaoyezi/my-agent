@@ -2006,17 +2006,19 @@ class RuntimeRepository(
                              "WHERE attempt_id=?", (json.dumps(next_step_is_told, ensure_ascii=False), attempt_id))
             return {**result, "status": "recovered" if result.get("recovered") else "blocked", **diagnostics}
 
-    def killed_background_steps(self) -> list[dict[str, str]]:
-        """进程已证实死亡、还没核对清楚的后台一步；定时轮次由调度恢复核对，不在内。"""
+    def killed_background_steps(self) -> list[dict[str, Any]]:
+        """进程已证实死亡、还没核对清楚的后台一步，和它接着做的那些被强杀的执行；定时轮次由调度恢复核对，不在内。"""
         with self._runtime_connection() as conn:
-            return [dict(row) for row in conn.execute(
-                "SELECT ar.agent_run_id, ar.run_id, at.attempt_id, tr.task_id "
+            rows = conn.execute(
+                "SELECT ar.agent_run_id, ar.run_id, at.attempt_id, tr.task_id, at.metadata_json "
                 "FROM agent_attempts at INDEXED BY idx_agent_attempts_stale_time "
                 "JOIN agent_runs ar ON ar.agent_run_id=at.agent_run_id AND ar.current_attempt_id=at.attempt_id "
                 "JOIN task_runs tr ON tr.task_run_id=ar.task_run_id "
                 "WHERE at.status IN ('running','created','unknown') AND at.status='unknown' AND ar.role='main' "
                 "AND substr(ar.run_id,1,5)!='srun_' AND CASE WHEN json_valid(at.metadata_json) "
-                "THEN json_extract(at.metadata_json,'$.invocation_source') END='background_main_agent'")]
+                "THEN json_extract(at.metadata_json,'$.invocation_source') END='background_main_agent'").fetchall()
+        return [{**row, "attempts": [*_json_object(row["metadata_json"]).get("restart_predecessors", ()), row["attempt_id"]]}
+                for row in rows]
 
     def told_by_killed_step(self, task_id: str) -> dict:
         """上一步被强杀并已核对清楚时，它做过的事记在哪里；下一步开工后当前执行就换成新的，只交这一次。"""

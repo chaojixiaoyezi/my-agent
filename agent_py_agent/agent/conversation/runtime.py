@@ -2557,15 +2557,17 @@ def _background_active_turn_tool_calls(
         return CarriedToolCallRead(unreadable_sources=({"source": "active_turn_carry", "error_type": type(exc).__name__},))
 
 
-# 函数用途: 读被强杀的一步做过的工具；核对执行账和告诉下一步用的是同一份。
+# LLM: 只取这一步的执行，和它接着做的那些被强杀的执行；目标可能已经走了上千次调用，更早做完的步骤在会话历史里，
+#   一起交下去会把真正没说清的几次挤出有界的交接。核对执行账和告诉下一步用的是同一份。
+# 函数用途: 读被强杀的一步做过的工具。
 def killed_step_carry(told: dict) -> object:
     from ..memory_archive.compact_tool_output_refs import CarriedToolCallRead
 
-    root = Path(told["root"]).expanduser().resolve(strict=False)
     try:
-        return _request_scoped_carry(root, told["requests"])
+        read = _legacy_task_carry(Path(told["root"]).expanduser().resolve(strict=False), told["task"])
     except (RuntimeError, ValueError) as exc:
         return CarriedToolCallRead(unreadable_sources=({"source": "active_turn_carry", "error_type": type(exc).__name__},))
+    return replace(read, records=[row for row in read.records if row["attempt_id"] in told["attempts"]])
 
 
 # LLM: 旧唤醒没有请求编号时只按 task_id 读任务索引；读不到记为 task_index 不完整，不再静默返回空。

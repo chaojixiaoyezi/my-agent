@@ -12,6 +12,7 @@ import pytest
 
 from agent_py_agent.agent.conversation import killed_turns
 from agent_py_agent.agent.conversation.goal_runtime import raise_goal_continuation_wake
+from agent_py_agent.agent.conversation.runtime import killed_step_carry
 from agent_py_agent.cli.gateway_loops import (
     _check_what_the_last_process_left,
     _cleanup_runtime_repositories,
@@ -117,6 +118,39 @@ def test_a_killed_step_of_a_goal_is_told_too(tmp_path, waiting):
     case.scheduler.tick(now=time.time() + 40)
     assert case.model.seen and "mail.txt" in case.model.seen[0]
     assert (tmp_path / "owners/local/main/mail.txt").read_text(encoding="utf-8") == "第一封\n"
+
+
+def _write_named(root, name):
+    return {"id": f"call-{name}", "name": "write_file",
+            "input": {"path": str(Path(root) / f"owners/local/main/{name}.txt"), "content": f"{name}\n"}}
+
+
+def _goal_life(root, name):
+    case = lives._open(Path(root), *([_write_named(root, "first"), "第一步做完了"] if name == "second" else []),
+                       _write_named(root, name), "die")
+    if name == "second":
+        thread = case.store.threads.get_or_create({"canonical_user_id": "user-1", "channel": "feishu",
+                                                   "channel_conversation_id": "chat-1", "channel_user_id": "open-1"})
+        case.store.tasks.bind({"task_id": "task-bg", "thread_id": thread.thread_id, "goal": "寄信", "status": "active"})
+        raise_goal_continuation_wake(case.store, case.store.goals.create(
+            {"thread_id": thread.thread_id, "task_id": "task-bg", "objective": "寄信"}))
+    _cleanup_runtime_repositories([case.agent])
+    _later(case)
+
+
+def test_a_goal_is_told_what_its_killed_steps_did_and_not_the_finished_ones_again(tmp_path):
+    code = "import sys; from agent_py_agent.tests.test_killed_background_turn import _goal_life; _goal_life(*sys.argv[1:])"
+    flags = [] if sys._is_gil_enabled() else ["-X", "gil=0"]
+    for name in ("second", "third"):  # 第一步做完，第二步和接着做的第三步都跑到一半没了。
+        ended = subprocess.run([sys.executable, *flags, "-B", "-c", code, str(tmp_path), name], capture_output=True, text=True, timeout=110)
+        assert ended.returncode == 9, ended.stdout + ended.stderr
+    case = lives._open(tmp_path, lives.ANSWER, lives.ANSWER)
+    _cleanup_runtime_repositories([case.agent])
+    told = case.agent.subagents.runtime_db.told_by_killed_step("task-bg")
+    assert [Path(row["parameters"]["path"]).name for row in killed_step_carry(told).records] == ["second.txt", "third.txt"]
+    for later in (130, 300, 600):
+        case.scheduler.tick(now=time.time() + later)
+    assert all(f"{name}.txt" in case.model.seen[0] for name in ("first", "second", "third"))
 
 
 def test_a_step_whose_records_cannot_be_read_waits_and_is_checked_again(tmp_path, monkeypatch, caplog):

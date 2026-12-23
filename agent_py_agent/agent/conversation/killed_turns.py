@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from types import SimpleNamespace
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -15,24 +14,23 @@ _LOGGER = logging.getLogger(__name__)
 def resume_killed_background_turns(agent) -> None:
     """处理已由死亡证明标成未知的后台一步；核不清的保持未知，下次再核对。"""
     repo = agent.subagents.runtime_db
-    steps = repo.killed_background_steps()
-    waiting = agent.conversation_store.wakes.pending(limit=0) if steps else ()
-    for step in steps:
+    for step in repo.killed_background_steps():
         try:
-            result = _hand_back(agent, repo, step, waiting)
+            result = _hand_back(agent, repo, step)
         except (OSError, sqlite3.Error) as exc:
             result = {"status": "unreadable", "reason": type(exc).__name__}
         _LOGGER.warning("BACKGROUND_KILLED_TURN run=%s status=%s reason=%s",
                         step["run_id"], result["status"], result.get("reason", ""))
 
 
-def _hand_back(agent, repo, step, waiting) -> dict:
+def _hand_back(agent, repo, step) -> dict:
     if repo.attempt_has_uncertain_operation_effects(step["attempt_id"]):
         return {"status": "blocked", "reason": "operation_effect_uncertain"}
     from .runtime import killed_step_carry
 
-    # 接着做的可能是这条唤醒，也可能是目标、进度或者刚到的另一条。读这些记录的地方随执行账一起交下去，谁接着做都看得到。
-    told = _where_the_work_is_recorded(agent, step["task_id"], waiting)
+    # 接着做的可能是这条唤醒，也可能是目标、进度或者刚到的另一条。到哪里读它做过的事，随执行账一起交下去，谁接着做都看得到。
+    link, _damaged = agent.conversation_store.tasks.load_report(step["task_id"])
+    told = {"root": link.task_path, "task": step["task_id"], "attempts": step["attempts"]} if link is not None and link.task_path else None
     records = killed_step_carry(told).records if told else ()
     facts = {row["operation_id"]: {"status": row["tool_operation_status"], "operation_type": row["tool"]}
              for row in records if "operation_id" in row}
@@ -40,15 +38,3 @@ def _hand_back(agent, repo, step, waiting) -> dict:
         task_id=step["task_id"], run_id=step["run_id"], operator="background-killed-turn",
         recorded_operation_facts=facts, expected_attempt_id=step["attempt_id"], expected_agent_run_id=step["agent_run_id"],
         next_step_is_told={**told, "operations": list(facts)} if told else None, unless_stopped=True)
-
-
-def _where_the_work_is_recorded(agent, task_id: str, waiting) -> dict:
-    """做过的工具记在任务目录里，按提问编号分：编号写在这个任务还没处理的唤醒里；目标和进度没有编号，记在任务编号下面。"""
-    from .runtime import _background_active_turn_request_ids
-
-    link, _damaged = agent.conversation_store.tasks.load_report(task_id)
-    if link is None or not link.task_path:
-        return {}
-    ids = [name for signal in waiting if signal.root_task_id == task_id
-           for name in _background_active_turn_request_ids(SimpleNamespace(wake_signal={"metadata": signal.metadata}))]
-    return {"root": link.task_path, "requests": list(dict.fromkeys((*ids, task_id)))}
