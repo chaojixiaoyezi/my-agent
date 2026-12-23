@@ -433,3 +433,114 @@ def test_p1_3_cross_process_writes_visible_in_same_turn_scope_within_file_call_b
         obs_events2, _ = store.observations.planning_pending_page(limit=16)
         assert [e.summary for e in obs_events2] == ["换连接后跨进程观察-2"]
 
+
+@pytest.mark.parametrize("channel", ["local", "feishu"])
+def test_p2_4_compact_runtime_handoff_reads_migrated_store_guidance(
+    tmp_path: Path, channel: str
+) -> None:
+    from agent_py_agent.agent.memory_archive.compact import MemoryCompactPlanOptions
+    from agent_py_agent.agent.memory_archive.compact_apply import (
+        MemoryCompactApplyOptions,
+        apply_memory_compact,
+    )
+    from agent_py_agent.agent.memory_archive.compact_resume import (
+        MemoryCompactResumeOptions,
+        build_memory_compact_resume,
+    )
+    from agent_py_agent.agent.memory_archive.compact_runtime_handoff import (
+        build_runtime_handoff,
+    )
+    from agent_py_agent.tests.memory_compact_support import write_compact_fixture
+
+    agent, _ = _make_agent(tmp_path, channel)
+    owner = agent.home_paths.owner_home_dir
+    write_compact_fixture(owner)
+    store = agent.conversation_store
+    thread = store.threads.get_or_create(
+        {
+            "canonical_user_id": "u-p24",
+            "channel": channel,
+            "owner_id": agent.home_paths.owner_id,
+            "channel_conversation_id": "conv-p24",
+            "channel_user_id": "u-p24",
+        }
+    )
+    tid = thread.thread_id
+    req_id = "request-compact"
+    task_id = "run-compact"
+
+    g_consumed = store.guidance.append_once(
+        {
+            "target_type": "thread",
+            "target_id": tid,
+            "message": "已消费约束：输出表格保留前后对比列。",
+            "sender": "user",
+            "priority": "normal",
+            "now": 10.0,
+            "metadata": {"thread_id": tid, "expected_turn_id": req_id},
+        },
+        dedupe_key="dk-p24-consumed",
+    )
+    assert store.guidance.claim_for_turn(g_consumed, expected_turn_id=req_id, attempt_id="att-p24")
+    store.guidance.submissions.mark_submitted(req_id, [g_consumed], attempt_id="att-p24", provider_call_id="c-p24")
+    store.guidance.acknowledgements.consume_submitted(req_id, [g_consumed], provider_call_id="c-p24")
+
+    g_pending = store.guidance.append_once(
+        {
+            "target_type": "task",
+            "target_id": task_id,
+            "message": "最新未消费插话：写报告时逐项核对。",
+            "sender": "user",
+            "priority": "high",
+            "now": 20.0,
+            "metadata": {"thread_id": tid, "expected_turn_id": req_id},
+        },
+        dedupe_key="dk-p24-pending",
+    )
+    assert not list(store.storage.guidance_dir.glob("*.jsonl")) if store.storage.guidance_dir.exists() else True
+
+    # 1) 非当轮通用 build_runtime_handoff
+    direct_handoff = build_runtime_handoff(owner, [tid, req_id, task_id])
+    assert [row["message"] for row in direct_handoff["recent_guidance"][:2]] == [
+        g_pending.message,
+        g_consumed.message,
+    ]
+    assert direct_handoff["recent_guidance"][0] == {
+        "guidance_id": g_pending.guidance_id,
+        "target_type": "task",
+        "target_id": task_id,
+        "message": g_pending.message,
+        "sender": "user",
+        "priority": "high",
+        "created_at": float(g_pending.created_at),
+    }
+
+    # 2) 当轮 scoped compact -> work_state -> compact resume 全链路
+    result = apply_memory_compact(
+        owner,
+        MemoryCompactApplyOptions(
+            plan_options=MemoryCompactPlanOptions(
+                source_mode="current_turn",
+                session_id=tid,
+                request_id=req_id,
+                run_id=task_id,
+                task_id=task_id,
+                scope_refs={
+                    "thread_id": tid,
+                    "guidance_dir": str(store.storage.guidance_dir),
+                },
+            )
+        ),
+    )
+    work_state = json.loads(Path(result["refs"]["work_state_snapshot"]).read_text(encoding="utf-8"))
+    scoped_handoff = work_state["runtime_handoff"]
+    assert [row["message"] for row in scoped_handoff["recent_guidance"][:2]] == [
+        g_pending.message,
+        g_consumed.message,
+    ]
+    assert scoped_handoff["source_coverage"]["guidance"] == "scoped"
+    resume = build_memory_compact_resume(owner, MemoryCompactResumeOptions(apply_ref=result["apply_id"]))
+    assert "最新未消费插话：写报告时逐项核对。" in resume["context_block"]
+    assert "已消费约束：输出表格保留前后对比列。" in resume["context_block"]
+
+

@@ -12,7 +12,9 @@ import stat
 import threading
 import uuid
 from contextlib import closing, contextmanager
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from ..common.bounded_read import read_at_most
 from ..common.cache_freshness import cache_entry_trustworthy
@@ -24,7 +26,7 @@ from ..common.json_io import (
 from ..common.nofollow_fs import ensure_private_dir
 from ..gateway_parts.io import locked_file_transition
 from ..io.sqlite_scope import connect_projection_sqlite, scoped_connection
-from ..runtime_errors import DataCorruptionError
+from ..runtime_errors import DataCorruptionError, runtime_error_report
 from ..user_space import kept_files
 from ..user_space.home_indexes import is_sqlite_busy
 from ..user_space.kept_file_families import FAMILIES
@@ -97,6 +99,67 @@ class GuidancePendingIndex(ObservationIndex):
         self._empty_dirty_stamp: tuple[int, int, int, int] | None = None
         self._state_lock = threading.Lock()
         self._db_scope = resolve_conv_db_scope(storage.root)
+
+    def is_db_marked_readonly(self) -> bool:
+        if self._db_scope is None:
+            return False
+        owner_root, conv_scope = self._db_scope
+        return is_conv_table_marked(owner_root, guidance_table_marker(conv_scope))
+
+    def readonly_db_recent_entries(
+        self, target_type: str, target_id: str, *, limit: int = 20
+    ) -> tuple[list[GuidanceEntry], list[dict[str, Any]]] | None:
+        if not self.is_db_marked_readonly():
+            return None
+        assert self._db_scope is not None
+        owner_root, conv_scope = self._db_scope
+        queue_path = self.storage.guidance_path(target_type, target_id)
+        args: list[object] = [conv_scope, target_type, target_id]
+        sql = (
+            "SELECT e.guidance_id, e.target_type, e.target_id, e.entry_json, "
+            "COALESCE(d.delivered_at, 0.0) "
+            "FROM conversation_guidance_entries e "
+            "LEFT JOIN conversation_guidance_delivered d "
+            "ON d.conv_scope = e.conv_scope AND d.guidance_id = e.guidance_id "
+            "WHERE e.conv_scope = ? AND e.target_type = ? AND e.target_id = ? "
+            "ORDER BY e.seq DESC"
+        )
+        if limit > 0:
+            sql += " LIMIT ?"
+            args.append(limit)
+        with kept_files._borrow_read_connection(owner_root, "user", writable_hint=False) as conn:
+            fetched = conn.execute(sql, args).fetchall()
+            err_rows = conn.execute(
+                "SELECT byte_offset, error_text FROM conversation_guidance_errors "
+                "WHERE conv_scope = ? AND queue_name = ? ORDER BY byte_offset",
+                (conv_scope, queue_path.name),
+            ).fetchall()
+        errors: list[dict[str, Any]] = [
+            {
+                "code": "GUIDANCE_QUEUE_INVALID",
+                "context": "conversation.guidance.read",
+                "path": str(queue_path),
+                "offset": int(erow[0]),
+                "message": str(erow[1]),
+            }
+            for erow in err_rows
+        ]
+        entries: list[GuidanceEntry] = []
+        for gid, ttype, tid, ej, deliv_at in reversed(fetched):
+            try:
+                parsed = GuidanceEntry.from_dict(json.loads(str(ej)))
+                if (parsed.guidance_id, parsed.target_type, parsed.target_id) != (
+                    str(gid),
+                    str(ttype),
+                    str(tid),
+                ):
+                    raise DataCorruptionError("guidance indexed row identity mismatch")
+                entries.append(replace(parsed, delivered_at=float(deliv_at or 0.0)))
+            except (ValueError, TypeError, KeyError, DataCorruptionError) as exc:
+                err = runtime_error_report(exc, context="conversation.guidance.readonly")
+                err["guidance_id"] = str(gid)
+                errors.append(err)
+        return entries, errors
 
     def ensure_db_active(self, *, _crash_hook=None) -> tuple[Path, str] | None:
         if self._db_scope is None:

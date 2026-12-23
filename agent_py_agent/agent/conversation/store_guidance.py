@@ -2,6 +2,7 @@
 # 模块用途: 提供原插话协议；append可显式try-lock/纯deadline，默认与reserve/submit/ACK不变。
 from __future__ import annotations
 
+import sqlite3
 import time
 from collections.abc import Callable
 from dataclasses import replace
@@ -373,6 +374,52 @@ class GuidanceStore:
             include_delivered=include_delivered,
         )
         return entries
+
+    def is_db_backed_readonly(self) -> bool:
+        return self.ledger.pending_index().is_db_marked_readonly()
+
+    def recent_readonly(
+        self,
+        target_type: str,
+        target_id: str,
+        *,
+        limit: int = 20,
+    ) -> list[GuidanceEntry]:
+        entries, _errors = self.recent_readonly_report(target_type, target_id, limit=limit)
+        return entries
+
+    def recent_readonly_report(
+        self,
+        target_type: str,
+        target_id: str,
+        *,
+        limit: int = 20,
+    ) -> tuple[list[GuidanceEntry], list[dict[str, Any]]]:
+        """只读查询指定对象的最近补充消息与坏账，不触发目录切换或索引建库。"""
+        normalized_type = normalize_guidance_target_type(target_type)
+        if not normalized_type:
+            return [], [
+                {"code": "GUIDANCE_TARGET_TYPE_INVALID", "target_type": str(target_type or "")}
+            ]
+       
+        index = self.ledger.pending_index()
+        try:
+            db_result = index.readonly_db_recent_entries(
+                normalized_type, str(target_id), limit=limit
+            )
+        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, DataCorruptionError) as exc:
+            return [], [runtime_error_report(exc, context="conversation.guidance.readonly")]
+        if db_result is not None:
+            return db_result
+        from ..user_space import kept_files
+
+        with kept_files.writable_process_scope(False):
+            return self.recent_report(
+                normalized_type,
+                str(target_id),
+                limit=limit,
+                include_delivered=True,
+            )
 
     # LLM: GuidanceStore：从未创建的队列为空；现有坏账保留错误，pending 必须使用权威回执投影，联测恢复改绑。
     # 函数用途: 读取指定对象的补充消息；从未收到过补充时返回空列表，不把未创建队列误报成损坏。

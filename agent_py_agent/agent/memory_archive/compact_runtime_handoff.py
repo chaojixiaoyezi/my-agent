@@ -12,6 +12,7 @@ failure/cancel states stay visible as recent evidence, not runnable work.
 """
 
 import json
+import sqlite3
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -48,17 +49,44 @@ def build_scoped_runtime_handoff(workspace: Path, ids: list[str], roots: list[Pa
     guide_dirs.extend(root / "work" / "guidance" for root in roots)
     if refs.get("guidance_dir"):
         guide_dirs.append(Path(refs["guidance_dir"]))
+    else:
+        guide_dirs.extend(_marked_guidance_dirs_in_workspace(workspace))
     id_set = set(ids)
     guidance = []
+    seen_guidance_ids: set[str] = set()
     partial = False
     for directory in _dedupe_paths(guide_dirs):
         if not _inside_workspace(directory, workspace):
+            continue
+        migrated_store = _migrated_guidance_store(directory)
+        if migrated_store is not None:
+            for item_id in ids:
+                if not item_id:
+                    continue
+                for target_type in sorted(GUIDANCE_TARGET_TYPES):
+                    entries, errors = migrated_store.guidance.recent_readonly_report(
+                        target_type, item_id, limit=8
+                    )
+                    for entry in entries:
+                        if entry.target_id == item_id and (
+                            not entry.guidance_id or entry.guidance_id not in seen_guidance_ids
+                        ):
+                            if entry.guidance_id:
+                                seen_guidance_ids.add(entry.guidance_id)
+                            guidance.append(entry.to_dict())
+                    partial |= bool(errors)
             continue
         for item_id in ids:
             for target_type in sorted(GUIDANCE_TARGET_TYPES):
                 path = directory / f"{target_type}.{safe_file_stem(item_id)}.jsonl"
                 rows, tail_partial = _guidance_tail(workspace, path)
-                guidance.extend(row for row in rows if row.get("target_id") == item_id)
+                for row in rows:
+                    if row.get("target_id") == item_id:
+                        gid = str(row.get("guidance_id") or "")
+                        if not gid or gid not in seen_guidance_ids:
+                            if gid:
+                                seen_guidance_ids.add(gid)
+                            guidance.append(row)
                 partial |= tail_partial
     guidance.sort(key=lambda row: _safe_float(row.get("created_at")), reverse=True)
 
@@ -171,17 +199,89 @@ def render_runtime_handoff_lines(value: Any, *, title: str = "Runtime Handoff") 
     return lines
 
 
+def _migrated_guidance_store(guidance_dir: Path):
+    if guidance_dir.name != "guidance":
+        return None
+    from ..conversation.store import ConversationStore
+
+    store = ConversationStore(guidance_dir.parent, initialize=False)
+    return store if store.guidance.is_db_backed_readonly() else None
+
+
+def _marked_guidance_dirs_in_workspace(workspace: Path) -> list[Path]:
+    from ..user_space import kept_files
+    from ..user_space.kept_file_families import extract_user_owner_root
+
+    split = extract_user_owner_root(workspace.parts)
+    if split is None:
+        return []
+    owner_root, _ = split
+    db_path = kept_files.db_path_for_root(owner_root, "user")
+    if not db_path.exists():
+        return []
+    try:
+        with kept_files._borrow_read_connection(owner_root, "user", writable_hint=False) as conn:
+            has_tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_families' LIMIT 1"
+            ).fetchone()
+            if has_tbl is None:
+                return []
+            rows = conn.execute(
+                "SELECT family FROM kept_families WHERE family LIKE 'user_guidance_table:%' AND enabled=1"
+            ).fetchall()
+    except (OSError, ValueError, sqlite3.Error):  # keep: unreadable runtime.db falls back to legacy disk scan
+        return []
+    prefix_len = len("user_guidance_table:")
+    found: list[Path] = []
+    for (family_name,) in rows:
+        conv_scope = str(family_name)[prefix_len:]
+        gdir = owner_root.joinpath(*conv_scope.split("/"), "guidance")
+        if _inside_workspace(gdir, workspace):
+            found.append(gdir)
+    return found
+
+
 def _recent_guidance(workspace: Path, ids: list[str]) -> list[dict[str, Any]]:
-    guidance_dirs = _guidance_dirs(workspace)
+    from ..conversation.models import GUIDANCE_TARGET_TYPES
+
+    workspace_resolved = workspace.resolve()
+    guidance_dirs = _guidance_dirs(workspace_resolved)
     if not guidance_dirs:
         return []
-    id_set = set(ids)
-    rows = [
-        row
-        for path in _guidance_candidate_files(guidance_dirs, ids)
-        for row in _read_jsonl_dicts(path)
-        if str(row.get("target_id") or "").strip() in id_set
-    ]
+    id_set = {item for item in ids if item}
+    if not id_set:
+        return []
+    rows: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    legacy_dirs: list[Path] = []
+    for directory in guidance_dirs:
+        migrated_store = _migrated_guidance_store(directory)
+        if migrated_store is None:
+            legacy_dirs.append(directory)
+            continue
+        for item_id in ids:
+            if not item_id:
+                continue
+            for target_type in sorted(GUIDANCE_TARGET_TYPES):
+                entries, _errors = migrated_store.guidance.recent_readonly_report(
+                    target_type, item_id, limit=8
+                )
+                for entry in entries:
+                    if entry.target_id in id_set and (
+                        not entry.guidance_id or entry.guidance_id not in seen_ids
+                    ):
+                        if entry.guidance_id:
+                            seen_ids.add(entry.guidance_id)
+                        rows.append(entry.to_dict())
+    if legacy_dirs:
+        for path in _guidance_candidate_files(legacy_dirs, ids):
+            for row in _read_jsonl_dicts(path):
+                if str(row.get("target_id") or "").strip() in id_set:
+                    gid = str(row.get("guidance_id") or "")
+                    if not gid or gid not in seen_ids:
+                        if gid:
+                            seen_ids.add(gid)
+                        rows.append(row)
     rows.sort(key=lambda row: _safe_float(row.get("created_at")), reverse=True)
     return [_guidance_row(row) for row in rows[:8]]
 
@@ -211,12 +311,16 @@ def _guidance_dirs(workspace: Path) -> list[Path]:
         *sorted((workspace / "tasks").glob("*/work/guidance")),
         *sorted((workspace / "tasks").glob("*/*/work/guidance")),
     ]
-    return _dedupe_paths([path for path in candidates if path.exists() and _inside_workspace(path, workspace)])
+    existing = [path for path in candidates if path.exists() and _inside_workspace(path, workspace)]
+    return _dedupe_paths([*_marked_guidance_dirs_in_workspace(workspace), *existing])
 
 
 def _guidance_exact_paths(guidance_dir: Path, item_id: str) -> list[Path]:
     safe = _safe_file_stem(item_id)
-    return [guidance_dir / f"{target_type}.{safe}.jsonl" for target_type in ("thread", "agent_run", "task", "case")]
+    return [
+        guidance_dir / f"{target_type}.{safe}.jsonl"
+        for target_type in ("thread", "agent_run", "task", "case", "request")
+    ]
 
 
 def _guidance_row(row: dict[str, Any]) -> dict[str, Any]:
