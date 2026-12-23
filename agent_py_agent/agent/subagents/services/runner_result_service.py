@@ -66,6 +66,13 @@ class RunnerResultStorageFull(RuntimeError):
     error_code = "SUBAGENT_RESULT_STORAGE_FULL"
 
 
+def _may_pass(exc) -> bool:
+    if isinstance(exc, sqlite3.Error):
+        # absent: 不是数据库自己报出来的错误没有错误码，也就不是文件损坏。
+        return getattr(exc, "sqlite_errorcode", 0) & 0xFF not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
+    return isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError)
+
+
 def recover_unwritten_runner_results(manager) -> set[tuple[str, str]]:
     """按原 owner 监督锁推进尚未写成的原结果；准入仍由 canonical exact attempt 裁决。"""
     from ...conversation.wake_poison import WAKE_VERDICT_FAILURE, verdict_for_error
@@ -78,9 +85,8 @@ def recover_unwritten_runner_results(manager) -> set[tuple[str, str]]:
             manager.runner_result._record_runner_result(params, finished_at)
         except (OSError, ValueError, KeyError, RuntimeError, sqlite3.Error) as exc:
             # 一份写不成的结果不能挡住本人其余子代理的恢复。磁盘仍满、锁忙会过去，继续保管；
-            # 目录已删、账损坏等再等也写不成，放手给原有的死亡恢复如实结案；读写报别的错（描述符用完、磁盘报错）都可能过去。
-            lost = (verdict_for_error(exc).kind == WAKE_VERDICT_FAILURE
-                    and (isinstance(exc, FileNotFoundError) or not isinstance(exc, OSError)))
+            # 目录已删、账损坏等再等也写不成，放手给原有的死亡恢复如实结案；读写报别的错（描述符用完、磁盘报错、库暂时打不开）都可能过去。
+            lost = verdict_for_error(exc).kind == WAKE_VERDICT_FAILURE and not _may_pass(exc)
             logging.getLogger(__name__).warning("subagent_result_write_%s run=%s attempt=%s error=%r",
                                                 "given_up" if lost else "deferred", *key, exc)
             if not lost:

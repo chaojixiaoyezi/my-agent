@@ -1707,6 +1707,12 @@ class _SchedulerReservationOperations:
 
 # LLM: 执行状态与历史仍由同一 owner 账本及 claim CAS 管理；预留职责在独立组合类中，不新增存储或权限。
 # 类用途: 提供原运行的队列查询、领取、执行、收尾及历史读取操作。
+def round_not_started(run) -> bool:
+    """这一轮的业务还没有开始，也没有往外发过东西。required_notice 在开工前即可外发，不能只看开工时间。"""
+    return bool((not run.get("started_at") or (run.get("target_start") or {}).get("phase") == "not_started")
+                and not run.get("pending_effects") and not run.get("effect_receipts") and run.get("reexecutable") is not False)
+
+
 class _SchedulerRunOperations:
     """Public durable run claim, completion, and history operations."""
 
@@ -2112,16 +2118,13 @@ class _SchedulerRunOperations:
         with self._mutation_scope() as (store, admission):
             raw = store["runs"].get(run_id)
             run, _error = self._parse_run(raw)
-            if own_claim and run is not None:
-                # 自己的领取期间只是续了租，不算变化；别人来收回时照旧逐项比对。
-                expected_claim = {**expected_claim, "claim_expires_at": run["claim_expires_at"], "updated_at": run["updated_at"]}
             if (run is None or not _claim_matches(run, claim_id)
-                    or expected_claim is not None and run != expected_claim):
+                    or expected_claim is not None and run != expected_claim or own_claim and not round_not_started(run)):
                 return False
             # 到期续领退回原队列前，复用同一事务里的事件来源与在途副作用检查。
             if delivery_only and (expected_claim is None or run["status"] != "claimed" or not run.get("started_at")):
                 return False
-            if (expected_claim is not None and not retired and run.get("started_at")
+            if ((expected_claim is not None or own_claim) and not retired and run.get("started_at")
                     and not self._restart_handoff_run_safe(store, run, delivery_only=delivery_only, own_claim=own_claim)):
                 return False
             # 只在原领取归还事务消耗心跳重试，普通让行、续租和换代均不计数。

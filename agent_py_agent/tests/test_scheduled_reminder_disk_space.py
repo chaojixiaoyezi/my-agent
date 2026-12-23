@@ -111,7 +111,7 @@ def test_a_one_time_script_that_had_not_started_is_not_left_running(make, monkey
 
     monkeypatch.setattr(repo, "record_target_start", record_start)
     if ledger == "refuses":
-        monkeypatch.setattr(repo, "release_run_claim", lambda *args, **kwargs: "expected_claim" not in kwargs and release(*args, **kwargs))
+        monkeypatch.setattr(repo, "release_run_claim", lambda *args, **kwargs: "own_claim" not in kwargs and release(*args, **kwargs))
     for later in (31., 5., 0.):  # 写不下之后隔 30 秒再领；另一个监控 1000 秒才到期，不进这几拍。
         case.agent.scheduler_service.enqueue_ready_runs(now=now[0])
         case.scheduler.tick(now=now[0])

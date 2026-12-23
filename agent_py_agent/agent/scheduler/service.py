@@ -26,6 +26,7 @@ from ..settings.defaults import default_config_int
 from ..user_space.owner_quota import OwnerQuotaExceeded, OwnerQuotaUnavailable
 from . import watchdog
 from .active_run_closeout import settle_stale_waiting, waiting_completion_pending
+from .due_index import SchedulerDueIndexError
 from .postcheck import evaluate_postcheck, snapshot_execution_root, verify_execution_root
 from .recovery import fail_unstarted, prepare_repository
 from .repository import (
@@ -36,6 +37,7 @@ from .repository import (
     SchedulerRepository,
     SchedulerRunFinish,
     SchedulerStateError,
+    round_not_started,
 )
 
 _SCHEDULER_WAKE_REASON = "scheduled_job_due"
@@ -441,7 +443,7 @@ class SchedulerService:
             if task_status != "active" and terminal_status is None:
                 raise ValueError("scheduled task link status is unknown")
             self.repository.check_run_claim(claim.run_id, claim.claim_id)
-        except (OSError, sqlite3.Error) as exc:
+        except (OSError, sqlite3.Error, SchedulerDueIndexError) as exc:
             if is_disk_full(exc):
                 return exc
             raise
@@ -853,12 +855,10 @@ class SchedulerService:
             run = self.repository.get_active_run(claim.run_id, include_clock=False)
             if run is None or run["claim_id"] != claim.claim_id:
                 return None  # 旧领取不能处理新一轮。
-            # required_notice 在 mark_run_running 前即可外发；已有运输事实时，不能只看开工时间。
-            not_started = not run.get("started_at") or (run.get("target_start") or {}).get("phase") == "not_started"
-            if (not_started and not run.get("pending_effects") and not run.get("effect_receipts")
-                    and run.get("reexecutable") is not False):
+            if round_not_started(run):
+                # 交还时在同一笔写入里再看一次；期间只是续了租、记了核对时间，不算变化。
                 if self._write_close(claim, methodcaller("release_run_claim", claim.run_id, claim.claim_id,
-                                                         expected_claim=run, own_claim=True, now=now)) is not False:
+                                                         own_claim=True, now=now)) is not False:
                     return None  # 原 wake 仍待领取；保留同一行的外发事实，交还写不成仍由既有收尾负责。
                 # 账本不收这次交还（订阅已换、已要求停止等）：领取还在自己名下，如实结案，不能一直停在运行中。
                 return self.finish(claim, status="failed", error_code=DISK_FULL_CODE,

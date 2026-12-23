@@ -1,6 +1,7 @@
 """合成状态验证子代理原结果在磁盘恢复后提交；不改变磁盘容量，不启动工作进程。"""
 import errno
 import json
+import sqlite3
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,6 +24,12 @@ from agent_py_agent.tests.test_dispatch_liveness_and_revive import (
     _wakes_for_attempt,
 )
 from agent_py_agent.tests.test_executor_exit_recovery import _running
+
+
+def _database_error(code):
+    error = sqlite3.DatabaseError("synthetic")
+    error.sqlite_errorcode = code
+    return error
 
 
 def _original(task, attempt, ok):
@@ -107,7 +114,8 @@ def test_a_full_disk_after_the_final_state_was_saved_still_wakes_the_parent_once
 @pytest.mark.parametrize("error, kept", [
     (FileNotFoundError("synthetic"), False), (KeyError("synthetic"), False),
     (OSError(errno.EMFILE, "synthetic"), True), (OSError(errno.EIO, "synthetic"), True), (BlockingIOError("synthetic"), True),
-], ids=["folder_gone", "broken_record", "descriptors_used_up", "disk_error", "busy_lock"])
+    (_database_error(sqlite3.SQLITE_CANTOPEN), True), (_database_error(sqlite3.SQLITE_CORRUPT), False),
+], ids=["folder_gone", "broken_record", "descriptors_used_up", "disk_error", "busy_lock", "database_not_open", "database_damaged"])
 def test_a_result_that_cannot_be_written_does_not_stop_the_recovery_of_the_others(tmp_path, monkeypatch, caplog, error, kept):
     manager, task, attempt, _ = _running(tmp_path)
     executor_liveness.retain_attempt_result(manager.workspace, _original(task, attempt, True), 100.)
