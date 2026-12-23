@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import itertools
 import json
 import math
 import os
@@ -172,11 +173,12 @@ _WAKE_OBJ_CACHE_MAX_ENTRIES_COUNT = 512
 _PLANNING_DIR_REVISIONS_MAX_DIRS = 8192
 _PLANNING_DIR_REVISIONS_LOCK = threading.Lock()
 _PLANNING_DIR_REVISIONS: OrderedDict[Path, int] = OrderedDict()
+_PLANNING_DIR_REVISION_COUNTER = itertools.count(1)
 
 
 def bump_planning_dir_revision(directory: Path) -> int:
     with _PLANNING_DIR_REVISIONS_LOCK:
-        revision = _PLANNING_DIR_REVISIONS.get(directory, 0) + 1
+        revision = next(_PLANNING_DIR_REVISION_COUNTER)
         _PLANNING_DIR_REVISIONS[directory] = revision
         _PLANNING_DIR_REVISIONS.move_to_end(directory)
         while len(_PLANNING_DIR_REVISIONS) > _PLANNING_DIR_REVISIONS_MAX_DIRS:
@@ -187,6 +189,11 @@ def bump_planning_dir_revision(directory: Path) -> int:
 def planning_dir_revision(directory: Path) -> int:
     with _PLANNING_DIR_REVISIONS_LOCK:
         return _PLANNING_DIR_REVISIONS.get(directory, 0)
+
+
+def forget_planning_dir_revision(directory: Path) -> None:
+    with _PLANNING_DIR_REVISIONS_LOCK:
+        _PLANNING_DIR_REVISIONS.pop(directory, None)
 
 
 def install_observation_planner_notifier(observations: object) -> None:
@@ -331,6 +338,7 @@ class WakePlanningCursor:
         self._position: dict = {}
         self._remaining: list[str] = []
         self.done = False
+        self.had_read_error = False
 
     def close(self) -> None:
         self._remaining.clear()
@@ -357,9 +365,13 @@ class WakePlanningCursor:
                 path = root.joinpath(*parts, name)
                 report = read_json_snapshot(path, context="conversation.wake_signal.plan", trusted_root=root)
                 if report.load_error or not report.payload:
+                    self.had_read_error = True
                     continue
-                signal, _error = _wake_signal_from_payload(path, report.payload)
-                if signal is not None and signal.status == "pending" and signal.wake_signal_id == name[:-5]:
+                signal, error = _wake_signal_from_payload(path, report.payload)
+                if error is not None or signal is None:
+                    self.had_read_error = True
+                    continue
+                if signal.status == "pending" and signal.wake_signal_id == name[:-5]:
                     signals.append(signal)
             if self._remaining or not self._complete_kind:
                 break
