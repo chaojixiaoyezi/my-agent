@@ -29,6 +29,8 @@ from ..gateway_parts.io import (
     update_json_file_atomic,
     write_json_file_atomic,
 )
+from ..user_space import kept_files
+from ..user_space.kept_file_families import extract_user_owner_root
 from .business_contracts import BusinessContextIntent, BusinessExecutionContext
 from .models import new_id
 from .store_io import safe_file_stem
@@ -104,8 +106,17 @@ def has_open_obligation(record: Mapping[str, object]) -> bool:
 def read_json_file_report(path, *, context):
     from ..runtime_errors import runtime_error_report
 
+    path_obj = Path(path)
     try:
-        raw = read_bytes_beneath(path.parent, (path.name,), max_bytes=1024 * 1024)
+        if kept_files.active_ref(path_obj) is not None:
+            try:
+                raw: bytes | None = kept_files.read(path_obj)
+            except FileNotFoundError:  # absent: kept session task record does not exist
+                raw = None
+            if raw is not None and len(raw) > 1024 * 1024:
+                raise ValueError("session task JSON exceeds 1 MiB limit")
+        else:
+            raw = read_bytes_beneath(path_obj.parent, (path_obj.name,), max_bytes=1024 * 1024)
         payload = json.loads(raw) if raw is not None else {}
         if not isinstance(payload, dict):
             raise ValueError("session task JSON root must be an object")
@@ -280,6 +291,9 @@ def _learning_root_stamp(store):
     root = getattr(getattr(store, "storage", None), "session_tasks_dir", None)
     if not isinstance(root, Path):
         return None
+    tok = kept_files.change_token(root)
+    if tok is not None:
+        return ("kept", str(root), int(tok))
     try:
         info = root.lstat()
     except OSError:
@@ -290,6 +304,8 @@ def _learning_root_stamp(store):
 
 
 def _learning_empty_recheck(stamp):
+    if isinstance(stamp, tuple) and stamp and stamp[0] == "kept":
+        return 60.0 if stamp[2] == 0 else 5.0
     # 仅目录物理为空时没有旧文件可被原位改写；探一项即可。其余沿用原五秒索引复核。
     try:
         with os.scandir(stamp[0]) as entries:
@@ -497,7 +513,13 @@ def retry_completed_task_learning(host, task_id, *, deadline: float | None = Non
     from .business_contracts import TrustedTaskCompletion
 
     store = host.conversation_store.session_tasks
-    with locked_json_path(store._path(task_id).with_suffix(".learning"), deadline_s=deadline):
+    kept_learning_lock = store._dir() / "transitions" / f"learning-{safe_file_stem(str(task_id or ''))}.transition"
+    learning_lock_target = (
+        kept_learning_lock
+        if kept_files.will_use_kept(kept_learning_lock)
+        else store._path(task_id).with_suffix(".learning")
+    )
+    with locked_json_path(learning_lock_target, deadline_s=deadline):
         task = store.require(task_id)
         raw = task.metadata.get("trusted_task_completion")
         if raw is None:
@@ -874,6 +896,9 @@ class SessionTaskStore:
 
     def obligation_source_version(self):
         """原任务原子替换会改变目录版本，供一次分页链与最终决策复核。"""
+        tok = kept_files.change_token(self._dir())
+        if tok is not None:
+            return (0, 0, int(tok), int(tok))
         try:
             info = self._dir().stat()
         except FileNotFoundError:
@@ -906,14 +931,20 @@ class SessionTaskStore:
             page = (index.page(limit=limit, cursor=cursor, filter_key=target_thread_id, projection_only=True)
                     if projection_only else index.page(limit=limit, cursor=cursor, filter_key=target_thread_id))
             return {**page, "items": [SessionTask.from_dict(item) for item in page["items"]]}
-        # 归档/退休检查可处在原短锁内；直接分页规范目录，不触发SQLite投影写入。
-        from ..user_space.directory_paging import directory_page
-
         if type(limit) is not int or not 1 <= limit <= 100 or (cursor is not None and not isinstance(cursor, dict)):
             raise ValueError("invalid read-only session task page")
-        names, position, complete = directory_page(
-            self.storage.root, ("session_tasks",), cursor or {}, limit, require_dir_fd=False,
-        )
+        if kept_files.active_dir(self._dir()) is not None:
+            after = str((cursor or {}).get("kept_after") or "")
+            remaining = [name for name in kept_files.listing(self._dir(), "*.json") if name > after]
+            names = remaining[:limit]
+            complete = len(remaining) <= limit
+            position = {"kept_after": "" if complete or not names else names[-1], "last_scanned": len(names)}
+        else:
+            from ..user_space.directory_paging import directory_page
+
+            names, position, complete = directory_page(
+                self.storage.root, ("session_tasks",), cursor or {}, limit, require_dir_fd=False,
+            )
         reader = self._list_index().reader
         items, errors = [], []
         for name in names:
@@ -1001,8 +1032,16 @@ class SessionTaskStore:
             if not changed:
                 return
             task = SessionTask.from_dict(saved)
-            if task.body_dedupe_key and _real_directory(self.storage.root, ("session_tasks", "body")):
-                body_index = self._body_index_path(task.body_dedupe_key)
+            if not task.body_dedupe_key:
+                return
+            body_index = self._body_index_path(task.body_dedupe_key)
+            if kept_files.active_ref(body_index) is not None:
+                with locked_json_path(body_index):
+                    report = read_json_file_report(body_index, context="session_task.retire.body_index")
+                    if report.load_error is None and report.payload.get("task_id") == task_id:
+                        kept_files.remove(body_index, missing_ok=True, durable=False)
+                return
+            if _real_directory(self.storage.root, ("session_tasks", "body")):
                 with locked_json_path(body_index):
                     report = read_json_file_report(body_index, context="session_task.retire.body_index")
                     if report.load_error is None and report.payload.get("task_id") == task_id:
@@ -1186,9 +1225,13 @@ class SessionTaskStore:
         directory = self._dir()
         tasks: list[SessionTask] = []
         load_errors: list[dict[str, Any]] = []
-        if not directory.exists():
-            return tasks, load_errors
-        for path in sorted(directory.glob("*.json")):
+        if kept_files.active_dir(directory) is not None:
+            paths = [directory / name for name in kept_files.listing(directory, "*.json")]
+        else:
+            if not directory.exists():
+                return tasks, load_errors
+            paths = sorted(directory.glob("*.json"))
+        for path in paths:
             report = read_json_file_report(path, context="conversation.session_task.read")
             if report.load_error is not None:
                 load_errors.append({"code": "SESSION_TASK_READ_FAILED", "path": str(path)})
@@ -1208,7 +1251,8 @@ class SessionTaskStore:
         if not selected:
             return None
         path = self._path(selected)
-        if not path.exists():
+        present = kept_files.exists(path) if kept_files.active_ref(path) is not None else path.exists()
+        if not present:
             return None
         report = read_json_file_report(path, context="conversation.session_task.read")
         if report.load_error is not None or not report.payload:
@@ -1244,7 +1288,16 @@ class SessionTaskStore:
             fingerprint_input, sort_keys=True, ensure_ascii=False,
             separators=(",", ":")).encode()).hexdigest()
         # 独立的创建门覆盖预留、factory、canonical提交及原索引修复；不持有模型或网络调用。
-        gate = locked_json_path(self._dedupe_path(key).with_suffix(".create")) if key else nullcontext()
+        if key:
+            kept_create_lock = self._dir() / "transitions" / f"create-{safe_file_stem(key)}.transition"
+            create_lock_target = (
+                kept_create_lock
+                if kept_files.will_use_kept(kept_create_lock)
+                else self._dedupe_path(key).with_suffix(".create")
+            )
+            gate = locked_json_path(create_lock_target)
+        else:
+            gate = nullcontext()
         with gate:
             replayed = self._replay_existing(key, draft)
             if replayed is not None:
@@ -1279,7 +1332,13 @@ class SessionTaskStore:
                 created_at=current, updated_at=current, metadata=metadata,
             )
             path = self._path(task.task_id)
-            with self._list_index().track_task_change(path):
+            split = extract_user_owner_root(path.parts)
+            tx_scope = (
+                kept_files.transaction(split[0], scope="user", durable=False)
+                if split is not None and kept_files.active_ref(path) is not None
+                else nullcontext()
+            )
+            with tx_scope, self._list_index().track_task_change(path):
                 write_json_file_atomic(path, task.to_dict())
                 self._write_lookup_indexes(key, str(draft.body_dedupe_key or "").strip(), task.task_id)
             return task
@@ -1510,7 +1569,8 @@ class SessionTaskStore:
         return self._load_task_by_index(self._dedupe_path(key), context="conversation.session_task.dedupe")
 
     def _load_task_by_index(self, path: Path, *, context: str) -> SessionTask | None:
-        if not path.exists():
+        present = kept_files.exists(path) if kept_files.active_ref(path) is not None else path.exists()
+        if not present:
             return None
         report = read_json_file_report(path, context=context)
         if report.load_error is not None or not report.payload:

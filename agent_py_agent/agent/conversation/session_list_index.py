@@ -38,6 +38,7 @@ from ..runtime_db.recovery_guard import (
     guarded_runtime_connect,
     runtime_db_recovery_pending,
 )
+from ..user_space import kept_files
 from ..user_space.directory_paging import directory_page
 from .projection_sqlite import close_failed_factory
 
@@ -371,7 +372,28 @@ def register_list_publish_failure_waker(waker: Callable[[], None], *,
     return unregister
 
 
+def _source_exists(path: Path) -> bool:
+    if kept_files.active_ref(path) is not None:
+        return kept_files.exists(path)
+    return path.exists()
+
+
+def _source_size(path: Path) -> int:
+    if kept_files.active_ref(path) is not None:
+        return kept_files.stat(path).st_size
+    return path.lstat().st_size
+
+
 def _stamp(path: Path) -> str:
+    if kept_files.active_ref(path) is not None:
+        try:
+            st = kept_files.stat(path)
+        except FileNotFoundError:  # absent: kept_files 中记录不存在时返回 missing 戳记
+            return "missing"
+        return f"kept:1:{st.st_size}:{st.st_mtime_ns}:{st.revision}"
+    if kept_files.active_dir(path) is not None:
+        tok = kept_files.change_token(path) or "0"
+        return f"keptdir:1:0:{tok}:{tok}"
     try:
         item = path.lstat()
     except FileNotFoundError:
@@ -655,7 +677,7 @@ class SessionListIndex:
                     yield conn
 
     def _projection_rebuild_proof(self):
-        return _stamp(self.root) if self.root.is_dir() else None
+        return _stamp(self.root) if (kept_files.active_dir(self.root) is not None or self.root.is_dir()) else None
 
     def _install_projection_schema(self, conn: sqlite3.Connection, key: tuple[str, int, int, str] | None) -> None:
         # C5：建表与 schema_version 读取在同一写事务内完成，提交成功后才记 memo；中途失败由
@@ -720,7 +742,7 @@ class SessionListIndex:
 
     def _record(self, conn, path: Path, generation: int):
         relative = str(path.relative_to(self.root))
-        if not path.exists():
+        if not _source_exists(path):
             conn.execute("DELETE FROM entries WHERE path=?", (relative,))
             return
         version = _stamp(path)
@@ -892,7 +914,7 @@ class SessionListIndex:
                         return
                     if not conn.in_transaction:
                         conn.execute("BEGIN IMMEDIATE")
-                    if path.exists():
+                    if _source_exists(path):
                         self._record(conn, path, generation)
                         self._put_meta(conn, "revision", int(self._meta(conn, "revision", "0")) + 1)
                         return
@@ -918,7 +940,7 @@ class SessionListIndex:
                     conn.execute("BEGIN IMMEDIATE")
                 generation = int(self._meta(conn, "generation", "0"))
                 # 进入写事务后复核文件 stamp；未再变化则复用已算好的索引列，否则重读规范文件。
-                current_stamp = _stamp(path) if path.exists() else "missing"
+                current_stamp = _stamp(path) if _source_exists(path) else "missing"
                 if current_stamp != pre_stamp:
                     self._record(conn, path, generation)
                     self._put_meta(conn, "revision", int(self._meta(conn, "revision", "0")) + 1)
@@ -970,7 +992,7 @@ class SessionListIndex:
             if not self._tracks_task_changes:
                 return
             source = _stamp(self.root)
-            self._task_publication(conn, path.name, deleted=not path.exists(), already_indexed=known)
+            self._task_publication(conn, path.name, deleted=not _source_exists(path), already_indexed=known)
             if source_before is not None:
                 if self._meta(conn, "task_change_source") == source_before:
                     self._put_meta(conn, "task_change_source", source)
@@ -1062,7 +1084,7 @@ class SessionListIndex:
     def _refresh_entry(self, conn, path: Path, generation: int) -> None:
         if type(self)._record is SessionListIndex._record:
             relative = str(path.relative_to(self.root))
-            if not path.exists():
+            if not _source_exists(path):
                 conn.execute("DELETE FROM entries WHERE path=?", (relative,))
                 return
             version = _stamp(path)
@@ -1173,9 +1195,22 @@ class SessionListIndex:
             count = min(_REBUILD_BATCH, max(0, budget.max_entries - budget.entries)) if budget is not None else _REBUILD_BATCH
             if ensure_progress and budget.exhausted():
                 count = min(count, 1) if self._can_refresh_one(budget, ensure_progress) else 0
-            names, cursor, exhausted = directory_page(
-                self.root, (), cursor, count, require_dir_fd=False,
-            )
+            if kept_files.active_dir(self.root) is not None:
+                after_name = str(cursor.get("kept_after") or "")
+                pattern = "*.json" if self.kind != "session" else "*"
+                all_after = [name for name in kept_files.listing(self.root, pattern) if name > after_name]
+                if count <= 0:
+                    names, exhausted = [], not all_after
+                    cursor = {} if exhausted else {"kept_after": after_name}
+                else:
+                    page_names = all_after[:count + 1]
+                    exhausted = len(page_names) <= count
+                    names = page_names[:count]
+                    cursor = {} if exhausted else {"kept_after": names[-1]}
+            else:
+                names, cursor, exhausted = directory_page(
+                    self.root, (), cursor, count, require_dir_fd=False,
+                )
         consumed = 0
         for position, name in enumerate(names):
             if budget is not None and budget.exhausted() and not self._can_refresh_one(budget, ensure_progress):
@@ -1222,7 +1257,7 @@ class SessionListIndex:
                     exists = found is not None
                 else:
                     exists = self._tracks_task_changes and _stamp(path) != "missing"
-                    record_bytes = path.lstat().st_size if exists else 0
+                    record_bytes = _source_size(path) if exists else 0
                 if ensure_progress and record_bytes > budget.max_bytes - budget.size:
                     complete = settled = False
                     self._put_meta(conn, "complete", 0)
@@ -1255,6 +1290,11 @@ class SessionListIndex:
         if self.kind != "session" and not name.endswith(".json"):
             return None, 0
         path = self.root / name
+        if self.kind != "session" and kept_files.active_ref(path) is not None:
+            try:
+                return path, kept_files.stat(path).st_size
+            except FileNotFoundError:  # absent: 列举期间并发移除的 kept 记录跳过回填
+                return None, 0
         try:
             info = path.lstat()
             if self.kind == "session":
@@ -1341,7 +1381,7 @@ class SessionListIndex:
                     known = conn.execute("SELECT stamp FROM entries WHERE path=?", (rel,)).fetchone()
                     version = _stamp(path)
                     mismatched = known is None or version != known[0]
-                    record_bytes = path.lstat().st_size if version != "missing" and mismatched else 0
+                    record_bytes = _source_size(path) if version != "missing" and mismatched else 0
                     if ensure_progress and record_bytes > budget.max_bytes - budget.size:
                         _record_probe_repair_hints(self.path, hints[pos:])
                         break
@@ -1369,7 +1409,7 @@ class SessionListIndex:
                 break
             path = self.root / row["path"]
             version = _stamp(path)
-            record_bytes = path.lstat().st_size if version not in ("missing", row["stamp"]) else 0
+            record_bytes = _source_size(path) if version not in ("missing", row["stamp"]) else 0
             if ensure_progress and record_bytes > budget.max_bytes - budget.size:
                 break
             checked.append(row)
@@ -1399,7 +1439,7 @@ class SessionListIndex:
             return False
         if row["sort_at"] == 0.0 and row["filter_key"] == "":
             return False
-        if not path.exists():
+        if not _source_exists(path):
             return False
         payload, error = self.reader(path)
         if error is not None:
@@ -1467,7 +1507,7 @@ class SessionListIndex:
         }
 
     def _append_legacy_page_item(self, relative, path, filter_key, items, errors, *, payloads=None):
-        if not path.exists():
+        if not _source_exists(path):
             return
         if payloads is None:
             payload, error = self.reader(path)
@@ -1745,7 +1785,7 @@ class SessionListIndex:
                             raise ValueError("invalid list projection locator")
                         if self.kind == "session" and not stat.S_ISDIR(path.parent.lstat().st_mode):
                             raise ValueError("invalid list projection source parent")
-                        cost = path.lstat().st_size
+                        cost = _source_size(path)
                         if cost > _LIST_PAGE_SOURCE_MAX_BYTES:
                             stamp, payload = "oversized", {}
                             error = {"code": "SESSION_LIST_SOURCE_TOO_LARGE", "path": str(path)}
@@ -1870,7 +1910,7 @@ class SessionListIndex:
                 path = self.root / relative
                 if not stamp or _stamp(path) != stamp:
                     return {**incomplete, "reason": "task_source_changed"}
-                remaining -= path.lstat().st_size
+                remaining -= _source_size(path)
                 if remaining < 0:
                     return {**incomplete, "reason": "source_byte_limit"}
                 payload, error = self.reader(path)
@@ -1895,19 +1935,25 @@ class SessionListIndex:
         incomplete = {"items": [], "complete": False, "unreadable": False}
         unreadable = {**incomplete, "unreadable": True}
         paths = []
-        with os.scandir(self.root) as entries:
-            for position, entry in enumerate(entries, 1):
-                if position > _REBUILD_BATCH:
-                    return {**incomplete, "reason": projection_reason}
-                if entry.name.endswith(".json"):
-                    paths.append(self.root / entry.name)
+        if kept_files.active_dir(self.root) is not None:
+            kept_names = list(kept_files.listing(self.root, "*.json")[:_REBUILD_BATCH + 1])
+            if len(kept_names) > _REBUILD_BATCH:
+                return {**incomplete, "reason": projection_reason}
+            paths = [self.root / name for name in kept_names]
+        else:
+            with os.scandir(self.root) as entries:
+                for position, entry in enumerate(entries, 1):
+                    if position > _REBUILD_BATCH:
+                        return {**incomplete, "reason": projection_reason}
+                    if entry.name.endswith(".json"):
+                        paths.append(self.root / entry.name)
         remaining = _LIST_PAGE_SOURCE_MAX_BYTES
         versions = {}
         for path in paths:
             stamp = _stamp(path)
             if stamp == "missing":
                 return {**incomplete, "reason": "task_source_changed"}
-            remaining -= path.lstat().st_size
+            remaining -= _source_size(path)
             if remaining < 0:
                 return {**incomplete, "reason": "source_byte_limit"}
             versions[path] = stamp

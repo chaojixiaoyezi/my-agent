@@ -333,6 +333,10 @@ def _finish_conversation(cursor):
 
 
 def _exists(path):
+    from ..user_space import kept_files
+
+    if kept_files.active_ref(path) is not None:
+        return kept_files.exists(path)
     try:
         path.lstat()
         return True

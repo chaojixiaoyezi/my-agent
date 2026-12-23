@@ -251,6 +251,22 @@ LEDGER_ARCHIVE_DIR = ".ledger_archive"
 # 函数用途: 将已确认可归档的单个账本文件及锁移入归档目录，返回是否成功。
 def archive_ledger_file(src: Path, archive_dir: Path) -> bool:
     """把单个账本文件(及其 .lock)移入归档目录;文件已被并发清走则视为成功(幂等)。"""
+    from ..user_space import kept_files
+
+    if kept_files.active_ref(src) is not None:
+        try:
+            raw = kept_files.read(src)
+        except FileNotFoundError:  # absent: concurrently archived kept record is idempotent
+            return True
+        except OSError:  # keep: 归档读失败返回 False 让调用方保留原记录不误删
+            return False
+        try:
+            fs.ensure_private_dir(archive_dir)
+            (archive_dir / src.name).write_bytes(raw)
+            kept_files.remove(src, missing_ok=True)
+        except OSError:  # keep: 归档写失败返回 False 让调用方保留库内原记录
+            return False
+        return True
     try:
         archive_dir.mkdir(parents=True, exist_ok=True)
         src.rename(archive_dir / src.name)
@@ -282,13 +298,40 @@ def archive_ledger_file(src: Path, archive_dir: Path) -> bool:
     return True
 
 
+def kept_read_active(path: Path) -> bool:
+    from ..user_space import kept_files
+    from ..user_space.kept_file_families import resolve_kept_path
+
+    resolved = resolve_kept_path(path)
+    if resolved is None or not os.path.isdir(resolved.root):
+        return False
+    return kept_files.active_ref(path) is not None
+
+
+def kept_dir_read_active(directory: Path) -> bool:
+    from ..user_space import kept_files
+    from ..user_space.kept_file_families import resolve_kept_dir_ref
+
+    resolved = resolve_kept_dir_ref(directory)
+    if resolved is None or not os.path.isdir(resolved.root):
+        return False
+    return kept_files.active_dir(directory) is not None
+
+
 # LLM: 原 JSON 对象读取与坏账报告统一入口，缺失文件仍为空，损坏不能被当作不存在。
 # 函数用途: 只读线程或目标 JSON，返回原上下文和路径错误，不初始化目录。
 def read_json_object_report(
     path: Path, *, context: str
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    from ..user_space import kept_files
+
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        raw_text = (
+            kept_files.read(path).decode("utf-8")
+            if kept_read_active(path)
+            else path.read_text(encoding="utf-8")
+        )
+        payload = json.loads(raw_text)
         if not isinstance(payload, dict):
             raise DataCorruptionError(f"{path.name} is {type(payload).__name__}, expected object")
         return payload, None

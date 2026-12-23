@@ -148,14 +148,22 @@ def _state_path_exists(home, parts: tuple[str, ...]) -> bool:
 # LLM: 只有回收站和线程叶均明确不存在才返回 purged；坏行、链接父级与其他读取错误均保护对象。
 # 函数用途: 区分退休线程的等待、清除、恢复与未知状态。
 def retired_thread_state(home, row: dict) -> str:
+    from ..user_space import kept_files
+
     try:
         _validate_row(row)
         trash = _relative_parts(row["trash_container"])
         conversation = _relative_parts(row["conversation_root"])
         if _state_path_exists(home, trash):
             return "waiting"
-        if _state_path_exists(home, (*conversation, "threads", row["thread_id"] + ".json")):
+        thread_rel = (*conversation, "threads", row["thread_id"] + ".json")
+        if _state_path_exists(home, thread_rel):
             return "restored"
+        owner_dir = Path(home.owner_home_dir)
+        thread_candidate = owner_dir.joinpath(*thread_rel)
+        if os.path.isdir(owner_dir) and kept_files.active_ref(thread_candidate) is not None:
+            if kept_files.exists(thread_candidate):
+                return "restored"
     except (OSError, ValueError, TypeError):
         return "unknown"
     return "purged"

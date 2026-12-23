@@ -38,6 +38,33 @@ RUNTIME_RECORD_MAX_BYTES = 4 * 1024 * 1024
 def runtime_rows(home, directory, *, after=0, with_position=False):
     """逐条读取原记录。提前停止的调用方负责关闭迭代器。"""
     from ..common.nofollow_fs import open_directory_beneath
+    from ..user_space import kept_files
+
+    if kept_files.active_dir(directory) is not None:
+        remaining = RUNTIME_SCAN_MAX_BYTES
+        deadline = time.monotonic() + RUNTIME_SCAN_MAX_SECONDS
+        try:
+            for position, name in enumerate(kept_files.listing(directory, "*.json"), 1):
+                if time.monotonic() >= deadline:
+                    raise HostAPIError("STORE_UNAVAILABLE", 503, message=
+                                       "运行目录观察超时，请等待宿主完成当前记录整理后重试。")
+                if position <= after:
+                    continue
+                try:
+                    raw = kept_files.read(directory / name)
+                except FileNotFoundError:  # absent: concurrently removed kept runtime record
+                    continue
+                if len(raw) > min(remaining, RUNTIME_RECORD_MAX_BYTES):
+                    raise ValueError("kept runtime record exceeds scan byte budget")
+                remaining -= len(raw)
+                row = strict_json(raw, RUNTIME_RECORD_MAX_BYTES)
+                yield (position, row) if with_position else row
+        except HostAPIError:
+            raise
+        except (OSError, ValueError, TypeError) as exc:
+            raise HostAPIError("STORE_UNAVAILABLE", 503, message=
+                               f"运行记录超限或无法验证（{type(exc).__name__}），请核验宿主记录后重试。") from exc
+        return
 
     relative = directory.relative_to(home.root)
     try:

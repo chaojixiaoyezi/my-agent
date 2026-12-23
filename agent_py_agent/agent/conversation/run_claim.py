@@ -478,6 +478,13 @@ def _adjust_user_input_turns(key: str, delta: int) -> None:
 # 函数用途: 保持心跳直到本轮退出；恢复专属车道由请求终态释放，避免返回结果后被抢先续跑。
 @contextmanager
 def _held_conversation_run_lane(request: ConversationRunLaneRequest) -> Iterator[dict]:
+    from .store_threads import (
+        coalesced_thread_closeout_tx,
+        enter_thread_turn_lane,
+        exit_thread_turn_lane,
+        flush_thread_overlay,
+    )
+
     claim = _acquire_conversation_run_claim(request)
     claim_id = str(claim.get("claim_id") or "")
     heartbeat = ConversationRunClaimHeartbeat(
@@ -490,6 +497,7 @@ def _held_conversation_run_lane(request: ConversationRunLaneRequest) -> Iterator
         }
     )
     heartbeat.start()
+    enter_thread_turn_lane(request.store, request.thread_id)
     status = "finished"
     error: BaseException | None = None
     try:
@@ -503,24 +511,27 @@ def _held_conversation_run_lane(request: ConversationRunLaneRequest) -> Iterator
         raise
     finally:
         heartbeat.stop()
-        if request.recover_same_task_only:
-            # Future 结果与退出是不同事实。子调用实际仍可能运行时保留原 claim。
-            if error is None or not (
-                isinstance(error, (BoundedCallStillRunningError, ToolWriteContextUnavailable))
-                or request_resource_exit_unconfirmed(error)
-            ):
-                request.store.claims.mark_lane_exited(request.thread_id, claim_id)
-        else:
-            request.store.claims.finish(
-                {
-                    "thread_id": request.thread_id,
-                    "claim_id": claim_id,
-                    "task_id": request.claim_task_id,
-                    "status": status,
-                    "error": error,
-                    "runtime_facts": dict(request.runtime_facts),
-                }
-            )
+        exit_thread_turn_lane(request.store, request.thread_id)
+        with coalesced_thread_closeout_tx(request.store, request.thread_id):
+            flush_thread_overlay(request.store, request.thread_id)
+            if request.recover_same_task_only:
+                # Future 结果与退出是不同事实。子调用实际仍可能运行时保留原 claim。
+                if error is None or not (
+                    isinstance(error, (BoundedCallStillRunningError, ToolWriteContextUnavailable))
+                    or request_resource_exit_unconfirmed(error)
+                ):
+                    request.store.claims.mark_lane_exited(request.thread_id, claim_id)
+            else:
+                request.store.claims.finish(
+                    {
+                        "thread_id": request.thread_id,
+                        "claim_id": claim_id,
+                        "task_id": request.claim_task_id,
+                        "status": status,
+                        "error": error,
+                        "runtime_facts": dict(request.runtime_facts),
+                    }
+                )
 
 
 # LLM: claim_id 由原执行车道生成；名字仅用于进程内中断注册，不创造第二份执行状态。

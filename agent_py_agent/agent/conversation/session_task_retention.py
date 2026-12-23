@@ -130,36 +130,60 @@ def maintain_session_task_payloads_lane(request) -> dict:
     owner = Path(request.home.owner_home_dir)
     pins = None
     pin_errors = []
+    from ..user_space import kept_files
+
     for index in range(root_index, len(roots)):
         root = roots[index]
         storage = ConversationStorage(root, initialize=False)
         store = SessionTaskStore(storage)
-        parts = (root / "session_tasks").relative_to(owner).parts
+        tasks_dir = root / "session_tasks"
+        parts = tasks_dir.relative_to(owner).parts
+        kept_mode = kept_files.active_dir(tasks_dir) is not None
         while not budget.exhausted(receipt["items"], receipt["bytes"]):
-            try:
-                previous = position
-                name, position, visited, complete = lane_directory_entry(
-                    owner, parts, position, require_dir_fd=os.name != "nt",
-                )
-            except (OSError, ValueError) as exc:
-                receipt["errors"].append({"code": type(exc).__name__, "path": "/".join(parts)})
-                return receipt
+            if kept_mode:
+                after = str(position.get("kept_after") or "") if isinstance(position, dict) else ""
+                remaining_names = [item for item in kept_files.listing(tasks_dir, "*.json") if item > after]
+                if not remaining_names:
+                    name = None
+                    visited = 0
+                    complete = True
+                    position = {}
+                else:
+                    name = remaining_names[0]
+                    visited = 1
+                    complete = False
+                    position = {"kept_after": name}
+            else:
+                try:
+                    previous = position
+                    name, position, visited, complete = lane_directory_entry(
+                        owner, parts, position, require_dir_fd=os.name != "nt",
+                    )
+                except (OSError, ValueError) as exc:
+                    receipt["errors"].append({"code": type(exc).__name__, "path": "/".join(parts)})
+                    return receipt
             receipt["items"] += visited
             receipt["cursor"] = {"root": index, "directory": position, "cycle_generation": generation}
             if complete:
                 break
             if name is None or not name.endswith(".json"):
                 continue
-            path = root / "session_tasks" / name
+            path = tasks_dir / name
             try:
-                info = os.lstat(path)
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                if kept_mode:
+                    item_size = kept_files.stat(path).st_size
+                    is_safe = True
+                else:
+                    info = os.lstat(path)
+                    is_safe = stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                    item_size = info.st_size
+                if not is_safe:
                     reason = "unsafe_file"
-                elif info.st_size > budget.max_bytes - receipt["bytes"]:
+                elif item_size > budget.max_bytes - receipt["bytes"]:
                     receipt["skipped"]["byte_budget"] = receipt["skipped"].get("byte_budget", 0) + 1
                     continue
                 else:
-                    receipt["bytes"] += info.st_size
+                    receipt["bytes"] += item_size
                     report = read_json_file_report(path, context="session_task.retention")
                     if report.load_error or not report.payload:
                         raise ValueError("unreadable session task")
@@ -197,12 +221,21 @@ def maintain_session_task_payloads_lane(request) -> dict:
                                 reason = "pinned"
                             else:
                                 body = store._body_index_path(task.body_dedupe_key) if task.body_dedupe_key else None
-                                body_size = os.lstat(body).st_size if body is not None and body.exists() else 0
+                                body_size = (
+                                    (kept_files.stat(body).st_size if kept_files.exists(body) else 0)
+                                    if (body is not None and kept_mode)
+                                    else (os.lstat(body).st_size if body is not None and body.exists() else 0)
+                                )
                                 changed = request.run_write(lambda task=task: store.retire_payload(
                                     task.task_id, expected_updated_at=task.updated_at, now=request.now))
                                 if changed:
-                                    remaining_body = os.lstat(body).st_size if body is not None and body.exists() else 0
-                                    receipt["freed_bytes"] += max(0, info.st_size - os.lstat(path).st_size + body_size - remaining_body)
+                                    after_size = kept_files.stat(path).st_size if kept_mode else os.lstat(path).st_size
+                                    remaining_body = (
+                                        (kept_files.stat(body).st_size if kept_files.exists(body) else 0)
+                                        if (body is not None and kept_mode)
+                                        else (os.lstat(body).st_size if body is not None and body.exists() else 0)
+                                    )
+                                    receipt["freed_bytes"] += max(0, item_size - after_size + body_size - remaining_body)
                                     receipt["deleted_items"] += 1
                                     continue
                                 reason = "changed_during_scan"

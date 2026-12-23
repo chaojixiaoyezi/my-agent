@@ -606,8 +606,17 @@ def _collect_unsettled_tasks(agent, protected: set[str], budget: RetentionScanBu
 
 
 def _path_stamp(path):
+    from ..user_space import kept_files
+
+    target = Path(path)
+    if kept_files.active_ref(target) is not None:
+        try:
+            st = kept_files.stat(target)
+            return [0, st.revision, stat.S_IFREG | 0o600, st.st_size, st.st_mtime_ns, st.st_mtime_ns]
+        except FileNotFoundError:  # absent: kept file absent returns None stamp
+            return None
     try:
-        info = Path(path).lstat()
+        info = target.lstat()
         return [info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
     except FileNotFoundError:
         return None

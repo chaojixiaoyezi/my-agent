@@ -91,9 +91,19 @@ def _result(authorized, context, data, warnings=()) -> DomainResult:
 # LLM: 所有相对组件从宿主DTO确定，根到叶均no-follow且有界，不写锁、缓存或目录。
 # 函数用途: 安全读取一个当前owner下的正式账文件。
 def _owner_bytes(context: OwnerReadContext, path: Path) -> bytes:
+    from ..user_space import kept_files
+
     home = context.owner_home
     try:
         path.relative_to(home.home_dir)
+        if kept_files.active_ref(path) is not None:
+            try:
+                raw = kept_files.read(path)
+            except FileNotFoundError:  # absent: kept owner record absent returns empty bytes
+                return b""
+            if len(raw) > OBSERVATION_STORE_MAX_BYTES:
+                raise ValueError("kept owner bytes exceed observation limit")
+            return raw
         return read_bytes_beneath(home.root, path.relative_to(home.root).parts,
                                   max_bytes=OBSERVATION_STORE_MAX_BYTES, require_dir_fd=True) or b""
     except (OSError, ValueError, UnicodeError):

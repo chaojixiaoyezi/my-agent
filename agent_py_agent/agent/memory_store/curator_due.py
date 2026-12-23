@@ -130,6 +130,13 @@ def candidate_scan_deadline(state, interval_seconds, *, source_present=False):
 
 def compact_thread_stamp(path):
     """线程 CAS 的原目录更改标记只用于唤醒，消费身份仍以检查点核验为准。"""
+    from pathlib import Path
+
+    from ..user_space import kept_files
+
+    tok = kept_files.change_token(Path(path))
+    if tok is not None:
+        return str(tok)
     try:
         return str(path.stat().st_mtime_ns)
     except OSError:

@@ -49,9 +49,11 @@ class GatewayOperations:
         paths = self.services.resources.paths_for(read)
         for task in tasks:
             self.services.revalidate(authorized)
+            from ..user_space import kept_files
+
             path = context.store.storage.background_claim_path(task.thread_id)
             # 取消标记留在原claim，仅当当前claim属于同一task_id时写入，不以active TaskLink推断有可杀进程或误伤无关任务。
-            if path.exists():
+            if kept_files.exists(path) if kept_files.active_ref(path) is not None else path.exists():
                 update_json_file_atomic(
                     path,
                     lambda row, tid=task.task_id: (

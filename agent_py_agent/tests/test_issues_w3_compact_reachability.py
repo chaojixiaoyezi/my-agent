@@ -31,6 +31,7 @@ from agent_py_agent.agent.user_space.storage_lanes import (
     StorageLaneRequest,
     validate_lane_receipt,
 )
+from agent_py_agent.tests.kept_helpers import drop_kept
 from agent_py_agent.tests.test_compact_scoped_checkpoint import (
     _commit_transcript,
     build_compact_case,
@@ -322,7 +323,7 @@ def test_hold_empty_and_missing_thread_never_mutate(compact_case):
     committed_pair(case)
     hold = maintain_compact_reachability_lane(request_for(home_for(case), hold=True, commit=commit))
     assert hold["deferred_reason"] == "legal_hold" and not commits
-    case.store.threads.storage.thread_path(case.thread_id).unlink()
+    drop_kept(case.store.threads.storage.thread_path(case.thread_id))
     result = maintain_compact_reachability_lane(request_for(home_for(case), commit=commit))
     assert result["skipped"]["thread_record_unavailable"] == 1
     assert result["skipped"]["untracked_trees"] >= 1 and not commits
@@ -340,7 +341,7 @@ def test_retired_thread_requires_positive_journal_and_preserves_lock(compact_cas
     assert retired_segment_path(root, case.thread_id) is not None
     lock = Path(str(ledger) + ".lock")
     home = home_for(case)
-    case.store.threads.storage.thread_path(case.thread_id).unlink()
+    drop_kept(case.store.threads.storage.thread_path(case.thread_id))
     append_retired_thread(
         home,
         thread_id=case.thread_id,
@@ -650,7 +651,7 @@ def test_previous_retirement_cannot_delete_current_waiting_generation(compact_ca
     case = compact_case
     committed_pair(case)
     home = home_for(case)
-    case.store.threads.storage.thread_path(case.thread_id).unlink()
+    drop_kept(case.store.threads.storage.thread_path(case.thread_id))
     append_retired_thread(
         home,
         thread_id=case.thread_id,
@@ -742,7 +743,7 @@ def test_large_physical_retirement_row_is_not_undercharged_or_used_to_delete(com
     packed = retired_segment_path(root, case.thread_id)
     assert packed is not None and packed[0] == 'item'
     home = home_for(case)
-    case.store.threads.storage.thread_path(case.thread_id).unlink()
+    drop_kept(case.store.threads.storage.thread_path(case.thread_id))
     append_retired_thread(
         home,
         thread_id=case.thread_id,
@@ -770,7 +771,7 @@ def test_retired_lookahead_with_one_item_budget_keeps_progress(compact_case):
     case = compact_case
     committed_pair(case)
     home = home_for(case)
-    case.store.threads.storage.thread_path(case.thread_id).unlink()
+    drop_kept(case.store.threads.storage.thread_path(case.thread_id))
     for number, tid in enumerate((case.thread_id, "other-a", "other-b", "other-c")):
         append_retired_thread(
             home,
@@ -803,7 +804,7 @@ def test_retirement_generation_is_rechecked_inside_commit(compact_case):
     packed = retired_segment_path(root, case.thread_id)
     assert packed is not None and packed[0] == 'item'
     home = home_for(case)
-    case.store.threads.storage.thread_path(case.thread_id).unlink()
+    drop_kept(case.store.threads.storage.thread_path(case.thread_id))
     append_retired_thread(
         home,
         thread_id=case.thread_id,

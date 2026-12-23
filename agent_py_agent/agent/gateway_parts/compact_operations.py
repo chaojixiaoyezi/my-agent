@@ -771,17 +771,36 @@ def _compact_snapshot(base_agent, pool, snapshot, cursor, now, *, scoped=False):
                         remaining_bytes -= repair_progress.get('visited_bytes', 0)
                     report['failed'] += bool(errors)
                 continue
-            scan = scans.setdefault(key, DirectoryCursor())
-            while remaining > 0 and time.monotonic() < deadline:
-                remaining -= 1
-                entry = scan.next_entry(store.storage.threads_dir)
-                if entry is None or entry.name.startswith("thread-") and entry.name.endswith(".json"):
+            from ..user_space import kept_files
+
+            if kept_files.active_dir(store.storage.threads_dir) is not None:
+                kept_cursor = scans.get(key)
+                after_name = kept_cursor if isinstance(kept_cursor, str) else ""
+                kept_names = [n for n in kept_files.listing(store.storage.threads_dir, "thread-*.json") if n > after_name]
+                if not kept_names:
+                    scans[key] = ""
+                    continue
+                if remaining <= 0 or time.monotonic() >= deadline:
                     break
+                remaining -= 1
+                picked_name = kept_names[0]
+                scans[key] = picked_name
+                thread_id = Path(picked_name).stem
             else:
-                break
-            if entry is None:
-                continue
-            thread_id = (store.storage.threads_dir / entry.name).stem
+                scan = scans.get(key)
+                if not isinstance(scan, DirectoryCursor):
+                    scan = DirectoryCursor()
+                    scans[key] = scan
+                while remaining > 0 and time.monotonic() < deadline:
+                    remaining -= 1
+                    entry = scan.next_entry(store.storage.threads_dir)
+                    if entry is None or entry.name.startswith("thread-") and entry.name.endswith(".json"):
+                        break
+                else:
+                    break
+                if entry is None:
+                    continue
+                thread_id = (store.storage.threads_dir / entry.name).stem
         checked_keys.add((key, thread_id))
         loader = (
             store.threads.load_report_uncached

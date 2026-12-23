@@ -20,6 +20,7 @@ from ..gateway_parts.io import (
     try_existing_file_transition_at,
 )
 from ..local_storage.cold_segment_engine import file_stamp, unlink_verified_leaf
+from ..user_space import kept_files
 from ..user_space.directory_paging import directory_page
 from . import task_history
 from .run_claim import detached_task_claim_scope_id
@@ -203,6 +204,43 @@ def retire_settled_thread(store, path, found, *, current, owner_root):
     claim, thread = found
     storage, thread_id = store.storage, thread.thread_id
     work = _Retire(owner_root)
+    if kept_files.active_ref(path) is not None:
+        try:
+            with locked_file_transition(path, blocking=False), work.stack:
+                again, error = _read_claim_report(path)
+                if error is not None or again != claim:
+                    return 0
+                hot = storage.message_path(thread_id)
+                plans = []
+                if hot.parent.is_dir():
+                    messages = work.directory(hot.parent)
+                    work.derived(messages, hot)
+                    plans.extend(((messages, hot), (messages, hot.with_name(f".{hot.name}.append-once"))))
+                usage = store.model_usage._path(thread_id)
+                if usage.parent.is_dir():
+                    usage_dir = work.directory(usage.parent)
+                    plans.extend(((usage_dir, usage), (usage_dir, usage.with_name(f".{usage.name}.append-once"))))
+                if storage.threads_dir.is_dir():
+                    threads = work.directory(storage.threads_dir)
+                    plans.append((threads, storage.thread_path(thread_id)))
+                    for binding in thread.channel_bindings:
+                        key = _binding_key(binding.channel, binding.channel_conversation_id, binding.channel_user_id)
+                        plans.append((threads, storage.threads_dir / f".channel-{hashlib.sha256(key.encode()).hexdigest()}"))
+                persona = Path(owner_root) / "persona" / "thread_prefix" / f"{thread_id}.json"
+                if persona.parent.is_dir():
+                    plans.append((work.directory(persona.parent), persona))
+                for directory, data in plans:
+                    work.lock(directory, data)
+                if store.claims._retained_for_cancellation(
+                        path, current=current, retention_seconds=THREAD_SETTLE_GRACE_SECONDS):
+                    return 0
+                work.unlink_all()
+                if kept_files.remove(path, missing_ok=True):
+                    work.removed += 1
+        except (_Busy, BlockingIOError, FileNotFoundError):  # keep: busy or concurrently retired claim stays for next pass
+            pass
+        return work.removed
+
     try:
         with work.stack:
             claims = work.directory(storage.background_claims_dir)
@@ -263,6 +301,14 @@ def _move_claim(store, path, current, retention, write):
 
 
 def _source_bytes(path, *, maximum=8 * 1024 * 1024):
+    if kept_files.active_ref(path) is not None:
+        try:
+            size = kept_files.stat(path).st_size
+        except FileNotFoundError:  # absent: kept record absent counts as 0 bytes
+            return 0
+        if size > maximum:
+            raise ValueError('gc_source_outside_read_budget')
+        return size
     try:
         info = path.lstat()
     except FileNotFoundError:
@@ -437,8 +483,19 @@ def ledger_gc_page(store, *, current, retention_seconds, cursor=None, max_items=
                 state['turn_stock'] = True
             continue
         try:
+            kept_dir_mode = phase in ('claims', 'threads') and kept_files.active_dir(directory) is not None
             if phase == 'threads' and state.get('thread'):
                 names, position, complete = [state['thread']], state.get('scan', {}), state.get('directory_complete', False)
+            elif kept_dir_mode:
+                after = str(state.get('scan', {}).get('kept_after') or '')
+                remaining_names = [item for item in kept_files.listing(directory, '*.json') if item > after]
+                if remaining_names:
+                    names = [remaining_names[0]]
+                    complete = len(remaining_names) == 1
+                    position = {} if complete else {'kept_after': remaining_names[0]}
+                else:
+                    names, position, complete = [], {}, True
+                result['items'] += 1
             else:
                 names, position, complete = directory_page(storage.root, directory.relative_to(storage.root).parts,
                                                            state.get('scan', {}), 1, require_dir_fd=False)
@@ -456,7 +513,8 @@ def ledger_gc_page(store, *, current, retention_seconds, cursor=None, max_items=
                     result['deferred_reason'] = 'budget'
                     return result
                 result['bytes'] += source_cost
-                if phase == 'threads' and name.endswith('.json') and _regular(path):
+                is_regular_item = True if kept_dir_mode else _regular(path)
+                if phase == 'threads' and name.endswith('.json') and is_regular_item:
                     state.update(thread=name, scan=position, directory_complete=complete)
                     loader = (
                         store.threads.load_report_uncached
@@ -488,11 +546,13 @@ def ledger_gc_page(store, *, current, retention_seconds, cursor=None, max_items=
                     for key in ('thread', 'task', 'directory_complete'):
                         state.pop(key, None)
                 elif phase == 'locks':
-                    if (name.endswith('.lock') and _regular(path)
+                    if (name.endswith('.lock') and is_regular_item
                             and current - path.stat().st_mtime >= 86400
-                            and not path.with_name(name[:-5]).exists()):
+                            and not (kept_files.exists(path.with_name(name[:-5]))
+                                     if kept_files.active_ref(path.with_name(name[:-5])) is not None
+                                     else path.with_name(name[:-5]).exists())):
                         result['cleaned_orphan_locks'] += cleanup_orphan_lock_files(_LockWindow(path), now=current, commit_transition=write)
-                elif name.endswith('.json') and _regular(path):
+                elif name.endswith('.json') and is_regular_item:
                     if phase == 'policies':
                         result['archived_policies'] += _move_policy(store, path, current, retention_seconds, write)
                     elif phase == 'claims':

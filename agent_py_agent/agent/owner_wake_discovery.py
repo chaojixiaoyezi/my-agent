@@ -1440,6 +1440,11 @@ def _dir_entries_signature(root: Path, pattern: str) -> tuple[Any, ...]:
 
 def _dir_own_signature(root: Path) -> tuple[int, ...]:
     """目录结构指纹包含链接数，避免粗粒度时钟下新增用户等到TTL才发现。"""
+    from .user_space import kept_files
+
+    tok = kept_files.change_token(root)
+    if tok is not None:
+        return (0, int(tok))
     try:
         return _directory_metadata(root.stat())
     except OSError:

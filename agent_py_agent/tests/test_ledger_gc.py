@@ -91,10 +91,12 @@ def test_w4_thread_orphan_lock_reclaimed_live_sidecar_kept(tmp_path):
     for path in (orphan, live):
         path.write_text("{}", encoding="utf-8")
         os.utime(path, (current - 48 * 3600, current - 48 * 3600))
+    from agent_py_agent.tests.kept_helpers import kept_exists
+
     result = store.gc_stale_ledger_records(now=current)
     assert result["cleaned_orphan_locks"] >= 1
     assert not orphan.exists()
-    assert live.exists() and store.storage.thread_path(thread_id).exists()
+    assert live.exists() and kept_exists(store.storage.thread_path(thread_id))
 
 
 def test_disabled_policy_archived_after_retention(tmp_path):

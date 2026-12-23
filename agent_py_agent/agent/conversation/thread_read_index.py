@@ -10,6 +10,7 @@ from .session_list_index import (
     _is_readonly_fallback_sqlite_error,
     _record_probe_repair_hints,
     _resolve_root_path,
+    _source_size,
     _stamp,
 )
 
@@ -49,7 +50,7 @@ class ThreadReadIndex(SessionListIndex):
 
     def _oversize(self, path):
         try:
-            size = path.lstat().st_size
+            size = _source_size(path)
         except FileNotFoundError:
             return None
         if size > 1024 * 1024:
@@ -353,17 +354,22 @@ def maintain_thread_index_lane(request):
         import os
 
         from ..common.nofollow_fs import NoFollowPathError, open_directory_beneath
+        from ..user_space import kept_files
         state["root"] = root
+        has_kept_threads = kept_files.active_dir(owner / root / "threads") is not None
+        descriptor = None
         try:
             descriptor = open_directory_beneath(owner, Path(root).parts, require_dir_fd=False)
         except (FileNotFoundError, NotADirectoryError):
-            state.pop("root", None)
+            if not has_kept_threads:
+                state.pop("root", None)
         except NoFollowPathError as exc:
             return skip_refused(root, exc)
         except OSError as exc:
             return defer(exc, side_effects="not_started")
-        else:
-            os.close(descriptor)
+        if descriptor is not None or has_kept_threads:
+            if descriptor is not None:
+                os.close(descriptor)
             threads = ThreadStore(ConversationStorage(owner / root, initialize=False))
             try:
                 outcome = request.run_write(lambda: ThreadReadIndex(threads).maintain(budget=budget))

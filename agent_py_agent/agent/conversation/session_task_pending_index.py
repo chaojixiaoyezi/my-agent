@@ -4,7 +4,12 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 
-from .session_list_index import SessionListIndex, _is_readonly_fallback_sqlite_error, _stamp
+from .session_list_index import (
+    SessionListIndex,
+    _is_readonly_fallback_sqlite_error,
+    _source_exists,
+    _stamp,
+)
 
 
 class LearningDebtShapeError(ValueError):
@@ -170,7 +175,7 @@ class SessionTaskPendingIndex(SessionListIndex):
     # 函数用途: 在提交和回填时同步一条学习责任引用。
     def _record(self, conn, path, generation):
         relative = str(path.relative_to(self.root))
-        if not path.exists():
+        if not _source_exists(path):
             conn.execute("DELETE FROM entries WHERE path=?", (relative,))
             conn.execute("DELETE FROM task_references WHERE path=?", (relative,))
             return

@@ -707,8 +707,14 @@ class SubAgentBaseService:
             if callable(getattr(thread_storage, "thread_path", None))
             else None
         )
+        from ...user_space import kept_files
+
         if isinstance(thread_path, Path):
-            had_thread = os.path.lexists(thread_path)
+            had_thread = (
+                kept_files.exists(thread_path)
+                if kept_files.active_ref(thread_path) is not None
+                else os.path.lexists(thread_path)
+            )
         elif callable(getattr(threads, "load", None)):
             had_thread = threads.load(thread_id) is not None
         else:
@@ -791,12 +797,20 @@ class SubAgentBaseService:
             from ...common.json_io import locked_json_path
             from ...common.nofollow_fs import unlink_file_beneath
             from ...conversation.store_io import read_json_object_report
-            from ...conversation.store_threads import _drop_cached_thread
+            from ...conversation.store_threads import _drop_cached_thread, _drop_thread_overlay
             from ...conversation.thread_read_index import publish_thread
+            from ...user_space import kept_files
 
-            transition = thread_path.with_name(f".{thread_path.name}.agent-thread")
+            kept_transition = threads_dir / "transitions" / f"agent-{thread_id}.transition"
+            transition = (
+                kept_transition
+                if kept_files.will_use_kept(kept_transition)
+                else thread_path.with_name(f".{thread_path.name}.agent-thread")
+            )
             with locked_json_path(transition), locked_json_path(thread_path):
-                if os.path.lexists(thread_path):
+                is_kept_thread = kept_files.active_ref(thread_path) is not None
+                present = kept_files.exists(thread_path) if is_kept_thread else os.path.lexists(thread_path)
+                if present:
                     payload, read_error = read_json_object_report(
                         thread_path,
                         context="conversation.agent_thread.rollback",
@@ -814,7 +828,11 @@ class SubAgentBaseService:
                         raise RuntimeError(
                             f"refusing to rollback thread {thread_id}: unexpected owner/binding state"
                         )
-                    unlink_file_beneath(threads_dir, (thread_path.name,))
+                    if is_kept_thread:
+                        kept_files.remove(thread_path, missing_ok=True)
+                    else:
+                        unlink_file_beneath(threads_dir, (thread_path.name,))
+            _drop_thread_overlay(thread_path)
             _drop_cached_thread(thread_path)
             publish_thread(threads, thread_path)
 

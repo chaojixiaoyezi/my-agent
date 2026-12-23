@@ -239,6 +239,13 @@ def execute_retention_plan(
 # LLM: 只lstat不跟随链接，任何读取失败按未知（None）处理，绝不据此扩大登记；仅供删除成功后的差分登记。
 # 函数用途: 返回动作执行前目标路径的(名字, inode)身份。
 def _member_identity(path):
+    from ..user_space import kept_files
+
+    if kept_files.active_ref(path) is not None:
+        try:
+            return path.name, kept_files.stat(path).revision
+        except OSError:  # absent: kept_files 记录缺失或不可读时返回未知身份
+            return None
     try:
         return path.name, path.lstat().st_ino
     except OSError:
@@ -1099,7 +1106,10 @@ def _trash_conversation(
     pins=None,
     wake_indexes: dict[Path, _WakeFamilyIndex] | None = None,
 ) -> MemoryRetentionAction:
-    if not action.path.exists():
+    from ..user_space import kept_files
+
+    action_is_kept = kept_files.active_ref(action.path) is not None
+    if not (kept_files.exists(action.path) if action_is_kept else action.path.exists()):
         return replace(action, status="missing")
     root = action.path.parent.parent
     if action.path.parent.name != "threads" or action.path.name != f"{action.record_id}.json":
@@ -1109,9 +1119,14 @@ def _trash_conversation(
         locks.enter_context(locked_json_path(messages))
         locks.enter_context(locked_file_transition(action.path))
         try:
-            payload = json.loads(action.path.read_text(encoding="utf-8"))
+            raw_thread = (
+                kept_files.read(action.path).decode("utf-8")
+                if action_is_kept
+                else action.path.read_text(encoding="utf-8")
+            )
+            payload = json.loads(raw_thread)
             thread = ConversationThread.from_dict(payload)
-        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
             return replace(action, status="state_changed")
         if (
             thread.thread_id != action.record_id
@@ -1179,12 +1194,31 @@ def _trash_conversation(
         destination = _validated_destination(home, action)
         payload_root = destination / "payload"
         moved: list[tuple[Path, Path]] = []
+        moved_kept: list[tuple[Path, Path, bytes, int]] = []
         _begin_trash(destination, action=action, payload=payload_root, now=now)
         try:
             fingerprints = {}
-            if (not _fingerprint_matches(action.authority_fingerprint, file_fingerprint(action.path))
-                    or not _fingerprint_matches(action.source_fingerprint,
-                        paths_fingerprint(action.related_paths, member_fingerprints=fingerprints))
+            auth_fp = file_fingerprint(action.path)
+            if action_is_kept and not valid_fingerprint(auth_fp):
+                auth_fp = hashlib.sha256(kept_files.read(action.path)).hexdigest()
+            source_fp = paths_fingerprint(action.related_paths, member_fingerprints=fingerprints)
+            if not valid_fingerprint(source_fp) and any(kept_files.active_ref(p) is not None for p in action.related_paths):
+                fingerprints.clear()
+                mat = []
+                for item_path in sorted(action.related_paths, key=str):
+                    if kept_files.active_ref(item_path) is not None:
+                        item_digest = hashlib.sha256(kept_files.read(item_path)).hexdigest()
+                    else:
+                        item_digest = file_fingerprint(item_path)
+                    if not valid_fingerprint(item_digest):
+                        source_fp = "unreadable"
+                        break
+                    fingerprints[item_path] = item_digest
+                    mat.append(f"{item_path}:{item_digest}")
+                else:
+                    source_fp = hashlib.sha256("\n".join(mat).encode("utf-8")).hexdigest()
+            if (not _fingerprint_matches(action.authority_fingerprint, auth_fp)
+                    or not _fingerprint_matches(action.source_fingerprint, source_fp)
                     or not conversation_extraction_proof_current(home, config, action, root, thread,
                                                                   budget=scan_budget, pins=pins)):
                 raise _ConversationProofChanged
@@ -1195,8 +1229,26 @@ def _trash_conversation(
                 relative = source.relative_to(root)
                 target = payload_root / relative
                 ensure_private_dir(target.parent)
-                _move_retention_payload(source, target)
-                moved.append((source, target))
+                if kept_files.active_ref(source) is not None:
+                    found_kept = kept_files.read_with_stat(source)
+                    if found_kept is None:
+                        raise FileNotFoundError(source)
+                    raw_kept, st_kept = found_kept
+                    write_private_text_file_atomic_unlocked(target, raw_kept.decode("utf-8"))
+                    os.utime(target, ns=(st_kept.st_mtime_ns, st_kept.st_mtime_ns))
+                    kept_files.remove(source)
+                    moved_kept.append((source, target, raw_kept, st_kept.st_mtime_ns))
+                    if source == action.path:
+                        from ..conversation.store_layout import ConversationStorage
+                        from ..conversation.store_threads import ThreadStore, _drop_cached_thread, _drop_thread_overlay
+                        from ..conversation.thread_read_index import publish_thread
+
+                        _drop_thread_overlay(source)
+                        _drop_cached_thread(source)
+                        publish_thread(ThreadStore(ConversationStorage(root, initialize=False)), source)
+                else:
+                    _move_retention_payload(source, target)
+                    moved.append((source, target))
             index_update_pending = True
             _remove_conversation_index(bindings_path, thread.thread_id, removed_bindings)
             _remove_conversation_index(latest_path, thread.thread_id, removed_latest)
@@ -1206,6 +1258,14 @@ def _trash_conversation(
                           members=members)
         except Exception as exc:
             restored = _rollback_retention_moves(moved)
+            for source, target, raw_kept, mtime_ns in reversed(moved_kept):
+                try:
+                    if not kept_files.exists(source):
+                        kept_files.write(source, raw_kept, mtime_ns=mtime_ns)
+                    if target.exists():
+                        target.unlink()
+                except (OSError, sqlite3.Error):  # keep: 回滚恢复失败标记 restored=False 进入显式恢复状态
+                    restored = False
             restored = restored and not index_update_pending
             for index_path, removed in ((bindings_path, removed_bindings), (latest_path, removed_latest)):
                 try:
@@ -1291,18 +1351,40 @@ def _restore_curator_conversation(home, action, pins, *, config):
         if intent is None:
             meta["restore"] = {"action_id": action.action_id, "members": members}
             write_private_json_file_atomic(tombstone, meta)
+        from ..user_space import kept_files
+
         moved = []
+        moved_kept_restore: list[tuple[Path, Path, bytes, int]] = []
         try:
             for source, target in transfers:
-                ensure_private_dir(target.parent)
                 if file_fingerprint(target) != "missing":
                     raise _restore_unresolved(f"destination appeared at {target.relative_to(root)}")
-                _move_retention_payload(source, target)
-                moved.append((source, target))
+                if kept_files.active_ref(target) is not None:
+                    raw_source = source.read_bytes()
+                    st_source = source.stat(follow_symlinks=False)
+                    kept_files.write(target, raw_source, mtime_ns=st_source.st_mtime_ns)
+                    source.unlink()
+                    moved_kept_restore.append((source, target, raw_source, st_source.st_mtime_ns))
+                    if target == root / thread:
+                        from ..conversation.store_layout import ConversationStorage
+                        from ..conversation.store_threads import ThreadStore, _drop_cached_thread
+                        from ..conversation.thread_read_index import publish_thread
+
+                        _drop_cached_thread(target)
+                        publish_thread(ThreadStore(ConversationStorage(root, initialize=False)), target)
+                else:
+                    ensure_private_dir(target.parent)
+                    _move_retention_payload(source, target)
+                    moved.append((source, target))
         except Exception:
             # A move can raise after publishing metadata. Never undo its prerequisites.
             if file_fingerprint(root / thread) == "missing":
                 _rollback_retention_moves(moved)
+                for source, target, raw_source, mtime_ns in reversed(moved_kept_restore):
+                    ensure_private_dir(source.parent)
+                    write_private_text_file_atomic_unlocked(source, raw_source.decode("utf-8"))
+                    os.utime(source, ns=(mtime_ns, mtime_ns))
+                    kept_files.remove(target)
             raise
 
         # Keep the intent until all canonical files are verified and trash cleanup is done.
@@ -1330,12 +1412,19 @@ def _restore_unresolved(reason):
 
 
 def _legacy_restore_members(payload, root, thread_path, started):
+    from ..user_space import kept_files
+
     source = payload / thread_path
     if file_fingerprint(source) == "missing" and started:
         source = root / thread_path
     if not valid_fingerprint(file_fingerprint(source)):
         raise _restore_unresolved("thread metadata is unavailable")
-    thread = ConversationThread.from_dict(json.loads(source.read_text(encoding="utf-8")))
+    raw_thread = (
+        kept_files.read(source).decode("utf-8")
+        if kept_files.active_ref(source) is not None
+        else source.read_text(encoding="utf-8")
+    )
+    thread = ConversationThread.from_dict(json.loads(raw_thread))
     if thread.thread_id != thread_path.stem:
         raise _restore_unresolved("thread metadata belongs to another thread")
     trashed, errors = _conversation_related_paths(payload, thread)

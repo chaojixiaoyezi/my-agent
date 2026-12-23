@@ -1347,12 +1347,30 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 break
             parent = parent.parent
         for parent in reversed(pending):
-            if not stat.S_ISDIR(parent.stat(follow_symlinks=False).st_mode):
+            try:
+                parent_mode = parent.stat(follow_symlinks=False).st_mode
+            except FileNotFoundError:
+                from ..user_space import kept_files
+                if kept_files.active_ref(path) is not None or kept_files.active_dir(path) is not None:
+                    continue
+                raise
+            if not stat.S_ISDIR(parent_mode):
                 raise OSError(22, "unsafe pin source ancestor", str(parent))
             if confirmed is not None:
                 confirmed.add(parent)
 
     def _stamp(self, path):
+        from ..user_space import kept_files
+
+        if kept_files.active_ref(path) is not None:
+            try:
+                st = kept_files.stat(path)
+            except FileNotFoundError:  # absent: kept_files 中记录不存在时返回 None 代次
+                return None
+            return (0, st.revision, stat.S_IFREG, st.st_size, 0, 0)
+        if kept_files.active_dir(path) is not None:
+            tok = int(kept_files.change_token(path) or 0)
+            return (0, 1, stat.S_IFDIR, tok, 0, 0)
         try:
             info = path.stat(follow_symlinks=False)
             if stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
@@ -1409,6 +1427,33 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 self.source_children.pop(path.parent, None)
 
     def _chunks(self, path, *, required=False, verifying=False, bind_stamp=None):
+        from ..user_space import kept_files
+
+        if kept_files.active_ref(path) is not None:
+            try:
+                self._check_parents(path)
+            except FileNotFoundError:
+                self._remember(path, None, None)
+                if required:
+                    raise
+                return
+            found = kept_files.read_with_stat(path)
+            if found is None:
+                self._remember(path, None, None)
+                if required:
+                    raise FileNotFoundError(2, "pin source missing", str(path))
+                return
+            raw, st = found
+            stamp = (0, st.revision, stat.S_IFREG, st.st_size, 0, 0)
+            if bind_stamp is not None:
+                bind_stamp(stamp)
+            self.budget.charge(size=len(raw))
+            self._remember_file_position(path, verifying, stamp, len(raw), complete=True)
+            yield raw
+            self._remember(path, stamp, hashlib.sha256(raw).digest())
+            if verifying:
+                self._remember_scope(path, "settled")
+            return
         try:
             self._check_parents(path)
         except FileNotFoundError:
@@ -1749,9 +1794,47 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         return max(1, min(RETENTION_SCAN_SLICE_ENTRIES, self.budget.max_entries - self.budget.entries))
 
     def _directory_members(self, path, stamp, *, verifying=False):
+        from ..user_space import kept_files
         from ..user_space.directory_paging import _native_directory_supported, directory_page
 
         filtered = path != self.workspace_inventory and self._filter_inventory(path)
+        if kept_files.active_dir(path) is not None:
+            pattern = "*.json" if path in self.thread_directories else "*"
+            after_name = ""
+            seen = 0
+            while True:
+                self._check_parents(path)
+                if self._stamp(path) != stamp:
+                    raise _PinReadChanged(11, "pin directory changed", str(path))
+                limit = self._directory_page_limit()
+                page_names = [name for name in kept_files.listing(path, pattern) if name > after_name][:limit + 1]
+                complete = len(page_names) <= limit
+                names = page_names[:limit]
+                if self._stamp(path) != stamp:
+                    raise _PinReadChanged(11, "pin directory changed", str(path))
+                for name in names:
+                    if filtered and path / name not in self.pin_ancestors:
+                        continue
+                    try:
+                        st = kept_files.stat(path / name)
+                    except FileNotFoundError as exc:
+                        raise _PinReadChanged(11, "pin directory member disappeared", str(path / name)) from exc
+                    member = SimpleNamespace(
+                        st_dev=0,
+                        st_ino=st.revision,
+                        st_mode=stat.S_IFREG | 0o600,
+                        st_nlink=1,
+                        st_size=st.st_size,
+                        st_mtime_ns=0,
+                        st_ctime_ns=0,
+                    )
+                    yield name, member
+                seen += len(names)
+                self._remember_directory_position(path, verifying, seen, complete=complete)
+                yield None, None
+                if complete:
+                    return
+                after_name = names[-1]
         if _native_directory_supported():
             cursor, complete = {}, False
             seen = 0
@@ -2080,6 +2163,15 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             paths = (tuple(base / "work/state.json" for base in unit.primary) if unit.kind == "task"
                      else dict.fromkeys((*unit.primary, *unit.observed)))
             for path in paths:
+                from ..user_space import kept_files
+                if kept_files.active_ref(path) is not None:
+                    try:
+                        st = kept_files.stat(path)
+                    except FileNotFoundError:  # absent: kept_files 中热源已删除时按缺失跳过
+                        continue
+                    newest = max(newest, st.st_mtime_ns)
+                    yield 1
+                    continue
                 try:
                     info = path.stat(follow_symlinks=False)
                 except (FileNotFoundError, NotADirectoryError):
@@ -2334,6 +2426,18 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
     #   实际字节计入本片预算。只供接受自产变化使用；缺失返回(None, None, None)，由调用方决定是否登记。
     # 函数用途: 同步读取一个有界来源的完整字节，返回读前代次、正文与post作用域。
     def _read_now(self, path, limit):
+        from ..user_space import kept_files
+
+        if kept_files.active_ref(path) is not None:
+            self._check_parents(path)
+            found = kept_files.read_with_stat(path)
+            if found is None:
+                return None, None, None
+            raw, st = found
+            if st.st_size > limit:
+                raise OSError(27, "pin source exceeds the synchronous read bound", str(path))
+            self.budget.charge(size=len(raw))
+            return (0, st.revision, stat.S_IFREG, st.st_size, 0, 0), raw, "settled"
         self._check_parents(path)
         stamp = self._stamp(path)
         if stamp is None:
@@ -4789,6 +4893,59 @@ def _subagent_scratch_actions(
     return actions
 
 
+def _kept_budgeted_thread_paths(context: _RetentionScanContext, threads_dir: Path, key: str):
+    from ..user_space import kept_files
+
+    budget = context.scan_budget
+    cursor = context.scan_cursor.get(key)
+    after = cursor.get("after", "") if isinstance(cursor, dict) else ""
+    if not isinstance(after, str):
+        after = ""
+    limit = min(RETENTION_SCAN_SLICE_ENTRIES, max(0, budget.max_entries - budget.entries))
+    if budget.exhausted():
+        context.scan_partial = True
+        context.scan_cursor[key] = (
+            cursor if isinstance(cursor, dict) and cursor.get("retry") is not True else {"after": after}
+        )
+        return
+    cached = cursor.get("window") if isinstance(cursor, dict) else None
+    valid_cache = (
+        isinstance(cached, list)
+        and 0 < len(cached) <= RETENTION_SCAN_SLICE_ENTRIES + 1
+        and type(cursor.get("window_complete")) is bool
+        and all(
+            isinstance(name, str)
+            and name > after
+            and not Path(name).is_absolute()
+            and ".." not in Path(name).parts
+            and Path(name).name == name
+            for name in cached
+        )
+    )
+    if valid_cache:
+        selected = sorted(set(cached))
+    else:
+        selected = [name for name in kept_files.listing(threads_dir, "*.json") if name > after][:limit + 1]
+    complete_window = cursor["window_complete"] if valid_cache else len(selected) <= limit
+    for index, name in enumerate(selected[:limit]):
+        if budget.exhausted():
+            context.scan_partial = True
+            context.scan_cursor[key] = {
+                "after": after,
+                "window": selected[index:],
+                "window_complete": complete_window,
+            }
+            return
+        budget.charge(entries=1)
+        after = name
+        yield threads_dir / name
+    if complete_window:
+        context.scan_cursor.pop(key, None)
+    else:
+        context.scan_partial = True
+        context.scan_cursor[key] = {"after": after}
+
+
 # LLM: 原文按thread整体处理；绑定、索引未知及活跃/法律保留均保护，子代理快路须精确投影正面证明。
 # 函数用途: 规划超过 conversation_days 的完整会话及其 thread-scoped 附属文件移入回收站。
 def _conversation_actions(
@@ -4801,6 +4958,8 @@ def _conversation_actions(
     errors: list[MemoryRetentionError],
     context: _RetentionScanContext | None = None,
 ) -> list[MemoryRetentionAction]:
+    from ..user_space import kept_files
+
     if policy.conversation_days <= 0:
         return []
     cutoff = now.timestamp() - policy.conversation_days * _DAY_SECONDS
@@ -4812,8 +4971,16 @@ def _conversation_actions(
                 context.scan_partial = True
                 context.scan_cursor[_scan_cursor_key(home, "conversation", root)] = {"after": "", "retry": True}
             continue
-        paths = (sorted((root / "threads").glob("*.json")) if context is None or context.scan_budget is None else
-                 _budgeted_scan_paths(context, root / "threads", _scan_cursor_key(home, "conversation", root)))
+        threads_dir = root / "threads"
+        if kept_files.active_dir(threads_dir) is not None:
+            paths = (
+                [threads_dir / name for name in kept_files.listing(threads_dir, "*.json")]
+                if context is None or context.scan_budget is None
+                else _kept_budgeted_thread_paths(context, threads_dir, _scan_cursor_key(home, "conversation", root))
+            )
+        else:
+            paths = (sorted(threads_dir.glob("*.json")) if context is None or context.scan_budget is None else
+                     _budgeted_scan_paths(context, threads_dir, _scan_cursor_key(home, "conversation", root)))
         wake_index = _WakeFamilyIndex(root / "wake_queue")
         for thread_path in paths:
             report = read_json_object_report(
@@ -5195,12 +5362,18 @@ def _conversation_candidates(
 
 
 def _present_conversation_paths(candidates: set[Path]) -> tuple[Path, ...]:
+    from ..user_space import kept_files
+
     return tuple(
         sorted(
             {
                 path.resolve(strict=False)
                 for path in candidates
-                if path.exists() and path.is_file() and not path.is_symlink()
+                if (
+                    kept_files.exists(path)
+                    if kept_files.active_ref(path) is not None
+                    else (path.exists() and path.is_file() and not path.is_symlink())
+                )
             },
             key=str,
         )
@@ -5772,6 +5945,15 @@ def _sqlite_member_identity(path: Path) -> str | None:
 
 
 def file_fingerprint(path: Path) -> str:
+    from ..user_space import kept_files
+
+    if kept_files.active_ref(path) is not None:
+        try:
+            return hashlib.sha256(kept_files.read(path)).hexdigest()
+        except FileNotFoundError:  # absent: kept_files 中记录不存在时返回 missing 指纹
+            return "missing"
+        except OSError:
+            return "unreadable"
     observed = _transcript_sqlite_fingerprint(path)
     if observed is not None:
         return observed
