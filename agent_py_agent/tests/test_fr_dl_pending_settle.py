@@ -22,11 +22,13 @@ from agent_py_agent.agent.delivery import (
     DeliveryService,
     ReplyEnvelope,
 )
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.storage_lanes import (
     StorageLaneBudget,
     StorageLaneRequest,
     resolve_storage_lane,
 )
+from agent_py_agent.tests.kept_helpers import kept_bytes, kept_exists, kept_mtime_ns
 
 REJECTED = 'DELIVERY_RECIPIENT_REJECTED'
 EXPIRED = 'DELIVERY_OUTCOME_UNKNOWN_EXPIRED'
@@ -111,7 +113,7 @@ def test_settle_both_reasons_original_key_never_calls_sender_and_reclaim_only_af
         assert receipt and receipt['disposition'] == 'discarded' and receipt['reason'] == reason
         assert receipt['reason_message'] and receipt['sent_at'] == now
         assert receipt['component_receipts'] == row.dispatch['component_receipts']
-        assert not case.store._pending_path(row.stable_id).exists()
+        assert not kept_exists(case.store._pending_path(row.stable_id))
         assert reenter(case, row.stable_id.removeprefix('host-delivery:'), monkeypatch).delivery_status == 'unknown'
     assert case.calls == []
     clock[0] += 7 * DAY - 1
@@ -192,10 +194,10 @@ def test_protects_unchanged_pending_bytes_and_original_claim(tmp_path, case_id):
     row = replace(row, dispatch=marker, **changes)
     case.store.put_if_absent(row)
     path = case.store._pending_path(row.stable_id)
-    before = path.read_bytes()
+    before = kept_bytes(path)
     for _ in range(4):
         tick(case, now)
-    assert path.read_bytes() == before
+    assert kept_bytes(path) == before
     assert not case.store.was_sent(row.stable_id)
 
 
@@ -205,10 +207,10 @@ def test_prior_sent_proof_is_not_reclassified(tmp_path):
     row = example('prior', now)
     case.store.put_if_absent(row)
     case.store.mark_sent(row)
-    before = case.store._sent_path(row.stable_id).read_bytes()
+    before = kept_bytes(case.store._sent_path(row.stable_id))
     for _ in range(4):
         tick(case, now)
-    assert case.store._sent_path(row.stable_id).read_bytes() == before
+    assert kept_bytes(case.store._sent_path(row.stable_id)) == before
     assert case.store.terminal_receipt(row.stable_id)['disposition'] == 'sent'
 
 
@@ -247,7 +249,6 @@ def test_receipt_written_before_interruption_is_resumed_without_rewriting_it(tmp
     now = time.time()
     case = fixture(tmp_path, 'local')
     row = example('interrupted', now)
-    case.store.put_if_absent(row)
     original = settlement._matching_receipt
     failed = [False]
 
@@ -258,20 +259,26 @@ def test_receipt_written_before_interruption_is_resumed_without_rewriting_it(tmp
             raise OSError('synthetic interruption after receipt publication')
         return observed
 
-    monkeypatch.setattr(settlement, '_matching_receipt', interrupted)
-    for _ in range(8):
-        tick(case, now)
-        if failed[0]:
-            break
-    assert failed[0]
-    path = case.store._sent_path(row.stable_id)
-    proof = path.read_bytes(), path.stat().st_mtime_ns
-    assert case.store._pending_path(row.stable_id).is_file()
+    # 老进程在回执落盘、移除待发之前中断；第一次打开新库时两份旧文件必须都还在。
+    kept_files.close_connections(case.home.owner_home_dir, scope='user')
+    with kept_files.writable_process_scope(False):
+        case.store.put_if_absent(row)
+        monkeypatch.setattr(settlement, '_matching_receipt', interrupted)
+        for _ in range(8):
+            tick(case, now)
+            if failed[0]:
+                break
+        assert failed[0]
+        path = case.store._sent_path(row.stable_id)
+        proof = path.read_bytes(), path.stat().st_mtime_ns
+        assert case.store._pending_path(row.stable_id).is_file()
+    case.store.close()
+    case.store = GatewayReplyDeliveryStore(case.root)
     case.cursor = {}  # previous tick did not publish its cursor at the simulated restart
     for _ in range(9):
         tick(case, now + 5)
-    assert not case.store._pending_path(row.stable_id).exists()
-    assert (path.read_bytes(), path.stat().st_mtime_ns) == proof
+    assert not kept_exists(case.store._pending_path(row.stable_id))
+    assert (kept_bytes(path), kept_mtime_ns(path)) == proof
     assert case.cursor['by_reason'] == {REJECTED: 0, EXPIRED: 1}
 
 
@@ -288,7 +295,8 @@ def test_shared_restart_keeps_typed_totals_in_original_cursor_not_another_file(t
         tick(case, now)
     assert read_shared_host_discard_summary(case.root / 'pending.sqlite3') == {
         'state': 'last_complete_sweep', 'as_of': now, 'by_reason': {REJECTED: 4, EXPIRED: 0}}
-    assert all(p.name in {'pending', 'sent'} or p.name.startswith('pending.sqlite3') for p in case.root.iterdir())
+    assert (case.root.parent / 'gateway_state.sqlite3').is_file()
+    assert all(p.name in {'pending', 'sent'} for p in case.root.glob('*'))
     assert not case.calls
 
 
@@ -301,17 +309,23 @@ def test_projection_uncertainty_keeps_the_same_pending_record(tmp_path, state):
     now = time.time()
     case = fixture(tmp_path, 'local')
     row = example(state, now)
-    case.store.put_if_absent(row)
     pending = case.store._pending_path(row.stable_id)
-    before = pending.read_bytes()
-    with private_projection_connection(case.root / 'pending.sqlite3') as db:
-        if state == 'unsettled_intent':
-            db.execute('INSERT INTO intents VALUES (?)', (pending.stem,))
-        else:
-            db.execute('DELETE FROM pending WHERE key=?', (pending.stem,))
+    if state == 'unsettled_intent':
+        # 旧小库中未结清的意图确实存在，不能在切换后虚构一项新表里的 intent。
+        kept_files.close_connections(case.home.owner_home_dir, scope='user')
+        with kept_files.writable_process_scope(False):
+            case.store.put_if_absent(row)
+            before = pending.read_bytes()
+            with private_projection_connection(case.root / 'pending.sqlite3') as db:
+                db.execute('INSERT INTO intents VALUES (?)', (pending.stem,))
+    else:
+        case.store.put_if_absent(row)
+        before = kept_bytes(pending)
+        with kept_files.transaction(case.home.owner_home_dir, scope='user') as db:
+            db.execute('DELETE FROM ch_delivery_pending WHERE key=?', (pending.stem,))
     for _ in range(8):
         tick(case, now)
-    assert pending.read_bytes() == before and not case.store.was_sent(row.stable_id)
+    assert kept_bytes(pending) == before and not case.store.was_sent(row.stable_id)
 
 
 def test_transient_busy_is_rechecked_on_the_existing_minute_tick(tmp_path, monkeypatch):
@@ -321,23 +335,24 @@ def test_transient_busy_is_rechecked_on_the_existing_minute_tick(tmp_path, monke
     case = fixture(tmp_path, 'local')
     row = example('once-busy', now)
     case.store.put_if_absent(row)
-    native = settlement._settle_one
+    native = settlement._settle_one_kept
 
     def busy(*args, **kwargs):
         raise BlockingIOError('fixture: one busy sweep')
 
-    monkeypatch.setattr(settlement, '_settle_one', busy)
+    monkeypatch.setattr(settlement, '_settle_one_kept', busy)
     for _ in range(6):
         tick(case, now)
-    assert case.store._pending_path(row.stable_id).is_file()
+    assert kept_exists(case.store._pending_path(row.stable_id))
     assert case.cursor['next_audit_at'] == now + 60
-    monkeypatch.setattr(settlement, '_settle_one', native)
+    monkeypatch.setattr(settlement, '_settle_one_kept', native)
     for _ in range(6):
         tick(case, now + 61)
     assert case.store.terminal_receipt(row.stable_id)['reason'] == EXPIRED
 
 
 def test_owner_status_formats_only_published_census_and_separates_shared(tmp_path):
+    from agent_py_agent.agent.user_space.owner_maintenance import _publish_marker
     from agent_py_agent.cli.local_delivery_status import (
         format_host_discard_status,
         host_discard_status,
@@ -349,7 +364,7 @@ def test_owner_status_formats_only_published_census_and_separates_shared(tmp_pat
     for _ in range(8):
         tick(case, now)
     marker = case.home.owner_data_dir / 'maintenance.json'
-    marker.write_text(json.dumps({'storage_maintenance': {'cursors': {'outbox_delivery': case.cursor}}}))
+    _publish_marker(marker, {'storage_maintenance': {'cursors': {'outbox_delivery': case.cursor}}}, (0, 0))
     case.home.root = tmp_path
     summary = host_discard_status(SimpleNamespace(home_paths=case.home), tmp_path / 'gateway')
     assert summary == {'owner': {'state': 'last_complete_sweep', 'as_of': now,
