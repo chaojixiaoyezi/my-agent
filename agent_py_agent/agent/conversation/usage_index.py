@@ -733,8 +733,9 @@ def ensure_space_for_read(
 
 
 def query_thread_revision(owner_root: Path, space: str, thread_id: str) -> tuple[int, ...]:
+    fam_key = _family_cache_key(owner_root, space)
     with kept_files._borrow_read_connection(owner_root, "user") as conn:
-        if not table_exists(conn, "model_usage_events"):
+        if fam_key not in kept_files._ENABLED_FAMILIES and not table_exists(conn, "model_usage_events"):
             return ()
         row = conn.execute(
             """SELECT
@@ -757,11 +758,13 @@ def find_existing_event_readonly(
     thread_id: str,
     event_id: str,
 ) -> ThreadModelUsageEvent | None:
-    db_path = kept_files.db_path_for_root(owner_root, "user")
-    if not os.path.exists(db_path):
-        return None
+    fam_key = _family_cache_key(owner_root, space)
+    if fam_key not in kept_files._ENABLED_FAMILIES:
+        db_path = kept_files.db_path_for_root(owner_root, "user")
+        if not os.path.exists(db_path):
+            return None
     with kept_files._borrow_read_connection(owner_root, "user") as conn:
-        if not table_exists(conn, "model_usage_events"):
+        if fam_key not in kept_files._ENABLED_FAMILIES and not table_exists(conn, "model_usage_events"):
             return None
         row = conn.execute(
             "SELECT raw_line FROM model_usage_events WHERE space=? AND thread_id=? AND event_id=? AND row_kind=0",
@@ -788,6 +791,9 @@ def append_event_in_db(
     family_name = family_name_for_space(space)
     is_snap = snapshot_request is not None
 
+    db_key = str(kept_files.db_path_for_root(owner_root, "user"))
+    in_outer_tx = kept_files._LOCAL.txn_depth.get(db_key, 0) > 0
+
     if fam_key in kept_files._ENABLED_FAMILIES:
         if kept_files.is_writable_process() and fam_key not in kept_files._CHECKED_LEGACY_FAMILIES:
             reconcile_reappeared_legacy_usage(
@@ -797,9 +803,10 @@ def append_event_in_db(
                 scope_fn=scope_fn,
                 identity_fn=identity_fn,
             )
-        replayed = find_existing_event_readonly(owner_root, space, snapshot.thread_id, snapshot.event_id)
-        if replayed is not None:
-            return replay_fn(replayed, snapshot, is_snap)
+        if not in_outer_tx:
+            replayed = find_existing_event_readonly(owner_root, space, snapshot.thread_id, snapshot.event_id)
+            if replayed is not None:
+                return replay_fn(replayed, snapshot, is_snap)
     elif is_space_marked(owner_root, space):
         if kept_files.is_writable_process() and fam_key not in kept_files._CHECKED_LEGACY_FAMILIES:
             reconcile_reappeared_legacy_usage(
@@ -809,9 +816,10 @@ def append_event_in_db(
                 scope_fn=scope_fn,
                 identity_fn=identity_fn,
             )
-        replayed = find_existing_event_readonly(owner_root, space, snapshot.thread_id, snapshot.event_id)
-        if replayed is not None:
-            return replay_fn(replayed, snapshot, is_snap)
+        if not in_outer_tx:
+            replayed = find_existing_event_readonly(owner_root, space, snapshot.thread_id, snapshot.event_id)
+            if replayed is not None:
+                return replay_fn(replayed, snapshot, is_snap)
     elif _has_legacy_usage_artifacts(directory):
         switch_usage_space(
             owner_root,
@@ -939,8 +947,9 @@ def collect_events_report_from_db(
         raise ValueError("after must be a non-negative logical byte offset")
     events: list[ThreadModelUsageEvent] = []
     errors: list[dict[str, Any]] = []
+    fam_key = _family_cache_key(owner_root, space)
     with kept_files._borrow_read_connection(owner_root, "user") as conn:
-        if not table_exists(conn, "model_usage_events"):
+        if fam_key not in kept_files._ENABLED_FAMILIES and not table_exists(conn, "model_usage_events"):
             if after > 0:
                 raise ValueError("model usage cursor exceeds canonical ledger")
             return [], []
