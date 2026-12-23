@@ -83,6 +83,42 @@ def locked_transcript_path(path: Path, *, blocking: bool = True):
         yield
 
 
+@contextmanager
+def transcript_write_lock(path: Path, *, blocking: bool = True):
+    """获取热正文外层写锁：owner 线程用进程内路径锁，非 owner 线程用跨进程文件锁。"""
+    resolved = resolve_transcript_owner_dedupe(path)
+    if resolved is not None and ensure_owner_message_dedupe(resolved[0], for_write=True):
+        with locked_transcript_path(path, blocking=blocking):
+            yield True
+        return
+    from ..common.json_io import locked_json_path
+
+    with locked_json_path(path, blocking=blocking):
+        yield False
+
+
+@contextmanager
+def transcript_write_boundary(path: Path, *, durable: bool = False, blocking: bool = True):
+    """热正文三种写（追加、封尾、换档切换）共用的写边界。"""
+    resolved = resolve_transcript_owner_dedupe(path)
+    if resolved is not None and ensure_owner_message_dedupe(resolved[0], for_write=True):
+        from ..user_space import kept_files
+
+        owner_root, _transcript_key = resolved
+        with locked_transcript_path(path, blocking=blocking):
+            if blocking:
+                with kept_files.transaction(owner_root, scope="user", durable=durable) as conn:
+                    yield conn
+            else:
+                with kept_files.transaction(owner_root, scope="user", durable=durable, wait_ms=0) as conn:
+                    yield conn
+        return
+    from ..common.json_io import locked_json_path
+
+    with locked_json_path(path, blocking=blocking):
+        yield None
+
+
 def manifest_absent_in_settled_dir(path: Path) -> bool:
     """父目录已过粗时间窗且指纹未变、此前已确认本会话无 manifest.json 时，跳过对旁文件的重复读取。"""
     key = str(path.with_suffix(".manifest.json"))
@@ -2800,11 +2836,13 @@ def rotate_committed_transcript(
     path = storage.message_path(thread.thread_id)
     if not path.exists() or not thread.compact_checkpoint_id:
         return result
-    recover_transcript_transition(path)
+    if not manifest_absent_in_settled_dir(path) and _read_local_manifest_bytes(path) is not None:
+        with transcript_write_boundary(path, durable=False):
+            recover_transcript_transition(path)
     before = transcript_manifest(path)
     base = before['hot_base'] if before else 0
     through = complete_message_offset(path)
-    positions = message_position_index(path, through, message_locked=True)
+    positions = message_position_index(path, through, message_locked=False)
     _validated_positions(positions, thread.thread_id)
     boundary = positions.by_id.get(thread.compacted_through_message_id)
     if boundary is None or base + boundary.address.offset + boundary.address.length != thread.compacted_through_byte_offset:
@@ -2853,61 +2891,78 @@ def rotate_committed_transcript(
         'hot_base': 0, 'segment_count': 0, 'cold_message_count': 0,
         'index': None, 'chain_sha256': hashlib.sha256(b'').hexdigest(),
     }
+    # 大段冷段复制放在写事务外面，不长时间占写事务。
     index = ImmutableJsonIndex(path.parent, ('archive', thread.thread_id, 'index'), durable_nodes=True)
     with index.write_batch(), path.open('rb') as handle:
         old_source = _descriptor_generation(handle)
-        old_frontier = _transcript_frontier(handle, through)
         _stage_transcript_segments(
             handle, path, after, index, base, cut, cold_segment_period, segment_bytes,
         )
-        handle.seek(cut)
-        tail = handle.read()
     after.update({'hot_base': base + cut, 'checkpoint_id': thread.compact_checkpoint_id,
                   'generation': thread.compact_generation, 'boundary_message_id': thread.compacted_through_message_id,
                   'summary_sha256': row['summary_sha256']})
-    if _path_generation(path) != old_source:
-        raise message_source_changed(path.stem, 'hot transcript changed during rotation staging',
-                                     invariant='stable_rotation_source')
-    stage = f'.{path.name}.rotation-{after["segment_count"]}.stage'
-    write_bytes_atomic_beneath(path.parent, (stage,), tail)
-    old_stat, new_stat = path.stat(), path.with_name(stage).stat()
-    with path.with_name(stage).open('rb') as handle:
-        end = complete_jsonl_end(handle, handle.seek(0, 2))
-        after['hot_frontier'] = _transcript_frontier(handle, end)
-    after['rotation_id'] = _transcript_rotation_id(after)
-    after['hot_identity'] = [new_stat.st_dev, new_stat.st_ino]
-    pending = {'phase': 'prepared', 'before': before, 'after': after,
-               'old_frontier': old_frontier,
-               'old_identity': [old_stat.st_dev, old_stat.st_ino], 'new_identity': [new_stat.st_dev, new_stat.st_ino]}
-    invalidate_manifest_dir(path)
-    write_text_atomic_beneath(path.parent, (path.with_suffix('.manifest.json').name,), dumps(_manifest_chunk_witness(pending, encode=True), sort_keys=True) + '\n')
-    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        os.replace(stage, path.name, src_dir_fd=directory, dst_dir_fd=directory)
-        os.fsync(directory)
-    finally:
-        os.close(directory)
-    invalidate_manifest_dir(path)
-    write_text_atomic_beneath(path.parent, (path.with_suffix('.manifest.json').name,), dumps(_manifest_chunk_witness(after, encode=True), sort_keys=True) + '\n')
-    try:
-        rotated = _path_generation(path)
-        if (_plain_hot_source(old_source) and _plain_hot_source(rotated)
-                and old_source[:2] == (old_stat.st_dev, old_stat.st_ino)
-                and rotated[:3] == (new_stat.st_dev, new_stat.st_ino, len(tail))
-                and old_source[2] == cut + len(tail)):
-            target = _active_owner_dedupe_target(path, for_write=True)
-            if target is not None:
-                from ..user_space import kept_files
-
-                owner_root, tkey = target
-                with kept_files.transaction(owner_root, scope="user", durable=False) as conn:
-                    generation = _record_transcript_rotation_runtime(conn, tkey, old_source, rotated, before, after)
-            else:
-                with _hot_dedupe_db(path, create=True) as conn:
-                    generation = _record_transcript_rotation(conn, old_source, rotated, before, after)
-            _HOT_APPEND_GENERATIONS.put((os.path.abspath(path), after["rotation_id"]), generation)
-    except (OSError, sqlite3.Error, ValueError):
-        logger.debug("TRANSCRIPT_ROTATION_LINEAGE_DEFERRED thread=%s", path.stem, exc_info=True)
+    # 切换时进入与追加、封尾共用的写边界：重核、补抄新追加尾巴、替换热文件、更新清单并记轮转血缘。
+    with transcript_write_boundary(path, durable=False) as tx_conn:
+        recover_transcript_transition(path)
+        if transcript_manifest(path) != before:
+            raise message_source_changed(path.stem, 'hot transcript manifest changed during rotation staging',
+                                         invariant='stable_rotation_source')
+        with path.open('rb') as handle:
+            current_source = _descriptor_generation(handle)
+            same_or_appended = (
+                current_source == old_source
+                or (
+                    current_source[:2] == old_source[:2]
+                    and current_source[2] > old_source[2]
+                    and current_source[5:7] == old_source[5:7]
+                )
+            )
+            if not same_or_appended:
+                raise message_source_changed(path.stem, 'hot transcript changed during rotation staging',
+                                             invariant='stable_rotation_source')
+            current_through = complete_jsonl_end(handle, current_source[2])
+            old_frontier = _transcript_frontier(handle, current_through)
+            handle.seek(cut)
+            tail = handle.read()
+            old_stat = os.fstat(handle.fileno())
+        stage = f'.{path.name}.rotation-{after["segment_count"]}.stage'
+        write_bytes_atomic_beneath(path.parent, (stage,), tail)
+        new_stat = path.with_name(stage).stat()
+        with path.with_name(stage).open('rb') as handle:
+            end = complete_jsonl_end(handle, handle.seek(0, 2))
+            after['hot_frontier'] = _transcript_frontier(handle, end)
+        after['rotation_id'] = _transcript_rotation_id(after)
+        after['hot_identity'] = [new_stat.st_dev, new_stat.st_ino]
+        pending = {'phase': 'prepared', 'before': before, 'after': after,
+                   'old_frontier': old_frontier,
+                   'old_identity': [old_stat.st_dev, old_stat.st_ino], 'new_identity': [new_stat.st_dev, new_stat.st_ino]}
+        invalidate_manifest_dir(path)
+        write_text_atomic_beneath(path.parent, (path.with_suffix('.manifest.json').name,), dumps(_manifest_chunk_witness(pending, encode=True), sort_keys=True) + '\n')
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.replace(stage, path.name, src_dir_fd=directory, dst_dir_fd=directory)
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        invalidate_manifest_dir(path)
+        write_text_atomic_beneath(path.parent, (path.with_suffix('.manifest.json').name,), dumps(_manifest_chunk_witness(after, encode=True), sort_keys=True) + '\n')
+        try:
+            rotated = _path_generation(path)
+            if (_plain_hot_source(current_source) and _plain_hot_source(rotated)
+                    and current_source[:2] == (old_stat.st_dev, old_stat.st_ino)
+                    and rotated[:3] == (new_stat.st_dev, new_stat.st_ino, len(tail))
+                    and current_source[2] == cut + len(tail)):
+                if tx_conn is not None:
+                    resolved = resolve_transcript_owner_dedupe(path)
+                    generation = _record_transcript_rotation_runtime(
+                        tx_conn, resolved[1], current_source, rotated, before, after,
+                    )
+                else:
+                    with _hot_dedupe_db(path, create=True) as conn:
+                        generation = _record_transcript_rotation(conn, current_source, rotated, before, after)
+                _HOT_APPEND_GENERATIONS.put((os.path.abspath(path), after["rotation_id"]), generation)
+        except (OSError, sqlite3.Error, ValueError):
+            logger.debug("TRANSCRIPT_ROTATION_LINEAGE_DEFERRED thread=%s", path.stem, exc_info=True)
     result['rotated_rows'] = count
     publish_coverage_proof(compact_root, thread, positions, end, cut, (new_stat.st_dev, new_stat.st_ino), coverage)
     return result

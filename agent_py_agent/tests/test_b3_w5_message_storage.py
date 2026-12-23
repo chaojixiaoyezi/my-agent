@@ -282,9 +282,8 @@ def test_dedupe_prepares_again_after_rotation_changes_layout(tmp_path, monkeypat
         pending = pool.submit(store.messages.append_once, request, dedupe_key="retention-0")
         try:
             ready.wait(timeout=15)
-            with locked_json_path(path):
-                rotation = message_scan.rotate_committed_transcript(
-                    store.storage, thread, compact_root=home.owner_compact_dir)
+            rotation = message_scan.rotate_committed_transcript(
+                store.storage, thread, compact_root=home.owner_compact_dir)
             assert rotation["rotated_rows"] > 0 and path.stat().st_ino != stamp.st_ino
         finally:
             release.set()

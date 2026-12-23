@@ -1432,12 +1432,10 @@ class ThreadStore:
                 updated = self.update_atomic(thread_id, index_maintenance_pending)
         if commit.publish_thread_view:
             try:
-                # 仅在物理冷转替换热文件期间持有消息锁；提交后的元数据维护写回放在锁外原子完成。
-                with locked_json_path(path):
-                    rotation = rotate_committed_transcript(
-                        self.storage, updated, compact_root=compact_root,
-                        cold_segment_period=cold_segment_period, cold_segment_max_bytes=cold_segment_max_bytes,
-                    )
+                rotation = rotate_committed_transcript(
+                    self.storage, updated, compact_root=compact_root,
+                    cold_segment_period=cold_segment_period, cold_segment_max_bytes=cold_segment_max_bytes,
+                )
             except (OSError, ValueError, TypeError, DataCorruptionError) as exc:
                 # 已发布CAS不可伪装失败；热文件或prepared布局仍完整可读，显式留下维护待重试事实。
                 error_type = type(exc).__name__

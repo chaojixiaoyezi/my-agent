@@ -50,6 +50,8 @@ from .message_scan import (
     record_direct_message_append,
     recover_transcript_transition,
     transcript_manifest,
+    transcript_write_boundary,
+    transcript_write_lock,
 )
 from .models import (
     ConversationThread,
@@ -627,6 +629,16 @@ def _append_entry_single_open(
         before_stat = os.fstat(fd)
         if not stat.S_ISREG(before_stat.st_mode) or before_stat.st_nlink != 1:
             raise DataCorruptionError("CONVERSATION_TRANSCRIPT_UNSAFE: expected a private regular file")
+        try:
+            current_path_stat = path.lstat()
+        except FileNotFoundError as exc:
+            raise ConversationHistoryChanged(
+                "GATEWAY_HISTORY_CONTEXT_CHANGED: hot transcript replaced before append"
+            ) from exc
+        if (before_stat.st_dev, before_stat.st_ino) != (current_path_stat.st_dev, current_path_stat.st_ino):
+            raise ConversationHistoryChanged(
+                "GATEWAY_HISTORY_CONTEXT_CHANGED: hot transcript replaced before append"
+            )
         if os.name == "nt":
             if expected_hot is not _EXPECTED_UNSET:
                 _, before_changed = file_identity_snapshot(path)
@@ -733,7 +745,7 @@ class MessageStore:
         after_append_in_tx: Callable[[MessageLogEntry], None] | None = None,
     ) -> MessageLogEntry:
         path = self.storage.message_path(str(request.get('thread_id') or ''))
-        with locked_transcript_path(path):
+        with transcript_write_lock(path):
             expected_hot = _EXPECTED_UNSET
             if expected_history_revision is not None:
                 expected = (
@@ -863,11 +875,10 @@ class MessageStore:
         if display_checkpoint_event(entry) is None:
             raise ValueError("invalid canonical display checkpoint")
         path = self.storage.message_path(thread.thread_id)
-        with locked_transcript_path(path):
+        with transcript_write_boundary(path, durable=False):
             self._require_thread(thread.thread_id)
             manifest = recover_transcript_transition(path)
-            with owner_message_write_transaction(path, durable=False):
-                _append_entry_single_open(path, entry, manifest=manifest)
+            _append_entry_single_open(path, entry, manifest=manifest)
         request_event_hub.publish_notice_hint(self.storage.root, "message", thread_id=entry.thread_id)
         return entry
 
@@ -894,7 +905,7 @@ class MessageStore:
                 ) from exc
             if observed is None:
                 continue
-            with locked_transcript_path(path):
+            with transcript_write_lock(path):
                 with owner_message_write_transaction(path, durable=False):
                     observed = observed.reconcile(path, key)
                     if observed is None:
