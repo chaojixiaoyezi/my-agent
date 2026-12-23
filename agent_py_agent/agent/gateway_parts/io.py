@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import stat
+import sys
 import threading
 import time
 import uuid
@@ -35,7 +36,9 @@ from ..common.bounded_read import read_at_most
 from ..common.fast_dataclass import fast_frozen
 from ..common.json_io import (
     _descriptor_matches_lock_path,
+    _read_raw_file_bytes,
     check_io_deadline,
+    lock_descriptor_still_current,
     path_thread_lock,
     serialize_private_json_no_newline,
     write_private_json_file_atomic_no_newline_unlocked,
@@ -46,8 +49,11 @@ from ..common.json_io import (
 from ..common.keyed_heap import KeyedHeap
 from ..common.logical_reference_ids import GATEWAY_REQUEST_ID_PREFIX
 from ..common.nofollow_fs import (
+    directory_real_path,
     open_directory_beneath,
+    open_directory_stream_beneath,
     open_private_lock_at_path_tightened,
+    open_verified_lock_leaf_tightened,
     open_verified_nofollow_directory,
     read_bytes_beneath,
 )
@@ -70,6 +76,50 @@ except ImportError:  # pragma: no cover - POSIX import guard.
     msvcrt = None
 
 _path_lock = path_thread_lock
+_O_DIRECTORY = int(os.__dict__.get("O_DIRECTORY", 0))
+_O_NOFOLLOW = int(os.__dict__.get("O_NOFOLLOW", 0))
+_O_NONBLOCK = int(os.__dict__.get("O_NONBLOCK", 0))
+_O_CLOEXEC = int(os.__dict__.get("O_CLOEXEC", 0))
+_O_BINARY = int(os.__dict__.get("O_BINARY", 0))
+
+
+class _LockDescriptorHandle:
+    """轻量原始锁文件描述符包装，省去每次取锁的 os.fdopen(io.open) 缓冲分配。"""
+
+    __slots__ = ("_fd", "opened_real_path")
+
+    def __init__(self, descriptor: int, opened_real_path: bytes | None = None) -> None:
+        self._fd = int(descriptor)
+        self.opened_real_path = opened_real_path
+
+    def fileno(self) -> int:
+        if self._fd < 0:
+            raise ValueError("I/O operation on closed lock descriptor")
+        return self._fd
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        return os.lseek(self.fileno(), offset, whence)
+
+    def tell(self) -> int:
+        return os.lseek(self.fileno(), 0, os.SEEK_CUR)
+
+    def write(self, data: bytes) -> int:
+        return os.write(self.fileno(), data)
+
+    def flush(self) -> None:
+        return None
+
+    def close(self) -> None:
+        descriptor = self._fd
+        if descriptor >= 0:
+            self._fd = -1
+            os.close(descriptor)
+
+    def __enter__(self) -> _LockDescriptorHandle:
+        return self
+
+    def __exit__(self, exc_type=None, exc=None, tb=None) -> None:
+        self.close()
 GATEWAY_REQUEST_FINGERPRINT_SCHEMA = "gateway_request_fingerprint.v1"
 _GATEWAY_REQUEST_FINGERPRINT_KEYS = (
     "kind",
@@ -239,7 +289,7 @@ def write_json_file_atomic(
         current, _readable, _raw, _version = _read_json_dict_unlocked_report(path)
         require_schema_generation(current)
         if (prepared_path is not None or gateway_initial_write_path.get() == path) and (
-            _version is not None or os.path.lexists(path)
+            _version is not None or (os.name == "nt" and os.path.lexists(path))
         ):
             raise GatewayInitialWriteConflict(path)
         check_io_deadline(deadline)
@@ -406,7 +456,7 @@ def read_json_file_report(path: Path, *, context: str = "gateway.json.read", blo
             with _locked_json_path(path, blocking=blocking):
                 check_io_deadline(deadline)
                 try:
-                    raw = path.read_bytes()
+                    raw = _read_raw_file_bytes(path)
                 except FileNotFoundError:
                     # 在 exists 与原文件锁之间完成回收的读者，仍能取得同一提交。
                     raw = lookup_gateway_receipt_bytes(path, no_repair=True, **archive_budget)
@@ -571,16 +621,20 @@ def update_json_file_atomic(
     directory_before = pending_ready_directory_stamp(path)
     with _locked_json_path(path, blocking=blocking):
         check_io_deadline(deadline)
-        if require_existing and not path.is_file():
-            raise FileNotFoundError(path)
-        current, current_readable, raw_text, read_version = _read_json_dict_unlocked_report(path)
+        current, current_readable, raw_text, read_version = _read_json_dict_unlocked_report(
+            path, require_existing=require_existing,
+        )
         require_schema_generation(current)
         check_io_deadline(deadline)
         updated = _updated_json_dict(updater, current)
         require_schema_generation(updated)
         check_io_deadline(deadline)
-        skip_candidate = not force_write and current_readable and _skip_write_is_safe(path, read_version)
-        if skip_candidate and _serialized_matches(updated, raw_text):
+        if (
+            not force_write
+            and current_readable
+            and _serialized_matches(updated, raw_text)
+            and _skip_write_is_safe(path, read_version)
+        ):
             check_io_deadline(deadline)
             return updated
         options = {} if deadline is None else {"deadline": deadline}
@@ -633,27 +687,55 @@ def _skip_write_is_safe(path: Path, read_version: os.stat_result | None) -> bool
 #   一致地上抛，不在此处吞掉。
 #   首先nonblocking/nofollow打开并核实FD普通文件，最多1MiB；超限或特殊文件拒写，不能以缺失降级覆盖未知header。
 # 函数用途: 有界读回路径上的 JSON 对象、是否"存在且可正常解析为对象"，以及磁盘原文。
-def _read_json_dict_unlocked_report(path: Path) -> tuple[dict, bool, str, os.stat_result | None]:
+def _read_json_dict_unlocked_report(
+    path: Path, *, require_existing: bool = False,
+) -> tuple[dict, bool, str, os.stat_result | None]:
+    after: os.stat_result | None = None
+    raw_text = ""
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
-        with os.fdopen(fd, 'rb') as handle:
-            before = os.fstat(handle.fileno())
-            if not stat.S_ISREG(before.st_mode):
-                raise ValueError('gateway JSON target is not a regular file')
-            if before.st_size > GATEWAY_RECORD_MAX_BYTES:
-                raise ValueError('gateway JSON header exceeds bounded read limit')
-            # 按已核验的文件大小分配读取缓冲，多读一字节观察并发增长。
-            raw = handle.read(before.st_size + 1)
-            if len(raw) > GATEWAY_RECORD_MAX_BYTES:
-                raise ValueError('gateway JSON header exceeds bounded read limit')
-            raw_text = raw.decode('utf-8')
-            after = os.fstat(handle.fileno())
-            if (_json_file_version(before) != _json_file_version(after)
-                    or _json_file_version(after) != _json_file_version(os.lstat(path))):
-                raise ValueError('gateway JSON source changed during header read')
-        current = json.loads(raw_text)
-    except (FileNotFoundError, json.JSONDecodeError):
+        fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_BINARY)
+    except FileNotFoundError:  # absent: missing target JSON yields empty baseline unless require_existing
+        if require_existing:
+            raise FileNotFoundError(path) from None
         return {}, False, "", None
+    except OSError:
+        if require_existing and not path.is_file():
+            raise FileNotFoundError(path) from None
+        raise
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            if require_existing:
+                raise FileNotFoundError(path)
+            raise ValueError('gateway JSON target is not a regular file')
+        if before.st_size > GATEWAY_RECORD_MAX_BYTES:
+            raise ValueError('gateway JSON header exceeds bounded read limit')
+        real_before = directory_real_path(fd)
+        target_len = int(before.st_size) + 1
+        chunks: list[bytes] = []
+        total = 0
+        while total < target_len:
+            piece = os.read(fd, target_len - total)
+            if not piece:
+                break
+            chunks.append(piece)
+            total += len(piece)
+        raw = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+        if len(raw) > GATEWAY_RECORD_MAX_BYTES:
+            raise ValueError('gateway JSON header exceeds bounded read limit')
+        raw_text = raw.decode('utf-8')
+        after = os.fstat(fd)
+        if _json_file_version(before) != _json_file_version(after):
+            raise ValueError('gateway JSON source changed during header read')
+        if after.st_nlink != 1 or real_before is None or directory_real_path(fd) != real_before:
+            if after.st_nlink == 0 or _json_file_version(after) != _json_file_version(os.lstat(path)):
+                raise ValueError('gateway JSON source changed during header read')
+    finally:
+        os.close(fd)
+    try:
+        current = json.loads(raw_text)
+    except json.JSONDecodeError:  # keep: malformed existing JSON returns unreadable flag with observed stat
+        return {}, False, "", after
     if not isinstance(current, dict):
         return {}, False, raw_text, after
     return current, _json_file_version(before) == _json_file_version(after), raw_text, after
@@ -1038,15 +1120,11 @@ def try_existing_file_transition_at(directory_fd: int, path: Path):
     try:
         name = path.name + ".lock"
         try:
-            descriptor = os.open(name, os.O_RDWR | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=directory_fd)
-        except FileNotFoundError:
+            descriptor = os.open(name, os.O_RDWR | os.O_NOFOLLOW | _O_NONBLOCK, dir_fd=directory_fd)
+        except FileNotFoundError:  # absent: missing sidecar means no existing transition lock to borrow
             yield False
             return
-        try:
-            handle = os.fdopen(descriptor, "rb+", buffering=0)
-        except BaseException:
-            os.close(descriptor)
-            raise
+        handle = _LockDescriptorHandle(descriptor)
         opened = os.fstat(handle.fileno())
         if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
             yield False
@@ -1387,7 +1465,7 @@ def gateway_terminal_references_drained(paths: GatewayPaths, request_id: str, ro
 def gateway_turn_input_refs_absent(paths: GatewayPaths, request_id: str) -> bool:
     digest = hashlib.sha256(request_id.encode("utf-8")).hexdigest()
     try:
-        descriptor = open_directory_beneath(paths.root, ("input_receipts", "by_turn", digest), require_dir_fd=True)
+        descriptor = open_directory_stream_beneath(paths.root, ("input_receipts", "by_turn", digest), require_dir_fd=True)
     except FileNotFoundError:
         return True
     except OSError:
@@ -1545,17 +1623,20 @@ def _acquire_verified_lock(path: Path):
 # LLM: 身份核对只比较 (st_dev, st_ino)，不看 mtime/权限；路径缺失或不可 stat 一律视为不匹配（fail-closed）。
 # 函数用途: 核对锁句柄与锁路径当前指向同一个 inode。
 def _lock_handle_matches_path(handle, lock_path: Path) -> bool:
+    if isinstance(handle, _LockDescriptorHandle) and handle.opened_real_path is not None:
+        return lock_descriptor_still_current(handle.fileno(), lock_path, handle.opened_real_path)
     return _descriptor_matches_lock_path(handle.fileno(), lock_path)
 
 
 # LLM: 锁文件与数据文件同口径私有（文件 0600、父目录 0700、不跟随符号链接）：原来 lock_path.open("a+")+mkdir
 #   会按 umask 落成 0644/0755，同机他用户可打开并 flock 卡住宿主写入（ds3 统一锁写法时漏掉的第四处）。
-#   经 open_private_lock_beneath_tightened 拿 fd（已存在宽权限锁打开时收紧到 0600），再包为无缓冲二进制句柄；
+#   经 open_private_lock_beneath_tightened 拿 fd（已存在宽权限锁打开时收紧到 0600），再包为轻量描述符句柄；
 #   flock / Windows byte-lock / close 的既有用法不变。
 # 函数用途: 打开一个私有锁文件句柄，顺带把已存在的宽权限锁收紧到 0600。
 def _open_lock_handle(path: Path):
     lock_path = path.with_name(path.name + ".lock")
     turn = _TURN_LOCK.get()
+    opened_real: bytes | None = None
     if turn is not None and turn.transition == path and turn.owner_thread == threading.get_ident():
         try:
             return _open_existing_lock_handle(lock_path)
@@ -1569,17 +1650,16 @@ def _open_lock_handle(path: Path):
                 except FileNotFoundError:
                     if scope.sources is not None and _committed_turn(turn.paths, turn.request_id) is not None:
                         raise _RetiredTurnSidecar(str(path)) from None
-                    descriptor = _open_private_lock_descriptor(lock_path)
+                    descriptor, opened_real = open_verified_lock_leaf_tightened(lock_path)
     else:
-        descriptor = _open_private_lock_descriptor(lock_path)
-    # 3.14t：锁句柄只用于 fileno/flock/close，用无缓冲二进制句柄，不建 TextIOWrapper、不查编解码器。
-    return os.fdopen(descriptor, "ab+", buffering=0)
+        descriptor, opened_real = open_verified_lock_leaf_tightened(lock_path)
+    return _LockDescriptorHandle(descriptor, opened_real)
 
 
 def _open_existing_lock_handle(lock_path: Path):
     path = Path(os.path.abspath(lock_path))
     root, parts = Path(path.anchor), path.parts[1:]
-    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags = os.O_RDWR | _O_NOFOLLOW | _O_NONBLOCK
     if nofollow_fs._supports_dir_fd():
         directory = open_verified_nofollow_directory(path.parent)
         try:
@@ -1598,7 +1678,7 @@ def _open_existing_lock_handle(lock_path: Path):
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise OSError(errno.EINVAL, "gateway lock is not a single-linked regular file")
-        return os.fdopen(descriptor, "rb+", buffering=0)
+        return _LockDescriptorHandle(descriptor, directory_real_path(descriptor))
     except BaseException:
         os.close(descriptor)
         raise
@@ -1731,12 +1811,13 @@ def sweep_orphan_lock_name(directory: Path, name: str, *, current: float) -> tup
         return False, None
     lock_path = directory / name
     try:
+        if os.path.lexists(lock_path.with_name(name[: -len(".lock")])):
+            return False, None
         info = lock_path.lstat()
         modified_at = info.st_mtime
-        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                or os.path.lexists(lock_path.with_name(name[: -len(".lock")]))):
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             return False, None
-    except OSError:
+    except OSError:  # absent: vanished or unreadable lock candidate is skipped cleanly
         return False, None
     eligible_at = modified_at + _ORPHAN_LOCK_MIN_AGE_SECONDS
     if current < eligible_at:
@@ -1762,14 +1843,7 @@ def _cleanup_orphan_lock_at(directory_fd: int, name: str, *, current: float,
                 or _lock_data_exists_at(directory_fd, name)):
             return False
         descriptor = os.open(name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
-        try:
-            handle = os.fdopen(descriptor, "rb+", buffering=0)
-        except BaseException:
-            try:
-                os.close(descriptor)
-            except OSError:
-                pass
-            raise
+        handle = _LockDescriptorHandle(descriptor)
         with handle:
             if not _try_flock_exclusive(handle):
                 skip = "busy"
@@ -1859,11 +1933,11 @@ def _remove_orphan_lock_file(lock_path: Path, *, current: float | None = None) -
 # 函数用途: 删除已移走队列文件留下的 <name>.lock sidecar，避免 5Hz 调度目录累积。
 def release_moved_lock_sidecar(source: Path) -> bool:
     lock_path = source.with_name(source.name + ".lock")
-    if not os.path.lexists(lock_path):
-        return False
     try:
         return _remove_orphan_lock_file(lock_path)
-    except Exception:  # noqa: BLE001 回收只是减负，失败留给周期清理巡
+    except FileNotFoundError:  # absent: moved request had no lock sidecar to retire
+        return False
+    except OSError:  # keep: sidecar cleanup is best-effort after atomic move; periodic sweep retries
         return False
 
 
@@ -1881,13 +1955,24 @@ def read_complete_utf8_rows(
     max_bytes: int,
 ) -> tuple[tuple[str, ...], int, bool]:
     start = max(0, int(offset or 0))
-    with path.open("rb") as handle:
-        handle.seek(0, 2)
-        size = handle.tell()
+    limit = max(1, int(max_bytes))
+    descriptor = os.open(path, os.O_RDONLY | _O_BINARY)
+    try:
+        size = int(os.fstat(descriptor).st_size)
         if start > size:
             start = 0
-        handle.seek(start)
-        data = read_at_most(handle, max(1, int(max_bytes)))
+        os.lseek(descriptor, start, os.SEEK_SET)
+        chunks: list[bytes] = []
+        remaining = limit
+        while remaining > 0:
+            piece = os.read(descriptor, min(65536, remaining))
+            if not piece:
+                break
+            chunks.append(piece)
+            remaining -= len(piece)
+        data = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+    finally:
+        os.close(descriptor)
     boundary = data.rfind(b"\n")
     if boundary < 0:
         return (), start, False
@@ -2058,6 +2143,8 @@ class GatewayQueueCensus:
         self.rows = self.scan = self.stamp = self.scan_stamp = None
         self.hints = OrderedDict()
         self.audit_at = 0.0
+        self._held_fds: list[int | None] = [None, None]
+        self._held_reals: list[bytes | None] = [None, None]
 
     def note(self, request_id):
         if (not isinstance(request_id, str) or not request_id or "/" in request_id
@@ -2068,10 +2155,47 @@ class GatewayQueueCensus:
         else:
             self.audit_at = 0.0
 
+    def _close_held_dirs(self):
+        for idx, descriptor in enumerate(self._held_fds):
+            if descriptor is not None:
+                self._held_fds[idx] = None
+                self._held_reals[idx] = None
+                try:
+                    os.close(descriptor)
+                except OSError as exc:
+                    if exc.errno != errno.EBADF:
+                        raise
+
     def close(self):
         if self.scan is not None:
             self.scan.close()
             self.scan = None
+        self._close_held_dirs()
+
+    def _directory_stat_info(self, index: int, directory: Path) -> os.stat_result:
+        if sys.platform == "linux" and nofollow_fs._can_hold_directories():
+            descriptor = self._held_fds[index]
+            expected_real = self._held_reals[index]
+            if descriptor is not None and expected_real is not None:
+                info = os.fstat(descriptor)
+                if info.st_nlink > 0 and directory_real_path(descriptor) == expected_real:
+                    return info
+                self._held_fds[index] = None
+                self._held_reals[index] = None
+                os.close(descriptor)
+            try:
+                opened = os.open(directory, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+            except OSError:  # absent: missing or non-regular directory falls back to directory.stat() error reporting
+                opened = -1
+            if opened >= 0:
+                real = directory_real_path(opened)
+                info = os.fstat(opened)
+                if real is not None and stat.S_ISDIR(info.st_mode) and info.st_nlink > 0:
+                    self._held_fds[index] = opened
+                    self._held_reals[index] = real
+                    return info
+                os.close(opened)
+        return directory.stat()
 
     def _entries(self):
         rows = (_QueueDirectory(), _QueueDirectory())
@@ -2087,8 +2211,10 @@ class GatewayQueueCensus:
         return rows
 
     def _stamp(self):
-        return tuple((s.st_dev, s.st_ino, s.st_mtime_ns, s.st_ctime_ns)
-                     for s in (directory.stat() for directory in self.directories))
+        return tuple(
+            (s.st_dev, s.st_ino, s.st_mtime_ns, s.st_ctime_ns)
+            for s in (self._directory_stat_info(idx, directory) for idx, directory in enumerate(self.directories))
+        )
 
     @staticmethod
     def _refresh(directory, row, name):
