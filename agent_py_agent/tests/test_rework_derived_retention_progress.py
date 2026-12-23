@@ -26,7 +26,7 @@ def _seed(store, count=1):
     with store.connection_batch():
         for index in range(count):
             items.append(store.upsert_record(source_type="subagent_run", source_id=f"old-{index}",
-                title=f"old-{index}", content=f"ordinary body {index}: " + "body " * 60,
+                title=f"old-{index}", content=f"ordinary body {index}: " + "body " * 120,
                 metadata={"status": "done"}))
     with sqlite3.connect(store.db_path) as conn:
         conn.execute("UPDATE records SET created_at=?,updated_at=?", (OLD, OLD))

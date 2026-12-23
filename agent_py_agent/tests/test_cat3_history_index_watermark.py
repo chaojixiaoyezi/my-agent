@@ -58,13 +58,13 @@ def _store_watermark(case, value):
 
 def _observe(monkeypatch):
     visited = []
-    actual = history_index.index_conversation_message
+    actual = history_index._build_conversation_record
 
     def visit(agent, store, row):
         visited.append(row.message_id)
         return actual(agent, store, row)
 
-    monkeypatch.setattr(history_index, "index_conversation_message", visit)
+    monkeypatch.setattr(history_index, "_build_conversation_record", visit)
     return visited
 
 
@@ -154,18 +154,18 @@ def test_rotation_reads_only_new_segments_and_hot_and_keeps_search(tmp_path, mon
     actual_readline = message_scan.TranscriptReader.readline
     positions, writes = [], []
     agent = _agent(case)
-    actual_upsert = agent.local_store.upsert_record
+    actual_upsert = agent.local_store.upsert_records
 
     def read_line(reader, *args, **kwargs):
         positions.append(reader.tell())
         return actual_readline(reader, *args, **kwargs)
 
-    def upsert(record):
-        writes.append(record.source_id)
-        return actual_upsert(record)
+    def upsert(records):
+        writes.extend(record.source_id for record in records)
+        return actual_upsert(records)
 
     monkeypatch.setattr(message_scan.TranscriptReader, "readline", read_line)
-    monkeypatch.setattr(agent.local_store, "upsert_record", upsert)
+    monkeypatch.setattr(agent.local_store, "upsert_records", upsert)
     _ensure(case, agent)
     expected = case.rows[5:] + extra if already_cold else case.rows + extra
     assert seen == [row.message_id for row in expected]
@@ -267,7 +267,7 @@ def test_failure_preserves_watermark_and_retries_pending_rows(tmp_path, monkeypa
     extra = _append(case, 3)
     good = case.path.read_bytes()
     agent = _agent(case)
-    actual = history_index.index_conversation_message
+    actual = history_index._build_conversation_record
     calls = []
 
     def visit(agent, store, row):
@@ -276,7 +276,7 @@ def test_failure_preserves_watermark_and_retries_pending_rows(tmp_path, monkeypa
             raise RuntimeError("visitor failed")
         return actual(agent, store, row)
 
-    monkeypatch.setattr(history_index, "index_conversation_message", visit)
+    monkeypatch.setattr(history_index, "_build_conversation_record", visit)
     if fault != "visitor":
         broken = {"json": b"not-json\n", "model": b'{"created_at":"invalid"}\n', "utf8": b"\xff\n"}
         with case.path.open("ab") as handle:
@@ -288,7 +288,7 @@ def test_failure_preserves_watermark_and_retries_pending_rows(tmp_path, monkeypa
     if fault != "visitor":
         assert calls == []
     case.path.write_bytes(good)
-    monkeypatch.setattr(history_index, "index_conversation_message", actual)
+    monkeypatch.setattr(history_index, "_build_conversation_record", actual)
     seen = _observe(monkeypatch)
     _ensure(case, agent)
     assert seen == [row.message_id for row in extra]
@@ -353,23 +353,24 @@ def test_rotation_during_visit_keeps_watermark_and_retries_new_layout(tmp_path, 
     _ensure(case)
     before = _watermark(case)
     _append(case, 3)
-    actual = history_index.index_conversation_message
+    actual = history_index._build_conversation_record
     rotated = False
 
     def visit(agent, store, row):
         nonlocal rotated
-        actual(agent, store, row)
+        record = actual(agent, store, row)
         if not rotated:
             rotated = True
             _rotate(case, 2)
+        return record
 
-    monkeypatch.setattr(history_index, "index_conversation_message", visit)
+    monkeypatch.setattr(history_index, "_build_conversation_record", visit)
     agent = _agent(case)
     with pytest.raises(OSError, match="could not be indexed reliably"):
         _ensure(case, agent)
     assert _watermark(case) == before
     assert case.thread_id not in agent._conversation_indexed_threads
-    monkeypatch.setattr(history_index, "index_conversation_message", actual)
+    monkeypatch.setattr(history_index, "_build_conversation_record", actual)
     _ensure(case, agent)
     assert _watermark(case)["cold_segments"] == 1
     hits = agent.local_store.search("searchable", source_type="conversation_message", limit=100)
