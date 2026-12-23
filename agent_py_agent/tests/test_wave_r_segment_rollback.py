@@ -24,6 +24,7 @@ from agent_py_agent.agent.runtime_db.recovery_guard import retire_parked_runtime
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 from agent_py_agent.cli import prepare_runtime_db_rollback as rollback_cli
+from agent_py_agent.tests.kept_helpers import kept_bytes
 
 _REPO = Path(__file__).resolve().parents[2]
 _1203 = "ab49748e153dcd5cbbd1cb1086f8eb0d6393ae2e"
@@ -157,7 +158,7 @@ def _gateway_archive(gateway, request_id, identity):
     write_json_file_atomic(projected, terminal)
     write_json_file_atomic(response_path, response)
     recovery.mark_gateway_terminal_projection_complete(paths, request_id, response)
-    originals = {path: path.read_bytes() for path in (canonical, response_path)}
+    originals = {path: kept_bytes(path) for path in (canonical, response_path)}
     for stamp in (_NOW, _NOW + _GRACE):
         for _ in range(32):
             receipt = runtime_file_retention.compact_legacy_gateway_terminal_slice(
@@ -282,7 +283,7 @@ def test_gateway_rollback_refuses_incorrect_indexed_digest(tmp_path, capsys):
     assert pack["restored"] + pack["unchanged"] == pack["indexed"]
     assert pack["invalid"] == pack["conflicts"] == 0
     assert pack["reason"] == "gateway_terminal_loose_digest_mismatch"
-    assert all(path.read_bytes() == raw for path, raw in originals.items())
+    assert all(kept_bytes(path) == raw for path, raw in originals.items())
 
 
 def test_every_cold_segment_slice_is_registered_for_1203_rollback():

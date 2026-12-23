@@ -13,6 +13,7 @@ from agent_py_agent.agent.gateway_parts.private_interaction_service import (
 )
 from agent_py_agent.agent.gateway_parts.request_worker import _process_gateway_requests
 from agent_py_agent.agent.user_space.task_credentials import credential_path
+from agent_py_agent.tests.kept_helpers import kept_json
 from agent_py_agent.tests.test_background_tool_approval import background
 from agent_py_agent.tests.test_gateway_credential_live_entry import _queued_input
 
@@ -38,7 +39,7 @@ def test_card_cancel_after_wait_reply_closes_only_execution_not_task(tmp_path):
     world = _queued_input(tmp_path, 'group')
     world.base.config.feishu_session_lock_enabled = False
     assert _process_gateway_requests(world.base, world.paths) == 1
-    response = json.loads(world.response_path.read_text())
+    response = kept_json(world.response_path)
     assert response['runtime_status'] == 'needs_user_input'
     link = world.agent.conversation_store.tasks.load(world.request_id)
     input_id = link.input_dependency_refs[0]

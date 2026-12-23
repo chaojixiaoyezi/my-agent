@@ -18,6 +18,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from agent_py_agent.tests.kept_helpers import kept_json, kept_text
+
 
 class TestEstimateTokensEdge:
     """测试 token 估算的边界情况。"""
@@ -350,7 +352,7 @@ def test_legacy_ledger_migrates_and_remains_readable(token_owner, monkeypatch):
     assert summary["turn_count"] == 3
     assert summary["cumulative_tokens"] == 89
     assert summary["latest"][0]["created_at"] == "2026-12-03T11:00:00Z"
-    projection = json.loads(path.read_text(encoding="utf-8"))
+    projection = kept_json(path)
     assert [turn["turn_total"] for turn in projection["turns"]] == [74, 15]
 
     def reject_legacy_read(*args, **kwargs):
@@ -408,7 +410,7 @@ def test_concurrent_turns_are_committed_once_per_owner(token_owner, monkeypatch)
         assert replayed.result(timeout=5)["turn_total"] == 10
         latest = distinct.result(timeout=5)
     assert (latest["turn_count"], latest["cumulative_tokens"]) == (2, 40)
-    written = json.loads(Path(latest["path"]).read_text(encoding="utf-8"))
+    written = kept_json(Path(latest["path"]))
     assert (written["turn_count"], written["cumulative_tokens"]) == (2, 40)
 
 
@@ -429,7 +431,7 @@ def test_failed_token_projection_preserves_committed_history(token_owner, monkey
         patch_publish.setattr(tokens, "write_private_text_file_if_changed_unlocked", fail_publish)
         with pytest.raises(OSError, match="TOKEN_LEDGER_PROJECTION_FAILED"):
             tokens.append_session_token_usage(token_owner, usage=current)
-    assert path.read_text(encoding="utf-8") == old_payload
+    assert kept_text(path) == old_payload
     database = path.with_suffix(".sqlite3")
     assert not Path(f"{database}-journal").exists()
     # 获取 SQLite 原生写锁，证明失败出口没有遗留事务或句柄占用。
@@ -443,7 +445,7 @@ def test_failed_token_projection_preserves_committed_history(token_owner, monkey
         db.close()
     receipt = tokens.append_session_token_usage(token_owner, usage=current)
     assert (receipt["turn_count"], receipt["cumulative_tokens"]) == (2, 26)
-    assert json.loads(path.read_text(encoding="utf-8"))["cumulative_tokens"] == 26
+    assert kept_json(path)["cumulative_tokens"] == 26
 
 
 class TestPayloadEstimation:

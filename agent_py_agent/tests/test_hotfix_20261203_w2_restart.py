@@ -402,12 +402,12 @@ def test_cancelled_restart_survives_repeated_state_read_eio(context, tmp_path, m
     read_state = gateway_io._read_json_dict_unlocked_report
     faults = []
 
-    def read_with_fault(path):
+    def read_with_fault(path, *args, **kwargs):
         if path == state_path:
             request_record = read_json_file(restart_service.restart_request_path(paths))
             faults.append(request_record.get("status"))
             raise OSError(errno.EIO, "injected restart state read failure")
-        return read_state(path)
+        return read_state(path, *args, **kwargs)
 
     monkeypatch.setattr(gateway_io, "_read_json_dict_unlocked_report", read_with_fault)
     assert handover.drain_for_requested_restart(context, context.process_identity) is None

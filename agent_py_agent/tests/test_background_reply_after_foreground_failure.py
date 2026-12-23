@@ -31,6 +31,7 @@ from agent_py_agent.agent.gateway_parts import (
     submit_gateway_ask,
 )
 from agent_py_agent.agent.settings.config import AgentConfig
+from agent_py_agent.tests.kept_helpers import kept_json
 
 _SESSION = "fg-fail-bg-reply"
 _REPORT = "后台汇总：子任务已经完成，结果已写好。"
@@ -63,7 +64,7 @@ def _ask(agent, paths, prompt: str) -> tuple[str, dict]:
     request_id, _request_path, response_path = submit_gateway_ask(
         paths, params=GatewayAskParams(prompt=prompt, save=False, chat_session_id=_SESSION, agent=agent))
     _process_gateway_requests(agent, paths)
-    return request_id, json.loads(response_path.read_text(encoding="utf-8"))
+    return request_id, kept_json(response_path)
 
 
 def test_background_completion_after_failed_foreground_reaches_the_tui(gateway, monkeypatch):
