@@ -30,6 +30,8 @@ _EXCLUSIVE = ContextVar("runtime_database_exclusive", default=None)
 
 class _ThreadConnections(threading.local):
     intent_samples: dict[Path, object] | None = None
+    wakeup: object | None = None
+    long_request = False
 
 
 _CONNECTIONS = _ThreadConnections()
@@ -123,6 +125,8 @@ def _after_fork():
     _EXCLUSIVE_PATHS, _UNGATED_OPENINGS, _READER_USERS = {}, Counter(), Counter()
     _OPENING_READERS = Counter()
     _CONNECTIONS.intent_samples = None
+    _CONNECTIONS.wakeup = None
+    _CONNECTIONS.long_request = False
     _INHERITED_PARKED.extend((_PARKED, _UNCLOSED_PARKED))
     _PARKED, _PARKED_LRU, _UNCLOSED_PARKED = OrderedDict(), OrderedDict(), []
     _PARKED_BY_PATH, _PARKED_PATH_COUNTS = {}, {}
@@ -428,11 +432,34 @@ def sqlite_wakeup(enabled=True):
     if os.name != "posix" or (enabled and previous is not None):
         yield
         return
+    outer = _CONNECTIONS.wakeup
     _CONNECTIONS.intent_samples = {} if enabled else None
+    _CONNECTIONS.wakeup = object() if enabled else None
     try:
         yield
     finally:
         _CONNECTIONS.intent_samples = previous
+        _CONNECTIONS.wakeup = outer
+
+
+def current_sqlite_wakeup():
+    return _CONNECTIONS.wakeup
+
+
+@contextmanager
+def long_sqlite_request():
+    previous = _CONNECTIONS.long_request
+    _CONNECTIONS.long_request = True
+    try:
+        yield
+    finally:
+        _CONNECTIONS.long_request = previous
+
+
+def begin_sqlite_borrow(path):
+    # 长请求可能经历模型等待。既有事务不打断，但新租期不能沿用等待前的无意图结论。
+    if _CONNECTIONS.long_request and _CONNECTIONS.intent_samples is not None:
+        _CONNECTIONS.intent_samples.pop(_path(path), None)
 
 
 def runtime_db_recovery_pending(path, *, parent_fd: int | None = None):

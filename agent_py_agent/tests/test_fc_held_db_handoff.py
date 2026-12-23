@@ -61,3 +61,65 @@ def test_register_between_retirement_live_and_opening_observations(database, mon
             assert lease.execute("PRAGMA user_version").fetchone() == (7,)
         assert physical_sqlite_close_confirmed(conn)
         assert database not in guard._PARKED_EPOCHS
+
+
+def test_long_request_rechecks_external_intent_at_next_borrow(database):
+    from agent_py_agent.agent.io.sqlite_scope import sqlite_request_scope
+
+    with sqlite_request_scope():
+        with reader.readonly_sqlite_connection(database) as active:
+            conn = active._target
+            database.with_name(database.name + ".recovery-intent.json").touch(mode=0o600)
+            assert active.execute("PRAGMA user_version").fetchone() == (7,)
+        with pytest.raises(reader.ProjectionReadUnavailableError) as failure:
+            with reader.readonly_sqlite_connection(database):
+                pytest.fail("长请求内的下一次借用漏查外进程意图")
+        assert failure.value.reason == "recovery_pending"
+        assert physical_sqlite_close_confirmed(conn)
+
+
+def test_short_reads_never_evict_or_allocate_lane_slots(database):
+    from agent_py_agent.agent.io import sqlite_scope as scopes
+
+    with scopes.sqlite_lane_read_scope():
+        with reader.readonly_sqlite_connection(database) as hot:
+            conn = hot._target
+        for i in range(scopes._SQLITE_SCOPE_MAX_CONNECTIONS_COUNT):
+            path = database.with_name(f"short-{i}.sqlite3")
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("PRAGMA user_version=1")
+            with reader.readonly_sqlite_connection(path, stable_wal_snapshot=True) as short:
+                assert short.execute("PRAGMA user_version").fetchone() == (1,)
+        assert len(scopes.current_projection_scope().reads) == 1
+        with reader.readonly_sqlite_connection(database) as again:
+            assert again._target is conn
+
+
+@pytest.mark.parametrize("suffix", ["-journal", "-wal", "-shm"])
+def test_held_reader_validates_sidefiles_each_tick(database, suffix, monkeypatch):
+    from agent_py_agent.agent.io.sqlite_scope import sqlite_lane_read_scope
+
+    checked = []
+    original = reader._regular_file_stat
+    side = database.with_name(database.name + suffix)
+
+    def check(path, *, require_owner=False, transient_unlinked=False):
+        if path == side:
+            checked.append(path)
+        return original(path, require_owner=require_owner, transient_unlinked=transient_unlinked)
+
+    monkeypatch.setattr(reader, "_regular_file_stat", check)
+    with sqlite_lane_read_scope():
+        with guard.sqlite_wakeup():
+            for _ in range(2):
+                with reader.readonly_sqlite_connection(database) as db:
+                    assert db.execute("PRAGMA user_version").fetchone() == (7,)
+        assert checked == [side]
+        target = database.with_name("protected")
+        target.write_bytes(b"untouched")
+        os.link(target, side)
+        with guard.sqlite_wakeup(), pytest.raises(reader.ProjectionReadUnavailableError, match="single-link regular"):
+            with reader.readonly_sqlite_connection(database):
+                pytest.fail("车道下一拍必须拒绝侧车链接")
+        assert checked == [side, side]
+        assert target.read_bytes() == b"untouched"

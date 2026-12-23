@@ -341,6 +341,7 @@ class _ProjectionSQLiteConnection(TrackedSQLiteConnection):
 
     _verified_cold_wal = False
     _projection_binding: _ProjectionReadBinding | None = None
+    _sidefile_wakeup: object | None = None
 
 
 def _same_database(path: Path, identity: tuple[int, int]) -> bool:
@@ -353,7 +354,7 @@ def _same_database(path: Path, identity: tuple[int, int]) -> bool:
 
 
 def _reused_binding_decision(path: Path, conn: _ProjectionSQLiteConnection) -> bool:
-    from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred, runtime_db_recovery_pending
+    from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred, current_sqlite_wakeup, runtime_db_recovery_pending
 
     binding = conn._projection_binding
     # 目录搬走后再用链接指回原地，主库 inode 仍然相同。借已持有的代次门核实内核路径，不另开主库。
@@ -362,6 +363,10 @@ def _reused_binding_decision(path: Path, conn: _ProjectionSQLiteConnection) -> b
         return False
     if runtime_db_recovery_pending(path):
         raise RuntimeDatabaseDeferred("recovery_pending")
+    wakeup = current_sqlite_wakeup()
+    if wakeup is None or conn._sidefile_wakeup is not wakeup:
+        _verify_sidefiles(path, transient_unlinked=True)
+        conn._sidefile_wakeup = wakeup
     return True
 
 
@@ -469,7 +474,9 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                                stable_wal_snapshot: bool = False, readonly_shm: bool = False, busy_wait: bool = False):
     from ..runtime_db.recovery_guard import (
         RuntimeDatabaseDeferred,
+        begin_sqlite_borrow,
         classify_sqlite_operational_error,
+        current_sqlite_wakeup,
         guarded_runtime_connect,
         retire_local_idle_runtime_connections,
         runtime_db_recovery_pending,
@@ -488,6 +495,7 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
     capacity_deadline = now + min(native_timeout, SQLITE_POOLED_CAPACITY_WAIT_SECONDS) if blocking else now
     if deadline is not None:
         capacity_deadline = min(capacity_deadline, deadline)
+    begin_sqlite_borrow(path)
     mode_key = (require_private_directory, stable_wal_snapshot)
     posix = not _windows_sqlite_platform()
     directory_capacity = None
@@ -568,7 +576,8 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                 if stage == "not_started" and runtime_db_recovery_pending(path):
                     raise RuntimeDatabaseDeferred("recovery_pending")
                 # 稳定快照在本次打开前已逐一核实侧车及 WAL 覆盖。
-                if not posix or (not opened and generation is None):
+                if (not posix or (not opened and generation is None)
+                        or (opened and current_sqlite_wakeup() is None and not immutable_version)):
                     _verify_sidefiles(path, transient_unlinked=True, require_wal_coverage=generation is not None)
                 if immutable_version and _read_wal_generation(path) != (True, immutable_version[0]):
                     raise BlockingIOError(errno.EAGAIN, "readonly SQLite cold snapshot changed")
@@ -671,6 +680,7 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                 if posix:
                     opened_fd = conn._generation_fd
                 if cacheable and scope_owned:
+                    conn._sidefile_wakeup = current_sqlite_wakeup()
                     conn._projection_binding = _ProjectionReadBinding(
                         identity, conn._generation_fd, os.fsencode(generation_path),
                     )

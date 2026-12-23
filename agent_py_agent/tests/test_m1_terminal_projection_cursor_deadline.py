@@ -94,7 +94,11 @@ def test_unbounded_reads_retain_generation_contract(tmp_path, monkeypatch):
     with index.connect():
         pass
     marker = index.path.with_name(index.path.name + ".generation.lock")
-    assert not marker.exists()
+    # 写方初始化代次门，限时读既不替换它，也不替缺代次门的旧库创建它。
+    original = marker.stat()
+    assert RecoveryPendingIndex(tmp_path, blocking=False, deadline=time.monotonic() + 5).terminal_work_state() == (True, 0)
+    assert marker.stat() == original
+    marker.unlink()
     assert RecoveryPendingIndex(tmp_path, blocking=False, deadline=time.monotonic() + 5).terminal_work_state() == (True, 0)
     assert not marker.exists()
     handle = _existing_generation(index)

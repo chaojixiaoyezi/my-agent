@@ -973,7 +973,8 @@ class RuntimeRepository(
 
         # 只合并普通作用域内的物理打开。嵌套事务的外层租期仍在用，会独立取连接。
         if os.name == "posix" and not self.read_only and not self.existing_only and owns_connection_scope():
-            with self._runtime_connection_scope(identity) as conn:
+            # 显式事务与普通读写分开借用，普通连接的临时表、会话状态不能渗入事务。
+            with self._runtime_connection_scope(identity, scope_tag=RuntimeRepository.transaction) as conn:
                 yield conn
             return
         conn = self._runtime_connect()

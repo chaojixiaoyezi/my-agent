@@ -35,6 +35,8 @@ from ..runtime_db.recovery_guard import (
     runtime_db_corruption_recovery_pending,
     runtime_db_exclusive_owned,
     runtime_db_recovery_pending,
+    begin_sqlite_borrow,
+    long_sqlite_request,
     sqlite_wakeup,
     suppress_close_checkpoint,
 )
@@ -548,7 +550,7 @@ _LANE_READ_SCOPE: ContextVar[_ConnectionScope | None] = ContextVar("sqlite_lane_
 @contextmanager
 def sqlite_request_scope():
     if os.name == "posix":
-        with sqlite_connection_reuse():
+        with long_sqlite_request(), sqlite_connection_reuse():
             yield
     else:
         yield
@@ -770,6 +772,7 @@ def scoped_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3
     S3-11b：prepare(conn) 放每次借用的工作（按本次期限的 busy_timeout、读事务、按次的安装核对）。工厂只做固定设置，
     复用的连接也照样经过 prepare，等价于每次新开；prepare 失败时这条连接按借用失败退役，不会被缓存或停放。
     """
+    begin_sqlite_borrow(path)
     recovery_pending = runtime_db_recovery_pending(path)
     recovery_clear = not recovery_pending
     if (not read_only and recovery_pending and runtime_db_corruption_recovery_pending(path)
@@ -1035,13 +1038,21 @@ def borrow_reused_projection_read(
     if scope is None or (key not in scope.reads and scope is not _LANE_READ_SCOPE.get()):
         yield None
         return
-    slot = _projection_slot(scope, key)
-    conn = checkout_parked_runtime_connection(slot.parked) if slot is not None else None
+    # 跨车道只探测停放栈。缺代次门、immutable 等短读不能先占槽再逐出热连接。
+    slot = scope.reads.get(key)
+    if slot is not None and slot.active:
+        yield None
+        return
+    parked = slot.parked if slot is not None else (path, True, (sqlite_lane_read_scope, *key[1:]))
+    conn = checkout_parked_runtime_connection(parked)
     if conn is None:
         yield None
         return
     try:
         reusable = verify_before(conn)
+        if reusable and slot is None:
+            slot = _projection_slot(scope, key)
+            reusable = slot is not None
     except BaseException as error:
         _cleanup_preserving_error(lambda: close_runtime_connection(conn), error)
         raise
@@ -1109,6 +1120,8 @@ def scoped_guarded_connection(path: Path, read_only: bool, connect: Callable[[],
                               *, shared=None, prepare=None, admission_wait_seconds=None,
                               _recovery_checked: bool = False, scope_tag=None) -> Iterator[sqlite3.Connection]:
     """为已有代次门的工厂选择原请求缓存、短连接和结构错误清理；shared 与 prepare 见 scoped_connection（S3-11a/b）。"""
+    if not _recovery_checked:
+        begin_sqlite_borrow(path)
     if not _recovery_checked and runtime_db_recovery_pending(path) and not runtime_db_exclusive_owned(path):
         retire_idle_runtime_connections(path)
         raise RuntimeDatabaseDeferred("recovery_pending")

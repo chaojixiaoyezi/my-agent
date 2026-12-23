@@ -222,7 +222,7 @@ def _connect(
         readonly_sqlite_connection,
     )
     from ..io.sqlite_pool import open_budgeted_sqlite
-    from ..io.sqlite_scope import projection_writer_lease
+    from ..io.sqlite_scope import owns_connection_scope, projection_writer_lease
     from .io import _armed_request_deadline
     from .recovery_pending_index import (
         note_projection_write,
@@ -271,7 +271,7 @@ def _connect(
                 changed = False
                 try:
                     writer = (projection_writer_lease(path, timeout=timeout, opener=_connect, before_open=before_open)
-                              if os.name == "posix"
+                              if os.name == "posix" and owns_connection_scope()
                               else closing(open_budgeted_sqlite(path, path.as_uri() + "?mode=rw", uri=True,
                                                                  timeout=timeout)))
                     with writer as conn, conn:
