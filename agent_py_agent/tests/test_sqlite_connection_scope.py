@@ -288,10 +288,12 @@ def test_runtime_transaction_stays_independent_inside_scope(tmp_path, connect_ev
         with pytest.raises(sqlite3.ProgrammingError):
             explicit.execute("SELECT 1")
         with pytest.raises(ValueError), repo.transaction() as failed:
+            assert_reused_lease(failed, explicit)
             failed.execute("INSERT INTO metadata(key,value) VALUES('failed','discard')")
             raise ValueError("rollback")
         with repo._runtime_connection() as reused:
             assert_reused_lease(reused, cached)
             assert reused.execute("SELECT value FROM metadata WHERE key='tx'").fetchone()[0] == "committed"
             assert reused.execute("SELECT value FROM metadata WHERE key='failed'").fetchone() is None
-    assert len(connect_events) == 3
+    # 普通借用与显式事务独立，连续事务可复用已提交或回滚完毕的物理连接。
+    assert len(connect_events) == 2

@@ -692,27 +692,26 @@ class _LocalStoreRecordLogger:
         metadata = params.metadata or {}
         from ..io.sqlite_scope import sqlite_connection_reuse
 
-        # S3-10g：写记录、读回结果与记事件在没有作用域的线程上（子代理派工、停止处理）各开一条本库连接；
-        #   三步共用一条（已有自有作用域时并入），返回前作用域关闭。
+        values = LocalRecordInput(
+            source_type=params.source_type,
+            source_id=params.source_id,
+            title=params.title,
+            content=params.content,
+            metadata=metadata,
+            visibility=params.visibility,
+            record_id=params.record_id,
+        )
+        # 精简载荷仍补上身份键，时间线在记录被 TTL 删掉后靠它们回退显示来源。
+        payload = ({"source_type": params.source_type, "source_id": params.source_id, **params.event_payload}
+                   if params.event_payload is not None else
+                   {"source_type": params.source_type, "source_id": params.source_id, "title": params.title, **metadata})
         with sqlite_connection_reuse():
-            record = self.upsert_record(
-                LocalRecordInput(
-                    source_type=params.source_type,
-                    source_id=params.source_id,
-                    title=params.title,
-                    content=params.content,
-                    metadata=metadata,
-                    visibility=params.visibility,
-                    record_id=params.record_id,
-                )
-            )
-            # S2-7：精简载荷仍补上身份键，时间线在记录被 TTL 删掉后靠它们回退显示来源。
-            payload = ({"source_type": params.source_type, "source_id": params.source_id, **params.event_payload}
-                       if params.event_payload is not None else
-                       {"source_type": params.source_type, "source_id": params.source_id, "title": params.title,
-                        **metadata})
+            if os.name == "posix" and self._operations_elsewhere:
+                # 记录、FTS 和随附审计均已就绪，在原锁内一起提交，不把写事务带入模型等待。
+                return _upsert_record_serialized(self, values, audit=(str(params.event_type), payload))
+            record = self.upsert_record(values)
             self.record_event(str(params.event_type), record_id=record.id, payload=payload)
-        return record
+            return record
 
     def get_record(self, record_id: str) -> LocalSearchResult | None:
         """按 ID 读取一条记录。"""
@@ -979,7 +978,7 @@ def _derived_mutation_lock(store, *, blocking=True):
 
 # LLM: 保持原body→records/FTS/event→commit算法和C固定事务，只额外与TTL清理互斥，不复制写入权威。
 # 函数用途: 在共享派生锁与同 record_id 跨进程正文路径锁下并发发表不同记录，保证同 ID 正文与 SQL 顺序一致。
-def _upsert_record_serialized(store, params):
+def _upsert_record_serialized(store, params, *, audit=None):
     cpu = store._prepare_record_cpu(params)
     content_path = store._content_file(cpu.record_id)
     from .maintenance import (
@@ -1055,6 +1054,9 @@ def _upsert_record_serialized(store, params):
                             fts_rid = store._replace_fts_row(conn, prepared.record_id, prepared.title, prepared.content)
                         _fts_managed_write_finish(conn, witness, prepared.record_id, fts_rid)
                 store._record_upsert_event(conn, prepared)
+                if audit is not None:
+                    event_type, payload = audit
+                    store._record_event(conn, event_type, prepared.record_id, payload)
                 with local_store_stage("local_store_commit_ms"):
                     conn.commit()
         finally:

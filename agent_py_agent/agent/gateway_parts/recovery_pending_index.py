@@ -39,6 +39,7 @@ from ..observability import health_metrics
 from ..runtime_db.recovery_guard import (
     RuntimeDatabaseDeferred,
     RuntimeDatabaseRecoveryRequired,
+    begin_sqlite_borrow,
     request_runtime_db_recovery,
     runtime_db_generation_guard,
     runtime_db_recovery_pending,
@@ -402,6 +403,7 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
             try:
                 check_io_deadline(deadline)
                 verify()
+                begin_sqlite_borrow(path)
                 if runtime_db_recovery_pending(path):
                     _heal_projection_conflict(path, parent_fd)
                     _require_projection_generation(path)

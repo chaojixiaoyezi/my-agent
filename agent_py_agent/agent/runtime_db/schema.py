@@ -1375,7 +1375,7 @@ class RuntimeSchemaMixin:
             raise
 
     @contextmanager
-    def _runtime_connection_scope(self, identity=None) -> Iterator[sqlite3.Connection]:
+    def _runtime_connection_scope(self, identity=None, *, scope_tag=None) -> Iterator[sqlite3.Connection]:
         # 只读借用由 _runtime_connection 直接打开，不经过可触发恢复写入的通用作用域。
         if getattr(self, "existing_only", False):
             conn = self._runtime_connect()
@@ -1399,7 +1399,8 @@ class RuntimeSchemaMixin:
             return conn
 
         # 60TUI-W1：只有 parked_runtime_connection_reuse 声明了开启方标签的读写借用走停放复用；只读借用从不停放。
-        with scoped_guarded_connection(self.db_path, False, connect, shared=_RUNTIME_PARKING_OPENER.get()) as conn:
+        shared = _RUNTIME_PARKING_OPENER.get() if scope_tag is None else None
+        with scoped_guarded_connection(self.db_path, False, connect, shared=shared, scope_tag=scope_tag) as conn:
             remaining = model_read_timeout_ms()
             with sqlite_attempt_busy_timeout(conn, remaining) if remaining is not None else nullcontext():
                 if not fresh:
