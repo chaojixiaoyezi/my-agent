@@ -4,9 +4,11 @@ import os
 import sqlite3
 import subprocess
 import sys
+import time
 from contextlib import suppress
 from functools import partial
 from pathlib import Path
+from threading import Thread
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -24,6 +26,8 @@ from agent_py_agent.agent.conversation import (
 )
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.runtime_db.schema import runtime_db_path
+from agent_py_agent.agent.scheduler import recovery
+from agent_py_agent.agent.scheduler.control import recover_monitor
 from agent_py_agent.agent.scheduler.execution_policy import resolve_execution_target
 from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
 from agent_py_agent.agent.settings import AgentConfig
@@ -96,14 +100,14 @@ def _open(root, *steps):
 def _first_life(root, moment):
     steps = {"thinking": ("die",), "tool_done": (_write(root), "die"), "tool_running": (_write(root),),
              "answered": (ANSWER,), "tool_answered": (_write(root), ANSWER), "sending": (ANSWER,), "quiet_stored": (ANSWER,),
-             "pre_script": (), "execution_target": ()}
+             "pre_script": (), "execution_target": (), "pre_script_running": ()}
     case = _open(Path(root), *steps[moment])
     thread = case.store.threads.get_or_create({
         "canonical_user_id": "user-1", "channel": "feishu", "channel_conversation_id": "chat-1",
         "channel_user_id": "open-1", "now": 900.0})
     case.store.messages.append({"thread_id": thread.thread_id, "role": "user", "content": "定时提醒我", "channel": "feishu"})
-    if moment in ("pre_script", "execution_target"):
-        _script_monitor(case, thread.thread_id, moment)
+    if moment in ("pre_script", "execution_target", "pre_script_running"):
+        _script_monitor(case, thread.thread_id, moment.removesuffix("_running"))
     else:
         _create_job(case.agent, thread.thread_id, "开会提醒")
     if moment == "tool_running":
@@ -118,6 +122,8 @@ def _first_life(root, moment):
         note = case.repo.record_pre_script
         case.repo.record_pre_script = lambda run, claim, seen: (
             note(run, claim, seen) if seen["status"] == "started" else os._exit(9))
+    if moment == "pre_script_running":
+        case.agent.tools.tools["scripts"].execute = lambda *_args, **_kwargs: os._exit(9)
     if moment == "execution_target":
         case.repo.record_rule_result = lambda *_args, **_kwargs: os._exit(9)
     if moment == "sending":
@@ -202,6 +208,23 @@ def test_a_script_that_has_ended_is_not_run_a_second_time(tmp_path, kind):
         answer, = _sent(case)
         assert SHIPPED in answer and case.model.seen == []
     assert _rounds(case)[1_000]["status"] == "done" and not _notices(case)
+
+
+def test_recovering_a_monitor_by_hand_does_not_lock_itself(tmp_path, monkeypatch):
+    """手动恢复先于后台恢复碰到这一轮：在账本写锁内裁决，不能再去取脚本库的同一把锁。"""
+    _die(tmp_path, "pre_script_running")
+    with monkeypatch.context() as patch:
+        patch.setattr(recovery, "recover_run_page", lambda *_args, **_kwargs: [])  # 启动时账本正忙，后台恢复推迟
+        case = _open(tmp_path)
+    job, = case.repo.list_jobs()[0]
+    done = []
+    Thread(target=lambda: done.append(recover_monitor(
+        case.agent, case.repo, job["job_id"], job["version"], host_foreground_interactive=True)), daemon=True).start()
+    deadline = time.monotonic() + 30
+    while not done and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert done, "恢复一直没有返回"
+    assert _rounds(case)[1_000]["status"] == "unknown" and not (tmp_path / "shipped.log").exists()
 
 
 @pytest.mark.parametrize("died", (True, False), ids=("sudden_death", "close_refused"))
