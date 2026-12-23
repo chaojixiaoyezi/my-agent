@@ -85,11 +85,12 @@ def locked_transcript_path(path: Path, *, blocking: bool = True):
 
 @contextmanager
 def transcript_write_lock(path: Path, *, blocking: bool = True):
-    """获取热正文外层写锁：owner 线程用进程内路径锁，非 owner 线程用跨进程文件锁。"""
+    """获取热正文外层写锁：owner 线程用进程内路径锁（绝不建 .lock 旁文件），非 owner 线程用跨进程文件锁。"""
     resolved = resolve_transcript_owner_dedupe(path)
-    if resolved is not None and ensure_owner_message_dedupe(resolved[0], for_write=True):
+    if resolved is not None:
+        used_owner = ensure_owner_message_dedupe(resolved[0], for_write=True)
         with locked_transcript_path(path, blocking=blocking):
-            yield True
+            yield used_owner
         return
     from ..common.json_io import locked_json_path
 
@@ -833,15 +834,16 @@ def ensure_owner_message_dedupe(owner_root: Path, *, for_write: bool = True) -> 
 
     _register_dedupe_close_hook()
     key = str(owner_root)
+    can_write = kept_files.is_writable_process() or kept_files.is_enabled(owner_root, scope="user")
     if key in _switched_dedupe_owners:
-        if kept_files.is_writable_process() and key not in _reconciled_dedupe_owners:
+        if can_write and key not in _reconciled_dedupe_owners:
             _reconcile_owner_message_dedupe(owner_root)
         return True
     if is_owner_message_dedupe_marked(owner_root):
-        if kept_files.is_writable_process() and key not in _reconciled_dedupe_owners:
+        if can_write and key not in _reconciled_dedupe_owners:
             _reconcile_owner_message_dedupe(owner_root)
         return True
-    if not kept_files.is_writable_process():
+    if not can_write:
         return False
     if not for_write and not _iter_owner_legacy_dedupe_dbs(owner_root):
         return True

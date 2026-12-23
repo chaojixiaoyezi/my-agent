@@ -517,9 +517,8 @@ def test_append_once_existing_row_backfills_missing_thread_activity_without_over
         first = store.messages.append_once(req_old, dedupe_key="dk-backfill-1")
 
         # 模拟正文落盘后、线程活动尚未更新就崩溃的状态
-        store.threads.update_atomic(
-            thread.thread_id,
-            lambda t: replace(t, updated_at=1000.0, last_user_message_id="", last_user_request_id=""),
+        store.threads.write(
+            replace(thread, updated_at=1000.0, last_user_message_id="", last_user_request_id="")
         )
         stale = store.threads.require(thread.thread_id)
         assert stale.updated_at == 1000.0 and stale.last_user_message_id == "" and stale.last_user_request_id == ""
