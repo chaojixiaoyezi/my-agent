@@ -566,6 +566,7 @@ def _verify_db_target_files(target: RuntimeDbAdoptionTarget) -> bool:
 def check_update_storage(roots: Sequence[Path], *, readonly_shm: bool = False) -> str:
     """包名与自报版本均不能证明兼容。未有可信代际 3 包合同前，凡已切换一律不交接。"""
     from ..io.readonly_sqlite import readonly_sqlite_connection, wal_coverage_unavailable
+    from ..user_space import kept_files
 
     if not roots:
         return "storage_inventory_unknown"
@@ -580,7 +581,7 @@ def check_update_storage(roots: Sequence[Path], *, readonly_shm: bool = False) -
                     readonly_shm=readonly_shm,
                 ) as conn:
                     _, generation, _ = read_runtime_schema_generation(conn)
-                    if generation >= RUNTIME_DB_SCHEMA_GENERATION_STORAGE:
+                    if generation >= RUNTIME_DB_SCHEMA_GENERATION_STORAGE or kept_files.has_kept_state(conn):
                         raised = True
             except OSError as exc:
                 if not wal_coverage_unavailable(exc):

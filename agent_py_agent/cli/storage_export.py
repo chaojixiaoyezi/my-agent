@@ -933,6 +933,29 @@ def rollback(args, *, prefix=None, expected=None):
             fence.check()
 
         batch.restore_memory_migration_backups(roots, check_backup_handoff)
+        from ..agent.runtime_db.offline_generation_adoption import discover_runtime_db_targets
+        from ..agent.user_space import kept_files
+
+        kept_exported = False
+        gw_root = services.paths.root
+        if gw_root is not None:
+            check_backup_handoff()
+            if kept_files.count_kept_state(gw_root, scope="gateway") != (0, 0):
+                kept_files.export_all(gw_root, scope="gateway")
+                kept_exported = True
+        seen_owners: set[Path] = set()
+        for home_root in roots:
+            for db_target in discover_runtime_db_targets(home_root):
+                if db_target.scope not in ("primary", "owner"):
+                    continue
+                owner_key = db_target.owner_home.resolve(strict=False)
+                if owner_key in seen_owners:
+                    continue
+                seen_owners.add(owner_key)
+                check_backup_handoff()
+                if kept_files.count_kept_state(db_target.owner_home, scope="user") != (0, 0):
+                    kept_files.export_all(db_target.owner_home, scope="user")
+                    kept_exported = True
         try:
             frozen = batch.freeze(roots)
         except batch.DeltaPending:
@@ -945,6 +968,11 @@ def rollback(args, *, prefix=None, expected=None):
         if isinstance(frozen, batch.NoExport):
             confirm_scope()
             fence.check()
+            if kept_exported:
+                _emit(args, "export")
+                _emit(args, "restore")
+                _emit(args, "handoff", "handed_off", receipt=frozen.receipt, next_step=_next_step(services))
+                return 0
             _emit(args, "export", "nothing_to_export")
             _emit(args, "restore", "nothing_to_export")
             outcome = "handed_off" if frozen.receipt is not None else "nothing_to_export"

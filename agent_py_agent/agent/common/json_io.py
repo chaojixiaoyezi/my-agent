@@ -456,7 +456,7 @@ def write_private_text_file_atomic_unlocked(
     kept = _kept_files()
     if kept.active_ref(path) is not None:
         data = (_encode_text(content, newline="", errors="surrogateescape") if preserve_bytes else _encode_text(content))
-        kept.write(path, data)
+        kept.write(path, data, durable=durable)
         return
     tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
     replaced = False
@@ -487,6 +487,12 @@ def write_private_text_file_atomic_unlocked(
 #   大小不同或读失败一律按“已变”交给原耐久写，所以跳过时磁盘内容与权限都和重写后相同，崩溃语义不变。
 # 函数用途: 判断私有文本文件当前字节是否已等于待写正文，供每轮投影写做内容幂等跳过。
 def private_text_file_matches(path: Path, content: str) -> bool:
+    kept = _kept_files()
+    if kept.active_ref(path) is not None:
+        try:
+            return kept.read(path) == content.encode("utf-8")
+        except FileNotFoundError:  # absent: kept row not yet created cannot match pending write
+            return False
     try:
         info = os.lstat(path)
     except OSError:
@@ -629,7 +635,7 @@ def write_private_json_file_atomic_no_newline_unlocked(
     if kept.active_ref(path) is not None:
         data = _encode_text(serialize_private_json_no_newline(payload, sort_keys=sort_keys))
         check_io_deadline(deadline)
-        kept.write(path, data)
+        kept.write(path, data, durable=durable)
         if durable and commit_barrier is not None:
             commit_barrier(path)
         return
@@ -1248,7 +1254,7 @@ def _is_kept_gateway_lock_only_path(path: Path) -> bool:
 
 
 def _path_lock_key(path: Path) -> tuple[int, int, str] | str:
-    if _kept_files().active_ref(path) is not None or _is_kept_gateway_lock_only_path(path):
+    if _kept_files().will_use_kept(path) or _is_kept_gateway_lock_only_path(path):
         return os.path.abspath(os.fspath(path))
     # 保留 Windows 实际大小写/挂载点及非常规路径的原解析；文件夹存在时用 (父目录 dev, ino, 文件名) 而不做 realpath。
     if os.name == "nt" or path.name in ("", ".", ".."):
@@ -1366,7 +1372,8 @@ def _locked_json_path(path: Path, *, blocking: bool = True, birth_commit: Callab
             reason = "共享文件线程锁繁忙" if deadline_s is None else "共享文件线程锁取锁超时"
             raise BlockingIOError(reason)
         if _kept_files().active_ref(path) is not None or _is_kept_gateway_lock_only_path(path):
-            yield
+            with _kept_files().locked_path_scope(path):
+                yield
             return
         options = {} if birth_commit is None else {"birth_commit": birth_commit}
         if level is not None:

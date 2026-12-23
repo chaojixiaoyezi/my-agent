@@ -1143,11 +1143,16 @@ def _run_scoped_steps(agent, user_prompt: str, params: RunParams, *, park: bool)
     from ..backends.provider_headers import provider_runtime_scope
     from ..backends.request_scope import foreground_model_scope
     from ..conversation.model_execution_scope import selected_model_scope
+    from ..user_space import kept_files
 
     attrs = params.task_attributes or {}
-    with provider_runtime_scope(agent, params), selected_model_scope(
-        agent, inherited=params.context_scope == "task_local",
-        thread_id=str(attrs.get("conversation_thread_id") or ""),
+    with (
+        kept_files.writable_process_scope(),
+        provider_runtime_scope(agent, params),
+        selected_model_scope(
+            agent, inherited=params.context_scope == "task_local",
+            thread_id=str(attrs.get("conversation_thread_id") or ""),
+        ),
     ):
         with foreground_model_scope(agent.backend):
             return (yield from _run_with_params(agent, user_prompt, params, park=park))

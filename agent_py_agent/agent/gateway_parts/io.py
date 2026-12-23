@@ -1171,7 +1171,7 @@ def _locked_json_path(path: Path, *, blocking: bool = True, category=None):
             with ordered_lock(level, handle.lock, blocking=blocking, observed_path=path) as acquired:
                 if not acquired:
                     raise BlockingIOError("original_file_transition_busy")
-                with _held_gateway_lock():
+                with _held_gateway_lock(), _kept_files().locked_path_scope(path):
                     yield
             return
         with _scoped_commit_deadline(armed):
@@ -1181,7 +1181,7 @@ def _locked_json_path(path: Path, *, blocking: bool = True, category=None):
                 if not acquired:
                     raise GatewayLockDeadlineExpired()
                 _check_http_lock_deadline(armed, deadline)
-                with _held_gateway_lock():
+                with _held_gateway_lock(), _kept_files().locked_path_scope(path):
                     yield
         return
     if not blocking:

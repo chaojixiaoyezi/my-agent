@@ -36,9 +36,13 @@ from types import EllipsisType
 from ..common.strict_json import load_strict_json
 from ..contracts.optimization_contracts import require_schema_generation
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, TrackedSQLiteConnection
+from ..io.sqlite_lease import SQLiteConnectionLease
 from ..io.sqlite_schema import schema_fingerprint, schema_is_current, stamp_schema
 from ..io.sqlite_scope import (
+    _GuardedKey,
+    _release_entry,
     current_commit_durability,
+    current_connection_scope,
     owns_connection_scope,
     scoped_guarded_connection,
     shareable_open_requested,
@@ -593,6 +597,23 @@ _BASE_RUNTIME_SQL = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_memory_feedback_latest "
     "ON memory_feedback_receipts(entry_id, version, created_at DESC, receipt_id DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS kept_files (
+        family TEXT NOT NULL,
+        key TEXT NOT NULL,
+        body BLOB NOT NULL,
+        mtime_ns INTEGER NOT NULL,
+        revision INTEGER NOT NULL CHECK(revision > 0),
+        PRIMARY KEY(family, key)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS kept_families (
+        family TEXT PRIMARY KEY,
+        enabled INTEGER NOT NULL,
+        changes INTEGER NOT NULL
+    )
+    """,
 )
 
 
@@ -1096,9 +1117,15 @@ class RuntimeSchemaMixin:
     """连接与建表。模式对齐 local_storage.schema（WAL+外键+busy_timeout）。"""
 
     def _heal_runtime_db_before_open(self) -> None:
-        if (self.read_only or self.existing_only or runtime_db_exclusive_owned(self.db_path)
-                or not (os.path.lexists(f"{self.db_path}{SALVAGE_REQUEST_SUFFIX}")
-                        or runtime_db_recovery_pending(self.db_path))):
+        if self.read_only or self.existing_only or runtime_db_exclusive_owned(self.db_path):
+            return
+        scope = current_connection_scope() if owns_connection_scope() else None
+        salvage_key = ("runtime_salvage_clear", Path(os.path.abspath(self.db_path))) if scope is not None else None
+        if scope is not None and salvage_key in scope.directories and not runtime_db_recovery_pending(self.db_path):
+            return
+        if not (os.path.lexists(f"{self.db_path}{SALVAGE_REQUEST_SUFFIX}") or runtime_db_recovery_pending(self.db_path)):
+            if scope is not None:
+                scope.remember_directory(salvage_key, True)
             return
         from .salvage import recover_runtime_database
 
@@ -1107,6 +1134,11 @@ class RuntimeSchemaMixin:
             raise runtime_db_recovery_error(report)
 
     def _observe_runtime_db_error(self, error: BaseException, identity) -> None:
+        if owns_connection_scope():
+            scope = current_connection_scope()
+            abs_path = Path(os.path.abspath(self.db_path))
+            scope.directories.pop(("runtime_salvage_clear", abs_path), None)
+            scope.directories.pop(("kept_verified", abs_path), None)
         classification = classify_sqlite_operational_error(error)
         if classification != "integrity_review":
             if isinstance(error, sqlite3.Error):
@@ -1375,9 +1407,35 @@ class RuntimeSchemaMixin:
             raise
 
     @contextmanager
+    def _kept_read_connection(self) -> Iterator[sqlite3.Connection]:
+        """同一回合连接作用域内复用已核验身份的运行库读借用，重复读不再重复核对路径。"""
+        if (self.read_only or self.existing_only or not owns_connection_scope()
+                or _RUNTIME_PARKING_OPENER.get() is not None):
+            with self._runtime_connection() as conn:
+                yield conn
+            return
+        scope = current_connection_scope()
+        abs_path = Path(os.path.abspath(self.db_path))
+        verified_key = ("kept_verified", abs_path)
+        cached_identity = scope.directories.get(verified_key)
+        if cached_identity is not None and not runtime_db_recovery_pending(abs_path):
+            identity = cached_identity
+        else:
+            self._heal_runtime_db_before_open()
+            identity = runtime_db_identity(self.db_path)
+            if identity is not None:
+                scope.remember_directory(verified_key, identity)
+        try:
+            with self._runtime_connection_scope(identity) as conn:
+                yield conn
+        except BaseException as error:
+            self._observe_runtime_db_error(error, identity)
+            raise
+
+    @contextmanager
     def _runtime_connection_scope(self, identity=None) -> Iterator[sqlite3.Connection]:
         # 只读借用由 _runtime_connection 直接打开，不经过可触发恢复写入的通用作用域。
-        if getattr(self, "existing_only", False):
+        if self.existing_only:
             conn = self._runtime_connect()
             original = None
             try:
@@ -1390,6 +1448,41 @@ class RuntimeSchemaMixin:
             finally:
                 _close_runtime_after_error(conn, original)
             return
+        shared_tag = _RUNTIME_PARKING_OPENER.get()
+        if identity is not None and shared_tag is None and owns_connection_scope():
+            scope = current_connection_scope()
+            abs_path = Path(os.path.abspath(self.db_path))
+            key = _GuardedKey(scope.pid, scope.thread_id, abs_path, False, None, None)
+            entry = scope.entries.get(key)
+            if (entry is not None and not entry.in_use and entry.cacheable
+                    and isinstance(entry.conn, TrackedSQLiteConnection)
+                    and entry.file_identity == identity
+                    and not runtime_db_recovery_pending(abs_path)):
+                entry.in_use = True
+                mark_runtime_connection_idle(entry.conn, False)
+                lease = SQLiteConnectionLease(entry.conn, owns_connection_scope)
+                body_error = None
+                try:
+                    remaining = model_read_timeout_ms()
+                    with sqlite_attempt_busy_timeout(lease, remaining) if remaining is not None else nullcontext():
+                        _verify_runtime_borrow(lease, identity)
+                        yield RuntimeWriteFence(lease, self.db_path)
+                except BaseException as exc:
+                    body_error = exc
+                    raise
+                finally:
+                    lease._invalidate()
+                    if (body_error is None and entry.conn._lease_error is None
+                            and not runtime_db_recovery_pending(abs_path)):
+                        if entry.conn.in_transaction:
+                            entry.conn.rollback()
+                        entry.conn.close_lease_cursors()
+                        entry.in_use = False
+                        scope.entries.move_to_end(key)
+                        mark_runtime_connection_idle(entry.conn, True)
+                    else:
+                        _release_entry(scope, key, entry, error=body_error)
+                return
         # 本次借用若刚新开物理连接，_runtime_connect 已在同一连接核过代际；复用时核对物理连接上的已验证版本。
         fresh = []
 
@@ -1399,7 +1492,7 @@ class RuntimeSchemaMixin:
             return conn
 
         # 60TUI-W1：只有 parked_runtime_connection_reuse 声明了开启方标签的读写借用走停放复用；只读借用从不停放。
-        with scoped_guarded_connection(self.db_path, False, connect, shared=_RUNTIME_PARKING_OPENER.get()) as conn:
+        with scoped_guarded_connection(self.db_path, False, connect, shared=shared_tag) as conn:
             remaining = model_read_timeout_ms()
             with sqlite_attempt_busy_timeout(conn, remaining) if remaining is not None else nullcontext():
                 if not fresh:

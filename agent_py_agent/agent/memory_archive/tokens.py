@@ -280,9 +280,16 @@ def _token_turn_row(ordinal: int, turn: dict[str, Any]) -> tuple[int, str, str, 
 
 def _read_token_ledger_json(path: Path, session_id: str) -> dict[str, Any]:
     from ..common.nofollow_fs import read_text_beneath
+    from ..user_space import kept_files
 
     try:
-        content = read_text_beneath(path.parent, (path.name,))
+        if kept_files.active_ref(path) is not None:
+            try:
+                content: str | None = kept_files.read(path).decode("utf-8")
+            except FileNotFoundError:  # absent: token ledger JSON projection row not yet created
+                content = None
+        else:
+            content = read_text_beneath(path.parent, (path.name,))
         legacy = json.loads(content) if content is not None else {}
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("TOKEN_LEDGER_LEGACY_JSON：本轮未写入，请先恢复可读的原 JSON 再重试") from exc
