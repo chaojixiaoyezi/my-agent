@@ -76,6 +76,29 @@ class KeptStat:
     st_size: int
     st_mtime_ns: int
     revision: int
+    st_mode: int = 0o100600
+
+    @property
+    def st_mtime(self) -> float:
+        return self.st_mtime_ns / 1_000_000_000
+
+    @property
+    def st_ctime(self) -> float:
+        return self.st_mtime_ns / 1_000_000_000
+
+
+@dataclass
+class _ReadonlyProbeState:
+    root: Path
+    scope: KeptScope
+    db_path: Path
+    deadline: float | None
+    stack: ExitStack
+    attempted: bool = False
+    conn: sqlite3.Connection | None = None
+    error: BaseException | None = None
+    family_changes: dict[str, int] | None = None
+    db_identity: tuple[int, int] = (0, 0)
 
 
 class _ThreadTxnState(threading.local):
@@ -85,6 +108,7 @@ class _ThreadTxnState(threading.local):
         self.txn_stacks: dict[str, ExitStack] = {}
         self.lock_scopes: dict[str, int] = {}
         self.observed_revisions: dict[str, int] = {}
+        self.readonly_probes: dict[str, _ReadonlyProbeState] = {}
 
 
 _LOCAL = _ThreadTxnState()
@@ -97,11 +121,14 @@ _CHECKED_LEGACY_FAMILIES: set[str] = set()
 _NO_LEGACY_ARCHIVE_ROOTS: set[str] = set()
 _CLOSE_HOOKS: list[Callable[[Path | None], None]] = []
 _WRITABLE_PROCESS = False
+_WRITABLE_SCOPE_OVERRIDE: bool | None = None
 
 
 def declare_writable_process() -> None:
     """由网关启动或本机直接运行主入口声明本进程允许首次触碰时切换未标记类。"""
     global _WRITABLE_PROCESS
+    if _WRITABLE_SCOPE_OVERRIDE is False:
+        return
     _WRITABLE_PROCESS = True
 
 
@@ -111,13 +138,17 @@ def is_writable_process() -> bool:
 
 @contextmanager
 def writable_process_scope(enabled: bool = True) -> Iterator[None]:
-    global _WRITABLE_PROCESS
+    global _WRITABLE_PROCESS, _WRITABLE_SCOPE_OVERRIDE
     previous = _WRITABLE_PROCESS
-    _WRITABLE_PROCESS = bool(enabled)
+    prev_override = _WRITABLE_SCOPE_OVERRIDE
+    flag = bool(enabled)
+    _WRITABLE_PROCESS = flag
+    _WRITABLE_SCOPE_OVERRIDE = flag
     try:
         yield
     finally:
         _WRITABLE_PROCESS = previous
+        _WRITABLE_SCOPE_OVERRIDE = prev_override
 
 
 @contextmanager
@@ -277,13 +308,129 @@ def _borrow_gateway_connection(db_path: Path, *, initialize: bool = False) -> It
 def _user_repo(root: Path, *, writable: bool) -> RuntimeRepository:
     db_path = db_path_for_root(root, "user")
     if not writable:
-        return RuntimeRepository(db_path, read_only=True)
+        return RuntimeRepository(db_path, read_only=True, existing_only=True)
     key = str(db_path)
     repo = _USER_REPOS.get(key)
     if repo is None:
         repo = RuntimeRepository(db_path)
         _USER_REPOS[key] = repo
     return repo
+
+
+def _open_readonly_probe_conn(probe: _ReadonlyProbeState) -> sqlite3.Connection | None:
+    if probe.attempted:
+        if probe.error is not None:
+            raise probe.error
+        return probe.conn
+    probe.attempted = True
+    try:
+        info = os.lstat(probe.db_path)
+    except FileNotFoundError:  # absent: cold owner has no runtime.db on disk yet
+        return None
+    except OSError as exc:
+        probe.error = exc
+        raise
+    if not stat_is_regular(info) or info.st_nlink != 1:
+        err = ValueError(f"non-regular sqlite database file: {probe.db_path}")
+        probe.error = err
+        raise err
+    probe.db_identity = (int(info.st_dev), int(info.st_ino))
+    try:
+        if probe.scope == "gateway":
+            probe.conn = probe.stack.enter_context(_borrow_gateway_connection(probe.db_path, initialize=False))
+        else:
+            repo = RuntimeRepository(probe.db_path, read_only=True, existing_only=True)
+            probe.conn = probe.stack.enter_context(repo._runtime_connection(deadline=probe.deadline))
+    except BaseException as exc:
+        probe.error = exc
+        raise
+    return probe.conn
+
+
+def _probe_family_changes_map(probe: _ReadonlyProbeState) -> dict[str, int]:
+    if probe.family_changes is not None:
+        return probe.family_changes
+    conn = _open_readonly_probe_conn(probe)
+    if conn is None:
+        probe.family_changes = {}
+        return probe.family_changes
+    changes: dict[str, int] = {}
+    has_table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_families' LIMIT 1"
+    ).fetchone()
+    if has_table is not None:
+        for name, cnt in conn.execute("SELECT family, changes FROM kept_families WHERE enabled=1").fetchall():
+            changes[str(name)] = int(cnt)
+    probe.family_changes = changes
+    return changes
+
+
+@contextmanager
+def readonly_probe_scope(
+    root: Path,
+    *,
+    scope: KeptScope = "user",
+    deadline: float | None = None,
+) -> Iterator[Callable[[], sqlite3.Connection | None]]:
+    """冷用户/只读探针作用域：不切换未标记类、不常驻句柄，同一作用域至多只读打开库一次、退出即关。"""
+    resolved_root = Path(root)
+    db_path = db_path_for_root(resolved_root, scope)
+    db_key = str(db_path)
+    existing_probe = _LOCAL.readonly_probes.get(db_key)
+    if existing_probe is not None:
+        yield lambda: _open_readonly_probe_conn(existing_probe)
+        return
+    if db_key in _LOCAL.conns:
+        yield lambda: _LOCAL.conns.get(db_key)
+        return
+    stack = ExitStack()
+    probe = _ReadonlyProbeState(
+        root=resolved_root,
+        scope=scope,
+        db_path=db_path,
+        deadline=deadline,
+        stack=stack,
+    )
+    _LOCAL.readonly_probes[db_key] = probe
+    try:
+        yield lambda: _open_readonly_probe_conn(probe)
+    finally:
+        _LOCAL.readonly_probes.pop(db_key, None)
+        stack.close()
+
+
+def current_readonly_probe_connection(
+    root: Path,
+    *,
+    scope: KeptScope = "user",
+) -> tuple[bool, sqlite3.Connection | None]:
+    """若当前线程正处于该根的 readonly_probe_scope 中，返回 (True, 共享只读连接或None)。"""
+    db_key = str(db_path_for_root(Path(root), scope))
+    probe = _LOCAL.readonly_probes.get(db_key)
+    if probe is None:
+        return False, None
+    return True, _open_readonly_probe_conn(probe)
+
+
+def release_readonly_probe(
+    root: Path,
+    *,
+    scope: KeptScope = "user",
+) -> None:
+    """在同线程即将升级打开可写 RuntimeRepository 前，提前关闭并复位当前只读探针连接。"""
+    db_key = str(db_path_for_root(Path(root), scope))
+    probe = _LOCAL.readonly_probes.get(db_key)
+    if probe is None or not probe.attempted:
+        return
+    try:
+        probe.stack.close()
+    finally:
+        probe.stack = ExitStack()
+        probe.attempted = False
+        probe.conn = None
+        probe.error = None
+        probe.family_changes = None
+        probe.db_identity = (0, 0)
 
 
 @contextmanager
@@ -298,6 +445,13 @@ def _borrow_read_connection(
     active = _LOCAL.conns.get(db_key)
     if active is not None:
         yield active
+        return
+    probe = _LOCAL.readonly_probes.get(db_key)
+    if probe is not None:
+        conn = _open_readonly_probe_conn(probe)
+        if conn is None:
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(db_path))
+        yield conn
         return
     if scope == "gateway":
         with _borrow_gateway_connection(db_path, initialize=False) as conn:
@@ -405,8 +559,15 @@ def _note_marked_families(conn: sqlite3.Connection, root: Path, scope: KeptScope
         _ENABLED_FAMILIES.add(f"{scope}:{root}:{name}")
 
 
+def _in_readonly_probe(root: Path, scope: KeptScope) -> _ReadonlyProbeState | None:
+    return _LOCAL.readonly_probes.get(str(db_path_for_root(root, scope)))
+
+
 def is_family_marked(root: Path, family: KeptFileFamily) -> bool:
     """只读判断某类是否已在数据库打标启用，绝不触发切换；命中缓存时 0 次系统调用。"""
+    probe = _in_readonly_probe(root, family.scope)
+    if probe is not None:
+        return family.name in _probe_family_changes_map(probe)
     fam_key = _family_cache_key(root, family)
     if fam_key in _ENABLED_FAMILIES:
         return True
@@ -480,6 +641,9 @@ def has_legacy_archive(root: Path) -> bool:
 
 def _ensure_family_active(root: Path, family: KeptFileFamily) -> bool:
     """确保指定类可用：已打标则每进程至多巡检一次回退遗留旧文件；未打标仅在会写的进程中当场切换。"""
+    probe = _in_readonly_probe(root, family.scope)
+    if probe is not None:
+        return family.name in _probe_family_changes_map(probe)
     fam_key = _family_cache_key(root, family)
     if fam_key in _ENABLED_FAMILIES:
         if _WRITABLE_PROCESS and fam_key not in _CHECKED_LEGACY_FAMILIES:
@@ -926,6 +1090,12 @@ def change_token(
     resolved = resolve_kept_dir_ref(directory, families=families)
     if resolved is None:
         return None
+    probe = _in_readonly_probe(resolved.root, resolved.family.scope)
+    if probe is not None:
+        changes_map = _probe_family_changes_map(probe)
+        if resolved.family.name not in changes_map:
+            return None
+        return changes_map[resolved.family.name]
     if not _ensure_family_active(resolved.root, resolved.family):
         return None
     with _borrow_read_connection(resolved.root, resolved.family.scope) as conn:
@@ -934,6 +1104,60 @@ def change_token(
             (resolved.family.name,),
         ).fetchone()
     return int(row[0]) if row is not None else 0
+
+
+def listing_page(
+    directory: Path,
+    pattern: str = "*",
+    *,
+    after: str = "",
+    limit: int = _LISTING_DEFAULT_PAGE_ROWS,
+    families: Mapping[str, KeptFileFamily] = FAMILIES,
+) -> tuple[tuple[str, ...], str, bool]:
+    """按 key 前缀做单页有界范围查询，返回 (本页文件名元组, 下一页续点叶名, 是否已到末尾)。"""
+    if limit <= 0:
+        raise ValueError("limit must be positive")
+    resolved: KeptDirRef | None = resolve_kept_dir_ref(directory, families=families)
+    if resolved is None:
+        raise ValueError(f"directory is not a registered kept family directory: {directory}")
+    if _WRITABLE_PROCESS and _in_readonly_probe(resolved.root, resolved.family.scope) is None:
+        _ensure_family_active(resolved.root, resolved.family)
+    prefix = resolved.key_prefix
+    upper = (prefix[:-1] + chr(ord(prefix[-1]) + 1)) if prefix else None
+    cursor_key = (prefix + after) if after else ""
+    matched: list[str] = []
+    eof = False
+    with _borrow_read_connection(resolved.root, resolved.family.scope) as conn:
+        while not eof and len(matched) < limit:
+            fetch_count = (limit - len(matched)) + 1
+            if upper is not None:
+                rows = conn.execute(
+                    "SELECT key FROM kept_files WHERE family=? AND key >= ? AND key < ? AND key > ? "
+                    "ORDER BY key LIMIT ?",
+                    (resolved.family.name, prefix, upper, cursor_key, fetch_count),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT key FROM kept_files WHERE family=? AND key > ? ORDER BY key LIMIT ?",
+                    (resolved.family.name, cursor_key, fetch_count),
+                ).fetchall()
+            if not rows:
+                eof = True
+                break
+            has_more = len(rows) == fetch_count
+            batch = rows[:-1] if has_more else rows
+            for row in batch:
+                raw_key = str(row[0])
+                cursor_key = raw_key
+                leaf = raw_key[len(prefix):]
+                if "/" in leaf:
+                    continue
+                if pattern == "*" or fnmatchcase(leaf, pattern):
+                    matched.append(leaf)
+            if not has_more:
+                eof = True
+    next_after = cursor_key[len(prefix):] if cursor_key and not eof else ""
+    return tuple(matched), next_after, eof
 
 
 def listing(
@@ -946,54 +1170,353 @@ def listing(
     """按 key 前缀做分页范围查询，不整表读取，不做文件系统系统调用。"""
     if page_size <= 0:
         raise ValueError("page_size must be positive")
-    resolved: KeptDirRef | None = resolve_kept_dir_ref(directory, families=families)
+    matched: list[str] = []
+    after = ""
+    eof = False
+    while not eof:
+        batch, after, eof = listing_page(
+            directory, pattern, after=after, limit=page_size, families=families,
+        )
+        matched.extend(batch)
+    return tuple(matched)
+
+
+def _verified_legacy_directory_stat(root: Path, directory: Path) -> os.stat_result | None:
+    from ..common.nofollow_fs import NoFollowPathError
+
+    rel_parts = directory.relative_to(root).parts
+    if ".." in rel_parts:
+        raise ValueError("directory escapes owner root")
+    reparse_flag = _stat_mod.FILE_ATTRIBUTE_REPARSE_POINT
+    current = root
+    try:
+        root_info = current.lstat()
+    except FileNotFoundError:  # absent: owner root itself is absent on disk
+        return None
+    # absent: POSIX stat_result does not define Windows st_file_attributes
+    if not _stat_mod.S_ISDIR(root_info.st_mode) or getattr(root_info, "st_file_attributes", 0) & reparse_flag:
+        raise NoFollowPathError(f"unverified owner root directory: {current}")
+    info = root_info
+    for part in rel_parts:
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:  # absent: legacy wake directory segment was never created on disk
+            return None
+        # absent: POSIX stat_result does not define Windows st_file_attributes
+        if not _stat_mod.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & reparse_flag:
+            raise NoFollowPathError(f"unverified schedule directory: {current}")
+    return info
+
+
+def verify_directory_path(root: Path, directory: Path) -> None:
+    """核对 root 下的目标目录祖先链不含符号链接或非目录；若叶目录在磁盘上存在则校验其可打开性。"""
+    info = _verified_legacy_directory_stat(root, directory)
+    if info is None or os.name == "nt":
+        return
+    if info.st_uid == os.geteuid() and (info.st_mode & 0o400) == 0:
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(directory))
+    flags = os.O_RDONLY | int(os.__dict__.get("O_NOFOLLOW", 0)) | int(os.__dict__.get("O_CLOEXEC", 0))
+    fd = os.open(directory, flags)
+    os.close(fd)
+
+
+def legacy_dir_stat_signature(directory: Path, pattern: str = "*.json") -> tuple[Any, ...]:
+    """仅看磁盘旧目录元数据签名（不打开数据库）；目录不存在时一次 lstat 返回空元组。"""
+    try:
+        dir_info = directory.lstat()
+    except FileNotFoundError:  # absent: migrated family directory does not exist on disk
+        return ()
+    except OSError:
+        return (("scan_error",),)
+    if not _stat_mod.S_ISDIR(dir_info.st_mode):
+        return (("not_dir",),)
+    items: list[Any] = [
+        (dir_info.st_dev, dir_info.st_ino, dir_info.st_mtime_ns, dir_info.st_ctime_ns, dir_info.st_size, dir_info.st_nlink)
+    ]
+    try:
+        with os.scandir(directory) as entries:
+            names = sorted(entry.name for entry in entries if pattern == "*" or fnmatchcase(entry.name, pattern))
+    except FileNotFoundError:  # absent: legacy directory vanished concurrently during signature check
+        return ()
+    except OSError:
+        return (("scan_error",),)
+    for name in names:
+        target = directory / name
+        try:
+            st = target.lstat()
+        except FileNotFoundError:  # absent: legacy entry removed concurrently during signature scan
+            continue
+        except OSError:
+            return (("scan_error",),)
+        items.append((name, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+    return tuple(items)
+
+
+def probe_wildcard_prefixes(
+    root: Path,
+    family_name: str,
+    *,
+    families: Mapping[str, KeptFileFamily] = FAMILIES,
+) -> tuple[str, ...]:
+    """只读列出通配类（如 user_ws_wake_*）在库中实际存在的首段通配目录名（B-tree 跳读，不扫全表）。"""
+    family = families[family_name]
+    if family.wildcard_count != 1:
+        return ()
+    with readonly_probe_scope(root, scope=family.scope) as get_conn:
+        if not is_family_marked(root, family):
+            return ()
+        conn = get_conn()
+        if conn is None:
+            return ()
+        prefixes: list[str] = []
+        lower = ""
+        done = False
+        while not done:
+            row = conn.execute(
+                "SELECT key FROM kept_files WHERE family=? AND key >= ? ORDER BY key LIMIT 1",
+                (family.name, lower),
+            ).fetchone()
+            if row is None:
+                done = True
+                continue
+            raw_key = str(row[0])
+            slash = raw_key.find("/")
+            if slash <= 0:
+                lower = raw_key + "\x00"
+                continue
+            seg = raw_key[:slash]
+            prefixes.append(seg)
+            # ASCII '/' 紧邻的下一个字符是 '0'（47 -> 48），直接跳到下一工作区前缀。
+            lower = seg + chr(ord("/") + 1)
+        return tuple(prefixes)
+
+
+def probe_dir_generation(
+    directory: Path,
+    *,
+    on_db_error: Callable[[BaseException], None] | None = None,
+    families: Mapping[str, KeptFileFamily] = FAMILIES,
+) -> list[int] | None:
+    """只读合并目录代次（库内 changes + 磁盘旧目录元数据）；两边都不存在时返回 None。"""
+    resolved = resolve_kept_dir_ref(directory, families=families)
+    if resolved is None:
+        return None
+    with readonly_probe_scope(resolved.root, scope=resolved.family.scope):
+        probe = _in_readonly_probe(resolved.root, resolved.family.scope)
+        db_part: tuple[int, int, int, int] | None = None
+        try:
+            marked = is_family_marked(resolved.root, resolved.family)
+            if marked:
+                tok = change_token(directory, families=families)
+                dev, ino = probe.db_identity if probe is not None else (0, 0)
+                if dev == 0 and ino == 0:
+                    try:
+                        db_st = os.lstat(db_path_for_root(resolved.root, resolved.family.scope))
+                        dev, ino = int(db_st.st_dev), int(db_st.st_ino)
+                    except FileNotFoundError:  # absent: runtime.db unlinked concurrently
+                        dev, ino = 0, 0
+                db_part = (1, dev, ino, 0 if tok is None else int(tok))
+        except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error) as exc:
+            if on_db_error is None:
+                raise
+            on_db_error(exc)
+        disk_info = _verified_legacy_directory_stat(resolved.root, directory)
+        if db_part is None and disk_info is None:
+            return None
+        disk_part = (
+            [
+                int(disk_info.st_dev),
+                int(disk_info.st_ino),
+                int(disk_info.st_mtime_ns),
+                int(disk_info.st_ctime_ns),
+                int(disk_info.st_size),
+                int(disk_info.st_nlink),
+            ]
+            if disk_info is not None
+            else [-1, -1, -1, -1, -1, -1]
+        )
+        return [*(db_part or (0, 0, 0, -1)), *disk_part]
+
+
+def probe_dir_page(
+    directory: Path,
+    cursor: Mapping[str, Any],
+    limit: int,
+    *,
+    pattern: str = "*.json",
+    on_db_error: Callable[[BaseException], None] | None = None,
+    families: Mapping[str, KeptFileFamily] = FAMILIES,
+) -> tuple[list[str], dict[str, Any], bool]:
+    """只读合并翻页：同时枚举库内行与未迁移的磁盘旧文件，不触发切换。"""
+    from .directory_paging import directory_page
+
+    if limit <= 0:
+        raise ValueError("limit must be positive")
+    resolved = resolve_kept_dir_ref(directory, families=families)
     if resolved is None:
         raise ValueError(f"directory is not a registered kept family directory: {directory}")
-    if _WRITABLE_PROCESS:
-        _ensure_family_active(resolved.root, resolved.family)
-    prefix = resolved.key_prefix
-    upper = (prefix[:-1] + chr(ord(prefix[-1]) + 1)) if prefix else None
-    matched: list[str] = []
-    after_key = ""
-    with _borrow_read_connection(resolved.root, resolved.family.scope) as conn:
-        while True:
-            if upper is not None:
-                rows = conn.execute(
-                    "SELECT key FROM kept_files WHERE family=? AND key >= ? AND key < ? AND key > ? "
-                    "ORDER BY key LIMIT ?",
-                    (resolved.family.name, prefix, upper, after_key, page_size),
-                ).fetchall()
+    db_after = str(cursor.get("db_after", "")) if isinstance(cursor, Mapping) and isinstance(cursor.get("db_after"), str) else ""
+    db_eof = bool(cursor.get("db_eof", False)) if isinstance(cursor, Mapping) else False
+    disk_cur = dict(cursor.get("disk", {})) if isinstance(cursor, Mapping) and isinstance(cursor.get("disk"), Mapping) else {}
+    disk_eof = bool(cursor.get("disk_eof", False)) if isinstance(cursor, Mapping) else False
+
+    names: list[str] = []
+    scanned = 0
+    with readonly_probe_scope(resolved.root, scope=resolved.family.scope):
+        if not db_eof:
+            try:
+                if is_family_marked(resolved.root, resolved.family):
+                    db_batch, db_after, db_eof = listing_page(
+                        directory, pattern, after=db_after, limit=limit, families=families,
+                    )
+                    names.extend(db_batch)
+                    scanned += len(db_batch)
+                else:
+                    db_eof = True
+            except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error) as exc:
+                if on_db_error is None:
+                    raise
+                on_db_error(exc)
+                db_eof = True
+
+        if len(names) < limit and not disk_eof:
+            disk_info = _verified_legacy_directory_stat(resolved.root, directory)
+            if disk_info is None:
+                disk_eof = True
+                disk_cur = {}
             else:
-                rows = conn.execute(
-                    "SELECT key FROM kept_files WHERE family=? AND key > ? ORDER BY key LIMIT ?",
-                    (resolved.family.name, after_key, page_size),
-                ).fetchall()
-            if not rows:
-                break
-            for row in rows:
-                raw_key = str(row[0])
-                leaf = raw_key[len(prefix):]
-                if "/" in leaf:
-                    continue
-                if pattern == "*" or fnmatchcase(leaf, pattern):
-                    matched.append(leaf)
-            if len(rows) < page_size:
-                break
-            after_key = str(rows[-1][0])
-    return tuple(matched)
+                rel_parts = directory.relative_to(resolved.root).parts
+                rem = limit - len(names)
+                disk_names, next_disk_cur, disk_eof = directory_page(
+                    resolved.root, rel_parts, disk_cur, rem, require_dir_fd=False,
+                )
+                raw_scanned = next_disk_cur.get("last_scanned") if isinstance(next_disk_cur, dict) else None
+                scanned += raw_scanned if isinstance(raw_scanned, int) and raw_scanned >= len(disk_names) else len(disk_names)
+                disk_cur = dict(next_disk_cur) if not disk_eof else {}
+                seen_set = set(names)
+                for item in disk_names:
+                    if item not in seen_set and (pattern == "*" or fnmatchcase(item, pattern)):
+                        names.append(item)
+                        seen_set.add(item)
+
+    eof = db_eof and disk_eof
+    next_cursor: dict[str, Any] = {"last_scanned": scanned}
+    if not eof:
+        next_cursor.update(db_after=db_after, db_eof=db_eof, disk=disk_cur, disk_eof=disk_eof)
+    return names, next_cursor, eof
+
+
+def probe_file_stamp(
+    path: Path,
+    *,
+    families: Mapping[str, KeptFileFamily] = FAMILIES,
+) -> tuple[int, int, int, int, int, int] | None:
+    """只读取单条记录指纹 (dev, ino_or_rev, mtime_ns, ctime_ns, size, nlink)；库与磁盘均无时返回 None。"""
+    ref = resolve_kept_path(path, families=families)
+    if ref is None:
+        return None
+    with readonly_probe_scope(ref.root, scope=ref.family.scope):
+        kept_st: KeptStat | None = None
+        if is_family_marked(ref.root, ref.family):
+            try:
+                kept_st = stat_file(path, families=families)
+            except FileNotFoundError:  # absent: record not in kept_files; may still exist as unmigrated disk file
+                kept_st = None
+        disk_st: os.stat_result | None = None
+        if _verified_legacy_directory_stat(ref.root, path.parent) is not None:
+            try:
+                cand = path.lstat()
+            except FileNotFoundError:  # absent: record not present in legacy disk directory
+                cand = None
+            if cand is not None:
+                if not stat_is_regular(cand) or cand.st_nlink != 1:
+                    raise OSError(errno.EINVAL, "legacy wake record is not a single-link regular file", str(path))
+                disk_st = cand
+        if kept_st is not None and (disk_st is None or kept_st.st_mtime_ns >= int(disk_st.st_mtime_ns)):
+            return (0, int(kept_st.revision), int(kept_st.st_mtime_ns), int(kept_st.st_mtime_ns), int(kept_st.st_size), 1)
+        if disk_st is not None:
+            return (
+                int(disk_st.st_dev),
+                int(disk_st.st_ino),
+                int(disk_st.st_mtime_ns),
+                int(disk_st.st_ctime_ns),
+                int(disk_st.st_size),
+                int(disk_st.st_nlink),
+            )
+        return None
+
+
+def probe_read_bytes(
+    path: Path,
+    *,
+    max_bytes: int | None = None,
+    on_db_error: Callable[[BaseException], None] | None = None,
+    families: Mapping[str, KeptFileFamily] = FAMILIES,
+) -> bytes | None:
+    """只读读取单条记录字节（兼容库内行与未迁移磁盘文件，两边都有时取较新者，绝不触发搬迁）。"""
+    from ..common.nofollow_fs import read_bytes_beneath
+
+    ref = resolve_kept_path(path, families=families)
+    if ref is None:
+        return None
+    with readonly_probe_scope(ref.root, scope=ref.family.scope):
+        kept_found: tuple[bytes, KeptStat] | None = None
+        try:
+            if is_family_marked(ref.root, ref.family):
+                kept_found = read_with_stat(path, families=families)
+        except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error) as exc:
+            if on_db_error is None:
+                raise
+            on_db_error(exc)
+        disk_bytes: bytes | None = None
+        disk_mtime_ns = -1
+        if _verified_legacy_directory_stat(ref.root, path.parent) is not None:
+            try:
+                cand = path.lstat()
+            except FileNotFoundError:  # absent: record is only in kept_files, not on disk
+                cand = None
+            if cand is not None:
+                if not stat_is_regular(cand) or cand.st_nlink != 1:
+                    raise OSError(errno.EINVAL, "legacy wake record is not a single-link regular file", str(path))
+                disk_mtime_ns = int(cand.st_mtime_ns)
+                if kept_found is None or disk_mtime_ns > kept_found[1].st_mtime_ns:
+                    rel_parts = path.relative_to(ref.root).parts
+                    disk_bytes = read_bytes_beneath(ref.root, rel_parts, max_bytes=max_bytes)
+        if disk_bytes is not None:
+            return disk_bytes
+        if kept_found is not None:
+            body = kept_found[0]
+            if max_bytes is not None and len(body) > max_bytes:
+                raise ValueError(f"kept record exceeds max_bytes ({len(body)} > {max_bytes}): {path}")
+            return body
+        return None
 
 
 def stat_is_regular(info: os.stat_result) -> bool:
     return _stat_mod.S_ISREG(info.st_mode)
 
 
+def _is_real_dir_nofollow(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:  # absent: missing or inaccessible legacy directory segment is skipped
+        return False
+    reparse_flag = _stat_mod.FILE_ATTRIBUTE_REPARSE_POINT
+    # absent: POSIX stat_result does not define Windows st_file_attributes
+    return _stat_mod.S_ISDIR(info.st_mode) and not bool(getattr(info, "st_file_attributes", 0) & reparse_flag)
+
+
 def _iter_family_legacy_dirs(root: Path, relative_dir: tuple[str, ...]) -> list[tuple[tuple[str, ...], Path]]:
-    candidates: list[tuple[tuple[str, ...], Path]] = [((), Path(root))]
+    root_path = Path(root)
+    if not _is_real_dir_nofollow(root_path):
+        return []
+    candidates: list[tuple[tuple[str, ...], Path]] = [((), root_path)]
     for segment in relative_dir:
         next_candidates: list[tuple[tuple[str, ...], Path]] = []
         if segment == "*":
             for wilds, cur_dir in candidates:
-                if not cur_dir.is_dir():
+                if not _is_real_dir_nofollow(cur_dir):
                     continue
                 try:
                     with os.scandir(cur_dir) as entries:
@@ -1005,11 +1528,12 @@ def _iter_family_legacy_dirs(root: Path, relative_dir: tuple[str, ...]) -> list[
                 except FileNotFoundError:  # absent: legacy wildcard parent directory removed concurrently
                     continue
                 for seg_name, seg_path in subdirs:
-                    next_candidates.append(((*wilds, seg_name), seg_path))
+                    if _is_real_dir_nofollow(seg_path):
+                        next_candidates.append(((*wilds, seg_name), seg_path))
         else:
             for wilds, cur_dir in candidates:
                 sub = cur_dir / segment
-                if sub.is_dir():
+                if _is_real_dir_nofollow(sub):
                     next_candidates.append((wilds, sub))
         candidates = next_candidates
         if not candidates:

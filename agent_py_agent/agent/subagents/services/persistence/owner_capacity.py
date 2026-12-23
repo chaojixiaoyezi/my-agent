@@ -2824,7 +2824,14 @@ def _settle_never_started(service, task, now):
         raise _PlanningDeferred
     store = ConversationStore(workspace.parent / "conversations", initialize=False)
     storage = store.storage
-    if not storage.tasks_dir.is_dir() or not storage.wake_queue_dir.is_dir() or not _planning_parent_ended(store, binding):
+    from ....user_space import kept_files
+
+    wake_dir_ready = (
+        storage.wake_queue_dir.is_dir()
+        or kept_files.will_use_kept(storage.wake_queue_dir / "urgent" / "probe.json")
+        or kept_files.active_dir(storage.wake_queue_dir / "urgent") is not None
+    )
+    if not storage.tasks_dir.is_dir() or not wake_dir_ready or not _planning_parent_ended(store, binding):
         raise _PlanningDeferred
     prior = repo.quiet_child_status(binding)
     if prior not in {"created", "cancelled"}:

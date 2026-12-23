@@ -238,8 +238,16 @@ def _owned_elsewhere(payload: dict[str, object], key: str, task_id: str) -> bool
 def _peek_json(path: object) -> dict[str, object] | None:
     if not path:
         return None
+    from ..user_space import kept_files
+
+    target = Path(str(path))
     try:
-        payload = json.loads(Path(str(path)).read_text(encoding="utf-8"))
+        raw = (
+            kept_files.read(target).decode("utf-8")
+            if kept_files.active_ref(target) is not None
+            else target.read_text(encoding="utf-8")
+        )
+        payload = json.loads(raw)
     except (OSError, ValueError):
         return None
     return payload if isinstance(payload, dict) else None

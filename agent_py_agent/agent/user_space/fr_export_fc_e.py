@@ -1,0 +1,261 @@
+"""126-E（O16 会话 token 账）退回 1208 导回适配。
+
+1208（155d6e71a）按会话读取 memory_archive/tokens/{session_id}.sqlite3（schema v1:
+token_turns + token_turn_by_id + token_summary, PRAGMA user_version=1）与配套读视图
+memory_archive/tokens/{session_id}.json。
+本模块将 runtime.db 中 tok_turns / tok_summary 的全部真实轮次（含原 ordinal 顺序、
+重复 turn_id 与任意精度十进制整数总额）无损导出为旧版每会话 .sqlite3 及配套 .json，
+并在原位导回时同一步清掉 runtime.db 中的 tok_* 行与启用标记。
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import uuid
+from contextlib import closing
+from pathlib import Path
+
+from ..common.nofollow_fs import ensure_private_dir
+from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
+from ..memory_archive.tokens import _TOKEN_TURNS_MARK_PREFIX, _token_projection
+from . import kept_files
+
+
+def _sync_parent_dir(directory: Path) -> None:
+    if os.name == "nt":
+        return
+    dir_flags = os.O_RDONLY | (os.__dict__.get("O_DIRECTORY", 0))
+    fd = os.open(directory, dir_flags)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def count_token_ledger_state(owner_root: Path) -> tuple[int, int]:
+    """只读统计该 owner 下 (tok_summary 会话数, tok_turns 轮次数)。"""
+    db_path = kept_files.db_path_for_root(Path(owner_root), "user")
+    if not os.path.exists(db_path):
+        return 0, 0
+    with kept_files._borrow_read_connection(Path(owner_root), "user", writable_hint=False) as conn:
+        sessions = 0
+        turns = 0
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tok_summary' LIMIT 1"
+        ).fetchone() is not None:
+            sessions = int(conn.execute("SELECT COUNT(*) FROM tok_summary").fetchone()[0])
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tok_turns' LIMIT 1"
+        ).fetchone() is not None:
+            turns = int(conn.execute("SELECT COUNT(*) FROM tok_turns").fetchone()[0])
+    return sessions, turns
+
+
+def _write_atomic_bytes(dest: Path, body: bytes, *, mtime_ns: int | None = None) -> None:
+    ensure_private_dir(dest.parent)
+    tmp = dest.parent / f".{dest.name}.{uuid.uuid4().hex}.tmp"
+    replaced = False
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(body)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if mtime_ns is not None:
+            os.utime(tmp, ns=(int(mtime_ns), int(mtime_ns)))
+        tmp.replace(dest)
+        replaced = True
+    finally:
+        if not replaced:
+            try:
+                tmp.unlink()
+            except FileNotFoundError:  # absent: temp export file not created or already removed
+                pass
+
+
+def _write_legacy_session_sqlite(
+    dest_db: Path,
+    summary_row: tuple[int, str, str],
+    turn_rows: list[tuple[int, str, str, str]],
+) -> None:
+    ensure_private_dir(dest_db.parent)
+    tmp_db = dest_db.parent / f".{dest_db.name}.{uuid.uuid4().hex}.tmp"
+    replaced = False
+    try:
+        fd = os.open(tmp_db, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(fd)
+        with closing(sqlite3.connect(tmp_db)) as db:
+            db.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
+            db.execute("PRAGMA journal_mode=DELETE")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            with db:
+                db.execute(
+                    "CREATE TABLE token_turns ("
+                    "ordinal INTEGER PRIMARY KEY, turn_id TEXT NOT NULL, "
+                    "turn_total TEXT NOT NULL, payload TEXT NOT NULL)"
+                )
+                db.execute("CREATE INDEX token_turn_by_id ON token_turns (turn_id, ordinal)")
+                db.execute(
+                    "CREATE TABLE token_summary ("
+                    "turn_count INTEGER NOT NULL, cumulative_tokens TEXT NOT NULL, created_at TEXT NOT NULL)"
+                )
+                db.executemany(
+                    "INSERT INTO token_turns(ordinal, turn_id, turn_total, payload) VALUES (?, ?, ?, ?)",
+                    turn_rows,
+                )
+                db.execute(
+                    "INSERT INTO token_summary(turn_count, cumulative_tokens, created_at) VALUES (?, ?, ?)",
+                    summary_row,
+                )
+                db.execute("PRAGMA user_version=1")
+        if os.name == "posix":
+            os.chmod(tmp_db, 0o600)
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = Path(f"{dest_db}{suffix}")
+            try:
+                sidecar.unlink()
+            except FileNotFoundError:  # absent: destination sqlite sidecar does not exist
+                pass
+        tmp_db.replace(dest_db)
+        replaced = True
+    finally:
+        if not replaced:
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                candidate = Path(f"{tmp_db}{suffix}") if suffix else tmp_db
+                try:
+                    candidate.unlink()
+                except FileNotFoundError:  # absent: temp sqlite file or sidecar not created
+                    pass
+
+
+def export_token_ledgers_to_1208(
+    owner_root: Path,
+    *,
+    target_root: Path | None = None,
+) -> list[Path]:
+    """导出 runtime.db 中全部会话 token 账为 1208 兼容的 {session_id}.sqlite3 与 {session_id}.json。"""
+    root = Path(owner_root)
+    dest_root = root if target_root is None else Path(target_root)
+    in_place = target_root is None or dest_root.resolve(strict=False) == root.resolve(strict=False)
+    db_path = kept_files.db_path_for_root(root, "user")
+    if not os.path.exists(db_path):
+        return []
+
+    with kept_files._borrow_read_connection(root, "user", writable_hint=False) as conn:
+        has_summary = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tok_summary' LIMIT 1"
+            ).fetchone()
+            is not None
+        )
+        has_turns = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tok_turns' LIMIT 1"
+            ).fetchone()
+            is not None
+        )
+        has_kept = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_files' LIMIT 1"
+            ).fetchone()
+            is not None
+        )
+        summaries = (
+            conn.execute(
+                "SELECT root_key, session_id, turn_count, cumulative_tokens, created_at "
+                "FROM tok_summary ORDER BY root_key, session_id"
+            ).fetchall()
+            if has_summary
+            else []
+        )
+        turns_by_session: dict[tuple[str, str], list[tuple[int, str, str, str]]] = {}
+        if has_turns:
+            for rkey, sid, ordinal, tid, tot, payload in conn.execute(
+                "SELECT root_key, session_id, ordinal, turn_id, turn_total, payload "
+                "FROM tok_turns ORDER BY root_key, session_id, ordinal"
+            ).fetchall():
+                turns_by_session.setdefault((str(rkey), str(sid)), []).append(
+                    (int(ordinal), str(tid), str(tot), str(payload))
+                )
+        kept_json_rows: dict[str, tuple[bytes, int]] = {}
+        if has_kept:
+            for key, body, mtime_ns in conn.execute(
+                "SELECT key, body, mtime_ns FROM kept_files WHERE family='user_token_ledger' ORDER BY key"
+            ).fetchall():
+                kept_json_rows[str(key)] = (bytes(body), int(mtime_ns))
+
+    written: list[Path] = []
+    synced_dirs: set[Path] = set()
+    exported_json_keys: set[str] = set()
+
+    for rkey_raw, sid_raw, turn_count_raw, cumulative_raw, created_at_raw in summaries:
+        rkey = str(rkey_raw)
+        sid = str(sid_raw)
+        turn_count = int(turn_count_raw)
+        cumulative_str = str(cumulative_raw)
+        created_at = str(created_at_raw)
+        turn_rows = turns_by_session.get((rkey, sid), [])
+
+        dest_dir = dest_root.joinpath(*rkey.split("/"))
+        dest_db = dest_dir / f"{sid}.sqlite3"
+        _write_legacy_session_sqlite(dest_db, (turn_count, cumulative_str, created_at), turn_rows)
+        synced_dirs.add(dest_dir)
+        written.append(dest_db)
+
+        dest_json = dest_dir / f"{sid}.json"
+        json_key = f"{sid}.json"
+        if rkey == "memory_archive/tokens" and json_key in kept_json_rows:
+            raw_body, mtime_ns = kept_json_rows[json_key]
+            _write_atomic_bytes(dest_json, raw_body, mtime_ns=mtime_ns)
+            exported_json_keys.add(json_key)
+        else:
+            latest_obj = json.loads(turn_rows[-1][3]) if turn_rows else None
+            summary_dict = {
+                "session_id": sid,
+                "turn_count": turn_count,
+                "cumulative_tokens": int(cumulative_str),
+                "created_at": created_at,
+            }
+            proj_bytes = json.dumps(
+                _token_projection(summary_dict, latest_obj),
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+            ).encode("utf-8")
+            _write_atomic_bytes(dest_json, proj_bytes)
+        written.append(dest_json)
+
+    for json_key, (raw_body, mtime_ns) in kept_json_rows.items():
+        if json_key in exported_json_keys:
+            continue
+        dest_json = dest_root / "memory_archive" / "tokens" / json_key
+        _write_atomic_bytes(dest_json, raw_body, mtime_ns=mtime_ns)
+        synced_dirs.add(dest_json.parent)
+        written.append(dest_json)
+
+    for directory in synced_dirs:
+        _sync_parent_dir(directory)
+
+    if in_place:
+        with kept_files.transaction(root, scope="user", durable=True) as conn:
+            if has_turns:
+                conn.execute("DELETE FROM tok_turns")
+            if has_summary:
+                conn.execute("DELETE FROM tok_summary")
+            if has_kept:
+                conn.execute("DELETE FROM kept_files WHERE family='user_token_ledger'")
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_families' LIMIT 1"
+            ).fetchone() is not None:
+                conn.execute(
+                    "DELETE FROM kept_families WHERE family='user_token_ledger' OR family LIKE ?",
+                    (f"{_TOKEN_TURNS_MARK_PREFIX}%",),
+                )
+        from ..memory_archive.tokens import _on_token_kept_close
+
+        _on_token_kept_close(root)
+        kept_files.close_connections(root, scope="user")
+
+    return written

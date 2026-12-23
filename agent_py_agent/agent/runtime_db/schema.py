@@ -1602,6 +1602,58 @@ _BASE_RUNTIME_SQL = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_learningpending_ref_gen ON learningpending_references(conv_scope, generation, path)",
+    """
+    CREATE TABLE IF NOT EXISTS wake_locators (
+        root_key TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        wake_id TEXT NOT NULL,
+        dedupe_key TEXT NOT NULL,
+        urgency TEXT NOT NULL,
+        receipt_required INTEGER NOT NULL,
+        PRIMARY KEY(root_key, thread_id, task_id, wake_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS wake_root_locators (
+        root_key TEXT NOT NULL,
+        root TEXT NOT NULL,
+        wake_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        dedupe_key TEXT NOT NULL,
+        PRIMARY KEY(root_key, root, wake_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS wake_meta (
+        root_key TEXT NOT NULL,
+        key TEXT NOT NULL,
+        value TEXT NOT NULL,
+        PRIMARY KEY(root_key, key)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS tok_turns (
+        root_key TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        ordinal INTEGER NOT NULL,
+        turn_id TEXT NOT NULL,
+        turn_total TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        PRIMARY KEY(root_key, session_id, ordinal)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_tok_turns_by_id ON tok_turns(root_key, session_id, turn_id, ordinal)",
+    """
+    CREATE TABLE IF NOT EXISTS tok_summary (
+        root_key TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        turn_count INTEGER NOT NULL,
+        cumulative_tokens TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY(root_key, session_id)
+    )
+    """,
 )
 
 

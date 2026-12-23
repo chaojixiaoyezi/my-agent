@@ -4704,23 +4704,104 @@ def _forget_runtime_wake_db_revision(path: Path) -> None:
         _RUNTIME_WAKE_DB_REVISIONS.pop(path, None)
 
 
-def _gateway_ready_wakes(scheduler, limit, deadline, ready):
+@dataclass(frozen=True, slots=True)
+class _OwnerRuntimeDbTickStamp:
+    db_path: Path | None
+    db_stamp: tuple[tuple[int, int, int, int, int] | None, ...] | None
+    db_present_and_trustworthy: bool
+    runtime_mem_rev: int
+    wakes_in_db: bool
+    obs_in_db: bool
+
+
+def _owner_runtime_db_tick_stamp(store: object) -> _OwnerRuntimeDbTickStamp:
+    from ..user_space import kept_files
+    from ..user_space.kept_file_families import FAMILIES
+    from .observation_index import (
+        is_conv_table_marked,
+        observations_table_marker,
+        resolve_conv_db_scope,
+    )
+
+    storage = getattr(store, "storage", None)  # absent: custom test doubles may omit storage attribute
+    root = getattr(storage, "root", None)  # absent: custom storage doubles may omit root attribute
+    if not isinstance(root, Path):
+        return _OwnerRuntimeDbTickStamp(None, None, False, 0, False, False)
+    resolved = resolve_conv_db_scope(root)
+    if resolved is None:
+        return _OwnerRuntimeDbTickStamp(None, None, False, 0, False, False)
+    owner_root, conv_scope = resolved
+    db_path = kept_files.db_path_for_root(owner_root, "user")
+    db_stamp = _planner_sqlite_family_stamp(db_path)
+    present_and_trustworthy = (
+        db_stamp is not None
+        and any(entry is not None for entry in db_stamp)
+        and _planner_stamps_trustworthy(db_stamp)
+    )
+    mem_rev = _runtime_wake_db_revision(db_path)
+    if conv_scope == "conversations":
+        wake_fams = (FAMILIES["user_wake_urgent"], FAMILIES["user_wake_normal"])
+    else:
+        wake_fams = (FAMILIES["user_ws_wake_urgent"], FAMILIES["user_ws_wake_normal"])
+    wakes_in_db = db_stamp is not None and db_stamp[0] is not None and all(
+        kept_files.is_family_marked(owner_root, fam) for fam in wake_fams
+    )
+    obs_in_db = (
+        db_stamp is not None
+        and db_stamp[0] is not None
+        and is_conv_table_marked(owner_root, observations_table_marker(conv_scope))
+    )
+    return _OwnerRuntimeDbTickStamp(
+        db_path=db_path,
+        db_stamp=db_stamp,
+        db_present_and_trustworthy=present_and_trustworthy,
+        runtime_mem_rev=mem_rev,
+        wakes_in_db=wakes_in_db,
+        obs_in_db=obs_in_db,
+    )
+
+
+def _gateway_ready_wakes(
+    scheduler,
+    limit,
+    deadline,
+    ready,
+    *,
+    tick_db: _OwnerRuntimeDbTickStamp | None = None,
+):
     """优先核对本拍确认的唤醒。提示占满工位时下拍先还目录一页，避免普通唤醒饥饿。"""
     from ..runtime_errors import DataCorruptionError
     from ..scheduler.service import is_scheduler_run_wake
 
     wakes = scheduler.store.wakes
     is_wake_store = isinstance(wakes, WakeStore)
+    db_info = tick_db if tick_db is not None else (_owner_runtime_db_tick_stamp(scheduler.store) if is_wake_store else None)
+    use_db_stamp = bool(is_wake_store and db_info is not None and db_info.wakes_in_db)
     hints = scheduler.__dict__.get("_gateway_scheduler_wake_ids", ())
     page_due = scheduler.__dict__.get("_gateway_ready_page_due", False)
     existing_cursor = scheduler.__dict__.get("_gateway_ready_wake_cursor")
     if (is_wake_store and not hints and not page_due
             and (existing_cursor is None or existing_cursor.done)):
         clean_state = scheduler.__dict__.get("_gateway_wakes_clean_state")
-        if (clean_state is not None
+        if clean_state is not None:
+            if use_db_stamp:
+                from .store_wakes import _kept_stamp_data_same
+
+                assert db_info is not None
+                if (
+                    len(clean_state) == 4
+                    and clean_state[0] == "db"
+                    and clean_state[2] == db_info.runtime_mem_rev
+                    and _kept_stamp_data_same(clean_state[3], db_info.db_stamp)
+                    and wakes.planning_revision(db_stamp=db_info.db_stamp) == clean_state[1]
+                ):
+                    return
+            elif (
+                len(clean_state) == 2
                 and wakes.planning_revision() == clean_state[0]
-                and _wake_queue_dir_stamps(wakes) == clean_state[1]):
-            return
+                and _wake_queue_dir_stamps(wakes) == clean_state[1]
+            ):
+                return
 
     seen = set()
 
@@ -4731,8 +4812,20 @@ def _gateway_ready_wakes(scheduler, limit, deadline, ready):
         if cursor is None or cursor.done:
             cursor = wakes.planning_pending_cursor()
             if is_wake_store:
-                cursor._started_planning_revision = wakes.planning_revision()
-                cursor._started_dir_stamps = _wake_queue_dir_stamps(wakes)
+                if use_db_stamp:
+                    assert db_info is not None
+                    cursor._started_planning_revision = wakes.planning_revision(db_stamp=db_info.db_stamp)
+                    post_open_stamp = (
+                        wakes._kept_planning_state[0]
+                        if wakes._kept_planning_state is not None
+                        else db_info.db_stamp
+                    )
+                    cursor._started_db_stamp = (db_info.runtime_mem_rev, post_open_stamp)
+                    cursor._started_dir_stamps = None
+                else:
+                    cursor._started_planning_revision = wakes.planning_revision()
+                    cursor._started_dir_stamps = _wake_queue_dir_stamps(wakes)
+                    cursor._started_db_stamp = None
                 cursor._yielded_any = False
             scheduler._gateway_ready_wake_cursor = cursor
         # 提示已占的工位不可再次传给游标，免得提前移走来不及检查的普通唤醒。
@@ -4748,14 +4841,33 @@ def _gateway_ready_wakes(scheduler, limit, deadline, ready):
                 and not cursor.__dict__.get("had_read_error", True)
                 and not scheduler.__dict__.get("_gateway_scheduler_wake_ids")):
             started_rev = cursor.__dict__.get("_started_planning_revision")
-            started_stamps = cursor.__dict__.get("_started_dir_stamps")
-            end_stamps = _wake_queue_dir_stamps(wakes)
-            if (started_rev is not None
-                    and started_stamps is not None
-                    and wakes.planning_revision() == started_rev
-                    and end_stamps == started_stamps
-                    and _planner_stamps_trustworthy(end_stamps)):
-                scheduler._gateway_wakes_clean_state = (started_rev, end_stamps)
+            if use_db_stamp:
+                from .store_wakes import _kept_stamp_data_same
+
+                assert db_info is not None
+                started_db = cursor.__dict__.get("_started_db_stamp")
+                after_stamp = _planner_sqlite_family_stamp(db_info.db_path) if db_info.db_path is not None else None
+                after_mem_rev = _runtime_wake_db_revision(db_info.db_path) if db_info.db_path is not None else 0
+                if (
+                    started_rev is not None
+                    and started_db is not None
+                    and started_db[0] == after_mem_rev
+                    and _kept_stamp_data_same(started_db[1], after_stamp)
+                    and after_stamp is not None
+                    and any(entry is not None for entry in after_stamp)
+                    and _planner_stamps_trustworthy(after_stamp)
+                    and wakes.planning_revision(db_stamp=after_stamp) == started_rev
+                ):
+                    scheduler._gateway_wakes_clean_state = ("db", started_rev, after_mem_rev, after_stamp)
+            else:
+                started_stamps = cursor.__dict__.get("_started_dir_stamps")
+                end_stamps = _wake_queue_dir_stamps(wakes)
+                if (started_rev is not None
+                        and started_stamps is not None
+                        and wakes.planning_revision() == started_rev
+                        and end_stamps == started_stamps
+                        and _planner_stamps_trustworthy(end_stamps)):
+                    scheduler._gateway_wakes_clean_state = (started_rev, end_stamps)
 
     page_first = scheduler.__dict__.pop("_gateway_ready_page_due", False)
     if page_first:
@@ -4812,12 +4924,14 @@ def _ready_background_thread_ids(
         seen.add(normalized)
         ready.append(normalized)
 
+    tick_db: _OwnerRuntimeDbTickStamp | None = None
     if deadline is None:
         signals = scheduler.store.wakes.pending(limit=0)
     else:
+        tick_db = _owner_runtime_db_tick_stamp(scheduler.store)
         # 准备阶段的单次 I/O 可能越过截止点。只给唤醒补一个有界读片，观察和策略仍用原截止点。
         wake_deadline = max(deadline, time.monotonic() + STORAGE_LANE_SLICE_MS / 1000)
-        signals = _gateway_ready_wakes(scheduler, limit, wake_deadline, ready)
+        signals = _gateway_ready_wakes(scheduler, limit, wake_deadline, ready, tick_db=tick_db)
     with user_input_lane_view():
         for signal in signals:
             if limit > 0 and len(ready) >= limit:
@@ -4838,25 +4952,52 @@ def _ready_background_thread_ids(
         observations = scheduler.store.observations.unhandled_requiring_main(limit=0)
     elif time.monotonic() < deadline:
         from .observation_index import ObservationIndexIncomplete
+        from .store_wakes import _kept_stamp_data_same
 
         obs_store = scheduler.store.observations
         is_obs_store = isinstance(obs_store, ObservationStore)
         if is_obs_store:
             install_observation_planner_notifier(obs_store)
+        obs_in_db = bool(is_obs_store and tick_db is not None and tick_db.obs_in_db)
         after = scheduler.__dict__.get("_gateway_ready_observation_cursor")
         clean_obs = scheduler.__dict__.get("_gateway_obs_clean_state")
-        if (is_obs_store and after is None
-                and not scheduler.__dict__.get("_gateway_ready_observations_incomplete")
-                and clean_obs is not None
-                and planning_dir_revision(obs_store.storage.observations_dir) == clean_obs[0]
-                and _planner_dir_stat_stamp(obs_store.storage.observations_dir) == clean_obs[1]
-                and _planner_regular_stat_stamp(obs_store._index.journal_path) == clean_obs[2]
-                and _planner_sqlite_family_stamp(obs_store._index.path) == clean_obs[3]):
+        if (
+            is_obs_store
+            and after is None
+            and not scheduler.__dict__.get("_gateway_ready_observations_incomplete")
+            and clean_obs is not None
+            and (
+                (
+                    obs_in_db
+                    and tick_db is not None
+                    and len(clean_obs) == 4
+                    and clean_obs[0] == "db"
+                    and clean_obs[2] == tick_db.runtime_mem_rev
+                    and _kept_stamp_data_same(clean_obs[3], tick_db.db_stamp)
+                    and obs_store.planning_revision(db_stamp=tick_db.db_stamp) == clean_obs[1]
+                )
+                or (
+                    not obs_in_db
+                    and len(clean_obs) == 5
+                    and planning_dir_revision(obs_store.storage.observations_dir) == clean_obs[0]
+                    and _planner_dir_stat_stamp(obs_store.storage.observations_dir) == clean_obs[1]
+                    and _planner_regular_stat_stamp(obs_store._index.journal_path) == clean_obs[2]
+                    and _planner_sqlite_family_stamp(obs_store._index.path) == clean_obs[3]
+                    and (tick_db.db_stamp if tick_db is not None else None) == clean_obs[4]
+                )
+            )
+        ):
             observations = ()
         else:
-            rev_before = planning_dir_revision(obs_store.storage.observations_dir) if is_obs_store else 0
-            dir_before = _planner_dir_stat_stamp(obs_store.storage.observations_dir) if is_obs_store else None
-            journal_before = _planner_regular_stat_stamp(obs_store._index.journal_path) if is_obs_store else None
+            if obs_in_db:
+                assert tick_db is not None
+                rev_before = obs_store.planning_revision(db_stamp=tick_db.db_stamp)
+                dir_before = None
+                journal_before = None
+            else:
+                rev_before = planning_dir_revision(obs_store.storage.observations_dir) if is_obs_store else 0
+                dir_before = _planner_dir_stat_stamp(obs_store.storage.observations_dir) if is_obs_store else None
+                journal_before = _planner_regular_stat_stamp(obs_store._index.journal_path) if is_obs_store else None
             try:
                 observations, cursor = obs_store.planning_pending_page(
                     limit=max(1, min(limit, 16)), after=after, deadline=deadline,
@@ -4870,17 +5011,50 @@ def _ready_background_thread_ids(
             else:
                 scheduler._gateway_ready_observations_incomplete = cursor is not None
                 scheduler._gateway_ready_observation_cursor = cursor
-                if (is_obs_store and after is None and cursor is None and not observations
-                        and planning_dir_revision(obs_store.storage.observations_dir) == rev_before
-                        and _observations_dir_has_no_shards(obs_store.storage.observations_dir)):
-                    dir_after = _planner_dir_stat_stamp(obs_store.storage.observations_dir)
-                    journal_after = _planner_regular_stat_stamp(obs_store._index.journal_path)
-                    db_stamp = _planner_sqlite_family_stamp(obs_store._index.path)
-                    if (dir_after == dir_before
-                            and journal_after == journal_before
-                            and db_stamp is not None
-                            and _planner_stamps_trustworthy((dir_after, journal_after, *db_stamp))):
-                        scheduler._gateway_obs_clean_state = (rev_before, dir_after, journal_after, db_stamp)
+                if is_obs_store and after is None and cursor is None and not observations:
+                    if obs_in_db or (tick_db is not None and obs_store._index.is_runtime_db_backed()):
+                        db_path = tick_db.db_path if tick_db is not None else None
+                        after_db_stamp = _planner_sqlite_family_stamp(db_path) if db_path is not None else None
+                        after_mem_rev = _runtime_wake_db_revision(db_path) if db_path is not None else 0
+                        rev_now = obs_store.planning_revision(db_stamp=after_db_stamp)
+                        if (
+                            after_db_stamp is not None
+                            and any(entry is not None for entry in after_db_stamp)
+                            and _planner_stamps_trustworthy(after_db_stamp)
+                            and (not obs_in_db or rev_now == rev_before)
+                        ):
+                            scheduler._gateway_obs_clean_state = ("db", rev_now, after_mem_rev, after_db_stamp)
+                            if tick_db is not None and after_db_stamp != tick_db.db_stamp:
+                                tick_db = replace(
+                                    tick_db,
+                                    db_stamp=after_db_stamp,
+                                    db_present_and_trustworthy=True,
+                                    runtime_mem_rev=after_mem_rev,
+                                )
+                        else:
+                            scheduler._gateway_obs_clean_state = None
+                    elif (
+                        planning_dir_revision(obs_store.storage.observations_dir) == rev_before
+                        and _observations_dir_has_no_shards(obs_store.storage.observations_dir)
+                    ):
+                        dir_after = _planner_dir_stat_stamp(obs_store.storage.observations_dir)
+                        journal_after = _planner_regular_stat_stamp(obs_store._index.journal_path)
+                        db_stamp = _planner_sqlite_family_stamp(obs_store._index.path)
+                        owner_db_after = (
+                            _planner_sqlite_family_stamp(tick_db.db_path)
+                            if tick_db is not None and tick_db.db_path is not None
+                            else None
+                        )
+                        if (dir_after == dir_before
+                                and journal_after == journal_before
+                                and db_stamp is not None
+                                and any(entry is not None for entry in db_stamp)
+                                and _planner_stamps_trustworthy((dir_after, journal_after, *db_stamp))):
+                            scheduler._gateway_obs_clean_state = (
+                                rev_before, dir_after, journal_after, db_stamp, owner_db_after,
+                            )
+                        else:
+                            scheduler._gateway_obs_clean_state = None
                     else:
                         scheduler._gateway_obs_clean_state = None
                 else:
@@ -4905,7 +5079,7 @@ def _ready_background_thread_ids(
         enabled, _load_errors = scheduler.store.progress.list_report(enabled_only=True)
         due = [policy for policy in enabled if policy.next_due_at <= current]
     else:
-        due = _gateway_due_progress_page(scheduler, current=current, deadline=deadline)
+        due = _gateway_due_progress_page(scheduler, current=current, deadline=deadline, tick_db=tick_db)
     runtime_obj = scheduler.runtime
     runtime_agent = runtime_obj.__dict__.get("agent") if "__dict__" in dir(runtime_obj) else None
     runnable, suppressed = _runnable_due_policies(
@@ -4922,7 +5096,13 @@ def _ready_background_thread_ids(
     return tuple(ready)
 
 
-def _gateway_due_progress_page(scheduler, *, current, deadline):
+def _gateway_due_progress_page(
+    scheduler,
+    *,
+    current,
+    deadline,
+    tick_db: _OwnerRuntimeDbTickStamp | None = None,
+):
     import math as _math
 
     from ..common.cache_freshness import cache_entry_trustworthy
@@ -4937,12 +5117,29 @@ def _gateway_due_progress_page(scheduler, *, current, deadline):
     parts = policies_dir.relative_to(root).parts
     pending = scheduler.__dict__.get("_gateway_ready_progress_names")
     position = scheduler.__dict__.get("_gateway_ready_progress_position") or {}
+    db_pair = (tick_db.runtime_mem_rev, tick_db.db_stamp) if tick_db is not None else None
     if not pending:
         if is_progress_store and not position:
             idle_state = scheduler.__dict__.get("_gateway_progress_idle_state")
             if idle_state is not None:
-                saved_rev, saved_stamp, next_due_at = idle_state
+                if len(idle_state) == 4:
+                    saved_rev, saved_stamp, next_due_at, saved_db_pair = idle_state
+                else:
+                    saved_rev, saved_stamp, next_due_at = idle_state
+                    saved_db_pair = db_pair
+                from .store_wakes import _kept_stamp_data_same
+
+                db_pair_same = (
+                    saved_db_pair == db_pair
+                    or (
+                        saved_db_pair is not None
+                        and db_pair is not None
+                        and saved_db_pair[0] == db_pair[0]
+                        and _kept_stamp_data_same(saved_db_pair[1], db_pair[1])
+                    )
+                )
                 if (current < next_due_at
+                        and db_pair_same
                         and planning_dir_revision(policies_dir) == saved_rev
                         and _planner_dir_stat_stamp(policies_dir) == saved_stamp):
                     return []
@@ -4951,6 +5148,7 @@ def _gateway_due_progress_page(scheduler, *, current, deadline):
                 planning_dir_revision(policies_dir),
                 _planner_dir_stat_stamp(policies_dir),
                 _math.inf,
+                db_pair,
             )
         names, next_pos, complete = directory_page(
             root, parts, position, 16, require_dir_fd=False,
@@ -4965,19 +5163,21 @@ def _gateway_due_progress_page(scheduler, *, current, deadline):
         policy = progress.load(policy_id)
         if policy is not None and policy.policy_id == policy_id and policy.enabled:
             if sweep is not None and policy.next_due_at < sweep[2]:
-                sweep = (sweep[0], sweep[1], float(policy.next_due_at))
+                sweep = (sweep[0], sweep[1], float(policy.next_due_at), sweep[3] if len(sweep) == 4 else db_pair)
                 scheduler._gateway_progress_sweep_start = sweep
             if policy.next_due_at <= current:
                 due.append(policy)
     if not pending and not scheduler.__dict__.get("_gateway_ready_progress_position"):
         sweep = scheduler.__dict__.pop("_gateway_progress_sweep_start", None)
         if is_progress_store and sweep is not None and not due:
-            start_rev, start_stamp, min_due = sweep
+            start_rev, start_stamp, min_due = sweep[0], sweep[1], sweep[2]
+            start_db_pair = sweep[3] if len(sweep) == 4 else None
             end_stamp = _planner_dir_stat_stamp(policies_dir)
             if (planning_dir_revision(policies_dir) == start_rev
                     and end_stamp == start_stamp
-                    and (end_stamp is None or cache_entry_trustworthy(end_stamp[3]))):
-                scheduler._gateway_progress_idle_state = (start_rev, end_stamp, min_due)
+                    and (end_stamp is None or cache_entry_trustworthy(end_stamp[3]))
+                    and (tick_db is None or tick_db.db_stamp is None or tick_db.db_present_and_trustworthy)):
+                scheduler._gateway_progress_idle_state = (start_rev, end_stamp, min_due, start_db_pair)
     return due
 
 
@@ -7529,6 +7729,9 @@ class BackgroundMainAgentScheduler(
     # 租约配置仍在这里归一化，领取、续租和结算由同一 claim 域执行，联测后台及前台共享车道。
     # 函数用途: 组装单 Gateway 的后台消费者、恢复守卫及进程内退避/观测状态。
     def __init__(self, config: dict):
+        from ..user_space import kept_files
+
+        kept_files.declare_writable_process()
         self.runtime = config["runtime"]
         self.store = config["store"]
         self._diagnostics = threading.local()

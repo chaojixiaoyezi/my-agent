@@ -70,6 +70,8 @@ def _metadata_keep_reason(metadata: dict) -> str:
 # LLM: 只读准确责任回执；缺失、非普通文件、多链接、链接父链及损坏均保留，不初始化队列。
 # 函数用途: 重核学习wake与原sender结果回报是否已耐久结清。
 def _task_keep_reason(storage, task) -> str:
+    from ..user_space import kept_files
+
     reason = _metadata_keep_reason(task.metadata)
     if reason:
         return reason
@@ -79,6 +81,11 @@ def _task_keep_reason(storage, task) -> str:
         settled = False
         for path in (storage.wake_handled_dir / f"{wake_id}.json", storage.wake_quarantine_path(wake_id),
                      storage.wake_quarantine_archive_path(wake_id)):
+            if kept_files.active_ref(path) is not None:
+                if kept_files.exists(path):
+                    settled = True
+                    break
+                continue
             if not _real_directory(storage.root, path.parent.relative_to(storage.root).parts):
                 continue
             try:
@@ -93,14 +100,18 @@ def _task_keep_reason(storage, task) -> str:
             return "learning_pending"
     if task.sender_thread_id:
         path = storage.wake_dedupe_path(task.sender_thread_id, result_report_key(task))
-        if not _real_directory(storage.root, path.parent.relative_to(storage.root).parts):
-            return "report_pending"
-        try:
-            info = os.lstat(path)
-        except FileNotFoundError:
-            return "report_pending"
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            return "report_unknown"
+        if kept_files.active_ref(path) is not None:
+            if not kept_files.exists(path):
+                return "report_pending"
+        else:
+            if not _real_directory(storage.root, path.parent.relative_to(storage.root).parts):
+                return "report_pending"
+            try:
+                info = os.lstat(path)
+            except FileNotFoundError:
+                return "report_pending"
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return "report_unknown"
         if publication_receipt(storage, task.sender_thread_id, result_report_key(task)) != "handled":
             return "report_pending"
     return ""

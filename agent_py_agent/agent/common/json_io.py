@@ -580,6 +580,54 @@ def write_private_text_file_atomic(
         )
 
 
+def write_private_bytes_file_atomic_unlocked(
+    path: Path,
+    content: bytes,
+    *,
+    ensure_parent_private: bool = True,
+    durable: bool = True,
+) -> None:
+    data = bytes(content)
+    kept = _kept_files()
+    if kept.active_ref(path) is not None:
+        kept.write(path, data, durable=durable)
+        return
+    tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    replaced = False
+    try:
+        fd = _open_private_stage_fd(tmp, ensure_parent=ensure_private_dir if ensure_parent_private else None)
+        try:
+            _ensure_private_stage_mode(fd, tmp)
+            _write_all_bytes(fd, data)
+            if durable:
+                os.fsync(fd)
+        finally:
+            os.close(fd)
+        _replace_with_retry(tmp, path, keep_mode=False)
+        replaced = True
+        if durable:
+            _sync_parent_directory(path)
+    finally:
+        if not replaced:
+            _unlink_tmp_file(tmp)
+
+
+def write_private_bytes_file_atomic(
+    path: Path,
+    content: bytes,
+    *,
+    ensure_parent_private: bool = True,
+    durable: bool = True,
+) -> None:
+    with _locked_json_path(path):
+        write_private_bytes_file_atomic_unlocked(
+            path,
+            content,
+            ensure_parent_private=ensure_parent_private,
+            durable=durable,
+        )
+
+
 # LLM: 输出与 write_json_file_atomic 逐字节一致（indent=2、可选 sort_keys、尾换行），只是权限走私有；
 #   已持锁的调用方用 unlocked 版本，避免不可重入的 per-path 锁自死锁。
 # 函数用途: 以仅本人可读写的权限原子替换一个 JSON 文件（自取锁）。
@@ -1439,6 +1487,17 @@ def terminal_json_path(path: Path, *, blocking: bool = True):
     with ordered_lock(level, handle.lock, blocking=blocking, observed_path=path) as acquired:
         if not acquired:
             raise BlockingIOError("共享文件线程锁繁忙")
+        if _kept_files().active_ref(path) is not None or _is_kept_gateway_lock_only_path(path):
+            with _kept_files().locked_path_scope(path):
+                yield lambda: requested.append(True)
+                if requested:
+                    lock_path = path.with_name(path.name + ".lock")
+                    if os.path.lexists(lock_path) and not _kept_files().exists(path):
+                        try:
+                            lock_path.unlink()
+                        except FileNotFoundError:  # absent: legacy lock sidecar already removed
+                            pass
+            return
         with _locked_file_path(path, blocking=blocking, category=level) as descriptor:
             yield lambda: requested.append(True)
             if requested:

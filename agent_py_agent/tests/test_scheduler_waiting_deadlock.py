@@ -246,9 +246,10 @@ class TestCloseActiveRun:
 # 先继续等，停满宽限期的 6 倍才结算为 SCHEDULED_TASK_FOLLOW_UP_UNREADABLE。
 class TestUnreadableFollowUp:
     def _corrupt_wake(self, store, content="{truncated"):
+        from agent_py_agent.tests.kept_helpers import put_kept
+
         bad = store.storage.wake_queue_dir / "normal" / "wake-of-another-thread.json"
-        bad.parent.mkdir(parents=True, exist_ok=True)
-        bad.write_text(content, encoding="utf-8")
+        put_kept(bad, content.encode("utf-8"))
 
     def test_an_unattributable_corrupt_wake_waits_then_settles_at_six_grace_periods(self, tmp_path):
         agent, store, thread, claim = _setup(tmp_path)
@@ -333,7 +334,9 @@ class TestUnreadableFollowUp:
         self._corrupt_wake(store)
         _finish(agent, thread, claim, runtime_status="unfinished", runtime_reason="TOOL_OPERATION_OUTCOME_UNKNOWN")
         since = float(agent.scheduler_repository.get_active_run(claim.run_id)["waiting_since"])
-        (store.storage.wake_queue_dir / "normal" / "wake-of-another-thread.json").unlink()
+        from agent_py_agent.agent.user_space import kept_files
+
+        kept_files.remove(store.storage.wake_queue_dir / "normal" / "wake-of-another-thread.json", missing_ok=True)
         assert _reconcile_confirmed(agent, claim.run_id, since + GRACE) is not None
         assert [row["error_code"] for row in _history(agent)] == [SCHEDULED_TASK_WAITING_WITHOUT_FOLLOW_UP]
 
@@ -820,42 +823,46 @@ class TestUnreadableScoping:
         ('{"root_task_id": "another-task", "thread_id": "t", "wake_signal_id": "w", "created_at": "x"}', False),
     ], ids=["unparseable", "this-task", "another-task"])
     def test_corrupt_wake_counts_only_when_it_may_belong_to_the_task(self, tmp_path, content, counted):
+        from agent_py_agent.tests.kept_helpers import put_kept
+
         agent, store, thread = _fact_agent(tmp_path)
         bad = store.storage.wake_queue_dir / "normal" / "wake-broken.json"
-        bad.parent.mkdir(parents=True, exist_ok=True)
-        bad.write_text(content, encoding="utf-8")
+        put_kept(bad, content.encode("utf-8"))
         facts = _facts(agent, thread.thread_id, "task-1")
         assert [item for item, _code in facts.unreadable] == ([FOLLOW_UP_PENDING_WAKES] if counted else [])
 
     # be 复审 P2：同类坏记录（无法归属）不能遮住本任务确认存在的唤醒或进度策略。
     @pytest.mark.parametrize("source", ["wakes", "policies"])
     def test_a_confirmed_match_wins_over_an_unattributable_corrupt_record(self, tmp_path, source):
+        from agent_py_agent.tests.kept_helpers import put_kept
+
         agent, store, thread = _fact_agent(tmp_path)
         if source == "wakes":
             store.wakes.raise_signal({"thread_id": thread.thread_id, "root_task_id": "task-1",
                                       "reason": "managed_process_exited", "now": 3.0})
             bad, expected = store.storage.wake_queue_dir / "normal" / "wake-broken.json", FOLLOW_UP_PENDING_WAKES
+            put_kept(bad, b"{truncated")
         else:
             store.progress.create({"thread_id": thread.thread_id, "task_id": "task-1", "interval_seconds": 60,
                                    "route_channel": "internal", "route_target": "t", "now": 2.0})
             bad, expected = store.storage.policies_dir / "policy-broken.json", FOLLOW_UP_ENABLED_POLICY
-        bad.parent.mkdir(parents=True, exist_ok=True)
-        bad.write_text("{truncated", encoding="utf-8")
+            bad.parent.mkdir(parents=True, exist_ok=True)
+            bad.write_text("{truncated", encoding="utf-8")
         assert _facts(agent, thread.thread_id, "task-1") == FollowUpFacts((expected,))
 
     # 本任务血缘子代理的完成唤醒坏了：它的 root_task_id 是子代理树的根，不能据此判成别处的，仍记读不出；别的子代理的不计入。
     # 同样带着子代理 id、但不是完成唤醒去重键（前缀不同）的坏唤醒，不算。
     @pytest.mark.parametrize(("key_owner", "counted"), [("child", True), ("stranger", False), ("other-kind", False)])
     def test_a_corrupt_finished_wake_of_a_lineage_child_counts(self, tmp_path, key_owner, counted):
+        from agent_py_agent.tests.kept_helpers import put_kept
+
         agent, store, thread, claim = _setup(tmp_path)
         child = _real_child(agent, thread, claim.run_id)
         run_id = child.id if key_owner != "stranger" else "stranger-run"
         prefix = "process-completed:" if key_owner == "other-kind" else "subagent-finished:"
         bad = store.storage.wake_queue_dir / "normal" / "wake-broken.json"
-        bad.parent.mkdir(parents=True, exist_ok=True)
-        bad.write_text(json.dumps({"root_task_id": "main", "thread_id": thread.thread_id, "wake_signal_id": "w",
-                                   "dedupe_key": f"{prefix}{run_id}:DONE", "created_at": "x"}),
-                       encoding="utf-8")
+        put_kept(bad, json.dumps({"root_task_id": "main", "thread_id": thread.thread_id, "wake_signal_id": "w",
+                                  "dedupe_key": f"{prefix}{run_id}:DONE", "created_at": "x"}).encode("utf-8"))
         facts = _facts(agent, thread.thread_id, claim.run_id)
         assert (FOLLOW_UP_PENDING_WAKES in {item for item, _code in facts.unreadable}) is counted
 

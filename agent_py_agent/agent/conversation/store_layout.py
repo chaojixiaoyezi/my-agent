@@ -104,6 +104,14 @@ class ConversationStorage:
     # LLM: 目录集合是初始化唯一来源，不引入按任务命名的新数据目录。
     # 函数用途: 列出本会话存储管理的固定目录，供初始化和维护核对。
     def managed_dirs(self) -> tuple[Path, ...]:
+        from ..user_space import kept_files
+
+        wake_leaf_dirs = (
+            self.wake_dedupe_dir,
+            self.wake_queue_dir / "urgent",
+            self.wake_queue_dir / "normal",
+            self.wake_handled_dir,
+        )
         return (
             self.threads_dir,
             self.messages_dir,
@@ -122,23 +130,26 @@ class ConversationStorage:
             self.guidance_ack_batches_dir,
             self.goals_dir,
             self.background_claims_dir,
-            self.wake_dedupe_dir,
-            self.wake_queue_dir / "urgent",
-            self.wake_queue_dir / "normal",
-            self.wake_handled_dir,
+            self.wake_queue_dir,
+            *(d for d in wake_leaf_dirs if not kept_files.will_use_kept(d / "probe.json")),
         )
 
     # LLM: 保留原八项次序，追加留存清理会移动或删除记录的数据目录；仅返回路径元组，不检查存在或创建目录，
     #   孤儿锁仍由原周期入口的try-flock与inode复核协议回收，不改变任何锁协议或归档边界。
     # 函数用途: 列出消费、归档和留存清理后可能遗留孤儿伴生锁的数据目录。
     def lock_sidecar_dirs(self) -> tuple[Path, ...]:
-        return (
-            self.policies_dir,
-            self.background_claims_dir,
+        from ..user_space import kept_files
+
+        wake_leaf_dirs = (
             self.wake_queue_dir / "urgent",
             self.wake_queue_dir / "normal",
             self.wake_handled_dir,
             self.wake_dedupe_dir,
+        )
+        return (
+            self.policies_dir,
+            self.background_claims_dir,
+            *(d for d in wake_leaf_dirs if not kept_files.will_use_kept(d / "probe.json")),
             self.wake_attempts_dir,
             self.wake_quarantine_dir,
             self.goals_dir,

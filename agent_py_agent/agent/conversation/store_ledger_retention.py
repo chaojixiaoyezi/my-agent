@@ -45,6 +45,7 @@ from .store_wake_publication import (
     WakeLocatorUnconfirmed,
     _frozen_pair,
     _stable_signal,
+    has_task_responsibility_index,
     ordinary_wake_responsibility_guard,
     require_removed_task_locator,
     session_task_identity,
@@ -144,6 +145,14 @@ class _LedgerPass:
             raise _Keep("unsafe_path")
         return info
 
+    def entry_info(self, path):
+        if kept_files.active_ref(path) is not None:
+            try:
+                return kept_files.stat(path)
+            except FileNotFoundError:  # absent: kept wake or dedupe entry is not present in runtime.db
+                return None
+        return self.info(path)
+
     # LLM: 单个JSON读取也服从字节/时间封顶；解析器不迁移；读取期间换inode或内容则保护。
     # 函数用途: 读一个安全普通JSON文件并计量，坏内容与缺失分开返回。
     def read(self, path, context):
@@ -157,15 +166,12 @@ class _LedgerPass:
             if self.budget is not None:
                 if self.budget.remaining_ms() <= 0 or self.result["bytes"] + st.st_size > self.budget.max_bytes:
                     raise _SliceEnd
-            report = read_json_object_report(path, context=context)
             self.result["bytes"] += st.st_size
             try:
-                latest_st = kept_files.stat(path)
-            except FileNotFoundError:
-                raise _Keep("changed") from None
-            if latest_st != st:
-                raise _Keep("changed")
-            return (None if report.load_error is not None else report.payload), st
+                parsed = json.loads(raw_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                return None, st
+            return (parsed if isinstance(parsed, dict) else None), st
         info = self.info(path)
         if info is None:
             return None, None
@@ -286,7 +292,7 @@ class _LedgerPass:
         if not due:
             return "not_due"
         self.dedupe_candidate(signal)
-        if session_task_identity(signal) is not None and self.info(self.storage.wake_task_index_path) is None:
+        if session_task_identity(signal) is not None and not has_task_responsibility_index(self.storage):
             raise _Keep("task_index_unknown")
 
         # LLM: 每次只持一个信号的领域锁；重读身份和TTL，不因预读合格而信任旧文件。
@@ -295,18 +301,28 @@ class _LedgerPass:
             with signal_responsibility_guard(self.storage, signal, blocking=False), ExitStack() as locks:
                 if signal.dedupe_key:
                     dedupe_path = self.storage.wake_dedupe_path(signal.thread_id, signal.dedupe_key)
-                    self.info(dedupe_path)
+                    self.entry_info(dedupe_path)
                     locks.enter_context(locked_file_transition(dedupe_path, blocking=False))
                 current, info, due = self.handled_record(path)
                 if current.to_dict() != signal.to_dict():
                     raise _Keep("changed")
                 if not due:
                     return "not_due"
+                for lane in ("urgent", "normal"):
+                    if self.entry_info(self.storage.wake_queue_dir / lane / f"{current.wake_signal_id}.json") is not None:
+                        raise _Keep("pending_present")
                 dedupe_path, dedupe_info = self.dedupe_candidate(current)
-                require_removed_task_locator(self.storage, current)
-                if dedupe_path is not None:
-                    self.unlink(dedupe_path, dedupe_info)
-                self.unlink(path, info)
+                kept_ref = kept_files.active_ref(path)
+                tx_ctx = (
+                    kept_files.transaction(kept_ref.root, scope="user", durable=True)
+                    if kept_ref is not None
+                    else ExitStack()
+                )
+                with tx_ctx:
+                    require_removed_task_locator(self.storage, current)
+                    if dedupe_path is not None:
+                        self.unlink(dedupe_path, dedupe_info)
+                    self.unlink(path, info)
                 return "retired_pair" if dedupe_path is not None else "retired"
 
         return self.run_write(operation)
@@ -355,7 +371,7 @@ class _LedgerPass:
         if signal.dedupe_key:
             try:
                 candidate = self.storage.wake_dedupe_path(signal.thread_id, signal.dedupe_key)
-                if self.info(candidate) is not None:
+                if self.entry_info(candidate) is not None:
                     raise _Keep("quarantine_dedupe")
             except (OSError, ValueError, _Keep):
                 raise _Keep("quarantine_dedupe") from None
@@ -543,31 +559,10 @@ class _LedgerPass:
 
 
 def _kept_directory_page(directory: Path, cursor: dict, limit: int) -> tuple[list[str], dict, bool]:
-    dir_ref = resolve_kept_dir_ref(directory)
-    if dir_ref is None:
-        return [], {}, True
-    prefix = dir_ref.key_prefix
-    upper = (prefix[:-1] + chr(ord(prefix[-1]) + 1)) if prefix else None
     after_leaf = cursor.get("kept_after", "") if isinstance(cursor, dict) and isinstance(cursor.get("kept_after"), str) else ""
-    after_key = (prefix + after_leaf) if after_leaf else ""
-    repo = RuntimeRepository(kept_files.db_path_for_root(dir_ref.root, "user"))
-    with repo._kept_read_connection() as conn:
-        if upper is not None:
-            rows = conn.execute(
-                "SELECT key FROM kept_files WHERE family=? AND key >= ? AND key < ? AND key > ? "
-                "ORDER BY key LIMIT ?",
-                (dir_ref.family.name, prefix, upper, after_key, limit + 1),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT key FROM kept_files WHERE family=? AND key > ? ORDER BY key LIMIT ?",
-                (dir_ref.family.name, after_key, limit + 1),
-            ).fetchall()
-    has_more = len(rows) > limit
-    selected = rows[:limit]
-    names = [str(row[0])[len(prefix):] for row in selected if "/" not in str(row[0])[len(prefix):]]
-    next_scan = {"kept_after": str(selected[-1][0])[len(prefix):]} if selected and has_more else {}
-    return names, next_scan, not has_more
+    names, next_after, eof = kept_files.listing_page(directory, "*", after=after_leaf, limit=limit)
+    next_scan = {"kept_after": next_after, "last_scanned": len(names)} if not eof and next_after else {"last_scanned": len(names)}
+    return list(names), next_scan, eof
 
 
 # LLM: 目录逐级no-follow复核，窗口只保留有限名称；不递归、不建立第二份索引。
@@ -750,7 +745,11 @@ def _maintain_ledger_retirement_page(request: StorageLaneRequest, *, roots: tupl
         if root not in scopes:
             scopes[root] = _LedgerPass(ConversationStorage(root, initialize=False), request.now, request.run_write,
                 owner=owner, receipt=result, budget=budget)
-            if kept_files.active_dir(scopes[root].storage.guidance_dedupe_dir) is None or os.path.lexists(root):
+            if (
+                (kept_files.active_dir(scopes[root].storage.guidance_dedupe_dir) is None
+                 and kept_files.active_dir(scopes[root].storage.wake_handled_dir) is None)
+                or os.path.lexists(root)
+            ):
                 scopes[root].info(root, directory=True)
         return scopes[root]
 
@@ -836,6 +835,7 @@ def _maintain_ledger_retirement_page(request: StorageLaneRequest, *, roots: tupl
             break
         try:
             names, scan, directory_complete = _window(scope, directory, cursor.get('scan', {}), 1)
+            scan.pop('last_scanned', None)
         except (OSError, ValueError, _Keep):
             result["protected"]["unsafe_directory"] += 1
             if phase == "guidance":
@@ -916,11 +916,11 @@ def _monitor_pair(scope, path, since, *, recovering=False):
             or signal.reason != 'scheduled_job_due' or not signal.dedupe_key):
         raise _Keep('monitor_outside_generation')
     if recovering:  # All checks below run under the same publication and leaf guards as the unlink.
-        if any(scope.info(location / path.name) for location in (scope.storage.wake_queue_dir / 'urgent',
+        if any(scope.entry_info(location / path.name) for location in (scope.storage.wake_queue_dir / 'urgent',
                 scope.storage.wake_queue_dir / 'normal', scope.storage.wake_quarantine_dir,
                 scope.storage.wake_quarantine_archive_dir)):
             raise _Keep('monitor_other_canonical')
-        if (scope.info(scope.storage.wake_task_index_path) is None
+        if (not has_task_responsibility_index(scope.storage)
                 or not settled_monitor_roots_unreferenced(scope.storage, signal,
                                                           should_yield=lambda: scope.budget.remaining_ms() <= 0)):
             if scope.budget.remaining_ms() <= 0:
@@ -931,21 +931,25 @@ def _monitor_pair(scope, path, since, *, recovering=False):
         match, di = scope.dedupe_candidate(signal, published_only=True)  # Original frozen identity and retain_handled.
     except _SliceEnd:
         if scope.budget.remaining_ms() > 0:
-            other = scope.info(dedupe)
+            other = scope.entry_info(dedupe)
             if other is not None and info.st_size + other.st_size > scope.budget.max_bytes:
                 raise _Keep('monitor_item_exceeds_budget') from None
         raise
-    if match != dedupe and not (recovering and scope.info(dedupe) is None):
+    if match != dedupe and not (recovering and scope.entry_info(dedupe) is None):
         raise _Keep('monitor_not_paired')
     return signal, info, dedupe, di
 
 
 def _monitor_mark(info):
-    return list(_fingerprint(info)) if info is not None else None
+    if info is None:
+        return None
+    if isinstance(info, kept_files.KeptStat):
+        return [0, int(info.revision), int(info.st_size), int(info.st_mtime_ns), int(info.st_mtime_ns)]
+    return list(_fingerprint(info))
 
 
 def _monitor_select(scope, path, since):
-    current = scope.info(path)
+    current = scope.entry_info(path)
     if current is None or current.st_mtime > scope.now - HANDLED_WAKE_RETENTION_DAYS * 86400:
         raise _Keep('monitor_not_due')  # New writes cannot become eligible through this extra pass early.
     if current.st_size > scope.budget.max_bytes:
@@ -955,6 +959,12 @@ def _monitor_select(scope, path, since):
         raise _Keep('monitor_item_exceeds_budget')
     locks = []
     for body in (path, dedupe):
+        if kept_files.active_ref(body) is not None:
+            li = scope.info(body.with_name(body.name + '.lock'))
+            if li is not None and (li.st_size or scope.now - li.st_mtime < _ORPHAN_LOCK_MIN_AGE_SECONDS):
+                raise _Keep('monitor_lock_not_ready')
+            locks.append(_monitor_mark(li) if li is not None else [0, 0, 0, 0, 0])
+            continue
         li = scope.info(body.with_name(body.name + '.lock'))
         if li is None or li.st_size or scope.now - li.st_mtime < _ORPHAN_LOCK_MIN_AGE_SECONDS:
             raise _Keep('monitor_lock_not_ready')
@@ -972,6 +982,55 @@ def _monitor_apply(scope, job, since):
     paths = (scope.storage.wake_handled_dir / job[0], scope.storage.wake_dedupe_dir / job[1])
     if job[2][2] + job[3][2] > scope.budget.max_bytes:
         raise _Keep('monitor_item_exceeds_budget')
+
+    if kept_files.active_ref(paths[0]) is not None:
+        def write_kept():
+            before = [scope.entry_info(paths[0]), scope.entry_info(paths[1])]
+            if any(info is not None and _monitor_mark(info) != job[2 + i] for i, info in enumerate(before)):
+                raise _Keep('changed')
+            if before[0] is None and before[1] is not None:
+                raise _Keep('monitor_not_paired')
+            if before[0] is not None:
+                if not has_task_responsibility_index(scope.storage):
+                    raise _Keep('monitor_publication_guard_missing')
+                with ordinary_wake_responsibility_guard(scope.storage, blocking=False), ExitStack() as locks:
+                    for i in (1, 0):
+                        li = scope.info(paths[i].with_name(paths[i].name + '.lock'))
+                        if job[4 + i] != [0, 0, 0, 0, 0]:
+                            if i == 1 and li is None and before[1] is None:
+                                pass
+                            elif li is None or _monitor_mark(li) != job[4 + i] or scope.now - li.st_mtime < _ORPHAN_LOCK_MIN_AGE_SECONDS:
+                                raise _Keep('changed')
+                        elif li is not None and (li.st_size or scope.now - li.st_mtime < _ORPHAN_LOCK_MIN_AGE_SECONDS):
+                            raise _Keep('changed')
+                        if i == 1 and before[1] is None:
+                            continue
+                        locks.enter_context(locked_file_transition(paths[i], blocking=False))
+                    _, hi, derived, di = _monitor_pair(scope, paths[0], since, recovering=True)
+                    if (derived != paths[1] or _monitor_mark(hi) != job[2]
+                            or (di is not None and _monitor_mark(di) != job[3])):
+                        raise _Keep('changed')
+                    if di is not None:
+                        scope.unlink(paths[1], di)
+                    scope.unlink(paths[0], hi)
+            for i, path in enumerate(paths):
+                lock_candidate = path.with_name(path.name + '.lock')
+                if not os.path.lexists(lock_candidate) or scope.entry_info(path) is not None:
+                    continue
+                fd = open_directory_beneath(scope.owner, path.parent.relative_to(scope.owner).parts, require_dir_fd=True)
+                try:
+                    if _cleanup_orphan_lock_at(
+                        fd,
+                        path.name + '.lock',
+                        current=scope.now,
+                        confirm=lambda st, i=i: (job[4 + i] == [0, 0, 0, 0, 0] or _monitor_mark(st) == job[4 + i]) and st.st_size == 0,
+                        data_exists=lambda p=path: scope.entry_info(p) is not None,
+                    ):
+                        scope.result['deleted_items'] += 1
+                finally:
+                    os.close(fd)
+            return 'retired'
+        return scope.run_write(write_kept)
 
     def write():
         with ExitStack() as dirs:
@@ -1080,7 +1139,8 @@ def _monitor_page(request, state, result, budget):
     try:
         scope = _LedgerPass(ConversationStorage(owner.joinpath(*parts), initialize=False), request.now,
                             request.run_write, owner=owner, receipt=result, budget=budget)
-        scope.info(scope.root, directory=True)
+        if kept_files.active_dir(scope.storage.wake_handled_dir) is None or os.path.lexists(scope.root):
+            scope.info(scope.root, directory=True)
     except (OSError, ValueError, _Keep):
         walk.update(phase='roots')
         for key in ('workspace', 'scan', 'pending'):
@@ -1108,8 +1168,11 @@ def _monitor_page(request, state, result, budget):
     # All marks share this single root, so their arrays require no per-record path or extra file.
     while not page.exhausted(result['items'], result['bytes']):
         try:
-            names, scan, eof = directory_page(owner, (*parts, 'wake_queue', 'handled'), walk.get('scan', {}),
-                                              1, require_dir_fd=False, checkpoint_bytes=1024, deadline=page.deadline)
+            if kept_files.active_dir(scope.storage.wake_handled_dir) is not None:
+                names, scan, eof = _kept_directory_page(scope.storage.wake_handled_dir, walk.get('scan', {}), 1)
+            else:
+                names, scan, eof = directory_page(owner, (*parts, 'wake_queue', 'handled'), walk.get('scan', {}),
+                                                  1, require_dir_fd=False, checkpoint_bytes=1024, deadline=page.deadline)
         except (OSError, ValueError):
             result['items'] += 1
             result['protected']['monitor_unknown_directory'] += 1

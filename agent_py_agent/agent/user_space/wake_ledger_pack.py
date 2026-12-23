@@ -157,8 +157,31 @@ class _Pair:
     dedupe: _Leaf  # info 为 None：原件已在上次中断前删掉，写页内须核到同一份打包件
 
 
+def _leaf_stamp(info) -> tuple:
+    from . import kept_files
+
+    if isinstance(info, kept_files.KeptStat):
+        return (0, int(info.revision), int(info.st_size), int(info.st_mtime_ns), int(info.st_mtime_ns))
+    return file_stamp(info)
+
+
 def _read_leaf(root, parts, name):
-    """no-follow 读一个单链接普通文件；不存在返回 None，不是单链接普通文件或读取前后身份不符抛 _Keep。"""
+    """no-follow 读一个单链接普通文件（或 kept_files 行）；不存在返回 None，身份不符抛 _Keep。"""
+    from . import kept_files
+
+    path = root.joinpath(*parts, name)
+    if kept_files.active_ref(path) is not None:
+        found = kept_files.read_with_stat(path)
+        if found is None:
+            return None
+        data, st = found
+        try:
+            after = kept_files.stat(path)
+        except FileNotFoundError:  # absent: kept wake record removed concurrently while reading
+            raise _Keep("changed_while_read") from None
+        if after != st or len(data) != st.st_size:
+            raise _Keep("changed_while_read")
+        return st, data
     parent = open_directory_beneath(root, parts, require_dir_fd=True)
     try:
         try:
@@ -263,11 +286,17 @@ class _Page:
 
 def _candidate(page, name):
     from ..conversation.ledger_gc import THREAD_SETTLE_GRACE_SECONDS
+    from . import kept_files
 
     root, now = page.root, page.now
     handled, queue = (*page.pre, *_HANDLED), (*page.pre, *_QUEUE)
+    handled_path = root.joinpath(*handled, name)
     try:
-        info = os.stat(root.joinpath(*handled, name), follow_symlinks=False)
+        info = (
+            kept_files.stat(handled_path)
+            if kept_files.active_ref(handled_path) is not None
+            else os.stat(handled_path, follow_symlinks=False)
+        )
     # absent: 列目录之后已被原 14 天规则或上一页删掉，没有可打包的原件
     except FileNotFoundError:
         return None
@@ -295,7 +324,12 @@ def _candidate(page, name):
     if signal.root_task_id in busy or signal.wake_signal_id in busy:
         return None
     for kind in ("urgent", "normal"):
-        if os.path.lexists(root.joinpath(*queue, kind, name)):
+        pending_path = root.joinpath(*queue, kind, name)
+        if (
+            kept_files.exists(pending_path)
+            if kept_files.active_ref(pending_path) is not None
+            else os.path.lexists(pending_path)
+        ):
             return None
     from ..conversation.store_io import safe_file_stem
 
@@ -328,9 +362,22 @@ def _ledger_name(name):
 
 
 def _next_batch(page, at, parts=_HANDLED, count=_WAKE_LEDGER_DISCOVERY_BATCH_COUNT):
-    """按目录物理续点取下一批名字（不排序、不先列全目录）。"""
+    """按目录物理续点（或 kept_files 键序续点）取下一批名字。"""
+    from . import kept_files
     from .directory_paging import directory_page
 
+    directory = page.root.joinpath(*parts)
+    if kept_files.active_dir(directory) is not None:
+        if not isinstance(at, dict) or ("kept_after" in at and not isinstance(at["kept_after"], str)):
+            raise _CursorUnreadable("directory_position")
+        if not at and directory.is_relative_to(page.root):
+            kept_files.verify_directory_path(page.root, directory)
+        after_leaf = at.get("kept_after", "")
+        names_tup, next_after, complete = kept_files.listing_page(directory, "*", after=after_leaf, limit=count)
+        next_at = {} if complete else {"kept_after": next_after}
+        scanned = len(names_tup)
+        page.entries += 1
+        return list(names_tup), next_at, complete, scanned
     try:
         names, at, complete = directory_page(page.root, parts, at, count, require_dir_fd=False)
     except ValueError as exc:
@@ -455,8 +502,19 @@ def _examine(page, directory, name):
 
 
 def _retire_leaf(root, leaf, *, packed_stamp):
-    """持原锁、核同一 inode 后删原件；原件不在时删锁。packed_stamp 为 None 只收锁。"""
+    """持原锁、核同一 inode（或 kept_files revision）后删原件；原件不在时删锁。packed_stamp 为 None 只收锁。"""
+    from . import kept_files
+
     path = root.joinpath(*leaf.parts, leaf.name)
+    if kept_files.active_ref(path) is not None:
+        with terminal_json_path(path, blocking=False):
+            if packed_stamp is not None:
+                found = kept_files.read_with_stat(path)
+                if found is not None:
+                    if _leaf_stamp(found[1]) != packed_stamp:
+                        raise _Changed(errno.EAGAIN, "kept wake ledger changed before retire", str(path))
+                    kept_files.remove(path, missing_ok=False)
+        return
     with ExitStack() as stack:
         retire = stack.enter_context(terminal_json_path(path, blocking=False))
         parent = open_directory_beneath(root, leaf.parts, require_dir_fd=True)
@@ -497,9 +555,9 @@ def _pack_pair(db, store, scope, storage, root, pair, now):
     with signal_responsibility_guard(storage, pair.signal, blocking=False):
         # 非忙未知沿原短退避重试同一页；不删原件，也不在尚待核实的这页继续退休旧段。
         require_removed_task_locator(storage, pair.signal)
-        stamp = None if pair.dedupe.info is None else file_stamp(pair.dedupe.info)
+        stamp = None if pair.dedupe.info is None else _leaf_stamp(pair.dedupe.info)
         _retire_leaf(root, pair.dedupe, packed_stamp=stamp)
-        _retire_leaf(root, pair.handled, packed_stamp=file_stamp(pair.handled.info))
+        _retire_leaf(root, pair.handled, packed_stamp=_leaf_stamp(pair.handled.info))
 
 
 def _retire_orphan(db, store, scope, root, pre, name):

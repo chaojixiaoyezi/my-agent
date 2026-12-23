@@ -818,13 +818,16 @@ def _discover_conversation_snapshot(
     extra_roots: Sequence[str | Path] | None,
     record_roots: Sequence[Path],
 ) -> _ConversationSnapshot:
+    from ..user_space import kept_files
+    from ..user_space.kept_file_families import resolve_kept_dir_ref
+
     candidates: list[Path] = [
         owner_home / "conversations",
         owner_home / "data" / "conversations",
     ]
     discovery_error = ""
+    ws_parent = owner_home / "workspace" / "runtime" / "workspaces"
     try:
-        ws_parent = owner_home / "workspace" / "runtime" / "workspaces"
         ws_parent_st = _optional_lstat(ws_parent)
         if ws_parent_st is not None:
             if stat.S_ISLNK(ws_parent_st.st_mode):
@@ -835,63 +838,108 @@ def _discover_conversation_snapshot(
                         candidates.append(ws_parent / ws_name / "conversations")
     except OSError as exc:
         discovery_error = f"conversation_discovery_{type(exc).__name__}"
-    for extra in extra_roots or ():
-        candidates.append(Path(extra).expanduser().resolve(strict=False))
-    candidates.extend(record_roots)
 
     seen: set[Path] = set()
     stores: list[tuple[Path, ConversationStore]] = []
     wake_tasks: set[str] = set()
     wake_runs: set[str] = set()
     wake_error = ""
-    for candidate in candidates:
-        resolved = candidate.resolve(strict=False)
-        if resolved in seen:
-            continue
+    with kept_files.readonly_probe_scope(owner_home, scope="user"):
         try:
-            cand_st = _optional_lstat(resolved)
-            if cand_st is not None and stat.S_ISLNK(cand_st.st_mode):
-                cand_st = os.stat(resolved)
-        except OSError as exc:
-            discovery_error = discovery_error or f"conversation_discovery_{type(exc).__name__}"
-            continue
-        if cand_st is None or not stat.S_ISDIR(cand_st.st_mode):
-            continue
-        seen.add(resolved)
-        stores.append((resolved, ConversationStore(resolved, initialize=False)))
-        for kind in ("urgent", "normal"):
-            wake_dir = resolved / "wake_queue" / kind
+            db_ws_names = sorted(
+                {
+                    *kept_files.probe_wildcard_prefixes(owner_home, "user_ws_wake_urgent"),
+                    *kept_files.probe_wildcard_prefixes(owner_home, "user_ws_wake_normal"),
+                }
+            )
+            for ws_name in db_ws_names:
+                candidates.append(ws_parent / ws_name / "conversations")
+        except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
+            wake_error = wake_error or f"conversation_wake_{type(exc).__name__}"
+
+        for extra in extra_roots or ():
+            candidates.append(Path(extra).expanduser().resolve(strict=False))
+        candidates.extend(record_roots)
+
+        for candidate in candidates:
+            resolved = candidate.resolve(strict=False)
+            if resolved in seen:
+                continue
             try:
-                wake_st = _optional_lstat(wake_dir)
-                if wake_st is not None and stat.S_ISLNK(wake_st.st_mode):
-                    wake_error = wake_error or "conversation_wake_symlink"
-                    continue
-                if wake_st is None or not stat.S_ISDIR(wake_st.st_mode):
-                    continue
-                with os.scandir(wake_dir) as entries:
-                    wake_names = sorted(
-                        entry.name for entry in entries if entry.name.endswith(".json")
-                    )
-                for wake_name in wake_names:
-                    wake_file = wake_dir / wake_name
-                    wake_file_st = os.lstat(wake_file)
-                    if stat.S_ISLNK(wake_file_st.st_mode):
+                cand_st = _optional_lstat(resolved)
+                if cand_st is not None and stat.S_ISLNK(cand_st.st_mode):
+                    cand_st = os.stat(resolved)
+            except OSError as exc:
+                discovery_error = discovery_error or f"conversation_discovery_{type(exc).__name__}"
+                continue
+            has_disk_dir = cand_st is not None and stat.S_ISDIR(cand_st.st_mode)
+            has_kept_wake_dir = resolve_kept_dir_ref(resolved / "wake_queue" / "urgent") is not None
+            if not has_disk_dir and not has_kept_wake_dir:
+                continue
+            seen.add(resolved)
+            if has_disk_dir:
+                stores.append((resolved, ConversationStore(resolved, initialize=False)))
+            for kind in ("urgent", "normal"):
+                wake_dir = resolved / "wake_queue" / kind
+                try:
+                    wake_st = _optional_lstat(wake_dir)
+                    if wake_st is not None and stat.S_ISLNK(wake_st.st_mode):
                         wake_error = wake_error or "conversation_wake_symlink"
                         continue
-                    wake_doc = json.loads(wake_file.read_text(encoding="utf-8"))
-                    if not isinstance(wake_doc, dict):
-                        wake_error = wake_error or "conversation_wake_invalid"
+                    if wake_st is not None and not stat.S_ISDIR(wake_st.st_mode):
                         continue
-                    for t_key in ("root_task_id", "task_id"):
-                        val = str(wake_doc.get(t_key) or "").strip()
-                        if val:
-                            wake_tasks.add(val)
-                    for r_key in ("root_run_id", "run_id"):
-                        val = str(wake_doc.get(r_key) or "").strip()
-                        if val:
-                            wake_runs.add(val)
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
-                wake_error = wake_error or f"conversation_wake_{type(exc).__name__}"
+                    if resolve_kept_dir_ref(wake_dir) is not None:
+                        wake_names: list[str] = []
+                        page_cursor: dict[str, Any] = {}
+                        page_done = False
+                        while not page_done:
+                            batch, page_cursor, page_done = kept_files.probe_dir_page(
+                                wake_dir, page_cursor, 128, pattern="*.json",
+                            )
+                            wake_names.extend(batch)
+                        for wake_name in wake_names:
+                            raw_bytes = kept_files.probe_read_bytes(wake_dir / wake_name)
+                            if raw_bytes is None:
+                                continue
+                            wake_doc = json.loads(raw_bytes.decode("utf-8"))
+                            if not isinstance(wake_doc, dict):
+                                wake_error = wake_error or "conversation_wake_invalid"
+                                continue
+                            for t_key in ("root_task_id", "task_id"):
+                                val = str(wake_doc.get(t_key) or "").strip()
+                                if val:
+                                    wake_tasks.add(val)
+                            for r_key in ("root_run_id", "run_id"):
+                                val = str(wake_doc.get(r_key) or "").strip()
+                                if val:
+                                    wake_runs.add(val)
+                        continue
+                    if wake_st is None:
+                        continue
+                    with os.scandir(wake_dir) as entries:
+                        wake_names = sorted(
+                            entry.name for entry in entries if entry.name.endswith(".json")
+                        )
+                    for wake_name in wake_names:
+                        wake_file = wake_dir / wake_name
+                        wake_file_st = os.lstat(wake_file)
+                        if stat.S_ISLNK(wake_file_st.st_mode):
+                            wake_error = wake_error or "conversation_wake_symlink"
+                            continue
+                        wake_doc = json.loads(wake_file.read_text(encoding="utf-8"))
+                        if not isinstance(wake_doc, dict):
+                            wake_error = wake_error or "conversation_wake_invalid"
+                            continue
+                        for t_key in ("root_task_id", "task_id"):
+                            val = str(wake_doc.get(t_key) or "").strip()
+                            if val:
+                                wake_tasks.add(val)
+                        for r_key in ("root_run_id", "run_id"):
+                            val = str(wake_doc.get(r_key) or "").strip()
+                            if val:
+                                wake_runs.add(val)
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError, sqlite3.Error) as exc:
+                    wake_error = wake_error or f"conversation_wake_{type(exc).__name__}"
 
     return _ConversationSnapshot(
         stores=tuple(stores),

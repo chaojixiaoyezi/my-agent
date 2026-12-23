@@ -14,8 +14,9 @@ import pytest
 from agent_py_agent.agent.common.owner_write_errors import ToolWriteContextUnavailable
 from agent_py_agent.agent.io import sqlite_scope
 from agent_py_agent.agent.subagents.services.persistence import locator_hygiene as hygiene
-from agent_py_agent.agent.user_space import directory_paging
+from agent_py_agent.agent.user_space import directory_paging, kept_files
 from agent_py_agent.agent.user_space.storage_lanes import validate_lane_receipt
+from agent_py_agent.tests.kept_helpers import kept_exists, put_kept
 from agent_py_agent.tests.test_conveyor_m45_locator_lane_retirement import _dedupe_queue
 from agent_py_agent.tests.test_nw2_w8_subagent_supervision_and_hygiene import (
     _home_fixture,
@@ -55,6 +56,7 @@ def test_cold_owner_cover_writes_in_short_gate_scan_stays_outside(tmp_path, monk
     births, sql, pages, sources = [], [], [], []
     original_birth, original_connect = sqlite_scope.ensure_private_sqlite_birth, sqlite3.connect
     original_page, original_read = directory_paging.directory_page, hygiene.read_projection_object
+    original_kept_page = kept_files.listing_page
     reading, release = Event(), Event()
 
     def birth(path, *args, **kwargs):
@@ -80,6 +82,11 @@ def test_cold_owner_cover_writes_in_short_gate_scan_stays_outside(tmp_path, monk
             pages.append(held.get())
         return original_page(root, parts, *args, **kwargs)
 
+    def kept_page(directory, *args, **kwargs):
+        if directory == queue:
+            pages.append(held.get())
+        return original_kept_page(directory, *args, **kwargs)
+
     def read(path, *args, **kwargs):
         if path.parent == queue:
             sources.append(held.get())
@@ -90,6 +97,7 @@ def test_cold_owner_cover_writes_in_short_gate_scan_stays_outside(tmp_path, monk
     monkeypatch.setattr(sqlite_scope, "ensure_private_sqlite_birth", birth)
     monkeypatch.setattr(sqlite3, "connect", connect)
     monkeypatch.setattr(directory_paging, "directory_page", page)
+    monkeypatch.setattr(kept_files, "listing_page", kept_page)
     monkeypatch.setattr(hygiene, "read_projection_object", read)
     with ThreadPoolExecutor(max_workers=2) as pool:
         scan = pool.submit(hygiene.maintain_subagents_lane, request)
@@ -150,20 +158,20 @@ def test_wake_arriving_after_initial_classification_defers_retirement_without_js
 
     def classify(*args, **kwargs):
         result = classified(*args, **kwargs)
-        if not new_wake.exists() and result["classification"] in {
+        if not kept_exists(new_wake) and result["classification"] in {
             "terminal_slim_candidate",
             "terminal_archive_candidate",
         }:
             assert not held.get()
-            new_wake.write_text(
+            put_kept(
+                new_wake,
                 json.dumps(
                     {
                         "schema_version": "wake_publication.v2",
                         "phase": "prepared",
                         "signal": {"source_agent_id": run.name, "status": "pending"},
                     }
-                ),
-                encoding="utf-8",
+                ).encode("utf-8"),
             )
         return result
 
@@ -177,5 +185,5 @@ def test_wake_arriving_after_initial_classification_defers_retirement_without_js
     for _ in range(2):
         receipt = validate_lane_receipt(hygiene.maintain_subagents_lane(request))
         assert receipt["deleted_items"] == 0 and (run / "tmp" / "scratch").is_file()
-    assert new_wake.exists()
+    assert kept_exists(new_wake)
     assert sources and not any(sources), sources

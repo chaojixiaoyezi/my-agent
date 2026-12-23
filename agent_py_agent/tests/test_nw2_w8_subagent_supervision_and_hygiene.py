@@ -669,12 +669,13 @@ def test_a03_budget_exhausted_mid_page_and_at_zero_preserves_cursor(tmp_path: Pa
 def test_a03_classify_skips_runtime_and_wake_for_ineligible_and_caches_wake_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from agent_py_agent.tests.kept_helpers import put_kept
+
     home, now = _home_fixture(tmp_path, "cheap-gate")
     queue = home.owner_home_dir / "conversations/wake_queue/normal"
-    queue.mkdir(parents=True, exist_ok=True)
-    (queue / "wake-arch.json").write_text(
-        json.dumps({"status": "pending", "source": {"run_id": "done-old-wake"}}),
-        encoding="utf-8",
+    put_kept(
+        queue / "wake-arch.json",
+        json.dumps({"status": "pending", "source": {"run_id": "done-old-wake"}}).encode("utf-8"),
     )
 
     running_young = _write_projection(home.owner_home_dir, tmp_path, now, run_id="run-young", status="RUNNING", days=0.01)
@@ -776,15 +777,19 @@ def test_a03_wake_index_explicit_fail_closed_and_live_recheck_before_delete(
     assert len(collect_calls) == 1
 
     # Exceeding >5000 wake files also fails closed to None.
+    from agent_py_agent.agent.user_space import kept_files
+    from agent_py_agent.tests.kept_helpers import put_kept
+
     wake_normal.unlink()
-    wake_normal.mkdir(parents=True)
-    for i in range(5001):
-        (wake_normal / f"w-{i}.json").write_text("{}", encoding="utf-8")
+    with kept_files.transaction(home.owner_home_dir, scope="user", durable=False):
+        for i in range(5001):
+            put_kept(wake_normal / f"w-{i}.json", b"{}")
     assert hygiene._collect_active_wake_ids(home.owner_home_dir) is None
 
     # Late wake created during archive staging is still rejected by live delete recheck.
-    for i in range(5001):
-        (wake_normal / f"w-{i}.json").unlink()
+    with kept_files.transaction(home.owner_home_dir, scope="user", durable=False):
+        for i in range(5001):
+            kept_files.remove(wake_normal / f"w-{i}.json", missing_ok=True)
     late_home, late_now = _home_fixture(tmp_path, "late-wake")
     late_dir = _write_projection(late_home.owner_home_dir, tmp_path, late_now, run_id="late-run", status="DONE", days=40.0)
     orig_archive = hygiene._archive_entry
@@ -792,8 +797,7 @@ def test_a03_wake_index_explicit_fail_closed_and_live_recheck_before_delete(
     def _inject_late_wake(archive_path: Path, compact: dict) -> None:
         orig_archive(archive_path, compact)
         late_queue = late_home.owner_home_dir / "conversations/wake_queue/normal"
-        late_queue.mkdir(parents=True, exist_ok=True)
-        (late_queue / "late.json").write_text(json.dumps({"source_agent_id": "late-run"}), encoding="utf-8")
+        put_kept(late_queue / "late.json", json.dumps({"source_agent_id": "late-run"}).encode("utf-8"))
 
     monkeypatch.setattr(hygiene, "_archive_entry", _inject_late_wake)
     late_report = hygiene.maintain_owner_agent_projections(late_home.owner_home_dir, now=late_now, after="")

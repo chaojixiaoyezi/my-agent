@@ -1964,14 +1964,16 @@ def sweep_orphan_lock_name(directory: Path, name: str, *, current: float) -> tup
 def _cleanup_orphan_lock_at(directory_fd: int, name: str, *, current: float,
                             min_age_seconds: float = _ORPHAN_LOCK_MIN_AGE_SECONDS,
                             confirm: Callable[[os.stat_result], bool] | None = None,
-                            on_skip: Callable[[str], None] | None = None) -> bool:
+                            on_skip: Callable[[str], None] | None = None,
+                            data_exists: Callable[[], bool] | None = None) -> bool:
     # 只在原非阻塞尝试里提供确证的保留原因；锁已不存在不算跳过。
     skip = "proof_missing"
+    has_data = data_exists if data_exists is not None else lambda: _lock_data_exists_at(directory_fd, name)
     try:
         info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                 or current - info.st_mtime < min_age_seconds
-                or _lock_data_exists_at(directory_fd, name)):
+                or has_data()):
             return False
         descriptor = os.open(name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
         handle = _LockDescriptorHandle(descriptor)
@@ -1989,7 +1991,7 @@ def _cleanup_orphan_lock_at(directory_fd: int, name: str, *, current: float,
                     or opened.st_nlink != 1 or not stat.S_ISREG(latest.st_mode)
                     or (confirm is not None and (latest.st_nlink != 1 or current - latest.st_mtime < min_age_seconds))
                     or current - opened.st_mtime < min_age_seconds
-                    or _lock_data_exists_at(directory_fd, name)):
+                    or has_data()):
                 return False
             os.unlink(name, dir_fd=directory_fd)
             skip = None

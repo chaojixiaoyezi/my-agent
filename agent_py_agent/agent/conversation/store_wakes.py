@@ -63,9 +63,57 @@ except ImportError:  # Windows 沿原锁协议保留 sidecar，不尝试即时�
     fcntl = None
 
 
+_KEPT_FILES_MOD = None
+_WAKE_PLANNING_OPENER = object()
+
+
+def _kept_files():
+    global _KEPT_FILES_MOD
+    if _KEPT_FILES_MOD is None:
+        from ..user_space import kept_files as mod
+
+        _KEPT_FILES_MOD = mod
+    return _KEPT_FILES_MOD
+
+
+def _kept_db_family_stamp(db_path: Path) -> tuple[tuple[int, int, int, int, int] | None, ...] | None:
+    parent = db_path.parent
+    base = db_path.name
+    entries: list[tuple[int, int, int, int, int] | None] = []
+    for suffix in ("", "-wal", "-journal"):
+        target = db_path if not suffix else parent / f"{base}{suffix}"
+        try:
+            info = target.lstat()
+        except FileNotFoundError:  # absent: runtime.db or its WAL/journal sidecar is not currently on disk
+            entries.append(None)
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return None
+        entries.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+    return tuple(entries)
+
+
+def _kept_stamp_data_same(
+    left: tuple[tuple[int, int, int, int, int] | None, ...] | None,
+    right: tuple[tuple[int, int, int, int, int] | None, ...] | None,
+) -> bool:
+    if left is None or right is None or len(left) != len(right):
+        return False
+    return all(
+        (a is None and b is None) or (a is not None and b is not None and a[:4] == b[:4])
+        for a, b in zip(left, right)
+    )
+
+
+def _kept_stamp_trustworthy(stamp: tuple[tuple[int, int, int, int, int] | None, ...] | None) -> bool:
+    if stamp is None:
+        return False
+    return all(entry is None or cache_entry_trustworthy(entry[3]) for entry in stamp)
+
+
 def _discard_orphan_lock(json_path: Path) -> None:
     """只在原锁上非阻塞取得排他权且记录已消失时，尽力回收普通伴生锁。"""
-    if fcntl is None:
+    if fcntl is None or _kept_files().will_use_kept(json_path):
         return
     lock_path = json_path.with_name(json_path.name + ".lock")
     try:
@@ -152,7 +200,13 @@ def _wake_kinds(include_normal: bool) -> tuple[str, ...]:
 # 函数用途: 读取并解析一条唤醒信号文件,返回磁盘原始负载或结构化错误。
 def _read_wake_signal_payload(path: Path) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        kept = _kept_files()
+        raw_text = (
+            kept.read(path).decode("utf-8")
+            if kept.active_ref(path) is not None
+            else path.read_text(encoding="utf-8")
+        )
+        payload = json.loads(raw_text)
         if not isinstance(payload, dict):
             raise ValueError(f"wake signal file is {type(payload).__name__}, expected object")
         return payload, None
@@ -303,8 +357,15 @@ def _read_wake_signal_entry(
     payload, error = _read_wake_signal_payload(path)
     # 列目录之后名字已不在 = 那条唤醒刚被自己的一轮结案移走,不是"读不出来":同一个人另一个窗口恰在此时
     # 核对收件箱,把它记成错误就会把写好的子代理报告当成"还有未读"压下,而且不再补发。
-    if error is not None and not os.path.lexists(path):
-        return False, None, None
+    if error is not None:
+        kept = _kept_files()
+        still_present = (
+            kept.exists(path)
+            if kept.active_ref(path) is not None
+            else os.path.lexists(path)
+        )
+        if not still_present:
+            return False, None, None
     return payload is not None, payload, error
 
 
@@ -355,10 +416,17 @@ class WakePlanningCursor:
             if self.done or time.monotonic() >= deadline:
                 break
             parts = (*self.store.storage.wake_queue_dir.relative_to(root).parts, self._kind)
+            directory = root.joinpath(*parts)
+            kept = _kept_files()
             if not self._remaining:
-                names, self._position, self._complete_kind = directory_page(
-                    root, parts, self._position, 16, require_dir_fd=False,
-                )
+                if kept.active_dir(directory) is not None:
+                    names = list(kept.listing(directory, "*.json"))
+                    self._position = {}
+                    self._complete_kind = True
+                else:
+                    names, self._position, self._complete_kind = directory_page(
+                        root, parts, self._position, 16, require_dir_fd=False,
+                    )
                 self._remaining = [name for name in reversed(names) if name.endswith(".json")]
             while self._remaining and len(signals) < limit and time.monotonic() < deadline:
                 name = self._remaining.pop()
@@ -407,14 +475,43 @@ class WakeStore:
         self._wake_obj_cache_lock = threading.RLock()
         self._wake_obj_cache: OrderedDict[str, tuple[dict[str, Any], WakeSignal]] = OrderedDict()
         self._orphan_lock_swept_dirs: set[Path] = set()
+        self._kept_planning_state: tuple[
+            tuple[tuple[int, int, int, int, int] | None, ...], int, int
+        ] | None = None
         # 毒丸尝试账、结案与重放挂在子对象上；pending 定位与观察结案沿用本类同一实现；
         # 读不出信封时按观察记录上的 wake_signal_id 结观察的回调由 ConversationStore 经 attempts.bind_wake_observation_settler 绑定。
         self.attempts = WakeAttemptStore(
             storage, find_pending_path=self._find_path, mark_observations_handled=mark_observations_handled,
         )
 
-    def planning_revision(self) -> int:
-        return planning_dir_revision(self.storage.wake_queue_dir)
+    def planning_revision(self, *, db_stamp: Any = ...) -> int:
+        from ..runtime_db.schema import parked_runtime_connection_reuse
+        from ..user_space.kept_file_families import resolve_kept_dir_ref
+
+        base = planning_dir_revision(self.storage.wake_queue_dir)
+        urgent_dir = self.storage.wake_queue_dir / "urgent"
+        dir_ref = resolve_kept_dir_ref(urgent_dir)
+        if dir_ref is None:
+            return base
+        kept = _kept_files()
+        db_path = kept.db_path_for_root(dir_ref.root, "user")
+        stamp = _kept_db_family_stamp(db_path) if db_stamp is ... else db_stamp
+        saved = self._kept_planning_state
+        if saved is not None and saved[1] == base and _kept_stamp_data_same(saved[0], stamp):
+            return base + saved[2]
+        if stamp == (None, None, None) and not kept.is_writable_process():
+            return base
+        with parked_runtime_connection_reuse(_WAKE_PLANNING_OPENER):
+            urgent_tok = kept.change_token(urgent_dir) or 0
+            normal_tok = kept.change_token(self.storage.wake_queue_dir / "normal") or 0
+        changes = urgent_tok + normal_tok
+        after = _kept_db_family_stamp(db_path)
+        if _kept_stamp_data_same(stamp, after) and _kept_stamp_trustworthy(after):
+            assert after is not None
+            self._kept_planning_state = (after, base, changes)
+        else:
+            self._kept_planning_state = None
+        return base + changes
 
     # LLM: 回执纯读，prepared 不冒充完整交付，坏账显式报错；重试和保留 handled 由发布锁内裁决。
     # 函数用途: 查询某个键的完整发布是否 pending/handled，不迁移或修复任何记录。
@@ -467,21 +564,60 @@ class WakeStore:
             "metadata": wake_request.get("metadata") or {},
         }
         signal = _wake_signal(thread.thread_id, now(wake_request.get("now")), kwargs)
+        obs_db_scope: tuple[Path, str] | None = None
         try:
             if signal.dedupe_key:
+                from .observation_index import resolve_conv_db_scope
+
+                obs_db_scope = resolve_conv_db_scope(self.storage.root)
                 linked, selected = publish_deduped(
                     self.storage, signal, observation=observation,
                     retain_handled=wake_request.get("retain_handled", False),
                 )
                 assert linked is not None
             else:
-                selected = self._write_new(signal)
-                linked = replace(observation, wake_signal_id=selected.wake_signal_id)
-                # 私有追加：0600/0700，存量宽权限观察账本下次写入即收紧；内容逐字节不变。
-                append_private_jsonl_records(self.storage.observation_path(thread_id), [linked.to_dict()], sort_keys=True)
+                from .observation_index import (
+                    ensure_storage_obs_db_active,
+                    insert_observation_in_tx,
+                    mark_obs_direct_db_write,
+                    note_conv_db_mutation,
+                )
+                from .store_observations import _in_process_observation_guard
+
+                kept = _kept_files()
+                wake_path = self.storage.wake_signal_path(signal)
+                ref = kept.active_ref(wake_path)
+                obs_db_scope = ensure_storage_obs_db_active(self.storage) if ref is not None else None
+                if ref is not None and obs_db_scope is not None:
+                    linked_candidate = replace(observation, wake_signal_id=signal.wake_signal_id)
+                    obs_path = self.storage.observation_path(thread_id)
+                    with (
+                        signal_responsibility_guard(self.storage, signal),
+                        _in_process_observation_guard(obs_path),
+                        kept.transaction(ref.root, scope="user", durable=True) as conn,
+                    ):
+                        register_task_locator(self.storage, signal)
+                        with changing(wake_path):
+                            write_json_file_atomic(wake_path, signal.to_dict())
+                        linked = insert_observation_in_tx(conn, obs_db_scope[0], obs_db_scope[1], linked_candidate)
+                    selected = signal
+                    mark_obs_direct_db_write(*obs_db_scope)
+                    note_conv_db_mutation(*obs_db_scope)
+                    from ..local_storage.owner_read_index import note_pending_projection_dirty
+
+                    note_pending_projection_dirty(self.storage.root, "schedule")
+                else:
+                    selected = self._write_new(signal)
+                    linked = replace(observation, wake_signal_id=selected.wake_signal_id)
+                    # 私有追加：0600/0700，存量宽权限观察账本下次写入即收紧；内容逐字节不变。
+                    append_private_jsonl_records(self.storage.observation_path(thread_id), [linked.to_dict()], sort_keys=True)
         finally:
             bump_planning_dir_revision(self.storage.wake_queue_dir)
             bump_planning_dir_revision(self.storage.observations_dir)
+            if obs_db_scope is not None:
+                from .observation_index import sync_obs_ingested_plan_rev
+
+                sync_obs_ingested_plan_rev(obs_db_scope[0], obs_db_scope[1], self.storage.observations_dir)
         self._update_thread_atomic(
             thread.thread_id,
             lambda latest: replace(latest, updated_at=max(latest.updated_at, linked.observed_at)),
@@ -496,21 +632,38 @@ class WakeStore:
     # LLM: 无键不承诺幂等，但定位必须先于canonical；原非阻塞队列锁/私有写不变。
     # 函数用途: 将无键唤醒纳入task责任定位，仍发布独立原事件。
     def _publish_unkeyed(self, signal: WakeSignal, *, blocking: bool = True) -> WakeSignal:
+        kept = _kept_files()
         try:
             with signal_responsibility_guard(self.storage, signal, blocking=blocking):
-                register_task_locator(self.storage, signal, blocking=blocking)
                 path = self.storage.wake_signal_path(signal)
-                with changing(path):
-                    if not blocking:
-                        from ..common.json_io import (
-                            locked_json_path,
-                            write_private_json_file_atomic_no_newline_unlocked,
-                        )
+                ref = kept.active_ref(path)
+                if ref is not None:
+                    with kept.transaction(ref.root, scope="user", durable=True):
+                        register_task_locator(self.storage, signal, blocking=blocking)
+                        with changing(path):
+                            if not blocking:
+                                from ..common.json_io import (
+                                    locked_json_path,
+                                    write_private_json_file_atomic_no_newline_unlocked,
+                                )
 
-                        with locked_json_path(path, blocking=False):
-                            write_private_json_file_atomic_no_newline_unlocked(path, signal.to_dict())
-                    else:
-                        write_json_file_atomic(path, signal.to_dict())
+                                with locked_json_path(path, blocking=False):
+                                    write_private_json_file_atomic_no_newline_unlocked(path, signal.to_dict())
+                            else:
+                                write_json_file_atomic(path, signal.to_dict())
+                else:
+                    register_task_locator(self.storage, signal, blocking=blocking)
+                    with changing(path):
+                        if not blocking:
+                            from ..common.json_io import (
+                                locked_json_path,
+                                write_private_json_file_atomic_no_newline_unlocked,
+                            )
+
+                            with locked_json_path(path, blocking=False):
+                                write_private_json_file_atomic_no_newline_unlocked(path, signal.to_dict())
+                        else:
+                            write_json_file_atomic(path, signal.to_dict())
                 from ..local_storage.owner_read_index import note_pending_projection_dirty
 
                 note_pending_projection_dirty(self.storage.root, "schedule")
@@ -680,23 +833,49 @@ class WakeStore:
         if path is None or not (data := read_json_file(path)):
             return None
         original = WakeSignal.from_dict(data)
+        kept = _kept_files()
         try:
             with signal_responsibility_guard(self.storage, original):
                 path = self._find_path(wake_signal_id)
-                if path is None or not (data := read_json_file(path)):
+                if path is None:
                     return None
-                selected = WakeSignal.from_dict(data)
-                if session_task_identity(selected) != session_task_identity(original):
-                    raise DataCorruptionError("wake task identity changed while settling")
-                current = now if now is not None else time.time()
-                handled = replace(selected, status="handled", handled_at=current)
-                write_json_file_atomic(
-                    self.storage.wake_handled_dir / f"{handled.wake_signal_id}.json", handled.to_dict()
-                )
-                with changing(path):
-                    unlink_quietly(path)
-                    _discard_orphan_lock(path)
-                remove_task_locator(self.storage, handled)
+                ref = kept.active_ref(path)
+                if ref is not None:
+                    with kept.transaction(ref.root, scope="user", durable=True):
+                        try:
+                            raw = kept.read(path)
+                        except FileNotFoundError:  # absent: another worker concurrently consumed this wake row
+                            return None
+                        selected = WakeSignal.from_dict(json.loads(raw))
+                        if session_task_identity(selected) != session_task_identity(original):
+                            raise DataCorruptionError("wake task identity changed while settling")
+                        current = now if now is not None else time.time()
+                        handled = replace(selected, status="handled", handled_at=current)
+                        handled_bytes = json.dumps(
+                            handled.to_dict(), ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                        ).encode("utf-8")
+                        kept.write(
+                            self.storage.wake_handled_dir / f"{handled.wake_signal_id}.json",
+                            handled_bytes,
+                        )
+                        with changing(path):
+                            kept.remove(path, missing_ok=False)
+                    remove_task_locator(self.storage, handled)
+                else:
+                    if not (data := read_json_file(path)):
+                        return None
+                    selected = WakeSignal.from_dict(data)
+                    if session_task_identity(selected) != session_task_identity(original):
+                        raise DataCorruptionError("wake task identity changed while settling")
+                    current = now if now is not None else time.time()
+                    handled = replace(selected, status="handled", handled_at=current)
+                    write_json_file_atomic(
+                        self.storage.wake_handled_dir / f"{handled.wake_signal_id}.json", handled.to_dict()
+                    )
+                    with changing(path):
+                        unlink_quietly(path)
+                        _discard_orphan_lock(path)
+                    remove_task_locator(self.storage, handled)
             from ..local_storage.owner_read_index import note_pending_projection_dirty
 
             note_pending_projection_dirty(self.storage.root, "schedule")
@@ -711,14 +890,15 @@ class WakeStore:
     # 函数用途: 定位一个待处理唤醒的现存路径。
     def _find_path(self, wake_signal_id: str) -> Path | None:
         name = f"{wake_signal_id}.json"
-        return next(
-            (
-                path
-                for kind in ("urgent", "normal")
-                if (path := self.storage.wake_queue_dir / kind / name).exists()
-            ),
-            None,
-        )
+        kept = _kept_files()
+        for kind in ("urgent", "normal"):
+            path = self.storage.wake_queue_dir / kind / name
+            if kept.active_ref(path) is not None:
+                if kept.exists(path):
+                    return path
+            elif path.exists():
+                return path
+        return None
 
     # LLM: 原索引调用/metrics和load_error硬门不变；对象memo仅省成功负载转换，异常仍沿原转换器。
     # 函数用途: 读取原队列pending信号和错误，热拍复用独立模型快照。
@@ -749,7 +929,7 @@ class WakeStore:
                                        "path": str(path), "errno": exc.errno})
                 return []
 
-        if thread_id:
+        if thread_id and _kept_files().active_dir(directory) is None:
             paths, use_index = selected_paths(
                 self.storage.indexes, index, directory, thread_id, _read_wake_signal_entry,
                 "wake_signal_id", on_entry=observer, unreadable=read_directory, names_due=names_due,

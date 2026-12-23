@@ -39,8 +39,11 @@ from .models import (
 from .observation_index import (
     ObservationIndex,
     ObservationIndexError,
+    insert_observation_in_tx,
+    mark_obs_direct_db_write,
     note_conv_db_mutation,
     observations_table_marker,
+    query_conv_table_changes,
     query_conv_turn_flags,
 )
 from .store_index import _file_fingerprint
@@ -230,6 +233,42 @@ class ObservationStore:
         self._memo_lock = threading.RLock()
         self._handled_cache_fp: tuple | None = None
         self._shard_main_events_cache: OrderedDict[str, tuple[list, tuple[int, int, int, int], tuple[ObservationEvent, ...]]] = OrderedDict()
+        self._kept_planning_state: tuple[
+            tuple[tuple[int, int, int, int, int] | None, ...], int, int
+        ] | None = None
+
+    def planning_revision(self, *, db_stamp: Any = ...) -> int:
+        from ..runtime_db.schema import parked_runtime_connection_reuse
+        from .store_wakes import (
+            _WAKE_PLANNING_OPENER,
+            _kept_db_family_stamp,
+            _kept_stamp_data_same,
+            _kept_stamp_trustworthy,
+            planning_dir_revision,
+        )
+
+        base = planning_dir_revision(self.storage.observations_dir)
+        scope = self._index._obs_db_scope
+        if scope is None:
+            return base
+        owner_root, conv_scope = scope
+        db_path = kept_files.db_path_for_root(owner_root, "user")
+        stamp = _kept_db_family_stamp(db_path) if db_stamp is ... else db_stamp
+        saved = self._kept_planning_state
+        if saved is not None and saved[1] == base and _kept_stamp_data_same(saved[0], stamp):
+            return base + saved[2]
+        if stamp == (None, None, None) and not kept_files.is_writable_process():
+            return base
+        marker = observations_table_marker(conv_scope)
+        with parked_runtime_connection_reuse(_WAKE_PLANNING_OPENER):
+            changes = query_conv_table_changes(owner_root, marker)
+        after = _kept_db_family_stamp(db_path)
+        if _kept_stamp_data_same(stamp, after) and _kept_stamp_trustworthy(after):
+            assert after is not None
+            self._kept_planning_state = (after, base, changes)
+        else:
+            self._kept_planning_state = None
+        return base + changes
 
     def planning_pending_page(
         self, *, limit: int, after: tuple[float, str] | None = None, deadline: float | None = None,
@@ -248,49 +287,12 @@ class ObservationStore:
         if db_scope is not None:
             owner_root, conv_scope = db_scope
             path = self.storage.observation_path(thread_id)
-            marker = observations_table_marker(conv_scope)
             with _in_process_observation_guard(path):
                 self._require_thread(thread_id)
                 with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
-                    ack_row = conn.execute(
-                        "SELECT handled_at FROM conversation_observation_acks WHERE conv_scope=? AND observation_id=?",
-                        (conv_scope, event.observation_id),
-                    ).fetchone()
-                    eff_handled = (
-                        float(ack_row[0])
-                        if ack_row is not None and float(ack_row[0]) > 0
-                        else float(event.handled_at or 0.0)
-                    )
-                    if eff_handled > 0 and (ack_row is None or float(ack_row[0]) <= 0):
-                        conn.execute(
-                            """INSERT INTO conversation_observation_acks(conv_scope, observation_id, handled_at)
-                               VALUES (?, ?, ?)
-                               ON CONFLICT(conv_scope, observation_id) DO UPDATE SET
-                                   handled_at = excluded.handled_at
-                               WHERE conversation_observation_acks.handled_at <= 0""",
-                            (conv_scope, event.observation_id, eff_handled),
-                        )
-                    stored_event = replace(event, handled_at=eff_handled) if eff_handled != event.handled_at else event
-                    needs_main = int(bool(stored_event.requires_main_agent or stored_event.requires_llm_report))
-                    ej = json.dumps(stored_event.to_dict(), ensure_ascii=False, sort_keys=True)
-                    conn.execute(
-                        """INSERT INTO conversation_observations(
-                               conv_scope, observation_id, thread_id, needs_main,
-                               observed_at, handled_at, wake_signal_id, is_corrupt, event_json)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)""",
-                        (
-                            conv_scope,
-                            stored_event.observation_id,
-                            thread.thread_id,
-                            needs_main,
-                            float(stored_event.observed_at or 0.0),
-                            eff_handled,
-                            str(stored_event.wake_signal_id or ""),
-                            ej,
-                        ),
-                    )
-                    kept_files._bump_family_changes_in_tx(conn, marker)
+                    stored_event = insert_observation_in_tx(conn, owner_root, conv_scope, event)
             self._index._expect_next_plan_bump = True
+            mark_obs_direct_db_write(owner_root, conv_scope)
             note_conv_db_mutation(owner_root, conv_scope)
             self._update_thread_atomic(
                 thread.thread_id,
@@ -299,7 +301,7 @@ class ObservationStore:
                     updated_at=max(latest.updated_at, current),
                 ),
             )
-            return event
+            return stored_event
         # 私有追加：0600/0700，存量宽权限观察账本下次写入即收紧；内容逐字节不变。
         path = self.storage.observation_path(thread_id)
         with locked_json_path(path):
