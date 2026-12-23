@@ -655,4 +655,244 @@ def test_p2_2_settlement_checks_migrated_db_and_treats_query_errors_as_unsettled
         assert owner_maintenance._run_task_unsettled(store, task_id, cutoff) == "guidance_pending"
 
 
+def test_p2_1_existing_runtime_db_migrates_raw_bytes_column_on_guidance_errors(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+
+    db_path = tmp_path / "legacy_owner" / "runtime.db"
+    db_path.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        conn.execute(
+            """CREATE TABLE conversation_guidance_errors (
+                   conv_scope TEXT NOT NULL,
+                   queue_name TEXT NOT NULL,
+                   byte_offset INTEGER NOT NULL,
+                   error_text TEXT NOT NULL,
+                   PRIMARY KEY(conv_scope, queue_name, byte_offset)
+               )"""
+        )
+        conn.execute(
+            "INSERT INTO conversation_guidance_errors VALUES ('conversations', 'thread.t0.jsonl', 12, 'old err')"
+        )
+        conn.commit()
+
+    repo = RuntimeRepository(db_path)
+    with repo._runtime_connection() as conn:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(conversation_guidance_errors)").fetchall()}
+        assert "raw_bytes" in cols
+        old_row = conn.execute(
+            "SELECT queue_name, byte_offset, error_text, raw_bytes FROM conversation_guidance_errors"
+        ).fetchone()
+        assert (old_row[0], int(old_row[1]), old_row[2], bytes(old_row[3])) == (
+            "thread.t0.jsonl",
+            12,
+            "old err",
+            b"",
+        )
+
+
+@pytest.mark.parametrize("channel", ["local", "feishu"])
+def test_p1_5_and_p2_1_corrupt_or_incomplete_legacy_jsonl_imports_chats_and_exports_back(
+    tmp_path: Path, channel: str
+) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    from dataclasses import replace as dc_replace
+
+    from agent_py_agent.agent.backends import get_backend
+    from agent_py_agent.agent.conversation.models import GuidanceEntry
+    from agent_py_agent.agent.conversation.store import ConversationStore
+    from agent_py_agent.agent.conversation.store_observations import observation_from_request
+    from agent_py_agent.agent.user_space import kept_files
+    from agent_py_agent.cli.kept_export import export_person
+
+    identity = (
+        OwnerIdentity.local_main()
+        if channel == "local"
+        else OwnerIdentity.provider_user("feishu", "ou_119r_p15")
+    )
+    home = tmp_path / "home"
+    owner = resolve_owner_home(home, identity).home_dir
+    conv_root = (
+        owner / "conversations"
+        if channel == "local"
+        else owner / "workspace" / "runtime" / "workspaces" / "ws_p15" / "conversations"
+    )
+    # 先在只读作用域下创建线程但不触发引导/观察表入库切换，以便预置 1208 老流水
+    with kept_files.writable_process_scope(False):
+        seed_store = ConversationStore(conv_root)
+        thread = seed_store.threads.get_or_create(
+            {
+                "canonical_user_id": "u-p15",
+                "channel": channel,
+                "owner_id": identity.owner_id,
+                "channel_conversation_id": "conv-p15",
+                "channel_user_id": "u-p15",
+                "now": 100.0,
+            }
+        )
+    tid = thread.thread_id
+    storage = seed_store.storage
+    storage.guidance_dir.mkdir(parents=True, exist_ok=True)
+    storage.observations_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1) guidance/thread.<tid>.jsonl：合法行1 + 非法UTF-8坏行 + 超1MiB合法行2 + 断电未换行残尾坏行
+    g1 = GuidanceEntry(
+        guidance_id="g-valid-1",
+        target_type="thread",
+        target_id=tid,
+        message="断电前第一条有效插话",
+        created_at=101.0,
+    )
+    g2_large = GuidanceEntry(
+        guidance_id="g-valid-large",
+        target_type="thread",
+        target_id=tid,
+        message="长插话-" + ("甲" * 360000),  # UTF-8 > 1 MiB
+        created_at=102.0,
+    )
+    g1_bytes = (json.dumps(g1.to_dict(), ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+    g_mid_bad = b"\xff\xfe{\"broken_mid_guidance\": true}\n"
+    g2_bytes = (json.dumps(g2_large.to_dict(), ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+    g_tail_cut = b'{"guidance_id":"g-cut-power-loss","target_type":"thread"'  # 无换行符残尾
+    q_thread_path = storage.guidance_path("thread", tid)
+    q_thread_original = g1_bytes + g_mid_bad + g2_bytes + g_tail_cut
+    q_thread_path.write_bytes(q_thread_original)
+
+    # 另建一个末尾无换行符但 JSON 完整的队列文件：能解析，应照常导入
+    g_nonl = GuidanceEntry(
+        guidance_id="g-valid-no-newline",
+        target_type="task",
+        target_id="task-nonl",
+        message="无换行但完整可解析的插话",
+        created_at=103.0,
+    )
+    q_task_path = storage.guidance_path("task", "task-nonl")
+    q_task_path.write_bytes(json.dumps(g_nonl.to_dict(), ensure_ascii=False, sort_keys=True).encode("utf-8"))
+
+    # 2) .guidance-delivered.jsonl：有效送达 + 坏行 + 超64KiB有效送达 + 断电残尾
+    d1_bytes = (json.dumps({"id": "g-valid-1", "at": 105.0}, ensure_ascii=False) + "\n").encode("utf-8")
+    d_bad = b"{corrupt_delivered_line\n"
+    d_large_valid = (
+        b'{"id": "g-other-deliv", "at": 106.0' + (b" " * 70000) + b"}"  # >64KiB 且无末尾换行但能解析
+    )
+    j_guidance_path = conv_root / ".guidance-delivered.jsonl"
+    j_guidance_path.write_bytes(d1_bytes + d_bad + d_large_valid)
+
+    # 3) .<conv>-observation-acks.jsonl：有效确认 + 坏行 + 断电残尾
+    a1_bytes = (json.dumps({"id": "obs-acked-1", "at": 110.0}, ensure_ascii=False) + "\n").encode("utf-8")
+    a_bad = b"\x80{corrupt_obs_ack\n"
+    a_tail_cut = b'{"id":"obs-cut-ack","at":'
+    j_obs_ack_path = conv_root.parent / f".{conv_root.name}-observation-acks.jsonl"
+    j_obs_ack_path.write_bytes(a1_bytes + a_bad + a_tail_cut)
+
+    # 4) observations/<tid>.jsonl：已确认有效观察1 + 非法UTF-8坏行 + 未处理有效观察2 + 断电残尾
+    o1 = dc_replace(
+        observation_from_request(
+            tid, {"thread_id": tid, "requires_main_agent": True, "summary": "已确认观察", "now": 108.0}
+        )[0],
+        observation_id="obs-acked-1",
+    )
+    o2 = dc_replace(
+        observation_from_request(
+            tid, {"thread_id": tid, "requires_main_agent": True, "summary": "待处理观察", "now": 109.0}
+        )[0],
+        observation_id="obs-pending-2",
+    )
+    o1_bytes = (json.dumps(o1.to_dict(), ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+    o_mid_bad = b"\xff\xfe{corrupt_observation_row}\n"
+    o2_bytes = (json.dumps(o2.to_dict(), ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+    o_tail_cut = b'{"observation_id":"obs-power-cut"'
+    obs_path = storage.observation_path(tid)
+    obs_original = o1_bytes + o_mid_bad + o2_bytes + o_tail_cut
+    obs_path.write_bytes(obs_original)
+
+    # 触发首次搬家：绝不能抛错拦住切换
+    live_store = ConversationStore(conv_root)
+    pending_thread, thread_errs = live_store.guidance.pending_report("thread", tid)
+    assert [e.guidance_id for e in pending_thread] == ["g-valid-large"]  # g-valid-1 已被 d1_bytes 标为 retired
+    assert len(thread_errs) == 2
+    assert [err["offset"] for err in thread_errs] == [
+        len(g1_bytes),
+        len(g1_bytes) + len(g_mid_bad) + len(g2_bytes),
+    ]
+    assert [e.guidance_id for e in live_store.guidance.pending("task", "task-nonl")] == [
+        "g-valid-no-newline"
+    ]
+    assert live_store.guidance.ledger.delivered_at("g-other-deliv") == 106.0
+
+    unhandled_obs, obs_errs = live_store.observations.unhandled_requiring_main_report(tid)
+    assert obs_errs == []
+    assert [e.observation_id for e in unhandled_obs] == ["obs-pending-2"]
+
+    # 核验 conversation_guidance_errors 存下了原始字节、文件名、偏移与原因
+    db_path = owner / "runtime.db"
+    with closing(sqlite3.connect(db_path)) as conn:
+        err_rows = conn.execute(
+            "SELECT queue_name, byte_offset, error_text, raw_bytes "
+            "FROM conversation_guidance_errors ORDER BY queue_name, byte_offset"
+        ).fetchall()
+    by_key = {(r[0], int(r[1])): (str(r[2]), bytes(r[3])) for r in err_rows}
+    assert by_key[(q_thread_path.name, len(g1_bytes))][1] == g_mid_bad
+    assert by_key[(q_thread_path.name, len(g1_bytes) + len(g_mid_bad) + len(g2_bytes))][1] == g_tail_cut
+    assert by_key[(".guidance-delivered.jsonl", len(d1_bytes))][1] == d_bad
+    assert by_key[(j_obs_ack_path.name, len(a1_bytes))][1] == a_bad
+    assert by_key[(j_obs_ack_path.name, len(a1_bytes) + len(a_bad))][1] == a_tail_cut
+    assert all(reason for reason, _raw in by_key.values())
+
+    # 先对原位导回 1208 做快照验证：原始字节按原位置写回老文件
+    export_target = tmp_path / f"rollback_1208_{channel}"
+    export_guidance_from_owner = export_person  # 先用 target_root 验证原样字节，再测真实说话+原位 export_person
+    from agent_py_agent.agent.conversation.guidance_pending_index import export_guidance_to_files
+    from agent_py_agent.agent.conversation.observation_index import export_observations_to_files
+
+    export_guidance_to_files(owner, target_root=export_target)
+    export_observations_to_files(owner, target_root=export_target)
+    rel_conv = conv_root.relative_to(owner)
+    exported_q_thread = export_target / rel_conv / "guidance" / q_thread_path.name
+    assert exported_q_thread.read_bytes() == q_thread_original
+    exported_obs = export_target / rel_conv / "observations" / obs_path.name
+    assert exported_obs.read_bytes() == obs_original
+    exported_deliv = export_target / rel_conv / ".guidance-delivered.jsonl"
+    assert d_bad in exported_deliv.read_bytes()
+    exported_obs_ack = (export_target / rel_conv).parent / j_obs_ack_path.name
+    assert exported_obs_ack.read_bytes() == a1_bytes + a_bad + a_tail_cut
+
+    # 搬家完成后，这个人照常在同一会话追加插话并照常说话
+    g_after = live_store.guidance.append(
+        {"target_type": "thread", "target_id": tid, "message": "搬家后继续发插话"}
+    )
+    assert g_after.guidance_id in [e.guidance_id for e in live_store.guidance.pending("thread", tid)]
+    agent = SimpleAgent(
+        AgentConfig(
+            model_backend="echo",
+            enable_plugins=False,
+            my_agent_home=str(home),
+            my_agent_owner_provider=identity.provider,
+            my_agent_owner_kind=identity.owner_kind,
+            my_agent_owner_id=identity.owner_id,
+        ),
+        owner,
+    )
+    agent.backend = get_backend("echo", agent.config)
+    reply = agent.run("断电恢复后照常说话")
+    assert reply
+
+    # 正式原位回退 1208 总入口 export_person 清空全部新表并还原老文件
+    written = export_guidance_from_owner(owner)
+    assert q_thread_path in written and obs_path in written
+    assert g_mid_bad in q_thread_path.read_bytes() and g_tail_cut in q_thread_path.read_bytes()
+    assert o_mid_bad in obs_path.read_bytes()
+    kept_files.close_connections(owner, scope="user")
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM conversation_guidance_errors").fetchone()[0] == 0
+
+
+
 

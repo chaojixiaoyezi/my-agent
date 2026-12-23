@@ -648,6 +648,7 @@ _BASE_RUNTIME_SQL = (
         queue_name TEXT NOT NULL,
         byte_offset INTEGER NOT NULL,
         error_text TEXT NOT NULL,
+        raw_bytes BLOB NOT NULL DEFAULT X'',
         PRIMARY KEY(conv_scope, queue_name, byte_offset)
     )
     """,
@@ -750,6 +751,11 @@ _RUNTIME_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
         "artifact_record_id",
         "artifact_records",
         "ALTER TABLE artifact_records RENAME COLUMN artifact_id TO artifact_record_id",
+    ),
+    (
+        "raw_bytes",
+        "conversation_guidance_errors",
+        "ALTER TABLE conversation_guidance_errors ADD COLUMN raw_bytes BLOB NOT NULL DEFAULT X''",
     ),
 )
 
