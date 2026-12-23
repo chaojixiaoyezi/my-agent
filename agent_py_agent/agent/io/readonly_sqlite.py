@@ -500,7 +500,7 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
             opened_fd = None
 
             def verify_read(*, opened=False):
-                if opened and posix:
+                if posix and opened:
                     if _directory_real_path(parent_fd) != os.fsencode(path.parent):
                         verify()
                     if opened_fd is not None and _directory_real_path(opened_fd) != os.fsencode(generation_path):
@@ -508,22 +508,19 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                             raise BlockingIOError(errno.EAGAIN, "projection database generation changed")
                     if not _same_database(path, identity):
                         raise BlockingIOError(errno.EAGAIN, "projection identity changed during read")
-                    if stage == "not_started" and runtime_db_recovery_pending(path):
-                        raise RuntimeDatabaseDeferred("recovery_pending")
-                    if immutable_version and _read_wal_generation(path) != (True, immutable_version[0]):
-                        raise BlockingIOError(errno.EAGAIN, "readonly SQLite cold snapshot changed")
-                    return
-                verify()
-                if _regular_identity(path, require_owner=True) != identity:
-                    raise BlockingIOError(errno.EAGAIN, "projection identity changed during read")
-                # 后到恢复意图只能阻止后续准入，已有 SH 仍证明本次读的代次。
-                # 旧库短读后若首次出现侧车，仍沿主库 identity 和 WAL 快照复核。
-                if (lock_identity is not None or stage == "not_started") and (
-                        _generation_identity(generation_path) != lock_identity):
-                    raise BlockingIOError(errno.EAGAIN, "projection database generation changed")
+                else:
+                    verify()
+                    if _regular_identity(path, require_owner=True) != identity:
+                        raise BlockingIOError(errno.EAGAIN, "projection identity changed during read")
+                    if (lock_identity is not None or stage == "not_started") and (
+                            _generation_identity(generation_path) != lock_identity):
+                        raise BlockingIOError(errno.EAGAIN, "projection database generation changed")
+                # 后到的意图阻止下一次准入，已持有的 SH 证明本次读的代次。
                 if stage == "not_started" and runtime_db_recovery_pending(path):
                     raise RuntimeDatabaseDeferred("recovery_pending")
-                _verify_sidefiles(path, transient_unlinked=True, require_wal_coverage=generation is not None)
+                # 稳定快照在本次打开前已逐一核实侧车及 WAL 覆盖。
+                if not posix or (not opened and generation is None):
+                    _verify_sidefiles(path, transient_unlinked=True, require_wal_coverage=generation is not None)
                 if immutable_version and _read_wal_generation(path) != (True, immutable_version[0]):
                     raise BlockingIOError(errno.EAGAIN, "readonly SQLite cold snapshot changed")
 

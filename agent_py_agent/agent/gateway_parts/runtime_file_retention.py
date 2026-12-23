@@ -45,7 +45,12 @@ from ..io.readonly_sqlite import (
     readonly_sqlite_connection,
 )
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
-from ..io.sqlite_scope import connect_projection_sqlite, ensure_private_projection_birth, ensure_private_sqlite_birth
+from ..io.sqlite_scope import (
+    connect_projection_sqlite,
+    ensure_private_projection_birth,
+    ensure_private_sqlite_birth,
+    sqlite_lane_read_scope,
+)
 from ..local_storage import cold_segment_engine
 from ..runtime_errors import DataCorruptionError
 from ..user_space.directory_paging import directory_page
@@ -913,8 +918,9 @@ def _segment_index(paths, *, write=False, deadline=None, wait_for_index: bool = 
             if archived and index_size in (None, 0):
                 with _segment_index(paths, write=True):
                     pass
-            with _archive_index_connection(index, readonly_sqlite_connection, deadline=deadline,
-                                           wait_for_index=wait_for_index) as db:
+            with sqlite_lane_read_scope(), _archive_index_connection(
+                index, readonly_sqlite_connection, deadline=deadline, wait_for_index=wait_for_index,
+            ) as db:
                 yield db
         except sqlite3.Error as exc:
             code = getattr(exc, "sqlite_errorcode", 0) & 0xff

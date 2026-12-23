@@ -482,6 +482,8 @@ def _finish_scope(scope: _ConnectionScope | None, token: Token) -> None:
 def sqlite_connection_scope(enabled: bool = False) -> Iterator[None]:
     scope = _ConnectionScope() if enabled else None
     token = _SQLITE_ACTIVE_SCOPE.set(scope)
+    # 显式关闭复用的离线检查不能借到外层车道的读连接。
+    lane_token = None if enabled else _LANE_READ_SCOPE.set(None)
     body_error = None
     try:
         yield
@@ -489,6 +491,8 @@ def sqlite_connection_scope(enabled: bool = False) -> Iterator[None]:
         body_error = exc
         raise
     finally:
+        if lane_token is not None:
+            _LANE_READ_SCOPE.reset(lane_token)
         _cleanup_preserving_error(lambda: _finish_scope(scope, token), body_error)
 
 
@@ -536,7 +540,7 @@ def sqlite_request_scope():
 
 @contextmanager
 def sqlite_lane_read_scope():
-    if os.name != "posix":
+    if os.name != "posix" or current_projection_scope() is not None:
         yield
         return
     scope = _ConnectionScope()
@@ -917,7 +921,9 @@ def current_sqlite_owner() -> Path | None:
 
 
 def _lane_owner_roots(root: Path) -> frozenset[Path]:
-    resolved = root.resolve()
+    from .verified_read_cache import resolve_directory_cached
+
+    resolved = resolve_directory_cached(root) if os.name == "posix" and root.is_absolute() else root.resolve()
     if resolved.name == "scheduler":
         home = resolved.parent.parent if resolved.parent.name == "data" else resolved.parent
         return frozenset((root, resolved, home))

@@ -210,3 +210,40 @@ def test_lanes_share_only_idle_connections(database, monkeypatch):
             assert pool.submit(other_lane).result() == 1
             assert opening.call_count == 2
             assert active.execute("PRAGMA user_version").fetchone() == (1,)
+
+
+def test_scheduler_owner_root_uses_bounded_resolution(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from agent_py_agent.agent.io.sqlite_scope import sqlite_owner_lane
+
+    root = tmp_path / "data" / "scheduler"
+    root.mkdir(parents=True)
+    with sqlite_owner_lane(root):
+        pass
+    original = Path.resolve
+    calls = []
+
+    def count(path, strict=False):
+        calls.append(path)
+        return original(path, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", count)
+    with sqlite_owner_lane(root):
+        pass
+    assert calls == []
+
+
+def test_explicit_short_read_inside_lane_does_not_take_its_connection(database):
+    from agent_py_agent.agent.io.sqlite_pool import physical_sqlite_close_confirmed
+    from agent_py_agent.agent.io.sqlite_scope import sqlite_lane_read_scope
+
+    with sqlite_lane_read_scope():
+        with reader.readonly_sqlite_connection(database) as first:
+            assert first.execute("PRAGMA user_version").fetchone() == (1,)
+        with sqlite_connection_scope(False), reader.readonly_sqlite_connection(database) as short:
+            assert short is not first._target
+        assert physical_sqlite_close_confirmed(short)
+        with reader.readonly_sqlite_connection(database) as again:
+            assert again._target is first._target
+    assert physical_sqlite_close_confirmed(first._target)
