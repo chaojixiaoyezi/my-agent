@@ -1620,13 +1620,6 @@ def _require_regular_leaf(parent_fd: int, name: str, before: os.stat_result) -> 
 # LLM: 只接受单链接普通文件；no-follow 与 inode 比较阻止替换，非阻塞打开避免预检后换成 FIFO 使线程卡住。
 #   打开与 fstat 之间若被同目录 os.replace 原子替换，原普通文件 inode 的 st_nlink 会降为 0，标记 transient_open_race=True。
 # 函数用途: 在已验证父目录中打开并复核最终文件，调用方负责关闭描述符。
-_SQLITE_SIDEFILE_SUFFIXES = (".sqlite3", ".db", "-wal", "-shm", "-journal")
-_SYMLINK_OPEN_ERRNOS = frozenset(
-    code for code in (errno.__dict__.get("ELOOP"), errno.__dict__.get("EMLINK"), errno.__dict__.get("EISDIR"))
-    if isinstance(code, int)
-)
-
-
 def _openat_file(
     parent_fd: int,
     name: str,
@@ -1636,17 +1629,9 @@ def _openat_file(
     observed: os.stat_result | None = None,
     missing_verified: bool = False,
 ) -> int:
-    # 非数据库普通只读打开由 O_NOFOLLOW | O_NONBLOCK + fstat 单步校验，省去打开前额外 fstatat；
-    # O_RDWR 锁文件及任何可能关联 SQLite 的后缀保持打开前 fstatat，绝不误触 FIFO 或关闭正持锁的库。
-    direct_readonly = (
-        flags == os.O_RDONLY
-        and observed is None
-        and not missing_verified
-        and bool(_O_NOFOLLOW)
-        and not name.endswith(_SQLITE_SIDEFILE_SUFFIXES)
-    )
+    # 仅复用调用方对同一父描述符和名称取得的非跟随观测，仍与打开的 inode 比对。
     before = observed
-    if before is None and not missing_verified and not direct_readonly:
+    if before is None and not missing_verified:
         try:
             before = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
@@ -1654,25 +1639,15 @@ def _openat_file(
                 raise
     if before is not None:
         _require_regular_leaf(parent_fd, name, before)
-    try:
-        descriptor = os.open(
-            name,
-            flags | _O_NOFOLLOW | _O_NONBLOCK,
-            mode,
-            dir_fd=parent_fd,
-        )
-    except OSError as exc:
-        if direct_readonly and exc.errno in _SYMLINK_OPEN_ERRNOS:
-            raise NoFollowPathError("managed file is not a regular file") from exc
-        raise
+    descriptor = os.open(
+        name,
+        flags | _O_NOFOLLOW | _O_NONBLOCK,
+        mode,
+        dir_fd=parent_fd,
+    )
     after = os.fstat(descriptor)
     if not stat.S_ISREG(after.st_mode) or int(after.st_nlink) != 1:
         os.close(descriptor)
-        if direct_readonly and stat.S_ISREG(after.st_mode) and int(after.st_nlink) == 0:
-            transient = _leaf_replaced(parent_fd, name)
-            error = NoFollowPathError("managed file changed during open", transient_open_race=transient)
-            error.unlinked_during_open = not transient
-            raise error
         transient = _is_transient_unlinked_open_race(parent_fd, name, before, after)
         error = NoFollowPathError("managed file changed during open", transient_open_race=transient)
         error.unlinked_during_open = (not transient and before is not None and stat.S_ISREG(after.st_mode)
