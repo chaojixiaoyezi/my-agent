@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import errno
 import hashlib
 import io
 import json
@@ -15,17 +16,16 @@ from itertools import takewhile
 from pathlib import Path
 from typing import Any, TypeVar
 
-from ..common.json_io import (
-    append_private_jsonl_records_unlocked,
-    complete_jsonl_end,
-    locked_json_path,
+from ..common.cache_freshness import cache_stat_signature
+from ..common.json_io import complete_jsonl_end
+from ..common.nofollow_fs import (
+    ensure_private_dir,
+    file_descriptor_change_ns,
+    file_identity_snapshot,
 )
-from ..common.nofollow_fs import file_descriptor_change_ns, file_identity_snapshot
 from ..gateway_parts import request_event_hub
-from ..gateway_parts.io import (
-    locked_file_transition,
-)
 from ..runtime_errors import DataCorruptionError, runtime_error_report
+from . import transcript_generation
 from .display_checkpoint import (
     DISPLAY_CHECKPOINT_ROLE,
     display_checkpoint_event,
@@ -34,12 +34,17 @@ from .display_checkpoint import (
 from .message_cursor import locate_message_cursor, read_after_rows
 from .message_scan import (
     TranscriptReader,
+    _note_manifest_absent,
+    _settled_hot_source,
+    _source_generation,
     cold_message_lookup,
     complete_message_offset,
+    locked_transcript_path,
+    manifest_absent_in_settled_dir,
     message_source_changed,
     prepare_message_dedupe,
-    published_message_append,
     read_message_page,
+    record_direct_message_append,
     recover_transcript_transition,
     transcript_manifest,
 )
@@ -60,7 +65,30 @@ from .store_layout import ConversationStorage
 _Projected = TypeVar("_Projected")
 _READ_CONTEXT = "conversation.messages.read"
 _PARSE_CONTEXT = "conversation.messages.parse"
+_O_BINARY = int(os.__dict__.get("O_BINARY", 0))
+_O_NOFOLLOW = int(os.__dict__.get("O_NOFOLLOW", 0))
+_FCHMOD = os.__dict__.get("fchmod")
+_PREAD = os.__dict__.get("pread")
+_EXPECTED_UNSET = object()
 logger = logging.getLogger(__name__)
+
+
+def _write_all_fd(descriptor: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(descriptor, view)
+        if written <= 0:
+            raise OSError("short write while appending canonical transcript")
+        view = view[written:]
+
+
+def _last_byte_is_lf(fd: int, size: int) -> bool:
+    if size <= 0:
+        return True
+    if _PREAD is not None:
+        return _PREAD(fd, 1, size - 1) == b"\n"
+    os.lseek(fd, size - 1, os.SEEK_SET)
+    return os.read(fd, 1) == b"\n"
 
 
 # LLM: Caller holds the transcript writer lock; exclusive private sidecar is durable before truncation.
@@ -74,39 +102,51 @@ def _quarantine_torn_tail(path: Path, tail: bytes) -> Path:
     return sidecar
 
 
-# LLM: Caller owns locked_json_path; inspect only the unfinished tail, preserving committed bytes and offsets.
-# 函数用途: 完整对象补换行，坏尾先私有留档再裁剪，缺失和完整文件不动。
-def _seal_torn_jsonl_tail(path: Path) -> str:
+def _classify_torn_tail_action(tail: bytes) -> str:
     try:
-        handle = path.open("r+b")
-    except FileNotFoundError:
+        parsed = json.loads(tail.decode("utf-8"))
+    except (ValueError, UnicodeError):
+        return "quarantined"
+    return "completed" if isinstance(parsed, dict) else "quarantined"
+
+
+def _seal_torn_open_fd(path: Path, fd: int, size: int) -> str:
+    if not size or _last_byte_is_lf(fd, size):
         return ""
-    with handle:
-        size = os.fstat(handle.fileno()).st_size
-        if not size:
-            return ""
-        handle.seek(size - 1)
-        if handle.read(1) == b"\n":
-            return ""
+    dup_fd = os.dup(fd)
+    with os.fdopen(dup_fd, "r+b") as handle:
         end = complete_jsonl_end(handle, size)
         handle.seek(end)
         tail = handle.read(size - end)
-        try:
-            completed = isinstance(json.loads(tail.decode("utf-8")), dict)
-        except (ValueError, UnicodeError):
-            completed = False
-        sidecar = "-"
-        if completed:
-            handle.seek(size)
-            handle.write(b"\n")
-        else:
-            sidecar = str(_quarantine_torn_tail(path, tail))
-            handle.truncate(end)
-        handle.flush()
-        os.fsync(handle.fileno())
-    action = "completed" if completed else "quarantined"
+    action = _classify_torn_tail_action(tail)
+    sidecar = "-"
+    if action == "completed":
+        _write_all_fd(fd, b"\n")
+    else:
+        sidecar = str(_quarantine_torn_tail(path, tail))
+        os.ftruncate(fd, end)
+    os.fsync(fd)
     logger.warning("TRANSCRIPT_TORN_TAIL_SEALED path=%s action=%s bytes=%s sidecar=%s", path, action, len(tail), sidecar)
     return action
+
+
+# LLM: Caller owns locked_transcript_path; inspect only the unfinished tail, preserving committed bytes and offsets.
+# 函数用途: 完整对象补换行，坏尾先私有留档再裁剪，缺失和完整文件不动。
+def _seal_torn_jsonl_tail(path: Path) -> str:
+    sig = transcript_generation.path_signature(path)
+    if sig is None or sig[2] == 0 or transcript_generation.is_known_clean_head(sig):
+        return ""
+    if os.name == "nt" and path.is_symlink():
+        return ""
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_APPEND | _O_NOFOLLOW | _O_BINARY)
+    except FileNotFoundError:  # absent: transcript file does not exist yet
+        return ""
+    try:
+        size = os.fstat(fd).st_size
+        return _seal_torn_open_fd(path, fd, size)
+    finally:
+        os.close(fd)
 
 
 # LLM: 只读canonical JSONL，逐行校验并流式哈希，含display/同长改写；首末文件签名变化或坏读拒绝，不新建锁/索引。
@@ -481,17 +521,160 @@ class ConversationHistoryChanged(DataCorruptionError):
     """准备时冻结的原文已换代，当前用户输入尚未落账。"""
 
 
-def _transcript_revision(path: Path) -> tuple:
-    def identity(member):
-        try:
-            info, changed_ns = file_identity_snapshot(member)
-        except FileNotFoundError:
-            return None
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise DataCorruptionError("CONVERSATION_TRANSCRIPT_UNSAFE: expected a private regular file")
-        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, changed_ns)
+def _member_revision_identity(member: Path):
+    try:
+        info, changed_ns = file_identity_snapshot(member)
+    except FileNotFoundError:  # absent: transcript or manifest file not created yet
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise DataCorruptionError("CONVERSATION_TRANSCRIPT_UNSAFE: expected a private regular file")
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, changed_ns)
 
-    return identity(path.with_suffix(".manifest.json")), identity(path)
+
+def _manifest_revision_identity(path: Path):
+    if manifest_absent_in_settled_dir(path):
+        return None
+    ident = _member_revision_identity(path.with_suffix(".manifest.json"))
+    if ident is None:
+        _note_manifest_absent(path)
+    return ident
+
+
+def _transcript_revision(path: Path) -> tuple:
+    return _manifest_revision_identity(path), _member_revision_identity(path)
+
+
+def _open_append_fd_with_parent(path: Path, flags: int) -> int:
+    try:
+        return os.open(path, flags, 0o600)
+    except FileNotFoundError:
+        ensure_private_dir(path.parent)
+        return os.open(path, flags, 0o600)
+
+
+def _append_entry_single_open(
+    path: Path,
+    entry: MessageLogEntry,
+    *,
+    expected_hot=_EXPECTED_UNSET,
+    manifest=None,
+    dedupe_key_checked: str = "",
+    before_write: Callable[[], None] | None = None,
+) -> None:
+    """单次 os.open(O_APPEND) + 单次 os.write + close 追加完整 LF 行；原写本不要求落盘，仅修补残尾时 fsync。"""
+    raw = (json.dumps(entry.to_dict(), ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+    if os.name == "nt" and path.is_symlink():
+        raise DataCorruptionError("CONVERSATION_TRANSCRIPT_UNSAFE: expected a private regular file")
+
+    if expected_hot is not _EXPECTED_UNSET and expected_hot is None:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND | _O_NOFOLLOW | _O_BINARY
+        try:
+            fd = _open_append_fd_with_parent(path, flags)
+        except FileExistsError as exc:
+            raise ConversationHistoryChanged(
+                "GATEWAY_HISTORY_CONTEXT_CHANGED: user append not_started; reload canonical history"
+            ) from exc
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise DataCorruptionError("CONVERSATION_TRANSCRIPT_UNSAFE: expected a private regular file") from exc
+            raise
+        wrote = False
+        try:
+            if os.name == "nt":
+                os.chmod(path, 0o600)
+            elif _FCHMOD is not None and stat.S_IMODE(os.fstat(fd).st_mode) & 0o077:
+                _FCHMOD(fd, 0o600)
+            if before_write is not None:
+                before_write()
+            _write_all_fd(fd, raw)
+            wrote = True
+            after_stat = os.fstat(fd)
+            after_source = _source_generation(after_stat, file_descriptor_change_ns(fd, after_stat))
+        finally:
+            os.close(fd)
+            if not wrote:
+                path.unlink(missing_ok=True)
+        record_direct_message_append(
+            path, None, after_source, raw, entry, manifest=manifest, dedupe_key_checked=dedupe_key_checked,
+        )
+        return
+
+    if expected_hot is not _EXPECTED_UNSET:
+        flags = os.O_RDWR | os.O_APPEND | _O_NOFOLLOW | _O_BINARY
+        try:
+            fd = os.open(path, flags)
+        except FileNotFoundError as exc:
+            raise ConversationHistoryChanged(
+                "GATEWAY_HISTORY_CONTEXT_CHANGED: user append not_started; reload canonical history"
+            ) from exc
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise DataCorruptionError("CONVERSATION_TRANSCRIPT_UNSAFE: expected a private regular file") from exc
+            raise
+    else:
+        flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | _O_NOFOLLOW | _O_BINARY
+        try:
+            fd = _open_append_fd_with_parent(path, flags)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise DataCorruptionError("CONVERSATION_TRANSCRIPT_UNSAFE: expected a private regular file") from exc
+            raise
+
+    try:
+        before_stat = os.fstat(fd)
+        if not stat.S_ISREG(before_stat.st_mode) or before_stat.st_nlink != 1:
+            raise DataCorruptionError("CONVERSATION_TRANSCRIPT_UNSAFE: expected a private regular file")
+        if os.name == "nt":
+            if expected_hot is not _EXPECTED_UNSET:
+                _, before_changed = file_identity_snapshot(path)
+            else:
+                before_changed = file_descriptor_change_ns(fd, before_stat)
+        else:
+            before_changed = file_descriptor_change_ns(fd, before_stat)
+        if expected_hot is not _EXPECTED_UNSET:
+            actual_hot = (
+                before_stat.st_dev,
+                before_stat.st_ino,
+                before_stat.st_size,
+                before_stat.st_mtime_ns,
+                before_stat.st_ctime_ns,
+                before_changed,
+            )
+            if actual_hot != expected_hot:
+                raise ConversationHistoryChanged(
+                    "GATEWAY_HISTORY_CONTEXT_CHANGED: user append not_started; reload canonical history"
+                )
+        if before_stat.st_size > 0:
+            before_sig = cache_stat_signature(before_stat)
+            if not transcript_generation.is_known_clean_head(before_sig):
+                if _seal_torn_open_fd(path, fd, before_stat.st_size):
+                    before_stat = os.fstat(fd)
+                    before_changed = file_descriptor_change_ns(fd, before_stat)
+        if os.name == "nt":
+            if stat.S_IMODE(before_stat.st_mode) & 0o077:
+                os.chmod(path, 0o600)
+                before_stat = os.fstat(fd)
+                before_changed = file_descriptor_change_ns(fd, before_stat)
+        elif _FCHMOD is not None and stat.S_IMODE(before_stat.st_mode) & 0o077:
+            _FCHMOD(fd, 0o600)
+            before_stat = os.fstat(fd)
+            before_changed = file_descriptor_change_ns(fd, before_stat)
+        raw_before = _source_generation(before_stat, before_changed)
+        before_source = (
+            None
+            if before_stat.st_size == 0 and manifest is None and not _settled_hot_source(raw_before)
+            else raw_before
+        )
+        if before_write is not None:
+            before_write()
+        _write_all_fd(fd, raw)
+        after_stat = os.fstat(fd)
+        after_source = _source_generation(after_stat, file_descriptor_change_ns(fd, after_stat))
+    finally:
+        os.close(fd)
+    record_direct_message_append(
+        path, before_source, after_source, raw, entry, manifest=manifest, dedupe_key_checked=dedupe_key_checked,
+    )
 
 
 def _normalize_history_revision(revision: tuple | list) -> tuple:
@@ -540,19 +723,28 @@ class MessageStore:
     # 函数用途: 追加一条对话记录，并只刷新会话活动时间，避免迟到消息把新任务目录改回旧目录。
     def append(self, request: dict, *, expected_history_revision: tuple | None = None) -> MessageLogEntry:
         path = self.storage.message_path(str(request.get('thread_id') or ''))
-        with locked_json_path(path):
+        with locked_transcript_path(path):
+            expected_hot = _EXPECTED_UNSET
             if expected_history_revision is not None:
                 expected = (
                     _normalize_history_revision(expected_history_revision)
                     if isinstance(expected_history_revision, (tuple, list))
                     else expected_history_revision
                 )
-                if _transcript_revision(path) != expected:
+                if not isinstance(expected, tuple) or len(expected) != 2:
                     raise ConversationHistoryChanged(
-                        "GATEWAY_HISTORY_CONTEXT_CHANGED: user append not_started; reload canonical history")
-            manifest = recover_transcript_transition(path)
-            _seal_torn_jsonl_tail(path)
-            entry = self._append_unlocked(request, manifest=manifest)
+                        "GATEWAY_HISTORY_CONTEXT_CHANGED: user append not_started; reload canonical history"
+                    )
+                manifest_id = _manifest_revision_identity(path)
+                if manifest_id != expected[0]:
+                    raise ConversationHistoryChanged(
+                        "GATEWAY_HISTORY_CONTEXT_CHANGED: user append not_started; reload canonical history"
+                    )
+                expected_hot = expected[1]
+                manifest = recover_transcript_transition(path) if manifest_id is not None else None
+            else:
+                manifest = recover_transcript_transition(path)
+            entry = self._append_unlocked(request, manifest=manifest, expected_hot=expected_hot)
         request_event_hub.publish_notice_hint(self.storage.root, "message", thread_id=entry.thread_id)
         return entry
 
@@ -560,14 +752,24 @@ class MessageStore:
     # 函数用途: 在读上下文前收口当前线程半行，不扫描其他账本。
     def seal_torn_tail(self, thread_id: str, *, blocking=True) -> str:
         path = self.storage.message_path(thread_id)
-        with locked_json_path(path, blocking=blocking):
+        with locked_transcript_path(path, blocking=blocking):
             return _seal_torn_jsonl_tail(path)
 
     # LLM: 仅供已持原消息锁的普通/幂等入口调用；消息写入与活动合并使用原方向，不递归获取非重入消息锁。
     # 函数用途: 创建并追加真实消息，再合并当前线程活动时间。
-    def _append_unlocked(self, request: dict, *, manifest=None, dedupe_key_checked="") -> MessageLogEntry:
+    def _append_unlocked(
+        self,
+        request: dict,
+        *,
+        manifest=None,
+        dedupe_key_checked="",
+        expected_hot=_EXPECTED_UNSET,
+    ) -> MessageLogEntry:
         request = _sanitize_message_request_for_turn(self.storage.root, request)
         thread_id = str(request.get("thread_id") or "")
+        if expected_hot is not _EXPECTED_UNSET and expected_hot is not None:
+            # 先在单次打开上校验期望的旧热文件版本，不匹配直接按 not_started 拒绝，不提前触发线程校验/活动副作用。
+            pass
         thread = self._require_thread(thread_id)
         entry = MessageLogEntry(
             message_id=new_id("msg"),
@@ -592,13 +794,15 @@ class MessageStore:
                        if entry.role == "user" else {}),
                 ),
             )
-        if entry.role == "user":
-            mark_activity()
-        # 私有追加：0600/0700，存量宽权限消息账本下次写入即收紧；内容逐字节不变。
-        # 调用方已持原消息锁：登记本次纯追加的前→后代次，供读方只续验新尾（未登记的任何改动都会让读方完整重哈希）。
         path = self.storage.message_path(thread_id)
-        with published_message_append(path, entry, manifest=manifest, dedupe_key_checked=dedupe_key_checked):
-            append_private_jsonl_records_unlocked(path, [entry.to_dict()], sort_keys=True)
+        _append_entry_single_open(
+            path,
+            entry,
+            expected_hot=expected_hot,
+            manifest=manifest,
+            dedupe_key_checked=dedupe_key_checked,
+            before_write=mark_activity if entry.role == "user" else None,
+        )
         if entry.role != "user":
             mark_activity()
         return entry
@@ -618,14 +822,11 @@ class MessageStore:
         )
         if display_checkpoint_event(entry) is None:
             raise ValueError("invalid canonical display checkpoint")
-        # 私有追加：0600/0700，存量宽权限消息账本下次写入即收紧；内容逐字节不变。
         path = self.storage.message_path(thread.thread_id)
-        with locked_json_path(path):
+        with locked_transcript_path(path):
             self._require_thread(thread.thread_id)
             manifest = recover_transcript_transition(path)
-            _seal_torn_jsonl_tail(path)
-            with published_message_append(path, entry, manifest=manifest):
-                append_private_jsonl_records_unlocked(path, [entry.to_dict()], sort_keys=True)
+            _append_entry_single_open(path, entry, manifest=manifest)
         request_event_hub.publish_notice_hint(self.storage.root, "message", thread_id=entry.thread_id)
         return entry
 
@@ -637,7 +838,6 @@ class MessageStore:
         if not thread_id or not key:
             raise ValueError("thread_id and dedupe_key are required")
         path = self.storage.message_path(thread_id)
-        transition = path.with_name(f".{path.name}.append-once")
         for _ in range(3):
             try:
                 observed = prepare_message_dedupe(path, key)
@@ -653,7 +853,7 @@ class MessageStore:
                 ) from exc
             if observed is None:
                 continue
-            with locked_file_transition(transition), locked_json_path(path):
+            with locked_transcript_path(path):
                 observed = observed.reconcile(path, key)
                 if observed is None:
                     continue
@@ -701,18 +901,28 @@ class MessageStore:
         limit: int = 20,
     ) -> tuple[list[MessageLogEntry], list[dict[str, Any]]]:
         message_path = self.storage.message_path(thread_id)
-        if not message_path.exists() and not message_path.with_suffix('.manifest.json').exists():
+        try:
+            manifest = transcript_manifest(message_path)
+        except (OSError, ValueError, TypeError, DataCorruptionError) as exc:
+            if not message_path.exists() and not os.path.lexists(message_path.with_suffix(".manifest.json")):
+                return [], []
+            return [], [jsonl_error(exc, _READ_CONTEXT, path=message_path)]
+        if manifest is None and not message_path.exists():
             return [], []
-        return self._recent_report(message_path, thread_id, limit=limit,
-                                   segmented=transcript_manifest(message_path) is not None)
+        return self._recent_report(
+            message_path, thread_id, limit=limit, segmented=manifest is not None, manifest=manifest,
+        )
 
-    def _recent_report(self, message_path: Path, thread_id: str, *, limit: int, segmented: bool):
+    def _recent_report(self, message_path: Path, thread_id: str, *, limit: int, segmented: bool, manifest=None):
         if segmented:
             try:
+                reader_kwargs = {"complete_only": False}
+                if manifest is not None:
+                    reader_kwargs["manifest"] = manifest
                 if limit > 0:
                     from .history_page import read_open_history_page
 
-                    with TranscriptReader(message_path, complete_only=False) as reader:
+                    with TranscriptReader(message_path, **reader_kwargs) as reader:
                         selected, before = [], reader.complete_end
                         if reader.complete_end < reader.end:
                             reader.seek(reader.complete_end)
@@ -732,7 +942,7 @@ class MessageStore:
                             if len(selected) >= limit or page.before == 0:
                                 return selected[-limit:], []
                             before = page.before
-                with TranscriptReader(message_path, complete_only=False) as reader:
+                with TranscriptReader(message_path, **reader_kwargs) as reader:
                     entries = []
                     while reader.tell() < reader.end:
                         raw = reader.readline()
@@ -769,11 +979,22 @@ class MessageStore:
         if limit <= 0:
             raise ValueError("recent projection needs a positive limit")
         path = self.storage.message_path(thread_id)
-        if not path.exists() and not path.with_suffix('.manifest.json').exists():
-            return [], []
-        if transcript_manifest(path) is not None:
-            rows, errors = self._recent_report(path, thread_id, limit=limit, segmented=True)
+        from .message_selection import cached_recent_projection
+
+        try:
+            manifest = transcript_manifest(path)
+        except (OSError, ValueError, TypeError, DataCorruptionError) as exc:
+            if not path.exists() and not os.path.lexists(path.with_suffix(".manifest.json")):
+                return [], []
+            return [], [jsonl_error(exc, _READ_CONTEXT, path=path)]
+        if manifest is not None:
+            rows, errors = self._recent_report(path, thread_id, limit=limit, segmented=True, manifest=manifest)
             return [project(entry) for entry in reversed(rows)], errors
+        cached = cached_recent_projection(path, limit, project)
+        if cached is not None:
+            return cached
+        if not path.exists():
+            return [], []
         read_limit = max(limit * 2, limit + 8)
         while True:
             projected, errors, rows, selected = _project_tail_window(
@@ -790,11 +1011,15 @@ class MessageStore:
     # 函数用途: 顺序访问全部消息而不驻留全量正文，供搜索索引逐条投影；返回错误列表，非空时未访问任何条目。
     def visit_all_report(self, thread_id: str, visitor: Callable[[MessageLogEntry], object]) -> list[dict[str, Any]]:
         path = self.storage.message_path(thread_id)
-        if not path.exists() and not path.with_suffix('.manifest.json').exists():
-            return []
-        if transcript_manifest(path) is not None:
+        try:
+            manifest = transcript_manifest(path)
+        except (OSError, ValueError, TypeError, DataCorruptionError) as exc:
+            if not path.exists() and not os.path.lexists(path.with_suffix(".manifest.json")):
+                return []
+            return [jsonl_error(exc, _READ_CONTEXT, path=path)]
+        if manifest is not None:
             try:
-                reader = TranscriptReader(path, complete_only=False)
+                reader = TranscriptReader(path, complete_only=False, manifest=manifest)
             except Exception as exc:
                 return [jsonl_error(exc, _READ_CONTEXT, path=path)]
             with reader:
@@ -804,6 +1029,8 @@ class MessageStore:
                 for entry in _history_range_entries(reader, 0):
                     if not is_display_checkpoint(entry):
                         visitor(entry)
+            return []
+        if not path.exists():
             return []
         try:
             errors, last_line, identity = _validate_all(path)
@@ -854,7 +1081,6 @@ class MessageStore:
                              and (offset == 0 or reader.hot.read(1) == b"\n"))
                     start = reader.base + offset
             if not valid:
-                # 先冻结水位，再沿原全量入口扫描；扫描期间追加的消息最多被重读，绝不被跳过。
                 errors = self.visit_all_report(thread_id, visitor)
             else:
                 errors = _history_range_errors(reader, start)

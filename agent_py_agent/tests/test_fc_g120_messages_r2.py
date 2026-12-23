@@ -58,4 +58,4 @@ def test_recent_segmented_history_uses_one_open_snapshot(segmented_history, monk
     assert (found, errors) == (expected, [])
     assert counts.opens == [str(path)]
     dispatch.assert_called_once_with(path)
-    assert manifests.call_count == 2
+    assert manifests.call_count == 0

@@ -62,18 +62,21 @@ def resident_transcripts() -> int:
 def path_signature(path: Path):
     try:
         return cache_stat_signature(os.stat(path))
-    except FileNotFoundError:
+    except FileNotFoundError:  # absent: transcript file not created yet
         return None
 
 
-# LLM: 调用方必须已持该消息文件写锁（进程内线程锁+flock）；写入抛错不登记。前态等于上次登记代次且同dev/ino、未变短
-#   才续链，否则以写后代次另起新链（读方旧锚点随之失效、回到完整验证）。
-# 函数用途: 包住一次消息追加，成功后登记前→后代次转换。
-@contextmanager
-def published_append(path: Path):
-    before = path_signature(path)
-    yield
-    after = path_signature(path)
+def is_known_clean_head(signature) -> bool:
+    """判断给定的文件 stat 指纹是否正是本进程刚写完完整 LF 行后的末代次。"""
+    if signature is None:
+        return False
+    with _RUNS_LOCK:
+        run = _RUNS.get(signature[:2])
+        return run is not None and run.head == signature
+
+
+def record_append_signatures(before, after) -> None:
+    """由单次打开追加直接提交写前/写后 fstat 指纹，不再在文件外重复 stat 两次。"""
     if after is None:
         return
     key, limit = after[:2], _max_runs()
@@ -88,6 +91,17 @@ def published_append(path: Path):
         _RUNS.move_to_end(key)
         while len(_RUNS) > limit:
             _RUNS.popitem(last=False)
+
+
+# LLM: 调用方必须已持该消息文件写锁；写入抛错不登记。前态等于上次登记代次且同dev/ino、未变短
+#   才续链，否则以写后代次另起新链（读方旧锚点随之失效、回到完整验证）。
+# 函数用途: 包住一次消息追加，成功后登记前→后代次转换。
+@contextmanager
+def published_append(path: Path):
+    before = path_signature(path)
+    yield
+    after = path_signature(path)
+    record_append_signatures(before, after)
 
 
 # LLM: 调用方必须已持该库的写事务：此刻的代次不会再被别人改，不必等它稳定；不是末代次就说明别人改过，observe 会另起新链。

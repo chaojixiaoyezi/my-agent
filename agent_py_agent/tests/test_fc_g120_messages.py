@@ -30,7 +30,7 @@ def test_cursor_without_tail_hint_only_reads_manifest_around_open(transcript, ta
     with patch.object(message_scan, "transcript_manifest", wraps=message_scan.transcript_manifest) as reads:
         found, errors = message_cursor.read_after_rows(path, target, 8)
     assert (found, errors) == ([row.to_dict() for row in rows[start:]], [])
-    assert reads.call_args_list == [call(path), call(path)]
+    assert reads.call_args_list == [call(path)]
 
 
 @pytest.mark.parametrize("prime_tail_hint", [False, True])
@@ -77,3 +77,88 @@ def test_default_page_keeps_last_complete_line_if_frozen_lf_changed(transcript):
         page = history_page.read_conversation_history_page(path, path.stem)
     boundary = len(encode_row(rows[0].to_dict()))
     assert (page.rows, page.before, page.after, page.errors) == ((rows[0],), 0, boundary, ())
+
+
+def test_single_open_append_creates_no_lock_sidecar_and_bounds_manifest_reads(tmp_path):
+    from agent_py_agent.agent.conversation import ConversationStore, store_messages
+
+    store = ConversationStore(tmp_path / "owners" / "local" / "main" / "conversations")
+    thread = store.threads.get_or_create({"canonical_user_id": "u1"})
+    path = store.storage.message_path(thread.thread_id)
+    first = store.messages.append({"thread_id": thread.thread_id, "role": "user", "content": "第一句"})
+    settle_files([path.parent, path])
+
+    raw_opens = []
+    real_os_open = store_messages.os.open
+
+    def track_open(target, flags, *args, **kwargs):
+        if str(target) == str(path):
+            raw_opens.append(flags)
+        return real_os_open(target, flags, *args, **kwargs)
+
+    with patch.object(store_messages.os, "open", side_effect=track_open):
+        with patch.object(message_scan, "transcript_manifest", wraps=message_scan.transcript_manifest) as manifests:
+            second = store.messages.append({"thread_id": thread.thread_id, "role": "assistant", "content": "第二句"})
+
+    assert len(raw_opens) == 1
+    assert raw_opens[0] & store_messages.os.O_APPEND
+    assert manifests.call_count <= 1
+    assert not list(path.parent.glob("*.lock"))
+    assert not list(path.parent.glob(".*.lock"))
+    assert not path.with_suffix(".manifest.json").exists()
+    assert [row.message_id for row in store.messages.recent(thread.thread_id, limit=10)] == [
+        first.message_id,
+        second.message_id,
+    ]
+
+
+@pytest.mark.parametrize("killed_tail", ["half_json", "complete_json_missing_lf"])
+def test_mid_write_killed_tail_recovers_on_next_single_open_append(tmp_path, killed_tail):
+    import json
+    from agent_py_agent.agent.conversation import ConversationStore
+
+    store = ConversationStore(tmp_path / "owners" / "providers" / "feishu" / "users" / "ou_1" / "conversations")
+    thread = store.threads.get_or_create({"canonical_user_id": "ou_1"})
+    path = store.storage.message_path(thread.thread_id)
+    first = store.messages.append({"thread_id": thread.thread_id, "role": "user", "content": "完整首句"})
+    killed_entry = MessageLogEntry("msg-killed", thread.thread_id, "assistant", "被强杀前的一句")
+    encoded = json.dumps(killed_entry.to_dict(), ensure_ascii=False, sort_keys=True).encode("utf-8")
+    with path.open("ab") as handle:
+        handle.write(encoded[: len(encoded) // 2] if killed_tail == "half_json" else encoded)
+
+    after = store.messages.append({"thread_id": thread.thread_id, "role": "user", "content": "恢复后新句"})
+    rows, errors = store.messages.recent_report(thread.thread_id, limit=10)
+    assert errors == []
+    assert path.read_bytes().endswith(b"\n")
+    if killed_tail == "half_json":
+        assert [row.message_id for row in rows] == [first.message_id, after.message_id]
+        assert len(list(path.parent.glob(f".{path.name}.torn-*"))) == 1
+    else:
+        assert [row.message_id for row in rows] == [first.message_id, "msg-killed", after.message_id]
+
+
+def test_cross_process_o_append_preserves_every_line_without_lock_files(tmp_path):
+    import subprocess
+    import sys
+    from agent_py_agent.agent.conversation import ConversationStore
+
+    conv_root = tmp_path / "owners" / "local" / "main" / "conversations"
+    store = ConversationStore(conv_root)
+    thread = store.threads.get_or_create({"canonical_user_id": "u-mp"})
+    path = store.storage.message_path(thread.thread_id)
+    worker_code = (
+        "import sys; from pathlib import Path; "
+        "from agent_py_agent.agent.conversation import ConversationStore; "
+        "s = ConversationStore(Path(sys.argv[1])); tid = sys.argv[2]; tag = sys.argv[3]; "
+        "[s.messages.append({'thread_id': tid, 'role': 'user', 'content': f'{tag}-{i}-' + '字'*80}) for i in range(12)]"
+    )
+    p1 = subprocess.Popen([sys.executable, "-c", worker_code, str(conv_root), thread.thread_id, "p1"])
+    p2 = subprocess.Popen([sys.executable, "-c", worker_code, str(conv_root), thread.thread_id, "p2"])
+    assert p1.wait(timeout=30) == 0
+    assert p2.wait(timeout=30) == 0
+    rows, errors = store.messages.recent_report(thread.thread_id, limit=0)
+    assert errors == []
+    assert len(rows) == 24
+    assert {row.content.split("-")[0] for row in rows} == {"p1", "p2"}
+    assert not list(path.parent.glob("*.lock"))
+    assert not list(path.parent.glob(".*.lock"))

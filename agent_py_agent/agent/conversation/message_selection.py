@@ -11,6 +11,7 @@ import threading
 from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
+from contextlib import nullcontext
 from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
@@ -33,6 +34,8 @@ from .message_scan import (
     _dedupe_tail_anchor,
     _message_from_line,
     _validate_boundary,
+    locked_transcript_path,
+    manifest_absent_in_settled_dir,
     message_source_changed,
     transcript_manifest,
 )
@@ -73,6 +76,7 @@ class _Position:
     address: MessageRowAddress
     row: MessageLogEntry | None
     is_display: bool
+    has_content: bool = False
 
 
 # LLM: prefix_digest覆盖全部空白/坏行原字节，errors含物理行号；by_id只报告目标之前错误，selection拒绝全部错误。
@@ -160,23 +164,22 @@ class _SelectionRow(MessageLogEntry):
     def __getattribute__(self, name):
         if name not in MessageLogEntry.__dataclass_fields__:
             return object.__getattribute__(self, name)
+        position = object.__getattribute__(self, "_position")
+        if name == "content" and position.has_content and position.row is not None:
+            return position.row.content
         row = object.__getattribute__(self, "_light")
         if row is _UNSET:
-            position = object.__getattribute__(self, "_position")
             row = copy.deepcopy(position.row) if position.row is not None else None
             object.__setattr__(self, "_light", row)
-        if row is not None and name != "content":
+        if row is not None and (name != "content" or position.has_content):
             return getattr(row, name)
         loaded = object.__getattribute__(self, "_loaded")
         if loaded is None:
-            position = object.__getattribute__(self, "_position")
             handle = object.__getattribute__(self, "_handle")
             handle.seek(position.address.offset)
             raw = handle.read(position.address.length)
             if hashlib.sha256(raw).digest() != position.address.digest:
                 raise _selection_source_changed(position.thread_id)
-            import json
-
             loaded = MessageLogEntry.from_dict(json.loads(raw))
             object.__setattr__(self, "_loaded", loaded)
         return getattr(loaded, name)
@@ -209,13 +212,18 @@ def _position_line(path, raw, number, offset, errors, light_remaining):
             return _Position(number, message_id, str(value.get("thread_id") or ""), address, None, False), 128
         base_size = 256 + len(message_id.encode("utf-8", "surrogatepass")) + len(row.thread_id)
         light_limit = min(4096, light_remaining - base_size)
-        light, light_size = None, 0
-        # 轻量字段只加速选择器。大行保留原地址，避免为注定不缓存的元数据再生成完整字符串。
+        light, light_size, has_content = None, 0, False
+        # 轻量字段加速选择器与同句投影；4 KiB 以内的普通短行在 128 KiB 预算内直接保留完整不可变对象，避免同句重读磁盘。
         if 256 + len(message_id) <= light_limit and len(raw) - len(row.content) <= 4096:
             estimate = len(repr(row.metadata).encode("utf-8", "surrogatepass")) + 256 + len(message_id)
-            if estimate <= light_limit:
+            content_bytes = len(row.content.encode("utf-8", "surrogatepass"))
+            if len(raw) <= 4096 and estimate + content_bytes <= light_limit:
+                light, light_size, has_content = row, estimate + content_bytes, True
+            elif estimate <= light_limit:
                 light, light_size = replace(row, content=""), estimate
-        position = _Position(number, message_id, row.thread_id, address, light, is_display_checkpoint(row))
+        position = _Position(
+            number, message_id, row.thread_id, address, light, is_display_checkpoint(row), has_content,
+        )
         return position, base_size + light_size
     except UnicodeError as exc:
         errors.append((number, jsonl_error(exc, "conversation.messages.by_id", path=path, line_number=number), False))
@@ -226,11 +234,20 @@ def _position_line(path, raw, number, offset, errors, light_remaining):
 #   缓存代次可信且经本进程已登记纯追加接到当前代次（尾锚一致）时不重哈希旧前缀，只解析/续哈希新尾；否则完整重哈希旧前缀。
 # 函数用途: 单遍解析新增字节，保留轻量地址和物理行号，供选择和精确ID定位共用。
 def message_position_index(
-    path: Path, through: int, interrupt_check=None, *, message_locked=False, publish_positions=True,
+    path: Path,
+    through: int,
+    interrupt_check=None,
+    *,
+    message_locked=False,
+    publish_positions=True,
+    hot_handle=None,
 ) -> _PositionIndex:
-    with path.open("rb") as handle:
+    scope = nullcontext(hot_handle) if hot_handle is not None else path.open("rb")
+    with scope as handle:
         stat = os.fstat(handle.fileno())
         identity = stat.st_dev, stat.st_ino
+        if hot_handle is not None and _file_identity(path) != identity:
+            raise _selection_source_changed("", "canonical message source changed during selection")
         signature = cache_stat_signature(stat)
         settled = ctime_settled(signature)
         _validate_boundary(handle, through, stat.st_size)
@@ -304,6 +321,108 @@ def message_position_index(
     return result
 
 
+def note_appended_position_row(before_source, after_source, raw: bytes, row_digest: bytes, entry: MessageLogEntry) -> None:
+    """本进程单次追加成功后增量续接内存位置缓存，避免下一句或同句后续步骤重读整份热转写本。"""
+    if before_source is None or after_source is None:
+        return
+    identity = (before_source[0], before_source[1])
+    with _POSITION_CACHE_LOCK:
+        cached = _POSITION_CACHE.get(identity)
+    if (
+        cached is None
+        or cached.hasher is None
+        or cached.through != before_source[2]
+        or cached.errors
+        or after_source[:2] != identity
+        or after_source[2] != before_source[2] + len(raw)
+    ):
+        return
+    after_sig = after_source[:5]
+    generation = follow(cached.generation, after_sig)
+    if generation is None:
+        return
+    hasher = cached.hasher.copy()
+    hasher.update(raw)
+    number = cached.lines + 1
+    address = MessageRowAddress(before_source[2], len(raw), row_digest)
+    message_id = entry.message_id
+    base_size = 256 + len(message_id.encode("utf-8", "surrogatepass")) + len(entry.thread_id)
+    light_remaining = _LIGHT_FIELDS_MAX_BYTES - cached.light_bytes
+    light_limit = min(4096, light_remaining - base_size)
+    light, light_size, has_content = None, 0, False
+    if 256 + len(message_id) <= light_limit and len(raw) - len(entry.content) <= 4096:
+        estimate = len(repr(entry.metadata).encode("utf-8", "surrogatepass")) + 256 + len(message_id)
+        content_bytes = len(entry.content.encode("utf-8", "surrogatepass"))
+        if len(raw) <= 4096 and estimate + content_bytes <= light_limit:
+            light, light_size, has_content = entry, estimate + content_bytes, True
+        elif estimate <= light_limit:
+            light, light_size = replace(entry, content=""), estimate
+    pos = _Position(number, message_id, entry.thread_id, address, light, is_display_checkpoint(entry), has_content)
+    row_size = base_size + light_size
+    new_entries = (*cached.entries, pos)
+    new_by_id = dict(cached.by_id)
+    new_by_id.setdefault(message_id, pos)
+    new_size = cached.size_bytes + row_size
+    new_light = cached.light_bytes + (row_size if light is not None else 0)
+    if len(raw) >= 65536:
+        anchor = (after_source[2] - 65536, hashlib.blake2b(raw[-65536:], digest_size=16).digest())
+    elif before_source[2] == 0:
+        anchor = (0, hashlib.blake2b(raw, digest_size=16).digest())
+    else:
+        return
+    updated = _PositionIndex(
+        identity,
+        after_source[2],
+        hasher.digest(),
+        anchor,
+        new_entries,
+        new_by_id,
+        cached.errors,
+        number,
+        new_size,
+        new_light,
+        hasher,
+        generation,
+        cached.persisted,
+    )
+    with _POSITION_CACHE_LOCK:
+        if _POSITION_CACHE.get(identity) is cached and new_size <= _POSITION_CACHE_MAX_BYTES:
+            _POSITION_CACHE[identity] = updated
+            _POSITION_CACHE.move_to_end(identity)
+
+
+def cached_recent_projection(path: Path, limit: int, project):
+    """若同句/本进程刚核验过完整热转写本且末端行内容已在轻量预算内，直接投影而不再重开文件。"""
+    if not manifest_absent_in_settled_dir(path):
+        if transcript_manifest(path) is not None:
+            return None
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:  # absent: transcript file not created yet
+        return [], []
+    identity = (info.st_dev, info.st_ino)
+    with _POSITION_CACHE_LOCK:
+        cached = _POSITION_CACHE.get(identity)
+    if (
+        cached is None
+        or cached.errors
+        or cached.through != info.st_size
+        or follow(cached.generation, cache_stat_signature(info)) is None
+    ):
+        return None
+    selected: list[MessageLogEntry] = []
+    for item in reversed(cached.entries):
+        if item.is_display:
+            continue
+        if not item.has_content or item.row is None:
+            return None
+        row = replace(item.row, metadata=copy.deepcopy(item.row.metadata)) if item.row.metadata else item.row
+        selected.append(row)
+        if len(selected) >= limit:
+            break
+    return [project(row) for row in selected], []
+
+
 # LLM: 持久位置索引只在一次完整前缀SHA-256与其末记录摘要相同时采用（内容级验证，不解析JSON）；行不带轻量字段，
 #   选择器访问字段时按原行hash懒读，结果与逐行解析相同。不符/缺失返回空状态，调用方按原冷路径逐行解析。
 # 函数用途: 冷进程从持久位置索引恢复已验证前缀，返回(hasher, 起点, 行数, 估算字节, 持久状态)。
@@ -358,20 +477,53 @@ def select_message_snapshot(
     exclude_through_message_ids: tuple[str, ...] = (), retain_limit: int = 0, interrupt_check=None,
     publish_positions: bool = True,
 ) -> MessageSnapshotRows:
-    path = messages.storage.message_path(thread_id)
-    identity = _file_identity(path)
-    through, errors = messages.complete_offset_report(thread_id)
-    from .message_scan import transcript_manifest
+    from . import message_scan as scan_mod
+    from .store_messages import MessageStore
 
-    manifest = transcript_manifest(path)
-    boundary = (identity, through, errors, manifest)
-    if errors or identity != _file_identity(path):
-        boundary = _locked_snapshot_boundary(messages, thread_id, path)
+    path = messages.storage.message_path(thread_id)
+    fast_boundary = isinstance(messages, MessageStore) and "complete_offset_report" not in messages.__dict__
+    reader = None
+    if fast_boundary:
+        identity = _file_identity(path)
+        manifest = scan_mod.transcript_manifest(path)
+        if identity != _file_identity(path):
+            boundary = _locked_snapshot_boundary(messages, thread_id, path)
+        elif identity is None:
+            if manifest is not None:
+                err = jsonl_error(FileNotFoundError(path), "conversation.messages.snapshot", path=path)
+                boundary = (None, 0, [err], manifest)
+            else:
+                boundary = (None, 0, [], None)
+        else:
+            try:
+                reader = TranscriptReader(path, manifest=manifest, expected_hot_identity=identity)
+            except (OSError, ValueError, TypeError, DataCorruptionError):
+                boundary = _locked_snapshot_boundary(messages, thread_id, path)
+            else:
+                if reader.opened_source[:2] != identity or reader.manifest != manifest:
+                    reader.__exit__(None, None, None)
+                    reader = None
+                    boundary = _locked_snapshot_boundary(messages, thread_id, path)
+                else:
+                    boundary = (reader.opened_source[:2], reader.end, [], reader.manifest)
+    else:
+        identity = _file_identity(path)
+        through, errors = messages.complete_offset_report(thread_id)
+        manifest = scan_mod.transcript_manifest(path)
+        boundary = (identity, through, errors, manifest)
+        if errors or identity != _file_identity(path):
+            boundary = _locked_snapshot_boundary(messages, thread_id, path)
     try:
-        return _select_at_boundary(
-            path, thread_id, boundary, selector_factory, exclude_message_ids, exclude_through_message_ids,
-            retain_limit, interrupt_check, publish_positions=publish_positions,
-        )
+        try:
+            return _select_at_boundary(
+                path, thread_id, boundary, selector_factory, exclude_message_ids, exclude_through_message_ids,
+                retain_limit, interrupt_check, publish_positions=publish_positions,
+                hot_handle=reader.hot if reader is not None and boundary[3] is None else None,
+            )
+        finally:
+            if reader is not None:
+                reader.__exit__(None, None, None)
+                reader = None
     except DataCorruptionError:
         advanced = _advanced_snapshot_boundary(messages, thread_id, path, boundary)
         if advanced is None:
@@ -392,9 +544,7 @@ def select_message_snapshot(
 # LLM: 与冷转写方同锁读取，锁内无冷转/追加进行，三元组属于同一布局；调用方均不持有该锁（锁不可重入）。
 # 函数用途: 在消息写锁下重读热inode、完整尾界与清单，得到一致的选择边界。
 def _locked_snapshot_boundary(messages, thread_id, path):
-    from ..common.json_io import locked_json_path
-
-    with locked_json_path(path):
+    with locked_transcript_path(path):
         identity = _file_identity(path)
         through, errors = messages.complete_offset_report(thread_id)
         manifest = transcript_manifest(path)
@@ -415,7 +565,8 @@ def _advanced_snapshot_boundary(messages, thread_id, path, boundary):
 # LLM: 原选择主体：边界已一致，热inode后续变化由各处复核以带字段的来源变化报告，交上层同锁判定。
 # 函数用途: 在给定一致边界上按视图选择热尾或冷热完整回退快照。
 def _select_at_boundary(path, thread_id, boundary, selector_factory, exclude_message_ids,
-                        exclude_through_message_ids, retain_limit, interrupt_check, *, publish_positions):
+                        exclude_through_message_ids, retain_limit, interrupt_check, *, publish_positions,
+                        hot_handle=None):
     identity, through, errors, manifest = boundary
     covers_checkpoint = getattr(exclude_message_ids, 'covers_checkpoint', None)
     if manifest is not None and not (callable(covers_checkpoint) and covers_checkpoint(manifest.get('checkpoint_id', ''))):
@@ -428,7 +579,7 @@ def _select_at_boundary(path, thread_id, boundary, selector_factory, exclude_mes
     through -= hot_base
     if errors:
         raise OSError("conversation transcript snapshot could not be read reliably")
-    if identity != _file_identity(path):
+    if hot_handle is None and identity != _file_identity(path):
         raise _selection_source_changed(thread_id, "canonical message source changed during snapshot boundary read")
     if identity is None:
         return _empty_message_snapshot(path, thread_id, selector_factory, exclude_through_message_ids, interrupt_check)
@@ -436,11 +587,13 @@ def _select_at_boundary(path, thread_id, boundary, selector_factory, exclude_mes
     if interrupt_check is not None:
         with _POSITION_CACHE_LOCK:
             cached = _POSITION_CACHE.get(identity)
-        with path.open("rb") as handle:
+        with (nullcontext(hot_handle) if hot_handle is not None else path.open("rb")) as handle:
             before_callbacks = _source_digest(handle, through, cached)
     try:
         # 请求前台可复用已有派生索引；同步写盘留给有发布权限的调用方。
-        index = message_position_index(path, through, interrupt_check, publish_positions=publish_positions)
+        index = message_position_index(
+            path, through, interrupt_check, publish_positions=publish_positions, hot_handle=hot_handle,
+        )
     except DataCorruptionError:
         if before_callbacks is not None:
             _verify_selection_source(path, identity, through, before_callbacks, thread_id=thread_id)
@@ -455,14 +608,14 @@ def _select_at_boundary(path, thread_id, boundary, selector_factory, exclude_mes
     covered_end = max((positions[end] for end in exclude_through_message_ids), default=-1)
     predicate = selector_factory(positions) if selector_factory is not None else None
     if selector_factory is not None:
-        _verify_selection_source(path, identity, through, index.digest, index, thread_id=thread_id)
+        _verify_selection_source(path, identity, through, index.digest, index, thread_id=thread_id, hot_handle=hot_handle)
     if predicate is not None and not callable(predicate):
         raise TypeError("canonical message selector must be callable")
     selected: deque[MessageRowAddress] = deque(maxlen=retain_limit if retain_limit > 0 else None)
     from .transcript_coverage_proof import pending_coverage_entries
 
     entries = pending_coverage_entries(exclude_message_ids, thread_id, index)
-    with path.open("rb", buffering=0) as handle:
+    with (nullcontext(hot_handle) if hot_handle is not None else path.open("rb", buffering=0)) as handle:
         candidates = []
         for item in entries:
             raise_if_compact_interrupted(interrupt_check)
@@ -476,11 +629,15 @@ def _select_at_boundary(path, thread_id, boundary, selector_factory, exclude_mes
         raise_if_compact_interrupted(interrupt_check)
         # 覆盖判定对全部候选只做一次精确交集：索引覆盖按共享前缀批量查询，不对每个热行重走根到叶。
         covered = _covered_ids(exclude_message_ids, frozenset(item.message_id for item in candidates), interrupt_check)
-        selected.extend(item.address for item in candidates if item.message_id not in covered)
+        for item in candidates:
+            if item.message_id not in covered:
+                selected.append(item.address)
         if (identity != _file_identity(path) or index.identity != identity
                 or _source_digest(handle, through, index) != index.digest):
             raise _selection_source_changed(thread_id)
-    return MessageSnapshotRows(path, thread_id, through, identity, tuple(selected), interrupt_check, hot_base=hot_base)
+    return MessageSnapshotRows(
+        path, thread_id, through, identity, tuple(selected), interrupt_check, hot_base=hot_base,
+    )
 
 
 # 选择期间来源稳定性的不变量名：同一冻结边界内原字节须保持不变。
@@ -518,9 +675,9 @@ def _empty_message_snapshot(path, thread_id, selector_factory, exclude_ends, int
 # LLM: 回调可能截断/替换/删除原路径，失败统一报告选择期间来源变化；合法尾追加只复核冻结前缀。
 #   index可信代次经已登记纯追加接到当前代次时以元数据+尾锚代替全量重哈希，否则仍完整重哈希。
 # 函数用途: 在扫描提前失败时仍按原identity/hash识别回调造成的损坏。
-def _verify_selection_source(path, identity, through, digest, index=None, *, thread_id=""):
+def _verify_selection_source(path, identity, through, digest, index=None, *, thread_id="", hot_handle=None):
     try:
-        with path.open("rb") as handle:
+        with (nullcontext(hot_handle) if hot_handle is not None else path.open("rb")) as handle:
             changed = identity != _file_identity(path) or _source_digest(handle, through, index) != digest
     except OSError as exc:
         raise _selection_source_changed(thread_id) from exc

@@ -679,12 +679,14 @@ def legacy_repair_page(directory, limit=1000, *, progress=None):
                 rows.append(next(item[2]))
         except StopIteration:
             item[1].close()
+            rows.sort(key=lambda entry: entry.name)
             if progress is not None:
                 progress.update(legacy_entries_advanced=len(rows), legacy_source_stamp=identity)
             return rows, True
         except BaseException:
             item[1].close()
             raise
+        rows.sort(key=lambda entry: entry.name)
         _DISCOVERY[key] = (item[0], item[1], item[2], now)
         if progress is not None:
             progress.update(legacy_entries_advanced=len(rows), legacy_source_stamp=identity)

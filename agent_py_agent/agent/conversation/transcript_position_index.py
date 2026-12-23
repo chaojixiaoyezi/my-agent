@@ -174,15 +174,15 @@ def _record(identity, thread_id, start, rows, through, lines, digest_hex) -> byt
 def persist_positions(path: Path, identity, thread_id: str, rows, through: int, lines: int, digest_hex: str,
                       persisted, source_signature, *, message_locked=False):
     from ..common.cache_freshness import cache_stat_signature
-    from ..common.json_io import locked_json_path
     from ..common.nofollow_fs import write_bytes_atomic_beneath
+    from .message_scan import locked_transcript_path
 
     name = positions_name(path)
     try:
         append = persisted is not None and persisted[0] is not None
         start = persisted[1] if append else 0
         data = _record(identity, thread_id, start, rows, through, lines, digest_hex)
-        with (nullcontext() if message_locked else locked_json_path(path, blocking=False)):
+        with (nullcontext() if message_locked else locked_transcript_path(path, blocking=False)):
             observed = transcript_derived_stamp(path)
             if observed is None or cache_stat_signature(observed) != source_signature or observed.st_size < through:
                 return None

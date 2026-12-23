@@ -22,7 +22,7 @@ from uuid import uuid4
 from weakref import WeakValueDictionary
 
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
-from ..common.json_io import complete_jsonl_end, locked_json_path
+from ..common.json_io import complete_jsonl_end
 from ..common.nofollow_fs import (
     NoFollowPathError,
     file_descriptor_change_ns,
@@ -55,10 +55,104 @@ _MAX_DEDUPE_INDEX_FILES = 64
 _MAX_DEDUPE_KEYS_PER_FILE = 16384
 # 显式null是损坏证据，不可与调用方未提供前缀参数混为一谈。
 _TRANSCRIPT_FRONTIER_UNSET = object()
+_TRANSCRIPT_MANIFEST_UNSET = object()
 # 每代只驻留摘要状态与偏移，不保存原始消息或文件句柄。
 _TRANSCRIPT_FRONTIERS = CursorCache(256)
 _TRANSCRIPT_FRONTIER_PUBLISH = threading.Lock()
 _HOT_APPEND_GENERATIONS = CursorCache(256)
+_settled_absent_manifests = CursorCache(256)
+_O_BINARY = int(os.__dict__.get("O_BINARY", 0))
+_O_NOFOLLOW = int(os.__dict__.get("O_NOFOLLOW", 0))
+
+
+@contextmanager
+def locked_transcript_path(path: Path, *, blocking: bool = True):
+    """进程内复用既有按路径互斥锁，不再创建或 flock 磁盘 .lock 旁文件。"""
+    from ..common.json_io import _lock_order_entry_points, path_thread_lock
+
+    category_for_path, ordered_lock, _, _ = _lock_order_entry_points()
+    handle = path_thread_lock(path)
+    level = category_for_path(path, None)
+    with ordered_lock(level, handle.lock, blocking=blocking, observed_path=path) as acquired:
+        if not acquired:
+            raise BlockingIOError("共享消息文件线程锁繁忙")
+        yield
+
+
+def manifest_absent_in_settled_dir(path: Path) -> bool:
+    """父目录已过粗时间窗且指纹未变、此前已确认本会话无 manifest.json 时，跳过对旁文件的重复读取。"""
+    key = str(path.with_suffix(".manifest.json"))
+    cached = _settled_absent_manifests.get(key)
+    if cached is None:
+        return False
+    try:
+        info = path.parent.lstat()
+    except FileNotFoundError:  # absent: parent directory removed
+        _settled_absent_manifests.put(key, None)
+        return False
+    current = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+    if stat.S_ISDIR(info.st_mode) and current == cached:
+        return True
+    _settled_absent_manifests.put(key, None)
+    return False
+
+
+def _note_manifest_absent(path: Path) -> None:
+    parent = path.parent
+    try:
+        info = parent.lstat()
+    except FileNotFoundError:  # absent: transcript directory not created yet
+        return
+    if (
+        stat.S_ISDIR(info.st_mode)
+        and cache_entry_trustworthy(info.st_mtime_ns)
+        and cache_entry_trustworthy(info.st_ctime_ns)
+    ):
+        _settled_absent_manifests.put(
+            str(path.with_suffix(".manifest.json")),
+            (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns),
+        )
+
+
+def invalidate_manifest_dir(path: Path) -> None:
+    _settled_absent_manifests.put(str(path.with_suffix(".manifest.json")), None)
+
+
+def _read_local_manifest_bytes(path: Path) -> bytes | None:
+    manifest_path = path.with_suffix(".manifest.json")
+    if os.name == "nt":
+        try:
+            pre = manifest_path.lstat()
+        except FileNotFoundError:  # absent: unsegmented transcript has no manifest sidecar
+            _note_manifest_absent(path)
+            return None
+        if not stat.S_ISREG(pre.st_mode) or pre.st_nlink != 1:
+            raise NoFollowPathError(f"transcript manifest must be a regular single-link file: {manifest_path}")
+    try:
+        fd = os.open(manifest_path, os.O_RDONLY | _O_NOFOLLOW | _O_BINARY)
+    except FileNotFoundError:  # absent: unsegmented transcript has no manifest sidecar
+        _note_manifest_absent(path)
+        return None
+    try:
+        if path.parent.is_symlink():
+            raise NoFollowPathError(f"transcript parent directory must not be a symlink: {path.parent}")
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise NoFollowPathError(f"transcript manifest must be a regular single-link file: {manifest_path}")
+        if info.st_size > 65536:
+            raise ValueError("transcript manifest exceeds 65536 byte bound")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536 + 1 - total)
+            if not chunk:
+                return b"".join(chunks)
+            total += len(chunk)
+            if total > 65536:
+                raise ValueError("transcript manifest exceeds 65536 byte bound")
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
 # 每个热分卷的派生 SQLite 页数换算为最多 64 MiB，超限回到规范 JSONL 核验。
 _HOT_INDEX_MAX_BYTES = 64 * 1024 * 1024
 # 分块证明只保存固定大小的摘要；原 SHA-256 和行数仍随轮转清单一起封印。
@@ -510,9 +604,12 @@ def _metadata_hot_fence(path, handle):
 
 
 def _hot_manifest_stamp(path):
+    if manifest_absent_in_settled_dir(path):
+        return None
     try:
         return cache_stat_signature(path.with_suffix(".manifest.json").lstat())
-    except FileNotFoundError:
+    except FileNotFoundError:  # absent: unsegmented transcript has no manifest sidecar
+        _note_manifest_absent(path)
         return None
 
 
@@ -529,9 +626,9 @@ def hot_read_fence(path, handle, layout, *, previous=None):
     if not transcript_derived_paths(path)[1].exists():
         return observed
     try:
-        with locked_json_path(path, blocking=False):
+        with locked_transcript_path(path, blocking=False):
             return _hot_fence_locked(path, handle, layout)
-    except BlockingIOError:
+    except BlockingIOError:  # keep: concurrent writer owns in-process transcript lock; caller falls back to observed fence
         # 例如归档在同一把锁内检查整理进度；此支不碰派生库。
         return observed
 
@@ -788,7 +885,7 @@ def _dedupe_address_page(handle, end, key):
 def _rebuild_hot_dedupe(path, handle, source, start, end, rows):
     """只在短事务内提交已准备的地址。完整旧槽位一直可见到新槽位发布。"""
     try:
-        with locked_json_path(path):
+        with locked_transcript_path(path):
             if _optional_hot_source(path) != source or _descriptor_generation(handle) != source:
                 return False
             with _hot_dedupe_db(path, create=True) as conn:
@@ -934,7 +1031,7 @@ def prepare_message_dedupe(path, key):
 def _prepare_message_dedupe(path, key, snapshot):
     manifest_stamp = _hot_manifest_stamp(path)
     manifest = transcript_manifest(path) if manifest_stamp is not None else None
-    with locked_json_path(path):
+    with locked_transcript_path(path):
         if _hot_manifest_stamp(path) != manifest_stamp:
             return None
         source = _optional_hot_source(path)
@@ -1054,6 +1151,87 @@ def _cached_dedupe_match(handle, key, offsets, seen, cursor):
         return None, False
     _promote_dedupe_key(offsets, seen, key, address)
     return existing, True
+
+
+def record_direct_message_append(
+    path: Path,
+    before,
+    after,
+    raw: bytes,
+    entry: MessageLogEntry,
+    *,
+    manifest=None,
+    dedupe_key_checked: str = "",
+) -> None:
+    """单次 O_APPEND 写入后直接用同一打开句柄的写前/写后 fstat 更新代次与内存索引，不再重开读回文件。"""
+    cache_key = str(path)
+    with _dedupe_file_lock(cache_key):
+        with _DEDUPE_INDEX_LOCK:
+            index = _DEDUPE_INDEX_CACHE.pop(cache_key, None)
+        transcript_generation.record_append_signatures(
+            before[:5] if before is not None else None,
+            after[:5] if after is not None else None,
+        )
+        _record_direct_append_unlocked(
+            path, cache_key, index, before, after, raw, entry, manifest, dedupe_key_checked,
+        )
+
+
+def _record_direct_append_unlocked(
+    path: Path,
+    cache_key: str,
+    index,
+    before,
+    after,
+    raw: bytes,
+    entry: MessageLogEntry,
+    manifest,
+    dedupe_key_checked: str,
+) -> None:
+    start = before[2] if before is not None else 0
+    if not start:
+        index = _TranscriptDedupeIndex((), 0, hashlib.sha256(), False, OrderedDict(), bytearray(65536))
+    elif index is not None and (not index.trusted or index.source != before or index.scanned_offset != start):
+        index = None
+    if (
+        after is None
+        or (before is not None and before[:2] != after[:2])
+        or after[2] != start + len(raw)
+        or not _plain_hot_source(after)
+        or after[-1] is None
+    ):
+        return
+    key = entry.metadata.get("dedupe_key") if isinstance(entry.metadata, dict) else None
+    if key and not is_display_checkpoint(entry):
+        if not isinstance(key, str):
+            parsed = _dedupe_message_from_line(raw)
+            key = str(parsed.metadata.get("dedupe_key") or "") if parsed is not None else ""
+        key = key.strip()
+    else:
+        key = ""
+    row_digest = hashlib.sha256(raw).digest()
+    address = (start, len(raw), row_digest)
+    if index is not None and key:
+        if dedupe_key_checked == key:
+            _promote_dedupe_key(index.key_offsets, index.historical_seen, key, address)
+        elif key not in index.key_offsets:
+            if _dedupe_seen(index.historical_seen, key):
+                index = None
+            else:
+                _promote_dedupe_key(index.key_offsets, index.historical_seen, key, address)
+    _advance_hot_dedupe(path, before, after, key, address, manifest.get("rotation_id") if manifest else None)
+    if manifest is not None:
+        frontier_key = _frontier_key(path, manifest.get("rotation_id"), manifest["hot_frontier"])
+        frontier = _TRANSCRIPT_FRONTIERS.get(frontier_key)
+        if frontier is not None and frontier.matches is True and frontier.source == before:
+            _publish_frontier_progress(frontier_key, replace(frontier, source=after))
+    if index is not None:
+        index.prefix.update(raw)
+        index.source, index.scanned_offset, index.trusted = after, after[2], True
+        _publish_dedupe_index(cache_key, index)
+    from .message_selection import note_appended_position_row
+
+    note_appended_position_row(before, after, raw, row_digest, entry)
 
 
 @contextmanager
@@ -1226,7 +1404,7 @@ def _publish_frontier_progress(key, progress, *, invalidate=None):
 def _frontier_checkpoint(path, key, handle, fence, slot, *, progress=None, invalidate=None):
     """两个持久水位按规范追加代次和原清单锚点发布，迟到读取无权倒退。"""
     try:
-        with locked_json_path(path, blocking=False):
+        with locked_transcript_path(path, blocking=False):
             current = _hot_fence_locked(path, handle, key[1])
             if (current.manifest_stamp != fence.manifest_stamp
                     or not current.accepts(fence.source, fence.lineage)):
@@ -1490,9 +1668,14 @@ def _hot_transcript_identity(path: Path, root: Path | None):
 def transcript_manifest(path: Path, *, root: Path | None = None, read_budget=None):
     from ..common.nofollow_fs import read_bytes_beneath
 
-    base, parts = _transcript_base(path, root)
-    manifest_parts = (*parts, path.with_suffix('.manifest.json').name)
-    raw = read_bytes_beneath(base, manifest_parts, max_bytes=65536, require_dir_fd=root is not None)
+    if root is None:
+        if manifest_absent_in_settled_dir(path):
+            return None
+        raw = _read_local_manifest_bytes(path)
+    else:
+        base, parts = _transcript_base(path, root)
+        manifest_parts = (*parts, path.with_suffix('.manifest.json').name)
+        raw = read_bytes_beneath(base, manifest_parts, max_bytes=65536, require_dir_fd=True)
     if raw is None:
         return None
     try:
@@ -1509,8 +1692,12 @@ def transcript_manifest(path: Path, *, root: Path | None = None, read_budget=Non
                                                      path=path, read_budget=read_budget)
                     new = _transcript_prefix_matches(handle, state['after'], path=path, read_budget=read_budget)
                     if old == new:
-                        if (_descriptor_generation(handle) != source or read_bytes_beneath(
-                                base, manifest_parts, max_bytes=65536, require_dir_fd=root is not None) != raw):
+                        latest_raw = (
+                            _read_local_manifest_bytes(path)
+                            if root is None
+                            else read_bytes_beneath(base, manifest_parts, max_bytes=65536, require_dir_fd=True)
+                        )
+                        if _descriptor_generation(handle) != source or latest_raw != raw:
                             raise message_source_changed(path.stem, 'pending transcript changed during selection',
                                                          invariant='stable_layout_during_snapshot_open')
                         raise ValueError('pending transcript frontiers do not select a unique generation')
@@ -1535,10 +1722,12 @@ def transcript_manifest(path: Path, *, root: Path | None = None, read_budget=Non
 # LLM: writer必须已持原消息锁；内容校验后更新物理观察，正常读不写；prepared只完成被前缀选中的布局。
 # 函数用途: 在后续追加前收口冷热转换并平滑更新设备观察，不覆盖迟到追加。
 def recover_transcript_transition(path: Path, *, prepared: PreparedMessageDedupe | None = None):
-    from ..common.nofollow_fs import read_bytes_beneath, write_text_atomic_beneath
+    from ..common.nofollow_fs import write_text_atomic_beneath
 
+    if manifest_absent_in_settled_dir(path):
+        return None
     name = path.with_suffix('.manifest.json').name
-    raw = read_bytes_beneath(path.parent, (name,), max_bytes=65536)
+    raw = _read_local_manifest_bytes(path)
     if raw is None:
         return
     state = _manifest_chunk_witness(json.loads(raw), encode=False)
@@ -1567,6 +1756,7 @@ def recover_transcript_transition(path: Path, *, prepared: PreparedMessageDedupe
                                          invariant='stable_layout_during_recovery')
     selected['hot_identity'] = identity
     if pending or selected != state:
+        invalidate_manifest_dir(path)
         write_text_atomic_beneath(path.parent, (name,), dumps(_manifest_chunk_witness(selected, encode=True), sort_keys=True) + '\n')
     return selected
 
@@ -1587,7 +1777,16 @@ class TranscriptReader:
     # LLM: 默认冻结完整LF尾界；先核逻辑前缀，同次FD/路径复核防打开竞态，不将持久dev/ino当新布局身份。
     #   可选受信root：热文件、清单、冷段与索引全部从该存储根逐段no-follow读取（拒链接与硬链接）；省略时原路径语义不变。
     # 函数用途: 冻结当前冷热布局及两种尾界，后续轮转不重绑定这个读取快照。
-    def __init__(self, path: Path, *, complete_only=True, root: Path | None = None, read_budget=None):
+    def __init__(
+        self,
+        path: Path,
+        *,
+        complete_only=True,
+        root: Path | None = None,
+        read_budget=None,
+        manifest=_TRANSCRIPT_MANIFEST_UNSET,
+        expected_hot_identity: tuple[int, int] | None = None,
+    ):
         from .store_io import ImmutableJsonIndex
 
         self.path, self.root = path, root
@@ -1598,15 +1797,28 @@ class TranscriptReader:
         options = {"root": root} if root is not None else {}
         if read_budget is not None:
             options["read_budget"] = read_budget
-        def manifest():
+
+        def fetch_manifest():
             return transcript_manifest(path, **options)
-        for _attempt in range(4):
-            self.manifest = manifest()
-            self.hot = _open_hot_transcript(path, root)
+
+        for attempt_idx in range(4):
             try:
-                current = manifest()
+                self.hot = _open_hot_transcript(path, root)
+            except FileNotFoundError:
+                # 缺失热文件前仍核一次清单：损坏清单按原合同报 DataCorruptionError，正常缺失原样上抛。
+                if not (attempt_idx == 0 and manifest is not _TRANSCRIPT_MANIFEST_UNSET):
+                    fetch_manifest()
+                raise
+            try:
                 stamp = os.fstat(self.hot.fileno())
-                if current == self.manifest and (stamp.st_dev, stamp.st_ino) == _hot_transcript_identity(path, root):
+                if attempt_idx == 0 and manifest is not _TRANSCRIPT_MANIFEST_UNSET and (
+                    (manifest is not None and manifest.get("hot_identity") == [stamp.st_dev, stamp.st_ino])
+                    or (manifest is None and expected_hot_identity == (stamp.st_dev, stamp.st_ino))
+                ):
+                    self.manifest = manifest
+                else:
+                    self.manifest = fetch_manifest()
+                if (stamp.st_dev, stamp.st_ino) == _hot_transcript_identity(path, root):
                     self.opened_source = _source_generation(stamp, file_descriptor_change_ns(self.hot.fileno(), stamp))
                     self.layout_id = self.manifest.get("rotation_id") if self.manifest else None
                     self.opened_fence = None
@@ -1617,7 +1829,7 @@ class TranscriptReader:
                                                       opened_fence=self.opened_fence):
                         if (_descriptor_generation(self.hot) != self.opened_source
                                 or self.opened_source[:2] != _hot_transcript_identity(path, root)
-                                or manifest() != self.manifest):
+                                or fetch_manifest() != self.manifest):
                             raise message_source_changed(path.stem, 'canonical transcript changed during verification',
                                                          invariant='stable_source_during_prefix_verification')
                         raise DataCorruptionError('canonical hot transcript prefix mismatches')
@@ -1923,6 +2135,7 @@ def rotate_committed_transcript(
     pending = {'phase': 'prepared', 'before': before, 'after': after,
                'old_frontier': old_frontier,
                'old_identity': [old_stat.st_dev, old_stat.st_ino], 'new_identity': [new_stat.st_dev, new_stat.st_ino]}
+    invalidate_manifest_dir(path)
     write_text_atomic_beneath(path.parent, (path.with_suffix('.manifest.json').name,), dumps(_manifest_chunk_witness(pending, encode=True), sort_keys=True) + '\n')
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -1930,6 +2143,7 @@ def rotate_committed_transcript(
         os.fsync(directory)
     finally:
         os.close(directory)
+    invalidate_manifest_dir(path)
     write_text_atomic_beneath(path.parent, (path.with_suffix('.manifest.json').name,), dumps(_manifest_chunk_witness(after, encode=True), sort_keys=True) + '\n')
     try:
         rotated = _path_generation(path)
