@@ -471,7 +471,9 @@ def lookup_runtime_file(paths, directory: str, name: str, *, deadline=None,
             raise
         if packed is not None:
             return PackedRuntimeFile(packed)
-        return _lookup_monthly_file(paths, directory, name, deadline=deadline)
+        old = _lookup_monthly_file(paths, directory, name, deadline=deadline)
+        if old is not None:
+            return old
     from .owner_retention import lookup_sealed_receipt
     raw = lookup_sealed_receipt(paths, f"{directory}/{name}", deadline=deadline)
     return PackedRuntimeFile(raw) if raw is not None else None
@@ -635,10 +637,103 @@ def _archive_one(paths, directory, path, *, before, max_bytes, deadline):
 
 # LLM: 维护锁内先修复缺失冷索引，即使没有新终态；修复失败保留源文件并按原报告协议返回错误。
 # 函数用途: 有界封存旧运行时文件，并在维护路径修复丢失的归档定位器。
+def _archive_kept_inputs_slice(paths, *, cutoff, max_entries, max_bytes, deadline, result):
+    from ..user_space import kept_files
+
+    if gateway_terminal_packing_policy(paths) is not None:
+        result['complete'] = True
+        return
+    cutoff_ns = int(cutoff * 1_000_000_000)
+    folder = paths.root / 'input_receipts'
+    after_mtime_ns, after_key = -1, ''
+    reached_end = False
+    hit_budget = False
+    marker_parts = ('archive', 'runtime-files-published.json')
+    marker = b'{"schema_version":"gateway_runtime_files_published.v1"}\n'
+    while result['scanned_entries'] < max_entries and time.monotonic() < deadline:
+        page_limit = min(max_entries - result['scanned_entries'], 64)
+        page = kept_files.older_than_page(
+            folder, cutoff_ns, after_mtime_ns=after_mtime_ns, after_key=after_key,
+            limit=page_limit, pattern='*.json',
+        )
+        if not page:
+            reached_end = True
+            break
+        snapshot = kept_files.read_batch(
+            paths.root, [('gateway_input_receipt', name) for name, _ in page], scope='gateway',
+        )
+        pending_index = []
+        cas_items = []
+        for name, mtime_ns in page:
+            if time.monotonic() >= deadline:
+                hit_budget = True
+                break
+            after_mtime_ns, after_key = mtime_ns, name
+            result['scanned_entries'] += 1
+            entry = snapshot.get(('gateway_input_receipt', name))
+            if entry is None:
+                continue
+            raw, _, rev = entry
+            if len(raw) > _RuntimeScans.max_file_bytes:
+                result['kept_entries'] += 1
+                continue
+            try:
+                row = json.loads(raw)
+                if not isinstance(row, dict):
+                    raise DataCorruptionError('runtime_retention_invalid_object')
+                timestamp = _terminal_timestamp(paths, 'input_receipts', folder / name, row)
+            except (ValueError, DataCorruptionError, StandaloneSourceUnproven):
+                result['kept_entries'] += 1
+                continue
+            if timestamp is None or timestamp >= cutoff:
+                continue
+            if len(raw) > max_bytes - result['bytes']:
+                hit_budget = True
+                break
+            month = datetime.fromtimestamp(timestamp, timezone.utc).strftime('%Y%m')
+            parts = ('archive', 'input_receipts', month, name)
+            existing = read_bytes_beneath(paths.root, parts, max_bytes=_RuntimeScans.max_file_bytes, require_dir_fd=True)
+            if existing is not None and existing != raw:
+                result['errors'].append({'name': name, 'error_type': 'DataCorruptionError'})
+                continue
+            pending_index.append((name, month, parts, raw, existing is None, rev))
+            result['bytes'] += len(raw)
+        if pending_index:
+            check_io_deadline(deadline)
+            connection = _index(paths, writable=True, deadline=deadline)
+            try:
+                published = read_bytes_beneath(
+                    paths.root, marker_parts, max_bytes=_RuntimeScans.max_file_bytes, require_dir_fd=True,
+                )
+                if published is None:
+                    write_bytes_atomic_beneath(paths.root, marker_parts, marker)
+                elif published != marker:
+                    raise DataCorruptionError('runtime_archive_marker_invalid')
+                rows_to_insert = []
+                for name, month, parts, raw, need_write, rev in pending_index:
+                    if need_write:
+                        write_bytes_atomic_beneath(paths.root, parts, raw)
+                    rows_to_insert.append(('input_receipts', name, month, cold_segment_engine.sha256_hex(raw)))
+                    cas_items.append(('gateway_input_receipt', name, rev))
+                with connection:
+                    connection.executemany('INSERT OR REPLACE INTO files VALUES(?,?,?,?)', rows_to_insert)
+            finally:
+                connection.close()
+            deleted = kept_files.delete_batch_cas(paths.root, cas_items, scope='gateway', durable=True)
+            result['archived_entries'] += len(deleted)
+        if hit_budget or len(page) < page_limit:
+            if not hit_budget:
+                reached_end = True
+            break
+    result['complete'] = reached_end and not hit_budget
+
+
 def archive_terminal_slice(paths, *, directory: str, before: float, max_entries: int = 128,
                            max_ms: float = 50, retention_days: float = 7,
                            max_bytes: int = 4 * 1048576, deadline: float | None = None) -> dict:
     """封存一片旧终态并移除已核实的松散原件；before不越过七天，跨slice继续原目录枚举。"""
+    from ..user_space import kept_files
+
     if directory not in {'input_receipts', 'client_outbox'}:
         raise ValueError('runtime_retention_directory_not_enabled')
     if (type(max_entries) is not int or max_entries < 1 or type(max_bytes) is not int or max_bytes < 1
@@ -652,9 +747,10 @@ def archive_terminal_slice(paths, *, directory: str, before: float, max_entries:
     deadline = local_deadline if deadline is None else min(local_deadline, deadline)
     folder = paths.root / directory
     archive = paths.root / 'archive'
+    kept_enabled = directory == 'input_receipts' and kept_files.is_enabled(paths.root, scope='gateway')
     if time.monotonic() >= deadline:
         return result
-    if not folder.exists() and not archive.exists():
+    if not folder.exists() and not kept_enabled and not archive.exists():
         return {**result, 'complete': True}
     key = str(folder.absolute())
     with ExitStack() as guards:
@@ -691,6 +787,14 @@ def archive_terminal_slice(paths, *, directory: str, before: float, max_entries:
                 _close_scan(key)
             result['errors'].append({'name': _RUNTIME_LOCATOR, 'error_type': type(exc).__name__})
             return {**result, 'complete': True}
+        if kept_enabled:
+            _archive_kept_inputs_slice(
+                paths, cutoff=cutoff, max_entries=max_entries, max_bytes=max_bytes,
+                deadline=deadline, result=result,
+            )
+            if not result['complete'] or not folder.exists():
+                return result
+            result['complete'] = False
         if not folder.exists():
             return {**result, 'complete': True}
         # 逐层nofollow验证规范根，不能经目录链接把维护扩展到其它空间。
@@ -1491,28 +1595,48 @@ def _confirmed_consumed_input(payload, raw):
 
 def consumed_input_fallback_locked(paths, receipt):
     """调用方持原输入 T。未打包、写口让步和提交后中断都不能把首次时间改成重试时间。"""
+    from ..user_space import kept_files
     from .io import gateway_cleanup_deadline
+    from .owner_retention import lookup_sealed_receipt
 
     payload = receipt.to_dict()
     name = receipt.request_id + ".json"
-    raw = lookup_gateway_terminal_segment(paths, "input_receipts", name, deadline=gateway_cleanup_deadline())
+    deadline = gateway_cleanup_deadline()
+    raw = lookup_gateway_terminal_segment(paths, "input_receipts", name, deadline=deadline)
+    if raw is None:
+        raw = lookup_sealed_receipt(paths, f"input_receipts/{name}", deadline=deadline)
+    if raw is None:
+        monthly = _lookup_monthly_file(paths, "input_receipts", name, deadline=deadline)
+        if monthly is not None:
+            raw = read_bytes_beneath(
+                paths.root, monthly.relative_to(paths.root).parts,
+                max_bytes=_RuntimeScans.max_file_bytes, require_dir_fd=True,
+            )
     published = _confirmed_consumed_input(payload, raw) if raw is not None else None
     directory = paths.root / "input_receipts"
-    if not _present(directory):
-        if published is not None:
-            return True, published
-        # 未启用打包时，第一次消费可能还没有创建回执目录。沿用受信根下的私有目录入口。
-        ensure_private_dir(directory, canonical_root=paths.root)
-    hot = _snapshot(paths, _key("input_receipts", name))
-    if hot is None:
-        return published is not None, published
-    old = json.loads(hot.content)
+    hot_path = directory / name
+    if kept_files.active_ref(hot_path) is not None:
+        found = kept_files.read_with_stat(hot_path)
+        if found is None:
+            return published is not None, published
+        hot_content = found[0]
+    else:
+        if not _present(directory):
+            if published is not None:
+                return True, published
+            # 未启用打包时，第一次消费可能还没有创建回执目录。沿用受信根下的私有目录入口。
+            ensure_private_dir(directory, canonical_root=paths.root)
+        hot = _snapshot(paths, _key("input_receipts", name))
+        if hot is None:
+            return published is not None, published
+        hot_content = hot.content
+    old = json.loads(hot_content)
     if not isinstance(old, dict) or old.get("request_id") != receipt.request_id or (
             old.get("prepared_payload_digest") != receipt.prepared_payload_digest):
         raise DataCorruptionError("gateway_terminal_input_identity_changed")
     if old.get("state") == "consumed":
-        _confirmed_consumed_input(payload, hot.content)
-        if published is None or raw == hot.content:
+        _confirmed_consumed_input(payload, hot_content)
+        if published is None or raw == hot_content:
             return True, None
     return False, published
 
@@ -2111,58 +2235,6 @@ def _publish_cohort_replay(paths, db, pending, ready, isolated, result, *, now, 
 
 
 
-_KEPT_RETENTION_TARGETS = (
-    ("requests/terminal", "*.json"),
-    ("requests/done", "*.json"),
-    ("requests/done", "*.chunks.jsonl"),
-    ("requests/failed", "*.json"),
-    ("requests/failed", "*.chunks.jsonl"),
-    ("responses", "*.json"),
-    ("input_receipts", "*.json"),
-    ("projection_state/terminal_complete", "*.json"),
-)
-_KEPT_RETENTION_CURSORS: dict[str, tuple[int, str]] = {}
-
-
-def _purge_kept_gateway_retention_slice(
-    paths: GatewayPaths, *, cutoff_ns: int, max_entries: int, deadline: float,
-) -> tuple[int, bool]:
-    from ..user_space import kept_files
-
-    root_key = str(paths.root)
-    with _terminal_loose_roots_lock:
-        family_idx, after = _KEPT_RETENTION_CURSORS.get(root_key, (0, ""))
-    deleted = 0
-    remaining = max_entries
-    complete = False
-    while remaining > 0 and time.monotonic() < deadline:
-        if family_idx >= len(_KEPT_RETENTION_TARGETS):
-            family_idx, after = 0, ""
-            complete = True
-            break
-        rel_dir, pattern = _KEPT_RETENTION_TARGETS[family_idx]
-        count, next_after, reached_end = kept_files.delete_older_than(
-            paths.root / rel_dir,
-            cutoff_ns,
-            after=after,
-            limit=min(remaining, 64),
-            pattern=pattern,
-        )
-        deleted += count
-        remaining -= count
-        if reached_end:
-            family_idx += 1
-            after = ""
-        else:
-            after = next_after
-    if family_idx >= len(_KEPT_RETENTION_TARGETS):
-        family_idx, after = 0, ""
-        complete = True
-    with _terminal_loose_roots_lock:
-        _KEPT_RETENTION_CURSORS[root_key] = (family_idx, after)
-    return deleted, complete
-
-
 def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: int = 128, max_ms: int = 75,
                                           period: str = "day", max_bytes: int = 50 * 1024 * 1024,
                                           unlink_grace_seconds: float,
@@ -2196,19 +2268,11 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
     from ..user_space import kept_files
 
     if kept_files.is_enabled(paths.root, scope="gateway"):
-        deleted, complete = _purge_kept_gateway_retention_slice(
-            paths,
-            cutoff_ns=int((timestamp - _COHORT_RETENTION_SECONDS) * 1_000_000_000),
-            max_entries=max_entries,
-            deadline=deadline,
-        )
-        result["unlinked"] += deleted
-        result["scanned_entries"] += deleted
         has_loose = kept_files.has_archive(paths.root) or any(
             (paths.root / d).is_dir() for d in directories
         )
         if not has_loose:
-            result["complete"] = complete
+            result["complete"] = True
             return result
     try:
         with _segment_index(paths, write=True, deadline=deadline) as db, locked_json_path(

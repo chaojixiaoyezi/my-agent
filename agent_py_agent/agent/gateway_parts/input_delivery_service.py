@@ -961,7 +961,12 @@ def _commit_consumed_input_locked(paths, receipt):
 
     receipt_path = gateway_input_receipt_path(paths, receipt.request_id)
     if kept_files.active_ref(receipt_path) is not None:
-        write_json_file_atomic(receipt_path, receipt.to_dict(), durability="state", inbox_paths=paths)
+        settled, fallback = consumed_input_fallback_locked(paths, receipt)
+        payload = fallback if fallback is not None else receipt.to_dict()
+        if settled:
+            _return_inbox_after_receipt(receipt_path, payload, inbox_paths=paths)
+            return
+        write_json_file_atomic(receipt_path, payload, durability="state", inbox_paths=paths)
         return
     policy = gateway_terminal_packing_policy(paths, deadline=gateway_cleanup_deadline())
     failure = None
