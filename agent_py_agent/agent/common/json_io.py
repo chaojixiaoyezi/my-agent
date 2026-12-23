@@ -476,9 +476,8 @@ def private_text_file_matches(path: Path, content: str) -> bool:
     if info.st_size != len(expected):
         return False
     try:
-        with open(path, "rb") as handle:
-            return handle.read(len(expected) + 1) == expected
-    except OSError:
+        return _read_raw_file_bytes(path) == expected
+    except OSError:  # absent: unreadable or vanished target cannot match pending write
         return False
 
 

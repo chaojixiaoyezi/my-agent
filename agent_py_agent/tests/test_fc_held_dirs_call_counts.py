@@ -90,9 +90,15 @@ def test_warm_directory_beneath_skips_root_walk_and_keeps_concurrent_paging_isol
     rel_parts = target_dir.parts[1:]
     assert len(rel_parts) >= 12
 
-    # 首次打开从根逐级核对并入表。
-    first_fd = nofollow_fs.open_directory_beneath(anchor, rel_parts, require_dir_fd=True)
-    os.close(first_fd)
+    # 首次冷访问仅登记路径、不常驻句柄；第二次热访问入表后复用句柄。
+    cold_dir = tmp_path / "cold_once_only"
+    cold_dir.mkdir(mode=0o700)
+    os.close(nofollow_fs.open_directory_beneath(Path(cold_dir.anchor), cold_dir.parts[1:], require_dir_fd=True))
+    assert os.path.abspath(str(cold_dir)) not in nofollow_fs._HELD_DIRS
+
+    for _ in range(2):
+        os.close(nofollow_fs.open_directory_beneath(anchor, rel_parts, require_dir_fd=True))
+    assert os.path.abspath(str(target_dir)) in nofollow_fs._HELD_DIRS
 
     counter = _CallCounter(monkeypatch)
     _, counts = counter.measure(
@@ -129,6 +135,8 @@ def test_held_directory_detects_deletion_inode_replacement_and_ancestor_symlink_
     leaf_dir.mkdir(parents=True, mode=0o700)
     (leaf_dir / "t1.json").write_text('{"ok":1}', encoding="utf-8")
 
+    for _ in range(2):
+        os.close(nofollow_fs.open_directory_beneath(root, ("workspace", "conversations", "threads"), require_dir_fd=True))
     fd1 = nofollow_fs.open_directory_beneath(root, ("workspace", "conversations", "threads"), require_dir_fd=True)
     ino1 = os.fstat(fd1).st_ino
     os.close(fd1)
@@ -141,9 +149,10 @@ def test_held_directory_detects_deletion_inode_replacement_and_ancestor_symlink_
 
     # 2) 重建同名目录（新 inode）：能识别新目录并返回新 inode。
     leaf_dir.mkdir(mode=0o700)
-    fd2 = nofollow_fs.open_directory_beneath(root, ("workspace", "conversations", "threads"), require_dir_fd=True)
-    ino2 = os.fstat(fd2).st_ino
-    os.close(fd2)
+    for _ in range(2):
+        fd2 = nofollow_fs.open_directory_beneath(root, ("workspace", "conversations", "threads"), require_dir_fd=True)
+        ino2 = os.fstat(fd2).st_ino
+        os.close(fd2)
 
     # 3) 中间祖先改名并换成指向原目录的符号链接（末级 dev/ino 未变）：仍须重走完整核对并拒绝符号链接。
     moved_parent = parent.with_name("conversations-moved")
@@ -164,8 +173,9 @@ def test_path_lock_key_uses_parent_dev_ino_without_realpath_and_handles_aliases_
     alias_dir = tmp_path / f"alias_{owner_kind}"
     alias_dir.symlink_to(real_dir, target_is_directory=True)
 
-    # 先让真实目录进入持有表。
-    os.close(nofollow_fs.open_directory_beneath(Path(real_dir.anchor), real_dir.parts[1:], require_dir_fd=True))
+    # 先让真实目录经二次热访问进入持有表。
+    for _ in range(2):
+        os.close(nofollow_fs.open_directory_beneath(Path(real_dir.anchor), real_dir.parts[1:], require_dir_fd=True))
 
     resolve_calls: list[Path] = []
     orig_resolve = Path.resolve
@@ -222,7 +232,8 @@ def test_single_json_read_at_most_8_calls_and_locked_modify_at_most_16_calls(
     json_io.write_private_json_file_atomic(json_path, {"schema_version": 1, "count": 1, "owner": owner_kind})
 
     # 预热目录句柄与锁旁件（稳态单次读 / 单次加锁改）。
-    os.close(nofollow_fs.open_directory_beneath(Path(target_dir.anchor), target_dir.parts[1:], require_dir_fd=True))
+    for _ in range(2):
+        os.close(nofollow_fs.open_directory_beneath(Path(target_dir.anchor), target_dir.parts[1:], require_dir_fd=True))
     _ = gateway_io.read_json_snapshot(json_path)
     gateway_io.update_json_file_atomic(json_path, lambda d: {**d, "count": 2})
 
