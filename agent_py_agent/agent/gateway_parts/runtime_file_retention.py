@@ -906,14 +906,16 @@ def _archived_rows(paths):
         logger.warning("GATEWAY_SEGMENT_FRAMES_DAMAGED count=%s 归档里有读不懂的记录，已跳过，其余照常登记", damaged)
 
 
-def _set_aside_damaged_segment_index(paths, index, error):
+def _set_aside_damaged_segment_index(paths, index, error, *, force: bool = False) -> bool:
     """定位表坏了就改名留着，下一次打开按段文件重建；不然每个人的答复都卡在这一份表上。"""
     from .recovery_pending_index import _set_aside_damaged_projection, structurally_damaged
 
-    if structurally_damaged(error):
-        with (_projection_directory(index, read_only=True, require_private_directory=False) as (parent, _),
-              locked_json_path(index, blocking=False)):
-            _set_aside_damaged_projection(index, parent, _regular_identity(index, require_owner=True), error)
+    if not force and not structurally_damaged(error):
+        return False
+    with (_projection_directory(index, read_only=True, require_private_directory=False) as (parent, _),
+          locked_json_path(index, blocking=False)):
+        _set_aside_damaged_projection(index, parent, _regular_identity(index, require_owner=True), error)
+    return True
 
 
 class _GatewaySegHandle:
@@ -977,6 +979,7 @@ def _unlink_legacy_segment_index(index: Path) -> None:
 def _migrate_legacy_segment_index(paths: GatewayPaths) -> None:
     """单次 durable 事务把旧 archive/terminal-segments.sqlite3 迁入 gateway_state.sqlite3，提交后再删旧文件。"""
     from ..user_space import kept_files
+    from .recovery_pending_index import structurally_damaged
 
     index = paths.root / "archive" / _INDEX
     try:
@@ -985,8 +988,7 @@ def _migrate_legacy_segment_index(paths: GatewayPaths) -> None:
     except FileNotFoundError:
         return
     if st.st_size == 0:
-        _set_aside_damaged_segment_index(paths, index, ValueError("preexisting_empty_segment_index"))
-        _unlink_legacy_segment_index(index)
+        _set_aside_damaged_segment_index(paths, index, ValueError("preexisting_empty_segment_index"), force=True)
         return
     files_rows, tails_rows, scan_rows, policy_rows, cohort_rows = [], [], [], [], []
     try:
@@ -1005,8 +1007,9 @@ def _migrate_legacy_segment_index(paths: GatewayPaths) -> None:
             if "terminal_cohort" in tables:
                 cohort_rows = src.execute("SELECT name,completed_at,stream_only FROM terminal_cohort").fetchall()
     except sqlite3.DatabaseError as exc:
+        if not structurally_damaged(exc):
+            raise
         _set_aside_damaged_segment_index(paths, index, exc)
-        _unlink_legacy_segment_index(index)
         return
     with kept_files.transaction(paths.root, scope="gateway", durable=True) as db:
         for statement in _GW_SEG_SCHEMA:
@@ -1024,6 +1027,23 @@ def _migrate_legacy_segment_index(paths: GatewayPaths) -> None:
     _unlink_legacy_segment_index(index)
 
 
+def _segments_dir_stamp(paths: GatewayPaths) -> tuple | None:
+    folder = paths.root.joinpath(*_SEGMENTS)
+    try:
+        info = folder.lstat()
+    # absent: archive/segments 目录不存在，没有需要扫描的段文件。
+    except FileNotFoundError:
+        return None
+    entries = []
+    with os.scandir(folder) as it:
+        for entry in it:
+            if _SEGMENT.fullmatch(entry.name):
+                st = entry.stat(follow_symlinks=False)
+                entries.append((entry.name, st.st_size, st.st_mtime_ns))
+    entries.sort()
+    return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, tuple(entries))
+
+
 def _ensure_gw_seg_ready(paths: GatewayPaths) -> None:
     from ..user_space import kept_files
 
@@ -1039,19 +1059,33 @@ def _ensure_gw_seg_ready(paths: GatewayPaths) -> None:
             db.execute(statement)
         has_scan = db.execute("SELECT 1 FROM gw_seg_scan WHERE id=1").fetchone() is not None
         has_files = db.execute("SELECT 1 FROM gw_seg_files LIMIT 1").fetchone() is not None
-        if not has_scan:
-            seed_after = None
-            if not has_files and _present(paths.root / "archive" / "segments"):
-                seed_after = ""  # 重新登记过的终态也要重新排进保留期清理
-                restored = db.executemany(
-                    "INSERT OR REPLACE INTO gw_seg_files VALUES(?,?,?,?,?,?,?,?,?)", _archived_rows(paths)
-                ).rowcount
-                logger.warning(
-                    "GATEWAY_SEGMENT_INDEX_REBUILT path=%s records=%s",
-                    kept_files.db_path_for_root(paths.root, "gateway"),
-                    max(restored, 0),
-                )
-            db.execute("INSERT OR IGNORE INTO gw_seg_scan VALUES(1,?)", (json.dumps({"seed_after": seed_after}),))
+        if not has_scan and (has_files or not _present(paths.root / "archive" / "segments")):
+            db.execute("INSERT OR IGNORE INTO gw_seg_scan VALUES(1,?)", (json.dumps({"seed_after": None}),))
+            has_scan = True
+    if not has_scan:
+        # 扫段文件并攒齐待插行全部在写事务外完成，避免持网关写锁做磁盘 IO。
+        while True:
+            before_stamp = _segments_dir_stamp(paths)
+            rows = list(_archived_rows(paths)) if before_stamp is not None else []
+            if _segments_dir_stamp(paths) != before_stamp:
+                continue
+            with kept_files.transaction(paths.root, scope="gateway", durable=True) as db:
+                if db.execute("SELECT 1 FROM gw_seg_scan WHERE id=1").fetchone() is not None:
+                    break
+                if _segments_dir_stamp(paths) != before_stamp:
+                    continue
+                restored = 0
+                if rows:
+                    restored = db.executemany(
+                        "INSERT OR REPLACE INTO gw_seg_files VALUES(?,?,?,?,?,?,?,?,?)", rows
+                    ).rowcount
+                db.execute("INSERT OR IGNORE INTO gw_seg_scan VALUES(1,?)", (json.dumps({"seed_after": ""}),))
+            logger.warning(
+                "GATEWAY_SEGMENT_INDEX_REBUILT path=%s records=%s",
+                kept_files.db_path_for_root(paths.root, "gateway"),
+                max(restored, 0),
+            )
+            break
     with _terminal_loose_roots_lock:
         _GW_SEG_READY_ROOTS.add(root_key)
 
