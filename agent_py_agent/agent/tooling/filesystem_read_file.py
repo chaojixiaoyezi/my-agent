@@ -2,6 +2,8 @@
 # 模块用途: 安全读取有界正文，准确区分完整文件、局部行和半行截断。
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -141,13 +143,103 @@ def execute_read_file(tool, params: dict[str, Any], max_chars: int) -> ToolHandl
     return outcome
 
 
+class _InMemoryTextSnapshot:
+    """数据库保管文本的内存快照视图，复用 read_file 的行/字符分页与脱敏链路。"""
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+        self.total_chars = len(text)
+        self.total_lines = len(text.splitlines()) if text else 0
+
+    def open(self) -> TextIO:
+        return io.StringIO(self._text)
+
+    def read(self, offset: int, limit: int) -> str:
+        return self._text[offset: offset + limit]
+
+    def check_current(self) -> None:
+        return None
+
+
+class _KeptSnapshotToolProxy:
+    """仅向 _stream_numbered_result / _char_window_file_result 提供保管行快照。"""
+
+    def __init__(self, tool: Any, snapshot: _InMemoryTextSnapshot) -> None:
+        self._tool = tool
+        self.snapshot_provider = lambda _target: snapshot
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._tool, name)
+
+
+def _read_kept_file_bytes(target: Path) -> tuple[bytes, str] | None:
+    from ..user_space import kept_files
+    from ..user_space.kept_file_families import resolve_kept_path
+    from ..user_space.turn_file_pack import _read_kept_turn_file
+
+    turn_hit = _read_kept_turn_file(target)
+    if turn_hit is not None:
+        digest = hashlib.sha256(turn_hit.data).hexdigest()[:16]
+        return turn_hit.data, f"kept:{turn_hit.mtime_ns}:{len(turn_hit.data)}:{digest}"
+    ref = resolve_kept_path(target)
+    if ref is not None and kept_files.is_family_marked(ref.root, ref.family):
+        hit = kept_files.read_with_stat(target)
+        if hit is not None:
+            data, st = hit
+            digest = hashlib.sha256(data).hexdigest()[:16]
+            return data, f"kept:{st.st_mtime_ns}:{len(data)}:{digest}"
+    return None
+
+
+def _execute_kept_file_request(request: ReadFileRequest, raw: bytes, version: str) -> ToolHandlerOutcome:
+    if isinstance(checkpoint := request.params.get("checkpoint"), dict):
+        return _cursor_source_changed(
+            "read_file", _CursorSourceChanged("source_unavailable", _checkpoint_last_line(checkpoint)),
+        )
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return _non_text_file_result()
+    snapshot = _InMemoryTextSnapshot(text)
+    proxied = ReadFileRequest(
+        tool=_KeptSnapshotToolProxy(request.tool, snapshot),
+        params=request.params,
+        max_chars=request.max_chars,
+        raw_path=request.raw_path,
+        target=request.target,
+    )
+    if _has_char_window_params(proxied.params):
+        outcome = _char_window_file_result(CharWindowFileRequest(
+            tool=proxied.tool,
+            target=proxied.target,
+            params=proxied.params,
+            default_max_chars=proxied.max_chars,
+        ))
+    else:
+        try:
+            outcome = _stream_numbered_result(proxied)
+        except ValueError as exc:
+            outcome = ToolHandlerOutcome("read_file", False, str(exc), error_code="TOOL_INVALID_ARGUMENTS")
+    if outcome.ok:
+        outcome.result_envelope["file_version"] = version
+        outcome.output += f"\nfile_version={version}"
+    return outcome
+
+
 # LLM: read_file may expose the exact host-generated child handoff report, but every other
 # internal agent status ref remains blocked and must route through the typed lifecycle surface.
 # 函数用途: 完成路径检查和安全分流后读取文件；只对精确 final_report 交接件开放内部目录例外。
 def _execute_read_file_request(request: ReadFileRequest) -> ToolHandlerOutcome:
     target = request.target
     redirected_from = ""
+    if target.name.startswith("latest_context_bundle"):
+        kept_latest = _read_kept_file_bytes(target)
+        if kept_latest is not None:
+            return _execute_kept_file_request(request, kept_latest[0], kept_latest[1])
     if not target.exists():
+        kept_hit = _read_kept_file_bytes(target)
+        if kept_hit is not None:
+            return _execute_kept_file_request(request, kept_hit[0], kept_hit[1])
         canonical = _canonical_agent_final_report_target(target)
         if canonical is not None:
             try:
