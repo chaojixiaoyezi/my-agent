@@ -28,9 +28,11 @@ import threading
 import time
 import traceback
 from collections.abc import Callable
+from concurrent.futures import wait
 from contextlib import ExitStack
 from contextvars import copy_context
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 
 from ..agent.auth.configuration import (
@@ -41,7 +43,9 @@ from ..agent.auth.configuration import (
     build_gateway_auth_middleware as _build_gateway_auth_middleware,
 )
 from ..agent.common.startup_checkpoint import startup_checkpoint
+from ..agent.concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ..agent.conversation.background_shutdown import SHUTDOWN_WAIT_SECONDS
+from ..agent.conversation.killed_turns import resume_killed_background_turns
 from ..agent.gateway_parts import (
     GatewayPaths,
     gateway_paths,
@@ -404,6 +408,8 @@ def _recover_gateway_stale_attempts(agent: object) -> dict[str, object]:
         return {"run_ids": [], "count": 0, "error": None, "unidentified": []}
     try:
         run_ids = [str(item) for item in (recover() or []) if str(item)]
+        if run_ids:
+            resume_killed_background_turns(agent, run_ids)
     except Exception as exc:  # noqa: BLE001 Gateway 仍需启动并暴露结构化恢复错误
         return {
             "run_ids": [],
@@ -1137,6 +1143,19 @@ def _cmd_gateway_run_cleanup(request: GatewayRunCleanupRequest) -> dict[str, obj
     return report
 
 
+# 某个用户的目录不响应时，写进去的调用自己回不来，传给它的期限也拦不住；让它占一条守护线程，停止照常走完。
+# 函数用途: 同时做几步写在用户目录里的可选收尾，最多等到停机期限；没回来的那一步交还 None。
+def _closeout_in_owner_homes(deadline: float, steps: tuple[Callable[[], object], ...]) -> list[object]:
+    pool = DurableDaemonThreadPoolExecutor(max_workers=len(steps), thread_name_prefix="gateway-closeout")
+    running = [pool.submit(copy_context().run, step) for step in steps]
+    pool.shutdown(wait=False)
+    # 期限已经用完时各步自己会跳过，仍留一次轮询的时间收它们的结果。
+    late = wait(running, max(_RESTART_POLL_SECONDS, deadline - time.monotonic())).not_done
+    if late:
+        logging.getLogger(__name__).warning("GATEWAY_CLOSEOUT_LATE steps=%s next_action=check the folders of the users", len(late))
+    return [None if step in late else step.result() for step in running]
+
+
 def _finish_deferred_http_stop(request: GatewayRunCleanupRequest, host_stop: _GatewayHostStop) -> None:
     worker = host_stop.pending_http_stop
     if worker is not None:
@@ -1215,9 +1234,8 @@ def _finish_gateway_run_cleanup(
     elif natural_drain:
         # 业务结算与失败证据不依赖诊断。可选工作共用剩余时间，不为每个 owner 重新授时。
         with gateway_terminal_cleanup_scope(deadline=host_stop.cleanup_deadline):
-            host_shutdown_executors = _mark_host_shutdown_executors()
-            surviving_background_sessions = _record_surviving_background_sessions(request)
-            _flush_decision_reach_counts()
+            host_shutdown_executors, surviving_background_sessions, _ = _closeout_in_owner_homes(host_stop.cleanup_deadline, (
+                _mark_host_shutdown_executors, partial(_record_surviving_background_sessions, request), _flush_decision_reach_counts))
     else:
         host_shutdown_executors = _mark_host_shutdown_executors()
         surviving_background_sessions = _record_surviving_background_sessions(request)

@@ -240,6 +240,39 @@ def test_live_background_future_respects_small_configured_shutdown_budget(tmp_pa
     settle.assert_not_called()
 
 
+@pytest.mark.parametrize("hanging", ["_mark_host_shutdown_executors", "_record_surviving_background_sessions",
+                                     "_flush_decision_reach_counts"])
+def test_a_user_folder_that_does_not_answer_does_not_hold_the_stop(tmp_path, monkeypatch, caplog, hanging):
+    stop, answers = process._GatewayHostStop(), Event()
+    context = SimpleNamespace(
+        agent=SimpleNamespace(config=SimpleNamespace(gateway_stop_timeout=1)),
+        paths=gateway_paths_from_root(tmp_path), process_started_at=0, process_identity={},
+        background_shutdown=background_shutdown.BackgroundShutdown(),
+    )
+    thread = _Thread(_Clock())
+    request = GatewayRunCleanupRequest(context, 123, stop, thread, thread, thread, None)
+    for name in ("_cancel_active_decisions", "_write_gateway_heartbeat", "_settle_interrupted_model_calls"):
+        monkeypatch.setattr(process, name, Mock(return_value=0))
+    done = []
+    for name in ("_mark_host_shutdown_executors", "_record_surviving_background_sessions", "_flush_decision_reach_counts"):
+        def step(*_request, name=name):
+            if name == hanging:
+                answers.wait(60)
+            done.append(name)
+            return 3
+        monkeypatch.setattr(process, name, step)
+    began = time.monotonic()
+    try:
+        report = process._cmd_gateway_run_cleanup(request)
+        took = time.monotonic() - began
+    finally:
+        answers.set()
+    assert took < 1 and report["drain_complete"] is True, report
+    assert hanging not in done[:2] and len(done) >= 2 and "GATEWAY_CLOSEOUT_LATE steps=1" in caplog.text
+    assert report["host_shutdown_executors"] == (None if hanging == "_mark_host_shutdown_executors" else 3)
+    assert report["surviving_background_sessions"] == (None if hanging == "_record_surviving_background_sessions" else 3)
+
+
 @pytest.mark.parametrize("owner", _OWNER_KEYS)
 def test_host_drain_allows_curator_slice_to_finish_after_local_wait(tmp_path, monkeypatch, owner):
     clock = _Clock()
