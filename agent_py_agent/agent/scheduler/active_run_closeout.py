@@ -740,6 +740,7 @@ class RoundSupervision:
         from ..conversation.store_wake_publication import (
             WakeRootCoveragePending,
             advance_root_wake_index_report,
+            wake_responsibility_source_path,
         )
         # 同页先核实到期的执行身份，再决定是否放行补跑或聚合通知。
         changed = False
@@ -773,7 +774,9 @@ class RoundSupervision:
                                     wake_error = exc
                                     _LOG.info('SCHEDULER_OWNER_WAKE_COVERAGE_DEFERRED reason=%s', exc)
                                     if isinstance(exc, OSError) and exc.errno == errno.EIO:
-                                        self._notice_unattributed_wake(exc.filename or storage.wake_queue_dir)
+                                        self._notice_unattributed_wake(
+                                            exc.filename or wake_responsibility_source_path(storage)
+                                        )
                                 else:
                                     if wake_index.can_observe_roots and (unattributed := wake_index.unattributed_fault()):
                                         self._notice_unattributed_wake(unattributed.path)

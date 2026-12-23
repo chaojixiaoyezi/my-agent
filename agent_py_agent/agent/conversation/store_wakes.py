@@ -93,6 +93,18 @@ def _kept_db_family_stamp(db_path: Path) -> tuple[tuple[int, int, int, int, int]
     return tuple(entries)
 
 
+def _kept_stamp_data_same(
+    left: tuple[tuple[int, int, int, int, int] | None, ...] | None,
+    right: tuple[tuple[int, int, int, int, int] | None, ...] | None,
+) -> bool:
+    if left is None or right is None or len(left) != len(right):
+        return False
+    return all(
+        (a is None and b is None) or (a is not None and b is not None and a[:4] == b[:4])
+        for a, b in zip(left, right)
+    )
+
+
 def _kept_stamp_trustworthy(stamp: tuple[tuple[int, int, int, int, int] | None, ...] | None) -> bool:
     if stamp is None:
         return False
@@ -472,7 +484,7 @@ class WakeStore:
             storage, find_pending_path=self._find_path, mark_observations_handled=mark_observations_handled,
         )
 
-    def planning_revision(self) -> int:
+    def planning_revision(self, *, db_stamp: Any = ...) -> int:
         from ..runtime_db.schema import parked_runtime_connection_reuse
         from ..user_space.kept_file_families import resolve_kept_dir_ref
 
@@ -483,9 +495,9 @@ class WakeStore:
             return base
         kept = _kept_files()
         db_path = kept.db_path_for_root(dir_ref.root, "user")
-        stamp = _kept_db_family_stamp(db_path)
+        stamp = _kept_db_family_stamp(db_path) if db_stamp is ... else db_stamp
         saved = self._kept_planning_state
-        if saved is not None and saved[1] == base and stamp is not None and saved[0] == stamp:
+        if saved is not None and saved[1] == base and _kept_stamp_data_same(saved[0], stamp):
             return base + saved[2]
         if stamp == (None, None, None) and not kept.is_writable_process():
             return base
@@ -494,7 +506,7 @@ class WakeStore:
             normal_tok = kept.change_token(self.storage.wake_queue_dir / "normal") or 0
         changes = urgent_tok + normal_tok
         after = _kept_db_family_stamp(db_path)
-        if after == stamp and _kept_stamp_trustworthy(after):
+        if _kept_stamp_data_same(stamp, after) and _kept_stamp_trustworthy(after):
             assert after is not None
             self._kept_planning_state = (after, base, changes)
         else:
@@ -552,21 +564,60 @@ class WakeStore:
             "metadata": wake_request.get("metadata") or {},
         }
         signal = _wake_signal(thread.thread_id, now(wake_request.get("now")), kwargs)
+        obs_db_scope: tuple[Path, str] | None = None
         try:
             if signal.dedupe_key:
+                from .observation_index import resolve_conv_db_scope
+
+                obs_db_scope = resolve_conv_db_scope(self.storage.root)
                 linked, selected = publish_deduped(
                     self.storage, signal, observation=observation,
                     retain_handled=wake_request.get("retain_handled", False),
                 )
                 assert linked is not None
             else:
-                selected = self._write_new(signal)
-                linked = replace(observation, wake_signal_id=selected.wake_signal_id)
-                # 私有追加：0600/0700，存量宽权限观察账本下次写入即收紧；内容逐字节不变。
-                append_private_jsonl_records(self.storage.observation_path(thread_id), [linked.to_dict()], sort_keys=True)
+                from .observation_index import (
+                    ensure_storage_obs_db_active,
+                    insert_observation_in_tx,
+                    mark_obs_direct_db_write,
+                    note_conv_db_mutation,
+                )
+                from .store_observations import _in_process_observation_guard
+
+                kept = _kept_files()
+                wake_path = self.storage.wake_signal_path(signal)
+                ref = kept.active_ref(wake_path)
+                obs_db_scope = ensure_storage_obs_db_active(self.storage) if ref is not None else None
+                if ref is not None and obs_db_scope is not None:
+                    linked_candidate = replace(observation, wake_signal_id=signal.wake_signal_id)
+                    obs_path = self.storage.observation_path(thread_id)
+                    with (
+                        signal_responsibility_guard(self.storage, signal),
+                        _in_process_observation_guard(obs_path),
+                        kept.transaction(ref.root, scope="user", durable=True) as conn,
+                    ):
+                        register_task_locator(self.storage, signal)
+                        with changing(wake_path):
+                            write_json_file_atomic(wake_path, signal.to_dict())
+                        linked = insert_observation_in_tx(conn, obs_db_scope[0], obs_db_scope[1], linked_candidate)
+                    selected = signal
+                    mark_obs_direct_db_write(*obs_db_scope)
+                    note_conv_db_mutation(*obs_db_scope)
+                    from ..local_storage.owner_read_index import note_pending_projection_dirty
+
+                    note_pending_projection_dirty(self.storage.root, "schedule")
+                else:
+                    selected = self._write_new(signal)
+                    linked = replace(observation, wake_signal_id=selected.wake_signal_id)
+                    # 私有追加：0600/0700，存量宽权限观察账本下次写入即收紧；内容逐字节不变。
+                    append_private_jsonl_records(self.storage.observation_path(thread_id), [linked.to_dict()], sort_keys=True)
         finally:
             bump_planning_dir_revision(self.storage.wake_queue_dir)
             bump_planning_dir_revision(self.storage.observations_dir)
+            if obs_db_scope is not None:
+                from .observation_index import sync_obs_ingested_plan_rev
+
+                sync_obs_ingested_plan_rev(obs_db_scope[0], obs_db_scope[1], self.storage.observations_dir)
         self._update_thread_atomic(
             thread.thread_id,
             lambda latest: replace(latest, updated_at=max(latest.updated_at, linked.observed_at)),

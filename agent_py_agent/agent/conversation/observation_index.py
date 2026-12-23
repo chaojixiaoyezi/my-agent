@@ -48,6 +48,32 @@ from .projection_sqlite import close_failed_factory, readonly_rows
 # 每个会话库最近一次本进程改动的标记：改一次换一个新对象，写一个字典项本身就是原子的，不需要锁。
 _LOCAL_CONV_MUTATION_MARKS: dict[str, object] = {}
 _NO_OBS_ARCHIVE_SCOPES: set[str] = set()
+_LAST_INGESTED_OBS_PLAN_REVS: dict[str, int] = {}
+_EXPECT_NEXT_OBS_PLAN_BUMP: set[str] = set()
+_OBS_CLOSE_HOOK_REGISTERED = False
+
+
+def _ensure_obs_close_hook() -> None:
+    global _OBS_CLOSE_HOOK_REGISTERED
+    if not _OBS_CLOSE_HOOK_REGISTERED:
+        _OBS_CLOSE_HOOK_REGISTERED = True
+        kept_files.register_close_hook(_on_obs_kept_close)
+
+
+def _on_obs_kept_close(root: Path | None) -> None:
+    if root is None:
+        _LAST_INGESTED_OBS_PLAN_REVS.clear()
+        _EXPECT_NEXT_OBS_PLAN_BUMP.clear()
+        _NO_OBS_ARCHIVE_SCOPES.clear()
+        return
+    fam_prefix = f"user:{root}:"
+    for key in [k for k in _LAST_INGESTED_OBS_PLAN_REVS if k.startswith(fam_prefix)]:
+        _LAST_INGESTED_OBS_PLAN_REVS.pop(key, None)
+    for key in [k for k in _EXPECT_NEXT_OBS_PLAN_BUMP if k.startswith(fam_prefix)]:
+        _EXPECT_NEXT_OBS_PLAN_BUMP.discard(key)
+    scope_prefix = f"{root}:"
+    for key in [k for k in _NO_OBS_ARCHIVE_SCOPES if k.startswith(scope_prefix)]:
+        _NO_OBS_ARCHIVE_SCOPES.discard(key)
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,9 +150,121 @@ def is_conv_table_marked(owner_root: Path, marker_name: str) -> bool:
 
 
 def mark_conv_table_cached(owner_root: Path, marker_name: str) -> None:
+    _ensure_obs_close_hook()
     fam_key = f"user:{owner_root}:{marker_name}"
     kept_files._ENABLED_FAMILIES.add(fam_key)
     kept_files._ENABLED_ROOTS[f"user:{owner_root}"] = str(kept_files.db_path_for_root(owner_root, "user"))
+
+
+def query_conv_table_changes(owner_root: Path, marker_name: str) -> int:
+    db_path = kept_files.db_path_for_root(owner_root, "user")
+    if not os.path.exists(db_path):
+        return 0
+    with kept_files._borrow_read_connection(owner_root, "user", writable_hint=False) as conn:
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_families' LIMIT 1"
+        ).fetchone() is None:
+            return 0
+        row = conn.execute(
+            "SELECT changes FROM kept_families WHERE family=? AND enabled=1",
+            (marker_name,),
+        ).fetchone()
+    return int(row[0]) if row is not None else 0
+
+
+def mark_obs_direct_db_write(owner_root: Path, conv_scope: str) -> None:
+    _ensure_obs_close_hook()
+    marker = observations_table_marker(conv_scope)
+    fam_key = f"user:{owner_root}:{marker}"
+    _EXPECT_NEXT_OBS_PLAN_BUMP.add(fam_key)
+
+
+def sync_obs_ingested_plan_rev(owner_root: Path, conv_scope: str, obs_dir: Path) -> None:
+    _ensure_obs_close_hook()
+    marker = observations_table_marker(conv_scope)
+    fam_key = f"user:{owner_root}:{marker}"
+    if fam_key in kept_files._CHECKED_LEGACY_FAMILIES:
+        _LAST_INGESTED_OBS_PLAN_REVS[fam_key] = _current_obs_planning_rev(obs_dir)
+        _EXPECT_NEXT_OBS_PLAN_BUMP.discard(fam_key)
+
+
+def insert_observation_in_tx(
+    conn: sqlite3.Connection,
+    owner_root: Path,
+    conv_scope: str,
+    event: ObservationEvent,
+    *,
+    allow_existing_identical: bool = False,
+) -> ObservationEvent:
+    from ..runtime_errors import DataCorruptionError
+
+    if allow_existing_identical:
+        existing_row = conn.execute(
+            "SELECT is_corrupt, event_json FROM conversation_observations "
+            "WHERE conv_scope=? AND observation_id=? LIMIT 1",
+            (conv_scope, event.observation_id),
+        ).fetchone()
+        if existing_row is not None:
+            if int(existing_row[0]) != 0:
+                raise DataCorruptionError(
+                    "wake publication observation conflicts with frozen content",
+                    record_family="conversation.observations",
+                    invariant="frozen_observation_content",
+                    record_key=f"observation:{event.observation_id}",
+                )
+            existing_ev = ObservationEvent.from_dict(json.loads(str(existing_row[1])))
+            if replace(existing_ev, handled_at=0.0).to_dict() != replace(event, handled_at=0.0).to_dict():
+                raise DataCorruptionError(
+                    "wake publication observation conflicts with frozen content",
+                    record_family="conversation.observations",
+                    invariant="frozen_observation_content",
+                    record_key=f"observation:{event.observation_id}",
+                )
+            return existing_ev
+
+    ack_row = conn.execute(
+        "SELECT handled_at FROM conversation_observation_acks WHERE conv_scope=? AND observation_id=?",
+        (conv_scope, event.observation_id),
+    ).fetchone()
+    eff_handled = (
+        float(ack_row[0])
+        if ack_row is not None and float(ack_row[0]) > 0
+        else float(event.handled_at or 0.0)
+    )
+    if eff_handled > 0 and (ack_row is None or float(ack_row[0]) <= 0):
+        conn.execute(
+            """INSERT INTO conversation_observation_acks(conv_scope, observation_id, handled_at)
+               VALUES (?, ?, ?)
+               ON CONFLICT(conv_scope, observation_id) DO UPDATE SET
+                   handled_at = excluded.handled_at
+               WHERE conversation_observation_acks.handled_at <= 0""",
+            (conv_scope, event.observation_id, eff_handled),
+        )
+    stored_event = replace(event, handled_at=eff_handled) if eff_handled != event.handled_at else event
+    needs_main = int(bool(stored_event.requires_main_agent or stored_event.requires_llm_report))
+    ej = json.dumps(stored_event.to_dict(), ensure_ascii=False, sort_keys=True)
+    conn.execute(
+        """INSERT INTO conversation_observations(
+               conv_scope, observation_id, thread_id, needs_main,
+               observed_at, handled_at, wake_signal_id, is_corrupt, event_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)""",
+        (
+            conv_scope,
+            stored_event.observation_id,
+            stored_event.thread_id,
+            needs_main,
+            float(stored_event.observed_at or 0.0),
+            eff_handled,
+            str(stored_event.wake_signal_id or ""),
+            ej,
+        ),
+    )
+    kept_files._bump_family_changes_in_tx(conn, observations_table_marker(conv_scope))
+    return stored_event
+
+
+def ensure_storage_obs_db_active(storage) -> tuple[Path, str] | None:
+    return ObservationIndex(storage).ensure_obs_db_active()
 
 
 def unlink_sqlite_family_quietly(db_path: Path) -> None:
@@ -489,10 +627,14 @@ def _real_dir_stamp(path: Path) -> tuple[bool, tuple[int, int, int, int] | None]
     return True, (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
 
 
+def _file_unlink_snapshot(info: os.stat_result) -> tuple[int, int, int, int]:
+    return int(info.st_dev), int(info.st_ino), int(info.st_size), int(info.st_mtime_ns)
+
+
 # LLM: 不依赖普通 open 的跟随链接行为，打开后再次核对同一 inode。
 # 函数用途: 打开只读来源并关闭异常出口的 FD。
 @contextmanager
-def _reader(path):
+def _reader(path, snapshots: dict[Path, tuple[int, int, int, int]] | None = None):
     expected = _identity(path)
     if expected is None:
         raise FileNotFoundError(path)
@@ -504,8 +646,18 @@ def _reader(path):
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                 or actual[:2] != expected[:2] or actual[2] < expected[2]):
             raise ObservationIndexError("observation source changed while opening")
+        if snapshots is not None:
+            snapshots[path] = _file_unlink_snapshot(info)
         with os.fdopen(fd, "rb", closefd=False) as handle:
             yield handle
+            if snapshots is not None:
+                end_info = os.fstat(fd)
+                snapshots[path] = (
+                    int(end_info.st_dev),
+                    int(end_info.st_ino),
+                    int(handle.tell()),
+                    int(end_info.st_mtime_ns),
+                )
     finally:
         os.close(fd)
 
@@ -540,19 +692,36 @@ class ObservationIndex:
             return True
         return False
 
+    def is_runtime_db_backed(self) -> bool:
+        if type(self) is not ObservationIndex or self._obs_db_scope is None:
+            return False
+        owner_root, conv_scope = self._obs_db_scope
+        if kept_files.is_writable_process():
+            return True
+        return is_conv_table_marked(owner_root, observations_table_marker(conv_scope))
+
     def ensure_obs_db_active(self, *, _crash_hook=None) -> tuple[Path, str] | None:
         if type(self) is not ObservationIndex or self._obs_db_scope is None:
             return None
+        _ensure_obs_close_hook()
         owner_root, conv_scope = self._obs_db_scope
         marker = observations_table_marker(conv_scope)
         fam_key = f"user:{owner_root}:{marker}"
         if fam_key in kept_files._ENABLED_FAMILIES or is_conv_table_marked(owner_root, marker):
             if kept_files.is_writable_process():
                 plan_rev = _current_obs_planning_rev(self.storage.observations_dir)
-                if self._expect_next_plan_bump and fam_key in kept_files._CHECKED_LEGACY_FAMILIES:
+                if (
+                    (self._expect_next_plan_bump or fam_key in _EXPECT_NEXT_OBS_PLAN_BUMP)
+                    and fam_key in kept_files._CHECKED_LEGACY_FAMILIES
+                ):
                     self._last_ingested_plan_rev = plan_rev
                     self._expect_next_plan_bump = False
-                elif fam_key not in kept_files._CHECKED_LEGACY_FAMILIES or plan_rev != self._last_ingested_plan_rev:
+                    _LAST_INGESTED_OBS_PLAN_REVS[fam_key] = plan_rev
+                    _EXPECT_NEXT_OBS_PLAN_BUMP.discard(fam_key)
+                elif (
+                    fam_key not in kept_files._CHECKED_LEGACY_FAMILIES
+                    or plan_rev != _LAST_INGESTED_OBS_PLAN_REVS.get(fam_key, self._last_ingested_plan_rev)
+                ):
                     self._reconcile_legacy_obs_files(owner_root, conv_scope, plan_rev=plan_rev)
             return self._obs_db_scope
         if not kept_files.is_writable_process():
@@ -560,11 +729,13 @@ class ObservationIndex:
         self.switch_obs_to_runtime_db(_crash_hook=_crash_hook)
         return self._obs_db_scope
 
-    def _collect_legacy_obs_acks(self) -> list[tuple[str, float]]:
+    def _collect_legacy_obs_acks(
+        self, snapshots: dict[Path, tuple[int, int, int, int]] | None = None,
+    ) -> list[tuple[str, float]]:
         pairs: list[tuple[str, float]] = []
         legacy_map_path = self.storage.observation_handled_path
         if _identity(legacy_map_path) is not None:
-            with _reader(legacy_map_path) as handle:
+            with _reader(legacy_map_path, snapshots) as handle:
                 raw_map = json.loads(handle.read().decode("utf-8"))
             if isinstance(raw_map, dict):
                 for key, val in raw_map.items():
@@ -573,7 +744,7 @@ class ObservationIndex:
                     if oid and math.isfinite(ts) and ts > 0:
                         pairs.append((oid, ts))
         if _identity(self.journal_path) is not None:
-            with _reader(self.journal_path) as handle:
+            with _reader(self.journal_path, snapshots) as handle:
                 while raw := handle.readline(_ACK_READ_BYTES + 1):
                     if len(raw) > _ACK_READ_BYTES or not raw.endswith(b"\n"):
                         raise ObservationIndexError("observation ack journal has an incomplete or oversized record")
@@ -611,6 +782,8 @@ class ObservationIndex:
         conv_scope: str,
         ack_pairs: list[tuple[str, float]],
         obs_files: list[Path],
+        *,
+        snapshots: dict[Path, tuple[int, int, int, int]] | None = None,
     ) -> int:
         changed = 0
         for oid, ts in ack_pairs:
@@ -634,7 +807,7 @@ class ObservationIndex:
             if _identity(opath) is None:
                 continue
             thread_fallback = opath.stem
-            with _reader(opath) as handle:
+            with _reader(opath, snapshots) as handle:
                 start = handle.tell()
                 while raw := handle.readline():
                     cur_offset = start
@@ -710,24 +883,43 @@ class ObservationIndex:
                         changed += 1
         return changed
 
-    def _unlink_legacy_obs_artifacts(self, obs_files: list[Path]) -> None:
-        for opath in obs_files:
-            kept_files._unlink_legacy_file_and_lock(opath)
-        kept_files._unlink_legacy_file_and_lock(self.journal_path)
-        kept_files._unlink_legacy_file_and_lock(self.storage.observation_handled_path)
+    def _unlink_legacy_obs_artifacts(
+        self,
+        obs_files: list[Path],
+        snapshots: dict[Path, tuple[int, int, int, int]] | None = None,
+    ) -> bool:
+        all_unlinked = True
+        candidates = (*obs_files, self.journal_path, self.storage.observation_handled_path)
+        for artifact in candidates:
+            try:
+                cur = artifact.lstat()
+            except FileNotFoundError:  # absent: legacy observation artifact does not exist or already unlinked
+                continue
+            if not stat.S_ISREG(cur.st_mode):
+                all_unlinked = False
+                continue
+            if snapshots is not None:
+                expected = snapshots.get(artifact)
+                if expected is None or _file_unlink_snapshot(cur) != expected:
+                    all_unlinked = False
+                    continue
+            kept_files._unlink_legacy_file_and_lock(artifact)
         unlink_sqlite_family_quietly(self.path)
+        return all_unlinked
 
     def switch_obs_to_runtime_db(self, *, _crash_hook=None) -> dict[str, int]:
         if self._obs_db_scope is None:
             return {"imported": 0}
         from ..user_space.kept_file_families import FAMILIES
 
+        _ensure_obs_close_hook()
         owner_root, conv_scope = self._obs_db_scope
         marker = observations_table_marker(conv_scope)
         fam_key = f"user:{owner_root}:{marker}"
         already_marked = False
         imported = 0
         obs_files: list[Path] = []
+        snapshots: dict[Path, tuple[int, int, int, int]] = {}
         try:
             with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
                 row = conn.execute(
@@ -737,9 +929,12 @@ class ObservationIndex:
                 if row is not None and int(row[0]) == 1:
                     already_marked = True
                 else:
-                    ack_pairs = self._collect_legacy_obs_acks()
+                    snapshots.clear()
+                    ack_pairs = self._collect_legacy_obs_acks(snapshots)
                     obs_files = self._collect_legacy_obs_files()
-                    imported = self._import_legacy_obs_in_tx(conn, conv_scope, ack_pairs, obs_files)
+                    imported = self._import_legacy_obs_in_tx(
+                        conn, conv_scope, ack_pairs, obs_files, snapshots=snapshots,
+                    )
                     if _crash_hook is not None:
                         _crash_hook("after_import")
                     conn.execute(
@@ -755,38 +950,49 @@ class ObservationIndex:
 
         mark_conv_table_cached(owner_root, marker)
         self.has_no_legacy_obs_archive(owner_root, conv_scope)
-        self._last_ingested_plan_rev = _current_obs_planning_rev(self.storage.observations_dir)
+        plan_rev = _current_obs_planning_rev(self.storage.observations_dir)
+        self._last_ingested_plan_rev = plan_rev
         self._expect_next_plan_bump = False
         note_conv_db_mutation(owner_root, conv_scope)
         if already_marked:
             if fam_key not in kept_files._CHECKED_LEGACY_FAMILIES:
-                self._reconcile_legacy_obs_files(owner_root, conv_scope, plan_rev=self._last_ingested_plan_rev)
+                self._reconcile_legacy_obs_files(owner_root, conv_scope, plan_rev=plan_rev)
             return {"imported": 0}
 
-        kept_files._CHECKED_LEGACY_FAMILIES.add(fam_key)
         if _crash_hook is not None:
             _crash_hook("after_marker")
         if _crash_hook is not None:
             _crash_hook("before_unlink")
-        self._unlink_legacy_obs_artifacts(obs_files)
+        if self._unlink_legacy_obs_artifacts(obs_files, snapshots):
+            kept_files._CHECKED_LEGACY_FAMILIES.add(fam_key)
+            _LAST_INGESTED_OBS_PLAN_REVS[fam_key] = plan_rev
+            _EXPECT_NEXT_OBS_PLAN_BUMP.discard(fam_key)
+        else:
+            kept_files._CHECKED_LEGACY_FAMILIES.discard(fam_key)
         return {"imported": imported}
 
     def _reconcile_legacy_obs_files(self, owner_root: Path, conv_scope: str, *, plan_rev: int) -> None:
         marker = observations_table_marker(conv_scope)
         fam_key = f"user:{owner_root}:{marker}"
-        kept_files._CHECKED_LEGACY_FAMILIES.add(fam_key)
         self._last_ingested_plan_rev = plan_rev
         self._expect_next_plan_bump = False
         obs_files = self._collect_legacy_obs_files()
         has_acks = _identity(self.journal_path) is not None or _identity(self.storage.observation_handled_path) is not None
         has_old_db = os.path.lexists(self.path)
         if not (obs_files or has_acks or has_old_db):
+            kept_files._CHECKED_LEGACY_FAMILIES.add(fam_key)
+            _LAST_INGESTED_OBS_PLAN_REVS[fam_key] = plan_rev
+            _EXPECT_NEXT_OBS_PLAN_BUMP.discard(fam_key)
             return
+        snapshots: dict[Path, tuple[int, int, int, int]] = {}
         if obs_files or has_acks:
             with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
-                ack_pairs = self._collect_legacy_obs_acks()
+                snapshots.clear()
+                ack_pairs = self._collect_legacy_obs_acks(snapshots)
                 fresh_files = self._collect_legacy_obs_files()
-                changed = self._import_legacy_obs_in_tx(conn, conv_scope, ack_pairs, fresh_files)
+                changed = self._import_legacy_obs_in_tx(
+                    conn, conv_scope, ack_pairs, fresh_files, snapshots=snapshots,
+                )
                 if changed:
                     conn.execute(
                         """INSERT INTO kept_families(family, enabled, changes)
@@ -798,7 +1004,12 @@ class ObservationIndex:
                     )
                 obs_files = fresh_files
             note_conv_db_mutation(owner_root, conv_scope)
-        self._unlink_legacy_obs_artifacts(obs_files)
+        if self._unlink_legacy_obs_artifacts(obs_files, snapshots):
+            kept_files._CHECKED_LEGACY_FAMILIES.add(fam_key)
+            _LAST_INGESTED_OBS_PLAN_REVS[fam_key] = plan_rev
+            _EXPECT_NEXT_OBS_PLAN_BUMP.discard(fam_key)
+        else:
+            kept_files._CHECKED_LEGACY_FAMILIES.discard(fam_key)
 
     def _db_and_journal_absent(self) -> bool:
         parent_ok, parent_stamp = _real_dir_stamp(self.path.parent)

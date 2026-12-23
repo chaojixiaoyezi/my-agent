@@ -159,9 +159,14 @@ _DOMAINS = (
            refs.RUN_TOOL_OUTPUT, 'original_run_work',
            ('exact still-referenced bodies and chunk boundaries', 'original index, offsets and generation')),
     Domain('run_wake', 'workspace', ('thread_id', 'wake_signal_id'),
-           _paths(f'{_CONV}/wake_queue', ('{urgent,normal,handled,attempts,dedupe}/<key>.json',
+           _paths('owner', ('runtime.db:kept_files', 'runtime.db:wake_locators',
+                            'runtime.db:wake_root_locators', 'runtime.db:wake_meta'))
+           + tuple(f'{root}/wake_queue/{{urgent,normal,handled,attempts,dedupe}}/<key>.json'
+                   for root in (_CONV, *_OWNER_CONV))
+           + _paths(f'{_CONV}/wake_queue', (
                   'quarantine/<leaf>', 'quarantine/{ledger,unreadable,replayed,archive}/<leaf>',
-                  'task_responsibility.sqlite3', 'task_responsibility.guard', 'task_locks/<leaf>')), refs.RUN_WAKE,
+                  'task_responsibility.sqlite3', 'task_responsibility.guard', 'task_locks/<leaf>')),
+           refs.RUN_WAKE,
            'original_conversations', ('frozen envelope, dedupe, attempts and obligations',
                                       'handled/quarantine and responsibility coverage', 'single installed pending location'),
            forms=(KeyForm('publication', ('thread_id', 'dedupe_key'), 'workspace'),
@@ -201,7 +206,10 @@ _DOMAINS = (
 
 KEPT_FILES_DOMAIN = Domain(
     'kept_files', 'workspace', ('family', 'key'),
-    _paths('gateway', ('input_receipts/<request>.json', 'projection_state/terminal_complete/<request>.json')),
+    _paths('gateway', ('gateway_state.sqlite3:kept_files', 'input_receipts/<request>.json',
+                       'projection_state/terminal_complete/<request>.json', 'responses/<request>.json'))
+    + _paths('owner', ('runtime.db:kept_files', 'runtime.db:tok_turns', 'runtime.db:tok_summary',
+                       'data/context/calibration.json', 'memory_archive/tokens/<session>.json')),
     refs.RECEIPT, 'original_kept_files',
     ('exact kept file bytes and mtime_ns at original relative paths',),
 )

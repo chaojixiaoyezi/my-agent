@@ -609,6 +609,14 @@ def has_task_responsibility_index(storage: ConversationStorage) -> bool:
         return False
 
 
+def wake_responsibility_source_path(storage: ConversationStorage) -> Path:
+    if _will_use_runtime_wake_locator(storage):
+        resolved = _wake_runtime_owner(storage)
+        if resolved is not None:
+            return _kept_files().db_path_for_root(resolved[0], "user")
+    return storage.wake_queue_dir
+
+
 def _task_index_coverage(storage: ConversationStorage, *, blocking: bool = True) -> str | None:
     resolved = _wake_runtime_owner(storage)
     if resolved is not None and _is_wake_locator_marked(*resolved):
@@ -1851,7 +1859,14 @@ def _read_existing_identity(storage: ConversationStorage, identity: str) -> Wake
 # 函数用途: 补齐信号与观察后再保存 published，任何失败保留原发布供调用方重试。
 # LLM: 非阻塞只透传同一原锁；prepared/installed/published顺序不变，paired半提交保原账而非假原子成功。
 # 函数用途: C可立即拒绝发布锁忙，后续仍重放原同键内容。
-def _install(storage: ConversationStorage, path: Path, record: dict[str, Any], *, blocking: bool = True) -> tuple[ObservationEvent | None, WakeSignal]:
+def _install(
+    storage: ConversationStorage,
+    path: Path,
+    record: dict[str, Any],
+    *,
+    blocking: bool = True,
+    obs_db_scope: tuple[Path, str] | None = None,
+) -> tuple[ObservationEvent | None, WakeSignal]:
     observation, frozen = _frozen_pair(record, record["thread_id"], record["dedupe_key"])
     installed = _installed_signal(storage, frozen)
     if installed is None:
@@ -1864,26 +1879,51 @@ def _install(storage: ConversationStorage, path: Path, record: dict[str, Any], *
         note_pending_projection_dirty(storage.root, "schedule")
         installed = frozen
     if observation is not None:
-        # 查找与追加在同一把观察账写锁内完成：兄弟发布者的在途追加不会被读成半行坏账，检查后也不会被别人抢先追加同一行。
-        ledger = storage.observation_path(frozen.thread_id)
-        ensure_private_dir(ledger.parent)
-        with locked_json_path(ledger, **({} if blocking else {"blocking": False})):
-            # 与普通追加者同一写者协议：先完成未结束的封段，再封住崩溃残尾（半行0600留档后截回末个LF），然后才核完整行。
-            recover_pending(ledger)
-            seal_private_jsonl_tail_unlocked(ledger)
-            existing = _find_observation_unlocked(ledger, frozen.thread_id, observation.observation_id)
-            if existing is None:
-                # 上次安装可能已追加、随后被确认并封存进 archive 段：按准备时的段号下界查新段，找到原行就不再追加第二份。
-                existing = _find_sealed_observation_unlocked(ledger, observation.observation_id,
-                                                             after_seq=_observation_seq_hint(record))
-            if existing is None:
-                # 私有追加：0600/0700，存量宽权限观察账本下次写入即收紧；内容逐字节不变。
-                append_private_jsonl_records_unlocked(ledger, [observation.to_dict()], sort_keys=True)
-            elif existing.to_dict() != observation.to_dict():
-                raise DataCorruptionError("wake publication observation conflicts with frozen content",
-                                          record_family="conversation.observations",
-                                          invariant="frozen_observation_content",
-                                          record_key=f"observation:{observation.observation_id}")
+        if obs_db_scope is not None:
+            from ..common.json_io import _lock_order_entry_points, path_thread_lock
+            from .observation_index import (
+                insert_observation_in_tx,
+                mark_obs_direct_db_write,
+                note_conv_db_mutation,
+            )
+
+            ledger = storage.observation_path(frozen.thread_id)
+            cat_fn, ordered_lock, _, _ = _lock_order_entry_points()
+            handle = path_thread_lock(ledger)
+            with ordered_lock(cat_fn(ledger, None), handle.lock, blocking=blocking, observed_path=ledger) as acquired:
+                if not acquired:
+                    raise BlockingIOError(errno.EAGAIN, "observation thread lock busy")
+                with _runtime_wake_write_tx(obs_db_scope[0], blocking=blocking, durable=True) as conn:
+                    observation = insert_observation_in_tx(
+                        conn,
+                        obs_db_scope[0],
+                        obs_db_scope[1],
+                        observation,
+                        allow_existing_identical=True,
+                    )
+            mark_obs_direct_db_write(*obs_db_scope)
+            note_conv_db_mutation(*obs_db_scope)
+        else:
+            # 查找与追加在同一把观察账写锁内完成：兄弟发布者的在途追加不会被读成半行坏账，检查后也不会被别人抢先追加同一行。
+            ledger = storage.observation_path(frozen.thread_id)
+            ensure_private_dir(ledger.parent)
+            with locked_json_path(ledger, **({} if blocking else {"blocking": False})):
+                # 与普通追加者同一写者协议：先完成未结束的封段，再封住崩溃残尾（半行0600留档后截回末个LF），然后才核完整行。
+                recover_pending(ledger)
+                seal_private_jsonl_tail_unlocked(ledger)
+                existing = _find_observation_unlocked(ledger, frozen.thread_id, observation.observation_id)
+                if existing is None:
+                    # 上次安装可能已追加、随后被确认并封存进 archive 段：按准备时的段号下界查新段，找到原行就不再追加第二份。
+                    existing = _find_sealed_observation_unlocked(ledger, observation.observation_id,
+                                                                 after_seq=_observation_seq_hint(record))
+                if existing is None:
+                    # 私有追加：0600/0700，存量宽权限观察账本下次写入即收紧；内容逐字节不变。
+                    append_private_jsonl_records_unlocked(ledger, [observation.to_dict()], sort_keys=True)
+                elif existing.to_dict() != observation.to_dict():
+                    raise DataCorruptionError("wake publication observation conflicts with frozen content",
+                                              record_family="conversation.observations",
+                                              invariant="frozen_observation_content",
+                                              record_key=f"observation:{observation.observation_id}")
     write_private_json_file_atomic_unlocked(path, {**record, "phase": "published"})
     return observation, installed
 
@@ -1895,15 +1935,18 @@ def _install(storage: ConversationStorage, path: Path, record: dict[str, Any], *
 def publish_deduped(storage: ConversationStorage, signal: WakeSignal, *, observation: ObservationEvent | None = None,
                      retain_handled: bool = False, blocking: bool = True,
                      supersedes: str = "") -> tuple[ObservationEvent | None, WakeSignal]:
+    from .observation_index import ensure_storage_obs_db_active
+
     if type(retain_handled) is not bool:
         raise ValueError("wake retain_handled must be boolean")
     path = storage.wake_dedupe_path(signal.thread_id, signal.dedupe_key)
     kept = _kept_files()
     with signal_responsibility_guard(storage, signal, blocking=blocking), locked_file_transition(path, blocking=blocking):
         ref = kept.active_ref(path)
+        obs_db_scope = ensure_storage_obs_db_active(storage) if (ref is not None and observation is not None) else None
         tx_ctx = (
             _runtime_wake_write_tx(ref.root, blocking=blocking, durable=True)
-            if ref is not None and observation is None
+            if ref is not None and (observation is None or obs_db_scope is not None)
             else ExitStack()
         )
         with tx_ctx:
@@ -1919,7 +1962,7 @@ def publish_deduped(storage: ConversationStorage, signal: WakeSignal, *, observa
                     raise DataCorruptionError("wake publication retention or pair contract conflicts")
                 if record["phase"] == "prepared":
                     register_task_locator(storage, frozen, blocking=blocking)
-                    return _install(storage, path, record, blocking=blocking)
+                    return _install(storage, path, record, blocking=blocking, obs_db_scope=obs_db_scope)
                 existing = _installed_signal(storage, frozen)
                 if existing is None:
                     raise DataCorruptionError("published wake signal is missing")
@@ -1936,10 +1979,10 @@ def publish_deduped(storage: ConversationStorage, signal: WakeSignal, *, observa
             record = _prepare(signal, observation, retain_handled)
             if migration is not None:
                 record["migration"] = migration
-            if observation is not None:
+            if observation is not None and obs_db_scope is None:
                 record[_SEALED_SEQ_FIELD] = _sealed_through_seq(storage, signal.thread_id)
             _frozen_pair(record, signal.thread_id, signal.dedupe_key)
-            if ref is not None and observation is not None:
+            if ref is not None and observation is not None and obs_db_scope is None:
                 with _runtime_wake_write_tx(ref.root, blocking=blocking, durable=True):
                     if old_to_retire is not None:
                         remove_task_locator(storage, old_to_retire)
@@ -1950,7 +1993,7 @@ def publish_deduped(storage: ConversationStorage, signal: WakeSignal, *, observa
                 remove_task_locator(storage, old_to_retire)
             register_task_locator(storage, signal, blocking=blocking)
             write_private_json_file_atomic_unlocked(path, record)
-            return _install(storage, path, record, blocking=blocking)
+            return _install(storage, path, record, blocking=blocking, obs_db_scope=obs_db_scope)
 
 
 # LLM: 回执只读原子快照，不取写锁、不迁移或补安装；prepared 不算完整交付，坏账不能退化为空。

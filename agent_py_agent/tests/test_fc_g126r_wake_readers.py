@@ -619,3 +619,336 @@ def test_poison_pill_quarantine_and_replay_from_db_consumes_at_most_once(
         r_again = store.wakes.attempts.replay(signal.wake_signal_id, now=410.0)
         assert r_again.ok is False and r_again.error_code == WAKE_REPLAY_NOT_FOUND
 
+
+@pytest.mark.parametrize("layout", ["local", "feishu"])
+def test_wake_linked_observations_write_directly_to_runtime_db_and_legacy_import_guards_unlink(
+    tmp_path: Path, layout: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """唤醒附带的观察（无键与有键）同事务直写进 runtime.db，运行中不落 observations/*.jsonl；老文件删前核验指纹。"""
+    from agent_py_agent.agent.conversation.models import ObservationEvent
+
+    _owners_dir, owner_home, store_root = _owner_store_layout(tmp_path, layout, "u_obs_direct")
+    db_file = runtime_db_path(owner_home)
+
+    with kept_files.writable_process_scope(True):
+        store = ConversationStore(store_root)
+        _seed_thread(store, "th_obs")
+        _seed_thread(store, "th_race")
+
+        # 1) 无键联合发布 + 有键联合发布：均直写 conversation_observations，不产生任何 observations/*.jsonl
+        obs1, wake1 = store.wakes.append_observation(
+            {
+                "thread_id": "th_obs",
+                "event_type": "subagent_done",
+                "summary": "unkeyed direct obs",
+                "requires_main_agent": True,
+                "now": 100.0,
+            },
+            {"thread_id": "th_obs", "urgency": "urgent", "reason": "subagent_done", "now": 100.0},
+        )
+        obs2, wake2 = store.wakes.append_observation(
+            {
+                "thread_id": "th_obs",
+                "event_type": "scheduled_job_due",
+                "summary": "keyed direct obs",
+                "requires_main_agent": True,
+                "now": 105.0,
+            },
+            {
+                "thread_id": "th_obs",
+                "urgency": "normal",
+                "reason": "scheduled_job_due",
+                "dedupe_key": "sched:direct_1",
+                "now": 105.0,
+            },
+        )
+        assert not list(store.storage.observations_dir.glob("*.jsonl"))
+
+        with sqlite3.connect(db_file) as conn:
+            rows = conn.execute(
+                "SELECT observation_id, wake_signal_id FROM conversation_observations "
+                "WHERE thread_id = 'th_obs' ORDER BY observed_at ASC"
+            ).fetchall()
+        assert rows == [
+            (obs1.observation_id, wake1.wake_signal_id),
+            (obs2.observation_id, wake2.wake_signal_id),
+        ]
+        # 有键重复发布幂等返回原观察与信号，仍不产生磁盘 jsonl
+        obs2_dup, wake2_dup = store.wakes.append_observation(
+            {
+                "thread_id": "th_obs",
+                "event_type": "scheduled_job_due",
+                "summary": "keyed direct obs",
+                "requires_main_agent": True,
+                "now": 106.0,
+            },
+            {
+                "thread_id": "th_obs",
+                "urgency": "normal",
+                "reason": "scheduled_job_due",
+                "dedupe_key": "sched:direct_1",
+                "now": 106.0,
+            },
+        )
+        assert obs2_dup.observation_id == obs2.observation_id
+        assert wake2_dup.wake_signal_id == wake2.wake_signal_id
+        assert not list(store.storage.observations_dir.glob("*.jsonl"))
+
+        # 2) 老文件导入与并发追加撞车：删文件前核对 inode/大小/mtime，不一致必须留着下次再导
+        legacy_file = store.storage.observation_path("th_race")
+        legacy_file.parent.mkdir(parents=True, exist_ok=True)
+        ev_first = ObservationEvent(
+            observation_id="obs_race_1",
+            thread_id="th_race",
+            event_type="legacy_ev",
+            summary="first line",
+            requires_main_agent=True,
+            observed_at=200.0,
+        )
+        ev_second = ObservationEvent(
+            observation_id="obs_race_2",
+            thread_id="th_race",
+            event_type="legacy_ev",
+            summary="concurrently appended line",
+            requires_main_agent=True,
+            observed_at=201.0,
+        )
+        legacy_file.write_text(json.dumps(ev_first.to_dict()) + "\n", encoding="utf-8")
+
+        obs_index = store.observations._index
+        real_import = obs_index._import_legacy_obs_in_tx
+        injected = False
+
+        def import_then_append(*args, **kwargs):
+            nonlocal injected
+            res = real_import(*args, **kwargs)
+            if not injected:
+                injected = True
+                with legacy_file.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(ev_second.to_dict()) + "\n")
+            return res
+
+        kept_files.close_connections(owner_home, scope="user")
+        with monkeypatch.context() as patch:
+            patch.setattr(obs_index, "_import_legacy_obs_in_tx", import_then_append)
+            first_read = store.observations.recent("th_race", limit=10)
+        assert injected is True
+        assert {e.observation_id for e in first_read} >= {"obs_race_1"}
+        # 因为删前发现文件大小/mtime 变了，不能删掉 legacy_file！
+        assert legacy_file.is_file()
+
+        # 下一次读取把新追加的第二条也导进库，且此时文件未再变动，安全删除旧文件
+        second_read = store.observations.recent("th_race", limit=10)
+        assert {e.observation_id for e in second_read} == {"obs_race_1", "obs_race_2"}
+        assert not legacy_file.exists()
+
+
+@pytest.mark.parametrize("layout", ["local", "feishu"])
+def test_scheduler_runtime_db_stamp_eliminates_dead_lstats_and_sees_cross_process_observations(
+    tmp_path: Path, layout: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """唤醒与观察进库后：_ready_background_thread_ids 共用单次 runtime.db 戳记，不再 lstat 退役文件，且跨进程新观察立即可见。"""
+    from agent_py_agent.agent.conversation.runtime import (
+        BackgroundMainAgentScheduler,
+        _ready_background_thread_ids,
+    )
+
+    _owners_dir, owner_home, store_root = _owner_store_layout(tmp_path, layout, "u_sched_stamp")
+    db_file = runtime_db_path(owner_home)
+
+    with kept_files.writable_process_scope(True):
+        store = ConversationStore(store_root)
+        _seed_thread(store, "th_sched")
+        # 触发唤醒与观察表都已完成入库标记
+        sig_init = store.wakes.raise_signal(
+            {"thread_id": "th_sched", "urgency": "normal", "reason": "init_mark", "now": 50.0}
+        )
+        store.wakes.mark_handled(sig_init.wake_signal_id, now=51.0)
+        obs_init = store.observations.append(
+            {"thread_id": "th_sched", "event_type": "init", "summary": "init", "now": 50.0}
+        )
+        store.observations.mark_handled([obs_init.observation_id], now=51.0)
+
+        dummy_agent = SimpleNamespace(
+            config=SimpleNamespace(background_claim_ttl_seconds=60),
+            collaboration_store=None,
+            scheduler_service=None,
+            subagents=None,
+            store=None,
+        )
+        scheduler = BackgroundMainAgentScheduler(
+            {"runtime": SimpleNamespace(agent=dummy_agent), "store": store}
+        )
+        loop = _DummyPlannerLoop()
+
+        # 首轮扫完确保 user_wake_urgent / user_wake_normal / observations 表均已打标落库
+        assert _ready_background_thread_ids(
+            scheduler, current=199.0, limit=4, deadline=time.monotonic() + 2.0,
+        ) == ()
+
+        # 将 runtime.db/-wal 与 policies 目录时间戳拨到稳定窗口之外（>3s），再跑一拍落稳空状态记忆
+        old_ns = time.time_ns() - 10_000_000_000
+        for candidate in (
+            db_file,
+            Path(f"{db_file}-wal"),
+            store.storage.policies_dir,
+        ):
+            if candidate.exists():
+                os.utime(candidate, ns=(old_ns, old_ns))
+
+        assert _ready_background_thread_ids(
+            scheduler, current=200.0, limit=4, deadline=time.monotonic() + 2.0,
+        ) == ()
+        assert scheduler.__dict__.get("_gateway_wakes_clean_state") is not None
+        assert scheduler.__dict__.get("_gateway_obs_clean_state") is not None
+        sig_before = loop._owner_planner_signature(scheduler)
+
+        # 在空状态已缓存的热拍上统计 lstat / scandir：严禁再去戳不存在的 wake_queue 子目录或退役 observations.sqlite3
+        dead_touches: list[str] = []
+        db_main_lstats = 0
+        real_os_lstat = os.lstat
+        real_os_stat = os.stat
+        real_os_scandir = os.scandir
+
+        def check_target(raw_p: object) -> None:
+            nonlocal db_main_lstats
+            p_str = os.fsdecode(raw_p) if isinstance(raw_p, (str, bytes, os.PathLike)) else ""
+            if not p_str:
+                return
+            p_obj = Path(p_str)
+            if p_obj == db_file:
+                db_main_lstats += 1
+            if (
+                p_obj.name in ("urgent", "normal") and p_obj.parent.name == "wake_queue"
+            ) or "-observations.sqlite3" in p_obj.name or "-observation-acks.jsonl" in p_obj.name or p_obj == store.storage.observations_dir:
+                dead_touches.append(p_str)
+
+        def tracked_os_lstat(path, *args, **kwargs):
+            check_target(path)
+            return real_os_lstat(path, *args, **kwargs)
+
+        def tracked_os_stat(path, *args, **kwargs):
+            check_target(path)
+            return real_os_stat(path, *args, **kwargs)
+
+        def tracked_os_scandir(path="."):
+            check_target(path)
+            return real_os_scandir(path)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "lstat", tracked_os_lstat)
+            patch.setattr(os, "stat", tracked_os_stat)
+            patch.setattr(os, "scandir", tracked_os_scandir)
+            idle_ready = _ready_background_thread_ids(
+                scheduler, current=201.0, limit=4, deadline=time.monotonic() + 2.0,
+            )
+        assert idle_ready == ()
+        assert dead_touches == [], f"still touching retired wake/obs paths: {dead_touches}"
+        assert db_main_lstats <= 1, f"expected <=1 runtime.db lstat per tick, got {db_main_lstats}"
+
+        # P1-4：另一个进程往 runtime.db 写入一条待处理观察，下一拍必须立即看见（绝不能被旧 clean_state 挡住）
+        repo_root = Path(__file__).resolve().parents[2]
+        ext_obs_code = """
+import sys
+from pathlib import Path
+from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.agent.user_space import kept_files
+kept_files.declare_writable_process()
+s = ConversationStore(Path(sys.argv[1]))
+s.observations.append({
+    "thread_id": "th_sched",
+    "event_type": "external_alert",
+    "summary": "from other process",
+    "requires_main_agent": True,
+    "now": 205.0,
+})
+kept_files.close_connections()
+"""
+        subprocess.run(
+            [sys.executable, "-c", ext_obs_code, str(store_root)],
+            env=dict(os.environ, PYTHONPATH=f"{repo_root}:{repo_root / 'agent_py_agent'}"),
+            check=True,
+        )
+        sig_after = loop._owner_planner_signature(scheduler)
+        assert sig_after != sig_before
+        ready_after = _ready_background_thread_ids(
+            scheduler, current=206.0, limit=4, deadline=time.monotonic() + 2.0,
+        )
+        assert ready_after == ("th_sched",)
+
+
+@pytest.mark.parametrize("layout", ["local", "feishu"])
+def test_viewers_and_domain_registry_reflect_runtime_db_wake_locations(
+    tmp_path: Path, layout: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """查看器（background_resource_report、active_run_closeout）与 fr_domain_registry 均对齐 runtime.db 位置。"""
+    import errno
+
+    from agent_py_agent.agent.conversation import store_wake_publication as pub
+    from agent_py_agent.agent.gateway_parts.background_resource_report import (
+        _discover_conversation_snapshot,
+    )
+    from agent_py_agent.agent.scheduler.active_run_closeout import RoundSupervision
+    from agent_py_agent.agent.user_space import fr_domain_registry
+
+    _owners_dir, owner_home, store_root = _owner_store_layout(tmp_path, layout, "u_viewers")
+    db_file = runtime_db_path(owner_home)
+
+    with kept_files.writable_process_scope(True):
+        store = ConversationStore(store_root)
+        _seed_thread(store, "th_view")
+        sig = store.wakes.raise_signal(
+            {
+                "thread_id": "th_view",
+                "urgency": "normal",
+                "reason": "subagent_done",
+                "root_task_id": "task_view_active_1",
+                "source_agent_id": "run_view_active_1",
+                "now": 100.0,
+            }
+        )
+        assert not (store_root / "wake_queue" / "normal" / f"{sig.wake_signal_id}.json").exists()
+
+    kept_files.close_connections()
+    # 1) 只读进程查看器：能从 runtime.db 发现活跃唤醒引用的 root_task_id
+    with kept_files.writable_process_scope(False):
+        snap = _discover_conversation_snapshot(owner_home, None, ())
+        assert snap.wake_error == ""
+        assert "task_view_active_1" in snap.active_wake_task_ids
+
+    # 2) active_run_closeout 在 EIO 且 exc.filename 为空时通知当前真实的 runtime.db 位置
+    noticed: list[object] = []
+    dummy_repo = SimpleNamespace(
+        get_active_run=lambda key, include_clock=False: {
+            "run_id": key,
+            "status": "running",
+            "cancel_requested_at": None,
+            "watchdog": {},
+        },
+        update_round_check=lambda *a, **kw: None,
+    )
+    dummy_agent = SimpleNamespace(
+        scheduler_repository=dummy_repo,
+        conversation_store=store,
+        scheduler_service=None,
+    )
+    sup = RoundSupervision(dummy_agent)
+    monkeypatch.setattr(sup, "_notice_unattributed_wake", lambda src: noticed.append(Path(src)))
+    monkeypatch.setattr(sup, "_defer_wake", lambda *a, **kw: False)
+
+    def raise_eio(*_a, **_kw):
+        raise OSError(errno.EIO, "synthetic runtime wake io error")
+
+    monkeypatch.setattr(pub, "advance_root_wake_index_report", raise_eio)
+    sup._work([("run", "srun_1")], 200.0)
+    assert noticed == [db_file]
+
+    # 3) fr_domain_registry 登记包含 runtime.db 位置
+    run_wake_sources = fr_domain_registry.DOMAINS["run_wake"].sources
+    assert any("runtime.db:kept_files" in s for s in run_wake_sources)
+    assert any("runtime.db:wake_locators" in s for s in run_wake_sources)
+    assert any("runtime.db:wake_root_locators" in s for s in run_wake_sources)
+    kept_domain_sources = fr_domain_registry.KEPT_FILES_DOMAIN.sources
+    assert any("runtime.db:kept_files" in s for s in kept_domain_sources)
+
+
