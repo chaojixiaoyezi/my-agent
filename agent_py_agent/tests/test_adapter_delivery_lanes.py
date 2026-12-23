@@ -7,7 +7,10 @@ import time
 from pathlib import Path
 
 from agent_py_agent.agent.adapter.delivery import (
-    GatewayClaimLeaseConfig, GatewayReplyDeliveryStore, GatewayReplyDeliveryWorker, PendingGatewayReply,
+    GatewayClaimLeaseConfig,
+    GatewayReplyDeliveryStore,
+    GatewayReplyDeliveryWorker,
+    PendingGatewayReply,
 )
 from agent_py_agent.agent.adapter.feishu import FeishuAdapter
 from agent_py_agent.agent.adapter.manager import ChannelManager

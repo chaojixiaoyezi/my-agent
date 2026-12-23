@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2170,
+  "count": 2171,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -458,6 +458,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "入站记录保留 7 天：足够排查与审计，又不长期占用存储。"
+    },
+    {
+      "name": "_REPLY_WORKERS",
+      "file": "agent_py_agent/agent/adapter/reply_lanes.py",
+      "value": 5,
+      "unit": "",
+      "category": "其它",
+      "description": "840 简报：20 个邻居，0.3 秒/次，2 秒内完成；一人占住时需另 4 席（每席 5 次）。"
     },
     {
       "name": "PENDING_TURN_INPUT_INVALIDATION_COUNT",
