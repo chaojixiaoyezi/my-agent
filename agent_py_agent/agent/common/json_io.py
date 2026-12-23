@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import errno
 import json
+import math
 import os
 import sqlite3
 import stat
@@ -674,16 +675,31 @@ def serialize_private_json_no_newline(payload: object, *, sort_keys: bool = True
 
 # LLM: 调用方须持原JSON锁；C固定preview可显式一次replace，False保旧重试及keyword形状，原deadline/codec/权限/清理不变。
 # 函数用途: 原子替换无尾换行私有JSON，固定C事务失败不sleep或重投；普通调用仍保原策略。
+def _kept_payload_mtime_ns(family_name: str, payload: object) -> int | None:
+    if not isinstance(payload, dict):
+        return None
+    if family_name == "gateway_request_terminal":
+        ts = payload.get("ended_at")
+    elif family_name == "gateway_input_receipt" and payload.get("state") == "consumed":
+        ts = payload.get("updated_at")
+    else:
+        return None
+    if type(ts) in (int, float) and math.isfinite(ts) and ts > 0:
+        return int(ts * 1_000_000_000)
+    return None
+
+
 def write_private_json_file_atomic_no_newline_unlocked(
     path: Path, payload: object, *, sort_keys: bool = True, deadline: float | None = None,
     replace_once: bool = False, durable: bool = False, commit_barrier=None,
 ) -> None:
     check_io_deadline(deadline)
     kept = _kept_files()
-    if kept.active_ref(path) is not None:
+    ref = kept.active_ref(path)
+    if ref is not None:
         data = _encode_text(serialize_private_json_no_newline(payload, sort_keys=sort_keys))
         check_io_deadline(deadline)
-        kept.write(path, data, durable=durable)
+        kept.write(path, data, mtime_ns=_kept_payload_mtime_ns(ref.family.name, payload), durable=durable)
         if durable and commit_barrier is not None:
             commit_barrier(path)
         return
