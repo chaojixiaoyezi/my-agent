@@ -77,10 +77,42 @@ class _DisplayTransitionRootState:
 
 
 _DISPLAY_DIR_TRANSITIONS: OrderedDict[str, _DisplayTransitionRootState] = OrderedDict()
+_RESOLVED_INDEX_ROOTS: OrderedDict[str, tuple[tuple[int, int], Path]] = OrderedDict()
+
+
+def _resolve_root_path(root: Path | str, *, strict: bool = False) -> Path:
+    path = root if isinstance(root, Path) else Path(root)
+    key = str(path)
+    dev_ino: tuple[int, int] | None = None
+    try:
+        info = path.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            dev_ino = (info.st_dev, info.st_ino)
+    except OSError:  # absent: 目录尚未建立或不可访问时回退完整路径解析
+        dev_ino = None
+    if dev_ino is not None:
+        with _DISPLAY_DIR_TRANSITIONS_LOCK:
+            cached = _RESOLVED_INDEX_ROOTS.get(key)
+            if cached is not None and cached[0] == dev_ino:
+                _RESOLVED_INDEX_ROOTS.move_to_end(key)
+                return cached[1]
+    resolved = path.resolve(strict=strict)
+    if dev_ino is not None:
+        try:
+            after = path.lstat()
+            if stat.S_ISDIR(after.st_mode) and (after.st_dev, after.st_ino) == dev_ino:
+                with _DISPLAY_DIR_TRANSITIONS_LOCK:
+                    _RESOLVED_INDEX_ROOTS[key] = (dev_ino, resolved)
+                    _RESOLVED_INDEX_ROOTS.move_to_end(key)
+                    while len(_RESOLVED_INDEX_ROOTS) > _DISPLAY_DIR_TRANSITIONS_MAX_DIRS:
+                        _RESOLVED_INDEX_ROOTS.popitem(last=False)
+        except OSError:  # absent: 解析期间目录消失时不登记目录身份映射
+            pass
+    return resolved
 
 
 def _resolved_display_root_key(root: Path | str) -> str:
-    return str(Path(root).resolve(strict=False))
+    return str(_resolve_root_path(root, strict=False))
 
 
 def _parse_display_dir_stamp(stamp: str) -> tuple[str, str, str, str, str] | None:
@@ -92,22 +124,23 @@ def _parse_display_dir_stamp(stamp: str) -> tuple[str, str, str, str, str] | Non
     return (parts[0], parts[1], parts[2], parts[3], parts[4])
 
 
-def clear_display_dir_transitions(root: Path | str) -> None:
-    """在进程内结构性变更时清除该根缓存的展示目录戳有向图。"""
-    root_key = _resolved_display_root_key(root)
+def clear_display_dir_transitions_key(root_key: str) -> None:
     with _DISPLAY_DIR_TRANSITIONS_LOCK:
         _DISPLAY_DIR_TRANSITIONS.pop(root_key, None)
 
 
-def record_display_dir_transition(root: Path | str, before_stamp: str, after_stamp: str) -> None:
-    """登记一次已核验的纯展示目录戳有向边，支持同根乱序到达的连续展示更新。"""
+def clear_display_dir_transitions(root: Path | str) -> None:
+    """在进程内结构性变更时清除该根缓存的展示目录戳有向图。"""
+    clear_display_dir_transitions_key(_resolved_display_root_key(root))
+
+
+def record_display_dir_transition_key(root_key: str, before_stamp: str, after_stamp: str) -> None:
     before_parts = _parse_display_dir_stamp(before_stamp)
     after_parts = _parse_display_dir_stamp(after_stamp)
     if before_parts is None or after_parts is None or before_stamp == after_stamp:
         return
     if before_parts[:2] != after_parts[:2]:
         return
-    root_key = _resolved_display_root_key(root)
     edge = (before_stamp, after_stamp)
     with _DISPLAY_DIR_TRANSITIONS_LOCK:
         state = _DISPLAY_DIR_TRANSITIONS.get(root_key)
@@ -134,6 +167,17 @@ def record_display_dir_transition(root: Path | str, before_stamp: str, after_sta
                     old_targets.discard(old_after)
                     if not old_targets:
                         state.adj.pop(old_before, None)
+
+
+def record_display_dir_transition(root: Path | str, before_stamp: str, after_stamp: str) -> None:
+    """登记一次已核验的纯展示目录戳有向边，支持同根乱序到达的连续展示更新。"""
+    before_parts = _parse_display_dir_stamp(before_stamp)
+    after_parts = _parse_display_dir_stamp(after_stamp)
+    if before_parts is None or after_parts is None or before_stamp == after_stamp:
+        return
+    if before_parts[:2] != after_parts[:2]:
+        return
+    record_display_dir_transition_key(_resolved_display_root_key(root), before_stamp, after_stamp)
 
 
 def _is_verified_display_dir_transition(root_key: str, meta_dir_stamp: str, current_dir_stamp: str) -> bool:
@@ -343,13 +387,13 @@ _ACTIVE_SENT_SESSION_TASK_STATUSES = frozenset({"queued", "accepted"})
 class SessionListIndex:
     """每次查询内存与正文读取有界，SQLite只作检索；删除索引不会删除或改变业务记录。"""
 
-    def __init__(self, root: Path, *, kind: str, reader):
+    def __init__(self, root: Path, *, kind: str, reader, resolved_root: Path | None = None):
         if kind not in {"session", "session_task", "thread"}:
             raise ValueError("invalid list projection kind")
         self.root, self.kind, self.reader = Path(root), kind, reader
         self.path = self.root.parent / f".{self.root.name}-{kind}-list.sqlite3"
         # OPT-O7a：留下这次解析出的规范根，子类按它计算自己的 scope，不再对同一个 root 第二次 resolve。
-        self._resolved_root = self.root.resolve()
+        self._resolved_root = resolved_root if resolved_root is not None else _resolve_root_path(self.root)
         self.scope = hashlib.sha256(f"{self._resolved_root}:{kind}".encode()).hexdigest()[:24]
 
     @property
@@ -427,7 +471,11 @@ class SessionListIndex:
         tracked = self._tracks_task_changes
         guard = nullcontext() if (lock_held or not tracked) else locked_json_path(self.path, blocking=blocking)
         with guard:
-            if not self.path.exists():
+            try:
+                info = self.path.lstat()
+            except FileNotFoundError:  # absent: 列表投影库尚未建立时走原子出生流程
+                info = None
+            if info is None:
                 birth_guard = (
                     nullcontext()
                     if (lock_held or tracked)
@@ -436,8 +484,9 @@ class SessionListIndex:
                 with birth_guard:
                     if not self.path.exists():
                         sqlite_scope.ensure_private_sqlite_birth(self.path)
-            _stamp(self.path)
-            info = self.path.lstat()
+                info = self.path.lstat()
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                raise ValueError("list projection source is not a regular file/directory")
             if info.st_nlink != 1:
                 raise ValueError("list projection hardlink rejected")
             yield
@@ -799,8 +848,8 @@ class SessionListIndex:
         )
         if can_fast_publish:
             relative = str(path.relative_to(self.root))
-            pre_exists = path.exists()
-            pre_stamp = _stamp(path) if pre_exists else "missing"
+            pre_stamp = _stamp(path)
+            pre_exists = pre_stamp != "missing"
             pre_sort_at, pre_filter_key, pre_error = 0.0, "", None
             if pre_exists:
                 payload, pre_error = self.reader(path)
@@ -1086,11 +1135,13 @@ class SessionListIndex:
                 return not (self._probe_file_identities(conn) if budget is None
                             else self._probe_file_identities(conn, budget=budget))
         dirty_now = self._dirty_stamp()
-        if (self._meta(conn, "directory") != current
+        prev_dir = self._meta(conn, "directory")
+        same_dir_identity = prev_dir.split(":")[:2] == current.split(":")[:2]
+        if (prev_dir != current
                 or self._meta(conn, "complete", "0") == "1"
                 or (self._meta(conn, "pass_dirty_stamp", "missing") != dirty_now
                     and (not self._continues_pass or self._meta(conn, "directory_cursor") in ("", "{}")))):
-            if (self._continues_pass and self._meta(conn, "complete", "0") != "1"
+            if (self._continues_pass and same_dir_identity and self._meta(conn, "complete", "0") != "1"
                     and self._meta(conn, "directory_cursor") not in ("", "{}")):
                 self._put_meta(conn, "pass_dirty", 1)
             else:
