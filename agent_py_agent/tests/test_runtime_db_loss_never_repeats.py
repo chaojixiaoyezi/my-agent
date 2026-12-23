@@ -137,6 +137,33 @@ def test_a_disk_that_reads_badly_during_the_repair_loses_no_more_than_the_damage
     assert expected["tasks"]["copied"] == 2
 
 
+@pytest.mark.parametrize("killed", [False, True])
+def test_repairs_that_do_not_finish_do_not_fill_the_disk(tmp_path, monkeypatch, killed):
+    """磁盘不够放两份副本时，每次打开都重来一遍：没做成的那次不能留下副本，被强杀留下的由下一次收走。"""
+    db = tmp_path / "runtime.db"
+    _worked_on(db)
+    _break(db, "tool_operations")
+    identity, copies = runtime_db_identity(db), lambda: list(tmp_path.glob("runtime.db.damaged-*[0-9a-f]"))
+
+    def disk_full(_source, target, **_options):
+        target.write_bytes(b"half a candidate")
+        if killed:
+            raise KeyboardInterrupt
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as full:
+        full.setattr(salvage, "salvage_runtime_db", disk_full)
+        for _ in range(3):
+            if killed:
+                with pytest.raises(KeyboardInterrupt):
+                    salvage.recover_runtime_database(db, expected_identity=identity)
+            else:
+                assert salvage.recover_runtime_database(db, expected_identity=identity)["status"] == "deferred"
+        assert len(copies()) == len(list(tmp_path.glob("runtime.db.salvage-*[0-9a-f]"))) == killed
+    assert salvage.recover_runtime_database(db, expected_identity=identity)["status"] == "recovered"
+    assert len(copies()) == 1
+
+
 def test_a_refusal_left_by_the_older_version_does_not_block_the_next_start(tmp_path):
     db = tmp_path / "runtime.db"
     _worked_on(db, operations=1200)

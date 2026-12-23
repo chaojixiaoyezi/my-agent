@@ -656,8 +656,8 @@ def _recover_locked(db, state, expected_identity, batch_rows):
         state["identity"] = list(current)
     if _refused_newer_schema(state):
         raise _RecoveryStopped({**state, "status": "requires_recovery", "path": str(db)})
-    if state.get("phase") == "requires_recovery":
-        # 旧版本抢救不全就停在这里，这个人从此打不开。源库还在原地没动过，从头再抢救一次。
+    if state.get("phase") not in {"requested", "candidate_ready"}:
+        # 上一次被打断，或旧版本抢救不全停在这里。源库还在原地没动过：收走那次的副本，从头再抢救一次。
         _remove_artifacts(db, state)
         state.clear()
         state["identity"] = list(current)
@@ -733,6 +733,9 @@ def recover_runtime_database(path: Path, *, expected_identity: tuple[int, int], 
                     if report["status"] == "requires_recovery":
                         # 持 EX 和 marker 锁记录失败源，不能在解锁后覆写另一恢复者的阶段。
                         _save_state(db, report, "requires_recovery")
+                    elif state.get("phase") in {"backing_up", "backed_up", "building_candidate"}:
+                        # 磁盘满等原因没做成，下次打开从头来。两份副本留着只会把所有人共用的磁盘占满。
+                        _remove_artifacts(db, state)
                     raise _RecoveryStopped(report) from error
     except _RecoveryStopped as stopped:
         return stopped.report
