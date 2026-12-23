@@ -2,9 +2,11 @@ from __future__ import annotations
 
 """完整工具输入 Schema 的纯合同回归，不启动模型、网络或真实副作用。"""
 
+import ast
 import json
 import re
 import time
+from pathlib import Path
 
 import pytest
 
@@ -474,19 +476,36 @@ def test_a_pattern_that_never_ends_is_refused_in_time_with_its_reason(monkeypatc
 @pytest.mark.parametrize("pattern", [
     r"^(\w+\s?)+$", r"^[\w.+-]+@[\w-]+\.[\w.-]+$", r"^(?:https?|ftp)://\S+$", r"\d{4}-\d\d", r"^[a-z_]+(\+[a-z_]+)*$",
     r"^[a-z][a-z0-9_-]{0,7}$", r"^\d{4}-\d{2}$", r"^a.*z$", r"^[^/]+\.txt$", r"^\$\d+$", r"^x{2,3}y?$",
+    r"^(\*|[a-z0-9][a-z0-9_-]{1,63})$", r"^\d{4}-\d\d-\d\d(?:\.\d+)?Z$", r"^(x|xx+)y$", r"^(?:a.*|x)?z$", "^(a|x)+$",
 ])
 @pytest.mark.parametrize("value", [
     "", "monthly report", "a@b.example", "https://x/y", "2026-12", "2026-12-22", "red+blue", "abc-1", "abcdefghi", "a\nz",
-    "a z", "notes.txt", "a/b.txt", "$42", "xx", "xxy", "中文 abc", "\ud800",
+    "a z", "notes.txt", "a/b.txt", "$42", "xx", "xxy", "中文 abc", "\ud800", "*", "*\n", "2026-12-22Z", "2026-12-22.5Z", "z",
 ])
 def test_a_pattern_means_the_same_wherever_it_is_judged(pattern, value):
     assert (_pattern_issue(pattern, value) is None) == (re.search(pattern, value) is not None)
 
 
-@pytest.mark.parametrize("pattern", [
-    "^[0-9a-f]{64}$", "^cred_[0-9a-f]{32}$", r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$", r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
-    "^[a-z0-9][a-z0-9._-]{0,63}$", r"^[A-Z][A-Z0-9_]{0,63}$",
-])
-def test_the_formats_of_our_own_tools_start_no_process(monkeypatch, pattern):
-    monkeypatch.setattr(regex_process, "RegexProcess", lambda _regex: pytest.fail("自己的格式不需要子进程"))
-    assert _pattern_issue(pattern, "!")["keyword"] == "pattern"
+def _own_formats() -> set[str]:
+    """本项目源码里写给参数校验用的全部正则：Schema 的 "pattern" 和接口 Schema 的 text(上限, 下限, 正则)。"""
+    found = set()
+    for path in Path(regex_process.__file__).parents[1].rglob("*.py"):
+        source = path.read_text(encoding="utf-8")
+        if not re.search(r"""["']pattern["']\s*:|\btext\([^()]*["']\^""", source):
+            continue
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Dict):
+                found.update(ast.unparse(value) for key, value in zip(node.keys, node.values, strict=True)
+                             if key is not None and ast.unparse(key) == "'pattern'")
+            elif isinstance(node, ast.Call) and ast.unparse(node.func) == "text":
+                found.update(map(ast.unparse, node.args[2:3]))
+    return {ast.literal_eval(value) for value in found if value.startswith("'^")}
+
+
+def test_the_formats_of_our_own_code_start_no_process(monkeypatch):
+    """插件接口的一次调用会核对几百个值，漏掉一条自己的格式就是几百个进程，调用跟着超时。"""
+    monkeypatch.setattr(regex_process, "RegexProcess", lambda regex: pytest.fail(f"自己的格式不需要子进程：{regex.pattern}"))
+    formats = _own_formats()
+    assert len(formats) > 12 and {r"^(\*|[a-z0-9][a-z0-9_-]{1,63})$", "^[0-9a-f]{64}$", "^cred_[0-9a-f]{32}$"} <= formats
+    for pattern in formats:
+        assert _pattern_issue(pattern, "!")["keyword"] == "pattern"

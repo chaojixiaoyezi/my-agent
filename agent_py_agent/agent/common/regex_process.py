@@ -58,10 +58,13 @@ class RegexProcess:
         return [answer == 0x31 for answer in answers]
 
 
-# 从开头算起、除定长部分外至多一处次数不定的正则：最多回退文字长度那么多次，可以就地判断。本项目自己的参数格式都是这一种。
+# 从开头算起、除定长部分外至多一处次数不定的正则，或者不重复的一组这样的选择（最多十六个）：回退次数与文字长度成正比，可以就地判断。
+#   本项目自己的参数格式都是这两种；插件接口一次调用会核对几百个值，不能为每个值起一个进程。
 _ATOM = r"(?:[^\\\[\](){}*+?|.^$]|\\[^\w\s]|\\[dDsSwW]|\[\^?(?:[^\\\[\]]|\\.)+\]|\.)"
 _FIXED = rf"(?:{_ATOM}(?:\{{\d{{1,3}}\}})?(?![*+?{{]))*+"
-_ONE_RANGE = re.compile(rf"\^{_FIXED}(?:{_ATOM}(?:[*+?]|\{{\d*,\d*\}}))?{_FIXED}\$?")
+_ONE_RANGE = rf"{_FIXED}(?:{_ATOM}(?:[*+?]|\{{\d*,\d*\}}))?{_FIXED}"
+_CHOICE = rf"{_FIXED}\((?:\?:)?{_ONE_RANGE}(?:\|{_ONE_RANGE}){{0,15}}\)\??{_FIXED}"
+_JUDGED_IN_PLACE = re.compile(rf"\^(?:{_ONE_RANGE}|{_CHOICE})\$?")
 # measured: 2026-12-22 在满载的 Mac 上，子进程判断一个值中位 41 毫秒，20 个同时跑最慢 298 毫秒；8 秒与 search_text 的时限相同，只有算不完的正则才会用满。
 _JUDGE_SECONDS = 8.0
 
@@ -70,7 +73,7 @@ _JUDGE_SECONDS = 8.0
 #   60 个字符就永远算不完，不能让全部用户一起等。语法错误照旧抛 re.error。
 # 函数用途: 判断一个值里能否找到外来的正则；到时限还没有算完时返回 None。
 def finds_foreign_pattern(pattern: str, value: str) -> bool | None:
-    if _ONE_RANGE.fullmatch(pattern):
+    if _JUDGED_IN_PLACE.fullmatch(pattern):
         return re.search(pattern, value) is not None
     judge = RegexProcess(re.compile(pattern))
     try:
