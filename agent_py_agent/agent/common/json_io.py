@@ -28,11 +28,60 @@ from .home_paths import canonical_task_root
 from .nofollow_fs import (
     NoFollowPathError,
     ensure_private_dir,
+    held_directory_identity,
     open_directory_beneath,
     open_private_lock_at_path_tightened,
     read_bytes_beneath,
+    sync_held_directory,
 )
 from .value_parsing import decode_json_document
+
+_O_BINARY = int(os.__dict__.get("O_BINARY", 0))
+_O_NOFOLLOW = int(os.__dict__.get("O_NOFOLLOW", 0))
+_O_DIRECTORY = int(os.__dict__.get("O_DIRECTORY", 0))
+_FCHMOD = os.__dict__.get("fchmod")
+_PC_CASE_SENSITIVE = os.pathconf_names.get("PC_CASE_SENSITIVE") if "pathconf_names" in os.__dict__ else None
+_CASE_INSENSITIVE_DEVS: dict[int, bool] = {}
+
+
+def _read_raw_file_bytes(path: str | os.PathLike[str]) -> bytes:
+    descriptor = os.open(path, os.O_RDONLY | _O_BINARY)
+    try:
+        size = int(os.fstat(descriptor).st_size)
+        if size > 0:
+            first = os.read(descriptor, size + 1)
+            if len(first) == size:
+                return first
+            chunks = [first] if first else []
+        else:
+            chunks = []
+        while True:
+            chunk = os.read(descriptor, 65536)
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+    finally:
+        os.close(descriptor)
+
+
+def _write_all_bytes(descriptor: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(descriptor, view)
+        if written <= 0:
+            raise OSError("short write while staging managed JSON file")
+        view = view[written:]
+
+
+def _open_private_stage_fd(tmp: Path, *, ensure_parent: Callable[[Path], None] | None) -> int:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY
+    try:
+        return os.open(tmp, flags, 0o600)
+    except FileNotFoundError:
+        if ensure_parent is None:
+            raise
+        ensure_parent(tmp.parent)
+        return os.open(tmp, flags, 0o600)
 
 
 def _ensure_private_stage_mode(fd: int, path: Path) -> None:
@@ -71,12 +120,13 @@ class _PathLock:
     回收它——互斥语义绝不破;一旦没人用了,GC 自动回收,锁表不再每见一个新文件就永久泄漏一把锁。
     """
 
-    __slots__ = ("lock", "__weakref__")
+    __slots__ = ("lock", "observed_path", "__weakref__")
 
     # LLM: 包装拥有唯一非重入锁；持有者不能只保留裸锁而丢弃包装。
     # 函数用途: 初始化此路径的唯一线程互斥锁。
-    def __init__(self) -> None:
+    def __init__(self, observed_path: str = "") -> None:
         self.lock = threading.Lock()
+        self.observed_path = observed_path
 
     # LLM: 只转发内部线程锁的占用布尔态，供既有测试与断言检查临界区是否仍持有，不改变锁所有权。
     # 函数用途: 查询当前路径线程锁是否处于加锁状态。
@@ -96,10 +146,13 @@ _PATH_LOCK_SHARDS = tuple(
 
 def _path_lock_snapshot() -> dict[str, _PathLock]:
     """在诊断中读取活跃锁的短暂投影。"""
-    active = {}
+    active: dict[str, _PathLock] = {}
     for guard, locks, _roots in _PATH_LOCK_SHARDS:
         with guard:
-            active.update(locks.items())
+            items = list(locks.items())
+        for raw_key, handle in items:
+            label = raw_key if isinstance(raw_key, str) else str(Path(handle.observed_path).resolve())
+            active[label] = handle
     return active
 
 
@@ -164,8 +217,9 @@ def read_json_object_report(
     """Read a JSON object and preserve a model-visible error for malformed files."""
 
     try:
-        # 3.14t：二进制一次读完再解析，不为每次读取新建 TextIOWrapper（_PyCodec_Lookup 驻留互斥锁热点）。
-        payload = decode_json_document(path.read_bytes())
+        # 3.14t：普通路径直接用原始 FD 二进制一次读完，不新建 TextIOWrapper / io.BufferedReader。
+        raw = _read_raw_file_bytes(path) if isinstance(path, (str, os.PathLike)) else path.read_bytes()
+        payload = decode_json_document(raw)
         if parse_nested_string and isinstance(payload, str):
             payload = json.loads(payload)
     except FileNotFoundError:
@@ -300,9 +354,8 @@ def complete_jsonl_end(handle: BinaryIO, size: int) -> int:
 # 函数用途: 读一个 JSONL 文件的记录列表（仅按 LF 切分）。
 def read_jsonl_text_lines(path: Path) -> tuple[str, ...]:
     if isinstance(path, Path):
-        # 禁止通用换行转换，以免裸 CR 在进入 JSONL 解析器前已变成 LF。
-        with path.open(encoding="utf-8", newline="\n") as stream:
-            return jsonl_lines(stream.read())
+        # 原始字节按 UTF-8 解码，不做通用换行转换，裸 CR 保持原样。
+        return jsonl_lines(_read_raw_file_bytes(path).decode("utf-8"))
     # 冻结读视图已经持有原文字节，沿其受信入口消费。
     return jsonl_lines(path.read_text(encoding="utf-8"))
 
@@ -322,9 +375,10 @@ def read_jsonl_objects_report(path: Path, *, context: str = "json_io.read_jsonl_
         # 冻结叶读口没有相邻路径权限，只有普通路径可查询分段旁车。
         snapshot = _read_capped_jsonl_segments(path) if isinstance(path, Path) else None
         if snapshot is None:
-            if not path.exists():
+            try:
+                lines, cap = read_jsonl_text_lines(path), 0
+            except FileNotFoundError:  # absent: missing JSONL file has zero committed rows
                 return JsonlObjectsReadReport([], [])
-            lines, cap = read_jsonl_text_lines(path), 0
         else:
             lines, cap = snapshot
     except (OSError, UnicodeDecodeError) as exc:
@@ -389,20 +443,19 @@ def write_private_text_file_atomic_unlocked(
     preserve_bytes: bool = False,
     durable: bool = True,
 ) -> None:
-    if ensure_parent_private:
-        ensure_private_dir(path.parent)
     tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
     replaced = False
     try:
         data = (_encode_text(content, newline="", errors="surrogateescape") if preserve_bytes
                 else _encode_text(content))
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb") as handle:
-            _ensure_private_stage_mode(handle.fileno(), tmp)
-            handle.write(data)
-            handle.flush()
+        fd = _open_private_stage_fd(tmp, ensure_parent=ensure_private_dir if ensure_parent_private else None)
+        try:
+            _ensure_private_stage_mode(fd, tmp)
+            _write_all_bytes(fd, data)
             if durable:
-                os.fsync(handle.fileno())
+                os.fsync(fd)
+        finally:
+            os.close(fd)
         if replace_once:
             _replace_with_retry(tmp, path, keep_mode=False, replace_once=True)
         else:
@@ -560,23 +613,20 @@ def write_private_json_file_atomic_no_newline_unlocked(
     check_io_deadline(deadline)
     content = serialize_private_json_no_newline(payload, sort_keys=sort_keys) if deadline is not None else None
     check_io_deadline(deadline)
-    if durable:
-        ensure_durable_private_dir(path.parent)
-    else:
-        ensure_private_dir(path.parent)
-    check_io_deadline(deadline)
     tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
     replaced = False
+    ensure_fn = ensure_durable_private_dir if durable else ensure_private_dir
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb") as handle:
-            _ensure_private_stage_mode(handle.fileno(), tmp)
+        fd = _open_private_stage_fd(tmp, ensure_parent=ensure_fn)
+        try:
+            _ensure_private_stage_mode(fd, tmp)
             check_io_deadline(deadline)
-            handle.write(_encode_text(content if deadline is not None
-                                      else serialize_private_json_no_newline(payload, sort_keys=sort_keys)))
+            _write_all_bytes(fd, _encode_text(content if deadline is not None
+                                              else serialize_private_json_no_newline(payload, sort_keys=sort_keys)))
             if durable:
-                handle.flush()
-                os.fsync(handle.fileno())
+                os.fsync(fd)
+        finally:
+            os.close(fd)
         check_io_deadline(deadline)
         options = {} if deadline is None else {"deadline": deadline}
         if replace_once:
@@ -615,7 +665,6 @@ def write_private_jsonl_records(path: Path, records: list[dict[str, object]], *,
 # 函数用途: 让原私有写者可立即拒绝争用，仍使用同一序列化和原子落盘。
 def append_private_text(path: Path, content: str, *, still_current: Callable[[], bool] | None = None, blocking: bool = True, deadline: float | None = None) -> None:
     check_io_deadline(deadline)
-    ensure_private_dir(path.parent)
     with _locked_json_path(path, blocking=blocking):
         check_io_deadline(deadline)
         if still_current is not None and not still_current():
@@ -632,12 +681,26 @@ def append_private_text_unlocked(path: Path, content: str, *, deadline: float | 
 
 # 函数用途: 锁内私有追加的共用叶；newline="" 时按 content 的 UTF-8 字节原样落盘（不做平台换行转换）。
 def _append_private_unlocked(path: Path, content: str, *, deadline: float | None, newline: str | None) -> None:
-    _ensure_private_file(path)
-    _tighten_private_file(path)
-    check_io_deadline(deadline)
-    with path.open("ab") as handle:
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | _O_BINARY
+    try:
+        descriptor = os.open(path, flags, 0o600)
+    except FileNotFoundError:
+        ensure_private_dir(path.parent)
+        descriptor = os.open(path, flags, 0o600)
+    try:
+        if os.name == "nt":
+            _tighten_private_file(path)
+        elif _FCHMOD is not None and stat.S_IMODE(os.fstat(descriptor).st_mode) & 0o077:
+            try:
+                _FCHMOD(descriptor, 0o600)
+            except OSError:  # keep: append still proceeds when existing owner cannot fchmod
+                pass
         check_io_deadline(deadline)
-        handle.write(_encode_text(content, newline=newline))
+        data = _encode_text(content, newline=newline)
+        check_io_deadline(deadline)
+        _write_all_bytes(descriptor, data)
+    finally:
+        os.close(descriptor)
 
 
 # LLM: 仅将原JSONL编码交给已有锁内append叶，调用方已准备父目录/原锁；不改sort_keys、尾换行或原异常。
@@ -658,24 +721,37 @@ def append_private_jsonl_records_unlocked(path: Path, records: list[dict[str, ob
 # 函数用途: 与 store_messages._seal_torn_jsonl_tail 同算法封住崩溃残尾；按大小预记偏移的调用方须先封再量。
 def seal_private_jsonl_tail_unlocked(path: Path, *, before_repair: Callable[[int, Path | None, int], None] | None = None) -> str:
     try:
-        handle = os.fdopen(os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)), "r+b", buffering=0)
-    except FileNotFoundError:
+        descriptor = os.open(path, os.O_RDWR | _O_NOFOLLOW | _O_BINARY)
+    except FileNotFoundError:  # absent: brand-new JSONL file has no tail to seal
         return ""
     except OSError as exc:
         if exc.errno in {errno.ELOOP, errno.EINVAL} and path.is_symlink():
             return ""
         raise
-    with handle:
-        size = os.fstat(handle.fileno()).st_size
-        handle.seek(max(size - 1, 0))
-        if not size or handle.read(1) == b"\n":
+    try:
+        size = int(os.fstat(descriptor).st_size)
+        if not size:
+            os.close(descriptor)
+            descriptor = -1
             return ""
+        os.lseek(descriptor, size - 1, os.SEEK_SET)
+        if os.read(descriptor, 1) == b"\n":
+            os.close(descriptor)
+            descriptor = -1
+            return ""
+        handle = os.fdopen(descriptor, "r+b", buffering=0)
+        descriptor = -1
+    except BaseException:
+        if descriptor >= 0:
+            os.close(descriptor)
+        raise
+    with handle:
         end = complete_jsonl_end(handle, size)
         handle.seek(end)
         tail = handle.read(size - end)
         try:
             completed = isinstance(json.loads(tail.decode("utf-8")), dict)
-        except (ValueError, UnicodeError, RecursionError):
+        except (ValueError, UnicodeError, RecursionError):  # keep: torn non-JSON tail is quarantined into sidecar below
             completed = False
         if completed:
             if before_repair is not None:
@@ -686,10 +762,12 @@ def seal_private_jsonl_tail_unlocked(path: Path, *, before_repair: Callable[[int
             sidecar = path.with_name(f".{path.name}.torn-{time.time_ns() // 1_000_000}")
             if before_repair is not None:
                 before_repair(end, sidecar, len(tail))
-            with os.fdopen(os.open(sidecar, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600), "wb") as kept:
-                kept.write(tail)
-                kept.flush()
-                os.fsync(kept.fileno())
+            kept_fd = os.open(sidecar, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY, 0o600)
+            try:
+                _write_all_bytes(kept_fd, tail)
+                os.fsync(kept_fd)
+            finally:
+                os.close(kept_fd)
             handle.truncate(end)
         os.fsync(handle.fileno())
     return "completed" if completed else "quarantined"
@@ -704,7 +782,6 @@ def append_private_jsonl_records(path: Path, records: list[dict[str, object]], *
         return
     check_io_deadline(deadline)
     options = {} if deadline is None else {"deadline": deadline}
-    ensure_private_dir(path.parent)
     with _locked_json_path(path, blocking=blocking):
         append_private_jsonl_records_unlocked(path, records, sort_keys=sort_keys, **options)
 
@@ -1075,54 +1152,54 @@ def _tighten_private_file(path: Path) -> None:
         return
 
 
+def _is_case_insensitive_device(dev: int, parent_str: str) -> bool:
+    cached = _CASE_INSENSITIVE_DEVS.get(dev)
+    if cached is not None:
+        return cached
+    insensitive = False
+    if _PC_CASE_SENSITIVE is not None:
+        try:
+            insensitive = os.pathconf(parent_str, _PC_CASE_SENSITIVE) == 0
+        except OSError:  # absent: filesystems without PC_CASE_SENSITIVE pathconf treat POSIX names as exact
+            insensitive = False
+    _CASE_INSENSITIVE_DEVS[dev] = insensitive
+    return insensitive
+
+
 # LLM: common与Gateway共用此唯一工厂；返回包装的强引用必须保留至等待和临界区全部结束。
 # 函数用途: 取得同一规范路径可弱缓存的线程锁句柄。
 def path_thread_lock(path: Path) -> _PathLock:
+    observed = os.path.abspath(os.fspath(path))
     key = _path_lock_key(path)
     guard, locks, _roots = _PATH_LOCK_SHARDS[hash(key) % _PATH_LOCK_SHARD_COUNT]
     with guard:
         handle = locks.get(key)
         if handle is None:
-            handle = _PathLock()
+            handle = _PathLock(observed)
             locks[key] = handle
         return handle
 
 
-def _path_lock_key(path: Path) -> str:
-    # 保留 Windows 实际大小写/挂载点及非常规路径的原解析。
-    if os.name == "nt" or path.name in ("", ".."):
+def _path_lock_key(path: Path) -> tuple[int, int, str] | str:
+    # 保留 Windows 实际大小写/挂载点及非常规路径的原解析；文件夹存在时用 (父目录 dev, ino, 文件名) 而不做 realpath。
+    if os.name == "nt" or path.name in ("", ".", ".."):
         return str(path.resolve())
-    absolute = path.absolute()
-    parent = str(absolute.parent)
-    try:
-        root_info = os.stat(parent)
+    abs_str = os.path.abspath(os.fspath(path))
+    parent_str, leaf_name = os.path.split(abs_str)
+    if not leaf_name or leaf_name in (".", ".."):
+        return str(path.resolve())
+    identity = held_directory_identity(parent_str)
+    if identity is None:
         try:
-            entry = os.lstat(absolute)
-        except FileNotFoundError:
-            entry = None
-        if not stat.S_ISDIR(root_info.st_mode) or (entry is not None and stat.S_ISLNK(entry.st_mode)):
+            root_info = os.stat(parent_str)
+        except OSError:
             return str(path.resolve())
-    except OSError:
-        return str(path.resolve())
-
-    identity = (root_info.st_dev, root_info.st_ino)
-    guard, _locks, roots = _PATH_LOCK_SHARDS[hash(parent) % _PATH_LOCK_SHARD_COUNT]
-    with guard:
-        cached = roots.get(parent)
-        if cached is not None:
-            roots.move_to_end(parent)
-    if cached is not None and cached[0] == identity and _root_matches(cached[1], identity, parent):
-        return os.path.join(cached[1], absolute.name)
-
-    canonical = str(absolute.parent.resolve())
-    if not _root_matches(canonical, identity):
-        return str(path.resolve())
-    with guard:
-        roots[parent] = (identity, canonical)
-        roots.move_to_end(parent)
-        if len(roots) > _PATH_LOCK_ROOTS_PER_SHARD:
-            roots.popitem(last=False)
-    return os.path.join(canonical, absolute.name)
+        if not stat.S_ISDIR(root_info.st_mode):
+            return str(path.resolve())
+        identity = (int(root_info.st_dev), int(root_info.st_ino))
+    dev, ino = identity
+    normalized_leaf = leaf_name.casefold() if _is_case_insensitive_device(dev, parent_str) else leaf_name
+    return (dev, ino, normalized_leaf)
 
 
 def _root_matches(canonical: str, identity: tuple[int, int], observed: str | None = None) -> bool:
@@ -1469,7 +1546,10 @@ def _windows_lock_descriptor(descriptor: int, *, blocking: bool) -> None:
 def _sync_parent_directory(path: Path) -> None:
     if os.name == "nt":
         return
-    descriptor = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    parent_str = os.path.abspath(os.fspath(path.parent))
+    if sync_held_directory(parent_str):
+        return
+    descriptor = os.open(parent_str, os.O_RDONLY | _O_DIRECTORY)
     try:
         os.fsync(descriptor)
     finally:
