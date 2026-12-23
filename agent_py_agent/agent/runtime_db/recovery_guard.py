@@ -39,6 +39,7 @@ _UNGATED_OPENINGS: Counter[Path] = Counter()
 _PARKED = OrderedDict()
 # 仅活跃作用域持有引用，最后一个使用者离开时关闭该模式唯一的空闲读连接。
 _READER_USERS = Counter()
+_OPENING_READERS = Counter()
 # 在同一把 _PARKED_LOCK 下维护“库路径 -> 分组键表”与“库路径 -> 精确停放连接数”，避免持全局锁线性扫描 _PARKED。
 _PARKED_BY_PATH: dict[Path, dict[tuple, None]] = {}
 _PARKED_PATH_COUNTS: dict[Path, int] = {}
@@ -108,10 +109,11 @@ def _parked_pop_path_locked(path: Path) -> list:
 def _after_fork():
     global _HELD_FEED, _HELD_LOCK, _PARKED, _PARKED_BY_PATH, _PARKED_PATH_COUNTS
     global _PARKED_LRU, _PARKED_LOCK, _UNCLOSED_PARKED, _UNCLOSED_RETIREMENT_CURSOR
-    global _EXCLUSIVE_PATHS, _UNGATED_OPENINGS, _READER_USERS
+    global _EXCLUSIVE_PATHS, _UNGATED_OPENINGS, _READER_USERS, _OPENING_READERS
     _HELD_LOCK = threading.Lock()
     _HELD_FEED = GaugeFeed()
     _EXCLUSIVE_PATHS, _UNGATED_OPENINGS, _READER_USERS = {}, Counter(), Counter()
+    _OPENING_READERS = Counter()
     _INHERITED_PARKED.extend((_PARKED, _UNCLOSED_PARKED))
     _PARKED, _PARKED_LRU, _UNCLOSED_PARKED = OrderedDict(), OrderedDict(), []
     _PARKED_BY_PATH, _PARKED_PATH_COUNTS = {}, {}
@@ -915,14 +917,24 @@ def mark_runtime_connection_shareable(conn, key, opened_facts=None) -> bool:
     return True
 
 
-def bind_projection_reader(conn, key):
-    """只读租期独占借用，空闲时交给现有停放栈，让 EX 和额度回收都能取走。"""
-    record = _records()[0][id(conn)]
-    if not record["readonly"] or runtime_db_exclusive_owned(record["path"]):
-        return
+def connect_projection_reader(connect, key):
+    """SH 到连接登记之间也可能有人取 EX。先记住开库前的代次，期间退役则归还即关。"""
+    path = key[0]
     with _PARKED_LOCK:
-        epoch = _PARKED_EPOCHS.get(record["path"], 0)
-    record.update(shared=key, epoch=epoch, attributes=(conn.row_factory, conn.text_factory, conn.isolation_level))
+        _OPENING_READERS[path] += 1
+        epoch = _PARKED_EPOCHS.get(path, 0)
+    try:
+        conn = connect()
+    finally:
+        with _PARKED_LOCK:
+            _OPENING_READERS[path] -= 1
+            if not _OPENING_READERS[path]:
+                del _OPENING_READERS[path]
+        _prune_parked_epoch(path)
+    record = _records()[0][id(conn)]
+    if record["readonly"] and not runtime_db_exclusive_owned(path):
+        record.update(shared=key, epoch=epoch, attributes=(conn.row_factory, conn.text_factory, conn.isolation_level))
+    return conn
 
 
 def retain_projection_reader(key):
@@ -1154,7 +1166,7 @@ def _prune_parked_epoch(path) -> None:
     if live:
         return
     with _PARKED_LOCK:
-        if path not in _PARKED_PATH_COUNTS:
+        if path not in _PARKED_PATH_COUNTS and path not in _OPENING_READERS:
             _PARKED_EPOCHS.pop(path, None)
 
 

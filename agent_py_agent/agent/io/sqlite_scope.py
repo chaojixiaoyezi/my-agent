@@ -18,7 +18,7 @@ from typing import NamedTuple
 
 from ..runtime_db.recovery_guard import (
     RuntimeDatabaseDeferred,
-    bind_projection_reader,
+    connect_projection_reader,
     checkout_parked_runtime_connection,
     close_runtime_connection,
     discard_projection_reader,
@@ -1057,9 +1057,7 @@ def scoped_projection_read(path, connect, *, generation):
         return
 
     def open_reader():
-        conn = connect()
-        bind_projection_reader(conn, slot.parked)
-        return conn
+        return connect_projection_reader(connect, slot.parked)
 
     with _projection_lease(scope, key, slot, open_reader) as lease:
         yield lease

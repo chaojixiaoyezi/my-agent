@@ -247,3 +247,24 @@ def test_explicit_short_read_inside_lane_does_not_take_its_connection(database):
         with reader.readonly_sqlite_connection(database) as again:
             assert again._target is first._target
     assert physical_sqlite_close_confirmed(first._target)
+
+
+def test_exclusive_during_native_open_prevents_parking(database, monkeypatch):
+    from agent_py_agent.agent.io.sqlite_pool import physical_sqlite_close_confirmed
+
+    native = sqlite3.connect
+
+    def try_exclusive():
+        with guard.runtime_db_generation_guard(database, exclusive=True, create_intent=False):
+            pytest.fail("读者已持有共享门，不能换库")
+
+    def opening(path, **options):
+        with pytest.raises(guard.RuntimeDatabaseDeferred, match="generation_busy"):
+            pool.submit(try_exclusive).result()
+        return native(path, **options)
+
+    with sqlite_connection_scope(True), ThreadPoolExecutor(1) as pool:
+        monkeypatch.setattr(sqlite3, "connect", opening)
+        with reader.readonly_sqlite_connection(database) as active:
+            assert active.execute("PRAGMA user_version").fetchone() == (1,)
+        assert physical_sqlite_close_confirmed(active._target)
