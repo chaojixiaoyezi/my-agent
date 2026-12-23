@@ -266,6 +266,7 @@ def _configure_local_wal_connection(conn: sqlite3.Connection) -> None:
 # LLM: C仅固定初始化/事务叶复用原global scope，所有source/callback只在当前借用栈，不新增上下文或状态权威。
 # 类用途: 管理原schema与连接，确保旧库迁移和C每次末写来源都准确。
 class LocalStoreSchemaMixin:
+    _managed_owner_root = None
 
     # LLM: 建目录/建表会写盘，摘要命中时只读取 FTS 状态；原正文回填仍在 schema 事务外执行。
     # LLM: C分支只保存IO策略，实际出生/DDL依当前原scope；默认分支及完整schema guard不变。
@@ -487,8 +488,16 @@ class LocalStoreSchemaMixin:
                 timeout = _LOCAL_CONNECTION_TIMEOUT.get()
                 deadline = time.monotonic() + timeout
                 conn = resources.enter_context(_shadow_aware_connection(self.db_path, lambda: scoped_connection(
-                    self.db_path, False, self._connect, admission_wait_seconds=timeout, database_deadline=deadline)))
+                    self.db_path, False, self._connect, rebuild_projection=self._managed_owner_root is not None and self._start_empty,
+                    admission_wait_seconds=timeout, database_deadline=deadline)))
             yield conn
+
+    # 有用户目录的用户，操作账在 runtime.db，对话在会话目录；这里是检索记录、工具正文和任务投影，文件丢了本来就从空库开始。
+    # 写坏了同样办理，坏文件留在旁边：否则这位用户再也得不到回答，管理员的坏了整个网关起不来。
+    # 没有用户目录的本地运行把操作账记在本库，不能当空的，照旧报错。
+    def _start_empty(self):
+        logger.warning("LOCAL_STORE_DAMAGED path=%s next_action=damaged file kept as local.db.damaged-*, starting empty", self.db_path)
+        return {"source": "conversations_and_runtime_db"}
 
 
     @contextmanager

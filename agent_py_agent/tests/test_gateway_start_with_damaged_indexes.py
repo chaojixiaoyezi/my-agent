@@ -1,14 +1,19 @@
 """主身份的 Agent 在构造时就打开的可重建索引：写坏了先保全再重建，不能让整个网关起不来，也不能丢历史和到期轮次。"""
 import gc
 import random
+import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 from agent_py_agent.agent.collaboration.store import CollaborationStore
+from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.io.sqlite_pool import retire_idle_connections
+from agent_py_agent.agent.local_storage.records import LocalRecordInput
+from agent_py_agent.agent.local_storage.store import LocalStore
 from agent_py_agent.agent.scheduler.repository import SchedulerRepository
+from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.agent.subagents.manager import SubAgentManager
 from agent_py_agent.tests.test_res_w14_scheduler_history_self_heal import (
     _create_job,
@@ -88,8 +93,11 @@ def test_damaged_collaboration_index_is_rebuilt_from_the_cases(tmp_path, caplog,
     assert _kept(index) == [content] and f"COLLABORATION_INDEX_REBUILT path={index}" in caplog.text
 
 
-# 只登记了一个 run 的小库砍掉后半，打开时读到的页都还在，起步和查询照常，不在这里重建。
-@pytest.mark.parametrize("damage", [_schema_page, _random], ids=["schema_page", "random_bytes"])
+# 几乎空的小库砍掉后半，打开时读到的页都还在，起步照常，不在打开时重建。
+SEEN_AT_OPEN = pytest.mark.parametrize("damage", [_schema_page, _random], ids=["schema_page", "random_bytes"])
+
+
+@SEEN_AT_OPEN
 def test_damaged_subagent_run_index_is_rebuilt_from_the_runs(tmp_path, caplog, damage):
     before = SubAgentManager(tmp_path / "subagents")
     run_id = before.create_run(goal="查资料", thought="", plan=[]).id
@@ -123,3 +131,43 @@ def test_two_threads_that_meet_the_same_damaged_run_index_both_go_on(tmp_path):
     while not first.persistence.run_index.backfill(first.persistence.load)["complete"]:
         pass
     assert second.persistence.run_index.known_ids([run_id]) == {run_id}
+
+
+def _note(store, name):
+    store.upsert_record(LocalRecordInput(source_type="tool_output", source_id=name, title=name, content="内容 " * 400))
+    return store.count_records(source_type="tool_output")
+
+
+@SEEN_AT_OPEN
+def test_a_damaged_store_of_a_person_starts_empty_and_keeps_the_damaged_file(tmp_path, caplog, damage):
+    path = tmp_path / "home" / "local_store" / "local.db"
+    assert _note(LocalStore(path, _managed_owner_root=tmp_path / "home"), "before") == 1
+    content = _break(path, damage)
+
+    started = LocalStore(path, _managed_owner_root=tmp_path / "home")
+
+    assert _note(started, "after") == 1, "旧记录在坏文件里，新记录照常写"
+    assert _kept(path) == [content] and f"LOCAL_STORE_DAMAGED path={path}" in caplog.text
+
+
+def test_a_store_without_a_home_holds_the_operation_ledger_and_is_not_emptied(tmp_path):
+    path = tmp_path / "local.db"
+    _note(LocalStore(path), "before")
+    content = _break(path, _random)
+
+    with pytest.raises(sqlite3.DatabaseError):
+        LocalStore(path)
+    assert path.read_bytes() == content
+
+
+def test_the_agent_of_the_administrator_starts_with_a_damaged_store(tmp_path):
+    config = AgentConfig(model_backend="echo", my_agent_home=str(tmp_path / "home"))
+    path = SimpleAgent(config, tmp_path).local_store.db_path
+    _break(path, _random)
+
+    started = SimpleAgent(config, tmp_path)
+
+    thread = started.conversation_store.threads.get_or_create({
+        "canonical_user_id": "u", "channel": "tui", "channel_conversation_id": "c", "channel_user_id": "u", "now": 1.0})
+    started.conversation_store.messages.append({"thread_id": thread.thread_id, "role": "user", "content": "你好", "channel": "tui"})
+    assert started.local_store.db_path == path and len(_kept(path)) == 1
