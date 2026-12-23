@@ -22,6 +22,7 @@ def person_table_exports() -> tuple[TableExport, ...]:
     from ..agent.conversation.guidance_pending_index import export_guidance_to_files
     from ..agent.conversation.observation_index import export_observations_to_files
     from ..agent.observability.task_call_retention import export_task_calls_sqlite_for_rollback
+    from ..agent.user_space.fr_export import export_model_usage
 
     def call_records(owner_home: Path) -> list[Path]:
         written = export_task_calls_sqlite_for_rollback(owner_home)
@@ -33,6 +34,7 @@ def person_table_exports() -> tuple[TableExport, ...]:
         (("conversation_observations", "conversation_observation_acks"), export_observations_to_files),
         (("telemetry_segments", "telemetry_task_calls", "telemetry_rounds", "telemetry_legacy", "telemetry_pieces",
           "telemetry_verified", "telemetry_progress"), call_records),
+        (("model_usage_events", "model_usage_legacy_retirements"), export_model_usage),
     )
 
 

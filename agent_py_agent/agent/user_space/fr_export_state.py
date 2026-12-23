@@ -292,8 +292,19 @@ def _sources(db):
     return current, False
 
 
+def has_model_usage_rows(db) -> bool:
+    for table in ('model_usage_events', 'model_usage_legacy_retirements'):
+        present = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+            (table,),
+        ).fetchone()
+        if present is not None and db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone() is not None:
+            return True
+    return False
+
+
 def has_rows(db):
-    if kept_store.has_kept_rows(db):
+    if kept_store.has_kept_rows(db) or has_model_usage_rows(db):
         return True
     rows, segments = _sources(db)
     return rows and (segments or db.execute('SELECT 1 FROM fr_namespace LIMIT 1').fetchone() is not None)
@@ -524,3 +535,338 @@ def require_exported(specs, read_header, *, check_authoritative_files):
                 ticket, _, raised, _ = read_header(owner, spec)
                 need(ticket.epoch == epoch and (raised or ticket.epoch != spec.epoch),
                      'WATERMARK_CHANGED', witnessed[0][1])
+
+
+def count_model_usage_state(root: Path) -> tuple[int, int]:
+    """只读统计 (model_usage_events + legacy_retirements 行数, 已启用 user_model_usage 空间标记数)。"""
+    owner_root = Path(root)
+    db_path = kept_store.db_path_for_root(owner_root, 'user')
+    if not os.path.exists(db_path):
+        return 0, 0
+    with kept_store._borrow_read_connection(owner_root, 'user', writable_hint=False) as conn:
+        rows = 0
+        for table in ('model_usage_events', 'model_usage_legacy_retirements'):
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+                (table,),
+            ).fetchone() is not None:
+                rows += int(conn.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0])
+        fams = 0
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_families' LIMIT 1"
+        ).fetchone() is not None:
+            fams = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM kept_families "
+                    "WHERE enabled=1 AND (family LIKE 'user_model_usage:%' OR family='user_model_usage')"
+                ).fetchone()[0]
+            )
+    return rows, fams
+
+
+def _build_legacy_owner_usage_sqlite(
+    dest_tmp: Path,
+    retirement_rows: list[tuple[str, str, int, float, str]],
+) -> None:
+    import sqlite3 as _sqlite3
+    import uuid as _uuid
+    from contextlib import closing as _closing
+
+    from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
+
+    with _closing(_sqlite3.connect(dest_tmp)) as conn:
+        conn.execute('PRAGMA journal_mode=DELETE')
+        conn.execute('PRAGMA auto_vacuum=INCREMENTAL')
+        conn.execute(f'PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}')
+        conn.execute('BEGIN IMMEDIATE')
+        conn.execute('CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)')
+        conn.execute(
+            'CREATE TABLE IF NOT EXISTS thread_meta(thread_id TEXT NOT NULL,key TEXT NOT NULL,'
+            'value TEXT NOT NULL,PRIMARY KEY(thread_id,key))'
+        )
+        conn.execute(
+            'CREATE TABLE IF NOT EXISTS events(thread_id TEXT NOT NULL,id TEXT NOT NULL,offset INTEGER,'
+            "length INTEGER,digest TEXT,file TEXT NOT NULL DEFAULT '',created_at REAL,PRIMARY KEY(thread_id,id))"
+        )
+        conn.execute('CREATE INDEX IF NOT EXISTS events_thread_source ON events(thread_id,file)')
+        conn.execute('CREATE INDEX IF NOT EXISTS events_thread_time ON events(thread_id,created_at,id)')
+        conn.execute(
+            'CREATE INDEX IF NOT EXISTS events_thread_time_missing ON events(thread_id,id) WHERE created_at IS NULL'
+        )
+        for table in ('totals', 'active_totals', 'carried_totals'):
+            conn.execute(
+                f'CREATE TABLE IF NOT EXISTS {table}(thread_id TEXT NOT NULL,scope TEXT NOT NULL,'
+                'calls TEXT,count INTEGER,known INTEGER,PRIMARY KEY(thread_id,scope))'
+            )
+        for table in ('diagnostics', 'active_diagnostics', 'carried_diagnostics'):
+            conn.execute(
+                f'CREATE TABLE IF NOT EXISTS {table}(thread_id TEXT NOT NULL,key TEXT NOT NULL,'
+                'count INTEGER,PRIMARY KEY(thread_id,key))'
+            )
+        conn.execute(
+            'CREATE TABLE IF NOT EXISTS archives(thread_id TEXT NOT NULL,file TEXT NOT NULL,'
+            'offset INTEGER,size INTEGER,complete INTEGER,sha256 TEXT,PRIMARY KEY(thread_id,file))'
+        )
+        conn.execute('CREATE INDEX IF NOT EXISTS archives_thread_work ON archives(thread_id,complete,file)')
+        conn.execute(
+            'CREATE TABLE IF NOT EXISTS legacy_retirements(thread_id TEXT PRIMARY KEY,legacy_name TEXT NOT NULL,'
+            'status TEXT NOT NULL,event_count INTEGER NOT NULL,verified_at REAL NOT NULL,files TEXT NOT NULL)'
+        )
+        conn.execute("INSERT OR IGNORE INTO meta VALUES ('schema_version','owner_usage.v1')")
+        conn.execute("INSERT OR IGNORE INTO meta VALUES ('owner_db_id',?)", (_uuid.uuid4().hex,))
+        for thread_id, legacy_name, status, event_count, verified_at, files_json in retirement_rows:
+            conn.execute(
+                'INSERT INTO legacy_retirements VALUES (?, ?, ?, ?, ?, ?)',
+                (thread_id, legacy_name, status, event_count, verified_at, files_json),
+            )
+        conn.commit()
+
+
+def _verify_existing_retirement_sqlite(
+    db_path: Path,
+    expected_rows: list[tuple[str, str, int, float, str]],
+) -> bool:
+    import sqlite3 as _sqlite3
+    import stat as _stat
+    from contextlib import closing as _closing
+
+    try:
+        info = db_path.lstat()
+    except FileNotFoundError:  # absent: destination sqlite file does not exist
+        return False
+    if not _stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        return False
+    if any(os.path.lexists(f'{db_path}{ext}') for ext in ('-wal', '-shm', '-journal')):
+        return False
+    try:
+        with _closing(_sqlite3.connect(db_path.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+            has_tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_retirements' LIMIT 1"
+            ).fetchone()
+            if has_tbl is None:
+                return False
+            actual = [
+                (str(r[0]), str(r[1]), str(r[2]), int(r[3]), float(r[4]), str(r[5]))
+                for r in conn.execute(
+                    'SELECT thread_id, legacy_name, status, event_count, verified_at, files '
+                    'FROM legacy_retirements ORDER BY thread_id'
+                ).fetchall()
+            ]
+    except _sqlite3.Error:  # keep: unreadable target SQLite treated as export conflict, original file preserved
+        return False
+    return actual == expected_rows
+
+
+def export_model_usage(
+    root: Path,
+    *,
+    target_root: Path | None = None,
+) -> list[Path]:
+    """退回 1208 导回：按空间与会话逐字节、原顺序写回 model_usage/<thread>.jsonl，并还原 legacy_retirements。"""
+    import stat as _stat
+    import uuid as _uuid
+
+    from ..common.nofollow_fs import ensure_private_dir
+    from ..conversation.store_io import safe_file_stem
+    from ..conversation.usage_index import valid_usage_space
+
+    owner_root = Path(root)
+    dest_root = owner_root if target_root is None else Path(target_root)
+    in_place = target_root is None or dest_root.resolve(strict=False) == owner_root.resolve(strict=False)
+    db_path = kept_store.db_path_for_root(owner_root, 'user')
+    if not os.path.exists(db_path):
+        return []
+
+    jsonl_plans: list[tuple[Path, bytes, int | None]] = []
+    retire_plans: dict[str, list[tuple[str, str, str, int, float, str]]] = {}
+
+    with kept_store._borrow_read_connection(owner_root, 'user', writable_hint=False) as conn:
+        has_events_tbl = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_usage_events' LIMIT 1"
+            ).fetchone()
+            is not None
+        )
+        has_retire_tbl = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_usage_legacy_retirements' LIMIT 1"
+            ).fetchone()
+            is not None
+        )
+        has_fam_tbl = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_families' LIMIT 1"
+            ).fetchone()
+            is not None
+        )
+        has_markers = bool(
+            has_fam_tbl
+            and conn.execute(
+                "SELECT 1 FROM kept_families "
+                "WHERE enabled=1 AND (family LIKE 'user_model_usage:%' OR family='user_model_usage') LIMIT 1"
+            ).fetchone()
+        )
+
+        threads = (
+            conn.execute(
+                'SELECT DISTINCT space, thread_id FROM model_usage_events ORDER BY space, thread_id'
+            ).fetchall()
+            if has_events_tbl
+            else []
+        )
+        retire_rows = (
+            conn.execute(
+                'SELECT space, thread_id, legacy_name, status, event_count, verified_at, files '
+                'FROM model_usage_legacy_retirements ORDER BY space, thread_id'
+            ).fetchall()
+            if has_retire_tbl
+            else []
+        )
+
+        if not threads and not retire_rows and not (in_place and has_markers):
+            return []
+
+        seen_targets: set[Path] = set()
+        for space_val, tid_val in threads:
+            space = str(space_val)
+            thread_id = str(tid_val)
+            if not valid_usage_space(space):
+                raise ValueError(f'MODEL_USAGE_EXPORT_INVALID_SPACE: {space}')
+            stem = safe_file_stem(thread_id)
+            if not stem or stem in ('.', '..') or '/' in stem or '\\' in stem:
+                raise ValueError(f'MODEL_USAGE_EXPORT_INVALID_THREAD: {thread_id}')
+            dest = dest_root.joinpath(*space.split('/'), f'{stem}.jsonl')
+            if dest in seen_targets:
+                raise ValueError(f'MODEL_USAGE_EXPORT_STEM_COLLISION: {dest}')
+            seen_targets.add(dest)
+
+            chunks: list[bytes] = []
+            expected_offset = 0
+            prev_chunk: bytes | None = None
+            max_ts: float | None = None
+            for offset_val, created_val, kind_val, raw_blob in conn.execute(
+                'SELECT byte_offset, created_at, row_kind, raw_line FROM model_usage_events '
+                'WHERE space=? AND thread_id=? ORDER BY byte_offset',
+                (space, thread_id),
+            ).fetchall():
+                offset = int(offset_val)
+                raw = bytes(raw_blob)
+                if offset != expected_offset:
+                    raise ValueError(
+                        f'MODEL_USAGE_EXPORT_NON_CONTIGUOUS: space={space} thread={thread_id} '
+                        f'expected={expected_offset} actual={offset}'
+                    )
+                if prev_chunk is not None and not prev_chunk.endswith(b'\n'):
+                    raise ValueError(
+                        f'MODEL_USAGE_EXPORT_MISSING_NEWLINE: space={space} thread={thread_id} offset={offset}'
+                    )
+                chunks.append(raw)
+                expected_offset += len(raw)
+                prev_chunk = raw
+                if int(kind_val) == 0:
+                    ts = float(created_val)
+                    if max_ts is None or ts > max_ts:
+                        max_ts = ts
+
+            payload = b''.join(chunks)
+            mtime_ns = int(max_ts * 1_000_000_000) if max_ts is not None and max_ts > 0 else None
+            if os.path.lexists(dest):
+                info = dest.lstat()
+                if not _stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or dest.read_bytes() != payload:
+                    raise ValueError(f'MODEL_USAGE_EXPORT_CONFLICT: {dest}')
+            jsonl_plans.append((dest, payload, mtime_ns))
+
+        for r in retire_rows:
+            space = str(r[0])
+            if not valid_usage_space(space):
+                raise ValueError(f'MODEL_USAGE_EXPORT_INVALID_SPACE: {space}')
+            retire_plans.setdefault(space, []).append(
+                (str(r[1]), str(r[2]), str(r[3]), int(r[4]), float(r[5]), str(r[6]))
+            )
+
+    for space, rows_for_space in retire_plans.items():
+        db_dest = dest_root.joinpath(*space.split('/'), '.owner-usage-index.sqlite3')
+        if os.path.lexists(db_dest) and not _verify_existing_retirement_sqlite(db_dest, rows_for_space):
+            raise ValueError(f'MODEL_USAGE_EXPORT_CONFLICT: {db_dest}')
+
+    written: list[Path] = []
+    synced_dirs: set[Path] = set()
+
+    for dest, payload, mtime_ns in jsonl_plans:
+        if os.path.lexists(dest):
+            written.append(dest)
+            continue
+        ensure_private_dir(dest.parent)
+        tmp = dest.parent / f'.{dest.name}.{_uuid.uuid4().hex}.tmp'
+        replaced = False
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, 'wb') as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if mtime_ns is not None:
+                os.utime(tmp, ns=(mtime_ns, mtime_ns))
+            tmp.replace(dest)
+            replaced = True
+            synced_dirs.add(dest.parent)
+            written.append(dest)
+        finally:
+            if not replaced:
+                try:
+                    tmp.unlink()
+                except FileNotFoundError:  # absent: export temp file was not created or already cleaned up
+                    pass
+
+    for space, rows_for_space in sorted(retire_plans.items()):
+        db_dest = dest_root.joinpath(*space.split('/'), '.owner-usage-index.sqlite3')
+        if os.path.lexists(db_dest):
+            written.append(db_dest)
+            continue
+        ensure_private_dir(db_dest.parent)
+        tmp = db_dest.parent / f'.{db_dest.name}.{_uuid.uuid4().hex}.tmp'
+        replaced = False
+        try:
+            _build_legacy_owner_usage_sqlite(tmp, rows_for_space)
+            if os.name == 'posix':
+                os.chmod(tmp, 0o600)
+            fd = os.open(tmp, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            tmp.replace(db_dest)
+            replaced = True
+            synced_dirs.add(db_dest.parent)
+            written.append(db_dest)
+        finally:
+            if not replaced:
+                for suffix in ('', '-wal', '-shm', '-journal'):
+                    try:
+                        Path(f'{tmp}{suffix}').unlink()
+                    except FileNotFoundError:  # absent: temp sqlite sidecar was never created
+                        pass
+
+    for directory in synced_dirs:
+        kept_store._sync_parent_dir(directory)
+
+    if in_place:
+        with kept_store.transaction(owner_root, scope='user', durable=True) as conn:
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_usage_events' LIMIT 1"
+            ).fetchone() is not None:
+                conn.execute('DELETE FROM model_usage_events')
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_usage_legacy_retirements' LIMIT 1"
+            ).fetchone() is not None:
+                conn.execute('DELETE FROM model_usage_legacy_retirements')
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_families' LIMIT 1"
+            ).fetchone() is not None:
+                conn.execute(
+                    "DELETE FROM kept_families "
+                    "WHERE family LIKE 'user_model_usage:%' OR family='user_model_usage'"
+                )
+        kept_store.close_connections(owner_root, scope='user')
+
+    return written

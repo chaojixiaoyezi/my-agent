@@ -845,6 +845,40 @@ _BASE_RUNTIME_SQL = (
         value TEXT NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS model_usage_events (
+        space TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        byte_offset INTEGER NOT NULL CHECK(byte_offset >= 0),
+        event_id TEXT NOT NULL,
+        scope_key TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        row_kind INTEGER NOT NULL DEFAULT 0,
+        raw_line BLOB NOT NULL,
+        PRIMARY KEY(space, thread_id, byte_offset),
+        UNIQUE(space, thread_id, event_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_model_usage_events_scope "
+    "ON model_usage_events(space, thread_id, scope_key, byte_offset) WHERE row_kind = 0",
+    "CREATE INDEX IF NOT EXISTS idx_model_usage_events_thread_time "
+    "ON model_usage_events(space, thread_id, created_at, event_id) WHERE row_kind = 0",
+    "CREATE INDEX IF NOT EXISTS idx_model_usage_events_space_time "
+    "ON model_usage_events(space, created_at, thread_id) WHERE row_kind = 0",
+    "CREATE INDEX IF NOT EXISTS idx_model_usage_events_corrupt "
+    "ON model_usage_events(space, thread_id) WHERE row_kind > 0",
+    """
+    CREATE TABLE IF NOT EXISTS model_usage_legacy_retirements (
+        space TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        legacy_name TEXT NOT NULL,
+        status TEXT NOT NULL,
+        event_count INTEGER NOT NULL,
+        verified_at REAL NOT NULL,
+        files TEXT NOT NULL,
+        PRIMARY KEY(space, thread_id)
+    )
+    """,
 )
 
 

@@ -644,26 +644,21 @@ def test_real_usage_writer_ledger_and_sqlite_survive_retirement(tmp_path, entry_
     usage = root / "model_usage"
     ledger = usage / f"{thread.thread_id}.jsonl"
     database = store.model_usage._index(thread.thread_id).path
-    assert ledger.is_file() and database.is_file()
-    assert json.loads(ledger.read_text().splitlines()[0])["event_id"] == event.event_id
-    sidecars = {path: path.read_bytes() for path in usage.iterdir() if path.is_file()
-                and path not in (ledger, database) and not path.name.endswith(("-wal", "-shm", "-journal"))}
-    assert sidecars
-    before = {ledger.relative_to(root): ledger.read_bytes()}
+    assert not ledger.exists() and database.is_file()
+    events_before, errors_before = store.model_usage.events_report(thread.thread_id)
+    assert not errors_before and [item.event_id for item in events_before] == [event.event_id]
     report = service.apply(now=NOW)
     assert not report.scan_partial, report.scan_cursor
     moved = next(action for action in report.actions if action.record_id == thread.thread_id)
     assert moved.status == "trashed" and not ledger.exists() and database.is_file()
-    assert {relative: (moved.destination / "payload" / relative).read_bytes() for relative in before} == before
-    assert {path: path.read_bytes() for path in sidecars} == sidecars
-    assert not (moved.destination / "payload" / database.relative_to(root)).exists()
     connection = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
     try:
         assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-        assert connection.execute("SELECT count(*) FROM events WHERE thread_id=?",
+        assert connection.execute("SELECT count(*) FROM model_usage_events WHERE thread_id=?",
                                   (thread.thread_id,)).fetchone() == (0,)
     finally:
         connection.close()
+    assert store.model_usage.events_report(thread.thread_id) == ([], [])
 
 
 # LLM: usage目录或叶的链接都不能让未知文件混入退休清单；整条会话必须保留并有typed诊断。
