@@ -623,6 +623,8 @@ def runtime_db_generation_guard(
         finally:
             os.close(descriptor)
         return
+    # 直接打开可能没有上层作用域准入，或刚在额度账本里排过队。
+    begin_sqlite_borrow(path)
     if exclusive:
         if create_intent:
             request_runtime_db_recovery(path)

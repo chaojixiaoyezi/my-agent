@@ -123,3 +123,27 @@ def test_held_reader_validates_sidefiles_each_tick(database, suffix, monkeypatch
                 pytest.fail("车道下一拍必须拒绝侧车链接")
         assert checked == [side, side]
         assert target.read_bytes() == b"untouched"
+
+
+def test_long_request_direct_open_after_external_intent(database):
+    from agent_py_agent.agent.io.sqlite_scope import sqlite_request_scope
+
+    with sqlite_request_scope():
+        assert not guard.runtime_db_recovery_pending(database)
+        database.with_name(database.name + ".recovery-intent.json").touch(mode=0o600)
+        with pytest.raises(guard.RuntimeDatabaseDeferred, match="recovery_pending"):
+            with guard.runtime_db_generation_guard(database):
+                pytest.fail("新物理打开不能沿用上次读到的无意图")
+
+
+def test_long_request_write_pool_after_external_intent(database):
+    from agent_py_agent.agent.gateway_parts.recovery_pending_index import private_projection_connection
+    from agent_py_agent.agent.io.sqlite_scope import sqlite_request_scope
+
+    with sqlite_request_scope():
+        with private_projection_connection(database) as writer:
+            assert writer.execute("PRAGMA user_version").fetchone() == (7,)
+        database.with_name(database.name + ".recovery-intent.json").write_text("{}")
+        with pytest.raises(guard.RuntimeDatabaseRecoveryRequired, match="connection_generation_conflict"):
+            with private_projection_connection(database):
+                pytest.fail("写池借用时必须重查外进程的意图")
