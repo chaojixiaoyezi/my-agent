@@ -652,12 +652,16 @@ def connect_projection_sqlite(path, *, read_only=False, timeout=5, budgeted=Fals
         raise
 
 
-def rebuild_damaged_projection(path: Path, error: BaseException, rebuild_projection) -> None:
+def rebuild_damaged_projection(path: Path, error: BaseException, rebuild_projection, *, keep_empty_source=False) -> None:
     """结构损坏的可重建投影先保全四文件，再发表空库，由调用方按规范来源重放；恢复不了时沿 error 报告原因。"""
     request_runtime_db_recovery(path, reason="sqlite_structural_error")
     from .sqlite_recovery import recover_sqlite_database
 
-    report = recover_sqlite_database(path, automatic=True, rebuild_projection=rebuild_projection)
+    if keep_empty_source:
+        report = recover_sqlite_database(path, automatic=True, rebuild_projection=rebuild_projection,
+                                         keep_empty_source=True)
+    else:
+        report = recover_sqlite_database(path, automatic=True, rebuild_projection=rebuild_projection)
     if report['status'] not in {'healthy', 'recovered', 'superseded'}:
         deferred = RuntimeDatabaseDeferred(str(report.get('reason', report['status'])))
         deferred.sqlite_recovery = report

@@ -1,6 +1,7 @@
 """Cell 级可重建活动索引；NULL 是未知/无期限，投影不授予执行或休眠权。"""
 from __future__ import annotations
 
+import logging
 import math
 import os
 import sqlite3
@@ -214,6 +215,38 @@ class OwnerActivityIndex:
         global _REVISION
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        from .io.sqlite_connection import sqlite_error_details
+        from .io.sqlite_scope import rebuild_damaged_projection
+
+        # SQLite 会把既有零字节文件当新库。保留这种快照但不声称它原来一定有数据；真正首次创建不备份。
+        try:
+            empty = self.path.lstat().st_size == 0
+        except FileNotFoundError:  # absent: 规范路径尚不存在，本次是首次建库，没有旧快照要保存。
+            empty = False
+
+        def source():
+            return {"source": "owner_homes_and_scheduler_ledgers"}
+
+        if empty:
+            rebuild_damaged_projection(self.path, ValueError("preexisting_empty_projection"), source,
+                                       keep_empty_source=True)
+        try:
+            persisted = self._initialize()
+        except sqlite3.DatabaseError as error:
+            if sqlite_error_details(error).get("category") != "structural":
+                raise
+            # 这里只存发现提示，各 owner 的目录、调度账本和运行记录由原分页发现补齐。
+            rebuild_damaged_projection(self.path, error, source)
+            persisted = self._initialize()
+            logging.getLogger(__name__).warning("OWNER_ACTIVITY_INDEX_REBUILT path=%s reason=%s", self.path, error)
+        else:
+            if empty:
+                logging.getLogger(__name__).warning("OWNER_ACTIVITY_EMPTY_SNAPSHOT path=%s", self.path)
+        # 重启恰遇墙钟回退时，也不能用较低的进程序号覆盖已持久化修订。
+        with _REVISION_LOCK:
+            _REVISION = max(_REVISION, int(persisted or 0))
+
+    def _initialize(self):
         with closing(self._connect()) as conn, conn:
             ensure_sqlite_wal(conn)
             conn.execute("""CREATE TABLE IF NOT EXISTS owner_activity (
@@ -242,11 +275,8 @@ class OwnerActivityIndex:
             for column in _DEADLINES.values():
                 conn.execute(f"""CREATE INDEX IF NOT EXISTS owner_activity_ready_{column}
                     ON owner_activity({column}) WHERE {_DEADLINE_READY_FACTS} AND {column} IS NOT NULL""")
-            persisted = conn.execute("SELECT MAX(revision) FROM (SELECT MAX(facts_revision) AS revision FROM owner_activity "
+            return conn.execute("SELECT MAX(revision) FROM (SELECT MAX(facts_revision) AS revision FROM owner_activity "
                 "UNION ALL SELECT MAX(revision) FROM deadline_revisions)").fetchone()[0]
-        # 重启恰遇墙钟回退时，也不能用较低的进程序号覆盖已持久化修订。
-        with _REVISION_LOCK:
-            _REVISION = max(_REVISION, int(persisted or 0))
 
     def _connect(self, *, timeout=None):
         from .io.sqlite_pool import close_sqlite_on_error, open_budgeted_sqlite
