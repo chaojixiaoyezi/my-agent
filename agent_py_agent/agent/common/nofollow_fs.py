@@ -35,9 +35,9 @@ _O_NONBLOCK = int(os.__dict__.get("O_NONBLOCK", 0))
 _O_CLOEXEC = int(os.__dict__.get("O_CLOEXEC", 0))
 _FCHMOD = os.__dict__.get("fchmod")
 
-# measured: 2026-12-23 count.sh BY FILE has ~12 hot dirs per loaded user * 5 loaded users + 20 gateway/shared dirs = 80 entries
-# 已核对文件夹句柄表上限（单位：目录条目数）；仅文件读写/加锁热路径二次访问才入表，分页流不入表，满表不淘汰。
-_HELD_DIR_MAX_ENTRIES = 80
+# measured: 2026-12-23 count.sh home-hang BY FILE has ~18 hot dirs per loaded user * 12 loaded users + 40 gateway/shared dirs = 256 entries
+# 已核对文件夹句柄表上限（单位：目录条目数）；首次冷访问仅记路径名、二次热访问才入表，满表不淘汰。
+_HELD_DIR_MAX_ENTRIES = 256
 # measured: 2026-12-23 count.sh home-hang has 859 files across ~220 folders; 2048 string keys bounds one-off path memory under 160 KiB
 # 首次访问见过的目录路径集合上限（单位：路径条目数），仅存字符串不占文件句柄。
 _SEEN_STREAM_DIR_MAX_ENTRIES = 2048
@@ -198,6 +198,7 @@ def open_directory_stream_beneath(
     expanded = Path(root).expanduser()
     root_key = os.path.abspath(os.path.normpath(str(expanded)))
     target_key = os.path.join(root_key, *relative_parts) if relative_parts else root_key
+    promote = False
     if _can_hold_directories():
         entry = _HELD_DIRS.get(target_key)
         if entry is not None:
@@ -220,6 +221,10 @@ def open_directory_stream_beneath(
                     raise
                 os.close(stream_fd)
                 _evict_held_directory(target_key, entry)
+        if target_key in _SEEN_STREAM_DIRS:
+            promote = True
+        elif len(_SEEN_STREAM_DIRS) < _SEEN_STREAM_DIR_MAX_ENTRIES:
+            _SEEN_STREAM_DIRS.add(target_key)
     return _open_directory_beneath_impl(
         expanded,
         root_key,
@@ -230,7 +235,7 @@ def open_directory_stream_beneath(
         require_dir_fd=require_dir_fd,
         observations=None,
         expected_identities=None,
-        remember=False,
+        remember=promote,
         detach_stream=True,
     )
 

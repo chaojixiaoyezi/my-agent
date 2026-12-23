@@ -90,15 +90,18 @@ def test_warm_directory_beneath_skips_root_walk_and_keeps_concurrent_paging_isol
     rel_parts = target_dir.parts[1:]
     assert len(rel_parts) >= 12
 
-    # 首次冷访问仅登记路径、不常驻句柄；后台多轮分页流同样不把冷用户目录升入持有表。
-    cold_dir = tmp_path / "cold_once_only"
+    # 首次冷访问（普通打开或单次孤儿目录分页扫描）仅登记路径、不常驻句柄；第二次热访问入表后复用句柄。
+    cold_dir = tmp_path / f"cold_once_only_{owner_kind}"
     cold_dir.mkdir(mode=0o700)
-    (cold_dir / "cold.json").write_text("{}", encoding="utf-8")
     os.close(nofollow_fs.open_directory_beneath(Path(cold_dir.anchor), cold_dir.parts[1:], require_dir_fd=True))
-    for _ in range(4):
-        names, _, _ = directory_paging.directory_page(Path(cold_dir.anchor), cold_dir.parts[1:], {}, 10)
-        assert names == ["cold.json"]
     assert os.path.abspath(str(cold_dir)) not in nofollow_fs._HELD_DIRS
+
+    cold_stream_dir = tmp_path / f"cold_stream_once_{owner_kind}"
+    cold_stream_dir.mkdir(mode=0o700)
+    (cold_stream_dir / "cold.json").write_text("{}", encoding="utf-8")
+    names, _, _ = directory_paging.directory_page(Path(cold_stream_dir.anchor), cold_stream_dir.parts[1:], {}, 10)
+    assert names == ["cold.json"]
+    assert os.path.abspath(str(cold_stream_dir)) not in nofollow_fs._HELD_DIRS
 
     for _ in range(2):
         os.close(nofollow_fs.open_directory_beneath(anchor, rel_parts, require_dir_fd=True))
