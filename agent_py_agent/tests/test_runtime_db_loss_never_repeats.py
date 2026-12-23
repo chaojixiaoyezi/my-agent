@@ -153,13 +153,16 @@ def test_repairs_that_do_not_finish_do_not_fill_the_disk(tmp_path, monkeypatch, 
 
     with monkeypatch.context() as full:
         full.setattr(salvage, "salvage_runtime_db", disk_full)
-        for _ in range(3):
+        files = []
+        for _ in range(4):
             if killed:
                 with pytest.raises(KeyboardInterrupt):
                     salvage.recover_runtime_database(db, expected_identity=identity)
             else:
                 assert salvage.recover_runtime_database(db, expected_identity=identity)["status"] == "deferred"
+            files.append(len(list(tmp_path.iterdir())))
         assert len(copies()) == len(list(tmp_path.glob("runtime.db.salvage-*[0-9a-f]"))) == killed
+        assert files[1:] == [files[1]] * 3, "一直做不成时，文件也不能越积越多"
     assert salvage.recover_runtime_database(db, expected_identity=identity)["status"] == "recovered"
     assert len(copies()) == 1
 
