@@ -62,3 +62,16 @@ def test_local_pages_follow_owner_across_workers_and_release_to_exclusive(local,
     assert not physical_sqlite_close_confirmed(borrowed)
     with guard.runtime_db_generation_guard(local.db_path, exclusive=True, create_intent=False):
         assert physical_sqlite_close_confirmed(borrowed)
+
+
+def test_local_record_and_audit_share_one_commit(local):
+    statements = []
+    with sqlite_scope.sqlite_request_scope():
+        with local._connection() as db:
+            db.set_trace_callback(statements.append)
+        record = local.log_record(source_type="fact", source_id="1", title="账本", content="正文")
+        with local._connection() as db:
+            db.set_trace_callback(None)
+            assert db.execute("SELECT count(*) FROM events WHERE record_id=?", (record.id,)).fetchone()[0] == 2
+            assert not db.in_transaction
+    assert statements.count("COMMIT") == 1
