@@ -48,12 +48,22 @@ def ensure_agent_thread_record(
         raise ValueError("agent thread_id must be a safe exact identifier")
     if not agent_run_id:
         raise ValueError("agent_run_id is required")
+    from ..user_space import kept_files
+
     path = store.storage.thread_path(thread_id)
-    transition = path.with_name(f".{path.name}.agent-thread")
+    kept_transition = store.storage.threads_dir / "transitions" / f"agent-{thread_id}.transition"
+    transition = kept_transition if kept_files.will_use_kept(kept_transition) else path.with_name(f".{path.name}.agent-thread")
     with locked_file_transition(transition):
         if staged is not None:
             # 新线程由原子写事务核对首次写入，竞争者已落盘时不得覆盖。
-            store.write(staged.thread, prepared_path=staged.path)
+            if staged.path is None:
+                from ..gateway_parts.io import GatewayInitialWriteConflict
+
+                if kept_files.active_ref(path) is not None and kept_files.exists(path):
+                    raise GatewayInitialWriteConflict(path)
+                store.write(staged.thread)
+            else:
+                store.write(staged.thread, prepared_path=staged.path)
             return staged.thread
         current = now(request.get("now"))
         expected_metadata = _agent_metadata(request, thread_id, agent_run_id)
@@ -82,18 +92,22 @@ def ensure_agent_thread_record(
 class StagedAgentThread:
     request: dict[str, Any]
     thread: ConversationThread
-    path: Path
+    path: Path | None
 
 
 def stage_agent_thread(store: ThreadStore, request: dict[str, Any], stack: ExitStack) -> StagedAgentThread:
     from ..common.json_io import write_private_json_file_atomic_no_newline_unlocked
     from ..common.nofollow_fs import ensure_private_dir
+    from ..user_space import kept_files
 
     thread_id, run_id = request["thread_id"], request["agent_run_id"]
     metadata = _agent_metadata(request, thread_id, run_id)
     thread = _new_agent_thread(request, thread_id, run_id, metadata, now(request.get("now")))
+    target = store.storage.thread_path(thread_id)
+    if kept_files.will_use_kept(target):
+        return StagedAgentThread(request, thread, None)
     # 会话目录可独立挂载；在正式线程目录的卷上预写，原首写事务仍只做原子替换。
-    parent = store.storage.thread_path(thread_id).parent
+    parent = target.parent
     ensure_private_dir(parent)
     path = Path(stack.enter_context(TemporaryDirectory(dir=parent, prefix=".pending-"))) / "thread.json"
     write_private_json_file_atomic_no_newline_unlocked(path, thread.to_dict(), durable=True)

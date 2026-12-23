@@ -247,8 +247,12 @@ def ensure_execution_thread(agent: object, source_thread_id: str, operation_key:
     identity = {"source_thread_id": source.thread_id, "kind": kind, "operation_key": operation_key, "binding": dict(binding)}
     digest = hashlib.sha256(f"{owner_id}\x1f{source.thread_id}\x1f{kind}\x1f{operation_key}".encode()).hexdigest()
     thread_id = f"work_{digest}"
+    from ..user_space import kept_files
+
     path = store.storage.thread_path(thread_id)
-    with locked_file_transition(path.with_name(f".{thread_id}.execution")):
+    kept_transition = store.storage.threads_dir / "transitions" / f"exec-{thread_id}.transition"
+    exec_lock = kept_transition if kept_files.will_use_kept(kept_transition) else path.with_name(f".{thread_id}.execution")
+    with locked_file_transition(exec_lock):
         existing, error = store.load_report(thread_id)
         if error is not None:
             raise DataCorruptionError("后台执行会话损坏")

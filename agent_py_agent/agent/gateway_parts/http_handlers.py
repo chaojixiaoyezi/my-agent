@@ -2677,7 +2677,15 @@ def _notice_path_stamp(path: Path | None) -> tuple | None:
     """只做单次 os.stat（不打开 fd，不破坏 SQLite POSIX fcntl 锁）；未知错误返回 None 强制回退全读。"""
     if path is None:
         return None
+    from ..user_space import kept_files
+
     try:
+        if kept_files.active_ref(path) is not None:
+            st = kept_files.stat(path)
+            return ("kept_file", st.revision, st.st_size, st.st_mtime_ns)
+        tok = kept_files.change_token(path)
+        if tok is not None:
+            return ("kept_dir", int(tok))
         info = os.stat(path)
     except FileNotFoundError:
         return ("missing",)

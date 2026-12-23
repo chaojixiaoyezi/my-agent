@@ -4894,12 +4894,20 @@ class _BackgroundOwnerPlannerMixin:
         paths.append(getattr(service_repo, "store_path", None))
         collaboration = getattr(scheduler, "collaboration_store", None)
         paths.append(getattr(collaboration, "cases_dir", None))
+        from ..agent.conversation.store_io import kept_dir_read_active
+        from ..agent.user_space import kept_files
+
         signatures = []
         for path in paths:
             if path is None:
                 continue
+            path_obj = Path(path)
+            if kept_dir_read_active(path_obj):
+                tok = kept_files.change_token(path_obj)
+                signatures.append((str(path), ("kept", int(tok)) if tok is not None else None))
+                continue
             try:
-                stat = Path(path).stat()
+                stat = path_obj.stat()
                 stamp = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
             except FileNotFoundError:
                 stamp = None

@@ -44,7 +44,43 @@ def _update_thread_file_atomic(
     *,
     require_existing: bool = True,
 ) -> dict[str, Any]:
-    from .store_threads import _drop_cached_thread
+    from ..user_space import kept_files
+    from .store_layout import ConversationStorage
+    from .store_threads import (
+        ThreadStore,
+        _drop_cached_thread,
+        _owner_kept_tx,
+        _thread_index_keys_preserved,
+        flush_staged_thread_path,
+    )
+    from .thread_read_index import publish_thread
+
+    if kept_files.active_ref(path) is not None:
+        from .session_list_index import _stamp
+
+        with _owner_kept_tx(path, durable=False):
+            flush_staged_thread_path(path)
+            dir_before = _stamp(path.parent)
+            changed = False
+
+            def wrapped_updater(data: dict[str, Any]) -> dict[str, Any]:
+                nonlocal changed
+                result = updater(data)
+                if result != data:
+                    changed = True
+                return result
+
+            try:
+                saved = update_json_file_atomic(path, wrapped_updater, require_existing=require_existing)
+            finally:
+                _drop_cached_thread(path)
+            if changed:
+                publish_thread(
+                    ThreadStore(ConversationStorage(path.parent.parent, initialize=False)),
+                    path,
+                    source_before=dir_before,
+                )
+            return saved
 
     committed = False
 

@@ -666,13 +666,30 @@ def _conversation_record(kind, row, name, owner, runtime, references):
 # LLM: 输入只核原协议和owner/root/thread refs；pending/active是持久意图，不因此判物理busy或更改期限。
 # 函数用途: 只读当前会话责任，确保未来输入与原历史不被迁移丢弃。
 def _conversation_sources(home, owner, root, runtime, namespaces, files):
+    import json
+
+    from ..user_space import kept_files
+
     base = tuple(root.relative_to(home).parts)
     links, threads = {}, set()
     for kind in ("tasks", "session_tasks", "threads", "session_tasks/inputs"):
         parts = (*base, *kind.split("/"))
+        dir_path = home.joinpath(*parts)
         namespace = _directory(home, parts)
         namespaces["/".join(parts)] = namespace
+        seen_names = set()
+        if kept_files.active_dir(dir_path) is not None:
+            for name in kept_files.listing(dir_path, "*.json"):
+                raw = kept_files.read(dir_path / name)
+                files["/".join((*parts, name))] = hashlib.sha256(raw).hexdigest()
+                row = json.loads(raw)
+                if not isinstance(row, dict):
+                    _reject("invalid_json_object", "/".join((*parts, name)))
+                _conversation_record(kind, row, name, owner, runtime, (links, threads))
+                seen_names.add(name)
         for name in namespace[1]:
+            if name in seen_names:
+                continue
             if kind == "session_tasks" and name in {"inputs", "dedupe", "body"}:
                 _directory(home, (*parts, name))
                 continue

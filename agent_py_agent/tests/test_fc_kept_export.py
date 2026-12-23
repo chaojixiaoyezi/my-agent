@@ -14,6 +14,7 @@ from agent_py_agent.cli.kept_export import (
     export_gateway,
     export_person,
     gateway_table_exports,
+    person_exports_after_files,
     person_table_exports,
 )
 
@@ -50,7 +51,7 @@ def test_every_new_table_of_a_person_has_an_export_and_goes_back_to_files(tmp_pa
     owner = _person(tmp_path)
     before = _tables(owner)
     new_tables = set(before) - _TABLES_OF_1208 - {"kept_files", "kept_families"}
-    registered = [*PERSON_PROJECTIONS, *(name for tables, _export in person_table_exports() for name in tables)]
+    registered = [*PERSON_PROJECTIONS, *(name for tables, _export in (*person_table_exports(), *person_exports_after_files()) for name in tables)]
     assert sorted(registered) == sorted(new_tables)
     assert before["conversation_guidance_entries"] == before["conversation_observations"] == 1
 

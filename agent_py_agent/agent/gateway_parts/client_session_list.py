@@ -274,12 +274,21 @@ def list_owner_sessions(
         channel, conversation_id, user = parts
         if not all_user_access and (channel != viewer_channel or user != viewer_user_id):
             continue
+        from ..user_space import kept_files
+
         try:
-            info = os.lstat(store.storage.thread_path(thread_id))
+            tpath = store.storage.thread_path(thread_id)
+            if kept_files.active_ref(tpath) is not None:
+                mtime_ns = kept_files.stat(tpath).st_mtime_ns
+                is_reg = True
+            else:
+                info = os.lstat(tpath)
+                mtime_ns = info.st_mtime_ns
+                is_reg = stat.S_ISREG(info.st_mode)
         except (OSError, ValueError):
             continue
-        if stat.S_ISREG(info.st_mode):
-            candidates.append((info.st_mtime_ns, conversation_id, channel, user, thread_id))
+        if is_reg:
+            candidates.append((mtime_ns, conversation_id, channel, user, thread_id))
     candidates.sort(reverse=True)
     if after is not None:
         candidates = [row for row in candidates if row[:4] < after]

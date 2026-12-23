@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 import logging
 import os
 import sqlite3
@@ -12,9 +13,10 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from ..common.bounded_byte_cache import ShardedByteBudgetCache
@@ -28,6 +30,8 @@ from ..gateway_parts.io import (
     write_json_file_atomic,
 )
 from ..runtime_errors import DataCorruptionError, runtime_error_report
+from ..user_space import kept_files
+from ..user_space.kept_file_families import extract_user_owner_root
 from .compact_headroom import CompactSurfaceCAS, FloorProof, exposure_revision
 from .models import (
     ChannelBinding,
@@ -47,6 +51,8 @@ from .store_index import _file_fingerprint
 from .store_io import (
     LEDGER_ARCHIVE_DIR,
     archive_ledger_file,
+    kept_dir_read_active,
+    kept_read_active,
     now,
     read_json_object_report,
 )
@@ -105,9 +111,136 @@ def thread_publication_matches(thread_id, prior, scope):
 # 类用途: 保存线程快照、版本指纹及总预算核算用的原始字节数。
 @dataclass(frozen=True)
 class _CachedThread:
-    fingerprint: tuple[int, int, int, int]
+    fingerprint: tuple[int, int, int, int] | int
     thread: ConversationThread
     size_bytes: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class _StagedThreadOverlay:
+    owner_root: Path
+    path: Path
+    thread_id: str
+    base_revision: int
+    payload: dict[str, Any]
+    thread: ConversationThread
+    needs_publish: bool
+
+
+_THREAD_OVERLAYS_LOCK = threading.Lock()
+_THREAD_OVERLAYS: dict[str, _StagedThreadOverlay] = {}
+_ACTIVE_TURN_LANES: dict[str, int] = {}
+
+
+def _thread_path_key(path: Path) -> str:
+    return os.path.abspath(os.fspath(path))
+
+
+def _owner_kept_tx(path: Path, *, durable: bool = False):
+    split = extract_user_owner_root(path.parts)
+    if split is None or not (kept_files.is_writable_process() or kept_files.is_enabled(split[0], scope="user")):
+        return nullcontext()
+    return kept_files.transaction(split[0], scope="user", durable=durable)
+
+
+def _resolve_store_threads(store: object) -> tuple[ConversationStorage | None, ThreadStore | None]:
+    from .store import ConversationStore
+
+    if isinstance(store, ThreadStore):
+        return store.storage, store
+    if isinstance(store, ConversationStore):
+        return store.storage, store.threads
+    return None, None
+
+
+def enter_thread_turn_lane(store: object, thread_id: str) -> None:
+    storage, _ = _resolve_store_threads(store)
+    selected = str(thread_id or "").strip()
+    if storage is None or not selected:
+        return
+    key = _thread_path_key(storage.thread_path(selected))
+    with _THREAD_OVERLAYS_LOCK:
+        _ACTIVE_TURN_LANES[key] = _ACTIVE_TURN_LANES.get(key, 0) + 1
+
+
+def exit_thread_turn_lane(store: object, thread_id: str) -> None:
+    storage, _ = _resolve_store_threads(store)
+    selected = str(thread_id or "").strip()
+    if storage is None or not selected:
+        return
+    key = _thread_path_key(storage.thread_path(selected))
+    with _THREAD_OVERLAYS_LOCK:
+        remaining = _ACTIVE_TURN_LANES.get(key, 0) - 1
+        if remaining > 0:
+            _ACTIVE_TURN_LANES[key] = remaining
+        else:
+            _ACTIVE_TURN_LANES.pop(key, None)
+
+
+def _is_thread_lane_active(path_key: str) -> bool:
+    with _THREAD_OVERLAYS_LOCK:
+        return _ACTIVE_TURN_LANES.get(path_key, 0) > 0
+
+
+def coalesced_thread_closeout_tx(store: object, thread_id: str):
+    storage, _ = _resolve_store_threads(store)
+    selected = str(thread_id or "").strip()
+    if storage is None or not selected:
+        return nullcontext()
+    return _owner_kept_tx(storage.thread_path(selected), durable=False)
+
+
+def flush_staged_thread_path(path: Path, *, threads_store: ThreadStore | None = None) -> bool:
+    path_key = _thread_path_key(path)
+    with _THREAD_OVERLAYS_LOCK:
+        if path_key not in _THREAD_OVERLAYS:
+            return False
+    ref = kept_files.active_ref(path)
+    if ref is None:
+        with _THREAD_OVERLAYS_LOCK:
+            _THREAD_OVERLAYS.pop(path_key, None)
+        return False
+    with locked_json_path(path):
+        with _THREAD_OVERLAYS_LOCK:
+            overlay = _THREAD_OVERLAYS.get(path_key)
+        if overlay is None:
+            return False
+        try:
+            st = kept_files.stat(path)
+        except FileNotFoundError:  # absent: canonical thread deleted before deferred overlay flush
+            with _THREAD_OVERLAYS_LOCK:
+                _THREAD_OVERLAYS.pop(path_key, None)
+            _drop_cached_thread(path)
+            return False
+        if st.revision != overlay.base_revision:
+            with _THREAD_OVERLAYS_LOCK:
+                _THREAD_OVERLAYS.pop(path_key, None)
+            return False
+        encoded = json.dumps(overlay.payload, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
+        with kept_files.transaction(ref.root, scope="user", durable=False):
+            from .thread_read_index import publish_thread
+
+            dir_before = _stamp(path.parent)
+            new_rev = kept_files.write(path, encoded, durable=False)
+            with _THREAD_OVERLAYS_LOCK:
+                _THREAD_OVERLAYS.pop(path_key, None)
+            _store_cached_thread_version(path, new_rev, len(encoded), overlay.thread)
+            target_store = threads_store if threads_store is not None else ThreadStore(ConversationStorage(path.parent.parent, initialize=False))
+            publish_thread(target_store, path, source_before=dir_before)
+        return True
+
+
+def flush_thread_overlay(store: object, thread_id: str) -> bool:
+    storage, threads = _resolve_store_threads(store)
+    selected = str(thread_id or "").strip()
+    if storage is None or not selected:
+        return False
+    return flush_staged_thread_path(storage.thread_path(selected), threads_store=threads)
+
+
+def _drop_thread_overlay(path: Path) -> None:
+    with _THREAD_OVERLAYS_LOCK:
+        _THREAD_OVERLAYS.pop(_thread_path_key(path), None)
 
 
 _THREAD_RECORD_CACHE: ShardedByteBudgetCache = ShardedByteBudgetCache(
@@ -129,8 +262,17 @@ _THREAD_RECORD_CACHE_TOTAL_BYTES: int = 0
 _BINDING_LOOKUP_CACHE_MAX_ENTRIES = 4096
 # 单条会话绑定的缓存体积上界，超出时直接读取权威记录。
 _BINDING_LOOKUP_CACHE_MAX_ENTRY_BYTES = 8192
-_BINDING_LOOKUP_CACHE: OrderedDict[tuple[str, str], tuple[tuple[int, int, int, int], str]] = OrderedDict()
+_BINDING_LOOKUP_CACHE: OrderedDict[tuple[str, str], tuple[tuple[int, int, int, int] | int, str]] = OrderedDict()
 _BINDING_LOOKUP_CACHE_LOCK = threading.Lock()
+
+
+def _binding_version_token(path: Path) -> tuple[int, int, int, int] | int | None:
+    if kept_files.active_ref(path) is not None:
+        try:
+            return kept_files.stat(path).revision
+        except FileNotFoundError:  # absent: kept binding index not yet created
+            return None
+    return _private_regular_file_fingerprint(path)
 
 
 def _private_regular_file_fingerprint(path: Path) -> tuple[int, int, int, int] | None:
@@ -256,25 +398,26 @@ def _clone_cached_thread(thread: ConversationThread) -> ConversationThread:
 # LLM: 默认使用分片字节预算缓存；测试把 _THREAD_RECORD_CACHE 替换为普通 OrderedDict / NoValues 时，
 #   完整保留原 _THREAD_RECORD_CACHE_LOCK 路径与精确 LRU / O(1) 字节累计语义。
 # 函数用途: 保存独立线程快照，按字节与条目双预算淘汰旧记录并同步累计估算字节数。
-def _store_cached_thread(
-    path: Path, fingerprint: tuple[int, int, int, int] | None, thread: ConversationThread,
+def _store_cached_thread_version(
+    path: Path,
+    version: tuple[int, int, int, int] | int | None,
+    size_bytes: int,
+    thread: ConversationThread,
 ) -> None:
     global _THREAD_RECORD_CACHE_TOTAL_BYTES
     cache = _THREAD_RECORD_CACHE
-    if fingerprint is None or fingerprint[1] > _THREAD_RECORD_CACHE_MAX_RECORD_BYTES:
-        # 超单条上限：经 put 按超限拒收（计 oversize_reject）并移走旧条目；上限 <= 0 时分片缓存的单条上限视为不限，
-        #   put 会真的存进 None，所以直接移除（T6-14）。
-        if (isinstance(cache, ShardedByteBudgetCache) and fingerprint is not None
+    if version is None or size_bytes > _THREAD_RECORD_CACHE_MAX_RECORD_BYTES:
+        if (isinstance(cache, ShardedByteBudgetCache) and version is not None
                 and _THREAD_RECORD_CACHE_MAX_RECORD_BYTES > 0):
-            cache.put(str(path), None, size_bytes=fingerprint[1])
+            cache.put(str(path), None, size_bytes=size_bytes)
         else:
             _drop_cached_thread(path)
         return
     snapshot = _clone_cached_thread(thread)
     key = str(path)
-    entry = _CachedThread(fingerprint, snapshot, fingerprint[1])
+    entry = _CachedThread(version, snapshot, size_bytes)
     if isinstance(cache, ShardedByteBudgetCache):
-        cache.put(key, entry, size_bytes=fingerprint[1])
+        cache.put(key, entry, size_bytes=size_bytes)
         return
     with _THREAD_RECORD_CACHE_LOCK:
         if not cache:
@@ -283,13 +426,24 @@ def _store_cached_thread(
         if previous is not None:
             _THREAD_RECORD_CACHE_TOTAL_BYTES -= previous.size_bytes
         cache[key] = entry
-        _THREAD_RECORD_CACHE_TOTAL_BYTES += fingerprint[1]
+        _THREAD_RECORD_CACHE_TOTAL_BYTES += size_bytes
         while cache and (
             len(cache) > _THREAD_RECORD_CACHE_MAX_ENTRIES_COUNT
             or _THREAD_RECORD_CACHE_TOTAL_BYTES > _THREAD_CACHE_MAX_TOTAL_BYTES
         ):
             _key, removed = cache.popitem(last=False)
             _THREAD_RECORD_CACHE_TOTAL_BYTES -= removed.size_bytes
+
+
+def _store_cached_thread(
+    path: Path, fingerprint: tuple[int, int, int, int] | None, thread: ConversationThread,
+) -> None:
+    _store_cached_thread_version(
+        path,
+        fingerprint,
+        0 if fingerprint is None else fingerprint[1],
+        thread,
+    )
 
 
 # LLM: 写入、超大记录、空记录与读取失败都丢弃旧投影；同锁或分片扣除实际移除的字节，不更改原错误。
@@ -311,6 +465,8 @@ def _drop_cached_thread(path: Path) -> None:
 # 函数用途: 清空线程缓存时同步归零预算，供缓存生命周期和测试使用。
 def _clear_cached_threads() -> None:
     global _THREAD_RECORD_CACHE_TOTAL_BYTES
+    with _THREAD_OVERLAYS_LOCK:
+        _THREAD_OVERLAYS.clear()
     cache = _THREAD_RECORD_CACHE
     if isinstance(cache, ShardedByteBudgetCache):
         cache.clear()
@@ -328,6 +484,73 @@ def _read_thread_record_report(
 ) -> tuple[ConversationThread | None, dict[str, Any] | None]:
     actual_thread_id = str(thread_id or path.stem)
     key = str(path)
+    if kept_read_active(path):
+        path_key = _thread_path_key(path)
+        if use_cache:
+            try:
+                st = kept_files.stat(path)
+            except FileNotFoundError:  # absent: kept thread record does not exist
+                _drop_thread_overlay(path)
+                _drop_cached_thread(path)
+                return None, None
+            with _THREAD_OVERLAYS_LOCK:
+                overlay = _THREAD_OVERLAYS.get(path_key)
+                if overlay is not None and overlay.base_revision != st.revision:
+                    _THREAD_OVERLAYS.pop(path_key, None)
+                    overlay = None
+            if overlay is not None and overlay.thread_id == actual_thread_id:
+                return (_clone_cached_thread(overlay.thread) if clone else overlay.thread), None
+            if st.st_size <= _THREAD_RECORD_CACHE_MAX_RECORD_BYTES:
+                cache = _THREAD_RECORD_CACHE
+                hit: ConversationThread | None = None
+                if isinstance(cache, ShardedByteBudgetCache):
+                    cached = cache.get(key)
+                    if cached is not None and cached.fingerprint == st.revision and cached.thread.thread_id == actual_thread_id:
+                        hit = cached.thread
+                else:
+                    with _THREAD_RECORD_CACHE_LOCK:
+                        cached = cache.get(key)
+                        if cached is not None and cached.fingerprint == st.revision and cached.thread.thread_id == actual_thread_id:
+                            cache.move_to_end(key)
+                            hit = cached.thread
+                if hit is not None:
+                    return (_clone_cached_thread(hit) if clone else hit), None
+        found = kept_files.read_with_stat(path)
+        if found is None:
+            _drop_thread_overlay(path)
+            _drop_cached_thread(path)
+            return None, None
+        raw_bytes, found_st = found
+        with _THREAD_OVERLAYS_LOCK:
+            overlay = _THREAD_OVERLAYS.get(path_key)
+            if overlay is not None and overlay.base_revision != found_st.revision:
+                _THREAD_OVERLAYS.pop(path_key, None)
+                overlay = None
+        if overlay is not None and overlay.thread_id == actual_thread_id:
+            return (_clone_cached_thread(overlay.thread) if clone else overlay.thread), None
+        try:
+            payload = json.loads(raw_bytes.decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise DataCorruptionError(f"{path.name} is {type(payload).__name__}, expected object")
+            if not payload:
+                _drop_cached_thread(path)
+                return None, None
+            thread = ConversationThread.from_dict(payload)
+            if not thread.thread_id or thread.thread_id != actual_thread_id:
+                raise DataCorruptionError(f"conversation thread identity is invalid: {actual_thread_id}")
+        except (DataCorruptionError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            _drop_cached_thread(path)
+            report = runtime_error_report(exc, context="conversation.thread.read")
+            report["thread_id"] = actual_thread_id
+            report["path"] = key
+            return None, report
+        if not use_cache:
+            return thread, None
+        _store_cached_thread_version(path, found_st.revision, found_st.st_size, thread)
+        if found_st.st_size <= _THREAD_RECORD_CACHE_MAX_RECORD_BYTES:
+            return (_clone_cached_thread(thread) if clone else thread), None
+        return thread, None
+
     before_fp = _file_fingerprint(path) if use_cache else None
     cached_thread: ConversationThread | None = None
     if use_cache and before_fp is not None and before_fp[1] <= _THREAD_RECORD_CACHE_MAX_RECORD_BYTES:
@@ -448,10 +671,13 @@ def _quarantine_thread_resolution_error(store, error, *, blocking=True):
         _, current_error = read_json_object_report(path, context=context)
         if current_error is None and context == "conversation.bindings.read":
             return False
-        if current_error is None and not path.exists() and not path.is_symlink():
+        is_kept = kept_files.active_ref(path) is not None
+        present = kept_files.exists(path) if is_kept else (path.exists() or path.is_symlink())
+        if current_error is None and not present:
+            _drop_thread_overlay(path)
             _drop_cached_thread(path)
             return True
-        if (path.is_symlink() or current_error is None
+        if ((not is_kept and path.is_symlink()) or current_error is None
                 or current_error.get("error_type") not in {"JSONDecodeError", "UnicodeDecodeError", "DataCorruptionError"}):
             raise DataCorruptionError(str(error))
         if context == "conversation.thread.read":
@@ -463,8 +689,10 @@ def _quarantine_thread_resolution_error(store, error, *, blocking=True):
                 _exit_non_display_mutation(root_key, mutated=True)
         else:
             archived = archive_ledger_file(path, archive)
+            _evict_binding_cache_for_path(str(path))
         if not archived:
             raise DataCorruptionError(str(error))
+        _drop_thread_overlay(path)
         _drop_cached_thread(path)
         logger.warning("THREAD_RECORD_QUARANTINED thread=%s path=%s", thread_id or "-", path)
         return True
@@ -741,7 +969,9 @@ class ThreadStore:
         """复用同一通道的原建档和继任锁，调用方可在锁内重新解析绑定。"""
         identity = _binding_key(channel, channel_conversation_id, channel_user_id)
         digest = hashlib.sha256(identity.encode()).hexdigest()
-        return locked_file_transition(self.storage.threads_dir / f".channel-{digest}", blocking=blocking)
+        kept_lock = self.storage.threads_dir / "transitions" / f"channel-{digest}.transition"
+        target = kept_lock if kept_files.will_use_kept(kept_lock) else (self.storage.threads_dir / f".channel-{digest}")
+        return locked_file_transition(target, blocking=blocking)
 
     # LLM: C首次模型元数据仅显式blocking=False透传原锁链；默认True不改调用形状、规范路径、创建/绑定次序或CAS。
     # LLM: 通道绑定的查找与创建共用短事务锁；不能与单文件索引锁同路径，不锁模型执行或串行不同会话。
@@ -820,13 +1050,13 @@ class ThreadStore:
     def latest_for_user_report(
         self, canonical_user_id: str
     ) -> tuple[ConversationThread | None, dict[str, Any] | None]:
-        payload, error = read_json_object_report(
+        thread_id, error = self._read_index_entry_report(
             self.storage.user_latest_path,
+            canonical_user_id,
             context="conversation.user_latest.read",
         )
         if error is not None:
             return None, error
-        thread_id = str(payload.get(canonical_user_id) or "")
         return self.load_report(thread_id) if thread_id else (None, None)
 
     # LLM: C首次模型元数据仅显式blocking=False透传原锁链；默认True不改调用形状、规范路径、创建/绑定次序或CAS。
@@ -874,8 +1104,9 @@ class ThreadStore:
                 updated_at=max(latest.updated_at, current),
             )
 
-        updated = self.update_atomic(thread_id, apply, **({} if blocking else {"blocking": False}))
-        self._write_binding_indexes(binding, **({} if blocking else {"blocking": False}))
+        with _owner_kept_tx(self.storage.threads_dir, durable=False):
+            updated = self.update_atomic(thread_id, apply, **({} if blocking else {"blocking": False}))
+            self._write_binding_indexes(binding, **({} if blocking else {"blocking": False}))
         return updated
 
     # LLM: store_threads 的持久化合同：返回按活动时间排序的线程列表，需要坏账信息时调用 list_report；修改须同步本领域调用方与存储回归。
@@ -900,16 +1131,33 @@ class ThreadStore:
 
     def page_report(self, *, cursor: dict | None = None, limit: int = 16, budget):
         """后台只分页发现规范ID；正文由同一Store的快照读口在剩余预算读取。"""
-        from ..user_space.directory_paging import directory_page
-
         state = dict(cursor or {})
-        pending = list(state.get("pending", ()))
-        directory = state.get("directory", {})
-        complete = bool(state.get("complete", False))
         rows = []
         if budget.exhausted():
             return rows, [], state, False
         page_size = max(1, min(16, limit))
+        if kept_dir_read_active(self.storage.threads_dir):
+            after = str(state.get("kept_after") or "")
+            names = [name for name in kept_files.listing(self.storage.threads_dir, "*.json") if name > after]
+            idx = 0
+            while idx < len(names) and len(rows) < page_size and not budget.exhausted():
+                name = names[idx]
+                idx += 1
+                after = name
+                budget.charge(entries=1)
+                try:
+                    validate_opaque_id(name[:-5], kind="thread_id")
+                except ValueError:  # keep: noncanonical thread name skipped during discovery
+                    continue
+                rows.append(name[:-5])
+            done = idx >= len(names)
+            return rows, [], {"kept_after": "" if done else after, "complete": done}, done
+
+        from ..user_space.directory_paging import directory_page
+
+        pending = list(state.get("pending", ()))
+        directory = state.get("directory", {})
+        complete = bool(state.get("complete", False))
         while len(rows) < page_size and not budget.exhausted():
             if not pending:
                 if complete:
@@ -934,11 +1182,48 @@ class ThreadStore:
 
     def record_snapshot_report(self, thread_id: str, *, max_bytes: int):
         """只读取原记录与同FD身份；返回明确的前驱义务，不能把候选记录当作已发表线程。"""
-        from ..common.nofollow_fs import read_bytes_snapshot_beneath
         from .store_io import json_row
 
         path = self.storage.thread_path(thread_id)
         parts = ("threads", path.name)
+        if kept_read_active(path):
+            try:
+                found = kept_files.read_with_stat(path)
+                if found is None:
+                    return None, None
+                raw_bytes, st = found
+                if len(raw_bytes) > max_bytes:
+                    raise ValueError("thread record exceeds read slice byte limit")
+                path_key = _thread_path_key(path)
+                with _THREAD_OVERLAYS_LOCK:
+                    overlay = _THREAD_OVERLAYS.get(path_key)
+                if overlay is not None and overlay.base_revision == st.revision and overlay.thread_id == thread_id:
+                    thread = _clone_cached_thread(overlay.thread)
+                else:
+                    payload, error = json_row(raw_bytes.decode("utf-8"), context="conversation.thread.read", path=path, line_number=0)
+                    if error is not None:
+                        return None, {"thread_id": thread_id, **error}
+                    if not payload:
+                        return None, None
+                    thread = ConversationThread.from_dict(payload)
+                if thread.thread_id != thread_id:
+                    raise DataCorruptionError("conversation thread identity is invalid")
+                synth_stat = SimpleNamespace(
+                    st_mode=stat.S_IFREG | 0o600,
+                    st_nlink=1,
+                    st_size=st.st_size,
+                    st_mtime_ns=st.st_mtime_ns,
+                    st_ctime_ns=st.st_mtime_ns,
+                    st_dev=0,
+                    st_ino=st.revision,
+                )
+                observation = ThreadRecordObservation(parts, synth_stat, (), st.st_mtime_ns)
+                return ThreadRecordSnapshot(thread, observation, _thread_predecessor(thread)), None
+            except (DataCorruptionError, KeyError, OSError, TypeError, UnicodeDecodeError, ValueError) as exc:
+                return None, {"thread_id": thread_id, **runtime_error_report(exc, context="conversation.thread.read", path=path)}
+
+        from ..common.nofollow_fs import read_bytes_snapshot_beneath
+
         try:
             snapshot = read_bytes_snapshot_beneath(self.storage.root, parts, max_bytes=max_bytes)
             if snapshot is None:
@@ -982,6 +1267,15 @@ class ThreadStore:
                             last_user_activity_request_id=request_id)
             return replace(thread, metadata=metadata, updated_at=max(thread.updated_at, current))
 
+        if (
+            request_id
+            and now is None
+            and type(self).update_atomic is ThreadStore.update_atomic
+            and "update_atomic" not in self.__dict__
+        ):
+            return self._update_atomic_impl(
+                thread_id, apply, blocking=True, publish_index=True, stage_intake=True
+            )
         return self.update_atomic(thread_id, apply)
 
     # LLM: 唯一CAS推进提交链；闲置按append锁→线程锁核指纹及活动代；冷转透传显式compact根，失败只给同head写维护事实。
@@ -1365,17 +1659,20 @@ class ThreadStore:
     def write(self, thread: ConversationThread, *, blocking: bool = True, prepared_path: Path | None = None) -> None:
         path = self.storage.thread_path(thread.thread_id)
         root_key = self._dir_key()
-        _enter_non_display_mutation(root_key)
-        try:
-            options = {} if blocking else {"blocking": False}
-            if prepared_path is not None:
-                options["prepared_path"] = prepared_path
-            write_json_file_atomic(path, thread.to_dict(), **options)
-        finally:
-            _exit_non_display_mutation(root_key, mutated=True)
-            _drop_cached_thread(path)
-        from .thread_read_index import publish_thread
-        publish_thread(self, path)
+        _drop_thread_overlay(path)
+        with _owner_kept_tx(path, durable=False):
+            _enter_non_display_mutation(root_key)
+            try:
+                options = {} if blocking else {"blocking": False}
+                if prepared_path is not None:
+                    options["prepared_path"] = prepared_path
+                dir_before = _stamp(self.storage.threads_dir)
+                write_json_file_atomic(path, thread.to_dict(), **options)
+            finally:
+                _exit_non_display_mutation(root_key, mutated=True)
+                _drop_cached_thread(path)
+            from .thread_read_index import publish_thread
+            publish_thread(self, path, source_before=dir_before)
 
     def _update_atomic_impl(
         self,
@@ -1384,8 +1681,97 @@ class ThreadStore:
         *,
         blocking: bool = True,
         publish_index: bool = True,
+        stage_intake: bool = False,
     ) -> ConversationThread:
         path = self.storage.thread_path(thread_id)
+        ref = kept_files.active_ref(path)
+        if ref is not None:
+            path_key = _thread_path_key(path)
+            with locked_json_path(path, **({} if blocking else {"blocking": False})):
+                found = kept_files.read_with_stat(path)
+                if found is None:
+                    _drop_thread_overlay(path)
+                    _drop_cached_thread(path)
+                    raise FileNotFoundError(path)
+                raw_bytes, st = found
+                with _THREAD_OVERLAYS_LOCK:
+                    overlay = _THREAD_OVERLAYS.get(path_key)
+                    if overlay is not None and overlay.base_revision != st.revision:
+                        _THREAD_OVERLAYS.pop(path_key, None)
+                        overlay = None
+                if overlay is not None:
+                    base_payload = copy.deepcopy(overlay.payload)
+                    prior_publish = overlay.needs_publish
+                else:
+                    try:
+                        parsed = json.loads(raw_bytes.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        _drop_cached_thread(path)
+                        raise DataCorruptionError(f"conversation thread is unreadable: {thread_id}") from exc
+                    if not isinstance(parsed, dict) or not parsed:
+                        _drop_cached_thread(path)
+                        raise DataCorruptionError(f"conversation thread is unreadable: {thread_id}")
+                    base_payload = parsed
+                    prior_publish = False
+                base_thread = ConversationThread.from_dict(base_payload)
+                step_publish = True
+                step_noop = False
+
+                def on_kept_decision(pub: bool, noop: bool) -> None:
+                    nonlocal step_publish, step_noop
+                    step_publish = pub
+                    step_noop = noop
+
+                result_payload = _apply_thread_update(
+                    base_payload,
+                    thread_id,
+                    updater,
+                    publish_index=publish_index,
+                    on_publish_decision=on_kept_decision,
+                )
+                updated_thread = ConversationThread.from_dict(result_payload)
+                if step_noop and overlay is None:
+                    return _clone_cached_thread(updated_thread)
+                total_publish = prior_publish or step_publish
+                in_lane = _is_thread_lane_active(path_key)
+                can_stage_intake = (
+                    stage_intake
+                    and blocking
+                    and _METADATA_WORKSPACE_UNBOUND not in base_thread.metadata
+                )
+                can_stage_lane = (
+                    in_lane
+                    and blocking
+                    and (
+                        (not publish_index and _is_display_only_thread_change(base_thread, updated_thread))
+                        or replace(updated_thread, updated_at=base_thread.updated_at) == base_thread
+                    )
+                )
+                if can_stage_intake or can_stage_lane:
+                    staged = _StagedThreadOverlay(
+                        owner_root=ref.root,
+                        path=path,
+                        thread_id=thread_id,
+                        base_revision=st.revision,
+                        payload=result_payload,
+                        thread=_clone_cached_thread(updated_thread),
+                        needs_publish=total_publish,
+                    )
+                    with _THREAD_OVERLAYS_LOCK:
+                        _THREAD_OVERLAYS[path_key] = staged
+                    return _clone_cached_thread(updated_thread)
+                encoded = json.dumps(result_payload, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
+                with kept_files.transaction(ref.root, scope="user", durable=False):
+                    from .thread_read_index import publish_thread
+
+                    dir_before = _stamp(self.storage.threads_dir)
+                    new_rev = kept_files.write(path, encoded, durable=False)
+                    with _THREAD_OVERLAYS_LOCK:
+                        _THREAD_OVERLAYS.pop(path_key, None)
+                    _store_cached_thread_version(path, new_rev, len(encoded), updated_thread)
+                    publish_thread(self, path, source_before=dir_before)
+                return _clone_cached_thread(updated_thread)
+
         threads_dir = self.storage.threads_dir
         root_key = self._dir_key()
         needs_publish = True
@@ -1521,30 +1907,59 @@ class ThreadStore:
                                                  binding.channel_user_id)) == thread.thread_id)))
         return rows, errors
 
-    def _read_binding_report(self, binding_key: str) -> tuple[str, dict[str, Any] | None]:
-        """缓存精确键的稳定文件观察；每次仍实时加载线程及继任指针。"""
-        path = self.storage.bindings_path
-        cache_key = (str(path), binding_key)
-        before = _file_fingerprint(path)
+    def _read_index_entry_report(
+        self, path: Path, entry_key: str, *, context: str
+    ) -> tuple[str, dict[str, Any] | None]:
+        path_str = str(path)
+        cache_key = (path_str, entry_key)
+        is_kept = kept_read_active(path)
+        if is_kept:
+            try:
+                before: tuple[int, int, int, int] | int | None = kept_files.stat(path).revision
+            except FileNotFoundError:  # absent: kept binding index row not created yet
+                before = 0
+        else:
+            before = _file_fingerprint(path) if path == self.storage.bindings_path else None
         if before is not None:
             with _BINDING_LOOKUP_CACHE_LOCK:
                 cached = _BINDING_LOOKUP_CACHE.get(cache_key)
                 if cached is not None and cached[0] == before:
                     _BINDING_LOOKUP_CACHE.move_to_end(cache_key)
                     return cached[1], None
-        # 不持有全局缓存锁读盘；文件改变、损坏或删除都沿原读口处理。
-        bindings, error = self._read_bindings_report()
-        thread_id = str(bindings.get(binding_key) or '') if error is None else ''
-        after = _file_fingerprint(path)
+        if path == self.storage.bindings_path:
+            mapping, error = self._read_bindings_report()
+        else:
+            payload, error = read_json_object_report(path, context=context)
+            mapping = {str(k): str(v) for k, v in payload.items()} if error is None else {}
+        thread_id = str(mapping.get(entry_key) or "") if error is None else ""
+        if is_kept:
+            try:
+                after: tuple[int, int, int, int] | int | None = kept_files.stat(path).revision
+            except FileNotFoundError:  # absent: kept binding index row still absent after read
+                after = 0
+        else:
+            after = _file_fingerprint(path) if path == self.storage.bindings_path else None
         with _BINDING_LOOKUP_CACHE_LOCK:
             _BINDING_LOOKUP_CACHE.pop(cache_key, None)
-            if (error is None and before is not None and before == after
-                    and sum(len(value.encode('utf-8')) for value in (*cache_key, thread_id))
-                    <= _BINDING_LOOKUP_CACHE_MAX_ENTRY_BYTES):
+            if (
+                error is None
+                and before is not None
+                and before == after
+                and sum(len(value.encode("utf-8")) for value in (*cache_key, thread_id))
+                <= _BINDING_LOOKUP_CACHE_MAX_ENTRY_BYTES
+            ):
                 _BINDING_LOOKUP_CACHE[cache_key] = (after, thread_id)
                 while len(_BINDING_LOOKUP_CACHE) > _BINDING_LOOKUP_CACHE_MAX_ENTRIES:
                     _BINDING_LOOKUP_CACHE.popitem(last=False)
         return thread_id, error
+
+    def _read_binding_report(self, binding_key: str) -> tuple[str, dict[str, Any] | None]:
+        """缓存精确键的稳定记录版本；每次仍实时加载线程及继任指针。"""
+        return self._read_index_entry_report(
+            self.storage.bindings_path,
+            binding_key,
+            context="conversation.bindings.read",
+        )
 
     # LLM: store_threads 的持久化合同：读回通道到线程索引，损坏时返回错误，禁止静默创建替代绑定；修改须同步本领域调用方与存储回归。
     # 函数用途: 读回通道到线程索引，损坏时返回错误，禁止静默创建替代绑定。
@@ -1632,8 +2047,12 @@ class ThreadStore:
                     if kwargs.get("verbose_level_source") in VERBOSE_LEVEL_SOURCES else {})
         if metadata_workspace_unbound and not any(kwargs.get(key) for key in ("cwd", "workspace_root", "runtime_workspace_roots")):
             metadata[_METADATA_WORKSPACE_UNBOUND] = True
+        thread_id = new_id("thread")
+        binding = _channel_binding(thread_id, current, kwargs)
+        cwd_val = str(kwargs.get("cwd") or kwargs.get("workspace_root") or "")
+        ws_val = str(kwargs.get("workspace_root") or kwargs.get("cwd") or "")
         thread = ConversationThread(
-            thread_id=new_id("thread"),
+            thread_id=thread_id,
             canonical_user_id=kwargs.get("canonical_user_id", ""),
             owner_id=str(kwargs.get("owner_id") or ""),
             owner_home=str(kwargs.get("owner_home") or ""),
@@ -1644,15 +2063,19 @@ class ThreadStore:
             model_selection_revision=1 if initial_model else 0,
             model_selection_source="default" if initial_model else "unknown",
             title=kwargs.get("title", ""),
-            cwd=str(kwargs.get("cwd") or kwargs.get("workspace_root") or ""),
-            workspace_root=str(kwargs.get("workspace_root") or kwargs.get("cwd") or ""),
+            channel_bindings=(binding,),
+            cwd=cwd_val,
+            workspace_root=ws_val,
             runtime_workspace_roots=normalized_runtime_workspace_roots(kwargs.get("runtime_workspace_roots"))
-            or ((str(kwargs.get("workspace_root") or kwargs.get("cwd")),) if kwargs.get("workspace_root") or kwargs.get("cwd") else ()),
+            or ((ws_val,) if ws_val else ()),
             created_at=current,
             updated_at=current,
         )
-        self.write(thread, **({} if blocking else {"blocking": False}))
-        return self._bind_existing(thread.thread_id, {**kwargs, "now": current}, **({} if blocking else {"blocking": False}))
+        options = {} if blocking else {"blocking": False}
+        with _owner_kept_tx(self.storage.threads_dir, durable=False):
+            self.write(thread, **options)
+            self._write_binding_indexes(binding, **options)
+        return _clone_cached_thread(thread)
 
     # LLM: C首次模型元数据仅显式blocking=False透传原锁链；默认True不改调用形状、规范路径、创建/绑定次序或CAS。
     # LLM: store_threads 的持久化合同：先原子更新通道索引，再更新用户最近线程索引，保持提交顺序；修改须同步本领域调用方与存储回归。
@@ -1669,9 +2092,12 @@ class ThreadStore:
         path_str = str(path)
         cache_key = (path_str, entry_key)
         entry_bytes = sum(len(v.encode("utf-8")) for v in (*cache_key, thread_id))
-        if update_lookup_cache:
-            before = _private_regular_file_fingerprint(path)
-            if before is not None and cache_entry_trustworthy(max(before[2], before[3])):
+        is_kept = kept_files.active_ref(path) is not None
+        use_cache = update_lookup_cache or is_kept
+        if use_cache:
+            before = _binding_version_token(path)
+            trustworthy = is_kept or (before is not None and cache_entry_trustworthy(max(before[2], before[3])))
+            if before is not None and trustworthy:
                 with _BINDING_LOOKUP_CACHE_LOCK:
                     cached = _BINDING_LOOKUP_CACHE.get(cache_key)
                     if cached is not None and cached[0] == before and cached[1] == thread_id:
@@ -1680,8 +2106,8 @@ class ThreadStore:
 
         def apply_binding(data: dict[str, Any]) -> dict[str, Any]:
             if data.get(entry_key) == thread_id:
-                if update_lookup_cache and entry_bytes <= _BINDING_LOOKUP_CACHE_MAX_ENTRY_BYTES:
-                    same_fp = _private_regular_file_fingerprint(path)
+                if use_cache and entry_bytes <= _BINDING_LOOKUP_CACHE_MAX_ENTRY_BYTES:
+                    same_fp = _binding_version_token(path)
                     if same_fp is not None:
                         with _BINDING_LOOKUP_CACHE_LOCK:
                             _BINDING_LOOKUP_CACHE[cache_key] = (same_fp, thread_id)
@@ -1694,9 +2120,9 @@ class ThreadStore:
         @contextmanager
         def on_commit():
             yield
-            if not update_lookup_cache:
+            if not use_cache:
                 return
-            committed_fp = _file_fingerprint(path)
+            committed_fp = _binding_version_token(path) if is_kept else _file_fingerprint(path)
             with _BINDING_LOOKUP_CACHE_LOCK:
                 for existing_key in [item for item in _BINDING_LOOKUP_CACHE if item[0] == path_str]:
                     _BINDING_LOOKUP_CACHE.pop(existing_key, None)
@@ -1712,30 +2138,31 @@ class ThreadStore:
         try:
             update_json_file_atomic(path, apply_binding, **options)
         except BaseException:
-            if update_lookup_cache:
+            if use_cache:
                 _evict_binding_cache_for_path(path_str)
             raise
-        if update_lookup_cache and not has_commit_scope:
+        if use_cache and not has_commit_scope:
             _evict_binding_cache_for_path(path_str)
 
     def _write_binding_indexes(self, binding: ChannelBinding, *, blocking: bool = True) -> None:
         key = _binding_key(
             binding.channel, binding.channel_conversation_id, binding.channel_user_id
         )
-        self._write_single_binding_index(
-            self.storage.bindings_path,
-            key,
-            binding.thread_id,
-            blocking=blocking,
-            update_lookup_cache=True,
-        )
-        self._write_single_binding_index(
-            self.storage.user_latest_path,
-            binding.canonical_user_id,
-            binding.thread_id,
-            blocking=blocking,
-            update_lookup_cache=False,
-        )
+        with _owner_kept_tx(self.storage.bindings_path, durable=False):
+            self._write_single_binding_index(
+                self.storage.bindings_path,
+                key,
+                binding.thread_id,
+                blocking=blocking,
+                update_lookup_cache=True,
+            )
+            self._write_single_binding_index(
+                self.storage.user_latest_path,
+                binding.canonical_user_id,
+                binding.thread_id,
+                blocking=blocking,
+                update_lookup_cache=False,
+            )
 
     # LLM: clone=False只供模块内部列表只读投影；公开load默认独立对象，坏账立即失效，错误上下文保持。
     # 函数用途: 复用未变化线程文件；未被原线程指针发表的新候选不可见，不把半次继任当新会话。
@@ -1909,28 +2336,40 @@ def _succeed_thread(threads, thread_id, *, title, binding, validate=None):
             return replace(latest, status="archived", updated_at=stamp,
                 metadata={**latest.metadata, **compatibility, "succession_by_binding": links})
 
-        try:
-            archived = threads.update_atomic(thread_id, apply)
-        except BaseException:
-            if created is not None and created_written:
-                from ..common.nofollow_fs import unlink_file_beneath
-                published, _ = _read_thread_record_report(threads.storage.thread_path(thread_id), thread_id=thread_id)
-                candidate, _ = _read_thread_record_report(threads.storage.thread_path(created.thread_id), thread_id=created.thread_id)
-                if (published is not None and _succession_target(published, scope) != created.thread_id
-                        and candidate is not None and candidate.to_dict() == created.to_dict()):
-                    root_key = _dir_mutation_key(threads.storage.threads_dir)
-                    _enter_non_display_mutation(root_key)
-                    try:
-                        unlink_file_beneath(threads.storage.threads_dir, (created.thread_id + ".json",))
-                    finally:
-                        _exit_non_display_mutation(root_key, mutated=True)
-            raise
-        current = threads.require(resolve_thread_successor_chain(threads, archived.thread_id, binding=scope))
-        if current.metadata.get("succession_published") is not True:
-            current = threads.update_atomic(current.thread_id, lambda row: replace(row,
-                metadata={**row.metadata, "succession_published": True}))
-        for row in current.channel_bindings:
-            threads._write_binding_indexes(row)
+        with _owner_kept_tx(threads.storage.threads_dir, durable=False):
+            try:
+                archived = threads.update_atomic(thread_id, apply)
+            except BaseException:
+                if created is not None and created_written:
+                    candidate_path = threads.storage.thread_path(created.thread_id)
+                    published, _ = _read_thread_record_report(threads.storage.thread_path(thread_id), thread_id=thread_id)
+                    candidate, _ = _read_thread_record_report(candidate_path, thread_id=created.thread_id)
+                    if (published is not None and _succession_target(published, scope) != created.thread_id
+                            and candidate is not None and candidate.to_dict() == created.to_dict()):
+                        root_key = _dir_mutation_key(threads.storage.threads_dir)
+                        _enter_non_display_mutation(root_key)
+                        try:
+                            if kept_files.active_ref(candidate_path) is not None:
+                                dir_before = _stamp(threads.storage.threads_dir)
+                                kept_files.remove(candidate_path, missing_ok=True, durable=False)
+                                _drop_thread_overlay(candidate_path)
+                                _drop_cached_thread(candidate_path)
+                                from .thread_read_index import publish_thread
+
+                                publish_thread(threads, candidate_path, source_before=dir_before)
+                            else:
+                                from ..common.nofollow_fs import unlink_file_beneath
+
+                                unlink_file_beneath(threads.storage.threads_dir, (created.thread_id + ".json",))
+                        finally:
+                            _exit_non_display_mutation(root_key, mutated=True)
+                raise
+            current = threads.require(resolve_thread_successor_chain(threads, archived.thread_id, binding=scope))
+            if current.metadata.get("succession_published") is not True:
+                current = threads.update_atomic(current.thread_id, lambda row: replace(row,
+                    metadata={**row.metadata, "succession_published": True}))
+            for row in current.channel_bindings:
+                threads._write_binding_indexes(row)
         return current
 
 
@@ -1941,7 +2380,11 @@ def _workspace_thread_report(threads: ThreadStore, *, limit: int,
     selected: list[ConversationThread] = []
     load_errors: list[dict[str, Any]] = []
     root = _normalized_workspace_key(workspace_dir) if workspace_dir is not None else None
-    for path in sorted(threads.storage.threads_dir.glob("*.json")):
+    if kept_files.active_dir(threads.storage.threads_dir) is not None:
+        paths = [threads.storage.threads_dir / name for name in kept_files.listing(threads.storage.threads_dir, "*.json")]
+    else:
+        paths = sorted(threads.storage.threads_dir.glob("*.json"))
+    for path in paths:
         try:
             validate_opaque_id(path.stem, kind="thread_id")
         except ValueError:
@@ -2034,17 +2477,26 @@ def create_thread_atomic(threads: ThreadStore, thread: ConversationThread) -> Co
     # LLM: 检查与落盘在原per-path锁内，空JSON、坏JSON和链接也不是可覆盖的空槽。
     # 函数用途: 只在路径确实不存在时返回新线程内容。
     def create(payload: dict) -> dict:
-        if payload or path.exists() or path.is_symlink():
+        exists_now = (
+            kept_files.exists(path)
+            if kept_files.active_ref(path) is not None
+            else (path.exists() or path.is_symlink())
+        )
+        if payload or exists_now:
             raise FileExistsError("conversation thread already exists")
         return thread.to_dict()
 
     root_key = threads._dir_key() if isinstance(threads, ThreadStore) else _dir_mutation_key(threads.storage.threads_dir)
-    _enter_non_display_mutation(root_key)
-    try:
-        result = update_json_file_atomic(path, create)
-    finally:
-        _exit_non_display_mutation(root_key, mutated=True)
-        _drop_cached_thread(path)
-    from .thread_read_index import publish_thread
-    publish_thread(threads, path)
+    _drop_thread_overlay(path)
+    with _owner_kept_tx(path, durable=False):
+        _enter_non_display_mutation(root_key)
+        with _owner_kept_tx(path, durable=False):
+            dir_before = _stamp(threads.storage.threads_dir)
+            try:
+                result = update_json_file_atomic(path, create)
+            finally:
+                _exit_non_display_mutation(root_key, mutated=True)
+                _drop_cached_thread(path)
+            from .thread_read_index import publish_thread
+            publish_thread(threads, path, source_before=dir_before)
     return ConversationThread.from_dict(result)

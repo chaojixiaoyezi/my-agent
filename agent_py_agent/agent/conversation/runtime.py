@@ -4587,7 +4587,15 @@ def _consume_due_policies(
 
 def _planner_dir_stat_stamp(path: Path) -> tuple[int, int, int, int, int] | None:
     import stat as _stat
+    from ..user_space import kept_files
+    from .store_io import kept_dir_read_active
 
+    if kept_dir_read_active(path):
+        tok = kept_files.change_token(path)
+        if tok is None:
+            return None
+        val = int(tok) + 1
+        return (0, 1, 0, val, val)
     try:
         info = path.lstat()
     except FileNotFoundError:  # absent: 规划目录尚未创建时以缺失戳记为空状态，目录出生后 lstat 转为非空即重扫。

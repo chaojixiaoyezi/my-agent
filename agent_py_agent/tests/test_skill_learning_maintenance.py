@@ -452,8 +452,13 @@ def test_c4r_search_matches_use_one_joint_quota_scan_and_state_lock(tmp_path, mo
     store = SkillLearningStore.for_home(fixture.agent.home_paths)
     (store.skills_root.parent / 'quota.json').write_text('{"max_disk_mb": 1024}')
     monkeypatch.setattr(owner_quota, 'time', SimpleNamespace(**{**vars(time), 'monotonic': lambda: 100.0}))
-    # 安装夹具已有超过128项；先由原后台对账建立完整基线，不能把未对账增长拒绝当使用账写入失败。
+    # 安装夹具需超过128项（文件缩减后会话与小库已入 runtime.db，显式补齐 cache 样本以保持 >128 对账基线前提）；
+    # 先由原后台对账建立完整基线，不能把未对账增长拒绝当使用账写入失败。
     store.directory.mkdir(parents=True, exist_ok=True)
+    pad_dir = store.skills_root.parent / 'cache' / 'quota_baseline_fixture'
+    pad_dir.mkdir(parents=True, exist_ok=True)
+    for idx in range(130):
+        (pad_dir / f'item-{idx:03d}.txt').write_bytes(b'x')
     for _ in range(128):
         baseline = owner_quota.reconcile_owner_quota_slice(store.skills_root.parent, max_entries=128, max_ms=2500)
         if baseline["complete"]:

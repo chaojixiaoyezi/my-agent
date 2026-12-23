@@ -706,6 +706,8 @@ def test_r2_unmigrated_native_compact_summary_and_workspace_invalidate_cas(case,
 # LLM: 原生首次消息前绝不调用设置写；固定时间戳让版本变化只能来自消息账本，四入口均须无写拒绝。
 # 函数用途: 覆盖空模型和默认模型初始绑定、两种Store目录及连续追加的旧CAS拒绝。
 def test_r3_unmigrated_appends_invalidate_all_cas(case, bound_default, layout, method):
+    from agent_py_agent.tests.kept_helpers import kept_bytes
+
     root = (case.home.data_dir if layout == "data" else case.home.home_dir) / "conversations"
     store = ConversationStore(root, model_default=(lambda: "default") if bound_default else None)
     row = store.threads.create(owner_id=case.home.owner_id, owner_home=str(case.home.home_dir))
@@ -721,12 +723,12 @@ def test_r3_unmigrated_appends_invalidate_all_cas(case, bound_default, layout, m
         current = handler.get_thread_settings({"thread_id": tid})["revision"]
         assert current == thread_summary(latest, case.authorized)["revision"] > 1
         assert current != old and latest.updated_at == row.updated_at
-        before = store.storage.thread_path(tid).read_bytes()
+        before = kept_bytes(store.storage.thread_path(tid))
         params = {"source_thread_id" if method == "fork_thread" else "thread_id": tid, "expected_revision": old}
         with pytest.raises(HostAPIError) as error:
             getattr(handler, method)(params)
         assert (error.value.code, error.value.status) == ("REVISION_CONFLICT", 409)
-        assert store.storage.thread_path(tid).read_bytes() == before
+        assert kept_bytes(store.storage.thread_path(tid)) == before
         old = current
     assert len(store.messages.recent(tid, limit=0)) == 2
 

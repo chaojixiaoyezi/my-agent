@@ -95,6 +95,8 @@ def _terminal_task(store, now, *, key='settled', metadata=None):
 
 
 def test_unconfirmed_cancellation_payload_survives_real_controller(tmp_path, monkeypatch):
+    from agent_py_agent.tests.kept_helpers import kept_bytes
+
     home = ensure_my_agent_home(tmp_path / 'home')
     home.owner_retention_json.write_text(json.dumps(MemoryRetentionPolicy().to_dict()))
     store = ConversationStore(home.owner_home_dir / 'conversations')
@@ -102,10 +104,10 @@ def test_unconfirmed_cancellation_payload_survives_real_controller(tmp_path, mon
     # prepared=False 单独不是现合同的未结责任；明确尚未确认的取消交接必须保留完整原记录。
     task = _terminal_task(store, now, metadata={'cancellation_control': {'resources_confirmed': False}})
     path = store.session_tasks._path(task.task_id)
-    before = path.read_bytes()
+    before = kept_bytes(path)
     controller = _controller(home, monkeypatch)
     controller.tick(now=now)
-    assert path.read_bytes() == before
+    assert kept_bytes(path) == before
     assert store.session_tasks.require(task.task_id).goal == task.goal
 
 
@@ -252,9 +254,11 @@ def _live_owner(home, now, *, managed_process=True):
         paths.append(log)
     # 展示副本允许一天后无损合页；manifest 和公开读页的完整结果才是应保留的事实。
     paths.append(archive / 'manifest.json')
+    from agent_py_agent.tests.kept_helpers import kept_bytes
+
     archive_pages = [read_display_archive_page(store, archive_ref, number)
                      for number in range(archive_ref['page_count'])]
-    protected = {path: path.read_bytes() for path in paths}
+    protected = {path: kept_bytes(path) for path in paths}
     return SimpleNamespace(home=home, store=store, thread=thread, wake=wake, protected=protected,
         archive_ref=archive_ref, archive_pages=archive_pages, repo=repo)
 
@@ -271,10 +275,12 @@ def lane_world(tmp_path, monkeypatch):
     live = _live_owner(home, now)
     store, repo = live.store, live.repo
 
+    from agent_py_agent.tests.kept_helpers import drop_kept, kept_bytes
+
     retired, _ = _compact_thread(home, store, now)
     compact_root = home.owner_compact_dir
     # 夹具模拟已经完成的线程退休；删除依据仍由正式 journal writer 提供，绝不以孤儿猜测授权。
-    store.storage.thread_path(retired.thread_id).unlink()
+    drop_kept(store.storage.thread_path(retired.thread_id))
     append_retired_thread(home, thread_id=retired.thread_id, conversation_root=store.storage.root,
         action_id='retired-thread-fixture', trash_container=home.owner_data_dir / 'trash' / 'purged', retired_at=now - 1)
     retired_tree = compact_root / 'evidence' / retired.thread_id
@@ -318,7 +324,7 @@ def lane_world(tmp_path, monkeypatch):
     pending_task = _terminal_task(store, now, key='cancel-pending',
         metadata={'cancellation_control': {'resources_confirmed': False}})
     pending_path = store.session_tasks._path(pending_task.task_id)
-    live.protected[pending_path] = pending_path.read_bytes()
+    live.protected[pending_path] = kept_bytes(pending_path)
     output = _tool_output(home, repo, now, name='done-call', settled=True)
     evolution = _evolution(home, now, name='done-evolution', processed=True)
 
@@ -335,9 +341,11 @@ def lane_world(tmp_path, monkeypatch):
 
 
 def _assert_live(owner):
+    from agent_py_agent.tests.kept_helpers import kept_bytes, kept_exists
+
     for path, raw in owner.protected.items():
-        assert path.is_file(), path
-        assert path.read_bytes() == raw, path
+        assert kept_exists(path), path
+        assert kept_bytes(path) == raw, path
     assert owner.store.wakes.pending_one(owner.wake.wake_signal_id) is not None
     assert owner.store.threads.require(owner.thread.thread_id).title == owner.thread.title
     assert [read_display_archive_page(owner.store, owner.archive_ref, number)

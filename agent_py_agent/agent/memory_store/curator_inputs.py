@@ -739,10 +739,7 @@ def _collect_messages(
                 # 易变或无法缓存的超大来源转下一轮，保持partial；不能永远占住本页后续线程。
                 checkpoint["waiting"] = checkpoint["waiting"][1:]
                 state["scan_partial"] = True
-        try:
-            current_directory = file_stamp(conversation_store.storage.threads_dir.lstat())
-        except FileNotFoundError:
-            current_directory = None
+        current_directory = _threads_dir_stamp(conversation_store.storage.threads_dir)
         changed = current_directory != checkpoint.get("directory_stamp")
         partial = bool(state["scan_partial"] or changed or checkpoint["waiting"] or not checkpoint["complete"])
         checkpoint["round_partial"] = bool(checkpoint.get("round_partial") or state["scan_partial"] or changed)
@@ -754,6 +751,24 @@ def _collect_messages(
         scan_state["partial"] = partial
         scan_state["reasons"] = tuple(sorted(state["scan_reasons"]))
     return selected, errors
+
+
+def _threads_dir_stamp(threads_dir):
+    import stat
+    from types import SimpleNamespace
+
+    from ..user_space import kept_files
+
+    tok = kept_files.change_token(threads_dir)
+    if tok is not None:
+        return file_stamp(SimpleNamespace(
+            st_dev=0, st_ino=1, st_mode=stat.S_IFDIR | 0o700, st_nlink=2,
+            st_size=0, st_mtime_ns=int(tok) + 1, st_ctime_ns=int(tok) + 1,
+        ))
+    try:
+        return file_stamp(threads_dir.lstat())
+    except FileNotFoundError:  # absent: missing threads directory yields None stamp
+        return None
 
 
 def _thread_packet(frame, *, compact=False):
@@ -778,17 +793,36 @@ def _thread_packet(frame, *, compact=False):
 def _thread_packet_trusted(packet):
     from ..conversation.message_cursor_slice import source_stamp_is_trustworthy
 
-    return all(source_stamp_is_trustworthy(file_stamp(source.stat), source.changed_ns) for source in packet["sources"])
+    return all(
+        (source.stat.st_dev == 0 and source.parents == ())
+        or source_stamp_is_trustworthy(file_stamp(source.stat), source.changed_ns)
+        for source in packet["sources"]
+    )
 
 
 def _restore_thread_packet(store, packet, budget):
     from ..common.nofollow_fs import inspect_file_snapshot_beneath
+    from ..user_space import kept_files
 
     if not _thread_packet_trusted(packet):
         return False
     for source in packet["sources"]:
         if budget.exhausted():
             return None
+        candidate = store.storage.root.joinpath(*source.parts)
+        if kept_files.active_ref(candidate) is not None:
+            try:
+                st = kept_files.stat(candidate)
+            except FileNotFoundError:  # absent: kept thread removed since packet capture
+                return False
+            if (
+                source.stat.st_dev != 0
+                or source.stat.st_ino != st.revision
+                or source.stat.st_size != st.st_size
+                or source.stat.st_mtime_ns != st.st_mtime_ns
+            ):
+                return False
+            continue
         actual = inspect_file_snapshot_beneath(store.storage.root, source.parts)
         if (actual is None or file_stamp(actual.stat) != file_stamp(source.stat)
                 or actual.parents != source.parents or actual.changed_ns != source.changed_ns):
@@ -799,6 +833,7 @@ def _restore_thread_packet(store, packet, budget):
 def _thread_from_packet(store, packet, budget):
     from ..conversation.models import ConversationThread
     from ..conversation.store_threads import thread_publication_matches
+    from ..user_space import kept_files
 
     payload = json.loads(packet["payload"])
     pending = payload.pop("_pending_predecessor", None)
@@ -808,7 +843,11 @@ def _thread_from_packet(store, packet, budget):
         predecessor, scope = pending
         path = store.storage.thread_path(predecessor)
         try:
-            amount = path.stat().st_size
+            amount = (
+                kept_files.stat(path).st_size
+                if kept_files.active_ref(path) is not None
+                else path.stat().st_size
+            )
         except FileNotFoundError:
             return None, None, None
         if amount > budget.max_bytes:
@@ -843,12 +882,11 @@ def compact_thread_scan(store, budget, observe):
 
 
 def _message_thread_window(store, budget, *, lane="messages"):
+    from ..user_space import kept_files
+
     key = ("curator-thread-discovery", lane, str(store.storage.root))
     checkpoint = dict(_THREAD_DISCOVERY.get(key) or {"cursor": {}, "waiting": [], "complete": False, "round_partial": False})
-    try:
-        current = file_stamp(store.storage.threads_dir.lstat())
-    except FileNotFoundError:
-        current = None
+    current = _threads_dir_stamp(store.storage.threads_dir)
     previous = checkpoint.get("directory_stamp")
     if previous is not None and current != previous:
         checkpoint["round_partial"] = True
@@ -884,7 +922,11 @@ def _message_thread_window(store, budget, *, lane="messages"):
         if packet is None:
             path = store.storage.thread_path(tid)
             try:
-                amount = path.stat().st_size
+                amount = (
+                    kept_files.stat(path).st_size
+                    if kept_files.active_ref(path) is not None
+                    else path.stat().st_size
+                )
             except FileNotFoundError:
                 continue
             if amount > budget.max_bytes:

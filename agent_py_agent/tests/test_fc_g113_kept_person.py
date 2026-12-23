@@ -51,7 +51,7 @@ def _wildcard_families() -> Mapping[str, KeptFileFamily]:
         "user_ws_threads": KeptFileFamily(
             name="user_ws_threads",
             scope="user",
-            relative_dir=("workspace", "runtime", "workspaces", "*", "conversations", "threads"),
+            relative_dir=("workspace", "runtime", "workspaces", "*", "conversations", "samples"),
             filename_suffix=".json",
         ),
     })
@@ -79,7 +79,7 @@ def test_owner_path_recognition_wildcard_and_paginated_listing(tmp_path, monkeyp
         assert r2.key == "myagent.json"
 
         r3 = resolve_kept_path(
-            feishu_g / "workspace" / "runtime" / "workspaces" / "ws1" / "conversations" / "threads" / "t9.json",
+            feishu_g / "workspace" / "runtime" / "workspaces" / "ws1" / "conversations" / "samples" / "t9.json",
             families=fams,
         )
         assert r3 is not None and r3.root == feishu_g and r3.key == "ws1/t9.json"
@@ -87,14 +87,14 @@ def test_owner_path_recognition_wildcard_and_paginated_listing(tmp_path, monkeyp
         # 子代理 task_local 目录不在个人根相对路径上，绝不能误判成新的根
         subagent_tok = local_p / "runs" / "2026-12-23" / "r1" / "work" / "memory_archive" / "tokens" / "myagent.json"
         assert resolve_kept_path(subagent_tok, families=fams) is None
-        assert resolve_kept_dir(feishu_g / "workspace" / "runtime" / "workspaces" / "ws1" / "conversations" / "threads", families=fams) == (
+        assert resolve_kept_dir(feishu_g / "workspace" / "runtime" / "workspaces" / "ws1" / "conversations" / "samples", families=fams) == (
             feishu_g,
             fams["user_ws_threads"],
         )
 
     feishu_g.mkdir(parents=True)
-    ws1_dir = feishu_g / "workspace" / "runtime" / "workspaces" / "ws1" / "conversations" / "threads"
-    ws2_dir = feishu_g / "workspace" / "runtime" / "workspaces" / "ws2" / "conversations" / "threads"
+    ws1_dir = feishu_g / "workspace" / "runtime" / "workspaces" / "ws1" / "conversations" / "samples"
+    ws2_dir = feishu_g / "workspace" / "runtime" / "workspaces" / "ws2" / "conversations" / "samples"
     try:
         with kept_files.writable_process_scope():
             for idx in range(7):
@@ -574,7 +574,7 @@ def test_first_switch_thousands_of_files_synthetic_timing(tmp_path):
 
         per_ws = total_files // ws_count
         ws_dirs = [
-            owner / "workspace" / "runtime" / "workspaces" / f"ws{w}" / "conversations" / "threads"
+            owner / "workspace" / "runtime" / "workspaces" / f"ws{w}" / "conversations" / "samples"
             for w in range(ws_count)
         ]
         for d in ws_dirs:

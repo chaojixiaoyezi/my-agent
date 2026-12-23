@@ -13,6 +13,7 @@ import time
 
 from ..common.nofollow_fs import _portable_directory, _supports_dir_fd, open_directory_beneath
 from ..io.bounded_directory import DirectoryCursor
+from ..user_space import kept_files
 from ..user_space.directory_paging import directory_page
 from .store_claims import _read_claim_report
 
@@ -24,6 +25,9 @@ _NATIVE = os.name != "nt"
 
 
 def _signature(path):
+    tok = kept_files.change_token(path)
+    if tok is not None:
+        return ("kept", int(tok))
     try:
         stat = path.stat()
         return stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns
@@ -33,6 +37,12 @@ def _signature(path):
 
 def _small_proof(directory):
     """最多17项区分小目录，工作量由条数封顶；原子换叶的 inode 使同时间刻度的变更也可见。"""
+    tok = kept_files.change_token(directory)
+    if tok is not None:
+        names = kept_files.listing(directory, "*.json", page_size=32)
+        if len(names) > 16:
+            return None, 17, None
+        return hashlib.sha256(json.dumps([tok, list(names)]).encode()).hexdigest(), len(names), names
     descriptor = None
     try:
         try:
@@ -176,7 +186,10 @@ def _consume_claim(conn, key, generation, directory, name):
     if not name.endswith('.json'):
         return False
     path = directory / name
-    if path.is_symlink() or not path.is_file():
+    if kept_files.active_ref(path) is not None:
+        if not kept_files.exists(path):
+            return True
+    elif path.is_symlink() or not path.is_file():
         return True
     claim, error = _read_claim_report(path)
     if error or claim.get('status') not in {'running', 'claimed', 'finished', 'failed', 'cancelled'}:
@@ -243,6 +256,15 @@ def _advance_portable_resident(conn):
 
 
 def _page(conn, key, directory, cursor):
+    if kept_files.active_dir(directory) is not None:
+        after = str(cursor.get("_kept_after") or "")
+        remaining = [name for name in kept_files.listing(directory, "*.json") if name > after]
+        if not remaining:
+            return [], {}, True
+        picked = remaining[0]
+        next_cursor = dict(cursor)
+        next_cursor["_kept_after"] = picked
+        return [picked], next_cursor, len(remaining) == 1
     if _NATIVE:
         return directory_page(directory.parent, (directory.name,), cursor, 1)
     # Windows 没有可恢复的 dir_fd cookie：固定槽只接纳队首，不淘汰进行中的流。

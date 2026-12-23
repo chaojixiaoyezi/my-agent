@@ -376,9 +376,17 @@ class ConversationDomain:
             raise HostAPIError("INVALID_SCHEMA")
         if action != "threads.create":
             self.require_thread(store, payload["thread_id"], authorized, context)
+        from ..user_space import kept_files
+
         receipt_key = digest([context.owner_home.owner_id, authorized.binding.installation_ref, action, key])
         fingerprint = digest(payload)
-        with locked_file_transition(store.storage.threads_dir / (".plugin-" + receipt_key)), ExitStack() as activity_locks:
+        kept_lock = store.storage.threads_dir / "transitions" / f"plugin-{receipt_key}.transition"
+        lock_target = (
+            kept_lock
+            if kept_files.will_use_kept(kept_lock)
+            else (store.storage.threads_dir / (".plugin-" + receipt_key))
+        )
+        with locked_file_transition(lock_target), ExitStack() as activity_locks:
             read_context(authorized)
             for row in self.all_threads(store):
                 receipt = thread_state(row).get("receipts", {}).get(receipt_key)
@@ -869,9 +877,16 @@ def _forget_hot(root, hot, expected_stamp):
 
 
 def _detach_indexes(storage, thread_id):
+    from ..user_space import kept_files
+
     for index in (storage.bindings_path, storage.user_latest_path):
-        if _identity(storage.root, _parts(storage.root, index)) is not None:
-            with suppress(FileNotFoundError):
+        present = (
+            kept_files.exists(index)
+            if kept_files.active_ref(index) is not None
+            else (_identity(storage.root, _parts(storage.root, index)) is not None)
+        )
+        if present:
+            with suppress(FileNotFoundError):  # absent: concurrently removed binding index needs no detach
                 update_json_file_atomic(index, lambda data: {
                     key: value for key, value in data.items() if value != thread_id
                 }, require_existing=True)
@@ -890,9 +905,20 @@ def delete_thread(handler, params, *, operation_id=None, commit=None):
     archive = (*hot_parts[:-1], "archive", hot.stem)
 
     with locked_json_path(hot), locked_json_path(metadata), ExitStack() as locks:
+        from ..user_space import kept_files
+        from ..conversation.store_threads import _drop_thread_overlay
+        from ..conversation.thread_read_index import publish_thread
+
+        metadata_is_kept = kept_files.active_ref(metadata) is not None
         try:
             state = _marker(root, marker)
-            observed = _identity(root, metadata_parts)
+            if metadata_is_kept:
+                try:
+                    observed = [0, kept_files.stat(metadata).revision]
+                except FileNotFoundError:  # absent: thread metadata already deleted in prior attempt
+                    observed = None
+            else:
+                observed = _identity(root, metadata_parts)
         except (OSError, ValueError):
             raise HostAPIError("THREAD_DELETE_STATE_UNREADABLE", 503, "unknown",
                                "无法确认线程删除状态。请修复存储后使用原请求重试。") from None
@@ -944,8 +970,14 @@ def delete_thread(handler, params, *, operation_id=None, commit=None):
                         raise NoFollowPathError("thread deletion archive was replaced")
             locks.enter_context(quiesce_transcript_derived(hot))
             if observed is not None:
-                _unlink(root, metadata_parts)
-                _drop_cached_thread(metadata)
+                if metadata_is_kept:
+                    kept_files.remove(metadata, missing_ok=True)
+                    _drop_thread_overlay(metadata)
+                    _drop_cached_thread(metadata)
+                    publish_thread(handler.store.threads, metadata)
+                else:
+                    _unlink(root, metadata_parts)
+                    _drop_cached_thread(metadata)
             for member in transcript_derived_paths(hot):
                 _unlink(root, _parts(root, member))
             _forget_hot(root, hot, state.get("hot_stamp"))

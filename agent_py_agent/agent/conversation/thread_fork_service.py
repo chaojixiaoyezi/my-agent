@@ -373,13 +373,20 @@ def _persona_copy(home: Path | None, source: ConversationThread, branch: Convers
 # 函数用途: 提交分叉资源并最后发表线程；异常时原子决定整组回收或保留，避免半分叉。
 def _publish(store: ConversationStore, branch: ConversationThread, home: Path | None,
              messages: str, compact: str, persona: str | None) -> None:
+    from ..user_space import kept_files
+
     resources = {store.storage.message_path(branch.thread_id): messages}
     if home is not None and compact:
         resources[home / "compact" / "conversations" / f"{branch.thread_id}.jsonl"] = compact
     if home is not None and persona is not None:
         resources[home / "persona" / "thread_prefix" / f"{branch.thread_id}.json"] = persona
     targets = (*resources, store.storage.thread_path(branch.thread_id))
-    if any(path.exists() or path.is_symlink() for path in targets):
+    if any(
+        kept_files.exists(path)
+        if kept_files.active_ref(path) is not None
+        else (path.exists() or path.is_symlink())
+        for path in targets
+    ):
         raise FileExistsError("fork resource already exists")
     written = []
     try:
@@ -395,16 +402,33 @@ def _publish(store: ConversationStore, branch: ConversationThread, home: Path | 
 # LLM: 原canonical线程锁覆盖归属检查及整组删除；陌生/已更新线程连同其按ID引用的资源一并保留，不单独拆资源。
 # 函数用途: 回收本次失败发表的完整资源组，未知归属则全部保留，防止误删或留下无消息线程。
 def _rollback_fork_thread(store, branch, written=()):
+    from ..user_space import kept_files
+    from .store_threads import _drop_cached_thread, _drop_thread_overlay
+    from .thread_read_index import publish_thread
+
     if not branch.metadata.get('fork_publication_id'):
         return
     path = store.storage.thread_path(branch.thread_id)
     parts = path.relative_to(store.storage.root).parts
     with locked_json_path(path):
-        raw = read_bytes_beneath(store.storage.root, parts, max_bytes=16 * 1024 * 1024)
-        if raw is not None:
-            if json.loads(raw) != json.loads(json.dumps(branch.to_dict(), ensure_ascii=False)):
-                return
-            unlink_file_beneath(store.storage.root, parts)
+        if kept_files.active_ref(path) is not None:
+            try:
+                raw: bytes | None = kept_files.read(path)
+            except FileNotFoundError:  # absent: fork thread row not yet committed
+                raw = None
+            if raw is not None:
+                if json.loads(raw) != json.loads(json.dumps(branch.to_dict(), ensure_ascii=False)):
+                    return
+                kept_files.remove(path, missing_ok=True)
+                _drop_thread_overlay(path)
+                _drop_cached_thread(path)
+                publish_thread(store.threads, path)
+        else:
+            raw = read_bytes_beneath(store.storage.root, parts, max_bytes=16 * 1024 * 1024)
+            if raw is not None:
+                if json.loads(raw) != json.loads(json.dumps(branch.to_dict(), ensure_ascii=False)):
+                    return
+                unlink_file_beneath(store.storage.root, parts)
         for resource in written:
             resource.unlink(missing_ok=True)
 

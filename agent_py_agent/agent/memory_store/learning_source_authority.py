@@ -122,10 +122,23 @@ class ConversationLearningSources:
     # LLM: 路径只取宿主Store的canonical API，五字段包括inode/ctime；缺失或替身无真实路径时不复用。
     # 函数用途: 同时绑定线程资格和消息快照，避免旧线程来源或旧请求匹配持续生效。
     def _snapshot_key(self, thread_id: str):
+        import stat
+        from types import SimpleNamespace
+
+        from ..user_space import kept_files
+
         try:
             storage = self.store.storage
             thread_path, message_path = storage.thread_path(thread_id), storage.message_path(thread_id)
-            return (str(thread_path.absolute()), file_stamp(thread_path.stat()),
+            if kept_files.active_ref(thread_path) is not None:
+                st = kept_files.stat(thread_path)
+                thread_info = SimpleNamespace(
+                    st_dev=0, st_ino=st.revision, st_mode=stat.S_IFREG | 0o600,
+                    st_nlink=1, st_size=st.st_size, st_mtime_ns=1, st_ctime_ns=1,
+                )
+            else:
+                thread_info = thread_path.stat()
+            return (str(thread_path.absolute()), file_stamp(thread_info),
                     str(message_path.absolute()), file_stamp(message_path.stat()))
         except (AttributeError, OSError, TypeError, ValueError):
             return None

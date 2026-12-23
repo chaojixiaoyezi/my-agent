@@ -7,6 +7,11 @@ from itertools import islice
 
 
 def _stamp(path):
+    from ..user_space import kept_files
+
+    tok = kept_files.change_token(path)
+    if tok is not None:
+        return ("kept", int(tok))
     try:
         info = path.stat(follow_symlinks=False)
     except FileNotFoundError:

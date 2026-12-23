@@ -109,6 +109,8 @@ def test_two_workspace_switches_cannot_both_win(case, tmp_path):
 # LLM: 回读真实分叉并逐字节核对源线程/消息/索引；运行绑定不能复制。
 # 函数用途: 验证最新分叉保留内容设置但不改源会话。
 def test_latest_fork_preserves_history_settings_and_never_source(case):
+    from agent_py_agent.tests.kept_helpers import kept_bytes
+
     store, tid = case.store, case.thread.thread_id
     source = store.threads.update_atomic(tid, lambda t: replace(t, model_profile_id="profile-x",
         model_selection_revision=1, model_selection_source="explicit", model_selection_last_explicit_revision=1,
@@ -116,7 +118,7 @@ def test_latest_fork_preserves_history_settings_and_never_source(case):
         workspace_task_id="task-active", metadata={"run_id": "running", "active_request_id": "req",
         "last_turn_status": "running", "subagent_run_ids": ["child"], "background_wake_locks": ["lock"]}))
     messages = [_add(case, "user", "问题"), _add(case, "assistant", "回答", {"custom": [1, "中文"]})]
-    before = {p: p.read_bytes() for p in (store.storage.thread_path(tid), store.storage.message_path(tid),
+    before = {p: kept_bytes(p) for p in (store.storage.thread_path(tid), store.storage.message_path(tid),
         store.storage.bindings_path, store.storage.user_latest_path)}
     result = _fork(store, source_thread_id=tid, title="分支", owner_home=case.home)
     branch = store.threads.require(result["new_thread_id"])
@@ -136,7 +138,7 @@ def test_latest_fork_preserves_history_settings_and_never_source(case):
         assert original.message_id != clone.message_id and clone.thread_id == branch.thread_id
         assert (clone.role, clone.content, clone.created_at, clone.metadata) == (
             original.role, original.content, original.created_at, original.metadata)
-    assert all(p.read_bytes() == data for p, data in before.items())
+    assert all(kept_bytes(p) == data for p, data in before.items())
     reopened = ConversationStore(store.storage.root)
     assert reopened.messages.recent(branch.thread_id, limit=0) == copied
     again = _fork(reopened, source_thread_id=branch.thread_id)
@@ -607,13 +609,23 @@ def test_wp15_compact_tool_ids_are_proven_by_forked_messages(case, tool_ids, has
 # LLM: 真正创建子线程后才抛错，区别于发表前失败；原源文件逐字节保持且新资源必须全部清除。
 # 函数用途: 复现最终发布已经落盘后留下孤立线程的问题。
 def test_wp15_fork_post_publish_failure_removes_child_record(case, monkeypatch):
+    import sqlite3
+
     from agent_py_agent.agent.conversation import thread_fork_service as service
 
     _add(case)
-    # SQLite列表投影可由原writer推进；原始线程、消息和Compact等canonical字节必须保持。
+    # SQLite列表投影与运行库页结构可推进；原始线程（含 kept_files 行）、消息和Compact等canonical字节必须保持。
     projection_names = {".threads-thread-list.sqlite3", ".threads-thread-list.sqlite3-wal",
-                        ".threads-thread-list.sqlite3-shm"}
+                        ".threads-thread-list.sqlite3-shm", "runtime.db", "runtime.db-wal",
+                        "runtime.db-shm", "runtime.db-journal"}
+    def _kept_rows_snapshot():
+        db = case.home / "runtime.db"
+        if not db.is_file():
+            return []
+        with sqlite3.connect(db) as conn:
+            return conn.execute("SELECT family, key, body FROM kept_files ORDER BY family, key").fetchall()
     before = {path: path.read_bytes() for path in case.home.rglob('*') if path.is_file() and path.suffix != '.lock' and path.name not in projection_names}
+    before_kept = _kept_rows_snapshot()
     original = service.create_thread_atomic
 
     # LLM: 保留真实原子线程创建；仅在其成功返回后注入后置IO错误。
@@ -627,6 +639,7 @@ def test_wp15_fork_post_publish_failure_removes_child_record(case, monkeypatch):
         _fork(case.store, source_thread_id=case.thread.thread_id, owner_home=case.home)
     after = {path: path.read_bytes() for path in case.home.rglob('*') if path.is_file() and path.suffix != '.lock' and path.name not in projection_names}
     assert after == before
+    assert _kept_rows_snapshot() == before_kept
 
     rows, errors = case.store.threads.list_report(limit=0)
     assert not errors and [row.thread_id for row in rows] == [case.thread.thread_id]
@@ -705,14 +718,18 @@ def test_wp15_review_collision_record_is_not_owned_by_fork(case, monkeypatch):
 def test_wp15_review_rollback_holds_canonical_thread_lock(case, monkeypatch):
     from agent_py_agent.agent.common.json_io import locked_json_path
     from agent_py_agent.agent.conversation import thread_fork_service as service
+    from agent_py_agent.agent.user_space import kept_files
 
     _add(case)
     result = _fork(case.store, source_thread_id=case.thread.thread_id, owner_home=case.home)
     branch = case.store.threads.require(result['new_thread_id'])
     path = case.store.storage.thread_path(branch.thread_id)
-    original_read, original_unlink, observed = service.read_bytes_beneath, service.unlink_file_beneath, []
+    is_kept = kept_files.active_ref(path) is not None
+    original_read = kept_files.read if is_kept else service.read_bytes_beneath
+    original_unlink = kept_files.remove if is_kept else service.unlink_file_beneath
+    observed = []
 
-    # LLM: 只探测原锁，读取与删除仍执行真实nofollow原语；锁不在时必须产生断言失败。
+    # LLM: 只探测原锁，读取与删除仍执行真实原语；锁不在时必须产生断言失败。
     # 函数用途: 为回滚的两个关键观察点验证同一把锁仍被持有。
     def locked_call(operation, *args, **kwargs):
         with pytest.raises(BlockingIOError):
@@ -721,8 +738,12 @@ def test_wp15_review_rollback_holds_canonical_thread_lock(case, monkeypatch):
         observed.append(operation)
         return operation(*args, **kwargs)
 
-    monkeypatch.setattr(service, 'read_bytes_beneath', lambda *a, **k: locked_call(original_read, *a, **k))
-    monkeypatch.setattr(service, 'unlink_file_beneath', lambda *a, **k: locked_call(original_unlink, *a, **k))
+    if is_kept:
+        monkeypatch.setattr(kept_files, 'read', lambda *a, **k: locked_call(original_read, *a, **k))
+        monkeypatch.setattr(kept_files, 'remove', lambda *a, **k: locked_call(original_unlink, *a, **k))
+    else:
+        monkeypatch.setattr(service, 'read_bytes_beneath', lambda *a, **k: locked_call(original_read, *a, **k))
+        monkeypatch.setattr(service, 'unlink_file_beneath', lambda *a, **k: locked_call(original_unlink, *a, **k))
     service._rollback_fork_thread(case.store, branch)
     assert observed == [original_read, original_unlink]
     assert case.store.threads.load(branch.thread_id) is None

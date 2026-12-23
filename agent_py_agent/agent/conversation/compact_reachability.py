@@ -50,19 +50,39 @@ from .store_io import (
 # LLM: 不拿孤立 ledger 猜线程状态；任何不确定或多根重复记录均保留整棵树。
 # 函数用途: 从当前所有者规范会话根取得一个可验证的原线程记录。
 def _thread_record(work, tid):
+    from ..user_space import kept_files
+
     home = work.request.home
+    owner = Path(home.owner_home_dir)
     found = None
     for conversation in owner_conversation_roots(home):
         try:
-            directory = _owner_path(home, conversation / "threads")
-            with _Directory(directory) as opened:
-                info = opened.stamp(tid + ".json")
-                if not _regular(info):
-                    raise OSError("untrusted thread record")
-            path = directory / (tid + ".json")
-            raw = _bounded_read(
-                work, home.owner_home_dir, path.relative_to(home.owner_home_dir).parts
-            )
+            candidate_dir = Path(conversation) / "threads"
+            rel_dir = candidate_dir.relative_to(owner)
+            if ".." in rel_dir.parts:
+                raise OSError("untrusted thread directory")
+            path = owner / rel_dir / (tid + ".json")
+            if kept_files.active_ref(path) is not None:
+                cur = owner
+                for part in rel_dir.parts:
+                    cur = cur / part
+                    if os.path.lexists(cur) and (cur.is_symlink() or not cur.is_dir()):
+                        raise OSError("untrusted thread ancestor")
+                work.read(0)
+                limit = work.available_bytes()
+                if limit <= 0 or kept_files.stat(path).st_size > limit:
+                    raise _BudgetExceeded("object exceeds read budget")
+                raw = kept_files.read(path)
+                work.size += len(raw)
+            else:
+                directory = _owner_path(home, candidate_dir)
+                with _Directory(directory) as opened:
+                    info = opened.stamp(tid + ".json")
+                    if not _regular(info):
+                        raise OSError("untrusted thread record")
+                raw = _bounded_read(
+                    work, home.owner_home_dir, path.relative_to(home.owner_home_dir).parts
+                )
             report = read_json_object_report(_JsonSnapshot(path, raw))
             if report.load_error is not None or found is not None:
                 raise OSError("unreadable or ambiguous thread record")

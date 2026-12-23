@@ -186,6 +186,7 @@ def test_legacy_memory_trash_is_kept_while_cache_trash_is_planned(tmp_path):
 @pytest.mark.parametrize('expired_first_slice', [False, True])
 def test_bound_old_thread_is_kept_and_unbound_control_is_trashed(tmp_path, monkeypatch, index_name, expired_first_slice):
     from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionScanBudget
+    from agent_py_agent.tests.kept_helpers import kept_bytes, kept_json
 
     home, service = _runtime(tmp_path, slice_ms=None)
     store, bound = _thread(home, 'bound')
@@ -193,7 +194,7 @@ def test_bound_old_thread_is_kept_and_unbound_control_is_trashed(tmp_path, monke
     binding_path = store.storage.root / index_name
     write_private_json_file_atomic(binding_path, {'binding': bound.thread_id})
     bound_path = store.storage.thread_path(bound.thread_id)
-    original_thread, original_binding = bound_path.read_bytes(), json.loads(binding_path.read_bytes())
+    original_thread, original_binding = kept_bytes(bound_path), kept_json(binding_path)
     original_budget, budgets = RetentionScanBudget.default, []
 
     def scan_budget(cls, config=None):
@@ -211,8 +212,8 @@ def test_bound_old_thread_is_kept_and_unbound_control_is_trashed(tmp_path, monke
         assert report.ok and not report.legal_hold, report
         budget = budgets[-1]
         assert budget.entries <= budget.max_entries and budget.size <= budget.max_bytes
-        assert bound_path.read_bytes() == original_thread
-        assert json.loads(binding_path.read_bytes()) == original_binding
+        assert kept_bytes(bound_path) == original_thread
+        assert kept_json(binding_path) == original_binding
         for action in report.actions:
             assert action.action_id not in actions, '续片不得重复执行已提交动作'
             assert action.status not in {'failed', 'busy', 'state_changed'}, action
@@ -250,9 +251,11 @@ def test_late_binding_keeps_thread_and_index(tmp_path, index_name):
 # 函数用途: 验证不可读取的绑定索引保护该根全部线程。
 @pytest.mark.parametrize('index_name', ['channel_bindings.json', 'user_latest_threads.json'])
 def test_unreadable_binding_index_keeps_root(tmp_path, index_name):
+    from agent_py_agent.tests.kept_helpers import put_kept
+
     home, service = _runtime(tmp_path)
     store, thread = _thread(home)
-    (store.storage.root / index_name).write_text('{', encoding='utf-8')
+    put_kept(store.storage.root / index_name, '{')
     report = _apply_complete(lambda: service.apply(now=NOW))
     assert store.threads.load(thread.thread_id) is not None
     assert any(error.error_code == 'MEMORY_RETENTION_BINDING_INDEX_UNREADABLE' for error in report.errors)
@@ -330,9 +333,11 @@ def test_journal_pages_by_complete_physical_lines_and_byte_offsets(tmp_path):
 # 函数用途: 验证台账追加失败只告警，不把成功回收倒回或伪造台账。
 @pytest.mark.parametrize('expired_first_slice', [False, True])
 def test_journal_append_failure_keeps_committed_trash(tmp_path, monkeypatch, caplog, expired_first_slice):
+    from agent_py_agent.tests.kept_helpers import kept_bytes
+
     home, service = _runtime(tmp_path, slice_ms=None)
     store, thread = _thread(home)
-    original_thread = store.storage.thread_path(thread.thread_id).read_bytes()
+    original_thread = kept_bytes(store.storage.thread_path(thread.thread_id))
     from agent_py_agent.agent.memory_store.retention_scan_budget import (
         RetentionScanBudget,
         load_scan_cursor,
@@ -435,9 +440,11 @@ def test_failed_retirement_has_no_journal_row(tmp_path, monkeypatch):
     thread = store.threads.get_or_create({"canonical_user_id": "old", "channel": "internal",
         "channel_conversation_id": "old", "channel_user_id": "old", "now": 1.0})
     store.messages.append({"thread_id": thread.thread_id, "role": "user", "content": "original", "now": 1.0})
+    from agent_py_agent.tests.kept_helpers import kept_json
+
     for name in ("channel_bindings.json", "user_latest_threads.json"):
         path = store.storage.root / name
-        payload = json.loads(path.read_text())
+        payload = kept_json(path)
         write_private_json_file_atomic(path, {key: value for key, value in payload.items() if value != thread.thread_id})
     service = MemoryRetentionService(
         home_paths=home,

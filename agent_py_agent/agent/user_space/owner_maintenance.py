@@ -3857,9 +3857,17 @@ def _failure_code(exc):
 
 def _quarantine(root, source, code, attempts):
     """坏记录原文件不动：有界原文、长度与摘要连同原因码放进同一 owner 私有归档。"""
+    from . import kept_files
+
     identity = hashlib.sha256("/".join(source).encode()).hexdigest()
+    source_path = root.joinpath(*source)
     try:
-        raw = read_bytes_beneath(root, tuple(source), max_bytes=_MAX_SOURCE_BYTES)
+        if kept_files.active_ref(source_path) is not None:
+            raw = kept_files.read(source_path)
+            if len(raw) > _MAX_SOURCE_BYTES:
+                raw = None
+        else:
+            raw = read_bytes_beneath(root, tuple(source), max_bytes=_MAX_SOURCE_BYTES)
     except (OSError, ValueError):
         raw = None
     _publish(root, (*_ARCHIVE, "quarantine", identity[:2], identity + ".json"), {
@@ -3920,11 +3928,21 @@ def _archive_page(root, owner, store_parts, lane, names, failures):
 
 
 def _archive_store_page(root, owner, state, failures, limit):
+    from . import kept_files
+
     index = state["index"]
     parts, lane = tuple(state["stores"][index]), state["lane"]
     names = []
+    lane_dir = root.joinpath(*parts, lane)
     try:
-        names, cursor, done = directory_page(root, (*parts, lane), state["cursor"], limit, require_dir_fd=False)
+        if kept_files.active_dir(lane_dir) is not None:
+            after = str(state["cursor"].get("kept_after") or "")
+            remaining = [name for name in kept_files.listing(lane_dir, "*.json") if name > after]
+            names = remaining[:limit]
+            done = len(remaining) <= limit
+            cursor = {} if done or not names else {"kept_after": names[-1]}
+        else:
+            names, cursor, done = directory_page(root, (*parts, lane), state["cursor"], limit, require_dir_fd=False)
         _archive_page(root, owner, parts, lane, names, failures)
     except _RETIREMENT_CONTRACT_ERRORS:
         raise

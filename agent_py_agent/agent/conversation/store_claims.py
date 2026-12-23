@@ -16,6 +16,7 @@ from ..gateway_parts.daemon_metadata import build_process_identity, process_iden
 from ..gateway_parts.io import locked_file_transition, update_json_file_atomic
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from ..settings.defaults import default_config_value
+from ..user_space import kept_files
 from .models import ConversationThread, new_id
 from .store_io import LEDGER_ARCHIVE_DIR, now
 from .store_layout import ConversationStorage
@@ -258,7 +259,12 @@ def _claim_acquisition_reason(data: dict[str, Any], current: float) -> str:
 # 函数用途: 读取原 claim JSON 及明确损坏事实，不写文件。
 def _read_claim_report(path: Path) -> tuple[dict[str, Any], dict[str, Any] | None]:
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        raw_text = (
+            kept_files.read(path).decode("utf-8")
+            if kept_files.active_ref(path) is not None
+            else path.read_text(encoding="utf-8")
+        )
+        payload = json.loads(raw_text)
     except FileNotFoundError:
         return {}, None
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
@@ -656,7 +662,8 @@ class ClaimStore:
 
         path = self.storage.background_claim_path(claim_scope_id)
         options = {"blocking": False, "require_existing": True} if request.get("blocking") is False else {}
-        if options and not path.is_file():
+        claim_exists = kept_files.exists(path) if kept_files.active_ref(path) is not None else path.is_file()
+        if options and not claim_exists:
             return None
         try:
             updated = update_json_file_atomic(path, updater, **options)
@@ -710,10 +717,14 @@ class ClaimStore:
         # 的 finally 里跑：若线程在长跑中变不可读还硬 `_require_thread`，会二次抛 KeyError 盖掉真正的 run
         # 错误、并再次崩后台清理。改为对已存在的 claim 文件收尾；无 claim 文件则无可收尾直接返回 None。
         claim_path = self.storage.background_claim_path(claim_scope_id)
-        try:
-            claim_path.stat()
-        except FileNotFoundError:
-            return None
+        if kept_files.active_ref(claim_path) is not None:
+            if not kept_files.exists(claim_path):
+                return None
+        else:
+            try:
+                claim_path.stat()
+            except FileNotFoundError:  # absent: 无 claim 文件则无可收尾直接返回 None
+                return None
         current = now(request.get("now"))
         raw_status = request.get("status")
         status = _finish_status(raw_status)
@@ -783,7 +794,14 @@ class ClaimStore:
     def archive_stale(self, *, current: float, retention_seconds: float) -> int:
         archived_claims = 0
         archive_dir = self.storage.background_claims_dir.parent / LEDGER_ARCHIVE_DIR / "claims"
-        for path in sorted(self.storage.background_claims_dir.glob("*.json")):
+        if kept_files.active_dir(self.storage.background_claims_dir) is not None:
+            paths = [
+                self.storage.background_claims_dir / name
+                for name in kept_files.listing(self.storage.background_claims_dir, "*.json")
+            ]
+        else:
+            paths = sorted(self.storage.background_claims_dir.glob("*.json"))
+        for path in paths:
             claim, error = _read_claim_report(path)
             if error is not None or not _stale_finished_claim(claim, current, retention_seconds):
                 continue
@@ -801,7 +819,12 @@ class ClaimStore:
             with locked_file_transition(path, blocking=blocking):
                 if not self._retained_for_cancellation(path, current=current, retention_seconds=retention_seconds):
                     archive_dir.mkdir(parents=True, exist_ok=True)
-                    path.rename(archive_dir / path.name)
+                    if kept_files.active_ref(path) is not None:
+                        raw = kept_files.read(path)
+                        (archive_dir / path.name).write_bytes(raw)
+                        kept_files.remove(path, missing_ok=True)
+                    else:
+                        path.rename(archive_dir / path.name)
                     moved = True
         except Exception as exc:  # noqa: BLE001 - 维护失败只保留原claim，不丢证据也不中断其它归档
             if not blocking:

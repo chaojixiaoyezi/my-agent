@@ -49,6 +49,19 @@ def person_table_exports() -> tuple[TableExport, ...]:
     )
 
 
+# LLM: 旧小库里要记文件的大小和时间，所以排在小文件写回之后；中途被杀时这些表里还有行，count_person 会让它再导一次。
+# 函数用途: 列出要等小文件写回以后才能导的专用表。
+def person_exports_after_files() -> tuple[TableExport, ...]:
+    from ..agent.conversation.session_list_index import export_session_task_list_projections
+
+    return (
+        (("conv_list_meta", "threadlist_entries", "sessiontasklist_entries", "sessiontasklist_artifact_refs",
+          "sessiontasklist_artifact_errors", "sessiontasklist_changes", "sessiontasklist_publications",
+          "sessiontasklist_sent_sources", "learningpending_entries", "learningpending_references"),
+         export_session_task_list_projections),
+    )
+
+
 # LLM: 和个人的登记表同一个规矩：网关库里旧版没有的表，不在这里导出，就要在 GATEWAY_PROJECTIONS 里清空。
 # 函数用途: 列出网关库里的专用表，以及把它们写回旧小库的函数。
 def gateway_table_exports() -> tuple[tuple[tuple[str, ...], Callable[[Path], object]], ...]:
@@ -91,7 +104,8 @@ def _count(root: Path, scope: str, tables: Iterable[str]) -> tuple[int, int]:
 
 # 函数用途: 数一个人还有多少内容要导回。
 def count_person(owner_home: Path) -> tuple[int, int]:
-    return _count(owner_home, "user", [table for tables, _export in person_table_exports() for table in tables])
+    exports = (*person_table_exports(), *person_exports_after_files())
+    return _count(owner_home, "user", [table for tables, _export in exports for table in tables])
 
 
 # 函数用途: 数网关自己还有多少内容要导回。
@@ -111,7 +125,7 @@ def _forget_projections(root: Path, scope: str, tables: Iterable[str]) -> None:
     kept_files.close_connections(root, scope=scope)
 
 
-# LLM: 定位表和专用表在前，小文件表最后导：它在最后一步才擦掉全部“已进库”标记，中途被杀时剩下的下次还会导。
+# LLM: 定位表和专用表在前，小文件表在后：它在最后一步才擦掉全部“已进库”标记，中途被杀时剩下的下次还会导。
 # 函数用途: 导出一个人的全部内容，返回写回的文件。
 def export_person(owner_home: Path) -> list[Path]:
     _forget_projections(owner_home, "user", PERSON_PROJECTIONS)
@@ -119,7 +133,11 @@ def export_person(owner_home: Path) -> list[Path]:
     for tables, export in person_table_exports():
         written += export(owner_home)
         _forget_projections(owner_home, "user", tables)
-    return [*written, *kept_files.export_all(owner_home, scope="user")]
+    written += kept_files.export_all(owner_home, scope="user")
+    for tables, export in person_exports_after_files():
+        written += export(owner_home)
+        _forget_projections(owner_home, "user", tables)
+    return written
 
 
 # 函数用途: 导出网关自己的全部内容，返回写回的文件。

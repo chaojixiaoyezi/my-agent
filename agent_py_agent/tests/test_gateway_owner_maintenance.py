@@ -285,6 +285,7 @@ def test_torn_legacy_records_do_not_stall_tui_or_feishu_maintenance(tmp_path, mo
     from agent_py_agent.agent.memory_store import retention_scan_budget
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
     from agent_py_agent.tests._storage_page_clock import StoragePageClock
+    from agent_py_agent.tests.kept_helpers import put_kept
 
     # 启动保护与留存扫描是两只钟；只给扫描的每次检查计固定耗时，不改真实 25ms 分片或首拍清理断言。
     StoragePageClock(monkeypatch, retention_scan_budget)
@@ -294,7 +295,7 @@ def test_torn_legacy_records_do_not_stall_tui_or_feishu_maintenance(tmp_path, mo
         store = ConversationStore(root / "conversations")
         store.threads.get_or_create({"channel": "feishu", "channel_conversation_id": "fixture-chat",
                                      "channel_user_id": "fixture-user", "owner_id": "fixture"})
-        (store.storage.threads_dir / "thread-torn.json").write_text('{"thread_id": "thread-to', encoding="utf-8")
+        put_kept(store.storage.threads_dir / "thread-torn.json", '{"thread_id": "thread-to')
     controller = _controller_for(base_home, monkeypatch)
     _tick_after_startup_grace(controller, maintenance_clock)
     assert not old_cache.exists()
