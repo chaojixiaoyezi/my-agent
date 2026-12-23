@@ -55,9 +55,17 @@ def _count_locks(monkeypatch):
     return calls
 
 
+def _seed_empty_source(store, kind):
+    if kind == 'observation':
+        (store.storage.observations_dir / 'seed.jsonl').touch()
+    else:
+        store.storage.guidance_path('thread', 'target').touch()
+
+
 @pytest.mark.parametrize('kind', ['observation', 'guidance'])
 def test_second_empty_query_does_not_take_file_lock(tmp_path, monkeypatch, kind):
     store = ConversationStore(tmp_path / 'conversations')
+    _seed_empty_source(store, kind)
     index = _index(store, kind)
     calls = _count_locks(monkeypatch)
     assert _query(index, kind) == []
@@ -94,7 +102,9 @@ def test_fifty_steady_reads_and_source_probes_do_not_grow_wal(tmp_path, kind):
 
 @pytest.mark.parametrize('kind', ['observation', 'guidance'])
 def test_second_connection_on_same_inode_has_no_ddl(tmp_path, monkeypatch, kind):
-    index = _index(ConversationStore(tmp_path / 'conversations'), kind)
+    store = ConversationStore(tmp_path / 'conversations')
+    _seed_empty_source(store, kind)
+    index = _index(store, kind)
     assert _query(index, kind) == []
     original = sqlite3.connect
     statements = []
@@ -290,7 +300,9 @@ def test_unprojected_ack_replays_before_answering(tmp_path, monkeypatch, kind):
 
 @pytest.mark.parametrize('kind', ['observation', 'guidance'])
 def test_read_deadline_still_applies_and_closes_connection(tmp_path, monkeypatch, kind):
-    index = _index(ConversationStore(tmp_path / 'conversations'), kind)
+    store = ConversationStore(tmp_path / 'conversations')
+    _seed_empty_source(store, kind)
+    index = _index(store, kind)
     assert _query(index, kind) == []
     read_finished = threading.Event()
 

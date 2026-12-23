@@ -447,6 +447,17 @@ class ModelUsageStore:
 
         return self._update_thread_display_atomic(thread_id, apply)
 
+    def _committed_revision(self, thread_id: str) -> tuple[int, ...]:
+        path = self._path(thread_id)
+        try:
+            info = path.stat()
+        except FileNotFoundError:  # absent: 用量活跃账本尚未创建时记空活跃部分
+            active = ()
+        else:
+            active = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        archive = archive_stamp(path)
+        return (*active, *(archive[0] or ()), *(archive[1] or ()))
+
     # LLM: 新投影逐ID去重；迁移未完成只对本线程沿原精确路径，原追加锁覆盖整个判定和提交。
     def _try_committed_replay(
         self,
@@ -461,7 +472,7 @@ class ModelUsageStore:
         if cached is None:
             return None
         saved_rev, saved_event = cached
-        current_rev = self.revision(snapshot.thread_id)
+        current_rev = self._committed_revision(snapshot.thread_id)
         if not current_rev or current_rev != saved_rev:
             return None
         return self._replay(saved_event, snapshot, is_snapshot)
@@ -471,7 +482,7 @@ class ModelUsageStore:
         thread_id: str,
         event: ThreadModelUsageEvent,
     ) -> None:
-        current_rev = self.revision(thread_id)
+        current_rev = self._committed_revision(thread_id)
         if not current_rev:
             return
         cache_key = (thread_id, event.event_id)
@@ -575,20 +586,24 @@ class ModelUsageStore:
         path = self._path(thread_id)
         transition = path.with_name(f".{path.name}.append-once")
         intent, after = None, None
-        state = [False]
+
+        def begin_write() -> None:
+            nonlocal intent
+            if intent is None:
+                intent = self._begin_usage_source(thread_id)
+
         try:
             with locked_file_transition(transition), locked_json_path(path):
                 # 修复者使用同一原始账本锁，不能在 canonical 追加前消费刚出生的凭据。
                 self._require_thread(thread_id)
-                intent = self._begin_usage_source(thread_id)
-                yield state
-                if state[0]:
+                yield begin_write
+                if intent is not None:
                     try:
                         after = self._source_index().stamps()
                     except (OSError, ValueError):  # keep: 规范用量已落盘，排空器在缺戳时自行核对覆盖
                         pass
         finally:
-            if intent is not None and state[0]:
+            if intent is not None:
                 self._refresh_usage_source(thread_id, *intent, after)
 
     def prepare_window_sources(self, *, limit=16, deadline=None):
@@ -661,7 +676,7 @@ class ModelUsageStore:
     # 函数用途: 执行一轮原追加协议；prefix 为 None 时投影未完整则冻结代次后退出，否则使用锁外前缀只补增量。
     def _append_indexed_pass(self, snapshot, snapshot_request, max_bytes, prefix):
         path = self._path(snapshot.thread_id)
-        with self._usage_source_write(snapshot.thread_id) as write_state:
+        with self._usage_source_write(snapshot.thread_id) as begin_write:
             recover_pending(path)
             seal_private_jsonl_tail_unlocked(path)
             index = self._index(snapshot.thread_id)
@@ -674,7 +689,7 @@ class ModelUsageStore:
                     prior = index.prior(conn, snapshot) if snapshot_request is not None else []
                     event = self._delta_event(snapshot, snapshot_request, prior)
                     offset = path.stat().st_size if path.exists() else 0
-                    write_state[0] = True
+                    begin_write()
                     append_private_jsonl_records_unlocked(path, [event.to_dict()], sort_keys=True)
                     index.committed(conn, event, offset)
                     self._seal_indexed(path, index, conn, max_bytes)
@@ -695,7 +710,7 @@ class ModelUsageStore:
             if existing is not None:
                 return self._replay(existing, snapshot, snapshot_request is not None)
             event = self._delta_event(snapshot, snapshot_request, [prior])
-            write_state[0] = True
+            begin_write()
             append_private_jsonl_records_unlocked(path, [event.to_dict()], sort_keys=True)
             with index._connection() as conn:
                 # 旧账按原 128 行预算续跑；投影未完整不能签发 carry，也不扩大单拍扫描。

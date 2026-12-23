@@ -212,16 +212,20 @@ def test_single_question_conversation_path_file_calls_and_write_coalescing(tmp_p
                 assert store.guidance.pending_report(target_type, target_id, limit=20) == ([], [])
             assert store.observations.planning_pending_page(limit=16, deadline=time.monotonic() + 1.0) == ([], None)
 
-            # 模型请求前连续两次纯展示更新（context_usage + pending metrics）合并为退出作用域时一次写盘
+            # 模型请求前连续两次纯展示更新在返回给调用方前均已各自落盘
             store.model_usage.update_context_usage(
                 seeded.thread_id, _context_usage_fixture(45_000), expected_compact_generation=0
             )
+            immediate_disk = json.loads(
+                store.storage.thread_path(seeded.thread_id).read_text(encoding="utf-8")
+            )
+            assert immediate_disk["model_context_usage"]["current_tokens"] == 45_000
             store.model_usage.update_metrics(
                 seeded.thread_id,
                 _metrics_fixture(sampled_at_ns=1_000_000, pending=True, input_tokens=0, output_tokens=0),
             )
 
-        # 作用域退出时（等待模型响应期间）两项展示状态均已落盘
+        # 作用域退出后两项展示状态均在盘上
         mid_disk = ConversationStore(root, initialize=False).threads.require(seeded.thread_id)
         assert mid_disk.model_context_usage["current_tokens"] == 45_000
         assert mid_disk.model_metrics["pending"] is True
@@ -239,7 +243,6 @@ def test_single_question_conversation_path_file_calls_and_write_coalescing(tmp_p
             for target_type, target_id in guidance_targets:
                 assert store.guidance.pending_report(target_type, target_id, limit=20) == ([], [])
             first_usage = store.model_usage.append_snapshot_once(usage_req)
-            # 模型返回后连续三次展示更新 + assistant 消息活跃度更新合并为一次 thread-#.json 原子替换
             store.model_usage.update_metrics(
                 seeded.thread_id,
                 _metrics_fixture(sampled_at_ns=2_000_000, pending=False, input_tokens=1200, output_tokens=80),
@@ -271,9 +274,9 @@ def test_single_question_conversation_path_file_calls_and_write_coalescing(tmp_p
             assert replayed_usage == first_usage
 
     total_calls = sum(counts.values())
-    assert total_calls <= 180, f"expected <= 180 file calls for 1 question path, got {total_calls}: {dict(counts)}"
-    assert replaces_by_name[thread_filename] <= 5, (
-        f"expected coalesced thread writes <= 5, got {replaces_by_name[thread_filename]}: {dict(replaces_by_name)}"
+    assert total_calls <= 240, f"expected <= 240 file calls for 1 question path, got {total_calls}: {dict(counts)}"
+    assert replaces_by_name[thread_filename] <= 8, (
+        f"expected thread writes <= 8, got {replaces_by_name[thread_filename]}: {dict(replaces_by_name)}"
     )
     assert replaces_by_name["channel_bindings.json"] == 0
     assert replaces_by_name["user_latest_threads.json"] == 0

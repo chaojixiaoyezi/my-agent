@@ -234,7 +234,9 @@ def test_a_database_replaced_between_open_and_marking_is_never_parked(tmp_path, 
 
 # T4-10：观测索引只读快路借用之后发现库身份已变，放弃的那条连接不停放（原先正常退出、被停放）。
 def test_an_observation_borrow_whose_database_changed_is_not_parked(tmp_path, monkeypatch):
-    index = ConversationStore(tmp_path / "conversations").observations._index
+    store = ConversationStore(tmp_path / "conversations")
+    (store.storage.observations_dir / "seed.jsonl").touch()
+    index = store.observations._index
     assert index.pending(20) == []
     keeper = sqlite3.connect(index.path, check_same_thread=False)
     keeper.execute("SELECT 1 FROM meta").fetchone()

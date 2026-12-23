@@ -76,7 +76,9 @@ def test_one_target_append_leaves_other_settled_scopes_quiet(tmp_path, monkeypat
 
 
 def test_observation_quiet_still_expires_even_when_sources_are_settled(tmp_path, monkeypatch):
-    index = ConversationStore(tmp_path / "conversations").observations._index
+    store = ConversationStore(tmp_path / "conversations")
+    (store.storage.observations_dir / "seed.jsonl").touch()
+    index = store.observations._index
     monkeypatch.setattr(observation_module, "cache_entry_trustworthy", lambda _mtime_ns: True)
     clock = _clock(monkeypatch)
     assert index.pending(20) == []
@@ -98,7 +100,9 @@ def test_remembered_scopes_are_bounded(tmp_path, monkeypatch):
 
 
 def test_transient_double_link_only_skips_the_fast_path(tmp_path, monkeypatch):
-    index = _guidance_index(tmp_path)
+    store = ConversationStore(tmp_path / "conversations")
+    store.storage.guidance_path("thread", "t1").touch()
+    index = store.guidance.ledger.pending_index()
     monkeypatch.setattr(observation_module, "cache_entry_trustworthy", lambda _mtime_ns: True)
     _clock(monkeypatch)
     assert index.rows("thread", "t1", 20, False) == ([], [])

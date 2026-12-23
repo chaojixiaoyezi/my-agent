@@ -86,7 +86,7 @@ class GuidancePendingIndex(ObservationIndex):
                     self._empty_dirty_stamp = None
             return False
         still_ok, after_stamp = _real_dir_stamp(self.dirty_dir)
-        if still_ok and after_stamp == stamp and cache_entry_trustworthy(stamp[2]):
+        if still_ok and after_stamp == stamp and cache_entry_trustworthy(max(stamp[2], stamp[3])):
             with self._state_lock:
                 self._empty_dirty_stamp = stamp
         return True
