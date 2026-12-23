@@ -703,10 +703,14 @@ class MessageStore:
         message_path = self.storage.message_path(thread_id)
         if not message_path.exists() and not message_path.with_suffix('.manifest.json').exists():
             return [], []
-        if transcript_manifest(message_path) is not None:
+        return self._recent_report(message_path, thread_id, limit=limit,
+                                   segmented=transcript_manifest(message_path) is not None)
+
+    def _recent_report(self, message_path: Path, thread_id: str, *, limit: int, segmented: bool):
+        if segmented:
             try:
                 if limit > 0:
-                    from .history_page import read_conversation_history_page
+                    from .history_page import read_open_history_page
 
                     with TranscriptReader(message_path, complete_only=False) as reader:
                         selected, before = [], reader.complete_end
@@ -715,17 +719,19 @@ class MessageStore:
                             entry = MessageLogEntry.from_dict(json.loads(reader.read()))
                             if not is_display_checkpoint(entry):
                                 selected.append(entry)
-                    if len(selected) >= limit:
-                        return selected[-limit:], []
-                    while True:
-                        page = read_conversation_history_page(message_path, thread_id, before=before,
-                                                              limit=min(800, max(16, limit)))
-                        if page.errors:
-                            return [], list(page.errors)
-                        selected = [entry for entry in page.rows if not is_display_checkpoint(entry)] + selected
-                        if len(selected) >= limit or page.before == 0:
+                        if len(selected) >= limit:
                             return selected[-limit:], []
-                        before = page.before
+                        # 最近记录的翻页属于一次读取：同一热FD与冷布局直到读完，
+                        # 不把另一代快照的较旧页面拼到本次已经读取的消息上。
+                        while True:
+                            page = read_open_history_page(reader, thread_id, before=before,
+                                                          limit=min(800, max(16, limit)))
+                            if page.errors:
+                                return [], list(page.errors)
+                            selected = [entry for entry in page.rows if not is_display_checkpoint(entry)] + selected
+                            if len(selected) >= limit or page.before == 0:
+                                return selected[-limit:], []
+                            before = page.before
                 with TranscriptReader(message_path, complete_only=False) as reader:
                     entries = []
                     while reader.tell() < reader.end:
@@ -766,7 +772,7 @@ class MessageStore:
         if not path.exists() and not path.with_suffix('.manifest.json').exists():
             return [], []
         if transcript_manifest(path) is not None:
-            rows, errors = self.recent_report(thread_id, limit=limit)
+            rows, errors = self._recent_report(path, thread_id, limit=limit, segmented=True)
             return [project(entry) for entry in reversed(rows)], errors
         read_limit = max(limit * 2, limit + 8)
         while True:

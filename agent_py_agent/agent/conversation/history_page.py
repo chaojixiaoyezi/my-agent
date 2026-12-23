@@ -55,37 +55,51 @@ def read_conversation_history_page(
         if not path.exists() and before in (None, 0) and transcript_manifest(path) is None:
             return ConversationHistoryPage()
         with TranscriptReader(path, read_budget=read_budget) as handle:
-            # 读取器已在同一快照上找到完整 LF 尾界，不必为首页重扫最后一块。
-            end = handle.complete_end if before is None else int(before)
-            if end < 0 or end > handle.end:
-                raise ValueError("history cursor outside transcript")
-            if end and not _ends_in_lf(handle, end):
-                # 默认页仍能找到上一个完整行；调用方指定的游标则不能挪动。
-                if before is None:
-                    end = complete_jsonl_end(handle, end)
-                if before is not None or (end and not _ends_in_lf(handle, end)):
-                    raise ValueError("history cursor must be a complete row boundary")
-            selected: list[MessageLogEntry] = []
-            start, oldest_group = end, ""
-            for offset, line in _rows_backward(handle, end):
-                if selected and (len(selected) >= 800 or end - offset > 8 * 1024 * 1024):
-                    break
-                raw = json.loads(line.decode("utf-8"))
-                if not isinstance(raw, dict):
-                    raise ValueError("invalid history row")
-                row = MessageLogEntry.from_dict(raw)
-                if row.thread_id != thread_id or not row.message_id or not row.role:
-                    raise ValueError("invalid history identity")
-                group = history_group_identity(row)
-                if len(selected) >= max(1, min(800, int(limit))) and group != oldest_group:
-                    break
-                selected.append(row)
-                start, oldest_group = offset, group
+            return read_open_history_page(handle, thread_id, before=before, limit=limit)
+    except (OSError, ValueError, TypeError, UnicodeError, DataCorruptionError, MessageReadDeferred) as exc:
+        return _history_page_error(exc)
+
+
+def read_open_history_page(
+    handle: TranscriptReader, thread_id: str, *, before: int | None, limit: int,
+) -> ConversationHistoryPage:
+    """在调用方已经打开的本次同线程快照上分页，不另开路径或改变已冻结尾界。"""
+    try:
+        # 读取器已在同一快照上找到完整 LF 尾界，不必为首页重扫最后一块。
+        end = handle.complete_end if before is None else int(before)
+        if end < 0 or end > handle.complete_end:
+            raise ValueError("history cursor outside transcript")
+        if end and not _ends_in_lf(handle, end):
+            # 默认页仍能找到上一个完整行；调用方指定的游标则不能挪动。
+            if before is None:
+                end = complete_jsonl_end(handle, end)
+            if before is not None or (end and not _ends_in_lf(handle, end)):
+                raise ValueError("history cursor must be a complete row boundary")
+        selected: list[MessageLogEntry] = []
+        start, oldest_group = end, ""
+        for offset, line in _rows_backward(handle, end):
+            if selected and (len(selected) >= 800 or end - offset > 8 * 1024 * 1024):
+                break
+            raw = json.loads(line.decode("utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("invalid history row")
+            row = MessageLogEntry.from_dict(raw)
+            if row.thread_id != thread_id or not row.message_id or not row.role:
+                raise ValueError("invalid history identity")
+            group = history_group_identity(row)
+            if len(selected) >= max(1, min(800, int(limit))) and group != oldest_group:
+                break
+            selected.append(row)
+            start, oldest_group = offset, group
         return ConversationHistoryPage(tuple(reversed(selected)), start, end)
     except (OSError, ValueError, TypeError, UnicodeError, DataCorruptionError, MessageReadDeferred) as exc:
-        return ConversationHistoryPage(errors=({
-            "error_code": "CLIENT_HISTORY_LOAD_FAILED", "error_type": type(exc).__name__,
-        },))
+        return _history_page_error(exc)
+
+
+def _history_page_error(exc: Exception) -> ConversationHistoryPage:
+    return ConversationHistoryPage(errors=({
+        "error_code": "CLIENT_HISTORY_LOAD_FAILED", "error_type": type(exc).__name__,
+    },))
 
 
 # LLM: 反向块读取保留跨块 UTF-8/长行原字节；只在完整行处解码，偏移不以字符数计算。
