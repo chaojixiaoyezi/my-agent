@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..common.nofollow_fs import ensure_private_dir
+from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
 from ..io.sqlite_pool import open_budgeted_sqlite
 from ..io.sqlite_scope import SQLiteCommitDurability, sqlite_commit_durability
@@ -581,10 +582,16 @@ def _borrow_read_connection(
         return
     writable = _WRITABLE_PROCESS if writable_hint is None else writable_hint
     if not writable and db_key not in _USER_REPOS:
-        repo = _user_repo(root, writable=False)
-        with repo._runtime_connection() as conn:
-            yield conn
-        return
+        with ExitStack() as stack:
+            try:
+                conn = stack.enter_context(_user_repo(root, writable=False)._runtime_connection())
+            except ProjectionReadUnavailableError:
+                # 别的进程正好在开或关这个库的日志，只看一眼的打开不等它；会写的进程改走平常的连接，按统一预算等。
+                if not _WRITABLE_PROCESS:
+                    raise
+            else:
+                yield conn
+                return
     repo = _user_repo(root, writable=True)
     with repo._kept_read_connection() as conn:
         yield conn

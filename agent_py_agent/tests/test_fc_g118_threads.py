@@ -36,8 +36,8 @@ from agent_py_agent.agent.conversation.store_threads import (
     _clear_cached_threads,
     _evict_binding_cache_for_path,
 )
-from agent_py_agent.agent.runtime_db.salvage import salvage_runtime_db
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+from agent_py_agent.agent.runtime_db.salvage import salvage_runtime_db
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, ensure_owner_home
@@ -364,9 +364,11 @@ def test_turn_commit_and_call_budget_and_atomic_binding_transaction(
                 )
                 assert commits == commits_after_intake, "回合中纯展示更新必须留在内存，不触发提交"
 
-                # 助手回复 mark_activity 同样合并进出车道的收尾事务
+                # 助手回复：正文+去重状态提交 1 次事务，会话行本身仍暂存到出车道收尾一起写
+                thread_rev_before_assistant = kept_files.stat(store.storage.thread_path(thread.thread_id)).revision
                 store.messages.append({"thread_id": thread.thread_id, "role": "assistant", "content": "收到"})
-                assert commits == commits_after_intake
+                assert commits == commits_after_intake + 1
+                assert kept_files.stat(store.storage.thread_path(thread.thread_id)).revision == thread_rev_before_assistant
             session_total_commits = commits - commits_after_claim
 
             resolved = store.threads.resolve(
@@ -381,7 +383,7 @@ def test_turn_commit_and_call_budget_and_atomic_binding_transaction(
             assert not list_err and listed[0].thread_id == thread.thread_id
             turn_group_io_calls = io_calls - io_before_turn
 
-        assert session_total_commits <= 2, f"同一会话单回合提交应 ≤ 2（接单 1 + 收尾 1），实际 {session_total_commits}"
+        assert session_total_commits <= 3, f"同一会话单回合提交应 ≤ 3（接单 1 + 助手正文 1 + 收尾 1），实际 {session_total_commits}"
         assert turn_group_io_calls <= 60, f"本组单回合 Python 层 I/O 调用数应 ≤ 60，实际 {turn_group_io_calls}"
         # 收尾后展示字段与状态字段已一并持久化到 kept_files
         persisted = kept_json(store.storage.thread_path(thread.thread_id))

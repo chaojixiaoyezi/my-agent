@@ -11,14 +11,15 @@ import logging
 import os
 import stat
 from collections.abc import Callable, Iterator
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from itertools import takewhile
 from pathlib import Path
+from types import MethodType
 from typing import Any, TypeVar
 
 from ..common.cache_freshness import cache_stat_signature
-from ..common.json_io import complete_jsonl_end
+from ..common.json_io import complete_jsonl_end, locked_json_path
 from ..common.nofollow_fs import (
     ensure_private_dir,
     file_descriptor_change_ns,
@@ -26,6 +27,7 @@ from ..common.nofollow_fs import (
 )
 from ..gateway_parts import request_event_hub
 from ..runtime_errors import DataCorruptionError, runtime_error_report
+from ..user_space import kept_files
 from . import transcript_generation
 from .display_checkpoint import (
     DISPLAY_CHECKPOINT_ROLE,
@@ -41,7 +43,6 @@ from .message_scan import (
     cached_append_rotation_token,
     cold_message_lookup,
     complete_message_offset,
-    locked_transcript_path,
     manifest_absent_in_settled_dir,
     message_source_changed,
     owner_message_write_transaction,
@@ -50,6 +51,8 @@ from .message_scan import (
     record_direct_message_append,
     recover_transcript_transition,
     transcript_manifest,
+    transcript_write_boundary,
+    transcript_write_lock,
 )
 from .models import (
     ConversationThread,
@@ -70,6 +73,7 @@ _READ_CONTEXT = "conversation.messages.read"
 _PARSE_CONTEXT = "conversation.messages.parse"
 _O_BINARY = int(os.__dict__.get("O_BINARY", 0))
 _O_NOFOLLOW = int(os.__dict__.get("O_NOFOLLOW", 0))
+_O_DIRECTORY = int(os.__dict__.get("O_DIRECTORY", 0))
 _FCHMOD = os.__dict__.get("fchmod")
 _PREAD = os.__dict__.get("pread")
 _EXPECTED_UNSET = object()
@@ -83,6 +87,30 @@ def _write_all_fd(descriptor: int, data: bytes) -> None:
         if written <= 0:
             raise OSError("short write while appending canonical transcript")
         view = view[written:]
+
+
+def _fsync_parent_dir(parent: Path) -> None:
+    if os.name != "posix":
+        return
+    dir_fd = os.open(parent, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def fsync_transcript_file(path: Path) -> None:
+    """补交命中已存在行但尚未确认正文落盘时，在删 repairs 前确保热正文已 fsync。"""
+    if os.name == "nt" and path.is_symlink():
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW | _O_BINARY)
+    except FileNotFoundError:  # absent: transcript file does not exist
+        return
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def _last_byte_is_lf(fd: int, size: int) -> bool:
@@ -133,12 +161,9 @@ def _seal_torn_open_fd(path: Path, fd: int, size: int) -> str:
     return action
 
 
-# LLM: Caller owns locked_transcript_path; inspect only the unfinished tail, preserving committed bytes and offsets.
+# LLM: Caller owns transcript_write_boundary; re-read actual file tail inside the boundary before sealing.
 # 函数用途: 完整对象补换行，坏尾先私有留档再裁剪，缺失和完整文件不动。
 def _seal_torn_jsonl_tail(path: Path) -> str:
-    sig = transcript_generation.path_signature(path)
-    if sig is None or sig[2] == 0 or transcript_generation.is_known_clean_head(sig):
-        return ""
     if os.name == "nt" and path.is_symlink():
         return ""
     try:
@@ -563,8 +588,9 @@ def _append_entry_single_open(
     manifest=None,
     dedupe_key_checked: str = "",
     before_write: Callable[[], None] | None = None,
+    durable: bool = False,
 ) -> tuple:
-    """单次 os.open(O_APPEND) + 单次 os.write + close 追加完整 LF 行；原写本不要求落盘，仅修补残尾时 fsync。"""
+    """单次 os.open(O_APPEND) + 单次 os.write + close 追加完整 LF 行；常规写不落盘，仅修补残尾或补交最后副本时 fsync。"""
     raw = (json.dumps(entry.to_dict(), ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
     if os.name == "nt" and path.is_symlink():
         raise DataCorruptionError("CONVERSATION_TRANSCRIPT_UNSAFE: expected a private regular file")
@@ -590,6 +616,8 @@ def _append_entry_single_open(
             if before_write is not None:
                 before_write()
             _write_all_fd(fd, raw)
+            if durable:
+                os.fsync(fd)
             wrote = True
             after_stat = os.fstat(fd)
             after_source = _source_generation(after_stat, file_descriptor_change_ns(fd, after_stat))
@@ -597,6 +625,8 @@ def _append_entry_single_open(
             os.close(fd)
             if not wrote:
                 path.unlink(missing_ok=True)
+        if durable:
+            _fsync_parent_dir(path.parent)
         record_direct_message_append(
             path, None, after_source, raw, entry, manifest=manifest, dedupe_key_checked=dedupe_key_checked,
         )
@@ -668,13 +698,18 @@ def _append_entry_single_open(
             if before_stat.st_size == 0 and manifest is None and not _settled_hot_source(raw_before)
             else raw_before
         )
+        created_new = before_stat.st_size == 0
         if before_write is not None:
             before_write()
         _write_all_fd(fd, raw)
+        if durable:
+            os.fsync(fd)
         after_stat = os.fstat(fd)
         after_source = _source_generation(after_stat, file_descriptor_change_ns(fd, after_stat))
     finally:
         os.close(fd)
+    if durable and created_new:
+        _fsync_parent_dir(path.parent)
     record_direct_message_append(
         path, before_source, after_source, raw, entry, manifest=manifest, dedupe_key_checked=dedupe_key_checked,
     )
@@ -683,6 +718,35 @@ def _append_entry_single_open(
 
 def _normalize_history_revision(revision: tuple | list) -> tuple:
     return tuple(tuple(item) if isinstance(item, list) else item for item in revision)
+
+
+def _merge_existing_thread_activity(
+    latest: ConversationThread, existing: MessageLogEntry
+) -> ConversationThread:
+    updated_at = max(latest.updated_at, existing.created_at)
+    if existing.role != "user":
+        return replace(latest, updated_at=updated_at) if updated_at != latest.updated_at else latest
+    existing_req_id = str(existing.metadata.get("conversation_request_id") or "")
+    last_msg_id = latest.last_user_message_id
+    last_req_id = latest.last_user_request_id
+    if not last_msg_id or existing.created_at > latest.updated_at:
+        last_msg_id = existing.message_id
+        if existing_req_id:
+            last_req_id = existing_req_id
+    elif last_msg_id == existing.message_id and not last_req_id and existing_req_id:
+        last_req_id = existing_req_id
+    if (
+        updated_at == latest.updated_at
+        and last_msg_id == latest.last_user_message_id
+        and last_req_id == latest.last_user_request_id
+    ):
+        return latest
+    return replace(
+        latest,
+        updated_at=updated_at,
+        last_user_message_id=last_msg_id,
+        last_user_request_id=last_req_id,
+    )
 
 
 class MessageStore:
@@ -723,6 +787,52 @@ class MessageStore:
             **({"read_budget": read_budget} if read_budget is not None else {})
         )
 
+    def _is_thread_store_updater(self) -> bool:
+        if not isinstance(self._update_thread_atomic, MethodType):
+            return False
+        from .store_threads import ThreadStore
+
+        return (
+            isinstance(self._update_thread_atomic.__self__, ThreadStore)
+            and self._update_thread_atomic.__func__ is ThreadStore.update_atomic
+        )
+
+    def _call_update_thread_atomic(
+        self,
+        thread_id: str,
+        updater: Callable[[ConversationThread], ConversationThread],
+        *,
+        thread_locked: bool = False,
+    ) -> ConversationThread:
+        if thread_locked and self._is_thread_store_updater():
+            return self._update_thread_atomic(thread_id, updater, thread_locked=True)
+        return self._update_thread_atomic(thread_id, updater)
+
+    def _backfill_existing_thread_activity(
+        self, existing: MessageLogEntry, *, thread_locked: bool = False
+    ) -> None:
+        try:
+            self._call_update_thread_atomic(
+                existing.thread_id,
+                lambda latest: _merge_existing_thread_activity(latest, existing),
+                thread_locked=thread_locked,
+            )
+        except FileNotFoundError:  # absent: legacy transcript without thread record
+            pass
+
+    @contextmanager
+    def _thread_and_tx_scope(self, thread_id: str, path: Path) -> Iterator[tuple[bool, bool]]:
+        # 锁顺序全仓库唯一：先正文锁（调用方已持），再会话锁，最后开写事务；绝不在写事务内等会话锁。
+        if thread_id and self._is_thread_store_updater():
+            thread_path = self.storage.thread_path(thread_id)
+            if kept_files.active_ref(thread_path) is not None:
+                with locked_json_path(thread_path):
+                    with owner_message_write_transaction(path, durable=False) as tx_conn:
+                        yield (tx_conn is not None), True
+                return
+        with owner_message_write_transaction(path, durable=False) as tx_conn:
+            yield (tx_conn is not None), False
+
     # LLM: 会话记录锁内先恢复布局并封口坏尾；追加后活动投影合并到最新线程，不回写旧快照。
     # 函数用途: 追加一条对话记录，并只刷新会话活动时间，避免迟到消息把新任务目录改回旧目录。
     def append(
@@ -731,37 +841,43 @@ class MessageStore:
         *,
         expected_history_revision: tuple | None = None,
         after_append_in_tx: Callable[[MessageLogEntry], None] | None = None,
+        durable: bool = False,
     ) -> MessageLogEntry:
-        path = self.storage.message_path(str(request.get('thread_id') or ''))
-        with locked_transcript_path(path):
-            expected_hot = _EXPECTED_UNSET
-            if expected_history_revision is not None:
-                expected = (
-                    _normalize_history_revision(expected_history_revision)
-                    if isinstance(expected_history_revision, (tuple, list))
-                    else expected_history_revision
+        thread_id = str(request.get("thread_id") or "")
+        path = self.storage.message_path(thread_id)
+        with transcript_write_lock(path):
+            with self._thread_and_tx_scope(thread_id, path) as (in_owner_tx, thread_locked):
+                expected_hot = _EXPECTED_UNSET
+                if expected_history_revision is not None:
+                    expected = (
+                        _normalize_history_revision(expected_history_revision)
+                        if isinstance(expected_history_revision, (tuple, list))
+                        else expected_history_revision
+                    )
+                    if not isinstance(expected, tuple) or len(expected) != 2:
+                        raise ConversationHistoryChanged(
+                            "GATEWAY_HISTORY_CONTEXT_CHANGED: user append not_started; reload canonical history"
+                        )
+                    manifest_id = _manifest_revision_identity(path)
+                    if manifest_id != expected[0]:
+                        raise ConversationHistoryChanged(
+                            "GATEWAY_HISTORY_CONTEXT_CHANGED: user append not_started; reload canonical history"
+                        )
+                    expected_hot = expected[1]
+                    manifest = recover_transcript_transition(path) if manifest_id is not None else None
+                else:
+                    manifest_id = _manifest_revision_identity(path)
+                    manifest = recover_transcript_transition(path) if manifest_id is not None else None
+                entry = self._append_unlocked(
+                    request,
+                    manifest=manifest,
+                    manifest_id=manifest_id,
+                    expected_hot=expected_hot,
+                    in_owner_tx=in_owner_tx,
+                    thread_locked=thread_locked,
+                    after_append_in_tx=after_append_in_tx,
+                    durable=durable,
                 )
-                if not isinstance(expected, tuple) or len(expected) != 2:
-                    raise ConversationHistoryChanged(
-                        "GATEWAY_HISTORY_CONTEXT_CHANGED: user append not_started; reload canonical history"
-                    )
-                manifest_id = _manifest_revision_identity(path)
-                if manifest_id != expected[0]:
-                    raise ConversationHistoryChanged(
-                        "GATEWAY_HISTORY_CONTEXT_CHANGED: user append not_started; reload canonical history"
-                    )
-                expected_hot = expected[1]
-                manifest = recover_transcript_transition(path) if manifest_id is not None else None
-            else:
-                manifest_id = _manifest_revision_identity(path)
-                manifest = recover_transcript_transition(path) if manifest_id is not None else None
-            entry = self._append_unlocked(
-                request,
-                manifest=manifest,
-                manifest_id=manifest_id,
-                expected_hot=expected_hot,
-                after_append_in_tx=after_append_in_tx,
-            )
         request_event_hub.publish_notice_hint(self.storage.root, "message", thread_id=entry.thread_id)
         return entry
 
@@ -769,7 +885,7 @@ class MessageStore:
     # 函数用途: 在读上下文前收口当前线程半行，不扫描其他账本。
     def seal_torn_tail(self, thread_id: str, *, blocking=True) -> str:
         path = self.storage.message_path(thread_id)
-        with locked_transcript_path(path, blocking=blocking):
+        with transcript_write_boundary(path, durable=False, blocking=blocking):
             return _seal_torn_jsonl_tail(path)
 
     # LLM: 仅供已持原消息锁的普通/幂等入口调用；消息写入与活动合并使用原方向，不递归获取非重入消息锁。
@@ -783,8 +899,10 @@ class MessageStore:
         dedupe_key_checked="",
         expected_hot=_EXPECTED_UNSET,
         in_owner_tx: bool = False,
+        thread_locked: bool = False,
         defer_activity: bool = False,
         after_append_in_tx: Callable[..., None] | None = None,
+        durable: bool = False,
     ) -> MessageLogEntry:
         request = _sanitize_message_request_for_turn(self.storage.root, request)
         thread_id = str(request.get("thread_id") or "")
@@ -803,7 +921,7 @@ class MessageStore:
         # 用户输入先推进旧续跑失效标记：即使后续消息追加失败，也只能保守停旧任务。
         # 每条消息仍只更新线程一次；模型只有在消息追加成功后才能进入执行。
         def mark_activity():
-            self._update_thread_atomic(
+            self._call_update_thread_atomic(
                 thread.thread_id,
                 lambda latest: replace(
                     latest,
@@ -812,6 +930,7 @@ class MessageStore:
                         "last_user_request_id": str(entry.metadata.get("conversation_request_id") or "")}
                        if entry.role == "user" else {}),
                 ),
+                thread_locked=thread_locked,
             )
 
         if entry.role == "user" and not defer_activity:
@@ -828,6 +947,7 @@ class MessageStore:
                 expected_hot=expected_hot,
                 manifest=manifest,
                 dedupe_key_checked=dedupe_key_checked,
+                durable=durable,
             )
             if after_append_in_tx is not None:
                 resolved_manifest_id = (
@@ -863,11 +983,10 @@ class MessageStore:
         if display_checkpoint_event(entry) is None:
             raise ValueError("invalid canonical display checkpoint")
         path = self.storage.message_path(thread.thread_id)
-        with locked_transcript_path(path):
+        with transcript_write_boundary(path, durable=False):
             self._require_thread(thread.thread_id)
             manifest = recover_transcript_transition(path)
-            with owner_message_write_transaction(path, durable=False):
-                _append_entry_single_open(path, entry, manifest=manifest)
+            _append_entry_single_open(path, entry, manifest=manifest)
         request_event_hub.publish_notice_hint(self.storage.root, "message", thread_id=entry.thread_id)
         return entry
 
@@ -894,8 +1013,9 @@ class MessageStore:
                 ) from exc
             if observed is None:
                 continue
-            with locked_transcript_path(path):
-                with owner_message_write_transaction(path, durable=False):
+            with transcript_write_lock(path):
+                existing_hit: MessageLogEntry | None = None
+                with self._thread_and_tx_scope(thread_id, path) as (in_owner_tx, thread_locked):
                     observed = observed.reconcile(path, key)
                     if observed is None:
                         continue
@@ -911,32 +1031,41 @@ class MessageStore:
                             raise DataCorruptionError(
                                 f"conversation message dedupe key reused with different input: {key}"
                             )
-                        return existing
-                    metadata = request.get("metadata")
-                    request = {
-                        **request,
-                        "metadata": {
-                            **(metadata if isinstance(metadata, dict) else {}),
-                            "dedupe_key": key,
-                        },
-                    }
-                    entry = self._append_unlocked(
-                        request,
-                        manifest=manifest,
-                        dedupe_key_checked=key,
-                        in_owner_tx=True,
-                        defer_activity=True,
+                        existing_hit = existing
+                        if in_owner_tx:
+                            self._backfill_existing_thread_activity(existing_hit, thread_locked=thread_locked)
+                    else:
+                        metadata = request.get("metadata")
+                        request = {
+                            **request,
+                            "metadata": {
+                                **(metadata if isinstance(metadata, dict) else {}),
+                                "dedupe_key": key,
+                            },
+                        }
+                        entry = self._append_unlocked(
+                            request,
+                            manifest=manifest,
+                            dedupe_key_checked=key,
+                            in_owner_tx=in_owner_tx,
+                            thread_locked=thread_locked,
+                            defer_activity=not in_owner_tx,
+                        )
+                if existing_hit is not None:
+                    if not in_owner_tx:
+                        self._backfill_existing_thread_activity(existing_hit)
+                    return existing_hit
+                if not in_owner_tx:
+                    self._call_update_thread_atomic(
+                        entry.thread_id,
+                        lambda latest: replace(
+                            latest,
+                            updated_at=max(latest.updated_at, entry.created_at),
+                            **({"last_user_message_id": entry.message_id,
+                                "last_user_request_id": str(entry.metadata.get("conversation_request_id") or "")}
+                               if entry.role == "user" else {}),
+                        ),
                     )
-                self._update_thread_atomic(
-                    entry.thread_id,
-                    lambda latest: replace(
-                        latest,
-                        updated_at=max(latest.updated_at, entry.created_at),
-                        **({"last_user_message_id": entry.message_id,
-                            "last_user_request_id": str(entry.metadata.get("conversation_request_id") or "")}
-                           if entry.role == "user" else {}),
-                    ),
-                )
                 break
         else:
             raise ConversationHistoryChanged(

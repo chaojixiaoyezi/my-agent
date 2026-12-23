@@ -306,14 +306,14 @@ def _file_identity(path: Path) -> tuple[int, int, int, int] | None:
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
 
-def _sqlite_family_stat_stamp(db_path: Path) -> tuple[tuple[int, int, int, int] | None, ...] | None:
+def _sqlite_family_stat_stamp(db_path: Path) -> tuple[tuple[int, int, int, int, int] | None, ...] | None:
     parent = db_path.parent
     base = db_path.name
-    entries: list[tuple[int, int, int, int] | None] = []
+    entries: list[tuple[int, int, int, int, int] | None] = []
     for suffix in ("", "-wal", "-journal"):
         target = db_path if not suffix else parent / f"{base}{suffix}"
         try:
-            st = target.stat()
+            st = target.lstat()
         except FileNotFoundError:  # absent: 侧车尚未建立或已清扫时记空；主库缺失则整组失效。
             if not suffix:
                 return None
@@ -324,7 +324,7 @@ def _sqlite_family_stat_stamp(db_path: Path) -> tuple[tuple[int, int, int, int] 
         if suffix and st.st_size == 0:
             entries.append(None)
             continue
-        entries.append((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
+        entries.append((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
     return tuple(entries)
 
 
@@ -769,9 +769,10 @@ class CollaborationHistoryIndex:
         if self.__dict__.get("_write_revision", 0) != write_revision:
             return
         stamp = _sqlite_family_stat_stamp(self.path)
-        if stamp is None:
-            return
-        if not cache_freshness.cache_entry_trustworthy(stamp):
+        if stamp is None or not all(
+            entry is None or cache_freshness.cache_entry_trustworthy(entry[3]) for entry in stamp
+        ):
+            self._coordinator_idle_state = None
             return
         self._coordinator_idle_state = (write_revision, limits, next_due_at, stamp)
 

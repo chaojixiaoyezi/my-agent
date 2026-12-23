@@ -42,10 +42,8 @@ from .models import (
 from .session_list_index import (
     _resolve_root_path,
     _stamp,
-    clear_display_dir_transitions,
     clear_display_dir_transitions_key,
     record_display_dir_transition,
-    record_display_dir_transition_key,
 )
 from .store_index import _file_fingerprint
 from .store_io import (
@@ -127,7 +125,6 @@ class _StagedThreadOverlay:
     needs_publish: bool
 
 
-_THREAD_OVERLAYS_LOCK = threading.Lock()
 _THREAD_OVERLAYS: dict[str, _StagedThreadOverlay] = {}
 _ACTIVE_TURN_LANES: dict[str, int] = {}
 
@@ -159,8 +156,7 @@ def enter_thread_turn_lane(store: object, thread_id: str) -> None:
     if storage is None or not selected:
         return
     key = _thread_path_key(storage.thread_path(selected))
-    with _THREAD_OVERLAYS_LOCK:
-        _ACTIVE_TURN_LANES[key] = _ACTIVE_TURN_LANES.get(key, 0) + 1
+    _ACTIVE_TURN_LANES[key] = _ACTIVE_TURN_LANES.get(key, 0) + 1
 
 
 def exit_thread_turn_lane(store: object, thread_id: str) -> None:
@@ -169,17 +165,15 @@ def exit_thread_turn_lane(store: object, thread_id: str) -> None:
     if storage is None or not selected:
         return
     key = _thread_path_key(storage.thread_path(selected))
-    with _THREAD_OVERLAYS_LOCK:
-        remaining = _ACTIVE_TURN_LANES.get(key, 0) - 1
-        if remaining > 0:
-            _ACTIVE_TURN_LANES[key] = remaining
-        else:
-            _ACTIVE_TURN_LANES.pop(key, None)
+    remaining = _ACTIVE_TURN_LANES.get(key, 0) - 1
+    if remaining > 0:
+        _ACTIVE_TURN_LANES[key] = remaining
+    else:
+        _ACTIVE_TURN_LANES.pop(key, None)
 
 
 def _is_thread_lane_active(path_key: str) -> bool:
-    with _THREAD_OVERLAYS_LOCK:
-        return _ACTIVE_TURN_LANES.get(path_key, 0) > 0
+    return _ACTIVE_TURN_LANES.get(path_key, 0) > 0
 
 
 def coalesced_thread_closeout_tx(store: object, thread_id: str):
@@ -192,29 +186,24 @@ def coalesced_thread_closeout_tx(store: object, thread_id: str):
 
 def flush_staged_thread_path(path: Path, *, threads_store: ThreadStore | None = None) -> bool:
     path_key = _thread_path_key(path)
-    with _THREAD_OVERLAYS_LOCK:
-        if path_key not in _THREAD_OVERLAYS:
-            return False
+    if path_key not in _THREAD_OVERLAYS:
+        return False
     ref = kept_files.active_ref(path)
     if ref is None:
-        with _THREAD_OVERLAYS_LOCK:
-            _THREAD_OVERLAYS.pop(path_key, None)
+        _THREAD_OVERLAYS.pop(path_key, None)
         return False
     with locked_json_path(path):
-        with _THREAD_OVERLAYS_LOCK:
-            overlay = _THREAD_OVERLAYS.get(path_key)
+        overlay = _THREAD_OVERLAYS.get(path_key)
         if overlay is None:
             return False
         try:
             st = kept_files.stat(path)
         except FileNotFoundError:  # absent: canonical thread deleted before deferred overlay flush
-            with _THREAD_OVERLAYS_LOCK:
-                _THREAD_OVERLAYS.pop(path_key, None)
+            _THREAD_OVERLAYS.pop(path_key, None)
             _drop_cached_thread(path)
             return False
         if st.revision != overlay.base_revision:
-            with _THREAD_OVERLAYS_LOCK:
-                _THREAD_OVERLAYS.pop(path_key, None)
+            _THREAD_OVERLAYS.pop(path_key, None)
             return False
         encoded = json.dumps(overlay.payload, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
         with kept_files.transaction(ref.root, scope="user", durable=False):
@@ -222,8 +211,7 @@ def flush_staged_thread_path(path: Path, *, threads_store: ThreadStore | None = 
 
             dir_before = _stamp(path.parent)
             new_rev = kept_files.write(path, encoded, durable=False)
-            with _THREAD_OVERLAYS_LOCK:
-                _THREAD_OVERLAYS.pop(path_key, None)
+            _THREAD_OVERLAYS.pop(path_key, None)
             _store_cached_thread_version(path, new_rev, len(encoded), overlay.thread)
             target_store = threads_store if threads_store is not None else ThreadStore(ConversationStorage(path.parent.parent, initialize=False))
             publish_thread(target_store, path, source_before=dir_before)
@@ -239,8 +227,7 @@ def flush_thread_overlay(store: object, thread_id: str) -> bool:
 
 
 def _drop_thread_overlay(path: Path) -> None:
-    with _THREAD_OVERLAYS_LOCK:
-        _THREAD_OVERLAYS.pop(_thread_path_key(path), None)
+    _THREAD_OVERLAYS.pop(_thread_path_key(path), None)
 
 
 _THREAD_RECORD_CACHE: ShardedByteBudgetCache = ShardedByteBudgetCache(
@@ -465,8 +452,7 @@ def _drop_cached_thread(path: Path) -> None:
 # 函数用途: 清空线程缓存时同步归零预算，供缓存生命周期和测试使用。
 def _clear_cached_threads() -> None:
     global _THREAD_RECORD_CACHE_TOTAL_BYTES
-    with _THREAD_OVERLAYS_LOCK:
-        _THREAD_OVERLAYS.clear()
+    _THREAD_OVERLAYS.clear()
     cache = _THREAD_RECORD_CACHE
     if isinstance(cache, ShardedByteBudgetCache):
         cache.clear()
@@ -493,11 +479,10 @@ def _read_thread_record_report(
                 _drop_thread_overlay(path)
                 _drop_cached_thread(path)
                 return None, None
-            with _THREAD_OVERLAYS_LOCK:
-                overlay = _THREAD_OVERLAYS.get(path_key)
-                if overlay is not None and overlay.base_revision != st.revision:
-                    _THREAD_OVERLAYS.pop(path_key, None)
-                    overlay = None
+            overlay = _THREAD_OVERLAYS.get(path_key)
+            if overlay is not None and overlay.base_revision != st.revision:
+                _THREAD_OVERLAYS.pop(path_key, None)
+                overlay = None
             if overlay is not None and overlay.thread_id == actual_thread_id:
                 return (_clone_cached_thread(overlay.thread) if clone else overlay.thread), None
             if st.st_size <= _THREAD_RECORD_CACHE_MAX_RECORD_BYTES:
@@ -521,11 +506,10 @@ def _read_thread_record_report(
             _drop_cached_thread(path)
             return None, None
         raw_bytes, found_st = found
-        with _THREAD_OVERLAYS_LOCK:
-            overlay = _THREAD_OVERLAYS.get(path_key)
-            if overlay is not None and overlay.base_revision != found_st.revision:
-                _THREAD_OVERLAYS.pop(path_key, None)
-                overlay = None
+        overlay = _THREAD_OVERLAYS.get(path_key)
+        if overlay is not None and overlay.base_revision != found_st.revision:
+            _THREAD_OVERLAYS.pop(path_key, None)
+            overlay = None
         if overlay is not None and overlay.thread_id == actual_thread_id:
             return (_clone_cached_thread(overlay.thread) if clone else overlay.thread), None
         try:
@@ -1195,8 +1179,7 @@ class ThreadStore:
                 if len(raw_bytes) > max_bytes:
                     raise ValueError("thread record exceeds read slice byte limit")
                 path_key = _thread_path_key(path)
-                with _THREAD_OVERLAYS_LOCK:
-                    overlay = _THREAD_OVERLAYS.get(path_key)
+                overlay = _THREAD_OVERLAYS.get(path_key)
                 if overlay is not None and overlay.base_revision == st.revision and overlay.thread_id == thread_id:
                     thread = _clone_cached_thread(overlay.thread)
                 else:
@@ -1432,12 +1415,10 @@ class ThreadStore:
                 updated = self.update_atomic(thread_id, index_maintenance_pending)
         if commit.publish_thread_view:
             try:
-                # 仅在物理冷转替换热文件期间持有消息锁；提交后的元数据维护写回放在锁外原子完成。
-                with locked_json_path(path):
-                    rotation = rotate_committed_transcript(
-                        self.storage, updated, compact_root=compact_root,
-                        cold_segment_period=cold_segment_period, cold_segment_max_bytes=cold_segment_max_bytes,
-                    )
+                rotation = rotate_committed_transcript(
+                    self.storage, updated, compact_root=compact_root,
+                    cold_segment_period=cold_segment_period, cold_segment_max_bytes=cold_segment_max_bytes,
+                )
             except (OSError, ValueError, TypeError, DataCorruptionError) as exc:
                 # 已发布CAS不可伪装失败；热文件或prepared布局仍完整可读，显式留下维护待重试事实。
                 error_type = type(exc).__name__
@@ -1682,95 +1663,107 @@ class ThreadStore:
         blocking: bool = True,
         publish_index: bool = True,
         stage_intake: bool = False,
+        thread_locked: bool = False,
     ) -> ConversationThread:
         path = self.storage.thread_path(thread_id)
         ref = kept_files.active_ref(path)
         if ref is not None:
             path_key = _thread_path_key(path)
-            with locked_json_path(path, **({} if blocking else {"blocking": False})):
-                found = kept_files.read_with_stat(path)
-                if found is None:
-                    _drop_thread_overlay(path)
-                    _drop_cached_thread(path)
-                    raise FileNotFoundError(path)
-                raw_bytes, st = found
-                with _THREAD_OVERLAYS_LOCK:
+            lock_scope = (
+                nullcontext()
+                if thread_locked
+                else locked_json_path(path, **({} if blocking else {"blocking": False}))
+            )
+            with lock_scope:
+                db_key = str(kept_files.db_path_for_root(ref.root, "user"))
+                already_in_tx = kept_files._LOCAL.txn_depth.get(db_key, 0) > 0
+                in_lane = _is_thread_lane_active(path_key)
+                may_stage = (stage_intake or in_lane) and blocking and not already_in_tx
+                tx_outer = (
+                    nullcontext()
+                    if (already_in_tx or may_stage)
+                    else kept_files.transaction(ref.root, scope="user", durable=False)
+                )
+                with tx_outer:
+                    found = kept_files.read_with_stat(path)
+                    if found is None:
+                        _drop_thread_overlay(path)
+                        _drop_cached_thread(path)
+                        raise FileNotFoundError(path)
+                    raw_bytes, st = found
                     overlay = _THREAD_OVERLAYS.get(path_key)
                     if overlay is not None and overlay.base_revision != st.revision:
                         _THREAD_OVERLAYS.pop(path_key, None)
                         overlay = None
-                if overlay is not None:
-                    base_payload = copy.deepcopy(overlay.payload)
-                    prior_publish = overlay.needs_publish
-                else:
-                    try:
-                        parsed = json.loads(raw_bytes.decode("utf-8"))
-                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                        _drop_cached_thread(path)
-                        raise DataCorruptionError(f"conversation thread is unreadable: {thread_id}") from exc
-                    if not isinstance(parsed, dict) or not parsed:
-                        _drop_cached_thread(path)
-                        raise DataCorruptionError(f"conversation thread is unreadable: {thread_id}")
-                    base_payload = parsed
-                    prior_publish = False
-                base_thread = ConversationThread.from_dict(base_payload)
-                step_publish = True
-                step_noop = False
+                    if overlay is not None:
+                        base_payload = copy.deepcopy(overlay.payload)
+                        prior_publish = overlay.needs_publish
+                    else:
+                        try:
+                            parsed = json.loads(raw_bytes.decode("utf-8"))
+                        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                            _drop_cached_thread(path)
+                            raise DataCorruptionError(f"conversation thread is unreadable: {thread_id}") from exc
+                        if not isinstance(parsed, dict) or not parsed:
+                            _drop_cached_thread(path)
+                            raise DataCorruptionError(f"conversation thread is unreadable: {thread_id}")
+                        base_payload = parsed
+                        prior_publish = False
+                    base_thread = ConversationThread.from_dict(base_payload)
+                    step_publish = True
+                    step_noop = False
 
-                def on_kept_decision(pub: bool, noop: bool) -> None:
-                    nonlocal step_publish, step_noop
-                    step_publish = pub
-                    step_noop = noop
+                    def on_kept_decision(pub: bool, noop: bool) -> None:
+                        nonlocal step_publish, step_noop
+                        step_publish = pub
+                        step_noop = noop
 
-                result_payload = _apply_thread_update(
-                    base_payload,
-                    thread_id,
-                    updater,
-                    publish_index=publish_index,
-                    on_publish_decision=on_kept_decision,
-                )
-                updated_thread = ConversationThread.from_dict(result_payload)
-                if step_noop and overlay is None:
-                    return _clone_cached_thread(updated_thread)
-                total_publish = prior_publish or step_publish
-                in_lane = _is_thread_lane_active(path_key)
-                can_stage_intake = (
-                    stage_intake
-                    and blocking
-                    and _METADATA_WORKSPACE_UNBOUND not in base_thread.metadata
-                )
-                can_stage_lane = (
-                    in_lane
-                    and blocking
-                    and (
-                        (not publish_index and _is_display_only_thread_change(base_thread, updated_thread))
-                        or replace(updated_thread, updated_at=base_thread.updated_at) == base_thread
+                    result_payload = _apply_thread_update(
+                        base_payload,
+                        thread_id,
+                        updater,
+                        publish_index=publish_index,
+                        on_publish_decision=on_kept_decision,
                     )
-                )
-                if can_stage_intake or can_stage_lane:
-                    staged = _StagedThreadOverlay(
-                        owner_root=ref.root,
-                        path=path,
-                        thread_id=thread_id,
-                        base_revision=st.revision,
-                        payload=result_payload,
-                        thread=_clone_cached_thread(updated_thread),
-                        needs_publish=total_publish,
+                    updated_thread = ConversationThread.from_dict(result_payload)
+                    if step_noop and overlay is None:
+                        return _clone_cached_thread(updated_thread)
+                    total_publish = prior_publish or step_publish
+                    can_stage_intake = (
+                        stage_intake
+                        and blocking
+                        and _METADATA_WORKSPACE_UNBOUND not in base_thread.metadata
                     )
-                    with _THREAD_OVERLAYS_LOCK:
+                    can_stage_lane = (
+                        in_lane
+                        and blocking
+                        and (
+                            (not publish_index and _is_display_only_thread_change(base_thread, updated_thread))
+                            or replace(updated_thread, updated_at=base_thread.updated_at) == base_thread
+                        )
+                    )
+                    if can_stage_intake or can_stage_lane:
+                        staged = _StagedThreadOverlay(
+                            owner_root=ref.root,
+                            path=path,
+                            thread_id=thread_id,
+                            base_revision=st.revision,
+                            payload=result_payload,
+                            thread=_clone_cached_thread(updated_thread),
+                            needs_publish=total_publish,
+                        )
                         _THREAD_OVERLAYS[path_key] = staged
-                    return _clone_cached_thread(updated_thread)
-                encoded = json.dumps(result_payload, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
-                with kept_files.transaction(ref.root, scope="user", durable=False):
-                    from .thread_read_index import publish_thread
+                        return _clone_cached_thread(updated_thread)
+                    encoded = json.dumps(result_payload, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
+                    with kept_files.transaction(ref.root, scope="user", durable=False):
+                        from .thread_read_index import publish_thread
 
-                    dir_before = _stamp(self.storage.threads_dir)
-                    new_rev = kept_files.write(path, encoded, durable=False)
-                    with _THREAD_OVERLAYS_LOCK:
+                        dir_before = _stamp(self.storage.threads_dir)
+                        new_rev = kept_files.write(path, encoded, durable=False)
                         _THREAD_OVERLAYS.pop(path_key, None)
-                    _store_cached_thread_version(path, new_rev, len(encoded), updated_thread)
-                    publish_thread(self, path, source_before=dir_before)
-                return _clone_cached_thread(updated_thread)
+                        _store_cached_thread_version(path, new_rev, len(encoded), updated_thread)
+                        publish_thread(self, path, source_before=dir_before)
+                    return _clone_cached_thread(updated_thread)
 
         threads_dir = self.storage.threads_dir
         root_key = self._dir_key()
@@ -1872,8 +1865,11 @@ class ThreadStore:
         thread_id: str,
         updater: Callable[[ConversationThread], ConversationThread],
         *, blocking: bool = True,
+        thread_locked: bool = False,
     ) -> ConversationThread:
-        return self._update_atomic_impl(thread_id, updater, blocking=blocking, publish_index=True)
+        return self._update_atomic_impl(
+            thread_id, updater, blocking=blocking, publish_index=True, thread_locked=thread_locked,
+        )
 
     # LLM: 供模型遥测与上下文展示调用；保留完整规范文件与代次 CAS，仅在排序键/过滤键/健康状态未变时省去列表投影同步写。
     # 函数用途: 原子更新纯展示遥测字段并在索引键未变时跳过列表索引写锁。
