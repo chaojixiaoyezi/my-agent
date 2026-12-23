@@ -728,6 +728,35 @@ def _normalize_history_revision(revision: tuple | list) -> tuple:
     return tuple(tuple(item) if isinstance(item, list) else item for item in revision)
 
 
+def _merge_existing_thread_activity(
+    latest: ConversationThread, existing: MessageLogEntry
+) -> ConversationThread:
+    updated_at = max(latest.updated_at, existing.created_at)
+    if existing.role != "user":
+        return replace(latest, updated_at=updated_at) if updated_at != latest.updated_at else latest
+    existing_req_id = str(existing.metadata.get("conversation_request_id") or "")
+    last_msg_id = latest.last_user_message_id
+    last_req_id = latest.last_user_request_id
+    if not last_msg_id or existing.created_at > latest.updated_at:
+        last_msg_id = existing.message_id
+        if existing_req_id:
+            last_req_id = existing_req_id
+    elif last_msg_id == existing.message_id and not last_req_id and existing_req_id:
+        last_req_id = existing_req_id
+    if (
+        updated_at == latest.updated_at
+        and last_msg_id == latest.last_user_message_id
+        and last_req_id == latest.last_user_request_id
+    ):
+        return latest
+    return replace(
+        latest,
+        updated_at=updated_at,
+        last_user_message_id=last_msg_id,
+        last_user_request_id=last_req_id,
+    )
+
+
 class MessageStore:
     def history_revision(self, thread_id: str) -> tuple:
         """短读原文文件和冷热清单身份，缺失作为可核验的布局代次。"""
@@ -941,6 +970,7 @@ class MessageStore:
             if observed is None:
                 continue
             with transcript_write_lock(path):
+                existing_hit: MessageLogEntry | None = None
                 with owner_message_write_transaction(path, durable=False):
                     observed = observed.reconcile(path, key)
                     if observed is None:
@@ -957,22 +987,29 @@ class MessageStore:
                             raise DataCorruptionError(
                                 f"conversation message dedupe key reused with different input: {key}"
                             )
-                        return existing
-                    metadata = request.get("metadata")
-                    request = {
-                        **request,
-                        "metadata": {
-                            **(metadata if isinstance(metadata, dict) else {}),
-                            "dedupe_key": key,
-                        },
-                    }
-                    entry = self._append_unlocked(
-                        request,
-                        manifest=manifest,
-                        dedupe_key_checked=key,
-                        in_owner_tx=True,
-                        defer_activity=True,
+                        existing_hit = existing
+                    else:
+                        metadata = request.get("metadata")
+                        request = {
+                            **request,
+                            "metadata": {
+                                **(metadata if isinstance(metadata, dict) else {}),
+                                "dedupe_key": key,
+                            },
+                        }
+                        entry = self._append_unlocked(
+                            request,
+                            manifest=manifest,
+                            dedupe_key_checked=key,
+                            in_owner_tx=True,
+                            defer_activity=True,
+                        )
+                if existing_hit is not None:
+                    self._update_thread_atomic(
+                        existing_hit.thread_id,
+                        lambda latest: _merge_existing_thread_activity(latest, existing_hit),
                     )
+                    return existing_hit
                 self._update_thread_atomic(
                     entry.thread_id,
                     lambda latest: replace(
