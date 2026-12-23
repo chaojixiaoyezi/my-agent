@@ -614,6 +614,47 @@ _BASE_RUNTIME_SQL = (
         changes INTEGER NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS message_dedupe (
+        transcript_key TEXT NOT NULL,
+        slot INTEGER NOT NULL,
+        key_digest BLOB NOT NULL,
+        start_offset INTEGER NOT NULL,
+        byte_size INTEGER NOT NULL,
+        row_digest BLOB NOT NULL,
+        PRIMARY KEY(transcript_key, slot, key_digest)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS message_dedupe_state (
+        transcript_key TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        slot INTEGER NOT NULL DEFAULT 0,
+        source_json TEXT NOT NULL DEFAULT '',
+        offset_bytes INTEGER NOT NULL DEFAULT 0,
+        lines INTEGER NOT NULL DEFAULT 0,
+        token TEXT NOT NULL DEFAULT '',
+        origin_json TEXT NOT NULL DEFAULT '',
+        layout TEXT NOT NULL DEFAULT '',
+        chain BLOB NOT NULL DEFAULT X'',
+        PRIMARY KEY(transcript_key, kind)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS message_dedupe_rotations (
+        transcript_key TEXT NOT NULL,
+        new_identity TEXT NOT NULL,
+        old_identity TEXT NOT NULL,
+        old_source TEXT NOT NULL,
+        new_source TEXT NOT NULL,
+        old_token TEXT,
+        old_origin TEXT,
+        new_token TEXT NOT NULL,
+        old_layout TEXT,
+        new_layout TEXT NOT NULL,
+        PRIMARY KEY(transcript_key, new_identity)
+    )
+    """,
 )
 
 

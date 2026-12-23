@@ -11,6 +11,7 @@ import logging
 import os
 import stat
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from itertools import takewhile
 from pathlib import Path
@@ -42,6 +43,7 @@ from .message_scan import (
     locked_transcript_path,
     manifest_absent_in_settled_dir,
     message_source_changed,
+    owner_message_write_transaction,
     prepare_message_dedupe,
     read_message_page,
     record_direct_message_append,
@@ -721,7 +723,13 @@ class MessageStore:
 
     # LLM: 会话记录锁内先恢复布局并封口坏尾；追加后活动投影合并到最新线程，不回写旧快照。
     # 函数用途: 追加一条对话记录，并只刷新会话活动时间，避免迟到消息把新任务目录改回旧目录。
-    def append(self, request: dict, *, expected_history_revision: tuple | None = None) -> MessageLogEntry:
+    def append(
+        self,
+        request: dict,
+        *,
+        expected_history_revision: tuple | None = None,
+        after_append_in_tx: Callable[[MessageLogEntry], None] | None = None,
+    ) -> MessageLogEntry:
         path = self.storage.message_path(str(request.get('thread_id') or ''))
         with locked_transcript_path(path):
             expected_hot = _EXPECTED_UNSET
@@ -744,7 +752,12 @@ class MessageStore:
                 manifest = recover_transcript_transition(path) if manifest_id is not None else None
             else:
                 manifest = recover_transcript_transition(path)
-            entry = self._append_unlocked(request, manifest=manifest, expected_hot=expected_hot)
+            entry = self._append_unlocked(
+                request,
+                manifest=manifest,
+                expected_hot=expected_hot,
+                after_append_in_tx=after_append_in_tx,
+            )
         request_event_hub.publish_notice_hint(self.storage.root, "message", thread_id=entry.thread_id)
         return entry
 
@@ -764,12 +777,13 @@ class MessageStore:
         manifest=None,
         dedupe_key_checked="",
         expected_hot=_EXPECTED_UNSET,
+        in_owner_tx: bool = False,
+        defer_activity: bool = False,
+        after_append_in_tx: Callable[[MessageLogEntry], None] | None = None,
     ) -> MessageLogEntry:
         request = _sanitize_message_request_for_turn(self.storage.root, request)
         thread_id = str(request.get("thread_id") or "")
-        if expected_hot is not _EXPECTED_UNSET and expected_hot is not None:
-            # 先在单次打开上校验期望的旧热文件版本，不匹配直接按 not_started 拒绝，不提前触发线程校验/活动副作用。
-            pass
+        path = self.storage.message_path(thread_id)
         thread = self._require_thread(thread_id)
         entry = MessageLogEntry(
             message_id=new_id("msg"),
@@ -794,16 +808,25 @@ class MessageStore:
                        if entry.role == "user" else {}),
                 ),
             )
-        path = self.storage.message_path(thread_id)
-        _append_entry_single_open(
-            path,
-            entry,
-            expected_hot=expected_hot,
-            manifest=manifest,
-            dedupe_key_checked=dedupe_key_checked,
-            before_write=mark_activity if entry.role == "user" else None,
-        )
-        if entry.role != "user":
+
+        if entry.role == "user" and not defer_activity:
+            if expected_hot is not _EXPECTED_UNSET and _member_revision_identity(path) != expected_hot:
+                raise ConversationHistoryChanged(
+                    "GATEWAY_HISTORY_CONTEXT_CHANGED: user append not_started; reload canonical history"
+                )
+            mark_activity()
+        tx_scope = nullcontext() if in_owner_tx else owner_message_write_transaction(path, durable=False)
+        with tx_scope:
+            _append_entry_single_open(
+                path,
+                entry,
+                expected_hot=expected_hot,
+                manifest=manifest,
+                dedupe_key_checked=dedupe_key_checked,
+            )
+            if after_append_in_tx is not None:
+                after_append_in_tx(entry)
+        if entry.role != "user" and not defer_activity:
             mark_activity()
         return entry
 
@@ -826,7 +849,8 @@ class MessageStore:
         with locked_transcript_path(path):
             self._require_thread(thread.thread_id)
             manifest = recover_transcript_transition(path)
-            _append_entry_single_open(path, entry, manifest=manifest)
+            with owner_message_write_transaction(path, durable=False):
+                _append_entry_single_open(path, entry, manifest=manifest)
         request_event_hub.publish_notice_hint(self.storage.root, "message", thread_id=entry.thread_id)
         return entry
 
@@ -854,31 +878,48 @@ class MessageStore:
             if observed is None:
                 continue
             with locked_transcript_path(path):
-                observed = observed.reconcile(path, key)
-                if observed is None:
-                    continue
-                manifest = recover_transcript_transition(path, prepared=observed)
-                _seal_torn_jsonl_tail(path)
-                if not observed.is_current(path, manifest):
-                    continue
-                existing = observed.existing
-                if existing is not None:
-                    if existing.role != str(request.get("role") or "") or existing.content != str(
-                        request.get("content") or ""
-                    ):
-                        raise DataCorruptionError(
-                            f"conversation message dedupe key reused with different input: {key}"
-                        )
-                    return existing
-                metadata = request.get("metadata")
-                request = {
-                    **request,
-                    "metadata": {
-                        **(metadata if isinstance(metadata, dict) else {}),
-                        "dedupe_key": key,
-                    },
-                }
-                entry = self._append_unlocked(request, manifest=manifest, dedupe_key_checked=key)
+                with owner_message_write_transaction(path, durable=False):
+                    observed = observed.reconcile(path, key)
+                    if observed is None:
+                        continue
+                    manifest = recover_transcript_transition(path, prepared=observed)
+                    _seal_torn_jsonl_tail(path)
+                    if not observed.is_current(path, manifest):
+                        continue
+                    existing = observed.existing
+                    if existing is not None:
+                        if existing.role != str(request.get("role") or "") or existing.content != str(
+                            request.get("content") or ""
+                        ):
+                            raise DataCorruptionError(
+                                f"conversation message dedupe key reused with different input: {key}"
+                            )
+                        return existing
+                    metadata = request.get("metadata")
+                    request = {
+                        **request,
+                        "metadata": {
+                            **(metadata if isinstance(metadata, dict) else {}),
+                            "dedupe_key": key,
+                        },
+                    }
+                    entry = self._append_unlocked(
+                        request,
+                        manifest=manifest,
+                        dedupe_key_checked=key,
+                        in_owner_tx=True,
+                        defer_activity=True,
+                    )
+                self._update_thread_atomic(
+                    entry.thread_id,
+                    lambda latest: replace(
+                        latest,
+                        updated_at=max(latest.updated_at, entry.created_at),
+                        **({"last_user_message_id": entry.message_id,
+                            "last_user_request_id": str(entry.metadata.get("conversation_request_id") or "")}
+                           if entry.role == "user" else {}),
+                    ),
+                )
                 break
         else:
             raise ConversationHistoryChanged(

@@ -39,12 +39,57 @@ def positions_name(path: Path) -> str:
     return f'.{path.name}.positions.v1'
 
 
-def transcript_derived_paths(path: Path) -> tuple[Path, ...]:
+def resolve_transcript_owner_dedupe(path: Path) -> tuple[Path, str] | None:
+    """用 extract_user_owner_root 纯路径分量解析 owner 根与会话相对键，不触碰磁盘。"""
+    from ..user_space.kept_file_families import _valid_wildcard_value, extract_user_owner_root
+
+    split = extract_user_owner_root(path.parts)
+    if split is None:
+        return None
+    owner_root, remainder = split
+    if (
+        len(remainder) == 3
+        and remainder[:2] == ("conversations", "messages")
+        and remainder[2].endswith(".jsonl")
+        and not remainder[2].startswith(".")
+    ):
+        return owner_root, "/".join(remainder)
+    if (
+        len(remainder) == 7
+        and remainder[:3] == ("workspace", "runtime", "workspaces")
+        and _valid_wildcard_value(remainder[3])
+        and remainder[4:6] == ("conversations", "messages")
+        and remainder[6].endswith(".jsonl")
+        and not remainder[6].startswith(".")
+    ):
+        return owner_root, "/".join(remainder)
+    return None
+
+
+def legacy_dedupe_sqlite_paths(path: Path) -> tuple[Path, ...]:
     from ..path_access_policy import SQLITE_SIDECAR_SUFFIXES
 
     database = path.with_name(f'.{path.name}.dedupe.sqlite3')
-    return (path.with_name(positions_name(path)), database,
-            *(database.with_name(database.name + suffix) for suffix in SQLITE_SIDECAR_SUFFIXES))
+    return (database, *(database.with_name(database.name + suffix) for suffix in SQLITE_SIDECAR_SUFFIXES))
+
+
+def dedupe_uses_runtime_db(path: Path) -> bool:
+    resolved = resolve_transcript_owner_dedupe(path)
+    if resolved is None:
+        return False
+    from ..user_space import kept_files
+    from .message_scan import is_owner_message_dedupe_marked
+
+    if kept_files.is_writable_process():
+        return True
+    return is_owner_message_dedupe_marked(resolved[0])
+
+
+def transcript_derived_paths(path: Path) -> tuple[Path, ...]:
+    positions = path.with_name(positions_name(path))
+    if dedupe_uses_runtime_db(path):
+        return (positions,)
+    return (positions, *legacy_dedupe_sqlite_paths(path))
 
 
 def transcript_derived_hot(path: Path) -> Path | None:
@@ -54,7 +99,8 @@ def transcript_derived_hot(path: Path) -> Path | None:
     if not sep or len(head) <= 1:
         return None
     hot = path.with_name(head[1:] + '.jsonl')
-    return hot if path in transcript_derived_paths(hot) else None
+    all_candidates = (hot.with_name(positions_name(hot)), *legacy_dedupe_sqlite_paths(hot))
+    return hot if path in all_candidates else None
 
 
 def transcript_derived_stamp(path: Path) -> os.stat_result | None:
@@ -76,10 +122,12 @@ def quiesce_transcript_derived(hot_path: Path, related_hot: Path | None = None):
     hot_paths = (hot_path,) if related_hot is None else (hot_path, related_hot)
     with ExitStack() as locks:
         for hot in hot_paths:
-            members = transcript_derived_paths(hot)
-            for member in members[1:]:
+            if dedupe_uses_runtime_db(hot):
+                continue
+            members = legacy_dedupe_sqlite_paths(hot)
+            for member in members:
                 transcript_derived_stamp(member)
-            database = members[1]
+            database = members[0]
             if transcript_derived_stamp(database) is not None:
                 require_plain_sqlite_files(database, beneath=hot.parent)
                 # Windows 原生 rename/unlink 拒绝未共享删除的外部句柄；不可自己另开一个阻止搬移的句柄。
