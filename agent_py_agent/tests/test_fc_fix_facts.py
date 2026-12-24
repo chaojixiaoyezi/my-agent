@@ -1,15 +1,20 @@
 """普通合成数据：调用索引、快照及受支持的读取窗口。"""
+import json
 import sqlite3
 import time
 from contextlib import closing, contextmanager
+from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 from agent_py_agent.agent.memory_archive import compact_runtime_handoff as handoff
 from agent_py_agent.agent.memory_archive import tool_output_retention as retention
 from agent_py_agent.agent.observability import task_call_retention as calls
 from agent_py_agent.agent.tooling._filesystem_read import ReadFileTool
+from agent_py_agent.agent.user_space import context_bundle as bundles
 from agent_py_agent.agent.user_space import kept_files
-from agent_py_agent.tests.kept_helpers import put_kept
+from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+from agent_py_agent.tests.kept_helpers import kept_bytes, kept_json, put_kept
 
 
 def test_pack_adoption_preserves_original_until_outer_commit(tmp_path):
@@ -138,3 +143,35 @@ def test_scoped_fact_checks_length_then_reads_its_one_window(tmp_path, monkeypat
         monkeypatch.setattr(kept_files, "read_slice", observed)
         assert handoff.read_scoped_fact_text(path, root) == raw.decode("utf-8")
         assert calls_seen == [(0, len(raw))]
+
+
+def test_snapshot_prepares_without_write_transaction_and_keeps_published_fields(tmp_path, monkeypatch):
+    home = ensure_my_agent_home(tmp_path / "home")
+    request = bundles.MainContextBundleRequest(root=tmp_path, home_paths=home, user_prompt="合成记录",
+                                                request_id="scope-one", artifact_refs=("before",),
+                                                tool_index_marks={"first": [1, 2, 3]})
+    with kept_files.writable_process_scope():
+        baseline = bundles.build_main_context_bundle(request)
+        path = Path(baseline.json_path)
+        assert kept_bytes(path).decode() == json.dumps(baseline.bundle, ensure_ascii=False, indent=2, sort_keys=True)
+        state = []
+        render = bundles.render_prompt_section
+
+        def publish_while_rendering(bundle, *, json_path):
+            state.append(kept_files.open_transaction(kept_files.db_path_for_root(home.owner_home_dir, "user")))
+            if len(state) == 1:
+                previous = kept_json(path)
+                previous["artifact_refs"]["items"].append({"ref": "produced", "source": "tool_output_index"})
+                previous["artifact_refs"]["collection_phase"] = "post_tool_loop"
+                previous["tool_index_marks"]["published"] = [4, 5, 6]
+                put_kept(path, previous)
+            return render(bundle, json_path=json_path)
+
+        monkeypatch.setattr(bundles, "render_prompt_section", publish_while_rendering)
+        saved = bundles.build_main_context_bundle(replace(request, artifact_refs=("incoming",)))
+        assert state and all(tx is None for tx in state)
+        assert kept_json(path) == saved.bundle
+        assert saved.bundle["tool_index_marks"]["published"] == [4, 5, 6]
+        refs = saved.bundle["artifact_refs"]
+        assert refs["collection_phase"] == "post_tool_loop"
+        assert [item["ref"] for item in refs["items"]] == ["before", "produced", "incoming"]
