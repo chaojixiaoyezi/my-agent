@@ -1887,62 +1887,65 @@ def _rechecked_conversation_pins(inbox: Path, conversations: set[str], *,
 def _select_ready_requests_kept(
     inbox: Path, *, current: float, after: ReadyCursor | None, include_pins: bool,
 ) -> ReadySelection:
-    entries = kept_files.list_entries(inbox, "*.json", include_body=True)
+    from .inbox_fairness import gateway_inbox_owner
+    from .request_worker import request_conversation_key
+
     initial = (-math.inf, -1, -math.inf, "")
-    bound = after.queue if after is not None else initial
+    queue_bound = after.queue if after is not None else initial
+    owner_bound = after.owners if after is not None else initial
     future_due: float | None = None
-    ready_rows: list[tuple[float, int, float, str, Path, dict]] = []
-    pin_by_conv: dict[str, tuple[int, float, str, ReadyConversationPin]] = {}
+    ready_rows = []
+    pin_by_conv = {}
     terminal_dir = inbox.parent / "terminal"
-    for name, mtime_ns, _rev, body in entries:
+    for name, mtime_ns, revision, body in kept_files.list_entries(inbox, "*.json", include_body=True):
         try:
             payload = json.loads(body)
-        except (ValueError, UnicodeDecodeError):  # absent: malformed pending JSON skipped by ready selector
+        except (ValueError, UnicodeDecodeError):  # absent: malformed pending JSON is not dispatchable
             continue
         if not isinstance(payload, dict):
             continue
         path = inbox / name
-        stamp = f"kept:{_rev}:{len(body)}:{mtime_ns}"
-        rank, queued, _owner = _ready_order(path, payload, stamp)
-        if include_pins:
-            conv = str(payload.get("conversation_id") or payload.get("session_id") or "").strip()
-            if conv:
-                pin = _ready_conversation_pin(path, payload, conv)
-                if pin is not None:
-                    prev = pin_by_conv.get(conv)
-                    cand_key = (rank, queued, name)
-                    if prev is None or cand_key < prev[:3]:
-                        pin_by_conv[conv] = (*cand_key, pin)
-        due, history_wait, _backoff = _ready_due(payload, stamp, terminal=kept_files.exists(terminal_dir / name))
-        if history_wait:
+        stamp = f"kept:{revision}:{len(body)}:{mtime_ns}"
+        rank, queued, _ = _ready_order(path, payload, stamp)
+        conv = request_conversation_key(payload)
+        if include_pins and (pin := _ready_conversation_pin(path, payload, conv)) is not None:
+            key = (rank, queued, name)
+            if conv not in pin_by_conv or key < pin_by_conv[conv][0]:
+                pin_by_conv[conv] = (key, pin)
+        due, waiting, _ = _ready_due(payload, stamp, terminal=kept_files.exists(terminal_dir / name))
+        if waiting:
             continue
         if due > current:
             future_due = due if future_due is None else min(future_due, due)
             continue
-        key = (due, rank, queued, name)
-        if bound is not None and key <= bound:
-            continue
-        ready_rows.append((due, rank, queued, name, path, payload))
-    ready_rows.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
-    has_more = len(ready_rows) > _PAGE
-    page_rows = ready_rows[:_PAGE]
-    next_bound = page_rows[-1][:4] if has_more else None
-    blocked: set[str] = set()
-    pins: list[ReadyConversationPin] = []
-    if include_pins and pin_by_conv:
-        seen_convs: set[str] = set()
-        for _due, _rank, _queued, name, _path, payload in page_rows:
-            conv = str(payload.get("conversation_id") or payload.get("session_id") or "").strip()
-            pin_entry = pin_by_conv.get(conv)
-            if pin_entry is not None and pin_entry[2] != name:
-                blocked.add(name)
-                if conv not in seen_convs:
-                    seen_convs.add(conv)
-                    pins.append(pin_entry[3])
-    page_rows.sort(key=lambda item: (item[1], item[2], item[3]))
-    candidates = tuple((path, payload) for _d, _r, _q, _n, path, payload in page_rows)
-    cursor = ReadyCursor(next_bound, None) if next_bound is not None else None
-    return ReadySelection(candidates, cursor is not None, future_due, cursor, (), frozenset(blocked), tuple(pins), ())
+        ready_rows.append((name, stamp, due, rank, queued, path, payload, conv, gateway_inbox_owner(payload)))
+
+    def order(row):
+        return (row[2], row[3], row[4], row[0])
+
+    ready_rows.sort(key=order)
+    heads = {}
+    priority = {}
+    for row in ready_rows:
+        heads.setdefault((row[8], row[3]), row)
+        if row[3] in (0, 2):
+            priority.setdefault(row[3], row)
+    selected = {row[0]: row for row in priority.values()}
+    owners_next = _include_ready_prefix([row for row in heads.values() if owner_bound is not None and order(row) > owner_bound],
+                                        selected, capacity=_PAGE // 2)
+    queue_next = _include_ready_prefix([row for row in ready_rows if queue_bound is not None and order(row) > queue_bound],
+                                        selected, capacity=_PAGE)
+    page = sorted(selected.values(), key=lambda row: (row[3], row[4], row[0]))
+    blocked, pins = set(), {}
+    for row in page:
+        if row[7] in pin_by_conv:
+            key, pin = pin_by_conv[row[7]]
+            if key[2] != row[0]:
+                blocked.add(row[0])
+                pins[row[7]] = pin
+    cursor = ReadyCursor(queue_next, owners_next) if queue_next is not None or owners_next is not None else None
+    return ReadySelection(tuple((row[5], row[6]) for row in page), cursor is not None, future_due, cursor,
+                          blocked_names=frozenset(blocked), pins=tuple(pins.values()))
 
 
 def select_ready_requests(inbox: Path, *, now: float | None = None,

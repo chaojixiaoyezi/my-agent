@@ -198,3 +198,30 @@ def test_latest_on_both_media_missing_receipt_and_original_size_bound(paths):
     put_kept(path, b"x" * (GATEWAY_RECORD_MAX_BYTES + 1))
     with pytest.raises(ValueError, match="gateway JSON header exceeds bounded read limit"):
         io._read_json_dict_unlocked_report(path)
+
+
+def test_ready_owner_queue_recovery_and_structured_conversation(paths, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import request_ready_index as ready
+
+    monkeypatch.setattr(ready, "_PAGE", 8)
+    conversation = {"channel": "local", "channel_conversation_id": "thread-one", "canonical_user_id": "test-user"}
+    for i in range(18):
+        name = f"q{i:02d}"
+        payload = {"id": name, "created_at": i + 1, "user_id": "test-user" if i < 12 else f"owner-{i}"}
+        if i < 2:
+            payload["conversation"] = conversation
+        if i == 0:
+            payload["conversation_claim"] = {"schema_version": "gateway_conversation_claim.v1",
+                                             "request_id": name, "task_id": "gateway:" + name, "thread_id": "thread-one"}
+        if i == 17:
+            payload["priority"] = "recovery"
+        put_kept(paths.inbox / (name + ".json"), payload)
+    page = ready.select_ready_requests(paths.inbox, now=100, include_pins=True)
+    assert "q17.json" in {p.name for p, _ in page.candidates}
+    assert "q01.json" in page.blocked_names
+    assert page.cursor is not None and page.cursor.queue is not None and page.cursor.owners is not None
+    names = {p.name for p, _ in page.candidates}
+    while page.cursor is not None:
+        page = ready.select_ready_requests(paths.inbox, now=100, after=page.cursor)
+        names.update(p.name for p, _ in page.candidates)
+    assert names == {f"q{i:02d}.json" for i in range(18)}
