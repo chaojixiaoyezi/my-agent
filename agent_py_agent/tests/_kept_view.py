@@ -107,10 +107,6 @@ def _rows_below(directory: Path, *, below: bool) -> list[Path]:
                 cm = kept_files._borrow_read_connection(root, scope, writable_hint=False)
             elif scope == "gateway" and kept_files._IDLE_POOLS.get(db_key):
                 cm = kept_files._borrow_gateway_connection(db_path, initialize=False)
-            elif scope == "user" and db_key in kept_files._USER_REPOS:
-                if os.path.exists(f"{db_path}-wal") != os.path.exists(f"{db_path}-shm"):
-                    continue
-                cm = kept_files._USER_REPOS[db_key]._kept_read_connection()
             else:
                 cm = readonly_sqlite_connection(db_path, stable_wal_snapshot=True)
             with cm as conn:
