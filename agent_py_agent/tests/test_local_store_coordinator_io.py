@@ -45,17 +45,21 @@ def run_operation(store, name):
 
 
 def test_event_append_failure_rolls_back_sql_but_keeps_prior_body(tmp_path, monkeypatch):
+    from agent_py_agent.agent.local_storage.models import PREVIEW_CHARS
+
     store = make_store(tmp_path)
+    long_body = "新的长期记忆正文" * (PREVIEW_CHARS // 8 + 10)
     injected = OSError("event append after SQL insert")
     def fail(*args, **kwargs):
         raise injected
     monkeypatch.setattr(events_module, "append_private_jsonl_records_unlocked", fail)
     with pytest.raises(OSError) as caught:
-        run_operation(store, "upsert")
+        store.upsert_record(source_type="memory", source_id="new", title="新增", content=long_body)
     assert caught.value is injected
     assert read_sql(store, "SELECT id FROM records") == []
     assert read_sql(store, "SELECT event_type FROM events") == []
-    assert store._content_file(store.make_record_id("memory", "new")).read_text() == "新的长期记忆正文"
+    digest = hashlib.sha256(long_body.encode("utf-8")).hexdigest()
+    assert store._digest_content_file(digest).read_text(encoding="utf-8") == long_body
 
 
 def test_event_jsonl_before_failed_db_commit_is_honest_partial(tmp_path, monkeypatch):
@@ -75,8 +79,11 @@ def test_event_jsonl_before_failed_db_commit_is_honest_partial(tmp_path, monkeyp
 
 @pytest.mark.parametrize("change", ["update", "delete", "body", "state"])
 def test_rebuild_cas_conflict_before_delete_event_or_pending_clear(tmp_path, monkeypatch, change, rebuild_budget):
+    from agent_py_agent.agent.local_storage.models import PREVIEW_CHARS
+
     store = make_store(tmp_path)
-    record = store.upsert_record(source_type="memory", source_id="old", title="旧记录", content="旧的检索正文")
+    content = "旧的检索正文" * (PREVIEW_CHARS // 6 + 10) if change == "body" else "旧的检索正文"
+    record = store.upsert_record(source_type="memory", source_id="old", title="旧记录", content=content)
     before_fts = read_sql(store, "SELECT * FROM records_fts")
     before_events = store.events_path.read_bytes()
     with sqlite3.connect(store.db_path) as conn:
@@ -86,7 +93,7 @@ def test_rebuild_cas_conflict_before_delete_event_or_pending_clear(tmp_path, mon
     def prepare_then_change():
         snapshot = actual()
         if change == "body":
-            path = store._content_file(record.id)
+            path = store._resolve_content_path(record.content_path)
             replacement = path.with_suffix(".replacement")
             replacement.write_text("正文先改而SQL还没变", encoding="utf-8")
             replacement.replace(path)
@@ -113,7 +120,7 @@ def test_rebuild_replays_insert_after_frozen_copy_bound(tmp_path, monkeypatch, r
     original = store.upsert_record(source_type="memory", source_id="old", title="旧记录", content="旧的检索正文")
     new_body = store._content_file("new")
     new_body.parent.mkdir(parents=True, exist_ok=True)
-    new_body.write_bytes(store._content_file(original.id).read_bytes())
+    new_body.write_bytes("旧的检索正文".encode("utf-8"))
     before_fts = read_sql(store, "SELECT * FROM records_fts")
     before_events = store.events_path.read_bytes()
     prepare = store._prepare_fts_rebuild
@@ -155,8 +162,11 @@ def test_rebuild_does_not_conflict_on_unrelated_event(tmp_path, monkeypatch, reb
 
 
 def test_rebuild_preparation_body_change_raises_before_write(tmp_path, monkeypatch, rebuild_budget):
+    from agent_py_agent.agent.local_storage.models import PREVIEW_CHARS
+
     store = make_store(tmp_path)
-    run_operation(store, "upsert")
+    long_body = "新的长期记忆正文" * (PREVIEW_CHARS // 8 + 10)
+    store.upsert_record(source_type="memory", source_id="new", title="新增", content=long_body)
     read = store._read_content
     def read_then_replace(row):
         content = read(row)
