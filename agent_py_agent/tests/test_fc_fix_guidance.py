@@ -1,12 +1,20 @@
 """普通同用户插话和观察的持久化合同。"""
+import json
 import time
+from builtins import ExceptionGroup
 from contextlib import contextmanager
 
 import pytest
 
-from agent_py_agent.agent.conversation.guidance_pending_index import export_guidance_to_files
+from agent_py_agent.agent.conversation.guidance_pending_index import (
+    GuidanceIndexIncomplete,
+    export_guidance_to_files,
+)
 from agent_py_agent.agent.conversation.models import ObservationEvent
-from agent_py_agent.agent.conversation.observation_index import ObservationIndexIncomplete, export_observations_to_files
+from agent_py_agent.agent.conversation.observation_index import (
+    ObservationIndexIncomplete,
+    export_observations_to_files,
+)
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.conversation.store_io import archive_ledger_file
 from agent_py_agent.agent.user_space import kept_files
@@ -158,5 +166,33 @@ def test_submission_and_ack_take_sorted_receipts_before_write_transaction(tmp_pa
             entered.clear()
             assert guidance.acknowledgements.consume_submitted("turn", entries, provider_call_id="call") == ids
             assert entered == expected * 2
+        finally:
+            kept_files.close_connections(owner, scope="user")
+
+def test_dirty_receipt_restores_three_projections_and_keeps_unknown_marker(tmp_path):
+    owner = tmp_path / "home/owners/local/alice"
+    store = ConversationStore(owner / "conversations", initialize=False)
+    idx = store.guidance.ledger.pending_index()
+    path = store.storage.guidance_dedupe_path("once")
+    record = {"schema_version": "conversation_guidance_once.v4", "dedupe_key": "once", "input_digest": "abc",
+              "status": "pending", "updated_at": 1, "entry": {"guidance_id": "g", "target_type": "thread",
+              "target_id": "t", "message": "hello", "created_at": 1,
+              "metadata": {"dedupe_key": "once", "expected_turn_id": "turn", "gateway_input_request_id": "req"}}}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record))
+    marker = idx.dirty_path(path)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(json.dumps({"receipt": str(path)}))
+    missing = marker.parent / "unreadable.json"
+    missing.write_bytes(b"{}")
+    with kept_files.writable_process_scope():
+        try:
+            with pytest.raises(GuidanceIndexIncomplete, match="dirty_receipt_incomplete count=1"):
+                idx.switch_to_runtime_db()
+            assert not marker.exists() and missing.read_bytes() == b"{}"
+            assert json.loads(kept_bytes(store.storage.guidance_input_index_path("req")))["dedupe_key"] == "once"
+            assert json.loads(kept_bytes(store.storage.guidance_turn_index_path("turn", "once")))["dedupe_key"] == "once"
+            entries, errors = store.guidance.recent_readonly_report("thread", "t", limit=1)
+            assert [entry.guidance_id for entry in entries] == ["g"] and errors == []
         finally:
             kept_files.close_connections(owner, scope="user")
