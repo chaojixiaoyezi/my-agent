@@ -15,6 +15,7 @@ import pytest
 from agent_py_agent.agent.capability.session_search_tool import SessionSearchTool
 from agent_py_agent.agent.common.json_io import locked_json_path
 from agent_py_agent.agent.local_storage import LocalRecordInput, LocalStore
+from agent_py_agent.agent.local_storage.body_chunks import delete_stored_body_in
 from agent_py_agent.agent.memory_archive.query.query_logic import (
     collect_gateway_payloads,
     local_hit_payload,
@@ -38,9 +39,30 @@ def _fixture(tmp_path, feishu=False):
     return home, LocalStore(db)
 
 
-def _row(store, source, content="needle 短文", *, status="done", **extra):
-    return store.upsert_record(source_type="gateway_request", source_id=source, title=source,
-                               content=content, metadata={"status": status, **extra})
+def _materialize_legacy(store, row):
+    path = store._content_file(row.id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(row.content.encode("utf-8"))
+    path.chmod(0o600)
+    lock = path.with_suffix(".txt.lock")
+    lock.write_bytes(b"")
+    lock.chmod(0o600)
+    stored = store._stored_path(path)
+    with store._connection() as conn:
+        delete_stored_body_in(conn, row.id)
+        if row.content_path and row.content_path != stored:
+            digest_file = store.root / row.content_path
+            if digest_file.exists():
+                digest_file.unlink()
+        conn.execute("UPDATE records SET content_path=? WHERE id=?", (stored, row.id))
+        conn.commit()
+    return store.get_record(row.id)
+
+
+def _row(store, source, content="needle 短文", *, status="done", legacy=True, **extra):
+    row = store.upsert_record(source_type="gateway_request", source_id=source, title=source,
+                              content=content, metadata={"status": status, **extra})
+    return _materialize_legacy(store, row) if legacy else row
 
 
 def _database_only(store, tmp_path):
@@ -128,8 +150,8 @@ def test_sample_preserves_files_and_database_only_copy_reads_same_text(tmp_path,
     assert copy.search("needle")[0].content == content
     assert _session(copy, "needle") == session
     assert copy.missing_content_files() == []
-    updated = _row(copy, item.source_id, "changed")
-    assert (copy.root / updated.content_path).read_text() == "changed"
+    updated = _row(copy, item.source_id, "changed", legacy=False)
+    assert not updated.content_path
     assert copy.get_record(item.id).content == "changed"
     assert path.read_text() == content
 

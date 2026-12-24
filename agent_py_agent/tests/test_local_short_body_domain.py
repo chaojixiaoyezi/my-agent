@@ -18,6 +18,7 @@ from agent_py_agent.agent.common.runtime_process_discovery import FenceResult, R
 from agent_py_agent.agent.conversation.models import ConversationThread
 from agent_py_agent.agent.io.projection_read_error import ProjectionReadUnavailableError
 from agent_py_agent.agent.local_storage import LocalRecordInput, LocalStore, short_body_export
+from agent_py_agent.agent.local_storage.body_chunks import delete_stored_body_in
 from agent_py_agent.agent.memory_store import retention_scan, retention_scan_budget
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.storage_generation import raise_storage_generation
@@ -81,9 +82,43 @@ def _activate(env, store=None):
     return domain.activate_workspace(env.root, store or env.store, layout=env.layout)
 
 
-def _write(store, source, content="needle 正文", status="done", **extra):
-    return store.upsert_record(source_type="gateway_request", source_id=source, title=source, content=content,
-                               metadata={"status": status, **extra})
+def _materialize_legacy(store, row):
+    path = store._content_file(row.id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(row.content.encode("utf-8"))
+    path.chmod(0o600)
+    lock = path.with_suffix(".txt.lock")
+    lock.write_bytes(b"")
+    lock.chmod(0o600)
+    stored = store._stored_path(path)
+    with store._connection() as conn:
+        delete_stored_body_in(conn, row.id)
+        if row.content_path and row.content_path != stored:
+            digest_file = store.root / row.content_path
+            if digest_file.exists():
+                digest_file.unlink()
+        conn.execute("UPDATE records SET content_path=? WHERE id=?", (stored, row.id))
+        if conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='maintenance_short_bodies'"
+        ).fetchone():
+            rid = conn.execute("SELECT rowid FROM records WHERE id=?", (row.id,)).fetchone()[0]
+            if conn.execute("DELETE FROM maintenance_short_bodies WHERE rid=?", (rid,)).rowcount:
+                raw = conn.execute("SELECT value FROM metadata WHERE key=?", (domain.records.SHORT_BODY_CURSOR,)).fetchone()
+                if raw is not None:
+                    cursor = json.loads(raw[0])
+                    cursor["entries"] = conn.execute("SELECT count(*) FROM maintenance_short_bodies").fetchone()[0]
+                    conn.execute(
+                        "UPDATE metadata SET value=? WHERE key=?",
+                        (json.dumps(cursor, sort_keys=True), domain.records.SHORT_BODY_CURSOR),
+                    )
+        conn.commit()
+    return store.get_record(row.id)
+
+
+def _write(store, source, content="needle 正文", status="done", *, legacy=True, **extra):
+    row = store.upsert_record(source_type="gateway_request", source_id=source, title=source, content=content,
+                              metadata={"status": status, **extra})
+    return _materialize_legacy(store, row) if legacy else row
 
 
 def _path(store, row):
@@ -159,17 +194,18 @@ def test_born_short_grows_and_old_body_is_rewritten(tmp_path, monkeypatch, feish
     store = env.store
     previous = _write(store, "existing", "original")
     assert _activate(env)["state"] == "active"
-    item = _write(store, "new", "needle" + "文" * 11994)
+    item = _write(store, "new", "needle" + "文" * 11994, legacy=False)
     _missing(_path(store, item))
     _read(store, item)
     assert store.missing_content_files() == []
-    longer = _write(store, "new", item.content + "长")
-    assert longer.id == item.id and _path(store, longer).read_bytes() == longer.content.encode()
-    assert _path(store, longer).with_suffix(".txt.lock").exists()
+    longer = _write(store, "new", item.content + "长", legacy=False)
+    long_path = store.root / longer.content_path
+    assert longer.id == item.id and long_path.read_bytes() == longer.content.encode()
+    assert not long_path.with_suffix(".txt.lock").exists()
     for source in ("new", "existing"):
-        updated = _write(store, source, "another 短文")
-        assert _path(store, updated).read_text() == store.get_record(updated.id).content == "another 短文"
-    assert _path(store, previous).read_text() == "another 短文"
+        updated = _write(store, source, "another 短文", legacy=False)
+        assert not updated.content_path and store.get_record(updated.id).content == "another 短文"
+    assert store.get_record(previous.id).content == "another 短文"
 
 
 @pytest.mark.parametrize("feishu", [False, True])
@@ -194,7 +230,7 @@ def test_retire_erase_and_rebuild(tmp_path, monkeypatch, feishu, flat):
     _missing(path)
     _read(store, row)
     assert _retire(env) == {"state": "complete", "checked": 0}
-    born = _write(store, "born", "unforgettable")
+    born = _write(store, "born", "unforgettable", legacy=False)
     with store._connection() as conn:
         snap = conn.execute("SELECT * FROM records WHERE id=?", (row.id,)).fetchone()
     assert store.delete_record(row.id) and store.delete_record(born.id)
@@ -249,7 +285,7 @@ def test_unfinished_fts_or_metadata_registration_holds_each_pass(tmp_path, monke
 def test_export_retires_erase_ticket_before_body_access(tmp_path, monkeypatch):
     env = _fixture(tmp_path, monkeypatch)
     result = _activate(env)
-    row = _write(env.store, "born")
+    row = _write(env.store, "born", legacy=False)
     assert _export(_spec(env, result)) == 1
     path = _path(env.store, row)
     assert path.read_bytes() == row.content.encode()
@@ -464,13 +500,13 @@ def test_two_workspaces_export_resumes_before_generations(tmp_path, monkeypatch,
     first = _activate(env)
     assert first["state"] == "active"
     _complete(env)
-    new = _write(store, "new", "new 文")
-    erased = _write(store, "erase", "erase 文")
+    new = _write(store, "new", "new 文", legacy=False)
+    erased = _write(store, "erase", "erase 文", legacy=False)
     assert store.delete_record(erased.id)
     second = LocalStore(env.root / "workspace/runtime/workspaces/ws-two/local_store/local.db")
     two = _activate(env, second)
     assert two["state"] == "active"
-    extra = _write(second, "additional")
+    extra = _write(second, "additional", legacy=False)
     spec = _spec(env, first, two)
     module = export if operation == "restore_storage_generation" else short_body_export
     original = getattr(module, operation)
@@ -514,12 +550,13 @@ def test_verified_projection_body_retires_and_follows_existing_writer(tmp_path, 
     env = _fixture(tmp_path, monkeypatch, feishu=feishu)
     store = env.store
 
-    def write(key, body):
-        return store.upsert_record(source_type=kind, source_id=key, title=key, content=body, metadata=metadata)
+    def write(key, body, *, legacy=False):
+        row = store.upsert_record(source_type=kind, source_id=key, title=key, content=body, metadata=metadata)
+        return _materialize_legacy(store, row) if legacy else row
 
-    keep = write("keep", "needle" + "文" * 11994)
-    grow = write("grow", "before")
-    erase = write("erase", "disappearing")
+    keep = write("keep", "needle" + "文" * 11994, legacy=True)
+    grow = write("grow", "before", legacy=True)
+    erase = write("erase", "disappearing", legacy=True)
     activation = _activate(env)
     assert activation["state"] == "active"
     assert _complete(env) == dict(bodies=3, locks=3, retired=3)
@@ -537,9 +574,11 @@ def test_verified_projection_body_retires_and_follows_existing_writer(tmp_path, 
     assert store.get_record(grow.id).content == "updated"
     _missing(_path(store, grow))
     long_body = "长" * 12001
-    assert write("grow", long_body).id == grow.id
-    assert _path(store, grow).read_bytes() == long_body.encode()
-    assert _path(store, grow).with_suffix(".txt.lock").is_file()
+    grown = write("grow", long_body)
+    assert grown.id == grow.id
+    long_path = store.root / grown.content_path
+    assert long_path.read_bytes() == long_body.encode()
+    assert not long_path.with_suffix(".txt.lock").exists()
     assert _export(_spec(env, activation)) == 1
     assert _path(store, keep).read_bytes() == keep.content.encode()
     _missing(_path(store, erase))
@@ -547,8 +586,8 @@ def test_verified_projection_body_retires_and_follows_existing_writer(tmp_path, 
     assert _activate(env) == {"state": "dormant", "reason": "LOCAL_STORE_OWNER_GENERATION_REQUIRED"}
     assert raise_storage_generation(env.root / "runtime.db")
     assert _activate(env)["state"] == "active"
-    # 362：回导补回旁锁，重新升代再次退役回导的短正文；长文仍跳过。
-    assert _complete(env) == dict(bodies=1, locks=1, retired=1, long_or_hash_mismatch=1)
+    # 362：回导补回旁锁，重新升代再次退役回导的短正文；内容寻址长文仍跳过。
+    assert _complete(env) == dict(bodies=1, locks=1, retired=1, unmanaged=1)
     _missing(_path(again, keep))
     assert not _path(again, keep).with_suffix(".txt.lock").exists()
 
@@ -558,7 +597,8 @@ def test_projection_pins_protect_paths_and_structured_identities(tmp_path, monke
     store = env.store
 
     def add(key, **fields):
-        return store.upsert_record(source_type="daily_event", source_id=key, title=key, content=key, metadata=fields)
+        row = store.upsert_record(source_type="daily_event", source_id=key, title=key, content=key, metadata=fields)
+        return _materialize_legacy(store, row)
 
     body, lock, relative = [add(key) for key in ("full", "lock", "relative")]
     kept = [body, lock, relative, add("by-source"), add("by-event", event_id="held-event"),
@@ -584,7 +624,8 @@ def test_projection_keeps_shared_recent_and_unverified_rows(tmp_path, monkeypatc
     store = env.store
 
     def write(key, content="same", kind="daily_event"):
-        return store.upsert_record(source_type=kind, source_id=key, title=key, content=content)
+        row = store.upsert_record(source_type=kind, source_id=key, title=key, content=content)
+        return _materialize_legacy(store, row)
 
     first, other, recent, touched, mismatch = [write(name) for name in ("one", "two", "new", "touched", "mismatch")]
     kept = [first, other, recent, touched, mismatch, write("long", "文" * 12001), write("edges", " leading"),
@@ -612,6 +653,7 @@ def test_large_projection_needs_a_current_path_index(tmp_path, monkeypatch, repr
     with store.connection_batch():
         items = [store.upsert_record(source_type="daily_event", source_id=str(i), title="event", content="short")
                  for i in range(257)]
+    items = [_materialize_legacy(store, item) for item in items]
     assert _activate(env)["state"] == "active"
 
     def hold():
