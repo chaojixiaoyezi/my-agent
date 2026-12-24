@@ -190,12 +190,10 @@ def test_thin_tui_initial_gateway_job_carries_client_workspace(tmp_path, monkeyp
                 from agent_py_agent.agent.gateway_parts.recovery import (
                     mark_gateway_terminal_projection_complete,
                 )
-                from agent_py_agent.agent.user_space import kept_files
-                from agent_py_agent.tests._kept_view import kept_exists, kept_text
 
                 request_id = body["request_id"]
                 request_path = paths.inbox / f"{request_id}.json"
-                assert json.loads(kept_text(request_path))["workspace"] == workspace
+                assert json.loads(request_path.read_text(encoding="utf-8"))["workspace"] == workspace
                 paths.processing.mkdir(parents=True, exist_ok=True)
                 assert claim_request(paths, request_path) is not None
                 terminal_response = {
@@ -232,13 +230,10 @@ def test_thin_tui_initial_gateway_job_carries_client_workspace(tmp_path, monkeyp
                             paths, before=time.time() + 1, max_entries=8, max_ms=1000,
                         )
                     assert sealed["errors"] == [] and sealed["sealed_requests"] == 1, sealed
-                    assert not kept_exists(archive.terminal_path)
+                    assert not archive.terminal_path.exists()
                 if late_status == "terminal-projection":
-                    assert kept_exists(paths.responses / request_path.name)
-                    if kept_files.active_ref(archive.terminal_path) is not None:
-                        kept_files.remove(archive.terminal_path)
-                    else:
-                        archive.terminal_path.unlink()
+                    assert (paths.responses / request_path.name).is_file()
+                    archive.terminal_path.unlink()
             if late_status == "truncated" or terminal_case:
                 handler.close_connection = True
                 handler.send_response(202)
@@ -321,20 +316,16 @@ def test_thin_tui_initial_gateway_job_carries_client_workspace(tmp_path, monkeyp
         assert len(request_headers) == 2 + len(result_reads)
         assert all(headers == request_headers[0] for headers in request_headers)
         assert all(request_headers[0])
-        from agent_py_agent.tests._kept_view import kept_exists
-
-        assert not kept_exists(paths.inbox / f"{request_id}.json")
-        assert not kept_exists(paths.processing / f"{request_id}.json")
+        assert not (paths.inbox / f"{request_id}.json").exists()
+        assert not (paths.processing / f"{request_id}.json").exists()
     elif late_status == "gone":
         assert 1 <= len(status_reads) <= 2
     else:
         assert len(status_reads) == (6 if late_status == "lane-busy" else int(late_status not in {202, "quit"}))
     if not terminal_case:
-        from agent_py_agent.tests._kept_view import kept_glob, kept_text
-
-        payload = json.loads(kept_text(paths.inbox / f"{request_id}.json"))
+        payload = json.loads((paths.inbox / f"{request_id}.json").read_text(encoding="utf-8"))
         assert payload["workspace"] == workspace
-        assert [path.stem for path in kept_glob(paths.inbox, "*.json")] == [request_id]
+        assert [path.stem for path in paths.inbox.glob("*.json")] == [request_id]
         assert payload["client_capabilities"] == {
             "tool_approval": True, "rich_transcript": True, "tui_streaming": True,
             "chunk_replay_protocol": "sealed_v1",

@@ -155,6 +155,33 @@ def test_reverification_when_repair_queue_full_never_admits_or_loses_the_turn(tm
     assert not deferred.value.progress["history_repair_enqueued"]
 
 
+@contextmanager
+def _reopen_runtime_ledger(monkeypatch, ledger):
+    """runtime.db 托管账本下，在验证与后台修复边界复现 HistoryLedgerChanged。"""
+    attempts = []
+    original_read = GatewayHistoryLedger.read_thread_state
+    original_conn = GatewayHistoryLedger.connection
+
+    def fail_read(self, thread_id, *args, **kwargs):
+        if self.path == ledger.path:
+            attempts.append(thread_id)
+            raise HistoryLedgerChanged("history WAL/SHM reopened during verification")
+        return original_read(self, thread_id, *args, **kwargs)
+
+    @contextmanager
+    def fail_conn(self, *args, **kwargs):
+        if self.path == ledger.path:
+            attempts.append(kwargs.get("repair_thread", ""))
+            raise HistoryLedgerChanged("history WAL/SHM reopened during verification")
+        with original_conn(self, *args, **kwargs) as conn:
+            yield conn
+
+    with monkeypatch.context() as patch:
+        patch.setattr(GatewayHistoryLedger, "read_thread_state", fail_read)
+        patch.setattr(GatewayHistoryLedger, "connection", fail_conn)
+        yield attempts
+
+
 @pytest.mark.parametrize("channel", ["chat", "feishu"])
 def test_turn_waits_for_repair_then_resumes_once_under_original_owner(tmp_path, monkeypatch, channel):
     monkeypatch.setattr(history, "_HISTORY_REPAIR_QUEUE", history._HistoryRepairQueue())
@@ -197,7 +224,8 @@ def test_turn_waits_for_repair_then_resumes_once_under_original_owner(tmp_path, 
         assert request_worker._process_claimed_gateway_request_path(
             base, paths, claim.path, "test-worker", claim=claim)
 
-    with _reopen_wal(monkeypatch, ledger.path) as attempts:
+    block = _reopen_runtime_ledger(monkeypatch, ledger) if ledger.uses_runtime_db else _reopen_wal(monkeypatch, ledger.path)
+    with block as attempts:
         with monkeypatch.context() as patch:
             if channel == "feishu":
                 # 已满时不能挤掉别人的作业；由耐久等待记录在下一片重新通知。

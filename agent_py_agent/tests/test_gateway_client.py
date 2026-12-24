@@ -1062,7 +1062,6 @@ def test_gateway_claim_fence_write_failure_rolls_back_to_inbox(tmp_path, monkeyp
 
     from agent_py_agent.agent.gateway_parts import queue_service
     from agent_py_agent.agent.user_space import kept_files
-    from agent_py_agent.tests._kept_view import kept_exists
 
     original_write = queue_service.write_json_file_atomic
     original_kept_move = kept_files.move
@@ -1083,10 +1082,10 @@ def test_gateway_claim_fence_write_failure_rolls_back_to_inbox(tmp_path, monkeyp
     processed = _process_gateway_requests(agent, paths)
 
     assert processed == 0
-    assert kept_exists(paths.inbox / f"{request_id}.json")
-    assert not kept_exists(paths.processing / f"{request_id}.json")
-    assert not kept_exists(paths.terminal / f"{request_id}.json")
-    assert not kept_exists(gateway_response_path(paths, request_id))
+    assert (paths.inbox / f"{request_id}.json").exists()
+    assert not (paths.processing / f"{request_id}.json").exists()
+    assert not (paths.terminal / f"{request_id}.json").exists()
+    assert not gateway_response_path(paths, request_id).exists()
 
 
 def test_plain_projection_fails_closed_for_model_delta_rows() -> None:

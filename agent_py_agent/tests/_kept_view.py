@@ -108,7 +108,7 @@ def _rows_below(directory: Path, *, below: bool) -> list[Path]:
             elif scope == "gateway" and kept_files._IDLE_POOLS.get(db_key):
                 cm = kept_files._borrow_gateway_connection(db_path, initialize=False)
             else:
-                cm = readonly_sqlite_connection(db_path, stable_wal_snapshot=True)
+                cm = readonly_sqlite_connection(db_path, stable_wal_snapshot=True, readonly_shm=True)
             with cm as conn:
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE name='kept_files'").fetchone() is None:
                     continue
