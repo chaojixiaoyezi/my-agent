@@ -86,6 +86,9 @@ if TYPE_CHECKING:
     from ..core import SimpleAgent
 
 
+# 规范终态封口之后，派生记录（历史、流文件、答复投影、完成标记、输入结算）写失败的已知形态；
+# 只报副作用错误并由后台补齐，不改已经发表的结果。损坏与延后读取的错误类型都属 RuntimeError。
+DERIVED_RECORD_ERRORS = (OSError, sqlite3.Error, ValueError, TypeError, LookupError, RuntimeError)
 _TERMINAL_PROJECTION_MARKER_SCHEMA = "gateway_terminal_projection_complete.v1"
 # 只节流可重建投影；启动和每小时完整复核兜住原位改写，规范终态与结算仍逐条核验。
 _TERMINAL_PROJECTION_FULL_RESCAN_SECONDS = 3600.0
@@ -5127,7 +5130,7 @@ def _settle_terminal_inputs(paths, turn_id, conversation_store, settlement_ok) -
         summary = settle_gateway_inputs_for_turn(
             paths, target_turn_id=turn_id, conversation_store=conversation_store,
         )
-    except Exception:
+    except DERIVED_RECORD_ERRORS:
         return False
     return settlement_ok and not summary.get("errors")
 

@@ -526,7 +526,10 @@ def _start_gateway_request_lease(
     except (TypeError, ValueError):
         lease_epoch = 0
     lease_process = context.request.get("lease_process")
-    if not isinstance(lease_process, dict) or lease_process.get("mode") != "process":
+    # 领取请求时已经写过一次心跳：不在开工时马上再写一遍，下一拍从那个时刻起算，过期判定的余量不变。
+    claimed_beat = context.request.get("lease_heartbeat_at")
+    lease_age_seconds = max(0.0, time.time() - claimed_beat) if type(claimed_beat) in (int, float) else None
+    if lease_age_seconds is None and (not isinstance(lease_process, dict) or lease_process.get("mode") != "process"):
         refresh_processing_lease(
             context.request_path,
             request_id=context.request_id,
@@ -542,6 +545,7 @@ def _start_gateway_request_lease(
         execution_attempt_id=execution_attempt_id,
         lease_epoch=lease_epoch,
         lease_process=lease_process,
+        lease_age_seconds=lease_age_seconds or 0.0,
     )
 
 
@@ -643,7 +647,7 @@ def _run_gateway_ask_with_model_steps(context: request_context.GatewayAskRunCont
         context,
         preflight.thread_id,
     ) as claim:
-        request_binding.record_gateway_request_stage(context.request_path, request, "lock_acquired_at")
+        request_binding.note_gateway_request_stage(context.request_path, request, "lock_acquired_at")
         # Reserve the thread before reading compact/history/task state.  A turn
         # queued behind another turn must see that prior turn's final transcript,
         # not the stale snapshot from the time it entered the Gateway.

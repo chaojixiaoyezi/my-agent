@@ -19,7 +19,9 @@ from ..conversation.run_claim import (
     claim_heartbeat_interval_seconds,
     conversation_run_lane,
 )
+from ..owner_activity_index import orphan_changes
 from ..runtime_errors import DataCorruptionError
+from ..user_space import kept_files
 from . import request_timeline
 from .io import (
     gateway_record_exists,
@@ -67,8 +69,30 @@ def record_gateway_request_stage(path: Path, request: dict, stage: str, *, at: f
     return _publish_gateway_stage(request, expected, result, write_started, locked_at)
 
 
+# LLM: 阶段时间只是遥测，不为它单独提交：先记在本次执行的请求对象上，由紧接着的 bind_conversation_claim、
+#   bind_runtime_authority 合进热记录；没走到执行绑定就结束的请求由 flush_gateway_request_stages 补一次。
+# 函数用途: 记下一段受理到开工时间，暂不落盘。
+def note_gateway_request_stage(path: Path, request: dict, stage: str, *, at: float | None = None) -> dict:
+    _, update, result = _gateway_stage_update(path, request, stage, at)
+    update(request)
+    _share_stage_timing(result)
+    return result
+
+
+# 函数用途: 执行绑定之前就要结束的请求，把还只在内存里的阶段时间补进热记录，终态照它抄。
+def flush_gateway_request_stages(path: Path, request: dict) -> None:
+    bound = request.get("runtime_authority")
+    if (isinstance(bound, dict) and bound.get("gateway_execution_attempt_id") == request.get("execution_attempt_id")
+            or not request.get("request_stage_timing") or not gateway_record_exists(path)):
+        return
+    try:
+        record_gateway_request_stage(path, request, "")
+    except FileNotFoundError:  # absent: 停止或接管已经把这条热记录收走，没有可补的地方
+        return
+
+
 def _gateway_stage_update(path, request, stage, at, *, execution_attempt_id: str | None = None):
-    """Prepare one strict request/attempt/epoch merge; publish only after the atomic write."""
+    """Prepare one strict request/attempt/epoch merge; publish only after the atomic write. An empty stage only carries the noted ones."""
     if execution_attempt_id is None:
         execution_attempt_id = str(request.get("execution_attempt_id") or "")
     expected = (str(request.get("id") or path.stem), execution_attempt_id, request.get("lease_epoch", 0))
@@ -88,14 +112,15 @@ def _gateway_stage_update(path, request, stage, at, *, execution_attempt_id: str
         identity = (str(current.get("id") or path.stem), str(current.get("execution_attempt_id") or ""), current.get("lease_epoch", 0))
         if identity != expected:
             return current
-        previous = current.get("request_stage_timing", {})
-        if (isinstance(previous, dict) and previous.get("execution_attempt_id") == expected[1]
-                and previous.get("lease_epoch") == expected[2]):
-            result.update(previous)
+        for previous in (request.get("request_stage_timing"), current.get("request_stage_timing")):
+            if (isinstance(previous, dict) and previous.get("execution_attempt_id") == expected[1]
+                    and previous.get("lease_epoch") == expected[2]):
+                result.update(previous)
         result.update({"request_id": expected[0], "execution_attempt_id": expected[1], "lease_epoch": expected[2]})
         accepted = current.get("created_at") or current.get("submitted_at")
         result.setdefault("accepted_at", float(accepted) if accepted else None)
-        result.setdefault(stage, observed)
+        if stage:
+            result.setdefault(stage, observed)
         first_claimed = current.get("first_claimed_at")
         current_claimed = current.get("lease_started_at")
         current_ready = current.get("attempt_ready_at")
@@ -129,17 +154,21 @@ def _gateway_stage_update(path, request, stage, at, *, execution_attempt_id: str
     return expected, update, result
 
 
-def _publish_gateway_stage(request, expected, result, write_started, locked_at):
+def _share_stage_timing(result):
     from ..runtime_db.repository import current_request_stage_timing
 
+    active = current_request_stage_timing()
+    if active is not None:
+        active.update(result)
+
+
+def _publish_gateway_stage(request, expected, result, write_started, locked_at):
     # R3：阶段记录本身就是本请求的持久化写入；取 T 锁的等待单列，供时间线判别锁争用。
     request_timeline.add_db_write(expected[0], (time.monotonic() - write_started) * 1000.0, kind="stage_record",
                                   attempt_id=expected[1], lock_wait_ms=(locked_at - write_started) * 1000.0)
     if result:
         request["request_stage_timing"] = result
-        active = current_request_stage_timing()
-        if active is not None:
-            active.update(result)
+        _share_stage_timing(result)
     return result
 
 
@@ -284,6 +313,10 @@ class GatewayTaskBindingWriter:
             payload["delegable_scope"] = self.delegable_scope.to_record()
         if self.workspace_ref is not None:
             payload["workspace_ref"] = self.workspace_ref.to_record()
+        # 领到车道的时间随这次绑定一起落盘；代次对不上时合并自己不做事，绑定仍按下面的规则裁决。
+        carry_stages = (_gateway_stage_update(self.request_path, self.request, "", None,
+                                              execution_attempt_id=self.execution_attempt_id)[1]
+                        if isinstance(self.request, dict) and self.request.get("request_stage_timing") else dict)
 
         # LLM: T is held by the caller; the JSON lock preserves concurrent heartbeat fields.
         # 函数用途: 在当前回合锁内只更新执行绑定，不覆盖租约、停止标记或展示任务。
@@ -309,9 +342,12 @@ class GatewayTaskBindingWriter:
                         if key in payload and payload[key] != retained:
                             raise ConversationPersistenceError("恢复请求的目录与原受理快照不一致")
                         payload[key] = retained
-                return {**current, "runtime_authority": payload}
+                return {**carry_stages(current), "runtime_authority": payload}
 
-            update_json_file_atomic(self.request_path, update, require_existing=True)
+            gateway_root = gateway_paths_from_root(self.request_path.parent.parent.parent).root
+            with kept_files.one_commit(gateway_root, durable=False):
+                update_json_file_atomic(self.request_path, update, require_existing=True)
+                orphan_changes.join_commit(gateway_root)
             if isinstance(self.request, dict):
                 self.request["runtime_authority"] = dict(payload)
             return True

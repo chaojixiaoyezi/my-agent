@@ -268,6 +268,7 @@ def start_lease_heartbeat(
     execution_attempt_id: str = "",
     lease_epoch: int = 0,
     lease_process: dict | None = None,
+    lease_age_seconds: float = 0.0,
 ) -> tuple[threading.Event, _LeaseHeartbeat]:
     stop_event = threading.Event()
     mode = lease_process.get("mode") if isinstance(lease_process, dict) else None
@@ -283,7 +284,7 @@ def start_lease_heartbeat(
     heartbeat = _LeaseHeartbeat(_HeartbeatLoopContext(
         agent, request_path, request_id, worker_id, attempt_id, epoch, stop_event, interval))
     if mode != "process":
-        heartbeat.start()
+        heartbeat.start(lease_age_seconds)
     return stop_event, heartbeat
 
 
@@ -304,9 +305,10 @@ class _LeaseHeartbeat:
         self._owner_key = Path(home).resolve() if isinstance(home, (str, Path)) else _gateway_root_for_processing_path(context.request_path)
         self._failures = 0
 
-    def start(self) -> None:
+    # 函数用途: 排第一拍；从上一次写下的心跳起算，满一个间隔才续，已经超了就立刻续。
+    def start(self, lease_age_seconds: float = 0.0) -> None:
         with self._gate:
-            self._schedule_locked(self.context.interval)
+            self._schedule_locked(max(0.0, self.context.interval - lease_age_seconds))
 
     def _schedule_locked(self, delay: float) -> None:
         if self.context.stop_event.is_set() or self._done.is_set():

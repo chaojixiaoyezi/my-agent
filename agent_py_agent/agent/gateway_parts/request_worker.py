@@ -142,7 +142,11 @@ from .recovery import (
     gateway_request_attempts,
     gateway_terminal_projection_folder,
 )
-from .request_binding import gateway_turn_transition, record_gateway_request_stage
+from .request_binding import (
+    flush_gateway_request_stages,
+    gateway_turn_transition,
+    note_gateway_request_stage,
+)
 from .request_client import GatewayAskParams as GatewayAskParams
 from .request_client import submit_gateway_ask as submit_gateway_ask
 from .request_context import MANAGED_BUSINESS_INGRESS_KEY
@@ -2559,7 +2563,7 @@ def _process_claimed_slice(agent, paths, processing_path, worker_id, claim, park
                                            actor_target=actor_target)
             return False
 
-        timing = record_gateway_request_stage(processing_path, request_payload, "dispatched_at",
+        timing = note_gateway_request_stage(processing_path, request_payload, "dispatched_at",
             at=float(request_payload.get("lease_started_at") or time.time()))
         context = _ClaimedGatewayRequestContext(
             request_agent, processing_path, request_payload, request_id,
@@ -2857,6 +2861,7 @@ def _execute_claimed_gateway_request_steps(context: _ClaimedGatewayRequestContex
     expected_attempt_id, expected_lease_epoch = expected
 
     def finish(response: dict) -> None:
+        flush_gateway_request_stages(processing_path, request_payload)
         _finish_claimed_gateway_request(
             paths,
             processing_path,
@@ -2868,7 +2873,7 @@ def _execute_claimed_gateway_request_steps(context: _ClaimedGatewayRequestContex
             expected_lease_epoch=expected_lease_epoch,
         )
 
-    timing.update(record_gateway_request_stage(processing_path, request_payload, "owner_agent_ready_at"))
+    timing.update(note_gateway_request_stage(processing_path, request_payload, "owner_agent_ready_at"))
 
     with (request_stage_timing_scope(timing), register_interruptible(conversation_request_interrupt_name(request_id)),
           foreground_activity(),
@@ -3649,7 +3654,7 @@ def _publish_claimed_terminal_projections(paths, request_id, response, *, settle
 
     try:
         append_gateway_history_once(paths, response)
-    except Exception as exc:
+    except recovery.DERIVED_RECORD_ERRORS as exc:
         side_effect_logging._report_gateway_side_effect_error("archive_gateway_history", request_id, exc)
     else:
         try:
@@ -3658,12 +3663,12 @@ def _publish_claimed_terminal_projections(paths, request_id, response, *, settle
                 recovery.mark_gateway_terminal_projection_complete(paths, request_id, response,
                                                                    settlement_pending=settlement_pending)
             return
-        except Exception as exc:
+        except recovery.DERIVED_RECORD_ERRORS as exc:
             # 完成标记只是可重建加速索引，不能因标记写失败反过来把成功回合改成失败；答复投影下面单独再写。
             side_effect_logging._report_gateway_side_effect_error("archive_gateway_terminal_marker", request_id, exc)
     try:
         publish_answer()
-    except Exception as exc:  # noqa: BLE001 canonical 已封口，投影待补交。
+    except recovery.DERIVED_RECORD_ERRORS as exc:
         side_effect_logging._report_gateway_side_effect_error("archive_gateway_chunk_stream", request_id, exc)
 
 

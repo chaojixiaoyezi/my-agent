@@ -2138,6 +2138,14 @@ def set_pending_cas(
     ref = _require_ref(path, families=families)
     if ref.family.scope != "gateway":
         raise ValueError("set_pending_cas is only supported for gateway kept_files")
+    # 先只读看一眼：这一版已经换掉、或者标记本来就是这个值，就不开写事务。
+    with read_connection(ref.root, scope="gateway") as conn:
+        row = conn.execute("SELECT revision, pending FROM kept_files WHERE family=? AND key=?",
+                           (ref.family.name, ref.key)).fetchone()
+    if row is None or expected_revision is not None and row[0] != int(expected_revision):
+        return False
+    if row[1] == int(pending_value):
+        return True
     with transaction(ref.root, scope="gateway", durable=durable) as conn:
         if expected_revision is None:
             cursor = conn.execute(
@@ -2223,29 +2231,24 @@ def delete_older_than(
         _ensure_family_active(item.root, item.family)
     deleted = 0
     last_key = after
-    reached_end = True
-    with transaction(item.root, scope=item.family.scope, durable=durable) as conn:
-        if after:
-            rows = conn.execute(
-                "SELECT key, mtime_ns, pending FROM kept_files WHERE family=? AND key > ? ORDER BY key LIMIT ?",
-                (item.family.name, after, int(limit)),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT key, mtime_ns, pending FROM kept_files WHERE family=? ORDER BY key LIMIT ?",
-                (item.family.name, int(limit)),
-            ).fetchall()
-        reached_end = len(rows) < int(limit)
-        to_delete: list[str] = []
-        for raw_key, mtime_ns, pend in rows:
-            last_key = str(raw_key)
-            if int(pend) == 0 and int(mtime_ns) < int(cutoff_ns):
-                to_delete.append(last_key)
-        if to_delete:
+    # 先只读看一页：没有到期的行就不开写事务，删除时在同一条语句里再核一次时间和待办。
+    with read_connection(item.root, scope=item.family.scope) as conn:
+        rows = conn.execute(
+            "SELECT key, mtime_ns, pending FROM kept_files WHERE family=? AND key > ? ORDER BY key LIMIT ?",
+            (item.family.name, after, int(limit)),
+        ).fetchall()
+    reached_end = len(rows) < int(limit)
+    to_delete: list[str] = []
+    for raw_key, mtime_ns, pend in rows:
+        last_key = str(raw_key)
+        if int(pend) == 0 and int(mtime_ns) < int(cutoff_ns):
+            to_delete.append(last_key)
+    if to_delete:
+        with transaction(item.root, scope=item.family.scope, durable=durable) as conn:
             placeholders = ",".join("?" for _ in to_delete)
             cursor = conn.execute(
-                f"DELETE FROM kept_files WHERE family=? AND key IN ({placeholders}) AND pending=0",
-                (item.family.name, *to_delete),
+                f"DELETE FROM kept_files WHERE family=? AND key IN ({placeholders}) AND pending=0 AND mtime_ns<?",
+                (item.family.name, *to_delete, int(cutoff_ns)),
             )
             deleted = int(cursor.rowcount or 0)
             if deleted:

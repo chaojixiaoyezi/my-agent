@@ -9164,6 +9164,11 @@ class _GatewayOrphanReconciler:
         # 只为在册 owner 记最近见到的持久 seq；退役时按它 CAS 删行，表随在册集合有界。
         self._journal_seq: dict[tuple[str, str, str], int] = {}
         self._base_seq = 0
+        # 已证实空闲、等着一起删的标记（编号 → 见过的 seq）；一个间隔至多删一批，其间又有变化的所有者先撤回。
+        self._settled_marks: dict[str, int] = {}
+        self._clear_marks_at = 0.0
+        if self._root is not None:
+            orphan_changes.follow(self._root)
         self._change_cursor = orphan_changes.cursor()
         self._bootstrap = True
         self._backfill = True
@@ -9215,6 +9220,7 @@ class _GatewayOrphanReconciler:
         current = time.monotonic() if now is None else float(now)
         self._collect_finished_sweeps()
         self._accept_changes(current)
+        self._clear_settled_marks(current)
         self._submit_base_sweep(current)
         self._submit_owner_sweeps(current)
 
@@ -9234,7 +9240,7 @@ class _GatewayOrphanReconciler:
             if not isinstance(report, dict) or report.get("orphan_idle") is not True:
                 self._base_pending = True
             elif not self._base_pending and self._base_seq:
-                self._clear_journal("local/main", self._base_seq)
+                self._settled_marks["local/main"] = self._base_seq
                 self._base_seq = 0
         del future  # 异常回溯可留下收割帧；不在这里持有 Future。
         for key in list(self._owner_inflight):
@@ -9272,7 +9278,7 @@ class _GatewayOrphanReconciler:
                 self._idle_until.popitem(last=False)
             seq = self._journal_seq.pop(key, 0)
             if seq:
-                self._clear_journal(self._owner_ref(key), seq)
+                self._settled_marks[self._owner_ref(key)] = seq
         else:
             self._enqueue_owner(key)
 
@@ -9289,9 +9295,16 @@ class _GatewayOrphanReconciler:
             return f"local/{owner_id}"
         return f"providers/{provider}/{'groups' if kind == 'group' else 'users'}/{owner_id}"
 
-    def _clear_journal(self, ref, seq):
+    def _clear_settled_marks(self, now):
+        if not self._settled_marks or now < self._clear_marks_at:
+            return
+        self._clear_marks_at = now + self.interval
+        free = orphan_changes.release(self._root, self._settled_marks, self._change_cursor)
+        marks = [(ref, self._settled_marks.pop(ref)) for ref in sorted(free)]
+        if not marks:
+            return
         try:
-            self._journal.clear(ref, seq)
+            self._journal.clear(marks)
         except (sqlite3.Error, OSError) as exc:
             # 行留在盘上：下次启动按启动候选先探测一次，不丢义务。
             _print_gateway_loop_error("gateway_orphan_reconcile.journal_clear", "orphan-reconcile", exc)
@@ -9352,6 +9365,9 @@ class _GatewayOrphanReconciler:
         self._watched[key] = owner
         # 刚结清的旧代冷却不能挡住新提交。未结或仍在途的扫描仍按原周期、原单飞推进。
         previous = self._idle_until.pop(key, 0.0)
+        settled = self._settled_marks.pop(self._owner_ref(key), 0)
+        if settled:
+            self._journal_seq[key] = settled
         self._owner_next_at[key] = 0.0 if changed else previous
         self._enqueue_owner(key, probe=not changed)
         return True
@@ -9369,7 +9385,7 @@ class _GatewayOrphanReconciler:
             if changed and not self._base_pending and self._base_inflight is None:
                 self._base_next_at = 0.0
             self._base_pending = True
-            self._base_seq = max(self._base_seq, seq)
+            self._base_seq = max(self._base_seq, seq, self._settled_marks.pop(ref, 0))
             return True
         # 在途扫描可能早于这条标记背后的提交开始，不能凭它证实空闲：按变化处理，收割后再扫一次。
         if not self._watch(owner, changed=changed or key in self._owner_inflight):
@@ -9384,7 +9400,9 @@ class _GatewayOrphanReconciler:
         # 快路径：本进程提交提示。环被覆盖也不补查，持久标记仍在盘上。
         end = orphan_changes.cursor()
         while self._change_cursor < end:
-            cursor, refs, _lost = orphan_changes.read(self._change_cursor)
+            cursor, refs, lost = orphan_changes.read(self._change_cursor)
+            if lost:  # 环里被覆盖的变化只可能属于还有标记的所有者（没有标记的都已落盘），全部当作有变化。
+                refs = (*orphan_changes.marked(self._root), *refs)
             for root, ref in dict.fromkeys(refs):
                 if root == self._root:
                     self._note_owner_ref(ref, changed=True)
@@ -9607,6 +9625,8 @@ class _GatewayOrphanReconciler:
     # LLM: Gateway后台维护；沿原owner实例、配额、停机与future生命周期，不建立第二任务账，联测维护拍。
     # 函数用途: 关闭维护执行器并回收其资源，不把未完成工作伪装成完成。
     def _shutdown_executors(self) -> None:
+        if getattr(self, "_root", None) is not None:
+            orphan_changes.unfollow(self._root)
         journal = getattr(self, "_journal", None)
         if journal is not None:
             journal.close()

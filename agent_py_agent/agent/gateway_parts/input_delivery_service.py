@@ -24,6 +24,7 @@ from collections.abc import Callable
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
@@ -532,25 +533,31 @@ def queue_gateway_input_locked(
 ) -> tuple[GatewayInputReceipt, bool]:
     if receipt.state == "consumed":
         return receipt, False
-    created = _materialize_prepared_request_locked(paths, receipt)
-    _record_input_submission_outcome(receipt.request_id, "action_committed")
     updated = replace(
         receipt,
         state="queued",
         updated_at=time.time(),
         reconcile_error={},
     )
-    # 规范请求已经可靠写入或核实存在，回执提交获得独立的短时窗口。
-    with gateway_post_action_commit_scope(action_committed=True) as budget:
-        deadline = budget.post_action_commit_deadline if budget is not None else None
-        try:
-            write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), updated.to_dict(),
-                                   durability="admission", deadline=deadline)
-        except BlockingIOError as exc:
-            if (not isinstance(exc, GatewayLockDeadlineExpired) and exc.errno is None
-                    and deadline is not None and time.monotonic() >= deadline):
-                raise GatewayLockDeadlineExpired() from exc
-            raise
+
+    def write_queued_receipt() -> None:
+        # 请求真正提交之后才算“动作已发生”；和请求同一笔提交时，等那一笔成功。
+        kept_files.after_commit(paths.root, partial(_record_input_submission_outcome, receipt.request_id, "action_committed"))
+        # 规范请求已经可靠写入或核实存在，回执提交获得独立的短时窗口。
+        with gateway_post_action_commit_scope(action_committed=True) as budget:
+            deadline = budget.post_action_commit_deadline if budget is not None else None
+            try:
+                write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), updated.to_dict(),
+                                       durability="admission", deadline=deadline)
+            except BlockingIOError as exc:
+                if (not isinstance(exc, GatewayLockDeadlineExpired) and exc.errno is None
+                        and deadline is not None and time.monotonic() >= deadline):
+                    raise GatewayLockDeadlineExpired() from exc
+                raise
+
+    created = _materialize_prepared_request_locked(paths, receipt, in_same_commit=write_queued_receipt)
+    if not created:
+        write_queued_receipt()
     return updated, created
 
 
@@ -947,7 +954,12 @@ def _settle_terminal_queued_input(paths: GatewayPaths, receipt: GatewayInputRece
         updated = replace(receipt, state="consumed", updated_at=time.time(), reconcile_error={})
         _commit_consumed_input_locked(paths, updated)
         return "consumed"
-    _write_terminal_unknown(paths, receipt, None)
+    # 调用方持着入口锁，已核实终态在、热区空：这正是 _is_settled_terminal_unknown 的结清条件，写下这一版的同时就确认。
+    with kept_files.one_commit(paths.root):
+        _write_terminal_unknown(paths, receipt, None)
+        written = gateway_input_receipt_path(paths, receipt.request_id)
+        if kept_files.active_ref(written) is not None:
+            kept_files.set_pending_cas(written, 0)
     return "terminal_unknown"
 
 
@@ -1499,6 +1511,10 @@ def _ack_reconciled_receipt(paths: GatewayPaths, agent: object, path: Path, *, c
     version = dict(captured[1]).get(path.stem)
     if version is None:
         return
+    if kept_files.active_ref(path) is not None:
+        observed, missing = _receipt_stat(path)
+        if not missing and observed is not None and observed.st_ino != version:
+            return  # 领取之后已经写了新的一版：没结清的由新版自己的待办再领，结清的写下时就已确认。
     if not consumed_only:
         # queued 回执永远不会被确认；指纹未变的已物化 queued 回执直接返回，不再加锁重读与重算摘要。
         try:
@@ -2046,12 +2062,12 @@ def _turn_input_request_ids(paths: GatewayPaths, target_turn_id: str, summary: d
 def _materialize_prepared_request_locked(
     paths: GatewayPaths,
     receipt: GatewayInputReceipt,
+    *,
+    in_same_commit: Callable[[], None] | None = None,
 ) -> bool:
     _validate_prepared_request(receipt)
     archive_deadline = _admission_archive_wait_deadline()
     archive_options = {} if archive_deadline is None else {"archive_wait_deadline": archive_deadline}
-    from ..user_space import kept_files
-
     for folder in (paths.inbox, paths.processing, paths.terminal):
         candidate = folder / f"{receipt.request_id}.json"
         # 终态未知上报原物化失败，不能越过封存终态重新创建 inbox。
@@ -2082,7 +2098,10 @@ def _materialize_prepared_request_locked(
             "gateway terminal projection exists without canonical authority"
         )
     target = paths.inbox / f"{receipt.request_id}.json"
-    write_json_file_atomic(target, receipt.prepared_request, durability="state")
+    with kept_files.one_commit(paths.root):
+        write_json_file_atomic(target, receipt.prepared_request, durability="state")
+        if in_same_commit is not None:
+            in_same_commit()
     if receipt.state != "pending":
         from .inbox_fairness import track_gateway_inbox_requeue
 

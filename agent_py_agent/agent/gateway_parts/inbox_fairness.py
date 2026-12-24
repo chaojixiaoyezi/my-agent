@@ -425,8 +425,7 @@ def _forbidden_kept(policy, conn: sqlite3.Connection, owner: str, size: int):
     return None
 
 
-def _admit_kept(paths, policy, request_id: str, owner: str, size: int, source: str) -> str:
-    ticket = uuid.uuid4().hex
+def _admit_kept(paths, policy, request_id: str, owner: str, size: int, source: str) -> None:
     with kept_files.transaction(paths.root, scope="gateway", durable=True) as conn:
         prior = conn.execute(
             "SELECT owner_key, bytes, source FROM gateway_inbox_reservations WHERE request_id=?",
@@ -441,7 +440,7 @@ def _admit_kept(paths, policy, request_id: str, owner: str, size: int, source: s
                     "UPDATE gateway_inbox_reservations SET created_at=? WHERE request_id=?",
                     (time.time(), request_id),
                 )
-                return ticket
+                return
             if _reservation_has_authority(paths, request_id, source):
                 raise DataCorruptionError("gateway inbox reservation payload size mismatch")
             conn.execute("DELETE FROM gateway_inbox_reservations WHERE request_id=?", (request_id,))
@@ -452,12 +451,9 @@ def _admit_kept(paths, policy, request_id: str, owner: str, size: int, source: s
             "INSERT INTO gateway_inbox_reservations (request_id, owner_key, source, created_at, bytes) VALUES (?, ?, ?, ?, ?)",
             (request_id, owner, source, time.time(), size),
         )
-    return ticket
 
 
 def _admit(paths, policy, request_id, owner, size, source):
-    if kept_files.is_enabled(paths.root, scope="gateway"):
-        return _admit_kept(paths, policy, request_id, owner, size, source)
     pid = os.getpid()
     with _PROCESS_IDENTITY_LOCK:
         started = _identity(pid)
@@ -1026,6 +1022,37 @@ def _finish_hints(paths, page, due, retire, defer, interrupted=None):
             del _RETURN_HINTS[paths.root]
 
 
+# LLM: 预约和调用方在 yield 里写的原件（请求或输入回执）同一笔提交：写不成就整笔退回，没有要另外撤的预约。
+#   拒绝发生在 yield 之前；清掉到期预约后只再试一次。yield 里的错误原样抛出，结果按未确认处理，由原回执对账。
+def _reserve_with_original(paths, policy, request_id, owner, size, source):
+    admitted = False
+    for last in (False, True):
+        try:
+            with kept_files.transaction(paths.root, scope="gateway", durable=True):
+                _admit_kept(paths, policy, request_id, owner, size, source)
+                admitted = True
+                yield
+            return
+        except GatewayInboxRefused as refusal:
+            if admitted or last or not refusal.retryable:
+                raise
+            try:
+                freed = _reap(paths)
+            except (sqlite3.Error, OSError, ValueError) as exc:
+                raise _admission_failure(exc) from exc
+            if not freed:
+                raise
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            if admitted:
+                raise
+            raise _admission_failure(exc) from exc
+
+
+def _admission_failure(exc):
+    _, busy = _ledger_failure_details(exc)
+    return GatewayInboxRefused("GATEWAY_INBOX_ADMISSION_BUSY" if busy else "GATEWAY_INBOX_ADMISSION_UNAVAILABLE")
+
+
 @contextmanager
 def reserve_gateway_inbox(paths: GatewayPaths, payload: dict, *, source: str):
     """先预约再首次持久化。回执修复及已接受的重放不调用该入口。"""
@@ -1041,6 +1068,9 @@ def reserve_gateway_inbox(paths: GatewayPaths, payload: dict, *, source: str):
     if size > GATEWAY_INTAKE_MAX_BYTES:
         raise GatewayInboxRefused("GATEWAY_INBOX_PAYLOAD_TOO_LARGE", bound="request_bytes",
                                   limit=GATEWAY_INTAKE_MAX_BYTES, requested=size)
+    if kept_files.is_enabled(paths.root, scope="gateway"):
+        yield from _reserve_with_original(paths, policy, request_id, owner, size, source)
+        return
     try:
         try:
             ticket = _admit(paths, policy, request_id, owner, size, source)
@@ -1049,9 +1079,7 @@ def reserve_gateway_inbox(paths: GatewayPaths, payload: dict, *, source: str):
                 raise
             ticket = _admit(paths, policy, request_id, owner, size, source)
     except (sqlite3.Error, OSError, ValueError) as exc:
-        _, busy = _ledger_failure_details(exc)
-        code = "GATEWAY_INBOX_ADMISSION_BUSY" if busy else "GATEWAY_INBOX_ADMISSION_UNAVAILABLE"
-        raise GatewayInboxRefused(code) from exc
+        raise _admission_failure(exc) from exc
     try:
         yield
     except BaseException:

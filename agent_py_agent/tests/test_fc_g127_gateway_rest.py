@@ -88,7 +88,7 @@ def test_all_three_stores_zero_new_files_and_locks_on_hot_writes(tmp_path: Path)
     _note_orphan_journal(home_root, "feishu/users/u_hot_1")
     rows = reader.read(0)
     assert rows and rows[-1][0] == "feishu/users/u_hot_1"
-    reader.clear(rows[-1][0], rows[-1][1])
+    reader.clear([tuple(rows[-1])])
 
     counts_view.maintain(limit=4)
 

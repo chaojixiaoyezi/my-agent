@@ -33,6 +33,7 @@ from ..conversation.background_shutdown import (
 )
 from ..conversation.task_run_closeout import settle_terminal_task_run
 from ..model_request_selection import first_model_checkpoint
+from ..owner_activity_index import orphan_changes
 from ..runtime_context import (
     RunScopeBinding,
     RuntimeStepScope,
@@ -1058,8 +1059,10 @@ def _bind_main_agent_turn_params(
         link = loader(task_id) if task_id and callable(loader) else None
         if link is not None and getattr(link, "status", "") in {"interrupted", "cancelled"}:
             raise InterruptedError("当前任务已停止，未创建新执行轮")
-        bound = (_bind_main_agent_authority(agent, params, _task_guard_held=True)
-                 if task_id and callable(guard) else _bind_main_agent_authority(agent, params))
+        # 新开的运行要留下的未结标记，由写执行绑定的那一笔一起带走。
+        with orphan_changes.in_hand():
+            bound = (_bind_main_agent_authority(agent, params, _task_guard_held=True)
+                     if task_id and callable(guard) else _bind_main_agent_authority(agent, params))
         try:
             bound = _restore_business_execution_context(agent, bound)
             return attach_run_task_workspace_context(agent, bound, user_prompt)

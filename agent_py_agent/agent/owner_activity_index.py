@@ -138,24 +138,30 @@ def _orphan_writer(path, *, install):
             yield conn
 
 
+def _write_orphan_marks(gw_root, refs) -> None:
+    """把未结标记写进网关库；调用方已经开着这个库的写事务时，跟着那一笔一起提交。"""
+    from .user_space import kept_files
+
+    with kept_files.transaction(gw_root, scope="gateway", durable=False) as conn:
+        _ensure_gw_orphan_schema(conn, gw_root)
+        for ref in refs:
+            conn.execute(
+                "INSERT INTO gw_orphan_meta(id, seq) VALUES(1, 1) "
+                "ON CONFLICT(id) DO UPDATE SET seq=seq+1"
+            )
+            conn.execute(
+                "INSERT INTO gw_orphan_changes(owner_ref, seq) "
+                "VALUES(?, (SELECT seq FROM gw_orphan_meta WHERE id=1)) "
+                "ON CONFLICT(owner_ref) DO UPDATE SET seq=excluded.seq",
+                (ref,),
+            )
+
+
 def _note_orphan_journal(root, ref) -> bool:
     gw_root = _gateway_root_for_home(root)
     if gw_root is not None:
-        from .user_space import kept_files
-
         try:
-            with kept_files.transaction(gw_root, scope="gateway", durable=False) as conn:
-                _ensure_gw_orphan_schema(conn, gw_root)
-                conn.execute(
-                    "INSERT INTO gw_orphan_meta(id, seq) VALUES(1, 1) "
-                    "ON CONFLICT(id) DO UPDATE SET seq=seq+1"
-                )
-                conn.execute(
-                    "INSERT INTO gw_orphan_changes(owner_ref, seq) "
-                    "VALUES(?, (SELECT seq FROM gw_orphan_meta WHERE id=1)) "
-                    "ON CONFLICT(owner_ref) DO UPDATE SET seq=excluded.seq",
-                    (ref,),
-                )
+            _write_orphan_marks(gw_root, (ref,))
             return True
         except (sqlite3.Error, OSError):
             with _REVISION_LOCK:
@@ -251,19 +257,19 @@ class OrphanJournalReader:
             self.close()
             raise
 
-    def clear(self, ref: str, seq: int) -> None:
-        """只删读者见过的那一版；写者其后覆盖的更新 seq 保留。"""
+    def clear(self, marks) -> None:
+        """一笔删掉一批 (编号, seq)；只删读者见过的那一版，写者其后覆盖的更新 seq 保留。"""
         if self._gateway_root is not None:
             from .user_space import kept_files
 
             self._ensure_gw_ready()
             with kept_files.transaction(self._gateway_root, scope="gateway", durable=False) as conn:
-                conn.execute("DELETE FROM gw_orphan_changes WHERE owner_ref=? AND seq<=?", (ref, seq))
+                conn.executemany("DELETE FROM gw_orphan_changes WHERE owner_ref=? AND seq<=?", marks)
             return
         conn = self._connection()
         try:
             with conn:
-                conn.execute("DELETE FROM orphan_changes WHERE owner_ref=? AND seq<=?", (ref, seq))
+                conn.executemany("DELETE FROM orphan_changes WHERE owner_ref=? AND seq<=?", marks)
         except sqlite3.Error:
             self.close()
             raise
@@ -274,6 +280,9 @@ class OrphanJournalReader:
             conn.close()
 
 
+# LLM: 盘上的标记只管两件事：别的进程里的读者看得到，重启后知道先查谁。读者就在本进程时（网关的孤儿核对），行还在就够了，
+#   后来的变化只走内存环；读者证实空闲、又没有还没读到的变化，才先放掉标记再删行，所以跳过落盘不会漏掉新开的运行。
+#   没有读者的进程（命令行、子代理）每次都落盘。环被覆盖时，读者把还有标记的所有者全部当作有变化。
 class OrphanChanges:
     """按提交顺序只记 (根, owner 编号)；读者各持游标。持久日志先写，跨进程与重启都能看到。"""
 
@@ -282,6 +291,22 @@ class OrphanChanges:
     def __init__(self):
         self._sequence = 0
         self._ring: list[tuple[Path, str]] = []
+        self._followed: set[Path] = set()
+        self._marked: set[tuple[Path, str]] = set()
+        self._hand = threading.local()
+
+    def follow(self, root: Path) -> None:
+        with _REVISION_LOCK:
+            self._followed.add(root)
+
+    def unfollow(self, root: Path) -> None:
+        with _REVISION_LOCK:
+            self._followed.discard(root)
+            self._marked = {located for located in self._marked if located[0] != root}
+
+    def marked(self, root: Path) -> tuple[tuple[Path, str], ...]:
+        with _REVISION_LOCK:
+            return tuple(located for located in self._marked if located[0] == root)
 
     def note(self, home):
         if not home:
@@ -289,14 +314,70 @@ class OrphanChanges:
         located = orphan_owner_ref(home)
         if located is None:
             return
-        _note_orphan_journal(*located)
         # 旧修订锁只保护内存槽位。路径解析和存储操作全部在锁外。
         with _REVISION_LOCK:
-            if len(self._ring) < self.capacity:
-                self._ring.append(located)
-            else:
-                self._ring[self._sequence % self.capacity] = located
-            self._sequence += 1
+            if located in self._marked:
+                self._append_locked(located)
+                return
+        in_hand = getattr(self._hand, "notes", None)
+        if in_hand is not None:
+            in_hand.append(located)
+            return
+        self._publish((located,), written=_note_orphan_journal(*located))
+
+    def _append_locked(self, located) -> None:
+        if len(self._ring) < self.capacity:
+            self._ring.append(located)
+        else:
+            self._ring[self._sequence % self.capacity] = located
+        self._sequence += 1
+
+    def _publish(self, changes, *, written) -> None:
+        with _REVISION_LOCK:
+            for located in changes:
+                if written and located[0] in self._followed:
+                    self._marked.add(located)
+                self._append_locked(located)
+
+    @contextmanager
+    def in_hand(self):
+        """本线程新开的运行先记在手里，由紧接着的网关绑定那一笔带走；离开时还没带走的单独写。"""
+        outer = getattr(self._hand, "notes", None)
+        self._hand.notes = notes = []
+        try:
+            yield
+        finally:
+            self._hand.notes = outer
+            for located in dict.fromkeys(notes):
+                self._publish((located,), written=_note_orphan_journal(*located))
+
+    def join_commit(self, gateway_root: Path) -> None:
+        """把手里的标记写进本线程正开着的网关写事务，提交成功才算数。"""
+        from .user_space import kept_files
+
+        notes = getattr(self._hand, "notes", None)
+        if not notes or not kept_files.is_enabled(gateway_root, scope="gateway"):
+            return
+        real_root = Path(os.path.realpath(gateway_root))
+        carried = [located for located in dict.fromkeys(notes) if _gateway_root_for_home(located[0]) == real_root]
+
+        def committed():
+            notes[:] = [located for located in notes if located not in carried]
+            self._publish(carried, written=True)
+
+        if carried:
+            _write_orphan_marks(gateway_root, [ref for _, ref in carried])
+            kept_files.after_commit(gateway_root, committed, scope="gateway")
+
+    def release(self, root: Path, refs, after: int) -> set[str]:
+        """读者要删这些行：只放掉没有新变化的，返回可以删的编号。环被覆盖时一个都不放。"""
+        with _REVISION_LOCK:
+            if self._sequence - after > len(self._ring):
+                return set()
+            unseen = {self._ring[i % self.capacity] for i in range(after, self._sequence)}
+            free = {ref for ref in refs if (root, ref) not in unseen}
+            self._marked -= {(root, ref) for ref in free}
+            return free
 
     def cursor(self):
         with _REVISION_LOCK:

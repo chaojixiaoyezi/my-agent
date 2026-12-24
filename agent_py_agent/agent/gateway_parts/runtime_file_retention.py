@@ -911,6 +911,18 @@ def _set_aside_damaged_segment_index(paths, index, error, *, force: bool = False
     return True
 
 
+# LLM: 共享库的连接默认给 sqlite3.Row：它和元组比较永远不等，也写不进 JSON。续点、定位器都按元组比对和保存。
+# 类用途: 让终态段索引的查询一律返回普通元组。
+class _PlainRows:
+    def __init__(self, conn: sqlite3.Connection):
+        self._conn = conn
+
+    def execute(self, sql: str, params=()):
+        cursor = self._conn.cursor()
+        cursor.row_factory = None
+        return cursor.execute(sql, params)
+
+
 class _GatewaySegHandle:
     """将终态段索引的短写事务与池化读连接委托给 gateway_state.sqlite3。"""
 
@@ -934,11 +946,11 @@ class _GatewaySegHandle:
 
     def execute(self, sql: str, params=()):
         if self._active_conn is not None:
-            return self._active_conn.execute(sql, params)
+            return _PlainRows(self._active_conn).execute(sql, params)
         from ..user_space import kept_files
 
         with kept_files._borrow_read_connection(self._root, "gateway") as conn:
-            return _MaterializedCursor(conn.execute(sql, params).fetchall())
+            return _MaterializedCursor(_PlainRows(conn).execute(sql, params).fetchall())
 
     def executemany(self, sql: str, seq):
         if self._active_conn is not None:
@@ -1114,14 +1126,14 @@ def _segment_index(paths, *, write=False, deadline=None, wait_for_index: bool = 
                 else:
                     need_rebuild = False
                 if not need_rebuild:
-                    yield db
+                    yield _PlainRows(db)
                     check_io_deadline(deadline)
                     return
             with _terminal_loose_roots_lock:
                 _GW_SEG_READY_ROOTS.discard(Path(os.path.realpath(paths.root)))
             _ensure_gw_seg_ready(paths)
             with kept_files._borrow_read_connection(paths.root, "gateway") as db:
-                yield db
+                yield _PlainRows(db)
         except sqlite3.Error as exc:
             if (exc.sqlite_errorcode & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
                 raise BlockingIOError("gateway_terminal_segment_index_busy") from exc

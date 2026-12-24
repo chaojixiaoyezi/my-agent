@@ -38,7 +38,7 @@ def _fixture(tmp_path, monkeypatch, count=1, extra=()):
         manager = NS(
             workspace=home / "subagents",
             runtime_db=NS(has_orphan_obligations=lambda: identity in unresolved),
-            persistence=NS(run_index=NS(recovery_page=lambda **_: NS(
+            persistence=NS(workspace_has_no_subagents=lambda verify_disk: False, run_index=NS(recovery_page=lambda **_: NS(
                 run_ids=(), pending_ids=(), after="", complete=True))),
             list_current_runs_report=lambda **_: NS(runs=[], load_errors=[], pending_ids=[], complete=True),
         )
@@ -688,7 +688,9 @@ def test_mark_first_read_while_owner_sweep_in_flight_needs_one_more_sweep(tmp_pa
     assert f.loop._journal.read(0) == [(ref, 1)]
     f.tick(121)  # t=0 那次只是启动探测；这次是完整巡检，之后才退役删行。
     assert [at for at, key in f.calls if key == owner] == [121]
-    assert not f.loop._watched and f.loop._journal.read(0) == []
+    assert not f.loop._watched
+    f.tick(122)  # 证实空闲的标记攒成一批，下一拍一起删。
+    assert f.loop._journal.read(0) == []
 
 
 @pytest.mark.parametrize("identity", [
