@@ -680,7 +680,12 @@ class GatewayHistoryIndex:
         )
         try:
             info = os.fstat(descriptor)
-            if (f"{info.st_dev}:{info.st_ino}" != identity or info.st_dev != observations[-1][0]
+            allowed_devs = {observations[-1][0]}
+            try:
+                allowed_devs.add(self.path.lstat().st_dev)
+            except OSError:
+                pass
+            if (f"{info.st_dev}:{info.st_ino}" != identity or info.st_dev not in allowed_devs
                     or info.st_size != size or info.st_mtime_ns != stamp):
                 return ""
             raw = os.pread(descriptor, prefix_size, 0) if prefix_size else b""
