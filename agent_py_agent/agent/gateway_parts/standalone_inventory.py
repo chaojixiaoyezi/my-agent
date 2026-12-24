@@ -710,6 +710,8 @@ def prepare_standalone_read_facilities(home):
 # LLM: 首末采样比较整个返回值；只在原正常stop持锁上下文先清老孤儿，随后重采，迁移/预检不删除。
 # 函数用途: 汇总单进程原来源及版本说明；不写DB/redo/日志，不建立新业务账或移动历史文件。
 def standalone_inventory(home: Path, config, paths, *, check_launcher=True):
+    from ..user_space import kept_files
+
     namespaces, files, databases = {}, {}, {}
     owners = _owners(home, namespaces)
     if not check_launcher and _normal_stop_cleanup(paths):
@@ -723,9 +725,11 @@ def standalone_inventory(home: Path, config, paths, *, check_launcher=True):
             _reject("owner_home_missing", owner.owner_id)
         runtime = runtime_responsibility_snapshot(owner)
         databases[owner.owner_id] = runtime["digest"]
-        for root in _native_store_roots(owner):
-            _native_sources(home, owner, runtime, namespaces, files, check_launcher, root=root)
-        for root in _conversation_roots(home, owner, config, namespaces):
-            _conversation_sources(home, owner, root, runtime, namespaces, files)
+        # 只读着看：可写的连接一关就把 WAL 和 -shm 收掉，后面那次复读便没有读设施可用。
+        with kept_files.readonly_probe_scope(owner.home_dir, scope="user"):
+            for root in _native_store_roots(owner):
+                _native_sources(home, owner, runtime, namespaces, files, check_launcher, root=root)
+            for root in _conversation_roots(home, owner, config, namespaces):
+                _conversation_sources(home, owner, root, runtime, namespaces, files)
     return {"namespaces": namespaces, "files": files, "databases": databases, "diagnostics": report,
             "owners": [asdict(owner.identity) for owner in owners]}

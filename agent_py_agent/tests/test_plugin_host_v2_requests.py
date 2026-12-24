@@ -1,6 +1,7 @@
 # LLM: B2回归守住原账本、最小权限及不夸大执行结果；不把替身环境当完整接线。
 # 模块用途: 验证插件请求、取消和流的公开合同。
 import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 
 import pytest
@@ -386,7 +387,9 @@ def test_request_reader_rechecks_confirmation_when_terminal_is_sealed_mid_read(t
             if seal_calls:
                 return
             seal_calls += 1
-            result = seal_gateway_receipts_slice(paths, before=100, max_entries=4, max_ms=1000)
+            # 封存在它自己的车道里做，不会和读请求同在一条线程。
+            with ThreadPoolExecutor(1) as lane:
+                result = lane.submit(seal_gateway_receipts_slice, paths, before=100, max_entries=4, max_ms=1000).result()
             assert result["sealed_requests"] == 1 and result["errors"] == []
             assert not target.exists()
 
@@ -431,7 +434,14 @@ def test_request_reader_preserves_archive_coverage_error_without_rebuild(request
     assert facts["state"] == "succeeded"  # 已封存规范终态优先于残留热片。
     drop_kept(paths.processing / target.name)
     (paths.root / "archive" / "receipts-index.sqlite3").unlink()
-    kept_files.close_connections(paths.root)
+    # 位置已经并进网关库，原来的位置库没了照样查得到。
+    kept_files.close_connections()
+    assert read_request_facts(paths, payload["id"], expected_owner=owner, installation_ref="install-one")["state"] == "succeeded"
+    # 并进来的那一份也没有时，报出原来的覆盖错误，只读查询不去重建。
+    with kept_files.transaction(paths.root) as db:
+        db.execute("DELETE FROM gw_seg_receipts")
+        db.execute("DELETE FROM gw_seg_receipts_source")
+    kept_files.close_connections()
     before = {str(path.relative_to(paths.root)): path.read_bytes() for path in paths.root.rglob("*") if path.is_file()}
     with pytest.raises(HostAPIError) as caught:
         read_request_facts(paths, payload["id"], expected_owner=owner, installation_ref="install-one")

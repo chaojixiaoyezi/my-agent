@@ -25,6 +25,9 @@ from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolv
 from agent_py_agent.tests._sqlite_lock_probe import sqlite_lock_holders
 from agent_py_agent.tests.test_gateway_standalone_migration import stopped_home
 
+# 这里看的是库文件旁边的 -wal 和 -shm；测试视图列目录时会开关一次库，把它们收掉。
+KEPT_VIEW = False
+
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX record lock 的关闭语义")
 
 

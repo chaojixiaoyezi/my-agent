@@ -503,6 +503,7 @@ def _open_readonly_probe_conn(probe: _ReadonlyProbeState) -> sqlite3.Connection 
     try:
         info = os.lstat(probe.db_path)
     except FileNotFoundError:  # absent: cold owner has no runtime.db on disk yet
+        probe.attempted = False  # 库可能就在这次看的中途建好，下一次问要重新看
         return None
     except OSError as exc:
         probe.error = exc
