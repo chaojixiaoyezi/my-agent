@@ -247,6 +247,13 @@ def jsonl_error(
 LEDGER_ARCHIVE_DIR = ".ledger_archive"
 
 
+class LedgerArchiveConflict(DataCorruptionError):
+    def __init__(self, source: Path, cause: OSError):
+        self.count = 1
+        self.reason = type(cause).__name__
+        super().__init__(f"ledger_archive_conflict type={self.reason} count={self.count}: {source}")
+
+
 def publish_ledger_copy(dest: Path, body: bytes) -> None:
     """先落稳再无覆盖地发表；已有不同内容时让调用方保留两份。"""
     from ..user_space import kept_files
@@ -281,10 +288,7 @@ def archive_ledger_file(src: Path, archive_dir: Path) -> bool:
                 publish_ledger_copy(archive_dir / src.name, raw)
                 kept_files.remove(src)
             except (FileExistsError, BlockingIOError) as exc:
-                logging.getLogger(__name__).warning(
-                    "LEDGER_ARCHIVE_CONFLICT type=%s count=1 source=%s", type(exc).__name__, src,
-                )
-                return False
+                raise LedgerArchiveConflict(src, exc) from exc
         return True
     try:
         archive_dir.mkdir(parents=True, exist_ok=True)

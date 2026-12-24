@@ -17,12 +17,12 @@ from agent_py_agent.agent.conversation.observation_index import (
     export_observations_to_files,
 )
 from agent_py_agent.agent.conversation.store import ConversationStore
-from agent_py_agent.agent.conversation.store_io import archive_ledger_file
+from agent_py_agent.agent.conversation.store_io import LedgerArchiveConflict, archive_ledger_file
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.kept_helpers import kept_bytes, kept_exists, put_kept
 
 
-def test_archive_keeps_both_different_records_then_retires_identical_copy(tmp_path, caplog):
+def test_archive_keeps_both_different_records_then_retires_identical_copy(tmp_path):
     owner = tmp_path / "home/owners/local/alice"
     src = owner / "conversations/channel_bindings.json"
     archive = src.parent / "archive"
@@ -32,8 +32,8 @@ def test_archive_keeps_both_different_records_then_retires_identical_copy(tmp_pa
         try:
             put_kept(src, b"new")
             dest.write_bytes(b"earlier archive")
-            assert not archive_ledger_file(src, archive)
-            assert "FileExistsError count=1" in caplog.text
+            with pytest.raises(LedgerArchiveConflict, match="type=FileExistsError count=1"):
+                archive_ledger_file(src, archive)
             assert kept_bytes(src) == b"new" and dest.read_bytes() == b"earlier archive"
             dest.unlink()
             assert archive_ledger_file(src, archive)
