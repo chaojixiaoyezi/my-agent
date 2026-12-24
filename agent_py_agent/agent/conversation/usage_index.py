@@ -272,7 +272,7 @@ def _iter_validated_stem_rows(
                 prev_raw = raw
 
                 if not raw.strip():
-                    pending_raw_rows.append((row_offset, -1, raw, None))
+                    pending_raw_rows.append((row_offset, -1 if seg_entry is not None else 1, raw, None))
                     continue
 
                 parsed: dict[str, Any] | None = None
@@ -354,7 +354,7 @@ def _iter_validated_stem_rows(
                     space=space,
                     thread_id=final_thread_id,
                     byte_offset=row_offset,
-                    event_id=f"__corrupt__:{row_offset}",
+                    event_id=f"__corrupt__:{row_offset}:{hashlib.sha256(raw).hexdigest()}",
                     scope_key="",
                     created_at=0.0,
                     row_kind=1,
@@ -731,7 +731,10 @@ def collect_events_report_from_db(
                 for _offset, row_kind, raw_blob in rows:
                     line_no += 1
                     raw = bytes(raw_blob)
-                    if int(row_kind) == -1 or not raw.strip():
+                    if int(row_kind) == -1:
+                        continue
+                    if int(row_kind) == 1 and not raw.strip():
+                        errors.append(jsonl_error(ValueError("blank model usage row"), "conversation.model_usage", path=ledger_path))
                         continue
                     row_dict, err = json_row(
                         raw.decode("utf-8", errors="replace"),

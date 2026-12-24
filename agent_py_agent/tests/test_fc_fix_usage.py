@@ -91,3 +91,24 @@ def test_legacy_usage_retires_only_after_outer_commit(usage):
     assert source.read_bytes() == body
     assert store.summary("first")["event_count"] == 1
     assert not source.exists()
+
+
+def test_reappeared_hot_tail_keeps_bad_and_blank_bytes_once(usage):
+    from agent_py_agent.agent.conversation.store_usage import _thread_model_usage_event
+    from agent_py_agent.agent.conversation.usage_index import serialize_usage_event_line
+
+    store, owner = usage
+    original = store.append_once(request("first", 1))
+    restored = serialize_usage_event_line(original) + b'{unfinished\n\t \n'
+    source = store._path("first")
+    for _ in range(2):
+        source.write_bytes(restored)
+        kept_files.close_connections(owner, scope="user")
+        events, errors = store.events_report("first")
+        assert events == [original]
+        assert len(errors) == 2
+        assert not source.exists()
+    with kept_files.read_connection(owner, scope="user") as conn:
+        assert [tuple(row) for row in conn.execute(
+            "SELECT row_kind,raw_line FROM model_usage_events WHERE row_kind>0 ORDER BY byte_offset"
+        )] == [(1, b'{unfinished\n'), (1, b'\t \n')]
