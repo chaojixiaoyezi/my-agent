@@ -246,7 +246,7 @@ def test_5_ordinary_question_history_replay_file_opens_constant_across_3_and_30_
 
         assert opens_3 > 0
         # 刚写过的文件两秒内会多核对几次，三轮那次准备得快、碰得到；轮数多的只会更少，绝不更多。
-    assert opens_30 <= opens_3
+        assert opens_30 <= opens_3
         assert len(backend.provider_messages_counts) == 2
         assert backend.provider_messages_counts[0] > _SMALL_HISTORY_TURN_COUNT * 2
         assert (

@@ -41,9 +41,9 @@ _LEGACY_THREAD_USAGE_SUFFIX = "-usage.sqlite3"
 _USAGE_IMPORT_BATCH_ROWS = 256
 # measured: 2026-12-23，用量查询每页取 128 行时，每页的行对象小于 128 KiB，不必一次载入整个线程的记录。
 _USAGE_QUERY_PAGE_ROWS = 128
-# measured: 2026-12-23 1 MiB + 1 byte readline bound matches historical single-row canonical JSONL corruption ceiling
+# measured: 2026-12-23 用量 JSONL 单行读取上限（1 MiB + 1 字节），与历史单行规范 JSONL 损坏检测边界对齐
 _MAX_USAGE_ROW_READ_BYTES = 1048577
-# measured: 2026-12-23 1 MiB maximum valid usage JSONL row length prevents unbounded memory allocation on malformed files
+# measured: 2026-12-23 合法用量 JSONL 单行最大长度（1 MiB），防止损坏文件引起无界内存分配
 _MAX_USAGE_ROW_BYTES = 1048576
 
 

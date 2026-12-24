@@ -63,14 +63,13 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 _Answer = TypeVar("_Answer")
 
-# measured: 2026-12-23 3.0s busy timeout absorbs local gateway WAL contention without stalling lanes
+# measured: 2026-12-23 网关库 SQLite 忙等待超时 3.0 秒，吸收本地网关 WAL 争用且不拖死车道
 _GATEWAY_SQLITE_TIMEOUT_SECONDS = 3.0
 # measured: 2026-12-24 一句话里网关库最多三处同时在读写，池里只留 2 个时会关掉再开，每次 14 个文件调用；4 个就不再重开，最多多 4 个句柄
 _GATEWAY_IDLE_POOL_MAX_COUNT = 4
-# measured: 2026-12-23 512 keys per range-scan page stays under 32 KiB per fetch without full-table reads
+# measured: 2026-12-23 目录范围扫描默认每页 512 条键，单次读取控制在 32 KiB 以内且不扫全表
 _LISTING_DEFAULT_PAGE_ROWS = 512
-# measured: 2026-12-23 a running request is 4-8 KB; with 4 KB pages each update also rewrote 2 overflow pages, a free-list
-# page and page 1 (13 pages per update), with 8 KB pages the row stays inside its own page
+# measured: 2026-12-23 网关库页大小 8 KB；在途请求 4-8 KB，用 4 KB 页每次更新要重写 13 页，8 KB 页可留在单页内
 _GATEWAY_PAGE_BYTES = 8192
 
 _SCHEMA_SQL = (

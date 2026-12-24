@@ -19,9 +19,11 @@ from .nofollow_fs import read_bytes_beneath
 
 # measured: 实验室里一个人的设置文件都在 1 KB 上下，模型目录几 KB；1,000 个人各 8 个约 2 MB
 _SETTLED_TOTAL_BYTES = 8 * 1024 * 1024
-_SETTLED_ENTRIES_COUNT = 16384  # measured: 一个人不到 12 个这样的小文件，1,000 个人约 12,000 个
+# measured: 已放稳小文件缓存的条目上限；一个人不到 12 个这样的小文件，1,000 个人约 12,000 个
+_SETTLED_ENTRIES_COUNT = 16384
 _SETTLED = ShardedByteBudgetCache("settled_files", max_entries=_SETTLED_ENTRIES_COUNT, max_bytes=_SETTLED_TOTAL_BYTES)
-_SIGNATURE_SIZE_BYTES = 200  # measured: 一个文件的签名是五个整数的元组，sys.getsizeof 合计约 200 字节
+# measured: 单条文件签名的内存占用估算；一个文件的签名是五个整数的元组，sys.getsizeof 合计约 200 字节
+_SIGNATURE_SIZE_BYTES = 200
 
 _Answer = TypeVar("_Answer")
 

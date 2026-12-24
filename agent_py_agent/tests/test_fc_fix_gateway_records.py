@@ -113,7 +113,7 @@ def test_first_confirmation_is_still_pending_after_reopen(paths, monkeypatch):
     assert projection.acknowledge("terminal", key, version, "")
     kept_files.close_connections(paths.root, scope="gateway")
     fresh_index = RecoveryPendingIndex(paths.root)
-    assert fresh_index.versions("terminal", (key,))[0][2] == recovery.KEPT_CLOSEOUT_PARKED
+    assert fresh_index.versions("terminal", (key,))[0][2] == recovery.KEPT_CLOSEOUT_PARKED_STATUS
     monkeypatch.setattr(recovery, "_TERMINAL_PARKED_UNTIL", {})
     monkeypatch.setattr(recovery.time, "time", lambda: 10_006.0)
     assert recovery._refresh_terminal_discovery(paths, fresh_index, force=True)

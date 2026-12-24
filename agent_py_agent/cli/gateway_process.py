@@ -1364,8 +1364,10 @@ def _gateway_context_process_identity(context: GatewayRunContext) -> dict[str, o
 #   刚刚才变过的不算数：同一个时间刻度里还可能再放进一个文件，下一拍再看一次。请求文件还在时每一拍都看，到期、取消照旧。
 #   Windows 上的文件夹时间不可靠，每次都看。
 # 类用途: 主循环每一拍只看网关文件夹一眼，有请求文件时才去读它们。
-_FOLDER_TICK_SECONDS = 0.02  # measured: Linux 上文件夹的时间一格是 4 毫秒
-_SERVICE_POLL_SECONDS = 0.5  # measured: 空着的网关每看一次是一次文件调用；停止请求最多晚半秒看到
+# measured: 文件夹时间放稳判定阈值；Linux 上文件夹的时间一格是 4 毫秒
+_FOLDER_TICK_SECONDS = 0.02
+# measured: 网关主循环空转轮询间隔；空着的网关每看一次是一次文件调用；停止请求最多晚半秒看到
+_SERVICE_POLL_SECONDS = 0.5
 
 
 class _RequestFilesWatch:

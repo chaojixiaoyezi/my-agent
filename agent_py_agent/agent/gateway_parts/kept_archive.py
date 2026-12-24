@@ -54,8 +54,10 @@ _ROUND_INTERVAL_SECONDS = 3600.0
 _LEFTOVER_INTERVAL_SECONDS = 86400.0
 # measured: 2026-12-24 一次请求的全部记录 40-45 KB，32 次约 1.4 MB
 _PAGE_ROWS = 32
-_BATCH_BYTES = 4 * 1024 * 1024  # measured: 2026-12-24 同上，正文特别大的请求按字节提前收成一批
-_LEFTOVER_PAGE_ROWS = 512  # measured: 2026-12-24 一页平均 0.8 毫秒，最长 1.7 毫秒
+# measured: 2026-12-24 归档单批字节上限；同上，正文特别大的请求按字节提前收成一批
+_BATCH_BYTES = 4 * 1024 * 1024
+# measured: 2026-12-24 遗留终态扫描每页行数；一页平均 0.8 毫秒，最长 1.7 毫秒
+_LEFTOVER_PAGE_ROWS = 512
 
 
 @dataclass

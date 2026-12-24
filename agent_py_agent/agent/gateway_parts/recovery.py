@@ -70,7 +70,7 @@ from .loop_health import segment_stage, terminal_cursor_steps
 from .owner_retention import gateway_terminal_exists, lookup_sealed_terminal_stamp
 from .paths import GatewayPaths, gateway_chunk_path, gateway_paths_from_root
 from .recovery_pending_index import (
-    KEPT_CLOSEOUT_PARKED,
+    KEPT_CLOSEOUT_PARKED_STATUS,
     RecoveryPendingIndex,
     projection_file_stamp,
 )
@@ -2214,7 +2214,7 @@ def _refresh_terminal_discovery(paths: GatewayPaths, index: RecoveryPendingIndex
             _forget_due_parked(parked, due.difference(row[0] for row in rows), now)
         for key, version, pending in audited:
             check_io_deadline(index.deadline)
-            if pending in (0, KEPT_CLOSEOUT_PARKED):
+            if pending in (0, KEPT_CLOSEOUT_PARKED_STATUS):
                 try:
                     current = _terminal_marker_audit_matches(paths, paths.terminal / f"{key}.json", now)
                 except _TerminalStampUnavailable:
@@ -2281,7 +2281,7 @@ def _ack_kept_terminal_marker(index, key, version):
         if marker["capability_closeout_pending"] and until is None:
             return False
         changed = db.execute("""UPDATE kept_files SET pending=? WHERE family='gateway_request_terminal'
-                                AND key=? AND revision=?""", (KEPT_CLOSEOUT_PARKED if until is not None else 0,
+                                AND key=? AND revision=?""", (KEPT_CLOSEOUT_PARKED_STATUS if until is not None else 0,
                                                              key, version)).rowcount == 1
         if changed and until is not None:
             kept_files.after_commit(index.root, lambda: _note_terminal_parked(canonical, until))

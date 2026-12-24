@@ -63,7 +63,8 @@ _WAL_PROJECTION_SUFFIXES = (
 # 投影能从请求文件重建，这两种恢复意图由打开方就地收尾。没写原因或别的原因属于可能还在跑的离线恢复，照旧拒绝。
 _SELF_HEALED_INTENTS = ("connection_generation_conflict", "sqlite_structural_error")
 _TERMINAL_QUARANTINE_RULE = "terminal-rule-2:"
-KEPT_CLOSEOUT_PARKED = 3  # 等能力收尾到期，非完成、非隔离。
+# 网关终态记录停放状态值：等能力收尾到期，非完成、非隔离。
+KEPT_CLOSEOUT_PARKED_STATUS = 3
 # 目录即使静置也必须重新开始完整发现的最长间隔。
 _RECOVERY_FULL_AUDIT_SECONDS = 3600
 # S4-5：本进程写前登记的唤醒钩子，按 (根目录, 类别) 登记；维护车道空载退避时靠它在本进程写入后立即醒来。
