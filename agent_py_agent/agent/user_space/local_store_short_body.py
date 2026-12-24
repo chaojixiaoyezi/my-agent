@@ -722,12 +722,7 @@ def _advance(store, ticket, now, idle, *, catchup=None):
         lock_name = lock.name + ".lock"
         sidecar = state._private_leaf(fd, lock_name)
         if sidecar is None:
-            try:
-                created = os.open(lock_name, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=fd)
-            except FileExistsError:  # absent: 并发写者刚建好旁锁，下面重检同一私有叶
-                pass
-            else:
-                os.close(created)
+            os.close(os.open(lock_name, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=fd))
             sidecar = state._private_leaf(fd, lock_name)
         if not sidecar or sidecar[2]:
             return _refused("LOCAL_STORE_MUTATION_GATE_UNAVAILABLE")
