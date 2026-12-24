@@ -6,6 +6,7 @@ from unittest.mock import patch
 from agent_py_agent.agent.gateway_parts import http_handlers, input_delivery_service, recovery
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.runtime_db import operation_index_maintenance
+from agent_py_agent.agent.scheduler import history_index
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.automatic_storage_upgrade import AutomaticStorageUpgrade
 from agent_py_agent.tests.kept_helpers import put_kept
@@ -156,3 +157,32 @@ def test_terminal_audit_observes_the_next_canonical_revision(tmp_path):
             assert before[1:] == after[1:]
         finally:
             kept_files.close_connections(paths.root, scope="gateway")
+
+
+def _history_page(tmp_path, monkeypatch):
+    source = tmp_path / "history.jsonl"
+    source.write_bytes(b'{"run_id":"first"}\n')
+    owner = {"provider": "local", "kind": "main", "id": "local/main"}
+    index = history_index.SchedulerHistoryIndex(source, owner, None, read_only=True)
+    head = history_index._snapshot(source)
+    state = {**head, "line_index": True, "owner": owner, "cursor": source.stat().st_size, "generation": 1}
+    monkeypatch.setattr(index, "_probe", lambda *, deadline: state)
+    return index
+
+
+def test_completed_history_compares_its_current_observation_once(tmp_path, monkeypatch):
+    index = _history_page(tmp_path, monkeypatch)
+    with patch.object(index, "_matches", wraps=index._matches) as compares:
+        checkpoint = index.checkpoint()
+    assert checkpoint.complete
+    assert compares.call_count == 1
+
+
+def test_history_append_is_checked_again_on_the_next_page(tmp_path, monkeypatch):
+    index = _history_page(tmp_path, monkeypatch)
+    prior = index.checkpoint()
+    with index.source.open("ab") as stream:
+        stream.write(b'{"run_id":"second"}\n')
+    current = index.checkpoint()
+    assert prior.complete and not current.complete
+    assert current.cursor == prior.cursor < current.size

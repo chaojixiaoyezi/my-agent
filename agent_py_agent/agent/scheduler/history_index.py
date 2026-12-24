@@ -493,7 +493,7 @@ class SchedulerHistoryIndex:
             # 已见过规范历史的仓库仍沿原准入规则等待来源恢复。
             return SchedulerHistoryCheckpoint(not state.get("stamp"), 0, 0, state.get("generation", 0))
         complete = bool(self._complete(state, snapshot))
-        same_prefix = state.get("line_index") and (self._matches(state, snapshot) or self._extends(state, snapshot))
+        same_prefix = complete or (state.get("line_index") and (self._matches(state, snapshot) or self._extends(state, snapshot)))
         return SchedulerHistoryCheckpoint(
             complete, state.get("cursor", 0) if same_prefix else 0, size, state.get("generation", 0),
             rebuilt_at=state.get("rebuilt_at", 0.0),
