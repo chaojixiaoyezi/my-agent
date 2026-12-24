@@ -133,9 +133,11 @@ def test_settled_tool_resumes_without_probe_and_rechecks_claim(tmp_path, monkeyp
     def model_steps():
         yield held
 
+    from agent_py_agent.tests.kept_helpers import kept_bytes, put_kept
+
     def read_file():
         assert release_tool.wait(_WAIT)
-        return claim.path.read_bytes()
+        return kept_bytes(claim.path)
 
     def tool_steps():
         future = tool_wait_input.submit_wait_item(SimpleNamespace(run=read_file, captured_context=copy_context()))
@@ -155,12 +157,12 @@ def test_settled_tool_resumes_without_probe_and_rechecks_claim(tmp_path, monkeyp
             assert subscribed.wait(_WAIT)
             if not probe_busy:
                 assert initial_probe.wait(_WAIT)
-            contents = json.loads(claim.path.read_bytes())
+            contents = json.loads(kept_bytes(claim.path))
             if claim_change == "cancel":
                 contents["cancel_requested"] = True
             elif claim_change == "replace":
                 contents["lease_epoch"] += 1
-            claim.path.write_text(json.dumps(contents))
+            put_kept(claim.path, json.dumps(contents))
             release_tool.set()
             result, interrupted = tool.result(timeout=_WAIT / 2)
             assert json.loads(result) == contents
@@ -244,8 +246,10 @@ def test_ready_pages_cover_overlapping_owner_heads_and_queue_without_skipping(tm
         payload = {"id": f"r-{i:03d}", "user_id": user, "channel": "chat", "created_at": i + 1}
         path = paths.inbox / f"{payload['id']}.json"
         names.add(path.name)
+        from agent_py_agent.tests.kept_helpers import put_kept
+
         with pending_ready_change(path, payload):
-            path.write_text(json.dumps(payload))
+            put_kept(path, json.dumps(payload))
 
     seen = set()
     cursor = None
@@ -260,7 +264,15 @@ def test_ready_pages_cover_overlapping_owner_heads_and_queue_without_skipping(tm
     assert seen == names
 
 
-def test_history_wait_persists_outside_ready_lanes_until_stop_or_rearm(tmp_path):
+@pytest.fixture
+def _legacy_ready_index():
+    from agent_py_agent.agent.user_space import kept_files
+
+    with kept_files.writable_process_scope(False):
+        yield
+
+
+def test_history_wait_persists_outside_ready_lanes_until_stop_or_rearm(tmp_path, _legacy_ready_index):
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
     from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
     from agent_py_agent.agent.gateway_parts.request_ready_index import (
@@ -326,7 +338,7 @@ def _claim_row(db_path, sql, name):
         return db.execute(sql, (name,)).fetchone()
 
 
-def test_claim_uses_one_ready_writer_and_returns_admission_quota(tmp_path, monkeypatch):
+def test_claim_uses_one_ready_writer_and_returns_admission_quota(tmp_path, monkeypatch, _legacy_ready_index):
     from contextlib import contextmanager
 
     from agent_py_agent.agent.gateway_parts import queue_service
@@ -369,7 +381,7 @@ def test_claim_uses_one_ready_writer_and_returns_admission_quota(tmp_path, monke
     }
 
 
-def test_claim_remains_reconcilable_on_either_side_of_rename(tmp_path, monkeypatch):
+def test_claim_remains_reconcilable_on_either_side_of_rename(tmp_path, monkeypatch, _legacy_ready_index):
     import pytest
 
     from agent_py_agent.agent.gateway_parts import queue_service
@@ -406,7 +418,7 @@ def test_claim_remains_reconcilable_on_either_side_of_rename(tmp_path, monkeypat
         assert target.exists() is moved
 
 
-def test_claim_observation_before_rename_and_same_name_requeue(tmp_path, monkeypatch):
+def test_claim_observation_before_rename_and_same_name_requeue(tmp_path, monkeypatch, _legacy_ready_index):
     import time
 
     from agent_py_agent.agent.gateway_parts import queue_service
@@ -466,7 +478,7 @@ def test_claim_observation_before_rename_and_same_name_requeue(tmp_path, monkeyp
     assert [item for item, _ in ready.select_ready_requests(paths.inbox, now=due + 1).candidates] == [path]
 
 
-def test_failed_claim_rolls_back_after_concurrent_admission_metadata_update(tmp_path, monkeypatch):
+def test_failed_claim_rolls_back_after_concurrent_admission_metadata_update(tmp_path, monkeypatch, _legacy_ready_index):
     import time
 
     from agent_py_agent.agent.gateway_parts import queue_service, request_worker
@@ -556,7 +568,7 @@ def test_failed_claim_rolls_back_after_concurrent_admission_metadata_update(tmp_
     assert "execution_attempt_id" not in final
 
 
-def test_ready_repair_cannot_restore_old_pin_between_commit_and_rename(tmp_path, monkeypatch):
+def test_ready_repair_cannot_restore_old_pin_between_commit_and_rename(tmp_path, monkeypatch, _legacy_ready_index):
     import time
     from types import SimpleNamespace
 
@@ -627,7 +639,7 @@ def test_ready_repair_cannot_restore_old_pin_between_commit_and_rename(tmp_path,
     print(f"claim_ready_lock_native_rename_ms={rename_ns[0] / 1e6:.3f}")
 
 
-def test_claim_still_renames_once_when_ready_writer_is_busy_or_rename_fails(tmp_path, monkeypatch):
+def test_claim_still_renames_once_when_ready_writer_is_busy_or_rename_fails(tmp_path, monkeypatch, _legacy_ready_index):
     from concurrent.futures import ThreadPoolExecutor
 
     from agent_py_agent.agent.gateway_parts import queue_service

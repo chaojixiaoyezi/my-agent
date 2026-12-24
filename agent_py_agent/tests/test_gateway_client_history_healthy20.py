@@ -187,9 +187,13 @@ def test_missing_is_empty_and_unreadable_history_remains_explicit_error(case, fa
     elif fault == 'missing_thread':
         body['conversation_id'] = 'never-seen'
     elif fault == 'corrupt_binding':
-        store.storage.bindings_path.write_text('broken')
+        from agent_py_agent.tests.kept_helpers import put_kept
+
+        put_kept(store.storage.bindings_path, 'broken')
     elif fault == 'corrupt_thread':
-        store.storage.thread_path(thread.thread_id).write_text('broken')
+        from agent_py_agent.tests.kept_helpers import put_kept
+
+        put_kept(store.storage.thread_path(thread.thread_id), 'broken')
     elif fault == 'corrupt_messages':
         with store.storage.message_path(thread.thread_id).open('ab') as handle:
             handle.write(b'broken\n')
