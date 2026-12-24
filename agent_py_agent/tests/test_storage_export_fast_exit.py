@@ -1,6 +1,8 @@
 """每例一个一次性子进程，仅在本例三户临时根内，完成指定 SQL 提交或摘件即自行终止。"""
 from __future__ import annotations
 
+KEPT_VIEW = False
+
 import os
 import signal
 import subprocess

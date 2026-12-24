@@ -11,6 +11,7 @@ import pytest
 from agent_py_agent.agent.local_storage import LocalStore, records
 from agent_py_agent.agent.local_storage.schema import _read_local_state
 from agent_py_agent.agent.user_space import local_store_short_body as bodies
+from agent_py_agent.tests.test_storage_enabled import _legacy_short_body
 
 _CUTOFF = 1_750_000_000
 _PENDING = "LOCAL_STORE_PROJECTION_PENDING"
@@ -42,8 +43,9 @@ def _reach(store, phase, refs=()):
 
 
 def _write(store, source, group):
-    return store.upsert_record(source_type="gateway_request", source_id=source, title=source, content="example",
-                               metadata={"status": "done", "run_id": group})
+    row = store.upsert_record(source_type="gateway_request", source_id=source, title=source, content="example",
+                              metadata={"status": "done", "run_id": group})
+    return _legacy_short_body(store, row)[0]
 
 
 def _plan(ref):

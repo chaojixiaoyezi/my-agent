@@ -1,6 +1,8 @@
 """导回容量不是停服授权：三户合成安装，真实迁移数据，停服和安装都由既有替身记录。"""
 from __future__ import annotations
 
+KEPT_VIEW = False
+
 import re
 from types import SimpleNamespace
 

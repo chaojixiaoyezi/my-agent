@@ -17,7 +17,13 @@ from agent_py_agent.agent.user_space.owner_resolver import (
     ensure_owner_home,
     owner_identity_from_owner_id,
 )
-from agent_py_agent.tests.test_storage_enabled import MAIN, SHORT, _finish, _seed
+from agent_py_agent.tests.test_storage_enabled import (
+    MAIN,
+    SHORT,
+    _finish,
+    _legacy_short_body,
+    _seed,
+)
 from agent_py_agent.tests.test_storage_enabled import home as home
 from agent_py_agent.tests.test_storage_export_back import _toy_fence
 from agent_py_agent.tests.test_storage_second_rollback import OWNERS, _write
@@ -39,7 +45,7 @@ def _switch(home):
             _seed(root)
         store = LocalStore(root / "workspace/runtime/workspaces/ws/local_store/local.db")
         for index in range(3):
-            row = _write(store, f"item-{index}", f"正文-{index}")
+            row, _ = _legacy_short_body(store, _write(store, f"item-{index}", f"正文-{index}"))
             expected[store._content_file(row.id)] = row.content.encode()
     assert len(expected) == 3 * len(OWNERS)
     _finish(activation.Activation(home))

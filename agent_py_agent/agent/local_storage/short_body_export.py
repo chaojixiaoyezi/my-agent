@@ -400,10 +400,19 @@ def _run(conn, store, token, epoch, verify_only, lowered, cleanup):
         return _restore_pages(conn, store, token, cursor, verify_only)
     # runtime.db 已成功降代，才在 local.db 同一次提交中撤销写票、删除清单并签收。
     # 两库之间中断，原清单仍在，原批次可复验并补收尾；清单不在时必须核对同批签收。
+    # 降代后旧写者已可合法改写或删除记录与正文文件，不再重验磁盘文件；只清本批已验并签收的旧版本。
     conn.execute("BEGIN IMMEDIATE")
-    _require(lowered, "INTENT_CHANGED")
+    receipt = json.loads(_read_local_state(conn, _EXPORT_KEY) or "{}")
+    _require(lowered and receipt.get("token") == token and "complete" in receipt, "INTENT_CHANGED")
     _require(_read_local_state(conn, SHORT_BODY_CURSOR) == saved, "INVENTORY_CHANGED")
-    _restore_pages(conn, store, token, cursor, verify_only=True, clear=True)
+    tables = _body_tables(conn)
+    if tables:
+        after = None
+        while rows := _page(conn, after):
+            keys = [(row["id"], row["version"]) for row in rows if row["id"] is not None and row["present"] is None]
+            if keys:
+                _settle_verified(conn, tables, keys, clear=True)
+            after = rows[-1]["rowid"]
     if inventory.due_layout(conn, cursor):
         conn.execute("DROP TABLE maintenance_short_body_due")
     conn.execute("DROP TABLE maintenance_short_bodies")

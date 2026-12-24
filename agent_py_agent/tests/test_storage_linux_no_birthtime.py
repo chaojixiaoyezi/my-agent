@@ -23,6 +23,7 @@ from agent_py_agent.agent.user_space import core_state, owner_state
 from agent_py_agent.agent.user_space import local_store_short_body as bodies
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, ensure_owner_home
+from agent_py_agent.tests.test_storage_enabled import _legacy_short_body
 
 
 def _without_birth(monkeypatch, *targets):
@@ -82,8 +83,9 @@ def _store(root, name):
 
 
 def _row(store, i, status="done", **extra):
-    return store.upsert_record(source_type="gateway_request", source_id=f"s{i}", title=f"item{i}",
-                               content=f"sample{i}", metadata={"run_id": f"g{i}", "status": status, **extra})
+    row = store.upsert_record(source_type="gateway_request", source_id=f"s{i}", title=f"item{i}",
+                              content=f"sample{i}", metadata={"run_id": f"g{i}", "status": status, **extra})
+    return _legacy_short_body(store, row)[0]
 
 
 def _source(root, item):

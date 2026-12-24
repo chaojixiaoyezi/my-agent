@@ -19,6 +19,7 @@ from agent_py_agent.tests.test_local_short_body_domain import (
     _retire,
     _write,
 )
+from agent_py_agent.tests.test_storage_enabled import _legacy_short_body
 
 
 def _replaced(root):
@@ -63,7 +64,7 @@ def test_recreated_directory_with_same_inode_never_reuses_a_batch(tmp_path, monk
 @pytest.mark.parametrize("feishu", [False, True])
 def test_reference_budget_begins_after_setup_and_pause_preserves_batch(tmp_path, monkeypatch, feishu):
     env = _fixture(tmp_path, monkeypatch, feishu=feishu)
-    item = _write(env.store, "one")
+    item, _ = _legacy_short_body(env.store, _write(env.store, "one"))
     assert _activate(env)["state"] == "active"
     ticket = env.store._short_body_ticket
     ticket.pin_batch = bodies._pin_batch(env.root)
@@ -98,7 +99,7 @@ def test_reference_budget_begins_after_setup_and_pause_preserves_batch(tmp_path,
 
 def test_outer_limit_still_covers_setup_and_bounds_both_slices(tmp_path, monkeypatch):
     env = _fixture(tmp_path, monkeypatch)
-    item = _write(env.store, "old")
+    item, _ = _legacy_short_body(env.store, _write(env.store, "old"))
     assert _activate(env)["state"] == "active"
     ticket = env.store._short_body_ticket
     now = time.monotonic()
@@ -140,7 +141,7 @@ def test_outer_limit_still_covers_setup_and_bounds_both_slices(tmp_path, monkeyp
 @pytest.mark.parametrize("feishu", [False, True])
 def test_published_source_change_rechecks_before_retiring(tmp_path, monkeypatch, feishu):
     env = _fixture(tmp_path, monkeypatch, feishu=feishu)
-    row = _write(env.store, "one")
+    row, _ = _legacy_short_body(env.store, _write(env.store, "one"))
     source = env.root / "conversations/threads/demo.json"
     write_private_json_file_atomic(source, ConversationThread("demo", "example").to_dict())
     assert _activate(env)["state"] == "active"
