@@ -288,14 +288,16 @@ def test_both_file_cli_observers_finish_from_the_only_sealed_terminal(tmp_path, 
     import time
 
     from agent_py_agent.agent.gateway_parts import owner_retention
+    from agent_py_agent.agent.user_space import kept_files
     from agent_py_agent.cli import gateway_client as ask_client
     from agent_py_agent.cli.chat_parts import gateway_client as chat_client
     from agent_py_agent.tests.test_scale_s7_gateway_sealer_anchor_and_optin import _seal, _settled
 
     paths = gateway_paths_from_root(tmp_path)
     request_id = "sealed-cli-request"
-    _, expected = _settled(paths, request_id)
-    _seal(paths)
+    with kept_files.writable_process_scope(False):
+        _, expected = _settled(paths, request_id)
+        _seal(paths)
     terminal = paths.terminal / f"{request_id}.json"
     chunks = paths.processing / f"{request_id}.chunks.jsonl"
     assert not terminal.exists() and not (paths.responses / terminal.name).exists()
@@ -316,8 +318,6 @@ def test_both_file_cli_observers_finish_from_the_only_sealed_terminal(tmp_path, 
             and path.name != "gateway_state.sqlite3-shm"
             and not (path.name == "gateway_state.sqlite3-wal" and path.stat().st_size == 0)
         }
-
-    from agent_py_agent.agent.user_space import kept_files
 
     kept_files.close_connections(paths.root)
     before = durable_files()
