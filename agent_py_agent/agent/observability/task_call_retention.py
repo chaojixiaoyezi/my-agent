@@ -734,7 +734,11 @@ class _RuntimeSegmentWrite(_RuntimePackIndex):
             self.close()
 
 
-def _adopt_legacy_pack_index(owner_root, timeout, dst, first, older):
+def _remaining_pack_wait_ms(deadline):
+    return max(0, int((deadline - time.monotonic()) * 1000))
+
+
+def _adopt_legacy_pack_index(owner_root, deadline, dst, first, older):
     path = owner_root.joinpath(*_PACK_INDEX)
     if not os.path.lexists(path):
         if path.parent.is_dir():
@@ -745,7 +749,7 @@ def _adopt_legacy_pack_index(owner_root, timeout, dst, first, older):
     with _projection_directory(path, read_only=False) as (_parent, verify):
         identity = _regular_identity(path, require_owner=True)
         _verify_sidefiles(path, transient_unlinked=True)
-        with older.database(path, timeout=timeout) as src:
+        with older.database(path, timeout=max(0.0, deadline - time.monotonic())) as src:
             verify()
             if _regular_identity(path, require_owner=True) != identity:
                 raise ValueError('TASK_PACK_INDEX_REPLACED')
@@ -781,12 +785,16 @@ def _adopt_legacy_pack_index(owner_root, timeout, dst, first, older):
                             raise ValueError(f'TASK_PACK_LEGACY_ROW_CONFLICT: {table}; original preserved=1')
 
 
-def _migrate_legacy_pack_index_if_present(owner_root: Path, *, timeout: float, for_write: bool = False) -> bool:
+def _migrate_legacy_pack_index_if_present(
+    owner_root: Path, *, timeout: float, deadline: float | None = None, for_write: bool = False,
+) -> bool:
+    if deadline is None:
+        deadline = time.monotonic() + timeout
     name = _TELEMETRY_MARKER_FAMILY.name
     has_store = kept_files.adopt_tables(
         owner_root, name, scope='user', for_write=for_write,
         found=lambda: os.path.lexists(owner_root.joinpath(*_PACK_INDEX)),
-        install=partial(_adopt_legacy_pack_index, owner_root, timeout),
+        install=partial(_adopt_legacy_pack_index, owner_root, deadline), wait_ms=_remaining_pack_wait_ms(deadline),
     )
     return has_store and (for_write or kept_files.is_name_marked(owner_root, name))
 
@@ -908,7 +916,8 @@ def export_task_calls_sqlite_for_rollback(
 @contextmanager
 def _runtime_pack_db(owner_root: Path, *, write: bool = False, timeout: float = 1.0):
     legacy_path = owner_root.joinpath(*_PACK_INDEX)
-    marked = _migrate_legacy_pack_index_if_present(owner_root, timeout=timeout, for_write=write)
+    deadline = time.monotonic() + timeout
+    marked = _migrate_legacy_pack_index_if_present(owner_root, timeout=timeout, deadline=deadline, for_write=write)
     if not marked:
         if legacy_path.parent.is_dir():
             _verify_sidefiles(legacy_path, transient_unlinked=True)
@@ -928,10 +937,12 @@ def _runtime_pack_db(owner_root: Path, *, write: bool = False, timeout: float = 
             yield _RuntimePackIndex(conn)
         return
 
-    db_key = str(kept_files.db_path_for_root(owner_root, 'user'))
-    nested = kept_files._LOCAL.txn_depth.get(db_key, 0) > 0
+    db_path = kept_files.db_path_for_root(owner_root, 'user')
+    nested = kept_files.open_transaction(db_path) is not None
     index_holder: list[_RuntimeSegmentWrite] = []
-    with kept_files.transaction(owner_root, scope='user', durable=False) as conn, ExitStack() as resources:
+    with kept_files.transaction(
+        owner_root, scope='user', durable=False, wait_ms=_remaining_pack_wait_ms(deadline),
+    ) as conn, ExitStack() as resources:
         index = resources.enter_context(closing(_RuntimeSegmentWrite(owner_root, conn)))
         index_holder.append(index)
         pending = {
@@ -946,7 +957,7 @@ def _runtime_pack_db(owner_root: Path, *, write: bool = False, timeout: float = 
             _confirm_sparse_publication(owner_root, index)
             if not nested:
                 conn.commit()
-                conn.execute('BEGIN IMMEDIATE')
+                kept_files._begin_write(conn, db_path, _remaining_pack_wait_ms(deadline))
         if nested:
             conn.execute('SAVEPOINT telemetry_pack_write')
             try:
@@ -968,7 +979,9 @@ def _runtime_pack_db(owner_root: Path, *, write: bool = False, timeout: float = 
                 vac_conn.execute(index.deferred_vacuum)
     if not nested and index.sparse_publication:
         try:
-            with kept_files.transaction(owner_root, scope='user', durable=False) as pub_conn:
+            with kept_files.transaction(
+                owner_root, scope='user', durable=False, wait_ms=_remaining_pack_wait_ms(deadline),
+            ) as pub_conn:
                 _confirm_sparse_publication(owner_root, _RuntimePackIndex(pub_conn))
         except (OSError, ValueError, sqlite3.Error) as error:
             raise OSError(
