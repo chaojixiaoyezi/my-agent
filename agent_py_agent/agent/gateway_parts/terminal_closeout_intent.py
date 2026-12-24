@@ -313,6 +313,7 @@ def clear_committed_terminal_closeout(paths, request, intent_path):
     if kept_files.is_enabled(paths.root, scope="gateway"):
         _delete_kept_intent(paths, request_id, attempt_id)
     kept_files.after_commit(paths.root, partial(intent_path.unlink, missing_ok=True))
+    kept_files.after_commit(paths.root, partial(forget_unwritten_closeout, paths, request_id, attempt_id))
     return True
 
 
@@ -320,7 +321,9 @@ def reap_terminal_closeout(paths, request):
     request_id, attempt_id, epoch, owner = _identity(request)
     if request_id and attempt_id and epoch and owner:
         intent_path = _path(paths, request_id, attempt_id)
-        if kept_files.is_enabled(paths.root, scope="gateway"):
+        if intent_path in _UNWRITTEN:
+            clear_committed_terminal_closeout(paths, request, intent_path)
+        elif kept_files.is_enabled(paths.root, scope="gateway"):
             if _read_kept_intent(paths, request_id, attempt_id) is not None or intent_path.is_file():
                 clear_committed_terminal_closeout(paths, request, intent_path)
         elif intent_path.is_file():
