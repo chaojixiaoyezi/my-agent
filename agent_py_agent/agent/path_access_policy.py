@@ -1010,14 +1010,20 @@ def host_exclusive_paths(home_paths: object, config: object | None) -> tuple[Pat
     return tuple(dict.fromkeys((*paths, *configured_host_source_paths(config))))
 
 
-def configured_host_source_paths(config: object | None) -> tuple[Path, ...]:
-    """同一来源解析叶；在 SecretRef 解析前冻结文件名，上界随 config replace 保留，不含凭据值。"""
+def custom_hidden_paths(config: object | None) -> list[Path]:
+    """配置里点名要藏起来的路径，已换成真实路径。"""
     paths = []
     for value in getattr(config, 'host_exclusive_path_roots', ()) or ():
         path = Path(value).expanduser()
         if not path.is_absolute():
             raise ValueError('HOST_EXCLUSIVE_SOURCE_INVALID')
         paths.append(real_path(path))
+    return paths
+
+
+def configured_host_source_paths(config: object | None) -> tuple[Path, ...]:
+    """同一来源解析叶；在 SecretRef 解析前冻结文件名，上界随 config replace 保留，不含凭据值。"""
+    paths = custom_hidden_paths(config)
     config_path = getattr(config, 'config_path', '')
     if isinstance(config_path, (str, Path)) and str(config_path):
         path = Path(config_path).expanduser()

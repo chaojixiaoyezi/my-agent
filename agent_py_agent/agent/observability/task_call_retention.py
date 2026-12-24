@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from copy import deepcopy
 from functools import partial
-from itertools import islice
+from itertools import count, islice
 from pathlib import Path
 
 from ..common import step_looks
@@ -1195,14 +1195,14 @@ def _read_pointer(owner, pointer, *, envelope=False):
 # 函数用途: 开一个新的分片文件并登记，返回名字、写入位置 0 和句柄。
 def _new_segment(owner, db, bucket, index_bucket, now):
     os.close(open_directory_beneath(owner, _SEGMENTS, create=True))
-    serial = db.execute('SELECT coalesce(max(serial),0)+1 FROM segments').fetchone()[0]
-    while True:
+    first = db.execute('SELECT coalesce(max(serial),0)+1 FROM segments').fetchone()[0]
+    for serial in count(first):
         segment = segment_name(bucket, '.jsonl', token=f'{serial:016d}')
         try:
             fd = open_private_lock_beneath(owner, (*_SEGMENTS, segment), exclusive=True)
-            break
-        except FileExistsError:
-            serial += 1
+        except FileExistsError:  # keep: 上次建好文件还没提交就停了，这个号作废，用下一个
+            continue
+        break
     db.execute('INSERT INTO segments VALUES (?,?,?,?,?,?,?,?)', (segment, index_bucket, serial, 0, now, 0, 0, ''))
     return segment, 0, fd
 

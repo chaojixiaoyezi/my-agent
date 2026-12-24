@@ -188,7 +188,7 @@ def write_boundary_with_runtime_ledger(
         "required_identity": "当前owner的已授权用户",
         "next_step": "请由当前owner的已授权用户在原会话批准本次操作；未执行，勿原样盲目重试。",
     }
-    from ..path_access_policy import configured_host_source_paths
+    from ..path_access_policy import configured_host_source_paths, custom_hidden_paths
     config = getattr(agent, "config", None)
     from ..settings.secret_ref import HostCredentialSnapshot, configured_credential_snapshot
     from ..tooling.host_output_redaction import HostOutputRedaction, turn_credential_redaction
@@ -215,7 +215,7 @@ def write_boundary_with_runtime_ledger(
     merged.pop("host_active_service_root", None)
     if isinstance(gateway_root, (str, Path)) and str(gateway_root) and getattr(agent, "root", None):
         merged["host_active_service_root"] = str(step_real_path(Path(agent.root) / gateway_root))
-    custom = {str(step_real_path(Path(value).expanduser())) for value in getattr(config, "host_exclusive_path_roots", ()) or ()}
+    custom = {str(path) for path in custom_hidden_paths(config)}
     merged["host_foreground_custom_hidden_roots"] = sorted(custom)
     merged["host_foreground_config_sources"] = [str(path) for path in configured_host_source_paths(config) if str(path) not in custom]
     _attach_canonical_owner_home_root(merged, agent)

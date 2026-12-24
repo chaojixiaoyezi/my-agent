@@ -68,7 +68,7 @@ def test_prompt_context_renders_in_configured_timezone(tmp_path, monkeypatch) ->
             return tokyo_now.astimezone(tz) if tz is not None else tokyo_now.astimezone().replace(tzinfo=None)
 
     monkeypatch.setattr(agent_time, "datetime", PromptDateTime)
-    builder = SimpleNamespace(root=str(tmp_path), config=SimpleNamespace(timezone="Asia/Tokyo", week_start="monday"))
+    builder = SimpleNamespace(workspace_root=str(tmp_path), config=SimpleNamespace(timezone="Asia/Tokyo", week_start="monday"))
     text = _workspace_context_text(builder)
     expected_date = tokyo_now.date().isoformat()
     assert f"current_local_date: {expected_date}" in text  # 按东京时区算日期(非服务器本地)
@@ -92,7 +92,7 @@ def test_prompt_context_empty_timezone_is_server_local(tmp_path, monkeypatch) ->
     from agent_py_agent.agent.prompting_parts.builder import _workspace_context_text
 
     monkeypatch.delenv("AGENT_TIMEZONE", raising=False)
-    builder = SimpleNamespace(root=str(tmp_path), config=SimpleNamespace(timezone="", week_start="monday"))
+    builder = SimpleNamespace(workspace_root=str(tmp_path), config=SimpleNamespace(timezone="", week_start="monday"))
     text = _workspace_context_text(builder)
     assert "current_local_date:" in text  # 空时区:服务器本地,不崩、照常渲染
 

@@ -1018,9 +1018,7 @@ def _workspace_context_text(
     *,
     facts_only: bool = False,
 ) -> str:
-    # 兼容只构造了 config/root 的轻量测试替身和第三方调用方；正式 PromptBuilder 始终
-    # 显式带 workspace_root，回退只等价于旧行为，不会覆盖远程 owner 的结构化值。
-    root = step_real_path(getattr(builder, "workspace_root", builder.root))
+    root = step_real_path(builder.workspace_root)
     # 按用户配置时区渲染(审计 #21):env AGENT_TIMEZONE > config.timezone > 服务器本地;周起始随 locale。
     now = agent_time.now(getattr(builder.config, "timezone", "") or "")
     today = now.date()

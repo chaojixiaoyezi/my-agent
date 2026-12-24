@@ -752,7 +752,7 @@ def _quarantine_thread_resolution_error(store, error, *, blocking=True):
 def _transcript_there(path: Path, thread_id: str) -> bool:
     try:
         hot = path.lstat()
-    except FileNotFoundError:  # absent: 新会话还没有正文
+    except FileNotFoundError:  # absent: 新会话还没有正文文件，按没有正文处理
         hot = None
     if hot is not None and not stat.S_ISREG(hot.st_mode) or path.with_suffix(".manifest.json").is_symlink():
         raise DataCorruptionError(f"conversation transcript backing path is invalid: {thread_id}")
