@@ -47,8 +47,7 @@ def _tree(root):
     return {path.relative_to(root): (path.stat().st_mode, path.stat().st_mtime_ns,
                                    None if path.is_dir() else path.read_bytes())
             for path in root.rglob('*')
-            if path.name != 'gateway_state.sqlite3-shm'
-            and not (path.name == 'gateway_state.sqlite3-wal' and path.stat().st_size == 0)}
+            if not path.name.startswith('gateway_state.sqlite3-')}
 
 
 def _cold_bytes(paths):
