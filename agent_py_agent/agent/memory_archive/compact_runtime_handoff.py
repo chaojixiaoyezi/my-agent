@@ -29,11 +29,14 @@ _AGENT_STATE_MAX_BYTES = 1024 * 1024
 
 
 def build_runtime_handoff(workspace: Path, ids: list[str]) -> dict[str, Any]:
-    guidance = _recent_guidance(workspace, ids)
+    guidance, partial = _recent_guidance(workspace, ids)
     tree = _agent_tree_handoff(workspace, ids)
-    if not guidance and not tree["active_agents"] and tree["counts"]["total"] == 0:
+    if not partial and not guidance and not tree["active_agents"] and tree["counts"]["total"] == 0:
         return {}
-    return _runtime_handoff(guidance, tree)
+    handoff = _runtime_handoff(guidance, tree)
+    if partial:
+        handoff["source_coverage"] = {"guidance": "partial"}
+    return handoff
 
 
 def build_scoped_runtime_handoff(workspace: Path, ids: list[str], roots: list[Path],
@@ -47,18 +50,22 @@ def build_scoped_runtime_handoff(workspace: Path, ids: list[str], roots: list[Pa
     workspace = workspace.resolve()
     guide_dirs = [workspace / "guidance", workspace / "conversations" / "guidance", workspace / "work" / "guidance"]
     guide_dirs.extend(root / "work" / "guidance" for root in roots)
+    partial = False
     if refs.get("guidance_dir"):
         guide_dirs.append(Path(refs["guidance_dir"]))
     else:
-        guide_dirs.extend(_marked_guidance_dirs_in_workspace(workspace))
+        marked, partial = _marked_guidance_dirs_in_workspace(workspace)
+        guide_dirs.extend(marked)
     id_set = set(ids)
     guidance = []
     seen_guidance_ids: set[str] = set()
-    partial = False
     for directory in _dedupe_paths(guide_dirs):
         if not _inside_workspace(directory, workspace):
             continue
-        migrated_store = _migrated_guidance_store(directory)
+        migrated_store, unavailable = _migrated_guidance_store(directory)
+        if unavailable:
+            partial = True
+            continue
         if migrated_store is not None:
             for item_id in ids:
                 if not item_id:
@@ -201,24 +208,25 @@ def render_runtime_handoff_lines(value: Any, *, title: str = "Runtime Handoff") 
 
 def _migrated_guidance_store(guidance_dir: Path):
     if guidance_dir.name != "guidance":
-        return None
+        return None, False
     from ..conversation.store import ConversationStore
 
-    store = ConversationStore(guidance_dir.parent, initialize=False)
-    return store if store.guidance.is_db_backed_readonly() else None
+    try:
+        store = ConversationStore(guidance_dir.parent, initialize=False)
+        return (store if store.guidance.is_db_backed_readonly() else None), False
+    except (OSError, ValueError, sqlite3.Error):
+        return None, True
 
 
-def _marked_guidance_dirs_in_workspace(workspace: Path) -> list[Path]:
+def _marked_guidance_dirs_in_workspace(workspace: Path) -> tuple[list[Path], bool]:
     from ..user_space import kept_files
     from ..user_space.kept_file_families import extract_user_owner_root
 
     split = extract_user_owner_root(workspace.parts)
     if split is None:
-        return []
+        return [], False
     owner_root, _ = split
     db_path = kept_files.db_path_for_root(owner_root, "user")
-    if not db_path.exists():
-        return []
 
     def ask(conn: sqlite3.Connection) -> list:
         if conn.execute(
@@ -230,9 +238,15 @@ def _marked_guidance_dirs_in_workspace(workspace: Path) -> list[Path]:
         ).fetchall()
 
     try:
+        db_path.stat()
+    except FileNotFoundError:  # absent: 这个人还没有 runtime.db。
+        return [], False
+    except OSError:
+        return [], True
+    try:
         rows = kept_files.peek(owner_root, ask)
-    except (OSError, ValueError, sqlite3.Error):  # keep: unreadable runtime.db falls back to legacy disk scan
-        return []
+    except (OSError, ValueError, sqlite3.Error):
+        return [], True
     prefix_len = len("user_guidance_table:")
     found: list[Path] = []
     for (family_name,) in rows:
@@ -240,24 +254,25 @@ def _marked_guidance_dirs_in_workspace(workspace: Path) -> list[Path]:
         gdir = owner_root.joinpath(*conv_scope.split("/"), "guidance")
         if _inside_workspace(gdir, workspace):
             found.append(gdir)
-    return found
+    return found, False
 
 
-def _recent_guidance(workspace: Path, ids: list[str]) -> list[dict[str, Any]]:
+def _recent_guidance(workspace: Path, ids: list[str]) -> tuple[list[dict[str, Any]], bool]:
     from ..conversation.models import GUIDANCE_TARGET_TYPES
 
     workspace_resolved = workspace.resolve()
-    guidance_dirs = _guidance_dirs(workspace_resolved)
-    if not guidance_dirs:
-        return []
     id_set = {item for item in ids if item}
     if not id_set:
-        return []
+        return [], False
+    guidance_dirs, partial = _guidance_dirs(workspace_resolved)
     rows: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     legacy_dirs: list[Path] = []
     for directory in guidance_dirs:
-        migrated_store = _migrated_guidance_store(directory)
+        migrated_store, unavailable = _migrated_guidance_store(directory)
+        if unavailable:
+            partial = True
+            continue
         if migrated_store is None:
             legacy_dirs.append(directory)
             continue
@@ -265,9 +280,10 @@ def _recent_guidance(workspace: Path, ids: list[str]) -> list[dict[str, Any]]:
             if not item_id:
                 continue
             for target_type in sorted(GUIDANCE_TARGET_TYPES):
-                entries, _errors = migrated_store.guidance.recent_readonly_report(
+                entries, errors = migrated_store.guidance.recent_readonly_report(
                     target_type, item_id, limit=8
                 )
+                partial |= bool(errors)
                 for entry in entries:
                     if entry.target_id in id_set and (
                         not entry.guidance_id or entry.guidance_id not in seen_ids
@@ -276,8 +292,14 @@ def _recent_guidance(workspace: Path, ids: list[str]) -> list[dict[str, Any]]:
                             seen_ids.add(entry.guidance_id)
                         rows.append(entry.to_dict())
     if legacy_dirs:
-        for path in _guidance_candidate_files(legacy_dirs, ids):
-            for row in _read_jsonl_dicts(path):
+        paths, unavailable = _guidance_candidate_files(legacy_dirs, ids)
+        partial |= unavailable
+        for path in paths:
+            if not _inside_workspace(path, workspace_resolved):
+                continue
+            records, unreadable = _read_jsonl_dicts(path)
+            partial |= unreadable
+            for row in records:
                 if str(row.get("target_id") or "").strip() in id_set:
                     gid = str(row.get("guidance_id") or "")
                     if not gid or gid not in seen_ids:
@@ -285,36 +307,67 @@ def _recent_guidance(workspace: Path, ids: list[str]) -> list[dict[str, Any]]:
                             seen_ids.add(gid)
                         rows.append(row)
     rows.sort(key=lambda row: _safe_float(row.get("created_at")), reverse=True)
-    return [_guidance_row(row) for row in rows[:8]]
+    return [_guidance_row(row) for row in rows[:8]], partial
 
 
-def _guidance_candidate_files(guidance_dirs: list[Path], ids: list[str]) -> list[Path]:
-    exact = [
-        path
-        for guidance_dir in guidance_dirs
-        for item_id in ids
-        for path in _guidance_exact_paths(guidance_dir, item_id)
-        if path.exists()
-    ]
-    recent = [
-        path
-        for guidance_dir in guidance_dirs
-        for path in sorted(guidance_dir.glob("*.jsonl"))[:32]
-    ]
-    return _dedupe_paths([*exact, *recent])
+def _directory_children(directory: Path) -> tuple[list[Path], bool]:
+    try:
+        return sorted(directory.iterdir()), False
+    except (FileNotFoundError, NotADirectoryError):  # absent: 这些普通布局都是可选的。
+        return [], False
+    except OSError:
+        return [], True
 
 
-def _guidance_dirs(workspace: Path) -> list[Path]:
-    candidates = [
-        workspace / "guidance",
-        workspace / "conversations" / "guidance",
-        workspace / "work" / "guidance",
-        *sorted((workspace / "workspace" / "runtime" / "workspaces").glob("*/conversations/guidance")),
-        *sorted((workspace / "tasks").glob("*/work/guidance")),
-        *sorted((workspace / "tasks").glob("*/*/work/guidance")),
-    ]
-    existing = [path for path in candidates if path.exists() and _inside_workspace(path, workspace)]
-    return _dedupe_paths([*_marked_guidance_dirs_in_workspace(workspace), *existing])
+def _guidance_candidate_files(guidance_dirs: list[Path], ids: list[str]) -> tuple[list[Path], bool]:
+    candidates = []
+    partial = False
+    for directory in guidance_dirs:
+        children, unavailable = _directory_children(directory)
+        partial |= unavailable
+        present = set(children)
+        candidates.extend(path for item_id in ids for path in _guidance_exact_paths(directory, item_id) if unavailable or path in present)
+        candidates.extend([path for path in children if path.match("*.jsonl")][:32])
+    return _dedupe_paths(candidates), partial
+
+
+def _guidance_dirs(workspace: Path) -> tuple[list[Path], bool]:
+    marked, partial = _marked_guidance_dirs_in_workspace(workspace)
+    candidates = [workspace / "guidance", workspace / "conversations/guidance", workspace / "work/guidance"]
+    spaces_root = workspace / "workspace/runtime/workspaces"
+    task_root = workspace / "tasks"
+    for base, suffix in ((spaces_root, "conversations/guidance"), (task_root, "work/guidance")):
+        if not _inside_workspace(base, workspace):
+            continue
+        children, unavailable = _directory_children(base)
+        partial |= unavailable
+        for child in children:
+            if not _inside_workspace(child, workspace):
+                continue
+            candidates.append(child / suffix)
+            if base == task_root:
+                deeper, unavailable = _directory_children(child)
+                partial |= unavailable
+                candidates.extend(entry / suffix for entry in deeper)
+    existing = []
+    for path in candidates:
+        if not _inside_workspace(path, workspace):
+            continue
+        present, unreadable = _guidance_directory_present(path)
+        partial |= unreadable
+        if present:
+            existing.append(path)
+    return _dedupe_paths([*marked, *existing]), partial
+
+
+def _guidance_directory_present(path: Path) -> tuple[bool, bool]:
+    try:
+        path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False, False
+    except OSError:
+        return False, True
+    return True, False
 
 
 def _guidance_exact_paths(guidance_dir: Path, item_id: str) -> list[Path]:
@@ -536,13 +589,23 @@ def _read_json_dict(path: Path) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
-def _read_jsonl_dicts(path: Path) -> list[dict[str, Any]]:
+def _read_jsonl_dicts(path: Path) -> tuple[list[dict[str, Any]], bool]:
     try:
         # JSONL 记录边界只能是物理 LF：splitlines() 会在 U+0085/U+2028/U+2029 等合法正文字符处切开记录。
         lines = jsonl_lines(path.read_text(encoding="utf-8"))
-    except OSError:
-        return []
-    return [payload for line in lines if isinstance((payload := _json_line(line)), dict)]
+    except (OSError, UnicodeError):
+        return [], True
+    rows = []
+    partial = False
+    for line in lines:
+        if not line.strip():
+            continue
+        payload = _json_line(line)
+        if isinstance(payload, dict):
+            rows.append(payload)
+        else:
+            partial = True
+    return rows, partial
 
 
 def _json_line(line: str) -> object:

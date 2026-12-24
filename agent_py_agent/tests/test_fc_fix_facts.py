@@ -4,6 +4,7 @@ import time
 from contextlib import closing, contextmanager
 from types import SimpleNamespace
 
+from agent_py_agent.agent.memory_archive import compact_runtime_handoff as handoff
 from agent_py_agent.agent.memory_archive import tool_output_retention as retention
 from agent_py_agent.agent.observability import task_call_retention as calls
 from agent_py_agent.agent.user_space import kept_files
@@ -65,3 +66,19 @@ def test_end_of_kept_page_resumes_at_first_disk_item(tmp_path):
         second = retention._retire_runtime_facts(request, 7, first["cursor"])
         assert second["items"] == 1 and second["deleted"] == 0
         assert second["complete"] and second["cursor"]["facts_after"] == ""
+
+
+def test_partial_guidance_report_keeps_readable_entries_and_coverage(tmp_path, monkeypatch):
+    directory = tmp_path / "conversations/guidance"
+    directory.mkdir(parents=True)
+    row = {"target_id": "task-one", "guidance_id": "ordinary-note", "message": "继续做图"}
+    entry = SimpleNamespace(target_id=row["target_id"], guidance_id=row["guidance_id"], to_dict=lambda: row)
+    from agent_py_agent.agent.conversation import store as conversation_store
+
+    guidance = SimpleNamespace(is_db_backed_readonly=lambda: True, recent_readonly_report=lambda kind, target, *, limit:
+                               ([entry], [{"code": "incomplete_source"}]) if kind == "task" else ([], []))
+    store = SimpleNamespace(guidance=guidance)
+    monkeypatch.setattr(conversation_store, "ConversationStore", lambda source, *, initialize: store)
+    result = handoff.build_runtime_handoff(tmp_path, ["task-one"])
+    assert result["source_coverage"]["guidance"] == "partial"
+    assert [note["message"] for note in result["recent_guidance"]] == ["继续做图"]
