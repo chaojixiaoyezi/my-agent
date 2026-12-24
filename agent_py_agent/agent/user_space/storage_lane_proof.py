@@ -15,6 +15,9 @@ from ..local_storage.cold_segment_engine import source_stamp
 
 # 完结时间不随命中续期。外部改写即使没有活动提示且元数据碰撞，也由每日限页复核接手。
 _STORAGE_LANE_AUDIT_SECONDS = 86400
+# 一个人的旧数据隔这么久看一遍就够。他每说一句话库就变一次，照着变化去看，等于每句话都从头看一遍。
+# measured: 12-23 的逐次账单里旧数据整理看一遍约 200 次文件调用，12-24 的账单里升级检查看一遍 225 次；晚一小时没有差别
+OWNER_STORAGE_REVISIT_SECONDS = 3600
 # 单份车道完结提示的编码字节上限，越界即按未证处理。
 _STORAGE_PROOF_MAX_BYTES = 64 * 1024
 # 单个 owner 一条车道最多跟踪的库文件、侧车、旧件和发现目录数。
@@ -169,6 +172,13 @@ class StorageLaneProofs:
             return False
         parents = set()
         return all(stamp == _stamp(owner, name, parents) for name, stamp in sources.items())
+
+    # LLM: 只认查完、当时没事可做的那一次；没查完的没有记录。换了策略、到了它自己的期限就不算。
+    # 函数用途: 这个人是不是一小时内刚查完，这期间他的库再怎么变都不必重查。
+    def looked_recently(self, owner, policy):
+        record, now = self._recent.get(owner), time.time()
+        return (record is not None and 0 <= now - record["completed"] < OWNER_STORAGE_REVISIT_SECONDS
+                and (record["due"] is None or now < record["due"]) and record["version"] == _digest(policy))
 
     def begin(self, owner, policy):
         """只从原有的分页、活动、重试和到期入口调用，不逐拍遍历缓存或读票。"""

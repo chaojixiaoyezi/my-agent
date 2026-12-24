@@ -307,9 +307,14 @@ def _learning_root_stamp(store):
     return root, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+# LLM: 库里的任务记录只有一个写入口，每写一次计数就变：计数没变，查空的结论就一直成立。隔这么久再看一遍只是兜底，和安静的人同一个间隔。
+# measured: 12-24 逐条账单里，每个在线的人每分钟为它查一遍，一遍 95–139 次文件调用；有过任务的人是每 5 秒一遍
+_KEPT_EMPTY_RECHECK_SECONDS = 1800.0
+
+
 def _learning_empty_recheck(stamp):
     if isinstance(stamp, tuple) and stamp and stamp[0] == "kept":
-        return 60.0 if stamp[2] == 0 else 5.0
+        return _KEPT_EMPTY_RECHECK_SECONDS
     # 仅目录物理为空时没有旧文件可被原位改写；探一项即可。其余沿用原五秒索引复核。
     try:
         with os.scandir(stamp[0]) as entries:

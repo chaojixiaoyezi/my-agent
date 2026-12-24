@@ -15,7 +15,7 @@ import pytest
 
 from agent_py_agent.agent import owner_activity_index as activity
 from agent_py_agent.agent import owner_wake_discovery as discovery
-from agent_py_agent.agent.user_space import owner_directory_index
+from agent_py_agent.agent.user_space import owner_directory_index, storage_lane_proof
 from agent_py_agent.agent.user_space.automatic_storage_upgrade import AutomaticStorageUpgrade
 from agent_py_agent.cli import gateway_loops as loops
 
@@ -292,6 +292,7 @@ def test_new_store_after_idle_is_presented_to_upgrade(tmp_path, monkeypatch, loc
             return True
 
         monkeypatch.setattr(worker, "_advance_owner", advance)
+        monkeypatch.setattr(storage_lane_proof, "OWNER_STORAGE_REVISIT_SECONDS", 0)  # 上次看过已经满一小时
         _upgrade(worker)
         assert len(selected) == 1 and selected[0][0] == target / "data/local_store.sqlite3"
 

@@ -60,3 +60,28 @@ def test_unfinished_tidying_is_taken_up_again_without_waiting_for_the_hour(lanes
     assert owner in lanes.controller._retry or owner in lanes.controller._backlog
     lanes.run()
     assert lanes.domains[owner]
+
+
+def test_talking_does_not_restart_the_upgrade_check_within_the_hour(lanes):
+    _talk(lanes, 0)
+    lanes.run(gateway_loops._OWNER_STORAGE_REVISIT_SECONDS)
+    assert lanes.visits == dict.fromkeys(lanes.homes, 1)
+    for number in range(1, 6):
+        _talk(lanes, number)
+        lanes.run()
+        assert not lanes.visits, number
+    lanes.run(gateway_loops._OWNER_STORAGE_REVISIT_SECONDS)
+    assert lanes.visits == dict.fromkeys(lanes.homes, 1)
+
+
+def test_an_unfinished_upgrade_check_is_taken_up_again_without_waiting_for_the_hour(lanes, monkeypatch):
+    owner = lanes.homes[1]
+    _talk(lanes, 0)
+    with monkeypatch.context() as patch:
+        patch.setattr(lanes.worker._proofs, "finish", lambda *_args, **_options: False)
+        lanes.run(gateway_loops._OWNER_STORAGE_REVISIT_SECONDS)
+        assert lanes.visits[owner] == 1
+    lanes.run()
+    assert lanes.visits[owner] == 1
+    lanes.run()
+    assert not lanes.visits

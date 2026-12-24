@@ -152,6 +152,8 @@ def test_quiet_restart_and_changed_sources_only(tmp_path, monkeypatch, index):
     assert not lanes.visits and not lanes.domains
     new = _store(owner / "workspace/runtime/workspaces/other/local_store/local.db")
     lanes.run()
+    assert not lanes.visits  # 刚看过的人，一小时内不因为库变了就重看
+    lanes.run(_NEXT_LOOK_SECONDS)
     assert lanes.visits == {owner: 1} and lanes.prunes[new] == 1
     assert not lanes.domains
     lanes.run()
@@ -469,7 +471,7 @@ def test_existing_backup_mtime_reopens_only_its_owner(tmp_path, monkeypatch):
     lanes.warm()
     old = time.time() - (shadow_rebuild.SHADOW_REBUILD_BACKUP_RETENTION_DAYS + 1) * 86400
     os.utime(backup, (old, old))
-    lanes.run()
+    lanes.run(_NEXT_LOOK_SECONDS)
     assert lanes.visits == {lanes.homes[1]: 1}
     assert not backup.exists()
 

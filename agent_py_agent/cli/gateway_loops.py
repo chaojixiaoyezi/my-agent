@@ -167,6 +167,9 @@ from ..agent.user_space.owner_resolver import (
     resolve_owner_home,
     resolve_owner_home_location,
 )
+from ..agent.user_space.storage_lane_proof import (
+    OWNER_STORAGE_REVISIT_SECONDS as _OWNER_STORAGE_REVISIT_SECONDS,
+)
 from ..agent.user_space.storage_lanes import STORAGE_LANE_SLICE_BYTES, STORAGE_LANE_SLICE_MS
 from .gateway_lane_retry import (
     BackgroundLaneRetry,
@@ -4261,11 +4264,6 @@ def owner_storage_activated_at(owner_root: Path) -> float | None:
         return None
     value = row[0] if row else None
     return float(value) if type(value) in (int, float) and math.isfinite(value) and value > 0 else None
-
-
-# 一个人的旧数据隔这么久整理一遍就够。他每说一句话库就变一次，照着变化去看，等于每句话都从头整理一遍。
-# measured: 12-23 的逐次账单里，看一遍约 200 次文件调用；旧数据按天归档，晚一小时没有差别
-_OWNER_STORAGE_REVISIT_SECONDS = 3600
 
 
 class _GatewayStorageMigrationController:

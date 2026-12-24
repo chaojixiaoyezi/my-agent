@@ -190,7 +190,8 @@ class AutomaticStorageUpgrade:
                         if stop_event.wait(min(self.idle_seconds, STORAGE_LANE_SLICE_MS / 1000)):
                             return
                         continue
-                    proof = self._proofs.begin(owner, self._policy(owner))
+                    policy = self._policy(owner)
+                    proof = None if self._proofs.looked_recently(owner, policy) else self._proofs.begin(owner, policy)
                     if proof is None:
                         self._current_owner = None
                         if not self._steady and stop_event.wait(min(self.idle_seconds, STORAGE_LANE_SLICE_MS / 1000)):
