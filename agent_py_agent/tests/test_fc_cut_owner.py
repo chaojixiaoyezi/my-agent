@@ -2,8 +2,14 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from unittest.mock import patch
 
+import pytest
+
+from agent_py_agent.agent.conversation import ConversationStore, session_list_index
+from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft
+from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionScanBudget
 from agent_py_agent.agent.runtime_db.recovery_guard import sqlite_wakeup
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.kept_helpers import put_kept
@@ -45,3 +51,65 @@ def test_kept_schedule_generation_sees_committed_change_next_wake(tmp_path):
         assert before[0] == after[0] == 1 and after[3] == before[3] + 1
     finally:
         kept_files.close_connections(owner, scope="user")
+
+
+def _publish_task(root, title, now):
+    tasks = ConversationStore(root).session_tasks
+    task = tasks.create(SessionTaskDraft("sender", "reader", title), now=now)
+    tasks._list_index().refresh_page(budget=RetentionScanBudget.default())
+    return task.task_id
+
+
+@pytest.mark.parametrize("runtime", [True, False], ids=["runtime", "legacy"])
+def test_published_page_reads_header_once_in_existing_snapshot(tmp_path, monkeypatch, runtime):
+    owner = tmp_path / "owners" / "local" / "alice" if runtime else tmp_path / "old-layout"
+    owner.mkdir(parents=True)
+    root = owner / "conversations"
+    try:
+        first = _publish_task(root, "first", 1.0)
+        index = ConversationStore(root).session_tasks._list_index()
+        original = session_list_index.readonly_sqlite_connection
+        statements = []
+
+        @contextmanager
+        def observe(path, *, blocking, stable_wal_snapshot, deadline=None, require_private_directory=True):
+            with original(path, blocking=blocking, stable_wal_snapshot=stable_wal_snapshot,
+                          deadline=deadline, require_private_directory=require_private_directory) as conn:
+                conn.set_trace_callback(statements.append)
+                try:
+                    yield conn
+                finally:
+                    conn.set_trace_callback(None)
+
+        monkeypatch.setattr(session_list_index, "readonly_sqlite_connection", observe)
+        with sqlite_wakeup():
+            page = index.page(limit=1, filter_key="reader", projection_only=True)
+        assert [row["task_id"] for row in page["items"]] == [first]
+        relation = "conv_list_meta" if runtime else "meta"
+        selects = [sql for sql in statements if f" FROM {relation} " in sql]
+        assert len(selects) == 1, selects
+    finally:
+        if runtime:
+            kept_files.close_connections(owner, scope="user")
+
+
+@pytest.mark.parametrize("runtime", [True, False], ids=["runtime", "legacy"])
+def test_published_page_sees_separate_writer_next_wake(tmp_path, runtime):
+    owner = tmp_path / "owners" / "local" / "alice" if runtime else tmp_path / "old-layout"
+    owner.mkdir(parents=True)
+    root = owner / "conversations"
+    try:
+        first = _publish_task(root, "first", 1.0)
+        index = ConversationStore(root).session_tasks._list_index()
+        with sqlite_wakeup():
+            before = index.page(limit=2, filter_key="reader", projection_only=True)
+        with ThreadPoolExecutor(max_workers=1) as writer:
+            second = writer.submit(_publish_task, root, "second", 2.0).result()
+        with sqlite_wakeup():
+            after = index.page(limit=2, filter_key="reader", projection_only=True)
+        assert [row["task_id"] for row in before["items"]] == [first]
+        assert [row["task_id"] for row in after["items"]] == [second, first]
+        assert after["publication_position"] > before["publication_position"]
+    finally:
+        if runtime:
+            kept_files.close_connections(owner, scope="user")
