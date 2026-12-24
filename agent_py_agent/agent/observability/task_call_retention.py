@@ -23,6 +23,7 @@ from functools import partial
 from itertools import islice
 from pathlib import Path
 
+from ..common import step_looks
 from ..common.agent_time import cold_segment_bucket
 from ..common.directory_lock import locked_private_directory
 from ..common.nofollow_fs import (
@@ -1191,6 +1192,21 @@ def _read_pointer(owner, pointer, *, envelope=False):
     return decoded if envelope else decoded[1]
 
 
+# 函数用途: 开一个新的分片文件并登记，返回名字、写入位置 0 和句柄。
+def _new_segment(owner, db, bucket, index_bucket, now):
+    os.close(open_directory_beneath(owner, _SEGMENTS, create=True))
+    serial = db.execute('SELECT coalesce(max(serial),0)+1 FROM segments').fetchone()[0]
+    while True:
+        segment = segment_name(bucket, '.jsonl', token=f'{serial:016d}')
+        try:
+            fd = open_private_lock_beneath(owner, (*_SEGMENTS, segment), exclusive=True)
+            break
+        except FileExistsError:
+            serial += 1
+    db.execute('INSERT INTO segments VALUES (?,?,?,?,?,?,?,?)', (segment, index_bucket, serial, 0, now, 0, 0, ''))
+    return segment, 0, fd
+
+
 def _append_frame(
     owner, db, name, raw, updated, now, period, max_bytes, *, pos=0, source_size=None, anchor=None, head_only=False
 ):
@@ -1233,42 +1249,34 @@ def _append_frame(
     fresh = (
         current is None or current['retiring'] is not None or (max_bytes and current['size'] + len(line) > max_bytes)
     )
-    directory = open_directory_beneath(owner, _SEGMENTS, create=True)
-    try:
-        if fresh:
-            serial = db.execute('SELECT coalesce(max(serial),0)+1 FROM segments').fetchone()[0]
-            while True:
-                segment = segment_name(bucket, '.jsonl', token=f'{serial:016d}')
-                try:
-                    fd = open_private_lock_beneath(owner, (*_SEGMENTS, segment), exclusive=True)
-                    break
-                except FileExistsError:
-                    serial += 1
-            start = 0
-            db.execute(
-                'INSERT INTO segments VALUES (?,?,?,?,?,?,?,?)', (segment, index_bucket, serial, 0, now, 0, 0, '')
-            )
-        else:
-            segment, start = current['name'], current['size']
-            fd = _openat_file(directory, segment, os.O_RDWR, 0o600)
+    if fresh:
+        segment, start, fd = _new_segment(owner, db, bucket, index_bucket, now)
+    elif db.fd is not None and db.name == current['name']:
+        # 同一笔里刚写过这一段（轮次和任务头各一条），接着用手里的句柄，不再逐级打开一遍。
+        segment, start, fd = current['name'], current['size'], os.dup(db.fd)
+    else:
+        segment, start = current['name'], current['size']
+        directory = open_directory_beneath(owner, _SEGMENTS, create=True)
         try:
-            info = os.fstat(fd)
-            if info.st_size < start:
-                raise ValueError('TASK_PACK_SEGMENT_TRUNCATED')
-            if not fresh and (info.st_mtime_ns != current['mtime_ns'] or info.st_size != start):
-                # 只有已提交的尾帧仍匹配才允许切除中断事务的尾巴。
-                tail = os.pread(fd, start - current['last_offset'], current['last_offset'])
-                if sha256_hex(tail) != current['tail_sha']:
-                    raise ValueError('TASK_PACK_COMMITTED_SEGMENT_CHANGED')
-            if info.st_size > start:
-                os.ftruncate(fd, start)
-            append_chunks(fd, start, (line,), short_write_error=OSError('TASK_PACK_SHORT_WRITE'))
-            db.dirty(segment, fd, fresh)
-            current_info = os.fstat(fd)
+            fd = _openat_file(directory, segment, os.O_RDWR, 0o600)
         finally:
-            os.close(fd)
+            os.close(directory)
+    try:
+        info = os.fstat(fd)
+        if info.st_size < start:
+            raise ValueError('TASK_PACK_SEGMENT_TRUNCATED')
+        if not fresh and (info.st_mtime_ns != current['mtime_ns'] or info.st_size != start):
+            # 只有已提交的尾帧仍匹配才允许切除中断事务的尾巴。
+            tail = os.pread(fd, start - current['last_offset'], current['last_offset'])
+            if sha256_hex(tail) != current['tail_sha']:
+                raise ValueError('TASK_PACK_COMMITTED_SEGMENT_CHANGED')
+        if info.st_size > start:
+            os.ftruncate(fd, start)
+        append_chunks(fd, start, (line,), short_write_error=OSError('TASK_PACK_SHORT_WRITE'))
+        db.dirty(segment, fd, fresh)
+        current_info = os.fstat(fd)
     finally:
-        os.close(directory)
+        os.close(fd)
     line_sha = sha256_hex(line)
     if anchor is not None:
         pending = (segment, start, len(line), line_sha)
@@ -1585,6 +1593,10 @@ def _loose(owner, name, max_bytes, *, for_packing=False):
         os.close(fd)
 
 
+def _source_look(owner, name):
+    return 'telemetry source', str(owner), name
+
+
 def _source_stamp(owner, name):
     try:
         fd = open_readonly_file_beneath(owner, (*_LEGACY, name))
@@ -1613,7 +1625,7 @@ def read_task_metadata(owner, task_id, *, max_bytes=_OWNER_INDEX_MAX_DOCUMENT_BY
         error = exc
     # 冷静期内旧程序可能更新原件，按版本读第一个校验成功的来源。
     try:
-        stamp = _source_stamp(owner, name)
+        stamp = step_looks.look_again(_source_look(owner, name), lambda: _source_stamp(owner, name))
     except (OSError, ValueError) as exc:
         stamp = None
         error = exc
@@ -1650,7 +1662,8 @@ def _check_segment_options(period, max_bytes):
 
 
 def _new_version(owner, task_id, entry):
-    stamp = _source_stamp(owner, task_id + '.json')
+    # 写之前在同一把锁里刚读过这条记录，旧原件那时看过就用那一眼。
+    stamp = step_looks.once(_source_look(owner, task_id + '.json'), lambda: _source_stamp(owner, task_id + '.json'))
     legacy_ns = stamp[3] if stamp else 0
     current_ns = _head_version(entry, _head_progress(entry)) if entry is not None else 0
     return max(time.time_ns(), legacy_ns + 1, current_ns + 1)
