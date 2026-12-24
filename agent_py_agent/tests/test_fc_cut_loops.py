@@ -232,3 +232,35 @@ def test_next_status_refresh_reads_the_new_public_label(tmp_path, monkeypatch):
     assert status_model_summary.status_model_summary(server, trusted=True)["default_model"] == "Model A"
     _publish_label(server.agent.home_paths, keys[1])
     assert status_model_summary.status_model_summary(server, trusted=True)["default_model"] == "Model B"
+
+
+def test_status_samples_two_marked_families_on_one_connection(tmp_path):
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    with kept_files.writable_process_scope():
+        try:
+            for folder in (paths.inbox, paths.processing):
+                assert kept_files.active_dir(folder) is not None
+            view = http_handlers._StatusRequestCounts(paths)
+            with patch.object(kept_files, "_borrow_read_connection", wraps=kept_files._borrow_read_connection) as borrow:
+                observed = view.stamp()
+            assert borrow.call_count == 1
+            assert observed == (("kept", 0), ("kept", 0))
+        finally:
+            kept_files.close_connections(paths.root, scope="gateway")
+
+
+def test_status_keeps_the_real_directory_for_unmigrated_family(tmp_path):
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    paths.processing.mkdir(parents=True)
+    try:
+        with kept_files.writable_process_scope():
+            put_kept(paths.inbox / "first.json", {"id": "first"})
+        with kept_files.writable_process_scope(False):
+            assert kept_files.active_dir(paths.processing) is None
+            view = http_handlers._StatusRequestCounts(paths)
+            pending, processing = view.stamp()
+            assert pending[0] == "kept"
+            stat = paths.processing.stat()
+            assert processing == (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    finally:
+        kept_files.close_connections(paths.root, scope="gateway")
