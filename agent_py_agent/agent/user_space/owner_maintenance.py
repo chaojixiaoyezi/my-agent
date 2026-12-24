@@ -119,7 +119,8 @@ def owner_lock_sidecar_dirs(home: MyAgentHomePaths) -> tuple[Path, ...]:
 def _context_uses_file_lock(context_dir: Path) -> bool:
     from . import kept_files
 
-    return kept_files.active_dir(context_dir) is None
+    with kept_files.writable_process_scope(False):
+        return kept_files.active_dir(context_dir) is None
 
 
 # LLM: 从可信owner根逐段nofollow固定已登记目录FD；通用清扫器全程dirfd并排除逻辑锁，原transition逐文件核权。

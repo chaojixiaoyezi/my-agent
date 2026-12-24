@@ -1354,8 +1354,9 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 parent_mode = parent.stat(follow_symlinks=False).st_mode
             except FileNotFoundError:
                 from ..user_space import kept_files
-                if kept_files.active_ref(path) is not None or kept_files.active_dir(path) is not None:
-                    continue
+                with kept_files.writable_process_scope(False):
+                    if kept_files.active_ref(path) is not None or kept_files.active_dir(path) is not None:
+                        continue
                 raise
             if not stat.S_ISDIR(parent_mode):
                 raise OSError(22, "unsafe pin source ancestor", str(parent))
@@ -1365,15 +1366,16 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
     def _stamp(self, path):
         from ..user_space import kept_files
 
-        if kept_files.active_ref(path) is not None:
-            try:
-                st = kept_files.stat(path)
-            except FileNotFoundError:  # absent: kept_files 中记录不存在时返回 None 代次
-                return None
-            return (0, st.revision, stat.S_IFREG, st.st_size, 0, 0)
-        if kept_files.active_dir(path) is not None:
-            tok = int(kept_files.change_token(path) or 0)
-            return (0, 1, stat.S_IFDIR, tok, 0, 0)
+        with kept_files.writable_process_scope(False):
+            if kept_files.active_ref(path) is not None:
+                try:
+                    st = kept_files.stat(path)
+                except FileNotFoundError:  # absent: kept_files 中记录不存在时返回 None 代次
+                    return None
+                return (0, st.revision, stat.S_IFREG, st.st_size, 0, 0)
+            if kept_files.active_dir(path) is not None:
+                tok = int(kept_files.change_token(path) or 0)
+                return (0, 1, stat.S_IFDIR, tok, 0, 0)
         try:
             info = path.stat(follow_symlinks=False)
             if stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
@@ -1432,7 +1434,9 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
     def _chunks(self, path, *, required=False, verifying=False, bind_stamp=None):
         from ..user_space import kept_files
 
-        if kept_files.active_ref(path) is not None:
+        with kept_files.writable_process_scope(False):
+            is_kept = kept_files.active_ref(path) is not None
+        if is_kept:
             try:
                 self._check_parents(path)
             except FileNotFoundError:
@@ -1440,7 +1444,8 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 if required:
                     raise
                 return
-            found = kept_files.read_with_stat(path)
+            with kept_files.writable_process_scope(False):
+                found = kept_files.read_with_stat(path)
             if found is None:
                 self._remember(path, None, None)
                 if required:
@@ -1801,7 +1806,9 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         from ..user_space.directory_paging import _native_directory_supported, directory_page
 
         filtered = path != self.workspace_inventory and self._filter_inventory(path)
-        if kept_files.active_dir(path) is not None:
+        with kept_files.writable_process_scope(False):
+            is_kept_dir = kept_files.active_dir(path) is not None
+        if is_kept_dir:
             pattern = "*.json" if path in self.thread_directories else "*"
             after_name = ""
             seen = 0
@@ -1817,7 +1824,8 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                     if filtered and path / name not in self.pin_ancestors:
                         continue
                     try:
-                        st = kept_files.stat(path / name)
+                        with kept_files.writable_process_scope(False):
+                            st = kept_files.stat(path / name)
                     except FileNotFoundError as exc:
                         raise _PinReadChanged(11, "pin directory member disappeared", str(path / name)) from exc
                     member = SimpleNamespace(
@@ -2165,10 +2173,15 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                      else dict.fromkeys((*unit.primary, *unit.observed)))
             for path in paths:
                 from ..user_space import kept_files
-                if kept_files.active_ref(path) is not None:
-                    try:
-                        st = kept_files.stat(path)
-                    except FileNotFoundError:  # absent: kept_files 中热源已删除时按缺失跳过
+                with kept_files.writable_process_scope(False):
+                    is_kept = kept_files.active_ref(path) is not None
+                    if is_kept:
+                        try:
+                            st = kept_files.stat(path)
+                        except FileNotFoundError:  # absent: kept_files 中热源已删除时按缺失跳过
+                            st = None
+                if is_kept:
+                    if st is None:
                         continue
                     newest = max(newest, st.st_mtime_ns)
                     yield 1
@@ -2433,9 +2446,12 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
     def _read_now(self, path, limit):
         from ..user_space import kept_files
 
-        if kept_files.active_ref(path) is not None:
+        with kept_files.writable_process_scope(False):
+            is_kept = kept_files.active_ref(path) is not None
+        if is_kept:
             self._check_parents(path)
-            found = kept_files.read_with_stat(path)
+            with kept_files.writable_process_scope(False):
+                found = kept_files.read_with_stat(path)
             if found is None:
                 return None, None, None
             raw, st = found
@@ -5170,12 +5186,13 @@ def _kept_directory_page(path: Path, pattern: str, *, after: str, limit: int):
     # A physical directory can host multiple disjoint filename families (e.g. requests/done).
     names = []
     all_complete = True
-    for ref in kept_files._select_dir_refs(resolve_kept_dirs(path), pattern):
-        batch, _, complete = kept_files.listing_page(
-            path, pattern, after=after, limit=limit, families={ref.family.name: ref.family},
-        )
-        names.extend(batch)
-        all_complete = all_complete and complete
+    with kept_files.writable_process_scope(False):
+        for ref in kept_files._select_dir_refs(resolve_kept_dirs(path), pattern):
+            batch, _, complete = kept_files.listing_page(
+                path, pattern, after=after, limit=limit, families={ref.family.name: ref.family},
+            )
+            names.extend(batch)
+            all_complete = all_complete and complete
     return sorted(names)[:limit], all_complete and len(names) <= limit
 
 
@@ -5212,7 +5229,8 @@ def _kept_budgeted_thread_paths(context: _RetentionScanContext, threads_dir: Pat
         selected = sorted(set(cached))
         complete_window = cursor["window_complete"]
     else:
-        selected, _, complete_window = kept_files.listing_page(threads_dir, "*.json", after=after, limit=limit)
+        with kept_files.writable_process_scope(False):
+            selected, _, complete_window = kept_files.listing_page(threads_dir, "*.json", after=after, limit=limit)
     for index, name in enumerate(selected[:limit]):
         if budget.exhausted():
             context.scan_partial = True
@@ -5265,13 +5283,15 @@ def _conversation_actions(
                 context.scan_cursor[_scan_cursor_key(home, "conversation", root)] = {"after": "", "retry": True}
             continue
         threads_dir = root / "threads"
-        if kept_files.active_dir(threads_dir) is not None:
-            paths = (
-                [threads_dir / name for name in kept_files.listing(threads_dir, "*.json")]
-                if context is None or context.scan_budget is None
-                else _kept_budgeted_thread_paths(context, threads_dir, _scan_cursor_key(home, "conversation", root))
-            )
-        else:
+        with kept_files.writable_process_scope(False):
+            is_kept_threads = kept_files.active_dir(threads_dir) is not None
+            if is_kept_threads:
+                paths = (
+                    [threads_dir / name for name in kept_files.listing(threads_dir, "*.json")]
+                    if context is None or context.scan_budget is None
+                    else _kept_budgeted_thread_paths(context, threads_dir, _scan_cursor_key(home, "conversation", root))
+                )
+        if not is_kept_threads:
             paths = (sorted(threads_dir.glob("*.json")) if context is None or context.scan_budget is None else
                      _budgeted_scan_paths(context, threads_dir, _scan_cursor_key(home, "conversation", root)))
         wake_index = _WakeFamilyIndex(root / "wake_queue")
@@ -5285,10 +5305,11 @@ def _conversation_actions(
             return parties
 
         for thread_path in paths:
-            report = read_json_object_report(
-                thread_path,
-                context="memory_retention.conversation_thread",
-            )
+            with kept_files.writable_process_scope(False):
+                report = read_json_object_report(
+                    thread_path,
+                    context="memory_retention.conversation_thread",
+                )
             if report.load_error is not None:
                 errors.append(
                     MemoryRetentionError(
@@ -5598,17 +5619,20 @@ def _subagent_run_settled(home: object, run_id: str, cutoff: float) -> bool:
 # LLM: 两个共享路由只读一次；缺文件是空表，任何读取错误保护整个会话根并报告原因。
 # 函数用途: 收集仍被路由或用户最近会话索引绑定的线程。
 def _bound_thread_ids(root: Path, errors: list[MemoryRetentionError]) -> set[str] | None:
+    from ..user_space import kept_files
+
     bound: set[str] = set()
     unreadable = False
-    for name in ("channel_bindings.json", "user_latest_threads.json"):
-        path = root / name
-        report = read_json_object_report(path, context="memory_retention.binding_index")
-        if report.load_error is not None:
-            errors.append(MemoryRetentionError("MEMORY_RETENTION_BINDING_INDEX_UNREADABLE", str(path),
-                str(report.load_error.get("error_type") or "unreadable binding index")))
-            unreadable = True
-        else:
-            bound.update(value for value in report.payload.values() if isinstance(value, str))
+    with kept_files.writable_process_scope(False):
+        for name in ("channel_bindings.json", "user_latest_threads.json"):
+            path = root / name
+            report = read_json_object_report(path, context="memory_retention.binding_index")
+            if report.load_error is not None:
+                errors.append(MemoryRetentionError("MEMORY_RETENTION_BINDING_INDEX_UNREADABLE", str(path),
+                    str(report.load_error.get("error_type") or "unreadable binding index")))
+                unreadable = True
+            else:
+                bound.update(value for value in report.payload.values() if isinstance(value, str))
     return None if unreadable else bound
 
 
@@ -5673,20 +5697,21 @@ def _conversation_candidates(
 def _present_conversation_paths(candidates: set[Path]) -> tuple[Path, ...]:
     from ..user_space import kept_files
 
-    return tuple(
-        sorted(
-            {
-                path.resolve(strict=False)
-                for path in candidates
-                if (
-                    kept_files.exists(path)
-                    if kept_files.active_ref(path) is not None
-                    else (path.exists() and path.is_file() and not path.is_symlink())
-                )
-            },
-            key=str,
+    with kept_files.writable_process_scope(False):
+        return tuple(
+            sorted(
+                {
+                    path.resolve(strict=False)
+                    for path in candidates
+                    if (
+                        kept_files.exists(path)
+                        if kept_files.active_ref(path) is not None
+                        else (path.exists() and path.is_file() and not path.is_symlink())
+                    )
+                },
+                key=str,
+            )
         )
-    )
 
 
 # LLM: usage路径复用原安全文件名；父目录及叶必须真实目录/普通文件，异常不当作缺失，不跟随链接。
@@ -5861,18 +5886,19 @@ class _WakeFamilyIndex:
     def _listing(self, directory: Path, build):
         from ..user_space import kept_files
 
-        if kept_files.active_dir(directory) is not None:
-            tok = kept_files.change_token(directory) or 0
-            stamp = (-1, -1, 0, 0, int(tok))
-            cached = self._listings.get(directory)
-            if cached is not None and cached[0] == stamp:
-                return cached[1]
-            listing = build(directory)
-            if (kept_files.change_token(directory) or 0) == tok:
-                self._listings[directory] = (stamp, listing)
-            else:
-                self._listings.pop(directory, None)
-            return listing
+        with kept_files.writable_process_scope(False):
+            if kept_files.active_dir(directory) is not None:
+                tok = kept_files.change_token(directory) or 0
+                stamp = (-1, -1, 0, 0, int(tok))
+                cached = self._listings.get(directory)
+                if cached is not None and cached[0] == stamp:
+                    return cached[1]
+                listing = build(directory)
+                if (kept_files.change_token(directory) or 0) == tok:
+                    self._listings[directory] = (stamp, listing)
+                else:
+                    self._listings.pop(directory, None)
+                return listing
         before = _directory_signature(directory)
         cached = self._listings.get(directory)
         if before is not None and cached is not None and cached[0] == before:
@@ -5934,11 +5960,12 @@ def _directory_signature(directory: Path) -> tuple[int, int, int, int, int] | No
 def _sorted_json_names(directory: Path) -> list[str]:
     from ..user_space import kept_files
 
-    if kept_files.active_dir(directory) is not None:
-        names = set(kept_files.listing(directory, "*.json"))
-        if os.path.isdir(directory):
-            names.update(path.name for path in directory.glob("*.json"))
-        return sorted(names)
+    with kept_files.writable_process_scope(False):
+        if kept_files.active_dir(directory) is not None:
+            names = set(kept_files.listing(directory, "*.json"))
+            if os.path.isdir(directory):
+                names.update(path.name for path in directory.glob("*.json"))
+            return sorted(names)
     return sorted(path.name for path in directory.glob("*.json"))
 
 
@@ -5953,17 +5980,18 @@ def _wake_directory_owners(directory: Path) -> tuple[dict[str, list[Path]], tupl
 
     owners: dict[str, list[Path]] = {}
     unreadable: list[MemoryRetentionError] = []
-    if kept_files.active_dir(directory) is not None:
-        seen_names: set[str] = set()
-        for name in kept_files.listing(directory, "*.json"):
-            seen_names.add(name)
-            path = directory / name
-            owners.setdefault(_wake_file_thread(path, unreadable), []).append(path)
-        if os.path.isdir(directory):
-            for path in directory.glob("*.json"):
-                if path.name not in seen_names:
-                    owners.setdefault(_wake_file_thread(path, unreadable), []).append(path)
-        return owners, tuple(unreadable)
+    with kept_files.writable_process_scope(False):
+        if kept_files.active_dir(directory) is not None:
+            seen_names: set[str] = set()
+            for name in kept_files.listing(directory, "*.json"):
+                seen_names.add(name)
+                path = directory / name
+                owners.setdefault(_wake_file_thread(path, unreadable), []).append(path)
+            if os.path.isdir(directory):
+                for path in directory.glob("*.json"):
+                    if path.name not in seen_names:
+                        owners.setdefault(_wake_file_thread(path, unreadable), []).append(path)
+            return owners, tuple(unreadable)
     if directory.exists():
         for path in directory.glob("*.json"):
             owners.setdefault(_wake_file_thread(path, unreadable), []).append(path)
@@ -5973,7 +6001,10 @@ def _wake_directory_owners(directory: Path) -> tuple[dict[str, list[Path]], tupl
 # LLM: 读不出的文件把结构化错误追加进 errors 并返回空串（空串不会等于任何真实 thread_id）。
 # 函数用途: 读出一个唤醒相关文件顶层记录的 thread_id。
 def _wake_file_thread(path: Path, errors: list[MemoryRetentionError]) -> str:
-    report = read_json_object_report(path, context="memory_retention.conversation_wake")
+    from ..user_space import kept_files
+
+    with kept_files.writable_process_scope(False):
+        report = read_json_object_report(path, context="memory_retention.conversation_wake")
     if report.load_error is None:
         return str(report.payload.get("thread_id") or "")
     errors.append(MemoryRetentionError("MEMORY_RETENTION_CONVERSATION_WAKE_INVALID", str(path), "wake state is unreadable"))
@@ -6350,14 +6381,15 @@ def _sqlite_member_identity(path: Path) -> str | None:
 def file_fingerprint(path: Path) -> str:
     from ..user_space import kept_files
 
-    if kept_files.active_ref(path) is not None:
-        try:
-            found = kept_files.read_with_stat(path)
-        except OSError:
-            return "unreadable"
-        if found is None:
-            return "missing"
-        return hashlib.sha256(found[0]).hexdigest()
+    with kept_files.writable_process_scope(False):
+        if kept_files.active_ref(path) is not None:
+            try:
+                found = kept_files.read_with_stat(path)
+            except OSError:
+                return "unreadable"
+            if found is None:
+                return "missing"
+            return hashlib.sha256(found[0]).hexdigest()
     observed = _transcript_sqlite_fingerprint(path)
     if observed is not None:
         return observed
