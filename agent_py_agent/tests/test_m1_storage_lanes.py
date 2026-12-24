@@ -29,6 +29,9 @@ from agent_py_agent.agent.user_space.owner_resolver import (
 from agent_py_agent.cli import gateway_loops
 from agent_py_agent.cli.models import GatewayRunContext
 
+# 归档车道看过一个人后，一小时内不再为他从头看（test_fc_storage_lane_revisit 钉住这条）。
+_NEXT_LOOK_SECONDS = gateway_loops._OWNER_STORAGE_REVISIT_SECONDS + 61
+
 
 class _Clock:
     """只在指定的车道模块推进时间；真实文件时间、SQLite 和 pytest 的时钟不变。"""
@@ -155,7 +158,7 @@ def test_quiet_restart_and_changed_sources_only(tmp_path, monkeypatch, index):
     assert not lanes.visits
     (owner / "runtime.db-wal").touch()
     lanes.registry.record(lanes.ids[index])
-    lanes.run()
+    lanes.run(_NEXT_LOOK_SECONDS)
     assert lanes.visits == {owner: 1}
     assert lanes.domains == {owner: len(migration.DOMAIN_ORDER)}
 
@@ -173,7 +176,7 @@ def test_legacy_arrival_in_existing_shard_reaches_real_compactor(tmp_path, monke
     lanes.run()
     assert not lanes.domains
     path.write_bytes(data)
-    lanes.run()
+    lanes.run(_NEXT_LOOK_SECONDS)
     assert lanes.domains == {owner: len(migration.DOMAIN_ORDER)}
     db = owner.joinpath(*tool_result_blobs.SEGMENTS, "index.sqlite3")
     with closing(sqlite3.connect(db)) as conn:
@@ -187,7 +190,7 @@ def test_release_version_invalidates_once_and_damaged_proof_recovers(tmp_path, m
     lanes = _Lanes(tmp_path, monkeypatch)
     lanes.warm()
     monkeypatch.setattr(schema, "RUNTIME_DB_SUPPORTED_SCHEMA_GENERATION", schema.RUNTIME_DB_SUPPORTED_SCHEMA_GENERATION + 1)
-    lanes.run()
+    lanes.run(_NEXT_LOOK_SECONDS)
     assert set(lanes.visits) == set(lanes.domains) == set(lanes.homes)
     lanes.run()
     assert not lanes.visits and not lanes.domains
@@ -253,7 +256,8 @@ def test_daily_audit_capped_and_never_extended_by_stamp_hits(tmp_path, monkeypat
     lanes.run(seconds=86400 - 5 * 60)
     assert not lanes.visits and not lanes.domains
     visited, migrated = Counter(), Counter()
-    for seconds in (301, 61, 61, 61, 61, 61):
+    # 刚看过、当时没变的人，归档车道要等满一小时才再看；看齐所有人因此多一轮。
+    for seconds in (301, 61, 61, 61, 61, 61, _NEXT_LOOK_SECONDS, 61, 61):
         lanes.run(seconds=seconds)
         assert len(lanes.visits) <= 5 and len(lanes.domains) <= 5
         visited.update(lanes.visits)
@@ -271,7 +275,7 @@ def test_far_owner_hint_wakes_both_lanes_and_keeps_view_hint(tmp_path, monkeypat
     assert not lanes.visits and not lanes.domains
     (owner / "runtime.db-wal").touch()
     lanes.registry.note_completed_turn(key)
-    lanes.run()
+    lanes.run(_NEXT_LOOK_SECONDS)
     assert lanes.visits == {owner: 1} and lanes.domains == {owner: len(migration.DOMAIN_ORDER)}
     assert lanes.registry.take_view_activity() == key
     assert lanes.registry.take_upgrade_activity() is None
@@ -292,7 +296,7 @@ def test_compact_nested_legacy_and_policy_change_reopen_without_early_unlink(tmp
     data = b'{"synthetic":42}'
     path = folder / (hashlib.sha256(data).hexdigest() + ".json")
     path.write_bytes(data)
-    lanes.run()
+    lanes.run(_NEXT_LOOK_SECONDS)
     assert set(lanes.domains) == {owner}
     assert path.read_bytes() == data
     assert store_io.read_packed(compact, path.relative_to(compact).parts, max_bytes=1024) == data
@@ -301,10 +305,10 @@ def test_compact_nested_legacy_and_policy_change_reopen_without_early_unlink(tmp
     assert not lanes.domains
     policy.write_text(json.dumps({**MemoryRetentionPolicy().to_dict(), "legal_hold": True}))
     lanes.agent.config.legacy_segment_unlink_grace_days = 0
-    lanes.run()
+    lanes.run(_NEXT_LOOK_SECONDS)
     assert owner in lanes.domains and path.is_file()
     policy.write_text(json.dumps(MemoryRetentionPolicy().to_dict()))
-    lanes.run()
+    lanes.run(_NEXT_LOOK_SECONDS)
     assert not path.exists()
 
 
@@ -494,7 +498,7 @@ def test_one_entry_legacy_continuation_reuses_only_unchanged_archive(tmp_path, m
 
     monkeypatch.setattr(tool_result_blobs, "compact_legacy_tool_result_blobs_slice", one)
     path.write_bytes(data)
-    lanes.run()
+    lanes.run(_NEXT_LOOK_SECONDS)
     assert pages == [(1, False), (0, True)]
     assert lanes.domains == {owner: len(migration.DOMAIN_ORDER) * (2 if changed else 1)}
     assert path.is_file()
@@ -531,7 +535,7 @@ def test_expired_slice_resumes_without_rewalking_unchanged_shards(tmp_path, monk
         return result
 
     monkeypatch.setattr(tool_result_blobs, "_discover", observe)
-    lanes.run()
+    lanes.run(_NEXT_LOOK_SECONDS)
     assert visits == list(range(134))
     assert lanes.domains == {owner: len(migration.DOMAIN_ORDER)}
     assert owner in lanes.controller._retry and not marker.exists()
@@ -539,7 +543,7 @@ def test_expired_slice_resumes_without_rewalking_unchanged_shards(tmp_path, monk
     assert not lanes.domains and visits[134] == 134 and marker.is_dir()
     assert tool_result_blobs.read_packed(owner, hashlib.sha256(payload).hexdigest()) == payload
     pages = len(visits)
-    lanes.run()
+    lanes.run(_NEXT_LOOK_SECONDS)
     assert not lanes.domains
     if arrival:
         assert visits[pages] == 0

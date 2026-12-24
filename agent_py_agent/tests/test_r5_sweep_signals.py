@@ -82,6 +82,12 @@ def _warm(env, monkeypatch):
     return controller, calls
 
 
+def _wait_for_the_next_look(env, controller):
+    """看过一遍的人满一小时才再看；冷盘巡查停住，只留“这个人刚动过”的提示这条路。"""
+    controller._audit_at = float("inf")
+    env.clock.now += loops._OWNER_STORAGE_REVISIT_SECONDS
+
+
 @pytest.mark.parametrize("restart", [False, True])
 def test_no_rescan_of_populated_queue_on_json_churn_or_restart(env, monkeypatch, restart):
     paths = env.paths
@@ -234,13 +240,14 @@ def test_post_turn_hints_are_independent_of_admission_and_retirement(env, monkey
         calls.clear()
         (path / "late.json").touch()
     request_worker._note_completed_owner_turn(env.agent, scoped)
-    env.clock.now += 2
+    _wait_for_the_next_look(env, controller)
     _drain(controller)
     assert calls == {path: len(storage_migration.DOMAIN_ORDER)}
 
 
 def test_base_audited_once_not_every_page(env, monkeypatch):
     controller, calls = _warm(env, monkeypatch)
+    env.clock.now += loops._OWNER_STORAGE_REVISIT_SECONDS
     for _ in range(3):
         env.clock.now += 60
         _drain(controller)
@@ -250,6 +257,7 @@ def test_base_audited_once_not_every_page(env, monkeypatch):
 
 def test_unmatched_lexical_observation_is_refused_without_aborting_lane(env, owner, monkeypatch):
     controller, calls = _warm(env, monkeypatch)
+    _wait_for_the_next_look(env, controller)
     env.registry.record(owner)
     different = SimpleNamespace(owner_home_dir=Path(env.agent.home_paths.root) / "unmatched")
     with monkeypatch.context() as patch:

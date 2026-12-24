@@ -186,7 +186,8 @@ def test_changed_owner_bypasses_cold_rotation(tmp_path, monkeypatch, scoped):
     registry = context.agent._active_owner_registry
     registry.record(chosen)
     registry.record(chosen)
-    clock.now += 2
+    controller._audit_at = float("inf")  # 只看“这个人刚动过”的提示这条路，冷盘巡查另有用例
+    clock.now += loops._OWNER_STORAGE_REVISIT_SECONDS
     _drain(controller)
     assert calls == [owner] * len(migration.DOMAIN_ORDER)
     assert registry.take_view_activity() == chosen
@@ -311,6 +312,7 @@ def test_partial_owner_retries_and_lost_activity_recovers_by_cursor(tmp_path, mo
     for identity in identities:
         registry.record(identity)
     assert len(registry._migration_activity) == len(registry._view_activity) == 8
+    clock.now += loops._OWNER_STORAGE_REVISIT_SECONDS
     for _ in range(6):
         clock.now += 60
         _drain(controller)

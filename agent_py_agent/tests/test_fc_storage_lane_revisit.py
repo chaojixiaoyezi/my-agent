@@ -1,9 +1,6 @@
 """旧数据整理：一个人整理过一遍，一小时内说多少句话都不再为他从头看；到时间、换了日子、没做完的照旧要看。"""
 from __future__ import annotations
 
-import sqlite3
-from contextlib import closing
-
 import pytest
 
 from agent_py_agent.agent.user_space import storage_migration as migration
@@ -12,11 +9,9 @@ from agent_py_agent.tests.test_m1_storage_lanes import _Lanes
 
 
 def _talk(lanes, number):
-    """说一句话：他的库变了，网关也收到"这个人刚动过"的提示。"""
-    for owner, store in zip(lanes.homes, lanes.stores, strict=True):
-        with closing(sqlite3.connect(store)) as db:
-            db.execute("INSERT INTO events VALUES (?)", (f"{owner.name}-{number}",))
-            db.commit()
+    """说一句话：他的运行库变了，网关也收到"这个人刚动过"的提示。"""
+    for owner in lanes.homes:
+        (owner / "runtime.db-wal").write_bytes(b"x" * (number + 1))
     for identity in lanes.ids:
         lanes.registry.note_completed_turn(identity)
 
