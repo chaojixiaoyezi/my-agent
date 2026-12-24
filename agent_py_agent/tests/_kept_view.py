@@ -96,10 +96,24 @@ def _roots(directory: Path, *, below: bool) -> Iterator[tuple[Path, str]]:
 
 def _rows_below(directory: Path, *, below: bool) -> list[Path]:
     """这个目录下面所有已经进库的记录的路径。"""
+    from agent_py_agent.agent.io.readonly_sqlite import readonly_sqlite_connection
+
     found = []
     for root, scope in _roots(directory, below=below):
         try:
-            with kept_files._borrow_read_connection(root, scope) as conn:
+            db_path = kept_files.db_path_for_root(root, scope)
+            db_key = str(db_path)
+            if db_key in kept_files._LOCAL.conns:
+                cm = kept_files._borrow_read_connection(root, scope, writable_hint=False)
+            elif scope == "gateway" and kept_files._IDLE_POOLS.get(db_key):
+                cm = kept_files._borrow_gateway_connection(db_path, initialize=False)
+            elif scope == "user" and db_key in kept_files._USER_REPOS:
+                if os.path.exists(f"{db_path}-wal") != os.path.exists(f"{db_path}-shm"):
+                    continue
+                cm = kept_files._USER_REPOS[db_key]._kept_read_connection()
+            else:
+                cm = readonly_sqlite_connection(db_path, stable_wal_snapshot=True)
+            with cm as conn:
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE name='kept_files'").fetchone() is None:
                     continue
                 rows = conn.execute("SELECT family, key FROM kept_files").fetchall()
