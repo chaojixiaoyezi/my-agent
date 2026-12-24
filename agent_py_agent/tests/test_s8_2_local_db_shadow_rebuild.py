@@ -54,6 +54,8 @@ def legacy_store(tmp_path, request):
                                ("preview", "preview retained when the body is absent")):
         store.upsert_record(source_type="fixture", source_id=record_id, title=record_id,
                             content=content, record_id=record_id)
+    from agent_py_agent.agent.local_storage.short_body_export import export_local_store_bodies
+    export_local_store_bodies(db, clear_db_bodies=True)
     store._resolve_content_path(store._content_file("preview").as_posix()).unlink()
     with closing(sqlite3.connect(db)) as conn:
         with conn:
@@ -918,8 +920,9 @@ def test_shadow_preserves_exact_indexed_text_when_original_body_is_missing(legac
     _add_free_pages(store)
     hidden_term = "unindexedbythepreview"
     full_text = ("visible text " * 1500) + hidden_term
-    store.upsert_record(source_type="fixture", source_id="preview", record_id="preview",
-                        title="preview", content=full_text)
+    record = store.upsert_record(source_type="fixture", source_id="preview", record_id="preview",
+                                 title="preview", content=full_text)
+    body_path = store._resolve_content_path(record.content_path)
     if shape == "old_rowid":
         with closing(sqlite3.connect(db)) as conn, conn:
             old = conn.execute("SELECT id,title,content FROM records_fts WHERE id='preview'").fetchone()
@@ -935,9 +938,9 @@ def test_shadow_preserves_exact_indexed_text_when_original_body_is_missing(legac
     if shape == "missing_tree":
         store.files_dir.rename(store.files_dir.with_name("inaccessible-files"))
     elif shape == "file_written_before_sql":
-        store._content_file("preview").write_text("speculativebodynevercommitted", encoding="utf-8")
+        body_path.write_text("speculativebodynevercommitted", encoding="utf-8")
     else:
-        store._content_file("preview").unlink()
+        body_path.unlink()
 
     def raw(path):
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
@@ -973,12 +976,13 @@ def test_automatic_defers_only_when_no_original_text_or_hash_verified_preview(le
     db = store.db_path
     _add_free_pages(store)
     full_text = ("visible text " * 1500) + "onlyavailableinthefullbody"
-    store.upsert_record(source_type="fixture", source_id="preview", record_id="preview",
-                        title="preview", content=full_text)
+    record = store.upsert_record(source_type="fixture", source_id="preview", record_id="preview",
+                                 title="preview", content=full_text)
+    body_path = store._resolve_content_path(record.content_path)
     if lost_index == "stale_body":
-        store._content_file("preview").write_text("uncommitted conflicting body", encoding="utf-8")
+        body_path.write_text("uncommitted conflicting body", encoding="utf-8")
     else:
-        store._content_file("preview").unlink()
+        body_path.unlink()
     with closing(sqlite3.connect(db)) as conn, conn:
         if lost_index in {"missing", "stale_body"}:
             conn.execute("DELETE FROM records_fts WHERE id='preview'")
@@ -999,7 +1003,7 @@ def test_automatic_defers_only_when_no_original_text_or_hash_verified_preview(le
     with monkeypatch.context() as context:
         context.setattr(rebuild, "_build", lambda *a, **kw: pytest.fail("stable missing body restarted VACUUM"))
         assert _automatic_call(store)["body_block_reused"]
-    store._content_file("preview").write_text(full_text, encoding="utf-8")
+    body_path.write_text(full_text, encoding="utf-8")
     resumed = _automatic_call(store)
     assert resumed["status"] == "switched", resumed
     assert not rebuild._body_block_stamp(db).exists()

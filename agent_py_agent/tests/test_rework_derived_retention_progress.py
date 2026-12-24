@@ -12,11 +12,13 @@ import pytest
 from agent_py_agent.agent.conversation.history_index import index_conversation_message
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.local_storage import LocalStore, records
+from agent_py_agent.agent.local_storage.models import PREVIEW_CHARS
 from agent_py_agent.agent.user_space.owner_maintenance import _prune_derived_store
 
 NOW = 2_000_000_000.0
 OLD = NOW - 40 * 86400
 CUTOFF = NOW - 30 * 86400
+_LONG_BODY_PAD = "b" * (PREVIEW_CHARS + 64)
 
 
 # LLM: Seed through the real writer/FTS/event path; only deterministic fixture timestamps use SQL.
@@ -26,7 +28,7 @@ def _seed(store, count=1):
     with store.connection_batch():
         for index in range(count):
             items.append(store.upsert_record(source_type="subagent_run", source_id=f"old-{index}",
-                title=f"old-{index}", content=f"ordinary body {index}: " + "body " * 60,
+                title=f"old-{index}", content=f"ordinary body {index}: " + _LONG_BODY_PAD,
                 metadata={"status": "done"}))
     with sqlite3.connect(store.db_path) as conn:
         conn.execute("UPDATE records SET created_at=?,updated_at=?", (OLD, OLD))

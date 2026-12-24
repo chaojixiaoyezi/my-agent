@@ -218,6 +218,7 @@ def test_perf_e_owner_retention_reclaims_sidecars_after_apply(tmp_path):
 
 
 def test_perf_e_sidecar_registry_is_exact_and_never_creates_paths(tmp_path):
+    from agent_py_agent.agent.user_space import kept_files
     from agent_py_agent.agent.user_space import owner_maintenance as module
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 
