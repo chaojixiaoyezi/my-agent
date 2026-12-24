@@ -5,7 +5,9 @@ from unittest.mock import patch
 
 from agent_py_agent.agent.gateway_parts import http_handlers, input_delivery_service
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.runtime_db import operation_index_maintenance
 from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.agent.user_space.automatic_storage_upgrade import AutomaticStorageUpgrade
 from agent_py_agent.tests.kept_helpers import put_kept
 
 
@@ -90,3 +92,36 @@ def test_record_stamps_see_committed_processing_on_next_read(tmp_path):
             assert input_delivery_service._hot_area_stamp(paths) != previous_hot
         finally:
             kept_files.close_connections(paths.root, scope="gateway")
+
+
+def _index_lane(tmp_path, monkeypatch):
+    owner = tmp_path / "owner"
+    owner.mkdir()
+    agent = SimpleNamespace(config=SimpleNamespace(runtime_db_operation_index_budget_ms=20))
+    worker = AutomaticStorageUpgrade(agent, tmp_path, None, 60)
+    monkeypatch.setattr(worker, "_next_store", lambda _owner, _idle: None)
+    return owner, worker
+
+
+def _index_turn(worker, owner):
+    worker._store_progress.clear()
+    worker._advance_owner(owner, lambda: True)
+
+
+def test_index_lane_does_not_repeat_an_empty_owner_probe(tmp_path, monkeypatch):
+    owner, worker = _index_lane(tmp_path, monkeypatch)
+    with patch.object(operation_index_maintenance, "advance_owner_operation_created_index",
+                      wraps=operation_index_maintenance.advance_owner_operation_created_index) as inspect:
+        _index_turn(worker, owner)
+        _index_turn(worker, owner)
+    assert inspect.call_count == 1
+
+
+def test_index_lane_observes_new_database_on_next_turn(tmp_path, monkeypatch):
+    owner, worker = _index_lane(tmp_path, monkeypatch)
+    _index_turn(worker, owner)
+    (owner / "runtime.db").touch()
+    with patch.object(operation_index_maintenance, "advance_owner_operation_created_index",
+                      return_value={"status": "already_present"}) as inspect:
+        _index_turn(worker, owner)
+    assert inspect.call_count == 1
