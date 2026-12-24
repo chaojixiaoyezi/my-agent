@@ -227,6 +227,7 @@ def read_plugin_pending_input(home, inputs, payload, *, presentation_ref, body=N
     from ..common.json_io import read_json_object_report
     from ..plugin_host.errors import HostAPIError
     from ..plugin_host.schemas import canonical_json
+    from ..user_space import kept_files
     from ..user_space.feishu_oauth import oauth_path_for_home
     from ..user_space.task_credentials import credential_path
     from .model_control_cards import _record_path
@@ -241,28 +242,29 @@ def read_plugin_pending_input(home, inputs, payload, *, presentation_ref, body=N
         raise HostAPIError("UNSUPPORTED_INTERACTION", 400)
     locate, key, status = routes[kind]
     try:
-        report = read_json_object_report(locate(home, payload[key]), context="plugin.pending_input")
-        if report.load_error:
-            raise HostAPIError("STORE_UNAVAILABLE", 503)
-        row = report.payload
-        if not row:
-            return None
-        if body is not None:
-            _check_plugin_input_card_identity(row, payload, body)
-        identity = ("owner", "kind", "channel", "actor_id", "expires_at", key)
-        if any(row.get(name) != payload.get(name) for name in identity):
-            raise HostAPIError("INTERACTION_CONFLICT", 409)
-        if row.get("status") != status or row["expires_at"] <= time.time():
-            return None
-        binding = _plugin_input_binding(inputs, row)
-        if binding is None:
-            return None
-        thread_id, run_id, request_id, identity = binding
-        identifier = "input-" + hashlib.sha256(canonical_json([row["owner"], kind, identity]).encode()).hexdigest()[:40]
-        digest = hashlib.sha256(canonical_json(row).encode()).digest()
-        return {"interaction_id": identifier, "request_id": request_id, "thread_id": thread_id, "run_id": run_id,
-                "kind": kind, "revision": (int.from_bytes(digest[:8], "big") & ((1 << 63) - 1)) or 1,
-                "expires_at": row["expires_at"], "presentation_ref": presentation_ref}
+        with kept_files.readonly_probe_scope(Path(home), scope="user"):
+            report = read_json_object_report(locate(home, payload[key]), context="plugin.pending_input")
+            if report.load_error:
+                raise HostAPIError("STORE_UNAVAILABLE", 503)
+            row = report.payload
+            if not row:
+                return None
+            if body is not None:
+                _check_plugin_input_card_identity(row, payload, body)
+            identity = ("owner", "kind", "channel", "actor_id", "expires_at", key)
+            if any(row.get(name) != payload.get(name) for name in identity):
+                raise HostAPIError("INTERACTION_CONFLICT", 409)
+            if row.get("status") != status or row["expires_at"] <= time.time():
+                return None
+            binding = _plugin_input_binding(inputs, row)
+            if binding is None:
+                return None
+            thread_id, run_id, request_id, identity = binding
+            identifier = "input-" + hashlib.sha256(canonical_json([row["owner"], kind, identity]).encode()).hexdigest()[:40]
+            digest = hashlib.sha256(canonical_json(row).encode()).digest()
+            return {"interaction_id": identifier, "request_id": request_id, "thread_id": thread_id, "run_id": run_id,
+                    "kind": kind, "revision": (int.from_bytes(digest[:8], "big") & ((1 << 63) - 1)) or 1,
+                    "expires_at": row["expires_at"], "presentation_ref": presentation_ref}
     except HostAPIError:
         raise
     except (OSError, ValueError, KeyError, TypeError, AttributeError):

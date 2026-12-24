@@ -1999,7 +1999,8 @@ class RuntimeSchemaMixin:
     # 函数用途: 借用原库连接，C现存库写入结束即关闭，正常请求仍用原F1作用域。
     @contextmanager
     def _runtime_connection(
-        self, *, deadline: float | None = None, prepare_read_facilities: bool = False, busy_wait: bool = False,
+        self, *, deadline: float | None = None, prepare_read_facilities: bool = False,
+        busy_wait: bool = False, readonly_shm: bool = False,
     ) -> Iterator[sqlite3.Connection]:
         outer = self._open_thread_transaction()
         if outer is not None:
@@ -2031,6 +2032,7 @@ class RuntimeSchemaMixin:
                     timeout=timeout, require_private_directory=False, busy_wait=busy_wait,
                     # 只有原进程停机交接显式要求 SQLite 准备读设施；普通发现与收口不创建冷 WAL/SHM。
                     stable_wal_snapshot=self.existing_only and not prepare_read_facilities,
+                    readonly_shm=readonly_shm,
                 ) as conn:
                     conn.row_factory = sqlite3.Row
                     # 统一只读门安装、归因并清除本租期的进度回调；覆盖它会丢失截止证据。

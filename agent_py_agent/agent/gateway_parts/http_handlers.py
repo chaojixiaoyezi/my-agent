@@ -2440,7 +2440,14 @@ def _dispatch_parsed_conversation_control(handler, server, body, command, comman
             # 只读视图仍走原权限与命令服务；没有写操作需要持久回执或重放。
             scope = bind_gateway_control_scope_owner(server.agent, scope)
             scope = fast_replace(scope, event_hub=getattr(server, "plugin_event_hub", None))
-            result = execute_gateway_conversation_control(server.agent, server.paths, command, scope).to_dict()
+            owner_home = resolve_owner_home(server.agent.home_paths.root, scope.resolved_owner).home_dir
+            base_home = server.agent.home_paths.owner_home_dir
+            with ExitStack() as probe_stack:
+                probe_stack.enter_context(kept_files.readonly_probe_scope(owner_home, scope="user"))
+                if base_home != owner_home:
+                    probe_stack.enter_context(kept_files.readonly_probe_scope(base_home, scope="user"))
+                probe_stack.enter_context(kept_files.readonly_probe_scope(server.paths.root, scope="gateway"))
+                result = execute_gateway_conversation_control(server.agent, server.paths, command, scope).to_dict()
             result.update(status="control", disposition="system_command", control_state="completed")
             result.setdefault("delivery_status", "accepted")
             handler._send_json(200, result)

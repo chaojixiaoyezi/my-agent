@@ -171,7 +171,10 @@ def _namespace(root, workspace, domain, kind):
             if chain[0] != (bound_root.st_dev, bound_root.st_ino):
                 raise ValueError('FR_PHYSICAL_OWNER_CHANGED')
             proof = _registration(db)
-            yield Namespace(owner.key, WorkspaceIncarnation(parts, anchor, proof), domain.name, kind)
+            from . import kept_files
+
+            with kept_files.readonly_probe_scope(root, scope="user"):
+                yield Namespace(owner.key, WorkspaceIncarnation(parts, anchor, proof), domain.name, kind)
             # 不持有 DB 事务调用业务读者。关键窗口后同域复核；一旦换代，整次结果不能作阴性证明。
             if _registration(db) != proof:
                 raise ValueError('FR_WORKSPACE_CHANGED')

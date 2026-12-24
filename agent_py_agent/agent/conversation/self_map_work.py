@@ -30,14 +30,17 @@ def work_summary(context):
 # LLM: 复用原读者及准入后的启用节点摘要；各来源失败保留安全码，不扫描项目或把元数据入口当业务数量。
 # 函数用途: 组合现有合法读侧的元信息，不改变生命周期。
 def work_projection(context):
+    from ..user_space import kept_files
+
     items, errors = [], []
-    for reader in (_sessions, _goals, _schedules, _processes, _terminals, _remote_peers):
-        try:
-            rows, problems = reader(context)
-            items.extend(rows)
-            errors.extend(problems)
-        except (OSError, RuntimeError, ValueError, TypeError, AttributeError):
-            errors.append("SELF_MAP_WORK_SOURCE_UNAVAILABLE")
+    with kept_files.readonly_probe_scope(context.agent.home_paths.owner_home_dir, scope="user"):
+        for reader in (_sessions, _goals, _schedules, _processes, _terminals, _remote_peers):
+            try:
+                rows, problems = reader(context)
+                items.extend(rows)
+                errors.extend(problems)
+            except (OSError, RuntimeError, ValueError, TypeError, AttributeError):
+                errors.append("SELF_MAP_WORK_SOURCE_UNAVAILABLE")
     items.append(map_item("provider_queue", "供应商排队", state="not_observed", fields={
         "kind": "provider_queue", "count": None, "scope": "current_owner_and_run",
         "summary": "原排队事件仅作当前运行展示；未提供可按当前身份读取的持久队列清单。"}))
@@ -110,7 +113,10 @@ def _schedules(context):
 # LLM: 只用原_schedules的权限和错误合同，空授权面不回退父或全局仓库；没有副作用工具调用。
 # 函数用途: 让监控专项与work使用相同的原仓库投影。
 def schedules_projection(context):
-    rows, errors = _schedules(context)
+    from ..user_space import kept_files
+
+    with kept_files.readonly_probe_scope(context.agent.home_paths.owner_home_dir, scope="user"):
+        rows, errors = _schedules(context)
     return SectionProjection(tuple(rows), "partial" if errors else "complete", errors=tuple(errors),
                              source="current owner SchedulerRepository / original delivery policy")
 
