@@ -6637,7 +6637,7 @@ class _RetentionPins:
         try:
             with closing(_pin_rows(content_path or path, jsonl=path.suffix == ".jsonl")) as rows:
                 return any(_row_has_pinned_id(row, self.ids) for row in rows)
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError, sqlite3.Error):
             errors.append(_state_error("MEMORY_RETENTION_PIN_SOURCE_UNREADABLE", path))
             return True
 
@@ -6712,6 +6712,17 @@ class _PinDigestReader(io.RawIOBase):
 #   目标复核只容同inode非缩短的打开前追加并重置来源，解析流与读后都须验证。
 # 函数用途: 流式严格读取pin来源，防止把旧解析结果与读后新摘要组成缓存。
 def _pin_rows(path: Path, *, required: bool = False, jsonl: bool | None = None):
+    if path.name == "task.json":
+        from ..user_space import kept_files
+        from ..user_space.kept_file_families import resolve_kept_path
+
+        ref = resolve_kept_path(path)
+        if ref is not None and ref.family.name == "user_runtime_fact_task" and kept_files.is_family_marked(ref.root, ref.family):
+            row = json.loads(kept_files.read(path))
+            if not isinstance(row, dict):
+                raise ValueError("stored runtime fact is not an object")
+            yield row
+            return
     try:
         before = path.stat(follow_symlinks=False)
     except FileNotFoundError:

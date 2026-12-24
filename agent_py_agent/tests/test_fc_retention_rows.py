@@ -111,3 +111,14 @@ def test_root_discovery_includes_database_only_thread(tmp_path, relative):
     put_kept(path, {"thread_id": "sample"})
     assert not path.is_file()
     assert root.resolve() in retention_scan._conversation_roots(home, ())
+
+def test_database_only_fact_is_pinned_by_its_internal_task_id(tmp_path):
+    home, _ = _owner(tmp_path)
+    owner = Path(home.owner_home_dir)
+    fact = owner / "memory_archive/runtime_facts/request-a/task.json"
+    put_kept(fact, {"source": "runtime_fact_source", "runtime_progress": {"task_id": "held-task"}})
+    assert not fact.is_file()
+    errors = []
+    assert retention_scan._RetentionPins(owner, ids={"held-task"}).protects(fact, errors)
+    assert not retention_scan._RetentionPins(owner, ids={"other-task"}).protects(fact, errors)
+    assert errors == []
