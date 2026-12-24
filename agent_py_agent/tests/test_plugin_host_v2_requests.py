@@ -21,7 +21,15 @@ from agent_py_agent.agent.plugin_host.contracts import (
 from agent_py_agent.agent.plugin_host.errors import HostAPIError
 from agent_py_agent.agent.plugin_host.requests import project_request_state, read_request_facts
 from agent_py_agent.agent.plugin_host.streams import RequestEventBuffer
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+from agent_py_agent.tests.kept_helpers import (
+    drop_kept,
+    kept_bytes,
+    kept_exists,
+    kept_paths,
+    put_kept,
+)
 
 
 # LLM: 取消受理不能替代原canonical terminal。
@@ -161,10 +169,12 @@ def request_case(tmp_path):
 # 函数用途: 验证排队状态来自原回执且只读。
 def test_request_reader_is_read_only_and_observes_original_queue(request_case):
     paths, owner, payload = request_case
+    kept_files.close_connections(paths.root)
     before = {str(p.relative_to(paths.root)): p.read_bytes() for p in paths.root.rglob("*") if p.is_file()}
     facts = read_request_facts(paths, payload["id"], expected_owner=owner, installation_ref="install-one")
     assert facts == {"request_id": payload["id"], "thread_id": "thread-one", "kind": "chat",
         "state": "queued", "cancel_requested": False, "terminal": None}
+    kept_files.close_connections(paths.root)
     after = {str(p.relative_to(paths.root)): p.read_bytes() for p in paths.root.rglob("*") if p.is_file()}
     assert before == after
 
@@ -177,7 +187,7 @@ def test_response_projection_is_not_terminal_authority(request_case):
         {"id": payload["id"], "ok": True, "status": "done"})
     facts = read_request_facts(paths, payload["id"], expected_owner=owner, installation_ref="install-one")
     assert facts is not None and facts["state"] == "queued" and facts["terminal"] is None
-    (paths.inbox / (payload["id"] + ".json")).unlink()
+    drop_kept(paths.inbox / (payload["id"] + ".json"))
     facts = read_request_facts(paths, payload["id"], expected_owner=owner, installation_ref="install-one")
     assert facts["state"] == "unknown" and facts["terminal"] is None
 
@@ -190,7 +200,7 @@ def test_reader_tracks_claim_cancel_and_canonical_terminal(request_case):
     assert claim is not None
     running = read_request_facts(paths, payload["id"], expected_owner=owner, installation_ref="install-one")
     assert running is not None and running["state"] == "running"
-    current = json.loads(claim.path.read_bytes())
+    current = json.loads(kept_bytes(claim.path))
     current["cancel_requested"] = True
     write_json_file_atomic(claim.path, current)
     cancelling = read_request_facts(paths, payload["id"], expected_owner=owner, installation_ref="install-one")
@@ -211,7 +221,7 @@ def test_request_reader_requires_consistent_closed_work_pending(request_case, fi
     name = request_id + ".json"
     claim = claim_request(paths, paths.inbox / name)
     assert claim is not None
-    row = json.loads(claim.path.read_bytes())
+    row = json.loads(kept_bytes(claim.path))
     response = {"id": request_id, "status": "work_pending", "ok": False, "turn_phase": "closed"}
     terminal = recovery._terminal_gateway_request_payload(request_id, row, response)
     evidence = terminal if field == "turn_phase" else terminal["terminal_response"]
@@ -241,15 +251,30 @@ def test_request_reader_denies_foreign_scope(request_case, wrong):
 @pytest.mark.parametrize("damage", ["bad_json", "changed_input", "symlink"])
 def test_request_reader_rejects_corrupt_canonical(request_case, tmp_path, damage):
     paths, owner, payload = request_case
-    target = paths.terminal / (payload["id"] + ".json")
     if damage == "symlink":
-        other = tmp_path / "other.json"
-        other.write_text('{}')
-        target.symlink_to(other)
-    elif damage == "bad_json":
-        target.write_text("{broken")
+        with kept_files.writable_process_scope(False):
+            legacy_paths = gateway_paths_from_root(tmp_path / "legacy-gateway")
+            ensure_gateway_folders(legacy_paths)
+            with inputs.gateway_input_transition(legacy_paths, payload["id"]):
+                receipt, _ = inputs.load_or_prepare_gateway_input_locked(
+                    legacy_paths, request_id=payload["id"], client_input_digest="a" * 64,
+                    client_message_id="message-one", guidance_dedupe_key="guidance-one", prepared_request=payload,
+                )
+                inputs.queue_gateway_input_locked(legacy_paths, receipt)
+            target = legacy_paths.terminal / (payload["id"] + ".json")
+            other = tmp_path / "other.json"
+            other.write_text('{}')
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.symlink_to(other)
+            with pytest.raises(HostAPIError) as caught:
+                read_request_facts(legacy_paths, payload["id"], expected_owner=owner, installation_ref="install-one")
+        assert caught.value.code == "STORE_UNAVAILABLE"
+        return
+    target = paths.terminal / (payload["id"] + ".json")
+    if damage == "bad_json":
+        put_kept(target, "{broken")
     else:
-        target.write_text(json.dumps({**payload, "goal": "tampered"}))
+        put_kept(target, json.dumps({**payload, "goal": "tampered"}))
     with pytest.raises(HostAPIError) as caught:
         read_request_facts(paths, payload["id"], expected_owner=owner, installation_ref="install-one")
     assert caught.value.code == "STORE_UNAVAILABLE"
@@ -260,7 +285,7 @@ def _raw_terminal(request_case):
     request_id = payload["id"]
     claim = claim_request(paths, paths.inbox / f"{request_id}.json")
     assert claim is not None
-    source = json.loads(claim.path.read_bytes())
+    source = json.loads(kept_bytes(claim.path))
     terminal = recovery._terminal_gateway_request_payload(request_id, source,
         {"id": request_id, "status": "done", "ok": True, "ended_at": 1.0})
     return paths.terminal / claim.path.name, terminal
@@ -296,13 +321,13 @@ def test_request_reader_rejects_ambiguous_terminal_with_live_claim(request_case,
     if storage == "sealed":
         # 产品封存入口不会主动产生这些坏回执。用原段发布器将测试字节放进 SHA 一致的段。
         _publish_receipt_segment(paths, [(payload["id"], [(target.relative_to(paths.root).as_posix(), raw)])])
-        assert not target.exists()
+        assert not kept_exists(target)
     else:
-        target.write_bytes(raw)
+        put_kept(target, raw)
     with pytest.raises(HostAPIError) as caught:
         read_request_facts(paths, payload["id"], expected_owner=owner, installation_ref="install-one")
     assert caught.value.code == "STORE_UNAVAILABLE" and caught.value.status == 503
-    assert (paths.processing / target.name).exists()
+    assert kept_exists(paths.processing / target.name)
 
 
 def test_request_reader_waits_for_terminal_durability_before_superseding_hot_claim(request_case):
@@ -318,11 +343,11 @@ def test_request_reader_waits_for_terminal_durability_before_superseding_hot_cla
     recovery._confirm_terminal_durability(target, terminal)
     done = read_request_facts(paths, payload["id"], expected_owner=owner, installation_ref="install-one")
     assert done["state"] == "succeeded" and done["terminal"]["status"] == "succeeded"
-    assert (paths.processing / target.name).exists()
+    assert kept_exists(paths.processing / target.name)
 
 
 @pytest.mark.parametrize("move", ["after_open", "after_read"])
-def test_request_reader_rechecks_confirmation_when_terminal_is_sealed_mid_read(request_case, monkeypatch, move):
+def test_request_reader_rechecks_confirmation_when_terminal_is_sealed_mid_read(tmp_path, monkeypatch, move):
     import os
 
     from agent_py_agent.agent.common import nofollow_fs
@@ -332,51 +357,63 @@ def test_request_reader_rechecks_confirmation_when_terminal_is_sealed_mid_read(r
     )
     from agent_py_agent.agent.plugin_host import requests
 
-    paths, owner, payload = request_case
-    target, terminal = _raw_terminal(request_case)
-    request_id = payload["id"]
-    response = terminal["terminal_response"]
-    recovery._commit_gateway_terminal_request(paths, paths.processing / target.name, paths.done, request_id, terminal)
-    write_json_file_atomic(paths.responses / target.name, response)
-    recovery.mark_gateway_terminal_projection_complete(paths, request_id, response, settlement_pending=False)
-    relative = target.relative_to(paths.root)
-    original = target.read_bytes()
-    seal_calls = 0
+    with kept_files.writable_process_scope(False):
+        paths = gateway_paths_from_root(tmp_path / "gateway")
+        ensure_gateway_folders(paths)
+        owner = OwnerIdentity.provider_user("local", "alice")
+        payload = {"id": "plugin-request-example", "kind": "ask", "goal": "test",
+            "host_request_owner.v1": asdict(owner), "owner_id": "local/user/alice",
+            "metadata": {"client_input_digest": "a" * 64, "plugin_provenance": {
+                "installation_ref": "install-one", "thread_id": "thread-one", "kind": "chat"}}}
+        with inputs.gateway_input_transition(paths, payload["id"]):
+            receipt, _ = inputs.load_or_prepare_gateway_input_locked(paths, request_id=payload["id"],
+                client_input_digest="a" * 64, client_message_id="message-one",
+                guidance_dedupe_key="guidance-one", prepared_request=payload)
+            inputs.queue_gateway_input_locked(paths, receipt)
+        target, terminal = _raw_terminal((paths, owner, payload))
+        request_id = payload["id"]
+        response = terminal["terminal_response"]
+        recovery._commit_gateway_terminal_request(paths, paths.processing / target.name, paths.done, request_id, terminal)
+        write_json_file_atomic(paths.responses / target.name, response)
+        recovery.mark_gateway_terminal_projection_complete(paths, request_id, response, settlement_pending=False)
+        relative = target.relative_to(paths.root)
+        original = target.read_bytes()
+        seal_calls = 0
 
-    def seal():
-        nonlocal seal_calls
-        # 封存器也会检查同一终态的文件身份，先标记触发再进入归档。
-        if seal_calls:
-            return
-        seal_calls += 1
-        result = seal_gateway_receipts_slice(paths, before=100, max_entries=4, max_ms=1000)
-        assert result["sealed_requests"] == 1 and result["errors"] == []
-        assert not target.exists()
+        def seal():
+            nonlocal seal_calls
+            # 封存器也会检查同一终态的文件身份，先标记触发再进入归档。
+            if seal_calls:
+                return
+            seal_calls += 1
+            result = seal_gateway_receipts_slice(paths, before=100, max_entries=4, max_ms=1000)
+            assert result["sealed_requests"] == 1 and result["errors"] == []
+            assert not target.exists()
 
-    if move == "after_open":
-        check = nofollow_fs._snapshot_leaf_identity
-        terminal_directory = target.parent.stat()
+        if move == "after_open":
+            check = nofollow_fs._snapshot_leaf_identity
+            terminal_directory = target.parent.stat()
 
-        def seal_before_identity(parent_fd, name, before, opened, descriptor):
-            if name == target.name and os.path.samestat(os.fstat(parent_fd), terminal_directory):
-                seal()
-            return check(parent_fd, name, before, opened, descriptor)
+            def seal_before_identity(parent_fd, name, before, opened, descriptor):
+                if name == target.name and os.path.samestat(os.fstat(parent_fd), terminal_directory):
+                    seal()
+                return check(parent_fd, name, before, opened, descriptor)
 
-        monkeypatch.setattr(nofollow_fs, "_snapshot_leaf_identity", seal_before_identity)
-    else:
-        read = requests.read_bytes_beneath
+            monkeypatch.setattr(nofollow_fs, "_snapshot_leaf_identity", seal_before_identity)
+        else:
+            read = requests.read_bytes_beneath
 
-        def seal_after_terminal_bytes(root, parts, **kwargs):
-            raw = read(root, parts, **kwargs)
-            if relative.parts == parts and raw is not None:
-                seal()
-            return raw
+            def seal_after_terminal_bytes(root, parts, **kwargs):
+                raw = read(root, parts, **kwargs)
+                if relative.parts == parts and raw is not None:
+                    seal()
+                return raw
 
-        monkeypatch.setattr(requests, "read_bytes_beneath", seal_after_terminal_bytes)
-    facts = read_request_facts(paths, request_id, expected_owner=owner, installation_ref="install-one")
-    assert seal_calls == 1
-    assert facts["state"] == "succeeded" and facts["terminal"]["status"] == "succeeded"
-    assert lookup_sealed_receipt(paths, relative.as_posix()) == original
+            monkeypatch.setattr(requests, "read_bytes_beneath", seal_after_terminal_bytes)
+        facts = read_request_facts(paths, request_id, expected_owner=owner, installation_ref="install-one")
+        assert seal_calls == 1
+        assert facts["state"] == "succeeded" and facts["terminal"]["status"] == "succeeded"
+        assert lookup_sealed_receipt(paths, relative.as_posix()) == original
 
 
 def test_request_reader_preserves_archive_coverage_error_without_rebuild(request_case):
@@ -389,11 +426,12 @@ def test_request_reader_preserves_archive_coverage_error_without_rebuild(request
     target, terminal = _raw_terminal(request_case)
     raw = json.dumps(terminal).encode()
     _publish_receipt_segment(paths, [(payload["id"], [(target.relative_to(paths.root).as_posix(), raw)])])
-    assert not target.exists()
+    assert not kept_exists(target)
     facts = read_request_facts(paths, payload["id"], expected_owner=owner, installation_ref="install-one")
     assert facts["state"] == "succeeded"  # 已封存规范终态优先于残留热片。
-    (paths.processing / target.name).unlink()
+    drop_kept(paths.processing / target.name)
     (paths.root / "archive" / "receipts-index.sqlite3").unlink()
+    kept_files.close_connections(paths.root)
     before = {str(path.relative_to(paths.root)): path.read_bytes() for path in paths.root.rglob("*") if path.is_file()}
     with pytest.raises(HostAPIError) as caught:
         read_request_facts(paths, payload["id"], expected_owner=owner, installation_ref="install-one")
@@ -403,6 +441,7 @@ def test_request_reader_preserves_archive_coverage_error_without_rebuild(request
         with pytest.raises(HostAPIError) as denied:
             read_request_facts(paths, payload["id"], expected_owner=wrong_owner, installation_ref=wrong_install)
         assert denied.value.code == "RESOURCE_NOT_FOUND" and denied.value.status == 404
+    kept_files.close_connections(paths.root)
     after = {str(path.relative_to(paths.root)): path.read_bytes() for path in paths.root.rglob("*") if path.is_file()}
     assert after == before
 
@@ -552,7 +591,7 @@ def test_fabricated_source_cannot_authorize_submission():
 def test_deep_json_receipt_maps_to_safe_store_error(request_case):
     paths, owner, payload = request_case
     receipt_path = paths.root / "input_receipts" / (payload["id"] + ".json")
-    receipt_path.write_text('{"layer":' * 2000 + '0' + '}' * 2000)
+    put_kept(receipt_path, '{"layer":' * 2000 + '0' + '}' * 2000)
     with pytest.raises(Exception) as caught:
         read_request_facts(paths, payload["id"], expected_owner=owner, installation_ref="install-one")
     assert isinstance(caught.value, HostAPIError)
@@ -582,7 +621,7 @@ def test_decoder_recursion_error_is_mapped(request_case, monkeypatch):
 def test_terminal_falsey_error_code_is_not_silently_erased(request_case, code):
     paths, owner, payload = request_case
     claim = claim_request(paths, paths.inbox / (payload["id"] + ".json"))
-    current = json.loads(claim.path.read_bytes())
+    current = json.loads(kept_bytes(claim.path))
     response = {"id": payload["id"], "status": "failed", "ok": False, "ended_at": 1792771200.0}
     terminal = recovery._terminal_gateway_request_payload(payload["id"], current, response)
     terminal["error_code"] = code
@@ -693,7 +732,7 @@ def test_public_poll_observes_hot_claim_during_unrelated_locator_repair_without_
     target = {"request_id": request_id}
     claim = claim_request(paths, paths.inbox / f"{request_id}.json")
     assert claim is not None
-    original = claim.path.read_bytes()
+    original = kept_bytes(claim.path)
     before = _public_call(public_case, "requests.poll", target)
     assert before.data["request"]["state"] == "running"
 
@@ -710,8 +749,8 @@ def test_public_poll_observes_hot_claim_during_unrelated_locator_repair_without_
         _public_call(public_case, "requests.interject",
                      {**target, "thread_id": thread_id, "message": "继续当前工作", "mode": "steer"})
     assert steer.value.code == "STORE_UNAVAILABLE"
-    assert not locator.exists() and claim.path.read_bytes() == original
-    assert not list((paths.root / "control_operations").glob("*.json"))
+    assert not locator.exists() and kept_bytes(claim.path) == original
+    assert not kept_paths(paths.root / "control_operations", "*.json")
     assert not store.guidance.pending(target_type="thread", target_id=thread_id)
 
 
@@ -828,9 +867,9 @@ def test_public_cancel_uses_original_control_receipt(public_case):
     from agent_py_agent.agent.gateway_parts.control_operation_service import (
         GatewayControlOperationReceipt,
     )
-    files = list((public_case[3].root / "control_operations").glob("*.json"))
+    files = kept_paths(public_case[3].root / "control_operations", "*.json")
     assert len(files) == 1
-    assert GatewayControlOperationReceipt.from_dict(json.loads(files[0].read_bytes())).state == "completed"
+    assert GatewayControlOperationReceipt.from_dict(json.loads(kept_bytes(files[0]))).state == "completed"
     second = _public_call(public_case, "requests.cancel", payload, "public-cancel-key-0001")
     assert first.http_status in {200, 202} and first.data == second.data
     assert first.data["state"] == "cancelling" and first.data["terminal"] is None
@@ -876,7 +915,7 @@ def test_public_stream_delivers_reply_and_terminal(public_case):
     store.messages.append({"thread_id": tid, "role": "assistant", "content": "final reply",
                            "metadata": {"turn_id": request_id, "phase": "final"}})
     claim = claim_request(paths, paths.inbox / (request_id + ".json"))
-    row = json.loads(claim.path.read_bytes())
+    row = json.loads(kept_bytes(claim.path))
     terminal = recovery._terminal_gateway_request_payload(request_id, row,
         {"id": request_id, "status": "succeeded", "ok": True, "ended_at": 1792771200.0})
     recovery._commit_gateway_terminal_request(paths, claim.path, paths.done, request_id, terminal)

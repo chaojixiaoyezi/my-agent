@@ -18,7 +18,26 @@ from agent_py_agent.agent.gateway_parts.inbox_fairness import (
 from agent_py_agent.agent.gateway_parts.io import write_gateway_request
 from agent_py_agent.agent.gateway_parts.paths import GatewayPaths, gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
-from agent_py_agent.tests.kept_helpers import kept_exists, kept_paths, put_kept
+from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.tests.kept_helpers import (
+    drop_kept,
+    kept_bytes,
+    kept_exists,
+    kept_paths,
+    kept_text,
+    put_kept,
+)
+
+
+def _move_kept(src, dst):
+    put_kept(dst, kept_bytes(src))
+    drop_kept(src)
+
+
+@pytest.fixture
+def legacy_inbox_ledger():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 def _payload(request_id, owner, text="synthetic"):
@@ -50,8 +69,9 @@ def test_terminal_segment_index_writer_enables_fullfsync(tmp_path):
 
     paths = gateway_paths_from_root(tmp_path / "gateway")
     ensure_gateway_folders(paths)
-    with _segment_index(paths, write=True) as conn:
-        assert conn.execute("PRAGMA fullfsync").fetchone() == (1,)
+    with _segment_index(paths, write=True) as conn, conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        assert conn.execute("PRAGMA synchronous").fetchone() == (2,)
 
 
 def test_configured_policy_does_not_change_the_canonical_path_identity(tmp_path):
@@ -77,20 +97,20 @@ def test_concurrent_owner_and_global_admission_are_both_exact(tmp_path):
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         accepted = [path for path in pool.map(enqueue, range(8)) if path is not None]
-    assert len(accepted) == len(list(paths.inbox.glob("*.json"))) == 4
+    assert len(accepted) == len(kept_paths(paths.inbox, "*.json")) == 4
     for i in range(2):
         write_gateway_request(paths, _payload(f"other-{i}", "owner-b"))
     with pytest.raises(GatewayInboxRefused) as refused:
         write_gateway_request(paths, _payload("third", "owner-c"))
-    assert refused.value.bound == "gateway_count" and not (paths.inbox / "third.json").exists()
+    assert refused.value.bound == "gateway_count" and not kept_exists(paths.inbox / "third.json")
 
     moved = accepted[0]
-    moved.replace(paths.processing / moved.name)
+    _move_kept(moved, paths.processing / moved.name)
     worker_paths = GatewayPaths(**vars(paths))
     assert worker_paths.inbox_policy is None
     release_gateway_inbox(worker_paths, moved.stem)
     release_gateway_inbox(worker_paths, moved.stem)
-    assert write_gateway_request(paths, _payload("third", "owner-c")).exists()
+    assert kept_exists(write_gateway_request(paths, _payload("third", "owner-c")))
 
 
 def test_prepublish_failure_refunds_reservation_and_keeps_accepted_replay(tmp_path):
@@ -103,7 +123,7 @@ def test_prepublish_failure_refunds_reservation_and_keeps_accepted_replay(tmp_pa
     with pytest.raises(GatewayInboxRefused):
         write_gateway_request(paths, payload)
     assert write_gateway_request(paths, _payload("second", "owner")) == accepted
-    assert not (paths.inbox / "first.json").exists()
+    assert not kept_exists(paths.inbox / "first.json")
 
 
 def test_bytes_are_measured_on_real_writer_format_before_commit(tmp_path):
@@ -114,11 +134,11 @@ def test_bytes_are_measured_on_real_writer_format_before_commit(tmp_path):
     with pytest.raises(GatewayInboxRefused) as refused:
         write_gateway_request(paths, _payload("second", "owner", "汉字"))
     assert refused.value.bound == "owner_bytes"
-    assert refused.value.occupied == accepted.stat().st_size
+    assert refused.value.occupied == len(kept_bytes(accepted))
     with pytest.raises(GatewayInboxRefused) as oversized:
         write_gateway_request(paths, _payload("huge", "other", "汉" * 100))
     assert not oversized.value.retryable
-    assert not (paths.inbox / "second.json").exists() and not (paths.inbox / "huge.json").exists()
+    assert not kept_exists(paths.inbox / "second.json") and not kept_exists(paths.inbox / "huge.json")
 
 
 # 12-22：请求记录超过 1 MiB 就写不回去。以前 1 MiB 以上的消息被说成"消息标识冲突"；刚好塞得下的那几 KB 更糟，收下后补写
@@ -137,12 +157,12 @@ def test_a_message_that_could_not_be_written_back_is_refused_as_too_long(tmp_pat
         write_gateway_request(paths, _payload("too-long", "owner", "x" * size))
     assert (refused.value.error_code, refused.value.retryable) == ("GATEWAY_INBOX_PAYLOAD_TOO_LARGE", False)
     assert refused.value.limit == GATEWAY_INTAKE_MAX_BYTES and refused.value.requested > size
-    assert not list(paths.inbox.glob("*.json"))
+    assert not kept_paths(paths.inbox, "*.json")
 
     longest = write_gateway_request(paths, _payload("fits", "owner", "x" * (GATEWAY_INTAKE_MAX_BYTES - 200)))
     room = GATEWAY_RECORD_MAX_BYTES - GATEWAY_INTAKE_MAX_BYTES - 1000
     assert update_json_file_atomic(longest, lambda row: {**row, "lease": "y" * room}, require_existing=True)["lease"]
-    assert json.loads(longest.read_text(encoding="utf-8"))["lease"]
+    assert json.loads(kept_text(longest))["lease"]
 
 
 def test_each_lane_rotates_only_after_a_real_admission():
@@ -203,17 +223,17 @@ def test_real_http_ask_saturation_is_unstarted_and_receipt_replay_works(tmp_path
             assert response.code == 503 and json.load(response)["bound"] == "owner_count"
 
         original = paths.inbox / f"{first}.json"
-        original.unlink()
+        drop_kept(original)
         release_gateway_inbox(GatewayPaths(**vars(paths)), first)
         with offer("original", "user-one") as response:
             assert response.status == 202 and json.load(response)["request_id"] == first
-        assert original.exists()
+        assert kept_exists(original)
         with pytest.raises(HTTPError) as still_full:
             offer("new", "user-one")
         with still_full.value as response:
             assert response.code == 503 and json.load(response)["occupied"] == 1
 
-        original.replace(paths.processing / original.name)
+        _move_kept(original, paths.processing / original.name)
         release_gateway_inbox(GatewayPaths(**vars(paths)), first)
         with offer("new", "user-one") as response:
             assert response.status == 202
@@ -221,7 +241,7 @@ def test_real_http_ask_saturation_is_unstarted_and_receipt_replay_works(tmp_path
         server.stop()
 
 
-def test_refund_busy_recovers_only_the_positively_aborted_reservation(tmp_path, monkeypatch):
+def test_refund_busy_recovers_only_the_positively_aborted_reservation(tmp_path, monkeypatch, legacy_inbox_ledger):
     from agent_py_agent.agent.gateway_parts import inbox_fairness
 
     paths = gateway_paths_from_root(tmp_path / "gateway", inbox_policy=GatewayInboxPolicy(1, 1, 0, 0))
@@ -244,7 +264,7 @@ def test_refund_busy_recovers_only_the_positively_aborted_reservation(tmp_path, 
     assert ticket not in inbox_fairness._ABORTED_TICKETS
 
 
-def test_late_refund_cannot_remove_a_replayed_reservation(tmp_path):
+def test_late_refund_cannot_remove_a_replayed_reservation(tmp_path, legacy_inbox_ledger):
     from agent_py_agent.agent.gateway_parts import inbox_fairness
 
     paths = gateway_paths_from_root(tmp_path / "gateway", inbox_policy=GatewayInboxPolicy(1, 1, 0, 0))
@@ -262,7 +282,7 @@ def test_late_refund_cannot_remove_a_replayed_reservation(tmp_path):
     assert refused.value.bound == "owner_count"
 
 
-def test_cold_concurrent_reservation_waits_out_single_safe_sqlite_birth(tmp_path, monkeypatch):
+def test_cold_concurrent_reservation_waits_out_single_safe_sqlite_birth(tmp_path, monkeypatch, legacy_inbox_ledger):
     import os
 
     from agent_py_agent.agent.common import nofollow_fs
@@ -317,13 +337,13 @@ def test_accepted_requeue_counts_as_stock_without_being_rejected(tmp_path):
         write_gateway_request(paths, _payload("should-wait", "owner"))
     assert congested.value.bound == "owner_count" and congested.value.occupied == 2
     for pending in (accepted, requeued):
-        pending.replace(paths.processing / pending.name)
+        _move_kept(pending, paths.processing / pending.name)
         release_gateway_inbox(paths, pending.stem)
-    assert write_gateway_request(paths, _payload("should-wait", "owner")).exists()
+    assert kept_exists(write_gateway_request(paths, _payload("should-wait", "owner")))
 
 
 @pytest.mark.parametrize("channel", ["local", "feishu"])
-def test_requeue_retickets_and_reprices_existing_reservation(tmp_path, channel):
+def test_requeue_retickets_and_reprices_existing_reservation(tmp_path, channel, legacy_inbox_ledger):
     from agent_py_agent.agent.gateway_parts import inbox_fairness
     from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
     from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
@@ -388,7 +408,7 @@ def test_requeue_retickets_and_reprices_existing_reservation(tmp_path, channel):
         assert conn.execute("SELECT 1 FROM inbox_usage WHERE scope=?", (owner,)).fetchone() is None
 
 
-def test_cancelled_stable_id_can_reprepare_with_different_serialized_bytes(tmp_path, monkeypatch):
+def test_cancelled_stable_id_can_reprepare_with_different_serialized_bytes(tmp_path, monkeypatch, legacy_inbox_ledger):
     from agent_py_agent.agent.gateway_parts import inbox_fairness
 
     paths = gateway_paths_from_root(tmp_path / "gateway", inbox_policy=GatewayInboxPolicy(1, 1, 0, 0))
@@ -425,7 +445,7 @@ def test_precommit_refund_still_runs_after_the_outer_http_budget_expires(tmp_pat
             with reserve_gateway_inbox(paths, _payload("expired", "owner"), source="request"):
                 patch.setattr(io, "_armed_request_deadline", lambda: SimpleNamespace(deadline=0.0))
                 raise RuntimeError("deadline during first write")
-    assert write_gateway_request(paths, _payload("replacement", "owner")).exists()
+    assert kept_exists(write_gateway_request(paths, _payload("replacement", "owner")))
 
 
 def test_postclaim_return_still_runs_after_the_outer_http_budget_expires(tmp_path):
@@ -434,15 +454,15 @@ def test_postclaim_return_still_runs_after_the_outer_http_budget_expires(tmp_pat
     paths = gateway_paths_from_root(tmp_path / "gateway", inbox_policy=GatewayInboxPolicy(1, 1, 0, 0))
     ensure_gateway_folders(paths)
     accepted = write_gateway_request(paths, _payload("claimed", "owner"))
-    accepted.replace(paths.processing / accepted.name)
+    _move_kept(accepted, paths.processing / accepted.name)
 
     with gateway_request_deadline_scope(0, http=True):
         release_gateway_inbox(paths, accepted.stem)
 
-    assert write_gateway_request(paths, _payload("replacement", "owner")).exists()
+    assert kept_exists(write_gateway_request(paths, _payload("replacement", "owner")))
 
 
-def test_postclaim_return_commits_when_ledger_budget_expires_during_delete(tmp_path, monkeypatch):
+def test_postclaim_return_commits_when_ledger_budget_expires_during_delete(tmp_path, monkeypatch, legacy_inbox_ledger):
     from types import SimpleNamespace
 
     from agent_py_agent.agent.common import json_io
@@ -488,7 +508,7 @@ def test_postclaim_return_commits_when_ledger_budget_expires_during_delete(tmp_p
 
 
 @pytest.fixture
-def configured_ledger(tmp_path, monkeypatch):
+def configured_ledger(tmp_path, monkeypatch, legacy_inbox_ledger):
     from agent_py_agent.agent.gateway_parts import inbox_fairness
     from agent_py_agent.agent.io import sqlite_pool
     from agent_py_agent.agent.settings.config import load_config
@@ -698,7 +718,7 @@ def test_expired_tui_stock_requires_sealed_terminal_and_current_ticket(configure
         assert write_gateway_request(paths, _payload("replacement", "local/main")).exists()
 
 
-def test_expired_inbox_page_preserves_early_proofs_when_a_later_read_exhausts_budget(tmp_path, monkeypatch):
+def test_expired_inbox_page_preserves_early_proofs_when_a_later_read_exhausts_budget(tmp_path, monkeypatch, legacy_inbox_ledger):
     import time
     from types import SimpleNamespace
 

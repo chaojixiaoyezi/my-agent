@@ -1896,8 +1896,10 @@ def _kept_record_facts(family, name, mtime_ns, payload, terminal):
     from .request_worker import request_conversation_key
 
     shard = active_request_shard(payload)
-    if family != "gateway_request_pending" or shard in ("unreadable:", "corrupt:"):
+    if family != "gateway_request_pending":
         return (shard, *(None for _ in _KEPT_FACT_COLUMNS[1:]))
+    if shard in ("unreadable:", "corrupt:"):
+        payload = {}  # 读不懂的请求也排队：领取时由它封存并给出原因，不然会一直留在队里
     path = Path(name)
     stamp = f"kept:0:0:{mtime_ns}"
     rank, queued, _ = _ready_order(path, payload, stamp)
@@ -2058,6 +2060,15 @@ def kept_lookup_snapshot(root):
                 db.rollback()
 
 
+# 函数用途: 候选请求的正文；坏的交一份空的，领取时会重读原件、封存并说明原因，不让一条坏记录挡住整队。
+def _claimable_document(raw) -> dict:
+    try:
+        document = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):  # absent: malformed canonical goes to claim_request, which seals it with a reason
+        return {}
+    return document if isinstance(document, dict) else {}
+
+
 def _select_ready_requests_kept(
     inbox: Path, *, current: float, after: ReadyCursor | None, include_pins: bool,
 ) -> ReadySelection:
@@ -2101,7 +2112,7 @@ def _select_ready_requests_kept(
             docs = dict(db.execute(f"""SELECT key,body FROM kept_files WHERE family='gateway_request_pending'
                                        AND key IN ({binds})""", names))
             for name, _, _, _, _ in sorted(selected.values(), key=lambda row: (row[3], row[4], row[0])):
-                candidates.append((inbox / projection_key(name), json.loads(docs[name])))
+                candidates.append((inbox / projection_key(name), _claimable_document(docs[name])))
     cursor = ReadyCursor(queue_next, owners_next) if queue_next is not None or owners_next is not None else None
     return ReadySelection(tuple(candidates), cursor is not None, future, cursor,
                           blocked_names=frozenset(blocked), pins=tuple(pins.values()))

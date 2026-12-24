@@ -18,6 +18,7 @@ from agent_py_agent.agent.gateway_parts.http_service import (
 )
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.owner_resolver import (
     OwnerIdentity,
@@ -92,6 +93,7 @@ def case(tmp_path, monkeypatch):
     server = GatewayHTTPServer(0, paths, params=GatewayHTTPServerParams(agent=agent))
     try:
         server.start()
+        kept_files.close_connections()
         yield HistoryCase(server, config, stores, threads, root)
     finally:
         server.stop()
@@ -187,9 +189,15 @@ def test_missing_is_empty_and_unreadable_history_remains_explicit_error(case, fa
     elif fault == 'missing_thread':
         body['conversation_id'] = 'never-seen'
     elif fault == 'corrupt_binding':
-        store.storage.bindings_path.write_text('broken')
+        from agent_py_agent.tests.kept_helpers import put_kept
+
+        put_kept(store.storage.bindings_path, 'broken')
+        kept_files.close_connections()
     elif fault == 'corrupt_thread':
-        store.storage.thread_path(thread.thread_id).write_text('broken')
+        from agent_py_agent.tests.kept_helpers import put_kept
+
+        put_kept(store.storage.thread_path(thread.thread_id), 'broken')
+        kept_files.close_connections()
     elif fault == 'corrupt_messages':
         with store.storage.message_path(thread.thread_id).open('ab') as handle:
             handle.write(b'broken\n')

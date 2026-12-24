@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
@@ -11,6 +12,8 @@ from ..conversation.history_display import (
     conversation_history_display_events,
     paired_history_messages,
 )
+from ..user_space import kept_files
+from ..user_space.kept_file_families import resolve_kept_path
 from .control_service import GatewayControlScope, resolve_gateway_scope_agent
 
 
@@ -166,6 +169,14 @@ def read_gateway_client_history_from_store(
     max_turns: int,
     before_message_cursor: int | None = None,
 ) -> GatewayClientHistoryResult:
+    ref = resolve_kept_path(store.storage.bindings_path)
+    # 只看历史不建库：没说过话的人不会因为被看了一眼就多出一个数据库。
+    with nullcontext() if ref is None else kept_files.readonly_probe_scope(ref.root, scope="user"):
+        return _client_history_page(store, scope, max_turns, before_message_cursor)
+
+
+# 函数用途: 从会话库取一页历史；读不出时带着明确的原因返回。
+def _client_history_page(store, scope, max_turns, before_message_cursor) -> GatewayClientHistoryResult:
     try:
         thread, thread_error = store.threads.resolve_report(
             channel=scope.channel,

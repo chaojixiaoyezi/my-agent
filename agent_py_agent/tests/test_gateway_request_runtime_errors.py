@@ -34,6 +34,7 @@ from agent_py_agent.agent.gateway_parts.request_worker import (
 )
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.tests.gateway_pending_samples import pending_paths
+from agent_py_agent.tests.kept_helpers import kept_exists, put_kept
 from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth
 
 
@@ -183,8 +184,8 @@ def test_model_failure_keeps_typed_terminal_and_native_history(tmp_path, monkeyp
     _finish_claimed_gateway_request(
         paths, request_path, request_id, response, conversation_store=agent.conversation_store,
     )
-    assert not request_path.exists()
-    assert (paths.failed / request_path.name).exists()
+    assert not kept_exists(request_path)
+    assert kept_exists(paths.failed / request_path.name)
     terminal = read_json_file(paths.terminal / request_path.name)
     assert terminal["terminal_response"]["error_code"] == reason
 
@@ -632,9 +633,9 @@ def test_cancelled_request_preserves_structured_tool_progress_in_terminal_respon
 ) -> None:
     agent, paths = _make_agent(tmp_path)
     request_path = paths.processing / "gw-progress-then-stop.json"
-    request_path.write_text(
+    put_kept(
+        request_path,
         '{"id":"gw-progress-then-stop","kind":"ask","prompt":"work"}',
-        encoding="utf-8",
     )
 
     def stop_after_progress(_context, on_chunk):
@@ -650,7 +651,7 @@ def test_cancelled_request_preserves_structured_tool_progress_in_terminal_respon
         )
         payload = read_json_file(request_path)
         payload["cancel_requested"] = True
-        request_path.write_text(json.dumps(payload), encoding="utf-8")
+        put_kept(request_path, json.dumps(payload))
 
     monkeypatch.setattr(
         request_execution,
@@ -680,14 +681,14 @@ def test_stop_before_binding_projects_only_the_original_fenced_transport(tmp_pat
                 "execution_attempt_id": transport, "lease_epoch": 1, "lease_owner": transport}
     if fault == "missing-owner":
         del original["lease_owner"]
-    path.write_text(json.dumps(original), encoding="utf-8")
+    put_kept(path, json.dumps(original))
     writer = request_binding.GatewayTaskBindingWriter(path, request_id, execution_attempt_id=transport)
     authority = {"invocation_run_id": request_id, "task_id": request_id, "run_id": request_id,
                  "agent_run_id": "main-run", "attempt_id": "main-attempt"}
     if fault == "prior-runtime":
         assert writer.bind_runtime_authority(authority)
     persisted = {**read_json_file(path), "tool_stop_fence": stop_id}
-    path.write_text(json.dumps(persisted), encoding="utf-8")
+    put_kept(path, json.dumps(persisted))
 
     def try_binding(_context, _on_chunk):
         if fault in {"ordinary-eintr", "ordinary-io"}:
@@ -709,7 +710,7 @@ def test_stop_before_binding_projects_only_the_original_fenced_transport(tmp_pat
                 current["tool_stop_fence"] = "gwctl-msg-other"
             elif fault == "missing-stop":
                 del current["tool_stop_fence"]
-            path.write_text(json.dumps(current), encoding="utf-8")
+            put_kept(path, json.dumps(current))
             raise
 
     monkeypatch.setattr(request_execution, "_execute_gateway_request_body", try_binding)
@@ -725,7 +726,7 @@ def test_stop_before_binding_projects_only_the_original_fenced_transport(tmp_pat
 def test_process_gateway_requests_preserves_bad_request_diagnostic(tmp_path: Path) -> None:
     agent, paths = _make_agent(tmp_path)
     request_path = paths.inbox / "gw-bad-inbox.json"
-    request_path.write_text("{bad json", encoding="utf-8")
+    put_kept(request_path, "{bad json")
 
     # 坏件由队列直接封存，未产生计入 worker 的领取。
     assert _process_gateway_requests(agent, paths) == 0
@@ -735,9 +736,9 @@ def test_process_gateway_requests_preserves_bad_request_diagnostic(tmp_path: Pat
     assert response["request_load_error"]["context"] == "gateway.claim.request.recheck"
     terminal = read_json_file(paths.terminal / request_path.name)
     assert terminal["terminal_response"] == response
-    assert (paths.failed / "gw-bad-inbox.json").exists()
-    assert not request_path.exists()
-    assert not (paths.processing / request_path.name).exists()
+    assert kept_exists(paths.failed / "gw-bad-inbox.json")
+    assert not kept_exists(request_path)
+    assert not kept_exists(paths.processing / request_path.name)
 
 
 def test_standalone_response_never_overrides_unreadable_processing(
@@ -746,8 +747,9 @@ def test_standalone_response_never_overrides_unreadable_processing(
     agent, paths = _make_agent(tmp_path)
     request_id = "gw-untrusted-standalone-response"
     request_path = paths.inbox / f"{request_id}.json"
-    request_path.write_text("{bad json", encoding="utf-8")
-    gateway_response_path(paths, request_id).write_text(
+    put_kept(request_path, "{bad json")
+    put_kept(
+        gateway_response_path(paths, request_id),
         json.dumps(
             {
                 "id": request_id,
@@ -756,7 +758,6 @@ def test_standalone_response_never_overrides_unreadable_processing(
                 "response": "这份孤立结果不能成为权威",
             }
         ),
-        encoding="utf-8",
     )
 
     # 坏件由队列直接封存，未产生计入 worker 的领取。
@@ -768,9 +769,9 @@ def test_standalone_response_never_overrides_unreadable_processing(
     assert response["error_code"] == "GATEWAY_REQUEST_LOAD_ERROR"
     assert response["request_load_error"]["context"] == "gateway.claim.request.recheck"
     assert canonical["terminal_response"] == response
-    assert (paths.failed / request_path.name).exists()
-    assert not request_path.exists()
-    assert not (paths.processing / request_path.name).exists()
+    assert kept_exists(paths.failed / request_path.name)
+    assert not kept_exists(request_path)
+    assert not kept_exists(paths.processing / request_path.name)
 
 
 def test_claimed_request_identity_conflict_fails_without_provider(
@@ -781,7 +782,8 @@ def test_claimed_request_identity_conflict_fails_without_provider(
     path_request_id = "gw-path-authority"
     conflicting_id = "gw-payload-conflict"
     request_path = paths.inbox / f"{path_request_id}.json"
-    request_path.write_text(
+    put_kept(
+        request_path,
         json.dumps(
             {
                 "id": conflicting_id,
@@ -790,7 +792,6 @@ def test_claimed_request_identity_conflict_fails_without_provider(
                 "goal": "这条损坏请求不能进入模型",
             }
         ),
-        encoding="utf-8",
     )
 
     def fail_if_provider_runs(*_args, **_kwargs):
@@ -807,9 +808,9 @@ def test_claimed_request_identity_conflict_fails_without_provider(
     assert response["id"] == path_request_id
     assert response["error_code"] == "GATEWAY_REQUEST_IDENTITY_CONFLICT"
     assert response["request_identity_error"]["payload_id"] == conflicting_id
-    assert (paths.failed / f"{path_request_id}.json").exists()
-    assert not gateway_response_path(paths, conflicting_id).exists()
-    assert not (paths.terminal / f"{conflicting_id}.json").exists()
+    assert kept_exists(paths.failed / f"{path_request_id}.json")
+    assert not kept_exists(gateway_response_path(paths, conflicting_id))
+    assert not kept_exists(paths.terminal / f"{conflicting_id}.json")
 
 
 def test_pending_request_iteration_keeps_fresh_requests_ahead_of_recovery(tmp_path: Path) -> None:
@@ -829,20 +830,20 @@ def test_pending_request_iteration_keeps_fresh_requests_ahead_of_recovery(tmp_pa
 def test_process_gateway_requests_skips_future_not_before_request(tmp_path: Path) -> None:
     agent, paths = _make_agent(tmp_path)
     request_path = paths.inbox / "future.json"
-    request_path.write_text(
+    put_kept(
+        request_path,
         '{"id": "future", "kind": "ask", "prompt": "later", "not_before_at": 99999999999}',
-        encoding="utf-8",
     )
 
     assert _process_gateway_requests(agent, paths) == 0
-    assert request_path.exists()
-    assert not (paths.processing / "future.json").exists()
+    assert kept_exists(request_path)
+    assert not kept_exists(paths.processing / "future.json")
 
 
 def test_recover_processing_request_reports_bad_request_json(tmp_path: Path) -> None:
     agent, paths = _make_agent(tmp_path)
     request_path = paths.processing / "gw-bad-processing.json"
-    request_path.write_text("{bad json", encoding="utf-8")
+    put_kept(request_path, "{bad json")
 
     report = recover_gateway_processing_requests_report(paths, startup=True, agent=agent)
 
@@ -851,7 +852,7 @@ def test_recover_processing_request_reports_bad_request_json(tmp_path: Path) -> 
     response = read_json_file(gateway_response_path(paths, "gw-bad-processing"))
     assert response["error_code"] == "GATEWAY_REQUEST_LOAD_ERROR"
     assert response["request_load_error"]["context"] == "gateway.recovery.processing.read"
-    assert (paths.failed / "gw-bad-processing.json").exists()
+    assert kept_exists(paths.failed / "gw-bad-processing.json")
 
 
 def test_copy_final_lease_fields_reports_bad_final_request_json(tmp_path: Path) -> None:
@@ -1047,7 +1048,7 @@ def test_stopped_terminal_commit_settles_only_original_late_foreground_link(tmp_
                                      terminal_response=response)
     settled = process_gone or later in {"original", "pending_terminal"}
     if process_gone:
-        assert not path.exists() and (paths.terminal / path.name).is_file()
+        assert not kept_exists(path) and kept_exists(paths.terminal / path.name)
         assert store.claims.load(thread_id)["status"] == "cancelled"
         assert repo.get_attempt(attempt["attempt_id"])["status"] == ("unknown" if later == "process_gone_unknown" else "cancelled")
     expected_status = "interrupted" if settled else "active"
@@ -1084,7 +1085,7 @@ def test_terminal_commit_releases_exact_foreground_recovery_claim(tmp_path, monk
     }
     if moment == "reclaimed":
         original = {**read_json_file(path), "lease_epoch": 1}
-        path.write_text(json.dumps(original), encoding="utf-8")
+        put_kept(path, json.dumps(original))
         claim_request["gateway_execution_identity"] = {
             "execution_attempt_id": original["execution_attempt_id"], "lease_epoch": original["lease_epoch"],
         }
@@ -1110,7 +1111,7 @@ def test_terminal_commit_releases_exact_foreground_recovery_claim(tmp_path, monk
             "request_id": request_id, "dead_execution_attempt_id": original["execution_attempt_id"],
             "dead_lease_epoch": original["lease_epoch"],
         }}
-        path.write_text(json.dumps(recovered), encoding="utf-8")
+        put_kept(path, json.dumps(recovered))
         context = request_context.GatewayAskRunContext(agent, recovered, path, path.with_suffix(".response"),
                                                       request_id, None)
         with request_binding.gateway_conversation_execution_lane(context, thread_id) as replacement:
@@ -1124,7 +1125,7 @@ def test_terminal_commit_releases_exact_foreground_recovery_claim(tmp_path, monk
     assert store.claims.load(thread_id)["status"] == (
         {"done": "finished", "interrupted": "cancelled"}.get(status, status)
     )
-    assert not path.exists()
+    assert not kept_exists(path)
     later = store.claims.acquire({
         "thread_id": thread_id, "task_id": "gateway:later-request", "recover_same_task_only": True,
     })
@@ -1172,7 +1173,7 @@ def test_recovery_claim_binding_fails_before_acquiring_execution(tmp_path, monke
         with pytest.raises(ConversationPersistenceError):
             writer.bind_conversation_claim("another-thread")
     elif fault == "cancelled":
-        path.write_text(json.dumps({**previous, "cancel_requested": True}), encoding="utf-8")
+        put_kept(path, json.dumps({**previous, "cancel_requested": True}))
         with pytest.raises(InterruptedError):
             writer.bind_conversation_claim(thread_id)
     else:
@@ -1201,7 +1202,7 @@ def test_terminal_claim_cleanup_does_not_release_another_lane(tmp_path, fault):
         data["conversation_claim"]["request_id"] = "another-request"
     elif fault == "wrong_thread":
         data["conversation_claim"]["thread_id"] = "another-thread"
-    path.write_text(json.dumps(data), encoding="utf-8")
+    put_kept(path, json.dumps(data))
     args = (paths, path, paths.failed, request_id)
     kwargs = {
         "conversation_store": None if fault == "missing_store" else store,
@@ -1245,7 +1246,7 @@ def test_canonical_terminal_never_retires_different_hot_request(tmp_path: Path) 
         "goal": "original request",
         "status": "processing",
     }
-    processing.write_text(json.dumps(original), encoding="utf-8")
+    put_kept(processing, json.dumps(original))
     terminalize_gateway_request_file(
         paths,
         processing,
@@ -1264,7 +1265,7 @@ def test_canonical_terminal_never_retires_different_hot_request(tmp_path: Path) 
         "execution_attempt_id": "later-attempt",
         "lease_epoch": 2,
     }
-    processing.write_text(json.dumps(changed), encoding="utf-8")
+    put_kept(processing, json.dumps(changed))
 
     report = recover_gateway_processing_requests_report(
         paths,
@@ -1274,7 +1275,7 @@ def test_canonical_terminal_never_retires_different_hot_request(tmp_path: Path) 
 
     assert report.summary["archived"] == 0
     assert report.load_errors
-    assert processing.exists()
+    assert kept_exists(processing)
     canonical = read_json_file(paths.terminal / f"{request_id}.json")
     assert canonical["goal"] == "original request"
     assert canonical["terminal_response"]["response"] == "same-looking answer"
@@ -1323,7 +1324,7 @@ def test_finish_claimed_request_archives_chunk_stream_with_request(tmp_path: Pat
 
     archived_chunk_path = paths.done / f"{request_id}.chunks.jsonl"
     archived_response = read_json_file(gateway_response_path(paths, request_id))
-    assert archived_chunk_path.exists()
+    assert kept_exists(archived_chunk_path)
     assert archived_response["chunk_stream_path"] == str(archived_chunk_path)
     assert not chunk_path.exists()
 

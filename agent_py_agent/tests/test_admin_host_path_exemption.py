@@ -27,6 +27,7 @@ from agent_py_agent.agent.gateway_parts.stream_writer import (
 )
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.tests.gateway_projections import public_progress
+from agent_py_agent.tests.kept_helpers import kept_text
 from agent_py_agent.tests.test_committed_model_messages import _commit_writer_fixture
 
 PATH_TEXT = "${APP_ROOT}/Antigravity.app/Contents/MacOS/Antigravity"
@@ -237,7 +238,7 @@ def _wire_turn(wire, *, channel, user, chat_type="p2p", full, message_id="", con
               "verbose_level": "stream", "client_capabilities": {"rich_transcript": True}})
     assert status == 202, admitted
     request_id = admitted["request_id"]
-    pending = json.loads((server.paths.inbox / f"{request_id}.json").read_text())
+    pending = json.loads(kept_text(server.paths.inbox / f"{request_id}.json"))
     assert pending["metadata"]["host_path_display"] == ("full" if full else "basename")
     assert pending["metadata"]["channel"] == pending["conversation"]["channel"] == channel
     assert _process_gateway_requests(agent, server.paths) == 1
@@ -308,7 +309,7 @@ def test_poll_uses_current_viewer_once_and_never_upgrades_request_metadata(wire,
     status, progress = _http(wire, "GET", "/progress/" + request_id + "?include=assistant_text_delta")
     assert status == 200 and len(calls) == 1, (status, calls)
     assert PATH_TEXT not in json.dumps(progress, ensure_ascii=False)
-    terminal = json.loads((server.paths.terminal / f"{request_id}.json").read_text())
+    terminal = json.loads(kept_text(server.paths.terminal / f"{request_id}.json"))
     assert pending["metadata"]["host_path_display"] == terminal["metadata"]["host_path_display"] == "full"
     calls.clear()
     _wire_turn(wire, channel="http", user="viewer-user", full=False, conversation="counted-session")
@@ -353,7 +354,7 @@ def test_host_path_live_progress_across_since(wire, host_path, split, basename):
     assert status == 202, admitted
     request_id = admitted["request_id"]
     pending_path = server.paths.inbox / f"{request_id}.json"
-    pending = json.loads(pending_path.read_text())
+    pending = json.loads(kept_text(pending_path))
     assert pending["metadata"]["host_path_display"] == "full"
     writer = BufferedChunkStreamWriter(gateway_chunk_path(server.paths, request_id), delivery_channel="http",
         preserve_host_paths=request_history.gateway_request_preserves_host_paths(pending), text_delta_holdback_chars=1)
@@ -379,7 +380,7 @@ def test_host_path_live_progress_across_since(wire, host_path, split, basename):
         admin_text = "".join(row.get("text", "") for row in admin["events"] if row["kind"] == "assistant_text_delta")
         assert admin_text == "开始\n" + host_path + "\n后"
         assert channels.HOST_PATH_REDACTION_NOTE not in first_text + second_text
-        assert json.loads(pending_path.read_text())["metadata"]["host_path_display"] == "full"
+        assert json.loads(kept_text(pending_path))["metadata"]["host_path_display"] == "full"
     finally:
         writer.close()
 
