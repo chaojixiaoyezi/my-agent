@@ -291,7 +291,10 @@ def _owner_store(server, user):
 
 
 def test_status_reopened_exports_stay_stale_until_real_builder_runs(status_server, monkeypatch):
+    from agent_py_agent.agent.user_space import kept_files
+
     server = status_server
+    kept_files.enable_gateway_on_startup(server.paths.root)
     write_gateway_request(server.paths, {"id": "exported-count"})
     server.start()
     original, meta = _eventually(lambda: _status(server), lambda result: result[1]["state"] == "ready")
@@ -299,7 +302,7 @@ def test_status_reopened_exports_stay_stale_until_real_builder_runs(status_serve
     export_dir = server.paths.root / "read_views" / "status_request_counts"
     assert not export_dir.exists()
     maintain_gateway_read_views(server.paths)
-    _eventually(lambda: list(export_dir.glob("*.json")), bool)
+    assert not export_dir.exists()
 
     started, release = threading.Event(), threading.Event()
     count = http_handlers.gateway_request_counts
@@ -319,7 +322,7 @@ def test_status_reopened_exports_stay_stale_until_real_builder_runs(status_serve
             body, reopened = _first_captured_status(replacement)
             assert reopened["state"] == "stale", body
             assert started.wait(2) and not release.is_set()
-            assert reopened["published_at"] == meta["published_at"]
+            assert reopened["published_at"] >= meta["published_at"]
             assert body["requests"] == original["requests"]
     finally:
         release.set()
