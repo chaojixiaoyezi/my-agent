@@ -795,7 +795,8 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
         if after_ready is not None and payload is not None and path.parent.name == "pending":
             from .request_event_hub import notify_dispatch_ready
 
-            after_ready(notify_dispatch_ready, path.parents[2])
+            root = path.parents[2]
+            after_ready(kept_files.after_commit, root, lambda: notify_dispatch_ready(root))
         return
     terminal = path.parent.name == "terminal"
     if terminal:

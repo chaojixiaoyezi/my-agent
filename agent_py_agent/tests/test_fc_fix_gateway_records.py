@@ -39,3 +39,19 @@ def test_claim_opens_durable_outer_transaction(paths, monkeypatch):
     assert modes and modes[0] is True
     assert not kept_exists(pending)
     assert kept_json(paths.processing / pending.name)["id"] == "normal"
+
+
+def test_ready_wakes_after_outer_commit(paths, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import request_event_hub, request_ready_index
+
+    pending = paths.inbox / "visible.json"
+    payload = {"id": "visible", "status": "pending"}
+    observed = []
+    monkeypatch.setattr(request_event_hub, "notify_dispatch_ready",
+                        lambda root: observed.append((root, kept_json(pending))))
+    with kept_files.transaction(paths.root):
+        with ExitStack() as callbacks:
+            with request_ready_index.pending_ready_change(pending, payload, after_ready=callbacks.callback):
+                put_kept(pending, payload)
+        assert observed == []
+    assert observed == [(paths.root, payload)]
