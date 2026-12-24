@@ -2178,9 +2178,10 @@ class ObservationIndex:
 
     def _pending_result(self, limit, *, wake=None, thread_id=None, after=None, paging=False, deadline=None,
                         observation_ids=None):
+        if paging and deadline is not None and time.monotonic() >= deadline:
+            raise ObservationIndexIncomplete("observation planning deadline expired")
         db_scope = self.ensure_obs_db_active()
         if db_scope is not None:
-            check_io_deadline(deadline)
             owner_root, conv_scope = db_scope
             flags = query_conv_turn_flags(owner_root, conv_scope, storage=self.storage)
             if not flags.has_unhandled_observations:
@@ -2227,7 +2228,13 @@ class ObservationIndex:
             if paging and len(raw_rows) > limit:
                 raw_rows = raw_rows[:limit]
                 cursor = (float(raw_rows[-1][0]), str(raw_rows[-1][1]))
-            for row in raw_rows:
+            for i, row in enumerate(raw_rows):
+                if paging and deadline is not None and time.monotonic() >= deadline:
+                    if i == 0:
+                        raise ObservationIndexIncomplete("observation planning deadline expired")
+                    previous = raw_rows[i - 1]
+                    cursor = (float(previous[0]), str(previous[1]))
+                    break
                 ev = ObservationEvent.from_dict(json.loads(str(row[2])))
                 if ev.handled_at > 0:
                     ev = replace(ev, handled_at=0.0)
@@ -2238,7 +2245,8 @@ class ObservationIndex:
                 "json_decodes": len(events),
                 "candidate_rows": len(raw_rows),
             }
-            check_io_deadline(deadline)
+            if not paging:
+                check_io_deadline(deadline)
             return events, cursor
         work = {"bytes_read": 0, "bytes_written": 0, "json_decodes": 0}
         # 精确复核既不能拿整线程快照充数，也不能把小集合覆盖到整线程缓存。

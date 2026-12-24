@@ -1,8 +1,11 @@
 """普通同用户插话和观察的持久化合同。"""
+import time
+
 import pytest
 
 from agent_py_agent.agent.conversation.guidance_pending_index import export_guidance_to_files
-from agent_py_agent.agent.conversation.observation_index import export_observations_to_files
+from agent_py_agent.agent.conversation.models import ObservationEvent
+from agent_py_agent.agent.conversation.observation_index import ObservationIndexIncomplete, export_observations_to_files
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.conversation.store_io import archive_ledger_file
 from agent_py_agent.agent.user_space import kept_files
@@ -51,5 +54,37 @@ def test_observation_mapping_export_owner_path_and_conflicting_copy(tmp_path):
             old.unlink()
             assert old in export_observations_to_files(owner)
             assert old.read_bytes() == b"{incomplete"
+        finally:
+            kept_files.close_connections(owner, scope="user")
+
+def test_planning_deadline_returns_decoded_prefix_and_resumes_at_next_row(tmp_path, monkeypatch):
+    owner = tmp_path / "home/owners/local/alice"
+    with kept_files.writable_process_scope():
+        try:
+            store = ConversationStore(owner / "conversations")
+            tid = store.threads.get_or_create({"canonical_user_id": "u", "now": 1}).thread_id
+            events = [
+                store.observations.append({"thread_id": tid, "summary": str(n),
+                                           "requires_main_agent": True, "now": float(n)})
+                for n in (2, 3)
+            ]
+            index = store.observations._index
+            with pytest.raises(ObservationIndexIncomplete):
+                index.planning_pending_page(2, deadline=time.monotonic())
+            clock = [10.]
+            original = ObservationEvent.from_dict
+
+            def decode(data):
+                event = original(data)
+                clock[0] = 12.
+                return event
+
+            with monkeypatch.context() as patch:
+                patch.setattr(time, "monotonic", lambda: clock[0])
+                patch.setattr(ObservationEvent, "from_dict", staticmethod(decode))
+                page, cursor = index.planning_pending_page(2, deadline=11.)
+            assert page == events[:1]
+            assert cursor == (events[0].observed_at, events[0].observation_id)
+            assert index.planning_pending_page(2, after=cursor) == (events[1:], None)
         finally:
             kept_files.close_connections(owner, scope="user")
