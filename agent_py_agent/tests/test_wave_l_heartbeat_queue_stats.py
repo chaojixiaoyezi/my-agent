@@ -16,7 +16,16 @@ from agent_py_agent.agent.gateway_parts.inbox_fairness import gateway_inbox_owne
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensure_gateway_folders
 from agent_py_agent.agent.gateway_parts.request_client import GatewayAskParams, submit_gateway_ask
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.cli import gateway_loops
+
+KEPT_VIEW = False
+
+
+@pytest.fixture(autouse=True)
+def _legacy_disk_layout():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 @pytest.fixture(params=["local/main", "feishu/user/ou_wave_l"])

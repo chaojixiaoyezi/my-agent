@@ -14,7 +14,9 @@ from agent_py_agent.agent.gateway_parts import recovery_pending_index as pending
 from agent_py_agent.agent.gateway_parts import request_ready_index as ready
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.io import sqlite_pool, verified_read_cache
+from agent_py_agent.agent.user_space import kept_files
 
+KEPT_VIEW = False
 _OWNERS = ("local/main", "ou_feishu_syn_cold")
 
 
@@ -25,6 +27,8 @@ def _isolate_proofs(monkeypatch):
     monkeypatch.setattr(ledger, "_ledger_return_wait", lambda paths: 5.0)
     # This fixture only ever schedules future probes, never a live PID check.
     monkeypatch.setattr(ledger, "_original_process_is_gone", lambda *a: pytest.fail("unexpected process check"))
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 def _ledger_home(root, owner):

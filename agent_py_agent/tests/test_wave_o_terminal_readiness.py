@@ -13,8 +13,17 @@ from agent_py_agent.agent.gateway_parts.durable_commit import (
     terminal_confirmation_path,
 )
 
+from agent_py_agent.agent.user_space import kept_files
+
 _REQUEST_ID = "terminal-readiness"
 _RESPONSE = {"id": _REQUEST_ID, "ok": True, "status": "done", "response": "已完成"}
+KEPT_VIEW = False
+
+
+@pytest.fixture(autouse=True)
+def _legacy_disk_layout():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 @pytest.fixture(params=["local/main", "providers/feishu/users/ou_readiness"], ids=["local", "feishu"])

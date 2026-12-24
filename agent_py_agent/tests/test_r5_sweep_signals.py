@@ -15,13 +15,21 @@ from agent_py_agent.agent.gateway_parts import (
 )
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.owner_scoped_pool import ActiveOwnerRegistry
-from agent_py_agent.agent.user_space import storage_migration
+from agent_py_agent.agent.user_space import kept_files, storage_migration
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.owner_resolver import (
     OwnerIdentity,
     resolve_owner_home_location,
 )
 from agent_py_agent.cli import gateway_loops as loops
+
+KEPT_VIEW = False
+
+
+@pytest.fixture(autouse=True)
+def _legacy_disk_layout():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 class _Clock:
