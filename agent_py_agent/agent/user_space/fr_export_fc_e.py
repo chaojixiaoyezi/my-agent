@@ -75,6 +75,8 @@ def _existing_export(path: Path, expected) -> bool:
         info = path.lstat()
     except FileNotFoundError:  # absent: there is no target to reuse
         return False
+    except OSError as exc:
+        raise TokenLedgerExportConflict(path, "unreadable_target") from exc
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise TokenLedgerExportConflict(path, "not_single_regular_file")
     try:
@@ -193,7 +195,20 @@ def _token_export_snapshot(conn, has_summary, has_turns, has_kept):
             "SELECT key, body, mtime_ns FROM kept_files WHERE family='user_token_ledger' ORDER BY key"
         ).fetchall():
             kept_json_rows[str(key)] = (bytes(body), int(mtime_ns))
-    return summaries, turns_by_session, kept_json_rows
+    return [tuple(row) for row in summaries], turns_by_session, kept_json_rows
+
+
+def export_checked_model_usage(owner_root: Path) -> list[Path]:
+    from .fr_export_state import export_model_usage
+
+    root = Path(owner_root)
+    if kept_files.db_path_for_root(root, "user").exists():
+        with kept_files._borrow_read_connection(root, "user", writable_hint=False) as conn:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name='model_usage_source_issues' AND type='table'").fetchone():
+                issue = conn.execute("SELECT reason,SUM(source_count) FROM model_usage_source_issues GROUP BY reason LIMIT 1").fetchone()
+                if issue is not None:
+                    raise TokenLedgerExportConflict(root, str(issue[0]), int(issue[1]))
+    return export_model_usage(root)
 
 
 def export_token_ledgers_to_1208(

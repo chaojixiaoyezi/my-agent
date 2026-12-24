@@ -6,6 +6,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from ..common.nofollow_fs import open_directory_beneath
+from ..user_space import kept_files
 from ..user_space.directory_paging import directory_page
 from ..user_space.storage_lanes import StorageLaneRequest
 from .store import ConversationStore
@@ -16,15 +17,22 @@ def _prepare(request, parts, limit, deadline):
     # 缺源是纯读空事实，不消耗协调写门；真正写入前仍重新开目录核实。
     try:
         descriptor = open_directory_beneath(owner, (*parts, 'model_usage'), require_dir_fd=True)
-    except (FileNotFoundError, NotADirectoryError):
-        return {'coverage': 'complete', 'sources_examined': 0, 'errors': []}
+    except FileNotFoundError:
+        from .usage_index import family_name_for_space, usage_coverage
+
+        space = "/".join((*parts, "model_usage"))
+        if not kept_files.is_name_marked(owner, family_name_for_space(space)):
+            return {'coverage': 'complete', 'sources_examined': 0, 'errors': []}
+        with kept_files._borrow_read_connection(owner, "user") as conn:
+            issues = usage_coverage(conn, space)
+        return {'coverage': 'partial' if issues else 'complete', 'sources_examined': 0, 'errors': issues}
     os.close(descriptor)
     # 缺失目录不因后台索引维护而重建；每次真正写前重新核实owner内路径。
     def write():
         try:
             descriptor = open_directory_beneath(owner, (*parts, 'model_usage'), require_dir_fd=True)
-        except (FileNotFoundError, NotADirectoryError):
-            return {'coverage': 'complete', 'sources_examined': 0, 'errors': []}
+        except FileNotFoundError:
+            return {'coverage': 'partial', 'sources_examined': 0, 'errors': [{'code': 'source_changed', 'count': 1}]}
         try:
             store = ConversationStore(owner.joinpath(*parts), initialize=False)
             return store.model_usage.prepare_window_sources(limit=limit, deadline=deadline)
@@ -70,8 +78,9 @@ def maintain_usage_sources_lane(request: StorageLaneRequest) -> dict:
         parts = ('conversations',) if phase == 'direct' else (*workspace_parts, name, 'conversations')
         report = _prepare(request, parts, min(4, budget.max_items - result['items']), budget.deadline)
         result['items'] += max(1, report['sources_examined'])
-        result['errors'].extend(report['errors'])
         if report['coverage'] != 'complete':
+            result['errors'].append({'code': 'USAGE_SOURCE_INCOMPLETE', 'path': '/'.join(parts),
+                                     'count': sum(item['count'] for item in report['errors'])})
             pending = any(issue['code'] in ('pending_adoption', 'budget') for issue in report['errors'])
             result['deferred_reason'] = 'source_index_partial'
             if pending:

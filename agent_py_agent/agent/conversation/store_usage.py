@@ -36,9 +36,10 @@ from .thread_ledger_segments import (
     seal_if_due,
 )
 from .usage_index import (
+    EmptyUsageWindowPlan,
     UsageIndex,
-    _scan_legacy_stems,
     _has_legacy_usage_artifacts,
+    _scan_legacy_stems,
     append_event_in_db,
     build_window_plan_from_db,
     collect_events_report_from_db,
@@ -47,6 +48,7 @@ from .usage_index import (
     iter_exact_thread_events_from_db,
     iter_window_events_from_db,
     query_thread_revision,
+    read_thread_total,
     resolve_usage_space,
     switch_usage_space,
     usage_coverage,
@@ -352,7 +354,7 @@ class ModelUsageStore:
                 identity_fn=_model_usage_identity_payload,
             )
             if mode == "empty":
-                return _StaticUsageWindowPlan(())
+                return EmptyUsageWindowPlan(owner_root, space, self._directory)
             if mode == "db":
                 return build_window_plan_from_db(owner_root, space, since=since, until=until)
         entries: list[tuple[float, str, tuple[int, ...]]] = []
@@ -390,6 +392,12 @@ class ModelUsageStore:
         if request is None:
             return snapshot
         delta = _model_usage_snapshot_delta(snapshot.model_calls, prior)
+        unknown = [key for calls in prior for key in _purpose_rows(calls) if key not in _PURPOSES]
+        if unknown:
+            if self._resolved_space is None:
+                _count_unknown_purpose_keys(unknown)
+            else:
+                kept_files.after_commit(self._resolved_space[0], lambda: _count_unknown_purpose_keys(unknown), scope="user")
         delta["ledger_projection"] = {
             "kind": "cumulative_snapshot_delta",
             "snapshot_physical_model_attempt_count": _usage_int(snapshot.model_calls.get("physical_model_attempt_count")),
@@ -602,10 +610,12 @@ class ModelUsageStore:
             if mode == "empty":
                 return _usage_summary_result(normalized, _usage_summary_state())
             if mode == "db":
-                state = _usage_summary_state()
-                for event in iter_exact_thread_events_from_db(owner_root, space, normalized):
-                    _fold_usage_summary(state, event)
-                return _usage_summary_result(normalized, state)
+                state = read_thread_total(owner_root, space, normalized)
+                if state is not None:
+                    if state["unknown"]:
+                        counts = state["unknown"]
+                        kept_files.after_commit(owner_root, lambda: _count_projected_purposes(counts), scope="user")
+                    return _usage_summary_result(normalized, state)
         return self._exact_summary(normalized)
 
     # 函数用途: 完整重算当前线程数字（已切换读 model_usage_events，未切换只读态读原文件）。
@@ -629,12 +639,27 @@ def _usage_summary_state() -> dict[str, Any]:
 
 # 函数用途: 按原求和口径把一条用量事件折进汇总状态。
 def _fold_usage_summary(state: dict[str, Any], event: ThreadModelUsageEvent) -> None:
+    _accumulate_usage_summary(state, event)
+    _count_unknown_purpose_keys(_purpose_rows(event.model_calls))
+
+
+def _count_projected_purposes(counts):
+    if counts:
+        with _UNKNOWN_PURPOSE_KEYS_LOCK:
+            keys = _UNKNOWN_PURPOSE_KEYS["keys"]
+            for key, count in counts.items():
+                if key not in keys and len(keys) >= _UNKNOWN_PURPOSE_KEY_MAX_COUNT:
+                    _UNKNOWN_PURPOSE_KEYS["overflow_count"] += count
+                else:
+                    keys[key] = keys.get(key, 0) + count
+
+
+def _accumulate_usage_summary(state: dict[str, Any], event: ThreadModelUsageEvent) -> None:
     breakdown = event.model_calls.get("usage_breakdown")
     breakdown = breakdown if isinstance(breakdown, dict) else {}
     _sum_usage_partition(state["provider"], breakdown.get("provider"))
     _sum_usage_partition(state["estimated"], breakdown.get("estimated"))
     state["calls"] = _sum_model_call_summaries([state["calls"], event.model_calls], count_unknown=False)
-    _count_unknown_purpose_keys(_purpose_rows(event.model_calls))
     state["count"] += 1
     state["known"] = state["known"] and "purpose_breakdown" in event.model_calls
 
@@ -737,7 +762,7 @@ def _model_usage_snapshot_delta(
     *,
     include_purposes: bool = True,
 ) -> dict[str, Any]:
-    prior = _sum_model_call_summaries(prior_summaries, include_purposes=include_purposes)
+    prior = _sum_model_call_summaries(prior_summaries, include_purposes=include_purposes, count_unknown=False)
     delta: dict[str, Any] = {"schema": "model_call_summary.v1"}
     if snapshot.get("usage_scope_id"):
         delta["usage_scope_id"] = snapshot["usage_scope_id"]

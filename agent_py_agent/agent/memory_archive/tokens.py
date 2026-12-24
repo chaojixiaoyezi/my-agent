@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import sqlite3
 import stat
 import threading
 from collections import OrderedDict
@@ -178,6 +179,36 @@ def _upsert_runtime_token_summary(conn, root_key: str, session_id: str, summary:
     )
 
 
+def _older_token_database(older, db_file, session_id):
+    if os.path.lexists(db_file):
+        info = db_file.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise TokenLedgerAdoptionConflict("not_single_regular_database", session_id)
+    try:
+        with older.database(db_file, timeout=0.0) as old_db:
+            has_db = old_db is not None
+            if has_db:
+                tables = {name for (name,) in old_db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if (tables != {"token_summary", "token_turns"}
+                        or old_db.execute("PRAGMA user_version").fetchone()[0] != 1):
+                    raise TokenLedgerAdoptionConflict("unrecognized_database", session_id)
+                if old_db.execute("SELECT count(*) FROM token_summary").fetchone()[0] != 1:
+                    raise TokenLedgerAdoptionConflict("summary_row_count", session_id)
+                old_summary = _read_token_summary(old_db, session_id)
+                old_rows = old_db.execute(
+                    "SELECT ordinal, turn_id, turn_total, payload FROM token_turns ORDER BY ordinal"
+                ).fetchall()
+                if (old_summary["turn_count"] != len(old_rows)
+                        or any(row[0] != ordinal for ordinal, row in enumerate(old_rows, 1))
+                        or old_summary["cumulative_tokens"] != sum(int(row[2]) for row in old_rows)):
+                    raise TokenLedgerAdoptionConflict("summary_mismatch", session_id)
+    except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
+        if isinstance(exc, TokenLedgerAdoptionConflict):
+            raise
+        raise TokenLedgerAdoptionConflict("unreadable_legacy_database", session_id) from exc
+    return (old_summary, old_rows) if has_db else None
+
+
 def _import_one_legacy_session_in_tx(
     conn,
     root_key: str,
@@ -189,19 +220,14 @@ def _import_one_legacy_session_in_tx(
 
     json_path = tok_dir / f"{session_id}.json"
     db_file = tok_dir / f"{session_id}.sqlite3"
-    legacy = _read_token_ledger_json(json_path, session_id, prefer_newer_disk=True)
-    with older.database(db_file) as old_db:
-        has_db = old_db is not None
-        if has_db:
-            if old_db.execute("PRAGMA user_version").fetchone()[0] != 1:
-                raise TokenLedgerAdoptionConflict("unrecognized_database", session_id)
-            old_summary = _read_token_summary(old_db, session_id)
-            old_rows = old_db.execute(
-                "SELECT ordinal, turn_id, turn_total, payload FROM token_turns ORDER BY ordinal"
-            ).fetchall()
-            if (old_summary["turn_count"] != len(old_rows)
-                    or old_summary["cumulative_tokens"] != sum(int(row[2]) for row in old_rows)):
-                raise TokenLedgerAdoptionConflict("summary_mismatch", session_id)
+    try:
+        legacy = _read_token_ledger_json(json_path, session_id, prefer_newer_disk=True)
+    except (ValueError, OSError) as exc:
+        raise TokenLedgerAdoptionConflict("unreadable_legacy_json", session_id) from exc
+    prior_db = _older_token_database(older, db_file, session_id)
+    has_db = prior_db is not None
+    if has_db:
+        old_summary, old_rows = prior_db
     existing_summary = _read_runtime_token_summary(conn, root_key, session_id)
     if existing_summary is not None:
         if has_db:

@@ -28,9 +28,11 @@ def person_table_exports() -> tuple[TableExport, ...]:
     from ..agent.gateway_parts.history_ledger import export_gateway_history_for_1208
     from ..agent.observability.task_call_retention import export_task_calls_sqlite_for_rollback
     from ..agent.run_intent_index import export_runtime_fact_locators
-    from ..agent.user_space.fr_export import export_model_usage
     from ..agent.user_space.fr_export_fc_d import export_wake_state_to_1208
-    from ..agent.user_space.fr_export_fc_e import export_token_ledgers_to_1208
+    from ..agent.user_space.fr_export_fc_e import (
+        export_checked_model_usage,
+        export_token_ledgers_to_1208,
+    )
 
     def call_records(owner_home: Path) -> list[Path]:
         written = export_task_calls_sqlite_for_rollback(owner_home)
@@ -43,7 +45,7 @@ def person_table_exports() -> tuple[TableExport, ...]:
         (("runtime_fact_locators",), export_runtime_fact_locators),
         (("telemetry_segments", "telemetry_task_calls", "telemetry_rounds", "telemetry_legacy", "telemetry_pieces",
           "telemetry_verified", "telemetry_progress"), call_records),
-        (("model_usage_events", "model_usage_legacy_retirements"), export_model_usage),
+        (("model_usage_events", "model_usage_legacy_retirements", "model_usage_source_issues", "model_usage_totals"), export_checked_model_usage),
         (("gateway_history_repairs", "gateway_history_coverage", "gateway_history_coverage_revision",
           "gateway_history_facts"), export_gateway_history_for_1208),
         (("wake_locators", "wake_root_locators", "wake_meta"), export_wake_state_to_1208),

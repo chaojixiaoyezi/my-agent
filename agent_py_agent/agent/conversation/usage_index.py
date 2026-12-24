@@ -142,14 +142,13 @@ class _StagedUsageRow:
     raw_line: bytes
 
 
-def _scan_legacy_stems(directory: Path) -> list[str]:
-    stems: set[str] = set()
+def _legacy_source_names(directory: Path):
     try:
         with os.scandir(directory) as entries:
             for entry in entries:
                 if not entry.name.startswith(".") and entry.name.endswith(".jsonl"):
-                    stems.add(entry.name[:-6])
-    except FileNotFoundError:  # absent: usage directory does not exist when scanning legacy stems
+                    yield entry.name[:-6], entry.is_file(follow_symlinks=False)
+    except FileNotFoundError:  # absent: no legacy hot ledger directory
         pass
     archive_root = directory / "archive"
     if archive_root.is_symlink():
@@ -158,9 +157,17 @@ def _scan_legacy_stems(directory: Path) -> list[str]:
         with os.scandir(archive_root) as entries:
             for entry in entries:
                 if not entry.name.startswith("."):
-                    stems.add(entry.name)
-    except FileNotFoundError:  # absent: archive directory does not exist when no segments were sealed
+                    yield entry.name, entry.is_dir(follow_symlinks=False)
+    except FileNotFoundError:  # absent: no sealed ledger directory
         pass
+
+
+def _scan_legacy_stems(directory: Path) -> list[str]:
+    stems = set()
+    for stem, regular in _legacy_source_names(directory):
+        if not regular:
+            raise LegacyUsageConflict("invalid_source_type", stem)
+        stems.add(stem)
     return sorted(stems)
 
 
@@ -170,26 +177,36 @@ class LegacyUsageConflict(DataCorruptionError):
         super().__init__(f"{reason}: source={source} count={count}; coverage=partial")
 
 
-def _adopt_retirements(conn, space: str, directory: Path, older: kept_files.OlderFiles) -> None:
+def _older_retirements(directory: Path, older: kept_files.OlderFiles):
     old_db = directory / _LEGACY_OWNER_USAGE_DB
-    if file_stamp(old_db) is None:
-        return
-    with older.database(old_db) as old:
-        if old is None:
+    try:
+        if file_stamp(old_db) is None:
             return
-        if not table_exists(old, "legacy_retirements"):
-            raise LegacyUsageConflict("unrecognized_legacy_database", old_db.name)
-        for row in old.execute(
-            "SELECT thread_id, legacy_name, status, event_count, verified_at, files FROM legacy_retirements"
-        ):
-            current = conn.execute(
-                "SELECT thread_id,legacy_name,status,event_count,verified_at,files "
-                "FROM model_usage_legacy_retirements WHERE space=? AND thread_id=?", (space, row[0])
-            ).fetchone()
-            if current is None:
-                conn.execute("INSERT INTO model_usage_legacy_retirements VALUES (?,?,?,?,?,?,?)", (space, *row))
-            elif tuple(current) != tuple(row):
-                raise LegacyUsageConflict("retirement_conflict", str(row[0]))
+        with older.database(old_db, timeout=0.0) as old:
+            if old is None:
+                return
+            tables = {name for (name,) in old.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            unknown = tables - {"meta", "thread_meta", "events", "archives", "totals", "active_totals", "carried_totals",
+                                "diagnostics", "active_diagnostics", "carried_diagnostics", "legacy_retirements"}
+            if unknown or "legacy_retirements" not in tables:
+                raise LegacyUsageConflict("unrecognized_legacy_database", old_db.name, len(unknown) or 1)
+            yield from old.execute(
+                "SELECT thread_id, legacy_name, status, event_count, verified_at, files FROM legacy_retirements"
+            )
+    except (sqlite3.Error, OSError) as exc:
+        raise LegacyUsageConflict("unreadable_legacy_database", old_db.name) from exc
+
+
+def _adopt_retirements(conn, space: str, directory: Path, older: kept_files.OlderFiles) -> None:
+    for row in _older_retirements(directory, older):
+        current = conn.execute(
+            "SELECT thread_id,legacy_name,status,event_count,verified_at,files "
+            "FROM model_usage_legacy_retirements WHERE space=? AND thread_id=?", (space, row[0])
+        ).fetchone()
+        if current is None:
+            conn.execute("INSERT INTO model_usage_legacy_retirements VALUES (?,?,?,?,?,?,?)", (space, *row))
+        elif tuple(current) != tuple(row):
+            raise LegacyUsageConflict("retirement_conflict", str(row[0]))
 
 
 def _older_segments(archive: Path, older: kept_files.OlderFiles) -> list:
@@ -212,8 +229,9 @@ def _older_segments(archive: Path, older: kept_files.OlderFiles) -> list:
     except (UnicodeError, ValueError, KeyError, TypeError) as exc:
         raise LegacyUsageConflict("unreadable_manifest", archive.name) from exc
     listed = {entry["file"] for entry in manifest["segments"]}
+    understood = {"manifest.json", "manifest.json.lock", *listed, *(name + ".lock" for name in listed)}
     with os.scandir(archive) as entries:
-        extra = sum(entry.name not in listed for entry in entries if entry.name.endswith(".jsonl"))
+        extra = sum(entry.name not in understood for entry in entries)
     if extra:
         raise LegacyUsageConflict("unlisted_archive_files", archive.name, extra)
     return [(archive / entry["file"], entry) for entry in manifest["segments"]]
@@ -394,6 +412,8 @@ def _insert_staged_batch_in_tx(conn: sqlite3.Connection, batch: list[_StagedUsag
                 row.raw_line,
             ),
         )
+        if row.row_kind == 0:
+            _project_event(conn, row.space, row.scope_key, ThreadModelUsageEvent.from_dict(json.loads(row.raw_line)), row.byte_offset)
         inserted += cursor.rowcount
     return inserted
 
@@ -446,6 +466,8 @@ def switch_usage_space(
         raise ValueError("batch_size must be positive")
     result = {"imported": 0, "removed": 0, "sources_examined": 0}
     retry = False
+    unsettled: list[str] = []
+    installed = False
 
     def record_issue(conn, stem, reason, count):
         nonlocal retry
@@ -476,10 +498,11 @@ def switch_usage_space(
             conn.execute("SAVEPOINT usage_stem")
             try:
                 added = _merge_legacy_rows(conn, rows, batch_size, _crash_hook)
-            except LegacyUsageConflict as exc:
+            except DataCorruptionError as exc:
                 conn.execute("ROLLBACK TO usage_stem")
                 conn.execute("RELEASE usage_stem")
-                record_issue(conn, stem, exc.reason, exc.count)
+                reason, count = (exc.reason, exc.count) if isinstance(exc, LegacyUsageConflict) else (type(exc).__name__, 1)
+                record_issue(conn, stem, reason, count)
                 return
             conn.execute("RELEASE usage_stem")
             result["imported"] += added
@@ -491,10 +514,16 @@ def switch_usage_space(
                 _rmdir_if_empty(archive)
             else:
                 retry = True
+                unsettled.append(stem)
         parent.afterwards(retire_observed)
 
     def install(conn, first, older):
-        stems = _scan_legacy_stems(directory)
+        nonlocal retry, installed
+        installed = True
+        names = {}
+        for stem, regular in _legacy_source_names(directory):
+            names[stem] = names.get(stem, True) and regular
+        stems = sorted(names)
         if limit is not None:
             failures = {r[0] for r in conn.execute(
                 "SELECT stem FROM model_usage_source_issues WHERE space=? AND reason!='pending_adoption'", (space,)
@@ -502,7 +531,6 @@ def switch_usage_space(
             stems.sort(key=lambda stem: stem in failures)
         for pos, stem in enumerate(stems):
             if (limit is not None and pos >= limit) or (deadline is not None and monotonic() >= deadline):
-                nonlocal retry
                 retry = True
                 conn.executemany(
                     "INSERT OR IGNORE INTO model_usage_source_issues VALUES(?,?,'pending_adoption',1)",
@@ -510,13 +538,17 @@ def switch_usage_space(
                 )
                 break
             conn.execute("DELETE FROM model_usage_source_issues WHERE space=? AND stem=?", (space, stem))
-            adopt_stem(conn, stem, older)
+            if names[stem]:
+                adopt_stem(conn, stem, older)
+            else:
+                record_issue(conn, stem, "invalid_source_type", 1)
             result["sources_examined"] += 1
         sources = directory.parent / f".{directory.name}_sources"
         conn.execute("DELETE FROM model_usage_source_issues WHERE space=? AND stem=''", (space,))
-        if sources.is_symlink():
+        link = sources.is_symlink()
+        if link:
             record_issue(conn, "", "unreadable_source_directory", 1)
-        for name in (() if sources.is_symlink() else ("pending", "quarantine")):
+        for name in (() if link else ("pending", "quarantine")):
             folder = sources / name
             if not folder.exists():
                 continue
@@ -527,7 +559,21 @@ def switch_usage_space(
                 count = sum(1 for _ in entries)
             if count:
                 record_issue(conn, "", name, count)
-        _adopt_retirements(conn, space, directory, older)
+        database = kept_files.OlderFiles()
+        conn.execute("SAVEPOINT usage_retirements")
+        try:
+            _adopt_retirements(conn, space, directory, database)
+        except LegacyUsageConflict as exc:
+            conn.execute("ROLLBACK TO usage_retirements")
+            record_issue(conn, "", exc.reason, exc.count)
+        else:
+            def retire_database():
+                nonlocal retry
+                if not database.retire():
+                    retry = True
+                    unsettled.append("")
+            older.afterwards(retire_database)
+        conn.execute("RELEASE usage_retirements")
         older.afterwards(lambda: _rmdir_if_empty(directory / "archive"))
         if _crash_hook is not None:
             _crash_hook("after_import")
@@ -543,12 +589,19 @@ def switch_usage_space(
     def publish_coverage():
         if retry:
             kept_files._CHECKED_LEGACY_FAMILIES.discard(_family_cache_key(owner_root, space))
-    kept_files.after_commit(owner_root, publish_coverage, scope="user")
+        if unsettled:
+            with kept_files.transaction(owner_root, scope="user") as conn:
+                for stem in unsettled:
+                    record_issue(conn, stem, "source_changed", 1)
+                kept_files._bump_family_changes_in_tx(conn, family_name_for_space(space))
+    if installed:
+        kept_files.after_commit(owner_root, publish_coverage, scope="user")
     return result
 
 
 def _merge_legacy_rows(conn, rows, batch_size, hook):
     space, thread_id = rows[0].space, rows[0].thread_id
+    _prepare_thread_totals(conn, space, thread_id)
     tail = conn.execute(
         "SELECT byte_offset,raw_line FROM model_usage_events WHERE space=? AND thread_id=? "
         "ORDER BY byte_offset DESC LIMIT 1", (space, thread_id),
@@ -571,12 +624,26 @@ def _merge_legacy_rows(conn, rows, batch_size, hook):
             if bytes(existing[0]) != row.raw_line:
                 raise LegacyUsageConflict("event_conflict", thread_id)
             continue
+        if row.row_kind == 1:
+            previous_bad = conn.execute(
+                "SELECT event_id,raw_line FROM model_usage_events WHERE space=? AND thread_id=? AND byte_offset=? "
+                "AND row_kind IN(-1,1)", (space, thread_id, row.byte_offset)
+            ).fetchone()
+            if (previous_bad is not None and bytes(previous_bad[1]) == row.raw_line
+                    and previous_bad[0] in (f"__blank__:{row.byte_offset}", f"__corrupt__:{row.byte_offset}")):
+                conn.execute(
+                    "UPDATE model_usage_events SET event_id=?,row_kind=1 WHERE space=? AND thread_id=? AND byte_offset=?",
+                    (row.event_id, space, thread_id, row.byte_offset),
+                )
+                continue
         if not previous.endswith(b"\n"):
             raise LegacyUsageConflict("unterminated_existing_tail", thread_id)
         conn.execute(
             "INSERT INTO model_usage_events VALUES (?,?,?,?,?,?,?,?)",
             (space, thread_id, offset, row.event_id, row.scope_key, row.created_at, row.row_kind, row.raw_line),
         )
+        if row.row_kind == 0:
+            _project_event(conn, space, row.scope_key, ThreadModelUsageEvent.from_dict(json.loads(row.raw_line)), offset)
         previous, offset = row.raw_line, offset + len(row.raw_line)
         inserted += 1
     return inserted
@@ -598,16 +665,6 @@ def ensure_space_for_read(
 ) -> str:
     """返回读模式：'db' 读 runtime.db；'empty' 已证实为空无需查库；'legacy' 只读进程未切换读磁盘旧文件。"""
     fam_key = _family_cache_key(owner_root, space)
-    if fam_key in kept_files._ENABLED_FAMILIES:
-        if kept_files.is_writable_process() and fam_key not in kept_files._CHECKED_LEGACY_FAMILIES:
-            reconcile_reappeared_legacy_usage(
-                owner_root,
-                space,
-                directory,
-                scope_fn=scope_fn,
-                identity_fn=identity_fn,
-            )
-        return "db"
     if is_space_marked(owner_root, space):
         if kept_files.is_writable_process() and fam_key not in kept_files._CHECKED_LEGACY_FAMILIES:
             reconcile_reappeared_legacy_usage(
@@ -654,6 +711,83 @@ def usage_coverage(conn, space: str) -> list[dict[str, Any]]:
             "SELECT thread_id,count(*) FROM model_usage_events WHERE space=? AND row_kind>0 GROUP BY thread_id", (space,)
         ))
     return errors
+
+
+def _project_event(conn, space, scope, event, offset):
+    from .store_usage import (
+        _PURPOSES,
+        _accumulate_usage_summary,
+        _display_purpose_key,
+        _purpose_rows,
+        _sum_model_call_summaries,
+        _usage_summary_state,
+    )
+    for key in ("", scope):
+        row = conn.execute(
+            "SELECT state FROM model_usage_totals WHERE space=? AND thread_id=? AND scope_key=?",
+            (space, event.thread_id, key),
+        ).fetchone()
+        if key:
+            calls = [json.loads(row[0]), event.model_calls] if row is not None else [event.model_calls]
+            state = _sum_model_call_summaries(calls, count_unknown=False)
+        else:
+            state = json.loads(row[0]) if row is not None else {**_usage_summary_state(), "unknown": {}}
+            _accumulate_usage_summary(state, event)
+            for purpose in _purpose_rows(event.model_calls):
+                if purpose not in _PURPOSES:
+                    name = _display_purpose_key(purpose)
+                    state["unknown"][name] = state["unknown"].get(name, 0) + 1
+        conn.execute(
+            "INSERT INTO model_usage_totals VALUES(?,?,?,?,?) ON CONFLICT(space,thread_id,scope_key) "
+            "DO UPDATE SET last_offset=excluded.last_offset, state=excluded.state",
+            (space, event.thread_id, key, offset, json.dumps(state, ensure_ascii=False, separators=(",", ":"))),
+        )
+
+
+def _total_position(conn, space, thread_id):
+    return conn.execute(
+        "SELECT (SELECT byte_offset FROM model_usage_events WHERE space=? AND thread_id=? AND row_kind=0 "
+        "ORDER BY byte_offset DESC LIMIT 1), last_offset, state FROM (SELECT 1) AS anchor LEFT JOIN model_usage_totals "
+        "ON space=? AND thread_id=? AND scope_key=''", (space, thread_id, space, thread_id),
+    ).fetchone()
+
+
+def _prepare_thread_totals(conn, space, thread_id):
+    tail, offset, _ = _total_position(conn, space, thread_id)
+    if tail == offset:
+        return
+    # 旧版本已把原账搬入库、却还没有本版累计；每个会话第一次写入时从原账建立。
+    conn.execute("DELETE FROM model_usage_totals WHERE space=? AND thread_id=?", (space, thread_id))
+    for offset, scope, raw in conn.execute(
+        "SELECT byte_offset,scope_key,raw_line FROM model_usage_events WHERE space=? AND thread_id=? AND row_kind=0 "
+        "ORDER BY byte_offset", (space, thread_id),
+    ):
+        event = ThreadModelUsageEvent.from_dict(json.loads(bytes(raw)))
+        if event.thread_id != thread_id:
+            raise LegacyUsageConflict("thread_identity_mismatch", thread_id)
+        _project_event(conn, space, scope, event, offset)
+
+
+def read_thread_total(owner, space, thread_id):
+    from .store_usage import _usage_summary_state
+    with kept_files._borrow_read_connection(owner, "user") as conn:
+        _require_thread_source(conn, space, thread_id)
+        if not table_exists(conn, "model_usage_totals"):
+            return None  # Only the old reader's exact path can serve a read-only pre-upgrade database.
+        corrupt = conn.execute(
+            "SELECT 1 FROM model_usage_events WHERE space=? AND thread_id=? AND row_kind>0 LIMIT 1", (space, thread_id)
+        ).fetchone()
+        if corrupt is not None:
+            raise LegacyUsageConflict("malformed_hot_rows", thread_id)
+        tail, offset, state = _total_position(conn, space, thread_id)
+        if tail == offset:
+            return json.loads(state) if state is not None else {**_usage_summary_state(), "unknown": {}}
+    if not kept_files.is_writable_process():
+        return None
+    with kept_files.transaction(owner, scope="user") as conn:
+        _prepare_thread_totals(conn, space, thread_id)
+        _, _, state = _total_position(conn, space, thread_id)
+        return json.loads(state) if state is not None else {**_usage_summary_state(), "unknown": {}}
 
 
 def query_thread_revision(owner_root: Path, space: str, thread_id: str) -> tuple[int, ...]:
@@ -715,14 +849,15 @@ def append_event_in_db(
 ) -> ThreadModelUsageEvent:
     family_name = family_name_for_space(space)
     is_snap = snapshot_request is not None
-    if is_space_marked(owner_root, space) and kept_files.open_transaction(kept_files.db_path_for_root(owner_root, "user")) is None:
-        reconcile_reappeared_legacy_usage(owner_root, space, directory, scope_fn=scope_fn, identity_fn=identity_fn)
+    checked = _family_cache_key(owner_root, space) in kept_files._CHECKED_LEGACY_FAMILIES
+    if checked and kept_files.open_transaction(kept_files.db_path_for_root(owner_root, "user")) is None:
         replayed = find_existing_event_readonly(owner_root, space, snapshot.thread_id, snapshot.event_id)
         if replayed is not None:
             return replay_fn(replayed, snapshot, is_snap)
     scope_key = encode_scope_key(scope_fn(snapshot.to_dict()))
     with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
-        switch_usage_space(owner_root, space, directory, scope_fn=scope_fn, identity_fn=identity_fn)
+        if not checked:
+            switch_usage_space(owner_root, space, directory, scope_fn=scope_fn, identity_fn=identity_fn)
         _require_thread_source(conn, space, snapshot.thread_id)
         corrupt = conn.execute(
             "SELECT 1 FROM model_usage_events WHERE space=? AND thread_id=? AND row_kind>0 LIMIT 1",
@@ -740,15 +875,15 @@ def append_event_in_db(
             existing_event = ThreadModelUsageEvent.from_dict(json.loads(bytes(existing_row[0])))
             return replay_fn(existing_event, snapshot, is_snap)
 
-        prior: list[dict[str, Any]] = []
+        _prepare_thread_totals(conn, space, snapshot.thread_id)
+        prior = []
         if is_snap:
-            for (raw_blob,) in conn.execute(
-                "SELECT raw_line FROM model_usage_events "
-                "WHERE space=? AND thread_id=? AND scope_key=? AND row_kind=0 ORDER BY byte_offset",
+            row = conn.execute(
+                "SELECT state FROM model_usage_totals WHERE space=? AND thread_id=? AND scope_key=?",
                 (space, snapshot.thread_id, scope_key),
-            ).fetchall():
-                prev_evt = ThreadModelUsageEvent.from_dict(json.loads(bytes(raw_blob)))
-                prior.append(prev_evt.model_calls)
+            ).fetchone()
+            if row is not None:
+                prior.append(json.loads(row[0]))
 
         committed = delta_fn(snapshot, snapshot_request, prior)
         raw_line = serialize_usage_event_line(committed)
@@ -786,6 +921,7 @@ def append_event_in_db(
                 raw_line,
             ),
         )
+        _project_event(conn, space, scope_key, committed, next_offset)
         kept_files._bump_family_changes_in_tx(conn, family_name)
 
     return committed
@@ -1013,25 +1149,25 @@ class RuntimeUsageWindowPlan:
             if corrupt is not None:
                 raise ValueError("usage source index incomplete; coverage=unknown")
             cursor = conn.execute(
-                """SELECT thread_id,
-                          MAX(byte_offset),
-                          MAX(byte_offset + length(raw_line)),
-                          MAX(CASE WHEN row_kind=0 THEN created_at END),
-                          MIN(CASE WHEN row_kind=0 THEN created_at END)
-                     FROM model_usage_events
-                    WHERE space=?
-                    GROUP BY thread_id
-                   HAVING MAX(CASE WHEN row_kind=0 THEN created_at END) >= ?
-                      AND MIN(CASE WHEN row_kind=0 THEN created_at END) < ?
-                    ORDER BY MAX(CASE WHEN row_kind=0 THEN created_at END), thread_id""",
-                (self.space, self.since, self.until),
+                """WITH matching AS (
+                       SELECT DISTINCT thread_id FROM model_usage_events INDEXED BY idx_model_usage_events_space_time
+                       WHERE space=? AND row_kind=0
+                       AND created_at>=? AND created_at<?
+                   ) SELECT m.thread_id,t.byte_offset,t.byte_offset+length(t.raw_line),
+                       (SELECT max(e.created_at) FROM model_usage_events e
+                        WHERE e.space=? AND e.thread_id=m.thread_id AND e.row_kind=0) AS last_time
+                     FROM matching m JOIN model_usage_events t
+                       ON t.space=? AND t.thread_id=m.thread_id AND t.byte_offset=(
+                           SELECT max(e.byte_offset) FROM model_usage_events e WHERE e.space=t.space AND e.thread_id=m.thread_id
+                       ) ORDER BY last_time,m.thread_id""",
+                (self.space, self.since, self.until, self.space, self.space),
             )
             try:
                 while True:
                     batch = cursor.fetchmany(_USAGE_QUERY_PAGE_ROWS)
                     if not batch:
                         break
-                    for tid, last_off, total_bytes, max_ts, _min_ts in batch:
+                    for tid, last_off, total_bytes, max_ts in batch:
                         yield (
                             str(tid),
                             format_usage_revision(
@@ -1044,6 +1180,16 @@ class RuntimeUsageWindowPlan:
                 cursor.close()
             if _usage_generation(conn, self.space) != self.generation:
                 raise UsageSourceChanged("usage source index changed; coverage=unknown")
+
+
+class EmptyUsageWindowPlan:
+    def __init__(self, owner: Path, space: str, directory: Path):
+        self.owner, self.space, self.directory = owner, space, directory
+
+    def rows(self):
+        if is_space_marked(self.owner, self.space) or _has_legacy_usage_artifacts(self.directory):
+            raise UsageSourceChanged("usage source index changed; coverage=unknown")
+        return iter(())
 
 
 def build_window_plan_from_db(

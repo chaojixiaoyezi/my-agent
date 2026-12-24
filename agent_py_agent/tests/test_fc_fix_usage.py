@@ -5,6 +5,7 @@ import pytest
 
 from agent_py_agent.agent.conversation.store_usage import ModelUsageStore
 from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.tests.kept_helpers import kept_bytes
 
 
 @pytest.fixture
@@ -49,7 +50,10 @@ def test_source_plan_notices_changes_before_and_after_iteration(usage):
 
 
 def test_export_compares_both_artifacts_before_writing_and_reuses_equal_files(usage, tmp_path):
-    from agent_py_agent.agent.memory_archive.tokens import TurnTokenUsage, append_session_token_usage
+    from agent_py_agent.agent.memory_archive.tokens import (
+        TurnTokenUsage,
+        append_session_token_usage,
+    )
     from agent_py_agent.agent.user_space.fr_export_fc_e import (
         TokenLedgerExportConflict,
         count_token_ledger_state,
@@ -86,9 +90,9 @@ def test_legacy_usage_retires_only_after_outer_commit(usage):
     source.write_bytes(body)
     with pytest.raises(RuntimeError, match="cancel"), kept_files.transaction(owner, scope="user"):
         assert store.summary("first")["event_count"] == 1
-        assert source.read_bytes() == body
+        assert kept_bytes(source) == body
         raise RuntimeError("cancel")
-    assert source.read_bytes() == body
+    assert kept_bytes(source) == body
     assert store.summary("first")["event_count"] == 1
     assert not source.exists()
 
@@ -132,3 +136,77 @@ def test_bad_archive_does_not_hide_healthy_thread_or_retire_originals(usage):
     assert manifest.read_bytes() == b'{"incomplete":'
     assert store._path("damaged").exists()
     assert not store._path("good").exists()
+    manifest.write_bytes(b'{"schema":"thread_ledger_segments.v1","coverage":"complete","segments":[]}')
+    assert store.summary("damaged")["event_count"] == 1
+    assert store.prepare_window_sources()["coverage"] == "complete"
+
+
+def test_snapshot_and_summary_receive_constant_sql_rows_after_twenty_or_two_thousand(usage):
+    store, owner = usage
+    start = 0
+    reads = []
+    for size in (20, 2000):
+        with kept_files.transaction(owner, scope="user") as conn:
+            for event_no in range(start, size):
+                event = request("first", event_no)
+                event["model_calls"]["usage_breakdown"] = {"provider": {"input_tokens": 2, "call_count": 1}}
+                store.append_once(event)
+            original = conn.row_factory
+            delivered = []
+            def counted(cursor, row):
+                delivered.append(1)
+                return row if original is None else original(cursor, row)
+            snapshot = request("first", size)
+            snapshot["model_calls"]["physical_model_attempt_count"] = size + 1
+            snapshot["model_calls"]["usage_breakdown"] = {"provider": {"input_tokens": 2 * (size + 1), "call_count": size + 1}}
+            conn.row_factory = counted
+            try:
+                added = store.append_snapshot_once(snapshot)
+                for_append = len(delivered)
+                delivered.clear()
+                total = store.summary("first")
+                for_summary = len(delivered)
+            finally:
+                conn.row_factory = original
+            reads.append((for_append, for_summary))
+            assert total["event_count"] == size + 1
+            assert total["provider"]["input_tokens"] == 2 * (size + 1)
+            assert total["provider"]["call_count"] == size + 1
+            assert added.model_calls["physical_model_attempt_count"] == 1
+        start = size + 1
+    assert reads[0] == reads[1]
+    assert min(reads[0]) > 0
+
+
+def test_window_only_returns_threads_with_an_event_inside_the_dates(usage):
+    store, _ = usage
+    store.append_once(request("spans-but-misses", 0))
+    store.append_once(request("spans-but-misses", 8))
+    store.append_once(request("in-window", 4))
+    assert [tid for tid, _ in store.window_source_plan(since=4, until=6).rows()] == ["in-window"]
+
+
+def test_plan_from_an_empty_space_notices_its_first_append(usage):
+    store, _ = usage
+    plan = store.window_source_plan()
+    assert list(plan.rows()) == []
+    store.append_once(request("first", 1))
+    with pytest.raises(ValueError, match="usage source index changed"):
+        list(plan.rows())
+
+
+def test_one_at_a_time_preparation_reports_the_unread_conversation(usage):
+    from agent_py_agent.agent.conversation.store_usage import _thread_model_usage_event
+    from agent_py_agent.agent.conversation.usage_index import serialize_usage_event_line
+
+    store, _ = usage
+    for tid in ("first", "second"):
+        store._path(tid).write_bytes(serialize_usage_event_line(_thread_model_usage_event(request(tid, 1))))
+    first = store.prepare_window_sources(limit=1)
+    assert first["coverage"] == "partial"
+    assert first["sources_examined"] == 1
+    assert first["errors"] == [{"source": "second", "code": "pending_adoption", "count": 1}]
+    second = store.prepare_window_sources(limit=1)
+    assert second["coverage"] == "complete"
+    assert second["sources_examined"] == 1
+    assert [store.summary(tid)["event_count"] for tid in ("first", "second")] == [1, 1]
