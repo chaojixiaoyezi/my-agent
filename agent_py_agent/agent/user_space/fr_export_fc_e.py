@@ -316,9 +316,6 @@ def export_token_ledgers_to_1208(
                     "DELETE FROM kept_families WHERE family='user_token_ledger' OR family LIKE ?",
                     (f"{_TOKEN_TURNS_MARK_PREFIX}%",),
                 )
-        from ..memory_archive.tokens import _on_token_kept_close
-
-        _on_token_kept_close(root)
         kept_files.close_connections(root, scope="user")
 
     return written

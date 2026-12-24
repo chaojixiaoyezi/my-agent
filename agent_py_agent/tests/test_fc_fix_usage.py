@@ -74,3 +74,20 @@ def test_export_compares_both_artifacts_before_writing_and_reuses_equal_files(us
     before = {p: (p.stat().st_ino, p.stat().st_mtime_ns) for p in written}
     reused = export_token_ledgers_to_1208(owner, target_root=other)
     assert {p: (p.stat().st_ino, p.stat().st_mtime_ns) for p in reused} == before
+
+
+def test_legacy_usage_retires_only_after_outer_commit(usage):
+    from agent_py_agent.agent.conversation.store_usage import _thread_model_usage_event
+    from agent_py_agent.agent.conversation.usage_index import serialize_usage_event_line
+
+    store, owner = usage
+    source = store._path("first")
+    body = serialize_usage_event_line(_thread_model_usage_event(request("first", 1)))
+    source.write_bytes(body)
+    with pytest.raises(RuntimeError, match="cancel"), kept_files.transaction(owner, scope="user"):
+        assert store.summary("first")["event_count"] == 1
+        assert source.read_bytes() == body
+        raise RuntimeError("cancel")
+    assert source.read_bytes() == body
+    assert store.summary("first")["event_count"] == 1
+    assert not source.exists()

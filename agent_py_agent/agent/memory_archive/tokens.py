@@ -53,28 +53,6 @@ _ITEM_LENGTH_CACHE: OrderedDict[int, int] = OrderedDict()
 _ITEM_LENGTH_CACHE_LOCK = threading.Lock()
 _TOKEN_CARRY_TURN_ID = "__sqlite_carry__"
 _TOKEN_TURNS_MARK_PREFIX = "user_token_turns:"
-_ENABLED_TOKEN_ROOTS: set[str] = set()
-_CLEANED_LEGACY_TOKEN_ROOTS: set[str] = set()
-_TOKEN_CLOSE_HOOK_REGISTERED = False
-
-
-def _ensure_token_close_hook(kept) -> None:
-    global _TOKEN_CLOSE_HOOK_REGISTERED
-    if not _TOKEN_CLOSE_HOOK_REGISTERED:
-        _TOKEN_CLOSE_HOOK_REGISTERED = True
-        kept.register_close_hook(_on_token_kept_close)
-
-
-def _on_token_kept_close(root: Path | None) -> None:
-    if root is None:
-        _ENABLED_TOKEN_ROOTS.clear()
-        _CLEANED_LEGACY_TOKEN_ROOTS.clear()
-        return
-    prefix = f"{Path(os.path.abspath(root))}:"
-    for key in [k for k in _ENABLED_TOKEN_ROOTS if k.startswith(prefix)]:
-        _ENABLED_TOKEN_ROOTS.discard(key)
-    for key in [k for k in _CLEANED_LEGACY_TOKEN_ROOTS if k.startswith(prefix)]:
-        _CLEANED_LEGACY_TOKEN_ROOTS.discard(key)
 
 
 def _token_runtime_target(path: Path) -> tuple[Path, str] | None:
@@ -91,21 +69,9 @@ def _token_mark_name(root_key: str) -> str:
     return f"{_TOKEN_TURNS_MARK_PREFIX}{root_key}"
 
 
-def _token_cache_key(owner_root: Path, root_key: str) -> str:
-    return f"{Path(os.path.abspath(owner_root))}:{root_key}"
-
-
 def _is_token_turns_marked(owner_root: Path, root_key: str) -> bool:
     from ..user_space import kept_files
-
-    _ensure_token_close_hook(kept_files)
-    cache_key = _token_cache_key(owner_root, root_key)
-    if cache_key in _ENABLED_TOKEN_ROOTS:
-        return True
-    if not kept_files.is_name_marked(owner_root, _token_mark_name(root_key)):
-        return False
-    _ENABLED_TOKEN_ROOTS.add(cache_key)
-    return True
+    return kept_files.is_name_marked(owner_root, _token_mark_name(root_key))
 
 
 # LLM: 同一sort/default JSON序列按结构上界选择有界直接编码或流式累计；估算数值及异常回退不变，最大单值/字典排序仍需内存。
@@ -151,15 +117,6 @@ def _token_ledger_path(root: str | Path, session_id: str) -> Path:
     if any(separator in session_id for separator in ("/", "\\")):
         raise ValueError("会话 token 账本只接受单个会话标识")
     return token_ledger_dir(root) / f"{session_id}.json"
-
-
-def _unlink_legacy_token_sqlite(db_file: Path) -> None:
-    for suffix in ("", "-wal", "-shm", "-journal"):
-        candidate = Path(f"{db_file}{suffix}") if suffix else db_file
-        try:
-            candidate.unlink()
-        except FileNotFoundError:  # absent: legacy session token sqlite or sidecar not present
-            pass
 
 
 def _first_runtime_token_total(conn, root_key: str, session_id: str, turn_id: str):
@@ -223,38 +180,51 @@ def _upsert_runtime_token_summary(conn, root_key: str, session_id: str, summary:
 
 def _import_one_legacy_session_in_tx(
     conn,
-    owner_root: Path,
     root_key: str,
     tok_dir: Path,
     session_id: str,
-) -> Path | None:
-    from ..io.sqlite_pool import open_budgeted_sqlite
+    older,
+) -> None:
     from ..user_space import kept_files
 
     json_path = tok_dir / f"{session_id}.json"
     db_file = tok_dir / f"{session_id}.sqlite3"
     legacy = _read_token_ledger_json(json_path, session_id, prefer_newer_disk=True)
-    has_db = False
-    if os.path.isfile(db_file):
-        uri = db_file.absolute().as_uri() + "?mode=ro"
-        with closing(open_budgeted_sqlite(db_file, uri, uri=True)) as old_db, old_db:
-            old_db.execute("BEGIN")
-            if old_db.execute("PRAGMA user_version").fetchone()[0]:
-                has_db = True
-                old_summary = _read_token_summary(old_db, session_id)
-                old_rows = old_db.execute(
-                    "SELECT ordinal, turn_id, turn_total, payload FROM token_turns ORDER BY ordinal"
-                ).fetchall()
+    with older.database(db_file) as old_db:
+        has_db = old_db is not None
+        if has_db:
+            if old_db.execute("PRAGMA user_version").fetchone()[0] != 1:
+                raise TokenLedgerAdoptionConflict("unrecognized_database", session_id)
+            old_summary = _read_token_summary(old_db, session_id)
+            old_rows = old_db.execute(
+                "SELECT ordinal, turn_id, turn_total, payload FROM token_turns ORDER BY ordinal"
+            ).fetchall()
+            if (old_summary["turn_count"] != len(old_rows)
+                    or old_summary["cumulative_tokens"] != sum(int(row[2]) for row in old_rows)):
+                raise TokenLedgerAdoptionConflict("summary_mismatch", session_id)
     existing_summary = _read_runtime_token_summary(conn, root_key, session_id)
     if existing_summary is not None:
         if has_db:
-            for _ord, _tid, _tot, raw_payload in old_rows:
-                turn_obj = json.loads(raw_payload)
-                tid = str(turn_obj.get("turn_id", ""))
-                if _first_runtime_token_total(conn, root_key, session_id, tid) is None:
-                    _insert_runtime_token_turn(conn, root_key, session_id, existing_summary, turn_obj)
-            _upsert_runtime_token_summary(conn, root_key, session_id, existing_summary)
-        return db_file if os.path.lexists(db_file) else None
+            existing = [tuple(row) for row in conn.execute(
+                "SELECT ordinal,turn_id,turn_total,payload FROM tok_turns WHERE root_key=? AND session_id=? ORDER BY ordinal",
+                (root_key, session_id),
+            )]
+            common = min(len(existing), len(old_rows))
+            if existing[:common] != old_rows[:common] or (
+                len(existing) == len(old_rows) and existing_summary != old_summary
+            ):
+                raise TokenLedgerAdoptionConflict("different_history", session_id)
+            if len(old_rows) > len(existing):
+                conn.executemany(
+                    "INSERT INTO tok_turns VALUES(?,?,?,?,?,?)",
+                    ((root_key, session_id, *row) for row in old_rows[common:]),
+                )
+                existing_summary = old_summary
+        if legacy:
+            for missing in _missing_runtime_token_turns(conn, root_key, session_id, legacy):
+                _insert_runtime_token_turn(conn, root_key, session_id, existing_summary, missing)
+        _upsert_runtime_token_summary(conn, root_key, session_id, existing_summary)
+        return
 
     if has_db:
         conn.executemany(
@@ -274,7 +244,7 @@ def _import_one_legacy_session_in_tx(
                 _token_projection(summary, latest), ensure_ascii=False, indent=2, sort_keys=True
             )
             kept_files.write(json_path, proj_text.encode("utf-8"))
-        return db_file
+        return
 
     if legacy:
         full = _full_legacy_token_ledger(legacy, session_id)
@@ -292,80 +262,39 @@ def _import_one_legacy_session_in_tx(
             "created_at": full["created_at"],
         }
         _upsert_runtime_token_summary(conn, root_key, session_id, summary)
-    return db_file if os.path.lexists(db_file) else None
+
+
+class TokenLedgerAdoptionConflict(ValueError):
+    def __init__(self, reason: str, session_id: str):
+        self.reason, self.count = reason, 1
+        super().__init__(f"TOKEN_LEDGER_ADOPTION_CONFLICT: reason={reason} count=1 session={session_id}")
 
 
 def _ensure_token_turns_active(owner_root: Path, root_key: str, tok_dir: Path) -> None:
     from ..user_space import kept_files
 
-    _ensure_token_close_hook(kept_files)
-    cache_key = _token_cache_key(owner_root, root_key)
-    if cache_key in _ENABLED_TOKEN_ROOTS or _is_token_turns_marked(owner_root, root_key):
-        if kept_files.is_writable_process() and cache_key not in _CLEANED_LEGACY_TOKEN_ROOTS:
-            _CLEANED_LEGACY_TOKEN_ROOTS.add(cache_key)
-            if os.path.isdir(tok_dir):
-                sqlite_files = [
-                    Path(entry.path)
-                    for entry in os.scandir(tok_dir)
-                    if not entry.name.startswith(".")
-                    and entry.name.endswith(".sqlite3")
-                    and entry.is_file(follow_symlinks=False)
-                ]
-                if sqlite_files:
-                    with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
-                        for db_file in sorted(sqlite_files):
-                            _import_one_legacy_session_in_tx(conn, owner_root, root_key, tok_dir, db_file.stem)
-                    for db_file in sqlite_files:
-                        _unlink_legacy_token_sqlite(db_file)
-        return
+    def filenames():
+        try:
+            with os.scandir(tok_dir) as entries:
+                return {entry.name for entry in entries if not entry.name.startswith(".") and
+                        entry.name.endswith((".json", ".sqlite3")) and entry.is_file(follow_symlinks=False)}
+        except FileNotFoundError:  # absent: no legacy token directory exists yet
+            return set()
 
-    kept_files.active_dir(tok_dir)
-    mark_name = _token_mark_name(root_key)
-    to_unlink: list[Path] = []
-    with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
-        row = conn.execute(
-            "SELECT enabled FROM kept_families WHERE family=?",
-            (mark_name,),
-        ).fetchone()
-        if row is None or int(row[0]) != 1:
-            session_ids: set[str] = set()
-            if root_key == "memory_archive/tokens":
-                for (key,) in conn.execute(
-                    "SELECT key FROM kept_files WHERE family='user_token_ledger'"
-                ).fetchall():
-                    key_str = str(key)
-                    if key_str.endswith(".json") and "/" not in key_str:
-                        session_ids.add(key_str[:-5])
-            if os.path.isdir(tok_dir):
-                with os.scandir(tok_dir) as entries:
-                    for entry in entries:
-                        if entry.name.startswith(".") or not entry.is_file(follow_symlinks=False):
-                            continue
-                        if entry.name.endswith(".sqlite3"):
-                            session_ids.add(entry.name[:-8])
-                        elif entry.name.endswith(".json"):
-                            session_ids.add(entry.name[:-5])
-            for sid in sorted(session_ids):
-                db_file = _import_one_legacy_session_in_tx(conn, owner_root, root_key, tok_dir, sid)
-                if db_file is not None:
-                    to_unlink.append(db_file)
-            conn.execute(
-                """INSERT INTO kept_families(family, enabled, changes)
-                   VALUES (?, 1, ?)
-                   ON CONFLICT(family) DO UPDATE SET
-                       enabled = 1,
-                       changes = kept_families.changes + excluded.changes""",
-                (mark_name, len(session_ids)),
-            )
+    def install(conn, first, older):
+        kept_files.active_dir(tok_dir)
+        sessions = {Path(name).stem for name in filenames()}
+        if first and root_key == "memory_archive/tokens":
+            sessions.update(key[:-5] for (key,) in conn.execute(
+                "SELECT key FROM kept_files WHERE family='user_token_ledger'"
+            ) if key.endswith(".json") and "/" not in key)
+        for session in sorted(sessions):
+            _import_one_legacy_session_in_tx(conn, root_key, tok_dir, session, older)
 
-    def publish() -> None:
-        _ENABLED_TOKEN_ROOTS.add(cache_key)
-        _CLEANED_LEGACY_TOKEN_ROOTS.add(cache_key)
-        for db_file in to_unlink:
-            _unlink_legacy_token_sqlite(db_file)
-
-    # 并在外层事务里时，等最外层提交了才算数、才删旧文件。
-    kept_files.after_commit(owner_root, publish, scope="user")
+    kept_files.adopt_tables(
+        owner_root, _token_mark_name(root_key), found=lambda: bool(filenames()),
+        install=install, scope="user", for_write=True,
+    )
 
 
 def append_session_token_usage(
