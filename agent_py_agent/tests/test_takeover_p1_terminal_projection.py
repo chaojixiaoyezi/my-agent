@@ -313,8 +313,13 @@ def test_both_file_cli_observers_finish_from_the_only_sealed_terminal(tmp_path, 
             path.relative_to(paths.root): (path.stat().st_ino, path.stat().st_mtime_ns, path.read_bytes())
             for path in paths.root.rglob("*")
             if path.is_file()
+            and path.name != "gateway_state.sqlite3-shm"
+            and not (path.name == "gateway_state.sqlite3-wal" and path.stat().st_size == 0)
         }
 
+    from agent_py_agent.agent.user_space import kept_files
+
+    kept_files.close_connections(paths.root)
     before = durable_files()
     lookup = owner_retention.lookup_sealed_receipt
     observations = []
@@ -332,17 +337,19 @@ def test_both_file_cli_observers_finish_from_the_only_sealed_terminal(tmp_path, 
     monkeypatch.setattr(owner_retention, "lookup_sealed_receipt", observe)
     monkeypatch.setattr(owner_retention, "_receipt_index", reject_writer)
     monkeypatch.setattr(owner_retention, "_rebuild_receipt_index", reject_writer)
-    ask_result = ask_client._wait_for_gateway_response(ask_client.GatewayPollRequest(
-        chunks, terminal, time.time() + 0.3, ask_client.ThinkingSpinner(), False,
-    ))
-    ask_observations = tuple(observations)
-    observations.clear()
-    chat_result = chat_client.poll_gateway_chunks(chat_client.GatewayChunkPollRequest(
-        chunks, terminal, time.time() + 0.3, lambda _text: None, [0],
-    ))
+    with kept_files.writable_process_scope(False):
+        ask_result = ask_client._wait_for_gateway_response(ask_client.GatewayPollRequest(
+            chunks, terminal, time.time() + 0.3, ask_client.ThinkingSpinner(), False,
+        ))
+        ask_observations = tuple(observations)
+        observations.clear()
+        chat_result = chat_client.poll_gateway_chunks(chat_client.GatewayChunkPollRequest(
+            chunks, terminal, time.time() + 0.3, lambda _text: None, [0],
+        ))
     assert ask_result.payload == chat_result == expected
     assert ask_observations.count(terminal_key) == 1
     assert observations.count(terminal_key) == 1
+    kept_files.close_connections(paths.root)
     assert durable_files() == before
 
 

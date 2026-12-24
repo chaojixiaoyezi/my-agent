@@ -14,7 +14,14 @@ from agent_py_agent.agent.settings.parameter_registry import (
     EFFECT_GATEWAY_RESTART,
     parameter_registry,
 )
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.test_stage12_gateway_loose_file_packing import _finish, _values
+
+
+@pytest.fixture(autouse=True)
+def _legacy_loose_layout():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 @pytest.fixture(params=["local/main", "providers/feishu/users/w4-user"])
@@ -48,8 +55,10 @@ def test_terminal_is_packed_immediately_with_or_without_loose_grace(paths, grace
     now = time.time()
     _complete(paths, "completed", now)
     _assert_loose(paths, "completed", bool(grace))
-    with closing(sqlite3.connect(paths.receipt_archive / "terminal-segments.sqlite3")) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (2,)
+    with segments._segment_index(paths) as db:
+        assert db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='gw_seg_cohort'"
+        ).fetchone() == ("gw_seg_cohort",)
 
     if grace:
         segments.pack_completed_gateway_terminal(paths, "poll", now=now + grace - 0.001)

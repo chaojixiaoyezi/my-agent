@@ -25,6 +25,7 @@ from agent_py_agent.agent.gateway_parts.recovery import (
     mark_gateway_terminal_projection_complete,
 )
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
+from agent_py_agent.tests.kept_helpers import put_kept
 
 
 def _rows(index):
@@ -45,7 +46,9 @@ def _damage(index, damage='missing'):
 def _tree(root):
     return {path.relative_to(root): (path.stat().st_mode, path.stat().st_mtime_ns,
                                    None if path.is_dir() else path.read_bytes())
-            for path in root.rglob('*')}
+            for path in root.rglob('*')
+            if path.name != 'gateway_state.sqlite3-shm'
+            and not (path.name == 'gateway_state.sqlite3-wal' and path.stat().st_size == 0)}
 
 
 def _cold_bytes(paths):
@@ -68,7 +71,7 @@ def sealed(tmp_path):
                              (paths.responses, response)):
             write_json_file_atomic(folder / f'{key}.json', body)
         mark_gateway_terminal_projection_complete(paths, key, response)
-        (paths.done / f'{key}.chunks.jsonl').write_bytes(b'{"event":"delta","text":"answer"}\n')
+        put_kept(paths.done / f'{key}.chunks.jsonl', b'{"event":"delta","text":"answer"}\n')
         originals.update({str(path.relative_to(paths.root)): path.read_bytes()
                           for folder in (paths.terminal, paths.done, paths.responses,
                                          paths.root / 'projection_state' / 'terminal_complete')
@@ -230,15 +233,20 @@ def test_archive_only_http_reads_are_pure_until_owner_maintenance(tmp_path, inde
     assert archive.seal_gateway_receipts_slice(paths, before=100, max_ms=1000)['sealed_requests'] == 1
     index = paths.root / 'archive' / 'receipts-index.sqlite3'
     cold = _cold_bytes(paths)
-    for path in paths.terminal.iterdir():
-        assert path.name.endswith('.lock')
-        path.unlink()
-    paths.terminal.rmdir()
+    if paths.terminal.exists():
+        for path in paths.terminal.iterdir():
+            assert path.name.endswith('.lock')
+            path.unlink()
+        paths.terminal.rmdir()
     _damage(index, index_damage)
     if index_damage == 'corrupt':
         index.write_bytes(b'not a sqlite database')
 
+    from agent_py_agent.agent.user_space import kept_files
+
     with _running_http(paths) as port:
+        kept_files.enable_gateway_on_startup(paths.root)
+        kept_files.close_connections(paths.root)
         before = _tree(paths.root)
         for _ in range(2):
             status, pending = _get_json(port, '/result/request-a', user='admin')
@@ -253,6 +261,7 @@ def test_archive_only_http_reads_are_pure_until_owner_maintenance(tmp_path, inde
                 status, denied = _get_json(port, f'/result/{key}', user='bob')
                 # 索引覆盖未就绪时归属无法核对，普通用户同样得可重试 503（H17C-05）；损坏仍按拒绝处理。
                 assert status == (403 if index_damage == 'corrupt' else 503) and 'result_load_error' not in denied
+        kept_files.close_connections(paths.root)
         assert before == _tree(paths.root)
 
         for tick in range(len(LANE_BINDINGS)):
@@ -268,12 +277,14 @@ def test_archive_only_http_reads_are_pure_until_owner_maintenance(tmp_path, inde
             pytest.fail('维护未恢复已提交的终态回执定位')
         assert index.is_file() and not paths.terminal.exists()
         assert _cold_bytes(paths) == cold
+        kept_files.close_connections(paths.root)
         after = _tree(paths.root)
         status, terminal = _get_json(port, '/result/request-a', user='alice')
         assert status == 200 and terminal['status'] == 'done' and terminal['ok']
         assert _get_json(port, '/result/request-a', user='admin')[1]['output'] == 'answer'
         assert _get_json(port, '/result/request-a', user='bob')[0] == 403
         assert _get_json(port, '/result/unknown-request', user='admin')[0] == 404
+        kept_files.close_connections(paths.root)
         assert _tree(paths.root) == after
 
 
