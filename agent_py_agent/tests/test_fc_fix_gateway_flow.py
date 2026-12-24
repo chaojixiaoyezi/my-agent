@@ -46,3 +46,25 @@ def test_recheck_rotates_existing_same_owner_rows_and_honors_slice(tmp_path, mon
     inbox_fairness._reap_page(paths, 1, {}, 1000)
     inbox_fairness._reap_page(paths, 1, {}, 1000)
     assert [c.args[1] for c in seen.call_args_list] == ["one", "two"]
+
+
+def test_closing_scan_pages_then_reuses_unchanged_empty_result(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import closing_deadline as closing
+
+    paths = SimpleNamespace(processing=tmp_path / "processing")
+    pages = Mock(side_effect=[(("a.json",), "a.json", False), (("b.json",), "", True), ((), "", True)])
+    read = Mock(return_value=SimpleNamespace(load_error=None, payload={"status": "processing"}))
+    monkeypatch.setattr(kept_files, "active_dir", lambda _: True)
+    monkeypatch.setattr(kept_files, "change_token", lambda _: 1)
+    monkeypatch.setattr(kept_files, "listing_page", pages)
+    monkeypatch.setattr(closing, "read_json_file_report", read)
+    monkeypatch.setattr(closing, "time", SimpleNamespace(monotonic=lambda: 10))
+    monkeypatch.setattr(closing._DeadlineScan, "_ENTRY_LIMIT", 1)
+    monkeypatch.setattr(closing._DeadlineScan, "_seen", {})
+    monkeypatch.setattr(closing._DeadlineScan, "_MAX_MS", 0)
+    assert not closing.evaluate_closing_deadlines(paths, None, now=1)["complete"]
+    pages.assert_not_called()
+    monkeypatch.setattr(closing._DeadlineScan, "_MAX_MS", 1000)
+    assert [closing.evaluate_closing_deadlines(paths, None, now=1)["checked"] for _ in range(4)] == [1, 1, 0, 0]
+    assert [c.kwargs["after"] for c in pages.call_args_list] == ["", "a.json", "b.json"]
+    assert [c.args[0].name for c in read.call_args_list] == ["a.json", "b.json"]
