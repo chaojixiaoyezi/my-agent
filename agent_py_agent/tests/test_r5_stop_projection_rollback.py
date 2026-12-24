@@ -145,6 +145,7 @@ def test_rollback_completes_513_children_fails_closed_until_repaired_across_rest
         )
         for idx in range(513)
     ]
+    manager.persistence.open_subagent_stores()
     _write_canonical_tasks(manager.workspace, children)
     with manager.persistence.run_index.connect(write=True) as db:
         for child in children:
