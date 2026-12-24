@@ -192,10 +192,15 @@ def test_submission_and_ack_take_sorted_receipts_before_write_transaction(tmp_pa
         finally:
             kept_files.close_connections(owner, scope="user")
 
-def test_dirty_receipt_restores_three_projections_and_keeps_unknown_marker(tmp_path):
+@pytest.mark.parametrize("already_enabled", [False, True])
+def test_dirty_receipt_restores_three_projections_and_keeps_unknown_marker(tmp_path, already_enabled):
     owner = tmp_path / "home/owners/local/alice"
     store = ConversationStore(owner / "conversations", initialize=False)
     idx = store.guidance.ledger.pending_index()
+    if already_enabled:
+        with kept_files.writable_process_scope():
+            idx.ensure_db_active()
+            kept_files.close_connections(owner, scope="user")
     path = store.storage.guidance_dedupe_path("once")
     record = {"schema_version": "conversation_guidance_once.v4", "dedupe_key": "once", "input_digest_version": GUIDANCE_INPUT_DIGEST_VERSION,
               "status": "pending", "updated_at": 1, "entry": {"guidance_id": "g", "target_type": "thread",
@@ -213,7 +218,12 @@ def test_dirty_receipt_restores_three_projections_and_keeps_unknown_marker(tmp_p
         try:
             with pytest.raises(GuidanceIndexIncomplete, match="dirty_receipt_incomplete count=1"):
                 idx.switch_to_runtime_db()
-            assert not marker.exists() and missing.read_bytes() == b"{}"
+            assert missing.read_bytes() == b"{}"
+            if not already_enabled:
+                assert marker.exists() and not idx.is_db_marked_readonly()
+                missing.unlink()
+                idx.ensure_db_active()
+            assert not marker.exists()
             assert json.loads(kept_bytes(store.storage.guidance_input_index_path("req")))["dedupe_key"] == "once"
             assert json.loads(kept_bytes(store.storage.guidance_turn_index_path("turn", "once")))["dedupe_key"] == "once"
             entries, errors = store.guidance.recent_readonly_report("thread", "t", limit=1)

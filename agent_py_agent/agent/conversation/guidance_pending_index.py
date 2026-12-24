@@ -448,7 +448,14 @@ class GuidancePendingIndex(ObservationIndex):
                 sources.drop_database(self.path)
             dirty = []
             failures = []
-            for old_marker in sorted(self.dirty_dir.glob("*.json")):
+            try:
+                with os.scandir(self.dirty_dir) as listing:
+                    marker_files = sorted(Path(item.path) for item in listing if item.name.endswith(".json"))
+            except FileNotFoundError:  # absent: no dirty-marker directory for this conversation
+                marker_files = []
+            except OSError as exc:
+                raise GuidanceIndexIncomplete(f"dirty_directory_unreadable count=1: {exc}") from exc
+            for old_marker in marker_files:
                 source = _ConversationOlderFiles()
                 try:
                     path = self._read_dirty_marker(old_marker, source)
@@ -477,7 +484,9 @@ class GuidancePendingIndex(ObservationIndex):
             if failures:
                 def incomplete():
                     raise GuidanceIndexIncomplete(f"dirty_receipt_incomplete count={len(failures)}: " + "; ".join(failures))
-                older.afterwards(incomplete)
+                if _first:
+                    incomplete()  # 首次不能把尚未完整的域切成权威；本次所有旧源保留。
+                older.afterwards(incomplete)  # 已启用域可提交独立修复，但不登记“旧源已查完”。
 
         active = kept_files.adopt_tables(owner_root, marker, found=found, install=install, scope="user",
                                          for_write=True, wait_ms=guidance_write_wait_ms(blocking, deadline))
