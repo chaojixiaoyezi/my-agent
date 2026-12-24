@@ -509,22 +509,32 @@ class _StatusRequestCounts(ReadView):
 
     def stamp(self):
         folders = (self.paths.inbox, self.paths.processing)
-        with kept_files.readonly_probe_scope(self.paths.root, scope="gateway"):
-            # 同一次状态页采样的一对已迁移目录；同库同一 SELECT，不把版本或连接留到页后复查。
-            if (versions := kept_files.change_tokens(folders)) is not None:
-                return tuple(("kept", version) for version in versions)
-            marks = []
-            for folder in folders:
-                if (version := kept_files.change_token(folder)) is not None:
-                    marks.append(("kept", version))
-                    continue
-                try:
-                    info = folder.stat()
-                except OSError:
-                    marks.append(None)
-                else:
-                    marks.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
-            return tuple(marks)
+        if kept_files.is_enabled(self.paths.root, scope="gateway"):
+            with kept_files.readonly_probe_scope(self.paths.root, scope="gateway"):
+                # 同一次状态页采样的一对已迁移目录；同库同一 SELECT，不把版本或连接留到页后复查。
+                if (versions := kept_files.change_tokens(folders)) is not None:
+                    return tuple(("kept", version) for version in versions)
+                marks = []
+                for folder in folders:
+                    if (version := kept_files.change_token(folder)) is not None:
+                        marks.append(("kept", version))
+                        continue
+                    try:
+                        info = folder.stat()
+                    except OSError:
+                        marks.append(None)
+                    else:
+                        marks.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+                return tuple(marks)
+        marks = []
+        for folder in folders:
+            try:
+                info = folder.stat()
+            except OSError:
+                marks.append(None)
+            else:
+                marks.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+        return tuple(marks)
 
     def close(self):
         # 迭代器只归工位或停泊槽之一；关闭绝不与 next() 争用同一个描述符。
@@ -602,11 +612,12 @@ class _StatusRequestCounts(ReadView):
             previous = self._totals.get(folder)
             if previous is not None and previous[0] == key:
                 return previous[1]
-            with kept_files.readonly_probe_scope(self.paths.root, scope="gateway"):
-                if kept_files.active_dir(folder) is not None:
-                    count = kept_files.count_dir(folder, "*.json")
-                    self._totals[folder] = (key, count)
-                    return count
+            if isinstance(marks[folder], tuple) and marks[folder][:1] == ("kept",):
+                with kept_files.readonly_probe_scope(self.paths.root, scope="gateway"):
+                    if kept_files.active_dir(folder) is not None:
+                        count = kept_files.count_dir(folder, "*.json")
+                        self._totals[folder] = (key, count)
+                        return count
             if cursor is not None and cursor[0] != key:
                 cursor[2].close()
                 cursor = None
