@@ -515,9 +515,11 @@ class _RuntimeGatewayHistoryAdapter:
             "DELETE FROM facts WHERE rowid IN (SELECT rowid FROM facts WHERE thread=? LIMIT 500)"
         ):
             return self._exec(
-                "DELETE FROM gateway_history_facts WHERE rowid IN ("
-                "SELECT rowid FROM gateway_history_facts WHERE conv_scope=? AND thread=? LIMIT 500)",
-                (self._scope, *tup),
+                "DELETE FROM gateway_history_facts WHERE conv_scope=? AND thread=? "
+                "AND (request,role,part,attempt,reason,channel_message) IN ("
+                "SELECT request,role,part,attempt,reason,channel_message FROM gateway_history_facts "
+                "WHERE conv_scope=? AND thread=? LIMIT 500)",
+                (self._scope, *tup, self._scope, *tup),
             )
         if normalized == "INSERT OR IGNORE INTO facts VALUES(?,?,?,?,?,?,?)":
             return self._exec(

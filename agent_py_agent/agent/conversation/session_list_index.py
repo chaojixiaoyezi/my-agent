@@ -818,6 +818,23 @@ class SessionListIndex:
             (index_kind or self._rt_info.index_kind, self._rt_info.conv_scope, key, str(value)),
         )
 
+    # LLM: SQLite 按 SET 里写了哪几列来重写索引，值没变也照写一遍；所以已有的行只写真变了的列。
+    # 函数用途: 新增或改动列表里的一行；existing 是这一行现在的排序时间、分组、指纹和代次，没有这一行时是 None。
+    def _rt_write_entry(self, conn: sqlite3.Connection, table: str, relative: str, existing, wanted) -> None:
+        if existing is None:
+            conn.execute(
+                f"INSERT INTO {table}(conv_scope, path, sort_at, filter_key, stamp, generation) VALUES (?,?,?,?,?,?)",
+                (self._rt_info.conv_scope, relative, *wanted),
+            )
+            return
+        changed = [(name, new) for name, old, new in zip(("sort_at", "filter_key", "stamp", "generation"), existing, wanted, strict=True)
+                   if old != new]
+        if changed:
+            conn.execute(
+                f"UPDATE {table} SET {', '.join(name + '=?' for name, _ in changed)} WHERE conv_scope=? AND path=?",
+                (*(new for _, new in changed), self._rt_info.conv_scope, relative),
+            )
+
     def _rt_delete_entry_row(self, conn: sqlite3.Connection, relative: str) -> int:
         t = self._rt_info
         assert t is not None
@@ -913,12 +930,11 @@ class SessionListIndex:
             ).fetchone()
             if prior is not None and (float(prior[0]), str(prior[1])) != (sort_at, filter_key):
                 self._rt_put_meta(conn, "page_epoch", uuid.uuid4().hex)
-        conn.execute(
-            f"INSERT INTO {t.item_table}(conv_scope, path, sort_at, filter_key, stamp, generation) VALUES (?,?,?,?,?,?) "
-            "ON CONFLICT(conv_scope, path) DO UPDATE SET "
-            "sort_at=excluded.sort_at, filter_key=excluded.filter_key, stamp=excluded.stamp, generation=excluded.generation",
-            (t.conv_scope, relative, sort_at, filter_key, version, generation),
-        )
+        existing = conn.execute(
+            f"SELECT sort_at, filter_key, stamp, generation FROM {t.item_table} WHERE conv_scope=? AND path=?",
+            (t.conv_scope, relative),
+        ).fetchone()
+        self._rt_write_entry(conn, t.item_table, relative, existing, (sort_at, filter_key, version, generation))
         if t.index_kind == "sessiontasklist":
             sender = payload.get("sender_thread_id") if payload.get("status") in _ACTIVE_SENT_SESSION_TASK_STATUSES else ""
             conn.execute(
@@ -1161,17 +1177,9 @@ class SessionListIndex:
                         and (float(existing[0]), str(existing[1])) == (sort_at, filter_key)
                         and (sort_at != 0.0 or filter_key != "")
                     ):
-                        conn.execute(
-                            "UPDATE threadlist_entries SET stamp=?, generation=? WHERE conv_scope=? AND path=?",
-                            (version, generation, t.conv_scope, relative),
-                        )
+                        self._rt_write_entry(conn, "threadlist_entries", relative, existing, (sort_at, filter_key, version, generation))
                     else:
-                        conn.execute(
-                            "INSERT INTO threadlist_entries(conv_scope, path, sort_at, filter_key, stamp, generation) VALUES (?,?,?,?,?,?) "
-                            "ON CONFLICT(conv_scope, path) DO UPDATE SET "
-                            "sort_at=excluded.sort_at, filter_key=excluded.filter_key, stamp=excluded.stamp, generation=excluded.generation",
-                            (t.conv_scope, relative, sort_at, filter_key, version, generation),
-                        )
+                        self._rt_write_entry(conn, "threadlist_entries", relative, existing, (sort_at, filter_key, version, generation))
                         self._rt_put_meta(conn, "revision", int(self._rt_meta(conn, "revision", "0")) + 1)
                 if can_advance_dir and meta_dir != current_dir:
                     self._rt_put_meta(conn, "directory", current_dir)
@@ -1298,8 +1306,8 @@ class SessionListIndex:
                 ).fetchone() is None
         if known is not None and str(known[0]) == version and not retry_source:
             conn.execute(
-                f"UPDATE {t.item_table} SET generation=? WHERE conv_scope=? AND path=?",
-                (generation, t.conv_scope, relative),
+                f"UPDATE {t.item_table} SET generation=? WHERE conv_scope=? AND path=? AND generation<>?",
+                (generation, t.conv_scope, relative, generation),
             )
             return
         self._rt_record(conn, path, generation)

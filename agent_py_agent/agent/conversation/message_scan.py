@@ -1289,9 +1289,9 @@ def _dedupe_address_page(handle, end, key):
 
 def _reset_dedupe_slot_runtime(conn: sqlite3.Connection, tkey: str, slot: int) -> bool:
     conn.execute(
-        "DELETE FROM message_dedupe WHERE rowid IN ("
-        "SELECT rowid FROM message_dedupe WHERE transcript_key=? AND slot=? LIMIT ?)",
-        (tkey, slot, _DEDUPE_PAGE_ROWS),
+        "DELETE FROM message_dedupe WHERE transcript_key=? AND slot=? AND key_digest IN ("
+        "SELECT key_digest FROM message_dedupe WHERE transcript_key=? AND slot=? LIMIT ?)",
+        (tkey, slot, tkey, slot, _DEDUPE_PAGE_ROWS),
     )
     return conn.execute(
         "SELECT 1 FROM message_dedupe WHERE transcript_key=? AND slot=? LIMIT 1",

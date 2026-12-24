@@ -743,7 +743,7 @@ _BASE_RUNTIME_SQL = (
         request_id TEXT NOT NULL DEFAULT '',
         run_id TEXT NOT NULL DEFAULT '',
         updated_at_ns INTEGER NOT NULL
-    )
+    ) WITHOUT ROWID
     """,
     "CREATE INDEX IF NOT EXISTS idx_runtime_fact_locators_updated ON runtime_fact_locators(updated_at_ns DESC)",
     """
@@ -912,7 +912,7 @@ _BASE_RUNTIME_SQL = (
         byte_size INTEGER NOT NULL,
         row_digest BLOB NOT NULL,
         PRIMARY KEY(transcript_key, slot, key_digest)
-    )
+    ) WITHOUT ROWID
     """,
     """
     CREATE TABLE IF NOT EXISTS message_dedupe_state (
@@ -927,7 +927,7 @@ _BASE_RUNTIME_SQL = (
         layout TEXT NOT NULL DEFAULT '',
         chain BLOB NOT NULL DEFAULT X'',
         PRIMARY KEY(transcript_key, kind)
-    )
+    ) WITHOUT ROWID
     """,
     """
     CREATE TABLE IF NOT EXISTS message_dedupe_rotations (
@@ -942,7 +942,7 @@ _BASE_RUNTIME_SQL = (
         old_layout TEXT,
         new_layout TEXT NOT NULL,
         PRIMARY KEY(transcript_key, new_identity)
-    )
+    ) WITHOUT ROWID
     """,
     """
     CREATE TABLE IF NOT EXISTS gateway_history_coverage (
@@ -952,7 +952,7 @@ _BASE_RUNTIME_SQL = (
         cursor INTEGER,
         stamp TEXT,
         PRIMARY KEY(conv_scope, thread)
-    )
+    ) WITHOUT ROWID
     """,
     """
     CREATE TABLE IF NOT EXISTS gateway_history_coverage_revision (
@@ -960,7 +960,7 @@ _BASE_RUNTIME_SQL = (
         thread TEXT NOT NULL,
         revision TEXT NOT NULL,
         PRIMARY KEY(conv_scope, thread)
-    )
+    ) WITHOUT ROWID
     """,
     """
     CREATE TABLE IF NOT EXISTS gateway_history_facts (
@@ -973,10 +973,8 @@ _BASE_RUNTIME_SQL = (
         reason TEXT NOT NULL,
         channel_message TEXT NOT NULL,
         PRIMARY KEY(conv_scope, thread, request, role, part, attempt, reason, channel_message)
-    )
+    ) WITHOUT ROWID
     """,
-    "CREATE INDEX IF NOT EXISTS idx_gateway_history_completed "
-    "ON gateway_history_facts(conv_scope, thread, request, role, part, reason, attempt)",
     "CREATE INDEX IF NOT EXISTS idx_gateway_history_channel "
     "ON gateway_history_facts(conv_scope, thread, role, channel_message)",
     """
@@ -1001,7 +999,7 @@ _BASE_RUNTIME_SQL = (
         key TEXT NOT NULL,
         value TEXT NOT NULL,
         PRIMARY KEY(index_kind, conv_scope, key)
-    )
+    ) WITHOUT ROWID
     """,
     """
     CREATE TABLE IF NOT EXISTS threadlist_entries (
@@ -1012,7 +1010,7 @@ _BASE_RUNTIME_SQL = (
         stamp TEXT NOT NULL,
         generation INTEGER NOT NULL,
         PRIMARY KEY(conv_scope, path)
-    )
+    ) WITHOUT ROWID
     """,
     "CREATE INDEX IF NOT EXISTS idx_threadlist_order ON threadlist_entries(conv_scope, filter_key, sort_at DESC, path DESC)",
     "CREATE INDEX IF NOT EXISTS idx_threadlist_order_all ON threadlist_entries(conv_scope, sort_at DESC, path DESC)",
@@ -1026,7 +1024,7 @@ _BASE_RUNTIME_SQL = (
         stamp TEXT NOT NULL,
         generation INTEGER NOT NULL,
         PRIMARY KEY(conv_scope, path)
-    )
+    ) WITHOUT ROWID
     """,
     "CREATE INDEX IF NOT EXISTS idx_sessiontasklist_order ON sessiontasklist_entries(conv_scope, filter_key, sort_at DESC, path DESC)",
     "CREATE INDEX IF NOT EXISTS idx_sessiontasklist_order_all ON sessiontasklist_entries(conv_scope, sort_at DESC, path DESC)",
@@ -1141,7 +1139,7 @@ _BASE_RUNTIME_SQL = (
         turn_total TEXT NOT NULL,
         payload TEXT NOT NULL,
         PRIMARY KEY(root_key, session_id, ordinal)
-    )
+    ) WITHOUT ROWID
     """,
     "CREATE INDEX IF NOT EXISTS idx_tok_turns_by_id ON tok_turns(root_key, session_id, turn_id, ordinal)",
     """
@@ -1152,7 +1150,7 @@ _BASE_RUNTIME_SQL = (
         cumulative_tokens TEXT NOT NULL,
         created_at TEXT NOT NULL,
         PRIMARY KEY(root_key, session_id)
-    )
+    ) WITHOUT ROWID
     """,
 )
 

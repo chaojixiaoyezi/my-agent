@@ -129,7 +129,7 @@ def _read_db_locator(owner_root: Path, facts_dir: Path, *, limit: int):
             raw_rows = conn.execute(
                 """SELECT directory, request_id, run_id, updated_at_ns
                      FROM runtime_fact_locators
-                 ORDER BY updated_at_ns DESC, rowid DESC
+                 ORDER BY updated_at_ns DESC, directory DESC
                     LIMIT ?""",
                 (limit,),
             ).fetchall()
@@ -202,7 +202,7 @@ def update_locator(
                 """DELETE FROM runtime_fact_locators
                     WHERE directory NOT IN (
                         SELECT directory FROM runtime_fact_locators
-                        ORDER BY updated_at_ns DESC, rowid DESC
+                        ORDER BY updated_at_ns DESC, directory DESC
                         LIMIT ?
                     )""",
                 (limit,),
@@ -357,7 +357,7 @@ def export_runtime_fact_locators(owner_home: Path) -> list[Path]:
     with locked_json_path(path), kept_files.transaction(owner_root, scope="user", durable=True) as conn:
         rows = conn.execute(
             "SELECT directory, request_id, run_id, updated_at_ns FROM runtime_fact_locators "
-            "ORDER BY updated_at_ns DESC, rowid DESC"
+            "ORDER BY updated_at_ns DESC, directory DESC"
         ).fetchall()
         if not rows and conn.execute(
             "SELECT 1 FROM kept_families WHERE family=? AND enabled=1", (_LOCATOR_MARKER_FAMILY.name,),
