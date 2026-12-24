@@ -30,6 +30,7 @@ from ..conversation.channels import (
     thread_channel,
 )
 from ..conversation.history_index import (
+    conversation_record,
     index_conversation_message,
 )
 from ..conversation.host_notices import HostNotice, take_host_notices
@@ -79,6 +80,7 @@ from .stream_writer import BufferedChunkStreamWriter
 if TYPE_CHECKING:
     from ...core import SimpleAgent
     from . import request_context
+    from .logging import RequestIndexRows
 
 logger = logging.getLogger(__name__)
 
@@ -314,7 +316,9 @@ def persist_gateway_assistant_result(
 
 def _append_or_queue_gateway_assistant(context, conversation, fields: dict[str, object]) -> bool:
     fields = {"request_id": context.request_id, "role": "assistant", **fields}
-    if append_gateway_conversation_message(context.agent, context.request, conversation, **fields):
+    if append_gateway_conversation_message(
+        context.agent, context.request, conversation, index_rows=context.index_rows, **fields,
+    ):
         return True
     _queue_gateway_conversation_repair(context.agent, context.request, conversation, **fields)
     return False
@@ -790,6 +794,7 @@ def append_gateway_conversation_message(
     assistant_turn: GatewayAssistantTurn | None = None,
     assistant_part_id: str = "final",
     defer_index_pending: bool = False,
+    index_rows: RequestIndexRows | None = None,
 ) -> bool:
     from ..conversation.store_messages import ConversationHistoryChanged
     from . import request_context
@@ -955,7 +960,11 @@ def append_gateway_conversation_message(
         if entry is None:
             return False
         try:
-            index_conversation_message(agent, store, entry)
+            if index_rows is None:
+                index_conversation_message(agent, store, entry)
+            elif (row := conversation_record(agent, store, entry)) is not None:
+                # 答复之后紧跟着完成审计，等它一起写；问题这一笔把开始处理的审计带上。
+                (index_rows.add if role == "assistant" else index_rows.write)(row)
         except Exception as exc:
             logger.warning(
                 "会话消息索引失败(thread=%s, message=%s): %s: %s",

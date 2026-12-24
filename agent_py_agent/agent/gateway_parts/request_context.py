@@ -75,6 +75,7 @@ from .workspace_scope import gateway_request_workspace_scope, path_is_within
 
 if TYPE_CHECKING:
     from ...core import SimpleAgent
+    from .logging import RequestIndexRows
 
 
 logger = logging.getLogger(__name__)
@@ -296,6 +297,8 @@ class GatewayAskRunContext:
     defer_unfinished_assistant: Callable[[Callable[[dict, bool], None]], None] | None = field(
         default=None, kw_only=True, repr=False,
     )
+    # 检索库的行跟着提问和完成审计这两次写走；没有攒的地方（直接调用的入口）就当场写。
+    index_rows: RequestIndexRows | None = field(default=None, kw_only=True, repr=False)
 
 
 # 只留不可变的车道定位信息。跨 owner 共享解析结果，绝不保存正文或会话解析结果。

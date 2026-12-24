@@ -2209,10 +2209,20 @@ class ThreadStore:
         if use_cache and not has_commit_scope:
             _evict_binding_cache_for_path(path_str)
 
+    # 函数用途: 两份索引是不是都已经指着这个会话；读不懂的一律回答"不是"，由真正的写入去报错。
+    def _binding_indexes_name(self, key: str, binding: ChannelBinding) -> bool:
+        wanted = ((self.storage.bindings_path, key), (self.storage.user_latest_path, binding.canonical_user_id))
+        return all(
+            self._read_index_entry_report(path, entry, context="conversation.bindings.read") == (binding.thread_id, None)
+            for path, entry in wanted
+        )
+
     def _write_binding_indexes(self, binding: ChannelBinding, *, blocking: bool = True, rows_locked: bool = False) -> None:
         key = _binding_key(
             binding.channel, binding.channel_conversation_id, binding.channel_user_id
         )
+        if not rows_locked and self._binding_indexes_name(key, binding):
+            return
         with nullcontext(True) if rows_locked else _binding_write_scope(self.storage, blocking=blocking) as held:
             if held:
                 _update_locked_kept_row(self.storage.bindings_path, lambda row, _: {**row, key: binding.thread_id})

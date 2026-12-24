@@ -664,7 +664,8 @@ def test_h17d04_setup_failure_after_heartbeat_start_stops_heartbeat(tmp_path, mo
 
     request_id = "req-h17d04"
     monkeypatch.setattr(execution, "_prepare_gateway_request_context", lambda agent, path: {
-        "request_id": request_id, "request": {"id": request_id}, "response": {}, "started_at": 0.0})
+        "request_id": request_id, "request": {"id": request_id}, "response": {}, "started_at": 0.0,
+        "index_rows": execution.RequestIndexRows(agent, request_id)})
     monkeypatch.setattr(execution.request_binding, "gateway_cancel_requested", lambda *args: False)
     monkeypatch.setattr(execution, "_executing_owner_id", lambda agent: "")
     monkeypatch.setattr(execution, "_start_gateway_request_lease", lambda context: (stop, thread))

@@ -76,7 +76,8 @@ def test_handler_separates_cleanup_and_preserves_cancel_end_boundary(tmp_path, m
     response = {"id": "request", "kind": "ask", "ok": False, "status": "processing"}
     context = {"request": request, "request_id": "request", "kind": "ask", "request_path": path,
                "response_path": tmp_path / "response.json", "started_at": clock.time(),
-               "response": response, "stage_timings": {"request_json_read_ms": 7.0}}
+               "response": response, "stage_timings": {"request_json_read_ms": 7.0},
+               "index_rows": execution.RequestIndexRows(SimpleNamespace(), "request")}
     stop = threading.Event()
     order = []
 
@@ -112,7 +113,7 @@ def test_handler_separates_cleanup_and_preserves_cancel_end_boundary(tmp_path, m
         order.append("release")
         clock.advance(6)
 
-    def complete(_agent, *, params):
+    def complete(_agent, *, params, index_rows):
         assert params.response is response and response["status"] == "interrupted"
         assert response["ended_at"] == 1120.0
         order.append("audit")

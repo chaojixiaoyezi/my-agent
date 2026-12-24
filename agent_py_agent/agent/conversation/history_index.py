@@ -64,7 +64,8 @@ def ensure_thread_history_indexed(
     indexed.add(thread_id)
 
 
-def _build_conversation_record(
+# 函数用途: 一条会话正文在检索库里的那一行；不是用户或助手说的话、或者正文是空的，返回 None。
+def conversation_record(
     agent: SimpleAgent,
     store: ConversationStore,
     row: MessageLogEntry,
@@ -107,7 +108,7 @@ def index_conversation_message(
     store: ConversationStore,
     row: MessageLogEntry,
 ) -> None:
-    record = _build_conversation_record(agent, store, row)
+    record = conversation_record(agent, store, row)
     local = agent.local_store
     if record is None or local.record_matches(record):
         return
@@ -122,4 +123,4 @@ def index_conversation_message(
     local.upsert_record(record)
 
 
-__all__ = ["ensure_thread_history_indexed", "index_conversation_message"]
+__all__ = ["conversation_record", "ensure_thread_history_indexed", "index_conversation_message"]

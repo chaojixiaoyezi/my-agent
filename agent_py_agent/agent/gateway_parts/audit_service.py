@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .logging import log_gateway_payload
+from .logging import RequestIndexRows, log_gateway_payload
 
 if TYPE_CHECKING:
     from ...core import SimpleAgent
@@ -38,6 +38,7 @@ def audit_request_processing(
         event_type="gateway_request_processing",
         request_path=context["request_path"],
         response_path=context["response_path"],
+        write=context["index_rows"].add,
     )
 
 
@@ -48,6 +49,7 @@ def audit_request_completed(
     agent: SimpleAgent,
     *,
     params: AuditRequestCompletedParams,
+    index_rows: RequestIndexRows,
 ) -> None:
     response = params.response
     foreground_closed = response.get("ok") or response.get("status") == "work_pending"
@@ -62,6 +64,7 @@ def audit_request_completed(
         event_type=event_type,
         request_path=params.request_path,
         response_path=params.response_path,
+        write=index_rows.write,
     )
 
 

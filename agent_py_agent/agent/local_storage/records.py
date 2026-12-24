@@ -443,8 +443,8 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
         )
         return _upsert_record_serialized(self, params)
 
-    def upsert_records(self, records: Sequence[LocalRecordInput]) -> list[LocalSearchResult]:
-        """在单次锁与单笔 SQLite 事务内批量写入多条记录。"""
+    def upsert_records(self, records: Sequence[LocalRecordInput | LocalRecordLogInput]) -> list[LocalSearchResult]:
+        """在单次锁与单笔 SQLite 事务内批量写入多条记录；带附加事件的记录，那条事件也在同一笔里。"""
         return _upsert_records_batch(self, records)
 
     def _write_body_unlocked(self, path: Path, body: str) -> None:
@@ -795,18 +795,15 @@ class _LocalStoreRecordLogger:
             visibility=params.visibility,
             record_id=params.record_id,
         )
-        # S2-7：精简载荷仍补上身份键，时间线在记录被 TTL 删掉后靠它们回退显示来源。
-        payload = ({"source_type": params.source_type, "source_id": params.source_id, **params.event_payload}
-                   if params.event_payload is not None else
-                   {"source_type": params.source_type, "source_id": params.source_id, "title": params.title, **metadata})
+        event = _logged_event(params)
         with sqlite_connection_reuse():
             try:
-                json.dumps(payload, ensure_ascii=False, sort_keys=True)
+                json.dumps(event[1], ensure_ascii=False, sort_keys=True)
             except (TypeError, ValueError):
                 self.upsert_record(values)  # 附加审计写不出来：主记录照旧留下，再把原来的错报上去。
                 raise
             # 同一步合事务：records + ls_body + records_fts + 两条 events 一次提交、一次 JSONL 追加。
-            return _upsert_record_serialized(self, values, extra_event=(str(params.event_type), payload))
+            return _upsert_record_serialized(self, values, extra_event=event)
 
     def get_record(self, record_id: str) -> LocalSearchResult | None:
         """按 ID 读取一条记录。"""
@@ -1135,6 +1132,17 @@ def _write_record_in_tx(store, conn, prepared: _PreparedRecord, *, ticket=None, 
     return None
 
 
+# S2-7：精简载荷仍补上身份键，时间线在记录被 TTL 删掉后靠它们回退显示来源。
+# 函数用途: 一条带事件的写入，除“记录已更新”之外还要记的那条事件；普通写入没有。
+def _logged_event(params: LocalRecordInput | LocalRecordLogInput) -> tuple[str, dict[str, Any]] | None:
+    if not isinstance(params, LocalRecordLogInput):
+        return None
+    identity = {"source_type": params.source_type, "source_id": params.source_id}
+    if params.event_payload is not None:
+        return str(params.event_type), {**identity, **params.event_payload}
+    return str(params.event_type), {**identity, "title": params.title, **(params.metadata or {})}
+
+
 # LLM: 短正文零磁盘落盘（同事务入 ls_body），长正文写内容寻址摘要文件（无 .lock），log_record 附带事件并入同一事务与单次 JSONL 追加。
 # 函数用途: 在共享派生锁与同 record_id 锁下写入一条记录及其事件，保持提交原子性。
 def _upsert_record_serialized(store, params, *, extra_event: tuple[str, dict[str, Any]] | None = None):
@@ -1220,13 +1228,13 @@ def _upsert_record_serialized(store, params, *, extra_event: tuple[str, dict[str
         return store._prepared_record_result(prepared)
 
 
-def _upsert_records_batch(store, records: Sequence[LocalRecordInput]) -> list[LocalSearchResult]:
+def _upsert_records_batch(store, records: Sequence[LocalRecordInput | LocalRecordLogInput]) -> list[LocalSearchResult]:
     """单锁单事务批量写入多条记录，仅执行一次 SQLite commit 与一次 events.jsonl 追加。"""
     items = list(records)
     if not items:
         return []
     if len(items) == 1:
-        return [_upsert_record_serialized(store, items[0])]
+        return [_upsert_record_serialized(store, items[0], extra_event=_logged_event(items[0]))]
     preps = [store._prepare_record_cpu(item) for item in items]
     from .maintenance import _fts_body_parent_version, _fts_managed_write_begin
 
@@ -1282,6 +1290,8 @@ def _upsert_records_batch(store, records: Sequence[LocalRecordInput]) -> list[Lo
                         "content_hash": prepared.content_hash,
                     },
                 ))
+                if (logged := _logged_event(item)) is not None:
+                    event_entries.append((logged[0], prepared.record_id, logged[1]))
             # 批末仍被引用的不入账。其他候选留给已有的独占维护按最终引用和字节处理，
             # 共享写阶段不擦文件：另一位写者可能已选用同一份长正文，还没提交记录。
             unreferenced = [

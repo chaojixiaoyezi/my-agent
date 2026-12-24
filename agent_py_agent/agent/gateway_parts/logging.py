@@ -12,13 +12,18 @@ side-effect 错误统一输出 runtime_error_report JSON。
 import json
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..common.derived_record_facts import derived_notification_pending, derived_terminal_expired
 from ..local_storage.diagnostics import local_store_stage
-from ..local_storage.records import DERIVED_RECORD_TTL_SECONDS
+from ..local_storage.records import (
+    DERIVED_RECORD_TTL_SECONDS,
+    LocalRecordInput,
+    LocalRecordLogInput,
+)
 from ..runtime_errors import runtime_error_report
 
 if TYPE_CHECKING:
@@ -50,6 +55,28 @@ class GatewayPayloadLogParams:
     response_path: Path | None = None
 
 
+# LLM: 检索库只是投影：规范会话正文和请求终态都在别处。攒着的行没写成（进程被杀）只会让搜索暂时少一行，
+#   不影响答复和历史；写失败照原来的办法报告，不抛给回合。
+class RequestIndexRows:
+    """一次请求要写进检索库的行：先攒着，和下一次本来就要写的那一行合成一笔。"""
+
+    def __init__(self, agent: SimpleAgent, request_id: str) -> None:
+        self._agent, self._request_id = agent, request_id
+        self._rows: list[LocalRecordInput | LocalRecordLogInput] = []
+
+    def add(self, row: LocalRecordInput | LocalRecordLogInput) -> None:
+        self._rows.append(row)
+
+    def write(self, *rows: LocalRecordInput | LocalRecordLogInput) -> None:
+        batch, self._rows = [*self._rows, *rows], []
+        if not batch:
+            return
+        try:
+            self._agent.local_store.upsert_records(batch)
+        except Exception as exc:
+            _report_gateway_side_effect_error("request_index_rows", self._request_id, exc)
+
+
 def log_gateway_payload(
     agent: SimpleAgent,
     payload: dict,
@@ -58,6 +85,7 @@ def log_gateway_payload(
     event_type: str,
     request_path: Path | None = None,
     response_path: Path | None = None,
+    write: Callable[[LocalRecordLogInput], None] | None = None,
 ) -> None:
     log_params = params or GatewayPayloadLogParams(event_type, request_path, response_path)
     request_id = str(payload.get("id") or "")
@@ -72,7 +100,7 @@ def log_gateway_payload(
             )
             content = _gateway_payload_content(context)
             metadata = _gateway_payload_metadata(context)
-        agent.local_store.log_record(
+        fields = dict(
             source_type="gateway_request",
             source_id=request_id,
             title=f"Gateway {kind} {status} {request_id}",
@@ -80,6 +108,10 @@ def log_gateway_payload(
             metadata=metadata,
             event_type=log_params.event_type,
         )
+        if write is None:
+            agent.local_store.log_record(**fields)
+        else:
+            write(LocalRecordLogInput(**fields))
     except Exception as exc:
         _report_gateway_side_effect_error("log_gateway_payload", request_id, exc)
 

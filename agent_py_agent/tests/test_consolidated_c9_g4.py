@@ -26,6 +26,7 @@ from agent_py_agent.agent.contracts.model_call_ledger import (
 )
 from agent_py_agent.agent.conversation.display_archive import archive_display_rows
 from agent_py_agent.agent.gateway_parts.audit_service import audit_request_processing
+from agent_py_agent.agent.gateway_parts.logging import RequestIndexRows
 from agent_py_agent.agent.local_storage import LocalStore, diagnostics, records, schema
 from agent_py_agent.agent.local_storage.control_plane_models import AgentRunRecord
 from agent_py_agent.agent.local_storage.diagnostics import (
@@ -104,10 +105,14 @@ def test_actual_audit_attributes_derived_lock_wait_before_body_and_sql(tmp_path,
                'kind': 'ask', 'started_at': 1.0, 'request_path': tmp_path / 'request.json',
                'response_path': tmp_path / 'response.json'}
 
+    agent = SimpleNamespace(local_store=store)
+    context['index_rows'] = RequestIndexRows(agent, 'fake-request')
+
     def audit():
         try:
             with local_store_stage_timing_scope(stages):
-                audit_request_processing(SimpleNamespace(local_store=store), context)
+                audit_request_processing(agent, context)
+                context['index_rows'].write()
         except BaseException as error:
             failures.append(error)
 

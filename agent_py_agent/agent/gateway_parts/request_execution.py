@@ -135,6 +135,7 @@ from .io import (
     read_json_snapshot,
 )
 from .lease_service import refresh_processing_lease, start_lease_heartbeat
+from .logging import RequestIndexRows
 from .main_activity import GatewayMainActivitySink
 from .paths import (
     claimed_request_chunk_path,
@@ -788,6 +789,7 @@ def _execute_gateway_conversation_turn_steps(
             role="user",
             content=prompt,
             defer_index_pending=True,
+            index_rows=context.index_rows,
         )
     except (OSError, sqlite3.Error, DataCorruptionError) as exc:
         # 索引在正常推进时有专用准备中信号；真正的读写故障保持旧调用方可识别的会话错误。
@@ -2055,6 +2057,7 @@ def _execute_gateway_request_body_steps(context: dict, on_chunk, *, park=True):
                     context["agent"], ask_request, context["request_path"],
                     context["response_path"], context["request_id"], on_chunk, context.get("stage_timings"),
                     defer_unfinished_assistant=context.get("defer_unfinished_assistant"),
+                    index_rows=context.get("index_rows"),
                 )
                 if park:
                     result = yield from _run_gateway_ask_steps(ask_context)
@@ -2102,6 +2105,7 @@ def _prepare_gateway_request_context(agent: SimpleAgent, request_path: Path) -> 
             "response": response,
             "skip_execution": True,
             "stage_timings": stages,
+            "index_rows": RequestIndexRows(agent, str(request_path.stem)),
         }
         _record_gateway_stage(stages, "request_context_build_ms", build_started_mono)
         with _measure_gateway_stage(stages, "request_audit_ms"), local_store_stage_timing_scope(stages):
@@ -2127,6 +2131,7 @@ def _prepare_gateway_request_context(agent: SimpleAgent, request_path: Path) -> 
         "response_path": response_path,
         "response": response,
         "stage_timings": stages,
+        "index_rows": RequestIndexRows(agent, request_id),
     }
     _record_gateway_stage(stages, "request_context_build_ms", build_started_mono)
     with _measure_gateway_stage(stages, "request_audit_ms"), local_store_stage_timing_scope(stages):
@@ -2221,6 +2226,7 @@ def _complete_gateway_request_audit(
                 request_path=request_path,
                 response_path=context["response_path"],
             ),
+            index_rows=context["index_rows"],
         )
     _note_gateway_db_write(context, "audit", audit_started)
     if stages:
@@ -2370,6 +2376,19 @@ def _handle_gateway_request_steps(
 ):
     started_mono = time.monotonic()
     context = _prepare_gateway_request_context(agent, request_path)
+    try:
+        return (yield from _handle_prepared_gateway_request_steps(
+            agent, request_path, context, started_mono, refresh_lease=refresh_lease, worker_id=worker_id, park=park,
+        ))
+    finally:
+        # 正常收尾时完成审计已经把攒着的行一起写了；让回队列、留给恢复、出错的出口在这里补写。
+        context["index_rows"].write()
+
+
+def _handle_prepared_gateway_request_steps(
+    agent: SimpleAgent, request_path: Path, context: dict, started_mono: float, *,
+    refresh_lease: bool, worker_id: str, park: bool,
+):
     request_timeline.stamp(context.get("request_id") or "", "admitted", context.get("started_at"),
                            attempt_id=context["request"].get("execution_attempt_id", ""))
     stage_timings: dict[str, object] = context.setdefault("stage_timings", {})

@@ -76,6 +76,7 @@ class TestLogGatewayPayload:
             AuditRequestCompletedParams,
             audit_request_completed,
         )
+        from agent_py_agent.agent.gateway_parts.logging import RequestIndexRows
 
         mock_store = MagicMock()
         agent = SimpleNamespace(local_store=mock_store)
@@ -99,11 +100,12 @@ class TestLogGatewayPayload:
                 request_path=request_path,
                 response_path=response_path,
             ),
+            index_rows=RequestIndexRows(agent, "gw-task"),
         )
 
-        kwargs = mock_store.log_record.call_args.kwargs
-        assert kwargs["metadata"]["conversation_runtime"] == runtime
-        assert '"task_path": "/owner/tasks/log-tool"' in kwargs["content"]
+        (row,), = mock_store.upsert_records.call_args.args
+        assert row.metadata["conversation_runtime"] == runtime
+        assert '"task_path": "/owner/tasks/log-tool"' in row.content
 
 
 class TestIndexGatewayPayload:

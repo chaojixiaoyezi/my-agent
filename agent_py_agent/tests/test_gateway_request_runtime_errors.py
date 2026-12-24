@@ -1380,15 +1380,7 @@ def test_provider_rejection_redacts_credentials_across_response_terminal_and_aud
     def run(*_args, **_kwargs):
         raise _runtime_http_error(http_error)
 
-    audit_calls: list[dict] = []
-    original_log_record = agent.local_store.log_record
-
-    def spy_log_record(**kwargs):
-        audit_calls.append(kwargs)
-        return original_log_record(**kwargs)
-
     monkeypatch.setattr(agent, "run", run)
-    monkeypatch.setattr(agent.local_store, "log_record", spy_log_record)
 
     response = _handle_gateway_request(agent, request_path)
 
@@ -1407,10 +1399,12 @@ def test_provider_rejection_redacts_credentials_across_response_terminal_and_aud
     # 2) 落盘 response、终态信封与审计索引：不含原始密钥。
     archived = read_json_file(gateway_response_path(paths, request_id))
     terminal = read_json_file(paths.terminal / request_path.name)
-    gateway_records = [call for call in audit_calls if call.get("source_type") == "gateway_request"]
-    assert gateway_records
+    index = agent.local_store
+    audited = index.get_record(index.make_record_id("gateway_request", request_id))
+    assert audited.metadata["status"] == "failed"
     assert secret not in json.dumps([archived, terminal], ensure_ascii=False)
-    assert secret not in json.dumps(gateway_records, ensure_ascii=False)
+    assert secret not in json.dumps([audited.content, audited.metadata], ensure_ascii=False)
+    assert secret not in index.events_path.read_text(encoding="utf-8")
     # 3) 模型可见历史：展示用的原因码/请求编号不进模型上下文。
     thread = agent.conversation_store.threads.list()[0]
     rows = agent.conversation_store.messages.recent(thread.thread_id, limit=0)
