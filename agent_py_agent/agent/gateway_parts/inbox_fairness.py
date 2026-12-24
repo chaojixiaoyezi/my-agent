@@ -831,54 +831,57 @@ class _InboxDueFound(Exception):
         self.due = due
 
 
-def _reap_page_kept(paths, limit: int, hints=None) -> tuple[bool, float | None]:
+def _reap_page_kept(paths, limit: int, hints=None, slice_ms=None) -> tuple[bool, float | None]:
+    from .io import _armed_request_deadline
+
     now = time.time()
-    cutoff = now - _PROBE_DELAY
-    hint_ids = tuple(hints.keys()) if hints else ()
+    deadline = time.monotonic() + _LEDGER_WAIT_SECONDS
+    armed = _armed_request_deadline()
+    if armed is not None:
+        deadline = min(deadline, armed.deadline)
+    columns = "SELECT request_id, created_at, source FROM gateway_inbox_reservations"
     with kept_files.read_connection(paths.root, scope="gateway") as conn:
-        rows = list(
-            conn.execute(
-                "SELECT request_id, owner_key, source, created_at FROM gateway_inbox_reservations "
-                "WHERE created_at <= ? ORDER BY created_at ASC LIMIT ?",
-                (cutoff, limit),
-            ).fetchall()
-        )
-        if hint_ids:
-            seen = {r[0] for r in rows}
-            for req_id in hint_ids:
-                if req_id not in seen:
-                    extra = conn.execute(
-                        "SELECT request_id, owner_key, source, created_at FROM gateway_inbox_reservations WHERE request_id=?",
-                        (req_id,),
-                    ).fetchone()
-                    if extra is not None:
-                        rows.append(extra)
-                        seen.add(req_id)
-        next_row = conn.execute(
-            "SELECT MIN(created_at) FROM gateway_inbox_reservations WHERE created_at > ?",
-            (cutoff,),
-        ).fetchone()
-    stale_ids: list[str] = []
-    for request_id, _owner, source, _created_at in rows:
-        if not _has_source(paths, request_id, source):
-            stale_ids.append(request_id)
-    if stale_ids:
-        with kept_files.transaction(paths.root, scope="gateway", durable=False) as conn:
-            conn.executemany(
-                "DELETE FROM gateway_inbox_reservations WHERE request_id=?",
-                [(req_id,) for req_id in stale_ids],
-            )
+        rows = []
+        if hints:
+            marks = ",".join("?" for _ in hints)
+            rows = conn.execute(f"{columns} WHERE request_id IN ({marks})", tuple(hints)).fetchall()
+        due = conn.execute(f"{columns} WHERE created_at <= ? ORDER BY created_at, request_id LIMIT ?",
+                           (now - _PROBE_DELAY, limit)).fetchall()
+        rows.extend(row for row in due if not hints or row[0] not in hints)
+        rows = rows[:limit]
+        if not rows:
+            first = conn.execute("SELECT MIN(created_at) FROM gateway_inbox_reservations").fetchone()[0]
+    if not rows:
+        if hints:
+            kept_files.after_commit(paths.root, lambda: _finish_hints(paths, hints, (), (), ()))
+            return False, 0.0
+        return False, None if first is None else max(0.0, first + _PROBE_DELAY - time.time())
+    if slice_ms is not None:
+        deadline = min(deadline, time.monotonic() + slice_ms / 1000)
+    retire, defer = [], []
+    for request_id, created, source in rows:
+        if time.monotonic() >= deadline:
+            break
+        if _has_source(paths, request_id, source):
+            # 现有列的到期规则为 created_at + _PROBE_DELAY；保留的票按原复核间隔轮到队尾。
+            defer.append((now + _RECOVERY_RECHECK_DELAY - _PROBE_DELAY, request_id, created))
+        else:
+            retire.append((request_id, created))
+    if not retire and not defer:
+        return False, 0.0
+    with kept_files.transaction(paths.root, scope="gateway", durable=False,
+                                wait_ms=int(_ledger_return_wait(paths) * 1000)) as conn:
+        conn.executemany("UPDATE gateway_inbox_reservations SET created_at=? WHERE request_id=? AND created_at=?", defer)
+        retired = conn.executemany("DELETE FROM gateway_inbox_reservations WHERE request_id=? AND created_at=?", retire)
+        released = retired.rowcount > 0
     if hints:
-        _finish_hints(paths, hints, set(stale_ids), set(stale_ids), set())
-    wait = None
-    if next_row is not None and next_row[0] is not None:
-        wait = max(0.0, float(next_row[0]) + _PROBE_DELAY - time.time())
-    return bool(stale_ids), wait
+        kept_files.after_commit(paths.root, lambda: _finish_hints(paths, hints, rows, retire, defer))
+    return released, 0.0
 
 
 def _reap_page(paths, limit, hints=None, slice_ms=None):
     if kept_files.is_enabled(paths.root, scope="gateway"):
-        return _reap_page_kept(paths, limit, hints)
+        return _reap_page_kept(paths, limit, hints, slice_ms)
     from ..io.verified_read_cache import read_verified_projection_keys
     from .io import _armed_request_deadline
 

@@ -1294,7 +1294,7 @@ def _reconcile_input_receipt_slice(paths, agent, limit, quarantine_after_failure
                     rows = RecoveryPendingIndex(paths.root, blocking=False, deadline=deadline).versions("receipt", limited_targets)
                     pending_rows = tuple((rid, ver) for rid, ver, pending in rows if pending == 1)
                     if not pending_rows:
-                        summary["receipt_domain_settled"] = True
+                        summary["receipt_page_settled"] = True
                         return summary
                     _receipt_page_versions.set((str(paths.root), pending_rows, None))
                     page = tuple(paths.root / "input_receipts" / f"{rid}.json" for rid, _ver in pending_rows)

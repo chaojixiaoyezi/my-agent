@@ -26,7 +26,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from ..common.nofollow_fs import ensure_private_dir
 from ..io.projection_read_error import ProjectionReadUnavailableError
@@ -1066,15 +1066,21 @@ def read(
 def read_with_stat(
     path: Path,
     *,
+    tail_bytes: int | None = None,
     families: Mapping[str, KeptFileFamily] = FAMILIES,
 ) -> tuple[bytes, KeptStat] | None:
+    """在同一行快照读取正文（或指定字节数的末段）以及整条记录的大小、时间和版本。"""
     ref = _require_ref(path, families=families)
     if _WRITABLE_PROCESS:
         _ensure_family_active(ref.root, ref.family)
+    if tail_bytes is None:
+        columns, params = "body, mtime_ns, revision", ()
+    else:
+        columns, params = "substr(body, -?, ?), mtime_ns, revision, length(body)", (tail_bytes, tail_bytes)
     with _borrow_read_connection(ref.root, ref.family.scope) as conn:
         row = conn.execute(
-            "SELECT body, mtime_ns, revision FROM kept_files WHERE family=? AND key=?",
-            (ref.family.name, ref.key),
+            f"SELECT {columns} FROM kept_files WHERE family=? AND key=?",
+            (*params, ref.family.name, ref.key),
         ).fetchone()
     if row is None:
         _note_observed_revision(path, 0)
@@ -1082,7 +1088,8 @@ def read_with_stat(
     body = bytes(row[0])
     rev = int(row[2])
     _note_observed_revision(path, rev)
-    return body, KeptStat(st_size=len(body), st_mtime_ns=int(row[1]), revision=rev)
+    size = len(body) if tail_bytes is None else int(row[3])
+    return body, KeptStat(st_size=size, st_mtime_ns=int(row[1]), revision=rev)
 
 
 def read_slice(
@@ -1909,6 +1916,20 @@ def list_entries(
     families: Mapping[str, KeptFileFamily] = FAMILIES,
 ) -> tuple[tuple[str, int, int, bytes], ...]:
     """按 key 范围分页列出目录下已登记的文件项 (leaf_name, mtime_ns, revision, body)。"""
+    return _list_entry_columns(directory, pattern, after, limit, "body" if include_body else "X''", bytes, families)
+
+
+def list_stats(
+    directory: Path, pattern: str = "*", *, families: Mapping[str, KeptFileFamily] = FAMILIES,
+) -> tuple[tuple[str, int, int, int], ...]:
+    """仅返回匹配的 (叶名, mtime_ns, revision, 正文字节数)，不取正文。"""
+    return _list_entry_columns(directory, pattern, "", None, "length(body)", int, families)
+
+
+def _list_entry_columns(
+    directory: Path, pattern: str, after: str, limit: int | None, column: Literal["body", "X''", "length(body)"],
+    convert: Callable[[Any], _Answer], families: Mapping[str, KeptFileFamily],
+) -> tuple[tuple[str, int, int, _Answer], ...]:
     all_refs = resolve_kept_dirs(directory, families=families)
     if all_refs is None:
         raise ValueError(f"directory is not a registered kept family directory: {directory}")
@@ -1918,8 +1939,7 @@ def list_entries(
             _ensure_family_active(item.root, item.family)
     root = selected[0].root
     scope = selected[0].family.scope
-    body_expr = "body" if include_body else "X''"
-    collected: list[tuple[str, int, int, bytes]] = []
+    collected: list[tuple[str, int, int, _Answer]] = []
     with _borrow_read_connection(root, scope) as conn:
         for item in selected:
             prefix = item.key_prefix
@@ -1936,16 +1956,16 @@ def list_entries(
             if upper is not None:
                 where.append("key < ?")
                 params.append(upper)
-            sql = f"SELECT key, mtime_ns, revision, {body_expr} FROM kept_files WHERE {' AND '.join(where)} ORDER BY key"
+            sql = f"SELECT key, mtime_ns, revision, {column} FROM kept_files WHERE {' AND '.join(where)} ORDER BY key"
             if limit is not None:
                 sql += " LIMIT ?"
                 params.append(int(limit))
-            for raw_key, mtime_ns, rev, body in conn.execute(sql, params).fetchall():
+            for raw_key, mtime_ns, rev, value in conn.execute(sql, params).fetchall():
                 leaf = str(raw_key)[len(prefix):]
                 if "/" in leaf:
                     continue
                 if pattern == "*" or fnmatchcase(leaf, pattern):
-                    collected.append((leaf, int(mtime_ns), int(rev), bytes(body) if include_body else b""))
+                    collected.append((leaf, int(mtime_ns), int(rev), convert(value)))
     if len(selected) > 1:
         collected.sort(key=lambda item: item[0])
     if limit is not None and len(collected) > limit:

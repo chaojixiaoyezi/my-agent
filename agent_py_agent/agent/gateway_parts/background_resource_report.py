@@ -844,18 +844,17 @@ def _discover_conversation_snapshot(
     wake_tasks: set[str] = set()
     wake_runs: set[str] = set()
     wake_error = ""
+    virtual_stores: set[Path] = set()
     with kept_files.readonly_probe_scope(owner_home, scope="user"):
         try:
-            db_ws_names = sorted(
-                {
-                    *kept_files.probe_wildcard_prefixes(owner_home, "user_ws_wake_urgent"),
-                    *kept_files.probe_wildcard_prefixes(owner_home, "user_ws_wake_normal"),
-                }
-            )
-            for ws_name in db_ws_names:
-                candidates.append(ws_parent / ws_name / "conversations")
+            for family in ("user_ws_wake_urgent", "user_ws_wake_normal", "user_ws_conv_thread", "user_ws_conv_session_task"):
+                virtual_stores.update(
+                    ws_parent / name / "conversations" for name in kept_files.probe_wildcard_prefixes(owner_home, family)
+                )
         except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
-            wake_error = wake_error or f"conversation_wake_{type(exc).__name__}"
+            wake_error = f"conversation_wake_{type(exc).__name__}"
+            discovery_error = discovery_error or f"conversation_discovery_{type(exc).__name__}"
+        candidates.extend(sorted(virtual_stores))
 
         for extra in extra_roots or ():
             candidates.append(Path(extra).expanduser().resolve(strict=False))
@@ -863,6 +862,9 @@ def _discover_conversation_snapshot(
 
         for candidate in candidates:
             resolved = candidate.resolve(strict=False)
+            if candidate in virtual_stores and not resolved.is_relative_to(owner_home):
+                discovery_error = discovery_error or "conversation_discovery_outside_owner"
+                continue
             if resolved in seen:
                 continue
             try:
@@ -877,7 +879,14 @@ def _discover_conversation_snapshot(
             if not has_disk_dir and not has_kept_wake_dir:
                 continue
             seen.add(resolved)
-            if has_disk_dir:
+            if not has_disk_dir and resolved == owner_home / "conversations" and has_kept_wake_dir:
+                try:
+                    if any(kept_files.probe_dir_page(resolved / folder, {}, 1)[0]
+                           for folder in ("threads", "session_tasks", "wake_queue/urgent", "wake_queue/normal")):
+                        virtual_stores.add(resolved)
+                except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
+                    discovery_error = discovery_error or f"conversation_discovery_{type(exc).__name__}"
+            if has_disk_dir or resolved in virtual_stores:
                 stores.append((resolved, ConversationStore(resolved, initialize=False)))
             for kind in ("urgent", "normal"):
                 wake_dir = resolved / "wake_queue" / kind

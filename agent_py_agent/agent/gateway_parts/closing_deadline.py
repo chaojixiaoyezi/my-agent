@@ -26,16 +26,8 @@ class _DeadlineScan:
     _MAX_MS = 50.0
     _REINTERRUPT_SECONDS = 30.0
     scanner = _BoundedJsonDirectoryScan()
-    _seen: dict[Path, tuple[int | None, tuple[str, ...]]] = {}
-
-    # 函数用途: 列出正在停止的请求；处理中的记录没有改动时直接用上次的结果，不读库里的正文。
-    @classmethod
-    def stopping_names(cls, processing: Path) -> tuple[str, ...]:
-        changed = kept_files.change_token(processing)
-        seen = cls._seen.get(processing)
-        if seen is None or seen[0] != changed:
-            seen = cls._seen[processing] = (changed, kept_files.names_containing(processing, b'"stopping"'))
-        return seen[1]
+    # 用同一份续点记录扫描起始代次及此前是否无需重访；写入不能使扫描退回第一页。
+    _seen: dict[Path, tuple[int | None, str, bool]] = {}
 
 
 # LLM: 只读XC-3字段；原生扫描租约有界并在完成/失败/闲置时关闭，同一deadline覆盖审批；不取执行权或写claim。
@@ -52,7 +44,7 @@ def evaluate_closing_deadlines(paths, agent, *, now: float,
         report = read_json_file_report(path, blocking=False)
         if report.load_error is not None:
             summary["errors"] += 1
-            return
+            return True
         if _expired(report.payload, now, closing_hard_timeout_seconds):
             try:
                 result = _evaluate_one(paths, path, agent, now, closing_hard_timeout_seconds, deadline=deadline)
@@ -62,12 +54,34 @@ def evaluate_closing_deadlines(paths, agent, *, now: float,
                 raise
             except (OSError, RuntimeError, ValueError):
                 summary["errors"] += 1
+        return report.payload.get("control_status") == "stopping"
     if kept_files.active_dir(paths.processing) is not None:
-        for name in _DeadlineScan.stopping_names(paths.processing):
+        if time.monotonic() >= deadline:
+            summary["complete"] = False
+            return summary
+        generation = kept_files.change_token(paths.processing)
+        prior = _DeadlineScan._seen.get(paths.processing)
+        if generation is not None and prior == (generation, "", True):
+            return summary
+        first_generation, after, quiet = prior if prior and prior[1] else (generation, "", True)
+        if time.monotonic() >= deadline:
+            summary["complete"] = False
+            return summary
+        names, next_after, eof = kept_files.listing_page(
+            paths.processing, "*.json", after=after, limit=_DeadlineScan._ENTRY_LIMIT,
+        )
+        for name in names:
             if time.monotonic() >= deadline:
                 summary["complete"] = False
-                break
-            visit(paths.processing / name)
+                return summary
+            revisit = visit(paths.processing / name)
+            quiet = quiet and not revisit
+            after = name
+            _DeadlineScan._seen[paths.processing] = (first_generation, after, quiet)
+        # 原目录扫描用尽条数的那拍不结轮；下一拍读到空尾时仍带着本轮已看过的事实。
+        complete = eof and len(names) < _DeadlineScan._ENTRY_LIMIT
+        _DeadlineScan._seen[paths.processing] = (first_generation, "" if complete else (next_after or after), quiet)
+        summary["complete"] = complete
         return summary
     try:
         summary["complete"] = _DeadlineScan.scanner.scan(paths.processing, visit,

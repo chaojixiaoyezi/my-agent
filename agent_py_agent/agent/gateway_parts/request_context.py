@@ -462,8 +462,8 @@ def _observe_processing_candidates(paths, names: tuple[str, ...] | None) -> list
                     continue
                 observed.append((path, _kept_processing_stamp(info)))
             return observed
-        for name, mtime_ns, rev, body in kept_files.list_entries(paths.processing, "*.json"):
-            observed.append((paths.processing / name, (0, 0, len(body), mtime_ns, rev)))
+        for name, mtime_ns, rev, size in kept_files.list_stats(paths.processing, "*.json"):
+            observed.append((paths.processing / name, (0, 0, size, mtime_ns, rev)))
         return observed
     if names is not None:
         for name in names:

@@ -683,13 +683,16 @@ def _compact_snapshot(base_agent, pool, snapshot, cursor, now, *, scoped=False):
         if getattr(getattr(item, "home_paths", None), "owner_home_dir", None) is not None
     ]
     scans = cursor.setdefault("directories", {})
-    for key in scans.keys() - {str(item.home_paths.owner_home_dir) for item in candidates}:
+    kept_positions = cursor.setdefault("kept_directories", {})
+    owner_keys = frozenset(str(item.home_paths.owner_home_dir) for item in candidates)
+    for key in scans.keys() - owner_keys:
         scans.pop(key).close()
+    for key in kept_positions.keys() - owner_keys:
+        del kept_positions[key]
     if not candidates:
         return {"checked": 0, "compacted": 0, "failed": 0}
     agents_by_key = {str(item.home_paths.owner_home_dir): item for item in candidates}
     agents = list(agents_by_key.values())
-    owner_keys = frozenset(agents_by_key)
     positions = cursor.setdefault('repair_threads', {})
     for key in positions.keys() - owner_keys:
         positions.pop(key)
@@ -775,23 +778,24 @@ def _compact_snapshot(base_agent, pool, snapshot, cursor, now, *, scoped=False):
             from ..user_space import kept_files
 
             if kept_files.active_dir(store.storage.threads_dir) is not None:
-                kept_cursor = scans.get(key)
-                after_name = kept_cursor if isinstance(kept_cursor, str) else ""
-                kept_names = [n for n in kept_files.listing(store.storage.threads_dir, "thread-*.json") if n > after_name]
-                if not kept_names:
-                    scans[key] = ""
-                    continue
                 if remaining <= 0 or time.monotonic() >= deadline:
                     break
+                if key in scans:
+                    scans.pop(key).close()
+                names, _, _ = kept_files.listing_page(
+                    store.storage.threads_dir, "thread-*.json", after=kept_positions.get(key, ""), limit=1,
+                )
+                if not names:
+                    kept_positions.pop(key, None)
+                    continue
                 remaining -= 1
-                picked_name = kept_names[0]
-                scans[key] = picked_name
-                thread_id = Path(picked_name).stem
+                kept_positions[key] = names[0]
+                thread_id = Path(names[0]).stem
             else:
+                kept_positions.pop(key, None)
                 scan = scans.get(key)
-                if not isinstance(scan, DirectoryCursor):
-                    scan = DirectoryCursor()
-                    scans[key] = scan
+                if scan is None:
+                    scan = scans[key] = DirectoryCursor()
                 while remaining > 0 and time.monotonic() < deadline:
                     remaining -= 1
                     entry = scan.next_entry(store.storage.threads_dir)
