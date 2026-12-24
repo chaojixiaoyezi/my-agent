@@ -19,6 +19,10 @@ from .scope_contract import canonical_scope_key
 _READ_INDEX_FORMAT_VERSION = 6
 
 
+def _unmigrated_coverage():
+    return {"status": "unmigrated", "indexed_records": 0, "total_records": None}
+
+
 def _segment_key(segment):
     return segment.get("index_key", segment["path"])
 
@@ -59,7 +63,7 @@ class MemoryReadIndex:
     def coverage(self, root=None, *, connection=None, details=False):
         root = root or self.store.manifest()
         if root is None:
-            return {"status": "unmigrated", "indexed_records": 0, "total_records": None}
+            return _unmigrated_coverage()
         try:
             if connection is None:
                 with closing(self._connect()) as conn:
@@ -73,6 +77,9 @@ class MemoryReadIndex:
             state = {}
         except (sqlite3.Error, ValueError, TypeError):
             return {"status": "unavailable", "indexed_records": None, "total_records": root["total_records"]}
+        return self._coverage_from_state(root, state, details=details)
+
+    def _coverage_from_state(self, root, state, *, details=False):
         compatible = (state.get("format_version") == _READ_INDEX_FORMAT_VERSION
                       and state.get("owner") == self.store.tombstones.owner)
         completed = set(state.get("completed_paths", ())) if compatible else set()
@@ -262,7 +269,9 @@ class MemoryReadIndex:
     # 函数用途: 从冷热读索引选取有界候选并附实际coverage。
     def query(self, query, *, limit=64, scopes=None, include_semantic=False):
         root = self.store.manifest()
-        if root is None or not 1 <= limit <= 1000:
+        if root is None:
+            return [], _unmigrated_coverage()
+        if not 1 <= limit <= 1000:
             return [], self.coverage(root)
         folded = fold_key(query)[:512]
         from ..retrieval.lexical import tokenize
@@ -272,7 +281,8 @@ class MemoryReadIndex:
         try:
             connection = self._connect()
         except FileNotFoundError:
-            return [], self.coverage(root)
+            # 没拿到候选的查询必须走正式库，不能用后来才出现的索引水位作答。
+            return [], self._coverage_from_state(root, {})
         with closing(connection) as conn:
             conn.execute("BEGIN")
             coverage = self.coverage(root, connection=conn, details=True)

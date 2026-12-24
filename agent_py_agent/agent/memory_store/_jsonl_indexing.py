@@ -288,7 +288,8 @@ def bounded_authority_records(memory, *, max_records, max_bytes, continuation=No
         nonlocal used
         if path in cache:
             return cache[path]
-        stamp = _scan_stamp(path)
+        # 控制文件与旧正文已为本次前后核对取过大小；实际读取仍使用剩余字节硬限。
+        stamp = stamps[path] if path in stamps else _scan_stamp(path)
         if stamp is not None and stamp[2] > max_bytes - used:
             raise _AuthorityScanLimit()
         try:

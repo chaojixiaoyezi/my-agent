@@ -216,18 +216,31 @@ def _directory_stamp(root, parts):
     return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _catalog_stamp(root, kind):
-    """在同一已核验根下复核权限、集合身份和提交代，不枚举资产。"""
+def _generation_stamp(root, identity, source, *, dir_fd=None):
+    if identity is None:
+        return None, None, None
+    return identity, source, asset_generation_marker(root, dir_fd=dir_fd)
+
+
+def _display_stamp(root, identity, source, *, dir_fd=None):
+    # 没有展示来源就没有待比较的完整戳；有来源时仍走与严格读相同的完整复核。
+    if source is None:
+        return None
+    return _generation_stamp(root, identity, source, dir_fd=dir_fd)
+
+
+def _catalog_stamp(root, kind, make_stamp=_generation_stamp):
+    """在同一已核验根下观察集合，求代次戳时仍使用原目录句柄。"""
     if not _supports_dir_fd():
         root_stamp = _directory_stamp(root, ())
         if root_stamp is None:
-            return None, None, None
+            return make_stamp(root, None, None)
         _assert_no_pending_batch(root)
-        return root_stamp[:2], _directory_stamp(root, (kind + 's',)), asset_generation_marker(root)
+        return make_stamp(root, root_stamp[:2], _directory_stamp(root, (kind + 's',)))
     try:
         parent = open_directory_beneath(root, ())
     except FileNotFoundError:
-        return None, None, None
+        return make_stamp(root, None, None)
     try:
         info = os.fstat(parent)
         _assert_no_pending_batch(root, dir_fd=parent)
@@ -242,7 +255,7 @@ def _catalog_stamp(root, kind):
                 stamp = observed.st_dev, observed.st_ino, observed.st_mtime_ns, observed.st_ctime_ns
             finally:
                 os.close(collection)
-        return (info.st_dev, info.st_ino), stamp, asset_generation_marker(root, dir_fd=parent)
+        return make_stamp(root, (info.st_dev, info.st_ino), stamp, dir_fd=parent)
     finally:
         os.close(parent)
 
@@ -256,10 +269,10 @@ def _assert_no_pending_batch(root, *, dir_fd=None):
     raise AssetCatalogPending()
 
 
-def _monitor_catalog_stamp(root):
+def _monitor_catalog_stamp(root, make_stamp=_generation_stamp):
     root_stamp = _directory_stamp(root, ())
     if root_stamp is None:
-        return None, None, None
+        return make_stamp(root, None, None)
     _assert_no_pending_batch(root)
     directories = _directory_stamp(root, ('data', 'monitors'))
     files = []
@@ -274,7 +287,7 @@ def _monitor_catalog_stamp(root):
             raise NoFollowPathError('监控目录来源不是单链接普通文件')
         files.append((info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size))
     signature = (directories, *files) if directories is not None or any(files) else None
-    return root_stamp[:2], signature, asset_generation_marker(root)
+    return make_stamp(root, root_stamp[:2], signature)
 
 
 def _catalog_entry(root, kind):
@@ -315,7 +328,7 @@ def _committed_catalog_rows(root, kind, stamp, *, allow_stale=False):
 # 函数用途: 读一个来源根的已提交目录行，供展示面使用，不因复核超龄而丢行。
 def _committed_display_rows(root, kind, stamp_reader):
     try:
-        stamp = stamp_reader(root)
+        stamp = stamp_reader(root, _display_stamp)
     except AssetCatalogPending:
         entry = _catalog_entry(root, kind)
         if entry is not None:
@@ -323,6 +336,8 @@ def _committed_display_rows(root, kind, stamp_reader):
         if kind != 'monitor' and _directory_stamp(root, (kind + 's',)) is None:
             return ()  # 与无待提交批量时同口径：集合目录不存在，已提交真相就是空，不算冷态。
         raise AssetCatalogInitializing() from None
+    if stamp is None:
+        return ()
     return _committed_catalog_rows(root, kind, stamp, allow_stale=True)
 
 
@@ -598,7 +613,8 @@ class WorkspaceAssetOverlay:
         for root, layer in self._layers():
             if allow_stale:
                 try:
-                    rows = _committed_display_rows(root, asset_kind, lambda path: _catalog_stamp(path, asset_kind))
+                    rows = _committed_display_rows(
+                        root, asset_kind, lambda path, make_stamp: _catalog_stamp(path, asset_kind, make_stamp))
                 except AssetCatalogInitializing:
                     complete = False
                     continue
