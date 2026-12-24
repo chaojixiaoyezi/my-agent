@@ -1,4 +1,5 @@
 """空载维护只计实际访问量；用产品路径、登记本、实例池和控制回执，不启动网关。"""
+import time
 from collections import OrderedDict
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -267,6 +268,7 @@ def test_learning_skips_only_complete_empty_page_and_rechecks_new_change(tmp_pat
     host = SimpleNamespace(conversation_store=store, subagents=SimpleNamespace(runtime_db=object()))
     tasks.repair_pending_completed_task_learning_wakes(host, deadline=100.0)
     assert not tasks.completed_learning_repair_due(host)
+    time.sleep(0.02)  # 文件夹的时间一格是几毫秒
     (root / "new-task.json").write_text("{}")
     assert tasks.completed_learning_repair_due(host)
     page["coverage"] = "partial"

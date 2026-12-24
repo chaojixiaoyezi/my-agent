@@ -103,8 +103,9 @@ def test_external_receipt_and_terminal_retry_preempt_long_wait(tmp_path, owner, 
     lanes = loops._DispatcherMaintenanceLanes(dispatcher)
     stamp = lanes._recovery_idle_stamp(loops._RECONCILE_SITE)
     assert stamp is not None
-    clock.after = lambda _: (paths.root / "input_receipts").mkdir(exist_ok=True)
-    assert lanes._wait_recovery_lane(loops._RECONCILE_SITE, 90, None, clock, stamp)
+    rows = lanes._recovery_database_stamp(loops._RECONCILE_SITE)
+    clock.after = lambda _: (paths.root / "input_receipts" / "external.json").write_text("{}", encoding="utf-8")
+    assert lanes._wait_recovery_lane(loops._RECONCILE_SITE, 90, rows, clock, stamp)
     assert clock.now - 100 <= 24
     dispatcher._projection_page_active = False
     for _ in range(12):

@@ -398,7 +398,8 @@ def test_service_tick_applies_real_config_file_switches_without_snapshot_polling
             pending.write_text('enable_gateway_memory_diagnostics: '+str(value).lower()+'\\n',encoding='utf-8')
             pending.replace(path)
         write(False);config=load_config(path);register_live_config(config)
-        context=SimpleNamespace(config=config,paths=SimpleNamespace(stop_request=Path.cwd()/'no-stop'),process_started_at=0)
+        context=SimpleNamespace(config=config,paths=SimpleNamespace(root=Path.cwd(),stop_request=Path.cwd()/'no-stop'),process_started_at=0)
+        (Path.cwd()/'gateway_restart.request').write_text('{}')
         states=queue.Queue();advance=threading.Event();errors=[];snapshots=[];warnings=[]
         original_snapshot=tracemalloc.take_snapshot
         def snapshot():

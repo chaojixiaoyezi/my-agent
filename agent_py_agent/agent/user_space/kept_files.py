@@ -21,7 +21,7 @@ import stat as _stat_mod
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
@@ -1508,6 +1508,19 @@ def change_token(
             (resolved.family.name,),
         ).fetchone()
     return int(row[0]) if row is not None else 0
+
+
+def change_tokens(directories: Sequence[Path]) -> tuple[int, ...] | None:
+    """同一个库里几类记录的变更代数，一次查齐；有哪个目录还不归库管、或不在同一个库，返回 None。"""
+    refs = [active_dir(directory) for directory in directories]
+    if None in refs or len({(root, family.scope) for root, family in refs}) != 1:
+        return None
+    root, first = refs[0]
+    names = [family.name for _root, family in refs]
+    with _borrow_read_connection(root, first.scope) as conn:
+        found = dict(conn.execute(
+            f"SELECT family, changes FROM kept_families WHERE family IN ({','.join('?' * len(names))})", names).fetchall())
+    return tuple(int(found.get(name, 0)) for name in names)
 
 
 def _page_of_ref(

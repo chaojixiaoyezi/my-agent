@@ -1848,6 +1848,19 @@ def _fd_path(fd: int) -> str:
         return ""
 
 
+# 函数用途: 只凭路径认出数据库的句柄：日志、共享内存、代次锁，或登记在册的库本身；别的返回 None。
+def _database_handle_kind(path: str, db_paths) -> str | None:
+    if not path.startswith("/"):
+        return None
+    if path.endswith("-wal"):
+        return "sqlite_wal"
+    if path.endswith("-shm"):
+        return "sqlite_shm"
+    if path.endswith(".generation.lock"):
+        return "sqlite_guard"
+    return "sqlite_db" if path in db_paths else None
+
+
 # LLM: 诊断只读：逐个 fstat 本进程 FD 归类；常规文件按路径识别 SQLite 库/-wal/-shm/代次锁，管道与 socket 单列。
 #   每 FD 约十余微秒，只供低频清点和探针，不进热路径。S3-9：socket 只按 fstat 归类、不 dup 裸 FD 读对端
 #   （fstat 与 dup 之间 FD 可被关闭复用；对普通文件 dup 后 socket() 报 ENOTSOCK 会泄漏副本）；PG 连接数由
@@ -1859,7 +1872,15 @@ def _fd_breakdown(db_paths: set[str] | dict) -> dict[str, object]:
         return {"total": None}
     kinds: dict[str, int] = {}
     ordinary: Counter[str] = Counter()
+    linux = sys.platform == "linux"
     for fd in fds:
+        if linux and (kind := _database_handle_kind(name := _fd_path(fd), db_paths)):
+            # 内核给的名字已经说明它是数据库的哪一种句柄，不用再问它是不是普通文件
+            if kind == "sqlite_db":
+                ordinary[name] += 1
+            else:
+                kinds[kind] = kinds.get(kind, 0) + 1
+            continue
         try:
             mode = os.fstat(fd).st_mode
         except OSError:
@@ -1870,12 +1891,8 @@ def _fd_breakdown(db_paths: set[str] | dict) -> dict[str, object]:
             kind = "socket"
         elif stat.S_ISREG(mode):
             path = _fd_path(fd)
-            if path.endswith("-wal"):
-                kind = "sqlite_wal"
-            elif path.endswith("-shm"):
-                kind = "sqlite_shm"
-            elif path.endswith(".generation.lock"):
-                kind = "sqlite_guard"
+            if (known := _database_handle_kind(path, ())) is not None:
+                kind = known
             elif path and db_paths:
                 ordinary[path] += 1
                 continue

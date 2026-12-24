@@ -1762,13 +1762,8 @@ class RuntimeRepository(
         if automatic and revisit_at and current >= revisit_at:
             # 已见候选跨过原年龄门槛时重访；不是因为短页长度而每拍重置。
             after, revisit_at = (0.0, ""), 0.0
-        reader = RuntimeRepository(self.db_path, read_only=True)
-        with reader._runtime_connection() as conn:
-            conn.execute("BEGIN")
-            try:
-                rows = self._stale_runtime_rows(conn, after=after, limit=256 if automatic else 0)
-            finally:
-                conn.rollback()
+        with self._kept_read_connection() as conn:
+            rows = self._stale_runtime_rows(conn, after=after, limit=256 if automatic else 0)
         if rows:
             with self.transaction() as conn:
                 conn.execute("BEGIN IMMEDIATE")

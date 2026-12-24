@@ -48,7 +48,7 @@ def _new_process() -> None:
 
 def test_sigterm_still_stops_the_service_loop_after_identity_drifts(tmp_path, monkeypatch, fresh_host_cache):
     stop_path = tmp_path / "gateway.stop"
-    paths = SimpleNamespace(stop_request=stop_path)
+    paths = SimpleNamespace(root=tmp_path, stop_request=stop_path)
     startup = {"host_id": "host-at-startup", "pid": os.getpid(), "start_time": "started"}
     context = GatewayRunContext(agent=SimpleNamespace(), paths=paths, config_path=tmp_path / "config.yaml",
                                 process_identity=startup, process_started_at=1.0)

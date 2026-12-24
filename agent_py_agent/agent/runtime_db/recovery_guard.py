@@ -1424,6 +1424,7 @@ def parked_retirement_candidates(now, deadline):
         remaining = len(_PARKED)
     finally:
         _PARKED_LOCK.release()
+    asked: dict[str, bool] = {}  # 同一个库停着几条连接，这一片里只问一次
     for _ in range(remaining):
         if time.monotonic() >= deadline or not _PARKED_LOCK.acquire(blocking=False):
             return
@@ -1436,7 +1437,8 @@ def parked_retirement_candidates(now, deadline):
             _PARKED.move_to_end(key)
         finally:
             _PARKED_LOCK.release()
-        pending = runtime_db_recovery_pending(key[0])
+        if (pending := asked.get(key[0])) is None:
+            pending = asked[key[0]] = runtime_db_recovery_pending(key[0])
         claimed = False
         if ((pending or now - parked_since >= SQLITE_POOL_IDLE_TIMEOUT_SECONDS)
                 and time.monotonic() < deadline and _PARKED_LOCK.acquire(blocking=False)):

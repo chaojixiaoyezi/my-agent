@@ -1361,9 +1361,12 @@ def _gateway_context_process_identity(context: GatewayRunContext) -> dict[str, o
 
 
 # LLM: 停止和重启的请求都是往网关文件夹里放一个文件。文件夹自己的时间没变，里面就没有多出、换掉或拿走任何名字，不用再逐个去看。
-#   心跳每 2 秒换一次文件：同一个时间刻度里万一错过一次，下一次心跳就会让它重新看。请求文件还在时每一拍都看，到期、取消照旧。
+#   刚刚才变过的不算数：同一个时间刻度里还可能再放进一个文件，下一拍再看一次。请求文件还在时每一拍都看，到期、取消照旧。
 #   Windows 上的文件夹时间不可靠，每次都看。
 # 类用途: 主循环每一拍只看网关文件夹一眼，有请求文件时才去读它们。
+_FOLDER_TICK_SECONDS = 0.02  # measured: Linux 上文件夹的时间一格是 4 毫秒
+
+
 class _RequestFilesWatch:
     def __init__(self, paths: GatewayPaths) -> None:
         self._names = (paths.stop_request, restart_request_path(paths))
@@ -1375,7 +1378,8 @@ class _RequestFilesWatch:
         info = os.stat(self._names[0].parent)
         stamp = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
         if self._waiting or stamp != self._seen or os.name == "nt":
-            self._seen = stamp
+            settled = time.time_ns() - max(info.st_mtime_ns, info.st_ctime_ns) > _FOLDER_TICK_SECONDS * 1e9
+            self._seen = stamp if settled else None
             self._waiting = any(os.path.lexists(name) for name in self._names)
         return self._waiting
 

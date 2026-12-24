@@ -42,12 +42,13 @@ def service_loop(tmp_path, monkeypatch):
     clock = _Clock()
     monkeypatch.setattr(gateway_process, "time", clock)
     monkeypatch.setattr(gateway_process, "_gateway_context_process_identity", lambda context: {})
-    context = SimpleNamespace(config=None, paths=SimpleNamespace(stop_request=tmp_path / "no-stop"),
+    context = SimpleNamespace(config=None, paths=SimpleNamespace(root=tmp_path, stop_request=tmp_path / "no-stop"),
                               process_started_at=0)
 
     # 函数用途: 跑一次服务循环；每拍调用 on_tick(第几拍)，它返回非 None 时循环以该值结束。
     def run(on_tick):
         ticks = []
+        (tmp_path / "gateway_restart.request").write_text("{}", encoding="utf-8")  # 有请求在，每一拍都会去处理
 
         def drain(*_args):
             ticks.append(None)

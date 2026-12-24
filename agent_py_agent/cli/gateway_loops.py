@@ -1424,14 +1424,16 @@ class _DispatcherMaintenanceLanes:
             self._ready_backed_off = wait > steady
         return wait
 
+    def _recovery_directories(self, site):
+        paths = self._dispatcher.paths
+        return ((paths.terminal,) if site is _PROJECTION_SITE else
+                (paths.root / "input_receipts", paths.inbox, paths.processing, paths.terminal))
+
     def _recovery_idle_stamp(self, site):
         """只看固定目录的身份与代次，不开库，不枚举回执、请求或 owner。"""
-        paths = self._dispatcher.paths
         try:
-            directories = ((paths.terminal,) if site is _PROJECTION_SITE else
-                           (paths.root / "input_receipts", paths.inbox, paths.processing, paths.terminal))
             stamps = tuple(_ROWS_STAMP if _kept_in_rows(path) else _maintenance_directory_stamp(path)
-                           for path in directories)
+                           for path in self._recovery_directories(site))
             return None if None in stamps else stamps
         except (AttributeError, TypeError, ValueError):
             return None
@@ -1443,9 +1445,12 @@ class _DispatcherMaintenanceLanes:
             RecoveryPendingIndex,
             database_files_stamp,
         )
+        from ..agent.user_space import kept_files
 
         paths = self._dispatcher.paths
         try:
+            if (changes := kept_files.change_tokens(self._recovery_directories(site))) is not None:
+                return changes  # 别的进程写进来的行，也会让这几类记录的改动计数往前走
             databases = [RecoveryPendingIndex(paths.root).path]
             if site is _RECONCILE_SITE:
                 databases.append(_ledger(paths))
