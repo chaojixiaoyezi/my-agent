@@ -42,6 +42,15 @@ from agent_py_agent.agent.gateway_parts.request_ready_index import (
 )
 from agent_py_agent.agent.io import verified_read_cache
 from agent_py_agent.agent.settings.config import AgentConfig
+from agent_py_agent.agent.user_space import kept_files
+
+KEPT_VIEW = False
+
+
+@pytest.fixture(autouse=True)
+def _legacy_disk_layout():
+    with kept_files.writable_process_scope(False):
+        yield
 
 _OWNERS = ("local/main", "ou_feishu_syn_owner")
 
