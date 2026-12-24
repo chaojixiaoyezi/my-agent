@@ -27,7 +27,7 @@ def _indexes(tmp_path):
     assert oc._portable_discovery(aggregate)
     oc._seed_project_capacity(aggregate, own)
     manager = SimpleNamespace(
-        workspace=good, persistence=SimpleNamespace(run_index=own),
+        workspace=good, persistence=SimpleNamespace(run_index=own, open_subagent_stores=lambda: None),
         home_paths=SimpleNamespace(owner_workspace_dir=runtime.parent),
     )
     return manager, aggregate, legacy

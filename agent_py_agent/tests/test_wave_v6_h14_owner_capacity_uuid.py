@@ -31,7 +31,7 @@ from types import SimpleNamespace
 from agent_py_agent.agent.subagents.services.persistence import owner_capacity as oc
 workspace, owner = map(Path, sys.argv[1:])
 manager = SimpleNamespace(workspace=workspace, owner_workspace_dir=owner,
-                          persistence=SimpleNamespace(run_index=oc.SubagentRunIndex(workspace)))
+                          persistence=SimpleNamespace(run_index=oc.SubagentRunIndex(workspace), open_subagent_stores=lambda: None))
 tokens = {}
 for name in ("stable", "old-start", "old-current", "foreign"):
     decision = oc.reserve_owner_batch(manager, count=1, run_ids=[name], caps={"owner": 4}, now=1000)
