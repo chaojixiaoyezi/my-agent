@@ -432,12 +432,21 @@ def _intent_path(path):
 
 
 class SqliteWakeup:
-    """一次唤醒（一次请求、车道一拍、一步）。这期间核对过没被换掉的库记在 checked 里，不再核对第二遍。"""
+    """一次唤醒（一次请求、车道一拍、一步）。这期间同一个库文件只看一眼，再看就用这一眼的结果：
 
-    __slots__ = ("checked",)
+    checked 是核对过没被换掉、文件头完好的库；identities 是库文件和代次锁的身份；stamps 是库文件和日志的大小、时间。
+    等模型、等工具之前全部忘掉，等回来重新看。
+    """
+
+    __slots__ = ("checked", "identities", "stamps")
 
     def __init__(self):
-        self.checked = set()
+        self.checked, self.identities, self.stamps = set(), {}, {}
+
+    def forget(self):
+        self.checked.clear()
+        self.identities.clear()
+        self.stamps.clear()
 
 
 @contextmanager
@@ -975,6 +984,37 @@ def _parked_facts(path):
     return (db.st_dev, db.st_ino), (guard.st_dev, guard.st_ino)
 
 
+def _facts_this_wakeup(path):
+    """库文件和代次锁的身份，同一次唤醒里只看一眼；本进程发表过恢复意图以后重新看。"""
+    wakeup = _CONNECTIONS.wakeup
+    if wakeup is None:
+        return _parked_facts(path)
+    seen = wakeup.identities.get(path)
+    if seen is not None and seen[0] is _INTENT_REVISION and seen[2] is not None:
+        return seen[1:]
+    revision, facts = _INTENT_REVISION, _parked_facts(path)
+    if facts is not None:
+        wakeup.identities[path] = (revision, *facts)
+    return facts
+
+
+def file_identity_this_wakeup(path):
+    """库文件是哪一个（设备号、inode）；这次唤醒里已经看过就不再看。没有这个文件返回 None。"""
+    wakeup = _CONNECTIONS.wakeup
+    seen = None if wakeup is None else wakeup.identities.get(path)
+    if seen is not None and seen[0] is _INTENT_REVISION:
+        return seen[1]
+    revision = _INTENT_REVISION
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    identity = info.st_dev, info.st_ino
+    if wakeup is not None:
+        wakeup.identities[path] = (revision, identity, None)
+    return identity
+
+
 # LLM: T4-10：可停放打开在原生打开之前（代次门已持 SH）取一次身份，交给 mark_runtime_connection_shareable 比对；
 #   与 _parked_facts 同一判定，只做两次 lstat。
 # 函数用途: 返回库文件与代次锁的当前身份；任一缺失或不可读为 None。
@@ -1008,6 +1048,8 @@ def mark_runtime_connection_shareable(conn, key, opened_facts=None) -> bool:
     facts = _parked_facts(record["path"])
     if facts is None or facts != opened_facts:
         return False
+    if _CONNECTIONS.wakeup is not None:
+        _CONNECTIONS.wakeup.identities[record["path"]] = (_INTENT_REVISION, *facts)
     with _PARKED_LOCK:
         epoch = _parked_epoch_locked(record["path"])
     record.update(shared=key, facts=facts, epoch=epoch,
@@ -1082,7 +1124,7 @@ def _scrub_for_parking(conn, record) -> bool:
 def _parkable(record) -> bool:
     # 投影读有自己的读前、读后核验。刚验过的主库不在归还时重复取样。
     if not record["readonly"] and (runtime_db_recovery_pending(record["path"])
-                                   or _parked_facts(record["path"]) != record["facts"]):
+                                   or _facts_this_wakeup(record["path"]) != record["facts"]):
         return False
     return bool(record["capacity"].offer_cache())
 
@@ -1174,7 +1216,7 @@ def checkout_parked_runtime_connection(key, *, renew=True):
                 or (not record["readonly"] and runtime_db_recovery_pending(path))):
             _close_parked_quietly(record)
             continue
-        if not record["readonly"] and _parked_facts(path) != record["facts"]:
+        if not record["readonly"] and _facts_this_wakeup(path) != record["facts"]:
             _close_parked_quietly(record)
             retire_parked_runtime_connections(path)
             return None

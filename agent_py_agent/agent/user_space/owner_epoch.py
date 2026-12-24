@@ -8,7 +8,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from weakref import WeakValueDictionary
 
-from ..io.sqlite_scope import _file_identity
+from ..runtime_db.recovery_guard import file_identity_this_wakeup
 
 _ACTIVATION_LOCK = threading.Lock()
 _ACTIVATION_PATH_LOCKS: WeakValueDictionary = WeakValueDictionary()
@@ -65,10 +65,10 @@ def ensure_process_owner_epoch_activated(repo) -> int:
     with path_lock:
         with _ACTIVATION_LOCK:
             cached = _ACTIVATED.get(key)
-        if cached is not None and cached[0] == _file_identity(path) and read_owner_epoch(repo) != 0:
+        if cached is not None and cached[0] == file_identity_this_wakeup(path) and read_owner_epoch(repo) != 0:
             return cached[1]
         value = activate_owner_epoch(repo, minimum=cached[1] if cached else 0)
-        identity = _file_identity(path)
+        identity = file_identity_this_wakeup(path)
         with _ACTIVATION_LOCK:
             _ACTIVATED[key] = (identity, value)
         return value

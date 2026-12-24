@@ -59,6 +59,8 @@ from .recovery_guard import (
     _runtime_sqlite_error_details,
     classify_sqlite_operational_error,
     close_runtime_connection,
+    current_sqlite_wakeup,
+    file_identity_this_wakeup,
     guarded_runtime_connect,
     mark_runtime_connection_idle,
     model_read_timeout_ms,
@@ -1723,7 +1725,12 @@ class RuntimeSchemaMixin:
         salvage_key = ("runtime_salvage_clear", Path(os.path.abspath(self.db_path))) if scope is not None else None
         if scope is not None and salvage_key in scope.directories and not runtime_db_recovery_pending(self.db_path):
             return
-        if not (os.path.lexists(f"{self.db_path}{SALVAGE_REQUEST_SUFFIX}") or runtime_db_recovery_pending(self.db_path)):
+        wakeup, asked = current_sqlite_wakeup(), ("salvage", self.db_path)
+        requested = ((wakeup is None or asked not in wakeup.checked)
+                     and os.path.lexists(f"{self.db_path}{SALVAGE_REQUEST_SUFFIX}"))
+        if not (requested or runtime_db_recovery_pending(self.db_path)):
+            if wakeup is not None:
+                wakeup.checked.add(asked)
             if scope is not None:
                 scope.remember_directory(salvage_key, True)
             return
@@ -1982,7 +1989,7 @@ class RuntimeSchemaMixin:
             return
         if not self.read_only:
             self._heal_runtime_db_before_open()
-        identity = runtime_db_identity(self.db_path)
+        identity = file_identity_this_wakeup(self.db_path)
         try:
             if self.read_only:
                 from ..io.readonly_sqlite import readonly_sqlite_connection
@@ -2036,7 +2043,7 @@ class RuntimeSchemaMixin:
             identity = cached_identity
         else:
             self._heal_runtime_db_before_open()
-            identity = runtime_db_identity(self.db_path)
+            identity = file_identity_this_wakeup(self.db_path)
             if identity is not None:
                 scope.remember_directory(verified_key, identity)
         try:

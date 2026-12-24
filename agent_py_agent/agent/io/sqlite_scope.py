@@ -23,7 +23,9 @@ from ..runtime_db.recovery_guard import (
     checkout_parked_runtime_connection,
     close_runtime_connection,
     connect_projection_reader,
+    current_sqlite_wakeup,
     discard_projection_reader,
+    file_identity_this_wakeup,
     guarded_runtime_connect,
     long_sqlite_request,
     mark_runtime_connection_idle,
@@ -252,16 +254,6 @@ def sqlite_connection_factory() -> type[sqlite3.Connection]:
     return TrackedSQLiteConnection if scope is not None and _scope_owned(scope) else sqlite3.Connection
 
 
-# LLM: 每次借用前从文件系统读取身份，文件不见/不可读不能当作旧连接仍可用；不缓存 stat 结果。
-# 函数用途: 取得库文件的设备号和 inode，供替换/清理后的连接失效判定。
-def _file_identity(path: Path) -> tuple[int, int] | None:
-    try:
-        stat = path.stat()
-        return stat.st_dev, stat.st_ino
-    except OSError:
-        return None
-
-
 # LLM: 单项退役的普通 close 错误继续沿旧语义忽略；中断向上传播，全 scope 关闭另行收集全部 BaseException。
 # 函数用途: 安全尝试关闭已退役的连接。
 def _close_connection(conn: sqlite3.Connection) -> None:
@@ -308,6 +300,9 @@ def evict_idle_scope_connection(path: Path | None) -> bool:
 #   S3-11a：可停放的闲置项交回跨线程停放栈（别的线程可借、受压时最先回收），其余照旧物理关闭。
 # 函数用途: 长等待前把本线程作用域缓存的空闲连接停放或还给进程额度，返回摘下的条数。
 def release_idle_scope_connections() -> int:
+    wakeup = current_sqlite_wakeup()
+    if wakeup is not None:
+        wakeup.forget()  # 等待可能很长，回来以后库文件要重新看
     scope = _SQLITE_ACTIVE_SCOPE.get()
     if scope is None or not _scope_owned(scope):
         return 0
@@ -336,9 +331,10 @@ def _park_entry(scope: _ConnectionScope, key: _ScopeKey) -> None:
         pass
 
 
+# 函数用途: 取得库文件的设备号和 inode，供替换、清理后的连接失效判定；文件不见或不可读不能当作旧连接仍可用。
 def _scope_identity(key: _ScopeKey) -> tuple | None:
     if not isinstance(key, _BudgetedKey):
-        return _file_identity(key[2])
+        return file_identity_this_wakeup(key[2])
     try:
         root, db = key.path.parent.lstat(), key.path.lstat()
     except OSError:
@@ -892,6 +888,9 @@ def _shared_connector(path: Path, read_only: bool, tag, connect: Callable[[], sq
 def _parked_header_intact(path: Path, *, near: int | None = None) -> bool:
     from .sqlite_probe import _opened_sqlite_header
 
+    wakeup, seen = current_sqlite_wakeup(), ("header", path)
+    if wakeup is not None and seen in wakeup.checked:
+        return True
     try:
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
@@ -905,7 +904,10 @@ def _parked_header_intact(path: Path, *, near: int | None = None) -> bool:
             header = _opened_sqlite_header(path, near=near)
     except OSError:
         return False
-    return header[:16] == b'SQLite format 3\0'
+    intact = header[:16] == b'SQLite format 3\0'
+    if intact and wakeup is not None:
+        wakeup.checked.add(seen)
+    return intact
 
 
 # LLM: T4-10/T4-11：借用方判定本次借用失败（prepare 失败、借用后发现库已被替换）时调用。可跟踪连接记一次租期错误：

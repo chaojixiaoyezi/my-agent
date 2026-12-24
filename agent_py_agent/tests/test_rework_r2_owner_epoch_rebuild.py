@@ -11,7 +11,9 @@ from agent_py_agent.agent.gateway_parts import request_worker as worker
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensure_gateway_folders
 from agent_py_agent.agent.gateway_parts.request_client import GatewayAskParams, submit_gateway_ask
-from agent_py_agent.agent.io.sqlite_scope import _file_identity
+from agent_py_agent.agent.runtime_db.recovery_guard import (
+    file_identity_this_wakeup as _file_identity,
+)
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.user_space import owner_epoch as epoch
 
@@ -90,7 +92,7 @@ def test_real_queue_claim_finishes_with_epochs_one_two_two(gateway, repo, tmp_pa
     identity = _file_identity(repo.db_path)
     if reuse_identity:
         # 确定性模拟文件系统复用 inode；DB、schema 自愈、epoch 与 queue/claim 均是真实的。
-        monkeypatch.setattr(epoch, "_file_identity", lambda _path: identity, raising=False)
+        monkeypatch.setattr(epoch, "file_identity_this_wakeup", lambda _path: identity)
     assert _process_and_assert_terminal(gateway) == 1
     original_repository = gateway.agent.subagents.runtime_db
     _delete_owner_and_rematerialize_parent(repo, tmp_path)

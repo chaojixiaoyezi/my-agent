@@ -144,6 +144,7 @@ from .recovery_guard import (
     RUNTIME_WRITE_BUSY_TIMEOUT_MS,
     RUNTIME_WRITE_RETRY_BUDGET_SECONDS,
     classify_sqlite_operational_error,
+    file_identity_this_wakeup,
     retry_transient_sqlite_busy,
     sqlite_attempt_busy_timeout,
 )
@@ -998,7 +999,7 @@ class RuntimeRepository(
                 conn.commit()
             return
         self._heal_runtime_db_before_open()
-        identity = runtime_db_identity(self.db_path)
+        identity = file_identity_this_wakeup(self.db_path)
         try:
             with kept_files.registered_transaction(self.db_path) as register, self._transaction_connection(identity) as conn:
                 if not self.read_only:

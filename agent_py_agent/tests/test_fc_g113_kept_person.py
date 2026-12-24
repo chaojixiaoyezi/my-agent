@@ -515,23 +515,23 @@ def test_file_call_budget_durability_and_samples_zero_sidecars(tmp_path, monkeyp
                     repeat_read_calls = list(calls)
                     assert len(repeat_read_calls) == 0, repeat_read_calls
 
-                    # 同一回合里第二次写：仅 1 次 lstat 核对 runtime.db 身份，不再重复 stat/stat
+                    # 同一回合里第二次写：库文件这一回合已经看过，不再看
                     calls.clear()
                     kept_files.write(cal_path, json.dumps({
                         "schema": "owner_context_calibration.v1",
                         "entries": {"tok-key": {"raw_estimated_tokens": 12_000, "provider_input_tokens": 9_000, "observed_at": 3.0}},
                     }).encode("utf-8"), durable=False)
                     write_calls = list(calls)
-                    assert write_calls == ["lstat"], " ".join(write_calls)
+                    assert write_calls == [], " ".join(write_calls)
 
-                    # 走 json_io 完整锁与原子写入口的同回合后续写同样只有 1 次 lstat
+                    # 走 json_io 完整锁与原子写入口的同回合后续写同样不再看
                     calls.clear()
                     write_private_json_file_atomic(cal_path, {
                         "schema": "owner_context_calibration.v1",
                         "entries": {"tok-key": {"raw_estimated_tokens": 14_000, "provider_input_tokens": 10_500, "observed_at": 4.0}},
                     }, durable=False)
                     json_io_write_calls = list(calls)
-                    assert json_io_write_calls == ["lstat"], " ".join(json_io_write_calls)
+                    assert json_io_write_calls == [], " ".join(json_io_write_calls)
 
             # 新一轮（新 sqlite_connection_scope，回合本来已持有着 runtime.db 连接）：首次读 <= 2 次，第二次读 0 次
             turn_repo = RuntimeRepository(owner / "runtime.db")
