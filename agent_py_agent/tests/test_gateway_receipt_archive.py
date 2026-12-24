@@ -24,6 +24,13 @@ from agent_py_agent.agent.gateway_parts.recovery import (
     mark_gateway_terminal_projection_complete,
 )
 from agent_py_agent.agent.gateway_parts.request_client import GatewayAskExecutionOptions
+from agent_py_agent.agent.user_space import kept_files
+
+
+@pytest.fixture(autouse=True)
+def _legacy_disk_layout():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 # LLM: 缺失API是明确功能红测，不通过ImportError掩盖无效夹具。
@@ -1749,6 +1756,8 @@ def test_receipt_archive_permission_error_distinguishes_selected_leaf(tmp_path, 
 
             def deny_open(name, flags, *args, dir_fd=None, **kwargs):
                 if name == denied_name and dir_fd is not None:
+                    raise PermissionError(errno.EACCES, 'denied archive path', name)
+                if operation == 'directory_open' and dir_fd is None and os.fspath(name) == str(segment.parent):
                     raise PermissionError(errno.EACCES, 'denied archive path', name)
                 return real_open(name, flags, *args, dir_fd=dir_fd, **kwargs)
 

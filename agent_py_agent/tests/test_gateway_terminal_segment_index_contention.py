@@ -34,6 +34,7 @@ from agent_py_agent.agent.io.readonly_sqlite import (
     readonly_sqlite_connection,
 )
 from agent_py_agent.agent.io.sqlite_pool import SQLITE_READ_CAPACITY_REASONS
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.test_stage12_gateway_loose_file_packing import (
     _NOW,
     _finish,
@@ -51,15 +52,16 @@ _PHASES = ("reserve", "submit", "acknowledge", "task_promotion", "tool_wait_inpu
 
 @pytest.fixture(params=["local/main", "providers/feishu/users/segbusy-user"])
 def paths(tmp_path, request):
-    root = tmp_path / "owners" / request.param / "workspace/runtime/services/gateway"
-    root.mkdir(parents=True, mode=0o700)
-    paths = gateway_paths_from_root(root)
-    _sweep(paths, _NOW)
-    return paths
+    with kept_files.writable_process_scope(False):
+        root = tmp_path / "owners" / request.param / "workspace/runtime/services/gateway"
+        root.mkdir(parents=True, mode=0o700)
+        paths = gateway_paths_from_root(root)
+        _sweep(paths, _NOW)
+        yield paths
 
 
 def _index(paths) -> Path:
-    return paths.root / "archive" / "terminal-segments.sqlite3"
+    return kept_files.db_path_for_root(paths.root, "gateway")
 
 
 def _claims(paths, count, prefix="turn"):
@@ -74,16 +76,19 @@ def _claims(paths, count, prefix="turn"):
 
 
 class _CommitLock:
-    """像打包提交那样在回滚日志库上持 RESERVED→EXCLUSIVE 写锁，直到 release。"""
+    """像打包提交那样在索引库上持 EXCLUSIVE 写锁（WAL 模式下需 locking_mode=EXCLUSIVE 阻塞读者），直到 release。"""
 
     def __init__(self, index: Path):
         self.db = sqlite3.connect(index, isolation_level=None, timeout=5)
+        self.db.execute("PRAGMA locking_mode=EXCLUSIVE")
         self.db.execute("BEGIN EXCLUSIVE")
-        # 真改一页，留下与提交期间相同的 -journal 侧车。
-        self.db.execute("UPDATE policy SET period=period WHERE id=1")
+        # 真改一页，持 EXCLUSIVE 锁模拟提交临界区。
+        self.db.execute("UPDATE gw_seg_policy SET period=period WHERE id=1")
 
     def release(self):
         self.db.execute("COMMIT")
+        self.db.execute("PRAGMA locking_mode=NORMAL")
+        self.db.execute("SELECT 1 FROM gw_seg_policy LIMIT 1").fetchone()
         self.db.close()
 
 
@@ -228,14 +233,16 @@ def test_reader_waits_out_a_full_connection_budget(paths):
     # 连接池单轮等候上限 0.5 秒；这里 0.7 秒后才归还，仍在 1 秒读窗口内。
     threading.Timer(0.7, release.set).start()
     started = time.monotonic()
-    raw = segments.lookup_gateway_terminal_segment(paths, "requests/terminal", "packed.json")
+    with segments._archive_index_connection(_index(paths), readonly_sqlite_connection) as db:
+        row = db.execute(segments._ROW, ("requests/terminal", "packed.json")).fetchone()
+    raw = segments._read_row(paths, row, "requests/terminal/packed.json")
     assert raw == expected["requests/terminal/packed.json"] and time.monotonic() - started >= 0.5
     holder.join(10)
 
 
 def test_only_capacity_refusals_retry_and_the_window_still_bounds_them(paths, monkeypatch):
     expected = _finish(paths, "packed", new=True)["requests/terminal/packed.json"]
-    real, calls = segments.readonly_sqlite_connection, []
+    real, calls = readonly_sqlite_connection, []
 
     def refusing(reason, count):
         def connect(path, **options):
@@ -245,22 +252,21 @@ def test_only_capacity_refusals_retry_and_the_window_still_bounds_them(paths, mo
             return real(path, **options)
         return connect
 
-    def lookup():
-        return segments.lookup_gateway_terminal_segment(paths, "requests/terminal", "packed.json")
+    def lookup(connect):
+        with segments._archive_index_connection(_index(paths), connect) as db:
+            row = db.execute(segments._ROW, ("requests/terminal", "packed.json")).fetchone()
+        return segments._read_row(paths, row, "requests/terminal/packed.json")
 
-    monkeypatch.setattr(segments, "readonly_sqlite_connection", refusing("sqlite_connection_capacity_database", 2))
-    assert lookup() == expected and len(calls) == 3
+    assert lookup(refusing("sqlite_connection_capacity_database", 2)) == expected and len(calls) == 3
     calls.clear()
-    monkeypatch.setattr(segments, "readonly_sqlite_connection", refusing("projection_path_unverified", 1))
     with pytest.raises(ProjectionReadUnavailableError):
-        lookup()
+        lookup(refusing("projection_path_unverified", 1))
     assert len(calls) == 1
     calls.clear()
     monkeypatch.setattr(segments, "_ARCHIVE_INDEX_LOCK_WAIT_SECONDS", 0.1)
-    monkeypatch.setattr(segments, "readonly_sqlite_connection", refusing("sqlite_connection_capacity_database", 10**6))
     started = time.monotonic()
     with pytest.raises(ProjectionReadUnavailableError):
-        lookup()
+        lookup(refusing("sqlite_connection_capacity_database", 10**6))
     assert time.monotonic() - started < 5 and 1 < len(calls) < 100
 
 
@@ -312,7 +318,7 @@ def test_concurrent_packing_and_26_hot_path_readers(paths, record_property):
     assert not _hot_files(paths)
     with closing(sqlite3.connect(_index(paths))) as db:
         assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-        assert db.execute("SELECT count(*) FROM files WHERE name LIKE 'live-%'").fetchone() == (3 * 20,)
+        assert db.execute("SELECT count(*) FROM gw_seg_files WHERE name LIKE 'live-%'").fetchone() == (3 * 20,)
 
 
 def test_unknown_error_logs_full_traceback(tmp_path, monkeypatch, caplog):
