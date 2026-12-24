@@ -462,7 +462,19 @@ def _open_readonly_probe_conn(probe: _ReadonlyProbeState) -> sqlite3.Connection 
     probe.db_identity = (int(info.st_dev), int(info.st_ino))
     try:
         if probe.scope == "gateway":
-            probe.conn = probe.stack.enter_context(_borrow_gateway_connection(probe.db_path, initialize=False))
+            wal_exists = os.path.exists(f"{probe.db_path}-wal")
+            uri = Path(os.path.abspath(probe.db_path)).as_uri() + ("?mode=ro" if wal_exists else "?mode=ro&immutable=1")
+            conn = open_budgeted_sqlite(
+                probe.db_path,
+                uri,
+                uri=True,
+                timeout=_GATEWAY_SQLITE_TIMEOUT_SECONDS,
+                isolation_level=None,
+                check_same_thread=False,
+            )
+            conn.execute("PRAGMA query_only=ON")
+            probe.stack.callback(conn.close)
+            probe.conn = conn
         else:
             repo = _user_repo(probe.root, writable=False)
             probe.conn = probe.stack.enter_context(repo._runtime_connection(deadline=probe.deadline))

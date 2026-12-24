@@ -504,30 +504,31 @@ class _StatusRequestCounts(ReadView):
 
     def stamp(self):
         folders = (self.paths.inbox, self.paths.processing)
-        refs = tuple(kept_files.active_dir(folder) for folder in folders)
-        # 同一次状态页采样的一对已迁移目录；同库同一 SELECT，不把版本或连接留到页后复查。
-        if all(ref is not None and ref[0] == self.paths.root and ref[1].scope == "gateway" for ref in refs):
-            names = tuple(ref[1].name for ref in refs)
-            with kept_files.read_connection(self.paths.root, scope="gateway") as conn:
-                versions = dict(conn.execute(
-                    "SELECT family,changes FROM kept_families WHERE enabled=1 AND family IN (?,?)", names,
-                ))
-            if all(name in versions for name in names):
-                return tuple(("kept", int(versions[name])) for name in names)
-        marks = []
-        for folder, ref in zip(folders, refs, strict=True):
-            if ref is not None:
-                token = kept_files.change_token(folder)
-                if token is not None:
-                    marks.append(("kept", token))
-                    continue
-            try:
-                info = folder.stat()
-            except OSError:
-                marks.append(None)
-            else:
-                marks.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
-        return tuple(marks)
+        with kept_files.readonly_probe_scope(self.paths.root, scope="gateway"):
+            refs = tuple(kept_files.active_dir(folder) for folder in folders)
+            # 同一次状态页采样的一对已迁移目录；同库同一 SELECT，不把版本或连接留到页后复查。
+            if all(ref is not None and ref[0] == self.paths.root and ref[1].scope == "gateway" for ref in refs):
+                names = tuple(ref[1].name for ref in refs)
+                with kept_files.read_connection(self.paths.root, scope="gateway") as conn:
+                    versions = dict(conn.execute(
+                        "SELECT family,changes FROM kept_families WHERE enabled=1 AND family IN (?,?)", names,
+                    ))
+                if all(name in versions for name in names):
+                    return tuple(("kept", int(versions[name])) for name in names)
+            marks = []
+            for folder, ref in zip(folders, refs, strict=True):
+                if ref is not None:
+                    token = kept_files.change_token(folder)
+                    if token is not None:
+                        marks.append(("kept", token))
+                        continue
+                try:
+                    info = folder.stat()
+                except OSError:
+                    marks.append(None)
+                else:
+                    marks.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+            return tuple(marks)
 
     def close(self):
         # 迭代器只归工位或停泊槽之一；关闭绝不与 next() 争用同一个描述符。
@@ -607,10 +608,11 @@ class _StatusRequestCounts(ReadView):
             previous = self._totals.get(folder)
             if previous is not None and previous[0] == key:
                 return previous[1]
-            if kept_files.active_dir(folder) is not None:
-                count = kept_files.count_dir(folder, "*.json")
-                self._totals[folder] = (key, count)
-                return count
+            with kept_files.readonly_probe_scope(self.paths.root, scope="gateway"):
+                if kept_files.active_dir(folder) is not None:
+                    count = kept_files.count_dir(folder, "*.json")
+                    self._totals[folder] = (key, count)
+                    return count
             if cursor is not None and cursor[0] != key:
                 cursor[2].close()
                 cursor = None
