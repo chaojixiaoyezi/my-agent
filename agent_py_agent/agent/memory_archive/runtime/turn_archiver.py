@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from ..models import RawMemoryEvent, utc_now_iso
-from ..storage import append_raw_event
+from ..storage import append_raw_events
 from ..tokens import estimate_tokens
 from .event_builders import (
     EventIdentity,
@@ -239,7 +239,7 @@ def archive_run_turn(
         ),
     )
 
-    paths = _append_events(root, events)
+    paths = append_raw_events(root, events)
     token_estimate = _turn_token_estimate(ctx, normalized_tool_calls)
 
     return ArchiveRunTurnResult(
@@ -250,15 +250,6 @@ def archive_run_turn(
         content_hashes=tuple(event.content_hash for event in events),
         events=tuple(events),
     )
-
-
-def _append_events(root: str | Path, events: list[RawMemoryEvent]) -> list[Path]:
-    paths: list[Path] = []
-    for event in events:
-        path = append_raw_event(root, event)
-        if path not in paths:
-            paths.append(path)
-    return paths
 
 
 def _turn_token_estimate(ctx: ArchiveTurnContext, tool_calls: list[dict[str, Any]]) -> int:

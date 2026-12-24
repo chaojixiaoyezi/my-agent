@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -121,6 +122,20 @@ def test_append_raw_event_readback_failure_is_reported(monkeypatch, tmp_path):
 
     with pytest.raises(archive_storage.MemoryArchiveError, match="readback payload mismatch"):
         archive_storage.append_raw_event(tmp_path, _demo_raw_event())
+
+
+def test_the_records_of_one_turn_are_written_and_read_back_together(tmp_path, monkeypatch):
+    events = [replace(_demo_raw_event(), event_id="turn-user"), replace(_demo_raw_event(), event_id="turn-agent"),
+              replace(_demo_raw_event(), event_id="next-day", created_at="2026-05-01T00:00:01+00:00")]
+    opened, real_open = [], Path.open
+    monkeypatch.setattr(Path, "open", lambda self, *a, **k: (opened.append(self.name), real_open(self, *a, **k))[1])
+
+    paths = archive_storage.append_raw_events(tmp_path, events)
+
+    assert [path.name for path in paths] == ["2026-04-30.jsonl", "2026-05-01.jsonl"]
+    assert [json.loads(line)["event_id"] for path in paths for line in path.read_text(encoding="utf-8").splitlines()] == [
+        "turn-user", "turn-agent", "next-day"]
+    assert [name for name in opened if name == "2026-04-30.jsonl"].count("2026-04-30.jsonl") == 2, "回读一次，断言自己读一次"
 
 
 def test_token_estimate_handles_mixed_language_and_tool_payload():

@@ -16,7 +16,7 @@ from agent_py_agent.agent.common.json_io import (
 from agent_py_agent.agent.gateway_parts.gateway_history_index import GatewayHistoryIndex, _Append
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.local_storage.store import LocalStore
-from agent_py_agent.agent.memory_archive.storage import _read_tail_jsonl_text, _verify_record_exists
+from agent_py_agent.agent.memory_archive.storage import _read_tail_jsonl_text, _verify_records_exist
 from agent_py_agent.agent.observability import task_call_retention as pack
 from agent_py_agent.agent.observability.task_call_inspector import TaskCallInspector
 from agent_py_agent.agent.observability.telemetry_ledger import _lock
@@ -75,12 +75,12 @@ def test_archive_verification_reads_next_writers_full_record(tmp_path):
     later = {"event_id": "b", "text": "后写", "part": [17, 23]}
     with sqlite_wakeup():
         append_private_jsonl_records(path, [first])
-        _verify_record_exists(path, key="event_id", value="a", expected=first)
+        _verify_records_exist(path, [first], key="event_id")
     with sqlite_wakeup():
         append_private_jsonl_records(path, [later])
     with sqlite_wakeup():
-        _verify_record_exists(path, key="event_id", value="b", expected=later)
-        _verify_record_exists(path, key="event_id", value="a", expected=first)
+        _verify_records_exist(path, [later], key="event_id")
+        _verify_records_exist(path, [first], key="event_id")
 
 
 def test_gateway_compat_offset_queries_file_size_once(tmp_path):

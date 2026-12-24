@@ -87,35 +87,24 @@ def filter_raw_event_for_level(payload: dict[str, Any], level: int) -> dict[str,
     return result
 
 
-def _append_verified_jsonl_record(
-    path: Path,
-    record: dict[str, Any],
-    *,
-    key: str,
-    value: str,
-) -> None:
-    """在同一把 path 锁内追加单条私有 JSONL 记录并执行有界尾部回读核验。"""
+def _append_verified_jsonl_records(path: Path, records: list[dict[str, Any]], *, key: str) -> None:
+    """在同一把 path 锁内一次追加几条私有 JSONL 记录，再读一次尾部，逐条核对都写进去了。"""
 
     ensure_private_dir(path.parent)
     if append_private_jsonl_records is _default_append_private_jsonl_records:
         with locked_json_path(path):
-            append_private_jsonl_records_unlocked(path, [record], sort_keys=True)
-            _verify_record_exists(path, key=key, value=value, expected=record)
+            append_private_jsonl_records_unlocked(path, records, sort_keys=True)
+            _verify_records_exist(path, records, key=key)
         return
-    append_private_jsonl_records(path, [record], sort_keys=True)
+    append_private_jsonl_records(path, records, sort_keys=True)
     with locked_json_path(path):
-        _verify_record_exists(path, key=key, value=value, expected=record)
+        _verify_records_exist(path, records, key=key)
 
 
 def append_snapshot(root: str | Path, snapshot: CompressionSnapshot) -> Path:
 
     path = snapshot_path_for(root, snapshot.created_at)
-    _append_verified_jsonl_record(
-        path,
-        snapshot.to_dict(),
-        key="snapshot_id",
-        value=snapshot.snapshot_id,
-    )
+    _append_verified_jsonl_records(path, [snapshot.to_dict()], key="snapshot_id")
     return path
 
 
@@ -130,37 +119,40 @@ def write_compression_snapshot_file(root: str | Path, snapshot: CompressionSnaps
 
 def append_raw_event(root: str | Path, event: RawMemoryEvent) -> Path:
 
-    path = raw_event_path_for(root, event.created_at)
-    record = filter_raw_event_for_level(event.to_dict(), event.archive_level)
-    _append_verified_jsonl_record(
-        path,
-        record,
-        key="event_id",
-        value=event.event_id,
-    )
-    return path
+    return append_raw_events(root, [event])[0]
+
+
+# 函数用途: 把一轮里的几条审计记录写进各自那天的文件，同一天的一次写完；返回写过的文件，先后不变、不重复。
+def append_raw_events(root: str | Path, events: list[RawMemoryEvent]) -> list[Path]:
+    days: dict[Path, list[dict[str, Any]]] = {}
+    for event in events:
+        record = filter_raw_event_for_level(event.to_dict(), event.archive_level)
+        days.setdefault(raw_event_path_for(root, event.created_at), []).append(record)
+    for path, records in days.items():
+        _append_verified_jsonl_records(path, records, key="event_id")
+    return list(days)
 
 
 # LLM: JSONL 审计与快照尾部回读只验证刚追加的记录；从文件末尾有界切片回扫，不再回退整文件全量读取，保持完整相等校验与 LF 切分语义。
 # 函数用途: 从末尾倒序核对刚写入的 JSONL 记录已完整落盘，避免每次追加都把整日大文件全量读入内存。
-def _verify_record_exists(path: Path, *, key: str, value: str, expected: dict[str, Any]) -> None:
-    """Read a JSONL file backwards and confirm the just-written record is present.
+def _verify_records_exist(path: Path, records: list[dict[str, Any]], *, key: str) -> None:
+    """Read a JSONL file backwards once and confirm every just-written record is present.
 
     顺序必须是"先按 LF 切记录、再倒序"：把 reversed 结果交给 jsonl_lines 会得到
     'reversed' object has no attribute 'split'，真机上表现为子代理 runner 直接 FAILED。
     """
 
-    normalized_expected = _normalized_json(expected)
-    min_tail_bytes = max(256 * 1024, len(normalized_expected.encode("utf-8")) * 2 + 4096)
+    expected = [(str(record.get(key) or ""), _normalized_json(record)) for record in records]
+    min_tail_bytes = max(256 * 1024, sum(len(text.encode("utf-8")) for _value, text in expected) * 2 + 4096)
     tail_text = _read_tail_jsonl_text(path, min_bytes=min_tail_bytes)
-    if tail_text is not None and _scan_verified_jsonl_lines(
-        tail_text,
-        key=key,
-        value=value,
-        normalized_expected=normalized_expected,
-    ):
-        return
-    raise MemoryArchiveError(f"readback failed for {key}={value} in {path}")
+    for value, normalized in expected:
+        if tail_text is None or not _scan_verified_jsonl_lines(
+            tail_text,
+            key=key,
+            value=value,
+            normalized_expected=normalized,
+        ):
+            raise MemoryArchiveError(f"readback failed for {key}={value} in {path}")
 
 
 # LLM: 从文件尾部有界切片读取；仅当 start > 0 时丢弃首段残行并保证切在物理 LF 之后（不破坏多字节 UTF-8），

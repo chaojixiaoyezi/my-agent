@@ -25,7 +25,7 @@ from agent_py_agent.agent.memory_archive.models import CompressionSnapshot, RawM
 from agent_py_agent.agent.memory_archive.storage import (
     MemoryArchiveError,
     _read_tail_jsonl_text,
-    _verify_record_exists,
+    _verify_records_exist,
     append_raw_event,
     append_snapshot,
     raw_event_path_for,
@@ -375,13 +375,13 @@ def test_nw09_tail_read_failure_raises_without_full_read_fallback(
     target.write_bytes(b"")
     assert _read_tail_jsonl_text(target, min_bytes=4096) is None
     with pytest.raises(MemoryArchiveError, match="readback failed"):
-        _verify_record_exists(target, key="event_id", value="missing", expected={"event_id": "missing"})
+        _verify_records_exist(target, [{"event_id": "missing"}], key="event_id")
 
     # 非法 UTF-8 尾窗拒绝返回文本并直接报错。
     target.write_bytes(b"\xff\xfe\xfd\n")
     assert _read_tail_jsonl_text(target, min_bytes=4096) is None
     with pytest.raises(MemoryArchiveError, match="readback failed"):
-        _verify_record_exists(target, key="event_id", value="bad-utf8", expected={"event_id": "bad-utf8"})
+        _verify_records_exist(target, [{"event_id": "bad-utf8"}], key="event_id")
 
     # 尾窗打开遇 OSError 时直接失败，绝不回落全量读取。
     sample = {"event_id": "evt-io"}
@@ -396,12 +396,12 @@ def test_nw09_tail_read_failure_raises_without_full_read_fallback(
     monkeypatch.setattr(Path, "open", _failing_rb)
     assert _read_tail_jsonl_text(target, min_bytes=4096) is None
     with pytest.raises(MemoryArchiveError, match="readback failed"):
-        _verify_record_exists(target, key="event_id", value="evt-io", expected=sample)
+        _verify_records_exist(target, [sample], key="event_id")
 
     # 与同锁交互验证：locked_json_path 内连续写+回读期间，真实锁串行保护。
     with locked_json_path(target):
         monkeypatch.setattr(Path, "open", real_open)
-        _verify_record_exists(target, key="event_id", value="evt-io", expected=sample)
+        _verify_records_exist(target, [sample], key="event_id")
 
 
 def test_nw10_text_vector_cache_caches_corrupt_stamp_and_retries_only_on_oserror(

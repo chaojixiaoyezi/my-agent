@@ -2018,12 +2018,7 @@ def test_memory_archive_jsonl_readers_handle_unicode_separators(tmp_path) -> Non
     assert [row.get("event_id") for row in rows] == ["e1", "e2"]
     assert rows[0]["content"] == tricky
 
-    storage._verify_record_exists(
-        path,
-        key="event_id",
-        value="e1",
-        expected={"event_id": "e1", "content": tricky},
-    )
+    storage._verify_records_exist(path, [{"event_id": "e1", "content": tricky}], key="event_id")
 
 
 # LLM: 真实ThreadStore/JSON文件，spy只记录线程reader调用并透传；不初始化额外缓存或修改产品权限。
