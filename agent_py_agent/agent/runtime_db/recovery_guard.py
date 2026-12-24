@@ -1007,7 +1007,7 @@ def file_identity_this_wakeup(path):
     revision = _INTENT_REVISION
     try:
         info = os.lstat(path)
-    except OSError:
+    except OSError:  # keep: 看不到库文件就当作换了库，旧连接作废，重新打开时会报出真正的错误
         return None
     identity = info.st_dev, info.st_ino
     if wakeup is not None:
