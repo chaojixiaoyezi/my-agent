@@ -355,23 +355,26 @@ def _stat_db_identity(db_path: Path) -> tuple[int, int] | None:
     return int(info.st_dev), int(info.st_ino)
 
 
-def _verify_gateway_db_identity(root: Path) -> None:
-    """每次外部唤醒核对一次网关库 (dev, ino)；被换库/回退替换时关旧连接并清启用缓存。"""
+def _verify_gateway_db_identity(root: Path) -> bool:
+    """每次拿连接之前核对网关库 (dev, ino)，同一次唤醒一次；被换掉时关旧连接、忘掉"哪些类已启用"，返回 True。
+
+    只问"这一类启用了没有"的不核对：启用是单向的，库真被换掉时，接下来的读写在这里就会发现。"""
     db_path = db_path_for_root(root, "gateway")
     db_key = str(db_path)
     if db_key in _LOCAL.conns:
-        return
+        return False
     recorded = _GATEWAY_DB_IDENTITIES.get(db_key)
     if recorded is None:
-        return
+        return False
     wakeup = _current_wakeup_token()
     if wakeup is not None:
         if db_key in wakeup.checked:
-            return
+            return False
         wakeup.checked.add(db_key)
-    current = _stat_db_identity(db_path)
-    if current != recorded:
-        close_connections(root, scope="gateway")
+    if _stat_db_identity(db_path) == recorded:
+        return False
+    close_connections(root, scope="gateway")
+    return True
 
 
 def _ensure_gateway_schema(conn: sqlite3.Connection, db_key: str) -> None:
@@ -436,7 +439,9 @@ def _checkout_gateway_connection(db_path: Path, *, initialize: bool) -> tuple[sq
     active = _LOCAL.conns.get(key)
     if active is not None:
         return active, False
-    _verify_gateway_db_identity(db_path.parent)
+    if _verify_gateway_db_identity(db_path.parent) and _WRITABLE_PROCESS:
+        # 新换上来的可能是空库：先把表建好，这一次读到的就是"没有"，不是报错
+        initialize = True
     pool = _pool_for(key)
     try:
         conn = pool.pop()
@@ -769,8 +774,6 @@ def is_family_marked(root: Path, family: KeptFileFamily) -> bool:
     probe = _in_readonly_probe(root, family.scope)
     if probe is not None:
         return family.name in _probe_family_changes_map(probe)
-    if family.scope == "gateway":
-        _verify_gateway_db_identity(root)
     fam_key = _family_cache_key(root, family)
     if fam_key in _ENABLED_FAMILIES:
         return True
@@ -808,9 +811,7 @@ def will_use_kept(
 
 
 def is_enabled(root: Path, *, scope: KeptScope = "gateway") -> bool:
-    """判断该根是否已有启用标记的类（兼容网关级开关判断）。同唤醒内命中缓存时 0 次系统调用。"""
-    if scope == "gateway":
-        _verify_gateway_db_identity(root)
+    """判断该根是否已有启用标记的类（兼容网关级开关判断）。命中缓存时 0 次系统调用。"""
     cache_key = _root_cache_key(root, scope)
     if cache_key in _ENABLED_ROOTS:
         return True
@@ -852,8 +853,6 @@ def _ensure_family_active(root: Path, family: KeptFileFamily) -> bool:
     probe = _in_readonly_probe(root, family.scope)
     if probe is not None:
         return family.name in _probe_family_changes_map(probe)
-    if family.scope == "gateway":
-        _verify_gateway_db_identity(root)
     fam_key = _family_cache_key(root, family)
     if fam_key in _ENABLED_FAMILIES:
         if _WRITABLE_PROCESS and fam_key not in _CHECKED_LEGACY_FAMILIES:

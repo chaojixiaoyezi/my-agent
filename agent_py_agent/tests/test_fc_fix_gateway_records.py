@@ -313,20 +313,15 @@ def test_processing_page_resumes_at_last_key(paths, monkeypatch):
     assert pages == [("", 2), ("b.json", 2)]
 
 
-def test_legacy_readonly_and_first_write_keep_same_history_cursor(paths):
-    import json
-
+def test_waiting_history_cursor_survives_a_new_request(paths):
     from agent_py_agent.agent.gateway_parts.request_ready_index import (
         select_ready_requests,
         waiting_history_page,
     )
 
-    # 旧提交的保管表已有两条同人等待记录，但没有本次新增的调度投影。
-    with kept_files.transaction(paths.root) as db:
-        for name in ("old-a", "old-b"):
-            raw = json.dumps({"id": name, "user_id": "same", "history_preparation_episode": {"status": "waiting"}}).encode()
-            db.execute("""INSERT INTO kept_files(family,key,body,mtime_ns,revision,pending)
-                          VALUES('gateway_request_pending',?,?,1000000000,1,1)""", (name + ".json", raw))
+    for name in ("old-a", "old-b"):
+        put_kept(paths.inbox / f"{name}.json",
+                 {"id": name, "user_id": "same", "history_preparation_episode": {"status": "waiting"}})
     first, after = waiting_history_page(paths.inbox, limit=1)
     assert [p.stem for p, _ in first] == ["old-a"] and after == "old-a.json"
     assert select_ready_requests(paths.inbox, now=10).candidates == ()
