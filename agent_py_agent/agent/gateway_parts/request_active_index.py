@@ -414,26 +414,21 @@ def read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int | Non
                        stop_deadline: float | None = None) -> ActiveShardRead:
     """停止可保留已持久化的旧成员作候选，启动核对前仍保留覆盖缺口。"""
     if kept_files.active_dir(inbox) is not None:
-        shard_set = set(shards)
-        generation, frontiers = _kept_active_frontiers(inbox, shards)
-        seen: set[str] = set()
-        names: list[str] = []
-        for folder in (inbox, inbox.with_name("processing")):
-            for name, _mtime_ns, _rev, body in kept_files.list_entries(folder, "*.json", include_body=True):
-                if name in seen:
-                    continue
-                try:
-                    payload = json.loads(body)
-                except (ValueError, UnicodeDecodeError):  # keep: unreadable activity cannot establish an empty view
-                    return ActiveShardRead(tuple(names), frontiers, "STATUS_ACTIVE_INDEX_UNREADABLE", generation)
-                if not isinstance(payload, dict):
-                    return ActiveShardRead(tuple(names), frontiers, "STATUS_ACTIVE_INDEX_UNREADABLE", generation)
-                if active_request_shard(payload) in shard_set:
-                    seen.add(name)
-                    names.append(name)
-                    if limit is not None and len(names) > limit:
-                        return ActiveShardRead(tuple(names), frontiers, "", generation=generation)
-        return ActiveShardRead(tuple(names), frontiers, "", generation=generation)
+        from .request_ready_index import kept_lookup_snapshot
+
+        try:
+            generation, frontiers = _kept_active_frontiers(inbox, shards)
+            with kept_lookup_snapshot(inbox.parents[1]) as (db, source):
+                if db.execute(source + "SELECT 1 FROM gateway_record_lookup WHERE shard='unreadable:' LIMIT 1").fetchone():
+                    return ActiveShardRead((), frontiers, "STATUS_ACTIVE_INDEX_UNREADABLE", generation)
+                binds = ",".join("?" for _ in shards)
+                sql = source + f"SELECT DISTINCT key FROM gateway_record_lookup WHERE shard IN ({binds}) ORDER BY key"
+                rows = (db.execute(sql, shards) if limit is None
+                        else db.execute(sql + " LIMIT ?", (*shards, limit + 1)))
+                names = tuple(name for name, in rows)
+        except _READ_FAILURES:
+            return ActiveShardRead((), (), "STATUS_ACTIVE_INDEX_UNREADABLE")
+        return ActiveShardRead(names, frontiers, "", generation=generation)
     view = _read_active_shards(inbox, shards, limit=limit, deadline=None, include_pending=include_pending,
                                include_cold=include_cold)
     if stop_deadline is None:

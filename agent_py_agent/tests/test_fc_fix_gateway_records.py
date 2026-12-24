@@ -225,3 +225,107 @@ def test_ready_owner_queue_recovery_and_structured_conversation(paths, monkeypat
         page = ready.select_ready_requests(paths.inbox, now=100, after=page.cursor)
         names.update(p.name for p, _ in page.candidates)
     assert names == {f"q{i:02d}.json" for i in range(18)}
+
+
+def test_dispatch_fetches_same_sql_rows_for_20_and_2000(paths, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import request_ready_index as ready
+
+    monkeypatch.setattr(ready, "_PAGE", 8)
+    real_read = kept_files.read_connection
+
+    def observe_page():
+        counts = {"rows": 0, "bodies": 0}
+
+        class Cursor:
+            def __init__(self, cursor):
+                self.cursor = cursor
+
+            def note(self, row):
+                if row is not None:
+                    counts["rows"] += 1
+                    counts["bodies"] += sum(isinstance(value, bytes) for value in row)
+                return row
+
+            def __iter__(self):
+                return (self.note(row) for row in self.cursor)
+
+            def fetchall(self):
+                return list(self)
+
+            def fetchone(self):
+                return self.note(self.cursor.fetchone())
+
+        class Connection:
+            def __init__(self, conn):
+                self.conn = conn
+
+            def __getattr__(self, key):
+                return getattr(self.conn, key)
+
+            def execute(self, *args):
+                return Cursor(self.conn.execute(*args))
+
+        @contextmanager
+        def measured(*args, **kwargs):
+            with real_read(*args, **kwargs) as conn:
+                yield Connection(conn)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(kept_files, "read_connection", measured)
+            page = ready.select_ready_requests(paths.inbox, now=10_000)
+        assert len(page.candidates) == 8
+        assert counts["bodies"] == 8
+        return counts
+
+    def add(start, end):
+        with kept_files.transaction(paths.root):
+            for i in range(start, end):
+                name = f"ordinary-{i:04d}"
+                put_kept(paths.inbox / (name + ".json"), {"id": name, "user_id": "same", "created_at": i + 1})
+
+    add(0, 20)
+    small = observe_page()
+    add(20, 2000)
+    assert observe_page() == small
+
+
+def test_processing_page_resumes_at_last_key(paths, monkeypatch):
+    from agent_py_agent.agent.gateway_parts.recovery import ProcessingRecoveryScan
+
+    for name in ("a", "b", "c"):
+        put_kept(paths.processing / (name + ".json"), {"id": name})
+    pages = []
+    original = kept_files.listing_page
+
+    def observed(directory, pattern="*", *, after="", limit):
+        pages.append((after, limit))
+        return original(directory, pattern, after=after, limit=limit)
+
+    monkeypatch.setattr(kept_files, "listing_page", observed)
+    scan = ProcessingRecoveryScan()
+    assert [p.stem for p in scan.page(paths.processing, limit=2, deadline=float("inf"), startup=True)] == ["a", "b"]
+    assert [p.stem for p in scan.page(paths.processing, limit=2, deadline=float("inf"), startup=True)] == ["c"]
+    assert pages == [("", 2), ("b.json", 2)]
+
+
+def test_legacy_readonly_and_first_write_keep_same_history_cursor(paths):
+    import json
+
+    from agent_py_agent.agent.gateway_parts.request_ready_index import (
+        select_ready_requests,
+        waiting_history_page,
+    )
+
+    # 旧提交的保管表已有两条同人等待记录，但没有本次新增的调度投影。
+    with kept_files.transaction(paths.root) as db:
+        for name in ("old-a", "old-b"):
+            raw = json.dumps({"id": name, "user_id": "same", "history_preparation_episode": {"status": "waiting"}}).encode()
+            db.execute("""INSERT INTO kept_files(family,key,body,mtime_ns,revision,pending)
+                          VALUES('gateway_request_pending',?,?,1000000000,1,1)""", (name + ".json", raw))
+    first, after = waiting_history_page(paths.inbox, limit=1)
+    assert [p.stem for p, _ in first] == ["old-a"] and after == "old-a.json"
+    assert select_ready_requests(paths.inbox, now=10).candidates == ()
+    put_kept(paths.inbox / "new.json", {"id": "new", "user_id": "same"})
+    rest, after = waiting_history_page(paths.inbox, after=after, limit=1)
+    assert [p.stem for p, _ in rest] == ["old-b"] and after == ""
+    assert [p.stem for p, _ in select_ready_requests(paths.inbox, now=10).candidates] == ["new"]

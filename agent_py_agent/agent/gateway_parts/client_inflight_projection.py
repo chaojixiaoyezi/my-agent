@@ -265,7 +265,7 @@ def _read_request_window(paths, max_files: int, max_bytes: int):
         records = []
         results.append(records)
         if kept_files.active_dir(folder) is not None:
-            names = kept_files.listing(folder, "*.json", limit=max_files + 1)
+            names, _, _ = kept_files.listing_page(folder, "*.json", limit=max_files + 1)
             for name in names:
                 count += 1
                 if count > max_files:

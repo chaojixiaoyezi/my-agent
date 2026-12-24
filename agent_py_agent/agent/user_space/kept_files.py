@@ -1020,6 +1020,10 @@ def _after_gateway_upsert_in_tx(
     key: str,
     payload: bytes,
 ) -> None:
+    if family.name in ("gateway_request_pending", "gateway_request_processing"):
+        from ..gateway_parts.request_ready_index import publish_kept_request_index
+
+        publish_kept_request_index(conn, family.name, key, payload)
     if not family.terminal_marker_settles_canonical:
         return
     from .kept_file_families import _is_terminal_request_pending

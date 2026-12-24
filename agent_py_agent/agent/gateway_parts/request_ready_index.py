@@ -23,6 +23,7 @@ from typing import Literal
 from ..io.sqlite_connection import sqlite_error_details
 from ..user_space import kept_files
 from ._due_waker_index import register_ordered_waker
+from .gateway_state_bounds import GATEWAY_RECORD_MAX_BYTES
 from .loop_health import segment_stage
 from .paths import GatewayPaths, gateway_paths_from_root
 from .recovery_pending_index import (
@@ -1884,67 +1885,225 @@ def _rechecked_conversation_pins(inbox: Path, conversations: set[str], *,
     ) for name, stamp, rank, queued, conversation, thread, attempt, epoch in rows)
 
 
+# 只投影现有调度/可见性字段，不是领取、身份、取消或结算的授权来源。
+_KEPT_FACT_COLUMNS = ("shard", "owner", "rank", "queued", "source_due", "source_wait", "due",
+                      "history_wait", "conversation", "pin_thread", "pin_attempt", "pin_epoch")
+
+
+def _kept_record_facts(family, name, mtime_ns, payload, terminal):
+    from .inbox_fairness import gateway_inbox_owner
+    from .request_active_index import active_request_shard
+    from .request_worker import request_conversation_key
+
+    shard = active_request_shard(payload)
+    if family != "gateway_request_pending" or shard in ("unreadable:", "corrupt:"):
+        return (shard, *(None for _ in _KEPT_FACT_COLUMNS[1:]))
+    path = Path(name)
+    stamp = f"kept:0:0:{mtime_ns}"
+    rank, queued, _ = _ready_order(path, payload, stamp)
+    base_due, waiting, _ = _ready_due(payload, stamp, terminal=False)
+    conversation = request_conversation_key(payload)
+    pin = _ready_conversation_pin(path, payload, conversation)
+    owner = json.dumps(gateway_inbox_owner(payload), ensure_ascii=False, separators=(",", ":"))
+    return (shard, owner, rank, queued, None if waiting else base_due, int(waiting),
+            0.0 if terminal else None if waiting else base_due, int(waiting and not terminal),
+            conversation, pin.thread_id if pin else None, pin.execution_attempt_id if pin else None,
+            str(pin.lease_epoch) if pin else None)
+
+
+def _kept_lookup_exists(db):
+    return db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='gateway_record_lookup'").fetchone() is not None
+
+
+def _publish_kept_facts(db, family, name, payload, mtime_ns, terminal):
+    document = None
+    if payload is not None and len(payload) <= GATEWAY_RECORD_MAX_BYTES:
+        try:
+            document = json.loads(payload)
+        except (ValueError, UnicodeDecodeError):  # keep: malformed canonical stays stored and counts as unreadable activity
+            document = None
+    facts = _kept_record_facts(family, name, mtime_ns, document, terminal)
+    columns = ",".join(_KEPT_FACT_COLUMNS)
+    updates = ",".join(f"{column}=excluded.{column}" for column in _KEPT_FACT_COLUMNS)
+    binds = ",".join("?" for _ in facts)
+    db.execute(f"""INSERT INTO gateway_record_lookup(family,key,{columns}) VALUES(?,?,{binds})
+                   ON CONFLICT(family,key) DO UPDATE SET {updates}""", (family, name, *facts))
+
+
+def _install_kept_lookup(db):
+    db.execute("""CREATE TABLE gateway_record_lookup(
+        family TEXT, key TEXT, shard TEXT, owner TEXT, rank INTEGER, queued REAL,
+        source_due REAL, source_wait INTEGER, due REAL, history_wait INTEGER, conversation TEXT,
+        pin_thread TEXT, pin_attempt TEXT, pin_epoch TEXT, PRIMARY KEY(family,key),
+        FOREIGN KEY(family,key) REFERENCES kept_files(family,key) ON DELETE CASCADE)""")
+    db.execute("""CREATE TABLE gateway_ready_heads(owner TEXT,rank INTEGER,key TEXT,due REAL,queued REAL,
+                                                    PRIMARY KEY(owner,rank))""")
+    for statement in (
+        "CREATE INDEX gateway_ready_queue_order ON gateway_record_lookup(family,history_wait,due,rank,queued,key)",
+        "CREATE INDEX gateway_ready_lane_order ON gateway_record_lookup(owner,rank,history_wait,due,queued,key)",
+        "CREATE INDEX gateway_waiting_names ON gateway_record_lookup(family,history_wait,key)",
+        "CREATE INDEX gateway_active_names ON gateway_record_lookup(shard,key)",
+        "CREATE INDEX gateway_unindexed_records ON gateway_record_lookup(family,key) WHERE shard IS NULL",
+        "CREATE INDEX gateway_pinned_order ON gateway_record_lookup(conversation,rank,queued,key) WHERE pin_epoch IS NOT NULL",
+        "CREATE INDEX gateway_ready_heads_order ON gateway_ready_heads(due,rank,queued,key)",
+        "CREATE INDEX gateway_recovery_heads_order ON gateway_ready_heads(rank,due,queued,key)",
+    ):
+        db.execute(statement)
+    # ba663bf8a 的写者不发表索引。每个新逻辑版本先标未投影，让只读进程绝不沿旧分片或旧顺序判定。
+    for event, suffix in (("INSERT", "insert"), ("UPDATE OF body,revision,mtime_ns", "update")):
+        db.execute(f"""CREATE TRIGGER gateway_record_source_{suffix} AFTER {event} ON kept_files
+            WHEN NEW.family IN (\'gateway_request_pending\',\'gateway_request_processing\') BEGIN
+            INSERT INTO gateway_record_lookup(family,key) VALUES(NEW.family,NEW.key)
+            ON CONFLICT(family,key) DO UPDATE SET shard=NULL; END""")
+    for action, ref, condition in (
+        ("insert", "NEW", "NEW.owner IS NOT NULL"),
+        ("delete", "OLD", "OLD.owner IS NOT NULL"),
+        ("update", "NEW", "NEW.owner IS NOT NULL"),
+        ("update", "OLD", "OLD.owner IS NOT NULL AND (OLD.owner,OLD.rank) IS NOT (NEW.owner,NEW.rank)"),
+    ):
+        event = "update of owner,rank,due,queued,history_wait" if action == "update" else action
+        db.execute(f"""CREATE TRIGGER gateway_head_{action}_{ref} AFTER {event} ON gateway_record_lookup
+            WHEN {condition} BEGIN
+            DELETE FROM gateway_ready_heads WHERE owner={ref}.owner AND rank={ref}.rank;
+            INSERT INTO gateway_ready_heads(owner,rank,key,due,queued)
+              SELECT owner,rank,key,due,queued FROM gateway_record_lookup
+              WHERE owner={ref}.owner AND rank={ref}.rank AND history_wait=0 ORDER BY due,queued,key LIMIT 1;
+            END""")
+    for action, ref, due, waiting in (("insert", "NEW", "0.0", "0"), ("delete", "OLD", "source_due", "source_wait")):
+        db.execute(f"""CREATE TRIGGER gateway_ready_terminal_{action} AFTER {action} ON kept_files
+            WHEN {ref}.family='gateway_request_terminal' BEGIN
+            UPDATE gateway_record_lookup SET due={due},history_wait={waiting}
+            WHERE family='gateway_request_pending' AND key={ref}.key AND owner IS NOT NULL; END""")
+    # ba663bf8a 的旧行只有原件。第一次安装仅登记键；正常写入每次迁一页，不在一笔事务读完整个存量正文。
+    db.execute("""INSERT INTO gateway_record_lookup(family,key) SELECT family,key FROM kept_files
+                  WHERE family IN ('gateway_request_pending','gateway_request_processing')""")
+
+
+def publish_kept_request_index(db, family, key, payload):
+    if not _kept_lookup_exists(db):
+        _install_kept_lookup(db)
+    mtime_ns, terminal = db.execute("""SELECT k.mtime_ns,
+        EXISTS(SELECT 1 FROM kept_files t WHERE t.family='gateway_request_terminal' AND t.key=k.key)
+        FROM kept_files k WHERE k.family=? AND k.key=?""", (family, key)).fetchone()
+    _publish_kept_facts(db, family, key, payload, mtime_ns, terminal)
+    prior = db.execute("""SELECT s.family,s.key,CASE WHEN length(k.body)<=? THEN k.body END,k.mtime_ns,
+           EXISTS(SELECT 1 FROM kept_files t WHERE t.family='gateway_request_terminal' AND t.key=s.key)
+           FROM gateway_record_lookup s JOIN kept_files k ON k.family=s.family AND k.key=s.key
+           WHERE s.shard IS NULL ORDER BY s.family,s.key LIMIT ?""", (GATEWAY_RECORD_MAX_BYTES, _PAGE)).fetchall()
+    for old_family, old_key, raw, mtime, has_terminal in prior:
+        _publish_kept_facts(db, old_family, old_key, raw, mtime, has_terminal)
+
+
+def _legacy_fact_sql(indexed: bool):
+    # 旧库首次写入之前不为只读查看建表。SQL 只传调度所需字段，正文仍只点读最终候选页。
+    fields = ("id", "user_id", "channel", "created_at", "submitted_at", "requeued_at", "priority",
+              "not_before_at", "cancel_requested", "lease_epoch", "execution_attempt_id", "host_request_owner.v1")
+    nested = {
+        "conversation": ("channel", "canonical_user_id", "channel_user_id", "channel_conversation_id"),
+        "metadata": ("user_id",), "history_preparation_episode": ("status",),
+        "active_turn_recovery": ("cause", "schema_version", "request_id", "provider_backoff_key",
+                                 "provider_backoff_generation", "provider_admission_deferred", "provider_retry_deadline_at",
+                                 "dead_execution_attempt_id"),
+        "pending_admission_attempt": ("request_id", "lease_epoch", "execution_attempt_id"),
+        "conversation_claim": ("schema_version", "request_id", "task_id", "thread_id"),
+    }
+
+    def pairs(keys, prefix="$"):
+        return ",".join(f"""'{key}', CAST(k.body AS TEXT)->'{prefix}."{key}"'""" for key in keys)
+
+    fragments = [pairs(fields), *(f"'{key}',json_object({pairs(keys, '$.' + key)})" for key, keys in nested.items())]
+    metadata = "json_object(" + ",".join(fragments) + ")"
+    unindexed = ("JOIN main.gateway_record_lookup d ON d.family=k.family AND d.key=k.key AND d.shard IS NULL"
+                 if indexed else "")
+    known = (f"SELECT family,key,{','.join(_KEPT_FACT_COLUMNS)} FROM main.gateway_record_lookup "
+             "WHERE shard IS NOT NULL UNION ALL " if indexed else "")
+    return f"""WITH compact AS MATERIALIZED (
+      SELECT k.family,k.key,gw_record_facts(k.family,k.key,k.mtime_ns,
+         CASE WHEN length(k.body)<={GATEWAY_RECORD_MAX_BYTES} AND json_valid(CAST(k.body AS TEXT),2) THEN CASE WHEN json_type(CAST(k.body AS TEXT))='object'
+              AND EXISTS(SELECT 1 FROM json_each(CAST(k.body AS TEXT))) THEN {metadata} END END,
+         EXISTS(SELECT 1 FROM kept_files t WHERE t.family='gateway_request_terminal' AND t.key=k.key)) AS f
+      FROM kept_files k {unindexed} WHERE k.family IN ('gateway_request_pending','gateway_request_processing')),
+      gateway_record_lookup AS MATERIALIZED ({known}SELECT family,key,
+         {','.join(f"json_extract(f,'$[{i}]') AS {col}" for i, col in enumerate(_KEPT_FACT_COLUMNS))}
+         FROM compact),
+      gateway_ready_heads AS (SELECT owner,rank,key,due,queued FROM (
+         SELECT owner,rank,key,due,queued,row_number() OVER(PARTITION BY owner,rank ORDER BY due,queued,key) AS slot
+         FROM gateway_record_lookup WHERE owner IS NOT NULL AND history_wait=0) WHERE slot=1) """
+
+
+@contextmanager
+def kept_lookup_snapshot(root):
+    from ..runtime_db.recovery_guard import sqlite_attempt_busy_timeout
+
+    with kept_files.read_connection(root, scope="gateway") as db, sqlite_attempt_busy_timeout(db, 0):
+        own_read = not db.in_transaction
+        if own_read:
+            db.execute("BEGIN")
+        try:
+            indexed = _kept_lookup_exists(db)
+            if (indexed and db.execute(
+                    "SELECT 1 FROM gateway_record_lookup WHERE shard IS NULL LIMIT 1").fetchone() is None):
+                yield db, ""
+            else:
+                def facts(family, key, mtime_ns, raw, terminal):
+                    return json.dumps(_kept_record_facts(family, key, mtime_ns, json.loads(raw) if raw else None, terminal))
+
+                db.create_function("gw_record_facts", 5, facts)
+                try:
+                    yield db, _legacy_fact_sql(indexed)
+                finally:
+                    db.create_function("gw_record_facts", 5, None)
+        finally:
+            if own_read:
+                db.rollback()
+
+
 def _select_ready_requests_kept(
     inbox: Path, *, current: float, after: ReadyCursor | None, include_pins: bool,
 ) -> ReadySelection:
-    from .inbox_fairness import gateway_inbox_owner
-    from .request_worker import request_conversation_key
-
     initial = (-math.inf, -1, -math.inf, "")
     queue_bound = after.queue if after is not None else initial
     owner_bound = after.owners if after is not None else initial
-    future_due: float | None = None
-    ready_rows = []
-    pin_by_conv = {}
-    terminal_dir = inbox.parent / "terminal"
-    for name, mtime_ns, revision, body in kept_files.list_entries(inbox, "*.json", include_body=True):
-        try:
-            payload = json.loads(body)
-        except (ValueError, UnicodeDecodeError):  # absent: malformed pending JSON is not dispatchable
-            continue
-        if not isinstance(payload, dict):
-            continue
-        path = inbox / name
-        stamp = f"kept:{revision}:{len(body)}:{mtime_ns}"
-        rank, queued, _ = _ready_order(path, payload, stamp)
-        conv = request_conversation_key(payload)
-        if include_pins and (pin := _ready_conversation_pin(path, payload, conv)) is not None:
-            key = (rank, queued, name)
-            if conv not in pin_by_conv or key < pin_by_conv[conv][0]:
-                pin_by_conv[conv] = (key, pin)
-        due, waiting, _ = _ready_due(payload, stamp, terminal=kept_files.exists(terminal_dir / name))
-        if waiting:
-            continue
-        if due > current:
-            future_due = due if future_due is None else min(future_due, due)
-            continue
-        ready_rows.append((name, stamp, due, rank, queued, path, payload, conv, gateway_inbox_owner(payload)))
+    with kept_lookup_snapshot(inbox.parents[1]) as (db, source):
+        def query(sql, values=()):
+            return db.execute(source + sql, values)
 
-    def order(row):
-        return (row[2], row[3], row[4], row[0])
-
-    ready_rows.sort(key=order)
-    heads = {}
-    priority = {}
-    for row in ready_rows:
-        heads.setdefault((row[8], row[3]), row)
-        if row[3] in (0, 2):
-            priority.setdefault(row[3], row)
-    selected = {row[0]: row for row in priority.values()}
-    owners_next = _include_ready_prefix([row for row in heads.values() if owner_bound is not None and order(row) > owner_bound],
-                                        selected, capacity=_PAGE // 2)
-    queue_next = _include_ready_prefix([row for row in ready_rows if queue_bound is not None and order(row) > queue_bound],
-                                        selected, capacity=_PAGE)
-    page = sorted(selected.values(), key=lambda row: (row[3], row[4], row[0]))
-    blocked, pins = set(), {}
-    for row in page:
-        if row[7] in pin_by_conv:
-            key, pin = pin_by_conv[row[7]]
-            if key[2] != row[0]:
-                blocked.add(row[0])
-                pins[row[7]] = pin
+        queue = "gateway_record_lookup WHERE family='gateway_request_pending' AND history_wait=0"
+        future, = query(f"SELECT MIN(due) FROM {queue} AND due>?", (current,)).fetchone()
+        cols = "key,NULL,due,rank,queued"
+        ordered = " AND (due,rank,queued,key)>(?,?,?,?) ORDER BY due,rank,queued,key LIMIT ?"
+        rows = query(f"SELECT {cols} FROM {queue} AND due<=?" + ordered,
+                     (current, *queue_bound, _PAGE + 1)).fetchall() if queue_bound is not None else []
+        heads = query(f"SELECT {cols} FROM gateway_ready_heads WHERE due<=?" + ordered,
+                      (current, *owner_bound, _PAGE + 1)).fetchall() if owner_bound is not None else []
+        selected = {}
+        for rank in (0, 2):
+            priority = query(f"""SELECT {cols} FROM gateway_ready_heads WHERE rank=? AND due<=?
+                                ORDER BY due,queued,key LIMIT 1""", (rank, current)).fetchone()
+            if priority is not None:
+                selected[priority[0]] = priority
+        owners_next = _include_ready_prefix(heads, selected, capacity=_PAGE // 2)
+        queue_next = _include_ready_prefix(rows, selected, capacity=_PAGE)
+        blocked, pins, candidates = set(), {}, []
+        if selected:
+            names = tuple(selected)
+            binds = ",".join("?" for _ in names)
+            if include_pins:
+                for name, previous, conv, thread, attempt, epoch in query(f"""
+                    SELECT s.key,p.key,p.conversation,p.pin_thread,p.pin_attempt,p.pin_epoch
+                    FROM gateway_record_lookup s JOIN gateway_record_lookup p
+                    ON p.family='gateway_request_pending' AND p.key=(SELECT key FROM gateway_record_lookup
+                       WHERE conversation=s.conversation AND conversation<>'' AND pin_epoch IS NOT NULL
+                       ORDER BY rank,queued,key LIMIT 1)
+                    WHERE s.family='gateway_request_pending' AND p.key<>s.key AND s.key IN ({binds})""", names):
+                    blocked.add(name)
+                    pins[conv] = ReadyConversationPin(conv, Path(previous).stem, thread, attempt, int(epoch))
+            docs = dict(db.execute(f"""SELECT key,body FROM kept_files WHERE family='gateway_request_pending'
+                                       AND key IN ({binds})""", names))
+            for name, _, _, _, _ in sorted(selected.values(), key=lambda row: (row[3], row[4], row[0])):
+                candidates.append((inbox / projection_key(name), json.loads(docs[name])))
     cursor = ReadyCursor(queue_next, owners_next) if queue_next is not None or owners_next is not None else None
-    return ReadySelection(tuple((row[5], row[6]) for row in page), cursor is not None, future_due, cursor,
+    return ReadySelection(tuple(candidates), cursor is not None, future, cursor,
                           blocked_names=frozenset(blocked), pins=tuple(pins.values()))
 
 
@@ -2054,23 +2213,17 @@ def waiting_history_page(inbox: Path, *, after: str = "", limit: int = 8) -> tup
     if type(limit) is not int or not 1 <= limit <= _PAGE:
         raise ValueError(f"等待历史的页大小必须在 1 到 {_PAGE} 之间")
     if kept_files.active_dir(inbox) is not None:
-        entries = kept_files.list_entries(inbox, "*.json", include_body=True)
-        matched: list[tuple[str, Path, dict]] = []
-        for name, _mtime_ns, _rev, body in entries:
-            if after and name <= after:
-                continue
-            try:
-                payload = json.loads(body)
-            except (ValueError, UnicodeDecodeError):  # absent: malformed pending JSON skipped in waiting history page
-                continue
-            if isinstance(payload, dict) and _history_dependency_waiting(payload):
-                matched.append((name, inbox / name, payload))
-                if len(matched) > limit:
-                    break
-        has_more = len(matched) > limit
-        page = matched[:limit]
-        next_after = page[-1][0] if has_more and page else ""
-        return tuple((path, payload) for _name, path, payload in page), next_after
+        with kept_lookup_snapshot(inbox.parents[1]) as (db, source):
+            names = [name for name, in db.execute(source + """SELECT key FROM gateway_record_lookup
+                WHERE family='gateway_request_pending' AND history_wait=1 AND key>? ORDER BY key LIMIT ?""",
+                (after, limit + 1))]
+            page = names[:limit]
+            if not page:
+                return (), ""
+            binds = ",".join("?" for _ in page)
+            rows = db.execute(f"""SELECT key,body FROM kept_files WHERE family='gateway_request_pending'
+                                  AND key IN ({binds}) ORDER BY key""", page)
+            return tuple((inbox / name, json.loads(body)) for name, body in rows), (page[-1] if len(names) > limit else "")
     db_path = _database(inbox)
 
     def _read_waiting_rows(_key):

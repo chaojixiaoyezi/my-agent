@@ -528,12 +528,7 @@ def request_queue_records(paths, query):
         if tail:
             names, complete = tail, state.get("end", False)
         elif kept_files.active_dir(folder) is not None:
-            all_names = sorted(kept_files.listing(folder, "*.json"))
-            page_names = [n for n in all_names if not cookie or n > cookie]
-            batch = page_names[:128]
-            names = batch
-            complete = len(page_names) <= len(batch)
-            cookie = batch[-1] if batch and not complete else ""
+            names, cookie, complete = kept_files.listing_page(folder, "*.json", after=cookie, limit=128)
             source_entries_scanned = len(names)
         else:
             names, cookie, complete = directory_page(folder, cookie)

@@ -159,6 +159,16 @@ class _ProcessingConfirmationRetry:
     scheduled: bool = True
 
 
+def _kept_processing_paths(directory: Path, limit: int | None = None) -> Iterator[Path]:
+    after = ""
+    size = {} if limit is None else {"limit": limit}
+    while True:
+        names, after, eof = kept_files.listing_page(directory, "*.json", after=after, **size)
+        yield from (directory / name for name in names)
+        if eof:
+            return
+
+
 class ProcessingRecoveryScan:
     """运行时只扫活跃目录的一小片，每次复用同一目录流。"""
 
@@ -241,7 +251,7 @@ class ProcessingRecoveryScan:
                     self._retry_turn = True
                     if kept_files.active_dir(directory) is not None:
                         if self._kept_iter is None:
-                            self._kept_iter = iter(directory / name for name in kept_files.listing(directory, "*.json"))
+                            self._kept_iter = _kept_processing_paths(directory, limit)
                         candidate = next(self._kept_iter, None)
                         if candidate is None:
                             self._kept_iter = None
@@ -281,7 +291,8 @@ class ProcessingRecoveryScan:
     def more(self) -> bool:
         with self._gate:
             return not self._closed and (
-                self._initial or bool(self._retry) or bool(self._confirmation_due) or self._cursor.entries is not None
+                self._initial or bool(self._retry) or bool(self._confirmation_due)
+                or self._kept_iter is not None or self._cursor.entries is not None
             )
 
 
@@ -406,6 +417,8 @@ def recover_gateway_processing_requests_report(
         planned_restart=bool(startup and planned_restart),
     )
     context = replace(context, process_lease_observations={})
+    if kept_files.active_dir(paths.processing) is not None:
+        return _recover_processing_paths(paths, _kept_processing_paths(paths.processing), context)
     return _recover_processing_paths(paths, list_gateway_json_files(paths.processing), context)
 
 
