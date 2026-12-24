@@ -1883,6 +1883,8 @@ def _rechecked_conversation_pins(inbox: Path, conversations: set[str], *,
 def _select_ready_requests_kept(
     inbox: Path, *, current: float, after: ReadyCursor | None, include_pins: bool,
 ) -> ReadySelection:
+    from .request_worker import request_conversation_key
+
     entries = kept_files.list_entries(inbox, "*.json", include_body=True)
     initial = (-math.inf, -1, -math.inf, "")
     bound = after.queue if after is not None else initial
@@ -1900,8 +1902,9 @@ def _select_ready_requests_kept(
         path = inbox / name
         stamp = f"kept:{_rev}:{len(body)}:{mtime_ns}"
         rank, queued, _owner = _ready_order(path, payload, stamp)
+        terminal = kept_files.exists(terminal_dir / name)
         if include_pins:
-            conv = str(payload.get("conversation_id") or payload.get("session_id") or "").strip()
+            conv = request_conversation_key(payload)
             if conv:
                 pin = _ready_conversation_pin(path, payload, conv)
                 if pin is not None:
@@ -1909,10 +1912,15 @@ def _select_ready_requests_kept(
                     cand_key = (rank, queued, name)
                     if prev is None or cand_key < prev[:3]:
                         pin_by_conv[conv] = (*cand_key, pin)
-        if _history_dependency_waiting(payload) and not kept_files.exists(terminal_dir / name):
+        if not terminal and _history_dependency_waiting(payload):
             continue
-        _bkey, _bkind, _brev, retry_deadline = payload_provider_backoff_fields(payload)
-        due = max(0.0, float(retry_deadline or 0.0))
+        if terminal or payload.get("cancel_requested") is True:
+            due = 0.0
+        else:
+            due = _number(payload.get("not_before_at"))
+            _bkey, _bkind, _brev, retry_deadline = payload_provider_backoff_fields(payload)
+            if retry_deadline > 0 and due > retry_deadline:
+                due = retry_deadline
         if due > current:
             future_due = due if future_due is None else min(future_due, due)
             continue
@@ -1929,7 +1937,7 @@ def _select_ready_requests_kept(
     if include_pins and pin_by_conv:
         seen_convs: set[str] = set()
         for _due, _rank, _queued, name, _path, payload in page_rows:
-            conv = str(payload.get("conversation_id") or payload.get("session_id") or "").strip()
+            conv = request_conversation_key(payload)
             pin_entry = pin_by_conv.get(conv)
             if pin_entry is not None and pin_entry[2] != name:
                 blocked.add(name)
