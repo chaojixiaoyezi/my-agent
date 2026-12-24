@@ -6,6 +6,7 @@ import pytest
 
 from agent_py_agent.agent.conversation import ConversationStore
 from agent_py_agent.agent.memory_store import retention_apply, retention_scan
+from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionScanBudget
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.context_bundle import _kept_day_latest_bundle_path
 from agent_py_agent.tests.kept_helpers import kept_bytes, kept_json, put_kept
@@ -74,3 +75,30 @@ def test_retention_protects_the_snapshot_selected_by_the_reader(tmp_path):
     ctx = retention_scan._RetentionScanContext(home, None, retention_scan.MemoryRetentionPolicy(), (), NOW)
     actions, kept = retention_scan._snapshot_retention_actions(ctx, root)
     assert latest in kept and {action.path for action in actions} == {first}
+
+def test_budget_shrinks_before_cached_final_window_is_consumed(tmp_path):
+    ctx = retention_scan._RetentionScanContext(None, None, None, (), NOW)
+    ctx.scan_cursor["c"] = {"after": "", "window": ["a.json", "b.json"], "window_complete": True}
+    ctx.scan_budget = RetentionScanBudget(1, 1, float("inf"))
+    assert list(retention_scan._kept_budgeted_thread_paths(ctx, tmp_path, "c")) == [tmp_path / "a.json"]
+    assert ctx.scan_partial and ctx.scan_cursor["c"]["window"] == ["b.json"]
+    ctx.scan_budget = RetentionScanBudget(1, 1, float("inf"))
+    assert list(retention_scan._kept_budgeted_thread_paths(ctx, tmp_path, "c")) == [tmp_path / "b.json"]
+    assert "c" not in ctx.scan_cursor
+
+
+def test_pin_directory_page_reads_each_matching_family_once(tmp_path, monkeypatch):
+    home, _ = _owner(tmp_path)
+    directory = Path(home.owner_home_dir) / "conversations/threads"
+    for name in ("a.json", "b.json"):
+        put_kept(directory / name, {"id": name})
+    calls = []
+    listing_page = kept_files.listing_page
+
+    def observed(path, pattern, *, after, limit, families):
+        calls.append((after, limit))
+        return listing_page(path, pattern, after=after, limit=limit, families=families)
+
+    monkeypatch.setattr(kept_files, "listing_page", observed)
+    assert retention_scan._kept_directory_page(directory, "*.json", after="", limit=1) == (["a.json"], False)
+    assert calls == [("", 1)]

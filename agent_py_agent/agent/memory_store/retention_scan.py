@@ -1807,9 +1807,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 if self._stamp(path) != stamp:
                     raise _PinReadChanged(11, "pin directory changed", str(path))
                 limit = self._directory_page_limit()
-                page_names = [name for name in kept_files.listing(path, pattern) if name > after_name][:limit + 1]
-                complete = len(page_names) <= limit
-                names = page_names[:limit]
+                names, complete = _kept_directory_page(path, pattern, after=after_name, limit=limit)
                 if self._stamp(path) != stamp:
                     raise _PinReadChanged(11, "pin directory changed", str(path))
                 for name in names:
@@ -5151,6 +5149,22 @@ def _subagent_scratch_actions(
     return actions
 
 
+def _kept_directory_page(path: Path, pattern: str, *, after: str, limit: int):
+    from ..user_space import kept_files
+    from ..user_space.kept_file_families import resolve_kept_dirs
+
+    # A physical directory can host multiple disjoint filename families (e.g. requests/done).
+    names = []
+    all_complete = True
+    for ref in kept_files._select_dir_refs(resolve_kept_dirs(path), pattern):
+        batch, _, complete = kept_files.listing_page(
+            path, pattern, after=after, limit=limit, families={ref.family.name: ref.family},
+        )
+        names.extend(batch)
+        all_complete = all_complete and complete
+    return sorted(names)[:limit], all_complete and len(names) <= limit
+
+
 def _kept_budgeted_thread_paths(context: _RetentionScanContext, threads_dir: Path, key: str):
     from ..user_space import kept_files
 
@@ -5182,22 +5196,27 @@ def _kept_budgeted_thread_paths(context: _RetentionScanContext, threads_dir: Pat
     )
     if valid_cache:
         selected = sorted(set(cached))
+        complete_window = cursor["window_complete"]
     else:
-        selected = [name for name in kept_files.listing(threads_dir, "*.json") if name > after][:limit + 1]
-    complete_window = cursor["window_complete"] if valid_cache else len(selected) <= limit
+        selected, _, complete_window = kept_files.listing_page(threads_dir, "*.json", after=after, limit=limit)
     for index, name in enumerate(selected[:limit]):
         if budget.exhausted():
             context.scan_partial = True
             context.scan_cursor[key] = {
                 "after": after,
-                "window": selected[index:],
+                "window": list(selected[index:]),
                 "window_complete": complete_window,
             }
             return
         budget.charge(entries=1)
         after = name
         yield threads_dir / name
-    if complete_window:
+    if len(selected) > limit:
+        context.scan_partial = True
+        context.scan_cursor[key] = {
+            "after": after, "window": list(selected[limit:]), "window_complete": complete_window,
+        }
+    elif complete_window:
         context.scan_cursor.pop(key, None)
     else:
         context.scan_partial = True
