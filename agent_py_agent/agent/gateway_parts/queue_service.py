@@ -35,7 +35,6 @@ from .io import (
     gateway_response_path,
     gateway_turn_transition,
     read_json_file_report,
-    read_json_snapshot,
     release_moved_lock_sidecar,
     write_json_file_atomic,
 )
@@ -822,7 +821,36 @@ def _pending_observation_report(path, *, deadline=None):
     from .io import GatewayJsonReadReport, lookup_gateway_receipt_bytes
     check_io_deadline(deadline)
     if kept_files.active_ref(Path(path)) is not None:
-        return read_json_snapshot(Path(path), context="gateway.pending.observe", deadline=deadline)
+        try:
+            found = kept_files.read_with_stat(Path(path))
+            raw = None if found is None else found[0]
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            from .io import _gateway_json_load_error, _transient_read_failure
+
+            return GatewayJsonReadReport({}, _gateway_json_load_error(Path(path), exc, "gateway.pending.observe"),
+                                         lock_busy=isinstance(exc, BlockingIOError),
+                                         transient=_transient_read_failure(exc), source_error=exc)
+        if raw is None:
+            try:
+                raw = lookup_gateway_receipt_bytes(Path(path), no_repair=True, deadline=deadline)
+            except (OSError, ValueError, DataCorruptionError) as exc:
+                from .io import _gateway_json_load_error, _transient_read_failure
+
+                return GatewayJsonReadReport({}, _gateway_json_load_error(Path(path), exc, "gateway.pending.observe"),
+                                             lock_busy=isinstance(exc, BlockingIOError),
+                                             transient=_transient_read_failure(exc), source_error=exc)
+            if raw is None:
+                return GatewayJsonReadReport({})
+        try:
+            payload = json.loads(raw)
+            if not isinstance(payload, dict) or not payload:
+                raise ValueError("pending observation JSON root must be a non-empty object") from None
+            return GatewayJsonReadReport(payload)
+        except (ValueError, UnicodeDecodeError) as exc:
+            from .io import _gateway_json_load_error
+
+            return GatewayJsonReadReport({}, _gateway_json_load_error(Path(path), exc, "gateway.pending.observe"),
+                                         source_error=exc)
     try:
         try:
             descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
