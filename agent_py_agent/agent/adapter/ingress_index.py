@@ -637,16 +637,29 @@ class KeptIngressIndex:
     @staticmethod
     def _sync_token_in_tx(conn: sqlite3.Connection) -> None:
         token = KeptIngressIndex._changes_token_in_tx(conn)
-        conn.execute("INSERT OR REPLACE INTO gw_ingress_meta(key, value) VALUES ('synced_changes', ?)", (token,))
+        conn.execute("INSERT OR REPLACE INTO gw_ingress_meta(key, value) VALUES ('indexed_changes_v2', ?)", (token,))
 
-    def ensure_ready(self, decode_record, *, cur_id: tuple[int, int] | None = None) -> None:
+    @staticmethod
+    def current_coverage(conn: sqlite3.Connection) -> bool:
+        row = conn.execute("SELECT value FROM gw_ingress_meta WHERE key='indexed_changes_v2'").fetchone()
+        return row is not None and str(row[0]) == KeptIngressIndex._changes_token_in_tx(conn)
+
+    def refresh_coverage(self, decode_record) -> None:
+        from ..user_space import kept_files
+
+        if kept_files.is_writable_process() and not kept_files.peek(
+            self.gw_root, self.current_coverage, scope="gateway"
+        ):
+            self.ensure_ready(decode_record, source_changed=True)
+
+    def ensure_ready(self, decode_record, *, cur_id: tuple[int, int] | None = None, source_changed=False) -> None:
         from ..user_space import kept_files
 
         db_path = kept_files.db_path_for_root(self.gw_root, "gateway")
         db_key = str(db_path)
         if cur_id is None:
             cur_id = refresh_gateway_kept_db_identity(self.gw_root)
-        if cur_id is not None and _KEPT_INGRESS_READY.get(db_key) == cur_id:
+        if not source_changed and cur_id is not None and _KEPT_INGRESS_READY.get(db_key) == cur_id:
             return
         if not kept_files.is_writable_process():
             return
@@ -657,7 +670,7 @@ class KeptIngressIndex:
             for stmt in _GW_INGRESS_DDL:
                 conn.execute(stmt)
             token = self._changes_token_in_tx(conn)
-            synced_row = conn.execute("SELECT value FROM gw_ingress_meta WHERE key='synced_changes'").fetchone()
+            synced_row = conn.execute("SELECT value FROM gw_ingress_meta WHERE key='indexed_changes_v2'").fetchone()
             synced = str(synced_row[0]) if synced_row is not None else None
             if synced != token or old_exists:
                 conn.execute("DELETE FROM gw_ingress_entries")
@@ -665,6 +678,7 @@ class KeptIngressIndex:
                 conn.execute("DELETE FROM gw_ingress_lane_heads")
                 conn.execute("DELETE FROM gw_ingress_auth")
                 conn.execute("DELETE FROM gw_ingress_correlation")
+                conn.execute("DELETE FROM gw_ingress_meta WHERE key GLOB 'unindexed:*'")
                 conn.execute("DELETE FROM gw_ingress_quarantine")
                 for key, body in conn.execute(
                     "SELECT key, body FROM kept_files WHERE family=? ORDER BY key",
@@ -672,14 +686,16 @@ class KeptIngressIndex:
                 ).fetchall():
                     stem = str(key)[:-5] if str(key).endswith(".json") else str(key)
                     record = decode_record(bytes(body), stem)
-                    if record is not None:
+                    if isinstance(record, str):
+                        conn.execute("INSERT OR REPLACE INTO gw_ingress_meta VALUES (?, ?)", ("unindexed:" + stem, record))
+                        if stem in old_auth:
+                            ch, uid, cat = old_auth[stem]
+                            conn.execute(
+                                "INSERT OR REPLACE INTO gw_ingress_auth VALUES (?, ?, ?, ?)",
+                                (stem, ch, uid, cat),
+                            )
+                    else:
                         self.settle_in_tx(conn, stem, record, update_token=False)
-                    elif stem in old_auth:
-                        ch, uid, cat = old_auth[stem]
-                        conn.execute(
-                            "INSERT OR REPLACE INTO gw_ingress_auth VALUES (?, ?, ?, ?)",
-                            (stem, ch, uid, cat),
-                        )
                 for qkey, mtime_ns in conn.execute(
                     "SELECT key, mtime_ns FROM kept_files WHERE family=? ORDER BY key",
                     (_KEPT_INGRESS_QUARANTINE_FAMILY,),
@@ -690,7 +706,7 @@ class KeptIngressIndex:
                 for mk, mv in old_meta.items():
                     conn.execute("INSERT OR REPLACE INTO gw_ingress_meta(key, value) VALUES (?, ?)", (mk, mv))
                 conn.execute("INSERT OR REPLACE INTO gw_ingress_meta(key, value) VALUES ('auth_coverage', '1')")
-                conn.execute("INSERT OR REPLACE INTO gw_ingress_meta(key, value) VALUES ('synced_changes', ?)", (token,))
+                conn.execute("INSERT OR REPLACE INTO gw_ingress_meta(key, value) VALUES ('indexed_changes_v2', ?)", (token,))
         unlink_legacy_sqlite_and_empty_dirs(
             old_db,
             (
@@ -737,6 +753,8 @@ class KeptIngressIndex:
         *,
         update_token: bool = True,
     ) -> None:
+        if update_token:
+            conn.execute("DELETE FROM gw_ingress_meta WHERE key = ?", ("unindexed:" + ingress_id,))
         awaiting_auth = record is not None and record.state == INGRESS_PENDING_AUTH
         auth = (record.channel, record.user_id, record.created_at) if awaiting_auth else None
         ingress = correlation = lane = None

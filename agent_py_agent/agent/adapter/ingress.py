@@ -963,6 +963,9 @@ class GatewayIngressStore:
             return
         kept_ctx = self._resolve_kept(create=False)
         if kept_ctx is not None:
+            _, index = kept_ctx
+            if index is not None:
+                index.refresh_coverage(self._stored_record)
             return
         self._ensure_dirs()
         with self._scan_lock:
@@ -1178,18 +1181,25 @@ class GatewayIngressStore:
 
     # LLM: 损坏记录和路径身份不符只记诊断并保留原文件，不把投影当作执行或删除许可。
     # 函数用途: 读取并校验单条入站记录，损坏时保留原文件供修复。
-    def _decode_record_bytes(self, raw: bytes, expected_stem: str) -> GatewayIngressRecord | None:
+    @staticmethod
+    def _stored_record(raw: bytes, expected_stem: str) -> GatewayIngressRecord | str:
         try:
             payload = json.loads(raw.decode("utf-8"))
             if not isinstance(payload, dict):
-                raise ValueError("gateway ingress JSON root must be an object")
+                return "expected_object"
             record = GatewayIngressRecord.from_dict(payload)
             if record.ingress_id != expected_stem:
-                raise ValueError("gateway ingress canonical path identity mismatch")
+                return "canonical_key_mismatch"
             return record
-        except (ValueError, TypeError, KeyError, UnicodeDecodeError, OverflowError, RecursionError) as exc:  # keep: malformed persisted record logs error and stays quarantined/unreadable without crashing caller
-            _LOGGER.error("gateway ingress record unreadable id=%s error=%s", expected_stem, exc)
+        except (ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
+            return type(exc).__name__
+
+    def _decode_record_bytes(self, raw: bytes, expected_stem: str) -> GatewayIngressRecord | None:
+        record = self._stored_record(raw, expected_stem)
+        if isinstance(record, str):
+            _LOGGER.error("gateway ingress record unreadable id=%s reason=%s", expected_stem, record)
             return None
+        return record
 
     def _read_kept_record_or_raise(self, path: Path) -> GatewayIngressRecord | None:
         from ..user_space import kept_files
@@ -1229,7 +1239,7 @@ class GatewayIngressStore:
             if self._kept_idx is None or self._kept_idx.gw_root != gw_root:
                 self._kept_idx = KeptIngressIndex(gw_root, self.root)
             kidx = self._kept_idx
-        kidx.ensure_ready(self._decode_record_bytes, cur_id=cur_id)
+        kidx.ensure_ready(self._stored_record, cur_id=cur_id)
         return gw_root, kidx
 
     def _read_record(self, path: Path) -> GatewayIngressRecord | None:
