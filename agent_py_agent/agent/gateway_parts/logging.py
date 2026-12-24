@@ -67,8 +67,9 @@ class RequestIndexRows:
     def add(self, row: LocalRecordInput | LocalRecordLogInput) -> None:
         self._rows.append(row)
 
-    def write(self, *rows: LocalRecordInput | LocalRecordLogInput) -> None:
-        batch, self._rows = [*self._rows, *rows], []
+    def write(self, row: LocalRecordInput | LocalRecordLogInput | None = None) -> None:
+        batch = [*self._rows, row] if row is not None else list(self._rows)
+        self._rows = []
         if not batch:
             return
         try:
