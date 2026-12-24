@@ -14,7 +14,7 @@ from ..runtime_errors import DataCorruptionError
 from .message_scan import _message_from_line, _validate_boundary, message_source_changed
 from .models import MessageLogEntry
 
-# measured: 2026-12-23 a conversation between two compactions is at most a few hundred KB; 256 KB reads it in 1-2 calls per pass
+# measured: 2026-12-23，两次压缩之间的会话样本只有几百 KB；重放读缓冲上限取 256 KiB，每遍有 1～2 次底层读取就够。
 _REPLAY_BUFFER_MAX_BYTES = 256 * 1024
 
 
@@ -207,7 +207,7 @@ def message_rows_iterator(rows):
             close()
 
 
-# 函数用途: 让要走几遍的投影只打开一次来源；内存里的序列没有文件可开，原样给回。
+# 函数用途: 有 opened() 的来源自己管理读取范围；普通内存序列不打开文件，直接交给调用方。
 @contextmanager
 def opened_message_rows(rows):
     opened = getattr(rows, 'opened', None)  # absent: in-memory rows have no file

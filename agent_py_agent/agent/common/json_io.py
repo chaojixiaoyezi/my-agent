@@ -232,7 +232,7 @@ def read_json_object_report(
         if kept is not None and kept.active_ref(path) is not None:
             raw = kept.read(path)
         else:
-            # 3.14t：普通路径直接用原始 FD 二进制一次读完，不新建 TextIOWrapper / io.BufferedReader。
+            # 普通路径用原始 FD；首读字节数恰等于 fstat 的非零大小便返回，否则继续读。其他来源用自己的 read_bytes()。
             raw = _read_raw_file_bytes(path) if isinstance(path, (str, os.PathLike)) else path.read_bytes()
         payload = decode_json_document(raw)
         if parse_nested_string and isinstance(payload, str):

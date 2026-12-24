@@ -35,9 +35,9 @@ USAGE_FAMILY_PREFIX = "user_model_usage:"
 _LEGACY_OWNER_USAGE_DB = ".owner-usage-index.sqlite3"
 _LEGACY_THREAD_USAGE_SUFFIX = "-usage.sqlite3"
 
-# measured: 2026-12-23 256 usage events per SQLite import batch keeps Python RSS delta under 4 MiB on multi-segment ledgers
+# measured: 2026-12-23，多段用量账本每批导入 256 行时，Python 进程的常驻内存增量小于 4 MiB。
 _USAGE_IMPORT_BATCH_ROWS = 256
-# measured: 2026-12-23 128 rows per SQLite cursor fetch keeps per-page row objects under 128 KiB without full-thread loads
+# measured: 2026-12-23，用量查询每页取 128 行时，每页的行对象小于 128 KiB，不必一次载入整个线程的记录。
 _USAGE_QUERY_PAGE_ROWS = 128
 # measured: 2026-12-23 1 MiB + 1 byte readline bound matches historical single-row canonical JSONL corruption ceiling
 _MAX_USAGE_ROW_READ_BYTES = 1048577
