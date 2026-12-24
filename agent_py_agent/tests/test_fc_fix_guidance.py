@@ -1,5 +1,6 @@
 """普通同用户插话和观察的持久化合同。"""
 import time
+from contextlib import contextmanager
 
 import pytest
 
@@ -86,5 +87,46 @@ def test_planning_deadline_returns_decoded_prefix_and_resumes_at_next_row(tmp_pa
             assert page == events[:1]
             assert cursor == (events[0].observed_at, events[0].observation_id)
             assert index.planning_pending_page(2, after=cursor) == (events[1:], None)
+        finally:
+            kept_files.close_connections(owner, scope="user")
+
+def test_recent_budget_excludes_sentinel_and_older_corruption(tmp_path, monkeypatch):
+    owner = tmp_path / "home/owners/local/alice"
+    conv = owner / "conversations"
+    with kept_files.writable_process_scope():
+        try:
+            store = ConversationStore(conv)
+            tid = store.threads.get_or_create({"canonical_user_id": "u", "now": 1}).thread_id
+            path = store.storage.observation_path(tid)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"{old unparseable row\n")
+            event = store.observations.append({"thread_id": tid, "summary": "latest", "now": 3.})
+            returned = []
+            borrow = kept_files._borrow_read_connection
+
+            @contextmanager
+            def inspect(root, scope, **opts):
+                with borrow(root, scope, **opts) as conn:
+                    factory = conn.row_factory
+
+                    def observe(cursor, row):
+                        for column, value in zip(cursor.description, row):
+                            if column[0] == "event_json" and value is not None:
+                                returned.append(value)
+                        return row if factory is None else factory(cursor, row)
+
+                    conn.row_factory = observe
+                    try:
+                        yield conn
+                    finally:
+                        conn.row_factory = factory
+
+            monkeypatch.setattr(kept_files, "_borrow_read_connection", inspect)
+            result, _, info = store.observations.recent_window_report(tid, limit=1, max_bytes=1)
+            assert result == [] and info["sqlite_payload_bytes_returned"] == 0
+            assert returned == []
+            result, errors = store.observations.recent_report(tid, limit=1)
+            assert result == [event] and errors == []
+            assert len(returned) == 1
         finally:
             kept_files.close_connections(owner, scope="user")
