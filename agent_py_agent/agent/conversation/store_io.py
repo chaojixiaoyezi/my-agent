@@ -265,8 +265,17 @@ def publish_ledger_copy(dest: Path, body: bytes) -> None:
         try:
             fs.publish_exclusive(temp, dest)
         except FileExistsError:
-            if fs.read_bytes_beneath(dest.parent, (dest.name,)) != body:
-                raise
+            if os.name == "nt":
+                # 既有严格账本读取器也支持没有目录描述符的平台。
+                from .observation_index import _reader
+
+                existing = _reader(dest)
+            else:
+                existing = os.fdopen(fs.open_readonly_file_beneath(dest.parent, (dest.name,)), "rb")
+            with existing as handle:
+                if handle.read() != body:
+                    raise
+                os.fsync(handle.fileno())
         kept_files._sync_parent_dir(dest.parent)
     finally:
         temp.unlink(missing_ok=True)

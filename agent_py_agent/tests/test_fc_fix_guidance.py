@@ -1,6 +1,7 @@
 """普通同用户插话和观察的持久化合同。"""
 import hashlib
 import json
+import os
 import time
 from builtins import ExceptionGroup
 from contextlib import contextmanager
@@ -26,7 +27,7 @@ from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.kept_helpers import kept_bytes, kept_exists, put_kept
 
 
-def test_archive_keeps_both_different_records_then_retires_identical_copy(tmp_path):
+def test_archive_keeps_both_different_records_then_retires_identical_copy(tmp_path, monkeypatch):
     owner = tmp_path / "home/owners/local/alice"
     src = owner / "conversations/channel_bindings.json"
     archive = src.parent / "archive"
@@ -43,7 +44,20 @@ def test_archive_keeps_both_different_records_then_retires_identical_copy(tmp_pa
             assert archive_ledger_file(src, archive)
             assert not kept_exists(src) and dest.read_bytes() == b"new"
             put_kept(src, b"new")
-            assert archive_ledger_file(src, archive)
+            synced = []
+            original_fsync = os.fsync
+            dest_stat = dest.stat()
+
+            def observe_sync(fd):
+                info = os.fstat(fd)
+                if (info.st_dev, info.st_ino) == (dest_stat.st_dev, dest_stat.st_ino):
+                    synced.append(fd)
+                original_fsync(fd)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(os, "fsync", observe_sync)
+                assert archive_ledger_file(src, archive)
+            assert len(synced) == 1
             assert not kept_exists(src) and dest.read_bytes() == b"new"
         finally:
             kept_files.close_connections(owner, scope="user")
