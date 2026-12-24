@@ -126,7 +126,17 @@ def shared_model_provider_id(home: object, profile_id: str) -> str:
 # LLM: 公开投影不带代次、其他私有模型或凭据；旧发布目录只读，不触发初始化或改变原 available 语义。
 # 函数用途: 给模型选择框补充已开放选项，已删除来源不再展示。
 def public_shared_profiles(home: object) -> list[dict]:
-    keys = {shared_profile_key(value) for value in _read_catalog(home)["profiles"]}
+    return _public_shared_rows(home, _read_catalog(home))
+
+
+def public_status_model_menu(home: object) -> tuple[list[dict], str]:
+    """状态展示的一代共享行和初始标签；不返回发布目录、凭据或可执行模型配置。"""
+    catalog = _read_catalog(home)
+    return _public_shared_rows(home, catalog), str(catalog.get("initial_profile") or "")
+
+
+def _public_shared_rows(home: object, catalog: dict) -> list[dict]:
+    keys = {shared_profile_key(value) for value in catalog["profiles"]}
     if not keys:
         return []
     from .model_profiles import public_model_profiles

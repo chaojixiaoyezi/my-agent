@@ -1,12 +1,19 @@
 """998: 正常状态展示与维护观测的每轮调用数、下一轮变化。"""
 
+import json
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from agent_py_agent.agent.gateway_parts import http_handlers, input_delivery_service, recovery
+from agent_py_agent.agent.gateway_parts import (
+    http_handlers,
+    input_delivery_service,
+    recovery,
+    status_model_summary,
+)
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.runtime_db import operation_index_maintenance
 from agent_py_agent.agent.scheduler import history_index
+from agent_py_agent.agent.settings import model_profiles, shared_model_catalog
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.automatic_storage_upgrade import AutomaticStorageUpgrade
 from agent_py_agent.tests.kept_helpers import put_kept
@@ -186,3 +193,42 @@ def test_history_append_is_checked_again_on_the_next_page(tmp_path, monkeypatch)
     current = index.checkpoint()
     assert prior.complete and not current.complete
     assert current.cursor == prior.cursor < current.size
+
+
+def _display_server(tmp_path, monkeypatch):
+    home = SimpleNamespace(config_dir=tmp_path, owner_provider="local", owner_kind="user", owner_id="sample")
+    server = SimpleNamespace(agent=SimpleNamespace(home_paths=home, config=SimpleNamespace()))
+    monkeypatch.setattr(status_model_summary, "read_model_profiles", lambda path: {"selected": "default", "profiles": {}})
+    keys = ("00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002")
+    models = dict(zip(keys, ("Model A", "Model B"), strict=True))
+    monkeypatch.setattr(shared_model_catalog, "_admin_profiles", lambda home: {"profiles": models})
+
+    def public(data, _config):
+        rows = [{"id": key, "model_name": name, "available": True} for key, name in data["profiles"].items()]
+        return {"selected": "default", "profiles": [{"id": "default", "model_name": "Local", "available": True}, *rows]}
+
+    monkeypatch.setattr(model_profiles, "public_model_profiles", public)
+    return server, keys
+
+
+def _publish_label(home, key):
+    shared_id = "shared:" + key
+    catalog = {"schema": "shared_model_catalog.v1", "profiles": [shared_id], "initial_profile": shared_id}
+    shared_model_catalog.shared_catalog_path(home).write_text(json.dumps(catalog), encoding="utf-8")
+
+
+def test_status_reads_public_catalog_once_per_frame(tmp_path, monkeypatch):
+    server, keys = _display_server(tmp_path, monkeypatch)
+    _publish_label(server.agent.home_paths, keys[0])
+    with patch.object(shared_model_catalog, "_read_catalog", wraps=shared_model_catalog._read_catalog) as reads:
+        summary = status_model_summary.status_model_summary(server, trusted=True)
+    assert reads.call_count == 1
+    assert summary == {"model_configured": True, "default_model": "Model A"}
+
+
+def test_next_status_refresh_reads_the_new_public_label(tmp_path, monkeypatch):
+    server, keys = _display_server(tmp_path, monkeypatch)
+    _publish_label(server.agent.home_paths, keys[0])
+    assert status_model_summary.status_model_summary(server, trusted=True)["default_model"] == "Model A"
+    _publish_label(server.agent.home_paths, keys[1])
+    assert status_model_summary.status_model_summary(server, trusted=True)["default_model"] == "Model B"
