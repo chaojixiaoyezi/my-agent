@@ -428,6 +428,19 @@ def _rmdir_if_empty(directory: Path) -> None:
             raise
 
 
+def _drop_source_projection(directory: Path) -> None:
+    """收走旧的来源投影（sources.sqlite3，pending 和 quarantine 里的待办记号）：它们只指回原账本，账本全部接手以后没有用了。"""
+    sources = directory.parent / f".{directory.name}_sources"
+    for folder in (sources / "pending", sources / "quarantine", sources):
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        with os.scandir(folder) as entries:
+            files = [entry.path for entry in entries if entry.is_file(follow_symlinks=False)]
+        for name in files:
+            Path(name).unlink(missing_ok=True)
+        _rmdir_if_empty(folder)
+
+
 def _raise_clear_usage_switch_error(space: str, exc: BaseException) -> None:
     if isinstance(exc, sqlite3.OperationalError):
         code = exc.sqlite_errorcode if "sqlite_errorcode" in exc.__dict__ else 0
@@ -543,22 +556,9 @@ def switch_usage_space(
             else:
                 record_issue(conn, stem, "invalid_source_type", 1)
             result["sources_examined"] += 1
-        sources = directory.parent / f".{directory.name}_sources"
         conn.execute("DELETE FROM model_usage_source_issues WHERE space=? AND stem=''", (space,))
-        link = sources.is_symlink()
-        if link:
-            record_issue(conn, "", "unreadable_source_directory", 1)
-        for name in (() if link else ("pending", "quarantine")):
-            folder = sources / name
-            if not folder.exists():
-                continue
-            if folder.is_symlink() or not folder.is_dir():
-                record_issue(conn, "", name, 1)
-                continue
-            with os.scandir(folder) as entries:
-                count = sum(1 for _ in entries)
-            if count:
-                record_issue(conn, "", name, count)
+        if not retry:
+            older.afterwards(lambda: _drop_source_projection(directory))
         database = kept_files.OlderFiles()
         conn.execute("SAVEPOINT usage_retirements")
         try:
@@ -1138,48 +1138,40 @@ class RuntimeUsageWindowPlan:
         self.until = until
         self.generation = generation
 
+    def _require_unchanged(self, conn: sqlite3.Connection) -> None:
+        if _usage_generation(conn, self.space) != self.generation:
+            raise UsageSourceChanged("usage source index changed; coverage=unknown")
+
     def rows(self) -> Iterator[tuple[str, tuple[int, ...]]]:
+        # 一次读完再交出去：调用方拿着一行去做别的事时，这里不占着连接和快照。
         with kept_files._borrow_read_connection(self.owner_root, "user") as conn:
-            if _usage_generation(conn, self.space) != self.generation:
-                raise UsageSourceChanged("usage source index changed; coverage=unknown")
+            self._require_unchanged(conn)
             corrupt = conn.execute(
                 "SELECT 1 FROM model_usage_events WHERE space=? AND row_kind>0 LIMIT 1",
                 (self.space,),
             ).fetchone()
             if corrupt is not None:
                 raise ValueError("usage source index incomplete; coverage=unknown")
-            cursor = conn.execute(
-                """WITH matching AS (
-                       SELECT DISTINCT thread_id FROM model_usage_events INDEXED BY idx_model_usage_events_space_time
-                       WHERE space=? AND row_kind=0
-                       AND created_at>=? AND created_at<?
-                   ) SELECT m.thread_id,t.byte_offset,t.byte_offset+length(t.raw_line),
-                       (SELECT max(e.created_at) FROM model_usage_events e
-                        WHERE e.space=? AND e.thread_id=m.thread_id AND e.row_kind=0) AS last_time
-                     FROM matching m JOIN model_usage_events t
-                       ON t.space=? AND t.thread_id=m.thread_id AND t.byte_offset=(
-                           SELECT max(e.byte_offset) FROM model_usage_events e WHERE e.space=t.space AND e.thread_id=m.thread_id
-                       ) ORDER BY last_time,m.thread_id""",
-                (self.space, self.since, self.until, self.space, self.space),
-            )
-            try:
-                while True:
-                    batch = cursor.fetchmany(_USAGE_QUERY_PAGE_ROWS)
-                    if not batch:
-                        break
-                    for tid, last_off, total_bytes, max_ts in batch:
-                        yield (
-                            str(tid),
-                            format_usage_revision(
-                                int(last_off),
-                                int(total_bytes),
-                                float(max_ts) if max_ts is not None else None,
-                            ),
-                        )
-            finally:
-                cursor.close()
-            if _usage_generation(conn, self.space) != self.generation:
-                raise UsageSourceChanged("usage source index changed; coverage=unknown")
+            found = [
+                (str(tid), format_usage_revision(int(last), int(end), float(newest) if newest is not None else None))
+                for tid, last, end, newest in conn.execute(
+                    """WITH matching AS (
+                           SELECT DISTINCT thread_id FROM model_usage_events INDEXED BY idx_model_usage_events_space_time
+                           WHERE space=? AND row_kind=0
+                           AND created_at>=? AND created_at<?
+                       ) SELECT m.thread_id,t.byte_offset,t.byte_offset+length(t.raw_line),
+                           (SELECT max(e.created_at) FROM model_usage_events e
+                            WHERE e.space=? AND e.thread_id=m.thread_id AND e.row_kind=0) AS last_time
+                         FROM matching m JOIN model_usage_events t
+                           ON t.space=? AND t.thread_id=m.thread_id AND t.byte_offset=(
+                               SELECT max(e.byte_offset) FROM model_usage_events e WHERE e.space=t.space AND e.thread_id=m.thread_id
+                           ) ORDER BY last_time,m.thread_id""",
+                    (self.space, self.since, self.until, self.space, self.space),
+                )
+            ]
+        yield from found
+        with kept_files._borrow_read_connection(self.owner_root, "user") as conn:
+            self._require_unchanged(conn)
 
 
 class EmptyUsageWindowPlan:

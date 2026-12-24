@@ -1,6 +1,8 @@
 """普通合成历史：迁移、个人会话汇总及回退导出。"""
 from __future__ import annotations
 
+import sqlite3
+
 import pytest
 
 from agent_py_agent.agent.conversation.store_usage import ModelUsageStore
@@ -151,11 +153,15 @@ def test_snapshot_and_summary_receive_constant_sql_rows_after_twenty_or_two_thou
                 event = request("first", event_no)
                 event["model_calls"]["usage_breakdown"] = {"provider": {"input_tokens": 2, "call_count": 1}}
                 store.append_once(event)
-            original = conn.row_factory
+            original, make_row = conn.row_factory, sqlite3.connect(":memory:").cursor()
             delivered = []
+
             def counted(cursor, row):
                 delivered.append(1)
-                return row if original is None else original(cursor, row)
+                make_row.execute("SELECT " + ",".join(f'? AS "{column[0]}"' for column in cursor.description), row)
+                return make_row.fetchone()
+
+            make_row.row_factory = sqlite3.Row
             snapshot = request("first", size)
             snapshot["model_calls"]["physical_model_attempt_count"] = size + 1
             snapshot["model_calls"]["usage_breakdown"] = {"provider": {"input_tokens": 2 * (size + 1), "call_count": size + 1}}
@@ -174,8 +180,8 @@ def test_snapshot_and_summary_receive_constant_sql_rows_after_twenty_or_two_thou
             assert total["provider"]["call_count"] == size + 1
             assert added.model_calls["physical_model_attempt_count"] == 1
         start = size + 1
-    assert reads[0] == reads[1]
-    assert min(reads[0]) > 0
+    # 头一轮多几行是第一次打开时的核对；条数多一百倍，取回的行不能多
+    assert all(later <= first for first, later in zip(*reads)) and min(reads[1]) > 0
 
 
 def test_window_only_returns_threads_with_an_event_inside_the_dates(usage):

@@ -9,7 +9,6 @@ import subprocess
 import sys
 from contextlib import closing
 from pathlib import Path
-
 from types import ModuleType
 
 import pytest
@@ -26,7 +25,6 @@ from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.salvage import recover_runtime_database
 from agent_py_agent.agent.runtime_db.schema import runtime_db_identity
 from agent_py_agent.agent.user_space import kept_files
-
 
 _TOKENS_1208_CORE = '''\
 def materialize_session_token_ledger_json(root: str | Path, session_id: str) -> dict[str, Any]:
@@ -354,7 +352,7 @@ if step == "before_commit":
         os._exit(99)
     tokens._upsert_runtime_token_summary = boom
 else:
-    tokens._unlink_legacy_token_sqlite = lambda _p: os._exit(99)
+    kept_files.OlderFiles.retire = lambda _self: os._exit(99)
 tokens.materialize_session_token_ledger_json(owner, "s_legacy")
 """
         proc = subprocess.run([sys.executable, "-c", code, str(owner_root), step], cwd=repo_root, check=False)
