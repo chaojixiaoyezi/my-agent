@@ -520,7 +520,7 @@ def _enter_probe_connection(probe: _ReadonlyProbeState) -> sqlite3.Connection:
             probe.db_path, blocking=False, deadline=probe.deadline, timeout=0.0, require_private_directory=False,
             stable_wal_snapshot=True, readonly_shm=may_keep_shm_readonly(),
         ))
-    if runtime_connection_served_at(probe.db_path) is None:
+    if runtime_connection_served_at(probe.db_path) is None and str(probe.db_path) not in _USER_REPOS:
         try:
             return enter(_user_repo(probe.root, writable=False)._runtime_connection(
                 deadline=probe.deadline, readonly_shm=may_keep_shm_readonly()))
