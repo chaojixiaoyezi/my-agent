@@ -28,6 +28,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
+from ..common import step_looks
 from ..common.nofollow_fs import NoFollowPathError, ensure_private_dir
 from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, sqlite_error_details
@@ -1079,6 +1080,7 @@ def registered_transaction(db_path: Path) -> Iterator[Callable[[RuntimeWriteFenc
     finally:
         conns.pop(db_key, None)
         depths.pop(db_key, None)
+        step_looks.forget(step_looks.database_key(db_key))
     for callback in after_commits.pop(db_key, ()):
         callback()
 

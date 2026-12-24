@@ -20,6 +20,7 @@ from uuid import UUID, uuid4
 
 from ..common import step_looks
 from ..common.json_io import _read_raw_file_bytes, locked_json_path
+from ..common.settled_files import SettledFile
 from .model_provider_schema import (
     SCHEMA,
     ModelProfileError,
@@ -143,7 +144,7 @@ def read_model_profiles(path: Path, *, once_per_step: bool = False) -> dict:
     )
 
     try:
-        raw = step_looks.StepFile(path, _read_raw_file_bytes).read_bytes() if once_per_step else _read_raw_file_bytes(path)
+        raw = (step_looks.StepFile if once_per_step else SettledFile)(path, _read_raw_file_bytes).read_bytes()
     except (FileNotFoundError, NotADirectoryError):  # absent: 这个人还没有存过自己的模型
         return {"schema": SCHEMA, "selected": "default", "providers": {}, "profiles": {},
                 "decision_settings": empty_decision_settings(), "catalog_generation": None}

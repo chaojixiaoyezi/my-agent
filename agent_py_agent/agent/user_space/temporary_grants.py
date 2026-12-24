@@ -6,8 +6,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..common.json_io import read_json_object_report
+from ..common.json_io import read_settled_json_report
 from ..common.opaque_id import OpaqueIdError, validate_opaque_id
+from ..common.settled_files import settled_names
 from .home_layout import MyAgentHomePaths
 
 logger = logging.getLogger(__name__)
@@ -48,7 +49,10 @@ def grants_report_for_dir(directory: Path, *, status: str = "") -> TemporaryGran
     wanted = str(status or "").strip()
     grants: list[OwnerTemporaryGrant] = []
     load_errors: list[dict[str, object]] = []
-    for path in sorted(directory.glob("*.json")):
+    for name in settled_names(directory):
+        if not name.endswith(".json"):
+            continue
+        path = directory / name
         try:
             validate_opaque_id(path.stem, kind="grant_id")
         except OpaqueIdError:
@@ -80,7 +84,7 @@ def _grant_from_payload(path: Path, payload: dict[str, Any]) -> OwnerTemporaryGr
 
 
 def _read_payload_report(path: Path):
-    return read_json_object_report(path, context="temporary_grants.read")
+    return read_settled_json_report(path, context="temporary_grants.read")
 
 
 __all__ = [

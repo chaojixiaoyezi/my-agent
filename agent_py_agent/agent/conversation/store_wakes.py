@@ -17,6 +17,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from ..common import step_looks
 from ..common.cache_freshness import cache_entry_trustworthy
 from ..common.json_io import append_private_jsonl_records
 from ..gateway_parts.io import (
@@ -75,10 +76,17 @@ def _kept_files():
     return _KEPT_FILES_MOD
 
 
-# LLM: 每一笔提交都先写日志文件，所以日志在就只看日志；最后一个连接关掉后日志被收走，内容都在主文件里，才看主文件。
-#   日志和主文件都没有就是还没有库。原来三个文件每次都看，一句话要多看近百次。
+# LLM: 一步里问很多次，只看第一眼。看完以后才变的，存下的结论带着旧戳，下一步对不上就重新查，不会漏；本线程自己提交了
+#   这个库，提交处会忘掉这一眼（见 kept_files.registered_transaction），同一步里接着就看得到自己写的。
 # 函数用途: 不打开库，判断它有没有新的提交：返回一条信息，还没有库是 (None,)；不是普通文件时返回 None，由调用方照常去查库。
 def _kept_db_family_stamp(db_path: Path) -> tuple[tuple[int, int, int, int, int] | None, ...] | None:
+    return step_looks.once(step_looks.database_key(db_path), lambda: _look_at_runtime_log(db_path))
+
+
+# LLM: 每一笔提交都先写日志文件，所以日志在就只看日志；最后一个连接关掉后日志被收走，内容都在主文件里，才看主文件。
+#   日志和主文件都没有就是还没有库。原来三个文件每次都看，一句话要多看近百次。
+# 函数用途: 看一眼运行库的日志文件，没有日志看主文件。
+def _look_at_runtime_log(db_path: Path) -> tuple[tuple[int, int, int, int, int] | None, ...] | None:
     for target in (db_path.with_name(db_path.name + "-wal"), db_path):
         try:
             info = target.lstat()
@@ -105,7 +113,8 @@ def _kept_stamp_data_same(
 def _kept_stamp_trustworthy(stamp: tuple[tuple[int, int, int, int, int] | None, ...] | None) -> bool:
     if stamp is None:
         return False
-    return all(entry is None or cache_entry_trustworthy(entry[3]) for entry in stamp)
+    ago = step_looks.looked_ago_ns()
+    return all(entry is None or cache_entry_trustworthy(entry[3] + ago) for entry in stamp)
 
 
 def _discard_orphan_lock(json_path: Path) -> None:

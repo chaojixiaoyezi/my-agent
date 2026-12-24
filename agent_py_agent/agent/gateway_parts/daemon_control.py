@@ -17,11 +17,13 @@ from ..common.heartbeat import _start_fingerprint, start_time_relation
 from ..common.json_io import (
     _flock_descriptor,
     _flock_until,
+    _read_raw_file_bytes,
     check_io_deadline,
     write_private_text_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import ensure_private_dir
 from ..common.process_identity import linux_process_exited
+from ..common.settled_files import settled_bytes
 from ..runtime_errors import runtime_error_report
 from .daemon_metadata import (
     _build_pid_record,
@@ -222,10 +224,10 @@ def read_pid_record(pid_path: Path) -> dict | None:
 
 
 def read_pid_record_report(pid_path: Path) -> PidRecordReadReport:
-    if not pid_path.exists():
-        return PidRecordReadReport(None)
     try:
-        raw = pid_path.read_text(encoding="utf-8").strip()
+        raw = settled_bytes(pid_path, _read_raw_file_bytes).decode("utf-8").strip()
+    except FileNotFoundError:  # absent: 没有登记过进程
+        return PidRecordReadReport(None)
     except (OSError, UnicodeDecodeError) as exc:
         return PidRecordReadReport(None, _pid_record_load_error(pid_path, exc))
     if not raw:

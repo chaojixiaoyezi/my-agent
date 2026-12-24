@@ -16,6 +16,7 @@ from ..common.json_io import (
     locked_json_path,
     write_json_file_atomic_unlocked,
 )
+from ..common.settled_files import SettledFile
 from ..contracts.owner_access import is_permission_admin
 from .model_provider_schema import ModelProfileError, resolved_model, validate_catalog_generation
 
@@ -47,7 +48,7 @@ def shared_catalog_path(home: object) -> Path:
 def _read_catalog(home: object, *, once_per_step: bool = False) -> dict:
     path = shared_catalog_path(home)
     try:
-        raw = step_looks.StepFile(path, _read_raw_file_bytes).read_bytes() if once_per_step else _read_raw_file_bytes(path)
+        raw = (step_looks.StepFile if once_per_step else SettledFile)(path, _read_raw_file_bytes).read_bytes()
     except (FileNotFoundError, NotADirectoryError):  # absent: 还没有发布过共享模型
         return {"schema": _SCHEMA, "profiles": [], "catalog_generation": None}
     try:

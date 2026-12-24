@@ -50,11 +50,13 @@ from ..common import hot_json
 from ..common.build_identity import get_build_identity
 from ..common.capacity_profile import capacity_profile_status
 from ..common.fast_dataclass import fast_replace
+from ..common.json_io import _read_raw_file_bytes
 from ..common.log_redaction import redact_sensitive_value
 from ..common.memory_headroom import memory_admission_status
 from ..common.opaque_id import is_opaque_id
 from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..common.runtime_manifest import runtime_manifest_status
+from ..common.settled_files import settled_bytes
 from ..contracts.tool_approval import ToolApprovalDecision, ToolApprovalRequest, approval_deadline
 from ..conversation import agent_tool_approval
 from ..conversation.agent_activity import (
@@ -835,7 +837,7 @@ def collect_gateway_status(server, *, watch_counts=None) -> dict:
 # 函数用途: 读取Gateway状态及结构化错误，供HTTP展示实际可用性。
 def _read_state_report(state_path) -> tuple[dict, dict[str, Any] | None]:
     try:
-        payload = json.loads(state_path.read_bytes())
+        payload = json.loads(settled_bytes(state_path, _read_raw_file_bytes))
     except FileNotFoundError:
         return {}, None
     except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:

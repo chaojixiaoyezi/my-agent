@@ -342,6 +342,10 @@ class SchedulerService:
             generation,
         )
 
+    # 函数用途: 这个人建过定时任务没有（有没有账本文件）；链接之类的怪东西算有，由读账的地方去判断。
+    def has_schedule_book(self) -> bool:
+        return self.repository._fast_store_stat_signature() is not None
+
     def _verify_service_idle_state(self, progress, *, now: float) -> bool:
         state = self.__dict__.get("_service_idle_state")
         repo = self.repository

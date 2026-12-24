@@ -42,7 +42,7 @@ from collections import OrderedDict
 from collections.abc import Generator, Iterable, Iterator, Sequence
 from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from fnmatch import fnmatchcase
@@ -51,7 +51,7 @@ from pathlib import Path
 from stat import FILE_ATTRIBUTE_REPARSE_POINT, S_ISDIR, S_ISLNK, S_ISREG
 from typing import Any, Literal
 
-from .common import nofollow_fs
+from .common import nofollow_fs, step_looks
 from .common.bounded_byte_cache import ShardedByteBudgetCache
 from .common.cache_freshness import cache_stat_signature
 from .common.capacity_profile import derived_cache_budget_bytes
@@ -71,6 +71,7 @@ from .contracts.storage_lane_budget import (
     STORAGE_LANE_SLICE_MS,
 )
 from .conversation.models import THREAD_TASK_LINK_ACTIVE_STATUS, ProgressPolicy, WakeSignal
+from .conversation.store_wakes import _kept_db_family_stamp, _kept_stamp_trustworthy
 from .conversation.task_state import conversation_task_link_is_terminal
 from .gateway_parts.io import update_json_file_atomic
 from .io.sqlite_probe import probe_file_signature as _file_signature
@@ -3149,6 +3150,7 @@ def _repair_subagent_wake_page(owner_home, index, stamp, receipt, changes, now, 
 @dataclass(frozen=True)
 class _PlannerSchedule:
     stamp: tuple
+    log: tuple | None
     expires: float
     source: int = 0
     page: dict = field(default_factory=dict)
@@ -3168,9 +3170,8 @@ def _schedule_stamp(home, part):
     if resolve_kept_dir_ref(target) is not None:
         generation = kept_files.probe_dir_generation(target)
         return None if generation is None else tuple(generation)
-    try:
-        info = os.lstat(target)
-    except FileNotFoundError:
+    info = step_looks.entry(target)
+    if info is None:
         return None
     # absent: only Windows stat results carry file attributes
     if not S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
@@ -3178,10 +3179,26 @@ def _schedule_stamp(home, part):
     return _directory_metadata(info)
 
 
-def _schedule_evidence(home, root, parts):
+# LLM: 库的日志文件和上次取证时一模一样、而且上次看的时候已经放稳（没放稳的戳不留），已经搬进库的来源代次就没变，
+#   沿用上次的，不再打开库问。还在磁盘上的来源照旧每次看：往那里写不动库。
+# 函数用途: 取一次证：各来源的代次、本进程的改动序号，连同取证前库的戳（没放稳是 None）。
+def _schedule_evidence(home, root, parts, known=None):
     # 尝试账排在唤醒和策略之后，不改来源下标。拒读不是空目录。
-    attempts = (*parts[0][:-1], "attempts")
-    return tuple(_schedule_stamp(home, part) for part in (*parts, attempts)), pending_schedule_stamp(root)
+    sources = (*parts, (*parts[0][:-1], "attempts"))
+    log = _kept_db_family_stamp(kept_files.db_path_for_root(home, "user"))
+    quiet = known is not None and known.log is not None and known.log == log
+    stamps = tuple(
+        known.stamp[0][index] if quiet and _generation_of_rows(home, part, known.stamp[0][index])
+        else _schedule_stamp(home, part)
+        for index, part in enumerate(sources)
+    )
+    return (stamps, pending_schedule_stamp(root)), log if _kept_stamp_trustworthy(log) else None
+
+
+# 函数用途: 这个代次是不是库里的（见 kept_files.probe_dir_generation：开头是 1），而且磁盘上没有剩下的旧文件夹。
+def _generation_of_rows(home, part, generation):
+    return (resolve_kept_dir_ref(home.joinpath(*part)) is not None
+            and generation is not None and generation[0] == 1 and generation[4] == -1)
 
 
 def _schedule_view(pending, due, backoff, now):
@@ -3215,7 +3232,9 @@ def _schedule_row(home, part, name, value, pending, due, backoff, now):
 def _planner_schedule(key, home, root, parts, deadline, advance):
     if time.monotonic() >= deadline:
         return False, False, None
-    stamp = _schedule_evidence(home, root, parts)
+    with _OWNER_FACT_LOCK:
+        known = _PLANNER_SCHEDULES.get(key)
+    stamp, log = _schedule_evidence(home, root, parts, known)
     now = time.monotonic()
     with _OWNER_FACT_LOCK:
         previous = _PLANNER_SCHEDULES.get(key)
@@ -3223,6 +3242,9 @@ def _planner_schedule(key, home, root, parts, deadline, advance):
             del _PLANNER_SCHEDULES[key]
             previous = None
         if previous is not None:
+            if previous.log != log:
+                # 库变过，这些来源没变：换上这次的戳，下一拍又可以不开库。
+                previous = _PLANNER_SCHEDULES[key] = replace(previous, log=log)
             _PLANNER_SCHEDULES.move_to_end(key)
             if previous.source == len(parts):
                 return (True, *_schedule_view(previous.pending, previous.due, previous.backoff, time.time()))
@@ -3230,7 +3252,7 @@ def _planner_schedule(key, home, root, parts, deadline, advance):
         # 冷发现和退役只复用热快照；缺证时各自已有带预算和游标的权威读取。
         return False, False, None
 
-    memo = previous or _PlannerSchedule(stamp, now + _HISTORY_REVERIFY_SECONDS)
+    memo = previous or _PlannerSchedule(stamp, log, now + _HISTORY_REVERIFY_SECONDS)
     source, page, pending, due, backoff = memo.source, memo.page, memo.pending, memo.due, memo.backoff
     wall = time.time()
     while source < len(parts) and time.monotonic() < deadline:
@@ -3258,7 +3280,7 @@ def _planner_schedule(key, home, root, parts, deadline, advance):
             if page["pending"] or not page["eof"]:
                 break
         source, page = source + 1, {}
-    verified = stamp == _schedule_evidence(home, root, parts)
+    verified = stamp == _schedule_evidence(home, root, parts)[0]
     with _OWNER_FACT_LOCK:
         # 读期间被刷新或失效时不能用旧页覆盖新证据。
         if _PLANNER_SCHEDULES.get(key) is not previous:
@@ -3266,7 +3288,7 @@ def _planner_schedule(key, home, root, parts, deadline, advance):
         if not verified:
             _PLANNER_SCHEDULES.pop(key, None)
             return False, False, None
-        _PLANNER_SCHEDULES[key] = _PlannerSchedule(stamp, memo.expires, source, page, pending, due, backoff)
+        _PLANNER_SCHEDULES[key] = _PlannerSchedule(stamp, log, memo.expires, source, page, pending, due, backoff)
         _PLANNER_SCHEDULES.move_to_end(key)
         if len(_PLANNER_SCHEDULES) > min(_FACT_MAX_ENTRY_COUNT, MAX_SCHEDULE_ROOT_COUNT):
             _PLANNER_SCHEDULES.popitem(last=False)

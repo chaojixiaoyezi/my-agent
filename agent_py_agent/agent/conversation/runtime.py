@@ -25,6 +25,7 @@ from ..backends.errors import (
     is_provider_transient_error,
     is_provider_usage_limit_error,
 )
+from ..common import step_looks
 from ..common.disk_full import is_disk_full
 from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..concurrency.daemon_executor import job_result
@@ -4596,9 +4597,8 @@ def _planner_dir_stat_stamp(path: Path) -> tuple[int, int, int, int, int] | None
             return None
         val = int(tok) + 1
         return (0, 1, 0, val, val)
-    try:
-        info = path.lstat()
-    except FileNotFoundError:  # absent: 规划目录尚未创建时以缺失戳记为空状态，目录出生后 lstat 转为非空即重扫。
+    info = step_looks.entry(path)
+    if info is None:  # 规划目录尚未创建时以缺失戳记为空状态，目录出生后转为非空即重扫。
         return None
     if not _stat.S_ISDIR(info.st_mode):
         return (-1, -1, -1, -1, -1)
@@ -4608,9 +4608,8 @@ def _planner_dir_stat_stamp(path: Path) -> tuple[int, int, int, int, int] | None
 def _planner_regular_stat_stamp(path: Path) -> tuple[int, int, int, int, int] | None:
     import stat as _stat
 
-    try:
-        info = path.lstat()
-    except FileNotFoundError:  # absent: 常规文件尚未创建或已移走时返回空戳记，文件出现即触发重扫。
+    info = step_looks.entry(path)
+    if info is None:  # 常规文件尚未创建或已移走时返回空戳记，文件出现即触发重扫。
         return None
     if not _stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         return (-1, -1, -1, -1, -1)
@@ -4620,8 +4619,9 @@ def _planner_regular_stat_stamp(path: Path) -> tuple[int, int, int, int, int] | 
 def _planner_stamps_trustworthy(stamps: tuple[tuple[int, int, int, int, int] | None, ...]) -> bool:
     from ..common.cache_freshness import cache_entry_trustworthy
 
+    ago = step_looks.looked_ago_ns()
     return all(
-        entry is None or (entry[0] != -1 and cache_entry_trustworthy(entry[3]))
+        entry is None or (entry[0] != -1 and cache_entry_trustworthy(entry[3] + ago))
         for entry in stamps
     )
 

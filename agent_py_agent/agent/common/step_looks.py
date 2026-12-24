@@ -10,18 +10,21 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from collections.abc import Callable, Hashable
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TypeVar
 
 from ..path_access_policy import real_path
+from .settled_files import settled_bytes
 
 _Answer = TypeVar("_Answer")
 
 
 class _Step(threading.local):
     looks: dict[Hashable, object] | None = None
+    since_ns: int | None = None
 
 
 _STEP = _Step()
@@ -29,12 +32,19 @@ _STEP = _Step()
 
 @contextmanager
 def one_step(enabled: bool = True):
-    previous = _STEP.looks
-    _STEP.looks = {} if enabled else None
+    previous = _STEP.looks, _STEP.since_ns
+    _STEP.looks, _STEP.since_ns = ({}, time.time_ns()) if enabled else (None, None)
     try:
         yield
     finally:
-        _STEP.looks = previous
+        _STEP.looks, _STEP.since_ns = previous
+
+
+# LLM: 拿某一眼的戳判断“看的时候是不是已经放稳”（见 cache_freshness）要把这段时间算进去：步子再长，刚写完就看到的戳
+#   也不会被当成放稳的。
+# 函数用途: 这一步里最早的那一眼离现在多久；不在一步里都是现看现用，是 0。
+def looked_ago_ns() -> int:
+    return 0 if _STEP.since_ns is None else time.time_ns() - _STEP.since_ns
 
 
 def once(key: Hashable, look: Callable[[], _Answer]) -> _Answer:
@@ -60,19 +70,43 @@ def forget(key: Hashable) -> None:
         _STEP.looks.pop(key, None)
 
 
+# 函数用途: “这个库变过没有”那一眼的名字；提交这个库的地方用它忘掉。
+def database_key(path: str | os.PathLike[str]) -> Hashable:
+    return "database", os.fspath(path)
+
+
 # 函数用途: 忘掉这一步里看过的全部；等模型、等工具之前调用，等回来重新看。
 def forget_all() -> None:
     if _STEP.looks:
         _STEP.looks.clear()
+    if _STEP.since_ns is not None:
+        _STEP.since_ns = time.time_ns()
 
 
-# 函数用途: 本线程刚改了这个文件，这一步里再读要读新的。
+# LLM: 给"变过没有"用的戳：记下的是第一眼，之后才变的，下一步对不上戳就会重新读，不会漏。
+# 函数用途: 这一步里一个文件或文件夹自己的元数据，只问系统一次；不在就是 None。
+def entry(path: str | os.PathLike[str]) -> os.stat_result | None:
+    name = os.fspath(path)
+
+    def look() -> os.stat_result | None:
+        try:
+            return os.lstat(name)
+        except FileNotFoundError:  # absent: 还没有这个文件或文件夹
+            return None
+
+    return once(("entry", name), look)
+
+
+# 函数用途: 本线程刚改了这个文件，这一步里再读要读新的；它自己和所在文件夹的元数据也跟着变了。
 def forget_file(path: str | os.PathLike[str]) -> None:
-    forget(os.fspath(path))
+    name = os.fspath(path)
+    forget(name)
+    forget(("entry", name))
+    forget(("entry", os.path.dirname(name)))
 
 
 class StepFile:
-    """同一步里只读一次的小文件，可以直接交给 json_io.read_json_object_report。文件不存在时照常抛出，不记下来。"""
+    """同一步里只看一次的小文件，没变过就不打开，可以直接交给 json_io.read_json_object_report。文件不存在时照常抛出，不记下来。"""
 
     __slots__ = ("_read", "path")
 
@@ -80,7 +114,7 @@ class StepFile:
         self.path, self._read = os.fspath(path), read
 
     def read_bytes(self) -> bytes:
-        return once(self.path, lambda: self._read(self.path))
+        return once(self.path, lambda: settled_bytes(self.path, self._read))
 
     def __str__(self) -> str:
         return self.path

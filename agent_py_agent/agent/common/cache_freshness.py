@@ -28,6 +28,7 @@ def cache_stat_signature(stat_result: os.stat_result) -> tuple[int, int, int, in
 
 # LLM: 判定方向是“够老了才可信”：mtime 距现在 ≥ CACHE_TRUST_AGE_SECONDS 才允许信任已有条目
 #   或把本次读到的内容写进缓存；窗口内一律只返回本次读到的内容。纯函数，读一次挂钟。
+#   戳是早些时候看到的，就把“看完到现在过了多久”加到 mtime 上再问：要看的那一刻够老，不是现在够老。
 # 函数用途: 判断一个文件的 mtime 是否已离开 2 秒粗粒度保护窗口（可信、可入缓存）。
 def cache_entry_trustworthy(mtime_ns: int) -> bool:
     return time.time() - mtime_ns / 1_000_000_000 >= CACHE_TRUST_AGE_SECONDS

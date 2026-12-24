@@ -1253,13 +1253,16 @@ def read_runtime_schema_generation(
     metadata_present: bool | None = None,
 ) -> tuple[bool, int, str | None]:
     """读取 runtime.db metadata 中的当前代际；未知高代际抛出 StoreSchemaNewerError。"""
-    if metadata_present is None:
-        metadata_present = (
-            conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'").fetchone() is not None
-        )
-    if not metadata_present:
+    if metadata_present is False:
         return False, 0, None
-    row = conn.execute("SELECT value FROM metadata WHERE key='schema_generation'").fetchone()
+    try:
+        row = conn.execute("SELECT value FROM metadata WHERE key='schema_generation'").fetchone()
+    except sqlite3.OperationalError as error:
+        # 每次借连接都要问代际：直接读这一行。先查 sqlite_master 有没有这张表，要把整个目录的十几页读一遍，只在读不到时才查。
+        if (metadata_present or error.sqlite_errorcode != sqlite3.SQLITE_ERROR
+                or conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'").fetchone() is not None):
+            raise
+        return False, 0, None
     if row is None:
         return True, 0, None
     value = row[0]

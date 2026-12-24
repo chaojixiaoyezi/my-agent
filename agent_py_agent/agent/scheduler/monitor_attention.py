@@ -787,8 +787,9 @@ class OwnerActivity:
 
 
 def request_attention_flush(agent, *, channel='', actor_id='', conversation_id=''):
-    """只在本人新消息已写入后发布边沿；不在会话车道上读账或发送。"""
-    progress = getattr(getattr(agent, 'scheduler_service', None), '_tick_progress', None)
+    """只在本人新消息已写入后发布边沿；不在会话车道上读账或发送。还没建过任务的人没有攒着的通知，不惊动调度车道。"""
+    service = getattr(agent, 'scheduler_service', None)
+    progress = getattr(service, '_tick_progress', None)
     home = getattr(agent, 'home_paths', None)
     if progress is None or not home:
         return
@@ -796,7 +797,8 @@ def request_attention_flush(agent, *, channel='', actor_id='', conversation_id='
         subject = conversation_id if home.owner_kind == 'group' else actor_id
         if not subject or subject != home.owner_id.rsplit('/', 1)[-1]:
             return
-    progress.attention_request = OwnerActivity(home.owner_id, time.time_ns())
+    if service.has_schedule_book():
+        progress.attention_request = OwnerActivity(home.owner_id, time.time_ns())
 
 
 def retryable_notices(job, *, include_held=False):

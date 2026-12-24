@@ -299,6 +299,8 @@ def _missing_owner_home(agent: Any) -> Path | None:
     home = getattr(getattr(agent, "home_paths", None), "owner_home_dir", None)
     storage = getattr(getattr(agent, "conversation_store", None), "storage", None)
     root = getattr(storage, "root", None)
+    if isinstance(home, Path) and isinstance(root, Path) and home in root.parents and root.is_dir():
+        return None  # 里面的会话目录在，主文件夹就在
     if isinstance(home, Path) and not home.is_dir():
         return home
     if isinstance(root, Path) and not root.is_dir():

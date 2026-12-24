@@ -4938,6 +4938,7 @@ class _BackgroundOwnerPlannerMixin:
             getattr(store, "background_claims_dir", None),
         ]
         revisions: list[tuple[str, int]] = []
+        database_stamps: list[tuple[str, tuple | None]] = []
         if callable(planning_rev_fn):
             try:
                 rev_val = int(planning_rev_fn(db_stamp=shared_db_stamp))
@@ -4952,7 +4953,7 @@ class _BackgroundOwnerPlannerMixin:
         for repo in (getattr(getattr(agent, "subagents", None), "runtime_db", None), getattr(agent, "store", None)):
             db_path = getattr(repo, "db_path", None)
             if db_path is not None:
-                paths.extend((db_path, str(db_path) + "-wal"))
+                database_stamps.append((str(db_path), _kept_db_family_stamp(Path(db_path))))
         service_repo = getattr(getattr(scheduler, "scheduler_service", None), "repository", None)
         paths.append(getattr(service_repo, "store_path", None))
         collaboration = getattr(scheduler, "collaboration_store", None)
@@ -4978,6 +4979,7 @@ class _BackgroundOwnerPlannerMixin:
                 return None
             signatures.append((str(path), stamp))
         signatures.extend(revisions)
+        signatures.extend(database_stamps)
         if not signatures:
             return None
         return tuple(signatures), self._owner_activity(scheduler)
@@ -9633,7 +9635,7 @@ class _GatewayOrphanReconciler:
         target_pool = _pool_for_owner(owner, pool, managed)
         if target_pool is None:
             return {"owner": label, "state": "owner_pool_unavailable"}
-        with self._leased_owner(owner, target_pool, managed) as scoped:
+        with sqlite_wakeup(), self._leased_owner(owner, target_pool, managed) as scoped:
             return self._sweep_and_check(scoped, label, probe=probe)
 
     # LLM: Gateway后台维护；沿原owner实例、配额、停机与future生命周期，不建立第二任务账，联测维护拍。

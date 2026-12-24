@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Protocol
 
 from ..observability.gateway_exec_stall import mark_wait, restore_wait
-from . import cache_freshness, step_looks, text_file_window
+from . import cache_freshness, settled_files, step_looks, text_file_window
 from .cache_freshness import cache_stat_signature
 from .fast_dataclass import fast_frozen
 from .home_paths import canonical_task_root
@@ -253,6 +253,12 @@ def read_json_object_report(
 # 函数用途: 读一个配置类的小文件，同一步里只读一次。
 def read_json_object_once_per_step(path: Path, *, context: str) -> JsonObjectReadReport:
     return read_json_object_report(step_looks.StepFile(path, _read_raw_file_bytes), context=context)
+
+
+# LLM: 每次都问一下文件变过没有，没变就不打开，所以拿它读到的一定是现在的内容；给反复刷新的展示和采样用。
+# 函数用途: 读一个不常变的小 JSON 文件。
+def read_settled_json_report(path: Path, *, context: str) -> JsonObjectReadReport:
+    return read_json_object_report(settled_files.SettledFile(path, _read_raw_file_bytes), context=context)
 
 
 def _json_object_load_error(path: _JsonByteSource, exc: BaseException, context: str) -> dict[str, object]:

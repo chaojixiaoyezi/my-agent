@@ -36,6 +36,7 @@ from ..common.nofollow_fs import (
     unlink_file_beneath,
     write_bytes_atomic_beneath,
 )
+from ..common.settled_files import settled_bytes
 from ..common.value_parsing import positive_int
 from ..contracts.gates.network_safety import (
     NetworkEgressInvalid,
@@ -663,6 +664,8 @@ def _read_owner_policy_bytes(path, *, root=None) -> bytes | None:
     attempts = 5
     for attempt in range(attempts):
         try:
+            return settled_bytes(path, lambda _name: read_bytes_beneath(anchor, parts, max_bytes=1_048_576))
+        except FileNotFoundError:  # 名字不在：到底是真没有，还是上级目录被换成了链接，由逐级核对的读法回答
             return read_bytes_beneath(anchor, parts, max_bytes=1_048_576)
         except NoFollowPathError as error:
             # 只重读底层已核验的普通文件原子替换；链接、权限和其它路径错误仍立即失败。

@@ -2593,8 +2593,7 @@ def run_storage_maintenance_slice(previous: dict, adapters: dict, *, max_items: 
                   'bytes': max_bytes - size if max_bytes else None, 'deadline': deadline}
         next_kind = ordered[(index + 1) % len(ordered)]
         try:
-            if read_fence is not None:
-                require_maintenance_fence(read_fence(), expected_fence)
+            # 围栏在开头和每个通道收尾时核；上一次核完到这里什么也没做，不再核一遍。
             receipt = adapter(deepcopy(cursors.get(key, {})), budget)
             if (not isinstance(receipt, dict) or not isinstance(receipt.get('cursor'), dict)
                     or type(receipt.get('complete')) is not bool
@@ -3455,10 +3454,16 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
 
     expected = maintenance_fence(previous)
 
-    # LLM: 旧布局持原锁，已迁布局每次从同一域重读二元组，不将旧游标充当租约。
+    # LLM: 旧布局持原锁：别人写不了这个文件，这一片里“还没搬进库”只认一次，之后每次只重读文件。万一这一片当中被搬走，
+    #   写回执的 _publish_marker 会重新认路由、重新核围栏，不会写丢。已迁布局每次从同一域重读二元组，不将旧游标充当租约。
     # 函数用途: 给统一框架提供动作前/提交前的实时CAS来源。
+    marker_path = _maintenance_state_path(home.owner_home_dir)
+    moved = CoreStateIO.maintenance.route(marker_path).require_route()
+
     def read_fence():
-        return _maintenance_marker(_maintenance_state_path(home.owner_home_dir), context='owner_maintenance.adapter_fence')
+        if moved:
+            return _maintenance_marker(marker_path, context='owner_maintenance.adapter_fence')
+        return read_json_object_report(marker_path, context='owner_maintenance.adapter_fence').payload
 
     require_maintenance_fence(read_fence(), expected)
     if isinstance(config, AgentConfig):

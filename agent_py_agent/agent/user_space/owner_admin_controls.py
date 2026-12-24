@@ -15,6 +15,7 @@ from pathlib import Path
 
 from ..common.json_io import (
     locked_json_path,
+    read_json_object_once_per_step,
     read_json_object_report,
     write_json_file_atomic_unlocked,
 )
@@ -68,7 +69,7 @@ def read_owner_admin_controls(home: object) -> dict:
     path = _policy_path(home)
     if path is None:
         return {**CONTROL_DEFAULTS, "source": "default"}
-    report = read_json_object_report(path, context="owner.admin_controls.read")
+    report = read_json_object_once_per_step(path, context="owner.admin_controls.read")
     data = report.payload if report.load_error is None else None
     if data is not None and data and data.get("schema_version") != _TOOL_POLICY_SCHEMA:
         data = None
