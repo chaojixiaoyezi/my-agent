@@ -201,7 +201,7 @@ def _display_server(tmp_path, monkeypatch):
     monkeypatch.setattr(status_model_summary, "read_model_profiles", lambda path: {"selected": "default", "profiles": {}})
     keys = ("00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002")
     models = dict(zip(keys, ("Model A", "Model B"), strict=True))
-    monkeypatch.setattr(shared_model_catalog, "_admin_profiles", lambda home: {"profiles": models})
+    monkeypatch.setattr(shared_model_catalog, "_admin_profiles", lambda home, once_per_step=False: {"profiles": models})
 
     def public(data, _config):
         rows = [{"id": key, "model_name": name, "available": True} for key, name in data["profiles"].items()]

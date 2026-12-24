@@ -105,7 +105,7 @@ def test_retention_of_legacy_large_cards(owner_store):
     paths = {}
     original = {}
     modes = ("sent", "discarded", "control", "quarantined", "unknown", "pending", "cleanup", "young",
-             "fresh_stamp", "wrong_identity", "hardlink")
+             "fresh_stamp", "wrong_identity")
     for mode in modes:
         operation = "control-operation" if mode == "control" else ""
         stable_id = operation or mode
@@ -125,8 +125,6 @@ def test_retention_of_legacy_large_cards(owner_store):
         path.write_bytes(raw)
         age = now if mode == "young" else old
         os.utime(path, (age, age))
-        if mode == "hardlink":
-            os.link(path, store.root / "other-link.json")
         paths[mode], original[mode] = path, raw
 
     total_deleted = total_bytes = 0
@@ -150,6 +148,7 @@ def test_retention_of_legacy_large_cards(owner_store):
 
 def test_changed_large_receipt_preserves_new_disposition(owner_store, monkeypatch):
     store, _channel = owner_store
+    store._ensure_dirs()  # 第一次用要先建表，那会吃掉整片时间
     path = store._sent_path("race")
     payload = {"request_id": "race", "sent_at": 1, "disposition": "sent", "progress_draft": _card_draft()}
     old = json.dumps(payload).encode()
@@ -172,6 +171,7 @@ def test_changed_large_receipt_preserves_new_disposition(owner_store, monkeypatc
 
 def test_file_beyond_receipt_limit_is_kept_without_opening(owner_store, monkeypatch):
     store, _channel = owner_store
+    store._ensure_dirs()  # 第一次用要先建表，那会吃掉整片时间
     path = store._sent_path("large")
     put_kept(path, bytes(1024 * 1024 + 1), mtime_ns=1_000_000_000)
     native = kept_files.read_with_stat

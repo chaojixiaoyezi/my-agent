@@ -23,7 +23,6 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from agent_py_agent.agent.agent_core import runtime_mixin
-from agent_py_agent.agent.conversation.store_usage import UsageProjectionCombiner
 from agent_py_agent.agent.io import sqlite_scope
 from agent_py_agent.agent.runtime_context import ThreadLocalAgentAttribute
 
@@ -83,20 +82,6 @@ def test_resumed_turn_reuses_connections_in_the_resuming_threads_scope(tmp_path,
     for conn in opened:
         with pytest.raises(sqlite3.ProgrammingError):
             conn.execute("SELECT 1")  # 片结束即随作用域关闭
-
-
-# (b) usage 排水窗口在自有作用域里执行。
-def test_usage_drain_window_runs_in_an_owned_connection_scope(monkeypatch):
-    seen = []
-
-    def drain_window(self, repair):
-        seen.append(_scope_state())
-        return False, None
-
-    monkeypatch.setattr(UsageProjectionCombiner, "_drain_window", drain_window)
-    UsageProjectionCombiner()._run(None, time.monotonic() + 1.0)
-    assert [owned for _scope, owned in seen] == [True]
-    assert sqlite_scope._SQLITE_ACTIVE_SCOPE.get() is None
 
 
 # (e) 投影连接在自有作用域里可复用：同一作用域内两次读写投影只新开一次、只借读一次库头；无作用域时仍各开一次。

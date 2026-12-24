@@ -327,6 +327,15 @@ def test_conditions_arriving_during_the_copy_keep_the_original_generation(tmp_pa
         return original(*args)
 
     monkeypatch.setattr(legacy_rebuild, stage, arrive_during_the_copy)
+    rebuild, left = legacy_rebuild.rebuild_legacy_runtime_db, {}
+
+    def rebuild_and_look(*args, **options):
+        facts = rebuild(*args, **options)
+        # 车道随后还要用这个库，下一次打开就会处理待办；这里看的是重建让路的那一刻。
+        left.update(intent=runtime_db_recovery_pending(db), salvage=os.path.lexists(f"{db}{SALVAGE_REQUEST_SUFFIX}"))
+        return facts
+
+    monkeypatch.setattr(legacy_rebuild, "rebuild_legacy_runtime_db", rebuild_and_look)
     request = StorageLaneRequest("runtime_history", home, NOW, {}, StorageLaneBudget(None, None, None),
                                  False, False, None, None)
     try:
@@ -344,8 +353,7 @@ def test_conditions_arriving_during_the_copy_keep_the_original_generation(tmp_pa
     # 原代次与它的待办原样保留（同一个 inode、仍是 NONE、意图或请求仍在原路径上）；未发布的副本已删除。
     assert os.stat(db).st_ino == inode and _pragma(db, "auto_vacuum") == 0 and _leftovers(db) == []
     assert not (db.parent / "runtime.db.archive-continuity.json").exists()
-    assert runtime_db_recovery_pending(db) == (arrival == "recovery_intent")
-    assert os.path.lexists(f"{db}{SALVAGE_REQUEST_SUFFIX}") == (arrival == "salvage_request")
+    assert left == {"intent": arrival == "recovery_intent", "salvage": arrival == "salvage_request"}
 
 
 def test_salvage_request_or_recovery_intent_blocks_the_lane_rebuild(tmp_path, monkeypatch):

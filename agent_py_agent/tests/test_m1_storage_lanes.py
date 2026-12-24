@@ -544,7 +544,8 @@ def test_expired_slice_resumes_without_rewalking_unchanged_shards(tmp_path, monk
     assert tool_result_blobs.read_packed(owner, hashlib.sha256(payload).hexdigest()) == payload
     pages = len(visits)
     lanes.run(_NEXT_LOOK_SECONDS)
-    assert not lanes.domains
+    # 一小时后重看：什么都没变就不再走一遍；迟到的旧件改了归档目录，这个人的各类要再看一次。
+    assert lanes.domains == ({owner: len(migration.DOMAIN_ORDER)} if arrival else {})
     if arrival:
         assert visits[pages] == 0
         assert tool_result_blobs.read_packed(owner, hashlib.sha256(other).hexdigest()) == other
