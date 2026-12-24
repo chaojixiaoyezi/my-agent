@@ -1,5 +1,7 @@
 """普通同一用户的任务保全、会话写入与分页。只使用临时合成数据。"""
-from agent_py_agent.agent.conversation.session_task_retention import maintain_session_task_payloads_lane
+from agent_py_agent.agent.conversation.session_task_retention import (
+    maintain_session_task_payloads_lane,
+)
 from agent_py_agent.agent.memory_store import retention_scan
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.kept_helpers import kept_bytes
@@ -38,7 +40,10 @@ def test_claim_small_directory_probe_reads_same_number_in_20_and_2000(tmp_path, 
 
 def test_activity_is_stored_once_before_return_and_also_during_active_turn(tmp_path):
     from agent_py_agent.agent.conversation import ConversationStore
-    from agent_py_agent.agent.conversation.store_threads import enter_thread_turn_lane, exit_thread_turn_lane
+    from agent_py_agent.agent.conversation.store_threads import (
+        enter_thread_turn_lane,
+        exit_thread_turn_lane,
+    )
     from agent_py_agent.agent.user_space.home_layout import home_paths
     from agent_py_agent.tests.kept_helpers import kept_json
 
@@ -140,3 +145,72 @@ def test_idle_summary_checks_canonical_messages_inside_owner_write_boundary(tmp_
     )
     assert observed == [True]
     assert updated.summary == "摘要"
+
+
+def test_bind_and_closeout_take_record_locks_before_the_owner_writer(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from dataclasses import replace
+
+    from agent_py_agent.agent.conversation import ConversationStore, store_threads
+    from agent_py_agent.agent.conversation.run_claim import (
+        ConversationRunLaneRequest,
+        conversation_run_lane,
+    )
+    from agent_py_agent.agent.gateway_parts import io
+    from agent_py_agent.agent.user_space.home_layout import home_paths
+
+    home = home_paths(tmp_path)
+    store = ConversationStore(home.owner_home_dir / "conversations")
+    thread = store.threads.create(owner_id="local/main", title="正常会话")
+    db = kept_files.db_path_for_root(home.owner_home_dir, "user")
+    thread_path = store.storage.thread_path(thread.thread_id)
+    claim_path = store.storage.background_claim_path(thread.thread_id)
+    paths = {thread_path, claim_path, store.storage.bindings_path, store.storage.user_latest_path}
+    seen = []
+
+    def observe(original):
+        @contextmanager
+        def lock(path, *args, **kwargs):
+            if path in paths:
+                seen.append(path)
+                assert kept_files.open_transaction(db) is None, path.name
+            with original(path, *args, **kwargs) as held:
+                yield held
+        return lock
+
+    for module, name in ((store_threads, "locked_json_path"), (store_threads, "locked_file_transition"),
+                         (io, "_locked_json_path")):
+        monkeypatch.setattr(module, name, observe(getattr(module, name)))
+    store.threads.bind_channel({"thread_id": thread.thread_id, "channel": "tui", "canonical_user_id": "local/main",
+                                "channel_user_id": "local/main", "channel_conversation_id": "normal-one"})
+    request = ConversationRunLaneRequest(store, thread.thread_id, "task-one", "normal turn", 120, 60, lambda: False)
+    with conversation_run_lane(request):
+        store.threads.update_display_atomic(thread.thread_id, lambda row: replace(row, model_metrics={"calls": 1}))
+    assert set(seen) == paths
+    assert store.threads.require(thread.thread_id).model_metrics == {"calls": 1}
+
+
+def test_append_can_record_activity_in_its_already_held_transaction(tmp_path):
+    from agent_py_agent.agent.conversation import ConversationStore
+    from agent_py_agent.agent.user_space.home_layout import home_paths
+    from agent_py_agent.tests.kept_helpers import kept_json
+
+    home = home_paths(tmp_path)
+    store = ConversationStore(home.owner_home_dir / "conversations")
+    thread = store.threads.create(owner_id="local/main")
+    db = kept_files.db_path_for_root(home.owner_home_dir, "user")
+    active = []
+
+    def accept(entry, *_):
+        writer = kept_files.open_transaction(db)
+        assert writer is not None and writer.in_transaction
+        store.threads.record_user_activity(entry.thread_id, request_id="combined", thread_locked=True)
+        active.append(kept_files.open_transaction(db) is writer)
+
+    entry = store.messages.append({"thread_id": thread.thread_id, "role": "user", "content": "一句话",
+                                   "metadata": {"conversation_request_id": "combined"}}, after_append_in_tx=accept)
+    row = kept_json(store.storage.thread_path(thread.thread_id))
+    assert active == [True]
+    assert row["last_user_message_id"] == entry.message_id
+    assert row["metadata"]["last_user_activity_request_id"] == "combined"
+    assert row["metadata"]["user_activity_generation"] == 1

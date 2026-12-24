@@ -2913,7 +2913,7 @@ class SessionListIndex:
 
     def refresh_page(self, *, budget) -> dict:
         """维护方显式推进一片，不等待前台持有的索引写锁。"""
-        if self._rt_active():
+        if self._rt_active(wait_ms=0):
             t = self._rt_info
             assert t is not None
             cutoff = time.time() - _LIST_CURSOR_TTL_SECONDS
@@ -2936,7 +2936,7 @@ class SessionListIndex:
                         "generation": self._rt_page_generation(ro_conn),
                         "publication_position": int(self._rt_meta(ro_conn, "task_change_position", "0")),
                     }
-            with kept_files.transaction(t.owner_root, scope="user", durable=False) as conn:
+            with kept_files.transaction(t.owner_root, scope="user", durable=False, wait_ms=0) as conn:
                 if not self._rt_meta(conn, "page_epoch"):
                     self._rt_put_meta(conn, "page_epoch", uuid.uuid4().hex)
                 complete = self._rt_refresh(conn, budget=budget, ensure_progress=True)

@@ -236,7 +236,6 @@ def _real_directory(root: Path, parts: tuple[str, ...] = ()) -> bool:
 # LLM: 只发现当前所有者的规范会话根；每级拒绝链接，不因发现路径而授予删除权。
 # 函数用途: 返回直接布局及运行时布局中的真实会话目录。
 def owner_conversation_roots(home) -> tuple[Path, ...]:
-    from ..common.nofollow_fs import NoFollowPathError
     from . import kept_files
     from .kept_file_families import resolve_kept_dir_ref
 
@@ -257,10 +256,7 @@ def owner_conversation_roots(home) -> tuple[Path, ...]:
             names, _, _ = kept_files.listing_page(threads, "*.json", limit=1)
         if not names:
             return False
-        try:
-            kept_files.verify_directory_path(owner, threads)
-        except NoFollowPathError:  # 只认原目录链，不把数据库记录当作路径权限。
-            return False
+        kept_files.verify_directory_path(owner, threads)
         return True
 
     direct = owner / "conversations"
@@ -274,11 +270,8 @@ def owner_conversation_roots(home) -> tuple[Path, ...]:
     runtime = owner.joinpath(*parts)
     scopes = set()
     if _real_directory(owner, parts):
-        try:
-            with os.scandir(runtime) as entries:
-                scopes.update(entry.name for entry in entries)
-        except (FileNotFoundError, NotADirectoryError):
-            pass
+        with os.scandir(runtime) as entries:
+            scopes.update(entry.name for entry in entries)
     if workspace_parts == ("workspace",) and resolve_kept_dir_ref(direct / "threads") is not None:
         scopes.update(kept_files.probe_wildcard_prefixes(owner, "user_ws_conv_thread"))
     for scope in sorted(scopes):

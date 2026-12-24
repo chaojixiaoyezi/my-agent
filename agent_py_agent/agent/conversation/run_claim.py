@@ -482,7 +482,6 @@ def _held_conversation_run_lane(request: ConversationRunLaneRequest) -> Iterator
         coalesced_thread_closeout_tx,
         enter_thread_turn_lane,
         exit_thread_turn_lane,
-        flush_thread_overlay,
     )
 
     claim = _acquire_conversation_run_claim(request)
@@ -512,15 +511,15 @@ def _held_conversation_run_lane(request: ConversationRunLaneRequest) -> Iterator
     finally:
         heartbeat.stop()
         exit_thread_turn_lane(request.store, request.thread_id)
-        with coalesced_thread_closeout_tx(request.store, request.thread_id):
-            flush_thread_overlay(request.store, request.thread_id)
+        with coalesced_thread_closeout_tx(request.store, request.thread_id) as commit_scope:
+            options = {"commit_scope": commit_scope} if commit_scope is not None else {}
             if request.recover_same_task_only:
                 # Future 结果与退出是不同事实。子调用实际仍可能运行时保留原 claim。
                 if error is None or not (
                     isinstance(error, (BoundedCallStillRunningError, ToolWriteContextUnavailable))
                     or request_resource_exit_unconfirmed(error)
                 ):
-                    request.store.claims.mark_lane_exited(request.thread_id, claim_id)
+                    request.store.claims.mark_lane_exited(request.thread_id, claim_id, **options)
             else:
                 request.store.claims.finish(
                     {
@@ -530,7 +529,7 @@ def _held_conversation_run_lane(request: ConversationRunLaneRequest) -> Iterator
                         "status": status,
                         "error": error,
                         "runtime_facts": dict(request.runtime_facts),
-                    }
+                    }, **options,
                 )
 
 
