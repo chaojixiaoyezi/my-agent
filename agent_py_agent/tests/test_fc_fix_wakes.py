@@ -7,6 +7,8 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.conversation import store_ledger_retention as retention
+from agent_py_agent.agent.conversation import store_observations as observations
+from agent_py_agent.agent.conversation import store_wake_publication as publication
 from agent_py_agent.agent.conversation.process_events import owner_has_pending_process_completions
 from agent_py_agent.agent.tooling.process_session_store import ProcessSessionStore, process_session_store_root
 from agent_py_agent.agent.user_space import kept_files
@@ -62,3 +64,31 @@ def test_receipt_read_budget_and_revision_delete_do_not_load_body(tmp_path, monk
     assert kept_exists(path)
     lane.unlink(path, kept_files.stat_file(path))
     assert not kept_exists(path)
+
+def test_paired_publication_holds_one_observation_lock_before_write(tmp_path, monkeypatch):
+    store, thread = _store(tmp_path, "local/main")
+    store.observations.append({"thread_id": thread, "summary": "initial"})
+    original_guard = observations._in_process_observation_guard
+    original_tx = publication._runtime_wake_write_tx
+    trace = []
+
+    @contextmanager
+    def guard(*args, **kwargs):
+        with original_guard(*args, **kwargs):
+            trace.append("observation")
+            yield
+
+    @contextmanager
+    def write(*args, **kwargs):
+        trace.append("write")
+        with original_tx(*args, **kwargs) as conn:
+            yield conn
+
+    monkeypatch.setattr(observations, "_in_process_observation_guard", guard)
+    monkeypatch.setattr(publication, "_runtime_wake_write_tx", write)
+    first, wake = store.wakes.append_observation(
+        {"thread_id": thread, "summary": "ordinary"}, {"thread_id": thread, "dedupe_key": "one-result"},
+    )
+    assert first.wake_signal_id == wake.wake_signal_id
+    assert trace.count("observation") == 1
+    assert trace.index("observation") < trace.index("write")

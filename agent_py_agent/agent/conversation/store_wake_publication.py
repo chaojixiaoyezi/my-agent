@@ -1844,6 +1844,7 @@ def _install(
     *,
     blocking: bool = True,
     obs_db_scope: tuple[Path, str] | None = None,
+    obs_conn: sqlite3.Connection | None = None,
 ) -> tuple[ObservationEvent | None, WakeSignal]:
     observation, frozen = _frozen_pair(record, record["thread_id"], record["dedupe_key"])
     installed = _installed_signal(storage, frozen)
@@ -1858,29 +1859,18 @@ def _install(
         installed = frozen
     if observation is not None:
         if obs_db_scope is not None:
-            from ..common.json_io import _lock_order_entry_points, path_thread_lock
             from .observation_index import (
                 insert_observation_in_tx,
                 mark_obs_direct_db_write,
                 note_conv_db_mutation,
             )
 
-            ledger = storage.observation_path(frozen.thread_id)
-            cat_fn, ordered_lock, _, _ = _lock_order_entry_points()
-            handle = path_thread_lock(ledger)
-            with ordered_lock(cat_fn(ledger, None), handle.lock, blocking=blocking, observed_path=ledger) as acquired:
-                if not acquired:
-                    raise BlockingIOError(errno.EAGAIN, "observation thread lock busy")
-                with _runtime_wake_write_tx(obs_db_scope[0], blocking=blocking, durable=True) as conn:
-                    observation = insert_observation_in_tx(
-                        conn,
-                        obs_db_scope[0],
-                        obs_db_scope[1],
-                        observation,
-                        allow_existing_identical=True,
-                    )
-            mark_obs_direct_db_write(*obs_db_scope)
-            note_conv_db_mutation(*obs_db_scope)
+            observation = insert_observation_in_tx(
+                obs_conn, *obs_db_scope, observation, allow_existing_identical=True,
+            )
+            kept = _kept_files()
+            kept.after_commit(obs_db_scope[0], lambda: mark_obs_direct_db_write(*obs_db_scope), scope="user")
+            kept.after_commit(obs_db_scope[0], lambda: note_conv_db_mutation(*obs_db_scope), scope="user")
         else:
             # 查找与追加在同一把观察账写锁内完成：兄弟发布者的在途追加不会被读成半行坏账，检查后也不会被别人抢先追加同一行。
             ledger = storage.observation_path(frozen.thread_id)
@@ -1914,6 +1904,7 @@ def publish_deduped(storage: ConversationStorage, signal: WakeSignal, *, observa
                      retain_handled: bool = False, blocking: bool = True,
                      supersedes: str = "") -> tuple[ObservationEvent | None, WakeSignal]:
     from .observation_index import ensure_storage_obs_db_active
+    from .store_observations import _in_process_observation_guard
 
     if type(retain_handled) is not bool:
         raise ValueError("wake retain_handled must be boolean")
@@ -1927,7 +1918,9 @@ def publish_deduped(storage: ConversationStorage, signal: WakeSignal, *, observa
             if ref is not None and (observation is None or obs_db_scope is not None)
             else ExitStack()
         )
-        with tx_ctx:
+        guard = (_in_process_observation_guard(storage.observation_path(signal.thread_id), blocking=blocking)
+                 if obs_db_scope is not None else ExitStack())
+        with guard, tx_ctx as conn:
             record = _read_record(path)
             if record is not None and _is_retired_wake_receipt(record):
                 # 旧收据保留原键占位，禁止覆盖或重新投递。
@@ -1940,7 +1933,7 @@ def publish_deduped(storage: ConversationStorage, signal: WakeSignal, *, observa
                     raise DataCorruptionError("wake publication retention or pair contract conflicts")
                 if record["phase"] == "prepared":
                     register_task_locator(storage, frozen, blocking=blocking)
-                    return _install(storage, path, record, blocking=blocking, obs_db_scope=obs_db_scope)
+                    return _install(storage, path, record, blocking=blocking, obs_db_scope=obs_db_scope, obs_conn=conn)
                 existing = _installed_signal(storage, frozen)
                 if existing is None:
                     raise DataCorruptionError("published wake signal is missing")
@@ -1971,7 +1964,7 @@ def publish_deduped(storage: ConversationStorage, signal: WakeSignal, *, observa
                 remove_task_locator(storage, old_to_retire)
             register_task_locator(storage, signal, blocking=blocking)
             write_private_json_file_atomic_unlocked(path, record)
-            return _install(storage, path, record, blocking=blocking, obs_db_scope=obs_db_scope)
+            return _install(storage, path, record, blocking=blocking, obs_db_scope=obs_db_scope, obs_conn=conn)
 
 
 # LLM: 回执只读原子快照，不取写锁、不迁移或补安装；prepared 不算完整交付，坏账不能退化为空。
