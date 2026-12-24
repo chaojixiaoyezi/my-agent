@@ -1498,9 +1498,19 @@ class ThreadStore:
                         or not isinstance(expected_message_tail, dict)):
             raise IdleCompactActivityChanged("idle failure recording requires a valid activity and message baseline")
 
-        # LLM: 消息锁仍持有时进入原线程原子更新，核最新活动及压缩代；既有失败不得因旧闲置候选被增减。
+        # LLM: 消息锁仍持有时进入原线程原子更新，核最新消息尾、活动及压缩代；既有失败不得因旧闲置候选被增减。
         # 函数用途: 只给当前有效基线增加一次失败，竞争则抛专用让位异常。
         def apply(thread: ConversationThread) -> ConversationThread:
+            if guarded:
+                from .store_messages import canonical_message_tail_marker
+
+                path = self.storage.message_path(thread_id)
+                try:
+                    unchanged = canonical_message_tail_marker(path, thread_id) == expected_message_tail
+                except (OSError, ValueError, TypeError, DataCorruptionError) as exc:
+                    raise IdleCompactActivityChanged("canonical messages unreadable before idle failure recording") from exc
+                if not unchanged:
+                    raise IdleCompactActivityChanged("canonical messages changed before idle failure recording")
             if thread.compact_generation != expected_generation:
                 if guarded:
                     raise IdleCompactActivityChanged("compact generation changed before idle failure recording")
@@ -1525,17 +1535,10 @@ class ThreadStore:
             )
 
         if guarded:
-            from ..common.json_io import locked_json_path
-            from .store_messages import canonical_message_tail_marker
+            from .message_scan import transcript_write_lock
 
             path = self.storage.message_path(thread_id)
-            with locked_json_path(path):
-                try:
-                    unchanged = canonical_message_tail_marker(path, thread_id) == expected_message_tail
-                except (OSError, ValueError, TypeError, DataCorruptionError) as exc:
-                    raise IdleCompactActivityChanged("canonical messages unreadable before idle failure recording") from exc
-                if not unchanged:
-                    raise IdleCompactActivityChanged("canonical messages changed before idle failure recording")
+            with transcript_write_lock(path):
                 return self.update_atomic(thread_id, apply)
         return self.update_atomic(thread_id, apply)
 
