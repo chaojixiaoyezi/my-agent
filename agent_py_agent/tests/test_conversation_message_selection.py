@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tracemalloc
 from dataclasses import replace
 
@@ -282,31 +283,31 @@ def test_replay_rejects_source_change_after_selection(conversation, mutation):
 
 
 def test_replay_cancel_and_early_close_release_file(conversation, monkeypatch):
-    from pathlib import Path
-
     store, tid = conversation
     _append(store, tid, '第一条')
     _append(store, tid, '第二条')
     stop = [False]
     selected = select_message_snapshot(store.messages, tid, interrupt_check=lambda: stop[0])
-    handles, original_open = [], Path.open
+    opened, closed, real_open, real_close = [], [], os.open, os.close
 
-    def opened(path, *args, **kwargs):
-        handle = original_open(path, *args, **kwargs)
-        handles.append(handle)
-        return handle
+    def open_(path, *args, **kwargs):
+        descriptor = real_open(path, *args, **kwargs)
+        if path == selected.path:
+            opened.append(descriptor)
+        return descriptor
 
-    monkeypatch.setattr(Path, 'open', opened)
+    monkeypatch.setattr(os, 'open', open_)
+    monkeypatch.setattr(os, 'close', lambda descriptor: (closed.append(descriptor), real_close(descriptor))[1])
     iterator = iter(selected)
     next(iterator)
     iterator.close()
-    assert handles and all(handle.closed for handle in handles)
+    assert len(opened) == 1 and opened == closed
     iterator = iter(selected)
     next(iterator)
     stop[0] = True
     with pytest.raises(InterruptedError):
         next(iterator)
-    assert all(handle.closed for handle in handles)
+    assert len(opened) == 2 and opened == closed
 
 
 def test_selection_cancellation_is_checked_during_first_scan(conversation):

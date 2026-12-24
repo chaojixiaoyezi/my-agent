@@ -308,17 +308,6 @@ def _missing_owner_home(agent: Any) -> Path | None:
     return None
 
 
-# LLM: 只给后台规划那一眼用。库的日志或主文件还在他的主文件夹里，主文件夹就没丢；同一步里规划马上要用这一眼比有没有新提交，
-#   所以不另外多看。会话目录丢了由前台入口照旧核对和重建。
-# 函数用途: 这个人自己的库还在原处。
-def _own_database_there(agent: Any) -> bool:
-    from .conversation.store_wakes import _kept_db_family_stamp
-    from .runtime_db.schema import runtime_db_path
-
-    home = getattr(getattr(agent, "home_paths", None), "owner_home_dir", None)  # absent: 没有主文件夹的代理由原来的办法核对
-    return isinstance(home, Path) and _kept_db_family_stamp(runtime_db_path(home)) not in (None, (None,))
-
-
 # 只修复已核实 owner 的缓存实例。
 # 函数用途: 沿唯一owner初始化入口修复已缓存实例的目录，冷读不会创建新用户或共享资源。
 def _restore_cached_owner_home(pool, owner: Any, agent: Any) -> None:
@@ -793,7 +782,7 @@ class OwnerScopedAgentPool:
         self._require_pool_owner(owner)
         key = (owner.provider, owner.owner_kind, owner.owner_id)
         hit = self._get_cached(key, hard=hard, touch=touch, planner=planner)
-        if hit is None or not (planner and _own_database_there(hit)) and _missing_owner_home(hit) is not None:
+        if hit is None or _missing_owner_home(hit) is not None:
             return None
         self._require_pool_owner(owner)
         return hit

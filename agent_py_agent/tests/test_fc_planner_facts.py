@@ -10,7 +10,7 @@ import pytest
 
 from agent_py_agent.agent.conversation.models import ConversationThread
 from agent_py_agent.agent.conversation.store import ConversationStore
-from agent_py_agent.agent.owner_scoped_pool import _missing_owner_home, _own_database_there
+from agent_py_agent.agent.owner_scoped_pool import _missing_owner_home
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.schema import runtime_db_path
 from agent_py_agent.agent.user_space import kept_files
@@ -130,9 +130,8 @@ def test_the_schedule_file_is_looked_at_with_the_next_plan(hot):
 
 
 def test_the_planner_sees_a_home_that_was_removed(hot):
-    assert _own_database_there(hot.agent)
+    assert _missing_owner_home(hot.agent) is None
     kept_files.close_connections(hot.home)
     hot.repository = None
     hot.home.rename(hot.home.with_name("away"))
-    assert not _own_database_there(hot.agent)
     assert _missing_owner_home(hot.agent) is not None

@@ -2,6 +2,8 @@
 # 模块用途: 覆盖冷C可选日志跳过、Count0原Agent路由及索引失败后原投影事实保持。
 import json
 
+import pytest
+
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts import logging as gateway_logging
 from agent_py_agent.agent.gateway_parts import recovery
@@ -12,6 +14,12 @@ from agent_py_agent.agent.gateway_parts.paths import (
 from agent_py_agent.agent.gateway_parts.queue_service import claim_request
 from agent_py_agent.agent.gateway_parts.request_client import GatewayAskParams, submit_gateway_ask
 from agent_py_agent.agent.settings import AgentConfig
+
+
+@pytest.fixture(autouse=True)
+def _one_line_is_a_group(monkeypatch):
+    # 这里核对的是各份副本的先后和重放，每写一行就发表；攒组由 test_fc_history_line_groups 核对。
+    monkeypatch.setattr("agent_py_agent.agent.gateway_parts.gateway_history_index._EXPORT_GROUP_ROWS", 1)
 
 
 # LLM: 队列/claim和canonical均由原Count0 producer在C出生前落盘；无模型、业务claim、P3或运行库行，不从JSON造执行许可。
@@ -100,8 +108,6 @@ def test_optional_index_io_failure_does_not_replay_committed_execution(tmp_path,
 # LLM: response已写但history失败时仍保留同一个canonical；重放只补原投影，不调用Agent或替代恢复裁决。
 # 函数用途: 覆盖冷C发布中断后原事实和异常对象保持，下一次仅修复派生输出。
 def test_cold_partial_projection_retry_keeps_original_terminal(tmp_path, monkeypatch):
-    import pytest
-
     paths, context, response, canonical, chunk = failure_case(tmp_path)
     terminal_bytes = canonical.read_bytes()
     failure = OSError('synthetic history interruption')

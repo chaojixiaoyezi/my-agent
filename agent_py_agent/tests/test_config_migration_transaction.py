@@ -65,13 +65,15 @@ def test_storage_transaction_direct_gateway_writer_cannot_replace_newer(tmp_path
 
 # LLM: RD-01退役专用测试的私有写性质迁到真实Gateway历史写入口，不再保留备用轮转实现。
 # 函数用途: 验证真实append/同ID替换的0600、0700、内容与幂等性。
-def test_storage_transaction_gateway_history_private_append_and_replace(tmp_path):
+def test_storage_transaction_gateway_history_private_append_and_replace(tmp_path, monkeypatch):
     import os
     import stat
     from types import SimpleNamespace
 
+    from agent_py_agent.agent.gateway_parts import gateway_history_index
     from agent_py_agent.agent.gateway_parts.io import append_gateway_history_once
 
+    monkeypatch.setattr(gateway_history_index, '_EXPORT_GROUP_ROWS', 1)  # 看的是副本文件，每写一行就发表
     root = tmp_path / 'gateway'
     paths = SimpleNamespace(root=root, history=root / 'gateway_requests.jsonl')
     before_umask = os.umask(0o022)

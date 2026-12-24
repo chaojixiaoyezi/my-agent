@@ -100,7 +100,9 @@ def _gateway_paths(tmp_path: Path) -> GatewayPaths:
     )
 
 
-def test_gateway_history_and_transition_lock_are_private(tmp_path: Path) -> None:
+def test_gateway_history_and_transition_lock_are_private(tmp_path: Path, monkeypatch) -> None:
+    # 看的是副本文件和它的锁，每写一行就发表；攒组由 test_fc_history_line_groups 核对。
+    monkeypatch.setattr("agent_py_agent.agent.gateway_parts.gateway_history_index._EXPORT_GROUP_ROWS", 1)
     paths = _gateway_paths(tmp_path)
 
     assert append_gateway_history_once(paths, {"id": "req-1", "status": "done"}) is True

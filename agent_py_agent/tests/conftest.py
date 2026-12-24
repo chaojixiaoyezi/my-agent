@@ -939,6 +939,9 @@ def make_fake_store_func():
             def fts_available(self) -> bool:
                 return self._fts_available
 
+            def take_waiting_rows(self) -> None:
+                pass
+
             def _read_content(self, row) -> str:
                 return "mock content"
 
