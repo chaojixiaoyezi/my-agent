@@ -19,7 +19,7 @@ from typing import Any
 from ..turn_end import normalize_turn_end_reason
 from .display_checkpoint import is_display_checkpoint
 from .input_media import _history_media_content, _InputMediaDelivery
-from .message_replay import message_rows_iterator
+from .message_replay import message_rows_iterator, opened_message_rows
 
 CANONICAL_NATIVE_MESSAGES_METADATA_KEY = "canonical_native_messages"
 CANONICAL_NATIVE_MESSAGES_SCHEMA = "conversation_native_messages.v1"
@@ -75,37 +75,37 @@ def provider_history_messages_from_rows(rows: Iterable[object]) -> tuple[dict[st
 # LLM: 两遍索引/输出都关闭上游；无ID行按位置绑定，不能以重建对象的id跨遍匹配；单次Iterable仍先固定引用。
 # 函数用途: 顺序生成独立原生消息，保持identified/匿名重复及display过滤语义，不驻留全部历史正文。
 def iter_provider_history_messages_from_rows(rows: Iterable[object]):
-    selected = rows if isinstance(rows, Sequence) else tuple(rows)
-    completed = completed_gateway_final_attempts(selected)
-    envelopes, anonymous_envelopes = {}, {}
-    with message_rows_iterator(selected) as iterator:
-        for index, row in enumerate(iterator):
-            if is_display_checkpoint(row) or superseded_gateway_final(row, completed) or not _has_native_envelope(row):
-                continue
-            identity = _row_turn_identity(row)
-            if identity:
-                envelopes[identity] = index
-            else:
-                anonymous_envelopes[_anonymous_row_key(row, index)] = index
-    emitted: set[str] = set()
-    with message_rows_iterator(selected) as iterator:
-        for index, row in enumerate(iterator):
-            if is_display_checkpoint(row) or superseded_gateway_final(row, completed):
-                continue
-            identity = _row_turn_identity(row)
-            envelope = envelopes.get(identity) if identity else None
-            if envelope is not None:
-                if identity not in emitted:
-                    yield from provider_history_native_messages_from_metadata(getattr(selected[envelope], 'metadata', None))
-                    emitted.add(identity)
-                continue
-            anonymous = anonymous_envelopes.get(_anonymous_row_key(row, index))
-            if anonymous is not None:
-                yield from provider_history_native_messages_from_metadata(getattr(selected[anonymous], 'metadata', None))
-                continue
-            legacy = _legacy_row_message(row)
-            if legacy is not None:
-                yield legacy
+    with opened_message_rows(rows if isinstance(rows, Sequence) else tuple(rows)) as selected:
+        completed = completed_gateway_final_attempts(selected)
+        envelopes, anonymous_envelopes = {}, {}
+        with message_rows_iterator(selected) as iterator:
+            for index, row in enumerate(iterator):
+                if is_display_checkpoint(row) or superseded_gateway_final(row, completed) or not _has_native_envelope(row):
+                    continue
+                identity = _row_turn_identity(row)
+                if identity:
+                    envelopes[identity] = index
+                else:
+                    anonymous_envelopes[_anonymous_row_key(row, index)] = index
+        emitted: set[str] = set()
+        with message_rows_iterator(selected) as iterator:
+            for index, row in enumerate(iterator):
+                if is_display_checkpoint(row) or superseded_gateway_final(row, completed):
+                    continue
+                identity = _row_turn_identity(row)
+                envelope = envelopes.get(identity) if identity else None
+                if envelope is not None:
+                    if identity not in emitted:
+                        yield from provider_history_native_messages_from_metadata(getattr(selected[envelope], 'metadata', None))
+                        emitted.add(identity)
+                    continue
+                anonymous = anonymous_envelopes.get(_anonymous_row_key(row, index))
+                if anonymous is not None:
+                    yield from provider_history_native_messages_from_metadata(getattr(selected[anonymous], 'metadata', None))
+                    continue
+                legacy = _legacy_row_message(row)
+                if legacy is not None:
+                    yield legacy
 
 
 def completed_gateway_final_attempts(rows: Iterable[object]) -> dict[tuple[str, str], str]:

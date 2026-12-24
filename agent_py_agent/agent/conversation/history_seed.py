@@ -5,11 +5,17 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Sequence
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import Any
 
-from .message_replay import MessageSnapshotRows, filtered_message_rows, message_rows_iterator
+from .message_replay import (
+    MessageSnapshotRows,
+    filtered_message_rows,
+    message_rows_iterator,
+    opened_message_rows,
+)
 from .native_history import (
     completed_gateway_final_attempts,
     provider_history_messages_from_rows,
@@ -44,6 +50,12 @@ class ProjectedHistoryRows(Sequence[Any]):
         with message_rows_iterator(self.rows) as rows:
             for row in rows:
                 yield self.project_row(row, current_epoch=self.current_epoch)
+
+    # 函数用途: 同一条投影规则，来源只打开一次。
+    @contextmanager
+    def opened(self):
+        with opened_message_rows(self.rows) as rows:
+            yield replace(self, rows=rows)
 
 
 # LLM: rows 是已按宿主原规则裁决过范围的冻结选择；project_row 必须是宿主原有的模块级单行投影函数。
@@ -90,15 +102,15 @@ def freeze_history_source(
 # 函数用途: 在文本准备边界把来源解析成 (role, content) 序列。
 def history_source_text_messages(source: ConversationHistorySource) -> tuple[tuple[str, str], ...]:
     messages: list[tuple[str, str]] = []
-    projected = source.projected_rows()
-    completed = completed_gateway_final_attempts(projected)
-    for row in projected:
-        if superseded_gateway_final(row, completed):
-            continue
-        role = str(getattr(row, "role", "") or "").strip().lower()
-        content = str(getattr(row, "content", "") or "")
-        if role in {"user", "assistant"} and (content or source.keep_empty_text):
-            messages.append((role, content))
+    with source.projected_rows().opened() as projected:
+        completed = completed_gateway_final_attempts(projected)
+        for row in projected:
+            if superseded_gateway_final(row, completed):
+                continue
+            role = str(getattr(row, "role", "") or "").strip().lower()
+            content = str(getattr(row, "content", "") or "")
+            if role in {"user", "assistant"} and (content or source.keep_empty_text):
+                messages.append((role, content))
     return tuple(messages)
 
 

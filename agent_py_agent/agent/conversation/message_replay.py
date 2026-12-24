@@ -8,10 +8,14 @@ from collections.abc import Callable, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import BinaryIO
 
 from ..runtime_errors import DataCorruptionError
 from .message_scan import _message_from_line, _validate_boundary, message_source_changed
 from .models import MessageLogEntry
+
+# measured: 2026-12-23 a conversation between two compactions is at most a few hundred KB; 256 KB reads it in 1-2 calls per pass
+_REPLAY_BUFFER_MAX_BYTES = 256 * 1024
 
 
 # LLM: 地址只是本次读取投影；hash绑定完整原字节，不能用ID/长度相同替代内容一致性。
@@ -35,6 +39,8 @@ class MessageSnapshotRows(Sequence[MessageLogEntry]):
     interrupt_check: Callable[[], bool] | None = None
     # 选择时热文件在整段会话中的起点（虚拟坐标）；热inode被合法冷转替换后据此在当前布局中定位原行。
     hot_base: int = 0
+    # 只在 opened 范围内有值：那次已经核对过身份和尾界的文件。
+    handle: BinaryIO | None = None
 
     # LLM: 不读文件或正文，条数只来自已验证选择结果。
     # 函数用途: 返回冻结范围的消息数量。
@@ -63,25 +69,39 @@ class MessageSnapshotRows(Sequence[MessageLogEntry]):
         raise_if_compact_interrupted(self.interrupt_check)
         if not self.addresses:
             return
-        with self.path.open('rb') as handle:
-            stat = os.fstat(handle.fileno())
-            moved = self.identity != (stat.st_dev, stat.st_ino)
-            if not moved:
-                _validate_boundary(handle, self.through, stat.st_size)
-                for address in self.addresses:
-                    raise_if_compact_interrupted(self.interrupt_check)
-                    handle.seek(address.offset)
-                    raw = handle.read(address.length)
-                    if len(raw) != address.length or hashlib.sha256(raw).digest() != address.digest:
-                        raise replay_source_changed(self.thread_id)
-                    row = _message_from_line(raw, self.thread_id)
-                    del raw
-                    raise_if_compact_interrupted(self.interrupt_check)
-                    yield row
-                    del row
+        with self.opened() as rows:
+            if rows.handle is None:
+                yield from replay_through_current_layout(self, self.hot_base, self.hot_base)
+                return
+            for address in self.addresses:
                 raise_if_compact_interrupted(self.interrupt_check)
-        if moved:
-            yield from replay_through_current_layout(self, self.hot_base, self.hot_base)
+                rows.handle.seek(address.offset)
+                raw = rows.handle.read(address.length)
+                if len(raw) != address.length or hashlib.sha256(raw).digest() != address.digest:
+                    raise replay_source_changed(self.thread_id)
+                row = _message_from_line(raw, self.thread_id)
+                del raw
+                raise_if_compact_interrupted(self.interrupt_check)
+                yield row
+                del row
+            raise_if_compact_interrupted(self.interrupt_check)
+
+    # LLM: 投影一段历史要走好几遍，还要按轮回头取信封行；逐遍、逐行重开时，会话越长打开次数越多。这里打开并核对一次，
+    #   范围内各遍共用这个句柄和它的读缓冲，逐行哈希照旧；出范围就关。热文件已换过时 handle 为 None，由每遍按当前布局重放。
+    # 函数用途: 给出一份绑定在同一次打开上的同一段历史。
+    @contextmanager
+    def opened(self):
+        if self.handle is not None or not self.addresses:
+            yield self
+            return
+        span = self.through - min(address.offset for address in self.addresses)
+        with self.path.open('rb', buffering=min(max(span, 1), _REPLAY_BUFFER_MAX_BYTES)) as handle:
+            info = os.fstat(handle.fileno())
+            if self.identity != (info.st_dev, info.st_ino):
+                yield self
+                return
+            _validate_boundary(handle, self.through, info.st_size)
+            yield replace(self, handle=handle)
 
     # LLM: 值比较仅为原序列调用者兼容；不缓存比较读出的正文，线程/覆盖权不由相等运算决定。
     # 函数用途: 保持与既有tuple/list结果的逐值比较行为。
@@ -185,3 +205,14 @@ def message_rows_iterator(rows):
         close = getattr(iterator, 'close', None)
         if close is not None:
             close()
+
+
+# 函数用途: 让要走几遍的投影只打开一次来源；内存里的序列没有文件可开，原样给回。
+@contextmanager
+def opened_message_rows(rows):
+    opened = getattr(rows, 'opened', None)  # absent: in-memory rows have no file
+    if opened is None:
+        yield rows
+        return
+    with opened() as bound:
+        yield bound
