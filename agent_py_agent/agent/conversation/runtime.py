@@ -5119,6 +5119,7 @@ def _gateway_due_progress_page(
     db_pair = (tick_db.runtime_mem_rev, tick_db.db_stamp) if tick_db is not None else None
     if not pending:
         if is_progress_store and not position:
+            start_rev = planning_dir_revision(policies_dir)
             idle_state = scheduler.__dict__.get("_gateway_progress_idle_state")
             if idle_state is not None:
                 if len(idle_state) == 4:
@@ -5139,12 +5140,12 @@ def _gateway_due_progress_page(
                 )
                 if (current < next_due_at
                         and db_pair_same
-                        and planning_dir_revision(policies_dir) == saved_rev
+                        and start_rev == saved_rev
                         and _planner_dir_stat_stamp(policies_dir) == saved_stamp):
                     return []
                 scheduler._gateway_progress_idle_state = None
             scheduler._gateway_progress_sweep_start = (
-                planning_dir_revision(policies_dir),
+                start_rev,
                 _planner_dir_stat_stamp(policies_dir),
                 _math.inf,
                 db_pair,

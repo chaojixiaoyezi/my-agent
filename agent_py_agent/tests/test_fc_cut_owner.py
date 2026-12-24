@@ -1,13 +1,16 @@
 """同一用户的普通规划与展示：只使用新建的合成输入。"""
 from __future__ import annotations
 
+import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
 from agent_py_agent.agent.conversation import ConversationStore, session_list_index
+from agent_py_agent.agent.conversation import runtime as conversation_runtime
 from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft
 from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionScanBudget
 from agent_py_agent.agent.runtime_db.recovery_guard import sqlite_wakeup
@@ -113,3 +116,44 @@ def test_published_page_sees_separate_writer_next_wake(tmp_path, runtime):
     finally:
         if runtime:
             kept_files.close_connections(owner, scope="user")
+
+
+def _idle_progress(tmp_path):
+    store = ConversationStore(tmp_path / "conversations")
+    thread = store.threads.create(owner_id="local/alice", title="ordinary")
+    directory = store.storage.policies_dir
+    directory.mkdir(parents=True, exist_ok=True)
+    # 合成一处早已存在的空目录，不靠 sleep 把新目录等成可信的旧目录。
+    os.utime(directory, (100, 100))
+    scheduler = SimpleNamespace(store=store)
+    with sqlite_wakeup():
+        assert conversation_runtime._gateway_due_progress_page(
+            scheduler, current=100.0, deadline=float("inf"),
+        ) == []
+    assert scheduler._gateway_progress_idle_state is not None
+    return scheduler, thread.thread_id
+
+
+def test_progress_sweep_reads_start_revision_once_and_checks_end(tmp_path):
+    scheduler, thread_id = _idle_progress(tmp_path)
+    scheduler.store.progress.create({"thread_id": thread_id, "now": 100.0, "interval_seconds": 60})
+    with sqlite_wakeup(), patch.object(conversation_runtime, "planning_dir_revision",
+                                       wraps=conversation_runtime.planning_dir_revision) as reads:
+        due = conversation_runtime._gateway_due_progress_page(
+            scheduler, current=101.0, deadline=float("inf"),
+        )
+    assert due == []
+    assert reads.call_count == 2  # 普通写入使旧快照失效：读前一次，读后再取一次。
+
+
+def test_progress_next_wake_observes_other_writers_new_due_policy(tmp_path):
+    scheduler, thread_id = _idle_progress(tmp_path)
+    with ThreadPoolExecutor(max_workers=1) as writer:
+        policy = writer.submit(scheduler.store.progress.create, {
+            "thread_id": thread_id, "now": 100.0, "interval_seconds": 5,
+        }).result()
+    with sqlite_wakeup():
+        due = conversation_runtime._gateway_due_progress_page(
+            scheduler, current=106.0, deadline=float("inf"),
+        )
+    assert [entry.policy_id for entry in due] == [policy.policy_id]
