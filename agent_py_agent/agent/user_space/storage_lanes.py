@@ -236,27 +236,49 @@ def _real_directory(root: Path, parts: tuple[str, ...] = ()) -> bool:
 # LLM: 只发现当前所有者的规范会话根；每级拒绝链接，不因发现路径而授予删除权。
 # 函数用途: 返回直接布局及运行时布局中的真实会话目录。
 def owner_conversation_roots(home) -> tuple[Path, ...]:
+    from . import kept_files
+    from .kept_file_families import resolve_kept_dir_ref
+
     owner = Path(home.owner_home_dir)
     workspace = Path(home.owner_workspace_dir)
     roots = []
-    if _real_directory(owner, ("conversations", "threads")):
-        roots.append(owner / "conversations")
+    if not _real_directory(owner):
+        return ()
+
+    def recorded_root(root):
+        threads = root / "threads"
+        ref = resolve_kept_dir_ref(threads)
+        if ref is None or ref.root != owner:
+            return False
+        with kept_files.readonly_probe_scope(owner):
+            if not kept_files.is_family_marked(owner, ref.family):
+                return False
+            names, _, _ = kept_files.listing_page(threads, "*.json", limit=1)
+        if not names:
+            return False
+        kept_files.verify_directory_path(owner, threads)
+        return True
+
+    direct = owner / "conversations"
+    if _real_directory(owner, ("conversations", "threads")) or recorded_root(direct):
+        roots.append(direct)
     try:
         workspace_parts = workspace.relative_to(owner).parts
     except ValueError:
         return tuple(roots)
     parts = (*workspace_parts, "runtime", "workspaces")
-    if not _real_directory(owner, parts):
-        return tuple(roots)
     runtime = owner.joinpath(*parts)
-    try:
+    scopes = set()
+    if _real_directory(owner, parts):
         with os.scandir(runtime) as entries:
-            scopes = sorted(entry.name for entry in entries)
-    except (FileNotFoundError, NotADirectoryError):
-        return tuple(roots)
-    for scope in scopes:
-        if _real_directory(owner, (*parts, scope, "conversations")):
-            roots.append(runtime / scope / "conversations")
+            scopes.update(entry.name for entry in entries)
+    if workspace_parts == ("workspace",) and resolve_kept_dir_ref(direct / "threads") is not None:
+        scopes.update(kept_files.probe_wildcard_prefixes(owner, "user_ws_conv_thread"))
+    for scope in sorted(scopes):
+        root = runtime / scope / "conversations"
+        if (scope not in {".", ".."} and Path(scope).name == scope
+                and (_real_directory(owner, (*parts, scope, "conversations")) or recorded_root(root))):
+            roots.append(root)
     return tuple(roots)
 
 

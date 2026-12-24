@@ -39,7 +39,7 @@ def _small_proof(directory):
     """最多17项区分小目录，工作量由条数封顶；原子换叶的 inode 使同时间刻度的变更也可见。"""
     tok = kept_files.change_token(directory)
     if tok is not None:
-        names = kept_files.listing(directory, "*.json", page_size=32)
+        names = kept_files.listing(directory, "*.json", limit=17)
         if len(names) > 16:
             return None, 17, None
         return hashlib.sha256(json.dumps([tok, list(names)]).encode()).hexdigest(), len(names), names
@@ -258,13 +258,8 @@ def _advance_portable_resident(conn):
 def _page(conn, key, directory, cursor):
     if kept_files.active_dir(directory) is not None:
         after = str(cursor.get("_kept_after") or "")
-        remaining = [name for name in kept_files.listing(directory, "*.json") if name > after]
-        if not remaining:
-            return [], {}, True
-        picked = remaining[0]
-        next_cursor = dict(cursor)
-        next_cursor["_kept_after"] = picked
-        return [picked], next_cursor, len(remaining) == 1
+        names, next_after, complete = kept_files.listing_page(directory, "*.json", after=after, limit=1)
+        return list(names), {**cursor, "_kept_after": next_after} if names else {}, complete
     if _NATIVE:
         return directory_page(directory.parent, (directory.name,), cursor, 1)
     # Windows 没有可恢复的 dir_fd cookie：固定槽只接纳队首，不淘汰进行中的流。

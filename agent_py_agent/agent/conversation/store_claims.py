@@ -55,12 +55,19 @@ def claim_release_generation(release: _ReleaseGeneration) -> int:
 
 
 def _notify_claim_release(path: Path) -> None:
-    with _RELEASE_LOCK:
-        release = _RELEASES.get(path)
-        if release is not None:
-            release.generation += 1
-            for wake in release.waiters:
-                wake.set()
+    def notify():
+        with _RELEASE_LOCK:
+            release = _RELEASES.get(path)
+            if release is not None:
+                release.generation += 1
+                for wake in release.waiters:
+                    wake.set()
+
+    ref = kept_files.active_ref(path)
+    if ref is None:
+        notify()
+    else:
+        kept_files.after_commit(ref.root, notify, scope="user")
 
 
 def _is_gateway_claim(claim: dict) -> bool:
@@ -673,7 +680,7 @@ class ClaimStore:
             raise
         return updated if renewed else None
 
-    def mark_lane_exited(self, thread_id: str, claim_id: str) -> None:
+    def mark_lane_exited(self, thread_id: str, claim_id: str, *, commit_scope=None) -> None:
         """真实车道退出后留下精确凭证，同时拒绝该代次的迟到续租。"""
         if not claim_id:
             return
@@ -692,7 +699,7 @@ class ClaimStore:
             return {**data, "lane_exit": {"claim_id": claim_id, "owner_process": data["owner_process"]}}
 
         try:
-            update_json_file_atomic(path, record, require_existing=True)
+            update_json_file_atomic(path, record, require_existing=True, **({"commit_scope": commit_scope} if commit_scope else {}))
         except FileNotFoundError:
             return
         if recorded:
@@ -701,7 +708,7 @@ class ClaimStore:
     # LLM: Finish by exact claim ID, or by host-published exact task at Gateway terminal commit.
     # Task-only cleanup requires recovery affinity and running state; it cannot close a later task.
     # 函数用途: 原子释放租约并保留真实终态；重启后的失败收尾不依赖线程仍能读取。
-    def finish(self, request: dict, *, expected_owner_epoch: int | None = None) -> dict[str, Any] | None:
+    def finish(self, request: dict, *, expected_owner_epoch: int | None = None, commit_scope=None) -> dict[str, Any] | None:
         from ..concurrency.lock_order import LockLevel, path_category
         from ..user_space.owner_epoch import check_store_terminal_epoch
 
@@ -782,7 +789,7 @@ class ClaimStore:
             return payload
 
         with path_category(claim_path, LockLevel.TASK_STORE):
-            updated = update_json_file_atomic(claim_path, updater)
+            updated = update_json_file_atomic(claim_path, updater, **({"commit_scope": commit_scope} if commit_scope else {}))
         if finished:
             _notify_claim_release(claim_path)
         return updated if finished else None

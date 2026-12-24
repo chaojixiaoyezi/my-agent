@@ -151,9 +151,10 @@ def maintain_session_task_payloads_lane(request) -> dict:
         parts = tasks_dir.relative_to(owner).parts
         kept_mode = kept_files.active_dir(tasks_dir) is not None
         while not budget.exhausted(receipt["items"], receipt["bytes"]):
+            previous = position
             if kept_mode:
                 after = str(position.get("kept_after") or "") if isinstance(position, dict) else ""
-                remaining_names = [item for item in kept_files.listing(tasks_dir, "*.json") if item > after]
+                remaining_names, _, _ = kept_files.listing_page(tasks_dir, "*.json", after=after, limit=1)
                 if not remaining_names:
                     name = None
                     visited = 0
@@ -166,7 +167,6 @@ def maintain_session_task_payloads_lane(request) -> dict:
                     position = {"kept_after": name}
             else:
                 try:
-                    previous = position
                     name, position, visited, complete = lane_directory_entry(
                         owner, parts, position, require_dir_fd=os.name != "nt",
                     )

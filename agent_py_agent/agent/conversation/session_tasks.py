@@ -30,7 +30,6 @@ from ..gateway_parts.io import (
     write_json_file_atomic,
 )
 from ..user_space import kept_files
-from ..user_space.kept_file_families import extract_user_owner_root
 from .business_contracts import BusinessContextIntent, BusinessExecutionContext
 from .models import new_id
 from .store_io import safe_file_stem
@@ -181,17 +180,11 @@ def _write_completion_metadata(host, task, updater, *, deadline=None):
         return replace(current, metadata=updater(current)).to_dict()
     store = host.conversation_store.session_tasks
     path = store._path(task.task_id)
-    split = extract_user_owner_root(path.parts)
-    tx_scope = (
-        kept_files.transaction(split[0], scope="user", durable=False)
-        if split is not None and kept_files.active_ref(path) is not None
-        else nullcontext()
-    )
-    with tx_scope:
-        saved = SessionTask.from_dict(store._update_task(task.task_id, update, deadline=deadline))
-        options = {} if deadline is None else {"blocking": False}
-        store._learning_index().publish(path, **options)
-    return saved
+    options = {} if deadline is None else {"blocking": False}
+    return SessionTask.from_dict(store._update_task(
+        task.task_id, update, deadline=deadline,
+        after_write=lambda _: store._learning_index().publish(path, **options),
+    ))
 
 
 # LLM: 仅原执行和活 claim 可暂存脱敏材料；同身份重放复用首次快照，不授予完成或学习资格。
@@ -858,13 +851,7 @@ class SessionTaskStore:
     def _update_task(self, task_id, updater, *, after_write=None, deadline=None):
         path = self._path(task_id)
         index = self._list_index()
-        split = extract_user_owner_root(path.parts)
-        tx_scope = (
-            kept_files.transaction(split[0], scope="user", durable=False)
-            if split is not None and kept_files.active_ref(path) is not None
-            else nullcontext()
-        )
-        with tx_scope, ExitStack() as locks:
+        with ExitStack() as locks:
             def prepare(payload):
                 updated = updater(payload)
                 # Acquire the publication lock only after the canonical read and validation.
@@ -949,10 +936,8 @@ class SessionTaskStore:
             raise ValueError("invalid read-only session task page")
         if kept_files.active_dir(self._dir()) is not None:
             after = str((cursor or {}).get("kept_after") or "")
-            remaining = [name for name in kept_files.listing(self._dir(), "*.json") if name > after]
-            names = remaining[:limit]
-            complete = len(remaining) <= limit
-            position = {"kept_after": "" if complete or not names else names[-1], "last_scanned": len(names)}
+            names, next_after, complete = kept_files.listing_page(self._dir(), "*.json", after=after, limit=limit)
+            position = {"kept_after": next_after, "last_scanned": len(names)}
         else:
             from ..user_space.directory_paging import directory_page
 
@@ -1346,15 +1331,33 @@ class SessionTaskStore:
                 created_at=current, updated_at=current, metadata=metadata,
             )
             path = self._path(task.task_id)
-            split = extract_user_owner_root(path.parts)
-            tx_scope = (
-                kept_files.transaction(split[0], scope="user", durable=False)
-                if split is not None and kept_files.active_ref(path) is not None
-                else nullcontext()
-            )
-            with tx_scope, self._list_index().track_task_change(path):
-                write_json_file_atomic(path, task.to_dict())
-                self._write_lookup_indexes(key, str(draft.body_dedupe_key or "").strip(), task.task_id)
+            body_key = str(draft.body_dedupe_key or "").strip()
+            ref = kept_files.active_ref(path)
+            if ref is None:
+                with self._list_index().track_task_change(path):
+                    write_json_file_atomic(path, task.to_dict())
+                    self._write_lookup_indexes(key, body_key, task.task_id)
+            else:
+                from .store_threads import _update_locked_kept_row
+
+                lookups = self._lookup_rows(key, body_key)
+                with ExitStack() as held:
+                    for row_path in (path, *(item[0] for item in lookups)):
+                        held.enter_context(locked_json_path(row_path))
+                    with self._list_index().track_task_change(path), kept_files.transaction(ref.root, scope="user", durable=False):
+                        def insert(_data, exists):
+                            if exists:
+                                raise FileExistsError("session task already exists: retained_rows=1")
+                            return task.to_dict()
+
+                        _update_locked_kept_row(path, insert)
+                        for lookup, schema in lookups:
+                            def bind(data, exists, schema=schema):
+                                if exists and data.get("task_id") != task.task_id:
+                                    raise ValueError("session task lookup belongs to a different task: retained_rows=1")
+                                return {**data, "schema_version": schema, "task_id": task.task_id}
+
+                            _update_locked_kept_row(lookup, bind)
             return task
 
     def _validate_business_owner(self, draft: SessionTaskDraft, owner_id: str) -> None:
@@ -1402,13 +1405,15 @@ class SessionTaskStore:
     # LLM: 索引只是查找用，权威仍是每任务文件；键为空表示不需要该索引，不写文件。
     # 函数用途: 写去重索引与正文反向索引。
     def _write_lookup_indexes(self, dedupe_key: str, body_dedupe_key: str, task_id: str) -> None:
+        for path, schema in self._lookup_rows(dedupe_key, body_dedupe_key):
+            _write_index(path, schema, task_id)
+
+    def _lookup_rows(self, dedupe_key, body_dedupe_key):
         pairs = (
             (self._dedupe_path(dedupe_key), "session_task_dedupe.v1", dedupe_key),
             (self._body_index_path(body_dedupe_key), "session_task_body_index.v1", body_dedupe_key),
         )
-        for path, schema_version, key in pairs:
-            if key:
-                _write_index(path, schema_version, task_id)
+        return [(path, schema) for path, schema, key in pairs if key]
 
     # LLM: 正文反向索引只做查找，权威仍是每任务文件；坏索引返回 None，不把读坏当"没有任务"处理。
     # 函数用途: 按目标 guidance 队列键找回它对应的会话任务。
@@ -1510,16 +1515,8 @@ class SessionTaskStore:
             return updated.to_dict()
 
         path = self._path(task_id)
-        split = extract_user_owner_root(path.parts)
-        tx_scope = (
-            kept_files.transaction(split[0], scope="user", durable=False)
-            if split is not None and kept_files.active_ref(path) is not None
-            else nullcontext()
-        )
-        with tx_scope:
-            with path_category(path, LockLevel.TASK_STORE):
-                self._update_task(task_id, updater)
-            self._learning_index().publish(path)
+        with path_category(path, LockLevel.TASK_STORE):
+            self._update_task(task_id, updater, after_write=lambda _: self._learning_index().publish(path))
         loaded = self.load(task_id)
         assert loaded is not None
         return loaded

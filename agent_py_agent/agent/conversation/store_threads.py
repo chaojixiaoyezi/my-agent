@@ -13,7 +13,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -133,11 +133,27 @@ def _thread_path_key(path: Path) -> str:
     return os.path.abspath(os.fspath(path))
 
 
-def _owner_kept_tx(path: Path, *, durable: bool = False):
+def _owner_kept_tx(path: Path, *, durable: bool = False, blocking: bool = True):
     split = extract_user_owner_root(path.parts)
     if split is None or not (kept_files.is_writable_process() or kept_files.is_enabled(split[0], scope="user")):
         return nullcontext()
-    return kept_files.transaction(split[0], scope="user", durable=durable)
+    return kept_files.transaction(split[0], scope="user", durable=durable, wait_ms=None if blocking else 0)
+
+
+@contextmanager
+def _binding_write_scope(storage, thread_paths=(), *, claim=None, bindings=True, blocking=True):
+    bound_paths = (storage.bindings_path, storage.user_latest_path) if bindings else ()
+    paths = (*sorted(thread_paths), *bound_paths)
+    if not all(kept_files.will_use_kept(path) for path in paths):
+        yield False
+        return
+    with ExitStack() as held:
+        for path in paths:
+            held.enter_context(locked_file_transition(path, blocking=blocking))
+        if claim is not None:
+            held.enter_context(locked_file_transition(claim, blocking=blocking))
+        with _owner_kept_tx(paths[0], blocking=blocking):
+            yield True
 
 
 def _resolve_store_threads(store: object) -> tuple[ConversationStorage | None, ThreadStore | None]:
@@ -176,15 +192,32 @@ def _is_thread_lane_active(path_key: str) -> bool:
     return _ACTIVE_TURN_LANES.get(path_key, 0) > 0
 
 
+@contextmanager
 def coalesced_thread_closeout_tx(store: object, thread_id: str):
-    storage, _ = _resolve_store_threads(store)
-    selected = str(thread_id or "").strip()
-    if storage is None or not selected:
-        return nullcontext()
-    return _owner_kept_tx(storage.thread_path(selected), durable=False)
+    storage, threads = _resolve_store_threads(store)
+    if storage is None:
+        yield None
+        return
+    path = storage.thread_path(thread_id)
+    if _thread_path_key(path) not in _THREAD_OVERLAYS:
+        yield None
+        return
+    with locked_json_path(path):
+        @contextmanager
+        def under_claim_lock():
+            # 通用 claim 更新只在取得原认领锁后进入 commit_scope。
+            with _owner_kept_tx(path):
+                flush_staged_thread_path(path, threads_store=threads, thread_locked=True)
+                yield
+
+        try:
+            yield under_claim_lock
+        finally:
+            # 没有待写 claim（例如仍在执行或已经收尾）也要独立交清本回合会话字段。
+            flush_staged_thread_path(path, threads_store=threads, thread_locked=True)
 
 
-def flush_staged_thread_path(path: Path, *, threads_store: ThreadStore | None = None) -> bool:
+def flush_staged_thread_path(path: Path, *, threads_store: ThreadStore | None = None, thread_locked: bool = False) -> bool:
     path_key = _thread_path_key(path)
     if path_key not in _THREAD_OVERLAYS:
         return False
@@ -192,7 +225,7 @@ def flush_staged_thread_path(path: Path, *, threads_store: ThreadStore | None = 
     if ref is None:
         _THREAD_OVERLAYS.pop(path_key, None)
         return False
-    with locked_json_path(path):
+    with nullcontext() if thread_locked else locked_json_path(path):
         overlay = _THREAD_OVERLAYS.get(path_key)
         if overlay is None:
             return False
@@ -211,8 +244,12 @@ def flush_staged_thread_path(path: Path, *, threads_store: ThreadStore | None = 
 
             dir_before = _stamp(path.parent)
             new_rev = kept_files.write(path, encoded, durable=False)
-            _THREAD_OVERLAYS.pop(path_key, None)
-            _store_cached_thread_version(path, new_rev, len(encoded), overlay.thread)
+            def committed():
+                if _THREAD_OVERLAYS.get(path_key) is overlay:
+                    _THREAD_OVERLAYS.pop(path_key)
+                _store_cached_thread_version(path, new_rev, len(encoded), overlay.thread)
+
+            kept_files.after_commit(ref.root, committed, scope="user")
             target_store = threads_store if threads_store is not None else ThreadStore(ConversationStorage(path.parent.parent, initialize=False))
             publish_thread(target_store, path, source_before=dir_before)
         return True
@@ -251,6 +288,34 @@ _BINDING_LOOKUP_CACHE_MAX_ENTRIES = 4096
 _BINDING_LOOKUP_CACHE_MAX_ENTRY_BYTES = 8192
 _BINDING_LOOKUP_CACHE: OrderedDict[tuple[str, str], tuple[tuple[int, int, int, int] | int, str]] = OrderedDict()
 _BINDING_LOOKUP_CACHE_LOCK = threading.Lock()
+
+
+def _update_locked_kept_row(path, updater):
+    """原路径锁及同一 owner 写事务已持有。使用相同解码、代次门和序列化，不再重取锁。"""
+    from ..common.json_io import (
+        check_io_deadline,
+        write_private_json_file_atomic_no_newline_unlocked,
+    )
+    from ..contracts.optimization_contracts import require_schema_generation
+    from ..gateway_parts.io import (
+        _mark_gateway_request_started,
+        _read_json_dict_unlocked_report,
+        _serialized_matches,
+        gateway_cleanup_deadline,
+    )
+
+    deadline = gateway_cleanup_deadline()
+    check_io_deadline(deadline)
+    data, readable, raw, version = _read_json_dict_unlocked_report(path)
+    if not readable and version is not None:
+        raise DataCorruptionError("unreadable conversation row: retained_rows=1")
+    require_schema_generation(data)
+    updated = updater(data, version is not None)
+    require_schema_generation(updated)
+    if not readable or not _serialized_matches(updated, raw):
+        _mark_gateway_request_started()
+        write_private_json_file_atomic_no_newline_unlocked(path, updated, deadline=deadline)
+    return updated
 
 
 def _binding_version_token(path: Path) -> tuple[int, int, int, int] | int | None:
@@ -1088,9 +1153,10 @@ class ThreadStore:
                 updated_at=max(latest.updated_at, current),
             )
 
-        with _owner_kept_tx(self.storage.threads_dir, durable=False):
-            updated = self.update_atomic(thread_id, apply, **({} if blocking else {"blocking": False}))
-            self._write_binding_indexes(binding, **({} if blocking else {"blocking": False}))
+        with _binding_write_scope(self.storage, (self.storage.thread_path(thread_id),), blocking=blocking) as held:
+            options = {} if blocking else {"blocking": False}
+            updated = self.update_atomic(thread_id, apply, **options, **({"thread_locked": True} if held else {}))
+            self._write_binding_indexes(binding, **options, **({"rows_locked": True} if held else {}))
         return updated
 
     # LLM: store_threads 的持久化合同：返回按活动时间排序的线程列表，需要坏账信息时调用 list_report；修改须同步本领域调用方与存储回归。
@@ -1122,7 +1188,7 @@ class ThreadStore:
         page_size = max(1, min(16, limit))
         if kept_dir_read_active(self.storage.threads_dir):
             after = str(state.get("kept_after") or "")
-            names = [name for name in kept_files.listing(self.storage.threads_dir, "*.json") if name > after]
+            names, _, eof = kept_files.listing_page(self.storage.threads_dir, "*.json", after=after, limit=page_size)
             idx = 0
             while idx < len(names) and len(rows) < page_size and not budget.exhausted():
                 name = names[idx]
@@ -1134,7 +1200,7 @@ class ThreadStore:
                 except ValueError:  # keep: noncanonical thread name skipped during discovery
                     continue
                 rows.append(name[:-5])
-            done = idx >= len(names)
+            done = eof and idx == len(names)
             return rows, [], {"kept_after": "" if done else after, "complete": done}, done
 
         from ..user_space.directory_paging import directory_page
@@ -1227,7 +1293,8 @@ class ThreadStore:
     # LLM: 用户活动独立于updated_at；同请求去重，原线程锁内只更新活动字段，不把后台元数据当新输入。
     # 函数用途: 登记真实用户发言时间和单调代次，供闲置压缩提交核验。
     def record_user_activity(self, thread_id: str, *, request_id: str = "", now: float | None = None,
-                             validate: Callable[[ConversationThread], None] | None = None) -> ConversationThread:
+                             validate: Callable[[ConversationThread], None] | None = None,
+                             thread_locked: bool = False) -> ConversationThread:
         if request_id:
             cached, load_error = self.load_report(thread_id)
             if load_error is None and cached is not None and (cached.metadata or {}).get("last_user_activity_request_id") == request_id:
@@ -1250,16 +1317,7 @@ class ThreadStore:
                             last_user_activity_request_id=request_id)
             return replace(thread, metadata=metadata, updated_at=max(thread.updated_at, current))
 
-        if (
-            request_id
-            and now is None
-            and type(self).update_atomic is ThreadStore.update_atomic
-            and "update_atomic" not in self.__dict__
-        ):
-            return self._update_atomic_impl(
-                thread_id, apply, blocking=True, publish_index=True, stage_intake=True
-            )
-        return self.update_atomic(thread_id, apply)
+        return self.update_atomic(thread_id, apply, **({"thread_locked": True} if thread_locked else {}))
 
     # LLM: 唯一CAS推进提交链；闲置按append锁→线程锁核指纹及活动代；冷转透传显式compact根，失败只给同head写维护事实。
     # 函数用途: 原子提交摘要及工具收缩；获胜thread可在原锁内冷转原文，维护失败不回滚摘要或另建提交权威。
@@ -1375,14 +1433,17 @@ class ThreadStore:
                 updated_at=current,
             )
 
-        from ..common.json_io import locked_json_path
-        from .message_scan import recover_transcript_transition, rotate_committed_transcript
+        from .message_scan import (
+            recover_transcript_transition,
+            rotate_committed_transcript,
+            transcript_write_lock,
+        )
         from .store_messages import canonical_message_tail_marker
 
         path = self.storage.message_path(thread_id)
         if idle_compact:
             # 闲置提交仅在“复核消息尾 + 原子写 thread head”窗口内持消息锁，避免把索引/冷转 I/O 拖进外层锁。
-            with locked_json_path(path):
+            def guarded_apply(thread):
                 recover_transcript_transition(path)
                 try:
                     unchanged = canonical_message_tail_marker(path, thread_id) == expected_message_tail
@@ -1390,7 +1451,10 @@ class ThreadStore:
                     raise IdleCompactActivityChanged("canonical messages unreadable before idle commit") from exc
                 if not unchanged:
                     raise IdleCompactActivityChanged("canonical messages changed before idle commit")
-                updated = self.update_atomic(thread_id, apply)
+                return apply(thread)
+
+            with transcript_write_lock(path):
+                updated = self.update_atomic(thread_id, guarded_apply)
         else:
             updated = self.update_atomic(thread_id, apply)
         if compact_root is not None:
@@ -1525,18 +1589,21 @@ class ThreadStore:
             )
 
         if guarded:
-            from ..common.json_io import locked_json_path
+            from .message_scan import transcript_write_lock
             from .store_messages import canonical_message_tail_marker
 
             path = self.storage.message_path(thread_id)
-            with locked_json_path(path):
+            def guarded_apply(thread):
                 try:
                     unchanged = canonical_message_tail_marker(path, thread_id) == expected_message_tail
                 except (OSError, ValueError, TypeError, DataCorruptionError) as exc:
                     raise IdleCompactActivityChanged("canonical messages unreadable before idle failure recording") from exc
                 if not unchanged:
                     raise IdleCompactActivityChanged("canonical messages changed before idle failure recording")
-                return self.update_atomic(thread_id, apply)
+                return apply(thread)
+
+            with transcript_write_lock(path):
+                return self.update_atomic(thread_id, guarded_apply)
         return self.update_atomic(thread_id, apply)
 
     # LLM: 详细输出级别是线程本地控制字段，必须只原子更新它本身，不覆盖其它线程状态。
@@ -1641,12 +1708,18 @@ class ThreadStore:
         path = self.storage.thread_path(thread.thread_id)
         root_key = self._dir_key()
         _drop_thread_overlay(path)
-        with _owner_kept_tx(path, durable=False):
+        with ExitStack() as transaction:
             _enter_non_display_mutation(root_key)
             try:
                 options = {} if blocking else {"blocking": False}
                 if prepared_path is not None:
                     options["prepared_path"] = prepared_path
+                if kept_files.will_use_kept(path):
+                    def enter_writer(stage):
+                        if stage == "validate":
+                            transaction.enter_context(_owner_kept_tx(path, blocking=blocking))
+
+                    options["write_stage"] = enter_writer
                 dir_before = _stamp(self.storage.threads_dir)
                 write_json_file_atomic(path, thread.to_dict(), **options)
             finally:
@@ -1662,7 +1735,6 @@ class ThreadStore:
         *,
         blocking: bool = True,
         publish_index: bool = True,
-        stage_intake: bool = False,
         thread_locked: bool = False,
     ) -> ConversationThread:
         path = self.storage.thread_path(thread_id)
@@ -1678,11 +1750,11 @@ class ThreadStore:
                 db_key = str(kept_files.db_path_for_root(ref.root, "user"))
                 already_in_tx = kept_files._LOCAL.txn_depth.get(db_key, 0) > 0
                 in_lane = _is_thread_lane_active(path_key)
-                may_stage = (stage_intake or in_lane) and blocking and not already_in_tx
+                may_stage = in_lane and not publish_index and blocking and not already_in_tx
                 tx_outer = (
                     nullcontext()
                     if (already_in_tx or may_stage)
-                    else kept_files.transaction(ref.root, scope="user", durable=False)
+                    else kept_files.transaction(ref.root, scope="user", durable=False, wait_ms=None if blocking else 0)
                 )
                 with tx_outer:
                     found = kept_files.read_with_stat(path)
@@ -1729,20 +1801,10 @@ class ThreadStore:
                     if step_noop and overlay is None:
                         return _clone_cached_thread(updated_thread)
                     total_publish = prior_publish or step_publish
-                    can_stage_intake = (
-                        stage_intake
-                        and blocking
-                        and _METADATA_WORKSPACE_UNBOUND not in base_thread.metadata
-                    )
-                    can_stage_lane = (
-                        in_lane
-                        and blocking
-                        and (
-                            (not publish_index and _is_display_only_thread_change(base_thread, updated_thread))
-                            or replace(updated_thread, updated_at=base_thread.updated_at) == base_thread
-                        )
-                    )
-                    if can_stage_intake or can_stage_lane:
+                    if in_lane and blocking and (
+                        (not publish_index and _is_display_only_thread_change(base_thread, updated_thread))
+                        or replace(updated_thread, updated_at=base_thread.updated_at) == base_thread
+                    ):
                         staged = _StagedThreadOverlay(
                             owner_root=ref.root,
                             path=path,
@@ -1755,13 +1817,17 @@ class ThreadStore:
                         _THREAD_OVERLAYS[path_key] = staged
                         return _clone_cached_thread(updated_thread)
                     encoded = json.dumps(result_payload, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
-                    with kept_files.transaction(ref.root, scope="user", durable=False):
+                    with kept_files.transaction(ref.root, scope="user", durable=False, wait_ms=None if blocking else 0):
                         from .thread_read_index import publish_thread
 
                         dir_before = _stamp(self.storage.threads_dir)
                         new_rev = kept_files.write(path, encoded, durable=False)
-                        _THREAD_OVERLAYS.pop(path_key, None)
-                        _store_cached_thread_version(path, new_rev, len(encoded), updated_thread)
+                        def committed():
+                            if overlay is not None and _THREAD_OVERLAYS.get(path_key) is overlay:
+                                _THREAD_OVERLAYS.pop(path_key)
+                            _store_cached_thread_version(path, new_rev, len(encoded), updated_thread)
+
+                        kept_files.after_commit(ref.root, committed, scope="user")
                         publish_thread(self, path, source_before=dir_before)
                     return _clone_cached_thread(updated_thread)
 
@@ -2068,9 +2134,12 @@ class ThreadStore:
             updated_at=current,
         )
         options = {} if blocking else {"blocking": False}
-        with _owner_kept_tx(self.storage.threads_dir, durable=False):
-            self.write(thread, **options)
-            self._write_binding_indexes(binding, **options)
+        with _binding_write_scope(self.storage, (self.storage.thread_path(thread_id),), blocking=blocking) as held:
+            if held:
+                create_thread_atomic(self, thread, thread_locked=True)
+            else:
+                self.write(thread, **options)
+            self._write_binding_indexes(binding, **options, **({"rows_locked": True} if held else {}))
         return _clone_cached_thread(thread)
 
     # LLM: C首次模型元数据仅显式blocking=False透传原锁链；默认True不改调用形状、规范路径、创建/绑定次序或CAS。
@@ -2140,11 +2209,16 @@ class ThreadStore:
         if use_cache and not has_commit_scope:
             _evict_binding_cache_for_path(path_str)
 
-    def _write_binding_indexes(self, binding: ChannelBinding, *, blocking: bool = True) -> None:
+    def _write_binding_indexes(self, binding: ChannelBinding, *, blocking: bool = True, rows_locked: bool = False) -> None:
         key = _binding_key(
             binding.channel, binding.channel_conversation_id, binding.channel_user_id
         )
-        with _owner_kept_tx(self.storage.bindings_path, durable=False):
+        with nullcontext(True) if rows_locked else _binding_write_scope(self.storage, blocking=blocking) as held:
+            if held:
+                _update_locked_kept_row(self.storage.bindings_path, lambda row, _: {**row, key: binding.thread_id})
+                _update_locked_kept_row(self.storage.user_latest_path,
+                                        lambda row, _: {**row, binding.canonical_user_id: binding.thread_id})
+                return
             self._write_single_binding_index(
                 self.storage.bindings_path,
                 key,
@@ -2252,8 +2326,6 @@ def _succession_target(thread, scope):
 # LLM: 原线程update_atomic是唯一发表点；先私有准备带predecessor的新文件，未发表候选对load/list不可见；失败不触后台账。
 # 函数用途: 同绑定锁内复核身份、前台空闲及可选CAS，原子发表空白会话；重试修复索引，只清理本次确已创建的候选。
 def _succeed_thread(threads, thread_id, *, title, binding, validate=None):
-    from contextlib import ExitStack
-
     from .store import ConversationStore
 
     original = threads.require(thread_id)
@@ -2266,6 +2338,14 @@ def _succeed_thread(threads, thread_id, *, title, binding, validate=None):
     scope = [selected.channel, selected.channel_user_id, selected.channel_conversation_id] if selected else ["", "", ""]
     created, created_written = None, False
     with threads.channel_transition(channel=scope[0], channel_conversation_id=scope[2], channel_user_id=scope[1]), ExitStack() as activity_locks:
+        base_path = threads.storage.thread_path(thread_id)
+        if kept_files.will_use_kept(base_path):
+            successor_id = resolve_thread_successor_chain(threads, thread_id, binding=scope)
+            if successor_id == thread_id:
+                successor_id = new_id("thread")
+            thread_paths = (base_path, threads.storage.thread_path(successor_id))
+        else:
+            successor_id, thread_paths = None, (base_path,)
         # LLM: updater只由原文件锁调用；重复提交不分叉，偏好取同锁最新值，旧运行索引完整保留。
         # 函数用途: 准备新记录，并把前后关系与旧视图归档一起写入原线程的单次提交。
         def apply(latest):
@@ -2278,7 +2358,8 @@ def _succeed_thread(threads, thread_id, *, title, binding, validate=None):
                 validate(latest)
             if _succession_target(latest, scope):
                 return latest
-            activity_locks.enter_context(locked_file_transition(threads.storage.background_claim_path(thread_id)))
+            if not held:
+                activity_locks.enter_context(locked_file_transition(threads.storage.background_claim_path(thread_id)))
             claim, error = ConversationStore(threads.storage.root, initialize=False).claims.load_report(thread_id)
             if error:
                 raise ValueError("THREAD_SUCCESSOR_CLAIM_UNAVAILABLE")
@@ -2307,7 +2388,7 @@ def _succeed_thread(threads, thread_id, *, title, binding, validate=None):
                     if key in {"permission_mode", "preferred_pack_ids", "installation_ref", "workspace_ref"}}
                 metadata["plugin_host_v2"].update(revision=1, receipts={}, msg_bytes=0)
             metadata.update(predecessor_thread_id=latest.thread_id, predecessor_binding=scope, succession_binding=scope)
-            created = ConversationThread(thread_id=new_id("thread"), canonical_user_id=latest.canonical_user_id,
+            created = ConversationThread(thread_id=successor_id or new_id("thread"), canonical_user_id=latest.canonical_user_id,
                 owner_id=latest.owner_id, owner_home=latest.owner_home, title=title or "新会话",
                 cwd=latest.cwd, workspace_root=latest.workspace_root, runtime_workspace_roots=latest.runtime_workspace_roots,
                 model_profile_id=latest.model_profile_id, model_selection_revision=latest.model_selection_revision,
@@ -2324,7 +2405,7 @@ def _succeed_thread(threads, thread_id, *, title, binding, validate=None):
                     created = replace(created, model_profile_id=initial, model_selection_source="default")
             if selected is not None:
                 created = replace(created, channel_bindings=(replace(selected, thread_id=created.thread_id, last_active_at=stamp),))
-            create_thread_atomic(threads, created)
+            create_thread_atomic(threads, created, **({"thread_locked": True} if held else {}))
             created_written = True
             links = {**latest.metadata.get("succession_by_binding", {}), "\x1f".join(scope): created.thread_id}
             compatibility = {} if latest.metadata.get("successor_thread_id") else {
@@ -2332,11 +2413,13 @@ def _succeed_thread(threads, thread_id, *, title, binding, validate=None):
             return replace(latest, status="archived", updated_at=stamp,
                 metadata={**latest.metadata, **compatibility, "succession_by_binding": links})
 
-        with _owner_kept_tx(threads.storage.threads_dir, durable=False):
+        with _binding_write_scope(threads.storage, thread_paths, claim=threads.storage.background_claim_path(thread_id),
+                                  bindings=selected is not None) as held:
+            locked_update = {"thread_locked": True} if held else {}
             try:
-                archived = threads.update_atomic(thread_id, apply)
+                archived = threads.update_atomic(thread_id, apply, **locked_update)
             except BaseException:
-                if created is not None and created_written:
+                if not held and created is not None and created_written:
                     candidate_path = threads.storage.thread_path(created.thread_id)
                     published, _ = _read_thread_record_report(threads.storage.thread_path(thread_id), thread_id=thread_id)
                     candidate, _ = _read_thread_record_report(candidate_path, thread_id=created.thread_id)
@@ -2362,10 +2445,12 @@ def _succeed_thread(threads, thread_id, *, title, binding, validate=None):
                 raise
             current = threads.require(resolve_thread_successor_chain(threads, archived.thread_id, binding=scope))
             if current.metadata.get("succession_published") is not True:
+                if held and current.thread_id != successor_id:
+                    raise BlockingIOError("conversation successor changed before publication")
                 current = threads.update_atomic(current.thread_id, lambda row: replace(row,
-                    metadata={**row.metadata, "succession_published": True}))
+                    metadata={**row.metadata, "succession_published": True}), **locked_update)
             for row in current.channel_bindings:
-                threads._write_binding_indexes(row)
+                threads._write_binding_indexes(row, **({"rows_locked": True} if held else {}))
         return current
 
 
@@ -2467,7 +2552,7 @@ def _thread_learning_source(value: object) -> dict[str, Any]:
 
 # LLM: 只新增无通道绑定的精确线程；复用原JSON锁/私有原子写，任何既有或损坏文件均不覆盖，调用方负责授权与幂等。
 # 函数用途: 给宿主领域适配器提供不伪造channel绑定的线程创建钩子。
-def create_thread_atomic(threads: ThreadStore, thread: ConversationThread) -> ConversationThread:
+def create_thread_atomic(threads: ThreadStore, thread: ConversationThread, *, thread_locked: bool = False) -> ConversationThread:
     path = threads.storage.thread_path(thread.thread_id)
 
     # LLM: 检查与落盘在原per-path锁内，空JSON、坏JSON和链接也不是可覆盖的空槽。
@@ -2484,15 +2569,24 @@ def create_thread_atomic(threads: ThreadStore, thread: ConversationThread) -> Co
 
     root_key = threads._dir_key() if isinstance(threads, ThreadStore) else _dir_mutation_key(threads.storage.threads_dir)
     _drop_thread_overlay(path)
-    with _owner_kept_tx(path, durable=False):
+    ref = kept_files.active_ref(path)
+    lock = locked_file_transition(path) if ref is not None and not thread_locked else nullcontext()
+    with lock, _owner_kept_tx(path, durable=False):
         _enter_non_display_mutation(root_key)
-        with _owner_kept_tx(path, durable=False):
-            dir_before = _stamp(threads.storage.threads_dir)
-            try:
+        dir_before = _stamp(threads.storage.threads_dir)
+        try:
+            if ref is None:
                 result = update_json_file_atomic(path, create)
-            finally:
-                _exit_non_display_mutation(root_key, mutated=True)
-                _drop_cached_thread(path)
-            from .thread_read_index import publish_thread
-            publish_thread(threads, path, source_before=dir_before)
+            else:
+                def insert(_data, exists):
+                    if exists:
+                        raise FileExistsError("conversation thread already exists: retained_rows=1")
+                    return thread.to_dict()
+
+                result = _update_locked_kept_row(path, insert)
+        finally:
+            _exit_non_display_mutation(root_key, mutated=True)
+            _drop_cached_thread(path)
+        from .thread_read_index import publish_thread
+        publish_thread(threads, path, source_before=dir_before)
     return ConversationThread.from_dict(result)

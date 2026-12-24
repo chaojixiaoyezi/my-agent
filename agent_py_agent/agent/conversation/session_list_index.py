@@ -44,7 +44,7 @@ from ..runtime_db.recovery_guard import (
 )
 from ..user_space import kept_files
 from ..user_space.directory_paging import directory_page
-from ..user_space.kept_file_families import resolve_kept_dir_ref
+from ..user_space.kept_file_families import resolve_kept_dir_ref, resolve_kept_dirs
 from .projection_sqlite import close_failed_factory
 
 logger = logging.getLogger(__name__)
@@ -726,6 +726,27 @@ class _OlderTaskList(NamedTuple):
         )
 
 
+def _remaining_ms(deadline):
+    return None if deadline is None else max(0, int((deadline - time.monotonic()) * 1000))
+
+
+def _kept_source_page(root, pattern, cursor, count):
+    after = str(cursor.get("kept_after") or "")
+    if count <= 0:
+        return [], cursor, False
+    refs = resolve_kept_dirs(root)
+    if len(refs) == 1:
+        names, next_after, complete = kept_files.listing_page(root, pattern, after=after, limit=count)
+    else:
+        pages = [kept_files.listing_page(root, pattern, after=after, limit=count,
+                                         families={ref.family.name: ref.family}) for ref in refs]
+        merged = sorted(name for names, _, _ in pages for name in names)
+        names = merged[:count]
+        complete = all(eof for _, _, eof in pages) and len(merged) <= count
+        next_after = names[-1] if not complete else ""
+    return names, {} if complete else {"kept_after": next_after}, complete
+
+
 class SessionListIndex:
     """每次查询内存与正文读取有界，SQLite只作检索；删除索引不会删除或改变业务记录。"""
 
@@ -749,12 +770,12 @@ class SessionListIndex:
     def _has_older_list(self) -> bool:
         return any(os.path.lexists(f"{self.path}{ext}") for ext in _RT_LEGACY_SIDECAR_EXTS)
 
-    def _rt_active(self, *, write: bool = False) -> bool:
+    def _rt_active(self, *, write: bool = False, wait_ms: int | None = None) -> bool:
         t = self._rt_info
         if t is None or (not write and not os.path.isdir(t.owner_root)):
             return False
         return kept_files.adopt_tables(
-            t.owner_root, t.marker_family, found=self._has_older_list, install=self._adopt_older_list,
+            t.owner_root, t.marker_family, found=self._has_older_list, install=self._adopt_older_list, wait_ms=wait_ms,
         )
 
     def _rt_kept_dir_stamp(self, conn: sqlite3.Connection) -> str:
@@ -1080,11 +1101,11 @@ class SessionListIndex:
             self._rt_put_meta(conn, "sent_active_directory", current_dir)
             self._rt_put_meta(conn, "artifact_backfill_complete", 1)
 
-    def _rt_publish(self, path: Path, *, source_before: str | None = None) -> None:
+    def _rt_publish(self, path: Path, *, source_before: str | None = None, wait_ms: int | None = None) -> None:
         t = self._rt_info
         assert t is not None
         relative = str(path.relative_to(self.root))
-        with kept_files.transaction(t.owner_root, scope="user", durable=False) as conn:
+        with kept_files.transaction(t.owner_root, scope="user", durable=False, wait_ms=wait_ms) as conn:
             current_dir = self._rt_kept_dir_stamp(conn)
             meta_dir = self._rt_meta(conn, "directory")
             can_advance_dir = (
@@ -1313,16 +1334,7 @@ class SessionListIndex:
             count = min(_REBUILD_BATCH, max(0, budget.max_entries - budget.entries)) if budget is not None else _REBUILD_BATCH
             if ensure_progress and budget.exhausted():
                 count = min(count, 1) if self._can_refresh_one(budget, ensure_progress) else 0
-            after_name = str(cursor.get("kept_after") or "")
-            all_after = [name for name in kept_files.listing(self.root, "*.json") if name > after_name]
-            if count <= 0:
-                names, exhausted = [], not all_after
-                cursor = {} if exhausted else {"kept_after": after_name}
-            else:
-                page_names = all_after[: count + 1]
-                exhausted = len(page_names) <= count
-                names = page_names[:count]
-                cursor = {} if exhausted else {"kept_after": names[-1]}
+            names, cursor, exhausted = _kept_source_page(self.root, "*.json", cursor, count)
         consumed = 0
         for position, name in enumerate(names):
             if budget is not None and budget.exhausted() and not self._can_refresh_one(budget, ensure_progress):
@@ -1845,10 +1857,10 @@ class SessionListIndex:
     @contextmanager
     def track_task_change(self, path: Path, *, deadline=None):
         """Hold the list lock across the canonical replacement and its publication."""
-        if self._rt_active(write=True):
+        if self._rt_active(write=True, wait_ms=_remaining_ms(deadline)):
             assert self._rt_info is not None
             check_io_deadline(deadline)
-            with kept_files.transaction(self._rt_info.owner_root, scope="user", durable=False):
+            with kept_files.transaction(self._rt_info.owner_root, scope="user", durable=False, wait_ms=_remaining_ms(deadline)):
                 source_before = _stamp(self.root)
                 file_before = _stamp(path)
                 yield
@@ -1884,8 +1896,9 @@ class SessionListIndex:
     def publish(self, path: Path, *, source_before=None, lock_held=False, blocking=True) -> None:
         """在原定位事务中发布规范变更及可排序水位。"""
         try:
-            if self._rt_active(write=True):
-                self._rt_publish(path, source_before=source_before)
+            wait_ms = None if blocking else 0
+            if self._rt_active(write=True, wait_ms=wait_ms):
+                self._rt_publish(path, source_before=source_before, wait_ms=wait_ms)
                 return
             options = {} if blocking else {"blocking": False}
             self._publish_projection(path, source_before=source_before, lock_held=lock_held, **options)
@@ -2302,17 +2315,8 @@ class SessionListIndex:
             if ensure_progress and budget.exhausted():
                 count = min(count, 1) if self._can_refresh_one(budget, ensure_progress) else 0
             if kept_files.active_dir(self.root) is not None:
-                after_name = str(cursor.get("kept_after") or "")
                 pattern = "*.json" if self.kind != "session" else "*"
-                all_after = [name for name in kept_files.listing(self.root, pattern) if name > after_name]
-                if count <= 0:
-                    names, exhausted = [], not all_after
-                    cursor = {} if exhausted else {"kept_after": after_name}
-                else:
-                    page_names = all_after[:count + 1]
-                    exhausted = len(page_names) <= count
-                    names = page_names[:count]
-                    cursor = {} if exhausted else {"kept_after": names[-1]}
+                names, cursor, exhausted = _kept_source_page(self.root, pattern, cursor, count)
             else:
                 names, cursor, exhausted = directory_page(
                     self.root, (), cursor, count, require_dir_fd=False,
@@ -2909,7 +2913,7 @@ class SessionListIndex:
 
     def refresh_page(self, *, budget) -> dict:
         """维护方显式推进一片，不等待前台持有的索引写锁。"""
-        if self._rt_active():
+        if self._rt_active(wait_ms=0):
             t = self._rt_info
             assert t is not None
             cutoff = time.time() - _LIST_CURSOR_TTL_SECONDS
@@ -2932,7 +2936,7 @@ class SessionListIndex:
                         "generation": self._rt_page_generation(ro_conn),
                         "publication_position": int(self._rt_meta(ro_conn, "task_change_position", "0")),
                     }
-            with kept_files.transaction(t.owner_root, scope="user", durable=False) as conn:
+            with kept_files.transaction(t.owner_root, scope="user", durable=False, wait_ms=0) as conn:
                 if not self._rt_meta(conn, "page_epoch"):
                     self._rt_put_meta(conn, "page_epoch", uuid.uuid4().hex)
                 complete = self._rt_refresh(conn, budget=budget, ensure_progress=True)
@@ -2975,11 +2979,25 @@ class SessionListIndex:
         pages = {key: {"items": [], "next_cursor": None, "coverage": "initializing", "load_errors": [],
                        "generation": None, "publication_position": 0} for key in keys}
         rows_by_key = {}
-        if self._rt_active():
+        try:
+            runtime = self._rt_active(wait_ms=0)
+        except (OSError, sqlite3.Error) as error:
+            for page in pages.values():
+                page.update(coverage="unavailable", load_errors=[{
+                    "code": "SESSION_LIST_PROJECTION_UNAVAILABLE", "reason": type(error).__name__,
+                    "effect_outcome": "not_started", "next_action": "retry after index maintenance",
+                }])
+            return pages
+        if runtime:
             t = self._rt_info
             assert t is not None
             try:
-                with kept_files._borrow_read_connection(t.owner_root, "user") as conn:
+                with readonly_sqlite_connection(
+                    kept_files.db_path_for_root(t.owner_root, "user"), blocking=False,
+                    deadline=deadline, stable_wal_snapshot=True,
+                ) as conn:
+                    conn.row_factory = sqlite3.Row
+                    conn.execute("BEGIN")
                     source = self._rt_kept_dir_stamp(conn)
                     if not self._rt_meta(conn, "page_epoch"):
                         return pages
@@ -3290,7 +3308,7 @@ class SessionListIndex:
         unreadable = {**incomplete, "unreadable": True}
         paths = []
         if kept_files.active_dir(self.root) is not None:
-            kept_names = list(kept_files.listing(self.root, "*.json")[:_REBUILD_BATCH + 1])
+            kept_names = kept_files.listing(self.root, "*.json", limit=_REBUILD_BATCH + 1)
             if len(kept_names) > _REBUILD_BATCH:
                 return {**incomplete, "reason": projection_reason}
             paths = [self.root / name for name in kept_names]
