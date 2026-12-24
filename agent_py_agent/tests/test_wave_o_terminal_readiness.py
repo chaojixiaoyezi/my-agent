@@ -12,7 +12,6 @@ from agent_py_agent.agent.gateway_parts.durable_commit import (
     TERMINAL_COMMIT_TOKEN,
     terminal_confirmation_path,
 )
-
 from agent_py_agent.agent.user_space import kept_files
 
 _REQUEST_ID = "terminal-readiness"
