@@ -524,9 +524,11 @@ class SchedulerHistoryIndex:
     # LLM: effect保留最后原行，列表保留最后有效行；position让旧批次回填不能倒盖新追加。
     #      v2只存原行字节的SHA-256与定位，不再存原文与解析两份副本(旧版2x+体积)；读取一律按定位回读原行核验。
     # 函数用途: 按原schema和owner规则写入一个历史行的两种查找投影。
-    def _put_record(self, conn, state, raw, position, length, line=None):
+    def _put_record(self, conn, state, raw, offset, length, line=None):
         if line is None:  # 本写者追加：原行就是规范序列化(与 append_private_jsonl_records_unlocked 同一写法)。
             line = (json.dumps(raw, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+            length = len(line)
+        position = offset + length
         run_id = str(raw.get("run_id") or "")
         if run_id:
             conn.execute("INSERT INTO history_effects VALUES(?,?,?,?) ON CONFLICT(generation,run_id) DO UPDATE "
@@ -545,7 +547,8 @@ class SchedulerHistoryIndex:
                          "line_offset=excluded.line_offset,line_length=excluded.line_length,status=excluded.status,trigger=excluded.trigger "
                          "WHERE excluded.position>=history_rows.position", (state["generation"], str(run["run_id"]),
                          run["job_id"], ended, None, position,
-                         position - length, length, str(run.get("status") or ""), str(run.get("trigger") or "")))
+                         offset, length, str(run.get("status") or ""), str(run.get("trigger") or "")))
+        return position
 
     # LLM: 正常追加持同一个源锁；投影行先在未提交事务内写好，原私有JSONL追加是唯一提交点，进度随后提交。
     #      提交点之前的任何失败(链接/锁/快照/投影写入)回滚并原样上抛，规范账本一行未写；之后只剩进度/提交失败，
@@ -632,9 +635,7 @@ class SchedulerHistoryIndex:
         start = before["stamp"][2] if before["stamp"] else 0
         position = start
         for raw in records:
-            length = len((json.dumps(raw, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8"))
-            position += length
-            self._put_record(conn, state, raw, position, length)
+            position = self._put_record(conn, state, raw, position, None)
         return state, start, position
 
     def _save_append(self, conn, state, start, position):
@@ -700,7 +701,8 @@ class SchedulerHistoryIndex:
                                     state["errors"] = sorted(set(state["errors"]) | {type(exc).__name__})
                                 else:
                                     if isinstance(raw, dict):
-                                        self._put_record(conn, state, raw, state["cursor"], len(pending), pending)
+                                        length = len(pending)
+                                        self._put_record(conn, state, raw, state["cursor"] - length, length, pending)
                                     else:
                                         state["errors"] = sorted(set(state["errors"]) | {"ValueError"})
                             pending, skipping = b"", False
