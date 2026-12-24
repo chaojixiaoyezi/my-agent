@@ -40,7 +40,6 @@ from .observation_index import (
     ObservationIndex,
     ObservationIndexError,
     insert_observation_in_tx,
-    mark_obs_direct_db_write,
     note_conv_db_mutation,
     observations_table_marker,
     query_conv_table_changes,
@@ -289,8 +288,6 @@ class ObservationStore:
                 self._require_thread(thread_id)
                 with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
                     stored_event = insert_observation_in_tx(conn, owner_root, conv_scope, event)
-            self._index._expect_next_plan_bump = True
-            mark_obs_direct_db_write(owner_root, conv_scope)
             note_conv_db_mutation(owner_root, conv_scope)
             self._update_thread_atomic(
                 thread.thread_id,

@@ -1,4 +1,5 @@
 """普通同用户插话和观察的持久化合同。"""
+import hashlib
 import json
 import time
 from builtins import ExceptionGroup
@@ -223,5 +224,40 @@ def test_each_domain_reads_only_its_own_legacy_sources_before_begin(tmp_path, mo
             seen.clear()
             store.observations._index.ensure_obs_db_active()
             assert opath in seen and gpath not in seen and not opath.exists()
+        finally:
+            kept_files.close_connections(owner, scope="user")
+
+def test_old_prepared_segment_restores_before_importing_active_tail(tmp_path):
+    from agent_py_agent.agent.conversation import thread_ledger_segments as segments
+
+    owner = tmp_path / "home/owners/local/alice"
+    store = ConversationStore(owner / "conversations", initialize=False)
+    path = store.storage.observation_path("t")
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    def raw(key, observed, handled):
+        return (json.dumps({"thread_id": "t", "observation_id": key, "summary": key,
+                            "observed_at": observed, "handled_at": handled,
+                            "requires_main_agent": True}) + "\n").encode()
+
+    head, tail = raw("one", 1, 2), raw("two", 3, 0)
+    path.write_bytes(head + tail)
+    directory = segments.archive_dir_for(path)
+    directory.mkdir(parents=True)
+    entry = {"seq": 1, "file": "seg-000001.jsonl", "rows": 1, "bytes": len(head),
+             "sha256": hashlib.sha256(head).hexdigest(), "carry": None,
+             "source_identity": list(segments.file_stamp(path)),
+             "tail_bytes": len(tail), "tail_sha256": hashlib.sha256(tail).hexdigest()}
+    (directory / entry["file"]).write_bytes(head)
+    segments._publish(directory, {"schema": "thread_ledger_segments.v1", "coverage": "complete",
+                                 "segments": [], "pending": entry})
+    with kept_files.writable_process_scope():
+        try:
+            store.observations._index.ensure_obs_db_active()
+            assert segments.read_manifest_header(directory)["pending"] is None
+            kept_files.close_connections(owner, scope="user")
+            reopened = ConversationStore(owner / "conversations", initialize=False)
+            events, errors = reopened.observations.recent_report("t", limit=10)
+            assert [e.observation_id for e in events] == ["one", "two"] and not errors
         finally:
             kept_files.close_connections(owner, scope="user")

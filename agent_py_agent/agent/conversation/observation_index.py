@@ -42,6 +42,7 @@ from ..runtime_db.recovery_guard import (
     runtime_db_corruption_recovery_pending,
 )
 from ..runtime_db.schema import RuntimeWriteFence
+from ..runtime_errors import DataCorruptionError
 from ..user_space import kept_files
 from ..user_space.kept_file_families import (
     _valid_wildcard_value,
@@ -53,8 +54,6 @@ from .projection_sqlite import close_failed_factory, readonly_rows
 # 每个会话库最近一次本进程改动的标记：改一次换一个新对象，写一个字典项本身就是原子的，不需要锁。
 _LOCAL_CONV_MUTATION_MARKS: dict[str, object] = {}
 _NO_OBS_ARCHIVE_SCOPES: set[str] = set()
-_LAST_INGESTED_OBS_PLAN_REVS: dict[str, int] = {}
-_EXPECT_NEXT_OBS_PLAN_BUMP: set[str] = set()
 _OBS_CLOSE_HOOK_REGISTERED = False
 
 
@@ -67,15 +66,8 @@ def _ensure_obs_close_hook() -> None:
 
 def _on_obs_kept_close(root: Path | None) -> None:
     if root is None:
-        _LAST_INGESTED_OBS_PLAN_REVS.clear()
-        _EXPECT_NEXT_OBS_PLAN_BUMP.clear()
         _NO_OBS_ARCHIVE_SCOPES.clear()
         return
-    fam_prefix = f"user:{root}:"
-    for key in [k for k in _LAST_INGESTED_OBS_PLAN_REVS if k.startswith(fam_prefix)]:
-        _LAST_INGESTED_OBS_PLAN_REVS.pop(key, None)
-    for key in [k for k in _EXPECT_NEXT_OBS_PLAN_BUMP if k.startswith(fam_prefix)]:
-        _EXPECT_NEXT_OBS_PLAN_BUMP.discard(key)
     scope_prefix = f"{root}:"
     for key in [k for k in _NO_OBS_ARCHIVE_SCOPES if k.startswith(scope_prefix)]:
         _NO_OBS_ARCHIVE_SCOPES.discard(key)
@@ -240,20 +232,12 @@ def query_conv_table_changes(owner_root: Path, marker_name: str) -> int:
     return kept_files.peek(owner_root, ask)
 
 
-def mark_obs_direct_db_write(owner_root: Path, conv_scope: str) -> None:
-    _ensure_obs_close_hook()
-    marker = observations_table_marker(conv_scope)
-    fam_key = f"user:{owner_root}:{marker}"
-    _EXPECT_NEXT_OBS_PLAN_BUMP.add(fam_key)
+# 老唤醒入口仍使用这两个名字；只发布已提交的视图变更，不再猜下一次规划计数属于哪份来源。
+mark_obs_direct_db_write = note_conv_db_mutation
 
 
 def sync_obs_ingested_plan_rev(owner_root: Path, conv_scope: str, obs_dir: Path) -> None:
-    _ensure_obs_close_hook()
-    marker = observations_table_marker(conv_scope)
-    fam_key = f"user:{owner_root}:{marker}"
-    if fam_key in kept_files._CHECKED_LEGACY_FAMILIES:
-        _LAST_INGESTED_OBS_PLAN_REVS[fam_key] = _current_obs_planning_rev(obs_dir)
-        _EXPECT_NEXT_OBS_PLAN_BUMP.discard(fam_key)
+    note_conv_db_mutation(owner_root, conv_scope)
 
 
 def insert_observation_in_tx(
@@ -264,8 +248,6 @@ def insert_observation_in_tx(
     *,
     allow_existing_identical: bool = False,
 ) -> ObservationEvent:
-    from ..runtime_errors import DataCorruptionError
-
     if allow_existing_identical:
         existing_row = conn.execute(
             "SELECT is_corrupt, event_json FROM conversation_observations "
@@ -889,10 +871,9 @@ class ObservationIndex:
         self._thread_batches = OrderedDict()
         self._state_lock = threading.Lock()
         self._obs_db_scope = resolve_conv_db_scope(storage.root)
-        self._last_ingested_plan_rev = 0
-        self._expect_next_plan_bump = False
 
     def has_no_legacy_obs_archive(self, owner_root: Path, conv_scope: str) -> bool:
+        _ensure_obs_close_hook()
         scope_id = _conv_scope_cache_id(owner_root, conv_scope)
         if scope_id in _NO_OBS_ARCHIVE_SCOPES:
             return True
@@ -965,6 +946,32 @@ class ObservationIndex:
             return []
         found.sort(key=lambda p: p.name)
         return found
+
+    def _recover_legacy_observation_segments(self):
+        from .thread_ledger_segments import read_manifest, read_manifest_header, recover_pending
+
+        root = self.storage.observations_dir
+        try:
+            with os.scandir(root / "archive") as archive:
+                threads = sorted(entry.name for entry in archive if entry.is_dir(follow_symlinks=False))
+        except FileNotFoundError:  # absent: this owner has no archived observation threads
+            return
+        for thread in threads:
+            directory = root / "archive" / thread
+            header = read_manifest_header(directory)
+            if header is not None and header["pending"] is None and header["coverage"] == "complete":
+                continue
+            path = root / f"{thread}.jsonl"
+            try:
+                with locked_json_path(path):
+                    recover_pending(path)
+                    manifest = read_manifest(directory)
+                    if manifest.get("pending") is not None or manifest.get("coverage") != "complete":
+                        raise ObservationIndexIncomplete(f"legacy_observation_segment_incomplete count=1: {thread}")
+            except (OSError, DataCorruptionError) as exc:
+                raise ObservationIndexIncomplete(
+                    f"legacy_observation_segment_incomplete count=1: {thread}: {type(exc).__name__}: {exc}"
+                ) from exc
 
     def _read_legacy_observations(self, paths, older):
         rows = []
@@ -1097,6 +1104,7 @@ class ObservationIndex:
         def found():
             nonlocal prepared
             sources = _ConversationOlderFiles()
+            self._recover_legacy_observation_segments()
             obs_files = self._collect_legacy_obs_files()
             ack_pairs, ack_errors = self._collect_legacy_obs_acks(sources)
             rows = self._read_legacy_observations(obs_files, sources)
