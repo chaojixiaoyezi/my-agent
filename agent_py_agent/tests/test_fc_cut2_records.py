@@ -9,6 +9,8 @@ from unittest.mock import Mock, patch
 import pytest
 
 from agent_py_agent.agent.common.json_io import append_private_jsonl_records_unlocked
+from agent_py_agent.agent.gateway_parts.gateway_history_index import GatewayHistoryIndex
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.memory_archive.storage import _read_tail_jsonl_text, _verify_record_exists
 
 
@@ -65,3 +67,41 @@ def test_archive_verification_reads_next_writers_full_record(tmp_path):
     append_private_jsonl_records_unlocked(path, [later])
     _verify_record_exists(path, key="event_id", value="b", expected=later)
     _verify_record_exists(path, key="event_id", value="a", expected=first)
+
+
+def test_gateway_compat_offset_queries_file_size_once(tmp_path):
+    paths = gateway_paths_from_root(tmp_path)
+    paths.history.write_bytes(b'{"id":"previous"}\n')
+    index = GatewayHistoryIndex(paths)
+    expected_size = paths.history.stat().st_size
+    with index.connection() as conn:
+        index._set_meta(conn, "compat", 1)
+        with patch.object(os, "stat", wraps=os.stat) as stat_path:
+            outcome = index._export_location(conn, None, 25, {})
+    assert outcome == ("@history", expected_size, "append")
+    assert sum(str(call.args[0]) == str(paths.history) for call in stat_path.call_args_list) == 1
+
+
+def test_gateway_export_keeps_another_writers_committed_line(tmp_path):
+    paths = gateway_paths_from_root(tmp_path)
+    prefix = b'{"id":"first"}\n'
+    other = b'{"id":"another-writer"}\n'
+    paths.history.write_bytes(prefix)
+    index = GatewayHistoryIndex(paths)
+    body = '{"id":"our-turn"}'
+    with index.connection() as conn:
+        index._set_meta(conn, "compat", 1)
+        name, offset, mode = index._export_location(conn, None, len(body) + 1, {})
+        conn.execute(
+            "INSERT INTO history(request_id,body,digest,origin,export_pending,export_path,"
+            "export_offset,export_mode) VALUES (?,?,?,?,1,?,?,?)",
+            ("our-turn", body, "test-digest", "test", name, offset, mode),
+        )
+        row = conn.execute("SELECT * FROM history WHERE request_id='our-turn'").fetchone()
+        with paths.history.open("ab") as independent:
+            independent.write(other)
+        index._flush_export(conn, row)
+        saved = conn.execute("SELECT export_path,export_pending FROM history WHERE request_id='our-turn'").fetchone()
+        assert saved["export_pending"] == 0
+        assert (paths.root / saved["export_path"]).read_text() == body + "\n"
+    assert paths.history.read_bytes() == prefix + other
