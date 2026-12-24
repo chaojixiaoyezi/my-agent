@@ -82,3 +82,42 @@ def test_next_observation_page_reads_external_generation_change(tmp_path, monkey
     assert _ready(scheduler) == ()
     assert observations.planning_pending_page.call_count == 2
     assert scheduler._gateway_obs_clean_state[1] == 2
+
+
+def _legacy_observation_page(tmp_path, monkeypatch):
+    scheduler, observations, _ = _observation_page(tmp_path, monkeypatch)
+    directory = observations.storage.observations_dir
+    directory.mkdir()
+    journal = tmp_path / "sample-journal"
+    journal.write_text("one")
+    os.utime(directory, (1_600_000_000, 1_600_000_000))
+    os.utime(journal, (1_600_000_000, 1_600_000_000))
+    index_path = tmp_path / "sample-index"
+    observations._index = SimpleNamespace(path=index_path, journal_path=journal)
+    monkeypatch.setattr(runtime, "_owner_runtime_db_tick_stamp", lambda store: None)
+    scheduler._gateway_obs_clean_state = (
+        runtime.planning_dir_revision(directory), runtime._planner_dir_stat_stamp(directory),
+        None, runtime._kept_db_family_stamp(index_path), None,
+    )
+    return scheduler, observations, journal
+
+
+def test_changed_legacy_observation_journal_reads_both_sources_only_at_page_boundaries(tmp_path, monkeypatch):
+    scheduler, observations, _ = _legacy_observation_page(tmp_path, monkeypatch)
+    with (
+        patch.object(runtime, "_planner_dir_stat_stamp", wraps=runtime._planner_dir_stat_stamp) as directory,
+        patch.object(runtime, "_planner_regular_stat_stamp", wraps=runtime._planner_regular_stat_stamp) as journal,
+    ):
+        assert _ready(scheduler) == ()
+    assert (directory.call_count, journal.call_count) == (2, 2)
+    assert observations.planning_pending_page.call_count == 1
+
+
+def test_next_legacy_observation_page_sees_journal_changed_by_another_writer(tmp_path, monkeypatch):
+    scheduler, observations, journal = _legacy_observation_page(tmp_path, monkeypatch)
+    assert _ready(scheduler) == ()
+    assert _ready(scheduler) == ()
+    assert observations.planning_pending_page.call_count == 1
+    journal.write_text("external ordinary update")
+    assert _ready(scheduler) == ()
+    assert observations.planning_pending_page.call_count == 2

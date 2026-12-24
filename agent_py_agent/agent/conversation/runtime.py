@@ -4947,6 +4947,8 @@ def _ready_background_thread_ids(
             rev_before = obs_store.planning_revision(db_stamp=tick_db.db_stamp)
         else:
             rev_before = planning_dir_revision(obs_store.storage.observations_dir) if is_obs_store else 0
+            dir_before = _planner_dir_stat_stamp(obs_store.storage.observations_dir) if is_obs_store else None
+            journal_before = _planner_regular_stat_stamp(obs_store._index.journal_path) if is_obs_store else None
         if (
             is_obs_store
             and after is None
@@ -4966,8 +4968,8 @@ def _ready_background_thread_ids(
                     not obs_in_db
                     and len(clean_obs) == 5
                     and rev_before == clean_obs[0]
-                    and _planner_dir_stat_stamp(obs_store.storage.observations_dir) == clean_obs[1]
-                    and _planner_regular_stat_stamp(obs_store._index.journal_path) == clean_obs[2]
+                    and dir_before == clean_obs[1]
+                    and journal_before == clean_obs[2]
                     and _kept_db_family_stamp(obs_store._index.path) == clean_obs[3]
                     and (tick_db.db_stamp if tick_db is not None else None) == clean_obs[4]
                 )
@@ -4975,12 +4977,6 @@ def _ready_background_thread_ids(
         ):
             observations = ()
         else:
-            if obs_in_db:
-                dir_before = None
-                journal_before = None
-            else:
-                dir_before = _planner_dir_stat_stamp(obs_store.storage.observations_dir) if is_obs_store else None
-                journal_before = _planner_regular_stat_stamp(obs_store._index.journal_path) if is_obs_store else None
             try:
                 observations, cursor = obs_store.planning_pending_page(
                     limit=max(1, min(limit, 16)), after=after, deadline=deadline,
