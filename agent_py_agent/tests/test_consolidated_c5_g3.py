@@ -163,7 +163,15 @@ def test_real_owner_lane_backfills_cold_usage_without_new_appends(tmp_path):
     assert [identifier for identifier, _ in fresh.model_usage.window_source_plan(since=999, until=1001).rows()] == [thread.thread_id]
     events, errors = fresh.model_usage.events_window_report(thread.thread_id, since=999, until=1001)
     assert not errors and len(list(events)) == 350
-    assert path.read_bytes() == before
+    assert not path.exists()
+    from agent_py_agent.agent.user_space import kept_files
+
+    with kept_files._borrow_read_connection(home.owner_home_dir, 'user') as conn:
+        migrated = conn.execute(
+            'SELECT raw_line FROM model_usage_events WHERE thread_id=? ORDER BY byte_offset',
+            (thread.thread_id,),
+        ).fetchall()
+    assert b''.join(bytes(row[0]) for row in migrated) == before
 
 
 @pytest.mark.parametrize('held', [True, False])

@@ -106,46 +106,47 @@ def test_retention_of_legacy_large_cards(owner_store):
     original = {}
     modes = ("sent", "discarded", "control", "quarantined", "unknown", "pending", "cleanup", "young",
              "fresh_stamp", "wrong_identity", "hardlink")
-    for mode in modes:
-        operation = "control-operation" if mode == "control" else ""
-        stable_id = operation or mode
-        path = store._sent_path(stable_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"schema_version": 8, "request_id": "different" if mode == "wrong_identity" else mode,
-                   "operation_id": operation, "channel": channel, "progress_draft": draft,
-                   "disposition": mode if mode in {"discarded", "quarantined", "unknown"} else "sent",
-                   "sent_at": now if mode == "fresh_stamp" else old}
-        if mode == "cleanup":
-            payload.update(disposition="discarded", cleanup_status="pending")
-        if mode == "pending":
-            record = PendingGatewayReply(mode, channel, "target", "message", conversation_id="conversation")
-            assert store.put_if_absent(record)[1]
-        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()
-        assert 64 * 1024 < len(raw) < 1024 * 1024
-        path.write_bytes(raw)
-        age = now if mode == "young" else old
-        os.utime(path, (age, age))
-        if mode == "hardlink":
-            os.link(path, store.root / "other-link.json")
-        paths[mode], original[mode] = path, raw
+    with kept_files.writable_process_scope(False):
+        for mode in modes:
+            operation = "control-operation" if mode == "control" else ""
+            stable_id = operation or mode
+            path = store._sent_path(stable_id)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {"schema_version": 8, "request_id": "different" if mode == "wrong_identity" else mode,
+                       "operation_id": operation, "channel": channel, "progress_draft": draft,
+                       "disposition": mode if mode in {"discarded", "quarantined", "unknown"} else "sent",
+                       "sent_at": now if mode == "fresh_stamp" else old}
+            if mode == "cleanup":
+                payload.update(disposition="discarded", cleanup_status="pending")
+            if mode == "pending":
+                record = PendingGatewayReply(mode, channel, "target", "message", conversation_id="conversation")
+                assert store.put_if_absent(record)[1]
+            raw = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()
+            assert 64 * 1024 < len(raw) < 1024 * 1024
+            path.write_bytes(raw)
+            age = now if mode == "young" else old
+            os.utime(path, (age, age))
+            if mode == "hardlink":
+                os.link(path, store.root / "other-link.json")
+            paths[mode], original[mode] = path, raw
 
-    total_deleted = total_bytes = 0
-    for _ in range(len(modes) + 2):
-        result = store.maintain_sent_receipts(now=now, force=True)
-        total_deleted += result["deleted"]
-        total_bytes += result["freed_bytes"]
-        if result["complete"]:
-            break
-    else:
-        pytest.fail("回执维护未在连续切片内完成")
-    removed = {"sent", "discarded", "control"}
-    assert total_deleted == len(removed)
-    assert total_bytes == sum(len(original[k]) for k in removed)
-    for mode, path in paths.items():
-        if mode in removed:
-            assert not path.exists()
+        total_deleted = total_bytes = 0
+        for _ in range(len(modes) + 2):
+            result = store.maintain_sent_receipts(now=now, force=True)
+            total_deleted += result["deleted"]
+            total_bytes += result["freed_bytes"]
+            if result["complete"]:
+                break
         else:
-            assert path.read_bytes() == original[mode]
+            pytest.fail("回执维护未在连续切片内完成")
+        removed = {"sent", "discarded", "control"}
+        assert total_deleted == len(removed)
+        assert total_bytes == sum(len(original[k]) for k in removed)
+        for mode, path in paths.items():
+            if mode in removed:
+                assert not path.exists()
+            else:
+                assert path.read_bytes() == original[mode]
 
 
 def test_changed_large_receipt_preserves_new_disposition(owner_store, monkeypatch):

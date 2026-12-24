@@ -23,6 +23,7 @@ from agent_py_agent.agent.memory_store.candidates import CandidateService
 from agent_py_agent.agent.memory_store.jsonl import JsonlMemory
 from agent_py_agent.agent.memory_store.retention import MemoryRetentionService
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionAction
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 
 NOW = datetime(2026, 11, 5, tzinfo=timezone.utc)
@@ -34,7 +35,8 @@ POLICY_CHANGED = "MEMORY_RETENTION_POLICY_CHANGED"
 def _entry_budget_and_clean_registries(monkeypatch):
     # 只按条目/字节预算切片，不让机器速度决定切片边界；用例结束关闭本进程的全部投影与待办。
     monkeypatch.setattr(budgets, "time", SimpleNamespace(monotonic=lambda: 0.0))
-    yield
+    with kept_files.writable_process_scope(False):
+        yield
     with scan._PIN_BUILDS_LOCK:
         builds = [*scan._PIN_BUILDS.values(), *scan._CURRENT_PIN_BUILDS.values(),
                   *getattr(scan, "_PARKED_PIN_BUILDS", {}).values()]
