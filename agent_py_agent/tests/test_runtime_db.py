@@ -86,11 +86,8 @@ def test_r2_runtime_cursor_factory_preserves_fence_and_lease(repo, scoped, monke
                 assert tuple(cursor.execute('SELECT 7').fetchone()) == (7,)
                 cursor.close()
             assert len(calls) == 1
-            if scoped:
-                conn.cursor(None).close()
-            else:
-                with pytest.raises(TypeError):
-                    conn.cursor(None)
+            # 213136514 起运行库读写借用固定经租期和 TrackedSQLiteConnection，cursor(None) 与作用域开启时一致。
+            conn.cursor(None).close()
             cursor = conn.cursor(factory=CustomCursor)
             injected = ValueError('generation changed')
 

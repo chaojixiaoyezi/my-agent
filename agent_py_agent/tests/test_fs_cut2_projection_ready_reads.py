@@ -19,9 +19,16 @@ from agent_py_agent.agent.io.readonly_sqlite import (
 )
 from agent_py_agent.agent.io.sqlite_scope import sqlite_connection_scope
 from agent_py_agent.agent.runtime_db.recovery_guard import runtime_db_generation_guard
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.test_fs_cut2_projection_write_admission import (
     assert_projection_write_admission_cost,
 )
+
+
+@pytest.fixture(autouse=True)
+def _legacy_disk_spool():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 def _owner_root(tmp_path: Path, kind: str) -> Path:

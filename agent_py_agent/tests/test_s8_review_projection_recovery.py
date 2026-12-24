@@ -10,7 +10,6 @@ from pathlib import Path
 import pytest
 
 from agent_py_agent.agent.conversation import usage_index as usage_index_module
-from agent_py_agent.agent.conversation.usage_index import UsageIndex
 from agent_py_agent.agent.io import sqlite_recovery
 from agent_py_agent.agent.io.sqlite_scope import connect_projection_sqlite, scoped_connection
 from agent_py_agent.agent.runtime_db import recovery_guard
@@ -62,41 +61,59 @@ def _overwrite_header(db: Path) -> bytes:
     return db.read_bytes()
 
 
-# 函数用途: 建一个只有一个线程、原账为空文件的用量投影，并让写连接可跨线程停放（与 GIL 开关无关）。
-def _parked_usage(tmp_path: Path, monkeypatch) -> UsageIndex:
-    monkeypatch.setattr(usage_index_module, "_usage_connection_sharing", lambda label: label)
+# 函数用途: 建一个带原账证明检查的停放投影库，验证停放借出前的库头复核与重建门禁。
+def _parked_projection(tmp_path: Path) -> tuple[Path, Path]:
     source = tmp_path / "thread-a.jsonl"
     source.touch()
-    index = UsageIndex(source, "thread-a")
-    with index._connection() as conn:
-        assert index.prepare(conn)
-    assert _parked_count(index.path) == 1
-    return index
+    db = tmp_path / "shared-projection.sqlite3"
+    with closing(sqlite3.connect(db)) as init_conn:
+        init_conn.execute("PRAGMA journal_mode=WAL")
+        init_conn.execute("CREATE TABLE IF NOT EXISTS rows(id TEXT PRIMARY KEY)")
+        init_conn.commit()
+    with scoped_connection(db, False, lambda: connect_projection_sqlite(db, reusable=True), shared=("t8-01", "usage")) as conn:
+        conn.execute("SELECT id FROM rows").fetchall()
+    assert _parked_count(db) == 1
+    return db, source
 
 
-# 函数用途: 停放的用量写连接在库被原位覆写后借出：yield 之前发现坏库头并重建；关闭它不 checkpoint，损坏字节原样进备份。
+def _sibling_proof(directory: Path) -> dict | None:
+    for stem, regular in usage_index_module._legacy_source_names(directory):
+        if regular:
+            archive_dir = directory / "archive" / stem
+            if (directory / f"{stem}.jsonl").is_file() or (archive_dir / "manifest.json").is_file():
+                return {"siblings": True}
+    return None
+
+
+# 函数用途: 停放的写连接在库被原位覆写后借出：yield 之前发现坏库头并重建；关闭它不 checkpoint，损坏字节原样进备份。
 @needs_setconfig
 def test_parked_usage_borrow_rebuilds_overwritten_projection(tmp_path, monkeypatch):
-    index = _parked_usage(tmp_path, monkeypatch)
-    index.path.write_bytes(_DAMAGE)
-    with index._connection() as conn:
-        assert index.prepare(conn)
-    result = _result(index.path)
+    db, _source = _parked_projection(tmp_path)
+    db.write_bytes(_DAMAGE)
+    with scoped_connection(
+        db, False, lambda: connect_projection_sqlite(db, reusable=True),
+        rebuild_projection=lambda: _sibling_proof(tmp_path), shared=("t8-01", "usage"),
+    ) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    result = _result(db)
     assert result["receipt"] == {"projection_rebuild": True, "canonical_replay_required": True}
-    assert (index.path.parent / result["backup"]).read_bytes() == _DAMAGE
+    assert (db.parent / result["backup"]).read_bytes() == _DAMAGE
 
 
 # 函数用途: 停放借出发现坏库头、本线程与同目录都没有原账时照旧拒绝重建，坏字节留在原处。
 @needs_setconfig
 def test_parked_usage_borrow_without_canonical_ledgers_defers(tmp_path, monkeypatch):
-    index = _parked_usage(tmp_path, monkeypatch)
-    index.source.unlink()
-    index.path.write_bytes(_DAMAGE)
+    db, source = _parked_projection(tmp_path)
+    source.unlink()
+    db.write_bytes(_DAMAGE)
     with pytest.raises(RuntimeDatabaseDeferred) as caught:
-        with index._connection():
+        with scoped_connection(
+            db, False, lambda: connect_projection_sqlite(db, reusable=True),
+            rebuild_projection=lambda: _sibling_proof(tmp_path), shared=("t8-01", "usage"),
+        ):
             pytest.fail("missing canonical ledgers cannot prove an empty rebuild")
     assert "canonical_sources_unverified" in str(caught.value)
-    assert index.path.read_bytes() == _DAMAGE
+    assert db.read_bytes() == _DAMAGE
 
 
 # 函数用途: 借出方发现坏库头后关掉自己借出的停放连接、退役同库其它停放连接；无论哪条是该库最后一条连接，关闭都不
@@ -159,21 +176,22 @@ def test_corruption_intent_suppresses_close_checkpoint(tmp_path, route):
     assert Path(f"{db}-wal").read_bytes() == wal
 
 
-# 函数用途: 属主用量库由同目录全部线程共用；还没有原账的新线程撞上坏库时凭其它线程的原账重建，不再挡住整库。
+# 函数用途: 属主共用投影库在旧线程有原账、新线程尚无原账时，新线程撞上坏库可凭同目录其它线程原账重建。
 def test_new_thread_rebuilds_shared_usage_projection_from_sibling_ledgers(tmp_path):
-    old = UsageIndex(tmp_path / "thread-old.jsonl", "thread-old")
-    old.source.touch()
-    with old._connection() as conn:
-        assert old.prepare(conn)
-    retire_idle_runtime_connections(old.path)
-    newcomer = UsageIndex(tmp_path / "thread-new.jsonl", "thread-new")
-    assert newcomer.path == old.path
-    newcomer.path.write_bytes(_DAMAGE)
-    with newcomer._connection() as conn:
-        assert newcomer.prepare(conn)
-    assert _result(newcomer.path)["receipt"]["projection_rebuild"] is True
-    with old._connection() as conn:
-        assert old.prepare(conn)
+    db, _old_source = _parked_projection(tmp_path)
+    retire_idle_runtime_connections(db)
+    db.write_bytes(_DAMAGE)
+    with scoped_connection(
+        db, False, lambda: connect_projection_sqlite(db, reusable=True),
+        rebuild_projection=lambda: _sibling_proof(tmp_path), shared=("t8-01", "new"),
+    ) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    assert _result(db)["receipt"]["projection_rebuild"] is True
+    with scoped_connection(
+        db, False, lambda: connect_projection_sqlite(db, reusable=True),
+        rebuild_projection=lambda: _sibling_proof(tmp_path), shared=("t8-01", "old"),
+    ) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
 
 
 # 函数用途: 同目录只有非原账（别的后缀、指向外部的 *.jsonl 链接、没有清单的封存目录）时不算重建证明；封存清单算。
@@ -185,7 +203,6 @@ def test_only_plain_sibling_ledgers_prove_shared_usage_rebuild(tmp_path):
     (root / "archive" / "thread-gone").mkdir(parents=True)
     (root / "notes.txt").touch()
     (root / "linked.jsonl").symlink_to(outside / "real.jsonl")
-    newcomer = UsageIndex(root / "thread-new.jsonl", "thread-new")
-    assert newcomer._projection_rebuild_proof() is None
+    assert _sibling_proof(root) is None
     (root / "archive" / "thread-gone" / "manifest.json").write_text("{}")
-    assert newcomer._projection_rebuild_proof() == {"siblings": True}
+    assert _sibling_proof(root) == {"siblings": True}

@@ -53,80 +53,83 @@ def _make_gateway_paths(tmp_path: Path):
 
 
 def test_recovery_pending_index_no_change_refresh_skips_write_transactions_at_scale(tmp_path, monkeypatch):
-    directory = tmp_path / "input_receipts"
-    directory.mkdir(parents=True)
-    count = 2400
-    index = RecoveryPendingIndex(tmp_path)
-    for idx in range(count):
-        req_id = f"gwreq-scale-{idx:05d}"
-        path = directory / f"{req_id}.json"
-        path.write_text('{"id":"%s"}' % req_id, encoding="utf-8")
-        version = index.begin("receipt", req_id)
-        assert index.acknowledge("receipt", req_id, version, projection_file_stamp(path))
+    from agent_py_agent.agent.user_space import kept_files
 
-    # 跑完目录发现页直到 settled（无未读新文件），后续稳态 refresh 必须零写事务。
-    for _ in range(30):
-        index.refresh("receipt", directory)
-        if index.settled("receipt", directory):
-            break
-    assert index.settled("receipt", directory)
+    with kept_files.writable_process_scope(False):
+        directory = tmp_path / "input_receipts"
+        directory.mkdir(parents=True)
+        count = 2400
+        index = RecoveryPendingIndex(tmp_path)
+        for idx in range(count):
+            req_id = f"gwreq-scale-{idx:05d}"
+            path = directory / f"{req_id}.json"
+            path.write_text('{"id":"%s"}' % req_id, encoding="utf-8")
+            version = index.begin("receipt", req_id)
+            assert index.acknowledge("receipt", req_id, version, projection_file_stamp(path))
 
-    write_connections: list[bool] = []
-    read_connections: list[bool] = []
-    original_connect = pending.private_projection_connection
+        # 跑完目录发现页直到 settled（无未读新文件），后续稳态 refresh 必须零写事务。
+        for _ in range(30):
+            index.refresh("receipt", directory)
+            if index.settled("receipt", directory):
+                break
+        assert index.settled("receipt", directory)
 
-    @contextmanager
-    def observe(path, *, blocking=True, deadline=None, read_only=False, existing_parent=False):
-        if read_only:
-            read_connections.append(True)
-        else:
-            write_connections.append(True)
-        with original_connect(
-            path, blocking=blocking, deadline=deadline, read_only=read_only, existing_parent=existing_parent
-        ) as db:
-            yield db
+        write_connections: list[bool] = []
+        read_connections: list[bool] = []
+        original_connect = pending.private_projection_connection
 
-    monkeypatch.setattr(pending, "private_projection_connection", observe)
+        @contextmanager
+        def observe(path, *, blocking=True, deadline=None, read_only=False, existing_parent=False):
+            if read_only:
+                read_connections.append(True)
+            else:
+                write_connections.append(True)
+            with original_connect(
+                path, blocking=blocking, deadline=deadline, read_only=read_only, existing_parent=existing_parent
+            ) as db:
+                yield db
 
-    started = time.monotonic()
-    seen_audited: set[str] = set()
-    for _ in range(20):
-        audited = index.refresh("receipt", directory)
-        assert 1 <= len(audited) <= 128
-        seen_audited.update(key for key, _ver, _pend in audited)
-    elapsed = time.monotonic() - started
+        monkeypatch.setattr(pending, "private_projection_connection", observe)
 
-    assert write_connections == [], f"稳态无变更刷新不应打开写连接: {len(write_connections)}"
-    assert len(read_connections) == 20
-    assert len(seen_audited) == 2400, "进程内审计游标仍应跨页轮转覆盖全部已知条目"
-    assert elapsed < 3.0
+        started = time.monotonic()
+        seen_audited: set[str] = set()
+        for _ in range(20):
+            audited = index.refresh("receipt", directory)
+            assert 1 <= len(audited) <= 128
+            seen_audited.update(key for key, _ver, _pend in audited)
+        elapsed = time.monotonic() - started
 
-    # 同进程新增走真实写前登记，不能等待全量重扫；离线补入的另一份文件须在定时兜底中发现。
-    registered = directory / "gwreq-scale-registered.json"
-    write_json_file_atomic(registered, {"id": registered.stem})
-    assert any(key == registered.stem for key, _v in index.page("receipt"))
+        assert write_connections == [], f"稳态无变更刷新不应打开写连接: {len(write_connections)}"
+        assert len(read_connections) == 20
+        assert len(seen_audited) == 2400, "进程内审计游标仍应跨页轮转覆盖全部已知条目"
+        assert elapsed < 3.0
 
-    added = directory / "gwreq-scale-new.json"
-    added.write_text('{"id":"gwreq-scale-new"}', encoding="utf-8")
-    due = time.time() + pending._RECOVERY_FULL_AUDIT_SECONDS + 1
-    with monkeypatch.context() as clock:
-        clock.setattr(pending, "time", SimpleNamespace(**{**vars(time), "time": lambda: due}))
+        # 同进程新增走真实写前登记，不能等待全量重扫；离线补入的另一份文件须在定时兜底中发现。
+        registered = directory / "gwreq-scale-registered.json"
+        write_json_file_atomic(registered, {"id": registered.stem})
+        assert any(key == registered.stem for key, _v in index.page("receipt"))
+
+        added = directory / "gwreq-scale-new.json"
+        added.write_text('{"id":"gwreq-scale-new"}', encoding="utf-8")
+        due = time.time() + pending._RECOVERY_FULL_AUDIT_SECONDS + 1
+        with monkeypatch.context() as clock:
+            clock.setattr(pending, "time", SimpleNamespace(**{**vars(time), "time": lambda: due}))
+            for _ in range(25):
+                index.refresh("receipt", directory)
+                if any(key == "gwreq-scale-new" for key, _v in index.page("receipt")):
+                    break
+        assert any(key == "gwreq-scale-new" for key, _v in index.page("receipt"))
+
+        # 删除已索引文件后，待核审计到达该页时可触发状态变更唤醒或移除。
+        target = directory / "gwreq-scale-00000.json"
+        target.unlink()
+        woke = False
         for _ in range(25):
             index.refresh("receipt", directory)
-            if any(key == "gwreq-scale-new" for key, _v in index.page("receipt")):
+            if any(key == "gwreq-scale-00000" for key, _v in index.page("receipt")):
+                woke = True
                 break
-    assert any(key == "gwreq-scale-new" for key, _v in index.page("receipt"))
-
-    # 删除已索引文件后，待核审计到达该页时可触发状态变更唤醒或移除。
-    target = directory / "gwreq-scale-00000.json"
-    target.unlink()
-    woke = False
-    for _ in range(25):
-        index.refresh("receipt", directory)
-        if any(key == "gwreq-scale-00000" for key, _v in index.page("receipt")):
-            woke = True
-            break
-    assert woke
+        assert woke
 
 
 def test_repair_terminal_projections_enforces_tight_settle_deadline_without_2s_linger(tmp_path, monkeypatch):

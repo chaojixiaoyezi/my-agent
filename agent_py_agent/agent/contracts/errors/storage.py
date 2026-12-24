@@ -725,6 +725,11 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         '运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
     error_entry(
+        'USAGE_SOURCE_INCOMPLETE', 'source',
+        RecoveryAction.WAIT_FOR_LOCAL_PROGRESS,
+        '用量来源索引本片尚未覆盖完整；保留当前进度与错误诊断，待后续维护切片补齐后再按完整覆盖查询。',
+    ),
+    error_entry(
         'WORKSPACE_DIR_FORBIDDEN_FOR_NON_ADMIN', 'authorization',
         RecoveryAction.REQUEST_PERMISSION,
         '权限或归属范围校验未通过；未越权写入，请核实当前身份与允许范围，或向直属授权方申请权限。',

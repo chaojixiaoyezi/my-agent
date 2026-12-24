@@ -21,7 +21,10 @@ from .temporary_grants import list_temporary_grants
 
 
 def build_home_doctor_report(home: MyAgentHomePaths, *, config: object | None = None) -> dict[str, Any]:
-    sections = _collect_doctor_sections(home, config=config)
+    from . import kept_files
+
+    with kept_files.readonly_probe_scope(home.owner_home_dir, scope="user"):
+        sections = _collect_doctor_sections(home, config=config)
     findings = build_doctor_findings(sections)
     return _doctor_report(home, sections, findings)
 

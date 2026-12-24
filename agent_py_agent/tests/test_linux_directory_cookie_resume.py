@@ -9,8 +9,15 @@ import pytest
 
 from agent_py_agent.agent.gateway_parts import request_active_index as active
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.user_space import kept_files
 
 pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux 活动目录流")
+
+
+@pytest.fixture(autouse=True)
+def _legacy_disk_spool():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 def _spool(root, count):
@@ -94,6 +101,7 @@ def test_linux_active_restart_from_committed_prefix(tmp_path):
 import sys
 from pathlib import Path
 from agent_py_agent.agent.gateway_parts import request_active_index as active
+from agent_py_agent.agent.user_space import kept_files
 
 inbox = Path(sys.argv[1])
 names = []
@@ -105,15 +113,16 @@ def observe(db, inbox, directory, page, **kwargs):
     return original(db, inbox, directory, page, **kwargs)
 
 active._unregistered_members = observe
-for _ in range(8):
-    try:
-        if not active.reconcile_active_slice(inbox, wait=True):
-            break
-    except active._LinuxScanSourceChanged:
-        names.clear()
-else:
-    raise AssertionError("restarted scan did not reach EOF")
-assert active._pass_state(active._database(inbox)).covered
+with kept_files.writable_process_scope(False):
+    for _ in range(8):
+        try:
+            if not active.reconcile_active_slice(inbox, wait=True):
+                break
+        except active._LinuxScanSourceChanged:
+            names.clear()
+    else:
+        raise AssertionError("restarted scan did not reach EOF")
+    assert active._pass_state(active._database(inbox)).covered
 assert len(names) == len(set(names)) == 2600
 """
     subprocess.run([sys.executable, "-B", "-c", script, str(paths.inbox)], check=True, timeout=60)
@@ -351,17 +360,19 @@ def test_linux_rebuild_in_other_process_replaces_frontier_authority(tmp_path):
 import sys
 from pathlib import Path
 from agent_py_agent.agent.gateway_parts import request_active_index as active
+from agent_py_agent.agent.user_space import kept_files
 
 inbox = Path(sys.argv[1])
-for _ in range(8):
-    try:
-        if not active.reconcile_active_slice(inbox, wait=True):
-            break
-    except active._LinuxScanSourceChanged:
-        continue
-else:
-    raise AssertionError("restarted process failed to certify replacement")
-assert active._pass_state(active._database(inbox)).covered
+with kept_files.writable_process_scope(False):
+    for _ in range(8):
+        try:
+            if not active.reconcile_active_slice(inbox, wait=True):
+                break
+        except active._LinuxScanSourceChanged:
+            continue
+    else:
+        raise AssertionError("restarted process failed to certify replacement")
+    assert active._pass_state(active._database(inbox)).covered
 """
     subprocess.run([sys.executable, "-B", "-c", script, str(paths.inbox)], check=True, timeout=30)
 

@@ -91,7 +91,11 @@ def test_legacy_records_must_receive_complete_valid_readiness_proof(tmp_path, mo
     link.unlink()
 
     read = owner_wake_discovery._RetirementRead
-    monkeypatch.setattr(owner_wake_discovery, "_RetirementRead", lambda deadline: read(deadline, entries=0))
+    monkeypatch.setattr(
+        owner_wake_discovery,
+        "_RetirementRead",
+        lambda deadline, home=None, current_store=None: read(deadline, entries=0, home=home, current_store=current_store),
+    )
     link.write_text('{"task_id":"legacy","status":"done"}', encoding="utf-8")
     assert readiness(tmp_path, deadline=time.monotonic() + 2) is states.UNKNOWN
 
@@ -152,7 +156,11 @@ def test_cold_wake_discovery_advances_bounded_legacy_pages(tmp_path, monkeypatch
         state.write_text('{"task_id":"irrelevant","status":"done"}', encoding="utf-8")
     state.write_text('{"task_id":"legacy","status":"RUNNING"}', encoding="utf-8")
     read = owner_wake_discovery._RetirementRead
-    monkeypatch.setattr(owner_wake_discovery, "_RetirementRead", lambda deadline: read(deadline, entries=2))
+    monkeypatch.setattr(
+        owner_wake_discovery,
+        "_RetirementRead",
+        lambda deadline, home=None, current_store=None: read(deadline, entries=2, home=home, current_store=current_store),
+    )
 
     def forbid_legacy_reconcile(*args, **kwargs):
         raise AssertionError("cold discovery must not invoke the unbounded runtime consumer")
@@ -274,7 +282,11 @@ def test_retirement_pages_unstarted_old_roots_and_resets_on_runtime_change(tmp_p
         conn.execute("UPDATE task_runs SET created_at=1")
         conn.execute("UPDATE agent_runs SET created_at=1, status='created'")
     read = owner_wake_discovery._RetirementRead
-    monkeypatch.setattr(owner_wake_discovery, "_RetirementRead", lambda deadline: read(deadline, entries=2))
+    monkeypatch.setattr(
+        owner_wake_discovery,
+        "_RetirementRead",
+        lambda deadline, home=None, current_store=None: read(deadline, entries=2, home=home, current_store=current_store),
+    )
 
     readiness = owner_wake_discovery.owner_retirement_readiness
     states = owner_wake_discovery.OwnerRetirementState
@@ -315,7 +327,11 @@ def test_retirement_pages_terminal_trees_without_settling_runtime_rows(tmp_path,
         conn.execute("UPDATE agent_runs SET status='done'")
         conn.execute("DELETE FROM resource_locks")
     read = owner_wake_discovery._RetirementRead
-    monkeypatch.setattr(owner_wake_discovery, "_RetirementRead", lambda deadline: read(deadline, entries=2))
+    monkeypatch.setattr(
+        owner_wake_discovery,
+        "_RetirementRead",
+        lambda deadline, home=None, current_store=None: read(deadline, entries=2, home=home, current_store=current_store),
+    )
 
     def observe():
         return owner_wake_discovery.owner_retirement_readiness(tmp_path, deadline=time.monotonic() + 2)
@@ -343,7 +359,11 @@ def test_retirement_prefix_pages_duplicate_run_keys_and_invalidates_on_writer_ch
 
     # 用隔离原库的 SQLite 行号验证同键续点，页不能反复经过同一前缀。
     read = owner_wake_discovery._RetirementRead
-    monkeypatch.setattr(owner_wake_discovery, "_RetirementRead", lambda deadline: read(deadline, entries=2))
+    monkeypatch.setattr(
+        owner_wake_discovery,
+        "_RetirementRead",
+        lambda deadline, home=None, current_store=None: read(deadline, entries=2, home=home, current_store=current_store),
+    )
     def observe():
         return owner_wake_discovery.owner_retirement_readiness(tmp_path, deadline=time.monotonic() + 2)
 

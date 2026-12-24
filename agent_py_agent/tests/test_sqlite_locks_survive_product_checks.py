@@ -176,13 +176,14 @@ def test_content_digest_under_the_replacement_gate_keeps_the_gate(tmp_path):
 @pytest.mark.parametrize("suffix", ["", "-shm"])
 def test_file_tools_answer_about_a_live_database_without_opening_it(tmp_path, monkeypatch, suffix):
     from agent_py_agent.agent.tooling import _filesystem_search as search
-    from agent_py_agent.agent.tooling.filesystem_read_file import execute_read_file
+    from agent_py_agent.agent.tooling._filesystem_read import ReadFileTool, execute_read_file
 
     database = tmp_path / "cache" / "owner_read_index.sqlite3"
     database.parent.mkdir()
     notes = tmp_path / "notes.db"
     notes.write_text("facts are plain text here\n", encoding="utf-8")
     reader = search.SearchTextTool(tmp_path, max_matches=20)
+    file_reader = ReadFileTool(tmp_path, max_chars=4096)
     monkeypatch.setattr(search.shutil, "which", lambda name: None)  # 没装 rg 的机器逐个文件自己读
     with closing(sqlite3.connect(database, isolation_level=None)) as live:
         live.execute("PRAGMA journal_mode=WAL")
@@ -190,14 +191,14 @@ def test_file_tools_answer_about_a_live_database_without_opening_it(tmp_path, mo
         live.execute("SELECT count(*) FROM facts").fetchone()
         held = {"main": os.getpid(), "shm": os.getpid()}
         assert sqlite_lock_holders(database) == held
-        answer = execute_read_file(reader, {"path": f"cache/{database.name}{suffix}"}, 1000)
+        answer = execute_read_file(file_reader, {"path": f"cache/{database.name}{suffix}"}, 1000)
         assert (answer.ok, answer.error_code) == (False, "BINARY_CONTENT")
         assert sqlite_lock_holders(database) == held
         found = reader.execute({"query": "facts", "path": "cache"})
         assert "source_decode_error" in found.output
         assert sqlite_lock_holders(database) == held
     # 名字像库、内容是文本的文件照旧能读、能搜。
-    assert execute_read_file(reader, {"path": "notes.db"}, 1000).ok
+    assert execute_read_file(file_reader, {"path": "notes.db"}, 1000).ok
     assert "notes.db" in reader.execute({"query": "facts", "path": "notes.db"}).output
 
 
@@ -384,11 +385,12 @@ def _offset_store(root: Path):
 
 
 def _usage_sources(root: Path):
-    from agent_py_agent.agent.conversation.usage_sources import UsageSourceIndex
+    from agent_py_agent.agent.conversation.usage_index import UsageIndex
 
-    (root / "model_usage").mkdir()
-    index = UsageSourceIndex(root / "model_usage")
-    return index.path, index.write_connection
+    owner_usage = root / "owners" / "local" / "main" / "conversations" / "model_usage"
+    owner_usage.mkdir(parents=True)
+    index = UsageIndex(owner_usage / "thread-a.jsonl", "thread-a")
+    return index.path, index._connection
 
 
 def _task_locator(root: Path):

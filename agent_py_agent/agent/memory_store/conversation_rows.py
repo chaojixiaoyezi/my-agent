@@ -62,7 +62,7 @@ class ConversationHold:
 def open_session_task_parties(store):
     """每个会话根的一次完整分页；终态但回报或学习仍欠账的任务也保护两端。"""
     parties = set()
-    for tasks in session_task_pages(store.session_tasks):
+    for tasks in session_task_pages(store.session_tasks, read_only=True):
         for task in tasks:
             if has_open_obligation(task.to_dict()) or _task_keep_reason(store.storage, task):
                 parties.update((task.sender_thread_id, task.target_thread_id))

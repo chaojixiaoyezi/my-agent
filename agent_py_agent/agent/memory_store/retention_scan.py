@@ -3290,7 +3290,7 @@ def _budgeted_pin_projection(context):
                 **({"changed": snapshot.last_change} if snapshot.last_change else {}),
             }
             snapshot._change_unreported = False  # The natural budget boundary may already have reported it.
-    except (CandidateStoreCorruptError, OSError, ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
+    except (CandidateStoreCorruptError, OSError, sqlite3.Error, ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
         with _PIN_BUILDS_LOCK:
             _unregister_pin_build(owner, snapshot)
         snapshot.close()

@@ -100,7 +100,13 @@ def test_inline_and_tick_thread_both_own_their_scope(tmp_path, monkeypatch, entr
 
     scheduler = _scheduler(tmp_path)
     if entry == "inline":
-        scheduler.scheduler_service._tick_progress = SimpleNamespace(run=repeat)
+        scheduler.scheduler_service._verify_service_idle_state = lambda *_a, **_k: False
+        scheduler.scheduler_service._record_service_idle_state = lambda *_a, **_k: None
+        scheduler.scheduler_service._tick_progress = SimpleNamespace(
+            run=repeat,
+            _try_idle_fast_path=lambda *_a, **_k: False,
+            pending=lambda: False,
+        )
         SchedulerService.prepare_tick_slice(scheduler.scheduler_service, now=1, deadline=time.monotonic() + 10, limit=1)
     else:
         scheduler._consume_ready_sources = repeat

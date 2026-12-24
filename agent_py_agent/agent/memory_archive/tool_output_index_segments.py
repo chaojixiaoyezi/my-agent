@@ -1049,6 +1049,12 @@ def _retire_segments(directory: int, manifest: dict, request, audit_days: int, r
         return deleted_total, freed_total
     if pin_errors:
         _pin_error_rows(pin_errors, report['errors'])
+        if policy.legal_hold_task_ids:
+            conn, unreadable = _open_retire_runtime_db(home)
+            if conn is not None:
+                conn.close()
+            if unreadable:
+                _append_report_error(report, 'runtime_db_unreadable')
         return deleted_total, freed_total
     if not pins_complete or not getattr(pins, 'complete', True):
         report['pending'] = True

@@ -792,7 +792,8 @@ class SessionListIndex:
         if t is None or (not write and not os.path.isdir(t.owner_root)):
             return False
         return kept_files.adopt_tables(
-            t.owner_root, t.marker_family, found=self._has_older_list, install=self._adopt_older_list, wait_ms=wait_ms,
+            t.owner_root, t.marker_family, found=self._has_older_list, install=self._adopt_older_list,
+            for_write=write, wait_ms=wait_ms,
         )
 
     def _rt_kept_dir_stamp(self, conn: sqlite3.Connection) -> str:

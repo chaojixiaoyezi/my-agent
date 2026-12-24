@@ -8,13 +8,15 @@ import pytest
 
 from agent_py_agent.agent.gateway_parts import io, recovery_pending_index, request_ready_index
 from agent_py_agent.agent.io import sqlite_pool
+from agent_py_agent.agent.user_space import kept_files
 
 
 @pytest.fixture(autouse=True)
 def _isolate_idle_writers():
     """共享进程中为每例清出空闲缓存，保留活跃租期和池的原有容量。"""
     sqlite_pool.retire_idle_connections(now=sqlite_pool._now() + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS)
-    yield
+    with kept_files.writable_process_scope(False):
+        yield
     sqlite_pool.retire_idle_connections(now=sqlite_pool._now() + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS)
 
 

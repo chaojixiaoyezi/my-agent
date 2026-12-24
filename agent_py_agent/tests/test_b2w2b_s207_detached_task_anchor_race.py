@@ -18,8 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_py_agent.agent.common import json_io
-from agent_py_agent.agent.conversation import ConversationStore, store_tasks
+from agent_py_agent.agent.conversation import ConversationStore, store_messages, store_tasks
 from agent_py_agent.agent.runtime_errors import DataCorruptionError, runtime_error_report
 
 # 只用作卡死保护的等待上限（秒）；正确实现里每个等待都由事件立即放行。
@@ -53,7 +52,7 @@ def test_detached_goal_bind_waits_for_in_flight_message_append(tmp_path, monkeyp
     half_written, release, reader_progress = threading.Event(), threading.Event(), threading.Event()
     actor: dict[str, int] = {}
     outcome: dict[str, object] = {}
-    original_write = json_io._write_all_bytes
+    original_write = store_messages._write_all_fd
 
     # 只让写者这一行分两半落盘：前半写入后停在转录写锁内，等测试放行再写后半（含行尾 LF）。
     def split_write(descriptor, data):
@@ -73,7 +72,7 @@ def test_detached_goal_bind_waits_for_in_flight_message_append(tmp_path, monkeyp
         original_write(descriptor, data[cut:])
         return None
 
-    monkeypatch.setattr(json_io, "_write_all_bytes", split_write)
+    monkeypatch.setattr(store_messages, "_write_all_fd", split_write)
     real_lock = store_tasks.locked_json_path
 
     # 修复后绑定者会在转录写锁上排队：入队前报告进度，测试据此放行写者，不靠睡眠猜时序。

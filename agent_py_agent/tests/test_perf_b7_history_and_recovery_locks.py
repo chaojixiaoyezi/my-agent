@@ -214,78 +214,81 @@ def test_repair_gateway_conversation_messages_releases_ledger_lock_before_append
 
 
 def test_recovery_pending_index_600_receipts_skips_midpass_writes_and_discovers_new_file(tmp_path, monkeypatch):
-    directory = tmp_path / "input_receipts"
-    directory.mkdir(parents=True)
-    index = RecoveryPendingIndex(tmp_path)
-    for idx in range(600):
-        req_id = f"gwreq-b7-{idx:04d}"
-        path = directory / f"{req_id}.json"
-        path.write_text('{"id":"%s"}' % req_id, encoding="utf-8")
-        version = index.begin("receipt", req_id)
-        assert index.acknowledge("receipt", req_id, version, projection_file_stamp(path))
+    from agent_py_agent.agent.user_space import kept_files
 
-    def restart_discovery():
-        # 只卸掉该临时库的目录证明，模拟进程重启；保留磁盘游标和目录身份。
-        key = (pending_module._regular_identity(index.path), "receipt")
-        with pending_module._INPROC_SCAN_CURSORS_LOCK:
-            assert pending_module._DISCOVERY_CONFIRMED.pop(key)
+    with kept_files.writable_process_scope(False):
+        directory = tmp_path / "input_receipts"
+        directory.mkdir(parents=True)
+        index = RecoveryPendingIndex(tmp_path)
+        for idx in range(600):
+            req_id = f"gwreq-b7-{idx:04d}"
+            path = directory / f"{req_id}.json"
+            path.write_text('{"id":"%s"}' % req_id, encoding="utf-8")
+            version = index.begin("receipt", req_id)
+            assert index.acknowledge("receipt", req_id, version, projection_file_stamp(path))
 
-    # R5-D：同一进程确认过目录后，单纯的 mtime 变化不触发全扫；冷启动必须重扫。
-    for _ in range(15):
-        index.refresh("receipt", directory)
-        if index.settled("receipt", directory):
-            break
-    assert index.settled("receipt", directory)
+        def restart_discovery():
+            # 只卸掉该临时库的目录证明，模拟进程重启；保留磁盘游标和目录身份。
+            key = (pending_module._regular_identity(index.path), "receipt")
+            with pending_module._INPROC_SCAN_CURSORS_LOCK:
+                assert pending_module._DISCOVERY_CONFIRMED.pop(key)
 
-    marker = directory / ".mtime-bump"
-    marker.write_text("x", encoding="utf-8")
-    marker.unlink()
-    assert index.settled("receipt", directory)
-    restart_discovery()
-    assert not index.settled("receipt", directory)
+        # R5-D：同一进程确认过目录后，单纯的 mtime 变化不触发全扫；冷启动必须重扫。
+        for _ in range(15):
+            index.refresh("receipt", directory)
+            if index.settled("receipt", directory):
+                break
+        assert index.settled("receipt", directory)
 
-    # 退役写连接让重扫从冷 WAL 开始，直接覆盖 immutable 只读准入。
-    discard_budgeted_writer(index.path)
-    assert not index.path.with_name(f"{index.path.name}-wal").exists()
-    assert not index.path.with_name(f"{index.path.name}-shm").exists()
+        marker = directory / ".mtime-bump"
+        marker.write_text("x", encoding="utf-8")
+        marker.unlink()
+        assert index.settled("receipt", directory)
+        restart_discovery()
+        assert not index.settled("receipt", directory)
 
-    write_calls: list[bool] = []
-    original_connect = pending_module.private_projection_connection
+        # 退役写连接让重扫从冷 WAL 开始，直接覆盖 immutable 只读准入。
+        discard_budgeted_writer(index.path)
+        assert not index.path.with_name(f"{index.path.name}-wal").exists()
+        assert not index.path.with_name(f"{index.path.name}-shm").exists()
 
-    @contextmanager
-    def spy_connect(path, *, blocking=True, deadline=None, read_only=False, existing_parent=False):
-        if not read_only:
-            write_calls.append(True)
-        with original_connect(
-            path, blocking=blocking, deadline=deadline, read_only=read_only, existing_parent=existing_parent
-        ) as db:
-            yield db
+        write_calls: list[bool] = []
+        original_connect = pending_module.private_projection_connection
 
-    monkeypatch.setattr(pending_module, "private_projection_connection", spy_connect)
+        @contextmanager
+        def spy_connect(path, *, blocking=True, deadline=None, read_only=False, existing_parent=False):
+            if not read_only:
+                write_calls.append(True)
+            with original_connect(
+                path, blocking=blocking, deadline=deadline, read_only=read_only, existing_parent=existing_parent
+            ) as db:
+                yield db
 
-    # 中间切片 0 次写事务，仅在收到目录 EOF 时写 1 次。
-    for step in range(20):
-        index.refresh("receipt", directory)
-        if index.settled("receipt", directory):
-            break
-        assert write_calls == [], f"mid-pass step {step} should not open SQLite write transaction"
-    assert index.settled("receipt", directory)
-    assert len(write_calls) == 1
+        monkeypatch.setattr(pending_module, "private_projection_connection", spy_connect)
 
-    # 新增未索引文件后，即使在多页扫描中也能立即发现并写入 pending=1。
-    write_calls.clear()
-    added = directory / "gwreq-b7-new-0001.json"
-    added.write_text('{"id":"gwreq-b7-new-0001"}', encoding="utf-8")
-    restart_discovery()
-    assert not index.settled("receipt", directory)
-    discovered = False
-    for _ in range(15):
-        index.refresh("receipt", directory)
-        if any(key == "gwreq-b7-new-0001" for key, _ver in index.page("receipt")):
-            discovered = True
-            break
-    assert discovered is True
-    assert len(write_calls) >= 1
+        # 中间切片 0 次写事务，仅在收到目录 EOF 时写 1 次。
+        for step in range(20):
+            index.refresh("receipt", directory)
+            if index.settled("receipt", directory):
+                break
+            assert write_calls == [], f"mid-pass step {step} should not open SQLite write transaction"
+        assert index.settled("receipt", directory)
+        assert len(write_calls) == 1
+
+        # 新增未索引文件后，即使在多页扫描中也能立即发现并写入 pending=1。
+        write_calls.clear()
+        added = directory / "gwreq-b7-new-0001.json"
+        added.write_text('{"id":"gwreq-b7-new-0001"}', encoding="utf-8")
+        restart_discovery()
+        assert not index.settled("receipt", directory)
+        discovered = False
+        for _ in range(15):
+            index.refresh("receipt", directory)
+            if any(key == "gwreq-b7-new-0001" for key, _ver in index.page("receipt")):
+                discovered = True
+                break
+        assert discovered is True
+        assert len(write_calls) >= 1
 
 
 def test_history_ledger_read_connection_handles_transient_wal_nlink_zero(tmp_path, monkeypatch):

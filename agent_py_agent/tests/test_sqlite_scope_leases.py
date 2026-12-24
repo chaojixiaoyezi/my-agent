@@ -164,11 +164,15 @@ def test_live_public_interfaces_preserve_sqlite_semantics(store):
 
 
 def test_disabled_scope_exposes_unwrapped_standard_connection(store):
+    from agent_py_agent.agent.io.sqlite_lease import SQLiteConnectionLease
+
     with sqlite_connection_scope(False), lease(store) as conn:
-        # RuntimeDB 写借用只外包代际栅栏；栅栏内仍是未包租期的标准连接。
+        # 213136514 起运行库读写借用固定经停放租期；LocalStore 仍暴露未包租期的标准连接。
         assert isinstance(conn, RuntimeWriteFence) is isinstance(store, RuntimeRepository)
-        raw = conn._connection if isinstance(conn, RuntimeWriteFence) else conn
-        assert type(raw) is sqlite3.Connection
+        if isinstance(store, RuntimeRepository):
+            assert isinstance(conn._connection, SQLiteConnectionLease)
+        else:
+            assert type(conn) is sqlite3.Connection
     with pytest.raises(sqlite3.ProgrammingError):
         conn.execute('SELECT 1')
 

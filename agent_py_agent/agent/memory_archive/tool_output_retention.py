@@ -472,7 +472,7 @@ def _retire_runtime_facts(request, days, cursor=None):
                     conn.execute("SELECT 1 FROM kept_files WHERE family='user_runtime_fact_task' LIMIT 1").fetchone()
                     is not None
                 )
-    except (sqlite3.Error, OSError):
+    except (OSError, sqlite3.Error, ValueError):
         _error(report['errors'], 'runtime_db_unreadable')
         return report
     has_disk_dir = facts_dir.is_dir()

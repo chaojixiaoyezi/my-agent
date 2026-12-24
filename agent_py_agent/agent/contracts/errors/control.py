@@ -2158,6 +2158,16 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "会话列表的派生索引无法读取，本次读取未开始。等待原索引维护后重新查询同一会话范围。",
     ),
     error_entry(
+        "SESSION_LIST_PUBLICATION_POSITION_INVALID", "storage",
+        RecoveryAction.MANUAL_REVIEW,
+        "会话列表已发布页头的 task_change_position 字段无法解析为整数，未改写原行；请修复留存的发布页头后再读取。",
+    ),
+    error_entry(
+        "INPUT_TURN_REF_TERMINAL_SOURCE_CONFLICT", "data_corruption",
+        RecoveryAction.REPORT_BLOCKER,
+        "输入回合引用对应的终态原件与留存库字节不一致，本次已保护并保留原件；请核对同一请求的终态文件与留存记录后再清理。",
+    ),
+    error_entry(
         "SESSION_LIST_SOURCE_CHANGED", "state",
         RecoveryAction.CHANGE_STRATEGY,
         "会话列表中的源记录或定位信息已经变化，该页只覆盖已核实条目。按原范围读取新的页面。",

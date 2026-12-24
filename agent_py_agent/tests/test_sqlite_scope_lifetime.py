@@ -85,6 +85,12 @@ def test_scope_exit_expires_lease_before_delayed_return(tmp_path):
     manager.__exit__(None, None, None)
 
 
+def _forget_wakeup_identity():
+    wakeup = sqlite_scope.current_sqlite_wakeup()
+    if wakeup is not None:
+        wakeup.forget()
+
+
 def test_inode_change_discards_old_connection_before_new_file_is_used(tmp_path):
     path = tmp_path / "store.db"
     replacement = tmp_path / "replacement.db"
@@ -96,6 +102,7 @@ def test_inode_change_discards_old_connection_before_new_file_is_used(tmp_path):
             old.execute("CREATE TABLE discarded(value TEXT)")
             old.commit()
         replacement.replace(path)
+        _forget_wakeup_identity()
         with _raw_lease(path) as fresh:
             assert fresh is not old
             assert fresh.execute("SELECT value FROM restored").fetchone()[0] == "new"
@@ -110,6 +117,7 @@ def test_missing_file_discards_connection_and_reconnects(tmp_path):
         with _raw_lease(path) as old:
             old.execute("CREATE TABLE disappeared(value TEXT)")
         path.replace(tmp_path / "removed.db")
+        _forget_wakeup_identity()
         with _raw_lease(path) as fresh:
             assert fresh is not old
             assert path.exists()
@@ -134,6 +142,7 @@ def test_real_wal_store_file_replacement_reads_restored_data(tmp_path, store_typ
         with lease(original) as old:
             assert tuple(old.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()) == (0, 0, 0)
         replacement.replace(path)
+        _forget_wakeup_identity()
         with lease(original) as fresh:
             assert fresh is not old
             assert fresh.execute("SELECT value FROM metadata WHERE key='restored'").fetchone()[0] == "yes"

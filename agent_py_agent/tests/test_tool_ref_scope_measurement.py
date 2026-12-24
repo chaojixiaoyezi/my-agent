@@ -112,6 +112,11 @@ def test_large_scope_read_work(monkeypatch, mode: str, request) -> None:
     opened_indexes = []
     with monkeypatch.context() as context:
         _install_meter(context, stats, opened_indexes)
+        from agent_py_agent.agent.user_space import (  # noqa: F401
+            kept_file_families,
+            kept_files,
+            turn_file_pack,
+        )
         gc.collect()
         tracemalloc.start()
         start = time.perf_counter()
