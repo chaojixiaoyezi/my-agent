@@ -21,6 +21,7 @@ from agent_py_agent.agent.gateway_parts.queue_service import claim_request
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
 from agent_py_agent.agent.gateway_parts.request_client import GatewayAskParams, submit_gateway_ask
 from agent_py_agent.agent.gateway_parts.request_continuation import _record_model_wait
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.cli import gateway_loops as loops
 from agent_py_agent.tests.test_pp1118_w2_receipt_diagnostics import _valid_receipt_dict
 from agent_py_agent.tests.test_sqlite_scope_checkpoint_reset import (
@@ -28,6 +29,12 @@ from agent_py_agent.tests.test_sqlite_scope_checkpoint_reset import (
 )
 from agent_py_agent.tests.test_takeover_l03_request_ready_index import _paths, _payload, _write
 from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth
+
+
+@pytest.fixture(autouse=True)
+def _legacy_loose_gateway_scope():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 def test_ready_reconcile_batches_one_owner_and_checks_source_outside_writer(tmp_path, monkeypatch):

@@ -14,12 +14,20 @@ from agent_py_agent.agent.gateway_parts import recovery
 from agent_py_agent.agent.gateway_parts.io import read_json_file_report, write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.cli.gateway_loops import _RequestDispatcher
+from agent_py_agent.tests.kept_helpers import kept_bytes
 from agent_py_agent.tests.test_takeover_p1_terminal_projection import (
     _ROWS,
     _assert_display,
     _legacy_row,
 )
+
+
+def _cursor_payload(paths, cursor):
+    if kept_files.is_enabled(paths.root, scope="gateway"):
+        return dict(recovery._KEPT_TERMINAL_CURSORS.get(cursor, {}))
+    return read_json_file_report(cursor).payload
 
 
 def _projection_lane(tmp_path):
@@ -32,6 +40,11 @@ def _projection_lane(tmp_path):
 
 
 def test_contended_projection_writer_yields_without_consuming_startup_scan(tmp_path):
+    with kept_files.writable_process_scope(False):
+        _run_contended_projection_writer_yields(tmp_path)
+
+
+def _run_contended_projection_writer_yields(tmp_path):
     dispatcher = _projection_lane(tmp_path)
     index = RecoveryPendingIndex(dispatcher.paths.root)
     with index.connect():
@@ -63,6 +76,11 @@ def test_contended_projection_writer_yields_without_consuming_startup_scan(tmp_p
 
 
 def test_slow_terminal_settlement_resumes_at_the_last_attempted_canonical(tmp_path, monkeypatch):
+    with kept_files.writable_process_scope(False):
+        _run_slow_terminal_settlement_resumes(tmp_path, monkeypatch)
+
+
+def _run_slow_terminal_settlement_resumes(tmp_path, monkeypatch):
     paths = gateway_paths_from_root(tmp_path)
     originals = {}
     for row in _ROWS[:4]:
@@ -72,7 +90,7 @@ def test_slow_terminal_settlement_resumes_at_the_last_attempted_canonical(tmp_pa
         write_json_file_atomic(canonical, doc)
         write_json_file_atomic(projection, doc)
         write_json_file_atomic(paths.responses / name, doc['terminal_response'])
-        originals[canonical] = doc, canonical.read_bytes(), projection
+        originals[canonical] = doc, kept_bytes(canonical), projection
 
     index = RecoveryPendingIndex(paths.root)
     index.refresh("terminal", paths.terminal, force=True)
@@ -96,25 +114,42 @@ def test_slow_terminal_settlement_resumes_at_the_last_attempted_canonical(tmp_pa
     cursor = paths.root / 'projection_state' / 'terminal_cursor.json'
     for canonical in order:
         assert recovery.repair_gateway_terminal_projections(paths, agent=None, limit=16, slice_ms=25) == (1, [])
-        progress = read_json_file_report(cursor).payload
+        progress = _cursor_payload(paths, cursor)
         assert progress['last_name'] == canonical.name
         # 原结算已落盘，本片到期时保留索引确认责任。
         assert not progress['caught_up'] and index.page("terminal") == original_pending
     for canonical, (doc, unchanged, projection) in originals.items():
-        assert canonical.read_bytes() == unchanged
-        _assert_display(json.loads(projection.read_bytes()), doc)
+        assert kept_bytes(canonical) == unchanged
+        _assert_display(json.loads(kept_bytes(projection)), doc)
         assert recovery._terminal_projection_marker_matches(paths, canonical)
 
     now[0] = max(recovery._TERMINAL_RETRY[canonical][2] for canonical in order)
     assert recovery.repair_gateway_terminal_projections(paths, agent=None, limit=16, slice_ms=25) == (0, [])
     assert settles == order
-    assert not index.page("terminal") and read_json_file_report(cursor).payload['caught_up']
+    assert not index.page("terminal") and _cursor_payload(paths, cursor)['caught_up']
 
 
 @contextmanager
-def _hold_canonical_reader(canonical, monkeypatch):
+def _hold_canonical_reader(canonical, monkeypatch, on_attempt=None):
     from agent_py_agent.agent.gateway_parts import io as gateway_io
 
+    if kept_files.active_ref(canonical) is not None:
+        read_with_stat = kept_files.read_with_stat
+        active = [True]
+
+        def busy_kept_read(path, *args, **kwargs):
+            if active[0] and Path(path) == canonical:
+                if on_attempt is not None:
+                    on_attempt()
+                raise BlockingIOError("original_file_transition_busy")
+            return read_with_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(kept_files, "read_with_stat", busy_kept_read)
+        try:
+            yield
+        finally:
+            active[0] = False
+        return
     reading, release = threading.Event(), threading.Event()
     read_bytes = gateway_io._read_raw_file_bytes
 
@@ -164,16 +199,18 @@ def test_busy_turn_keeps_its_ticket_while_the_same_slice_projects_a_healthy_turn
 
     monkeypatch.setattr(EchoBackend, "generate", count_generate)
     originals = {}
-    from agent_py_agent.agent.user_space import kept_files
     for turn_id in turn_ids:
         assert _submit_real_terminal(agent, paths) == turn_id
         canonical = paths.terminal / f"{turn_id}.json"
-        originals[canonical] = canonical.read_bytes()
+        originals[canonical] = kept_bytes(canonical)
         marker = _marker_path(paths, turn_id)
         if kept_files.will_use_kept(marker):
             kept_files.remove(marker, missing_ok=True)
         marker.unlink(missing_ok=True)
-        _projection_path(paths, turn_id).unlink()
+        proj = _projection_path(paths, turn_id)
+        if kept_files.will_use_kept(proj):
+            kept_files.remove(proj, missing_ok=True)
+        proj.unlink(missing_ok=True)
     call_count = len(model_calls)
     assert call_count >= len(turn_ids)
 
@@ -206,7 +243,7 @@ def test_busy_turn_keeps_its_ticket_while_the_same_slice_projects_a_healthy_turn
             return read_json_file_report(path, **options)
 
         monkeypatch.setattr(recovery, "read_json_file_report", observed_canonical_read)
-        holder_scope = _hold_canonical_reader(canonical, monkeypatch)
+        holder_scope = _hold_canonical_reader(canonical, monkeypatch, on_attempt=observe_attempt)
 
     now = [time.monotonic()]
     monkeypatch.setattr(time, "monotonic", lambda: now[0])
@@ -224,7 +261,7 @@ def test_busy_turn_keeps_its_ticket_while_the_same_slice_projects_a_healthy_turn
         assert index.page("terminal") == ((turn_ids[0], first_ticket[0]),)
         assert not recovery._terminal_projection_marker_matches(paths, canonical)
         assert recovery._terminal_projection_marker_matches(paths, paths.terminal / "replay-w02.json")
-        cursor = read_json_file_report(paths.root / "projection_state" / "terminal_cursor.json").payload
+        cursor = _cursor_payload(paths, paths.root / "projection_state" / "terminal_cursor.json")
         assert cursor["last_name"] == "replay-w02.json" and not cursor["caught_up"]
 
     # 锁已释放，原待核版本仍须等到退避截止才能重试。
@@ -239,5 +276,5 @@ def test_busy_turn_keeps_its_ticket_while_the_same_slice_projects_a_healthy_turn
     assert not index.page("terminal")
     for canonical, original in originals.items():
         assert recovery._terminal_projection_marker_matches(paths, canonical)
-        assert canonical.read_bytes() == original
+        assert kept_bytes(canonical) == original
     assert len(model_calls) == call_count

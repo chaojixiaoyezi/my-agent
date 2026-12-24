@@ -39,7 +39,16 @@ from agent_py_agent.agent.gateway_parts.response_renderer import (
     read_gateway_terminal_response_file,
 )
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.cli import gateway_client
+from agent_py_agent.tests.kept_helpers import kept_bytes, kept_exists, kept_paths
+
+
+def _write_chunk(path, data: bytes) -> None:
+    if kept_files.will_use_kept(path):
+        kept_files.write(path, data)
+    else:
+        path.write_bytes(data)
 
 
 # 函数用途: 用原产品builder准备一个已结算、可封存的终态（同test_gateway_receipt_archive._settled）。
@@ -108,7 +117,7 @@ def test_default_owner_maintenance_retires_originals_and_readers_follow(tmp_path
     state_path = home.owner_data_dir / 'maintenance.json'
     [expired] = first_slice
     assert expired['complete'] is False and expired['scanned_entries'] == 0
-    assert expired['errors'] == [] and (paths.terminal / 'request-a.json').exists()
+    assert expired['errors'] == [] and kept_exists(paths.terminal / 'request-a.json')
     state = json.loads(state_path.read_bytes())
     storage = state['storage_maintenance']
     cursor = storage['cursors']['gateway_terminal']
@@ -126,7 +135,7 @@ def test_default_owner_maintenance_retires_originals_and_readers_follow(tmp_path
                                      'complete': cursor['complete'], 'errors': len(cursor['errors'])}
         cursor = following
     assert cursor['complete'] is True and not cursor['errors']
-    assert not (paths.terminal / 'request-a.json').exists()
+    assert not kept_exists(paths.terminal / 'request-a.json')
     assert archive.gateway_terminal_exists(paths, 'request-a.json')
     sealed = read_gateway_terminal_envelope_report(paths.terminal / 'request-a.json', include_sealed=True)
     assert sealed.load_error is None and sealed.payload == payload
@@ -252,18 +261,19 @@ def test_sealing_resumes_past_unsealable_head_after_iterator_eviction(tmp_path, 
     assert reports[-1]['complete'] and reports[-1]['resume_after'] == ''
     assert all(row['scanned_entries'] <= 4 and not row['errors'] for row in reports)
     assert sum(row['sealed_requests'] for row in reports) == 12
-    assert sorted(path.name for path in paths.terminal.glob('*.json')) == [f'a-young-{index:02d}.json' for index in range(12)]
+    assert [p.name for p in kept_paths(paths.terminal, '*.json')] == [f'a-young-{index:02d}.json' for index in range(12)]
     assert all(archive.gateway_terminal_exists(paths, f'b-old-{index:02d}.json') for index in range(12))
 
 
 def test_vanished_anchor_restarts_from_head_without_claiming_complete(tmp_path):
-    paths = gateway_paths_from_root(tmp_path / 'gateway')
-    _settled(paths, 'young', completed_at=10_000)
-    archive._RECEIPT_SCANS.clear()
-    report = archive.seal_gateway_receipts_slice(paths, before=100, max_entries=4, max_ms=1000, resume_after='gone.json')
-    assert not report['complete'] and report['resume_after'] == '' and report['scanned_entries'] == 0
-    report = archive.seal_gateway_receipts_slice(paths, before=100, max_entries=4, max_ms=1000, resume_after='')
-    assert report['complete'] and report['scanned_entries'] == 1 and (paths.terminal / 'young.json').exists()
+    with kept_files.writable_process_scope(False):
+        paths = gateway_paths_from_root(tmp_path / 'gateway')
+        _settled(paths, 'young', completed_at=10_000)
+        archive._RECEIPT_SCANS.clear()
+        report = archive.seal_gateway_receipts_slice(paths, before=100, max_entries=4, max_ms=1000, resume_after='gone.json')
+        assert not report['complete'] and report['resume_after'] == '' and report['scanned_entries'] == 0
+        report = archive.seal_gateway_receipts_slice(paths, before=100, max_entries=4, max_ms=1000, resume_after='')
+        assert report['complete'] and report['scanned_entries'] == 1 and (paths.terminal / 'young.json').exists()
 
 
 def test_owner_lane_cursor_persists_the_resume_anchor(tmp_path, monkeypatch):
@@ -283,7 +293,7 @@ def test_owner_lane_cursor_persists_the_resume_anchor(tmp_path, monkeypatch):
     home = ensure_my_agent_home(tmp_path / 'home')
     paths = gateway_paths_from_root(runtime_paths_for_agent(None, home.owner_home_dir, home)['gateway_workspace'])
     for index in range(3):
-        _settled(paths, f'young-{index}', completed_at=10_000_000)
+        _settled(paths, f'aged-{index}', completed_at=1)
     for tick in range(6):
         run_owner_retention_if_due(home, now=2_000_000 + tick, include_global_indexes=False)
     cursor = json.loads((home.owner_data_dir / 'maintenance.json').read_text())['storage_maintenance']['cursors']
@@ -298,23 +308,33 @@ def test_sealer_resumes_past_oversized_record_without_prefix_rescan_loop(tmp_pat
     _, _ = _settled(paths, 'oversize-old')
     chunk = paths.done / 'oversize-old.chunks.jsonl'
     line = b'{"kind":"progress","text":"' + b'x' * 2000 + b'"}\n'
-    chunk.write_bytes(line * (archive._RECEIPT_MAX_FILE_BYTES // len(line) + 5))
+    _write_chunk(chunk, line * (archive._RECEIPT_MAX_FILE_BYTES // len(line) + 5))
     for idx in range(20):
         _settled(paths, f'tail-{idx:04d}')
 
     visited = [0]
+    is_kept = kept_files.is_enabled(paths.root, scope='gateway')
+    if is_kept:
+        orig_page = kept_files.older_than_page
 
-    def counting_sorted_scan(directory):
-        with os.scandir(directory) as stream:
-            rows = sorted(
-                stream,
-                key=lambda entry: (0 if entry.name.startswith('young-') else (1 if entry.name.startswith('oversize-') else 2), entry.name),
-            )
-        for row in rows:
-            visited[0] += 1
-            yield row
+        def counting_kept_page(*args, **kwargs):
+            page, reached = orig_page(*args, **kwargs)
+            visited[0] += len(page)
+            return page, reached
 
-    monkeypatch.setattr(archive, '_receipt_scan_entries', counting_sorted_scan)
+        monkeypatch.setattr(kept_files, 'older_than_page', counting_kept_page)
+    else:
+        def counting_sorted_scan(directory):
+            with os.scandir(directory) as stream:
+                rows = sorted(
+                    stream,
+                    key=lambda entry: (0 if entry.name.startswith('young-') else (1 if entry.name.startswith('oversize-') else 2), entry.name),
+                )
+            for row in rows:
+                visited[0] += 1
+                yield row
+
+        monkeypatch.setattr(archive, '_receipt_scan_entries', counting_sorted_scan)
     try:
         cursor, passes = '', []
         for _ in range(10):
@@ -331,7 +351,7 @@ def test_sealer_resumes_past_oversized_record_without_prefix_rescan_loop(tmp_pat
         assert visited[0] <= 2 * 225
 
         # 第二周期重新从头扫描同样一次走完，不会卡死或反复重扫。
-        expected_entries = len(list(paths.terminal.iterdir()))
+        expected_entries = 1 if is_kept else len(list(paths.terminal.iterdir()))
         visited[0] = 0
         cursor, second_cycle = '', []
         for _ in range(10):
@@ -358,7 +378,7 @@ def test_sealer_resumes_past_oversized_record_without_prefix_rescan_loop(tmp_pat
                 break
         assert evict_reports[-1]['complete'] is True and evict_reports[-1]['resume_after'] == ''
         assert sum(row['sealed_requests'] for row in evict_reports) == 5
-        assert (paths.terminal / 'oversize-old.json').exists() and chunk.exists()
+        assert kept_exists(paths.terminal / 'oversize-old.json') and kept_exists(chunk)
     finally:
         for it in archive._RECEIPT_SCANS.values():
             it.close()
@@ -389,7 +409,7 @@ def test_owner_lane_persists_deferred_requests_across_sliced_terminal_passes(
     _settled(paths, 'a-oversize', sealed_chunk_replay=sealed_chunk_replay)
     chunk = paths.done / 'a-oversize.chunks.jsonl'
     line = b'{"kind":"progress","text":"' + b'x' * 2000 + b'"}\n'
-    chunk.write_bytes(line * (archive._RECEIPT_MAX_FILE_BYTES // len(line) + 5))
+    _write_chunk(chunk, line * (archive._RECEIPT_MAX_FILE_BYTES // len(line) + 5))
     for idx in range(3):
         _settled(paths, f'b-tail-{idx}')
     outbox_path = paths.root / 'client_outbox' / 'empty.json'
@@ -409,13 +429,13 @@ def test_owner_lane_persists_deferred_requests_across_sliced_terminal_passes(
     assert [(item['request_id'], item['reason']) for item in gt_cursor['deferred_requests']] == [
         ('a-oversize', 'source_exceeds_read_limit'),
     ]
-    assert (paths.terminal / 'a-oversize.json').is_file() and chunk.is_file()
+    assert kept_exists(paths.terminal / 'a-oversize.json') and kept_exists(chunk)
     assert all(archive.gateway_terminal_exists(paths, f'b-tail-{idx}.json') for idx in range(3))
     assert not outbox_path.exists() and (paths.root / 'archive/client_outbox/197001/empty.json').is_file()
 
     # 下一周期缩小 chunk，并通过正常停机事实确认上一代写者已退出。
     small_chunk = b'{"kind":"progress","text":"small"}\n'
-    chunk.write_bytes(small_chunk)
+    _write_chunk(chunk, small_chunk)
     _, identity = _old_birth(True)
     _write_stop_fact(paths, identity=identity)
     with standalone_lifecycle_guard(paths.root) as lifecycle, gateway_lock_retirement_scope(paths, lifecycle) as drained:
@@ -432,13 +452,13 @@ def test_owner_lane_persists_deferred_requests_across_sliced_terminal_passes(
     deferred = state['storage_maintenance']['cursors']['gateway_terminal']['deferred_requests']
     if sealed_chunk_replay:
         assert deferred == []
-        assert not chunk.exists()
+        assert not kept_exists(chunk)
     else:
         assert [(item['request_id'], item['reason']) for item in deferred] == [
             ('a-oversize', 'chunk_reader_drain_unconfirmed'),
         ]
-        assert chunk.read_bytes() == small_chunk
-    assert not (paths.terminal / 'a-oversize.json').exists()
+        assert kept_bytes(chunk) == small_chunk
+    assert not kept_exists(paths.terminal / 'a-oversize.json')
     assert archive.gateway_terminal_exists(paths, 'a-oversize.json')
     assert archive.lookup_sealed_receipt(paths, chunk.relative_to(paths.root).as_posix()) == small_chunk
 
