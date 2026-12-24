@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import sqlite3
@@ -792,10 +793,11 @@ def test_signature_seen_only_once_is_not_trusted(rig, monkeypatch):
 
 
 @RIG
-def test_full_probe_still_runs_every_ten_minutes(rig):
+def test_full_probe_still_runs_every_half_hour(rig):
     rig.settle("soft")
-    # The last full read was one lap before the third look of settle(), so its ten minutes end on the ninth look from here.
-    assert [rig.look() for _ in range(9)] == [("soft", True)] * 8 + [("soft", False)]
+    # The last full read was one lap before the third look of settle(), so its half hour ends one lap earlier from here.
+    quiet = math.ceil(discovery._SETTLED_RECHECK_SECONDS / LAP) - 2
+    assert [rig.look() for _ in range(quiet + 1)] == [("soft", True)] * quiet + [("soft", False)]
 
 
 def _neighbours(rig, count):
@@ -890,8 +892,8 @@ def test_periodic_full_reads_take_turns_and_nobody_waits_for_them(tmp_path, monk
             read += full
         assert set(read) == homes and lap() == (4, [])
         # Even when the first owners are due again before the last ones had their turn, nobody is skipped.
+        rig.shift += discovery._SETTLED_RECHECK_SECONDS
         monkeypatch.setattr(discovery, "_SETTLED_RECHECK_SECONDS", 1.5 * LAP)
-        rig.shift += 600
         turns = [lap()[1] for _ in range(12)]
         assert Counter(home for turn in turns for home in turn) == dict.fromkeys(homes, 3)
     finally:

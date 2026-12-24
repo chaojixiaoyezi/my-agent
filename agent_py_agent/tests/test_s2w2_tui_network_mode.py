@@ -493,8 +493,8 @@ def test_public_readiness_is_not_authenticated_admission(startup_gateway, token)
         "metadata": {"message_id": "r2-denied"},
     }, timeout=1)
     assert status in {401, 403}
-    assert not kept_paths(startup_gateway.paths.inbox, "*.json")
-    _assert_fd_restored(before)
+    assert not kept_paths(startup_gateway.paths.inbox, "*.json")  # 这句会替网关打开它的库
+    _assert_fd_restored(before, retire_idle_sqlite=True)
 
 
 @pytest.mark.parametrize("plain", [False, True])
@@ -787,6 +787,7 @@ def _run_network_tui_sequence(startup_gateway, monkeypatch, *, wire):
     gateway_thread = threading.Thread(target=gateway_work, name="r2-server-worker", daemon=True)
     ui_thread = None
     before_threads = set(threading.enumerate())
+    state.server.server._deferred._ensure_thread()  # 停泊线程和它的三个描述符跟着服务走，先建好再计数
     before_fd = _fd_count()
     with create_pipe_input() as pipe:
         def client_work():
