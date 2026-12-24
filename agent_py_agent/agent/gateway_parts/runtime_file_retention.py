@@ -700,27 +700,37 @@ def _archive_kept_inputs_slice(paths, *, cutoff, max_entries, max_bytes, deadlin
             result['bytes'] += len(raw)
         if pending_index:
             check_io_deadline(deadline)
-            connection = _index(paths, writable=True, deadline=deadline)
             try:
-                published = read_bytes_beneath(
-                    paths.root, marker_parts, max_bytes=_RuntimeScans.max_file_bytes, require_dir_fd=True,
-                )
-                if published is None:
-                    write_bytes_atomic_beneath(paths.root, marker_parts, marker)
-                elif published != marker:
-                    raise DataCorruptionError('runtime_archive_marker_invalid')
-                rows_to_insert = []
-                for name, month, parts, raw, need_write, rev in pending_index:
-                    if need_write:
-                        write_bytes_atomic_beneath(paths.root, parts, raw)
-                    rows_to_insert.append(('input_receipts', name, month, cold_segment_engine.sha256_hex(raw)))
-                    cas_items.append(('gateway_input_receipt', name, rev))
-                with connection:
-                    connection.executemany('INSERT OR REPLACE INTO files VALUES(?,?,?,?)', rows_to_insert)
-            finally:
-                connection.close()
-            deleted = kept_files.delete_batch_cas(paths.root, cas_items, scope='gateway', durable=True)
-            result['archived_entries'] += len(deleted)
+                connection = _index(paths, writable=True, deadline=deadline)
+                try:
+                    published = read_bytes_beneath(
+                        paths.root, marker_parts, max_bytes=_RuntimeScans.max_file_bytes, require_dir_fd=True,
+                    )
+                    if published is None:
+                        write_bytes_atomic_beneath(paths.root, marker_parts, marker)
+                    elif published != marker:
+                        raise DataCorruptionError('runtime_archive_marker_invalid')
+                    rows_to_insert = []
+                    for name, month, parts, raw, need_write, rev in pending_index:
+                        if need_write:
+                            write_bytes_atomic_beneath(paths.root, parts, raw)
+                        rows_to_insert.append(('input_receipts', name, month, cold_segment_engine.sha256_hex(raw)))
+                        cas_items.append(('gateway_input_receipt', name, rev))
+                    with connection:
+                        connection.executemany('INSERT OR REPLACE INTO files VALUES(?,?,?,?)', rows_to_insert)
+                finally:
+                    connection.close()
+            except BlockingIOError as exc:
+                if time.monotonic() >= deadline:
+                    hit_budget = True
+                    break
+                result['errors'].append({'name': pending_index[0][0], 'error_type': type(exc).__name__})
+                continue
+            except (OSError, ValueError, DataCorruptionError, sqlite3.Error) as exc:
+                result['errors'].append({'name': pending_index[0][0], 'error_type': type(exc).__name__})
+            else:
+                deleted = kept_files.delete_batch_cas(paths.root, cas_items, scope='gateway', durable=True)
+                result['archived_entries'] += len(deleted)
         if hit_budget or page_reached_end:
             if not hit_budget:
                 reached_end = True
