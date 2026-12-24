@@ -29,6 +29,7 @@ from agent_py_agent.agent.gateway_parts.request_owner_binding import (
 from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.cli.gateway_loops import _write_gateway_heartbeat
+from agent_py_agent.tests.kept_helpers import kept_bytes, kept_exists
 from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth, _write_stop_fact
 
 
@@ -66,7 +67,7 @@ def test_bridge_uses_original_heartbeat_and_fences_legacy_write(tmp_path, monkey
             execution_attempt_id=claim.execution_attempt_id, lease_epoch=claim.lease_epoch,
         )
         assert current.ok
-        before = claim.path.read_bytes()
+        before = kept_bytes(claim.path)
         for owner, attempt, epoch in [
             ("previous", claim.execution_attempt_id, claim.lease_epoch),
             (claim.lease_owner, "previous", claim.lease_epoch),
@@ -77,7 +78,7 @@ def test_bridge_uses_original_heartbeat_and_fences_legacy_write(tmp_path, monkey
                 claim.path, request_id=claim.request_id, worker_id=owner, execution_attempt_id=attempt, lease_epoch=epoch,
             )
             assert stale.outcome == lease_service.LeaseRefreshOutcome.FENCED
-            assert claim.path.read_bytes() == before
+            assert kept_bytes(claim.path) == before
     finally:
         stop.set()
         heartbeat.join(timeout=2)
@@ -98,7 +99,7 @@ def test_old_drain_required_to_retire_request_writes(tmp_path, monkeypatch):
         claim = _claim(paths)
         request = read_json_file(claim.path)
         assert request["lease_process"]["mode"] == "process"
-        before = claim.path.read_bytes()
+        before = kept_bytes(claim.path)
         scheduled = []
         monkeypatch.setattr(lease_service.LEASE_TICKS, "start", lambda pending, delay: scheduled.append(delay))
         stop, heartbeat = lease_service.start_lease_heartbeat(
@@ -109,7 +110,7 @@ def test_old_drain_required_to_retire_request_writes(tmp_path, monkeypatch):
         try:
             assert not scheduled
             assert heartbeat.is_alive()
-            assert claim.path.read_bytes() == before
+            assert kept_bytes(claim.path) == before
         finally:
             stop.set()
             heartbeat.join(timeout=2)
@@ -128,12 +129,12 @@ def test_missing_heartbeat_with_live_birth_preserves_original_turn(tmp_path):
     request["lease_heartbeat_at"] = time.time() - 1000
     write_json_file_atomic(claim.path, request)
     paths.heartbeat.unlink()
-    before = claim.path.read_bytes()
+    before = kept_bytes(claim.path)
     report = recover_gateway_processing_requests_report(paths, timeout_seconds=1)
     assert not report.load_errors
     assert report.summary["checked"] == 1
     assert report.summary["requeued"] == report.summary["failed"] == 0
-    assert claim.path.read_bytes() == before
+    assert kept_bytes(claim.path) == before
 
 
 @pytest.mark.parametrize(("lease", "code"), [
@@ -157,26 +158,26 @@ def test_unproven_lease_preserves_original_request(tmp_path, lease, code, stage)
         # 模拟已写入同请求的原始终态、尚未移走 processing 的崩溃窗口。
         receipt = _terminal_gateway_request_payload(path.stem, original, {"id": path.stem, "ok": True, "status": "done"})
         write_json_file_atomic(canonical, receipt)
-        canonical_before = canonical.read_bytes()
+        canonical_before = kept_bytes(canonical)
     write_json_file_atomic(path, dict(original, lease_process=lease))
-    before = path.read_bytes()
+    before = kept_bytes(path)
     if stage != "pending":
         report = recover_gateway_processing_requests_report(paths, startup=True)
         assert report.summary["checked"] == 1
         assert report.summary["requeued"] == report.summary["failed"] == report.summary["archived"] == 0
         assert [error["error_code"] for error in report.load_errors] == [code]
-        assert not (paths.inbox / path.name).exists()
+        assert not kept_exists(paths.inbox / path.name)
     else:
         with pytest.raises(StandaloneSourceUnproven) as error:
             claim_request(paths, path)
         assert error.value.error_code == code
-        assert not (paths.processing / path.name).exists()
-    assert path.read_bytes() == before
-    assert not (paths.done / path.name).exists()
+        assert not kept_exists(paths.processing / path.name)
+    assert kept_bytes(path) == before
+    assert not kept_exists(paths.done / path.name)
     if stage == "processing_with_terminal":
-        assert canonical.read_bytes() == canonical_before
+        assert kept_bytes(canonical) == canonical_before
     else:
-        assert not canonical.exists()
+        assert not kept_exists(canonical)
 
 
 def test_new_claim_requires_its_own_heartbeat_to_enable_process_mode(tmp_path):
@@ -223,7 +224,7 @@ def test_process_lease_recovery_after_eperm_verifies_original_birth(tmp_path, mo
     identity = {"host_id": daemon_metadata.process_host_id(), "pid": pid, "start_time": 101}
     payload.update(lease_process={"worker": "C", "generation": "", "mode": "process"}, lease_process_identity=identity)
     write_json_file_atomic(claim.path, payload)
-    before = claim.path.read_bytes()
+    before = kept_bytes(claim.path)
     kill = daemon_metadata.os.kill
     observe = daemon_metadata._process_start_observation
 
@@ -251,9 +252,9 @@ def test_process_lease_recovery_after_eperm_verifies_original_birth(tmp_path, mo
     assert receipt.summary["checked"] == 1
     if expected_live is False:
         assert receipt.summary["requeued"] == 1
-        assert not claim.path.exists()
+        assert not kept_exists(claim.path)
         assert frozen_request_owner(read_json_file(pending)) == expected_owner
     else:
         assert receipt.summary["requeued"] == receipt.summary["failed"] == 0
-        assert claim.path.read_bytes() == before
-        assert not pending.exists()
+        assert kept_bytes(claim.path) == before
+        assert not kept_exists(pending)

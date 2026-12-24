@@ -128,10 +128,12 @@ def _rotated_conversation(home, monkeypatch, fault=None):
         updated = store.threads.update_compact_state(thread.thread_id, commit=commit, expected_generation=0,
                                                      now=OLD + 1000)
     assert injected == ([] if fault is None else [fault])
+    from agent_py_agent.tests.kept_helpers import kept_text, put_kept
+
     for name in ("channel_bindings.json", "user_latest_threads.json"):
         index = store.storage.root / name
-        payload = json.loads(index.read_text())
-        index.write_text(json.dumps({key: value for key, value in payload.items() if value != thread.thread_id}))
+        payload = json.loads(kept_text(index))
+        put_kept(index, json.dumps({key: value for key, value in payload.items() if value != thread.thread_id}))
     return store, updated, path, original
 
 
