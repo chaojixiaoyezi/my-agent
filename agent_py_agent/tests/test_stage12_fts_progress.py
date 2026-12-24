@@ -11,6 +11,19 @@ def _write_record(store, identifier, content):
                         title=identifier, content=content)
 
 
+def _write_sharded_record(store, identifier, content):
+    from agent_py_agent.agent.local_storage.body_chunks import delete_stored_body_in
+
+    _write_record(store, identifier, content)
+    path = store._content_file(identifier)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding='utf-8')
+    with store._connection() as conn:
+        conn.execute('UPDATE records SET content_path=? WHERE id=?', (store._stored_path(path), identifier))
+        delete_stored_body_in(conn, identifier)
+        conn.commit()
+
+
 def test_fts_migrates_old_delta_in_place_and_coalesces_new_writes(tmp_path):
     store = LocalStore(tmp_path / 'local.db')
     _write_record(store, 'repeated', 'original content')
@@ -201,8 +214,8 @@ def test_untracked_rename_in_managed_bucket_invalidates_witness(tmp_path):
     managed_path = store._content_file(name)
     external = next(f'other-{number}' for number in range(2048)
                     if store._content_file(f'other-{number}').parent == managed_path.parent)
-    _write_record(store, name, 'original managed body')
-    _write_record(store, external, 'original external body')
+    _write_sharded_record(store, name, 'original managed body')
+    _write_sharded_record(store, external, 'original external body')
     store.rebuild_fts_step(max_rows=1, max_ms=1000, start_new=True)
     for _ in range(32):
         with store._connection() as conn:
@@ -323,7 +336,7 @@ def test_fts_1117_flat_conversion_preserves_independent_hashed_backup(tmp_path, 
 
     source = LocalStore(tmp_path / 'source' / 'local.db')
     for identifier in ('first', 'second', 'third'):
-        _write_record(source, identifier, f'body for {identifier}')
+        _write_sharded_record(source, identifier, f'body for {identifier}')
     source.rebuild_fts_step(max_rows=1, max_ms=5000, start_new=True)
     with source._connection() as conn:
         initial = maintenance._fts_job(conn)
@@ -439,8 +452,8 @@ def test_fts_1117_reserves_native_alias_for_missing_body(tmp_path, missing_id, p
     aliased = (probe / f'{present_id}.txt').exists()
 
     source = LocalStore(tmp_path / 'source' / 'local.db')
-    _write_record(source, missing_id, 'original missing preview')
-    _write_record(source, present_id, 'independent present body')
+    _write_sharded_record(source, missing_id, 'original missing preview')
+    _write_sharded_record(source, present_id, 'independent present body')
     source._content_file(missing_id).unlink()
     with source._connection() as conn:
         previous = maintenance._fts_job(conn)
@@ -474,8 +487,8 @@ def test_fts_1117_admits_one_body_above_normal_slice_limit(tmp_path):
     from agent_py_agent.agent.local_storage.schema import _local_schema_fingerprint
 
     source = LocalStore(tmp_path / 'source' / 'local.db')
-    _write_record(source, 'large', 'preview')
-    _write_record(source, 'next', 'second body')
+    _write_sharded_record(source, 'large', 'preview')
+    _write_sharded_record(source, 'next', 'second body')
     raw = b'x' * (STORAGE_LANE_SLICE_BYTES + 1)
     source._content_file('large').write_bytes(raw)
     with source._content_file('next').open('r+b') as huge:

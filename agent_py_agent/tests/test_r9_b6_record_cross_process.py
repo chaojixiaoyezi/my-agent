@@ -78,11 +78,12 @@ def test_cross_process_same_record_id_serializes_body_and_sql_both_orders(
         "db, tag, token = sys.argv[1], sys.argv[2], sys.argv[3]\n"
         "store = LocalStore(Path(db), enable_fts=True)\n"
         "orig = store._upsert_record_row\n"
-        "def pause_before_sql(conn, row):\n"
+        "def pause_after_sql(conn, row):\n"
+        "    result = orig(conn, row)\n"
         "    print('PAUSED', flush=True)\n"
         "    sys.stdin.readline()\n"
-        "    return orig(conn, row)\n"
-        "store._upsert_record_row = pause_before_sql\n"
+        "    return result\n"
+        "store._upsert_record_row = pause_after_sql\n"
         "store.upsert_record(\n"
         "    source_type='note',\n"
         "    source_id='shared',\n"
@@ -295,7 +296,7 @@ def test_cross_process_delete_and_ttl_exclude_same_record_id_upsert(tmp_path: Pa
         source_id="target",
         record_id="rec-del",
         title="old_secret",
-        content="old-secret-body",
+        content="old-secret-body-" + ("S" * (PREVIEW_CHARS + 128)),
     )
 
     delete_worker = (
@@ -356,7 +357,7 @@ def test_cross_process_delete_and_ttl_exclude_same_record_id_upsert(tmp_path: Pa
         source_id="run-ttl-1",
         record_id="rec-ttl",
         title="expired_run",
-        content="expired-body-content",
+        content="expired-body-content-" + ("E" * (PREVIEW_CHARS + 128)),
         metadata={"status": "done", "completed_at": 1_000_000.0},
     )
     with closing(sqlite3.connect(db_ttl)) as conn, conn:
@@ -377,10 +378,12 @@ def test_cross_process_delete_and_ttl_exclude_same_record_id_upsert(tmp_path: Pa
         "assert 'rec-ttl' in res['deleted_ids']\n"
         "print('TTL_DONE', flush=True)\n"
     )
+    fresh_ttl_body = "fresh-after-ttl-" + ("F" * (PREVIEW_CHARS + 128))
     ttl_upsert_worker = (
         "import sys\n"
         "from pathlib import Path\n"
         "from agent_py_agent.agent.local_storage import LocalStore\n"
+        "from agent_py_agent.agent.local_storage.models import PREVIEW_CHARS\n"
         "store = LocalStore(Path(sys.argv[1]), enable_fts=True)\n"
         "print('UPSERT_STARTED', flush=True)\n"
         "store.upsert_record(\n"
@@ -388,7 +391,7 @@ def test_cross_process_delete_and_ttl_exclude_same_record_id_upsert(tmp_path: Pa
         "    source_id='run-ttl-1',\n"
         "    record_id='rec-ttl',\n"
         "    title='fresh_ttl',\n"
-        "    content='fresh-after-ttl',\n"
+        "    content='fresh-after-ttl-' + ('F' * (PREVIEW_CHARS + 128)),\n"
         "    metadata={'status': 'running'},\n"
         ")\n"
         "print('UPSERT_DONE', flush=True)\n"
@@ -417,12 +420,12 @@ def test_cross_process_delete_and_ttl_exclude_same_record_id_upsert(tmp_path: Pa
 
     reopened_ttl = LocalStore(db_ttl, enable_fts=True)
     rec_ttl = reopened_ttl.get_record("rec-ttl")
-    assert rec_ttl is not None and rec_ttl.content == "fresh-after-ttl"
+    assert rec_ttl is not None and rec_ttl.content == fresh_ttl_body
     with closing(sqlite3.connect(db_ttl)) as conn:
         row = conn.execute("SELECT content_hash, content_path FROM records WHERE id = ?", ("rec-ttl",)).fetchone()
     assert row is not None
-    assert (db_ttl.parent / row[1]).read_text(encoding="utf-8") == "fresh-after-ttl"
-    assert row[0] == hashlib.sha256(b"fresh-after-ttl").hexdigest()
+    assert (db_ttl.parent / row[1]).read_text(encoding="utf-8") == fresh_ttl_body
+    assert row[0] == hashlib.sha256(fresh_ttl_body.encode("utf-8")).hexdigest()
 
 
 def test_upsert_failure_after_body_write_preserves_mismatch_and_releases_lock(
@@ -430,10 +433,11 @@ def test_upsert_failure_after_body_write_preserves_mismatch_and_releases_lock(
 ) -> None:
     db_path = tmp_path / "local.db"
     store = LocalStore(db_path, enable_fts=True)
-    v1_content = "v1-payload-" + ("X" * 4096)
-    v2_content = "v2-payload-" + ("Y" * 4096)
-    v3_content = "v3-payload-" + ("Z" * 4096)
+    v1_content = "v1-payload-" + ("X" * (PREVIEW_CHARS + 128))
+    v2_content = "v2-payload-" + ("Y" * (PREVIEW_CHARS + 128))
+    v3_content = "v3-payload-" + ("Z" * (PREVIEW_CHARS + 128))
     v1_sha = hashlib.sha256(v1_content.encode("utf-8")).hexdigest()
+    v2_sha = hashlib.sha256(v2_content.encode("utf-8")).hexdigest()
 
     v1_input = LocalRecordInput(
         source_type="note",
@@ -458,7 +462,7 @@ def test_upsert_failure_after_body_write_preserves_mismatch_and_releases_lock(
                 content=v2_content,
             )
 
-    # SQL 行必须忠实保留已提交的 V1 摘要，绝不为了掩盖磁盘正文 V2 而篡改摘要。
+    # 内容寻址摘要布局下，SQL 失败时 V1 的 SQL 与正文文件保持完整一致，V2 落在独立摘要文件。
     with closing(sqlite3.connect(db_path)) as conn:
         row = conn.execute(
             "SELECT title, content_hash, content_path FROM records WHERE id = ?",
@@ -467,8 +471,9 @@ def test_upsert_failure_after_body_write_preserves_mismatch_and_releases_lock(
     assert row is not None
     assert row[0] == "v1"
     assert row[1] == v1_sha
-    assert (db_path.parent / row[2]).read_text(encoding="utf-8") == v2_content
-    assert not store.record_matches(v1_input)
+    assert (db_path.parent / row[2]).read_text(encoding="utf-8") == v1_content
+    assert store._digest_content_file(v2_sha).read_text(encoding="utf-8") == v2_content
+    assert store.record_matches(v1_input)
     assert not store.record_matches(
         LocalRecordInput(
             source_type="note",
