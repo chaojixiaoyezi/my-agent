@@ -187,9 +187,11 @@ def test_directory_replaced_after_first_binding_reports_metadata_effect(portal, 
 
 @pytest.mark.parametrize("account", ["enabled", "disabled", "deleted"])
 def test_managed_receipt_settles_after_original_request_ends(portal, monkeypatch, account):
+    from contextlib import nullcontext
     from uuid import uuid4
 
     from agent_py_agent.agent.backends import http
+    from agent_py_agent.agent.gateway_parts import request_worker
     from agent_py_agent.agent.gateway_parts.input_delivery_service import (
         raise_if_input_reconcile_unsettled,
         reconcile_gateway_input_receipts,
@@ -216,6 +218,8 @@ def test_managed_receipt_settles_after_original_request_ends(portal, monkeypatch
     execute_model_profile_operation(base, "set_initial", {"profile_id": profile})
     provider = ScriptedWire()
     monkeypatch.setattr(http, "post_json", provider)
+    # 平常答复发布时顺手就结清了；这里看的是发布那一刻没能结清、留给对账车道的那一张。
+    monkeypatch.setattr(request_worker, "_own_input_settlement", lambda *_args: nullcontext())
     status, accepted = _call(portal, {
         "goal": "请检查本人工作区", "workspace": {"cwd": str(_workspace(accounts, "alice"))},
     })

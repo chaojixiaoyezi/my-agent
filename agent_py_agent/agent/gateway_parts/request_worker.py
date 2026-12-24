@@ -31,7 +31,7 @@ import weakref
 from collections import OrderedDict, deque
 from collections.abc import Callable
 from concurrent.futures import Future
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
 from itertools import chain, repeat
@@ -3520,7 +3520,8 @@ def _publish_claimed_gateway_terminal(
             return
         release = _release_claimed_gateway_actor(paths, processing_path, payload, expected_execution_attempt_id, terminal=True)
         _publish_claimed_terminal_projections(paths, request_id, response,
-                                              settlement_pending=archive_result.settlement_pending)
+                                              settlement_pending=archive_result.settlement_pending,
+                                              conversation_store=conversation_store)
     return archive_result, release
 
 
@@ -3659,12 +3660,28 @@ def _copy_finished_requests_to_history(history, request_id):
         side_effect_logging._report_gateway_side_effect_error("archive_gateway_history", request_id, exc)
 
 
+# LLM: 回执的账在打开发布那笔提交之前看好；看不成只报副作用错误，对账车道照旧处理它，不拖累已经写好的答复。
+# 函数用途: 给发布答复的那一笔提交带上“结清这句话自己的输入回执”；不归这里管时给 None。
+@contextmanager
+def _own_input_settlement(paths, request_id, conversation_store):
+    settle = None
+    with ExitStack() as held:
+        if conversation_store is not None and kept_files.is_enabled(paths.root, scope="gateway"):
+            try:
+                settle = held.enter_context(
+                    input_delivery_service.finished_input_settlement(paths, request_id, conversation_store))
+            except recovery.DERIVED_RECORD_ERRORS as exc:  # keep: 这张回执还欠着，对账车道会再看它并报告原因
+                side_effect_logging._report_gateway_side_effect_error("settle_finished_input", request_id, exc)
+        yield settle
+
+
 # LLM: 规范终态已经封口，这里的四份都是可重建的派生记录，任何一份写失败都只报副作用错误，由后台 projector 补齐。
-#   网关的小文件都在一个库里时，流文件、答复投影、排队抄历史的请求号和完成标记是同一笔提交；攒够一组才写另一个历史库。
+#   网关的小文件都在一个库里时，流文件、答复投影、排队抄历史的请求号、完成标记和这句话自己的回执是同一笔提交；
+#   攒够一组才写另一个历史库。
 #   还在用文件的网关先写历史：写成了才写完成标记。
 #   2026-11-17 W3：历史库头损坏时每个已封口回合都抛 DatabaseError，不能让它打断本轮队列扫描，答复投影也照常写出。
 # 函数用途: 终态提交之后补齐历史、流文件、答复投影和完成标记。
-def _publish_claimed_terminal_projections(paths, request_id, response, *, settlement_pending=None):
+def _publish_claimed_terminal_projections(paths, request_id, response, *, settlement_pending=None, conversation_store=None):
     def publish_answer():
         recovery.repair_gateway_chunk_projection(paths, request_id, response)
         display = recovery.gateway_terminal_response_projection(paths, request_id, response)
@@ -3679,12 +3696,15 @@ def _publish_claimed_terminal_projections(paths, request_id, response, *, settle
         side_effect_logging._report_gateway_side_effect_error("archive_gateway_history", request_id, exc)
     else:
         try:
-            with kept_files.one_commit(paths.root):
+            with (_own_input_settlement(paths, request_id, conversation_store) as settle_input,
+                  kept_files.one_commit(paths.root)):
                 publish_answer()
                 if history is not None:
                     group_full = history.hold(request_id)
                 recovery.mark_gateway_terminal_projection_complete(paths, request_id, response,
                                                                    settlement_pending=settlement_pending)
+                if settle_input is not None:
+                    settle_input()
             if group_full:
                 _copy_finished_requests_to_history(history, request_id)
             return

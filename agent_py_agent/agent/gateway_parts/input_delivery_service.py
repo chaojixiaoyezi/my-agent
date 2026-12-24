@@ -973,13 +973,37 @@ def _settle_terminal_queued_input(paths: GatewayPaths, receipt: GatewayInputRece
         updated = replace(receipt, state="consumed", updated_at=time.time(), reconcile_error={})
         _commit_consumed_input_locked(paths, updated)
         return "consumed"
-    # 调用方持着入口锁，已核实终态在、热区空：这正是 _is_settled_terminal_unknown 的结清条件，写下这一版的同时就确认。
+    _write_unclaimed_input_settled(paths, receipt)
+    return "terminal_unknown"
+
+
+# 函数用途: 没有引导认领过的输入随它的请求结束。调用方持着入口锁，已核实终态在、热区空。
+def _write_unclaimed_input_settled(paths: GatewayPaths, receipt: GatewayInputReceipt) -> None:
+    # 这正是 _is_settled_terminal_unknown 的结清条件，写下这一版的同时就确认。
     with kept_files.one_commit(paths.root):
         _write_terminal_unknown(paths, receipt, None)
         written = gateway_input_receipt_path(paths, receipt.request_id)
         if kept_files.active_ref(written) is not None:
             kept_files.set_pending_cas(written, 0)
-    return "terminal_unknown"
+
+
+# LLM: 平常一句话答完，它自己的回执只差“结清”。账在这里看好、入口锁在这里拿着，写的那一下留给发布答复的同一笔提交，
+#   对账车道就不用隔几秒再单独开一笔。只认还在排队状态、内容对得上、没有引导认领的普通回执；锁正忙或别的情况都不管，
+#   对账车道照旧处理和报告。看的是这个人的另一个库，所以必须在打开网关的写事务之前看。
+# 函数用途: 请求有了规范终态之后，给出结清它自己那张回执的写入动作；不归这里管时给 None。
+@contextmanager
+def finished_input_settlement(paths: GatewayPaths, request_id: str, conversation_store: object):
+    from .io import try_gateway_turn_transition
+
+    with try_gateway_turn_transition(paths, request_id) as acquired:
+        receipt = read_gateway_input_receipt(paths, request_id) if acquired else None
+        plain = (
+            receipt is not None and receipt.state == "queued"
+            and receipt.prepared_request.get("kind") != "steer_closeout_replay"
+            and _prepared_request_exists(paths, receipt) and _terminal_request_without_hot(paths, request_id)
+            and gateway_input_guidance_binding(receipt, conversation_store) is None
+        )
+        yield partial(_write_unclaimed_input_settled, paths, receipt) if plain else None
 
 
 def _commit_consumed_input_locked(paths, receipt):
