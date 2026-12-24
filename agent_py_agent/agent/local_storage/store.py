@@ -93,8 +93,7 @@ class LocalStore(
             return
         try:
             take(self)
-        except (OSError, sqlite3.Error) as exc:
-            # keep: 磁盘满、库正忙时写不进去，已有的照样能查；排着的行还在，下次查或下次写再收
+        except (OSError, sqlite3.Error) as exc:  # keep: 磁盘满、库正忙时写不进去，已有的照样能查；排着的行还在，下次再收
             _LOG.warning("SEARCH_ROWS_STILL_WAITING store=%s error=%s", self.db_path, type(exc).__name__)
 
 

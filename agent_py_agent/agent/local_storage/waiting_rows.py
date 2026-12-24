@@ -78,8 +78,7 @@ def take(store: LocalStore) -> None:
         for seq, body in waiting:
             try:
                 rows += [_row(item) for item in json.loads(unpack(body))]
-            except (ValueError, TypeError, KeyError, AttributeError) as exc:
-                # keep: 检索行只是副本，读不懂的这一条不收，原文还在会话和请求记录里；别的行照收
+            except (ValueError, TypeError, KeyError, AttributeError) as exc:  # keep: 检索行只是副本，读不懂的一条不收，原文还在；别的照收
                 _LOG.warning("SEARCH_ROWS_UNREADABLE store=%s seq=%s error=%s", store.db_path, seq, type(exc).__name__)
         stored = store.record_times([store.record_id_of(row) for row in rows])
         store.upsert_records([row for row in rows if row.written_at >= stored.get(store.record_id_of(row), 0.0)])

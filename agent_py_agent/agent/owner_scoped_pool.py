@@ -315,7 +315,7 @@ def _own_database_there(agent: Any) -> bool:
     from .conversation.store_wakes import _kept_db_family_stamp
     from .runtime_db.schema import runtime_db_path
 
-    home = getattr(getattr(agent, "home_paths", None), "owner_home_dir", None)
+    home = getattr(getattr(agent, "home_paths", None), "owner_home_dir", None)  # absent: 没有主文件夹的代理由原来的办法核对
     return isinstance(home, Path) and _kept_db_family_stamp(runtime_db_path(home)) not in (None, (None,))
 
 
