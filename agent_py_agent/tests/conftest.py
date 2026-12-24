@@ -36,6 +36,7 @@ from agent_py_agent.tests._desktop_open_guard import (  # noqa: E402
     DesktopOpenGuard,
     failure_message,
 )
+from agent_py_agent.tests._kept_view import install as _view_records_as_files  # noqa: E402
 from agent_py_agent.tests._live_database_guard import (  # noqa: E402
     LIVE_DATABASES,
     direct_open_message,
@@ -57,6 +58,8 @@ from agent_py_agent.tests._screen_capture_guard import (  # noqa: E402
     forbidden_real_x11_libraries,
 )
 
+# 老测试照旧按路径看记录；只对测试代码自己的调用生效，产品直接翻文件仍然会红。
+_view_records_as_files()
 # 从导入起守到进程结束；每条测试收尾时取走新记录（见 pytest_runtest_teardown）。
 LIVE_DATABASES.install()
 _DESKTOP_GUARD: DesktopOpenGuard | None = None
