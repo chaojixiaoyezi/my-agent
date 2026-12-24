@@ -165,9 +165,6 @@ def export_wake_state_to_1208(
                     (table,),
                 ).fetchone() is not None:
                     conn.execute(f"DELETE FROM {table}")
-        from ..conversation.store_wake_publication import _on_kept_close
-
-        _on_kept_close(root)
         kept_files.close_connections(root, scope="user")
 
     return written
