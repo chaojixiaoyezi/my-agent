@@ -33,6 +33,7 @@ from agent_py_agent.agent.user_space.owner_quota import (
     owner_quota_enforcer_from_policy,
 )
 from agent_py_agent.tests._sqlite_lock_probe import sqlite_lock_holders
+from agent_py_agent.tests.kept_helpers import kept_bytes, kept_exists, kept_json, put_kept
 from agent_py_agent.tests.test_local_store_derived_ttl_wave6 import (
     _assert_case_fd_unchanged,
     _case_fd_snapshot,
@@ -130,8 +131,8 @@ def _rotated_conversation(home, monkeypatch, fault=None):
     assert injected == ([] if fault is None else [fault])
     for name in ("channel_bindings.json", "user_latest_threads.json"):
         index = store.storage.root / name
-        payload = json.loads(index.read_text())
-        index.write_text(json.dumps({key: value for key, value in payload.items() if value != thread.thread_id}))
+        payload = kept_json(index)
+        put_kept(index, {key: value for key, value in payload.items() if value != thread.thread_id})
     return store, updated, path, original
 
 
@@ -451,7 +452,7 @@ def test_related_paths_enumerate_exact_transcript_family(tmp_path, monkeypatch):
 def _ledger_family_snapshot(store, thread_id):
     members, errors = scan._conversation_related_paths(store.storage.root, store.threads.require(thread_id))
     assert not errors
-    return {path: path.read_bytes() for path in members}
+    return {path: kept_bytes(path) for path in members}
 
 
 def _ledger_fd_snapshot(tmp_path, store, thread_id):
@@ -573,7 +574,7 @@ def test_ledger_retirement_waits_for_real_writer_and_revalidates(tmp_path, monke
         worker.start()
         assert retiring.wait(10)
         assert worker.is_alive() and not results
-        assert store.storage.thread_path(thread.thread_id).exists()
+        assert kept_exists(store.storage.thread_path(thread.thread_id))
     finally:
         release.set()
         writer.join(30)
@@ -695,7 +696,7 @@ def test_ledger_unsafe_or_unreadable_family_keeps_thread_with_error(tmp_path, mo
     assert not any(action.category == "conversation" and action.record_id == thread.thread_id for action in plan.actions)
     assert any("CONVERSATION" in error.error_code for error in plan.errors)
     _apply_completed(service, now=NOW)
-    assert store.storage.thread_path(thread.thread_id).exists()
+    assert kept_exists(store.storage.thread_path(thread.thread_id))
     assert {path: path.read_bytes() for path in before} == before
 
 
@@ -750,8 +751,8 @@ def _retired_ledger_conversation(home, *, observation_segments=1, identity="ledg
     if unbind:
         for name in ("channel_bindings.json", "user_latest_threads.json"):
             path = store.storage.root / name
-            value = json.loads(path.read_text())
-            path.write_text(json.dumps({key: value for key, value in value.items() if value != thread.thread_id}))
+            value = kept_json(path)
+            put_kept(path, {key: value for key, value in value.items() if value != thread.thread_id})
     roots = (archive_dir_for(active), archive_dir_for(usage))
     cold = {path for root in roots for path in root.iterdir() if path.is_file()}
     return store, store.threads.require(thread.thread_id), roots, cold
@@ -770,7 +771,7 @@ def test_thread_retirement_collects_production_sized_usage_and_observation_famil
     residual = {path for path in cold if path.exists()}
     followup = _plan_completed(service, now=NOW + timedelta(days=62))
     evidence = {"initial_cold_bytes": initial, "omitted_members": len(omitted), "residual_members": len(residual),
-                "residual_bytes": _bytes(residual), "thread_exists": store.storage.thread_path(thread.thread_id).exists(),
+                "residual_bytes": _bytes(residual), "thread_exists": kept_exists(store.storage.thread_path(thread.thread_id)),
                 "later_conversation_actions": sum(item.category == "conversation" for item in followup.actions)}
     assert not residual, evidence
     assert not omitted and all(not root.exists() for root in roots)
@@ -786,7 +787,7 @@ def test_writer_prechecked_before_retirement_cannot_recreate_ledger(tmp_path, mo
     thread = store.threads.get_or_create({"canonical_user_id": "late-ledger", "now": OLD})
     for name in ("channel_bindings.json", "user_latest_threads.json"):
         path = store.storage.root / name
-        path.write_text("{}")
+        put_kept(path, {})
     action = _conversation_action(_plan_completed(service, now=NOW), thread.thread_id)
     module, lock_name = ((store_observations, "locked_json_path") if kind == "observations" else
                          (store_usage, "locked_file_transition"))
@@ -875,8 +876,8 @@ def test_thread_retirement_collects_usage_and_observation_cold_segments(tmp_path
     assert owner_quota_enforcer_from_policy(Path(home.owner_home_dir)).max_bytes == 1024**3
     for name in ("channel_bindings.json", "user_latest_threads.json"):
         path = store.storage.root / name
-        value = json.loads(path.read_text())
-        path.write_text(json.dumps({key: item for key, item in value.items() if item != tid}))
+        value = kept_json(path)
+        put_kept(path, {key: item for key, item in value.items() if item != tid})
     action = _conversation_action(_plan_completed(service, now=NOW), tid)
     omitted = cold - set(action.related_paths)
     assert _conversation_action(_apply_completed(service, now=NOW), tid).status == "trashed"
@@ -885,7 +886,7 @@ def test_thread_retirement_collects_usage_and_observation_cold_segments(tmp_path
     followup = _plan_completed(service, now=NOW + timedelta(days=62))
     evidence = {"case": "retired_ledgers", "quota_mib": 1024, "initial_cold_bytes": initial,
                 "omitted_members": len(omitted), "residual_members": len(residual),
-                "residual_bytes": _bytes(residual), "thread_exists": store.storage.thread_path(tid).exists(),
+                "residual_bytes": _bytes(residual), "thread_exists": kept_exists(store.storage.thread_path(tid)),
                 "later_conversation_actions": sum(item.category == "conversation" for item in followup.actions)}
     print("RETENTION_EVIDENCE=" + json.dumps(evidence, sort_keys=True))
     assert not residual, evidence
