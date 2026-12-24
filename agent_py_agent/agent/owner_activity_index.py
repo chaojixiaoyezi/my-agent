@@ -5,6 +5,7 @@ import logging
 import math
 import os
 import sqlite3
+import tempfile
 import threading
 import time
 from collections import Counter, deque
@@ -448,11 +449,6 @@ def _merge_activity(src, dst, source, destination):
     return processed
 
 
-def _unlink_sqlite_family(path: Path) -> None:
-    for suffix in ("", "-wal", "-shm", "-journal"):
-        Path(f"{path}{suffix}").unlink(missing_ok=True)
-
-
 class OwnerActivityIndex:
     """持久化期限和事实，供发现路径筛选候选。"""
 
@@ -813,73 +809,57 @@ class OwnerActivityIndex:
 
 
 def export_owner_activity_to_legacy(gateway_root: Path | str, legacy_path: Path | str) -> int:
-    """将 gateway_state.sqlite3 中的唤醒索引与孤儿日志导出为旧版 owner_activity.sqlite3（供回滚读回）。"""
+    """旧版索引离线导回；先合并原目标仍有效的行，再发表同目录的独立、已关闭数据库。"""
+    from .common.json_io import _sync_parent_directory
+    from .common.nofollow_fs import publish_exclusive
+    from .io.readonly_sqlite import _read_wal_generation, readonly_sqlite_connection
     from .user_space import kept_files
 
     gw_root = Path(os.path.realpath(gateway_root))
-    target = Path(legacy_path)
+    target = Path(legacy_path).absolute()
     target.parent.mkdir(parents=True, exist_ok=True)
-    with kept_files._borrow_read_connection(gw_root, "gateway") as src:
-        tables = {row[0] for row in src.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        activity_rows = (
-            src.execute(
-                "SELECT provider, owner_kind, owner_id, next_wake_at, next_job_due_at, "
-                "next_maintenance_at, hard_facts, soft_facts, facts_revision, "
-                "facts_checked_at, last_activity_at FROM gw_owner_activity"
-            ).fetchall()
-            if "gw_owner_activity" in tables
-            else []
-        )
-        revision_rows = (
-            src.execute(
-                "SELECT provider, owner_kind, owner_id, kind, revision FROM gw_deadline_revisions"
-            ).fetchall()
-            if "gw_deadline_revisions" in tables
-            else []
-        )
-        orphan_meta = (
-            src.execute("SELECT id, seq FROM gw_orphan_meta").fetchall()
-            if "gw_orphan_meta" in tables
-            else []
-        )
-        orphan_changes_rows = (
-            src.execute("SELECT owner_ref, seq FROM gw_orphan_changes").fetchall()
-            if "gw_orphan_changes" in tables
-            else []
-        )
-
-    _unlink_sqlite_family(target)
-    with closing(sqlite3.connect(str(target), timeout=_ORPHAN_JOURNAL_TIMEOUT_SECONDS)) as dst:
-        ensure_sqlite_wal(dst)
-        with dst:
-            _create_activity_schema(dst, "owner_activity", "deadline_revisions", "owner_activity")
-            for stmt in _ORPHAN_JOURNAL_SCHEMA:
-                dst.execute(stmt)
-            if activity_rows:
-                dst.executemany(
-                    "INSERT OR REPLACE INTO owner_activity("
-                    "provider, owner_kind, owner_id, next_wake_at, next_job_due_at, "
-                    "next_maintenance_at, hard_facts, soft_facts, facts_revision, "
-                    "facts_checked_at, last_activity_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                    activity_rows,
-                )
-            if revision_rows:
-                dst.executemany(
-                    "INSERT OR REPLACE INTO deadline_revisions("
-                    "provider, owner_kind, owner_id, kind, revision) VALUES(?,?,?,?,?)",
-                    revision_rows,
-                )
-            if orphan_meta:
-                dst.executemany(
-                    "INSERT OR REPLACE INTO orphan_journal_meta(id, seq) VALUES(?, ?)",
-                    orphan_meta,
-                )
-            if orphan_changes_rows:
-                dst.executemany(
-                    "INSERT OR REPLACE INTO orphan_changes(owner_ref, seq) VALUES(?, ?)",
-                    orphan_changes_rows,
-                )
-    return len(activity_rows)
+    descriptor, name = tempfile.mkstemp(prefix=f".{target.name}.export-", dir=target.parent)
+    os.close(descriptor)
+    stage = Path(name)
+    try:
+        existing = target.exists()
+        with closing(sqlite3.connect(stage, timeout=_ORPHAN_JOURNAL_TIMEOUT_SECONDS)) as dst:
+            dst.execute("PRAGMA synchronous=FULL")
+            with dst:
+                _create_activity_schema(dst, "owner_activity", "deadline_revisions", "owner_activity")
+                for stmt in _ORPHAN_JOURNAL_SCHEMA:
+                    dst.execute(stmt)
+                if existing:
+                    cold, original = _read_wal_generation(target)
+                    if not cold:
+                        raise ActivityMergeConflict({"legacy_has_sidecars": 1})
+                    with readonly_sqlite_connection(target, blocking=False, require_private_directory=False,
+                                                    stable_wal_snapshot=True, readonly_shm=True) as previous:
+                        _merge_activity(previous, dst, _LEGACY_ACTIVITY, _LEGACY_ACTIVITY)
+                with kept_files.read_connection(gw_root, scope="gateway") as src:
+                    if src.in_transaction:
+                        raise ActivityMergeConflict({"gateway_transaction_open": 1})
+                    src.execute("BEGIN")
+                    try:
+                        count = _merge_activity(src, dst, _GATEWAY_ACTIVITY, _LEGACY_ACTIVITY)
+                    finally:
+                        src.rollback()
+        # 新库从未开 WAL，关闭后主文件自足。此时只打开我们自己的、已关闭的临时库。
+        with stage.open("rb") as saved:
+            os.fsync(saved.fileno())
+        if existing:
+            if _read_wal_generation(target) != (True, original):
+                raise ActivityMergeConflict({"legacy_changed": 1})
+            os.replace(stage, target)
+        else:
+            sidecars = sum(Path(f"{target}{suffix}").exists() for suffix in ("-shm", "-wal", "-journal"))
+            if sidecars:
+                raise ActivityMergeConflict({"legacy_sidecars_without_main": sidecars})
+            publish_exclusive(stage, target)
+        _sync_parent_directory(target)
+        return count
+    finally:
+        stage.unlink(missing_ok=True)
 
 
 def _frontier_rows(conn, table, index, predicate, stamp, ceiling, after, count, *, by_owner):

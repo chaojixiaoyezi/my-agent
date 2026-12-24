@@ -4,7 +4,11 @@ from pathlib import Path
 import pytest
 
 from agent_py_agent.agent.local_storage import PREVIEW_CHARS, LocalRecordInput, LocalStore, short_body_export
-from agent_py_agent.agent.owner_activity_index import ActivityMergeConflict, OwnerActivityIndex
+from agent_py_agent.agent.owner_activity_index import (
+    ActivityMergeConflict,
+    OwnerActivityIndex,
+    export_owner_activity_to_legacy,
+)
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.kept_helpers import kept_bytes
 
@@ -103,3 +107,15 @@ def test_activity_keeps_source_for_two_observations_at_the_same_revision(tmp_pat
         OwnerActivityIndex(gateway_path, legacy_path=legacy_path)
     assert caught.value.reasons == {"facts_equal_revision": 1}
     assert legacy.row(owner)["hard_facts"] == 1 and live.row(owner)["hard_facts"] == 0
+
+
+def test_activity_export_publishes_independent_copy_with_both_deadlines(tmp_path):
+    owner = ("local", "user", "desk")
+    legacy_path, gateway_path = tmp_path / "old/activity.sqlite3", tmp_path / "gw/gateway_state.sqlite3"
+    old, live = OwnerActivityIndex(legacy_path), OwnerActivityIndex(gateway_path)
+    old.note_deadline(owner, "scheduler_due", 40, revision=3)
+    live.note_deadline(owner, "runtime_wake", 75, revision=8)
+    assert export_owner_activity_to_legacy(gateway_path.parent, legacy_path) == 1
+    row = OwnerActivityIndex(legacy_path).row(owner)
+    assert (row["next_job_due_at"], row["next_wake_at"]) == (40, 75)
+    assert row["deadline_revisions"] == {"scheduler_due": 3, "runtime_wake": 8}
