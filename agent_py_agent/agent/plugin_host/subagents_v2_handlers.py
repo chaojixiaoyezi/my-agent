@@ -150,24 +150,28 @@ def list_subagents(context, payload, *, agent=None, store=None):
     if not payload.get("thread_id"):
         raise HostAPIError("INVALID_SCHEMA")
     with kept_files.readonly_probe_scope(context.owner_home.home_dir, scope="user"):
-        profiles = _owner_model_profiles(context)
-        rows = []
-        for reader in _readers(context, agent, payload=payload, store=store):
-            # 冷/热查询都只消费现存索引；读者不能顺带回填 pending 或启动后台维护。
-            current = SubAgentPersistenceService(reader, read_only=True)
-            statuses = () if payload.get("include_finished", True) else tuple(
-                status.value for status in TaskStatus if status.value not in SUBAGENT_TERMINAL_STATUSES)
-            report = current.list_current_runs_report(thread_id=payload["thread_id"], statuses=statuses)
-            if report.load_errors:
-                raise HostAPIError("STORE_UNAVAILABLE", 503)
-            for task in report.runs:
-                try:
-                    _check(context, task, payload)
-                except HostAPIError:
-                    continue
-                if payload.get("include_finished", True) or task.status not in SUBAGENT_TERMINAL_STATUSES:
-                    rows.append(_project(task, profiles, agent=agent))
-        return {"items": rows}
+        return _list_subagents(context, payload, agent=agent, store=store)
+
+
+def _list_subagents(context, payload, *, agent=None, store=None):
+    profiles = _owner_model_profiles(context)
+    rows = []
+    for reader in _readers(context, agent, payload=payload, store=store):
+        # 冷/热查询都只消费现存索引；读者不能顺带回填 pending 或启动后台维护。
+        current = SubAgentPersistenceService(reader, read_only=True)
+        statuses = () if payload.get("include_finished", True) else tuple(
+            status.value for status in TaskStatus if status.value not in SUBAGENT_TERMINAL_STATUSES)
+        report = current.list_current_runs_report(thread_id=payload["thread_id"], statuses=statuses)
+        if report.load_errors:
+            raise HostAPIError("STORE_UNAVAILABLE", 503)
+        for task in report.runs:
+            try:
+                _check(context, task, payload)
+            except HostAPIError:
+                continue
+            if payload.get("include_finished", True) or task.status not in SUBAGENT_TERMINAL_STATUSES:
+                rows.append(_project(task, profiles, agent=agent))
+    return {"items": rows}
 # LLM: 原FD固定尾窗按JSONL的LF分行、兼容CRLF，Unicode正文不拆开；超窗首行保守丢弃，绝不按路径重开。
 # 函数用途: 从同一个流取得有界末尾行。
 def _tail_lines(stream, max_bytes):

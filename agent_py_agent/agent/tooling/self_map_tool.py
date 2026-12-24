@@ -134,7 +134,7 @@ class SelfMapTool(BaseTool):
 
         from ..user_space import kept_files
 
-        owner_home_dir = getattr(getattr(self.agent, "home_paths", None), "owner_home_dir", None)
+        owner_home_dir = self.agent.home_paths.owner_home_dir if self.agent.home_paths is not None else None
         probe_scope = (
             kept_files.readonly_probe_scope(owner_home_dir, scope="user")
             if owner_home_dir is not None
