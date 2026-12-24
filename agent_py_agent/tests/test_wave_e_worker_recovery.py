@@ -262,13 +262,20 @@ def test_dispatch_submits_before_probing_pins_outside_current_page(gateway, admi
     probes = []
     submitted = []
     original_probe = Path.lstat
+    original_exists = worker.gateway_record_exists
 
     def probe(path, *args, **kwargs):
         if path.name == "cold-request.json" and path.parent in {paths.inbox, paths.processing}:
             probes.append(bool(submitted))
         return original_probe(path, *args, **kwargs)
 
+    def probe_exists(path, *args, **kwargs):
+        if path.name == "cold-request.json" and path.parent in {paths.inbox, paths.processing}:
+            probes.append(bool(submitted))
+        return original_exists(path, *args, **kwargs)
+
     monkeypatch.setattr(Path, "lstat", probe)
+    monkeypatch.setattr(worker, "gateway_record_exists", probe_exists)
     assert worker.dispatch_pending_requests(
         paths, worker.AdmissionLimits(1, 1), lambda claim, *_: submitted.append(claim.request_id),
     ) == 1
@@ -289,6 +296,7 @@ def test_pin_maintenance_is_bounded_and_preserves_live_and_replaced_pins(gateway
         admission.pin_conversation(key, pin)
 
     original_probe = Path.lstat
+    original_exists = worker.gateway_record_exists
     original_transition = worker.try_gateway_turn_transition
     probes = set()
 
@@ -296,6 +304,11 @@ def test_pin_maintenance_is_bounded_and_preserves_live_and_replaced_pins(gateway
         if path.parent in {paths.inbox, paths.processing} and path.suffix == ".json":
             probes.add(path.stem)
         return original_probe(path, *args, **kwargs)
+
+    def probe_exists(path, *args, **kwargs):
+        if path.parent in {paths.inbox, paths.processing} and path.suffix == ".json":
+            probes.add(path.stem)
+        return original_exists(path, *args, **kwargs)
 
     @contextmanager
     def transition(paths, request_id):
@@ -306,6 +319,7 @@ def test_pin_maintenance_is_bounded_and_preserves_live_and_replaced_pins(gateway
             yield acquired
 
     monkeypatch.setattr(Path, "lstat", probe)
+    monkeypatch.setattr(worker, "gateway_record_exists", probe_exists)
     monkeypatch.setattr(worker, "try_gateway_turn_transition", transition)
     limits = worker.AdmissionLimits(1, 1, pin_maintenance_entries=1, pin_maintenance_ms=1000)
     visited = set()
@@ -337,11 +351,17 @@ def test_resident_claim_and_history_read_do_not_probe_unrelated_pin_before_hando
     admission.pin_conversation("unrelated", worker.ConversationPin("cold"))
     submitted, probes, work, results = [], [], [], []
     original = Path.lstat
+    original_exists = worker.gateway_record_exists
 
     def probe(path, *args, **kwargs):
         if path.name == "cold.json" and path.parent in (paths.inbox, paths.processing):
             probes.append(tuple(submitted))
         return original(path, *args, **kwargs)
+
+    def probe_exists(path, *args, **kwargs):
+        if path.name == "cold.json" and path.parent in (paths.inbox, paths.processing):
+            probes.append(tuple(submitted))
+        return original_exists(path, *args, **kwargs)
 
     def enqueue_claim(run, item):
         work.append((run, item))
@@ -349,6 +369,7 @@ def test_resident_claim_and_history_read_do_not_probe_unrelated_pin_before_hando
                                add_done_callback=lambda callback: None)
 
     monkeypatch.setattr(Path, "lstat", probe)
+    monkeypatch.setattr(worker, "gateway_record_exists", probe_exists)
     gate.claims = worker.GatewayClaimContinuations(
         SimpleNamespace(saturated=lambda: not deferred, submit=enqueue_claim),
         1, nullcontext(), lambda: 0, gate._fairness, ready_executor=SimpleNamespace(saturated=lambda: True),

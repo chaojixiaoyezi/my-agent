@@ -34,6 +34,15 @@ from agent_py_agent.agent.gateway_parts.recovery import (
 from agent_py_agent.agent.gateway_parts.request_client import GatewayAskParams, submit_gateway_ask
 from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
 from agent_py_agent.agent.gateway_parts.standalone_stop import STANDALONE_STOP_SCHEMA
+from agent_py_agent.agent.user_space import kept_files
+
+KEPT_VIEW = False
+
+
+@pytest.fixture(autouse=True)
+def _legacy_disk_layout():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 def _write_stop_fact(paths, *, identity, blockers=()):
