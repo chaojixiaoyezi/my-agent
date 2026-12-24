@@ -12,6 +12,9 @@ from agent_py_agent.agent.common.json_io import append_private_jsonl_records_unl
 from agent_py_agent.agent.gateway_parts.gateway_history_index import GatewayHistoryIndex
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.memory_archive.storage import _read_tail_jsonl_text, _verify_record_exists
+from agent_py_agent.agent.observability import task_call_retention as pack
+from agent_py_agent.agent.observability.task_call_inspector import TaskCallInspector
+from agent_py_agent.agent.observability.telemetry_ledger import _lock
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX JSONL append uses a native positional read")
@@ -105,3 +108,35 @@ def test_gateway_export_keeps_another_writers_committed_line(tmp_path):
         assert saved["export_pending"] == 0
         assert (paths.root / saved["export_path"]).read_text() == body + "\n"
     assert paths.history.read_bytes() == prefix + other
+
+
+def test_packed_append_prepares_version_and_anchor_with_one_index_read(tmp_path):
+    task = TaskCallInspector(tmp_path, owner_id="local/main")
+    task.upsert_task_call({"task_id": "two-rounds"})
+    task.append_round("two-rounds", {"round_id": "one"}, include_rounds=False)
+    timeline = Mock()
+    with _lock(tmp_path):
+        row = pack.read_task_metadata(tmp_path, "two-rounds")
+        assert row["_rounds"]["count"] == 1
+        with (
+            patch.object(pack, "_indexed_head", wraps=pack._indexed_head) as head,
+            patch.object(pack, "_add_round", wraps=pack._add_round) as add,
+        ):
+            timeline.attach_mock(head, "head")
+            timeline.attach_mock(add, "add")
+            pack.save_packed_task(
+                tmp_path, row, period="day", max_bytes=pack.SEGMENT_BYTES, append={"round_id": "two"},
+            )
+    operations = [name for name, args, keywords in timeline.mock_calls]
+    assert operations[:operations.index("add")] == ["head"]
+    assert [r["round_id"] for r in task.get_task_call("two-rounds")["rounds"]] == ["one", "two"]
+
+
+def test_packed_next_writer_adds_to_the_current_round_head(tmp_path):
+    first = TaskCallInspector(tmp_path, owner_id="local/main")
+    other = TaskCallInspector(tmp_path, owner_id="local/main")
+    first.upsert_task_call({"task_id": "shared"})
+    first.append_round("shared", {"round_id": "one"}, include_rounds=False)
+    other.append_round("shared", {"round_id": "two"}, include_rounds=False)
+    first.append_round("shared", {"round_id": "three"}, include_rounds=False)
+    assert [r["round_id"] for r in other.get_task_call("shared")["rounds"]] == ["one", "two", "three"]
