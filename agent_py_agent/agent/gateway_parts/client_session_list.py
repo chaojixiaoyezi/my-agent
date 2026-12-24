@@ -370,9 +370,19 @@ def gateway_client_session_list(
                                        resolved_owner=scope.resolved_owner), tid)
                     for key, (c, conv, u, tid) in entries.items()})
 
-        body = list_owner_sessions(store, owner_id=owner_id, viewer_user_id=scope.user_id,
-                                   viewer_channel=scope.channel, all_user_access=bool(scope.all_user_access),
-                                   limit=limit, cursor=cursor, inflight=inflight)
+        from contextlib import nullcontext
+
+        from ..user_space import kept_files
+        from ..user_space.kept_file_families import resolve_kept_path
+
+        ref = resolve_kept_path(store.storage.bindings_path)
+        gw_paths = getattr(server, "paths", None)
+        gw_probe = (nullcontext() if gw_paths is None
+                    else kept_files.readonly_probe_scope(gw_paths.root, scope="gateway"))
+        with (nullcontext() if ref is None else kept_files.readonly_probe_scope(ref.root, scope="user")), gw_probe:
+            body = list_owner_sessions(store, owner_id=owner_id, viewer_user_id=scope.user_id,
+                                       viewer_channel=scope.channel, all_user_access=bool(scope.all_user_access),
+                                       limit=limit, cursor=cursor, inflight=inflight)
         return body
     except ValueError as exc:
         if str(exc) == "invalid session cursor":

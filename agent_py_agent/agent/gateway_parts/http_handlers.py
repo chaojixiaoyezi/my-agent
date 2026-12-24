@@ -3086,9 +3086,10 @@ def _renew_notice_approval_consumer(handler, server, body):
         with ExitStack() as leases:
             owner_agent = request_worker._resolve_request_agent_for_owner(server.agent, owner, lease_stack=leases)
             store = owner_agent.conversation_store
-            thread = _resolve_gateway_notice_thread(store, scope)
-            root_id = getattr(thread, "workspace_task_id", "")
-            link, error = store.tasks.load_report(root_id) if root_id else (None, None)
+            with _user_readonly_probe(store):
+                thread = _resolve_gateway_notice_thread(store, scope)
+                root_id = getattr(thread, "workspace_task_id", "")
+                link, error = store.tasks.load_report(root_id) if root_id else (None, None)
             if error:
                 raise LookupError("approval consumer root link unavailable")
             if (link is not None and link.thread_id == thread.thread_id and link.status == "active"
@@ -3369,12 +3370,22 @@ def _gateway_notice_failure_kind(error, default="corrupt_or_unknown"):
 
 # LLM: 热/冷通知投影共用只读绑定解析，错误不能和正常无线程混淆；异常附机器分类由调用方输出。
 # 函数用途: 读取精确会话线程，遇索引损坏或非法线程明确失败，不创建线程或恢复存储。
+def _user_readonly_probe(store: object):
+    from ..user_space.kept_file_families import resolve_kept_path
+
+    storage = getattr(store, "storage", None)
+    bindings = getattr(storage, "bindings_path", None)
+    ref = resolve_kept_path(bindings) if bindings is not None else None
+    return nullcontext() if ref is None else kept_files.readonly_probe_scope(ref.root, scope="user")
+
+
 def _resolve_gateway_notice_thread(store: object, scope: GatewayControlScope) -> object | None:
-    thread, load_error = store.threads.resolve_report(
-        channel=str(scope.channel or "").strip(),
-        channel_conversation_id=str(scope.conversation_id or "").strip(),
-        channel_user_id=str(scope.user_id or "").strip(),
-    )
+    with _user_readonly_probe(store):
+        thread, load_error = store.threads.resolve_report(
+            channel=str(scope.channel or "").strip(),
+            channel_conversation_id=str(scope.conversation_id or "").strip(),
+            channel_user_id=str(scope.user_id or "").strip(),
+        )
     if load_error is not None:
         error = LookupError("thread index unavailable")
         error.failure_kind = _gateway_notice_failure_kind(load_error, "binding_invalid")
@@ -3491,69 +3502,71 @@ def read_gateway_client_notices(
             error="conversation store unavailable",
             failure_kind="corrupt_or_unknown",
         )
-    try:
-        thread = _resolve_gateway_notice_thread(store, scope)
-    except Exception as exc:
-        return _empty_gateway_notice_response(
-            after,
-            event_after,
-            error=f"thread resolve failed: {exc}",
-            binding_state="invalid", failure_kind=_gateway_notice_failure_kind(exc, "binding_invalid"),
-        )
-    if thread is None:
-        return _empty_gateway_notice_response(
-            after,
-            event_after,
-            ok=True,
-            event_stream_id=event_stream_id,
-            agent_activity=ConversationAgentActivity().to_dict(),
-        )
-    thread_id = str(getattr(thread, "thread_id", "") or "")
+    gw_probe = nullcontext() if paths is None else kept_files.readonly_probe_scope(paths.root, scope="gateway")
+    with _user_readonly_probe(store), gw_probe:
+        try:
+            thread = _resolve_gateway_notice_thread(store, scope)
+        except Exception as exc:
+            return _empty_gateway_notice_response(
+                after,
+                event_after,
+                error=f"thread resolve failed: {exc}",
+                binding_state="invalid", failure_kind=_gateway_notice_failure_kind(exc, "binding_invalid"),
+            )
+        if thread is None:
+            return _empty_gateway_notice_response(
+                after,
+                event_after,
+                ok=True,
+                event_stream_id=event_stream_id,
+                agent_activity=ConversationAgentActivity().to_dict(),
+            )
+        thread_id = str(getattr(thread, "thread_id", "") or "")
 
-    # S4-5n：游标重置判定与等待水位共用同一次读前消息源观测（只在本次读取内有效）。
-    with notice_pre_read_stamps():
-        if reset := _gateway_notice_cursor_reset(store, thread_id, cursor_thread_id, after):
-            return reset
-        watch = notice_watch(store, thread_id, owner_agent) if notice_watch is not None else None
-    permission_requests = _gateway_agent_permission_requests(
-        owner_agent,
-        thread,
-        interactive_approvals=interactive_approvals,
-    )
-    transcript = read_background_transcript_events(
-        owner_agent,
-        thread_id=thread_id,
-        after=event_after,
-        stream_id=event_stream_id,
-        observe_stamp=watch.anchor_transcript if watch is not None else None,
-    )
-    activity = conversation_agent_activity(owner_agent, store, thread_id, display_thread=thread)
-    activity_payload = activity.to_dict()
+        # S4-5n：游标重置判定与等待水位共用同一次读前消息源观测（只在本次读取内有效）。
+        with notice_pre_read_stamps():
+            if reset := _gateway_notice_cursor_reset(store, thread_id, cursor_thread_id, after):
+                return reset
+            watch = notice_watch(store, thread_id, owner_agent) if notice_watch is not None else None
+        permission_requests = _gateway_agent_permission_requests(
+            owner_agent,
+            thread,
+            interactive_approvals=interactive_approvals,
+        )
+        transcript = read_background_transcript_events(
+            owner_agent,
+            thread_id=thread_id,
+            after=event_after,
+            stream_id=event_stream_id,
+            observe_stamp=watch.anchor_transcript if watch is not None else None,
+        )
+        activity = conversation_agent_activity(owner_agent, store, thread_id, display_thread=thread)
+        activity_payload = activity.to_dict()
 
-    notices, cursor, notices_ok = read_idle_message_page(
-        owner_agent, store, thread_id, scope=scope, after=after, display=display,
-    )
-    payload = {
-        "ok": notices_ok,
-        "snapshot_ok": notices_ok,
-        "view_errors": _notice_view_errors(notices_ok, activity_payload),
-        "binding_state": "confirmed",
-        "failure_kind": "" if notices_ok else "corrupt_or_unknown",
-        "thread_id": thread_id,
-        "notices": notices,
-        "cursor": cursor,
-        "transcript_events": [row for row in transcript["events"] if display.foreground_transcript or not row.get("gateway_request_id")],
-        "event_cursor": transcript["cursor"],
-        "event_stream_id": transcript["stream_id"],
-        "events_truncated": transcript["truncated"],
-        "active_task_count": activity.active_task_count,
-        "execution_target": execution_target_payload(paths, store, thread_id),
-        "agent_activity": activity_payload,
-        "agent_permission_requests": permission_requests,
-    }
-    if not notices_ok:
-        payload["error"] = "notices read failed"
-    return payload
+        notices, cursor, notices_ok = read_idle_message_page(
+            owner_agent, store, thread_id, scope=scope, after=after, display=display,
+        )
+        payload = {
+            "ok": notices_ok,
+            "snapshot_ok": notices_ok,
+            "view_errors": _notice_view_errors(notices_ok, activity_payload),
+            "binding_state": "confirmed",
+            "failure_kind": "" if notices_ok else "corrupt_or_unknown",
+            "thread_id": thread_id,
+            "notices": notices,
+            "cursor": cursor,
+            "transcript_events": [row for row in transcript["events"] if display.foreground_transcript or not row.get("gateway_request_id")],
+            "event_cursor": transcript["cursor"],
+            "event_stream_id": transcript["stream_id"],
+            "events_truncated": transcript["truncated"],
+            "active_task_count": activity.active_task_count,
+            "execution_target": execution_target_payload(paths, store, thread_id),
+            "agent_activity": activity_payload,
+            "agent_permission_requests": permission_requests,
+        }
+        if not notices_ok:
+            payload["error"] = "notices read failed"
+        return payload
 
 
 # LLM: 冷owner保持未加载，但已提交通知不能因Gateway重启丢失。只解析已认证home，检查有限规范存储布局，
@@ -3596,64 +3609,65 @@ def _read_cold_owner_notice_projection(
         return _empty_gateway_notice_response(after, event_after, binding_state="invalid",
             failure_kind=_gateway_notice_failure_kind(exc, "binding_invalid"), error="owner scope unavailable")
 
-    candidates: list[tuple[float, str, object, object]] = []
-    resolve_failed = False
-    resolve_failure_kind = "binding_invalid"
-    for store_root in existing_conversation_store_roots(owner_home):
-        try:
-            store = ConversationStore(store_root, initialize=False)
-            thread = _resolve_gateway_notice_thread(store, scope)
-        except Exception as exc:
-            resolve_failed = True
-            kind = _gateway_notice_failure_kind(exc, "binding_invalid")
-            if resolve_failure_kind not in {"permission_denied", "owner_mismatch"}:
-                resolve_failure_kind = kind
-            continue
-        if thread is None:
-            continue
-        candidates.append(
-            (
-                float(getattr(thread, "updated_at", 0.0) or 0.0),
-                str(store_root),
-                store,
-                thread,
+    with kept_files.readonly_probe_scope(owner_home, scope="user"):
+        candidates: list[tuple[float, str, object, object]] = []
+        resolve_failed = False
+        resolve_failure_kind = "binding_invalid"
+        for store_root in existing_conversation_store_roots(owner_home):
+            try:
+                store = ConversationStore(store_root, initialize=False)
+                thread = _resolve_gateway_notice_thread(store, scope)
+            except Exception as exc:
+                resolve_failed = True
+                kind = _gateway_notice_failure_kind(exc, "binding_invalid")
+                if resolve_failure_kind not in {"permission_denied", "owner_mismatch"}:
+                    resolve_failure_kind = kind
+                continue
+            if thread is None:
+                continue
+            candidates.append(
+                (
+                    float(getattr(thread, "updated_at", 0.0) or 0.0),
+                    str(store_root),
+                    store,
+                    thread,
+                )
             )
+        if resolve_failed:
+            payload["ok"] = False
+            payload["snapshot_ok"] = False
+            payload["binding_state"] = "invalid"
+            payload["failure_kind"] = resolve_failure_kind
+            payload["error"] = "thread resolve failed"
+            return payload
+        if not candidates:
+            return payload
+
+        _updated_at, _root_key, store, thread = max(candidates, key=lambda item: item[:2])
+        thread_id = str(getattr(thread, "thread_id", "") or "").strip()
+
+        # S4-5n：与热 owner 路径相同，游标重置判定与等待水位共用一次读前消息源观测。
+        with notice_pre_read_stamps():
+            if reset := _gateway_notice_cursor_reset(store, thread_id, cursor_thread_id, after):
+                return reset
+            if notice_watch is not None:
+                notice_watch(store, thread_id, None)
+        payload["thread_id"] = thread_id
+        payload["binding_state"] = "confirmed"
+
+        notices, cursor, notices_ok = read_idle_message_page(
+            base_agent, store, thread_id, scope=scope, after=after, display=display,
         )
-    if resolve_failed:
-        payload["ok"] = False
-        payload["snapshot_ok"] = False
-        payload["binding_state"] = "invalid"
-        payload["failure_kind"] = resolve_failure_kind
-        payload["error"] = "thread resolve failed"
+        if not notices_ok:
+            payload["ok"] = False
+            payload["snapshot_ok"] = False
+            payload["failure_kind"] = "corrupt_or_unknown"
+            payload["error"] = "notices read failed"
+            payload["view_errors"] = _notice_view_errors(False)
+            return payload
+        payload["notices"] = notices
+        payload["cursor"] = cursor
         return payload
-    if not candidates:
-        return payload
-
-    _updated_at, _root_key, store, thread = max(candidates, key=lambda item: item[:2])
-    thread_id = str(getattr(thread, "thread_id", "") or "").strip()
-
-    # S4-5n：与热 owner 路径相同，游标重置判定与等待水位共用一次读前消息源观测。
-    with notice_pre_read_stamps():
-        if reset := _gateway_notice_cursor_reset(store, thread_id, cursor_thread_id, after):
-            return reset
-        if notice_watch is not None:
-            notice_watch(store, thread_id, None)
-    payload["thread_id"] = thread_id
-    payload["binding_state"] = "confirmed"
-
-    notices, cursor, notices_ok = read_idle_message_page(
-        base_agent, store, thread_id, scope=scope, after=after, display=display,
-    )
-    if not notices_ok:
-        payload["ok"] = False
-        payload["snapshot_ok"] = False
-        payload["failure_kind"] = "corrupt_or_unknown"
-        payload["error"] = "notices read failed"
-        payload["view_errors"] = _notice_view_errors(False)
-        return payload
-    payload["notices"] = notices
-    payload["cursor"] = cursor
-    return payload
 
 
 # LLM: 游标重置只在已鉴权线程与已核实消息源尺寸之上判定，返回稳定的重置响应形状。
