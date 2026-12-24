@@ -48,6 +48,8 @@ def test_terminal_commit_preserves_old_lock_inode(tmp_path):
     paths = gateway_paths_from_root(tmp_path / "gateway")
     recovery._ensure_recovery_dirs(paths)
     request_id, claim, terminal = _failed_terminal(paths)
+    with gateway_turn_transition(paths, request_id):
+        pass
     lock = _transition_lock(paths, request_id)
     original = lock.stat()
     with gateway_turn_transition(paths, request_id):
@@ -88,6 +90,8 @@ def test_legacy_waiter_keeps_cross_process_mutual_exclusion(tmp_path):
     paths = gateway_paths_from_root(tmp_path / "gateway")
     recovery._ensure_recovery_dirs(paths)
     request_id, claim, terminal = _failed_terminal(paths)
+    with gateway_turn_transition(paths, request_id):
+        pass
     lock = _transition_lock(paths, request_id)
     original = lock.stat()
     with gateway_turn_transition(paths, request_id):

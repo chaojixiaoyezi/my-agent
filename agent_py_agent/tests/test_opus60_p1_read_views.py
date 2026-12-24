@@ -489,7 +489,8 @@ def test_binary_text_encoding_matches_text_mode(tmp_path):
 def test_lock_open_handles_are_binary(tmp_path):
     handle = gateway_io._open_lock_handle(tmp_path / "x.json")
     try:
-        assert "b" in handle.mode and not isinstance(handle, io.TextIOWrapper)
+        assert isinstance(handle, gateway_io._LockDescriptorHandle)
+        assert isinstance(handle.fileno(), int) and not isinstance(handle, io.TextIOWrapper)
     finally:
         handle.close()
 
