@@ -10,8 +10,8 @@ import os
 import threading
 from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field, replace
 from contextlib import nullcontext
+from dataclasses import dataclass, field, replace
 from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
@@ -341,6 +341,12 @@ def note_appended_position_row(before_source, after_source, raw: bytes, row_dige
     generation = follow(cached.generation, after_sig)
     if generation is None:
         return
+    if len(raw) >= 65536:
+        anchor = (after_source[2] - 65536, hashlib.blake2b(raw[-65536:], digest_size=16).digest())
+    elif before_source[2] == 0:
+        anchor = (0, hashlib.blake2b(raw, digest_size=16).digest())
+    else:
+        return
     hasher = cached.hasher.copy()
     hasher.update(raw)
     number = cached.lines + 1
@@ -364,12 +370,6 @@ def note_appended_position_row(before_source, after_source, raw: bytes, row_dige
     new_by_id.setdefault(message_id, pos)
     new_size = cached.size_bytes + row_size
     new_light = cached.light_bytes + (row_size if light is not None else 0)
-    if len(raw) >= 65536:
-        anchor = (after_source[2] - 65536, hashlib.blake2b(raw[-65536:], digest_size=16).digest())
-    elif before_source[2] == 0:
-        anchor = (0, hashlib.blake2b(raw, digest_size=16).digest())
-    else:
-        return
     updated = _PositionIndex(
         identity,
         after_source[2],

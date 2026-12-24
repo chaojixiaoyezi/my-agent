@@ -1,11 +1,21 @@
 """同一用户正常读写与维护的合成回归。"""
+import hashlib
+from collections import UserDict
+from dataclasses import replace
 from unittest.mock import call, patch
 
-from agent_py_agent.agent.conversation import ConversationStore
+from agent_py_agent.agent.common.cache_freshness import cache_stat_signature
+from agent_py_agent.agent.conversation import (
+    ConversationStore,
+    message_selection,
+    transcript_generation,
+)
+from agent_py_agent.agent.conversation.models import MessageLogEntry
 from agent_py_agent.agent.gateway_parts.history_ledger import GatewayHistoryLedger
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.tests.kept_helpers import kept_paths
+from agent_py_agent.tests.support.curator_scan_cases import encode_row
 
 
 def test_owner_history_uses_the_callers_read_and_write_budgets(tmp_path):
@@ -42,3 +52,40 @@ def test_gc_resumes_one_kept_thread_name_per_slice(tmp_path):
         assert [record for record in listing.call_args_list if record.args[0] == directory] == [
             call(directory, "*.json", after=after, limit=1) for after in ["", *names[:-1]]
         ]
+
+
+def test_short_append_does_not_copy_a_10000_row_position_index(tmp_path, monkeypatch):
+    path = tmp_path / "chat.jsonl"
+    with path.open("wb") as out:
+        for i in range(10_000):
+            out.write(encode_row(MessageLogEntry(f"m{i}", path.stem, "user", "在").to_dict()))
+    before = cache_stat_signature(path.stat())
+    transcript_generation.record_append_signatures(None, before)
+    index = message_selection.message_position_index(path, before[2], publish_positions=False)
+    assert len(index.entries) == len(index.by_id) == 10_000
+    visits = {"rows": 0, "ids": 0}
+
+    class CountedRows(tuple):
+        def __iter__(self):
+            for row in super().__iter__():
+                visits["rows"] += 1
+                yield row
+
+    class CountedIds(UserDict):
+        def __iter__(self):
+            for key in self.data:
+                visits["ids"] += 1
+                yield key
+
+    observed = replace(index, entries=CountedRows(index.entries), by_id=CountedIds(index.by_id))
+    monkeypatch.setitem(message_selection._POSITION_CACHE, index.identity, observed)
+    entry = MessageLogEntry("next", path.stem, "assistant", "在呢")
+    raw = encode_row(entry.to_dict())
+    with path.open("ab") as out:
+        out.write(raw)
+    after = cache_stat_signature(path.stat())
+    transcript_generation.record_append_signatures(before, after)
+    assert transcript_generation.follow(observed.generation, after) is not None
+    message_selection.note_appended_position_row(before, after, raw, hashlib.sha256(raw).digest(), entry)
+    assert visits == {"rows": 0, "ids": 0}
+    assert message_selection._POSITION_CACHE[index.identity] is observed
