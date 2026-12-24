@@ -733,6 +733,10 @@ def _file_identity(path):
 class _SegmentedMessageSnapshotRows(MessageSnapshotRows):
     layout_digest: bytes = b''
 
+    def opened(self):
+        """冷热坐标属于完整会话；每遍由下方的 TranscriptReader 核对，不绑定单个热文件。"""
+        return nullcontext(self)
+
     # LLM: 允许同布局尾追加，不允许换布局、截短或改写；冷段核完整SHA，所选行再核自己的hash。
     #   布局被合法冷转推进（hot_base前进）时与热路径快照共用replay_through_current_layout按原虚拟坐标逐行核hash重放。
     # 函数用途: 按逻辑地址重放冷热行，正文不驻留在快照对象中。

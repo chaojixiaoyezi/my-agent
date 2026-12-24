@@ -95,12 +95,11 @@ def _adopt_locator(owner_root: Path, path: Path, limit: int, *, for_write: bool)
             rows = _disk_locator_rows(path, limit)
         except FileNotFoundError:  # absent: 旧页在登记前后被正常收走
             return
-        for row in rows:
+        for position, row in enumerate(rows):
             key = row["directory"]
             fields = (str(row.get("request_id") or ""), str(row.get("run_id") or ""), int(row.get("updated_at_ns") or 0))
             added = conn.execute(
-                "INSERT OR IGNORE INTO runtime_fact_locators(directory, request_id, run_id, updated_at_ns) "
-                "VALUES (?, ?, ?, ?)", (key, *fields),
+                "INSERT OR IGNORE INTO runtime_fact_locators(directory,request_id,run_id,updated_at_ns,publish_order) VALUES (?,?,?,?,?)", (key, *fields, -position),
             )
             if not added.rowcount:
                 current = conn.execute("SELECT request_id, run_id, updated_at_ns FROM runtime_fact_locators WHERE directory=?",
@@ -126,11 +125,11 @@ def _read_db_locator(owner_root: Path, facts_dir: Path, *, limit: int):
     path = _locator_path(facts_dir)
     try:
         with kept_files._borrow_read_connection(owner_root, "user") as conn:
+            ordered = conn.execute("SELECT 1 FROM pragma_table_info('runtime_fact_locators') WHERE name='publish_order'").fetchone()
             raw_rows = conn.execute(
                 """SELECT directory, request_id, run_id, updated_at_ns
                      FROM runtime_fact_locators
-                 ORDER BY updated_at_ns DESC, directory DESC
-                    LIMIT ?""",
+                 ORDER BY updated_at_ns DESC, """ + ("publish_order DESC, " if ordered else "") + "directory DESC LIMIT ?",
                 (limit,),
             ).fetchall()
         entries = []
@@ -185,29 +184,27 @@ def update_locator(
         with kept_files.transaction(owner_root, scope="user", durable=durable) as conn:
             _adopt_locator(owner_root, _locator_path(facts_dir), limit, for_write=True)
             conn.execute(
-                """INSERT INTO runtime_fact_locators(directory, request_id, run_id, updated_at_ns)
-                   VALUES (?, ?, ?, ?)
+                """INSERT INTO runtime_fact_locators(directory,request_id,run_id,updated_at_ns,publish_order) VALUES (?,?,?,?,?)
                    ON CONFLICT(directory) DO UPDATE SET
                        request_id = excluded.request_id,
                        run_id = excluded.run_id,
-                       updated_at_ns = excluded.updated_at_ns""",
+                       updated_at_ns = excluded.updated_at_ns, publish_order = excluded.publish_order""",
                 (
                     directory,
                     str(payload.get("request_id") or ""),
                     str(payload.get("run_id") or ""),
-                    stamp,
+                    stamp, kept_files._bump_family_changes_in_tx(conn, _LOCATOR_MARKER_FAMILY.name),
                 ),
             )
             conn.execute(
                 """DELETE FROM runtime_fact_locators
                     WHERE directory NOT IN (
                         SELECT directory FROM runtime_fact_locators
-                        ORDER BY updated_at_ns DESC, directory DESC
+                        ORDER BY updated_at_ns DESC, publish_order DESC, directory DESC
                         LIMIT ?
                     )""",
                 (limit,),
             )
-            kept_files._bump_family_changes_in_tx(conn, _LOCATOR_MARKER_FAMILY.name)
         return
 
     path = _locator_path(facts_dir)
@@ -357,7 +354,7 @@ def export_runtime_fact_locators(owner_home: Path) -> list[Path]:
     with locked_json_path(path), kept_files.transaction(owner_root, scope="user", durable=True) as conn:
         rows = conn.execute(
             "SELECT directory, request_id, run_id, updated_at_ns FROM runtime_fact_locators "
-            "ORDER BY updated_at_ns DESC, directory DESC"
+            "ORDER BY updated_at_ns DESC, publish_order DESC, directory DESC"
         ).fetchall()
         if not rows and conn.execute(
             "SELECT 1 FROM kept_families WHERE family=? AND enabled=1", (_LOCATOR_MARKER_FAMILY.name,),
