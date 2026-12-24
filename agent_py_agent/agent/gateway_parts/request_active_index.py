@@ -246,7 +246,7 @@ def _empty_hot_spool_at_birth(spool: Path):
 
 def active_spool_is_known_empty(inbox: Path) -> bool:
     """以首次索引写入同一份有界证明确认尚无热请求原件。"""
-    if kept_files.active_dir(inbox) is not None:
+    if kept_files.active_dir(inbox, for_write=False) is not None:
         return (kept_files.count_dir(inbox, "*.json") == 0
                 and kept_files.count_dir(inbox.with_name("processing"), "*.json") == 0)
     return _empty_hot_spool_at_birth(inbox.parent) is not None
@@ -402,8 +402,8 @@ def _forget_finished_once(db_path: Path, inbox: Path, name: str, *, deadline: fl
 # 函数用途: 读取若干 owner 分片的成员名与提交前沿；未覆盖时给出缺口诊断码。
 def _kept_active_frontiers(inbox: Path, shards: tuple[str, ...]) -> tuple[str, tuple[int, ...]]:
     processing = inbox.with_name("processing")
-    t_pending = kept_files.change_token(inbox)
-    t_processing = kept_files.change_token(processing)
+    t_pending = kept_files.change_token(inbox) or 0
+    t_processing = kept_files.change_token(processing) or 0
     gen = f"kept:{t_pending}:{t_processing}"
     seq = t_pending + t_processing
     return gen, (seq,) * len(shards)
@@ -413,7 +413,7 @@ def read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int | Non
                        include_pending: bool = False, include_cold: bool = False,
                        stop_deadline: float | None = None) -> ActiveShardRead:
     """停止可保留已持久化的旧成员作候选，启动核对前仍保留覆盖缺口。"""
-    if kept_files.active_dir(inbox) is not None:
+    if kept_files.active_dir(inbox, for_write=False) is not None:
         from .request_ready_index import kept_lookup_snapshot
 
         try:
@@ -546,7 +546,7 @@ def _database_missing(error: BaseException, db_path: Path) -> bool:
 #   返回 None 时调用方必须当作前沿已变（不能当作未变）。B5A：连同索引代次一起返回，重建后数值碰巧相等也不算未变。
 # 函数用途: 复读索引代次与若干分片的提交前沿（核读原文件之后的比对用）；读不到返回 None。
 def read_active_frontiers(inbox: Path, shards: tuple[str, ...]) -> tuple[str, tuple[int, ...]] | None:
-    if kept_files.active_dir(inbox) is not None:
+    if kept_files.active_dir(inbox, for_write=False) is not None:
         return _kept_active_frontiers(inbox, shards)
     frontiers = _read_active_frontiers(inbox, shards, deadline=None)
     if frontiers is not None:
