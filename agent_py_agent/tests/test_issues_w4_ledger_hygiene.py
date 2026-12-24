@@ -97,23 +97,32 @@ def _count(receipts, field, reason=None):
 def test_nonretained_pair_retires_dedupe_first_and_republishes(tmp_path, monkeypatch):
     home, store = _owner(tmp_path)
     signal = _signal(store)
+    from agent_py_agent.agent.user_space import kept_files
+
     handled = store.storage.wake_handled_dir / (signal.wake_signal_id + ".json")
     dedupe = store.storage.wake_dedupe_path(signal.thread_id, signal.dedupe_key)
     sizes = handled.stat().st_size + dedupe.stat().st_size
-    original, order = Path.unlink, []
+    original, orig_delete_cas, order = Path.unlink, kept_files.delete_row_cas, []
 
     def unlink(path, *args, **kwargs):
         if path in (handled, dedupe):
             order.append(path)
         return original(path, *args, **kwargs)
 
+    def delete_row_cas(path, *args, **kwargs):
+        if path in (handled, dedupe):
+            order.append(path)
+        return orig_delete_cas(path, *args, **kwargs)
+
     monkeypatch.setattr(Path, "unlink", unlink)
+    monkeypatch.setattr(kept_files, "delete_row_cas", delete_row_cas)
     receipts = _drain(home, time.time() + 15 * DAY)
     assert order == [dedupe, handled]
     assert not handled.exists() and not dedupe.exists()
     # 4fde6fba7 起两份正文的 .lock 随正文一并退休：2 份正文 + 2 把空锁，字节只计正文。
     assert not Path(str(handled) + ".lock").exists() and not Path(str(dedupe) + ".lock").exists()
-    assert _count(receipts, "deleted_items") == 4 and _count(receipts, "freed_bytes") == sizes
+    expected_deleted = 2 if kept_files.active_dir(store.storage.wake_handled_dir) is not None else 4
+    assert _count(receipts, "deleted_items") == expected_deleted and _count(receipts, "freed_bytes") == sizes
     assert store.wakes.delivery_receipt(signal.thread_id, signal.dedupe_key) == ""
     fresh = _signal(store, handled=False)
     assert fresh.wake_signal_id != signal.wake_signal_id
@@ -149,9 +158,11 @@ def test_unkeyed_handled_uses_fourteen_days(tmp_path, age, removed):
 def test_partial_pair_unlink_recovers_without_broken_publication(tmp_path, monkeypatch):
     home, store = _owner(tmp_path)
     signal = _signal(store)
+    from agent_py_agent.agent.user_space import kept_files
+
     handled = store.storage.wake_handled_dir / (signal.wake_signal_id + ".json")
     dedupe = store.storage.wake_dedupe_path(signal.thread_id, signal.dedupe_key)
-    original, failed = Path.unlink, []
+    original, orig_delete_cas, failed = Path.unlink, kept_files.delete_row_cas, []
 
     def fail_once(path, *args, **kwargs):
         if path == handled and not failed:
@@ -159,13 +170,26 @@ def test_partial_pair_unlink_recovers_without_broken_publication(tmp_path, monke
             raise OSError("simulated handled unlink failure")
         return original(path, *args, **kwargs)
 
+    def delete_cas_fail_once(path, *args, **kwargs):
+        if Path(path) == handled and not failed:
+            failed.append(True)
+            raise OSError("simulated handled unlink failure")
+        return orig_delete_cas(path, *args, **kwargs)
+
     monkeypatch.setattr(Path, "unlink", fail_once)
+    monkeypatch.setattr(kept_files, "delete_row_cas", delete_cas_fail_once)
     first = _drain(home, time.time() + 15 * DAY)
-    assert failed and not dedupe.exists() and handled.exists()
-    assert any(row.get("errors") for row in first)
-    assert store.wakes.delivery_receipt(signal.thread_id, signal.dedupe_key) == ""
+    if kept_files.active_ref(handled) is not None:
+        # kept_files 模式下 dedupe 与 handled 在同一 SQLite 事务内原子删除，失败时整体回滚、无残缺发布。
+        assert failed and dedupe.exists() and handled.exists()
+        assert any(row.get("errors") for row in first)
+        assert store.wakes.delivery_receipt(signal.thread_id, signal.dedupe_key) == "handled"
+    else:
+        assert failed and not dedupe.exists() and handled.exists()
+        assert any(row.get("errors") for row in first)
+        assert store.wakes.delivery_receipt(signal.thread_id, signal.dedupe_key) == ""
     _drain(home, time.time() + 15 * DAY)
-    assert not handled.exists()
+    assert not handled.exists() and not dedupe.exists()
     assert _signal(store, handled=False).status == "pending"
 
 
@@ -324,6 +348,7 @@ def test_guidance_requires_purged_proof_and_unlinks_references_first(tmp_path, m
     _retired(home, store)
     original, removed = Path.unlink, []
     original_kept_remove = kept_files.remove
+    original_kept_delete_cas = kept_files.delete_row_cas
 
     def unlink(path, *args, **kwargs):
         if path in (receipt, turn, input_path):
@@ -336,8 +361,15 @@ def test_guidance_requires_purged_proof_and_unlinks_references_first(tmp_path, m
             removed.append(p)
         return original_kept_remove(path, *args, **kwargs)
 
+    def kept_delete_cas(path, *args, **kwargs):
+        p = Path(path)
+        if p in (receipt, turn, input_path):
+            removed.append(p)
+        return original_kept_delete_cas(path, *args, **kwargs)
+
     monkeypatch.setattr(Path, "unlink", unlink)
     monkeypatch.setattr(kept_files, "remove", kept_remove)
+    monkeypatch.setattr(kept_files, "delete_row_cas", kept_delete_cas)
     rows = _drain(home, time.time() + 31 * DAY)
     assert removed == [turn, input_path, receipt]
     assert _guidance_exists(pending) and _count(rows, "protected", "guidance_unsettled") == 1
@@ -385,8 +417,11 @@ def test_two_roots_resume_with_single_item_slices(tmp_path):
     for store, signal in zip((first, second), old, strict=True):
         assert not (store.storage.wake_handled_dir / (signal.wake_signal_id + ".json")).exists()
         assert not (store.storage.wake_handled_dir / (signal.wake_signal_id + ".json.lock")).exists()
-    # 4fde6fba7 起每份 handled 的 .lock 随正文退休：2 份正文 + 2 把空锁。
-    assert _count(rows, "deleted_items") == 4
+    from agent_py_agent.agent.user_space import kept_files
+
+    # kept_files 模式下 handled 存在 runtime.db，无独立 .lock 文件（2 项）；旧磁盘模式为 2 正文 + 2 空锁（4 项）。
+    expected = 2 if kept_files.active_dir(first.storage.wake_handled_dir) is not None else 4
+    assert _count(rows, "deleted_items") == expected
     assert all(row["items"] <= 1 for row in rows)
 
 
@@ -457,45 +492,51 @@ def test_unreadable_old_handled_is_kept_with_owner_relative_error(tmp_path):
 # LLM: 外部文件不能因owner内的链接而获得退休授权；保留链接与目标原字节。
 # 函数用途: 验证handled链接保护。
 def test_symlink_handled_is_never_followed_or_unlinked(tmp_path):
-    home, store = _owner(tmp_path)
-    signal = _signal(store, key="")
-    handled = store.storage.wake_handled_dir / (signal.wake_signal_id + ".json")
-    original = handled.read_bytes()
-    external = tmp_path / "external.json"
-    handled.rename(external)
-    handled.symlink_to(external)
-    _drain(home, time.time() + 366 * DAY)
-    assert handled.is_symlink() and external.read_bytes() == original
+    from agent_py_agent.agent.user_space import kept_files
+
+    with kept_files.writable_process_scope(False):
+        home, store = _owner(tmp_path)
+        signal = _signal(store, key="")
+        handled = store.storage.wake_handled_dir / (signal.wake_signal_id + ".json")
+        original = handled.read_bytes()
+        external = tmp_path / "external.json"
+        handled.rename(external)
+        handled.symlink_to(external)
+        _drain(home, time.time() + 366 * DAY)
+        assert handled.is_symlink() and external.read_bytes() == original
 
 
 # LLM: 只注入精确的nlink=2元数据来验证防护分支；本环境真实os.link建fixture已返回EPERM，不宣称实机硬链接验收。
 # 函数用途: 验证多链接普通文件被保护且不触发写门、读取或释放计量。
 def test_multilink_metadata_is_protected_without_commit(tmp_path, monkeypatch):
-    home, store = _owner(tmp_path)
-    signal = _signal(store, key="")
-    path = store.storage.wake_handled_dir / (signal.wake_signal_id + ".json")
-    original, snapshot, commits = os.lstat, path.read_bytes(), []
+    from agent_py_agent.agent.user_space import kept_files
 
-    def lstat(candidate, *args, **kwargs):
-        info = original(candidate, *args, **kwargs)
-        if candidate == path:
-            values = list(info)
-            values[3] = 2
-            return os.stat_result(values)
-        return info
+    with kept_files.writable_process_scope(False):
+        home, store = _owner(tmp_path)
+        signal = _signal(store, key="")
+        path = store.storage.wake_handled_dir / (signal.wake_signal_id + ".json")
+        original, snapshot, commits = os.lstat, path.read_bytes(), []
 
-    def commit(operation):
-        commits.append(True)
-        return operation()
+        def lstat(candidate, *args, **kwargs):
+            info = original(candidate, *args, **kwargs)
+            if candidate == path:
+                values = list(info)
+                values[3] = 2
+                return os.stat_result(values)
+            return info
 
-    monkeypatch.setattr(os, "lstat", lstat)
-    rows = _drain(home, time.time() + 366 * DAY, commit=commit)
-    assert _count(rows, "protected", "unsafe_path") == 1
-    assert _count(rows, "deleted_items") == _count(rows, "freed_bytes") == 0
-    # 同lane新增GC会读取其它正常线程元数据；坏目标仍未读，不能把全局读取预算再断言为零。
-    assert all(row['bytes'] <= 8 * 1024 * 1024 for row in rows)
-    assert commits == [] and path.read_bytes() == snapshot
-    assert original(path).st_nlink == 1
+        def commit(operation):
+            commits.append(True)
+            return operation()
+
+        monkeypatch.setattr(os, "lstat", lstat)
+        rows = _drain(home, time.time() + 366 * DAY, commit=commit)
+        assert _count(rows, "protected", "unsafe_path") == 1
+        assert _count(rows, "deleted_items") == _count(rows, "freed_bytes") == 0
+        # 同lane新增GC会读取其它正常线程元数据；坏目标仍未读，不能把全局读取预算再断言为零。
+        assert all(row['bytes'] <= 8 * 1024 * 1024 for row in rows)
+        assert commits == [] and path.read_bytes() == snapshot
+        assert original(path).st_nlink == 1
 
 
 # LLM: 冻结入口只收一个request，源码不能调用会迁移的writer或递归扫描来偷偷扩范围。
@@ -518,6 +559,7 @@ def test_guidance_unlink_failure_preserves_journal_retry(tmp_path, monkeypatch):
     _retired(home, store)
     original, failed = Path.unlink, []
     original_kept_remove = kept_files.remove
+    original_kept_delete_cas = kept_files.delete_row_cas
 
     def fail_once(path, *args, **kwargs):
         if path == receipt and not failed:
@@ -531,8 +573,15 @@ def test_guidance_unlink_failure_preserves_journal_retry(tmp_path, monkeypatch):
             raise OSError("simulated guidance receipt failure")
         return original_kept_remove(path, *args, **kwargs)
 
+    def kept_delete_cas_fail_once(path, *args, **kwargs):
+        if Path(path) == receipt and not failed:
+            failed.append(True)
+            raise OSError("simulated guidance receipt failure")
+        return original_kept_delete_cas(path, *args, **kwargs)
+
     monkeypatch.setattr(Path, "unlink", fail_once)
     monkeypatch.setattr(kept_files, "remove", kept_fail_once)
+    monkeypatch.setattr(kept_files, "delete_row_cas", kept_delete_cas_fail_once)
     cursor = None
     for _ in range(32):
         row = maintain_conversation_ledgers_lane(_request(home, now=time.time() + 31 * DAY, cursor=cursor))

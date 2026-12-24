@@ -1549,6 +1549,7 @@ def test_r5_multiple_hot_sources_pending_finishes_without_reparsing(tmp_path, mo
     from agent_py_agent.agent.memory_store import reference_pins
 
     home, _, first, target, _ = _r5_hot_thread(tmp_path, monkeypatch, sizes[0])
+    (home.owner_home_dir / "conversations" / "threads").mkdir(parents=True, exist_ok=True)
     second = first.with_name("u.json")
     second.write_text(json.dumps({"thread_id": "u", "summary": "s" * (sizes[1] * 1024)}))
     _freeze_pin_file_stat(monkeypatch, second)

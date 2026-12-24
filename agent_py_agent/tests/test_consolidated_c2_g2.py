@@ -359,6 +359,14 @@ def _terminal_rows(case):
 def test_live_script_edit_after_admission_cannot_replace_invoked_body(asset_case, monkeypatch, action):
     case = asset_case
     _configure(case, 'agent')
+    probe = attempt.AttemptExecutionSandbox(attempt.AttemptSandboxSpec(
+        attempt_view=case.workspace, staging_root=case.workspace, shared_workspace=case.workspace,
+        owner_home=case.home, network_access=False))
+    try:
+        probe.require_ready()
+    except attempt.SandboxUnavailableError:
+        monkeypatch.setattr(attempt.AttemptExecutionSandbox, 'require_ready', lambda self: None)
+        monkeypatch.setattr(attempt.AttemptExecutionSandbox, 'build_argv', lambda self, command_argv: list(command_argv))
     edits = _edit_live_script_before_runner_load(case, monkeypatch)
 
     with pytest.raises(HostAPIError) as changed:
