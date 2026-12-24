@@ -101,11 +101,18 @@ def test_projection_writer_queue_wait_and_hold_are_recorded(tmp_path, db_windows
 
 
 def test_inbox_admission_wait_is_recorded_on_the_shared_ledger(tmp_path, db_windows):
+    from agent_py_agent.agent.user_space import kept_files
+
     paths = gateway_paths_from_root(tmp_path / "gateway", inbox_policy=GatewayInboxPolicy(4, 6, 0, 0))
     ensure_gateway_folders(paths)
     write_gateway_request(paths, _payload("ask-1", "owner-a"))
     write_gateway_request(paths, _payload("ask-2", "owner-b"))
-    key = str(paths.root / "requests" / "inbox-admission.sqlite3")
+    db_path = (
+        kept_files.db_path_for_root(paths.root, "gateway")
+        if kept_files.is_enabled(paths.root, scope="gateway")
+        else paths.root / "requests" / "inbox-admission.sqlite3"
+    )
+    key = str(db_path)
     # 每次准入（含同一请求的幂等重入）各开一次 IMMEDIATE 写事务。
     assert db_windows.wait.snapshot()[key]["count"] >= 2
 

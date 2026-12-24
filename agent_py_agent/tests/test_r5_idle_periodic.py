@@ -109,7 +109,7 @@ def _queue_samples(patch, paths, clock, measure):
 
 
 def _minute(root, patch, size, scale):
-    paths = NS(inbox=root / "pending", processing=root / "processing")
+    paths = NS(root=root, inbox=root / "pending", processing=root / "processing")
     for directory in (paths.inbox, paths.processing):
         directory.mkdir(parents=True)
         for index in range(64 * scale):
@@ -214,7 +214,7 @@ def test_clock_changes_and_repeated_reschedules_never_leave_tombstones(monkeypat
 
 @pytest.mark.parametrize("queue", ["pending", "processing"])
 def test_census_resumes_and_applies_live_hints(tmp_path, queue):
-    paths = NS(inbox=tmp_path / "pending", processing=tmp_path / "processing")
+    paths = NS(root=tmp_path, inbox=tmp_path / "pending", processing=tmp_path / "processing")
     paths.inbox.mkdir()
     paths.processing.mkdir()
     parent = tmp_path / queue
