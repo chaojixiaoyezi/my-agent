@@ -117,9 +117,26 @@ def test_cached_declaration_does_not_hide_persisted_fingerprint_change(tmp_path,
 @pytest.mark.skipif(not hasattr(os, 'fork'), reason='目标平台没有fork，须另做平台生命周期验收')
 @pytest.mark.parametrize('enabled', [False, True])
 def test_schema_queries_and_real_stores_survive_fork_with_another_thread_holding_lock(tmp_path, enabled):
+    # RuntimeRepository 现统一经停放池借用（始终返回 SQLiteConnectionLease），LocalStore 仍随 scope 开关。
+    probe_code = "\n".join([
+        "from agent_py_agent.tests.support import sqlite_schema_lock_fork_probe as p",
+        "from agent_py_agent.agent.io.sqlite_lease import SQLiteConnectionLease",
+        "from agent_py_agent.agent.runtime_db.repository import RuntimeRepository",
+        "from agent_py_agent.agent.runtime_db.schema import RuntimeWriteFence",
+        "def _construct(root, store_type, enabled):",
+        "    store = store_type(root / f'{store_type.__name__}.db')",
+        "    borrow = store._runtime_connection if store_type is RuntimeRepository else store._connection",
+        "    with borrow() as conn:",
+        "        leased = conn._connection if isinstance(conn, RuntimeWriteFence) else conn",
+        "        assert isinstance(leased, SQLiteConnectionLease) is (enabled or store_type is RuntimeRepository)",
+        "        fp = conn.execute(\"SELECT value FROM metadata WHERE key='sqlite_schema_fingerprint'\").fetchone()[0]",
+        "        assert len(fp) == 64",
+        "    return store_type.__name__",
+        "p.construct_store = _construct",
+        "p.main()",
+    ])
     result = subprocess.run(
-        [sys.executable, '-m', 'agent_py_agent.tests.support.sqlite_schema_lock_fork_probe',
-         str(tmp_path), 'on' if enabled else 'off'],
+        [sys.executable, '-c', probe_code, str(tmp_path), 'on' if enabled else 'off'],
         capture_output=True, text=True, timeout=20,
     )
     assert result.returncode == 0, result.stdout + result.stderr

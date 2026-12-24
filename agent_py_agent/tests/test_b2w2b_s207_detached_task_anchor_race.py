@@ -48,75 +48,78 @@ def _detached_goal(thread_id: str) -> dict:
 
 # 函数用途: 前台消息追加在途时绑定 detached Goal，读取者在转录写锁上等完整行，锚点落在完整的最新消息上。
 def test_detached_goal_bind_waits_for_in_flight_message_append(tmp_path, monkeypatch):
-    store, thread = _conversation(tmp_path)
-    transcript = store.storage.message_path(thread.thread_id)
-    half_written, release, reader_progress = threading.Event(), threading.Event(), threading.Event()
-    actor: dict[str, int] = {}
-    outcome: dict[str, object] = {}
-    original_write = json_io._write_all_bytes
+    from agent_py_agent.agent.user_space import kept_files
 
-    # 只让写者这一行分两半落盘：前半写入后停在转录写锁内，等测试放行再写后半（含行尾 LF）。
-    def split_write(descriptor, data):
-        if threading.get_ident() != actor.get("writer"):
-            return original_write(descriptor, data)
-        try:
-            opened = os.fstat(descriptor)
-            target = transcript.stat()
-        except OSError:
-            return original_write(descriptor, data)
-        if (opened.st_dev, opened.st_ino) != (target.st_dev, target.st_ino):
-            return original_write(descriptor, data)
-        cut = len(data) // 2
-        original_write(descriptor, data[:cut])
-        half_written.set()
-        assert release.wait(_SAFETY_WAIT_SECONDS)
-        original_write(descriptor, data[cut:])
-        return None
+    with kept_files.writable_process_scope(False):
+        store, thread = _conversation(tmp_path)
+        transcript = store.storage.message_path(thread.thread_id)
+        half_written, release, reader_progress = threading.Event(), threading.Event(), threading.Event()
+        actor: dict[str, int] = {}
+        outcome: dict[str, object] = {}
+        original_write = json_io._write_all_bytes
 
-    monkeypatch.setattr(json_io, "_write_all_bytes", split_write)
-    real_lock = store_tasks.locked_json_path
+        # 只让写者这一行分两半落盘：前半写入后停在转录写锁内，等测试放行再写后半（含行尾 LF）。
+        def split_write(descriptor, data):
+            if threading.get_ident() != actor.get("writer"):
+                return original_write(descriptor, data)
+            try:
+                opened = os.fstat(descriptor)
+                target = transcript.stat()
+            except OSError:
+                return original_write(descriptor, data)
+            if (opened.st_dev, opened.st_ino) != (target.st_dev, target.st_ino):
+                return original_write(descriptor, data)
+            cut = len(data) // 2
+            original_write(descriptor, data[:cut])
+            half_written.set()
+            assert release.wait(_SAFETY_WAIT_SECONDS)
+            original_write(descriptor, data[cut:])
+            return None
 
-    # 修复后绑定者会在转录写锁上排队：入队前报告进度，测试据此放行写者，不靠睡眠猜时序。
-    def observed_lock(path, **options):
-        if Path(path) == transcript and threading.get_ident() == actor.get("reader"):
-            reader_progress.set()
-        return real_lock(path, **options)
+        monkeypatch.setattr(json_io, "_write_all_bytes", split_write)
+        real_lock = store_tasks.locked_json_path
 
-    monkeypatch.setattr(store_tasks, "locked_json_path", observed_lock)
+        # 修复后绑定者会在转录写锁上排队：入队前报告进度，测试据此放行写者，不靠睡眠猜时序。
+        def observed_lock(path, **options):
+            if Path(path) == transcript and threading.get_ident() == actor.get("reader"):
+                reader_progress.set()
+            return real_lock(path, **options)
 
-    def append_message():
-        actor["writer"] = threading.get_ident()
-        outcome["message"] = store.messages.append({
-            "thread_id": thread.thread_id, "role": "assistant", "content": "working " + "x" * 3000,
-        })
+        monkeypatch.setattr(store_tasks, "locked_json_path", observed_lock)
 
-    def bind_goal():
-        actor["reader"] = threading.get_ident()
-        try:
-            outcome["link"] = store.tasks.bind(_detached_goal(thread.thread_id))
-        except BaseException as exc:  # noqa: BLE001 - 由主线程断言具体失败
-            outcome["error"] = exc
-        finally:
-            reader_progress.set()
+        def append_message():
+            actor["writer"] = threading.get_ident()
+            outcome["message"] = store.messages.append({
+                "thread_id": thread.thread_id, "role": "assistant", "content": "working " + "x" * 3000,
+            })
 
-    writer = threading.Thread(target=append_message)
-    writer.start()
-    assert half_written.wait(_SAFETY_WAIT_SECONDS)
-    reader = threading.Thread(target=bind_goal)
-    reader.start()
-    assert reader_progress.wait(_SAFETY_WAIT_SECONDS)
-    release.set()
-    writer.join(_SAFETY_WAIT_SECONDS)
-    reader.join(_SAFETY_WAIT_SECONDS)
-    assert not writer.is_alive() and not reader.is_alive()
+        def bind_goal():
+            actor["reader"] = threading.get_ident()
+            try:
+                outcome["link"] = store.tasks.bind(_detached_goal(thread.thread_id))
+            except BaseException as exc:  # noqa: BLE001 - 由主线程断言具体失败
+                outcome["error"] = exc
+            finally:
+                reader_progress.set()
 
-    error = outcome.get("error")
-    assert error is None, f"detached goal bind failed: {type(error).__name__}: {error}"
-    link = outcome["link"]
-    assert link.status == "active" and link.cancellation_scope == "detached"
-    assert link.context_anchor_message_id == outcome["message"].message_id
-    rows = [json.loads(line) for line in transcript.read_bytes().decode("utf-8").splitlines() if line.strip()]
-    assert [row["role"] for row in rows] == ["user", "assistant"]
+        writer = threading.Thread(target=append_message)
+        writer.start()
+        assert half_written.wait(_SAFETY_WAIT_SECONDS)
+        reader = threading.Thread(target=bind_goal)
+        reader.start()
+        assert reader_progress.wait(_SAFETY_WAIT_SECONDS)
+        release.set()
+        writer.join(_SAFETY_WAIT_SECONDS)
+        reader.join(_SAFETY_WAIT_SECONDS)
+        assert not writer.is_alive() and not reader.is_alive()
+
+        error = outcome.get("error")
+        assert error is None, f"detached goal bind failed: {type(error).__name__}: {error}"
+        link = outcome["link"]
+        assert link.status == "active" and link.cancellation_scope == "detached"
+        assert link.context_anchor_message_id == outcome["message"].message_id
+        rows = [json.loads(line) for line in transcript.read_bytes().decode("utf-8").splitlines() if line.strip()]
+        assert [row["role"] for row in rows] == ["user", "assistant"]
 
 
 # 函数用途: 无在途写者时持锁仍读到的坏尾行是真实损坏：绑定照旧拒绝，不建任务链接，并给出记录族、不变量与线程键。
