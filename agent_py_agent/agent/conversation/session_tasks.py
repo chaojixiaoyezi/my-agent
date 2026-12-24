@@ -861,9 +861,9 @@ class SessionTaskStore:
 
             options = {} if deadline is None else {"deadline": deadline}
             saved = update_json_file_atomic(path, prepare, require_existing=True, **options)
-            if after_write is not None:
-                after_write(saved)
-            return saved
+        if after_write is not None:
+            after_write(saved)
+        return saved
 
     def _update_task_if_present(self, task_id, updater) -> SessionTask | None:
         try:
