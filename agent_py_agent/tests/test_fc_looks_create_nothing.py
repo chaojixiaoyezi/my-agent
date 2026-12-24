@@ -15,9 +15,11 @@ import pytest
 
 from agent_py_agent.agent.conversation import ConversationStore
 from agent_py_agent.agent.conversation.session_tasks import SessionTask
+from agent_py_agent.agent.gateway_parts import http_handlers
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.io import readonly_sqlite
 from agent_py_agent.agent.runtime_db.schema import park_runtime_connections
+from agent_py_agent.agent.runtime_errors import runtime_error_report
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.kept_file_families import FAMILIES
 
@@ -283,6 +285,20 @@ def test_work_is_repeated_only_once_also_when_nested():
     with pytest.raises(readonly_sqlite.ProjectionReadUnavailableError):
         kept_files.look(question)
     assert len(tried) == 2
+
+
+# 库正忙着没读成，和会话绑定对不对是两回事：窗口收到前一种会安静地再问，收到后一种会停掉后台进程的显示。
+@pytest.mark.parametrize("reason, retryable, told", [
+    ("projection_generation_changed", True, ("unavailable", "projection_transient")),
+    ("projection_path_unverified", False, ("invalid", "binding_invalid")),
+])
+def test_a_page_that_could_not_be_read_does_not_deny_the_binding(reason, retryable, told):
+    error = readonly_sqlite.ProjectionReadUnavailableError("no", reason=reason, retryable=retryable)
+    for given in (error, runtime_error_report(error, context="conversation.bindings.read")):
+        kind = http_handlers._gateway_notice_failure_kind(given, "binding_invalid")
+        page = http_handlers._empty_gateway_notice_response(0, 0, binding_state="invalid", failure_kind=kind)
+        assert (page["binding_state"], page["failure_kind"]) == told
+        assert page["ok"] is False
 
 
 def test_a_look_keeps_a_refusal(tmp_path, monkeypatch):
