@@ -23,6 +23,7 @@ from agent_py_agent.agent.gateway_parts.io import (
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.queue_service import claim_request
 from agent_py_agent.agent.gateway_parts.request_client import GatewayAskParams, submit_gateway_ask
+from agent_py_agent.agent.user_space import kept_files
 
 fcntl = pytest.importorskip("fcntl")
 
@@ -45,18 +46,19 @@ def _failed_terminal(paths):
 
 
 def test_terminal_commit_preserves_old_lock_inode(tmp_path):
-    paths = gateway_paths_from_root(tmp_path / "gateway")
-    recovery._ensure_recovery_dirs(paths)
-    request_id, claim, terminal = _failed_terminal(paths)
-    with gateway_turn_transition(paths, request_id):
-        pass
-    lock = _transition_lock(paths, request_id)
-    original = lock.stat()
-    with gateway_turn_transition(paths, request_id):
-        canonical = recovery._commit_gateway_terminal_request(paths, claim.path, paths.failed, request_id, terminal)
+    with kept_files.writable_process_scope(False):
+        paths = gateway_paths_from_root(tmp_path / "gateway")
+        recovery._ensure_recovery_dirs(paths)
+        request_id, claim, terminal = _failed_terminal(paths)
+        with gateway_turn_transition(paths, request_id):
+            pass
+        lock = _transition_lock(paths, request_id)
+        original = lock.stat()
+        with gateway_turn_transition(paths, request_id):
+            canonical = recovery._commit_gateway_terminal_request(paths, claim.path, paths.failed, request_id, terminal)
+            assert os.path.samestat(lock.stat(), original)
+        assert canonical.is_file()
         assert os.path.samestat(lock.stat(), original)
-    assert canonical.is_file()
-    assert os.path.samestat(lock.stat(), original)
 
 
 def test_existing_turn_probe_never_creates_lock(tmp_path):
@@ -87,27 +89,28 @@ with open(sys.argv[1], "ab+", buffering=0) as handle:
 
 
 def test_legacy_waiter_keeps_cross_process_mutual_exclusion(tmp_path):
-    paths = gateway_paths_from_root(tmp_path / "gateway")
-    recovery._ensure_recovery_dirs(paths)
-    request_id, claim, terminal = _failed_terminal(paths)
-    with gateway_turn_transition(paths, request_id):
-        pass
-    lock = _transition_lock(paths, request_id)
-    original = lock.stat()
-    with gateway_turn_transition(paths, request_id):
-        child = subprocess.Popen([sys.executable, "-c", _CHILD, str(lock)], stdout=subprocess.PIPE, text=True)
-        try:
-            assert child.stdout.readline().strip() == "opened"
-            recovery._commit_gateway_terminal_request(paths, claim.path, paths.failed, request_id, terminal)
-            assert os.path.samestat(lock.stat(), original)
-            assert child.poll() is None
-        except BaseException:
-            child.kill()
-            child.communicate(timeout=10)
-            raise
-    out, _ = child.communicate(timeout=10)
-    assert child.returncode == 0
-    assert int(out.strip()) == original.st_ino
+    with kept_files.writable_process_scope(False):
+        paths = gateway_paths_from_root(tmp_path / "gateway")
+        recovery._ensure_recovery_dirs(paths)
+        request_id, claim, terminal = _failed_terminal(paths)
+        with gateway_turn_transition(paths, request_id):
+            pass
+        lock = _transition_lock(paths, request_id)
+        original = lock.stat()
+        with gateway_turn_transition(paths, request_id):
+            child = subprocess.Popen([sys.executable, "-c", _CHILD, str(lock)], stdout=subprocess.PIPE, text=True)
+            try:
+                assert child.stdout.readline().strip() == "opened"
+                recovery._commit_gateway_terminal_request(paths, claim.path, paths.failed, request_id, terminal)
+                assert os.path.samestat(lock.stat(), original)
+                assert child.poll() is None
+            except BaseException:
+                child.kill()
+                child.communicate(timeout=10)
+                raise
+        out, _ = child.communicate(timeout=10)
+        assert child.returncode == 0
+        assert int(out.strip()) == original.st_ino
 
 
 def test_snapshot_uses_atomic_data_without_creating_a_lock_and_rejects_links(tmp_path):

@@ -30,79 +30,83 @@ from agent_py_agent.tests.test_opus60_0b_admission import gateway as gateway
 
 
 def test_published_claim_does_not_wait_for_legacy_discovery(gateway, admission, monkeypatch, tmp_path, product_clock):
-    paths = gateway.paths
-    now = time.time()
-    _enqueue(paths, _ask("published", now))
-    stale_payload = _ask("stale", now - 5, owner="owner-s", session="stale")
-    stale_path = _enqueue(paths, stale_payload)
-    stale_path.write_text(json.dumps(dict(stale_payload, prompt="new file revision")), encoding="utf-8")
-    legacy = paths.inbox / "legacy.json"
-    legacy.write_text(json.dumps(_ask("legacy", now - 10, owner="owner-l", session="legacy")), encoding="utf-8")
+    from agent_py_agent.agent.user_space import kept_files
 
-    gate = worker.GatewayInboxScanGate()
-    gate.ready_reconcile_in_background = True
-    stale_hints = []
-    gate.note_ready_stale = stale_hints.append
-    entered, resume = Event(), Event()
-    original_page = request_ready_index.directory_page
-    maintenance_thread = None
+    kept_files.export_all(gateway.paths.root, scope="gateway")
+    with kept_files.writable_process_scope(False):
+        paths = gateway.paths
+        now = time.time()
+        _enqueue(paths, _ask("published", now))
+        stale_payload = _ask("stale", now - 5, owner="owner-s", session="stale")
+        stale_path = _enqueue(paths, stale_payload)
+        stale_path.write_text(json.dumps(dict(stale_payload, prompt="new file revision")), encoding="utf-8")
+        legacy = paths.inbox / "legacy.json"
+        legacy.write_text(json.dumps(_ask("legacy", now - 10, owner="owner-l", session="legacy")), encoding="utf-8")
 
-    def discover_legacy():
-        nonlocal maintenance_thread
-        maintenance_thread = current_thread()
-        return request_ready_index.reconcile_ready_slice(paths.inbox)
+        gate = worker.GatewayInboxScanGate()
+        gate.ready_reconcile_in_background = True
+        stale_hints = []
+        gate.note_ready_stale = stale_hints.append
+        entered, resume = Event(), Event()
+        original_page = request_ready_index.directory_page
+        maintenance_thread = None
 
-    def held_directory_page(directory, cookie, *, limit):
-        # 只阻塞后台发现，保留派发线程自身有界的原件补核。
-        if directory == paths.inbox and current_thread() is maintenance_thread:
-            entered.set()
-            resume.wait()
-        return original_page(directory, cookie, limit=limit)
+        def discover_legacy():
+            nonlocal maintenance_thread
+            maintenance_thread = current_thread()
+            return request_ready_index.reconcile_ready_slice(paths.inbox)
 
-    monkeypatch.setattr(request_ready_index, "directory_page", held_directory_page)
-    claims = []
-    limits = worker.AdmissionLimits(user_inflight=1, global_inflight=5)
+        def held_directory_page(directory, cookie, *, limit):
+            # 只阻塞后台发现，保留派发线程自身有界的原件补核。
+            if directory == paths.inbox and current_thread() is maintenance_thread:
+                entered.set()
+                resume.wait()
+            return original_page(directory, cookie, limit=limit)
 
-    def dispatch():
-        return worker.dispatch_pending_requests(paths, limits, lambda claim, *_: claims.append(claim), scan_gate=gate)
+        monkeypatch.setattr(request_ready_index, "directory_page", held_directory_page)
+        claims = []
+        limits = worker.AdmissionLimits(user_inflight=1, global_inflight=5)
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        background = pool.submit(discover_legacy)
-        try:
-            entered.wait()
-            first = pool.submit(dispatch)
-            claimed_before_discovery = first.result()
-            assert claimed_before_discovery == len(claims)
-            assert not background.done()
-            assert "published" in {claim.request_id for claim in claims}
-            assert stale_hints == [("stale.json",)]
-        finally:
-            resume.set()
-            background.result()
+        def dispatch():
+            return worker.dispatch_pending_requests(paths, limits, lambda claim, *_: claims.append(claim), scan_gate=gate)
 
-    gate.mark_ready_index_changed()
-    claimed_after_discovery = dispatch()
-    assert claimed_after_discovery == 3 - claimed_before_discovery
-    assert sorted(claim.request_id for claim in claims) == ["legacy", "published", "stale"]
-    stale = next(claim for claim in claims if claim.request_id == "stale")
-    assert read_json_file(stale.path)["prompt"] == "new file revision"
-    # 旧目录游标可能要先读完原页，再从新目录版本开始。
-    later = paths.inbox / "after-sweep.json"
-    later.write_text(json.dumps(_ask("after-sweep", now, owner="owner-later", session="later")), encoding="utf-8")
-    for _ in range(3):
-        if worker.dispatch_pending_requests(paths, limits, lambda claim, *_: claims.append(claim)):
-            break
-    else:
-        pytest.fail("legacy request inserted after the sweep never became claimable")
-    assert claims[-1].request_id == "after-sweep"
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            background = pool.submit(discover_legacy)
+            try:
+                entered.wait()
+                first = pool.submit(dispatch)
+                claimed_before_discovery = first.result()
+                assert claimed_before_discovery == len(claims)
+                assert not background.done()
+                assert "published" in {claim.request_id for claim in claims}
+                assert stale_hints == [("stale.json",)]
+            finally:
+                resume.set()
+                background.result()
 
-    # 一次性调用从无目录游标的冷根发现旧裸文件。
-    direct_paths = gateway_paths_from_root(tmp_path / "one-shot-gateway")
-    worker.ensure_gateway_folders(direct_paths)
-    direct = direct_paths.inbox / "one-shot.json"
-    direct.write_text(json.dumps(_ask("one-shot", now, owner="owner-once", session="once")), encoding="utf-8")
-    assert worker.dispatch_pending_requests(direct_paths, limits, lambda claim, *_: claims.append(claim)) == 1
-    assert claims[-1].request_id == "one-shot"
+        gate.mark_ready_index_changed()
+        claimed_after_discovery = dispatch()
+        assert claimed_after_discovery == 3 - claimed_before_discovery
+        assert sorted(claim.request_id for claim in claims) == ["legacy", "published", "stale"]
+        stale = next(claim for claim in claims if claim.request_id == "stale")
+        assert read_json_file(stale.path)["prompt"] == "new file revision"
+        # 旧目录游标可能要先读完原页，再从新目录版本开始。
+        later = paths.inbox / "after-sweep.json"
+        later.write_text(json.dumps(_ask("after-sweep", now, owner="owner-later", session="later")), encoding="utf-8")
+        for _ in range(3):
+            if worker.dispatch_pending_requests(paths, limits, lambda claim, *_: claims.append(claim)):
+                break
+        else:
+            pytest.fail("legacy request inserted after the sweep never became claimable")
+        assert claims[-1].request_id == "after-sweep"
+
+        # 一次性调用从无目录游标的冷根发现旧裸文件。
+        direct_paths = gateway_paths_from_root(tmp_path / "one-shot-gateway")
+        worker.ensure_gateway_folders(direct_paths)
+        direct = direct_paths.inbox / "one-shot.json"
+        direct.write_text(json.dumps(_ask("one-shot", now, owner="owner-once", session="once")), encoding="utf-8")
+        assert worker.dispatch_pending_requests(direct_paths, limits, lambda claim, *_: claims.append(claim)) == 1
+        assert claims[-1].request_id == "one-shot"
 
 
 @pytest.mark.parametrize("deferred", ["history", "history_failure", "projection"])

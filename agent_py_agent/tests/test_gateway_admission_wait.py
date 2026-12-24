@@ -187,17 +187,20 @@ def test_admission_wait_survives_many_throttled_rounds(tmp_path, fresh_admission
 
 
 def test_deferred_retry_requests_also_get_wait_signal(tmp_path, fresh_admission) -> None:
-    paths = _paths(tmp_path)
-    path = _enqueue(paths, "req-deferred", "u-1")
-    payload = _payload(path)
-    payload["not_before_at"] = time.time() + 30
-    path.write_text(json.dumps(payload), encoding="utf-8")
+    from agent_py_agent.agent.user_space import kept_files
 
-    rw.dispatch_pending_requests(paths, _limits(), lambda p, u, c: None)
+    with kept_files.writable_process_scope(False):
+        paths = _paths(tmp_path)
+        path = _enqueue(paths, "req-deferred", "u-1")
+        payload = _payload(path)
+        payload["not_before_at"] = time.time() + 30
+        path.write_text(json.dumps(payload), encoding="utf-8")
 
-    updated = _payload(path)
-    assert updated["admission_wait_reason"] == "retry_backoff"
-    assert updated["admission_wait_at"] > 0
+        rw.dispatch_pending_requests(paths, _limits(), lambda p, u, c: None)
+
+        updated = _payload(path)
+        assert updated["admission_wait_reason"] == "retry_backoff"
+        assert updated["admission_wait_at"] > 0
 
 
 def test_claimed_request_gets_no_admission_wait_fields(tmp_path, fresh_admission) -> None:
