@@ -433,19 +433,23 @@ def execute_model_profile_operation(
     return {**result, "added_models": added} if operation == "add_models" else result
 
 
+def _model_menu_sources(home):
+    return public_shared_profiles(home), initial_profile_key(home)
+
+
 # LLM: 列表可能沿原线程选择懒物化；C复用原非阻塞模式，不能把展示误当无副作用。
 # LLM: 列表只含私有及显式共享公开字段；选择编号、版本与保存时间取同一原线程快照，不能拼接不同版本。
 # 函数用途: 为菜单和只读自我目录说明会话、默认、共享及来源完整性，不显示其它用户私有模型。
 def _model_selection_projection(
     agent: object, data: dict, thread_id: str, *, blocking: bool = True, read_only: bool = False,
+    menu_sources=_model_menu_sources,
 ) -> dict:
     from ..contracts.owner_access import is_permission_admin
 
     result = public_model_profiles(data, agent.config)
     result["inventory_status"] = {"private": "complete", "shared": "complete"}
     try:
-        shared = public_shared_profiles(agent.home_paths)
-        initial = initial_profile_key(agent.home_paths)
+        shared, initial = menu_sources(agent.home_paths)
     except (ModelProfileError, OSError) as exc:
         from .thread_setting_write import raise_if_setting_busy
 

@@ -570,11 +570,24 @@ class _StatusRequestCounts(ReadView):
         entry.notify_published()
 
     def stamp(self):
+        folders = (self.paths.inbox, self.paths.processing)
+        refs = tuple(kept_files.active_dir(folder) for folder in folders)
+        # 同一次状态页采样的一对已迁移目录；同库同一 SELECT，不把版本或连接留到页后复查。
+        if all(ref is not None and ref[0] == self.paths.root and ref[1].scope == "gateway" for ref in refs):
+            names = tuple(ref[1].name for ref in refs)
+            with kept_files.read_connection(self.paths.root, scope="gateway") as conn:
+                versions = dict(conn.execute(
+                    "SELECT family,changes FROM kept_families WHERE enabled=1 AND family IN (?,?)", names,
+                ))
+            if all(name in versions for name in names):
+                return tuple(("kept", int(versions[name])) for name in names)
         marks = []
-        for folder in (self.paths.inbox, self.paths.processing):
-            if kept_files.active_dir(folder) is not None:
-                marks.append(("kept", kept_files.change_token(folder)))
-                continue
+        for folder, ref in zip(folders, refs, strict=True):
+            if ref is not None:
+                token = kept_files.change_token(folder)
+                if token is not None:
+                    marks.append(("kept", token))
+                    continue
             try:
                 info = folder.stat()
             except OSError:
@@ -611,10 +624,18 @@ class _StatusRequestCounts(ReadView):
                     self._last_complete = {k: data[k] for k in ("pending", "processing")}
         return dict(self._last_complete or {}), coverage
 
+    def _build_from_stamp(self, build, stamp_fn, stamp):
+        # 计数页的前戳就是快照的前戳；读后的复查仍在 _page，且不跨等待共享。
+        if build == self.build and stamp_fn == self.stamp and isinstance(stamp, tuple):
+            return self._build_at(stamp)
+        return build()
+
     def build(self):
         if self._closed:
             return self._incomplete("unavailable")
-        before = self.stamp()
+        return self._build_at(self.stamp())
+
+    def _build_at(self, before):
         with self._lock:
             if self._closed:
                 return self._incomplete("unavailable")

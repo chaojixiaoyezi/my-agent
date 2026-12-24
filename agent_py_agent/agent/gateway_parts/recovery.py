@@ -2123,8 +2123,16 @@ def _terminal_marker_audit_stamps(paths, canonical: Path) -> tuple | None:
         return None
     files = (_terminal_projection_marker_path(paths, canonical.stem), folders[0] / canonical.name,
              folders[1] / canonical.name, gateway_response_path(paths, canonical.stem))
-    if kept_files.active_ref(canonical) is not None and kept_files.exists(canonical):
-        return tuple(projection_file_stamp(path) for path in (canonical, *files))
+    if kept_files.active_ref(canonical) is not None:
+        try:
+            info = kept_files.stat_file(canonical)
+        except FileNotFoundError as exc:
+            # 只有 stat_file 指名本条记录不存在时才走旧投影路径；库或父目录的读取错误原样上抛。
+            if exc.filename != str(canonical):
+                raise
+        else:
+            return (("kept", info.revision, info.st_size, info.st_mtime_ns),
+                    *(projection_file_stamp(path) for path in files))
     try:
         return tuple(tuple(_terminal_projection_file_stamp(path).values()) for path in files)
     except _TerminalStampUnavailable:

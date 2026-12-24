@@ -240,7 +240,10 @@ class AutomaticStorageUpgrade:
                 if not scan.unchanged(time.time()):
                     result = advance_owner_operation_created_index(owner, config, is_idle=is_idle)
                     self._report(owner, "runtime_index", result)
-                    if result.get("status") == "already_present":
+                    # 只复用这次确证“没有主库”的普通巡检；下一拍仍看原路径，创建后立即走原安装核验。
+                    absent = (result.get("reason") == "runtime_database_missing" and scan.valid
+                              and scan.stamps[scan.key[0]] is None)
+                    if result.get("status") == "already_present" or absent:
                         scan.remember()
                     elif proof and result.get("status") not in {"installed", "missing"}:
                         proof.valid = False

@@ -7,6 +7,7 @@ from ..settings.model_profiles import (
     model_profiles_path,
     read_model_profiles,
 )
+from ..settings.shared_model_catalog import public_status_model_menu
 from .status_publication import public_status_payload
 
 
@@ -19,7 +20,8 @@ def status_model_summary(server, *, trusted: bool = False) -> dict:
             return {**summary, "model_summary_error": "MODEL_SUMMARY_SOURCE_UNAVAILABLE"}
         data = read_model_profiles(model_profiles_path(host.home_paths))
         # 空线程编号不会物化会话选择；共享/初始默认和凭据可用性仍由原公开投影决定。
-        view = _model_selection_projection(host, data, "")
+        # FC_CUT_PLACES_loops：同一状态帧为标签重读共享目录；只让此展示帧用同一发布快照。
+        view = _model_selection_projection(host, data, "", menu_sources=public_status_model_menu)
         if view["inventory_status"]["shared"] != "complete":
             return {**summary, "model_summary_error": "MODEL_SUMMARY_CATALOG_UNAVAILABLE"}
         selected = next((row for row in view["profiles"] if row["id"] == view["selected"]), None)
