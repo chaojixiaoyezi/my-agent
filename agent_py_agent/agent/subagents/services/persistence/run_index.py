@@ -371,7 +371,7 @@ class SubagentRunIndex:
     def open(self):
         """打开索引，目录和库没有就建。create=False 构造的索引由服务在第一次用到子代理时调用：
         额度库把“有目录没索引”的项目算作没盘点过，所以目录跟库一起建，不提前留空目录。"""
-        self.workspace.mkdir(parents=True, exist_ok=True)
+        self.workspace.mkdir(mode=0o700, parents=True, exist_ok=True)
         opening = self._main_inode()
         try:
             with self.connect():
