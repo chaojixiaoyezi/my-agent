@@ -11,10 +11,25 @@ class _WakeSourceReadError(ValueError):
         self.error_type = str(report.get('error_type') or 'DataCorruptionError')
         self.transient = self.error_type in {'BlockingIOError', 'InterruptedError', 'TimeoutError'}
         path = report.get('path')
-        try:
-            stat = Path(path).stat() if path else None
-        except OSError:
-            stat = None
+        stat = None
+        if path:
+            from ..user_space import kept_files
+            p = Path(path)
+            if kept_files.active_ref(p) is not None:
+                try:
+                    st = kept_files.stat(p)
+                except FileNotFoundError:
+                    st = None
+                self.generation = (
+                    (path, 0, st.revision, st.st_size, st.st_mtime_ns, st.st_mtime_ns)
+                    if st is not None else (path,)
+                )
+                super().__init__('唤醒转换来源不可读')
+                return
+            try:
+                stat = p.stat()
+            except OSError:
+                stat = None
         # 仅持久化摘要，避免将本机路径或坏记录内容写入 RuntimeDB。
         self.generation = (
             (path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
