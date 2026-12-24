@@ -297,7 +297,8 @@ def _observe_stale_owner_epoch(binding, path, request_id, attempt_id, error):
                  "current_owner_epoch": error.current, "execution_attempt_id": attempt_id})
 
 
-def _archive_epoch_fenced(paths, path, folder, request_id, response, store, binding, attempt_id, lease_epoch):
+def _archive_epoch_fenced(paths, path, folder, request_id, response, store, binding, attempt_id, lease_epoch,
+                          capability_closeout=None):
     """复用原终态锁内writer及锁外投影；不嵌套原来的非重入 T 锁。"""
     expected = dict(expected_execution_attempt_id=attempt_id, expected_lease_epoch=lease_epoch,
         expected_lease_heartbeat_at=None, expected_request_status="", expected_turn_phase="",
@@ -306,9 +307,11 @@ def _archive_epoch_fenced(paths, path, folder, request_id, response, store, bind
         # 原scope在这里已经持T；开关在末提交点再读，不能缓存首次finish预检的值。
         if getattr(binding[2], "owner_epoch_fence_enabled", False):
             worker_owner_epoch.require_current(binding[0], binding[1])
-        archived, settled = recovery._terminalize_gateway_request_locked(paths, path, folder, request_id, store, response, expected)
-    recovery._complete_gateway_terminal_projection(paths, request_id, store, settled)
-    return queue_service.GatewayArchiveResult(queue_service.GatewayArchiveDisposition.COMMITTED, terminal_path=archived)
+        archived, settled = recovery._terminalize_gateway_request_locked(
+            paths, path, folder, request_id, store, response, expected, capability_closeout=capability_closeout)
+    settled = recovery._settle_terminal_inputs(paths, request_id, store, settled)
+    return queue_service.GatewayArchiveResult(queue_service.GatewayArchiveDisposition.COMMITTED, terminal_path=archived,
+                                              settlement_pending=not settled)
 
 
 @fast_frozen
@@ -3130,8 +3133,9 @@ def _retry_on_creation_guard_busy(operation):
 # 函数用途: 保存原结果和孩子申请清单，在原执行窗口内收口并核对确认。
 def _close_claimed_parent_capabilities(
     paths, processing_path, request_id, response, agent, attempt_id, lease_epoch, *,
-    allow_deferred=False,
+    allow_deferred=False, answer_on_disk=False,
 ):
+    """收口本轮孩子留下的能力申请。没有要收口的、原结果又已单独落盘时不改热记录，返回证明由终态一起写。"""
     manager = getattr(agent, "subagents", None)
     if manager is None or processing_path.parent != paths.processing:
         return
@@ -3214,8 +3218,6 @@ def _close_claimed_parent_capabilities(
                             if observed_children is not None:
                                 proof["selection_boundary"] = {"schema_version": "gateway_capability_selection.v1",
                                     "scope": recovery._capability_selection_scope(proof), "children": observed_children}
-                                if not observed_children:
-                                    proof.update(snapshot_pending=False, acknowledged=True)
                         else:
                             for snapshot_attempt in range(2):
                                 try:
@@ -3228,7 +3230,13 @@ def _close_claimed_parent_capabilities(
                                         continue
                                 except (DataCorruptionError, json.JSONDecodeError, TypeError, ValueError):
                                     break
+                        boundary = proof["selection_boundary"]
+                        if boundary is not None and not boundary["children"]:
+                            proof.update(snapshot_pending=False, acknowledged=True)
                         payload["capability_closeout"] = proof
+                        if answer_on_disk and proof["acknowledged"]:
+                            recovery._validated_capability_closeout(payload, owner_id=agent.home_paths.owner_id, paths=paths)
+                            return proof
                         # 这份原响应使窗口中崩溃也只能补终态，不能回到模型重跑。
                         write_json_file_atomic(processing_path, payload)
                     recovery._validated_capability_closeout(payload, owner_id=agent.home_paths.owner_id, paths=paths)
@@ -3439,7 +3447,7 @@ def _retain_and_publish_claimed_terminal(
             return publish()
         try:
             with io.gateway_terminal_cleanup_scope():
-                committed = publish(payload)
+                committed = publish(payload, answer_on_disk=True)
                 if terminal_closeout_intent.clear_committed_terminal_closeout(paths, payload, intent):
                     health_metrics.TERMINAL_CLOSEOUT.add("settled_in_scope")
                     return committed
@@ -3467,17 +3475,18 @@ def _terminal_owner_epoch_current(
 
 def _publish_claimed_gateway_terminal(
     paths, processing_path, request_id, response, conversation_store, execution_agent,
-    epoch_binding, expected_execution_attempt_id, expected_lease_epoch, payload=None,
+    epoch_binding, expected_execution_attempt_id, expected_lease_epoch, payload=None, *, answer_on_disk=False,
 ):
     if not _terminal_owner_epoch_current(paths, processing_path, request_id, expected_execution_attempt_id, epoch_binding):
         return
     if payload is None:
         payload = (read_json_file_report(processing_path).payload
                    or read_json_file_report(paths.terminal / f"{request_id}.json").payload)
-    _close_claimed_parent_capabilities(
+    capability_closeout = _close_claimed_parent_capabilities(
         paths, processing_path, request_id, response, execution_agent,
         expected_execution_attempt_id, expected_lease_epoch,
         allow_deferred=bool(expected_execution_attempt_id and expected_lease_epoch),
+        answer_on_disk=answer_on_disk,
     )
     target_folder = gateway_terminal_projection_folder(paths, response)
     with recovery_pending_index.publishing_terminal_projection(paths.root, request_id):
@@ -3485,13 +3494,15 @@ def _publish_claimed_gateway_terminal(
             # absent: 轻量配置替身未定义 owner_epoch_fence_enabled 属性时按未启用代次围栏走普通归档
             if epoch_binding is not None and getattr(epoch_binding[2], "owner_epoch_fence_enabled", False):
                 archive_result = _archive_epoch_fenced(paths, processing_path, target_folder, request_id,
-                    response, conversation_store, epoch_binding, expected_execution_attempt_id, expected_lease_epoch)
+                    response, conversation_store, epoch_binding, expected_execution_attempt_id, expected_lease_epoch,
+                    capability_closeout)
             else:
                 archive_result = archive_request(
                     paths, processing_path, target_folder, request_id,
                     conversation_store=conversation_store, terminal_response=response,
                     expected_execution_attempt_id=expected_execution_attempt_id,
                     expected_lease_epoch=expected_lease_epoch,
+                    capability_closeout=capability_closeout,
                 )
         except worker_owner_epoch.StaleOwnerEpoch as error:
             _observe_stale_owner_epoch(epoch_binding, processing_path, request_id, expected_execution_attempt_id, error)
@@ -3499,7 +3510,8 @@ def _publish_claimed_gateway_terminal(
         if not archive_result.terminal_committed:
             return
         release = _release_claimed_gateway_actor(paths, processing_path, payload, expected_execution_attempt_id, terminal=True)
-        _publish_claimed_terminal_projections(paths, request_id, response)
+        _publish_claimed_terminal_projections(paths, request_id, response,
+                                              settlement_pending=archive_result.settlement_pending)
     return archive_result, release
 
 
@@ -3625,30 +3637,34 @@ def _try_retire_settled_turn_locks(paths, rid, attempt, store, agent, archive, r
             health_metrics.TERMINAL_CLOSEOUT.add(skip)
 
 
-def _publish_claimed_terminal_projections(paths, request_id, response):
-    try:
+# LLM: 规范终态已经封口，这里的四份都是可重建的派生记录，任何一份写失败都只报副作用错误，由后台 projector 补齐。
+#   历史在另一个库，先写它：写成了，流文件、答复投影和完成标记才能用同一笔提交一次写完；没写成就不写完成标记。
+#   2026-11-17 W3：历史库头损坏时每个已封口回合都抛 DatabaseError，不能让它打断本轮队列扫描，答复投影也照常写出。
+# 函数用途: 终态提交之后补齐历史、流文件、答复投影和完成标记。
+def _publish_claimed_terminal_projections(paths, request_id, response, *, settlement_pending=None):
+    def publish_answer():
         recovery.repair_gateway_chunk_projection(paths, request_id, response)
         display = recovery.gateway_terminal_response_projection(paths, request_id, response)
         recovery.publish_terminal_response_projection(paths, request_id, display)
-    except Exception as exc:  # noqa: BLE001 canonical 已封口，投影待补交。
 
-        side_effect_logging._report_gateway_side_effect_error("archive_gateway_chunk_stream", request_id, exc)
-        return
     try:
         append_gateway_history_once(paths, response)
     except Exception as exc:
-        # 历史库是可重建投影、不是完成权威（gateway_history_index）。2026-11-17 W3：库头损坏时每个已封口回合都在这里
-        # 抛 DatabaseError，打断本轮队列扫描。现在只报副作用错误，并且不写完成标记，让后台 projector 之后补这一行。
-
         side_effect_logging._report_gateway_side_effect_error("archive_gateway_history", request_id, exc)
-        return
+    else:
+        try:
+            with kept_files.one_commit(paths.root):
+                publish_answer()
+                recovery.mark_gateway_terminal_projection_complete(paths, request_id, response,
+                                                                   settlement_pending=settlement_pending)
+            return
+        except Exception as exc:
+            # 完成标记只是可重建加速索引，不能因标记写失败反过来把成功回合改成失败；答复投影下面单独再写。
+            side_effect_logging._report_gateway_side_effect_error("archive_gateway_terminal_marker", request_id, exc)
     try:
-        recovery.mark_gateway_terminal_projection_complete(paths, request_id, response)
-    except Exception as exc:
-        # 完成标记只是可重建加速索引；主请求已经由 canonical terminal 封口，不能因
-        # 标记写失败反过来把成功回合改成失败。后台 projector 会继续补齐。
-
-        side_effect_logging._report_gateway_side_effect_error("archive_gateway_terminal_marker", request_id, exc)
+        publish_answer()
+    except Exception as exc:  # noqa: BLE001 canonical 已封口，投影待补交。
+        side_effect_logging._report_gateway_side_effect_error("archive_gateway_chunk_stream", request_id, exc)
 
 
 # LLM: 普通异常沿main终态；精确typed/Call/心跳/runner出处保processing，退出后仅既存观察或保守未结，不授重放。

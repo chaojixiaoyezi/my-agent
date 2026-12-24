@@ -420,17 +420,6 @@ def _usage_accounting_diagnostics() -> dict[str, Any]:
 
 _STATUS_COUNTS_REFRESH_SECONDS = 2.0
 _STATUS_COUNT_VIEWS_LOCK = threading.Lock()
-_GW_STATUS_COUNTS_SCHEMA = (
-    "CREATE TABLE IF NOT EXISTS gw_status_counts ("
-    "scope TEXT PRIMARY KEY, "
-    "pending INTEGER NOT NULL, "
-    "processing INTEGER NOT NULL, "
-    "coverage TEXT NOT NULL, "
-    "generation INTEGER NOT NULL, "
-    "applied_seq INTEGER NOT NULL, "
-    "published_at REAL NOT NULL, "
-    "source_revision INTEGER NOT NULL)"
-)
 _STATUS_COUNTS_NEVER = float("-inf")
 
 
@@ -453,88 +442,32 @@ class _StatusRequestCounts(ReadView):
         self._closed = False
         self._restarted = False
         self._last_complete = None
-        self._last_persisted: tuple[int, int, str] | None = None
         self._audit_at = 0.0
-
-    def _has_export_target(self) -> bool:
-        return True
 
     def _legacy_export_file(self, scope: str) -> Path:
         scope_tag = hashlib.sha256(scope.encode("utf-8")).hexdigest()[:24]
         return self._legacy_export_dir / (scope_tag + ".json")
 
-    def _export(self, scope: str, snapshot) -> bool:
-        if snapshot.coverage != "complete":
-            return True
-        data = snapshot.data
-        if not isinstance(data, dict):
-            return True
-        pending = data.get("pending")
-        processing = data.get("processing")
-        if type(pending) is not int or pending < 0 or type(processing) is not int or processing < 0:
-            return True
-        summary = (pending, processing, snapshot.coverage)
-        if summary == self._last_persisted:
-            return True
-        from ..user_space import kept_files
-
-        try:
-            with kept_files.transaction(self.paths.root, scope="gateway", durable=False) as conn:
-                conn.execute(_GW_STATUS_COUNTS_SCHEMA)
-                existing = conn.execute(
-                    "SELECT pending, processing, coverage FROM gw_status_counts WHERE scope=?",
-                    (scope,),
-                ).fetchone()
-                if existing is None or (existing[0], existing[1], existing[2]) != summary:
-                    conn.execute(
-                        "INSERT INTO gw_status_counts("
-                        "scope, pending, processing, coverage, generation, applied_seq, published_at, source_revision"
-                        ") VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(scope) DO UPDATE SET "
-                        "pending=excluded.pending, processing=excluded.processing, coverage=excluded.coverage, "
-                        "generation=excluded.generation, applied_seq=excluded.applied_seq, "
-                        "published_at=excluded.published_at, source_revision=excluded.source_revision",
-                        (scope, pending, processing, snapshot.coverage, snapshot.generation,
-                         snapshot.applied_seq, round(snapshot.published_at, 3), snapshot.applied_seq),
-                    )
-            self._last_persisted = summary
-            self._legacy_export_file(scope).unlink(missing_ok=True)
-            return True
-        # keep: 持久导出失败只影响下次冷启动播种，不影响内存快照，交由下拍 maintain 重试。
-        except (OSError, sqlite3.Error, TypeError, ValueError):
-            return False
+    # 两只目录都在网关库里时，冷启动直接数行：计数不再另存一份，也就没有要写回的种子。
+    def _counted_rows(self) -> dict[str, int] | None:
+        folders = {"pending": self.paths.inbox, "processing": self.paths.processing}
+        if any(kept_files.active_dir(folder) is None for folder in folders.values()):
+            return None
+        return {name: kept_files.count_dir(folder, "*.json") for name, folder in folders.items()}
 
     def _seed_from_export(self, entry) -> None:
         from ..common.nofollow_fs import read_bytes_beneath
-        from ..user_space import kept_files
         from .read_views import READ_VIEW_EXPORT_MAX_BYTES, ViewSnapshot
 
         seeded = None
-        db_path = kept_files.db_path_for_root(self.paths.root, "gateway")
-        if os.path.exists(db_path):
-            try:
-                with kept_files._borrow_read_connection(self.paths.root, "gateway") as conn:
-                    has_table = conn.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gw_status_counts'"
-                    ).fetchone()
-                    if has_table is not None:
-                        row = conn.execute(
-                            "SELECT pending, processing, coverage, published_at "
-                            "FROM gw_status_counts WHERE scope=?",
-                            (entry.key,),
-                        ).fetchone()
-                        if row is not None:
-                            pending, processing, coverage, published_at = row
-                            if (type(pending) is int and pending >= 0
-                                    and type(processing) is int and processing >= 0
-                                    and math.isfinite(float(published_at)) and float(published_at) >= 0):
-                                seeded = (
-                                    {"pending": pending, "processing": processing},
-                                    float(published_at),
-                                    str(coverage or "complete"),
-                                )
-            # keep: 冷启动只读播种失败不阻断请求读取，交由后台构建补齐。
-            except (OSError, sqlite3.Error, TypeError, ValueError):
-                seeded = None
+        try:
+            with kept_files.readonly_probe_scope(self.paths.root, scope="gateway"):
+                counted = self._counted_rows()
+        # keep: 冷启动播种读不到库时不阻断请求读取，由后台构建补齐。
+        except (OSError, sqlite3.Error):
+            return
+        if counted is not None:
+            seeded = (counted, time.time(), "complete")
 
         if seeded is None:
             legacy_file = self._legacy_export_file(entry.key)
@@ -713,45 +646,6 @@ class _StatusRequestCounts(ReadView):
             return self._incomplete("partial")
         self._last_complete = dict(counts)
         return counts, "complete"
-
-
-def export_status_counts_to_legacy(paths: GatewayPaths) -> int:
-    """将 gateway_state.sqlite3 中的 gw_status_counts 导出为旧版 read_views JSON（供回滚读回）。"""
-    from ..common import json_io
-    from ..user_space import kept_files
-
-    db_path = kept_files.db_path_for_root(paths.root, "gateway")
-    if not os.path.exists(db_path):
-        return 0
-    with kept_files._borrow_read_connection(paths.root, "gateway") as conn:
-        has_table = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gw_status_counts'"
-        ).fetchone()
-        if has_table is None:
-            return 0
-        rows = conn.execute(
-            "SELECT scope, pending, processing, coverage, generation, applied_seq, published_at "
-            "FROM gw_status_counts"
-        ).fetchall()
-    export_dir = paths.root / "read_views" / "status_request_counts"
-    written = 0
-    for scope, pending, processing, coverage, generation, applied_seq, published_at in rows:
-        scope_tag = hashlib.sha256(str(scope).encode("utf-8")).hexdigest()[:24]
-        target = export_dir / f"{scope_tag}.json"
-        payload = {
-            "view": "status_request_counts",
-            "scope": scope,
-            "generation": generation,
-            "applied_seq": applied_seq,
-            "published_at": published_at,
-            "coverage": coverage,
-            "state": "ready",
-            "data": {"pending": pending, "processing": processing},
-        }
-        content = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        json_io.write_private_text_file_atomic_unlocked(target, content, replace_once=True)
-        written += 1
-    return written
 
 
 def _status_counts_view(server) -> _StatusRequestCounts:

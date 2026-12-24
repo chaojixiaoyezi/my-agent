@@ -1379,6 +1379,10 @@ def _lock_order_entry_points():
 @contextmanager
 def _locked_json_path(path: Path, *, blocking: bool = True, birth_commit: Callable | None = None, category=None,
                       deadline_s: float | None = None, on_file_busy: Callable | None = None):
+    if _kept_files().owns_gateway_write(path):
+        with _kept_files().locked_path_scope(path):
+            yield
+        return
     category_for_path, ordered_lock, _, _ = _lock_order_entry_points()
     handle = path_thread_lock(path)  # 保持包装强引用直到临界区结束。
     level = category_for_path(path, category)

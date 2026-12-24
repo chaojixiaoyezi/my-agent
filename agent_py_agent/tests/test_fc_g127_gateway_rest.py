@@ -13,7 +13,6 @@ import pytest
 
 from agent_py_agent.agent.gateway_parts.http_handlers import (
     _StatusRequestCounts,
-    export_status_counts_to_legacy,
 )
 from agent_py_agent.agent.gateway_parts.paths import GatewayPaths, gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.read_views import ViewSnapshot
@@ -91,19 +90,7 @@ def test_all_three_stores_zero_new_files_and_locks_on_hot_writes(tmp_path: Path)
     assert rows and rows[-1][0] == "feishu/users/u_hot_1"
     reader.clear(rows[-1][0], rows[-1][1])
 
-    counts_view._export(
-        scope,
-        ViewSnapshot(
-            encoded=json.dumps({"pending": 1, "processing": 2}).encode("utf-8"),
-            owner="",
-            generation=2,
-            applied_seq=2,
-            published_at=time.time(),
-            built_monotonic=time.monotonic(),
-            published_monotonic=time.monotonic(),
-            coverage="complete",
-        ),
-    )
+    counts_view.maintain(limit=4)
 
     with _segment_index(paths, write=True) as db, db:
         db.execute("INSERT OR REPLACE INTO gw_seg_scan VALUES(1, ?)", (json.dumps({"seed_after": None}),))
@@ -135,17 +122,8 @@ def test_combined_os_calls_under_budget_on_warm_hot_path(tmp_path: Path):
 
     counts_view = _StatusRequestCounts(paths)
     scope = str(paths.root)
-    snap = ViewSnapshot(
-        encoded=json.dumps({"pending": 0, "processing": 0}).encode("utf-8"),
-        owner="",
-        generation=1,
-        applied_seq=1,
-        published_at=time.time(),
-        built_monotonic=time.monotonic(),
-        published_monotonic=time.monotonic(),
-        coverage="complete",
-    )
-    assert counts_view._export(scope, snap)
+    snap, _ = counts_view.read(scope, counts_view.build, stamp=counts_view.stamp, wait_fresh_seconds=1.0)
+    assert snap is not None
 
     with _segment_index(paths, write=True) as db, db:
         db.execute("INSERT OR IGNORE INTO gw_seg_policy VALUES(1, ?, ?)", ("day", 50 * 1024 * 1024))
@@ -170,8 +148,8 @@ def test_combined_os_calls_under_budget_on_warm_hot_path(tmp_path: Path):
         _ = idx.due_owners("scheduler_due", now=700.0, limit=8)
         _ = idx.wake_database_identity()
         _ = reader.last_seq()
-        # 12: unchanged export no-op
-        assert counts_view._export(scope, snap)
+        # 12: a look at unchanged counts
+        assert counts_view.read(scope, counts_view.build, stamp=counts_view.stamp)[0] is not None
         # 10: warm read lookup
         with _segment_index(paths, write=False) as db:
             _ = db.execute("SELECT period,max_bytes FROM gw_seg_policy WHERE id=1").fetchone()
@@ -196,42 +174,27 @@ def test_status_counts_cold_read_purity_and_restart_seed(tmp_path: Path):
     assert not db_path.exists()
     cold_view.close()
 
-    # Persist complete snapshot, never persist partial
-    writer_view = _StatusRequestCounts(paths)
-    partial_snap = ViewSnapshot(
-        encoded=json.dumps({"pending": 9, "processing": 9}).encode("utf-8"),
-        owner="",
-        generation=1,
-        applied_seq=1,
-        published_at=time.time(),
-        built_monotonic=time.monotonic(),
-        published_monotonic=time.monotonic(),
-        coverage="partial",
-    )
-    assert writer_view._export(scope, partial_snap)
-    assert not db_path.exists()
-
-    complete_snap = ViewSnapshot(
-        encoded=json.dumps({"pending": 3, "processing": 1}).encode("utf-8"),
-        owner="",
-        generation=2,
-        applied_seq=2,
-        published_at=time.time(),
-        built_monotonic=time.monotonic(),
-        published_monotonic=time.monotonic(),
-        coverage="complete",
-    )
-    assert writer_view._export(scope, complete_snap)
-    assert db_path.exists()
-    writer_view.close()
-
-    # Restarted view seeds from gw_status_counts and keeps snapshot stale until real builder runs
-    restarted = _StatusRequestCounts(paths)
-    seeded_entry = restarted._scope(scope, restarted.build, restarted.stamp)
-    assert seeded_entry is not None and seeded_entry.snapshot is not None
-    assert seeded_entry.snapshot.data == {"pending": 3, "processing": 1}
-    assert restarted._stale(seeded_entry, seeded_entry.snapshot) is True
-    restarted.close()
+    # The rows themselves are the seed of the next start: nothing else is written for it.
+    for name in ("one", "two", "three"):
+        kept_files.write(paths.inbox / f"{name}.json", b"{}")
+    kept_files.write(paths.processing / "four.json", b"{}")
+    writes = []
+    with kept_files.transaction(gw_root, scope="gateway") as conn:
+        conn.set_trace_callback(lambda text: writes.append(text) if text.lstrip().upper().startswith("INSERT") else None)
+    try:
+        restarted = _StatusRequestCounts(paths)
+        seeded_entry = restarted._scope(scope, restarted.build, restarted.stamp)
+        assert seeded_entry is not None and seeded_entry.snapshot is not None
+        assert seeded_entry.snapshot.data == {"pending": 3, "processing": 1}
+        assert restarted._stale(seeded_entry, seeded_entry.snapshot) is True
+        assert restarted.read(scope, restarted.build, stamp=restarted.stamp, wait_fresh_seconds=1.0)[0].data == {
+            "pending": 3, "processing": 1}
+        restarted.maintain(limit=4)
+        assert not writes and not (gw_root / "read_views").exists()
+        restarted.close()
+    finally:
+        with kept_files.transaction(gw_root, scope="gateway") as conn:
+            conn.set_trace_callback(None)
 
 
 def test_crash_recovery_before_and_after_commit_for_migrations(tmp_path: Path):
@@ -306,7 +269,7 @@ def test_rollback_export_to_legacy_and_1208_readback(tmp_path: Path):
     home_root.mkdir()
     paths = _make_gateway_paths(gw_root)
 
-    # Populate all 3 stores in gateway_state.sqlite3
+    # Populate both stores in gateway_state.sqlite3
     register_gateway_root_for_home(home_root, gw_root)
     idx = OwnerActivityIndex(gw_root / "gateway_state.sqlite3")
     owner = ("feishu", "users", "u_rollback")
@@ -314,23 +277,6 @@ def test_rollback_export_to_legacy_and_1208_readback(tmp_path: Path):
     idx.note_activity(owner, 999.0)
     idx.note_deadline(owner, "runtime_wake", 1234.0, revision=rev)
     _note_orphan_journal(home_root, "feishu/users/u_rollback")
-
-    counts_view = _StatusRequestCounts(paths)
-    scope = str(paths.root)
-    counts_view._export(
-        scope,
-        ViewSnapshot(
-            encoded=json.dumps({"pending": 4, "processing": 2}).encode("utf-8"),
-            owner="",
-            generation=5,
-            applied_seq=5,
-            published_at=1700000100.0,
-            built_monotonic=time.monotonic(),
-            published_monotonic=time.monotonic(),
-            coverage="complete",
-        ),
-    )
-    counts_view.close()
 
     with _segment_index(paths, write=True) as db, db:
         db.execute("INSERT OR REPLACE INTO gw_seg_policy VALUES(1, 'day', 52428800)")
@@ -340,21 +286,15 @@ def test_rollback_export_to_legacy_and_1208_readback(tmp_path: Path):
              "d" * 64, "requests/terminal/rb1.json", 1700000200.0, 0),
         )
 
-    # Export all 3 back to legacy formats
+    # Export both back to legacy formats
     legacy_act = home_root / "global_index" / "owner_activity.sqlite3"
     assert export_owner_activity_to_legacy(gw_root, legacy_act) == 1
-    assert export_status_counts_to_legacy(paths) == 1
     assert export_terminal_segments_to_legacy(paths) == 1
 
     # Verify legacy readback with standard legacy readers
     legacy_idx = OwnerActivityIndex(legacy_act)
     rb_row = legacy_idx.row(owner)
     assert rb_row is not None and rb_row["last_activity_at"] == 999.0 and rb_row["next_wake_at"] == 1234.0
-
-    legacy_export_files = list((gw_root / "read_views" / "status_request_counts").glob("*.json"))
-    assert len(legacy_export_files) == 1
-    payload = json.loads(legacy_export_files[0].read_text(encoding="utf-8"))
-    assert payload["data"] == {"pending": 4, "processing": 2} and payload["state"] == "ready"
 
     legacy_seg = gw_root / "archive" / "terminal-segments.sqlite3"
     with sqlite3.connect(str(legacy_seg)) as conn:
@@ -388,34 +328,23 @@ import json, sys, time
 from pathlib import Path
 from agent_py_agent.agent.owner_activity_index import OwnerActivityIndex, next_hint_revision
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
-from agent_py_agent.agent.gateway_parts.http_handlers import _StatusRequestCounts
-from agent_py_agent.agent.gateway_parts.read_views import ViewSnapshot
 from agent_py_agent.agent.gateway_parts.runtime_file_retention import _segment_index
 
 gw_root = Path(sys.argv[1])
 wid = int(sys.argv[2])
 paths = gateway_paths_from_root(gw_root)
 idx = OwnerActivityIndex(gw_root / "gateway_state.sqlite3")
-counts = _StatusRequestCounts(paths)
 
 for i in range(15):
     owner = ("feishu", "users", f"w{wid}_u{i}")
     idx.note_activity(owner, float(1000 + wid * 100 + i))
     idx.note_deadline(owner, "runtime_wake", float(2000 + i), revision=next_hint_revision() + wid * 1000000)
-    snap = ViewSnapshot(
-        encoded=json.dumps({"pending": wid, "processing": i}).encode("utf-8"),
-        owner="", generation=i + 1, applied_seq=i + 1,
-        published_at=time.time(), built_monotonic=time.monotonic(), published_monotonic=time.monotonic(),
-        coverage="complete",
-    )
-    assert counts._export(f"scope_{wid}", snap)
     with _segment_index(paths, write=True) as db, db:
         db.execute(
             "INSERT OR REPLACE INTO gw_seg_files VALUES(?,?,?,?,?,?,?,?,?)",
             ("requests/terminal", f"w{wid}_{i}.json", "day-2026-12-23-" + "e" * 32 + ".jsonl",
              i * 100, 90, "f" * 64, f"requests/terminal/w{wid}_{i}.json", 1700000000.0 + i, 0),
         )
-counts.close()
 """
     repo_root = str(Path(__file__).resolve().parents[2])
     env = {**os.environ, "PYTHONPATH": repo_root}

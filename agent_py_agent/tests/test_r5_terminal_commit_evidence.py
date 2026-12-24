@@ -27,6 +27,13 @@ def paths(tmp_path, request, monkeypatch):
     return paths
 
 
+def _settle(paths, turn_id, settled):
+    """Settle the inputs of a finished turn and note the result on its marker, as the recovery lane does."""
+    settled = recovery._settle_terminal_inputs(paths, turn_id, None, settled)
+    recovery._record_terminal_settlement(paths, turn_id, settled)
+    return settled
+
+
 def test_retirement_requires_readable_backing_stamp(paths, monkeypatch):
     segments.start_gateway_terminal_packing(paths, deadline=time.monotonic() + 5, loose_grace_seconds=60)
     canonical = _archive(paths, "stamp")
@@ -118,7 +125,7 @@ def test_unreadable_confirmation_cannot_be_cleared_by_display(paths, partial):
     response = io.read_json_file(canonical)["terminal_response"]
     io.write_json_file_atomic(paths.responses / canonical.name, response)
     marker.write_bytes(partial)
-    assert not recovery._complete_gateway_terminal_projection(paths, canonical.stem, None, True)
+    _settle(paths, canonical.stem, True)  # an unreadable confirmation is left for the canonical recovery
     recovery.mark_gateway_terminal_projection_complete(paths, canonical.stem, response)
     assert io.read_json_file(marker)["settlement_pending"] is True
     assert not recovery._terminal_projection_marker_matches(paths, canonical)
@@ -139,7 +146,7 @@ def test_confirmation_merges_settlement_published_during_sync(paths, monkeypatch
         return snapshot(path, **kwargs)
 
     def sync(*_args):
-        pending.append(recovery._complete_gateway_terminal_projection(paths, canonical.stem, None, False))
+        pending.append(_settle(paths, canonical.stem, False))
 
     monkeypatch.setattr(recovery, "read_json_snapshot", first_read)
     monkeypatch.setattr(durable_commit, "reaffirm_durable_commit", sync)

@@ -8,6 +8,7 @@ import secrets
 import sqlite3
 import time
 from contextlib import contextmanager
+from functools import partial
 from threading import Lock
 
 from ..common.json_io import write_private_json_file_atomic_unlocked
@@ -248,6 +249,12 @@ def forget_unwritten_closeout(paths, request_id, attempt_id):
     _UNWRITTEN.pop(_path(paths, request_id, attempt_id), None)
 
 
+# 函数用途: 这次执行的原结果是否已经写进磁盘，而不是只由本进程暂管。
+def closeout_on_disk(paths, request) -> bool:
+    request_id, attempt_id, _epoch, _owner = _identity(request)
+    return _path(paths, request_id, attempt_id) not in _UNWRITTEN
+
+
 def read_terminal_closeout(paths, request, *, include_owner_epoch=False):
     request_id, attempt_id, epoch, owner = _identity(request)
     if not request_id or not attempt_id or type(epoch) is not int or epoch <= 0 or not owner:
@@ -298,12 +305,14 @@ def clear_committed_terminal_closeout(paths, request, intent_path):
             != validated_gateway_request_fingerprint(request, request_id)):
         return False
     retained = read_terminal_closeout(paths, request)
-    if retained is not None and (retained[0] != intent_path
+    if retained is None:
+        return True  # 意图已随终态同一笔提交清掉。
+    if (retained[0] != intent_path
             or not _same_terminal_response(paths, request_id, terminal.payload.get("terminal_response"), retained[1])):
         return False
     if kept_files.is_enabled(paths.root, scope="gateway"):
         _delete_kept_intent(paths, request_id, attempt_id)
-    intent_path.unlink(missing_ok=True)
+    kept_files.after_commit(paths.root, partial(intent_path.unlink, missing_ok=True))
     return True
 
 

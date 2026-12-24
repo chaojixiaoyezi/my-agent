@@ -160,6 +160,8 @@ class GatewayArchiveResult:
     disposition: GatewayArchiveDisposition
     terminal_path: Path | None = None
     error: str = ""
+    # 这一回合的插话输入还没全部结清；由随后写完成标记的调用方一起落盘。
+    settlement_pending: bool = False
 
     @property
     def terminal_committed(self) -> bool:
@@ -678,11 +680,13 @@ def archive_request(
     expected_execution_attempt_id: str = "",
     expected_lease_epoch: int = 0,
     expected_lease_heartbeat_at: float | None = None,
+    capability_closeout: dict | None = None,
 ) -> GatewayArchiveResult:
     from .logging import _report_gateway_side_effect_error
 
     canonical = paths.terminal / f"{request_id}.json"
     already_committed = gateway_record_exists(canonical)
+    settlement: list[bool] = []
     try:
         terminal_path = terminalize_gateway_request_file(
             paths,
@@ -694,6 +698,8 @@ def archive_request(
             expected_execution_attempt_id=expected_execution_attempt_id,
             expected_lease_epoch=expected_lease_epoch,
             expected_lease_heartbeat_at=expected_lease_heartbeat_at,
+            capability_closeout=capability_closeout,
+            settlement=settlement,
         )
         from .request_event_hub import notify_committed
 
@@ -708,6 +714,7 @@ def archive_request(
                 else GatewayArchiveDisposition.COMMITTED
             ),
             terminal_path=terminal_path,
+            settlement_pending=not all(settlement),
         )
     except InterruptedError as exc:
         return GatewayArchiveResult(

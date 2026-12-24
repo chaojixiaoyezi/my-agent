@@ -29,6 +29,7 @@ from collections.abc import Callable, Iterator
 from contextlib import ExitStack, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -1720,6 +1721,9 @@ def mark_gateway_terminal_projection_complete(
             raise previous.source_error
         raise DataCorruptionError("gateway terminal confirmation cannot be verified")
     if token and previous.payload.get(TERMINAL_COMMIT_TOKEN) != token:
+        if kept_files.owns_gateway_write(marker):
+            # 正开着网关写事务，不能再等回合锁；这一行留给后台 projector 按原顺序补确认。
+            raise BlockingIOError("gateway terminal confirmation is missing")
         with gateway_turn_transition(paths, selected):
             fresh = read_json_file_report(canonical).payload
             if fresh.get(TERMINAL_COMMIT_TOKEN) != token:
@@ -3741,7 +3745,6 @@ def _confirm_terminal_durability(
 
 def _retire_confirmed_hot_request(paths, path, canonical, payload, *, verify_identity):
     from .durable_commit import TERMINAL_COMMIT_TOKEN
-    from .request_active_index import forget_finished_active_request
 
     if path == canonical:
         return
@@ -3774,12 +3777,20 @@ def _retire_confirmed_hot_request(paths, path, canonical, payload, *, verify_ide
     except (OSError, sqlite3.Error, DataCorruptionError) as exc:
         kind = _TerminalConfirmationDeferred if _transient_read_failure(exc) else _TerminalConfirmationError
         raise kind(canonical, payload, payload.get(TERMINAL_COMMIT_TOKEN), "hot_retirement", exc) from exc
+    kept_files.after_commit(paths.root, partial(_after_hot_request_retired, paths, path, is_kept=is_kept))
+
+
+# 函数用途: 热请求确实退出之后（库里的记录要等提交成功），归还它占的收件名额并清掉旧布局留下的锁文件。
+def _after_hot_request_retired(paths, path, *, is_kept):
+    from .request_active_index import forget_finished_active_request
+
     forget_finished_active_request(paths.inbox, path.name)
     if path.parent == paths.inbox:
-        release_gateway_inbox(paths, canonical.stem)
+        release_gateway_inbox(paths, path.stem)
     elif path.parent == paths.processing:
-        note_inbox_terminal(paths, canonical.stem)
-    release_moved_lock_sidecar(path)
+        note_inbox_terminal(paths, path.stem)
+    if not is_kept:
+        release_moved_lock_sidecar(path)
 
 
 # LLM: A Gateway request has exactly one canonical terminal file named by request id. Replays may
@@ -3793,15 +3804,42 @@ def _commit_gateway_terminal_request(
     request_id: str,
     terminal_payload: dict,
 ) -> Path:
-    from .durable_commit import TERMINAL_COMMIT_TOKEN
-    from .response_renderer import project_gateway_terminal_display
-
-    display_source = terminal_payload
-    if kept_files.active_dir(paths.terminal) is None:
-        paths.terminal.mkdir(parents=True, exist_ok=True)
     canonical = paths.terminal / f"{request_id}.json"
     # 终态未知沿原提交失败路径退出，不能覆盖已封存的唯一终态。
     canonical_exists = gateway_terminal_exists(paths, canonical.name)
+    write = partial(_write_terminal_records, paths, path, target_dir, terminal_payload, canonical,
+                    canonical_exists=canonical_exists)
+    if canonical_exists or _has_terminal_leftovers(paths, canonical):
+        write()
+    else:
+        # 第一次收尾：终态、确认、热记录退出、原结果意图和展示行同一笔提交，要么都在，要么都不在。
+        try:
+            with kept_files.one_commit(paths.root):
+                write()
+        except _TerminalConfirmationError as exc:
+            raise exc.source from exc  # 整笔已经退回，终态没有发表，不能按“已发表、待确认”处理。
+    retire_gateway_turn_transition(paths, request_id)
+    return canonical
+
+
+# 函数用途: 旧文件布局，或这条请求已经留有确认、展示记录时返回 True，由调用方逐件核对补齐。
+def _has_terminal_leftovers(paths: GatewayPaths, canonical: Path) -> bool:
+    if not kept_files.is_enabled(paths.root, scope="gateway"):
+        return True
+    records = (_terminal_projection_marker_path(paths, canonical.stem), paths.done / canonical.name,
+               paths.failed / canonical.name)
+    return any(gateway_record_exists(record) for record in records)
+
+
+def _write_terminal_records(paths: GatewayPaths, path: Path, target_dir: Path, terminal_payload: dict,
+                            canonical: Path, *, canonical_exists: bool) -> None:
+    from .durable_commit import TERMINAL_COMMIT_TOKEN
+    from .response_renderer import project_gateway_terminal_display
+
+    request_id = canonical.stem
+    display_source = terminal_payload
+    if kept_files.active_dir(paths.terminal) is None:
+        paths.terminal.mkdir(parents=True, exist_ok=True)
     if canonical_exists:
         existing_report = read_json_file_report(
             canonical,
@@ -3868,8 +3906,6 @@ def _commit_gateway_terminal_request(
             _refresh_terminal_display_projection(projection, display_source, projection_report.payload)
     else:
         write_json_file_atomic(projection, project_gateway_terminal_display(display_source))
-    retire_gateway_turn_transition(paths, request_id)
-    return canonical
 
 
 def _refresh_terminal_display_projection(projection: Path, canonical: dict, current: dict) -> dict | None:
@@ -4122,6 +4158,8 @@ def terminalize_gateway_request_file(
     expected_cancel_requested: bool | None = None,
     wait_for_turn: bool = True,
     expected_model_wait_source: dict | None = None,
+    capability_closeout: dict | None = None,
+    settlement: list[bool] | None = None,
 ) -> Path:
     turn_id = str(request_id or path.stem).strip()
     canonical_path = paths.terminal / f"{turn_id}.json"
@@ -4145,15 +4183,19 @@ def terminalize_gateway_request_file(
     with gateway_turn_transition(paths, turn_id, blocking=wait_for_turn):
         archived, settlement_ok = _terminalize_gateway_request_locked(
             paths, path, target_dir, turn_id, conversation_store, terminal_response, expected,
-            wait_for_turn=wait_for_turn,
+            wait_for_turn=wait_for_turn, capability_closeout=capability_closeout,
         )
-    _complete_gateway_terminal_projection(paths, turn_id, conversation_store, settlement_ok)
+    settlement_ok = _settle_terminal_inputs(paths, turn_id, conversation_store, settlement_ok)
+    if settlement is None:
+        _record_terminal_settlement(paths, turn_id, settlement_ok)
+    else:
+        settlement.append(settlement_ok)  # 调用方紧接着写完成标记，结算结果随那一笔一起写。
     return archived
 
 
 # 持回合锁按执行代次 CAS，先封存热记录、结算 guidance、释放 claim，再提交规范终态。
 def _terminalize_gateway_request_locked(paths, path, target_dir, turn_id, conversation_store, terminal_response, expected,
-                                        *, wait_for_turn=True):
+                                        *, wait_for_turn=True, capability_closeout=None):
     canonical_path = paths.terminal / f"{turn_id}.json"
     terminal_payload, settlement = {}, []
     retained = None
@@ -4218,9 +4260,11 @@ def _terminalize_gateway_request_locked(paths, path, target_dir, turn_id, conver
         terminal_payload = dict(canonical_report.payload)
     elif terminal_response is not None:
         assert request_report is not None
-        from .terminal_closeout_intent import read_terminal_closeout
+        from .terminal_closeout_intent import closeout_on_disk, read_terminal_closeout
 
         current = request_report.payload
+        if capability_closeout is not None and current.get("capability_closeout") is None:
+            current = {**current, "capability_closeout": capability_closeout}
         proof = _validated_capability_closeout(current, paths=paths)
         retained = read_terminal_closeout(paths, current)
         for sealed in (proof["terminal_response"] if proof is not None else None, current.get("terminal_response"),
@@ -4234,13 +4278,15 @@ def _terminalize_gateway_request_locked(paths, path, target_dir, turn_id, conver
             )
         terminal_payload = _terminal_gateway_request_payload(
             turn_id,
-            request_report.payload,
+            current,
             terminal_response,
         )
         # Seal the full provider result in the hot record before any
         # cross-ledger settlement. Startup recovery recognizes this schema
         # and can finish the commit without invoking the model again.
-        write_json_file_atomic(path, terminal_payload, durability="state")
+        # 原结果已单独落盘时，恢复车道照它补终态，热记录不必再抄一份。
+        if retained is None or not closeout_on_disk(paths, current):
+            write_json_file_atomic(path, terminal_payload, durability="state")
     else:
         assert request_report is not None
         if request_report.load_error is not None or not request_report.payload:
@@ -4251,8 +4297,8 @@ def _terminalize_gateway_request_locked(paths, path, target_dir, turn_id, conver
         conversation_store, turn_id, terminal_response, terminal_response is not None and path_exists and not frozen,
         settlement_observation=settlement,
     ):
+        # 结算改动了答复：重新封存，后面任何一步没做完都按改后的答复补交。
         terminal_payload = _terminal_gateway_request_payload(turn_id, terminal_payload, terminal_response)
-    if terminal_response is not None and gateway_record_exists(path):
         write_json_file_atomic(path, terminal_payload, durability="state")
     _finish_gateway_conversation_claim(terminal_payload, turn_id, conversation_store)
     archived = _commit_gateway_terminal_request(
@@ -5073,27 +5119,28 @@ def _settle_committed_terminal(paths, path, payload, context):
 
 
 
-# 退出原回合锁后结算输入回执，收尾失败由投影标记保留。
-# 函数用途: 结算原非空输入回执并保存投影欠账，不重放模型或改canonical答复。
-def _complete_gateway_terminal_projection(paths, turn_id, conversation_store, settlement_ok):
+# 函数用途: 退出原回合锁后结算原非空输入回执，返回是否全部结清；不重放模型或改canonical答复。
+def _settle_terminal_inputs(paths, turn_id, conversation_store, settlement_ok) -> bool:
     from .input_delivery_service import settle_gateway_inputs_for_turn
 
     try:
         summary = settle_gateway_inputs_for_turn(
             paths, target_turn_id=turn_id, conversation_store=conversation_store,
         )
-        settlement_ok = settlement_ok and not summary.get("errors")
     except Exception:
-        settlement_ok = False
-    # 原投影marker只保存补交欠账提示，不创建第二完成/执行权威。后续展示写入不得清掉它。
+        return False
+    return settlement_ok and not summary.get("errors")
+
+
+# LLM: 原投影marker只保存补交欠账提示，不创建第二完成/执行权威。后续展示写入不得清掉它。
+# 函数用途: 后面没有紧接着写完成标记的入口，单独把输入结算结果记进投影marker。
+def _record_terminal_settlement(paths, turn_id, settlement_ok) -> None:
     marker = _terminal_projection_marker_path(paths, turn_id)
     try:
         _update_terminal_marker(marker, lambda current: {**current, "settlement_pending": not settlement_ok},
                                 deadline=gateway_cleanup_deadline())
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        # 不得在输入车道重签凭证，留给规范终态恢复后重新结算。
-        return False
-    return settlement_ok
+    except (json.JSONDecodeError, UnicodeDecodeError):  # keep: 标记半写时不在输入车道重签凭证，规范终态恢复后重新结算
+        return
 
 
 

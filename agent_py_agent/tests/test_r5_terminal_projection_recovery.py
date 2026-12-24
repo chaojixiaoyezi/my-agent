@@ -178,6 +178,13 @@ def test_stale_stamp_read_cannot_abort_other_terminal_repairs(paths, monkeypatch
     assert not RecoveryPendingIndex(paths.root).page("terminal")
 
 
+def _settle(paths, turn_id, settled):
+    """Settle the inputs of a finished turn and note the result on its marker, as the recovery lane does."""
+    settled = recovery._settle_terminal_inputs(paths, turn_id, None, settled)
+    recovery._record_terminal_settlement(paths, turn_id, settled)
+    return settled
+
+
 def test_display_writer_preserves_settlement_debt_recorded_while_it_checked_stamps(paths, monkeypatch):
     canonical = _archive(paths, "display")
     payload = io.read_json_file(canonical)
@@ -188,7 +195,7 @@ def test_display_writer_preserves_settlement_debt_recorded_while_it_checked_stam
 
     def after_snapshot(path):
         if path == canonical and not writes:
-            writes.append(recovery._complete_gateway_terminal_projection(paths, canonical.stem, None, False))
+            writes.append(_settle(paths, canonical.stem, False))
         return stamp(path)
 
     monkeypatch.setattr(recovery, "_terminal_projection_file_stamp", after_snapshot)
