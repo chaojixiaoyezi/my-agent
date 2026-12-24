@@ -4528,6 +4528,7 @@ def _unlink_source_chunk_after_commit(source: Path) -> None:
         source.unlink(missing_ok=True)
     except OSError:  # keep: chunk bytes are already durable in kept_files; cleanup retries on next pass
         pass
+    release_moved_lock_sidecar(source)
 
 
 def repair_gateway_chunk_projection(
@@ -4546,7 +4547,10 @@ def repair_gateway_chunk_projection(
     if kept_files.active_ref(target) is not None:
         close_chunk_stream(source)
         if not source.is_file():
-            return target if kept_files.exists(target) else None
+            if not kept_files.exists(target):
+                return None
+            release_moved_lock_sidecar(source)
+            return target
         raw = source.read_bytes()
         existing = kept_files.read_with_stat(target)
         if existing is not None:
