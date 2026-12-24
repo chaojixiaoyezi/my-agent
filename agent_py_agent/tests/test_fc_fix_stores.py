@@ -1,4 +1,6 @@
 """Same-owner synthetic store continuity and ordinary pagination."""
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -10,6 +12,7 @@ from agent_py_agent.agent.owner_activity_index import (
     export_owner_activity_to_legacy,
 )
 from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.tests import test_fc_subagent_stores_on_first_use as first_use
 from agent_py_agent.tests.kept_helpers import kept_bytes
 
 
@@ -119,3 +122,17 @@ def test_activity_export_publishes_independent_copy_with_both_deadlines(tmp_path
     row = OwnerActivityIndex(legacy_path).row(owner)
     assert (row["next_job_due_at"], row["next_wake_at"]) == (40, 75)
     assert row["deadline_revisions"] == {"scheduler_due": 3, "runtime_wake": 8}
+
+
+def test_empty_workspace_detects_same_owner_index_created_by_another_process(tmp_path):
+    home = tmp_path / "owners/local/main"
+    home.mkdir(parents=True)
+    reader = first_use._service(home)
+    assert reader.workspace_has_no_subagents(verify_disk=False)
+    subprocess.run([sys.executable, "-c", (
+        "from pathlib import Path; import sys; "
+        "from agent_py_agent.agent.subagents.services.persistence.run_index import SubagentRunIndex; "
+        "SubagentRunIndex(Path(sys.argv[1])).mark_pending('one')"
+    ), str(reader.workspace)], check=True, cwd=Path(__file__).resolve().parents[2])
+    assert not reader.workspace_has_no_subagents(verify_disk=False)
+    assert reader.run_index.pending_record("one") is not None
