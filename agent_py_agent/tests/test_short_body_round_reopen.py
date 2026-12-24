@@ -12,6 +12,7 @@ import pytest
 
 from agent_py_agent.agent.local_storage import LocalStore, records
 from agent_py_agent.agent.local_storage.schema import _read_local_state
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space import local_store_short_body as bodies
 from agent_py_agent.agent.user_space import storage_activation as activation
 from agent_py_agent.agent.user_space import storage_control as control
@@ -21,6 +22,7 @@ from agent_py_agent.agent.user_space.owner_resolver import (
     owner_identity_from_owner_id,
 )
 from agent_py_agent.tests import test_local_short_body_domain as local
+from agent_py_agent.tests import test_short_body_rollback as rollback
 from agent_py_agent.tests.test_storage_enabled import MAIN, SHORT, _finish, _seed, _store
 from agent_py_agent.tests.test_storage_enabled import home as home
 from agent_py_agent.tests.test_storage_export_lock_restore import _lock, _restore
@@ -40,6 +42,11 @@ def _progress(home):
 
 
 def test_daily_repass_revisits_ready_owners_and_exports_both_rounds(home, monkeypatch):
+    with kept_files.writable_process_scope(False):
+        _run_daily_repass_test(home, monkeypatch)
+
+
+def _run_daily_repass_test(home, monkeypatch):
     day = 86400
     clock = SimpleNamespace(now=int(time.time()) + 8 * day, monotonic=time.monotonic)
     clock.time = lambda: clock.now
@@ -53,13 +60,14 @@ def test_daily_repass_revisits_ready_owners_and_exports_both_rounds(home, monkey
         root = ensure_owner_home(home, owner_identity_from_owner_id(owner)).home_dir
         if owner != MAIN:
             _seed(root)
-        store, old, _ = _store(root, "single")
+        store, old, old_id = _store(root, "single")
+        rollback._materialize_legacy_short(store, store.get_record(old_id))
         expected[old] = old.read_bytes()
         # 行和文件分别恰好七天，首轮均不能退。
         with monkeypatch.context() as step:
             step.setattr(records, "time", SimpleNamespace(time=lambda: cutoff))
-            recent = _write(store, "recent", "行在边界")
-        fresh = _write(store, "file", "文件在边界")
+            recent = rollback._materialize_legacy_short(store, _write(store, "recent", "行在边界"))
+        fresh = rollback._materialize_legacy_short(store, _write(store, "file", "文件在边界"))
         path = store._content_file(fresh.id)
         os.utime(path, (cutoff, cutoff))
         for row in (recent, fresh):
@@ -74,7 +82,8 @@ def test_daily_repass_revisits_ready_owners_and_exports_both_rounds(home, monkey
         assert cursor["complete"] and cursor["entries"] == 1 and "cycle_generation" not in cursor
         assert not old.exists() and not _lock(old).exists()
         # 前台沿用本来的无票句柄，新增行在首轮上界外。
-        late = _write(store, "late", "界外新增")
+        prior = rollback._snapshot_inventory(store)
+        late = rollback._materialize_legacy_short(store, _write(store, "late", "界外新增"), prior_inventory=prior)
         path = store._content_file(late.id)
         expected[path] = late.content.encode()
         with store._connection() as db:
@@ -107,7 +116,7 @@ def test_daily_repass_revisits_ready_owners_and_exports_both_rounds(home, monkey
 
 def test_pending_finishes_before_reopen_and_replays_do_not_restart(tmp_path, monkeypatch):
     env = local._fixture(tmp_path, monkeypatch)
-    local._write(env.store, "first")
+    rollback._write_legacy(env.store, "first")
     assert local._activate(env)["state"] == "active"
 
     def pause(fd, name):
@@ -120,7 +129,7 @@ def test_pending_finishes_before_reopen_and_replays_do_not_restart(tmp_path, mon
     assert pending["pending"] and pending["pending_version"]
     assert not bodies._cursor_complete(dict(pending, complete=True))
     env.store = LocalStore(env.store.db_path)
-    local._write(env.store, "next")
+    rollback._write_legacy(env.store, "next")
 
     def bind():
         assert bodies.activate_workspace(env.root, env.store, layout=env.layout, cycle_generation=1)["state"] == "active"
