@@ -54,26 +54,42 @@ def case(tmp_path):
 
 
 def _source_state(case):
+    from agent_py_agent.agent.user_space import kept_files
+    from agent_py_agent.tests.kept_helpers import kept_bytes, kept_exists, kept_mtime_ns
+
     paths = (case.store.storage.message_path(case.thread.thread_id),
              case.store.storage.observation_path(case.thread.thread_id),
              case.store.storage.thread_path(case.thread.thread_id))
-    return {path: (path.read_bytes(), path.stat().st_ino, path.stat().st_mtime_ns) if path.exists() else None
-            for path in paths}
+    state = {path: (kept_bytes(path), kept_mtime_ns(path)) if kept_exists(path) else None
+             for path in paths}
+    scope = case.store.observations._index._obs_db_scope
+    if scope is not None:
+        owner_root, conv_scope = scope
+        with kept_files._borrow_read_connection(owner_root, "user") as conn:
+            rows = conn.execute(
+                "SELECT seq, is_corrupt, handled_at, event_json FROM conversation_observations "
+                "WHERE conv_scope=? AND thread_id=? ORDER BY seq ASC",
+                (conv_scope, case.thread.thread_id),
+            ).fetchall()
+        state["obs_db_rows"] = tuple(rows)
+    return state
 
 
 @pytest.mark.parametrize("damage", ["mid_line", "torn_tail", "torn_observation", "all_bad", "oserror"])
 def test_background_seed_degrades_only_skippable_rows(case, monkeypatch, caplog, damage):
+    from agent_py_agent.tests.kept_helpers import kept_bytes, put_kept
+
     path = case.store.storage.message_path(case.thread.thread_id)
     if damage == "mid_line":
-        lines = path.read_bytes().splitlines(keepends=True)
-        path.write_bytes(b"".join([*lines[:3], b'{"broken json line\n', *lines[3:]]))
+        lines = kept_bytes(path).splitlines(keepends=True)
+        put_kept(path, b"".join([*lines[:3], b'{"broken json line\n', *lines[3:]]))
     elif damage == "torn_tail":
-        with path.open("ab") as handle:
-            handle.write(b'{"private_torn_tail":')
+        put_kept(path, kept_bytes(path) + b'{"private_torn_tail":')
     elif damage == "torn_observation":
-        case.store.storage.observation_path(case.thread.thread_id).write_bytes(b"{torn observation\n")
+        put_kept(case.store.storage.observation_path(case.thread.thread_id), b"{torn observation\n")
+        case.store.observations._index.ensure_obs_db_active()
     elif damage == "all_bad":
-        path.write_bytes(b"{bad\n{bad2\n")
+        put_kept(path, b"{bad\n{bad2\n")
     else:
         def unreadable(*_args, **_kwargs):
             raise OSError("simulated read error")
