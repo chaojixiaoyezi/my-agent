@@ -265,6 +265,11 @@ def test_each_domain_reads_only_its_own_legacy_sources_before_begin(tmp_path, mo
     for path in (gpath, opath):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"")
+    legacy = ConversationStore(tmp_path / "standalone").guidance
+    legacy.append_once({"target_type": "thread", "target_id": "t", "message": "before"}, dedupe_key="original")
+    rpath = store.storage.guidance_dedupe_path("original")
+    rpath.parent.mkdir(parents=True, exist_ok=True)
+    rpath.write_bytes(legacy.storage.guidance_dedupe_path("original").read_bytes())
     seen = []
     read = _ConversationOlderFiles.read
 
@@ -277,7 +282,8 @@ def test_each_domain_reads_only_its_own_legacy_sources_before_begin(tmp_path, mo
     with kept_files.writable_process_scope():
         try:
             store.guidance.ledger.pending_index().ensure_db_active()
-            assert gpath in seen and opath not in seen and opath.exists() and not gpath.exists()
+            assert gpath in seen and rpath in seen and opath not in seen
+            assert opath.exists() and not gpath.exists() and not rpath.exists()
             seen.clear()
             store.observations._index.ensure_obs_db_active()
             assert opath in seen and gpath not in seen and not opath.exists()

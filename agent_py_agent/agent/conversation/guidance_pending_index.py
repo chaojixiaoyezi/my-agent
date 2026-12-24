@@ -10,6 +10,7 @@ import os
 import sqlite3
 import stat
 import threading
+import time
 import uuid
 from contextlib import closing, contextmanager
 from dataclasses import replace
@@ -173,12 +174,45 @@ class GuidancePendingIndex(ObservationIndex):
                 "user_ws_guidance_ack_batch",
             )
         )
-        missing = [name for name in names if f"user:{owner_root}:{name}" not in kept_files._CHECKED_LEGACY_FAMILIES]
-        if missing:
-            with kept_files.transaction(owner_root, scope="user", durable=True,
-                                        wait_ms=conversation_write_wait_ms(blocking, deadline)):
-                for name in missing:
-                    kept_files.switch_family(owner_root, FAMILIES[name])
+        prepared = []
+        for name in names:
+            if f"user:{owner_root}:{name}" in kept_files._CHECKED_LEGACY_FAMILIES:
+                continue
+            family = FAMILIES[name]
+            sources = _ConversationOlderFiles()
+            rows = kept_files._read_legacy_records(kept_files._scan_family_legacy_files(owner_root, family), sources)
+            prepared.append((family, sources, rows))
+        if not prepared:
+            return
+        # 978：旧回执/引用原来由 switch_family 在个人库的写锁内打开；现在同样的读和版本记录均已结束。
+        with kept_files.transaction(owner_root, scope="user", durable=True,
+                                    wait_ms=conversation_write_wait_ms(blocking, deadline)):
+            for family, sources, rows in prepared:
+                def install(conn, first, older, *, family=family, sources=sources, rows=rows):
+                    new = []
+                    switched = None if first else conn.execute(
+                        "SELECT switched_ns FROM kept_families WHERE family=?", (family.name,),
+                    ).fetchone()[0]
+                    for key, body, stamp in rows:
+                        live = conn.execute("SELECT body FROM kept_files WHERE family=? AND key=?",
+                                            (family.name, key)).fetchone()
+                        if live is not None:
+                            if bytes(live[0]) != body:
+                                raise GuidanceIndexIncomplete(f"legacy_json_content_conflict count=1: {family.name}/{key}")
+                        elif switched is not None and (not switched or stamp < switched):
+                            raise GuidanceIndexIncomplete(f"legacy_json_retired_or_unknown count=1: {family.name}/{key}")
+                        else:
+                            new.append((key, body, stamp))
+                    if new:
+                        kept_files._insert_switched_family_rows(conn, family, new)
+                        if first:
+                            # 首批插入会先建立 changes 行；保留通用小文件家族判断旧副本用的切换时刻。
+                            conn.execute("UPDATE kept_families SET switched_ns=? WHERE family=?",
+                                         (time.time_ns(), family.name))
+                    older.afterwards(sources.finish)
+
+                kept_files.adopt_tables(owner_root, family.name, found=lambda rows=rows: bool(rows),
+                                        install=install, scope="user", for_write=True)
 
     def _collect_legacy_delivered_pairs(self, older):
         pairs: list[tuple[str, float]] = []
