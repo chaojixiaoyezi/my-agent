@@ -9,6 +9,7 @@ from agent_py_agent.agent.conversation import BackgroundMainAgentScheduler, stor
 from agent_py_agent.agent.conversation.background_delivery import flush_attention
 from agent_py_agent.agent.scheduler.dispatch import _AttentionWake
 from agent_py_agent.agent.scheduler.monitor_attention import NOTICE_ATTEMPTS_MAX_COUNT
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.test_scheduler_str3_review import _attention_wakes, _commit_settlement
 from agent_py_agent.tests.test_scheduler_stuck_round_self_heal import OWNERS, _notices, _stuck_round
 
@@ -20,6 +21,9 @@ def test_thread_io_failure_retains_attention_delivery_attempts(tmp_path, owner, 
     _clock, current = _commit_settlement(agent, repo, job, run, monkeypatch)
     store = agent.conversation_store
     original = Path.read_text
+    original_kept_read = kept_files.read
+    original_kept_stat = kept_files.stat
+    original_kept_read_with_stat = kept_files.read_with_stat
     source = store.storage.thread_path(job["thread_id"])
     store_threads._drop_cached_thread(source)
 
@@ -28,9 +32,27 @@ def test_thread_io_failure_retains_attention_delivery_attempts(tmp_path, owner, 
             raise OSError(errno.EIO, "synthetic temporary thread read")
         return original(path, *args, **kwargs)
 
+    def read_kept(path, *args, **kwargs):
+        if Path(path) == source:
+            raise OSError(errno.EIO, "synthetic temporary thread read")
+        return original_kept_read(path, *args, **kwargs)
+
+    def stat_kept(path, *args, **kwargs):
+        if Path(path) == source:
+            raise OSError(errno.EIO, "synthetic temporary thread read")
+        return original_kept_stat(path, *args, **kwargs)
+
+    def read_with_stat_kept(path, *args, **kwargs):
+        if Path(path) == source:
+            raise OSError(errno.EIO, "synthetic temporary thread read")
+        return original_kept_read_with_stat(path, *args, **kwargs)
+
     publisher = _AttentionWake(job["job_id"])
     with monkeypatch.context() as fault:
         fault.setattr(Path, "read_text", read_text)
+        fault.setattr(kept_files, "read", read_kept)
+        fault.setattr(kept_files, "stat", stat_kept)
+        fault.setattr(kept_files, "read_with_stat", read_with_stat_kept)
         thread, error = store.threads.load_report(job["thread_id"])
         assert thread is None and error["category"] == "io"
         for _ in range(NOTICE_ATTEMPTS_MAX_COUNT):
