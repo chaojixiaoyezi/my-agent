@@ -3135,7 +3135,7 @@ def _load_cache_thread_stamp(thread) -> tuple:
 
 
 # 函数用途: 一个文件夹和它下面几样东西的戳；文件夹还没有，里面的就不用再一个个看。
-def _folder_stamps(folder: Path, *names: str) -> tuple:
+def _folder_stamps(folder: Path, names: tuple[str, ...]) -> tuple:
     own = _path_stamp(folder)
     return own, *(None if own is None else _path_stamp(folder / name) for name in names)
 
@@ -3152,12 +3152,12 @@ def _load_cache_freshness(agent, store, thread, scope, root: Path, path: Path) -
     revision = store.messages.history_revision(tid, once_per_step=True)
     hot = revision[1][:5] if revision[1] is not None else None  # 和 path_signature 同样的五项，刚看过，不再看一次
     archive, evidence = path.parent / "archive" / tid, root / "evidence" / tid
-    transcript_static = (revision[0], *_folder_stamps(archive, "index"))
+    transcript_static = (revision[0], *_folder_stamps(archive, ("index",)))
     compact_static = (
         _path_stamp(root / "conversations" / f"{tid}.jsonl"),
         _path_stamp(root / "conversations" / f"{tid}.meta.json"),
         _path_stamp(root / "archive" / tid),
-        *_folder_stamps(evidence, "indexes", "timeline"),
+        *_folder_stamps(evidence, ("indexes", "timeline")),
     )
     segments = segment_identity(root)
     static = (str(path), scope, _load_cache_thread_stamp(thread), _backend_view_key(getattr(agent, "backend", None)),
