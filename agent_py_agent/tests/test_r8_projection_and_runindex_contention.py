@@ -42,6 +42,8 @@ from agent_py_agent.agent.subagents.services.persistence import service as persi
 from agent_py_agent.agent.tooling.process_session_store import ProcessSessionListReport
 from agent_py_agent.cli import gateway_loops
 from agent_py_agent.cli.gateway_loops import LaneIdle
+from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.tests.kept_helpers import drop_kept, kept_paths
 
 
 def _make_gateway_paths(tmp_path: Path):
@@ -72,7 +74,9 @@ def test_repair_terminal_projections_stops_after_unprojected_settle_exceeds_slic
             paths, claim.path, paths.done, req_id,
             terminal_response={"id": req_id, "status": "done", "ok": True},
         )
-        (paths.done / canonical.name).unlink()
+        drop_kept(paths.done / canonical.name)
+        if kept_files.is_enabled(paths.root, scope="gateway"):
+            kept_files.set_pending_cas(canonical, 1)
         canonicals.append(canonical)
     index = RecoveryPendingIndex(paths.root)
     index.refresh("terminal", paths.terminal, force=True)
@@ -99,9 +103,14 @@ def test_repair_terminal_projections_stops_after_unprojected_settle_exceeds_slic
     assert settle_calls == [canonicals[0].stem]
     assert page["budget_exhausted"] and page["scan_pending"]
     cursor = paths.root / "projection_state" / "terminal_cursor.json"
-    assert read_json_snapshot(cursor).payload["last_name"] == canonicals[0].name
+    cursor_payload = (
+        recovery._KEPT_TERMINAL_CURSORS[cursor]
+        if kept_files.is_enabled(paths.root, scope="gateway")
+        else read_json_snapshot(cursor).payload
+    )
+    assert cursor_payload["last_name"] == canonicals[0].name
     assert index.page("terminal") == original_pending
-    assert not list(paths.done.glob("*.json"))
+    assert not kept_paths(paths.done, "*.json")
 
 
 def test_close_existing_capability_requests_and_metadata_mutation_honor_retry_deadline(tmp_path):
