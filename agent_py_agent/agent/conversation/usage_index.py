@@ -13,11 +13,11 @@ import json
 import math
 import os
 import sqlite3
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-import time
 from typing import Any
 
 from ..runtime_errors import DataCorruptionError
@@ -845,6 +845,7 @@ def append_event_in_db(
     identity_fn: Callable[[ThreadModelUsageEvent], dict[str, Any]],
     replay_fn: Callable[[ThreadModelUsageEvent, ThreadModelUsageEvent, bool], ThreadModelUsageEvent],
     delta_fn: Callable[[ThreadModelUsageEvent, dict[str, Any] | None, list[dict[str, Any]]], ThreadModelUsageEvent],
+    require_thread: Callable[[str], Any] | None = None,
 ) -> ThreadModelUsageEvent:
     family_name = family_name_for_space(space)
     is_snap = snapshot_request is not None
@@ -855,6 +856,8 @@ def append_event_in_db(
             return replay_fn(replayed, snapshot, is_snap)
     scope_key = encode_scope_key(scope_fn(snapshot.to_dict()))
     with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
+        if require_thread is not None:
+            require_thread(snapshot.thread_id)
         if not checked:
             switch_usage_space(owner_root, space, directory, scope_fn=scope_fn, identity_fn=identity_fn)
         _require_thread_source(conn, space, snapshot.thread_id)

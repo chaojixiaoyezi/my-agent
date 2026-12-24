@@ -7,10 +7,10 @@ import json
 import re
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Iterable
 from dataclasses import replace
 from pathlib import Path
-import time
 from typing import Any
 
 from ..common.json_io import (
@@ -255,6 +255,7 @@ class ModelUsageStore:
                 identity_fn=_model_usage_identity_payload,
                 replay_fn=self._replay,
                 delta_fn=self._delta_event,
+                require_thread=self._require_thread,
             )
         return self._append_unrooted_file(event, snapshot_request=None)
 
@@ -279,6 +280,7 @@ class ModelUsageStore:
                 identity_fn=_model_usage_identity_payload,
                 replay_fn=self._replay,
                 delta_fn=self._delta_event,
+                require_thread=self._require_thread,
             )
         return self._append_unrooted_file(snapshot, snapshot_request=request)
 
