@@ -2291,7 +2291,7 @@ def delete_batch_cas(
     with transaction(root, scope=scope, durable=durable) as conn:
         for fam, key, expected_rev in items:
             cursor = conn.execute(
-                "DELETE FROM kept_files WHERE family=? AND key=? AND revision=? AND pending=0",
+                "DELETE FROM kept_files WHERE family=? AND key=? AND revision=?",
                 (fam, key, int(expected_rev)),
             )
             if cursor.rowcount:
