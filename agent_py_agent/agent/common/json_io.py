@@ -679,7 +679,9 @@ def _kept_payload_mtime_ns(family_name: str, payload: object) -> int | None:
     if not isinstance(payload, dict):
         return None
     if family_name == "gateway_request_terminal":
-        ts = payload.get("ended_at")
+        ts = payload.get("completed_at")
+        if ts is None:
+            ts = payload.get("ended_at")
     elif family_name == "gateway_input_receipt" and payload.get("state") == "consumed":
         ts = payload.get("updated_at")
     else:

@@ -36,6 +36,7 @@ from ..common import nofollow_fs
 from ..common.fast_dataclass import fast_frozen
 from ..common.json_io import (
     _descriptor_matches_lock_path,
+    _kept_payload_mtime_ns,
     _read_raw_file_bytes,
     check_io_deadline,
     lock_descriptor_still_current,
@@ -334,7 +335,8 @@ def write_json_file_atomic(
         current, _readable, _raw, _version = _read_json_dict_unlocked_report(path)
         require_schema_generation(current)
         kept = _kept_files()
-        is_kept = kept.active_ref(path) is not None
+        kept_ref = kept.active_ref(path)
+        is_kept = kept_ref is not None
         if (prepared_path is not None or gateway_initial_write_path.get() == path) and (
             _version is not None or (kept.exists(path) if is_kept else (os.name == "nt" and os.path.lexists(path)))
         ):
@@ -373,7 +375,11 @@ def write_json_file_atomic(
                 if prepared_path is None:
                     write_private_json_file_atomic_no_newline_unlocked(path, payload, sort_keys=sort_keys, **options)
                 elif is_kept:
-                    kept.write(path, prepared_path.read_bytes())
+                    kept.write(
+                        path,
+                        prepared_path.read_bytes(),
+                        mtime_ns=_kept_payload_mtime_ns(kept_ref.family.name, payload),
+                    )
                     _unlink_tmp_file(prepared_path)
                 else:
                     # 首次发布的私有文件已经刷盘，仍通过原事务核对目标、代次和截止时间。
