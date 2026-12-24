@@ -3,11 +3,20 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 
+import pytest
+
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
     RecoveryPendingIndex,
     projection_file_stamp,
 )
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.test_s4_5f_projection_stall_idle import _dispatcher, _install_repair
+
+
+@pytest.fixture(autouse=True)
+def _legacy_file_mode():
+    with kept_files.writable_process_scope(False):
+        yield
 
 # 满页而毫无进展的终态待核行数（多于一页 16 条）。
 _STALLED_ROWS_COUNT = 19

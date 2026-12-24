@@ -20,6 +20,13 @@ from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.io import readonly_sqlite, verified_read_cache
 from agent_py_agent.agent.runtime_db.recovery_guard import request_runtime_db_recovery
 from agent_py_agent.agent.settings.config import AgentConfig
+from agent_py_agent.agent.user_space import kept_files
+
+
+@pytest.fixture(autouse=True)
+def _legacy_file_mode():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 def _write_receipt(receipt_dir: Path, req_id: str, *, owner_id: str) -> Path:
@@ -182,7 +189,8 @@ def test_input_reconcile_regression_guard_steady_zero_opens_and_hot_coalescing(t
     monkeypatch.setattr(verified_read_cache, "cache_entry_trustworthy", lambda _ns: True)
     paths, agent, receipt_dir = _make_settled_receipt_env(tmp_path)
 
-    # Warm both caches.
+    # Warm both caches (first read creates .generation.lock sidecar, second caches steady-state idle proof).
+    assert inbox_fairness.reconcile_gateway_inbox(paths, limit=16, slice_ms=75) is None
     assert inbox_fairness.reconcile_gateway_inbox(paths, limit=16, slice_ms=75) is None
     s1 = input_delivery_service.reconcile_gateway_input_receipts(
         paths, agent, limit=16, deadline=time.monotonic() + 5.0,

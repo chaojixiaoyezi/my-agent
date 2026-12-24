@@ -5,6 +5,13 @@ import json
 import pytest
 
 from agent_py_agent.agent.gateway_parts import http_handlers
+from agent_py_agent.agent.user_space import kept_files
+
+
+@pytest.fixture(autouse=True)
+def _legacy_file_mode():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 @pytest.mark.parametrize("metadata", [{"message_id": "ordinary-message"}, {"gateway_input_request_id": "ordinary-id"}, {}])

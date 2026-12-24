@@ -16,6 +16,13 @@ from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.io import readonly_sqlite, verified_read_cache
 from agent_py_agent.agent.runtime_db.recovery_guard import request_runtime_db_recovery
 from agent_py_agent.agent.settings.config import AgentConfig
+from agent_py_agent.agent.user_space import kept_files
+
+
+@pytest.fixture(autouse=True)
+def _legacy_file_mode():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 def _write_settled_terminal(paths, req_id: str, *, owner_id: str) -> tuple[Path, str]:

@@ -16,8 +16,15 @@ from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_fold
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
 from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
 from agent_py_agent.agent.io.projection_read_error import ProjectionReadUnavailableError
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.cli.gateway_loops import _RequestDispatcher
+
+
+@pytest.fixture(autouse=True)
+def _legacy_file_mode():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 @pytest.fixture(params=[OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "fixture")],

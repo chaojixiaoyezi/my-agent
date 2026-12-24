@@ -17,6 +17,7 @@ from agent_py_agent.agent.gateway_parts import input_delivery_service as deliver
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.cli import gateway_loops
 
 
@@ -24,7 +25,8 @@ from agent_py_agent.cli import gateway_loops
 def _clean_caches():
     with delivery._QUEUED_MATERIALIZED_LOCK:
         delivery._QUEUED_MATERIALIZED_CACHE.clear()
-    yield
+    with kept_files.writable_process_scope(False):
+        yield
     with delivery._QUEUED_MATERIALIZED_LOCK:
         delivery._QUEUED_MATERIALIZED_CACHE.clear()
 
