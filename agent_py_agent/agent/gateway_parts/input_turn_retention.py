@@ -5,6 +5,7 @@ import errno
 import hashlib
 import json
 import os
+import sqlite3
 import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -12,12 +13,14 @@ from pathlib import Path
 from ..common import json_io
 from ..common.host_path_safety import is_real_directory_within
 from ..common.nofollow_fs import (
+    ManagedFileReadLimitExceeded,
     ensure_private_dir,
     open_directory_beneath,
     read_bytes_beneath,
     write_bytes_atomic_beneath,
 )
 from ..runtime_errors import DataCorruptionError
+from ..user_space import kept_files
 from .io import (
     _cleanup_orphan_lock_at,
     retire_gateway_turn_transition,
@@ -48,14 +51,41 @@ def turn_ref_birth(paths, *, blocking=True, exclusive=False, create=False):
         os.close(descriptor)
 
 
+class _TerminalSourceConflict(DataCorruptionError):
+    reason_code = "INPUT_TURN_REF_TERMINAL_SOURCE_CONFLICT"
+
+
+def _has_live_request(paths, request_id, deadline):
+    with kept_files.readonly_probe_scope(paths.root, scope="gateway", deadline=deadline):
+        for folder in (paths.inbox, paths.processing):
+            path = folder / (request_id + '.json')
+            if os.path.lexists(path) or (kept_files.active_ref(path) is not None and kept_files.exists(path)):
+                return True
+    return False
+
+
 def _terminal(paths, request_id, before, *, input_request=None, deadline=None):
     from .owner_retention import _aged_archived_terminal, lookup_sealed_receipt
 
     json_io.check_io_deadline(deadline)
-    raw = read_bytes_beneath(paths.root, (*paths.terminal.relative_to(paths.root).parts, request_id + '.json'), max_bytes=1048576, require_dir_fd=True)
+    path = paths.terminal / (request_id + '.json')
+    relative = path.relative_to(paths.root)
+    # 与旧原件同一 1 MiB 读取边界；库行的总长和正文片段来自同一个版本。
+    max_bytes = 1048576
+    raw = read_bytes_beneath(paths.root, relative.parts, max_bytes=max_bytes, require_dir_fd=True)
+    with kept_files.readonly_probe_scope(paths.root, scope="gateway", deadline=deadline):
+        if kept_files.active_ref(path) is not None:
+            stored = kept_files.read_with_stat(path, tail_bytes=max_bytes)
+            if stored is not None:
+                body, info = stored
+                if info.st_size > max_bytes:
+                    raise ManagedFileReadLimitExceeded(max_bytes, info.st_size)
+                if raw is not None and raw != body:
+                    raise _TerminalSourceConflict("gateway terminal sources disagree", record_family="gateway_request_terminal",
+                                                  invariant="same_terminal_bytes", record_key=request_id)
+                raw = body
     if raw is None:
-        raw = lookup_sealed_receipt(paths, str((paths.terminal / (request_id + '.json')).relative_to(paths.root)),
-                                    deadline=deadline)
+        raw = lookup_sealed_receipt(paths, str(relative), deadline=deadline)
     if raw is None:
         return False
     row = json.loads(raw)
@@ -69,7 +99,7 @@ def _terminal(paths, request_id, before, *, input_request=None, deadline=None):
                 or row.get(MANAGED_BUSINESS_INGRESS_KEY) != input_request.get(MANAGED_BUSINESS_INGRESS_KEY)):
             return False
     return (_aged_archived_terminal(row, request_id, before)
-            and not any(os.path.lexists(folder / (request_id + '.json')) for folder in (paths.inbox, paths.processing)))
+            and not _has_live_request(paths, request_id, deadline))
 
 
 def _retire_ref(paths, path, before, *, deadline=None):
@@ -100,7 +130,7 @@ def _retire_ref(paths, path, before, *, deadline=None):
             return 0
         if turn_id != request_id and not stack.enter_context(try_gateway_turn_transition(paths, turn_id)):
             return 0
-        if any(os.path.lexists(folder / (request_id + '.json')) for folder in (paths.inbox, paths.processing)):
+        if _has_live_request(paths, request_id, deadline):
             return 0
         if not _terminal(paths, turn_id, before, input_request=receipt.prepared_request, deadline=deadline):
             return 0
@@ -128,7 +158,7 @@ def _retire_ref(paths, path, before, *, deadline=None):
 def retire_turn_refs_slice(paths, *, before, max_entries=128, max_ms=25, commit_transition=None,
                            deadline=None):
     """复用有界目录游标，宽限至少七天；未知、活跃及锁忙只保留。"""
-    result = {'complete': False, 'scanned_entries': 0, 'bytes': 0, 'archived_entries': 0, 'errors': []}
+    result = {'complete': False, 'scanned_entries': 0, 'bytes': 0, 'archived_entries': 0, 'errors': [], 'protected': {}}
     root = paths.root / 'input_receipts/by_turn'
     local_deadline = time.monotonic() + max_ms / 1000
     deadline = local_deadline if deadline is None else min(local_deadline, deadline)
@@ -189,7 +219,11 @@ def retire_turn_refs_slice(paths, *, before, max_entries=128, max_ms=25, commit_
                         commit_transition(retire_directory)
             # 引用指向的回执读不出（旧版 v3、坏账）同属"未知只保留"：记一条带登记码的条目后继续本片，
             #   不能让一条坏账每轮中止整片维护；条目须带 code 才是合法的车道回执。
-            except (OSError, ValueError, TypeError, DataCorruptionError) as error:
+            except (OSError, ValueError, TypeError, sqlite3.Error, DataCorruptionError) as error:
+                if isinstance(error, _TerminalSourceConflict):
+                    reason = error.reason_code
+                    result['protected'][reason] = result['protected'].get(reason, 0) + 1
+                    continue
                 if isinstance(error, BlockingIOError):
                     if time.monotonic() >= deadline:
                         iterator.pending = path
@@ -228,4 +262,5 @@ def maintain_input_turn_refs_lane(request):
         max_entries=min(STORAGE_LANE_SLICE_ENTRIES, request.budget.max_items or STORAGE_LANE_SLICE_ENTRIES, byte_items),
         max_ms=max_ms, commit_transition=request.run_write, deadline=remaining)
     return {'cursor': {}, 'complete': report['complete'], 'items': report['scanned_entries'],
-            'bytes': report['bytes'], 'deleted_items': report['archived_entries'], 'errors': report['errors']}
+            'bytes': report['bytes'], 'deleted_items': report['archived_entries'], 'errors': report['errors'],
+            'protected': report['protected']}

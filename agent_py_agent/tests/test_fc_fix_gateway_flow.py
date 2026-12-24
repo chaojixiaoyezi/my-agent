@@ -123,3 +123,53 @@ def test_processing_stats_and_legacy_tail_do_not_select_the_body(tmp_path, monke
     assert any("key, mtime_ns, revision, length(body)" in q for q in selects)
     assert any("substr(body" in q for q in selects)
     assert not any("select body," in q or "revision, body from" in q for q in selects)
+
+
+def test_kept_terminal_is_evidence_only_while_no_live_request_remains(tmp_path):
+    from agent_py_agent.agent.gateway_parts import input_turn_retention as retention
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.tests.kept_helpers import put_kept
+
+    paths = gateway_paths_from_root(tmp_path)
+    row = {"id": "turn", "schema_version": "gateway_terminal_request.v1", "turn_phase": "closed",
+           "status": "done", "completed_at": 1}
+    put_kept(paths.terminal / "turn.json", row)
+    assert not (paths.terminal / "turn.json").exists()
+    assert retention._terminal(paths, "turn", before=2)
+    put_kept(paths.processing / "turn.json", {"id": "turn", "status": "processing"})
+    assert not retention._terminal(paths, "turn", before=2)
+
+
+def test_mixed_terminal_sources_are_preserved_and_counted(tmp_path):
+    from agent_py_agent.agent.gateway_parts import input_turn_retention as retention
+    from agent_py_agent.tests.test_r8_input_turn_retention import _case
+
+    paths, receipt, ref = _case(tmp_path)
+    old = paths.terminal / (receipt.target_turn_id + ".json")
+    old.parent.mkdir(parents=True, exist_ok=True)
+    previous = b'{"id":"turn-001"}'
+    old.write_bytes(previous)
+    result = retention.retire_turn_refs_slice(paths, before=receipt.updated_at + 1, max_entries=128, max_ms=1000)
+    assert not result["errors"]
+    assert result["protected"] == {"INPUT_TURN_REF_TERMINAL_SOURCE_CONFLICT": 1}
+    assert result["archived_entries"] == 0 and ref.exists() and old.read_bytes() == previous
+
+
+def test_direct_and_workspace_virtual_threads_are_in_conversation_snapshot(tmp_path):
+    from agent_py_agent.agent.gateway_parts.background_resource_report import (
+        _discover_conversation_snapshot,
+    )
+    from agent_py_agent.tests.kept_helpers import put_kept
+
+    owner = tmp_path / "owners" / "local" / "reader"
+    owner.mkdir(parents=True)
+    direct = owner / "conversations"
+    workspace = owner / "workspace" / "runtime" / "workspaces" / "desk" / "conversations"
+    for root in (direct, workspace):
+        put_kept(root / "threads" / "one.json", {"thread_id": "one"})
+        assert not root.exists()
+    with kept_files.writable_process_scope(False):
+        snapshot = _discover_conversation_snapshot(owner, None, ())
+    assert not snapshot.discovery_error and not snapshot.wake_error
+    assert {root for root, _ in snapshot.stores} == {direct, workspace}
+    assert not direct.exists() and not workspace.exists()
