@@ -1116,7 +1116,7 @@ def _advance_root_page(storage, conn, directories, limit, debt, *, root_key: str
     if debt is not None and debt.following is not None:
         position = debt.following
         faults = {fault.source: fault for fault in debt.failures}
-    elif inspection is not None and _same_failed_sources(debt.failures):
+    elif debt is not None and inspection is not None and _same_failed_sources(debt.failures):
         # 本轮已经完成清点，确证同一坏件时保留证据，不必重读原件。
         return _RootPageAdvance(False, debt.failures, checkpoint, inspection=inspection)
     if inspection is None:
