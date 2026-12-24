@@ -569,7 +569,7 @@ class MemoryCuratorStateStore:
         write_json_file_atomic_unlocked(self.path, state.to_dict(), sort_keys=True)
 
 
-def curator_source_revision(home, state=None):
+def curator_source_revision(home, state=None, *, probe_db: bool = True):
     """目录指纹来自可信 owner 身份和原模型目录版本，不读档案正文；无法取证则保留原重探。"""
     from ..owner_activity_index import orphan_owner_ref
     from ..settings.model_profiles import model_catalog_generation
@@ -587,7 +587,7 @@ def curator_source_revision(home, state=None):
             paths = SimpleNamespace(config_dir=root / "config", owner_provider=identity.provider,
                                     owner_kind=identity.owner_kind, owner_id=identity.owner_id)
             generation = model_catalog_generation(paths)
-        return dispatch_stamp(Path(home), state, generation)
+        return dispatch_stamp(Path(home), state, generation, probe_db=probe_db)
     except (OSError, ValueError):
         return ""
 

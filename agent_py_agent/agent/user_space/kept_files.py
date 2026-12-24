@@ -1507,14 +1507,17 @@ def change_token(
         if resolved.family.name not in changes_map:
             return None
         return changes_map[resolved.family.name]
-    if not _ensure_family_active(resolved.root, resolved.family):
+    if not is_family_marked(resolved.root, resolved.family):
         return None
-    with _borrow_read_connection(resolved.root, resolved.family.scope) as conn:
+
+    def read_changes(conn: sqlite3.Connection) -> int:
         row = conn.execute(
             "SELECT changes FROM kept_families WHERE family=?",
             (resolved.family.name,),
         ).fetchone()
-    return int(row[0]) if row is not None else 0
+        return int(row[0]) if row is not None else 0
+
+    return peek(resolved.root, read_changes, scope=resolved.family.scope)
 
 
 def _page_of_ref(

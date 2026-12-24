@@ -1444,14 +1444,15 @@ def _owner_proof_digest(owner_home: Path) -> tuple[str, int]:
     ]
     for root in _store_roots(owner_home, probe_db=False):
         plan_rev = _wake_planning_rev_for_root(root)
-        parts.append((str(root), _dir_own_signature(root / "messages"), _dir_own_signature(root / "threads"),
+        parts.append((str(root), _dir_own_signature(root / "messages", probe_db=False),
+                      _dir_own_signature(root / "threads", probe_db=False),
                       plan_rev,
                       _disk_only_wake_dir_signature(root / "wake_queue" / "urgent"),
                       _disk_only_wake_dir_signature(root / "wake_queue" / "normal"),
                       *(_entries_stamp(root / name, "", deadline) for name in (
                           "wake_queue/attempts", "progress_policies", "tasks"))))
     if (owner_home / "memory/curator/state.json").is_file():
-        parts.append(_soft_revision(owner_home))
+        parts.append(_soft_revision(owner_home, probe_db=False))
     return hashlib.blake2b(repr(parts).encode("utf-8", "surrogatepass"), digest_size=16).hexdigest(), len(parts)
 
 
@@ -1504,13 +1505,14 @@ def _dir_entries_signature(root: Path, pattern: str) -> tuple[Any, ...]:
         return (("scan_error",),)
 
 
-def _dir_own_signature(root: Path) -> tuple[int, ...]:
+def _dir_own_signature(root: Path, *, probe_db: bool = True) -> tuple[int, ...]:
     """目录结构指纹包含链接数，避免粗粒度时钟下新增用户等到TTL才发现。"""
-    from .user_space import kept_files
+    if probe_db:
+        from .user_space import kept_files
 
-    tok = kept_files.change_token(root)
-    if tok is not None:
-        return (0, int(tok))
+        tok = kept_files.change_token(root)
+        if tok is not None:
+            return (0, int(tok))
     try:
         return _directory_metadata(root.stat())
     except OSError:
@@ -2397,8 +2399,8 @@ def _owner_runtime_wake_due(owner_home: Path, deadline_out: list[float] | None) 
     return False
 
 
-def _soft_revision(home):
-    revision = curator_source_revision(home)
+def _soft_revision(home, *, probe_db: bool = True):
+    revision = curator_source_revision(home, probe_db=probe_db)
     config = _DISCOVERY_CURATOR_CONFIG.get()
     return f"{revision}:{config.revision()}" if revision and config is not None else revision
 
