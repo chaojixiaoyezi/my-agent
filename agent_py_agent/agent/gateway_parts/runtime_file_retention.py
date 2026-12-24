@@ -1233,6 +1233,7 @@ def _ensure_gw_seg_ready(paths: GatewayPaths) -> None:
 
 @contextmanager
 def _segment_index(paths, *, write=False, deadline=None, wait_for_index: bool = False):
+    from ..runtime_db.recovery_guard import sqlite_attempt_busy_timeout
     from ..user_space import kept_files
 
     check_io_deadline(deadline)
@@ -1245,10 +1246,16 @@ def _segment_index(paths, *, write=False, deadline=None, wait_for_index: bool = 
         if not archived and not has_legacy and not has_gw:
             yield None
             return
+        now = time.monotonic()
+        window = now + _ARCHIVE_INDEX_LOCK_WAIT_SECONDS
+        if deadline is not None and (wait_for_index or deadline <= window):
+            wait_ms = max(0, int((deadline - now) * 1000))
+        else:
+            wait_ms = max(0, int(_ARCHIVE_INDEX_LOCK_WAIT_SECONDS * 1000))
         try:
             if has_legacy or (archived and not has_gw):
                 _ensure_gw_seg_ready(paths)
-            with kept_files._borrow_read_connection(paths.root, "gateway") as db:
+            with kept_files._borrow_read_connection(paths.root, "gateway") as db, sqlite_attempt_busy_timeout(db, wait_ms):
                 if archived:
                     has_table = db.execute(
                         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gw_seg_files'"
@@ -1268,7 +1275,7 @@ def _segment_index(paths, *, write=False, deadline=None, wait_for_index: bool = 
             with _terminal_loose_roots_lock:
                 _GW_SEG_READY_ROOTS.discard(Path(os.path.realpath(paths.root)))
             _ensure_gw_seg_ready(paths)
-            with kept_files._borrow_read_connection(paths.root, "gateway") as db:
+            with kept_files._borrow_read_connection(paths.root, "gateway") as db, sqlite_attempt_busy_timeout(db, wait_ms):
                 yield _PlainRows(db)
         except sqlite3.Error as exc:
             if (exc.sqlite_errorcode & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
