@@ -1,6 +1,7 @@
 """单一虚构用户的本地收发账；不用飞书服务。"""
 import pytest
 
+from agent_py_agent.agent.adapter import host_delivery_settlement as settlement
 from agent_py_agent.agent.adapter.delivery import GatewayReplyDeliveryStore, PendingGatewayReply
 from agent_py_agent.agent.adapter.ingress import GatewayIngressStore, build_gateway_ingress_record
 from agent_py_agent.agent.adapter.lifecycle_records import adapter_lifecycle_records
@@ -65,3 +66,11 @@ def test_half_migrated_ledger_reads_each_family_from_its_own_source(tmp_path):
         with pytest.raises(ProjectionReadUnavailableError) as status:
             store.pending()
         assert status.value.reason == "projection_incomplete"
+
+def test_directory_to_key_cursor_keeps_published_counts_not_the_running_subtotal(tmp_path):
+    published = {"as_of": 12, "by_reason": {"DELIVERY_RECIPIENT_REJECTED": 2}, "count_complete": True}
+    old = {**published, "phase": "sent", "scan": {"directory_identity": [1, 2], "offset": 3},
+           "observed": {"DELIVERY_RECIPIENT_REJECTED": 1}}
+    result = settlement._advance_kept_page(None, tmp_path, None, old, 20, items=0, size=0, deadline=None)
+    assert not result["complete"]
+    assert result["cursor"] == {**published, "phase": "pending"}

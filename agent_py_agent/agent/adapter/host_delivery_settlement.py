@@ -330,6 +330,10 @@ def _reclaim_or_count_kept(io, root, name, now, counters, meter):
 def _advance_kept_page(io, root, kept_target, cursor, now, *, items, size, deadline):
     from ..user_space import kept_files
 
+    if cursor.get('scan') and 'after_key' not in cursor['scan']:
+        # 旧目录坐标和本轮小计是同一份进度；跨介质重算，两者都不能沿用。
+        cursor = {k: cursor[k] for k in ('as_of', 'by_reason', 'count_complete') if k in cursor}
+        cursor['phase'] = 'pending'
     due = cursor.get('next_audit_at')
     if _stamp(due) and due - _GRACE_SECONDS <= now < due:
         return _result(cursor, True)
