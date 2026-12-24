@@ -303,7 +303,8 @@ def test_2_python_layer_filesystem_call_ceiling(tmp_path: Path, monkeypatch, cha
 
             def _is_runtime_db_guard(path_str: str) -> bool:
                 leaf = os.path.basename(path_str)
-                return leaf.startswith("runtime.db") or path_str == str(owner)
+                # 已经开着的描述符换个方式再拿一次，不碰文件系统
+                return leaf.startswith("runtime.db") or path_str == str(owner) or path_str.startswith("/proc/self/fd/")
 
             def _wrap(name, fn):
                 def _wrapped(first, *args, **kwargs):

@@ -90,6 +90,7 @@ def test_record_stamps_see_committed_processing_on_next_read(tmp_path):
     paths = gateway_paths_from_root(tmp_path / "gateway")
     with kept_files.writable_process_scope():
         try:
+            assert kept_files.active_dir(paths.inbox) is not None and kept_files.active_dir(paths.processing) is not None
             view = http_handlers._StatusRequestCounts(paths)
             previous = view.stamp()
             previous_hot = input_delivery_service._hot_area_stamp(paths)

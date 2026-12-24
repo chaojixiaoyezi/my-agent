@@ -117,9 +117,9 @@ def test_normal_census_checkpoint_requests_a_nonblocking_write(tmp_path, monkeyp
         waits = []
         begin = kept_files._begin_write
 
-        def observed(conn, path, wait_ms):
+        def observed(conn, path, wait_ms, **options):
             waits.append(wait_ms)
-            return begin(conn, path, wait_ms)
+            return begin(conn, path, wait_ms, **options)
 
         monkeypatch.setattr(kept_files, "_begin_write", observed)
         saved = settlement._publish_kept_shared_cursor(tmp_path, "gateway", "", {"phase": "pending"},

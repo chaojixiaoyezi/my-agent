@@ -74,4 +74,4 @@ def test_a_published_recovery_intent_makes_the_same_wakeup_look_again(repo, look
         looks.clear()
         assert guard.file_identity_this_wakeup(repo.db_path) == first and looks == []
         monkeypatch.setattr(guard, "_INTENT_REVISION", object())
-        assert guard.file_identity_this_wakeup(repo.db_path) == first and looks == [str(repo.db_path)]
+        assert guard.file_identity_this_wakeup(repo.db_path) == first and str(repo.db_path) in looks

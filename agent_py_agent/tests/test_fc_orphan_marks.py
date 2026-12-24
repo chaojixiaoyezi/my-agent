@@ -105,7 +105,7 @@ def test_the_mark_of_a_new_run_travels_with_the_execution_binding(place, monkeyp
         kept_files._ensure_family_active(paths.root, family)  # the one-time look for older files is not part of a question
     commits = []
     real = kept_files._begin_write
-    monkeypatch.setattr(kept_files, "_begin_write", lambda *args: commits.append(1) or real(*args))
+    monkeypatch.setattr(kept_files, "_begin_write", lambda *args, **options: commits.append(1) or real(*args, **options))
     changes.follow(home)
     with changes.in_hand():
         changes.note(owner)

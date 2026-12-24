@@ -29,7 +29,8 @@ def openings(monkeypatch):
     original = os.open
 
     def opening(path, *args, **kwargs):
-        seen.append(os.fspath(path))
+        if not os.fspath(path).startswith("/proc/self/fd/"):  # 已经开着的描述符换个方式再拿一次，不碰文件系统
+            seen.append(os.fspath(path))
         return original(path, *args, **kwargs)
 
     monkeypatch.setattr(os, "open", opening)
