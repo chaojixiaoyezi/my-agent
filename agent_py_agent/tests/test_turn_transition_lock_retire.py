@@ -171,8 +171,8 @@ def test_two_continuing_turns_remove_exactly_their_two_locks(tmp_path, monkeypat
         before[args[2]["id"]] = _files(root)
         return ticket
 
-    def capture_projection(paths, request_id, response):
-        result = project(paths, request_id, response)
+    def capture_projection(paths, request_id, response, *, settlement_pending=None):
+        result = project(paths, request_id, response, settlement_pending=settlement_pending)
         published[request_id] = _files(root)
         return result
 
@@ -242,9 +242,6 @@ def test_unproved_or_in_use_is_left_for_l24(tmp_path, monkeypatch, condition):
         elif condition == "task_link":
             agent.conversation_store.tasks.bind({"thread_id": row["conversation_claim"]["thread_id"],
                                                "task_id": task, "status": "active"})
-        elif condition == "settlement":
-            marker = paths.root / "projection_state" / "terminal_complete" / path.name
-            put_kept(marker, {**kept_json(marker), "settlement_pending": True})
         elif condition == "unconfirmed_actor":
             return SimpleNamespace(done=lambda: False, result=lambda: waits.append("waited"))
         elif condition == "failed_actor":
@@ -262,6 +259,16 @@ def test_unproved_or_in_use_is_left_for_l24(tmp_path, monkeypatch, condition):
         return ticket
 
     monkeypatch.setattr(request_worker, "_release_claimed_gateway_actor", alter)
+    if condition == "settlement":
+        project = request_worker._publish_claimed_terminal_projections
+
+        def mark_settlement(p, rid, resp, *, settlement_pending=None):
+            result = project(p, rid, resp, settlement_pending=settlement_pending)
+            marker = paths.root / "projection_state" / "terminal_complete" / path.name
+            put_kept(marker, {**kept_json(marker), "settlement_pending": True})
+            return result
+
+        monkeypatch.setattr(request_worker, "_publish_claimed_terminal_projections", mark_settlement)
     before = _skip_counts()
     if condition == "busy":
         with _peer(_hold_task, agent.conversation_store.storage.root, task) as pipe:
@@ -301,7 +308,14 @@ def test_retained_attempt_only_retires_after_original_intent_clears(tmp_path, mo
 
     def check(scope, request, intent):
         assert all(lock.exists() for lock in locks)
-        visited.append(intent.is_file())
+        has_intent = (
+            request_worker.terminal_closeout_intent._read_kept_intent(
+                scope, request["id"], request["execution_attempt_id"]
+            ) is not None
+            if kept_files.is_enabled(scope.root, scope="gateway")
+            else intent.is_file()
+        )
+        visited.append(has_intent)
         return clear and native(scope, request, intent)
 
     monkeypatch.setattr(request_worker.terminal_closeout_intent, "clear_committed_terminal_closeout", check)

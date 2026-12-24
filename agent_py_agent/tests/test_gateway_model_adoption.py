@@ -408,12 +408,14 @@ def test_conservative_budget_rejects_utf8_even_when_old_estimator_underreads(mon
 def test_atomic_write_failure_does_not_guess_submission_or_duplicate_http(tmp_path, monkeypatch, phase):
     from agent_py_agent.agent.common import json_io as common_json_io
     from agent_py_agent.agent.conversation.store import ConversationStore
+    from agent_py_agent.agent.user_space import kept_files
 
     fixture = actual_request(tmp_path)
     install_backend(monkeypatch, fixture)
     business, _ = fake_http(monkeypatch, fixture)
     thread_path = fixture.agent.conversation_store.storage.thread_path(fixture.thread_id)
     original_write = common_json_io._replace_with_retry
+    original_kept_write = kept_files.write
     original_require = fixture.agent.conversation_store.threads.require
     writes = []
 
@@ -426,6 +428,14 @@ def test_atomic_write_failure_does_not_guess_submission_or_duplicate_http(tmp_pa
             raise OSError("injected atomic persistence failure")
         return original_write(tmp, path, **kwargs)
 
+    def fail_kept_write(path, data, *, mtime_ns=None, durable=True, families=kept_files.FAMILIES):
+        if path == thread_path and model_adoption.MODEL_ADOPTION_KEY.encode("utf-8") in data and not writes:
+            writes.append(path)
+            if phase != "before_replace":
+                original_kept_write(path, data, mtime_ns=mtime_ns, durable=durable, families=families)
+            raise OSError("injected atomic persistence failure")
+        return original_kept_write(path, data, mtime_ns=mtime_ns, durable=durable, families=families)
+
     def require(thread_id):
         host = _HOST.get()
         if phase == "readback_unknown" and writes and host and host.adoption.commit_uncertain:
@@ -434,8 +444,9 @@ def test_atomic_write_failure_does_not_guess_submission_or_duplicate_http(tmp_pa
 
     # pdp 2026-10-03：pw2 之后 thread 写入走 common.json_io 的私有原子写
     #   （gateway_parts.io.write_json_file_atomic → write_private_json_file_atomic_no_newline
-    #   → common 的 _replace_with_retry），故障注入点跟着挪到真实函数上。
+    #   → common 的 _replace_with_retry）；kept_files 启用时走 kept_files.write。
     monkeypatch.setattr(common_json_io, "_replace_with_retry", fail_write)
+    monkeypatch.setattr(kept_files, "write", fail_kept_write)
     monkeypatch.setattr(fixture.agent.conversation_store.threads, "require", require)
     if phase == "before_replace":
         request_execution._run_gateway_ask(fixture.context)
