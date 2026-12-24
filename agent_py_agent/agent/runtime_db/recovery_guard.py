@@ -51,6 +51,8 @@ _UNGATED_OPENINGS: Counter[Path] = Counter()
 # S3-11a：跨线程停放的受守护连接，键为 (库绝对路径, 是否只读, 开启方标签)，值为后进先出的登记记录列表。
 #   停放中的记录不属于任何线程（不在任何线程的 _CONNECTIONS 里），仍留在 _HELD_CONNECTIONS 里按闲置计入 /status。
 _PARKED = OrderedDict()
+# 库路径 → 最近一次因为答这个人而用到它的时刻；后台车道来看一眼不算。这个库的连接全关掉时一起删。
+_SERVED_AT: dict[Path, float] = {}
 # 仅活跃作用域持有引用，最后一个使用者离开时关闭该模式唯一的空闲读连接。
 _READER_USERS = Counter()
 _OPENING_READERS = Counter()
@@ -126,9 +128,9 @@ def _after_fork():
     global _HELD_FEED, _HELD_LOCK, _PARKED, _PARKED_BY_PATH, _PARKED_PATH_COUNTS
     global _PARKED_LRU, _PARKED_LOCK, _UNCLOSED_PARKED, _UNCLOSED_RETIREMENT_CURSOR
     global _EXCLUSIVE_PATHS, _UNGATED_OPENINGS, _READER_USERS, _OPENING_READERS
-    global _HELD_PATH_COUNTS, _PARKED_EPOCHS, _QUIET_FOLDERS
+    global _HELD_PATH_COUNTS, _PARKED_EPOCHS, _QUIET_FOLDERS, _SERVED_AT
     _HELD_LOCK = threading.Lock()
-    _HELD_PATH_COUNTS, _PARKED_EPOCHS, _QUIET_FOLDERS = Counter(), {}, {}
+    _HELD_PATH_COUNTS, _PARKED_EPOCHS, _QUIET_FOLDERS, _SERVED_AT = Counter(), {}, {}, {}
     _HELD_FEED = GaugeFeed()
     _EXCLUSIVE_PATHS, _UNGATED_OPENINGS, _READER_USERS = {}, Counter(), Counter()
     _OPENING_READERS = Counter()
@@ -932,6 +934,7 @@ def _release_confirmed_runtime_connection(record) -> None:
             if not _HELD_PATH_COUNTS[path]:
                 del _HELD_PATH_COUNTS[path]
                 _QUIET_FOLDERS.pop(path, None)
+                _SERVED_AT.pop(path, None)
         _HELD_FEED.set(id(record["conn"]), None)
     try:
         record["guard"].__exit__(None, None, None)
@@ -1083,7 +1086,8 @@ def _parked_epoch_locked(path):
 #   inode，不能盖上新身份去停放，照旧线程私有、归还即关闭。合作的换库者要持 EX，开库前已持的 SH 挡住它们；这里防的
 #   是绕过代次门的替换。
 # 函数用途: 把刚打开的受守护连接标为可停放，返回是否标记成功。
-def mark_runtime_connection_shareable(conn, key, opened_facts=None) -> bool:
+def mark_runtime_connection_shareable(conn, key, opened_facts=None, *, idle_from: float | None = None) -> bool:
+    """idle_from 给后台车道用：它新开的连接停放后，从最近一次答这个人的时刻算闲置，不替他续期。"""
     record = _records()[0].get(id(conn))
     if record is None or record["readonly"] or record.get("capacity") is None:
         return False
@@ -1098,7 +1102,21 @@ def mark_runtime_connection_shareable(conn, key, opened_facts=None) -> bool:
         epoch = _parked_epoch_locked(record["path"])
     record.update(shared=key, facts=facts, epoch=epoch,
                   attributes=(conn.row_factory, conn.text_factory, conn.isolation_level))
+    if idle_from is None:
+        _SERVED_AT[record["path"]] = time.monotonic()
+    else:
+        record["idle_from"] = idle_from
     return True
+
+
+# 函数用途: 最近一次因为答这个人而用到这个库的时刻；本进程已经没有它的连接，或者闲置期限已过，就是 None。
+def runtime_connection_served_at(path) -> float | None:
+    from ..io.sqlite_pool import SQLITE_POOL_IDLE_TIMEOUT_SECONDS
+
+    served_at = _SERVED_AT.get(_path(path))
+    if served_at is None or time.monotonic() - served_at >= SQLITE_POOL_IDLE_TIMEOUT_SECONDS:
+        return None
+    return served_at
 
 
 def connect_projection_reader(connect, key):
@@ -1213,7 +1231,10 @@ def park_runtime_connection(conn) -> bool:
         duplicate = record["readonly"] and record["shared"] in _PARKED
         parked = not retired and not duplicate and same_db < SQLITE_PARKED_PER_DB_COUNT and total < capacity
         if parked:
-            record["parked_since"] = record.pop("idle_from", None) or time.monotonic()
+            idle_from = record.pop("idle_from", None)
+            if idle_from is None:
+                idle_from = _SERVED_AT[path] = time.monotonic()
+            record["parked_since"] = idle_from
             _parked_push_locked(record["shared"], record)
     if not parked:
         _close_parked(record)
@@ -1268,7 +1289,9 @@ def checkout_parked_runtime_connection(key, *, renew=True):
         with _HELD_LOCK:
             _note_held_locked(record)
         parked_since = record.pop("parked_since")
-        if not renew:
+        if renew:
+            _SERVED_AT[path] = time.monotonic()
+        else:
             record["idle_from"] = parked_since
         by_id, by_path = _records()
         conn = record["conn"]

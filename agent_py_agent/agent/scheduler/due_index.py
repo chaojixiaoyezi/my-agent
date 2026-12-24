@@ -26,6 +26,7 @@ from typing import Any
 
 from ..common.json_io import check_io_deadline
 from ..common.nofollow_fs import open_directory_beneath
+from ..common.step_looks import step_real_path
 from ..io.sqlite_connection import sqlite_error_details
 from ..io.sqlite_scope import (
     current_sqlite_owner,
@@ -104,7 +105,7 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
     """SQLite projection used only to wake the correct owner at the right time."""
 
     def __init__(self, path: str | Path) -> None:
-        self.path = Path(path).expanduser().resolve(strict=False)
+        self.path = step_real_path(Path(path).expanduser())
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._legacy_retry: tuple[Path, list[_LegacyOwnerLedger]] | None = None
         self._ensure_schema()

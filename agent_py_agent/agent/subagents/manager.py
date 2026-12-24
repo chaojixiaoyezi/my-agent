@@ -13,6 +13,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from ..common.step_looks import step_real_path
 from .coordination import (
     active_creation_root,
     empty_closeout_barrier,
@@ -753,9 +754,9 @@ def _init_manager_state(manager: SubAgentManager, workspace: str | Path, params:
     manager.collaboration_store = params.collaboration_store
     manager.conversation_store = params.conversation_store
     manager.workspace_root = (
-        Path(params.workspace_root).resolve()
+        step_real_path(params.workspace_root)
         if params.workspace_root
-        else manager.workspace.resolve().parent
+        else step_real_path(manager.workspace).parent
     )
     manager.workspace_roots = _normalized_workspace_roots(manager.workspace_root, params.workspace_roots)
     manager.role_template_dirs = _normalized_template_dirs(manager.workspace_root, params.role_template_dirs)
@@ -798,7 +799,7 @@ def _attach_runtime_db(manager: SubAgentManager) -> None:
 def _normalized_workspace_roots(primary: Path, roots: list[str | Path] | None) -> list[Path]:
     resolved: list[Path] = []
     for raw in [primary, *(roots or [])]:
-        path = Path(raw).resolve()
+        path = step_real_path(raw)
         if path not in resolved:
             resolved.append(path)
     return resolved
@@ -811,7 +812,7 @@ def _normalized_template_dirs(primary: Path, dirs: list[str | Path] | None) -> l
         path = Path(raw)
         if not path.is_absolute():
             path = primary / path
-        path = path.resolve()
+        path = step_real_path(path)
         if path not in resolved:
             resolved.append(path)
     return resolved

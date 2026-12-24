@@ -153,7 +153,12 @@ def test_loader_is_readonly_descriptor_only_and_workspace_wins(tmp_path, monkeyp
     agent = _surface(tmp_path, name="中文方法", refs={"scripts": ["same"]})
     _script(agent, "same")
     _script(agent, "same", workspace=True)
-    before = {str(path): path.stat().st_mtime_ns for path in tmp_path.rglob("*")}
+    def files():
+        # 打开运行库读一眼，会在它的文件夹里建、删 -wal/-shm；那个文件夹自己的时间不算改了东西。
+        return {str(path): path.stat().st_mtime_ns for path in tmp_path.rglob("*")
+                if path != tmp_path / "runtime/owners/local/main"}
+
+    before = files()
     original = ScriptStore._text
 
     # LLM: 准备阶段已经保存完毕，读取阶段不允许碰脚本附件。
@@ -176,7 +181,7 @@ def test_loader_is_readonly_descriptor_only_and_workspace_wins(tmp_path, monkeyp
     skill = next(row for row in descriptors if row["kind"] == "skill")
     assert skill["metadata"]["stable_id"] == "owner:中文方法" and skill["metadata"]["source"] == "owner"
     assert ":" not in skill["id"] and skill["id"].isascii()
-    assert {str(path): path.stat().st_mtime_ns for path in tmp_path.rglob("*")} == before
+    assert files() == before
 
 
 # LLM: 范围裁决必须先于任何固定资产 I/O，已有冻结技能描述符可继续来自原快照。

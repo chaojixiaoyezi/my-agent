@@ -22,6 +22,7 @@ from weakref import WeakValueDictionary
 
 from ..common.cache_freshness import CACHE_TRUST_AGE_SECONDS, cache_entry_trustworthy
 from ..common.nofollow_fs import NoFollowPathError, read_bytes_beneath
+from ..common.step_looks import step_real_path
 from ..contracts.gates.skill_guard import SkillGuardRequest, evaluate_skill_guard_gate
 from ..settings.defaults import owner_agent_slot_count
 from ..user_space.owner_policy import EffectiveOwnerPolicy
@@ -66,6 +67,8 @@ _NAME_MAX_CHARS = 128
 _DESCRIPTION_MAX_CHARS = 1024
 _PROCESS_SKILL_DIR_CACHE: dict[tuple[str, str], SkillManifestItem] = {}
 _PROCESS_BUILTIN_ROOT_CACHE: dict[tuple, _SkillTreeState] = {}
+# 公开根（builtin/shared）最近一次完整发现的清单，全进程各用户的服务共用；与服务自己的清单一样只在签名分量相同时可用。
+_PROCESS_PUBLIC_MANIFESTS: dict[SkillRoot, _RootManifest] = {}
 _PROCESS_SKILL_CACHE_LOCK = threading.RLock()
 # 服务内发现入口：服务调用 _build_manifest 时设置，按根合流发现并复用未变私有目录；直接调用时为空，行为不变。
 _SERVICE_ROOT_DISCOVERY: ContextVar[Callable[[SkillRoot], tuple[list, list]] | None] = ContextVar(
@@ -98,6 +101,7 @@ def bump_public_skill_generation() -> int:
         _public_skill_generation += 1
         _PROCESS_BUILTIN_ROOT_CACHE.clear()
         _PROCESS_SKILL_DIR_CACHE.clear()
+        _PROCESS_PUBLIC_MANIFESTS.clear()
         return _public_skill_generation
 
 
@@ -200,7 +204,7 @@ class SkillsService:
         # 已启用插件自带的 Skill 目录（来源 plugin:<ID>）；每次快照都重新读取，停用后下一轮自然消失
         self.plugin_roots = plugin_roots
         self.package_provider = package_provider
-        self.workspace_root = Path(workspace_root).expanduser().resolve(strict=False)
+        self.workspace_root = step_real_path(Path(workspace_root).expanduser())
         self.policy_provider = policy_provider
         self._extra_roots: tuple[Path, ...] = ()
         # 缺失的工作区根不参与身份，相同技能树共用一份内容，工作区仅在出口绑定。
@@ -624,6 +628,17 @@ class SkillsService:
                 ready = self._roots.get(root)
             if ready is not None and ready.part == part:  # 上一位领头者刚登记完：直接共用
                 return ready
+            # 同一份公开根对谁都一样：别的用户的服务已按同一签名完整读过，就不为这个用户再把整棵树读一遍。
+            shareable = root.source in _PUBLIC_SKILL_SOURCES and evaluate_skill_guard_gate is _STATIC_SKILL_GUARD
+            with _PROCESS_SKILL_CACHE_LOCK:
+                public_generation = _public_skill_generation
+                known = _PROCESS_PUBLIC_MANIFESTS.get(root) if shareable else None
+            if known is not None and known.part == part:
+                with self._lock:
+                    if self._generation == generation:
+                        self._roots[root] = known
+                        self._roots.move_to_end(root)
+                return known
             keyed: dict[str, tuple[tuple[str, str], SkillManifestItem]] = {}
             try:
                 items, errors = _discover_root(root, previous=previous, keyed=keyed, tree_cache=self._root_states)
@@ -633,6 +648,14 @@ class SkillsService:
                 last = ready if ready is not None else cached
                 return _RootManifest(part, last.items if last is not None else (), (exc.error,), previous, complete=False)
             result = _RootManifest(part, tuple(items), tuple(errors), keyed)
+            if shareable and not errors:
+                with _PROCESS_SKILL_CACHE_LOCK:
+                    # 带错误的清单（可能只是一次读失败）不给别人用；读的过程中管理员刷新过的也不登记。
+                    if public_generation == _public_skill_generation:
+                        _PROCESS_PUBLIC_MANIFESTS.pop(root, None)
+                        _PROCESS_PUBLIC_MANIFESTS[root] = result
+                        while len(_PROCESS_PUBLIC_MANIFESTS) > _PROCESS_ROOT_CACHE_MAX_ENTRIES:
+                            _PROCESS_PUBLIC_MANIFESTS.pop(next(iter(_PROCESS_PUBLIC_MANIFESTS)))
             with self._lock:
                 if self._generation == generation:
                     self._roots[root] = result
@@ -936,6 +959,8 @@ def _invalidate_public_skill_cache(roots: tuple[SkillRoot, ...]) -> None:
         for key, item in tuple(_PROCESS_SKILL_DIR_CACHE.items()):
             if (str(item.root.path), item.root.source) in public:
                 _PROCESS_SKILL_DIR_CACHE.pop(key)
+        for root in roots:
+            _PROCESS_PUBLIC_MANIFESTS.pop(root, None)
 
 
 # LLM: 只合并各根发现结果，保持单参数读口，不改变来源优先级或owner边界；服务内调用时逐根交给服务的合流发现。

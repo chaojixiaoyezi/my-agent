@@ -49,6 +49,7 @@ from ..common.nofollow_fs import (
     write_bytes_atomic_beneath,
 )
 from ..common.owner_write_errors import BackgroundCommitRefused
+from ..common.step_looks import step_real_path
 from ..contracts.optimization_contracts import StoreSchemaNewerError, require_schema_generation
 from ..path_access_policy import real_path
 
@@ -765,7 +766,7 @@ class OwnerQuotaEnforcer:
     def __init__(self, owner_root: str | Path, *, max_bytes: int, policy_available: bool = True, config: object | None = None, policy_error_reason: str = ""):
         (self.pressure_high_percent, self.pressure_critical_percent,
          self.permanent_headroom_percent, self.permanent_pending_growth_bytes) = _owner_quota_tuning(config)
-        self.owner_root = Path(owner_root).expanduser().resolve(strict=False)
+        self.owner_root = step_real_path(Path(owner_root).expanduser())
         self.max_bytes = max(0, int(max_bytes))
         self.policy_available = bool(policy_available)
         self._policy_error_reason = policy_error_reason

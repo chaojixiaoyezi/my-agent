@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any
 from ..common import hot_json
 from ..common.cancellation import CancellationToken
 from ..common.fast_dataclass import fast_frozen, fast_replace
+from ..common.step_looks import step_real_path
 from ..contracts.tool_manifest_contract import tool_manifest_payload
 from ..memory_archive.artifact.read_modes import ARTIFACT_DEFAULT_READ_CHARS
 from ..model_request_selection import measure_first_model_detail
@@ -918,7 +919,7 @@ class ToolRegistry:
         self._mcp_owner_pid = os.getpid()
         self._mcp_deferred_close_requested = False
         self._mcp_lifecycle_fields_ready = True
-        self.workspace_root = params.workspace_root.resolve()
+        self.workspace_root = step_real_path(params.workspace_root)
         self.workspace_roots = params.workspace_roots or [self.workspace_root]
         self.path_access_mode = params.path_access_mode
         self.path_dangerous_roots = params.path_dangerous_roots or []
@@ -951,7 +952,7 @@ class ToolRegistry:
         self.operation_owner_id = str(params.operation_owner_id or "local/main").strip()
         owner = self._plugin_owner
         self._operation_owner_root = (
-            owner.home_dir.resolve() if owner is not None and owner.owner_id == self.operation_owner_id else None
+            step_real_path(owner.home_dir) if owner is not None and owner.owner_id == self.operation_owner_id else None
         )
         self.approval_mode_reader = params.approval_mode_reader
         self.plugin_gate_reviewer = params.plugin_gate_reviewer

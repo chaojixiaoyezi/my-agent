@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, ClassVar
 
+from ..common.step_looks import step_real_path
 from ..io.sqlite_probe import is_sqlite_file
 from ..path_access_policy import (
     HOST_FILE_DENIAL_CODES,
@@ -207,7 +208,7 @@ class FileSystemTool(BaseTool):
     ):
         access = access_options or FileSystemAccessOptions()
         self._access_options = access
-        self.workspace_root = workspace_root.resolve()
+        self.workspace_root = step_real_path(workspace_root)
         self.workspace_roots = _normalized_workspace_roots(self.workspace_root, workspace_roots)
         # LLM: 只有宿主从结构化 write_boundary 下发的"墙外已授权根"才允许穿过 owner 墙；
         #   这个字段默认空，普通调用方（含测试里直接改 workspace_roots 的场景）拿不到它，
@@ -223,7 +224,7 @@ class FileSystemTool(BaseTool):
             agent_home_root=agent_home_root_for_owner(access.owner_scope_root or access.protected_persona_root),
         )
         self.protected_persona_root = (
-            Path(access.protected_persona_root).expanduser().resolve(strict=False)
+            step_real_path(Path(access.protected_persona_root).expanduser())
             if str(access.protected_persona_root or "").strip()
             else None
         )

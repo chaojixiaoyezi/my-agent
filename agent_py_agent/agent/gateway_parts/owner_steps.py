@@ -7,7 +7,7 @@ from functools import partial
 from queue import Empty, SimpleQueue
 from time import monotonic
 
-from ..io.sqlite_scope import sqlite_lane_read_scope
+from ..io.sqlite_scope import sqlite_connection_scope
 from ..runtime_db.recovery_guard import sqlite_wakeup
 from .loop_threads import start_gateway_loop_thread
 
@@ -50,7 +50,8 @@ class _Step:
 
     def perform(self):
         with self, sqlite_wakeup():
-            self.value = self._context.run(sqlite_lane_read_scope()(self._work))
+            # 这一步里反复读写他的库只开一次，做完就关。
+            self.value = self._context.run(sqlite_connection_scope(True)(self._work))
 
     def outcome(self):
         if self.error is not None:

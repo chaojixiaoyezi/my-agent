@@ -82,6 +82,7 @@ from .capability.task_references import (
     task_skill_references,
 )
 from .collaboration import CollaborationStore
+from .common.step_looks import step_real_path
 from .contracts.model_call_ledger import ModelCallLedger
 from .conversation import ConversationStore
 from .conversation.authority import CONVERSATION_REQUEST_ID_ATTR
@@ -146,7 +147,7 @@ from .tooling.skill_summarize_tool import SkillSummarizeTool
 from .tooling.user_config_tool import UserConfigTool
 from .user_space.approval_mode import is_permission_admin, permission_config
 from .user_space.home_indexes import register_owner_ref
-from .user_space.home_layout import ensure_my_agent_home, home_paths
+from .user_space.home_layout import MyAgentHomePaths, ensure_my_agent_home, home_paths
 from .user_space.home_root import ConfiguredHomeSnapshot, configured_home_root
 from .user_space.owner_access import (
     is_local_admin_owner,
@@ -176,7 +177,7 @@ from .user_space.runtime_paths import (
 def _normalized_workspace_roots(primary: Path, roots: list[str | Path] | None) -> list[Path]:
     resolved: list[Path] = []
     for raw in [primary, *(roots or [])]:
-        path = Path(raw).resolve()
+        path = step_real_path(raw)
         if path not in resolved:
             resolved.append(path)
     return resolved
@@ -1288,9 +1289,34 @@ def _initialize_agent_construction(agent, config: AgentConfig, root):
     return config
 
 
+# 本进程已经准备好的全局家目录：根目录的路径 → 准备完那一刻它的身份和修改时间。
+_PREPARED_HOMES: dict[Path, tuple[int, int, int]] = {}
+
+
+# LLM: 全局目录（共享模板、内置技能镜像和索引、各级文件夹）对所有人是同一份，进程第一次用到时准备好就够了，不必每换一个用户再核一遍。
+#   根目录里少了、多了或换了东西，它的修改时间就变，下一个用户上来时照旧重新准备一遍。
+# 函数用途: 返回全局路径；这个进程还没准备过、或根目录有变化时，先把全局目录准备好。
+def _prepared_global_home(root) -> MyAgentHomePaths:
+    paths = home_paths(root)
+    if _PREPARED_HOMES.get(paths.root) != _folder_stamp(paths.root):
+        paths = ensure_my_agent_home(root)
+        _PREPARED_HOMES[paths.root] = _folder_stamp(paths.root)
+    return paths
+
+
+# 函数用途: 文件夹的身份和修改时间；还没有这个文件夹时是全零，不会等于任何准备好的家目录。
+def _folder_stamp(folder: Path) -> tuple[int, int, int]:
+    try:
+        info = os.stat(folder)
+    # absent: 第一次启动，家目录还没建
+    except FileNotFoundError:
+        return (0, 0, 0)
+    return (info.st_dev, info.st_ino, info.st_mtime_ns)
+
+
 def _resolve_home_paths(config: AgentConfig):
     root = configured_home_root(config)
-    paths = ensure_my_agent_home(root)
+    paths = _prepared_global_home(root)
     owner = ensure_owner_home(paths.root, owner_identity_from_config(config))
     _register_owner_ref_if_possible(paths, owner)
     return home_paths_with_owner(paths, owner)
@@ -1367,7 +1393,7 @@ def _owner_scoped_workspace_override(
     owner_scope_root, _access_mode = resolve_owner_scope_and_access(agent.home_paths, config, agent.owner_policy)
     if not owner_scope_root:
         return None
-    owner_home = Path(owner_scope_root).expanduser().resolve(strict=False)
+    owner_home = step_real_path(Path(owner_scope_root).expanduser())
     return owner_home, [owner_home]
 
 

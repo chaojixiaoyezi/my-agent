@@ -171,9 +171,9 @@ def test_healthy_cache_hit_checks_both_roots_without_rebuilding(tmp_path, monkey
     monkeypatch.setattr(Path, "is_dir", observe)
     with caplog.at_level(logging.WARNING, logger=owner_scoped_pool.__name__):
         assert pool.get(owner) is first
-    # 固定两次目录探测仍是O(1)，不把外置会话根当home存在的证明。
+    # 会话根在家目录里面，它在就说明家也在，只看一次；外置会话根不能当home存在的证明（见下一条测试）。
     # 拦截公开API，不依赖不同Python版本是否通过Path.stat判断目录。
-    assert observed == [home, store]
+    assert observed == [store]
     assert built == [owner]
     assert not [record for record in caplog.records if record.name == owner_scoped_pool.__name__]
 

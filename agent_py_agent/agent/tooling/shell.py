@@ -1296,9 +1296,9 @@ class ShellTool(BaseTool):
     ):
         options = options or ShellToolOptions()
         self.executor, self.sandbox_factory, self.launcher = executor, sandbox_factory, launcher
-        self.workspace_root = workspace_root.resolve()
+        self.workspace_root = step_real_path(workspace_root)
         self.workspace_roots = [
-            root.resolve() for root in (options.workspace_roots or [self.workspace_root])
+            step_real_path(root) for root in (options.workspace_roots or [self.workspace_root])
         ]
         # LLM: owner 墙的逃生口只认宿主逐次下发的"墙外已授权工作根"（registry 从
         #   write_boundary 派生），不认 workspace_roots 这种可变列表；默认空 = 完全保持
@@ -1317,9 +1317,9 @@ class ShellTool(BaseTool):
         self.host_private_roots = tuple(str(root) for root in options.host_private_roots if str(root or "").strip())
         self.full_access_other_owner_homes = options.full_access_other_owner_homes
         self.host_credential_env_names = frozenset(options.host_credential_env_names)
-        self.host_exclusive_paths = tuple(Path(path).expanduser().resolve(strict=False) for path in options.host_exclusive_paths)
+        self.host_exclusive_paths = tuple(step_real_path(Path(path).expanduser()) for path in options.host_exclusive_paths)
         self.artifact_backup_root = (
-            Path(options.artifact_backup_root).expanduser().resolve(strict=False)
+            step_real_path(Path(options.artifact_backup_root).expanduser())
             if options.artifact_backup_root is not None
             else None
         )

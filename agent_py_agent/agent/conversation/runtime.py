@@ -31,7 +31,7 @@ from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..concurrency.daemon_executor import job_result
 from ..concurrency.interrupt import is_interrupted as is_interrupted
 from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_MS
-from ..io.sqlite_scope import sqlite_owner_lane
+from ..io.sqlite_scope import sqlite_connection_scope, sqlite_owner_lane
 from ..runtime_errors import compact_error_message, fallback_error_code
 from ..scheduler.monitor_attention import ATTENTION_DELIVERY_WAKE_FIELD, request_attention_flush
 from ..settings.config import DEFAULT_EXECUTION_PERSISTENCE
@@ -3219,6 +3219,16 @@ def _wake_reconcile_discovery_executor():
         return _WAKE_RECONCILE_DISCOVERY_EXECUTOR
 
 
+def _with_one_set_of_connections(work, *args):
+    with sqlite_connection_scope(True):
+        return work(*args)
+
+
+# 函数用途: 把一片维护工作交给上面那条线程。这一片里反复读写同一个人的库只开一次，做完就关，不给冷用户留连接。
+def submit_maintenance_slice(work, *args):
+    return _wake_reconcile_discovery_executor().submit(partial(_with_one_set_of_connections, work, *args))
+
+
 # 冷观察索引沿原迁移事务补齐；规划拍至多投递一个维护片，不在读路径拿重建锁。
 _OBSERVATION_PLANNING_REPAIR_SLOT = threading.BoundedSemaphore(1)
 
@@ -3247,9 +3257,7 @@ def _submit_observation_planning_repair(scheduler, after) -> None:
     if not slot.acquire(blocking=False):
         return
     try:
-        future = _wake_reconcile_discovery_executor().submit(
-            _repair_observation_planning_page, scheduler.store.observations, after,
-        )
+        future = submit_maintenance_slice(_repair_observation_planning_page, scheduler.store.observations, after)
     except Exception:
         slot.release()
         _HEARTBEAT_LOGGER.warning("observation planning repair submit failed", exc_info=True)
@@ -3314,8 +3322,10 @@ def _run_orphan_reclaim_slice(owner_home: Path, sweep: _OrphanReclaimSweep, budg
     deadline = time.monotonic() + budget
     pending, after = sweep.pending, sweep.after
     if not pending and after is not None:
+        # 看一页只借他正在用的仓库；真要回收时才用上面那个不等人的写入口。
+        reader = getattr(subagents, "runtime_db", None) or repo
         try:
-            rows, after = repo.find_orphaned_attempts_page(
+            rows, after = reader.find_orphaned_attempts_page(
                 now=sweep.now, after=after, limit=PENDING_WAKE_CONSUME_LIMIT_COUNT, deadline=deadline,
             )
         except Exception as exc:
@@ -3391,11 +3401,12 @@ def _wake_reconcile_snapshot(repo, receipt) -> _WakeReconcileSnapshot:
 def _scan_wake_reconcile(context, cursor):
     from ..owner_wake_discovery import unfinished_task_ids_slice
 
-    agent, _repo, owner_home, tasks_dir = context
+    agent, repo, owner_home, tasks_dir = context
     config = getattr(agent, "config", None)
     return unfinished_task_ids_slice(
         Path(owner_home),
         cursor=cursor,
+        reader=repo,
         entry_limit=_wake_reconcile_slice_setting(config, "retention_scan_slice_entries"),
         time_budget=_wake_reconcile_slice_setting(config, "retention_scan_slice_ms") / 1000.0,
         conversation_tasks_dir=tasks_dir,
@@ -5623,7 +5634,7 @@ class _BackgroundSchedulerTickMixin:
         extra = () if subagents is None else (
             subagents, getattr(getattr(agent, "config", None), "lease_stale_without_heartbeat_seconds", None))
         try:
-            future = _wake_reconcile_discovery_executor().submit(
+            future = submit_maintenance_slice(
                 _run_orphan_reclaim_slice, owner_home, sweep or _OrphanReclaimSweep(now), budget, *extra,
             )
         except Exception:
@@ -5847,7 +5858,7 @@ class _BackgroundSchedulerTickMixin:
             self._wake_reconcile_job = None
 
     def _submit_wake_reconcile_discovery(self, context, cursor):
-        return _wake_reconcile_discovery_executor().submit(partial(_scan_wake_reconcile, context, cursor))
+        return submit_maintenance_slice(_scan_wake_reconcile, context, cursor)
 
     # 函数用途: 沿作业游标对账一片候选；条数与墙钟双上限先到先停，但至少处理一个候选。
     def _apply_wake_reconcile_slice(self, agent, repo, job: _WakeReconcileJob, *, now: float, deadline: float) -> None:

@@ -827,7 +827,8 @@ def test_gateway_learning_repair_rotates_all_owners_in_stable_planner_order(monk
 
     submitted, futures = [], []
 
-    def submit(_runner, scheduler, _budget):
+    def submit(job):
+        _runner, scheduler, _budget = job.args
         submitted.append(scheduler)
         future = Future()
         futures.append(future)

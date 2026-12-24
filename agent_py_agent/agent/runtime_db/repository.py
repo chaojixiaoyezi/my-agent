@@ -1491,12 +1491,16 @@ class RuntimeRepository(
     # LLM: S4-5g：游标值没变（空载时每轮都是 {} → {}）就不开写事务，免得每次发现都推进 runtime.db WAL、
     #   让后台规划器误以为 owner 有新写入；值变了照旧写，进度语义与并发覆盖规则不变。
     # 函数用途: 读一页未收口的任务运行并保存轮转游标，游标不变时不写库。
-    def next_open_task_runs_reconcile_page(self) -> list[sqlite3.Row]:
-        """发现轮转游标只保存进度；受保护对象下一轮绕回重试，不扫描终态历史。"""
+    def next_open_task_runs_reconcile_page(self, reader: RuntimeRepository | None = None) -> list[sqlite3.Row]:
+        """发现轮转游标只保存进度；受保护对象下一轮绕回重试，不扫描终态历史。
+
+        reader 是这个人正在用的那个仓库：给了就借它停放着的连接来读，不为看一页另开一次库。
+        """
         key = "task_run_closeout.cursor"
         # 恢复发现保留原写入续点权限，但冷库观察只借用已核验的只读连接。
-        reader = self
-        if self.existing_only and not self.read_only:
+        if reader is None:
+            reader = self
+        if reader is self and self.existing_only and not self.read_only:
             reader = RuntimeRepository(self.db_path, instance_id=self.instance_id, existing_only=True, read_only=True)
         with reader._runtime_connection() as conn:
             row = conn.execute("SELECT value FROM metadata WHERE key=?", (key,)).fetchone()

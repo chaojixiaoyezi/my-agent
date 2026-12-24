@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from ..common.cancellation import raise_if_cancelled
+from ..common.step_looks import step_real_path
 from ..common.text_file_window import artifact_stats as _artifact_stats
 from ..concurrency.daemon_executor import (
     DeferredCall,
@@ -631,7 +632,7 @@ def _ignored_discovery_fallback_notice() -> str:
 def _normalized_workspace_roots(primary: Path, roots: list[Path] | None) -> list[Path]:
     resolved: list[Path] = []
     for raw in [primary, *(roots or [])]:
-        path = Path(raw).resolve()
+        path = step_real_path(raw)
         if path not in resolved:
             resolved.append(path)
     return resolved

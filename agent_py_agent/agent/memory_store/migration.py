@@ -26,6 +26,7 @@ from ..common.json_io import (
     write_private_text_file_atomic_unlocked,
     write_text_file_atomic,
 )
+from ..common.step_looks import step_real_path
 from ..user_space.home_memory_seeds import (
     default_memory_hot_md,
     default_memory_md,
@@ -1356,7 +1357,7 @@ def _legacy_workspace_learning_dirs(
 ) -> tuple[Path, ...]:
     result: list[Path] = []
     for value in roots:
-        root = Path(value).expanduser().resolve(strict=False)
+        root = step_real_path(Path(value).expanduser())
         if root == Path(root.anchor):
             raise ValueError("legacy workspace root cannot be a filesystem root")
         result.append(root / "data" / "learning_drafts")

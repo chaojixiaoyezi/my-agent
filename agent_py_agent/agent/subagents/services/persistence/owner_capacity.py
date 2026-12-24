@@ -38,6 +38,7 @@ from ....common.json_io import (
 from ....common.nofollow_fs import _supports_dir_fd, read_bytes_beneath
 from ....common.opaque_id import validate_opaque_id
 from ....common.process_identity import linux_process_exited
+from ....common.step_looks import step_real_path
 from ....concurrency.lock_order import LockLevel, held_locks
 from ....contracts.owner_capacity_residual import (
     OWNER_CAPACITY_DATABASE_NAME,
@@ -306,7 +307,7 @@ def owner_capacity_dir(manager: object) -> Path | None:
 
 
 def _workspace_key(workspace: str | Path) -> str:
-    return str(Path(workspace).resolve())
+    return str(step_real_path(workspace))
 
 
 # LLM: 账本由宿主原子替换写入；缺失即空账本，坏文件或字段不合规按不可读 fail closed，绝不当作没有预留。

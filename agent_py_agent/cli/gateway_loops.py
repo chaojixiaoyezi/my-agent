@@ -111,7 +111,7 @@ from ..agent.gateway_parts.request_worker import (
     terminalize_unhandled_claimed_gateway_request,
 )
 from ..agent.gateway_parts.restart_service import RESTART_DRAIN_HOLD_REASON, restart_draining
-from ..agent.io.sqlite_scope import sqlite_lane_read_scope
+from ..agent.io.sqlite_scope import sqlite_connection_scope, sqlite_lane_read_scope
 from ..agent.local_storage.owner_read_index import schedule_changes_pending, take_schedule_changes
 from ..agent.observability import gc_pause_meter
 from ..agent.observability.concurrency_metrics import background_tick_inflight
@@ -277,10 +277,11 @@ def _cleanup_runtime_repositories(agents):
         if callable(cleanup) and id(repo) not in seen:
             seen.add(id(repo))
             try:
-                # 先核对再清理：清理会把超过一天的直接结清，接着做的那一步就不知道做过什么了。
-                if repo.recover_stale_attempts():
-                    resume_killed_background_turns(item)
-                cleanup()
+                with sqlite_connection_scope(True):
+                    # 先核对再清理：清理会把超过一天的直接结清，接着做的那一步就不知道做过什么了。
+                    if repo.recover_stale_attempts():
+                        resume_killed_background_turns(item)
+                    cleanup()
             except Exception as exc:
                 logging.getLogger(__name__).warning("owner runtime cleanup failed: %s", type(exc).__name__)
 
@@ -6889,12 +6890,12 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         budget = deadline - time.monotonic()
         if not pending or self._learning_repair_future is not None or budget <= 0:
             return
-        from ..agent.conversation.runtime import _wake_reconcile_discovery_executor
+        from ..agent.conversation.runtime import submit_maintenance_slice
         from ..agent.user_space.storage_lanes import STORAGE_LANE_SLICE_MS
 
         # 完整遍历会使规划游标回到首位，学习工位单独保留活跃 owner 的到达顺序。
         key, selected = pending.popitem(last=False)
-        self._learning_repair_future = _wake_reconcile_discovery_executor().submit(
+        self._learning_repair_future = submit_maintenance_slice(
             self._run_learning_repair, selected, min(budget, STORAGE_LANE_SLICE_MS / 1000.0),
         )
         self._learning_repair_scheduler = selected
@@ -9651,7 +9652,7 @@ class _GatewayOrphanReconciler:
         target_pool = _pool_for_owner(owner, pool, managed)
         if target_pool is None:
             return {"owner": label, "state": "owner_pool_unavailable"}
-        with sqlite_wakeup(), self._leased_owner(owner, target_pool, managed) as scoped:
+        with sqlite_connection_scope(True), self._leased_owner(owner, target_pool, managed) as scoped:
             return self._sweep_and_check(scoped, label, probe=probe)
 
     # LLM: Gateway后台维护；沿原owner实例、配额、停机与future生命周期，不建立第二任务账，联测维护拍。

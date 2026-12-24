@@ -22,6 +22,7 @@ from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signatu
 from ..common.json_io import (
     locked_json_path,
 )
+from ..common.step_looks import step_real_path
 from ..user_space.owner_quota import (
     OwnerQuotaAdmission,
     OwnerQuotaChange,
@@ -288,7 +289,7 @@ class PersonaRepository:
         prompt_max_chars: int | None = None,
         quota_enforcer: OwnerQuotaEnforcer | None = None,
     ) -> None:
-        self.owner_home = Path(owner_home).resolve(strict=False)
+        self.owner_home = step_real_path(owner_home)
         self.paths = {
             "soul": Path(soul_path).absolute(),
             "user": Path(user_path).absolute(),

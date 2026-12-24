@@ -37,6 +37,7 @@ from ..runtime_db.recovery_guard import (
     retain_projection_reader,
     retire_idle_runtime_connections,
     retire_parked_runtime_connections,
+    runtime_connection_served_at,
     runtime_db_corruption_recovery_pending,
     runtime_db_exclusive_owned,
     runtime_db_recovery_pending,
@@ -855,7 +856,7 @@ def scoped_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3
 # 函数用途: 返回"先复用、后新开"的连接工厂，作用域与短连接路径共用。
 def _shared_connector(path: Path, read_only: bool, tag, connect: Callable[[], sqlite3.Connection],
                       *, park_new: bool = True) -> Callable[[], sqlite3.Connection]:
-    """park_new 为假时只借别人停放的；没有就照常新开，用完即关，不给冷用户留连接。"""
+    """park_new 为假时是后台来看一眼：先借停放的，借不到就新开；刚答过这个人才把新开的也停放着，否则用完即关，不给冷用户留连接。"""
     key = (path, read_only, tag)
 
     def shared_connect() -> sqlite3.Connection:
@@ -866,7 +867,8 @@ def _shared_connector(path: Path, read_only: bool, tag, connect: Callable[[], sq
             suppress_close_checkpoint(conn)
             close_runtime_connection(conn)
             retire_parked_runtime_connections(path, damaged=True)
-        if not park_new:
+        served_at = None if park_new else runtime_connection_served_at(path)
+        if not park_new and served_at is None:
             return connect()
         token = _SHAREABLE_OPEN.set(path)
         try:
@@ -874,7 +876,8 @@ def _shared_connector(path: Path, read_only: bool, tag, connect: Callable[[], sq
         finally:
             _SHAREABLE_OPEN.reset(token)
         if getattr(conn, "_cross_thread_shareable", False):
-            mark_runtime_connection_shareable(conn, key, opened_facts=getattr(conn, "_shareable_facts", None))
+            mark_runtime_connection_shareable(conn, key, opened_facts=getattr(conn, "_shareable_facts", None),
+                                              idle_from=served_at)
         return conn
 
     return shared_connect

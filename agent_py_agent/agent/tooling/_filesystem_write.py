@@ -22,6 +22,7 @@ from ..common.encoding_detect import (
 )
 from ..common.file_version import StaleFileVersionError, check_file_version, file_version
 from ..common.json_io import _locked_json_path
+from ..common.step_looks import step_real_path
 from ..contracts.artifact_acceptance import ArtifactAcceptanceRequest, validate_artifact
 from ..contracts.recovery import RecoveryAction
 from ..contracts.tool_input_schema import EXCLUSIVE_ARGUMENT_GROUPS_KEY
@@ -201,7 +202,7 @@ class WriteFileTool(FileSystemTool):
         self.max_inline_content_chars = inline_write_content_limit(options.max_inline_content_chars)
         self.source_resolver = options.source_resolver
         self.runtime_fact_roots = [
-            Path(root).expanduser().resolve(strict=False) for root in options.runtime_fact_roots
+            step_real_path(Path(root).expanduser()) for root in options.runtime_fact_roots
         ]
         prepare_run_intent_locators(self.workspace_root, fact_roots=self.runtime_fact_roots)
         self.model_spec = ToolModelSpec(

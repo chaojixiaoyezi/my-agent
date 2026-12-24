@@ -37,6 +37,7 @@ from ..common.json_io import (
     read_json_object_report,
     write_json_file_atomic_unlocked,
 )
+from ..common.step_looks import step_real_path
 from ..common.tool_index_stream import (
     InvalidToolIndexObject,
     tool_index_prescreen_pattern,
@@ -204,7 +205,7 @@ class LocalStoreToolEvidenceVerifier:
         self.ledger_store = ledger_store
         self.owner_id = str(owner_id or "").strip()
         self.owner_root = (
-            Path(owner_root).expanduser().resolve(strict=False)
+            step_real_path(Path(owner_root).expanduser())
             if str(owner_root or "").strip()
             else None
         )

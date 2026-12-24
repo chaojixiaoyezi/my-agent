@@ -149,6 +149,11 @@ def park_runtime_connections(opener: object = RUNTIME_PARKED_TAG) -> Iterator[No
         _RUNTIME_PARKING_OPENER.reset(token)
 
 
+# 函数用途: 这一段用完的连接要不要停放给下一次借用。
+def parks_connections() -> bool:
+    return _RUNTIME_PARKING_OPENER.get() is not None
+
+
 # LLM: 本线程已有自有作用域时不声明停放：借用并入原作用域的那一条，不多占。
 # 函数用途: 同上，并让这一段里的借用共用一条物理连接。
 @contextmanager

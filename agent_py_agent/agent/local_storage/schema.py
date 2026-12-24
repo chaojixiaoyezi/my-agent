@@ -41,6 +41,7 @@ from ..runtime_db.recovery_guard import (
     parked_runtime_facts,
     suppress_close_checkpoint,
 )
+from ..runtime_db.schema import parks_connections
 from ..settings.defaults import MAX_GATEWAY_CONVERSATION_STATUS_WAIT_SECONDS
 from .body_chunks import BODY_SCHEMA_SQL, body_folder_private, body_table_locations
 from .diagnostics import LocalStoreConnectionTimingStack, local_store_stage
@@ -445,8 +446,10 @@ class LocalStoreSchemaMixin:
         else:
             conn = sqlite3.connect(self.db_path, timeout=timeout, factory=sqlite_connection_factory())
         try:
-            # 最后一条短连接关闭也只还资源。回填仍由 SQLite 自动检查点和显式维护负责。
-            suppress_close_checkpoint(conn)
+            if not shareable:
+                # 最后一条短连接关闭也只还资源。回填仍由 SQLite 自动检查点和显式维护负责。
+                # 停放到期才关的那条相反：由后台把日志折进主库。日志留着，下次头一个打开的人要把它从头读一遍（每页一次调用）。
+                suppress_close_checkpoint(conn)
             conn.row_factory = sqlite3.Row
             # LLM: 只在尚未建表的空文件启用增量回收；现存数据库绝不在连接时转换。
             if fresh:
@@ -509,7 +512,7 @@ class LocalStoreSchemaMixin:
                 timeout = _LOCAL_CONNECTION_TIMEOUT.get()
                 deadline = time.monotonic() + timeout
                 # 只为托管请求保留热页。离线检查、独立工具与维护的短连接寿命不变。
-                reuse = os.name == "posix" and self._operations_elsewhere and owns_connection_scope()
+                reuse = os.name == "posix" and self._operations_elsewhere and (owns_connection_scope() or parks_connections())
 
                 def prepare(db):
                     wakeup = current_sqlite_wakeup()

@@ -28,6 +28,7 @@ from ..common.json_io import (
     write_private_text_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import ensure_private_dir, read_bytes_beneath
+from ..common.step_looks import step_real_path
 from ..user_space.directory_paging import directory_page
 from ..user_space.owner_quota import OwnerQuotaAdmission, OwnerQuotaChange, OwnerQuotaLockContention
 from .candidate_ledger import (
@@ -918,10 +919,10 @@ def _memory_root(
     run_log: CuratorRunLog,
 ) -> Path:
     roots = {
-        candidates.path.parent.resolve(strict=False),
-        daily.daily_dir.parent.resolve(strict=False),
-        state.path.parent.parent.resolve(strict=False),
-        run_log.runs_dir.parent.parent.resolve(strict=False),
+        step_real_path(candidates.path.parent),
+        step_real_path(daily.daily_dir.parent),
+        step_real_path(state.path.parent.parent),
+        step_real_path(run_log.runs_dir.parent.parent),
     }
     if len(roots) != 1:
         raise ValueError("curator repositories do not share one owner memory root")

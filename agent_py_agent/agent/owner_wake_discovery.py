@@ -3981,6 +3981,8 @@ def unfinished_task_ids(
 class UnfinishedTaskCursor:
     owner_home: Path
     conversation_tasks_dir: Path | None
+    # 他正在被答时，读他的执行账就用这个已经开着的仓库；没有就自己只读打开。
+    reader: RuntimeRepository | None = field(default=None, repr=False)
     steps: Generator[None, None, UnfinishedTaskScan] | None = field(default=None, repr=False)
     remaining: int = 0
 
@@ -4005,11 +4007,12 @@ def unfinished_task_ids_slice(
     entry_limit: int,
     time_budget: float,
     conversation_tasks_dir: Path | None = None,
+    reader: RuntimeRepository | None = None,
 ) -> UnfinishedTaskScan:
     """按预算续扫。覆盖不完整时，只发布已核实的正向候选。"""
     owner_home = Path(owner_home)
     if cursor is None:
-        cursor = UnfinishedTaskCursor(owner_home, conversation_tasks_dir)
+        cursor = UnfinishedTaskCursor(owner_home, conversation_tasks_dir, reader)
         cursor.steps = _unfinished_task_scan_steps(cursor)
     if cursor.steps is None or (cursor.owner_home, cursor.conversation_tasks_dir) != (owner_home, conversation_tasks_dir):
         return UnfinishedTaskScan(stop_reason="source_changed")
@@ -4117,12 +4120,12 @@ def _unfinished_task_scan_steps(cursor):
             db_path = runtime_db_path(home)
             if db_path.exists():
                 repo = RuntimeRepository(db_path, existing_only=True, existing_write_busy_timeout_ms=0)
-                open_runs = repo.next_open_task_runs_reconcile_page()
+                open_runs = repo.next_open_task_runs_reconcile_page(cursor.reader)
                 yield
                 page = _TaskRunCloseoutPage(link_dirs)
                 for task_run in open_runs:
                     outcome = yield from _reconcile_terminal_conversation_task_run(
-                        repo, task_run, page, namespace=namespace,
+                        repo, task_run, page, namespace=namespace, reader=cursor.reader,
                     )
                     runtime_db_busy |= outcome == "task_run_writer_busy"
                     if outcome == "task_run_link_unreadable":
@@ -4388,7 +4391,7 @@ class _TaskRunCloseoutPage:
         return self.stores
 
 
-def _reconcile_terminal_conversation_task_run(repo, task_run, page, statuses=None, *, namespace=None):
+def _reconcile_terminal_conversation_task_run(repo, task_run, page, statuses=None, *, namespace=None, reader=None):
     task_id = str(task_run["task_id"] or "").strip()
     if not task_id:
         return
@@ -4401,7 +4404,7 @@ def _reconcile_terminal_conversation_task_run(repo, task_run, page, statuses=Non
 
         # 锁外只读预检代理树：树终态 CAS 此刻必拒的候选不取任何关联目录锁，下一轮再看。
         task_run_id = str(task_run["task_run_id"] or "")
-        if not repo.preview_task_run_agent_tree(task_run_id=task_run_id)["eligible"]:
+        if not (reader or repo).preview_task_run_agent_tree(task_run_id=task_run_id)["eligible"]:
             return
         stores = yield from page.prepare_stores()
         if namespace is None:

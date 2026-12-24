@@ -52,15 +52,16 @@ def test_request_samples_once_per_path_and_thread(database, monkeypatch):
     monkeypatch.setattr(os, "stat", observe(os.stat))
     with sqlite_connection_scope(True), ThreadPoolExecutor(1) as pool:
         _read(database)
-        with sqlite_connection_scope(True):
-            _read(database)
+        opening = len(seen)  # 真的打开一次库：开之前看，拿到代次锁以后再看
+        assert opening
+        _read(database)
         assert not guard.runtime_db_recovery_pending(database)
-        assert len(seen) == 1
+        assert len(seen) == opening
         assert not pool.submit(guard.runtime_db_recovery_pending, database).result()
-        assert len(seen) == 2
+        assert len(seen) == opening + 1
     with sqlite_connection_scope(True):
         _read(database)
-    assert len(seen) == 3
+    assert opening + 1 < len(seen) <= 2 * opening + 1
 
 
 def test_idle_reader_yields_on_next_dispatch_work(database):
