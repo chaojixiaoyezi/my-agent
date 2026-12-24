@@ -36,6 +36,7 @@ def test_negative_probe_race_gets_a_targeted_followup_before_audit(owners, monke
     alarms, calls = [], []
     if hint == "no_result":
         loop._wake_hints = NS(index=NS(due_owners=lambda *a, **k: ()), note_maintenance=lambda *a, **k: None,
+                              base_untouched=lambda now: False,
                               timer=NS(schedule=lambda key, at: alarms.append(key)))
     monkeypatch.setattr(loop, "_advance_base_scheduler_history", lambda: None)
     monkeypatch.setattr(loop, "_maintain_egress_audit", lambda *args: None)

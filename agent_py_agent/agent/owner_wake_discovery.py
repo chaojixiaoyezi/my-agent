@@ -166,6 +166,9 @@ _SNAPSHOT_LOCK = threading.Lock()
 # gateway_loops.BACKGROUND_OWNER_WAKE_RESCAN_SECONDS=120s,TTL 若与之同量级则每两轮就现读一次、收益被抵消;
 # 600s 下稳态每 5 轮重扫现读一次,同时把未建模风险的最大陈旧窗口钉死在 10 分钟内。
 _FACT_TTL_SECONDS = 600.0
+# measured: 12-24 在 40 个安静的人身上量过，完整重看一户约 340 次文件调用；十分钟一轮要占每秒十几次，半小时一轮降到四次上下。
+# 签名一直没变的 owner 隔多久兜底完整重看一次；签名核对的是全部读源的代次，真有改动下一轮就看得到，不等它。
+_SETTLED_RECHECK_SECONDS = 1800.0
 # 条目上界按"一页 owner 数 × 若干页"取:太小时大 owners 目录会 LRU 抖动(实测 500 owner/页
 # 时 256 条会让后半页每轮重新现读)。条目本身只有摘要与时刻,1024 条约 200KB。
 _FACT_MAX_ENTRY_COUNT = 1024
@@ -523,6 +526,20 @@ class _ActivityDiscovery:
         with kept_files.readonly_probe_scope(target.home_dir, scope="user"):
             return self._probe(key, target, stamp)
 
+    # LLM: 主身份不进发现页，由 base 维护拍在动手之前叫这里记一次。依据和别人的一样：签名取在读事实之前，隔着读缓存的最长复用时间
+    #   见过两次相同的才留下单子；这一拍自己写过文件，下一拍的单子就对不上，再从头记。
+    # 函数用途: 记下主身份的文件此刻的样子，供以后的抽查证明没动过。
+    def note_base(self, key, home) -> None:
+        old, sources = self._settled.pop(key, None), _ProofSources()
+        with step_looks.one_step():
+            started, now = time.time_ns() - step_looks.looked_ago_ns(), time.monotonic()
+            stamp = _owner_fact_signature_or_none(home, partial(_owner_proof_digest, sources=sources))
+            if stamp is None:
+                return
+            since = old.since if old is not None and old.stamp == stamp else now
+            watched = _watch_sources(home, sources, started, soft=False) if now - since >= _HISTORY_REVERIFY_SECONDS else None
+        self._settled[key] = _SettledOwner(stamp, since, "none", 0.0, now + _SETTLED_RECHECK_SECONDS, watched)
+
     # LLM: 依据是发现页留下的那份单子，磁盘由这里自己看，不靠发现页还在转。只证明文件没动过；随时间变的结论由调用方按期限另判。
     # 函数用途: 从上次完整看过这个人到现在，他的文件一个都没动过；没有单子、说不准的答 False。
     def untouched(self, key, home) -> bool:
@@ -560,7 +577,7 @@ class _ActivityDiscovery:
         since = old.since if same else started
         if started - since < _HISTORY_REVERIFY_SECONDS:
             until = 0.0
-        self._settled[key] = _SettledOwner(stamp, since, kind, until, started + _FACT_TTL_SECONDS,
+        self._settled[key] = _SettledOwner(stamp, since, kind, until, started + _SETTLED_RECHECK_SECONDS,
                                            old.watched if same else None)
 
     def _priority_hint(self, owners_dir, key):

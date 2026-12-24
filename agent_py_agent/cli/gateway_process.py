@@ -1365,6 +1365,7 @@ def _gateway_context_process_identity(context: GatewayRunContext) -> dict[str, o
 #   Windows 上的文件夹时间不可靠，每次都看。
 # 类用途: 主循环每一拍只看网关文件夹一眼，有请求文件时才去读它们。
 _FOLDER_TICK_SECONDS = 0.02  # measured: Linux 上文件夹的时间一格是 4 毫秒
+_SERVICE_POLL_SECONDS = 0.5  # measured: 空着的网关每看一次是一次文件调用；停止请求最多晚半秒看到
 
 
 class _RequestFilesWatch:
@@ -1398,13 +1399,17 @@ def _run_gateway_service_loop(context: GatewayRunContext, *, memory_tracing=None
     """
     process_identity = _gateway_context_process_identity(context)
     requests = _RequestFilesWatch(context.paths)
-    memory_refresh_error = None
+    memory_refresh_error, switches_due = None, 0.0
     # 这里不冻结启动对象：3.14t 只要冻结过，之后每次回收都跳过带预取的存活标记，服务期间长出来的对象（占绝大多数）改走慢路径，
     #   全停顿在 400 万对象时长一倍（1.5 s 对 0.7 s）。
     while True:
-        if memory_tracing is not None:
-            from ..agent.settings.live_switches import refresh_live_switches
+        if memory_tracing is not None and time.monotonic() >= switches_due:
+            from ..agent.settings.live_switches import (
+                LIVE_CONFIG_MAX_STALENESS_SECONDS,
+                refresh_live_switches,
+            )
 
+            switches_due = time.monotonic() + LIVE_CONFIG_MAX_STALENESS_SECONDS
             try:
                 refresh_live_switches(context.config)
                 memory_tracing.refresh(context.config)
@@ -1428,7 +1433,7 @@ def _run_gateway_service_loop(context: GatewayRunContext, *, memory_tracing=None
             restart_report = drain_for_requested_restart(context, process_identity)
             if restart_report is not None:
                 return restart_report
-        time.sleep(_RESTART_POLL_SECONDS)
+        time.sleep(_SERVICE_POLL_SECONDS)
 
 
 # LLM: 仅进程内保存原handler及同代公告目标，兼容原字典调用方；不增加持久生命周期权威。

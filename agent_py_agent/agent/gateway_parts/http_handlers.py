@@ -740,7 +740,7 @@ def handle_status(handler, server) -> None:
     trusted = middleware is None or middleware.check_trusted(
         getattr(handler, "headers", None) or {}, _handler_peer_ip(handler),
     )
-    packet = server.status_publisher.current
+    packet = server.status_publisher.read()
     handler._send_payload(200, "application/json; charset=utf-8", packet.trusted if trusted else packet.public)
 
 

@@ -867,7 +867,7 @@ def test_full_table_keeps_the_proofs_it_has_and_reuses_a_released_place(tmp_path
 
 
 def test_periodic_full_reads_take_turns_and_nobody_waits_for_them(tmp_path, monkeypatch):
-    """Four owners become due for the ten-minute read at once: each page reads one of them and still checks the others."""
+    """Four owners become due for the periodic read at once: each page reads one of them and still checks the others."""
     rig = _Rig(tmp_path, "user", monkeypatch)
     monkeypatch.setattr(discovery, "STORAGE_LANE_SLICE_MS", 60_000)  # one page per lap, however slow the machine is
     try:
@@ -882,7 +882,7 @@ def test_periodic_full_reads_take_turns_and_nobody_waits_for_them(tmp_path, monk
 
         while lap()[1]:
             pass
-        rig.shift += discovery._FACT_TTL_SECONDS
+        rig.shift += discovery._SETTLED_RECHECK_SECONDS
         read = []
         for _ in homes:
             soft, full = lap()
@@ -890,7 +890,7 @@ def test_periodic_full_reads_take_turns_and_nobody_waits_for_them(tmp_path, monk
             read += full
         assert set(read) == homes and lap() == (4, [])
         # Even when the first owners are due again before the last ones had their turn, nobody is skipped.
-        monkeypatch.setattr(discovery, "_FACT_TTL_SECONDS", 1.5 * LAP)
+        monkeypatch.setattr(discovery, "_SETTLED_RECHECK_SECONDS", 1.5 * LAP)
         rig.shift += 600
         turns = [lap()[1] for _ in range(12)]
         assert Counter(home for turn in turns for home in turn) == dict.fromkeys(homes, 3)

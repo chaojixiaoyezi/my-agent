@@ -102,7 +102,7 @@ def test_maintenance_due_only_does_not_rescan_other_owners(tmp_path, monkeypatch
     loop._startup_started_at = -1000
     loop._discovery_seeded = True
     calls, due, alarms = [], [], []
-    hints = NS(index=NS(due_owners=lambda *a, **k: tuple(due)), _hint_failures=0,
+    hints = NS(index=NS(due_owners=lambda *a, **k: tuple(due)), _hint_failures=0, base_untouched=lambda now: False,
                timer=NS(schedule=lambda key, at: alarms.append((key, at))))
     loop._wake_hints = hints
     monkeypatch.setattr(loops, "_cleanup_loaded_runtime_safety", lambda agent: None)

@@ -1,0 +1,105 @@
+"""没人用的时候，后台几条线不再反复读文件：状态页没人看就歇下，提示和主身份的维护凭文件没动过放过；一有动静照旧。"""
+from __future__ import annotations
+
+import threading
+import time
+
+import pytest
+
+from agent_py_agent.agent import owner_activity_index as activity
+from agent_py_agent.agent.gateway_parts import status_publication
+from agent_py_agent.agent.gateway_parts.status_publication import GatewayStatusPublisher
+from agent_py_agent.cli import gateway_loops as loops
+from agent_py_agent.tests.test_quiet_owner_probe import _file_operations, _runtime_wake
+from agent_py_agent.tests.test_quiet_owner_probe import rig as rig
+
+KEPT_VIEW = False  # 要看的正是库文件本身有没有被打开
+BASE = pytest.mark.parametrize("rig", ("main",), indirect=True)
+RIG = pytest.mark.parametrize("rig", ("main", "user"), ids=("local-main", "feishu"), indirect=True)
+BASE_KEY = ("local", "main", "main")
+
+
+@pytest.fixture
+def publisher(monkeypatch):
+    monkeypatch.setattr(status_publication, "READ_VIEW_IDLE_WAKE_SECONDS", 0.05)
+    monkeypatch.setattr(status_publication, "READ_VIEW_WRITE_WAIT_SECONDS", 0.5)
+    taken, gate = [], threading.Event()
+    gate.set()
+
+    def collect():
+        taken.append(time.monotonic())
+        gate.wait(20)
+        return {"status": "running", "requests": {}, "read_views": {}}
+
+    made = GatewayStatusPublisher(collect, 0.01)
+    made.start()
+    yield made, taken, gate
+    gate.set()
+    made.stop()
+    made.join(5)
+
+
+def _resting(made):
+    until = time.monotonic() + 5
+    while made._fresh.is_set():
+        assert time.monotonic() < until, "nobody looks and it is still collecting"
+        time.sleep(0.01)
+
+
+def test_the_status_rests_while_nobody_looks_and_the_next_reader_gets_a_new_one(publisher):
+    made, taken, _gate = publisher
+    _resting(made)
+    before, version = len(taken), made.current.version
+    time.sleep(0.2)
+    assert len(taken) == before
+    assert made.read().version > version and len(taken) > before
+
+
+def test_a_collector_that_hangs_does_not_hold_up_every_reader(publisher):
+    made, _taken, gate = publisher
+    _resting(made)
+    gate.clear()
+    started = time.monotonic()
+    old = made.read()
+    first = time.monotonic() - started
+    assert made.read() is old and made.read() is old
+    assert 0.4 <= first and time.monotonic() - started - first < 0.3
+    gate.set()
+
+
+def _wake_look(hints, key, path):
+    revision = activity.next_hint_revision()
+    hints._runtime_notice_inflight = (key, revision)
+    try:
+        assert hints._refresh_runtime(key, loops._RuntimeWakeNotice(path, revision), False, 1) is None
+    finally:
+        hints._runtime_notice_inflight = None
+
+
+@RIG
+def test_nothing_to_wake_holds_until_the_database_of_this_person_moves(rig, monkeypatch):
+    path = rig.home / "runtime.db"
+    _wake_look(rig.hints, rig.key, path)
+    rig.hints.index.note_facts(("feishu", "user", "somebody-else"), False, False, revision=activity.next_hint_revision())
+    _, seen = _file_operations(monkeypatch, lambda: _wake_look(rig.hints, rig.key, path))
+    assert not (seen["connect"] or seen["open"])
+    _runtime_wake(rig)
+    _, seen = _file_operations(monkeypatch, lambda: _wake_look(rig.hints, rig.key, path))
+    assert seen["connect"]
+
+
+@BASE
+def test_the_base_owner_is_left_alone_while_its_files_do_not_move(rig, monkeypatch):
+    def ask(after=61.0):
+        rig.shift += after
+        return rig.hints.base_untouched(time.time() + rig.shift)
+
+    rig.hints._armed[BASE_KEY, "maintenance"] = time.time() + 3 * 86400
+    assert not ask() and not ask()  # 见过两次一样的才算数
+    answer, seen = _file_operations(monkeypatch, ask)
+    assert answer and not (seen["connect"] or seen["open"] or seen["scandir"])
+    _runtime_wake(rig)
+    assert not ask()
+    assert not ask() and ask()
+    rig.hints._armed[BASE_KEY, "maintenance"] = time.time() + rig.shift
+    assert not ask()  # 到期了

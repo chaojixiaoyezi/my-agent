@@ -12,6 +12,7 @@ from ..runtime_errors import is_structured_error_code
 from .daemon_control import stop_request_targets_process
 from .daemon_metadata import build_process_identity
 from .loop_threads import start_gateway_loop_thread
+from .read_views import READ_VIEW_IDLE_WAKE_SECONDS, READ_VIEW_WRITE_WAIT_SECONDS
 
 
 def _public_error(report, field, context):
@@ -73,6 +74,9 @@ class StatusPacket:
     stopping: bool
 
 
+# LLM: 有人看时按节拍采样；和读取视图同一口径，隔 READ_VIEW_IDLE_WAKE_SECONDS 没人看就歇下，网关空着时不为没人看的状态反复读文件。
+#   歇下后第一个来看的人叫醒它，最多等 READ_VIEW_WRITE_WAIT_SECONDS；采集卡住时后来的人不再各等一遍，拿到的还是上一张，采集时刻写在里面。
+# 类用途: 后台采集并发布网关状态，读取只取已发布的字节。
 class GatewayStatusPublisher:
     def __init__(self, collect, refresh_interval):
         self._collect = collect
@@ -83,6 +87,10 @@ class GatewayStatusPublisher:
         self._watch_token = None
         self._watch_cancel = None
         self._started_at = time.time()
+        self._asked_at = time.monotonic()
+        self._fresh = threading.Event()
+        self._fresh.set()
+        self._woken_at: float | None = None
         self._stopping = False
         self._thread: threading.Thread | None = None
         self.current = self._packet({
@@ -148,6 +156,18 @@ class GatewayStatusPublisher:
         if cancel is not None:
             cancel()
 
+    # 函数用途: 给来看状态的人一张；歇下之后的第一张先等它采完。
+    def read(self) -> StatusPacket:
+        self._asked_at = time.monotonic()
+        if not self._fresh.is_set():
+            with self._writer:
+                if self._woken_at is None:
+                    self._woken_at = self._asked_at
+                until = self._woken_at + READ_VIEW_WRITE_WAIT_SECONDS
+            self._wake.set()
+            self._fresh.wait(until - time.monotonic())
+        return self.current
+
     def _run(self):
         try:
             while not self._closing.is_set():
@@ -156,7 +176,13 @@ class GatewayStatusPublisher:
                 if self._closing.is_set():
                     break
                 self._refresh_once()
-                self._wake.wait(self._interval)
+                self._fresh.set()
+                if self._wake.wait(self._interval) or time.monotonic() - self._asked_at < READ_VIEW_IDLE_WAKE_SECONDS:
+                    continue
+                with self._writer:
+                    self._woken_at = None
+                    self._fresh.clear()
+                self._wake.wait()
         finally:
             self._cancel_watch()
             self._collect = None

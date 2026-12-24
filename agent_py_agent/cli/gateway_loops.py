@@ -3578,14 +3578,15 @@ class _OwnerWakeHints:
 
     @staticmethod
     def _runtime_source_version(path):
-        def identity(target):
-            try:
-                info = target.stat()
-            except FileNotFoundError:
-                return None
-            return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        from ..agent.common.cache_freshness import cache_stat_signature, wal_stat_signature
 
-        return identity(path), identity(path.with_name(path.name + "-wal"))
+        def identity(target, signature):
+            try:
+                return signature(target.stat())
+            except FileNotFoundError:  # absent: 库或它的 -wal 不在，本身就是可比的样子
+                return None
+
+        return identity(path, cache_stat_signature), identity(path.with_name(path.name + "-wal"), wal_stat_signature)
 
     def _refresh_runtime(self, owner, notice, changed, budget):
         from ..agent.io.projection_read_error import ProjectionReadUnavailableError
@@ -3599,8 +3600,8 @@ class _OwnerWakeHints:
         version = self._runtime_source_version(path)
         proof = None
         if not changed and notice.cursor is None and not notice.restarted:
-            # 索引和来源同时未变才复用；新提交、被忘记或分页中断都必须重新读取。
-            proof = (path, version, self._runtime_source_version(self.index.path))
+            # 本人的库没变，“没有要叫醒的”就还成立；新提交、被忘记或分页中断都必须重新读取。
+            proof = (path, version)
             with self._due_work_lock:
                 if self._runtime_verified.get(owner) == proof:
                     return
@@ -3764,6 +3765,15 @@ class _OwnerWakeHints:
             for owner, due in dues.items():
                 self._publish(owner, "scheduler_due", due)
             return dues
+
+    # LLM: 只给到点的抽查用；到期、有提示、上一拍没做完的都不走这里。没有依据时先记下文件此刻的样子，照常维护，下次才有得比。
+    # 函数用途: base 的维护没到期、文件没动过，不打开它的任何文件就能证明。
+    def base_untouched(self, now) -> bool:
+        key, home = ("local", "main", "main"), self.home.owner_home_dir
+        if self.maintenance_settled(key, home, now):
+            return True
+        self.discovery.note_base(key, home)
+        return False
 
     # LLM: 与 note_quiet_owners 同一个依据：期限算自已签名的文件，文件一个都没动、布防的时刻没到，重算也还是没到期。
     #   续片中的 owner 期限随时间移动，照旧重算。
@@ -8293,7 +8303,7 @@ class _GatewayOwnerMaintenanceController:
         self._maintenance_pages_left = 0
         # 只有 not_due 后实际读到的新到期项才借一次快续片。仅标记现有 FIFO 键及 base，不重排普通积压。
         self._maintenance_rechecks: set[tuple] = set()
-        self._base_yield = False
+        self._base_yield = self._base_settled = False
         self._base_idle_first = False
         self._scheduler_history_observed = OrderedDict()
         self._scheduler_history_scoped = OrderedDict()
@@ -8480,14 +8490,16 @@ class _GatewayOwnerMaintenanceController:
         indexed = getattr(hints, "index", None) is not None
         startup = _startup_grace_active(self)
         audit = not before_audit or (not indexed and not self._maintenance_pages_left and not self._maintenance_rechecks)
-        base_due = audit or self._base_yield or ("local", "main", "main") in self._maintenance_rechecks
+        base_due = self._base_yield or ("local", "main", "main") in self._maintenance_rechecks
         if indexed and not startup:
             try:
                 base_due = self._note_due_owners(hints, current) or base_due
             except Exception:
                 hints._hint_failures += 1
                 audit = base_due = True
-        self._refresh_base_deadline = base_due
+        self._base_settled = indexed and audit and not base_due and hints.base_untouched(current)
+        base_due = base_due or audit
+        self._refresh_base_deadline = base_due and not self._base_settled
         if audit:
             self._commit_base_maintenance(
                 lambda: _cleanup_loaded_runtime_safety(self._base_agent), watermark="runtime_safety",
@@ -8604,6 +8616,9 @@ class _GatewayOwnerMaintenanceController:
     def _maintain_base_owner(self, current, reports, deadline):
         """原base入口共享一次机会，retention与idle两阶段轮转，均不在期限后新开。"""
         stages = ('idle', 'retention') if self._base_idle_first else ('retention', 'idle')
+        if self._base_settled:
+            stages = ('idle',)
+            reports.append(OwnerMaintenanceResult(False, 'not_due'))
         try:
             for offset, stage in enumerate(stages):
                 if offset and time.monotonic() >= deadline:

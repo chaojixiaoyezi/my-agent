@@ -42,8 +42,8 @@ def file_stamp(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
 
 
 # 函数用途: 一个存储源此刻的代次；写前日志不看变更时间（见 wal_stat_signature），谁只是打开看过它不算变。
-def source_stamp(name: str, info: os.stat_result) -> tuple[int, int, int, int, int, int]:
-    return (*wal_stat_signature(info), info.st_nlink) if name.endswith("-wal") else file_stamp(info)
+def source_stamp(name: str | os.PathLike[str], info: os.stat_result) -> tuple[int, int, int, int, int, int]:
+    return (*wal_stat_signature(info), info.st_nlink) if os.fspath(name).endswith("-wal") else file_stamp(info)
 
 
 _idle_scans = threading.local()
