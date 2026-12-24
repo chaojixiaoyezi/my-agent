@@ -215,16 +215,18 @@ def test_history_lookup_has_two_fixed_physical_tail_budgets(monkeypatch, tmp_pat
 
 def test_oversized_or_linked_terminal_cannot_authorize_historical_registry(tmp_path):
     from agent_py_agent.agent.artifacts.registry_provenance import verified_recent_registry_roots
-    fixture = history_fixture(tmp_path)
-    fixture.path.write_bytes(b' ' * 1_048_577)
-    roots, errors = verified_recent_registry_roots(fixture.agent, fixture.scope)
-    assert not roots and errors[0].get('source_errors')
-    fixture.path.unlink()
-    unrelated = tmp_path / 'outside.json'
-    unrelated.write_text('{}')
-    fixture.path.symlink_to(unrelated)
-    roots, errors = verified_recent_registry_roots(fixture.agent, fixture.scope)
-    assert not roots and errors[0].get('source_errors')
+    from agent_py_agent.agent.user_space import kept_files
+    with kept_files.writable_process_scope(False):
+        fixture = history_fixture(tmp_path)
+        fixture.path.write_bytes(b' ' * 1_048_577)
+        roots, errors = verified_recent_registry_roots(fixture.agent, fixture.scope)
+        assert not roots and errors[0].get('source_errors')
+        fixture.path.unlink()
+        unrelated = tmp_path / 'outside.json'
+        unrelated.write_text('{}')
+        fixture.path.symlink_to(unrelated)
+        roots, errors = verified_recent_registry_roots(fixture.agent, fixture.scope)
+        assert not roots and errors[0].get('source_errors')
 
 
 def test_rotation_published_during_tail_read_does_not_authorize_hot_only_source(monkeypatch, tmp_path):

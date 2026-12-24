@@ -482,7 +482,10 @@ def _default_cold_resume(root, inject_io):
     assert proof["acknowledged"] is True
     context = _RecoveryContext(time.time() + 100, 3, 900, True, None, None)
     report = recover_gateway_processing_requests_report(paths, params=context)
-    assert report.load_errors == [] and (paths.terminal / path.name).is_file(), report
+    from agent_py_agent.agent.user_space import kept_files
+    terminal_path = paths.terminal / path.name
+    terminal_exists = kept_files.exists(terminal_path) if kept_files.active_ref(terminal_path) is not None else terminal_path.is_file()
+    assert report.load_errors == [] and terminal_exists, report
     fd_paths = _new_fd_paths(before_paths, _fd_paths())
     pool = _retire_idle_run_index(locations["workspace"])
     from agent_py_agent.agent.gateway_parts.gateway_history_index import GatewayHistoryIndex

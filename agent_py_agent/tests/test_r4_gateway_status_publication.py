@@ -243,170 +243,173 @@ def test_status_counts_wake_once_for_new_complete_frame_without_maintenance(tmp_
     from agent_py_agent.tests.test_gateway_identity_trust import _server
     from agent_py_agent.tests.test_v13_w2_status_result_contract import _wire
 
-    server = _server(tmp_path)
-    paths = server.paths
-    write_gateway_request(paths, {"id": "a"})
-    jobs, builds, parked, wakes = Queue(), Queue(), Queue(), Queue()
-    count = http_handlers.gateway_request_counts
-    build = ReadView._build_and_publish
-    init = GatewayStatusPublisher.__init__
-    scandir = os.scandir
-    deny = Event()
+    from agent_py_agent.agent.user_space import kept_files
 
-    def observe_publisher(publisher, *args):
-        init(publisher, *args)
-        event = publisher._wake
+    with kept_files.writable_process_scope(False):
+        server = _server(tmp_path)
+        paths = server.paths
+        write_gateway_request(paths, {"id": "a"})
+        jobs, builds, parked, wakes = Queue(), Queue(), Queue(), Queue()
+        count = http_handlers.gateway_request_counts
+        build = ReadView._build_and_publish
+        init = GatewayStatusPublisher.__init__
+        scandir = os.scandir
+        deny = Event()
 
-        def wait(interval):
-            # 隔离周期超时；显式 tick 与实际发布通知仍走原 Event。
-            parked.put(interval)
-            event.wait()
+        def observe_publisher(publisher, *args):
+            init(publisher, *args)
+            event = publisher._wake
 
-        def set_wake():
-            wakes.put(None)
-            event.set()
+            def wait(interval):
+                # 隔离周期超时；显式 tick 与实际发布通知仍走原 Event。
+                parked.put(interval)
+                event.wait()
 
-        publisher._wake = SimpleNamespace(wait=wait, set=set_wake, clear=event.clear)
+            def set_wake():
+                wakes.put(None)
+                event.set()
 
-    def scan(path):
-        if deny.is_set() and path == paths.inbox and current_thread().name == "read-view-status_request_counts":
-            raise PermissionError("test inbox scandir refused")
-        return scandir(path)
+            publisher._wake = SimpleNamespace(wait=wait, set=set_wake, clear=event.clear)
 
-    def controlled_counts(*args, **kwargs):
-        job = jobs.get(timeout=5)
-        early = count(*args, **kwargs) if job.freeze_counts else None
-        job.entered.set()
-        assert job.release.wait(5)
-        return early if job.freeze_counts else count(*args, **kwargs)
+        def scan(path):
+            if deny.is_set() and path == paths.inbox and current_thread().name == "read-view-status_request_counts":
+                raise PermissionError("test inbox scandir refused")
+            return scandir(path)
 
-    def observed_build(view, entry, **kwargs):
-        frame = build(view, entry, **kwargs)
-        if view.name == "status_request_counts":
-            builds.put((frame, entry.last_error))
-        return frame
+        def controlled_counts(*args, **kwargs):
+            job = jobs.get(timeout=5)
+            early = count(*args, **kwargs) if job.freeze_counts else None
+            job.entered.set()
+            assert job.release.wait(5)
+            return early if job.freeze_counts else count(*args, **kwargs)
 
-    def read():
-        code, body = _wire(server, "/status", credential="")
-        assert code == 200
-        return body["read_views"]["requests"]["state"], body["requests"].get("pending")
+        def observed_build(view, entry, **kwargs):
+            frame = build(view, entry, **kwargs)
+            if view.name == "status_request_counts":
+                builds.put((frame, entry.last_error))
+            return frame
 
-    def plan(*, freeze_counts=False):
-        job = SimpleNamespace(entered=Event(), release=Event(), freeze_counts=freeze_counts)
-        jobs.put(job)
-        releases.append(job.release)
-        return job
+        def read():
+            code, body = _wire(server, "/status", credential="")
+            assert code == 200
+            return body["read_views"]["requests"]["state"], body["requests"].get("pending")
 
-    def tick():
-        publisher._wake.set()
-        wakes.get(timeout=5)
+        def plan(*, freeze_counts=False):
+            job = SimpleNamespace(entered=Event(), release=Event(), freeze_counts=freeze_counts)
+            jobs.put(job)
+            releases.append(job.release)
+            return job
 
-    def wait_parked():
-        assert parked.get(timeout=5) == http_handlers._STATUS_COUNTS_REFRESH_SECONDS
+        def tick():
+            publisher._wake.set()
+            wakes.get(timeout=5)
 
-    releases = []
-    clock_offset = [0.0]
-    real_time = read_views.time
-    monkeypatch.setattr(
-        read_views,
-        "time",
-        SimpleNamespace(monotonic=lambda: real_time.monotonic() + clock_offset[0], time=real_time.time, sleep=real_time.sleep),
-    )
-    monkeypatch.setattr(GatewayStatusPublisher, "__init__", observe_publisher)
-    monkeypatch.setattr(http_handlers, "gateway_request_counts", controlled_counts)
-    monkeypatch.setattr(ReadView, "_build_and_publish", observed_build)
-    monkeypatch.setattr(os, "scandir", scan)
-    cold = plan()
-    server.start()
-    publisher = server.status_publisher
-    try:
-        assert cold.entered.wait(5)
-        wait_parked()
-        assert read() == ("initializing", None)
-        # 构建在连续两次采样后仍未结束，最后一次订阅仍能接到发布。
-        tick()
-        wait_parked()
-        assert read() == ("initializing", None)
-        cold.release.set()
-        frame, error = builds.get(timeout=5)
-        assert frame.coverage == "complete" and not error
-        wakes.get(timeout=5)
-        wait_parked()
-        assert read() == ("ready", 1)
-        assert wakes.empty()
+        def wait_parked():
+            assert parked.get(timeout=5) == http_handlers._STATUS_COUNTS_REFRESH_SECONDS
 
-        for request_id, previous, pending in (("b", 1, 2), ("c", 2, 3), ("c", 3, 3)):
-            previous_frame = frame
-            job = plan()
-            write_gateway_request(paths, {"id": request_id})
-            tick()
-            assert job.entered.wait(5)
+        releases = []
+        clock_offset = [0.0]
+        real_time = read_views.time
+        monkeypatch.setattr(
+            read_views,
+            "time",
+            SimpleNamespace(monotonic=lambda: real_time.monotonic() + clock_offset[0], time=real_time.time, sleep=real_time.sleep),
+        )
+        monkeypatch.setattr(GatewayStatusPublisher, "__init__", observe_publisher)
+        monkeypatch.setattr(http_handlers, "gateway_request_counts", controlled_counts)
+        monkeypatch.setattr(ReadView, "_build_and_publish", observed_build)
+        monkeypatch.setattr(os, "scandir", scan)
+        cold = plan()
+        server.start()
+        publisher = server.status_publisher
+        try:
+            assert cold.entered.wait(5)
             wait_parked()
-            assert read() == ("stale", previous)
-            job.release.set()
+            assert read() == ("initializing", None)
+            # 构建在连续两次采样后仍未结束，最后一次订阅仍能接到发布。
+            tick()
+            wait_parked()
+            assert read() == ("initializing", None)
+            cold.release.set()
             frame, error = builds.get(timeout=5)
             assert frame.coverage == "complete" and not error
-            if pending == previous:
-                assert frame is not previous_frame and frame.generation == previous_frame.generation
             wakes.get(timeout=5)
             wait_parked()
-            assert read() == ("ready", pending)
+            assert read() == ("ready", 1)
             assert wakes.empty()
 
-        partial = plan(freeze_counts=True)
-        write_gateway_request(paths, {"id": "d"})
-        tick()
-        assert partial.entered.wait(5)
-        wait_parked()
-        write_gateway_request(paths, {"id": "e"})
-        partial.release.set()
-        frame, error = builds.get(timeout=5)
-        assert frame.coverage == "partial" and not error
-        assert wakes.empty()
-        assert read() == ("stale", 3)
+            for request_id, previous, pending in (("b", 1, 2), ("c", 2, 3), ("c", 3, 3)):
+                previous_frame = frame
+                job = plan()
+                write_gateway_request(paths, {"id": request_id})
+                tick()
+                assert job.entered.wait(5)
+                wait_parked()
+                assert read() == ("stale", previous)
+                job.release.set()
+                frame, error = builds.get(timeout=5)
+                assert frame.coverage == "complete" and not error
+                if pending == previous:
+                    assert frame is not previous_frame and frame.generation == previous_frame.generation
+                wakes.get(timeout=5)
+                wait_parked()
+                assert read() == ("ready", pending)
+                assert wakes.empty()
 
-        bad = plan()
-        deny.set()
-        tick()
-        assert bad.entered.wait(5)
-        wait_parked()
-        assert read()[0] == "stale"
-        bad.release.set()
-        _, error = builds.get(timeout=5)
-        assert error == "PermissionError"
-        assert wakes.empty()
-        deny.clear()
-        clock_offset[0] += max(read_views.READ_VIEW_WRITE_WAIT_SECONDS, http_handlers._STATUS_COUNTS_REFRESH_SECONDS) + 0.5
+            partial = plan(freeze_counts=True)
+            write_gateway_request(paths, {"id": "d"})
+            tick()
+            assert partial.entered.wait(5)
+            wait_parked()
+            write_gateway_request(paths, {"id": "e"})
+            partial.release.set()
+            frame, error = builds.get(timeout=5)
+            assert frame.coverage == "partial" and not error
+            assert wakes.empty()
+            assert read() == ("stale", 3)
 
-        paths.processing.rmdir()
-        tick()
-        frame, error = builds.get(timeout=5)
-        assert frame.coverage == "unavailable" and not error
-        wait_parked()
-        assert wakes.empty()
-        # 即使首次采集超出等待预算，完成后的下一拍也必须报告不可用。
-        tick()
-        wait_parked()
-        assert read() == ("unavailable", 3)  # 标注不可用，仍保留上个完整快照的数值。
-        assert wakes.empty()
+            bad = plan()
+            deny.set()
+            tick()
+            assert bad.entered.wait(5)
+            wait_parked()
+            assert read()[0] == "stale"
+            bad.release.set()
+            _, error = builds.get(timeout=5)
+            assert error == "PermissionError"
+            assert wakes.empty()
+            deny.clear()
+            clock_offset[0] += max(read_views.READ_VIEW_WRITE_WAIT_SECONDS, http_handlers._STATUS_COUNTS_REFRESH_SECONDS) + 0.5
 
-        paths.processing.mkdir()
-        # 停机前已数完和停机时仍未数完都不能唤醒或替换最终发布值。
-        late = plan(freeze_counts=finished_before_stop)
-        tick()
-        assert late.entered.wait(5)
-        wait_parked()
-        last = publisher.current
-        server.stop()
-        wakes.get(timeout=5)  # 停止信号
-        late.release.set()
-        frame, error = builds.get(timeout=5)
-        expected = ("complete", 5) if finished_before_stop else ("unavailable", 3)
-        assert not error and (frame.coverage, frame.data["pending"]) == expected
-        assert publisher.current is last and wakes.empty()
-    finally:
-        for release in releases:
-            release.set()
-        if publisher._thread.is_alive():
+            paths.processing.rmdir()
+            tick()
+            frame, error = builds.get(timeout=5)
+            assert frame.coverage == "unavailable" and not error
+            wait_parked()
+            assert wakes.empty()
+            # 即使首次采集超出等待预算，完成后的下一拍也必须报告不可用。
+            tick()
+            wait_parked()
+            assert read() == ("unavailable", 3)  # 标注不可用，仍保留上个完整快照的数值。
+            assert wakes.empty()
+
+            paths.processing.mkdir()
+            # 停机前已数完和停机时仍未数完都不能唤醒或替换最终发布值。
+            late = plan(freeze_counts=finished_before_stop)
+            tick()
+            assert late.entered.wait(5)
+            wait_parked()
+            last = publisher.current
             server.stop()
-    assert not publisher._thread.is_alive()
+            wakes.get(timeout=5)  # 停止信号
+            late.release.set()
+            frame, error = builds.get(timeout=5)
+            expected = ("complete", 5) if finished_before_stop else ("unavailable", 3)
+            assert not error and (frame.coverage, frame.data["pending"]) == expected
+            assert publisher.current is last and wakes.empty()
+        finally:
+            for release in releases:
+                release.set()
+            if publisher._thread.is_alive():
+                server.stop()
+        assert not publisher._thread.is_alive()
