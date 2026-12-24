@@ -16,7 +16,7 @@ from time import monotonic
 from weakref import ref
 
 from ..common.derived_record_facts import derived_terminal_timestamp, derived_timestamp
-from ..common.nofollow_fs import open_directory_beneath, open_readonly_file_beneath
+from ..common.nofollow_fs import _open_lock_leaf, open_directory_beneath, open_readonly_file_beneath
 from ..common.runtime_process_discovery import (
     FenceResult,
     HostInventory,
@@ -717,20 +717,31 @@ def _advance(store, ticket, now, idle, *, catchup=None):
     if not _can_work(budget, idle):
         return {"state": "yielded"}
     lock = records._derived_lock_path(store)
+    rw_lock = records._weak_lock_for(
+        records._DERIVED_RW_LOCKS_GUARD,
+        records._DERIVED_RW_LOCKS,
+        Path(os.path.abspath(lock)),
+        records._DerivedMutationRWLock,
+    )
     fd = open_directory_beneath(root, lock.parent.relative_to(root).parts, require_dir_fd=True)
     try:
-        sidecar = state._private_leaf(fd, lock.name + ".lock")
-        if not sidecar or sidecar[2]:
-            return _refused("LOCAL_STORE_MUTATION_GATE_UNAVAILABLE")
-        with (state._existing_sidecar(lock, fd, _Existing(sidecar), _lock_deadline(budget)) as verify,
-              store._connection() as conn):
-            conn.execute("PRAGMA busy_timeout=0")
-            conn.execute("BEGIN IMMEDIATE")
-            if downgrade_pending(conn):
-                return _refused(FTS_PENDING)
-            if catchup is not None:
-                return _reconcile(store, ticket, catchup, conn, plan, budget, idle, verify)
-            return _scan(store, ticket, conn, pins, plan, budget, idle)
+        with rw_lock.exclusive(blocking=False):
+            lock_name = lock.name + ".lock"
+            sidecar = state._private_leaf(fd, lock_name)
+            if sidecar is None:
+                os.close(_open_lock_leaf(fd, lock_name, exclusive=False))
+                sidecar = state._private_leaf(fd, lock_name)
+            if not sidecar or sidecar[2]:
+                return _refused("LOCAL_STORE_MUTATION_GATE_UNAVAILABLE")
+            with (state._existing_sidecar(lock, fd, _Existing(sidecar), _lock_deadline(budget)) as verify,
+                  store._connection() as conn):
+                conn.execute("PRAGMA busy_timeout=0")
+                conn.execute("BEGIN IMMEDIATE")
+                if downgrade_pending(conn):
+                    return _refused(FTS_PENDING)
+                if catchup is not None:
+                    return _reconcile(store, ticket, catchup, conn, plan, budget, idle, verify)
+                return _scan(store, ticket, conn, pins, plan, budget, idle)
     finally:
         os.close(fd)
 
