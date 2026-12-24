@@ -3942,10 +3942,8 @@ def _archive_store_page(root, owner, state, failures, limit):
     try:
         if kept_files.active_dir(lane_dir) is not None:
             after = str(state["cursor"].get("kept_after") or "")
-            remaining = [name for name in kept_files.listing(lane_dir, "*.json") if name > after]
-            names = remaining[:limit]
-            done = len(remaining) <= limit
-            cursor = {} if done or not names else {"kept_after": names[-1]}
+            names, next_after, done = kept_files.listing_page(lane_dir, "*.json", after=after, limit=limit)
+            cursor = {} if done else {"kept_after": next_after}
         else:
             names, cursor, done = directory_page(root, (*parts, lane), state["cursor"], limit, require_dir_fd=False)
         _archive_page(root, owner, parts, lane, names, failures)

@@ -16,11 +16,8 @@ import json
 import logging
 import math
 import os
-import sqlite3
-import stat
 import threading
 import time
-from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack, contextmanager
 from contextvars import Context
@@ -134,11 +131,9 @@ from .projections import (
     try_publish_pending_projection,
 )
 from .run_index import (
-    WORKSPACE_STORE_FILES,
     SubagentRunIndex,
     SubagentRunIndexUnavailable,
     current_run_matches,
-    directory_state,
     holds_no_runs,
 )
 
@@ -149,52 +144,21 @@ _RUN_INDEX_MAINTENANCE_ACTIVE = {}
 _PROJECTION_REPLAY_ACTIVE = {}
 # 冷路径只持有 workspace，让已存在的写服务接手重放。内外两层弱引用随最后一个服务退出释放。
 _PROJECTION_REPLAY_SERVICES = WeakValueDictionary()
-# 重启后首次核实无子代理的工作区 -> (工作区目录指纹, 运行索引文件身份, membership代次)；建子代理时即时清除。
-_EMPTY_SUBAGENT_WORKSPACES: OrderedDict[str, tuple[str, str, str]] = OrderedDict()
 
 
-def _empty_ws_dir_tag(path: Path) -> str:
+def _run_index_missing(path: Path) -> bool:
     try:
-        info = os.lstat(path)
-    except OSError:
-        return "missing"
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-        return "non_dir"
-    return f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_ctime_ns}:{info.st_mode}"
-
-
-def _empty_idx_file_tag(path: Path) -> str:
-    try:
-        info = os.lstat(path)
-    except OSError:
-        return "missing"
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        return "irregular"
-    return f"{info.st_dev}:{info.st_ino}:{info.st_mode}"
-
-
-def _manager_owner_home_text(manager: Any) -> str:
-    try:
-        value = manager.owner_home_dir
-    except AttributeError:
-        return "absent"
-    text = str(value or "").strip()
-    return text if text else "absent"
-
-
-def _manager_runtime_repo(manager: Any) -> Any:
-    try:
-        repo = manager.runtime_db
-    except AttributeError:
-        return "absent"
-    return "absent" if repo is None else repo
+        path.lstat()
+    except FileNotFoundError:  # absent: 未开户项目没有运行索引；已建的、非普通或读不了的都不能按空处理。
+        return True
+    return False
 
 
 # LLM: 额度库管这个人的全部项目，别的项目里有旧子代理也要照旧在构造时建库盘点；项目多到一页看不完就当用过。
 # 函数用途: 这个人的索引和额度库都没建过、哪个项目里都没有子代理：两个库等第一次用到时再建。
 def _never_used_subagents(workspace: Path, capacity_directory: Path | None) -> bool:
     if (capacity_directory is None or os.path.lexists(capacity_directory)
-            or _empty_idx_file_tag(workspace / SubagentRunIndex.filename) != "missing"
+            or not _run_index_missing(workspace / SubagentRunIndex.filename)
             or not holds_no_runs(workspace)):
         return False
     try:
@@ -209,21 +173,17 @@ def _never_used_subagents(workspace: Path, capacity_directory: Path | None) -> b
     return True
 
 
-def invalidate_empty_subagent_workspace(workspace: str | Path) -> None:
-    ws_path = Path(workspace).absolute()
-    with _RUN_INDEX_MAINTENANCE_LOCK:
-        _EMPTY_SUBAGENT_WORKSPACES.pop(str(ws_path), None)
-
-
 def note_subagent_created(workspace: str | Path) -> None:
     ws_path = Path(workspace).absolute()
-    ws_key = str(ws_path)
     with _RUN_INDEX_MAINTENANCE_LOCK:
-        _EMPTY_SUBAGENT_WORKSPACES.pop(ws_key, None)
         services = _PROJECTION_REPLAY_SERVICES.get(ws_path)
         live_services = tuple(services.values()) if services is not None else ()
     for svc in live_services:
         svc._has_subagents_observed = True
+
+
+# 原索引提交者的通知入口。正向通知只会让读者走原查询，不再登记空工作区。
+invalidate_empty_subagent_workspace = note_subagent_created
 
 
 # 运行索引后台维护的常驻工位上限：不同工作区可并行维护，同一工作区仍单飞；池满时排队，不另建线程。
@@ -525,113 +485,10 @@ class SubAgentPersistenceService:
                 self._stores_opening = False
         self._start_run_index_maintenance()
 
-    def _empty_workspace_generation(self) -> str:
-        ws_key = str(self.workspace.absolute())
-        with _RUN_INDEX_MAINTENANCE_LOCK:
-            cached = _EMPTY_SUBAGENT_WORKSPACES.get(ws_key)
-        return cached[2] if cached is not None else "1"
-
-    def _inspect_run_index_empty(self) -> str:
-        try:
-            with self.run_index.committed() as db:
-                db.execute("BEGIN")
-                if db.execute("SELECT value FROM meta WHERE key='complete'").fetchone() != (1,):
-                    return "incomplete"
-                if not self.run_index._is_stop_index_ready(db):
-                    return "incomplete"
-                if (
-                    db.execute("SELECT 1 FROM runs LIMIT 1").fetchone() is not None
-                    or db.execute("SELECT 1 FROM inventory LIMIT 1").fetchone() is not None
-                    or db.execute("SELECT 1 FROM pending_commits LIMIT 1").fetchone() is not None
-                ):
-                    return "non_empty"
-                return f"empty:{self.run_index._membership_revision(db)}"
-        except (OSError, sqlite3.Error, SubagentRunIndexUnavailable):
-            return "unavailable"
-
-    def _inspect_runtime_children_empty(self) -> str:
-        repo = _manager_runtime_repo(self.manager)
-        if repo == "absent":
-            return "empty"
-        try:
-            ids, _ = repo.unfinished_child_page(after="", limit=1)
-        except (OSError, sqlite3.Error):
-            return "unavailable"
-        return "non_empty" if ids else "empty"
-
     def workspace_has_no_subagents(self, *, verify_disk: bool = True) -> bool:
-        if self.read_only or self._has_subagents_observed:
-            return False
-        ws_key = str(self.workspace.absolute())
-        if not verify_disk:
-            with _RUN_INDEX_MAINTENANCE_LOCK:
-                if ws_key in _EMPTY_SUBAGENT_WORKSPACES:
-                    _EMPTY_SUBAGENT_WORKSPACES.move_to_end(ws_key)
-                    return True
-        ws_tag = _empty_ws_dir_tag(self.workspace)
-        idx_tag = _empty_idx_file_tag(self.run_index.path)
-        unopened = self._stores_unopened and idx_tag == "missing"
-        if ws_tag == "non_dir" or idx_tag == "irregular" or (not unopened and "missing" in (ws_tag, idx_tag)):
-            with _RUN_INDEX_MAINTENANCE_LOCK:
-                _EMPTY_SUBAGENT_WORKSPACES.pop(ws_key, None)
-            return False
-        with _RUN_INDEX_MAINTENANCE_LOCK:
-            cached = _EMPTY_SUBAGENT_WORKSPACES.get(ws_key)
-            if cached is not None and cached[0] == ws_tag and cached[1] == idx_tag:
-                _EMPTY_SUBAGENT_WORKSPACES.move_to_end(ws_key)
-                return True
-        ws_scan = directory_state(self.workspace, WORKSPACE_STORE_FILES)
-        if ws_scan != "empty" and not (unopened and ws_scan == "absent"):
-            if ws_scan == "non_empty":
-                self._has_subagents_observed = True
-            with _RUN_INDEX_MAINTENANCE_LOCK:
-                _EMPTY_SUBAGENT_WORKSPACES.pop(ws_key, None)
-            return False
-        home_text = _manager_owner_home_text(self.manager)
-        if home_text != "absent":
-            agents_dir = Path(home_text) / "agents"
-            try:
-                agents_info = os.lstat(agents_dir)
-                agents_present = "symlink" if stat.S_ISLNK(agents_info.st_mode) else "dir"
-            except FileNotFoundError:
-                agents_present = "absent"
-            except OSError:
-                agents_present = "unavailable"
-            if agents_present in ("symlink", "unavailable"):
-                return False
-            if agents_present == "dir":
-                agents_scan = directory_state(agents_dir, frozenset({".DS_Store"}))
-                if agents_scan not in ("empty", "absent"):
-                    if agents_scan == "non_empty":
-                        self._has_subagents_observed = True
-                    with _RUN_INDEX_MAINTENANCE_LOCK:
-                        _EMPTY_SUBAGENT_WORKSPACES.pop(ws_key, None)
-                    return False
-        idx_state = "empty:1" if unopened else self._inspect_run_index_empty()
-        if not idx_state.startswith("empty:"):
-            if idx_state == "non_empty":
-                self._has_subagents_observed = True
-            with _RUN_INDEX_MAINTENANCE_LOCK:
-                _EMPTY_SUBAGENT_WORKSPACES.pop(ws_key, None)
-            return False
-        rt_state = self._inspect_runtime_children_empty()
-        if rt_state != "empty":
-            if rt_state == "non_empty":
-                self._has_subagents_observed = True
-            with _RUN_INDEX_MAINTENANCE_LOCK:
-                _EMPTY_SUBAGENT_WORKSPACES.pop(ws_key, None)
-            return False
-        if _empty_ws_dir_tag(self.workspace) != ws_tag or _empty_idx_file_tag(self.run_index.path) != idx_tag:
-            return False
-        gen_str = idx_state.partition(":")[2] or "1"
-        with _RUN_INDEX_MAINTENANCE_LOCK:
-            if self._has_subagents_observed:
-                return False
-            _EMPTY_SUBAGENT_WORKSPACES[ws_key] = (ws_tag, idx_tag, gen_str)
-            _EMPTY_SUBAGENT_WORKSPACES.move_to_end(ws_key)
-            while len(_EMPTY_SUBAGENT_WORKSPACES) > self._MAX_RUN_CACHE_ENTRIES:
-                _EMPTY_SUBAGENT_WORKSPACES.popitem(last=False)
-        return True
+        """只有本项目从未开户、此刻索引仍缺席才答空；保留旧调用签名。"""
+        return (self._stores_unopened and not self._has_subagents_observed
+                and _run_index_missing(self.run_index.path))
 
     # LLM: 原manager与冷C只读同一canonical reader，不初始化manager或生成投影；坏记录不能回退主任务。
     # 函数用途: 读取精确run并沿原规范化恢复任务。
@@ -1192,7 +1049,7 @@ class SubAgentPersistenceService:
                 return SubAgentListRunsReport()
             return SubAgentListRunsReport(
                 coverage="complete",
-                generation=self._empty_workspace_generation(),
+                generation="1",
                 complete=True,
             )
         pending_ids: list[str] = []
@@ -1255,7 +1112,7 @@ class SubAgentPersistenceService:
         ):
             return SubAgentListRunsReport(
                 coverage="complete",
-                generation=self._empty_workspace_generation() if tolerate_pending else "unknown",
+                generation="1" if tolerate_pending else "unknown",
                 complete=True,
             )
         selection = dict(statuses=statuses, thread_id=clean_thread,
