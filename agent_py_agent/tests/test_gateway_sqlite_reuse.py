@@ -63,10 +63,12 @@ def test_claimed_worker_always_reuses_connections(tmp_path, monkeypatch, isolate
     paths = gateway_paths(agent)
     ensure_gateway_folders(paths)
     repo = RuntimeRepository(tmp_path / "test-runtime.db")
+    from agent_py_agent.tests.kept_helpers import kept_exists, put_kept
+
     request_id = "sqlite-config-request"
-    (paths.inbox / f"{request_id}.json").write_text(json.dumps({
+    put_kept(paths.inbox / f"{request_id}.json", {
         "id": request_id, "kind": "ask", "prompt": "本地回合", "created_at": 1,
-    }), encoding="utf-8")
+    })
     connections = []
     opened = _observe_opens(repo, monkeypatch)
 
@@ -81,8 +83,8 @@ def test_claimed_worker_always_reuses_connections(tmp_path, monkeypatch, isolate
     assert request_worker._process_gateway_requests(agent, paths) == 1
     assert len(opened) == 1
     assert sqlite_pool.physical_sqlite_close_confirmed(opened[0])
-    assert (paths.terminal / f"{request_id}.json").is_file()
-    assert not (paths.processing / f"{request_id}.json").exists()
+    assert kept_exists(paths.terminal / f"{request_id}.json")
+    assert not kept_exists(paths.processing / f"{request_id}.json")
     for conn in connections:
         with pytest.raises(sqlite3.ProgrammingError) as caught:
             conn.execute("SELECT 1")
@@ -96,10 +98,12 @@ def test_reuse_does_not_bypass_owner_resolution_failure(tmp_path, monkeypatch):
     agent = SimpleAgent(config, tmp_path)
     paths = gateway_paths(agent)
     ensure_gateway_folders(paths)
+    from agent_py_agent.tests.kept_helpers import kept_json, put_kept
+
     request_id = "owner-rejected"
-    (paths.inbox / f"{request_id}.json").write_text(json.dumps({
+    put_kept(paths.inbox / f"{request_id}.json", {
         "id": request_id, "kind": "ask", "prompt": "隔离拒绝", "created_at": 1,
-    }), encoding="utf-8")
+    })
 
     def reject(*_args):
         raise request_worker.OwnerScopeUnavailableError("身份不可用")
@@ -110,7 +114,7 @@ def test_reuse_does_not_bypass_owner_resolution_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(request_worker, "_resolve_request_agent", reject)
     monkeypatch.setattr(request_worker, "_handle_gateway_request", forbidden)
     assert request_worker._process_gateway_requests(agent, paths) == 1
-    response = json.loads((paths.terminal / f"{request_id}.json").read_text(encoding="utf-8"))
+    response = kept_json(paths.terminal / f"{request_id}.json")
     assert response["error_code"] == "OWNER_SCOPE_UNAVAILABLE"
 
 
@@ -126,10 +130,12 @@ def test_worker_terminal_paths_release_reused_connections_without_delaying_commi
     borrowed = []
     opened = _observe_opens(repo, monkeypatch)
 
+    from agent_py_agent.tests.kept_helpers import kept_exists, kept_json, put_kept
+
     request_id = f"terminal-{status}"
-    (paths.inbox / f"{request_id}.json").write_text(json.dumps({
+    put_kept(paths.inbox / f"{request_id}.json", {
         "id": request_id, "kind": "ask", "prompt": "保存当前事实", "created_at": 1,
-    }), encoding="utf-8")
+    })
 
     def handle(_actual_agent, _path, **_kwargs):
         for index in range(2):
@@ -145,9 +151,9 @@ def test_worker_terminal_paths_release_reused_connections_without_delaying_commi
     assert request_worker._process_gateway_requests(agent, paths) == 1
     assert len(opened) == 1
     assert sqlite_pool.physical_sqlite_close_confirmed(opened[0])
-    terminal = json.loads((paths.terminal / f"{request_id}.json").read_text(encoding="utf-8"))
+    terminal = kept_json(paths.terminal / f"{request_id}.json")
     assert terminal["status"] == status
-    assert not (paths.processing / f"{request_id}.json").exists()
+    assert not kept_exists(paths.processing / f"{request_id}.json")
     for conn in borrowed:
         with pytest.raises(sqlite3.ProgrammingError) as caught:
             conn.execute("SELECT 1")
