@@ -5217,6 +5217,9 @@ def _background_thread_deleted(scheduler, thread_id: str) -> bool:
     path = path_for(thread_id)
     if not isinstance(path, Path):
         return False
+    from ..agent.user_space import kept_files
+    if kept_files.active_ref(path) is not None:
+        return not kept_files.exists(path)
     try:
         path.lstat()
     except FileNotFoundError:
