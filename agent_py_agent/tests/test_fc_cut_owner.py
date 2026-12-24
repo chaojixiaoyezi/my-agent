@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,7 +19,7 @@ from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionSca
 from agent_py_agent.agent.runtime_db.recovery_guard import sqlite_wakeup
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.user_space import kept_files
-from agent_py_agent.tests.kept_helpers import put_kept
+from agent_py_agent.tests.kept_helpers import kept_json, put_kept
 
 
 def _write_sample(path, sequence):
@@ -197,3 +198,14 @@ def test_runtime_next_wake_observes_other_writers_due_entry(tmp_path):
         other.submit(writer.upsert_wake, root_task_id="due", next_due_at=12, kind="sleep").result()
     with sqlite_wakeup():
         assert check(now=12)
+
+
+def test_legacy_published_head_accepts_optional_position_not_yet_written(tmp_path):
+    index = session_list_index.SessionListIndex(tmp_path / "tasks", kind="session_task", reader=lambda path: (kept_json(path), None))
+    # 新建的旧格式展示索引：从未发表过变更位置，不写入假值。
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+        conn.executemany("INSERT INTO meta VALUES (?, ?)", [
+            ("page_epoch", "first"), ("generation", "3"), ("complete", "1"), ("directory", "ordinary"),
+        ])
+        assert index._published_head(conn, runtime=False) == ("first:3", 0, True, "ordinary")
