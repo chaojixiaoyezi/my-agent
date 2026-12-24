@@ -964,6 +964,7 @@ def run_owner_retention_if_due(
     quota_max_entries: int | None = None,
     config: object = None,
 ) -> OwnerMaintenanceResult:
+    from . import kept_files
     from .managed_owner_generation import require_managed_owner_generation
 
     require_managed_owner_generation("request_admission")
@@ -975,7 +976,7 @@ def run_owner_retention_if_due(
             with owner_maintenance_target(home.owner_home_dir) as current_owner:
                 if not current_owner:
                     return OwnerMaintenanceResult(False, 'not_due')
-                with _drop_interrupted_store_round(home.owner_home_dir):
+                with _drop_interrupted_store_round(home.owner_home_dir), kept_files.working_on(Path(home.owner_home_dir)):
                     return _run_due_retention(home, current, include_global_indexes, quota_max_ms, quota_max_entries, config)
     except CoreStateIO.AccessDenied as exc:
         _logger.warning("%s: 本户维护未完成；保留原件，等待下次核验", exc.code)

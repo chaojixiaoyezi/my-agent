@@ -111,7 +111,17 @@ class _LedgerPass:
         self.run_write = run_write
         self.result = _receipt({}) if receipt is None else receipt
         self.budget = budget
+        self.finished = False
         self.anchor = os.lstat(self.root) if os.path.lexists(self.root) else None
+
+    # LLM: 一片至少办完一条。机器慢时单单一条就要超过一片的时间；半路停下来，下一片又从这一条的头上读起，后面的永远轮不到。
+    # 函数用途: 这一片的时间用完了没有；还一条都没办完时不算。
+    def out_of_time(self) -> bool:
+        return self.finished and self.budget is not None and self.budget.remaining_ms() <= 0
+
+    # 函数用途: 再读这么多字节，这一片装不装得下、来不来得及。
+    def no_room_for(self, size) -> bool:
+        return self.out_of_time() or self.budget is not None and self.result["bytes"] + size > self.budget.max_bytes
 
     # LLM: 逐级lstat而不是resolve；目录或叶不是预期类型时抛保护，不跟随另一owner的路径。
     # 函数用途: 返回owner内叶信息，明确不存在才返回None。
@@ -162,9 +172,8 @@ class _LedgerPass:
                 return None, None
             if st.st_size > STORAGE_LANE_SLICE_BYTES:
                 raise _Keep("oversize")
-            if self.budget is not None:
-                if self.budget.remaining_ms() <= 0 or self.result["bytes"] + st.st_size > self.budget.max_bytes:
-                    raise _SliceEnd
+            if self.no_room_for(st.st_size):
+                raise _SliceEnd
             body = kept_files.peek(ref.root, lambda conn: conn.execute(
                 "SELECT body FROM kept_files WHERE family=? AND key=? AND revision=?",
                 (ref.family.name, ref.key, st.revision),
@@ -183,9 +192,8 @@ class _LedgerPass:
             return None, None
         if info.st_size > STORAGE_LANE_SLICE_BYTES:
             raise _Keep("oversize")
-        if self.budget is not None:
-            if self.budget.remaining_ms() <= 0 or self.result["bytes"] + info.st_size > self.budget.max_bytes:
-                raise _SliceEnd
+        if self.no_room_for(info.st_size):
+            raise _SliceEnd
         report = read_json_object_report(path, context=context)
         self.result["bytes"] += info.st_size
         latest = self.info(path)
@@ -230,6 +238,7 @@ class _LedgerPass:
             status = "busy"
         except _Keep as error:
             status = "kept_" + str(error)
+        self.finished = True
         if status == "busy":
             self.result["skipped"]["lock_busy"] += 1
         elif status == "not_due":
@@ -593,6 +602,11 @@ def _journal_batch(home, cursor, result, limit, budget):
     path = Path(home.owner_data_dir) / "retention" / "retired_threads.jsonl"
     parts = path.relative_to(home.owner_home_dir).parts
     batch, proofs, examined, complete, deferred = {}, {}, 0, False, ""
+
+    # 函数用途: 这一片的时间用完了没有；第一行还没核对完时不算，不然机器慢时台账永远不往前走。
+    def out_of_time():
+        return offset != cursor["journal_offset"] and budget.remaining_ms() <= 0
+
     try:
         descriptor = open_readonly_file_beneath(home.owner_home_dir, parts)
     except FileNotFoundError:
@@ -601,7 +615,7 @@ def _journal_batch(home, cursor, result, limit, budget):
         handle.seek(offset)
         for _ in range(limit):
             available = budget.max_bytes - result["bytes"]
-            if budget.remaining_ms() <= 0 or available < 2:
+            if out_of_time() or available < 2:
                 deferred = "budget"
                 break
             before = os.fstat(handle.fileno())
@@ -621,7 +635,7 @@ def _journal_batch(home, cursor, result, limit, budget):
                 result["protected"]["journal_partial"] += 1
                 complete = True
                 break
-            if budget.remaining_ms() <= 0:
+            if out_of_time():
                 deferred = "budget"
                 break
             if _fingerprint(before) != _fingerprint(os.lstat(path)):
@@ -638,12 +652,12 @@ def _journal_batch(home, cursor, result, limit, budget):
             if not page.rows:
                 offset = page.next_offset
                 continue
-            if budget.remaining_ms() <= 0:
+            if out_of_time():
                 deferred = "budget"
                 break
             row = page.rows[0]
             state = retired_thread_state(home, row)
-            if budget.remaining_ms() <= 0:
+            if out_of_time():
                 deferred = "budget"
                 break
             if state in {"waiting", "unknown"}:
@@ -767,7 +781,8 @@ def _maintain_ledger_retirement_page(request: StorageLaneRequest, *, roots: tupl
             try:
                 if not cursor["batch"] or not proofs:
                     proofs = _prepare_batch(request, cursor, result, budget)
-                if budget.exhausted(result["items"], result["bytes"]):
+                # 每片都要重新核对这批线程，核对本身可能就用完了时间；条目和字节还有余量就至少再办一条回执
+                if replace(budget, deadline=None).exhausted(result["items"], result["bytes"]):
                     result["deferred_reason"] = "budget"
                     return result
                 if not cursor["batch"]:
@@ -854,7 +869,7 @@ def _maintain_ledger_retirement_page(request: StorageLaneRequest, *, roots: tupl
             result['deferred_reason'] = 'directory_unknown'
             return result
         for name in names:
-            if budget.exhausted(result["items"], result["bytes"]):
+            if scope.finished and budget.exhausted(result["items"], result["bytes"]):
                 result["backlog"] += 1
                 return result
             result["items"] += 1
@@ -930,15 +945,15 @@ def _monitor_pair(scope, path, since, *, recovering=False):
             raise _Keep('monitor_other_canonical')
         if (not has_task_responsibility_index(scope.storage)
                 or not settled_monitor_roots_unreferenced(scope.storage, signal,
-                                                          should_yield=lambda: scope.budget.remaining_ms() <= 0)):
-            if scope.budget.remaining_ms() <= 0:
+                                                          should_yield=scope.out_of_time)):
+            if scope.out_of_time():
                 raise _SliceEnd
             raise _Keep('monitor_referenced_or_index_unknown')
     dedupe = scope.storage.wake_dedupe_path(signal.thread_id, signal.dedupe_key)
     try:
         match, di = scope.dedupe_candidate(signal, published_only=True)  # Original frozen identity and retain_handled.
     except _SliceEnd:
-        if scope.budget.remaining_ms() > 0:
+        if not scope.out_of_time():
             other = scope.entry_info(dedupe)
             if other is not None and info.st_size + other.st_size > scope.budget.max_bytes:
                 raise _Keep('monitor_item_exceeds_budget') from None
@@ -1158,7 +1173,7 @@ def _monitor_page(request, state, result, budget):
         return
     pending = walk.setdefault('pending', [])
     # Only process marks from a previous receipt. Never issue an unlink on the selecting visit.
-    while pending and not page.exhausted(result['items'], result['bytes']):
+    while pending and not (scope.finished and page.exhausted(result['items'], result['bytes'])):
         result['items'] += 1
         try:
             # The soft per-stage window admits work; an in-flight proof uses the unchanged
@@ -1176,7 +1191,7 @@ def _monitor_page(request, state, result, budget):
     if pending:
         return
     # All marks share this single root, so their arrays require no per-record path or extra file.
-    while not page.exhausted(result['items'], result['bytes']):
+    while not (scope.finished and page.exhausted(result['items'], result['bytes'])):
         try:
             if kept_files.active_dir(scope.storage.wake_handled_dir) is not None:
                 names, scan, eof = _kept_directory_page(scope.storage.wake_handled_dir, walk.get('scan', {}), 1)
@@ -1209,6 +1224,7 @@ def _monitor_page(request, state, result, budget):
             # keep: monitor_pair_unreadable 记入本通道 errors；这一对原件不动，下一轮再看
             except (OSError, ValueError, DataCorruptionError):
                 scope.error('monitor_pair_unreadable', path)
+        scope.finished = True
         walk['scan'] = scan
         if eof:
             if not pending:

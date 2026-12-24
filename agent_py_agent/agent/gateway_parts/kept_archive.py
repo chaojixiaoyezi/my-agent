@@ -66,6 +66,7 @@ class _Round:
 
     terminal: tuple[int, str] | None = (0, "")
     leftover: tuple[int, str] | None = (0, "")
+    takes_leftovers: bool = True
     next_at: float = 0.0
     next_leftover_at: float = 0.0
 
@@ -85,12 +86,14 @@ def kept_round_due(paths: GatewayPaths, now: float) -> bool:
     return now >= _ROUNDS.setdefault(str(paths.root), _Round()).next_at
 
 
+# LLM: 电脑睡一觉，两轮之间可以隔好几个小时。这一轮没带上的，到期时刻不往后推，下一轮补上；不然每天都睡过那一刻就永远轮不到。
+# 函数用途: 这一轮走完了：定下一轮的时刻，以及下一轮要不要带上每天一次的“找自己留下来的记录”。
 def finish_kept_round(paths: GatewayPaths, now: float) -> None:
-    leftover_at = _ROUNDS[str(paths.root)].next_leftover_at
-    if leftover_at <= now:
-        leftover_at = now + _LEFTOVER_INTERVAL_SECONDS
+    position = _ROUNDS[str(paths.root)]
+    leftover_at = now + _LEFTOVER_INTERVAL_SECONDS if position.takes_leftovers else position.next_leftover_at
     next_at = now + _ROUND_INTERVAL_SECONDS
-    _ROUNDS[str(paths.root)] = _Round(leftover=(0, "") if leftover_at <= next_at else None,
+    due = leftover_at <= next_at
+    _ROUNDS[str(paths.root)] = _Round(leftover=(0, "") if due else None, takes_leftovers=due,
                                       next_at=next_at, next_leftover_at=leftover_at)
 
 

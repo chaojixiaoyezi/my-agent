@@ -35,7 +35,11 @@ from ..common.packed_body import PACKED_HEAD_SIZE_BYTES
 from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, sqlite_error_details
 from ..io.sqlite_pool import open_budgeted_sqlite
-from ..io.sqlite_scope import SQLiteCommitDurability, sqlite_commit_durability
+from ..io.sqlite_scope import (
+    SQLiteCommitDurability,
+    sqlite_commit_durability,
+    sqlite_connection_scope,
+)
 from ..observability import health_metrics
 from ..runtime_db.recovery_guard import (
     classify_sqlite_operational_error,
@@ -239,6 +243,7 @@ class _ThreadTxnState(threading.local):
         self.observed_revisions: dict[str, int] = {}
         self.readonly_probes: dict[str, _ReadonlyProbeState] = {}
         self.plain_looks = False  # look() 正在重做那一遍：不再把冷库当成不会变的文件来读
+        self.at_work = ""  # 本线程正在连着替这个库的人做事（working_on）
 
 
 _LOCAL = _ThreadTxnState()
@@ -521,6 +526,28 @@ def may_keep_shm_readonly() -> bool:
     return not _WRITABLE_PROCESS
 
 
+# LLM: 每天一次的清理要看一个人的库几百眼。一眼一眼地只读打开，每次都重新核对路径、读一遍表结构，一片二十毫秒只够看四五条
+#   记录。这段时间里的每一眼都走平常的连接：第一眼时打开，做完归还。还没有库就照旧，不会因为来看一眼把它建出来。
+# 函数用途: 本线程接下来连着替一个人做一段后台的活。
+@contextmanager
+def working_on(root: Path) -> Iterator[None]:
+    db_path = db_path_for_root(root, "user")
+    if not _WRITABLE_PROCESS or not db_path.exists():
+        yield
+        return
+    before, _LOCAL.at_work = _LOCAL.at_work, str(db_path)
+    try:
+        with sqlite_connection_scope(True):
+            yield
+    finally:
+        _LOCAL.at_work = before
+
+
+# 函数用途: 这个人的库现在没有人在用：本进程没有为答他开着它，本线程也不在替他做事。
+def _nobody_uses(db_path: Path) -> bool:
+    return _LOCAL.at_work != str(db_path) and runtime_connection_served_at(db_path) is None
+
+
 # LLM: 库已经开在本进程里就借那条连接看，不再打开一次文件；没开着的（冷用户、别的进程）才只读打开，用完即关。
 #   借来的取原连接，不经过写门：看的人自己开的 BEGIN 只是读快照，不占写锁。借用不替这个人续期。
 # 函数用途: 给一次只读探针一条连接。
@@ -535,7 +562,7 @@ def _enter_probe_connection(probe: _ReadonlyProbeState) -> sqlite3.Connection:
             probe.db_path, blocking=False, deadline=probe.deadline, timeout=0.0, require_private_directory=False,
             stable_wal_snapshot=True, readonly_shm=may_keep_shm_readonly(),
         ))
-    if not _LOCAL.plain_looks and runtime_connection_served_at(probe.db_path) is None:
+    if not _LOCAL.plain_looks and _nobody_uses(probe.db_path):
         try:
             return enter(_user_repo(probe.root, writable=False)._runtime_connection(
                 deadline=probe.deadline, readonly_shm=may_keep_shm_readonly()))
@@ -707,7 +734,7 @@ def _borrow_read_connection(
             yield conn
         return
     writable = _WRITABLE_PROCESS if writable_hint is None else writable_hint
-    if not writable and (not _WRITABLE_PROCESS or runtime_connection_served_at(db_path) is None):
+    if not writable and (not _WRITABLE_PROCESS or _nobody_uses(db_path)):
         with _user_repo(root, writable=False)._runtime_connection(readonly_shm=may_keep_shm_readonly()) as conn:
             yield conn
         return
