@@ -1427,7 +1427,7 @@ def gateway_terminal_exists(
     if include_sealed and probe_seconds is None:
         check_io_deadline(_receipt_read_deadline(archive_wait_deadline))
     canonical = paths.terminal / name
-    if kept_files.active_ref(canonical) is not None:
+    if kept_files.active_ref(canonical, for_write=False) is not None:
         if kept_files.exists(canonical):
             return True
         if not include_sealed or not kept_files.has_legacy_archive(paths.root):
