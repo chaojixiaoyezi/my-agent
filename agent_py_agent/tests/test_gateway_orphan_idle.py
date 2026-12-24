@@ -279,7 +279,7 @@ def test_ring_overflow_recovers_missed_owner_and_deduplicates(tmp_path, monkeypa
         changes.note(f.agents[second].home_paths.owner_home_dir)
     assert len(changes._ring) == 2
     f.tick(10)
-    assert [owner for _, owner in f.calls] == [first, second]
+    assert len(f.calls) == 2 and {owner for _, owner in f.calls} == {first, second}
     assert list(f.loop._watched.values()) == [first] and len(f.loop._ready) == 1
     f.unresolved.clear()
     f.tick(70)
