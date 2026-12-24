@@ -478,13 +478,22 @@ def _agent_state_payload(path: Path, *, state_reader: Callable[[Path], dict[str,
 def read_scoped_fact_text(path: Path, workspace: Path) -> str:
     from ..user_space import kept_files, read_packed_turn_file
 
-    if kept_files.active_ref(path) is not None and kept_files.exists(path):
-        data = kept_files.read(path)
-        if len(data) > _AGENT_STATE_MAX_BYTES:
-            raise OSError("kept fact exceeds scoped read budget")
-        return data.decode("utf-8")
-    snapshot = read_bytes_snapshot_beneath(workspace, path.absolute().relative_to(workspace).parts,
-                                           max_bytes=_AGENT_STATE_MAX_BYTES)
+    relative = path.absolute().relative_to(workspace)
+    if ".." in relative.parts or not _inside_workspace(path, workspace):
+        raise ValueError("runtime fact outside workspace")
+    if kept_files.active_ref(path) is not None:
+        try:
+            info = kept_files.stat_file(path)
+        except FileNotFoundError:  # absent: 这一份可能仍是磁盘散件或已归到月段。
+            info = None
+        if info is not None:
+            if info.st_size > _AGENT_STATE_MAX_BYTES:
+                raise OSError("kept fact exceeds scoped read budget")
+            data, _ = kept_files.read_slice(path, 0, info.st_size)
+            if len(data) != info.st_size or kept_files.stat_file(path) != info:
+                raise OSError("kept fact changed during scoped read")
+            return data.decode("utf-8")
+    snapshot = read_bytes_snapshot_beneath(workspace, relative.parts, max_bytes=_AGENT_STATE_MAX_BYTES)
     if snapshot is None:
         # 原件已结算打包的运行事实读月段原字节；其它文件缺失照旧。
         packed = read_packed_turn_file(path)
