@@ -186,7 +186,7 @@ class GuidanceLedger:
         digest = hashlib.sha256(turn_id.encode("utf-8")).hexdigest()
         kept = _kept_files()
         turn_probe = self.storage.guidance_turn_index_dir / digest / "__turn_transition.json"
-        if kept.active_ref(turn_probe) is not None:
+        if kept.active_ref(turn_probe, for_write=False) is not None:
             return locked_file_transition(turn_probe, blocking=blocking)
         return locked_file_transition(
             self.storage.guidance_turn_index_dir / f".{digest}.transition", blocking=blocking

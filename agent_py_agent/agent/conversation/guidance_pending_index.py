@@ -108,6 +108,58 @@ class GuidancePendingIndex(ObservationIndex):
         owner_root, conv_scope = self._db_scope
         return is_conv_table_marked(owner_root, guidance_table_marker(conv_scope))
 
+    def is_completely_empty_readonly(self) -> bool:
+        if self._db_scope is None:
+            return False
+        owner_root, conv_scope = self._db_scope
+        if is_conv_table_marked(owner_root, guidance_table_marker(conv_scope)):
+            flags = query_conv_turn_flags(owner_root, conv_scope, storage=self.storage)
+            return (
+                not flags.has_guidance_turn_or_batches
+                and not flags.has_pending_guidance
+                and not flags.has_guidance_errors
+            )
+        names = (
+            (
+                "user_guidance_dedupe",
+                "user_guidance_input_index",
+                "user_guidance_turn_index",
+                "user_guidance_submission_batch",
+                "user_guidance_ack_batch",
+            )
+            if conv_scope == "conversations"
+            else (
+                "user_ws_guidance_dedupe",
+                "user_ws_guidance_input_index",
+                "user_ws_guidance_turn_index",
+                "user_ws_guidance_submission_batch",
+                "user_ws_guidance_ack_batch",
+            )
+        )
+        if any(is_conv_table_marked(owner_root, name) for name in names):
+            return False
+        if (
+            not _path_is_absent(self.path)
+            or not _path_is_absent(self.journal_path)
+            or not _path_is_absent(self.storage.guidance_delivered_path)
+            or not self._dirty_dir_is_empty()
+        ):
+            return False
+        for folder in (
+            self.storage.guidance_dir,
+            self.storage.guidance_dedupe_dir,
+            self.storage.guidance_turn_index_dir,
+            self.storage.guidance_submission_batches_dir,
+            self.storage.guidance_ack_batches_dir,
+        ):
+            try:
+                with os.scandir(folder) as entries:
+                    if any(True for _ in entries):
+                        return False
+            except FileNotFoundError:  # absent: legacy guidance directory does not exist
+                continue
+        return True
+
     def readonly_db_recent_entries(
         self, target_type: str, target_id: str, *, limit: int = 20
     ) -> tuple[list[GuidanceEntry], list[dict[str, Any]]] | None:

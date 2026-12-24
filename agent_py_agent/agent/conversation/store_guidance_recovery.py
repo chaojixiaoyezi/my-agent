@@ -189,7 +189,7 @@ class GuidanceRecovery:
         target: tuple[str, str] | None = None,
     ) -> dict[str, int]:
         turn_id = str(expected_turn_id or "").strip()
-        if not turn_id:
+        if not turn_id or self.ledger._pending.is_completely_empty_readonly():
             return dict.fromkeys(TURN_END_SUMMARY_KEYS, 0)
         with self.ledger.turn_guard(turn_id):
             return self.settle_turn_locked(
