@@ -93,6 +93,9 @@ _PENDING_INDEX_SQL = (
         ON kept_files(family, key) WHERE pending = 1""",
     """CREATE INDEX IF NOT EXISTS idx_kept_files_quarantined
         ON kept_files(family, key) WHERE pending = 2""",
+    # 终态按结束时间排队：归档每次只看满期的那几条，不用把七天内的全部翻一遍。
+    """CREATE INDEX IF NOT EXISTS idx_kept_files_terminal_time
+        ON kept_files(mtime_ns, key) WHERE family = 'gateway_request_terminal'""",
 )
 
 _GATEWAY_AUX_SCHEMA_SQL = (
@@ -236,7 +239,6 @@ _ENABLED_ROOTS: dict[str, str] = {}
 _ENABLED_FAMILIES: set[str] = set()
 _GATEWAY_SCHEMA_READY: set[str] = set()  # 本进程已经建好表的网关库；关掉或换了库时去掉
 _CHECKED_LEGACY_FAMILIES: set[str] = set()
-_NO_LEGACY_ARCHIVE_ROOTS: set[str] = set()
 _CLOSE_HOOKS: list[Callable[[Path | None], None]] = []
 _WRITABLE_PROCESS = False
 _WRITABLE_SCOPE_OVERRIDE: bool | None = None
@@ -695,7 +697,6 @@ def close_connections(root: Path | None = None, *, scope: KeptScope | None = Non
         _ENABLED_FAMILIES.clear()
         _GATEWAY_SCHEMA_READY.clear()
         _CHECKED_LEGACY_FAMILIES.clear()
-        _NO_LEGACY_ARCHIVE_ROOTS.clear()
         for hook in tuple(_CLOSE_HOOKS):
             hook(None)
         return
@@ -713,7 +714,6 @@ def close_connections(root: Path | None = None, *, scope: KeptScope | None = Non
         _USER_REPOS.pop(db_key, None)
         cache_key = _root_cache_key(root, item_scope)
         _ENABLED_ROOTS.pop(cache_key, None)
-        _NO_LEGACY_ARCHIVE_ROOTS.discard(cache_key)
         prefix = f"{item_scope}:{root}:"
         for fkey in [k for k in _ENABLED_FAMILIES if k.startswith(prefix)]:
             _ENABLED_FAMILIES.discard(fkey)
@@ -802,8 +802,6 @@ def is_family_marked(root: Path, family: KeptFileFamily) -> bool:
     if marked:
         _ENABLED_FAMILIES.add(fam_key)
         _ENABLED_ROOTS[_root_cache_key(root, family.scope)] = str(db_path)
-        if family.scope == "gateway" and not os.path.exists(Path(root) / "archive"):
-            _NO_LEGACY_ARCHIVE_ROOTS.add(_root_cache_key(root, "gateway"))
     return marked
 
 
@@ -842,21 +840,13 @@ def is_enabled(root: Path, *, scope: KeptScope = "gateway") -> bool:
 
     if peek(root, ask, scope=scope):
         _ENABLED_ROOTS[cache_key] = str(db_path)
-        if scope == "gateway" and not os.path.exists(Path(root) / "archive"):
-            _NO_LEGACY_ARCHIVE_ROOTS.add(cache_key)
         return True
     return False
 
 
-def has_legacy_archive(root: Path) -> bool:
-    """判断已启用 kept_files 的网关根是否存在旧版 archive 冷段目录（无旧档时 0 次系统调用）。"""
-    cache_key = _root_cache_key(root, "gateway")
-    if cache_key in _NO_LEGACY_ARCHIVE_ROOTS:
-        return False
-    exists_now = os.path.exists(Path(root) / "archive")
-    if not exists_now and cache_key in _ENABLED_ROOTS:
-        _NO_LEGACY_ARCHIVE_ROOTS.add(cache_key)
-    return exists_now
+def has_archive(root: Path) -> bool:
+    """网关有没有归档目录。归档会在运行中新建出来，所以每次都看，不记“没有”。"""
+    return os.path.exists(Path(root) / "archive")
 
 
 class _LegacyLook:
@@ -2244,51 +2234,45 @@ def row_versions(
     return out
 
 
-def delete_older_than(
-    directory: Path,
-    cutoff_ns: int,
-    *,
-    after: str = "",
-    limit: int = 64,
-    pattern: str = "*",
-    durable: bool = False,
-    families: Mapping[str, KeptFileFamily] = FAMILIES,
-) -> tuple[int, str, bool]:
-    """按 key 翻页扫描一片受管行，删除 mtime_ns < cutoff_ns 且 pending == 0 的行，返回 (删数, next_after, 是否到达末尾)。"""
-    all_refs = resolve_kept_dirs(directory, families=families)
-    if all_refs is None:
-        raise ValueError(f"directory is not a registered kept family directory: {directory}")
-    selected = _select_dir_refs(all_refs, pattern)
-    if len(selected) != 1:
-        raise ValueError("delete_older_than requires a pattern matching a single kept family")
-    item = selected[0]
-    if _WRITABLE_PROCESS:
-        _ensure_family_active(item.root, item.family)
-    deleted = 0
-    last_key = after
-    # 先只读看一页：没有到期的行就不开写事务，删除时在同一条语句里再核一次时间和待办。
-    with read_connection(item.root, scope=item.family.scope) as conn:
-        rows = conn.execute(
-            "SELECT key, mtime_ns, pending FROM kept_files WHERE family=? AND key > ? ORDER BY key LIMIT ?",
-            (item.family.name, after, int(limit)),
-        ).fetchall()
-    reached_end = len(rows) < int(limit)
-    to_delete: list[str] = []
-    for raw_key, mtime_ns, pend in rows:
-        last_key = str(raw_key)
-        if int(pend) == 0 and int(mtime_ns) < int(cutoff_ns):
-            to_delete.append(last_key)
-    if to_delete:
-        with transaction(item.root, scope=item.family.scope, durable=durable) as conn:
-            placeholders = ",".join("?" for _ in to_delete)
-            cursor = conn.execute(
-                f"DELETE FROM kept_files WHERE family=? AND key IN ({placeholders}) AND pending=0 AND mtime_ns<?",
-                (item.family.name, *to_delete, int(cutoff_ns)),
-            )
-            deleted = int(cursor.rowcount or 0)
-            if deleted:
-                _bump_family_changes_in_tx(conn, item.family.name)
-    return deleted, ("" if reached_end else last_key), reached_end
+def read_batch(root: Path, items: Sequence[tuple[str, str]]) -> dict[tuple[str, str], tuple[bytes, int, int]]:
+    """同一时刻的一组网关记录，(类, 键) → (正文, 时间, 版本)；没有的不在结果里。"""
+    found: dict[tuple[str, str], tuple[bytes, int, int]] = {}
+    with _borrow_read_connection(Path(root), "gateway") as conn:
+        started = not conn.in_transaction
+        if started:
+            conn.execute("BEGIN")
+        try:
+            for item in items:
+                row = conn.execute(
+                    "SELECT body, mtime_ns, revision FROM kept_files WHERE family=? AND key=?", item,
+                ).fetchone()
+                if row is not None:
+                    found[item] = (bytes(row[0]), int(row[1]), int(row[2]))
+        finally:
+            if started:
+                conn.rollback()
+    return found
+
+
+def revisions(root: Path, items: Sequence[tuple[str, str]]) -> dict[tuple[str, str], int]:
+    """这些网关记录现在的版本；没有的不在结果里。"""
+    with _borrow_read_connection(Path(root), "gateway") as conn:
+        rows = {item: conn.execute("SELECT revision FROM kept_files WHERE family=? AND key=?", item).fetchone()
+                for item in items}
+    return {item: int(row[0]) for item, row in rows.items() if row is not None}
+
+
+def delete_batch_cas(root: Path, items: Sequence[tuple[str, str, int]]) -> list[tuple[str, str]]:
+    """一笔落盘的提交里删掉这些 (类, 键, 版本)；版本已经变了的留下，返回真正删掉的。"""
+    with transaction(Path(root), scope="gateway", durable=True) as conn:
+        deleted = [
+            (family, key) for family, key, revision in items
+            if conn.execute("DELETE FROM kept_files WHERE family=? AND key=? AND revision=?",
+                            (family, key, revision)).rowcount
+        ]
+        for family in dict.fromkeys(family for family, _ in deleted):
+            _bump_family_changes_in_tx(conn, family)
+    return deleted
 
 
 def stat_is_regular(info: os.stat_result) -> bool:
@@ -2695,8 +2679,6 @@ def switch_family(
                 _note_marked_families(conn, root, family.scope)
                 def _mark_already_committed() -> None:
                     _mark_family_cached(root, family)
-                    if family.scope == "gateway" and not os.path.exists(root / "archive"):
-                        _NO_LEGACY_ARCHIVE_ROOTS.add(_root_cache_key(root, "gateway"))
                 after_commit(root, _mark_already_committed, scope=family.scope)
             else:
                 older = OlderFiles()
@@ -2719,8 +2701,6 @@ def switch_family(
                 )
                 def _finish_switch() -> None:
                     _mark_family_cached(root, family)
-                    if family.scope == "gateway" and not os.path.exists(root / "archive"):
-                        _NO_LEGACY_ARCHIVE_ROOTS.add(_root_cache_key(root, "gateway"))
                     if _crash_hook is not None:
                         _crash_hook("after_marker")
                     if _crash_hook is not None:
@@ -2886,8 +2866,6 @@ def enable_root(
         _mark_family_cached(root, family)
         _CHECKED_LEGACY_FAMILIES.add(_family_cache_key(root, family))
     _ENABLED_ROOTS[_root_cache_key(root, scope)] = str(db_path)
-    if scope == "gateway" and not os.path.exists(root / "archive"):
-        _NO_LEGACY_ARCHIVE_ROOTS.add(_root_cache_key(root, scope))
 
     removed = 0
     for family, key, file_path in legacy:

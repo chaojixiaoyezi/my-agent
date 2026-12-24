@@ -87,6 +87,8 @@ def _writing_process():
 
     with kept_files.writable_process_scope():
         yield
+    # 一个网关进程只有一个网关库；测试进程一条接一条换库，不关掉闲着的连接会把整个进程的连接名额占满。
+    kept_files.close_connections()
 
 
 @pytest.fixture(autouse=True)

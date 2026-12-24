@@ -280,7 +280,7 @@ def test_no_redundant_small_dbs_or_transition_locks_created(tmp_path):
         kept_files.close_connections(root, scope="gateway")
 
 
-def test_plugin_host_audit_and_retention_read_and_purge_kept_files(tmp_path):
+def test_plugin_host_and_audit_read_rows_and_retention_deletes_nothing_unarchived(tmp_path):
     root = tmp_path / "gw"
     root.mkdir()
     kept_files.enable_root(root, scope="gateway")
@@ -298,7 +298,7 @@ def test_plugin_host_audit_and_retention_read_and_purge_kept_files(tmp_path):
         canon, _stamp, _source = request_audit_records._canonical_payload(paths, "req-plug-1")
         assert canon is not None and canon.get("id") == "req-plug-1"
 
-        # 3. 7 天保留期清理：旧终态被清，新终态与 processing/pending 保留，不建 archive/terminal-segments.sqlite3
+        # 3. 归档只搬结清了的整组记录：没有终态的旧展示件不删，处理中的不动，也不建 archive/terminal-segments.sqlite3
         old_ns = int((time.time() - 10 * 86400) * 1_000_000_000)
         fresh_ns = int(time.time() * 1_000_000_000)
         old_done = paths.done / "req-old-1.json"
@@ -314,9 +314,7 @@ def test_plugin_host_audit_and_retention_read_and_purge_kept_files(tmp_path):
             unlink_grace_seconds=7 * 86400,
             now=time.time(),
         )
-        assert not kept_files.exists(old_done)
-        assert kept_files.exists(fresh_done)
-        assert kept_files.exists(old_proc)
+        assert all(kept_files.exists(path) for path in (old_done, fresh_done, old_proc))
         assert not (root / "archive" / "terminal-segments.sqlite3").exists()
     finally:
         kept_files.close_connections(root, scope="gateway")

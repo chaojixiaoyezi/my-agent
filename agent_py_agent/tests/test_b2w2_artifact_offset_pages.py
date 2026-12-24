@@ -511,11 +511,17 @@ def test_segment_retirement_removes_its_pages_and_survivors_stay_readable(tmp_pa
     assert any(name.endswith(".run") for name in derived(retired))
     kept_before = derived(kept)
     assert any(name.endswith(".run") for name in kept_before)
+    policy = json.loads(home.owner_retention_json.read_text())
+    policy["audit_days"] = 30
+    home.owner_retention_json.write_text(json.dumps(policy))
     request = StorageLaneRequest("tool_outputs", home, datetime(2026, 12, 2, tzinfo=timezone.utc).timestamp(), {},
                                  StorageLaneBudget(None, None, None), False, False, None, None)
-    report = tool_output_index_segments.maintain_tool_output_index(
-        request, days=30, audit_days=30,
-        budget=request.budget.capped(items=STORAGE_LANE_SLICE_ENTRIES, size=STORAGE_LANE_SLICE_BYTES, ms=60_000))
+    for _ in range(10):
+        report = tool_output_index_segments.maintain_tool_output_index(
+            request, days=30, audit_days=30,
+            budget=request.budget.capped(items=STORAGE_LANE_SLICE_ENTRIES, size=STORAGE_LANE_SLICE_BYTES, ms=60_000))
+        if not report["pending"]:
+            break
     assert report["deleted_items"] == 1 and not report["errors"], report
     assert not retired.exists() and kept.exists()
     # 退休段的清单与 run 同趟删除，只留锁叶（可能有等待者，不删）；保留段的页不动。

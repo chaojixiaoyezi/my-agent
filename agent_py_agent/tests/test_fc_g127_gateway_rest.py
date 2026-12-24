@@ -254,7 +254,8 @@ def test_crash_recovery_before_and_after_commit_for_migrations(tmp_path: Path):
         assert found is not None and found[3] == "b" * 64
     assert not legacy_seg.exists()
 
-    # Simulate crash AFTER commit BEFORE unlink: restore legacy_seg and re-read -> idempotent
+    # Simulate crash AFTER commit BEFORE unlink: the next process finds legacy_seg again -> idempotent
+    kept_files.close_connections(gw_root, scope="gateway")
     legacy_seg.write_bytes(legacy_seg_bytes)
     with _segment_index(paths, write=False) as db:
         assert db is not None

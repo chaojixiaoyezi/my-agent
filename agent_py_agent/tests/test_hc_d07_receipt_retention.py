@@ -11,7 +11,14 @@ from agent_py_agent.agent.common.json_io import locked_json_path
 from agent_py_agent.agent.gateway_parts import owner_retention as archive
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.io.readonly_sqlite import ProjectionReadUnavailableError
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.test_gateway_receipt_archive import _settled
+
+
+@pytest.fixture(autouse=True)
+def _legacy_disk_layout():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 def _time(year, month, day=1):

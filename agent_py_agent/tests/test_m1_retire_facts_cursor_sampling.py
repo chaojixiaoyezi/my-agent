@@ -16,7 +16,14 @@ from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPe
 from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.io.readonly_sqlite import ProjectionReadUnavailableError
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.support.slice_clock import product_clock as product_clock
+
+
+@pytest.fixture(autouse=True)
+def _legacy_disk_layout():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 @pytest.fixture

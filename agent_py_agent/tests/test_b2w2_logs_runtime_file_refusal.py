@@ -4,13 +4,22 @@ from __future__ import annotations
 import errno
 import json
 
+import pytest
+
 from agent_py_agent.agent.gateway_parts import input_delivery_service as delivery
 from agent_py_agent.agent.gateway_parts import runtime_file_retention as retention
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
 from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
+
+
+@pytest.fixture(autouse=True)
+def _legacy_disk_layout():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 # 函数用途: 建一个真实 owner home，返回 home 与其 Gateway 运行时路径。

@@ -25,6 +25,13 @@ from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.queue_service import GatewayClaim
 from agent_py_agent.agent.gateway_parts.request_binding import GatewayActiveTurnTransition
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
+from agent_py_agent.agent.user_space import kept_files
+
+
+@pytest.fixture(autouse=True)
+def _legacy_disk_layout():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 @pytest.fixture

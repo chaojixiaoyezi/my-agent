@@ -14,8 +14,15 @@ from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
 from agent_py_agent.agent.gateway_parts.terminal_closeout_due import closeout_watermark
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.test_r5_terminal_projection_recovery import _archive
 from agent_py_agent.tests.test_wave_s_terminal_loose_grace import _complete, _start
+
+
+@pytest.fixture(autouse=True)
+def _legacy_disk_layout():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 @pytest.fixture

@@ -37,7 +37,6 @@ from ..common.nofollow_fs import (
     read_bytes_snapshot_beneath,
     write_bytes_atomic_beneath,
 )
-from ..common.step_looks import step_real_path
 from ..contracts.storage_lane_budget import cold_segment_bucket
 from ..io.readonly_sqlite import (
     _projection_directory,
@@ -1050,16 +1049,57 @@ def _segments_dir_stamp(paths: GatewayPaths) -> tuple | None:
     return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, tuple(entries))
 
 
+def _forget_gw_seg_ready(root: Path | None) -> None:
+    """网关库关掉或者被换掉以后，登记表要重新核对一遍。"""
+    with _terminal_loose_roots_lock:
+        if root is None:
+            _GW_SEG_READY_ROOTS.clear()
+        else:
+            _GW_SEG_READY_ROOTS.discard(Path(root))
+
+
+def _gw_seg_complete(paths: GatewayPaths) -> bool:
+    """登记表已经建好、也已经和段文件对过；只看，不写。"""
+    from ..user_space import kept_files
+
+    if not os.path.exists(kept_files.db_path_for_root(paths.root, "gateway")):
+        return False
+    with kept_files._borrow_read_connection(paths.root, "gateway") as db:
+        return (db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gw_seg_scan'").fetchone() is not None
+                and db.execute("SELECT 1 FROM gw_seg_scan WHERE id=1").fetchone() is not None)
+
+
+def _gw_seg_readable(paths: GatewayPaths) -> bool:
+    """登记表能不能查。这个进程第一次读时并入旧索引、缺登记就照段文件重建，核对过以后不再看盘。"""
+    from ..user_space import kept_files
+
+    with _terminal_loose_roots_lock:
+        if Path(paths.root) in _GW_SEG_READY_ROOTS:
+            return True
+    if _present(paths.root / "archive" / "segments") or _present(paths.root / "archive" / _INDEX):
+        _ensure_gw_seg_ready(paths)
+        return True
+    return os.path.exists(kept_files.db_path_for_root(paths.root, "gateway"))
+
+
 def _ensure_gw_seg_ready(paths: GatewayPaths) -> None:
     from ..user_space import kept_files
 
-    root_key = step_real_path(paths.root)
-    legacy_index = paths.root / "archive" / _INDEX
-    if _present(legacy_index):
+    if _present(paths.root / "archive" / _INDEX):
         _migrate_legacy_segment_index(paths)
     with _terminal_loose_roots_lock:
-        if root_key in _GW_SEG_READY_ROOTS:
+        if Path(paths.root) in _GW_SEG_READY_ROOTS:
             return
+    kept_files.register_close_hook(_forget_gw_seg_ready)
+    if not _gw_seg_complete(paths):
+        _build_gw_seg_tables(paths)
+    with _terminal_loose_roots_lock:
+        _GW_SEG_READY_ROOTS.add(Path(paths.root))
+
+
+def _build_gw_seg_tables(paths: GatewayPaths) -> None:
+    from ..user_space import kept_files
+
     with kept_files.transaction(paths.root, scope="gateway", durable=True) as db:
         for statement in _GW_SEG_SCHEMA:
             db.execute(statement)
@@ -1092,48 +1132,25 @@ def _ensure_gw_seg_ready(paths: GatewayPaths) -> None:
                 max(restored, 0),
             )
             break
-    with _terminal_loose_roots_lock:
-        _GW_SEG_READY_ROOTS.add(root_key)
 
 
 @contextmanager
 def _segment_index(paths, *, write=False, deadline=None, wait_for_index: bool = False):
+    from ..runtime_db.recovery_guard import sqlite_attempt_busy_timeout
     from ..user_space import kept_files
 
     check_io_deadline(deadline)
-    gw_db = kept_files.db_path_for_root(paths.root, "gateway")
-    legacy_index = paths.root / "archive" / _INDEX
     if not write:
-        archived = _present(paths.root / "archive" / "segments")
-        has_legacy = _present(legacy_index)
-        has_gw = os.path.exists(gw_db)
-        if not archived and not has_legacy and not has_gw:
-            yield None
-            return
+        now = time.monotonic()
+        wait = _ARCHIVE_INDEX_LOCK_WAIT_SECONDS
+        if deadline is not None and (wait_for_index or deadline - now <= wait):
+            wait = deadline - now
         try:
-            if has_legacy or (archived and not has_gw):
-                _ensure_gw_seg_ready(paths)
-            with kept_files._borrow_read_connection(paths.root, "gateway") as db:
-                if archived:
-                    has_table = db.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gw_seg_files'"
-                    ).fetchone()
-                    has_rows = (has_table is not None
-                                and db.execute("SELECT 1 FROM gw_seg_files LIMIT 1").fetchone() is not None)
-                    if not has_rows:
-                        need_rebuild = True
-                    else:
-                        need_rebuild = False
-                else:
-                    need_rebuild = False
-                if not need_rebuild:
-                    yield _PlainRows(db)
-                    check_io_deadline(deadline)
-                    return
-            with _terminal_loose_roots_lock:
-                _GW_SEG_READY_ROOTS.discard(Path(os.path.realpath(paths.root)))
-            _ensure_gw_seg_ready(paths)
-            with kept_files._borrow_read_connection(paths.root, "gateway") as db:
+            if not _gw_seg_readable(paths):
+                yield None
+                return
+            with (kept_files._borrow_read_connection(paths.root, "gateway") as db,
+                  sqlite_attempt_busy_timeout(db, max(0, int(wait * 1000)))):
                 yield _PlainRows(db)
         except sqlite3.Error as exc:
             if (exc.sqlite_errorcode & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
@@ -1320,7 +1337,7 @@ def lookup_gateway_terminal_segment(paths, directory, name, *, deadline=None, st
                                     wait_for_index: bool = False):
     from ..user_space import kept_files
 
-    if kept_files.is_enabled(paths.root, scope="gateway") and not kept_files.has_legacy_archive(paths.root):
+    if kept_files.is_enabled(paths.root, scope="gateway") and not kept_files.has_archive(paths.root):
         return None
     relative = "/".join(_key(directory, name))
     with _segment_index(paths, deadline=deadline, wait_for_index=wait_for_index) as db:
@@ -2123,59 +2140,6 @@ def _publish_cohort_replay(paths, db, pending, ready, isolated, result, *, now, 
                     _isolate_cohort_replay(pending, isolated, result, bundle[0], "publish_sealed_replay", item_error)
 
 
-
-_KEPT_RETENTION_TARGETS = (
-    ("requests/terminal", "*.json"),
-    ("requests/done", "*.json"),
-    ("requests/done", "*.chunks.jsonl"),
-    ("requests/failed", "*.json"),
-    ("requests/failed", "*.chunks.jsonl"),
-    ("responses", "*.json"),
-    ("input_receipts", "*.json"),
-    ("projection_state/terminal_complete", "*.json"),
-)
-_KEPT_RETENTION_CURSORS: dict[str, tuple[int, str]] = {}
-
-
-def _purge_kept_gateway_retention_slice(
-    paths: GatewayPaths, *, cutoff_ns: int, max_entries: int, deadline: float,
-) -> tuple[int, bool]:
-    from ..user_space import kept_files
-
-    root_key = str(paths.root)
-    with _terminal_loose_roots_lock:
-        family_idx, after = _KEPT_RETENTION_CURSORS.get(root_key, (0, ""))
-    deleted = 0
-    remaining = max_entries
-    complete = False
-    while remaining > 0 and time.monotonic() < deadline:
-        if family_idx >= len(_KEPT_RETENTION_TARGETS):
-            family_idx, after = 0, ""
-            complete = True
-            break
-        rel_dir, pattern = _KEPT_RETENTION_TARGETS[family_idx]
-        count, next_after, reached_end = kept_files.delete_older_than(
-            paths.root / rel_dir,
-            cutoff_ns,
-            after=after,
-            limit=min(remaining, 64),
-            pattern=pattern,
-        )
-        deleted += count
-        remaining -= count
-        if reached_end:
-            family_idx += 1
-            after = ""
-        else:
-            after = next_after
-    if family_idx >= len(_KEPT_RETENTION_TARGETS):
-        family_idx, after = 0, ""
-        complete = True
-    with _terminal_loose_roots_lock:
-        _KEPT_RETENTION_CURSORS[root_key] = (family_idx, after)
-    return deleted, complete
-
-
 def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: int = 128, max_ms: int = 75,
                                           period: str = "day", max_bytes: int = 50 * 1024 * 1024,
                                           unlink_grace_seconds: float,
@@ -2207,21 +2171,21 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
         result["complete"] = True
         return result
     from ..user_space import kept_files
+    from .kept_archive import archive_kept_rows, finish_kept_round, kept_round_due
 
-    if kept_files.is_enabled(paths.root, scope="gateway"):
-        deleted, complete = _purge_kept_gateway_retention_slice(
-            paths,
-            cutoff_ns=int((timestamp - _COHORT_RETENTION_SECONDS) * 1_000_000_000),
-            max_entries=max_entries,
-            deadline=deadline,
-        )
-        result["unlinked"] += deleted
-        result["scanned_entries"] += deleted
-        has_loose = kept_files.has_legacy_archive(paths.root) or any(
-            (paths.root / d).is_dir() for d in directories
-        )
-        if not has_loose:
-            result["complete"] = complete
+    kept = kept_files.is_enabled(paths.root, scope="gateway")
+    if kept:
+        if not kept_round_due(paths, timestamp):
+            result["complete"] = True
+            return result
+        if allow_unlink and not archive_kept_rows(
+            paths, result, before=timestamp - _COHORT_RETENTION_SECONDS, now=timestamp, period=period, max_bytes=max_bytes,
+            max_entries=max_entries, deadline=deadline, unlink_guard=unlink_guard,
+        ):
+            return result
+        if not kept_files.has_archive(paths.root) and not any((paths.root / d).is_dir() for d in directories):
+            finish_kept_round(paths, timestamp)
+            result["complete"] = True
             return result
     try:
         with _segment_index(paths, write=True, deadline=deadline) as db, locked_json_path(
@@ -2453,6 +2417,8 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
                 queue.scan_progress = (basis, saved, progress[2])
     except (OSError, ValueError, sqlite3.Error, DataCorruptionError) as exc:
         result["errors"].append({"path": _INDEX, "reason": type(exc).__name__})
+    if kept and result["complete"]:
+        finish_kept_round(paths, timestamp)
     return result
 
 
