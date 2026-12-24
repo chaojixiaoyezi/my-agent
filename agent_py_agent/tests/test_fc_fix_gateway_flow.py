@@ -68,3 +68,28 @@ def test_closing_scan_pages_then_reuses_unchanged_empty_result(tmp_path, monkeyp
     assert [closing.evaluate_closing_deadlines(paths, None, now=1)["checked"] for _ in range(4)] == [1, 1, 0, 0]
     assert [c.kwargs["after"] for c in pages.call_args_list] == ["", "a.json", "b.json"]
     assert [c.args[0].name for c in read.call_args_list] == ["a.json", "b.json"]
+
+
+def test_targeted_receipt_page_requires_a_separate_domain_proof(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import input_delivery_service, recovery_pending_index
+    from agent_py_agent.cli import gateway_loops
+    from agent_py_agent.cli.gateway_loop_backoff import LaneIdle
+
+    paths = SimpleNamespace(root=tmp_path)
+    index = Mock()
+    index.versions.return_value = (("first", 1, 0),)
+    index.settled.side_effect = [False, True]
+    monkeypatch.setattr(input_delivery_service, "RecoveryPendingIndex", Mock(return_value=index))
+    monkeypatch.setattr(recovery_pending_index, "RecoveryPendingIndex", Mock(return_value=index))
+    monkeypatch.setattr(kept_files, "is_family_marked", lambda root, family: True)
+    summary = input_delivery_service._reconcile_input_receipt_slice(
+        paths, None, 1, 1, None, None, target_ids=("first",),
+    )
+    assert summary["receipt_page_settled"] and not summary.get("receipt_domain_settled")
+    dispatcher = object.__new__(gateway_loops._RequestDispatcher)
+    dispatcher.paths = paths
+    dispatcher._reconcile_backoff = None
+    dispatcher._run_lane_segment_result = Mock(return_value=(0, summary))
+    assert type(dispatcher._reconcile_lane_step(target_ids=("first",))) is float
+    assert isinstance(dispatcher._reconcile_lane_step(target_ids=("first",)), LaneIdle)
+    assert [c.args for c in index.settled.call_args_list] == [("receipt", tmp_path / "input_receipts")] * 2

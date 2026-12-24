@@ -2467,12 +2467,7 @@ class _RequestDispatcher:
                 if targeted and not summary.get("yielded"):
                     if has_more_targets:
                         return 0.75
-                    from ..agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
-
-                    checked = summary.get("checked", 0)
-                    all_queued = bool(checked and summary.get("queued", 0) == checked)
-                    if all_queued or RecoveryPendingIndex(self.paths.root).inproc_pending_state("receipt")[0] is not True:
-                        return LaneIdle(0.75, wait)
+                    return LaneIdle(0.75, wait) if self._receipt_domain_settled() else 0.75
                 if summary.get("checked"):
                     if not summary.get("yielded") and "cached_queued_wrapped" in summary:
                         return self._queued_rotation_wait(previous, summary["cached_queued_wrapped"], wait)
@@ -2499,14 +2494,17 @@ class _RequestDispatcher:
             return 0.75
         return LaneIdle(0.75, wait) if wrapped else LaneContinue(0.75)
 
-    # LLM: 只读证明，失败（含投影忙、库缺失）一律按未追平处理；回执目录不存在时域为空。
+    # LLM: 只读证明，失败（含投影忙、库缺失）一律按未追平处理；回执已进库时实体目录不是空载证据。
     # 函数用途: 判断输入回执域此刻是否无待核、无未发现的目录变化。
     def _receipt_domain_settled(self) -> bool:
         from ..agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
+        from ..agent.user_space import kept_files
 
         receipt_dir = self.paths.root / "input_receipts"
         try:
-            if not receipt_dir.is_dir():
+            if not receipt_dir.is_dir() and not kept_files.is_family_marked(
+                self.paths.root, kept_files.FAMILIES["gateway_input_receipt"],
+            ):
                 return True
             return RecoveryPendingIndex(self.paths.root, blocking=False).settled("receipt", receipt_dir)
         except Exception:
