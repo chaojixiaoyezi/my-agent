@@ -2,8 +2,12 @@
 import hashlib
 from pathlib import Path
 
+import pytest
+
 from agent_py_agent.agent.conversation import ConversationStore
-from agent_py_agent.agent.memory_store import retention_apply
+from agent_py_agent.agent.memory_store import retention_apply, retention_scan
+from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.agent.user_space.context_bundle import _kept_day_latest_bundle_path
 from agent_py_agent.tests.kept_helpers import kept_bytes, kept_json, put_kept
 from agent_py_agent.tests.test_cat3_thread_ledger_segments import _request
 from agent_py_agent.tests.test_rework_r9_conversation_transcript_retention import (
@@ -15,11 +19,20 @@ from agent_py_agent.tests.test_rework_r9_conversation_transcript_retention impor
 )
 
 
+@pytest.fixture(autouse=True)
+def _writable_owner():
+    with kept_files.writable_process_scope(True):
+        yield
+
+
 def _unbound_conversation(tmp_path):
     home, service = _owner(tmp_path)
     root = Path(home.owner_home_dir) / "conversations"
     store = ConversationStore(root)
-    thread = store.threads.get_or_create({"canonical_user_id": "sample", "now": OLD})
+    thread = store.threads.get_or_create({
+        "canonical_user_id": "sample", "channel": "internal", "channel_conversation_id": "chat",
+        "channel_user_id": "sample", "now": OLD,
+    })
     for name in ("channel_bindings.json", "user_latest_threads.json"):
         path = root / name
         put_kept(path, {key: value for key, value in kept_json(path).items() if value != thread.thread_id})
@@ -47,3 +60,17 @@ def test_committed_restore_twin_is_ready_for_tail_cleanup(tmp_path):
         payload, root, relative, members, True, has_intent=True,
     ) == []
     assert copy.read_bytes() == kept_bytes(root / relative) == body
+
+def test_retention_protects_the_snapshot_selected_by_the_reader(tmp_path):
+    home, _ = _owner(tmp_path)
+    root = Path(home.owner_home_dir) / "memory_archive/snapshots/context_bundles"
+    day = root / "2024-01-01"
+    first, latest = day / "z.json", day / "a.json"
+    stamp = int(OLD * 1_000_000_000)
+    put_kept(first, {"id": "first"}, mtime_ns=stamp)
+    put_kept(latest, {"id": "old-version"}, mtime_ns=stamp)
+    put_kept(latest, {"id": "new-version"}, mtime_ns=stamp)
+    assert _kept_day_latest_bundle_path(day / "latest_context_bundle.json") == latest
+    ctx = retention_scan._RetentionScanContext(home, None, retention_scan.MemoryRetentionPolicy(), (), NOW)
+    actions, kept = retention_scan._snapshot_retention_actions(ctx, root)
+    assert latest in kept and {action.path for action in actions} == {first}

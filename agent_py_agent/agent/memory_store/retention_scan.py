@@ -3987,18 +3987,6 @@ def _is_iso_day(name: str) -> bool:
     return 1 <= day <= max_day
 
 
-def _kept_day_latest_json_key(conn, day: str) -> str | None:
-    row = conn.execute(
-        "SELECT key FROM kept_files "
-        "WHERE family='user_context_bundle' AND key >= ? AND key < ? AND key LIKE '%.json' "
-        "ORDER BY mtime_ns DESC, "
-        "(substr(key, instr(key, '/') + 1) = 'latest_context_bundle.json') DESC, "
-        "key DESC LIMIT 1",
-        (f"{day}/", f"{day}0"),
-    ).fetchone()
-    return None if row is None else str(row[0])
-
-
 def _kept_snapshot_sha256(conn, key: str, body_len: int) -> str | None:
     digest = hashlib.sha256()
     if body_len <= 0:
@@ -4084,6 +4072,7 @@ def _snapshot_retention_actions(
     root: Path,
 ) -> tuple[list[MemoryRetentionAction], tuple[Path, ...]]:
     from ..user_space import kept_files
+    from ..user_space.context_bundle import _kept_day_latest_bundle_path
     from ..user_space.kept_file_families import resolve_kept_path
 
     cursor_key = _scan_cursor_key(context.home, "snapshot", root)
@@ -4107,7 +4096,7 @@ def _snapshot_retention_actions(
             after_key = raw_cursor.get("kept_after", "") if isinstance(raw_cursor, dict) else ""
             if not isinstance(after_key, str):
                 after_key = ""
-            day_latest: dict[str, str | None] = {}
+            day_latest: dict[str, Path | None] = {}
             budget = context.scan_budget
             if budget is not None:
                 if budget.exhausted():
@@ -4143,8 +4132,8 @@ def _snapshot_retention_actions(
                         after_key = key_text
                         day, sep, _ = key_text.partition("/")
                         if sep and _is_iso_day(day) and day not in day_latest:
-                            day_latest[day] = _kept_day_latest_json_key(conn, day)
-                        is_day_latest = bool(sep and day_latest.get(day) == key_text)
+                            day_latest[day] = _kept_day_latest_bundle_path(root / day / "latest_context_bundle.json")
+                        is_day_latest = bool(sep and day_latest.get(day) == root / key_text)
                         _plan_kept_snapshot_row(
                             context,
                             actions,
@@ -4176,8 +4165,8 @@ def _snapshot_retention_actions(
                             after_key = key_text
                             day, sep, _ = key_text.partition("/")
                             if sep and _is_iso_day(day) and day not in day_latest:
-                                day_latest[day] = _kept_day_latest_json_key(conn, day)
-                            is_day_latest = bool(sep and day_latest.get(day) == key_text)
+                                day_latest[day] = _kept_day_latest_bundle_path(root / day / "latest_context_bundle.json")
+                            is_day_latest = bool(sep and day_latest.get(day) == root / key_text)
                             _plan_kept_snapshot_row(
                                 context,
                                 actions,
