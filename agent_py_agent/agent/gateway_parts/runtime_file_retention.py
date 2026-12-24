@@ -1104,7 +1104,11 @@ def _segment_index(paths, *, write=False, deadline=None, wait_for_index: bool = 
     legacy_index = paths.root / "archive" / _INDEX
     if not write:
         archived = _present(paths.root / "archive" / "segments")
-        has_legacy = _present(legacy_index)
+        try:
+            legacy_size = legacy_index.lstat().st_size
+        except FileNotFoundError:  # absent: no legacy terminal-segments.sqlite3 file
+            legacy_size = 0
+        has_legacy = legacy_size > 0
         has_gw = os.path.exists(gw_db)
         if not archived and not has_legacy and not has_gw:
             yield None
