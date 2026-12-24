@@ -278,36 +278,39 @@ def test_gc_stale_ledger_records_cleans_orphan_lock_sidecars(tmp_path):
     import os
     import time
 
-    agent, _thread_id = _agent_with_thread(tmp_path)
-    store = agent.conversation_store
-    # 夹具新锁不因固定未来时钟被误判过期；仅显式回拨的两个孤儿锁满24h。
-    now = time.time()
-    urgent_dir = store.storage.wake_queue_dir / "urgent"
-    handled_dir = store.storage.wake_handled_dir
-    dedupe_dir = store.storage.wake_dedupe_dir
+    from agent_py_agent.agent.user_space import kept_files
 
-    old_orphan = urgent_dir / "wake-old.json.lock"
-    old_orphan.write_text("", encoding="utf-8")
-    os.utime(old_orphan, (now - 48 * 3600, now - 48 * 3600))
+    with kept_files.writable_process_scope(False):
+        agent, _thread_id = _agent_with_thread(tmp_path)
+        store = agent.conversation_store
+        # 夹具新锁不因固定未来时钟被误判过期；仅显式回拨的两个孤儿锁满24h。
+        now = time.time()
+        urgent_dir = store.storage.wake_queue_dir / "urgent"
+        handled_dir = store.storage.wake_handled_dir
+        dedupe_dir = store.storage.wake_dedupe_dir
 
-    handled_orphan = handled_dir / "wake-handled-old.json.lock"
-    handled_orphan.write_text("", encoding="utf-8")
-    os.utime(handled_orphan, (now - 48 * 3600, now - 48 * 3600))
+        old_orphan = urgent_dir / "wake-old.json.lock"
+        old_orphan.write_text("", encoding="utf-8")
+        os.utime(old_orphan, (now - 48 * 3600, now - 48 * 3600))
 
-    fresh_orphan = dedupe_dir / "wake-fresh.json.lock"
-    fresh_orphan.write_text("", encoding="utf-8")
-    os.utime(fresh_orphan, (now - 3600, now - 3600))
+        handled_orphan = handled_dir / "wake-handled-old.json.lock"
+        handled_orphan.write_text("", encoding="utf-8")
+        os.utime(handled_orphan, (now - 48 * 3600, now - 48 * 3600))
 
-    paired_json = urgent_dir / "wake-live.json"
-    paired_json.write_text("{}", encoding="utf-8")
-    paired_lock = urgent_dir / "wake-live.json.lock"
-    paired_lock.write_text("", encoding="utf-8")
-    os.utime(paired_lock, (now - 48 * 3600, now - 48 * 3600))
+        fresh_orphan = dedupe_dir / "wake-fresh.json.lock"
+        fresh_orphan.write_text("", encoding="utf-8")
+        os.utime(fresh_orphan, (now - 3600, now - 3600))
 
-    summary = store.gc_stale_ledger_records(now=now)
+        paired_json = urgent_dir / "wake-live.json"
+        paired_json.write_text("{}", encoding="utf-8")
+        paired_lock = urgent_dir / "wake-live.json.lock"
+        paired_lock.write_text("", encoding="utf-8")
+        os.utime(paired_lock, (now - 48 * 3600, now - 48 * 3600))
 
-    assert summary["cleaned_orphan_locks"] == 2
-    assert not old_orphan.exists()
-    assert not handled_orphan.exists()
-    assert fresh_orphan.exists(), "未满 24h 的 .lock 不应删除"
-    assert paired_lock.exists(), "原 .json 仍存在的 .lock 不应删除"
+        summary = store.gc_stale_ledger_records(now=now)
+
+        assert summary["cleaned_orphan_locks"] == 2
+        assert not old_orphan.exists()
+        assert not handled_orphan.exists()
+        assert fresh_orphan.exists(), "未满 24h 的 .lock 不应删除"
+        assert paired_lock.exists(), "原 .json 仍存在的 .lock 不应删除"
