@@ -151,7 +151,7 @@ def _live_window_requests(records, scope):
 def _hot_spool_generation(folder: Path):
     from ..user_space import kept_files
 
-    if kept_files.active_dir(folder) is not None:
+    if kept_files.active_dir(folder, for_write=False) is not None:
         return (0, 0, kept_files.change_token(folder), 0)
     return directory_generation(folder)
 
@@ -236,7 +236,7 @@ def _read_request_record(folder, name: str, remaining: int):
     from ..user_space import kept_files
 
     target = folder / name
-    if (ref := kept_files.active_ref(target)) is not None:
+    if (ref := kept_files.active_ref(target, for_write=False)) is not None:
         from .io import read_bounded_kept_record
 
         kept_entry = read_bounded_kept_record(target, ref, remaining, excess_reason="active request snapshot exceeds byte budget")
@@ -264,7 +264,7 @@ def _read_request_window(paths, max_files: int, max_bytes: int):
     for folder in folders:
         records = []
         results.append(records)
-        if kept_files.active_dir(folder) is not None:
+        if kept_files.active_dir(folder, for_write=False) is not None:
             names, _, _ = kept_files.listing_page(folder, "*.json", limit=max_files + 1)
             for name in names:
                 count += 1
@@ -351,7 +351,7 @@ def _cursor_source(path, paths, request_id):
     else:
         from ..user_space import kept_files
 
-        if kept_files.active_ref(path) is not None:
+        if kept_files.active_ref(path, for_write=False) is not None:
             kept_entry = kept_files.read_with_stat(path)
             if kept_entry is not None:
                 with io.BytesIO(kept_entry[0]) as handle:

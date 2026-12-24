@@ -2322,7 +2322,7 @@ def _read_processing_activity(paths, scope):
     shards = active_index.status_scope_shards(scope)
     if not shards or scope.resolved_owner is None:
         return (), "STATUS_ACTIVE_INDEX_SCOPE_UNKEYED"
-    if kept_files.active_dir(paths.processing) is not None:
+    if kept_files.active_dir(paths.processing, for_write=False) is not None:
         source = (0, 0, kept_files.change_token(paths.processing), 0)
     else:
         try:
@@ -2355,7 +2355,7 @@ def _read_processing_activity(paths, scope):
             active_index.wake_active_index_after_failure(paths.inbox)
             return (), "STATUS_ACTIVE_INDEX_SHARD_TRUNCATED"
         records, gap = _read_processing_members(paths, scope.resolved_owner, view.names)
-        if kept_files.active_dir(paths.processing) is not None:
+        if kept_files.active_dir(paths.processing, for_write=False) is not None:
             current_source = (0, 0, kept_files.change_token(paths.processing), 0)
         else:
             try:
@@ -2668,7 +2668,7 @@ def _linked_conversation_task_id(record: _GatewayRequestRecord | None) -> str:
 def _stop_spool_stamps(folders):
     stamps = []
     for folder in folders:
-        if kept_files.active_dir(folder) is not None:
+        if kept_files.active_dir(folder, for_write=False) is not None:
             stamps.append((0, 0, kept_files.change_token(folder), 0))
             continue
         try:
@@ -2702,7 +2702,7 @@ def _stop_spool_inventory(folders, limit, *, require_same_directories=False, con
         for folder in folders:
             if folder_names is not None:
                 folder_names.append(set())
-            if kept_files.active_dir(folder) is not None:
+            if kept_files.active_dir(folder, for_write=False) is not None:
                 for index, name in enumerate(kept_files.listing(folder, "*.json")):
                     if index >= limit:
                         complete = False
@@ -4560,9 +4560,9 @@ _STATUS_ACTIVE_INDEX_READ_ATTEMPTS_COUNT = 2
 #   Python 3.14 的 Path.exists() 把这类错误也当成不存在，不能用来证明“没有在途请求”。
 # 函数用途: 判断一个热目录是否确定不存在：True 不存在、False 存在、None 无法判定。
 def _spool_folder_absent(path) -> bool | None:
-    if kept_files.active_dir(path) is not None:
+    if kept_files.active_dir(path, for_write=False) is not None:
         return False
-    if kept_files.active_ref(path) is not None:
+    if kept_files.active_ref(path, for_write=False) is not None:
         return not kept_files.exists(path)
     try:
         os.lstat(path)
@@ -5551,7 +5551,7 @@ def _recent_progress(paths: GatewayPaths, request_id: str) -> str:
 def _tail_json_rows(path: Path, max_bytes: int = 64 * 1024) -> list[dict[str, object]]:
     from ..user_space import kept_files
 
-    if kept_files.active_ref(path) is not None:
+    if kept_files.active_ref(path, for_write=False) is not None:
         kept_entry = kept_files.read_with_stat(path)
         if kept_entry is None:
             return []

@@ -343,7 +343,7 @@ def kept_read_active(path: Path) -> bool:
         and not os.path.isdir(resolved.root)
     ):
         return False
-    return kept_files.active_ref(path) is not None
+    return kept_files.active_ref(path, for_write=False) is not None
 
 
 def kept_dir_read_active(directory: Path) -> bool:
@@ -359,7 +359,7 @@ def kept_dir_read_active(directory: Path) -> bool:
         and not os.path.isdir(resolved.root)
     ):
         return False
-    return kept_files.active_dir(directory) is not None
+    return kept_files.active_dir(directory, for_write=False) is not None
 
 
 # LLM: 原 JSON 对象读取与坏账报告统一入口，缺失文件仍为空，损坏不能被当作不存在。

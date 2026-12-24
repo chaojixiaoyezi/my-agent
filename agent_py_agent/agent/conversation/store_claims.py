@@ -268,7 +268,7 @@ def _read_claim_report(path: Path) -> tuple[dict[str, Any], dict[str, Any] | Non
     try:
         raw_text = (
             kept_files.read(path).decode("utf-8")
-            if kept_files.active_ref(path) is not None
+            if kept_files.active_ref(path, for_write=False) is not None
             else path.read_text(encoding="utf-8")
         )
         payload = json.loads(raw_text)

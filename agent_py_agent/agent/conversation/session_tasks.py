@@ -107,7 +107,7 @@ def read_json_file_report(path, *, context):
 
     path_obj = Path(path)
     try:
-        if kept_files.active_ref(path_obj) is not None:
+        if kept_files.active_ref(path_obj, for_write=False) is not None:
             try:
                 raw: bytes | None = kept_files.read(path_obj)
             except FileNotFoundError:  # absent: kept session task record does not exist
@@ -934,7 +934,7 @@ class SessionTaskStore:
             return {**page, "items": [SessionTask.from_dict(item) for item in page["items"]]}
         if type(limit) is not int or not 1 <= limit <= 100 or (cursor is not None and not isinstance(cursor, dict)):
             raise ValueError("invalid read-only session task page")
-        if kept_files.active_dir(self._dir()) is not None:
+        if kept_files.active_dir(self._dir(), for_write=False) is not None:
             after = str((cursor or {}).get("kept_after") or "")
             names, next_after, complete = kept_files.listing_page(self._dir(), "*.json", after=after, limit=limit)
             position = {"kept_after": next_after, "last_scanned": len(names)}
@@ -1224,7 +1224,7 @@ class SessionTaskStore:
         directory = self._dir()
         tasks: list[SessionTask] = []
         load_errors: list[dict[str, Any]] = []
-        if kept_files.active_dir(directory) is not None:
+        if kept_files.active_dir(directory, for_write=False) is not None:
             paths = [directory / name for name in kept_files.listing(directory, "*.json")]
         else:
             if not directory.exists():
@@ -1250,7 +1250,7 @@ class SessionTaskStore:
         if not selected:
             return None
         path = self._path(selected)
-        present = kept_files.exists(path) if kept_files.active_ref(path) is not None else path.exists()
+        present = kept_files.exists(path) if kept_files.active_ref(path, for_write=False) is not None else path.exists()
         if not present:
             return None
         report = read_json_file_report(path, context="conversation.session_task.read")
@@ -1588,7 +1588,7 @@ class SessionTaskStore:
         return self._load_task_by_index(self._dedupe_path(key), context="conversation.session_task.dedupe")
 
     def _load_task_by_index(self, path: Path, *, context: str) -> SessionTask | None:
-        present = kept_files.exists(path) if kept_files.active_ref(path) is not None else path.exists()
+        present = kept_files.exists(path) if kept_files.active_ref(path, for_write=False) is not None else path.exists()
         if not present:
             return None
         report = read_json_file_report(path, context=context)

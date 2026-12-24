@@ -278,7 +278,7 @@ def _canonical_payload(paths, request_id, budget=None):
     for folder in (paths.terminal, paths.processing, paths.inbox, paths.done, paths.failed):
         path = folder / (request_id + ".json")
         kept_stamp = None
-        if (ref := kept_files.active_ref(path)) is not None:
+        if (ref := kept_files.active_ref(path, for_write=False)) is not None:
             from .io import read_bounded_kept_record
 
             found = read_bounded_kept_record(path, ref, limit, excess_reason="request_record_exceeds_read_limit")
@@ -517,7 +517,7 @@ def request_queue_records(paths, query):
     from ..user_space import kept_files
 
     try:
-        if kept_files.active_dir(folder) is not None:
+        if kept_files.active_dir(folder, for_write=False) is not None:
             generation = f"kept:{kept_files.change_token(folder)}"
         else:
             info = folder.stat()
@@ -527,7 +527,7 @@ def request_queue_records(paths, query):
         tail = state.get("tail", [])
         if tail:
             names, complete = tail, state.get("end", False)
-        elif kept_files.active_dir(folder) is not None:
+        elif kept_files.active_dir(folder, for_write=False) is not None:
             names, cookie, complete = kept_files.listing_page(folder, "*.json", after=cookie, limit=128)
             source_entries_scanned = len(names)
         else:
@@ -589,7 +589,7 @@ def _input_receipt_bytes(paths, request_id):
 
     parts = ("input_receipts", request_id + ".json")
     path = paths.root.joinpath(*parts)
-    if (ref := kept_files.active_ref(path)) is None:
+    if (ref := kept_files.active_ref(path, for_write=False)) is None:
         return read_bytes_beneath(paths.root, parts, max_bytes=GATEWAY_RECORD_MAX_BYTES)
     found = read_bounded_kept_record(path, ref, GATEWAY_RECORD_MAX_BYTES, excess_reason="input_receipt_exceeds_read_limit")
     return None if found is None else found[0]

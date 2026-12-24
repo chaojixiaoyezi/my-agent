@@ -310,7 +310,7 @@ def _unresolved_permission_requests(chunk_path: Path, since: float) -> list[Tool
 def _permission_requests(chunk_path: Path, since: float) -> list[tuple[ToolApprovalRequest, bool]]:
     from ..user_space import kept_files
 
-    if kept_files.active_ref(chunk_path) is not None:
+    if kept_files.active_ref(chunk_path, for_write=False) is not None:
         try:
             lines = jsonl_lines(kept_files.read(chunk_path).decode("utf-8", "replace"))
         except FileNotFoundError:  # absent: kept chunk row not present

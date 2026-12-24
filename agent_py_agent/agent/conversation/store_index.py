@@ -47,7 +47,7 @@ _SCAN_INDEX_REGISTRY_LOCK = threading.Lock()
 # 函数用途: 取一个台账文件当前指纹;文件不可 stat 时返回 None 表示索引不可用。
 def _file_fingerprint(path: Path) -> tuple[int, int, int, int] | None:
     kept = _kept_files()
-    if kept.active_ref(path) is not None:
+    if kept.active_ref(path, for_write=False) is not None:
         try:
             st = kept.stat(path)
         except FileNotFoundError:  # absent: kept row absent means entry has no fingerprint
@@ -156,7 +156,7 @@ def _scan_dir_match_names(
 ) -> frozenset[str] | None:
     _LAST_SCAN_INODES.record = None
     kept = _kept_files()
-    if kept.active_dir(directory) is not None:
+    if kept.active_dir(directory, for_write=False) is not None:
         names = frozenset(
             name for name in kept.listing(directory, pattern) if _canonical_scan_name(name, pattern)
         )

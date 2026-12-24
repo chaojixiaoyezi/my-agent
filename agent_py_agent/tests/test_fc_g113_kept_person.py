@@ -357,6 +357,8 @@ def test_rollback_export_1208_readable_and_reupgrade_mtime_resolution(tmp_path):
         with kept_files.writable_process_scope():
             assert kept_files.read(tok_path) == newer_tok
             assert not tok_path.exists()
+            assert kept_files.read(cal_path)
+            assert not cal_path.exists()
 
         # 模拟新进程启动：标记已有，但旧目录同时出现一个比行更新的文件与一个比行更旧的文件
         kept_files.close_connections(owner, scope="user")

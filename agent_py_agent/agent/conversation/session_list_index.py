@@ -388,25 +388,25 @@ def register_list_publish_failure_waker(waker: Callable[[], None], *,
 
 
 def _source_exists(path: Path) -> bool:
-    if kept_files.active_ref(path) is not None:
+    if kept_files.active_ref(path, for_write=False) is not None:
         return kept_files.exists(path)
     return path.exists()
 
 
 def _source_size(path: Path) -> int:
-    if kept_files.active_ref(path) is not None:
+    if kept_files.active_ref(path, for_write=False) is not None:
         return kept_files.stat(path).st_size
     return path.lstat().st_size
 
 
 def _stamp(path: Path) -> str:
-    if kept_files.active_ref(path) is not None:
+    if kept_files.active_ref(path, for_write=False) is not None:
         try:
             st = kept_files.stat(path)
         except FileNotFoundError:  # absent: kept_files 中记录不存在时返回 missing 戳记
             return "missing"
         return f"kept:1:{st.st_size}:{st.st_mtime_ns}:{st.revision}"
-    if kept_files.active_dir(path) is not None:
+    if kept_files.active_dir(path, for_write=False) is not None:
         tok = kept_files.change_token(path) or "0"
         return f"keptdir:1:0:{tok}:{tok}"
     try:
@@ -1762,7 +1762,7 @@ class SessionListIndex:
                     yield conn
 
     def _projection_rebuild_proof(self):
-        return _stamp(self.root) if (kept_files.active_dir(self.root) is not None or self.root.is_dir()) else None
+        return _stamp(self.root) if (kept_files.active_dir(self.root, for_write=False) is not None or self.root.is_dir()) else None
 
     def _install_projection_schema(self, conn: sqlite3.Connection, key: tuple[str, int, int, str] | None) -> None:
         # C5：建表与 schema_version 读取在同一写事务内完成，提交成功后才记 memo；中途失败由
@@ -2330,7 +2330,7 @@ class SessionListIndex:
             count = min(_REBUILD_BATCH, max(0, budget.max_entries - budget.entries)) if budget is not None else _REBUILD_BATCH
             if ensure_progress and budget.exhausted():
                 count = min(count, 1) if self._can_refresh_one(budget, ensure_progress) else 0
-            if kept_files.active_dir(self.root) is not None:
+            if kept_files.active_dir(self.root, for_write=False) is not None:
                 pattern = "*.json" if self.kind != "session" else "*"
                 names, cursor, exhausted = _kept_source_page(self.root, pattern, cursor, count)
             else:
@@ -2416,7 +2416,7 @@ class SessionListIndex:
         if self.kind != "session" and not name.endswith(".json"):
             return None, 0
         path = self.root / name
-        if self.kind != "session" and kept_files.active_ref(path) is not None:
+        if self.kind != "session" and kept_files.active_ref(path, for_write=False) is not None:
             try:
                 return path, kept_files.stat(path).st_size
             except FileNotFoundError:  # absent: 列举期间并发移除的 kept 记录跳过回填
@@ -3335,7 +3335,7 @@ class SessionListIndex:
         incomplete = {"items": [], "complete": False, "unreadable": False}
         unreadable = {**incomplete, "unreadable": True}
         paths = []
-        if kept_files.active_dir(self.root) is not None:
+        if kept_files.active_dir(self.root, for_write=False) is not None:
             kept_names = kept_files.listing(self.root, "*.json", limit=_REBUILD_BATCH + 1)
             if len(kept_names) > _REBUILD_BATCH:
                 return {**incomplete, "reason": projection_reason}

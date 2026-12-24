@@ -486,7 +486,7 @@ def read_gateway_terminal_response_file_when_ready(
 ) -> dict[str, Any]:
     path = Path(terminal_path)
     try:
-        stat = kept_files.stat_file(path) if kept_files.active_ref(path) is not None else path.stat()
+        stat = kept_files.stat_file(path) if kept_files.active_ref(path, for_write=False) is not None else path.stat()
     except FileNotFoundError:
         state.stat_signature = None
         if path.parent.name != "terminal" or path.parent.parent.name != "requests":

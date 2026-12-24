@@ -229,7 +229,7 @@ def read_json_object_report(
 
     try:
         kept = _kept_files() if isinstance(path, Path) else None
-        if kept is not None and kept.active_ref(path) is not None:
+        if kept is not None and kept.active_ref(path, for_write=False) is not None:
             raw = kept.read(path)
         else:
             # 3.14t：普通路径直接用原始 FD 二进制一次读完，不新建 TextIOWrapper / io.BufferedReader。
@@ -358,7 +358,7 @@ def complete_jsonl_end(handle: BinaryIO, size: int) -> int:
 def read_jsonl_text_lines(path: Path) -> tuple[str, ...]:
     if isinstance(path, Path):
         kept = _kept_files()
-        if kept.active_ref(path) is not None:
+        if kept.active_ref(path, for_write=False) is not None:
             return jsonl_lines(kept.read(path).decode("utf-8"))
         # 原始字节按 UTF-8 解码，不做通用换行转换，裸 CR 保持原样。
         return jsonl_lines(_read_raw_file_bytes(path).decode("utf-8"))
@@ -488,7 +488,7 @@ def write_private_text_file_atomic_unlocked(
 # 函数用途: 判断私有文本文件当前字节是否已等于待写正文，供每轮投影写做内容幂等跳过。
 def private_text_file_matches(path: Path, content: str) -> bool:
     kept = _kept_files()
-    if kept.active_ref(path) is not None:
+    if kept.active_ref(path, for_write=False) is not None:
         try:
             return kept.read(path) == content.encode("utf-8")
         except FileNotFoundError:  # absent: kept row not yet created cannot match pending write

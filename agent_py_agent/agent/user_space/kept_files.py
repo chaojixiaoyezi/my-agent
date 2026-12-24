@@ -803,8 +803,13 @@ def has_legacy_archive(root: Path) -> bool:
     return exists_now
 
 
-def _ensure_family_active(root: Path, family: KeptFileFamily) -> bool:
-    """确保指定类可用：已打标则每进程至多巡检一次回退遗留旧文件；未打标仅在会写的进程中当场切换。"""
+def _ensure_family_active(
+    root: Path,
+    family: KeptFileFamily,
+    *,
+    for_write: bool = True,
+) -> bool:
+    """确保指定类可用：已打标则每进程至多巡检一次回退遗留旧文件；未打标仅在会写的进程且写路径中当场切换。"""
     probe = _in_readonly_probe(root, family.scope)
     if probe is not None:
         return family.name in _probe_family_changes_map(probe)
@@ -819,7 +824,7 @@ def _ensure_family_active(root: Path, family: KeptFileFamily) -> bool:
         if _WRITABLE_PROCESS and fam_key not in _CHECKED_LEGACY_FAMILIES:
             _reconcile_reappeared_legacy_files(root, family)
         return True
-    if not _WRITABLE_PROCESS:
+    if not for_write or not _WRITABLE_PROCESS:
         return False
     switch_family(root, family)
     return True
@@ -829,12 +834,13 @@ def active_ref(
     path: Path,
     *,
     families: Mapping[str, KeptFileFamily] = FAMILIES,
+    for_write: bool = True,
 ) -> KeptFileRef | None:
-    """若 path 属于已启用（或本可写进程当场切换完成）的登记类，返回 KeptFileRef，否则返回 None。"""
+    """若 path 属于已启用（或本可写进程在写路径当场切换完成）的登记类，返回 KeptFileRef，否则返回 None。"""
     ref = resolve_kept_path(path, families=families)
     if ref is None:
         return None
-    if not _ensure_family_active(ref.root, ref.family):
+    if not _ensure_family_active(ref.root, ref.family, for_write=for_write):
         return None
     return ref
 
@@ -843,12 +849,13 @@ def active_dir(
     directory: Path,
     *,
     families: Mapping[str, KeptFileFamily] = FAMILIES,
+    for_write: bool = True,
 ) -> tuple[Path, KeptFileFamily] | None:
-    """若 directory 属于已启用（或本可写进程当场切换完成）的登记类目录，返回 (root, family)。"""
+    """若 directory 属于已启用（或本可写进程在写路径当场切换完成）的登记类目录，返回 (root, family)。"""
     resolved = resolve_kept_dir_ref(directory, families=families)
     if resolved is None:
         return None
-    if not _ensure_family_active(resolved.root, resolved.family):
+    if not _ensure_family_active(resolved.root, resolved.family, for_write=for_write):
         return None
     return resolved.root, resolved.family
 
@@ -1507,7 +1514,7 @@ def change_token(
         if resolved.family.name not in changes_map:
             return None
         return changes_map[resolved.family.name]
-    if not _ensure_family_active(resolved.root, resolved.family):
+    if not _ensure_family_active(resolved.root, resolved.family, for_write=False):
         return None
     with _borrow_read_connection(resolved.root, resolved.family.scope) as conn:
         row = conn.execute(

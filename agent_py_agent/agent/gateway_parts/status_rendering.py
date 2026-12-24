@@ -1246,7 +1246,7 @@ def _processing_request_facts(paths: GatewayPaths, now: float) -> tuple[list[dic
 
     active_requests: list[dict] = []
     load_errors: list[dict] = []
-    if kept_files.active_dir(paths.processing) is not None:
+    if kept_files.active_dir(paths.processing, for_write=False) is not None:
         request_paths = [paths.processing / name for name in kept_files.listing(paths.processing, "*.json")]
     else:
         request_paths = sorted(paths.processing.glob("*.json"))

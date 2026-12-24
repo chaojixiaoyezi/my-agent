@@ -319,7 +319,7 @@ def _update_locked_kept_row(path, updater):
 
 
 def _binding_version_token(path: Path) -> tuple[int, int, int, int] | int | None:
-    if kept_files.active_ref(path) is not None:
+    if kept_files.active_ref(path, for_write=False) is not None:
         try:
             return kept_files.stat(path).revision
         except FileNotFoundError:  # absent: kept binding index not yet created
@@ -2471,7 +2471,7 @@ def _workspace_thread_report(threads: ThreadStore, *, limit: int,
     selected: list[ConversationThread] = []
     load_errors: list[dict[str, Any]] = []
     root = _normalized_workspace_key(workspace_dir) if workspace_dir is not None else None
-    if kept_files.active_dir(threads.storage.threads_dir) is not None:
+    if kept_files.active_dir(threads.storage.threads_dir, for_write=False) is not None:
         paths = [threads.storage.threads_dir / name for name in kept_files.listing(threads.storage.threads_dir, "*.json")]
     else:
         paths = sorted(threads.storage.threads_dir.glob("*.json"))
