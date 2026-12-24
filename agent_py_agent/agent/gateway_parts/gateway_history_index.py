@@ -354,9 +354,10 @@ class GatewayHistoryIndex:
             # 行已提交就是记成了，马上唤醒调用方。给旧版和人看的 JSONL 是副本，攒够一组再发表。
             settle(staged)
             batch = batch[len(staged):] or take_next()
-        if self._waiting_lines(conn) >= _EXPORT_GROUP_ROWS:
+        waiting = self._waiting_lines(conn)
+        while waiting >= _EXPORT_GROUP_ROWS:
             with self._transaction(conn):
-                self._flush_pending(conn)
+                waiting -= self._flush_pending(conn)
 
     def _waiting_lines(self, conn) -> int:
         return conn.execute("SELECT COUNT(*) FROM history INDEXED BY history_export_order "
