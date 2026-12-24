@@ -12,7 +12,13 @@ from agent_py_agent.agent.adapter.delivery import (
     PendingGatewayReply,
     _HostSettlementIO,
 )
-from agent_py_agent.agent.adapter.ingress import GatewayIngressStore, build_gateway_ingress_record
+from agent_py_agent.agent.adapter.ingress import (
+    GatewayAdapterDeliveryWorker,
+    GatewayIngressAdvance,
+    GatewayIngressStore,
+    build_gateway_ingress_record,
+)
+from agent_py_agent.agent.adapter.ingress_index import INGRESS_STOP_REPLY_PENDING
 from agent_py_agent.agent.adapter.lifecycle_records import adapter_lifecycle_records
 from agent_py_agent.agent.io.projection_read_error import ProjectionReadUnavailableError
 from agent_py_agent.agent.user_space import kept_files
@@ -213,3 +219,133 @@ def test_census_waits_for_first_publication_without_building_the_ledger(tmp_path
         assert result["cursor"] == state and not result["complete"]
         assert result["deferred_reason"] == "projection_incomplete"
         assert not kept_files.is_name_marked(tmp_path, "gateway_channel_delivery_pending_ledger", scope="gateway")
+
+
+def _worker(tmp_path, **steps):
+    store = GatewayIngressStore(tmp_path / "channel-delivery")
+    calls = {"prepare_payload": lambda record: {"goal": record.content},
+             "submit_payload": lambda record: {"ok": True, "request_id": "request"},
+             "advance_submission": lambda record: GatewayIngressAdvance(state="placeholder_ready", progress_handle="card"),
+             "handoff_reply": lambda record: None, **steps}
+    worker = GatewayAdapterDeliveryWorker(store, reply_worker=SimpleNamespace(), **calls)
+    record = build_gateway_ingress_record(channel="feishu", user_id="owner", conversation_id="room", provider_message_id="message",
+                                          content="hello", metadata={"owner_id": "owner"}, timestamp=1, now=1)
+    assert store.put_if_absent(record)[1]
+    return worker, store, record
+
+
+def _changes(store):
+    return kept_files.change_token(store.root / "ingress" / "records")
+
+
+def test_a_message_is_claimed_again_only_before_it_waits_for_the_channel(tmp_path):
+    held = []
+    with kept_files.writable_process_scope():
+        worker, store, record = _worker(tmp_path, handoff_reply=lambda row: held.append(row))
+        before = _changes(store)
+        assert worker._process_record(record, 10.0) == 1
+        assert _changes(store) == before + 6  # 四步各写一次，领了两次
+        done = store._read_record(store._record_path(record.ingress_id))
+    assert (done.state, done.claim_owner, done.claim_expires_at, done.claim_epoch) == ("completed", "", 0.0, 2)
+    assert held[0].claim_owner == worker._claim_owner and held[0].claim_epoch == 2
+
+
+def test_messages_that_arrive_together_are_all_submitted_before_anyone_waits_for_the_channel(tmp_path):
+    with kept_files.writable_process_scope():
+        worker, store, record = _worker(tmp_path, advance_submission=lambda record: pytest.fail("the channel comes later"))
+        assert worker._process_record(record, 10.0, one_turn=True) == 0
+        left = store._read_record(store._record_path(record.ingress_id))
+        assert (left.state, left.claim_owner) == ("submitted", "")
+        worker._advance_submission = lambda record: GatewayIngressAdvance(state="placeholder_ready", progress_handle="card")
+        assert worker._process_record(left, left.updated_at, one_turn=True) == 1
+
+
+def test_a_stop_command_leaves_the_stop_lane_before_its_answer_is_sent(tmp_path):
+    asked = []
+
+    def advance(record):
+        asked.append(record.state)
+        return GatewayIngressAdvance(state=INGRESS_STOP_REPLY_PENDING if len(asked) == 1 else "completed")
+
+    with kept_files.writable_process_scope():
+        worker, store, record = _worker(tmp_path, advance_submission=advance)
+        assert worker._process_record(record, 10.0, one_turn=True) == 0
+        submitted = store._read_record(store._record_path(record.ingress_id))
+        assert worker._process_record(submitted, submitted.updated_at, one_turn=True) == 0
+        left = store._read_record(store._record_path(record.ingress_id))
+        assert (left.state, left.claim_owner, asked) == (INGRESS_STOP_REPLY_PENDING, "", ["submitted"])
+
+
+def test_every_step_renews_the_claim_it_keeps(tmp_path, monkeypatch):
+    from agent_py_agent.agent.adapter import ingress
+
+    clock = [1000.0]
+    monkeypatch.setattr(ingress.time, "time", lambda: clock[0])
+    seen = []
+
+    def slow(answer):
+        def step(record):
+            clock[0] += worker._claim_ttl - 1
+            return answer
+        return step
+
+    def note(record):
+        seen.append(record.claim_expires_at - clock[0])
+        return {"ok": True, "request_id": "request"}
+
+    with kept_files.writable_process_scope():
+        worker, store, record = _worker(tmp_path, prepare_payload=slow({"goal": "hello"}), submit_payload=note, handoff_reply=note,
+                                        advance_submission=slow(GatewayIngressAdvance(state="placeholder_ready")))
+        assert worker._process_record(record, clock[0]) == 1
+    assert seen == [worker._claim_ttl, worker._claim_ttl]
+
+
+def test_a_stop_between_two_steps_gives_the_message_back_at_once(tmp_path):
+    def prepare(record):
+        worker._stop.set()
+        return {"goal": "hello"}
+
+    with kept_files.writable_process_scope():
+        worker, store, record = _worker(tmp_path, prepare_payload=prepare)
+        assert worker._process_record(record, 10.0) == 0
+        left = store._read_record(store._record_path(record.ingress_id))
+        assert (left.state, left.claim_owner) == ("payload_ready", "")
+        assert [row.ingress_id for row in store.due_lane_heads(left.updated_at, urgent=False, limit=4)] == [record.ingress_id]
+
+
+def test_a_step_that_fails_keeps_the_finished_ones_and_waits_its_turn(tmp_path):
+    def broken(record):
+        raise OSError("network")
+
+    with kept_files.writable_process_scope():
+        worker, store, record = _worker(tmp_path, advance_submission=broken)
+        assert worker._process_record(record, 10.0) == 0
+        left = store._read_record(store._record_path(record.ingress_id))
+        assert (left.state, left.claim_owner, left.processing_attempts) == ("submitted", "", 1)
+        assert left.next_attempt_at > left.updated_at
+
+
+def test_a_message_taken_over_meanwhile_is_left_to_its_new_owner(tmp_path):
+    def submit(record):
+        later = store.claim(store._read_record(store._record_path(record.ingress_id)), owner="other",
+                            now=record.claim_expires_at + 1, ttl=60)
+        assert later.claim_epoch == record.claim_epoch + 1
+        return {"ok": True, "request_id": "request"}
+
+    with kept_files.writable_process_scope():
+        worker, store, record = _worker(tmp_path, submit_payload=submit)
+        assert worker._process_record(record, 10.0) == 0
+        left = store._read_record(store._record_path(record.ingress_id))
+        assert (left.state, left.claim_owner) == ("payload_ready", "other")
+
+
+def test_nobody_waiting_for_a_sign_in_takes_no_write_lock(tmp_path, monkeypatch):
+    with kept_files.writable_process_scope():
+        _, store, _ = _worker(tmp_path)
+        assert store.pending_auth_users("feishu", limit=1) == []
+
+        def refuse(*args, **options):
+            raise AssertionError("nobody waits, nothing to write")
+
+        monkeypatch.setattr(kept_files, "_begin_write", refuse)
+        assert store.pending_auth_users("feishu", limit=1) == []
