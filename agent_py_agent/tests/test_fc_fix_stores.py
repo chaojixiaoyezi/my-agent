@@ -5,7 +5,13 @@ from pathlib import Path
 
 import pytest
 
-from agent_py_agent.agent.local_storage import PREVIEW_CHARS, LocalRecordInput, LocalStore, short_body_export
+from agent_py_agent.agent.local_storage import (
+    PREVIEW_CHARS,
+    LocalRecordInput,
+    LocalStore,
+    short_body_export,
+)
+from agent_py_agent.agent.local_storage import short_body_inventory as inventory
 from agent_py_agent.agent.owner_activity_index import (
     ActivityMergeConflict,
     OwnerActivityIndex,
@@ -164,3 +170,18 @@ def test_archive_and_wake_walk_database_pages_once_in_order(tmp_path, monkeypatc
     assert (end, used) == ({"lane": "session_tasks", "cursor": {}}, 1)
     assert list(locator_hygiene._kept_wake_names(wakes)) == archived == ["a.json", "b.json", "c.json"]
     assert calls == [(threads, ""), (threads, "b.json"), (wakes, ""), (wakes, "b.json")]
+
+
+def test_inventory_enrolls_only_committed_versions_from_the_completed_rowid_page(tmp_path):
+    store = _store(tmp_path)
+    for rid in ("one", "two", "three"):
+        store.upsert_record(LocalRecordInput("note", rid, rid, "正文", record_id=rid))
+    with store._connection() as conn:
+        conn.execute(inventory.INVENTORY_SQL)
+        ids = [r[0] for r in conn.execute("SELECT rowid FROM records ORDER BY rowid")]
+        cursor = {"entries": 0}
+        inventory.track_committed_page(conn, cursor, after=None, through=ids[1])
+        assert cursor["entries"] == 2
+        assert [r[0] for r in conn.execute("SELECT rid FROM maintenance_short_bodies ORDER BY rid")] == ids[:2]
+        inventory.track_committed_page(conn, cursor, after=ids[1], through=ids[2])
+        assert cursor["entries"] == 3

@@ -59,22 +59,29 @@ def start(conn, cursor):
     start_due(conn, cursor)
     conn.execute("DELETE FROM metadata WHERE key=?", (CLOSED_KEY,))
     cursor.update(inventory=1, entries=0, skipped={}, samples={})
-    if conn.execute(
-        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ls_body_revision'",
-    ).fetchone() is not None:
-        rows = conn.execute(
-            """SELECT r.rowid, r.id, r.content_path, r.content_hash, r.created_at, r.updated_at,
-                      v.revision, v.total_chars
-               FROM records r
-               JOIN ls_body_revision v ON v.record_id = r.id
-               WHERE v.state = 'committed'""",
-        ).fetchall()
-        from .models import PREVIEW_CHARS
+    # 整个前缀仍须在激活时可导回，直到维护入口把逐页登记与自己的 after 同一次保存。
+    through = conn.execute("SELECT max(rowid) FROM records").fetchone()[0]
+    track_committed_page(conn, cursor, after=None, through=through)
 
-        for row in rows:
-            stamp = version(row)
-            if row["revision"] == stamp and type(row["total_chars"]) is int and row["total_chars"] <= PREVIEW_CHARS:
-                _track_version(conn, cursor, row["rowid"], stamp)
+
+def track_committed_page(conn, cursor, *, after, through):
+    """登记当前事务内已经扫描的 rowid 区间 (after, through]，不提交或代推调用方的游标。"""
+    from .models import PREVIEW_CHARS
+
+    if through is None or conn.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ls_body_revision'",
+    ).fetchone() is None:
+        return
+    lower, args = ("", (through,)) if after is None else (" AND r.rowid>?", (through, after))
+    rows = conn.execute(
+        "SELECT r.rowid,r.id,r.content_path,r.content_hash,r.created_at,r.updated_at,v.revision "
+        "FROM records r CROSS JOIN ls_body_revision v "
+        f"WHERE v.record_id=r.id AND r.rowid<=?{lower} AND v.state='committed' AND typeof(v.total_chars)='integer' "
+        "AND v.total_chars<=? ORDER BY r.rowid", (*args, PREVIEW_CHARS))
+    for row in rows:
+        stamp = version(row)
+        if row["revision"] == stamp:
+            _track_version(conn, cursor, row["rowid"], stamp)
 
 
 def _track(conn, cursor, row, inline):
