@@ -8,6 +8,7 @@ from agent_py_agent.agent.gateway_parts import input_delivery_service as deliver
 from agent_py_agent.agent.gateway_parts import runtime_file_retention as retention
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
 from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
@@ -31,7 +32,23 @@ def _receipt(paths, key, *, legacy=False):
                                 'route': {'c_run_id': 'crun-1', 'worker': 'C'}}
     path = delivery.gateway_input_receipt_path(paths, key)
     write_json_file_atomic(path, payload)
+    if kept_files.active_ref(path) is not None:
+        kept_files.write(path, kept_files.read(path), mtime_ns=1_000_000_000)
     return path
+
+
+# 函数用途: 读取 input_receipts 原始字节，兼容 kept_files 与松散文件。
+def _read_receipt_bytes(path):
+    if kept_files.active_ref(path) is not None:
+        return kept_files.read(path)
+    return path.read_bytes()
+
+
+# 函数用途: 检查 input_receipts 是否仍存在，兼容 kept_files 与松散文件。
+def _receipt_exists(path):
+    if kept_files.active_ref(path) is not None:
+        return kept_files.exists(path)
+    return path.exists()
 
 
 # 函数用途: 写一份规范空集合的客户端 outbox（可移走的终态）。
@@ -72,7 +89,7 @@ def test_undecodable_v3_receipt_is_kept_and_the_phase_advances_to_client_outbox(
     normal = _receipt(paths, 'input-normal')
     legacy = _receipt(paths, 'input-legacy', legacy=True)
     outbox = _outbox(paths, 'empty')
-    legacy_bytes, normal_bytes = legacy.read_bytes(), normal.read_bytes()
+    legacy_bytes, normal_bytes = _read_receipt_bytes(legacy), _read_receipt_bytes(normal)
     reports = _recording(monkeypatch)
 
     # 旧代码：v3 回执每轮记一条 DataCorruptionError，input_receipts 永不推进到 client_outbox，维护永远 partial。
@@ -80,11 +97,11 @@ def test_undecodable_v3_receipt_is_kept_and_the_phase_advances_to_client_outbox(
 
     assert not state['maintenance_partial']
     assert not any(report['errors'] for _directory, report in reports)
-    assert not normal.exists()
+    assert not _receipt_exists(normal)
     assert (paths.root / 'archive/input_receipts/197001/input-normal.json').read_bytes() == normal_bytes
     assert [directory for directory, _report in reports].count('client_outbox') >= 1
     assert not outbox.exists() and (paths.root / 'archive/client_outbox/197001/empty.json').exists()
-    assert legacy.read_bytes() == legacy_bytes
+    assert _read_receipt_bytes(legacy) == legacy_bytes
     assert not (paths.root / 'archive/input_receipts/197001/input-legacy.json').exists()
     diagnostics = [report['kept'] for _directory, report in reports if 'kept' in report]
     assert diagnostics == [{'directory': 'input_receipts', 'code': 'INPUT_RECEIPT_SCHEMA_UNSUPPORTED',
@@ -112,9 +129,9 @@ def test_retryable_io_error_still_blocks_the_runtime_files_phase(tmp_path, monke
     assert any(error['error_type'] == 'OSError' for _directory, report in reports for error in report['errors'])
     assert not any(report.get('kept_entries') for _directory, report in reports)
     assert 'client_outbox' not in {directory for directory, _report in reports}
-    assert normal.exists() and outbox.exists()
+    assert _receipt_exists(normal) and outbox.exists()
 
     monkeypatch.setattr(retention, 'write_bytes_atomic_beneath', real_write)
     state = _ticks(home, 20, start=2_001_000)
     assert not state['maintenance_partial']
-    assert not normal.exists() and not outbox.exists()
+    assert not _receipt_exists(normal) and not outbox.exists()

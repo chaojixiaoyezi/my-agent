@@ -22,11 +22,18 @@ from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensu
 from agent_py_agent.agent.gateway_parts.request_continuation import GatewayRequestContinuations
 from agent_py_agent.agent.gateway_parts.request_event_hub import subscribe_dispatch_ready
 from agent_py_agent.agent.io.projection_read_error import ProjectionReadUnavailableError
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.cli.gateway_loops import _RequestDispatcher
 from agent_py_agent.cli.models import GatewayRunContext
 from agent_py_agent.tests.test_gateway_restart_resume import _ask, _drive
 from agent_py_agent.tests.test_m1_restart_admit_defer import _gateway, _install_echo
+
+
+@pytest.fixture(autouse=True)
+def _legacy_disk_layout():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 def _park(base, paths, channel):

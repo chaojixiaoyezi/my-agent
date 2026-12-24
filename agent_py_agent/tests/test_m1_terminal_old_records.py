@@ -14,6 +14,13 @@ from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_fold
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
 from agent_py_agent.agent.gateway_parts.request_owner_binding import bind_request_owner
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.user_space import kept_files
+
+
+@pytest.fixture(autouse=True)
+def _legacy_disk_layout():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 @pytest.fixture(params=["local", "feishu"])
