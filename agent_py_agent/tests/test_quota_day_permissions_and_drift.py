@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space import owner_quota as quota
 from agent_py_agent.tests.test_fr_pack_bundles_facts import CHANNELS, _env, _turn
 
@@ -10,7 +11,8 @@ from agent_py_agent.tests.test_fr_pack_bundles_facts import CHANNELS, _env, _tur
 @pytest.mark.parametrize("channel", CHANNELS)
 def test_real_unreadable_bundle_day_is_reached_by_quota_then_heals(tmp_path, channel):
     env = _env(tmp_path, channel)
-    bundle, _, _ = _turn(env, 0)
+    with kept_files.writable_process_scope(False):
+        bundle, _, _ = _turn(env, 0)
     day = bundle.parent
     original = bundle.read_bytes()
     rel = day.relative_to(env.root).as_posix()
