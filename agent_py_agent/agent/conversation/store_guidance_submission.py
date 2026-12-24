@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any
 
 from ..gateway_parts.io import (
-    locked_file_transition,
     read_json_file_report,
     write_json_file_atomic,
 )
@@ -19,7 +18,6 @@ from ..runtime_errors import DataCorruptionError
 from .models import GuidanceEntry
 from .store_guidance_ledger import (
     GuidanceLedger,
-    _kept_files,
     list_kept_or_dir_json_paths,
     note_storage_guidance_mutation,
     storage_has_turn_or_batch_rows,
@@ -115,18 +113,10 @@ class GuidanceSubmissions:
                 self._validate_locked(batch, allow_projected=False)
                 if accepting is not None and not accepting():
                     return ()
-                kept = _kept_files()
-                batch_ref = kept.active_ref(batch_path)
-                if batch_ref is not None:
-                    with kept.transaction(batch_ref.root, scope="user", durable=True):
-                        write_json_file_atomic(batch_path, batch)
-                        self._apply_guarded(batch)
-                    note_storage_guidance_mutation(self.storage)
-                else:
-                    write_json_file_atomic(batch_path, batch)
-                    self._apply_guarded(batch)
-            if report.payload:
-                self._apply_guarded(batch)
+                # 978 的整批事务曾在 SQL 写锁内等逐条投影；原批次就是 repair_locked 的权威恢复点。
+                write_json_file_atomic(batch_path, batch)
+                note_storage_guidance_mutation(self.storage)
+            self._apply_guarded(batch)
             if commit is not None and not commit():
                 # 本次物理调用确定未获发送资格。在释放邮箱锁前退回原批次，避免重试看到旧提交。
                 self._reject_locked(batch_path, batch)
@@ -208,21 +198,11 @@ class GuidanceSubmissions:
         return tuple(restored)
 
     def _reject_locked(self, batch_path: Path, batch: dict[str, Any]) -> None:
-        kept = _kept_files()
-        batch_ref = kept.active_ref(batch_path)
-        if batch_ref is not None:
-            with kept.transaction(batch_ref.root, scope="user", durable=True):
-                if str(batch.get("status") or "") == "submitted":
-                    batch["status"] = "rejected"
-                    batch["rejected_at"] = time.time()
-                    write_json_file_atomic(batch_path, batch)
-                self._apply_guarded(batch)
-            note_storage_guidance_mutation(self.storage)
-            return
         if str(batch.get("status") or "") == "submitted":
             batch["status"] = "rejected"
             batch["rejected_at"] = time.time()
             write_json_file_atomic(batch_path, batch)
+            note_storage_guidance_mutation(self.storage)
         self._apply_guarded(batch)
 
     # LLM: 新提交严格校验原预留；恢复旧 rejected 批次时，已释放/换尝试的同一回执不再归它所有，不能据此回退状态。

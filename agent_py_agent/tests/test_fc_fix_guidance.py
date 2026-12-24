@@ -182,6 +182,15 @@ def test_submission_and_ack_take_sorted_receipts_before_write_transaction(tmp_pa
                     yield
 
             monkeypatch.setattr(guidance.ledger, "receipt_guard", observed)
+            def outside_transaction(apply):
+                def project(batch):
+                    assert kept_files.open_transaction(kept_files.db_path_for_root(owner, "user")) is None
+                    return apply(batch)
+                return project
+
+            for component, name in ((guidance.submissions, "_apply_guarded"),
+                                    (guidance.acknowledgements, "_apply_locked")):
+                monkeypatch.setattr(component, name, outside_transaction(getattr(component, name)))
             ids = tuple(event.guidance_id for event in entries)
             expected = sorted(guidance.storage.guidance_dedupe_path(key) for key in ("a", "z"))
             assert guidance.submissions.mark_submitted("turn", entries, attempt_id="try", provider_call_id="call") == ids
