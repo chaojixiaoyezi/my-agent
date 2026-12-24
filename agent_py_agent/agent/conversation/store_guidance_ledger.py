@@ -115,6 +115,19 @@ class GuidanceLedger:
     def pending_index(self) -> GuidancePendingIndex:
         return self._pending
 
+    @contextmanager
+    def _db_record_write(self, ref, path, payload, options):
+        # 978：原 JSON 写者先取得叶子锁；到其实际写入点才借个人库，并按剩余时间等。
+        with ExitStack() as transaction:
+            def begin_at_write(stage):
+                if stage == "write":
+                    transaction.enter_context(_kept_files().transaction(
+                        ref.root, scope="user", durable=True,
+                        wait_ms=conversation_write_wait_ms(options.get("blocking", True), options.get("deadline")),
+                    ))
+            write_json_file_atomic(path, payload, write_stage=begin_at_write, **options)
+            yield
+
     # LLM: 调用方仍持原receipt锁；意图仅定位恢复，canonical先提交，投影失败不能回滚事实。
     # 函数用途: 原子发布规范回执并在同一原锁内维护pending投影。
     def write_receipt(self, path, payload, *, writer=None, blocking=True, deadline=None):
@@ -124,15 +137,7 @@ class GuidanceLedger:
         if ref is not None and (writer is None or writer is write_json_file_atomic):
             check_io_deadline(deadline)
             self._pending.ensure_db_active(blocking=blocking, deadline=deadline)
-            # 978：Gateway 的 JSON 写者自己取原回执文件锁；到其锁内写入点，才向 SQLite 要剩余等待预算。
-            with ExitStack() as transaction:
-                def begin_at_write(stage):
-                    if stage == "write":
-                        transaction.enter_context(kept.transaction(
-                            ref.root, scope="user", durable=True, wait_ms=conversation_write_wait_ms(blocking, deadline),
-                        ))
-
-                write_json_file_atomic(path, payload, write_stage=begin_at_write, **options)
+            with self._db_record_write(ref, path, payload, options):
                 self.repair_projections(GuidanceOnceReceipt.from_dict(payload), **options)
             note_storage_guidance_mutation(self.storage)
             return
@@ -246,15 +251,9 @@ class GuidanceLedger:
             require_schema_generation(expected)
             write_private_json_file_atomic_no_newline_unlocked(path, expected, deadline=options.get("deadline"))
         elif ref is not None and options:
-            # 独立修复未持写事务；先让原 JSON 写者取得文件锁，到写点再按调用者的预算开事务。
-            with ExitStack() as transaction:
-                def begin_at_write(stage):
-                    if stage == "write":
-                        transaction.enter_context(kept.transaction(
-                            ref.root, scope="user", durable=True,
-                            wait_ms=conversation_write_wait_ms(options["blocking"], options.get("deadline")),
-                        ))
-                write_json_file_atomic(path, expected, write_stage=begin_at_write, **options)
+            with self._db_record_write(ref, path, expected, options):
+                note_storage_guidance_mutation(self.storage)
+            return
         else:
             write_json_file_atomic(path, expected, **options)
         note_storage_guidance_mutation(self.storage)
