@@ -1378,6 +1378,8 @@ def _trash_conversation(
 
 
 def _restore_curator_conversation(home, action, pins, *, config):
+    from ..user_space import kept_files
+
     owner = Path(home.owner_home_dir)
     row = pins.curator_retirements.get(action.path)
     if row is None:
@@ -1389,6 +1391,8 @@ def _restore_curator_conversation(home, action, pins, *, config):
     _assert_safe_target(root, (owner,))
     thread = Path("threads") / f"{action.record_id}.json"
     payload = action.path / "payload"
+    if kept_files.open_transaction(kept_files.db_path_for_root(owner, "user")) is not None:
+        raise _restore_unresolved("outer owner transaction has not committed")
     with ExitStack() as locks:
         hot = root / "messages" / f"{action.record_id}.jsonl"
         locks.enter_context(locked_json_path(hot))
@@ -1424,7 +1428,7 @@ def _restore_curator_conversation(home, action, pins, *, config):
         _drain_node_store(locks, hot, payload=payload)
         if intent is None and "members" not in meta:
             members = _legacy_restore_members(payload, root, thread, started)
-        transfers = _curator_restore_transfers(payload, root, thread, members, started)
+        transfers = _curator_restore_transfers(payload, root, thread, members, started, has_intent=intent is not None)
         if action.path in pins.curator_unpublished and pins.curator_journal_source is not None:
             # Reuse the bounded journal scan under the append lock. A lost acknowledgment
             # changes the stamp, so the next pass sees the existing row instead of duplicating it.
@@ -1437,7 +1441,6 @@ def _restore_curator_conversation(home, action, pins, *, config):
         if intent is None:
             meta["restore"] = {"action_id": action.action_id, "members": members}
             write_private_json_file_atomic(tombstone, meta)
-        from ..user_space import kept_files
 
         moved = []
         moved_kept_restore: list[tuple[Path, Path, bytes, int]] = []
@@ -1451,13 +1454,6 @@ def _restore_curator_conversation(home, action, pins, *, config):
                     kept_files.write(target, raw_source, mtime_ns=st_source.st_mtime_ns)
                     source.unlink()
                     moved_kept_restore.append((source, target, raw_source, st_source.st_mtime_ns))
-                    if target == root / thread:
-                        from ..conversation.store_layout import ConversationStorage
-                        from ..conversation.store_threads import ThreadStore, _drop_cached_thread
-                        from ..conversation.thread_read_index import publish_thread
-
-                        _drop_cached_thread(target)
-                        publish_thread(ThreadStore(ConversationStorage(root, initialize=False)), target)
                 else:
                     ensure_private_dir(target.parent)
                     _move_retention_payload(source, target)
@@ -1474,8 +1470,15 @@ def _restore_curator_conversation(home, action, pins, *, config):
             raise
 
         # Keep the intent until all canonical files are verified and trash cleanup is done.
-        if _curator_restore_transfers(payload, root, thread, members, True):
+        if _curator_restore_transfers(payload, root, thread, members, True, has_intent=True):
             raise _restore_unresolved("the canonical family is incomplete after moving")
+        if kept_files.active_ref(root / thread) is not None:
+            from ..conversation.store_layout import ConversationStorage
+            from ..conversation.store_threads import ThreadStore, _drop_cached_thread
+            from ..conversation.thread_read_index import publish_thread
+
+            _drop_cached_thread(root / thread)
+            publish_thread(ThreadStore(ConversationStorage(root, initialize=False)), root / thread)
         lock = tombstone.with_suffix(tombstone.suffix + ".lock")
         marker = action.path / _TRASH_COMMIT_PENDING
         if any(path not in {tombstone, lock, marker, payload} for path in action.path.iterdir()):
@@ -1533,7 +1536,9 @@ def _legacy_restore_members(payload, root, thread_path, started):
     return members
 
 
-def _curator_restore_transfers(payload, root, thread, members, started):
+def _curator_restore_transfers(payload, root, thread, members, started, *, has_intent):
+    from ..user_space import kept_files
+
     if not isinstance(members, dict) or str(thread) not in members:
         raise _restore_unresolved("member manifest does not contain the thread metadata")
     remaining, transfers = set(), []
@@ -1552,6 +1557,9 @@ def _curator_restore_transfers(payload, root, thread, members, started):
         if old == digest and new == "missing":
             remaining.add(source)
             transfers.append((source, target))
+        elif has_intent and old == digest and new == digest and kept_files.active_ref(target) is not None:
+            # The committed copy arrived. Keep its verified archive twin until final container cleanup.
+            remaining.add(source)
         elif not (started and old == "missing" and new == digest):
             raise _restore_unresolved(f"member is missing, changed or duplicated at {relative}")
     if remaining != set(_walk_files(payload)):
