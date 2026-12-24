@@ -53,6 +53,8 @@ _T = TypeVar("_T")
 _LOCK = threading.Lock()
 _PENDING: dict[str, dict[tuple[int, str, str], int]] = {}
 _LAST_FLUSH: dict[str, float] = {}
+# 这个进程正常停止时会补写尾巴（只有 Gateway）：每个人的第一次合并也等满间隔，不落在他的第一句话上。
+_STOP_WRITES_THE_REST = threading.Event()
 
 
 class _Batch(dict):
@@ -136,10 +138,12 @@ def note_decision_reach(agent: object, point: str, reason: str, *, flush: bool =
     if not isinstance(path, Path) or not point:
         return
     key = (int(time.time() // _HOUR_SECONDS) * _HOUR_SECONDS, str(point), str(reason or CALLED))
+    now = time.monotonic()
     with _LOCK:
         pending = _PENDING.setdefault(str(path), {})
         pending[key] = pending.get(key, 0) + 1
-        due = flush and time.monotonic() - _LAST_FLUSH.get(str(path), float("-inf")) >= _FLUSH_SECONDS
+        last = _LAST_FLUSH.setdefault(str(path), now if _STOP_WRITES_THE_REST.is_set() else float("-inf"))
+        due = flush and now - last >= _FLUSH_SECONDS
     if due:
         _flush(str(path))
 
@@ -211,6 +215,11 @@ def _limit_labels() -> dict[str, str]:
                           f"（或超过 {limits.SKILL_PROPOSALS_MAX_COUNT} 条），不需要排审核顺序"),
         "memory_count": f"这轮找到的普通记忆不到 {limits.RECALL_MEMORIES_MIN_COUNT} 条，不需要重新排序",
     }
+
+
+# 函数用途: Gateway 启动时声明：正常停止会调 flush_decision_reach_counts，平时不用急着写第一次。
+def stop_will_flush_decision_reach_counts() -> None:
+    _STOP_WRITES_THE_REST.set()
 
 
 # LLM: 立即把本进程所有未落盘计数写出；平时由 note_decision_reach 按节流自动写。调用方是 Gateway 正常停止收尾

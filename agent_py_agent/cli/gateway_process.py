@@ -697,6 +697,9 @@ def _cmd_gateway_run_threads(request: GatewayThreadsRequest, *, restart_marker=N
     if boot is not None:
         boot.require_owned()
     open_gateway_mcp_pool()
+    from ..agent.conversation.decision_reach_counts import stop_will_flush_decision_reach_counts
+
+    stop_will_flush_decision_reach_counts()
     _record_gil_state("startup")
     _record_runtime_manifest()
     _tune_gateway_gil_switch_interval()

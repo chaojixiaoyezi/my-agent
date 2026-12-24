@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -28,6 +29,7 @@ from agent_py_agent.agent.settings.decision_settings_schema import POINTS
 def _fresh_counters(monkeypatch):
     monkeypatch.setattr(counts, "_PENDING", {})
     monkeypatch.setattr(counts, "_LAST_FLUSH", {})
+    monkeypatch.setattr(counts, "_STOP_WRITES_THE_REST", threading.Event())
 
 
 # 函数用途: 构造带规范计数路径与开关的最小宿主。
@@ -47,6 +49,25 @@ def test_first_reach_writes_then_later_counts_wait_in_memory_but_still_show(tmp_
     row = decision_reach_summary(agent.home_paths, since=time.time() - 3600)["points"]["delivery_quality"]
     assert (row["reached"], row["called"]) == (3, 1)
     assert row["not_called"] == [{"reason": "not_test_command", "label": miss_reason_label("not_test_command"), "count": 2}]
+
+
+def test_a_gateway_never_merges_during_the_first_question(tmp_path, monkeypatch):
+    agent = _agent(tmp_path)
+    path = agent.home_paths.owner_decision_reach_counts_json
+    counts.stop_will_flush_decision_reach_counts()
+    note_decision_reach(agent, "planning", "todo_count")
+    note_decision_reach(agent, "planning", "todo_count")
+    assert not path.exists(), "网关停机会补写，第一句话不必为诊断计数写盘"
+    assert decision_reach_summary(agent.home_paths, since=0)["points"]["planning"]["reached"] == 2
+    clock = time.monotonic() + counts._FLUSH_SECONDS + 1
+    monkeypatch.setattr(counts.time, "monotonic", lambda: clock)
+    note_decision_reach(agent, "planning", "todo_count")
+    hours = json.loads(path.read_text(encoding="utf-8"))["hours"]
+    assert sum(point["planning"]["todo_count"] for point in hours.values()) == 3
+    note_decision_reach(agent, "planning", "todo_count")
+    counts.flush_decision_reach_counts()
+    hours = json.loads(path.read_text(encoding="utf-8"))["hours"]
+    assert sum(point["planning"]["todo_count"] for point in hours.values()) == 4
 
 
 def test_throttled_flush_merges_into_disk_across_processes(tmp_path, monkeypatch):
