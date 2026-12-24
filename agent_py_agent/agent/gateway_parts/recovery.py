@@ -68,7 +68,11 @@ from .logging import _report_gateway_side_effect_error, log_gateway_payload
 from .loop_health import segment_stage, terminal_cursor_steps
 from .owner_retention import gateway_terminal_exists, lookup_sealed_terminal_stamp
 from .paths import GatewayPaths, gateway_chunk_path, gateway_paths_from_root
-from .recovery_pending_index import RecoveryPendingIndex, projection_file_stamp
+from .recovery_pending_index import (
+    KEPT_CLOSEOUT_PARKED,
+    RecoveryPendingIndex,
+    projection_file_stamp,
+)
 from .request_owner_binding import (
     MANAGED_BUSINESS_INGRESS_KEY,
     REQUEST_OWNER_KEY,
@@ -1676,7 +1680,11 @@ def mark_gateway_terminal_projection_complete(
         raise DataCorruptionError(
             f"gateway terminal outcome projection is incomplete: {selected}"
         )
-    _refresh_terminal_display_projection(projection, canonical_report.payload, projection_report.payload)
+    rewritten = _refresh_terminal_display_projection(projection, canonical_report.payload, projection_report.payload)
+    if rewritten is not None and projection_report.kept_stamp is not None:
+        projection_report = read_json_file_report(projection, context="gateway.recovery.terminal_marker.projection")
+        if projection_report.load_error is not None or projection_report.payload != rewritten:
+            raise BlockingIOError("gateway terminal projection changed before confirmation")
     response_path = gateway_response_path(paths, selected)
     response_report = read_json_file_report(
         response_path,
@@ -1708,11 +1716,20 @@ def mark_gateway_terminal_projection_complete(
         # 旧代无令牌；只能补回待结提示，不能从展示推导已结算。
         repair_incomplete_terminal_projection(paths.root, marker, {"request_id": selected, "settlement_pending": True})
     closeout_pending = _capability_closeout_pending(canonical_report.payload)
-    stamps = {
-        "canonical_stamp": _required_terminal_stamp(canonical),
-        "projection_stamp": _required_terminal_stamp(projection),
-        "response_stamp": _required_terminal_stamp(response_path),
-    }
+    stamps, revisions = {}, {}
+    for field, path, report in (("canonical_stamp", canonical, canonical_report),
+                                ("projection_stamp", projection, projection_report),
+                                ("response_stamp", response_path, response_report)):
+        if report.kept_stamp is None:
+            stamps[field] = _required_terminal_stamp(path)
+        else:
+            size, mtime_ns, revision = report.kept_stamp
+            stamps[field] = {"size": size, "mtime_ns": mtime_ns}
+            if not _valid_terminal_stamp(stamps[field]):
+                raise _TerminalStampUnavailable(path)
+            revisions[field] = revision
+    if revisions:
+        stamps["kept_revisions"] = revisions
 
     def complete(current):
         # 展示与输入收尾可交错，必须在原 marker 写锁内合并刚刚提交的欠账。
@@ -1798,11 +1815,44 @@ def _capability_closeout_parked_until(marker: dict, now: float | None = None) ->
 # 函数用途: 检查原终态展示与结算欠账，变化后回原幂等修复。
 def _terminal_projection_marker_matches(paths: GatewayPaths, canonical: Path, *, marker_report=None) -> bool:
     marker = _terminal_projection_current_marker(paths, canonical, marker_report=marker_report)
-    return marker is not None and marker.get("capability_closeout_pending", False) is False
+    return marker is not None and marker.get("capability_closeout_pending") is False
 
 
 # LLM: 原严格核对去掉能力收口一项后的公共部分：schema、无未结输入、三份文件的stamp都与marker记录一致。
 # 函数用途: 读出与原终态三份文件当前版本一致的marker，不一致或读不出返回None。
+def _kept_terminal_marker_current(conn, key: str, marker: dict) -> bool:
+    """同一数据库快照内核对完整收尾证明与三份原件的代次，仅影响恢复待办。"""
+    from .durable_commit import TERMINAL_COMMIT_TOKEN
+
+    if not isinstance(marker, dict):
+        return False
+    folder = marker.get("projection_folder")
+    token = marker.get(TERMINAL_COMMIT_TOKEN)
+    fields = ("canonical_stamp", "projection_stamp", "response_stamp")
+    revisions = marker.get("kept_revisions")
+    if not (isinstance(revisions, dict) and all(type(revisions.get(field)) is int for field in fields)
+            and folder in ("done", "failed") and isinstance(token, str) and token
+            and marker.get("schema_version") == _TERMINAL_PROJECTION_MARKER_SCHEMA
+            and marker.get("display_derivation_version") == 1
+            and marker.get("request_id") == key[:-5]
+            and marker.get("settlement_pending") is False
+            and type(marker.get("capability_closeout_pending")) is bool
+            and all(_valid_terminal_stamp(marker.get(field)) for field in fields)):
+        return False
+    row = conn.execute("""
+        SELECT CASE WHEN json_valid(CAST(c.body AS TEXT))
+                    THEN json_extract(CAST(c.body AS TEXT), ?) END,
+               length(c.body),c.mtime_ns,length(p.body),p.mtime_ns,length(r.body),r.mtime_ns,
+               c.revision,p.revision,r.revision
+        FROM kept_files c JOIN kept_files p ON p.key=c.key AND p.family=?
+        JOIN kept_files r ON r.key=c.key AND r.family='gateway_response'
+        WHERE c.family='gateway_request_terminal' AND c.key=?""",
+        (f"$.{TERMINAL_COMMIT_TOKEN}", f"gateway_request_{folder}", key)).fetchone()
+    return row is not None and tuple(row) == (
+        token, *(marker[field][part] for field in fields for part in ("size", "mtime_ns")),
+        *(revisions[field] for field in fields))
+
+
 def _terminal_projection_current_marker(paths: GatewayPaths, canonical: Path, *, marker_report=None) -> dict | None:
     if marker_report is None:
         marker_report = read_json_snapshot(
@@ -1813,6 +1863,9 @@ def _terminal_projection_current_marker(paths: GatewayPaths, canonical: Path, *,
     marker = marker_report.payload
     if marker_report.load_error is not None or not marker:
         return None
+    if kept_files.active_ref(canonical) is not None and kept_files.exists(canonical):
+        with kept_files.read_connection(paths.root) as conn:
+            return marker if _kept_terminal_marker_current(conn, canonical.name, marker) else None
     folder_name = str(marker.get("projection_folder") or "").strip()
     target = (
         paths.done
@@ -1828,7 +1881,7 @@ def _terminal_projection_current_marker(paths: GatewayPaths, canonical: Path, *,
     current = bool(
         marker.get("schema_version") == _TERMINAL_PROJECTION_MARKER_SCHEMA
         and marker.get("display_derivation_version") == 1
-        and marker.get("settlement_pending", False) is False
+        and marker.get("settlement_pending") is False
         and str(marker.get("request_id") or "").strip() == canonical.stem
         and all(_valid_terminal_stamp(marker.get(field))
                 for field in ("canonical_stamp", "projection_stamp", "response_stamp"))
@@ -2057,6 +2110,8 @@ def _terminal_marker_audit_stamps(paths, canonical: Path) -> tuple | None:
         return None
     files = (_terminal_projection_marker_path(paths, canonical.stem), folders[0] / canonical.name,
              folders[1] / canonical.name, gateway_response_path(paths, canonical.stem))
+    if kept_files.active_ref(canonical) is not None and kept_files.exists(canonical):
+        return tuple(projection_file_stamp(path) for path in (canonical, *files))
     try:
         return tuple(tuple(_terminal_projection_file_stamp(path).values()) for path in files)
     except _TerminalStampUnavailable:
@@ -2121,7 +2176,7 @@ def _refresh_terminal_discovery(paths: GatewayPaths, index: RecoveryPendingIndex
             _forget_due_parked(parked, due.difference(row[0] for row in rows), now)
         for key, version, pending in audited:
             check_io_deadline(index.deadline)
-            if not pending:
+            if pending in (0, KEPT_CLOSEOUT_PARKED):
                 try:
                     current = _terminal_marker_audit_matches(paths, paths.terminal / f"{key}.json", now)
                 except _TerminalStampUnavailable:
@@ -2170,6 +2225,31 @@ def _cache_terminal_candidates(
 # LLM: marker核验与确认均在原canonical路径锁内；writer先拿同一锁再登记，不能确认尚未发布的新写前责任。
 #   S5-1c：确认口径为 _terminal_projection_settled（严格一致，或能力收口停放中）；停放行到期由已知键审计重新唤醒。
 # 函数用途: 只确认领取的确切终态版本，缺失松散文件仅去掉调度引用，不碰封存历史。
+def _ack_kept_terminal_marker(index, key, version):
+    canonical = index.root / "requests" / "terminal" / key
+    with kept_files.transaction(index.root, scope="gateway", durable=False,
+                                wait_ms=None if index.blocking else 0) as db:
+        row = db.execute("SELECT body FROM kept_files WHERE family='gateway_terminal_complete' AND key=?",
+                         (key,)).fetchone()
+        if row is None:
+            return False
+        try:
+            marker = json.loads(row[0])
+        except (ValueError, UnicodeDecodeError):  # keep: unreadable proof leaves this canonical generation pending
+            return False
+        if not _kept_terminal_marker_current(db, key, marker):
+            return False
+        until = _capability_closeout_parked_until(marker)
+        if marker["capability_closeout_pending"] and until is None:
+            return False
+        changed = db.execute("""UPDATE kept_files SET pending=? WHERE family='gateway_request_terminal'
+                                AND key=? AND revision=?""", (KEPT_CLOSEOUT_PARKED if until is not None else 0,
+                                                             key, version)).rowcount == 1
+        if changed and until is not None:
+            kept_files.after_commit(index.root, lambda: _note_terminal_parked(canonical, until))
+        return changed
+
+
 def _ack_terminal_projection(paths: GatewayPaths, canonical: Path, index: RecoveryPendingIndex, version: int) -> bool:
     try:
         check_io_deadline(index.deadline)
@@ -2182,7 +2262,9 @@ def _ack_terminal_projection(paths: GatewayPaths, canonical: Path, index: Recove
             if stamp == "missing":
                 index.forget("terminal", canonical.stem, version)
                 return True
-            if stamp == "invalid" or not _terminal_projection_settled(paths, canonical):
+            if stamp == "invalid":
+                return False
+            if kept_files.active_ref(canonical) is None and not _terminal_projection_settled(paths, canonical):
                 return False
             return index.acknowledge("terminal", canonical.stem, version, stamp)
     except _TerminalStampUnavailable:
@@ -3769,13 +3851,15 @@ def _commit_gateway_terminal_request(
     return canonical
 
 
-def _refresh_terminal_display_projection(projection: Path, canonical: dict, current: dict) -> None:
+def _refresh_terminal_display_projection(projection: Path, canonical: dict, current: dict) -> dict | None:
     from .response_renderer import project_gateway_terminal_display
 
     derived = project_gateway_terminal_display(canonical)
     fields = ("status_phase", "status_message", "foreground_work")
     if any((field in derived, derived.get(field)) != (field in current, current.get(field)) for field in fields):
         write_json_file_atomic(projection, derived)
+        return derived
+    return None
 
 
 # LLM: Idempotent terminal replay requires both the immutable request fingerprint and complete

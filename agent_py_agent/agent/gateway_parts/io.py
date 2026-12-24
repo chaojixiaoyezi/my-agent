@@ -201,6 +201,7 @@ class GatewayJsonReadReport:
     # LLM: B5A：读取因暂时性故障失败（见 _transient_read_failure）时置位，稍后重读可能成功；load_error 照常给出。
     transient: bool = False
     source_error: Exception | None = field(default=None, compare=False, repr=False)
+    kept_stamp: tuple[int, int, int] | None = field(default=None, compare=False, repr=False)
 
 
 # LLM: Gateway 指纹包含 owner、会话、提示、任务及不可变媒体引用等执行选项，不含可变租约/状态/投影；以调用方文件名 ID 覆盖正文别名，修改须联查幂等入队。
@@ -528,16 +529,17 @@ def read_json_file_report(path: Path, *, context: str = "gateway.json.read", blo
         deadline = cleanup_deadline if deadline is None else min(deadline, cleanup_deadline)
     check_io_deadline(deadline)
     archive_budget = {} if deadline is None else {"deadline": deadline}
+    kept_stamp = None
     try:
         if _kept_files().active_ref(path) is not None:
-            kept = _kept_files()
-            try:
-                raw = kept.read(path)
-            except FileNotFoundError:  # absent: live kept record missing; fall through to sealed archive lookup
-                archived = lookup_gateway_receipt_bytes(path, no_repair=True, **archive_budget)
-                if archived is None:
+            found = _kept_files().read_with_stat(path)
+            if found is None:
+                raw = lookup_gateway_receipt_bytes(path, no_repair=True, **archive_budget)
+                if raw is None:
                     return GatewayJsonReadReport({})
-                raw = archived
+            else:
+                raw, info = found
+                kept_stamp = (info.st_size, info.st_mtime_ns, info.revision)
             payload = json.loads(raw)
         elif not path.exists():
             archived = lookup_gateway_receipt_bytes(path, no_repair=True, **archive_budget)
@@ -569,7 +571,7 @@ def read_json_file_report(path: Path, *, context: str = "gateway.json.read", blo
                                      transient=_transient_read_failure(exc), source_error=exc)
     check_io_deadline(deadline)
     if isinstance(payload, dict):
-        return GatewayJsonReadReport(payload)
+        return GatewayJsonReadReport(payload, kept_stamp=kept_stamp)
     return GatewayJsonReadReport(
         {},
         _gateway_json_load_error(

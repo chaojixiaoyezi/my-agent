@@ -1022,15 +1022,17 @@ def _after_gateway_upsert_in_tx(
 ) -> None:
     if not family.terminal_marker_settles_canonical:
         return
+    from .kept_file_families import _is_terminal_request_pending
+
     try:
         marker = json.loads(payload)
-    except (ValueError, TypeError, UnicodeDecodeError):  # keep: malformed marker leaves canonical pending
-        return
-    if isinstance(marker, dict) and not marker.get("settlement_pending"):
-        conn.execute(
-            "UPDATE kept_files SET pending = 0 WHERE family = ? AND key = ? AND pending != 0",
-            ("gateway_request_terminal", key),
-        )
+    except (ValueError, UnicodeDecodeError):  # keep: unreadable proof cannot settle a canonical record
+        pending = _is_terminal_request_pending(payload, conn, key)
+    else:
+        pending = _is_terminal_request_pending(payload, conn, key, published_marker=marker)
+    conn.execute("""UPDATE kept_files SET pending=? WHERE family='gateway_request_terminal'
+                    AND key=? AND pending!=? AND (pending!=2 OR ?=0)""",
+                 (pending, key, pending, pending))
 
 
 def _mark_family_cached(root: Path, family: KeptFileFamily) -> None:

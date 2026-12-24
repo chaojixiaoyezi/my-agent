@@ -64,6 +64,7 @@ _WAL_PROJECTION_SUFFIXES = (
 # 投影能从请求文件重建，这两种恢复意图由打开方就地收尾。没写原因或别的原因属于可能还在跑的离线恢复，照旧拒绝。
 _SELF_HEALED_INTENTS = ("connection_generation_conflict", "sqlite_structural_error")
 _TERMINAL_QUARANTINE_RULE = "terminal-rule-2:"
+KEPT_CLOSEOUT_PARKED = 3  # 等能力收尾到期，非完成、非隔离。
 # 目录即使静置也必须重新开始完整发现的最长间隔。
 _RECOVERY_FULL_AUDIT_SECONDS = 3600
 # S4-5：本进程写前登记的唤醒钩子，按 (根目录, 类别) 登记；维护车道空载退避时靠它在本进程写入后立即醒来。
@@ -1315,7 +1316,18 @@ class RecoveryPendingIndex:
         self.terminal_held_review = ()
         if self._is_kept():
             self.discovery_advanced = False
-            return ()
+            if kind != "terminal":
+                return ()
+            database = kept_files.db_path_for_root(self.root, "gateway")
+            identity = _regular_identity(database)
+            after = _get_inproc_audit_cursor(database, identity, kind, "")
+            names, next_after, eof = kept_files.listing_page(
+                directory, "*.json", after=after, limit=16 if self.deadline is not None else 128)
+            rows = self.versions(kind, (_from_kept_key(name) for name in names))
+            self.terminal_held_review = tuple((key, rev) for key, rev, state in rows if state == 2)
+            _set_inproc_audit_cursor(database, identity, kind, "" if eof else next_after)
+            self.discovery_advanced = bool(names)
+            return rows
         directory = Path(directory)
         with segment_stage("refresh_snapshot"):
             snapshot = self._read_refresh_snapshot(kind)
@@ -1589,7 +1601,7 @@ class RecoveryPendingIndex:
         self._last_quarantined_count = None
         if self._is_kept():
             page = self.page(kind, after=after, limit=limit)
-            if page:
+            if page or (kind == "terminal" and audit_due):
                 return page, None
             _pending, quarantined = self._kept_pending_pair(kind)
             self._last_quarantined_count = quarantined
@@ -1729,6 +1741,10 @@ class RecoveryPendingIndex:
     # 函数用途: CAS确认单条恢复投影，保留并发提交的新责任。
     def acknowledge(self, kind: str, request_id: str, version: int, stamp: str) -> bool:
         if self._is_kept():
+            if kind == "terminal":
+                from .recovery import _ack_kept_terminal_marker
+
+                return _ack_kept_terminal_marker(self, _to_kept_key(request_id), version)
             return kept_files.set_pending_cas(_kept_dir_for_kind(self.root, kind) / _to_kept_key(request_id), 0, expected_revision=version)
         key = projection_key(request_id)
         with self.connect() as db:

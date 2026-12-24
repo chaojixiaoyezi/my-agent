@@ -72,3 +72,47 @@ def test_ready_due_and_wake_match_request_not_before(paths):
     middle = select_ready_requests(paths.inbox, now=120)
     assert "provider" in {p.stem for p, _ in middle.candidates} and middle.next_due == 150
     assert "later" in {p.stem for p, _ in select_ready_requests(paths.inbox, now=150).candidates}
+
+
+def test_first_confirmation_is_still_pending_after_reopen(paths, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import recovery
+    from agent_py_agent.agent.gateway_parts.durable_commit import TERMINAL_COMMIT_TOKEN
+    from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
+
+    key, name = "ordinary", "ordinary.json"
+    canonical = paths.terminal / name
+    marker = paths.root / "projection_state" / "terminal_complete" / name
+    first = {"request_id": key, TERMINAL_COMMIT_TOKEN: "generation-A"}
+    put_kept(canonical, first)
+    put_kept(marker, first)
+    kept_files.close_connections(paths.root, scope="gateway")
+    projection = RecoveryPendingIndex(paths.root)
+    assert [key for key, _ in projection.page("terminal")] == ["ordinary"]
+    shown, response = paths.done / name, paths.responses / name
+    put_kept(shown, {"id": key})
+    put_kept(response, {"request_id": key, "content": "A"}, mtime_ns=20_000_000_000)
+    artifact_paths = (("canonical_stamp", canonical), ("projection_stamp", shown), ("response_stamp", response))
+    proof = {**first, "schema_version": "gateway_terminal_projection_complete.v1",
+             "display_derivation_version": 1, "projection_folder": "done",
+             "settlement_pending": False, "capability_closeout_pending": False,
+             "kept_revisions": {field: kept_files.stat_file(path).revision for field, path in artifact_paths},
+             **{field: recovery._terminal_projection_file_stamp(path) for field, path in artifact_paths}}
+    put_kept(marker, {**proof, TERMINAL_COMMIT_TOKEN: "different-generation"})
+    assert projection.page("terminal")
+    put_kept(marker, proof)
+    assert projection.page("terminal") == ()
+    put_kept(response, {"request_id": key, "content": "B"}, mtime_ns=20_000_000_000)
+    assert recovery._refresh_terminal_discovery(paths, RecoveryPendingIndex(paths.root), force=True)
+    assert projection.page("terminal")
+    monkeypatch.setattr(recovery.time, "time", lambda: 10_000.0)
+    put_kept(marker, {**proof, "kept_revisions": {field: kept_files.stat_file(path).revision for field, path in artifact_paths},
+                      "capability_closeout_pending": True, "capability_closeout_retry_at": 10_005.0})
+    _, version = projection.page("terminal")[0]
+    assert projection.acknowledge("terminal", key, version, "")
+    kept_files.close_connections(paths.root, scope="gateway")
+    fresh_index = RecoveryPendingIndex(paths.root)
+    assert fresh_index.versions("terminal", (key,))[0][2] == recovery.KEPT_CLOSEOUT_PARKED
+    monkeypatch.setattr(recovery, "_TERMINAL_PARKED_UNTIL", {})
+    monkeypatch.setattr(recovery.time, "time", lambda: 10_006.0)
+    assert recovery._refresh_terminal_discovery(paths, fresh_index, force=True)
+    assert fresh_index.page("terminal") == ((key, version),)
