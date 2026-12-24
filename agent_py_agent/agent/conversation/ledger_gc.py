@@ -490,13 +490,8 @@ def ledger_gc_page(store, *, current, retention_seconds, cursor=None, max_items=
                 names, position, complete = [state['thread']], state.get('scan', {}), state.get('directory_complete', False)
             elif kept_dir_mode:
                 after = str(state.get('scan', {}).get('kept_after') or '')
-                remaining_names = [item for item in kept_files.listing(directory, '*.json') if item > after]
-                if remaining_names:
-                    names = [remaining_names[0]]
-                    complete = len(remaining_names) == 1
-                    position = {} if complete else {'kept_after': remaining_names[0]}
-                else:
-                    names, position, complete = [], {}, True
+                names, next_after, complete = kept_files.listing_page(directory, '*.json', after=after, limit=1)
+                position = {} if complete else {'kept_after': next_after}
                 result['items'] += 1
             else:
                 names, position, complete = directory_page(storage.root, directory.relative_to(storage.root).parts,
