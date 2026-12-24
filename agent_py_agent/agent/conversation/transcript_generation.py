@@ -21,13 +21,15 @@ except ImportError:
 
 # LLM: 链对象只在本模块锁内改head/seq；链断开时换新对象，旧锚点按对象身份失配，不能借序号接到别的链。
 # 类用途: 一段连续的已登记代次：当前末代次、已登记转换次数，和本进程正在写、还没登记的写事务数。
+#   whole_lines 只在本进程刚追加完整行之后为真；读方登记的代次只核过前缀，不说明文件尾是不是停在半行上。
 class _GenerationRun:
-    __slots__ = ('head', 'seq', 'writers')
+    __slots__ = ('head', 'seq', 'whole_lines', 'writers')
 
     # 函数用途: 以一个已知可信代次开启新链。
-    def __init__(self, head):
+    def __init__(self, head, *, whole_lines=False):
         self.head = head
         self.seq = 0
+        self.whole_lines = whole_lines
         self.writers = 0
 
 
@@ -72,7 +74,7 @@ def is_known_clean_head(signature) -> bool:
         return False
     with _RUNS_LOCK:
         run = _RUNS.get(signature[:2])
-        return run is not None and run.head == signature
+        return run is not None and run.head == signature and run.whole_lines
 
 
 def record_append_signatures(before, after) -> None:
@@ -86,8 +88,9 @@ def record_append_signatures(before, after) -> None:
                 and before[:2] == key and after[2] >= before[2]):
             run.head = after
             run.seq += 1
+            run.whole_lines = True
         else:
-            _RUNS[key] = _GenerationRun(after)
+            _RUNS[key] = _GenerationRun(after, whole_lines=True)
         _RUNS.move_to_end(key)
         while len(_RUNS) > limit:
             _RUNS.popitem(last=False)

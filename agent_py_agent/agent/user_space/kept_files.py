@@ -33,7 +33,10 @@ from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
 from ..io.sqlite_pool import open_budgeted_sqlite
 from ..io.sqlite_scope import SQLiteCommitDurability, sqlite_commit_durability
-from ..runtime_db.recovery_guard import sqlite_attempt_busy_timeout
+from ..runtime_db.recovery_guard import (
+    classify_sqlite_operational_error,
+    sqlite_attempt_busy_timeout,
+)
 from .kept_file_families import (
     FAMILIES,
     KeptDirRef,
@@ -603,8 +606,10 @@ def peek(root: Path, question: Callable[[sqlite3.Connection], _Answer], *, scope
     try:
         with _borrow_read_connection(root, scope, writable_hint=False) as conn:
             return question(conn)
-    except ProjectionReadUnavailableError:  # keep: 别的进程正在开或关这个库的日志，只读看到一半作废；会写的进程走平常的连接再问一次
-        if not _WRITABLE_PROCESS:
+    except (ProjectionReadUnavailableError, sqlite3.OperationalError) as exc:
+        # keep: 别的进程正在开或关这个库，独占约 2 毫秒，不等人的只读看不成；会写的进程走平常的连接再问一次
+        busy = isinstance(exc, ProjectionReadUnavailableError) or classify_sqlite_operational_error(exc) == "bounded_backoff"
+        if not (busy and _WRITABLE_PROCESS):
             raise
     with _borrow_read_connection(root, scope, writable_hint=True) as conn:
         return question(conn)
@@ -2261,18 +2266,165 @@ def _scan_family_legacy_files(root: Path, family: KeptFileFamily) -> list[tuple[
     return found
 
 
-def _read_legacy_records(items: list[tuple[str, Path]]) -> list[tuple[str, Path, bytes, int]]:
-    records: list[tuple[str, Path, bytes, int]] = []
+def _read_legacy_records(items: list[tuple[str, Path]], older: OlderFiles) -> list[tuple[str, bytes, int]]:
+    records: list[tuple[str, bytes, int]] = []
     for key, file_path in items:
-        try:
-            info = file_path.lstat()
-            if not stat_is_regular(info):
-                continue
-            body = file_path.read_bytes()
-        except FileNotFoundError:  # absent: legacy file removed concurrently before switch read
-            continue
-        records.append((key, file_path, body, int(info.st_mtime_ns)))
+        body = older.read(file_path)
+        if body is not None:
+            records.append((key, body, older.mtime_ns(file_path)))
     return records
+
+
+_FileStamp = tuple[int, int, int, int]
+
+
+def _file_stamp(path: Path) -> _FileStamp | None:
+    """旧文件此刻的身份：设备、inode、大小、改动时间；不在了是 None。"""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:  # absent: 没有这个旧文件，就没有要收走的东西
+        return None
+    return int(info.st_dev), int(info.st_ino), int(info.st_size), int(info.st_mtime_ns)
+
+
+def _database_stamp(path: Path) -> tuple[_FileStamp | None, ...]:
+    """旧小库此刻的内容身份：主文件，加上不空的 -wal 和 -journal；只读打开会留下空的 -wal 和 -shm，不算变过。"""
+    extras = (_file_stamp(Path(f"{path}{suffix}")) for suffix in ("-wal", "-journal"))
+    return _file_stamp(path), *(extra if extra is not None and extra[2] else None for extra in extras)
+
+
+class OlderFiles:
+    """搬一份旧存储时读过哪些旧文件、读的时候什么样。提交以后 retire 只收走没再变过的，变过的留到下次再接。"""
+
+    def __init__(self) -> None:
+        self._files: dict[Path, _FileStamp] = {}
+        self._databases: dict[Path, tuple[_FileStamp | None, ...]] = {}
+        self._afterwards: list[Callable[[], None]] = []
+
+    def read(self, path: Path) -> bytes | None:
+        """读一份旧文件；没有，或者不是普通文件，返回 None。"""
+        try:
+            info = path.lstat()
+            if not stat_is_regular(info):
+                return None
+            stamp = _file_stamp(path)
+            body = path.read_bytes()
+        except FileNotFoundError:  # absent: 旧文件在读之前已经被别处删掉，没有内容可接
+            return None
+        if stamp is None:
+            return None
+        self._files[path] = stamp
+        return body
+
+    def note(self, path: Path) -> None:
+        """登记一份由调用方自己读的旧文件，要在读之前登记。"""
+        stamp = _file_stamp(path)
+        if stamp is not None:
+            self._files[path] = stamp
+
+    def mtime_ns(self, path: Path) -> int:
+        return self._files[path][3]
+
+    @contextmanager
+    def database(self, path: Path, *, timeout: float = 5.0) -> Iterator[sqlite3.Connection | None]:
+        """只读打开一份旧小库，里面的查询看到的是同一个时刻；没有这个库时给 None。"""
+        stamp = _database_stamp(path)
+        if stamp[0] is None:
+            yield None
+            return
+        self._databases[path] = stamp
+        conn = sqlite3.connect(f"{Path(os.path.abspath(path)).as_uri()}?mode=ro", uri=True, timeout=timeout)
+        try:
+            conn.execute("BEGIN")
+            yield conn
+        finally:
+            conn.close()
+
+    def drop_database(self, path: Path) -> None:
+        """登记一份不用读的旧小库（能从别处重建出来的索引），提交以后连同旁边的文件一起收走。"""
+        self._databases[path] = _database_stamp(path)
+
+    def afterwards(self, action: Callable[[], None]) -> None:
+        self._afterwards.append(action)
+
+    def retire(self) -> bool:
+        settled = True
+        for path, stamp in self._files.items():
+            current = _file_stamp(path)
+            if current is not None and current != stamp:
+                settled = False
+                continue
+            _unlink_legacy_file_and_lock(path)
+        for path, stamps in self._databases.items():
+            if stamps[0] is not None and _database_stamp(path) not in (stamps, (None, None, None)):
+                settled = False
+                continue
+            for suffix in ("", "-wal", "-shm", "-journal", ".lock", ".generation.lock", ".recovery-intent.json"):
+                Path(f"{path}{suffix}").unlink(missing_ok=True)
+        for action in self._afterwards:
+            action()
+        return settled
+
+
+class _Adoption:
+    """一份旧存储搬完以后的收尾。排在最外层提交之后，事务回滚就不发生，旧文件还在。"""
+
+    __slots__ = ("key", "older")
+
+    def __init__(self, key: str, older: OlderFiles) -> None:
+        self.key, self.older = key, older
+
+    def __call__(self) -> None:
+        _ENABLED_FAMILIES.add(self.key)
+        if self.older.retire():
+            _CHECKED_LEGACY_FAMILIES.add(self.key)
+
+
+# LLM: 不是“一个文件一行”、而是自己建表的存储，接手旧小库和旧文件都走这里；标记和小文件的类同在 kept_families，缓存也是同一份。
+#   install 在写事务里把旧东西读进自己的表，要能重复执行（first 为假时是旧文件又冒出来了，已有的行不动）；读过的旧文件记进 older。
+#   标记生效、收走旧文件都等最外层提交。只读的进程和只读探针不接手。没有旧东西、又只是来读的，不为它写标记。
+# 函数用途: 确认一份自己建表的存储在这个人的库里可用；还没接手过旧存储就当场接手。返回 False 表示仍要按旧文件读。
+def adopt_tables(
+    root: Path,
+    name: str,
+    *,
+    found: Callable[[], bool],
+    install: Callable[[sqlite3.Connection, bool, OlderFiles], None],
+    scope: KeptScope = "user",
+    for_write: bool = True,
+    wait_ms: int | None = None,
+) -> bool:
+    key = f"{scope}:{root}:{name}"
+    probe = _in_readonly_probe(root, scope)
+    if probe is not None:
+        return name in _probe_family_changes_map(probe)
+    if scope == "gateway":
+        _verify_gateway_db_identity(root)
+    if key in _CHECKED_LEGACY_FAMILIES:
+        return True
+    marked = is_name_marked(root, name, scope=scope)
+    if not _WRITABLE_PROCESS:
+        return marked
+    pending = _LOCAL.after_commits.get(str(db_path_for_root(root, scope)), ())
+    if any(isinstance(item, _Adoption) and item.key == key for item in pending):
+        return True  # 本线程这个事务里刚接手过，等它提交
+    has_older = found()
+    if not has_older and (marked or not for_write):
+        if marked:
+            after_commit(root, lambda: _CHECKED_LEGACY_FAMILIES.add(key), scope=scope)
+        return True
+    older = OlderFiles()
+    with transaction(root, scope=scope, durable=has_older, wait_ms=wait_ms) as conn:
+        first = not _query_family_enabled_in_db(conn, name, scope)
+        install(conn, first, older)
+        conn.execute(
+            """INSERT INTO kept_families(family, enabled, changes, switched_ns)
+               VALUES (?, 1, 1, ?)
+               ON CONFLICT(family) DO UPDATE SET enabled = 1, changes = kept_families.changes + 1""",
+            (name, time.time_ns()),
+        )
+        after_commit(root, _Adoption(key, older), scope=scope)
+    return True
 
 
 def _unlink_legacy_file_and_lock(file_path: Path) -> bool:
@@ -2293,12 +2445,12 @@ def _unlink_legacy_file_and_lock(file_path: Path) -> bool:
 def _insert_switched_family_rows(
     conn: sqlite3.Connection,
     family: KeptFileFamily,
-    records: list[tuple[str, Path, bytes, int]],
+    records: list[tuple[str, bytes, int]],
 ) -> int:
     if not records:
         return 0
     imported = 0
-    for key, _file_path, body, mtime_ns in records:
+    for key, body, mtime_ns in records:
         next_rev = _bump_family_changes_in_tx(conn, family.name)
         if family.scope == "gateway":
             pending_val = int(family.is_pending(body, conn, key))
@@ -2363,8 +2515,8 @@ def switch_family(
                         _NO_LEGACY_ARCHIVE_ROOTS.add(_root_cache_key(root, "gateway"))
                 after_commit(root, _mark_already_committed, scope=family.scope)
             else:
-                scanned = _scan_family_legacy_files(root, family)
-                records = _read_legacy_records(scanned)
+                older = OlderFiles()
+                records = _read_legacy_records(_scan_family_legacy_files(root, family), older)
                 imported = _insert_switched_family_rows(conn, family, records)
                 if _crash_hook is not None:
                     _crash_hook("after_import")
@@ -2380,7 +2532,7 @@ def switch_family(
                            END""",
                     (family.name, switched_ns),
                 )
-                def _finish_switch(recs: list[tuple[str, Path, bytes, int]] = records) -> None:
+                def _finish_switch() -> None:
                     _mark_family_cached(root, family)
                     if family.scope == "gateway" and not os.path.exists(root / "archive"):
                         _NO_LEGACY_ARCHIVE_ROOTS.add(_root_cache_key(root, "gateway"))
@@ -2388,12 +2540,9 @@ def switch_family(
                         _crash_hook("after_marker")
                     if _crash_hook is not None:
                         _crash_hook("before_unlink")
-                    removed = 0
-                    for _key, file_path, _body, _mtime_ns in recs:
-                        if _unlink_legacy_file_and_lock(file_path):
-                            removed += 1
-                    removed_box[0] = removed
-                    _CHECKED_LEGACY_FAMILIES.add(fam_key)
+                    removed_box[0] = len(records)
+                    if older.retire():
+                        _CHECKED_LEGACY_FAMILIES.add(fam_key)
                 after_commit(root, _finish_switch, scope=family.scope)
     except (sqlite3.OperationalError, OSError) as exc:
         _raise_clear_switch_error(family, exc)
@@ -2415,13 +2564,14 @@ def _reconcile_reappeared_legacy_files(root: Path, family: KeptFileFamily) -> in
     updated = 0
     with transaction(root, scope=family.scope, durable=True) as conn:
         # 在写事务里重新列、重新读：另一个线程刚切换完并删掉的记录，不会被先前读到的旧文件带回来。
-        records = _read_legacy_records(_scan_family_legacy_files(root, family))
+        older = OlderFiles()
+        records = _read_legacy_records(_scan_family_legacy_files(root, family), older)
         fam_row = conn.execute(
             "SELECT switched_ns FROM kept_families WHERE family=?",
             (family.name,),
         ).fetchone()
         switched_ns = int(fam_row[0]) if fam_row is not None and fam_row[0] is not None else 0
-        for key, _file_path, body, file_mtime_ns in records:
+        for key, body, file_mtime_ns in records:
             if switched_ns > 0 and file_mtime_ns < switched_ns:
                 continue
             row = conn.execute(
@@ -2454,10 +2604,9 @@ def _reconcile_reappeared_legacy_files(root: Path, family: KeptFileFamily) -> in
                         (family.name, key, body, file_mtime_ns, next_rev),
                     )
                 updated += 1
-        def _unlink_and_mark(recs: list[tuple[str, Path, bytes, int]] = records) -> None:
-            for _key, file_path, _body, _mtime_ns in recs:
-                _unlink_legacy_file_and_lock(file_path)
-            _CHECKED_LEGACY_FAMILIES.add(fam_key)
+        def _unlink_and_mark() -> None:
+            if older.retire():
+                _CHECKED_LEGACY_FAMILIES.add(fam_key)
         after_commit(root, _unlink_and_mark, scope=family.scope)
     return updated
 

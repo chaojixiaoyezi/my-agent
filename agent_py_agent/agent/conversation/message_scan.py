@@ -14,10 +14,11 @@ import time
 from collections import OrderedDict
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, replace
+from functools import partial
 from json import dumps
 from pathlib import Path
 from types import TracebackType
-from typing import BinaryIO, Literal
+from typing import TYPE_CHECKING, BinaryIO, Literal
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
@@ -39,6 +40,9 @@ from .transcript_position_index import (
     legacy_dedupe_sqlite_paths,
     resolve_transcript_owner_dedupe,
 )
+
+if TYPE_CHECKING:
+    from ..user_space.kept_files import OlderFiles
 
 logger = logging.getLogger(__name__)
 
@@ -84,12 +88,11 @@ def locked_transcript_path(path: Path, *, blocking: bool = True):
 
 @contextmanager
 def transcript_write_lock(path: Path, *, blocking: bool = True):
-    """获取热正文外层写锁：owner 线程用进程内路径锁（绝不建 .lock 旁文件），非 owner 线程用跨进程文件锁。"""
+    """获取热正文外层写锁：索引在个人库里时用进程内路径锁（跨进程靠个人库的写事务），否则用跨进程文件锁。"""
     resolved = resolve_transcript_owner_dedupe(path)
-    if resolved is not None:
-        used_owner = ensure_owner_message_dedupe(resolved[0], for_write=True)
+    if resolved is not None and ensure_owner_message_dedupe(resolved[0], for_write=True):
         with locked_transcript_path(path, blocking=blocking):
-            yield used_owner
+            yield True
         return
     from ..common.json_io import locked_json_path
 
@@ -105,13 +108,10 @@ def transcript_write_boundary(path: Path, *, durable: bool = False, blocking: bo
         from ..user_space import kept_files
 
         owner_root, _transcript_key = resolved
-        with locked_transcript_path(path, blocking=blocking):
-            if blocking:
-                with kept_files.transaction(owner_root, scope="user", durable=durable) as conn:
-                    yield conn
-            else:
-                with kept_files.transaction(owner_root, scope="user", durable=durable, wait_ms=0) as conn:
-                    yield conn
+        with locked_transcript_path(path, blocking=blocking), kept_files.transaction(
+            owner_root, scope="user", durable=durable, wait_ms=None if blocking else 0,
+        ) as conn:
+            yield conn
         return
     from ..common.json_io import locked_json_path
 
@@ -551,54 +551,14 @@ def _scan_dedupe_tail(handle: BinaryIO, end: int, key: str, key_offsets: Ordered
     return existing
 
 
-_DEDUPE_SWITCH_META_KEY = "fc120.message_dedupe.switched"
-_switched_dedupe_owners: set[str] = set()
-_reconciled_dedupe_owners: set[str] = set()
-_dedupe_close_hook_registered = False
-
-
-def _clear_switched_dedupe_owners(root: Path | None) -> None:
-    if root is None:
-        _switched_dedupe_owners.clear()
-        _reconciled_dedupe_owners.clear()
-        return
-    key = str(Path(root))
-    _switched_dedupe_owners.discard(key)
-    _reconciled_dedupe_owners.discard(key)
-
-
-def _register_dedupe_close_hook() -> None:
-    global _dedupe_close_hook_registered
-    if not _dedupe_close_hook_registered:
-        from ..user_space import kept_files
-
-        kept_files.register_close_hook(_clear_switched_dedupe_owners)
-        _dedupe_close_hook_registered = True
+# 这个人的消息去重索引在库里的名字；和小文件的类记在同一张 kept_families 里。
+_DEDUPE_TABLES = "user_message_dedupe"
 
 
 def is_owner_message_dedupe_marked(owner_root: Path) -> bool:
-    _register_dedupe_close_hook()
-    key = str(owner_root)
-    if key in _switched_dedupe_owners:
-        return True
     from ..user_space import kept_files
 
-    db_path = kept_files.db_path_for_root(owner_root, "user")
-    if not os.path.exists(db_path):
-        return False
-
-    def ask(conn: sqlite3.Connection) -> bool:
-        if conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata' LIMIT 1"
-        ).fetchone() is None:
-            return False
-        row = conn.execute("SELECT value FROM metadata WHERE key=?", (_DEDUPE_SWITCH_META_KEY,)).fetchone()
-        return row is not None and str(row[0]) == "1"
-
-    marked = kept_files.peek(owner_root, ask)
-    if marked:
-        _switched_dedupe_owners.add(key)
-    return marked
+    return kept_files.is_name_marked(owner_root, _DEDUPE_TABLES)
 
 
 def _iter_owner_legacy_dedupe_dbs(owner_root: Path) -> list[tuple[str, Path]]:
@@ -643,211 +603,86 @@ def _iter_owner_legacy_dedupe_dbs(owner_root: Path) -> list[tuple[str, Path]]:
     return found
 
 
-def _read_legacy_dedupe_snapshot(db_path: Path) -> dict | None:
-    try:
-        info = db_path.lstat()
-    except FileNotFoundError:  # absent: legacy dedupe db removed concurrently
-        return None
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        return None
-    uri = db_path.absolute().as_uri() + "?mode=ro"
-    try:
-        with closing(sqlite3.connect(uri, uri=True, timeout=1.0)) as conn:
-            tables = {
-                row[0]
-                for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-            }
-            rotations = (
-                conn.execute(
-                    "SELECT new_identity,old_identity,old_source,new_source,old_token,old_origin,"
-                    "new_token,old_layout,new_layout FROM transcript_rotation_lineage"
-                ).fetchall()
-                if "transcript_rotation_lineage" in tables
-                else []
-            )
-            hot_gen = (
-                conn.execute("SELECT token,origin,source,layout FROM hot_generation WHERE id=1").fetchone()
-                if "hot_generation" in tables
-                else None
-            )
-            head = (
-                conn.execute("SELECT slot,source FROM dedupe_head WHERE id=1").fetchone()
-                if "dedupe_head" in tables
-                else None
-            )
-            build = (
-                conn.execute("SELECT slot,source,offset FROM dedupe_build WHERE id=1").fetchone()
-                if "dedupe_build" in tables
-                else None
-            )
-            frontiers = (
-                conn.execute("SELECT slot,identity,offset,lines,chain FROM frontier").fetchall()
-                if "frontier" in tables
-                else []
-            )
-            rows = (
-                conn.execute("SELECT slot,key,start,size,digest FROM dedupe_rows").fetchall()
-                if "dedupe_rows" in tables
-                else []
-            )
-    except sqlite3.DatabaseError as exc:
-        logger.warning("TRANSCRIPT_LEGACY_DEDUPE_SKIPPED path=%s error=%s", db_path, exc)
-        return {"status": "corrupt", "error": type(exc).__name__}
+def _read_older_dedupe(old: sqlite3.Connection) -> dict:
+    tables = {row[0] for row in old.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+
+    def rows(table: str, columns: str) -> list:
+        return old.execute(f"SELECT {columns} FROM {table}").fetchall() if table in tables else []
+
     return {
-        "status": "ok",
-        "rotations": rotations,
-        "hot_gen": hot_gen,
-        "head": head,
-        "build": build,
-        "frontiers": frontiers,
-        "rows": rows,
+        "rotations": rows(
+            "transcript_rotation_lineage",
+            "new_identity,old_identity,old_source,new_source,old_token,old_origin,new_token,old_layout,new_layout",
+        ),
+        "hot_gen": rows("hot_generation", "token,origin,source,layout"),
+        "head": rows("dedupe_head", "slot,source"),
+        "build": rows("dedupe_build", "slot,source,offset"),
+        "frontiers": rows("frontier", "slot,identity,offset,lines,chain"),
+        "rows": rows("dedupe_rows", "slot,key,start,size,digest"),
     }
 
 
-def _import_legacy_dedupe_into_tx(conn: sqlite3.Connection, transcript_key: str, snap: dict) -> None:
-    for rot in snap["rotations"]:
-        conn.execute(
-            "INSERT OR IGNORE INTO message_dedupe_rotations("
-            "transcript_key,new_identity,old_identity,old_source,new_source,"
-            "old_token,old_origin,new_token,old_layout,new_layout) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (transcript_key, *rot),
-        )
-    existing_gen = conn.execute(
-        "SELECT 1 FROM message_dedupe_state WHERE transcript_key=? AND kind='hot_gen'",
+# LLM: 索引的头、建到一半的进度、边界和它们的地址行是一套，要么整套搬，要么一行不搬：只搬进度不搬行，后面会把"没有"当成查过了。
+# 函数用途: 把一份聊天的旧去重索引搬进这个人的库；库里已经有这份聊天的索引就只补换段的来历。
+def _import_older_dedupe(conn: sqlite3.Connection, transcript_key: str, snap: dict) -> None:
+    conn.executemany(
+        "INSERT OR IGNORE INTO message_dedupe_rotations("
+        "transcript_key,new_identity,old_identity,old_source,new_source,"
+        "old_token,old_origin,new_token,old_layout,new_layout) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        [(transcript_key, *row) for row in snap["rotations"]],
+    )
+    conn.executemany(
+        "INSERT OR IGNORE INTO message_dedupe_state("
+        "transcript_key,kind,token,origin_json,source_json,layout) VALUES (?,'hot_gen',?,?,?,?)",
+        [(transcript_key, *row) for row in snap["hot_gen"]],
+    )
+    if conn.execute(
+        "SELECT 1 FROM message_dedupe_state WHERE transcript_key=? AND kind IN ('head','build') LIMIT 1",
         (transcript_key,),
-    ).fetchone()
-    if snap["hot_gen"] is not None and existing_gen is None:
-        token, origin, source, layout = snap["hot_gen"]
-        conn.execute(
-            "INSERT OR REPLACE INTO message_dedupe_state("
-            "transcript_key,kind,token,origin_json,source_json,layout) VALUES (?,'hot_gen',?,?,?,?)",
-            (transcript_key, token, origin, source, layout),
-        )
-    existing_head = conn.execute(
-        "SELECT 1 FROM message_dedupe_state WHERE transcript_key=? AND kind='head'",
-        (transcript_key,),
-    ).fetchone()
-    if snap["head"] is not None and existing_head is None:
-        slot, source = snap["head"]
-        conn.execute(
-            "INSERT OR REPLACE INTO message_dedupe_state(transcript_key,kind,slot,source_json) "
-            "VALUES (?,'head',?,?)",
-            (transcript_key, int(slot), source),
-        )
-        for row_slot, key_blob, start_off, byte_sz, digest_blob in snap["rows"]:
-            conn.execute(
-                "INSERT OR IGNORE INTO message_dedupe("
-                "transcript_key,slot,key_digest,start_offset,byte_size,row_digest) "
-                "VALUES (?,?,?,?,?,?)",
-                (transcript_key, int(row_slot), bytes(key_blob), int(start_off), int(byte_sz), bytes(digest_blob)),
-            )
-    if snap["build"] is not None and existing_head is None:
-        b_slot, b_source, b_offset = snap["build"]
-        conn.execute(
-            "INSERT OR IGNORE INTO message_dedupe_state(transcript_key,kind,slot,source_json,offset_bytes) "
-            "VALUES (?,'build',?,?,?)",
-            (transcript_key, int(b_slot), b_source, int(b_offset)),
-        )
-    for f_slot, f_ident, f_offset, f_lines, f_chain in snap["frontiers"]:
-        conn.execute(
-            "INSERT OR IGNORE INTO message_dedupe_state("
-            "transcript_key,kind,slot,source_json,offset_bytes,lines,chain) "
-            "VALUES (?,?,?,?,?,?,?)",
-            (transcript_key, f"frontier:{int(f_slot)}", int(f_slot), f_ident, int(f_offset), int(f_lines), bytes(f_chain)),
-        )
-
-
-def _unlink_legacy_dedupe_db(db_path: Path) -> None:
-    hot_name = db_path.name[1 : -len(".dedupe.sqlite3")]
-    hot_path = db_path.with_name(hot_name)
-    for candidate in (*legacy_dedupe_sqlite_paths(hot_path), db_path.with_name(db_path.name + ".lock")):
-        try:
-            candidate.unlink()
-        except FileNotFoundError:  # absent: legacy dedupe sidecar not present
-            pass
-
-
-def switch_owner_message_dedupe(owner_root: Path, *, crash_hook=None) -> int:
-    """单写事务切换 owner 消息去重库：查标记 -> 读旧库 -> 导入 -> 写标记 -> 提交 -> 删旧库。"""
-    from ..user_space import kept_files
-
-    _register_dedupe_close_hook()
-    owner_root = Path(owner_root)
-    key = str(owner_root)
-    discovered = _iter_owner_legacy_dedupe_dbs(owner_root)
-    snapshots: list[tuple[str, Path, dict | None]] = [
-        (tkey, db_file, _read_legacy_dedupe_snapshot(db_file)) for tkey, db_file in discovered
-    ]
-    already_marked = False
-    with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
-        row = conn.execute(
-            "SELECT value FROM metadata WHERE key=?", (_DEDUPE_SWITCH_META_KEY,),
-        ).fetchone()
-        if row is not None and str(row[0]) == "1":
-            already_marked = True
-        else:
-            for tkey, _db_file, snap in snapshots:
-                if snap is not None and snap.get("status") == "ok":
-                    _import_legacy_dedupe_into_tx(conn, tkey, snap)
-            if crash_hook is not None:
-                crash_hook("after_import")
-            conn.execute(
-                "INSERT OR REPLACE INTO metadata(key, value) VALUES (?, '1')",
-                (_DEDUPE_SWITCH_META_KEY,),
-            )
-    _switched_dedupe_owners.add(key)
-    if already_marked:
-        if key not in _reconciled_dedupe_owners:
-            _reconcile_owner_message_dedupe(owner_root)
-        return 0
-    _reconciled_dedupe_owners.add(key)
-    if crash_hook is not None:
-        crash_hook("before_unlink")
-    for _tkey, db_file, snap in snapshots:
-        if snap is None or snap.get("status") == "ok":
-            _unlink_legacy_dedupe_db(db_file)
-    return len(snapshots)
-
-
-def _reconcile_owner_message_dedupe(owner_root: Path) -> None:
-    from ..user_space import kept_files
-
-    key = str(owner_root)
-    _reconciled_dedupe_owners.add(key)
-    discovered = _iter_owner_legacy_dedupe_dbs(owner_root)
-    if not discovered:
+    ).fetchone() is not None:
         return
-    snapshots = [(tkey, db_file, _read_legacy_dedupe_snapshot(db_file)) for tkey, db_file in discovered]
-    with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
-        for tkey, _db_file, snap in snapshots:
-            if snap is not None and snap.get("status") == "ok":
-                _import_legacy_dedupe_into_tx(conn, tkey, snap)
-    for _tkey, db_file, snap in snapshots:
-        if snap is None or snap.get("status") == "ok":
-            _unlink_legacy_dedupe_db(db_file)
+    conn.executemany(
+        "INSERT INTO message_dedupe_state(transcript_key,kind,slot,source_json) VALUES (?,'head',?,?)",
+        [(transcript_key, int(slot), source) for slot, source in snap["head"]],
+    )
+    conn.executemany(
+        "INSERT INTO message_dedupe_state(transcript_key,kind,slot,source_json,offset_bytes) VALUES (?,'build',?,?,?)",
+        [(transcript_key, int(slot), source, int(offset)) for slot, source, offset in snap["build"]],
+    )
+    conn.executemany(
+        "INSERT OR REPLACE INTO message_dedupe_state("
+        "transcript_key,kind,slot,source_json,offset_bytes,lines,chain) VALUES (?,?,?,?,?,?,?)",
+        [(transcript_key, f"frontier:{int(slot)}", int(slot), identity, int(offset), int(lines), bytes(chain))
+         for slot, identity, offset, lines, chain in snap["frontiers"]],
+    )
+    conn.executemany(
+        "INSERT OR REPLACE INTO message_dedupe("
+        "transcript_key,slot,key_digest,start_offset,byte_size,row_digest) VALUES (?,?,?,?,?,?)",
+        [(transcript_key, int(slot), bytes(key), int(start), int(size), bytes(digest))
+         for slot, key, start, size, digest in snap["rows"]],
+    )
+
+
+def _adopt_older_dedupe(owner_root: Path, conn: sqlite3.Connection, _first: bool, older: OlderFiles) -> None:
+    for transcript_key, db_file in _iter_owner_legacy_dedupe_dbs(owner_root):
+        try:
+            with older.database(db_file, timeout=1.0) as old:
+                snap = None if old is None else _read_older_dedupe(old)
+        except sqlite3.DatabaseError as exc:  # keep: 旧索引读不出来就不要了，下次用到时从聊天原文重建
+            logger.warning("TRANSCRIPT_LEGACY_DEDUPE_SKIPPED path=%s error=%s", db_file, exc)
+            continue
+        if snap is not None:
+            _import_older_dedupe(conn, transcript_key, snap)
 
 
 def ensure_owner_message_dedupe(owner_root: Path, *, for_write: bool = True) -> bool:
     from ..user_space import kept_files
 
-    _register_dedupe_close_hook()
-    key = str(owner_root)
-    can_write = kept_files.is_writable_process() or kept_files.is_enabled(owner_root, scope="user")
-    if key in _switched_dedupe_owners:
-        if can_write and key not in _reconciled_dedupe_owners:
-            _reconcile_owner_message_dedupe(owner_root)
-        return True
-    if is_owner_message_dedupe_marked(owner_root):
-        if can_write and key not in _reconciled_dedupe_owners:
-            _reconcile_owner_message_dedupe(owner_root)
-        return True
-    if not can_write:
-        return False
-    if not for_write and not _iter_owner_legacy_dedupe_dbs(owner_root):
-        return True
-    switch_owner_message_dedupe(owner_root)
-    return True
+    return kept_files.adopt_tables(
+        owner_root, _DEDUPE_TABLES, for_write=for_write,
+        found=lambda: bool(_iter_owner_legacy_dedupe_dbs(owner_root)),
+        install=partial(_adopt_older_dedupe, owner_root),
+    )
 
 
 @contextmanager

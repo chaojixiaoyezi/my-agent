@@ -12,7 +12,9 @@ import time
 import uuid
 from collections import OrderedDict
 from contextlib import ExitStack, closing, contextmanager, nullcontext
+from functools import partial
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ..common.cache_freshness import cache_stat_signature
 from ..common.json_io import locked_json_path
@@ -41,6 +43,9 @@ from ..runtime_db.recovery_guard import (
 )
 from ..runtime_errors import DataCorruptionError
 from ..turn_end import normalize_turn_end_reason
+
+if TYPE_CHECKING:
+    from ..user_space.kept_files import OlderFiles
 
 
 class HistoryIndexPending(DataCorruptionError):
@@ -131,29 +136,8 @@ def _is_transient_sqlite_lock_error(exc: BaseException) -> bool:
     return "database is locked" in msg or "database table is locked" in msg
 
 
-_GATEWAY_HISTORY_SWITCH_META_KEY = "fc120.gateway_history.switched"
-_switched_gw_history_owners: set[str] = set()
-_reconciled_gw_history_owners: set[str] = set()
-_gw_history_close_hook_registered = False
-
-
-def _clear_switched_gw_history_owners(root: Path | None) -> None:
-    if root is None:
-        _switched_gw_history_owners.clear()
-        _reconciled_gw_history_owners.clear()
-        return
-    key = str(Path(root))
-    _switched_gw_history_owners.discard(key)
-    _reconciled_gw_history_owners.discard(key)
-
-
-def _register_gw_history_close_hook() -> None:
-    global _gw_history_close_hook_registered
-    if not _gw_history_close_hook_registered:
-        from ..user_space import kept_files
-
-        kept_files.register_close_hook(_clear_switched_gw_history_owners)
-        _gw_history_close_hook_registered = True
+# 这个人的消息补交账在库里的名字；和小文件的类记在同一张 kept_families 里。
+_HISTORY_TABLES = "user_gateway_history"
 
 
 def resolve_gateway_history_owner_scope(storage_root: Path) -> tuple[Path, str] | None:
@@ -177,28 +161,9 @@ def resolve_gateway_history_owner_scope(storage_root: Path) -> tuple[Path, str] 
 
 
 def is_owner_gateway_history_marked(owner_root: Path) -> bool:
-    _register_gw_history_close_hook()
-    key = str(owner_root)
-    if key in _switched_gw_history_owners:
-        return True
     from ..user_space import kept_files
 
-    db_path = kept_files.db_path_for_root(owner_root, "user")
-    if not os.path.exists(db_path):
-        return False
-
-    def ask(conn: sqlite3.Connection) -> bool:
-        if conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata' LIMIT 1"
-        ).fetchone() is None:
-            return False
-        row = conn.execute("SELECT value FROM metadata WHERE key=?", (_GATEWAY_HISTORY_SWITCH_META_KEY,)).fetchone()
-        return row is not None and str(row[0]) == "1"
-
-    marked = kept_files.peek(owner_root, ask)
-    if marked:
-        _switched_gw_history_owners.add(key)
-    return marked
+    return kept_files.is_name_marked(owner_root, _HISTORY_TABLES)
 
 
 def _iter_owner_legacy_gateway_ledgers(owner_root: Path) -> list[tuple[str, Path]]:
@@ -235,165 +200,66 @@ def _iter_owner_legacy_gateway_ledgers(owner_root: Path) -> list[tuple[str, Path
     return found
 
 
-def _read_legacy_gateway_ledger_snapshot(db_file: Path) -> dict | None:
-    try:
-        info = db_file.lstat()
-    except FileNotFoundError:  # absent: legacy gateway history sqlite removed concurrently
+def _read_older_ledger(old: sqlite3.Connection) -> dict | None:
+    tables = {row[0] for row in old.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    if not tables:
         return None
-    if info.st_size == 0 and not Path(f"{db_file}-wal").exists():
-        return {"repairs": [], "coverage": [], "revisions": [], "facts": []}
-    uri = db_file.absolute().as_uri() + "?mode=ro"
-    try:
-        with closing(sqlite3.connect(uri, uri=True, timeout=2.0)) as conn:
-            tables = {
-                row[0]
-                for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-            }
-            if not tables:
-                return {"repairs": [], "coverage": [], "revisions": [], "facts": []}
-            if not (_LEDGER_CORE_TABLES <= tables):
-                raise DataCorruptionError(
-                    "GATEWAY_HISTORY_REPAIR_SCHEMA_MISSING: preserve original ledger for repair"
-                )
-            repairs = conn.execute(
-                "SELECT source,thread,request,final,queued,payload FROM repairs ORDER BY queued,id"
-            ).fetchall()
-            coverage = conn.execute("SELECT thread,identity,cursor,stamp FROM coverage").fetchall()
-            revisions = (
-                conn.execute("SELECT thread,revision FROM coverage_revision").fetchall()
-                if "coverage_revision" in tables
-                else []
-            )
-            facts = conn.execute(
-                "SELECT thread,request,role,part,attempt,reason,channel_message FROM facts"
-            ).fetchall()
-    except sqlite3.DatabaseError as exc:
-        raise DataCorruptionError(
-            "GATEWAY_HISTORY_REPAIR_MIGRATION_FAILED: preserve original ledger for repair"
-        ) from exc
+    if not (_LEDGER_CORE_TABLES <= tables):
+        raise DataCorruptionError("GATEWAY_HISTORY_REPAIR_SCHEMA_MISSING: preserve original ledger for repair")
     return {
-        "repairs": repairs,
-        "coverage": coverage,
-        "revisions": revisions,
-        "facts": facts,
+        "repairs": old.execute(
+            "SELECT source,thread,request,final,queued,payload FROM repairs ORDER BY queued,id"
+        ).fetchall(),
+        "coverage": old.execute("SELECT thread,identity,cursor,stamp FROM coverage").fetchall(),
+        "revisions": (
+            old.execute("SELECT thread,revision FROM coverage_revision").fetchall()
+            if "coverage_revision" in tables else []
+        ),
+        "facts": old.execute(
+            "SELECT thread,request,role,part,attempt,reason,channel_message FROM facts"
+        ).fetchall(),
     }
 
 
-def _import_legacy_gateway_ledger_into_tx(conn: sqlite3.Connection, scope_key: str, snap: dict) -> int:
-    imported_repairs = 0
-    for source, thread, request, final, queued, payload in snap["repairs"]:
-        cur = conn.execute(
-            "INSERT OR IGNORE INTO gateway_history_repairs("
-            "conv_scope,source,thread,request,final,queued,payload) VALUES (?,?,?,?,?,?,?)",
-            (scope_key, source, thread, request, int(final), int(queued), payload),
+def _import_legacy_gateway_ledger_into_tx(conn: sqlite3.Connection, scope_key: str, snap: dict) -> None:
+    for table, columns, rows in (
+        ("gateway_history_repairs", "source,thread,request,final,queued,payload", snap["repairs"]),
+        ("gateway_history_coverage", "thread,identity,cursor,stamp", snap["coverage"]),
+        ("gateway_history_coverage_revision", "thread,revision", snap["revisions"]),
+        ("gateway_history_facts", "thread,request,role,part,attempt,reason,channel_message", snap["facts"]),
+    ):
+        marks = ",".join("?" * (columns.count(",") + 2))
+        conn.executemany(
+            f"INSERT OR IGNORE INTO {table}(conv_scope,{columns}) VALUES ({marks})",
+            [(scope_key, *row) for row in rows],
         )
-        imported_repairs += cur.rowcount
-    for thread, identity, cursor_val, stamp in snap["coverage"]:
-        conn.execute(
-            "INSERT OR IGNORE INTO gateway_history_coverage(conv_scope,thread,identity,cursor,stamp) "
-            "VALUES (?,?,?,?,?)",
-            (scope_key, thread, identity, cursor_val, stamp),
-        )
-    for thread, revision in snap["revisions"]:
-        conn.execute(
-            "INSERT OR IGNORE INTO gateway_history_coverage_revision(conv_scope,thread,revision) "
-            "VALUES (?,?,?)",
-            (scope_key, thread, revision),
-        )
-    for thread, request, role, part, attempt, reason, channel_msg in snap["facts"]:
-        conn.execute(
-            "INSERT OR IGNORE INTO gateway_history_facts("
-            "conv_scope,thread,request,role,part,attempt,reason,channel_message) "
-            "VALUES (?,?,?,?,?,?,?,?)",
-            (scope_key, thread, request, role, part, attempt, reason, channel_msg),
-        )
-    return imported_repairs
 
 
-def _unlink_legacy_gateway_ledger(db_file: Path) -> None:
-    for suffix in ("", "-wal", "-shm", "-journal", ".lock"):
+# LLM: 待补交的正文只有这一份，读不出来就报错留着原件，不打标；别人正在写旧库是暂时的，原样往外抛，让调用方过会儿再来。
+# 函数用途: 把这个人各个会话域的旧补交账搬进他的库。
+def _adopt_older_ledgers(owner_root: Path, conn: sqlite3.Connection, _first: bool, older: OlderFiles) -> None:
+    for scope_key, db_file in _iter_owner_legacy_gateway_ledgers(owner_root):
         try:
-            Path(f"{db_file}{suffix}").unlink()
-        except FileNotFoundError:  # absent: legacy gateway history sidecar not present
-            pass
-
-
-def switch_owner_gateway_history(owner_root: Path, *, crash_hook=None) -> int:
-    """单写事务切换 owner 网关历史小库：无损搬迁 repairs/coverage/facts -> 打标 -> 提交 -> 删旧库。"""
-    from ..user_space import kept_files
-
-    _register_gw_history_close_hook()
-    owner_root = Path(owner_root)
-    key = str(owner_root)
-    discovered = _iter_owner_legacy_gateway_ledgers(owner_root)
-    snapshots = [(scope_key, db_file, _read_legacy_gateway_ledger_snapshot(db_file)) for scope_key, db_file in discovered]
-    already_marked = False
-    imported = 0
-    with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
-        row = conn.execute(
-            "SELECT value FROM metadata WHERE key=?", (_GATEWAY_HISTORY_SWITCH_META_KEY,),
-        ).fetchone()
-        if row is not None and str(row[0]) == "1":
-            already_marked = True
-        else:
-            for scope_key, _db_file, snap in snapshots:
-                if snap is not None:
-                    imported += _import_legacy_gateway_ledger_into_tx(conn, scope_key, snap)
-            if crash_hook is not None:
-                crash_hook("after_import")
-            conn.execute(
-                "INSERT OR REPLACE INTO metadata(key, value) VALUES (?, '1')",
-                (_GATEWAY_HISTORY_SWITCH_META_KEY,),
-            )
-    _switched_gw_history_owners.add(key)
-    if already_marked:
-        if key not in _reconciled_gw_history_owners:
-            _reconcile_owner_gateway_history(owner_root)
-        return 0
-    _reconciled_gw_history_owners.add(key)
-    if crash_hook is not None:
-        crash_hook("before_unlink")
-    for _scope_key, db_file, _snap in snapshots:
-        _unlink_legacy_gateway_ledger(db_file)
-    return imported
-
-
-def _reconcile_owner_gateway_history(owner_root: Path) -> None:
-    from ..user_space import kept_files
-
-    key = str(owner_root)
-    _reconciled_gw_history_owners.add(key)
-    discovered = _iter_owner_legacy_gateway_ledgers(owner_root)
-    if not discovered:
-        return
-    snapshots = [(scope_key, db_file, _read_legacy_gateway_ledger_snapshot(db_file)) for scope_key, db_file in discovered]
-    with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
-        for scope_key, _db_file, snap in snapshots:
-            if snap is not None:
-                _import_legacy_gateway_ledger_into_tx(conn, scope_key, snap)
-    for _scope_key, db_file, _snap in snapshots:
-        _unlink_legacy_gateway_ledger(db_file)
+            with older.database(db_file, timeout=2.0) as old:
+                snap = None if old is None else _read_older_ledger(old)
+        except sqlite3.DatabaseError as exc:
+            if _is_transient_sqlite_lock_error(exc):
+                raise
+            raise DataCorruptionError(
+                "GATEWAY_HISTORY_REPAIR_MIGRATION_FAILED: preserve original ledger for repair"
+            ) from exc
+        if snap is not None:
+            _import_legacy_gateway_ledger_into_tx(conn, scope_key, snap)
 
 
 def ensure_owner_gateway_history(owner_root: Path, *, for_write: bool = True) -> bool:
     from ..user_space import kept_files
 
-    _register_gw_history_close_hook()
-    key = str(owner_root)
-    if key in _switched_gw_history_owners:
-        if kept_files.is_writable_process() and key not in _reconciled_gw_history_owners:
-            _reconcile_owner_gateway_history(owner_root)
-        return True
-    if is_owner_gateway_history_marked(owner_root):
-        if kept_files.is_writable_process() and key not in _reconciled_gw_history_owners:
-            _reconcile_owner_gateway_history(owner_root)
-        return True
-    if not kept_files.is_writable_process():
-        return False
-    if not for_write and not _iter_owner_legacy_gateway_ledgers(owner_root):
-        return True
-    switch_owner_gateway_history(owner_root)
-    return True
+    return kept_files.adopt_tables(
+        owner_root, _HISTORY_TABLES, for_write=for_write,
+        found=lambda: bool(_iter_owner_legacy_gateway_ledgers(owner_root)),
+        install=partial(_adopt_older_ledgers, owner_root),
+    )
 
 
 def export_gateway_history_for_1208(owner_root: Path, *, target_root: Path | None = None) -> list[Path]:
@@ -417,9 +283,11 @@ def export_gateway_history_for_1208(owner_root: Path, *, target_root: Path | Non
             return []
         scopes = [
             str(sc)
-            for (sc,) in conn.execute(
-                "SELECT DISTINCT conv_scope FROM gateway_history_repairs ORDER BY conv_scope"
-            ).fetchall()
+            for (sc,) in conn.execute(" UNION ".join(
+                f"SELECT conv_scope FROM {table}"
+                for table in ("gateway_history_repairs", "gateway_history_coverage", "gateway_history_facts")
+                if table in tables
+            )).fetchall()
         ]
         by_scope: dict[str, dict] = {}
         for sc in scopes:
@@ -531,12 +399,9 @@ def export_gateway_history_for_1208(owner_root: Path, *, target_root: Path | Non
             ):
                 if tbl in tables:
                     conn.execute(f"DELETE FROM {tbl}")
-            if "metadata" in tables:
-                conn.execute(
-                    "DELETE FROM metadata WHERE key=?", (_GATEWAY_HISTORY_SWITCH_META_KEY,),
-                )
+            if "kept_families" in tables:
+                conn.execute("DELETE FROM kept_families WHERE family=?", (_HISTORY_TABLES,))
         kept_files.close_connections(owner_root, scope="user")
-        _clear_switched_gw_history_owners(owner_root)
     return written
 
 

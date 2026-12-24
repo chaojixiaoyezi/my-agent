@@ -457,8 +457,10 @@ def _child_switch_abort_before_commit(owner_str: str) -> None:
     from contextlib import contextmanager
 
     @contextmanager
-    def crash_before_marker_commit(root: Path, *, scope: str = "gateway", durable: bool = False):
-        with orig_tx(root, scope=scope, durable=durable) as conn:  # type: ignore[arg-type]
+    def crash_before_marker_commit(
+        root: Path, *, scope: str = "gateway", durable: bool = False, wait_ms: int | None = None
+    ):
+        with orig_tx(root, scope=scope, durable=durable, wait_ms=wait_ms) as conn:  # type: ignore[arg-type]
             yield conn
             if conn.execute(
                 "SELECT 1 FROM kept_families WHERE family='idx_sessiontasklist:conversations' AND enabled=1"

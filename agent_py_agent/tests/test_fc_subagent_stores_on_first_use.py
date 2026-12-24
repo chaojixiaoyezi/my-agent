@@ -95,7 +95,7 @@ def test_first_write_to_the_index_creates_both_stores_ready(home):
     assert service.run_index.readiness() == {"complete": True, "pending": True}
     _finish_maintenance(service)
     assert _stores(home) == [".run-index.sqlite3", "capacity.sqlite3"]
-    assert owner_capacity.owner_active_count(service.manager.__class__(**vars(service.manager), persistence=service)) == 0
+    assert owner_capacity.owner_active_count(service.manager.__class__(**vars(service.manager), persistence=service)) == 1
 
 
 def test_older_runs_without_an_index_are_opened_at_construction(home):

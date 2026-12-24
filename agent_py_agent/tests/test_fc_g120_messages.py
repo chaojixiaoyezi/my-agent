@@ -1,4 +1,5 @@
 """合成的同线程历史：记录实际清单调用和 JSONL 读取字节，保留原行、游标及错误。"""
+from contextlib import contextmanager
 from io import BytesIO
 from unittest.mock import call, patch
 
@@ -8,6 +9,20 @@ from agent_py_agent.agent.conversation import history_page, message_cursor, mess
 from agent_py_agent.agent.conversation.models import MessageLogEntry
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
 from agent_py_agent.tests.support.curator_scan_cases import encode_row, observe_reads, settle_files
+
+
+@contextmanager
+def _killed_during_adoption(cutpoint: str):
+    """接手旧存储时死在两处：写完行还没提交，或者已经提交、旧文件还没收走。"""
+    from agent_py_agent.agent.user_space import kept_files
+
+    def killed(*_args, **_kwargs):
+        raise RuntimeError(f"killed_at_{cutpoint}")
+
+    where = (kept_files, "_Adoption") if cutpoint == "after_import" else (kept_files.OlderFiles, "retire")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(*where, killed)
+        yield
 
 
 @pytest.fixture
@@ -115,6 +130,7 @@ def test_single_open_append_creates_no_lock_sidecar_and_bounds_manifest_reads(tm
 @pytest.mark.parametrize("killed_tail", ["half_json", "complete_json_missing_lf"])
 def test_mid_write_killed_tail_recovers_on_next_single_open_append(tmp_path, killed_tail):
     import json
+
     from agent_py_agent.agent.conversation import ConversationStore
 
     store = ConversationStore(tmp_path / "owners" / "providers" / "feishu" / "users" / "ou_1" / "conversations")
@@ -140,6 +156,7 @@ def test_mid_write_killed_tail_recovers_on_next_single_open_append(tmp_path, kil
 def test_cross_process_o_append_preserves_every_line_without_lock_files(tmp_path):
     import subprocess
     import sys
+
     from agent_py_agent.agent.conversation import ConversationStore
 
     conv_root = tmp_path / "owners" / "local" / "main" / "conversations"
@@ -149,6 +166,8 @@ def test_cross_process_o_append_preserves_every_line_without_lock_files(tmp_path
     worker_code = (
         "import sys; from pathlib import Path; "
         "from agent_py_agent.agent.conversation import ConversationStore; "
+        "from agent_py_agent.agent.user_space import kept_files; "
+        "kept_files.declare_writable_process(); "
         "s = ConversationStore(Path(sys.argv[1])); tid = sys.argv[2]; tag = sys.argv[3]; "
         "[s.messages.append({'thread_id': tid, 'role': 'user', 'content': f'{tag}-{i}-' + '字'*80}) for i in range(12)]"
     )
@@ -174,6 +193,7 @@ def test_cross_process_o_append_preserves_every_line_without_lock_files(tmp_path
 def test_owner_message_dedupe_lives_in_runtime_db_without_sidecar_db(tmp_path, owner_rel):
     import sqlite3
     from contextlib import closing
+
     from agent_py_agent.agent.conversation import ConversationStore
 
     owner_root = tmp_path.joinpath(*owner_rel)
@@ -211,6 +231,7 @@ def test_legacy_dedupe_sqlite_switch_recovers_from_mid_write_kill_and_keeps_rota
     import json
     import sqlite3
     from contextlib import closing
+
     from agent_py_agent.agent.conversation import ConversationStore
     from agent_py_agent.agent.user_space import kept_files
 
@@ -256,13 +277,9 @@ def test_legacy_dedupe_sqlite_switch_recovers_from_mid_write_kill_and_keeps_rota
              "b" * 32, "[]", token, None, "rot-1"),
         )
 
-    def simulate_kill(stage: str) -> None:
-        if stage == cutpoint:
-            raise RuntimeError(f"killed_at_{stage}")
-
     kept_files.close_connections()
-    with pytest.raises(RuntimeError, match=f"killed_at_{cutpoint}"):
-        message_scan.switch_owner_message_dedupe(owner_root, crash_hook=simulate_kill)
+    with _killed_during_adoption(cutpoint), pytest.raises(RuntimeError, match=f"killed_at_{cutpoint}"):
+        message_scan.ensure_owner_message_dedupe(owner_root)
     assert legacy_db.exists()
 
     # 模拟强杀重启后的新进程恢复：不丢跨段轮转血统、不重写历史幂等行、旧小库被清理。
@@ -287,6 +304,7 @@ def test_cross_process_append_once_and_revision_cas_without_lock_files(tmp_path)
     import json
     import subprocess
     import sys
+
     from agent_py_agent.agent.conversation import ConversationStore
 
     owner_root = tmp_path / "owners" / "local" / "main"
@@ -352,6 +370,7 @@ def test_gateway_turn_uses_runtime_db_same_tx_zero_new_sidecars_and_bounded_call
     from contextlib import closing
     from pathlib import Path
     from types import SimpleNamespace
+
     from agent_py_agent.agent.conversation import ConversationStore
     from agent_py_agent.agent.gateway_parts import request_context, request_history
     from agent_py_agent.agent.gateway_parts.history_ledger import GatewayHistoryLedger
@@ -473,6 +492,7 @@ def test_gateway_turn_uses_runtime_db_same_tx_zero_new_sidecars_and_bounded_call
 
 def test_crash_after_jsonl_append_before_runtime_db_commit_never_loses_or_duplicates(tmp_path):
     from types import SimpleNamespace
+
     from agent_py_agent.agent.conversation import ConversationStore
     from agent_py_agent.agent.gateway_parts import request_history
     from agent_py_agent.agent.gateway_parts.history_ledger import GatewayHistoryLedger
@@ -532,6 +552,7 @@ def test_gateway_history_repairs_survive_mid_switch_kill_and_export_back_to_1208
     import sys
     from contextlib import closing
     from pathlib import Path
+
     from agent_py_agent.agent.conversation import ConversationStore
     from agent_py_agent.agent.gateway_parts import history_ledger, request_history
     from agent_py_agent.agent.gateway_parts.history_ledger import (
@@ -573,13 +594,9 @@ def test_gateway_history_repairs_survive_mid_switch_kill_and_export_back_to_1208
                     (f"rep-{idx}.json", thread.thread_id, f"req-rep-{idx}", 1, 1000 + idx, json.dumps(payload, ensure_ascii=False)),
                 )
 
-    def simulate_kill(stage: str) -> None:
-        if stage == cutpoint:
-            raise RuntimeError(f"gw_killed_{stage}")
-
     kept_files.close_connections()
-    with pytest.raises(RuntimeError, match=f"gw_killed_{cutpoint}"):
-        history_ledger.switch_owner_gateway_history(owner_root, crash_hook=simulate_kill)
+    with _killed_during_adoption(cutpoint), pytest.raises(RuntimeError, match=f"killed_at_{cutpoint}"):
+        history_ledger.ensure_owner_gateway_history(owner_root)
     assert legacy_ledger_path.exists()
 
     # 重启恢复完成切换：两条 repairs 完整进入 runtime.db，旧 .gateway-history.sqlite3 被移除

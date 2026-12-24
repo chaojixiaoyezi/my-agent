@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import math
 import os
 import sqlite3
@@ -21,6 +22,7 @@ from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from typing import NamedTuple
 
 from ..common.json_io import check_io_deadline, locked_json_path
 from ..common.nofollow_fs import ensure_private_dir
@@ -44,6 +46,8 @@ from ..user_space import kept_files
 from ..user_space.directory_paging import directory_page
 from ..user_space.kept_file_families import resolve_kept_dir_ref
 from .projection_sqlite import close_failed_factory
+
+logger = logging.getLogger(__name__)
 
 _REBUILD_BATCH = 128
 # 展示游标只保留短时查询边界，过期后从首页重新建立。
@@ -697,6 +701,31 @@ def export_session_task_list_projections(
 _ACTIVE_SENT_SESSION_TASK_STATUSES = frozenset({"queued", "accepted"})
 
 
+class _OlderTaskList(NamedTuple):
+    """旧任务列表小库里还有用的部分：代次和续点、列过哪些任务、改动次序、发布位置。"""
+
+    meta: dict[str, str]
+    entries: set[str]
+    changes: list[tuple[str, int]]
+    publications: list[tuple[str, int, int, int, float]]
+
+    @classmethod
+    def read(cls, old: sqlite3.Connection) -> _OlderTaskList:
+        tables = {str(row[0]) for row in old.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+        def rows(table: str, columns: str) -> list:
+            return old.execute(f"SELECT {columns} FROM {table}").fetchall() if table in tables else []
+
+        return cls(
+            {str(key): str(value) for key, value in rows("meta", "key, value")},
+            {str(path) for (path,) in rows("entries", "path")},
+            [(str(path), int(position)) for path, position in rows("task_changes", "path, position")],
+            [(str(path), int(position), int(birth), int(deleted), float(at))
+             for path, position, birth, deleted, at in rows(
+                 "task_list_publications", "path, position, birth, deleted, published_at")],
+        )
+
+
 class SessionListIndex:
     """每次查询内存与正文读取有界，SQLite只作检索；删除索引不会删除或改变业务记录。"""
 
@@ -717,38 +746,16 @@ class SessionListIndex:
             return "sessiontasklist"
         return None
 
-    def _unlink_legacy_projection_files(self) -> None:
-        retire_idle_runtime_connections(self.path)
-        for ext in _RT_LEGACY_SIDECAR_EXTS:
-            candidate = Path(str(self.path) + ext)
-            if os.path.lexists(candidate):
-                try:
-                    os.unlink(candidate)
-                except FileNotFoundError:  # absent: 并发已清掉旧列表小库或旁文件时无需重复删除
-                    pass
-
-    def _rt_enabled_key(self) -> str:
-        assert self._rt_info is not None
-        return f"user:{self._rt_info.owner_root}:{self._rt_info.marker_family}"
+    def _has_older_list(self) -> bool:
+        return any(os.path.lexists(f"{self.path}{ext}") for ext in _RT_LEGACY_SIDECAR_EXTS)
 
     def _rt_active(self, *, write: bool = False) -> bool:
         t = self._rt_info
-        if t is None:
+        if t is None or (not write and not os.path.isdir(t.owner_root)):
             return False
-        cache_key = self._rt_enabled_key()
-        if cache_key in kept_files._ENABLED_FAMILIES:
-            return True
-        if not write and not os.path.isdir(t.owner_root):
-            return False
-        db_path = t.owner_root / "runtime.db"
-        if db_path.is_file() and kept_files.is_name_marked(t.owner_root, t.marker_family):
-            if kept_files.is_writable_process():
-                self._unlink_legacy_projection_files()
-            return True
-        if not kept_files.is_writable_process():
-            return False
-        self._switch_to_runtime_db()
-        return True
+        return kept_files.adopt_tables(
+            t.owner_root, t.marker_family, found=self._has_older_list, install=self._adopt_older_list,
+        )
 
     def _rt_kept_dir_stamp(self, conn: sqlite3.Connection) -> str:
         assert self._rt_info is not None
@@ -938,168 +945,140 @@ class SessionListIndex:
             )
         self._rt_put_meta(conn, "task_change_position", position)
 
-    def _switch_to_runtime_db(self) -> None:
+    # LLM: 名单、目录代次和索引行都在同一个写事务里取，中途新来的会话不会漏在外面却记成"已经齐了"。
+    # 函数用途: 第一次用到时从会话记录建好列表索引；任务列表还要接上旧小库里的发布位置，外面拿着的续点才能接着用。
+    def _adopt_older_list(self, conn: sqlite3.Connection, first: bool, older: kept_files.OlderFiles) -> None:
         t = self._rt_info
         assert t is not None
-        had_legacy_db = False
-        old_meta: dict[str, str] = {}
-        old_entries: set[str] = set()
-        old_changes: list[tuple[str, int]] = []
-        old_pubs: list[tuple[str, int, int, int, float]] = []
-        pre_disk_stamp = _disk_only_stamp(self.root) if t.index_kind == "sessiontasklist" else "missing"
+        retire_idle_runtime_connections(self.path)
+        if not first or t.index_kind != "sessiontasklist":
+            older.drop_database(self.path)
+        if not first:
+            return
+        known: _OlderTaskList | None = None
+        pre_disk_stamp = "missing"
+        if t.index_kind == "sessiontasklist":
+            pre_disk_stamp = _disk_only_stamp(self.root)
+            try:
+                with older.database(self.path) as old:
+                    known = None if old is None else _OlderTaskList.read(old)
+            except sqlite3.DatabaseError as exc:  # keep: 旧列表库读不出来就只从会话记录重建，外面拿着的续点作废
+                logger.warning("SESSION_TASK_LIST_OLDER_INDEX_SKIPPED path=%s error=%s", self.path, exc)
+        old_meta, old_entries, old_changes, old_pubs = known or _OlderTaskList({}, set(), [], [])
 
-        if t.index_kind == "sessiontasklist" and self.path.is_file():
-            with closing(sqlite3.connect(self.path)) as old_conn:
-                tables = {
-                    str(r[0])
-                    for r in old_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-                }
-                had_legacy_db = True
-                if "meta" in tables:
-                    old_meta = {
-                        str(k): str(v) for k, v in old_conn.execute("SELECT key, value FROM meta").fetchall()
-                    }
-                if "entries" in tables:
-                    old_entries = {str(r[0]) for r in old_conn.execute("SELECT path FROM entries").fetchall()}
-                if "task_changes" in tables:
-                    old_changes = [
-                        (str(r[0]), int(r[1]))
-                        for r in old_conn.execute("SELECT path, position FROM task_changes ORDER BY position").fetchall()
-                    ]
-                if "task_list_publications" in tables:
-                    old_pubs = [
-                        (str(r[0]), int(r[1]), int(r[2]), int(r[3]), float(r[4]))
-                        for r in old_conn.execute(
-                            "SELECT path, position, birth, deleted, published_at FROM task_list_publications"
-                        ).fetchall()
-                    ]
-
-        # 先确保底层 kept_files 文件家族已完成导入，随后在同一 runtime.db 事务内完成索引表切换与标记。
         kept_files.active_dir(self.root)
         names = list(kept_files.listing(self.root, "*.json"))
         names_set = set(names)
+        conn.execute(
+            "DELETE FROM conv_list_meta WHERE index_kind=? AND conv_scope=?",
+            (t.index_kind, t.conv_scope),
+        )
+        conn.execute(f"DELETE FROM {t.item_table} WHERE conv_scope=?", (t.conv_scope,))
+        if t.index_kind == "sessiontasklist":
+            for tbl in (
+                "sessiontasklist_artifact_refs",
+                "sessiontasklist_artifact_errors",
+                "sessiontasklist_changes",
+                "sessiontasklist_publications",
+                "sessiontasklist_sent_sources",
+            ):
+                conn.execute(f"DELETE FROM {tbl} WHERE conv_scope=?", (t.conv_scope,))
+        elif t.index_kind == "learningpending":
+            conn.execute("DELETE FROM learningpending_references WHERE conv_scope=?", (t.conv_scope,))
 
-        with kept_files.transaction(t.owner_root, scope="user", durable=True) as conn:
-            if not kept_files._query_family_enabled_in_db(conn, t.marker_family, "user"):
+        generation = max(1, int(old_meta.get("generation") or 1))
+        revision = max(1, int(old_meta.get("revision") or 1))
+        for name in names:
+            self._rt_record(conn, self.root / name, generation)
+
+        current_dir = self._rt_kept_dir_stamp(conn)
+        page_epoch = old_meta.get("page_epoch") or uuid.uuid4().hex
+        self._rt_put_meta(conn, "directory", current_dir)
+        self._rt_put_meta(conn, "directory_cursor", "{}")
+        self._rt_put_meta(conn, "offset", len(names))
+        self._rt_put_meta(conn, "complete", 1)
+        self._rt_put_meta(conn, "generation", generation)
+        self._rt_put_meta(conn, "revision", revision)
+        self._rt_put_meta(conn, "page_epoch", page_epoch)
+        self._rt_put_meta(conn, "pass_dirty_stamp", "missing")
+        self._rt_put_meta(conn, "publish_dirty_ack", "missing")
+
+        if t.index_kind == "threadlist":
+            self._rt_put_meta(conn, "pass_dirty", 0)
+            self._rt_put_meta(conn, "passes_completed", 1)
+        elif t.index_kind == "learningpending":
+            self._rt_put_meta(conn, "references_schema", 2)
+            self._rt_put_meta(conn, "reference_probe_after", "")
+        elif t.index_kind == "sessiontasklist":
+            for path_rel, pos, birth, deleted, pub_at in old_pubs:
                 conn.execute(
-                    "DELETE FROM conv_list_meta WHERE index_kind=? AND conv_scope=?",
-                    (t.index_kind, t.conv_scope),
+                    "INSERT OR REPLACE INTO sessiontasklist_publications"
+                    "(conv_scope, path, position, birth, deleted, published_at) VALUES (?,?,?,?,?,?)",
+                    (t.conv_scope, path_rel, pos, birth, deleted, pub_at),
                 )
-                conn.execute(f"DELETE FROM {t.item_table} WHERE conv_scope=?", (t.conv_scope,))
-                if t.index_kind == "sessiontasklist":
-                    for tbl in (
-                        "sessiontasklist_artifact_refs",
-                        "sessiontasklist_artifact_errors",
-                        "sessiontasklist_changes",
-                        "sessiontasklist_publications",
-                        "sessiontasklist_sent_sources",
-                    ):
-                        conn.execute(f"DELETE FROM {tbl} WHERE conv_scope=?", (t.conv_scope,))
-                elif t.index_kind == "learningpending":
-                    conn.execute("DELETE FROM learningpending_references WHERE conv_scope=?", (t.conv_scope,))
-
-                generation = max(1, int(old_meta.get("generation") or 1))
-                revision = max(1, int(old_meta.get("revision") or 1))
-                for name in names:
-                    self._rt_record(conn, self.root / name, generation)
-
-                current_dir = self._rt_kept_dir_stamp(conn)
-                page_epoch = old_meta.get("page_epoch") or uuid.uuid4().hex
-                self._rt_put_meta(conn, "directory", current_dir)
-                self._rt_put_meta(conn, "directory_cursor", "{}")
-                self._rt_put_meta(conn, "offset", len(names))
-                self._rt_put_meta(conn, "complete", 1)
-                self._rt_put_meta(conn, "generation", generation)
-                self._rt_put_meta(conn, "revision", revision)
-                self._rt_put_meta(conn, "page_epoch", page_epoch)
-                self._rt_put_meta(conn, "pass_dirty_stamp", "missing")
-                self._rt_put_meta(conn, "publish_dirty_ack", "missing")
-
-                if t.index_kind == "threadlist":
-                    self._rt_put_meta(conn, "pass_dirty", 0)
-                    self._rt_put_meta(conn, "passes_completed", 1)
-                elif t.index_kind == "learningpending":
-                    self._rt_put_meta(conn, "references_schema", 2)
-                    self._rt_put_meta(conn, "reference_probe_after", "")
-                elif t.index_kind == "sessiontasklist":
-                    for path_rel, pos, birth, deleted, pub_at in old_pubs:
-                        conn.execute(
-                            "INSERT OR REPLACE INTO sessiontasklist_publications"
-                            "(conv_scope, path, position, birth, deleted, published_at) VALUES (?,?,?,?,?,?)",
-                            (t.conv_scope, path_rel, pos, birth, deleted, pub_at),
-                        )
-                    for path_rel, pos in old_changes:
-                        if path_rel in names_set:
-                            conn.execute(
-                                "INSERT OR REPLACE INTO sessiontasklist_changes(conv_scope, path, position) VALUES (?,?,?)",
-                                (t.conv_scope, path_rel, pos),
-                            )
-                    max_pos = max(
-                        [
-                            int(old_meta.get("task_change_position") or 0),
-                            *(pos for _, pos in old_changes),
-                            *(pos for _, pos, _, _, _ in old_pubs),
-                        ]
+            for path_rel, pos in old_changes:
+                if path_rel in names_set:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO sessiontasklist_changes(conv_scope, path, position) VALUES (?,?,?)",
+                        (t.conv_scope, path_rel, pos),
                     )
-                    self._rt_put_meta(conn, "task_change_position", max_pos)
-                    caught_up = (
-                        had_legacy_db
-                        and old_meta.get("complete") == "1"
-                        and old_entries == names_set
-                        and (pre_disk_stamp == "missing" or old_meta.get("directory") == pre_disk_stamp)
+            max_pos = max(
+                [
+                    int(old_meta.get("task_change_position") or 0),
+                    *(pos for _, pos in old_changes),
+                    *(pos for _, pos, _, _, _ in old_pubs),
+                ]
+            )
+            self._rt_put_meta(conn, "task_change_position", max_pos)
+            caught_up = (
+                known is not None
+                and old_meta.get("complete") == "1"
+                and old_entries == names_set
+                and (pre_disk_stamp == "missing" or old_meta.get("directory") == pre_disk_stamp)
+            )
+            if known is not None and old_entries != names_set:
+                now_ts = time.time()
+                for missing_old in sorted(old_entries - names_set):
+                    max_pos += 1
+                    conn.execute(
+                        "INSERT INTO sessiontasklist_publications"
+                        "(conv_scope, path, position, birth, deleted, published_at) VALUES (?,?,?,?,?,?) "
+                        "ON CONFLICT(conv_scope, path) DO UPDATE SET "
+                        "position=excluded.position, deleted=1, published_at=excluded.published_at",
+                        (t.conv_scope, missing_old, max_pos, 0, 1, now_ts),
                     )
-                    if had_legacy_db and old_entries != names_set:
-                        now_ts = time.time()
-                        for missing_old in sorted(old_entries - names_set):
-                            max_pos += 1
-                            conn.execute(
-                                "INSERT INTO sessiontasklist_publications"
-                                "(conv_scope, path, position, birth, deleted, published_at) VALUES (?,?,?,?,?,?) "
-                                "ON CONFLICT(conv_scope, path) DO UPDATE SET "
-                                "position=excluded.position, deleted=1, published_at=excluded.published_at",
-                                (t.conv_scope, missing_old, max_pos, 0, 1, now_ts),
-                            )
-                            conn.execute(
-                                "DELETE FROM sessiontasklist_changes WHERE conv_scope=? AND path=?",
-                                (t.conv_scope, missing_old),
-                            )
-                        for added_new in sorted(names_set - old_entries):
-                            max_pos += 1
-                            conn.execute(
-                                "INSERT INTO sessiontasklist_publications"
-                                "(conv_scope, path, position, birth, deleted, published_at) VALUES (?,?,?,?,?,?) "
-                                "ON CONFLICT(conv_scope, path) DO UPDATE SET "
-                                "position=excluded.position, birth=0, deleted=0, published_at=excluded.published_at",
-                                (t.conv_scope, added_new, max_pos, 0, 0, now_ts),
-                            )
-                            conn.execute(
-                                "INSERT OR REPLACE INTO sessiontasklist_changes(conv_scope, path, position) VALUES (?,?,?)",
-                                (t.conv_scope, added_new, max_pos),
-                            )
-                        self._rt_put_meta(conn, "task_change_position", max_pos)
-                        self._rt_put_meta(conn, "page_epoch", uuid.uuid4().hex)
-                    change_epoch = (
-                        old_meta["task_change_epoch"]
-                        if (
-                            caught_up
-                            and old_meta.get("task_change_epoch")
-                            and old_meta.get("task_change_source") == old_meta.get("directory")
-                        )
-                        else uuid.uuid4().hex
+                    conn.execute(
+                        "DELETE FROM sessiontasklist_changes WHERE conv_scope=? AND path=?",
+                        (t.conv_scope, missing_old),
                     )
-                    self._rt_put_meta(conn, "task_change_epoch", change_epoch)
-                    self._rt_put_meta(conn, "task_change_source", current_dir)
-                    self._rt_put_meta(conn, "sent_active_directory", current_dir)
-                    self._rt_put_meta(conn, "artifact_backfill_complete", 1)
-
-                conn.execute(
-                    "INSERT INTO kept_families(family, enabled, changes) VALUES (?, 1, 1) "
-                    "ON CONFLICT(family) DO UPDATE SET enabled=1, changes=kept_families.changes + 1",
-                    (t.marker_family,),
+                for added_new in sorted(names_set - old_entries):
+                    max_pos += 1
+                    conn.execute(
+                        "INSERT INTO sessiontasklist_publications"
+                        "(conv_scope, path, position, birth, deleted, published_at) VALUES (?,?,?,?,?,?) "
+                        "ON CONFLICT(conv_scope, path) DO UPDATE SET "
+                        "position=excluded.position, birth=0, deleted=0, published_at=excluded.published_at",
+                        (t.conv_scope, added_new, max_pos, 0, 0, now_ts),
+                    )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO sessiontasklist_changes(conv_scope, path, position) VALUES (?,?,?)",
+                        (t.conv_scope, added_new, max_pos),
+                    )
+                self._rt_put_meta(conn, "task_change_position", max_pos)
+                self._rt_put_meta(conn, "page_epoch", uuid.uuid4().hex)
+            change_epoch = (
+                old_meta["task_change_epoch"]
+                if (
+                    caught_up
+                    and old_meta.get("task_change_epoch")
+                    and old_meta.get("task_change_source") == old_meta.get("directory")
                 )
-
-        kept_files._ENABLED_FAMILIES.add(self._rt_enabled_key())
-        self._unlink_legacy_projection_files()
+                else uuid.uuid4().hex
+            )
+            self._rt_put_meta(conn, "task_change_epoch", change_epoch)
+            self._rt_put_meta(conn, "task_change_source", current_dir)
+            self._rt_put_meta(conn, "sent_active_directory", current_dir)
+            self._rt_put_meta(conn, "artifact_backfill_complete", 1)
 
     def _rt_publish(self, path: Path, *, source_before: str | None = None) -> None:
         t = self._rt_info

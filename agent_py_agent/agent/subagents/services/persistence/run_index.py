@@ -461,7 +461,7 @@ class SubagentRunIndex:
         try:
             with os.scandir(self.workspace) as entries:
                 sampled = list(islice((entry for entry in entries if entry.name not in WORKSPACE_STORE_FILES), 8))
-        except FileNotFoundError:  # absent: 项目还没有子代理目录。
+        except FileNotFoundError:  # absent: 这个项目还没派过子代理，连目录都没有
             return False
         return len(sampled) == 8 or any(entry.is_dir(follow_symlinks=False) or entry.is_symlink() for entry in sampled)
 
