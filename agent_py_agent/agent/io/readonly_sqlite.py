@@ -478,7 +478,6 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                                stable_wal_snapshot: bool = False, readonly_shm: bool = False, busy_wait: bool = False):
     from ..runtime_db.recovery_guard import (
         RuntimeDatabaseDeferred,
-        begin_sqlite_borrow,
         classify_sqlite_operational_error,
         current_sqlite_wakeup,
         guarded_runtime_connect,
@@ -503,7 +502,6 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
     capacity_deadline = now + min(native_timeout, SQLITE_POOLED_CAPACITY_WAIT_SECONDS) if blocking else now
     if deadline is not None:
         capacity_deadline = min(capacity_deadline, deadline)
-    begin_sqlite_borrow(path)
     mode_key = (require_private_directory, stable_wal_snapshot)
     posix = not _windows_sqlite_platform()
     directory_capacity = None

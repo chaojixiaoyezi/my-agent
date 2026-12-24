@@ -75,6 +75,8 @@ class _TrackedSQLiteCursor(sqlite3.Cursor):
 # 类用途: 记录连接创建的游标，确保下一次借用之前没有未结束语句。
 class TrackedSQLiteConnection(sqlite3.Connection):
     _lease_error: BaseException | None = None
+    # 停放的连接借出前要核对库头；主文件的大小和时间和上次核对过时一样，就不用再读。
+    _header_seen: tuple[int, int, int] | None = None
 
     # LLM: 继承标准库原构造接口，不引入可变服务参数；首次使用才创建弱集合，不另开连接/事务。
     # 函数用途: 为已打开的物理连接初始化一次语句跟踪状态。

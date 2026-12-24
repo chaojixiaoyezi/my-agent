@@ -16,18 +16,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
 
+from ..common.cache_freshness import cache_entry_trustworthy
 from ..runtime_db.recovery_guard import (
     RUNTIME_PARKED_TAG,
     RuntimeDatabaseDeferred,
-    begin_sqlite_borrow,
     checkout_parked_runtime_connection,
     close_runtime_connection,
     connect_projection_reader,
     current_sqlite_wakeup,
+    database_file,
     discard_projection_reader,
     file_identity_this_wakeup,
     guarded_runtime_connect,
-    long_sqlite_request,
     mark_runtime_connection_idle,
     mark_runtime_connection_shareable,
     offer_runtime_connection_cache,
@@ -560,7 +560,7 @@ _LANE_READ_SCOPE: ContextVar[_ConnectionScope | None] = ContextVar("sqlite_lane_
 @contextmanager
 def sqlite_request_scope():
     if os.name == "posix":
-        with long_sqlite_request(), sqlite_connection_reuse():
+        with sqlite_connection_reuse():
             yield
     else:
         yield
@@ -791,7 +791,6 @@ def scoped_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3
     S3-11b：prepare(conn) 放每次借用的工作（按本次期限的 busy_timeout、读事务、按次的安装核对）。工厂只做固定设置，
     复用的连接也照样经过 prepare，等价于每次新开；prepare 失败时这条连接按借用失败退役，不会被缓存或停放。
     """
-    begin_sqlite_borrow(path)
     recovery_pending = runtime_db_recovery_pending(path)
     recovery_clear = not recovery_pending
     if (not read_only and recovery_pending and runtime_db_corruption_recovery_pending(path)
@@ -862,7 +861,7 @@ def _shared_connector(path: Path, read_only: bool, tag, connect: Callable[[], sq
     def shared_connect() -> sqlite3.Connection:
         conn = checkout_parked_runtime_connection(key, renew=park_new)
         if conn is not None:
-            if _parked_header_intact(path, near=getattr(conn, "_header_fd_near", None)):
+            if _parked_header_intact(conn, path, near=getattr(conn, "_header_fd_near", None)):
                 return conn
             suppress_close_checkpoint(conn)
             close_runtime_connection(conn)
@@ -885,29 +884,33 @@ def _shared_connector(path: Path, read_only: bool, tag, connect: Callable[[], sq
 #   POSIX 借已借出连接自己的库 FD 读（不能另开关库 FD，会释放同进程 SQLite 的记录锁），Windows 直接读。读不到头、
 #   文件不对都按不完好处理，调用方改走会重新探头的新开路径。
 # 函数用途: 判断一条刚借出的停放连接背后的库文件仍是 SQLite 格式。
-def _parked_header_intact(path: Path, *, near: int | None = None) -> bool:
+def _parked_header_intact(conn: TrackedSQLiteConnection, path: Path, *, near: int | None = None) -> bool:
     from .sqlite_probe import _opened_sqlite_header
 
     wakeup, seen = current_sqlite_wakeup(), ("header", path)
     if wakeup is not None and seen in wakeup.checked:
         return True
-    try:
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            return False
-        if not info.st_size:
-            return True
-        if os.name == 'nt':
-            with path.open('rb') as reader:
-                header = reader.read(16)
-        else:
-            header = _opened_sqlite_header(path, near=near)
-    except OSError:
+    info = database_file(path)
+    if info is None or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         return False
-    intact = header[:16] == b'SQLite format 3\0'
-    if intact and wakeup is not None:
+    # WAL 库的主文件只在合并日志时才写：大小、时间和上次核对过时一样，而且那时已经放稳，库头就还是那一个。
+    written = info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    if info.st_size and conn._header_seen != written:
+        try:
+            if os.name == 'nt':
+                with path.open('rb') as reader:
+                    header = reader.read(16)
+            else:
+                header = _opened_sqlite_header(path, near=near, info=info)
+        except OSError:  # keep: 读不到库头就当作坏了，关掉这条连接走新开，新开会再核对一遍并报出真正的错误
+            return False
+        if header[:16] != b'SQLite format 3\0':
+            return False
+        if cache_entry_trustworthy(max(info.st_mtime_ns, info.st_ctime_ns)):
+            conn._header_seen = written
+    if wakeup is not None:
         wakeup.checked.add(seen)
-    return intact
+    return True
 
 
 # LLM: T4-10/T4-11：借用方判定本次借用失败（prepare 失败、借用后发现库已被替换）时调用。可跟踪连接记一次租期错误：
@@ -1150,8 +1153,6 @@ def scoped_guarded_connection(path: Path, read_only: bool, connect: Callable[[],
                               _recovery_checked: bool = False, scope_tag=None,
                               verified_identity: tuple[int, int] | None = None) -> Iterator[sqlite3.Connection]:
     """为已有代次门的工厂选择原请求缓存、短连接和结构错误清理；shared 与 prepare 见 scoped_connection（S3-11a/b）。"""
-    if not _recovery_checked:
-        begin_sqlite_borrow(path)
     if not _recovery_checked and runtime_db_recovery_pending(path) and not runtime_db_exclusive_owned(path):
         retire_idle_runtime_connections(path)
         raise RuntimeDatabaseDeferred("recovery_pending")

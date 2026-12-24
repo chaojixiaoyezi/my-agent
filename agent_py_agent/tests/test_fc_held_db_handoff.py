@@ -63,17 +63,21 @@ def test_register_between_retirement_live_and_opening_observations(database, mon
         assert database not in guard._PARKED_EPOCHS
 
 
-def test_long_request_rechecks_external_intent_at_next_borrow(database):
-    from agent_py_agent.agent.io.sqlite_scope import sqlite_request_scope
+def test_long_request_rechecks_external_intent_after_each_wait(database):
+    from agent_py_agent.agent.io.sqlite_scope import (
+        release_idle_scope_connections,
+        sqlite_request_scope,
+    )
 
     with sqlite_request_scope():
         with reader.readonly_sqlite_connection(database) as active:
             conn = active._target
             database.with_name(database.name + ".recovery-intent.json").touch(mode=0o600)
             assert active.execute("PRAGMA user_version").fetchone() == (7,)
+        release_idle_scope_connections()  # 等模型、等工具之前都要走这里
         with pytest.raises(reader.ProjectionReadUnavailableError) as failure:
             with reader.readonly_sqlite_connection(database):
-                pytest.fail("长请求内的下一次借用漏查外进程意图")
+                pytest.fail("长请求等完回来的下一次借用漏查外进程意图")
         assert failure.value.reason == "recovery_pending"
         assert physical_sqlite_close_confirmed(conn)
 
@@ -140,12 +144,16 @@ def test_long_request_write_pool_after_external_intent(database):
     from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
         private_projection_connection,
     )
-    from agent_py_agent.agent.io.sqlite_scope import sqlite_request_scope
+    from agent_py_agent.agent.io.sqlite_scope import (
+        release_idle_scope_connections,
+        sqlite_request_scope,
+    )
 
     with sqlite_request_scope():
         with private_projection_connection(database) as writer:
             assert writer.execute("PRAGMA user_version").fetchone() == (7,)
         database.with_name(database.name + ".recovery-intent.json").write_text("{}")
+        release_idle_scope_connections()  # 等模型、等工具之前都要走这里
         with pytest.raises(guard.RuntimeDatabaseRecoveryRequired, match="connection_generation_conflict"):
             with private_projection_connection(database):
                 pytest.fail("写池借用时必须重查外进程的意图")

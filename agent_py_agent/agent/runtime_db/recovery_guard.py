@@ -15,9 +15,9 @@ from contextlib import AbstractContextManager as ContextManager
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal, NamedTuple, TypeVar
 
-from ..common import json_io, step_looks
+from ..common import cache_freshness, json_io, step_looks
 from ..common.nofollow_fs import NoFollowPathError
 from ..io.sqlite_gauges import GaugeFeed
 from ..observability import health_metrics
@@ -25,13 +25,13 @@ from ..observability import health_metrics
 _STAT_BY_DIR_FD = os.stat in os.supports_dir_fd
 
 T = TypeVar("T")
+#: 旁边有这个名字的文件，说明有人发现库里有坏页，要求下次打开前先抢救。
+SALVAGE_REQUEST_SUFFIX = ".salvage-request"
 _EXCLUSIVE = ContextVar("runtime_database_exclusive", default=None)
 
 
 class _ThreadConnections(threading.local):
-    intent_samples: dict[Path, object] | None = None
-    wakeup: object | None = None
-    long_request = False
+    wakeup: SqliteWakeup | None = None
 
 
 _CONNECTIONS = _ThreadConnections()
@@ -40,6 +40,8 @@ _INTENT_REVISION = object()
 _HELD_CONNECTIONS = {}
 # 与实际登记同锁增减，最后一次确认物理关闭时摘掉，不能为单库清退遍历所有用户。
 _HELD_PATH_COUNTS: Counter[Path] = Counter()
+# 本进程还开着连接的库：上次逐个看过旁边那几个名字时，文件夹的时间和代次锁是哪一个（见 _glance）。跟着最后一条连接一起摘掉。
+_QUIET_FOLDERS: dict[Path, tuple[tuple, tuple[int, int]]] = {}
 _HELD_FEED = GaugeFeed()
 _HELD_LOCK = threading.Lock()
 # 本进程正被某个线程独占的库 -> (进程号, 线程)：代次锁 EX 或换库门。代次锁只排除取了 SH 的连接，不取 SH 的短连接在
@@ -124,15 +126,13 @@ def _after_fork():
     global _HELD_FEED, _HELD_LOCK, _PARKED, _PARKED_BY_PATH, _PARKED_PATH_COUNTS
     global _PARKED_LRU, _PARKED_LOCK, _UNCLOSED_PARKED, _UNCLOSED_RETIREMENT_CURSOR
     global _EXCLUSIVE_PATHS, _UNGATED_OPENINGS, _READER_USERS, _OPENING_READERS
-    global _HELD_PATH_COUNTS, _PARKED_EPOCHS
+    global _HELD_PATH_COUNTS, _PARKED_EPOCHS, _QUIET_FOLDERS
     _HELD_LOCK = threading.Lock()
-    _HELD_PATH_COUNTS, _PARKED_EPOCHS = Counter(), {}
+    _HELD_PATH_COUNTS, _PARKED_EPOCHS, _QUIET_FOLDERS = Counter(), {}, {}
     _HELD_FEED = GaugeFeed()
     _EXCLUSIVE_PATHS, _UNGATED_OPENINGS, _READER_USERS = {}, Counter(), Counter()
     _OPENING_READERS = Counter()
-    _CONNECTIONS.intent_samples = None
     _CONNECTIONS.wakeup = None
-    _CONNECTIONS.long_request = False
     _INHERITED_PARKED.extend((_PARKED, _UNCLOSED_PARKED))
     _PARKED, _PARKED_LRU, _UNCLOSED_PARKED = OrderedDict(), OrderedDict(), []
     _PARKED_BY_PATH, _PARKED_PATH_COUNTS = {}, {}
@@ -431,21 +431,38 @@ def _intent_path(path):
     return _path(path).with_name(Path(path).name + ".recovery-intent.json")
 
 
+class DatabaseGlance(NamedTuple):
+    """一个库此刻的样子：库文件（没有是 None）、代次锁是哪一个、旁边有没有人要求恢复（intent）、要求抢救（salvage）。"""
+
+    file: os.stat_result | None
+    lock: tuple[int, int] | None
+    intent: bool
+    salvage: bool
+
+    @property
+    def facts(self) -> tuple[tuple[int, int], tuple[int, int]] | None:
+        """停放连接认的身份：库文件和代次锁。库文件变成链接、多了第二个名字，都当作换了库。"""
+        info = self.file
+        if info is None or self.lock is None or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return None
+        return (info.st_dev, info.st_ino), self.lock
+
+
 class SqliteWakeup:
     """一次唤醒（一次请求、车道一拍、一步）。这期间同一个库文件只看一眼，再看就用这一眼的结果：
 
-    checked 是核对过没被换掉、文件头完好的库；identities 是库文件和代次锁的身份；stamps 是库文件和日志的大小、时间。
+    checked 是核对过没被换掉、文件头完好的库；glances 是库文件和它旁边那几个名字；stamps 是库文件和日志的大小、时间。
     等模型、等工具之前全部忘掉，等回来重新看。普通小文件的那一份在 common/step_looks，同时开始、同时忘掉。
     """
 
-    __slots__ = ("checked", "identities", "stamps")
+    __slots__ = ("checked", "glances", "stamps")
 
     def __init__(self):
-        self.checked, self.identities, self.stamps = set(), {}, {}
+        self.checked, self.glances, self.stamps = set(), {}, {}
 
     def forget(self):
         self.checked.clear()
-        self.identities.clear()
+        self.glances.clear()
         self.stamps.clear()
         step_looks.forget_all()
 
@@ -453,18 +470,15 @@ class SqliteWakeup:
 @contextmanager
 def sqlite_wakeup(enabled=True):
     """同一线程的一次请求、车道拍或步骤共享无意图的观测。嵌套不延长寿命。"""
-    previous = _CONNECTIONS.intent_samples
-    if os.name != "posix" or (enabled and previous is not None):
+    outer = _CONNECTIONS.wakeup
+    if os.name != "posix" or (enabled and outer is not None):
         yield
         return
-    outer = _CONNECTIONS.wakeup
-    _CONNECTIONS.intent_samples = {} if enabled else None
     _CONNECTIONS.wakeup = SqliteWakeup() if enabled else None
     try:
         with step_looks.one_step(enabled):
             yield
     finally:
-        _CONNECTIONS.intent_samples = previous
         _CONNECTIONS.wakeup = outer
 
 
@@ -472,34 +486,88 @@ def current_sqlite_wakeup():
     return _CONNECTIONS.wakeup
 
 
-@contextmanager
-def long_sqlite_request():
-    previous = _CONNECTIONS.long_request
-    _CONNECTIONS.long_request = True
+# LLM: 借一条停放的连接之前要知道四件事：库文件是不是原来那个，代次锁是不是原来那个，有没有人要求恢复，有没有人要求抢救。
+#   后三件都是同一个文件夹里的名字：新建、删掉、换掉任何一个名字，文件夹的时间一定变。所以先看文件夹；时间和上次逐个看过时一样、
+#   而且那时已经放稳（超过文件系统时间刻度，见 cache_freshness），就沿用上次的结论，不再一个个看。库文件自己每次都看，
+#   它变成链接、多出第二个名字，文件夹看不出来。
+# 函数用途: 看一个库一眼，把结果留给同一步里的下一次。
+def _glance(path: Path) -> DatabaseGlance:
+    revision = _INTENT_REVISION
+    glance = _look_at_database(path)
+    if _CONNECTIONS.wakeup is not None and _EXCLUSIVE.get() is None:
+        _CONNECTIONS.wakeup.glances[path] = (revision, glance)
+    return glance
+
+
+# 函数用途: 这一步里已经看过的那一眼；没看过，或者本进程之后发表、清掉过恢复意图，返回 None。
+def _seen_glance(path: Path) -> DatabaseGlance | None:
+    if _CONNECTIONS.wakeup is None or _EXCLUSIVE.get() is not None:
+        return None
+    seen = _CONNECTIONS.wakeup.glances.get(path)
+    return seen[1] if seen is not None and seen[0] is _INTENT_REVISION else None
+
+
+# LLM: 只沿用“一切正常”的结论。有人要求恢复或抢救、库或代次锁还不在，都可能就在这一步里变好，每次重新看。
+# 函数用途: 这个库文件和代次锁的身份，供停放的连接借出、归还时核对；不再是普通单链接文件返回 None。
+def database_facts(path) -> tuple[tuple[int, int], tuple[int, int]] | None:
+    path = _path(path)
+    seen = _seen_glance(path)
+    return seen.facts if seen is not None and seen.facts is not None else _glance(path).facts
+
+
+# 函数用途: 是否有人在库旁边留了话，要求下次打开前先抢救坏页。
+def runtime_db_salvage_requested(path) -> bool:
+    path = _path(path)
+    seen = _seen_glance(path)
+    return (_glance(path) if seen is None or seen.salvage else seen).salvage
+
+
+# 函数用途: 这个库的主文件此刻的元数据；这一步里看过就不再看。
+def database_file(path) -> os.stat_result | None:
+    path = _path(path)
+    seen = _seen_glance(path)
+    return seen.file if seen is not None and seen.file is not None else _glance(path).file
+
+
+def _look_at_database(path: Path) -> DatabaseGlance:
     try:
-        yield
-    finally:
-        _CONNECTIONS.long_request = previous
+        folder = os.stat(path.parent)
+    except OSError:  # keep: 文件夹看不到时下面逐个看，真正的错误由打开库的那一步报出来
+        folder = None
+    file = _lstat_or_none(path)
+    if folder is not None:
+        stamp = folder.st_dev, folder.st_ino, folder.st_mtime_ns, folder.st_ctime_ns
+        quiet = _QUIET_FOLDERS.get(path)
+        if quiet is not None and quiet[0] == stamp:
+            return DatabaseGlance(file, quiet[1], intent=False, salvage=False)
+    guard = _lstat_or_none(path.with_name(path.name + ".generation.lock"))
+    lock = None if guard is None else (guard.st_dev, guard.st_ino)
+    intent, salvage = os.path.lexists(_intent_path(path)), os.path.lexists(f"{path}{SALVAGE_REQUEST_SUFFIX}")
+    if (folder is not None and lock is not None and not intent and not salvage and path in _HELD_PATH_COUNTS
+            and cache_freshness.cache_entry_trustworthy(max(folder.st_mtime_ns, folder.st_ctime_ns))):
+        _QUIET_FOLDERS[path] = (stamp, lock)
+    return DatabaseGlance(file, lock, intent=intent, salvage=salvage)
 
 
-def begin_sqlite_borrow(path):
-    # 长请求可能经历模型等待。既有事务不打断，但新租期不能沿用等待前的无意图结论。
-    if _CONNECTIONS.long_request and _CONNECTIONS.intent_samples is not None:
-        _CONNECTIONS.intent_samples.pop(_path(path), None)
+def _lstat_or_none(path) -> os.stat_result | None:
+    try:
+        return os.lstat(path)
+    except OSError:  # keep: 看不到就当作换了库，旧连接作废，重新打开时会报出真正的错误
+        return None
+
+
+# 函数用途: 就要物理打开这个库：这一步里先前看过的不算数，重新看。
+def look_again_before_open(path) -> None:
+    if _CONNECTIONS.wakeup is not None:
+        _CONNECTIONS.wakeup.glances.pop(_path(path), None)
 
 
 def runtime_db_recovery_pending(path, *, parent_fd: int | None = None):
-    samples = _CONNECTIONS.intent_samples
-    if samples is None or _EXCLUSIVE.get() is not None:
+    if parent_fd is not None or _CONNECTIONS.wakeup is None or _EXCLUSIVE.get() is not None:
         return _intent_present(path, parent_fd)
-    key = path if isinstance(path, Path) and path.is_absolute() else _path(path)
-    revision = _INTENT_REVISION
-    if samples.get(key) is revision:
-        return False
-    if _intent_present(key, parent_fd):
-        return True
-    samples[key] = revision
-    return False
+    path = path if isinstance(path, Path) and path.is_absolute() else _path(path)
+    seen = _seen_glance(path)
+    return (_glance(path) if seen is None or seen.intent else seen).intent
 
 
 def _intent_present(path, parent_fd):
@@ -650,7 +718,7 @@ def runtime_db_generation_guard(
             os.close(descriptor)
         return
     # 直接打开可能没有上层作用域准入，或刚在额度账本里排过队。
-    begin_sqlite_borrow(path)
+    look_again_before_open(path)
     if exclusive:
         if create_intent:
             request_runtime_db_recovery(path)
@@ -863,6 +931,7 @@ def _release_confirmed_runtime_connection(record) -> None:
             _HELD_PATH_COUNTS[path] -= 1
             if not _HELD_PATH_COUNTS[path]:
                 del _HELD_PATH_COUNTS[path]
+                _QUIET_FOLDERS.pop(path, None)
         _HELD_FEED.set(id(record["conn"]), None)
     try:
         record["guard"].__exit__(None, None, None)
@@ -986,35 +1055,10 @@ def _parked_facts(path):
     return (db.st_dev, db.st_ino), (guard.st_dev, guard.st_ino)
 
 
-def _facts_this_wakeup(path):
-    """库文件和代次锁的身份，同一次唤醒里只看一眼；本进程发表过恢复意图以后重新看。"""
-    wakeup = _CONNECTIONS.wakeup
-    if wakeup is None:
-        return _parked_facts(path)
-    seen = wakeup.identities.get(path)
-    if seen is not None and seen[0] is _INTENT_REVISION and seen[2] is not None:
-        return seen[1:]
-    revision, facts = _INTENT_REVISION, _parked_facts(path)
-    if facts is not None:
-        wakeup.identities[path] = (revision, *facts)
-    return facts
-
-
 def file_identity_this_wakeup(path):
     """库文件是哪一个（设备号、inode）；这次唤醒里已经看过就不再看。没有这个文件返回 None。"""
-    wakeup = _CONNECTIONS.wakeup
-    seen = None if wakeup is None else wakeup.identities.get(path)
-    if seen is not None and seen[0] is _INTENT_REVISION:
-        return seen[1]
-    revision = _INTENT_REVISION
-    try:
-        info = os.lstat(path)
-    except OSError:  # keep: 看不到库文件就当作换了库，旧连接作废，重新打开时会报出真正的错误
-        return None
-    identity = info.st_dev, info.st_ino
-    if wakeup is not None:
-        wakeup.identities[path] = (revision, identity, None)
-    return identity
+    info = _lstat_or_none(path) if _CONNECTIONS.wakeup is None else database_file(path)
+    return None if info is None else (info.st_dev, info.st_ino)
 
 
 # LLM: T4-10：可停放打开在原生打开之前（代次门已持 SH）取一次身份，交给 mark_runtime_connection_shareable 比对；
@@ -1050,8 +1094,6 @@ def mark_runtime_connection_shareable(conn, key, opened_facts=None) -> bool:
     facts = _parked_facts(record["path"])
     if facts is None or facts != opened_facts:
         return False
-    if _CONNECTIONS.wakeup is not None:
-        _CONNECTIONS.wakeup.identities[record["path"]] = (_INTENT_REVISION, *facts)
     with _PARKED_LOCK:
         epoch = _parked_epoch_locked(record["path"])
     record.update(shared=key, facts=facts, epoch=epoch,
@@ -1126,7 +1168,7 @@ def _scrub_for_parking(conn, record) -> bool:
 def _parkable(record) -> bool:
     # 投影读有自己的读前、读后核验。刚验过的主库不在归还时重复取样。
     if not record["readonly"] and (runtime_db_recovery_pending(record["path"])
-                                   or _facts_this_wakeup(record["path"]) != record["facts"]):
+                                   or database_facts(record["path"]) != record["facts"]):
         return False
     return bool(record["capacity"].offer_cache())
 
@@ -1218,7 +1260,7 @@ def checkout_parked_runtime_connection(key, *, renew=True):
                 or (not record["readonly"] and runtime_db_recovery_pending(path))):
             _close_parked_quietly(record)
             continue
-        if not record["readonly"] and _facts_this_wakeup(path) != record["facts"]:
+        if not record["readonly"] and database_facts(path) != record["facts"]:
             _close_parked_quietly(record)
             retire_parked_runtime_connections(path)
             return None

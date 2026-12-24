@@ -40,7 +40,6 @@ from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, TrackedSQLit
 from ..io.sqlite_schema import schema_fingerprint, schema_is_current, stamp_schema
 from ..io.sqlite_scope import (
     current_commit_durability,
-    current_connection_scope,
     owns_connection_scope,
     scoped_guarded_connection,
     shareable_open_requested,
@@ -55,13 +54,14 @@ from .maintenance import execute_runtime_statement
 from .operation_index_contract import TOOL_OPERATION_CREATED_INDEX_SQL
 from .recovery_guard import (
     RUNTIME_PARKED_TAG,
+    SALVAGE_REQUEST_SUFFIX,
     RuntimeDatabaseDeferred,
     _runtime_sqlite_error_details,
     classify_sqlite_operational_error,
     close_runtime_connection,
-    current_sqlite_wakeup,
     file_identity_this_wakeup,
     guarded_runtime_connect,
+    look_again_before_open,
     mark_runtime_connection_idle,
     model_read_timeout_ms,
     parked_runtime_facts,
@@ -69,12 +69,12 @@ from .recovery_guard import (
     runtime_db_exclusive_owned,
     runtime_db_recovery_error,
     runtime_db_recovery_pending,
+    runtime_db_salvage_requested,
     sqlite_attempt_busy_timeout,
 )
 
 logger = logging.getLogger(__name__)
 
-SALVAGE_REQUEST_SUFFIX = ".salvage-request"
 # 这份账从哪一刻开始有记录（metadata，Unix 秒）。更早开始的事在这里查不到，是结果未知，不是没有开始。旧库没有这一条。
 RECORDS_SINCE_KEY = "records_since"
 # 坏库抢救不全、丢过记录：值是另存的坏库文件名。告诉本人一次后删掉。
@@ -1760,31 +1760,17 @@ class RuntimeSchemaMixin:
     def _heal_runtime_db_before_open(self) -> None:
         if self.read_only or self.existing_only or runtime_db_exclusive_owned(self.db_path):
             return
-        scope = current_connection_scope() if owns_connection_scope() else None
-        salvage_key = ("runtime_salvage_clear", Path(os.path.abspath(self.db_path))) if scope is not None else None
-        if scope is not None and salvage_key in scope.directories and not runtime_db_recovery_pending(self.db_path):
-            return
-        wakeup, asked = current_sqlite_wakeup(), ("salvage", self.db_path)
-        requested = ((wakeup is None or asked not in wakeup.checked)
-                     and os.path.lexists(f"{self.db_path}{SALVAGE_REQUEST_SUFFIX}"))
-        if not (requested or runtime_db_recovery_pending(self.db_path)):
-            if wakeup is not None:
-                wakeup.checked.add(asked)
-            if scope is not None:
-                scope.remember_directory(salvage_key, True)
+        if not (runtime_db_recovery_pending(self.db_path) or runtime_db_salvage_requested(self.db_path)):
             return
         from .salvage import recover_runtime_database
 
         report = recover_runtime_database(self.db_path, expected_identity=runtime_db_identity(self.db_path))
+        look_again_before_open(self.db_path)
         if report["status"] not in {"healthy", "recovered", "already_recovered", "superseded"}:
             raise runtime_db_recovery_error(report)
 
     def _observe_runtime_db_error(self, error: BaseException, identity) -> None:
-        if owns_connection_scope():
-            scope = current_connection_scope()
-            abs_path = Path(os.path.abspath(self.db_path))
-            scope.directories.pop(("runtime_salvage_clear", abs_path), None)
-            scope.directories.pop(("kept_verified", abs_path), None)
+        look_again_before_open(self.db_path)
         classification = classify_sqlite_operational_error(error)
         if classification != "integrity_review":
             if isinstance(error, sqlite3.Error):
@@ -1804,6 +1790,7 @@ class RuntimeSchemaMixin:
                 report = recover_runtime_database(self.db_path, expected_identity=identity)
             except Exception as failure:
                 report.update(reason="recovery_failed", recovery_error=type(failure).__name__)
+            look_again_before_open(self.db_path)
         error.runtime_db_recovery = report
 
     # LLM: 先读持久摘要，未命中时用写事务再次核对；迁移和盖章同提交，不引入进程内 owner 缓存。
@@ -2074,17 +2061,8 @@ class RuntimeSchemaMixin:
             with self._runtime_connection() as conn:
                 yield conn
             return
-        scope = current_connection_scope()
-        abs_path = Path(os.path.abspath(self.db_path))
-        verified_key = ("kept_verified", abs_path)
-        cached_identity = scope.directories.get(verified_key)
-        if cached_identity is not None and not runtime_db_recovery_pending(abs_path):
-            identity = cached_identity
-        else:
-            self._heal_runtime_db_before_open()
-            identity = file_identity_this_wakeup(self.db_path)
-            if identity is not None:
-                scope.remember_directory(verified_key, identity)
+        self._heal_runtime_db_before_open()
+        identity = file_identity_this_wakeup(self.db_path)
         try:
             with self._runtime_connection_scope(identity) as conn:
                 yield conn

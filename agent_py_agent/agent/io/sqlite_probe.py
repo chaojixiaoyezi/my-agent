@@ -135,14 +135,14 @@ def _remember_header_fd(identity: tuple[int, int], descriptor: int) -> None:
         _HEADER_FD_HINTS[identity] = descriptor
 
 
-def _opened_sqlite_header(db: Path, *, near: int | None = None) -> bytes:
+def _opened_sqlite_header(db: Path, *, near: int | None = None, info: os.stat_result | None = None) -> bytes:
     """仅在调用方持有 SQLite 连接时借读其 FD；不接管、不复制或关闭库描述符。
 
     先试本进程上次命中的 FD 号（只是整数提示，核验同全量扫描）；再试调用方在打开连接前取得的最低空闲 FD 号
     起的一小段（near，新连接的库 FD 通常落在这里）；都未命中再走原 /dev/fd 全量扫描。
-    头内容从不缓存：命中提示也照样借读现盘字节。
+    头内容从不缓存：命中提示也照样借读现盘字节。调用方刚看过这个文件的，把 info 传进来，不再看第二遍。
     """
-    expected = os.lstat(db)
+    expected = os.lstat(db) if info is None else info
     identity = expected.st_dev, expected.st_ino
     if not hasattr(os, "pread"):
         return b""

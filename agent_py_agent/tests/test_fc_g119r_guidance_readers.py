@@ -310,10 +310,7 @@ def test_p1_3_cross_process_writes_visible_in_same_turn_scope_within_file_call_b
         release_idle_scope_connections,
         sqlite_connection_scope,
     )
-    from agent_py_agent.agent.runtime_db.recovery_guard import (
-        long_sqlite_request,
-        sqlite_wakeup,
-    )
+    from agent_py_agent.agent.runtime_db.recovery_guard import sqlite_wakeup
 
     agent, home = _make_agent(tmp_path, channel)
     store = agent.conversation_store
@@ -333,7 +330,7 @@ def test_p1_3_cross_process_writes_visible_in_same_turn_scope_within_file_call_b
     repo_root = str(Path(__file__).resolve().parents[2])
 
     pindex = store.guidance.ledger.pending_index()
-    with sqlite_wakeup(True), long_sqlite_request(), sqlite_connection_scope(True):
+    with sqlite_wakeup(True), sqlite_connection_scope(True):
         assert store.guidance.pending("thread", tid) == []
         assert pindex.has_pending("thread", tid) is False
         assert pindex.pending_presence("thread", tid) is False
