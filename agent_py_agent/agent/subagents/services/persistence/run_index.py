@@ -26,6 +26,7 @@ from ....common import nofollow_fs
 from ....common.json_io import locked_json_path
 from ....common.nofollow_fs import (
     NoFollowPathError,
+    ensure_private_dir,
     open_directory_beneath,
     open_private_lock_beneath,
     open_readonly_file_beneath,
@@ -371,7 +372,7 @@ class SubagentRunIndex:
     def open(self):
         """打开索引，目录和库没有就建。create=False 构造的索引由服务在第一次用到子代理时调用：
         额度库把“有目录没索引”的项目算作没盘点过，所以目录跟库一起建，不提前留空目录。"""
-        self.workspace.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(self.workspace)
         opening = self._main_inode()
         try:
             with self.connect():
