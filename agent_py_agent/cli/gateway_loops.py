@@ -5211,12 +5211,16 @@ def _thread_inbound_marker(scheduler, thread_id: str) -> str | None:
 
 def _background_thread_deleted(scheduler, thread_id: str) -> bool:
     """只把规范线程文件确实缺失视为删除，损坏、权限错误和未发布继任线程仍走原诊断。"""
+    from ..agent.user_space import kept_files
+
     path_for = getattr(getattr(getattr(scheduler, "store", None), "storage", None), "thread_path", None)
     if not callable(path_for):
         return False
     path = path_for(thread_id)
     if not isinstance(path, Path):
         return False
+    if kept_files.active_ref(path) is not None:
+        return not kept_files.exists(path)
     try:
         path.lstat()
     except FileNotFoundError:
