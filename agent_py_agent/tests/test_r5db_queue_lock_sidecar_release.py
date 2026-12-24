@@ -117,14 +117,17 @@ def test_release_and_late_locker_never_overlap(tmp_path: Path, monkeypatch: pyte
 
 # 函数用途: 回收异常只降级为保留孤儿锁，绝不让已完成的认领回滚或失败。
 def test_release_failure_never_breaks_claim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    paths = _paths(tmp_path)
-    request = write_gateway_request(paths, {"id": "r2", "prompt": "hi", "status": "pending", "created_at": 1.0})
+    from agent_py_agent.agent.user_space import kept_files
 
-    def boom(*_args, **_kwargs):
-        raise OSError("simulated sidecar failure")
+    with kept_files.writable_process_scope(False):
+        paths = _paths(tmp_path)
+        request = write_gateway_request(paths, {"id": "r2", "prompt": "hi", "status": "pending", "created_at": 1.0})
 
-    monkeypatch.setattr(gateway_io, "_remove_orphan_lock_file", boom)
-    assert gateway_io.release_moved_lock_sidecar(paths.inbox / "absent.json") is False
-    claim = claim_request(paths, request)
-    assert claim is not None and (paths.processing / "r2.json").is_file()
-    assert not request.exists() and _locks(paths.inbox) == ["r2.json.lock"]
+        def boom(*_args, **_kwargs):
+            raise OSError("simulated sidecar failure")
+
+        monkeypatch.setattr(gateway_io, "_remove_orphan_lock_file", boom)
+        assert gateway_io.release_moved_lock_sidecar(paths.inbox / "absent.json") is False
+        claim = claim_request(paths, request)
+        assert claim is not None and (paths.processing / "r2.json").is_file()
+        assert not request.exists() and _locks(paths.inbox) == ["r2.json.lock"]

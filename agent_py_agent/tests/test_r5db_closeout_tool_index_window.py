@@ -176,9 +176,11 @@ def test_continuation_rebuild_keeps_first_slice_window(tmp_path: Path, decoded, 
     _externalize(root / "runs" / "2026-11-08" / "task" / "work", SCOPE, "slice1-run")
     assert _update(root, first)["artifact_count"] == 2
     if day == "previous_day":
+        from agent_py_agent.tests.kept_helpers import drop_kept, kept_bytes, put_kept
+
         earlier = first.parent.with_name((date.fromisoformat(first.parent.name) - timedelta(days=1)).isoformat())
-        earlier.mkdir()
-        first.rename(earlier / first.name)
+        put_kept(earlier / first.name, kept_bytes(first))
+        drop_kept(first)
     time.sleep(0.01)
     second = _build(root, home)
     assert json.loads(second.read_text(encoding="utf-8"))["tool_index_marks"] == first_marks
