@@ -1588,10 +1588,13 @@ def listing(
 
 def _verified_legacy_directory_stat(root: Path, directory: Path) -> os.stat_result | None:
     from ..common.nofollow_fs import NoFollowPathError
+    from ..path_access_policy import real_folder_stat
 
     rel_parts = directory.relative_to(root).parts
     if ".." in rel_parts:
         raise ValueError("directory escapes owner root")
+    if (found := real_folder_stat(directory)) is not None:
+        return found
     reparse_flag = _stat_mod.FILE_ATTRIBUTE_REPARSE_POINT
     current = root
     try:

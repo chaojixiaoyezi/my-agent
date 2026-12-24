@@ -699,7 +699,7 @@ def _kernel_path(text: str) -> str:
 
 
 # LLM: 一句话里要问六七十次规范位置，逐级查看每次十来眼，所以先直接问内核：它报出的真实路径与要的路径一字不差，路上就
-#   没有链接。最后一级还不存在时看它的上一级，并确认它自己不是断掉的链接。不是 Linux、带 .. 或答不上来都算 False。
+#   没有链接。末尾几级还不存在时往上找到存在的那一级，并确认紧接着的那一级不是断掉的链接。不是 Linux、带 .. 或答不上来都算 False。
 # 函数用途: 问一个路径是不是已经是规范位置，通常只要一次打开；strict 时最后一级也必须存在。
 def is_real_path(target: Path, *, strict: bool = False) -> bool:
     if not _NAME_ONLY or not target.is_absolute() or ".." in target.parts:
@@ -713,11 +713,28 @@ def is_real_path(target: Path, *, strict: bool = False) -> bool:
 
 
 def _missing_in_a_real_folder(target: Path) -> bool:
-    folder = str(target.parent)
+    missing, folder = str(target), str(target.parent)
+    while True:
+        try:
+            return _kernel_path(folder) == folder and not os.path.lexists(missing)
+        except FileNotFoundError:  # absent: this level is missing as well, the one above decides
+            missing, folder = folder, os.path.dirname(folder)
+        except OSError:  # absent: the step-by-step way gives the exact answer or error
+            return False
+
+
+# 函数用途: 一次打开看清规范位置上的一个目录；没有、不是目录、路上有链接或系统答不了都是 None，由逐级查看的老路给准确答案。
+def real_folder_stat(folder: Path) -> os.stat_result | None:
+    if not _NAME_ONLY:
+        return None
     try:
-        return _kernel_path(folder) == folder and not os.path.lexists(target)
-    except OSError:  # absent: more than the last level is missing
-        return False
+        descriptor = os.open(folder, _NAME_ONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:  # absent: missing, no folder or a link; the step-by-step way names which one
+        return None
+    try:
+        return os.fstat(descriptor) if descriptor_is_at(descriptor, folder) else None
+    finally:
+        os.close(descriptor)
 
 
 # 函数用途: 返回路径的规范位置，结果和报错都与 Path.resolve 相同。
