@@ -25,6 +25,7 @@ from agent_py_agent.agent.gateway_parts.request_client import GatewayAskParams, 
 from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
 from agent_py_agent.agent.gateway_parts.terminal_closeout_due import due_terminal_closeouts
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 
 
@@ -65,38 +66,39 @@ def test_terminal_existence_reserves_a_legacy_locator_probe(tmp_path, monkeypatc
 @pytest.mark.parametrize('owner', [OwnerIdentity.local_main(), OwnerIdentity.provider_user('feishu', 'ou-active')])
 @pytest.mark.parametrize('lease', ['active', 'stale', 'unknown'])
 def test_processing_skips_cold_terminal_storage_only_for_live_lease(tmp_path, monkeypatch, owner, lease):
-    paths = gateway_paths_from_root(tmp_path / 'gateway')
-    ensure_gateway_folders(paths)
-    queued = write_gateway_request(paths, {
-        'id': 'gwreq-active-lease', 'kind': 'ask', 'prompt': '按租约核对请求', 'save': False,
-        'metadata': {REQUEST_OWNER_KEY: asdict(owner)},
-    })
-    claim = claim_request(paths, queued)
-    if lease == 'unknown':
-        payload = read_json_file(claim.path)
-        payload['lease_process'] = {'worker': 'C', 'generation': '', 'mode': 'process'}
-        payload['lease_process_identity']['host_id'] += '-unobserved'
-        write_json_file_atomic(claim.path, payload)
-    before = claim.path.read_bytes()
-    probes = []
+    with kept_files.writable_process_scope(False):
+        paths = gateway_paths_from_root(tmp_path / 'gateway')
+        ensure_gateway_folders(paths)
+        queued = write_gateway_request(paths, {
+            'id': 'gwreq-active-lease', 'kind': 'ask', 'prompt': '按租约核对请求', 'save': False,
+            'metadata': {REQUEST_OWNER_KEY: asdict(owner)},
+        })
+        claim = claim_request(paths, queued)
+        if lease == 'unknown':
+            payload = read_json_file(claim.path)
+            payload['lease_process'] = {'worker': 'C', 'generation': '', 'mode': 'process'}
+            payload['lease_process_identity']['host_id'] += '-unobserved'
+            write_json_file_atomic(claim.path, payload)
+        before = claim.path.read_bytes()
+        probes = []
 
-    def unavailable_archive(*args, **kwargs):
-        probes.append(args)
-        raise PermissionError(errno.EACCES, '归档定位器暂不可读')
+        def unavailable_archive(*args, **kwargs):
+            probes.append(args)
+            raise PermissionError(errno.EACCES, '归档定位器暂不可读')
 
-    monkeypatch.setattr(owner_retention, 'sealed_receipt_exists', unavailable_archive)
-    context = _RecoveryContext(time.time() + (100 if lease == 'stale' else 0), 3, 90, False, None, None)
-    report = recover_gateway_processing_requests_report(paths, params=context)
+        monkeypatch.setattr(owner_retention, 'sealed_receipt_exists', unavailable_archive)
+        context = _RecoveryContext(time.time() + (100 if lease == 'stale' else 0), 3, 90, False, None, None)
+        report = recover_gateway_processing_requests_report(paths, params=context)
 
-    if lease != 'active':
-        [error] = report.load_errors
-        assert error['error_code'] == 'GATEWAY_TERMINAL_DURABILITY_PENDING'
-        assert error['phase'] == 'canonical_presence' and error['terminal_published'] is None
-        assert len(probes) == 1
-    else:
-        assert report.load_errors == [] and probes == []
-    assert report.summary['checked'] == 1 and report.summary['requeued'] == 0
-    assert claim.path.read_bytes() == before and not queued.exists()
+        if lease != 'active':
+            [error] = report.load_errors
+            assert error['error_code'] == 'GATEWAY_TERMINAL_DURABILITY_PENDING'
+            assert error['phase'] == 'canonical_presence' and error['terminal_published'] is None
+            assert len(probes) == 1
+        else:
+            assert report.load_errors == [] and probes == []
+        assert report.summary['checked'] == 1 and report.summary['requeued'] == 0
+        assert claim.path.read_bytes() == before and not queued.exists()
 
 
 def test_deferred_closeout_reads_original_intent_before_archive(tmp_path, monkeypatch):
@@ -118,63 +120,64 @@ def test_deferred_closeout_reads_original_intent_before_archive(tmp_path, monkey
 
 @pytest.mark.parametrize('live', [False, True])
 def test_selected_recovery_can_probe_legacy_receipt_as_slice_expires(tmp_path, monkeypatch, live):
-    paths = gateway_paths_from_root(tmp_path / 'gateway')
-    ensure_gateway_folders(paths)
-    _, queued, _ = submit_gateway_ask(paths, params=GatewayAskParams(prompt='核对近时限的原终态', save=False))
-    claim = claim_request(paths, queued)
-    before = claim.path.read_bytes()
-    relative = (paths.terminal / claim.path.name).relative_to(paths.root).as_posix()
-    archive = paths.root / 'archive'
-    archive.mkdir(exist_ok=True)
-    (archive / 'receipts-manifest.json').write_text('{}', encoding='utf-8')
-    with closing(sqlite3.connect(archive / 'receipts-index.sqlite3')) as index, index:
-        index.execute(owner_retention._RECEIPT_TABLE_SQL)
-        index.execute('INSERT INTO receipts VALUES (?,?,?,?,?)', (relative, 'segment', 0, 1, 'digest'))
-    clock = [10.0]
-    slice_deadline = 10.075
-    budget = recovery._TERMINAL_RECOVERY_FINAL_IO_SECONDS
-    monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
-    read = recovery.read_json_file_report
-    exact_probe = owner_retention._sealed_receipt_row
-    probes = []
-    deferred = []
+    with kept_files.writable_process_scope(False):
+        paths = gateway_paths_from_root(tmp_path / 'gateway')
+        ensure_gateway_folders(paths)
+        _, queued, _ = submit_gateway_ask(paths, params=GatewayAskParams(prompt='核对近时限的原终态', save=False))
+        claim = claim_request(paths, queued)
+        before = claim.path.read_bytes()
+        relative = (paths.terminal / claim.path.name).relative_to(paths.root).as_posix()
+        archive = paths.root / 'archive'
+        archive.mkdir(exist_ok=True)
+        (archive / 'receipts-manifest.json').write_text('{}', encoding='utf-8')
+        with closing(sqlite3.connect(archive / 'receipts-index.sqlite3')) as index, index:
+            index.execute(owner_retention._RECEIPT_TABLE_SQL)
+            index.execute('INSERT INTO receipts VALUES (?,?,?,?,?)', (relative, 'segment', 0, 1, 'digest'))
+        clock = [10.0]
+        slice_deadline = 10.075
+        budget = recovery._TERMINAL_RECOVERY_FINAL_IO_SECONDS
+        monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
+        read = recovery.read_json_file_report
+        exact_probe = owner_retention._sealed_receipt_row
+        probes = []
+        deferred = []
 
-    def expires_after_read(*args, **kwargs):
-        report = read(*args, **kwargs)
-        clock[0] = slice_deadline
-        return report
+        def expires_after_read(*args, **kwargs):
+            report = read(*args, **kwargs)
+            clock[0] = slice_deadline
+            return report
 
-    def exact_legacy_probe(paths, relative, *, deadline):
-        assert clock[0] == slice_deadline < deadline <= slice_deadline + budget
-        probes.append(relative)
-        row = exact_probe(paths, relative, deadline=deadline)
-        assert row == ('segment', 0, 1, 'digest')
-        return row
+        def exact_legacy_probe(paths, relative, *, deadline):
+            assert clock[0] == slice_deadline < deadline <= slice_deadline + budget
+            probes.append(relative)
+            row = exact_probe(paths, relative, deadline=deadline)
+            assert row == ('segment', 0, 1, 'digest')
+            return row
 
-    def packed_probe(*args, **kwargs):
-        pytest.fail('外层恢复片到期后不能读取新版分段')
+        def packed_probe(*args, **kwargs):
+            pytest.fail('外层恢复片到期后不能读取新版分段')
 
-    monkeypatch.setattr(recovery, 'read_json_file_report', expires_after_read)
-    monkeypatch.setattr(owner_retention, '_sealed_receipt_row', exact_legacy_probe)
-    monkeypatch.setattr(owner_retention, '_packed_terminal_bytes', packed_probe)
-    context = _RecoveryContext(
-        time.time() + (0 if live else 100), 3, 90, False, None, None, sealed_receipt_probe_seconds=budget,
-    )
-    report = recovery._recover_processing_paths(
-        paths, iter([claim.path]), context, deadline=slice_deadline, retry=deferred.append,
-    )
-    assert probes == ([] if live else [relative])
-    assert not report.load_errors
-    due, _ = due_terminal_closeouts(paths)
-    if live:
-        assert deferred == [claim.path] and not due
-    else:
-        assert not deferred
-        assert [(entry.request_id, entry.attempt_id) for entry in due] == [
-            (claim.request_id, claim.execution_attempt_id),
-        ]
-    assert report.summary['checked'] == 1 and report.summary['requeued'] == report.summary['archived'] == 0
-    assert claim.path.read_bytes() == before and not queued.exists()
+        monkeypatch.setattr(recovery, 'read_json_file_report', expires_after_read)
+        monkeypatch.setattr(owner_retention, '_sealed_receipt_row', exact_legacy_probe)
+        monkeypatch.setattr(owner_retention, '_packed_terminal_bytes', packed_probe)
+        context = _RecoveryContext(
+            time.time() + (0 if live else 100), 3, 90, False, None, None, sealed_receipt_probe_seconds=budget,
+        )
+        report = recovery._recover_processing_paths(
+            paths, iter([claim.path]), context, deadline=slice_deadline, retry=deferred.append,
+        )
+        assert probes == ([] if live else [relative])
+        assert not report.load_errors
+        due, _ = due_terminal_closeouts(paths)
+        if live:
+            assert deferred == [claim.path] and not due
+        else:
+            assert not deferred
+            assert [(entry.request_id, entry.attempt_id) for entry in due] == [
+                (claim.request_id, claim.execution_attempt_id),
+            ]
+        assert report.summary['checked'] == 1 and report.summary['requeued'] == report.summary['archived'] == 0
+        assert claim.path.read_bytes() == before and not queued.exists()
 
 
 @pytest.mark.parametrize('marker', ['ordinary', 'owner_only', 'full_route', 'partial_route', 'null_route', 'binding_only'])

@@ -21,6 +21,7 @@ from agent_py_agent.agent.runtime_db.recovery_guard import (
     request_runtime_db_recovery,
     runtime_db_recovery_pending,
 )
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 
 DAMAGE = pytest.mark.parametrize("damage", [
@@ -28,6 +29,12 @@ DAMAGE = pytest.mark.parametrize("damage", [
     lambda content: content[:100] + random.Random(2).randbytes(3996) + content[4096:],
     lambda content: random.Random(1).randbytes(len(content)),
 ], ids=["cut_in_half", "schema_page", "random_bytes"])
+
+
+@pytest.fixture(autouse=True)
+def _legacy_projection_layout():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 @pytest.fixture

@@ -22,6 +22,7 @@ from agent_py_agent.agent.gateway_parts.request_active_index import reconcile_ac
 from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
 from agent_py_agent.agent.gateway_parts.request_ready_index import pending_ready_change
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 
 
@@ -38,18 +39,19 @@ def _request(scope, request_id, status, *, thread_id="current-thread", owner=Non
 
 @pytest.fixture(params=["local", "feishu"])
 def owner_spool(tmp_path, request):
-    channel = request.param
-    actor = "local-agent" if channel == "local" else "feishu-alice"
-    owner = OwnerIdentity.local_main() if channel == "local" else OwnerIdentity.provider_user(channel, actor)
-    scope = GatewayControlScope(actor, channel, "current-conversation")
-    paths = gateway_paths_from_root(tmp_path / "gateway")
-    for folder in (paths.processing, paths.inbox, paths.terminal):
-        folder.mkdir(parents=True)
-    server = SimpleNamespace(paths=paths, agent=SimpleNamespace(
-        config=AgentConfig(gateway_per_user_owner_scoping=True),
-        home_paths=SimpleNamespace(root=tmp_path / "isolated-home"),
-    ))
-    return server, scope, owner
+    with kept_files.writable_process_scope(False):
+        channel = request.param
+        actor = "local-agent" if channel == "local" else "feishu-alice"
+        owner = OwnerIdentity.local_main() if channel == "local" else OwnerIdentity.provider_user(channel, actor)
+        scope = GatewayControlScope(actor, channel, "current-conversation")
+        paths = gateway_paths_from_root(tmp_path / "gateway")
+        for folder in (paths.processing, paths.inbox, paths.terminal):
+            folder.mkdir(parents=True)
+        server = SimpleNamespace(paths=paths, agent=SimpleNamespace(
+            config=AgentConfig(gateway_per_user_owner_scoping=True),
+            home_paths=SimpleNamespace(root=tmp_path / "isolated-home"),
+        ))
+        yield server, scope, owner
 
 
 def _write_old_request(folder, row):
