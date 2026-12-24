@@ -9,7 +9,7 @@ from contextlib import contextmanager
 import pytest
 
 from agent_py_agent.agent import owner_wake_discovery as wake
-from agent_py_agent.agent.common import bounded_walk
+from agent_py_agent.agent.common import bounded_walk, step_looks
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 
 
@@ -92,14 +92,17 @@ def test_unchanged_schedule_takes_one_look_per_folder(owner, monkeypatch):
     assert wake.owner_wake_schedule(home, owner_id, root) == (True, False, None)
     with monkeypatch.context() as patch:
         seen = _looks(patch, home)
-        assert wake.owner_wake_schedule(home, owner_id, root, advance=False) == (True, False, None)
+        with step_looks.one_step():
+            assert wake.owner_wake_schedule(home, owner_id, root, advance=False) == (True, False, None)
         quiet = seen.copy()
     policy = root / "progress_policies" / "synthetic.json"
     policy.write_text(json.dumps({"policy_id": "p", "thread_id": "th", "next_due_at": 1234}), encoding="utf-8")
     assert wake.owner_wake_schedule(home, owner_id, root) == (True, False, 1234)
-    folders = {str(root / "progress_policies"), str(root / "wake_queue" / "attempts")}
-    assert {target for _name, target in quiet} >= folders
-    assert len(quiet) <= 4, quiet
+    looked = [target for _name, target in quiet]
+    sources = {str(root / leaf) for leaf in ("wake_queue/urgent", "wake_queue/normal", "wake_queue/attempts", "progress_policies")}
+    assert {target: looked.count(target) for target in sources} == dict.fromkeys(sources, 1), quiet
+    # 除了四处来源，最多再看它们上面的三级文件夹
+    assert set(looked) <= sources | {str(home), str(root), str(root / "wake_queue")}
 
 
 @pytest.mark.parametrize("leaf", ["attempts", "progress_policies"])

@@ -18,7 +18,13 @@ from pathlib import Path
 from typing import TypeVar
 
 from ..path_access_policy import is_real_path, real_path
-from .settled_files import kind_now, settled_bytes, settled_kind, settled_private_bytes
+from .settled_files import (
+    kind_now,
+    settled_bytes,
+    settled_kind,
+    settled_names,
+    settled_private_bytes,
+)
 
 _Answer = TypeVar("_Answer")
 
@@ -96,6 +102,27 @@ def entry(path: str | os.PathLike[str]) -> os.stat_result | None:
             return None
 
     return once(("entry", name), look)
+
+
+# LLM: 有的照旧自己看：内容、权限的变化都在它自己身上，文件夹说不出来。
+# 函数用途: 同 entry，问的是多半没有的固定名字：文件夹没变过、上次就没有它，便不用再问。
+def entry_if_there(path: str | os.PathLike[str]) -> os.stat_result | None:
+    name = os.fspath(path)
+    folder, leaf = os.path.split(name)
+    if not folder or leaf in ("", ".", ".."):
+        return entry(name)
+    info = _folder_entry(folder)
+    if info is None:
+        return None
+    if stat.S_ISDIR(info.st_mode) and settled_kind(folder, leaf, (info, time.time_ns() - looked_ago_ns()), _kind_by_entry) is None:
+        return None
+    return entry(name)
+
+
+# 函数用途: 文件夹里的名字；同一步里它自己只看一眼，和上次一样就不再列。没有这个文件夹是空的；多过 limit 个只保证多列出一个。
+def names(directory: str | os.PathLike[str], *, limit: int | None = None) -> tuple[str, ...]:
+    info = entry_if_there(directory)
+    return () if info is None else settled_names(directory, seen=(info, time.time_ns() - looked_ago_ns()), limit=limit)
 
 
 # LLM: 一句话要问几十个固定的名字有没有，多半一直没有。同一步里它们的文件夹只看一眼，文件夹没变过就都不必再问。

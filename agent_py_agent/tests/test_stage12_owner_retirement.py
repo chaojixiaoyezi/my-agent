@@ -1,12 +1,15 @@
 import json
+import os
 import sqlite3
 import time
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 from test_hotfix_20261203_w2_retire import _tick, _world
 
 from agent_py_agent.agent import owner_wake_discovery
+from agent_py_agent.agent.contracts.storage_lane_budget import STORAGE_LANE_SLICE_ENTRIES
 from agent_py_agent.agent.conversation.task_locator import resolve_task_location
 from agent_py_agent.agent.gateway_parts import owner_retention
 
@@ -227,26 +230,39 @@ def test_cold_discovery_advances_past_yielded_legacy_link_batch(tmp_path):
     assert [owner.owner_id for owner in page.hard_owners] == ["stage12-owner"]
 
 
-def test_failed_discovery_iterator_cannot_publish_empty_proof(tmp_path, monkeypatch):
+@pytest.mark.parametrize("links", [1, STORAGE_LANE_SLICE_ENTRIES + 1], ids=["one-listing", "paged"])
+def test_failed_discovery_iterator_cannot_publish_empty_proof(tmp_path, monkeypatch, links):
     state = tmp_path / "tasks" / "2026-08-08" / "legacy" / "work" / "state.json"
     state.parent.mkdir(parents=True)
     state.write_text('{"task_id":"legacy","status":"RUNNING"}')
     link = tmp_path / "workspace" / "runtime" / "workspaces" / "original" / "conversations" / "tasks" / "legacy.json"
     link.parent.mkdir(parents=True)
     link.write_text('{"task_id":"legacy","status":"active"}')
-    original = owner_wake_discovery.directory_page
+    for number in range(1, links):
+        (link.parent / f"closed-{number}.json").write_text(f'{{"task_id":"closed-{number}","status":"closed"}}')
+    original, scandir = owner_wake_discovery.directory_page, os.scandir
     failing = True
 
-    def directory_page(home, parts, *args, **kwargs):
+    def fail_once(asked):
         nonlocal failing
-        if failing and parts == link.parent.relative_to(tmp_path).parts:
+        if failing and asked:
             failing = False
             raise PermissionError("injected unreadable directory page")
+
+    def directory_page(home, parts, *args, **kwargs):
+        fail_once(links > 1 and parts == link.parent.relative_to(tmp_path).parts)
         return original(home, parts, *args, **kwargs)
 
+    def listed(target=".", *args, **kwargs):
+        fail_once(links == 1 and isinstance(target, (str, os.PathLike)) and Path(target) == link.parent)
+        return scandir(target, *args, **kwargs)
+
     monkeypatch.setattr(owner_wake_discovery, "directory_page", directory_page)
+    monkeypatch.setattr(os, "scandir", listed)
     assert owner_wake_discovery._has_unfinished_task_ledger(tmp_path) is None
-    assert owner_wake_discovery._has_unfinished_task_ledger(tmp_path) is True
+    # 一百多条关联一片读不完：没读完之前一直是“还不知道”，不会先说没有
+    answers = [owner_wake_discovery._has_unfinished_task_ledger(tmp_path) for _ in range(20)]
+    assert True in answers and False not in answers
 
 
 

@@ -40,7 +40,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Generator, Iterable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -48,7 +48,6 @@ from datetime import datetime, timezone
 from enum import Enum
 from fnmatch import fnmatchcase
 from functools import partial
-from itertools import islice
 from pathlib import Path
 from stat import FILE_ATTRIBUTE_REPARSE_POINT, S_ISDIR, S_ISLNK, S_ISREG
 from typing import Any, Literal
@@ -124,14 +123,6 @@ _FACTS_UNSETTLED = ContextVar("owner_facts_unsettled", default=False)
 # 完整判定给出的最早重判时刻（墙钟）；None 表示这次没有可供下一轮复用的安静结论。
 _FACTS_VALID_UNTIL = ContextVar("owner_facts_valid_until", default=None)
 
-# owner home 内会话存储根(conversations 目录)的已知形态。网关按 workspace root 跑时
-# 是 workspace/runtime/workspaces/<slug>/conversations;直连/历史部署可能落在
-# conversations 或 data/conversations。全部是固定深度的 glob,不做递归扫描。
-_STORE_ROOT_PATTERNS = (
-    "workspace/runtime/workspaces/*/conversations",
-    "conversations",
-    "data/conversations",
-)
 _PROVIDER_BUCKET_KINDS = {"users": "user", "groups": "group"}
 # LLM: local 用户的规范位置是 owners/local/<id>，owners/providers/local/users/<id> 是历史
 # 遗留位置。同一身份在两处同时存在时，发现端在旧位置看到事实、消费端(resolve_owner_home)
@@ -1410,11 +1401,11 @@ def _wake_planning_rev_for_root(root: Path) -> int:
 
 def _disk_only_wake_dir_signature(directory: Path) -> tuple[Any, ...]:
     try:
-        info = os.lstat(directory)
-    except FileNotFoundError:  # absent: wake directory not present on disk
-        return ()
+        info = step_looks.entry_if_there(directory)
     except OSError:
         return (("scan_error",),)
+    if info is None:
+        return ()
     if not S_ISDIR(info.st_mode):
         return (("non_dir", int(info.st_mode)),)
     return _dir_entries_signature(directory, "*.json")
@@ -1491,8 +1482,8 @@ def _owner_proof_digest(owner_home: Path, sources: _ProofSources | None = None) 
         _pending_subagent_signature(owner_home, sources),
         _entries_stamp(owner_home / "audit", "", deadline, sources),
         _dir_own_signature(see(owner_home / "compact" / "archive")),
-        *(_file_stamp(see(f"{owner_home}/{name}")) for name in _PROOF_FILE_NAMES),
-        *(_wal_stamp(see(f"{owner_home}/{name}-wal")) for name in ("runtime.db", "data/runtime.db", "owner_state.sqlite3")),
+        *(_home_file_stamp(owner_home, name, see) for name in _PROOF_FILE_NAMES),
+        *(_home_file_stamp(owner_home, f"{name}-wal", see) for name in ("runtime.db", "data/runtime.db", "owner_state.sqlite3")),
     ]
     for root in _store_roots(owner_home, probe_db=False):
         sources.roots.append(root)
@@ -1503,7 +1494,7 @@ def _owner_proof_digest(owner_home: Path, sources: _ProofSources | None = None) 
                       _wake_planning_rev_for_root(root), urgent, normal,
                       *(_entries_stamp(root / name, "", deadline, sources) for name in (
                           "wake_queue/attempts", "progress_policies", "tasks"))))
-    if (owner_home / "memory/curator/state.json").is_file():
+    if step_looks.kind(owner_home / "memory/curator/state.json") is not None:
         parts.append(_soft_revision(owner_home))
     return hashlib.blake2b(repr(parts).encode("utf-8", "surrogatepass"), digest_size=16).hexdigest(), len(parts)
 
@@ -1528,12 +1519,7 @@ class _ProofSources:
     # 函数用途: 会话库可能在的位置：新开的工作区、工作区里新开的会话库都要看得到。
     def see_layout(self, owner_home: Path) -> None:
         workspaces = self.see(owner_home / "workspace/runtime/workspaces")
-        try:
-            with os.scandir(workspaces) as found:
-                names = [entry.name for entry in found]
-        except FileNotFoundError:  # absent: 还没有工作区，它一出现上级文件夹就变
-            names = []
-        for store in (owner_home, owner_home / "data", *(workspaces / name for name in names)):
+        for store in (owner_home, owner_home / "data", *(workspaces / name for name in step_looks.names(workspaces))):
             self.see(store / "conversations")
 
 
@@ -1552,10 +1538,10 @@ def _watched_stamp(path: str) -> tuple[int, ...]:
 #   别人的增减也会动它，所以记的是“这个名字还不在”。
 # 函数用途: 代表这个路径去看的路径，和它此刻的代次。
 def _nearest_watched(path: str, home: str) -> tuple[str, tuple[int, ...]]:
-    stamp = _watched_stamp(path)
+    stamp = _watched_stamp(path) if step_looks.entry_if_there(path) is not None else ()
     while not stamp:
         above = os.path.dirname(path)
-        stamp = _watched_stamp(above)
+        stamp = _watched_stamp(above) if step_looks.entry_if_there(above) is not None else ()
         if stamp and not f"{above}{os.sep}".startswith(home):
             return path, ()
         path = above
@@ -1617,6 +1603,19 @@ def _file_stamp(path: str) -> tuple[int, ...]:
         return ()
 
 
+# 函数用途: 主文件夹底下一个固定文件的代次；从上往下看，哪一级文件夹没有就到那里为止。
+def _home_file_stamp(owner_home: Path, name: str, see: Callable[[str], str]) -> tuple[int, ...]:
+    path = see(f"{owner_home}/{name}")
+    folder = os.fspath(owner_home)
+    for part in name.split("/")[:-1]:
+        folder = f"{folder}/{part}"
+        if step_looks.entry_if_there(folder) is None:
+            return ()
+    if step_looks.entry_if_there(path) is None:
+        return ()
+    return _wal_stamp(path) if name.endswith("-wal") else _file_stamp(path)
+
+
 def _wal_stamp(path: str) -> tuple[int, ...]:
     """有内容的 -wal 才可能带着还没并回主库的提交；空文件随连接开合来去，和没有一样。"""
     stamp = _file_stamp(path)
@@ -1627,11 +1626,7 @@ def _wal_stamp(path: str) -> tuple[int, ...]:
 def _entries_stamp(directory: Path, prefix: str, deadline: float, sources: _ProofSources) -> tuple:
     """目录自身和其中各记录文件的代次；锁、临时文件和未装完的提交日志只体现在目录代次里。"""
     stamps = [_dir_own_signature(sources.see(directory))]
-    try:
-        with os.scandir(directory) as found:
-            names = sorted(entry.name for entry in islice(found, _PROOF_DIRECTORY_MAX_COUNT + 1))
-    except FileNotFoundError:
-        return tuple(stamps)
+    names = step_looks.names(directory, limit=_PROOF_DIRECTORY_MAX_COUNT)
     if len(names) > _PROOF_DIRECTORY_MAX_COUNT:
         raise BlockingIOError("owner proof directory exceeds one look")
     for name in names:
@@ -1661,7 +1656,10 @@ def _dir_entries_signature(root: Path, pattern: str) -> tuple[Any, ...]:
 def _dir_own_signature(root: Path) -> tuple[int, ...]:
     """目录结构指纹包含链接数，避免粗粒度时钟下新增用户等到TTL才发现。已入库的记录由同一份签名里的 runtime.db 和 -wal 代表。"""
     try:
-        return _directory_metadata(root.stat())
+        info = step_looks.entry_if_there(root)
+        if info is not None and S_ISLNK(info.st_mode):
+            info = root.stat()
+        return (-1,) if info is None else _directory_metadata(info)
     except OSError:
         return (-1,)
 
@@ -3178,7 +3176,8 @@ def _owner_pending_index(owner_home: Path) -> OwnerReadIndex:
 
 
 def _agents_stamp(owner_home: Path):
-    return _pending_source_stamp(owner_home / "agents")
+    info = step_looks.entry_if_there(owner_home / "agents")
+    return None if info is None else _real_folder_stamp(info)
 
 
 def _pending_source_stamp(directory):
@@ -3189,6 +3188,10 @@ def _pending_source_stamp(directory):
         info = target.lstat()
     except FileNotFoundError:
         return None
+    return _real_folder_stamp(info)
+
+
+def _real_folder_stamp(info: os.stat_result) -> list[int]:
     if not S_ISDIR(info.st_mode):
         raise OSError("owner projection is not a directory")
     return list(_directory_metadata(info))
@@ -3199,11 +3202,7 @@ def _small_agent_inventory(owner_home, stamp):
     maximum = 16
     if stamp[-1] > maximum + 2:
         return False
-    with os.scandir(owner_home / "agents") as entries:
-        for number, _entry in enumerate(entries):
-            if number == maximum:
-                return False
-    return True
+    return len(step_looks.names(owner_home / "agents", limit=maximum)) <= maximum
 
 
 def _pending_subagent_signature(owner_home: Path, sources: _ProofSources | None = None) -> tuple:
@@ -3329,7 +3328,7 @@ def _schedule_stamp(home, part):
     if resolve_kept_dir_ref(target) is not None:
         generation = kept_files.probe_dir_generation(target)
         return None if generation is None else tuple(generation)
-    info = step_looks.entry(target)
+    info = step_looks.entry_if_there(target)
     if info is None:
         return None
     # absent: only Windows stat results carry file attributes
@@ -5049,11 +5048,22 @@ _TASK_DISCOVERY_WORKSPACE = ("workspace", "runtime", "workspaces")
 
 
 def _has_task_discovery_sources(home):
-    return (home / "tasks").is_dir() or (home / "runs").is_dir()
+    return _is_folder(home / "tasks") or _is_folder(home / "runs")
 
 
 def _task_discovery_names(home, parts):
     directory = home.joinpath(*parts)
+    info = step_looks.entry_if_there(directory)
+    if info is None:
+        return
+    if S_ISDIR(info.st_mode):
+        names = step_looks.names(directory, limit=STORAGE_LANE_SLICE_ENTRIES)
+        if len(names) <= STORAGE_LANE_SLICE_ENTRIES:
+            yield from names
+            # 一圈可能分几拍走完，途中新放进来的不在这份名单里
+            if _directory_metadata(info) != _retirement_source_stamp(directory, directory=True):
+                raise BlockingIOError("owner task discovery directory changed")
+            return
     generation = _retirement_source_stamp(directory, directory=True)
     if generation is None:
         return
@@ -5077,7 +5087,7 @@ def _task_discovery_paths(home, *, links):
     if links:
         for workspace in _task_discovery_names(home, _TASK_DISCOVERY_WORKSPACE):
             yield None
-            if not home.joinpath(*_TASK_DISCOVERY_WORKSPACE, workspace).is_dir():
+            if not _is_folder(home.joinpath(*_TASK_DISCOVERY_WORKSPACE, workspace)):
                 continue
             folder = (*_TASK_DISCOVERY_WORKSPACE, workspace, "conversations", "tasks")
             for name in _task_discovery_names(home, folder):
@@ -5316,15 +5326,43 @@ def _has_unfinished_task_ledger(home, *, deadline_out=None, read=None):
                     _TASK_DISCOVERY_SCANS.popitem(last=False)
 
 
+# 函数用途: 这个路径是不是文件夹，跟着链接走；没变过的上级文件夹能回答时不再单独问。
+def _is_folder(path: Path) -> bool:
+    kind = step_looks.kind(path)
+    return kind is not None and (S_ISDIR(kind) or S_ISLNK(kind) and path.is_dir())
+
+
+# LLM: 规范位置是 workspace/runtime/workspaces/<slug>/conversations；直连、历史部署可能落在 conversations 或 data/conversations。
+#   固定深度，不往下递归。签名和判定在同一步里各问一遍，看的是同一眼；这里只读，本线程不会在同一步里建出新的会话库。
+# 函数用途: 磁盘上已有的会话库：每个工作区的，然后是主文件夹和 data 底下的。
+def _store_folders(owner_home: Path) -> Iterator[Path]:
+    workspaces = owner_home / "workspace/runtime/workspaces"
+    try:
+        names = step_looks.names(workspaces)
+    except PermissionError:  # absent: 进不去的工作区目录照旧按没有会话库处理，权限一改它自己的时间就变
+        names = ()
+    for store in (*(workspaces / name for name in names), owner_home, owner_home / "data"):
+        if _is_folder(store / "conversations"):
+            yield store / "conversations"
+
+
+# LLM: 类在第一次用到时就整批启用，启用了不等于有东西；一行都没有的会话库没有什么可唤醒、可核对的。
+# 函数用途: 主文件夹底下的会话库在库里有没有记录。
+def _has_direct_store_rows(owner_home: Path, families: Sequence[str]) -> bool:
+    names = [f"user_{family}" for family in families if kept_files.is_family_marked(owner_home, FAMILIES[f"user_{family}"])]
+    if not names:
+        return False
+    with kept_files.read_connection(owner_home, scope="user") as conn:
+        return any(conn.execute("SELECT 1 FROM kept_files WHERE family=? LIMIT 1", (name,)).fetchone() for name in names)
+
+
 def _store_roots(owner_home: Path, *, probe_db: bool = True):
     from .user_space.kept_file_families import _valid_wildcard_value
 
     seen: set[Path] = set()
-    for pattern in _STORE_ROOT_PATTERNS:
-        for found in owner_home.glob(pattern):
-            if found.is_dir() and found not in seen:
-                seen.add(found)
-                yield found
+    for found in _store_folders(owner_home):
+        seen.add(found)
+        yield found
     if not probe_db:
         return
     err_cb = _DISCOVERY_DB_ERROR_HANDLER.get()
@@ -5332,9 +5370,7 @@ def _store_roots(owner_home: Path, *, probe_db: bool = True):
         with kept_files.readonly_probe_scope(owner_home, scope="user"):
             direct_conv = owner_home / "conversations"
             families = ("conv_thread", "wake_urgent", "wake_normal", "wake_handled", "wake_dedupe")
-            if direct_conv not in seen and any(
-                kept_files.is_family_marked(owner_home, FAMILIES[f"user_{family}"]) for family in families
-            ):
+            if direct_conv not in seen and _has_direct_store_rows(owner_home, families):
                 kept_files.verify_directory_path(owner_home, direct_conv)
                 seen.add(direct_conv)
                 yield direct_conv
@@ -5611,6 +5647,17 @@ def _has_enabled_progress_policy(
     return True if matched else (False if complete else None)
 
 
+# 函数用途: 磁盘上的一个来源文件夹没有，或者是空的，这一页就没有什么可读；链接和别的东西交给逐页读的一侧拒绝。
+def _is_empty_folder(directory: Path) -> bool:
+    if resolve_kept_dir_ref(directory) is not None:
+        return False
+    try:
+        kind = step_looks.kind(directory)
+        return kind is None or S_ISDIR(kind) and not step_looks.names(directory, limit=STORAGE_LANE_SLICE_ENTRIES)
+    except OSError:  # absent: 看不了就不是空闲的证据，由逐页读的一侧给出未知
+        return False
+
+
 def _recovery_source_page(home, directory, deadline_out, *, matches, store_root, recheck_wake=False):
     """读取一页，保存首个正事实之后尚未消费的目录项。
 
@@ -5621,6 +5668,8 @@ def _recovery_source_page(home, directory, deadline_out, *, matches, store_root,
     matched = False
     deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000
     seen = 0 if deadline_out is None else len(deadline_out)
+    if _is_empty_folder(directory):
+        return False, True
     try:
         parts = directory.relative_to(home).parts
         generation = _pending_source_stamp(directory)

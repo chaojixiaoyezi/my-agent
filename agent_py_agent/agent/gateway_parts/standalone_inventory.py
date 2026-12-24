@@ -27,7 +27,6 @@ from ..conversation.input_dependencies import validate_input_dependency_record
 from ..conversation.models import ConversationThread, ThreadTaskLink
 from ..conversation.session_tasks import SESSION_TASK_STATUSES, SessionTask
 from ..conversation.store_io import safe_file_stem
-from ..owner_wake_discovery import _STORE_ROOT_PATTERNS
 from ..runtime_db.operations import (
     AGENT_RUN_TERMINAL_STATUSES,
     OP_CANCELLED,
@@ -53,6 +52,13 @@ from .standalone_runtime_inventory import (
     runtime_responsibility_snapshot,
 )
 from .standalone_stop import NORMAL_STOP_KINDS
+
+# 会话库可能在的位置（同 owner_wake_discovery._store_folders），全部是固定深度。
+_STORE_ROOT_PATTERNS = (
+    "workspace/runtime/workspaces/*/conversations",
+    "conversations",
+    "data/conversations",
+)
 
 
 # LLM: 目录遍历只持原root的FD链；失败关闭，调用方负责关闭成功返回的描述符。

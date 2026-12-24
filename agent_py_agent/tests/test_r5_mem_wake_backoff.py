@@ -155,6 +155,8 @@ def test_paged_wake_rechecks_one_live_witness_without_starving_a_later_wake(tmp_
     queue = tmp_path / "wake_queue/normal"
     queue.mkdir(parents=True)
     names = [f"wake-{n}.json" for n in range(130)]
+    for name in names:
+        (queue / name).touch()
     live = {names[0], names[-1]}
     reads = []
 

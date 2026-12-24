@@ -23,6 +23,7 @@ from itertools import chain, islice
 from pathlib import Path
 from typing import Any
 
+from ....common import step_looks
 from ....common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
 from ....common.json_io import locked_json_path, write_private_json_file_atomic
 from ....common.nofollow_fs import open_directory_beneath, open_readonly_file_beneath
@@ -230,6 +231,12 @@ def _runtime_file_facts(db: Path, run_id: str, payload: dict[str, Any]) -> tuple
         return status, pending
 
 
+# 函数用途: 文件夹没有，或者是空的；同一步里只看一眼，没变过就不再列。是链接就不算，交给下面照旧拒绝。
+def _nothing_in(folder: Path) -> bool:
+    kind = step_looks.kind(folder)
+    return kind is None or stat.S_ISDIR(kind) and not step_looks.names(folder, limit=1)
+
+
 # LLM: 游标、目录身份和本轮正事实共用一个LRU条目；穷尽、换身份、淘汰或观察异常一起关闭，安静单页不占缓存。
 # 函数用途: 在同一锁内枚举并观察至多max_dirs项，返回目录页、穷尽标志和整轮累计正事实；不写磁盘。
 def agent_projection_page(owner_home: Path, max_dirs: int, *, purpose: str,
@@ -238,6 +245,8 @@ def agent_projection_page(owner_home: Path, max_dirs: int, *, purpose: str,
     with _SCAN_LOCK:
         key = (str(root), purpose)
         cached = _SCANS.pop(key, None)
+        if cached is None and _nothing_in(root):
+            return [], True, False
         if root.is_symlink() or not root.is_dir() or max_dirs <= 0:
             if cached:
                 cached[1].close()

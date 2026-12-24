@@ -13,6 +13,7 @@ import os
 import shutil
 import sqlite3
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import nullcontext
@@ -31,6 +32,7 @@ _TESTS = str(Path(__file__).resolve().parent) + os.sep
 _REAL: dict[tuple[Any, str], Callable[..., Any]] = {}
 _WRAPPED: dict[tuple[Any, str], Callable[..., Any]] = {}
 _UNREADABLE = (OSError, sqlite3.Error, RuntimeError, ValueError)
+_LOOKING = threading.local()
 
 
 # 函数用途: 看一眼一条记录：用产品自己的只读看法，没人开着的库不留下日志文件，目录的时间也不动。
@@ -112,6 +114,16 @@ def _roots(directory: Path, *, below: bool) -> Iterator[tuple[Path, str]]:
 
 def _rows_below(directory: Path, *, below: bool) -> list[Path]:
     """这个目录下面所有已经进库的记录的路径。"""
+    if getattr(_LOOKING, "on", False):  # 有的测试在每条 SQL 执行时列一次目录：列目录自己发出的 SQL 不再列
+        return []
+    _LOOKING.on = True
+    try:
+        return _find_rows(directory, below=below)
+    finally:
+        _LOOKING.on = False
+
+
+def _find_rows(directory: Path, *, below: bool) -> list[Path]:
     found = []
     for root, scope in _roots(directory, below=below):
         try:

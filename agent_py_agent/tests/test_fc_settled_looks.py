@@ -108,8 +108,8 @@ def test_a_link_is_never_remembered(tmp_path, later):
 
 def test_a_folder_is_listed_again_only_after_it_changed(tmp_path, later, monkeypatch):
     listed, folder = [], tmp_path / "grants"
-    listdir = os.listdir
-    monkeypatch.setattr(settled_files.os, "listdir", lambda name: listed.append(name) or listdir(name))
+    scandir = os.scandir
+    monkeypatch.setattr(settled_files.os, "scandir", lambda name: listed.append(name) or scandir(name))
     assert settled_files.settled_names(folder) == ()
     folder.mkdir()
     (folder / "b").touch()
@@ -119,6 +119,15 @@ def test_a_folder_is_listed_again_only_after_it_changed(tmp_path, later, monkeyp
     _a_tick_later()
     (folder / "c").touch()
     assert settled_files.settled_names(folder) == ("a", "b", "c") and len(listed) == 2
+
+
+# 只想知道"多不多"的人不把大文件夹整个列出来，没列全的也不能当成全部记下来。
+def test_a_limited_listing_is_not_taken_for_the_whole(tmp_path, later):
+    for number in range(5):
+        (tmp_path / f"{number}").touch()
+    assert len(settled_files.settled_names(tmp_path, limit=2)) == 3
+    assert settled_files.settled_names(tmp_path) == ("0", "1", "2", "3", "4")
+    assert settled_files.settled_names(tmp_path, limit=5) == ("0", "1", "2", "3", "4")
 
 
 def _home(tmp_path):

@@ -11,6 +11,14 @@ from pathlib import Path
 from typing import Any
 
 from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.agent.user_space.kept_file_families import FAMILIES
+
+
+def use_every_family(home: Path) -> None:
+    """这个人的每一类记录都已经用过一次。一类记录第一次用到时才换进库，那一次目录的代次会变；数“没变就不再读”的用例要从这之后数起。"""
+    for family in FAMILIES.values():
+        if family.scope == "user" and not kept_files.is_family_marked(home, family):
+            kept_files.switch_family(home, family)
 
 
 def kept_bytes(path: Path) -> bytes:

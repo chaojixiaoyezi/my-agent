@@ -121,3 +121,40 @@ def test_a_link_below_a_proven_folder_is_followed_as_before(folder, tmp_path):
         assert step_looks.step_real_path(folder / "linked/x.json") == away / "x.json"
         with pytest.raises(FileNotFoundError):
             step_looks.step_real_path(folder / "none.json", strict=True)
+
+
+# 多半没有的固定文件名：没有的靠文件夹那一眼，有的每一步都看它自己，就地改的内容不会动文件夹。
+def test_a_file_that_is_there_is_looked_at_itself(folder, looks):
+    names = "quota.json", "retention.json", "runtime.db", "nowhere/below"
+
+    def entries():
+        with step_looks.one_step():
+            return [step_looks.entry_if_there(folder / name) for name in names]
+
+    before = entries()
+    assert before[0] is not None and before[1:] == [None] * 3
+    looks.clear()
+    with open(folder / "quota.json", "a", encoding="utf-8") as stream:
+        stream.write(" ")
+    after = entries()
+    assert after[0].st_size == before[0].st_size + 1 and after[1:] == [None] * 3
+    assert looks == [str(folder), str(folder / "quota.json")]
+
+
+def test_the_names_of_a_folder_are_listed_once(folder, monkeypatch):
+    listed, scandir = [], os.scandir
+    monkeypatch.setattr(os, "scandir", lambda path: listed.append(os.fspath(path)) or scandir(path))
+    (folder / "memory" / "a").touch()
+
+    def names(limit=None):
+        with step_looks.one_step():
+            return step_looks.names(folder / "memory", limit=limit), step_looks.names(folder / "nowhere")
+
+    assert names() == names() == (("a",), ()) and len(listed) == 1
+    time.sleep(0.02)
+    (folder / "memory" / "b").touch()
+    assert names() == (("a", "b"), ()) and names(limit=1) == (("a", "b"), ()) and len(listed) == 2
+    (folder / "link").symlink_to(folder / "memory")
+    with step_looks.one_step():
+        assert step_looks.names(folder / "link") == ("a", "b")
+        assert step_looks.names(folder / "quota.json") == ()

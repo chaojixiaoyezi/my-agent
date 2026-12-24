@@ -11,6 +11,8 @@ import os
 import stat
 import time
 from collections.abc import Callable, Sequence
+from contextlib import closing
+from itertools import islice
 from typing import TypeVar
 
 from .bounded_byte_cache import ShardedByteBudgetCache
@@ -73,21 +75,27 @@ def settled_private_bytes(root: str | os.PathLike[str], parts: tuple[str, ...], 
         return None
 
 
+# LLM: seen 同 settled_bytes；它是链接时照旧自己跟过去看。limit 给"多了就换别的办法"的人用：最多列到多出一个，没列全的不记下来。
 # 函数用途: 文件夹里的名字；文件夹没变过就直接给上次列出来的。文件夹不在是空的。
-def settled_names(directory: str | os.PathLike[str]) -> tuple[str, ...]:
+def settled_names(directory: str | os.PathLike[str], *, seen: tuple[os.stat_result, int] | None = None,
+                  limit: int | None = None) -> tuple[str, ...]:
     name, looked_at = os.fspath(directory), time.time_ns()
     try:
-        info = os.stat(name)
+        if seen is None or stat.S_ISLNK(seen[0].st_mode):
+            info = os.stat(name)
+        else:
+            info, looked_at = seen
+        if not stat.S_ISDIR(info.st_mode):
+            return ()
+        signature, key = cache_stat_signature(info), name + os.sep
+        kept = _SETTLED.get(key)
+        if kept is not None and kept[0] == signature:
+            return kept[1]
+        with closing(os.scandir(name)) as found:
+            names = tuple(sorted(entry.name for entry in islice(found, None if limit is None else limit + 1)))
     except (FileNotFoundError, NotADirectoryError):  # absent: 从来没有往这个文件夹里放过东西，等于一个名字也没有
         return ()
-    if not stat.S_ISDIR(info.st_mode):
-        return ()
-    signature, key = cache_stat_signature(info), name + os.sep
-    kept = _SETTLED.get(key)
-    if kept is not None and kept[0] == signature:
-        return kept[1]
-    names = tuple(sorted(os.listdir(name)))
-    if _was_settled(signature, looked_at):
+    if (limit is None or len(names) <= limit) and _was_settled(signature, looked_at):
         _SETTLED.put(key, (signature, names), len(key) + sum(map(len, names)))
     return names
 

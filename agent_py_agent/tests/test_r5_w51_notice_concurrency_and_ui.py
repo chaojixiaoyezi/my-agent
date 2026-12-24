@@ -16,6 +16,7 @@ from agent_py_agent.agent.gateway_parts import conversation_status_view, http_ha
 from agent_py_agent.agent.gateway_parts.control_service import GatewayControlScope
 from agent_py_agent.agent.gateway_parts.notice_page_delivery import NoticePage, NoticePageDelivery
 from agent_py_agent.agent.gateway_parts.read_views import ReadView, directory_stamp
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.admin_channel_identity import (
     bind_admin_channel_identity,
     remove_admin_channel_identity,
@@ -36,6 +37,7 @@ from agent_py_agent.cli.chat_parts.tui_threading import (
 from agent_py_agent.cli.chat_parts.tui_view_model import TuiSyncObservation
 from agent_py_agent.tests import test_architecture_guardrails as guardrails
 from agent_py_agent.tests import test_gateway_delegated_scope_contract as gateway_case
+from agent_py_agent.tests.kept_helpers import use_every_family
 from agent_py_agent.tests.support.slice_clock import product_clock as product_clock
 from agent_py_agent.tests.test_r4_parked_binding_delivery import (
     _begin as _begin_scoped,
@@ -155,6 +157,8 @@ def test_notice_page_idle_long_poll_timeout_reuses_snapshot_without_second_read(
     seed = client.request_background_notices("idle-reuse", after=0, cursor_thread_id=thread)
     assert seed["ok"] and seed["thread_id"] == thread
 
+    kept_files.enable_gateway_on_startup(server.paths.root)
+    use_every_family(agent.home_paths.owner_home_dir)
     calls = [0]
     original_read = http_handlers.read_gateway_client_notices
 
@@ -476,6 +480,8 @@ def test_notice_page_slow_expiry_stat_does_not_stall_shared_reactor_for_other_ow
         code_b1, seed_b = _end_scoped(_begin_scoped(stack, server, agent, "/client/notices", "bob", "feishu", "conv-b", base_b))
         assert code_b1 == 200 and seed_b["ok"] is True and seed_b["thread_id"] == thread_b and seed_b["event_stream_id"]
 
+        for owner_home in (agent.home_paths.owner_home_dir, home / "owners/providers/feishu/users/bob"):
+            use_every_family(owner_home)
         read_calls = {"conv-a": 0, "conv-b": 0}
         original_read = http_handlers.read_gateway_client_notices
 
