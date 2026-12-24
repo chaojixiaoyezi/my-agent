@@ -2600,11 +2600,8 @@ def write_gateway_request(paths: GatewayPaths, payload: dict) -> Path:
 
     request_id = str(payload["id"])
     target = paths.inbox / f"{request_id}.json"
-    kept = _kept_files()
-    tx_scope = kept.transaction(paths.root, scope="gateway", durable=True) if kept.is_enabled(paths.root, scope="gateway") else nullcontext()
-    with tx_scope:
-        with reserve_gateway_inbox(paths, payload, source="request"):
-            write_json_file_atomic(target, payload, sort_keys=True, durability="admission")
+    with reserve_gateway_inbox(paths, payload, source="request"):
+        write_json_file_atomic(target, payload, sort_keys=True, durability="admission")
     from ..observability.concurrency_metrics import gateway_request_enqueued
 
     gateway_request_enqueued()  # §6-A 进队计数(与 claimed 对比:排队饿死 vs 认领后卡首轮一眼可分)
@@ -2649,19 +2646,17 @@ def write_gateway_request_once(paths: GatewayPaths, payload: dict, *, commit_tra
         )
         return queue_gateway_input_locked(paths, receipt)
 
-    kept = _kept_files()
     with gateway_input_transition(paths, request_id):
-        tx_scope = kept.transaction(paths.root, scope="gateway", durable=True) if kept.is_enabled(paths.root, scope="gateway") else nullcontext()
-        with tx_scope:
-            window[0] = True
-            try:
-                receipt, created = commit() if commit_transition is None else commit_transition(commit)
-            finally:
-                window[0] = False
+        window[0] = True
+        try:
+            receipt, created = commit() if commit_transition is None else commit_transition(commit)
+        finally:
+            window[0] = False
+    kept = _kept_files()
     if created:
         from .request_event_hub import notify_committed
-        notify_committed(paths, request_id, "written", payload=payload)
-    kept = _kept_files()
+
+        kept.after_commit(paths.root, lambda: notify_committed(paths, request_id, "written", payload=payload))
     for folder in (paths.inbox, paths.processing, paths.done, paths.failed):
         candidate = folder / f"{request_id}.json"
         present = kept.exists(candidate) if kept.active_ref(candidate) is not None else candidate.is_file()

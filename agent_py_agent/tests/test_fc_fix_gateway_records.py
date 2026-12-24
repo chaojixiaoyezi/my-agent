@@ -116,3 +116,37 @@ def test_first_confirmation_is_still_pending_after_reopen(paths, monkeypatch):
     monkeypatch.setattr(recovery.time, "time", lambda: 10_006.0)
     assert recovery._refresh_terminal_discovery(paths, fresh_index, force=True)
     assert fresh_index.page("terminal") == ((key, version),)
+
+
+@pytest.mark.parametrize("stable", [False, True])
+def test_record_lock_and_source_commit_callback_precede_writer(paths, monkeypatch, stable):
+    from agent_py_agent.agent.gateway_parts import io
+
+    payload = {"id": "ordinary", "kind": "ask", "goal": "合成问题", "status": "pending",
+               "metadata": {"client_input_digest": "2" * 64, "message_id": "m1"}}
+    observations = []
+    original = io._private_json_lock
+
+    def record(where):
+        with kept_files.read_connection(paths.root) as conn:
+            observations.append((where, conn.in_transaction))
+
+    @contextmanager
+    def observe(path, **kwargs):
+        record("record_lock")
+        with original(path, **kwargs):
+            yield
+
+    def source_commit(commit):
+        record("source_commit")
+        return commit()
+
+    monkeypatch.setattr(io, "_private_json_lock", observe)
+    if stable:
+        target, created = io.write_gateway_request_once(paths, payload, commit_transition=source_commit)
+        assert created and ("source_commit", False) in observations
+    else:
+        target = io.write_gateway_request(paths, payload)
+    assert kept_exists(target)
+    assert ("record_lock", False) in observations
+    assert all(not active for _, active in observations)
