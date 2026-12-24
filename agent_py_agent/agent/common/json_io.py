@@ -807,9 +807,7 @@ def append_private_jsonl_records_unlocked(path: Path, records: list[dict[str, ob
             try:
                 info = os.fstat(descriptor)
                 size = int(info.st_size)
-                if size:
-                    os.lseek(descriptor, size - 1, os.SEEK_SET)
-                if not size or os.read(descriptor, 1) == b"\n":
+                if not size or os.pread(descriptor, 1, size - 1) == b"\n":
                     if stat.S_IMODE(info.st_mode) & 0o077:
                         _tighten_private_file(path)
                     data = _encode_text(blob, newline="")

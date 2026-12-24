@@ -169,12 +169,12 @@ def _verify_record_exists(path: Path, *, key: str, value: str, expected: dict[st
 def _read_tail_jsonl_text(path: Path, *, min_bytes: int) -> str | None:
     try:
         with path.open("rb") as handle:
-            handle.seek(0, 2)
-            size = handle.tell()
+            size = os.fstat(handle.fileno()).st_size
             if size <= 0:
                 return None
             start = max(0, size - max(0, int(min_bytes)))
-            handle.seek(start)
+            if start:
+                handle.seek(start)
             raw = handle.read(size - start)
     except OSError:
         return None

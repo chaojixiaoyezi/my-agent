@@ -188,6 +188,13 @@ def _history_writer(path: Path) -> _HistoryWriter:
         return writer
 
 
+def _export_file_size(path):
+    try:
+        return path.stat().st_size
+    except FileNotFoundError:  # absent: the first export starts at byte zero
+        return 0
+
+
 # LLM: 单根投影只负责历史检索与导出，不产生请求完成事实；调用方仍核canonical。
 # 类用途: 用唯一请求键维护历史，分批接收旧JSONL并恢复未完成导出。
 class GatewayHistoryIndex:
@@ -418,7 +425,7 @@ class GatewayHistoryIndex:
         if (row is None or row["export_path"] == "@history") and self._meta(conn, "compat") == "1":
             current = offsets.get("@history")
             if current is None:
-                current = self.paths.history.stat().st_size if self.paths.history.exists() else 0
+                current = _export_file_size(self.paths.history)
             if current + size <= 256 * 1024:
                 if row is not None and row["export_path"] == "@history":
                     return "@history", 0, "replace"
@@ -430,10 +437,7 @@ class GatewayHistoryIndex:
         export_path = f"history_segments/{_day_key(time.time())}.jsonl"
         offset = offsets.get(export_path)
         if offset is None:
-            try:
-                offset = (self.paths.root / export_path).stat().st_size
-            except FileNotFoundError:
-                offset = 0
+            offset = _export_file_size(self.paths.root / export_path)
         return export_path, offset, "append"
 
     def _append_daily_export(self, row, payload):
@@ -529,7 +533,7 @@ class GatewayHistoryIndex:
             except FileNotFoundError:
                 existing = b""
             if existing != data:
-                current_size = self.paths.history.stat().st_size if self.paths.history.exists() else 0
+                current_size = _export_file_size(self.paths.history)
                 if existing and data.startswith(existing) and current_size == row["export_offset"] + len(existing):
                     # 原意图只拥有它自己的准确尾部前缀；不截断别的记录或任意损坏历史。
                     descriptor = os.open(self.paths.history, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))

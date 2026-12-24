@@ -1269,13 +1269,14 @@ def _append_frame(
             os.close(fd)
     finally:
         os.close(directory)
+    line_sha = sha256_hex(line)
     if anchor is not None:
-        pending = (segment, start, len(line), sha256_hex(line))
+        pending = (segment, start, len(line), line_sha)
         db.execute('INSERT INTO progress VALUES (?,?)', (_PENDING_PUBLICATION, _encode(pending)))
         db.sparse_publication = True
     db.execute(
         'UPDATE segments SET size=?,packed_at=max(packed_at,?),mtime_ns=?,last_offset=?,tail_sha=? WHERE name=?',
-        (start + len(line), now, current_info.st_mtime_ns, start, sha256_hex(line), segment),
+        (start + len(line), now, current_info.st_mtime_ns, start, line_sha, segment),
     )
 
     return (segment, start, len(line), digest, path, updated, now)
@@ -1648,8 +1649,7 @@ def _check_segment_options(period, max_bytes):
         raise ValueError('TASK_PACK_OPTIONS: period must be day/week and max_bytes nonnegative')
 
 
-def _new_version(owner, db, task_id):
-    entry = _indexed_head(db, task_id)
+def _new_version(owner, task_id, entry):
     stamp = _source_stamp(owner, task_id + '.json')
     legacy_ns = stamp[3] if stamp else 0
     current_ns = _head_version(entry, _head_progress(entry)) if entry is not None else 0
@@ -2189,11 +2189,10 @@ def _replace_rounds(owner, db, row, version, now, period, max_bytes):
     row.update(rounds=[], token_usage=_sum_usage(rows))
 
 
-def _append_head_anchor(owner, db, row, max_bytes):
+def _append_head_anchor(owner, row, max_bytes, entry):
     ref = row.get('_rounds')
     if not ref or ref.get('retired') or ref['stamp'][0] or ref['stamp'][2] >= TELEMETRY_VOLUME_MAX_BYTES:
         return None
-    entry = _indexed_head(db, row['task_id'])
     if entry is None:
         return None
     progress = _head_progress(entry)
@@ -2224,7 +2223,8 @@ def save_packed_task(owner, row, *, period, max_bytes, replace_rounds=False, app
     capacity = None
     now = time.time()
     with _pack_db(owner, write=True) as db:
-        version = _new_version(owner, db, row['task_id'])
+        entry = _indexed_head(db, row['task_id'])
+        version = _new_version(owner, row['task_id'], entry)
         rounds = row.get('rounds', [])
         if replace_rounds or rounds:
             db.execute('DELETE FROM rounds WHERE task_id=?', (row['task_id'],))
@@ -2233,7 +2233,7 @@ def save_packed_task(owner, row, *, period, max_bytes, replace_rounds=False, app
         if append is not None:
             root_run_id = row.get('root_run_id')
             if not replace_rounds and not rounds and (root_run_id or not append.get('root_run_id')):
-                anchor = _append_head_anchor(owner, db, row, max_bytes)
+                anchor = _append_head_anchor(owner, row, max_bytes, entry)
             try:
                 _add_round(owner, db, row, append, version, now, period, max_bytes, anchor=anchor)
             except _RoundCapacityReached as exc:
@@ -3221,7 +3221,7 @@ def _maintain_packed(request, owner, policy, result):
                     return
                 if retire_rounds:
                     row['_rounds']['retired'] = True
-                version = _new_version(owner, db, task_id)
+                version = _new_version(owner, task_id, _indexed_head(db, task_id))
                 _store_metadata(
                     owner,
                     db,

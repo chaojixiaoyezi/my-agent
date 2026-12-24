@@ -431,7 +431,8 @@ class LocalStoreEventMixin:
     ) -> list[LocalStoreEvent]:
         events: list[LocalStoreEvent] = []
         records: list[dict[str, Any]] = []
-        with local_store_stage("local_store_event_sql_ms"):
+
+        def sql_rows():
             for event_type, record_id, payload in entries:
                 event = LocalStoreEvent(
                     event_id=str(uuid.uuid4()),
@@ -441,13 +442,7 @@ class LocalStoreEventMixin:
                     created_at=time.time(),
                 )
                 payload_json = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-                conn.execute(
-                    """
-                    INSERT INTO events(event_id, event_type, record_id, payload_json, created_at)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (event.event_id, event.event_type, event.record_id, payload_json, event.created_at),
-                )
+                yield (event.event_id, event.event_type, event.record_id, payload_json, event.created_at)
                 events.append(event)
                 records.append({
                     "event_id": event.event_id,
@@ -456,6 +451,16 @@ class LocalStoreEventMixin:
                     "payload": event.payload,
                     "created_at": event.created_at,
                 })
+
+        with local_store_stage("local_store_event_sql_ms"):
+            if entries:
+                conn.executemany(
+                    """
+                    INSERT INTO events(event_id, event_type, record_id, payload_json, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    sql_rows(),
+                )
         # 私有追加：0600/0700，存量宽权限事件流水下次写入即收紧；内容逐字节不变。
         with local_store_stage("local_store_event_jsonl_ms"):
             if append_records is None:
