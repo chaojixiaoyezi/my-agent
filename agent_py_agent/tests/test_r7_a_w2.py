@@ -184,7 +184,8 @@ def test_cold_valid_reads_are_independent_and_do_not_install_an_index(tmp_path, 
         cold.save(task)
     missing = tmp_path / "never-created"
     absent = SubAgentPersistenceService(SimpleNamespace(workspace=missing))
-    assert _current(absent, statuses=("RUNNING",)).load_errors and not missing.exists()
+    absent_report = _current(absent, statuses=("RUNNING",))
+    assert not absent_report.load_errors and not absent_report.runs and not missing.exists()
 
 
 def test_old_schema_backfills_memberships_with_existing_coverage_protocol(tmp_path, monkeypatch):

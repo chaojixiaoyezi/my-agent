@@ -424,11 +424,11 @@ journal=pathlib.Path(p['journal']); phase=p['phase']
 req=StorageLaneRequest('conversation_ledgers',h,p['now'],json.loads(journal.read_text()),StorageLaneBudget(16,None,None),False,False,None,None)
 def named(fd,name,path):
     return fd is not None and name==path.name and os.path.samestat(os.fstat(fd),path.parent.stat())
-orig_remove=kept_files.remove
-def cut_remove(path,*args,**kw):
+orig_delete=kept_files.delete_row_cas
+def cut_delete(path,*args,**kw):
     target=pathlib.Path(path)
     if phase=='before_d' and target==paths[2]: os._exit(74)
-    result=orig_remove(path,*args,**kw)
+    result=orig_delete(path,*args,**kw)
     if (phase=='after_d' and target==paths[2]) or (phase=='after_h' and target==paths[0]): os._exit(74)
     return result
 orig=m._cleanup_orphan_lock_at
@@ -437,7 +437,7 @@ def cleanup(fd,name,**kw):
     if removed and ((phase=='after_hl' and named(fd,name,paths[1])) or (phase=='after_dl' and named(fd,name,paths[3]))): os._exit(74)
     return removed
 if phase!='resume':
-    kept_files.remove=cut_remove; m._cleanup_orphan_lock_at=cleanup
+    kept_files.delete_row_cas=cut_delete; m._cleanup_orphan_lock_at=cleanup
 for i in range(192):
     (pathlib.Path(p['arrivals'])/f'child-{phase}-{i}').touch()
     row=validate_lane_receipt(m.maintain_conversation_ledgers_lane(req))
@@ -451,8 +451,8 @@ sys.exit(75)
 
 
 @pytest.mark.parametrize('provider', ['local', 'feishu'])
-@pytest.mark.parametrize('phase,cut_state', [('before_d', (1, 1, 1, 1)), ('after_d', (1, 1, 0, 1)),
-    ('after_h', (0, 1, 0, 1)), ('after_hl', (0, 0, 0, 1)), ('after_dl', (0, 0, 0, 0))])
+@pytest.mark.parametrize('phase,cut_state', [('before_d', (1, 1, 1, 1)), ('after_d', (1, 1, 1, 1)),
+    ('after_h', (1, 1, 1, 1)), ('after_hl', (0, 0, 0, 1)), ('after_dl', (0, 0, 0, 0))])
 def test_prior_cursor_recovers_each_retirement_boundary_in_a_new_process(tmp_path, provider, phase, cut_state):
     base = tmp_path / 'base'
     store, req, tasks = _case(base, provider)

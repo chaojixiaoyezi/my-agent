@@ -94,6 +94,8 @@ def _tree(root):
     files = {}
     for folder, _dirs, names in os.walk(root):
         for name in names:
+            if name in ("runtime.db", "runtime.db-wal", "runtime.db-shm"):
+                continue
             path = Path(folder) / name
             info = path.lstat()
             files[path] = (hashlib.sha256(path.read_bytes()).hexdigest(), info.st_mtime_ns, info.st_mode, info.st_ino)
@@ -336,9 +338,12 @@ print(json.dumps({"link": link.status, "state": state["status"], "closeout": don
 def test_old_releases_read_and_write_runs_whose_locks_were_retired(owner, release, tree):
     if tree is None:
         pytest.skip(f"{release} source export not available")
+    from agent_py_agent.cli.kept_export import export_person
+
     task, work = _run(owner, 11)
     # The public pass, so the marker the old release reads carries this release's run_workspace_locks receipt.
     assert _maintain(owner.home)["retired"] == 6
+    export_person(Path(owner.home.owner_home_dir))
     state = (work / "state.json").read_bytes()
     env = {"PATH": "/usr/bin:/bin", "HOME": str(Path(owner.home.root).parent),
            "MY_AGENT_HOME": str(owner.home.root), "PYTHONPATH": str(tree), "PYTHONDONTWRITEBYTECODE": "1"}
