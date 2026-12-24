@@ -171,7 +171,7 @@ class _LedgerPass:
             ).fetchone(), scope=ref.family.scope)
             if body is None:
                 raise _Keep("changed")
-            raw_bytes = bytes(body[0])
+            raw_bytes = ref.family.plain(body[0])
             self.result["bytes"] += st.st_size
             try:
                 parsed = json.loads(raw_bytes.decode("utf-8"))

@@ -1,10 +1,13 @@
 """看一眼一个不存在的人，不建他的文件夹；接收老用户的旧文件，每份只读一遍。"""
 from __future__ import annotations
 
+import errno
 import json
 import os
+import sqlite3
 import subprocess
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -185,3 +188,77 @@ def test_a_mark_is_asked_over_the_connection_that_is_already_open(tmp_path, monk
                             lambda *args, **options: opened.append(args) or real(*args, **options))
         assert kept_files.active_ref(path) is not None and kept_files.read(path) == b"{}"
     assert opened == []
+
+
+# 一个人歇了一会儿之后的第一句话：收话的那条连接正在打开库，终端挂着的通知请求这时来看。
+@pytest.mark.parametrize("met", ["busy", "wal-without-shm"])
+def test_a_look_that_meets_an_opening_uses_an_ordinary_connection(tmp_path, monkeypatch, met):
+    person = _person(tmp_path)
+    path = _task_path(person, "task-1")
+    kept_files.write(path, b"{}")
+    kept_files.close_connections(person)
+    tried = []
+
+    def collide(*args, **options):
+        tried.append(met)
+        if met == "busy":
+            error = sqlite3.OperationalError("database is locked")
+            error.sqlite_errorcode, error.sqlite_errorname = sqlite3.SQLITE_BUSY, "SQLITE_BUSY"
+            raise error
+        raise readonly_sqlite.projection_read_failure(
+            readonly_sqlite._WalCoverageUnavailable(errno.EAGAIN, "no shm"), person / "runtime.db", "not_started")
+
+    monkeypatch.setattr(readonly_sqlite, "readonly_sqlite_connection", collide)
+    with kept_files.readonly_probe_scope(person) as look:
+        assert look().execute("SELECT count(*) FROM kept_files").fetchone()[0] == 1
+        assert kept_files.read(path) == b"{}"
+    assert tried == [met]
+    kept_files.close_connections(person)
+    with kept_files.writable_process_scope(False), pytest.raises((sqlite3.OperationalError, OSError)):
+        with kept_files.readonly_probe_scope(person) as look:
+            look()
+
+
+def test_a_look_keeps_a_refusal(tmp_path, monkeypatch):
+    person = _person(tmp_path)
+    kept_files.write(_task_path(person, "task-1"), b"{}")
+    kept_files.close_connections(person)
+
+    def refuse(*args, **options):
+        raise readonly_sqlite.projection_read_failure(PermissionError(errno.EACCES, "no"), person / "runtime.db", "not_started")
+
+    monkeypatch.setattr(readonly_sqlite, "readonly_sqlite_connection", refuse)
+    with pytest.raises(readonly_sqlite.ProjectionReadUnavailableError, match="access_denied"):
+        with kept_files.readonly_probe_scope(person) as look:
+            look()
+
+
+def test_looks_and_openings_at_the_same_time(tmp_path):
+    person = _person(tmp_path)
+    path = _task_path(person, "task-1")
+    kept_files.write(path, b"{}")
+    kept_files.close_connections(person)
+    stop = threading.Event()
+
+    def open_write_close():
+        count = 0
+        while not stop.is_set():
+            conn = sqlite3.connect(person / "runtime.db", timeout=5)
+            with conn:
+                conn.execute("UPDATE kept_files SET mtime_ns=mtime_ns+1")
+            conn.close()
+            count += 1
+        return count
+
+    def look_once():
+        with kept_files.readonly_probe_scope(person) as look:
+            return look().execute("SELECT count(*) FROM kept_files").fetchone()[0]
+
+    with ThreadPoolExecutor(5) as pool:
+        writer = pool.submit(open_write_close)
+        try:
+            for _ in range(20):
+                assert [f.result(timeout=30) for f in [pool.submit(look_once) for _ in range(4)]] == [1] * 4
+        finally:
+            stop.set()
+        assert writer.result(timeout=30) > 0

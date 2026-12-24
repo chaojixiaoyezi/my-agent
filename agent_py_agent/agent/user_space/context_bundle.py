@@ -326,15 +326,15 @@ def _prepare_kept_manifest(request, archive, archive_clean):
 
 def _write_manifest_row(conn, path, ref, raw):
     # 清单的键就是正文的摘要：键在、长度对，正文就是这一份。近一兆的正文不为比较再读一遍。
-    if conn.execute("SELECT 1 FROM kept_files WHERE family=? AND key=? AND length(body)=?",
+    if conn.execute(f"SELECT 1 FROM kept_files WHERE family=? AND key=? AND {ref.family.size_sql()}=?",
                     (ref.family.name, ref.key, len(raw))).fetchone() is None:
         kept_files.write(path, raw, durable=False)
 
 
 def _write_prepared_row(conn, path, ref, raw):
-    match = conn.execute("SELECT body = ? FROM kept_files WHERE family=? AND key=?",
-                         (raw, ref.family.name, ref.key)).fetchone()
-    if match is None or not match[0]:
+    saved = conn.execute("SELECT body FROM kept_files WHERE family=? AND key=?",
+                         (ref.family.name, ref.key)).fetchone()
+    if saved is None or ref.family.plain(saved[0]) != raw:
         kept_files.write(path, raw, durable=False)
 
 
@@ -347,17 +347,17 @@ def _join_bundle_fields(fields):
 
 def _current_bundle_fields(conn, ref, prior_key, bundle, fields, incoming_marks, explicit, zeros):
     # 只取这个 scope 可能同时更新的字段；现存的包坏了或属于别的 scope，照原来的做法用新包盖掉。
-    rows = conn.execute(
-        """WITH saved AS (
-              SELECT key, mtime_ns, CASE WHEN json_valid(CAST(body AS TEXT)) THEN CAST(body AS TEXT) END AS doc
-              FROM kept_files WHERE family=? AND key IN (?,?)
-           ) SELECT key, mtime_ns, json_type(doc), doc -> '$.scope',
-                    doc -> '$.artifact_refs', doc -> '$.tool_index_marks',
-                    doc -> '$.tool_index_since_ns', doc -> '$.tool_index_sources_complete'
-             FROM saved ORDER BY key DESC""",
+    saved = conn.execute(
+        "SELECT key, mtime_ns, body FROM kept_files WHERE family=? AND key IN (?,?) ORDER BY key DESC",
         (ref.family.name, ref.key, prior_key if incoming_marks is not None else ref.key),
-    )
-    for key, mtime, kind, scope, artifacts, marks, since, complete in rows:
+    ).fetchall()
+    for key, mtime, body in saved:
+        kind, scope, artifacts, marks, since, complete = conn.execute(
+            """SELECT json_type(doc), doc -> '$.scope', doc -> '$.artifact_refs', doc -> '$.tool_index_marks',
+                      doc -> '$.tool_index_since_ns', doc -> '$.tool_index_sources_complete'
+               FROM (SELECT CASE WHEN json_valid(raw) THEN raw END AS doc FROM (SELECT CAST(? AS TEXT) AS raw))""",
+            (ref.family.plain(body),),
+        ).fetchone()
         if kind != "object" or scope is None or json.loads(scope) != bundle["scope"]:
             continue
         patch = {}
@@ -433,7 +433,7 @@ def _carried_tool_index_window(
         packed = {}
     for prior in priors:
         kept_hit = kept_hits.get(prior)
-        loose = kept_hit is None and not archive_clean and prior.exists()
+        loose = kept_hit is None and not archive_clean and prior not in missing_for_packed
         if kept_hit is None and not loose and prior not in packed:
             continue
         source = kept_hit if kept_hit is not None else (prior if loose else packed[prior])

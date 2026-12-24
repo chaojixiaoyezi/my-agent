@@ -26,7 +26,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from ..common import step_looks
 from ..common.nofollow_fs import NoFollowPathError, ensure_private_dir
@@ -64,8 +64,8 @@ _Answer = TypeVar("_Answer")
 
 # measured: 2026-12-23 3.0s busy timeout absorbs local gateway WAL contention without stalling lanes
 _GATEWAY_SQLITE_TIMEOUT_SECONDS = 3.0
-# measured: 2026-12-23 2 idle pooled connections per gateway DB avoids handle growth across 45+ threads
-_GATEWAY_IDLE_POOL_MAX_COUNT = 2
+# measured: 2026-12-24 一句话里网关库最多三处同时在读写，池里只留 2 个时会关掉再开，每次 14 个文件调用；4 个就不再重开，最多多 4 个句柄
+_GATEWAY_IDLE_POOL_MAX_COUNT = 4
 # measured: 2026-12-23 512 keys per range-scan page stays under 32 KiB per fetch without full-table reads
 _LISTING_DEFAULT_PAGE_ROWS = 512
 # measured: 2026-12-23 a running request is 4-8 KB; with 4 KB pages each update also rewrote 2 overflow pages, a free-list
@@ -519,8 +519,13 @@ def _enter_probe_connection(probe: _ReadonlyProbeState) -> sqlite3.Connection:
             stable_wal_snapshot=True, readonly_shm=may_keep_shm_readonly(),
         ))
     if runtime_connection_served_at(probe.db_path) is None:
-        return enter(_user_repo(probe.root, writable=False)._runtime_connection(
-            deadline=probe.deadline, readonly_shm=may_keep_shm_readonly()))
+        try:
+            return enter(_user_repo(probe.root, writable=False)._runtime_connection(
+                deadline=probe.deadline, readonly_shm=may_keep_shm_readonly()))
+        except (ProjectionReadUnavailableError, sqlite3.OperationalError) as exc:
+            # keep: 正好有人在开或关这个库，改用平常的连接看
+            if not _look_met_an_opening(exc):
+                raise
     conn = enter(_user_repo(probe.root, writable=True)._kept_read_connection())._connection
     enter(_deadline_progress_guard(conn, probe.deadline, native_timeout=0.0, reused=True, interrupted_out=[False]))
     return conn
@@ -689,15 +694,23 @@ def read_connection(
         yield conn
 
 
+# LLM: 别的连接打开或关掉这个库时，会独占约 2 毫秒，或者一时只有 -wal 没有 -shm。只读连接不等人，撞上就看不成；
+#   平常的连接会等，也会自己把 -shm 建回来。只有会写库的进程能走平常的连接。权限、归属这类拒绝不改道。
+# 函数用途: 这次没看成，是不是撞上了别人开库、关库，可以改用平常的连接再看。
+def _look_met_an_opening(exc: ProjectionReadUnavailableError | sqlite3.OperationalError) -> bool:
+    transient = (exc.retryable if isinstance(exc, ProjectionReadUnavailableError)
+                 else classify_sqlite_operational_error(exc) == "bounded_backoff")
+    return transient and _WRITABLE_PROCESS
+
+
 def peek(root: Path, question: Callable[[sqlite3.Connection], _Answer], *, scope: KeptScope = "user") -> _Answer:
     """只看一眼就走：能只读打开就只读，不给冷用户留连接和日志文件。"""
     try:
         with _borrow_read_connection(root, scope, writable_hint=False) as conn:
             return question(conn)
     except (ProjectionReadUnavailableError, sqlite3.OperationalError) as exc:
-        # keep: 别的进程正在开或关这个库，独占约 2 毫秒，不等人的只读看不成；会写的进程走平常的连接再问一次
-        busy = isinstance(exc, ProjectionReadUnavailableError) or classify_sqlite_operational_error(exc) == "bounded_backoff"
-        if not (busy and _WRITABLE_PROCESS):
+        # keep: 正好有人在开或关这个库，走平常的连接再问一次
+        if not _look_met_an_opening(exc):
             raise
     with _borrow_read_connection(root, scope, writable_hint=True) as conn:
         return question(conn)
@@ -726,6 +739,7 @@ def close_connections(root: Path | None = None, *, scope: KeptScope | None = Non
         _ENABLED_FAMILIES.clear()
         _GATEWAY_SCHEMA_READY.clear()
         _CHECKED_LEGACY_FAMILIES.clear()
+        _ARCHIVED_ROOTS.clear()
         for hook in tuple(_CLOSE_HOOKS):
             hook(None)
         return
@@ -749,6 +763,7 @@ def close_connections(root: Path | None = None, *, scope: KeptScope | None = Non
         for fkey in [k for k in _CHECKED_LEGACY_FAMILIES if k.startswith(prefix)]:
             _CHECKED_LEGACY_FAMILIES.discard(fkey)
         if item_scope == "gateway":
+            _ARCHIVED_ROOTS.discard(os.fspath(root))
             for hook in tuple(_CLOSE_HOOKS):
                 hook(root)
 
@@ -874,9 +889,29 @@ def is_enabled(root: Path, *, scope: KeptScope = "gateway") -> bool:
     return False
 
 
+# 有归档目录的网关；它只会出现，不会消失。本进程自己第一次建它的时候也先登记在这里，再动库里的行。
+_ARCHIVED_ROOTS: set[str] = set()
+
+
+def note_archive(root: Path) -> None:
+    _ARCHIVED_ROOTS.add(os.fspath(root))
+
+
+# LLM: “没有”只在写数据的那个进程（网关自己）里、只在这一步里算数：归档只由它自己建，建之前先 note_archive，别的线程随即看见；
+#   别的进程看不到这个登记，每次都看。
 def has_archive(root: Path) -> bool:
-    """网关有没有归档目录。归档会在运行中新建出来，所以每次都看，不记“没有”。"""
-    return os.path.exists(Path(root) / "archive")
+    """网关有没有归档目录。"""
+    name = os.fspath(root)
+    if name in _ARCHIVED_ROOTS:
+        return True
+
+    def look() -> bool:
+        return os.path.exists(os.path.join(name, "archive"))
+
+    if not (step_looks.once(("archive", name), look) if _WRITABLE_PROCESS else look()):
+        return False
+    _ARCHIVED_ROOTS.add(name)
+    return True
 
 
 class _LegacyLook:
@@ -1156,18 +1191,19 @@ def _save_gateway_row(
     expected: int | None = None,
 ) -> int | None:
     pending = int(family.is_pending(payload, conn, key))
+    stored = family.stored(payload)
     next_rev = _bump_family_changes_in_tx(conn, family.name)
     saved = conn.execute(
         """UPDATE kept_files SET body=?, mtime_ns=?, revision=MAX(revision + 1, ?)
             WHERE family=? AND key=? AND revision=coalesce(?, revision) RETURNING revision, pending""",
-        (payload, mtime_ns, next_rev, family.name, key, expected),
+        (stored, mtime_ns, next_rev, family.name, key, expected),
     ).fetchone()
     if saved is None:
         if expected is not None:
             return None
         conn.execute(
             "INSERT INTO kept_files(family, key, body, mtime_ns, revision, pending) VALUES (?, ?, ?, ?, ?, ?)",
-            (family.name, key, payload, mtime_ns, next_rev, pending),
+            (family.name, key, stored, mtime_ns, next_rev, pending),
         )
     elif saved[1] != pending:
         conn.execute("UPDATE kept_files SET pending=? WHERE family=? AND key=?", (pending, family.name, key))
@@ -1185,11 +1221,12 @@ def _save_user_row(
     *,
     expected: int | None = None,
 ) -> int | None:
+    stored = family.stored(payload)
     next_rev = _bump_family_changes_in_tx(conn, family.name)
     saved = conn.execute(
         """UPDATE kept_files SET body=?, mtime_ns=?, revision=MAX(revision + 1, ?)
             WHERE family=? AND key=? AND revision=coalesce(?, revision) RETURNING revision""",
-        (payload, mtime_ns, next_rev, family.name, key, expected),
+        (stored, mtime_ns, next_rev, family.name, key, expected),
     ).fetchone()
     if saved is not None:
         return int(saved[0])
@@ -1197,7 +1234,7 @@ def _save_user_row(
         return None
     conn.execute(
         "INSERT INTO kept_files(family, key, body, mtime_ns, revision) VALUES (?, ?, ?, ?, ?)",
-        (family.name, key, payload, mtime_ns, next_rev),
+        (family.name, key, stored, mtime_ns, next_rev),
     )
     return next_rev
 
@@ -1249,7 +1286,7 @@ def read(
         _note_observed_revision(path, 0)
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
     _note_observed_revision(path, int(row[1]))
-    return bytes(row[0])
+    return ref.family.plain(row[0])
 
 
 def read_with_stat(
@@ -1262,7 +1299,8 @@ def read_with_stat(
     ref = _require_ref(path, families=families)
     if _WRITABLE_PROCESS:
         _ensure_family_active(ref.root, ref.family)
-    if tail_bytes is None:
+    whole = tail_bytes is None or ref.family.packed
+    if whole:
         columns, params = "body, mtime_ns, revision", ()
     else:
         columns, params = "substr(body, -?, ?), mtime_ns, revision, length(body)", (tail_bytes, tail_bytes)
@@ -1274,10 +1312,12 @@ def read_with_stat(
     if row is None:
         _note_observed_revision(path, 0)
         return None
-    body = bytes(row[0])
+    body = ref.family.plain(row[0])
     rev = int(row[2])
     _note_observed_revision(path, rev)
-    size = len(body) if tail_bytes is None else int(row[3])
+    size = len(body) if whole else int(row[3])
+    if whole and tail_bytes is not None:
+        body = body[max(0, size - tail_bytes):]
     return body, KeptStat(st_size=size, st_mtime_ns=int(row[1]), revision=rev)
 
 
@@ -1294,6 +1334,10 @@ def read_slice(
         _ensure_family_active(ref.root, ref.family)
     start = max(0, int(offset))
     limit = max(1, int(max_bytes))
+    if ref.family.packed:
+        body = read(path, families=families)
+        start = start if start <= len(body) else 0
+        return body[start:start + limit], start
     with _borrow_read_connection(ref.root, ref.family.scope) as conn:
         size_row = conn.execute(
             "SELECT length(body) FROM kept_files WHERE family=? AND key=?",
@@ -1364,7 +1408,7 @@ def update(
             "SELECT body FROM kept_files WHERE family=? AND key=?",
             (ref.family.name, ref.key),
         ).fetchone()
-        current = bytes(row[0]) if row is not None else None
+        current = ref.family.plain(row[0]) if row is not None else None
         updated = fn(current)
         if not isinstance(updated, (bytes, bytearray)):
             raise TypeError("kept_files.update callback must return bytes")
@@ -1451,7 +1495,7 @@ def move(
         ).fetchone()
         if row is None:
             raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(src))
-        payload = bytes(row[0]) if data is None else bytes(data)
+        payload = src_ref.family.plain(row[0]) if data is None else bytes(data)
         stamp = (int(row[1]) if data is None else time.time_ns()) if mtime_ns is None else int(mtime_ns)
         if src_ref == dst_ref and data is None and mtime_ns is None:
             return int(row[2])
@@ -1502,7 +1546,7 @@ def stat_file(
         _ensure_family_active(ref.root, ref.family)
     with _borrow_read_connection(ref.root, ref.family.scope) as conn:
         row = conn.execute(
-            "SELECT length(body), mtime_ns, revision FROM kept_files WHERE family=? AND key=?",
+            f"SELECT {ref.family.size_sql()}, mtime_ns, revision FROM kept_files WHERE family=? AND key=?",
             (ref.family.name, ref.key),
         ).fetchone()
     if row is None:
@@ -1996,19 +2040,24 @@ def list_entries(
     families: Mapping[str, KeptFileFamily] = FAMILIES,
 ) -> tuple[tuple[str, int, int, bytes], ...]:
     """按 key 范围分页列出目录下已登记的文件项 (leaf_name, mtime_ns, revision, body)。"""
-    return _list_entry_columns(directory, pattern, after, limit, "body" if include_body else "X''", bytes, families)
+    if include_body:
+        return _list_entry_columns(directory, pattern, after, limit, lambda _family: "body",
+                                   lambda family, stored: family.plain(stored), families)
+    return _list_entry_columns(directory, pattern, after, limit, lambda _family: "X''",
+                               lambda _family, _nothing: b"", families)
 
 
 def list_stats(
     directory: Path, pattern: str = "*", *, families: Mapping[str, KeptFileFamily] = FAMILIES,
 ) -> tuple[tuple[str, int, int, int], ...]:
     """仅返回匹配的 (叶名, mtime_ns, revision, 正文字节数)，不取正文。"""
-    return _list_entry_columns(directory, pattern, "", None, "length(body)", int, families)
+    return _list_entry_columns(directory, pattern, "", None, KeptFileFamily.size_sql,
+                               lambda _family, size: int(size), families)
 
 
 def _list_entry_columns(
-    directory: Path, pattern: str, after: str, limit: int | None, column: Literal["body", "X''", "length(body)"],
-    convert: Callable[[Any], _Answer], families: Mapping[str, KeptFileFamily],
+    directory: Path, pattern: str, after: str, limit: int | None, column: Callable[[KeptFileFamily], str],
+    convert: Callable[[KeptFileFamily, Any], _Answer], families: Mapping[str, KeptFileFamily],
 ) -> tuple[tuple[str, int, int, _Answer], ...]:
     all_refs = resolve_kept_dirs(directory, families=families)
     if all_refs is None:
@@ -2036,7 +2085,8 @@ def _list_entry_columns(
             if upper is not None:
                 where.append("key < ?")
                 params.append(upper)
-            sql = f"SELECT key, mtime_ns, revision, {column} FROM kept_files WHERE {' AND '.join(where)} ORDER BY key"
+            sql = (f"SELECT key, mtime_ns, revision, {column(item.family)} FROM kept_files "
+                   f"WHERE {' AND '.join(where)} ORDER BY key")
             if limit is not None:
                 sql += " LIMIT ?"
                 params.append(int(limit))
@@ -2045,31 +2095,12 @@ def _list_entry_columns(
                 if "/" in leaf:
                     continue
                 if pattern == "*" or fnmatchcase(leaf, pattern):
-                    collected.append((leaf, int(mtime_ns), int(rev), convert(value)))
+                    collected.append((leaf, int(mtime_ns), int(rev), convert(item.family, value)))
     if len(selected) > 1:
         collected.sort(key=lambda item: item[0])
     if limit is not None and len(collected) > limit:
         return tuple(collected[:limit])
     return tuple(collected)
-
-
-def names_containing(
-    directory: Path,
-    text: bytes,
-    *,
-    families: Mapping[str, KeptFileFamily] = FAMILIES,
-) -> tuple[str, ...]:
-    """列出目录里正文含有这段字节的记录名；在库里比对，不把正文读出来。"""
-    ref = resolve_kept_dir_ref(directory, families=families)
-    if ref is None:
-        raise ValueError(f"directory is not a registered kept family directory: {directory}")
-    prefix = ref.key_prefix
-    with _borrow_read_connection(ref.root, ref.family.scope) as conn:
-        rows = conn.execute(
-            "SELECT key FROM kept_files WHERE family=? AND substr(key, 1, ?)=? AND instr(body, ?) > 0 ORDER BY key",
-            (ref.family.name, len(prefix), prefix, text),
-        ).fetchall()
-    return tuple(name for name in (str(row[0])[len(prefix):] for row in rows) if "/" not in name)
 
 
 def dir_stats(
@@ -2169,7 +2200,8 @@ def pending_page(
                 "WHERE family=? AND pending=? ORDER BY key LIMIT ?",
                 (family_name, pending_state, int(limit)),
             ).fetchall()
-    return tuple((str(r[0]), int(r[1]), int(r[2]), bytes(r[3])) for r in rows)
+    plain = bytes if family is None else family.plain
+    return tuple((str(r[0]), int(r[1]), int(r[2]), plain(r[3])) for r in rows)
 
 
 def pending_counts(
@@ -2288,7 +2320,7 @@ def read_batch(root: Path, items: Sequence[tuple[str, str]]) -> dict[tuple[str, 
                     "SELECT body, mtime_ns, revision FROM kept_files WHERE family=? AND key=?", item,
                 ).fetchone()
                 if row is not None:
-                    found[item] = (bytes(row[0]), int(row[1]), int(row[2]))
+                    found[item] = (FAMILIES[item[0]].plain(row[0]), int(row[1]), int(row[2]))
         finally:
             if started:
                 conn.rollback()
@@ -2681,15 +2713,16 @@ def _insert_switched_family_rows(
 
 
 def _insert_older_row(conn: sqlite3.Connection, family: KeptFileFamily, key: str, body: bytes, mtime_ns: int) -> int:
+    stored = family.stored(body)
     next_rev = _bump_family_changes_in_tx(conn, family.name)
     if family.scope == "user":
         return conn.execute(
             "INSERT OR IGNORE INTO kept_files(family, key, body, mtime_ns, revision) VALUES (?, ?, ?, ?, ?)",
-            (family.name, key, body, mtime_ns, next_rev),
+            (family.name, key, stored, mtime_ns, next_rev),
         ).rowcount
     added = conn.execute(
         "INSERT OR IGNORE INTO kept_files(family, key, body, mtime_ns, revision, pending) VALUES (?, ?, ?, ?, ?, ?)",
-        (family.name, key, body, mtime_ns, next_rev, int(family.is_pending(body, conn, key))),
+        (family.name, key, stored, mtime_ns, next_rev, int(family.is_pending(body, conn, key))),
     ).rowcount
     if added:
         _after_gateway_upsert_in_tx(conn, family, key, body)
@@ -2907,18 +2940,19 @@ def export_all(
 
     written: list[Path] = []
     synced_dirs: set[Path] = set()
-    for family_name, key, body, mtime_ns in rows:
+    for family_name, key, stored, mtime_ns in rows:
         family = families[str(family_name)]
+        body = family.plain(stored)
         rel_parts = family.materialize_relative_path(str(key))
         dest = dest_root.joinpath(*rel_parts)
         ensure_private_dir(dest.parent)
-        _set_aside_different(dest, bytes(body))
+        _set_aside_different(dest, body)
         tmp = dest.parent / f".{dest.name}.{uuid.uuid4().hex}.tmp"
         replaced = False
         try:
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "wb") as handle:
-                handle.write(bytes(body))
+                handle.write(body)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.utime(tmp, ns=(int(mtime_ns), int(mtime_ns)))

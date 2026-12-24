@@ -4028,33 +4028,9 @@ def _is_iso_day(name: str) -> bool:
     return 1 <= day <= max_day
 
 
-def _kept_snapshot_sha256(conn, key: str, body_len: int) -> str | None:
-    digest = hashlib.sha256()
-    if body_len <= 0:
-        row = conn.execute(
-            "SELECT body FROM kept_files WHERE family='user_context_bundle' AND key=?",
-            (key,),
-        ).fetchone()
-        if row is None:
-            return None
-        digest.update(bytes(row[0]))
-        return digest.hexdigest()
-    chunk = 65536
-    offset = 1
-    while offset <= body_len:
-        row = conn.execute(
-            "SELECT substr(body, ?, ?) FROM kept_files "
-            "WHERE family='user_context_bundle' AND key=?",
-            (offset, chunk, key),
-        ).fetchone()
-        if row is None or row[0] is None:
-            return None
-        part = bytes(row[0])
-        if not part:
-            break
-        digest.update(part)
-        offset += len(part)
-    return digest.hexdigest()
+def _kept_snapshot_sha256(conn, family, key: str) -> str | None:
+    row = conn.execute("SELECT body FROM kept_files WHERE family=? AND key=?", (family.name, key)).fetchone()
+    return None if row is None else hashlib.sha256(family.plain(row[0])).hexdigest()
 
 
 def _plan_kept_snapshot_row(
@@ -4105,8 +4081,8 @@ def _plan_kept_snapshot_row(
 #   与每日最后一份快照永不参与删除（但它们的引用照算）。30 天内改过的都保留，进行中回合的快照天然安全；
 #   命中 30 天的交给 trash_file 移进回收站，不做永久删除。清单引用只从"不会被移走的剩余 .json"里读，
 #   被移走的那批不算。
-# LLM: 预算模式先查 key/length(body)/mtime_ns，先按 8 MiB 字节预算裁片再按需流式摘要，不把整页正文
-#   一次性拉进内存；单条超片预算的过期行也在片首分块计算摘要，保留可继续处理的路径。
+# LLM: 预算模式先查键、正文大小和时间，按 8 MiB 字节预算裁片，只对要清的那一条读正文算摘要，不把整页正文
+#   一次性拉进内存；单条超片预算的过期行在片首照样处理，保留可继续处理的路径。
 # 函数用途: 扫描过期快照（数据库保管行与遗留散件），返回动作与本片保留的JSON引用来源。
 def _snapshot_retention_actions(
     context: _RetentionScanContext,
@@ -4147,7 +4123,7 @@ def _snapshot_retention_actions(
                 limit = min(RETENTION_SCAN_SLICE_ENTRIES, max(0, budget.max_entries - budget.entries))
                 with kept_files._borrow_read_connection(kept_ref.root, "user") as conn:
                     rows = conn.execute(
-                        "SELECT key, length(body), mtime_ns FROM kept_files "
+                        f"SELECT key, {kept_ref.family.size_sql()}, mtime_ns FROM kept_files "
                         "WHERE family='user_context_bundle' AND key > ? ORDER BY key LIMIT ?",
                         (after_key, limit + 1),
                     ).fetchall()
@@ -4183,7 +4159,7 @@ def _snapshot_retention_actions(
                             mtime_ns=int(mtime_ns),
                             cutoff=cutoff,
                             is_day_latest=is_day_latest,
-                            fingerprint_fn=lambda k=key_text, n=body_len: _kept_snapshot_sha256(conn, k, n),
+                            fingerprint_fn=lambda k=key_text: _kept_snapshot_sha256(conn, kept_ref.family, k),
                         )
                 if len(rows) > limit:
                     context.scan_partial = True
@@ -4194,15 +4170,14 @@ def _snapshot_retention_actions(
                 while True:
                     with kept_files._borrow_read_connection(kept_ref.root, "user") as conn:
                         rows = conn.execute(
-                            "SELECT key, length(body), mtime_ns FROM kept_files "
+                            "SELECT key, mtime_ns FROM kept_files "
                             "WHERE family='user_context_bundle' AND key > ? ORDER BY key LIMIT ?",
                             (after_key, RETENTION_SCAN_SLICE_ENTRIES),
                         ).fetchall()
                         if not rows:
                             break
-                        for raw_key, raw_len, mtime_ns in rows:
+                        for raw_key, mtime_ns in rows:
                             key_text = str(raw_key)
-                            body_len = int(raw_len or 0)
                             after_key = key_text
                             day, sep, _ = key_text.partition("/")
                             if sep and _is_iso_day(day) and day not in day_latest:
@@ -4216,7 +4191,7 @@ def _snapshot_retention_actions(
                                 mtime_ns=int(mtime_ns),
                                 cutoff=cutoff,
                                 is_day_latest=is_day_latest,
-                                fingerprint_fn=lambda k=key_text, n=body_len: _kept_snapshot_sha256(conn, k, n),
+                                fingerprint_fn=lambda k=key_text: _kept_snapshot_sha256(conn, kept_ref.family, k),
                             )
                     if len(rows) < RETENTION_SCAN_SLICE_ENTRIES:
                         break
@@ -4287,11 +4262,8 @@ def _keep_snapshot(
 def _snapshot_task_held(context: _RetentionScanContext, path: Path) -> bool:
     if not context.held_task_ids:
         return False
-    from ..user_space import kept_files
-
     metadata_path = path.with_suffix(".json")
-    with kept_files.writable_process_scope(False):
-        report = read_json_object_report(metadata_path, context="memory_retention.context_bundle_hold")
+    report = read_json_object_report(metadata_path, context="memory_retention.context_bundle_hold")
     if report.load_error is not None:
         context.errors.append(MemoryRetentionError(
             "MEMORY_RETENTION_CONTEXT_BUNDLE_INVALID", str(metadata_path),
@@ -4326,8 +4298,7 @@ def _manifest_retention_actions(
     packed = None
     kept_names: set[str] = set()
     if kept_marked:
-        with kept_files.writable_process_scope(False):
-            kept_names = set(kept_files.listing(root, "*.json"))
+        kept_names = set(kept_files.listing(root, "*.json"))
     disk_paths = {path.name: path for path in sorted(root.glob("*.json"))} if root.exists() else {}
     for name in sorted(kept_names | disk_paths.keys()):
         path = disk_paths.get(name, root / name)
@@ -4337,8 +4308,7 @@ def _manifest_retention_actions(
         if path.stem in referenced:
             continue
         if name in kept_names and name not in disk_paths:
-            with kept_files.writable_process_scope(False):
-                hit = kept_files.read_with_stat(path)
+            hit = kept_files.read_with_stat(path)
             if hit is None:
                 continue
             mtime_s = hit[1].st_mtime_ns / 1_000_000_000
@@ -4387,30 +4357,27 @@ def _referenced_manifest_shas(
     kept: tuple[Path, ...],
     errors: list[MemoryRetentionError],
 ) -> tuple[frozenset[str], bool]:
-    from ..user_space import kept_files
-
     shas: set[str] = set()
     complete = True
-    with kept_files.writable_process_scope(False):
-        for path in kept:
-            report = read_json_object_report(path, context="memory_retention.context_bundle_snapshot")
-            if report.load_error is not None:
-                errors.append(
-                    MemoryRetentionError(
-                        "MEMORY_RETENTION_CONTEXT_BUNDLE_INVALID",
-                        str(path),
-                        "snapshot summary is unreadable; tool manifests stay untouched this run",
-                    )
+    for path in kept:
+        report = read_json_object_report(path, context="memory_retention.context_bundle_snapshot")
+        if report.load_error is not None:
+            errors.append(
+                MemoryRetentionError(
+                    "MEMORY_RETENTION_CONTEXT_BUNDLE_INVALID",
+                    str(path),
+                    "snapshot summary is unreadable; tool manifests stay untouched this run",
                 )
-                complete = False
-                continue
-            manifest = report.payload.get("tool_manifest")
-            if not isinstance(manifest, dict):
-                continue
-            sha = str(manifest.get("manifest_sha256") or "").strip()
-            ref = str(manifest.get("manifest_ref") or "").strip()
-            if sha and ref:
-                shas.add(sha)
+            )
+            complete = False
+            continue
+        manifest = report.payload.get("tool_manifest")
+        if not isinstance(manifest, dict):
+            continue
+        sha = str(manifest.get("manifest_sha256") or "").strip()
+        ref = str(manifest.get("manifest_ref") or "").strip()
+        if sha and ref:
+            shas.add(sha)
     return frozenset(shas), complete
 
 

@@ -515,7 +515,7 @@ def _retire_runtime_facts(request, days, cursor=None):
             page_limit = max(1, int(budget.max_items) - report['items'] + len(protected) + 1)
             with kept_files._borrow_read_connection(kept_root, 'user', writable_hint=False) as conn:
                 db_rows = conn.execute(
-                    "SELECT key, mtime_ns, length(body) FROM kept_files "
+                    f"SELECT key, mtime_ns, {FAMILIES['user_runtime_fact_task'].size_sql()} FROM kept_files "
                     "WHERE family='user_runtime_fact_task' AND key > ? ORDER BY key LIMIT ?",
                     (scan_after_key, page_limit),
                 ).fetchall()

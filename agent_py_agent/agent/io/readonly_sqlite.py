@@ -147,7 +147,19 @@ def _read_wal_generation(path: Path) -> tuple[bool, tuple]:
     if wal is not None and shm is None:
         raise _WalCoverageUnavailable(errno.EAGAIN, 'readonly SQLite WAL coverage unavailable')
     cold = wal is None and shm is None and journal is None
-    return cold, (main.st_dev, main.st_ino, main.st_size, main.st_mtime_ns, main.st_ctime_ns)
+    return cold, _main_file_version(main)
+
+
+def _main_file_version(main: os.stat_result) -> tuple[int, ...]:
+    return main.st_dev, main.st_ino, main.st_size, main.st_mtime_ns, main.st_ctime_ns
+
+
+# LLM: 冷库是不加锁直接读主库文件的。看的中途有人打开它、把新提交写进 WAL，主库文件一个字节也没动，
+#   这一眼仍是打开那一刻的完整内容；只有检查点改了主库文件，读到的才可能前后不一。
+# 函数用途: 看完以后核对主库文件还是打开时的那一版。
+def _cold_main_unchanged(path: Path, version: tuple[int, ...]) -> bool:
+    main = _regular_file_stat(path, require_owner=True)
+    return main is not None and _main_file_version(main) == version
 
 
 def _is_cold_wal(path: Path, size: int, *, near: int | None = None) -> bool:
@@ -562,7 +574,7 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
 
             opened_fd = None
 
-            def verify_read(*, opened=False):
+            def verify_read(*, opened=False, finished=False):
                 if posix and opened:
                     if _directory_real_path(parent_fd) != os.fsencode(path.parent):
                         verify()
@@ -585,7 +597,9 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                 if (not posix or (not opened and generation is None)
                         or (opened and current_sqlite_wakeup() is None and not immutable_version)):
                     _verify_sidefiles(path, transient_unlinked=True, require_wal_coverage=generation is not None)
-                if immutable_version and _read_wal_generation(path) != (True, immutable_version[0]):
+                if immutable_version and not (
+                        _cold_main_unchanged(path, immutable_version[0]) if finished
+                        else _read_wal_generation(path) == (True, immutable_version[0])):
                     raise BlockingIOError(errno.EAGAIN, "readonly SQLite cold snapshot changed")
 
             generation = None
@@ -723,7 +737,7 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                         raise
                 check_read_cancelled()
                 check_io_deadline(deadline)
-                verify_read(opened=True)
+                verify_read(opened=True, finished=True)
     except InterruptedError:
         raise
     except (OSError, ValueError, sqlite3.Error) as exc:

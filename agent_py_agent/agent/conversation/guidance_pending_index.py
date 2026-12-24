@@ -102,6 +102,10 @@ class GuidancePendingIndex(ObservationIndex):
         self._state_lock = threading.Lock()
         self._db_scope = resolve_conv_db_scope(storage.root)
 
+    @property
+    def db_scope(self) -> tuple[Path, str] | None:
+        return self._db_scope
+
     def is_db_marked_readonly(self) -> bool:
         if self._db_scope is None:
             return False

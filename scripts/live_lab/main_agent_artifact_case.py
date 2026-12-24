@@ -134,9 +134,10 @@ def _latest_artifact_readback_fact_id(fixture_root: Path) -> str:
             rows = conn.execute(
                 "SELECT key, body, mtime_ns FROM kept_files WHERE family='user_runtime_fact_task'"
             ).fetchall()
+        family = kept_files.FAMILIES["user_runtime_fact_task"]
         for raw_key, body, mtime_ns in rows:
             fact_id = str(raw_key).partition("/")[0]
-            text = bytes(body).decode("utf-8", errors="replace") if body else ""
+            text = family.plain(body).decode("utf-8", errors="replace")
             if fact_id and "TRACE-ARTIFACT-991" in text:
                 matches.append((int(mtime_ns), fact_id))
     for path in sorted(facts_root.glob("*/task.json")):

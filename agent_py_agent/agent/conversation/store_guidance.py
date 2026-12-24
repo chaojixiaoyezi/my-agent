@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import Any
 
@@ -410,7 +411,9 @@ class GuidanceStore:
             return db_result
         from ..user_space import kept_files
 
-        with kept_files.writable_process_scope(False):
+        # 只对这个人、这个线程只看不切换；进程级的「能写」开关是所有人共用的，这里不能动。
+        db_scope = index.db_scope
+        with nullcontext() if db_scope is None else kept_files.readonly_probe_scope(db_scope[0]):
             return self.recent_report(
                 normalized_type,
                 str(target_id),

@@ -84,7 +84,7 @@ def _read_object(path: Path) -> dict | None:
                     ).fetchone()
                 if row is None:
                     return None
-                data = json.loads(bytes(row[0]).decode("utf-8"))
+                data = json.loads(ref.family.plain(row[0]).decode("utf-8"))
                 return data if isinstance(data, dict) else None
         text = path.read_text(encoding="utf-8")
         data = json.loads(text)

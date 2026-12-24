@@ -1860,16 +1860,24 @@ def _kept_terminal_marker_current(conn, key: str, marker: dict) -> bool:
             and type(marker.get("capability_closeout_pending")) is bool
             and all(_valid_terminal_stamp(marker.get(field)) for field in fields)):
         return False
-    row = conn.execute("""
-        SELECT CASE WHEN json_valid(CAST(c.body AS TEXT))
-                    THEN json_extract(CAST(c.body AS TEXT), ?) END,
-               length(c.body),c.mtime_ns,length(p.body),p.mtime_ns,length(r.body),r.mtime_ns,
+    canonical, projection = (kept_files.FAMILIES[f"gateway_request_{name}"] for name in ("terminal", folder))
+    row = conn.execute(f"""
+        SELECT c.body,c.mtime_ns,{projection.size_sql("p.body")},p.mtime_ns,
+               {kept_files.FAMILIES["gateway_response"].size_sql("r.body")},r.mtime_ns,
                c.revision,p.revision,r.revision
         FROM kept_files c JOIN kept_files p ON p.key=c.key AND p.family=?
         JOIN kept_files r ON r.key=c.key AND r.family='gateway_response'
         WHERE c.family='gateway_request_terminal' AND c.key=?""",
-        (f"$.{TERMINAL_COMMIT_TOKEN}", f"gateway_request_{folder}", key)).fetchone()
-    return row is not None and tuple(row) == (
+        (projection.name, key)).fetchone()
+    if row is None:
+        return False
+    body = canonical.plain(row[0])
+    try:
+        record = json.loads(body)
+    except ValueError:  # keep: 读不懂的规范终答没有提交标记，下面按「没有标记」比对
+        record = None
+    kept_token = record.get(TERMINAL_COMMIT_TOKEN) if isinstance(record, dict) else None
+    return (kept_token, len(body), *row[1:]) == (
         token, *(marker[field][part] for field in fields for part in ("size", "mtime_ns")),
         *(revisions[field] for field in fields))
 

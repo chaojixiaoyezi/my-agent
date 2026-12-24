@@ -32,7 +32,7 @@ from io import TextIOBase
 from pathlib import Path
 from typing import Literal
 
-from ..common import nofollow_fs
+from ..common import nofollow_fs, step_looks
 from ..common.fast_dataclass import fast_frozen
 from ..common.json_io import (
     _descriptor_matches_lock_path,
@@ -504,6 +504,7 @@ def _replace_with_retry(tmp: Path, path: Path) -> None:
     for attempt in range(8):
         try:
             tmp.replace(path)
+            step_looks.forget_file(path)
             return
         except PermissionError as exc:
             last_error = exc
@@ -805,7 +806,7 @@ def read_bounded_kept_record(path, ref, limit: int, *, excess_reason: str):
                            (ref.family.name, ref.key, info.revision)).fetchone()
     if row is None:
         raise ValueError("gateway JSON source changed during bounded read")
-    return bytes(row[0]), info
+    return ref.family.plain(row[0]), info
 
 
 def _read_json_dict_unlocked_report(
@@ -1580,14 +1581,20 @@ def _complete_stop_sources(sources):
 
 
 def _retirement_scope(paths):
-    scope = _DRAINED_LOCK_LIFECYCLES.get(Path(os.path.abspath(paths.root)))
+    root = Path(os.path.abspath(paths.root))
+    scope = _DRAINED_LOCK_LIFECYCLES.get(root)
     if scope is None:
         return None
-    try:
-        scope.lifecycle.require_held()
-    except (RuntimeError, OSError):
-        return None
-    return scope
+
+    def held() -> bool:
+        try:
+            scope.lifecycle.require_held()
+        except (RuntimeError, OSError):
+            return False
+        return True
+
+    # 生命周期锁从启动一直拿到退出，同一步里核对一次就够
+    return scope if step_looks.once(("lock lifecycle", str(root)), held) else None
 
 
 def gateway_lock_writers_drained(paths: GatewayPaths) -> bool:
@@ -2185,6 +2192,8 @@ def _remove_orphan_lock_file(lock_path: Path, *, current: float | None = None) -
 #   迟到的阻塞持锁者拿到旧 inode 后身份核对失败会重开新锁，互斥不变；任何异常都不能打断已完成的移动。
 # 函数用途: 删除已移走队列文件留下的 <name>.lock sidecar，避免 5Hz 调度目录累积。
 def release_moved_lock_sidecar(source: Path) -> bool:
+    if _kept_files().active_ref(source) is not None:
+        return False  # 库里的记录不用锁文件；换进库之前留下的由周期清理巡收走
     lock_path = source.with_name(source.name + ".lock")
     try:
         return _remove_orphan_lock_file(lock_path)
