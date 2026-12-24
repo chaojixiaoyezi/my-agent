@@ -61,10 +61,13 @@ def _orphan_controller(root, *, failed, scope_bytes=256):
             tools=SimpleNamespace(close_mcp_clients=lambda: closed.append(label)),
             subagents=SimpleNamespace(
                 runtime_db=SimpleNamespace(has_orphan_obligations=lambda: False),
-                persistence=SimpleNamespace(run_index=SimpleNamespace(
-                    recovery_page=lambda **_: SimpleNamespace(
-                        complete=True, run_ids=(), pending_ids=(), after=None),
-                )),
+                persistence=SimpleNamespace(
+                    workspace_has_no_subagents=lambda **_: False,
+                    run_index=SimpleNamespace(
+                        recovery_page=lambda **_: SimpleNamespace(
+                            complete=True, run_ids=(), pending_ids=(), after=None),
+                    ),
+                ),
             ),
         )
         scopes.append(weakref.ref(scope))

@@ -127,7 +127,7 @@ def _rows_below(directory: Path, *, below: bool) -> list[Path]:
             db_key = str(db_path)
             if db_key in kept_files._LOCAL.conns:
                 cm = kept_files._borrow_read_connection(root, scope, writable_hint=False)
-            elif scope == "gateway" and kept_files._IDLE_POOLS.get(db_key):
+            elif scope == "gateway":
                 cm = kept_files._borrow_gateway_connection(db_path, initialize=False)
             else:
                 cm = readonly_sqlite_connection(db_path, stable_wal_snapshot=True, readonly_shm=True)
