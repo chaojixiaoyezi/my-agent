@@ -2346,7 +2346,7 @@ def handle_client_turn_stop(handler, server) -> None:
         status = 503 if retryable_read else 500
         payload = {
             "ok": False,
-            "error_code": getattr(error, "error_code", type(error).__name__),
+            "error_code": getattr(error, "error_code", type(error).__name__),  # absent: 内建异常没有自己的错误码，用类名代替
             "message": "停止回执暂时无法确认，客户端将自动核对原请求。",
             **_effect_status_details(bound),
         }

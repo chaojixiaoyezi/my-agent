@@ -54,10 +54,10 @@ def test_idle_poll_has_no_writer_lease_or_native_commit(tmp_path, monkeypatch, c
     writers = []
     real_begin = kept_files._begin_write
 
-    def record_begin(conn, db_path, wait_ms):
+    def record_begin(conn, db_path, wait_ms, **options):
         if db_path == path:
             writers.append(db_path)
-        real_begin(conn, db_path, wait_ms)
+        real_begin(conn, db_path, wait_ms, **options)
 
     monkeypatch.setattr(kept_files, "_begin_write", record_begin)
     current, created = worker.enqueue(PendingGatewayReply(

@@ -2973,9 +2973,9 @@ class SessionListIndex:
             if not (meta.get("page_epoch") and meta.get("complete") == "1"
                     and meta.get("directory", "") == self._rt_kept_dir_stamp(conn)):
                 return None
+            # 删除标记过一会儿才清。那时文件没有变过，所以只要还有标记就不算“没事要做”，清完这份回执才作数。
             if t.index_kind == "sessiontasklist" and conn.execute(
-                "SELECT 1 FROM sessiontasklist_publications WHERE conv_scope=? AND deleted=1 AND published_at<? LIMIT 1",
-                (t.conv_scope, time.time() - _LIST_CURSOR_TTL_SECONDS),
+                "SELECT 1 FROM sessiontasklist_publications WHERE conv_scope=? AND deleted=1 LIMIT 1", (t.conv_scope,),
             ).fetchone() is not None:
                 return None
             return {"coverage": "complete", "generation": self._rt_page_generation(conn),
@@ -2986,7 +2986,7 @@ class SessionListIndex:
         if self._rt_active(wait_ms=0):
             t = self._rt_info
             assert t is not None
-            # 库文件和它的 -wal 都没动过，里面就没有新的提交，不用再打开。这期间到期的删除标记等下次有改动时再清，它们不影响任何一页。
+            # 库文件和它的 -wal 都没动过，里面就没有新的提交，不用再打开。
             database = kept_files.db_path_for_root(t.owner_root, "user")
             finished = settled_answer(f"finished {t.index_kind} {t.conv_scope} {database}", (database, f"{database}-wal"),
                                       self._rt_finished_page)

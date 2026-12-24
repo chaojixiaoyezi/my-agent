@@ -67,7 +67,8 @@ def capture_gateway_input_context(base_agent, scope) -> dict | None:
 
         return None if local_transcript and not _local_route_requested(agent.home_paths, thread, scope) else _capture_snapshot(
             agent.home_paths, agent.config, scope, capability_config_for_agent(agent),
-            live_policy=getattr(agent, "owner_policy", None), thread=thread,
+            live_policy=getattr(agent, "owner_policy", None),  # absent: 没带着生效策略的代理，由快照自己从主目录读
+            thread=thread,
         )
 
 

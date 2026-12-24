@@ -733,7 +733,9 @@ def test_default_http_activity_uses_one_display_thread_generation(tmp_path, monk
         projection.active = True
         if not changed:
             changed.append(True)
-            store.threads.write(version(2))
+            writer = threading.Thread(target=store.threads.write, args=(version(2),))  # 别的线程这时写入新一版
+            writer.start()
+            writer.join()
         try:
             return original_activity(*args, **kwargs)
         finally:

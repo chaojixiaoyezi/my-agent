@@ -2859,7 +2859,7 @@ def _set_aside_different(dest: Path, body: bytes) -> None:
     try:
         if dest.read_bytes() == body:
             return
-    except FileNotFoundError:  # absent: 原处没有旧件，直接写回
+    except FileNotFoundError:  # absent: 原来的位置上没有旧件，直接把库里这一份写回去
         return
     except OSError as exc:  # keep: 读不了的旧件也不能盖掉，和内容不同的一样改名放在旁边
         _LOGGER.warning("OLDER_SOURCE_UNREADABLE source=%s reason=%s", dest, type(exc).__name__)
