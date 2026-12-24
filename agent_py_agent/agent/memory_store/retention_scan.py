@@ -5222,9 +5222,20 @@ def _kept_budgeted_thread_paths(context: _RetentionScanContext, threads_dir: Pat
                 "window_complete": complete_window,
             }
             return
+        before = after
         budget.charge(entries=1)
         after = name
-        yield threads_dir / name
+        path = threads_dir / name
+        yield path
+        if context.retry_scan_path == path:
+            context.retry_scan_path = None
+            context.scan_partial = True
+            context.scan_cursor[key] = {
+                "after": before,
+                "window": list(selected[index:]),
+                "window_complete": complete_window,
+            }
+            return
     if len(selected) > limit:
         context.scan_partial = True
         context.scan_cursor[key] = {
