@@ -2219,7 +2219,7 @@ def _restore_retirement_read(read, home, current_store, old, now):
         witnesses = {}
         for key, (directory, stamp) in old["witnesses"].items():
             if type(directory) is not bool or (stamp is not None and
-                    (len(stamp) != 6 or any(type(value) is not int for value in stamp))):
+                    (len(stamp) not in (6, 10) or any(type(value) is not int for value in stamp))):
                 raise ValueError("invalid owner retirement witness")
             read.witness_path(key)
             witnesses[key] = [directory, stamp]
