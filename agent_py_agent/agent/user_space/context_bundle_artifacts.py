@@ -107,9 +107,9 @@ def _packed_bundle(path: Path):
 
 
 def _bundle_source(path: Path):
-    from .turn_file_pack import TurnFileSource
+    from .turn_file_source import LooseFirstTurnFile
 
-    return TurnFileSource(path)
+    return LooseFirstTurnFile(path, _packed_bundle)
 
 
 def _read_bundle_report(path: Path) -> JsonObjectReadReport:
