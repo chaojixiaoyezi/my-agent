@@ -35,9 +35,9 @@ from agent_py_agent.agent.common.json_io import (
 from agent_py_agent.agent.io.sqlite_scope import sqlite_connection_scope
 from agent_py_agent.agent.memory_archive.runtime_fact_source import (
     RuntimeFactSourceRequest,
+    RuntimeFactTerminalRequest,
     update_runtime_fact_terminal,
     write_runtime_fact_source,
-    RuntimeFactTerminalRequest,
 )
 from agent_py_agent.agent.memory_archive.tool_output_retention import (
     maintain_owner_tool_outputs_lane,
@@ -474,13 +474,10 @@ with kept_files.writable_process_scope():
             os._exit(99)
     else:
         # 文件类与遥测库都已提交进 runtime.db，但在删旧文件/旧库前强杀
-        orig_unlink = tc_pack._unlink_legacy_pack_index
-        def crash_before_unlink(_root):
-            os._exit(99)
-        tc_pack._unlink_legacy_pack_index = crash_before_unlink
         kept_files.switch_family(owner, FAMILIES["user_context_bundle"])
         kept_files.switch_family(owner, FAMILIES["user_runtime_fact_task"])
         kept_files.switch_family(owner, FAMILIES["user_tool_manifest"])
+        kept_files.OlderFiles.retire = lambda _self: os._exit(99)
         tc_pack._migrate_legacy_pack_index_if_present(owner, timeout=1.0)
 """
     repo_root = Path(__file__).resolve().parents[2]

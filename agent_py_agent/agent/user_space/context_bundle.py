@@ -243,7 +243,7 @@ def build_main_context_bundle(request: MainContextBundleRequest) -> MainContextB
         prior_key = f"{yesterday.isoformat()}/{candidate_json.name}"
         with kept_files.transaction(kept_ref.root, scope="user", durable=False) as conn:
             if manifest_ref is not None:
-                _write_prepared_row(conn, manifest_path, manifest_ref, manifest_raw, immutable=True)
+                _write_prepared_row(conn, manifest_path, manifest_ref, manifest_raw)
             patches = _current_bundle_fields(conn, kept_ref, prior_key, bundle, fields, incoming_marks, explicit, zeros)
             if patches:
                 for key, raw in patches.items():
@@ -323,15 +323,12 @@ def _prepare_kept_manifest(request, archive, archive_clean):
     return summary, path, ref, raw
 
 
-def _write_prepared_row(conn, path, ref, raw, *, immutable=False):
+def _write_prepared_row(conn, path, ref, raw):
+    # 清单的键就是正文摘要，键相同正文不同只会是坏了，照原来的做法重写。
     match = conn.execute("SELECT body = ? FROM kept_files WHERE family=? AND key=?",
                          (raw, ref.family.name, ref.key)).fetchone()
-    if match is not None:
-        if match[0]:
-            return
-        if immutable:
-            raise ValueError("CONTEXT_BUNDLE_MANIFEST_CONTENT_CONFLICT: original preserved=1")
-    kept_files.write(path, raw, durable=False)
+    if match is None or not match[0]:
+        kept_files.write(path, raw, durable=False)
 
 
 def _join_bundle_fields(fields):
@@ -342,7 +339,7 @@ def _join_bundle_fields(fields):
 
 
 def _current_bundle_fields(conn, ref, prior_key, bundle, fields, incoming_marks, explicit, zeros):
-    # 只取这个 scope 可能同时更新的字段。读取坏的现存包绝不以新包覆盖。
+    # 只取这个 scope 可能同时更新的字段；现存的包坏了或属于别的 scope，照原来的做法用新包盖掉。
     rows = conn.execute(
         """WITH saved AS (
               SELECT key, mtime_ns, CASE WHEN json_valid(CAST(body AS TEXT)) THEN CAST(body AS TEXT) END AS doc
@@ -355,9 +352,6 @@ def _current_bundle_fields(conn, ref, prior_key, bundle, fields, incoming_marks,
     )
     for key, mtime, kind, scope, artifacts, marks, since, complete in rows:
         if kind != "object" or scope is None or json.loads(scope) != bundle["scope"]:
-            if key == ref.key:
-                reason = "INVALID_OBJECT" if kind != "object" or scope is None else "SCOPE_CONFLICT"
-                raise ValueError(f"CONTEXT_BUNDLE_{reason}: original preserved=1")
             continue
         patch = {}
         if key == ref.key and artifacts is not None and json.loads(artifacts) != bundle["artifact_refs"]:
