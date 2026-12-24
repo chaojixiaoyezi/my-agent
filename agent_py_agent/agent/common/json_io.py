@@ -707,7 +707,8 @@ def write_private_json_file_atomic_no_newline_unlocked(
     if ref is not None:
         data = _encode_text(serialize_private_json_no_newline(payload, sort_keys=sort_keys))
         check_io_deadline(deadline)
-        kept.write(path, data, mtime_ns=_kept_payload_mtime_ns(ref.family.name, payload), durable=durable)
+        wait_ms = None if deadline is None else max(0, int((deadline - time.monotonic()) * 1000))
+        kept.write(path, data, mtime_ns=_kept_payload_mtime_ns(ref.family.name, payload), durable=durable, wait_ms=wait_ms)
         if durable and commit_barrier is not None:
             commit_barrier(path)
         return

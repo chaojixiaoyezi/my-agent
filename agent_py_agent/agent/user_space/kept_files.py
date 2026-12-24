@@ -1127,12 +1127,14 @@ def transaction(
 
 
 @contextmanager
-def one_commit(root: Path, *, scope: KeptScope = "gateway", durable: bool = True) -> Iterator[None]:
+def one_commit(
+    root: Path, *, scope: KeptScope = "gateway", durable: bool = True, wait_ms: int | None = None,
+) -> Iterator[None]:
     """同一步里的多次写合成一笔提交，要么都在，要么都不在；这个根还是旧文件布局时逐件写。"""
     if not is_enabled(root, scope=scope):
         yield
         return
-    with transaction(root, scope=scope, durable=durable):
+    with transaction(root, scope=scope, durable=durable, wait_ms=wait_ms):
         yield
 
 
@@ -1392,6 +1394,7 @@ def write(
     *,
     mtime_ns: int | None = None,
     durable: bool = True,
+    wait_ms: int | None = None,
     families: Mapping[str, KeptFileFamily] = FAMILIES,
 ) -> int:
     if not isinstance(data, (bytes, bytearray)):
@@ -1403,7 +1406,7 @@ def write(
     stamp = time.time_ns() if mtime_ns is None else int(mtime_ns)
     path_key = os.path.abspath(os.fspath(path))
     expected_rev = _LOCAL.observed_revisions.get(path_key)
-    with transaction(ref.root, scope=ref.family.scope, durable=durable) as conn:
+    with transaction(ref.root, scope=ref.family.scope, durable=durable, wait_ms=wait_ms) as conn:
         if expected_rev == 0 and conn.execute(
                 "SELECT 1 FROM kept_files WHERE family=? AND key=?", (ref.family.name, ref.key)).fetchone() is not None:
             raise BlockingIOError(errno.EAGAIN, "kept_files concurrent creation conflict", str(path))

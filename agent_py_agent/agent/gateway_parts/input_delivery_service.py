@@ -2154,10 +2154,17 @@ def _write_prepared_request(
     paths: GatewayPaths, receipt: GatewayInputReceipt, *, in_same_commit: Callable[[], None] | None = None,
 ) -> None:
     target = paths.inbox / f"{receipt.request_id}.json"
-    with kept_files.one_commit(paths.root):
-        write_json_file_atomic(target, receipt.prepared_request, durability="state")
-        if in_same_commit is not None:
-            in_same_commit()
+    armed_remaining = gateway_request_remaining_seconds()
+    wait_ms = None if armed_remaining is None else max(0, int(armed_remaining * 1000))
+    try:
+        with kept_files.one_commit(paths.root, wait_ms=wait_ms):
+            write_json_file_atomic(target, receipt.prepared_request, durability="state")
+            if in_same_commit is not None:
+                in_same_commit()
+    except BlockingIOError as exc:
+        if armed_remaining is not None and not isinstance(exc, GatewayLockDeadlineExpired):
+            raise GatewayLockDeadlineExpired() from exc
+        raise
     if receipt.state != "pending":
         from .inbox_fairness import track_gateway_inbox_requeue
 

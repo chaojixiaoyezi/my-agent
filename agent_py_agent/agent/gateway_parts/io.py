@@ -356,9 +356,6 @@ def write_json_file_atomic(
                 record_canonical_change(path, blocking=blocking, deadline=deadline)
         with _ready_projection_scope(path, payload, blocking=blocking, deadline=deadline, after_ready=ready.callback,
                                      directory_before=directory_before):
-            # 先完成两种索引的可恢复登记，再标记进入 canonical 写入。
-            _mark_gateway_request_started()
-            check_io_deadline(deadline)
             options = {} if deadline is None else {"deadline": deadline}
             scoped = _GATEWAY_DURABILITY_WRITE.get()
             if not durability and scoped is not None and path == scoped[0]:
@@ -367,21 +364,43 @@ def write_json_file_atomic(
                 from .durable_commit import durable_writer_options
 
                 options.update(durable_writer_options(durability))
-            if write_stage is not None:
-                write_stage("write")
-            try:
-                if prepared_path is None:
-                    write_private_json_file_atomic_no_newline_unlocked(path, payload, sort_keys=sort_keys, **options)
-                elif is_kept:
-                    family_name = ref.family.name
-                    kept.write(path, prepared_path.read_bytes(), mtime_ns=_kept_payload_mtime_ns(family_name, payload))
-                    _unlink_tmp_file(prepared_path)
-                else:
-                    # 首次发布的私有文件已经刷盘，仍通过原事务核对目标、代次和截止时间。
-                    prepared_path.replace(path)
-            finally:
+            armed = _armed_request_deadline() if blocking else None
+            effective_deadline = deadline
+            if is_kept and armed is not None and (armed.http or armed.cleanup):
+                armed_deadline = _effective_request_lock_deadline(armed)
+                effective_deadline = armed_deadline if deadline is None else min(armed_deadline, deadline)
+                options["deadline"] = effective_deadline
+            kept_tx = ExitStack()
+            if is_kept and effective_deadline is not None:
+                wait_ms = max(0, int((effective_deadline - time.monotonic()) * 1000))
+                tx_durable = bool(options.get("durable", prepared_path is not None))
+                try:
+                    kept_tx.enter_context(
+                        kept.transaction(ref.root, scope=ref.family.scope, durable=tx_durable, wait_ms=wait_ms)
+                    )
+                except BlockingIOError as error:
+                    if armed is not None and (armed.http or armed.cleanup):
+                        raise GatewayLockDeadlineExpired() from error
+                    raise
+            with kept_tx:
+                # 先完成两种索引的可恢复登记与写事务取锁，再标记进入 canonical 写入。
+                _mark_gateway_request_started()
+                check_io_deadline(effective_deadline)
                 if write_stage is not None:
-                    write_stage("release")
+                    write_stage("write")
+                try:
+                    if prepared_path is None:
+                        write_private_json_file_atomic_no_newline_unlocked(path, payload, sort_keys=sort_keys, **options)
+                    elif is_kept:
+                        family_name = ref.family.name
+                        kept.write(path, prepared_path.read_bytes(), mtime_ns=_kept_payload_mtime_ns(family_name, payload))
+                        _unlink_tmp_file(prepared_path)
+                    else:
+                        # 首次发布的私有文件已经刷盘，仍通过原事务核对目标、代次和截止时间。
+                        prepared_path.replace(path)
+                finally:
+                    if write_stage is not None:
+                        write_stage("release")
     # 唤醒是提交后的提示，消费者此时才可取得原请求文件锁。
     ready.close()
     if is_kept:
@@ -728,7 +747,8 @@ def update_json_file_atomic(
     ready = ExitStack()
     directory_before = pending_ready_directory_stamp(path)
     kept = _kept_files()
-    is_kept = kept.active_ref(path) is not None
+    ref = kept.active_ref(path)
+    is_kept = ref is not None
     with _locked_json_path(path, blocking=blocking):
         check_io_deadline(deadline)
         current, current_readable, raw_text, read_version = _read_json_dict_unlocked_report(
@@ -751,10 +771,29 @@ def update_json_file_atomic(
         check_io_deadline(deadline)
         with _ready_projection_scope(path, updated, blocking=blocking, deadline=deadline, after_ready=ready.callback,
                                      directory_before=directory_before):
-            _mark_gateway_request_started()
-            # 可选提交门只包最后的真实替换；原始读取、严格代次校验及写入去重保持原语义。
-            with commit_scope() if commit_scope is not None else nullcontext():
-                write_private_json_file_atomic_no_newline_unlocked(path, updated, sort_keys=True, **options)
+            armed = _armed_request_deadline() if blocking else None
+            effective_deadline = deadline
+            if is_kept and armed is not None and (armed.http or armed.cleanup):
+                armed_deadline = _effective_request_lock_deadline(armed)
+                effective_deadline = armed_deadline if deadline is None else min(armed_deadline, deadline)
+                options["deadline"] = effective_deadline
+            kept_tx = ExitStack()
+            if is_kept and effective_deadline is not None:
+                wait_ms = max(0, int((effective_deadline - time.monotonic()) * 1000))
+                try:
+                    kept_tx.enter_context(
+                        kept.transaction(ref.root, scope=ref.family.scope, durable=True, wait_ms=wait_ms)
+                    )
+                except BlockingIOError as error:
+                    if armed is not None and (armed.http or armed.cleanup):
+                        raise GatewayLockDeadlineExpired() from error
+                    raise
+            with kept_tx:
+                _mark_gateway_request_started()
+                check_io_deadline(effective_deadline)
+                # 可选提交门只包最后的真实替换；原始读取、严格代次校验及写入去重保持原语义。
+                with commit_scope() if commit_scope is not None else nullcontext():
+                    write_private_json_file_atomic_no_newline_unlocked(path, updated, sort_keys=True, **options)
     ready.close()
     _return_inbox_after_receipt(path, updated)
     return updated

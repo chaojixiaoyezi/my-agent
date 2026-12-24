@@ -1025,10 +1025,14 @@ def _finish_hints(paths, page, due, retire, defer, interrupted=None):
 # LLM: 预约和调用方在 yield 里写的原件（请求或输入回执）同一笔提交：写不成就整笔退回，没有要另外撤的预约。
 #   拒绝发生在 yield 之前；清掉到期预约后只再试一次。yield 里的错误原样抛出，结果按未确认处理，由原回执对账。
 def _reserve_with_original(paths, policy, request_id, owner, size, source):
+    from .io import GatewayLockDeadlineExpired, gateway_request_remaining_seconds
+
     admitted = False
     for last in (False, True):
+        remaining = gateway_request_remaining_seconds()
+        wait_ms = None if remaining is None else max(0, int(remaining * 1000))
         try:
-            with kept_files.transaction(paths.root, scope="gateway", durable=True):
+            with kept_files.transaction(paths.root, scope="gateway", durable=True, wait_ms=wait_ms):
                 _admit_kept(paths, policy, request_id, owner, size, source)
                 admitted = True
                 yield
@@ -1042,6 +1046,12 @@ def _reserve_with_original(paths, policy, request_id, owner, size, source):
                 raise _admission_failure(exc) from exc
             if not freed:
                 raise
+        except BlockingIOError as exc:
+            if admitted:
+                raise
+            if remaining is not None:
+                raise GatewayLockDeadlineExpired() from exc
+            raise _admission_failure(exc) from exc
         except (sqlite3.Error, OSError, ValueError) as exc:
             if admitted:
                 raise
