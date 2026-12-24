@@ -13,11 +13,22 @@ from agent_py_agent.agent.conversation import store_ledger_retention as retentio
 from agent_py_agent.agent.conversation import store_observations as observations
 from agent_py_agent.agent.conversation import store_wake_publication as publication
 from agent_py_agent.agent.conversation.process_events import owner_has_pending_process_completions
-from agent_py_agent.agent.tooling.process_session_store import ProcessSessionStore, process_session_store_root
-from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.agent.owner_wake_discovery import existing_conversation_store_roots
+from agent_py_agent.agent.tooling.process_session_store import (
+    ProcessSessionStore,
+    process_session_store_root,
+)
+from agent_py_agent.agent.user_space import kept_files, wake_ledger_pack
 from agent_py_agent.tests.kept_helpers import kept_exists, put_kept
 from agent_py_agent.tests.test_process_session_store import _running
-from agent_py_agent.tests.test_wave_o_wake_publication import _store
+
+
+def _store(tmp_path, owner_id):
+    root = tmp_path / "owners" / owner_id / "workspace/runtime/workspaces/wake-tests/conversations"
+    root.mkdir(parents=True)
+    store = ConversationStore(root)
+    return store, store.threads.create(owner_id=owner_id, title="ordinary wake").thread_id
 
 
 def test_owner_sees_completion_created_after_an_empty_read(tmp_path):
@@ -70,7 +81,7 @@ def test_receipt_read_budget_and_revision_delete_do_not_load_body(tmp_path, monk
 
 def test_paired_publication_holds_one_observation_lock_before_write(tmp_path, monkeypatch):
     store, thread = _store(tmp_path, "local/main")
-    store.observations.append({"thread_id": thread, "summary": "initial"})
+    store.observations.append({"thread_id": thread, "event_type": "child_finished", "summary": "initial"})
     original_guard = observations._in_process_observation_guard
     original_tx = publication._runtime_wake_write_tx
     trace = []
@@ -90,7 +101,8 @@ def test_paired_publication_holds_one_observation_lock_before_write(tmp_path, mo
     monkeypatch.setattr(observations, "_in_process_observation_guard", guard)
     monkeypatch.setattr(publication, "_runtime_wake_write_tx", write)
     first, wake = store.wakes.append_observation(
-        {"thread_id": thread, "summary": "ordinary"}, {"thread_id": thread, "dedupe_key": "one-result"},
+        {"thread_id": thread, "event_type": "child_finished", "summary": "ordinary"},
+        {"thread_id": thread, "dedupe_key": "one-result"},
     )
     assert first.wake_signal_id == wake.wake_signal_id
     assert trace.count("observation") == 1
@@ -157,3 +169,23 @@ def test_coverage_reads_use_a_snapshot_and_join_the_retirement_transaction(tmp_p
         with publication._runtime_wake_read_conn(owner, blocking=False) as snapshot:
             assert snapshot is writer and snapshot.in_transaction
         assert writer.in_transaction
+
+def test_cold_discovery_and_packer_find_db_only_workspaces_once(tmp_path):
+    owner = tmp_path / "owners/local/main"
+    spaces = owner / "workspace/runtime/workspaces"
+    for name in ("physical", "virtual-a", "virtual-b"):
+        root = spaces / name / "conversations"
+        if name == "physical":
+            root.mkdir(parents=True)
+        for family in ("handled", "dedupe"):
+            put_kept(root / "wake_queue" / family / "wake-fixture.json", {"summary": name})
+    assert not (spaces / "virtual-a").exists()
+    roots = existing_conversation_store_roots(owner)
+    for name in ("physical", "virtual-a", "virtual-b"):
+        assert roots.count(spaces / name / "conversations") == 1
+    page = wake_ledger_pack._Page(owner, 0, time.monotonic() + 30, 0, None)
+    found, cursor, done = [], {}, False
+    while not done:
+        names, cursor, done, _ = wake_ledger_pack._next_space(page, cursor)
+        found.extend(names)
+    assert sorted(found) == ["physical", "virtual-a", "virtual-b"]

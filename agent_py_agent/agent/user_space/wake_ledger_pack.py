@@ -390,7 +390,7 @@ def _next_batch(page, at, parts=_HANDLED, count=_WAKE_LEDGER_DISCOVERY_BATCH_COU
 
 
 def _discover(page, walk):
-    """先扫户级会话库，再按目录物理续点一个一个扫工作区会话库；返回 (续点, 是否扫完)。续点在单库续点之外记
+    """先扫户级会话库，再按实体目录和数据库续点逐个扫工作区会话库；返回 (续点, 是否扫完)。续点在单库续点之外记
     space（当前库，户级为空串）与 spaces（工作区目录续点）。一个库扫完就先取下一个库：没有了即一轮扫完；本页已满
     时续点停在新库开头，所以每页都往前走。取库时目录一项也没读到（可移植枚举让路）记 next，下一页不重扫本库。"""
     if type(walk) is not dict:
@@ -431,13 +431,47 @@ def _discover_counted(page, walk):
 
 
 def _next_space(page, spaces):
-    """按工作区目录物理续点取下一个库名；工作区目录列不了时原因计入 kept，返回 None（本轮没有下一个库）。"""
-    try:
-        return _next_batch(page, spaces, _WORKSPACES, 1)
-    # keep: workspaces_unopenable:<类型> 计入 kept；工作区目录列不了就没有下一个库，本轮到此走完
-    except OSError as exc:
-        page.keep(f"workspaces_unopenable:{type(exc).__name__}")
-        return None
+    """先沿原物理目录续点，再按已登记的 handled/dedupe 家族键逐个取没有实体目录的工作区。"""
+    from . import kept_files
+    from .kept_file_families import FAMILIES, _valid_wildcard_value
+
+    if "kept_space_after" not in spaces:
+        try:
+            names, at, complete, scanned = _next_batch(page, spaces, _WORKSPACES, 1)
+        except FileNotFoundError:  # absent: 工作区可能只有本户库中的键
+            names, at, complete, scanned = [], {}, True, 0
+        except OSError as exc:  # keep: 原工作区目录无法安全打开，不跨过其权限边界继续
+            page.keep(f"workspaces_unopenable:{type(exc).__name__}")
+            return None
+        if not complete:
+            return names, at, False, scanned
+        if names:
+            return names, {"kept_space_after": ""}, False, scanned
+        spaces = {"kept_space_after": ""}
+
+    after = _part(spaces, "kept_space_after", str, "")
+    lower = after + "0" if after else ""  # '/' 的下一个码点跳过该工作区全部记录。
+    candidates = []
+    with kept_files.readonly_probe_scope(page.root, scope="user") as get_conn:
+        conn = get_conn()
+        if conn is not None:
+            for family in ("user_ws_wake_handled", "user_ws_wake_dedupe"):
+                if not kept_files.is_family_marked(page.root, FAMILIES[family]):
+                    continue
+                row = conn.execute("SELECT key FROM kept_files WHERE family=? AND key>=? ORDER BY key LIMIT 1",
+                                   (family, lower)).fetchone()
+                if row is not None:
+                    candidates.append(row[0])
+    page.entries += 1
+    if not candidates:
+        return [], {}, True, 0
+    name, slash, _ = min(candidates).partition("/")
+    if not slash or not _valid_wildcard_value(name):
+        raise ValueError("invalid wake ledger workspace key")
+    directory = page.root.joinpath(*_WORKSPACES, name)
+    # 实体目录（含不可用的原址）已由第一段枚举处理过，不重复打开，也不跟随链接。
+    names = [] if os.path.lexists(directory) else [name]
+    return names, {"kept_space_after": name}, False, 1
 
 
 def _part(walk, key, kind, default):
