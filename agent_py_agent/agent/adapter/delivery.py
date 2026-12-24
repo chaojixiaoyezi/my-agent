@@ -886,7 +886,7 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                     and (now is None or (record.watch_kind != 'host_delivery' and _reply_due_at(record) <= now)))
                 page = sorted(records, key=sort_key)[:limit]
                 return page, sort_key(page[-1]) if len(page) == limit else None
-        kept_target = self._kept_target(create=False)
+        kept_target = self._kept_target(create=False, read_family="pending")
         if kept_target is not None:
             from ..user_space import kept_files
 
@@ -904,8 +904,13 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
             with kept_files._borrow_read_connection(db_root, scope) as conn:
                 if conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ch_delivery_pending' LIMIT 1"
+                ).fetchone() is None or conn.execute(
+                    "SELECT 1 FROM ch_delivery_meta m JOIN kept_families f ON f.family=? "
+                    "WHERE m.key='synced_pending_changes' AND m.value=CAST(f.changes AS TEXT)",
+                    (pending_fam.name,),
                 ).fetchone() is None:
-                    return [], None
+                    raise ProjectionReadUnavailableError("pending projection is not current",
+                                                         reason="projection_incomplete", retryable=True)
                 rows = conn.execute(
                     f"SELECT p.key, k.body, s.key IS NOT NULL, {order_cols} "
                     "FROM ch_delivery_pending p "
@@ -914,6 +919,7 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                     "WHERE " + " AND ".join(terms) + f" ORDER BY {order_cols} LIMIT ?",
                     (pending_fam.name, sent_fam.name, *args, limit),
                 ).fetchall()
+            sent_in_db = kept_files.is_family_marked(db_root, sent_fam)
             page: list[PendingGatewayReply] = []
             for row in rows:
                 stem = str(row[0])
@@ -922,7 +928,8 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                 record = self._decode_pending_bytes(bytes(row[1]), stem, self.root / 'pending' / f'{stem}.json')
                 if record is None:
                     continue
-                already_sent = bool(row[2]) or record.stable_id in self._volatile_sent
+                already_sent = (bool(row[2]) if sent_in_db else self._sent_path(record.stable_id).exists()
+                                ) or record.stable_id in self._volatile_sent
                 if not cleanup and already_sent:
                     continue
                 if (record.watch_kind == _INTERRUPTED_CLEANUP) == cleanup and (
@@ -1122,21 +1129,18 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                 self._pending_migration_scan.close()
                 self._pending_migration_scan = None
 
-    def _kept_target(self, *, create: bool = True):
-        return _resolve_kept_delivery_target(self.root, create=create)
+    def _kept_target(self, *, create: bool = True, read_family=None):
+        return _resolve_kept_delivery_target(self.root, create=create, read_family=read_family)
 
     def was_sent(self, stable_id: str) -> bool:
         if stable_id in self._volatile_sent:
             return True
         if self.root is None:
             return False
-        kept_target = self._kept_target(create=False)
-        if kept_target is not None:
-            from ..user_space import kept_files
+        from ..user_space import kept_files
 
-            _db_root, _scope, _p_fam, _s_fam, active = kept_target
-            return False if not active else kept_files.exists(self._sent_path(stable_id))
-        return self._sent_path(stable_id).exists()
+        path = self._sent_path(stable_id)
+        return kept_files.exists(path) if _family_in_db(path) else path.exists()
 
     def _has_host_delivery_evidence(self, stable_id: str) -> bool | str:
         """存量记录可能已开始外发；拒绝本次地址不等于证明原操作未开始。只查当前物理域，不建锁。
@@ -1147,28 +1151,20 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
             if stable_id in self._volatile_sent or stable_id in self._volatile_pending:
                 return True
         if self.root is not None:
-            kept_target = self._kept_target(create=False)
-            if kept_target is not None:
-                from ..user_space import kept_files
+            from ..user_space import kept_files
 
-                _db_root, _scope, _p_fam, _s_fam, active = kept_target
-                if not active:
-                    return False
-                try:
-                    return kept_files.exists(self._pending_path(stable_id)) or kept_files.exists(
-                        self._sent_path(stable_id)
-                    )
-                except (OSError, sqlite3.Error):  # keep: unreadable DB state preserves conservative evidence_unreadable refusal
-                    return 'evidence_unreadable'
-            # 原协议先写 sent 再删 pending，按相反的顺序检查；不可读/非普通项一律保留未知。
             for path in (self._pending_path(stable_id), self._sent_path(stable_id)):
                 try:
-                    path.lstat()
-                except FileNotFoundError:  # absent: no record under this name; with neither name present there is no evidence
+                    if _family_in_db(path):
+                        if kept_files.exists(path):
+                            return True
+                    else:
+                        path.lstat()
+                        return True
+                except FileNotFoundError:  # absent: only this particular family has no persisted record
                     continue
-                except OSError:
+                except (OSError, sqlite3.Error):
                     return 'evidence_unreadable'
-                return True
         return False
 
     # LLM: Failed receipt writes retain their volatile proof without an expiry timestamp.
@@ -1239,7 +1235,7 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                 current = self._volatile_pending.get(stable_id)
         else:
             path = self._pending_path(stable_id)
-            kept_target = self._kept_target(create=False)
+            kept_target = self._kept_target(create=False, read_family="pending")
             if kept_target is not None:
                 from ..user_space import kept_files
 
@@ -1595,13 +1591,9 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                 receipt = self._volatile_receipts.get(stable_id)
                 return dict(receipt) if receipt is not None else None
         path = self._sent_path(stable_id)
-        kept_target = self._kept_target(create=False)
-        if kept_target is not None:
+        if _family_in_db(path):
             from ..user_space import kept_files
 
-            _db_root, _scope, _p_fam, _s_fam, active = kept_target
-            if not active:
-                return None
             try:
                 payload = json.loads(kept_files.read(path).decode("utf-8"))
             except (OSError, sqlite3.Error, json.JSONDecodeError, UnicodeDecodeError):  # absent: missing or unreadable receipt returns None
@@ -3116,7 +3108,14 @@ def _ensure_kept_delivery_tables(
         pass
 
 
-def _resolve_kept_delivery_target(spool_root: Path | None, *, create: bool = True):
+def _family_in_db(path: Path) -> bool:
+    from ..user_space import kept_files
+
+    ref = kept_files.resolve_kept_path(path)
+    return ref is not None and kept_files.is_family_marked(ref.root, ref.family)
+
+
+def _resolve_kept_delivery_target(spool_root: Path | None, *, create: bool = True, read_family=None):
     if spool_root is None:
         return None
     from ..user_space import kept_files
@@ -3137,9 +3136,16 @@ def _resolve_kept_delivery_target(spool_root: Path | None, *, create: bool = Tru
             kept_files.active_dir(s_dir)
         _ensure_kept_delivery_tables(spool_root, db_root, scope, p_ref.family, s_ref.family, cur_id=cur_id)
         return db_root, scope, p_ref.family, s_ref.family, True
+    if p_marked != s_marked:
+        if read_family is not None:
+            if not (p_marked if read_family == "pending" else s_marked):
+                return None
+            if not kept_files.is_writable_process():
+                return db_root, scope, p_ref.family, s_ref.family, True
+        elif not kept_files.is_writable_process():
+            raise ProjectionReadUnavailableError("channel ledger families are partially migrated",
+                                                 reason="migration_incomplete", retryable=True)
     if not kept_files.is_writable_process():
-        if p_marked or s_marked:
-            return db_root, scope, p_ref.family, s_ref.family, True
         return None
     if not create and not p_marked and not s_marked and not spool_root.exists():
         return db_root, scope, p_ref.family, s_ref.family, False
@@ -3155,7 +3161,7 @@ def _sent_receipt_window(store: GatewayReplyDeliveryStore, deadline: float) -> l
     if monotonic() >= deadline:
         return None
     assert store.root is not None
-    kept_target = _resolve_kept_delivery_target(store.root, create=False)
+    kept_target = _resolve_kept_delivery_target(store.root, create=False, read_family="sent")
     if kept_target is not None:
         from ..user_space import kept_files
 

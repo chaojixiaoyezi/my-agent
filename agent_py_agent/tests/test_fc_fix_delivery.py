@@ -1,7 +1,10 @@
 """单一虚构用户的本地收发账；不用飞书服务。"""
+import pytest
+
 from agent_py_agent.agent.adapter.delivery import GatewayReplyDeliveryStore, PendingGatewayReply
 from agent_py_agent.agent.adapter.ingress import GatewayIngressStore, build_gateway_ingress_record
 from agent_py_agent.agent.adapter.lifecycle_records import adapter_lifecycle_records
+from agent_py_agent.agent.io.projection_read_error import ProjectionReadUnavailableError
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.kept_helpers import kept_json, put_kept
 
@@ -48,3 +51,17 @@ def test_ingress_coverage_tracks_saved_items_until_each_is_indexed(tmp_path):
                 )]
             assert issues == ([("expected_object", left)] if left else [])
             assert coverage() == ("partial" if left else "complete")
+
+def test_half_migrated_ledger_reads_each_family_from_its_own_source(tmp_path):
+    store = GatewayReplyDeliveryStore(tmp_path / "channel-delivery")
+    row = PendingGatewayReply("request", "feishu", "owner", "message")
+    with kept_files.writable_process_scope(False):
+        put_kept(store._sent_path(row.stable_id), {"disposition": "sent"})
+    with kept_files.writable_process_scope():
+        put_kept(store._pending_path(row.stable_id), row.to_dict())
+    with kept_files.writable_process_scope(False):
+        assert store.was_sent(row.stable_id)
+        assert store.terminal_receipt(row.stable_id) == {"disposition": "sent"}
+        with pytest.raises(ProjectionReadUnavailableError) as status:
+            store.pending()
+        assert status.value.reason == "projection_incomplete"
