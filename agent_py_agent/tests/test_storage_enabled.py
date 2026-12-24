@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -10,6 +11,7 @@ import pytest
 from agent_py_agent.agent.common import json_io
 from agent_py_agent.agent.common import runtime_process_discovery as fence
 from agent_py_agent.agent.local_storage import LocalStore, short_body_export
+from agent_py_agent.agent.runtime_db.recovery_guard import retire_parked_runtime_connections
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.user_space import core_state as core
 from agent_py_agent.agent.user_space import local_store_short_body as bodies
@@ -23,9 +25,28 @@ SHORT = state.LOCAL_STORE_SHORT_BODY
 MAIN = "local/main"
 
 
+def _legacy_short_body(store, row):
+    """将短正文还原为 fc-117 前的磁盘 txt+lock 布局，供测试旧短正文退役与导出契约。"""
+    path = store._content_file(row.id)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path.write_bytes(row.content.encode("utf-8"))
+    path.chmod(0o600)
+    lock = path.with_name(path.name + ".lock")
+    lock.touch(mode=0o600)
+    lock.chmod(0o600)
+    rel = store._stored_path(path)
+    with store._connection() as db:
+        db.execute("UPDATE records SET content_path=? WHERE id=?", (rel, row.id))
+        for table in ("ls_body", "ls_body_revision"):
+            db.execute(f"DELETE FROM {table} WHERE record_id=?", (row.id,))
+        db.commit()
+    return replace(row, content_path=rel), path
+
+
 def _seed(root):
     with RuntimeRepository(root / "runtime.db").transaction() as db:
         db.execute("INSERT INTO metadata VALUES('schema_generation','1')")
+    retire_parked_runtime_connections(root / "runtime.db")
     for domain in core.DOMAINS:
         path = root / domain.sources[0].pattern
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -36,7 +57,8 @@ def _store(root, name):
     store = LocalStore(root / f"workspace/runtime/workspaces/{name}/local_store/local.db")
     item = store.upsert_record(source_type="gateway_request", source_id="example", title=name,
                                content="合成短文", metadata={"status": "done"})
-    return store, store._content_file(item.id), item.id
+    item, path = _legacy_short_body(store, item)
+    return store, path, item.id
 
 
 @pytest.fixture

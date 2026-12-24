@@ -69,15 +69,14 @@ def test_wake_backed_off_on_an_earlier_page_seeds_feishu_when_due_like_local_mai
         home.mkdir(parents=True)
         store = stores[label] = _store(home)
         signals = {}
-        for index in range(35):
+        for index in range(65):
             signal = store.wakes.raise_signal({"thread_id": "thread-a", "reason": "subagent_runner_finished",
                                                "summary": f"synthetic-{index}", "now": now[0]})
             signals[f"{signal.wake_signal_id}.json"] = signal
-        # 35 wakes + 35 lock sidecars span two 64-entry pages.
-        names, _cursor, eof = discovery.directory_page(home, ("conversations", "wake_queue", "urgent"), {}, 64,
-                                                       require_dir_fd=False)
-        assert not eof
-        first = next(name for name in names if name.endswith(".json"))
+        # 65 wakes span two 64-entry pages.
+        page = discovery._directory_cursor_next(home, ("conversations", "wake_queue", "urgent"), {}, 64)
+        assert not page["eof"]
+        first = next(name for name in page["pending"] if name.endswith(".json"))
         early[label] = store.wakes.attempts.record(signals[first], FAILED, now=now[0]).state.next_attempt_at
         later = []
         for name, signal in signals.items():

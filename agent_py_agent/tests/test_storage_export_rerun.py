@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_py_agent.agent.runtime_db.recovery_guard import retire_parked_runtime_connections
 from agent_py_agent.agent.user_space import storage_control as control
 from agent_py_agent.agent.user_space import storage_handoff
 from agent_py_agent.cli import storage_export
@@ -25,6 +26,8 @@ def store(tmp_path, monkeypatch):
     ctx = wiring.setup_toy(tmp_path.resolve(), monkeypatch)
     wiring.seed(ctx.home, wiring.LOCAL, None)
     wiring.seed(ctx.home, wiring.USER, "2")
+    for owner in (wiring.LOCAL, wiring.USER):
+        retire_parked_runtime_connections(ctx.home / "owners" / owner / "runtime.db")
     return ctx
 
 

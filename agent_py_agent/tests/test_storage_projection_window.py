@@ -17,7 +17,13 @@ from agent_py_agent.agent.user_space import storage_activation as activation
 from agent_py_agent.agent.user_space import storage_control as control
 from agent_py_agent.tests.test_local_short_body_domain import _activate, _complete, _fixture, _write
 from agent_py_agent.tests.test_storage_activation_heal import _broken
-from agent_py_agent.tests.test_storage_enabled import MAIN, SHORT, _finish, _store
+from agent_py_agent.tests.test_storage_enabled import (
+    MAIN,
+    SHORT,
+    _finish,
+    _legacy_short_body,
+    _store,
+)
 from agent_py_agent.tests.test_storage_enabled import home as home
 
 _CUTOFF = 1_750_000_000
@@ -197,23 +203,29 @@ def test_rebuild_when_witness_or_time_progress_is_lost(tmp_path, reason, monkeyp
     assert next(_steps(store, cutoff))["cursor"]["phase"] == "reset"
 
 
+def _legacy(store, key, **extra):
+    return _legacy_short_body(store, _write(store, key, **extra))[0]
+
+
 def _branch(store, seed):
     randomizer = random.Random(seed)
     with store.connection_batch():
-        rows = [_write(store, f"run-{i}", status="running" if i in (1, 3) else "done",
-                       run_id=f"group-{i}") for i in range(16)]
+        rows = [_legacy(store, f"run-{i}", status="running" if i in (1, 3) else "done",
+                        run_id=f"group-{i}") for i in range(16)]
     _pad(store)
     return rows, randomizer
 
 
 def _change(store, rows, randomizer):
-    _write(store, "run-1", status="done", run_id="group-1")
-    _write(store, "run-2", status="running", run_id="group-2")
-    _write(store, "bridge", run_id="group-3", task_id="group-4")
-    alias = store.upsert_record(source_type="memory", source_id="shared", title="alias", content="alias")
+    _legacy(store, "run-1", status="done", run_id="group-1")
+    _legacy(store, "run-2", status="running", run_id="group-2")
+    _legacy(store, "bridge", run_id="group-3", task_id="group-4")
+    alias = _legacy_short_body(
+        store, store.upsert_record(source_type="memory", source_id="shared", title="alias", content="alias")
+    )[0]
     for i in range(9, 16):
-        _write(store, f"run-{i}", status=randomizer.choice(["running", "done"]),
-               run_id=f"group-{i}", parent_id=f"group-{randomizer.randrange(1, 16)}")
+        _legacy(store, f"run-{i}", status=randomizer.choice(["running", "done"]),
+                run_id=f"group-{i}", parent_id=f"group-{randomizer.randrange(1, 16)}")
     with store._connection() as db:
         db.execute("UPDATE records SET content_path=? WHERE id=?", (rows[5].content_path, alias.id))
         db.execute("UPDATE records SET created_at=?,updated_at=? WHERE source_type!='note'",
@@ -284,11 +296,11 @@ def test_reused_decisions_are_subset_of_fresh_projection(tmp_path, monkeypatch, 
 
 def test_single_slice_rebuild_restarts_age_instead_of_adding_two_absolute_dates(tmp_path):
     store = LocalStore(tmp_path / "local.db")
-    held = _write(store, "late", status="running")
+    held = _legacy(store, "late", status="running")
     list(_steps(store))
     # 两行投影（一路径、一组）在单片内清空并重建，不经过下一次 reset 调用。
     assert list(_steps(store))[0]["cursor"]["phase"] == "delete"
-    _write(store, "late", status="done")
+    _legacy(store, "late", status="done")
     with store._connection() as db:
         db.execute("UPDATE records SET created_at=?,updated_at=?", (_CUTOFF - 50, _CUTOFF - 50))
         db.commit()

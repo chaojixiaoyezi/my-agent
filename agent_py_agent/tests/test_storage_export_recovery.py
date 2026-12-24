@@ -33,7 +33,9 @@ _ONE_SIDED = ("wal_only", "shm_only")
 
 
 def _write(store, text):
-    return store.upsert_record(source_type="memory", source_id="example", title="测试", content=text)
+    return enabled._legacy_short_body(
+        store, store.upsert_record(source_type="memory", source_id="example", title="测试", content=text)
+    )[0]
 
 
 def _three(base, patch):

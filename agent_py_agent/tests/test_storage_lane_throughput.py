@@ -22,7 +22,7 @@ from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.cli import gateway_loops as loops
 from agent_py_agent.tests.support.slice_clock import product_clock as product_clock
 from agent_py_agent.tests.test_fr_storage_lane_watchdog import StorageVisit, drive_retirement
-from agent_py_agent.tests.test_storage_enabled import _seed
+from agent_py_agent.tests.test_storage_enabled import _legacy_short_body, _seed
 from agent_py_agent.tests.test_storage_enabled import home as home
 
 
@@ -32,7 +32,8 @@ def _large(root):
         for i in range(258):
             row = store.upsert_record(source_type="memory", source_id=f"synthetic-{i}", title="test",
                                       content="合成短件", metadata={})
-    return store, store._content_file(row.id)
+    _, path = _legacy_short_body(store, row)
+    return store, path
 
 
 def _phase(store):
