@@ -2539,7 +2539,9 @@ class _RequestDispatcher:
 
         def maintain() -> None:
             nonlocal incomplete
-            if not self.paths.inbox.is_dir():
+            from ..agent.user_space import kept_files
+
+            if not self.paths.inbox.is_dir() and kept_files.active_dir(self.paths.inbox) is None:
                 return
             try:
                 incomplete = reconcile_ready_slice(
