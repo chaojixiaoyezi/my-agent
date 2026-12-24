@@ -5066,6 +5066,22 @@ class _BackgroundOwnerPlannerMixin:
         scope = resolve_conv_db_scope(scheduler.store.storage.root)
         return scope is not None and _kept_db_family_stamp(kept_files.db_path_for_root(scope[0], "user")) == previous.database
 
+    # LLM: 他自己说话、占用实例、写库都不是新的事；真正的新事（唤醒、观察、日程、协作）都写在签名的 facts 里，下一眼就比得出来。
+    #   唤醒或观察不在库里时看不全，有唤醒在等时任何动静都可能放行它：这两种情况照旧一有动静就规划。
+    # 函数用途: 这个人要不要马上规划，只由事实决定。
+    def _plans_by_facts(self, key: object) -> bool:
+        previous = self.__dict__.get("_owner_plan_signatures", {}).get(key)
+        return previous is not None and previous.database is not None and not self.__dict__.get("_owner_signals_wait", {}).get(key, True)
+
+    # 函数用途: 这个人有了动静：事实现在就看一眼；已经排好的下一次规划最多再等几秒，不由事实决定的马上规划。
+    def _bring_plan_forward(self, key: object, now: float) -> None:
+        checks = self.__dict__.get("_owner_next_check_at", {})
+        if key in checks and self._plans_by_facts(key):
+            checks[key] = min(checks[key], now + _PLAN_AFTER_COMMIT_SECONDS)
+            self.__dict__.get("_owner_signature_probes", {}).pop(key, None)
+        else:
+            checks.pop(key, None)
+
     def _owner_activity(self, scheduler):
         registry, activity = getattr(self, "_registry", None), 0.0
         if registry is not None and hasattr(registry, "_recorded_at"):
@@ -5090,7 +5106,7 @@ class _BackgroundOwnerPlannerMixin:
         cap = self._owner_backoff_cap()
         now = time.monotonic()
         probes = self.__dict__.setdefault("_owner_signature_probes", {})
-        waits = self.__dict__.setdefault("_owner_signals_wait", {})
+        by_facts = self._plans_by_facts(key)
         previous = signatures.get(key)
         wake = getattr(self, "_wake_event", None)
         # 退避时已提交最早截止点。复查过但不在候选里的旧失败，不能反复推翻更新的计划。
@@ -5109,14 +5125,17 @@ class _BackgroundOwnerPlannerMixin:
             retries = self._lane_retry.snapshot(str(key))
         with changing_loop_tables():
             probes[key] = now + 2.0
-            moved = previous is not None and signature is not None and signature.database != previous.database
-            # 有唤醒在等（例如等他这句话说完）时，每次提交都可能放行它，照旧马上规划。
-            changed = key in signatures and (previous != signature or moved and waits.get(key, True))
+            stirred = previous is not None and signature is not None and (
+                signature.activity != previous.activity or signature.database != previous.database)
+            # 有唤醒在等（例如等他这句话说完）时，每次提交、每次活动都可能放行它，照旧马上规划。
+            changed = key in signatures and (
+                stirred and not (by_facts and signature.database is not None)
+                or getattr(previous, "facts", None) != getattr(signature, "facts", None))  # absent: 上次或这次没有算出签名，两边不同就重新规划
             retry_due = check <= now and any(check <= row.deadline <= now for row in retries.values())
             reset = active or changed or not cap or signature is None or retry_due
             if reset:
                 streaks[key], checks[key] = 0, 0.0
-            elif moved:
+            elif stirred:
                 checks[key] = min(checks.get(key, 0.0), now + _PLAN_AFTER_COMMIT_SECONDS)
                 signatures[key] = signature
         wait = not reset and time.monotonic() < checks.get(key, 0.0)
@@ -5443,7 +5462,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         hint_limit = limit + _OWNER_SYNC_SLICE_COUNT
         full_page = matched = overflow = keyed = False
 
-        def activate(tags):
+        def activate(tags, bring_forward=None):
             nonlocal full_page, matched, keyed
             keyed |= bool(tags)
             if len(tags) == hint_limit:
@@ -5451,16 +5470,19 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
             for tag in tags:
                 for key in ready.targets.get(tag, ()):
                     matched = True
-                    getattr(self, "_owner_next_check_at", {}).pop(key, None)
+                    if bring_forward is None:
+                        getattr(self, "_owner_next_check_at", {}).pop(key, None)
+                    else:
+                        bring_forward(key, time.monotonic())
                     ready.activate(key)
 
         registry = getattr(self, "_registry", None)
         pool = getattr(self, "_owner_pool", None)
         hints = getattr(self, "_wake_hints", None)
         if callable(getattr(registry, "take_planner_activity", None)):
-            activate(registry.take_planner_activity(hint_limit))
+            activate(registry.take_planner_activity(hint_limit), self._bring_plan_forward)
         if callable(getattr(pool, "take_planner_pins", None)):
-            activate(pool.take_planner_pins(hint_limit))
+            activate(pool.take_planner_pins(hint_limit), self._bring_plan_forward)
         if callable(getattr(hints, "take_planner_runtime", None)):
             tags, overflow = hints.take_planner_runtime(hint_limit)
             activate(tags)
@@ -5531,7 +5553,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
             if key not in ready.links:
                 del urgent[key]
                 continue
-            getattr(self, "_owner_next_check_at", {}).pop(key, None)
+            self._bring_plan_forward(key, planned_mono)
             ready.activate(key)
         # 关闭退避时，旧截止点全部到期；仍只按原有可用工位分片。
         due_until = planned_mono if self._owner_backoff_cap() else math.inf
@@ -5717,7 +5739,8 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         cap, signature = 0.0, None
         try:
             agent = getattr(getattr(scheduler, "runtime", None), "agent", None)
-            active = bool(active_threads) or id(agent) in active_agents
+            # 前台正占用这个实例，只说明他在说话；后台会话在跑时照旧每拍规划。
+            active = bool(active_threads) or id(agent) in active_agents and not self._plans_by_facts(owner_key)
             label = str(owner_key)
             retries = self._lane_retry.snapshot(label)
             wait, cap, signature, reset = self._owner_plan_backoff_state(

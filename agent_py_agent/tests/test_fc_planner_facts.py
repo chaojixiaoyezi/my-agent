@@ -135,3 +135,43 @@ def test_the_planner_sees_a_home_that_was_removed(hot):
     hot.repository = None
     hot.home.rename(hot.home.with_name("away"))
     assert _missing_owner_home(hot.agent) is not None
+
+
+def _talk(hot):
+    hot.supervisor._registry._activity_at[hot.key] = hot.clock[0]
+    hot.supervisor._bring_plan_forward(hot.key, hot.clock[0])
+
+
+def test_talking_alone_brings_the_next_plan_forward_once(hot):
+    _plan(hot, 10)
+    for _ in range(3):
+        hot.clock[0] += 1.0
+        _talk(hot)
+        _own_commit(hot)
+        assert _look(hot) == (True, False)
+    hot.clock[0] += 2.5
+    assert _look(hot) == (False, False)
+
+
+def test_a_wake_that_arrives_while_talking_is_planned_with_that_very_activity(hot):
+    _plan(hot, 10)
+    hot.clock[0] += 0.5
+    _talk(hot)
+    assert _look(hot) == (True, False)
+    hot.clock[0] += 0.1
+    hot.store.wakes.raise_signal({"thread_id": "t", "urgency": "normal", "reason": "timer_due", "summary": "tick"})
+    _talk(hot)
+    assert _look(hot) == (False, True)
+
+
+def test_while_a_wake_waits_any_activity_plans_at_once(hot):
+    hot.store.wakes.raise_signal({"thread_id": "t", "urgency": "normal", "reason": "timer_due", "summary": "tick"})
+    _plan(hot, 10, waits=True)
+    hot.clock[0] += 0.5
+    _talk(hot)
+    assert _look(hot) == (False, True)
+
+
+def test_nobody_planned_yet_is_planned_at_once(hot):
+    _talk(hot)
+    assert _look(hot) == (False, False)
