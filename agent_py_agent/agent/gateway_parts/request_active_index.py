@@ -419,8 +419,6 @@ def read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int | Non
         try:
             generation, frontiers = _kept_active_frontiers(inbox, shards)
             with kept_lookup_snapshot(inbox.parents[1]) as (db, source):
-                if db.execute(source + "SELECT 1 FROM gateway_record_lookup WHERE shard='unreadable:' LIMIT 1").fetchone():
-                    return ActiveShardRead((), frontiers, "STATUS_ACTIVE_INDEX_UNREADABLE", generation)
                 binds = ",".join("?" for _ in shards)
                 sql = source + f"SELECT DISTINCT key FROM gateway_record_lookup WHERE shard IN ({binds}) ORDER BY key"
                 rows = (db.execute(sql, shards) if limit is None
