@@ -17,7 +17,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from time import monotonic
+import time
 from typing import Any
 
 from ..runtime_errors import DataCorruptionError
@@ -542,7 +542,7 @@ def switch_usage_space(
             )}
             stems.sort(key=lambda stem: stem in failures)
         for pos, stem in enumerate(stems):
-            if (limit is not None and pos >= limit) or (deadline is not None and monotonic() >= deadline):
+            if (limit is not None and pos >= limit) or (deadline is not None and time.monotonic() >= deadline):
                 retry = True
                 conn.executemany(
                     "INSERT OR IGNORE INTO model_usage_source_issues VALUES(?,?,'pending_adoption',1)",

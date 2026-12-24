@@ -10,7 +10,7 @@ import threading
 from collections.abc import Callable, Iterable
 from dataclasses import replace
 from pathlib import Path
-from time import monotonic
+import time
 from typing import Any
 
 from ..common.json_io import (
@@ -315,7 +315,7 @@ class ModelUsageStore:
         if type(limit) is not int or not 1 <= limit <= 128:
             raise ValueError("usage source prepare limit must be 1..128")
         empty = {"coverage": "complete", "sources_examined": 0, "cursor": None, "errors": []}
-        if deadline is not None and monotonic() >= deadline:
+        if deadline is not None and time.monotonic() >= deadline:
             return {**empty, "coverage": "partial", "errors": [{"code": "budget", "count": 1}]}
         if self._resolved_space is None:
             if _has_legacy_usage_artifacts(self._directory):
