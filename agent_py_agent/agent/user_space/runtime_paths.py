@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..path_access_policy import real_path
+
 
 @dataclass(frozen=True)
 class RuntimePathResolution:
@@ -199,7 +201,7 @@ def _configured_or_default(config: Any, root: Path, field_name: str, owner_defau
 
 
 def _workspace_scope_id(root: Path) -> str:
-    resolved = str(Path(root).expanduser().resolve())
+    resolved = str(real_path(Path(root).expanduser()))
     digest = hashlib.sha1(resolved.encode("utf-8")).hexdigest()[:12]
     name = Path(resolved).name or "workspace"
     safe = "".join(char if char.isalnum() or char in {"-", "_"} else "-" for char in name).strip("-_")

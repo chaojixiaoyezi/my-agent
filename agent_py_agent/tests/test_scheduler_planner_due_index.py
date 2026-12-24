@@ -1,4 +1,5 @@
 """单线程、假时钟；只检查规划与提示，不启动运行车道。"""
+import os
 from collections import OrderedDict
 from contextlib import nullcontext
 from types import SimpleNamespace as NS
@@ -127,11 +128,15 @@ def test_portable_schedule_and_refused_evidence(tmp_path, monkeypatch, owner):
     assert wake.owner_wake_schedule(tmp_path, owner, root) == (True, False, 1004)
     assert delay() == 4
 
-    def unavailable(*args, **kw):
-        raise nofollow_fs.NoFollowPathError("synthetic directory unavailable")
+    original = os.lstat
+
+    def unavailable(target, *args, **kw):
+        if str(target) == str(policies):
+            raise PermissionError("synthetic directory unavailable")
+        return original(target, *args, **kw)
 
     with monkeypatch.context() as patch:
-        patch.setattr(nofollow_fs, "_portable_directory", unavailable)
+        patch.setattr(os, "lstat", unavailable)
         assert delay() == 0
     assert delay() == 4
 

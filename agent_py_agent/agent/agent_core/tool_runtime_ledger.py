@@ -25,7 +25,11 @@ from ..io.sqlite_scope import (
     sqlite_connection_reuse,
 )
 from ..local_storage import RuntimeGateLedgerRecord
-from ..path_access_policy import effective_owner_scope_root, inheritable_declared_work_roots
+from ..path_access_policy import (
+    effective_owner_scope_root,
+    inheritable_declared_work_roots,
+    real_path,
+)
 from ..plugin_events.decision_ledger import (
     GateEventTarget,
     append_plugin_gate_decision,
@@ -210,8 +214,8 @@ def write_boundary_with_runtime_ledger(
     gateway_root = getattr(config, "gateway_workspace", "")
     merged.pop("host_active_service_root", None)
     if isinstance(gateway_root, (str, Path)) and str(gateway_root) and getattr(agent, "root", None):
-        merged["host_active_service_root"] = str((Path(agent.root) / gateway_root).resolve(strict=False))
-    custom = {str(Path(value).expanduser().resolve(strict=False)) for value in getattr(config, "host_exclusive_path_roots", ()) or ()}
+        merged["host_active_service_root"] = str(real_path(Path(agent.root) / gateway_root))
+    custom = {str(real_path(Path(value).expanduser())) for value in getattr(config, "host_exclusive_path_roots", ()) or ()}
     merged["host_foreground_custom_hidden_roots"] = sorted(custom)
     merged["host_foreground_config_sources"] = [str(path) for path in configured_host_source_paths(config) if str(path) not in custom]
     _attach_canonical_owner_home_root(merged, agent)
@@ -818,7 +822,7 @@ def _resolved_path(raw: object) -> Path | None:
     if not value:
         return None
     try:
-        return Path(value).expanduser().resolve(strict=False)
+        return real_path(Path(value).expanduser())
     except (OSError, RuntimeError, ValueError):
         return None
 

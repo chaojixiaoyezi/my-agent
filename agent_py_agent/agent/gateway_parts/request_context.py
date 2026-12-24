@@ -59,6 +59,7 @@ from ..memory_store.learning_exclusions import (
     curator_learning_exclusions,
     thread_is_excluded,
 )
+from ..path_access_policy import real_path
 from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from . import request_binding, request_history
@@ -2263,7 +2264,7 @@ def _existing_gateway_workspace_path(value: object) -> str:
     if not text:
         return ""
     try:
-        path = Path(text).expanduser().resolve(strict=True)
+        path = real_path(Path(text).expanduser(), strict=True)
     except OSError:
         return ""
     return str(path) if path.is_dir() else ""
@@ -2284,7 +2285,7 @@ def _gateway_recent_task_workspaces(
     thread_id = str(getattr(thread, "thread_id", "") or "").strip()
     owner_home_text = str(getattr(thread, "owner_home", "") or "").strip()
     try:
-        owner_home = Path(owner_home_text).expanduser().resolve(strict=True)
+        owner_home = real_path(Path(owner_home_text).expanduser(), strict=True)
     except (OSError, RuntimeError, ValueError):
         return ()
     if not thread_id or not owner_home.is_dir():

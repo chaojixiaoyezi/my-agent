@@ -12,6 +12,7 @@ from types import MappingProxyType
 
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
 from ..common.json_io import shared_json_file_lock
+from ..path_access_policy import real_path
 from .capability_config import CapabilityConfig
 from .config import AgentConfig, load_config, normalize_agent_memory_config
 from .config_field_metadata import metadata_keys
@@ -168,7 +169,7 @@ def _preload(config) -> _FileConfigs | None:
     binding = getattr(config, "_live_switch_binding", None)
     if isinstance(binding, _ConfigBinding) and binding.config() is config and binding.raw_path == raw_path:
         return binding.source
-    path = Path(raw_path).expanduser().resolve()
+    path = real_path(Path(raw_path).expanduser())
     with _LOCK:
         source = _FILES.get(path)
         epoch = _write_epoch

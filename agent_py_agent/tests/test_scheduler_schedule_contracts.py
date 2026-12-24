@@ -39,16 +39,15 @@ def _policy(layout, due, name="p"):
     }), encoding="utf-8")
 
 
-def test_unverified_directory_is_not_idle_even_after_a_verified_empty_read(layout, monkeypatch):
+def test_unverified_directory_is_not_idle_even_after_a_verified_empty_read(layout):
     assert _read(layout) == (True, False, None)
-
-    def refuse(*args, **kwargs):
-        raise NoFollowPathError("synthetic directory unavailable")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(wake, "open_directory_beneath", refuse)
-        assert _read(layout) == (False, False, None)
-        assert not wake._PLANNER_SCHEDULES
+    elsewhere = layout.home / "elsewhere"
+    elsewhere.mkdir()
+    link = layout.root / "progress_policies"
+    link.symlink_to(elsewhere, target_is_directory=True)
+    assert _read(layout) == (False, False, None)
+    assert not wake._PLANNER_SCHEDULES
+    link.unlink()
     assert _read(layout) == (True, False, None)
 
 

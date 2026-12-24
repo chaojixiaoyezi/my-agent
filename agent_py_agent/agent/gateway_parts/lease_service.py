@@ -27,6 +27,7 @@ from ..concurrency.lease_scheduler import (
     RenewalRetryBudget,
     try_submit_renewal,
 )
+from ..path_access_policy import real_path
 from ..runtime_errors import runtime_error_report
 from ..settings.defaults import default_config_float
 from .audit_service import audit_heartbeat_abandoned
@@ -302,7 +303,7 @@ class _LeaseHeartbeat:
         self._queued: Future | None = None
         self._retry = RenewalRetryBudget()
         home = getattr(getattr(context.agent, "home_paths", None), "owner_home_dir", None)
-        self._owner_key = Path(home).resolve() if isinstance(home, (str, Path)) else _gateway_root_for_processing_path(context.request_path)
+        self._owner_key = real_path(home) if isinstance(home, (str, Path)) else _gateway_root_for_processing_path(context.request_path)
         self._failures = 0
 
     # 函数用途: 排第一拍；从上一次写下的心跳起算，满一个间隔才续，已经超了就立刻续。

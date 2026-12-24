@@ -16,6 +16,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from threading import Lock
 
+from ..path_access_policy import real_path
 from .nofollow_fs import open_readonly_file_beneath
 
 # owner 主工具索引旁封存段清单的叶名；JSON 内容但不以 .json 结尾，正文通道不会把它当包装候选。
@@ -417,10 +418,10 @@ def tool_output_index_paths_for_lookup(
     discover_history: Callable[[Path], _HistoricalIndexPaths] = historical_tool_output_index_paths,
 ) -> tuple[Path, ...]:
     if index_paths is not None:
-        return tuple(dict.fromkeys(Path(path).expanduser().resolve(strict=False) for path in index_paths))
+        return tuple(dict.fromkeys(real_path(Path(path).expanduser()) for path in index_paths))
     owner = tool_output_root(root)
     if include_history:
-        owner = owner.expanduser().resolve(strict=False)
+        owner = real_path(owner.expanduser())
     sealed = sealed_tool_output_index_paths_in(owner)
     if include_history:
         paths = discover_history(Path(root))

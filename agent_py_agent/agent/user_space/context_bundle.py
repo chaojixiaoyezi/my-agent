@@ -22,6 +22,7 @@ from ..common.json_io import (
 from ..common.tool_output_paths import tool_output_index_marks, tool_output_root
 from ..common.value_parsing import text_value
 from ..memory_archive.compact_tool_output_refs import CarriedIndexSource
+from ..path_access_policy import real_path
 from . import context_bundle_contracts as contracts
 from . import kept_files
 from .context_bundle_contracts import (
@@ -67,7 +68,7 @@ class _TurnPathResolver:
             return direct, self._exists_by_resolved.get(os.fspath(direct), True)
         anc = next((parent for parent in target.parents if parent in self._resolved_dirs), None)
         if anc is None:
-            real = target.resolve(strict=False)
+            real = real_path(target)
             try:
                 info = os.stat(real)
             except OSError:  # absent: unresolved leaf or root does not exist on disk yet
@@ -101,7 +102,7 @@ class _TurnPathResolver:
                 return candidate.joinpath(*rel_parts[idx + 1:]), False
             if stat.S_ISLNK(info.st_mode):
                 tail_raw = cur_raw.joinpath(*rel_parts[idx + 1:])
-                real = tail_raw.resolve(strict=False)
+                real = real_path(tail_raw)
                 return real, os.path.exists(real)
             cur_real = candidate
             self._exists_by_resolved[os.fspath(cur_real)] = True
@@ -243,7 +244,7 @@ def build_main_context_bundle(request: MainContextBundleRequest) -> MainContextB
         prior_key = f"{yesterday.isoformat()}/{candidate_json.name}"
         with kept_files.transaction(kept_ref.root, scope="user", durable=False) as conn:
             if manifest_ref is not None:
-                _write_prepared_row(conn, manifest_path, manifest_ref, manifest_raw)
+                _write_manifest_row(conn, manifest_path, manifest_ref, manifest_raw)
             patches = _current_bundle_fields(conn, kept_ref, prior_key, bundle, fields, incoming_marks, explicit, zeros)
             if patches:
                 for key, raw in patches.items():
@@ -323,8 +324,14 @@ def _prepare_kept_manifest(request, archive, archive_clean):
     return summary, path, ref, raw
 
 
+def _write_manifest_row(conn, path, ref, raw):
+    # 清单的键就是正文的摘要：键在、长度对，正文就是这一份。近一兆的正文不为比较再读一遍。
+    if conn.execute("SELECT 1 FROM kept_files WHERE family=? AND key=? AND length(body)=?",
+                    (ref.family.name, ref.key, len(raw))).fetchone() is None:
+        kept_files.write(path, raw, durable=False)
+
+
 def _write_prepared_row(conn, path, ref, raw):
-    # 清单的键就是正文摘要，键相同正文不同只会是坏了，照原来的做法重写。
     match = conn.execute("SELECT body = ? FROM kept_files WHERE family=? AND key=?",
                          (raw, ref.family.name, ref.key)).fetchone()
     if match is None or not match[0]:

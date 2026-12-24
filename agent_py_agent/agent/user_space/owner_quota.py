@@ -45,6 +45,7 @@ from ..common.nofollow_fs import (
 )
 from ..common.owner_write_errors import BackgroundCommitRefused
 from ..contracts.optimization_contracts import StoreSchemaNewerError, require_schema_generation
+from ..path_access_policy import real_path
 
 _QUOTA_LOCK_BASENAME = ".owner-quota"
 # owner 用量达到配额该百分比即视为高水位。
@@ -2599,7 +2600,7 @@ def owner_quota_enabled(owner_root) -> bool:
 #   require_ledger时只认可已开启有限配额且可读的已有账：未开启配额、缺账与坏账都不触发每拍维护续作。
 # 函数用途: 判断owner配额账是否仍需追赶对账。
 def owner_quota_reconcile_pending(owner_root, *, require_ledger=False):
-    root = Path(owner_root).expanduser().resolve(strict=False)
+    root = real_path(Path(owner_root).expanduser())
     if require_ledger and (not os.path.lexists(root / _QUOTA_LEDGER) or not owner_quota_enabled(root)):
         return False
     try:
@@ -2614,7 +2615,7 @@ def owner_quota_reconcile_pending(owner_root, *, require_ledger=False):
 # 函数用途: 按账本已用及预留字节和可选配置返回 owner 配额压力等级。
 def owner_quota_pressure(owner_root, *, config: object | None = None) -> dict | None:
     high, critical, _, _ = _owner_quota_tuning(config)
-    root = Path(owner_root).expanduser().resolve(strict=False)
+    root = real_path(Path(owner_root).expanduser())
     mb = parse_owner_quota_disk_mb(read_json_object_report(
         root / "quota.json", context="owner_policy.quota").payload.get("max_disk_mb"))
     if mb is None or mb <= 0 or not owner_quota_enabled(root):

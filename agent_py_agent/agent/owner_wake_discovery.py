@@ -51,7 +51,7 @@ from pathlib import Path
 from stat import FILE_ATTRIBUTE_REPARSE_POINT, S_ISDIR, S_ISLNK, S_ISREG
 from typing import Any, Literal
 
-from .common import bounded_walk, nofollow_fs
+from .common import nofollow_fs
 from .common.bounded_byte_cache import ShardedByteBudgetCache
 from .common.cache_freshness import cache_stat_signature
 from .common.capacity_profile import derived_cache_budget_bytes
@@ -84,6 +84,7 @@ from .local_storage.owner_read_index import (
 )
 from .memory_store import curator_models as _curator_models
 from .memory_store.curator_state import curator_retry_deadline, curator_source_revision
+from .path_access_policy import real_path
 from .runtime_db.current_obligations import _RUN_OPEN, has_orphan_obligations
 from .runtime_db.operations import EXEC_LOCK_SCOPE_PREFIX, exec_lock_scope
 from .runtime_db.recovery_guard import classify_sqlite_operational_error
@@ -783,7 +784,7 @@ def discover_wake_pending_owner_page(
     「旧位置发现、规范位置消费」的空转。
     """
     with _ACTIVITY_BINDING_LOCK:
-        activity = _ACTIVITY_BINDINGS.get(str(Path(owners_dir).resolve()))
+        activity = _ACTIVITY_BINDINGS.get(str(real_path(owners_dir)))
     if activity is not None:
         try:
             provider = getattr(activity, "curator_config_provider", None)
@@ -840,7 +841,7 @@ def discover_owner_home_page(
     if read.status(providers_root) is None and read.status(owners / "local") is None:
         return OwnerHomeDiscoveryPage((), None, 0, incomplete=read.incomplete)
     with _ACTIVITY_BINDING_LOCK:
-        activity = _ACTIVITY_BINDINGS.get(str(Path(owners_dir).resolve()))
+        activity = _ACTIVITY_BINDINGS.get(str(real_path(owners_dir)))
     with _owner_home_snapshot(providers_root) as projection:
         read.projection = projection
         rows, cursor, _scanned = projection.page(
@@ -3159,100 +3160,28 @@ class _PlannerSchedule:
 _PLANNER_SCHEDULES: OrderedDict[tuple, _PlannerSchedule] = OrderedDict()
 
 
-def _portable_schedule_stamp(home, part):
+# LLM: 这里只问"变了没有"，不读内容：库里的来源看代次，磁盘上的目录看它自己那一条信息。上级目录被换成链接，最多让
+#   代次对不上而重读；真正读内容的地方仍逐级核对路径，所以这里不再逐级打开父目录。
+# 函数用途: 一处来源现在的代次；没有这个来源是 None，不是目录就拒绝当作空闲的证据。
+def _schedule_stamp(home, part):
     target = Path(home).joinpath(*part)
     if resolve_kept_dir_ref(target) is not None:
-        gen = kept_files.probe_dir_generation(target)
-        return None if gen is None else tuple(gen)
-    # 与原分页共用受管路径校验；根本身缺失、拒读或重解析点均不能证明空闲。
-    nofollow_fs._validate_relative_parts(part, allow_empty=True)
-    for length in range(len(part) + 1):
-        try:
-            directory = nofollow_fs._portable_directory(home, part[:length], create=False)
-            info = directory.lstat()
-        except FileNotFoundError:
-            if length:
-                return None
-            raise
-        if (not S_ISDIR(info.st_mode)
-                or getattr(info, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT):
-            raise nofollow_fs.NoFollowPathError("unverified schedule directory")
+        generation = kept_files.probe_dir_generation(target)
+        return None if generation is None else tuple(generation)
+    try:
+        info = os.lstat(target)
+    except FileNotFoundError:
+        return None
+    # absent: only Windows stat results carry file attributes
+    if not S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
+        raise nofollow_fs.NoFollowPathError("unverified schedule directory")
     return _directory_metadata(info)
-
-
-@contextmanager
-def _schedule_directory(parent, name):
-    try:
-        descriptor = nofollow_fs._openat_directory(parent, name)
-    except FileNotFoundError:
-        yield None
-        return
-    try:
-        yield descriptor
-    finally:
-        os.close(descriptor)
-
-
-def _schedule_leaf_stamp(parent, name):
-    with _schedule_directory(parent, name) as leaf:
-        return None if leaf is None else _directory_metadata(os.fstat(leaf))
-
-
-def _native_schedule_stamps(home, parts):
-    # 四处固定来源共享本次已核验的会话目录；urgent/normal 经 kept_files 合并库内代次与未迁移旧目录。
-    urgent_dir = Path(home).joinpath(*parts[0])
-    normal_dir = Path(home).joinpath(*parts[1])
-    use_kept_urgent = resolve_kept_dir_ref(urgent_dir) is not None
-    use_kept_normal = resolve_kept_dir_ref(normal_dir) is not None
-    urgent_gen = kept_files.probe_dir_generation(urgent_dir) if use_kept_urgent else None
-    normal_gen = kept_files.probe_dir_generation(normal_dir) if use_kept_normal else None
-    urgent = None if urgent_gen is None else tuple(urgent_gen)
-    normal = None if normal_gen is None else tuple(normal_gen)
-    prefix = parts[2][:-1]
-    identities = []
-    try:
-        store = open_directory_beneath(home, prefix, require_dir_fd=True, observations=identities)
-    except FileNotFoundError:
-        return urgent, normal, None, None
-    try:
-        store_stamp = _directory_metadata(os.fstat(store))
-        with _schedule_directory(store, "wake_queue") as queue:
-            if queue is None:
-                attempts = expected = None
-            else:
-                expected = _directory_metadata(os.fstat(queue))
-                if not use_kept_urgent:
-                    urgent = _schedule_leaf_stamp(queue, parts[0][-1])
-                if not use_kept_normal:
-                    normal = _schedule_leaf_stamp(queue, parts[1][-1])
-                attempts = _schedule_leaf_stamp(queue, "attempts")
-            policies = _schedule_leaf_stamp(store, parts[2][-1])
-            # 只认仍挂在同一已验证父链上的队列；中途变化按未完成处理。
-            try:
-                current = _directory_metadata(os.stat("wake_queue", dir_fd=store, follow_symlinks=False))
-            except FileNotFoundError:
-                current = None
-            if current != expected:
-                raise nofollow_fs.NoFollowPathError("schedule queue changed during observation")
-        verified = open_directory_beneath(home, prefix, require_dir_fd=True, expected_identities=tuple(identities))
-        try:
-            if _directory_metadata(os.fstat(verified)) != store_stamp:
-                raise nofollow_fs.NoFollowPathError("schedule root changed during observation")
-        finally:
-            os.close(verified)
-        return urgent, normal, policies, attempts
-    finally:
-        os.close(store)
 
 
 def _schedule_evidence(home, root, parts):
     # 尝试账排在唤醒和策略之后，不改来源下标。拒读不是空目录。
-    if bounded_walk._native_directory_supported() and nofollow_fs._supports_dir_fd():
-        directories = _native_schedule_stamps(home, parts)
-    else:
-        attempts = (*parts[0][:-1], "attempts")
-        directories = tuple(_portable_schedule_stamp(home, part) for part in (*parts, attempts))
-    return directories, pending_schedule_stamp(root)
+    attempts = (*parts[0][:-1], "attempts")
+    return tuple(_schedule_stamp(home, part) for part in (*parts, attempts)), pending_schedule_stamp(root)
 
 
 def _schedule_view(pending, due, backoff, now):

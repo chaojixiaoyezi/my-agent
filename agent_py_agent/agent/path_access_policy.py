@@ -679,6 +679,45 @@ def directory_real_path(descriptor: int) -> bytes | None:
 
 _directory_real_path = directory_real_path
 
+# absent: only Linux has O_PATH; it opens the name alone, so nothing is read and no lock of an open database is touched
+_NAME_ONLY = getattr(os, "O_PATH", 0) if _HAS_PROC_SELF_FD else 0
+
+
+def _kernel_path(text: str) -> str:
+    descriptor = os.open(text, _NAME_ONLY | os.O_CLOEXEC)
+    try:
+        return os.readlink(f"/proc/self/fd/{descriptor}")
+    finally:
+        os.close(descriptor)
+
+
+# LLM: 一句话里要问六七十次规范位置，逐级查看每次十来眼，所以先直接问内核：它报出的真实路径与要的路径一字不差，路上就
+#   没有链接。最后一级还不存在时看它的上一级，并确认它自己不是断掉的链接。不是 Linux、带 .. 或答不上来都算 False。
+# 函数用途: 问一个路径是不是已经是规范位置，通常只要一次打开；strict 时最后一级也必须存在。
+def is_real_path(target: Path, *, strict: bool = False) -> bool:
+    if not _NAME_ONLY or not target.is_absolute() or ".." in target.parts:
+        return False
+    try:
+        return _kernel_path(str(target)) == str(target)
+    except FileNotFoundError:  # absent: the name itself is not there yet; its folder decides
+        return not strict and _missing_in_a_real_folder(target)
+    except OSError:  # absent: the step-by-step way gives the exact answer or error
+        return False
+
+
+def _missing_in_a_real_folder(target: Path) -> bool:
+    folder = str(target.parent)
+    try:
+        return _kernel_path(folder) == folder and not os.path.lexists(target)
+    except OSError:  # absent: more than the last level is missing
+        return False
+
+
+# 函数用途: 返回路径的规范位置，结果和报错都与 Path.resolve 相同。
+def real_path(path: str | os.PathLike[str], *, strict: bool = False) -> Path:
+    target = Path(path)
+    return target if is_real_path(target, strict=strict) else target.resolve(strict=strict)
+
 
 def _verified_dir_location(path: Path) -> tuple[tuple[int, int], bytes] | None:
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -761,6 +800,10 @@ def _resolve_root_path(raw: Path, _memo: dict[str, Path] | None = None) -> Path:
             if leaf is not None and not stat.S_ISLNK(leaf.st_mode):
                 _memo[key] = candidate
                 return candidate
+    if is_real_path(raw):
+        if _memo is not None:
+            _memo[key] = raw
+        return raw
     deep_posix = os.name != "nt" and raw.is_absolute() and len(raw.parts) >= 8 and ".." not in raw.parts
     if deep_posix:
         cache = _RESOLVED_ROOT_DIRS
@@ -950,13 +993,13 @@ def configured_host_source_paths(config: object | None) -> tuple[Path, ...]:
         path = Path(value).expanduser()
         if not path.is_absolute():
             raise ValueError('HOST_EXCLUSIVE_SOURCE_INVALID')
-        paths.append(path.resolve(strict=False))
+        paths.append(real_path(path))
     config_path = getattr(config, 'config_path', '')
     if isinstance(config_path, (str, Path)) and str(config_path):
         path = Path(config_path).expanduser()
         if not path.is_absolute():
             raise ValueError('HOST_EXCLUSIVE_SOURCE_INVALID')
-        paths.append(path.resolve(strict=False))
+        paths.append(real_path(path))
     if is_dataclass(config) and not isinstance(config, type):
         sources = getattr(config, 'config_sources', {}) or {}
         for item in fields(config):
@@ -969,7 +1012,7 @@ def configured_host_source_paths(config: object | None) -> tuple[Path, ...]:
                     path = Path(value.strip()[5:].strip()).expanduser()
                     if not path.is_absolute():
                         raise ValueError('HOST_EXCLUSIVE_SOURCE_INVALID')
-                    paths.append(path.resolve(strict=False))
+                    paths.append(real_path(path))
     return tuple(dict.fromkeys(paths))
 
 
@@ -1472,7 +1515,7 @@ def inheritable_declared_work_roots(
 def granted_external_work_roots(write_boundary: object, owner_scope: object) -> tuple[Path, ...]:
     if not str(owner_scope or "").strip() or not isinstance(write_boundary, dict):
         return ()
-    owner_root = Path(str(owner_scope)).expanduser().resolve(strict=False)
+    owner_root = real_path(Path(str(owner_scope)).expanduser())
     values: list[object] = []
     for key in ("allowed_write_roots", "product_write_roots"):
         raw = write_boundary.get(key)
@@ -1480,7 +1523,7 @@ def granted_external_work_roots(write_boundary: object, owner_scope: object) -> 
             values.extend(raw)
     granted: list[Path] = []
     for item in inheritable_declared_work_roots(values, owner_home=owner_root):
-        root = Path(str(item)).expanduser().resolve(strict=False)
+        root = real_path(Path(str(item)).expanduser())
         if root == owner_root or _is_relative_to(root, owner_root) or root in granted:
             continue
         granted.append(root)

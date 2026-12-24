@@ -38,6 +38,7 @@ from ..common.process_spawn import spawn_popen
 from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ..contracts.gates.command_policy import evaluate_command_policy
 from ..io.process_pipe_pump import watch_native_reads
+from ..path_access_policy import real_path
 from .models import (
     BaseTool,
     CommandInputPolicy,
@@ -752,7 +753,7 @@ class PtySessionRegistry:
         if not owner_home or not ((thread_id and task_id) or run_id):
             return ()
         target = ProcessExecutionScope(
-            owner_home=str(Path(str(owner_home)).expanduser().resolve(strict=False)),
+            owner_home=str(real_path(Path(str(owner_home)).expanduser())),
             thread_id=thread_id, root_task_id=task_id, run_id=run_id, attempt_id=attempt_id,
         )
         consumer = getattr(_cleanup_proof_binding, "consumer", None)

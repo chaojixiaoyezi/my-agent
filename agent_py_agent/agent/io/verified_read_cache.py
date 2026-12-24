@@ -16,6 +16,7 @@ from pathlib import Path
 
 from ..common.cache_freshness import cache_entry_trustworthy
 from ..common.nofollow_fs import directory_real_path as _directory_real_path
+from ..path_access_policy import is_real_path
 
 _STAT_BY_DIR_FD = os.stat in os.supports_dir_fd
 
@@ -188,6 +189,8 @@ def _directory_location(path: Path) -> tuple[tuple[int, int], bytes] | None:
 # 函数用途: 以 O(1) 观测复用目录路径的规范解析结果，避免每次逐级 lstat。
 def resolve_directory_cached(path: Path | str) -> Path:
     raw = Path(path).expanduser()
+    if is_real_path(raw):
+        return raw
     key = str(raw)
     with _LOCK:
         entry = _RESOLVED.get(key)

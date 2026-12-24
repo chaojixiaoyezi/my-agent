@@ -14,6 +14,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from .path_access_policy import real_path
 from .storage_backend import ensure_sqlite_wal
 
 _DEADLINES = {"runtime_wake": "next_wake_at", "scheduler_due": "next_job_due_at", "maintenance": "next_maintenance_at"}
@@ -53,7 +54,7 @@ def _default_gateway_root_for_home(home_key: Path) -> Path:
 
 
 def _gateway_root_for_home(home_root: Path | str) -> Path | None:
-    home_key = Path(os.path.realpath(home_root))
+    home_key = real_path(home_root)
     with _REVISION_LOCK:
         registered = _GATEWAY_ROOT_BY_HOME.get(home_key)
     if registered is not None:
@@ -93,7 +94,7 @@ def _ensure_gw_orphan_schema(conn: sqlite3.Connection, gw_root: Path) -> None:
 def orphan_owner_ref(home):
     """owner home（含符号链接别名）→ (agent home 根, 规范 owner 编号)；不是规范 owner home 返回 None。"""
     try:
-        path = Path(os.path.realpath(home))
+        path = real_path(home)
     except (TypeError, ValueError, OSError):
         return None
     parts = path.parts
@@ -363,7 +364,7 @@ class OrphanChanges:
         notes = self._hand.notes
         if not notes or not kept_files.is_enabled(gateway_root, scope="gateway"):
             return
-        real_root = Path(os.path.realpath(gateway_root))
+        real_root = real_path(gateway_root)
         carried = [located for located in dict.fromkeys(notes) if _gateway_root_for_home(located[0]) == real_root]
 
         def committed():

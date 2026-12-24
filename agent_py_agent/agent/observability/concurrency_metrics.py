@@ -29,6 +29,8 @@ from pathlib import Path
 from types import MappingProxyType
 from weakref import WeakKeyDictionary, WeakSet, WeakValueDictionary
 
+from ..path_access_policy import real_path
+
 # 排队等待的分布桶:秒级到分钟级(网关排队饿死的量级是几十秒~几十分钟,默认 RED 桶太细)。
 _QUEUE_WAIT_BUCKETS = (0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 900.0, math.inf)
 
@@ -62,7 +64,7 @@ def _owner_activity_identity(owner_home, owner_id):
         if not isinstance(owner_id, str) or not owner_id.strip():
             return None
         home = Path(owner_home)
-        return (str(home.resolve()), owner_id) if home.is_absolute() else None
+        return (str(real_path(home)), owner_id) if home.is_absolute() else None
     except (OSError, RuntimeError, TypeError, ValueError):
         return None
 

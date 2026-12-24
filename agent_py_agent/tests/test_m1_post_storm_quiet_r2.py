@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import json
+import os
+import sqlite3
 from contextlib import contextmanager
 
 import pytest
 
 from agent_py_agent.agent import owner_wake_discovery as wake
+from agent_py_agent.agent.common import bounded_walk
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 
 
@@ -67,71 +70,89 @@ def _directories(home):
     return root
 
 
-def _native():
-    if not (wake.bounded_walk._native_directory_supported() and wake.nofollow_fs._supports_dir_fd()):
-        pytest.skip("native directory handles unavailable")
+def _looks(monkeypatch, home):
+    """数一次判断在这个人的目录里看了几处、打开了几处；数据库自己的文件不算。"""
+    seen = []
+    for name in ("lstat", "stat", "open"):
+        original = getattr(os, name)
+
+        def counted(target, *args, _original=original, _name=name, **kwargs):
+            if isinstance(target, (str, os.PathLike)) and str(target).startswith(str(home)) \
+                    and "runtime.db" not in str(target):
+                seen.append((_name, str(target)))
+            return _original(target, *args, **kwargs)
+
+        monkeypatch.setattr(os, name, counted)
+    return seen
 
 
-def test_schedule_shares_only_the_verified_directory_prefix(owner, monkeypatch):
-    _native()
+def test_unchanged_schedule_takes_one_look_per_folder(owner, monkeypatch):
     home, owner_id = owner
     root = _directories(home)
     assert wake.owner_wake_schedule(home, owner_id, root) == (True, False, None)
-    reads = []
-    original = wake.open_directory_beneath
-
-    def counted(base, parts, **kwargs):
-        reads.append((parts, kwargs.get("expected_identities")))
-        return original(base, parts, **kwargs)
-
-    monkeypatch.setattr(wake, "open_directory_beneath", counted)
-    assert wake.owner_wake_schedule(home, owner_id, root, advance=False) == (True, False, None)
-    empty = reads.copy()
+    with monkeypatch.context() as patch:
+        seen = _looks(patch, home)
+        assert wake.owner_wake_schedule(home, owner_id, root, advance=False) == (True, False, None)
+        quiet = seen.copy()
     policy = root / "progress_policies" / "synthetic.json"
     policy.write_text(json.dumps({"policy_id": "p", "thread_id": "th", "next_due_at": 1234}), encoding="utf-8")
     assert wake.owner_wake_schedule(home, owner_id, root) == (True, False, 1234)
-    assert len(empty) == 2
-    assert all(parts == root.relative_to(home).parts for parts, _ in empty)
-    assert empty[0][1] is None and empty[1][1]
+    folders = {str(root / "progress_policies"), str(root / "wake_queue" / "attempts")}
+    assert {target for _name, target in quiet} >= folders
+    assert len(quiet) <= 4, quiet
 
 
-@pytest.mark.parametrize("leaf", ["normal", "urgent", "attempts", "progress_policies"])
-def test_refused_schedule_leaf_is_not_empty(owner, monkeypatch, leaf):
-    _native()
+@pytest.mark.parametrize("leaf", ["attempts", "progress_policies"])
+def test_refused_schedule_leaf_is_not_empty(owner, leaf):
     home, owner_id = owner
     root = _directories(home)
     assert wake.owner_wake_schedule(home, owner_id, root) == (True, False, None)
-    original = wake.nofollow_fs._openat_directory
+    folder = root / "progress_policies" if leaf == "progress_policies" else root / "wake_queue" / leaf
+    folder.rmdir()
+    elsewhere = home / "elsewhere"
+    elsewhere.mkdir()
+    folder.symlink_to(elsewhere, target_is_directory=True)
+    assert wake.owner_wake_schedule(home, owner_id, root) == (False, False, None)
 
-    def checked(parent, name, **kwargs):
-        if name == leaf:
-            raise PermissionError("synthetic unavailable directory")
-        return original(parent, name, **kwargs)
 
-    monkeypatch.setattr(wake.nofollow_fs, "_openat_directory", checked)
+@pytest.mark.parametrize("leaf", ["normal", "urgent"])
+def test_unreadable_queue_rows_are_not_an_empty_queue(owner, monkeypatch, leaf):
+    home, owner_id = owner
+    root = _directories(home)
+    assert wake.owner_wake_schedule(home, owner_id, root) == (True, False, None)
+    original = wake.kept_files.probe_dir_generation
+
+    def checked(directory, **kwargs):
+        if directory.name == leaf:
+            raise sqlite3.OperationalError("synthetic unavailable database")
+        return original(directory, **kwargs)
+
+    monkeypatch.setattr(wake.kept_files, "probe_dir_generation", checked)
     assert wake.owner_wake_schedule(home, owner_id, root) == (False, False, None)
 
 
 def test_failed_revalidation_invalidates_schedule(owner, monkeypatch):
-    _native()
     home, owner_id = owner
     root = _directories(home)
     assert wake.owner_wake_schedule(home, owner_id, root) == (True, False, None)
-    original = wake.open_directory_beneath
+    original = os.lstat
 
-    def checked(base, parts, **kwargs):
-        if kwargs.get("expected_identities"):
-            raise FileNotFoundError("synthetic changed directory")
-        return original(base, parts, **kwargs)
+    def checked(target, *args, **kwargs):
+        if str(target).endswith("progress_policies"):
+            raise PermissionError("synthetic unavailable directory")
+        return original(target, *args, **kwargs)
 
-    monkeypatch.setattr(wake, "open_directory_beneath", checked)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "lstat", checked)
+        assert wake.owner_wake_schedule(home, owner_id, root, advance=False) == (False, False, None)
     assert wake.owner_wake_schedule(home, owner_id, root, advance=False) == (False, False, None)
+    assert wake.owner_wake_schedule(home, owner_id, root) == (True, False, None)
 
 
 @pytest.mark.parametrize("portable", [False, True])
 def test_no_queue_still_observes_policy(owner, monkeypatch, portable):
     if portable:
-        monkeypatch.setattr(wake.bounded_walk, "_native_directory_supported", lambda: False)
+        monkeypatch.setattr(bounded_walk, "_native_directory_supported", lambda: False)
     home, owner_id = owner
     root = home / "conversations"
     root.mkdir()
@@ -144,24 +165,23 @@ def test_no_queue_still_observes_policy(owner, monkeypatch, portable):
 
 
 def test_new_policy_directory_during_observation_invalidates_quiet_schedule(owner, monkeypatch):
-    _native()
     home, owner_id = owner
     root = home / "conversations"
     root.mkdir()
-    assert wake.owner_wake_schedule(home, owner_id, root) == (True, False, None)
-    original = wake.open_directory_beneath
+    original = wake.pending_schedule_stamp
     published = []
 
-    def changed(base, parts, **kwargs):
-        if kwargs.get("expected_identities") and not published:
+    def appears_after_the_first_look(store_root):
+        stamp = original(store_root)
+        if not published:
             folder = root / "progress_policies"
             folder.mkdir()
             (folder / "p.json").write_text(json.dumps({"policy_id": "p", "thread_id": "th", "next_due_at": 999}),
                                             encoding="utf-8")
             published.append(True)
-        return original(base, parts, **kwargs)
+        return stamp
 
-    monkeypatch.setattr(wake, "open_directory_beneath", changed)
-    assert wake.owner_wake_schedule(home, owner_id, root, advance=False) == (False, False, None)
+    monkeypatch.setattr(wake, "pending_schedule_stamp", appears_after_the_first_look)
+    assert wake.owner_wake_schedule(home, owner_id, root) == (False, False, None)
     assert published
     assert wake.owner_wake_schedule(home, owner_id, root) == (True, False, 999)

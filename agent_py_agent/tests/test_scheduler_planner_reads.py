@@ -1,5 +1,6 @@
 """规划读取的证据、失效和操作数；不启动 Gateway。"""
 import json
+import os
 from dataclasses import asdict
 from types import SimpleNamespace as NS
 
@@ -114,6 +115,9 @@ def test_planner_schedule_never_builds_sqlite_and_rechecks_evidence(tmp_path, mo
     policy.unlink()
     assert _planner_delay(tmp_path, owner) == 16
     policy.write_text("not json")
+    # 目录时间按内核时钟走，两次改动可能落在同一格里；这里只考"目录变了就重读"，所以把时间明确拨开。
+    changed = policies.stat()
+    os.utime(policies, ns=(changed.st_atime_ns, changed.st_mtime_ns + 10_000_000))
     assert _planner_delay(tmp_path, owner) == 0
     assert not indexes
 

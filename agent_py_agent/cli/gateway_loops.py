@@ -141,6 +141,7 @@ from ..agent.owner_wake_discovery import (
     record_discovery_page,
     scheduler_warm_candidate,
 )
+from ..agent.path_access_policy import real_path
 from ..agent.runtime_db.recovery_guard import sqlite_wakeup
 from ..agent.runtime_errors import DataCorruptionError, runtime_error_report
 from ..agent.scheduler import SchedulerDueIndex
@@ -1215,7 +1216,7 @@ class _GatewayViewMaintenance:
             # 冷读入口以 owner home 为固定工作区；不使用基础 owner 的路径覆盖。
             store = owner_conversation_store_from_config(None, owner)
             root = store.storage.root
-            if root.is_dir() and root.resolve() == root and root.is_relative_to(owner.owner_home_dir):
+            if root.is_dir() and real_path(root) == root and root.is_relative_to(owner.owner_home_dir):
                 return self._refresh_store(store, identity.owner_id, stop_event)
             return True
         except Exception as exc:
@@ -4577,7 +4578,7 @@ class _GatewayStorageMigrationController:
             identity = owner_identity_from_owner_id(candidate.relative_to(owners).as_posix())
             if resolve_owner_home_location(owners.parent, identity).owner_home_dir != candidate:
                 return None
-            if root.resolve(strict=True) != root:
+            if real_path(root, strict=True) != root:
                 return None
             # 大小写不敏感的文件系统上，外置路径也可能指向同一个 owners 目录。
             if not inside_owners and any(parent.samefile(owners) for parent in (root, *root.parents)):

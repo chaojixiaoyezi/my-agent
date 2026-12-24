@@ -75,21 +75,19 @@ def _kept_files():
     return _KEPT_FILES_MOD
 
 
+# LLM: 每一笔提交都先写日志文件，所以日志在就只看日志；最后一个连接关掉后日志被收走，内容都在主文件里，才看主文件。
+#   日志和主文件都没有就是还没有库。原来三个文件每次都看，一句话要多看近百次。
+# 函数用途: 不打开库，判断它有没有新的提交：返回一条信息，还没有库是 (None,)；不是普通文件时返回 None，由调用方照常去查库。
 def _kept_db_family_stamp(db_path: Path) -> tuple[tuple[int, int, int, int, int] | None, ...] | None:
-    parent = db_path.parent
-    base = db_path.name
-    entries: list[tuple[int, int, int, int, int] | None] = []
-    for suffix in ("", "-wal", "-journal"):
-        target = db_path if not suffix else parent / f"{base}{suffix}"
+    for target in (db_path.with_name(db_path.name + "-wal"), db_path):
         try:
             info = target.lstat()
-        except FileNotFoundError:  # absent: runtime.db or its WAL/journal sidecar is not currently on disk
-            entries.append(None)
+        except FileNotFoundError:  # absent: the last connection took the log away, or the person has no database yet
             continue
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             return None
-        entries.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
-    return tuple(entries)
+        return ((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns),)
+    return (None,)
 
 
 def _kept_stamp_data_same(
@@ -499,7 +497,7 @@ class WakeStore:
         saved = self._kept_planning_state
         if saved is not None and saved[1] == base and _kept_stamp_data_same(saved[0], stamp):
             return base + saved[2]
-        if stamp == (None, None, None) and not kept.is_writable_process():
+        if stamp == (None,) and not kept.is_writable_process():
             return base
         with parked_runtime_connection_reuse():
             urgent_tok = kept.change_token(urgent_dir) or 0

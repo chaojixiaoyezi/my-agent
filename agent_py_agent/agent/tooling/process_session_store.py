@@ -39,6 +39,7 @@ from ..common.nofollow_fs import (
 )
 from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ..io.sqlite_pool import open_budgeted_sqlite
+from ..path_access_policy import real_path
 from ..runtime_errors import RecoverableRuntimeError, runtime_error_report
 from ..settings.defaults import DEFAULT_RETENTION_SCAN_SLICE_BYTES, resident_owner_capacity
 from .process_cleanup_evidence import confirm_cleanup_reference, validate_cleanup_reference
@@ -568,12 +569,12 @@ def _raise_if_process_redo_pending(root: Path) -> None:
 # LLM: Owner-scoped records remain outside the exact owner sandbox; this address must not change with permissions.
 # 函数用途: 计算原后台会话权威目录，多用户记录仍放在 owner 沙箱外的同级受保护目录。
 def process_session_store_root(workspace_root: str | Path, owner_scope_root: object = "") -> Path:
-    workspace = Path(workspace_root).expanduser().resolve(strict=False)
+    workspace = real_path(Path(workspace_root).expanduser())
     owner_text = str(owner_scope_root or "").strip()
     if not owner_text:
         return workspace / ".background_jobs" / "process_sessions"
     owner = (workspace if owner_text == str(workspace_root).strip()
-             else Path(owner_text).expanduser().resolve(strict=False))
+             else real_path(Path(owner_text).expanduser()))
     digest = hashlib.sha256(str(owner).encode("utf-8")).hexdigest()[:20]
     return owner.parent / ".my-agent-runtime" / "process_sessions" / digest
 

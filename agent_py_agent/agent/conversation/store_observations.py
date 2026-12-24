@@ -257,7 +257,7 @@ class ObservationStore:
         saved = self._kept_planning_state
         if saved is not None and saved[1] == base and _kept_stamp_data_same(saved[0], stamp):
             return base + saved[2]
-        if stamp == (None, None, None) and not kept_files.is_writable_process():
+        if stamp == (None,) and not kept_files.is_writable_process():
             return base
         marker = observations_table_marker(conv_scope)
         with parked_runtime_connection_reuse():

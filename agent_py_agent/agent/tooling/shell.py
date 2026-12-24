@@ -57,6 +57,7 @@ from ..common.subprocess_admission import (
     global_subprocess_admission,
     record_lease_process_exit,
 )
+from ..path_access_policy import real_path
 from .background_process_launch import (
     BACKGROUND_START_SETTLE_SECONDS,
     BackgroundLaunchError,
@@ -1393,7 +1394,7 @@ class ShellTool(BaseTool):
             shared_workspace=Path(owner_text or target),
             owner_home=Path(owner_text or target),
             protected_persona_root=(
-                Path(self.protected_persona_root).expanduser().resolve(strict=False)
+                real_path(Path(self.protected_persona_root).expanduser())
                 if self.protected_persona_root
                 else None
             ),

@@ -46,6 +46,7 @@ from ..io.sqlite_scope import (
     ensure_private_sqlite_birth,
 )
 from ..local_storage import cold_segment_engine
+from ..path_access_policy import real_path
 from ..runtime_errors import DataCorruptionError
 from ..user_space.directory_paging import directory_page
 from .io import (
@@ -1052,7 +1053,7 @@ def _segments_dir_stamp(paths: GatewayPaths) -> tuple | None:
 def _ensure_gw_seg_ready(paths: GatewayPaths) -> None:
     from ..user_space import kept_files
 
-    root_key = Path(os.path.realpath(paths.root))
+    root_key = real_path(paths.root)
     legacy_index = paths.root / "archive" / _INDEX
     if _present(legacy_index):
         _migrate_legacy_segment_index(paths)
