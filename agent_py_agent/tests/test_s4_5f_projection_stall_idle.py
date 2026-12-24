@@ -19,8 +19,17 @@ import pytest
 
 from agent_py_agent.agent.gateway_parts import recovery
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.cli import gateway_loops
 from agent_py_agent.cli.gateway_loop_backoff import LoopErrorBackoff
+
+KEPT_VIEW = False
+
+
+@pytest.fixture(autouse=True)
+def _legacy_disk_layout():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 # LLM: 绕过构造器只为隔离执行池；只保留终态投影段用到的字段，恢复投影库是真实 SQLite。

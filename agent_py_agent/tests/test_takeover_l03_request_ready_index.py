@@ -22,7 +22,16 @@ from agent_py_agent.agent.gateway_parts.request_ready_index import (
     reconcile_ready_slice,
     select_ready_requests,
 )
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+
+KEPT_VIEW = False
+
+
+@pytest.fixture(autouse=True)
+def _legacy_disk_layout():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 def _paths(tmp_path):

@@ -24,8 +24,17 @@ from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
     ProjectionReadUnavailableError,
     private_projection_connection,
 )
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.tests.test_gateway_delegated_scope_contract import _gateway, _post
+
+KEPT_VIEW = False
+
+
+@pytest.fixture(autouse=True)
+def _legacy_disk_layout():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 @pytest.fixture
