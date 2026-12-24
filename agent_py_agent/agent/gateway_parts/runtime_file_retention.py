@@ -1425,6 +1425,9 @@ def _publish(paths, members, *, legacy, now, period, max_bytes, deadline=None, d
                                    "SET stream_only=0 WHERE stream_only<>0", cohort)
             for row in rows:
                 _confirm_frame(paths, row)
+    from ..user_space import kept_files
+
+    kept_files._NO_LEGACY_ARCHIVE_ROOTS.discard(kept_files._root_cache_key(paths.root, "gateway"))
     return rows, len(added)
 
 
