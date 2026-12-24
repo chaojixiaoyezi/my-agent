@@ -734,130 +734,61 @@ class _RuntimeSegmentWrite(_RuntimePackIndex):
             self.close()
 
 
-def _unlink_legacy_pack_index(owner_root: Path) -> None:
-    for suffix in ('', '-wal', '-shm', '-journal'):
-        try:
-            unlink_file_beneath(owner_root, (*PARTS, _PACK_INDEX[-1] + suffix))
-        except FileNotFoundError:  # absent: legacy sqlite index or sidecar already removed
-            pass
-
-
-def _migrate_legacy_pack_index_if_present(owner_root: Path, *, timeout: float) -> bool:
-    legacy_path = owner_root.joinpath(*_PACK_INDEX)
-    if kept_files.is_family_marked(owner_root, _TELEMETRY_MARKER_FAMILY):
-        if kept_files.is_writable_process() and os.path.lexists(legacy_path):
-            _unlink_legacy_pack_index(owner_root)
-        return True
-    if not kept_files.is_writable_process() or not os.path.lexists(legacy_path):
-        return False
-    with _projection_directory(legacy_path, read_only=False) as (_parent, verify):
-        identity = _regular_identity(legacy_path, require_owner=True)
-        _verify_sidefiles(legacy_path, transient_unlinked=True)
-        if identity is None:
-            return kept_files.is_family_marked(owner_root, _TELEMETRY_MARKER_FAMILY)
-        with closing(connect_projection_sqlite(legacy_path, read_only=False, timeout=timeout, budgeted=True)) as src:
-            src.row_factory = sqlite3.Row
+def _adopt_legacy_pack_index(owner_root, timeout, dst, first, older):
+    path = owner_root.joinpath(*_PACK_INDEX)
+    if not os.path.lexists(path):
+        if path.parent.is_dir():
+            _verify_sidefiles(path, transient_unlinked=True)
+        if first:
+            _check_missing_pack_index(owner_root)
+        return
+    with _projection_directory(path, read_only=False) as (_parent, verify):
+        identity = _regular_identity(path, require_owner=True)
+        _verify_sidefiles(path, transient_unlinked=True)
+        with older.database(path, timeout=timeout) as src:
             verify()
-            if _regular_identity(legacy_path, require_owner=True) != identity:
+            if _regular_identity(path, require_owner=True) != identity:
                 raise ValueError('TASK_PACK_INDEX_REPLACED')
+            if src is None:
+                _check_missing_pack_index(owner_root)
+                return
             version = src.execute('PRAGMA user_version').fetchone()[0]
-            if version not in (0, 1, 2):
-                raise ValueError('TASK_PACK_INDEX_SCHEMA: unsupported version')
             if version == 0:
-                if owner_root.joinpath(*_SEGMENTS).exists() and list_names_beneath(owner_root, _SEGMENTS, limit=1):
-                    raise ValueError('TASK_PACK_INDEX_MISSING: unpack before rebuilding')
-                seg_rows = tc_rows = rd_rows = leg_rows = pc_rows = ver_rows = prog_rows = []
-            else:
-                src.execute('BEGIN IMMEDIATE')
-                tc_tbl = 'task_calls_v2' if version == 2 else 'task_calls'
-                rd_tbl = 'rounds_v2' if version == 2 else 'rounds'
-                seg_rows = src.execute(
-                    'SELECT name,bucket,serial,size,packed_at,mtime_ns,last_offset,tail_sha FROM segments'
-                ).fetchall()
-                tc_rows = src.execute(
-                    f'SELECT task_id,segment,offset,length,sha256,original_relpath,updated_at,packed_at,'
-                    f'owner_id,status,trigger_kind,started_at,ended_at,partial FROM {tc_tbl}'
-                ).fetchall()
-                rd_rows = src.execute(
-                    f'SELECT task_id,generation,pos,first_seq,last_seq,raw_size,'
-                    f'segment,offset,length,sha256,original_relpath,updated_at,packed_at FROM {rd_tbl}'
-                ).fetchall()
-                leg_rows = src.execute(
-                    'SELECT name,stamp,segment,offset,length,sha256,original_relpath,updated_at,packed_at FROM legacy'
-                ).fetchall()
-                pc_rows = src.execute(
-                    'SELECT name,pos,raw_size,generation,first_seq,last_seq,'
-                    'segment,offset,length,sha256,original_relpath,updated_at,packed_at FROM pieces'
-                ).fetchall()
-                ver_rows = src.execute('SELECT name,segment,stamp FROM verified').fetchall()
-                prog_rows = src.execute('SELECT key,value FROM progress').fetchall()
-            try:
-                with kept_files.transaction(owner_root, scope='user', durable=True) as dst:
-                    marked = dst.execute(
-                        'SELECT enabled FROM kept_families WHERE family=?',
-                        (_TELEMETRY_MARKER_FAMILY.name,),
-                    ).fetchone()
-                    if marked is None or int(marked[0]) != 1:
-                        for tbl in _TELEMETRY_TABLES:
-                            dst.execute(f'DELETE FROM {tbl}')
-                        if seg_rows:
-                            dst.executemany(
-                                'INSERT INTO telemetry_segments VALUES (?,?,?,?,?,?,?,?)',
-                                [tuple(r) for r in seg_rows],
-                            )
-                        if tc_rows:
-                            dst.executemany(
-                                'INSERT INTO telemetry_task_calls VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                                [tuple(r) for r in tc_rows],
-                            )
-                        if rd_rows:
-                            dst.executemany(
-                                'INSERT INTO telemetry_rounds VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                                [tuple(r) for r in rd_rows],
-                            )
-                        if leg_rows:
-                            dst.executemany(
-                                'INSERT INTO telemetry_legacy VALUES (?,?,?,?,?,?,?,?,?)',
-                                [tuple(r) for r in leg_rows],
-                            )
-                        if pc_rows:
-                            dst.executemany(
-                                'INSERT INTO telemetry_pieces VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                                [tuple(r) for r in pc_rows],
-                            )
-                        if ver_rows:
-                            dst.executemany(
-                                'INSERT INTO telemetry_verified VALUES (?,?,?)',
-                                [tuple(r) for r in ver_rows],
-                            )
-                        if prog_rows:
-                            dst.executemany(
-                                'INSERT INTO telemetry_progress VALUES (?,?)',
-                                [tuple(r) for r in prog_rows],
-                            )
-                        total_imported = (
-                            len(seg_rows)
-                            + len(tc_rows)
-                            + len(rd_rows)
-                            + len(leg_rows)
-                            + len(pc_rows)
-                            + len(ver_rows)
-                            + len(prog_rows)
-                        )
-                        dst.execute(
-                            '''INSERT INTO kept_families(family, enabled, changes)
-                               VALUES (?, 1, ?)
-                               ON CONFLICT(family) DO UPDATE SET
-                                   enabled = 1,
-                                   changes = kept_families.changes + excluded.changes''',
-                            (_TELEMETRY_MARKER_FAMILY.name, max(1, total_imported)),
-                        )
-            finally:
-                if src.in_transaction:
-                    src.rollback()
-    kept_files._mark_family_cached(owner_root, _TELEMETRY_MARKER_FAMILY)
-    _unlink_legacy_pack_index(owner_root)
-    return True
+                _check_missing_pack_index(owner_root)
+                if src.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone():
+                    raise ValueError('TASK_PACK_INDEX_SCHEMA: original preserved=1; unversioned tables')
+                return
+            if version not in (1, 2):
+                raise ValueError('TASK_PACK_INDEX_SCHEMA: unsupported version')
+            layouts = (
+                ('segments', 'name,bucket,serial,size,packed_at,mtime_ns,last_offset,tail_sha'),
+                ('task_calls', f'task_id,{_POINTER},owner_id,status,trigger_kind,started_at,ended_at,partial'),
+                ('rounds', f'task_id,generation,pos,first_seq,last_seq,raw_size,{_POINTER}'),
+                ('legacy', f'name,stamp,{_POINTER}'),
+                ('pieces', f'name,pos,raw_size,generation,first_seq,last_seq,{_POINTER}'),
+                ('verified', 'name,segment,stamp'),
+                ('progress', 'key,value'),
+            )
+            for table, fields in layouts:
+                source = table + '_v2' if version == 2 and table in ('task_calls', 'rounds') else table
+                slots = ','.join('?' for _ in fields.split(','))
+                dst_table = f'telemetry_{table}'
+                insert = f'INSERT INTO {dst_table} ({fields}) VALUES ({slots}) ON CONFLICT DO NOTHING'
+                for row in src.execute(f'SELECT {fields} FROM {source}'):
+                    if not dst.execute(insert, row).rowcount:
+                        same = dst.execute(f'SELECT 1 FROM {dst_table} WHERE ({fields}) IS ({slots})', row)
+                        if same.fetchone() is None:
+                            raise ValueError(f'TASK_PACK_LEGACY_ROW_CONFLICT: {table}; original preserved=1')
+
+
+def _migrate_legacy_pack_index_if_present(owner_root: Path, *, timeout: float, for_write: bool = False) -> bool:
+    name = _TELEMETRY_MARKER_FAMILY.name
+    has_store = kept_files.adopt_tables(
+        owner_root, name, scope='user', for_write=for_write,
+        found=lambda: os.path.lexists(owner_root.joinpath(*_PACK_INDEX)),
+        install=partial(_adopt_legacy_pack_index, owner_root, timeout),
+    )
+    return has_store and (for_write or kept_files.is_name_marked(owner_root, name))
 
 
 def _has_runtime_telemetry_state(owner_root: Path) -> bool:
@@ -890,7 +821,9 @@ def _clear_runtime_telemetry_tables(owner_root: Path) -> None:
         for tbl in _TELEMETRY_TABLES:
             conn.execute(f'DELETE FROM {tbl}')
         conn.execute('DELETE FROM kept_families WHERE family=?', (_TELEMETRY_MARKER_FAMILY.name,))
-    kept_files._ENABLED_FAMILIES.discard(kept_files._family_cache_key(owner_root, _TELEMETRY_MARKER_FAMILY))
+        key = kept_files._family_cache_key(owner_root, _TELEMETRY_MARKER_FAMILY)
+        kept_files.after_commit(owner_root, partial(kept_files._ENABLED_FAMILIES.discard, key), scope='user')
+        kept_files.after_commit(owner_root, partial(kept_files._CHECKED_LEGACY_FAMILIES.discard, key), scope='user')
 
 
 def export_task_calls_sqlite_for_rollback(
@@ -975,7 +908,7 @@ def export_task_calls_sqlite_for_rollback(
 @contextmanager
 def _runtime_pack_db(owner_root: Path, *, write: bool = False, timeout: float = 1.0):
     legacy_path = owner_root.joinpath(*_PACK_INDEX)
-    marked = _migrate_legacy_pack_index_if_present(owner_root, timeout=timeout)
+    marked = _migrate_legacy_pack_index_if_present(owner_root, timeout=timeout, for_write=write)
     if not marked:
         if legacy_path.parent.is_dir():
             _verify_sidefiles(legacy_path, transient_unlinked=True)
@@ -999,22 +932,6 @@ def _runtime_pack_db(owner_root: Path, *, write: bool = False, timeout: float = 
     nested = kept_files._LOCAL.txn_depth.get(db_key, 0) > 0
     index_holder: list[_RuntimeSegmentWrite] = []
     with kept_files.transaction(owner_root, scope='user', durable=False) as conn, ExitStack() as resources:
-        if not marked:
-            row = conn.execute(
-                'SELECT enabled FROM kept_families WHERE family=?',
-                (_TELEMETRY_MARKER_FAMILY.name,),
-            ).fetchone()
-            if row is None or int(row[0]) != 1:
-                if owner_root.joinpath(*_SEGMENTS).exists() and list_names_beneath(owner_root, _SEGMENTS, limit=1):
-                    raise ValueError('TASK_PACK_INDEX_MISSING: preserve segments and unpack before rebuilding')
-                conn.execute(
-                    '''INSERT INTO kept_families(family, enabled, changes)
-                       VALUES (?, 1, 1)
-                       ON CONFLICT(family) DO UPDATE SET
-                           enabled = 1,
-                           changes = kept_families.changes + 1''',
-                    (_TELEMETRY_MARKER_FAMILY.name,),
-                )
         index = resources.enter_context(closing(_RuntimeSegmentWrite(owner_root, conn)))
         index_holder.append(index)
         pending = {
@@ -1044,7 +961,6 @@ def _runtime_pack_db(owner_root: Path, *, write: bool = False, timeout: float = 
         else:
             yield index
             index.flush()
-    kept_files._mark_family_cached(owner_root, _TELEMETRY_MARKER_FAMILY)
     index = index_holder[0]
     if not nested and index.deferred_vacuum is not None:
         with kept_files._borrow_read_connection(owner_root, 'user', writable_hint=True) as vac_conn:
