@@ -51,7 +51,7 @@ class ProjectedHistoryRows(Sequence[Any]):
             for row in rows:
                 yield self.project_row(row, current_epoch=self.current_epoch)
 
-    # 函数用途: 同一条投影规则，来源只打开一次。
+    # 函数用途: 保留原投影规则；内存序列直接使用，支持 opened() 的来源沿用其读取方式。
     @contextmanager
     def opened(self):
         with opened_message_rows(self.rows) as rows:

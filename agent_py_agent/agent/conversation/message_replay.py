@@ -207,7 +207,7 @@ def message_rows_iterator(rows):
             close()
 
 
-# 函数用途: 让要走几遍的投影只打开一次来源；内存里的序列没有文件可开，原样给回。
+# 函数用途: 有 opened() 的来源自己管理读取范围；普通内存序列不打开文件，直接交给调用方。
 @contextmanager
 def opened_message_rows(rows):
     opened = getattr(rows, 'opened', None)  # absent: in-memory rows have no file
