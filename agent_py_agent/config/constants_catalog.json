@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2207,
+  "count": 2208,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -11146,6 +11146,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "同一进程两次检查遥测封口卷到期的最短间隔秒数。"
+    },
+    {
+      "name": "_GROUP_ROUNDS_COUNT",
+      "file": "agent_py_agent/agent/observability/waiting_rounds.py",
+      "value": 16,
+      "unit": "个",
+      "category": "其它",
+      "description": "measured: 2026-12-24 逐条账单：一轮明细单独写进冷段是 38 次文件调用；其中加锁、开目录、刷盘和提交约 26 次，一组只要做一回。"
     },
     {
       "name": "ORPHAN_JOURNAL_PAGE",

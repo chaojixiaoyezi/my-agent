@@ -22,6 +22,7 @@ from ..local_storage.owner_read_index import (
 from .task_call_retention import read_packed_round_timeline
 from .task_rounds import _parts, _segment_parts, _snapshot, _validate_frame, add_timeline_round
 from .telemetry_ledger import TASK_CALL_SCHEMA, TELEMETRY_TOTAL_MAX_BYTES, _path
+from .waiting_rounds import take_before_reading
 
 # 与任务遥测文件名同一白名单：请求编号直接参与文件名，禁止路径分隔与特殊段。
 _request_id_pattern = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
@@ -156,6 +157,7 @@ def _round_source(owner_home, request_id, *, summary_only, owner_id=""):
     limit = _LEGACY_SUMMARY_MAX_BYTES if summary_only else TELEMETRY_TOTAL_MAX_BYTES
     packed_unavailable = False
     try:
+        take_before_reading(Path(owner_home))
         packed = read_packed_round_timeline(
             owner_home, request_id, owner_id=owner_id, summary_only=summary_only, max_bytes=limit,
             deadline=time.monotonic() + _ROUND_SUMMARY_BUDGET_SECONDS,

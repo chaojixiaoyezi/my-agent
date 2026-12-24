@@ -42,6 +42,7 @@ from .task_call_retention import (
     _check_segment_options,
     _pack_db,
     _skipped_task,
+    append_task_rounds,
     append_task_summary,
     hydrate_packed_task,
     indexed_task_page,
@@ -59,6 +60,7 @@ from .task_rounds import (
     _validate_round,
     missing_task_metadata,
 )
+from .waiting_rounds import hold, take_before_reading
 
 _MODEL_SCOPE_LOCK = threading.Lock()
 
@@ -291,6 +293,7 @@ class TaskCallInspector:
         if 'trigger_kind' in payload:
             payload['trigger_kind_source'] = 'explicit_record'
         _path(payload.get("task_id"))
+        take_before_reading(self._home)
         with _lock(self._home):
             existing = self._read(payload["task_id"]) or {}
             return self._save({**existing, **payload}, replace_rounds="rounds" in payload)
@@ -301,24 +304,44 @@ class TaskCallInspector:
     # 函数用途: 追加模型轮次、补齐对应运行节点并刷新累计用量。
     def append_round(self, task_id, round_data, *, create_if_missing: bool = False, include_rounds: bool = True) -> dict | None:
         _path(task_id)
+        data = dict(round_data)
+        _validate_round(data)
+        take_before_reading(self._home)
         with _lock(self._home):
             row = self._read(task_id)
-            data = dict(round_data)
-            _validate_round(data)
             created = row is None
             if created:
                 if not create_if_missing:
                     raise KeyError(task_id)
-                row = TaskCallRecord(task_id=task_id, owner_id=self._owner_id,
-                                     thread_id=str(round_data.get("thread_id") or ""),
-                                     started_at=float(round_data.get("started_at") or time.time()),
-                                     root_run_id=str(round_data.get("root_run_id") or "")).to_dict()
-                row = self._save(row, sync_index=False, include_rounds=False, write=False)
+                row = self._new_task_of(task_id, round_data)
             save_packed_task(self._home, row, period=self._period, max_bytes=self._max_bytes,
                              append=redact_sensitive_value(data))
             if include_rounds and (created or self._index_missing()):
                 self._write_index(self._read(task_id))
             return self._read(task_id, include_rounds=True) if include_rounds else None
+
+    # 函数用途: 还没有明细的任务，照它的第一轮建好任务头（只在内存里）。
+    def _new_task_of(self, task_id, round_data) -> dict:
+        row = TaskCallRecord(task_id=task_id, owner_id=self._owner_id,
+                             thread_id=str(round_data.get("thread_id") or ""),
+                             started_at=float(round_data.get("started_at") or time.time()),
+                             root_run_id=str(round_data.get("root_run_id") or "")).to_dict()
+        return self._save(row, sync_index=False, include_rounds=False, write=False)
+
+    # 函数用途: 把一个任务排过队的几轮写进冷段（waiting_rounds.take 拿着锁和写事务来调）。
+    def add_held_rounds(self, task_id, rounds, pack_db) -> None:
+        row = self._read(task_id) or self._new_task_of(task_id, rounds[0])
+        append_task_rounds(self._home, row, rounds, pack_db, period=self._period, max_bytes=self._max_bytes)
+
+    # 函数用途: 记一轮模型调用；本人有运行库时先排队，攒够一组再写进冷段，否则照旧直接写。
+    def note_round(self, task_id, round_data) -> None:
+        _path(task_id)
+        data = dict(round_data)
+        _validate_round(data)
+        options = {"owner_id": self._owner_id, "cold_segment_period": self._period,
+                   "cold_segment_max_bytes": self._max_bytes}
+        if not hold(self._home, task_id, redact_sensitive_value(data), options):
+            self.append_round(task_id, data, create_if_missing=True, include_rounds=False)
 
     # LLM: completed 状态不含 running；结束时间未指定时取当前时间，负耗时由保存校验拒绝。
     # 函数用途: 更新任务终态及总耗时。
@@ -326,6 +349,7 @@ class TaskCallInspector:
         _path(task_id)
         if status not in STATUSES - {"running"}:
             raise ValueError("invalid completion status")
+        take_before_reading(self._home)
         with _lock(self._home):
             row = self._read(task_id)
             if row is None:
@@ -338,6 +362,7 @@ class TaskCallInspector:
 
     def get_task_call_page(self, task_id: str, *, limit: int = 20, cursor: str = '') -> dict:
         """只读一个任务及有限轮次，不自动关联全量工具历史。"""
+        take_before_reading(self._home)
         row = self._read(task_id)
         if row is None:
             return dict(task=None, rows=[], rounds=[], next_cursor=None, total_count=None,
@@ -356,6 +381,7 @@ class TaskCallInspector:
         if filters.keys() - {"status", "trigger_kind", "since", "until"}:
             raise ValueError("unknown filter")
         _validate_offset_page(limit, cursor)
+        take_before_reading(self._home)
         diagnostics = dict(skipped_tasks=0, errors=[])
         groups = {}
         tool_coverage = None
@@ -409,6 +435,7 @@ class TaskCallInspector:
             if not calls:
                 raise
             return _public_task_metadata(_merge_task(None, calls))
+        take_before_reading(self._home)
         return _public_task_metadata(_merge_task(self._read(task_id, include_rounds=True), calls))
 
 
@@ -499,8 +526,6 @@ def record_model_call_telemetry(ledger: object, record: object) -> None:
         if dispatch_wait is not None:
             data.setdefault("stages_ms", {})["backend_dispatch_wait_ms"] = round(dispatch_wait * 1000, 3)
         TaskCallInspector(scope["home_dir"], owner_id=scope["owner_id"], cold_segment_period=scope["cold_period"],
-                          cold_segment_max_bytes=scope["cold_bytes"]).append_round(
-            scope["task_id"], data, create_if_missing=True, include_rounds=False,
-        )
+                          cold_segment_max_bytes=scope["cold_bytes"]).note_round(scope["task_id"], data)
     except Exception:
         return

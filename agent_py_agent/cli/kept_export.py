@@ -30,6 +30,7 @@ def person_table_exports() -> tuple[TableExport, ...]:
     from ..agent.gateway_parts.history_ledger import export_gateway_history_for_1208
     from ..agent.local_storage.waiting_rows import export_waiting_rows
     from ..agent.observability.task_call_retention import export_task_calls_sqlite_for_rollback
+    from ..agent.observability.waiting_rounds import export_waiting_rounds
     from ..agent.run_intent_index import export_runtime_fact_locators
     from ..agent.user_space.fr_export_fc_d import export_wake_state_to_1208
     from ..agent.user_space.fr_export_fc_e import (
@@ -48,6 +49,7 @@ def person_table_exports() -> tuple[TableExport, ...]:
         (("conversation_observations", "conversation_observation_acks", "conversation_guidance_errors"),
          export_observations_to_files),
         (("runtime_fact_locators",), export_runtime_fact_locators),
+        (("telemetry_rounds_waiting",), export_waiting_rounds),  # 排着的要先成段，后面一行才导得全
         (("telemetry_segments", "telemetry_task_calls", "telemetry_rounds", "telemetry_legacy", "telemetry_pieces",
           "telemetry_verified", "telemetry_progress"), call_records),
         (("model_usage_events", "model_usage_legacy_retirements", "model_usage_source_issues", "model_usage_totals"), export_checked_model_usage),

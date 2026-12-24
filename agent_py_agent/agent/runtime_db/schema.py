@@ -1137,6 +1137,14 @@ _BASE_RUNTIME_SQL = (
         PRIMARY KEY(root_key, session_id)
     ) WITHOUT ROWID
     """,
+    # 模型调用的轮次明细先排在这里，攒够一组一起写进冷段（observability/waiting_rounds.py）。
+    """
+    CREATE TABLE IF NOT EXISTS telemetry_rounds_waiting (
+        seq INTEGER PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        body BLOB NOT NULL
+    )
+    """,
     # 检索库的行先排在这里，攒够一组一起写（local_storage/waiting_rows.py）；store 是检索库在本人主文件夹里的位置。
     """
     CREATE TABLE IF NOT EXISTS search_rows_waiting (

@@ -183,6 +183,10 @@ def maintain_task_call_telemetry_lane(request: StorageLaneRequest) -> dict:
         cursor.clear()
         phase = 'tasks'
     if phase == 'packed':
+        if 'after_task' not in cursor:
+            from .waiting_rounds import take_before_reading
+
+            take_before_reading(owner)  # 每轮维护先把排着的明细收进冷段，说话少的人也不会一直排着
         return _maintain_packed(request, owner, policy, result)
     if phase == 'segments':
         return _retire_segment(request, owner, policy, result)
@@ -2229,6 +2233,22 @@ def _index_append_head(db, row, entry, version):
     )
     # 同一 SQLite 事务登记新轮次与当前水位，段先 fsync 再提交。
     _index_metadata(db, row, None, progress)
+
+
+# LLM: db 是调用方已经开着的写事务，几个任务共用：段文件只开一次、只刷一次盘；同一任务的几轮连着写，任务头最后只写一份。
+#   明细到了容量上限就记下“已满”，后面的不再收，和单独追加时一样。
+# 函数用途: 把一个任务的几轮明细按顺序写进冷段。
+def append_task_rounds(owner, row, rounds, db, *, period, max_bytes):
+    _check_segment_options(period, max_bytes)
+    now = time.time()
+    version = _new_version(owner, row['task_id'], _indexed_head(db, row['task_id']))
+    for data in rounds:
+        try:
+            _add_round(owner, db, row, data, version, now, period, max_bytes)
+        except _RoundCapacityReached:  # keep: 已有的证据都保留，任务头写明“已满”
+            row['_rounds']['capacity_limited'] = True
+            break
+    _store_metadata(owner, db, row, _encode(row).encode(), version, now, period, max_bytes)
 
 
 def save_packed_task(owner, row, *, period, max_bytes, replace_rounds=False, append=None):

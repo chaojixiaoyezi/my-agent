@@ -1,0 +1,93 @@
+"""模型调用的轮次明细先排在本人的运行库里，攒够一组一起写进冷段；谁来看任务明细，都先把排着的收进去。
+
+一次问答一两轮。单独写要加锁、逐级开目录、写段文件、刷盘，再改六页索引；明细只供事后查看，晚一点成段不影响任何判断。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+from pathlib import Path
+
+from ..common.packed_body import pack, unpack
+from ..user_space import kept_files
+from .task_call_retention import _pack_db, _runtime_owner_root
+from .telemetry_ledger import _lock
+
+_LOG = logging.getLogger(__name__)
+# measured: 2026-12-24 逐条账单：一轮明细单独写进冷段是 38 次文件调用；其中加锁、开目录、刷盘和提交约 26 次，一组只要做一回。
+_GROUP_ROUNDS_COUNT = 16
+
+
+# 函数用途: 这个主文件夹有没有运行库可以排队；没有的（测试、单独的目录、只看不写的进程）给 None。
+def _place(home: Path) -> Path | None:
+    owner_root = _runtime_owner_root(home) if kept_files.is_writable_process() else None
+    return owner_root if owner_root is not None and kept_files.is_enabled(owner_root, scope="user") else None
+
+
+# LLM: 排进去的已经在这个人的运行库里落库，进程中途被杀也不丢；第十六条顺手收一次，收不成的下次再收。
+# 函数用途: 把一轮明细排进队；没有地方排队时返回假，由调用方直接写。
+def hold(home: Path, task_id: str, round_data: dict, options: dict) -> bool:
+    owner_root = _place(home)
+    if owner_root is None:
+        return False
+    body = pack(json.dumps({"options": options, "round": round_data}, ensure_ascii=False).encode("utf-8"))
+    with kept_files.transaction(owner_root, scope="user", durable=False) as conn:
+        held = conn.execute("INSERT INTO telemetry_rounds_waiting(task_id, body) VALUES (?, ?)",
+                            (task_id, body)).lastrowid
+    if held % _GROUP_ROUNDS_COUNT == 0:
+        take(home)
+    return True
+
+
+# 函数用途: 读出排着的明细，按任务和写法归拢，先后顺序不变；读不懂的一条丢掉并留日志。
+def _by_task(waiting: list[tuple]) -> dict[tuple[str, str], list[dict]]:
+    grouped: dict[tuple[str, str], list[dict]] = {}
+    for seq, task_id, body in waiting:
+        try:
+            item = json.loads(unpack(body))
+            grouped.setdefault((task_id, json.dumps(item["options"], sort_keys=True)), []).append(item["round"])
+        except (ValueError, TypeError, KeyError, RecursionError) as exc:  # keep: 只少读不懂的这一条，别的照写
+            _LOG.warning("TASK_ROUND_UNREADABLE task=%s seq=%s error=%s", task_id, seq, type(exc).__name__)
+    return grouped
+
+
+# LLM: 段文件先刷盘，再和索引、出队一起提交：中间被杀，段尾没登记的字节下次写时会被切掉，这一批原样再写一遍。
+#   一个任务写不进去（明细已经按期清掉、水位对不上）只丢它的几轮并留日志，和单独写时一样；磁盘或库出错则整批留在队里。
+# 函数用途: 把这个人排着的轮次明细全部写进冷段。
+def take(home: Path) -> None:
+    from .task_call_inspector import TaskCallInspector
+
+    owner_root = _place(home)
+    if owner_root is None:
+        return
+    with kept_files.read_connection(owner_root, scope="user") as conn:
+        if conn.execute("SELECT 1 FROM telemetry_rounds_waiting LIMIT 1").fetchone() is None:
+            return
+    with _lock(home), _pack_db(home, write=True) as pack_db:
+        conn = pack_db.connection
+        waiting = [tuple(row) for row in conn.execute(
+            "SELECT seq, task_id, body FROM telemetry_rounds_waiting ORDER BY seq")]
+        for (task_id, options), rounds in _by_task(waiting).items():
+            try:
+                with kept_files.transaction(owner_root, scope="user", durable=False):
+                    TaskCallInspector(home, **json.loads(options)).add_held_rounds(task_id, rounds, pack_db)
+            except (ValueError, TypeError, KeyError, RecursionError) as exc:  # keep: 只少这个任务的几轮，别的任务照写
+                _LOG.warning("TASK_ROUNDS_NOT_KEPT task=%s rounds=%s error=%s", task_id, len(rounds), type(exc).__name__)
+        if waiting:
+            conn.execute("DELETE FROM telemetry_rounds_waiting WHERE seq<=?", (waiting[-1][0],))
+
+
+# LLM: 给查看的人用：写不进去时已经成段的明细照样能看，排着的还在，下次再收。
+# 函数用途: 看任务明细之前，把排着的收进来。
+def take_before_reading(home: Path) -> None:
+    try:
+        take(home)
+    except (OSError, ValueError, sqlite3.Error) as exc:  # keep: 磁盘满、库正忙或正在做回退准备，只少最近十几轮，别的照看
+        _LOG.warning("TASK_ROUNDS_STILL_WAITING error=%s", type(exc).__name__)
+
+
+# 函数用途: 退回旧版之前把排着的明细全部写进冷段，旧版不认得排队的表；没有另外的旧文件要写。
+def export_waiting_rounds(owner_home: Path) -> list[Path]:
+    take(owner_home)
+    return []
