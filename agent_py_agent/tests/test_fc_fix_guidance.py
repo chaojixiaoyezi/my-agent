@@ -167,8 +167,19 @@ def test_submission_and_ack_take_sorted_receipts_before_write_transaction(tmp_pa
     with kept_files.writable_process_scope():
         try:
             guidance = ConversationStore(owner / "conversations").guidance
+            from agent_py_agent.agent.gateway_parts import io as gateway_io
+
+            leaf_lock = gateway_io._private_json_lock
+
+            @contextmanager
+            def outside_sql(path, **kwargs):
+                assert kept_files.open_transaction(kept_files.db_path_for_root(owner, "user")) is None
+                with leaf_lock(path, **kwargs):
+                    yield
+
+            monkeypatch.setattr(gateway_io, "_private_json_lock", outside_sql)
             entries = [guidance.append_once({"target_type": "thread", "target_id": "t", "message": key,
-                        "metadata": {"expected_turn_id": "turn"}}, dedupe_key=key) for key in ("z", "a")]
+                        "metadata": {"expected_turn_id": "turn", "gateway_input_request_id": "input-" + key}}, dedupe_key=key) for key in ("z", "a")]
             for entry in entries:
                 assert guidance.claim_for_turn(entry, expected_turn_id="turn", attempt_id="try")
             entered = []

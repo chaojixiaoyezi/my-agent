@@ -8,7 +8,12 @@ import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from ..common.json_io import check_io_deadline, write_private_text_file_atomic_unlocked
+from ..common.json_io import (
+    check_io_deadline,
+    write_private_json_file_atomic_no_newline_unlocked,
+    write_private_text_file_atomic_unlocked,
+)
+from ..contracts.optimization_contracts import require_schema_generation
 from ..gateway_parts.io import (
     locked_file_transition,
     read_json_file_report,
@@ -230,6 +235,30 @@ class GuidanceLedger:
         self._retire_rebound_indexes(receipt, **options)
 
         check_io_deadline(deadline)
+    def _write_index_reference(self, path, current, expected, *, options):
+        kept = _kept_files()
+        ref = kept.active_ref(path)
+        if ref is not None and kept.open_transaction(kept.db_path_for_root(ref.root, "user")) is not None:
+            # 978：同一 BEGIN IMMEDIATE 刚读过该用户的引用；用原 JSON 编码和受管写入口，不反向等文件锁。
+            if not current and kept.exists(path):
+                raise DataCorruptionError(f"guidance index reference is empty count=1: {path.name}")
+            require_schema_generation(current)
+            require_schema_generation(expected)
+            write_private_json_file_atomic_no_newline_unlocked(path, expected, deadline=options.get("deadline"))
+        elif ref is not None and options:
+            # 独立修复未持写事务；先让原 JSON 写者取得文件锁，到写点再按调用者的预算开事务。
+            with ExitStack() as transaction:
+                def begin_at_write(stage):
+                    if stage == "write":
+                        transaction.enter_context(kept.transaction(
+                            ref.root, scope="user", durable=True,
+                            wait_ms=conversation_write_wait_ms(options["blocking"], options.get("deadline")),
+                        ))
+                write_json_file_atomic(path, expected, write_stage=begin_at_write, **options)
+        else:
+            write_json_file_atomic(path, expected, **options)
+        note_storage_guidance_mutation(self.storage)
+
     # LLM: GuidanceLedger：索引只定位回执；精确回合冲突必须报错，不能覆盖其它回执的引用。
     # 函数用途: 修复精确回合的索引引用，冲突时保留原文件并报错。
     # LLM: 原默认blocking=True/deadline=None保持；短窗显式False贯通原JSON/JSONL锁，拿锁/读后/下一副作用前核同一预算，不将busy视为空。
@@ -257,8 +286,7 @@ class GuidanceLedger:
             if report.payload != expected:
                 raise DataCorruptionError("conversation guidance turn index conflicts")
             return
-        write_json_file_atomic(index_path, expected, **options)
-        note_storage_guidance_mutation(self.storage)
+        self._write_index_reference(index_path, report.payload, expected, options=options)
 
         check_io_deadline(deadline)
     # LLM: GuidanceLedger：Gateway 输入反查只接受同一幂等身份；仅回执内明确改绑链可授权修复旧回合引用。
@@ -300,8 +328,7 @@ class GuidanceLedger:
             )
             if not same_identity or existing_turn not in rebound_from:
                 raise DataCorruptionError("conversation guidance input index conflicts")
-        write_json_file_atomic(index_path, expected, **options)
-        note_storage_guidance_mutation(self.storage)
+        self._write_index_reference(index_path, report.payload, expected, options=options)
 
         check_io_deadline(deadline)
     # LLM: GuidanceLedger：调用方已修好新投影；只按回执改绑链删除旧引用，不扫描文字或猜测旧尝试。
