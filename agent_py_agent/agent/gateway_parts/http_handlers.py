@@ -536,8 +536,6 @@ class _StatusRequestCounts(ReadView):
             cursor, self._cursor = self._cursor, None
         if cursor is not None:
             cursor[2].close()
-        from ..user_space import kept_files
-
         kept_files.close_connections(self.paths.root, scope="gateway")
 
     def _continue_build_locked(self, entry):
@@ -2599,8 +2597,6 @@ def _notice_path_stamp(path: Path | None) -> tuple | None:
     """只做单次 os.stat（不打开 fd，不破坏 SQLite POSIX fcntl 锁）；未知错误返回 None 强制回退全读。"""
     if path is None:
         return None
-    from ..user_space import kept_files
-
     try:
         if kept_files.active_ref(path) is not None:
             st = kept_files.stat(path)
