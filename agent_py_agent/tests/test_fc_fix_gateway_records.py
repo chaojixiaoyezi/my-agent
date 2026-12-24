@@ -55,3 +55,20 @@ def test_ready_wakes_after_outer_commit(paths, monkeypatch):
                 put_kept(pending, payload)
         assert observed == []
     assert observed == [(paths.root, payload)]
+
+
+def test_ready_due_and_wake_match_request_not_before(paths):
+    from agent_py_agent.agent.gateway_parts.request_ready_index import select_ready_requests
+
+    for name, extra in (("later", {}), ("stopping", {"cancel_requested": True}), ("final", {})):
+        put_kept(paths.inbox / f"{name}.json", {"id": name, "not_before_at": 150, **extra})
+    put_kept(paths.terminal / "final.json", {"id": "final"})
+    put_kept(paths.inbox / "provider.json", {"id": "provider", "not_before_at": 150,
+             "active_turn_recovery": {"schema_version": "gateway_active_turn_recovery.v1", "request_id": "provider",
+                                      "provider_retry_deadline_at": 120}})
+    early = select_ready_requests(paths.inbox, now=100)
+    assert {p.stem for p, _ in early.candidates} == {"final", "stopping"}
+    assert early.next_due == 120
+    middle = select_ready_requests(paths.inbox, now=120)
+    assert "provider" in {p.stem for p, _ in middle.candidates} and middle.next_due == 150
+    assert "later" in {p.stem for p, _ in select_ready_requests(paths.inbox, now=150).candidates}

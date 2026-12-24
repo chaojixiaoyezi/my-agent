@@ -687,24 +687,27 @@ def _ready_conversation_pin(path: Path, payload: dict, conversation: str) -> Rea
     )
 
 
+def _ready_due(payload: dict, stamp: str, *, terminal: bool):
+    history_wait = not terminal and _history_dependency_waiting(payload)
+    if stamp == "invalid" or history_wait:
+        return math.inf, history_wait, ("", 0, 0, 0.0)
+    if terminal or payload.get("cancel_requested") is True:
+        return 0.0, False, ("", 0, 0, 0.0)
+    due = _number(payload.get("not_before_at"))
+    backoff = payload_provider_backoff_fields(payload)
+    if backoff[3] > 0:
+        due = min(due, backoff[3])
+    return due, False, backoff
+
+
 def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, stamp: str, *, terminal: bool, batch=None) -> float | None:
     """按原件代次发表就绪行及 owner 成员，返回到期时间。"""
     from .inbox_fairness import gateway_inbox_owner
     from .request_worker import request_conversation_key
 
     rank, queued, _ = _ready_order(path, payload, stamp)
-    due = _number(payload.get("not_before_at"))
-    history_wait = not terminal and _history_dependency_waiting(payload)
-    if stamp == "invalid" or history_wait:
-        due = math.inf
-        backoff_key, backoff_generation, backoff_deferred, retry_deadline = "", 0, 0, 0.0
-    elif terminal or payload.get("cancel_requested") is True:
-        due = 0.0  # 已提交终态的补交及停止结算优先于原退避。
-        backoff_key, backoff_generation, backoff_deferred, retry_deadline = "", 0, 0, 0.0
-    else:
-        backoff_key, backoff_generation, backoff_deferred, retry_deadline = payload_provider_backoff_fields(payload)
-        if retry_deadline > 0 and due > retry_deadline:
-            due = retry_deadline
+    due, history_wait, backoff = _ready_due(payload, stamp, terminal=terminal)
+    backoff_key, backoff_generation, backoff_deferred, retry_deadline = backoff
     conversation = request_conversation_key(payload)
     pin = _ready_conversation_pin(path, payload, conversation)
     owner = json.dumps(gateway_inbox_owner(payload), ensure_ascii=False, separators=(",", ":"))
@@ -1910,10 +1913,9 @@ def _select_ready_requests_kept(
                     cand_key = (rank, queued, name)
                     if prev is None or cand_key < prev[:3]:
                         pin_by_conv[conv] = (*cand_key, pin)
-        if _history_dependency_waiting(payload) and not kept_files.exists(terminal_dir / name):
+        due, history_wait, _backoff = _ready_due(payload, stamp, terminal=kept_files.exists(terminal_dir / name))
+        if history_wait:
             continue
-        _bkey, _bkind, _brev, retry_deadline = payload_provider_backoff_fields(payload)
-        due = max(0.0, float(retry_deadline or 0.0))
         if due > current:
             future_due = due if future_due is None else min(future_due, due)
             continue
