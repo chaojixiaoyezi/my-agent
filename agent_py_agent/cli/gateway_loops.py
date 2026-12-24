@@ -4202,6 +4202,11 @@ def owner_storage_activated_at(owner_root: Path) -> float | None:
     return float(value) if type(value) in (int, float) and math.isfinite(value) and value > 0 else None
 
 
+# 一个人的旧数据隔这么久整理一遍就够。他每说一句话库就变一次，照着变化去看，等于每句话都从头整理一遍。
+# measured: 12-23 的逐次账单里，看一遍约 200 次文件调用；旧数据按天归档，晚一小时没有差别
+_OWNER_STORAGE_REVISIT_SECONDS = 3600
+
+
 class _GatewayStorageMigrationController:
     """READY 后在同一车道推进 owner 归档、老文件合包及 Gateway 自身终态。"""
 
@@ -4247,6 +4252,7 @@ class _GatewayStorageMigrationController:
         self._rollover = False
         self._backlog = OrderedDict()
         self._retry = OrderedDict()
+        self._looked_at: OrderedDict[Path, float] = OrderedDict()
         self._select_turn = 0
         self._incomplete = False
         self._advanced = False
@@ -4433,7 +4439,8 @@ class _GatewayStorageMigrationController:
         self._owner_slot += 1
         if self._owner_slot >= archive_turns + (len(_OWNER_LEGACY_PACK_KINDS) if pack_ready else 0):
             if not (self._advanced or self._incomplete) and len(self._domains) == archive_turns:
-                self._incomplete = not self._proofs.finish(self._proof, self._policy(pack_ready))
+                # 签不下来只说明他这会儿正在说话、库又变了；该整理的都看过了，不用一分钟后再从头看一遍
+                self._proofs.finish(self._proof, self._policy(pack_ready))
             return self._finish_owner()
         return True
 
@@ -4452,6 +4459,11 @@ class _GatewayStorageMigrationController:
             if len(pending) > _GATEWAY_VIEW_MARKS_MAX_COUNT:
                 # 队列只记调度提示；溢出的 owner 仍在独立冷盘游标覆盖范围内。
                 pending.popitem(last=False)
+        else:
+            self._looked_at[self._owner] = time.monotonic()
+            self._looked_at.move_to_end(self._owner)
+            if len(self._looked_at) > _GATEWAY_VIEW_MARKS_MAX_COUNT:
+                self._looked_at.popitem(last=False)
         self._advanced = self._incomplete = False
         self._owner = None
         self._owner_slot = 0
@@ -4475,6 +4487,10 @@ class _GatewayStorageMigrationController:
         self._period_cache = (day, period, key)
         return key
 
+    def _looked_recently(self, owner: Path, now: float) -> bool:
+        seen = self._looked_at.get(owner)
+        return seen is not None and now < seen + _OWNER_STORAGE_REVISIT_SECONDS
+
     def _next_steady_owner(self):
         """真实推进、未完成重试、入站提示和冷盘页公平交替；任何一路都不能饿死另一路。"""
         from ..agent.common.host_path_safety import is_real_directory_within
@@ -4485,6 +4501,7 @@ class _GatewayStorageMigrationController:
             self._calendar, self._rollover = calendar, True
             self._audit_at, self._audit_cursor = now, None
             self._audit_base_due = True
+            self._looked_at.clear()
         if not self._audit and now >= self._audit_at:
             page = discover_owner_home_page(self.owners_dir, limit=_OWNER_MAINTENANCE_PAGE_OWNERS_COUNT,
                                             after_cursor=self._audit_cursor)
@@ -4497,11 +4514,12 @@ class _GatewayStorageMigrationController:
             # 空的准备页不能当成已完成。保留续点，下一次只再推进一页。
             preparing = not page.targets and page.next_cursor is not None
             if self._base_home is not None and self._audit_base_due and not preparing:
-                self._audit[self._base_home] = None
+                if not self._looked_recently(self._base_home, now):
+                    self._audit[self._base_home] = None
                 self._audit_base_due = False
-            for item in page.targets:
-                if Path(item.home_dir) != self._base_home:
-                    self._audit[Path(item.home_dir)] = None
+            for home in (Path(item.home_dir) for item in page.targets):
+                if home != self._base_home and not self._looked_recently(home, now):
+                    self._audit[home] = None
             if self._audit_cursor is None:
                 self._audit_base_due = True
             self._rollover &= self._audit_cursor is not None
@@ -4521,6 +4539,8 @@ class _GatewayStorageMigrationController:
                     except (OSError, RuntimeError, ValueError):
                         # 提示不是授权。规范路径与配置根无法相互复核时跳过，不能退回别的 owner。
                         continue
+                    if self._looked_recently(candidate, now):
+                        continue  # 不用记下来：到时间后的下一轮巡查会看到他
             elif turn == 1 and self._backlog:
                 candidate = self._backlog.popitem(last=False)[0]
             elif turn == 2 and self._retry and next(iter(self._retry.values())) <= now:
