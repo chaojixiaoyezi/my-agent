@@ -964,6 +964,11 @@ class KeptIngressIndex:
         from ..user_space import kept_files
 
         key = f"auth_cursor:{channel}"
+        with kept_files.read_connection(self.gw_root, scope="gateway") as conn:
+            # 每秒问一次，平时没有人在等授权：只读看一眼，不去占整个网关的写锁。
+            if (not self._has_table(conn, "gw_ingress_auth")
+                    or conn.execute("SELECT 1 FROM gw_ingress_auth WHERE channel = ? LIMIT 1", (channel,)).fetchone() is None):
+                return []
         with kept_files.transaction(self.gw_root, scope="gateway", durable=False) as conn:
             for stmt in _GW_INGRESS_DDL:
                 conn.execute(stmt)

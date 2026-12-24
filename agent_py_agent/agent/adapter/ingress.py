@@ -58,6 +58,8 @@ _INGRESS_STATES = frozenset(
     {INGRESS_PENDING_AUTH, "prepared", "payload_ready", "submitted", INGRESS_STOP_REPLY_PENDING, "placeholder_ready", "completed"}
 )
 _NON_DISPATCHABLE_STATES = frozenset({INGRESS_PENDING_AUTH, "completed"})
+# 到了这两步，下一步只和本机的网关、本机的账打交道；别的步要等渠道那边回应。
+_NEXT_STEP_IS_LOCAL_STATES = frozenset({"payload_ready", "placeholder_ready"})
 
 
 def _structured_error_code(value: object) -> str:
@@ -606,6 +608,7 @@ class GatewayIngressStore:
             return claimed
 
     # LLM: 只有原 owner/epoch 的完整规范前像可提交，释放清空 owner/expiry 但保留 epoch 历史。
+    #   同一个 worker 接着做下一步时不释放，租期改到 hold_until：放掉再领一次只是多写一笔，中间也没有别人该插进来。
     # 函数用途: 提交当前租约阶段的结果；租约被接管时拒绝旧 worker 写回。
     def commit_claim(
         self,
@@ -615,6 +618,7 @@ class GatewayIngressStore:
         owner: str,
         epoch: int,
         release: bool = True,
+        hold_until: float = 0.0,
     ) -> GatewayIngressRecord | None:
         _ensure_same_ingress_identity(expected, replacement)
         if expected.claim_owner != owner or expected.claim_epoch != int(epoch):
@@ -623,7 +627,7 @@ class GatewayIngressStore:
             replacement,
             claim_owner="" if release else owner,
             claim_epoch=int(epoch),
-            claim_expires_at=0.0 if release else expected.claim_expires_at,
+            claim_expires_at=0.0 if release else hold_until or expected.claim_expires_at,
         )
         if self.root is None:
             with self._lock:
@@ -1443,15 +1447,19 @@ class GatewayAdapterDeliveryWorker:
 
     # LLM: A record may cross all successful stages in one wakeup. Each external call precedes a
     # CAS, so response loss leaves the prior durable stage available for exact-body replay.
+    #   下一步只在本机时不放手，接着做完；要等渠道回应的那一步之前先放手，one_turn 就把工位让给同时进来的别的消息。
     # 函数用途: 按状态推进单条记录；失败只退避，不把瞬时错误写成用户最终消息。
-    def _process_record(self, record: GatewayIngressRecord, now: float, *, steps: int = 5) -> int:
+    def _process_record(self, record: GatewayIngressRecord, now: float, *, steps: int = 5, one_turn: bool = False) -> int:
         if self._stop.is_set() or record.next_attempt_at > now:
             return 0
         current = record
-        for _step in range(steps):
+        claimed = None
+        for step in range(steps):
             if self._stop.is_set():
+                if claimed is not None:
+                    self.store.release_claim(claimed, owner=self._claim_owner, epoch=claimed.claim_epoch)
                 return 0
-            claimed = self.store.claim(
+            claimed = claimed or self.store.claim(
                 current,
                 owner=self._claim_owner,
                 now=time.time(),
@@ -1486,18 +1494,23 @@ class GatewayAdapterDeliveryWorker:
                     epoch=claimed.claim_epoch,
                 )
                 return 1 if claimed.state == "completed" else 0
+            hold = step + 1 < steps and replacement.state in _NEXT_STEP_IS_LOCAL_STATES
             committed = self.store.commit_claim(
                 claimed,
                 replacement,
                 owner=self._claim_owner,
                 epoch=claimed.claim_epoch,
-                release=True,
+                release=not hold,
+                hold_until=time.time() + max(1.0, self._claim_ttl),
             )
             if committed is None:
                 return 0
             current = committed
             if current.state == "completed":
                 return 1
+            claimed = committed if hold else None
+            if one_turn and not hold:
+                return 0
         return 0
 
     # LLM: prepare确定的媒体错误只冻结原input_error协议回执；暂态/权限/路径错误仍原样退避，所有阶段沿原CAS。
@@ -1644,7 +1657,7 @@ class GatewayAdapterDeliveryWorker:
                                 key, _ = ingress_lane(record)
                                 if key in running:
                                     continue
-                                future = executor.submit(self._process_record, record, ready_at, steps=1)
+                                future = executor.submit(self._process_record, record, ready_at, one_turn=True)
                                 running[key] = future
                                 future.add_done_callback(lambda _: self._wake.set())
                                 free -= 1
