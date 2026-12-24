@@ -280,6 +280,11 @@ class OrphanJournalReader:
             conn.close()
 
 
+# 每个线程各自一份：None 表示没有人在攒，标记当场写。
+class _MarksInHand(threading.local):
+    notes: list | None = None
+
+
 # LLM: 盘上的标记只管两件事：别的进程里的读者看得到，重启后知道先查谁。读者就在本进程时（网关的孤儿核对），行还在就够了，
 #   后来的变化只走内存环；读者证实空闲、又没有还没读到的变化，才先放掉标记再删行，所以跳过落盘不会漏掉新开的运行。
 #   没有读者的进程（命令行、子代理）每次都落盘。环被覆盖时，读者把还有标记的所有者全部当作有变化。
@@ -293,7 +298,7 @@ class OrphanChanges:
         self._ring: list[tuple[Path, str]] = []
         self._followed: set[Path] = set()
         self._marked: set[tuple[Path, str]] = set()
-        self._hand = threading.local()
+        self._hand = _MarksInHand()
 
     def follow(self, root: Path) -> None:
         with _REVISION_LOCK:
@@ -319,7 +324,7 @@ class OrphanChanges:
             if located in self._marked:
                 self._append_locked(located)
                 return
-        in_hand = getattr(self._hand, "notes", None)
+        in_hand = self._hand.notes
         if in_hand is not None:
             in_hand.append(located)
             return
@@ -342,7 +347,7 @@ class OrphanChanges:
     @contextmanager
     def in_hand(self):
         """本线程新开的运行先记在手里，由紧接着的网关绑定那一笔带走；离开时还没带走的单独写。"""
-        outer = getattr(self._hand, "notes", None)
+        outer = self._hand.notes
         self._hand.notes = notes = []
         try:
             yield
@@ -355,7 +360,7 @@ class OrphanChanges:
         """把手里的标记写进本线程正开着的网关写事务，提交成功才算数。"""
         from .user_space import kept_files
 
-        notes = getattr(self._hand, "notes", None)
+        notes = self._hand.notes
         if not notes or not kept_files.is_enabled(gateway_root, scope="gateway"):
             return
         real_root = Path(os.path.realpath(gateway_root))

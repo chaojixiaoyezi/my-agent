@@ -27,12 +27,12 @@ from agent_py_agent.agent.subagents.capability_scope import (
 )
 from agent_py_agent.agent.user_space.approval_mode import execute_approval_mode_operation
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
-from agent_py_agent.tests.kept_helpers import drop_kept
 from agent_py_agent.cli.chat_parts.control_runtime import (
     ChatControlExecution,
     ChatControlState,
     execute_chat_control,
 )
+from agent_py_agent.tests.kept_helpers import drop_kept
 
 
 def _make_agent(tmp_path: Path, channel: str) -> tuple[SimpleAgent, Path]:
@@ -551,12 +551,11 @@ def test_p2_2_settlement_checks_migrated_db_and_treats_query_errors_as_unsettled
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, channel: str
 ) -> None:
     import os
+    import time
 
     from agent_py_agent.agent.conversation import ledger_gc
     from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
     from agent_py_agent.agent.user_space import owner_maintenance
-
-    import time
 
     agent, _ = _make_agent(tmp_path, channel)
     store = agent.conversation_store
@@ -662,7 +661,6 @@ def test_p1_5_and_p2_1_corrupt_or_incomplete_legacy_jsonl_imports_chats_and_expo
 ) -> None:
     import sqlite3
     from contextlib import closing
-
     from dataclasses import replace as dc_replace
 
     from agent_py_agent.agent.backends import get_backend

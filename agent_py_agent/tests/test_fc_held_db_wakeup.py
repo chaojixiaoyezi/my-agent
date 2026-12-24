@@ -8,7 +8,10 @@ from pathlib import Path
 
 import pytest
 
-from agent_py_agent.agent.io.readonly_sqlite import ProjectionReadUnavailableError, readonly_sqlite_connection
+from agent_py_agent.agent.io.readonly_sqlite import (
+    ProjectionReadUnavailableError,
+    readonly_sqlite_connection,
+)
 from agent_py_agent.agent.io.sqlite_scope import sqlite_connection_scope, sqlite_lane_read_scope
 from agent_py_agent.agent.runtime_db import recovery_guard as guard
 from agent_py_agent.tests.support.sqlite_cache import isolated_sqlite_cache as isolated_sqlite_cache
@@ -186,7 +189,9 @@ def test_history_ledger_independent_writes_reuse_in_request(database, opens):
 
 
 def test_projection_writer_verifies_parent_once_then_rejects_link(database, monkeypatch):
-    from agent_py_agent.agent.gateway_parts.recovery_pending_index import private_projection_connection
+    from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
+        private_projection_connection,
+    )
     from agent_py_agent.agent.io import readonly_sqlite as reader
 
     path = database.parent / "state" / "events.sqlite3"
@@ -214,7 +219,9 @@ def test_projection_writer_verifies_parent_once_then_rejects_link(database, monk
 
 
 def test_new_writer_after_retirement_checks_ancestor_permissions(database):
-    from agent_py_agent.agent.gateway_parts.recovery_pending_index import private_projection_connection
+    from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
+        private_projection_connection,
+    )
     from agent_py_agent.agent.io.sqlite_pool import discard_budgeted_writer
 
     path = database.parent / "state" / "events.sqlite3"
@@ -232,7 +239,11 @@ def test_new_writer_after_retirement_checks_ancestor_permissions(database):
 
 
 def test_activity_leases_keep_durability_separate(database, opens):
-    from agent_py_agent.agent.owner_activity_index import OwnerActivityIndex, _orphan_writer, _ORPHAN_JOURNAL_TIMEOUT_SECONDS
+    from agent_py_agent.agent.owner_activity_index import (
+        _ORPHAN_JOURNAL_TIMEOUT_SECONDS,
+        OwnerActivityIndex,
+        _orphan_writer,
+    )
 
     index = OwnerActivityIndex(database.parent / "activity.sqlite3")
     with index._write() as db:

@@ -600,6 +600,7 @@ def test_log_record_and_batch_upsert_single_tx_and_history_index_batch(
 
     # 3. ensure_thread_history_indexed: 多条会话消息通过 upsert_records 合并落库
     from types import SimpleNamespace
+
     from agent_py_agent.agent.conversation.store import ConversationStore
 
     conv_store = ConversationStore(tmp_path / "conv_batch")

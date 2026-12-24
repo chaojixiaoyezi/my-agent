@@ -9,7 +9,6 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-
 from types import ModuleType
 
 import pytest
@@ -29,7 +28,6 @@ from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.salvage import recover_runtime_database
 from agent_py_agent.agent.runtime_db.schema import runtime_db_identity
 from agent_py_agent.agent.user_space import kept_files
-
 
 _WAKE_PUB_1208_CORE = '''\
 def _create_task_index(connection, coverage: str) -> None:

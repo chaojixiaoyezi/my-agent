@@ -144,7 +144,9 @@ def test_worker_reuses_then_releases(database, monkeypatch, owner_step):
 
 
 def test_managed_projection_can_reuse_from_birth(tmp_path, monkeypatch):
-    from agent_py_agent.agent.gateway_parts.recovery_pending_index import private_projection_connection
+    from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
+        private_projection_connection,
+    )
     from agent_py_agent.agent.io.sqlite_scope import sqlite_lane_read_scope
 
     path = tmp_path / "projection_state" / "recovery_pending.sqlite3"

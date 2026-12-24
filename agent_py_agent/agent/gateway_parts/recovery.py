@@ -5130,7 +5130,7 @@ def _settle_terminal_inputs(paths, turn_id, conversation_store, settlement_ok) -
         summary = settle_gateway_inputs_for_turn(
             paths, target_turn_id=turn_id, conversation_store=conversation_store,
         )
-    except DERIVED_RECORD_ERRORS:
+    except DERIVED_RECORD_ERRORS:  # keep: 回合答复已经落定，没结清的输入回执记为欠账，由恢复车道补结
         return False
     return settlement_ok and not summary.get("errors")
 

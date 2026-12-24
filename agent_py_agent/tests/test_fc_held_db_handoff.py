@@ -137,7 +137,9 @@ def test_long_request_direct_open_after_external_intent(database):
 
 
 def test_long_request_write_pool_after_external_intent(database):
-    from agent_py_agent.agent.gateway_parts.recovery_pending_index import private_projection_connection
+    from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
+        private_projection_connection,
+    )
     from agent_py_agent.agent.io.sqlite_scope import sqlite_request_scope
 
     with sqlite_request_scope():

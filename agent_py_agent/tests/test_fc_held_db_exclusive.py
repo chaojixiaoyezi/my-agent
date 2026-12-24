@@ -20,7 +20,10 @@ from agent_py_agent.agent.runtime_db.recovery_guard import (
 )
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.rollback_tool_results import prepare_runtime_db_rollback
-from agent_py_agent.cli.prepare_runtime_db_rollback import _probe_channel_projection_locks, _restore_projection_journal
+from agent_py_agent.cli.prepare_runtime_db_rollback import (
+    _probe_channel_projection_locks,
+    _restore_projection_journal,
+)
 from agent_py_agent.tests.support.sqlite_cache import isolated_sqlite_cache as isolated_sqlite_cache
 
 pytestmark = [pytest.mark.skipif(os.name != "posix", reason="POSIX 只读停放"),
