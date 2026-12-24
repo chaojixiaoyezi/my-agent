@@ -1072,21 +1072,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "静态站点扫描没有完整覆盖；核对原扫描限制和未读范围后重新验证。",
     ),
     error_entry(
-        "FR_BOUND_CURSOR_REQUIRED", "state",
-        RecoveryAction.CHANGE_STRATEGY,
-        "内部分页游标未绑定当前命名空间、代次或合法非负修订号，读取已拒绝；请丢弃失效游标并从第一页重读。",
-    ),
-    error_entry(
-        "FR_CANONICAL_KEY_REQUIRED", "contract",
-        RecoveryAction.REPORT_BLOCKER,
-        "内部规范来源键缺少有效字符串分量、类型不符或含空字节，内部数据不一致，已拒绝且未改动原件；请报告这条错误。",
-    ),
-    error_entry(
-        "FR_CANONICAL_SOURCE_FIELD_MISSING", "contract",
-        RecoveryAction.REPORT_BLOCKER,
-        "构造规范来源身份时缺少内部存储域契约要求的键字段，内部数据不一致，已拒绝且未改动原件；请报告这条错误。",
-    ),
-    error_entry(
         "FR_DUPLICATE_DOMAIN", "contract",
         RecoveryAction.REPORT_BLOCKER,
         "存储域注册表中存在重复域名，装载已被拒绝；请核查存储域目录声明并移除重复域名。",
@@ -1102,31 +1087,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "存储域声明的键形式名称重复、字段为空或可空字段超出键集合，契约校验被拒绝；请修正该存储域的键形式定义。",
     ),
     error_entry(
-        "FR_OWNER_FD_UNAVAILABLE", "storage",
-        RecoveryAction.REPORT_BLOCKER,
-        "无法打开受保护的物理用户目录文件描述符，操作在写入前已拒绝；请核查宿主文件系统目录描述符支持与用户目录状态。",
-    ),
-    error_entry(
-        "FR_PHYSICAL_OWNER_ANCHOR_REQUIRED", "permission",
-        RecoveryAction.REPORT_BLOCKER,
-        "用户级存储域要求工作区路径精确锚定在物理用户根目录，传入子路径已被拒绝；请改用对应的物理用户根路径并核对作用域。",
-    ),
-    error_entry(
-        "FR_PHYSICAL_OWNER_CHANGED", "state",
-        RecoveryAction.REPORT_BLOCKER,
-        "核验期间物理用户根目录身份发生变化，本次操作已中止且未覆盖数据；请保留现场并重新确认当前物理用户目录绑定。",
-    ),
-    error_entry(
-        "FR_POSITIVE_BOUNDED_PAGE_REQUIRED", "contract",
-        RecoveryAction.CHANGE_STRATEGY,
-        "内部分页大小不在允许的正整数范围内，读取未执行；请按允许单页上限调整并从第一页重读。",
-    ),
-    error_entry(
-        "FR_REGISTERED_WORKSPACE_REQUIRED", "permission",
-        RecoveryAction.REPORT_BLOCKER,
-        "目标工作区不是已登记的规范运行工作区或存储库路径，访问已被拒绝；请核对工作区路径及本地库登记状态后再操作。",
-    ),
-    error_entry(
         "FR_RELEASE_READER_COVERAGE_REQUIRED", "contract",
         RecoveryAction.REPORT_BLOCKER,
         "存储域旧版回读目录缺少有效且无重复的读口模块声明，契约已被拒绝；请补齐各兼容版本的回读模块清单。",
@@ -1140,16 +1100,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "FR_UNRESOLVABLE_EXPORT_ORDER", "contract",
         RecoveryAction.REPORT_BLOCKER,
         "存储域导回依赖存在循环或引用了未登记的前置域，无法确定导回顺序；请修正存储域间的导回前置依赖声明。",
-    ),
-    error_entry(
-        "FR_WORKSPACE_CHANGED", "state",
-        RecoveryAction.CHANGE_STRATEGY,
-        "读取窗口内工作区登记信息已换代，本次结果不作为有效依据；请重新获取当前工作区快照后从头读取。",
-    ),
-    error_entry(
-        "K7_MIRROR_MISMATCH", "storage",
-        RecoveryAction.MANUAL_REVIEW,
-        "权威控制文件与状态库镜像记录不一致，导回核验已拒绝放行；请保留原控制文件与状态库，人工核对差异原因后再处理。",
     ),
     error_entry(
         "OWNER_DAY_VOLUME_PROOF_MISMATCH", "storage",
@@ -1242,11 +1192,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "当前命名空间的行出生序号或已发布段序号已达上限，本次未写入；请保留原库并切换到新的归档代次。",
     ),
     error_entry(
-        "OWNER_STATE_FR_SOURCE_CHANGED", "state",
-        RecoveryAction.CHANGE_STRATEGY,
-        "镜像写入前后核验发现底层来源文件已变化，事务已回滚；请按最新来源文件重新读取采样后再提交。",
-    ),
-    error_entry(
         "OWNER_STATE_FR_TOMBSTONED", "state",
         RecoveryAction.CHANGE_STRATEGY,
         "该规范键已记录删除墓碑，系统已拒绝恢复旧准备票或回填旧来源；请尊重已删除状态，不要用旧文件覆盖墓碑。",
@@ -1260,31 +1205,6 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "READBACK_SOURCE_MISSING", "storage",
         RecoveryAction.REPORT_BLOCKER,
         "缺少旧版发布源码归档（如本地仓库历史不可用），无法完成导回前的旧读口回读校验，已拒绝放行交接；请在具备完整源码归档的环境执行。",
-    ),
-    error_entry(
-        "ROOT_HEAD_TOMBSTONED", "state",
-        RecoveryAction.REPORT_BLOCKER,
-        "子代理创建根影子记录已标记删除墓碑，影子写入已被拒绝；请保留现有墓碑交由写端切换流程处理，不要从旁路重建。",
-    ),
-    error_entry(
-        "ROOT_PHYSICAL_OWNER_CHANGED", "state",
-        RecoveryAction.REPORT_BLOCKER,
-        "子代理创建根所在工作区的物理用户与状态库命名空间不一致，影子同步已被拒绝；请核对物理用户目录归属，不得跨用户写入。",
-    ),
-    error_entry(
-        "ROOT_SOURCE_MOVING", "state",
-        RecoveryAction.REPORT_BLOCKER,
-        "创建根控制文件在连续核验期间持续并发变动，本次影子同步未确认落定并以原文件为准；请待并发创建稳定后由后续操作重新核对。",
-    ),
-    error_entry(
-        "ROOT_SOURCE_UNVERIFIED", "storage",
-        RecoveryAction.REPORT_BLOCKER,
-        "创建根来源标记或锁文件不是单链接普通文件，影子核验已拒绝读取；请核查工作区子代理目录下的锁与标记文件类型及硬链接数。",
-    ),
-    error_entry(
-        "ROOT_WORKSPACE_UNVERIFIED", "path",
-        RecoveryAction.REPORT_BLOCKER,
-        "子代理创建根工作区路径包含符号链接、父目录不匹配或目录缺失，已拒绝同步状态库；请核对规范运行工作区目录结构。",
     ),
     error_entry(
         "RUN_SOURCE_INCOMPLETE", "storage",

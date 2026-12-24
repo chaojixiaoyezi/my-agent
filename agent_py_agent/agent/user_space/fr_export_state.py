@@ -21,7 +21,6 @@ from . import kept_files as kept_store
 from . import owner_state as state
 from . import run_dir_pack as runs
 from . import task_record_pack as tasks
-from .fr_domain_registry import ROOT_LOCK_DOMAIN
 from .owner_state_row_schema import EXPORT_WATERMARK_KEY
 from .turn_file_pack import _LATEST, parse_revision
 from .turn_file_pack import _SEGMENT_ROOT as ARCHIVE
@@ -31,6 +30,9 @@ _KEY = EXPORT_WATERMARK_KEY
 _RELEASES = ('155d6e71a514093a82a6c9c988487b53176a606f', '1c0e8c325dd6332915bf5089c6e300bef8e35d44')
 
 _RELEASE_NAMES = dict(zip(_RELEASES, ('20261208.1', '20261217.1'), strict=True))
+
+# 20261222 及以前把子代理创建锁的代次抄了一份在库里，从来不当依据；锁文件一直在原处，旧版自己会读。现在不再抄，留下的旧抄本不导也不核对。
+_COPIED_GUARDS = 'w_root_lock'
 
 
 class Refusal(state.OwnerStateError):
@@ -315,9 +317,9 @@ def namespaces(db):
     if not current:
         return
     rows = db.execute("""SELECT id,physical_owner,workspace,incarnation,domain,epoch,last_birth FROM fr_namespace n
-        WHERE EXISTS(SELECT 1 FROM fr_entity WHERE ns=n.id) OR EXISTS(SELECT 1 FROM fr_staging WHERE ns=n.id)
+        WHERE domain!=? AND (EXISTS(SELECT 1 FROM fr_entity WHERE ns=n.id) OR EXISTS(SELECT 1 FROM fr_staging WHERE ns=n.id)
         OR EXISTS(SELECT 1 FROM fr_segment WHERE ns=n.id) OR EXISTS(SELECT 1 FROM fr_intent WHERE ns=n.id)
-        OR EXISTS(SELECT 1 FROM fr_watermark WHERE ns=n.id) ORDER BY domain,workspace,incarnation,id""")
+        OR EXISTS(SELECT 1 FROM fr_watermark WHERE ns=n.id)) ORDER BY domain,workspace,incarnation,id""", (_COPIED_GUARDS,))
     packed = _segment_namespaces(db) if segments else ()
     yield from merge(rows, packed, key=lambda row: (row[4], row[2], row[3], row[0]))
 
@@ -415,23 +417,8 @@ def leaf_seal(db, mark, plan, visit=None):
     return {'count': count, 'sha256': h.hexdigest()}
 
 
-def _release_proof(plan, leaves):
+def verification_record(plan, leaves):
     return 'done', {'plan': plan, 'releases': list(_RELEASES), 'leaves': leaves}
-
-
-def verification_record(mark, plan, leaves):
-    if mark.domain == ROOT_LOCK_DOMAIN:
-        # The only registered observer cannot plan/publish even one old-layout leaf.
-        need(leaves['count'] == 0, 'INCOMPLETE', mark.domain)
-        return 'done', {'plan': plan, 'unchanged_files': ROOT_LOCK_DOMAIN, 'leaves': leaves}
-    return _release_proof(plan, leaves)
-
-
-def matches_verification(saved, mark, plan, leaves):
-    current = verification_record(mark, plan, leaves)
-    # A frozen 485 batch may already have the stronger, actual dual-release K7 receipt.
-    # Preserve it unchanged. In both cases original files are checked again by the coordinator/lowerer.
-    return saved == current or (mark.domain == ROOT_LOCK_DOMAIN and saved == _release_proof(plan, leaves))
 
 
 def verified(db, mark):
@@ -439,7 +426,7 @@ def verified(db, mark):
     if plan is None:
         return False
     row = read_intent(db, mark, 'verified')
-    return row is not None and matches_verification(row, mark, plan, leaf_seal(db, mark, plan))
+    return row is not None and row == verification_record(plan, leaf_seal(db, mark, plan))
 
 
 @contextmanager
@@ -497,7 +484,7 @@ def freeze(source, check):
             need(old == source.plan, 'WATERMARK_CHANGED', mark.domain)
 
 
-def require_exported(specs, read_header, *, check_authoritative_files):
+def require_exported(specs, read_header):
     """Low-level lowering never accepts just a nonempty grant or an adapter's return value."""
     from ..io.readonly_sqlite import readonly_sqlite_connection
 
@@ -527,7 +514,6 @@ def require_exported(specs, read_header, *, check_authoritative_files):
                     need(verified(db, mark), 'INCOMPLETE', name)
                     g = (ns, name, mark.token)
                     if original == epoch or g in spec.file_domains:
-                        check_authoritative_files(db, Source(spec.root, mark))
                         witnessed.append(g)
                 need(tuple(witnessed) == spec.file_domains, 'INCOMPLETE', 'unknown')
                 owner.check()

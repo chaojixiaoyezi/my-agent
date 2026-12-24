@@ -11,7 +11,6 @@ import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import ClassVar
 
 from . import fr_export_state as journal
 
@@ -34,11 +33,8 @@ class OldReader:
     previous: Probe
     arguments: Callable  # (Source, exact release) -> JSON values; None is an explicit refusal.
 
-    # This is a property of the registered code, not a constructor/CLI/data option.
-    required_releases: ClassVar[tuple[str, ...]] = journal._RELEASES
-
     def check_outputs(self, readers, source, domain):
-        for release in self.required_releases:
+        for release in journal._RELEASES:
             readers.check_release(source, domain, self, release)
 
     def probe(self, release):

@@ -8,7 +8,8 @@ import pytest
 from agent_py_agent.agent.common import json_io
 from agent_py_agent.agent.gateway_parts.request_binding import gateway_runtime_authority
 from agent_py_agent.agent.subagents import coordination
-from agent_py_agent.tests.test_fr_k7_handoff_no_git import old_trees as old_trees
+from agent_py_agent.tests._old_release_trees import OLD_GUARD_READER, child
+from agent_py_agent.tests._old_release_trees import old_trees as old_trees
 from agent_py_agent.tests.test_turn_transition_lock_retire import _agent, _finish, _prepare
 
 
@@ -100,8 +101,6 @@ def test_original_already_held_root_remains_the_guard_for_nested_closeout(tmp_pa
 
 @pytest.mark.parametrize("channel", ("tui", "feishu"))
 def test_both_previous_readers_see_the_result_of_empty_and_reserved_closeouts(tmp_path, channel, old_trees):
-    from agent_py_agent.tests.test_fr_k7_handoff_no_git import _OLD, _child
-
     agent = _agent(tmp_path, channel)
     manager = agent.subagents
     expected = []
@@ -118,4 +117,4 @@ def test_both_previous_readers_see_the_result_of_empty_and_reserved_closeouts(tm
         lock = coordination._guard_stamp(path.with_suffix(".lock"))
         expected.append((root, generation[1], generation[2], lock[0] if lock is not None else None))
     for tree in old_trees:
-        assert _child(tree, _OLD, manager.workspace, json.dumps(expected)) == len(expected)
+        assert child(tree, OLD_GUARD_READER, manager.workspace, json.dumps(expected)) == len(expected)

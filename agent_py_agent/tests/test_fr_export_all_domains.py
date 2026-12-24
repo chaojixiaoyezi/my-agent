@@ -115,6 +115,15 @@ def _untouched(ctx):
     assert not control.pending(ctx.home)
 
 
+def test_an_old_copy_of_the_creation_guards_does_not_stop_the_way_back(toy, capsys):
+    """Releases up to 20261222 copied the generations of the guard files here. Nobody keeps the copy up to date any more, the old version reads the files."""
+    for root in toy.roots:
+        _put(_repo(root, 'w_root_lock'), '["workspace_epoch"]', b'{"workspace_generation":[1,2,3,4]}')
+    rc, events = _run(capsys)
+    assert (rc, events[-1]['step']) == (0, 'handoff'), events[-1]
+    assert all(file.is_file() for root in toy.roots for file in _targets(root))
+
+
 def test_cli_publishes_leaves_before_heads_and_reads_old_tree_on_both_channels(toy, monkeypatch, capsys):
     api = toy.api
     published = []

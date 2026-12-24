@@ -4,8 +4,7 @@ Only trusted code can contribute an adapter. A publishing adapter reconstructs e
 from the frozen physical owner/workspace/incarnation and estimates every old file, without writing.
 It must positively resolve domain ownership and reconstruct all still-visible data and obligations;
 a storage key alone is never a physical path. An unsupported output shape must refuse. No adapter
-may publish workspace lock files. K7 separately observes its authoritative files without publishing.
-Old readers and physical outputs are checked before lowering.
+may publish workspace lock files. Old readers and physical outputs are checked before lowering.
 """
 from __future__ import annotations
 
@@ -13,14 +12,12 @@ import hashlib
 import re
 import unicodedata
 from collections.abc import Callable
-from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
 from fnmatch import fnmatchcase
 from pathlib import Path
 from types import MappingProxyType
 
 from . import fr_domain_registry as catalog
-from . import fr_export_k7 as k7
 from . import fr_export_state as journal
 from . import fr_export_turns as turns
 from . import owner_state as state
@@ -52,18 +49,16 @@ class Exporter:
 def registry(entries):
     result = {}
     for name, adapter in entries:
-        writer = name != k7.DOMAIN and type(adapter) is Exporter and all(callable(f) for f in (adapter.page, adapter.body))
-        observer = name == k7.DOMAIN and adapter is k7.EXPORTER
-        need(name in catalog.DOMAINS and name not in result and (observer or writer)
-             and type(adapter.version) is str and bool(adapter.version)
-             and (observer or type(adapter.old_reader) is OldReader) and callable(adapter.old_reader.arguments)
+        need(name in catalog.DOMAINS and name not in result and type(adapter) is Exporter
+             and all(callable(f) for f in (adapter.page, adapter.body)) and type(adapter.version) is str
+             and bool(adapter.version) and type(adapter.old_reader) is OldReader and callable(adapter.old_reader.arguments)
              and all(type(p) is Probe and type(p.check) is str and p.check and type(p.module) is str
                      for p in (adapter.old_reader.intranet, adapter.old_reader.previous)), 'REGISTRY', name)
         result[name] = adapter
     return MappingProxyType(result)
 
 
-EXPORTERS = registry(((k7.DOMAIN, k7.EXPORTER), *turns.exporters(Exporter)))
+EXPORTERS = registry(turns.exporters(Exporter))
 
 
 def order():
@@ -88,8 +83,7 @@ def collect(db, owner_key, current_epoch):
             raise Refusal('UNREGISTERED', name)
         # A generic owner leaf is not a shared gateway destination, a DB projection, or a
         # workspace chosen from free text. Those require their own provable address contract.
-        need(adapter is k7.EXPORTER or any(p.startswith('owner/') for p in entry.sources),
-             'TARGET_UNSUPPORTED', name)
+        need(any(p.startswith('owner/') for p in entry.sources), 'TARGET_UNSUPPORTED', name)
         need(row[1] == owner_key and re.fullmatch(re.escape(owner_key) + r':[0-9a-f]{32}:[0-9]+:[0-9]+', row[5]),
              'WATERMARK_CHANGED', name)
         contract = journal.digest([adapter.version, entry.export_target, entry.sources,
@@ -201,13 +195,9 @@ def _page(source, stage, cursor):
     return items, page.next_cursor, h.hexdigest(), page.directories, page.already_present
 
 
-def inventory(source, seen, *, disk_for=None, db=None):
+def inventory(source, seen, *, disk_for=None):
     """Keep only one digest/cursor per page, never retain source or output bodies across pages."""
     name = source.watermark.domain
-    if EXPORTERS[name] is k7.EXPORTER:
-        # Source verification only. No old-layout destinations, reservations, or disk writes.
-        with (nullcontext(db) if db is not None else journal.session(source)) as snapshot:
-            return replace(source, plan=k7.inspect(snapshot, source)), ()
     schedule = []
     for stage in catalog.DOMAINS[name].export_order:
         cursor, pages = 0, []
@@ -236,21 +226,13 @@ def inventory(source, seen, *, disk_for=None, db=None):
     return replace(source, plan=journal.digest(schedule)), schedule
 
 
-def _count_source_capacity(db, source, seen, plan, *, pre_stop):
-    # Only this registered observer has no possible old-layout output. A running estimate
-    # makes no K7 plan, watermark or receipt. The stopped pass always uses inventory().
-    if pre_stop and EXPORTERS[source.watermark.domain] is k7.EXPORTER:
-        return
-    checked, _ = inventory(source, seen, disk_for=plan.disk_for, db=db)
-    plan.fr_plans[checked.root, grant(checked.watermark)] = checked.plan
-
-
-def count_capacity(db, owner, ticket, plan, *, raised, pre_stop=False):
+def count_capacity(db, owner, ticket, plan, *, raised):
     seen = set()
     for mark, active in collect(db, owner.key, ticket.epoch):
         if active:
             need(raised, 'GENERATION', mark.domain)
-            _count_source_capacity(db, Source(owner.path.parent, mark), seen, plan, pre_stop=pre_stop)
+            checked, _ = inventory(Source(owner.path.parent, mark), seen, disk_for=plan.disk_for)
+            plan.fr_plans[checked.root, grant(checked.watermark)] = checked.plan
 
 
 def _context(specs):
@@ -335,21 +317,16 @@ def _verify(source, schedule, fence, readers):
                         journal.put_intent(source, output_key, before, ('prepared', debt))
                         raise Refusal('CONFLICT', name, relative=item.relative)
     fence.check()
-    if EXPORTERS[name] is k7.EXPORTER:
-        with journal.session(source) as db:
-            need(k7.inspect(db, source, check=fence.check, readers=readers) == source.plan,
-                 'WATERMARK_CHANGED', name)
-    else:
-        readers.check(source, catalog.DOMAINS[name], EXPORTERS[name].old_reader)
+    readers.check(source, catalog.DOMAINS[name], EXPORTERS[name].old_reader)
     fence.check()
     with journal.session(source) as db:
         leaves = journal.leaf_seal(db, source.watermark, source.plan)
         need(leaves['count'] == nfiles, 'INCOMPLETE', name)
     saved = journal.get_intent(source, 'verified')
     if saved is None:
-        journal.put_intent(source, 'verified', None, journal.verification_record(source.watermark, source.plan, leaves))
+        journal.put_intent(source, 'verified', None, journal.verification_record(source.plan, leaves))
     else:
-        need(journal.matches_verification(saved, source.watermark, source.plan, leaves), 'WATERMARK_CHANGED', name)
+        need(saved == journal.verification_record(source.plan, leaves), 'WATERMARK_CHANGED', name)
     return kept
 
 
@@ -375,8 +352,7 @@ def export_domains(specs, fence, summary=None, *, capacity=None, before_readback
         group = [(source, schedule) for source, schedule in work if source.watermark.domain == domain.name]
         for i, stage in enumerate(domain.export_order):
             for source, schedule in group:
-                if schedule:  # A file-authoritative mirror never enters the publication path.
-                    _export_stage(source, i, stage, schedule[i][1], fence)
+                _export_stage(source, i, stage, schedule[i][1], fence)
     before_readback()  # All old K1a/K2a outputs must also exist before any old reader is invoked.
     with FrozenReaders() as readers:
         for source, schedule in work:
@@ -412,10 +388,7 @@ def _witness_on_disk(source, fence):
         owner.state_file(state._Ticket(epoch, True))
         need(journal.verified(db, mark), 'INCOMPLETE', mark.domain)
         # Validate the complete seal before using persisted names. Read-only even on a lowered owner.
-        plan = journal.read_mark(db, mark)
-        if EXPORTERS[mark.domain] is k7.EXPORTER:
-            need(k7.inspect(db, source, check=fence.check) == plan, 'WATERMARK_CHANGED', mark.domain)
-        journal.leaf_seal(db, mark, plan, visit=matches_old)
+        journal.leaf_seal(db, mark, journal.read_mark(db, mark), visit=matches_old)
         owner.check()
     fence.check()
 

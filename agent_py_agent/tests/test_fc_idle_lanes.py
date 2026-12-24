@@ -63,7 +63,7 @@ def test_a_collector_that_hangs_does_not_hold_up_every_reader(publisher):
     old = made.read()
     first = time.monotonic() - started
     assert made.read() is old and made.read() is old
-    assert 0.4 <= first and time.monotonic() - started - first < 0.3
+    assert first >= 0.4 and time.monotonic() - started - first < 0.3
     gate.set()
 
 

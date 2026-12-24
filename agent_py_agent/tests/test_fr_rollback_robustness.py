@@ -18,8 +18,8 @@ from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.user_space import fr_export
 from agent_py_agent.agent.user_space import storage_handoff as batch
 from agent_py_agent.cli.storage_export import _capacity_message, _failure_code
-from agent_py_agent.tests.test_fr_k7_export_contract import _guards
-from agent_py_agent.tests.test_fr_k7_export_contract import sample as sample
+
+KEPT_VIEW = False  # the files of the database are the subject here: the view of the old files would open it
 
 
 @pytest.fixture(params=('local/main', 'providers/feishu/users/rollback-example'))
@@ -86,24 +86,6 @@ def test_unactivated_runtime_with_unobservable_wal_never_means_no_domains(owner,
     assert wal_coverage_unavailable(err.value) and _failure_code(err.value) == "storage_wal_incomplete"
     assert {p: hashlib.sha256(p.read_bytes()).digest() for p in root.iterdir()} == contents
     assert not (root / 'owner_state.sqlite3').exists() and not (root / 'runtime.db-shm').exists()
-
-
-def test_pre_stop_zero_output_observer_has_no_signoff_and_strict_count_checks_the_files(sample):
-    source = sample.source()  # Detached row census, bound to real generated guards; no runtime admission.
-    before = _guards(sample.workspace)
-    db = sample.workspace.parent / 'local_store' / 'local.db'
-    pending, checked = batch.ExportCapacity(), batch.ExportCapacity()
-    with closing(_busy(db)):
-        fr_export._count_source_capacity(sample.db, source, set(), pending, pre_stop=True)
-        assert not pending.fr_plans and not pending.disks
-        with pytest.raises(fr_export.Refusal) as err:
-            fr_export._count_source_capacity(sample.db, source, set(), checked, pre_stop=False)
-        assert err.value.code == 'EXPORT_DOMAIN_K7_MIRROR_MISMATCH' and not checked.fr_plans
-        assert _failure_code(err.value) == 'capacity_source_busy'
-    fr_export._count_source_capacity(sample.db, source, set(), checked, pre_stop=False)
-    assert checked.fr_plans == {(sample.root, fr_export.grant(source.watermark)):
-                                fr_export.inventory(source, set(), db=sample.db)[0].plan}
-    assert not checked.disks and before == _guards(sample.workspace)
 
 
 @pytest.mark.parametrize(('code', 'cleanup', 'allowed'), (

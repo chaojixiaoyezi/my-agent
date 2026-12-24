@@ -77,24 +77,6 @@ LONG_BODY = _readers(
     """,
 )
 
-ROOT_LOCK = _readers(
-    """
-    agent/subagents/coordination.py
-    agent/subagents/manager.py
-    agent/subagents/services/base.py
-    agent/subagents/services/persistence/run_index.py
-    agent/subagents/capability_request_expiry.py
-    agent/conversation/agent_activity.py
-    agent/conversation/store_tasks.py
-    agent/agent_core/tool_model_generation.py
-    agent/agent_core/tool_ir_history.py
-    agent/capability/method_carry.py
-    agent/capability/package_selection_runtime.py
-    agent/capability/subagent_package_entries.py
-    agent/user_space/owner_maintenance.py
-    """,
-)
-
 BUNDLE = _readers(
     """
     agent/user_space/context_bundle.py

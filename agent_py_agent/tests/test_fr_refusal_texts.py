@@ -25,7 +25,6 @@ def plain(text, *facts):
 @pytest.mark.parametrize(('code', 'specific'), [
     ('EXPORT_DOMAIN_UNREGISTERED', '还不支持'),
     ('EXPORT_DOMAIN_CAPACITY_CHANGED', '两次核对的文件清单不同'),
-    ('EXPORT_DOMAIN_K7_MIRROR_MISMATCH', '与原文件不一致'),
     ('EXPORT_READBACK_SOURCE_MISSING', '20261208.1'),
     ('EXPORT_DOMAIN_READBACK', '旧版本没能读回'),
     ('EXPORT_DOMAIN_CONFLICT', '已有文件与本批内容不同'),
@@ -159,17 +158,6 @@ def test_projection_page_next_action_is_descriptive_only(reason, why):
     assert 'next_action' not in raw
     plain(reason + '：' + report['next_action'], reason, why, '保留')
     assert _projection_preparation_report({'scanned': 2}) == {'scanned': 2, 'executed': True}
-
-
-def test_root_observer_logs_existing_actions_without_promising_repair(caplog):
-    from agent_py_agent.agent.user_space import creation_root_rows as root
-
-    root._warn_root_diverged()                      # existing file-only observation
-    root._warn_root_diverged('ROOT_SOURCE_MOVING')  # failed observation on a later operation
-    first, second = caplog.messages[-2:]
-    plain(first, 'ROOT_ROW_DIVERGED', 'action=repair_from_files', '原文件', '重新核对')
-    plain(second, 'ROOT_ROW_DIVERGED', 'reason=ROOT_SOURCE_MOVING', 'action=retain_files_retry_next_operation',
-          '下一次相关操作', '原文件')
 
 
 def test_manual_handoff_only_describes_the_actual_service_choice():

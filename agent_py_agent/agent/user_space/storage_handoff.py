@@ -634,7 +634,7 @@ def _capacity_core(root, db, domain, phase, rows, disk_for):
     _require(not names)
 
 
-def _owner_capacity(root, plan, domains, *, raised, defer, pre_stop):
+def _owner_capacity(root, plan, domains, *, raised, defer):
     from ..local_storage.short_body_export import workspace_key
 
     disk_for = plan.disk_for
@@ -649,7 +649,7 @@ def _owner_capacity(root, plan, domains, *, raised, defer, pre_stop):
             owner.state_file(ticket)
             from .fr_export import count_capacity
 
-            count_capacity(db, owner, ticket, plan, raised=raised, pre_stop=pre_stop)
+            count_capacity(db, owner, ticket, plan, raised=raised)
             entries = db.execute("SELECT domain,layout_version,state,epoch FROM meta").fetchall()
             _require(entries)
             # 换库是串行的；同盘只付单户最大整库副本，不按旧主文件长度漏算 WAL 已提交的页。
@@ -723,7 +723,7 @@ def export_capacity_plan(roots, *, pending=None, defer=True, pre_stop=True):
                           and not control._state_absent(target.owner_home / state._FILE)) or _has_fr(target):
                 _require(target.scope in ("primary", "owner"))
                 with plan.owner_estimate() if pre_stop else nullcontext(plan) as part:
-                    _owner_capacity(target.owner_home, part, domains, raised=raised, defer=defer, pre_stop=pre_stop)
+                    _owner_capacity(target.owner_home, part, domains, raised=raised, defer=defer)
         except (OSError, sqlite3.Error) as exc:
             if not pre_stop or not _transient_capacity_read(exc):
                 raise

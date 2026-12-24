@@ -329,15 +329,15 @@ print(json.dumps(view, sort_keys=True))
 
 @pytest.fixture(scope="module")
 def tree_1208(tmp_path_factory):
-    from agent_py_agent.tests.test_fr_k7_handoff_no_git import _REPO, _archive
+    from agent_py_agent.tests._old_release_trees import archive, has_history
 
-    if not (_REPO / ".git").exists():
+    if not has_history():
         pytest.skip("the exact 1208 reader needs a local Git checkout; run this whole file there too")
-    return _archive(tmp_path_factory.mktemp("reader-1208") / "src", _RELEASE_1208, exact=True)
+    return archive(tmp_path_factory.mktemp("reader-1208") / "src", _RELEASE_1208)
 
 
 def test_1208_reads_settled_threads_and_reupdate_settles_again(owner, tree_1208):
-    from agent_py_agent.tests.test_fr_k7_handoff_no_git import _child
+    from agent_py_agent.tests._old_release_trees import child
 
     channel, agent = owner
     thread_id = _chat(agent, channel, "rollback")
@@ -345,12 +345,12 @@ def test_1208_reads_settled_threads_and_reupdate_settles_again(owner, tree_1208)
     marker = store.messages.append_once({"thread_id": thread_id, "role": "assistant", "content": "kept"},
                                         dedupe_key="rollback-marker")
     root = store.storage.root
-    unsettled = _child(tree_1208, _READ_1208, root, thread_id, "rollback-marker", "read")
+    unsettled = child(tree_1208, _READ_1208, root, thread_id, "rollback-marker", "read")
     _sweep(agent, time.time() + GRACE + 600)
     settled_files = _thread_files(agent, thread_id)
     # 1208 answers the same on the retired layout and rebuilds what it needs (dedupe, claim, locks) itself.
-    assert _child(tree_1208, _READ_1208, root, thread_id, "rollback-marker", "read") == unsettled
-    written = _child(tree_1208, _READ_1208, root, thread_id, "rollback-marker", "write")
+    assert child(tree_1208, _READ_1208, root, thread_id, "rollback-marker", "read") == unsettled
+    written = child(tree_1208, _READ_1208, root, thread_id, "rollback-marker", "write")
     assert written["dedupe"] == marker.message_id and written["acquired"] is True
     assert {k: v for k, v in written.items() if k not in ("dedupe", "acquired")} == unsettled
     # Updating again: the next maintenance settles what the old version re-created.

@@ -40,7 +40,6 @@ _CAUSES = {
                               "管理员可暂缓回退，等容量充足后再决定是否继续。"),
     "EXPORT_DOMAIN_UNREGISTERED": "当前版本还不支持把这类数据写回旧版，系统不会跳过它；管理员可暂缓回退。",
     "EXPORT_DOMAIN_CAPACITY_CHANGED": "两次核对的文件清单不同，系统没有按旧清单继续；可保留当前版本，待清单稳定后再决定是否回退。",
-    "EXPORT_DOMAIN_K7_MIRROR_MISMATCH": "创建记录的副本与原文件不一致，系统没有改写原件；请保留当前版本，待两者核实一致后再回退。",
     "EXPORT_READBACK_SOURCE_MISSING": "缺少可核实的 {release} 版读取程序，无法证明旧版能读这些文件；请保留当前版本。",
     "EXPORT_DOMAIN_READBACK": "旧版本没能读回预期的数据，系统不会放行回退；请保留当前版本。",
     "EXPORT_DOMAIN_CONFLICT": "已有文件与本批内容不同，系统不覆盖原件；请保留当前版本，待两份内容核实后再决定是否回退。",
@@ -122,8 +121,6 @@ def _failure_code(error):
     if isinstance(error, (_ServiceRefusal, TempAttemptsExhausted)):
         return error.code
     if isinstance(error, OwnerStateError):
-        if error.code == "EXPORT_DOMAIN_K7_MIRROR_MISMATCH" and (detail := _capacity_read_code(error.__cause__)):
-            return detail  # An unreadable source is not evidence that the mirror disagrees.
         if error.code in _CAUSES or error.code in REASONS:
             return error.code
     if isinstance(error, ValueError) and error.args and isinstance(error.args[0], str):

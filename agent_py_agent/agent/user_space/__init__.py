@@ -58,7 +58,6 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "LocalStoreMigration": ("local_store_short_body", "LocalStoreMigration"),
     "CoreStateMigration": ("core_state", "CoreStateMigration"),
     "CoreStateIO": ("core_state", "CoreStateIO"),
-    "mirror_creation_root": ("creation_root_rows", "mirror_creation_root"),
     "segment_reader": ("owner_state", "segment_reader"),
     "TurnFileSource": ("turn_file_pack", "TurnFileSource"),
     "pack_turn_files_slice": ("turn_file_pack", "pack_turn_files_slice"),

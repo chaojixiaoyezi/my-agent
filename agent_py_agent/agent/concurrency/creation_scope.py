@@ -5,14 +5,12 @@ import os
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from pathlib import Path
 
 
 @dataclass
 class CreationExit:
     pid: int
     callbacks: list[Callable[[BaseException | None], None]] = field(default_factory=list)
-    witnesses: dict[Path, Callable[[BaseException | None], None]] = field(default_factory=dict)
 
 
 class _HeldGuards(threading.local):

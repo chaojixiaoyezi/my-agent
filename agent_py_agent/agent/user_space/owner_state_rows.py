@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,15 +44,6 @@ class Entity:
     deleted: bool
     source_signature: bytes | None
     value: bytes | None
-
-
-@dataclass(frozen=True)
-class Observed:
-    """已经由旧件发表的镜像，不是业务写票。"""
-    key: str
-    expected_rev: int
-    value: bytes
-    source_signature: bytes
 
 
 @dataclass(frozen=True)
@@ -166,20 +156,19 @@ def _publish(db, ns, key, expected, token):
 class FileRows:
     root: Path
     namespace: Namespace
-    nonblocking: bool = False
 
     @classmethod
-    def open(cls, root: Path, *, workspace: str, incarnation: str, domain: str, nonblocking: bool = False) -> FileRows:
+    def open(cls, root: Path, *, workspace: str, incarnation: str, domain: str) -> FileRows:
         """按既有见证绑定，不因打开仓库创建数据库、命名空间或启动迁移。"""
         root = Path(root)
         if sum(_text_bytes(part) for part in (workspace, incarnation, domain)) > k0._OWNER_STATE_MAX_BYTES:
             raise ValueError("OWNER_STATE_FR_NAMESPACE_LIMIT")
         with k0._owner(root) as owner:
             ticket = k0._confirmed_file_row_ticket(owner)
-            with k0._file_row_snapshot(owner, ticket, blocking=not nonblocking) as db:
+            with k0._file_row_snapshot(owner, ticket) as db:
                 if not k0._file_row_schema_current(db):
                     raise k0.OwnerStateError("OWNER_STATE_FR_SCHEMA_REQUIRED")
-            return cls(root, Namespace(owner.key, workspace, incarnation, domain, ticket.epoch), nonblocking)
+            return cls(root, Namespace(owner.key, workspace, incarnation, domain, ticket.epoch))
 
     @contextmanager
     def _session(self, *, write=False, ready=False):
@@ -190,12 +179,12 @@ class FileRows:
             if self.namespace.owner != owner.key or self.namespace.epoch != ticket.epoch:
                 raise k0.OwnerStateError("OWNER_STATE_IDENTITY_CHANGED")
             if not write:
-                with k0._file_row_snapshot(owner, ticket, blocking=not self.nonblocking) as db:
+                with k0._file_row_snapshot(owner, ticket) as db:
                     if not k0._file_row_schema_current(db):
                         raise k0.OwnerStateError("OWNER_STATE_FR_SCHEMA_REQUIRED")
                     yield db
                 return
-            with sqlite_owner_lane(self.root), k0._state(owner, ticket, write=True, nonblocking=self.nonblocking) as (db, _):
+            with sqlite_owner_lane(self.root), k0._state(owner, ticket, write=True) as (db, _):
                 if not k0._file_row_schema_current(db):
                     raise k0.OwnerStateError("OWNER_STATE_FR_SCHEMA_REQUIRED")
                 if db.execute("SELECT 1 FROM meta WHERE state IN ('exporting','exported') LIMIT 1").fetchone():
@@ -206,54 +195,6 @@ class FileRows:
                               (*self.namespace.params(), EXPORT_WATERMARK_KEY)).fetchone():
                     raise k0.OwnerStateError("OWNER_STATE_EXPORT_PENDING")
                 yield db
-
-    def mirror_heads(self, keys: tuple[str, ...]) -> dict[str, Entity | None]:
-        """同一快照只看指定的头。缺键或负读都不产生行。"""
-        if not 0 < len(keys) <= k0._OWNER_STATE_MAX_ENTRIES or len(set(keys)) != len(keys):
-            raise ValueError("OWNER_STATE_FR_INVALID_KEY_OR_LIMIT")
-        key_bytes = sum(_text_bytes(key) for key in keys)
-        if key_bytes > k0._OWNER_STATE_MAX_BYTES:
-            raise k0.OwnerStateError("OWNER_STATE_FR_BYTE_LIMIT")
-        with self._session() as db:
-            ns = _ns(db, self.namespace)
-            result = dict.fromkeys(keys)
-            if not ns:
-                return result
-            where = " WHERE ns=? AND canonical_key IN (" + ",".join("?" for _ in keys) + ")"
-            args = (ns[0], *keys)
-            size = db.execute("SELECT SUM(COALESCE(length(value),0)+COALESCE(length(source_signature),0)) "
-                              "FROM fr_entity" + where, args).fetchone()[0]
-            if key_bytes + (size or 0) > k0._OWNER_STATE_MAX_BYTES:
-                raise k0.OwnerStateError("OWNER_STATE_FR_BYTE_LIMIT")
-            for row in db.execute(f"SELECT {_ROW} FROM fr_entity" + where, args):
-                result[row[0]] = _entity(row)
-            return result
-
-    def commit_observations(self, rows: tuple[Observed, ...], *, still_current: Callable[[], bool],
-                            ready: bool = False) -> None:
-        """旧写者已发表：在一个 CAS 中确认一组关联文件的镜像。不能接管其他准备或覆盖墓碑。"""
-        if not 0 < len(rows) <= k0._OWNER_STATE_MAX_ENTRIES:
-            raise ValueError("OWNER_STATE_FR_INVALID_KEY_OR_LIMIT")
-        total = 0
-        keys = set()
-        for row in rows:
-            _revision(row.expected_rev)
-            if (type(row.value) is not bytes or type(row.source_signature) is not bytes
-                    or not row.source_signature or row.key in keys):
-                raise ValueError("OWNER_STATE_FR_INVALID_SOURCE_OR_VALUE")
-            total += _text_bytes(row.key) + len(row.value) + len(row.source_signature)
-            keys.add(row.key)
-        if total > k0._OWNER_STATE_MAX_BYTES:
-            raise k0.OwnerStateError("OWNER_STATE_FR_BYTE_LIMIT")
-        with self._session(write=True, ready=ready) as db:
-            if not still_current():
-                raise k0.OwnerStateError("OWNER_STATE_FR_SOURCE_CHANGED")
-            ns, _ = _ns(db, self.namespace, create=True)
-            for row in rows:
-                token = _stage(db, ns, row.key, row.expected_rev, row.value, row.source_signature)
-                _publish(db, ns, row.key, row.expected_rev, token)
-            if not still_current():
-                raise k0.OwnerStateError("OWNER_STATE_FR_SOURCE_CHANGED")
 
     def prepare(self, key: str, *, expected_rev: int, value: bytes, source_signature: bytes,
                 ready: bool = False) -> Prepared:
