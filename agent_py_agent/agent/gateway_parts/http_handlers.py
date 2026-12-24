@@ -572,8 +572,9 @@ class _StatusRequestCounts(ReadView):
     def stamp(self):
         marks = []
         for folder in (self.paths.inbox, self.paths.processing):
-            if kept_files.active_dir(folder) is not None:
-                marks.append(("kept", kept_files.change_token(folder)))
+            token = kept_files.change_token(folder)
+            if token is not None:
+                marks.append(("kept", token))
                 continue
             try:
                 info = folder.stat()

@@ -1125,8 +1125,9 @@ def _receipt_stat(path: Path) -> tuple[os.stat_result | None, bool]:
 def _hot_area_stamp(paths: GatewayPaths) -> tuple | None:
     stamps = []
     for folder in (paths.inbox, paths.processing):
-        if kept_files.active_dir(folder) is not None:
-            stamps.append((0, 0, kept_files.change_token(folder), 0))
+        token = kept_files.change_token(folder)
+        if token is not None:
+            stamps.append((0, 0, token, 0))
             continue
         try:
             info = folder.stat()
@@ -2380,8 +2381,9 @@ def _reconcile_receipt_paths(paths: GatewayPaths, *, limit: int) -> tuple[Path, 
 # LLM: 目录失踪/拒读不使用旧投影；原glob仍决定读取错误语义，ctime和inode捕捉同名替换。
 # 函数用途: 读取回执目录的设备/inode/mtime/ctime结构指纹，不stat每条回执。
 def _receipt_directory_stamp(directory: Path) -> tuple[int, int, int, int] | None:
-    if kept_files.active_dir(directory) is not None:
-        return 0, 0, kept_files.change_token(directory), 0
+    token = kept_files.change_token(directory)
+    if token is not None:
+        return 0, 0, token, 0
     try:
         st = directory.stat()
     except OSError:

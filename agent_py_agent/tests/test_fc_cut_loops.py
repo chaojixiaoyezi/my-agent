@@ -3,7 +3,10 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from agent_py_agent.agent.gateway_parts import http_handlers
+from agent_py_agent.agent.gateway_parts import http_handlers, input_delivery_service
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.tests.kept_helpers import put_kept
 
 
 def _count_view(tmp_path):
@@ -54,3 +57,36 @@ def test_status_page_preserves_independent_post_read_stamp(tmp_path, monkeypatch
 
     monkeypatch.setattr(http_handlers, "gateway_request_counts", count_and_publish)
     assert _build_counts(view).coverage == "partial"
+
+
+def test_record_stamps_resolve_each_requested_family_once(tmp_path):
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    receipts = paths.root / "input_receipts"
+    with kept_files.writable_process_scope():
+        try:
+            for folder in (paths.inbox, paths.processing, receipts):
+                assert kept_files.active_dir(folder) is not None
+            view = http_handlers._StatusRequestCounts(paths)
+            with patch.object(kept_files, "_ensure_family_active", wraps=kept_files._ensure_family_active) as lookup:
+                assert view.stamp() == (("kept", 0), ("kept", 0))
+                assert input_delivery_service._hot_area_stamp(paths) == ((0, 0, 0, 0), (0, 0, 0, 0))
+                assert input_delivery_service._receipt_directory_stamp(receipts) == (0, 0, 0, 0)
+                assert lookup.call_count == 5
+        finally:
+            kept_files.close_connections(paths.root, scope="gateway")
+
+
+def test_record_stamps_see_committed_processing_on_next_read(tmp_path):
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    with kept_files.writable_process_scope():
+        try:
+            view = http_handlers._StatusRequestCounts(paths)
+            previous = view.stamp()
+            previous_hot = input_delivery_service._hot_area_stamp(paths)
+            put_kept(paths.processing / "turn.json", {"id": "turn", "status": "processing"})
+            current = view.stamp()
+            assert current[0] == previous[0]
+            assert current[1][1] > previous[1][1]
+            assert input_delivery_service._hot_area_stamp(paths) != previous_hot
+        finally:
+            kept_files.close_connections(paths.root, scope="gateway")
