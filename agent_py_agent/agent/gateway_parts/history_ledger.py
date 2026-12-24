@@ -40,6 +40,7 @@ from ..io.sqlite_scope import (
 from ..runtime_db.recovery_guard import (
     RuntimeDatabaseDeferred,
     runtime_db_corruption_recovery_pending,
+    sqlite_attempt_busy_timeout,
 )
 from ..runtime_errors import DataCorruptionError
 from ..turn_end import normalize_turn_end_reason
@@ -252,11 +253,11 @@ def _adopt_older_ledgers(owner_root: Path, conn: sqlite3.Connection, _first: boo
             _import_legacy_gateway_ledger_into_tx(conn, scope_key, snap)
 
 
-def ensure_owner_gateway_history(owner_root: Path, *, for_write: bool = True) -> bool:
+def ensure_owner_gateway_history(owner_root: Path, *, for_write: bool = True, wait_ms: int | None = None) -> bool:
     from ..user_space import kept_files
 
     return kept_files.adopt_tables(
-        owner_root, _HISTORY_TABLES, for_write=for_write,
+        owner_root, _HISTORY_TABLES, for_write=for_write, wait_ms=wait_ms,
         found=lambda: bool(_iter_owner_legacy_gateway_ledgers(owner_root)),
         install=partial(_adopt_older_ledgers, owner_root),
     )
@@ -604,10 +605,10 @@ class GatewayHistoryLedger:
             return True
         return is_owner_gateway_history_marked(self._owner_scope[0])
 
-    def _active_owner_target(self, *, for_write: bool = False) -> tuple[Path, str] | None:
+    def _active_owner_target(self, *, for_write: bool = False, wait_ms: int | None = None) -> tuple[Path, str] | None:
         if self._owner_scope is None:
             return None
-        if not ensure_owner_gateway_history(self._owner_scope[0], for_write=for_write):
+        if not ensure_owner_gateway_history(self._owner_scope[0], for_write=for_write, wait_ms=wait_ms):
             return None
         return self._owner_scope
 
@@ -708,7 +709,9 @@ class GatewayHistoryLedger:
     @contextmanager
     def read_connection(self, *, blocking=True, sqlite_timeout=5.0):
         """无文件锁借用只读 WAL 快照连接；库未建好或 WAL 过渡中时返回 None，不写盘、不提交。"""
-        target = self._active_owner_target()
+        wait_s = 0.0 if not blocking else max(0.0, float(sqlite_timeout))
+        wait_ms = int(wait_s * 1000)
+        target = self._active_owner_target(wait_ms=wait_ms)
         if target is not None:
             from ..user_space import kept_files
 
@@ -717,11 +720,10 @@ class GatewayHistoryLedger:
             if not os.path.exists(db_path):
                 yield None
                 return
-            with kept_files._borrow_read_connection(owner_root, "user") as conn:
+            with kept_files.read_connection(owner_root, scope="user") as conn, sqlite_attempt_busy_timeout(conn, wait_ms):
                 yield _RuntimeGatewayHistoryAdapter(conn, conv_scope, read_only=True)
             return
         abs_path = self.path.absolute()
-        wait_s = 0.0 if not blocking else max(0.0, float(sqlite_timeout))
 
         def _sidecar(suffix: str):
             try:
@@ -920,22 +922,14 @@ class GatewayHistoryLedger:
             with self.read_connection(blocking=blocking, sqlite_timeout=sqlite_timeout) as conn:
                 yield conn
             return
-        target = self._active_owner_target(for_write=True)
+        wait_ms = 0 if not blocking else int(max(0.0, float(sqlite_timeout)) * 1000)
+        target = self._active_owner_target(for_write=True, wait_ms=wait_ms)
         if target is not None:
-            from ..io.sqlite_scope import SQLiteCommitDurability, sqlite_commit_durability
             from ..user_space import kept_files
 
             owner_root, conv_scope = target
-            db_path = kept_files.db_path_for_root(owner_root, "user")
-            db_key = str(db_path)
-            if kept_files._LOCAL.txn_depth.get(db_key, 0) > 0:
-                with kept_files.transaction(owner_root, scope="user", durable=durable) as conn:
-                    yield _RuntimeGatewayHistoryAdapter(conn, conv_scope)
-                return
-            repo = kept_files._user_repo(owner_root, writable=True)
-            durability = SQLiteCommitDurability.PRE_EFFECT if durable else SQLiteCommitDurability.POST_EFFECT
-            with sqlite_commit_durability(durability), repo.transaction() as conn:
-                conn.execute("BEGIN" if repair_thread is not None else "BEGIN IMMEDIATE")
+            with (kept_files.transaction(owner_root, scope="user", durable=durable, wait_ms=wait_ms) as conn,
+                  sqlite_attempt_busy_timeout(conn, wait_ms)):
                 yield _RuntimeGatewayHistoryAdapter(conn, conv_scope)
             return
         ensure_private_dir(self.path.parent)
@@ -983,8 +977,7 @@ class GatewayHistoryLedger:
                     raise
 
             def prepare(conn):
-                busy_ms = 0 if not blocking else int(max(0.0, float(sqlite_timeout)) * 1000)
-                conn.execute(f'PRAGMA busy_timeout={busy_ms}')
+                conn.execute(f'PRAGMA busy_timeout={wait_ms}')
                 conn.execute('PRAGMA synchronous=FULL' if durable else 'PRAGMA synchronous=NORMAL')
                 if repair_thread is None:
                     cached_version = _ledger_schema_cached(abs_path, info)
