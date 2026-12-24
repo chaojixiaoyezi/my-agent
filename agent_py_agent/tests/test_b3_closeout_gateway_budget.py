@@ -360,6 +360,7 @@ def test_closed_work_pending_terminal_can_retire_drained_turn_sidecar(paths):
     # 验证旧回合 .transition.lock 侧车清退；kept_files 模式下不新建磁盘侧车锁。
     with kept_files.writable_process_scope(False):
         kept_files.export_all(paths.root, scope="gateway")
+        ensure_gateway_folders(paths)
         claim = _claim(paths)
         response = {"id": claim.request_id, "status": "work_pending", "ok": False}
         canonical = recovery.terminalize_gateway_request_file(
@@ -382,6 +383,7 @@ def test_terminal_ack_waits_but_visit_advances_after_expired_marker_read(paths, 
     # 验证旧松散布局下 RecoveryPendingIndex.refresh(force=True) 与 terminal_cursor 推进。
     with kept_files.writable_process_scope(False):
         kept_files.export_all(paths.root, scope="gateway")
+        ensure_gateway_folders(paths)
         claim = _claim(paths)
         response = {"id": claim.request_id, "status": "done", "ok": True}
         canonical = recovery.terminalize_gateway_request_file(

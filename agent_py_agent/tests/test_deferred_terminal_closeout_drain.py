@@ -124,39 +124,40 @@ def _stub_dispatcher(agent, paths):
 
 
 def test_deadline_still_bounds_the_closeout_and_one_lane_step_settles_it(tmp_path):
-    agent, paths, (claim,) = _claimed(tmp_path)
-    request = read_json_file(claim.path)
-    woken = threading.Event()
-    unregister = due.register_deferred_closeout_waker(paths, woken.set)
     from agent_py_agent.agent.user_space import kept_files
 
-    index = RecoveryPendingIndex(paths.root)
-    index.refresh("terminal", paths.terminal)
-    lock_db = kept_files.db_path_for_root(paths.root, "gateway") if kept_files.is_enabled(paths.root, scope="gateway") else index.path
-    try:
-        with closing(sqlite3.connect(lock_db)) as lock:
-            lock.execute("BEGIN IMMEDIATE")
-            started = time.monotonic()
-            _finish_claimed_gateway_request(
-                paths, claim.path, claim.request_id, _response(claim.request_id),
-                expected_execution_attempt_id=claim.execution_attempt_id, expected_lease_epoch=claim.lease_epoch,
-            )
-            elapsed = time.monotonic() - started
-            lock.rollback()
-    finally:
-        unregister()
-    # 2 s 收尾期限仍是上界：期限到就返回，结果留给 due 账。
-    assert elapsed < 4.0
-    assert claim.path.exists() and read_terminal_closeout(paths, request) is not None
-    assert len(_due_files(paths)) == 1 and woken.is_set()
+    # 验证旧松散布局下 RecoveryPendingIndex.path 占锁时 2 s 收尾期限仍退让给 due 账。
+    with kept_files.writable_process_scope(False):
+        agent, paths, (claim,) = _claimed(tmp_path)
+        request = read_json_file(claim.path)
+        woken = threading.Event()
+        unregister = due.register_deferred_closeout_waker(paths, woken.set)
+        index = RecoveryPendingIndex(paths.root)
+        index.refresh("terminal", paths.terminal)
+        try:
+            with closing(sqlite3.connect(index.path)) as lock:
+                lock.execute("BEGIN IMMEDIATE")
+                started = time.monotonic()
+                _finish_claimed_gateway_request(
+                    paths, claim.path, claim.request_id, _response(claim.request_id),
+                    expected_execution_attempt_id=claim.execution_attempt_id, expected_lease_epoch=claim.lease_epoch,
+                )
+                elapsed = time.monotonic() - started
+                lock.rollback()
+        finally:
+            unregister()
+        # 2 s 收尾期限仍是上界：期限到就返回，结果留给 due 账。
+        assert elapsed < 4.0
+        assert claim.path.exists() and read_terminal_closeout(paths, request) is not None
+        assert len(_due_files(paths)) == 1 and woken.is_set()
 
-    dispatcher, full_scans = _stub_dispatcher(agent, paths)
-    assert dispatcher._recovery_lane_step() == 300.0
-    assert full_scans == []
-    canonical = read_json_file(paths.terminal / claim.path.name)
-    assert canonical["terminal_response"] == _response(claim.request_id) and canonical[TERMINAL_COMMIT_TOKEN]
-    assert not claim.path.exists() and read_terminal_closeout(paths, request) is None
-    assert _due_files(paths) == []
+        dispatcher, full_scans = _stub_dispatcher(agent, paths)
+        assert dispatcher._recovery_lane_step() == 300.0
+        assert full_scans == []
+        canonical = read_json_file(paths.terminal / claim.path.name)
+        assert canonical["terminal_response"] == _response(claim.request_id) and canonical[TERMINAL_COMMIT_TOKEN]
+        assert not claim.path.exists() and read_terminal_closeout(paths, request) is None
+        assert _due_files(paths) == []
 
 
 
