@@ -430,12 +430,14 @@ def test_normal_stop_cleans_only_unlocked_stale_orphan_then_migrates(tmp_path, m
 
 
 def test_occupied_stale_lock_not_deleted_on_stop(tmp_path, monkeypatch):
+    from agent_py_agent.agent.common.json_io import _locked_file_path
+
     case = stopped_home(tmp_path, monkeypatch)
     case.configure()
     case.paths.processing.mkdir(parents=True, exist_ok=True)
     lock = _orphan(case.paths)
     cleanup = json.loads(case.paths.state.read_text())["standalone_stop"]["cleanup"]
-    with locked_json_path(lock.with_suffix("")):
+    with _locked_file_path(lock.with_suffix("")):
         with standalone_lifecycle_guard(case.paths.root) as held:
             fact = record_standalone_stop(case.context, held, cleanup)
         assert lock.exists()
@@ -748,12 +750,13 @@ def test_real_writer_evidence_inventory_is_readonly(tmp_path, monkeypatch):
         return original(path, **kwargs)
 
     monkeypatch.setattr(runtime_inventory, "RuntimeRepository", observed)
-    before = {str(path.relative_to(case.home)): path.read_bytes()
-              for path in case.home.rglob("*") if path.is_file()}
+    def disk_bytes():
+        return {str((Path(root) / name).relative_to(case.home)): (Path(root) / name).read_bytes()
+                for root, _, names in os.walk(case.home) for name in names}
+    before = disk_bytes()
     assert inventory.standalone_inventory(case.home, case.config, case.paths)
     assert calls == [runtime_db_path(case.owner.home_dir)] * 2  # 审批证据一次，责任清单一次
-    after = {str(path.relative_to(case.home)): path.read_bytes()
-             for path in case.home.rglob("*") if path.is_file()}
+    after = disk_bytes()
     assert after == before
 
 

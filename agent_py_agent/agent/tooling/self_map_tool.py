@@ -130,10 +130,21 @@ class SelfMapTool(BaseTool):
     # LLM: 先校验再读权威；错编号只列声明、不执行读源，预算不足不伪称空库；不回显异常正文。
     # 函数用途: 在授权面内返回目录，给错编号和过期游标合法恢复入口。
     def execute_scoped(self, params: dict[str, Any], context: ToolInvocationContext) -> ToolHandlerOutcome:
+        from contextlib import nullcontext
+
+        from ..user_space import kept_files
+
+        owner_home_dir = self.agent.home_paths.owner_home_dir if self.agent.home_paths is not None else None
+        probe_scope = (
+            kept_files.readonly_probe_scope(owner_home_dir, scope="user")
+            if owner_home_dir is not None
+            else nullcontext()
+        )
         try:
             _validate_query(params, self.sections)
-            read_context = SelfMapReadContext.for_call(self.agent, context)
-            payload = self._query(params, read_context)
+            with probe_scope:
+                read_context = SelfMapReadContext.for_call(self.agent, context)
+                payload = self._query(params, read_context)
         except SelfMapSectionUnknown:
             return _outcome(False, {"error": "section 编号无效，请先不带参数看总览。",
                             "valid_sections": [row.id for row in self.sections.descriptors()],

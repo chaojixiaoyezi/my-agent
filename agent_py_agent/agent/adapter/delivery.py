@@ -3109,7 +3109,7 @@ def _resolve_kept_delivery_target(spool_root: Path | None, *, create: bool = Tru
         if read_family is not None:
             if not (p_marked if read_family == "pending" else s_marked):
                 return None
-            if not kept_files.is_writable_process():
+            if read_family == "sent" or not kept_files.is_writable_process():
                 return db_root, scope, p_ref.family, s_ref.family, True
         elif not kept_files.is_writable_process():
             raise ProjectionReadUnavailableError("channel ledger families are partially migrated",
@@ -3228,7 +3228,7 @@ def _maintain_kept_spool_receipt(
             raw, cur = snap
             if cur.revision != before.revision:
                 return "identity_changed", 0, 0.0
-            if kept_files.exists(pending):
+            if kept_files.exists(pending) if _family_in_db(pending) else (pending.exists() or pending.is_symlink()):
                 return "pending_active", 0, 0.0
             oversized = cur.st_size > 64 * 1024
             if cur.st_size > read_limit:
@@ -3287,7 +3287,12 @@ def _maintain_kept_spool_receipt(
 
 
 def _maintain_spool_receipt(root, read_limit, name, cutoff, *, diagnostics=None, only_host_reasons=None, meter=None):
-    kept_target = _resolve_kept_delivery_target(Path(root), create=False, snapshot=only_host_reasons is not None)
+    kept_target = _resolve_kept_delivery_target(
+        Path(root),
+        create=False,
+        read_family="sent" if only_host_reasons is None else None,
+        snapshot=only_host_reasons is not None,
+    )
     if kept_target is not None:
         return _maintain_kept_spool_receipt(
             Path(root), kept_target, read_limit, name, cutoff,

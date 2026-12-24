@@ -29,6 +29,7 @@ from agent_py_agent.agent.memory_store import retention_scan as scan
 from agent_py_agent.agent.memory_store import retention_scan_budget as budgets
 from agent_py_agent.agent.memory_store.candidates import CandidateService
 from agent_py_agent.agent.memory_store.retention import MemoryRetentionService
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space import owner_maintenance as maintenance
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 
@@ -38,7 +39,8 @@ PROGRESS = "execution:pin_progress"
 
 @pytest.fixture(autouse=True)
 def _clean_registries():
-    yield
+    with kept_files.writable_process_scope(False):
+        yield
     with scan._PIN_BUILDS_LOCK:
         builds = [*scan._PIN_BUILDS.values(), *scan._CURRENT_PIN_BUILDS.values(), *scan._PARKED_PIN_BUILDS.values()]
         for registry in (scan._PIN_BUILDS, scan._CURRENT_PIN_BUILDS, scan._EXECUTION_PLANS, scan._PARKED_PIN_BUILDS):

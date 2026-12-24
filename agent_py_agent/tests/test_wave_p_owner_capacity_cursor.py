@@ -32,7 +32,7 @@ def _project(owner, name):
     return SimpleNamespace(
         workspace=workspace,
         owner_workspace_dir=owner.workspace_dir,
-        persistence=SimpleNamespace(run_index=index),
+        persistence=SimpleNamespace(run_index=index, open_subagent_stores=lambda: None),
     )
 
 

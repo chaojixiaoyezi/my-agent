@@ -25,7 +25,7 @@ from agent_py_agent.agent.observability.task_call_inspector import (
 )
 from agent_py_agent.agent.settings.config import load_config
 from agent_py_agent.agent.tooling.process_session_store import process_session_store_root
-from agent_py_agent.agent.user_space import directory_paging, owner_quota, storage_lanes
+from agent_py_agent.agent.user_space import directory_paging, kept_files, owner_quota, storage_lanes
 from agent_py_agent.agent.user_space import owner_maintenance as owner
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_resolver import (
@@ -187,10 +187,10 @@ def test_legacy_pack_does_not_commit_identical_progress(home, monkeypatch):
     _legacy_source(home)
     result = compact_legacy_task_calls_slice(home.owner_home_dir, now=_NOW, max_entries=1, max_ms=500)
     assert result["scanned"] == 1
-    index = home.owner_home_dir.joinpath(*pack._PACK_INDEX)
+    index = kept_files.db_path_for_root(home.owner_home_dir, "user")
     with closing(sqlite3.connect(index)) as reader:
         revision = reader.execute("PRAGMA data_version").fetchone()
-        saved = json.loads(reader.execute("SELECT value FROM progress WHERE key='legacy'").fetchone()[0])
+        saved = json.loads(reader.execute("SELECT value FROM telemetry_progress WHERE key='legacy'").fetchone()[0])
         assert not saved["directory_done"]
 
         def replay(_owner, parts, cursor, _limit):
@@ -203,7 +203,9 @@ def test_legacy_pack_does_not_commit_identical_progress(home, monkeypatch):
         ))
         assert not result["complete"]
         assert reader.execute("PRAGMA data_version").fetchone() == revision
-        assert json.loads(reader.execute("SELECT value FROM progress WHERE key='legacy'").fetchone()[0]) == saved
+        assert json.loads(
+            reader.execute("SELECT value FROM telemetry_progress WHERE key='legacy'").fetchone()[0]
+        ) == saved
 
 
 def _retained_call_ids(ledger):
@@ -509,13 +511,13 @@ def test_legal_hold_skips_completed_projection_until_legacy_packing_is_eligible(
     assert lane in state["completed"] and "thread_index" in state["pending_kinds"]
     assert state["projection_source_revisions"][lane]["supported"] is True
     assert _retained_call_ids(ledger) == {"held"}
-    assert not unlink_permissions and not index.exists()
+    assert not unlink_permissions and not pack._has_pack_index(home.owner_home_dir)
 
     unchanged = _storage_tick(home, state, held, at + 1, config=config)
     assert lane not in unchanged["completed"] and lane not in unchanged["pending_kinds"]
     assert lane not in unchanged["preservation_lanes"]["ran"]
     assert unchanged["cursors"][lane] == state["cursors"][lane]
-    assert not unlink_permissions and not index.exists()
+    assert not unlink_permissions and not pack._has_pack_index(home.owner_home_dir)
     assert unchanged["pass_started_at"] == state["pass_started_at"]
 
     home.owner_retention_json.write_text(json.dumps({**policy, "legal_hold": False}))
@@ -530,8 +532,8 @@ def test_legal_hold_skips_completed_projection_until_legacy_packing_is_eligible(
     assert resumed["cursors"][lane]["legacy_pack_verified"] is True
     assert unlink_permissions and set(unlink_permissions) == {False}
     assert source.read_bytes() == original
-    with closing(sqlite3.connect(index)) as reader:
-        assert reader.execute("SELECT task_id FROM task_calls").fetchall() == [("legacy-task",)]
+    with closing(sqlite3.connect(kept_files.db_path_for_root(home.owner_home_dir, "user"))) as reader:
+        assert reader.execute("SELECT task_id FROM telemetry_task_calls").fetchall() == [("legacy-task",)]
 
 
 def test_unchanged_process_projection_is_not_requeued_in_partial_pass(home, monkeypatch):

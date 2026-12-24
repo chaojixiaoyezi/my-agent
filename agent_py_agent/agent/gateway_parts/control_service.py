@@ -4854,9 +4854,12 @@ def build_gateway_status_snapshot(paths, scope, config, home_root, owner, confir
     """
     gaps: list[str] = []
     token = _STATUS_COVERAGE_GAPS.set(gaps)
+    person = resolve_owner_home(home_root, owner).home_dir
     try:
-        result, coverage = _build_gateway_status_snapshot(
-            paths, scope, config, home_root, owner, confirmed_request_ids)
+        with (kept_files.readonly_probe_scope(paths.root, scope="gateway"),
+              kept_files.readonly_probe_scope(person, scope="user")):
+            result, coverage = _build_gateway_status_snapshot(
+                paths, scope, config, home_root, owner, confirmed_request_ids)
     finally:
         _STATUS_COVERAGE_GAPS.reset(token)
     if coverage == "unknown":

@@ -606,11 +606,10 @@ def test_opening_and_closing_the_database_is_not_a_change(rig):
     """An empty write-ahead log comes and goes with the connections of other lanes; a commit makes it longer."""
     rig.settle("soft")
     log = rig.home / "runtime.db-wal"
-    log.write_bytes(b"")
-    assert rig.look() == ("soft", True)
-    os.utime(log)
-    assert rig.look() == ("soft", True)
-    log.unlink()
+    for _ in range(2):  # the look itself may be the last to close that database, and then the empty log is gone
+        log.write_bytes(b"")
+        assert rig.look() == ("soft", True)
+    log.unlink(missing_ok=True)
     assert rig.look() == ("soft", True)
     _logged_runtime_wake(rig)
     assert log.stat().st_size and rig.look() == ("hard", False)

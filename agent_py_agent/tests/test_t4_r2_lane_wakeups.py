@@ -36,6 +36,7 @@ from agent_py_agent.agent.gateway_parts.request_ready_index import (
 )
 from agent_py_agent.agent.io import sqlite_pool, sqlite_scope
 from agent_py_agent.agent.runtime_db import recovery_guard
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.cli import gateway_loops
 from agent_py_agent.cli.gateway_loop_backoff import IdleBackoff, LaneContinue, LaneIdle
 
@@ -140,42 +141,44 @@ def test_a_step_hint_resets_the_idle_streak_and_is_consumed_once():
 
 # T4-01：原写入在登记之后抛错，脏行已提交、对派发不可见：立即唤醒就绪索引车道再原样上抛；正常写完不额外唤醒。
 def test_a_failed_write_inside_pending_ready_change_wakes_the_ready_lane(tmp_path):
-    paths = _paths(tmp_path)
-    calls = []
-    unregister = register_ready_dirty_waker(paths.inbox, lambda: calls.append("wake"))
-    try:
-        with pending_ready_change(paths.inbox / "fine.json", _payload("fine")):
-            _write(paths.inbox / "fine.json", _payload("fine"))
-        assert calls == []
-        with pytest.raises(RuntimeError, match="torn"):
-            with pending_ready_change(paths.inbox / "torn.json", _payload("torn")):
-                _write(paths.inbox / "torn.json", _payload("torn"))
-                raise RuntimeError("torn write")
-        assert calls == ["wake"]
-    finally:
-        unregister()
+    with kept_files.writable_process_scope(False):
+        paths = _paths(tmp_path)
+        calls = []
+        unregister = register_ready_dirty_waker(paths.inbox, lambda: calls.append("wake"))
+        try:
+            with pending_ready_change(paths.inbox / "fine.json", _payload("fine")):
+                _write(paths.inbox / "fine.json", _payload("fine"))
+            assert calls == []
+            with pytest.raises(RuntimeError, match="torn"):
+                with pending_ready_change(paths.inbox / "torn.json", _payload("torn")):
+                    _write(paths.inbox / "torn.json", _payload("torn"))
+                    raise RuntimeError("torn write")
+            assert calls == ["wake"]
+        finally:
+            unregister()
 
 
 # T4-01：认领搬运先提交脏行再 rename；rename 失败（处理目录不见了）时请求仍在待派发目录里而索引行是脏的，上抛之前
 #   立即唤醒车道。搬成了不唤醒（请求已离开待派发目录，脏行隐藏它正是对的）。
 def test_a_claimed_move_that_fails_after_committing_wakes_the_ready_lane(tmp_path):
-    paths = _paths(tmp_path)
-    calls = []
-    unregister = register_ready_dirty_waker(paths.inbox, lambda: calls.append("wake"))
-    try:
-        for name in ("moved", "stuck"):
-            with pending_ready_change(paths.inbox / f"{name}.json", _payload(name)):
-                _write(paths.inbox / f"{name}.json", _payload(name))
-        move_pending_request(paths.inbox / "moved.json", paths.processing / "moved.json")
-        assert (paths.processing / "moved.json").is_file() and calls == []
-        (paths.processing / "moved.json").unlink()
-        paths.processing.rmdir()
-        with pytest.raises(FileNotFoundError):
-            move_pending_request(paths.inbox / "stuck.json", paths.processing / "stuck.json")
-        assert (paths.inbox / "stuck.json").is_file()
-        assert calls == ["wake"]
-    finally:
-        unregister()
+    with kept_files.writable_process_scope(False):
+        paths = _paths(tmp_path)
+        calls = []
+        unregister = register_ready_dirty_waker(paths.inbox, lambda: calls.append("wake"))
+        try:
+            for name in ("moved", "stuck"):
+                with pending_ready_change(paths.inbox / f"{name}.json", _payload(name)):
+                    _write(paths.inbox / f"{name}.json", _payload(name))
+            move_pending_request(paths.inbox / "moved.json", paths.processing / "moved.json")
+            assert (paths.processing / "moved.json").is_file() and calls == []
+            (paths.processing / "moved.json").unlink()
+            paths.processing.rmdir()
+            with pytest.raises(FileNotFoundError):
+                move_pending_request(paths.inbox / "stuck.json", paths.processing / "stuck.json")
+            assert (paths.inbox / "stuck.json").is_file()
+            assert calls == ["wake"]
+        finally:
+            unregister()
 
 
 # T4-15：绑定了事件中心的对账车道（等待走 hub("input") 信号）在空载退避中，本进程写回执的写前登记仍立即唤醒它；

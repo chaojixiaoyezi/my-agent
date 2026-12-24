@@ -30,7 +30,13 @@ def test_cold_missing_corrupt_and_legacy_reads_do_not_migrate_or_create(tmp_path
             reader.known_ids(["anything"])
         assert (inventory(directory) if directory.exists() else None) == before
 
-    assert_unavailable(tmp_path / "missing")
+    missing = tmp_path / "missing"
+    assert SubagentRunIndex(missing, read_only=True).known_ids(["anything"]) == set()
+    assert not missing.exists()
+    unindexed = tmp_path / "unindexed"
+    (unindexed / "run-1").mkdir(parents=True, mode=0o700)
+    unindexed.chmod(0o700)
+    assert_unavailable(unindexed)
     for kind in ("corrupt", "legacy"):
         directory = tmp_path / kind
         directory.mkdir(mode=0o700)
@@ -164,14 +170,17 @@ def test_two_writable_wrappers_deduplicate_background_recovery_for_same_project(
 
 
 def test_cold_service_without_owner_writer_does_not_start_maintenance(tmp_path):
-    (tmp_path / "owned").mkdir(mode=0o700)
-    service = SubAgentPersistenceService(SimpleNamespace(workspace=tmp_path / "owned"))
+    owned = tmp_path / "owned"
+    (owned / "run-1").mkdir(parents=True, mode=0o700)
+    owned.chmod(0o700)
+    before = inventory(owned)
+    service = SubAgentPersistenceService(SimpleNamespace(workspace=owned))
     report = service.list_runs_for_root_report("scope")
     assert report.coverage == "unknown"
     assert report.load_errors[0]["error_code"] == "SUBAGENT_RUN_INDEX_UNAVAILABLE"
     assert report.load_errors[0]["effect_outcome"] == "not_started"
     assert service._run_index_maintenance_thread is None
-    assert list((tmp_path / "owned").iterdir()) == []
+    assert inventory(owned) == before
 
 
 def test_incomplete_wal_is_unavailable_without_recreating_missing_shm(tmp_path):

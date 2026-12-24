@@ -958,6 +958,14 @@ print(json.dumps({"busy_threads": len(workers), "register_calls": len(register_c
 # --- W1 #53-4 回归片段；仅使用临时Gateway与真实JSON协议，不证明生产负载数字。 ---
 
 
+@pytest.fixture
+def _legacy_disk_receipts():
+    from agent_py_agent.agent.user_space import kept_files
+
+    with kept_files.writable_process_scope(False):
+        yield
+
+
 def receipt_seed(paths, key='input-a', state='consumed', updated_at=1):
     prepared = {'id': key, 'kind': 'ask', 'goal': 'bounded input',
                 'metadata': {'client_input_digest': 'digest-' + key}}
@@ -984,6 +992,7 @@ def receipt_drain(paths, directory, **kwargs):
     pytest.fail('retention failed to make cross-slice progress')
 
 
+@pytest.mark.usefixtures('_legacy_disk_receipts')
 def test_poison_receipt_quarantined_once(tmp_path, caplog):
     paths = receipt_paths(tmp_path / 'gateway')
     path = paths.root / 'input_receipts' / 'broken.json'
@@ -1011,6 +1020,7 @@ def test_poison_receipt_quarantined_once(tmp_path, caplog):
 
 
 @pytest.mark.parametrize('error', [OSError('temporary'), BlockingIOError('busy'), PermissionError('temporarily denied')])
+@pytest.mark.usefixtures('_legacy_disk_receipts')
 def test_receipt_transient_io_never_quarantines(tmp_path, monkeypatch, error):
     paths = receipt_paths(tmp_path / 'gateway')
     row = receipt_seed(paths)
@@ -1099,6 +1109,7 @@ def test_unchanged_dir_skips_scan_and_pending_retries(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('directory', ['input_receipts', 'client_outbox'])
+@pytest.mark.usefixtures('_legacy_disk_receipts')
 def test_retention_moves_only_terminal_old_entries(tmp_path, directory):
     paths = receipt_paths(tmp_path / 'gateway')
     if directory == 'input_receipts':
@@ -1131,6 +1142,7 @@ def test_retention_moves_only_terminal_old_entries(tmp_path, directory):
         assert not created and reused == row
 
 
+@pytest.mark.usefixtures('_legacy_disk_receipts')
 def test_receipt_retention_byte_budget_active_file_and_symlink(tmp_path):
     paths = receipt_paths(tmp_path / 'gateway')
     receipt_seed(paths, 'old')
@@ -1148,6 +1160,7 @@ def test_receipt_retention_byte_budget_active_file_and_symlink(tmp_path):
         receipt_retention.archive_terminal_slice(paths, directory='control_operations', before=100)
 
 
+@pytest.mark.usefixtures('_legacy_disk_receipts')
 def test_receipt_retention_publish_failure_keeps_original(tmp_path, monkeypatch):
     paths = receipt_paths(tmp_path / 'gateway')
     row = receipt_seed(paths)
@@ -1211,6 +1224,7 @@ def test_receipt_process_list_preserves_order_and_reports_budget(tmp_path, monke
     assert not records and errors
 
 
+@pytest.mark.usefixtures('_legacy_disk_receipts')
 def test_receipt_maintenance_safe_gates_and_cross_slice_progress(tmp_path):
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home as receipt_home
     from agent_py_agent.agent.user_space.owner_maintenance import (
@@ -1277,6 +1291,7 @@ def test_receipt_persisted_terminal_unknown_failure_is_quarantined(tmp_path, mon
     assert sum('GATEWAY_INPUT_RECEIPT_QUARANTINED' in row.message for row in caplog.records) == 1
 
 
+@pytest.mark.usefixtures('_legacy_disk_receipts')
 def test_receipt_json_report_io_failure_does_not_become_poison(tmp_path, monkeypatch):
     from types import SimpleNamespace as ReceiptNamespace
     paths = receipt_paths(tmp_path / 'gateway')
@@ -1344,6 +1359,7 @@ def rework_prepare(paths, row, prepare=None):
 
 
 @pytest.mark.parametrize('legacy_without_marker', [False, True])
+@pytest.mark.usefixtures('_legacy_disk_receipts')
 def test_rework_missing_index_never_reprepares_consumed_input(tmp_path, legacy_without_marker):
     paths = rework_paths(tmp_path / 'gateway')
     row = rework_seed(paths)
@@ -1386,6 +1402,7 @@ def test_rework_writer_rebuilds_lost_index_from_cold_copies(tmp_path, monkeypatc
     assert not second.exists() and (paths.root / 'archive/client_outbox/197001/second.json').read_bytes() == before
 
 
+@pytest.mark.usefixtures('_legacy_disk_receipts')
 def test_rework_input_copy_retains_original_and_original_prepare_identity(tmp_path):
     paths = rework_paths(tmp_path / 'gateway')
     row = rework_seed(paths)
@@ -1404,6 +1421,7 @@ def test_rework_input_copy_retains_original_and_original_prepare_identity(tmp_pa
             guidance_dedupe_key=row.guidance_dedupe_key, prepared_request=row.prepared_request)
 
 
+@pytest.mark.usefixtures('_legacy_disk_receipts')
 def test_rework_production_maintenance_retains_input_but_archives_empty_outbox(tmp_path):
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
     from agent_py_agent.agent.user_space.owner_maintenance import (
@@ -1436,6 +1454,7 @@ def test_rework_production_maintenance_retains_input_but_archives_empty_outbox(t
     assert (paths.root / 'archive/client_outbox/197001/empty.json').exists()
 
 
+@pytest.mark.usefixtures('_legacy_disk_receipts')
 def test_rework_cold_read_disappearing_between_lookup_and_read_is_not_fresh(tmp_path, monkeypatch):
     paths = rework_paths(tmp_path / 'gateway')
     row = rework_seed(paths)
@@ -1527,6 +1546,7 @@ def test_rework_publish_failure_never_deletes_source(tmp_path, monkeypatch, stag
     assert rework_retention.lookup_runtime_file(paths, 'client_outbox', path.name) == cold
 
 
+@pytest.mark.usefixtures('_legacy_disk_receipts')
 def test_rework_repeated_input_copy_is_idempotent_and_budgeted(tmp_path):
     paths = rework_paths(tmp_path / 'gateway')
     row = rework_seed(paths)
