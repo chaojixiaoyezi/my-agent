@@ -1376,8 +1376,16 @@ def try_locked_file_transition(path: Path, *, category=None, create: bool = True
         file_acquired = time.monotonic_ns() if file_started is not None else None
         note_acquired(level, id(handle.lock), try_acquire=True)
         tracked = True
-        with _held_gateway_lock():
-            yield True
+        turn = _TURN_LOCK.get()
+        marked_disk_lock = bool(turn is not None and turn.transition == path and turn.owner_thread == threading.get_ident())
+        if marked_disk_lock:
+            turn.holds_disk_lock = True
+        try:
+            with _held_gateway_lock():
+                yield True
+        finally:
+            if marked_disk_lock:
+                turn.holds_disk_lock = False
     finally:
         try:
             try:
@@ -1413,6 +1421,7 @@ class _TurnLockScope:
     transition: Path
     owner_thread: int
     retired_pending: bool = False
+    holds_disk_lock: bool = False
 
 
 @dataclass(slots=True)
@@ -1667,7 +1676,7 @@ def retire_gateway_turn_transition(paths: GatewayPaths, request_id: str) -> bool
         return False
     if not row or not gateway_terminal_references_drained(paths, request_id, row):
         return False
-    if _kept_files().is_enabled(paths.root, scope="gateway"):
+    if _kept_files().is_enabled(paths.root, scope="gateway") and not turn.holds_disk_lock:
         return _unlink_legacy_turn_sidecar_if_present(paths, turn.transition)
     turn.retired_pending = True
     return True
@@ -1815,7 +1824,15 @@ def _locked_file_path(path: Path, level=None):
     try:
         handle = _acquire_verified_lock(path)
         acquired = time.monotonic_ns() if started is not None else None
-        yield
+        turn = _TURN_LOCK.get()
+        marked_disk_lock = bool(turn is not None and turn.transition == path and turn.owner_thread == threading.get_ident())
+        if marked_disk_lock:
+            turn.holds_disk_lock = True
+        try:
+            yield
+        finally:
+            if marked_disk_lock:
+                turn.holds_disk_lock = False
     finally:
         try:
             if handle is not None:
