@@ -9,6 +9,7 @@ import inspect
 import json
 import math
 import sqlite3
+import stat
 import time
 from collections.abc import Mapping
 from dataclasses import replace

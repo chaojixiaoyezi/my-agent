@@ -13,7 +13,6 @@ from agent_py_agent.agent.local_storage import (
 )
 from agent_py_agent.agent.local_storage import short_body_inventory as inventory
 from agent_py_agent.agent.owner_activity_index import (
-    ActivityMergeConflict,
     OwnerActivityIndex,
     export_owner_activity_to_legacy,
 )
@@ -113,9 +112,7 @@ def test_activity_keeps_source_for_two_observations_at_the_same_revision(tmp_pat
     legacy, live = OwnerActivityIndex(legacy_path), OwnerActivityIndex(gateway_path)
     legacy.note_facts(owner, True, False, revision=9)
     live.note_facts(owner, False, True, revision=9)
-    with pytest.raises(ActivityMergeConflict) as caught:
-        OwnerActivityIndex(gateway_path, legacy_path=legacy_path)
-    assert caught.value.reasons == {"facts_equal_revision": 1}
+    OwnerActivityIndex(gateway_path, legacy_path=legacy_path)  # 分不出新旧：启动照常，两份都不动
     assert legacy.row(owner)["hard_facts"] == 1 and live.row(owner)["hard_facts"] == 0
 
 

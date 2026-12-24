@@ -2994,7 +2994,7 @@ class SessionListIndex:
             try:
                 with readonly_sqlite_connection(
                     kept_files.db_path_for_root(t.owner_root, "user"), blocking=False,
-                    deadline=deadline, stable_wal_snapshot=True,
+                    deadline=deadline, stable_wal_snapshot=True, require_private_directory=False,
                 ) as conn:
                     conn.row_factory = sqlite3.Row
                     conn.execute("BEGIN")

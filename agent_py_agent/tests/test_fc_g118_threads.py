@@ -260,11 +260,11 @@ def test_turn_commit_and_call_budget_and_atomic_binding_transaction(
             from contextlib import contextmanager
 
             @contextmanager
-            def counting_tx(root: Path, *, scope: str = "gateway", durable: bool = False):
+            def counting_tx(root: Path, *, scope: str = "gateway", durable: bool = False, wait_ms: int | None = None):
                 nonlocal commits
                 db_key = str(kept_files.db_path_for_root(Path(root), scope))  # type: ignore[arg-type]
                 outermost = kept_files._LOCAL.txn_depth.get(db_key, 0) == 0
-                with orig_tx(root, scope=scope, durable=durable) as conn:  # type: ignore[arg-type]
+                with orig_tx(root, scope=scope, durable=durable, wait_ms=wait_ms) as conn:  # type: ignore[arg-type]
                     yield conn
                 if outermost:
                     commits += 1

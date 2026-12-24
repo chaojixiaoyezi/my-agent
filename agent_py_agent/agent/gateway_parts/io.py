@@ -20,7 +20,6 @@ import math
 import os
 import sqlite3
 import stat
-import sys
 import threading
 import time
 import uuid
@@ -120,7 +119,6 @@ def list_gateway_json_files(directory: Path) -> list[Path]:
     return sorted(directory.glob("*.json"))
 
 
-_O_DIRECTORY = int(os.__dict__.get("O_DIRECTORY", 0))
 _O_NOFOLLOW = int(os.__dict__.get("O_NOFOLLOW", 0))
 _O_NONBLOCK = int(os.__dict__.get("O_NONBLOCK", 0))
 _O_CLOEXEC = int(os.__dict__.get("O_CLOEXEC", 0))
@@ -2372,8 +2370,6 @@ class GatewayQueueCensus:
         self.rows = self.scan = self.stamp = self.scan_stamp = None
         self.hints = OrderedDict()
         self.audit_at = 0.0
-        self._held_fds: list[int | None] = [None, None]
-        self._held_reals: list[bytes | None] = [None, None]
 
     def note(self, request_id):
         if (not isinstance(request_id, str) or not request_id or "/" in request_id
@@ -2384,47 +2380,10 @@ class GatewayQueueCensus:
         else:
             self.audit_at = 0.0
 
-    def _close_held_dirs(self):
-        for idx, descriptor in enumerate(self._held_fds):
-            if descriptor is not None:
-                self._held_fds[idx] = None
-                self._held_reals[idx] = None
-                try:
-                    os.close(descriptor)
-                except OSError as exc:
-                    if exc.errno != errno.EBADF:
-                        raise
-
     def close(self):
         if self.scan is not None:
             self.scan.close()
             self.scan = None
-        self._close_held_dirs()
-
-    def _directory_stat_info(self, index: int, directory: Path) -> os.stat_result:
-        if sys.platform == "linux" and nofollow_fs._can_hold_directories():
-            descriptor = self._held_fds[index]
-            expected_real = self._held_reals[index]
-            if descriptor is not None and expected_real is not None:
-                info = os.fstat(descriptor)
-                if info.st_nlink > 0 and directory_real_path(descriptor) == expected_real:
-                    return info
-                self._held_fds[index] = None
-                self._held_reals[index] = None
-                os.close(descriptor)
-            try:
-                opened = os.open(directory, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
-            except OSError:  # absent: missing or non-regular directory falls back to directory.stat() error reporting
-                opened = -1
-            if opened >= 0:
-                real = directory_real_path(opened)
-                info = os.fstat(opened)
-                if real is not None and stat.S_ISDIR(info.st_mode) and info.st_nlink > 0:
-                    self._held_fds[index] = opened
-                    self._held_reals[index] = real
-                    return info
-                os.close(opened)
-        return directory.stat()
 
     def _entries(self):
         rows = (_QueueDirectory(), _QueueDirectory())
@@ -2442,7 +2401,7 @@ class GatewayQueueCensus:
     def _stamp(self):
         return tuple(
             (s.st_dev, s.st_ino, s.st_mtime_ns, s.st_ctime_ns)
-            for s in (self._directory_stat_info(idx, directory) for idx, directory in enumerate(self.directories))
+            for s in (directory.stat() for directory in self.directories)
         )
 
     @staticmethod

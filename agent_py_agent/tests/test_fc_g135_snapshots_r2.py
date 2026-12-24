@@ -50,7 +50,7 @@ def test_compact_preserves_goal_next_actions_and_desired_outputs_without_disk_di
         req_dir = owner_root / "memory_archive" / "runtime_facts" / req_id
         assert not req_dir.exists()
         task_path = req_dir / "task.json"
-        state = read_scoped_task_state(task_path, Path(home.owner_workspace_dir))
+        state = read_scoped_task_state(task_path, owner_root)
         assert state["goal"] == "Finish g135 snapshot migration cleanly"
         assert state["next_actions"] == ["verify static gate", "publish report"]
         assert state["delivery_contract"]["desired_outputs"] == ["reports/129a-fc-snapshots-r2.md"]

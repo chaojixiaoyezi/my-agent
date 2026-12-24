@@ -124,7 +124,7 @@ def test_bad_archive_does_not_hide_healthy_thread_or_retire_originals(usage):
     from agent_py_agent.agent.conversation.store_usage import _thread_model_usage_event
     from agent_py_agent.agent.conversation.usage_index import serialize_usage_event_line
 
-    store, _ = usage
+    store, owner = usage
     for thread in ("good", "damaged"):
         store._path(thread).write_bytes(serialize_usage_event_line(_thread_model_usage_event(request(thread, 1))))
     archive = store._directory / "archive" / "damaged"
@@ -139,6 +139,7 @@ def test_bad_archive_does_not_hide_healthy_thread_or_retire_originals(usage):
     assert store._path("damaged").exists()
     assert not store._path("good").exists()
     manifest.write_bytes(b'{"schema":"thread_ledger_segments.v1","coverage":"complete","segments":[]}')
+    kept_files.close_connections(owner, scope="user")  # 等于重启：接不成的那一段下次启动再看
     assert store.summary("damaged")["event_count"] == 1
     assert store.prepare_window_sources()["coverage"] == "complete"
 

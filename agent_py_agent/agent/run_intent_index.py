@@ -84,7 +84,7 @@ def _adopt_locator(owner_root: Path, path: Path, limit: int, *, for_write: bool)
     name = _LOCATOR_MARKER_FAMILY.name
     found = os.path.lexists(path)
     if found:
-        kept_files._CHECKED_LEGACY_FAMILIES.discard(kept_files._family_cache_key(owner_root, _LOCATOR_MARKER_FAMILY))
+        kept_files.look_again(owner_root, name)
 
     def install(conn, _first, older):
         if not found:

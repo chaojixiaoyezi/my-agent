@@ -38,6 +38,7 @@ from ..io.sqlite_scope import (
     sqlite_connection_factory,
 )
 from ..runtime_db.recovery_guard import (
+    RUNTIME_PARKED_TAG,
     RuntimeDatabaseDeferred,
     runtime_db_corruption_recovery_pending,
 )
@@ -528,7 +529,7 @@ def _peek_scoped_conv_db_version(owner_root: Path, scope) -> tuple[object, int] 
     if active is not None:
         return _physical_conn_version(active)
     abs_path = Path(os.path.abspath(db_path))
-    key = _GuardedKey(scope.pid, scope.thread_id, abs_path, False, None, None)
+    key = _GuardedKey(scope.pid, scope.thread_id, abs_path, False, RUNTIME_PARKED_TAG, None)
     entry = scope.entries.get(key)
     if (
         entry is None
@@ -860,7 +861,7 @@ class _ConversationOlderFiles(kept_files.OlderFiles):
         except FileNotFoundError:  # absent: old ledger was removed before it could be opened
             return None
         if initial != snapshots[path]:
-            raise ObservationIndexIncomplete("legacy_source_changed_during_read count=1; source retained")
+            raise _ObservationReadSnapshotChanged("legacy source changed while it was read")
         self._files[path] = snapshots[path]
         return body
 
@@ -874,20 +875,9 @@ class _ConversationOlderFiles(kept_files.OlderFiles):
     def found(self) -> bool:
         return bool(self._files or self._databases)
 
-    def finish(self) -> None:
-        retained = 0
-        # 通用 retire 对整组只返回真假。逐个交给它做相同的版本核对和退休，直接得到实际保留数。
-        for field in ("_files", "_databases"):
-            for path, version in getattr(self, field).items():
-                item = kept_files.OlderFiles()
-                getattr(item, field)[path] = version
-                if not item.retire():
-                    retained += 1
-        if retained:
-            raise ObservationIndexIncomplete(f"legacy_source_changed count={retained}; newer sources retained")
 
-
-def _store_legacy_error(conn, scope, name, offset, text, raw, incomplete):
+def _store_legacy_error(conn, scope, name, offset, text, raw) -> tuple[int, int]:
+    """留下旧账里读不懂的一行；同一处已经留过别的内容时以库里的为准。返回（新留下几行，对不上几行）。"""
     stored = conn.execute(
         "INSERT OR IGNORE INTO conversation_guidance_errors"
         "(conv_scope,queue_name,byte_offset,error_text,raw_bytes) VALUES (?,?,?,?,?)",
@@ -898,9 +888,8 @@ def _store_legacy_error(conn, scope, name, offset, text, raw, incomplete):
             "SELECT raw_bytes FROM conversation_guidance_errors WHERE conv_scope=? AND queue_name=? AND byte_offset=?",
             (scope, name, offset),
         ).fetchone()
-        if previous is None or previous[0] != raw:
-            raise incomplete(f"legacy_error_evidence_conflict count=1: {name}:{offset}; source retained")
-    return stored.rowcount
+        return 0, int(previous is None or previous[0] != raw)
+    return stored.rowcount, 0
 
 
 def _older_lines(body: bytes):
@@ -1003,7 +992,8 @@ class ObservationIndex:
         found.sort(key=lambda p: p.name)
         return found
 
-    def _recover_legacy_observation_segments(self):
+    def _unfinished_legacy_segments(self, reading) -> set[str]:
+        """旧的分段归档停在半路的先收尾；收不了尾的那几段对话这次不接，原件留着。"""
         from .thread_ledger_segments import read_manifest, read_manifest_header, recover_pending
 
         root = self.storage.observations_dir
@@ -1011,42 +1001,36 @@ class ObservationIndex:
             with os.scandir(root / "archive") as archive:
                 threads = sorted(entry.name for entry in archive if entry.is_dir(follow_symlinks=False))
         except FileNotFoundError:  # absent: this owner has no archived observation threads
-            return
+            return set()
+        unfinished = set(threads)
         for thread in threads:
             directory = root / "archive" / thread
-            header = read_manifest_header(directory)
-            if header is not None and header["pending"] is None and header["coverage"] == "complete":
-                continue
-            path = root / f"{thread}.jsonl"
-            try:
-                with locked_json_path(path):
-                    recover_pending(path)
-                    manifest = read_manifest(directory)
+            with reading.one_source(directory):
+                header = read_manifest_header(directory)
+                if header is None or header["pending"] is not None or header["coverage"] != "complete":
+                    path = root / f"{thread}.jsonl"
+                    with locked_json_path(path):
+                        recover_pending(path)
+                        manifest = read_manifest(directory)
                     if manifest.get("pending") is not None or manifest.get("coverage") != "complete":
-                        raise ObservationIndexIncomplete(f"legacy_observation_segment_incomplete count=1: {thread}")
-            except (OSError, DataCorruptionError) as exc:
-                raise ObservationIndexIncomplete(
-                    f"legacy_observation_segment_incomplete count=1: {thread}: {type(exc).__name__}: {exc}"
-                ) from exc
+                        raise ObservationIndexIncomplete("legacy observation segment is incomplete")
+                unfinished.discard(thread)
+        return unfinished
 
-    def _read_legacy_observations(self, paths, older):
+    def _read_legacy_observations(self, path, older):
         rows = []
-        for path in paths:
-            body = older.read(path)
-            if body is None:
-                continue
-            for offset, raw in _older_lines(body):
-                try:
-                    payload = json.loads(raw.decode("utf-8"))
-                    if not isinstance(payload, dict):
-                        raise ValueError("observation row must be an object")
-                    event = ObservationEvent.from_dict(payload)
-                    if not event.observation_id:
-                        raise ValueError("observation_id is required")
-                except (UnicodeDecodeError, ValueError, TypeError, KeyError):
-                    rows.append((path.stem, offset, raw, None))
-                else:
-                    rows.append((path.stem, offset, None, event))
+        for offset, raw in _older_lines(older.read(path) or b""):
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+                if not isinstance(payload, dict):
+                    raise ValueError("observation row must be an object")
+                event = ObservationEvent.from_dict(payload)
+                if not event.observation_id:
+                    raise ValueError("observation_id is required")
+            except (UnicodeDecodeError, ValueError, TypeError, KeyError):
+                rows.append((path.stem, offset, raw, None))
+            else:
+                rows.append((path.stem, offset, None, event))
         return rows
 
     def _import_legacy_obs_in_tx(
@@ -1057,10 +1041,12 @@ class ObservationIndex:
         obs_files,
         *,
         ack_errors: list[tuple[str, int, str, bytes]] = (),
-    ) -> int:
-        changed = 0
+    ) -> tuple[int, int]:
+        """旧记录搬进库，已经在库里的行不动。返回（搬了几行，和库里对不上几行）。"""
+        changed = conflicts = 0
         for qname, boffset, etext, rbytes in ack_errors:
-            changed += _store_legacy_error(conn, conv_scope, qname, boffset, etext, rbytes, ObservationIndexIncomplete)
+            stored, differs = _store_legacy_error(conn, conv_scope, qname, boffset, etext, rbytes)
+            changed, conflicts = changed + stored, conflicts + differs
         for oid, ts in ack_pairs:
             conn.execute(
                 """INSERT INTO conversation_observation_acks(conv_scope, observation_id, handled_at)
@@ -1094,8 +1080,8 @@ class ObservationIndex:
                         (conv_scope, corrupt_id, thread_fallback, sqlite3.Binary(raw)),
                     )
                     changed += 1
-                elif present[0] != 1 or present[1] != raw:
-                    raise ObservationIndexIncomplete("legacy_observation_bad_row_conflict count=1; source retained")
+                else:
+                    conflicts += present[0] != 1 or present[1] != raw
                 continue
             ack_row = conn.execute(
                 "SELECT handled_at FROM conversation_observation_acks WHERE conv_scope=? AND observation_id=?",
@@ -1141,12 +1127,10 @@ class ObservationIndex:
                 )
                 changed += 1
             else:
-                if present[0]:
-                    raise ObservationIndexIncomplete("legacy_observation_identity_conflict count=1; source retained")
-                previous = ObservationEvent.from_dict(json.loads(present[1]))
-                if replace(previous, handled_at=0.).to_dict() != replace(event, handled_at=0.).to_dict():
-                    raise ObservationIndexIncomplete("legacy_observation_content_conflict count=1; source retained")
-        return changed
+                conflicts += present[0] != 0 or (
+                    replace(ObservationEvent.from_dict(json.loads(present[1])), handled_at=0.).to_dict()
+                    != replace(event, handled_at=0.).to_dict())
+        return changed, conflicts
 
     def switch_obs_to_runtime_db(self) -> dict[str, int]:
         if self._obs_db_scope is None:
@@ -1157,25 +1141,35 @@ class ObservationIndex:
         owner_root, conv_scope = self._obs_db_scope
         marker = observations_table_marker(conv_scope)
         imported = 0
-        prepared: tuple
+        prepared: list = []
+        index = _ConversationOlderFiles()
 
+        # 确认账一份、每段对话一份，各接各的：一份坏了，别的照常。
         def found():
-            nonlocal prepared
-            sources = _ConversationOlderFiles()
-            self._recover_legacy_observation_segments()
-            obs_files = self._collect_legacy_obs_files()
-            ack_pairs, ack_errors = self._collect_legacy_obs_acks(sources)
-            rows = self._read_legacy_observations(obs_files, sources)
-            if _identity(self.path) is not None:
-                sources.drop_database(self.path)
-            prepared = sources, ack_pairs, ack_errors, rows
-            return sources.found
+            reading = kept_files.OlderFiles()
+            with reading.one_source(self.journal_path):
+                acks = _ConversationOlderFiles()
+                pairs, errors = self._collect_legacy_obs_acks(acks)
+                prepared.append((self.journal_path, acks, pairs, [], errors))
+            unfinished = self._unfinished_legacy_segments(reading)
+            for path in self._collect_legacy_obs_files():
+                if path.stem in unfinished:
+                    continue
+                with reading.one_source(path):
+                    source = _ConversationOlderFiles()
+                    prepared.append((path, source, [], self._read_legacy_observations(path, source), []))
+            if os.path.lexists(self.path):
+                index.drop_database(self.path)
+            return index.found or any(source.found for _path, source, *_rows in prepared)
 
         def install(conn, _first, older):
             nonlocal imported
-            sources, ack_pairs, ack_errors, rows = prepared
-            imported = self._import_legacy_obs_in_tx(conn, conv_scope, ack_pairs, rows, ack_errors=ack_errors)
-            older.afterwards(sources.finish)
+            for path, source, pairs, rows, errors in prepared:
+                with older.one_source(path, conn):
+                    changed, conflicts = self._import_legacy_obs_in_tx(conn, conv_scope, pairs, rows, ack_errors=errors)
+                    imported += changed
+                    older.settle(source, path, conflicts)
+            older.also(index)
             older.afterwards(lambda: note_conv_db_mutation(owner_root, conv_scope))
 
         active = adopt_conversation_tables(owner_root, marker, found=found, install=install, deadline=deadline)

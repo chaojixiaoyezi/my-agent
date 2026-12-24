@@ -50,7 +50,6 @@ def _update_thread_file_atomic(
         ThreadStore,
         _drop_cached_thread,
         _owner_kept_tx,
-        _thread_index_keys_preserved,
         flush_staged_thread_path,
     )
     from .thread_read_index import publish_thread

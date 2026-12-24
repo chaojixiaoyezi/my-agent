@@ -905,9 +905,9 @@ def delete_thread(handler, params, *, operation_id=None, commit=None):
     archive = (*hot_parts[:-1], "archive", hot.stem)
 
     with locked_json_path(hot), locked_json_path(metadata), ExitStack() as locks:
-        from ..user_space import kept_files
         from ..conversation.store_threads import _drop_thread_overlay
         from ..conversation.thread_read_index import publish_thread
+        from ..user_space import kept_files
 
         metadata_is_kept = kept_files.active_ref(metadata) is not None
         try:

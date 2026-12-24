@@ -262,7 +262,7 @@ def _adopt_wake_locator(storage, owner_root, root_key, *, blocking, populate=Non
     base, guard = storage.wake_task_index_path, storage.wake_task_index_lock_path
     old_index, old_guard = os.path.lexists(base), os.path.lexists(guard)
     if old_index or old_guard:
-        kept._CHECKED_LEGACY_FAMILIES.discard(f"user:{owner_root}:{name}")
+        kept.look_again(owner_root, name)
 
     def install(conn, first, older):
         if first and populate is not None:

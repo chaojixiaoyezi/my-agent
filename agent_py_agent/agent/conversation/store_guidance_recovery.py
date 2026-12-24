@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any
 
 from ..gateway_parts.io import (
-    locked_file_transition,
     read_json_file_report,
     write_json_file_atomic,
 )

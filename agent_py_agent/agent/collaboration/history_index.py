@@ -687,7 +687,7 @@ class CollaborationHistoryIndex:
                 db.execute("INSERT INTO case_errors VALUES (?,?)", (case.case_id, _encode(errors)))
             db.execute("INSERT OR REPLACE INTO case_files VALUES (?,?)", (case.case_id, signature))
             db.execute("DELETE FROM case_tick_checks WHERE case_id=?", (case.case_id,))
-            db.execute("DELETE FROM dirty WHERE case_id=?", (case_id := case.case_id,))
+            db.execute("DELETE FROM dirty WHERE case_id=?", (case.case_id,))
 
     # LLM: 首写尚未发表需耐久 published=0 且 canonical 缺失共同证明；旧已发表缺失一直保持未知。
     # 函数用途: 精确清除没有产生任何 case 的失败首写占位。

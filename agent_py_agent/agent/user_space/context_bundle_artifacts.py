@@ -15,7 +15,6 @@ from ..common.json_io import (
 from ..memory_archive.compact_tool_output_refs import tool_output_source_refs
 from . import kept_files
 from .run_workspace import _identity_values
-from .turn_file_source import LooseFirstTurnFile
 
 
 @dataclass(frozen=True)

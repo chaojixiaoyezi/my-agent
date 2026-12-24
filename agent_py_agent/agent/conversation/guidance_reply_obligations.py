@@ -9,7 +9,6 @@ from .observation_index import (
     guidance_table_marker,
     is_conv_table_marked,
     note_conv_db_mutation,
-    observations_table_marker,
     query_conv_turn_flags,
     resolve_conv_db_scope,
 )

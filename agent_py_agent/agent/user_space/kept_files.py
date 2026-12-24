@@ -28,15 +28,16 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
-from ..common.nofollow_fs import ensure_private_dir
+from ..common.nofollow_fs import NoFollowPathError, ensure_private_dir
 from ..io.projection_read_error import ProjectionReadUnavailableError
-from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
+from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, sqlite_error_details
 from ..io.sqlite_pool import open_budgeted_sqlite
 from ..io.sqlite_scope import SQLiteCommitDurability, sqlite_commit_durability
 from ..runtime_db.recovery_guard import (
     classify_sqlite_operational_error,
     sqlite_attempt_busy_timeout,
 )
+from ..runtime_errors import DataCorruptionError
 from .kept_file_families import (
     FAMILIES,
     KeptDirRef,
@@ -2286,6 +2287,9 @@ def _scan_family_legacy_files(root: Path, family: KeptFileFamily) -> list[tuple[
                 )
         except FileNotFoundError:  # absent: legacy family directory removed concurrently
             continue
+        except (PermissionError, NotADirectoryError) as exc:  # keep: 读不了的旧目录只影响它自己，别的照常接
+            hold_older(directory, exc)
+            continue
         for name in names:
             key = "/".join((*wilds, name)) if wilds else name
             found.append((key, directory / name))
@@ -2295,10 +2299,39 @@ def _scan_family_legacy_files(root: Path, family: KeptFileFamily) -> list[tuple[
 def _read_legacy_records(items: list[tuple[str, Path]], older: OlderFiles) -> list[tuple[str, bytes, int]]:
     records: list[tuple[str, bytes, int]] = []
     for key, file_path in items:
-        body = older.read(file_path)
-        if body is not None:
-            records.append((key, body, older.mtime_ns(file_path)))
+        with older.one_source(file_path):
+            body = older.read(file_path)
+            if body is not None:
+                records.append((key, body, older.mtime_ns(file_path)))
     return records
+
+
+#: 旧内容读不懂、前后对不上、没有权限读时会抛的错。读盘出错、空间不足不在内，那些过会儿再接就好。
+OLDER_CONTENT_ERRORS = (
+    ValueError, KeyError, TypeError, DataCorruptionError, sqlite3.DatabaseError,
+    PermissionError, NotADirectoryError, IsADirectoryError, FileExistsError, NoFollowPathError,
+)
+#: SQLite 的这几种主码说的是库本身：表结构对不上、内容损坏、违反约束、类型不符、不是数据库。忙、满、读盘出错不在内。
+_OLDER_DATABASE_FAULTS = frozenset((
+    sqlite3.SQLITE_ERROR, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_CONSTRAINT, sqlite3.SQLITE_MISMATCH, sqlite3.SQLITE_NOTADB,
+))
+
+
+# LLM: 一份旧东西坏了，不能让这个人（更不能让整个网关）停下来：原件留在原处，记一条日志，别的照常接。日志只带来源和原因。
+# 函数用途: 记下一份没接成的旧来源；数据库忙这类过会儿就好的错原样抛出。
+def hold_older(what: object, reason: Exception) -> None:
+    if isinstance(reason, sqlite3.Error) and (
+            sqlite_error_details(reason).get("sqlite_primary_code") not in _OLDER_DATABASE_FAULTS):
+        raise reason
+    _LOGGER.error("OLDER_SOURCE_HELD source=%s reason=%s: %.300s", what, type(reason).__name__, reason)
+
+
+@contextmanager
+def _held_when_bad(what: object) -> Iterator[None]:
+    try:
+        yield
+    except OLDER_CONTENT_ERRORS as exc:
+        hold_older(what, exc)
 
 
 _FileStamp = tuple[int, int, int, int]
@@ -2326,6 +2359,34 @@ class OlderFiles:
         self._files: dict[Path, _FileStamp] = {}
         self._databases: dict[Path, tuple[_FileStamp | None, ...]] = {}
         self._afterwards: list[Callable[[], None]] = []
+        self._sources: list[OlderFiles] = []
+
+    @contextmanager
+    def one_source(self, what: object, conn: sqlite3.Connection | None = None) -> Iterator[None]:
+        """单独接一份旧来源。它的内容坏了只影响它自己：撤掉它刚写进库的行，原件不动，记一条日志，然后接着往下走。"""
+        before = dict(self._files), dict(self._databases), list(self._afterwards), list(self._sources)
+        if conn is not None:
+            conn.execute("SAVEPOINT older_source")
+        try:
+            yield
+        except OLDER_CONTENT_ERRORS as exc:
+            hold_older(what, exc)
+            if conn is not None:
+                conn.execute("ROLLBACK TO older_source")
+            self._files, self._databases, self._afterwards, self._sources = before
+        if conn is not None:
+            conn.execute("RELEASE older_source")
+
+    def also(self, source: OlderFiles) -> None:
+        """另一份单独读过的旧来源接成了，提交以后和这一份一起收走。"""
+        self._sources.append(source)
+
+    def settle(self, source: OlderFiles, what: object, conflicts: int) -> None:
+        """一份旧来源搬完了：全对得上就和这一份一起收走；有行和库里不一样的，以库里的为准，原件留着备查。"""
+        if conflicts:
+            _LOGGER.error("OLDER_SOURCE_DIFFERS source=%s rows=%d; database rows stay, the older file is kept", what, conflicts)
+        else:
+            self.also(source)
 
     def read(self, path: Path) -> bytes | None:
         """读一份旧文件；没有，或者不是普通文件，返回 None。"""
@@ -2374,21 +2435,24 @@ class OlderFiles:
         self._afterwards.append(action)
 
     def retire(self) -> bool:
-        settled = True
+        settled = all([source.retire() for source in self._sources])
         for path, stamp in self._files.items():
             current = _file_stamp(path)
             if current is not None and current != stamp:
                 settled = False
                 continue
-            _unlink_legacy_file_and_lock(path)
+            with _held_when_bad(path):
+                _unlink_legacy_file_and_lock(path)
         for path, stamps in self._databases.items():
             if stamps[0] is not None and _database_stamp(path) not in (stamps, (None, None, None)):
                 settled = False
                 continue
-            for suffix in ("", "-wal", "-shm", "-journal", ".lock", ".generation.lock", ".recovery-intent.json"):
-                Path(f"{path}{suffix}").unlink(missing_ok=True)
+            with _held_when_bad(path):
+                for suffix in ("", "-wal", "-shm", "-journal", ".lock", ".generation.lock", ".recovery-intent.json"):
+                    Path(f"{path}{suffix}").unlink(missing_ok=True)
         for action in self._afterwards:
-            action()
+            with _held_when_bad("afterwards"):
+                action()
         return settled
 
 
@@ -2408,6 +2472,8 @@ class _Adoption:
 
 # LLM: 不是“一个文件一行”、而是自己建表的存储，接手旧小库和旧文件都走这里；标记和小文件的类同在 kept_families，缓存也是同一份。
 #   install 在写事务里把旧东西读进自己的表，要能重复执行（first 为假时是旧文件又冒出来了，已有的行不动）；读过的旧文件记进 older。
+#   旧东西坏了也照样启用：没接成的原件留在原处，这个进程不再反复去接，下次启动再看一次。有好几份来源的，install 里用
+#   older.one_source 一份一份接，坏一份不连累别的。
 #   标记生效、收走旧文件都等最外层提交。只读的进程和只读探针不接手。没有旧东西、又只是来读的，不为它写标记。
 # 函数用途: 确认一份自己建表的存储在这个人的库里可用；还没接手过旧存储就当场接手。返回 False 表示仍要按旧文件读。
 def adopt_tables(
@@ -2434,15 +2500,19 @@ def adopt_tables(
     pending = _LOCAL.after_commits.get(str(db_path_for_root(root, scope)), ())
     if any(isinstance(item, _Adoption) and item.key == key for item in pending):
         return True  # 本线程这个事务里刚接手过，等它提交
-    has_older = found()
+    older, has_older, readable = OlderFiles(), True, False
+    with older.one_source(name):
+        has_older = found()
+        readable = True
     if not has_older and (marked or not for_write):
         if marked:
             after_commit(root, lambda: _CHECKED_LEGACY_FAMILIES.add(key), scope=scope)
         return True
-    older = OlderFiles()
     with transaction(root, scope=scope, durable=has_older, wait_ms=wait_ms) as conn:
         first = not _query_family_enabled_in_db(conn, name, scope)
-        install(conn, first, older)
+        if readable:
+            with older.one_source(name, conn):
+                install(conn, first, older)
         conn.execute(
             """INSERT INTO kept_families(family, enabled, changes, switched_ns)
                VALUES (?, 1, 1, ?)
@@ -2451,6 +2521,11 @@ def adopt_tables(
         )
         after_commit(root, _Adoption(key, older), scope=scope)
     return True
+
+
+def look_again(root: Path, name: str, *, scope: KeptScope = "user") -> None:
+    """旧文件又出现在原处了：忘掉本进程"已经看过"的结论，下一次 adopt_tables 重新接。"""
+    _CHECKED_LEGACY_FAMILIES.discard(f"{scope}:{root}:{name}")
 
 
 def _unlink_legacy_file_and_lock(file_path: Path) -> bool:
@@ -2581,6 +2656,52 @@ def switch_family(
     return {"imported": imported, "removed": removed_box[0]}
 
 
+def _merge_reappeared_rows_in_tx(
+    conn: sqlite3.Connection, family: KeptFileFamily, records: list[tuple[str, bytes, int]],
+) -> int:
+    """又冒出来的旧文件只有一条规则：早于切换时刻的是没删干净的残件，不要；比库里那行新的覆盖它；其余以库为准。"""
+    updated = 0
+    fam_row = conn.execute(
+        "SELECT switched_ns FROM kept_families WHERE family=?",
+        (family.name,),
+    ).fetchone()
+    switched_ns = int(fam_row[0]) if fam_row is not None and fam_row[0] is not None else 0
+    for key, body, file_mtime_ns in records:
+        if switched_ns > 0 and file_mtime_ns < switched_ns:
+            continue
+        row = conn.execute(
+            "SELECT mtime_ns FROM kept_files WHERE family=? AND key=?",
+            (family.name, key),
+        ).fetchone()
+        if row is None or file_mtime_ns > int(row[0]):
+            next_rev = _bump_family_changes_in_tx(conn, family.name)
+            if family.scope == "gateway":
+                pending_val = int(family.is_pending(body, conn, key))
+                conn.execute(
+                    """INSERT INTO kept_files(family, key, body, mtime_ns, revision, pending)
+                       VALUES (?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(family, key) DO UPDATE SET
+                           body = excluded.body,
+                           mtime_ns = excluded.mtime_ns,
+                           revision = MAX(kept_files.revision + 1, excluded.revision),
+                           pending = excluded.pending""",
+                    (family.name, key, body, file_mtime_ns, next_rev, pending_val),
+                )
+                _after_gateway_upsert_in_tx(conn, family, key, body)
+            else:
+                conn.execute(
+                    """INSERT INTO kept_files(family, key, body, mtime_ns, revision)
+                       VALUES (?, ?, ?, ?, ?)
+                       ON CONFLICT(family, key) DO UPDATE SET
+                           body = excluded.body,
+                           mtime_ns = excluded.mtime_ns,
+                           revision = MAX(kept_files.revision + 1, excluded.revision)""",
+                    (family.name, key, body, file_mtime_ns, next_rev),
+                )
+            updated += 1
+    return updated
+
+
 def _reconcile_reappeared_legacy_files(root: Path, family: KeptFileFamily) -> int:
     """标记已存在时每进程每类检查一次旧目录：早于切换时刻的残文件只删不导入，晚于切换时刻且比行新则覆盖导入。"""
     fam_key = _family_cache_key(root, family)
@@ -2592,44 +2713,7 @@ def _reconcile_reappeared_legacy_files(root: Path, family: KeptFileFamily) -> in
         # 在写事务里重新列、重新读：另一个线程刚切换完并删掉的记录，不会被先前读到的旧文件带回来。
         older = OlderFiles()
         records = _read_legacy_records(_scan_family_legacy_files(root, family), older)
-        fam_row = conn.execute(
-            "SELECT switched_ns FROM kept_families WHERE family=?",
-            (family.name,),
-        ).fetchone()
-        switched_ns = int(fam_row[0]) if fam_row is not None and fam_row[0] is not None else 0
-        for key, body, file_mtime_ns in records:
-            if switched_ns > 0 and file_mtime_ns < switched_ns:
-                continue
-            row = conn.execute(
-                "SELECT mtime_ns FROM kept_files WHERE family=? AND key=?",
-                (family.name, key),
-            ).fetchone()
-            if row is None or file_mtime_ns > int(row[0]):
-                next_rev = _bump_family_changes_in_tx(conn, family.name)
-                if family.scope == "gateway":
-                    pending_val = int(family.is_pending(body, conn, key))
-                    conn.execute(
-                        """INSERT INTO kept_files(family, key, body, mtime_ns, revision, pending)
-                           VALUES (?, ?, ?, ?, ?, ?)
-                           ON CONFLICT(family, key) DO UPDATE SET
-                               body = excluded.body,
-                               mtime_ns = excluded.mtime_ns,
-                               revision = MAX(kept_files.revision + 1, excluded.revision),
-                               pending = excluded.pending""",
-                        (family.name, key, body, file_mtime_ns, next_rev, pending_val),
-                    )
-                    _after_gateway_upsert_in_tx(conn, family, key, body)
-                else:
-                    conn.execute(
-                        """INSERT INTO kept_files(family, key, body, mtime_ns, revision)
-                           VALUES (?, ?, ?, ?, ?)
-                           ON CONFLICT(family, key) DO UPDATE SET
-                               body = excluded.body,
-                               mtime_ns = excluded.mtime_ns,
-                               revision = MAX(kept_files.revision + 1, excluded.revision)""",
-                        (family.name, key, body, file_mtime_ns, next_rev),
-                    )
-                updated += 1
+        updated = _merge_reappeared_rows_in_tx(conn, family, records)
         def _unlink_and_mark() -> None:
             if older.retire():
                 _CHECKED_LEGACY_FAMILIES.add(fam_key)

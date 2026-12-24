@@ -238,7 +238,7 @@ def test_empty_and_active_turn_sql_and_file_call_budgets(
 
             return _wrapped
 
-        # A. 空回合（无引导、无观察）：同回合连接作用域内 SQL 查询 <= 1 次，提交 0 次，文件调用 0 次
+        # A. 空回合（无引导、无观察）：查询只有一条合并的，外加别处提交过以后核对库版本的两条；提交 0 次，文件调用 0 次
         with sqlite_connection_scope(True):
             sql_statements: list[str] = []
             with kept_files._borrow_read_connection(owner, "user") as warm_read:
@@ -275,7 +275,7 @@ def test_empty_and_active_turn_sql_and_file_call_budgets(
 
             selects = [s for s in sql_statements if s.lstrip().upper().startswith("SELECT")]
             commits = [s for s in sql_statements if s.lstrip().upper().startswith("COMMIT")]
-            assert len(selects) <= 1, selects
+            assert len(selects) <= 3, selects
             assert commits == [], commits
             assert file_calls == [], file_calls
 

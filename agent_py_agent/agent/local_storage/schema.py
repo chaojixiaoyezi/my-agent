@@ -21,7 +21,11 @@ from pathlib import Path
 
 from ..common.nofollow_fs import ensure_private_dir, tighten_private_dir
 from ..io.readonly_sqlite import ProjectionReadUnavailableError, readonly_sqlite_connection
-from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, TrackedSQLiteConnection, sqlite_error_details
+from ..io.sqlite_connection import (
+    SQLITE_JOURNAL_SIZE_LIMIT_BYTES,
+    TrackedSQLiteConnection,
+    sqlite_error_details,
+)
 from ..io.sqlite_probe import lowest_free_descriptor, require_plain_sqlite_files
 from ..io.sqlite_schema import schema_fingerprint, schema_is_current, stamp_schema
 from ..io.sqlite_scope import (
@@ -32,7 +36,10 @@ from ..io.sqlite_scope import (
     sqlite_connection_factory,
 )
 from ..runtime_db.recovery_guard import (
-    RuntimeDatabaseDeferred, current_sqlite_wakeup, parked_runtime_facts, suppress_close_checkpoint,
+    RuntimeDatabaseDeferred,
+    current_sqlite_wakeup,
+    parked_runtime_facts,
+    suppress_close_checkpoint,
 )
 from ..settings.defaults import MAX_GATEWAY_CONVERSATION_STATUS_WAIT_SECONDS
 from .body_chunks import BODY_SCHEMA_SQL, body_folder_private, body_table_locations

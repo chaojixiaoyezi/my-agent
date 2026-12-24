@@ -354,7 +354,11 @@ def _same_database(path: Path, identity: tuple[int, int]) -> bool:
 
 
 def _reused_binding_decision(path: Path, conn: _ProjectionSQLiteConnection) -> bool:
-    from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred, current_sqlite_wakeup, runtime_db_recovery_pending
+    from ..runtime_db.recovery_guard import (
+        RuntimeDatabaseDeferred,
+        current_sqlite_wakeup,
+        runtime_db_recovery_pending,
+    )
 
     binding = conn._projection_binding
     # 目录搬走后再用链接指回原地，主库 inode 仍然相同。借已持有的代次门核实内核路径，不另开主库。
@@ -486,7 +490,11 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
         check_read_cancelled,
         reserve_readonly_sqlite_connection,
     )
-    from .sqlite_scope import borrow_reused_projection_read, current_projection_scope, scoped_projection_read
+    from .sqlite_scope import (
+        borrow_reused_projection_read,
+        current_projection_scope,
+        scoped_projection_read,
+    )
 
     path = Path(path).absolute()
     now = time.monotonic()

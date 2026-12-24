@@ -191,13 +191,8 @@ def _iter_owner_legacy_gateway_ledgers(owner_root: Path) -> list[tuple[str, Path
             )
     found: list[tuple[str, Path]] = []
     for scope_key, db_file in candidates:
-        try:
-            info = db_file.lstat()
-        except FileNotFoundError:  # absent: legacy gateway history sqlite not present
-            continue
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise DataCorruptionError("GATEWAY_LEDGER_PATH_UNSAFE: expected private regular file")
-        found.append((scope_key, db_file))
+        if os.path.lexists(db_file):
+            found.append((scope_key, db_file))
     return found
 
 
@@ -236,21 +231,18 @@ def _import_legacy_gateway_ledger_into_tx(conn: sqlite3.Connection, scope_key: s
         )
 
 
-# LLM: 待补交的正文只有这一份，读不出来就报错留着原件，不打标；别人正在写旧库是暂时的，原样往外抛，让调用方过会儿再来。
+# LLM: 待补交的正文只有这一份，读不出来就留着原件、记一条日志，别的会话域照常接；别人正在写旧库是暂时的，原样往外抛，让调用方过会儿再来。
 # 函数用途: 把这个人各个会话域的旧补交账搬进他的库。
 def _adopt_older_ledgers(owner_root: Path, conn: sqlite3.Connection, _first: bool, older: OlderFiles) -> None:
     for scope_key, db_file in _iter_owner_legacy_gateway_ledgers(owner_root):
-        try:
+        with older.one_source(db_file, conn):
+            info = db_file.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise DataCorruptionError("GATEWAY_LEDGER_PATH_UNSAFE: expected private regular file")
             with older.database(db_file, timeout=2.0) as old:
                 snap = None if old is None else _read_older_ledger(old)
-        except sqlite3.DatabaseError as exc:
-            if _is_transient_sqlite_lock_error(exc):
-                raise
-            raise DataCorruptionError(
-                "GATEWAY_HISTORY_REPAIR_MIGRATION_FAILED: preserve original ledger for repair"
-            ) from exc
-        if snap is not None:
-            _import_legacy_gateway_ledger_into_tx(conn, scope_key, snap)
+            if snap is not None:
+                _import_legacy_gateway_ledger_into_tx(conn, scope_key, snap)
 
 
 def ensure_owner_gateway_history(owner_root: Path, *, for_write: bool = True, wait_ms: int | None = None) -> bool:

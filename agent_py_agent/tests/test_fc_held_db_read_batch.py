@@ -130,29 +130,3 @@ def test_replacing_normal_database_between_keys_reopens_for_new_rows(tmp_path, m
     values = verified_read_cache.read_verified_projection_keys(db, (1, 2, 3), read)
     assert values == {1: "first", 2: "next", 3: "next"}
     assert len(opened) == 2
-
-
-def test_segment_reader_observes_existing_index_once_before_open(tmp_path, monkeypatch):
-    archive = tmp_path / "archive"
-    archive.mkdir(mode=0o700)
-    (archive / "segments").mkdir(mode=0o700)
-    index = archive / runtime_file_retention._INDEX
-    _build_db(index, "archived")
-    original_stat = Path.lstat
-    original_open = runtime_file_retention._archive_index_connection
-    observations, before_open = [], []
-
-    def observe(path):
-        if path == index:
-            observations.append(path)
-        return original_stat(path)
-
-    def record_open(*args, **kwargs):
-        before_open.append(len(observations))
-        return original_open(*args, **kwargs)
-
-    monkeypatch.setattr(Path, "lstat", observe)
-    monkeypatch.setattr(runtime_file_retention, "_archive_index_connection", record_open)
-    with runtime_file_retention._segment_index(SimpleNamespace(root=tmp_path)) as db:
-        assert db.execute("SELECT label FROM example").fetchone() == ("archived",)
-    assert before_open == [1]

@@ -477,6 +477,24 @@ def _directory_digest(path, stamp):
     return digest.digest()
 
 
+# LLM: 记录进了个人库以后，读一眼也可能开关 runtime.db：它的旁文件一增一删，目录时间就变，引用来源却没有变。
+#   所以个人目录这一层比名字和 inode，不比时间；除旁文件以外的增、删、换都会不同。
+# 函数用途: 个人目录这一层此刻有哪些东西；目录不在返回 None。
+def _home_members(owner_home):
+    try:
+        descriptor = open_directory_beneath(owner_home, (), require_dir_fd=True)
+    except FileNotFoundError:  # absent: 这个人的目录还没建，也就没有任何引用来源
+        return None
+    try:
+        info = os.fstat(descriptor)
+        with os.scandir(descriptor) as entries:
+            members = sorted((entry.name, entry.inode()) for entry in entries
+                             if not entry.name.endswith(("-wal", "-shm", "-journal")))
+    finally:
+        os.close(descriptor)
+    return info.st_dev, info.st_ino, members
+
+
 # LLM: 仅清理热块与FD缓存；同元数据代次冷却时保留可续切片表，供热转冷完整核验后释放。
 # 函数用途: 在来源滑出2秒热窗口时回收块缓存而不丢失待核切片进度。
 def _evict_hot_body_cache(path, stamp):
@@ -635,6 +653,7 @@ class ReferencePinSnapshot:
         self.scan_budget = _call_retention_callback(RetentionScanBudget.default, config=config) if resumable else None
         self.sources, self.value = {}, None
         self.pending = None
+        self.members = None
         self.contents = {"files": {}, "fds": {}, "bytes": 0, "digest_bytes": {}, "verified": {}, "recheck": set(),
                          "chunk_bytes": chunk_bytes}
         weakref.finalize(self, _close_source_descriptors, self.contents["fds"])
@@ -667,7 +686,7 @@ class ReferencePinSnapshot:
             self.value = None
             self.pending = None
             try:
-                stable = _refresh_sources(sources)
+                stable = _refresh_sources(sources) if _home_members(self.home.owner_home_dir) == self.members else None
             except OSError:
                 stable = None
             if stable:
@@ -683,7 +702,7 @@ class ReferencePinSnapshot:
         sources = {}
         token = _SOURCES.set(sources)
         try:
-            watch_pin_source(self.home.owner_home_dir)
+            self.members = _home_members(self.home.owner_home_dir)
             watch_pin_source(self.home.owner_retention_json)
             result = self.builder(self.home, self.roots, errors, now=self.now)
             if target is not None and not result[1] and result[0].complete_for(target, errors):
@@ -691,7 +710,7 @@ class ReferencePinSnapshot:
             stable = None
             if result[1]:
                 try:
-                    stable = _refresh_sources(sources)
+                    stable = _refresh_sources(sources) if _home_members(self.home.owner_home_dir) == self.members else None
                 except OSError:
                     pass
         finally:

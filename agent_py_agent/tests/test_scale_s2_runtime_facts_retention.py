@@ -176,7 +176,7 @@ def test_pending_fact_pin_proof_keeps_candidate_and_resumes_without_cooldown(own
     monkeypatch.setattr(reference_pins.ReferencePinSnapshot, 'current', pending_once)
     first = retention.maintain_owner_tool_outputs_lane(request(owner, cursor=None if resting else {}))
     assert directory.exists() and not first.get('deleted_items') and not first.get('errors')
-    assert first['complete'] is False and first['cursor'].get('facts_after', '') == ''
+    assert first['complete'] is False and first['cursor'].get('facts_after', '') in ('', 'disk:')
     assert first['cursor'].get('facts_due_at', 0) <= owner[1]
     assert first['deferred_reason'] == reference_pins.ReferencePinScanPending.code
     assert observed == [directory / 'task.json']

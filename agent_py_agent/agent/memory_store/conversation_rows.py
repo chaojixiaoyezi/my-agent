@@ -24,6 +24,7 @@ class ConversationRowFamily:
 # Ownership inventory, not a list of DELETE targets: neither references nor shared receipts imply ownership.
 CONVERSATION_TABLES = {
     "model_usage_events": ConversationRowFamily("space", "thread_id", "exact usage directory and thread"),
+    "model_usage_totals": ConversationRowFamily("space", "thread_id", "running sums of the same thread's events"),
     "model_usage_legacy_retirements": ConversationRowFamily("space", "thread_id", "same usage directory and thread"),
     "conversation_guidance_entries": ConversationRowFamily("conv_scope", "target_id", "only target_type='thread'"),
     "conversation_guidance_delivered": ConversationRowFamily("conv_scope", "guidance_id", "join the exact guidance entry"),

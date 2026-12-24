@@ -25,6 +25,7 @@ from agent_py_agent.agent.gateway_parts.io import write_json_file, write_json_fi
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
+from agent_py_agent.tests.kept_helpers import kept_bytes, kept_json
 from agent_py_agent.tests.test_gateway_conversation_control import _command, _request, _scope
 from agent_py_agent.tests.test_gateway_delegated_scope_contract import _gateway, _post
 
@@ -127,12 +128,12 @@ def test_status_is_idle_with_forty_interrupted_main_links(tmp_path, monkeypatch)
         thread_id = _gateway_thread(agent, session)
         ids = _park(store, thread_id, 40)
         files = [store.storage.thread_path(thread_id), *(store.storage.task_path(task_id) for task_id in ids)]
-        before = [path.read_bytes() for path in files]
+        before = [kept_bytes(path) for path in files]
         code, result = _control(server, agent, session, "/status")
         assert code == 200, result
         assert result["ok"] is True, result
         assert result["task_status"]["state"] == "idle", result
-        assert [path.read_bytes() for path in files] == before
+        assert [kept_bytes(path) for path in files] == before
         assert {store.tasks.load(task_id).status for task_id in ids} == {"interrupted"}
         thread = store.threads.require(thread_id)
         assert thread.active_task_ids == ids
@@ -200,7 +201,7 @@ def test_goal_resume_among_forty_interrupted_siblings_keeps_goal_workspace(tmp_p
     execute_gateway_conversation_control(agent, paths, _command("/stop"), _scope())
     assert store.tasks.load(created.request_id).status == "interrupted"
     thread_path = store.storage.thread_path(thread.thread_id)
-    stopped_marks = json.loads(thread_path.read_text(encoding="utf-8")).get("interrupted_task_ids")
+    stopped_marks = kept_json(thread_path).get("interrupted_task_ids")
 
     resumed = execute_gateway_conversation_control(agent, paths, _command("/goal resume"), _scope())
     assert resumed.ok
@@ -315,7 +316,7 @@ def test_legacy_thread_becomes_idle_after_heal_and_stale_mark_is_removed(tmp_pat
         thread_id = _gateway_thread(agent, session)
         ids = _park(store, thread_id, 40)
         path = store.storage.thread_path(thread_id)
-        legacy = json.loads(path.read_text(encoding="utf-8"))
+        legacy = kept_json(path)
         parked_marks = legacy.pop("interrupted_task_ids", None)
         write_json_file_atomic(path, legacy)
         # 旧线程：40 条候选超过上限，状态判定不读链接直接未定（/status 即 STATUS_TASK_LINKS_UNSETTLED）。
@@ -327,7 +328,7 @@ def test_legacy_thread_becomes_idle_after_heal_and_stale_mark_is_removed(tmp_pat
         stale_thread = _gateway_thread(agent, stale_session)
         store.tasks.bind({"thread_id": stale_thread, "task_id": "gwreq-fc-live", "goal": "g", "status": "active"})
         stale_path = store.storage.thread_path(stale_thread)
-        write_json_file_atomic(stale_path, {**json.loads(stale_path.read_bytes()), "interrupted_task_ids": ["gwreq-fc-live"]})
+        write_json_file_atomic(stale_path, {**kept_json(stale_path), "interrupted_task_ids": ["gwreq-fc-live"]})
         before = store.threads.require(thread_id)
 
         _heal(store)
@@ -340,7 +341,7 @@ def test_legacy_thread_becomes_idle_after_heal_and_stale_mark_is_removed(tmp_pat
         assert healed.interrupted_task_ids == ids
         assert (healed.updated_at, healed.task_history_version) == (before.updated_at, before.task_history_version)
         assert store.threads.require(stale_thread).interrupted_task_ids == ()
-        assert "interrupted_task_ids" not in json.loads(stale_path.read_text(encoding="utf-8"))
+        assert "interrupted_task_ids" not in kept_json(stale_path)
 
 
 # 设计用例 8：Audit 从 interrupted 重开（准备或重新激活）先摘标记再写链接，之后仍在活动集且不再标记。

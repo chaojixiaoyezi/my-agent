@@ -478,13 +478,13 @@ def switch_usage_space(
     if batch_size <= 0:
         raise ValueError("batch_size must be positive")
     result = {"imported": 0, "removed": 0, "sources_examined": 0}
-    retry = False
+    retry = held = False
     unsettled: list[str] = []
     installed = False
 
     def record_issue(conn, stem, reason, count):
-        nonlocal retry
-        retry = True
+        nonlocal held
+        held = True  # 原件留着，下次启动再看；这个进程里不再每句话都去接一遍
         conn.execute(
             "INSERT INTO model_usage_source_issues VALUES (?,?,?,?) "
             "ON CONFLICT(space,stem,reason) DO UPDATE SET source_count=excluded.source_count",
@@ -492,7 +492,6 @@ def switch_usage_space(
         )
 
     def adopt_stem(conn, stem, parent):
-        nonlocal retry
         observed = kept_files.OlderFiles()
         try:
             rows, stamps = _iter_validated_stem_rows(
@@ -557,7 +556,7 @@ def switch_usage_space(
                 record_issue(conn, stem, "invalid_source_type", 1)
             result["sources_examined"] += 1
         conn.execute("DELETE FROM model_usage_source_issues WHERE space=? AND stem=''", (space,))
-        if not retry:
+        if not retry and not held:
             older.afterwards(lambda: _drop_source_projection(directory))
         database = kept_files.OlderFiles()
         conn.execute("SAVEPOINT usage_retirements")

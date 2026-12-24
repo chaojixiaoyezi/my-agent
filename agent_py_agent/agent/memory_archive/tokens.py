@@ -315,7 +315,8 @@ def _ensure_token_turns_active(owner_root: Path, root_key: str, tok_dir: Path) -
                 "SELECT key FROM kept_files WHERE family='user_token_ledger'"
             ) if key.endswith(".json") and "/" not in key)
         for session in sorted(sessions):
-            _import_one_legacy_session_in_tx(conn, root_key, tok_dir, session, older)
+            with older.one_source(f"{root_key}/{session}", conn):
+                _import_one_legacy_session_in_tx(conn, root_key, tok_dir, session, older)
 
     kept_files.adopt_tables(
         owner_root, _token_mark_name(root_key), found=lambda: bool(filenames()),

@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import sqlite3
 import time
 from builtins import ExceptionGroup
 from contextlib import contextmanager
@@ -134,13 +135,15 @@ def test_recent_budget_excludes_sentinel_and_older_corruption(tmp_path, monkeypa
             @contextmanager
             def inspect(root, scope, **opts):
                 with borrow(root, scope, **opts) as conn:
-                    factory = conn.row_factory
+                    factory, make_row = conn.row_factory, sqlite3.connect(":memory:").cursor()
+                    make_row.row_factory = sqlite3.Row  # 带栅栏的连接递来的游标不能直接造 Row
 
                     def observe(cursor, row):
                         for column, value in zip(cursor.description, row):
                             if column[0] == "event_json" and value is not None:
                                 returned.append(value)
-                        return row if factory is None else factory(cursor, row)
+                        make_row.execute("SELECT " + ",".join(f'? AS "{column[0]}"' for column in cursor.description), row)
+                        return make_row.fetchone()
 
                     conn.row_factory = observe
                     try:
@@ -240,14 +243,9 @@ def test_dirty_receipt_restores_three_projections_and_keeps_unknown_marker(tmp_p
     missing.write_bytes(b"{}")
     with kept_files.writable_process_scope():
         try:
-            with pytest.raises(GuidanceIndexIncomplete, match="dirty_receipt_incomplete count=1"):
-                idx.switch_to_runtime_db()
+            idx.switch_to_runtime_db()  # 一个读不懂的标记不挡别的：好的照常补上，坏的原件留着
             assert missing.read_bytes() == b"{}"
-            if not already_enabled:
-                assert marker.exists() and not idx.is_db_marked_readonly()
-                missing.unlink()
-                idx.ensure_db_active()
-            assert not marker.exists()
+            assert idx.is_db_marked_readonly() and not marker.exists()
             assert json.loads(kept_bytes(store.storage.guidance_input_index_path("req")))["dedupe_key"] == "once"
             assert json.loads(kept_bytes(store.storage.guidance_turn_index_path("turn", "once")))["dedupe_key"] == "once"
             entries, errors = store.guidance.recent_readonly_report("thread", "t", limit=1)
@@ -364,8 +362,7 @@ def test_reappeared_queue_with_different_content_keeps_source_and_committed_row(
             path.parent.mkdir(parents=True, exist_ok=True)
             old = json.dumps({**entry.to_dict(), "message": "different old content"}).encode() + b"\n"
             path.write_bytes(old)
-            with pytest.raises(GuidanceIndexIncomplete, match="legacy_queue_content_conflict count=1"):
-                store.guidance.ledger.pending_index().ensure_db_active()
+            store.guidance.ledger.pending_index().ensure_db_active()
             assert path.read_bytes() == old
             events, errors = store.guidance.recent_readonly_report("thread", "t")
             assert events == [entry] and errors == []
@@ -408,7 +405,7 @@ def test_cold_guidance_budget_is_measured_after_source_preparation(tmp_path, mon
             kept_files.close_connections(owner, scope="user")
 
 
-def test_retirement_counts_two_newer_sources_and_only_removes_the_unchanged_one(tmp_path):
+def test_retirement_keeps_two_newer_sources_and_only_removes_the_unchanged_one(tmp_path):
     from agent_py_agent.agent.conversation.observation_index import _ConversationOlderFiles
 
     sources = _ConversationOlderFiles()
@@ -421,13 +418,12 @@ def test_retirement_counts_two_newer_sources_and_only_removes_the_unchanged_one(
     later = tmp_path / "new-index.sqlite3"
     sources.drop_database(later)
     later.write_bytes(b"created after preparation")
-    with pytest.raises(ObservationIndexIncomplete, match="legacy_source_changed count=2"):
-        sources.finish()
+    assert sources.retire() is False
     assert first.read_bytes() == second.read_bytes() == b"new local version"
     assert not unchanged.exists() and later.read_bytes() == b"created after preparation"
 
 
-def test_direct_receipt_lookup_keeps_both_different_versions_after_reopen(tmp_path):
+def test_direct_receipt_lookup_takes_the_newer_file_after_reopen(tmp_path):
     owner = tmp_path / "home/owners/local/alice"
     store = ConversationStore(owner / "conversations", initialize=False)
     path = store.storage.guidance_dedupe_path("same")
@@ -438,15 +434,12 @@ def test_direct_receipt_lookup_keeps_both_different_versions_after_reopen(tmp_pa
             native = kept_bytes(path)
             kept_files.close_connections(owner, scope="user")
             record = json.loads(native)
-            record["entry"]["message"] = "different old copy"
-            record["input_digest"] = _guidance_input_digest(record["entry"])
+            record["updated_at"] += 60
             older = json.dumps(record).encode()
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(older)
-            with pytest.raises(GuidanceIndexIncomplete, match="legacy_json_content_conflict count=1"):
-                store.guidance.receipt("same")
-            assert path.read_bytes() == older
-            with kept_files.writable_process_scope(False):
-                assert kept_bytes(path) == native
+            # 退回旧版期间改过的回执比库里那行新：以它为准，收走文件
+            assert store.guidance.receipt("same").updated_at == record["updated_at"]
+            assert not path.exists() and kept_bytes(path) == older
         finally:
             kept_files.close_connections(owner, scope="user")

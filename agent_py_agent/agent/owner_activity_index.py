@@ -8,6 +8,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+import uuid
 from collections import Counter, deque
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -363,6 +364,7 @@ _ACTIVITY_FIELDS = ("provider", "owner_kind", "owner_id", "next_wake_at", "next_
                     "facts_checked_at", "last_activity_at")
 _LEGACY_ACTIVITY = ("owner_activity", "deadline_revisions", "orphan_journal_meta", "orphan_changes")
 _GATEWAY_ACTIVITY = ("gw_owner_activity", "gw_deadline_revisions", "gw_orphan_meta", "gw_orphan_changes")
+_SQLITE_SIDECARS = ("-shm", "-wal", "-journal")
 
 
 class ActivityMergeConflict(ValueError):
@@ -517,24 +519,10 @@ class OwnerActivityIndex:
             _create_activity_schema(conn, self._table, self._rev_table, self._idx_prefix)
             _ensure_gw_orphan_schema(conn, self._gateway_root)
             if has_older:
-                installed = False
-
-                def install(conn, first, older):
-                    nonlocal installed
-                    self._adopt_older_activity(conn, first, older)
-                    installed = True
-
-                if not kept_files.adopt_tables(self._gateway_root, "gw_owner_activity", found=lambda: has_older,
-                                              install=install, scope="gateway", for_write=False):
-                    raise ActivityMergeConflict({"legacy_not_adopted": 1})
-                if not installed:
-                    # b547d0c1b adopt_tables 在 found 前命中本进程旧标记。也可能是同一外层事务里
-                    # 已排了收尾：只在未调用安装器时，等它提交后再报告仍未接入的原件。
-                    def report_unadopted():
-                        if _regular_file_stat(self._legacy_path, require_owner=True) is not None:
-                            raise ActivityMergeConflict({"legacy_not_adopted": 1})
-
-                    kept_files.after_commit(self._gateway_root, report_unadopted, scope="gateway")
+                # 这里只有发现提示，接不成也不耽误启动：没接上的由目录和账本的分页发现补齐，原件留着。
+                kept_files.look_again(self._gateway_root, "gw_owner_activity", scope="gateway")
+                kept_files.adopt_tables(self._gateway_root, "gw_owner_activity", found=lambda: has_older,
+                                        install=self._adopt_older_activity, scope="gateway", for_write=False)
             row = conn.execute(
                 f"SELECT MAX(revision) FROM ("
                 f"SELECT MAX(facts_revision) AS revision FROM {self._table} "
@@ -808,7 +796,27 @@ class OwnerActivityIndex:
             conn.execute(f"DELETE FROM {self._rev_table} WHERE provider=? AND owner_kind=? AND owner_id=?", key)
 
 
+# LLM: 这份索引只是“什么时候去看谁”的提示，旧版自己也会重建；旧目标坏了、合不拢，不能挡住整个回退。
+# 函数用途: 把活动索引写回旧库；旧目标合不进来就原样挪到旁边留着，用库里的内容另写一份。
 def export_owner_activity_to_legacy(gateway_root: Path | str, legacy_path: Path | str) -> int:
+    from .user_space import kept_files
+
+    target = Path(legacy_path).absolute()
+    try:
+        return _export_owner_activity(gateway_root, target)
+    except (ActivityMergeConflict, *kept_files.OLDER_CONTENT_ERRORS) as reason:
+        if not any(target.with_name(target.name + suffix).exists() for suffix in ("", *_SQLITE_SIDECARS)):
+            raise
+        held = f"{target.name}.held-{uuid.uuid4().hex[:12]}"
+        for suffix in ("", *_SQLITE_SIDECARS):
+            leaf = target.with_name(target.name + suffix)
+            if os.path.lexists(leaf):
+                os.replace(leaf, target.with_name(held + suffix))
+        kept_files.hold_older(f"owner activity index kept as {held}", reason)
+    return _export_owner_activity(gateway_root, target)
+
+
+def _export_owner_activity(gateway_root: Path | str, legacy_path: Path) -> int:
     """旧版索引离线导回；先合并原目标仍有效的行，再发表同目录的独立、已关闭数据库。"""
     from .common.json_io import _sync_parent_directory
     from .common.nofollow_fs import publish_exclusive
@@ -816,7 +824,7 @@ def export_owner_activity_to_legacy(gateway_root: Path | str, legacy_path: Path 
     from .user_space import kept_files
 
     gw_root = Path(os.path.realpath(gateway_root))
-    target = Path(legacy_path).absolute()
+    target = legacy_path
     target.parent.mkdir(parents=True, exist_ok=True)
     descriptor, name = tempfile.mkstemp(prefix=f".{target.name}.export-", dir=target.parent)
     os.close(descriptor)
@@ -838,7 +846,7 @@ def export_owner_activity_to_legacy(gateway_root: Path | str, legacy_path: Path 
                         _merge_activity(previous, dst, _LEGACY_ACTIVITY, _LEGACY_ACTIVITY)
                 with kept_files.read_connection(gw_root, scope="gateway") as src:
                     if src.in_transaction:
-                        raise ActivityMergeConflict({"gateway_transaction_open": 1})
+                        raise RuntimeError("owner activity export needs a gateway connection without an open transaction")
                     src.execute("BEGIN")
                     try:
                         count = _merge_activity(src, dst, _GATEWAY_ACTIVITY, _LEGACY_ACTIVITY)
@@ -852,7 +860,7 @@ def export_owner_activity_to_legacy(gateway_root: Path | str, legacy_path: Path 
                 raise ActivityMergeConflict({"legacy_changed": 1})
             os.replace(stage, target)
         else:
-            sidecars = sum(Path(f"{target}{suffix}").exists() for suffix in ("-shm", "-wal", "-journal"))
+            sidecars = sum(Path(f"{target}{suffix}").exists() for suffix in _SQLITE_SIDECARS)
             if sidecars:
                 raise ActivityMergeConflict({"legacy_sidecars_without_main": sidecars})
             publish_exclusive(stage, target)

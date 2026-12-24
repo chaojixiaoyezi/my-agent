@@ -10,8 +10,6 @@ reconstructs attempts from prose or transport logs.
 """
 
 import json
-import os
-import sqlite3
 import time
 from dataclasses import dataclass, field
 from pathlib import Path

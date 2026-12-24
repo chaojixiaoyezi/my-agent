@@ -38,7 +38,6 @@ from .body_chunks import (
     BodyReadError,
     SelectedBodyRow,
     empty_body_tables_in,
-    has_body_evidence,
     offline_body_tables_allowed,
     read_stored_body,
     stored_byte_length,

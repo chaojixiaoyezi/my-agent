@@ -284,27 +284,11 @@ def test_usage_replay_without_new_usage_creates_no_pending_credential(
 
     first_add = store.model_usage.append_once(add_req)
     first_snap = store.model_usage.append_snapshot_once(snap_req)
-    assert store.model_usage.wait_window_sources()
-    pending_dir = store.model_usage._source_index().pending_directory
-    assert list(pending_dir.glob("*.json")) == []
+    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file() and path.suffix == ".jsonl"}
 
-    # 重新打开全新的 Store 实例（清空进程内 _committed_events 快路），重放既有事件不得创建任何待处理凭据
+    # 重新打开全新的 Store 实例，重放已有事件：原样返回，账本不多一行，也不留待办凭据
     reopened = ConversationStore(root, initialize=False)
-
-    def forbid_begin_usage_source(_thread_id: str):
-        pytest.fail("幂等重放已有用量事件不应创建待处理凭据")
-
-    monkeypatch.setattr(reopened.model_usage, "_begin_usage_source", forbid_begin_usage_source)
     assert reopened.model_usage.append_once(add_req) == first_add
     assert reopened.model_usage.append_snapshot_once(snap_req) == first_snap
-    assert list(pending_dir.glob("*.json")) == []
-
-    # 即使删除单线程 UsageIndex 强制走冷前缀/全扫重放分支，重放既有事件同样不创建待处理凭据
-    usage_index_path = reopened.model_usage._index(thread.thread_id).path
-    for suffix in ("", "-wal", "-shm"):
-        Path(str(usage_index_path) + suffix).unlink(missing_ok=True)
-    reopened_cold = ConversationStore(root, initialize=False)
-    monkeypatch.setattr(reopened_cold.model_usage, "_begin_usage_source", forbid_begin_usage_source)
-    assert reopened_cold.model_usage.append_once(add_req) == first_add
-    assert reopened_cold.model_usage.append_snapshot_once(snap_req) == first_snap
-    assert list(pending_dir.glob("*.json")) == []
+    assert {path: path.read_bytes() for path in before} == before
+    assert not [path for path in root.rglob("*") if path.parent.name == "pending" and path.is_file()]

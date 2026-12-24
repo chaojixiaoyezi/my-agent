@@ -810,8 +810,9 @@ def test_corrupt_row_isolation_key_paginated_retention_and_rowid_salvage(tmp_pat
             home_paths=home,
             candidates=CandidateService(home.owner_memory_candidates_jsonl),
         )
-        applied = ret_service.apply(now=datetime.fromtimestamp(now_ts, tz=timezone.utc))
-        assert applied.ok is True
+        for _ in range(3):  # 清理分片做，快照和清单不一定在同一片里
+            applied = ret_service.apply(now=datetime.fromtimestamp(now_ts, tz=timezone.utc))
+            assert applied.ok is True
         assert not kept_files.exists(old_bundle_path)
         assert not kept_files.exists(orphan_manifest)
         assert kept_files.exists(fresh_bundle_path)

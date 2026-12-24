@@ -28,6 +28,8 @@ from ..user_space.owner_policy import EffectiveOwnerPolicy
 from .package_snapshot import CapabilityPackageSnapshot
 from .skill_learning_versions import (
     learning_recommendation_projection as _DEFAULT_LEARNING_PROJECTION,
+)
+from .skill_learning_versions import (
     learning_state_fingerprint as _DEFAULT_LEARNING_FINGERPRINT,
 )
 from .skill_snapshot import (
