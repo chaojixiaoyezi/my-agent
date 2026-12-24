@@ -331,20 +331,23 @@ def test_ambiguous_candidates_must_not_enter_native_retirement(new_turn, kind):
 
 @pytest.mark.parametrize("channel", CHANNELS)
 def test_after_unlink_readback_uses_normal_order_without_moving_source(tmp_path, channel):
-    from agent_py_agent.agent.gateway_parts import progress_reader
+    from agent_py_agent.agent.user_space import kept_files
 
-    p = _root(tmp_path, channel, "prospective")
-    p.failed.mkdir(parents=True)
-    rid = "check-normal-order"
-    loose = p.failed / (rid + ".chunks.jsonl")
-    loose.write_bytes(BODY)
-    first = loose.stat()
-    assert _publish(p, _members("requests/failed", rid, BODY)) == 1
-    assert progress_reader.progress_matches_without_loose(p, rid, loose, BODY)
-    _legacy_stream(p, "requests/done", rid, OLDER)
-    assert _read(p, rid) == BODY
-    assert not progress_reader.progress_matches_without_loose(p, rid, loose, BODY)
-    assert first.st_ino == loose.stat().st_ino and loose.read_bytes() == BODY
+    with kept_files.writable_process_scope(False):
+        from agent_py_agent.agent.gateway_parts import progress_reader
+
+        p = _root(tmp_path, channel, "prospective")
+        p.failed.mkdir(parents=True)
+        rid = "check-normal-order"
+        loose = p.failed / (rid + ".chunks.jsonl")
+        loose.write_bytes(BODY)
+        first = loose.stat()
+        assert _publish(p, _members("requests/failed", rid, BODY)) == 1
+        assert progress_reader.progress_matches_without_loose(p, rid, loose, BODY)
+        _legacy_stream(p, "requests/done", rid, OLDER)
+        assert _read(p, rid) == BODY
+        assert not progress_reader.progress_matches_without_loose(p, rid, loose, BODY)
+        assert first.st_ino == loose.stat().st_ino and loose.read_bytes() == BODY
 
 
 @pytest.mark.parametrize("mode", ["missing", "busy"])

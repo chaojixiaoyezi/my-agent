@@ -257,20 +257,23 @@ class Image:
 @pytest.mark.parametrize("channel", CHANNELS)
 @pytest.mark.parametrize("order", ["".join(p) for p in itertools.permutations("RWT")])
 def test_reader_composition_at_each_adjacent_snapshot(tmp_path, monkeypatch, channel, order):
-    x = Image(tmp_path, channel)
-    controls = x.control_image()
-    x.attach_read_ports(monkeypatch)
-    original = x.answers()
-    done = ""
-    for family in order:
-        x.publish(family)
-        assert x.answers() == original  # Published and loose: original wins.
-        for p in x.loose[family]:       # R moves in one piece; W dedupe first; T member first.
-            x.retain(p)
-            assert x.answers() == original
-        done += family
-        x.check_db(done)
-    assert x.control_image() == controls
+    from agent_py_agent.agent.user_space import kept_files
+
+    with kept_files.writable_process_scope(False):
+        x = Image(tmp_path, channel)
+        controls = x.control_image()
+        x.attach_read_ports(monkeypatch)
+        original = x.answers()
+        done = ""
+        for family in order:
+            x.publish(family)
+            assert x.answers() == original  # Published and loose: original wins.
+            for p in x.loose[family]:       # R moves in one piece; W dedupe first; T member first.
+                x.retain(p)
+                assert x.answers() == original
+            done += family
+            x.check_db(done)
+        assert x.control_image() == controls
 
 
 @pytest.mark.parametrize("channel", CHANNELS)
@@ -429,52 +432,55 @@ def test_authentic_old_readers_on_the_same_composed_owner(tmp_path, monkeypatch,
 @pytest.mark.parametrize("channel", CHANNELS)
 def test_late_workspace_and_receipt_views_keep_other_packed_facts(tmp_path, monkeypatch, channel):
     """Restore the run tree component and read a later loose receipt; no actual reschedule/publication."""
-    x = Image(tmp_path, channel)
-    for family in "RWT":
-        x.publish(family)
-        for p in x.loose[family]:
-            x.retain(p)
-    x.attach_read_ports(monkeypatch)
-    initial, controls, archive = x.answers(), x.control_image(), x.check_db("RWT")
-    with closing(x.read_db()) as db:
-        reader = RunUnits(x.root, db, x.scope)
-        relative = x.run.relative_to(x.root).as_posix()
-        unit = reader.unit(relative)
-        members = {name: reader.member(relative, name) for name in unit["files"]}
-        assert set(members) == set(work._FILES)
-        # Real, non-authorizing staging helper only. Never call the release-fence/writer entry point.
-        staged = x.base / "component-restored"
-        work._write_tree(staged, unit, members)
-        assert not x.run.exists()
-        for name, (raw, stamp, mode) in members.items():
-            p = staged / name
-            assert (p.read_bytes(), p.stat().st_mtime_ns, p.stat().st_mode & 0o777) == (raw, stamp, mode)
-        staged.rename(x.run)
-        assert x.answers() == initial and not x.record.exists()
-        # A normal post-restore append is newer only in this loose view, not in any archived stream.
-        timeline = x.run / "work/timeline.jsonl"
-        previous = work.RunFileSource(timeline, x.run_files((timeline,))).read_bytes()
-        with timeline.open("ab") as out:
-            out.write(b'{"event":"observed"}\n')
-        assert work.RunFileSource(timeline, x.run_files((timeline,))).read_bytes() == previous + b'{"event":"observed"}\n'
-        assert reader.member(relative, "work/timeline.jsonl")[0] == previous
-        # Real SA-11 expiry selection on the shared catalog. Do not actually retire anything.
-        ttl = HANDLED_WAKE_RETENTION_DAYS * 86400
-        args = (x.scope, wake.WAKE_LEDGER_STREAM, ttl)
-        assert db.execute(wake._EXPIRED, (*args, WHEN + ttl - 1)).fetchone() is None
-        eligible = db.execute(wake._EXPIRED, (*args, WHEN + ttl)).fetchall()
-        assert len(eligible) == 1
-        assert db.execute("SELECT stream FROM segment_catalog WHERE segment=?", eligible[0]).fetchone() == (wake.WAKE_LEDGER_STREAM,)
-    old_signal = receipt.published_signal(x.store.storage, THREAD, "scheduler-run:" + NEW)
-    later = replace(old_signal, wake_signal_id="wake-later-receipt", created_at=WHEN+60, handled_at=WHEN+61)
-    dedupe = x.loose["W"][0]
-    handled = x.store.storage.wake_handled_dir / (later.wake_signal_id + ".json")
-    # An independent disk snapshot of a later, already-handled generation: NEVER invoke a sender.
-    _save(dedupe, {**receipt._prepare(later, None, False), "phase": "published"})
-    _save(handled, later.to_dict())
-    assert receipt.published_signal(x.store.storage, THREAD, later.dedupe_key) == later
-    assert x.answers()[:3] == initial[:3]
-    assert x.control_image() == controls and x.check_db("RWT") == archive
+    from agent_py_agent.agent.user_space import kept_files
+
+    with kept_files.writable_process_scope(False):
+        x = Image(tmp_path, channel)
+        for family in "RWT":
+            x.publish(family)
+            for p in x.loose[family]:
+                x.retain(p)
+        x.attach_read_ports(monkeypatch)
+        initial, controls, archive = x.answers(), x.control_image(), x.check_db("RWT")
+        with closing(x.read_db()) as db:
+            reader = RunUnits(x.root, db, x.scope)
+            relative = x.run.relative_to(x.root).as_posix()
+            unit = reader.unit(relative)
+            members = {name: reader.member(relative, name) for name in unit["files"]}
+            assert set(members) == set(work._FILES)
+            # Real, non-authorizing staging helper only. Never call the release-fence/writer entry point.
+            staged = x.base / "component-restored"
+            work._write_tree(staged, unit, members)
+            assert not x.run.exists()
+            for name, (raw, stamp, mode) in members.items():
+                p = staged / name
+                assert (p.read_bytes(), p.stat().st_mtime_ns, p.stat().st_mode & 0o777) == (raw, stamp, mode)
+            staged.rename(x.run)
+            assert x.answers() == initial and not x.record.exists()
+            # A normal post-restore append is newer only in this loose view, not in any archived stream.
+            timeline = x.run / "work/timeline.jsonl"
+            previous = work.RunFileSource(timeline, x.run_files((timeline,))).read_bytes()
+            with timeline.open("ab") as out:
+                out.write(b'{"event":"observed"}\n')
+            assert work.RunFileSource(timeline, x.run_files((timeline,))).read_bytes() == previous + b'{"event":"observed"}\n'
+            assert reader.member(relative, "work/timeline.jsonl")[0] == previous
+            # Real SA-11 expiry selection on the shared catalog. Do not actually retire anything.
+            ttl = HANDLED_WAKE_RETENTION_DAYS * 86400
+            args = (x.scope, wake.WAKE_LEDGER_STREAM, ttl)
+            assert db.execute(wake._EXPIRED, (*args, WHEN + ttl - 1)).fetchone() is None
+            eligible = db.execute(wake._EXPIRED, (*args, WHEN + ttl)).fetchall()
+            assert len(eligible) == 1
+            assert db.execute("SELECT stream FROM segment_catalog WHERE segment=?", eligible[0]).fetchone() == (wake.WAKE_LEDGER_STREAM,)
+        old_signal = receipt.published_signal(x.store.storage, THREAD, "scheduler-run:" + NEW)
+        later = replace(old_signal, wake_signal_id="wake-later-receipt", created_at=WHEN+60, handled_at=WHEN+61)
+        dedupe = x.loose["W"][0]
+        handled = x.store.storage.wake_handled_dir / (later.wake_signal_id + ".json")
+        # An independent disk snapshot of a later, already-handled generation: NEVER invoke a sender.
+        _save(dedupe, {**receipt._prepare(later, None, False), "phase": "published"})
+        _save(handled, later.to_dict())
+        assert receipt.published_signal(x.store.storage, THREAD, later.dedupe_key) == later
+        assert x.answers()[:3] == initial[:3]
+        assert x.control_image() == controls and x.check_db("RWT") == archive
 
 
 def test_closed_compact_contract_does_not_hide_other_monitor_streams(tmp_path):

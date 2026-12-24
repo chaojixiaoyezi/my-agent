@@ -51,6 +51,7 @@ _REGISTERED = {
     ("agent/common/runtime_manifest.py", "_static_manifest"): (1, ":memory: 读 SQLite 版本"),
     ("agent/common/native_repairs.py", "loaded_sqlite_source_id"): (1, ":memory: 读 SQLite 源码标识"),
     ("agent/subagents/services/persistence/run_index.py", "_no_runs_yet"): (1, ":memory: 空工作区只读空索引，不落盘不共用"),
+    ("agent/runtime_db/schema.py", "nobody_connection"): (1, ":memory: 不存在用户的空库视图，不落盘不共用"),
     ("agent/user_space/storage_export.py", "_scratch"): (1, ":memory: 仅反序列化并只读核验独立的导回页像，不打开共享库"),
     ("agent/user_space/owner_directory_index.py", "__init__"): (1, "匿名临时库，SQLite 自建自删，不落 owner 目录"),
     ("agent/conversation/thread_ready_index.py", "put"): (1, "空文件名的 SQLite 匿名临时库，连接关闭即删除"),
@@ -92,6 +93,7 @@ def _direct_connects():
                 if (relative, owner) in {
                     ("agent/user_space/storage_export.py", "_scratch"),
                     ("agent/subagents/services/persistence/run_index.py", "_no_runs_yet"),
+                    ("agent/runtime_db/schema.py", "nobody_connection"),
                 }:
                     assert node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == ":memory:"
                 found[(relative, owner)] += 1

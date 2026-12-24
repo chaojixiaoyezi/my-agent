@@ -501,44 +501,51 @@ class TestCleanupOrphanLockFiles:
         assert cleanup_orphan_lock_files(tmp_path / "nope") == 0
 
     def test_sidecar_dirs_cover_queue_terminal_and_transitions(self, tmp_path: Path):
-        """普通数据锁可超龄回收，转场锁必须留给持有该请求终态与排空证明的清理者。"""
+        """kept 模式下已迁入库的目录不再产生松散锁 sidecar；旧松散文件模式下普通数据锁可超龄回收，转场锁必须留给持有该请求终态与排空证明的清理者。"""
         from agent_py_agent.agent.gateway_parts.io import (
             cleanup_orphan_lock_files,
             gateway_lock_sidecar_dirs,
             gateway_turn_transition,
         )
         from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+        from agent_py_agent.agent.user_space import kept_files
 
         paths = gateway_paths_from_root(tmp_path / "gateway")
-        directories = gateway_lock_sidecar_dirs(paths)
-        assert set(directories) == {
-            paths.inbox,
-            paths.processing,
-            paths.done,
-            paths.failed,
-            paths.terminal,
-            paths.responses,
-            tmp_path / "gateway" / "input_receipts",
-            tmp_path / "gateway" / "client_outbox",
-            tmp_path / "gateway" / "control_operations",
+        assert set(gateway_lock_sidecar_dirs(paths)) == {
+            paths.root / "client_outbox",
+            paths.root / "control_operations",
         }
-        with gateway_turn_transition(paths, "old-turn"):
-            pass
-        transition, = (paths.root / "turn_transitions").glob("*.transition.lock")
-        self._age(transition, self._DAY + 3600)
-        original = transition.stat()
-        orphans = []
-        for directory in directories:
-            directory.mkdir(parents=True, exist_ok=True)
-            orphan = directory / "old.json.lock"
-            orphan.write_bytes(b"\0")
-            self._age(orphan, self._DAY + 3600)
-            orphans.append(orphan)
-        removed = sum(cleanup_orphan_lock_files(directory) for directory in directories)
-        assert removed == sum(not path.exists() for path in orphans)
-        if os.name != "nt":  # Windows 可拒绝删除仍被持有的锁文件。
-            assert removed == len(orphans)
-        assert os.path.samestat(original, transition.stat())
+        with kept_files.writable_process_scope(False):
+            legacy_paths = gateway_paths_from_root(tmp_path / "legacy-gateway")
+            directories = gateway_lock_sidecar_dirs(legacy_paths)
+            assert set(directories) == {
+                legacy_paths.inbox,
+                legacy_paths.processing,
+                legacy_paths.done,
+                legacy_paths.failed,
+                legacy_paths.terminal,
+                legacy_paths.responses,
+                tmp_path / "legacy-gateway" / "input_receipts",
+                tmp_path / "legacy-gateway" / "client_outbox",
+                tmp_path / "legacy-gateway" / "control_operations",
+            }
+            with gateway_turn_transition(legacy_paths, "old-turn"):
+                pass
+            transition, = (legacy_paths.root / "turn_transitions").glob("*.transition.lock")
+            self._age(transition, self._DAY + 3600)
+            original = transition.stat()
+            orphans = []
+            for directory in directories:
+                directory.mkdir(parents=True, exist_ok=True)
+                orphan = directory / "old.json.lock"
+                orphan.write_bytes(b"\0")
+                self._age(orphan, self._DAY + 3600)
+                orphans.append(orphan)
+            removed = sum(cleanup_orphan_lock_files(directory) for directory in directories)
+            assert removed == sum(not path.exists() for path in orphans)
+            if os.name != "nt":  # Windows 可拒绝删除仍被持有的锁文件。
+                assert removed == len(orphans)
+            assert os.path.samestat(original, transition.stat())
 
 
 # LLM: 当前版本JSON读口没有JSON_READ_CACHE；通过真实读写跨越256KiB，验证不存在旧小文件残留，而非新造缓存。
