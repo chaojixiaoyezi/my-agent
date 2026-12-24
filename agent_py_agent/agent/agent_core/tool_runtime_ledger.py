@@ -172,7 +172,7 @@ def _best_effort_control_plane_write(write_fn) -> None:
 # 函数用途: 生成一次工具执行使用的完整结构化边界。
 def write_boundary_with_runtime_ledger(
     agent: object, params: object, *, for_attachment_lookup: bool = False,
-    for_artifact_reconciliation: bool = False, for_tool_dispatch: bool = False,
+    for_artifact_reconciliation: bool = False, for_tool_dispatch: bool = False, for_prompt: bool = False,
 ) -> dict[str, object] | None:
     boundary = getattr(params, "write_boundary", None)
     merged = dict(boundary) if isinstance(boundary, dict) else {}
@@ -280,7 +280,7 @@ def write_boundary_with_runtime_ledger(
         merged["tool_guardrail_policy"] = guardrail_policy
     store = getattr(agent, "local_store", None)
     run_id = _text(getattr(params, "run_id", ""))
-    if not run_id:
+    if not run_id or for_prompt:  # 提示词只写工作目录，用不到本轮各工具的失败次数，不为它打开检索库
         return merged if merged or isinstance(boundary, dict) else boundary
     rate_rows = _runtime_tool_rate_limit_rows(store, run_id)
     if rate_rows:

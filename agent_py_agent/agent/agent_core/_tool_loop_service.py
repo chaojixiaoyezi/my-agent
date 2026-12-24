@@ -585,7 +585,7 @@ def _runtime_workspace_context(agent: object, params: ToolLoopExecuteParams) -> 
     """Expose the exact live Tool Gateway cwd without creating another cwd store."""
 
     snapshot = str(params.workspace_context_snapshot or "")
-    boundary = write_boundary_with_runtime_ledger(agent, params)
+    boundary = write_boundary_with_runtime_ledger(agent, params, for_prompt=True)
     boundary = boundary if isinstance(boundary, dict) else {}
     task_root = str(boundary.get("task_root") or "").strip()
     if task_root:

@@ -1437,6 +1437,20 @@ def unclosed_parked_retirement_candidates(deadline):
         yield int(_close_parked_quietly(retry))
 
 
+# measured: 2026-12-24 逐条账单：清退车道约 2.2 秒一轮，两个人说话时每轮给每个停放的库看一眼旁边有没有恢复意图，一句话 11～22 次；
+#   停放前刚看过，本进程发表意图会换令牌，只剩别的进程要独占这个库时要靠这一眼：它最多多等 10 秒（空闲期限是 60 秒）。
+_PARKED_INTENT_LOOK_SECONDS = 10.0
+
+
+# 函数用途: 这条停放连接的库旁边该不该再看一眼有没有恢复意图；要看就记下这次看的时刻。
+def _parked_intent_look_due(record, now) -> bool:
+    revision, looked_at = record.get("intent_look", (None, 0.0))
+    if revision is _INTENT_REVISION and now - max(looked_at, record["parked_since"]) < _PARKED_INTENT_LOOK_SECONDS:
+        return False
+    record["intent_look"] = _INTENT_REVISION, now
+    return True
+
+
 def parked_retirement_candidates(now, deadline):
     """轮转停放栈，每次最多领取一条，探测恢复意图时不持停放锁。"""
     from ..io.sqlite_pool import SQLITE_POOL_IDLE_TIMEOUT_SECONDS
@@ -1461,7 +1475,8 @@ def parked_retirement_candidates(now, deadline):
         finally:
             _PARKED_LOCK.release()
         if (pending := asked.get(key[0])) is None:
-            pending = asked[key[0]] = runtime_db_recovery_pending(key[0])
+            pending = _parked_intent_look_due(record, now) and runtime_db_recovery_pending(key[0])
+            asked[key[0]] = pending
         claimed = False
         if ((pending or now - parked_since >= SQLITE_POOL_IDLE_TIMEOUT_SECONDS)
                 and time.monotonic() < deadline and _PARKED_LOCK.acquire(blocking=False)):
