@@ -24,12 +24,13 @@ def capture_path(path):
     return Path(path).with_suffix('.capture.json')
 
 
-def matches_log_identity(info, identity, *, remount_directory_dev=None):
+def matches_log_identity(info, identity, *, remount_directory_dev=None, remount_sibling_dev=None):
     """旧退出证明可跨设备号变化，当前路径采样仍由调用方按精确身份绑定。"""
     if tuple(identity) == (info.st_dev, info.st_ino):
         return True
+    remount_devs = {dev for dev in (remount_directory_dev, remount_sibling_dev) if dev is not None}
     return (len(identity) == 2 and all(type(value) is int for value in identity)
-            and info.st_dev == remount_directory_dev and info.st_ino == identity[1]
+            and info.st_dev in remount_devs and info.st_ino == identity[1]
             and stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
 
 
@@ -55,7 +56,9 @@ def read_capture_report(path, identity, *, allow_remount=False):
         info = None
     if info is not None:
         directory_dev = Path(path).parent.lstat().st_dev if allow_remount else None
-        if (not matches_log_identity(info, identity, remount_directory_dev=directory_dev)
+        sibling_dev = target.lstat().st_dev if allow_remount else None
+        if (not matches_log_identity(info, identity, remount_directory_dev=directory_dev,
+                                     remount_sibling_dev=sibling_dev)
                 or info.st_size != row['retained_bytes']):
             raise ValueError('bounded_process_capture_source_changed')
     return row, raw

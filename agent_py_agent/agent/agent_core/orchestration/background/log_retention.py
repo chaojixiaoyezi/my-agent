@@ -136,8 +136,11 @@ def _retire_exit_marker(folder, descriptor, marker, owner_home, cutoff, on_unlin
             info = os.fstat(log.fileno())
             latest = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
             if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                    or not matches_log_identity(info, row.get('identity', []),
-                                                remount_directory_dev=os.fstat(descriptor).st_dev)
+                    or not matches_log_identity(
+                        info, row.get('identity', []),
+                        remount_directory_dev=os.fstat(descriptor).st_dev,
+                        remount_sibling_dev=os.stat(marker, dir_fd=descriptor, follow_symlinks=False).st_dev,
+                    )
                     or not os.path.samestat(info, latest)
                     or info.st_mtime > ended
                     or read_bytes_beneath(folder, (marker,), max_bytes=1048576, require_dir_fd=True) != raw):
