@@ -74,3 +74,37 @@ def test_database_only_direct_and_workspace_conversations_are_found_without_new_
         assert not (root / "threads").exists()
     assert owner_conversation_roots(home) == (direct, scoped)
     assert not direct.exists() and not scoped.exists()
+
+
+def test_nonblocking_thread_update_and_published_page_use_the_callers_boundaries(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from dataclasses import replace
+
+    home, store, task, _, _ = _fixture(tmp_path, sender="")
+    actual_transaction = kept_files.transaction
+    waits = []
+
+    @contextmanager
+    def observed(root, **kwargs):
+        if root == home.owner_home_dir and kept_files.open_transaction(kept_files.db_path_for_root(root, "user")) is None:
+            waits.append(kwargs.get("wait_ms"))
+        with actual_transaction(root, **kwargs) as conn:
+            yield conn
+
+    monkeypatch.setattr(kept_files, "transaction", observed)
+    store.threads.update_atomic(task.target_thread_id, lambda row: replace(row, title="正常改名"), blocking=False)
+    assert waits[0] == 0
+
+    index = store.session_tasks._list_index()
+    index.page(limit=1)
+    actual_rows = index._rt_read_page_rows
+    snapshots = []
+
+    def observe_rows(conn, *args):
+        snapshots.append(conn.in_transaction)
+        return actual_rows(conn, *args)
+
+    monkeypatch.setattr(index, "_rt_read_page_rows", observe_rows)
+    result = index._published_pages([task.target_thread_id], limit=1)
+    assert snapshots == [True]
+    assert result[task.target_thread_id]["items"][0]["task_id"] == task.task_id

@@ -726,6 +726,10 @@ class _OlderTaskList(NamedTuple):
         )
 
 
+def _remaining_ms(deadline):
+    return None if deadline is None else max(0, int((deadline - time.monotonic()) * 1000))
+
+
 def _kept_source_page(root, pattern, cursor, count):
     after = str(cursor.get("kept_after") or "")
     if count <= 0:
@@ -766,12 +770,12 @@ class SessionListIndex:
     def _has_older_list(self) -> bool:
         return any(os.path.lexists(f"{self.path}{ext}") for ext in _RT_LEGACY_SIDECAR_EXTS)
 
-    def _rt_active(self, *, write: bool = False) -> bool:
+    def _rt_active(self, *, write: bool = False, wait_ms: int | None = None) -> bool:
         t = self._rt_info
         if t is None or (not write and not os.path.isdir(t.owner_root)):
             return False
         return kept_files.adopt_tables(
-            t.owner_root, t.marker_family, found=self._has_older_list, install=self._adopt_older_list,
+            t.owner_root, t.marker_family, found=self._has_older_list, install=self._adopt_older_list, wait_ms=wait_ms,
         )
 
     def _rt_kept_dir_stamp(self, conn: sqlite3.Connection) -> str:
@@ -1097,11 +1101,11 @@ class SessionListIndex:
             self._rt_put_meta(conn, "sent_active_directory", current_dir)
             self._rt_put_meta(conn, "artifact_backfill_complete", 1)
 
-    def _rt_publish(self, path: Path, *, source_before: str | None = None) -> None:
+    def _rt_publish(self, path: Path, *, source_before: str | None = None, wait_ms: int | None = None) -> None:
         t = self._rt_info
         assert t is not None
         relative = str(path.relative_to(self.root))
-        with kept_files.transaction(t.owner_root, scope="user", durable=False) as conn:
+        with kept_files.transaction(t.owner_root, scope="user", durable=False, wait_ms=wait_ms) as conn:
             current_dir = self._rt_kept_dir_stamp(conn)
             meta_dir = self._rt_meta(conn, "directory")
             can_advance_dir = (
@@ -1853,10 +1857,10 @@ class SessionListIndex:
     @contextmanager
     def track_task_change(self, path: Path, *, deadline=None):
         """Hold the list lock across the canonical replacement and its publication."""
-        if self._rt_active(write=True):
+        if self._rt_active(write=True, wait_ms=_remaining_ms(deadline)):
             assert self._rt_info is not None
             check_io_deadline(deadline)
-            with kept_files.transaction(self._rt_info.owner_root, scope="user", durable=False):
+            with kept_files.transaction(self._rt_info.owner_root, scope="user", durable=False, wait_ms=_remaining_ms(deadline)):
                 source_before = _stamp(self.root)
                 file_before = _stamp(path)
                 yield
@@ -1892,8 +1896,9 @@ class SessionListIndex:
     def publish(self, path: Path, *, source_before=None, lock_held=False, blocking=True) -> None:
         """在原定位事务中发布规范变更及可排序水位。"""
         try:
-            if self._rt_active(write=True):
-                self._rt_publish(path, source_before=source_before)
+            wait_ms = None if blocking else 0
+            if self._rt_active(write=True, wait_ms=wait_ms):
+                self._rt_publish(path, source_before=source_before, wait_ms=wait_ms)
                 return
             options = {} if blocking else {"blocking": False}
             self._publish_projection(path, source_before=source_before, lock_held=lock_held, **options)
@@ -2974,11 +2979,25 @@ class SessionListIndex:
         pages = {key: {"items": [], "next_cursor": None, "coverage": "initializing", "load_errors": [],
                        "generation": None, "publication_position": 0} for key in keys}
         rows_by_key = {}
-        if self._rt_active():
+        try:
+            runtime = self._rt_active(wait_ms=0)
+        except (OSError, sqlite3.Error) as error:
+            for page in pages.values():
+                page.update(coverage="unavailable", load_errors=[{
+                    "code": "SESSION_LIST_PROJECTION_UNAVAILABLE", "reason": type(error).__name__,
+                    "effect_outcome": "not_started", "next_action": "retry after index maintenance",
+                }])
+            return pages
+        if runtime:
             t = self._rt_info
             assert t is not None
             try:
-                with kept_files._borrow_read_connection(t.owner_root, "user") as conn:
+                with readonly_sqlite_connection(
+                    kept_files.db_path_for_root(t.owner_root, "user"), blocking=False,
+                    deadline=deadline, stable_wal_snapshot=True,
+                ) as conn:
+                    conn.row_factory = sqlite3.Row
+                    conn.execute("BEGIN")
                     source = self._rt_kept_dir_stamp(conn)
                     if not self._rt_meta(conn, "page_epoch"):
                         return pages

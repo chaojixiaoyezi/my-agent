@@ -133,11 +133,11 @@ def _thread_path_key(path: Path) -> str:
     return os.path.abspath(os.fspath(path))
 
 
-def _owner_kept_tx(path: Path, *, durable: bool = False):
+def _owner_kept_tx(path: Path, *, durable: bool = False, blocking: bool = True):
     split = extract_user_owner_root(path.parts)
     if split is None or not (kept_files.is_writable_process() or kept_files.is_enabled(split[0], scope="user")):
         return nullcontext()
-    return kept_files.transaction(split[0], scope="user", durable=durable)
+    return kept_files.transaction(split[0], scope="user", durable=durable, wait_ms=None if blocking else 0)
 
 
 def _resolve_store_threads(store: object) -> tuple[ConversationStorage | None, ThreadStore | None]:
@@ -1088,7 +1088,7 @@ class ThreadStore:
                 updated_at=max(latest.updated_at, current),
             )
 
-        with _owner_kept_tx(self.storage.threads_dir, durable=False):
+        with _owner_kept_tx(self.storage.threads_dir, durable=False, blocking=blocking):
             updated = self.update_atomic(thread_id, apply, **({} if blocking else {"blocking": False}))
             self._write_binding_indexes(binding, **({} if blocking else {"blocking": False}))
         return updated
@@ -1632,7 +1632,7 @@ class ThreadStore:
         path = self.storage.thread_path(thread.thread_id)
         root_key = self._dir_key()
         _drop_thread_overlay(path)
-        with _owner_kept_tx(path, durable=False):
+        with _owner_kept_tx(path, durable=False, blocking=blocking):
             _enter_non_display_mutation(root_key)
             try:
                 options = {} if blocking else {"blocking": False}
@@ -1672,7 +1672,7 @@ class ThreadStore:
                 tx_outer = (
                     nullcontext()
                     if (already_in_tx or may_stage)
-                    else kept_files.transaction(ref.root, scope="user", durable=False)
+                    else kept_files.transaction(ref.root, scope="user", durable=False, wait_ms=None if blocking else 0)
                 )
                 with tx_outer:
                     found = kept_files.read_with_stat(path)
@@ -1735,7 +1735,7 @@ class ThreadStore:
                         _THREAD_OVERLAYS[path_key] = staged
                         return _clone_cached_thread(updated_thread)
                     encoded = json.dumps(result_payload, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
-                    with kept_files.transaction(ref.root, scope="user", durable=False):
+                    with kept_files.transaction(ref.root, scope="user", durable=False, wait_ms=None if blocking else 0):
                         from .thread_read_index import publish_thread
 
                         dir_before = _stamp(self.storage.threads_dir)
@@ -2048,7 +2048,7 @@ class ThreadStore:
             updated_at=current,
         )
         options = {} if blocking else {"blocking": False}
-        with _owner_kept_tx(self.storage.threads_dir, durable=False):
+        with _owner_kept_tx(self.storage.threads_dir, durable=False, blocking=blocking):
             self.write(thread, **options)
             self._write_binding_indexes(binding, **options)
         return _clone_cached_thread(thread)
@@ -2124,7 +2124,7 @@ class ThreadStore:
         key = _binding_key(
             binding.channel, binding.channel_conversation_id, binding.channel_user_id
         )
-        with _owner_kept_tx(self.storage.bindings_path, durable=False):
+        with _owner_kept_tx(self.storage.bindings_path, durable=False, blocking=blocking):
             self._write_single_binding_index(
                 self.storage.bindings_path,
                 key,

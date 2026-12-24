@@ -181,17 +181,11 @@ def _write_completion_metadata(host, task, updater, *, deadline=None):
         return replace(current, metadata=updater(current)).to_dict()
     store = host.conversation_store.session_tasks
     path = store._path(task.task_id)
-    split = extract_user_owner_root(path.parts)
-    tx_scope = (
-        kept_files.transaction(split[0], scope="user", durable=False)
-        if split is not None and kept_files.active_ref(path) is not None
-        else nullcontext()
-    )
-    with tx_scope:
-        saved = SessionTask.from_dict(store._update_task(task.task_id, update, deadline=deadline))
-        options = {} if deadline is None else {"blocking": False}
-        store._learning_index().publish(path, **options)
-    return saved
+    options = {} if deadline is None else {"blocking": False}
+    return SessionTask.from_dict(store._update_task(
+        task.task_id, update, deadline=deadline,
+        after_write=lambda _: store._learning_index().publish(path, **options),
+    ))
 
 
 # LLM: 仅原执行和活 claim 可暂存脱敏材料；同身份重放复用首次快照，不授予完成或学习资格。
@@ -858,13 +852,7 @@ class SessionTaskStore:
     def _update_task(self, task_id, updater, *, after_write=None, deadline=None):
         path = self._path(task_id)
         index = self._list_index()
-        split = extract_user_owner_root(path.parts)
-        tx_scope = (
-            kept_files.transaction(split[0], scope="user", durable=False)
-            if split is not None and kept_files.active_ref(path) is not None
-            else nullcontext()
-        )
-        with tx_scope, ExitStack() as locks:
+        with ExitStack() as locks:
             def prepare(payload):
                 updated = updater(payload)
                 # Acquire the publication lock only after the canonical read and validation.
