@@ -46,3 +46,31 @@ def test_source_plan_notices_changes_before_and_after_iteration(usage):
     store.append_once(request("third", 3))
     with pytest.raises(ValueError, match="usage source index changed"):
         list(rows)
+
+
+def test_export_compares_both_artifacts_before_writing_and_reuses_equal_files(usage, tmp_path):
+    from agent_py_agent.agent.memory_archive.tokens import TurnTokenUsage, append_session_token_usage
+    from agent_py_agent.agent.user_space.fr_export_fc_e import (
+        TokenLedgerExportConflict,
+        count_token_ledger_state,
+        export_token_ledgers_to_1208,
+    )
+
+    _, owner = usage
+    append_session_token_usage(owner, usage=TurnTokenUsage("sample", "r1", 2, 3, 0, "2026-01-01"))
+    target = tmp_path / "rollback"
+    folder = target / "memory_archive" / "tokens"
+    folder.mkdir(parents=True)
+    json_file = folder / "sample.json"
+    json_file.write_bytes(b'{"previous":"retained"}')
+    with pytest.raises(TokenLedgerExportConflict, match="different_target") as conflict:
+        export_token_ledgers_to_1208(owner, target_root=target)
+    assert conflict.value.count == 1
+    assert json_file.read_bytes() == b'{"previous":"retained"}'
+    assert not (folder / "sample.sqlite3").exists()
+    assert count_token_ledger_state(owner) == (1, 1)
+    other = tmp_path / "empty"
+    written = export_token_ledgers_to_1208(owner, target_root=other)
+    before = {p: (p.stat().st_ino, p.stat().st_mtime_ns) for p in written}
+    reused = export_token_ledgers_to_1208(owner, target_root=other)
+    assert {p: (p.stat().st_ino, p.stat().st_mtime_ns) for p in reused} == before
