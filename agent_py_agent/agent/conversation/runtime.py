@@ -145,6 +145,7 @@ from .store_observations import ObservationStore
 from .store_progress import _POLICY_FAILURE_RETIRE_AFTER_COUNT, ProgressStore
 from .store_wakes import (
     WakeStore,
+    _kept_db_family_stamp,
     forget_planning_dir_revision,
     install_observation_planner_notifier,
     install_progress_planner_notifier,
@@ -4616,25 +4617,6 @@ def _planner_regular_stat_stamp(path: Path) -> tuple[int, int, int, int, int] | 
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _planner_sqlite_family_stamp(db_path: Path) -> tuple[tuple[int, int, int, int, int] | None, ...] | None:
-    import stat as _stat
-
-    parent = db_path.parent
-    base = db_path.name
-    entries: list[tuple[int, int, int, int, int] | None] = []
-    for suffix in ("", "-wal", "-journal"):
-        target = db_path if not suffix else parent / f"{base}{suffix}"
-        try:
-            info = target.lstat()
-        except FileNotFoundError:  # absent: SQLite 主库或侧车尚未建立或已回收时记空，文件出现即变更戳记。
-            entries.append(None)
-            continue
-        if not _stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            return None
-        entries.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
-    return tuple(entries)
-
-
 def _planner_stamps_trustworthy(stamps: tuple[tuple[int, int, int, int, int] | None, ...]) -> bool:
     from ..common.cache_freshness import cache_entry_trustworthy
 
@@ -4731,7 +4713,7 @@ def _owner_runtime_db_tick_stamp(store: object) -> _OwnerRuntimeDbTickStamp:
         return _OwnerRuntimeDbTickStamp(None, None, False, 0, False, False)
     owner_root, conv_scope = resolved
     db_path = kept_files.db_path_for_root(owner_root, "user")
-    db_stamp = _planner_sqlite_family_stamp(db_path)
+    db_stamp = _kept_db_family_stamp(db_path)
     present_and_trustworthy = (
         db_stamp is not None
         and any(entry is not None for entry in db_stamp)
@@ -4845,7 +4827,7 @@ def _gateway_ready_wakes(
 
                 assert db_info is not None
                 started_db = cursor.__dict__.get("_started_db_stamp")
-                after_stamp = _planner_sqlite_family_stamp(db_info.db_path) if db_info.db_path is not None else None
+                after_stamp = _kept_db_family_stamp(db_info.db_path) if db_info.db_path is not None else None
                 after_mem_rev = _runtime_wake_db_revision(db_info.db_path) if db_info.db_path is not None else 0
                 if (
                     started_rev is not None
@@ -4981,7 +4963,7 @@ def _ready_background_thread_ids(
                     and planning_dir_revision(obs_store.storage.observations_dir) == clean_obs[0]
                     and _planner_dir_stat_stamp(obs_store.storage.observations_dir) == clean_obs[1]
                     and _planner_regular_stat_stamp(obs_store._index.journal_path) == clean_obs[2]
-                    and _planner_sqlite_family_stamp(obs_store._index.path) == clean_obs[3]
+                    and _kept_db_family_stamp(obs_store._index.path) == clean_obs[3]
                     and (tick_db.db_stamp if tick_db is not None else None) == clean_obs[4]
                 )
             )
@@ -5013,7 +4995,7 @@ def _ready_background_thread_ids(
                 if is_obs_store and after is None and cursor is None and not observations:
                     if obs_in_db or (tick_db is not None and obs_store._index.is_runtime_db_backed()):
                         db_path = tick_db.db_path if tick_db is not None else None
-                        after_db_stamp = _planner_sqlite_family_stamp(db_path) if db_path is not None else None
+                        after_db_stamp = _kept_db_family_stamp(db_path) if db_path is not None else None
                         after_mem_rev = _runtime_wake_db_revision(db_path) if db_path is not None else 0
                         rev_now = obs_store.planning_revision(db_stamp=after_db_stamp)
                         if (
@@ -5038,9 +5020,9 @@ def _ready_background_thread_ids(
                     ):
                         dir_after = _planner_dir_stat_stamp(obs_store.storage.observations_dir)
                         journal_after = _planner_regular_stat_stamp(obs_store._index.journal_path)
-                        db_stamp = _planner_sqlite_family_stamp(obs_store._index.path)
+                        db_stamp = _kept_db_family_stamp(obs_store._index.path)
                         owner_db_after = (
-                            _planner_sqlite_family_stamp(tick_db.db_path)
+                            _kept_db_family_stamp(tick_db.db_path)
                             if tick_db is not None and tick_db.db_path is not None
                             else None
                         )
@@ -5698,16 +5680,15 @@ class _BackgroundSchedulerTickMixin:
         repo = getattr(getattr(agent, "subagents", None), "runtime_db", None)  # absent: 无子代理运行时或运行库的轻量宿主沿原全检查分支处理。
         if isinstance(repo, RuntimeRepository):
             state = self.__dict__.get("_runtime_wake_idle_state")
-            if state is not None:
-                saved_path, saved_rev, next_due_at, saved_stamp = state
-                if (saved_path == repo.db_path
-                        and _runtime_wake_db_revision(repo.db_path) == saved_rev
-                        and now < next_due_at
-                        and _planner_sqlite_family_stamp(repo.db_path) == saved_stamp):
-                    return False
-                self._runtime_wake_idle_state = None
             rev_before = _runtime_wake_db_revision(repo.db_path)
             try:
+                stamp_before = _kept_db_family_stamp(repo.db_path)
+                if state is not None:
+                    saved_path, saved_rev, next_due_at, saved_stamp = state
+                    if (saved_path == repo.db_path and rev_before == saved_rev
+                            and now < next_due_at and stamp_before == saved_stamp):
+                        return False
+                    self._runtime_wake_idle_state = None
                 ready_at = repo.runtime_wake_deadline_for_discovery(now=now, deadline=None)
             except (sqlite3.Error, OSError):  # keep: WAKE_QUEUE_DEADLINE_PROBE_FALLBACK；运行库只读探针报错时退回原回收消费两步不丢字条。
                 _HEARTBEAT_LOGGER.warning(
@@ -5717,8 +5698,8 @@ class _BackgroundSchedulerTickMixin:
             if ready_at is not None and ready_at <= now:
                 return True
             next_due = __import__("math").inf if ready_at is None else float(ready_at)
-            stamp = _planner_sqlite_family_stamp(repo.db_path)
-            if (stamp is not None
+            stamp = _kept_db_family_stamp(repo.db_path)
+            if (stamp is not None and stamp == stamp_before
                     and _planner_stamps_trustworthy(stamp)
                     and _runtime_wake_db_revision(repo.db_path) == rev_before):
                 self._runtime_wake_idle_state = (repo.db_path, rev_before, next_due, stamp)

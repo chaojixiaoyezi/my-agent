@@ -4,6 +4,8 @@ from __future__ import annotations
 import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -14,6 +16,7 @@ from agent_py_agent.agent.conversation import runtime as conversation_runtime
 from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft
 from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionScanBudget
 from agent_py_agent.agent.runtime_db.recovery_guard import sqlite_wakeup
+from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.kept_helpers import put_kept
 
@@ -157,3 +160,40 @@ def test_progress_next_wake_observes_other_writers_new_due_policy(tmp_path):
             scheduler, current=106.0, deadline=float("inf"),
         )
     assert [entry.policy_id for entry in due] == [policy.policy_id]
+
+
+def _wake_probe(tmp_path):
+    writer = RuntimeRepository(tmp_path / "runtime.db")
+    reader = RuntimeRepository(writer.db_path, read_only=True, existing_only=True)
+    scheduler = SimpleNamespace()
+    agent = SimpleNamespace(subagents=SimpleNamespace(runtime_db=reader))
+    return writer, scheduler, partial(
+        conversation_runtime.BackgroundMainAgentScheduler._wake_queue_might_have_work, scheduler, agent,
+    )
+
+
+def test_due_runtime_wake_reads_in_memory_revision_once(tmp_path):
+    writer, scheduler, check = _wake_probe(tmp_path)
+    writer.upsert_wake(root_task_id="scheduled", next_due_at=20, kind="sleep")
+    # 和既有稳定库夹具一样，只把合成文件时间设置为过去；不暂停测试等待时间阈值。
+    for suffix in ("", "-wal", "-journal"):
+        path = Path(f"{writer.db_path}{suffix}")
+        if path.exists():
+            os.utime(path, (100, 100))
+    with sqlite_wakeup():
+        assert not check(now=10)
+    assert scheduler._runtime_wake_idle_state[2] == 20
+    with sqlite_wakeup(), patch.object(conversation_runtime, "_runtime_wake_db_revision",
+                                       wraps=conversation_runtime._runtime_wake_db_revision) as reads:
+        assert check(now=20)
+    assert reads.call_count == 1
+
+
+def test_runtime_next_wake_observes_other_writers_due_entry(tmp_path):
+    writer, _scheduler, check = _wake_probe(tmp_path)
+    with sqlite_wakeup():
+        assert not check(now=10)
+    with ThreadPoolExecutor(max_workers=1) as other:
+        other.submit(writer.upsert_wake, root_task_id="due", next_due_at=12, kind="sleep").result()
+    with sqlite_wakeup():
+        assert check(now=12)
