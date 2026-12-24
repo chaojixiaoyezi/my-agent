@@ -15,6 +15,7 @@ from agent_py_agent.agent.gateway_parts import recovery_pending_index as pending
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.cli import gateway_loops as loops
 from agent_py_agent.cli.gateway_loop_backoff import (
@@ -48,6 +49,7 @@ def _queued(paths, owner, position):
 
 
 def _dispatcher(tmp_path, monkeypatch, count, owner):
+    monkeypatch.setattr(kept_files, "_WRITABLE_PROCESS", False)
     dispatcher = object.__new__(loops._RequestDispatcher)
     paths = dispatcher.paths = gateway_paths_from_root(tmp_path / "合成网关" / owner.provider / "gateway")
     paths.inbox.mkdir(parents=True)

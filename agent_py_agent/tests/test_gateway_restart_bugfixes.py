@@ -247,42 +247,45 @@ def test_interrupted_pending_transport_is_recovered_once(tmp_path, monkeypatch, 
     from agent_py_agent.agent.gateway_parts import daemon_metadata, queue_service, recovery
     from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.agent.user_space import kept_files
 
-    paths = gateway_paths_from_root(tmp_path)
-    queue_service.ensure_gateway_folders(paths)
-    pending = paths.inbox / "req-transport.json"
-    write_json_file_atomic(pending, {"id": pending.stem, "kind": "ask", "goal": "原请求", "status": "pending", "attempts": 90})
-    processing = paths.processing / pending.name
-    if window == "claim":
-        with monkeypatch.context() as patch:
-            patch.setattr(queue_service, "_gateway_claim_payload", Mock(side_effect=_QueueCrash()))
-            with pytest.raises(_QueueCrash):
-                queue_service.claim_request(paths, pending)
-    else:
-        queue_service.claim_request(paths, pending)
-        payload = read_json_file(processing)
-        payload["lease_process_identity"] = {"host_id": daemon_metadata.process_host_id(), "pid": 999999999, "start_time": 1}
-        write_json_file_atomic(processing, payload)
-        real_replace = Path.replace
+    # 本用例专门验证旧松散文件 rename 搬运中断恢复；kept_files 模式下领取与退回为单 SQLite 事务。
+    with kept_files.writable_process_scope(False):
+        paths = gateway_paths_from_root(tmp_path)
+        queue_service.ensure_gateway_folders(paths)
+        pending = paths.inbox / "req-transport.json"
+        write_json_file_atomic(pending, {"id": pending.stem, "kind": "ask", "goal": "原请求", "status": "pending", "attempts": 90})
+        processing = paths.processing / pending.name
+        if window == "claim":
+            with monkeypatch.context() as patch:
+                patch.setattr(queue_service, "_gateway_claim_payload", Mock(side_effect=_QueueCrash()))
+                with pytest.raises(_QueueCrash):
+                    queue_service.claim_request(paths, pending)
+        else:
+            queue_service.claim_request(paths, pending)
+            payload = read_json_file(processing)
+            payload["lease_process_identity"] = {"host_id": daemon_metadata.process_host_id(), "pid": 999999999, "start_time": 1}
+            write_json_file_atomic(processing, payload)
+            real_replace = Path.replace
 
-        # LLM: 仅阻断精确processing→inbox原子rename，不影响临时写入或其它请求。
-        # 函数用途: 模拟pending已落盘但尚未搬运时退出。
-        def crash_on_requeue(path, target):
-            if path == processing and Path(target) == pending:
-                raise _QueueCrash()
-            return real_replace(path, target)
+            # LLM: 仅阻断精确processing→inbox原子rename，不影响临时写入或其它请求。
+            # 函数用途: 模拟pending已落盘但尚未搬运时退出。
+            def crash_on_requeue(path, target):
+                if path == processing and Path(target) == pending:
+                    raise _QueueCrash()
+                return real_replace(path, target)
 
-        with monkeypatch.context() as patch:
-            patch.setattr(Path, "replace", crash_on_requeue)
-            with pytest.raises(_QueueCrash):
-                recovery.recover_gateway_processing_requests_report(paths, startup=True)
-    saved = read_json_file(processing)
-    assert saved["status"] == "pending"
-    reports = [recovery.recover_gateway_processing_requests_report(paths, startup=True) for _ in range(2)]
-    assert not any(report.load_errors for report in reports)
-    assert pending.exists() and not processing.exists()
-    assert read_json_file(pending) == saved
-    assert sum(report.summary["requeued"] for report in reports) == 1
+            with monkeypatch.context() as patch:
+                patch.setattr(Path, "replace", crash_on_requeue)
+                with pytest.raises(_QueueCrash):
+                    recovery.recover_gateway_processing_requests_report(paths, startup=True)
+        saved = read_json_file(processing)
+        assert saved["status"] == "pending"
+        reports = [recovery.recover_gateway_processing_requests_report(paths, startup=True) for _ in range(2)]
+        assert not any(report.load_errors for report in reports)
+        assert pending.exists() and not processing.exists()
+        assert read_json_file(pending) == saved
+        assert sum(report.summary["requeued"] for report in reports) == 1
 
 
 # LLM: 真实manager共用canonical指纹缓存，热摘要不得deepcopy或返回可变任务；跨manager保存必须下次可见。

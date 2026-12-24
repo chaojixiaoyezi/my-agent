@@ -22,6 +22,7 @@ from ...io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
 from ...io.sqlite_pool import open_budgeted_sqlite
 from ...runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from ...runtime_errors import runtime_error_report
+from ...user_space import kept_files
 from ..compact_apply import (
     _apply_paths,
     _compact_run_scope_id,
@@ -292,7 +293,7 @@ def _read_json_artifact(value: object, artifact_name: str) -> tuple[dict[str, An
     if not value:
         return {}, None
     path = Path(str(value))
-    if not path.exists():
+    if not (kept_files.exists(path) if kept_files.active_ref(path) is not None else path.exists()):
         return {}, _artifact_load_error(artifact_name, path, FileNotFoundError(str(path)))
     report = read_json_object_report(path, context=f"compact_resume.artifact.{artifact_name}")
     error = _with_artifact(artifact_name, report.load_error) if report.load_error else None

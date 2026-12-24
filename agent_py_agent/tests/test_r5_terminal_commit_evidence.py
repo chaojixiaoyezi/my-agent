@@ -27,6 +27,18 @@ def paths(tmp_path, request, monkeypatch):
     return paths
 
 
+@pytest.fixture(params=["local/main", "providers/feishu/users/fixture"], ids=["local", "feishu"])
+def legacy_paths(tmp_path, request, monkeypatch):
+    from agent_py_agent.agent.user_space import kept_files
+
+    # 专门覆盖旧松散文件与终态段打包路径的用例，需保持非 kept_files 布局。
+    monkeypatch.setattr(time, "time", lambda: 1_800_000_000.0)
+    with kept_files.writable_process_scope(False):
+        paths = gateway_paths_from_root(tmp_path / "owners" / request.param / "workspace/runtime/services/gateway")
+        ensure_gateway_folders(paths)
+        yield paths
+
+
 def _settle(paths, turn_id, settled):
     """Settle the inputs of a finished turn and note the result on its marker, as the recovery lane does."""
     settled = recovery._settle_terminal_inputs(paths, turn_id, None, settled)
@@ -34,7 +46,8 @@ def _settle(paths, turn_id, settled):
     return settled
 
 
-def test_retirement_requires_readable_backing_stamp(paths, monkeypatch):
+def test_retirement_requires_readable_backing_stamp(legacy_paths, monkeypatch):
+    paths = legacy_paths
     segments.start_gateway_terminal_packing(paths, deadline=time.monotonic() + 5, loose_grace_seconds=60)
     canonical = _archive(paths, "stamp")
     recovery._project_recovered_terminal_response(paths, canonical.stem, True)
@@ -67,7 +80,8 @@ def _receipt(paths):
 
 
 @pytest.mark.parametrize("packing", [False, True])
-def test_declined_pack_cannot_retime_a_consumed_receipt(paths, monkeypatch, packing):
+def test_declined_pack_cannot_retime_a_consumed_receipt(legacy_paths, monkeypatch, packing):
+    paths = legacy_paths
     receipt = _receipt(paths)
     if packing:
         segments.start_gateway_terminal_packing(paths, deadline=time.monotonic() + 5)
@@ -79,7 +93,8 @@ def test_declined_pack_cannot_retime_a_consumed_receipt(paths, monkeypatch, pack
 
 
 @pytest.mark.parametrize("busy_at", ["policy", "receipt"])
-def test_busy_index_keeps_original_input_retryable(paths, monkeypatch, busy_at):
+def test_busy_index_keeps_original_input_retryable(legacy_paths, monkeypatch, busy_at):
+    paths = legacy_paths
     segments.start_gateway_terminal_packing(paths, deadline=time.monotonic() + 5)
     receipt = _receipt(paths)
     hot = delivery.gateway_input_receipt_path(paths, receipt.request_id)
@@ -159,7 +174,8 @@ def test_confirmation_merges_settlement_published_during_sync(paths, monkeypatch
 
 
 @pytest.mark.parametrize("side", ["done", "failed"])
-def test_repair_waits_for_strict_snapshot_before_changing_a_display(paths, monkeypatch, side):
+def test_repair_waits_for_strict_snapshot_before_changing_a_display(legacy_paths, monkeypatch, side):
+    paths = legacy_paths
     canonical = _archive(paths, "repair")
     payload = io.read_json_file(canonical)
     target = getattr(paths, side) / canonical.name
@@ -183,7 +199,8 @@ def test_repair_waits_for_strict_snapshot_before_changing_a_display(paths, monke
 
 
 @pytest.mark.parametrize("reader", ["maintenance", "rollback"])
-def test_readers_wait_for_first_index_schema_without_initializing_it(paths, reader):
+def test_readers_wait_for_first_index_schema_without_initializing_it(legacy_paths, reader):
+    paths = legacy_paths
     paths.receipt_archive.mkdir(parents=True, exist_ok=True, mode=0o700)
     index = paths.receipt_archive / "terminal-segments.sqlite3"
     assert ensure_private_sqlite_birth(index)

@@ -1061,15 +1061,23 @@ def test_gateway_claim_fence_write_failure_rolls_back_to_inbox(tmp_path, monkeyp
         return None
 
     from agent_py_agent.agent.gateway_parts import queue_service
+    from agent_py_agent.agent.user_space import kept_files
 
     original_write = queue_service.write_json_file_atomic
+    original_kept_move = kept_files.move
 
     def write_or_fail(path, payload, **kwargs):
         if path.parent == paths.processing and path.name == f"{request_id}.json":
             return fail_processing_lease_write(path, payload)
         return original_write(path, payload, **kwargs)
 
+    def move_or_fail(src, dst, *, data=None, mtime_ns=None, durable=True, families=kept_files.FAMILIES):
+        if dst.parent == paths.processing and dst.name == f"{request_id}.json":
+            raise OSError("simulated long-path lease write failure")
+        return original_kept_move(src, dst, data=data, mtime_ns=mtime_ns, durable=durable, families=families)
+
     monkeypatch.setattr(queue_service, "write_json_file_atomic", write_or_fail)
+    monkeypatch.setattr(kept_files, "move", move_or_fail)
 
     processed = _process_gateway_requests(agent, paths)
 

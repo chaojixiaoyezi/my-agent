@@ -143,8 +143,6 @@ def stop_owner_requests(resources, uid, revision):
                             raw = kept_files.read(target)
                         except FileNotFoundError:  # absent: concurrently finalized kept request
                             continue
-                        if len(raw) > RUNTIME_RECORD_MAX_BYTES:
-                            raise ValueError("RUNTIME_RECORD_TOO_LARGE")
                     else:
                         raw = read_bytes_beneath(home.root, target.relative_to(home.root).parts,
                                                  max_bytes=RUNTIME_RECORD_MAX_BYTES, require_dir_fd=True)

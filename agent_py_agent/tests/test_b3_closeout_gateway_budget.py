@@ -89,6 +89,10 @@ def _recover_page(paths, scan, *, startup=True, limit=128):
 
 
 def _active_names(paths):
+    from agent_py_agent.agent.user_space import kept_files
+
+    if kept_files.is_enabled(paths.root, scope="gateway"):
+        return set(kept_files.listing(paths.processing, "*.json"))
     with closing(sqlite3.connect(ready_index_database(paths.inbox))) as database:
         return {row[0] for row in database.execute("SELECT name FROM active_members")}
 
@@ -351,52 +355,64 @@ def test_work_pending_and_historic_terminal_restore_the_done_projection(paths, s
 
 @pytest.mark.skipif(os.name == "nt", reason="原回合文件锁清退需要 POSIX 目录 FD")
 def test_closed_work_pending_terminal_can_retire_drained_turn_sidecar(paths):
-    claim = _claim(paths)
-    response = {"id": claim.request_id, "status": "work_pending", "ok": False}
-    canonical = recovery.terminalize_gateway_request_file(
-        paths, claim.path, paths.done, claim.request_id, terminal_response=response,
-    )
-    original = canonical.read_bytes()
-    _, dead = _old_birth(True)
-    _write_stop_fact(paths, identity=dead)
-    sidecar = _turn_lock(paths, claim.request_id)
-    with standalone_lifecycle_guard(paths.root) as held, io.gateway_lock_retirement_scope(paths, held) as drained:
-        assert drained and sidecar.exists()
-        with io.gateway_turn_transition(paths, claim.request_id):
-            assert io.retire_gateway_turn_transition(paths, claim.request_id)
-    assert not sidecar.exists() and canonical.read_bytes() == original
+    from agent_py_agent.agent.user_space import kept_files
+
+    # 验证旧回合 .transition.lock 侧车清退；kept_files 模式下不新建磁盘侧车锁。
+    with kept_files.writable_process_scope(False):
+        kept_files.export_all(paths.root, scope="gateway")
+        ensure_gateway_folders(paths)
+        claim = _claim(paths)
+        response = {"id": claim.request_id, "status": "work_pending", "ok": False}
+        canonical = recovery.terminalize_gateway_request_file(
+            paths, claim.path, paths.done, claim.request_id, terminal_response=response,
+        )
+        original = canonical.read_bytes()
+        _, dead = _old_birth(True)
+        _write_stop_fact(paths, identity=dead)
+        sidecar = _turn_lock(paths, claim.request_id)
+        with standalone_lifecycle_guard(paths.root) as held, io.gateway_lock_retirement_scope(paths, held) as drained:
+            assert drained and sidecar.exists()
+            with io.gateway_turn_transition(paths, claim.request_id):
+                assert io.retire_gateway_turn_transition(paths, claim.request_id)
+        assert not sidecar.exists() and canonical.read_bytes() == original
 
 
 def test_terminal_ack_waits_but_visit_advances_after_expired_marker_read(paths, monkeypatch):
-    claim = _claim(paths)
-    response = {"id": claim.request_id, "status": "done", "ok": True}
-    canonical = recovery.terminalize_gateway_request_file(
-        paths, claim.path, paths.done, claim.request_id, terminal_response=response,
-    )
-    recovery._project_recovered_terminal_response(paths, claim.request_id, True)
-    index = RecoveryPendingIndex(paths.root)
-    index.refresh("terminal", paths.terminal, force=True)
-    [key] = index.page("terminal")
-    assert key[0] == claim.request_id
-    settled = recovery._terminal_projection_settled
-    deadline = time.monotonic() + 1
+    from agent_py_agent.agent.user_space import kept_files
 
-    cursor = paths.root / "projection_state" / "terminal_cursor.json"
-    page = {}
-    with monkeypatch.context() as patch:
-        def expire_after_read(*args, **kwargs):
-            result = settled(*args, **kwargs)
-            assert result
-            patch.setattr(recovery.time, "monotonic", lambda: deadline + 1)
-            return result
+    # 验证旧松散布局下 RecoveryPendingIndex.refresh(force=True) 与 terminal_cursor 推进。
+    with kept_files.writable_process_scope(False):
+        kept_files.export_all(paths.root, scope="gateway")
+        ensure_gateway_folders(paths)
+        claim = _claim(paths)
+        response = {"id": claim.request_id, "status": "done", "ok": True}
+        canonical = recovery.terminalize_gateway_request_file(
+            paths, claim.path, paths.done, claim.request_id, terminal_response=response,
+        )
+        recovery._project_recovered_terminal_response(paths, claim.request_id, True)
+        index = RecoveryPendingIndex(paths.root)
+        index.refresh("terminal", paths.terminal, force=True)
+        [key] = index.page("terminal")
+        assert key[0] == claim.request_id
+        settled = recovery._terminal_projection_settled
+        deadline = time.monotonic() + 1
 
-        patch.setattr(recovery, "_terminal_projection_settled", expire_after_read)
-        assert recovery.repair_gateway_terminal_projections(paths, agent=None, deadline=deadline, page_report=page) == (0, [])
-    assert page["budget_exhausted"] and page["scan_pending"]
-    assert index.page("terminal") == (key,)
-    assert io.read_json_snapshot(cursor).payload["last_name"] == canonical.name
-    assert recovery.repair_gateway_terminal_projections(paths, agent=None) == (0, [])
-    assert not index.page("terminal") and canonical.is_file()
+        cursor = paths.root / "projection_state" / "terminal_cursor.json"
+        page = {}
+        with monkeypatch.context() as patch:
+            def expire_after_read(*args, **kwargs):
+                result = settled(*args, **kwargs)
+                assert result
+                patch.setattr(recovery.time, "monotonic", lambda: deadline + 1)
+                return result
+
+            patch.setattr(recovery, "_terminal_projection_settled", expire_after_read)
+            assert recovery.repair_gateway_terminal_projections(paths, agent=None, deadline=deadline, page_report=page) == (0, [])
+        assert page["budget_exhausted"] and page["scan_pending"]
+        assert index.page("terminal") == (key,)
+        assert io.read_json_snapshot(cursor).payload["last_name"] == canonical.name
+        assert recovery.repair_gateway_terminal_projections(paths, agent=None) == (0, [])
+        assert not index.page("terminal") and canonical.is_file()
 
 
 def test_terminal_scan_progresses_past_one_busy_original_with_one_row_pages(paths):

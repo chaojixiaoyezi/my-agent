@@ -217,20 +217,24 @@ def test_thin_tui_initial_gateway_job_carries_client_workspace(tmp_path, monkeyp
                     from agent_py_agent.agent.gateway_parts.standalone_lifecycle import (
                         standalone_lifecycle_guard,
                     )
+                    from agent_py_agent.agent.user_space import kept_files
                     from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import (
                         _old_birth,
                         _write_stop_fact,
                     )
 
-                    _, identity = _old_birth(True)
-                    _write_stop_fact(paths, identity=identity)
-                    with standalone_lifecycle_guard(paths.root) as held, gateway_lock_retirement_scope(paths, held) as drained:
-                        assert drained
-                        sealed = owner_retention.seal_gateway_receipts_slice(
-                            paths, before=time.time() + 1, max_entries=8, max_ms=1000,
-                        )
-                    assert sealed["errors"] == [] and sealed["sealed_requests"] == 1, sealed
-                    assert not archive.terminal_path.exists()
+                    # 封存切片只处理旧松散文件布局；先将库中登记行导出为松散文件并在只读进程域内封存，避免写路径重新启用 kept_files。
+                    with kept_files.writable_process_scope(False):
+                        kept_files.export_all(paths.root, scope="gateway")
+                        _, identity = _old_birth(True)
+                        _write_stop_fact(paths, identity=identity)
+                        with standalone_lifecycle_guard(paths.root) as held, gateway_lock_retirement_scope(paths, held) as drained:
+                            assert drained
+                            sealed = owner_retention.seal_gateway_receipts_slice(
+                                paths, before=time.time() + 1, max_entries=8, max_ms=1000,
+                            )
+                        assert sealed["errors"] == [] and sealed["sealed_requests"] == 1, sealed
+                        assert not archive.terminal_path.exists()
                 if late_status == "terminal-projection":
                     assert (paths.responses / request_path.name).is_file()
                     archive.terminal_path.unlink()

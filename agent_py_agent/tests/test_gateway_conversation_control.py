@@ -70,7 +70,7 @@ from agent_py_agent.agent.gateway_parts.http_service import (
     GatewayHTTPServer,
     GatewayHTTPServerParams,
 )
-from agent_py_agent.agent.gateway_parts.io import write_json_file
+from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file
 from agent_py_agent.agent.gateway_parts.paths import gateway_chunk_path, gateway_paths
 from agent_py_agent.agent.gateway_parts.request_binding import (
     GatewayActiveTurnTransition,
@@ -130,7 +130,7 @@ def _scope(user: str = "u-1", conversation_id: str = "c-1") -> GatewayControlSco
 def _bind_live_main_request(agent, path):
     from agent_py_agent.agent.agent_core.runtime_mixin import _bind_main_agent_authority
 
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload = read_json_file(path)
     request_id = payload["id"]
     payload["execution_attempt_id"] = "transport-" + request_id
     write_json_file(path, payload)
@@ -147,7 +147,7 @@ def _bind_live_main_request(agent, path):
 # LLM: 插话准入必须持真实会话 claim；仅 processing 与 write-ahead 绑定不能模拟执行。
 # 函数用途: 在临时原账里模拟前台已经取得车道，不调用模型、不伪造执行投影。
 def _hold_foreground_lane(agent, path):
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload = read_json_file(path)
     owner = _resolve_request_agent(agent, payload)
     thread = owner.conversation_store.threads.get_or_create(payload["conversation"])
     GatewayTaskBindingWriter(path, payload["id"]).bind_conversation_claim(thread.thread_id)
@@ -3161,9 +3161,11 @@ def test_http_control_endpoint_returns_immediate_conversation_status(tmp_path, m
     from agent_py_agent.agent.gateway_parts.request_active_index import _database
 
     # 固定已建投影的 SQLite 伴随文件生命周期，避免后台连接关闭扰动只读断言。
-    ready_reader = sqlite3.connect(_database(paths.inbox).as_uri() + "?mode=ro", uri=True)
+    ready_db = _database(paths.inbox)
+    ready_reader = sqlite3.connect(ready_db.as_uri() + "?mode=ro", uri=True) if ready_db.exists() else None
     try:
-        ready_reader.execute("SELECT name FROM sqlite_master LIMIT 1").close()
+        if ready_reader is not None:
+            ready_reader.execute("SELECT name FROM sqlite_master LIMIT 1").close()
         server.start()
         body = json.dumps(
             {
@@ -3209,7 +3211,8 @@ def test_http_control_endpoint_returns_immediate_conversation_status(tmp_path, m
     finally:
         release.set()
         server.stop()
-        ready_reader.close()
+        if ready_reader is not None:
+            ready_reader.close()
 
 
 
@@ -3358,7 +3361,7 @@ def _exercise_http_live_window_stop(agent, paths, request_path) -> None:
         finally:
             thread.join(timeout=2)
 
-    current = json.loads(request_path.read_text(encoding="utf-8"))
+    current = read_json_file(request_path)
     assert payload["status"] == "control"
     assert payload["kind"] == "stop"
     assert payload["request_id"] == "req-1"

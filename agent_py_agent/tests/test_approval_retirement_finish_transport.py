@@ -98,7 +98,13 @@ def test_http_post_receive_outer_keeps_cause_and_unaccepted_future(tmp_path, mon
                 assert record['request_id'] == seen['first_request']
                 raise outer
 
+            def fail_kept(paths, request_id, attempt_id, record):
+                assert paths is world.paths or paths.root == world.paths.root
+                assert record['request_id'] == seen['first_request']
+                raise outer
+
             monkeypatch.setattr(terminal_closeout_intent, '_publish_once', fail)
+            monkeypatch.setattr(terminal_closeout_intent, '_publish_once_kept', fail_kept)
         elif phase == 'accept':
             def fail(*args):
                 raise outer
@@ -173,7 +179,7 @@ def test_projection_repair_preserves_canonical_approval_and_never_replays(tmp_pa
         original = canonical.read_bytes()
         assert json.loads(original)['status'] == 'cancelled'
         response = world.paths.responses / (request_id + '.json')
-        assert failed == [response] and not response.exists()
+        assert failed and set(failed) == {response} and not response.exists()
         native = seen['error']
         assert future.exception() is native and native._retirement_origin.callback_closed
         assert approval.approval_retirement_canonical_received(native, dispatcher._request_futures[future][0])

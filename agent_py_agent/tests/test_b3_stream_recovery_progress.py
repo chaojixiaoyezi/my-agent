@@ -15,6 +15,7 @@ from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensu
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
 from agent_py_agent.agent.gateway_parts.terminal_closeout_due import due_terminal_closeouts
 from agent_py_agent.agent.io.sqlite_pool import discard_budgeted_writer
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.cli import gateway_loops
 from agent_py_agent.cli.models import GatewayStartupRecovery
 from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth
@@ -22,9 +23,10 @@ from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth
 
 @pytest.fixture
 def paths(tmp_path):
-    result = gateway_paths_from_root(tmp_path / "gateway")
-    ensure_gateway_folders(result)
-    return result
+    with kept_files.writable_process_scope(False):
+        result = gateway_paths_from_root(tmp_path / "gateway")
+        ensure_gateway_folders(result)
+        yield result
 
 
 def _claim(paths, request_id):

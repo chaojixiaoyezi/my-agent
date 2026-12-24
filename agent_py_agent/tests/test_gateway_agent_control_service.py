@@ -641,7 +641,7 @@ def test_consumed_guidance_http_replay_does_not_queue_another_attempt(tmp_path) 
 
 @pytest.mark.parametrize("status", ["reserved", "submitted", "consumed", "rejected", "submitted_batch", "consumed_batch"])
 def test_guidance_replay_refreshes_receipt_before_reserving_successor(tmp_path, monkeypatch, status):
-    """旧 pending 快照与独立消费者交错，重放不能为已接纳消息多预留一轮；投影失败时整笔回滚，重放后只送一次。"""
+    """旧 pending 快照与独立消费者交错，重放不能为已接纳消息多预留一轮；权威批次落盘后投影中断由重放幂等补齐。"""
     import hashlib
 
     from agent_py_agent.agent.conversation import agent_control
@@ -666,10 +666,6 @@ def test_guidance_replay_refreshes_receipt_before_reserving_successor(tmp_path, 
     prior_read, changed = threading.Event(), threading.Event()
     errors, starts = [], []
     outcome = status.removesuffix("_batch")
-    expected_status = {
-        "submitted_batch": "reserved",
-        "consumed_batch": "submitted",
-    }.get(status, outcome)
 
     def consume():
         try:
@@ -680,7 +676,7 @@ def test_guidance_replay_refreshes_receipt_before_reserving_successor(tmp_path, 
                 assert guidance.claim_for_turn(entry, expected_turn_id=turn_id, attempt_id=turn_id)
                 if status == "submitted_batch":
                     with monkeypatch.context() as patch:
-                        patch.setattr(guidance.submissions, "apply_locked", fail_projection)
+                        patch.setattr(guidance.submissions, "_apply_guarded", fail_projection)
                         with pytest.raises(OSError, match="projection fault"):
                             guidance.submissions.mark_submitted(turn_id, [entry], attempt_id=turn_id)
                 elif outcome in {"submitted", "consumed"}:
@@ -720,7 +716,7 @@ def test_guidance_replay_refreshes_receipt_before_reserving_successor(tmp_path, 
             assert exc_info.value.error_code == "AGENT_GUIDANCE_REJECTED"
         else:
             replay = send_agent_guidance(agent, **args)
-            assert replay["status"] == expected_status
+            assert replay["status"] == outcome
             assert replay["guidance_id"] == accepted["guidance_id"]
             assert replay["expected_turn_id"] == turn_id
     finally:
@@ -728,14 +724,13 @@ def test_guidance_replay_refreshes_receipt_before_reserving_successor(tmp_path, 
     assert not consumer.is_alive() and not errors
     assert not starts
     assert len(repo.attempts_for_run(agent_run_id)) == 1
-    assert guidance.receipt(key).status == expected_status
+    assert guidance.receipt(key).status == outcome
     assert guidance.receipt(key).entry.metadata["expected_turn_id"] == turn_id
     if status == "submitted_batch":
-        # 投影失败时整笔都没提交（无残留提交批次），恢复后只送达消费一次。
-        assert kept_paths(sub_dir, "*.json") == []
+        # 权威提交批次已落盘，重放幂等补齐回执投影后仍只送达消费一次。
+        assert len(kept_paths(sub_dir, "*.json")) == 1
         assert kept_paths(ack_dir, "*.json") == []
         monkeypatch.setattr(agent_control, "_read_guidance_receipt", read)
-        assert guidance.submissions.mark_submitted(turn_id, [entry], attempt_id=turn_id) == (entry.guidance_id,)
         assert guidance.acknowledgements.consume_submitted(turn_id, [entry]) == (entry.guidance_id,)
         assert len(kept_paths(sub_dir, "*.json")) == 1
         assert len(kept_paths(ack_dir, "*.json")) == 1
@@ -743,14 +738,11 @@ def test_guidance_replay_refreshes_receipt_before_reserving_successor(tmp_path, 
         assert after["status"] == "consumed" and not starts
         assert len(repo.attempts_for_run(agent_run_id)) == 1
     elif status == "consumed_batch":
-        # 投影失败时整笔确认都没提交（无确认批次、未标 delivered），恢复后只消费一次。
-        assert len(kept_paths(sub_dir, "*.json")) == 1
-        assert kept_paths(ack_dir, "*.json") == []
-        assert guidance.ledger.delivered_at(entry.guidance_id) == 0.0
-        monkeypatch.setattr(agent_control, "_read_guidance_receipt", read)
-        assert guidance.acknowledgements.consume_submitted(turn_id, [entry]) == (entry.guidance_id,)
+        # 权威确认批次已落盘，重放幂等补齐回执与 delivered 投影后不重复消费。
         assert len(kept_paths(sub_dir, "*.json")) == 1
         assert len(kept_paths(ack_dir, "*.json")) == 1
+        assert guidance.ledger.delivered_at(entry.guidance_id) > 0.0
+        monkeypatch.setattr(agent_control, "_read_guidance_receipt", read)
         after = send_agent_guidance(agent, **args)
         assert after["status"] == "consumed" and not starts
         assert len(repo.attempts_for_run(agent_run_id)) == 1

@@ -112,10 +112,11 @@ def _installation_stub():
 
 # LLM: 转正 9b 探针 1（停机后重建池）。server_close() 不等还在跑的工作线程，stop 之后晚到的
 #   面板请求或事件中心取池会再建一个没人关的打开池，它拉起的插件进程之后再也没人收。
-def test_late_panel_request_after_stop_cannot_rebuild_an_open_pool():
+def test_late_panel_request_after_stop_cannot_rebuild_an_open_pool(tmp_path):
     from agent_py_agent.agent.gateway_parts import http_service
 
     server = http_service.GatewayHTTPServer.__new__(http_service.GatewayHTTPServer)
+    server.paths = SimpleNamespace(root=tmp_path)
     server.coordinator_memory_resources = None  # 与真实Count0构造一致；不绕过stop关闭语义。
     server.server = None
     server._thread = None

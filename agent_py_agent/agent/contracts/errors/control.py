@@ -98,6 +98,11 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "当前owner/task-local的运行意图定位页缺失；核对原运行身份及事实根，按用户原话确认输出位置，不把unknown当作无意图，不枚举历史、补造定位页或自动重放。",
     ),
     error_entry(
+        "RUN_INTENT_LOCATOR_INVALID", "storage",
+        RecoveryAction.CHANGE_STRATEGY,
+        "当前owner/task-local的运行意图定位页读不出或格式不对；核对原运行身份及事实根，按用户原话确认输出位置，不把unknown当作无意图，不枚举历史、补造定位页或自动重放。",
+    ),
+    error_entry(
         'BACKGROUND_AGENT_LIMIT_REACHED', 'resource', RecoveryAction.CHANGE_STRATEGY,
         '后台身份已满，空闲或暂停也占名额。先调 business_execution(action="background_agents.list", params={}, request_id=...) 找同空间 available 助手，用 tasks.assign 派活。确需退役时用 background_agents.retire(disposition=drain)，不取消在途任务；退役其他会话的助手先征得用户确认。不转前台、换owner或停止无关任务。',
     ),

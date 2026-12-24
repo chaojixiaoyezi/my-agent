@@ -17,6 +17,7 @@ from agent_py_agent.agent.gateway_parts.owner_retention import (
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.response_renderer import read_gateway_terminal_response_file
 from agent_py_agent.agent.settings.config import load_config
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_resolver import (
     OwnerIdentity,
@@ -33,14 +34,15 @@ _WEEK = 7 * 86400
 
 @pytest.fixture(params=["local", "feishu"])
 def owner(tmp_path, request):
-    home = ensure_my_agent_home(tmp_path / "home")
-    if request.param == "feishu":
-        scoped = ensure_owner_home(home.root, OwnerIdentity.provider_user("feishu", "w4-user"))
-        home = home_paths_with_owner(home, scoped)
-    paths = gateway_paths_from_root(home.owner_workspace_dir / "runtime/services/gateway")
-    paths.root.mkdir(parents=True, mode=0o700, exist_ok=True)
-    segments.start_gateway_terminal_packing(paths, deadline=time.monotonic() + 5, loose_grace_seconds=60)
-    return request.param, home, paths
+    with kept_files.writable_process_scope(False):
+        home = ensure_my_agent_home(tmp_path / "home")
+        if request.param == "feishu":
+            scoped = ensure_owner_home(home.root, OwnerIdentity.provider_user("feishu", "w4-user"))
+            home = home_paths_with_owner(home, scoped)
+        paths = gateway_paths_from_root(home.owner_workspace_dir / "runtime/services/gateway")
+        paths.root.mkdir(parents=True, mode=0o700, exist_ok=True)
+        segments.start_gateway_terminal_packing(paths, deadline=time.monotonic() + 5, loose_grace_seconds=60)
+        yield request.param, home, paths
 
 
 def _submit(owner, key, when, *, success=True, pending=False):
