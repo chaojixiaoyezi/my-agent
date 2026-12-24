@@ -1369,7 +1369,9 @@ def _dispatch_pending_request(
     paths: GatewayPaths, request: _PendingGatewayRequest, lane: tuple, *,
     claims: GatewayClaimContinuations | None = None,
 ) -> str:
-    resumed = queued_steer_expiry.resume_expired_steer(paths, request.path)
+    # 读不出正文的照旧先核对，不能当成普通消息放过去。
+    resumed = (queued_steer_expiry.resume_expired_steer(paths, request.path)
+               if not request.payload or queued_steer_expiry.names_target_turn(request.payload) else None)
     if resumed is not None:
         return "blocked" if resumed == "blocked" else "resumed"
     if _request_deferred_until_later(request):
@@ -3198,7 +3200,8 @@ def _close_claimed_parent_capabilities(
                         or payload.get("status") != "processing"
                         or (attempt_id and payload.get("execution_attempt_id") != attempt_id)
                         or (lease_epoch and payload.get("lease_epoch") != lease_epoch)
-                        or gateway_terminal_exists(paths, processing_path.name)):
+                        # 领取时已经查过封存件；领到之后只有本次执行会写它的终态。
+                        or gateway_terminal_exists(paths, processing_path.name, include_sealed=False)):
                     return
                 authority = request_binding.gateway_runtime_authority(payload, request_id)
                 runtime = payload.get("conversation_runtime")

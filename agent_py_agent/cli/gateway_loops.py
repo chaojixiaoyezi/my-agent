@@ -5717,8 +5717,9 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                     if vetoed:
                         delay = cap
                     elif not reset or retries:
+                        # 新事实由每2秒一次的签名复核带来，到期点由下面的日程给出；空规划只是兜底，按 1、4、16 秒拉开。
                         streak = self._owner_idle_streaks.get(owner_key, 0) + 1
-                        delay = min(cap, retry_delay, 0.5 * (2 ** min(streak, 5)))
+                        delay = min(cap, retry_delay, 0.5 * (2 ** min(2 * streak - 1, 5)))
                     if delay:
                         delay = self._owner_plan_idle_delay(
                             scheduler, delay, planned_at, vetoed, paged=callable(incomplete), deadline=deadline,

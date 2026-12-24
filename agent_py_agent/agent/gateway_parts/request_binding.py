@@ -20,6 +20,7 @@ from ..conversation.run_claim import (
     conversation_run_lane,
 )
 from ..owner_activity_index import orphan_changes
+from ..runtime_db.repository import current_request_stage_timing
 from ..runtime_errors import DataCorruptionError
 from ..user_space import kept_files
 from . import request_timeline
@@ -69,8 +70,8 @@ def record_gateway_request_stage(path: Path, request: dict, stage: str, *, at: f
     return _publish_gateway_stage(request, expected, result, write_started, locked_at)
 
 
-# LLM: 阶段时间只是遥测，不为它单独提交：先记在本次执行的请求对象上，由紧接着的 bind_conversation_claim、
-#   bind_runtime_authority 合进热记录；没走到执行绑定就结束的请求由 flush_gateway_request_stages 补一次。
+# LLM: 阶段时间只是遥测，不为它单独提交：先记在本次执行的请求对象和共用的那一份上，由紧接着的 bind_conversation_claim、
+#   bind_runtime_authority 合进热记录；收尾时 flush_gateway_request_stages 再对一次，已经都在就什么也不写。
 # 函数用途: 记下一段受理到开工时间，暂不落盘。
 def note_gateway_request_stage(path: Path, request: dict, stage: str, *, at: float | None = None) -> dict:
     _, update, result = _gateway_stage_update(path, request, stage, at)
@@ -79,7 +80,7 @@ def note_gateway_request_stage(path: Path, request: dict, stage: str, *, at: flo
     return result
 
 
-# 函数用途: 执行绑定之前就要结束的请求，把还只在内存里的阶段时间补进热记录，终态照它抄。
+# 函数用途: 收尾前把还只在内存里的阶段时间补进热记录，终态照它抄；绑定时已经写进去的不再写。
 def flush_gateway_request_stages(path: Path, request: dict) -> None:
     bound = request.get("runtime_authority")
     if (isinstance(bound, dict) and bound.get("gateway_execution_attempt_id") == request.get("execution_attempt_id")
@@ -112,7 +113,8 @@ def _gateway_stage_update(path, request, stage, at, *, execution_attempt_id: str
         identity = (str(current.get("id") or path.stem), str(current.get("execution_attempt_id") or ""), current.get("lease_epoch", 0))
         if identity != expected:
             return current
-        for previous in (request.get("request_stage_timing"), current.get("request_stage_timing")):
+        # 派发时记下的几段只在派发方手里，从本次执行共用的那一份取来，随这次写入一起落盘。
+        for previous in (request.get("request_stage_timing"), current_request_stage_timing(), current.get("request_stage_timing")):
             if (isinstance(previous, dict) and previous.get("execution_attempt_id") == expected[1]
                     and previous.get("lease_epoch") == expected[2]):
                 result.update(previous)
@@ -155,8 +157,6 @@ def _gateway_stage_update(path, request, stage, at, *, execution_attempt_id: str
 
 
 def _share_stage_timing(result):
-    from ..runtime_db.repository import current_request_stage_timing
-
     active = current_request_stage_timing()
     if active is not None:
         active.update(result)
@@ -316,7 +316,8 @@ class GatewayTaskBindingWriter:
         # 领到车道的时间随这次绑定一起落盘；代次对不上时合并自己不做事，绑定仍按下面的规则裁决。
         carry_stages = (_gateway_stage_update(self.request_path, self.request, "", None,
                                               execution_attempt_id=self.execution_attempt_id)[1]
-                        if isinstance(self.request, dict) and self.request.get("request_stage_timing") else dict)
+                        if isinstance(self.request, dict) and (self.request.get("request_stage_timing")
+                                                               or current_request_stage_timing()) else dict)
 
         # LLM: T is held by the caller; the JSON lock preserves concurrent heartbeat fields.
         # 函数用途: 在当前回合锁内只更新执行绑定，不覆盖租约、停止标记或展示任务。

@@ -148,7 +148,7 @@ def _tick(case) -> None:
     case.supervisor._submit_ready_thread_ticks()
 
 
-# LLM: 首拍会建立或同步签名（首次打开规划 WAL 连接可能触发一次稳态刷新），随后连续空规划按 1/2/4/8/10 秒退避并在 cap 内重新检查。
+# LLM: 首拍会建立或同步签名（首次打开规划 WAL 连接可能触发一次稳态刷新），随后连续空规划按 1/4/10 秒退避并在 cap 内重新检查。
 # 函数用途: 驱动多拍规划并断言指数退避节拍确实生效且无误提交。
 def _assert_exponential_backoff_ticks(case) -> None:
     supervisor = case.supervisor
@@ -165,7 +165,7 @@ def _assert_exponential_backoff_ticks(case) -> None:
     else:
         pytest.fail("未能在初始签名稳定后进入空闲退避")
 
-    expected_delays = (1.0, 2.0, 4.0, 8.0, 10.0)
+    expected_delays = (1.0, 4.0, 10.0)
     first_delay = round(supervisor._owner_next_check_at[base_key] - case.mono[0], 6)
     assert first_delay == 1.0
 

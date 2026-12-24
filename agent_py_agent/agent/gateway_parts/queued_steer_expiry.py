@@ -20,18 +20,22 @@ from .response_renderer import read_gateway_terminal_envelope_report
 from .standalone_sources import require_standalone_request
 
 
+# LLM: 过期只属于写明了目标回合的插话。普通消息是不是已经有终态，领取时在同一把锁里核对（claim_request），这里不必再问一遍。
+# 函数用途: 这条请求有没有写明要插进哪一轮。
+def names_target_turn(request: dict) -> bool:
+    metadata = request.get("metadata")
+    return isinstance(metadata, dict) and metadata.get("expected_turn_id") not in (None, "")
+
+
 # LLM: 只读且只处理从未执行的输入；目标必须同冻结owner和原会话，旧恢复责任交回原链，不借任意合法终态过期。
 # 函数用途: 根据结构化目标终态生成过期响应；普通消息及未结束的目标返回None。
 def queued_steer_expiry_response(paths: GatewayPaths, request: dict, *, blocking: bool = True) -> dict | None:
-    if _has_execution_responsibility(request):
+    if not names_target_turn(request) or _has_execution_responsibility(request):
         return None
     committed = _committed_expiry(paths, request, blocking=blocking)
     if committed is not None:
         return committed["terminal_response"]
-    metadata = request.get("metadata")
-    target = metadata.get("expected_turn_id") if isinstance(metadata, dict) else None
-    if target is None or target == "":
-        return None
+    target = request["metadata"]["expected_turn_id"]
     if (not isinstance(target, str) or not target.strip() or target in {".", ".."}
             or any(char in target for char in ("/", "\\", "\x00"))):
         raise DataCorruptionError("invalid_expected_turn_id")

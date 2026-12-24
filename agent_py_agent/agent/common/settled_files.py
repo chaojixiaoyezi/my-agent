@@ -99,9 +99,14 @@ def _signature_or_none(name: str) -> tuple[int, ...] | None:
 
 # LLM: 签名先于 look 取得，看的途中有人改，下一次就对不上。数据库要连它的 -wal 一起列：提交先只写在那里。
 # 函数用途: 从这几个文件得出的结论；它们一个都没变过就直接给上次的，否则重新得出。question 是这个问题的名字，同名必须问的是同一件事。
-def settled_answer(question: str, files: Sequence[str | os.PathLike[str]], look: Callable[[], _Answer]) -> _Answer:
+#   first 是第一个文件在同一步里已经看到的样子：早看一眼只会更保守，不必再问系统一次。
+def settled_answer(
+    question: str, files: Sequence[str | os.PathLike[str]], look: Callable[[], _Answer], *, first: os.stat_result | None = None,
+) -> _Answer:
     looked_at = time.time_ns()
-    signatures, key = tuple(_signature_or_none(os.fspath(path)) for path in files), question + "\0"
+    seen = () if first is None else (cache_stat_signature(first),)
+    signatures = seen + tuple(_signature_or_none(os.fspath(path)) for path in files[len(seen):])
+    key = question + "\0"
     kept = _SETTLED.get(key)
     if kept is not None and kept[0] == signatures:
         return kept[1]

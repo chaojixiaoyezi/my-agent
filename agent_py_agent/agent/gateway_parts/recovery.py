@@ -1596,8 +1596,8 @@ def publish_terminal_response_projection(paths: GatewayPaths, request_id: str, p
 
     path = gateway_response_path(paths, request_id)
     is_kept = kept_files.active_ref(path) is not None
-    has_archive = kept_files.has_archive(paths.root) if is_kept else (paths.receipt_archive / "segments").is_dir()
-    if (kept_files.exists(path) if is_kept else os.path.lexists(path)) or has_archive:
+    # 还没有热件时，封存件由下面写入的那一笔里查一次就够。
+    if kept_files.exists(path) if is_kept else os.path.lexists(path) or (paths.receipt_archive / "segments").is_dir():
         report = read_json_snapshot(path, trusted_root=paths.root, deadline=gateway_cleanup_deadline())
         if isinstance(report.source_error, (json.JSONDecodeError, UnicodeDecodeError)):
             repair_incomplete_terminal_projection(paths.root, path, projection)
@@ -1613,7 +1613,8 @@ def publish_terminal_response_projection(paths: GatewayPaths, request_id: str, p
         if not current and (kept_files.has_archive(paths.root) if is_kept else (paths.receipt_archive / "segments").is_dir()):
             from .runtime_file_retention import lookup_gateway_terminal_segment
 
-            raw = lookup_gateway_terminal_segment(paths, "responses", path.name, deadline=gateway_cleanup_deadline())
+            raw = (lookup_gateway_receipt_bytes(path, deadline=gateway_cleanup_deadline()) if is_kept else
+                   lookup_gateway_terminal_segment(paths, "responses", path.name, deadline=gateway_cleanup_deadline()))
             if raw is not None and json.dumps(json.loads(raw), sort_keys=True) == json.dumps(projection, sort_keys=True):
                 raise _TerminalResponseAlreadyPacked
         return projection

@@ -45,10 +45,10 @@ def _supervisor(tmp_path, monkeypatch, *, cap=10.0):
 
 
 # LLM: 用单调时钟精确走过每一个截止点，不sleep或放宽次数断言。
-# 函数用途: 验证连续空规划按1、2、4、8、10秒退避并封顶。
+# 函数用途: 验证连续空规划按1、4、10秒退避并封顶。
 def test_empty_owner_exponential_backoff_and_cap(tmp_path, monkeypatch):
     supervisor, _scheduler, clock, calls, _submitted = _supervisor(tmp_path, monkeypatch)
-    for delay in (1.0, 2.0, 4.0, 8.0, 10.0, 10.0):
+    for delay in (1.0, 4.0, 10.0, 10.0):
         supervisor._submit_ready_thread_ticks()
         assert getattr(supervisor, "_owner_next_check_at", {}).get("base") == pytest.approx(clock[0] + delay)
         before = list(calls)
@@ -56,7 +56,7 @@ def test_empty_owner_exponential_backoff_and_cap(tmp_path, monkeypatch):
         supervisor._submit_ready_thread_ticks()
         assert calls == before
         clock[0] += 0.01
-    assert len(calls) == 6
+    assert len(calls) == 4
 
 
 # LLM: 只改变真实配置值，关闭或无效上限不能残留旧的等待截止点。

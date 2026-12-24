@@ -15,7 +15,8 @@ from .readonly_sqlite import ProjectionReadUnavailableError, readonly_sqlite_con
 
 # 函数用途: 库里除了 bookkeeping 那几张记账用的表，是不是一行都没有；库不在也算。文件没变过就用上次的回答，不再打开。
 def holds_nothing(path: Path, *, bookkeeping: frozenset[str]) -> bool:
-    if step_looks.entry(path) is None:
+    info = step_looks.entry(path)
+    if info is None:
         return True
 
     def look() -> bool:
@@ -26,6 +27,6 @@ def holds_nothing(path: Path, *, bookkeeping: frozenset[str]) -> bool:
                        for name in names if name not in bookkeeping)
 
     try:
-        return settled_answer(f"holds only {sorted(bookkeeping)} {path}", (path, f"{path}-wal"), look)
+        return settled_answer(f"holds only {sorted(bookkeeping)} {path}", (path, f"{path}-wal"), look, first=info)
     except (OSError, sqlite3.Error, ProjectionReadUnavailableError):  # keep: 读不了就说不准，照旧打开，由那里报出原来的错误
         return False
