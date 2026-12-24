@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import sqlite3
@@ -34,11 +35,13 @@ from ..common.nofollow_fs import (
     unlink_file_beneath,
 )
 from ..memory_archive._storage_dates import _date_key as _day_key
+from ..user_space import kept_files
 from .gateway_history_restore import history_restore_supported
-from .io import gateway_cleanup_deadline, locked_file_transition
+from .io import gateway_cleanup_deadline, locked_file_transition, read_json_file_report
 from .recovery_pending_index import maintain_private_projection, private_projection_connection
 from .request_audit_records import _outcome_entry, _record_owner
 
+_LOG = logging.getLogger(__name__)
 _SCHEMA_VERSION = 1
 # 历史索引单批可包含的索引记录数。
 _BATCH_LIMIT = 32
@@ -191,6 +194,15 @@ def _history_writer(path: Path) -> _HistoryWriter:
         return writer
 
 
+def _entry(payload: dict) -> _Append:
+    request_id = str(payload.get("id") or payload.get("request_id") or "").strip()
+    if not request_id:
+        raise ValueError("gateway history projection requires request_id")
+    body = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    encoded = body.encode("utf-8")
+    return _Append(request_id, payload, body, len(encoded) + 1, hashlib.sha256(encoded).hexdigest())
+
+
 def _export_file_size(path):
     try:
         return path.stat().st_size
@@ -335,14 +347,51 @@ class GatewayHistoryIndex:
     def _upgrade_upper(self, conn):
         return int(self._meta(conn, "publish_legacy_upper")) if self._meta(conn, "publish_upgrade_done") != "1" else 0
 
+    # LLM: 历史库只是副本。请求号和完成标记在网关库的同一笔提交里，进程被杀也不漏；正文就在规范终态里，抄的时候再取。
+    # 函数用途: 把一个已经封口的请求排进队，返回这次该不该把队里的一起抄进历史库。
+    def hold(self, request_id: str) -> bool:
+        with kept_files.transaction(self.paths.root, scope="gateway") as conn:
+            held = conn.execute("INSERT INTO gateway_history_waiting(request_id) VALUES (?)", (request_id,)).lastrowid
+        return held % _EXPORT_GROUP_ROWS == 0
+
+    # LLM: 先抄进历史库再从队里去掉；中间被杀，下次同一批再抄一遍，内容相同的不会重复。
+    # 函数用途: 把排着的请求全部抄进历史库。
+    def take(self) -> None:
+        if not kept_files.is_enabled(self.paths.root, scope="gateway"):
+            return
+        while True:
+            with kept_files.read_connection(self.paths.root) as conn:
+                waiting = conn.execute("SELECT seq, request_id FROM gateway_history_waiting ORDER BY seq LIMIT ?",
+                                       (_BATCH_LIMIT,)).fetchall()
+            if not waiting:
+                return
+            entries = [_entry(response) for _seq, request_id in waiting if (response := self._answer_of(request_id))]
+            with self._writer_connection() as conn:
+                self._write_appends(conn, entries, list, lambda _staged: None)
+            with kept_files.transaction(self.paths.root, scope="gateway", durable=False) as conn:
+                conn.execute("DELETE FROM gateway_history_waiting WHERE seq<=?", (waiting[-1][0],))
+
+    def _answer_of(self, request_id: str) -> dict | None:
+        report = read_json_file_report(self.paths.terminal / f"{request_id}.json", context="gateway.history.waiting")
+        response = report.payload.get("terminal_response")
+        if report.load_error is None and isinstance(response, dict):
+            return response
+        # 规范终态读不出来，恢复车道自己会报；这一条不抄，别的照抄。
+        _LOG.warning("GATEWAY_HISTORY_SOURCE_UNREADABLE request_id=%s", request_id)
+        return None
+
+    # LLM: 每个查历史的入口先走这里，刚结束的请求也查得到。
+    # 函数用途: 查之前，把排着的抄进来。
+    def _take_before_reading(self) -> None:
+        if not kept_files.is_writable_process():
+            return
+        try:
+            self.take()
+        except (OSError, ValueError, sqlite3.Error) as exc:  # keep: 历史库写不进去时照样能查已有的；排着的还在，下次再抄
+            _LOG.warning("GATEWAY_HISTORY_STILL_WAITING root=%s error=%s", self.paths.root, type(exc).__name__)
+
     def append(self, payload: dict, *, deadline: float | None = None) -> bool:
-        request_id = str(payload.get("id") or payload.get("request_id") or "").strip()
-        if not request_id:
-            raise ValueError("gateway history projection requires request_id")
-        body = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-        encoded = body.encode("utf-8")
-        entry = _Append(request_id, payload, body, len(encoded) + 1, hashlib.sha256(encoded).hexdigest())
-        del encoded
+        entry = _entry(payload)
         if deadline is None:
             deadline = gateway_cleanup_deadline()
         return _history_writer(self.path).submit(self, entry, deadline=deadline)
@@ -582,6 +631,7 @@ class GatewayHistoryIndex:
     # LLM: 固定预算持久化游标，重开对象/进程仍继续；只迁移原文件，不阻塞新请求。
     # 函数用途: 对旧JSONL执行一次可恢复的有界迁移。
     def migrate_batch(self) -> dict:
+        self._take_before_reading()
         with self.connection() as conn:
             self._flush_pending(conn)
             report = self._migrate_batch(conn)
@@ -815,6 +865,7 @@ class GatewayHistoryIndex:
 
     def maintenance_step(self, *, cutoff):
         """原lane的一次写门：先补缺失键，再沿原retention游标执行。"""
+        self.take()
         with self._writer_connection() as conn:
             with self._transaction(conn):
                 self._flush_pending(conn)
@@ -838,6 +889,7 @@ class GatewayHistoryIndex:
     def audit_page(self, query, *, window_only=False):
         """有界 keyset 只读；游标绑定来源身份、过滤和投影代次。"""
         from .request_audit_records import _index_audit_page
+        self._take_before_reading()
         return _index_audit_page(self, query, window_only=window_only)
 
     # LLM: 错误保留位置和类别，不保留可能敏感的坏正文。
@@ -848,6 +900,7 @@ class GatewayHistoryIndex:
     # LLM: 诊断读取不推进迁移，不将投影提升为终态权威。
     # 函数用途: 点读一个历史摘要。
     def get(self, request_id: str) -> dict | None:
+        self._take_before_reading()
         with self.connection() as conn:
             row = conn.execute("SELECT body FROM history WHERE request_id=?", (request_id,)).fetchone()
             return json.loads(row[0]) if row else None
@@ -855,6 +908,7 @@ class GatewayHistoryIndex:
     # LLM: keyset只返回固定批次，不用OFFSET也不物化全历史。
     # 函数用途: 为离线重建按请求号读取有界页。
     def page(self, *, after: str, limit: int = 128) -> list[dict]:
+        self._take_before_reading()
         with self.connection() as conn:
             rows = conn.execute("SELECT body FROM history WHERE request_id>? ORDER BY request_id LIMIT ?", (after, min(128, max(1, limit)))).fetchall()
             return [json.loads(row[0]) for row in rows]

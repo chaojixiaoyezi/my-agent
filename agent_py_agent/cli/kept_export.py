@@ -75,6 +75,7 @@ def person_exports_after_files() -> tuple[TableExport, ...]:
 # LLM: 和个人的登记表同一个规矩：网关库里旧版没有的表，不在这里导出，就要在 GATEWAY_PROJECTIONS 里清空。
 # 函数用途: 列出网关库里的专用表，以及把它们写回旧小库的函数。
 def gateway_table_exports() -> tuple[tuple[tuple[str, ...], Callable[[Path], object]], ...]:
+    from ..agent.gateway_parts.gateway_history_index import GatewayHistoryIndex
     from ..agent.gateway_parts.paths import gateway_paths_from_root
     from ..agent.gateway_parts.runtime_file_retention import export_terminal_segments_to_legacy
     from ..agent.gateway_parts.terminal_closeout_intent import export_closeout_intents_to_files
@@ -87,6 +88,7 @@ def gateway_table_exports() -> tuple[tuple[tuple[str, ...], Callable[[Path], obj
 
     return (
         (("gw_owner_activity", "gw_deadline_revisions", "gw_orphan_meta", "gw_orphan_changes"), owner_activity),
+        (("gateway_history_waiting",), lambda root: GatewayHistoryIndex(gateway_paths_from_root(root)).take()),
         (("gateway_closeout_intents",),
          lambda root: export_closeout_intents_to_files(gateway_paths_from_root(root))),
         (("gw_seg_files", "gw_seg_tails", "gw_seg_scan", "gw_seg_policy", "gw_seg_cohort"),

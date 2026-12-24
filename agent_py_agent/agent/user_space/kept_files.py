@@ -109,6 +109,11 @@ _GATEWAY_AUX_SCHEMA_SQL = (
         mtime_ns INTEGER NOT NULL,
         PRIMARY KEY(request_id, attempt_id)
     )""",
+    # 已经封口、还没抄进历史库的请求号；攒够一组一起抄（gateway_parts/gateway_history_index.py）。
+    """CREATE TABLE IF NOT EXISTS gateway_history_waiting (
+        seq INTEGER PRIMARY KEY,
+        request_id TEXT NOT NULL
+    )""",
     """CREATE TABLE IF NOT EXISTS gateway_inbox_reservations (
         request_id TEXT PRIMARY KEY,
         owner_key TEXT NOT NULL,

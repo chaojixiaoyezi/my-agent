@@ -114,6 +114,7 @@ from . import (
     terminal_closeout_intent,
 )
 from . import logging as side_effect_logging
+from .gateway_history_index import GatewayHistoryIndex
 from .inbox_fairness import GatewayLaneFairness, gateway_inbox_owner
 from .io import (
     GatewayLockDeadlineExpired,
@@ -3650,8 +3651,17 @@ def _try_retire_settled_turn_locks(paths, rid, attempt, store, agent, archive, r
             health_metrics.TERMINAL_CLOSEOUT.add(skip)
 
 
+# 函数用途: 把排着的一组请求抄进历史库；抄不成只报错，还排着，下一组再抄。
+def _copy_finished_requests_to_history(history, request_id):
+    try:
+        history.take()
+    except recovery.DERIVED_RECORD_ERRORS as exc:
+        side_effect_logging._report_gateway_side_effect_error("archive_gateway_history", request_id, exc)
+
+
 # LLM: 规范终态已经封口，这里的四份都是可重建的派生记录，任何一份写失败都只报副作用错误，由后台 projector 补齐。
-#   历史在另一个库，先写它：写成了，流文件、答复投影和完成标记才能用同一笔提交一次写完；没写成就不写完成标记。
+#   网关的小文件都在一个库里时，流文件、答复投影、排队抄历史的请求号和完成标记是同一笔提交；攒够一组才写另一个历史库。
+#   还在用文件的网关先写历史：写成了才写完成标记。
 #   2026-11-17 W3：历史库头损坏时每个已封口回合都抛 DatabaseError，不能让它打断本轮队列扫描，答复投影也照常写出。
 # 函数用途: 终态提交之后补齐历史、流文件、答复投影和完成标记。
 def _publish_claimed_terminal_projections(paths, request_id, response, *, settlement_pending=None):
@@ -3660,16 +3670,23 @@ def _publish_claimed_terminal_projections(paths, request_id, response, *, settle
         display = recovery.gateway_terminal_response_projection(paths, request_id, response)
         recovery.publish_terminal_response_projection(paths, request_id, display)
 
+    history = GatewayHistoryIndex(paths) if kept_files.is_enabled(paths.root, scope="gateway") else None
+    group_full = False
     try:
-        append_gateway_history_once(paths, response)
+        if history is None:
+            append_gateway_history_once(paths, response)
     except recovery.DERIVED_RECORD_ERRORS as exc:
         side_effect_logging._report_gateway_side_effect_error("archive_gateway_history", request_id, exc)
     else:
         try:
             with kept_files.one_commit(paths.root):
                 publish_answer()
+                if history is not None:
+                    group_full = history.hold(request_id)
                 recovery.mark_gateway_terminal_projection_complete(paths, request_id, response,
                                                                    settlement_pending=settlement_pending)
+            if group_full:
+                _copy_finished_requests_to_history(history, request_id)
             return
         except recovery.DERIVED_RECORD_ERRORS as exc:
             # 完成标记只是可重建加速索引，不能因标记写失败反过来把成功回合改成失败；答复投影下面单独再写。

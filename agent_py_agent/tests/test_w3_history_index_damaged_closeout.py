@@ -8,13 +8,14 @@ is a rebuildable projection, not the completion record.
 from __future__ import annotations
 
 import json
+import sqlite3
 import urllib.request
 
 import pytest
 
 from agent_py_agent.agent.backends import get_backend
 from agent_py_agent.agent.core import SimpleAgent
-from agent_py_agent.agent.gateway_parts import request_worker
+from agent_py_agent.agent.gateway_parts import gateway_history_index, request_worker
 from agent_py_agent.agent.gateway_parts.client_credentials import GatewayClientCredentials
 from agent_py_agent.agent.gateway_parts.http_service import (
     GatewayHTTPServer,
@@ -56,6 +57,7 @@ def gateway(tmp_path):
 
 def test_closeout_completes_and_the_damaged_index_is_replaced_once(gateway, monkeypatch):
     agent, paths, ask = gateway
+    monkeypatch.setattr(gateway_history_index, '_EXPORT_GROUP_ROWS', 1)  # every closeout copies its request at once
     first = ask('第一条合成请求', 'w3-history-1')
     assert request_worker._process_gateway_request_path(agent, paths, paths.inbox / (first + '.json'), 'w')
     first_marker = paths.root / 'projection_state' / 'terminal_complete' / (first + '.json')
@@ -80,10 +82,12 @@ def test_closeout_completes_and_the_damaged_index_is_replaced_once(gateway, monk
     for request_id in (second, third):
         assert (paths.done / (request_id + '.json')).exists()
         assert json.loads((paths.root / 'responses' / (request_id + '.json')).read_text())['status'] == 'done'
-    # The request that meets the damage sets the file aside; its history row waits for the projector, so it has no
-    # completion stamp yet. The next request already writes into the new index.
+    # The request that meets the damage sets the file aside and keeps waiting in the gateway database, together with its
+    # completion stamp. The next request writes both into the new index.
     assert reported == [('archive_gateway_history', second, 'DatabaseError')]
-    assert (stamped(second), stamped(third)) == (False, True)
+    assert (stamped(second), stamped(third)) == (True, True)
+    with sqlite3.connect(index) as conn:
+        assert {second, third} <= {row[0] for row in conn.execute('SELECT request_id FROM history')}
     kept = [path for path in paths.root.glob('history_index.sqlite3.damaged-*') if not path.name.endswith(('-wal', '-shm'))]
     assert [path.read_bytes()[:16] for path in kept] == [damaged[:16]]
     assert index.read_bytes()[:16] == b'SQLite format 3\x00'
