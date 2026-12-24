@@ -267,14 +267,17 @@ def read_request_facts(paths, request_id, *, expected_owner, installation_ref):
 
 
 def _read_request_observation(paths, request_id, *, expected_owner, installation_ref, observe_hot_when_archive_pending=False):
+    from ..user_space import kept_files
+
     try:
         validate_opaque_id(request_id, kind="plugin_request")
     except ValueError as error:
         raise HostAPIError("INVALID_SCHEMA") from error
     try:
-        receipt, provenance = _read_receipt(paths, request_id, expected_owner, installation_ref)
-        row, folder = _read_execution(paths, receipt, observe_hot_when_archive_pending=observe_hot_when_archive_pending)
-        return _request_facts(receipt, provenance, row, folder), row
+        with kept_files.readonly_probe_scope(paths.root, scope="gateway"):
+            receipt, provenance = _read_receipt(paths, request_id, expected_owner, installation_ref)
+            row, folder = _read_execution(paths, receipt, observe_hot_when_archive_pending=observe_hot_when_archive_pending)
+            return _request_facts(receipt, provenance, row, folder), row
     except HostAPIError:
         raise
     except (DataCorruptionError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as error:
