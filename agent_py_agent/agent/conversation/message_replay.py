@@ -28,7 +28,7 @@ class _ReplayWindow:
 
     def _load(self, offset: int, length: int) -> None:
         size = max(length, min(self._through - offset, _REPLAY_BUFFER_MAX_BYTES))
-        if hasattr(os, "pread"):
+        if hasattr(os, "pread"):  # absent: Windows does not provide POSIX pread.
             self._block = os.pread(self._descriptor, size, offset)
         else:  # Windows retains the same seek/read on this private descriptor.
             os.lseek(self._descriptor, offset, os.SEEK_SET)
