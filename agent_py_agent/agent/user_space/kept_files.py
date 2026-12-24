@@ -631,6 +631,12 @@ def _borrow_read_connection(
         with _borrow_gateway_connection(db_path, initialize=False) as conn:
             yield conn
         return
+    if db_key not in _USER_REPOS and not os.path.isdir(root):
+        from ..runtime_db.schema import nobody_connection
+
+        with nobody_connection() as conn:
+            yield conn
+        return
     writable = _WRITABLE_PROCESS if writable_hint is None else writable_hint
     if not writable and db_key not in _USER_REPOS:
         with _user_repo(root, writable=False)._runtime_connection() as conn:
@@ -778,6 +784,10 @@ def is_family_marked(root: Path, family: KeptFileFamily) -> bool:
     if fam_key in _ENABLED_FAMILIES:
         return True
     db_path = db_path_for_root(root, family.scope)
+    opened = open_transaction(db_path)
+    if opened is not None:
+        # 本线程正开着写事务：看到的标记可能还没提交，回滚就不算数，不记进缓存。
+        return _query_family_enabled_in_db(opened, family.name, family.scope)
     if not os.path.exists(db_path):
         return False
 
@@ -848,22 +858,39 @@ def has_legacy_archive(root: Path) -> bool:
     return exists_now
 
 
+class _LegacyLook:
+    """一类旧文件已经在这个写事务里看过、接过。排在最外层提交之后才记到全进程，事务回滚就不算看过。"""
+
+    __slots__ = ("key", "finish")
+
+    def __init__(self, key: str, finish: Callable[[], None]) -> None:
+        self.key, self.finish = key, finish
+
+    def __call__(self) -> None:
+        self.finish()
+
+
+# 函数用途: 本线程正开着的写事务里是不是已经接过这一类旧文件，接过就等它提交，不再把整个旧目录读一遍。
+def _looked_in_this_transaction(root: Path, scope: KeptScope, key: str) -> bool:
+    pending = _LOCAL.after_commits.get(str(db_path_for_root(root, scope)), ())
+    return any(isinstance(item, (_LegacyLook, _Adoption)) and item.key == key for item in pending)
+
+
 def _ensure_family_active(root: Path, family: KeptFileFamily) -> bool:
     """确保指定类可用：已打标则每进程至多巡检一次回退遗留旧文件；未打标仅在会写的进程中当场切换。"""
     probe = _in_readonly_probe(root, family.scope)
     if probe is not None:
         return family.name in _probe_family_changes_map(probe)
     fam_key = _family_cache_key(root, family)
-    if fam_key in _ENABLED_FAMILIES:
-        if _WRITABLE_PROCESS and fam_key not in _CHECKED_LEGACY_FAMILIES:
-            _reconcile_reappeared_legacy_files(root, family)
-        return True
-    if is_family_marked(root, family):
-        if _WRITABLE_PROCESS and fam_key not in _CHECKED_LEGACY_FAMILIES:
+    if fam_key in _ENABLED_FAMILIES or is_family_marked(root, family):
+        if (_WRITABLE_PROCESS and fam_key not in _CHECKED_LEGACY_FAMILIES
+                and not _looked_in_this_transaction(root, family.scope, fam_key)):
             _reconcile_reappeared_legacy_files(root, family)
         return True
     if not _WRITABLE_PROCESS:
         return False
+    if family.scope == "user" and not os.path.isdir(root):
+        return True  # 还没有这个人：读到的就是“没有”；第一次真写时才建他的文件夹和库
     switch_family(root, family)
     return True
 
@@ -2318,14 +2345,14 @@ def _scan_family_legacy_files(root: Path, family: KeptFileFamily) -> list[tuple[
     return found
 
 
-def _read_legacy_records(items: list[tuple[str, Path]], older: OlderFiles) -> list[tuple[str, bytes, int]]:
-    records: list[tuple[str, bytes, int]] = []
+def _read_legacy_records(items: list[tuple[str, Path]], older: OlderFiles) -> Iterator[tuple[str, bytes, int]]:
+    """一份一份读，读一份交一份：老用户一类就有几万份，不能先全读进内存。"""
     for key, file_path in items:
-        with older.one_source(file_path):
+        body = None
+        with _held_when_bad(file_path):
             body = older.read(file_path)
-            if body is not None:
-                records.append((key, body, older.mtime_ns(file_path)))
-    return records
+        if body is not None:
+            yield key, body, older.mtime_ns(file_path)
 
 
 #: 旧内容读不懂、前后对不上、没有权限读时会抛的错。读盘出错、空间不足不在内，那些过会儿再接就好。
@@ -2382,11 +2409,21 @@ class OlderFiles:
         self._databases: dict[Path, tuple[_FileStamp | None, ...]] = {}
         self._afterwards: list[Callable[[], None]] = []
         self._sources: list[OlderFiles] = []
+        self._undo: list[tuple[dict[Path, object], Path, object]] | None = None
+
+    def count(self) -> int:
+        return len(self._files)
+
+    def _keep(self, stamps: dict[Path, object], path: Path, stamp: object) -> None:
+        if self._undo is not None:
+            self._undo.append((stamps, path, stamps.get(path)))
+        stamps[path] = stamp
 
     @contextmanager
     def one_source(self, what: object, conn: sqlite3.Connection | None = None) -> Iterator[None]:
         """单独接一份旧来源。它的内容坏了只影响它自己：撤掉它刚写进库的行，原件不动，记一条日志，然后接着往下走。"""
-        before = dict(self._files), dict(self._databases), list(self._afterwards), list(self._sources)
+        outer, self._undo = self._undo, []
+        afterwards, sources = len(self._afterwards), len(self._sources)
         if conn is not None:
             conn.execute("SAVEPOINT older_source")
         try:
@@ -2395,7 +2432,17 @@ class OlderFiles:
             hold_older(what, exc)
             if conn is not None:
                 conn.execute("ROLLBACK TO older_source")
-            self._files, self._databases, self._afterwards, self._sources = before
+            for stamps, path, before in reversed(self._undo):
+                if before is None:
+                    del stamps[path]
+                else:
+                    stamps[path] = before
+            del self._afterwards[afterwards:], self._sources[sources:]
+            self._undo = []
+        finally:
+            if outer is not None:
+                outer += self._undo
+            self._undo = outer
         if conn is not None:
             conn.execute("RELEASE older_source")
 
@@ -2422,14 +2469,14 @@ class OlderFiles:
             return None
         if stamp is None:
             return None
-        self._files[path] = stamp
+        self._keep(self._files, path, stamp)
         return body
 
     def note(self, path: Path) -> None:
         """登记一份由调用方自己读的旧文件，要在读之前登记。"""
         stamp = _file_stamp(path)
         if stamp is not None:
-            self._files[path] = stamp
+            self._keep(self._files, path, stamp)
 
     def mtime_ns(self, path: Path) -> int:
         return self._files[path][3]
@@ -2441,7 +2488,7 @@ class OlderFiles:
         if stamp[0] is None:
             yield None
             return
-        self._databases[path] = stamp
+        self._keep(self._databases, path, stamp)
         conn = sqlite3.connect(f"{Path(os.path.abspath(path)).as_uri()}?mode=ro", uri=True, timeout=timeout)
         try:
             conn.execute("BEGIN")
@@ -2451,7 +2498,7 @@ class OlderFiles:
 
     def drop_database(self, path: Path) -> None:
         """登记一份不用读的旧小库（能从别处重建出来的索引），提交以后连同旁边的文件一起收走。"""
-        self._databases[path] = _database_stamp(path)
+        self._keep(self._databases, path, _database_stamp(path))
 
     def afterwards(self, action: Callable[[], None]) -> None:
         self._afterwards.append(action)
@@ -2521,9 +2568,8 @@ def adopt_tables(
     marked = is_name_marked(root, name, scope=scope)
     if not _WRITABLE_PROCESS:
         return marked
-    pending = _LOCAL.after_commits.get(str(db_path_for_root(root, scope)), ())
-    if any(isinstance(item, _Adoption) and item.key == key for item in pending):
-        return True  # 本线程这个事务里刚接手过，等它提交
+    if _looked_in_this_transaction(root, scope, key):
+        return True
     older, has_older, readable = OlderFiles(), True, False
     with older.one_source(name):
         has_older = found()
@@ -2570,10 +2616,8 @@ def _unlink_legacy_file_and_lock(file_path: Path) -> bool:
 def _insert_switched_family_rows(
     conn: sqlite3.Connection,
     family: KeptFileFamily,
-    records: list[tuple[str, bytes, int]],
+    records: Iterable[tuple[str, bytes, int]],
 ) -> int:
-    if not records:
-        return 0
     imported = 0
     for key, body, mtime_ns in records:
         next_rev = _bump_family_changes_in_tx(conn, family.name)
@@ -2641,8 +2685,9 @@ def switch_family(
                 after_commit(root, _mark_already_committed, scope=family.scope)
             else:
                 older = OlderFiles()
-                records = _read_legacy_records(_scan_family_legacy_files(root, family), older)
-                imported = _insert_switched_family_rows(conn, family, records)
+                imported = _insert_switched_family_rows(
+                    conn, family, _read_legacy_records(_scan_family_legacy_files(root, family), older))
+                read = older.count()
                 if _crash_hook is not None:
                     _crash_hook("after_import")
                 switched_ns = time.time_ns()
@@ -2665,10 +2710,10 @@ def switch_family(
                         _crash_hook("after_marker")
                     if _crash_hook is not None:
                         _crash_hook("before_unlink")
-                    removed_box[0] = len(records)
+                    removed_box[0] = read
                     if older.retire():
                         _CHECKED_LEGACY_FAMILIES.add(fam_key)
-                after_commit(root, _finish_switch, scope=family.scope)
+                after_commit(root, _LegacyLook(fam_key, _finish_switch), scope=family.scope)
     except (sqlite3.OperationalError, OSError) as exc:
         _raise_clear_switch_error(family, exc)
 
@@ -2681,7 +2726,7 @@ def switch_family(
 
 
 def _merge_reappeared_rows_in_tx(
-    conn: sqlite3.Connection, family: KeptFileFamily, records: list[tuple[str, bytes, int]],
+    conn: sqlite3.Connection, family: KeptFileFamily, records: Iterable[tuple[str, bytes, int]],
 ) -> int:
     """又冒出来的旧文件只有一条规则：早于切换时刻的是没删干净的残件，不要；比库里那行新的覆盖它；其余以库为准。"""
     updated = 0
@@ -2708,7 +2753,7 @@ def _reconcile_reappeared_legacy_files(root: Path, family: KeptFileFamily) -> in
     """标记已存在时每进程每类检查一次旧目录：早于切换时刻的残文件只删不导入，晚于切换时刻且比行新则覆盖导入。"""
     fam_key = _family_cache_key(root, family)
     if not _scan_family_legacy_files(root, family):
-        after_commit(root, lambda: _CHECKED_LEGACY_FAMILIES.add(fam_key), scope=family.scope)
+        after_commit(root, _LegacyLook(fam_key, lambda: _CHECKED_LEGACY_FAMILIES.add(fam_key)), scope=family.scope)
         return 0
     updated = 0
     with transaction(root, scope=family.scope, durable=True) as conn:
@@ -2719,7 +2764,7 @@ def _reconcile_reappeared_legacy_files(root: Path, family: KeptFileFamily) -> in
         def _unlink_and_mark() -> None:
             if older.retire():
                 _CHECKED_LEGACY_FAMILIES.add(fam_key)
-        after_commit(root, _unlink_and_mark, scope=family.scope)
+        after_commit(root, _LegacyLook(fam_key, _unlink_and_mark), scope=family.scope)
     return updated
 
 

@@ -1733,6 +1733,27 @@ class _RuntimeFenceCursor:
 # 自动 DROP，避免升级时破坏用户历史，旧 acceptance 表仅作为惰性遗留数据。
 #   完成摘要与初始化同事务，连接工厂只在显式作用域跟踪语句，不改变独立 transaction 调用方。
 # 类用途: 初始化 runtime.db、执行安全的幂等迁移并提供 SQLite 连接。
+_NOBODY_IMAGES: list[bytes] = []
+
+
+# LLM: 陌生人、已经删掉的人、写错的编号都会被查一眼；看一眼不能给他建文件夹和库。
+# 函数用途: 这个人不存在时给读的一方看的库：表都在、一行没有，只在内存里，用完就没。
+@contextmanager
+def nobody_connection() -> Iterator[sqlite3.Connection]:
+    conn = sqlite3.connect(":memory:", isolation_level=None)
+    try:
+        conn.row_factory = sqlite3.Row
+        if not _NOBODY_IMAGES:
+            RuntimeSchemaMixin._execute_runtime_schema(conn, _BASE_RUNTIME_SQL)
+            RuntimeSchemaMixin._apply_runtime_migrations(conn)
+            _NOBODY_IMAGES.append(conn.serialize())
+        else:
+            conn.deserialize(_NOBODY_IMAGES[0])
+        yield conn
+    finally:
+        conn.close()
+
+
 class RuntimeSchemaMixin:
     """连接与建表。模式对齐 local_storage.schema（WAL+外键+busy_timeout）。"""
 
