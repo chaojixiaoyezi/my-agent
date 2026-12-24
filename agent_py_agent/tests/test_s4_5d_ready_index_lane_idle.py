@@ -34,6 +34,14 @@ from agent_py_agent.cli import gateway_loops
 from agent_py_agent.cli.gateway_loop_backoff import IdleBackoff, LaneIdle
 
 
+@pytest.fixture(autouse=True)
+def _legacy_ready_index_mode():
+    from agent_py_agent.agent.user_space import kept_files
+
+    with kept_files.writable_process_scope(False):
+        yield
+
+
 def _paths(tmp_path):
     paths = gateway_paths_from_root((tmp_path / "gateway").resolve())
     request_worker.ensure_gateway_folders(paths)
