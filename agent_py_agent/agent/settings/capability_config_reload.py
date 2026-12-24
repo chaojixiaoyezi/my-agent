@@ -227,7 +227,8 @@ def _read_capability_config(
 def _legacy_location_warning(root: object) -> str | None:
     if root is None:
         return None
-    legacy = Path(root) / "agent_py_agent" / "config" / "capability_config.yaml"
+    project_root = Path(root)
+    legacy = project_root.joinpath("agent_py_agent", "config", "capability_config.yaml")
     if not legacy.exists():
         return None
     bundled = bundled_capability_config_path()
@@ -241,7 +242,7 @@ def _legacy_location_warning(root: object) -> str | None:
             _LEGACY_WARNING_CACHE.move_to_end(key)
             return _LEGACY_WARNING_CACHE[key]
         warning = (f"旧位置 {legacy} 有一份 capability 配置文件（不是随包默认），已不再读取；"
-                   f"用户 capability 配置统一放在 {Path(root) / 'config' / 'capability_config.yaml'}。")
+                   f"用户 capability 配置统一放在 {project_root.joinpath('config', 'capability_config.yaml')}。")
         try:
             result = None if legacy.read_bytes() == bundled.read_bytes() else warning
         except OSError:
