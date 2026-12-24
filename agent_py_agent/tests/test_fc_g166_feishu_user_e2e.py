@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_py_agent.agent.backends import get_backend
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts.request_worker import _resolve_request_agent
 from agent_py_agent.agent.settings.config import AgentConfig
@@ -122,6 +123,7 @@ def test_feishu_user_with_four_damaged_legacy_files_still_chats_and_logs_four_ho
                 tmp_path / "ws",
             )
             alice = _resolve_request_agent(base_agent, _feishu_req("alice"))
+            alice.backend = get_backend("echo", alice.config)
             reply = alice.run("你好，请回复确认")
             assert isinstance(reply.response, str) and reply.response.strip()
 
@@ -133,6 +135,7 @@ def test_feishu_user_with_four_damaged_legacy_files_still_chats_and_logs_four_ho
 
             # 另一位飞书用户 bob 正常启动并对话
             bob = _resolve_request_agent(base_agent, _feishu_req("bob"))
+            bob.backend = get_backend("echo", bob.config)
             bob_reply = bob.run("你好，bob 测试")
             assert isinstance(bob_reply.response, str) and bob_reply.response.strip()
             assert kept_files.read(bob_thread) == bob_thread_bytes
