@@ -34,6 +34,7 @@ from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, sqlite_error_details
 from ..io.sqlite_pool import open_budgeted_sqlite
 from ..io.sqlite_scope import SQLiteCommitDurability, sqlite_commit_durability
+from ..observability import health_metrics
 from ..runtime_db.recovery_guard import (
     classify_sqlite_operational_error,
     runtime_connection_served_at,
@@ -944,17 +945,28 @@ def _require_ref(
 
 
 # 函数用途: 拿到写权再开始；给了 wait_ms 就最多等这么久，等不到报 BlockingIOError，由调用方留到下一次。
-def _begin_write(conn: sqlite3.Connection, db_path: Path, wait_ms: int | None) -> None:
-    if wait_ms is None:
-        conn.execute("BEGIN IMMEDIATE")
-        return
-    with sqlite_attempt_busy_timeout(conn, wait_ms):
-        try:
+def _begin_write(
+    conn: sqlite3.Connection,
+    db_path: Path,
+    wait_ms: int | None,
+    *,
+    observe_wait: bool = False,
+) -> None:
+    asked = health_metrics.monotonic() if observe_wait else 0.0
+    try:
+        if wait_ms is None:
             conn.execute("BEGIN IMMEDIATE")
-        except sqlite3.OperationalError as exc:
-            if exc.sqlite_errorcode & 0xFF != sqlite3.SQLITE_BUSY:
-                raise
-            raise BlockingIOError(errno.EAGAIN, "another writer holds the database", str(db_path)) from exc
+            return
+        with sqlite_attempt_busy_timeout(conn, wait_ms):
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode & 0xFF != sqlite3.SQLITE_BUSY:
+                    raise
+                raise BlockingIOError(errno.EAGAIN, "another writer holds the database", str(db_path)) from exc
+    finally:
+        if observe_wait:
+            health_metrics.SQLITE_DB_WRITE_WAIT.observe(health_metrics.monotonic() - asked, str(db_path))
 
 
 @contextmanager
@@ -975,7 +987,7 @@ def transaction(
     if depth > 0:
         conn = _LOCAL.conns[db_key]
         if not conn.in_transaction:
-            _begin_write(conn, db_path, wait_ms)
+            _begin_write(conn, db_path, wait_ms, observe_wait=(scope == "gateway"))
         _LOCAL.txn_depth[db_key] = depth + 1
         try:
             yield conn
@@ -988,7 +1000,7 @@ def transaction(
         conn, _ = _checkout_gateway_connection(db_path, initialize=True)
         try:
             conn.execute(f"PRAGMA synchronous={durability.value}")
-            _begin_write(conn, db_path, wait_ms)
+            _begin_write(conn, db_path, wait_ms, observe_wait=True)
         except BaseException:
             _release_gateway_connection(db_key, conn)
             raise

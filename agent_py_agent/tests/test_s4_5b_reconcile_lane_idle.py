@@ -15,10 +15,21 @@ import json
 import threading
 import time
 
+import pytest
+
 from agent_py_agent.agent.gateway_parts import recovery_pending_index as pending
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.cli import gateway_loops
 from agent_py_agent.cli.gateway_loop_backoff import IdleBackoff, LaneIdle
+
+KEPT_VIEW = False
+
+
+@pytest.fixture(autouse=True)
+def _legacy_disk_layout():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 def _receipt(directory, name):

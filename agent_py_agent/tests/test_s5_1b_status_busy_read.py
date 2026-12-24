@@ -15,9 +15,12 @@ import sqlite3
 import threading
 import time
 
+import pytest
+
 from agent_py_agent.agent.gateway_parts import request_active_index
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.io import sqlite_pool
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.test_s5_1_status_active_index import (
     _drain,
     _record,
@@ -25,6 +28,14 @@ from agent_py_agent.tests.test_s5_1_status_active_index import (
     _state,
 )
 from agent_py_agent.tests.test_s5_1_status_active_index import spool as _spool_fixture
+
+KEPT_VIEW = False
+
+
+@pytest.fixture(autouse=True)
+def _legacy_disk_layout():
+    with kept_files.writable_process_scope(False):
+        yield
 
 # pytest 按名字找夹具：别名导入后在模块级赋值（仓库惯例），参数名不与导入名重名。
 spool = _spool_fixture

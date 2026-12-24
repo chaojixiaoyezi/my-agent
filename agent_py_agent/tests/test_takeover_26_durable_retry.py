@@ -10,7 +10,16 @@ from agent_py_agent.agent.backends.errors import ProviderTransientError
 from agent_py_agent.agent.gateway_parts import recovery, request_binding, request_execution
 from agent_py_agent.agent.gateway_parts import request_worker as rw
 from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.cli import gateway_loops
+
+KEPT_VIEW = False
+
+
+@pytest.fixture(autouse=True)
+def _legacy_disk_layout():
+    with kept_files.writable_process_scope(False):
+        yield
 from agent_py_agent.cli.models import GatewayRunContext
 from agent_py_agent.tests.test_opus60_0b_admission import (
     _ask,

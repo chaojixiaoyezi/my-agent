@@ -41,7 +41,16 @@ from agent_py_agent.agent.gateway_parts.recovery import (
 from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.tooling import pty_sessions as pty
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+
+KEPT_VIEW = False
+
+
+@pytest.fixture(autouse=True)
+def _legacy_disk_layout():
+    with kept_files.writable_process_scope(False):
+        yield
 from agent_py_agent.tests.support.ci_authenticated_gateway import authenticated_middleware
 from agent_py_agent.tests.test_gateway_client_history_healthy20 import case as case
 from agent_py_agent.tests.test_gateway_client_history_healthy20 import post
@@ -438,30 +447,31 @@ def test_eighty_concurrent_http_stops_each_prove_original_queued_request(tmp_pat
             shutdown.wait(0.25)
         pytest.fail(f"{conversation}/{request_id} has no complete receipt: {code} {result}")
 
-    try:
-        server.start()
-        with ThreadPoolExecutor(8) as admission:
-            originals = list(admission.map(admit, range(count)))
-        # 停机到来前没有状态读或人工预热。所有原候选由真实 HTTP 接单的写前登记覆盖。
-        with ThreadPoolExecutor(count + 1) as workers:
-            maintenance = workers.submit(maintain)
-            stops = [workers.submit(stop, original) for original in originals]
-            ready_to_stop.set()
-            try:
-                operation_ids = [future.result() for future in stops]
-            finally:
-                shutdown.set()
-            maintenance.result()
-        assert len(set(operation_ids)) == count
-        for (_, request_id), operation_id in zip(originals, operation_ids, strict=True):
-            receipt = operations.read_gateway_control_operation(paths, operation_id)
-            assert receipt.stop_manifest["candidates"]["requests"] == [request_id]
-            assert receipt.stop_manifest["acted"]["requests"] == [request_id]
-            assert _settled((agent, paths, server), paths.inbox / f"{request_id}.json")
-        assert _obligations((agent, paths, server)) == []
-        assert not list(paths.inbox.glob("*.json")) and not list(paths.processing.glob("*.json"))
-    finally:
-        server.stop()
+    with kept_files.writable_process_scope(True):
+        try:
+            server.start()
+            with ThreadPoolExecutor(8) as admission:
+                originals = list(admission.map(admit, range(count)))
+            # 停机到来前没有状态读或人工预热。所有原候选由真实 HTTP 接单的写前登记覆盖。
+            with ThreadPoolExecutor(count + 1) as workers:
+                maintenance = workers.submit(maintain)
+                stops = [workers.submit(stop, original) for original in originals]
+                ready_to_stop.set()
+                try:
+                    operation_ids = [future.result() for future in stops]
+                finally:
+                    shutdown.set()
+                maintenance.result()
+            assert len(set(operation_ids)) == count
+            for (_, request_id), operation_id in zip(originals, operation_ids, strict=True):
+                receipt = operations.read_gateway_control_operation(paths, operation_id)
+                assert receipt.stop_manifest["candidates"]["requests"] == [request_id]
+                assert receipt.stop_manifest["acted"]["requests"] == [request_id]
+                assert _settled((agent, paths, server), paths.inbox / f"{request_id}.json")
+            assert _obligations((agent, paths, server)) == []
+            assert not list(paths.inbox.glob("*.json")) and not list(paths.processing.glob("*.json"))
+        finally:
+            server.stop()
 
 
 @pytest.mark.parametrize("shape", ["fresh", "resumed", "legacy"])

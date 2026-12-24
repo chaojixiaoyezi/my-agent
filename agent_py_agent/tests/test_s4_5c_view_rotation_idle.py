@@ -230,6 +230,7 @@ def test_in_process_publish_failure_wakes_the_backed_off_rotation(tmp_path, monk
             raise sqlite3.OperationalError("disk I/O error")
 
         monkeypatch.setattr(list_index.SessionListIndex, "_publish_projection", broken)
+        monkeypatch.setattr(list_index.SessionListIndex, "_rt_publish", broken)
         with pytest.raises(sqlite3.OperationalError):
             index.publish(store.session_tasks._path(task.task_id))
         assert views._owner_wake.is_set(), "发布失败（投影没跟上）立即唤醒"
