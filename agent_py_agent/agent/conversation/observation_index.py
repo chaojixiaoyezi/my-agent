@@ -2099,13 +2099,19 @@ class ObservationIndex:
 
     def _pending_result(self, limit, *, wake=None, thread_id=None, after=None, paging=False, deadline=None,
                         observation_ids=None):
-        if paging and deadline is not None and time.monotonic() >= deadline:
-            raise ObservationIndexIncomplete("observation planning deadline expired")
-        db_scope = self.ensure_obs_db_active()
+        if paging and deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ObservationIndexIncomplete("observation planning deadline expired")
+            db_scope = self.ensure_obs_db_active(wait_ms=int(remaining * 1000))
+        else:
+            db_scope = self.ensure_obs_db_active()
         if db_scope is not None:
             owner_root, conv_scope = db_scope
             flags = query_conv_turn_flags(owner_root, conv_scope, storage=self.storage)
             if not flags.has_unhandled_observations:
+                if paging and deadline is not None and time.monotonic() >= deadline:
+                    raise ObservationIndexIncomplete("observation planning deadline expired")
                 self.last_work = {"bytes_read": 0, "bytes_written": 0, "json_decodes": 0, "candidate_rows": 0}
                 return [], None
             events: list[ObservationEvent] = []
@@ -2136,35 +2142,44 @@ class ObservationIndex:
                     if after is not None:
                         where += " AND (observed_at, observation_id) > (?, ?)"
                         args.extend((after[0], after[1]))
-                    sql = (
-                        f"SELECT observed_at, observation_id, event_json "
-                        f"FROM conversation_observations WHERE {where} "
-                        f"ORDER BY observed_at, observation_id"
-                    )
-                    fetch_limit = (limit + 1) if paging else limit
-                    if fetch_limit > 0:
-                        sql += " LIMIT ?"
-                        args.append(fetch_limit)
-                    raw_rows = conn.execute(sql, args).fetchall()
-            if paging and len(raw_rows) > limit:
-                raw_rows = raw_rows[:limit]
-                cursor = (float(raw_rows[-1][0]), str(raw_rows[-1][1]))
-            for i, row in enumerate(raw_rows):
-                if paging and deadline is not None and time.monotonic() >= deadline:
-                    if i == 0:
-                        raise ObservationIndexIncomplete("observation planning deadline expired")
-                    previous = raw_rows[i - 1]
-                    cursor = (float(previous[0]), str(previous[1]))
-                    break
-                ev = ObservationEvent.from_dict(json.loads(str(row[2])))
-                if ev.handled_at > 0:
-                    ev = replace(ev, handled_at=0.0)
-                events.append(ev)
+                    if paging:
+                        # 多取一把键判断有没有下一页；哨兵不取正文，当前行按次从游标读。
+                        sql = (
+                            "WITH page AS (SELECT seq, observed_at, observation_id FROM conversation_observations "
+                            f"WHERE {where} ORDER BY observed_at, observation_id LIMIT ?) "
+                            "SELECT p.observed_at, p.observation_id, CASE WHEN row_number() "
+                            "OVER (ORDER BY p.observed_at, p.observation_id) <= ? THEN "
+                            "(SELECT event_json FROM conversation_observations o WHERE o.seq=p.seq) END AS event_json "
+                            "FROM page p ORDER BY p.observed_at,p.observation_id"
+                        )
+                        args.extend((limit + 1, limit))
+                    else:
+                        sql = f"SELECT observed_at, observation_id, event_json FROM conversation_observations WHERE {where} ORDER BY observed_at,observation_id"
+                        if limit > 0:
+                            sql += " LIMIT ?"
+                            args.append(limit)
+                    raw_rows = conn.execute(sql, args)
+                last = None
+                selected = 0
+                for row in raw_rows:
+                    if paging and (selected == limit or (deadline is not None and time.monotonic() >= deadline)):
+                        if last is None:
+                            raise ObservationIndexIncomplete("observation planning deadline expired")
+                        cursor = last
+                        break
+                    ev = ObservationEvent.from_dict(json.loads(str(row[2])))
+                    if ev.handled_at > 0:
+                        ev = replace(ev, handled_at=0.0)
+                    events.append(ev)
+                    selected += 1
+                    last = (float(row[0]), str(row[1]))
+                if paging and not events and deadline is not None and time.monotonic() >= deadline:
+                    raise ObservationIndexIncomplete("observation planning deadline expired")
             self.last_work = {
                 "bytes_read": 0,
                 "bytes_written": 0,
                 "json_decodes": len(events),
-                "candidate_rows": len(raw_rows),
+                "candidate_rows": selected,
             }
             if not paging:
                 check_io_deadline(deadline)
