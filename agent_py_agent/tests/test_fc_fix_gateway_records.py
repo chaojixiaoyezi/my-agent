@@ -17,7 +17,7 @@ from agent_py_agent.tests.kept_helpers import kept_exists, kept_json, put_kept
 def paths(tmp_path):
     root = tmp_path / "gateway"
     root.mkdir()
-    kept_files.enable_root(root, scope="gateway")
+    kept_files.enable_gateway_on_startup(root)
     try:
         yield gateway_paths_from_root(root)
     finally:
@@ -171,7 +171,7 @@ def test_closeout_storage_disposition_uses_sqlite_type_not_message():
         terminal_closeout_intent.TerminalCloseoutContentConflict("content differs"))
 
 
-def test_activity_limit_has_overflow_witness_and_unknown_is_not_empty(paths):
+def test_activity_limit_has_overflow_witness_and_one_unreadable_record_hides_nobody(paths):
     from agent_py_agent.agent.gateway_parts.request_active_index import read_active_shards
 
     for name in ("a", "b"):
@@ -180,7 +180,7 @@ def test_activity_limit_has_overflow_witness_and_unknown_is_not_empty(paths):
     assert view.names == ("a.json", "b.json")
     put_kept(paths.processing / "ordinary-unreadable.json", b"")
     view = read_active_shards(paths.inbox, ("user:test-user",), limit=3)
-    assert view.gap == "STATUS_ACTIVE_INDEX_UNREADABLE"
+    assert (view.names, view.gap) == (("a.json", "b.json"), "")
 
 
 def test_latest_on_both_media_missing_receipt_and_original_size_bound(paths):

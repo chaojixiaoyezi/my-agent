@@ -52,7 +52,7 @@ def _make_request_payload(request_id: str, *, state: str = "queued", owner_id: s
 def test_all_ten_gateway_families_pending_index_and_move_changes(tmp_path):
     root = tmp_path / "gw"
     root.mkdir()
-    kept_files.enable_root(root, scope="gateway")
+    kept_files.enable_gateway_on_startup(root)
     try:
         gateway_fams = [f for f in FAMILIES.values() if f.scope == "gateway"]
         assert len(gateway_fams) >= 10
@@ -96,7 +96,7 @@ def test_all_ten_gateway_families_pending_index_and_move_changes(tmp_path):
 def test_chunks_streaming_cross_process_resume_large_and_closeout_ingest(tmp_path):
     root = tmp_path / "gw"
     root.mkdir()
-    kept_files.enable_root(root, scope="gateway")
+    kept_files.enable_gateway_on_startup(root)
     paths = gw_paths.gateway_paths_from_root(root)
     req_id = "req-stream-large"
     proc_req = paths.processing / f"{req_id}.json"
@@ -170,7 +170,7 @@ print(json.dumps({"offset": len(data), "count": len(lines), "texts": [l["text"] 
 def test_chunks_mid_reply_kill_9_preserves_stream_file_for_resume(tmp_path):
     root = tmp_path / "gw"
     root.mkdir()
-    kept_files.enable_root(root, scope="gateway")
+    kept_files.enable_gateway_on_startup(root)
     kept_files.close_connections(root, scope="gateway")
     proc_chunks = root / "requests" / "processing" / "req-kill9.chunks.jsonl"
 
@@ -181,7 +181,7 @@ from agent_py_agent.agent.gateway_parts import stream_writer
 from agent_py_agent.agent.user_space import kept_files
 
 root = Path(sys.argv[1])
-kept_files.enable_root(root, scope="gateway")
+kept_files.enable_gateway_on_startup(root)
 chunk_path = root / "requests" / "processing" / "req-kill9.chunks.jsonl"
 stream_writer.open_chunk_stream(chunk_path)
 stream_writer.write_chunk_event(chunk_path, {"type": "text", "text": "part-1"})
@@ -203,7 +203,7 @@ os._exit(99)
 def test_closeout_enospc_rollback_preserves_processing_and_stream_file(tmp_path):
     root = tmp_path / "gw"
     root.mkdir()
-    kept_files.enable_root(root, scope="gateway")
+    kept_files.enable_gateway_on_startup(root)
     paths = gw_paths.gateway_paths_from_root(root)
     req_id = "req-enospc"
     proc_req = paths.processing / f"{req_id}.json"
@@ -236,7 +236,7 @@ def test_closeout_enospc_rollback_preserves_processing_and_stream_file(tmp_path)
 def test_no_redundant_small_dbs_or_transition_locks_created(tmp_path):
     root = tmp_path / "gw"
     root.mkdir()
-    kept_files.enable_root(root, scope="gateway")
+    kept_files.enable_gateway_on_startup(root)
     paths = gw_paths.gateway_paths_from_root(root)
     try:
         # 触发入箱准入、就绪索引、恢复待办索引与终态意图
@@ -283,7 +283,7 @@ def test_no_redundant_small_dbs_or_transition_locks_created(tmp_path):
 def test_plugin_host_and_audit_read_rows_and_retention_deletes_nothing_unarchived(tmp_path):
     root = tmp_path / "gw"
     root.mkdir()
-    kept_files.enable_root(root, scope="gateway")
+    kept_files.enable_gateway_on_startup(root)
     paths = gw_paths.gateway_paths_from_root(root)
     try:
         # 1. plugin_host/requests.py 读库行
@@ -324,7 +324,7 @@ def test_export_all_roundtrip_requests_chunks_and_responses(tmp_path):
     root = tmp_path / "gw"
     exported = tmp_path / "exported_gw"
     root.mkdir()
-    kept_files.enable_root(root, scope="gateway")
+    kept_files.enable_gateway_on_startup(root)
     paths = gw_paths.gateway_paths_from_root(root)
     try:
         done_req = paths.done / "req-exp-1.json"
@@ -349,7 +349,7 @@ def test_export_all_roundtrip_requests_chunks_and_responses(tmp_path):
 def test_single_question_lifecycle_zero_files_and_commit_and_syscall_budgets(tmp_path, monkeypatch):
     root = tmp_path / "gw"
     root.mkdir()
-    kept_files.enable_root(root, scope="gateway")
+    kept_files.enable_gateway_on_startup(root)
     paths = gw_paths.gateway_paths_from_root(root)
     req_id = "req-budget-1"
     try:

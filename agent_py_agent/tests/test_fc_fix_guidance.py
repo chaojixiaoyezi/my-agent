@@ -253,7 +253,7 @@ def test_dirty_receipt_restores_three_projections_and_keeps_unknown_marker(tmp_p
         finally:
             kept_files.close_connections(owner, scope="user")
 
-def test_each_domain_reads_only_its_own_legacy_sources_before_begin(tmp_path, monkeypatch):
+def test_each_domain_reads_only_its_own_legacy_sources_and_the_ledgers_before_begin(tmp_path, monkeypatch):
     from agent_py_agent.agent.conversation.observation_index import _ConversationOlderFiles
 
     owner = tmp_path / "home/owners/local/alice"
@@ -272,7 +272,8 @@ def test_each_domain_reads_only_its_own_legacy_sources_before_begin(tmp_path, mo
     read = _ConversationOlderFiles.read
 
     def inspect(files, path):
-        assert kept_files.open_transaction(kept_files.db_path_for_root(owner, "user")) is None
+        # 账本先读好再拿写锁；一条一个文件的回执在写事务里一份一份读，不把几千份先攒进内存。
+        assert path == rpath or kept_files.open_transaction(kept_files.db_path_for_root(owner, "user")) is None
         seen.append(path)
         return read(files, path)
 

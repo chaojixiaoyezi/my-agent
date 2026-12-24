@@ -1,13 +1,15 @@
 """退回旧版前，把记在库里的小文件和专用表放回旧版认得的文件里：每个人、网关各有一张登记表，所有导出都从这里走。"""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
+from typing import TypeVar
 
 from ..agent.io.readonly_sqlite import readonly_sqlite_connection
 from ..agent.user_space import kept_files
 
 TableExport = tuple[tuple[str, ...], Callable[[Path], list[Path]]]
+_Export = TypeVar("_Export", bound=tuple[tuple[str, ...], Callable[[Path], object]])
 
 # 只是定位行、能从小文件重建的表：退回前清空，以后再升级时重建，不留过期的行。
 PERSON_PROJECTIONS = (
@@ -90,7 +92,7 @@ def gateway_table_exports() -> tuple[tuple[tuple[str, ...], Callable[[Path], obj
 
 # LLM: 有的专用表不在 kept_families 里留标记（例如网关历史的待补交），只数小文件会以为这个人没有要导的。
 # 函数用途: 数一处库里要导回的内容：（小文件行加专用表的行，已进库的类数）；(0, 0) 就是不用导。
-def _count(root: Path, scope: str, tables: Iterable[str]) -> tuple[int, int]:
+def _count(root: Path, scope: str, tables: Iterable[str], *, files: bool = True) -> tuple[int, int]:
     db_path = kept_files.db_path_for_root(root, scope)
     if not db_path.exists():
         return 0, 0
@@ -99,7 +101,7 @@ def _count(root: Path, scope: str, tables: Iterable[str]) -> tuple[int, int]:
     ) as conn:
         present = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         counted = [conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-                   for table in ("kept_files", *tables) if table in present]
+                   for table in (*(("kept_files",) if files else ()), *tables) if table in present]
         families = (conn.execute("SELECT COUNT(*) FROM kept_families WHERE enabled=1").fetchone()[0]
                     if "kept_families" in present else 0)
         if not any(counted) and not families and kept_files.has_kept_state(conn):
@@ -130,16 +132,24 @@ def _forget_projections(root: Path, scope: str, tables: Iterable[str]) -> None:
     kept_files.close_connections(root, scope=scope)
 
 
+# LLM: 一组导完就清空。中途被杀、再来一次时，已经清空的那几组不能再导：导出函数会用空表把上次写好的旧索引换掉。
+# 函数用途: 依次给出还有内容要导的几组专用表。
+def _with_rows(root: Path, scope: str, exports: Iterable[_Export]) -> Iterator[_Export]:
+    for tables, export in exports:
+        if _count(root, scope, tables, files=False)[0]:
+            yield tables, export
+
+
 # LLM: 定位表和专用表在前，小文件表在后：它在最后一步才擦掉全部“已进库”标记，中途被杀时剩下的下次还会导。
 # 函数用途: 导出一个人的全部内容，返回写回的文件。
 def export_person(owner_home: Path) -> list[Path]:
     _forget_projections(owner_home, "user", PERSON_PROJECTIONS)
     written: list[Path] = []
-    for tables, export in person_table_exports():
+    for tables, export in _with_rows(owner_home, "user", person_table_exports()):
         written += export(owner_home)
         _forget_projections(owner_home, "user", tables)
     written += kept_files.export_all(owner_home, scope="user")
-    for tables, export in person_exports_after_files():
+    for tables, export in _with_rows(owner_home, "user", person_exports_after_files()):
         written += export(owner_home)
         _forget_projections(owner_home, "user", tables)
     return written
@@ -147,9 +157,8 @@ def export_person(owner_home: Path) -> list[Path]:
 
 # 函数用途: 导出网关自己的全部内容，返回写回的文件。
 def export_gateway(gateway_root: Path) -> list[Path]:
-    if kept_files.db_path_for_root(gateway_root, "gateway").exists():
-        for tables, export in gateway_table_exports():
-            export(gateway_root)
-            _forget_projections(gateway_root, "gateway", tables)
+    for tables, export in _with_rows(gateway_root, "gateway", gateway_table_exports()):
+        export(gateway_root)
+        _forget_projections(gateway_root, "gateway", tables)
     _forget_projections(gateway_root, "gateway", GATEWAY_PROJECTIONS)
     return kept_files.export_all(gateway_root, scope="gateway")

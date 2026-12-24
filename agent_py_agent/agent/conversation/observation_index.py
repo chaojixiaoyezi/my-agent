@@ -862,7 +862,7 @@ class _ConversationOlderFiles(kept_files.OlderFiles):
             return None
         if initial != snapshots[path]:
             raise _ObservationReadSnapshotChanged("legacy source changed while it was read")
-        self._files[path] = snapshots[path]
+        self._keep(self._files, path, snapshots[path])
         return body
 
     def drop_database(self, path: Path) -> None:

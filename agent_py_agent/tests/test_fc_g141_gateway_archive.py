@@ -3,13 +3,20 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
+import sys
 import time
 from contextlib import closing, nullcontext
+from pathlib import Path
 
 import pytest
 
 from agent_py_agent.agent.gateway_parts import input_delivery_service as delivery
-from agent_py_agent.agent.gateway_parts import kept_archive, runtime_file_retention
+from agent_py_agent.agent.gateway_parts import (
+    kept_archive,
+    permission_bridge,
+    runtime_file_retention,
+)
 from agent_py_agent.agent.gateway_parts import owner_retention as archive
 from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
@@ -301,3 +308,100 @@ def test_export_to_1208_keeps_archived_and_live_requests(tmp_path):
     with closing(sqlite3.connect(paths.root / "archive" / "terminal-segments.sqlite3")) as conn:
         assert conn.execute("SELECT COUNT(*) FROM files WHERE name LIKE 'req-aged.%'").fetchone()[0] == 6
     _assert_readable(paths, "req-aged", seeded)
+
+
+@pytest.mark.parametrize("mark", [1, 2])
+def test_a_request_marked_as_unfinished_while_packing_stays_whole(tmp_path, monkeypatch, mark):
+    now = time.time()
+    paths = _paths(tmp_path)
+    seeded = _seed_settled_request(paths, "req-marked", ended_at=now - 8 * DAY)
+    append = kept_archive._append
+
+    def marked_meanwhile(*args):
+        with kept_files.transaction(paths.root) as conn:  # 恢复线程只改标记，记录的版本不变
+            conn.execute("UPDATE kept_files SET pending = ? WHERE family = 'gateway_request_terminal'", (mark,))
+        return append(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(kept_archive, "_append", marked_meanwhile)
+        report = _slice(paths, now)
+    assert report["unlinked"] == 0 and report["skipped"] == 1
+    assert all(kept_files.exists(path) for path in _member_paths(paths, "req-marked"))
+    with kept_files.transaction(paths.root) as conn:
+        assert conn.execute("SELECT pending FROM kept_files WHERE family = 'gateway_request_terminal'").fetchone()[0] == mark
+        conn.execute("UPDATE kept_files SET pending = 0 WHERE family = 'gateway_request_terminal'")
+    _restart(paths)
+    assert _slice(paths, now)["unlinked"] == 6
+    _assert_readable(paths, "req-marked", seeded)
+
+
+def test_a_stream_an_old_approval_still_reads_stays_until_it_is_settled(tmp_path):
+    now = time.time()
+    paths = _paths(tmp_path)
+    seeded = _seed_settled_request(paths, "req-asked", ended_at=now - 8 * DAY)
+    stream = paths.done / "req-asked.chunks.jsonl"
+    bucket = permission_bridge._approval_bucket(paths.done, "req-asked")
+    bucket.mkdir(parents=True, mode=0o700)
+    approval = bucket / f"{'a' * 24}.json"
+    write_json_file_atomic(approval, {"request_id": "req-asked", "state": "requested"})
+    assert _slice(paths, now)["unlinked"] == 5
+    assert kept_files.read(stream) == seeded[3]
+    _restart(paths)
+    assert _slice(paths, now)["unlinked"] == 0
+    write_json_file_atomic(approval, {"request_id": "req-asked", "state": "consumed", "expires_at": now - DAY})
+    _restart(paths)
+    assert _slice(paths, now)["unlinked"] == 1
+    _assert_readable(paths, "req-asked", seeded)
+
+
+@pytest.mark.parametrize("raw", [b"[]", b"3", b'{"state": 1, "prepared_request": []}'])
+def test_a_receipt_of_another_shape_does_not_stop_the_page(tmp_path, raw):
+    now = time.time()
+    paths = _paths(tmp_path)
+    _seed_settled_request(paths, "req-a", ended_at=now - 9 * DAY)
+    _seed_settled_request(paths, "req-b", ended_at=now - 8 * DAY)
+    kept_files.write(paths.root / "input_receipts/req-a.json", raw)
+    report = _slice(paths, now)
+    assert report["complete"] and report["unlinked"] == 11
+    assert kept_files.read(paths.root / "input_receipts/req-a.json") == raw
+
+
+def test_an_interrupted_way_back_can_be_finished(tmp_path, monkeypatch):
+    now = time.time()
+    paths = _paths(tmp_path)
+    _seed_settled_request(paths, "req-aged", ended_at=now - 8 * DAY)
+    _seed_settled_request(paths, "req-young", ended_at=now - DAY)
+    assert _slice(paths, now)["unlinked"] == 6
+    index = paths.root / "archive" / "terminal-segments.sqlite3"
+
+    def archived():
+        with closing(sqlite3.connect(index)) as conn:
+            return conn.execute("SELECT COUNT(*) FROM files WHERE name LIKE 'req-aged.%'").fetchone()[0]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(kept_files, "export_all", lambda *_args, **_options: (_ for _ in ()).throw(OSError("killed")))
+        with pytest.raises(OSError, match="killed"):
+            kept_export.export_gateway(paths.root)
+    assert archived() == 6
+    assert kept_export.export_gateway(paths.root)
+    assert archived() == 6 and (paths.terminal / "req-young.json").is_file()
+
+
+def test_the_offline_tool_hands_over_the_index_of_the_archive(tmp_path):
+    now = time.time()
+    paths = _paths(tmp_path)
+    _seed_settled_request(paths, "req-aged", ended_at=now - 8 * DAY)
+    assert _slice(paths, now)["unlinked"] == 6
+    kept_files.write(tmp_path / "owners/local/main/data/context/calibration.json", b"{}")
+    kept_files.close_connections()
+    result = subprocess.run(
+        [sys.executable, "-m", "agent_py_agent.cli.prepare_runtime_db_rollback", "--owner-home",
+         str(tmp_path / "owners/local/main"), "--gateway-root", str(paths.root), "--apply"],
+        cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, check=False, timeout=60,
+    )
+    assert result.stdout, result.stderr
+    receipt = json.loads(result.stdout)
+    assert receipt["state"] == "ready", json.dumps(receipt, ensure_ascii=False)
+    with closing(sqlite3.connect(paths.root / "archive" / "terminal-segments.sqlite3")) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM files WHERE name LIKE 'req-aged.%'").fetchone()[0] == 6
+    assert kept_export.count_gateway(paths.root) == (0, 0)

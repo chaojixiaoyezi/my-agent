@@ -801,8 +801,8 @@ def test_stage_b_3_delete_and_recreate_monotonic_revision(tmp_path, scope):
         kept_files.close_connections(root, scope=scope)
 
 
-def test_stage_b_4_stale_legacy_file_does_not_resurrect_deleted_row(tmp_path):
-    """审查项 4：mtime 早于 switched_ns 的旧残件只删除不回灌，不复活已删行；更新的旧件仍导入。"""
+def test_stage_b_4_stale_legacy_file_does_not_resurrect_deleted_row(tmp_path, monkeypatch):
+    """切换以后没再动过、库里又没有的旧件，分不清是没接成还是接过后删了：不回灌，也不删；动过的照常导入。"""
     owner = _owner_root(tmp_path, "owners/local/resurrect_guard")
     cal_path = owner / "data" / "context" / "calibration.json"
     try:
@@ -824,12 +824,12 @@ def test_stage_b_4_stale_legacy_file_does_not_resurrect_deleted_row(tmp_path):
         stale_ns = switched_ns - 10_000_000_000
         os.utime(cal_path, ns=(stale_ns, stale_ns))
 
-        with kept_files.writable_process_scope():
+        with monkeypatch.context() as patch, kept_files.writable_process_scope():
+            patch.setattr(kept_files, "_untouched_since", lambda path, moment: moment == switched_ns)  # 测试改不了 ctime
             assert not kept_files.exists(cal_path)
-            assert not cal_path.exists()
+        assert cal_path.read_bytes() == b'{"v":"ghost"}'
 
         kept_files.close_connections(owner, scope="user")
-        cal_path.parent.mkdir(parents=True, exist_ok=True)
         cal_path.write_bytes(b'{"v":"fresh"}')
         fresh_ns = switched_ns + 10_000_000_000
         os.utime(cal_path, ns=(fresh_ns, fresh_ns))

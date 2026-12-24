@@ -218,7 +218,7 @@ def _readonly_look_spoiled_at_exit(monkeypatch):
 
     class Spoiled:
         @contextmanager
-        def _runtime_connection(self):
+        def _runtime_connection(self, **_options):
             yield sqlite3.connect(":memory:")
             raise ProjectionReadUnavailableError("readonly SQLite cold snapshot changed")
 

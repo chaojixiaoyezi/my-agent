@@ -110,3 +110,26 @@ def test_a_process_that_only_reads_does_not_write_the_places(paths):
     with kept_files.writable_process_scope(False):
         assert archive.sealed_receipt_exists(paths, "requests/terminal/old-a.json")
         assert not runtime_file_retention.receipt_places_in_database(paths)
+
+
+@pytest.mark.parametrize("damage", [b"[]", b'{"schema_version": 1, "last_segment": 3}'])
+def test_a_damaged_old_manifest_does_not_stop_the_archive_of_the_day(paths, caplog, damage):
+    _seal(paths, "old-a")
+    (paths.root / "archive" / "receipts-manifest.json").write_bytes(damage)
+    assert runtime_file_retention.lookup_gateway_terminal_segment(paths, "requests/terminal", "new.json") is None
+    assert "GATEWAY_RECEIPT_PLACES_NOT_TAKEN_OVER" in caplog.text
+    assert not runtime_file_retention.receipt_places_in_database(paths)
+
+
+def test_places_are_copied_again_after_the_old_index_was_rebuilt(paths):
+    _seal(paths, "old-a", "old-b")
+    index = paths.root / "archive" / "receipts-index.sqlite3"
+    with closing(sqlite3.connect(index)) as conn, conn:
+        conn.execute("DELETE FROM receipts WHERE path = 'requests/terminal/old-a.json'")  # 中间缺一条，最后一条还在
+    assert not archive.sealed_receipt_exists(paths, "requests/terminal/old-a.json")
+    assert runtime_file_retention.receipt_places_in_database(paths)
+    index.unlink()
+    with kept_files.writable_process_scope(False):
+        archive.seal_gateway_receipts_slice(paths, before=100, max_entries=64, max_ms=5000, rebuild_only=True)
+    assert archive.sealed_receipt_exists(paths, "requests/terminal/old-a.json")
+    assert archive.sealed_receipt_exists(paths, "requests/terminal/old-b.json")

@@ -1143,9 +1143,20 @@ def _take_over_receipt_places(paths: GatewayPaths) -> bool:
                 db.execute("INSERT OR REPLACE INTO gw_seg_receipts_source VALUES(1,?)", (digest,))
             return rows is not None
     # keep: 旧归档坏了只影响查旧回执：照旧去读原来的库，由那里报出原来的诊断；按天的归档照常能查。
-    except (OSError, ValueError, StoreSchemaNewerError, sqlite3.Error) as exc:
+    except (OSError, ValueError, TypeError, DataCorruptionError, StoreSchemaNewerError, sqlite3.Error) as exc:
         logger.warning("GATEWAY_RECEIPT_PLACES_NOT_TAKEN_OVER path=%s reason=%s: %s", paths.root / "archive", type(exc).__name__, exc)
         return False
+
+
+# LLM: 清单没变、位置库重建过时，抄进网关库的那一份可能正是从坏掉的旧库抄来的，光看清单摘要看不出来，所以连“抄自哪份清单”一起忘掉。
+# 函数用途: 旧回执的清单或位置库换过了：下次查的时候整张重抄。
+def forget_receipt_places(paths: GatewayPaths) -> None:
+    from ..user_space import kept_files
+
+    _forget_gw_seg_ready(paths.root)
+    if _gw_seg_complete(paths):
+        with kept_files.transaction(paths.root, durable=True) as db:
+            db.execute("DELETE FROM gw_seg_receipts_source")
 
 
 def _receipts_taken_from(conn) -> str | None:

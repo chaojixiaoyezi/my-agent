@@ -97,13 +97,15 @@ def test_old_files_are_read_once_each(tmp_path, monkeypatch, count):
     assert not list(folder.glob("*.json")) if folder.exists() else True
 
 
-def test_bodies_are_not_collected_in_memory(tmp_path):
-    folder = _old_tasks(_person(tmp_path), 3)
-    older = kept_files.OlderFiles()
-    rows = kept_files._read_legacy_records([(p.name, p) for p in sorted(folder.glob("*.json"))], older)
-    assert older.count() == 0  # 还没要就还没读
-    next(rows)
-    assert older.count() == 1
+def test_bodies_are_not_collected_in_memory(tmp_path, monkeypatch):
+    person = _person(tmp_path)
+    _old_tasks(person, 3)
+    steps = []
+    real_read, real_insert = kept_files.OlderFiles.read, kept_files._insert_older_row
+    monkeypatch.setattr(kept_files.OlderFiles, "read", lambda older, path: steps.append("read") or real_read(older, path))
+    monkeypatch.setattr(kept_files, "_insert_older_row", lambda *args: steps.append("store") or real_insert(*args))
+    kept_files.switch_family(person, FAMILIES["user_ws_conv_session_task"])
+    assert steps == ["read", "store"] * 3
 
 
 def test_a_rolled_back_take_over_is_not_remembered(tmp_path):

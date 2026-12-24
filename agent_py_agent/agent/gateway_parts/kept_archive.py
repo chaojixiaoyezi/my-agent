@@ -15,6 +15,7 @@ from pathlib import Path
 from ..common.json_io import locked_json_path
 from ..common.nofollow_fs import open_directory_beneath, open_readonly_file_beneath
 from ..contracts.storage_lane_budget import cold_segment_bucket
+from ..observability.segment_io import sync_directory
 from ..runtime_errors import DataCorruptionError
 from ..user_space import kept_files
 from .paths import GatewayPaths
@@ -44,6 +45,7 @@ _COMPANIONS = (
 )
 _GROUP = (_TERMINAL, *_COMPANIONS)
 _QUEUES = ("gateway_request_pending", "gateway_request_processing")
+_STREAMS = {"gateway_chunk_done": "requests/done", "gateway_chunk_failed": "requests/failed"}
 # 晚一小时归档没有差别，攒成一批，段文件和库各落盘一次。
 # measured: 2026-12-24 测试机上 800 次请求（1000 人一小时的量）分 25 批共 2.1 秒，一批 80 毫秒，其中占着库不到 55 毫秒
 _ROUND_INTERVAL_SECONDS = 3600.0
@@ -175,16 +177,33 @@ def _group(paths: GatewayPaths, request_id: str, before: float) -> _Group | None
         settled = (all(row[1] < before * 1_000_000_000 for row in rows.values())
                    and bool(rows) and gateway_terminal_exists(paths, name))
     ready = rows if settled else {}
+    streams = [item for item in ready if item[0] in _STREAMS]
+    if streams and _stream_still_read(paths, request_id, [paths.root / _STREAMS[family] / leaf for family, leaf in streams]):
+        for item in streams:
+            del ready[item]
     if receipt is not None and _receipt_consumed(paths, name, receipt[0], before):
         ready[("gateway_input_receipt", name)] = receipt
     return _Group(request_id, ready, expected) if ready else None
 
 
+# LLM: 续看答复在归档里也读得到；直接读原来位置的只有两处：旧审批回执拿流的末尾算自己的期限，还没消费的输入引用着这个回合。
+# 函数用途: 这次请求的进度流是不是还有人要到原来的位置去读，有就先留在库里，每天再看一遍。
+def _stream_still_read(paths: GatewayPaths, request_id: str, streams: list[Path]) -> bool:
+    from .io import gateway_turn_input_refs_absent
+    from .permission_bridge import progress_tail_has_dependent_receipt
+
+    return (any(progress_tail_has_dependent_receipt(paths, request_id, stream) for stream in streams)
+            or not gateway_turn_input_refs_absent(paths, request_id))
+
+
 def _receipt_consumed(paths: GatewayPaths, name: str, raw: bytes, before: float) -> bool:
     try:
-        consumed_at = _terminal_timestamp(paths, "input_receipts", paths.root / "input_receipts" / name, json.loads(raw))
+        receipt = json.loads(raw)
+        if not isinstance(receipt, dict):
+            return False
+        consumed_at = _terminal_timestamp(paths, "input_receipts", paths.root / "input_receipts" / name, receipt)
     # keep: 这一版读不懂的回执原样留在库里，同一次请求的其他记录照常归档。
-    except (ValueError, DataCorruptionError, StandaloneSourceUnproven):
+    except (ValueError, TypeError, KeyError, DataCorruptionError, StandaloneSourceUnproven):
         return False
     return consumed_at is not None and consumed_at < before
 
@@ -219,10 +238,14 @@ def _publish_locked(paths: GatewayPaths, db, bucket: str, batch: list[_Group], r
             source.seek(offset)
             if source.read(len(blob)) != blob:
                 raise DataCorruptionError("gateway_terminal_segment_readback_invalid")
+        if offset == 0:  # 新开的段：段文件夹可能也是刚建的，它在上两层里的名字先落盘，再删库里的行
+            sync_directory(paths.root, ("archive",))
+            sync_directory(paths.root, ())
     published, packed, unlinked = [], 0, 0
     with db:
         for group, frames in ready:
-            current = kept_files.revisions(paths.root, _items(group.request_id)) == group.expected
+            current = (kept_files.revisions(paths.root, _items(group.request_id)) == group.expected
+                       and _nothing_left_to_do(db, group.request_id))
             for directory, name, relative, digest, frame in frames:
                 if current:
                     db.execute("INSERT INTO gw_seg_files VALUES(?,?,?,?,?,?,?,?,0)",
@@ -242,6 +265,12 @@ def _publish_locked(paths: GatewayPaths, db, bucket: str, batch: list[_Group], r
     result["unlinked"] += unlinked
     if published:
         _confirm(paths, segment, published)
+
+
+# 函数用途: 恢复线程有没有在这一会儿里把这次请求重新标成“没办完”或“已隔离”；标记变了，记录的版本不变。
+def _nothing_left_to_do(db, request_id: str) -> bool:
+    return db.execute("SELECT 1 FROM kept_files WHERE family = 'gateway_request_terminal' AND key = ? AND pending != 0",
+                      (f"{request_id}.json",)).fetchone() is None
 
 
 def _new_frames(paths: GatewayPaths, db, group: _Group, result: dict, now: float,

@@ -70,7 +70,7 @@ def test_file_and_db_modes_have_identical_behavior(tmp_path, monkeypatch, use_db
     # 没声明“会写”的进程不搬家，照旧读写文件；声明过的走数据库。
     monkeypatch.setattr(kept_files, "_WRITABLE_PROCESS", use_db)
     if use_db:
-        kept_files.enable_root(root, scope="gateway")
+        kept_files.enable_gateway_on_startup(root)
     try:
         receipt_path = root / "input_receipts" / "req-1.json"
         marker_path = root / "projection_state" / "terminal_complete" / "req-1.json"
@@ -148,7 +148,7 @@ def test_file_and_db_modes_have_identical_behavior(tmp_path, monkeypatch, use_db
 def test_concurrent_updates_no_lost_writes_and_multi_family_rollback(tmp_path):
     root = tmp_path / "gw"
     root.mkdir()
-    kept_files.enable_root(root, scope="gateway")
+    kept_files.enable_gateway_on_startup(root)
     try:
         target = root / "projection_state" / "terminal_complete" / "shared.json"
         kept_files.write(target, json.dumps({"n": 0}).encode("utf-8"))
@@ -191,7 +191,7 @@ def test_concurrent_updates_no_lost_writes_and_multi_family_rollback(tmp_path):
         kept_files.close_connections(root, scope="gateway")
 
 
-@pytest.mark.parametrize("kill_stage", ["mid_import", "after_import", "after_marker"])
+@pytest.mark.parametrize("kill_stage", ["between_families", "after_import", "after_marker"])
 def test_migration_crash_recovery_complete_and_no_duplicates(tmp_path, kill_stage):
     root = tmp_path / "gw"
     (root / "input_receipts").mkdir(parents=True)
@@ -214,27 +214,22 @@ def test_migration_crash_recovery_complete_and_no_duplicates(tmp_path, kill_stag
 import os, sys
 from pathlib import Path
 from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.agent.user_space.kept_file_families import FAMILIES, families_for_scope
 
 root = Path(sys.argv[1])
 stage = sys.argv[2]
-if stage == "mid_import":
-    orig_tx = kept_files.transaction
-    batches = 0
-    from contextlib import contextmanager
-    @contextmanager
-    def crashing_tx(r, *, scope="gateway"):
-        global batches
-        with orig_tx(r, scope=scope) as conn:
-            yield conn
-        batches += 1
-        if batches == 1:
-            os._exit(99)
-    kept_files.transaction = crashing_tx
-    kept_files.enable_root(root, scope="gateway", batch_size=2)
-elif stage == "after_import":
-    kept_files.enable_root(root, scope="gateway", batch_size=2, after_import=lambda: os._exit(99))
-elif stage == "after_marker":
-    kept_files.enable_root(root, scope="gateway", batch_size=2, after_marker=lambda: os._exit(99))
+kept_files.declare_writable_process()
+
+
+def crash(point):
+    if point == stage:
+        os._exit(99)
+
+
+for number, family in enumerate(families_for_scope("gateway", FAMILIES)):
+    if stage == "between_families" and number == 1:
+        os._exit(99)
+    kept_files.switch_family(root, family, _crash_hook=crash)
 """
     repo_root = Path(__file__).resolve().parents[2]
     proc = subprocess.run(
@@ -245,7 +240,7 @@ elif stage == "after_marker":
     assert proc.returncode == 99
 
     # 重启后续搬
-    kept_files.enable_root(root, scope="gateway", batch_size=2)
+    kept_files.enable_gateway_on_startup(root)
     try:
         assert kept_files.is_enabled(root, scope="gateway")
         for path, (raw, mtime_ns) in expected.items():
@@ -268,7 +263,7 @@ def test_export_back_readable_by_frozen_1208_reader(tmp_path):
     root = tmp_path / "gw"
     exported_root = tmp_path / "exported_gw"
     root.mkdir()
-    kept_files.enable_root(root, scope="gateway")
+    kept_files.enable_gateway_on_startup(root)
     try:
         receipt_dict = _receipt_payload("req-1208")
         receipt_bytes = json.dumps(receipt_dict, indent=2, sort_keys=True).encode("utf-8")
@@ -351,7 +346,7 @@ assert observed.load_error is None and observed.payload == expected["marker"]
 def test_call_counts_zero_open_lstat_on_read_and_zero_files_on_write(tmp_path, monkeypatch):
     root = tmp_path / "gw"
     root.mkdir()
-    kept_files.enable_root(root, scope="gateway")
+    kept_files.enable_gateway_on_startup(root)
     try:
         receipt_path = root / "input_receipts" / "req-zero.json"
         marker_path = root / "projection_state" / "terminal_complete" / "req-zero.json"

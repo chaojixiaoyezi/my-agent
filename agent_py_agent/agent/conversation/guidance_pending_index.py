@@ -194,25 +194,24 @@ class GuidancePendingIndex(ObservationIndex):
                 continue
             family = FAMILIES[name]
             source = _ConversationOlderFiles()
-            rows = kept_files._read_legacy_records(kept_files._scan_family_legacy_files(owner_root, family), source)
-            prepared.append((family, source, rows))
+            prepared.append((family, source, kept_files._scan_family_legacy_files(owner_root, family)))
         if not prepared:
             return
         # 978：旧回执/引用原来由 switch_family 在个人库的写锁内打开；现在同样的读和版本记录均已结束。
         with kept_files.transaction(owner_root, scope="user", durable=True,
                                     wait_ms=conversation_write_wait_ms(blocking, deadline)):
-            for family, source, rows in prepared:
-                def install(conn, first, older, *, family=family, source=source, rows=rows):
+            for family, source, items in prepared:
+                def install(conn, first, older, *, family=family, source=source, items=items):
                     if first:
-                        kept_files._insert_switched_family_rows(conn, family, rows)
+                        kept_files._insert_switched_family_rows(conn, family, items, source)
                         # 首批插入会先建立 changes 行；保留通用小文件家族判断旧副本用的切换时刻。
                         conn.execute("UPDATE kept_families SET switched_ns=? WHERE family=?",
                                      (time.time_ns(), family.name))
                     else:
-                        kept_files._merge_reappeared_rows_in_tx(conn, family, rows)
+                        kept_files._merge_reappeared_rows_in_tx(conn, family, items, source)
                     older.also(source)
 
-                kept_files.adopt_tables(owner_root, family.name, found=lambda rows=rows: bool(rows),
+                kept_files.adopt_tables(owner_root, family.name, found=lambda items=items: bool(items),
                                         install=install, scope="user", for_write=True)
 
     def _collect_legacy_delivered_pairs(self, older):

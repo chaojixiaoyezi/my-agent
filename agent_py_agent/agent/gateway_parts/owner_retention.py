@@ -879,6 +879,8 @@ def sealed_receipt_places(paths):
 
 def _locator_has_manifest_tail(connection, manifest):
     last = manifest.get('last_segment', {})
+    if not isinstance(last, dict):
+        raise DataCorruptionError('gateway_archive_locator_witness_invalid')
     path = last.get('locator_path')
     if path is None:
         return True  # 旧 manifest 未记录发表见证，沿原兼容语义。
@@ -1094,7 +1096,9 @@ def _rebuild_receipt_index(paths, index, *, corrupt_identity=None, staging_time=
         if publish_legacy_witness:
             write_bytes_atomic_beneath(paths.root, ('archive', 'receipts-manifest.json'),
                                        json.dumps(manifest, sort_keys=True).encode())
-        _receipt_places_changed(paths)
+        from .runtime_file_retention import forget_receipt_places
+
+        forget_receipt_places(paths)
         return examined, consumed
     except FileNotFoundError as exc:
         raise DataCorruptionError('gateway_archive_segment_missing_or_invalid') from exc
@@ -1110,13 +1114,6 @@ def _rebuild_receipt_index(paths, index, *, corrupt_identity=None, staging_time=
         if not retain_draft:
             temporary.unlink(missing_ok=True)
 
-
-
-# 函数用途: 清单或位置库换过了，并进网关库的那一份下次查的时候重新核对。
-def _receipt_places_changed(paths) -> None:
-    from .runtime_file_retention import _forget_gw_seg_ready
-
-    _forget_gw_seg_ready(paths.root)
 
 
 def _quarantine_receipt_index(paths, index, expected_identity):
@@ -2274,7 +2271,9 @@ def _publish_receipt_segment(paths, bundles, source_proof=None, *, partition_tim
     finally:
         if connection is not None:
             connection.close()
-        _receipt_places_changed(paths)
+        from .runtime_file_retention import forget_receipt_places
+
+        forget_receipt_places(paths)
     # 只保留最后一份固定位置的发表意图。manifest 前移后旧意图自然失效，下次发表原子替换。
     return _receipt_archive_generation(paths), segment, _snapshot_generation(published), index_rows
 

@@ -751,6 +751,12 @@ def _prepare_rollback(args, budget) -> dict:
             break
         if root is not None:
             _ROLLBACK_SEGMENT_HANDLERS[lane](root, receipt, apply=apply)
+    if apply and gateway_root is not None:
+        from .kept_export import count_gateway, export_gateway
+
+        # 上面核对封段时查过登记表，会把刚写回的旧索引又接进库里；交出去以前再写回一次，旧版才找得到段里的记录。
+        if any(count_gateway(gateway_root)):
+            export_gateway(gateway_root)
     if args.skip_gateway and receipt["state"] in allowed_states:
         receipt["next_action"] += " 本次已明确跳过共享 Gateway，请单独核验其回退状态。"
     return receipt
