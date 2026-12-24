@@ -146,9 +146,12 @@ def test_a_request_goes_back_to_the_queue_even_when_the_disk_is_full(paths, monk
             return write(*args, **options)
         return attempt
 
+    from agent_py_agent.agent.user_space import kept_files
+
     monkeypatch.setattr(queue_service, "write_json_file_atomic", until_there_is_space(queue_service.write_json_file_atomic))
     name = "write_private_json_file_atomic_no_newline_unlocked"
     monkeypatch.setattr(json_io, name, until_there_is_space(getattr(json_io, name)))
+    monkeypatch.setattr(kept_files, "move", until_there_is_space(kept_files.move))
     assert claim_request(paths, waiting) is None
     assert waiting.read_bytes() == body and not (paths.processing / waiting.name).exists()
     full.clear()

@@ -128,10 +128,13 @@ def test_deadline_still_bounds_the_closeout_and_one_lane_step_settles_it(tmp_pat
     request = read_json_file(claim.path)
     woken = threading.Event()
     unregister = due.register_deferred_closeout_waker(paths, woken.set)
+    from agent_py_agent.agent.user_space import kept_files
+
     index = RecoveryPendingIndex(paths.root)
     index.refresh("terminal", paths.terminal)
+    lock_db = kept_files.db_path_for_root(paths.root, "gateway") if kept_files.is_enabled(paths.root, scope="gateway") else index.path
     try:
-        with closing(sqlite3.connect(index.path)) as lock:
+        with closing(sqlite3.connect(lock_db)) as lock:
             lock.execute("BEGIN IMMEDIATE")
             started = time.monotonic()
             _finish_claimed_gateway_request(
@@ -568,6 +571,7 @@ def test_a_result_that_did_not_fit_on_the_disk_is_published_once_there_is_space(
         monkeypatch.setattr(module, name, write)
 
     refuse_while_full(terminal_closeout_intent, "_write_complete_intent")
+    refuse_while_full(terminal_closeout_intent, "_publish_once_kept")
     refuse_while_full(due, "write_private_json_file_atomic_unlocked")
     refuse_while_full(recovery, "_recover_terminal_closeout")
     with pytest.raises(request_worker._TerminalCloseoutIntentUnavailable):
