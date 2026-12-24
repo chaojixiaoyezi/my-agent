@@ -67,6 +67,9 @@ def _scheduler_predecessor(store, scheduler, thread_id):
 
 
 def _predecessor(root, scoped, late_mutation, source):
+    from agent_py_agent.agent.user_space import kept_files
+
+    kept_files.declare_writable_process()
     home, store, scheduler, repo = _components(root, scoped)
     thread = store.threads.create(canonical_user_id=home.owner_id)
     thread_id = thread.thread_id

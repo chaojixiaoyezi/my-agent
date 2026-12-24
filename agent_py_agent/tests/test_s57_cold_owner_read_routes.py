@@ -28,7 +28,9 @@ from agent_py_agent.agent.gateway_parts.http_service import (
 )
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.request_worker import _owner_pool
+from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.local_user_lifecycle import LocalUserLifecycle
 from agent_py_agent.agent.user_space.local_user_store import LocalUserStore
@@ -79,6 +81,8 @@ def case(tmp_path, monkeypatch):
     agent = SimpleAgent(config, tmp_path / "workspace")
     server = GatewayHTTPServer(0, gateway_paths_from_root(tmp_path / "gateway"), params=GatewayHTTPServerParams(agent=agent))
     server.start()
+    kept_files.close_connections()
+    sqlite_pool.retire_idle_connections(now=float("inf"))
     try:
         yield _Case(server, root, stores, threads, builds, lock)
     finally:

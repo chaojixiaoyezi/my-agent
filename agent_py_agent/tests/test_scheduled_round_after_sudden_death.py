@@ -98,6 +98,9 @@ def _open(root, *steps):
 
 
 def _first_life(root, moment):
+    from agent_py_agent.agent.user_space import kept_files
+
+    kept_files.declare_writable_process()
     steps = {"thinking": ("die",), "tool_done": (_write(root), "die"), "tool_running": (_write(root),),
              "answered": (ANSWER,), "tool_answered": (_write(root), ANSWER), "sending": (ANSWER,), "quiet_stored": (ANSWER,),
              "pre_script": (), "execution_target": (), "pre_script_running": ()}

@@ -121,7 +121,7 @@ def test_usage_source_cookie_progresses_across_more_than_64_owners(tmp_path):
     from agent_py_agent.agent.conversation.store import ConversationStore
     sources = []
     for number in range(66):
-        store = ConversationStore(tmp_path / str(number) / 'conversations')
+        store = ConversationStore(tmp_path / 'home' / 'owners' / 'providers' / 'test' / 'users' / f'u{number}' / 'conversations')
         thread = store.threads.get_or_create({'canonical_user_id': 'isolated', 'channel': 'internal'})
         event = _thread_model_usage_event({'event_id': 'legacy', 'thread_id': thread.thread_id, 'request_id': 'legacy',
             'model_calls': _decision_calls(finished=1, timed_out=0, input_tokens=1), 'now': 1000})
