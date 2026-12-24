@@ -751,10 +751,11 @@ def _prepare_rollback(args, budget) -> dict:
             break
         if root is not None:
             _ROLLBACK_SEGMENT_HANDLERS[lane](root, receipt, apply=apply)
-    if apply and gateway_root is not None:
+    if apply and gateway_root is not None and receipt["state"] in allowed_states:
         from .kept_export import count_gateway, export_gateway
 
         # 上面核对封段时查过登记表，会把刚写回的旧索引又接进库里；交出去以前再写回一次，旧版才找得到段里的记录。
+        # 前面有一步没过就不写：这次不退，内容留在库里才是现行版本认的地方。
         if any(count_gateway(gateway_root)):
             export_gateway(gateway_root)
     if args.skip_gateway and receipt["state"] in allowed_states:

@@ -1443,13 +1443,12 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 if required:
                     raise
                 return
-            st = kept_files.stat(path)
-            if st is None:
+            stamp = self._stamp(path)
+            if stamp is None:
                 self._remember(path, None, None)
                 if required:
                     raise FileNotFoundError(2, "pin source missing", str(path))
                 return
-            stamp = (0, st.revision, stat.S_IFREG, st.st_size, 0, 0)
             if bind_stamp is not None:
                 bind_stamp(stamp)
             digest = hashlib.sha256()

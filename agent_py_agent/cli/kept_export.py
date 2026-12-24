@@ -41,9 +41,11 @@ def person_table_exports() -> tuple[TableExport, ...]:
         return [] if written is None else [written]
 
     return (
-        (("conversation_guidance_entries", "conversation_guidance_delivered", "conversation_guidance_errors",
-          "conversation_guidance_replies"), export_guidance_to_files),
-        (("conversation_observations", "conversation_observation_acks"), export_observations_to_files),
+        (("conversation_guidance_entries", "conversation_guidance_delivered", "conversation_guidance_replies"),
+         export_guidance_to_files),
+        # 读不懂的原样行两家同在一张表里：插话那一家只收走自己的，剩下的由观察这一家写回以后才清空。
+        (("conversation_observations", "conversation_observation_acks", "conversation_guidance_errors"),
+         export_observations_to_files),
         (("runtime_fact_locators",), export_runtime_fact_locators),
         (("telemetry_segments", "telemetry_task_calls", "telemetry_rounds", "telemetry_legacy", "telemetry_pieces",
           "telemetry_verified", "telemetry_progress"), call_records),
@@ -133,6 +135,7 @@ def _forget_projections(root: Path, scope: str, tables: Iterable[str]) -> None:
 
 
 # LLM: 一组导完就清空。中途被杀、再来一次时，已经清空的那几组不能再导：导出函数会用空表把上次写好的旧索引换掉。
+#   只给自己不看标记的导出函数用；个人那几张表的导出函数各自知道“启用了、但一行都没有”该写什么，不经过这里。
 # 函数用途: 依次给出还有内容要导的几组专用表。
 def _with_rows(root: Path, scope: str, exports: Iterable[_Export]) -> Iterator[_Export]:
     for tables, export in exports:
@@ -145,7 +148,7 @@ def _with_rows(root: Path, scope: str, exports: Iterable[_Export]) -> Iterator[_
 def export_person(owner_home: Path) -> list[Path]:
     _forget_projections(owner_home, "user", PERSON_PROJECTIONS)
     written: list[Path] = []
-    for tables, export in _with_rows(owner_home, "user", person_table_exports()):
+    for tables, export in person_table_exports():
         written += export(owner_home)
         _forget_projections(owner_home, "user", tables)
     written += kept_files.export_all(owner_home, scope="user")

@@ -2535,15 +2535,19 @@ class OlderFiles:
         return not (self._files or self._databases) and all(source.holds_nothing() for source in self._sources)
 
     # LLM: 外层是不等落盘的轻量提交时，刚接进来的行还只在系统缓存里；这时删掉原件再断电，两边都没有了。
-    #   先补一笔落盘的提交：WAL 里排在它前面的内容一起刷下去。这一笔没写成就先不删，下次启动再收。
+    #   先补一笔落盘的提交：WAL 里排在它前面的内容一起刷下去。值没变的 UPDATE 一页都不写、也就不落盘，所以真的把计数加一。
+    #   这一笔没写成就先不删，下次启动再收。
     # 函数用途: 接进来的内容确实在盘上以后再收走原件。
     def retire_from(self, root: Path, scope: KeptScope, name: str, landed: bool) -> bool:
         if not landed and not self.holds_nothing():
             try:
                 with transaction(root, scope=scope, durable=True) as conn:
-                    conn.execute("UPDATE kept_families SET switched_ns = switched_ns WHERE family = ?", (name,))
+                    marked = conn.execute("UPDATE kept_families SET changes = changes + 1 WHERE family = ?", (name,)).rowcount
             except sqlite3.Error as exc:  # keep: 用户的那笔写已经提交成功，收尾没写成只是晚一点收走原件
                 _LOGGER.warning("OLDER_SOURCE_KEPT_FOR_NOW family=%s reason=%s: %s", name, type(exc).__name__, exc)
+                return False
+            if not marked:
+                _LOGGER.warning("OLDER_SOURCE_KEPT_FOR_NOW family=%s reason=mark_is_gone", name)
                 return False
         return self.retire()
 

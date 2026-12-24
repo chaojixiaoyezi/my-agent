@@ -1,13 +1,16 @@
 """退回旧版：个人库里每一张旧版没有的表，都要登记导出函数，并且真的能写回旧文件。"""
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+from agent_py_agent.agent import run_intent_index
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.cli import prepare_runtime_db_rollback as rollback
 from agent_py_agent.cli.kept_export import (
     GATEWAY_PROJECTIONS,
     PERSON_PROJECTIONS,
@@ -57,6 +60,42 @@ def test_every_new_table_of_a_person_has_an_export_and_goes_back_to_files(tmp_pa
     text = b"".join(path.read_bytes() for path in written).decode("utf-8", errors="replace")
     assert "退回后还要看得到" in text and "退回后还要处理" in text
     assert export_person(owner) == []
+
+
+def test_an_unreadable_line_of_an_observation_receipt_goes_back_too(tmp_path: Path) -> None:
+    owner = _person(tmp_path)
+    broken = b'{"id": "obs-9", "at": '
+    with kept_files.transaction(owner, scope="user", durable=True) as conn:
+        conn.execute("INSERT INTO conversation_guidance_errors (conv_scope, queue_name, byte_offset, error_text, raw_bytes) "
+                     "VALUES ('conversations', '.conversations-observation-acks.jsonl', 0, 'cut off', ?)", (broken,))
+    export_person(owner)
+    assert broken in (owner / ".conversations-observation-acks.jsonl").read_bytes()
+    assert _tables(owner)["conversation_guidance_errors"] == 0
+
+
+def test_an_emptied_store_goes_back_as_an_empty_list(tmp_path: Path) -> None:
+    owner = _person(tmp_path)
+    facts = owner / "memory_archive" / "runtime_facts"
+    run_intent_index.update_locator(facts, "fact-1", {"request_id": "req-1", "run_id": "run-1"}, limit=8, updated_at_ns=1)
+    with kept_files.transaction(owner, scope="user", durable=True) as conn:
+        conn.execute("DELETE FROM runtime_fact_locators")
+    export_person(owner)
+    [index] = facts.parent.glob(".runtime_facts.*.json")
+    assert json.loads(index.read_text(encoding="utf-8"))["entries"] == []
+
+
+def test_a_refused_way_back_leaves_the_gateway_as_it_is(tmp_path: Path, monkeypatch, capsys) -> None:
+    owner, gateway = _person(tmp_path), tmp_path / "gateway"
+    gateway.mkdir()
+    kept_files.enable_gateway_on_startup(gateway)
+    receipt = gateway / "input_receipts" / "req-1.json"
+    kept_files.write(receipt, b"{}")
+    kept_files.close_connections()
+    monkeypatch.setitem(rollback._ROLLBACK_SEGMENT_HANDLERS, "compact_legacy_tool_result_blobs_slice",
+                        lambda *_args, **_options: rollback._receipt(state="refused", owner="alice"))
+    assert rollback.main(["--owner-home", str(owner), "--gateway-root", str(gateway), "--apply"]) == 2
+    assert '"refused"' in capsys.readouterr().out
+    assert not receipt.exists() and kept_files.read(receipt) == b"{}"
 
 
 def test_every_table_of_the_gateway_database_is_registered(tmp_path: Path) -> None:

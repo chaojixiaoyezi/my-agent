@@ -118,9 +118,13 @@ def test_originals_go_only_when_their_rows_are_on_the_disk(person, monkeypatch, 
 
     @contextmanager
     def watch(root, **options):
+        counters = "SELECT family, changes FROM kept_families ORDER BY family"
         with real(root, **options) as conn:
+            before = conn.execute(counters).fetchall()
             yield conn
-        seen.append((options.get("durable", True), path.exists()))
+            # 值没变的提交一页都不写、也就不落盘，前面那笔还是没有着落。
+            changed = conn.execute(counters).fetchall() != before
+        seen.append((options.get("durable", True), path.exists(), changed))
 
     with real(person, scope="user", durable=durable):
         assert kept_files.read(path) == b'{"v": 1}'
@@ -128,7 +132,7 @@ def test_originals_go_only_when_their_rows_are_on_the_disk(person, monkeypatch, 
         monkeypatch.setattr(kept_files, "transaction", watch)
     assert not path.exists()
     # 外层没有落盘，就先补一笔落盘的提交，那时原件还在；外层已经落盘，不多写。
-    assert seen == ([] if durable else [(True, True)])
+    assert seen == ([] if durable else [(True, True, True)])
 
 
 def test_originals_stay_when_the_disk_does_not_take_the_rows(person, monkeypatch, caplog):
