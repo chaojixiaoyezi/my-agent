@@ -189,7 +189,7 @@ def test_no_step_or_closed_projection_keeps_normal_cadence(tmp_path, monkeypatch
     _ordinary(ctrl, root)
     assert lane.catchup_at is None
     for _ in range(8):
-        if not db.prune_derived_records(now=NOW, max_scan=16, max_delete=0)["partial"]:
+        if not db.prune_derived_records(now=NOW, max_scan=16, max_delete=0, protected_refs=())["partial"]:
             break
     assert _state(db)[0]["phase"] == "complete"
     _ordinary(ctrl, root)
@@ -205,7 +205,7 @@ def test_a_stale_positive_page_cannot_reopen_a_scan_closed_by_ordinary_maintenan
     root, db, body = _fixture(tmp_path, key)
     _arm(ctrl, root, db)
     for _ in range(16):
-        if not db.prune_derived_records(now=NOW, max_scan=2048, max_delete=0)["partial"]:
+        if not db.prune_derived_records(now=NOW, max_scan=2048, max_delete=0, protected_refs=())["partial"]:
             break
     before = _state(db)
     assert before[0]["phase"] == "complete"

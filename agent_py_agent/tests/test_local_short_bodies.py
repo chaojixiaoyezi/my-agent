@@ -190,8 +190,10 @@ def test_excludes_uncertain_recent_referenced_and_inflight(tmp_path):
     state.parent.mkdir(parents=True)
     state.write_text(json.dumps({"task_id": "example", "status": "RUNNING",
                                  "source_refs": [protected.id, str(store.root / hold.content_path)]}))
-    assert _samples(home, store) == [{"checked": len(kept) + 1, "matched": 1,
-                                      "matched_bytes": len(good.content.encode())}]
+    pages = _samples(home, store)
+    assert sum(page["checked"] for page in pages) == len(kept) + 1
+    assert sum(page["matched"] for page in pages) == 1
+    assert sum(page["matched_bytes"] for page in pages) == len(good.content.encode())
     assert all((store.root / item.content_path).is_file() for item in [good, *kept])
 
 
