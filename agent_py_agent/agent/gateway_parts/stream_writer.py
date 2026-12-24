@@ -338,6 +338,8 @@ class BufferedChunkStreamWriter(StreamLiveness):
     delivery_channel: str = ""
     # 服务端请求级展示资格与路由分离；关键字字段不挤占既有位置参数。
     preserve_host_paths: bool = field(default=False, kw_only=True)
+    # 每个工具开始之前调用：回合要继续跑下去了，把攒着没写的先写掉。
+    before_tool: Callable[[], object] = field(default=lambda: None, kw_only=True, repr=False)
     interactive_approvals: bool = False
     rich_transcript: bool = False
     main_activity_sink: object | None = field(default=None, repr=False)
@@ -649,6 +651,7 @@ class BufferedChunkStreamWriter(StreamLiveness):
             pass
         self.flush()
         if event.get("phase") == "started":
+            self.before_tool()
             self._reset_tool_input_progress()
             self.reset_model_text("tool_call")
         progress = dict(event)

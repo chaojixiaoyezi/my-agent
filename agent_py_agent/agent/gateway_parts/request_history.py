@@ -923,6 +923,8 @@ def append_gateway_conversation_message(
                     return False
 
                 if already_matched:
+                    if role == "user" and index_rows is not None:
+                        _index_the_question_again(agent, store, conversation.thread_id, request_id, index_rows)
                     return True
 
                 if attempt >= max_cas_attempts:
@@ -964,8 +966,7 @@ def append_gateway_conversation_message(
             if index_rows is None:
                 index_conversation_message(agent, store, entry)
             elif (row := conversation_record(agent, store, entry)) is not None:
-                # 答复之后紧跟着完成审计，等它一起写；问题这一笔把开始处理的审计带上。
-                (index_rows.add if role == "assistant" else index_rows.write)(row)
+                index_rows.add(row)
         except Exception as exc:
             logger.warning(
                 "会话消息索引失败(thread=%s, message=%s): %s: %s",
@@ -1094,6 +1095,17 @@ def _queue_gateway_conversation_repair(
         indexed.discard(conversation.thread_id)
     except Exception as exc:
         logger.error("会话修复记录写入失败(%s): %s: %s", path, type(exc).__name__, exc)
+
+
+# LLM: 接着做一个被打断的请求：问题早已写进正文，检索库那一行可能随上一个进程一起没了。问题在正文末尾附近，看最近几条就够；
+#   没找到、读不出都不影响回答，只是这一行仍然搜不到。
+# 函数用途: 把这个请求的问题重新放进这一次要写的检索行里。
+def _index_the_question_again(agent, store, thread_id: str, request_id: str, index_rows: RequestIndexRows) -> None:
+    for entry in reversed(store.messages.recent(thread_id)):
+        if entry.role == "user" and entry.metadata.get("gateway_request_id") == request_id:
+            if (row := conversation_record(agent, store, entry)) is not None:
+                index_rows.add(row)
+            return
 
 
 # LLM: 原锁内封口后按thread/request/part补交；隔离失败也降级，坏包不占100个可读包预算，去重仍保守，不重做工具。

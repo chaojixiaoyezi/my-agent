@@ -1229,7 +1229,7 @@ def _upsert_record_serialized(store, params, *, extra_event: tuple[str, dict[str
 
 
 def _upsert_records_batch(store, records: Sequence[LocalRecordInput | LocalRecordLogInput]) -> list[LocalSearchResult]:
-    """单锁单事务批量写入多条记录，仅执行一次 SQLite commit 与一次 events.jsonl 追加。"""
+    """单锁单事务批量写入多条记录，仅执行一次 SQLite commit 与一次 events.jsonl 追加；同一条记录在一批里出现几次，只写最后一次的内容，事件都记。"""
     items = list(records)
     if not items:
         return []
@@ -1263,35 +1263,37 @@ def _upsert_records_batch(store, records: Sequence[LocalRecordInput | LocalRecor
             if ticket:
                 ticket.check_local(store, conn)
             event_entries: list[tuple[str, str, dict[str, Any]]] = []
-            for item, cpu in zip(items, preps):
-                is_short = len(item.content) <= PREVIEW_CHARS
-                digest_path = None if is_short else store._digest_content_file(cpu.content_hash)
-                before = _fts_body_parent_version(digest_path.parent) if (store.fts_available and digest_path is not None) else None
-                with local_store_stage("local_store_body_write_ms"):
-                    prepared = store._prepare_record(item, conn, _cpu_prep=cpu)
-                witness = None
-                if before is not None and digest_path is not None:
-                    witness = _fts_managed_write_begin(
-                        conn, digest_path.parent.name, before,
-                        _fts_body_parent_version(digest_path.parent),
-                    )
-                stale = _write_record_in_tx(store, conn, prepared, ticket=ticket, witness=witness)
-                if stale is not None:
-                    stale_digests[stale] = prepared.record_id
-                prepared_list.append(prepared)
+            newest = {cpu.record_id: position for position, cpu in enumerate(preps)}
+            for position, (item, cpu) in enumerate(zip(items, preps, strict=True)):
+                if newest[cpu.record_id] == position:
+                    is_short = len(item.content) <= PREVIEW_CHARS
+                    digest_path = None if is_short else store._digest_content_file(cpu.content_hash)
+                    before = _fts_body_parent_version(digest_path.parent) if (store.fts_available and digest_path is not None) else None
+                    with local_store_stage("local_store_body_write_ms"):
+                        prepared = store._prepare_record(item, conn, _cpu_prep=cpu)
+                    witness = None
+                    if before is not None and digest_path is not None:
+                        witness = _fts_managed_write_begin(
+                            conn, digest_path.parent.name, before,
+                            _fts_body_parent_version(digest_path.parent),
+                        )
+                    stale = _write_record_in_tx(store, conn, prepared, ticket=ticket, witness=witness)
+                    if stale is not None:
+                        stale_digests[stale] = prepared.record_id
+                    prepared_list.append(prepared)
                 event_entries.append((
                     "record_upserted",
-                    prepared.record_id,
+                    cpu.record_id,
                     {
-                        "source_type": prepared.source_type,
-                        "source_id": prepared.source_id,
-                        "title": prepared.title,
-                        "visibility": prepared.visibility,
-                        "content_hash": prepared.content_hash,
+                        "source_type": cpu.source_type,
+                        "source_id": cpu.source_id,
+                        "title": cpu.title,
+                        "visibility": cpu.visibility,
+                        "content_hash": cpu.content_hash,
                     },
                 ))
                 if (logged := _logged_event(item)) is not None:
-                    event_entries.append((logged[0], prepared.record_id, logged[1]))
+                    event_entries.append((logged[0], cpu.record_id, logged[1]))
             # 批末仍被引用的不入账。其他候选留给已有的独占维护按最终引用和字节处理，
             # 共享写阶段不擦文件：另一位写者可能已选用同一份长正文，还没提交记录。
             unreferenced = [
@@ -1312,7 +1314,8 @@ def _upsert_records_batch(store, records: Sequence[LocalRecordInput | LocalRecor
                         store._unlink_body(cleanup_path)
                     except OSError:  # keep: 记录已经提交；留下的旧副本在删除记录时按 ID 一并擦除（T8-04）
                         pass
-        return [store._prepared_record_result(prepared) for prepared in prepared_list]
+        written = {prepared.record_id: store._prepared_record_result(prepared) for prepared in prepared_list}
+        return [written[cpu.record_id] for cpu in preps]
 
 
 # 函数用途: 由显式维护确认本地记录根已无旧版平铺正文。

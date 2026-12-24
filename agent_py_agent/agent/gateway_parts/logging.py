@@ -10,6 +10,7 @@ side-effect 错误统一输出 runtime_error_report JSON。
 """
 
 import json
+import queue
 import sys
 import time
 from collections.abc import Callable
@@ -55,20 +56,28 @@ class GatewayPayloadLogParams:
     response_path: Path | None = None
 
 
-# LLM: 检索库只是投影：规范会话正文和请求终态都在别处。攒着的行没写成（进程被杀）只会让搜索暂时少一行，
-#   不影响答复和历史；写失败照原来的办法报告，不抛给回合。
+# LLM: 检索库只是投影：规范会话正文和请求终态都在别处。一问一答合成一笔，在答完时写；要动用工具的回合可能跑很久，
+#   第一个工具开始时先写一次，别的会话随即搜得到这个问题。进程中途被杀，没写的行由接着做这个请求的那一次补上。
+#   几个工具同时开始会同时来写，所以用队列，每行只被取走一次。写失败照原来的办法报告，不抛给回合。
 class RequestIndexRows:
-    """一次请求要写进检索库的行：先攒着，和下一次本来就要写的那一行合成一笔。"""
+    """一次请求要写进检索库的行：先攒着，合成一笔写。"""
 
     def __init__(self, agent: SimpleAgent, request_id: str) -> None:
         self._agent, self._request_id = agent, request_id
-        self._rows: list[LocalRecordInput | LocalRecordLogInput] = []
+        self._rows: queue.SimpleQueue[LocalRecordInput | LocalRecordLogInput] = queue.SimpleQueue()
 
     def add(self, row: LocalRecordInput | LocalRecordLogInput) -> None:
-        self._rows.append(row)
+        self._rows.put(row)
 
     def write(self, *rows: LocalRecordInput | LocalRecordLogInput) -> None:
-        batch, self._rows = [*self._rows, *rows], []
+        for row in rows:
+            self._rows.put(row)
+        batch = []
+        while not self._rows.empty():
+            try:
+                batch.append(self._rows.get_nowait())
+            except queue.Empty:  # absent: 另一个工具线程刚取走最后一行，由它写
+                break
         if not batch:
             return
         try:
