@@ -1215,7 +1215,7 @@ def _locked_json_path(path: Path, *, blocking: bool = True, category=None):
         with _held_gateway_lock(), _kept_files().locked_path_scope(path):
             yield
         return
-    if _kept_files().active_ref(path) is not None or (
+    if _kept_files().active_ref(path, for_write=False) is not None or (
         len(path.parts) >= 3
         and path.parts[-2] in ("turn_transitions", "terminal_replays")
         and _kept_files().is_enabled(Path(*path.parts[:-2]), scope="gateway")
@@ -1336,7 +1336,7 @@ def try_locked_file_transition(path: Path, *, category=None, create: bool = True
         and path.parts[-2] in ("turn_transitions", "terminal_replays")
         and _kept_files().is_enabled(Path(*path.parts[:-2]), scope="gateway")
     )
-    if _kept_files().active_ref(path) is not None or is_kept_turn_lock:
+    if _kept_files().active_ref(path, for_write=False) is not None or is_kept_turn_lock:
         record_lock_timing(level, "thread", thread_started, thread_acquired)
         try:
             if not is_kept_turn_lock and not create and not _kept_files().exists(path):
@@ -2657,7 +2657,7 @@ def write_gateway_request_once(paths: GatewayPaths, payload: dict, *, commit_tra
         kept.after_commit(paths.root, lambda: notify_committed(paths, request_id, "written", payload=payload))
     for folder in (paths.inbox, paths.processing, paths.done, paths.failed):
         candidate = folder / f"{request_id}.json"
-        present = kept.exists(candidate) if kept.active_ref(candidate) is not None else candidate.is_file()
+        present = kept.exists(candidate) if kept.active_ref(candidate, for_write=False) is not None else candidate.is_file()
         if present:
             return candidate, created
     return gateway_response_path(paths, receipt.request_id), created
