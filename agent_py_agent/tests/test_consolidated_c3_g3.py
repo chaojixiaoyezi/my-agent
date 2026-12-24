@@ -1135,13 +1135,15 @@ def test_runtime_bundle_keeps_task_source_and_first_window_through_compactions(t
     assert _update(owner, Path(first.json_path))["artifact_count"] == 2
     second = build_runtime_main_context_bundle(agent, request, **options)
     assert second.bundle["tool_index_marks"] == marks
-    payload = json.loads(Path(second.json_path).read_text())
+    from agent_py_agent.tests.kept_helpers import kept_json, put_kept
+
+    payload = kept_json(Path(second.json_path))
     with patch.object(bundles, "read_json_object_report", return_value=SimpleNamespace(payload=payload)):
         for _ in range(10000):
             carried = bundles._carried_tool_index_window(second.bundle, Path(second.json_path))
             assert carried["tool_index_marks"] == marks and carried["tool_index_sources_complete"] is True
     assert len(_tool_index_window(Path(second.json_path), carried)["index_paths"]) == 2
-    Path(second.json_path).write_text("{")
+    put_kept(Path(second.json_path), "{")
     third = build_runtime_main_context_bundle(agent, request, **options)
     with patch.object(Path, "glob", side_effect=AssertionError("historical fallback")):
         assert _update(owner, Path(third.json_path))["status"] == "incomplete_tool_index_sources"
