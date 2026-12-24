@@ -183,7 +183,7 @@ class TestGatewayLanesTargetedDispatch(unittest.TestCase):
         )
         self.assertEqual(summary["checked"], 1)
         self.assertEqual(summary["errors"], 0)
-        rows = dict((rid, pending) for rid, _ver, pending in index.versions("receipt", ("gwreq-crash",)))
+        rows = {rid: pending for rid, _ver, pending in index.versions("receipt", ("gwreq-crash",))}
         self.assertEqual(rows.get("gwreq-crash"), 0)
 
     def test_corrupt_receipt_does_not_block_other_targeted_receipt(self) -> None:

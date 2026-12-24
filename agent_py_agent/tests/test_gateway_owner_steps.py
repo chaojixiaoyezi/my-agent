@@ -310,7 +310,8 @@ def test_a_late_look_at_the_memory_of_a_person_submits_nothing(monkeypatch):
               _registry=NS(defer_curator=lambda *row: deferred.append(row)))
     monkeypatch.setattr(loops, "_curator_candidate_is_admitted", lambda *_a, **_k: folder.wait(20))
     monkeypatch.setattr(loops, "_submit_curator_candidate", lambda *_a, **_k: submitted.append(1))
-    look = lambda: loops._submit_due_curators(host, [("agent", candidate)], 1, set(), None)
+    def look():
+        return loops._submit_due_curators(host, [("agent", candidate)], 1, set(), None)
     look()
     folder.set()
     _back(loops._owner_steps(host), ("curator", loops._curator_candidate_dedup_key(candidate)))

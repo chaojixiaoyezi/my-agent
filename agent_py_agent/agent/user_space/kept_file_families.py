@@ -19,7 +19,7 @@ PendingPredicate = Callable[[bytes, Any, str], int]
 # 压过的正文 = 标记 + 十位十进制原文长度 + zlib 数据；长度放在头上，列目录时不解压就能报大小。
 _PACKED_MARK = b"\x00kz1"
 _PACKED_HEAD = _PACKED_MARK + b"%010d"
-_PACKED_DATA_OFFSET_BYTES = len(_PACKED_HEAD % 0)
+_PACKED_DATA_OFFSET_BYTES = len(_PACKED_HEAD % 0)  # measured: 2026-12-24 头固定 14 字节：4 字节标记加 10 位长度
 
 
 def _always_settled(_body: bytes, _conn: Any, _key: str) -> int:

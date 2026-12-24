@@ -118,7 +118,7 @@ class MessageSnapshotRows(Sequence[MessageLogEntry]):
         if self.handle is not None or not self.addresses:
             yield self
             return
-        descriptor = os.open(self.path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        descriptor = os.open(self.path, os.O_RDONLY | getattr(os, "O_BINARY", 0))  # absent: 只有 Windows 有这个标志
         try:
             info = os.fstat(descriptor)
             if self.identity != (info.st_dev, info.st_ino):

@@ -3298,7 +3298,7 @@ def _load_cache_fill(agent, store, thread, scope, located, freshness: _Freshness
 # LLM: 只读 [旧尾界, 新尾界) 这段已登记纯追加字节；读完再看，热文件代次必须仍是读之前那个戳，否则放弃增量。
 # 函数用途: 读取热转写新追加的完整字节段。
 def _load_cache_read_appended(path: Path, start: int, hot: tuple) -> bytes | None:
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))  # absent: Windows 没有前一个标志，别的系统没有后一个
     try:
         os.lseek(fd, start, os.SEEK_SET)
         raw = os.read(fd, hot[2] - start)

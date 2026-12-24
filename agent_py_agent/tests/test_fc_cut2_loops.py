@@ -28,7 +28,7 @@ def test_changed_progress_page_reads_one_start_and_one_end_stamp(tmp_path):
     scheduler._gateway_progress_idle_state = (rev, None, inf, None)
     with patch.object(runtime, "_planner_dir_stat_stamp", wraps=runtime._planner_dir_stat_stamp) as stamp:
         assert _due(scheduler) == []
-    assert set(call.args for call in stamp.call_args_list) == {(policies,)} and stamp.call_count == 3
+    assert {call.args for call in stamp.call_args_list} == {(policies,)} and stamp.call_count == 3
 
 
 def test_empty_policy_folder_is_not_listed_again_until_it_changes(tmp_path):

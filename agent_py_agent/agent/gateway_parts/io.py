@@ -1589,7 +1589,7 @@ def _retirement_scope(paths):
     def held() -> bool:
         try:
             scope.lifecycle.require_held()
-        except (RuntimeError, OSError):
+        except (RuntimeError, OSError):  # absent: 生命周期锁已经不在自己手里，等于没有停写范围
             return False
         return True
 

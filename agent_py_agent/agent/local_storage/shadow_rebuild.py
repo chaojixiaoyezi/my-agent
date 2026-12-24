@@ -1856,10 +1856,7 @@ def prune_expired_shadow_backups(
                 names, scan_resume, scan_complete = directory_page(db.parent, (), scan_resume, page_limit)
                 scanned = scan_resume.get("last_scanned", 0)
                 if any(
-                    n == lock_name
-                    or n == journal_name
-                    or backup_pattern.fullmatch(n)
-                    or retention_pattern.fullmatch(n)
+                    n in (lock_name, journal_name) or backup_pattern.fullmatch(n) or retention_pattern.fullmatch(n)
                     for n in names
                 ):
                     needs_lock = True
