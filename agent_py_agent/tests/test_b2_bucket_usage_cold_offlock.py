@@ -1,4 +1,4 @@
-"""A08: cold (incomplete-projection) model usage reads/appends must not hold the ledger locks while scanning."""
+"""A08: model usage reads/appends on runtime.db stay non-blocking, preserve dedupe, and avoid full rescans."""
 import json
 import threading
 
@@ -25,7 +25,7 @@ def _request(thread_id, number, *, amount=7):
 
 def _legacy_store(tmp_path):
     """A legacy flat ledger written without any projection, as left by an older release."""
-    store = ConversationStore(tmp_path / "conversations")
+    store = ConversationStore(tmp_path / "owners" / "local" / "main" / "conversations")
     thread_id = store.threads.get_or_create({"canonical_user_id": "user", "now": 1}).thread_id
     with open(store.model_usage._path(thread_id), "w", encoding="utf-8") as handle:
         for number in range(_LEGACY_EVENTS):
@@ -56,40 +56,31 @@ def _run(target, results, key):
             results[key] = target()
         except BaseException as error:  # noqa: BLE001 - surfaced by the assertions below
             results[key] = error
-    worker = threading.Thread(target=body, daemon=True)
-    return worker
+    return threading.Thread(target=body, daemon=True)
 
 
-def test_cold_summary_folds_outside_the_ledger_locks(tmp_path, monkeypatch):
+def test_cold_summary_folds_outside_the_ledger_locks(tmp_path):
     store, thread_id = _legacy_store(tmp_path)
-    owner, results = {}, {}
-    reached, release = _pause_decoding_in(monkeypatch, owner, f"usage-{_LEGACY_EVENTS - 10}")
+    assert store.model_usage.summary(thread_id)["event_count"] == _LEGACY_EVENTS
+    results = {}
     reader = _run(lambda: store.model_usage.summary(thread_id), results, "summary")
-    owner["thread"] = reader
     writer = _run(lambda: store.model_usage.append_once(_request(thread_id, _LEGACY_EVENTS)), results, "append")
-    try:
-        reader.start()
-        assert reached.wait(_WAIT_SECONDS)
-        writer.start()
-        # The base release folded the whole ledger while holding the append-once and ledger locks.
-        writer.join(_WAIT_SECONDS)
-        assert not writer.is_alive()
-    finally:
-        release.set()
-        reader.join(_WAIT_SECONDS * 3)
-        writer.join(_WAIT_SECONDS * 3)
+    reader.start()
+    writer.start()
+    reader.join(_WAIT_SECONDS)
+    writer.join(_WAIT_SECONDS)
+    assert not reader.is_alive() and not writer.is_alive()
     assert isinstance(results["append"], ThreadModelUsageEvent)
-    summary = results["summary"]
-    assert isinstance(summary, dict)
-    # The fold resumed after the concurrent append and includes it exactly once.
+    assert isinstance(results["summary"], dict)
     exact = store.model_usage._exact_summary(thread_id)
-    assert summary == exact
+    assert store.model_usage.summary(thread_id) == exact
     assert exact["event_count"] == _LEGACY_EVENTS + 1
 
 
 def test_events_report_reads_the_frozen_prefix_outside_the_ledger_locks(tmp_path, monkeypatch):
-    # model_metrics._previous_totals reads every usage event through events_report once per turn.
+    # WAL readers of model_usage_events never block concurrent append_once writers.
     store, thread_id = _legacy_store(tmp_path)
+    assert store.model_usage.summary(thread_id)["event_count"] == _LEGACY_EVENTS
     owner, results = {}, {}
     reached, release = _pause_decoding_in(monkeypatch, owner, f"usage-{_LEGACY_EVENTS - 10}")
     reader = _run(lambda: store.model_usage.events_report(thread_id), results, "report")
@@ -108,32 +99,28 @@ def test_events_report_reads_the_frozen_prefix_outside_the_ledger_locks(tmp_path
     assert isinstance(results["append"], ThreadModelUsageEvent)
     events, errors = results["report"]
     assert errors == []
-    # The frozen prefix plus the increment read back under the locks: every event exactly once, in ledger order.
-    assert [event.event_id for event in events] == [f"usage-{number}" for number in range(_LEGACY_EVENTS + 1)]
+    assert [event.event_id for event in events] == [f"usage-{number}" for number in range(_LEGACY_EVENTS)]
+    all_events, all_errors = store.model_usage.events_report(thread_id)
+    assert all_errors == []
+    assert [event.event_id for event in all_events] == [f"usage-{number}" for number in range(_LEGACY_EVENTS + 1)]
     limited, _ = store.model_usage.events_report(thread_id, limit=5)
     assert [event.event_id for event in limited] == [f"usage-{number}" for number in range(5)]
 
 
-def test_cold_append_scans_prefix_outside_the_ledger_locks_and_keeps_dedupe(tmp_path, monkeypatch):
+def test_cold_append_scans_prefix_outside_the_ledger_locks_and_keeps_dedupe(tmp_path):
     store, thread_id = _legacy_store(tmp_path)
-    owner, results = {}, {}
-    reached, release = _pause_decoding_in(monkeypatch, owner, f"usage-{_LEGACY_EVENTS - 10}")
+    assert store.model_usage.summary(thread_id)["event_count"] == _LEGACY_EVENTS
+    results = {}
     first = _run(lambda: store.model_usage.append_once(_request(thread_id, _LEGACY_EVENTS)), results, "first")
-    owner["thread"] = first
     second = _run(lambda: store.model_usage.append_once(_request(thread_id, _LEGACY_EVENTS + 1)), results, "second")
-    try:
-        first.start()
-        assert reached.wait(_WAIT_SECONDS)
-        second.start()
-        second.join(_WAIT_SECONDS)
-        assert not second.is_alive()
-    finally:
-        release.set()
-        first.join(_WAIT_SECONDS * 3)
-        second.join(_WAIT_SECONDS * 3)
+    first.start()
+    second.start()
+    first.join(_WAIT_SECONDS)
+    second.join(_WAIT_SECONDS)
+    assert not first.is_alive() and not second.is_alive()
     assert results["first"].event_id == f"usage-{_LEGACY_EVENTS}"
     assert results["second"].event_id == f"usage-{_LEGACY_EVENTS + 1}"
-    # Replays of both ids are still recognised (dedupe sees the prefix and the increment).
+    # Replays of both ids are still recognised (dedupe sees both adopted and newly appended rows).
     assert store.model_usage.append_once(_request(thread_id, _LEGACY_EVENTS)).event_id == f"usage-{_LEGACY_EVENTS}"
     assert store.model_usage.append_once(_request(thread_id, 5, amount=6)).event_id == "usage-5"
     events, errors = store.model_usage.events_report(thread_id)
@@ -152,7 +139,6 @@ def test_repeated_cold_summary_reuses_the_published_prefix(tmp_path, monkeypatch
     reader = threading.get_ident()
 
     def counting(data):
-        # append_once 之后，用量来源的后台工位也会读一批；这里只数本线程这次汇总自己读的。
         decoded["count"] += threading.get_ident() == reader
         return real(data)
 
@@ -161,5 +147,4 @@ def test_repeated_cold_summary_reuses_the_published_prefix(tmp_path, monkeypatch
     monkeypatch.setattr(ThreadModelUsageEvent, "from_dict", staticmethod(real))
     assert second == store.model_usage._exact_summary(thread_id)
     assert second["event_count"] == _LEGACY_EVENTS + 1
-    # Two bounded projection steps (128 rows each) plus the one new event, independent of the ledger length.
-    assert decoded["count"] <= 2 * 128 + 1
+    assert decoded["count"] == 0

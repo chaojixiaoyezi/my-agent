@@ -18,7 +18,6 @@ import pytest
 
 from agent_py_agent.agent.conversation import session_list_index
 from agent_py_agent.agent.conversation.session_list_index import SessionListIndex
-from agent_py_agent.agent.conversation.usage_sources import UsageSourceIndex
 from agent_py_agent.agent.gateway_parts.history_ledger import GatewayHistoryLedger
 from agent_py_agent.agent.io import sqlite_pool, sqlite_scope
 from agent_py_agent.agent.io.sqlite_scope import scoped_connection
@@ -67,19 +66,6 @@ def _reader(path):
     return {}, None
 
 
-def _usage_read(tmp_path):
-    index = UsageSourceIndex(tmp_path / "model_usage")
-    index.path.parent.mkdir(parents=True, exist_ok=True)
-    sqlite3.connect(index.path).close()
-    with index.read_connection():
-        pass
-
-
-def _usage_write(tmp_path):
-    with UsageSourceIndex(tmp_path / "model_usage").write_connection():
-        pass
-
-
 def _session_list(tmp_path, **options):
     root = tmp_path / "session_tasks"
     root.mkdir(exist_ok=True)
@@ -104,15 +90,13 @@ def _history_ledger(tmp_path, **options):
 
 
 @pytest.mark.parametrize(("caller", "expected"), [
-    (_usage_read, 0.0),
-    (_usage_write, 0.0),
     (lambda tmp_path: _session_list(tmp_path, blocking=False), 0.0),
     (lambda tmp_path: _session_list(tmp_path, projection_page=True), 0.0),
     (lambda tmp_path: _session_list(tmp_path), None),
     (_local_store, 0.0),
     (lambda tmp_path: _history_ledger(tmp_path, sqlite_timeout=0.0), 0.0),
     (lambda tmp_path: _history_ledger(tmp_path), 5.0),
-], ids=["usage_read", "usage_write", "session_list_nonblocking", "session_list_page", "session_list_blocking",
+], ids=["session_list_nonblocking", "session_list_page", "session_list_blocking",
         "local_store_timeout_0", "history_ledger_timeout_0", "history_ledger_default"])
 def test_callers_pass_their_own_admission_wait(tmp_path, monkeypatch, caller, expected):
     seen = _spy(monkeypatch)

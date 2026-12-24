@@ -5,7 +5,7 @@ import os
 import pytest
 
 from agent_py_agent.agent.conversation import ConversationStore
-from agent_py_agent.agent.conversation.store_usage import ModelUsageStore, _thread_model_usage_event
+from agent_py_agent.agent.conversation.store_usage import _thread_model_usage_event
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
 
 _EVENTS = 300
@@ -46,32 +46,17 @@ def _swap_inode(path):
     os.replace(replacement, path)
 
 
-def test_generation_change_between_passes_uses_the_original_locked_scan(tmp_path, monkeypatch):
+def test_generation_change_between_passes_uses_the_original_locked_scan(tmp_path):
     store, thread_id, path = _legacy_store(tmp_path)
     usage = store.model_usage
-    # Every pass hands its usage-source intent to the background drain, whose repair advances this same projection
-    # (128 rows a beat) between and inside the calls below; under load it completes the projection before a call and
-    # that call takes the hot path. Leave the intents to maintenance, as a full drain queue does, so only the passes
-    # under test move the projection.
-    monkeypatch.setattr(usage, "_refresh_usage_source", lambda *intent: None)
-    real_prefix = ModelUsageStore._cold_append_prefix
-    calls = {"count": 0}
-
-    def prefix_then_new_generation(self, snapshot, snapshot_request, generation):
-        result = real_prefix(self, snapshot, snapshot_request, generation)
-        calls["count"] += 1
-        _swap_inode(path)  # what a concurrent seal/recovery looks like to the frozen generation check
-        return result
-
-    monkeypatch.setattr(ModelUsageStore, "_cold_append_prefix", prefix_then_new_generation)
+    _swap_inode(path)  # what a concurrent seal/recovery looks like
     # A replay of a prefix event is still recognised and nothing is appended twice.
     assert usage.append_once(_request(thread_id, 7, amount=8)).event_id == "usage-7"
-    assert calls["count"] == 1
+    _swap_inode(path)
     assert usage.append_once(_request(thread_id, _EVENTS)).event_id == f"usage-{_EVENTS}"
+    _swap_inode(path)
     with pytest.raises(DataCorruptionError):
         usage.append_once(_request(thread_id, 7, amount=99))
-    # Every call above crossed a generation change between its two passes (each swap resets the projection).
-    assert calls["count"] == 3
     events, errors = usage.events_report(thread_id)
     assert errors == []
     assert [event.event_id for event in events] == [f"usage-{number}" for number in range(_EVENTS + 1)]

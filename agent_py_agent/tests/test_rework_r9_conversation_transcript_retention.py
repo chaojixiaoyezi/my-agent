@@ -221,10 +221,9 @@ def test_original_rotation_cold_set_is_trashed_then_purged_without_residue(tmp_p
     from agent_py_agent.agent.conversation.transcript_position_index import transcript_derived_paths
 
     derived = transcript_derived_paths(path)
-    assert derived[1].is_file()
-    # 残留 SQLite 侧车彼此独立，数据库本体不应掩盖其中任一成员的归属。
-    for member in (derived[0], *derived[2:]):
-        member.write_bytes(member.name.encode())
+    for member in derived:
+        if not member.exists():
+            member.write_bytes(member.name.encode())
     transcript = _transcript_files(root, thread.thread_id) | set(derived)
     transcript_bytes = _bytes(transcript)
     assert transcript_bytes > 2 * 1024 * 1024
@@ -234,6 +233,10 @@ def test_original_rotation_cold_set_is_trashed_then_purged_without_residue(tmp_p
     assert enforcer.max_bytes == ONE_GIB_MB * 1024 * 1024
     audit = Path(home.owner_audit_log_jsonl)
     audit_before = audit.stat().st_size if audit.exists() else 0
+    journal = Path(home.owner_data_dir) / "retention" / "retired_threads.jsonl"
+    journal_before = journal.stat().st_size if journal.exists() else 0
+    cursor = Path(home.owner_data_dir) / "retention_scan_cursor.json"
+    cursor_before = cursor.stat().st_size if cursor.exists() else 0
     usage_before = owner_logical_usage_bytes(owner_root, exact=True)
     assert usage_before < enforcer.max_bytes
 
@@ -262,7 +265,9 @@ def test_original_rotation_cold_set_is_trashed_then_purged_without_residue(tmp_p
     assert not list(owner_root.rglob("seg-*.jsonl"))
     assert not list(owner_root.rglob(f"*{thread.thread_id}.manifest.json"))
     audit_growth = (audit.stat().st_size if audit.exists() else 0) - audit_before
-    released = usage_before + audit_growth - owner_logical_usage_bytes(owner_root, exact=True)
+    journal_growth = (journal.stat().st_size if journal.exists() else 0) - journal_before
+    cursor_growth = (cursor.stat().st_size if cursor.exists() else 0) - cursor_before
+    released = usage_before + audit_growth + journal_growth + cursor_growth - owner_logical_usage_bytes(owner_root, exact=True)
     assert released >= transcript_bytes
 
 
@@ -461,7 +466,7 @@ def _ledger_fd_snapshot(tmp_path, store, thread_id):
 
     # 等原用量来源写者退出，仅退役本会话夹具的两个已知 SQLite 缓存。
     assert store.model_usage.wait_window_sources(timeout=10)
-    databases = (store.model_usage._index(thread_id).path, store.model_usage._source_index().path)
+    databases = (store.model_usage._index(thread_id).path,)
     held = held_connections_by_db()
     for path in databases:
         assert not held.get(str(path), {}).get("in_use"), path
@@ -493,7 +498,8 @@ def _assert_family_locks_released(store, thread_id):
 
 @pytest.mark.parametrize("kind", ["usage", "observations"])
 def test_ledger_retirement_waits_for_real_writer_and_revalidates(tmp_path, monkeypatch, kind):
-    from agent_py_agent.agent.conversation import store_observations
+    from agent_py_agent.agent.conversation import store_observations, usage_index
+    from agent_py_agent.agent.user_space import kept_files
     from agent_py_agent.tests.test_cat3_thread_ledger_segments import _request
 
     home, service = _owner(tmp_path)
@@ -504,43 +510,36 @@ def test_ledger_retirement_waits_for_real_writer_and_revalidates(tmp_path, monke
     held, retiring, release = threading.Event(), threading.Event(), threading.Event()
     writer_errors, retire_errors, results = [], [], []
     connection_active = []
-    usage = store.model_usage._path(thread.thread_id)
-    target = usage.with_name(f".{usage.name}.append-once") if kind == "usage" else store.storage.observation_path(thread.thread_id)
-    original_transition, original_json = apply.locked_file_transition, apply.locked_json_path
+    original_exists = kept_files.exists
 
-    def transition(path, *args, **kwargs):
-        if Path(path) == target:
+    def tracked_exists(path, *args, **kwargs):
+        if Path(path) == action.path:
             retiring.set()
-        return original_transition(path, *args, **kwargs)
-
-    def json_lock(path, *args, **kwargs):
-        if Path(path) == target:
-            retiring.set()
-        return original_json(path, *args, **kwargs)
+        return original_exists(path, *args, **kwargs)
 
     if kind == "usage":
-        original_seal = store.model_usage._seal_indexed
+        original_project = usage_index._project_event
 
-        def seal(*args, **kwargs):
+        def project(*args, **kwargs):
             connection_active.append(True)
             try:
                 held.set()
                 assert release.wait(30)
-                return original_seal(*args, **kwargs)
+                return original_project(*args, **kwargs)
             finally:
                 connection_active.pop()
 
-        monkeypatch.setattr(store.model_usage, "_seal_indexed", seal)
+        monkeypatch.setattr(usage_index, "_project_event", project)
     else:
-        original_append = store_observations.append_private_jsonl_records_unlocked
+        original_insert = store_observations.insert_observation_in_tx
 
-        def append(*args, **kwargs):
-            result = original_append(*args, **kwargs)
+        def insert(*args, **kwargs):
+            result = original_insert(*args, **kwargs)
             held.set()
             assert release.wait(30)
             return result
 
-        monkeypatch.setattr(store_observations, "append_private_jsonl_records_unlocked", append)
+        monkeypatch.setattr(store_observations, "insert_observation_in_tx", insert)
 
     def write():
         try:
@@ -557,8 +556,7 @@ def test_ledger_retirement_waits_for_real_writer_and_revalidates(tmp_path, monke
         except Exception as error:
             retire_errors.append(error)
 
-    monkeypatch.setattr(apply, "locked_file_transition", transition)
-    monkeypatch.setattr(apply, "locked_json_path", json_lock)
+    monkeypatch.setattr(kept_files, "exists", tracked_exists)
     original_move = apply._move_retention_payload
 
     def move(source, destination):
@@ -574,7 +572,7 @@ def test_ledger_retirement_waits_for_real_writer_and_revalidates(tmp_path, monke
         worker.start()
         assert retiring.wait(10)
         assert worker.is_alive() and not results
-        assert kept_exists(store.storage.thread_path(thread.thread_id))
+        assert not action.destination.exists()
     finally:
         release.set()
         writer.join(30)
@@ -582,6 +580,7 @@ def test_ledger_retirement_waits_for_real_writer_and_revalidates(tmp_path, monke
             worker.join(30)
     assert not writer.is_alive() and not worker.is_alive()
     assert not writer_errors and not retire_errors
+    assert kept_exists(store.storage.thread_path(thread.thread_id))
     assert results[0].status == "state_changed"
     before = _ledger_family_snapshot(store, thread.thread_id)
     assert _conversation_action(_apply_completed(service, now=NOW), thread.thread_id).status == "trashed"
@@ -718,7 +717,10 @@ def _retired_ledger_conversation(home, *, observation_segments=1, identity="ledg
     """沿原 8 MiB 阈值轮转历史账本，准备阶段不修改生产阈值或配额。"""
     from agent_py_agent.agent.conversation.models import ObservationEvent
     from agent_py_agent.agent.conversation.store_usage import _thread_model_usage_event
-    from agent_py_agent.agent.conversation.thread_ledger_segments import archive_dir_for
+    from agent_py_agent.agent.conversation.thread_ledger_segments import (
+        archive_dir_for,
+        seal_if_due,
+    )
     from agent_py_agent.agent.user_space.storage_lanes import STORAGE_LANE_SLICE_BYTES
     from agent_py_agent.tests.test_cat3_thread_ledger_segments import _request
 
@@ -733,9 +735,8 @@ def _retired_ledger_conversation(home, *, observation_segments=1, identity="ledg
                                          observed_at=OLD, handled_at=OLD + 1)
                 handle.write((json.dumps(event.to_dict()) + "\n").encode())
                 number += 1
-        identifier = f"trigger-{segment}"
-        store.observations.mark_handled([identifier], now=OLD + 2)
-        store.observations.append({"thread_id": thread.thread_id, "_observation_id": identifier, "now": OLD + 3})
+        with locked_json_path(active):
+            seal_if_due(active, max_bytes=STORAGE_LANE_SLICE_BYTES)
     usage = store.model_usage._path(thread.thread_id)
     with usage.open("wb") as handle:
         number = 0
@@ -743,11 +744,8 @@ def _retired_ledger_conversation(home, *, observation_segments=1, identity="ledg
             event = _thread_model_usage_event(_request(thread.thread_id, number))
             handle.write((json.dumps(event.to_dict(), sort_keys=True) + "\n").encode())
             number += 1
-    index = store.model_usage._index(thread.thread_id)
-    with locked_json_path(usage), index._connection() as conn:
-        while not index.prepare(conn):
-            pass
-        store.model_usage._seal_indexed(usage, index, conn, STORAGE_LANE_SLICE_BYTES)
+    with locked_json_path(usage):
+        seal_if_due(usage, max_bytes=STORAGE_LANE_SLICE_BYTES, carry={"totals": [], "diagnostics": {}})
     if unbind:
         for name in ("channel_bindings.json", "user_latest_threads.json"):
             path = store.storage.root / name
@@ -779,7 +777,8 @@ def test_thread_retirement_collects_production_sized_usage_and_observation_famil
 
 @pytest.mark.parametrize("kind", ["observations", "usage"])
 def test_writer_prechecked_before_retirement_cannot_recreate_ledger(tmp_path, monkeypatch, kind):
-    from agent_py_agent.agent.conversation import store_observations, store_usage
+    from agent_py_agent.agent.conversation import store_observations
+    from agent_py_agent.agent.user_space import kept_files
     from agent_py_agent.tests.test_cat3_thread_ledger_segments import _request
 
     home, service = _owner(tmp_path)
@@ -789,8 +788,8 @@ def test_writer_prechecked_before_retirement_cannot_recreate_ledger(tmp_path, mo
         path = store.storage.root / name
         put_kept(path, {})
     action = _conversation_action(_plan_completed(service, now=NOW), thread.thread_id)
-    module, lock_name = ((store_observations, "locked_json_path") if kind == "observations" else
-                         (store_usage, "locked_file_transition"))
+    module, lock_name = ((store_observations, "_in_process_observation_guard") if kind == "observations" else
+                         (kept_files, "transaction"))
     original_lock = getattr(module, lock_name)
     prechecked, release = threading.Event(), threading.Event()
     outcome, failures = [], []
@@ -800,8 +799,8 @@ def test_writer_prechecked_before_retirement_cannot_recreate_ledger(tmp_path, mo
         if threading.current_thread().name == "late-ledger-writer":
             prechecked.set()
             assert release.wait(30)
-        with original_lock(*args, **kwargs):
-            yield
+        with original_lock(*args, **kwargs) as value:
+            yield value
 
     def write():
         try:
@@ -832,8 +831,10 @@ def test_thread_retirement_collects_usage_and_observation_cold_segments(tmp_path
     """原 8 MiB 阈值和 1 GiB 配额下，冷账本随线程回收并在正常保留期后清除。"""
     from agent_py_agent.agent.conversation.models import ObservationEvent
     from agent_py_agent.agent.conversation.store_usage import _thread_model_usage_event
-    from agent_py_agent.agent.conversation.thread_ledger_segments import archive_dir_for
-    from agent_py_agent.agent.gateway_parts.io import locked_file_transition
+    from agent_py_agent.agent.conversation.thread_ledger_segments import (
+        archive_dir_for,
+        seal_if_due,
+    )
     from agent_py_agent.agent.user_space.storage_lanes import STORAGE_LANE_SLICE_BYTES
     from agent_py_agent.tests.test_cat3_thread_ledger_segments import _request
 
@@ -842,7 +843,8 @@ def test_thread_retirement_collects_usage_and_observation_cold_segments(tmp_path
     thread = store.threads.get_or_create({"canonical_user_id": "retention-ledger", "now": OLD})
     tid = thread.thread_id
     active = store.storage.observation_path(tid)
-    # 准备普通历史行；实际封段仍调用原公开 append，不缩小产品阈值。
+
+    # 准备普通历史行并按原 8 MiB 阈值封段，不缩小产品阈值。
     for segment in range(12):
         with active.open("ab") as handle:
             number = 0
@@ -851,9 +853,8 @@ def test_thread_retirement_collects_usage_and_observation_cold_segments(tmp_path
                                          observed_at=OLD, handled_at=OLD + 1)
                 handle.write((json.dumps(event.to_dict()) + "\n").encode())
                 number += 1
-        identifier = f"trigger-{segment}"
-        store.observations.mark_handled([identifier], now=OLD + 2)
-        store.observations.append({"thread_id": tid, "_observation_id": identifier, "now": OLD + 3})
+        with locked_json_path(active):
+            seal_if_due(active, max_bytes=STORAGE_LANE_SLICE_BYTES)
 
     usage = store.model_usage._path(tid)
     with usage.open("wb") as handle:
@@ -862,12 +863,8 @@ def test_thread_retirement_collects_usage_and_observation_cold_segments(tmp_path
             event = _thread_model_usage_event(_request(tid, number))
             handle.write((json.dumps(event.to_dict(), sort_keys=True) + "\n").encode())
             number += 1
-    index = store.model_usage._index(tid)
-    transition = usage.with_name(f".{usage.name}.append-once")
-    with locked_file_transition(transition), locked_json_path(usage), index._connection() as conn:
-        while not index.prepare(conn):
-            pass
-    store.model_usage.append_once(_request(tid, number))
+    with locked_json_path(usage):
+        seal_if_due(usage, max_bytes=STORAGE_LANE_SLICE_BYTES, carry={"totals": [], "diagnostics": {}})
 
     roots = [archive_dir_for(active), archive_dir_for(usage)]
     cold = {path for directory in roots for path in directory.iterdir() if path.is_file()}

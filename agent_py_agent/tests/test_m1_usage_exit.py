@@ -67,14 +67,15 @@ def _record(root, *, details=True):
     from agent_py_agent.tests.test_pp1118_w3_usage_checkpoint import _loop_params, _make_agent
 
     for i, owner in enumerate(_OWNERS, 1):
-        folder = root / owner
-        home = folder / "home"
+        folder = root / "owners" / owner
+        home = folder
         home.mkdir(mode=0o700, parents=True)
         store = ConversationStore(home / "conversations")
         thread = store.threads.get_or_create({"canonical_user_id": owner})
         (folder / "thread").write_text(thread.thread_id)
         params = _loop_params(thread.thread_id)
         agent = _make_agent(folder, store, _Backend(i), SimpleNamespace(now=10.0))
+        agent.home_paths.owner_home_dir = home
         agent.home_paths.owner_id = agent.config.my_agent_owner_id = owner
         agent.config.local_cost_persistence = "memory"
         if details:
@@ -127,7 +128,7 @@ def _read_owner(folder, owner):
     from agent_py_agent.agent.conversation.model_metrics import model_metrics_from_thread
     from agent_py_agent.agent.observability.task_call_inspector import TaskCallInspector
 
-    home = folder / "home"
+    home = folder
     thread = (folder / "thread").read_text()
     store = ConversationStore(home / "conversations")
     usage = store.model_usage
@@ -140,8 +141,10 @@ def _read_owner(folder, owner):
         coverage = usage.prepare_window_sources()["coverage"]
         if coverage == "complete":
             break
+    from agent_py_agent.tests.kept_helpers import kept_json
+
     rows = TaskCallInspector(home, owner_id=owner).get_task_call_detail("task-1")["rounds"]
-    archive = json.loads((home / "memory_archive/runtime_facts/fixture/task.json").read_text())["runtime_progress"]["model_calls"]
+    archive = kept_json(home / "memory_archive/runtime_facts/fixture/task.json")["runtime_progress"]["model_calls"]
     return dict(coverage=coverage, known=current.get("model_totals_known"), totals=_values(current["provider"], (*_FIELDS[:2], *_FIELDS[3:], "call_count")),
                 display=_values(metrics, (*_FIELDS[:2], _FIELDS[3], "cache_read_reported_calls")),
                 events=[_values(e.model_calls, ("accounted_input_tokens", "output_tokens", "total_tokens",
@@ -203,15 +206,17 @@ def _gateway(root: Path, folder: Path, identity: dict) -> None:
 
 def _child(kind: str, root: Path, folder: Path) -> None:
     from agent_py_agent.agent.gateway_parts.daemon_metadata import build_process_identity
+    from agent_py_agent.agent.user_space import kept_files
 
     if kind == "read":
-        print(json.dumps([_read_owner(root / owner, owner) for owner in _OWNERS]))
+        print(json.dumps([_read_owner(root / "owners" / owner, owner) for owner in _OWNERS]))
         return
     if kind == "batch-read":
         summary = ConversationStore(root).model_usage.summary((root / "thread").read_text())
         print(json.dumps([summary["provider"], _groups(summary)]))
         return
 
+    kept_files.declare_writable_process()
     identity = build_process_identity()
     assert identity["start_time"] and identity["pid"] == os.getpgrp() == os.getsid(0)
     print(json.dumps([identity["pid"], identity["start_time"]]), flush=True)
@@ -251,9 +256,9 @@ def _start(proc):
 
 def _read(root, *, batch=False):
     command = _command("batch-read" if batch else "read", root, root)
-    with subprocess.Popen(command, stdout=subprocess.PIPE, text=True, start_new_session=True) as proc:
-        output, _ = proc.communicate(timeout=60)
-        assert proc.returncode == 0
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True) as proc:
+        output, err = proc.communicate(timeout=60)
+        assert proc.returncode == 0, err
     return json.loads(output)
 
 
