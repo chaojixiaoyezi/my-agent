@@ -1089,6 +1089,8 @@ def _gw_seg_readable(paths: GatewayPaths) -> bool:
         if Path(paths.root) in _GW_SEG_READY_ROOTS:
             return True
     if any(_present(paths.root / "archive" / name) for name in ("segments", _INDEX, _RECEIPT_MANIFEST)):
+        if not kept_files.is_writable_process():
+            return os.path.exists(kept_files.db_path_for_root(paths.root, "gateway"))
         _ensure_gw_seg_ready(paths)
         return True
     return os.path.exists(kept_files.db_path_for_root(paths.root, "gateway"))
