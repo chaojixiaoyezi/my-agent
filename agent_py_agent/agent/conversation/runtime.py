@@ -4942,6 +4942,13 @@ def _ready_background_thread_ids(
         obs_in_db = bool(is_obs_store and tick_db is not None and tick_db.obs_in_db)
         after = scheduler.__dict__.get("_gateway_ready_observation_cursor")
         clean_obs = scheduler.__dict__.get("_gateway_obs_clean_state")
+        if obs_in_db:
+            assert tick_db is not None
+            rev_before = obs_store.planning_revision(db_stamp=tick_db.db_stamp)
+        else:
+            rev_before = planning_dir_revision(obs_store.storage.observations_dir) if is_obs_store else 0
+            dir_before = _planner_dir_stat_stamp(obs_store.storage.observations_dir) if is_obs_store else None
+            journal_before = _planner_regular_stat_stamp(obs_store._index.journal_path) if is_obs_store else None
         if (
             is_obs_store
             and after is None
@@ -4955,14 +4962,14 @@ def _ready_background_thread_ids(
                     and clean_obs[0] == "db"
                     and clean_obs[2] == tick_db.runtime_mem_rev
                     and _kept_stamp_data_same(clean_obs[3], tick_db.db_stamp)
-                    and obs_store.planning_revision(db_stamp=tick_db.db_stamp) == clean_obs[1]
+                    and rev_before == clean_obs[1]
                 )
                 or (
                     not obs_in_db
                     and len(clean_obs) == 5
-                    and planning_dir_revision(obs_store.storage.observations_dir) == clean_obs[0]
-                    and _planner_dir_stat_stamp(obs_store.storage.observations_dir) == clean_obs[1]
-                    and _planner_regular_stat_stamp(obs_store._index.journal_path) == clean_obs[2]
+                    and rev_before == clean_obs[0]
+                    and dir_before == clean_obs[1]
+                    and journal_before == clean_obs[2]
                     and _kept_db_family_stamp(obs_store._index.path) == clean_obs[3]
                     and (tick_db.db_stamp if tick_db is not None else None) == clean_obs[4]
                 )
@@ -4970,15 +4977,6 @@ def _ready_background_thread_ids(
         ):
             observations = ()
         else:
-            if obs_in_db:
-                assert tick_db is not None
-                rev_before = obs_store.planning_revision(db_stamp=tick_db.db_stamp)
-                dir_before = None
-                journal_before = None
-            else:
-                rev_before = planning_dir_revision(obs_store.storage.observations_dir) if is_obs_store else 0
-                dir_before = _planner_dir_stat_stamp(obs_store.storage.observations_dir) if is_obs_store else None
-                journal_before = _planner_regular_stat_stamp(obs_store._index.journal_path) if is_obs_store else None
             try:
                 observations, cursor = obs_store.planning_pending_page(
                     limit=max(1, min(limit, 16)), after=after, deadline=deadline,
@@ -4997,12 +4995,12 @@ def _ready_background_thread_ids(
                         db_path = tick_db.db_path if tick_db is not None else None
                         after_db_stamp = _kept_db_family_stamp(db_path) if db_path is not None else None
                         after_mem_rev = _runtime_wake_db_revision(db_path) if db_path is not None else 0
-                        rev_now = obs_store.planning_revision(db_stamp=after_db_stamp)
                         if (
                             after_db_stamp is not None
                             and any(entry is not None for entry in after_db_stamp)
                             and _planner_stamps_trustworthy(after_db_stamp)
-                            and (not obs_in_db or rev_now == rev_before)
+                            and ((rev_now := obs_store.planning_revision(db_stamp=after_db_stamp)) == rev_before
+                                 or not obs_in_db)
                         ):
                             scheduler._gateway_obs_clean_state = ("db", rev_now, after_mem_rev, after_db_stamp)
                             if tick_db is not None and after_db_stamp != tick_db.db_stamp:
@@ -5102,6 +5100,7 @@ def _gateway_due_progress_page(
     if not pending:
         if is_progress_store and not position:
             start_rev = planning_dir_revision(policies_dir)
+            start_stamp = _planner_dir_stat_stamp(policies_dir)
             idle_state = scheduler.__dict__.get("_gateway_progress_idle_state")
             if idle_state is not None:
                 if len(idle_state) == 4:
@@ -5123,12 +5122,12 @@ def _gateway_due_progress_page(
                 if (current < next_due_at
                         and db_pair_same
                         and start_rev == saved_rev
-                        and _planner_dir_stat_stamp(policies_dir) == saved_stamp):
+                        and start_stamp == saved_stamp):
                     return []
                 scheduler._gateway_progress_idle_state = None
             scheduler._gateway_progress_sweep_start = (
                 start_rev,
-                _planner_dir_stat_stamp(policies_dir),
+                start_stamp,
                 _math.inf,
                 db_pair,
             )
