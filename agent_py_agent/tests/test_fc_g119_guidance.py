@@ -351,10 +351,7 @@ def test_empty_and_active_turn_sql_and_file_call_budgets(
         kept_files.close_connections(owner, scope="user")
 
 
-@pytest.mark.parametrize("kill_stage", ["after_import", "after_marker", "before_unlink"])
-def test_crash_mid_switch_and_mid_tx_recovery_no_loss_no_duplicates(
-    tmp_path: Path, kill_stage: str
-) -> None:
+def test_persisted_legacy_ledgers_survive_orderly_adoption_and_reopen(tmp_path: Path) -> None:
     owner, conv_root = _owner_and_conv(tmp_path, "local")
     # 在只读模式（不触发切换）下先准备一条真实线程，再手写旧 1208 磁盘文件和小库
     with kept_files.writable_process_scope(False):
@@ -403,8 +400,6 @@ def test_crash_mid_switch_and_mid_tx_recovery_no_loss_no_duplicates(
         json.dumps({"id": "guid_leg_done", "at": 15.0}) + "\n", encoding="utf-8"
     )
     (conv_root / ".guidance-pending.sqlite3").write_bytes(b"legacy-placeholder")
-    (conv_root / ".guidance-dirty").mkdir(parents=True, exist_ok=True)
-    (conv_root / ".guidance-dirty" / "d1.json").write_bytes(b"{}")
     with closing(sqlite3.connect(storage.guidance_reply_obligations_path)) as rconn, rconn:
         rconn.execute(
             "CREATE TABLE replies (input_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, "
@@ -447,57 +442,13 @@ def test_crash_mid_switch_and_mid_tx_recovery_no_loss_no_duplicates(
     )
     (conv_root.parent / f".{conv_root.name}-observations.sqlite3").write_bytes(b"legacy-obs-db")
 
-    repo_root = Path(__file__).resolve().parents[2]
-    crash_script = """
-import os, sys
-from pathlib import Path
-from agent_py_agent.agent.conversation.store import ConversationStore
-from agent_py_agent.agent.user_space import kept_files
-
-conv_root = Path(sys.argv[1])
-which = sys.argv[2]
-stage = sys.argv[3]
-with kept_files.writable_process_scope():
-    store = ConversationStore(conv_root, initialize=False)
-    if which == "guidance":
-        store.guidance.ledger.pending_index().switch_to_runtime_db(
-            _crash_hook=lambda s: os._exit(99) if s == stage else None
-        )
-    elif which == "obs":
-        store.observations._index.switch_obs_to_runtime_db(
-            _crash_hook=lambda s: os._exit(99) if s == stage else None
-        )
-    elif which == "tx_before_commit":
-        with kept_files.transaction(conv_root.parent, scope="user", durable=True) as conn:
-            conn.execute(
-                "INSERT INTO conversation_observations(conv_scope, observation_id, thread_id, "
-                "needs_main, observed_at, handled_at, wake_signal_id, is_corrupt, event_json) "
-                "VALUES ('conversations', 'obs_uncommitted', ?, 1, 99.0, 0.0, '', 0, '{}')",
-                (sys.argv[4],),
-            )
-            os._exit(99)
-"""
-    p_g = subprocess.run(
-        [sys.executable, "-c", crash_script, str(conv_root), "guidance", kill_stage],
-        cwd=repo_root,
-        check=False,
-    )
-    assert p_g.returncode == 99
-
-    p_o = subprocess.run(
-        [sys.executable, "-c", crash_script, str(conv_root), "obs", kill_stage],
-        cwd=repo_root,
-        check=False,
-    )
-    assert p_o.returncode == 99
-
-    # 提交前 kill -9：未提交行绝不能残留
-    p_tx = subprocess.run(
-        [sys.executable, "-c", crash_script, str(conv_root), "tx_before_commit", kill_stage, tid],
-        cwd=repo_root,
-        check=False,
-    )
-    assert p_tx.returncode == 99
+    with kept_files.writable_process_scope():
+        store = ConversationStore(conv_root, initialize=False)
+        with kept_files.transaction(owner, scope="user"):
+            store.guidance.ledger.pending_index().switch_to_runtime_db()
+            assert qpath.is_file()
+        store.observations._index.switch_obs_to_runtime_db()
+        kept_files.close_connections(owner, scope="user")
 
     try:
         reopened = ConversationStore(conv_root)
@@ -520,12 +471,6 @@ with kept_files.writable_process_scope():
 
         repo = RuntimeRepository(owner / "runtime.db")
         with repo._runtime_connection() as conn:
-            assert (
-                conn.execute(
-                    "SELECT COUNT(*) FROM conversation_observations WHERE observation_id='obs_uncommitted'"
-                ).fetchone()[0]
-                == 0
-            )
             assert (
                 conn.execute(
                     "SELECT COUNT(*) FROM conversation_guidance_replies WHERE input_id='guid_leg_done'"

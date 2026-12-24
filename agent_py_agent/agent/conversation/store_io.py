@@ -247,6 +247,40 @@ def jsonl_error(
 LEDGER_ARCHIVE_DIR = ".ledger_archive"
 
 
+class LedgerArchiveConflict(DataCorruptionError):
+    def __init__(self, source: Path, cause: OSError):
+        self.count = 1
+        self.reason = type(cause).__name__
+        super().__init__(f"ledger_archive_conflict type={self.reason} count={self.count}: {source}")
+
+
+def publish_ledger_copy(dest: Path, body: bytes) -> None:
+    """先落稳再无覆盖地发表；已有不同内容时让调用方保留两份。"""
+    from ..user_space import kept_files
+
+    fs.ensure_private_dir(dest.parent)
+    temp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        fs.write_bytes_atomic_beneath(dest.parent, (temp.name,), body)
+        try:
+            fs.publish_exclusive(temp, dest)
+        except FileExistsError:
+            if os.name == "nt":
+                # 既有严格账本读取器也支持没有目录描述符的平台。
+                from .observation_index import _reader
+
+                existing = _reader(dest)
+            else:
+                existing = os.fdopen(fs.open_readonly_file_beneath(dest.parent, (dest.name,)), "rb")
+            with existing as handle:
+                if handle.read() != body:
+                    raise
+                os.fsync(handle.fileno())
+        kept_files._sync_parent_dir(dest.parent)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 # LLM: 调用方先确认可归档；锁迁移失败回滚数据文件，回滚失败保留两个errno与路径供人工恢复。
 # 函数用途: 将已确认可归档的单个账本文件及锁移入归档目录，返回是否成功。
 def archive_ledger_file(src: Path, archive_dir: Path) -> bool:
@@ -254,18 +288,16 @@ def archive_ledger_file(src: Path, archive_dir: Path) -> bool:
     from ..user_space import kept_files
 
     if kept_files.active_ref(src) is not None:
-        try:
-            raw = kept_files.read(src)
-        except FileNotFoundError:  # absent: concurrently archived kept record is idempotent
-            return True
-        except OSError:  # keep: 归档读失败返回 False 让调用方保留原记录不误删
-            return False
-        try:
-            fs.ensure_private_dir(archive_dir)
-            (archive_dir / src.name).write_bytes(raw)
-            kept_files.remove(src, missing_ok=True)
-        except OSError:  # keep: 归档写失败返回 False 让调用方保留库内原记录
-            return False
+        with kept_files.locked_path_scope(src):
+            try:
+                raw = kept_files.read(src)
+            except FileNotFoundError:  # absent: this record was already archived
+                return True
+            try:
+                publish_ledger_copy(archive_dir / src.name, raw)
+                kept_files.remove(src)
+            except (FileExistsError, BlockingIOError) as exc:
+                raise LedgerArchiveConflict(src, exc) from exc
         return True
     try:
         archive_dir.mkdir(parents=True, exist_ok=True)

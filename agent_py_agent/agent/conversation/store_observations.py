@@ -41,7 +41,6 @@ from .observation_index import (
     ObservationIndex,
     ObservationIndexError,
     insert_observation_in_tx,
-    mark_obs_direct_db_write,
     note_conv_db_mutation,
     observations_table_marker,
     query_conv_table_changes,
@@ -292,8 +291,6 @@ class ObservationStore:
                 self._require_thread(thread_id)
                 with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
                     stored_event = insert_observation_in_tx(conn, owner_root, conv_scope, event)
-            self._index._expect_next_plan_bump = True
-            mark_obs_direct_db_write(owner_root, conv_scope)
             note_conv_db_mutation(owner_root, conv_scope)
             self._update_thread_atomic(
                 thread.thread_id,
@@ -378,48 +375,33 @@ class ObservationStore:
         limit: int,
         include_handled: bool,
     ) -> tuple[list[ObservationEvent], list[dict[str, Any]]]:
+        handled_filter = "" if include_handled else " AND handled_at <= 0"
+        n = limit if limit > 0 else -1
         with kept_files._borrow_read_connection(owner_root, "user") as conn:
-            has_corrupt = (
-                conn.execute(
-                    "SELECT 1 FROM conversation_observations WHERE conv_scope=? AND thread_id=? AND is_corrupt=1 LIMIT 1",
-                    (conv_scope, thread_id),
-                ).fetchone()
-                is not None
-            )
-            if not has_corrupt:
-                args: list[object] = [conv_scope, thread_id]
-                sql = (
-                    "SELECT handled_at, event_json FROM conversation_observations "
-                    "WHERE conv_scope=? AND thread_id=?"
-                )
-                if not include_handled:
-                    sql += " AND handled_at <= 0"
-                sql += " ORDER BY seq DESC"
-                if limit > 0:
-                    sql += " LIMIT ?"
-                    args.append(limit)
-                fetched = conn.execute(sql, args).fetchall()
-                events: list[ObservationEvent] = []
-                for h_at, ej in reversed(fetched):
-                    ev = ObservationEvent.from_dict(json.loads(str(ej)))
-                    eff = float(h_at or ev.handled_at or 0.0)
-                    events.append(ev if eff == ev.handled_at else replace(ev, handled_at=eff))
-                return events, []
-            full_rows = conn.execute(
-                "SELECT is_corrupt, handled_at, event_json FROM conversation_observations "
-                "WHERE conv_scope=? AND thread_id=? ORDER BY seq ASC",
-                (conv_scope, thread_id),
+            rows = conn.execute(
+                "WITH wanted AS (SELECT seq FROM conversation_observations WHERE conv_scope=? AND thread_id=? "
+                "AND is_corrupt=0" + handled_filter + " ORDER BY seq DESC LIMIT ?), "
+                "tail AS (SELECT is_corrupt FROM conversation_observations WHERE conv_scope=? AND thread_id=? "
+                "ORDER BY seq DESC LIMIT ?), keys AS (SELECT seq FROM wanted UNION ALL "
+                "SELECT seq FROM conversation_observations WHERE conv_scope=? AND thread_id=? AND is_corrupt=1 "
+                "AND (? OR EXISTS (SELECT 1 FROM tail WHERE is_corrupt=1))) "
+                "SELECT o.is_corrupt,o.handled_at,o.event_json,CASE WHEN o.is_corrupt THEN "
+                "(SELECT count(*) FROM conversation_observations p WHERE p.conv_scope=o.conv_scope "
+                "AND p.thread_id=o.thread_id AND p.seq<=o.seq) END AS line_no "
+                "FROM keys JOIN conversation_observations o ON o.seq=keys.seq ORDER BY o.seq",
+                (conv_scope, thread_id, n, conv_scope, thread_id, n, conv_scope, thread_id, not include_handled or n < 0),
             ).fetchall()
         events = []
         errors: list[dict[str, Any]] = []
-        valid_idx = 0
-        for line_no, (is_c, h_at, ej) in enumerate(full_rows, start=1):
+        non_objects = 0
+        for is_c, h_at, ej, line_no in rows:
             if int(is_c):
                 clean_line, decode_err = _decode_corrupt_obs_json(ej)
                 if decode_err is not None:
                     err = runtime_error_report(decode_err, context="conversation.observations.read")
                     err.update(path=str(path), line_number=line_no)
                     errors.append(err)
+                    non_objects += 1
                     continue
                 assert clean_line is not None
                 row_obj, row_err = json_row(
@@ -427,15 +409,14 @@ class ObservationStore:
                 )
                 if row_err is not None:
                     errors.append(row_err)
+                    non_objects += 1
                 elif row_obj is not None:
-                    valid_idx += 1
                     parsed_evs, parse_errs = _observation_events([row_obj], {})
                     for pe in parse_errs:
-                        pe["row_index"] = valid_idx
+                        pe["row_index"] = line_no - non_objects
                         errors.append(pe)
                     events.extend(parsed_evs)
                 continue
-            valid_idx += 1
             ev = ObservationEvent.from_dict(json.loads(str(ej)))
             eff = float(h_at or ev.handled_at or 0.0)
             ev = ev if eff == ev.handled_at else replace(ev, handled_at=eff)
@@ -587,28 +568,31 @@ class ObservationStore:
 
             truncated = False
             all_ranges_read = True
-            with kept_files._borrow_read_connection(owner_root, "user") as conn:
-                db_rows = conn.execute(
-                    "SELECT is_corrupt, handled_at, event_json FROM conversation_observations "
-                    "WHERE conv_scope=? AND thread_id=? ORDER BY seq DESC LIMIT ?",
-                    (conv_scope, thread_id, limit + 1),
-                ).fetchall()
-            has_more_db = len(db_rows) > limit
-            selected_db = db_rows[:limit]
             kept_db: list[tuple[int, float, object]] = []
             cut_by_bytes = False
-            for is_c, h_at, ej in selected_db:
-                raw_len = (
-                    len(bytes(ej))
-                    if isinstance(ej, (bytes, memoryview))
-                    else len(str(ej).encode("utf-8", errors="surrogateescape"))
+            has_more_db = False
+            body_bytes_returned = 0
+            with kept_files._borrow_read_connection(owner_root, "user") as conn:
+                rows = conn.execute(
+                    "WITH tail AS (SELECT seq, is_corrupt, handled_at, octet_length(event_json)+1 AS size "
+                    "FROM conversation_observations WHERE conv_scope=? AND thread_id=? ORDER BY seq DESC LIMIT ?), "
+                    "budget AS (SELECT tail.*, row_number() OVER (ORDER BY seq DESC) AS n, "
+                    "sum(size) OVER (ORDER BY seq DESC) AS used FROM tail) "
+                    "SELECT is_corrupt, handled_at, size, CASE WHEN n<=? AND used<=? THEN "
+                    "(SELECT event_json FROM conversation_observations o WHERE o.seq=budget.seq) END AS event_json "
+                    "FROM budget ORDER BY seq DESC",
+                    (conv_scope, thread_id, limit + 1, limit, remaining),
                 )
-                row_len = raw_len + 1
-                if row_len > remaining:
-                    cut_by_bytes = True
-                    break
-                remaining -= row_len
-                kept_db.append((int(is_c), float(h_at or 0.0), ej))
+                for i, (is_c, h_at, row_len, ej) in enumerate(rows):
+                    if i == limit:
+                        has_more_db = True
+                        break
+                    if ej is None:
+                        cut_by_bytes = True
+                        break
+                    remaining -= row_len
+                    body_bytes_returned += row_len - 1
+                    kept_db.append((int(is_c), float(h_at or 0.0), ej))
             active_events: list[ObservationEvent] = []
             for is_c, h_at, ej in reversed(kept_db):
                 if is_c:
@@ -695,6 +679,7 @@ class ObservationStore:
                 "history_coverage": "complete" if source_exhausted else "unknown",
                 "limit": limit,
                 "bytes_read_upper_bound": max_bytes - remaining,
+                "sqlite_payload_bytes_returned": body_bytes_returned,  # 正文逻辑字节，不是磁盘页 I/O。
                 "segments_read": segments,
             }
             return [event for chunk in reversed(chunks) for event in chunk][-limit:], errors, coverage

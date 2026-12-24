@@ -5,10 +5,15 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from ..common.json_io import check_io_deadline, write_private_text_file_atomic_unlocked
+from ..common.json_io import (
+    check_io_deadline,
+    write_private_json_file_atomic_no_newline_unlocked,
+    write_private_text_file_atomic_unlocked,
+)
+from ..contracts.optimization_contracts import require_schema_generation
 from ..gateway_parts.io import (
     locked_file_transition,
     read_json_file_report,
@@ -18,10 +23,10 @@ from ..runtime_errors import DataCorruptionError
 from .guidance_pending_index import GuidancePendingIndex
 from .models import GuidanceEntry
 from .observation_index import (
+    conversation_write_wait_ms,
     guidance_table_marker,
     is_conv_table_marked,
     note_conv_db_mutation,
-    observations_table_marker,
     query_conv_turn_flags,
     resolve_conv_db_scope,
 )
@@ -110,19 +115,31 @@ class GuidanceLedger:
     def pending_index(self) -> GuidancePendingIndex:
         return self._pending
 
+    @contextmanager
+    def _db_record_write(self, ref, path, payload, options):
+        # 978：原 JSON 写者先取得叶子锁；到其实际写入点才借个人库，并按剩余时间等。
+        with ExitStack() as transaction:
+            def begin_at_write(stage):
+                if stage == "write":
+                    transaction.enter_context(_kept_files().transaction(
+                        ref.root, scope="user", durable=True,
+                        wait_ms=conversation_write_wait_ms(options.get("blocking", True), options.get("deadline")),
+                    ))
+            write_json_file_atomic(path, payload, write_stage=begin_at_write, **options)
+            yield
+
     # LLM: 调用方仍持原receipt锁；意图仅定位恢复，canonical先提交，投影失败不能回滚事实。
     # 函数用途: 原子发布规范回执并在同一原锁内维护pending投影。
     def write_receipt(self, path, payload, *, writer=None, blocking=True, deadline=None):
         options = {} if blocking and deadline is None else {"blocking": blocking, **({} if deadline is None else {"deadline": deadline})}
         kept = _kept_files()
+        self._pending.ensure_db_active(blocking=blocking, deadline=deadline)
         ref = kept.active_ref(path)
         if ref is not None and (writer is None or writer is write_json_file_atomic):
             check_io_deadline(deadline)
-            with kept.transaction(ref.root, scope="user", durable=True):
-                write_json_file_atomic(path, payload, **options)
+            with self._db_record_write(ref, path, payload, options):
                 self.repair_projections(GuidanceOnceReceipt.from_dict(payload), **options)
             note_storage_guidance_mutation(self.storage)
-            check_io_deadline(deadline)
             return
         marker = self._pending.dirty_path(path)
         check_io_deadline(deadline)
@@ -133,6 +150,12 @@ class GuidanceLedger:
         check_io_deadline(deadline)
         marker.unlink(missing_ok=True)
 
+    def write_batch(self, path, batch, *, writer):
+        # 原个人库批次是 durable=True；拆开投影后，权威批次仍须自己提交落稳再返回。
+        options = {"durability": "state"} if _kept_files().active_ref(path) is not None else {}
+        writer(path, batch, **options)
+        note_storage_guidance_mutation(self.storage)
+
     # LLM: 精确ID查独立退休日志投影，旧map未迁移时缺失不能当未送达。
     # 函数用途: 取得一条消息的送达时间。
     def delivered_at(self, guidance_id, *, blocking=True, deadline=None):
@@ -140,7 +163,10 @@ class GuidanceLedger:
 
     # 函数用途: 为单条 guidance 回执提供进程内有序锁与数据库乐观版本作用域，登记类启用时不落伴生锁文件。
     @contextmanager
-    def receipt_guard(self, receipt_path: Path, *, blocking: bool = True):
+    def receipt_guard(self, receipt_path: Path, *, blocking: bool = True, deadline: float | None = None):
+        # 通用 active_ref 也会触发首次搬家；先走本域旧件冲突规则，不让直接查询先收掉另一份。
+        self._pending.ensure_db_active(blocking=blocking, deadline=deadline)
+        check_io_deadline(deadline)
         kept = _kept_files()
         if kept.active_ref(receipt_path) is not None:
             lock_key = receipt_path.with_name(f"__transition_{receipt_path.name}")
@@ -158,6 +184,7 @@ class GuidanceLedger:
         turn_id = str(expected_turn_id or "").strip()
         if not turn_id:
             raise ValueError("guidance turn transition requires expected_turn_id")
+        self._pending.ensure_db_active(blocking=blocking)
         digest = hashlib.sha256(turn_id.encode("utf-8")).hexdigest()
         kept = _kept_files()
         turn_probe = self.storage.guidance_turn_index_dir / digest / "__turn_transition.json"
@@ -217,6 +244,24 @@ class GuidanceLedger:
         self._retire_rebound_indexes(receipt, **options)
 
         check_io_deadline(deadline)
+    def _write_index_reference(self, path, current, expected, *, options):
+        kept = _kept_files()
+        ref = kept.active_ref(path)
+        if ref is not None and kept.open_transaction(kept.db_path_for_root(ref.root, "user")) is not None:
+            # 978：同一 BEGIN IMMEDIATE 刚读过该用户的引用；用原 JSON 编码和受管写入口，不反向等文件锁。
+            if not current and kept.exists(path):
+                raise DataCorruptionError(f"guidance index reference is empty count=1: {path.name}")
+            require_schema_generation(current)
+            require_schema_generation(expected)
+            write_private_json_file_atomic_no_newline_unlocked(path, expected, deadline=options.get("deadline"))
+        elif ref is not None and options:
+            with self._db_record_write(ref, path, expected, options):
+                note_storage_guidance_mutation(self.storage)
+            return
+        else:
+            write_json_file_atomic(path, expected, **options)
+        note_storage_guidance_mutation(self.storage)
+
     # LLM: GuidanceLedger：索引只定位回执；精确回合冲突必须报错，不能覆盖其它回执的引用。
     # 函数用途: 修复精确回合的索引引用，冲突时保留原文件并报错。
     # LLM: 原默认blocking=True/deadline=None保持；短窗显式False贯通原JSON/JSONL锁，拿锁/读后/下一副作用前核同一预算，不将busy视为空。
@@ -244,8 +289,7 @@ class GuidanceLedger:
             if report.payload != expected:
                 raise DataCorruptionError("conversation guidance turn index conflicts")
             return
-        write_json_file_atomic(index_path, expected, **options)
-        note_storage_guidance_mutation(self.storage)
+        self._write_index_reference(index_path, report.payload, expected, options=options)
 
         check_io_deadline(deadline)
     # LLM: GuidanceLedger：Gateway 输入反查只接受同一幂等身份；仅回执内明确改绑链可授权修复旧回合引用。
@@ -287,8 +331,7 @@ class GuidanceLedger:
             )
             if not same_identity or existing_turn not in rebound_from:
                 raise DataCorruptionError("conversation guidance input index conflicts")
-        write_json_file_atomic(index_path, expected, **options)
-        note_storage_guidance_mutation(self.storage)
+        self._write_index_reference(index_path, report.payload, expected, options=options)
 
         check_io_deadline(deadline)
     # LLM: GuidanceLedger：调用方已修好新投影；只按回执改绑链删除旧引用，不扫描文字或猜测旧尝试。
@@ -315,8 +358,22 @@ class GuidanceLedger:
     def ensure_queue_entry(self, entry: GuidanceEntry, *, blocking: bool = True, deadline: float | None = None) -> None:
         self._pending.ensure_queue_entry(entry, blocking=blocking, deadline=deadline)
 
+    @contextmanager
+    def batch_receipt_guard(self, items):
+        paths = set()
+        for item in items:
+            if not isinstance(item, dict):
+                raise DataCorruptionError("conversation guidance batch item is invalid")
+            key = str(item.get("dedupe_key") or "").strip()
+            if key:
+                paths.add(self.storage.guidance_dedupe_path(key))
+        with ExitStack() as stack:
+            for path in sorted(paths):
+                stack.enter_context(self.receipt_guard(path))
+            yield
+
     def validate_batch_receipts(self, items, *, label: str, validate) -> None:
-        # 逐条在原回执锁内核验，任何错误均先释放锁再退出批次。
+        # 调用方已按路径顺序持有整批回执锁。
         seen_ids: set[str] = set()
         seen_keys: set[str] = set()
         for item in items:
@@ -333,14 +390,13 @@ class GuidanceLedger:
                 raise DataCorruptionError(f"conversation guidance {label} receipt key conflicts")
             seen_keys.add(dedupe_key)
             receipt_path = self.storage.guidance_dedupe_path(dedupe_key)
-            with self.receipt_guard(receipt_path):
-                receipt = self.read_receipt(receipt_path)
-                metadata = (
-                    receipt.entry.metadata
-                    if receipt is not None and isinstance(receipt.entry.metadata, dict)
-                    else {}
-                )
-                validate(guidance_id, receipt, metadata)
+            receipt = self.read_receipt(receipt_path)
+            metadata = (
+                receipt.entry.metadata
+                if receipt is not None and isinstance(receipt.entry.metadata, dict)
+                else {}
+            )
+            validate(guidance_id, receipt, metadata)
 
     # LLM: GuidanceLedger：原子更新原送达索引；这是内部无幂等消息的退休事实，不能替代幂等回执的消费确认。
     # 函数用途: 原子更新非幂等内部消息的送达投影，并供确认批次修复使用。

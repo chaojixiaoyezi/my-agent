@@ -10,6 +10,7 @@ import os
 import sqlite3
 import stat
 import threading
+import time
 import uuid
 from contextlib import closing, contextmanager
 from dataclasses import replace
@@ -34,11 +35,13 @@ from .models import GuidanceEntry
 from .observation_index import (
     ObservationIndex,
     _bounded_seconds,
+    _ConversationOlderFiles,
     _directory_stamp,
     _forget_schema,
     _identity,
     _interleave_export_lines,
     _ObservationReadSnapshotChanged,
+    _older_lines,
     _path_is_absent,
     _quiet_sources_settled,
     _reader,
@@ -46,13 +49,14 @@ from .observation_index import (
     _remember_schema,
     _schema_installed,
     _schema_slot,
+    _store_legacy_error,
+    adopt_conversation_tables,
+    conversation_write_wait_ms,
     guidance_table_marker,
     is_conv_table_marked,
-    mark_conv_table_cached,
     note_conv_db_mutation,
     query_conv_turn_flags,
     resolve_conv_db_scope,
-    unlink_sqlite_family_quietly,
 )
 from .store_guidance_records import (
     GuidanceOnceReceipt,
@@ -69,22 +73,6 @@ class GuidanceIndexIncomplete(DataCorruptionError):
 
 # LLM: 仅复用私有日志字节协议，不使用观察业务的ack/pending/迁移入口；独立路径、表与原锁序。
 # 类用途: 管理插话的可丢弃定位投影和不可丢弃退休日志。
-def _unlink_legacy_transition_locks(directory: Path) -> None:
-    if not directory.is_dir():
-        return
-    try:
-        with os.scandir(directory) as entries:
-            for item in entries:
-                if (
-                    item.name.startswith(".")
-                    and item.name.endswith(".transition.lock")
-                    and item.is_file(follow_symlinks=False)
-                ):
-                    Path(item.path).unlink(missing_ok=True)
-    except FileNotFoundError:  # absent: legacy guidance directory vanished concurrently before lock cleanup
-        return
-
-
 class GuidancePendingIndex(ObservationIndex):
     # LLM: 构造不产生IO；ledger提供原回执锁内的规范读取和迁移。
     # 函数用途: 绑定唯一插话存储上下文。
@@ -161,26 +149,14 @@ class GuidancePendingIndex(ObservationIndex):
                 errors.append(err)
         return entries, errors
 
-    def ensure_db_active(self, *, _crash_hook=None) -> tuple[Path, str] | None:
+    def ensure_db_active(self, *, blocking=True, deadline=None) -> tuple[Path, str] | None:
         if self._db_scope is None:
             return None
-        owner_root, conv_scope = self._db_scope
-        marker = guidance_table_marker(conv_scope)
-        fam_key = f"user:{owner_root}:{marker}"
-        if fam_key in kept_files._ENABLED_FAMILIES:
-            if kept_files.is_writable_process() and fam_key not in kept_files._CHECKED_LEGACY_FAMILIES:
-                self._reconcile_legacy_files(owner_root, conv_scope)
+        if self._adopt_guidance(blocking=blocking, deadline=deadline)[0]:
             return self._db_scope
-        if is_conv_table_marked(owner_root, marker):
-            if kept_files.is_writable_process() and fam_key not in kept_files._CHECKED_LEGACY_FAMILIES:
-                self._reconcile_legacy_files(owner_root, conv_scope)
-            return self._db_scope
-        if not kept_files.is_writable_process():
-            return None
-        self.switch_to_runtime_db(_crash_hook=_crash_hook)
-        return self._db_scope
+        return None
 
-    def _switch_json_families(self, owner_root: Path, conv_scope: str) -> None:
+    def _switch_json_families(self, owner_root: Path, conv_scope: str, *, blocking, deadline) -> None:
         names = (
             (
                 "user_guidance_dedupe",
@@ -198,20 +174,52 @@ class GuidancePendingIndex(ObservationIndex):
                 "user_ws_guidance_ack_batch",
             )
         )
+        prepared = []
         for name in names:
-            fam = FAMILIES[name]
-            if f"user:{owner_root}:{name}" not in kept_files._ENABLED_FAMILIES:
-                kept_files.switch_family(owner_root, fam)
+            if f"user:{owner_root}:{name}" in kept_files._CHECKED_LEGACY_FAMILIES:
+                continue
+            family = FAMILIES[name]
+            sources = _ConversationOlderFiles()
+            rows = kept_files._read_legacy_records(kept_files._scan_family_legacy_files(owner_root, family), sources)
+            prepared.append((family, sources, rows))
+        if not prepared:
+            return
+        # 978：旧回执/引用原来由 switch_family 在个人库的写锁内打开；现在同样的读和版本记录均已结束。
+        with kept_files.transaction(owner_root, scope="user", durable=True,
+                                    wait_ms=conversation_write_wait_ms(blocking, deadline)):
+            for family, sources, rows in prepared:
+                def install(conn, first, older, *, family=family, sources=sources, rows=rows):
+                    new = []
+                    switched = None if first else conn.execute(
+                        "SELECT switched_ns FROM kept_families WHERE family=?", (family.name,),
+                    ).fetchone()[0]
+                    for key, body, stamp in rows:
+                        live = conn.execute("SELECT body FROM kept_files WHERE family=? AND key=?",
+                                            (family.name, key)).fetchone()
+                        if live is not None:
+                            if bytes(live[0]) != body:
+                                raise GuidanceIndexIncomplete(f"legacy_json_content_conflict count=1: {family.name}/{key}")
+                        elif switched is not None and (not switched or stamp < switched):
+                            raise GuidanceIndexIncomplete(f"legacy_json_retired_or_unknown count=1: {family.name}/{key}")
+                        else:
+                            new.append((key, body, stamp))
+                    if new:
+                        kept_files._insert_switched_family_rows(conn, family, new)
+                        if first:
+                            # 首批插入会先建立 changes 行；保留通用小文件家族判断旧副本用的切换时刻。
+                            conn.execute("UPDATE kept_families SET switched_ns=? WHERE family=?",
+                                         (time.time_ns(), family.name))
+                    older.afterwards(sources.finish)
 
-    def _collect_legacy_delivered_pairs(
-        self,
-    ) -> tuple[list[tuple[str, float]], list[tuple[str, int, str, bytes]]]:
+                kept_files.adopt_tables(owner_root, family.name, found=lambda rows=rows: bool(rows),
+                                        install=install, scope="user", for_write=True)
+
+    def _collect_legacy_delivered_pairs(self, older):
         pairs: list[tuple[str, float]] = []
         journal_errors: list[tuple[str, int, str, bytes]] = []
         legacy_map_path = self.storage.guidance_delivered_path
-        if _identity(legacy_map_path) is not None:
-            with _reader(legacy_map_path) as handle:
-                raw_map_bytes = handle.read()
+        raw_map_bytes = older.read(legacy_map_path)
+        if raw_map_bytes is not None:
             try:
                 raw_map = json.loads(raw_map_bytes.decode("utf-8"))
                 if not isinstance(raw_map, dict):
@@ -223,26 +231,21 @@ class GuidancePendingIndex(ObservationIndex):
                         pairs.append((gid, ts))
             except (UnicodeDecodeError, ValueError, TypeError) as exc:
                 journal_errors.append((legacy_map_path.name, 0, str(exc), raw_map_bytes))
-        if _identity(self.journal_path) is not None:
-            with _reader(self.journal_path) as handle:
-                start = handle.tell()
-                while raw := handle.readline():
-                    cur_offset = start
-                    start = handle.tell()
-                    if not raw.strip():
-                        continue
-                    try:
-                        payload = json.loads(raw.decode("utf-8"))
-                        if not isinstance(payload, dict):
-                            raise ValueError("guidance delivered journal row must be an object")
-                        gid = str(payload["id"] or "").strip()
-                        ts = float(payload["at"])
-                        if not gid or not math.isfinite(ts):
-                            raise ValueError("guidance delivered journal row is invalid")
-                    except (UnicodeDecodeError, ValueError, TypeError, KeyError) as exc:
-                        journal_errors.append((self.journal_path.name, cur_offset, str(exc), raw))
-                        continue
-                    pairs.append((gid, ts))
+        journal = older.read(self.journal_path)
+        if journal is not None:
+            for cur_offset, raw in _older_lines(journal):
+                try:
+                    payload = json.loads(raw.decode("utf-8"))
+                    if not isinstance(payload, dict):
+                        raise ValueError("guidance delivered journal row must be an object")
+                    gid = str(payload["id"] or "").strip()
+                    ts = float(payload["at"])
+                    if not gid or not math.isfinite(ts):
+                        raise ValueError("guidance delivered journal row is invalid")
+                except (UnicodeDecodeError, ValueError, TypeError, KeyError) as exc:
+                    journal_errors.append((self.journal_path.name, cur_offset, str(exc), raw))
+                    continue
+                pairs.append((gid, ts))
         return pairs, journal_errors
 
     def _collect_legacy_queue_files(self) -> list[Path]:
@@ -260,16 +263,18 @@ class GuidancePendingIndex(ObservationIndex):
         found.sort(key=lambda p: p.name)
         return found
 
-    def _read_legacy_replies(self) -> list[tuple[str, str, str, str, int]]:
+    def _read_legacy_replies(self, older) -> list[tuple[str, str, str, str, int]]:
         rpath = self.storage.guidance_reply_obligations_path
         if _identity(rpath) is None:
             return []
-        with closing(sqlite3.connect(rpath.resolve().as_uri() + "?mode=ro", uri=True, timeout=3.0)) as rconn:
+        with older.database(rpath) as rconn:
+            if rconn is None:
+                return []
             has_tbl = rconn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='replies' LIMIT 1"
             ).fetchone()
             if has_tbl is None:
-                return []
+                raise GuidanceIndexIncomplete("legacy_reply_schema_missing count=1; database retained")
             cols = {row[1] for row in rconn.execute("PRAGMA table_info(replies)")}
             if "delivery_committed" in cols:
                 rows = rconn.execute(
@@ -284,26 +289,39 @@ class GuidancePendingIndex(ObservationIndex):
                 ]
         return [(str(r[0]), str(r[1]), str(r[2]), str(r[3]), int(r[4])) for r in rows]
 
+    def _read_legacy_queues(self, paths, older, errors):
+        entries = []
+        for path in paths:
+            body = older.read(path)
+            if body is None:
+                continue
+            for offset, raw in _older_lines(body):
+                try:
+                    payload = json.loads(raw.decode("utf-8"))
+                    if not isinstance(payload, dict):
+                        raise ValueError("guidance queue row must be an object")
+                    entry = GuidanceEntry.from_dict(payload)
+                    if self.storage.guidance_path(entry.target_type, entry.target_id).name != path.name:
+                        raise ValueError("guidance queue scope mismatch")
+                except (UnicodeDecodeError, ValueError, TypeError, KeyError, DataCorruptionError) as exc:
+                    errors.append((path.name, offset, str(exc), raw))
+                else:
+                    entries.append(entry)
+        return entries
+
     def _import_legacy_guidance_in_tx(
         self,
         conn: sqlite3.Connection,
-        owner_root: Path,
         conv_scope: str,
         delivered_pairs: list[tuple[str, float]],
-        queue_files: list[Path],
+        entries: list[GuidanceEntry],
         reply_rows: list[tuple[str, str, str, str, int]],
         *,
         journal_errors: list[tuple[str, int, str, bytes]] = (),
     ) -> int:
         changed = 0
         for qname, boffset, etext, rbytes in journal_errors:
-            conn.execute(
-                """INSERT OR REPLACE INTO conversation_guidance_errors(
-                       conv_scope, queue_name, byte_offset, error_text, raw_bytes)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (conv_scope, qname, boffset, etext, sqlite3.Binary(rbytes)),
-            )
-            changed += 1
+            changed += _store_legacy_error(conn, conv_scope, qname, boffset, etext, rbytes, GuidanceIndexIncomplete)
         for gid, ts in delivered_pairs:
             conn.execute(
                 """INSERT INTO conversation_guidance_delivered(conv_scope, guidance_id, delivered_at)
@@ -318,71 +336,54 @@ class GuidancePendingIndex(ObservationIndex):
         dedupe_fam = "user_guidance_dedupe" if conv_scope == "conversations" else "user_ws_guidance_dedupe"
         key_prefix = "" if conv_scope == "conversations" else f"{conv_scope.split('/')[3]}/"
 
-        for qpath in queue_files:
-            if _identity(qpath) is None:
-                continue
-            with _reader(qpath) as handle:
-                start = handle.tell()
-                while raw := handle.readline():
-                    cur_offset = start
-                    start = handle.tell()
-                    if not raw.strip():
-                        continue
-                    try:
-                        payload = json.loads(raw.decode("utf-8"))
-                        if not isinstance(payload, dict):
-                            raise ValueError("guidance queue row must be an object")
-                        entry = GuidanceEntry.from_dict(payload)
-                        if self.storage.guidance_path(entry.target_type, entry.target_id).name != qpath.name:
-                            raise ValueError("guidance queue scope mismatch")
-                    except (UnicodeDecodeError, ValueError, TypeError, KeyError, DataCorruptionError) as exc:
-                        conn.execute(
-                            """INSERT OR REPLACE INTO conversation_guidance_errors(
-                                   conv_scope, queue_name, byte_offset, error_text, raw_bytes)
-                               VALUES (?, ?, ?, ?, ?)""",
-                            (conv_scope, qpath.name, cur_offset, str(exc), sqlite3.Binary(raw)),
-                        )
-                        changed += 1
-                        continue
-                    dedupe_key = str((entry.metadata or {}).get("dedupe_key") or "").strip()
-                    if dedupe_key:
-                        rkey = key_prefix + self.storage.guidance_dedupe_path(dedupe_key).name
-                        rrow = conn.execute(
-                            "SELECT body FROM kept_files WHERE family=? AND key=?",
-                            (dedupe_fam, rkey),
-                        ).fetchone()
-                        if rrow is not None:
-                            try:
-                                parsed_receipt = GuidanceOnceReceipt.from_dict(json.loads(bytes(rrow[0])))
-                                status = parsed_receipt.status if parsed_receipt.entry.guidance_id == entry.guidance_id else "unknown"
-                            except (ValueError, TypeError, KeyError, DataCorruptionError):  # keep: corrupt receipt surfaces unknown status for read-time report
-                                status = "unknown"
-                        else:
-                            status = "unknown"
-                    else:
-                        drow = conn.execute(
-                            "SELECT delivered_at FROM conversation_guidance_delivered WHERE conv_scope=? AND guidance_id=?",
-                            (conv_scope, entry.guidance_id),
-                        ).fetchone()
-                        status = "retired" if drow is not None and float(drow[0]) > 0 else "pending"
-                    entry_json = json.dumps(entry.to_dict(), ensure_ascii=False, sort_keys=True)
-                    cur = conn.execute(
-                        """INSERT OR IGNORE INTO conversation_guidance_entries(
-                               conv_scope, guidance_id, target_type, target_id,
-                               dedupe_key, status, entry_json, created_at)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (
-                            conv_scope,
-                            entry.guidance_id,
-                            entry.target_type,
-                            entry.target_id,
-                            dedupe_key,
-                            status,
-                            entry_json,
-                            float(entry.created_at or 0.0),
-                        ),
-                    )
-                    changed += cur.rowcount
+        for entry in entries:
+            dedupe_key = str((entry.metadata or {}).get("dedupe_key") or "").strip()
+            if dedupe_key:
+                rkey = key_prefix + self.storage.guidance_dedupe_path(dedupe_key).name
+                rrow = conn.execute(
+                    "SELECT body FROM kept_files WHERE family=? AND key=?",
+                    (dedupe_fam, rkey),
+                ).fetchone()
+                if rrow is None:
+                    raise GuidanceIndexIncomplete("legacy_queue_receipt_missing count=1; source retained")
+                receipt_payload = json.loads(bytes(rrow[0]))
+                if not isinstance(receipt_payload, dict):
+                    raise GuidanceIndexIncomplete("legacy_queue_receipt_invalid count=1; source retained")
+                parsed_receipt = GuidanceOnceReceipt.from_dict(receipt_payload)
+                if not _guidance_queue_entry_matches_receipt(entry, parsed_receipt.entry):
+                    raise GuidanceIndexIncomplete("legacy_queue_receipt_conflict count=1; source retained")
+                status = parsed_receipt.status
+            else:
+                drow = conn.execute(
+                    "SELECT delivered_at FROM conversation_guidance_delivered WHERE conv_scope=? AND guidance_id=?",
+                    (conv_scope, entry.guidance_id),
+                ).fetchone()
+                status = "retired" if drow is not None and float(drow[0]) > 0 else "pending"
+            entry_json = json.dumps(entry.to_dict(), ensure_ascii=False, sort_keys=True)
+            cur = conn.execute(
+                """INSERT OR IGNORE INTO conversation_guidance_entries(
+                       conv_scope, guidance_id, target_type, target_id,
+                       dedupe_key, status, entry_json, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    conv_scope,
+                    entry.guidance_id,
+                    entry.target_type,
+                    entry.target_id,
+                    dedupe_key,
+                    status,
+                    entry_json,
+                    float(entry.created_at or 0.0),
+                ),
+            )
+            if not cur.rowcount:
+                old = conn.execute(
+                    "SELECT entry_json FROM conversation_guidance_entries WHERE conv_scope=? AND guidance_id=?",
+                    (conv_scope, entry.guidance_id),
+                ).fetchone()
+                if old is None or not _guidance_queue_entry_matches_receipt(GuidanceEntry.from_dict(json.loads(old[0])), entry):
+                    raise GuidanceIndexIncomplete("legacy_queue_content_conflict count=1; source retained")
+            changed += cur.rowcount
 
         for input_id, thread_id, task_id, dkey, committed in reply_rows:
             cur = conn.execute(
@@ -391,129 +392,131 @@ class GuidancePendingIndex(ObservationIndex):
                    VALUES (?, ?, ?, ?, ?, ?)""",
                 (conv_scope, input_id, thread_id, task_id, dkey, committed),
             )
+            if not cur.rowcount:
+                old = conn.execute(
+                    "SELECT thread_id,task_id,dedupe_key,delivery_committed FROM conversation_guidance_replies "
+                    "WHERE conv_scope=? AND input_id=?", (conv_scope, input_id),
+                ).fetchone()
+                if old is None or tuple(old[:3]) != (thread_id, task_id, dkey):
+                    raise GuidanceIndexIncomplete("legacy_reply_identity_conflict count=1; database retained")
+                if committed and not old[3]:
+                    changed += conn.execute(
+                        "UPDATE conversation_guidance_replies SET delivery_committed=? WHERE conv_scope=? AND input_id=?",
+                        (committed, conv_scope, input_id),
+                    ).rowcount
             changed += cur.rowcount
         return changed
 
-    def _unlink_legacy_guidance_artifacts(self, queue_files: list[Path]) -> None:
-        for qpath in queue_files:
-            kept_files._unlink_legacy_file_and_lock(qpath)
-        kept_files._unlink_legacy_file_and_lock(self.journal_path)
-        kept_files._unlink_legacy_file_and_lock(self.storage.guidance_delivered_path)
-        if self.dirty_dir.is_dir():
-            try:
-                with os.scandir(self.dirty_dir) as entries:
-                    for item in entries:
-                        if item.name.endswith(".json") and item.is_file(follow_symlinks=False):
-                            Path(item.path).unlink(missing_ok=True)
-                self.dirty_dir.rmdir()
-            except OSError:  # keep: non-empty or concurrently removed dirty dir does not block switch cleanup
-                pass
-        unlink_sqlite_family_quietly(self.path)
-        unlink_sqlite_family_quietly(self.storage.guidance_reply_obligations_path)
-        _unlink_legacy_transition_locks(self.storage.guidance_dedupe_dir)
-        _unlink_legacy_transition_locks(self.storage.guidance_turn_index_dir)
-
-    def switch_to_runtime_db(self, *, _crash_hook=None) -> dict[str, int]:
+    def switch_to_runtime_db(self) -> dict[str, int]:
         if self._db_scope is None:
             return {"imported": 0}
+        return {"imported": self._adopt_guidance()[1]}
+
+    def _read_dirty_marker(self, marker, source):
+        raw = source.read(marker)
+        if raw is None:
+            raise FileNotFoundError(marker)
+        payload = json.loads(raw)
+        if not isinstance(payload, dict) or not isinstance(payload.get("receipt"), str):
+            raise GuidanceIndexIncomplete("dirty_receipt_reference_invalid")
+        path = Path(payload["receipt"])
+        if path.parent != self.storage.guidance_dedupe_dir or self.dirty_path(path) != marker:
+            raise GuidanceIndexIncomplete("dirty_receipt_scope_mismatch")
+        return path
+
+    def _install_dirty_receipt(self, conn, owner_root, conv_scope, receipt_path):
+        # 家族已接手：在同一写快照里读取权威回执、回合和入口引用；不在事务里等回执锁。
+        ref = kept_files.active_ref(receipt_path)
+        if ref is None or ref.root != owner_root:
+            raise GuidanceIndexIncomplete("dirty_receipt_family_missing")
+        row = conn.execute("SELECT body FROM kept_files WHERE family=? AND key=?",
+                           (ref.family.name, ref.key)).fetchone()
+        if row is None:
+            raise GuidanceIndexIncomplete("dirty_receipt_missing")
+        payload = json.loads(bytes(row[0]))
+        if not isinstance(payload, dict):
+            raise GuidanceIndexIncomplete("dirty_receipt_format_invalid")
+        receipt = GuidanceOnceReceipt.from_dict(payload)
+        entry = receipt.entry
+        if self.storage.guidance_dedupe_path(receipt.dedupe_key) != receipt_path:
+            raise GuidanceIndexIncomplete("dirty_receipt_identity_mismatch")
+        existing = conn.execute(
+            "SELECT entry_json FROM conversation_guidance_entries WHERE conv_scope=? AND guidance_id=?",
+            (conv_scope, entry.guidance_id),
+        ).fetchone()
+        if existing is not None and not _guidance_queue_entry_matches_receipt(
+                GuidanceEntry.from_dict(json.loads(existing[0])), entry):
+            raise GuidanceIndexIncomplete("dirty_queue_identity_conflict")
+        self.ledger.ensure_turn_index(receipt)
+        self.ledger._ensure_input_index(receipt)
+        conn.execute(
+            "INSERT INTO conversation_guidance_entries"
+            "(conv_scope,guidance_id,target_type,target_id,dedupe_key,status,entry_json,created_at) "
+            "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(conv_scope,guidance_id) DO UPDATE SET status=excluded.status",
+            (conv_scope, entry.guidance_id, entry.target_type, entry.target_id, receipt.dedupe_key,
+             receipt.status, json.dumps(entry.to_dict(), ensure_ascii=False, sort_keys=True), entry.created_at),
+        )
+
+    def _adopt_guidance(self, *, blocking=True, deadline=None):
         owner_root, conv_scope = self._db_scope
         marker = guidance_table_marker(conv_scope)
-        fam_key = f"user:{owner_root}:{marker}"
-        self._switch_json_families(owner_root, conv_scope)
-        already_marked = False
         imported = 0
-        queue_files: list[Path] = []
-        try:
-            with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
-                row = conn.execute(
-                    "SELECT enabled FROM kept_families WHERE family=?",
-                    (marker,),
-                ).fetchone()
-                if row is not None and int(row[0]) == 1:
-                    already_marked = True
+        prepared: tuple
+
+        def found():
+            nonlocal prepared
+            self._switch_json_families(owner_root, conv_scope, blocking=blocking, deadline=deadline)
+            sources = _ConversationOlderFiles()
+            retired, errors = self._collect_legacy_delivered_pairs(sources)
+            entries = self._read_legacy_queues(self._collect_legacy_queue_files(), sources, errors)
+            replies = self._read_legacy_replies(sources)
+            if _identity(self.path) is not None:
+                sources.drop_database(self.path)
+            dirty = []
+            failures = []
+            try:
+                with os.scandir(self.dirty_dir) as listing:
+                    marker_files = sorted(Path(item.path) for item in listing if item.name.endswith(".json"))
+            except FileNotFoundError:  # absent: no dirty-marker directory for this conversation
+                marker_files = []
+            except OSError as exc:
+                raise GuidanceIndexIncomplete(f"dirty_directory_unreadable count=1: {exc}") from exc
+            for old_marker in marker_files:
+                source = _ConversationOlderFiles()
+                try:
+                    path = self._read_dirty_marker(old_marker, source)
+                except (OSError, ValueError, KeyError, TypeError, DataCorruptionError) as exc:
+                    failures.append(f"{old_marker.name}: {type(exc).__name__}: {exc}")
                 else:
-                    delivered_pairs, journal_errors = self._collect_legacy_delivered_pairs()
-                    queue_files = self._collect_legacy_queue_files()
-                    reply_rows = self._read_legacy_replies()
-                    imported = self._import_legacy_guidance_in_tx(
-                        conn,
-                        owner_root,
-                        conv_scope,
-                        delivered_pairs,
-                        queue_files,
-                        reply_rows,
-                        journal_errors=journal_errors,
-                    )
-                    if _crash_hook is not None:
-                        _crash_hook("after_import")
-                    conn.execute(
-                        """INSERT INTO kept_families(family, enabled, changes)
-                           VALUES (?, 1, ?)
-                           ON CONFLICT(family) DO UPDATE SET
-                               enabled = 1,
-                               changes = kept_families.changes + excluded.changes""",
-                        (marker, imported),
-                    )
-        except (sqlite3.OperationalError, OSError) as exc:
-            kept_files._raise_clear_switch_error(FAMILIES["user_guidance_dedupe"], exc)
+                    dirty.append((old_marker, path, source))
+            prepared = sources, retired, errors, entries, replies, dirty, failures
+            return bool(sources.found or dirty or failures)
 
-        mark_conv_table_cached(owner_root, marker)
-        note_conv_db_mutation(owner_root, conv_scope)
-        if already_marked:
-            if fam_key not in kept_files._CHECKED_LEGACY_FAMILIES:
-                self._reconcile_legacy_files(owner_root, conv_scope)
-            return {"imported": 0}
+        def install(conn, _first, older):
+            nonlocal imported
+            sources, retired, errors, entries, replies, dirty, failures = prepared
+            imported = self._import_legacy_guidance_in_tx(conn, conv_scope, retired, entries, replies,
+                                                          journal_errors=errors)
+            older.afterwards(sources.finish)
+            for old_marker, path, source in dirty:
+                try:
+                    self._install_dirty_receipt(conn, owner_root, conv_scope, path)
+                except (OSError, ValueError, KeyError, TypeError, DataCorruptionError) as exc:
+                    failures.append(f"{old_marker.name}: {type(exc).__name__}: {exc}")
+                else:
+                    older.afterwards(source.finish)
+                    imported += 1
+            older.afterwards(lambda: note_conv_db_mutation(owner_root, conv_scope))
+            if failures:
+                def incomplete():
+                    raise GuidanceIndexIncomplete(f"dirty_receipt_incomplete count={len(failures)}: " + "; ".join(failures))
+                if _first:
+                    incomplete()  # 首次不能把尚未完整的域切成权威；本次所有旧源保留。
+                older.afterwards(incomplete)  # 已启用域可提交独立修复，但不登记“旧源已查完”。
 
-        kept_files._CHECKED_LEGACY_FAMILIES.add(fam_key)
-        if _crash_hook is not None:
-            _crash_hook("after_marker")
-        if _crash_hook is not None:
-            _crash_hook("before_unlink")
-        self._unlink_legacy_guidance_artifacts(queue_files)
-        if _crash_hook is None:
-            ObservationIndex(self.storage).ensure_obs_db_active()
-        return {"imported": imported}
-
-    def _reconcile_legacy_files(self, owner_root: Path, conv_scope: str) -> None:
-        marker = guidance_table_marker(conv_scope)
-        fam_key = f"user:{owner_root}:{marker}"
-        kept_files._CHECKED_LEGACY_FAMILIES.add(fam_key)
-        self._switch_json_families(owner_root, conv_scope)
-        queue_files = self._collect_legacy_queue_files()
-        has_journal = _identity(self.journal_path) is not None or _identity(self.storage.guidance_delivered_path) is not None
-        has_replies = _identity(self.storage.guidance_reply_obligations_path) is not None
-        has_old_db = os.path.lexists(self.path)
-        has_dirty = self.dirty_dir.is_dir()
-        _unlink_legacy_transition_locks(self.storage.guidance_dedupe_dir)
-        _unlink_legacy_transition_locks(self.storage.guidance_turn_index_dir)
-        if not (queue_files or has_journal or has_replies or has_old_db or has_dirty):
-            return
-        if queue_files or has_journal or has_replies:
-            with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
-                delivered_pairs, journal_errors = self._collect_legacy_delivered_pairs()
-                fresh_queues = self._collect_legacy_queue_files()
-                reply_rows = self._read_legacy_replies()
-                changed = self._import_legacy_guidance_in_tx(
-                    conn,
-                    owner_root,
-                    conv_scope,
-                    delivered_pairs,
-                    fresh_queues,
-                    reply_rows,
-                    journal_errors=journal_errors,
-                )
-                if changed:
-                    conn.execute(
-                        """INSERT INTO kept_families(family, enabled, changes)
-                           VALUES (?, 1, ?)
-                           ON CONFLICT(family) DO UPDATE SET
-                               enabled = 1,
-                               changes = kept_families.changes + excluded.changes""",
-                        (marker, changed),
-                    )
-                queue_files = fresh_queues
-            note_conv_db_mutation(owner_root, conv_scope)
-        self._unlink_legacy_guidance_artifacts(queue_files)
+        active = adopt_conversation_tables(owner_root, marker, found=found, install=install,
+                                           blocking=blocking, deadline=deadline)
+        return active, imported
 
     def _dirty_dir_is_empty(self) -> bool:
         is_dir_or_missing, stamp = _real_dir_stamp(self.dirty_dir)
@@ -844,12 +847,13 @@ class GuidancePendingIndex(ObservationIndex):
     # 函数用途: 从已提交规范回执维护目标/状态/次序投影。
     def publish(self, receipt, *, blocking=True, deadline=None):
         check_io_deadline(deadline)
-        db_scope = self.ensure_db_active()
+        db_scope = self.ensure_db_active(blocking=blocking, deadline=deadline)
         if db_scope is not None:
             owner_root, conv_scope = db_scope
             entry = receipt.entry
             marker = guidance_table_marker(conv_scope)
-            with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
+            with kept_files.transaction(owner_root, scope="user", durable=True,
+                                        wait_ms=conversation_write_wait_ms(blocking, deadline)) as conn:
                 row = conn.execute(
                     "SELECT target_type, target_id, status FROM conversation_guidance_entries "
                     "WHERE conv_scope=? AND guidance_id=?",
@@ -997,11 +1001,12 @@ class GuidancePendingIndex(ObservationIndex):
     # 函数用途: 在原队列中幂等追加一条规范entry。
     def ensure_queue_entry(self, entry, *, blocking=True, deadline=None):
         check_io_deadline(deadline)
-        db_scope = self.ensure_db_active()
+        db_scope = self.ensure_db_active(blocking=blocking, deadline=deadline)
         if db_scope is not None:
             owner_root, conv_scope = db_scope
             marker = guidance_table_marker(conv_scope)
-            with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
+            with kept_files.transaction(owner_root, scope="user", durable=True,
+                                        wait_ms=conversation_write_wait_ms(blocking, deadline)) as conn:
                 existing_row = conn.execute(
                     "SELECT target_type, target_id, entry_json FROM conversation_guidance_entries "
                     "WHERE conv_scope=? AND guidance_id=?",
@@ -1046,7 +1051,6 @@ class GuidancePendingIndex(ObservationIndex):
                 )
                 kept_files._bump_family_changes_in_tx(conn, marker)
             note_conv_db_mutation(owner_root, conv_scope)
-            check_io_deadline(deadline)
             return
         path = self.storage.guidance_path(entry.target_type, entry.target_id)
         ensure_private_dir(path.parent)
@@ -1539,7 +1543,7 @@ def export_guidance_to_files(owner_root: Path, *, target_root: Path | None = Non
                     for r in conn.execute(
                         "SELECT conv_scope, queue_name, byte_offset, raw_bytes "
                         "FROM conversation_guidance_errors "
-                        "WHERE queue_name NOT LIKE '.%-observation-acks.jsonl' "
+                        "WHERE queue_name != 'observation_handled.json' AND queue_name NOT LIKE '.%-observation-acks.jsonl' "
                         "ORDER BY conv_scope, queue_name, byte_offset ASC"
                     ).fetchall()
                     if bytes(r[3])
@@ -1633,7 +1637,7 @@ def export_guidance_to_files(owner_root: Path, *, target_root: Path | None = Non
             conn.execute("DELETE FROM conversation_guidance_delivered")
             conn.execute(
                 "DELETE FROM conversation_guidance_errors "
-                "WHERE queue_name NOT LIKE '.%-observation-acks.jsonl'"
+                "WHERE queue_name != 'observation_handled.json' AND queue_name NOT LIKE '.%-observation-acks.jsonl'"
             )
             conn.execute("DELETE FROM conversation_guidance_replies")
             conn.execute("DELETE FROM kept_families WHERE family LIKE 'user_guidance_table:%'")
