@@ -15,9 +15,10 @@ from ..gateway_parts.io import (
     write_json_file_atomic,
 )
 from ..runtime_errors import DataCorruptionError
-from .guidance_pending_index import GuidancePendingIndex, guidance_write_wait_ms
+from .guidance_pending_index import GuidancePendingIndex
 from .models import GuidanceEntry
 from .observation_index import (
+    conversation_write_wait_ms,
     guidance_table_marker,
     is_conv_table_marked,
     note_conv_db_mutation,
@@ -119,7 +120,7 @@ class GuidanceLedger:
             check_io_deadline(deadline)
             self._pending.ensure_db_active(blocking=blocking, deadline=deadline)
             with kept.transaction(ref.root, scope="user", durable=True,
-                                  wait_ms=guidance_write_wait_ms(blocking, deadline)):
+                                  wait_ms=conversation_write_wait_ms(blocking, deadline)):
                 write_json_file_atomic(path, payload, **options)
                 self.repair_projections(GuidanceOnceReceipt.from_dict(payload), **options)
             note_storage_guidance_mutation(self.storage)

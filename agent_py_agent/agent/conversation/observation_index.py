@@ -822,6 +822,32 @@ def _reader(path, snapshots: dict[Path, tuple[int, int, int, int]] | None = None
         os.close(fd)
 
 
+def conversation_write_wait_ms(blocking: bool, deadline: float | None) -> int | None:
+    if deadline is None:
+        return None if blocking else 0
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise BlockingIOError("local IO resource budget expired")
+    return int(remaining * 1000) if blocking else 0
+
+
+def adopt_conversation_tables(root, name, *, found, install, blocking=True, deadline=None):
+    # adopt_tables 收相对毫秒，旧账准备却在它的 BEGIN 之前；限时冷切换在准备完后才借同一个写事务。
+    if deadline is None:
+        return kept_files.adopt_tables(root, name, found=found, install=install, scope="user", for_write=True,
+                                       wait_ms=None if blocking else 0)
+    with ExitStack() as outer:
+        def prepare():
+            has_older = found()
+            wait = conversation_write_wait_ms(blocking, deadline)
+            if blocking and (has_older or not kept_files.is_name_marked(root, name)):
+                outer.enter_context(kept_files.transaction(root, scope="user", durable=has_older, wait_ms=wait))
+            return has_older
+
+        return kept_files.adopt_tables(root, name, found=prepare, install=install, scope="user", for_write=True,
+                                       wait_ms=conversation_write_wait_ms(blocking, deadline))
+
+
 class _ConversationOlderFiles(kept_files.OlderFiles):
     """沿用原账本读取器校验已打开的文件，登记实际读到的版本给通用退休步骤。"""
 
@@ -907,10 +933,10 @@ class ObservationIndex:
             return True
         return is_conv_table_marked(owner_root, observations_table_marker(conv_scope))
 
-    def ensure_obs_db_active(self, *, wait_ms=None) -> tuple[Path, str] | None:
+    def ensure_obs_db_active(self, *, deadline=None) -> tuple[Path, str] | None:
         if self._obs_db_scope is None:
             return None
-        if self._adopt_observations(wait_ms=wait_ms)[0]:
+        if self._adopt_observations(deadline=deadline)[0]:
             return self._obs_db_scope
         return None
 
@@ -1113,7 +1139,7 @@ class ObservationIndex:
             return {"imported": 0}
         return {"imported": self._adopt_observations()[1]}
 
-    def _adopt_observations(self, *, wait_ms=None):
+    def _adopt_observations(self, *, deadline=None):
         owner_root, conv_scope = self._obs_db_scope
         marker = observations_table_marker(conv_scope)
         imported = 0
@@ -1138,8 +1164,7 @@ class ObservationIndex:
             older.afterwards(sources.finish)
             older.afterwards(lambda: note_conv_db_mutation(owner_root, conv_scope))
 
-        active = kept_files.adopt_tables(owner_root, marker, found=found, install=install,
-                                         scope="user", for_write=True, wait_ms=wait_ms)
+        active = adopt_conversation_tables(owner_root, marker, found=found, install=install, deadline=deadline)
         return active, imported
 
     def _db_and_journal_absent(self) -> bool:
@@ -2103,7 +2128,10 @@ class ObservationIndex:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise ObservationIndexIncomplete("observation planning deadline expired")
-            db_scope = self.ensure_obs_db_active(wait_ms=int(remaining * 1000))
+            try:
+                db_scope = self.ensure_obs_db_active(deadline=deadline)
+            except BlockingIOError as exc:
+                raise ObservationIndexIncomplete("observation planning could not obtain the store before its deadline") from exc
         else:
             db_scope = self.ensure_obs_db_active()
         if db_scope is not None:

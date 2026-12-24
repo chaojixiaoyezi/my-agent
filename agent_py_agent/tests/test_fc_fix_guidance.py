@@ -208,7 +208,11 @@ def test_dirty_receipt_restores_three_projections_and_keeps_unknown_marker(tmp_p
               "metadata": {"dedupe_key": "once", "expected_turn_id": "turn", "gateway_input_request_id": "req"}}}
     record["input_digest"] = _guidance_input_digest(record["entry"])
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(record))
+    if already_enabled:
+        with kept_files.writable_process_scope():
+            put_kept(path, record)
+    else:
+        path.write_text(json.dumps(record))
     marker = idx.dirty_path(path)
     marker.parent.mkdir(parents=True, exist_ok=True)
     marker.write_text(json.dumps({"receipt": str(path)}))
@@ -339,5 +343,40 @@ def test_reappeared_queue_with_different_content_keeps_source_and_committed_row(
             assert path.read_bytes() == old
             events, errors = store.guidance.recent_readonly_report("thread", "t")
             assert events == [entry] and errors == []
+        finally:
+            kept_files.close_connections(owner, scope="user")
+
+def test_cold_guidance_budget_is_measured_after_source_preparation(tmp_path, monkeypatch):
+    from agent_py_agent.agent.conversation.observation_index import _ConversationOlderFiles
+
+    owner = tmp_path / "home/owners/local/alice"
+    store = ConversationStore(owner / "conversations", initialize=False)
+    path = store.storage.guidance_path("thread", "t")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"")
+    db = kept_files.db_path_for_root(owner, "user")
+    read, transaction = _ConversationOlderFiles.read, kept_files.transaction
+    clock, waits = [1.], []
+
+    def timed_read(files, source):
+        body = read(files, source)
+        if source == path:
+            clock[0] = 1.25
+        return body
+
+    @contextmanager
+    def observe(root, *, scope="gateway", durable=True, wait_ms=None):
+        if root == owner and scope == "user" and kept_files.open_transaction(db) is None:
+            waits.append(wait_ms)
+        with transaction(root, scope=scope, durable=durable, wait_ms=wait_ms) as conn:
+            yield conn
+
+    monkeypatch.setattr(_ConversationOlderFiles, "read", timed_read)
+    monkeypatch.setattr(kept_files, "transaction", observe)
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    with kept_files.writable_process_scope():
+        try:
+            store.guidance.ledger.pending_index().ensure_db_active(deadline=1.5)
+            assert waits == [500, 250]
         finally:
             kept_files.close_connections(owner, scope="user")

@@ -10,7 +10,6 @@ import os
 import sqlite3
 import stat
 import threading
-import time
 import uuid
 from contextlib import closing, contextmanager
 from dataclasses import replace
@@ -50,6 +49,8 @@ from .observation_index import (
     _schema_installed,
     _schema_slot,
     _store_legacy_error,
+    adopt_conversation_tables,
+    conversation_write_wait_ms,
     guidance_table_marker,
     is_conv_table_marked,
     note_conv_db_mutation,
@@ -71,15 +72,6 @@ class GuidanceIndexIncomplete(DataCorruptionError):
 
 # LLM: 仅复用私有日志字节协议，不使用观察业务的ack/pending/迁移入口；独立路径、表与原锁序。
 # 类用途: 管理插话的可丢弃定位投影和不可丢弃退休日志。
-def guidance_write_wait_ms(blocking: bool, deadline: float | None) -> int | None:
-    if deadline is None:
-        return None if blocking else 0
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise BlockingIOError("local IO resource budget expired")
-    return int(remaining * 1000) if blocking else 0
-
-
 class GuidancePendingIndex(ObservationIndex):
     # LLM: 构造不产生IO；ledger提供原回执锁内的规范读取和迁移。
     # 函数用途: 绑定唯一插话存储上下文。
@@ -181,10 +173,10 @@ class GuidancePendingIndex(ObservationIndex):
                 "user_ws_guidance_ack_batch",
             )
         )
-        missing = [name for name in names if not kept_files.is_name_marked(owner_root, name)]
+        missing = [name for name in names if f"user:{owner_root}:{name}" not in kept_files._CHECKED_LEGACY_FAMILIES]
         if missing:
             with kept_files.transaction(owner_root, scope="user", durable=True,
-                                        wait_ms=guidance_write_wait_ms(blocking, deadline)):
+                                        wait_ms=conversation_write_wait_ms(blocking, deadline)):
                 for name in missing:
                     kept_files.switch_family(owner_root, FAMILIES[name])
 
@@ -488,8 +480,8 @@ class GuidancePendingIndex(ObservationIndex):
                     incomplete()  # 首次不能把尚未完整的域切成权威；本次所有旧源保留。
                 older.afterwards(incomplete)  # 已启用域可提交独立修复，但不登记“旧源已查完”。
 
-        active = kept_files.adopt_tables(owner_root, marker, found=found, install=install, scope="user",
-                                         for_write=True, wait_ms=guidance_write_wait_ms(blocking, deadline))
+        active = adopt_conversation_tables(owner_root, marker, found=found, install=install,
+                                           blocking=blocking, deadline=deadline)
         return active, imported
 
     def _dirty_dir_is_empty(self) -> bool:
@@ -827,7 +819,7 @@ class GuidancePendingIndex(ObservationIndex):
             entry = receipt.entry
             marker = guidance_table_marker(conv_scope)
             with kept_files.transaction(owner_root, scope="user", durable=True,
-                                        wait_ms=guidance_write_wait_ms(blocking, deadline)) as conn:
+                                        wait_ms=conversation_write_wait_ms(blocking, deadline)) as conn:
                 row = conn.execute(
                     "SELECT target_type, target_id, status FROM conversation_guidance_entries "
                     "WHERE conv_scope=? AND guidance_id=?",
@@ -980,7 +972,7 @@ class GuidancePendingIndex(ObservationIndex):
             owner_root, conv_scope = db_scope
             marker = guidance_table_marker(conv_scope)
             with kept_files.transaction(owner_root, scope="user", durable=True,
-                                        wait_ms=guidance_write_wait_ms(blocking, deadline)) as conn:
+                                        wait_ms=conversation_write_wait_ms(blocking, deadline)) as conn:
                 existing_row = conn.execute(
                     "SELECT target_type, target_id, entry_json FROM conversation_guidance_entries "
                     "WHERE conv_scope=? AND guidance_id=?",
