@@ -374,7 +374,7 @@ def test_tree_and_tombstone_statements_use_the_expected_indexes(conn, tmp_path):
         assert not scans, (statement, plan)
     expected = {
         "DELETE FROM id_path_mapping": "sqlite_autoindex_id_path_mapping_1",
-        "FROM agent_attempts WHERE agent_run_id IN": "idx_agent_attempts_run",
+        "FROM agent_attempts WHERE agent_run_id IN": "sqlite_autoindex_agent_attempts_2",
         "FROM agent_runs WHERE task_run_id IN": "idx_agent_runs_task_run",
         "FROM task_runs WHERE task_id=": "idx_task_runs_task",
         "FROM runtime_events WHERE task_run_id IN": "idx_runtime_events_task_run",

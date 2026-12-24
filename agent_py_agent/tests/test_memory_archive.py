@@ -202,4 +202,4 @@ def test_runtime_db_creates_agent_runs_run_id_and_task_runs_closed_at_indexes(tm
             ).fetchall()
         }
     assert "idx_agent_runs_run_id" in indexes
-    assert "idx_task_runs_closed_at" in indexes
+    assert "idx_task_runs_open_page" in indexes

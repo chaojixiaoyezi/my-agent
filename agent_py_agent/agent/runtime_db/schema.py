@@ -301,7 +301,6 @@ _BASE_RUNTIME_SQL = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_agent_runs_task_run ON agent_runs(task_run_id)",
-    "CREATE INDEX IF NOT EXISTS idx_agent_runs_parent ON agent_runs(parent_agent_run_id)",
     "CREATE INDEX IF NOT EXISTS idx_agent_runs_parent_task_status ON agent_runs(parent_agent_run_id, task_run_id, status, agent_run_id)",
     "CREATE INDEX IF NOT EXISTS idx_agent_runs_run_id ON agent_runs(run_id, created_at DESC)",
     """
@@ -316,7 +315,6 @@ _BASE_RUNTIME_SQL = (
         UNIQUE(agent_run_id, attempt_generation)
     )
     """,
-    "CREATE INDEX IF NOT EXISTS idx_agent_attempts_run ON agent_attempts(agent_run_id)",
     # 停止代次随原 attempt 保留与回收，续跑的新 attempt 不继承旧门。
     "CREATE TABLE IF NOT EXISTS thread_stop_fences ("
     "attempt_id TEXT PRIMARY KEY REFERENCES agent_attempts(attempt_id) ON DELETE CASCADE, "
@@ -378,9 +376,7 @@ _BASE_RUNTIME_SQL = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_runtime_events_attempt ON runtime_events(attempt_id, created_at)",
-    "CREATE INDEX IF NOT EXISTS idx_runtime_events_type ON runtime_events(event_type, created_at)",
-    # 恢复页按序号前进；消费与重复事实按精确执行身份查找，不反复扫描全历史。
-    "CREATE INDEX IF NOT EXISTS idx_runtime_events_type_seq ON runtime_events(event_type, seq)",
+    # 恢复页、消费与重复事实按类型和精确执行身份查找，不反复扫描全历史；只按类型翻页的几种事件都很少，取出来再按序号排。
     "CREATE INDEX IF NOT EXISTS idx_runtime_events_type_identity ON runtime_events(event_type, agent_run_id, attempt_id, seq)",
     # 单个 AgentRun 的最近事件窗口按 agent_run_id 定位后沿 seq 倒序取，不再整表扫描；存量库随结构摘要变化补建。
     "CREATE INDEX IF NOT EXISTS idx_runtime_events_agent_run_seq ON runtime_events(agent_run_id, seq)",
@@ -405,7 +401,6 @@ _BASE_RUNTIME_SQL = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_tool_operations_attempt ON tool_operations(attempt_id)",
-    "CREATE INDEX IF NOT EXISTS idx_tool_operations_run ON tool_operations(agent_run_id)",
     "CREATE INDEX IF NOT EXISTS idx_tool_operations_status ON tool_operations(status)",
     # S2-6 前置：每个 attempt 的工具操作代数高水位，只增不减；终态行删除后代数也不复用。
     # 单独成表而不给 agent_attempts 加列：存量库靠 CREATE IF NOT EXISTS 补表，不改写既有表结构。
@@ -784,9 +779,6 @@ _BASE_RUNTIME_SQL = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_telemetry_partial_tasks ON telemetry_task_calls(task_id) WHERE partial=1",
     "CREATE INDEX IF NOT EXISTS idx_telemetry_task_order ON telemetry_task_calls(started_at, task_id)",
-    "CREATE INDEX IF NOT EXISTS idx_telemetry_task_owner ON telemetry_task_calls(owner_id)",
-    "CREATE INDEX IF NOT EXISTS idx_telemetry_task_status ON telemetry_task_calls(status, started_at, task_id)",
-    "CREATE INDEX IF NOT EXISTS idx_telemetry_task_trigger ON telemetry_task_calls(trigger_kind, started_at, task_id)",
     "CREATE INDEX IF NOT EXISTS idx_telemetry_task_segment ON telemetry_task_calls(segment, task_id)",
     """
     CREATE TABLE IF NOT EXISTS telemetry_rounds (
@@ -1210,9 +1202,18 @@ _RUNTIME_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
 )
 
 
+# LLM: 每问一句，事件、执行、用量这几张表都要写好几次，多一个索引就每次多改一页。这些索引的列是别的索引或唯一约束的开头几列
+#   （用量表那三个只服务后台列表的筛选，沿时间索引过滤就够），查得到同样的行。1208 打开时会照自己的定义补建。
+_RETIRED_INDEX_NAMES = (
+    "idx_agent_attempts_run", "idx_agent_runs_parent", "idx_runtime_events_type", "idx_runtime_events_type_seq",
+    "idx_task_runs_closed_at", "idx_telemetry_task_owner", "idx_telemetry_task_status", "idx_telemetry_task_trigger",
+    "idx_tool_operations_run",
+)
+
+
 _RUNTIME_MIGRATION_SQL = (
+    *(f"DROP INDEX IF EXISTS {name}" for name in _RETIRED_INDEX_NAMES),
     "CREATE INDEX IF NOT EXISTS idx_wake_queue_lease ON wake_queue(status, lease_until)",
-    "CREATE INDEX IF NOT EXISTS idx_task_runs_closed_at ON task_runs(closed_at)",
     "CREATE INDEX IF NOT EXISTS idx_task_runs_open_page ON task_runs(closed_at, created_at, task_run_id)",
     "CREATE INDEX IF NOT EXISTS idx_agent_runs_run_id ON agent_runs(run_id, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_agent_runs_current_attempt ON agent_runs(current_attempt_id)",

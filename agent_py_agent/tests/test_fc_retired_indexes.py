@@ -1,0 +1,69 @@
+"""别的索引已经管得到的索引不再留着：每问一句都要多写它们。老库打开一次就去掉，查法不变。"""
+from __future__ import annotations
+
+import sqlite3
+from contextlib import closing
+
+import pytest
+
+from agent_py_agent.agent.io.sqlite_schema import _SQLITE_SCHEMA_FINGERPRINT_KEY
+from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+from agent_py_agent.agent.runtime_db.schema import _RETIRED_INDEX_NAMES, runtime_db_path
+from agent_py_agent.agent.user_space import kept_files
+
+OLD = {
+    "idx_agent_attempts_run": "agent_attempts(agent_run_id)",
+    "idx_agent_runs_parent": "agent_runs(parent_agent_run_id)",
+    "idx_runtime_events_type": "runtime_events(event_type, created_at)",
+    "idx_runtime_events_type_seq": "runtime_events(event_type, seq)",
+    "idx_task_runs_closed_at": "task_runs(closed_at)",
+    "idx_telemetry_task_owner": "telemetry_task_calls(owner_id)",
+    "idx_telemetry_task_status": "telemetry_task_calls(status, started_at, task_id)",
+    "idx_telemetry_task_trigger": "telemetry_task_calls(trigger_kind, started_at, task_id)",
+    "idx_tool_operations_run": "tool_operations(agent_run_id)",
+}
+LOOKUPS = {
+    "agent_attempts WHERE agent_run_id=?": "sqlite_autoindex_agent_attempts_2",
+    "agent_runs WHERE parent_agent_run_id=? AND status IN ('created','running','unknown','')": "idx_agent_runs_parent_task_status",
+    "runtime_events WHERE event_type=? ORDER BY seq LIMIT 50": "idx_runtime_events_type_identity",
+    "runtime_events WHERE event_type=? AND agent_run_id=? AND attempt_id=? AND seq>?": "idx_runtime_events_type_identity",
+    "task_runs WHERE closed_at=0 ORDER BY created_at, task_run_id LIMIT 50": "idx_task_runs_open_page",
+    "telemetry_task_calls WHERE status=? ORDER BY started_at, task_id LIMIT 50": "idx_telemetry_task_order",
+    "tool_operations WHERE agent_run_id=?": "idx_tool_operations_run_status",
+}
+
+
+@pytest.fixture
+def database(tmp_path):
+    home = tmp_path / "owners" / "local" / "main"
+    home.mkdir(parents=True)
+    RuntimeRepository(runtime_db_path(home)).upsert_wake(root_task_id="task-1", next_due_at=1.0)
+    kept_files.close_connections(home)
+    return runtime_db_path(home)
+
+
+def _indexes(database):
+    with closing(sqlite3.connect(database)) as db:
+        return {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+
+
+def test_an_old_database_loses_them_at_its_first_opening_and_nothing_else(database):
+    assert set(OLD) == set(_RETIRED_INDEX_NAMES)
+    kept = _indexes(database)
+    assert not kept & set(OLD)
+    with closing(sqlite3.connect(database)) as db, db:
+        for name, columns in OLD.items():
+            db.execute(f"CREATE INDEX {name} ON {columns}")
+        assert db.execute("UPDATE metadata SET value='older' WHERE key=?", (_SQLITE_SCHEMA_FINGERPRINT_KEY,)).rowcount == 1
+    assert _indexes(database) == kept | set(OLD)
+    RuntimeRepository(database).upsert_wake(root_task_id="task-2", next_due_at=2.0)
+    assert _indexes(database) == kept
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute("SELECT root_task_id FROM wake_queue ORDER BY 1").fetchall() == [("task-1",), ("task-2",)]
+
+
+@pytest.mark.parametrize("lookup", LOOKUPS)
+def test_the_same_rows_are_still_found_by_an_index(database, lookup):
+    with closing(sqlite3.connect(database)) as db:
+        plan = [row[3] for row in db.execute(f"EXPLAIN QUERY PLAN SELECT * FROM {lookup}", ("",) * lookup.count("?"))]
+    assert LOOKUPS[lookup] in plan[0], plan
