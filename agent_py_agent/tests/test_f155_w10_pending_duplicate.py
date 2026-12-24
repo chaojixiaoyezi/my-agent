@@ -144,33 +144,39 @@ def test_readonly_preserves_caller_error_identity(tmp_path):
 
 
 def test_archived_terminal_duplicate_retired_without_reexecution(tmp_path):
-    from agent_py_agent.agent.gateway_parts.owner_retention import seal_gateway_receipts_slice
-    from agent_py_agent.tests.test_gateway_receipt_archive import _settled
-    paths = gateway_paths_from_root(tmp_path / 'gateway')
-    terminal, _response, _chunk = _settled(paths)
-    report = seal_gateway_receipts_slice(paths, before=100, max_entries=4, max_ms=1000)
-    assert report['sealed_requests'] == 1
-    pending = paths.inbox / 'request-a.json'
-    write_json_file_atomic(pending, terminal)
-    manifest = paths.root / 'archive' / 'receipts-manifest.json'
-    before = manifest.read_bytes()
-    assert observe_pending_request(paths, 'request-a')['state'] == 'duplicate_terminal'
-    assert claim_request(paths, pending) is None
-    assert not pending.exists() and manifest.read_bytes() == before
-    assert not (paths.terminal / pending.name).exists()
+    from agent_py_agent.agent.user_space import kept_files
+
+    with kept_files.writable_process_scope(False):
+        from agent_py_agent.agent.gateway_parts.owner_retention import seal_gateway_receipts_slice
+        from agent_py_agent.tests.test_gateway_receipt_archive import _settled
+        paths = gateway_paths_from_root(tmp_path / 'gateway')
+        terminal, _response, _chunk = _settled(paths)
+        report = seal_gateway_receipts_slice(paths, before=100, max_entries=4, max_ms=1000)
+        assert report['sealed_requests'] == 1
+        pending = paths.inbox / 'request-a.json'
+        write_json_file_atomic(pending, terminal)
+        manifest = paths.root / 'archive' / 'receipts-manifest.json'
+        before = manifest.read_bytes()
+        assert observe_pending_request(paths, 'request-a')['state'] == 'duplicate_terminal'
+        assert claim_request(paths, pending) is None
+        assert not pending.exists() and manifest.read_bytes() == before
+        assert not (paths.terminal / pending.name).exists()
 
 
 def test_archived_observation_never_rebuilds_missing_index(tmp_path):
-    from agent_py_agent.agent.gateway_parts.owner_retention import seal_gateway_receipts_slice
-    from agent_py_agent.tests.test_gateway_receipt_archive import _settled
-    paths = gateway_paths_from_root(tmp_path / 'gateway')
-    terminal, _response, _chunk = _settled(paths)
-    assert seal_gateway_receipts_slice(paths, before=100, max_entries=4, max_ms=1000)['sealed_requests'] == 1
-    write_json_file_atomic(paths.inbox / 'request-a.json', terminal)
-    index = paths.root / 'archive' / 'receipts-index.sqlite3'
-    index.unlink()
-    before = {p.relative_to(paths.root) for p in paths.root.rglob('*')}
-    result = observe_pending_request(paths, 'request-a')
-    assert result['coverage'] == 'unavailable' and result['state'] == 'protected'
-    assert not index.exists()
-    assert before == {p.relative_to(paths.root) for p in paths.root.rglob('*')}
+    from agent_py_agent.agent.user_space import kept_files
+
+    with kept_files.writable_process_scope(False):
+        from agent_py_agent.agent.gateway_parts.owner_retention import seal_gateway_receipts_slice
+        from agent_py_agent.tests.test_gateway_receipt_archive import _settled
+        paths = gateway_paths_from_root(tmp_path / 'gateway')
+        terminal, _response, _chunk = _settled(paths)
+        assert seal_gateway_receipts_slice(paths, before=100, max_entries=4, max_ms=1000)['sealed_requests'] == 1
+        write_json_file_atomic(paths.inbox / 'request-a.json', terminal)
+        index = paths.root / 'archive' / 'receipts-index.sqlite3'
+        index.unlink()
+        before = {p.relative_to(paths.root) for p in paths.root.rglob('*')}
+        result = observe_pending_request(paths, 'request-a')
+        assert result['coverage'] == 'unavailable' and result['state'] == 'protected'
+        assert not index.exists()
+        assert before == {p.relative_to(paths.root) for p in paths.root.rglob('*')}

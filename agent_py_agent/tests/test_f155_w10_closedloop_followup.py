@@ -33,55 +33,64 @@ def _corrupt_index(tmp_path, damage='header'):
 
 @pytest.mark.parametrize('damage,code', [('header', sqlite3.SQLITE_NOTADB), ('pages', sqlite3.SQLITE_CORRUPT)])
 def test_confirmed_corruption_rebuilt_only_by_authorized_maintenance(tmp_path, damage, code):
-    paths, index, damaged, canonical = _corrupt_index(tmp_path, damage)
-    manifest = paths.root / 'archive' / 'receipts-manifest.json'
-    before = {p.name: p.read_bytes() for p in manifest.parent.glob('receipts-*.json*')}
-    with pytest.raises(sqlite3.DatabaseError) as proof:
-        db = sqlite3.connect(index)
-        try:
-            db.execute('PRAGMA table_info(receipts)').fetchall()
-        finally:
-            db.close()
-    assert proof.value.sqlite_errorcode & 0xFF == code
-    with pytest.raises(DataCorruptionError, match='GATEWAY_ARCHIVE_INDEX_CORRUPT'):
-        archive.lookup_sealed_receipt(paths, 'requests/terminal/request-a.json', no_repair=True)
-    assert index.read_bytes() == damaged
-    assert not (manifest.parent / 'receipts-index-quarantine').exists()
-    result = archive.seal_gateway_receipts_slice(paths, before=100, max_ms=1000)
-    assert result['errors'] == []
-    assert archive.lookup_sealed_receipt(paths, 'requests/terminal/request-a.json', no_repair=True) is not None
-    assert read_json_file(paths.terminal / 'request-a.json') == canonical
-    quarantined = tuple(manifest.parent.glob('receipts-index-quarantine/*/*/receipts-index.sqlite3'))
-    assert len(quarantined) == 1 and quarantined[0].read_bytes() == damaged
-    assert before == {p.name: p.read_bytes() for p in manifest.parent.glob('receipts-*.json*')}
-    assert not (paths.terminal / 'request-a.json').exists()
+    from agent_py_agent.agent.user_space import kept_files
+
+    with kept_files.writable_process_scope(False):
+        paths, index, damaged, canonical = _corrupt_index(tmp_path, damage)
+        manifest = paths.root / 'archive' / 'receipts-manifest.json'
+        before = {p.name: p.read_bytes() for p in manifest.parent.glob('receipts-*.json*')}
+        with pytest.raises(sqlite3.DatabaseError) as proof:
+            db = sqlite3.connect(index)
+            try:
+                db.execute('PRAGMA table_info(receipts)').fetchall()
+            finally:
+                db.close()
+        assert proof.value.sqlite_errorcode & 0xFF == code
+        with pytest.raises(DataCorruptionError, match='GATEWAY_ARCHIVE_INDEX_CORRUPT'):
+            archive.lookup_sealed_receipt(paths, 'requests/terminal/request-a.json', no_repair=True)
+        assert index.read_bytes() == damaged
+        assert not (manifest.parent / 'receipts-index-quarantine').exists()
+        result = archive.seal_gateway_receipts_slice(paths, before=100, max_ms=1000)
+        assert result['errors'] == []
+        assert archive.lookup_sealed_receipt(paths, 'requests/terminal/request-a.json', no_repair=True) is not None
+        assert read_json_file(paths.terminal / 'request-a.json') == canonical
+        quarantined = tuple(manifest.parent.glob('receipts-index-quarantine/*/*/receipts-index.sqlite3'))
+        assert len(quarantined) == 1 and quarantined[0].read_bytes() == damaged
+        assert before == {p.name: p.read_bytes() for p in manifest.parent.glob('receipts-*.json*')}
+        assert not (paths.terminal / 'request-a.json').exists()
 
 
 @pytest.mark.parametrize('code', [sqlite3.SQLITE_BUSY, sqlite3.SQLITE_IOERR, None])
 def test_other_database_errors_preserved_without_quarantine(tmp_path, monkeypatch, code):
-    paths, index, damaged, _ = _corrupt_index(tmp_path)
-    error = sqlite3.DatabaseError('not a database: prose is not repair authority')
-    if code is not None:
-        error.sqlite_errorcode = code
-    def denied(*_args, **_kwargs):
-        raise error
-    monkeypatch.setattr(archive.sqlite3, 'connect', denied)
-    with pytest.raises(sqlite3.DatabaseError) as observed:
-        archive._receipt_index(paths, writable=True)
-    assert observed.value is error
-    assert index.read_bytes() == damaged
-    assert not (index.parent / 'receipts-index-quarantine').exists()
+    from agent_py_agent.agent.user_space import kept_files
+
+    with kept_files.writable_process_scope(False):
+        paths, index, damaged, _ = _corrupt_index(tmp_path)
+        error = sqlite3.DatabaseError('not a database: prose is not repair authority')
+        if code is not None:
+            error.sqlite_errorcode = code
+        def denied(*_args, **_kwargs):
+            raise error
+        monkeypatch.setattr(archive.sqlite3, 'connect', denied)
+        with pytest.raises(sqlite3.DatabaseError) as observed:
+            archive._receipt_index(paths, writable=True)
+        assert observed.value is error
+        assert index.read_bytes() == damaged
+        assert not (index.parent / 'receipts-index-quarantine').exists()
 
 
 def test_failed_rebuild_preserves_corrupt_index_and_canonical_evidence(tmp_path):
-    paths, index, damaged, _ = _corrupt_index(tmp_path)
-    manifest = index.parent / 'receipts-manifest.json'
-    manifest.write_bytes(b'{invalid')
-    with pytest.raises((DataCorruptionError, ValueError)):
-        archive.seal_gateway_receipts_slice(paths, before=100, max_ms=1000)
-    assert index.read_bytes() == damaged
-    assert manifest.read_bytes() == b'{invalid'
-    assert not (index.parent / 'receipts-index-quarantine').exists()
+    from agent_py_agent.agent.user_space import kept_files
+
+    with kept_files.writable_process_scope(False):
+        paths, index, damaged, _ = _corrupt_index(tmp_path)
+        manifest = index.parent / 'receipts-manifest.json'
+        manifest.write_bytes(b'{invalid')
+        with pytest.raises((DataCorruptionError, ValueError)):
+            archive.seal_gateway_receipts_slice(paths, before=100, max_ms=1000)
+        assert index.read_bytes() == damaged
+        assert manifest.read_bytes() == b'{invalid'
+        assert not (index.parent / 'receipts-index-quarantine').exists()
 
 
 def _committed_bound_steer(control, *, receipt_state='queued', bound_target='target'):
@@ -130,16 +139,19 @@ def test_expiry_preserves_unproven_bound_input(context, unknown):
 
 
 def test_corrupt_index_with_local_sqlite_reader_waits_for_quiescence(tmp_path):
-    paths, index, damaged, _ = _corrupt_index(tmp_path)
-    stamp = index.stat()
-    holder = sqlite3.connect(index)
-    try:
-        with pytest.raises(BlockingIOError, match='local_reader_attached'):
-            archive.seal_gateway_receipts_slice(paths, before=100, max_ms=1000)
-        current = index.stat()
-        assert (current.st_ino, current.st_size, current.st_mtime_ns) == (stamp.st_ino, stamp.st_size, stamp.st_mtime_ns)
-        assert not (index.parent / 'receipts-index-quarantine').exists()
-    finally:
-        holder.close()
-    assert index.read_bytes() == damaged
-    assert archive.seal_gateway_receipts_slice(paths, before=100, max_ms=1000)['errors'] == []
+    from agent_py_agent.agent.user_space import kept_files
+
+    with kept_files.writable_process_scope(False):
+        paths, index, damaged, _ = _corrupt_index(tmp_path)
+        stamp = index.stat()
+        holder = sqlite3.connect(index)
+        try:
+            with pytest.raises(BlockingIOError, match='local_reader_attached'):
+                archive.seal_gateway_receipts_slice(paths, before=100, max_ms=1000)
+            current = index.stat()
+            assert (current.st_ino, current.st_size, current.st_mtime_ns) == (stamp.st_ino, stamp.st_size, stamp.st_mtime_ns)
+            assert not (index.parent / 'receipts-index-quarantine').exists()
+        finally:
+            holder.close()
+        assert index.read_bytes() == damaged
+        assert archive.seal_gateway_receipts_slice(paths, before=100, max_ms=1000)['errors'] == []

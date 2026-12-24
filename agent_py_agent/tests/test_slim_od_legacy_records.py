@@ -12,28 +12,30 @@ from agent_py_agent.agent.gateway_parts.input_delivery_service import (
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
 from agent_py_agent.agent.tooling.process_session_store import ProcessSessionStore
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 from agent_py_agent.tests.test_process_session_store import _running
 
 
 @pytest.mark.parametrize("kind", ("observations", "guidance"))
 def test_pre_sqlite_ack_maps_are_ignored(tmp_path, kind):
-    owner = resolve_owner_home(tmp_path, OwnerIdentity.provider_user("feishu", "fixture-owner"))
-    store = ConversationStore(owner.home_dir / "conversations")
-    if kind == "observations":
-        path = store.storage.observation_handled_path
-        index = store.observations._index
-        ack, lookup = index.ack, index.handled
-    else:
-        path = store.storage.guidance_delivered_path
-        index = store.guidance.ledger.pending_index()
-        ack, lookup = index.mark_delivered, index.delivered_many
-    path.parent.mkdir(parents=True, exist_ok=True)
-    original = b'{"old-only":10}'
-    path.write_bytes(original)
-    ack(["current"], 20)
-    assert lookup(["current", "old-only"]) == {"current": 20}
-    assert path.read_bytes() == original
+    with kept_files.writable_process_scope(False):
+        owner = resolve_owner_home(tmp_path, OwnerIdentity.provider_user("feishu", "fixture-owner"))
+        store = ConversationStore(owner.home_dir / "conversations")
+        if kind == "observations":
+            path = store.storage.observation_handled_path
+            index = store.observations._index
+            ack, lookup = index.ack, index.handled
+        else:
+            path = store.storage.guidance_delivered_path
+            index = store.guidance.ledger.pending_index()
+            ack, lookup = index.mark_delivered, index.delivered_many
+        path.parent.mkdir(parents=True, exist_ok=True)
+        original = b'{"old-only":10}'
+        path.write_bytes(original)
+        ack(["current"], 20)
+        assert lookup(["current", "old-only"]) == {"current": 20}
+        assert path.read_bytes() == original
 
 
 def test_old_wake_receipt_is_skipped(tmp_path):
@@ -87,12 +89,23 @@ def test_retired_process_record_is_skipped(tmp_path, schema):
 
 
 def test_owner_usage_reopens_with_old_projection_present(tmp_path):
-    from agent_py_agent.tests.test_s8_4_owner_usage_index_merge import _make_legacy
+    import sqlite3
+    from contextlib import closing
 
-    root = tmp_path / "conversation"
+    from agent_py_agent.tests.test_s2_9_usage_index_connection_lifetime import _request
+
+    owner = resolve_owner_home(tmp_path, OwnerIdentity.provider_user("feishu", "fixture-owner"))
+    root = owner.home_dir / "conversations"
     store = ConversationStore(root)
     thread = store.threads.create(canonical_user_id="fixture").thread_id
-    index = _make_legacy(store.model_usage, thread)
+    event = store.model_usage.append_once(_request(thread, 1))
+    index = store.model_usage._index(thread)
+    index.legacy_path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(index.legacy_path)) as old:
+        old.execute("CREATE TABLE events(id TEXT PRIMARY KEY,digest TEXT)")
+        old.execute("CREATE TABLE totals(scope TEXT PRIMARY KEY,calls TEXT,count INTEGER,known INTEGER)")
+        old.execute("INSERT INTO events VALUES (?,?)", (event.event_id, "legacy-digest"))
+        old.commit()
     try:
         original = index.legacy_path.read_bytes()
         reopened = ConversationStore(root).model_usage

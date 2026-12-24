@@ -32,6 +32,7 @@ from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 @pytest.mark.parametrize('legacy_found', [True, False])
 def test_terminal_existence_reserves_a_legacy_locator_probe(tmp_path, monkeypatch, legacy_found):
     paths = gateway_paths_from_root(tmp_path / 'gateway')
+    (paths.root / 'archive').mkdir(parents=True, exist_ok=True)
     clock = [10.0]
     outer_deadline = 10.075
     monkeypatch.setattr(time, 'monotonic', lambda: clock[0])

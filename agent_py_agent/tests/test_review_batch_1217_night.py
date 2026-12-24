@@ -19,57 +19,60 @@ from agent_py_agent.agent.user_space.directory_paging import directory_page
 
 @pytest.mark.skipif(os.name != "posix", reason="daily sidecar maintenance is POSIX-only")
 def test_one_slow_date_does_not_starve_other_archive_dates(tmp_path, monkeypatch):
-    owner = tmp_path / "owners" / "local" / "main"
-    home = SimpleNamespace(root=tmp_path, owner_home_dir=owner, owner_id="local/main")
-    slow = owner / "memory_archive" / "snapshots" / "context_bundles" / "2001-01-01" / "latest_context_bundle.json"
-    slow.parent.mkdir(parents=True)
-    write_private_text_file_atomic(slow, "{}")
-    other = append_raw_event(owner, RawMemoryEvent("recent-edit", "sample", created_at="2001-01-02T12:00:00Z"))
-    now = max(slow.stat().st_mtime, other.stat().st_mtime) + 7200
-    os.utime(other, (now, now))  # within grace: the audit record and its sidecar must be kept
-    other_lock = other.with_name(other.name + ".lock")
-    original = (slow.read_bytes(), other.read_bytes())
+    from agent_py_agent.agent.user_space import kept_files
 
-    # Charge the cost of one ordinary metadata/lock lookup to the slice clock. There
-    # is no sleep, contention, forced error, replaced file or change to the real pager.
-    lag = 0.0
-    slow_proofs = 0
-    later_visited = False
-    monkeypatch.setattr(archive, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + lag))
+    with kept_files.writable_process_scope(False):
+        owner = tmp_path / "owners" / "local" / "main"
+        home = SimpleNamespace(root=tmp_path, owner_home_dir=owner, owner_id="local/main")
+        slow = owner / "memory_archive" / "snapshots" / "context_bundles" / "2001-01-01" / "latest_context_bundle.json"
+        slow.parent.mkdir(parents=True)
+        write_private_text_file_atomic(slow, "{}")
+        other = append_raw_event(owner, RawMemoryEvent("recent-edit", "sample", created_at="2001-01-02T12:00:00Z"))
+        now = max(slow.stat().st_mtime, other.stat().st_mtime) + 7200
+        os.utime(other, (now, now))  # within grace: the audit record and its sidecar must be kept
+        other_lock = other.with_name(other.name + ".lock")
+        original = (slow.read_bytes(), other.read_bytes())
 
-    @contextmanager
-    def measured_borrow(fd, path):
-        nonlocal lag, slow_proofs
-        with try_existing_file_transition_at(fd, path) as acquired:
-            if path == slow and acquired:
-                slow_proofs += 1
-                lag += 0.020
-            yield acquired
+        # Charge the cost of one ordinary metadata/lock lookup to the slice clock. There
+        # is no sleep, contention, forced error, replaced file or change to the real pager.
+        lag = 0.0
+        slow_proofs = 0
+        later_visited = False
+        monkeypatch.setattr(archive, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + lag))
 
-    def measured_page(root, parts, cursor, limit, *, deadline, visit):
-        def observe(fd, name):
-            nonlocal later_visited
-            if parts[-1] == "audit" and name == other_lock.name:
-                later_visited = True
-            return visit(fd, name)
+        @contextmanager
+        def measured_borrow(fd, path):
+            nonlocal lag, slow_proofs
+            with try_existing_file_transition_at(fd, path) as acquired:
+                if path == slow and acquired:
+                    slow_proofs += 1
+                    lag += 0.020
+                yield acquired
 
-        # Native enumeration uses the unmodified clock, so pass an equivalent deadline.
-        return directory_page(root, parts, cursor, limit, deadline=deadline - lag, visit=observe)
+        def measured_page(root, parts, cursor, limit, *, deadline, visit):
+            def observe(fd, name):
+                nonlocal later_visited
+                if parts[-1] == "audit" and name == other_lock.name:
+                    later_visited = True
+                return visit(fd, name)
 
-    def no_catalog(*args, **kwargs):
-        pytest.fail("the fixture has no telemetry catalog")
+            # Native enumeration uses the unmodified clock, so pass an equivalent deadline.
+            return directory_page(root, parts, cursor, limit, deadline=deadline - lag, visit=observe)
 
-    ports = archive.ArchiveLockMaintenance(measured_page, measured_borrow, no_catalog, 3600)
-    cursor = {}
-    for _ in range(12):
-        page = archive.settle_daily_archive_locks(home, cursor, now=now, ports=ports)
-        cursor = page["cursor"]
-        if later_visited:
-            break
-    assert (slow.read_bytes(), other.read_bytes()) == original
-    assert other_lock.is_file()
-    assert slow_proofs >= 1
-    assert later_visited, f"12 slices: {slow_proofs} slow proofs, no visit to the independent audit date"
+        def no_catalog(*args, **kwargs):
+            pytest.fail("the fixture has no telemetry catalog")
+
+        ports = archive.ArchiveLockMaintenance(measured_page, measured_borrow, no_catalog, 3600)
+        cursor = {}
+        for _ in range(12):
+            page = archive.settle_daily_archive_locks(home, cursor, now=now, ports=ports)
+            cursor = page["cursor"]
+            if later_visited:
+                break
+        assert (slow.read_bytes(), other.read_bytes()) == original
+        assert other_lock.is_file()
+        assert slow_proofs >= 1
+        assert later_visited, f"12 slices: {slow_proofs} slow proofs, no visit to the independent audit date"
 
 
 @pytest.mark.parametrize("parts", [("local", "main"), ("providers", "feishu", "users", "example")])

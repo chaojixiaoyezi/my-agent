@@ -361,6 +361,7 @@ def test_successor_rechecks_timed_out_inventory_before_retiring_locks(tmp_path, 
     from agent_py_agent.agent.gateway_parts import standalone_stop_writer as writer
     from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
     from agent_py_agent.agent.gateway_parts.standalone_runtime_inventory import StopInventoryBlocked
+    from agent_py_agent.agent.user_space import kept_files
     from agent_py_agent.tests.test_gateway_standalone_migration import stopped_home
     from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth, _turn_lock
 
@@ -409,6 +410,7 @@ def test_successor_rechecks_timed_out_inventory_before_retiring_locks(tmp_path, 
             resume.set()
         workers[0].join()
         assert io.gateway_lock_writers_drained(case.paths) is not changed
+        kept_files.enable_gateway_on_startup(case.paths.root)  # 网关启动时整批切换；上面留下的是切换前的旧锁文件
         with io.gateway_turn_transition(case.paths, "pending"):
             io.write_json_file_atomic(case.paths.terminal / "pending.json", {
                 "id": "pending", "schema_version": "gateway_terminal_request.v1",

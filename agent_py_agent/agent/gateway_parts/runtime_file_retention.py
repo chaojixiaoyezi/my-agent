@@ -1082,13 +1082,14 @@ def _gw_seg_complete(paths: GatewayPaths) -> bool:
 
 
 def _gw_seg_readable(paths: GatewayPaths) -> bool:
-    """登记表能不能查。这个进程第一次读时并入旧索引、缺登记就照段文件重建，核对过以后不再看盘。"""
+    """登记表能不能查。会写库的进程第一次读时并入旧索引、缺登记就照段文件重建，核对过以后不再看盘；只看的进程不建也不改。"""
     from ..user_space import kept_files
 
     with _terminal_loose_roots_lock:
         if Path(paths.root) in _GW_SEG_READY_ROOTS:
             return True
-    if any(_present(paths.root / "archive" / name) for name in ("segments", _INDEX, _RECEIPT_MANIFEST)):
+    if kept_files.is_writable_process() and any(
+            _present(paths.root / "archive" / name) for name in ("segments", _INDEX, _RECEIPT_MANIFEST)):
         _ensure_gw_seg_ready(paths)
         return True
     return os.path.exists(kept_files.db_path_for_root(paths.root, "gateway"))

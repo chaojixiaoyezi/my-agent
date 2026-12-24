@@ -310,6 +310,7 @@ def lane_world(tmp_path, monkeypatch):
     history_payload = {'id': 'expired-gateway-request', 'status': 'done', 'ended_at': history_time}
     with monkeypatch.context() as patch:
         patch.setattr(gateway_history_index, 'time', SimpleNamespace(time=lambda: history_time))
+        patch.setattr(gateway_history_index, '_EXPORT_GROUP_ROWS', 1)
         assert history.append(history_payload)
     history_day = datetime.fromtimestamp(history_time, timezone.utc).strftime('%Y-%m-%d')
     history_segment = gateway_root / 'history_segments' / (history_day + '.jsonl')

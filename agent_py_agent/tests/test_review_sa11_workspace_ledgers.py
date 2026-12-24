@@ -109,33 +109,36 @@ def _finish_sweep(owner, cursor):
 
 @pytest.mark.parametrize("layout", OWNER_LAYOUTS)
 def test_workspace_boundary_removal_addition_then_complete_stable_sweep(tmp_path, monkeypatch, layout):
-    owner = tmp_path / "owners" / layout
-    population = {scope: _populate(owner, scope, count) for scope, count in (("", 1), ("alpha", 69), ("beta", 68))}
-    visits = Counter()
-    actual_page = directory_paging.directory_page
+    from agent_py_agent.agent.user_space import kept_files
 
-    def record_page(root, parts, *args, **kwargs):
-        result = actual_page(root, parts, *args, **kwargs)
-        if tuple(parts[-3:]) == HANDLED_DIR:
-            for name in result[0]:
-                if name.startswith("sample-"):
-                    visits[(Path(*parts).as_posix(), name)] += 1
-        return result
+    with kept_files.writable_process_scope(False):
+        owner = tmp_path / "owners" / layout
+        population = {scope: _populate(owner, scope, count) for scope, count in (("", 1), ("alpha", 69), ("beta", 68))}
+        visits = Counter()
+        actual_page = directory_paging.directory_page
 
-    monkeypatch.setattr(directory_paging, "directory_page", record_page)
-    cursor, complete = _step(owner, {})
-    assert not complete and cursor["space"] in ("alpha", "beta") and "at" not in cursor
-    selected = cursor["space"]
-    # Move an ordinary directory aside; no files, paid work, or ledgers are removed.
-    _base(owner, selected).rename(tmp_path / "preserved-workspace")
-    population.pop(selected)
-    population["new-scope"] = _populate(owner, "new-scope", 65)
-    _finish_sweep(owner, cursor)  # a directory listing is not an atomic snapshot of additions
-    visits.clear()
-    _finish_sweep(owner, {})
-    expected = {(str(_base(owner, scope).joinpath(*HANDLED_DIR).relative_to(owner)), name): 1
-                for scope, names in population.items() for name in names}
-    assert visits == expected
+        def record_page(root, parts, *args, **kwargs):
+            result = actual_page(root, parts, *args, **kwargs)
+            if tuple(parts[-3:]) == HANDLED_DIR:
+                for name in result[0]:
+                    if name.startswith("sample-"):
+                        visits[(Path(*parts).as_posix(), name)] += 1
+            return result
+
+        monkeypatch.setattr(directory_paging, "directory_page", record_page)
+        cursor, complete = _step(owner, {})
+        assert not complete and cursor["space"] in ("alpha", "beta") and "at" not in cursor
+        selected = cursor["space"]
+        # Move an ordinary directory aside; no files, paid work, or ledgers are removed.
+        _base(owner, selected).rename(tmp_path / "preserved-workspace")
+        population.pop(selected)
+        population["new-scope"] = _populate(owner, "new-scope", 65)
+        _finish_sweep(owner, cursor)  # a directory listing is not an atomic snapshot of additions
+        visits.clear()
+        _finish_sweep(owner, {})
+        expected = {(str(_base(owner, scope).joinpath(*HANDLED_DIR).relative_to(owner)), name): 1
+                    for scope, names in population.items() for name in names}
+        assert visits == expected
 
 
 _READ_ONLY = r"""
