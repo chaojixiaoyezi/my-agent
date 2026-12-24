@@ -376,9 +376,8 @@ def gateway_client_session_list(
         from ..user_space.kept_file_families import resolve_kept_path
 
         ref = resolve_kept_path(store.storage.bindings_path)
-        gw_paths = getattr(server, "paths", None)
-        gw_probe = (nullcontext() if gw_paths is None
-                    else kept_files.readonly_probe_scope(gw_paths.root, scope="gateway"))
+        gw_probe = (kept_files.readonly_probe_scope(server.paths.root, scope="gateway")
+                    if include_inflight else nullcontext())
         with (nullcontext() if ref is None else kept_files.readonly_probe_scope(ref.root, scope="user")), gw_probe:
             body = list_owner_sessions(store, owner_id=owner_id, viewer_user_id=scope.user_id,
                                        viewer_channel=scope.channel, all_user_access=bool(scope.all_user_access),

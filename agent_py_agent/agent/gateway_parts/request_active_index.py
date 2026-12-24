@@ -406,7 +406,7 @@ def _kept_active_frontiers(inbox: Path, shards: tuple[str, ...]) -> tuple[str, t
     t_processing = kept_files.change_token(processing)
     db_stat = os.stat(kept_files.db_path_for_root(inbox.parents[1], "gateway"))
     gen = f"kept:{db_stat.st_dev}:{db_stat.st_ino}"
-    seq = t_pending + t_processing
+    seq = (0 if t_pending is None else t_pending) + (0 if t_processing is None else t_processing)
     return gen, (seq,) * len(shards)
 
 
@@ -550,7 +550,7 @@ def read_active_frontiers(inbox: Path, shards: tuple[str, ...]) -> tuple[str, tu
     if kept_files.active_dir(inbox) is not None:
         try:
             return _kept_active_frontiers(inbox, shards)
-        except _READ_FAILURES:
+        except _READ_FAILURES:  # keep: unreadable frontier returns None so caller treats active index as changed
             return None
     frontiers = _read_active_frontiers(inbox, shards, deadline=None)
     if frontiers is not None:
