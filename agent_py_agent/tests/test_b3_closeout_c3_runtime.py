@@ -40,6 +40,7 @@ from agent_py_agent.agent.gateway_parts.response_renderer import (
     read_gateway_terminal_response_file,
 )
 from agent_py_agent.agent.tooling.operation_verification import public_operation_verification
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.cli.chat_parts.gateway_client import (
     ChatRequestContent,
     NetworkGatewayObserver,
@@ -318,7 +319,8 @@ def test_live_empty_reply_requires_a_proven_terminal_outcome(startup_gateway, mo
     ("stopped", "interrupted", "INTERRUPTED"),
     ("technical_failure", "failed", "MODEL_EMPTY_RESPONSE"),
 ])
-def test_legacy_http_result_contract_and_canonical_bytes(startup_gateway, sealed, shape, expected, expected_code):
+def test_legacy_http_result_contract_and_canonical_bytes(startup_gateway, monkeypatch, sealed, shape, expected, expected_code):
+    monkeypatch.setattr(kept_files, "_WRITABLE_PROCESS", False)
     gateway = startup_gateway
     request_id = "legacy-result"
     response = {"id": request_id, "status": "done", "ok": True, "ended_at": 1, "response": _REPLY, "error_code": ""}
@@ -345,6 +347,7 @@ def test_legacy_http_result_contract_and_canonical_bytes(startup_gateway, sealed
     if sealed:
         before = seal_gateway_receipts_slice(gateway.paths, before=100, max_entries=64, max_ms=1000)
         assert before["errors"] == [] and not terminal.exists()
+        kept_files.close_connections(gateway.paths.root)
     status, body = _observer(gateway, user="alice").request_json("GET", f"/result/{request_id}")
     assert status == 200
     assert body["status"] == expected and body["error_code"] == expected_code
