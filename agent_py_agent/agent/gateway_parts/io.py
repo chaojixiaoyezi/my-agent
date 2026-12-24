@@ -333,7 +333,8 @@ def write_json_file_atomic(
         current, _readable, _raw, _version = _read_json_dict_unlocked_report(path)
         require_schema_generation(current)
         kept = _kept_files()
-        is_kept = kept.active_ref(path) is not None
+        ref = kept.active_ref(path)
+        is_kept = ref is not None
         if (prepared_path is not None or gateway_initial_write_path.get() == path) and (
             _version is not None or (kept.exists(path) if is_kept else (os.name == "nt" and os.path.lexists(path)))
         ):
@@ -372,7 +373,7 @@ def write_json_file_atomic(
                 if prepared_path is None:
                     write_private_json_file_atomic_no_newline_unlocked(path, payload, sort_keys=sort_keys, **options)
                 elif is_kept:
-                    family_name = kept.active_ref(path).family.name
+                    family_name = ref.family.name
                     kept.write(path, prepared_path.read_bytes(), mtime_ns=_kept_payload_mtime_ns(family_name, payload))
                     _unlink_tmp_file(prepared_path)
                 else:
@@ -383,6 +384,10 @@ def write_json_file_atomic(
                     write_stage("release")
     # 唤醒是提交后的提示，消费者此时才可取得原请求文件锁。
     ready.close()
+    if is_kept:
+        from .recovery_pending_index import record_canonical_change
+
+        kept.after_commit(ref.root, lambda: record_canonical_change(path))
     _return_inbox_after_receipt(path, payload, inbox_paths=inbox_paths)
 
 
