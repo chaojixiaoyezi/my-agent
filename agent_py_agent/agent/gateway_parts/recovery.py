@@ -277,7 +277,11 @@ class ProcessingRecoveryScan:
     def more(self) -> bool:
         with self._gate:
             return not self._closed and (
-                self._initial or bool(self._retry) or bool(self._confirmation_due) or self._cursor.entries is not None
+                self._initial
+                or bool(self._retry)
+                or bool(self._confirmation_due)
+                or self._cursor.entries is not None
+                or self._kept_iter is not None
             )
 
 
