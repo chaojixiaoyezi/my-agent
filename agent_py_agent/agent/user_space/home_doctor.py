@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 from copy import deepcopy
 from dataclasses import asdict
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +15,7 @@ from .capability_requests import list_capability_requests_report
 from .home_backup import latest_home_backup_snapshots_report
 from .home_indexes import dangling_index_refs
 from .home_layout import MyAgentHomePaths, resolve_route_index_target
-from .home_retention import plan_owner_retention
+from .home_retention import complete_owner_retention_preview, plan_owner_retention
 from .home_runtime_query import home_runtime_status
 from .owner_policy import read_owner_policy_bundle_report
 from .temporary_grants import list_temporary_grants
@@ -29,7 +30,10 @@ def build_home_doctor_report(home: MyAgentHomePaths, *, config: object | None = 
 def _collect_doctor_sections(home: MyAgentHomePaths, *, config: object | None = None) -> dict[str, Any]:
     home_status = home_runtime_status(home)
     dangling = dangling_index_refs(home)
-    retention = plan_owner_retention(home, config=config)
+    now = datetime.now(timezone.utc)
+    retention = plan_owner_retention(home, now=now, config=config)
+    if retention.scan_partial:
+        retention = complete_owner_retention_preview(home, retention, now=now, config=config)
     schema = _schema_payload(home.system_schema_version_json)
     backup = _backup_payload(home)
     owner_policy = _owner_policy_payload(home)
