@@ -611,10 +611,18 @@ class _StatusRequestCounts(ReadView):
                     self._last_complete = {k: data[k] for k in ("pending", "processing")}
         return dict(self._last_complete or {}), coverage
 
+    def _build_from_stamp(self, build, stamp_fn, stamp):
+        # 计数页的前戳就是快照的前戳；读后的复查仍在 _page，且不跨等待共享。
+        if build == self.build and stamp_fn == self.stamp and isinstance(stamp, tuple):
+            return self._build_at(stamp)
+        return build()
+
     def build(self):
         if self._closed:
             return self._incomplete("unavailable")
-        before = self.stamp()
+        return self._build_at(self.stamp())
+
+    def _build_at(self, before):
         with self._lock:
             if self._closed:
                 return self._incomplete("unavailable")

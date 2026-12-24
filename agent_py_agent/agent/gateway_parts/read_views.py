@@ -643,6 +643,9 @@ class ReadView:
                 self._thread = next(iter(self._workers), None)
             raise
 
+    def _build_from_stamp(self, build, stamp_fn, stamp):
+        return build()
+
     # LLM: 构建在锁外执行；applied_seq、stamp 与时间都取构建开始前的值，构建期间的写会让新快照立即被视为 stale。
     #   发布只是一处引用赋值，且只接受比当前快照更晚开始的构建（后台与内联构建交错时不回退）。
     # 函数用途: 构建并发布一个 scope 的快照，返回发布后的当前快照；后台失败返回 None。
@@ -656,7 +659,7 @@ class ReadView:
             started = time.monotonic()
         stamp = _safe_stamp(stamp_fn) if stamp_fn is not None else None
         try:
-            data, coverage = build()
+            data, coverage = self._build_from_stamp(build, stamp_fn, stamp)
             encoded = json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
         except Exception as exc:
             error = type(exc).__name__
