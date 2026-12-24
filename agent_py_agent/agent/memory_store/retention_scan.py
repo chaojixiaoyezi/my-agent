@@ -786,6 +786,32 @@ def build_retention_plan(
     config: object | None = None,
     checkpoint_pin_changes: bool = True,
 ) -> MemoryRetentionReport:
+    from ..user_space import kept_files
+
+    with kept_files.readonly_probe_scope(Path(home.owner_home_dir), scope="user"):
+        return _build_retention_plan(
+            home=home,
+            candidates=candidates,
+            conversation_roots=conversation_roots,
+            now=now,
+            scan_budget=scan_budget,
+            scan_cursor=scan_cursor,
+            config=config,
+            checkpoint_pin_changes=checkpoint_pin_changes,
+        )
+
+
+def _build_retention_plan(
+    *,
+    home: object,
+    candidates: CandidateService,
+    conversation_roots: tuple[Path, ...] = (),
+    now: datetime | None = None,
+    scan_budget: RetentionScanBudget | None = None,
+    scan_cursor: dict | None = None,
+    config: object | None = None,
+    checkpoint_pin_changes: bool = True,
+) -> MemoryRetentionReport:
     # 只有显式带预算和续点的扫描才可在来源变化处额外交回控制；普通计划只受原预算限制。
     checkpoint = checkpoint_pin_changes and scan_budget is not None and scan_cursor is not None
     if scan_budget is None:
@@ -4400,6 +4426,13 @@ def _referenced_manifest_shas(
 # 函数用途: 汇总仍存在的快照引用（数据库保管行与遗留散件），保护移动失败、规划后变化或新增的快照所用清单。
 def current_tool_manifest_references(home: object) -> tuple[frozenset[str], bool]:
     from ..user_space import kept_files
+
+    with kept_files.readonly_probe_scope(Path(home.owner_home_dir), scope="user"):
+        return _current_tool_manifest_references(home)
+
+
+def _current_tool_manifest_references(home: object) -> tuple[frozenset[str], bool]:
+    from ..user_space import kept_files
     from ..user_space.kept_file_families import resolve_kept_path
 
     root = Path(home.owner_home_dir) / "memory_archive" / "snapshots" / "context_bundles"
@@ -6361,14 +6394,16 @@ def _sqlite_member_identity(path: Path) -> str | None:
 def file_fingerprint(path: Path) -> str:
     from ..user_space import kept_files
 
-    if kept_files.active_ref(path) is not None:
-        try:
-            found = kept_files.read_with_stat(path)
-        except OSError:
-            return "unreadable"
-        if found is None:
-            return "missing"
-        return hashlib.sha256(found[0]).hexdigest()
+    if not os.path.lexists(path):
+        with kept_files.writable_process_scope(False):
+            if kept_files.active_ref(path) is not None:
+                try:
+                    found = kept_files.read_with_stat(path)
+                except OSError:
+                    return "unreadable"
+                if found is None:
+                    return "missing"
+                return hashlib.sha256(found[0]).hexdigest()
     observed = _transcript_sqlite_fingerprint(path)
     if observed is not None:
         return observed
@@ -7016,6 +7051,18 @@ def current_retention_pins(home: object, roots: tuple[Path, ...], errors: list[M
                            *, now: datetime, scan_budget: RetentionScanBudget | None = None,
                            config: object = None, batch: object = None) -> tuple[_RetentionPins, bool]:
     """推进一片规范引用投影；未完成只返回保护视图，不允许按目标退回全量扫描。"""
+    from ..user_space import kept_files
+
+    owner = Path(home.owner_home_dir)
+    with kept_files.readonly_probe_scope(owner, scope="user"):
+        return _current_retention_pins(
+            home, roots, errors, now=now, scan_budget=scan_budget, config=config, batch=batch,
+        )
+
+
+def _current_retention_pins(home: object, roots: tuple[Path, ...], errors: list[MemoryRetentionError],
+                            *, now: datetime, scan_budget: RetentionScanBudget | None = None,
+                            config: object = None, batch: object = None) -> tuple[_RetentionPins, bool]:
     owner = Path(home.owner_home_dir)
     budget = scan_budget if scan_budget is not None else RetentionScanBudget.default(config)
     policy, error = _load_policy(Path(home.owner_retention_json))

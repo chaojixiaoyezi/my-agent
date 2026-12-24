@@ -245,12 +245,25 @@ def execute_retention_plan(
 
 # LLM: 只lstat不跟随链接，任何读取失败按未知（None）处理，绝不据此扩大登记；仅供删除成功后的差分登记。
 # 函数用途: 返回动作执行前目标路径的(名字, inode)身份。
+def _is_marked_kept_path(path: Path) -> bool:
+    from ..user_space import kept_files
+    from ..user_space.kept_file_families import resolve_kept_path
+
+    ref = resolve_kept_path(Path(path))
+    return ref is not None and kept_files.is_family_marked(ref.root, ref.family)
+
+
+def _is_kept_only_path(path: Path) -> bool:
+    return not os.path.lexists(path) and _is_marked_kept_path(Path(path))
+
+
 def _member_identity(path):
     from ..user_space import kept_files
 
-    if kept_files.active_ref(path) is not None:
+    if _is_kept_only_path(path):
         try:
-            return path.name, kept_files.stat(path).revision
+            with kept_files.writable_process_scope(False):
+                return path.name, kept_files.stat(path).revision
         except OSError:  # absent: kept_files 记录缺失或不可读时返回未知身份
             return None
     try:
@@ -674,7 +687,10 @@ def _refuse_retention_copy(source, destination):
 def _retention_path_exists(path: Path) -> bool:
     from ..user_space import kept_files
 
-    return kept_files.exists(path) if kept_files.active_ref(path) is not None else path.exists()
+    if _is_kept_only_path(path):
+        with kept_files.writable_process_scope(False):
+            return kept_files.exists(path)
+    return path.exists()
 
 
 def _move_retention_payload(source, target):
@@ -682,8 +698,8 @@ def _move_retention_payload(source, target):
     from ..user_space import kept_files
 
     src_path, dst_path = Path(source), Path(target)
-    src_kept = kept_files.active_ref(src_path) is not None
-    dst_kept = kept_files.active_ref(dst_path) is not None
+    src_kept = _is_kept_only_path(src_path)
+    dst_kept = _is_marked_kept_path(dst_path)
     if src_kept and not dst_kept:
         found = kept_files.read_with_stat(src_path)
         if found is None:
@@ -730,7 +746,7 @@ def _rollback_retention_moves(moved):
             if _retention_path_exists(src_path):
                 restored = False
                 continue
-            if kept_files.active_ref(src_path) is None:
+            if not _is_marked_kept_path(src_path):
                 ensure_private_dir(src_path.parent)
             _move_retention_payload(dst_path, src_path)
         except (OSError, ValueError, sqlite3.Error):  # keep: retention_rollback_failed preserves partial trash payload and marks restored=False
@@ -1222,7 +1238,7 @@ def _trash_conversation(
     from ..user_space import kept_files
     from .conversation_rows import conversation_hold, open_session_task_parties, usage_at_retirement
 
-    action_is_kept = kept_files.active_ref(action.path) is not None
+    action_is_kept = _is_kept_only_path(action.path)
     if not (kept_files.exists(action.path) if action_is_kept else action.path.exists()):
         return replace(action, status="missing")
     root = action.path.parent.parent
@@ -1326,11 +1342,11 @@ def _trash_conversation(
             if action_is_kept and not valid_fingerprint(auth_fp):
                 auth_fp = hashlib.sha256(kept_files.read(action.path)).hexdigest()
             source_fp = paths_fingerprint(action.related_paths, member_fingerprints=fingerprints)
-            if not valid_fingerprint(source_fp) and any(kept_files.active_ref(p) is not None for p in action.related_paths):
+            if not valid_fingerprint(source_fp) and any(_is_kept_only_path(p) for p in action.related_paths):
                 fingerprints.clear()
                 mat = []
                 for item_path in sorted(action.related_paths, key=str):
-                    if kept_files.active_ref(item_path) is not None:
+                    if _is_kept_only_path(item_path):
                         item_digest = hashlib.sha256(kept_files.read(item_path)).hexdigest()
                     else:
                         item_digest = file_fingerprint(item_path)
@@ -1350,7 +1366,7 @@ def _trash_conversation(
                 relative = source.relative_to(root)
                 target = payload_root / relative
                 ensure_private_dir(target.parent)
-                if kept_files.active_ref(source) is not None:
+                if _is_kept_only_path(source):
                     found_kept = kept_files.read_with_stat(source)
                     if found_kept is None:
                         raise FileNotFoundError(source)
@@ -1487,7 +1503,7 @@ def _restore_curator_conversation(home, action, pins, *, config):
             for source, target in transfers:
                 if file_fingerprint(target) != "missing":
                     raise _restore_unresolved(f"destination appeared at {target.relative_to(root)}")
-                if kept_files.active_ref(target) is not None:
+                if _is_marked_kept_path(target):
                     raw_source = source.read_bytes()
                     st_source = source.stat(follow_symlinks=False)
                     kept_files.write(target, raw_source, mtime_ns=st_source.st_mtime_ns)
@@ -1511,7 +1527,7 @@ def _restore_curator_conversation(home, action, pins, *, config):
         # Keep the intent until all canonical files are verified and trash cleanup is done.
         if _curator_restore_transfers(payload, root, thread, members, True, has_intent=True):
             raise _restore_unresolved("the canonical family is incomplete after moving")
-        if kept_files.active_ref(root / thread) is not None:
+        if _is_marked_kept_path(root / thread):
             from ..conversation.store_layout import ConversationStorage
             from ..conversation.store_threads import ThreadStore, _drop_cached_thread
             from ..conversation.thread_read_index import publish_thread
@@ -1549,7 +1565,7 @@ def _legacy_restore_members(payload, root, thread_path, started):
         raise _restore_unresolved("thread metadata is unavailable")
     raw_thread = (
         kept_files.read(source).decode("utf-8")
-        if kept_files.active_ref(source) is not None
+        if _is_kept_only_path(source)
         else source.read_text(encoding="utf-8")
     )
     thread = ConversationThread.from_dict(json.loads(raw_thread))
@@ -1596,7 +1612,7 @@ def _curator_restore_transfers(payload, root, thread, members, started, *, has_i
         if old == digest and new == "missing":
             remaining.add(source)
             transfers.append((source, target))
-        elif has_intent and old == digest and new == digest and kept_files.active_ref(target) is not None:
+        elif has_intent and old == digest and new == digest and _is_marked_kept_path(target):
             # The committed copy arrived. Keep its verified archive twin until final container cleanup.
             remaining.add(source)
         elif not (started and old == "missing" and new == digest):
