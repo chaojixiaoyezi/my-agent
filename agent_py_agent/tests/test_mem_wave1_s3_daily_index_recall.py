@@ -140,8 +140,10 @@ def test_deleted_daily_shard_hides_rows_at_once_and_maintenance_removes_them(tmp
     [hit] = _daily_rows(_call(tool, mode="search", query="uv"))
     record = store.get_record(hit["around_id"])
     assert record is not None
-    content_file = store.root / record.content_path
-    assert content_file.is_file()
+    content_file = store.root / record.content_path if record.content_path else None
+    assert record.content
+    if content_file is not None:
+        assert content_file.is_file()
 
     (tmp_path / "memory" / "daily" / f"{_DAY}.jsonl").unlink()
 
@@ -155,7 +157,9 @@ def test_deleted_daily_shard_hides_rows_at_once_and_maintenance_removes_them(tmp
     assert report["deleted"] == 1 and report["unreadable"] == 0
     assert store.count_records(source_type=DAILY_EVENT_SOURCE_TYPE) == 0
     assert store.search("uv", limit=5) == []
-    assert not content_file.exists()
+    assert store.get_record(hit["around_id"]) is None
+    if content_file is not None:
+        assert not content_file.exists()
 
 
 def test_rewritten_daily_shard_hides_the_stale_row_and_backfills_the_new_event(tmp_path):

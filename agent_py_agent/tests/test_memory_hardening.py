@@ -147,7 +147,7 @@ def test_hard_delete_scrubs_authority_candidates_ops_and_indexes(tmp_path: Path)
     local_id = local_store.make_record_id("memory", added.entry_id)
     indexed = local_store.get_record(local_id)
     assert indexed is not None
-    indexed_path = local_store._resolve_content_path(indexed.content_path)
+    indexed_path = local_store._resolve_content_path(indexed.content_path) if indexed.content_path else None
     local_store.record_runtime_gate_ledger(
         RuntimeGateLedgerRecord(
             run_id="run-memory",
@@ -166,7 +166,7 @@ def test_hard_delete_scrubs_authority_candidates_ops_and_indexes(tmp_path: Path)
     assert removed.content == ""
     assert memory.all() == []
     assert local_store.get_record(local_id) is None
-    assert not indexed_path.exists() or indexed_path.read_text(encoding="utf-8") == ""
+    assert indexed_path is None or not indexed_path.exists() or indexed_path.read_text(encoding="utf-8") == ""
     assert not read_index_path.exists() or secret.encode("utf-8") not in read_index_path.read_bytes()
     for path in (
         memory.path,

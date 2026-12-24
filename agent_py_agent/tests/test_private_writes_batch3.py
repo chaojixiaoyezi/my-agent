@@ -265,12 +265,14 @@ class TestLocalStorageRecords:
     # 函数用途: 验证保存一条记录时正文不会被写成其他系统用户可读的文件。
     def test_upsert_content_file_private_and_readable(self, tmp_path: Path) -> None:
         from agent_py_agent.agent.local_storage import LocalStore
+        from agent_py_agent.agent.local_storage.models import PREVIEW_CHARS
         from agent_py_agent.agent.local_storage.records import LocalRecordInput
 
         store = LocalStore(tmp_path / "data" / "local.db", enable_fts=False)
+        body = "正文内容" * (PREVIEW_CHARS // 4 + 10)
         record = store.upsert_record(
-            LocalRecordInput(source_type="note", source_id="n1", title="t", content="正文内容", record_id="n1")
+            LocalRecordInput(source_type="note", source_id="n1", title="t", content=body, record_id="n1")
         )
         content_path = store.root / record.content_path
         _assert_private_file(content_path)
-        assert content_path.read_text(encoding="utf-8") == "正文内容"
+        assert content_path.read_text(encoding="utf-8") == body

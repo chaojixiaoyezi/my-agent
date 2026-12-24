@@ -84,18 +84,30 @@ def _write(store, source, **extra):
 
 
 def _store(tmp_path, count):
+    from agent_py_agent.agent.local_storage.body_chunks import row_revision
+
     store = LocalStore(tmp_path / "local.db")
     with store.connection_batch():
         rows = [_write(store, f"key-{i}", run_id="linked" if i < 2 else f"solo-{i}") for i in range(count)]
     with sqlite3.connect(store.db_path) as conn:
+        conn.row_factory = sqlite3.Row
         conn.execute("UPDATE records SET created_at=?,updated_at=?", (NOW - 40 * 86400,) * 2)
+        for row in conn.execute("SELECT id,content_path,content_hash,created_at,updated_at FROM records").fetchall():
+            rev = row_revision(row)
+            conn.execute("UPDATE ls_body_revision SET revision=? WHERE record_id=?", (rev, row["id"]))
+            conn.execute("UPDATE ls_body SET revision=? WHERE record_id=?", (rev, row["id"]))
     return store, rows
+
+
+def _stored_content_path(store, record_id):
+    with sqlite3.connect(store.db_path) as conn:
+        return conn.execute("SELECT content_path FROM records WHERE id=?", (record_id,)).fetchone()[0]
 
 
 @pytest.mark.parametrize("ref", ["key-1", "record", "path"])
 def test_changing_ref_sets_converge_and_protect_the_whole_late_group(tmp_path, ref):
     store, rows = _store(tmp_path, 36)
-    protected = {"record": rows[1].id, "path": rows[1].content_path}.get(ref, ref)
+    protected = {"record": rows[1].id, "path": _stored_content_path(store, rows[1].id)}.get(ref, ref)
     deleted = set()
     for tick in range(64):
         refs = {f"rotating-{tick}"}
@@ -134,7 +146,7 @@ def test_short_body_view_accounts_for_dirty_bridge_alias_and_new_pin(tmp_path):
     _write(store, "bridge", run_id="linked", status="running")
     alias = store.upsert_record(source_type="memory", source_id="alias", title="alias", content="alias")
     with sqlite3.connect(store.db_path) as conn:
-        conn.execute("UPDATE records SET content_path=? WHERE id=?", (rows[2].content_path, alias.id))
+        conn.execute("UPDATE records SET content_path=? WHERE id=?", (_stored_content_path(store, rows[2].id), alias.id))
     _proof(store, {rows[3].id}, [(rows[0], False), (rows[2], False), (rows[3], False), (rows[4], True)])
     # A bounded view must fail closed instead of ignoring a long queue.
     with sqlite3.connect(store.db_path) as conn:

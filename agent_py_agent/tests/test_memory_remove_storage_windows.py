@@ -49,8 +49,11 @@ def test_localstore_deletes_content_left_before_sql_insert(tmp_path, monkeypatch
     with pytest.raises(OSError):
         store.upsert_record(source_type='memory', source_id='entry-orphan', title='test', content='ORPHAN_PRIVATE')
     path = store._content_file(record_id)
-    assert path.read_text() == 'ORPHAN_PRIVATE'
+    # 短正文在 SQL 事务内入 ls_body，失败即回滚不留外置文件；同时旧版遗留的规范路径孤儿文件仍须被 delete_record 擦除。
+    assert not path.exists()
     assert store.get_record(record_id) is None
+    store._write_body_locked(path, 'ORPHAN_PRIVATE')
+    assert path.read_text() == 'ORPHAN_PRIVATE'
     assert store.delete_record(record_id)
     assert not path.exists() or not path.read_text()
 
