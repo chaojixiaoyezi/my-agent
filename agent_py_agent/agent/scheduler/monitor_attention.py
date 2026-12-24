@@ -788,8 +788,8 @@ class OwnerActivity:
 
 def request_attention_flush(agent, *, channel='', actor_id='', conversation_id=''):
     """只在本人新消息已写入后发布边沿；不在会话车道上读账或发送。还没建过任务的人没有攒着的通知，不惊动调度车道。"""
-    service = getattr(agent, 'scheduler_service', None)
-    progress = getattr(service, '_tick_progress', None)
+    service = getattr(agent, 'scheduler_service', None)  # absent: 不带调度服务的轻量宿主没有要补送的通知
+    progress = getattr(service, '_tick_progress', None)  # absent: 这个人的调度车道还没走过第一拍，第一拍自己会全看一遍
     home = getattr(agent, 'home_paths', None)
     if progress is None or not home:
         return

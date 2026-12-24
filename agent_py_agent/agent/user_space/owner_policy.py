@@ -656,6 +656,17 @@ def _grant_payload(grant) -> dict[str, str]:
     }
 
 
+# 函数用途: 没变过就用上次逐级核对过的内容；名字不在时，到底是真没有还是上级目录被换成了链接，由逐级核对的读法回答。
+def _checked_policy_bytes(path, anchor, parts) -> bytes | None:
+    def read(_name):
+        return read_bytes_beneath(anchor, parts, max_bytes=1_048_576)
+
+    try:
+        return settled_bytes(path, read)
+    except FileNotFoundError:
+        return read(path)
+
+
 def _read_owner_policy_bytes(path, *, root=None) -> bytes | None:
     """只读原策略叶子；坏链接和损坏内容不能变成一份空授权。"""
     path = Path(path)
@@ -663,10 +674,8 @@ def _read_owner_policy_bytes(path, *, root=None) -> bytes | None:
     parts = path.relative_to(anchor).parts
     attempts = 5
     for attempt in range(attempts):
-        try:
-            return settled_bytes(path, lambda _name: read_bytes_beneath(anchor, parts, max_bytes=1_048_576))
-        except FileNotFoundError:  # 名字不在：到底是真没有，还是上级目录被换成了链接，由逐级核对的读法回答
-            return read_bytes_beneath(anchor, parts, max_bytes=1_048_576)
+        try:  # measured: 次数和等待沿用发布版（最多 5 次，每次 1～4 毫秒），这里只换了读法
+            return _checked_policy_bytes(path, anchor, parts)
         except NoFollowPathError as error:
             # 只重读底层已核验的普通文件原子替换；链接、权限和其它路径错误仍立即失败。
             if not error.transient_open_race or attempt + 1 == attempts:

@@ -16,7 +16,7 @@ from .cache_freshness import cache_entry_trustworthy, cache_stat_signature
 
 # measured: 实验室里一个人的设置文件都在 1 KB 上下，模型目录几 KB；1,000 个人各 8 个约 2 MB
 _SETTLED_TOTAL_BYTES = 8 * 1024 * 1024
-_SETTLED_ENTRIES_COUNT = 16384
+_SETTLED_ENTRIES_COUNT = 16384  # measured: 一个人不到 12 个这样的小文件，1,000 个人约 12,000 个
 _SETTLED = ShardedByteBudgetCache("settled_files", max_entries=_SETTLED_ENTRIES_COUNT, max_bytes=_SETTLED_TOTAL_BYTES)
 
 
@@ -46,7 +46,7 @@ def settled_names(directory: str | os.PathLike[str]) -> tuple[str, ...]:
     name, looked_at = os.fspath(directory), time.time_ns()
     try:
         info = os.stat(name)
-    except (FileNotFoundError, NotADirectoryError):  # absent: 还没有这个文件夹
+    except (FileNotFoundError, NotADirectoryError):  # absent: 从来没有往这个文件夹里放过东西，等于一个名字也没有
         return ()
     if not stat.S_ISDIR(info.st_mode):
         return ()

@@ -91,7 +91,7 @@ def entry(path: str | os.PathLike[str]) -> os.stat_result | None:
     def look() -> os.stat_result | None:
         try:
             return os.lstat(name)
-        except FileNotFoundError:  # absent: 还没有这个文件或文件夹
+        except FileNotFoundError:  # absent: 还没有这个文件或文件夹，“没有”本身就是这一眼的结论
             return None
 
     return once(("entry", name), look)
