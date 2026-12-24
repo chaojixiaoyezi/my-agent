@@ -840,7 +840,10 @@ def build_retention_plan(
     # 策略、根发现和游标准备属于固定前奏；只给实际条目扫描保留调用入口剩余的时间，不重置条目/字节账。
     if scan_budget is not None:
         scan_budget.deadline = retention_scan_budget.time.monotonic() + remaining
-    actions = _validated_actions(_collect_retention_actions(context), context.errors)
+    from ..user_space import kept_files
+
+    with kept_files.readonly_probe_scope(Path(home.owner_home_dir)):
+        actions = _validated_actions(_collect_retention_actions(context), context.errors)
     unique = {action.action_id: action for action in actions}
     ordered = tuple(sorted(unique.values(), key=lambda item: (item.category, str(item.path))))
     return MemoryRetentionReport(
@@ -7042,50 +7045,53 @@ def current_retention_pins(home: object, roots: tuple[Path, ...], errors: list[M
     try:
         if snapshot.closed:
             return _RetentionPins(owner, complete=False), False
-        snapshot.budget = budget
-        if batch is not None and snapshot.verified_batch is not batch:
-            from ..settings.live_switches import refresh_live_config
+        from ..user_space import kept_files
 
-            # 计划移交的投影可跨批复用，但搬移前必须观察配置来源的变更。
-            refresh_live_config(config)
-        # A caller token is not source evidence. A different caller can use the same
-        # complete publication only after the same fresh commit proof; unresolved/hot
-        # units and outstanding retirements still need the full settlement machinery.
-        mixed_roots = snapshot.requested_roots != roots
-        # No execution batch has checked a planner publication yet. Do not attempt its
-        # synchronous whole-owner shortcut when even the known source count is larger
-        # than the remaining entry budget; advance the resumable verifier instead.
-        inherited_fits = (snapshot.verified_batch is not None
-                          or len(snapshot.sources) <= budget.max_entries - budget.entries)
-        batched = batch is not None and snapshot.value is not None and inherited_fits and (
-            snapshot._roots_published(roots, config) if mixed_roots else
-            snapshot.verified_batch is batch or snapshot._can_commit_new_batch(config))
-        if batched:
-            if budget.exhausted():
+        with kept_files.readonly_probe_scope(owner):
+            snapshot.budget = budget
+            if batch is not None and snapshot.verified_batch is not batch:
+                from ..settings.live_switches import refresh_live_config
+
+                # 计划移交的投影可跨批复用，但搬移前必须观察配置来源的变更。
+                refresh_live_config(config)
+            # A caller token is not source evidence. A different caller can use the same
+            # complete publication only after the same fresh commit proof; unresolved/hot
+            # units and outstanding retirements still need the full settlement machinery.
+            mixed_roots = snapshot.requested_roots != roots
+            # No execution batch has checked a planner publication yet. Do not attempt its
+            # synchronous whole-owner shortcut when even the known source count is larger
+            # than the remaining entry budget; advance the resumable verifier instead.
+            inherited_fits = (snapshot.verified_batch is not None
+                              or len(snapshot.sources) <= budget.max_entries - budget.entries)
+            batched = batch is not None and snapshot.value is not None and inherited_fits and (
+                snapshot._roots_published(roots, config) if mixed_roots else
+                snapshot.verified_batch is batch or snapshot._can_commit_new_batch(config))
+            if batched:
+                if budget.exhausted():
+                    return _RetentionPins(owner, complete=False), False
+                budget.charge(entries=1)
+                if snapshot._batch_sweep():
+                    snapshot.verified_batch = batch
+                    return snapshot.value
+            if snapshot.value is not None:
+                # 已解析引用只复核来源，不逐候选重建；复核也受同一预算并跨调用续进。
+                result = snapshot.value
+                snapshot.value = None
+                snapshot.pending = (result, snapshot.sources)
+                snapshot.settled = False
+                snapshot.steps = snapshot._settle(policy)
+                snapshot.phase = "verify"
+                # A failed follow-up sweep stops an established execution batch. A new
+                # caller only tried a shortcut: verify its sources in the remaining
+                # budget rather than report an unstarted action before doing that work.
+                if batched and snapshot.verified_batch is batch:
+                    return _RetentionPins(owner, complete=False), False
+            result = snapshot.current(errors)
+            if result is None or (mixed_roots and not snapshot._roots_published(roots, config)):
                 return _RetentionPins(owner, complete=False), False
-            budget.charge(entries=1)
-            if snapshot._batch_sweep():
-                snapshot.verified_batch = batch
-                return snapshot.value
-        if snapshot.value is not None:
-            # 已解析引用只复核来源，不逐候选重建；复核也受同一预算并跨调用续进。
-            result = snapshot.value
-            snapshot.value = None
-            snapshot.pending = (result, snapshot.sources)
-            snapshot.settled = False
-            snapshot.steps = snapshot._settle(policy)
-            snapshot.phase = "verify"
-            # A failed follow-up sweep stops an established execution batch. A new
-            # caller only tried a shortcut: verify its sources in the remaining
-            # budget rather than report an unstarted action before doing that work.
-            if batched and snapshot.verified_batch is batch:
-                return _RetentionPins(owner, complete=False), False
-        result = snapshot.current(errors)
-        if result is None or (mixed_roots and not snapshot._roots_published(roots, config)):
-            return _RetentionPins(owner, complete=False), False
-        snapshot.verified_batch = batch if result[1] else None
-        return result
-    except (CandidateStoreCorruptError, OSError, ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
+            snapshot.verified_batch = batch if result[1] else None
+            return result
+    except (CandidateStoreCorruptError, OSError, sqlite3.Error, ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
         with _PIN_BUILDS_LOCK:
             _unregister_pin_build(owner, snapshot)
         if not isinstance(exc, _PinReadChanged):
