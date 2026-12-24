@@ -58,3 +58,19 @@ def test_activity_is_stored_once_before_return_and_also_during_active_turn(tmp_p
         assert kept_files.stat_file(path).revision == revision
     finally:
         exit_thread_turn_lane(store, thread.thread_id)
+
+
+def test_database_only_direct_and_workspace_conversations_are_found_without_new_dirs(tmp_path):
+    from agent_py_agent.agent.user_space.home_layout import home_paths
+    from agent_py_agent.agent.user_space.storage_lanes import owner_conversation_roots
+    from agent_py_agent.tests.kept_helpers import put_kept
+
+    home = home_paths(tmp_path)
+    home.owner_home_dir.mkdir(parents=True)
+    direct = home.owner_home_dir / "conversations"
+    scoped = home.owner_workspace_dir / "runtime/workspaces/example/conversations"
+    for root in (direct, scoped):
+        put_kept(root / "threads/thread-one.json", {"thread_id": "thread-one"})
+        assert not (root / "threads").exists()
+    assert owner_conversation_roots(home) == (direct, scoped)
+    assert not direct.exists() and not scoped.exists()
