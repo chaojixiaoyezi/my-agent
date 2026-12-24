@@ -593,7 +593,7 @@ def _run_gateway_ask_steps(context: request_context.GatewayAskRunContext, *, par
         raise SystemCommandRoutingError("本次未调用模型或工具。请从控制入口发送系统命令，输入 /help 查看可用命令。")
     with _gateway_preparation_read(context):
         preflight = request_context.preflight_gateway_conversation(request_context.GatewayConversationLoadRequest(
-            context.agent, context.request, context.request_id, prompt, context.on_chunk,
+            context.agent, context.request, context.request_id, prompt, context.on_chunk, defer_activity=True,
         ))
     _require_gateway_conversation_ready(context.request, preflight)
     # Implicit threads can be remapped; workspace receipts require their own fresh validation.
@@ -638,6 +638,7 @@ def _run_gateway_ask_with_model_steps(context: request_context.GatewayAskRunCont
         context.request_id,
         prompt,
         context.on_chunk,
+        defer_activity=True,
     )
     preflight = getattr(context, "resolved_preflight", None)
     if preflight is None:

@@ -332,10 +332,10 @@ def test_turn_commit_and_call_budget_and_atomic_binding_transaction(
             io_before_turn = io_calls
             with conversation_run_lane(lane_req):
                 commits_after_claim = commits
-                # 接单阶段：record_user_activity 暂存到内存，随用户消息 mark_activity 合为同 1 次提交
-                store.threads.record_user_activity(thread.thread_id, request_id="req-measured")
-                assert commits == commits_after_claim, "record_user_activity 应合并到接单提交而非单独提交"
-                store.messages.append({"thread_id": thread.thread_id, "role": "user", "content": "正式测量"})
+                # 接单阶段：车道一次就拿到，这次发言随用户消息同 1 次提交写进会话行
+                store.messages.append({"thread_id": thread.thread_id, "role": "user", "content": "正式测量",
+                                       "user_activity_request_id": "req-measured"})
+                assert store.threads.require(thread.thread_id).metadata["last_user_activity_request_id"] == "req-measured"
                 commits_after_intake = commits
                 session_intake_commits = commits_after_intake - commits_after_claim
                 assert session_intake_commits == 1

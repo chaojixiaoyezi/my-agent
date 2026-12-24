@@ -839,6 +839,18 @@ def gateway_conversation_execution_lane(context: request_context.GatewayAskRunCo
     # 续约间隔只按 TTL 推导（约 1/3），不再读单独的心跳配置。
     interval_seconds = claim_heartbeat_interval_seconds(ttl_seconds=ttl_seconds)
     transition = GatewayActiveTurnTransition(context.request_path, request_id, attempt_id)
+    expected_scope = request_user_key(context.request), request_conversation_key(context.request)
+    announced = False
+
+    def acquire(phase: str, operation) -> dict | None:
+        nonlocal announced
+        claim = _pinned_lane_acquire(transition, thread_id, execution_identity, phase, operation, expected_scope=expected_scope)
+        if claim is None and not announced:
+            # 车道没空、要等：先登记这次发言，正在做的闲置压缩随即让位。一次就拿到的随用户消息一起登记，同一个请求只算一次。
+            store.threads.record_user_activity(thread_id, request_id=request_id)
+            announced = True
+        return claim
+
     return conversation_run_lane(
         ConversationRunLaneRequest(
             store=store,
@@ -853,10 +865,7 @@ def gateway_conversation_execution_lane(context: request_context.GatewayAskRunCo
             interrupt_check=is_interrupted,
             runtime_facts={"execution_source": "gateway", "request_id": request_id},
             recover_same_task_only=True,
-            acquire_transition=partial(
-                _pinned_lane_acquire, transition, thread_id, execution_identity,
-                expected_scope=(request_user_key(context.request), request_conversation_key(context.request)),
-            ),
+            acquire_transition=acquire,
             carries_user_input=True,
             wait_seconds=GATEWAY_CLAIM_WAIT_SECONDS,
             on_refused=partial(_gateway_lane_refused, context, thread_id),

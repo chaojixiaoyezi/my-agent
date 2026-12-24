@@ -39,6 +39,7 @@ from .models import (
     ConversationCompactCommit,
     ConversationThread,
     new_id,
+    with_user_activity,
 )
 from .session_list_index import (
     _resolve_root_path,
@@ -1315,14 +1316,7 @@ class ThreadStore:
         def apply(thread):
             if validate is not None:
                 validate(thread)
-            metadata = dict(thread.metadata or {})
-            if request_id and metadata.get("last_user_activity_request_id") == request_id:
-                return thread
-            generation = metadata.get("user_activity_generation", 0)
-            generation = generation if type(generation) is int and generation >= 0 else 0
-            metadata.update(last_user_activity_at=current, user_activity_generation=generation + 1,
-                            last_user_activity_request_id=request_id)
-            return replace(thread, metadata=metadata, updated_at=max(thread.updated_at, current))
+            return with_user_activity(thread, request_id, current)
 
         return self.update_atomic(thread_id, apply, **({"thread_locked": True} if thread_locked else {}))
 

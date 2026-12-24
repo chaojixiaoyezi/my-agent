@@ -60,6 +60,7 @@ from .models import (
     ConversationThread,
     MessageLogEntry,
     new_id,
+    with_user_activity,
 )
 from .store_io import (
     iter_jsonl_tail_lines,
@@ -927,18 +928,21 @@ class MessageStore:
         )
         # 用户输入先推进旧续跑失效标记：即使后续消息追加失败，也只能保守停旧任务。
         # 每条消息仍只更新线程一次；模型只有在消息追加成功后才能进入执行。
-        def mark_activity():
-            self._call_update_thread_atomic(
-                thread.thread_id,
-                lambda latest: replace(
-                    latest,
-                    updated_at=max(latest.updated_at, entry.created_at),
-                    **({"last_user_message_id": entry.message_id,
-                        "last_user_request_id": str(entry.metadata.get("conversation_request_id") or "")}
-                       if entry.role == "user" else {}),
-                ),
-                thread_locked=thread_locked,
+        activity_request_id = str(request.get("user_activity_request_id") or "")
+
+        def touched(latest: ConversationThread) -> ConversationThread:
+            if activity_request_id:
+                latest = with_user_activity(latest, activity_request_id, entry.created_at)
+            return replace(
+                latest,
+                updated_at=max(latest.updated_at, entry.created_at),
+                **({"last_user_message_id": entry.message_id,
+                    "last_user_request_id": str(entry.metadata.get("conversation_request_id") or "")}
+                   if entry.role == "user" else {}),
             )
+
+        def mark_activity():
+            self._call_update_thread_atomic(thread.thread_id, touched, thread_locked=thread_locked)
 
         if entry.role == "user" and not defer_activity:
             if expected_hot is not _EXPECTED_UNSET and _member_revision_identity(path) != expected_hot:
@@ -1187,8 +1191,6 @@ class MessageStore:
         cached = cached_recent_projection(path, limit, project, manifest_known_absent=True)
         if cached is not None:
             return cached
-        if not path.exists():
-            return [], []
         read_limit = max(limit * 2, limit + 8)
         while True:
             projected, errors, rows, selected = _project_tail_window(

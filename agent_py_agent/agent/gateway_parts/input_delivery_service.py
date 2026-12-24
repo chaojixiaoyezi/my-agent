@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
+from ..common import step_looks
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
 from ..common.json_io import check_io_deadline, locked_json_path
 from ..conversation.guidance_pending_index import GuidanceIndexIncomplete
@@ -295,9 +296,10 @@ def load_or_prepare_gateway_input_locked(
     guidance_dedupe_key: str,
     prepared_request: dict[str, Any],
     prepare_request: Callable | None = None,
+    queue_now: Callable[[dict[str, Any]], bool] | None = None,
 ) -> tuple[GatewayInputReceipt, bool]:
     request = GatewayInputPreparation(request_id, client_input_digest, client_message_id,
-        guidance_dedupe_key, prepared_request, prepare_request)
+        guidance_dedupe_key, prepared_request, prepare_request, queue_now)
     return load_or_prepare_gateway_input_request_locked(paths, request)
 
 
@@ -309,6 +311,8 @@ class GatewayInputPreparation:
     guidance_dedupe_key: str
     prepared_request: dict[str, Any]
     prepare_request: Callable | None = field(default=None, repr=False, compare=False)
+    # 说明这条话没有进行中的回合可接：首次受理时名额、回执和排队请求一笔提交，返回的回执已经是排队状态。
+    queue_now: Callable[[dict[str, Any]], bool] | None = field(default=None, repr=False, compare=False)
 
 
 def _is_retired_input_receipt(payload: dict) -> bool:
@@ -343,7 +347,7 @@ def load_or_prepare_gateway_input_request_locked(
             updated_at=time.time(),
         )
         return _commit_fresh_gateway_input(
-            paths, receipt, prepared_request, prepare_request, reserve_first=True,
+            paths, receipt, prepared_request, prepare_request, reserve_first=True, queue_now=request.queue_now,
         ), True
     if _is_retired_input_receipt(report.payload):
         # 旧记录保留原请求 ID，重试不能覆盖原回执或重复执行。
@@ -410,7 +414,7 @@ def _record_input_submission_outcome(request_id: str, outcome: _InputSubmissionO
         progress.effect_outcome = outcome
 
 
-def _commit_fresh_gateway_input(paths, receipt, payload, prepare_request, *, reserve_first=False):
+def _commit_fresh_gateway_input(paths, receipt, payload, prepare_request, *, reserve_first=False, queue_now=None):
     from .inbox_fairness import reserve_gateway_inbox
 
     if reserve_first:
@@ -420,13 +424,21 @@ def _commit_fresh_gateway_input(paths, receipt, payload, prepare_request, *, res
     updated = replace(receipt, prepared_request=dict(prepared),
                       prepared_payload_digest=_prepared_payload_digest(prepared), updated_at=time.time())
     _validate_prepared_request(updated)
+    direct = queue_now is not None and kept_files.is_enabled(paths.root, scope="gateway") and queue_now(updated.prepared_request)
+    # 核对有没有同号请求只读不写，放在拿写权之前；同号的都在外层入口锁里排队，这中间不会再冒出一个。
+    exists = direct and _prepared_request_exists(paths, updated)
     reservation = reserve_gateway_inbox(paths, prepared, source="receipt") if reserve_first else nullcontext()
     with reservation:
-        path = gateway_input_receipt_path(paths, receipt.request_id)
-        document = updated.to_dict()
-        # 原子写入可能在替换目标文件后报错，进入写入后保留未知态，等原回执对账。
-        _record_input_submission_outcome(receipt.request_id, "unknown")
-        write_json_file_atomic(path, document, durability="state")
+        if direct:
+            with kept_files.one_commit(paths.root):
+                # 中途出错整笔退回，等于没有受理；写完以后只剩提交本身，那一步报错才是结果待核实。
+                updated = _queue_prepared_request(paths, updated, create=not exists)
+                _record_input_submission_outcome(receipt.request_id, "unknown")
+        else:
+            # 原子写入可能在替换目标文件后报错，进入写入后保留未知态，等原回执对账。
+            _record_input_submission_outcome(receipt.request_id, "unknown")
+            write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), updated.to_dict(),
+                                   durability="state")
     bind_gateway_http_effect_reference(GatewayHTTPEffectReference("input", receipt.request_id, "gateway_input_reconcile"))
     return updated
 
@@ -533,6 +545,12 @@ def queue_gateway_input_locked(
 ) -> tuple[GatewayInputReceipt, bool]:
     if receipt.state == "consumed":
         return receipt, False
+    create = not _prepared_request_exists(paths, receipt)
+    return _queue_prepared_request(paths, receipt, create=create), create
+
+
+# 函数用途: 把回执记成已排队；还没有排队请求的，和请求同一笔提交。
+def _queue_prepared_request(paths: GatewayPaths, receipt: GatewayInputReceipt, *, create: bool) -> GatewayInputReceipt:
     updated = replace(
         receipt,
         state="queued",
@@ -555,10 +573,11 @@ def queue_gateway_input_locked(
                     raise GatewayLockDeadlineExpired() from exc
                 raise
 
-    created = _materialize_prepared_request_locked(paths, receipt, in_same_commit=write_queued_receipt)
-    if not created:
+    if create:
+        _write_prepared_request(paths, receipt, in_same_commit=write_queued_receipt)
+    else:
         write_queued_receipt()
-    return updated, created
+    return updated
 
 
 # LLM: 请求终态只结算原 request guidance；task guidance 按自己的生命周期对账。邮箱锁必须先于入口锁释放。
@@ -1350,12 +1369,15 @@ def _reconcile_input_receipt_slice(paths, agent, limit, quarantine_after_failure
                 )
             return _settle_receipt_page(
                 paths, agent, page, summary, quarantine_after_failures, should_yield,
+                every_pending=len(page) < min(max(1, int(limit or 1)), 128),
             )
     finally:
         _receipt_page_quarantined.reset(quarantined_token)
 
 
-def _settle_receipt_page(paths, agent, page, summary, quarantine_after_failures, should_yield, *, write_cursor: bool = True, count_quarantined: bool = True):
+# LLM: 游标只为“待结回执多得一页装不下”而存在：一页就装下全部待结回执、又都扫到了，从哪里开始都一样，不必落盘。
+def _settle_receipt_page(paths, agent, page, summary, quarantine_after_failures, should_yield, *, write_cursor: bool = True,
+                         count_quarantined: bool = True, every_pending: bool = False):
     deadline = gateway_cleanup_deadline()
 
     def time_expired():
@@ -1476,7 +1498,7 @@ def _settle_receipt_page(paths, agent, page, summary, quarantine_after_failures,
         raise
     finally:
         _periodic_reconcile_busy_skip.reset(busy_token)
-        if write_cursor and last_path is not None:
+        if write_cursor and last_path is not None and not (every_pending and last_path == page[-1]):
             # 只给原子游标写入一个有界收尾窗口，保留已扫描前缀。
             cursor_budget = (nullcontext() if deadline is None else
                              gateway_request_deadline_scope(STORAGE_LANE_SLICE_MS / 1000, cleanup=True))
@@ -2059,12 +2081,15 @@ def _turn_input_request_ids(paths: GatewayPaths, target_turn_id: str, summary: d
 # that a request finished or permission to overwrite an unrelated old result.
 #   顶层owner与owner_id须另比原receipt，不能因原摘要未含顶层身份就接受队列自行换属。
 # 函数用途: 在入口锁内修复唯一inbox；可选不等原候选读锁，不改变原摘要或canonical校验。
-def _materialize_prepared_request_locked(
-    paths: GatewayPaths,
-    receipt: GatewayInputReceipt,
-    *,
-    in_same_commit: Callable[[], None] | None = None,
-) -> bool:
+def _materialize_prepared_request_locked(paths: GatewayPaths, receipt: GatewayInputReceipt) -> bool:
+    if _prepared_request_exists(paths, receipt):
+        return False
+    _write_prepared_request(paths, receipt)
+    return True
+
+
+# 函数用途: 这条输入的请求已经在排队、处理中或有规范终态就返回 True；内容对不上、只剩展示件时原样报错。
+def _prepared_request_exists(paths: GatewayPaths, receipt: GatewayInputReceipt) -> bool:
     _validate_prepared_request(receipt)
     archive_deadline = _admission_archive_wait_deadline()
     archive_options = {} if archive_deadline is None else {"archive_wait_deadline": archive_deadline}
@@ -2084,7 +2109,7 @@ def _materialize_prepared_request_locked(
         require_standalone_request(report.payload)
         if not _prepared_input_matches(receipt, report.payload):
             raise ValueError("gateway client message id was reused with different input")
-        return False
+        return True
     orphan_projections = (
         paths.done / f"{receipt.request_id}.json",
         paths.failed / f"{receipt.request_id}.json",
@@ -2097,6 +2122,13 @@ def _materialize_prepared_request_locked(
         raise DataCorruptionError(
             "gateway terminal projection exists without canonical authority"
         )
+    return False
+
+
+# 函数用途: 写下排队请求；给了 in_same_commit 就和它同一笔提交。调用方已核对过没有同号请求。
+def _write_prepared_request(
+    paths: GatewayPaths, receipt: GatewayInputReceipt, *, in_same_commit: Callable[[], None] | None = None,
+) -> None:
     target = paths.inbox / f"{receipt.request_id}.json"
     with kept_files.one_commit(paths.root):
         write_json_file_atomic(target, receipt.prepared_request, durability="state")
@@ -2109,8 +2141,7 @@ def _materialize_prepared_request_locked(
         track_gateway_inbox_requeue(paths, receipt.prepared_request)
     from ..observability.concurrency_metrics import gateway_request_enqueued
 
-    gateway_request_enqueued()
-    return True
+    kept_files.after_commit(paths.root, gateway_request_enqueued)
 
 
 # LLM: 原摘要/协议不换版；原宿主metadata断言若存在必须与顶层typed owner一致，旧无断言仍按原完整摘要验证，不补默认身份。
@@ -2377,10 +2408,13 @@ def _reconcile_receipt_paths(paths: GatewayPaths, *, limit: int) -> tuple[Path, 
     cursor_path = receipt_dir / "state" / "reconcile_cursor.json"
     deadline = gateway_cleanup_deadline()
     check_io_deadline(deadline)
-    report = read_json_snapshot(cursor_path, context="gateway.input_reconcile_cursor.read", deadline=deadline)
-    check_io_deadline(deadline)
-    _raise_for_input_read_report(report, "gateway input reconcile cursor is unreadable")
-    previous = report.payload.get("last_name", "")
+    previous = ""
+    # 只有待结回执多得一页装不下时才写过这个游标
+    if step_looks.entry(cursor_path) is not None:
+        report = read_json_snapshot(cursor_path, context="gateway.input_reconcile_cursor.read", deadline=deadline)
+        check_io_deadline(deadline)
+        _raise_for_input_read_report(report, "gateway input reconcile cursor is unreadable")
+        previous = report.payload.get("last_name", "")
     if (not isinstance(previous, str) or previous and
             ("/" in previous or "\\" in previous or not previous.endswith(".json"))):
         raise _receipt_corruption("gateway input reconcile cursor has an invalid last_name",

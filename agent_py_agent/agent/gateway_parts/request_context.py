@@ -731,6 +731,8 @@ class GatewayConversationLoadRequest:
     on_thread_loaded: Callable[[object], None] | None = None
     defer_compact: bool = False
     allow_history_defer: bool = field(default=False, kw_only=True)
+    # 马上去拿会话车道的调用方：拿到就随用户消息登记这次发言，要等才先登记。
+    defer_activity: bool = field(default=False, kw_only=True)
 
 
 # LLM: 压缩开始先按捕获代次CAS把数值遥测存入准确线程，再发布事件；该数据只用于展示，不是历史、计费或压缩权威。
@@ -1699,7 +1701,8 @@ def revalidated_request_workspace(agent, request: dict, *, thread=None):
     )
 
 
-# LLM: 与控制入口共用workspace_scope；真实用户request在等待车道前记活动，同request重复加载不增代，后台原文不走此入口。
+# LLM: 与控制入口共用workspace_scope；真实用户request在等待车道前记活动（不用等的随用户消息一起记），同request重复加载不增代，
+#   后台原文不走此入口。
 # 函数用途: 校验普通请求的执行目录并读取或绑定 canonical 会话线程。
 def _load_gateway_thread(
     inputs: GatewayConversationLoadRequest,
@@ -1735,7 +1738,7 @@ def _load_gateway_thread(
             validate["validate"](thread)
         thread = store.threads.adopt_verbose_default(thread, initial_verbose_settings(
             getattr(inputs.agent, "config", None), inputs.request, channel=str(spec.get("channel") or "")), **validate)
-        if inputs.request_id:
+        if inputs.request_id and (validate or not inputs.defer_activity):
             thread = store.threads.record_user_activity(thread.thread_id, request_id=inputs.request_id, **validate)
         return thread, None
     try:
@@ -1760,7 +1763,7 @@ def _load_gateway_thread(
             },
             **validate_existing,
         )
-        if inputs.request_id:
+        if inputs.request_id and (validate or not inputs.defer_activity):
             thread = store.threads.record_user_activity(thread.thread_id, request_id=inputs.request_id, **validate)
     except GatewayWorkspaceScopeError:
         raise

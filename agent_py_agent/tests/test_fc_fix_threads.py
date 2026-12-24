@@ -65,6 +65,35 @@ def test_activity_is_stored_once_before_return_and_also_during_active_turn(tmp_p
         exit_thread_turn_lane(store, thread.thread_id)
 
 
+def test_activity_and_message_are_one_change_of_the_thread(tmp_path):
+    """车道一次就拿到的问题：发言登记和用户消息同一笔写进会话记录；已经单独登记过的同一个请求不再算一次。"""
+    from agent_py_agent.agent.conversation import ConversationStore
+    from agent_py_agent.agent.user_space.home_layout import home_paths
+
+    home = home_paths(tmp_path)
+    store = ConversationStore(home.owner_home_dir / "conversations")
+    thread = store.threads.create(owner_id="local/main", title="同一会话")
+    path = store.storage.thread_path(thread.thread_id)
+
+    def ask(request_id):
+        before = kept_files.stat_file(path).revision
+        message = store.messages.append({
+            "thread_id": thread.thread_id, "role": "user", "content": f"问题 {request_id}",
+            "metadata": {"conversation_request_id": request_id}, "user_activity_request_id": request_id,
+        })
+        row = store.threads.require(thread.thread_id)
+        assert row.last_user_message_id == message.message_id
+        assert row.metadata["last_user_activity_request_id"] == request_id
+        assert row.metadata["last_user_activity_at"] <= row.updated_at
+        return row.metadata["user_activity_generation"], kept_files.stat_file(path).revision - before
+
+    assert ask("one") == (1, 1)
+    store.threads.record_user_activity(thread.thread_id, request_id="two")
+    assert ask("two") == (2, 1)
+    store.messages.append({"thread_id": thread.thread_id, "role": "assistant", "content": "回答"})
+    assert store.threads.require(thread.thread_id).metadata["user_activity_generation"] == 2
+
+
 def test_database_only_direct_and_workspace_conversations_are_found_without_new_dirs(tmp_path):
     from agent_py_agent.agent.user_space.home_layout import home_paths
     from agent_py_agent.agent.user_space.storage_lanes import owner_conversation_roots

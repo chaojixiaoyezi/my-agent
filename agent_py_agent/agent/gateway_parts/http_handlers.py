@@ -160,6 +160,7 @@ from .daemon_control import (
     write_targeted_gateway_stop_request,
 )
 from .event_points import prompt_queued
+from .execution_control import resolve_execution_control
 from .execution_target import GatewayExecutionTarget, execution_target_payload
 from .http_input_receipt import gateway_http_input_status_payload, gateway_http_workspace_projection
 from .http_lanes import HTTP_STATUS_LANE_DEADLINE_SECONDS, http_enqueued_at, lane_queue_ms
@@ -2028,6 +2029,18 @@ def _handle_idempotent_ordinary_ask(
             )
         return _prepare_http_gateway_input(server, scope, prepared)
 
+    def is_delegated(prepared) -> bool:
+        return (prepared.get(IM_DISPATCH_KEY) or {}).get("mode") == "delegated"
+
+    def joins_no_turn(prepared) -> bool:
+        if not allow_active_turn or active_server is None or is_delegated(prepared):
+            return True
+        try:
+            return not _active_turn_can_take(active_server, body=routed_body, user_id=user_id, channel=channel,
+                                             resolved_owner=frozen_request_owner(prepared))
+        except (DataCorruptionError, OSError, ValueError, sqlite3.Error):  # keep: 看不清有没有进行中的回合，先存下回执，再按原路判断并报错
+            return False
+
     try:
         with (
             track_gateway_input_submission(request_id) as submission,
@@ -2044,13 +2057,16 @@ def _handle_idempotent_ordinary_ask(
                 guidance_dedupe_key=guidance_key,
                 prepared_request=prepared_request,
                 prepare_request=prepare,
+                queue_now=joins_no_turn,
             )
             if registered is not None:
                 owner = managed_portal.managed_ingress_owner(receipt.prepared_request)
                 if owner is None or owner.owner_id != registered.user_id:
                     raise HostAPIError("IDEMPOTENCY_CONFLICT", 409, message="原消息归属不同，请更换消息编号。")
-            delegated = (receipt.prepared_request.get(IM_DISPATCH_KEY) or {}).get("mode") == "delegated"
-            if created and receipt.state == "pending" and allow_active_turn and not delegated and active_server is not None:
+            delegated = is_delegated(receipt.prepared_request)
+            if created and receipt.state == "queued":
+                pass  # 首次受理时已经和请求一笔提交
+            elif created and receipt.state == "pending" and allow_active_turn and not delegated and active_server is not None:
                 active_turn = _route_ask_to_active_turn(
                     active_server,
                     body=routed_body,
@@ -2266,22 +2282,34 @@ def _route_ask_to_active_turn(
         return None
     if "workspace" in body and prepared_request is None:
         return None
-    metadata = body.get("metadata")
-    metadata = dict(metadata) if isinstance(metadata, dict) else {}
     return steer_active_conversation_if_running(
         agent,
         server.paths,
         message=goal,
         prepared_request=prepared_request,
-        scope=GatewayControlScope(
-            user_id=user_id,
-            channel=channel,
-            conversation_id=_http_conversation_id(body),
-            metadata=metadata,
-            resolved_owner=resolved_owner,
-            input_media=tuple(body.get("input_media") or ()),
-        ),
+        scope=_active_turn_scope(body, user_id=user_id, channel=channel, resolved_owner=resolved_owner),
     )
+
+
+def _active_turn_scope(body: dict, *, user_id: str, channel: str, resolved_owner) -> GatewayControlScope:
+    metadata = body.get("metadata")
+    return GatewayControlScope(
+        user_id=user_id,
+        channel=channel,
+        conversation_id=_http_conversation_id(body),
+        metadata=dict(metadata) if isinstance(metadata, dict) else {},
+        resolved_owner=resolved_owner,
+        input_media=tuple(body.get("input_media") or ()),
+    )
+
+
+# 函数用途: 只读查看这段会话现在有没有进行中的回合可以接新话。
+def _active_turn_can_take(server, *, body: dict, user_id: str, channel: str, resolved_owner) -> bool:
+    if getattr(server, "agent", None) is None:  # absent: 没有挂代理的网关接不了话，只能排队
+        return False
+    target, active = resolve_execution_control(
+        server.agent, server.paths, _active_turn_scope(body, user_id=user_id, channel=channel, resolved_owner=resolved_owner))
+    return target is not None and active is not None
 
 
 def _authenticated_control_capacity(handler, *, enabled=True):

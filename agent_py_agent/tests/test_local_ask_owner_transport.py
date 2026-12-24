@@ -170,9 +170,10 @@ def test_local_submit_freezes_only_authenticated_owner(
         assert again[0] == result[0] and len(seen) == 1
 
 
-@pytest.mark.parametrize("intent", ["queue", "auto"])
+# 有进行中的回合时，auto 走原来的活动回合入口；没有进行中的回合或者明确排队时，直接排队，不进那个入口。
+@pytest.mark.parametrize("intent, running, routed", [("queue", True, False), ("auto", True, True), ("auto", False, False)])
 def test_delivery_intent_controls_active_route_through_existing_host_leaf(
-    tmp_path, monkeypatch, intent
+    tmp_path, monkeypatch, intent, running, routed
 ):
     from agent_py_agent.agent.gateway_parts import http_handlers
     from agent_py_agent.tests.test_gateway_c_http_wait import request
@@ -184,6 +185,8 @@ def test_delivery_intent_controls_active_route_through_existing_host_leaf(
             "_route_ask_to_active_turn",
             lambda *a, **kw: called.append(kw["resolved_owner"]) or None,
         )
+        if running:
+            monkeypatch.setattr(http_handlers, "_active_turn_can_take", lambda *a, **kw: True)
         code, body = request(
             server,
             "POST",
@@ -197,7 +200,7 @@ def test_delivery_intent_controls_active_route_through_existing_host_leaf(
             headers={"X-User-Id": "local-agent", "X-Channel": "chat"},
         )
         assert code == 202 and body["input_state"] == "queued"
-        assert called == ([] if intent == "queue" else [OwnerIdentity.local_main()])
+        assert called == ([OwnerIdentity.local_main()] if routed else [])
 
 
 @pytest.mark.parametrize("intent", [None, False, [], {}, "", "future"])

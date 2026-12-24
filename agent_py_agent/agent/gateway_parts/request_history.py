@@ -946,6 +946,8 @@ def append_gateway_conversation_message(
                     "channel": gateway_request_channel(request) or thread_channel(store, conversation.thread_id),
                     "channel_message_id": channel_message_id,
                     "metadata": entry_metadata,
+                    # 车道一次就拿到的问题，到这里才和用户消息一起登记这次发言；等车道时已经登记过的不会再算一次。
+                    "user_activity_request_id": request_id if role == "user" else "",
                 }
                 # 必须在退出 ledger.connection() 释放 SQLite 写锁之后再执行 transcript 落盘 I/O；
                 # owner runtime.db 模式下由 after_append_in_tx 在消息去重同一个事务内一并登记网关历史。

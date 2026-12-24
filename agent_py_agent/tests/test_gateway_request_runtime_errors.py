@@ -1137,6 +1137,35 @@ def test_terminal_commit_releases_exact_foreground_recovery_claim(tmp_path, monk
     assert current["claim_id"] == later["claim_id"] and current["status"] == "running"
 
 
+@pytest.mark.parametrize("busy", [False, True])
+def test_only_a_lane_that_must_be_waited_for_marks_the_user_active_at_once(tmp_path, monkeypatch, busy):
+    """车道空着就随用户消息一起登记；别人占着要等，先登记一次，让正在做的闲置压缩让位。"""
+    from agent_py_agent.agent.conversation.run_claim import ConversationLaneDeferred
+
+    agent, _paths, thread_id, request_id, path, _writer = _recoverable_claim_fixture(tmp_path)
+    store = agent.conversation_store
+    recorded = []
+    original = store.threads.record_user_activity
+    monkeypatch.setattr(store.threads, "record_user_activity",
+                        lambda *args, **options: (recorded.append(options["request_id"]), original(*args, **options))[1])
+    if busy:
+        assert store.claims.acquire({"thread_id": thread_id, "task_id": "background:holder", "reason": "test"})
+    monkeypatch.setattr(request_binding, "GATEWAY_CLAIM_WAIT_SECONDS", 0.6)
+    context = request_context.GatewayAskRunContext(agent, read_json_file(path), path, path.with_suffix(".response"),
+                                                   request_id, None)
+    if busy:
+        with (pytest.raises(ConversationLaneDeferred),
+              request_binding.gateway_conversation_execution_lane(context, thread_id)):
+            pass
+    else:
+        with request_binding.gateway_conversation_execution_lane(context, thread_id) as claim:
+            assert claim
+    metadata = store.threads.require(thread_id).metadata
+    assert recorded == ([request_id] if busy else [])
+    assert metadata.get("last_user_activity_request_id") == (request_id if busy else None)
+    assert metadata.get("user_activity_generation", 0) == int(busy)
+
+
 def test_recovery_claim_cleanup_failure_is_repaired_without_reexecuting(tmp_path, monkeypatch):
     agent, paths, thread_id, request_id, path, _writer = _recoverable_claim_fixture(tmp_path)
     store = agent.conversation_store
