@@ -637,7 +637,7 @@ class WakeStore:
                 path = self.storage.wake_signal_path(signal)
                 ref = kept.active_ref(path)
                 if ref is not None:
-                    with kept.transaction(ref.root, scope="user", durable=True):
+                    with kept.transaction(ref.root, scope="user", durable=True, wait_ms=None if blocking else 0):
                         register_task_locator(self.storage, signal, blocking=blocking)
                         with changing(path):
                             if not blocking:
