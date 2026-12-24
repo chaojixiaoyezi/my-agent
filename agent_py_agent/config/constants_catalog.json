@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2208,
+  "count": 2212,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -602,6 +602,22 @@
       "unit": "个",
       "category": "上限预算",
       "description": "每个 owner 最多留这么多个分词身份（按最近观测保留），文件永远很小。"
+    },
+    {
+      "name": "_REFRESH_SECONDS",
+      "file": "agent_py_agent/agent/agent_core/model/context_calibration_carry.py",
+      "value": 86400,
+      "unit": "秒",
+      "category": "其它",
+      "description": "measured: 32 个名额要用 33 个不同的模型才会满，平时用到的是一两个；一天写一次就够分出先后"
+    },
+    {
+      "name": "_SAME_PERCENT",
+      "file": "agent_py_agent/agent/agent_core/model/context_calibration_carry.py",
+      "value": 1.0,
+      "unit": "%",
+      "category": "比例阈值",
+      "description": "measured: 12-24 的账单里每句话都为它单独写一次库，5 次文件操作；1% 在 20 万的窗口里是两千，折算只到个位百分比"
     },
     {
       "name": "COMPACT_CONTINUATION_FIT_PERCENT",
@@ -4116,6 +4132,14 @@
       "description": "部署后等待旧运行时自然退出的最长秒数；未排空时保持旧布局。"
     },
     {
+      "name": "_KNOWN_KINDS_COUNT",
+      "file": "agent_py_agent/agent/common/settled_files.py",
+      "value": 64,
+      "unit": "个",
+      "category": "其它",
+      "description": "measured: 12-24 逐条账单里一句话单独问到的名字，最多的一个文件夹是 11 个；每句话一个的记录名会一直多出来，记满就从头记"
+    },
+    {
       "name": "_SETTLED_ENTRIES_COUNT",
       "file": "agent_py_agent/agent/common/settled_files.py",
       "value": 16384,
@@ -6330,6 +6354,14 @@
       "unit": "天",
       "category": "其它",
       "description": "终态会话任务正文默认保留三十天；任务身份和去重证明永久沿原记录保存。"
+    },
+    {
+      "name": "_KEPT_EMPTY_RECHECK_SECONDS",
+      "file": "agent_py_agent/agent/conversation/session_tasks.py",
+      "value": 1800.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "measured: 12-24 逐条账单里，每个在线的人每分钟为它查一遍，一遍 95–139 次文件调用；有过任务的人是每 5 秒一遍"
     },
     {
       "name": "_LEDGER_GC_RETENTION_SECONDS",
@@ -16068,6 +16100,14 @@
       "description": "原名之外，最多登记八个独立新暂名；这是每项的持久重试上限。"
     },
     {
+      "name": "OWNER_STORAGE_REVISIT_SECONDS",
+      "file": "agent_py_agent/agent/user_space/storage_lane_proof.py",
+      "value": 3600,
+      "unit": "秒",
+      "category": "其它",
+      "description": "measured: 12-23 的逐次账单里旧数据整理看一遍约 200 次文件调用，12-24 的账单里升级检查看一遍 225 次；晚一小时没有差别"
+    },
+    {
       "name": "_STORAGE_LANE_AUDIT_SECONDS",
       "file": "agent_py_agent/agent/user_space/storage_lane_proof.py",
       "value": 86400,
@@ -17450,14 +17490,6 @@
       "unit": "秒",
       "category": "上限预算",
       "description": "单进程 owner 维护每拍最多使用的单调时钟秒数。"
-    },
-    {
-      "name": "_OWNER_STORAGE_REVISIT_SECONDS",
-      "file": "agent_py_agent/cli/gateway_loops.py",
-      "value": 3600,
-      "unit": "秒",
-      "category": "其它",
-      "description": "measured: 12-23 的逐次账单里，看一遍约 200 次文件调用；旧数据按天归档，晚一小时没有差别"
     },
     {
       "name": "_OWNER_SYNC_SLICE_COUNT",

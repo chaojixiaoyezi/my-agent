@@ -19,6 +19,12 @@ from ...common.json_io import (
 SCHEMA = "owner_context_calibration.v1"
 # 每个 owner 最多留这么多个分词身份（按最近观测保留），文件永远很小。
 _MAX_ENTRY_COUNT = 32
+# 比值相差不到这么多就算没变。
+# measured: 12-24 的账单里每句话都为它单独写一次库，5 次文件操作；1% 在 20 万的窗口里是两千，折算只到个位百分比
+_SAME_PERCENT = 1.0
+# 比值没变也隔这么久重写一次观测时刻，名额满时才知道谁最久没用。
+# measured: 32 个名额要用 33 个不同的模型才会满，平时用到的是一两个；一天写一次就够分出先后
+_REFRESH_SECONDS = 86400
 # 本地估算低于这个量的调用不更新比值：问候、表达轮这类小请求的比值受固定开销影响大，会把大上下文的折算带偏。
 MIN_CARRY_RAW_TOKENS = 4096
 
@@ -61,12 +67,24 @@ def record_owner_ratio(agent: object, key: str, raw_tokens: int, provider_tokens
             payload = read_json_object_report(path, context="context_calibration_carry.write").payload
             entries = payload.get("entries") if payload.get("schema") == SCHEMA else None
             kept = {k: v for k, v in (entries or {}).items() if isinstance(k, str) and _valid_entry(v)}
+            if _says_the_same(kept.get(key), entry):
+                return True
             kept[key] = entry
             newest = sorted(kept.items(), key=lambda item: float(item[1]["observed_at"]), reverse=True)[:_MAX_ENTRY_COUNT]
             write_json_file_atomic_unlocked(path, {"schema": SCHEMA, "entries": dict(newest)})
     except (OSError, RuntimeError, TypeError, ValueError, sqlite3.Error):  # keep: calibration carry is advisory telemetry and must not fail model turn
         return False
     return True
+
+
+# LLM: 比值只拿来按保守比例折算新会话第一次调用的估算，差这么一点折出来的数看不出差别；观测时刻决定名额满时先淘汰谁，隔一天刷新一次。
+# 函数用途: 已经记着的比值和这次的是不是一回事，是就不必每句话都写一遍。
+def _says_the_same(known: dict[str, object] | None, entry: dict[str, object]) -> bool:
+    if known is None or entry["observed_at"] - float(known.get("observed_at") or 0.0) >= _REFRESH_SECONDS:
+        return False
+    before = known["provider_input_tokens"] * entry["raw_estimated_tokens"]
+    now = entry["provider_input_tokens"] * known["raw_estimated_tokens"]
+    return abs(now - before) <= before * _SAME_PERCENT / 100
 
 
 # 函数用途: 校验一条缓存记录，两个 token 数都必须是正整数（布尔不算），不合格返回空字典。
