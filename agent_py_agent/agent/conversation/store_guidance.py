@@ -10,7 +10,6 @@ from typing import Any
 
 from ..common.json_io import check_io_deadline
 from ..gateway_parts.io import (
-    locked_file_transition,
     read_json_file_report,
     write_json_file_atomic,
 )
@@ -118,9 +117,9 @@ class GuidanceStore:
     # LLM: GuidanceStore：内部无幂等入队会追加 JSONL；有稳定入口身份的外部消息必须调用 append_once，联测 Gateway 入口。
     #   落盘走私有追加（0600/0700），已有 0644 队列下次写入即收紧；内容逐字节不变。
     # 函数用途: 追加一条不带重试语义的内部补充消息。
-    def append(self, request: dict[str, Any]) -> GuidanceEntry:
+    def append(self, request: dict[str, Any], *, blocking: bool = True, deadline: float | None = None) -> GuidanceEntry:
         entry = _guidance_entry_from_request(request)
-        self.ledger.ensure_queue_entry(entry)
+        self.ledger.ensure_queue_entry(entry, blocking=blocking, deadline=deadline)
         return entry
 
     # LLM: GuidanceStore：回执锁内先写权威回执再修队列及索引；同键异文报错，重试必须返回原消息身份。
@@ -142,6 +141,7 @@ class GuidanceStore:
             raise ValueError("guidance dedupe_key is required")
         digest = _guidance_input_digest(request)
         receipt_path = self.storage.guidance_dedupe_path(key)
+        self.ledger.pending_index().ensure_db_active(blocking=blocking, deadline=deadline)
         check_io_deadline(deadline)
         with self.ledger.receipt_guard(receipt_path, blocking=blocking):
             check_io_deadline(deadline)
@@ -176,8 +176,6 @@ class GuidanceStore:
             )
             check_io_deadline(deadline)
             self.ledger.write_receipt(receipt_path, receipt.to_dict(), writer=write_json_file_atomic, **options)
-            self.ledger.repair_projections(receipt, **options)
-            check_io_deadline(deadline)
             return entry
 
     # LLM: GuidanceStore：回执锁内读取并修投影；缺失不代表已消费，坏账显式失败，Gateway 超时对账使用此入口。

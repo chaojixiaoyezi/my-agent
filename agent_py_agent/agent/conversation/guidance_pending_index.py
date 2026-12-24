@@ -10,6 +10,7 @@ import os
 import sqlite3
 import stat
 import threading
+import time
 import uuid
 from contextlib import closing, contextmanager
 from dataclasses import replace
@@ -69,6 +70,15 @@ class GuidanceIndexIncomplete(DataCorruptionError):
 
 # LLM: 仅复用私有日志字节协议，不使用观察业务的ack/pending/迁移入口；独立路径、表与原锁序。
 # 类用途: 管理插话的可丢弃定位投影和不可丢弃退休日志。
+def guidance_write_wait_ms(blocking: bool, deadline: float | None) -> int | None:
+    if deadline is None:
+        return None if blocking else 0
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise BlockingIOError("local IO resource budget expired")
+    return int(remaining * 1000) if blocking else 0
+
+
 class GuidancePendingIndex(ObservationIndex):
     # LLM: 构造不产生IO；ledger提供原回执锁内的规范读取和迁移。
     # 函数用途: 绑定唯一插话存储上下文。
@@ -145,14 +155,14 @@ class GuidancePendingIndex(ObservationIndex):
                 errors.append(err)
         return entries, errors
 
-    def ensure_db_active(self, *, wait_ms=None) -> tuple[Path, str] | None:
+    def ensure_db_active(self, *, blocking=True, deadline=None) -> tuple[Path, str] | None:
         if self._db_scope is None:
             return None
-        if self._adopt_guidance(wait_ms=wait_ms)[0]:
+        if self._adopt_guidance(blocking=blocking, deadline=deadline)[0]:
             return self._db_scope
         return None
 
-    def _switch_json_families(self, owner_root: Path, conv_scope: str) -> None:
+    def _switch_json_families(self, owner_root: Path, conv_scope: str, *, blocking, deadline) -> None:
         names = (
             (
                 "user_guidance_dedupe",
@@ -170,10 +180,12 @@ class GuidancePendingIndex(ObservationIndex):
                 "user_ws_guidance_ack_batch",
             )
         )
-        for name in names:
-            fam = FAMILIES[name]
-            if f"user:{owner_root}:{name}" not in kept_files._ENABLED_FAMILIES:
-                kept_files.switch_family(owner_root, fam)
+        missing = [name for name in names if not kept_files.is_name_marked(owner_root, name)]
+        if missing:
+            with kept_files.transaction(owner_root, scope="user", durable=True,
+                                        wait_ms=guidance_write_wait_ms(blocking, deadline)):
+                for name in missing:
+                    kept_files.switch_family(owner_root, FAMILIES[name])
 
     def _collect_legacy_delivered_pairs(self, older):
         pairs: list[tuple[str, float]] = []
@@ -404,7 +416,7 @@ class GuidancePendingIndex(ObservationIndex):
              receipt.status, json.dumps(entry.to_dict(), ensure_ascii=False, sort_keys=True), entry.created_at),
         )
 
-    def _adopt_guidance(self, *, wait_ms=None):
+    def _adopt_guidance(self, *, blocking=True, deadline=None):
         owner_root, conv_scope = self._db_scope
         marker = guidance_table_marker(conv_scope)
         imported = 0
@@ -412,7 +424,7 @@ class GuidancePendingIndex(ObservationIndex):
 
         def found():
             nonlocal prepared
-            self._switch_json_families(owner_root, conv_scope)
+            self._switch_json_families(owner_root, conv_scope, blocking=blocking, deadline=deadline)
             sources = _ConversationOlderFiles()
             retired, errors = self._collect_legacy_delivered_pairs(sources)
             entries = self._read_legacy_queues(self._collect_legacy_queue_files(), sources, errors)
@@ -453,7 +465,7 @@ class GuidancePendingIndex(ObservationIndex):
                 older.afterwards(incomplete)
 
         active = kept_files.adopt_tables(owner_root, marker, found=found, install=install, scope="user",
-                                         for_write=True, wait_ms=wait_ms)
+                                         for_write=True, wait_ms=guidance_write_wait_ms(blocking, deadline))
         return active, imported
 
     def _dirty_dir_is_empty(self) -> bool:
@@ -785,12 +797,13 @@ class GuidancePendingIndex(ObservationIndex):
     # 函数用途: 从已提交规范回执维护目标/状态/次序投影。
     def publish(self, receipt, *, blocking=True, deadline=None):
         check_io_deadline(deadline)
-        db_scope = self.ensure_db_active()
+        db_scope = self.ensure_db_active(blocking=blocking, deadline=deadline)
         if db_scope is not None:
             owner_root, conv_scope = db_scope
             entry = receipt.entry
             marker = guidance_table_marker(conv_scope)
-            with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
+            with kept_files.transaction(owner_root, scope="user", durable=True,
+                                        wait_ms=guidance_write_wait_ms(blocking, deadline)) as conn:
                 row = conn.execute(
                     "SELECT target_type, target_id, status FROM conversation_guidance_entries "
                     "WHERE conv_scope=? AND guidance_id=?",
@@ -938,11 +951,12 @@ class GuidancePendingIndex(ObservationIndex):
     # 函数用途: 在原队列中幂等追加一条规范entry。
     def ensure_queue_entry(self, entry, *, blocking=True, deadline=None):
         check_io_deadline(deadline)
-        db_scope = self.ensure_db_active()
+        db_scope = self.ensure_db_active(blocking=blocking, deadline=deadline)
         if db_scope is not None:
             owner_root, conv_scope = db_scope
             marker = guidance_table_marker(conv_scope)
-            with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
+            with kept_files.transaction(owner_root, scope="user", durable=True,
+                                        wait_ms=guidance_write_wait_ms(blocking, deadline)) as conn:
                 existing_row = conn.execute(
                     "SELECT target_type, target_id, entry_json FROM conversation_guidance_entries "
                     "WHERE conv_scope=? AND guidance_id=?",
@@ -987,7 +1001,6 @@ class GuidancePendingIndex(ObservationIndex):
                 )
                 kept_files._bump_family_changes_in_tx(conn, marker)
             note_conv_db_mutation(owner_root, conv_scope)
-            check_io_deadline(deadline)
             return
         path = self.storage.guidance_path(entry.target_type, entry.target_id)
         ensure_private_dir(path.parent)

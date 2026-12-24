@@ -261,3 +261,31 @@ def test_old_prepared_segment_restores_before_importing_active_tail(tmp_path):
             assert [e.observation_id for e in events] == ["one", "two"] and not errors
         finally:
             kept_files.close_connections(owner, scope="user")
+
+def test_guidance_nonblocking_and_absolute_budget_reach_outer_writes(tmp_path, monkeypatch):
+    owner = tmp_path / "home/owners/local/alice"
+    store = ConversationStore(owner / "conversations", initialize=False)
+    db_path = kept_files.db_path_for_root(owner, "user")
+    transaction = kept_files.transaction
+    captured = []
+
+    @contextmanager
+    def observe(root, *, scope="gateway", durable=True, wait_ms=None):
+        if root == owner and scope == "user" and kept_files.open_transaction(db_path) is None:
+            captured.append(wait_ms)
+        with transaction(root, scope=scope, durable=durable, wait_ms=wait_ms) as conn:
+            yield conn
+
+    monkeypatch.setattr(kept_files, "transaction", observe)
+    with kept_files.writable_process_scope():
+        try:
+            req = {"target_type": "thread", "target_id": "t", "message": "hello"}
+            entry = store.guidance.append_once(req, dedupe_key="first", blocking=False)
+            assert entry.message == "hello" and captured and set(captured) == {0}
+            captured.clear()
+            with monkeypatch.context() as patch:
+                patch.setattr(time, "monotonic", lambda: 1.)
+                store.guidance.append(req, deadline=1.25)
+            assert captured == [250]
+        finally:
+            kept_files.close_connections(owner, scope="user")

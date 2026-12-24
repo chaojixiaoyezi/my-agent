@@ -15,13 +15,12 @@ from ..gateway_parts.io import (
     write_json_file_atomic,
 )
 from ..runtime_errors import DataCorruptionError
-from .guidance_pending_index import GuidancePendingIndex
+from .guidance_pending_index import GuidancePendingIndex, guidance_write_wait_ms
 from .models import GuidanceEntry
 from .observation_index import (
     guidance_table_marker,
     is_conv_table_marked,
     note_conv_db_mutation,
-    observations_table_marker,
     query_conv_turn_flags,
     resolve_conv_db_scope,
 )
@@ -118,12 +117,12 @@ class GuidanceLedger:
         ref = kept.active_ref(path)
         if ref is not None and (writer is None or writer is write_json_file_atomic):
             check_io_deadline(deadline)
-            self._pending.ensure_db_active()
-            with kept.transaction(ref.root, scope="user", durable=True):
+            self._pending.ensure_db_active(blocking=blocking, deadline=deadline)
+            with kept.transaction(ref.root, scope="user", durable=True,
+                                  wait_ms=guidance_write_wait_ms(blocking, deadline)):
                 write_json_file_atomic(path, payload, **options)
                 self.repair_projections(GuidanceOnceReceipt.from_dict(payload), **options)
             note_storage_guidance_mutation(self.storage)
-            check_io_deadline(deadline)
             return
         marker = self._pending.dirty_path(path)
         check_io_deadline(deadline)
