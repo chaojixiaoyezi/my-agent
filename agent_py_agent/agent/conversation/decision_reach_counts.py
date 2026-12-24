@@ -41,8 +41,9 @@ COVERED_POINTS = ("planning", "delivery_quality", "action_candidate", "external_
                   "skill_tool", "subagent_model")
 # 点位的适用范围说明（宿主事实，不是原因码）：诊断里带出，审计与菜单照原样显示，免得把“这里本来就不判断”看成没接线。
 _POINT_NOTES = {"model_selection": "只在经 Gateway 的对话里判断，本机直连 TUI 不判断"}
-# 决策触达计数每 60 秒刷一次盘：控制写放大。
-_FLUSH_SECONDS = 60.0
+# 决策触达计数最多每 15 分钟合并一次；查看时会加上内存里还没写的，正常停机也补写，只有突然断电会少最近一段的诊断次数。
+# measured: 12-24 连问 20 句的精确账单里合并一次约 330 次文件调用，60 秒一次等于平均每句多 55 次。
+_FLUSH_SECONDS = 900.0
 # 决策触达计数保留 7 天（秒）：过期清理。
 _RETAIN_SECONDS = 7 * 86400
 # 一小时折合 3600 秒：决策触达按小时桶计数的时间步长。
