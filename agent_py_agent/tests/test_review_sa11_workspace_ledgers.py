@@ -15,8 +15,16 @@ import pytest
 from agent_py_agent.agent.conversation import store_wake_publication as publication
 from agent_py_agent.agent.conversation.models import WakeSignal
 from agent_py_agent.agent.conversation.store_layout import ConversationStorage
-from agent_py_agent.agent.user_space import directory_paging
+from agent_py_agent.agent.user_space import directory_paging, kept_files
 from agent_py_agent.agent.user_space import wake_ledger_pack as pack
+
+KEPT_VIEW = False
+
+
+@pytest.fixture(autouse=True)
+def _legacy_loose_ledgers():
+    with kept_files.writable_process_scope(False):
+        yield
 
 OWNER_LAYOUTS = ("local/main", "providers/feishu/users/ou_synthetic_562")
 WORKSPACES = ("workspace", "runtime", "workspaces")

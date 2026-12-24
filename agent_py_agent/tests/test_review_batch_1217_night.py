@@ -14,7 +14,16 @@ from agent_py_agent.agent.gateway_parts.io import try_existing_file_transition_a
 from agent_py_agent.agent.memory_archive.models import RawMemoryEvent
 from agent_py_agent.agent.memory_archive.storage import append_raw_event
 from agent_py_agent.agent.user_space import daily_archive_locks as archive
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.directory_paging import directory_page
+
+KEPT_VIEW = False
+
+
+@pytest.fixture(autouse=True)
+def _legacy_loose_archive_locks():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 @pytest.mark.skipif(os.name != "posix", reason="daily sidecar maintenance is POSIX-only")

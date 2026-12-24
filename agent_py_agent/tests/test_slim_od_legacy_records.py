@@ -12,8 +12,17 @@ from agent_py_agent.agent.gateway_parts.input_delivery_service import (
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
 from agent_py_agent.agent.tooling.process_session_store import ProcessSessionStore
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 from agent_py_agent.tests.test_process_session_store import _running
+
+KEPT_VIEW = False
+
+
+@pytest.fixture(autouse=True)
+def _legacy_loose_records():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 @pytest.mark.parametrize("kind", ("observations", "guidance"))

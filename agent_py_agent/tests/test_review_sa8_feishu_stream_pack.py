@@ -17,6 +17,8 @@ from pathlib import Path
 
 import pytest
 
+KEPT_VIEW = False
+
 from agent_py_agent.agent.gateway_parts import owner_retention
 from agent_py_agent.agent.gateway_parts import runtime_file_retention as seg
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root

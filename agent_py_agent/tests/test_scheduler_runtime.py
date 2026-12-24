@@ -140,6 +140,7 @@ def test_scheduled_delivery_retry_uses_frozen_reply_without_second_model_turn(
 
     elapsed = [0.0]
     monkeypatch.setattr(wake_attempt_tracking, 'time', SimpleNamespace(monotonic=lambda: elapsed[0]))
+    monkeypatch.setattr(wake_attempt_tracking, '_EXPLICIT_BACKGROUND_CLOCK', SimpleNamespace(get=lambda: False))
     case = _scheduled_delivery_case(tmp_path)
     deliver = case.channels.deliver
 
