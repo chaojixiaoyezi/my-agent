@@ -431,7 +431,7 @@ def test_zero_new_files_zero_locks_and_call_budget_single_commit(
         try:
             raw_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             idx_page = raw_conn.execute(
-                "SELECT rootpage FROM sqlite_master WHERE type='index' AND name='idx_model_usage_events_scope'"
+                "SELECT rootpage FROM sqlite_master WHERE type='index' AND name='idx_model_usage_events_thread_time'"
             ).fetchone()[0]
             page_sz = raw_conn.execute("PRAGMA page_size").fetchone()[0]
         finally:

@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..common.packed_body import pack, size_sql, unpack
 from ..runtime_errors import DataCorruptionError
 from ..user_space import kept_files
 from ..user_space.kept_file_families import extract_user_owner_root
@@ -32,6 +33,7 @@ from .thread_ledger_segments import (
 )
 
 USAGE_FAMILY_PREFIX = "user_model_usage:"
+_LINE_SIZE_SQL = size_sql("raw_line")
 _LEGACY_OWNER_USAGE_DB = ".owner-usage-index.sqlite3"
 _LEGACY_THREAD_USAGE_SUFFIX = "-usage.sqlite3"
 
@@ -394,7 +396,7 @@ def _insert_staged_batch_in_tx(conn: sqlite3.Connection, batch: list[_StagedUsag
             (row.space, row.thread_id, row.byte_offset),
         ).fetchone()
         if existing is not None:
-            if str(existing[0]) == row.event_id and bytes(existing[1]) == row.raw_line:
+            if str(existing[0]) == row.event_id and unpack(existing[1]) == row.raw_line:
                 continue
             raise LegacyUsageConflict("offset_conflict", row.thread_id)
         cursor = conn.execute(
@@ -409,7 +411,7 @@ def _insert_staged_batch_in_tx(conn: sqlite3.Connection, batch: list[_StagedUsag
                 row.scope_key,
                 row.created_at,
                 row.row_kind,
-                row.raw_line,
+                pack(row.raw_line),
             ),
         )
         if row.row_kind == 0:
@@ -612,15 +614,15 @@ def _merge_legacy_rows(conn, rows, batch_size, hook):
             if hook is not None and start == 0:
                 hook("after_first_batch")
         return inserted
-    offset = tail[0] + len(tail[1])
-    previous = bytes(tail[1])
+    previous = unpack(tail[1])
+    offset = tail[0] + len(previous)
     for row in rows:
         existing = conn.execute(
             "SELECT raw_line FROM model_usage_events WHERE space=? AND thread_id=? AND event_id=?",
             (space, thread_id, row.event_id),
         ).fetchone()
         if existing is not None:
-            if bytes(existing[0]) != row.raw_line:
+            if unpack(existing[0]) != row.raw_line:
                 raise LegacyUsageConflict("event_conflict", thread_id)
             continue
         if row.row_kind == 1:
@@ -628,7 +630,7 @@ def _merge_legacy_rows(conn, rows, batch_size, hook):
                 "SELECT event_id,raw_line FROM model_usage_events WHERE space=? AND thread_id=? AND byte_offset=? "
                 "AND row_kind IN(-1,1)", (space, thread_id, row.byte_offset)
             ).fetchone()
-            if (previous_bad is not None and bytes(previous_bad[1]) == row.raw_line
+            if (previous_bad is not None and unpack(previous_bad[1]) == row.raw_line
                     and previous_bad[0] in (f"__blank__:{row.byte_offset}", f"__corrupt__:{row.byte_offset}")):
                 conn.execute(
                     "UPDATE model_usage_events SET event_id=?,row_kind=1 WHERE space=? AND thread_id=? AND byte_offset=?",
@@ -639,7 +641,7 @@ def _merge_legacy_rows(conn, rows, batch_size, hook):
             raise LegacyUsageConflict("unterminated_existing_tail", thread_id)
         conn.execute(
             "INSERT INTO model_usage_events VALUES (?,?,?,?,?,?,?,?)",
-            (space, thread_id, offset, row.event_id, row.scope_key, row.created_at, row.row_kind, row.raw_line),
+            (space, thread_id, offset, row.event_id, row.scope_key, row.created_at, row.row_kind, pack(row.raw_line)),
         )
         if row.row_kind == 0:
             _project_event(conn, space, row.scope_key, ThreadModelUsageEvent.from_dict(json.loads(row.raw_line)), offset)
@@ -712,6 +714,14 @@ def usage_coverage(conn, space: str) -> list[dict[str, Any]]:
     return errors
 
 
+def _dump_state(state: dict[str, Any]) -> bytes:
+    return pack(json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode())
+
+
+def _load_state(stored: bytes) -> dict[str, Any]:
+    return json.loads(unpack(stored))
+
+
 def _project_event(conn, space, scope, event, offset):
     from .store_usage import (
         _PURPOSES,
@@ -727,10 +737,10 @@ def _project_event(conn, space, scope, event, offset):
             (space, event.thread_id, key),
         ).fetchone()
         if key:
-            calls = [json.loads(row[0]), event.model_calls] if row is not None else [event.model_calls]
+            calls = [_load_state(row[0]), event.model_calls] if row is not None else [event.model_calls]
             state = _sum_model_call_summaries(calls, count_unknown=False)
         else:
-            state = json.loads(row[0]) if row is not None else {**_usage_summary_state(), "unknown": {}}
+            state = _load_state(row[0]) if row is not None else {**_usage_summary_state(), "unknown": {}}
             _accumulate_usage_summary(state, event)
             for purpose in _purpose_rows(event.model_calls):
                 if purpose not in _PURPOSES:
@@ -739,7 +749,7 @@ def _project_event(conn, space, scope, event, offset):
         conn.execute(
             "INSERT INTO model_usage_totals VALUES(?,?,?,?,?) ON CONFLICT(space,thread_id,scope_key) "
             "DO UPDATE SET last_offset=excluded.last_offset, state=excluded.state",
-            (space, event.thread_id, key, offset, json.dumps(state, ensure_ascii=False, separators=(",", ":"))),
+            (space, event.thread_id, key, offset, _dump_state(state)),
         )
 
 
@@ -761,7 +771,7 @@ def _prepare_thread_totals(conn, space, thread_id):
         "SELECT byte_offset,scope_key,raw_line FROM model_usage_events WHERE space=? AND thread_id=? AND row_kind=0 "
         "ORDER BY byte_offset", (space, thread_id),
     ):
-        event = ThreadModelUsageEvent.from_dict(json.loads(bytes(raw)))
+        event = ThreadModelUsageEvent.from_dict(json.loads(unpack(raw)))
         if event.thread_id != thread_id:
             raise LegacyUsageConflict("thread_identity_mismatch", thread_id)
         _project_event(conn, space, scope, event, offset)
@@ -780,13 +790,13 @@ def read_thread_total(owner, space, thread_id):
             raise LegacyUsageConflict("malformed_hot_rows", thread_id)
         tail, offset, state = _total_position(conn, space, thread_id)
         if tail == offset:
-            return json.loads(state) if state is not None else {**_usage_summary_state(), "unknown": {}}
+            return _load_state(state) if state is not None else {**_usage_summary_state(), "unknown": {}}
     if not kept_files.is_writable_process():
         return None
     with kept_files.transaction(owner, scope="user") as conn:
         _prepare_thread_totals(conn, space, thread_id)
         _, _, state = _total_position(conn, space, thread_id)
-        return json.loads(state) if state is not None else {**_usage_summary_state(), "unknown": {}}
+        return _load_state(state) if state is not None else {**_usage_summary_state(), "unknown": {}}
 
 
 def query_thread_revision(owner_root: Path, space: str, thread_id: str) -> tuple[int, ...]:
@@ -796,10 +806,10 @@ def query_thread_revision(owner_root: Path, space: str, thread_id: str) -> tuple
         if fam_key not in kept_files._ENABLED_FAMILIES and not table_exists(conn, "model_usage_events"):
             return ()
         row = conn.execute(
-            """SELECT
+            f"""SELECT
                    (SELECT byte_offset FROM model_usage_events
                      WHERE space=? AND thread_id=? ORDER BY byte_offset DESC LIMIT 1),
-                   (SELECT byte_offset + length(raw_line) FROM model_usage_events
+                   (SELECT byte_offset + {_LINE_SIZE_SQL} FROM model_usage_events
                      WHERE space=? AND thread_id=? ORDER BY byte_offset DESC LIMIT 1),
                    (SELECT created_at FROM model_usage_events
                      WHERE space=? AND thread_id=? AND row_kind=0 ORDER BY created_at DESC LIMIT 1)""",
@@ -831,7 +841,7 @@ def find_existing_event_readonly(
         ).fetchone()
     if row is None:
         return None
-    return ThreadModelUsageEvent.from_dict(json.loads(bytes(row[0])))
+    return ThreadModelUsageEvent.from_dict(json.loads(unpack(row[0])))
 
 
 def append_event_in_db(
@@ -873,7 +883,7 @@ def append_event_in_db(
             (space, snapshot.thread_id, snapshot.event_id),
         ).fetchone()
         if existing_row is not None:
-            existing_event = ThreadModelUsageEvent.from_dict(json.loads(bytes(existing_row[0])))
+            existing_event = ThreadModelUsageEvent.from_dict(json.loads(unpack(existing_row[0])))
             return replay_fn(existing_event, snapshot, is_snap)
 
         _prepare_thread_totals(conn, space, snapshot.thread_id)
@@ -884,7 +894,7 @@ def append_event_in_db(
                 (space, snapshot.thread_id, scope_key),
             ).fetchone()
             if row is not None:
-                prior.append(json.loads(row[0]))
+                prior.append(_load_state(row[0]))
 
         committed = delta_fn(snapshot, snapshot_request, prior)
         raw_line = serialize_usage_event_line(committed)
@@ -897,12 +907,12 @@ def append_event_in_db(
             next_offset = 0
         else:
             tail_offset = int(tail[0])
-            tail_raw = bytes(tail[1])
+            tail_raw = unpack(tail[1])
             if not tail_raw.endswith(b"\n"):
                 fixed_tail = tail_raw + b"\n"
                 conn.execute(
                     "UPDATE model_usage_events SET raw_line=? WHERE space=? AND thread_id=? AND byte_offset=?",
-                    (fixed_tail, space, snapshot.thread_id, tail_offset),
+                    (pack(fixed_tail), space, snapshot.thread_id, tail_offset),
                 )
                 next_offset = tail_offset + len(fixed_tail)
             else:
@@ -919,7 +929,7 @@ def append_event_in_db(
                 committed.event_id,
                 encode_scope_key(scope_fn(committed.to_dict())),
                 float(committed.created_at),
-                raw_line,
+                pack(raw_line),
             ),
         )
         _project_event(conn, space, scope_key, committed, next_offset)
@@ -953,7 +963,7 @@ def collect_events_report_from_db(
             return [], []
         if after > 0:
             tail = conn.execute(
-                "SELECT byte_offset + length(raw_line) FROM model_usage_events "
+                f"SELECT byte_offset + {_LINE_SIZE_SQL} FROM model_usage_events "
                 "WHERE space=? AND thread_id=? ORDER BY byte_offset DESC LIMIT 1",
                 (space, thread_id),
             ).fetchone()
@@ -978,7 +988,7 @@ def collect_events_report_from_db(
             while rows := cursor.fetchmany(_USAGE_QUERY_PAGE_ROWS):
                 for _offset, row_kind, raw_blob in rows:
                     line_no += 1
-                    raw = bytes(raw_blob)
+                    raw = unpack(raw_blob)
                     if int(row_kind) == -1:
                         continue
                     if int(row_kind) == 1 and not raw.strip():
@@ -1037,7 +1047,7 @@ def iter_exact_thread_events_from_db(
                     break
                 for (raw_blob,) in batch:
                     try:
-                        event = ThreadModelUsageEvent.from_dict(json.loads(bytes(raw_blob)))
+                        event = ThreadModelUsageEvent.from_dict(json.loads(unpack(raw_blob)))
                     except (UnicodeDecodeError, ValueError, TypeError, KeyError) as exc:
                         raise DataCorruptionError(
                             f"conversation model usage ledger is unreadable: {thread_id}; coverage=partial"
@@ -1076,7 +1086,7 @@ def _stream_window_events_from_db(
                     break
                 for (raw_blob,) in batch:
                     try:
-                        event = ThreadModelUsageEvent.from_dict(json.loads(bytes(raw_blob)))
+                        event = ThreadModelUsageEvent.from_dict(json.loads(unpack(raw_blob)))
                     except (UnicodeDecodeError, ValueError, TypeError, KeyError) as exc:
                         raise DataCorruptionError("model usage indexed row is unreadable") from exc
                     if event.thread_id != thread_id:
@@ -1156,11 +1166,11 @@ class RuntimeUsageWindowPlan:
             found = [
                 (str(tid), format_usage_revision(int(last), int(end), float(newest) if newest is not None else None))
                 for tid, last, end, newest in conn.execute(
-                    """WITH matching AS (
+                    f"""WITH matching AS (
                            SELECT DISTINCT thread_id FROM model_usage_events INDEXED BY idx_model_usage_events_space_time
                            WHERE space=? AND row_kind=0
                            AND created_at>=? AND created_at<?
-                       ) SELECT m.thread_id,t.byte_offset,t.byte_offset+length(t.raw_line),
+                       ) SELECT m.thread_id,t.byte_offset,t.byte_offset+{size_sql("t.raw_line")},
                            (SELECT max(e.created_at) FROM model_usage_events e
                             WHERE e.space=? AND e.thread_id=m.thread_id AND e.row_kind=0) AS last_time
                          FROM matching m JOIN model_usage_events t

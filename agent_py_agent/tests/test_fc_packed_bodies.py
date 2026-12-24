@@ -118,6 +118,25 @@ def test_rows_written_before_packing_are_still_read(tmp_path):
     assert kept_files.stat_file(path).st_size == len(body)
 
 
+def test_the_size_of_a_large_record_is_known_without_reading_it(tmp_path):
+    """工具清单一份近一兆，每句话都要核对它在不在、长度对不对：只看开头写着的长度，正文一页也不读。"""
+    _root, path = _place(tmp_path, "user_tool_manifest")
+    body = os.urandom(300_000)
+    kept_files.write(path, body)
+    ref = kept_files.active_ref(path)
+    asked = []
+    with kept_files.transaction(ref.root, scope="user") as conn:
+        conn.set_trace_callback(asked.append)
+        assert kept_files.body_size(conn, ref) == len(body)
+        conn.set_trace_callback(None)
+        with pytest.raises(ValueError, match="blobopen"):
+            conn.blobopen("kept_files", "body", 1)
+    assert not [sql for sql in asked if "substr" in sql], "substr 会把整条正文读进来"
+    kept_files.remove(path)
+    with kept_files.read_connection(ref.root, scope="user") as conn:
+        assert kept_files.body_size(conn, ref) is None
+
+
 def test_only_known_places_read_stored_bodies_directly():
     """库里那一栏可能是压过的：新的直接查询要么走 kept_files 的读口，要么自己还原，并登记在这里。"""
     plain_only = {  # 只查从不压缩的类

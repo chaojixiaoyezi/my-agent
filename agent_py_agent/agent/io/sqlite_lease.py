@@ -122,6 +122,11 @@ class SQLiteConnectionLease(_SQLiteStatementLease):
             return factory
         return _LeaseRowFactory(self, factory)
 
+    # 函数用途: 在有效租期内打开一条记录的大字段，按需只读其中一段。
+    def blobopen(self, table, column, row, /, *, readonly=False):
+        self._check_active()
+        return self._target.blobopen(table, column, row, readonly=readonly)
+
     # LLM: 不添加自动提交或幂等重试，过期访问在底层commit前拒绝。
     # 函数用途: 提交调用方明确要求提交的事务。
     def commit(self):

@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from ..common import step_looks
 from ..common.nofollow_fs import NoFollowPathError, ensure_private_dir
+from ..common.packed_body import PACKED_HEAD_SIZE_BYTES
 from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, sqlite_error_details
 from ..io.sqlite_pool import open_budgeted_sqlite
@@ -1534,6 +1535,16 @@ def exists(
         return False
     _note_observed_revision(path, int(row[0]))
     return True
+
+
+# 函数用途: 一条记录的正文有多少字节；压着存的只读开头写着的长度，不把整条读进来。没有这条返回 None。
+def body_size(conn: sqlite3.Connection | RuntimeWriteFence, ref: KeptFileRef) -> int | None:
+    row = conn.execute("SELECT rowid, length(body) FROM kept_files WHERE family=? AND key=?",
+                       (ref.family.name, ref.key)).fetchone()
+    if row is None or not ref.family.packed:
+        return None if row is None else int(row[1])
+    with conn.blobopen("kept_files", "body", int(row[0]), readonly=True) as body:
+        return ref.family.plain_size(body.read(PACKED_HEAD_SIZE_BYTES), int(row[1]))
 
 
 def stat_file(

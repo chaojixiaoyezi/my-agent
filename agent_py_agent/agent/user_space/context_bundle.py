@@ -326,8 +326,7 @@ def _prepare_kept_manifest(request, archive, archive_clean):
 
 def _write_manifest_row(conn, path, ref, raw):
     # 清单的键就是正文的摘要：键在、长度对，正文就是这一份。近一兆的正文不为比较再读一遍。
-    if conn.execute(f"SELECT 1 FROM kept_files WHERE family=? AND key=? AND {ref.family.size_sql()}=?",
-                    (ref.family.name, ref.key, len(raw))).fetchone() is None:
+    if kept_files.body_size(conn, ref) != len(raw):
         kept_files.write(path, raw, durable=False)
 
 

@@ -12,6 +12,7 @@ from heapq import merge
 from pathlib import Path
 
 from ..common.nofollow_fs import open_directory_beneath
+from ..common.packed_body import unpack
 from ..common.strict_json import load_strict_json
 from ..contracts.pack_handoff import PENDING_PACK_HANDOFF
 from ..io.sqlite_scope import sqlite_owner_lane
@@ -736,7 +737,7 @@ def export_model_usage(
                 (space, thread_id),
             ).fetchall():
                 offset = int(offset_val)
-                raw = bytes(raw_blob)
+                raw = unpack(raw_blob)
                 if offset != expected_offset:
                     raise ValueError(
                         f'MODEL_USAGE_EXPORT_NON_CONTIGUOUS: space={space} thread={thread_id} '

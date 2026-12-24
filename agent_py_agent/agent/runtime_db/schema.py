@@ -861,8 +861,6 @@ _BASE_RUNTIME_SQL = (
         UNIQUE(space, thread_id, event_id)
     )
     """,
-    "CREATE INDEX IF NOT EXISTS idx_model_usage_events_scope "
-    "ON model_usage_events(space, thread_id, scope_key, byte_offset) WHERE row_kind = 0",
     "CREATE INDEX IF NOT EXISTS idx_model_usage_events_thread_time "
     "ON model_usage_events(space, thread_id, created_at, event_id) WHERE row_kind = 0",
     "CREATE INDEX IF NOT EXISTS idx_model_usage_events_space_time "
@@ -890,7 +888,7 @@ _BASE_RUNTIME_SQL = (
     """
     CREATE TABLE IF NOT EXISTS model_usage_totals (
         space TEXT NOT NULL, thread_id TEXT NOT NULL, scope_key TEXT NOT NULL,
-        last_offset INTEGER NOT NULL, state TEXT NOT NULL,
+        last_offset INTEGER NOT NULL, state BLOB NOT NULL,
         PRIMARY KEY(space, thread_id, scope_key)
     )
     """,
@@ -1552,6 +1550,13 @@ class RuntimeWriteFence:
     def executemany(self, sql, parameters):
         self._prepare(sql)
         return _RuntimeFenceCursor(self, self._connection.executemany(sql, parameters))
+
+    # LLM: 写大字段不经过 SQL，拦不到事务开头，所以这里只放行只读。
+    # 函数用途: 只读打开一条记录的大字段。
+    def blobopen(self, table, column, row, /, *, readonly=False):
+        if not readonly:
+            raise ValueError('runtime blobopen for writing bypasses generation transaction fence')
+        return self._connection.blobopen(table, column, row, readonly=True)
 
     # LLM: sqlite executescript会先隐式提交，不能保留同事务核验；原Runtime调用方没有该入口。
     # 函数用途: 明确拒绝能够绕开事务边界的脚本执行。

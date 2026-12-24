@@ -82,6 +82,29 @@ def test_export_compares_both_artifacts_before_writing_and_reuses_equal_files(us
     assert {p: (p.stat().st_ino, p.stat().st_mtime_ns) for p in reused} == before
 
 
+def test_a_long_usage_line_is_stored_small_and_leaves_as_it_was_written(usage, tmp_path):
+    from agent_py_agent.agent.conversation.usage_index import serialize_usage_event_line
+    from agent_py_agent.agent.user_space.fr_export_state import export_model_usage
+
+    store, owner = usage
+    detailed = request("first", 1)
+    detailed["model_calls"]["calls"] = [
+        {"purpose": "main", "model": "sample-model", "input_tokens": 1000 + n, "output_tokens": n} for n in range(40)
+    ]
+    event = store.append_once(detailed)
+    store.append_once(request("first", 2))
+    line = serialize_usage_event_line(event)
+    with kept_files.read_connection(owner, scope="user") as conn:
+        stored = bytes(conn.execute(
+            "SELECT raw_line FROM model_usage_events WHERE event_id='e1'").fetchone()[0])
+        second = conn.execute("SELECT byte_offset FROM model_usage_events WHERE event_id='e2'").fetchone()[0]
+    assert len(line) > 1000 and len(stored) < len(line) / 2
+    assert second == len(line)
+    assert store.events_report("first")[0][0] == event
+    written = export_model_usage(owner, target_root=tmp_path / "back")
+    assert written[0].read_bytes().startswith(line)
+
+
 def test_legacy_usage_retires_only_after_outer_commit(usage):
     from agent_py_agent.agent.conversation.store_usage import _thread_model_usage_event
     from agent_py_agent.agent.conversation.usage_index import serialize_usage_event_line

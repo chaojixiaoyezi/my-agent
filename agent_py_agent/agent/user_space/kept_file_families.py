@@ -6,20 +6,16 @@
 from __future__ import annotations
 
 import json
-import zlib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
 
+from ..common.packed_body import pack, packed_size, size_sql, unpack
+
 KeptScope = Literal["user", "gateway"]
 PendingPredicate = Callable[[bytes, Any, str], int]
-
-# 压过的正文 = 标记 + 十位十进制原文长度 + zlib 数据；长度放在头上，列目录时不解压就能报大小。
-_PACKED_MARK = b"\x00kz1"
-_PACKED_HEAD = _PACKED_MARK + b"%010d"
-_PACKED_DATA_OFFSET_BYTES = len(_PACKED_HEAD % 0)  # measured: 2026-12-24 头固定 14 字节：4 字节标记加 10 位长度
 
 
 def _always_settled(_body: bytes, _conn: Any, _key: str) -> int:
@@ -81,29 +77,20 @@ class KeptFileFamily:
             raise ValueError("KEPT_FAMILY_INVALID_SUFFIX")
 
     def stored(self, body: bytes) -> bytes:
-        """正文在库里的样子；压不小就原样存，恰好以标记开头的也压，读到标记就一定是压过的。"""
-        if not self.packed:
-            return body
-        packed = _PACKED_HEAD % len(body) + zlib.compress(body, 1)
-        return packed if len(packed) < len(body) or body.startswith(_PACKED_MARK) else body
+        """正文在库里的样子。"""
+        return pack(body) if self.packed else body
 
     def plain(self, stored: bytes) -> bytes:
         """库里那一栏还原成正文。"""
-        if not self.packed or not stored.startswith(_PACKED_MARK):
-            return bytes(stored)
-        try:
-            return zlib.decompress(stored[_PACKED_DATA_OFFSET_BYTES:])
-        except zlib.error:  # keep: 坏掉的一条原样交出去，读的人按坏记录处理，跟文件内容坏了一样
-            return bytes(stored)
+        return unpack(stored) if self.packed else bytes(stored)
+
+    def plain_size(self, head: bytes, stored_size: int) -> int:
+        """正文字节数；head 是库里那一栏的开头。"""
+        return packed_size(head, stored_size) if self.packed else stored_size
 
     def size_sql(self, column: str = "body") -> str:
-        """正文字节数的 SQL 写法，不解压。"""
-        if not self.packed:
-            return f"length({column})"
-        mark = len(_PACKED_MARK)
-        return (f"CASE WHEN substr({column},1,{mark})=X'{_PACKED_MARK.hex()}' "
-                f"THEN CAST(substr({column},{mark + 1},{_PACKED_DATA_OFFSET_BYTES - mark}) AS INTEGER) "
-                f"ELSE length({column}) END")
+        """正文字节数的 SQL 写法；单条的用 kept_files.body_size，大记录不会整条读进来。"""
+        return size_sql(column) if self.packed else f"length({column})"
 
     @property
     def wildcard_count(self) -> int:
