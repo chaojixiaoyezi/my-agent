@@ -16,9 +16,16 @@ from agent_py_agent.agent.gateway_parts import recovery
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.io import sqlite_pool
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.test_sqlite_scope_checkpoint_reset import (
     isolated_sqlite_cache as isolated_sqlite_cache,
 )
+
+
+@pytest.fixture(autouse=True)
+def _legacy_loose_recovery_layout():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 # LLM: 包装真实读句柄，不改内容、close或异常；C层SQLite页读不混入此Python字节计数。

@@ -5,6 +5,7 @@ import json
 
 import pytest
 
+from agent_py_agent.agent.gateway_parts import recovery as _recovery_mod
 from agent_py_agent.agent.gateway_parts.durable_commit import TERMINAL_COMMIT_TOKEN
 from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_chunk_path
@@ -16,7 +17,6 @@ from agent_py_agent.agent.gateway_parts.recovery import (
     mark_gateway_terminal_projection_complete,
     repair_gateway_terminal_projections,
 )
-from agent_py_agent.agent.gateway_parts import recovery as _recovery_mod
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
     RecoveryPendingIndex,
     projection_file_stamp,
