@@ -3,7 +3,7 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from agent_py_agent.agent.gateway_parts import http_handlers, input_delivery_service
+from agent_py_agent.agent.gateway_parts import http_handlers, input_delivery_service, recovery
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.runtime_db import operation_index_maintenance
 from agent_py_agent.agent.user_space import kept_files
@@ -125,3 +125,34 @@ def test_index_lane_observes_new_database_on_next_turn(tmp_path, monkeypatch):
                       return_value={"status": "already_present"}) as inspect:
         _index_turn(worker, owner)
     assert inspect.call_count == 1
+
+
+def test_terminal_audit_reads_canonical_row_only_once(tmp_path):
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    canonical = paths.terminal / "turn.json"
+    with kept_files.writable_process_scope():
+        try:
+            put_kept(canonical, {"id": "turn", "status": "done"})
+            with (patch.object(kept_files, "exists", wraps=kept_files.exists) as existence,
+                  patch.object(kept_files, "stat_file", wraps=kept_files.stat_file) as version):
+                observed = recovery._terminal_marker_audit_stamps(paths, canonical)
+            reads = sum(call.args == (canonical,) for call in (*existence.call_args_list, *version.call_args_list))
+            assert reads == 1
+            assert observed[0][0] == "kept"
+        finally:
+            kept_files.close_connections(paths.root, scope="gateway")
+
+
+def test_terminal_audit_observes_the_next_canonical_revision(tmp_path):
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    canonical = paths.terminal / "turn.json"
+    with kept_files.writable_process_scope():
+        try:
+            put_kept(canonical, {"id": "turn", "status": "done"})
+            before = recovery._terminal_marker_audit_stamps(paths, canonical)
+            put_kept(canonical, {"id": "turn", "status": "done", "summary": "published"})
+            after = recovery._terminal_marker_audit_stamps(paths, canonical)
+            assert before[0] != after[0]
+            assert before[1:] == after[1:]
+        finally:
+            kept_files.close_connections(paths.root, scope="gateway")
