@@ -507,6 +507,8 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
     assert task_unlinked[scoped.home_dir] == 0
     scoped_sources = {("compact_evidence", scoped.home_dir / "compact"), ("tool_result_blobs", scoped.home_dir)}
     expected_unheld = {key: value for key, value in expected.items() if key not in scoped_sources}
+    # 上轮已完成整理的用户在一小时内不重扫；推进单调时钟越过复查间隔后验证 0 天配置生效。
+    migration_elapsed += gateway_loops._OWNER_STORAGE_REVISIT_SECONDS
     periodic_until(
         lambda: migration_unlinked == Counter(expected_unheld)
         and all(migration_completed[kind, source, 0, now] for kind, source in scoped_sources),
@@ -521,6 +523,7 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
         advance_migration=False,
         retention_pending=lambda: [scoped.home_dir],
     )
+    migration_elapsed += gateway_loops._OWNER_STORAGE_REVISIT_SECONDS
     periodic_until(lambda: migration_unlinked == expected)
     assert config.legacy_segment_unlink_grace_days == 0
     protected = {owner / "data/telemetry/task_calls" / name for owner, *_ in owners

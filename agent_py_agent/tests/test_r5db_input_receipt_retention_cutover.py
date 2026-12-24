@@ -8,6 +8,15 @@ from agent_py_agent.agent.gateway_parts import input_delivery_service as inputs
 from agent_py_agent.agent.gateway_parts import runtime_file_retention as retention
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.user_space import kept_files
+
+KEPT_VIEW = False
+
+
+@pytest.fixture(autouse=True)
+def _legacy_loose_layout():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 def _seed(paths, key='input-a'):

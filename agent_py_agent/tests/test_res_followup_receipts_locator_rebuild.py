@@ -25,7 +25,16 @@ from agent_py_agent.agent.gateway_parts.recovery import (
     mark_gateway_terminal_projection_complete,
 )
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.kept_helpers import put_kept
+
+KEPT_VIEW = False
+
+
+@pytest.fixture(autouse=True)
+def _legacy_loose_layout():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 def _rows(index):

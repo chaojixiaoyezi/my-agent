@@ -43,6 +43,14 @@ from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.cli import gateway_client
 from agent_py_agent.tests.kept_helpers import kept_bytes, kept_exists, kept_paths
 
+KEPT_VIEW = False
+
+
+@pytest.fixture(autouse=True)
+def _legacy_loose_layout():
+    with kept_files.writable_process_scope(False):
+        yield
+
 
 def _write_chunk(path, data: bytes) -> None:
     if kept_files.will_use_kept(path):
@@ -313,28 +321,18 @@ def test_sealer_resumes_past_oversized_record_without_prefix_rescan_loop(tmp_pat
         _settled(paths, f'tail-{idx:04d}')
 
     visited = [0]
-    is_kept = kept_files.is_enabled(paths.root, scope='gateway')
-    if is_kept:
-        orig_page = kept_files.older_than_page
 
-        def counting_kept_page(*args, **kwargs):
-            page, reached = orig_page(*args, **kwargs)
-            visited[0] += len(page)
-            return page, reached
+    def counting_sorted_scan(directory):
+        with os.scandir(directory) as stream:
+            rows = sorted(
+                stream,
+                key=lambda entry: (0 if entry.name.startswith('young-') else (1 if entry.name.startswith('oversize-') else 2), entry.name),
+            )
+        for row in rows:
+            visited[0] += 1
+            yield row
 
-        monkeypatch.setattr(kept_files, 'older_than_page', counting_kept_page)
-    else:
-        def counting_sorted_scan(directory):
-            with os.scandir(directory) as stream:
-                rows = sorted(
-                    stream,
-                    key=lambda entry: (0 if entry.name.startswith('young-') else (1 if entry.name.startswith('oversize-') else 2), entry.name),
-                )
-            for row in rows:
-                visited[0] += 1
-                yield row
-
-        monkeypatch.setattr(archive, '_receipt_scan_entries', counting_sorted_scan)
+    monkeypatch.setattr(archive, '_receipt_scan_entries', counting_sorted_scan)
     try:
         cursor, passes = '', []
         for _ in range(10):
@@ -351,7 +349,7 @@ def test_sealer_resumes_past_oversized_record_without_prefix_rescan_loop(tmp_pat
         assert visited[0] <= 2 * 225
 
         # 第二周期重新从头扫描同样一次走完，不会卡死或反复重扫。
-        expected_entries = 1 if is_kept else len(list(paths.terminal.iterdir()))
+        expected_entries = len(list(paths.terminal.iterdir()))
         visited[0] = 0
         cursor, second_cycle = '', []
         for _ in range(10):

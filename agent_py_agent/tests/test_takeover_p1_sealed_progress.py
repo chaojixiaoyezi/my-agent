@@ -23,6 +23,7 @@ from agent_py_agent.agent.gateway_parts.http_service import (
 )
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_chunk_path, gateway_paths_from_root
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.cli.chat_parts.gateway_client import (
     GatewayChunkPollRequest,
     NetworkGatewayObserver,
@@ -114,13 +115,9 @@ def _encode(text, *, kind="assistant_commentary"):
 @pytest.mark.skipif(os.name == "nt", reason="松散流物理清退需原生 POSIX")
 @pytest.mark.parametrize("legacy", [False, True], ids=["done", "legacy-response"])
 def test_wire_progress_and_sse_resume_after_seal(tmp_path, monkeypatch, legacy):
-    from contextlib import nullcontext
-
-    from agent_py_agent.agent.user_space import kept_files
     from agent_py_agent.tests.kept_helpers import put_kept
 
-    scope = kept_files.writable_process_scope(False) if legacy else nullcontext()
-    with scope:
+    with kept_files.writable_process_scope(False):
         _run_wire_progress_and_sse_resume_after_seal(tmp_path, monkeypatch, legacy, put_kept)
 
 
@@ -203,6 +200,11 @@ def _run_wire_progress_and_sse_resume_after_seal(tmp_path, monkeypatch, legacy, 
 def test_sealed_sse_cursor_pins_verified_record_and_corrupt_index_defers(tmp_path, monkeypatch):
     from agent_py_agent.tests.kept_helpers import put_kept
 
+    with kept_files.writable_process_scope(False):
+        _run_sealed_sse_cursor_pins_verified_record_and_corrupt_index_defers(tmp_path, monkeypatch, put_kept)
+
+
+def _run_sealed_sse_cursor_pins_verified_record_and_corrupt_index_defers(tmp_path, monkeypatch, put_kept):
     paths = gateway_paths_from_root(tmp_path / "gateway")
     loose = _settled_replay(paths)
     put_kept(loose, b"".join(_encode(str(row)) for row in range(40)))
@@ -247,25 +249,26 @@ def test_unfinished_terminal_reference_keeps_loose_stream(tmp_path):
 def test_oversize_archive_source_stays_loose_and_read_is_bounded(tmp_path, monkeypatch):
     from agent_py_agent.tests.kept_helpers import put_kept
 
-    paths = gateway_paths_from_root(tmp_path / "gateway")
-    _, _, loose = _settled(paths, REQUEST)
-    row = _encode("进度" * 30)
-    offset = owner_retention._RECEIPT_MAX_FILE_BYTES // len(row) + 1
-    put_kept(loose, row * offset)
-    report = owner_retention.seal_gateway_receipts_slice(paths, before=100, max_entries=8, max_ms=1000)
-    assert report["sealed_requests"] == 0 and loose.exists()
-    assert report["deferred_requests"][0]["reason"] == "source_exceeds_read_limit"
-    reads = []
-    original = progress_reader._read_line_bytes
+    with kept_files.writable_process_scope(False):
+        paths = gateway_paths_from_root(tmp_path / "gateway")
+        _, _, loose = _settled(paths, REQUEST)
+        row = _encode("进度" * 30)
+        offset = owner_retention._RECEIPT_MAX_FILE_BYTES // len(row) + 1
+        put_kept(loose, row * offset)
+        report = owner_retention.seal_gateway_receipts_slice(paths, before=100, max_entries=8, max_ms=1000)
+        assert report["sealed_requests"] == 0 and loose.exists()
+        assert report["deferred_requests"][0]["reason"] == "source_exceeds_read_limit"
+        reads = []
+        original = progress_reader._read_line_bytes
 
-    def observe(handle, limit):
-        data = original(handle, limit)
-        reads.append(len(data))
-        return data
+        def observe(handle, limit):
+            data = original(handle, limit)
+            reads.append(len(data))
+            return data
 
-    monkeypatch.setattr(progress_reader, "_read_line_bytes", observe)
-    first, cursor = progress_reader.read_request_progress_lines(paths, REQUEST, 0, limit=5)
-    assert len(first) == cursor == 5 and sum(reads) == len(row) * 5
+        monkeypatch.setattr(progress_reader, "_read_line_bytes", observe)
+        first, cursor = progress_reader.read_request_progress_lines(paths, REQUEST, 0, limit=5)
+        assert len(first) == cursor == 5 and sum(reads) == len(row) * 5
 
 
 @pytest.mark.skipif(os.name == "nt", reason="松散流物理清退需原生 POSIX")
@@ -273,25 +276,26 @@ def test_plugin_host_progress_resumes_signed_position_after_seal(tmp_path):
     from agent_py_agent.agent.plugin_host import streams
     from agent_py_agent.agent.plugin_host.errors import HostAPIError
 
-    paths = gateway_paths_from_root(tmp_path / "gateway")
-    loose = _settled_replay(paths)
-    content = "封存后继续读" * 2000
-    loose.write_bytes(_encode(content) + _encode("下一行"))
-    facts = {"request_id": REQUEST, "terminal": {"status": "succeeded"}}
-    event, position, more = streams.request_progress(paths, facts, {})
-    assert more and position["content_offset"] > 0 and position["line_sha256"]
-    parts = [event[1]["text"]]
-    _seal(paths)
-    assert not loose.exists()
-    while more:
-        event, position, more = streams.request_progress(paths, facts, position)
-        if event:
-            parts.append(event[1]["text"])
-    assert "".join(parts) == content + "下一行"
-    assert position["offset"] == len(_encode(content) + _encode("下一行"))
-    with pytest.raises(HostAPIError) as rejected:
-        streams.request_progress(paths, facts, dict(position, sha256="0" * 64))
-    assert rejected.value.code == "CURSOR_EXPIRED"
+    with kept_files.writable_process_scope(False):
+        paths = gateway_paths_from_root(tmp_path / "gateway")
+        loose = _settled_replay(paths)
+        content = "封存后继续读" * 2000
+        loose.write_bytes(_encode(content) + _encode("下一行"))
+        facts = {"request_id": REQUEST, "terminal": {"status": "succeeded"}}
+        event, position, more = streams.request_progress(paths, facts, {})
+        assert more and position["content_offset"] > 0 and position["line_sha256"]
+        parts = [event[1]["text"]]
+        _seal(paths)
+        assert not loose.exists()
+        while more:
+            event, position, more = streams.request_progress(paths, facts, position)
+            if event:
+                parts.append(event[1]["text"])
+        assert "".join(parts) == content + "下一行"
+        assert position["offset"] == len(_encode(content) + _encode("下一行"))
+        with pytest.raises(HostAPIError) as rejected:
+            streams.request_progress(paths, facts, dict(position, sha256="0" * 64))
+        assert rejected.value.code == "CURSOR_EXPIRED"
 
 
 def test_real_tui_ask_freezes_first_chunk_replay_offer(tmp_path, monkeypatch):
