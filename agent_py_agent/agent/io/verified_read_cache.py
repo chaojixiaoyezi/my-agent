@@ -39,14 +39,15 @@ _RESOLVED: OrderedDict[str, tuple[Path, tuple[int, int], bytes]] = OrderedDict()
 
 # LLM: 版本只取 lstat 事实；时间戳按 cache_freshness 的“够老才可信”判定另行检查。仅身份侧车不带 size/时间。
 # 函数用途: 把一个叶文件的 no-follow 观测压成不可变签名（不存在为 None）。
-def _leaf_signature(info: os.stat_result | None, *, identity_only: bool) -> tuple | None:
+def _leaf_signature(info: os.stat_result | None, suffix: str) -> tuple | None:
     if info is None:
         return None
     head = (stat.S_IFMT(info.st_mode), stat.S_IMODE(info.st_mode), info.st_nlink, info.st_uid,
             info.st_dev, info.st_ino)
-    if identity_only:
+    if suffix in _IDENTITY_ONLY_SUFFIXES:
         return head
-    return head + (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    # 写前日志不看变更时间：以 root 运行时谁打开看一眼都会动它，提交另有大小和修改时间作证。
+    return head + (info.st_size, info.st_mtime_ns, 0 if suffix == "-wal" else info.st_ctime_ns)
 
 
 # LLM: 一次打开叶目录（末级 no-follow），F_GETPATH 证明它仍在核验时的真实位置——父链任何一级被换成链接或改名，
@@ -78,7 +79,7 @@ def projection_file_stamp(db_path: Path | str) -> tuple | None:
             # 主库不能生成戳时，侧车的观测结果不会被使用；调用方仍走原读口。
             if not suffix and (info is None or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
                 return None
-            leaves.append(_leaf_signature(info, identity_only=suffix in _IDENTITY_ONLY_SUFFIXES))
+            leaves.append(_leaf_signature(info, suffix))
     except OSError:
         return None
     finally:

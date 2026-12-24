@@ -26,6 +26,13 @@ def cache_stat_signature(stat_result: os.stat_result) -> tuple[int, int, int, in
     )
 
 
+# LLM: 以 root 运行时 SQLite 每次打开 -wal 都重设一遍属主，只读也会动它的变更时间；提交必改大小或修改时间，所以不看变更时间。
+#   形状与 cache_stat_signature 相同，变更时间一栏恒为 0，两种指纹可以放在同一张表里比。
+# 函数用途: 从一次 stat 结果生成一份写前日志的代次指纹；谁只是打开看过它，指纹不变。
+def wal_stat_signature(stat_result: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (*cache_stat_signature(stat_result)[:4], 0)
+
+
 # LLM: 判定方向是“够老了才可信”：mtime 距现在 ≥ CACHE_TRUST_AGE_SECONDS 才允许信任已有条目
 #   或把本次读到的内容写进缓存；窗口内一律只返回本次读到的内容。纯函数，读一次挂钟。
 #   戳是早些时候看到的，就把“看完到现在过了多久”加到 mtime 上再问：要看的那一刻够老，不是现在够老。

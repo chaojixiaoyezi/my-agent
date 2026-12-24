@@ -26,6 +26,7 @@ from typing import Any
 
 from ..common.json_io import check_io_deadline
 from ..common.nofollow_fs import open_directory_beneath
+from ..common.settled_files import settled_answer
 from ..common.step_looks import step_real_path
 from ..io.sqlite_connection import sqlite_error_details
 from ..io.sqlite_scope import (
@@ -213,15 +214,20 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         if owner is not None:
             where = "WHERE provider=? AND owner_kind=? AND owner_id=?"
             args = _owner_key(owner) if isinstance(owner, dict) else tuple(owner)
-        with self._read_connection(deadline=deadline) as conn:
-            query = f"SELECT MIN(MAX(next_due_at,lease_until)) FROM scheduler_due_owners {where}"
-            if conservative_legacy and owner is None:
-                # 一条语句、同一快照，两侧均保留原有 MIN 表达式索引。
-                query += (
-                    f"UNION ALL SELECT MIN(MAX(next_due_at - {_LEGACY_MONITOR_JITTER_WINDOW_SECONDS}, lease_until)) "
-                    "FROM scheduler_due_owners WHERE projection_at IS NOT updated_at"
-                )
-            return min((float(due) for due, in conn.execute(query, args) if due is not None), default=None)
+        query = f"SELECT MIN(MAX(next_due_at,lease_until)) FROM scheduler_due_owners {where}"
+        if conservative_legacy and owner is None:
+            # 一条语句、同一快照，两侧均保留原有 MIN 表达式索引。
+            query += (
+                f"UNION ALL SELECT MIN(MAX(next_due_at - {_LEGACY_MONITOR_JITTER_WINDOW_SECONDS}, lease_until)) "
+                "FROM scheduler_due_owners WHERE projection_at IS NOT updated_at"
+            )
+
+        def look():
+            with self._read_connection(deadline=deadline) as conn:
+                return min((float(due) for due, in conn.execute(query, args) if due is not None), default=None)
+
+        # 只由库里的行决定，不随时间变；库和它的 -wal 都没动过，上次读到的就还算数。
+        return settled_answer(f"scheduler next due {self.path} {args} {query}", (self.path, f"{self.path}-wal"), look)
 
     def _notify_due_change(self, owner, *, deadline=None, wake_before=None, committed_hint=None):
         key = str(self.path)
@@ -477,13 +483,8 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         lease_until = current + max(1.0, float(lease_seconds or 1.0))
         try:
             if conservative_legacy:
-                from ..io.verified_read_cache import read_verified_projection_keys
-
-                # 沿用原侧车代次证明。仅旧账提前；已知未来的当前投影不因错峰窗进入空写事务。
-                first = read_verified_projection_keys(
-                    self.path, ("first",), lambda _: self.next_due_at(conservative_legacy=True),
-                    scope="scheduler_due_claim",
-                )["first"]
+                # 仅旧账提前；已知未来的当前投影不因错峰窗进入空写事务。
+                first = self.next_due_at(conservative_legacy=True)
                 if first is None or first > current:
                     return []
             with closing(self._connect()) as conn, conn:

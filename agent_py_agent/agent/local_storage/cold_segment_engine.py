@@ -11,6 +11,7 @@ from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import BinaryIO, Protocol, TypeVar
 
+from ..common.cache_freshness import wal_stat_signature
 from ..common.nofollow_fs import NoFollowPathError, _validate_relative_parts
 from ..common.nofollow_fs import write_chunks_atomic_beneath as write_chunks_atomic_beneath
 from ..observability.segment_io import append_chunks as append_chunks
@@ -38,6 +39,11 @@ def write_frame_chunks(stream: BinaryIO, chunks: Iterable[bytes]) -> None:
 
 def file_stamp(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink
+
+
+# 函数用途: 一个存储源此刻的代次；写前日志不看变更时间（见 wal_stat_signature），谁只是打开看过它不算变。
+def source_stamp(name: str, info: os.stat_result) -> tuple[int, int, int, int, int, int]:
+    return (*wal_stat_signature(info), info.st_nlink) if name.endswith("-wal") else file_stamp(info)
 
 
 _idle_scans = threading.local()
@@ -92,7 +98,7 @@ class IdleStorageScan:
             return None
         if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
             raise OSError("存储源类型不可复用")
-        return file_stamp(info)
+        return source_stamp(path, info)
 
     def watch(self, path: Path | str, *, parent_tracked=False):
         path = os.fspath(path)

@@ -13,7 +13,7 @@ from collections.abc import Callable, Sequence
 from typing import TypeVar
 
 from .bounded_byte_cache import ShardedByteBudgetCache
-from .cache_freshness import cache_entry_trustworthy, cache_stat_signature
+from .cache_freshness import cache_entry_trustworthy, cache_stat_signature, wal_stat_signature
 
 # measured: 实验室里一个人的设置文件都在 1 KB 上下，模型目录几 KB；1,000 个人各 8 个约 2 MB
 _SETTLED_TOTAL_BYTES = 8 * 1024 * 1024
@@ -64,14 +64,13 @@ def settled_names(directory: str | os.PathLike[str]) -> tuple[str, ...]:
     return names
 
 
-# LLM: 以 root 运行时 SQLite 每次打开 -wal 都重设一遍属主，只读也会动它的变更时间；提交必改大小或修改时间，所以 -wal 只看到修改时间。
 # 函数用途: 一个文件此刻的代次；没有这个文件是 None。
 def _signature_or_none(name: str) -> tuple[int, ...] | None:
     try:
-        signature = cache_stat_signature(os.lstat(name))
+        info = os.lstat(name)
     except FileNotFoundError:  # absent: 没有这个文件本身就是可比的样子，它一出现签名就对不上
         return None
-    return signature[:4] if name.endswith("-wal") else signature
+    return wal_stat_signature(info) if name.endswith("-wal") else cache_stat_signature(info)
 
 
 # LLM: 签名先于 look 取得，看的途中有人改，下一次就对不上。数据库要连它的 -wal 一起列：提交先只写在那里。

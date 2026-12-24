@@ -19,6 +19,7 @@ from itertools import islice
 from pathlib import Path
 
 from ..common import nofollow_fs
+from ..common.cache_freshness import cache_stat_signature, wal_stat_signature
 from ..common.json_io import (
     append_private_jsonl_records_unlocked,
     check_io_deadline,
@@ -288,7 +289,7 @@ class SchedulerHistoryIndex:
             if path not in (self.source, self.path) and info.st_size == 0:
                 stamps.append(None)
             else:
-                stamps.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+                stamps.append((wal_stat_signature if path.name.endswith("-wal") else cache_stat_signature)(info))
         return tuple(stamps)
 
     @staticmethod

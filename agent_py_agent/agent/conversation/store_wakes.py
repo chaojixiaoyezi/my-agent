@@ -18,7 +18,11 @@ from pathlib import Path
 from typing import Any
 
 from ..common import step_looks
-from ..common.cache_freshness import cache_entry_trustworthy
+from ..common.cache_freshness import (
+    cache_entry_trustworthy,
+    cache_stat_signature,
+    wal_stat_signature,
+)
 from ..common.json_io import append_private_jsonl_records
 from ..gateway_parts.io import (
     gateway_terminal_cleanup_scope,
@@ -94,7 +98,7 @@ def _look_at_runtime_log(db_path: Path) -> tuple[tuple[int, int, int, int, int] 
             continue
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             return None
-        return ((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns),)
+        return ((cache_stat_signature if target is db_path else wal_stat_signature)(info),)
     return (None,)
 
 

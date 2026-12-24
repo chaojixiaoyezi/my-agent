@@ -13,6 +13,7 @@ from pathlib import Path
 from sqlite3 import OperationalError
 
 from ..common import cache_freshness, nofollow_fs, step_looks
+from ..common.cache_freshness import cache_stat_signature, wal_stat_signature
 from ..common.json_io import check_io_deadline, locked_json_path
 from ..common.nofollow_fs import (
     ensure_private_dir,
@@ -55,7 +56,7 @@ def _sqlite_family_stat_stamp(db_path: Path) -> tuple[tuple[int, int, int, int, 
             continue
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
             return None
-        entries.append((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+        entries.append((wal_stat_signature if suffix == "-wal" else cache_stat_signature)(st))
     return tuple(entries)
 
 

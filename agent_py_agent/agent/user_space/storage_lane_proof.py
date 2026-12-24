@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ..common.keyed_heap import KeyedHeap
 from ..common.nofollow_fs import read_bytes_beneath, write_bytes_atomic_beneath
-from ..local_storage.cold_segment_engine import file_stamp
+from ..local_storage.cold_segment_engine import source_stamp
 
 # 完结时间不随命中续期。外部改写即使没有活动提示且元数据碰撞，也由每日限页复核接手。
 _STORAGE_LANE_AUDIT_SECONDS = 86400
@@ -45,7 +45,7 @@ def _stamp(root, relative, parents):
         return None
     if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
         raise ValueError("unverified storage source")
-    return list(file_stamp(info))
+    return list(source_stamp(relative, info))
 
 
 def _owner_identity(owner):

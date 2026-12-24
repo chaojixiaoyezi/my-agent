@@ -4,6 +4,7 @@ from __future__ import annotations
 import sqlite3
 from contextlib import closing, contextmanager
 
+from ..common.settled_files import settled_answer
 from .event_sources import event_rule_views, normalize_event_schedule
 
 
@@ -60,30 +61,31 @@ class SchedulerSourceOwnerIndex:
         return row is not None
 
     def source_projection_epoch(self):
-        with _source_connection(self) as conn:
-            row = conn.execute("SELECT value FROM scheduler_due_meta WHERE key='event_source_epoch_v1'").fetchone()
+        row = self._settled("epoch", lambda conn: _meta_value(conn, "event_source_epoch_v1"))
         if not row or not isinstance(row[0], str) or not row[0]:
             raise SourceOwnerIndexError('EVENT_SOURCE_INDEX_EPOCH_UNKNOWN')
         return row[0]
 
     def source_discovery_ready(self):
-        with _source_connection(self) as conn:
-            row = conn.execute("SELECT value FROM scheduler_due_meta WHERE key='event_source_discovery_v1'").fetchone()
+        row = self._settled("discovery ready", lambda conn: _meta_value(conn, "event_source_discovery_v1"))
         return bool(row and row[0] == 'complete')
 
     def quiet_due_page(self, owners):
         """同一只读快照取一页 owner 可再次领取的时间，没有到期行为 None。整圈和该户都没有重建完成标记的 owner 不在结果里。"""
-        with _source_connection(self) as conn:
+        def look(conn):
             conn.execute("BEGIN")
             rows = {owner: conn.execute(
                 "SELECT (SELECT MAX(next_due_at,lease_until) FROM scheduler_due_owners "
                 "WHERE provider=? AND owner_kind=? AND owner_id=?) FROM scheduler_due_meta "
                 "WHERE key IN ('event_source_discovery_v1',?) AND value='complete'",
                 (*owner, _source_owner_key(owner))).fetchone() for owner in owners}
-        return {owner: row[0] for owner, row in rows.items() if row is not None}
+            return tuple((owner, row[0]) for owner, row in rows.items() if row is not None)
+
+        return dict(self._settled(f"quiet page {owners}", look))
 
     def mark_source_discovery_complete(self, *, expected_epoch=None):
         def complete(conn):
+            """只由库里的行决定；代次不对时照样报错，不留下答案。"""
             row = conn.execute(
                 "SELECT value, EXISTS(SELECT 1 FROM scheduler_due_meta "
                 "WHERE key='event_source_discovery_v1' AND value='complete') "
@@ -94,9 +96,8 @@ class SchedulerSourceOwnerIndex:
             return bool(row[1])
 
         # 同快照核对 epoch 和完成标记；新代次第一次发表仍在写锁内重查。
-        with _source_connection(self) as conn:
-            if complete(conn):
-                return
+        if self._settled(f"complete {expected_epoch}", complete):
+            return
         with closing(self._connect()) as conn, conn:
             conn.execute('BEGIN IMMEDIATE')
             if not complete(conn):
@@ -162,9 +163,23 @@ class SchedulerSourceOwnerIndex:
             publish_source_owner_rows(conn, rows)
 
     def source_owner_ready(self, owner):
-        with _source_connection(self) as conn:
-            row = conn.execute('SELECT value FROM scheduler_due_meta WHERE key=?', (_source_owner_key(owner),)).fetchone()
+        key = _source_owner_key(owner)
+        row = self._settled(key, lambda conn: _meta_value(conn, key))
         return bool(row and row[0] == 'complete')
+
+    # LLM: 这几个问题的答案只由库里的行决定，不随时间变；库和它的 -wal 都没动过，上次读到的就还算数。读不到照常报错，不留答案。
+    # 函数用途: 只问库里几行的问题；库没变过就不再打开它。
+    def _settled(self, question, look):
+        def read():
+            with _source_connection(self) as conn:
+                return look(conn)
+
+        return settled_answer(f"scheduler sources {self.path} {question}", (self.path, f"{self.path}-wal"), read)
+
+
+def _meta_value(conn, key):
+    row = conn.execute("SELECT value FROM scheduler_due_meta WHERE key=?", (key,)).fetchone()
+    return None if row is None else tuple(row)
 
 
 def _source_owner_key(owner):
