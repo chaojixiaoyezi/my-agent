@@ -2519,18 +2519,13 @@ def gateway_queue_stats(
         return census.sample(before_entry=before_entry)
     sampled_at = time.time()
     kept = _kept_files()
-    if kept.is_enabled(paths.root, scope="gateway"):
-        pending_count, pending_oldest_ns = kept.dir_stats(paths.inbox, "*.json")
-        processing_count, processing_oldest_ns = kept.dir_stats(paths.processing, "*.json")
-        return GatewayQueueStats(
-            sampled_at,
-            pending_count,
-            processing_count,
-            None if pending_oldest_ns is None else pending_oldest_ns / 1_000_000_000,
-            None if processing_oldest_ns is None else processing_oldest_ns / 1_000_000_000,
-        )
 
-    def scan(path: Path) -> tuple[int, float | None] | None:
+    def scan(path: Path, connection) -> tuple[int, float | None] | None:
+        if connection is not None:
+            observed = kept.marked_gateway_queue_stats(connection, paths.root, path)
+            if observed is not None:
+                count, oldest_ns = observed
+                return count, None if oldest_ns is None else oldest_ns / 1_000_000_000
         count = 0
         oldest = None
         try:
@@ -2553,10 +2548,12 @@ def gateway_queue_stats(
             return 0, None
         return count, oldest
 
-    pending = scan(paths.inbox)
-    if pending is None:
-        return None
-    processing = scan(paths.processing)
+    with kept.readonly_probe_scope(paths.root, scope="gateway") as open_db:
+        connection = open_db()
+        pending = scan(paths.inbox, connection)
+        if pending is None:
+            return None
+        processing = scan(paths.processing, connection)
     if processing is None:
         return None
     return GatewayQueueStats(sampled_at, pending[0], processing[0], pending[1], processing[1])

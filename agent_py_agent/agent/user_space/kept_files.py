@@ -2036,6 +2036,20 @@ def dir_stats(
     return total, oldest
 
 
+def marked_gateway_queue_stats(
+    conn: sqlite3.Connection, root: Path, directory: Path,
+) -> tuple[int, int | None] | None:
+    """只读状态观察：本根已迁的 JSON 队列返回计数及最早 mtime_ns。"""
+    refs = resolve_kept_dirs(directory) or ()
+    family = next((ref.family for ref in refs if ref.root == root and ref.family.scope == "gateway"
+                   and ref.family.filename_suffix == ".json"), None)
+    if family is None or not _query_family_enabled_in_db(conn, family.name, "gateway"):
+        return None
+    return conn.execute(
+        "SELECT COUNT(*), MIN(mtime_ns) FROM kept_files WHERE family=?", (family.name,),
+    ).fetchone()
+
+
 def count_dir(
     directory: Path,
     pattern: str = "*",
