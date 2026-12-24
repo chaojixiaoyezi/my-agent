@@ -71,17 +71,20 @@ def test_message_writer_rechecks_revision_inside_canonical_lock(tmp_path, monkey
 
 
 def test_incompatible_ledger_is_partial_without_repair_on_read(tmp_path):
-    fixture = _history_request(tmp_path)
-    store = fixture.agent.conversation_store
-    ledger = GatewayHistoryLedger(store)
-    with closing(sqlite3.connect(ledger.path)) as connection:
-        connection.execute("DROP TABLE IF EXISTS repairs")
-        connection.commit()
-    before = {path.name: path.read_bytes() for path in ledger.path.parent.glob(".gateway-history.sqlite3*")}
-    frozen = _load(fixture)
-    after = {path.name: path.read_bytes() for path in ledger.path.parent.glob(".gateway-history.sqlite3*")}
-    assert frozen.coverage == "partial" and frozen.history_repair_progress["history_repair_cause"] == "history_state_unreadable"
-    assert before == after
+    from agent_py_agent.agent.user_space import kept_files
+
+    with kept_files.writable_process_scope(False):
+        fixture = _history_request(tmp_path)
+        store = fixture.agent.conversation_store
+        ledger = GatewayHistoryLedger(store)
+        with closing(sqlite3.connect(ledger.path)) as connection:
+            connection.execute("DROP TABLE IF EXISTS repairs")
+            connection.commit()
+        before = {path.name: path.read_bytes() for path in ledger.path.parent.glob(".gateway-history.sqlite3*")}
+        frozen = _load(fixture)
+        after = {path.name: path.read_bytes() for path in ledger.path.parent.glob(".gateway-history.sqlite3*")}
+        assert frozen.coverage == "partial" and frozen.history_repair_progress["history_repair_cause"] == "history_state_unreadable"
+        assert before == after
 
 
 def test_blank_compaction_keeps_previous_checkpoint_bytes_and_message_position(tmp_path):

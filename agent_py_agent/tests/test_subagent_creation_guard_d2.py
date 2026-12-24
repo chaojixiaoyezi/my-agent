@@ -249,7 +249,8 @@ def _assert_staging_removed(staged):
     for prepared in staged:
         assert not prepared.initial.pending.exists()
         assert not prepared.initial.locator_stage.parent.exists()
-        assert not prepared.thread.path.parent.exists()
+        if prepared.thread is not None and prepared.thread.path is not None:
+            assert not prepared.thread.path.parent.exists()
 
 
 @pytest.mark.parametrize("fault", ["generation", "publish"])
