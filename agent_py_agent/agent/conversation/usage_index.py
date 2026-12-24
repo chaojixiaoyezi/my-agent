@@ -1099,19 +1099,33 @@ def iter_window_events_from_db(
     )
 
 
+class UsageSourceChanged(ValueError):
+    """已建计划的来源在读取前或读取过程中发生了变化。"""
+
+
+def _usage_generation(conn: sqlite3.Connection, space: str) -> int:
+    row = conn.execute(
+        "SELECT changes FROM kept_families WHERE family=? AND enabled=1", (family_name_for_space(space),)
+    ).fetchone()
+    if row is None:
+        raise UsageSourceChanged("usage source index changed; coverage=unknown")
+    return int(row[0])
+
+
 class RuntimeUsageWindowPlan:
     """基于 model_usage_events 单表索引的时间窗会话定位计划。"""
 
-    def __init__(self, owner_root: Path, space: str, since: float, until: float) -> None:
+    def __init__(self, owner_root: Path, space: str, since: float, until: float, generation: int) -> None:
         self.owner_root = owner_root
         self.space = space
         self.since = since
         self.until = until
+        self.generation = generation
 
     def rows(self) -> Iterator[tuple[str, tuple[int, ...]]]:
         with kept_files._borrow_read_connection(self.owner_root, "user") as conn:
-            if not table_exists(conn, "model_usage_events"):
-                return
+            if _usage_generation(conn, self.space) != self.generation:
+                raise UsageSourceChanged("usage source index changed; coverage=unknown")
             corrupt = conn.execute(
                 "SELECT 1 FROM model_usage_events WHERE space=? AND row_kind>0 LIMIT 1",
                 (self.space,),
@@ -1148,6 +1162,8 @@ class RuntimeUsageWindowPlan:
                         )
             finally:
                 cursor.close()
+            if _usage_generation(conn, self.space) != self.generation:
+                raise UsageSourceChanged("usage source index changed; coverage=unknown")
 
 
 def build_window_plan_from_db(
@@ -1165,7 +1181,8 @@ def build_window_plan_from_db(
             ).fetchone()
             if corrupt is not None:
                 raise ValueError("usage source index incomplete; coverage=unknown")
-    return RuntimeUsageWindowPlan(owner_root, space, since, until)
+        generation = _usage_generation(conn, space)
+    return RuntimeUsageWindowPlan(owner_root, space, since, until, generation)
 
 
 class UsageIndex:
