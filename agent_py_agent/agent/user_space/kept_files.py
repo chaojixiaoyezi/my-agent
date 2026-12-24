@@ -497,6 +497,13 @@ def _user_repo(root: Path, *, writable: bool) -> RuntimeRepository:
     return repo
 
 
+# LLM: SQLite 在一个进程里按库共用一份 -shm 登记。先有人以 readonly_shm 打开（上次没正常退出、-shm 还留着时），
+#   同进程这时再打开的写连接就全成了只读，写入一直失败到这些连接全部关掉（3.53.1 和 3.55.0 实测）。所以只有从不写库的进程才用它。
+# 函数用途: 这个进程只读打开一个库时，能不能连 -shm 也只读。
+def may_keep_shm_readonly() -> bool:
+    return not _WRITABLE_PROCESS
+
+
 # LLM: 库已经开在本进程里就借那条连接看，不再打开一次文件；没开着的（冷用户、别的进程）才只读打开，用完即关。
 #   借来的取原连接，不经过写门：看的人自己开的 BEGIN 只是读快照，不占写锁。借用不替这个人续期。
 # 函数用途: 给一次只读探针一条连接。
@@ -509,10 +516,11 @@ def _enter_probe_connection(probe: _ReadonlyProbeState) -> sqlite3.Connection:
             return enter(_borrow_gateway_connection(probe.db_path, initialize=False))
         return enter(readonly_sqlite_connection(
             probe.db_path, blocking=False, deadline=probe.deadline, timeout=0.0, require_private_directory=False,
-            stable_wal_snapshot=True, readonly_shm=True,
+            stable_wal_snapshot=True, readonly_shm=may_keep_shm_readonly(),
         ))
     if runtime_connection_served_at(probe.db_path) is None:
-        return enter(_user_repo(probe.root, writable=False)._runtime_connection(deadline=probe.deadline, readonly_shm=True))
+        return enter(_user_repo(probe.root, writable=False)._runtime_connection(
+            deadline=probe.deadline, readonly_shm=may_keep_shm_readonly()))
     conn = enter(_user_repo(probe.root, writable=True)._kept_read_connection())._connection
     enter(_deadline_progress_guard(conn, probe.deadline, native_timeout=0.0, reused=True, interrupted_out=[False]))
     return conn
@@ -662,8 +670,8 @@ def _borrow_read_connection(
             yield conn
         return
     writable = _WRITABLE_PROCESS if writable_hint is None else writable_hint
-    if not writable:
-        with _user_repo(root, writable=False)._runtime_connection(readonly_shm=True) as conn:
+    if not writable and (not _WRITABLE_PROCESS or runtime_connection_served_at(db_path) is None):
+        with _user_repo(root, writable=False)._runtime_connection(readonly_shm=may_keep_shm_readonly()) as conn:
             yield conn
         return
     repo = _user_repo(root, writable=True)

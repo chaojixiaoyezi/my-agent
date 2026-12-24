@@ -614,12 +614,13 @@ def _catchup_grant(root, owner, *, require_ticket):
     """原代际和导出门。仅用现有只读快照，热库缺配对侧件就让位，不重开读设施。"""
     from ..runtime_db.recovery_guard import runtime_db_recovery_pending
     from ..runtime_db.schema import require_runtime_schema_generation
+    from .kept_files import may_keep_shm_readonly
     from .storage_control import runtime_snapshot
 
     path = runtime_db_path(root)
     if not owner.runtime_id or os.path.lexists(path.with_name(path.name + "-journal")):
         return None
-    with runtime_snapshot(path, blocking=False, readonly_shm=True) as db:
+    with runtime_snapshot(path, blocking=False, readonly_shm=may_keep_shm_readonly()) as db:
         require_runtime_schema_generation(db)
         owner.check()
         if (runtime_db_recovery_pending(path) or not storage_headers(db)[1]
@@ -631,6 +632,7 @@ def _catchup_grant(root, owner, *, require_ticket):
 def _bound_workspace(ticket, stamp):
     """同一快照严核原域版本、已发布户票及该工作区，不借另一库的同户切换。"""
     from ..io.readonly_sqlite import readonly_sqlite_connection
+    from .kept_files import may_keep_shm_readonly
 
     root = ticket.root
     main = _main(root)
@@ -644,7 +646,7 @@ def _bound_workspace(ticket, stamp):
                 or os.path.lexists(owner.path.with_name(owner.path.name + "-journal"))):
             return False
         with readonly_sqlite_connection(owner.path, blocking=False, stable_wal_snapshot=True,
-                                        require_private_directory=False, readonly_shm=True) as db:
+                                        require_private_directory=False, readonly_shm=may_keep_shm_readonly()) as db:
             db.execute("BEGIN")
             domain = state.LOCAL_STORE_SHORT_BODY
             row = db.execute("SELECT epoch FROM owner_header WHERE id=1").fetchone()

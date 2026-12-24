@@ -3,12 +3,18 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
 from agent_py_agent.agent.conversation import ConversationStore
 from agent_py_agent.agent.conversation.session_tasks import SessionTask
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.io import readonly_sqlite
+from agent_py_agent.agent.runtime_db.schema import park_runtime_connections
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.kept_file_families import FAMILIES
 
@@ -140,3 +146,42 @@ def test_a_bad_source_undoes_only_itself(tmp_path):
             older.drop_database(b)
             raise ValueError("damaged")
     assert set(older._files) == {a, b} and not older._databases
+
+
+# 上次没正常退出时，库旁边还留着 -wal 和 -shm，这时本进程里谁也没开着它。
+def _left_behind(path: Path, scope_root: Path) -> None:
+    code = ("import os, sys\nfrom pathlib import Path\nfrom agent_py_agent.agent.runtime_db.schema import park_runtime_connections\n"
+            "from agent_py_agent.agent.user_space import kept_files\nkept_files.declare_writable_process()\n"
+            "with park_runtime_connections():\n    kept_files.write(Path(sys.argv[1]), b'{}')\n    os._exit(0)\n")
+    subprocess.run([sys.executable, "-c", code, str(path)], check=True, timeout=60)
+    assert any(scope_root.glob("*.db-shm")) or any(scope_root.glob("*.sqlite3-shm"))
+
+
+@pytest.mark.parametrize("scope", ["user", "gateway"])
+def test_a_look_never_makes_a_writer_of_the_same_process_readonly(tmp_path, scope):
+    if scope == "user":
+        root = _person(tmp_path)
+        path = _task_path(root, "task-1")
+    else:
+        root = tmp_path / "gateway"
+        path = gateway_paths_from_root(root).inbox / "ask-1.json"
+    _left_behind(path, root)
+    with kept_files.readonly_probe_scope(root, scope=scope) as look:
+        assert look().execute("SELECT count(*) FROM kept_files").fetchone()[0] >= 1
+        with ThreadPoolExecutor(1) as somebody:
+            somebody.submit(kept_files.write, path, b'{"n": 1}').result(timeout=30)
+    assert kept_files.read(path) == b'{"n": 1}'
+
+
+def test_a_mark_is_asked_over_the_connection_that_is_already_open(tmp_path, monkeypatch):
+    person = _person(tmp_path)
+    path = _task_path(person, "task-1")
+    with park_runtime_connections():
+        kept_files.write(path, b"{}")
+        kept_files._ENABLED_FAMILIES.clear()
+        opened = []
+        real = readonly_sqlite.readonly_sqlite_connection
+        monkeypatch.setattr(readonly_sqlite, "readonly_sqlite_connection",
+                            lambda *args, **options: opened.append(args) or real(*args, **options))
+        assert kept_files.active_ref(path) is not None and kept_files.read(path) == b"{}"
+    assert opened == []

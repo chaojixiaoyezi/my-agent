@@ -4649,16 +4649,32 @@ def _runtime_db_paths(home):
         (Path(home.owner_workspace_dir) / "runtime/workspaces").glob("*/runtime.db"))) if path.exists())
 
 
+# LLM: 规划整轮都在本人库的只读范围里。再用普通只读方式打开同一个库会重建它的 -wal/-shm，外层那份冷快照当场作废，
+#   整片规划白做；所以范围里的本人库借用同一个连接，别处的库照旧自己开。
+# 函数用途: 只读打开一个运行库。
+@contextmanager
+def _runtime_reader(home, path):
+    from ..io.sqlite_pool import open_budgeted_sqlite
+    from ..user_space import kept_files
+
+    owner = Path(home.owner_home_dir)
+    db = kept_files.current_readonly_probe_connection(owner)[1] if path == kept_files.db_path_for_root(owner, "user") else None
+    if db is not None:
+        yield db
+        return
+    with closing(open_budgeted_sqlite(path, path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)) as db:
+        db.execute("PRAGMA query_only=ON")
+        yield db
+
+
 # LLM: query_only+mode=ro，原schema的lease锁先核；不认投影正文、不补猜缺失表的无锁事实。
 # 函数用途: 用既有资源锁判断scratch是否可清理；任一库未知则不删。
 def _runtime_unlocked(home, now):
-    from ..io.sqlite_pool import open_budgeted_sqlite
     try:
         for path in _runtime_db_paths(home):
             if path.is_symlink() or not path.is_file():
                 return False
-            with closing(open_budgeted_sqlite(path, path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)) as db:
-                db.execute("PRAGMA query_only=ON")
+            with _runtime_reader(home, path) as db:
                 if db.execute("SELECT 1 FROM resource_locks WHERE lease_expires_at > ? LIMIT 1", (now.timestamp(),)).fetchone():
                     return False
         return True
@@ -4669,7 +4685,6 @@ def _runtime_unlocked(home, now):
 # LLM: 同一只读快照精确查run/task身份，所有匹配运行都须terminal；不把DB更新时钟当来源权威。
 # 函数用途: 为仍写RUNNING的恢复档案取得终态及完成时间，任何冲突/未知返回None。
 def runtime_terminal(home, task_root, state, now):
-    from ..io.sqlite_pool import open_budgeted_sqlite
     if not _runtime_unlocked(home, now):
         return None
     run_id = str(state.get("run_id") or task_root.name)
@@ -4677,12 +4692,10 @@ def runtime_terminal(home, task_root, state, now):
     matches = []
     try:
         for path in _runtime_db_paths(home):
-            with closing(open_budgeted_sqlite(path, path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)) as db:
-                db.execute("PRAGMA query_only=ON")
-                db.execute("BEGIN")
-                rows = db.execute("SELECT status, updated_at FROM agent_runs WHERE run_id=? OR agent_run_id=?", (run_id, run_id)).fetchall()
-                if task_id:
-                    rows += db.execute("SELECT status, MAX(updated_at, closed_at) FROM task_runs WHERE task_id=?", (task_id,)).fetchall()
+            with _runtime_reader(home, path) as db:
+                rows = db.execute("SELECT status, updated_at FROM agent_runs WHERE run_id=? OR agent_run_id=? "
+                                  "UNION ALL SELECT status, MAX(updated_at, closed_at) FROM task_runs WHERE task_id=?",
+                                  (run_id, run_id, task_id or None)).fetchall()
                 if not rows:
                     continue
                 if any(str(status).upper() not in {"DONE", "FAILED", "CANCELLED"} or _timestamp(stamp) is None

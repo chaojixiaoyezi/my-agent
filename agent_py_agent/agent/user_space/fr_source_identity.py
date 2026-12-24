@@ -145,9 +145,11 @@ def _registration(db):
         return b''
     from ..io.readonly_sqlite import readonly_sqlite_connection
     from ..local_storage.short_body_export import workspace_value
+    from .kept_files import may_keep_shm_readonly
 
-    # 只读一行原有工作区身份。无读回能力、缺库/身份或无法无写入地观察 WAL 一律未知，不造新库。
-    with readonly_sqlite_connection(db, blocking=False, stable_wal_snapshot=True, readonly_shm=True) as conn:
+    # 只读一行原有工作区身份。无读回能力、缺库或缺身份一律未知，不造新库。
+    with readonly_sqlite_connection(db, blocking=False, stable_wal_snapshot=True,
+                                    readonly_shm=may_keep_shm_readonly()) as conn:
         return workspace_value(db, conn)
 
 
