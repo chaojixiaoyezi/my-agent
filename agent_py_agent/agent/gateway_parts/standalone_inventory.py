@@ -672,32 +672,33 @@ def _conversation_sources(home, owner, root, runtime, namespaces, files):
 
     base = tuple(root.relative_to(home).parts)
     links, threads = {}, set()
-    for kind in ("tasks", "session_tasks", "threads", "session_tasks/inputs"):
-        parts = (*base, *kind.split("/"))
-        dir_path = home.joinpath(*parts)
-        namespace = _directory(home, parts)
-        namespaces["/".join(parts)] = namespace
-        seen_names = set()
-        if kept_files.active_dir(dir_path) is not None:
-            for name in kept_files.listing(dir_path, "*.json"):
-                raw = kept_files.read(dir_path / name)
-                files["/".join((*parts, name))] = hashlib.sha256(raw).hexdigest()
-                row = json.loads(raw)
-                if not isinstance(row, dict):
-                    _reject("invalid_json_object", "/".join((*parts, name)))
+    with kept_files.readonly_probe_scope(owner.home_dir, scope="user"):
+        for kind in ("tasks", "session_tasks", "threads", "session_tasks/inputs"):
+            parts = (*base, *kind.split("/"))
+            dir_path = home.joinpath(*parts)
+            namespace = _directory(home, parts)
+            namespaces["/".join(parts)] = namespace
+            seen_names = set()
+            if kept_files.active_dir(dir_path) is not None:
+                for name in kept_files.listing(dir_path, "*.json"):
+                    raw = kept_files.read(dir_path / name)
+                    files["/".join((*parts, name))] = hashlib.sha256(raw).hexdigest()
+                    row = json.loads(raw)
+                    if not isinstance(row, dict):
+                        _reject("invalid_json_object", "/".join((*parts, name)))
+                    _conversation_record(kind, row, name, owner, runtime, (links, threads))
+                    seen_names.add(name)
+            for name in namespace[1]:
+                if name in seen_names:
+                    continue
+                if kind == "session_tasks" and name in {"inputs", "dedupe", "body"}:
+                    _directory(home, (*parts, name))
+                    continue
+                if name.endswith(".lock"):
+                    read_bytes_beneath(home, (*parts, name), max_bytes=16384, require_dir_fd=True)
+                    continue
+                row = _json(home, (*parts, name), files)
                 _conversation_record(kind, row, name, owner, runtime, (links, threads))
-                seen_names.add(name)
-        for name in namespace[1]:
-            if name in seen_names:
-                continue
-            if kind == "session_tasks" and name in {"inputs", "dedupe", "body"}:
-                _directory(home, (*parts, name))
-                continue
-            if name.endswith(".lock"):
-                read_bytes_beneath(home, (*parts, name), max_bytes=16384, require_dir_fd=True)
-                continue
-            row = _json(home, (*parts, name), files)
-            _conversation_record(kind, row, name, owner, runtime, (links, threads))
 
 
 # LLM: 仅真实持锁正常stop writer调用，先建立原SQLite读取设施；不把这一准备采样当责任证据，迁移后继不调用。
