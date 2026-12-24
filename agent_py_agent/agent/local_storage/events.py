@@ -433,13 +433,13 @@ class LocalStoreEventMixin:
         records: list[dict[str, Any]] = []
 
         def sql_rows():
-            for event_type, record_id, payload in entries:
+            for event_type, record_id, payload, *written_at in entries:
                 event = LocalStoreEvent(
                     event_id=str(uuid.uuid4()),
                     event_type=event_type,
                     record_id=record_id,
                     payload=payload,
-                    created_at=time.time(),
+                    created_at=(*written_at, None)[0] or time.time(),
                 )
                 payload_json = json.dumps(payload, ensure_ascii=False, sort_keys=True)
                 yield (event.event_id, event.event_type, event.record_id, payload_json, event.created_at)

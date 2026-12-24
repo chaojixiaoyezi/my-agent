@@ -113,6 +113,8 @@ class LocalRecordInput:
     metadata: dict[str, Any] | None = None
     visibility: str = "private"
     record_id: object | None = None
+    # 先排队、晚一点才写的行带着当时的时间；不给就是现在写。
+    written_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -127,6 +129,7 @@ class LocalRecordLogInput:
     event_type: str = "local_record_logged"
     # S2-7：调用方给出的精简事件载荷；None 时沿用 source_type/source_id/title 加全部 metadata。
     event_payload: dict[str, Any] | None = None
+    written_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -547,7 +550,7 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
             self._write_digest_body_if_absent(content_path, params.content)
             if migrate_legacy:
                 self._sync_migrated_bucket()
-        now = time.time()
+        now = params.written_at or time.time()
         return _PreparedRecord(
             record_id=cpu.record_id,
             source_type=cpu.source_type,
@@ -808,10 +811,21 @@ class _LocalStoreRecordLogger:
     def get_record(self, record_id: str) -> LocalSearchResult | None:
         """按 ID 读取一条记录。"""
 
+        self.take_waiting_rows()
         with self._connection() as conn:
             read = self._record_reader(conn)
             row = conn.execute("SELECT * FROM records WHERE id = ?", (record_id,)).fetchone()
             return read(row) if row else None
+
+    # 函数用途: 一条要写的记录在库里的编号，和写入时算的一样。
+    def record_id_of(self, params: LocalRecordInput | LocalRecordLogInput) -> str:
+        return str(params.record_id or self.make_record_id(params.source_type.strip() or "unknown", params.source_id.strip()))
+
+    # 函数用途: 这些记录最后一次写入的时间；没有的不在结果里。
+    def record_times(self, record_ids: Sequence[str]) -> dict[str, float]:
+        with self._connection() as conn:
+            return dict(conn.execute("SELECT id, updated_at FROM records WHERE id IN (SELECT value FROM json_each(?))",
+                                     (json.dumps(list(record_ids)),)).fetchall())
 
     @staticmethod
     def make_record_id(source_type: str, source_id: str) -> str:
@@ -1265,7 +1279,7 @@ def _upsert_records_batch(store, records: Sequence[LocalRecordInput | LocalRecor
         with store._connection() as conn:
             if ticket:
                 ticket.check_local(store, conn)
-            event_entries: list[tuple[str, str, dict[str, Any]]] = []
+            event_entries: list[tuple[str, str, dict[str, Any], float | None]] = []
             newest = {cpu.record_id: position for position, cpu in enumerate(preps)}
             for position, (item, cpu) in enumerate(zip(items, preps, strict=True)):
                 if newest[cpu.record_id] == position:
@@ -1296,9 +1310,10 @@ def _upsert_records_batch(store, records: Sequence[LocalRecordInput | LocalRecor
                         "visibility": cpu.visibility,
                         "content_hash": cpu.content_hash,
                     },
+                    item.written_at,
                 ))
                 if (logged := _logged_event(item)) is not None:
-                    event_entries.append((logged[0], cpu.record_id, logged[1]))
+                    event_entries.append((logged[0], cpu.record_id, logged[1], item.written_at))
             # 批末仍被引用的不入账。其他候选留给已有的独占维护按最终引用和字节处理，
             # 共享写阶段不擦文件：另一位写者可能已选用同一份长正文，还没提交记录。
             unreferenced = [

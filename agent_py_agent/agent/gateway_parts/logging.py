@@ -25,6 +25,7 @@ from ..local_storage.records import (
     LocalRecordInput,
     LocalRecordLogInput,
 )
+from ..local_storage.waiting_rows import hold
 from ..runtime_errors import runtime_error_report
 
 if TYPE_CHECKING:
@@ -56,8 +57,9 @@ class GatewayPayloadLogParams:
     response_path: Path | None = None
 
 
-# LLM: 检索库只是投影：规范会话正文和请求终态都在别处。一问一答合成一笔，在答完时写；要动用工具的回合可能跑很久，
-#   第一个工具开始时先写一次，别的会话随即搜得到这个问题。进程中途被杀，没写的行由接着做这个请求的那一次补上。
+# LLM: 检索库只是投影：规范会话正文和请求终态都在别处。一问一答合成一笔，答完时排进本人运行库的队里，攒够一组才写检索库
+#   （local_storage/waiting_rows.py），谁来查都先收队里的；要动用工具的回合可能跑很久，第一个工具开始时先排一次，
+#   别的会话随即搜得到这个问题。进程中途被杀，没排进去的行由接着做这个请求的那一次补上。
 #   几个工具同时开始会同时来写，所以用队列，每行只被取走一次。写失败照原来的办法报告，不抛给回合。
 class RequestIndexRows:
     """一次请求要写进检索库的行：先攒着，合成一笔写。"""
@@ -81,7 +83,8 @@ class RequestIndexRows:
         if not batch:
             return
         try:
-            self._agent.local_store.upsert_records(batch)
+            if not hold(self._agent.local_store, batch):
+                self._agent.local_store.upsert_records(batch)
         except Exception as exc:
             _report_gateway_side_effect_error("request_index_rows", self._request_id, exc)
 

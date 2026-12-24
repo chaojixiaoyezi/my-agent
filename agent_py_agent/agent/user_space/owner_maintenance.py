@@ -1523,6 +1523,7 @@ def _prune_derived_store(db_path: Path, *, now: datetime, protected_refs=None, r
         from ..local_storage import LocalStore
 
         store = LocalStore(db_path)
+        store.take_waiting_rows()
         with store._connection() as conn:
             large = conn.execute("SELECT 1 FROM records LIMIT 1 OFFSET 256").fetchone() is not None
             saved = conn.execute("SELECT value FROM metadata WHERE key='derived_scan_cursor'").fetchone()

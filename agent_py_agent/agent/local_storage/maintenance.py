@@ -611,6 +611,7 @@ class LocalStoreMaintenanceMixin:
     def stats(self) -> dict[str, Any]:
         """返回本地事实源的当前状态。"""
 
+        self.take_waiting_rows()
         with self._connection() as conn:
             record_count = conn.execute("SELECT COUNT(*) FROM records").fetchone()[0]
             event_count = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]

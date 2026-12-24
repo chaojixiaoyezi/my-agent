@@ -313,6 +313,10 @@ def test_minimal_duck_typed_store_thread_like_defaults_budget(tmp_path: Path):
         def _row_to_result(row, *, score=0.0):
             return backing._row_to_result(row, score=score)
 
+        @staticmethod
+        def take_waiting_rows():
+            backing.take_waiting_rows()
+
     minimal = MinimalStore()
     assert not hasattr(minimal, "scan_slice_ms")
     hits = search_records_in_thread(minimal, "ab", ThreadSearch("thr-duck", None, 5))

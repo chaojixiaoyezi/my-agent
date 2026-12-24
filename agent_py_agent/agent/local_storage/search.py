@@ -98,6 +98,7 @@ class LocalStoreSearchMixin:
             return []
         if not clean_query:
             return self.list_recent(limit=limit, source_type=source_type, visibility=visibility)
+        self.take_waiting_rows()
         if self.fts_available:
             hits = self._safe_search_fts(clean_query, limit=limit, source_type=source_type, visibility=visibility)
             if hits:
@@ -120,6 +121,7 @@ class LocalStoreSearchMixin:
     ) -> list[LocalSearchResult]:
         if limit <= 0:
             return []
+        self.take_waiting_rows()
         where, params = self._record_filters(source_type=source_type, visibility=visibility)
         with self._connection() as conn:
             read = _record_reader(self, conn)
@@ -382,6 +384,7 @@ def search_records_in_thread(store: Any, query: str, scope: ThreadSearch) -> lis
     clean_query, clean_scope = query.strip(), ThreadSearch(scope.thread_id.strip(), scope.source_type, scope.limit)
     if clean_scope.limit <= 0 or not clean_query or not clean_scope.thread_id:
         return []
+    store.take_waiting_rows()
     fts_query = store._fts_query(clean_query) if store.fts_available else ""
     if fts_query:
         try:
@@ -511,6 +514,7 @@ def _append_optional_filter(
 
 def search_records_with_authority(store, *, query, source_type, limit, authorize, anchor=None, after=False):
     """canonical来源裁决在结果LIMIT前执行；数据库工作量和核源量分别受固定预算保护。"""
+    store.take_waiting_rows()
     use_fts = bool(query and store.fts_available and store._fts_query(query))
     selected, incomplete, ticks = [], False, 0
     with store._connection() as conn:

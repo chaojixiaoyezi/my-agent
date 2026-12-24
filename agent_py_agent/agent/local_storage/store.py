@@ -5,11 +5,14 @@ from __future__ import annotations
 
 """Composition root for LocalStore persistence, search, events, and ledgers."""
 
+import logging
+import sqlite3
 from pathlib import Path
 from threading import local
 
 from ..contracts.storage_lane_budget import Period
 from ..task_registry import TaskRegistry
+from ..user_space import kept_files
 from .control_plane import LocalStoreControlPlaneMixin
 from .control_plane_panel import LocalStoreSharedProgressPanelMixin
 from .events import LocalStoreEventMixin
@@ -20,6 +23,10 @@ from .runtime_gate_ledger import LocalStoreRuntimeGateLedgerMixin
 from .schema import LocalStoreSchemaMixin
 from .search import LocalStoreSearchMixin, normalize_scan_slice_ms
 from .tool_operations import LocalStoreToolOperationMixin
+from .waiting_rows import take
+
+_LOG = logging.getLogger(__name__)
+
 
 # LLM: 每个实例保留原文件/schema归属；临时连接限调用线程，搜索、事件及账本仍沿各自领域实现。
 
@@ -78,6 +85,17 @@ class LocalStore(
     @property
     def fts_available(self) -> bool:
         return self.enable_fts and self._fts_available
+
+    # LLM: 每个查记录的入口先走这里，刚说过的话也查得到。不会写库的进程收不了，查到的可能少最近十几句。
+    # 函数用途: 查之前，把排着的检索行收进来。
+    def take_waiting_rows(self) -> None:
+        if not kept_files.is_writable_process():
+            return
+        try:
+            take(self)
+        except (OSError, sqlite3.Error) as exc:
+            # keep: 磁盘满、库正忙时写不进去，已有的照样能查；排着的行还在，下次查或下次写再收
+            _LOG.warning("SEARCH_ROWS_STILL_WAITING store=%s error=%s", self.db_path, type(exc).__name__)
 
 
 __all__ = ["LocalStore"]

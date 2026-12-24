@@ -28,6 +28,7 @@ def person_table_exports() -> tuple[TableExport, ...]:
     from ..agent.conversation.guidance_pending_index import export_guidance_to_files
     from ..agent.conversation.observation_index import export_observations_to_files
     from ..agent.gateway_parts.history_ledger import export_gateway_history_for_1208
+    from ..agent.local_storage.waiting_rows import export_waiting_rows
     from ..agent.observability.task_call_retention import export_task_calls_sqlite_for_rollback
     from ..agent.run_intent_index import export_runtime_fact_locators
     from ..agent.user_space.fr_export_fc_d import export_wake_state_to_1208
@@ -54,6 +55,7 @@ def person_table_exports() -> tuple[TableExport, ...]:
           "gateway_history_facts"), export_gateway_history_for_1208),
         (("wake_locators", "wake_root_locators", "wake_meta"), export_wake_state_to_1208),
         (("tok_turns", "tok_summary"), export_token_ledgers_to_1208),
+        (("search_rows_waiting",), export_waiting_rows),
     )
 
 

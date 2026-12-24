@@ -1137,6 +1137,14 @@ _BASE_RUNTIME_SQL = (
         PRIMARY KEY(root_key, session_id)
     ) WITHOUT ROWID
     """,
+    # 检索库的行先排在这里，攒够一组一起写（local_storage/waiting_rows.py）；store 是检索库在本人主文件夹里的位置。
+    """
+    CREATE TABLE IF NOT EXISTS search_rows_waiting (
+        seq INTEGER PRIMARY KEY,
+        store TEXT NOT NULL,
+        body BLOB NOT NULL
+    )
+    """,
 )
 
 
