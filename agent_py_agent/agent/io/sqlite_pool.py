@@ -475,7 +475,10 @@ def retire_idle_connections(
     """回收空闲连接；Gateway 可给全进程巡检传入每片条数和单调钟截止时间。"""
     cutoff = _now() if now is None else now
     if path is not None:
-        return _REGISTRY.retire_idle(cutoff, path=_absolute(path))
+        from ..runtime_db.recovery_guard import sweep_parked_runtime_connections
+
+        target = _absolute(path)
+        return _REGISTRY.retire_idle(cutoff, path=target) + sweep_parked_runtime_connections(cutoff, path=target)
     if max_entries is not None and deadline is not None:
         return _retire_idle_slice(cutoff, max_entries, deadline)
 

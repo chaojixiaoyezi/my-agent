@@ -1408,15 +1408,24 @@ def parked_retirement_candidates(now, deadline):
         yield int(claimed and _close_parked_quietly(record))
 
 
-def sweep_parked_runtime_connections(now) -> int:
+def sweep_parked_runtime_connections(now, *, path: Path | None = None) -> int:
     from ..io.sqlite_pool import SQLITE_POOL_IDLE_TIMEOUT_SECONDS
 
+    target = None if path is None else _path(path)
     with _PARKED_LOCK:
-        paths = tuple(_PARKED_BY_PATH)
-    closed = sum(retire_parked_runtime_connections(path) for path in paths if runtime_db_recovery_pending(path))
+        if target is None:
+            paths = tuple(_PARKED_BY_PATH)
+        else:
+            paths = (target,) if target in _PARKED_BY_PATH else ()
+    closed = sum(retire_parked_runtime_connections(item) for item in paths if runtime_db_recovery_pending(item))
     expired = []
     with _PARKED_LOCK:
-        for key, stack in tuple(_PARKED.items()):
+        items = (
+            tuple((key, _PARKED[key]) for key in tuple(_PARKED_BY_PATH.get(target, ())))
+            if target is not None
+            else tuple(_PARKED.items())
+        )
+        for key, stack in items:
             keep = [record for record in stack if now - record["parked_since"] < SQLITE_POOL_IDLE_TIMEOUT_SECONDS]
             removed = [record for record in stack if now - record["parked_since"] >= SQLITE_POOL_IDLE_TIMEOUT_SECONDS]
             if not removed:
