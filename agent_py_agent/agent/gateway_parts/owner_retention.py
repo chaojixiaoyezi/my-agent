@@ -2858,12 +2858,18 @@ def _seal_kept_gateway_receipts_slice(paths, *, locator, before, max_entries, ma
                 if chunk_cas:
                     if writers_drained is None:
                         writers_drained = gateway_lock_writers_drained(paths)
-                    if (writers_drained and supports_sealed_chunk_replay(row)
-                            and gateway_terminal_references_drained(paths, req_id, row)):
+                    if not supports_sealed_chunk_replay(row):
+                        chunk_reason = 'chunk_reader_drain_unconfirmed'
+                    elif not writers_drained:
+                        chunk_reason = 'chunk_writer_drain_unconfirmed'
+                    elif not gateway_terminal_references_drained(paths, req_id, row):
+                        chunk_reason = 'chunk_reference_drain_unconfirmed'
+                    else:
+                        chunk_reason = None
+                    if chunk_reason is None:
                         cas_items.extend((fam, ck, rev) for fam, ck, rev, _ in chunk_cas)
                     else:
-                        for _, _, _, rel in chunk_cas:
-                            _receipt_deferral(result, req_id, rel, 'receipt_chunk_replay_not_ready')
+                        _receipt_deferral(result, req_id, f'requests/terminal/{req_id}.json', chunk_reason)
             deleted = kept_files.delete_batch_cas(paths.root, cas_items, scope='gateway', durable=True)
             result['sealed_requests'] += sum(1 for fam, _ in deleted if fam == 'gateway_request_terminal')
         if hit_budget or page_reached_end:
