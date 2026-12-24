@@ -2271,7 +2271,7 @@ def gateway_lock_sidecar_dirs(paths: GatewayPaths) -> tuple[Path, ...]:
         paths.root / "client_outbox",
         paths.root / "control_operations",
     )
-    return tuple(folder for folder in candidates if kept.active_dir(folder) is None)
+    return tuple(folder for folder in candidates if kept.active_dir(folder, for_write=False) is None)
 
 
 # LLM: 队列计数只投影目录事实，不读取请求或参与准入；scandir 复用目录类型，避免逐文件 stat 抢占状态线程。

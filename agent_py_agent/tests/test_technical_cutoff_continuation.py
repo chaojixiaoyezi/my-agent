@@ -230,14 +230,14 @@ def test_new_input_invalidates_before_append_and_failure_stays_conservative(setu
     agent, store, thread, ctx = setup
     record_closeout(agent, ctx)
     signal = _wake(store)
-    original_append = store_messages.append_private_jsonl_records_unlocked
+    original_append = store_messages._append_entry_single_open
     def failed_append(*args, **kwargs):
         assert not claim_wake(agent, store, signal)
         raise OSError('append failed after input invalidation')
-    monkeypatch.setattr(store_messages, 'append_private_jsonl_records_unlocked', failed_append)
+    monkeypatch.setattr(store_messages, '_append_entry_single_open', failed_append)
     with pytest.raises(OSError, match='append failed'):
         store.messages.append({'thread_id': thread.thread_id, 'role': 'user', 'content': '新输入'})
-    monkeypatch.setattr(store_messages, 'append_private_jsonl_records_unlocked', original_append)
+    monkeypatch.setattr(store_messages, '_append_entry_single_open', original_append)
     assert not claim_wake(agent, store, signal)
     assert receipt_for(store.tasks.load('task-1')).status == 'void'
 
