@@ -13,11 +13,11 @@ import json
 import math
 import os
 import sqlite3
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from time import monotonic
 from typing import Any
 
 from ..runtime_errors import DataCorruptionError
@@ -542,7 +542,7 @@ def switch_usage_space(
             )}
             stems.sort(key=lambda stem: stem in failures)
         for pos, stem in enumerate(stems):
-            if (limit is not None and pos >= limit) or (deadline is not None and monotonic() >= deadline):
+            if (limit is not None and pos >= limit) or (deadline is not None and time.monotonic() >= deadline):
                 retry = True
                 conn.executemany(
                     "INSERT OR IGNORE INTO model_usage_source_issues VALUES(?,?,'pending_adoption',1)",
@@ -845,6 +845,7 @@ def append_event_in_db(
     identity_fn: Callable[[ThreadModelUsageEvent], dict[str, Any]],
     replay_fn: Callable[[ThreadModelUsageEvent, ThreadModelUsageEvent, bool], ThreadModelUsageEvent],
     delta_fn: Callable[[ThreadModelUsageEvent, dict[str, Any] | None, list[dict[str, Any]]], ThreadModelUsageEvent],
+    require_thread: Callable[[str], Any],
 ) -> ThreadModelUsageEvent:
     family_name = family_name_for_space(space)
     is_snap = snapshot_request is not None
@@ -855,6 +856,7 @@ def append_event_in_db(
             return replay_fn(replayed, snapshot, is_snap)
     scope_key = encode_scope_key(scope_fn(snapshot.to_dict()))
     with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
+        require_thread(snapshot.thread_id)  # 会话可能刚被清掉，在同一笔里再看，不给它留下用量
         if not checked:
             switch_usage_space(owner_root, space, directory, scope_fn=scope_fn, identity_fn=identity_fn)
         _require_thread_source(conn, space, snapshot.thread_id)

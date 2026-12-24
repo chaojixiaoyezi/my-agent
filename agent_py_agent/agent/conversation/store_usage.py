@@ -7,10 +7,10 @@ import json
 import re
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Iterable
 from dataclasses import replace
 from pathlib import Path
-from time import monotonic
 from typing import Any
 
 from ..common.json_io import (
@@ -242,7 +242,6 @@ class ModelUsageStore:
     # 函数用途: 幂等追加精确用量，属主空间直接写入 runtime.db model_usage_events。
     def append_once(self, request: dict[str, Any]) -> ThreadModelUsageEvent:
         event = _thread_model_usage_event(request)
-        self._require_thread(event.thread_id)
         if self._resolved_space is not None:
             owner_root, space = self._resolved_space
             return append_event_in_db(
@@ -255,7 +254,9 @@ class ModelUsageStore:
                 identity_fn=_model_usage_identity_payload,
                 replay_fn=self._replay,
                 delta_fn=self._delta_event,
+                require_thread=self._require_thread,
             )
+        self._require_thread(event.thread_id)
         return self._append_unrooted_file(event, snapshot_request=None)
 
     # LLM: 按同范围摘要计算单调 delta；点查和插入在同一 runtime.db 事务内完成，重放零二次写事务。
@@ -266,7 +267,6 @@ class ModelUsageStore:
     ) -> ThreadModelUsageEvent:
         request = _snapshot_event_request(request)
         snapshot = _thread_model_usage_event(request)
-        self._require_thread(snapshot.thread_id)
         if self._resolved_space is not None:
             owner_root, space = self._resolved_space
             return append_event_in_db(
@@ -279,7 +279,9 @@ class ModelUsageStore:
                 identity_fn=_model_usage_identity_payload,
                 replay_fn=self._replay,
                 delta_fn=self._delta_event,
+                require_thread=self._require_thread,
             )
+        self._require_thread(snapshot.thread_id)
         return self._append_unrooted_file(snapshot, snapshot_request=request)
 
     def _append_unrooted_file(
@@ -315,7 +317,7 @@ class ModelUsageStore:
         if type(limit) is not int or not 1 <= limit <= 128:
             raise ValueError("usage source prepare limit must be 1..128")
         empty = {"coverage": "complete", "sources_examined": 0, "cursor": None, "errors": []}
-        if deadline is not None and monotonic() >= deadline:
+        if deadline is not None and time.monotonic() >= deadline:
             return {**empty, "coverage": "partial", "errors": [{"code": "budget", "count": 1}]}
         if self._resolved_space is None:
             if _has_legacy_usage_artifacts(self._directory):

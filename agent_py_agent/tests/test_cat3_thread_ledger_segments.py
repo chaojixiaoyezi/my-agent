@@ -16,7 +16,6 @@ from agent_py_agent.agent.conversation import (
     ConversationStore,
     store_observations,
     store_usage,
-    usage_index,
 )
 from agent_py_agent.agent.conversation import thread_ledger_segments as segments
 from agent_py_agent.agent.conversation.models import ObservationEvent
@@ -51,8 +50,8 @@ def _wire_bytes(event):
 
 def _inject_limit(monkeypatch, store, maximum):
     # 只通过真实函数参数缩小阈值，不增加配置、不替换封段或账本实现。
-    monkeypatch.setattr(store.model_usage, "_append_indexed",
-                        partial(store.model_usage._append_indexed, max_bytes=maximum))
+    monkeypatch.setattr(store.model_usage, "_append_unrooted_file",
+                        partial(store.model_usage._append_unrooted_file, max_bytes=maximum))
 
 
 def _active_size(path):
@@ -74,7 +73,6 @@ def test_usage_three_seals_exact_totals_and_byte_cursor_pages(ledger_store, monk
         assert entry["bytes"] == len(raw)
         assert entry["rows"] == raw.count(b"\n")
         assert entry["sha256"] == hashlib.sha256(raw).hexdigest()
-        assert entry["carry"]["totals"]
     summary = store.model_usage.summary(thread)
     assert summary == store.model_usage._exact_summary(thread)
     assert summary["event_count"] == len(events)
@@ -90,26 +88,6 @@ def test_usage_three_seals_exact_totals_and_byte_cursor_pages(ledger_store, monk
         cursor += sum(len(_wire_bytes(event)) for event in page)
     assert paged == events
     assert ConversationStore(store.storage.root).model_usage.summary(thread) == summary
-
-
-def test_usage_cold_index_seeds_carry_without_reading_archived_rows(ledger_store, monkeypatch):
-    store, thread = ledger_store
-    _inject_limit(monkeypatch, store, 4000)
-    for number in range(11):
-        store.model_usage.append_once(_request(thread, number))
-    expected = store.model_usage.summary(thread)
-    store.model_usage._index(thread).path.unlink()
-    reader = usage_index._reader
-
-    def active_only(path):
-        assert path.parent == store.storage.model_usage_dir, "summary 不应读取封存正文"
-        return reader(path)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(usage_index, "_reader", active_only)
-        assert store.model_usage.summary(thread) == expected
-    assert store.model_usage.append_once(_request(thread, 0)).event_id == "usage-0"
-    assert store.model_usage.summary(thread) == expected
 
 
 def test_usage_snapshot_prior_and_conflicts_survive_rotation_and_index_loss(ledger_store, monkeypatch):
@@ -132,7 +110,6 @@ def test_usage_snapshot_prior_and_conflicts_survive_rotation_and_index_loss(ledg
         requests.append(request)
         events.append(store.model_usage.append_snapshot_once(request))
     assert [event.model_calls["usage_breakdown"]["provider"]["input_tokens"] for event in events] == [7] * 4
-    store.model_usage._index(thread).path.unlink()
     reopened = ConversationStore(store.storage.root).model_usage
     assert reopened.summary(thread)["provider"]["input_tokens"] == 28
     assert reopened.append_snapshot_once(requests[0]) == events[0]
@@ -170,24 +147,23 @@ def test_truncated_archive_rebuild_finishes_at_eof_with_partial_coverage(ledger_
     _inject_limit(monkeypatch, store, 2000)
     for number in range(2):
         store.model_usage.append_once(_request(thread, number))
-    index = store.model_usage._index(thread)
-    path = segment_paths(segments.archive_dir_for(index.source))[0]
+    active = store.model_usage._path(thread)
+    path = segment_paths(segments.archive_dir_for(active))[0]
     raw = path.read_bytes()
     path.write_bytes(raw[:raw.index(b"\n") + 1])
-    index.path.unlink()
-    reader, calls = usage_index._reader, []
+    reader, calls = store_usage._reader, []
 
     def bounded_reader(source):
         calls.append(source)
         assert len(calls) <= 2, "截短段在 EOF 处重复打开，回填没有终止"
         return reader(source)
 
-    monkeypatch.setattr(usage_index, "_reader", bounded_reader)
-    with index._connection() as conn:
-        assert index.prepare(conn)
-        assert index._get(conn, "coverage") == "partial"
-        with pytest.raises(DataCorruptionError, match="coverage=partial"):
-            index.summary(conn)
+    monkeypatch.setattr(store_usage, "_reader", bounded_reader)
+    _rows, errors = store.model_usage.events_report(thread)
+    assert any(error.get("coverage") == "partial" for error in errors)
+    calls.clear()
+    with pytest.raises(DataCorruptionError, match="coverage=partial"):
+        store.model_usage.summary(thread)
 
 
 def test_observation_seals_only_confirmed_prefix_and_recent_spans_segments(ledger_store):
@@ -293,24 +269,6 @@ def test_prepared_prefix_recovery_does_not_duplicate_or_drop_rows(tmp_path, monk
     assert not segments.read_manifest(segments.archive_dir_for(path)).get("pending")
 
 
-def test_usage_filesystem_commit_survives_projection_rollback(ledger_store, monkeypatch):
-    store, thread = ledger_store
-    _inject_limit(monkeypatch, store, 1)
-    request = _request(thread, 1)
-
-    def fail(*_args):
-        raise OSError("projection interrupted")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(usage_index.UsageIndex, "sealed", fail)
-        with pytest.raises(OSError, match="projection interrupted"):
-            store.model_usage.append_once(request)
-    reopened = ConversationStore(store.storage.root).model_usage
-    assert reopened.summary(thread)["provider"]["input_tokens"] == 7
-    assert reopened.append_once(request).event_id == request["event_id"]
-    assert reopened.summary(thread)["event_count"] == 1
-
-
 @pytest.mark.parametrize("kind", ["usage", "observations"])
 def test_sealing_and_second_writer_share_the_original_lock(ledger_store, monkeypatch, kind):
     store, thread = ledger_store
@@ -365,9 +323,9 @@ def test_sealing_and_second_writer_share_the_original_lock(ledger_store, monkeyp
         assert not errors and [event.observation_id for event in events] == ["obs-0", "obs-1"]
 
 
-def test_steady_usage_summary_and_append_do_not_scan_archives(ledger_store, monkeypatch):
-    store, thread = ledger_store
-    _inject_limit(monkeypatch, store, 4000)
+def test_steady_usage_summary_and_append_do_not_scan_archives(tmp_path, monkeypatch):
+    store = ConversationStore(tmp_path / "owners" / "local" / "main" / "conversations")
+    thread = store.threads.get_or_create({"canonical_user_id": "user", "now": 1}).thread_id
     for number in range(9):
         store.model_usage.append_once(_request(thread, number))
     expected = store.model_usage.summary(thread)
@@ -375,7 +333,6 @@ def test_steady_usage_summary_and_append_do_not_scan_archives(ledger_store, monk
     def forbidden(*_args, **_kwargs):
         pytest.fail("稳态不得读取段列表或扫描归档正文")
 
-    monkeypatch.setattr(usage_index, "read_manifest", forbidden)
     monkeypatch.setattr(segments, "read_manifest", forbidden)
     for _ in range(10):
         assert store.model_usage.summary(thread) == expected
@@ -450,6 +407,8 @@ def test_writer_past_thread_precheck_cannot_recreate_retired_ledger(tmp_path, mo
     from types import SimpleNamespace
 
     from agent_py_agent.agent.memory_store import retention_apply, retention_scan_budget
+    from agent_py_agent.agent.user_space import kept_files
+    from agent_py_agent.tests.kept_helpers import kept_exists, kept_json, put_kept
     from agent_py_agent.tests.test_rework_r9_conversation_transcript_retention import (
         NOW,
         OLD,
@@ -463,13 +422,13 @@ def test_writer_past_thread_precheck_cannot_recreate_retired_ledger(tmp_path, mo
     store = ConversationStore(Path(home.owner_home_dir) / "conversations")
     thread = store.threads.get_or_create({"canonical_user_id": "queued-ledger", "now": OLD}).thread_id
     if kind == "usage":
-        writer, module, lock_name = store.model_usage, store_usage, "locked_file_transition"
+        writer, module, lock_name = store.model_usage, kept_files, "transaction"
         path = writer._path(thread)
 
         def append(number):
             return writer.append_once(_request(thread, number))
     else:
-        writer, module, lock_name = store.observations, store_observations, "locked_json_path"
+        writer, module, lock_name = store.observations, store_observations, "_in_process_observation_guard"
         path = store.storage.observation_path(thread)
 
         def append(number):
@@ -477,12 +436,11 @@ def test_writer_past_thread_precheck_cannot_recreate_retired_ledger(tmp_path, mo
 
     append(0)
     if kind == "usage":
-        # 规划前等首条用量的后台来源投影退役，退休只与排队写者竞争。
         assert writer.wait_window_sources(5)
     for name in ("channel_bindings.json", "user_latest_threads.json"):
         index = store.storage.root / name
-        values = json.loads(index.read_text())
-        index.write_text(json.dumps({key: value for key, value in values.items() if value != thread}))
+        values = kept_json(index)
+        put_kept(index, {key: value for key, value in values.items() if value != thread})
     action, = [item for item in service.plan(now=NOW).actions
                if item.category == "conversation" and item.record_id == thread]
     attempted, release = threading.Event(), threading.Event()
@@ -494,8 +452,8 @@ def test_writer_past_thread_precheck_cannot_recreate_retired_ledger(tmp_path, mo
         if threading.current_thread().name == "queued-ledger-writer":
             attempted.set()
             assert release.wait(10)
-        with original_lock(*args, **kwargs):
-            yield
+        with original_lock(*args, **kwargs) as value:
+            yield value
 
     def run():
         try:
@@ -514,7 +472,7 @@ def test_writer_past_thread_precheck_cannot_recreate_retired_ledger(tmp_path, mo
         release.set()
         worker.join(10)
     assert not worker.is_alive()
-    assert not store.storage.thread_path(thread).exists()
+    assert not kept_exists(store.storage.thread_path(thread))
     assert not path.exists(), {"kind": kind, "outcomes": outcomes, "errors": errors}
     assert not segments.archive_dir_for(path).exists()
     assert not outcomes

@@ -42,42 +42,49 @@ def _open_usage_databases(store):
     paths = set()
     for name in os.listdir(directory):
         path = sqlite_pool._fd_path(int(name))
-        for name in (OWNER_USAGE_DB_NAME, "-usage.sqlite3"):
-            if name in path:
-                paths.add(path.split(name, 1)[0] + name)
+        for suffix in (OWNER_USAGE_DB_NAME, "-usage.sqlite3", "runtime.db"):
+            if suffix in path:
+                paths.add(path.split(suffix, 1)[0] + suffix)
                 break
     return paths
 
 
 # LLM: 模拟 Gateway 退役段在闲置期限之后的一次调用（单调钟拨过期限），只关闲置与停放的连接，不碰借出中的。
 # 函数用途: 让闲置期限到期的连接（含停放的）全部关闭。
-def _retire_after_idle_period():
+def _retire_after_idle_period(owner_root):
+    from agent_py_agent.agent.user_space import kept_files
+
+    kept_files.close_connections(owner_root, scope="user")
     sqlite_pool.retire_idle_connections(now=time.monotonic() + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS + 1)
 
 
 @pytest.fixture
 def threads(tmp_path):
-    store = ConversationStore(tmp_path / "conversations")
+    owner_root = tmp_path / "owners" / "local" / "main"
+    store = ConversationStore(owner_root / "conversations")
     # get_or_create 按通道绑定取同一线程；这里要 12 个互不相同的线程。
     ids = [store.threads.create(canonical_user_id=f"user-{n}").thread_id for n in range(12)]
     assert len(set(ids)) == len(ids)
-    return store, ids
+    try:
+        yield owner_root, store, ids
+    finally:
+        _retire_after_idle_period(owner_root)
 
 
-# 函数用途: 验证请求外的共享投影连接可以退役。
+# 函数用途: 验证请求外的共享用量连接数量有界且退役后不留句柄。
 def test_usage_connections_close_after_each_call(threads):
-    store, ids = threads
+    owner_root, store, ids = threads
     for number, thread_id in enumerate(ids):
         store.model_usage.append_once(_request(thread_id, number))
         assert store.model_usage.summary(thread_id)["event_count"] == 1
         assert len(_open_usage_databases(store)) <= recovery_guard.parked_process_capacity()
-    assert (store.model_usage._directory / OWNER_USAGE_DB_NAME).is_file()
-    _retire_after_idle_period()
+    assert (owner_root / "runtime.db").is_file()
+    _retire_after_idle_period(owner_root)
     assert _open_usage_databases(store) == set()
 
 
 def test_request_scope_bounds_open_usage_connections_and_closes_them(threads):
-    store, ids = threads
+    owner_root, store, ids = threads
     widest = 0
     with sqlite_scope.sqlite_connection_scope(True):
         for number, thread_id in enumerate(ids):
@@ -86,5 +93,5 @@ def test_request_scope_bounds_open_usage_connections_and_closes_them(threads):
             widest = max(widest, len(_open_usage_databases(store)))
         assert 0 < widest <= sqlite_scope._SQLITE_SCOPE_MAX_CONNECTIONS_COUNT + recovery_guard.parked_process_capacity()
     assert len(_open_usage_databases(store)) <= recovery_guard.parked_process_capacity()
-    _retire_after_idle_period()
+    _retire_after_idle_period(owner_root)
     assert _open_usage_databases(store) == set()

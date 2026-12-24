@@ -1,114 +1,61 @@
-"""所有者用量投影的并行写入、复建和旧库退役行为验证。"""
+"""所有者用量账本的并行写入、锁等待、冲突拒绝及保留恢复行为验证。"""
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing
 from contextvars import Context
-from statistics import median, quantiles
+from dataclasses import replace
 
 import pytest
 
-from agent_py_agent.agent.conversation import (
-    ConversationStore,
-    owner_usage_index,
-    store_usage,
-    usage_index,
-)
-from agent_py_agent.agent.io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
-from agent_py_agent.agent.io.sqlite_probe import sqlite_connections_locked_out
-from agent_py_agent.agent.runtime_db.recovery_guard import runtime_db_generation_guard
+from agent_py_agent.agent.conversation import ConversationStore
+from agent_py_agent.agent.runtime_db.schema import runtime_db_path
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
 from agent_py_agent.tests.test_s2_9_usage_index_connection_lifetime import _request
 
 
-# 函数用途: 生成一组显式互不相同的会话和对应原账目录。
 def _store(root, count):
-    store = ConversationStore(root)
+    owner_home = root / "owners" / "local" / "main"
+    store = ConversationStore(owner_home / "conversations")
     threads = [store.threads.create(canonical_user_id=f"user-{number}").thread_id for number in range(count)]
-    return store.model_usage, threads
+    return store.model_usage, threads, owner_home
 
 
-# LLM: 所有线程故意复用事件 ID，确保作用域来自复合主键；记录 BEGIN 等待到 COMMIT 的实测时间。
-# 函数用途: 验证并行追加、数字汇总、只读时间窗口、事务边界和单库布局。
-def test_one_database_scopes_parallel_writes_and_windows(tmp_path, monkeypatch, capsys):
-    usage, thread_ids = _store(tmp_path / "owner", 10)
-    local = threading.local()
-    original = usage_index.usage_write_transaction
-
-    # 函数用途: 记录线程局部事务时间，确保测试本身不串行化生产写者。
-    @contextmanager
-    def measured(conn):
-        started = time.perf_counter_ns()
-        with original(conn):
-            local.writing = True
-            try:
-                yield
-            finally:
-                local.writing = False
-        if (samples := getattr(local, "samples", None)) is not None:
-            samples.append((time.perf_counter_ns() - started) / 1_000_000)
-
-    # 函数用途: 给真实文件操作增加测试断言，确认文件操作位于 SQLite 写事务外。
-    def outside_transaction(operation):
-        # 函数用途: 核对当前线程写事务状态后调用原操作。
-        def checked(*args, **kwargs):
-            assert not getattr(local, "writing", False)
-            return operation(*args, **kwargs)
-        return checked
-
-    monkeypatch.setattr(usage_index, "usage_write_transaction", measured)
-    monkeypatch.setattr(usage_index, "_reader", outside_transaction(usage_index._reader))
-    monkeypatch.setattr(usage_index, "_identity", outside_transaction(usage_index._identity))
-    monkeypatch.setattr(store_usage, "append_private_jsonl_records_unlocked",
-                        outside_transaction(store_usage.append_private_jsonl_records_unlocked))
+def test_one_database_scopes_parallel_writes_and_windows(tmp_path):
+    usage, thread_ids, owner_home = _store(tmp_path / "owner", 10)
     start = threading.Barrier(len(thread_ids))
 
-    # 函数用途: 同时向所有者库提交一个线程的真实原账并核对结果。
     def write(number, thread_id):
-        local.samples = []
         start.wait(timeout=10)
         events = [usage.append_once(_request(thread_id, ordinal)) for ordinal in range(number + 1)]
         assert usage.summary(thread_id)["event_count"] == len(events)
         report, errors = usage.events_window_report(thread_id, since=0, until=100)
         assert not errors and list(report) == events
-        return local.samples
 
-    try:
-        with ThreadPoolExecutor(max_workers=len(thread_ids)) as pool:
-            futures = [Context().run(pool.submit, write, number, thread_id)
-                       for number, thread_id in enumerate(thread_ids)]
-            samples = [sample for future in futures for sample in future.result(timeout=30)]
-    finally:
-        assert usage.wait_window_sources(10)
-    with capsys.disabled():
-        p99 = quantiles(samples, n=100, method="inclusive")[98]
-        print(f" W7 write transactions n={len(samples)} p50={median(samples):.3f} ms p99={p99:.3f} ms")
-    assert len(samples) >= sum(range(1, len(thread_ids) + 1))
-    db = owner_usage_index.owner_usage_db_path(usage._directory)
-    assert sorted(usage._directory.glob("*.sqlite3")) == [db]
-    with usage._index(thread_ids[0])._connection() as conn:
+    with ThreadPoolExecutor(max_workers=len(thread_ids)) as pool:
+        futures = [Context().run(pool.submit, write, number, thread_id)
+                   for number, thread_id in enumerate(thread_ids)]
+        for future in futures:
+            future.result(timeout=30)
+
+    db = runtime_db_path(owner_home)
+    assert db.is_file()
+    assert list(usage._directory.glob("*.sqlite3")) == []
+    with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)) as conn:
         assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
-        assert conn.execute("PRAGMA synchronous").fetchone()[0] == 2
-        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
-        assert conn.execute("PRAGMA journal_size_limit").fetchone()[0] == SQLITE_JOURNAL_SIZE_LIMIT_BYTES
-        assert conn.execute("PRAGMA cache_size").fetchone()[0] == -2048
-        counts = dict(conn.execute("SELECT thread_id,count(*) FROM events GROUP BY thread_id"))
+        counts = dict(conn.execute("SELECT thread_id, count(*) FROM model_usage_events GROUP BY thread_id"))
     assert counts == {thread_id: number + 1 for number, thread_id in enumerate(thread_ids)}
 
 
-# LLM: 最后一条连接关闭时的 checkpoint 与随后的 WAL 索引恢复会短暂独占库（CI 上并行写读时窗口读报 database is locked）。
-#   这里用另一条独占锁模式连接确定地复现这段独占期：开读那一刻锁仍被持有，持有者稍后释放。
-# 函数用途: 验证时间窗口读等到短暂独占的持有者释放后返回完整事件，不把瞬时锁冲突当成读失败。
 def test_window_read_waits_out_a_transient_exclusive_holder(tmp_path):
-    usage, [thread_id] = _store(tmp_path / "owner", 1)
+    usage, [thread_id], owner_home = _store(tmp_path / "owner", 1)
     events = [usage.append_once(_request(thread_id, ordinal)) for ordinal in range(3)]
-    assert usage.wait_window_sources(10)
-    db = owner_usage_index.owner_usage_db_path(usage._directory)
+    db = runtime_db_path(owner_home)
     holder = sqlite3.connect(db, isolation_level=None, check_same_thread=False)
     release = threading.Timer(0.5, holder.close)
     try:
@@ -127,53 +74,25 @@ def test_window_read_waits_out_a_transient_exclusive_holder(tmp_path):
         holder.close()
 
 
-# 函数用途: 验证重复回放、冲突拒绝、失库复建及跨所有者物理隔离。
 def test_duplicate_and_projection_rebuild_preserve_billing(tmp_path):
-    left, [left_id] = _store(tmp_path / "left", 1)
-    right, [right_id] = _store(tmp_path / "right", 1)
-    try:
-        event = left.append_once(_request(left_id, 1))
-        assert left.append_once(_request(left_id, 1)) == event
-        conflict = {**_request(left_id, 2), "event_id": event.event_id, "request_id": "changed"}
-        with pytest.raises(DataCorruptionError, match="reused with different input"):
-            left.append_once(conflict)
-        right.append_once(_request(right_id, 1))
-        before = left.summary(left_id)
-        assert before["event_count"] == 1
-        first, second = left._index(left_id).path, right._index(right_id).path
-        assert first != second and first.is_file() and second.is_file()
-        assert left.wait_window_sources(10) and right.wait_window_sources(10)
-        with runtime_db_generation_guard(first, exclusive=True, create_intent=False), sqlite_connections_locked_out(first):
-            first.unlink()
-        assert left.summary(left_id) == before
-        assert left.events_report(left_id) == ([event], [])
-        assert right.summary(right_id)["event_count"] == 1
-    finally:
-        assert left.wait_window_sources(10) and right.wait_window_sources(10)
+    left, [left_id], left_home = _store(tmp_path / "left", 1)
+    right, [right_id], right_home = _store(tmp_path / "right", 1)
+    event = left.append_once(_request(left_id, 1))
+    assert left.append_once(_request(left_id, 1)) == event
+    conflict = {**_request(left_id, 2), "event_id": event.event_id, "request_id": "changed"}
+    with pytest.raises(DataCorruptionError, match="reused with different input"):
+        left.append_once(conflict)
+    right.append_once(_request(right_id, 1))
+    before = left.summary(left_id)
+    assert before["event_count"] == 1
+    first, second = runtime_db_path(left_home), runtime_db_path(right_home)
+    assert first != second and first.is_file() and second.is_file()
+    assert left.summary(left_id) == before
+    assert left.events_report(left_id) == ([event], [])
+    assert right.summary(right_id)["event_count"] == 1
 
 
-# LLM: 模拟曾经发布的 SQLite 旧格式，源事件仍通过真实追加入口产生。
-# 函数用途: 构造与规范原账匹配的旧用量投影。
-def _make_legacy(usage, thread_id):
-    usage.append_once(_request(thread_id, 1))
-    index = usage._index(thread_id)
-    with index._connection() as new, closing(sqlite3.connect(index.legacy_path)) as old:
-        old.execute("CREATE TABLE events(id TEXT PRIMARY KEY,digest TEXT)")
-        old.execute("CREATE TABLE totals(scope TEXT PRIMARY KEY,calls TEXT,count INTEGER,known INTEGER)")
-        old.executemany("INSERT INTO events VALUES (?,?)", new.execute(
-            "SELECT id,digest FROM events WHERE thread_id=?", (thread_id,)))
-        old.executemany("INSERT INTO totals VALUES (?,?,?,?)", new.execute(
-            "SELECT scope,calls,count,known FROM totals WHERE thread_id=?", (thread_id,)))
-        old.commit()
-    return index
-
-
-# LLM: 通过实际保留计划搬移原账和旧库，再让 Curator 的实际恢复计划归还；共用库从未搬移。
-# 函数用途: 验证线程退役只丢弃属主库中的单线程投影，恢复后从规范账本重建。
 def test_retention_restore_uses_canonical_ledger_without_moving_owner_db(tmp_path):
-    import json
-    from dataclasses import replace
-
     from agent_py_agent.agent.memory_store.retention_apply import execute_retention_plan
     from agent_py_agent.tests.test_b4_gpt_retention_curator_dependency import _execute_restore
     from agent_py_agent.tests.test_mem_wave1_s4_bounded_reads_retention import (
@@ -191,32 +110,27 @@ def test_retention_restore_uses_canonical_ledger_without_moving_owner_db(tmp_pat
     store = ConversationStore(home.owner_home_dir / "conversations")
     usage = store.model_usage
     survivor = store.threads.create(canonical_user_id="survivor").thread_id
-    try:
-        index = _make_legacy(usage, thread.thread_id)
-        usage.append_once(_request(survivor, 1))
-        assert usage.wait_window_sources(10)
-        _write_curator_state(home, {thread.thread_id: rows[-1].message_id})
-        original = index.source.read_bytes(), index.legacy_path.read_bytes()
-        plan, [action], _ = _plan_all(service)
-        assert index.path not in action.related_paths
-        result = execute_retention_plan(home=home, candidates=service.candidates, now=_NOW, config=service.config,
-                                        plan=replace(plan, actions=(action,)))
-        assert [item.status for item in result.actions] == ["trashed"]
-        assert index.path.exists() and not index.source.exists()
-        with index._connection() as conn:
-            assert conn.execute("SELECT DISTINCT thread_id FROM events").fetchall()[0][0] == survivor
-            assert conn.execute("SELECT count(*) FROM events").fetchone()[0] == 1
+    usage.append_once(_request(thread.thread_id, 1))
+    usage.append_once(_request(survivor, 1))
+    _write_curator_state(home, {thread.thread_id: rows[-1].message_id})
+    db = runtime_db_path(home.owner_home_dir)
+    plan, [action], _ = _plan_all(service)
+    assert db not in action.related_paths
+    result = execute_retention_plan(home=home, candidates=service.candidates, now=_NOW, config=service.config,
+                                    plan=replace(plan, actions=(action,)))
+    assert [item.status for item in result.actions] == ["trashed"]
+    assert db.exists()
+    tombstone = json.loads((action.destination / "tombstone.json").read_text(encoding="utf-8"))
+    assert tombstone["usage_rows"]["state"] == "witnessed"
+    assert tombstone["usage_rows"]["count"] == 1
 
-        service.config.memory_curator_model_profile = "aux-profile"
-        home.owner_audit_dir.mkdir(parents=True, exist_ok=True)
-        (home.owner_audit_dir / "late.jsonl").write_text(json.dumps({
-            "event_id": "late", "thread_id": thread.thread_id, "created_at": _NOW.isoformat(),
-        }) + "\n", encoding="utf-8")
-        plan, _, _ = _plan_all(service)
-        result = _execute_restore(home, service, plan, action)
-        assert [item.status for item in result.actions] == ["restored"], result.errors
-        assert (index.source.read_bytes(), index.legacy_path.read_bytes()) == original
-        assert usage.summary(thread.thread_id)["event_count"] == 1
-        assert usage.summary(survivor)["event_count"] == 1
-    finally:
-        assert usage.wait_window_sources(10)
+    service.config.memory_curator_model_profile = "aux-profile"
+    home.owner_audit_dir.mkdir(parents=True, exist_ok=True)
+    (home.owner_audit_dir / "late.jsonl").write_text(json.dumps({
+        "event_id": "late", "thread_id": thread.thread_id, "created_at": _NOW.isoformat(),
+    }) + "\n", encoding="utf-8")
+    plan, _, _ = _plan_all(service)
+    result = _execute_restore(home, service, plan, action)
+    assert [item.status for item in result.actions] == ["restored"], result.errors
+    assert usage.summary(thread.thread_id)["event_count"] == 1
+    assert usage.summary(survivor)["event_count"] == 1

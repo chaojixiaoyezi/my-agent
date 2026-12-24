@@ -79,12 +79,12 @@ def maintain_usage_sources_lane(request: StorageLaneRequest) -> dict:
         report = _prepare(request, parts, min(4, budget.max_items - result['items']), budget.deadline)
         result['items'] += max(1, report['sources_examined'])
         if report['coverage'] != 'complete':
-            result['errors'].append({'code': 'USAGE_SOURCE_INCOMPLETE', 'path': '/'.join(parts),
-                                     'count': sum(item['count'] for item in report['errors'])})
             pending = any(issue['code'] in ('pending_adoption', 'budget') for issue in report['errors'])
             result['deferred_reason'] = 'source_index_partial'
             if pending:
                 return result
+            result['errors'].append({'code': 'USAGE_SOURCE_INCOMPLETE', 'path': '/'.join(parts),
+                                     'count': sum(item['count'] for item in report['errors'])})
             cursor['unknown_seen'] = True
         cursor.update(phase='workspaces')
         cursor.pop('workspace', None)
