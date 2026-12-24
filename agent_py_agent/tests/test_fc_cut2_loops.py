@@ -1,9 +1,9 @@
-"""普通进度列表的读取次数和下次查询可见性。"""
+"""普通规划列表的读取次数和下次查询可见性。"""
 
 import os
 from math import inf
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from agent_py_agent.agent.conversation import runtime
 from agent_py_agent.agent.conversation.store_progress import ProgressStore
@@ -40,3 +40,45 @@ def test_next_progress_page_sees_policy_added_without_in_process_notice(tmp_path
     with patch.object(scheduler.store.progress, "load", return_value=policy) as load:
         assert _due(scheduler) == [policy]
     load.assert_called_once_with("added")
+
+
+def _observation_page(tmp_path, monkeypatch):
+    revisions = tmp_path / "obs-generation"
+    revisions.write_text("1")
+    observations = Mock(spec=runtime.ObservationStore)
+    observations.storage = SimpleNamespace(observations_dir=tmp_path / "observations")
+    observations.planning_revision.side_effect = lambda *, db_stamp: int(revisions.read_text())
+    observations.planning_pending_page.return_value = ([], None)
+    scheduler = SimpleNamespace(store=SimpleNamespace(observations=observations), runtime=SimpleNamespace())
+    stamp = ((1, 2, 3, 4, 5),)
+    tick = runtime._OwnerRuntimeDbTickStamp(tmp_path / "sample.db", stamp, True, 0, False, True)
+    scheduler._gateway_obs_clean_state = ("db", 0, 0, stamp)
+    monkeypatch.setattr(runtime, "_owner_runtime_db_tick_stamp", lambda store: tick)
+    monkeypatch.setattr(runtime, "_kept_db_family_stamp", lambda path: stamp)
+    monkeypatch.setattr(runtime, "_runtime_wake_db_revision", lambda path: 0)
+    monkeypatch.setattr(runtime, "_gateway_ready_wakes", Mock(return_value=[]))
+    monkeypatch.setattr(runtime, "_gateway_due_progress_page", Mock(return_value=[]))
+    return scheduler, observations, revisions
+
+
+def _ready(scheduler):
+    return runtime._ready_background_thread_ids(scheduler, current=100., limit=4, deadline=inf)
+
+
+def test_changed_observation_revision_read_once_before_and_once_after_page(tmp_path, monkeypatch):
+    scheduler, observations, _ = _observation_page(tmp_path, monkeypatch)
+    assert _ready(scheduler) == ()
+    assert observations.planning_revision.call_count == 2
+    assert observations.planning_pending_page.call_count == 1
+    assert scheduler._gateway_obs_clean_state[1] == 1
+
+
+def test_next_observation_page_reads_external_generation_change(tmp_path, monkeypatch):
+    scheduler, observations, revisions = _observation_page(tmp_path, monkeypatch)
+    assert _ready(scheduler) == ()
+    assert _ready(scheduler) == ()
+    assert observations.planning_pending_page.call_count == 1
+    revisions.write_text("2")
+    assert _ready(scheduler) == ()
+    assert observations.planning_pending_page.call_count == 2
+    assert scheduler._gateway_obs_clean_state[1] == 2

@@ -4942,6 +4942,11 @@ def _ready_background_thread_ids(
         obs_in_db = bool(is_obs_store and tick_db is not None and tick_db.obs_in_db)
         after = scheduler.__dict__.get("_gateway_ready_observation_cursor")
         clean_obs = scheduler.__dict__.get("_gateway_obs_clean_state")
+        if obs_in_db:
+            assert tick_db is not None
+            rev_before = obs_store.planning_revision(db_stamp=tick_db.db_stamp)
+        else:
+            rev_before = planning_dir_revision(obs_store.storage.observations_dir) if is_obs_store else 0
         if (
             is_obs_store
             and after is None
@@ -4955,12 +4960,12 @@ def _ready_background_thread_ids(
                     and clean_obs[0] == "db"
                     and clean_obs[2] == tick_db.runtime_mem_rev
                     and _kept_stamp_data_same(clean_obs[3], tick_db.db_stamp)
-                    and obs_store.planning_revision(db_stamp=tick_db.db_stamp) == clean_obs[1]
+                    and rev_before == clean_obs[1]
                 )
                 or (
                     not obs_in_db
                     and len(clean_obs) == 5
-                    and planning_dir_revision(obs_store.storage.observations_dir) == clean_obs[0]
+                    and rev_before == clean_obs[0]
                     and _planner_dir_stat_stamp(obs_store.storage.observations_dir) == clean_obs[1]
                     and _planner_regular_stat_stamp(obs_store._index.journal_path) == clean_obs[2]
                     and _kept_db_family_stamp(obs_store._index.path) == clean_obs[3]
@@ -4971,12 +4976,9 @@ def _ready_background_thread_ids(
             observations = ()
         else:
             if obs_in_db:
-                assert tick_db is not None
-                rev_before = obs_store.planning_revision(db_stamp=tick_db.db_stamp)
                 dir_before = None
                 journal_before = None
             else:
-                rev_before = planning_dir_revision(obs_store.storage.observations_dir) if is_obs_store else 0
                 dir_before = _planner_dir_stat_stamp(obs_store.storage.observations_dir) if is_obs_store else None
                 journal_before = _planner_regular_stat_stamp(obs_store._index.journal_path) if is_obs_store else None
             try:
