@@ -120,7 +120,7 @@ def test_rebuild_replays_insert_after_frozen_copy_bound(tmp_path, monkeypatch, r
     original = store.upsert_record(source_type="memory", source_id="old", title="旧记录", content="旧的检索正文")
     new_body = store._content_file("new")
     new_body.parent.mkdir(parents=True, exist_ok=True)
-    new_body.write_bytes("旧的检索正文".encode("utf-8"))
+    new_body.write_bytes("旧的检索正文".encode())
     before_fts = read_sql(store, "SELECT * FROM records_fts")
     before_events = store.events_path.read_bytes()
     prepare = store._prepare_fts_rebuild
