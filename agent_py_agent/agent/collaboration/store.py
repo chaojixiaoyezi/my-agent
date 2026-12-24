@@ -27,6 +27,7 @@ from ..common.json_io import (
 from ..common.nofollow_fs import ensure_private_dir, read_bytes_beneath
 from ..common.opaque_id import validate_opaque_id
 from ..gateway_parts.io import read_json_file, write_json_file_atomic
+from ..io.unused_store import holds_nothing
 from ..runtime_errors import runtime_error_report
 from .coverage import case_response_coverage
 from .history_index import CollaborationHistoryIndex, file_signature
@@ -149,9 +150,11 @@ class CollaborationBaseStore:
     def history_index(self, index: CollaborationHistoryIndex) -> None:
         self._history_index = index
 
-    # 函数用途: 协作索引建过没有；谁写协作账都先建它，别的进程建的也看得到。
+    # LLM: 老版本给每个项目都建过索引；里面一行都没有的，和没建过一样，不必打开。
+    # 函数用途: 有没有协作过；谁写协作账都先写索引，别的进程写的也看得到。
     def has_collaborated(self) -> bool:
-        return self._history_index is not None or os.path.lexists(self.root / CollaborationHistoryIndex.filename)
+        return (self._history_index is not None
+                or not holds_nothing(self.root / CollaborationHistoryIndex.filename, bookkeeping=frozenset({"meta"})))
 
     # 函数用途: 有没有索引出现以前留下的协作账。
     def _has_older_ledger(self) -> bool:

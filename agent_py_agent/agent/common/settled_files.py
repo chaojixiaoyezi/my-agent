@@ -9,7 +9,8 @@ from __future__ import annotations
 import os
 import stat
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from typing import TypeVar
 
 from .bounded_byte_cache import ShardedByteBudgetCache
 from .cache_freshness import cache_entry_trustworthy, cache_stat_signature
@@ -18,11 +19,14 @@ from .cache_freshness import cache_entry_trustworthy, cache_stat_signature
 _SETTLED_TOTAL_BYTES = 8 * 1024 * 1024
 _SETTLED_ENTRIES_COUNT = 16384  # measured: 一个人不到 12 个这样的小文件，1,000 个人约 12,000 个
 _SETTLED = ShardedByteBudgetCache("settled_files", max_entries=_SETTLED_ENTRIES_COUNT, max_bytes=_SETTLED_TOTAL_BYTES)
+_SIGNATURE_SIZE_BYTES = 200  # measured: 一个文件的签名是五个整数的元组，sys.getsizeof 合计约 200 字节
+
+_Answer = TypeVar("_Answer")
 
 
 # 函数用途: 看这一眼的时候，它是不是已经放稳了；读得再慢，也按看的那一刻算。
-def _was_settled(info: os.stat_result, looked_at: int) -> bool:
-    return cache_entry_trustworthy(max(info.st_mtime_ns, info.st_ctime_ns) + time.time_ns() - looked_at)
+def _was_settled(signature: tuple[int, ...], looked_at: int) -> bool:
+    return cache_entry_trustworthy(max(signature[3:]) + time.time_ns() - looked_at)
 
 
 # 函数用途: 文件的内容；和上次读的是同一份就直接给上次的字节，否则交给 read 读。文件不在时照常抛 FileNotFoundError。
@@ -36,7 +40,7 @@ def settled_bytes(path: str | os.PathLike[str], read: Callable[[str], bytes]) ->
     if kept is not None and kept[0] == signature:
         return kept[1]
     content = read(name)
-    if _was_settled(info, looked_at):
+    if _was_settled(signature, looked_at):
         _SETTLED.put(name, (signature, content), len(name) + len(content))
     return content
 
@@ -55,9 +59,33 @@ def settled_names(directory: str | os.PathLike[str]) -> tuple[str, ...]:
     if kept is not None and kept[0] == signature:
         return kept[1]
     names = tuple(sorted(os.listdir(name)))
-    if _was_settled(info, looked_at):
+    if _was_settled(signature, looked_at):
         _SETTLED.put(key, (signature, names), len(key) + sum(map(len, names)))
     return names
+
+
+# LLM: 以 root 运行时 SQLite 每次打开 -wal 都重设一遍属主，只读也会动它的变更时间；提交必改大小或修改时间，所以 -wal 只看到修改时间。
+# 函数用途: 一个文件此刻的代次；没有这个文件是 None。
+def _signature_or_none(name: str) -> tuple[int, ...] | None:
+    try:
+        signature = cache_stat_signature(os.lstat(name))
+    except FileNotFoundError:  # absent: 没有这个文件本身就是可比的样子，它一出现签名就对不上
+        return None
+    return signature[:4] if name.endswith("-wal") else signature
+
+
+# LLM: 签名先于 look 取得，看的途中有人改，下一次就对不上。数据库要连它的 -wal 一起列：提交先只写在那里。
+# 函数用途: 从这几个文件得出的结论；它们一个都没变过就直接给上次的，否则重新得出。question 是这个问题的名字，同名必须问的是同一件事。
+def settled_answer(question: str, files: Sequence[str | os.PathLike[str]], look: Callable[[], _Answer]) -> _Answer:
+    looked_at = time.time_ns()
+    signatures, key = tuple(_signature_or_none(os.fspath(path)) for path in files), question + "\0"
+    kept = _SETTLED.get(key)
+    if kept is not None and kept[0] == signatures:
+        return kept[1]
+    answer = look()
+    if all(signature is None or _was_settled(signature, looked_at) for signature in signatures):
+        _SETTLED.put(key, (signatures, answer), len(key) + _SIGNATURE_SIZE_BYTES * len(signatures))
+    return answer
 
 
 class SettledFile:

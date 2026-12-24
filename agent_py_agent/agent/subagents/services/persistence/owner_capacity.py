@@ -38,6 +38,7 @@ from ....common.json_io import (
 from ....common.nofollow_fs import _supports_dir_fd, read_bytes_beneath
 from ....common.opaque_id import validate_opaque_id
 from ....common.process_identity import linux_process_exited
+from ....common.settled_files import settled_answer
 from ....common.step_looks import step_real_path
 from ....concurrency.lock_order import LockLevel, held_locks
 from ....contracts.owner_capacity_residual import (
@@ -1912,6 +1913,23 @@ def _tighten_legacy_capacity_directory(service, directory):
         verify()
 
 
+# LLM: 和 initialize_owner_capacity 什么都不用做就返回的条件同尺：全部项目盘点过、没有占用、没有没收口的交接和预留。
+# 函数用途: 额度库在、但没有任何事要接着做：不必在构造时打开它。文件没变过就用上次的回答；读不了的照旧打开。
+def capacity_store_idle(directory: Path) -> bool:
+    def look():
+        with _capacity_index(directory, read_only=True).committed() as db:
+            idle = db.execute(
+                "SELECT (SELECT complete FROM coverage), EXISTS(SELECT 1 FROM projects WHERE complete=0 OR issue!=''), "
+                "EXISTS(SELECT 1 FROM occupancy)").fetchone() == (1, 0, 0)
+        return idle and not _read_ledger(directory)["reservations"]
+
+    database = directory / _CapacityIndex.filename
+    try:
+        return settled_answer(f"capacity idle {directory}", (database, f"{database}-wal", directory / _LEDGER_NAME), look)
+    except (OSError, sqlite3.Error, SubagentRunIndexUnavailable, OwnerCapacityUnavailable):  # keep: 读不了就说不准，照旧在构造时打开，由那里报出原来的错误
+        return False
+
+
 def initialize_owner_capacity(service):
     directory = service.run_index.capacity_directory
     if directory is None:
@@ -2582,6 +2600,8 @@ def owner_capacity_source_page(home, cursor):
                 child_info = child.lstat()
             except FileNotFoundError:
                 continue
+            if holds_no_runs(child):
+                continue  # 只有收尾时留下的锁文件，没有东西要盘点；从没用过子代理的人不建额度库
             return (child, (child_info.st_dev, child_info.st_ino), (info.st_dev, info.st_ino)), {}
         elif stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
             # 原发现器把不可信项目登记为未知，不能因未跟随链接把范围当空。

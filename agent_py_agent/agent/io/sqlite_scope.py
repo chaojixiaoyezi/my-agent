@@ -876,8 +876,7 @@ def _shared_connector(path: Path, read_only: bool, tag, connect: Callable[[], sq
         finally:
             _SHAREABLE_OPEN.reset(token)
         if getattr(conn, "_cross_thread_shareable", False):
-            mark_runtime_connection_shareable(conn, key, opened_facts=getattr(conn, "_shareable_facts", None),
-                                              idle_from=served_at)
+            mark_runtime_connection_shareable(conn, key, opened_facts=conn._shareable_facts, idle_from=served_at)
         return conn
 
     return shared_connect

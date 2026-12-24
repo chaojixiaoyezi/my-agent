@@ -2122,6 +2122,10 @@ class PooledSqlite:
     def _fingerprint(self, root: os.stat_result, db: os.stat_result) -> tuple | None:
         return (root.st_dev, root.st_ino), (db.st_dev, db.st_ino)
 
+    # 函数用途: 借出、归还时核对的身份。开库前后那两眼一律现看，不走这里；子类可以让同一步里只看一次。
+    def _known_identity(self) -> tuple | None:
+        return self._identity()
+
     @contextmanager
     def _writer_guard(self, state: _PathState):
         label = str(self.path)
@@ -2194,7 +2198,7 @@ class PooledSqlite:
         with entry.lock:
             if entry.leased or entry.closed:
                 return False
-            reusable = entry.identity == self._identity() and entry.generation == state.current_generation()
+            reusable = entry.identity == self._known_identity() and entry.generation == state.current_generation()
             entry.leased = reusable
             entry.closed = not reusable
             if reusable:

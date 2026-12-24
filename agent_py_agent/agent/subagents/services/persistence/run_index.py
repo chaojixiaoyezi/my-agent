@@ -22,7 +22,7 @@ from sqlite3 import OperationalError
 from types import SimpleNamespace
 from weakref import WeakValueDictionary
 
-from ....common import nofollow_fs
+from ....common import nofollow_fs, step_looks
 from ....common.json_io import locked_json_path
 from ....common.nofollow_fs import (
     NoFollowPathError,
@@ -31,6 +31,7 @@ from ....common.nofollow_fs import (
     open_readonly_file_beneath,
 )
 from ....common.opaque_id import validate_opaque_id
+from ....common.settled_files import settled_answer
 from ....common.value_parsing import text_value
 from ....concurrency.retry import retry_remaining_seconds
 from ....conversation.authority import CONVERSATION_REQUEST_ID_ATTR
@@ -46,6 +47,7 @@ from ....io.sqlite_pool import (
     sqlite_checkout_may_wait,
 )
 from ....io.sqlite_scope import ensure_private_sqlite_birth, rebuild_damaged_projection
+from ....io.unused_store import holds_nothing
 from ....runtime_errors import RecoverableRuntimeError
 from ...coordination import active_creation_root, creation_guard_held, note_creation_commit
 from ...direct_parent_lifecycle import parent_wait_blocks_dispatch
@@ -127,7 +129,14 @@ def directory_state(directory: Path, allowed_files: frozenset[str]) -> str:
 
 
 def holds_no_runs(workspace: Path) -> bool:
-    return directory_state(workspace, WORKSPACE_STORE_FILES) in ("empty", "absent")
+    state = settled_answer(f"subagent directory {workspace}", (workspace,), lambda: directory_state(workspace, WORKSPACE_STORE_FILES))
+    return state in ("empty", "absent")
+
+
+# 函数用途: 这个项目的运行索引没建过，或者老版本建了、里面从来没有过东西。同一步里只看一次，自己写过就重新看。
+def index_holds_nothing(workspace: Path) -> bool:
+    path = workspace / SubagentRunIndex.filename
+    return step_looks.once(("run index unused", str(path)), lambda: holds_nothing(path, bookkeeping=frozenset({"meta"})))
 
 
 class SubagentRunIndexUnavailable(RecoverableRuntimeError):
@@ -243,12 +252,32 @@ class _RunIndexPool(PooledSqlite):
             try:
                 yield
             finally:
+                self._forget_looks()
                 with gate.condition:
                     gate.active_writers -= 1
                     gate.condition.notify_all()
 
+    # 函数用途: 自己写过、正要新开，这一步里看过的那几个文件重新看。
+    def _forget_looks(self):
+        step_looks.forget(("run index", str(self.path)))
+        step_looks.forget(("run index unused", str(self.path)))
+        step_looks.forget_file(self.path)
+
+    # LLM: 活 WAL 时读到哪一刻由 SQLite 的快照守住，要防的只是有人换了库文件，下一步看见就行。没有 WAL 时按不变文件直接读主库，
+    #   读的途中被改就会读花，那时借出和归还都现看。
+    # 函数用途: 只读借用核对的身份；库和侧车都在时，同一步里只看一次。
+    def _known_identity(self):
+        if not self.read_only:
+            return self._identity()
+        key = "run index", str(self.path)
+        identity = step_looks.once(key, self._identity)
+        if identity is None or len(identity[2]) == 1:
+            step_looks.forget(key)
+        return identity
+
     @contextmanager
     def _open_guard(self, state):
+        self._forget_looks()
         guard = (nullcontext() if self.read_only else
                  locked_json_path(self.workspace / ".run-index-access.guard", blocking=sqlite_checkout_may_wait()))
         with (nullcontext() if self.read_only else self._writer_guard(state)), guard:
@@ -335,7 +364,7 @@ class _RunIndexPool(PooledSqlite):
         return self._ensure_schema(db)
 
     def _validate_before_return(self, db, identity):
-        if self._identity() != identity:
+        if self._known_identity() != identity:
             raise SubagentRunIndexUnavailable("subagent run index changed during read or write")
         _, state = self._state()
         with state.lock:
@@ -1069,7 +1098,7 @@ class SubagentRunIndex:
 
     def _connect_existing(self):
         # 没有过子代理的项目按空索引回答，不为了看一眼就建库；目录里有运行却没有索引的照旧报读不出。
-        if type(self) is SubagentRunIndex and not os.path.lexists(self.path) and holds_no_runs(self.workspace):
+        if type(self) is SubagentRunIndex and step_looks.entry(self.path) is None and holds_no_runs(self.workspace):
             return self._no_runs_yet()
         return self._pool.checkout()
 

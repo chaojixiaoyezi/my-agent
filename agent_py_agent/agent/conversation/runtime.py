@@ -3323,7 +3323,7 @@ def _run_orphan_reclaim_slice(owner_home: Path, sweep: _OrphanReclaimSweep, budg
     pending, after = sweep.pending, sweep.after
     if not pending and after is not None:
         # 看一页只借他正在用的仓库；真要回收时才用上面那个不等人的写入口。
-        reader = getattr(subagents, "runtime_db", None) or repo
+        reader = repo if subagents is None or subagents.runtime_db is None else subagents.runtime_db
         try:
             rows, after = reader.find_orphaned_attempts_page(
                 now=sweep.now, after=after, limit=PENDING_WAKE_CONSUME_LIMIT_COUNT, deadline=deadline,

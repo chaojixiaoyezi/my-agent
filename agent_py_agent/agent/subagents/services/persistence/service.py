@@ -11,6 +11,7 @@ as warnings instead of corrupting or blocking the canonical save.
 from __future__ import annotations
 
 import copy
+import errno
 import hashlib
 import json
 import logging
@@ -29,6 +30,7 @@ from types import SimpleNamespace
 from typing import Any
 from weakref import WeakValueDictionary
 
+from ....common import step_looks
 from ....common.cache_freshness import CACHE_TRUST_AGE_SECONDS, cache_stat_signature
 from ....common.cancellation import ToolCancelled, bind_cancellation_token
 from ....common.json_io import (
@@ -135,6 +137,7 @@ from .run_index import (
     SubagentRunIndexUnavailable,
     current_run_matches,
     holds_no_runs,
+    index_holds_nothing,
 )
 
 # 仅保活正在维护的工作区。不同服务包装同一工作区时仍只运行一位维护者。
@@ -146,21 +149,16 @@ _PROJECTION_REPLAY_ACTIVE = {}
 _PROJECTION_REPLAY_SERVICES = WeakValueDictionary()
 
 
-def _run_index_missing(path: Path) -> bool:
-    try:
-        path.lstat()
-    except FileNotFoundError:  # absent: 未开户项目没有运行索引；已建的、非普通或读不了的都不能按空处理。
-        return True
-    return False
-
-
 # LLM: 额度库管这个人的全部项目，别的项目里有旧子代理也要照旧在构造时建库盘点；项目多到一页看不完就当用过。
-# 函数用途: 这个人的索引和额度库都没建过、哪个项目里都没有子代理：两个库等第一次用到时再建。
+#   老版本给每个人都建过这两个库：里面什么都没有、也没有要接着做的事的，和没建过一样。
+# 函数用途: 这个人哪个项目里都没有子代理：两个库等第一次用到时再建、再打开。
 def _never_used_subagents(workspace: Path, capacity_directory: Path | None) -> bool:
-    if (capacity_directory is None or os.path.lexists(capacity_directory)
-            or not _run_index_missing(workspace / SubagentRunIndex.filename)
-            or not holds_no_runs(workspace)):
+    from .owner_capacity import capacity_store_idle
+
+    if capacity_directory is None or not holds_no_runs(workspace) or not index_holds_nothing(workspace):
         return False
+    if os.path.lexists(capacity_directory):
+        return capacity_store_idle(capacity_directory)
     try:
         with os.scandir(capacity_directory.parent.parent / "workspaces") as entries:
             for seen, entry in enumerate(entries):
@@ -486,9 +484,9 @@ class SubAgentPersistenceService:
         self._start_run_index_maintenance()
 
     def workspace_has_no_subagents(self, *, verify_disk: bool = True) -> bool:
-        """只有本项目从未开户、此刻索引仍缺席才答空；保留旧调用签名。"""
+        """只有构造时就没有子代理、此刻索引仍不在或仍是空的才答空；保留旧调用签名。"""
         return (self._stores_unopened and not self._has_subagents_observed
-                and _run_index_missing(self.run_index.path))
+                and index_holds_nothing(self.run_index.workspace))
 
     # LLM: 原manager与冷C只读同一canonical reader，不初始化manager或生成投影；坏记录不能回退主任务。
     # 函数用途: 读取精确run并沿原规范化恢复任务。
@@ -558,7 +556,9 @@ class SubAgentPersistenceService:
 
     def _run_index_identity(self):
         try:
-            info = self.run_index.path.lstat()
+            info = step_looks.entry(self.run_index.path)
+            if info is None:
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(self.run_index.path))
         except OSError as exc:
             if isinstance(exc, FileNotFoundError) and holds_no_runs(self.workspace):
                 return None  # 还没有过子代理；中途建了索引，前后两次就不一样

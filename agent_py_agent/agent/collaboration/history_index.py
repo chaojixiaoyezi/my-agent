@@ -12,7 +12,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from sqlite3 import OperationalError
 
-from ..common import cache_freshness, nofollow_fs
+from ..common import cache_freshness, nofollow_fs, step_looks
 from ..common.json_io import check_io_deadline, locked_json_path
 from ..common.nofollow_fs import (
     ensure_private_dir,
@@ -347,6 +347,7 @@ class CollaborationHistoryIndex:
                     else:
                         tighten_private_dir(self.root, canonical_root=self.root)
             ensure_private_sqlite_birth(self.path, parent_fd=root_fd)
+            step_looks.forget_file(self.path)
             pinned = self._sqlite_files(root_fd=root_fd, tighten=True)
 
             def verify():
