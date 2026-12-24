@@ -18,7 +18,6 @@ from .store_guidance_ledger import (
     GuidanceLedger,
     _kept_files,
     list_kept_or_dir_json_paths,
-    note_storage_guidance_mutation,
     storage_has_turn_or_batch_rows,
 )
 from .store_guidance_submission import GuidanceSubmissions
@@ -120,8 +119,7 @@ class GuidanceAcknowledgements:
                     committed_at = float(batch.get("committed_at") or committed_at)
                 else:
                     self._validate_locked(batch)
-                    write_json_file_atomic(batch_path, batch)
-                    note_storage_guidance_mutation(self.storage)
+                    self.ledger.write_batch(batch_path, batch, writer=write_json_file_atomic)
                 self._apply_locked(batch)
                 self.ledger.mark_delivered(guidance_ids, now=committed_at)
         return guidance_ids

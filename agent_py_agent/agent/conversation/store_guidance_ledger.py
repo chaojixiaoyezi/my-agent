@@ -119,9 +119,15 @@ class GuidanceLedger:
         if ref is not None and (writer is None or writer is write_json_file_atomic):
             check_io_deadline(deadline)
             self._pending.ensure_db_active(blocking=blocking, deadline=deadline)
-            with kept.transaction(ref.root, scope="user", durable=True,
-                                  wait_ms=conversation_write_wait_ms(blocking, deadline)):
-                write_json_file_atomic(path, payload, **options)
+            # 978：Gateway 的 JSON 写者自己取原回执文件锁；到其锁内写入点，才向 SQLite 要剩余等待预算。
+            with ExitStack() as transaction:
+                def begin_at_write(stage):
+                    if stage == "write":
+                        transaction.enter_context(kept.transaction(
+                            ref.root, scope="user", durable=True, wait_ms=conversation_write_wait_ms(blocking, deadline),
+                        ))
+
+                write_json_file_atomic(path, payload, write_stage=begin_at_write, **options)
                 self.repair_projections(GuidanceOnceReceipt.from_dict(payload), **options)
             note_storage_guidance_mutation(self.storage)
             return
@@ -133,6 +139,12 @@ class GuidanceLedger:
         self.repair_projections(GuidanceOnceReceipt.from_dict(payload), **options)
         check_io_deadline(deadline)
         marker.unlink(missing_ok=True)
+
+    def write_batch(self, path, batch, *, writer):
+        # 原个人库批次是 durable=True；拆开投影后，权威批次仍须自己提交落稳再返回。
+        options = {"durability": "state"} if _kept_files().active_ref(path) is not None else {}
+        writer(path, batch, **options)
+        note_storage_guidance_mutation(self.storage)
 
     # LLM: 精确ID查独立退休日志投影，旧map未迁移时缺失不能当未送达。
     # 函数用途: 取得一条消息的送达时间。

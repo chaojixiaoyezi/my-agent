@@ -19,7 +19,6 @@ from .models import GuidanceEntry
 from .store_guidance_ledger import (
     GuidanceLedger,
     list_kept_or_dir_json_paths,
-    note_storage_guidance_mutation,
     storage_has_turn_or_batch_rows,
 )
 
@@ -114,8 +113,7 @@ class GuidanceSubmissions:
                 if accepting is not None and not accepting():
                     return ()
                 # 978 的整批事务曾在 SQL 写锁内等逐条投影；原批次就是 repair_locked 的权威恢复点。
-                write_json_file_atomic(batch_path, batch)
-                note_storage_guidance_mutation(self.storage)
+                self.ledger.write_batch(batch_path, batch, writer=write_json_file_atomic)
             self._apply_guarded(batch)
             if commit is not None and not commit():
                 # 本次物理调用确定未获发送资格。在释放邮箱锁前退回原批次，避免重试看到旧提交。
@@ -201,8 +199,7 @@ class GuidanceSubmissions:
         if str(batch.get("status") or "") == "submitted":
             batch["status"] = "rejected"
             batch["rejected_at"] = time.time()
-            write_json_file_atomic(batch_path, batch)
-            note_storage_guidance_mutation(self.storage)
+            self.ledger.write_batch(batch_path, batch, writer=write_json_file_atomic)
         self._apply_guarded(batch)
 
     # LLM: 新提交严格校验原预留；恢复旧 rejected 批次时，已释放/换尝试的同一回执不再归它所有，不能据此回退状态。
