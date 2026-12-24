@@ -648,12 +648,15 @@ def _resolve_prompt_file(root: Path, name: str) -> tuple[Path, str, bool]:
     if path.is_absolute():
         return path, str(path.resolve(strict=False)), False
     workspace_path = root / path
-    # 兼容老配置：历史默认值 prompts/default.md 在部署 cwd 下找不到时，迁移到同一内置事实源。
-    if text == _LEGACY_DEFAULT_PROMPT:
-        builtin = _builtin_prompt_root() / _LEGACY_DEFAULT_PROMPT
-        if not workspace_path.is_file() or workspace_path.resolve(strict=False) == builtin.resolve(strict=False):
-            return builtin, f"builtin:{_LEGACY_DEFAULT_PROMPT}", True
-    return workspace_path, str(workspace_path.resolve(strict=False)), False
+    if text != _LEGACY_DEFAULT_PROMPT:
+        return workspace_path, str(workspace_path.resolve(strict=False)), False
+    # 老默认名优先使用项目覆盖；用选源时的同一路径作标签，读取后的去重仍单独核对。
+    builtin = _builtin_prompt_root() / _LEGACY_DEFAULT_PROMPT
+    if workspace_path.is_file():
+        resolved = workspace_path.resolve(strict=False)
+        if resolved != builtin.resolve(strict=False):
+            return workspace_path, str(resolved), False
+    return builtin, f"builtin:{_LEGACY_DEFAULT_PROMPT}", True
 
 
 # LLM: 仅允许随包prompts目录下的相对路径，拒绝空路径、绝对路径或父目录逃逸。
