@@ -26,6 +26,7 @@ from typing import NamedTuple
 
 from ..common.json_io import check_io_deadline, locked_json_path
 from ..common.nofollow_fs import ensure_private_dir
+from ..common.settled_files import settled_answer
 from ..io import sqlite_scope
 from ..io.readonly_sqlite import readonly_sqlite_connection
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, sqlite_error_details
@@ -2962,32 +2963,35 @@ class SessionListIndex:
             raise _InvalidPublicationPosition(f"expected an integer; {type(exc).__name__}") from exc
         return f"{epoch}:{meta.get(version, '0')}", position, meta.get("complete") == "1", meta.get("directory", "")
 
+    # 函数用途: 列表已经建完、没有要接着做的事时的回执；还有事要做时是 None。
+    def _rt_finished_page(self) -> dict | None:
+        t = self._rt_info
+        assert t is not None
+        with kept_files._borrow_read_connection(t.owner_root, "user") as conn:
+            meta = self._page_meta_values(conn, ("page_epoch", "complete", "directory"), runtime=True)
+            if not (meta.get("page_epoch") and meta.get("complete") == "1"
+                    and meta.get("directory", "") == self._rt_kept_dir_stamp(conn)):
+                return None
+            if t.index_kind == "sessiontasklist" and conn.execute(
+                "SELECT 1 FROM sessiontasklist_publications WHERE conv_scope=? AND deleted=1 AND published_at<? LIMIT 1",
+                (t.conv_scope, time.time() - _LIST_CURSOR_TTL_SECONDS),
+            ).fetchone() is not None:
+                return None
+            return {"coverage": "complete", "generation": self._rt_page_generation(conn),
+                    "publication_position": int(self._rt_meta(conn, "task_change_position", "0"))}
+
     def refresh_page(self, *, budget) -> dict:
         """维护方显式推进一片，不等待前台持有的索引写锁。"""
         if self._rt_active(wait_ms=0):
             t = self._rt_info
             assert t is not None
+            # 库文件和它的 -wal 都没动过，里面就没有新的提交，不用再打开。这期间到期的删除标记等下次有改动时再清，它们不影响任何一页。
+            database = kept_files.db_path_for_root(t.owner_root, "user")
+            finished = settled_answer(f"finished {t.index_kind} {t.conv_scope} {database}", (database, f"{database}-wal"),
+                                      self._rt_finished_page)
+            if finished is not None:
+                return dict(finished)
             cutoff = time.time() - _LIST_CURSOR_TTL_SECONDS
-            with kept_files._borrow_read_connection(t.owner_root, "user") as ro_conn:
-                meta = self._page_meta_values(ro_conn, ("page_epoch", "complete", "directory"), runtime=True)
-                epoch = meta.get("page_epoch")
-                complete_now = meta.get("complete") == "1"
-                dir_matches = meta.get("directory", "") == self._rt_kept_dir_stamp(ro_conn)
-                has_expired_tombstones = (
-                    t.index_kind == "sessiontasklist"
-                    and ro_conn.execute(
-                        "SELECT 1 FROM sessiontasklist_publications "
-                        "WHERE conv_scope=? AND deleted=1 AND published_at<? LIMIT 1",
-                        (t.conv_scope, cutoff),
-                    ).fetchone()
-                    is not None
-                )
-                if epoch and complete_now and dir_matches and not has_expired_tombstones:
-                    return {
-                        "coverage": "complete",
-                        "generation": self._rt_page_generation(ro_conn),
-                        "publication_position": int(self._rt_meta(ro_conn, "task_change_position", "0")),
-                    }
             with kept_files.transaction(t.owner_root, scope="user", durable=False, wait_ms=0) as conn:
                 if not self._rt_meta(conn, "page_epoch"):
                     self._rt_put_meta(conn, "page_epoch", uuid.uuid4().hex)

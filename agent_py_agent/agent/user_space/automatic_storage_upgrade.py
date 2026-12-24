@@ -10,7 +10,7 @@ from collections import OrderedDict
 from pathlib import Path
 
 from ..common.host_path_safety import is_real_directory_within
-from ..common.step_looks import step_real_path
+from ..common.step_looks import one_step, step_real_path
 from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_ENTRIES, STORAGE_LANE_SLICE_MS
 from ..settings.defaults import config_value_or_default
 from .directory_paging import directory_page
@@ -29,6 +29,15 @@ def _local_upgrade_candidate(owner, db):
     return local_store_database_candidate_exists(owner, db) or (
         is_real_directory_within(owner, db.parent) and os.path.lexists(_journal(db))
     )
+
+
+# 函数用途: 这个路径上现在是哪一份文件；没有文件时是 None。
+def _file_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:  # absent: 这个人还没有运行库，建好以后就是一份没见过的文件
+        return None
+    return info.st_dev, info.st_ino
 
 
 def _local_page_budget() -> StorageLaneBudget:
@@ -54,6 +63,8 @@ class AutomaticStorageUpgrade:
         self._retry = OrderedDict()
         self._steady = False
         self._candidates = None
+        # 确认过有索引的运行库，按文件本身记：索引建好就一直在，换了整份文件（压缩、修复）才要再看。
+        self._indexed = OrderedDict()
 
     def _policy(self, owner):
         from ..local_storage.maintenance import LOCAL_STORE_VACUUM_FREE_PERCENT
@@ -101,15 +112,16 @@ class AutomaticStorageUpgrade:
             if owner is None:
                 break
             selected[owner] = None
-        # 仍用原发现器；小批复核来源代次，不再按 owner 总数构建一轮。
-        for _ in range(_STORAGE_UPGRADE_COLD_COUNT):
-            owner = self._discover()
-            if owner is None:
-                break
-            selected[owner] = None
-            if self._pass_finished:
-                self._pass_finished = False
-                break
+        # 仍用原发现器；小批复核来源代次，不再按 owner 总数构建一轮。这几个人的上级文件夹是同一批，只看一次。
+        with one_step():
+            for _ in range(_STORAGE_UPGRADE_COLD_COUNT):
+                owner = self._discover()
+                if owner is None:
+                    break
+                selected[owner] = None
+                if self._pass_finished:
+                    self._pass_finished = False
+                    break
         # 只续本轮开始前的积压；本轮又延期的条目不得立即进入忙循环。
         now = time.monotonic()
         for owner in selected:
@@ -235,7 +247,8 @@ class AutomaticStorageUpgrade:
             return False
         if not progress.get("runtime_index_checked"):
             budget = getattr(config, "runtime_db_operation_index_budget_ms", 0)
-            if budget > 0:
+            identity = _file_identity(runtime_db_path(owner))
+            if budget > 0 and identity not in self._indexed:
                 # 直调和巡检共享输入版本；有无外层票据不改变内层判定。
                 scan = IdleStorageScan(runtime_db_path(owner), ("runtime_index", self._policy(owner)))
                 if not scan.unchanged(time.time()):
@@ -244,9 +257,13 @@ class AutomaticStorageUpgrade:
                     # 只复用这次确证“没有主库”的普通巡检；下一拍仍看原路径，创建后立即走原安装核验。
                     absent = (result.get("reason") == "runtime_database_missing" and scan.valid
                               and scan.stamps[scan.key[0]] is None)
-                    if result.get("status") == "already_present" or absent:
+                    if result.get("status") in {"already_present", "installed"}:
+                        self._indexed[identity] = None
+                        if len(self._indexed) > self._proofs.max_owners:
+                            self._indexed.popitem(last=False)
+                    elif absent:
                         scan.remember()
-                    elif proof and result.get("status") not in {"installed", "missing"}:
+                    elif proof and result.get("status") != "missing":
                         proof.valid = False
             progress["runtime_index_checked"] = True
         if not is_idle():

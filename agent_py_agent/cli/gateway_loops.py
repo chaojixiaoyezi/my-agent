@@ -3765,6 +3765,16 @@ class _OwnerWakeHints:
                 self._publish(owner, "scheduler_due", due)
             return dues
 
+    # LLM: 与 note_quiet_owners 同一个依据：期限算自已签名的文件，文件一个都没动、布防的时刻没到，重算也还是没到期。
+    #   续片中的 owner 期限随时间移动，照旧重算。
+    # 函数用途: 这个人的维护没到期，不打开他的任何文件就能证明；证明不了时答 False。
+    def maintenance_settled(self, owner, home, now) -> bool:
+        with self._notice_lock:
+            due = self._armed.get((owner, "maintenance"))
+            if self._closed or owner in self._continuation_seen or due is not None and due <= now:
+                return False
+        return self.discovery.untouched(owner, home)
+
     def _source_current(self):
         if (not self._source_repair_failed and self._source_repair_epoch == self.due_index.source_projection_epoch()
                 and self.due_index.source_discovery_ready()):
@@ -3787,12 +3797,7 @@ class _OwnerWakeHints:
         self._source_repair_failed = False
 
     def note_maintenance(self, owner, home, *, not_before=None, startup_not_before=None):
-        from ..agent.local_storage.fts_upgrade import next_upgrade_at
-        from ..agent.user_space.owner_maintenance import (
-            _maintenance_state_path,
-            _read_fts_maintenance_state,
-            retirement_retry_at,
-        )
+        from ..agent.user_space import kept_files
 
         current = time.time()
         with owner_maintenance_target(home, writing=False) as current_owner:
@@ -3801,23 +3806,9 @@ class _OwnerWakeHints:
                     if not self._closed:
                         self._publish(owner, "maintenance", None)
                 return
-        marker = _read_fts_maintenance_state(_maintenance_state_path(Path(home)))
-        due = owner_retention_maintenance_at(home, now=current, marker=marker)
-        if due is not None:
-            # 积压通道游标确有前进的续片排在一个续片间隔之后（未来时刻才会真正布防）；其余到期仍交扫描间隔兜底，不自激。
-            continuation = self._continuation_due(owner, marker, current)
-            if continuation is not None and due <= current:
-                due = continuation
-        index_due = next_upgrade_at(Path(home), marker, current)
-        if index_due is not None:
-            # FTS 预算只延后索引，owner 续作仍按自己的到期时间唤醒。
-            if not_before is not None:
-                index_due = max(index_due, not_before)
-            due = index_due if due is None else min(due, index_due)
-        # 已开始的退役迁移按自己的退避到期；维护拍只看索引头部，这一期限也须发表。
-        retire_due = retirement_retry_at(Path(home), now=current)
-        if retire_due is not None:
-            due = retire_due if due is None else min(due, retire_due)
+        # 期限的几处来源各自要问本人库里的见证，这一次只开一回库。
+        with kept_files.readonly_probe_scope(Path(home), scope="user"):
+            due = self._maintenance_deadline(owner, Path(home), current, not_before)
         if due is not None and startup_not_before is not None:
             due = max(due, startup_not_before)
         with self._notice_lock:
@@ -3825,6 +3816,34 @@ class _OwnerWakeHints:
                 self._publish(owner, "maintenance", due)
         # 复用刚读出的同一份期限，不为优先队列再读一次策略、配额和维护回执。
         return due is not None and due <= current
+
+    # 函数用途: 这个 owner 下一次该维护的时刻：留存、索引升级、退役迁移里最早的一个；都没有时为 None。
+    def _maintenance_deadline(self, owner, home, current, not_before):
+        from ..agent.local_storage.fts_upgrade import next_upgrade_at
+        from ..agent.user_space.owner_maintenance import (
+            _maintenance_state_path,
+            _read_fts_maintenance_state,
+            retirement_retry_at,
+        )
+
+        marker = _read_fts_maintenance_state(_maintenance_state_path(home))
+        due = owner_retention_maintenance_at(home, now=current, marker=marker)
+        if due is not None:
+            # 积压通道游标确有前进的续片排在一个续片间隔之后（未来时刻才会真正布防）；其余到期仍交扫描间隔兜底，不自激。
+            continuation = self._continuation_due(owner, marker, current)
+            if continuation is not None and due <= current:
+                due = continuation
+        index_due = next_upgrade_at(home, marker, current)
+        if index_due is not None:
+            # FTS 预算只延后索引，owner 续作仍按自己的到期时间唤醒。
+            if not_before is not None:
+                index_due = max(index_due, not_before)
+            due = index_due if due is None else min(due, index_due)
+        # 已开始的退役迁移按自己的退避到期；维护拍只看索引头部，这一期限也须发表。
+        retire_due = retirement_retry_at(home, now=current)
+        if retire_due is not None:
+            due = retire_due if due is None else min(due, retire_due)
+        return due
 
     # LLM: 续片间隔 = 本拍线程 CPU / 份额 − 本拍墙钟（与存储迁移片后节流同式），下限一个维护分片的协作时间、上限扫描间隔；
     #   份额 0 时清空，续片回到扫描间隔节拍。只由维护线程在每拍结束后调用。
@@ -8679,7 +8698,10 @@ class _GatewayOwnerMaintenanceController:
                             self._priority[key] = target.identity
                     else:
                         self._cursor = accounted_cursor
-                        self._run_scoped_owner(target.identity, current, reports)
+                        if key not in self._priority and self._audit_settled(key, target, current):
+                            self._advance_settled_owner(target.identity, key, reports)
+                        else:
+                            self._run_scoped_owner(target.identity, current, reports)
                         visited.add(key)
                 accounted_cursor = key
             self._cursor = page.next_cursor
@@ -8736,6 +8758,21 @@ class _GatewayOwnerMaintenanceController:
         except Exception:
             # 额外分类失败不能抹掉已完成的维护回执；沿原定期发现重试。
             return False
+
+    def _audit_settled(self, key, target, current) -> bool:
+        hints = getattr(self, "_wake_hints", None)
+        return hints is not None and hints.maintenance_settled(key, target.home_dir, current)
+
+    # LLM: 只给轮到谁看谁的抽查用；到期的、有提示的都在优先队列里走原入口。期限照旧布防着，不重算。
+    # 函数用途: 维护没到期、文件没动过的 owner 只推进调度历史，和原入口算出没到期时做的事一样。
+    def _advance_settled_owner(self, identity, key, reports) -> None:
+        reports.append(OwnerMaintenanceResult(False, 'not_due'))
+        try:
+            self._advance_scoped_scheduler_history(identity, key)
+        except BackgroundCommitRefused:
+            raise
+        except Exception as exc:
+            _print_gateway_loop_error("gateway_owner_maintenance.owner", "/".join(key), exc)
 
     # LLM: 仅解析该 owner 的目录并调用原维护入口；单 owner 异常隔离，成功后只将仍到期者放入有界 FIFO。
     # 函数用途: 维护一个 scoped owner 并登记下拍需要优先续作的对象。

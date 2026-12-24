@@ -209,7 +209,7 @@ def test_seed_has_bounded_frontier_and_keeps_cursor(tmp_path, monkeypatch, index
     home = NS(owners_dir=tmp_path / "owners", root=tmp_path)
     loop = loops._GatewayOwnerMaintenanceController(NS(agent=NS(home_paths=home, config=CONFIG)))
     if indexed:
-        loop._wake_hints = NS(index=object())
+        loop._wake_hints = NS(index=object(), maintenance_settled=lambda *_: False)
     next_owner, visited = iter(range(200)), []
 
     def page(root, *, limit, after_cursor):
@@ -220,7 +220,7 @@ def test_seed_has_bounded_frontier_and_keeps_cursor(tmp_path, monkeypatch, index
             item = next(next_owner, None)
             if item is None:
                 break
-            targets.append(NS(identity=OwnerIdentity.provider_user("feishu", f"idle-{item:03}")))
+            targets.append(NS(identity=OwnerIdentity.provider_user("feishu", f"idle-{item:03}"), home_dir=root / f"idle-{item:03}"))
         cursor = ("feishu", "user", targets[-1].identity.owner_id) if len(targets) == limit else None
         return NS(targets=targets, scanned=len(targets), next_cursor=cursor)
 

@@ -577,11 +577,24 @@ def _activation_interrupted(exc):
             or isinstance(exc, OSError) and exc.errno in (errno.EAGAIN, errno.EBUSY, errno.EINTR, errno.ETIMEDOUT))
 
 
+# 函数用途: 看见证用的只读连接；正在看这个人（readonly_probe_scope）时就用那一个，不为问一句再开一次库。
+@contextmanager
+def _witness_reader(repo, owner_root):
+    from .kept_files import current_readonly_probe_connection
+
+    _, probing = current_readonly_probe_connection(owner_root)
+    if probing is not None:
+        yield probing
+        return
+    with repo._runtime_connection() as db:
+        yield db
+
+
 def _read_ticket(owner):
     # 现存见证投影零等待；本片读不到就交还调用方，不重试、不走首次建库。
     repo = RuntimeRepository(runtime_db_path(owner.path.parent), read_only=True, existing_only=True)
     try:
-        with repo._runtime_connection() as db:
+        with _witness_reader(repo, owner.path.parent) as db:
             owner.check()
             ticket = _ticket(db, owner)
             owner.check()

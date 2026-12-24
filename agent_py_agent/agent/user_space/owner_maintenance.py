@@ -523,13 +523,20 @@ def owner_maintenance_target(owner_home: str | Path, *, writing: bool = True):
 
 
 def owner_maintenance_due(owner_home: str | Path, *, now: float | None = None) -> bool:
-    from ..local_storage.fts_upgrade import next_upgrade_at
+    from . import kept_files
 
     home = Path(owner_home)
     with owner_maintenance_target(home, writing=False) as current_owner:
         if not current_owner:
             return False
-    current = float(now if now is not None else time.time())
+    # 期限的几处来源各自要问本人库里的见证，这一次只开一回库。
+    with kept_files.readonly_probe_scope(home, scope="user"):
+        return _maintenance_due(home, float(now if now is not None else time.time()))
+
+
+def _maintenance_due(home: Path, current: float) -> bool:
+    from ..local_storage.fts_upgrade import next_upgrade_at
+
     try:
         previous = _read_fts_maintenance_state(_maintenance_state_path(home))
     except CoreStateIO.AccessDenied as exc:
@@ -580,7 +587,10 @@ def owner_retention_maintenance_at(
     marker: dict[str, Any] | None = None,
 ) -> float | None:
     """返回留存维护的绝对到期时间，包含已提交的停滞续片期限。"""
-    return _owner_retention_schedule(Path(owner_home), now=now, marker=marker)[0]
+    from . import kept_files
+
+    with kept_files.readonly_probe_scope(Path(owner_home), scope="user"):
+        return _owner_retention_schedule(Path(owner_home), now=now, marker=marker)[0]
 
 
 def _owner_retention_schedule(home: Path, *, now, marker) -> tuple[float | None, str]:

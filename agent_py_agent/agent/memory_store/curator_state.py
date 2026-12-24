@@ -569,25 +569,37 @@ class MemoryCuratorStateStore:
         write_json_file_atomic_unlocked(self.path, state.to_dict(), sort_keys=True)
 
 
+def _model_catalog_owner(home):
+    from ..owner_activity_index import orphan_owner_ref
+    from ..user_space.owner_resolver import owner_identity_from_owner_id
+
+    ref = orphan_owner_ref(home)
+    if not ref:
+        return None
+    root, name = ref
+    identity = owner_identity_from_owner_id(name)
+    return SimpleNamespace(config_dir=root / "config", owner_provider=identity.provider,
+                           owner_kind=identity.owner_kind, owner_id=identity.owner_id)
+
+
+def curator_model_sources(home):
+    """curator_source_revision 里模型目录版本取自哪几个文件；它们在这个人的主文件夹以外。"""
+    from ..settings.model_profiles import model_catalog_paths
+
+    owner = _model_catalog_owner(home)
+    return model_catalog_paths(owner) if owner is not None else ()
+
+
 def curator_source_revision(home, state=None):
     """目录指纹来自可信 owner 身份和原模型目录版本，不读档案正文；无法取证则保留原重探。"""
-    from ..owner_activity_index import orphan_owner_ref
     from ..settings.model_profiles import model_catalog_generation
-    from ..user_space.owner_resolver import owner_identity_from_owner_id
     from .curator_dispatch import dispatch_stamp
 
     if home is None:
         return ""
     try:
-        ref = orphan_owner_ref(home)
-        generation = ""
-        if ref:
-            root, name = ref
-            identity = owner_identity_from_owner_id(name)
-            paths = SimpleNamespace(config_dir=root / "config", owner_provider=identity.provider,
-                                    owner_kind=identity.owner_kind, owner_id=identity.owner_id)
-            generation = model_catalog_generation(paths)
-        return dispatch_stamp(Path(home), state, generation)
+        owner = _model_catalog_owner(home)
+        return dispatch_stamp(Path(home), state, model_catalog_generation(owner) if owner is not None else "")
     except (OSError, ValueError):
         return ""
 

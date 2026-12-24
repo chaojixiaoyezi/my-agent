@@ -135,6 +135,25 @@ def test_index_lane_observes_new_database_on_next_turn(tmp_path, monkeypatch):
     assert inspect.call_count == 1
 
 
+def test_index_lane_asks_a_database_file_once_however_often_it_is_written(tmp_path, monkeypatch):
+    owner, worker = _index_lane(tmp_path, monkeypatch)
+    database = owner / "runtime.db"
+    database.write_text("first")
+    answers = [{"status": "deferred", "reason": "sqlite_write_busy"}, {"status": "installed"}, {"status": "already_present"}]
+    with patch.object(operation_index_maintenance, "advance_owner_operation_created_index", side_effect=answers) as inspect:
+        _index_turn(worker, owner)
+        _index_turn(worker, owner)
+        for text in ("second", "third"):
+            database.write_text(text)
+            _index_turn(worker, owner)
+        assert inspect.call_count == 2  # 没装成的再问一次，装好以后不再问
+        copy = owner / "runtime.db.compact"
+        copy.write_text("third")
+        copy.replace(database)
+        _index_turn(worker, owner)
+    assert inspect.call_count == 3
+
+
 def test_terminal_audit_reads_canonical_row_only_once(tmp_path):
     paths = gateway_paths_from_root(tmp_path / "gateway")
     canonical = paths.terminal / "turn.json"

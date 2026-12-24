@@ -16,9 +16,10 @@ import pytest
 
 from agent_py_agent.agent import owner_activity_index as activity
 from agent_py_agent.agent import owner_wake_discovery as discovery
-from agent_py_agent.agent.common import json_io
+from agent_py_agent.agent.common import json_io, step_looks
 from agent_py_agent.agent.conversation.wake_poison import WAKE_VERDICT_FAILURE, WakeAttemptVerdict
 from agent_py_agent.agent.core import SimpleAgent
+from agent_py_agent.agent.io.sqlite_scope import sqlite_request_scope
 from agent_py_agent.agent.memory_store import promotion
 from agent_py_agent.agent.memory_store.curator_due import next_local_boundary
 from agent_py_agent.agent.memory_store.curator_models import MemoryCuratorConfig, MemoryCuratorState
@@ -43,6 +44,7 @@ from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.cli import gateway_loops as loops
 from agent_py_agent.tests.test_process_session_active_history_split import _ended, _target
 
+KEPT_VIEW = False  # the files of the database are the subject here: the view of the old files would open it
 LAP = 61.0  # one freshness interval
 
 
@@ -52,7 +54,7 @@ class _Rig:
     def __init__(self, tmp_path, kind, monkeypatch):
         self.shift, self.reader = 0.0, None
         clock = SimpleNamespace(time=lambda: time.time() + self.shift, monotonic=lambda: time.monotonic() + self.shift,
-                                perf_counter=time.perf_counter, time_ns=time.time_ns)
+                                perf_counter=time.perf_counter, time_ns=lambda: time.time_ns() + int(self.shift * 1e9))
         for module in (discovery, activity):
             monkeypatch.setattr(module, "time", clock)
         self.identity = OwnerIdentity.local_main() if kind == "main" else OwnerIdentity.provider_user("feishu", "ou_quiet")
@@ -77,13 +79,14 @@ class _Rig:
         self.store.messages.append({"thread_id": self.thread, "role": "user", "content": text})
 
     def look(self, after=LAP):
-        """What one discovery page does for this owner: only its signature while the proof holds, else the full probe."""
+        """What one discovery page does for this owner: only a glance at its sources while the proof holds, else the full probe."""
         self.shift += after
         probe = self.hints.discovery
         proven = [self.key] if probe._proven(self.key) else []
         looks = discovery._QuietLooks(proven, self.key, activity.next_hint_revision())
-        kind = probe._look(self.key, self.target, looks)
-        probe._note_quiet_facts(looks)
+        with step_looks.one_step(), sqlite_request_scope():
+            kind = probe._look(self.key, self.target, looks)
+            probe._note_quiet_facts(looks)
         return kind, self.key in looks.rows
 
     def lap(self):
@@ -153,12 +156,53 @@ def test_repeat_probe_of_an_unchanged_owner_costs_a_fraction(rig, curated, monke
         rig.curated()
     first, full = _file_operations(monkeypatch, rig.look)
     rig.look()
+    signed, compared = _file_operations(monkeypatch, rig.look)
     repeat, cheap = _file_operations(monkeypatch, rig.look)
-    print("full", dict(full), "repeat", dict(cheap))
-    assert first[0] == repeat[0] == ("none" if curated else "soft")
-    assert sum(cheap.values()) * 5 <= sum(full.values())
+    print("full", dict(full), "signed", dict(compared), "repeat", dict(cheap))
+    assert first[0] == signed[0] == repeat[0] == ("none" if curated else "soft")
+    assert repeat[1] and sum(cheap.values()) * 5 <= sum(full.values())
     # The page opens the shared scheduler index and the activity index once; the owner's own database is not opened.
-    assert cheap["connect"] <= 2 and cheap["open"] * 5 <= full["open"]
+    assert cheap["connect"] <= 2 and cheap["open"] * 5 <= full["open"] and not cheap["scandir"]
+
+
+def _only_glanced(rig, monkeypatch):
+    signed, real = [], discovery._owner_fact_signature_or_none
+    with monkeypatch.context() as patch:
+        patch.setattr(discovery, "_owner_fact_signature_or_none", lambda *args: signed.append(args[0]) or real(*args))
+        assert rig.look()[1], "the proof does not hold any more"
+    return not signed
+
+
+@RIG
+def test_a_new_neighbour_does_not_make_an_owner_be_signed_again(rig, monkeypatch):
+    rig.settle("soft")
+    assert _only_glanced(rig, monkeypatch)
+    (rig.home.parent / "somebody-else").mkdir()
+    assert _only_glanced(rig, monkeypatch)
+    store = process_session_store_root(rig.home, rig.home)
+    store.parent.mkdir(parents=True)  # the first background process of anybody in this bucket
+    assert not _only_glanced(rig, monkeypatch) and _only_glanced(rig, monkeypatch)
+    (store.parent / "of-somebody-else").mkdir()
+    assert _only_glanced(rig, monkeypatch)
+
+
+def _as_a_link(rig, _monkeypatch):
+    folder = rig.home / "audit"
+    folder.rename(rig.home / "audit-moved")
+    folder.symlink_to(rig.home / "audit-moved")
+
+
+OBSTACLES = {"link": _as_a_link, "too-many": lambda _rig, patch: patch.setattr(discovery, "_WATCHED_PATH_MAX_COUNT", 5)}
+
+
+@RIG
+@pytest.mark.parametrize("obstacle", OBSTACLES.values(), ids=OBSTACLES)
+def test_owner_whose_paths_do_not_tell_everything_is_signed_every_time(rig, obstacle, monkeypatch):
+    obstacle(rig, monkeypatch)
+    rig.settle("soft")
+    assert not any(_only_glanced(rig, monkeypatch) for _ in range(3))
+    _pending_input(rig)
+    assert rig.look() == ("hard", False)
 
 
 def _stats_below(monkeypatch, folder, action):
@@ -605,13 +649,13 @@ def test_due_time_ends_the_cheap_path_without_any_file_change(rig):
 def test_work_that_becomes_due_while_the_page_is_read_is_found_by_that_page(rig, monkeypatch):
     _job(rig, time.time() + 4 * LAP + 2.5)
     rig.settle("soft")
-    real = discovery._owner_fact_signature_or_none
+    real = discovery._sources_unchanged
 
     def slow(*args):
         rig.shift += 5
         return real(*args)
 
-    monkeypatch.setattr(discovery, "_owner_fact_signature_or_none", slow)
+    monkeypatch.setattr(discovery, "_sources_unchanged", slow)
     assert rig.look() == ("hard", False)
 
 
@@ -762,30 +806,35 @@ def _neighbours(rig, count):
 
 
 def test_waiting_work_is_served_before_quiet_owners_are_checked(tmp_path, monkeypatch):
-    """Every signature takes 30 ms of the page's 75: the page starts with the due owner, stops in time and goes on next time."""
+    """Every glance and signature takes 30 ms of the page's 75: the page starts with the due owner, stops in time and goes on next time."""
     rig = _Rig(tmp_path, "user", monkeypatch)
     try:
         _neighbours(rig, 7)
         assert [len(rig.lap().soft) for _ in range(3)] == [8, 8, 8]
-        order, sign, read = [], discovery._owner_fact_signature_or_none, discovery._owner_fact_kind
+        assert len(rig.lap().soft) == 8  # from now on a quiet owner is only glanced at
+        order, read = [], discovery._owner_fact_kind
 
-        def signature(*args):
-            order.append("signature")
-            rig.shift += 0.03
-            return sign(*args)
+        def slow(name, real):
+            def taking_30_ms(*args):
+                order.append(name)
+                rig.shift += 0.03
+                return real(*args)
+            return taking_30_ms
 
-        monkeypatch.setattr(discovery, "_owner_fact_signature_or_none", signature)
+        monkeypatch.setattr(discovery, "_owner_fact_signature_or_none", slow("signature", discovery._owner_fact_signature_or_none))
+        monkeypatch.setattr(discovery, "_sources_unchanged", slow("glance", discovery._sources_unchanged))
         monkeypatch.setattr(discovery, "_owner_fact_kind", lambda home: order.append(home.name) or read(home))
         _due_job(rig)
         rig.hints.note_owner(rig.key, rig.home)
         rig.shift += LAP
         page = rig.hints.discovery.page(rig.hints.home.owners_dir, limit=16, after_cursor=None)
         assert [owner.owner_id for owner in page.hard_owners] == ["ou_quiet"]
-        assert order[:2] == ["signature", "ou_quiet"]  # its own signature shows the new ledger, then its facts are read
-        assert order.count("signature") <= 3 and page.next_cursor is not None
+        assert order[:3] == ["glance", "signature", "ou_quiet"]  # both show the new ledger, then its facts are read
+        assert len(order) <= 5 and page.next_cursor is not None
         following = rig.sweep()
         assert len(page.soft_owners) + len(following.soft) == 7
-        assert [step for step in order if step != "signature"] == ["ou_quiet"]
+        assert [step for step in order if step not in ("glance", "signature")] == ["ou_quiet"]
+        assert order.count("signature") == 1
     finally:
         rig.hints.close()
 

@@ -202,13 +202,17 @@ def _generation_paths(agent: object, profile_id: str) -> tuple[Path, ...]:
 
 # LLM: 只 stat 不读正文、不取锁；任一目录文件出现/消失/替换/改写都会改变结果。孤儿复活阻断据此判断“配置是否变过”。
 # 函数用途: 返回当前 owner 模型目录（个人+管理员+发布目录）的代次指纹。
+def model_catalog_paths(home_paths: object) -> tuple[Path, ...]:
+    from .shared_model_catalog import _admin_profiles_path, shared_catalog_path
+
+    return model_profiles_path(home_paths), _admin_profiles_path(home_paths), shared_catalog_path(home_paths)
+
+
 def model_catalog_generation(home_paths: object) -> str:
     import hashlib
 
-    from .shared_model_catalog import _admin_profiles_path, shared_catalog_path
-
     parts = []
-    for path in (model_profiles_path(home_paths), _admin_profiles_path(home_paths), shared_catalog_path(home_paths)):
+    for path in model_catalog_paths(home_paths):
         try:
             info = path.stat()
         except OSError:

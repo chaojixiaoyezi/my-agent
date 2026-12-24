@@ -1,6 +1,7 @@
 """隔离目录中的唤醒提示：规范路径复核与活动库换代。"""
 from __future__ import annotations
 
+import os
 import stat
 from pathlib import Path
 from types import SimpleNamespace
@@ -45,13 +46,13 @@ def test_priority_and_disk_require_directory_components(tmp_path, monkeypatch):
 
         # 目录保持原样，仅替换两项的元数据响应。第三个同名身份仍须独立可用。
         refused = {owners / "local": stat.S_IFREG, owners / "providers/feishu/users": stat.S_IFLNK}
-        original = Path.lstat
+        original = os.lstat
 
-        def metadata(path):
-            return SimpleNamespace(st_mode=refused[path]) if path in refused else original(path)
+        def metadata(path, **options):
+            return SimpleNamespace(st_mode=refused[Path(path)]) if Path(path) in refused else original(path, **options)
 
         visited.clear()
-        monkeypatch.setattr(Path, "lstat", metadata)
+        monkeypatch.setattr(os, "lstat", metadata)
         remaining = ("feishu", "group", "shared")
         page = binding.page(owners, limit=8, after_cursor=None)
         assert [owner_key(owner) for owner in page.hard_owners] == [remaining]

@@ -36,6 +36,7 @@ import math
 import os
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -46,6 +47,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from fnmatch import fnmatchcase
+from functools import partial
 from itertools import islice
 from pathlib import Path
 from stat import FILE_ATTRIBUTE_REPARSE_POINT, S_ISDIR, S_ISLNK, S_ISREG
@@ -53,7 +55,7 @@ from typing import Any, Literal
 
 from .common import nofollow_fs, step_looks
 from .common.bounded_byte_cache import ShardedByteBudgetCache
-from .common.cache_freshness import cache_stat_signature
+from .common.cache_freshness import CACHE_TRUST_AGE_SECONDS, cache_stat_signature
 from .common.capacity_profile import derived_cache_budget_bytes
 from .common.directory_lock import locked_private_directory
 from .common.json_io import check_io_deadline
@@ -76,6 +78,7 @@ from .conversation.task_state import conversation_task_link_is_terminal
 from .gateway_parts.io import update_json_file_atomic
 from .io.sqlite_probe import probe_file_signature as _file_signature
 from .io.sqlite_probe import quiescent_sqlite_probe
+from .io.sqlite_scope import sqlite_request_scope
 from .io.verified_read_cache import resolve_directory_cached
 from .local_storage.owner_read_index import (
     MAX_SCHEDULE_ROOT_COUNT,
@@ -85,7 +88,11 @@ from .local_storage.owner_read_index import (
     pending_schedule_stamp,
 )
 from .memory_store import curator_models as _curator_models
-from .memory_store.curator_state import curator_retry_deadline, curator_source_revision
+from .memory_store.curator_state import (
+    curator_model_sources,
+    curator_retry_deadline,
+    curator_source_revision,
+)
 from .runtime_db.current_obligations import _RUN_OPEN, has_orphan_obligations
 from .runtime_db.operations import EXEC_LOCK_SCOPE_PREFIX, exec_lock_scope
 from .runtime_db.recovery_guard import classify_sqlite_operational_error
@@ -168,6 +175,9 @@ _SETTLED_OWNER_MAX_COUNT = 16_384
 # measured: 12-22 在 Linux 3.14.11t 上核对 1024 条 3.5ms、2048 条 10ms，同机一户普通 owner 的完整判定约 7ms。
 # 安静签名里单个目录最多逐个核对的记录数；更大的平铺历史核对起来已不比完整探测便宜，该户照旧完整探测。
 _PROOF_DIRECTORY_MAX_COUNT = 1024
+# measured: 12-24 量过的飞书用户和终端用户都是 23 个，整份单子约 1.6KB；重算一次签名约 160 次读取，路径再多就不比它便宜。
+# 一户的安静依据最多记住多少个路径供下一轮逐个看；更多时照旧每轮重算签名。
+_WATCHED_PATH_MAX_COUNT = 256
 # 执行锁被占用时重新探测的间隔秒数；避免忙等锁释放。
 _EXEC_LOCK_REPROBE_SECONDS = 30.0
 # 自适应下限:现读判定比这个还快时不为它维护签名(签名要遍历目录元数据,可能比判定本身贵)。
@@ -202,6 +212,17 @@ def bind_owner_activity_index(owners_dir, index, *, sweep_seconds, freshness_sec
 
 
 @dataclass(frozen=True, slots=True)
+class _WatchedSources:
+    """签名没变时留下的路径：它们一个都没变，重算签名也还是那个，就不用再列目录、重算。"""
+
+    paths: tuple[str, ...]  # 在这个人主文件夹里的只记后半段
+    stamp: bytes  # 这些路径代次的摘要
+    roots: tuple[Path, ...]
+    revisions: tuple  # 不在磁盘上的代次：策展设置、各会话库的唤醒规划
+    soft_revision: str
+
+
+@dataclass(frozen=True, slots=True)
 class _SettledOwner:
     """上次完整探测留下的可丢依据：读源签名没变、也没到重判时刻，才不必逐份重读。"""
 
@@ -210,6 +231,7 @@ class _SettledOwner:
     kind: str
     until: float  # 墙钟：结论可能随时间改变的最早时刻
     expires: float  # 单调时钟：此后轮到时做一次兜底完整重读
+    watched: _WatchedSources | None = None
 
 
 @dataclass
@@ -221,6 +243,7 @@ class _QuietLooks:
     revision: int  # 读取之前取得，迟到的结论盖不掉其间登记的新事实
     registered: dict | None = None
     rows: dict = field(default_factory=dict)
+    soft_revisions: dict = field(default_factory=dict)
 
 
 class _ActivityDiscovery:
@@ -361,7 +384,9 @@ class _ActivityDiscovery:
             if priority_wake and (self._priority_tail or self._priority_cursor):
                 # 新到期时间可能落在旧续点之前；先续完原批，再从头检查一次，不能每次通知都重置。
                 self._priority_refresh = True
-            return self._page(owners_dir, limit=limit, after_cursor=after_cursor)
+            # 一页就是一步：大家共用的上级文件夹只看一次，同一个库只开一次。
+            with step_looks.one_step(), sqlite_request_scope():
+                return self._page(owners_dir, limit=limit, after_cursor=after_cursor)
 
     def _page(self, owners_dir, *, limit, after_cursor):
         from .owner_activity_index import next_hint_revision, owner_key
@@ -439,7 +464,7 @@ class _ActivityDiscovery:
                         settling.append(target.identity)
                 elif kind == "soft":
                     soft.append(target.identity)
-                    revisions.append(_soft_revision(target.home_dir))
+                    revisions.append(looks.soft_revisions.get(key) or _soft_revision(target.home_dir))
         self._note_quiet_facts(looks)
         if self._shared_sweep:
             self._priority_tail = tail
@@ -479,12 +504,31 @@ class _ActivityDiscovery:
             if looks.registered is None:
                 looks.registered = self.note_quiet(looks.proven)  # 到期行整页只读一次，第一次用到才读
             if key in looks.registered:
-                stamp = _owner_fact_signature_or_none(target.home_dir, _owner_proof_digest)
+                sources, started = None, time.time_ns() - step_looks.looked_ago_ns()
+                if old.watched is not None and _sources_unchanged(target.home_dir, old.watched):
+                    stamp = old.stamp
+                else:
+                    sources = _ProofSources()
+                    stamp = _owner_fact_signature_or_none(target.home_dir, partial(_owner_proof_digest, sources=sources))
                 if (stamp == old.stamp and time.time() < old.until
                         and (key != looks.oldest or time.monotonic() < old.expires)):
+                    if sources is not None:
+                        old = self._settled[key] = replace(old, watched=_watch_sources(
+                            target.home_dir, sources, started, soft=old.kind == "soft"))
+                    if old.watched is not None:
+                        looks.soft_revisions[key] = old.watched.soft_revision
                     looks.rows[key] = old.kind
                     return old.kind
-        return self._probe(key, target, stamp)
+        # 判断事实和登记期限都要问本人的库，这一次看完只开一次。
+        with kept_files.readonly_probe_scope(target.home_dir, scope="user"):
+            return self._probe(key, target, stamp)
+
+    # LLM: 依据是发现页留下的那份单子，磁盘由这里自己看，不靠发现页还在转。只证明文件没动过；随时间变的结论由调用方按期限另判。
+    # 函数用途: 从上次完整看过这个人到现在，他的文件一个都没动过；没有单子、说不准的答 False。
+    def untouched(self, key, home) -> bool:
+        old = self._settled.get(key)
+        with step_looks.one_step():
+            return old is not None and old.watched is not None and _paths_unchanged(home, old.watched)
 
     def _note_quiet_facts(self, looks):
         if looks.rows:
@@ -516,7 +560,8 @@ class _ActivityDiscovery:
         since = old.since if same else started
         if started - since < _HISTORY_REVERIFY_SECONDS:
             until = 0.0
-        self._settled[key] = _SettledOwner(stamp, since, kind, until, started + _FACT_TTL_SECONDS)
+        self._settled[key] = _SettledOwner(stamp, since, kind, until, started + _FACT_TTL_SECONDS,
+                                           old.watched if same else None)
 
     def _priority_hint(self, owners_dir, key):
         from .owner_activity_index import next_hint_revision
@@ -553,7 +598,7 @@ class _ActivityDiscovery:
             raise ValueError("noncanonical owner priority key")
         owners = Path(owners_dir)
         # 保持原有父目录规范化，owners 本身仍由逐段 lstat 核验。
-        owners = resolve_directory_cached(owners.parent) / owners.name
+        owners = step_real_path(owners.parent) / owners.name
         home = _canonical_owner_home(owners, identity)
         if home is None or _owner_directory_status(owners, home) is None:
             return None
@@ -868,10 +913,11 @@ def _owner_directory_status(owners: Path, directory: Path) -> os.stat_result | N
         # 固定层数，先检查 owners 本身；末段 lstat 不能排除父目录是链接。
         for part in ("", *parts):
             current /= part
-            status = current.lstat()
-            if not S_ISDIR(status.st_mode) or getattr(status, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
+            status = step_looks.entry(current)
+            if (status is None or not S_ISDIR(status.st_mode)
+                    or getattr(status, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT):
                 return None
-    except (FileNotFoundError, NotADirectoryError):
+    except NotADirectoryError:
         return None
     return status
 
@@ -976,7 +1022,8 @@ def _quiet_topology(owners):
     """目录项增删只补读新身份；上级目录换代、共享的进程账本或读失败则不授票。"""
     providers = owners / "providers"
     read = _OwnerDirectoryRead(owners)
-    with _owner_home_snapshot(providers) as projection:
+    # 一页前后各看一次才比得出页中间有没有变，不能沿用这一步里看过的。
+    with step_looks.one_step(False), _owner_home_snapshot(providers) as projection:
         read.projection = projection
         signature = _owner_home_quick_signature(providers, read)
     if read.incomplete or len(signature[3]) > 256:
@@ -1429,37 +1476,145 @@ _PROOF_FILE_NAMES = (
 
 # LLM: 与 _owner_fact_signature 是同一批判据读源（另加维护期限），谓词新增读源时两处一起改。每个文件都含 ctime，
 #   原位恢复旧内容也算新代次；消息只取两个目录的代次（同 curator_dispatch.dispatch_stamp：追加时原子重发线程记录），
-#   不逐个核对历史消息。记录过多或一片时间内走不完就没有签名，该户照旧完整探测。
+#   不逐个核对历史消息。已入库的记录不另问库：提交必改 runtime.db 或它的 -wal。记录过多或一片时间内走不完就没有签名，
+#   该户照旧完整探测。这里新增读源时必须同时交给 sources，下一轮就靠它们判断签名变没变。
 # 函数用途: 计算安静依据的签名；读不出或走不完时抛错，由调用方按没有依据处理。
-def _owner_proof_digest(owner_home: Path) -> tuple[str, int]:
+def _owner_proof_digest(owner_home: Path, sources: _ProofSources | None = None) -> tuple[str, int]:
     from .tooling.process_session_store import process_session_store_root
 
-    deadline, config = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000, _DISCOVERY_CURATOR_CONFIG.get()
+    deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000
+    if sources is None:
+        sources = _ProofSources()
+    else:
+        sources.see_layout(owner_home)
+    see = sources.see
     parts = [
-        config.revision() if config is not None else "",
-        _entries_stamp(process_session_store_root(owner_home, owner_home), "bg-", deadline),
-        _pending_subagent_signature(owner_home),
-        _entries_stamp(owner_home / "audit", "", deadline),
-        _dir_own_signature(owner_home / "compact" / "archive"),
-        *(_file_stamp(f"{owner_home}/{name}") for name in _PROOF_FILE_NAMES),
-        *(_wal_stamp(f"{owner_home}/{name}-wal") for name in ("runtime.db", "data/runtime.db", "owner_state.sqlite3")),
+        _curator_settings_revision(),
+        _entries_stamp(process_session_store_root(owner_home, owner_home), "bg-", deadline, sources),
+        _pending_subagent_signature(owner_home, sources),
+        _entries_stamp(owner_home / "audit", "", deadline, sources),
+        _dir_own_signature(see(owner_home / "compact" / "archive")),
+        *(_file_stamp(see(f"{owner_home}/{name}")) for name in _PROOF_FILE_NAMES),
+        *(_wal_stamp(see(f"{owner_home}/{name}-wal")) for name in ("runtime.db", "data/runtime.db", "owner_state.sqlite3")),
     ]
     for root in _store_roots(owner_home, probe_db=False):
-        plan_rev = _wake_planning_rev_for_root(root)
-        parts.append((str(root), _dir_own_signature(root / "messages"), _dir_own_signature(root / "threads"),
-                      plan_rev,
-                      _disk_only_wake_dir_signature(root / "wake_queue" / "urgent"),
-                      _disk_only_wake_dir_signature(root / "wake_queue" / "normal"),
-                      *(_entries_stamp(root / name, "", deadline) for name in (
+        sources.roots.append(root)
+        urgent, normal = (_disk_only_wake_dir_signature(see(root / "wake_queue" / name)) for name in ("urgent", "normal"))
+        # 库外还留着唤醒记录的户逐份核对，照旧每轮重算签名。
+        sources.whole &= all(not signature or signature[2:3] == (0,) for signature in (urgent, normal))
+        parts.append((str(root), _dir_own_signature(see(root / "messages")), _dir_own_signature(see(root / "threads")),
+                      _wake_planning_rev_for_root(root), urgent, normal,
+                      *(_entries_stamp(root / name, "", deadline, sources) for name in (
                           "wake_queue/attempts", "progress_policies", "tasks"))))
     if (owner_home / "memory/curator/state.json").is_file():
         parts.append(_soft_revision(owner_home))
     return hashlib.blake2b(repr(parts).encode("utf-8", "surrogatepass"), digest_size=16).hexdigest(), len(parts)
 
 
+def _curator_settings_revision() -> str:
+    config = _DISCOVERY_CURATOR_CONFIG.get()
+    return step_looks.once(("curator settings", id(config)), config.revision) if config is not None else ""
+
+
+class _ProofSources:
+    """算一次签名时问过的全部路径。"""
+
+    def __init__(self):
+        self.paths: dict[str, None] = {}
+        self.roots: list[Path] = []
+        self.whole = True  # 有一处读源不能只凭路径的代次判断时为假
+
+    def see(self, path):
+        self.paths[os.fspath(path)] = None
+        return path
+
+    # 函数用途: 会话库可能在的位置：新开的工作区、工作区里新开的会话库都要看得到。
+    def see_layout(self, owner_home: Path) -> None:
+        workspaces = self.see(owner_home / "workspace/runtime/workspaces")
+        try:
+            with os.scandir(workspaces) as found:
+                names = [entry.name for entry in found]
+        except FileNotFoundError:  # absent: 还没有工作区，它一出现上级文件夹就变
+            names = []
+        for store in (owner_home, owner_home / "data", *(workspaces / name for name in names)):
+            self.see(store / "conversations")
+
+
+# LLM: 名字的增删必改所在文件夹的时间，所以文件夹只看它自己，不再列。空的 -wal 随连接开合来去，只看它是不是还空着。
+# 函数用途: 一个路径此刻的代次，不在时为空；同一步里只问系统一次。
+def _watched_stamp(path: str) -> tuple[int, ...]:
+    info = step_looks.entry(path)
+    if info is None:
+        return ()
+    if path.endswith("-wal"):
+        return cache_stat_signature(info)[:4] if info.st_size else (0,)
+    return cache_stat_signature(info)
+
+
+# LLM: 本人文件夹里不在的路径由最近一层还在的文件夹代看，几个不在的合成一眼。文件夹外面的上级是大家共用的，
+#   别人的增减也会动它，所以记的是“这个名字还不在”。
+# 函数用途: 代表这个路径去看的路径，和它此刻的代次。
+def _nearest_watched(path: str, home: str) -> tuple[str, tuple[int, ...]]:
+    stamp = _watched_stamp(path)
+    while not stamp:
+        above = os.path.dirname(path)
+        stamp = _watched_stamp(above)
+        if stamp and not f"{above}{os.sep}".startswith(home):
+            return path, ()
+        path = above
+    return path, stamp
+
+
+# LLM: started 是算签名之前的时刻。只收那时已经放稳的代次（见 cache_freshness）：算签名的途中、同一时间刻度里的改动都晚于它，
+#   所以这里再看一遍得到的代次就是签名所依据的那些。链接不收，目标换了看不出来。
+# 函数用途: 把签名问过的路径收成下一轮逐个看的单子；说不准时返回 None，照旧每轮重算签名。
+def _watch_sources(owner_home: Path, sources: _ProofSources, started: int, *, soft: bool) -> _WatchedSources | None:
+    if not sources.whole or len(sources.paths) > _WATCHED_PATH_MAX_COUNT:
+        return None
+    home, settled = f"{owner_home}{os.sep}", started - int(CACHE_TRUST_AGE_SECONDS * 1_000_000_000)
+    stamps: dict[str, tuple[int, ...]] = {}
+    try:
+        if soft or (owner_home / "memory/curator/state.json").is_file():
+            for path in curator_model_sources(owner_home):
+                sources.see(path)
+        for path in sources.paths:
+            path, stamp = _nearest_watched(path, home)
+            if stamp and S_ISLNK(step_looks.entry(path).st_mode) or max(stamp[3:], default=0) > settled:
+                return None
+            stamps[path.removeprefix(home)] = stamp
+    except (OSError, ValueError):  # keep: 有一处看不了、认不出就不收这份单子，签名那一侧照旧判断
+        return None
+    roots = tuple(sources.roots)
+    return _WatchedSources(tuple(map(sys.intern, stamps)), _stamps_digest(stamps.values()), roots, _memory_revisions(roots),
+                           _soft_revision(owner_home) if soft else "")
+
+
+def _stamps_digest(stamps) -> bytes:
+    return hashlib.blake2b(repr(list(stamps)).encode("ascii"), digest_size=16).digest()
+
+
+def _memory_revisions(roots) -> tuple:
+    return _curator_settings_revision(), *(_wake_planning_rev_for_root(root) for root in roots)
+
+
+def _sources_unchanged(owner_home: Path, watched: _WatchedSources) -> bool:
+    return watched.revisions == _memory_revisions(watched.roots) and _paths_unchanged(owner_home, watched)
+
+
+# 函数用途: 单子上的路径是不是一个都没变过；看不了的按变了算，由重算签名的一侧处理。
+def _paths_unchanged(owner_home: Path, watched: _WatchedSources) -> bool:
+    try:
+        return watched.stamp == _stamps_digest(_watched_stamp(os.path.join(owner_home, path)) for path in watched.paths)
+    except OSError:  # keep: 看不了就说不准，重算签名；它也读不出时该户照旧完整探测
+        return False
+
+
 def _file_stamp(path: str) -> tuple[int, ...]:
     try:
-        return cache_stat_signature(os.stat(path))
+        info = step_looks.entry(path)
+        if info is not None and S_ISLNK(info.st_mode):
+            info = os.stat(path)
+        return cache_stat_signature(info) if info is not None else ()
     # absent: 没有这个文件也是可比的状态，它出现或消失都会让签名对不上。
     except FileNotFoundError:
         return ()
@@ -1472,9 +1627,9 @@ def _wal_stamp(path: str) -> tuple[int, ...]:
     return stamp[:4] if stamp and stamp[2] else ()
 
 
-def _entries_stamp(directory: Path, prefix: str, deadline: float) -> tuple:
+def _entries_stamp(directory: Path, prefix: str, deadline: float, sources: _ProofSources) -> tuple:
     """目录自身和其中各记录文件的代次；锁、临时文件和未装完的提交日志只体现在目录代次里。"""
-    stamps = [_dir_own_signature(directory)]
+    stamps = [_dir_own_signature(sources.see(directory))]
     try:
         with os.scandir(directory) as found:
             names = sorted(entry.name for entry in islice(found, _PROOF_DIRECTORY_MAX_COUNT + 1))
@@ -1485,7 +1640,7 @@ def _entries_stamp(directory: Path, prefix: str, deadline: float) -> tuple:
     for name in names:
         if name.startswith(prefix) and name.endswith((".json", ".jsonl")):
             check_io_deadline(deadline)
-            stamps.append((name, _file_stamp(f"{directory}/{name}")))
+            stamps.append((name, _file_stamp(sources.see(f"{directory}/{name}"))))
     return tuple(stamps)
 
 
@@ -1507,12 +1662,7 @@ def _dir_entries_signature(root: Path, pattern: str) -> tuple[Any, ...]:
 
 
 def _dir_own_signature(root: Path) -> tuple[int, ...]:
-    """目录结构指纹包含链接数，避免粗粒度时钟下新增用户等到TTL才发现。"""
-    from .user_space import kept_files
-
-    tok = kept_files.change_token(root)
-    if tok is not None:
-        return (0, int(tok))
+    """目录结构指纹包含链接数，避免粗粒度时钟下新增用户等到TTL才发现。已入库的记录由同一份签名里的 runtime.db 和 -wal 代表。"""
     try:
         return _directory_metadata(root.stat())
     except OSError:
@@ -2399,8 +2549,11 @@ def _owner_runtime_wake_due(owner_home: Path, deadline_out: list[float] | None) 
     return False
 
 
+# LLM: 只是看一眼。按写进程的办法打开会补建库结构、收老文件，把这个人的库改了，安静依据就永远立不住。
+# 函数用途: 这个人待整理的记忆来源此刻的版本；说不准时为空。
 def _soft_revision(home):
-    revision = curator_source_revision(home)
+    with kept_files.readonly_probe_scope(home, scope="user"):
+        revision = curator_source_revision(home)
     config = _DISCOVERY_CURATOR_CONFIG.get()
     return f"{revision}:{config.revision()}" if revision and config is not None else revision
 
@@ -2955,7 +3108,7 @@ def _subagent_file_status(path: Path) -> tuple[tuple[Any, ...], os.stat_result |
 # LLM: 签名与wake游标独立；仅本页读取state/locator并按分类同源规则选择目标，签入目标存在性，读错则拒绝缓存。
 #   state/locator 正文经有界解析缓存（仅字段，不含结论）取得，指纹不符即按原 nofollow 入口重读；目标存在性每轮现stat。
 # 函数用途: 为owner事实缓存生成有界agents读集签名，覆盖孤儿过滤实际依赖而不扫描目标目录内容。
-def _subagent_page_signature(owner_home: Path) -> tuple[Any, ...]:
+def _subagent_page_signature(owner_home: Path, sources: _ProofSources | None = None) -> tuple[Any, ...]:
     from .subagents.services.persistence.locator_hygiene import (
         agent_projection_page,
         read_projection_object,
@@ -2976,6 +3129,11 @@ def _subagent_page_signature(owner_home: Path) -> tuple[Any, ...]:
         workspace = select_projection_workspace(locator, payload)
         records.append((run.name, state_fp, locator_fp,
                         None if workspace is None else (str(workspace), _subagent_workspace_present(workspace))))
+        if sources is not None:
+            for path in (run / "state.json", run / "workspace_locator.json", *([] if workspace is None else [workspace])):
+                sources.see(path)
+    if sources is not None:
+        sources.whole &= complete
     return _dir_own_signature(owner_home / "agents"), complete, tuple(records)
 
 
@@ -3051,12 +3209,16 @@ def _small_agent_inventory(owner_home, stamp):
     return True
 
 
-def _pending_subagent_signature(owner_home: Path) -> tuple:
+def _pending_subagent_signature(owner_home: Path, sources: _ProofSources | None = None) -> tuple:
+    if sources is not None:
+        sources.see(owner_home / "agents")
     stamp = _agents_stamp(owner_home)
     if stamp is None:
         return (None,)
     if _small_agent_inventory(owner_home, stamp):
-        return _subagent_page_signature(owner_home)
+        return _subagent_page_signature(owner_home, sources)
+    if sources is not None:
+        sources.whole = False  # 结论来自本人的登记库，不是这个文件夹里的文件
     index = _owner_pending_index(owner_home)
     receipt, pending, _ = index.pending_wake_summary()
     if not receipt or not receipt["complete"]:

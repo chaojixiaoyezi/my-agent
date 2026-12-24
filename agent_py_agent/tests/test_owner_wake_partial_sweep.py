@@ -86,12 +86,12 @@ def test_partial_page_probes_due_and_readable_siblings_then_recovers(tmp_path, m
     monkeypatch.setattr(discovery, "time", clock)
     monkeypatch.setattr(owner_directory_index, "time", clock)
     monkeypatch.setattr(discovery, "_owner_fact_kind", lambda path: visited.append(path) or "hard")
-    host, name = {"lstat": (Path, "lstat"), "scandir": (os, "scandir"),
+    host, name = {"lstat": (os, "lstat"), "scandir": (os, "scandir"),
                   "page": (discovery, "discover_owner_home_page")}[operation]
     original = getattr(host, name)
 
     def intermittent(path, *args, **kwargs):
-        if path == owners / relative and now < 130:
+        if os.fspath(path) == str(owners / relative) and now < 130:
             errors.append(now)
             raise PermissionError("synthetic read failure")
         return original(path, *args, **kwargs)
