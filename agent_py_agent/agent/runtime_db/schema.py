@@ -885,6 +885,25 @@ _BASE_RUNTIME_SQL = (
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS model_usage_source_issues (
+        space TEXT NOT NULL, stem TEXT NOT NULL, reason TEXT NOT NULL, source_count INTEGER NOT NULL,
+        PRIMARY KEY(space, stem, reason)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS model_usage_totals (
+        space TEXT NOT NULL, thread_id TEXT NOT NULL, scope_key TEXT NOT NULL,
+        last_offset INTEGER NOT NULL, state TEXT NOT NULL,
+        PRIMARY KEY(space, thread_id, scope_key)
+    )
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS invalidate_model_usage_totals_after_delete
+    AFTER DELETE ON model_usage_events BEGIN
+        DELETE FROM model_usage_totals WHERE space=OLD.space AND thread_id=OLD.thread_id;
+    END
+    """,
+    """
     CREATE TABLE IF NOT EXISTS message_dedupe (
         transcript_key TEXT NOT NULL,
         slot INTEGER NOT NULL,

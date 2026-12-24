@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import stat
 import uuid
 from contextlib import closing
 from pathlib import Path
@@ -52,6 +53,52 @@ def count_token_ledger_state(owner_root: Path) -> tuple[int, int]:
     return sessions, turns
 
 
+class TokenLedgerExportConflict(ValueError):
+    def __init__(self, path: Path, reason: str, count: int = 1):
+        self.path, self.reason, self.count = path, reason, count
+        super().__init__(f"MODEL_USAGE_EXPORT_CONFLICT: reason={reason} count={count} path={path}")
+
+
+def _install_new_export(tmp: Path, dest: Path) -> None:
+    try:
+        os.link(tmp, dest)
+    except FileExistsError as exc:
+        raise TokenLedgerExportConflict(dest, "target_appeared") from exc
+    tmp.unlink()
+
+
+def _existing_export(path: Path, expected) -> bool:
+    sqlite = path.suffix == ".sqlite3"
+    if sqlite and any(os.path.lexists(f"{path}{suffix}") for suffix in ("-wal", "-shm", "-journal")):
+        raise TokenLedgerExportConflict(path, "sqlite_sidecar_present")
+    try:
+        info = path.lstat()
+    except FileNotFoundError:  # absent: there is no target to reuse
+        return False
+    except OSError as exc:
+        raise TokenLedgerExportConflict(path, "unreadable_target") from exc
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise TokenLedgerExportConflict(path, "not_single_regular_file")
+    try:
+        if sqlite and expected is not None:
+            with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro&immutable=1", uri=True)) as old:
+                summary, turns = expected
+                same = (
+                    old.execute("PRAGMA user_version").fetchone() == (1,)
+                    and old.execute("SELECT turn_count,cumulative_tokens,created_at FROM token_summary").fetchall() == [summary]
+                    and old.execute("SELECT ordinal,turn_id,turn_total,payload FROM token_turns ORDER BY ordinal").fetchall() == turns
+                )
+        elif sqlite:
+            same = False
+        else:
+            same = path.read_bytes() == expected
+    except (OSError, sqlite3.Error) as exc:
+        raise TokenLedgerExportConflict(path, "unreadable_target") from exc
+    if not same:
+        raise TokenLedgerExportConflict(path, "different_target")
+    return True
+
+
 def _write_atomic_bytes(dest: Path, body: bytes, *, mtime_ns: int | None = None) -> None:
     ensure_private_dir(dest.parent)
     tmp = dest.parent / f".{dest.name}.{uuid.uuid4().hex}.tmp"
@@ -64,7 +111,7 @@ def _write_atomic_bytes(dest: Path, body: bytes, *, mtime_ns: int | None = None)
             os.fsync(handle.fileno())
         if mtime_ns is not None:
             os.utime(tmp, ns=(int(mtime_ns), int(mtime_ns)))
-        tmp.replace(dest)
+        _install_new_export(tmp, dest)
         replaced = True
     finally:
         if not replaced:
@@ -112,13 +159,7 @@ def _write_legacy_session_sqlite(
                 db.execute("PRAGMA user_version=1")
         if os.name == "posix":
             os.chmod(tmp_db, 0o600)
-        for suffix in ("-wal", "-shm", "-journal"):
-            sidecar = Path(f"{dest_db}{suffix}")
-            try:
-                sidecar.unlink()
-            except FileNotFoundError:  # absent: destination sqlite sidecar does not exist
-                pass
-        tmp_db.replace(dest_db)
+        _install_new_export(tmp_db, dest_db)
         replaced = True
     finally:
         if not replaced:
@@ -128,6 +169,46 @@ def _write_legacy_session_sqlite(
                     candidate.unlink()
                 except FileNotFoundError:  # absent: temp sqlite file or sidecar not created
                     pass
+
+
+def _token_export_snapshot(conn, has_summary, has_turns, has_kept):
+    summaries = (
+        conn.execute(
+            "SELECT root_key, session_id, turn_count, cumulative_tokens, created_at "
+            "FROM tok_summary ORDER BY root_key, session_id"
+        ).fetchall()
+        if has_summary
+        else []
+    )
+    turns_by_session: dict[tuple[str, str], list[tuple[int, str, str, str]]] = {}
+    if has_turns:
+        for rkey, sid, ordinal, tid, tot, payload in conn.execute(
+            "SELECT root_key, session_id, ordinal, turn_id, turn_total, payload "
+            "FROM tok_turns ORDER BY root_key, session_id, ordinal"
+        ).fetchall():
+            turns_by_session.setdefault((str(rkey), str(sid)), []).append(
+                (int(ordinal), str(tid), str(tot), str(payload))
+            )
+    kept_json_rows: dict[str, tuple[bytes, int]] = {}
+    if has_kept:
+        for key, body, mtime_ns in conn.execute(
+            "SELECT key, body, mtime_ns FROM kept_files WHERE family='user_token_ledger' ORDER BY key"
+        ).fetchall():
+            kept_json_rows[str(key)] = (bytes(body), int(mtime_ns))
+    return [tuple(row) for row in summaries], turns_by_session, kept_json_rows
+
+
+def export_checked_model_usage(owner_root: Path) -> list[Path]:
+    from .fr_export_state import export_model_usage
+
+    root = Path(owner_root)
+    if kept_files.db_path_for_root(root, "user").exists():
+        with kept_files._borrow_read_connection(root, "user", writable_hint=False) as conn:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name='model_usage_source_issues' AND type='table'").fetchone():
+                issue = conn.execute("SELECT reason,SUM(source_count) FROM model_usage_source_issues GROUP BY reason LIMIT 1").fetchone()
+                if issue is not None:
+                    raise TokenLedgerExportConflict(root, str(issue[0]), int(issue[1]))
+    return export_model_usage(root)
 
 
 def export_token_ledgers_to_1208(
@@ -162,33 +243,17 @@ def export_token_ledgers_to_1208(
             ).fetchone()
             is not None
         )
-        summaries = (
-            conn.execute(
-                "SELECT root_key, session_id, turn_count, cumulative_tokens, created_at "
-                "FROM tok_summary ORDER BY root_key, session_id"
-            ).fetchall()
-            if has_summary
-            else []
-        )
-        turns_by_session: dict[tuple[str, str], list[tuple[int, str, str, str]]] = {}
-        if has_turns:
-            for rkey, sid, ordinal, tid, tot, payload in conn.execute(
-                "SELECT root_key, session_id, ordinal, turn_id, turn_total, payload "
-                "FROM tok_turns ORDER BY root_key, session_id, ordinal"
-            ).fetchall():
-                turns_by_session.setdefault((str(rkey), str(sid)), []).append(
-                    (int(ordinal), str(tid), str(tot), str(payload))
-                )
-        kept_json_rows: dict[str, tuple[bytes, int]] = {}
-        if has_kept:
-            for key, body, mtime_ns in conn.execute(
-                "SELECT key, body, mtime_ns FROM kept_files WHERE family='user_token_ledger' ORDER BY key"
-            ).fetchall():
-                kept_json_rows[str(key)] = (bytes(body), int(mtime_ns))
+        snapshot = _token_export_snapshot(conn, has_summary, has_turns, has_kept)
+    summaries, turns_by_session, kept_json_rows = snapshot
+    orphan_sessions = turns_by_session.keys() - {(r[0], r[1]) for r in summaries}
+    if orphan_sessions:
+        raise TokenLedgerExportConflict(root, "session_summary_missing", len(orphan_sessions))
 
     written: list[Path] = []
     synced_dirs: set[Path] = set()
     exported_json_keys: set[str] = set()
+    databases = {}
+    documents = {}
 
     for rkey_raw, sid_raw, turn_count_raw, cumulative_raw, created_at_raw in summaries:
         rkey = str(rkey_raw)
@@ -200,15 +265,13 @@ def export_token_ledgers_to_1208(
 
         dest_dir = dest_root.joinpath(*rkey.split("/"))
         dest_db = dest_dir / f"{sid}.sqlite3"
-        _write_legacy_session_sqlite(dest_db, (turn_count, cumulative_str, created_at), turn_rows)
-        synced_dirs.add(dest_dir)
-        written.append(dest_db)
+        databases[dest_db] = ((turn_count, cumulative_str, created_at), turn_rows)
 
         dest_json = dest_dir / f"{sid}.json"
         json_key = f"{sid}.json"
         if rkey == "memory_archive/tokens" and json_key in kept_json_rows:
             raw_body, mtime_ns = kept_json_rows[json_key]
-            _write_atomic_bytes(dest_json, raw_body, mtime_ns=mtime_ns)
+            documents[dest_json] = (raw_body, mtime_ns)
             exported_json_keys.add(json_key)
         else:
             latest_obj = json.loads(turn_rows[-1][3]) if turn_rows else None
@@ -224,22 +287,37 @@ def export_token_ledgers_to_1208(
                 indent=2,
                 sort_keys=True,
             ).encode("utf-8")
-            _write_atomic_bytes(dest_json, proj_bytes)
-        written.append(dest_json)
+            documents[dest_json] = (proj_bytes, None)
 
     for json_key, (raw_body, mtime_ns) in kept_json_rows.items():
         if json_key in exported_json_keys:
             continue
         dest_json = dest_root / "memory_archive" / "tokens" / json_key
-        _write_atomic_bytes(dest_json, raw_body, mtime_ns=mtime_ns)
-        synced_dirs.add(dest_json.parent)
-        written.append(dest_json)
+        databases[dest_json.with_suffix(".sqlite3")] = None
+        documents[dest_json] = (raw_body, mtime_ns)
+
+    # 两边全部比较结束再落第一份；同一会话里 JSON 有分歧时不抢先写另一半 SQLite。
+    reused = {path for path, rows in databases.items() if _existing_export(path, rows)}
+    reused.update(path for path, (body, _) in documents.items() if _existing_export(path, body))
+    for path, rows in databases.items():
+        if rows is not None:
+            if path not in reused:
+                _write_legacy_session_sqlite(path, *rows)
+                synced_dirs.add(path.parent)
+            written.append(path)
+    for path, (body, mtime_ns) in documents.items():
+        if path not in reused:
+            _write_atomic_bytes(path, body, mtime_ns=mtime_ns)
+            synced_dirs.add(path.parent)
+        written.append(path)
 
     for directory in synced_dirs:
         _sync_parent_dir(directory)
 
     if in_place:
         with kept_files.transaction(root, scope="user", durable=True) as conn:
+            if _token_export_snapshot(conn, has_summary, has_turns, has_kept) != snapshot:
+                raise TokenLedgerExportConflict(root, "source_changed")
             if has_turns:
                 conn.execute("DELETE FROM tok_turns")
             if has_summary:
@@ -253,9 +331,6 @@ def export_token_ledgers_to_1208(
                     "DELETE FROM kept_families WHERE family='user_token_ledger' OR family LIKE ?",
                     (f"{_TOKEN_TURNS_MARK_PREFIX}%",),
                 )
-        from ..memory_archive.tokens import _on_token_kept_close
-
-        _on_token_kept_close(root)
         kept_files.close_connections(root, scope="user")
 
     return written
