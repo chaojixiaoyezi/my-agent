@@ -883,6 +883,12 @@ _BASE_RUNTIME_SQL = (
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS model_usage_source_issues (
+        space TEXT NOT NULL, stem TEXT NOT NULL, reason TEXT NOT NULL, source_count INTEGER NOT NULL,
+        PRIMARY KEY(space, stem, reason)
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS message_dedupe (
         transcript_key TEXT NOT NULL,
         slot INTEGER NOT NULL,

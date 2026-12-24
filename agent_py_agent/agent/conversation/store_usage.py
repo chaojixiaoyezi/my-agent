@@ -10,6 +10,7 @@ import threading
 from collections.abc import Callable, Iterable
 from dataclasses import replace
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 from ..common.json_io import (
@@ -37,14 +38,18 @@ from .thread_ledger_segments import (
 from .usage_index import (
     UsageIndex,
     _scan_legacy_stems,
+    _has_legacy_usage_artifacts,
     append_event_in_db,
     build_window_plan_from_db,
     collect_events_report_from_db,
     ensure_space_for_read,
+    is_space_marked,
     iter_exact_thread_events_from_db,
     iter_window_events_from_db,
     query_thread_revision,
     resolve_usage_space,
+    switch_usage_space,
+    usage_coverage,
 )
 
 _PURPOSE_SCHEMA = "model_call_purpose_breakdown.v1"
@@ -307,16 +312,30 @@ class ModelUsageStore:
     def prepare_window_sources(self, *, limit: int = 16, deadline: float | None = None) -> dict[str, Any]:
         if type(limit) is not int or not 1 <= limit <= 128:
             raise ValueError("usage source prepare limit must be 1..128")
-        if self._resolved_space is not None and kept_files.is_writable_process():
-            owner_root, space = self._resolved_space
-            ensure_space_for_read(
-                owner_root,
-                space,
-                self._directory,
-                scope_fn=_model_usage_scope,
-                identity_fn=_model_usage_identity_payload,
+        empty = {"coverage": "complete", "sources_examined": 0, "cursor": None, "errors": []}
+        if deadline is not None and monotonic() >= deadline:
+            return {**empty, "coverage": "partial", "errors": [{"code": "budget", "count": 1}]}
+        if self._resolved_space is None:
+            if _has_legacy_usage_artifacts(self._directory):
+                return {**empty, "coverage": "unknown", "errors": [{"code": "unindexed_sources", "count": 1}]}
+            return empty
+        owner, space = self._resolved_space
+        marked = is_space_marked(owner, space)
+        if not marked and not _has_legacy_usage_artifacts(self._directory):
+            return empty
+        if kept_files.is_writable_process():
+            progress = switch_usage_space(
+                owner, space, self._directory, scope_fn=_model_usage_scope, identity_fn=_model_usage_identity_payload,
+                limit=limit, deadline=deadline,
             )
-        return {"coverage": "complete", "sources_examined": 0, "cursor": None, "errors": []}
+            empty["sources_examined"] = progress["sources_examined"]
+        elif not marked:
+            return {**empty, "coverage": "unknown", "errors": [{"code": "unindexed_sources", "count": 1}]}
+        with kept_files._borrow_read_connection(owner, "user") as conn:
+            errors = usage_coverage(conn, space)
+        if errors:
+            return {**empty, "coverage": "partial", "errors": errors}
+        return empty
 
     def wait_window_sources(self, timeout: float = 1.0) -> bool:
         _ = timeout

@@ -112,3 +112,23 @@ def test_reappeared_hot_tail_keeps_bad_and_blank_bytes_once(usage):
         assert [tuple(row) for row in conn.execute(
             "SELECT row_kind,raw_line FROM model_usage_events WHERE row_kind>0 ORDER BY byte_offset"
         )] == [(1, b'{unfinished\n'), (1, b'\t \n')]
+
+
+def test_bad_archive_does_not_hide_healthy_thread_or_retire_originals(usage):
+    from agent_py_agent.agent.conversation.store_usage import _thread_model_usage_event
+    from agent_py_agent.agent.conversation.usage_index import serialize_usage_event_line
+
+    store, _ = usage
+    for thread in ("good", "damaged"):
+        store._path(thread).write_bytes(serialize_usage_event_line(_thread_model_usage_event(request(thread, 1))))
+    archive = store._directory / "archive" / "damaged"
+    archive.mkdir(parents=True)
+    manifest = archive / "manifest.json"
+    manifest.write_bytes(b'{"incomplete":')
+    assert store.summary("good")["event_count"] == 1
+    status = store.prepare_window_sources()
+    assert status["coverage"] == "partial"
+    assert {"source": "damaged", "code": "unreadable_manifest", "count": 1} in status["errors"]
+    assert manifest.read_bytes() == b'{"incomplete":'
+    assert store._path("damaged").exists()
+    assert not store._path("good").exists()
