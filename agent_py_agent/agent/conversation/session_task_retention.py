@@ -154,7 +154,7 @@ def maintain_session_task_payloads_lane(request) -> dict:
             previous = position
             if kept_mode:
                 after = str(position.get("kept_after") or "") if isinstance(position, dict) else ""
-                remaining_names = [item for item in kept_files.listing(tasks_dir, "*.json") if item > after]
+                remaining_names, _, _ = kept_files.listing_page(tasks_dir, "*.json", after=after, limit=1)
                 if not remaining_names:
                     name = None
                     visited = 0

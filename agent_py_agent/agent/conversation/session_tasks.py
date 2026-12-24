@@ -949,10 +949,8 @@ class SessionTaskStore:
             raise ValueError("invalid read-only session task page")
         if kept_files.active_dir(self._dir()) is not None:
             after = str((cursor or {}).get("kept_after") or "")
-            remaining = [name for name in kept_files.listing(self._dir(), "*.json") if name > after]
-            names = remaining[:limit]
-            complete = len(remaining) <= limit
-            position = {"kept_after": "" if complete or not names else names[-1], "last_scanned": len(names)}
+            names, next_after, complete = kept_files.listing_page(self._dir(), "*.json", after=after, limit=limit)
+            position = {"kept_after": next_after, "last_scanned": len(names)}
         else:
             from ..user_space.directory_paging import directory_page
 

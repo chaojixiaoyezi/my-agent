@@ -1122,7 +1122,7 @@ class ThreadStore:
         page_size = max(1, min(16, limit))
         if kept_dir_read_active(self.storage.threads_dir):
             after = str(state.get("kept_after") or "")
-            names = [name for name in kept_files.listing(self.storage.threads_dir, "*.json") if name > after]
+            names, _, eof = kept_files.listing_page(self.storage.threads_dir, "*.json", after=after, limit=page_size)
             idx = 0
             while idx < len(names) and len(rows) < page_size and not budget.exhausted():
                 name = names[idx]
@@ -1134,7 +1134,7 @@ class ThreadStore:
                 except ValueError:  # keep: noncanonical thread name skipped during discovery
                     continue
                 rows.append(name[:-5])
-            done = idx >= len(names)
+            done = eof and idx == len(names)
             return rows, [], {"kept_after": "" if done else after, "complete": done}, done
 
         from ..user_space.directory_paging import directory_page

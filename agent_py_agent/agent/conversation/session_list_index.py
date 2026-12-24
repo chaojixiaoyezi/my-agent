@@ -44,7 +44,7 @@ from ..runtime_db.recovery_guard import (
 )
 from ..user_space import kept_files
 from ..user_space.directory_paging import directory_page
-from ..user_space.kept_file_families import resolve_kept_dir_ref
+from ..user_space.kept_file_families import resolve_kept_dir_ref, resolve_kept_dirs
 from .projection_sqlite import close_failed_factory
 
 logger = logging.getLogger(__name__)
@@ -726,6 +726,23 @@ class _OlderTaskList(NamedTuple):
         )
 
 
+def _kept_source_page(root, pattern, cursor, count):
+    after = str(cursor.get("kept_after") or "")
+    if count <= 0:
+        return [], cursor, False
+    refs = resolve_kept_dirs(root)
+    if len(refs) == 1:
+        names, next_after, complete = kept_files.listing_page(root, pattern, after=after, limit=count)
+    else:
+        pages = [kept_files.listing_page(root, pattern, after=after, limit=count,
+                                         families={ref.family.name: ref.family}) for ref in refs]
+        merged = sorted(name for names, _, _ in pages for name in names)
+        names = merged[:count]
+        complete = all(eof for _, _, eof in pages) and len(merged) <= count
+        next_after = names[-1] if not complete else ""
+    return names, {} if complete else {"kept_after": next_after}, complete
+
+
 class SessionListIndex:
     """每次查询内存与正文读取有界，SQLite只作检索；删除索引不会删除或改变业务记录。"""
 
@@ -1313,16 +1330,7 @@ class SessionListIndex:
             count = min(_REBUILD_BATCH, max(0, budget.max_entries - budget.entries)) if budget is not None else _REBUILD_BATCH
             if ensure_progress and budget.exhausted():
                 count = min(count, 1) if self._can_refresh_one(budget, ensure_progress) else 0
-            after_name = str(cursor.get("kept_after") or "")
-            all_after = [name for name in kept_files.listing(self.root, "*.json") if name > after_name]
-            if count <= 0:
-                names, exhausted = [], not all_after
-                cursor = {} if exhausted else {"kept_after": after_name}
-            else:
-                page_names = all_after[: count + 1]
-                exhausted = len(page_names) <= count
-                names = page_names[:count]
-                cursor = {} if exhausted else {"kept_after": names[-1]}
+            names, cursor, exhausted = _kept_source_page(self.root, "*.json", cursor, count)
         consumed = 0
         for position, name in enumerate(names):
             if budget is not None and budget.exhausted() and not self._can_refresh_one(budget, ensure_progress):
@@ -2302,17 +2310,8 @@ class SessionListIndex:
             if ensure_progress and budget.exhausted():
                 count = min(count, 1) if self._can_refresh_one(budget, ensure_progress) else 0
             if kept_files.active_dir(self.root) is not None:
-                after_name = str(cursor.get("kept_after") or "")
                 pattern = "*.json" if self.kind != "session" else "*"
-                all_after = [name for name in kept_files.listing(self.root, pattern) if name > after_name]
-                if count <= 0:
-                    names, exhausted = [], not all_after
-                    cursor = {} if exhausted else {"kept_after": after_name}
-                else:
-                    page_names = all_after[:count + 1]
-                    exhausted = len(page_names) <= count
-                    names = page_names[:count]
-                    cursor = {} if exhausted else {"kept_after": names[-1]}
+                names, cursor, exhausted = _kept_source_page(self.root, pattern, cursor, count)
             else:
                 names, cursor, exhausted = directory_page(
                     self.root, (), cursor, count, require_dir_fd=False,
@@ -3290,7 +3289,7 @@ class SessionListIndex:
         unreadable = {**incomplete, "unreadable": True}
         paths = []
         if kept_files.active_dir(self.root) is not None:
-            kept_names = list(kept_files.listing(self.root, "*.json")[:_REBUILD_BATCH + 1])
+            kept_names = kept_files.listing(self.root, "*.json", limit=_REBUILD_BATCH + 1)
             if len(kept_names) > _REBUILD_BATCH:
                 return {**incomplete, "reason": projection_reason}
             paths = [self.root / name for name in kept_names]

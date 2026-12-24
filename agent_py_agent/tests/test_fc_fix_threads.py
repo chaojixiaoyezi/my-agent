@@ -18,3 +18,19 @@ def test_kept_retention_waits_at_original_cursor_for_reference_index(tmp_path, m
     assert result["cursor"]["directory"] == {}
     assert result["skipped"] == {"pins_incomplete": 1}
     assert kept_bytes(path) == before
+
+
+def test_claim_small_directory_probe_reads_same_number_in_20_and_2000(tmp_path, monkeypatch):
+    from agent_py_agent.agent.conversation.claim_activity_projection import _small_proof
+
+    monkeypatch.setattr(kept_files, "change_token", lambda directory: 1)
+    reads = []
+    for total in (20, 2000):
+        def listing(directory, pattern, *, limit=None, page_size=None):
+            length = total if limit is None else min(total, limit)
+            reads.append(length)
+            return tuple(f"claim-{index:04}.json" for index in range(length))
+
+        monkeypatch.setattr(kept_files, "listing", listing)
+        assert _small_proof(tmp_path) == (None, 17, None)
+    assert reads == [17, 17]
