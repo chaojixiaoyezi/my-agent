@@ -793,12 +793,30 @@ def _skip_write_is_safe(path: Path, read_version: os.stat_result | None) -> bool
 #   一致地上抛，不在此处吞掉。
 #   首先nonblocking/nofollow打开并核实FD普通文件，最多1MiB；超限或特殊文件拒写，不能以缺失降级覆盖未知header。
 # 函数用途: 有界读回路径上的 JSON 对象、是否"存在且可正常解析为对象"，以及磁盘原文。
+def read_bounded_kept_record(path, ref, limit: int, *, excess_reason: str):
+    """先看长度，仅点读同一代次；缺失与读到一半换代分开。"""
+    kept = _kept_files()
+    try:
+        info = kept.stat_file(path)
+    except FileNotFoundError:  # absent: optional record does not exist
+        return None
+    if info.st_size > limit:
+        raise ValueError(excess_reason)
+    with kept.read_connection(ref.root, scope=ref.family.scope) as conn:
+        row = conn.execute("SELECT body FROM kept_files WHERE family=? AND key=? AND revision=?",
+                           (ref.family.name, ref.key, info.revision)).fetchone()
+    if row is None:
+        raise ValueError("gateway JSON source changed during bounded read")
+    return bytes(row[0]), info
+
+
 def _read_json_dict_unlocked_report(
     path: Path, *, require_existing: bool = False,
 ) -> tuple[dict, bool, str, os.stat_result | None]:
     kept = _kept_files()
-    if kept.active_ref(path) is not None:
-        found = kept.read_with_stat(path)
+    if (ref := kept.active_ref(path)) is not None:
+        found = read_bounded_kept_record(path, ref, GATEWAY_RECORD_MAX_BYTES,
+                                         excess_reason="gateway JSON header exceeds bounded read limit")
         if found is None:
             if require_existing:
                 raise FileNotFoundError(path) from None

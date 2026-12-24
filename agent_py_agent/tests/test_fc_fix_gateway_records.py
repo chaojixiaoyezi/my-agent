@@ -176,3 +176,25 @@ def test_activity_limit_has_overflow_witness_and_unknown_is_not_empty(paths):
     put_kept(paths.processing / "ordinary-unreadable.json", b"")
     view = read_active_shards(paths.inbox, ("user:test-user",), limit=3)
     assert view.gap == "STATUS_ACTIVE_INDEX_UNREADABLE"
+
+
+def test_latest_on_both_media_missing_receipt_and_original_size_bound(paths):
+    import os
+
+    from agent_py_agent.agent.gateway_parts import io, request_audit_records
+    from agent_py_agent.agent.gateway_parts.gateway_state_bounds import GATEWAY_RECORD_MAX_BYTES
+    from agent_py_agent.cli.gateway_timeline import _latest_request_id
+
+    plain = paths.failed / "old-file.json"
+    plain.parent.mkdir(parents=True, exist_ok=True)
+    plain.write_text("{}")
+    os.utime(plain, ns=(10_000_000_000, 10_000_000_000))
+    put_kept(paths.done / "kept-latest.json", {"id": "kept-latest"}, mtime_ns=20_000_000_000)
+    assert _latest_request_id(paths.root) == "kept-latest"
+    os.utime(plain, ns=(30_000_000_000, 30_000_000_000))
+    assert _latest_request_id(paths.root) == "old-file"
+    assert request_audit_records._input_receipt_bytes(paths, "no-input") is None
+    path = paths.inbox / "oversize.json"
+    put_kept(path, b"x" * (GATEWAY_RECORD_MAX_BYTES + 1))
+    with pytest.raises(ValueError, match="gateway JSON header exceeds bounded read limit"):
+        io._read_json_dict_unlocked_report(path)

@@ -278,12 +278,12 @@ def _canonical_payload(paths, request_id, budget=None):
     for folder in (paths.terminal, paths.processing, paths.inbox, paths.done, paths.failed):
         path = folder / (request_id + ".json")
         kept_stamp = None
-        if kept_files.active_ref(path) is not None:
-            found = kept_files.read_with_stat(path)
+        if (ref := kept_files.active_ref(path)) is not None:
+            from .io import read_bounded_kept_record
+
+            found = read_bounded_kept_record(path, ref, limit, excess_reason="request_record_exceeds_read_limit")
             if found is not None:
                 raw, info = found
-                if len(raw) > limit:
-                    raise ValueError("request_record_exceeds_read_limit")
                 kept_stamp = info.st_mtime_ns / 1_000_000_000
             else:
                 raw = None
@@ -586,6 +586,20 @@ def request_queue_records(paths, query):
             "bytes_read": 8 * 1024 * 1024 - budget["bytes"]}
 
 
+def _input_receipt_bytes(paths, request_id):
+    from ..common.nofollow_fs import read_bytes_beneath
+    from ..user_space import kept_files
+    from .gateway_state_bounds import GATEWAY_RECORD_MAX_BYTES
+    from .io import read_bounded_kept_record
+
+    parts = ("input_receipts", request_id + ".json")
+    path = paths.root.joinpath(*parts)
+    if (ref := kept_files.active_ref(path)) is None:
+        return read_bytes_beneath(paths.root, parts, max_bytes=GATEWAY_RECORD_MAX_BYTES)
+    found = read_bounded_kept_record(path, ref, GATEWAY_RECORD_MAX_BYTES, excess_reason="input_receipt_exceeds_read_limit")
+    return None if found is None else found[0]
+
+
 def message_lifecycle_records(paths, query):
     """精确消息引用连接原入站、输入和规范请求；缺证保持 unknown。"""
     from dataclasses import replace
@@ -622,15 +636,9 @@ def message_lifecycle_records(paths, query):
             import json
             from types import SimpleNamespace
 
-            from ..common.nofollow_fs import read_bytes_beneath
-            from ..user_space import kept_files
             input_error = ""
             try:
-                receipt_path = paths.root / "input_receipts" / (request_id + ".json")
-                if kept_files.active_ref(receipt_path) is not None:
-                    raw = kept_files.read(receipt_path)
-                else:
-                    raw = read_bytes_beneath(paths.root, ("input_receipts", request_id + ".json"), max_bytes=1024 * 1024)
+                raw = _input_receipt_bytes(paths, request_id)
                 if raw is not None:
                     data = json.loads(raw)
                     if not isinstance(data, dict) or data.get("request_id") != request_id:
