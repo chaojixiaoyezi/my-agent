@@ -34,3 +34,27 @@ def test_claim_small_directory_probe_reads_same_number_in_20_and_2000(tmp_path, 
         monkeypatch.setattr(kept_files, "listing", listing)
         assert _small_proof(tmp_path) == (None, 17, None)
     assert reads == [17, 17]
+
+
+def test_activity_is_stored_once_before_return_and_also_during_active_turn(tmp_path):
+    from agent_py_agent.agent.conversation import ConversationStore
+    from agent_py_agent.agent.conversation.store_threads import enter_thread_turn_lane, exit_thread_turn_lane
+    from agent_py_agent.agent.user_space.home_layout import home_paths
+    from agent_py_agent.tests.kept_helpers import kept_json
+
+    home = home_paths(tmp_path)
+    store = ConversationStore(home.owner_home_dir / "conversations")
+    thread = store.threads.create(owner_id="local/main", title="同一会话")
+    path = store.storage.thread_path(thread.thread_id)
+    enter_thread_turn_lane(store, thread.thread_id)
+    try:
+        updated = store.threads.record_user_activity(thread.thread_id, request_id="request-one")
+        fields = kept_json(path)["metadata"]
+        assert fields["last_user_activity_request_id"] == "request-one"
+        assert fields["last_user_activity_at"] == updated.metadata["last_user_activity_at"]
+        assert fields["user_activity_generation"] == 1
+        revision = kept_files.stat_file(path).revision
+        store.threads.record_user_activity(thread.thread_id, request_id="request-one")
+        assert kept_files.stat_file(path).revision == revision
+    finally:
+        exit_thread_turn_lane(store, thread.thread_id)

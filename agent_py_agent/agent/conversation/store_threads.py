@@ -1250,15 +1250,6 @@ class ThreadStore:
                             last_user_activity_request_id=request_id)
             return replace(thread, metadata=metadata, updated_at=max(thread.updated_at, current))
 
-        if (
-            request_id
-            and now is None
-            and type(self).update_atomic is ThreadStore.update_atomic
-            and "update_atomic" not in self.__dict__
-        ):
-            return self._update_atomic_impl(
-                thread_id, apply, blocking=True, publish_index=True, stage_intake=True
-            )
         return self.update_atomic(thread_id, apply)
 
     # LLM: 唯一CAS推进提交链；闲置按append锁→线程锁核指纹及活动代；冷转透传显式compact根，失败只给同head写维护事实。
@@ -1662,7 +1653,6 @@ class ThreadStore:
         *,
         blocking: bool = True,
         publish_index: bool = True,
-        stage_intake: bool = False,
         thread_locked: bool = False,
     ) -> ConversationThread:
         path = self.storage.thread_path(thread_id)
@@ -1678,7 +1668,7 @@ class ThreadStore:
                 db_key = str(kept_files.db_path_for_root(ref.root, "user"))
                 already_in_tx = kept_files._LOCAL.txn_depth.get(db_key, 0) > 0
                 in_lane = _is_thread_lane_active(path_key)
-                may_stage = (stage_intake or in_lane) and blocking and not already_in_tx
+                may_stage = in_lane and not publish_index and blocking and not already_in_tx
                 tx_outer = (
                     nullcontext()
                     if (already_in_tx or may_stage)
@@ -1729,20 +1719,10 @@ class ThreadStore:
                     if step_noop and overlay is None:
                         return _clone_cached_thread(updated_thread)
                     total_publish = prior_publish or step_publish
-                    can_stage_intake = (
-                        stage_intake
-                        and blocking
-                        and _METADATA_WORKSPACE_UNBOUND not in base_thread.metadata
-                    )
-                    can_stage_lane = (
-                        in_lane
-                        and blocking
-                        and (
-                            (not publish_index and _is_display_only_thread_change(base_thread, updated_thread))
-                            or replace(updated_thread, updated_at=base_thread.updated_at) == base_thread
-                        )
-                    )
-                    if can_stage_intake or can_stage_lane:
+                    if may_stage and (
+                        _is_display_only_thread_change(base_thread, updated_thread)
+                        or replace(updated_thread, updated_at=base_thread.updated_at) == base_thread
+                    ):
                         staged = _StagedThreadOverlay(
                             owner_root=ref.root,
                             path=path,
