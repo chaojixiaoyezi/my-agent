@@ -57,22 +57,25 @@ class SessionTaskCoverageUnknown(RuntimeError):
 
 # LLM: 原游标绑定同一索引修订；只逐页读取canonical，不跨失效/partial页拼接快照。
 # 函数用途: 有界读取一份完整任务分页链，覆盖不明时显式中止。
-def session_task_pages(task_store, *, target_thread_id=None):
+def session_task_pages(task_store, *, target_thread_id=None, read_only: bool = False):
     cursor, seen = None, set()
     while True:
         try:
-            page = task_store.list_page(limit=100, cursor=cursor, target_thread_id=target_thread_id)
+            page = task_store.list_page(
+                limit=100, cursor=cursor, target_thread_id=target_thread_id, read_only=read_only,
+            )
             if page["coverage"] != "complete" or page["load_errors"]:
                 raise SessionTaskCoverageUnknown("SESSION_TASK_COVERAGE_UNKNOWN")
             following = page["next_cursor"]
-            if following and following in seen:
+            cursor_key = json.dumps(following, sort_keys=True) if isinstance(following, dict) else following
+            if following and cursor_key in seen:
                 raise SessionTaskCoverageUnknown("SESSION_TASK_CURSOR_CYCLE")
         except (OSError, ValueError, TypeError, KeyError) as exc:
             raise SessionTaskCoverageUnknown("SESSION_TASK_COVERAGE_UNKNOWN") from exc
         yield page["items"]
         if not following:
             return
-        seen.add(following)
+        seen.add(cursor_key)
         cursor = following
 
 
