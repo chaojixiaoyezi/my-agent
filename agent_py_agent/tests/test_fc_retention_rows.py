@@ -1,5 +1,6 @@
 """同一临时用户的已入库会话：可恢复回收、续扫及正常恢复。"""
 import hashlib
+from collections import Counter
 from datetime import timedelta
 from pathlib import Path
 
@@ -7,6 +8,7 @@ import pytest
 
 from agent_py_agent.agent.conversation import ConversationStore
 from agent_py_agent.agent.conversation.models import ConversationThread
+from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft
 from agent_py_agent.agent.memory_store import conversation_rows, retention_apply, retention_scan
 from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionScanBudget
 from agent_py_agent.agent.user_space import kept_files
@@ -127,11 +129,22 @@ def test_database_only_fact_is_pinned_by_its_internal_task_id(tmp_path):
     assert errors == []
 
 def test_pending_guidance_preserves_an_old_unbound_conversation(tmp_path):
-    _, service, store, thread = _unbound_conversation(tmp_path)
+    home, _, store, thread = _unbound_conversation(tmp_path)
     store.guidance.append({"target_type": "thread", "target_id": thread.thread_id, "message": "继续核对"})
-    report = _plan_completed(service, now=NOW)
-    assert all(action.record_id != thread.thread_id for action in report.actions)
-    assert report.held_conversations["pending_guidance"] == 1
+    policy = retention_scan.MemoryRetentionPolicy(conversation_days=30)
+    ctx = retention_scan._RetentionScanContext(home, None, policy, (store.storage.root,), NOW)
+    actions = retention_scan._conversation_actions(
+        home=home, policy=policy, held_task_ids=frozenset(), roots=ctx.conversation_roots,
+        now=NOW, errors=ctx.errors, context=ctx,
+    )
+    assert all(action.record_id != thread.thread_id for action in actions)
+    assert ctx.held_conversations == {"pending_guidance": 1} and ctx.errors == []
+
+
+def test_unsettled_session_task_keeps_both_parties(tmp_path):
+    _, _, store, thread = _unbound_conversation(tmp_path)
+    store.session_tasks.create(SessionTaskDraft(thread.thread_id, "thread-receiver", "核对样例"), now=OLD)
+    assert conversation_rows.open_session_task_parties(store) == {thread.thread_id, "thread-receiver"}
 
 def test_schema_thread_references_have_an_explicit_owner_or_exclusion(tmp_path):
     home, _ = _owner(tmp_path)
@@ -156,7 +169,7 @@ def test_schema_thread_references_have_an_explicit_owner_or_exclusion(tmp_path):
     assert candidates <= registered.keys() | conversation_rows.NON_CONVERSATION_TABLES.keys()
 
 @pytest.mark.parametrize("witnessed", [True, False], ids=["current-receipt", "older-file-only-receipt"])
-def test_permanent_purge_only_consumes_the_witnessed_threads_usage(tmp_path, witnessed):
+def test_permanent_purge_only_consumes_the_witnessed_threads_usage(tmp_path, witnessed, monkeypatch):
     _, service, store, thread = _unbound_conversation(tmp_path)
     event = store.model_usage.append_once(_request(thread.thread_id, 1))
     sibling = store.threads.get_or_create({
@@ -171,6 +184,15 @@ def test_permanent_purge_only_consumes_the_witnessed_threads_usage(tmp_path, wit
         older = kept_json(marker)
         del older["usage_rows"]
         put_kept(marker, older)
+    counts = Counter()
+    apply_page = service.apply
+
+    def collect_page(**kwargs):
+        report = apply_page(**kwargs)
+        counts.update(report.held_conversations)
+        return report
+
+    monkeypatch.setattr(service, "apply", collect_page)
     report = _apply_completed(service, now=NOW + timedelta(days=31))
     [purge] = [action for action in report.actions if action.path == moved.destination]
     assert purge.status == "deleted" and not moved.destination.exists()
@@ -178,7 +200,7 @@ def test_permanent_purge_only_consumes_the_witnessed_threads_usage(tmp_path, wit
     assert purge.preservation_reason == (
         "other_row_families_not_witnessed" if witnessed else "retirement_has_no_usage_row_witness"
     )
-    assert report.held_conversations[purge.preservation_reason] == 1
+    assert counts[purge.preservation_reason] == 1
     assert store.model_usage.events_report(thread.thread_id) == ([] if witnessed else [event], [])
     assert store.model_usage.events_report(sibling.thread_id) == ([sibling_event], [])
 

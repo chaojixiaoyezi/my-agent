@@ -1144,7 +1144,7 @@ def _delete_tree(action: MemoryRetentionAction, *, home=None, pins=None, config=
         if usage_case is not None:
             try:
                 count, hold = finish_usage_purge(home, usage_case)
-            except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:  # keep: 文件容器已清，但未提交的用量事务不等于成功；单独保留计数。
+            except (OSError, sqlite3.Error, ValueError, TypeError, RuntimeError) as exc:  # keep: 文件容器已清，但未提交的用量事务不等于成功；单独保留计数。
                 count, hold = 0, ConversationHold("usage_transaction_not_confirmed", type(exc).__name__)
             return replace(action, status="deleted", removed_usage_rows=count, preservation_reason=hold.code,
                            reason=f"{action.reason}; {hold.detail}" if hold.detail else action.reason)
@@ -1361,7 +1361,11 @@ def _trash_conversation(
                     moved_kept.append((source, target, raw_kept, st_kept.st_mtime_ns))
                     if source == action.path:
                         from ..conversation.store_layout import ConversationStorage
-                        from ..conversation.store_threads import ThreadStore, _drop_cached_thread, _drop_thread_overlay
+                        from ..conversation.store_threads import (
+                            ThreadStore,
+                            _drop_cached_thread,
+                            _drop_thread_overlay,
+                        )
                         from ..conversation.thread_read_index import publish_thread
 
                         _drop_thread_overlay(source)

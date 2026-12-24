@@ -155,15 +155,25 @@ class _PurgingUsage:
 def usage_purge_case(home, container, meta, thread):
     """Called with the original conversation locks and an eligible, intact container, before its removal."""
     from ..common.nofollow_fs import read_bytes_beneath
-    from .retention_scan import _retired_conversation_matches, _timestamp, file_fingerprint, valid_fingerprint
+    from .retention_scan import (
+        _retired_conversation_matches,
+        _timestamp,
+        file_fingerprint,
+        valid_fingerprint,
+    )
     from .retired_thread_journal import retired_thread_row
 
     owner = Path(home.owner_home_dir)
     proof = meta.get("usage_rows")
     if not isinstance(proof, dict):
         return ConversationHold("retirement_has_no_usage_row_witness")
-    if proof.get("state") != "witnessed":
-        return ConversationHold("usage_row_snapshot_incomplete", str(proof.get("state")))
+    state = proof.get("state")
+    if state != "witnessed":
+        if state in ("usage_authority_not_switched", "legacy_retirement_receipt_unverified",
+                     "usage_requires_resumable_purge_receipt", "usage_row_not_normal",
+                     "conversation_row_scope_not_verified", "usage_store_not_present"):
+            return ConversationHold(state)
+        return ConversationHold("usage_witness_state_unrecognized")
     if not thread.is_relative_to(owner) or container.parent != Path(home.owner_trash_dir) / "retention/conversation":
         return ConversationHold("conversation_row_scope_not_verified")
     resolved = resolve_usage_space(thread.parent.parent / "model_usage")
@@ -205,8 +215,10 @@ def usage_purge_case(home, container, meta, thread):
         if (not other.is_absolute() or ".." in other.parts or other.suffix != ".json"
                 or other.parent.name != "threads"):
             return ConversationHold("other_retirement_not_verified")
-        if other == thread:
-            return ConversationHold("another_recoverable_thread_container")
+        if other.stem == thread.stem:
+            other_space = resolve_usage_space(other.parent.parent / "model_usage")
+            if other == thread or other_space == resolved or other_space is None or other_space[0] != owner:
+                return ConversationHold("another_recoverable_thread_container")
     return _PurgingUsage(retired, proof, thread)
 
 
