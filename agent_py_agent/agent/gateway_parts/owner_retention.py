@@ -2807,7 +2807,7 @@ def _seal_kept_gateway_receipts_slice(paths, *, locator, before, max_entries, ma
                 members.append((f'input_receipts/{key}', ir_entry[0]))
                 cas.append(('gateway_input_receipt', key, ir_entry[2]))
             if any(len(body) > _RECEIPT_MAX_FILE_BYTES for _, body in members):
-                _receipt_deferral(result, req_id, f'requests/terminal/{key}', 'receipt_member_exceeds_limit')
+                _receipt_deferral(result, req_id, f'requests/terminal/{key}', 'source_exceeds_read_limit')
                 result['scanned_entries'] += 1
                 last_mtime_ns, last_key = mtime_ns, key
                 continue
