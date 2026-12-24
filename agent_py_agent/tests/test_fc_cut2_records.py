@@ -11,6 +11,7 @@ import pytest
 from agent_py_agent.agent.common.json_io import append_private_jsonl_records_unlocked
 from agent_py_agent.agent.gateway_parts.gateway_history_index import GatewayHistoryIndex
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.local_storage.store import LocalStore
 from agent_py_agent.agent.memory_archive.storage import _read_tail_jsonl_text, _verify_record_exists
 from agent_py_agent.agent.observability import task_call_retention as pack
 from agent_py_agent.agent.observability.task_call_inspector import TaskCallInspector
@@ -140,3 +141,45 @@ def test_packed_next_writer_adds_to_the_current_round_head(tmp_path):
     other.append_round("shared", {"round_id": "two"}, include_rounds=False)
     first.append_round("shared", {"round_id": "three"}, include_rounds=False)
     assert [r["round_id"] for r in other.get_task_call("shared")["rounds"]] == ["one", "two", "three"]
+
+
+def test_event_batch_uses_one_sql_call_and_one_complete_jsonl_append(tmp_path):
+    store = LocalStore(tmp_path / "local.db", enable_fts=False)
+    entries = tuple(("record_note", str(i), {"text": f"记录{i}"}) for i in range(4))
+    with store._connection() as conn:
+        observed = Mock(wraps=conn)
+        with patch(
+            "agent_py_agent.agent.local_storage.events.append_private_jsonl_records_unlocked",
+            wraps=append_private_jsonl_records_unlocked,
+        ) as append:
+            saved = store._record_events(observed, entries)
+        assert observed.execute.call_count + observed.executemany.call_count == 1
+        assert append.call_count == 1
+        conn.commit()
+        sql_rows = list(conn.execute(
+            "SELECT event_id,event_type,record_id,payload_json,created_at FROM events ORDER BY seq"
+        ))
+    exported = [json.loads(line) for line in store.events_path.read_bytes().splitlines()]
+    assert exported == [
+        {"event_id": e.event_id, "event_type": e.event_type, "record_id": e.record_id,
+         "payload": e.payload, "created_at": e.created_at} for e in saved
+    ]
+    assert [tuple(r) for r in sql_rows] == [
+        (e.event_id, e.event_type, e.record_id, json.dumps(e.payload, ensure_ascii=False, sort_keys=True),
+         e.created_at) for e in saved
+    ]
+    assert [e.record_id for e in saved] == [str(i) for i in range(4)]
+
+
+def test_local_event_transactions_preserve_independent_writer_order(tmp_path):
+    first = LocalStore(tmp_path / "local.db", enable_fts=False)
+    second = LocalStore(tmp_path / "local.db", enable_fts=False)
+    for store, name in ((first, "first"), (second, "second"), (first, "third")):
+        with store._connection() as conn:
+            store._record_event(conn, "record_note", name, {"source": name})
+            conn.commit()
+    with first._connection() as conn:
+        ids = [row[0] for row in conn.execute("SELECT event_id FROM events ORDER BY seq")]
+    rows = [json.loads(line) for line in first.events_path.read_bytes().splitlines()]
+    assert [row["event_id"] for row in rows] == ids
+    assert [row["record_id"] for row in rows] == ["first", "second", "third"]
