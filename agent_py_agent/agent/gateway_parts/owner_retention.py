@@ -20,7 +20,7 @@ import uuid
 from bisect import bisect_right
 from collections import OrderedDict, deque
 from concurrent.futures import Future
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -860,6 +860,23 @@ def _read_receipt_manifest(paths):
     return manifest
 
 
+# 函数用途: 封存清单的摘要；同一份清单永远指着同一批段，拿它判断位置表是不是并过了。
+def receipt_manifest_digest(paths) -> str:
+    return hashlib.sha256(json.dumps(_read_receipt_manifest(paths), sort_keys=True).encode()).hexdigest()
+
+
+@contextmanager
+def sealed_receipt_places(paths):
+    """旧版封存回执的全部位置，逐行给出；位置库还没盖住清单里的最后一段时是 None，等维护重建。"""
+    from ..io.readonly_sqlite import readonly_sqlite_connection
+    from .runtime_file_retention import _archive_index_connection
+
+    with _archive_index_connection(paths.root / 'archive' / 'receipts-index.sqlite3', readonly_sqlite_connection) as connection:
+        connection.execute('BEGIN')
+        covered = _locator_has_manifest_tail(connection, _read_receipt_manifest(paths))
+        yield connection.execute('SELECT path,segment,offset,length,digest FROM receipts') if covered else None
+
+
 def _locator_has_manifest_tail(connection, manifest):
     last = manifest.get('last_segment', {})
     path = last.get('locator_path')
@@ -1077,6 +1094,7 @@ def _rebuild_receipt_index(paths, index, *, corrupt_identity=None, staging_time=
         if publish_legacy_witness:
             write_bytes_atomic_beneath(paths.root, ('archive', 'receipts-manifest.json'),
                                        json.dumps(manifest, sort_keys=True).encode())
+        _receipt_places_changed(paths)
         return examined, consumed
     except FileNotFoundError as exc:
         raise DataCorruptionError('gateway_archive_segment_missing_or_invalid') from exc
@@ -1092,6 +1110,13 @@ def _rebuild_receipt_index(paths, index, *, corrupt_identity=None, staging_time=
         if not retain_draft:
             temporary.unlink(missing_ok=True)
 
+
+
+# 函数用途: 清单或位置库换过了，并进网关库的那一份下次查的时候重新核对。
+def _receipt_places_changed(paths) -> None:
+    from .runtime_file_retention import _forget_gw_seg_ready
+
+    _forget_gw_seg_ready(paths.root)
 
 
 def _quarantine_receipt_index(paths, index, expected_identity):
@@ -1230,6 +1255,11 @@ def _sealed_receipt_row(paths, relative: str, *, deadline=None, wait_for_index: 
     if not parts or any(part in ('..', '.') for part in parts) or Path(relative).is_absolute():
         raise ValueError('invalid_gateway_receipt_path')
     check_io_deadline(deadline)
+    from .runtime_file_retention import _segment_index, receipt_places_in_database
+
+    if receipt_places_in_database(paths):
+        with _segment_index(paths, deadline=deadline, wait_for_index=wait_for_index) as db:
+            return db.execute('SELECT segment,offset,length,digest FROM gw_seg_receipts WHERE path=?', (relative,)).fetchone()
     manifest = paths.root / 'archive' / 'receipts-manifest.json'
     try:
         manifest_info = manifest.lstat()
@@ -2244,6 +2274,7 @@ def _publish_receipt_segment(paths, bundles, source_proof=None, *, partition_tim
     finally:
         if connection is not None:
             connection.close()
+        _receipt_places_changed(paths)
     # 只保留最后一份固定位置的发表意图。manifest 前移后旧意图自然失效，下次发表原子替换。
     return _receipt_archive_generation(paths), segment, _snapshot_generation(published), index_rows
 

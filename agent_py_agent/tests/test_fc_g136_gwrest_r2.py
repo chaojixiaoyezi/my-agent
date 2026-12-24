@@ -192,7 +192,7 @@ def test_3_export_edit_legacy_policy_and_reupgrade_reflects_change(tmp_path: Pat
             conn.execute("UPDATE policy SET period='week', max_bytes=12345678 WHERE id=1")
 
     # Simulate re-upgrade (clear in-process ready cache)
-    runtime_file_retention._GW_SEG_READY_ROOTS.discard(Path(os.path.realpath(gw_root)))
+    runtime_file_retention._forget_gw_seg_ready(None)
     with _segment_index(paths, write=False) as db:
         assert db is not None
         policy = db.execute("SELECT period, max_bytes FROM gw_seg_policy WHERE id=1").fetchone()
@@ -274,7 +274,7 @@ def test_5_concurrent_gateway_writer_commits_during_segment_index_rebuild(
     with kept_files.transaction(gw_root, scope="gateway", durable=True) as db:
         db.execute("DELETE FROM gw_seg_files")
         db.execute("DELETE FROM gw_seg_scan")
-    runtime_file_retention._GW_SEG_READY_ROOTS.discard(Path(os.path.realpath(gw_root)))
+    runtime_file_retention._forget_gw_seg_ready(None)
 
     scan_entered = threading.Event()
     allow_scan_finish = threading.Event()

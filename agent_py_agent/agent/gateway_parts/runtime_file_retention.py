@@ -37,6 +37,7 @@ from ..common.nofollow_fs import (
     read_bytes_snapshot_beneath,
     write_bytes_atomic_beneath,
 )
+from ..contracts.optimization_contracts import StoreSchemaNewerError
 from ..contracts.storage_lane_budget import cold_segment_bucket
 from ..io.readonly_sqlite import (
     _projection_directory,
@@ -757,6 +758,7 @@ _COHORT_STREAMS = ("requests/done", "requests/failed", "responses")
 # 沿用 owner 回执维护的终态年龄。旧散件另从其自身段发表时间计算冷静期。
 _COHORT_RETENTION_SECONDS = 7 * 86400
 _INDEX = "terminal-segments.sqlite3"
+_RECEIPT_MANIFEST = "receipts-manifest.json"  # 旧版封存回执的清单，和它的位置库同在 archive 里
 _SEGMENTS = ("archive", "segments")
 _SEGMENT = re.compile(r"(day|week)-\d{4}-\d{2}-\d{2}-[0-9a-f]{32}\.jsonl\Z")
 _COMMIT_PREFIX = b'{"published":'
@@ -805,6 +807,10 @@ _GW_SEG_SCHEMA = (
     "CREATE TABLE IF NOT EXISTS gw_seg_policy(id INTEGER PRIMARY KEY,period TEXT,max_bytes INTEGER)",
     "CREATE TABLE IF NOT EXISTS gw_seg_cohort(name TEXT PRIMARY KEY,completed_at REAL NOT NULL,stream_only INTEGER NOT NULL)",
     "CREATE INDEX IF NOT EXISTS gw_seg_cohort_due ON gw_seg_cohort(stream_only,completed_at,name)",
+    # 旧版封存回执的位置表，原来自成一个库 archive/receipts-index.sqlite3；manifest 是并入时那份清单的摘要。
+    "CREATE TABLE IF NOT EXISTS gw_seg_receipts(path TEXT PRIMARY KEY,segment TEXT,offset INTEGER,length INTEGER,"
+    "digest TEXT) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS gw_seg_receipts_source(id INTEGER PRIMARY KEY CHECK(id=1),manifest TEXT NOT NULL)",
 )
 _LEGACY_SEG_SCHEMA = (
     "CREATE TABLE IF NOT EXISTS files(directory TEXT,name TEXT,segment TEXT,offset INTEGER,length INTEGER,"
@@ -815,7 +821,8 @@ _LEGACY_SEG_SCHEMA = (
     "CREATE TABLE IF NOT EXISTS terminal_cohort(name TEXT PRIMARY KEY,completed_at REAL NOT NULL,stream_only INTEGER NOT NULL)",
     "CREATE INDEX IF NOT EXISTS terminal_cohort_due ON terminal_cohort(stream_only,completed_at,name)",
 )
-_GW_SEG_READY_ROOTS: set[Path] = set()
+# 登记表核对过的网关；值是旧版封存回执的位置表并进来了没有。
+_GW_SEG_READY_ROOTS: dict[Path, bool] = {}
 
 
 def _key(directory, name):
@@ -981,10 +988,34 @@ def _unlink_legacy_segment_index(index: Path) -> None:
         Path(f"{index}{suffix}").unlink(missing_ok=True)
 
 
-def _migrate_legacy_segment_index(paths: GatewayPaths) -> None:
-    """单次 durable 事务把旧 archive/terminal-segments.sqlite3 迁入 gateway_state.sqlite3，提交后再删旧文件。"""
-    from ..user_space import kept_files
+# 旧索引的表、列，和它们在网关库里的新名字。
+_LEGACY_SEG_COPIES = (
+    ("files", "directory,name,segment,offset,length,sha256,original_relpath,packed_at,is_legacy", "gw_seg_files"),
+    ("tails", "bucket,segment,size", "gw_seg_tails"),
+    ("scan", "id,state", "gw_seg_scan"),
+    ("policy", "id,period,max_bytes", "gw_seg_policy"),
+    ("terminal_cohort", "name,completed_at,stream_only", "gw_seg_cohort"),
+)
+
+
+class _LegacySegmentIndexDamaged(Exception):
+    """旧索引读不下去；和写网关库出的错分开，只有它才说明旧文件坏了。"""
+
+
+def _legacy_segment_rows(src: sqlite3.Connection, query: str):
     from .recovery_pending_index import structurally_damaged
+
+    try:
+        yield from src.execute(query)
+    except sqlite3.DatabaseError as exc:
+        if structurally_damaged(exc):
+            raise _LegacySegmentIndexDamaged from exc
+        raise
+
+
+def _migrate_legacy_segment_index(paths: GatewayPaths) -> None:
+    """单次 durable 事务把旧 archive/terminal-segments.sqlite3 迁入 gateway_state.sqlite3，边读边写，提交后再删旧文件。"""
+    from ..user_space import kept_files
 
     index = paths.root / "archive" / _INDEX
     try:
@@ -995,40 +1026,20 @@ def _migrate_legacy_segment_index(paths: GatewayPaths) -> None:
     if st.st_size == 0:
         _set_aside_damaged_segment_index(paths, index, ValueError("preexisting_empty_segment_index"), force=True)
         return
-    files_rows, tails_rows, scan_rows, policy_rows, cohort_rows = [], [], [], [], []
     try:
-        with closing(sqlite3.connect(str(index), timeout=_ARCHIVE_INDEX_LOCK_WAIT_SECONDS)) as src:
-            tables = {row[0] for row in src.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-            if "files" in tables:
-                files_rows = src.execute(
-                    "SELECT directory,name,segment,offset,length,sha256,original_relpath,packed_at,is_legacy FROM files"
-                ).fetchall()
-            if "tails" in tables:
-                tails_rows = src.execute("SELECT bucket,segment,size FROM tails").fetchall()
-            if "scan" in tables:
-                scan_rows = src.execute("SELECT id,state FROM scan").fetchall()
-            if "policy" in tables:
-                policy_rows = src.execute("SELECT id,period,max_bytes FROM policy").fetchall()
-            if "terminal_cohort" in tables:
-                cohort_rows = src.execute("SELECT name,completed_at,stream_only FROM terminal_cohort").fetchall()
-    except sqlite3.DatabaseError as exc:
-        if not structurally_damaged(exc):
-            raise
-        _set_aside_damaged_segment_index(paths, index, exc)
+        with (closing(sqlite3.connect(str(index), timeout=_ARCHIVE_INDEX_LOCK_WAIT_SECONDS)) as src,
+              kept_files.transaction(paths.root, scope="gateway", durable=True) as db):
+            for statement in _GW_SEG_SCHEMA:
+                db.execute(statement)
+            present = {row[0] for row in _legacy_segment_rows(src, "SELECT name FROM sqlite_master WHERE type='table'")}
+            for table, columns, target in _LEGACY_SEG_COPIES:
+                if table in present:
+                    marks = ",".join("?" for _ in columns.split(","))
+                    db.executemany(f"INSERT OR IGNORE INTO {target} VALUES({marks})",
+                                   _legacy_segment_rows(src, f"SELECT {columns} FROM {table}"))
+    except _LegacySegmentIndexDamaged as exc:
+        _set_aside_damaged_segment_index(paths, index, exc.__cause__)
         return
-    with kept_files.transaction(paths.root, scope="gateway", durable=True) as db:
-        for statement in _GW_SEG_SCHEMA:
-            db.execute(statement)
-        if files_rows:
-            db.executemany("INSERT OR IGNORE INTO gw_seg_files VALUES(?,?,?,?,?,?,?,?,?)", files_rows)
-        if tails_rows:
-            db.executemany("INSERT OR IGNORE INTO gw_seg_tails VALUES(?,?,?)", tails_rows)
-        if scan_rows:
-            db.executemany("INSERT OR IGNORE INTO gw_seg_scan VALUES(?,?)", scan_rows)
-        if policy_rows:
-            db.executemany("INSERT OR IGNORE INTO gw_seg_policy VALUES(?,?,?)", policy_rows)
-        if cohort_rows:
-            db.executemany("INSERT OR IGNORE INTO gw_seg_cohort VALUES(?,?,?)", cohort_rows)
     _unlink_legacy_segment_index(index)
 
 
@@ -1050,12 +1061,12 @@ def _segments_dir_stamp(paths: GatewayPaths) -> tuple | None:
 
 
 def _forget_gw_seg_ready(root: Path | None) -> None:
-    """网关库关掉或者被换掉以后，登记表要重新核对一遍。"""
+    """网关库关掉、被换掉，或者旧版格式的归档又添了一段以后，登记表要重新核对一遍。"""
     with _terminal_loose_roots_lock:
         if root is None:
             _GW_SEG_READY_ROOTS.clear()
         else:
-            _GW_SEG_READY_ROOTS.discard(Path(root))
+            _GW_SEG_READY_ROOTS.pop(Path(root), None)
 
 
 def _gw_seg_complete(paths: GatewayPaths) -> bool:
@@ -1065,8 +1076,9 @@ def _gw_seg_complete(paths: GatewayPaths) -> bool:
     if not os.path.exists(kept_files.db_path_for_root(paths.root, "gateway")):
         return False
     with kept_files._borrow_read_connection(paths.root, "gateway") as db:
-        return (db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gw_seg_scan'").fetchone() is not None
-                and db.execute("SELECT 1 FROM gw_seg_scan WHERE id=1").fetchone() is not None)
+        tables = _PlainRows(db).execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+                                        "AND name IN ('gw_seg_scan', 'gw_seg_receipts_source')").fetchone()
+        return tables == (2,) and db.execute("SELECT 1 FROM gw_seg_scan WHERE id=1").fetchone() is not None
 
 
 def _gw_seg_readable(paths: GatewayPaths) -> bool:
@@ -1076,10 +1088,20 @@ def _gw_seg_readable(paths: GatewayPaths) -> bool:
     with _terminal_loose_roots_lock:
         if Path(paths.root) in _GW_SEG_READY_ROOTS:
             return True
-    if _present(paths.root / "archive" / "segments") or _present(paths.root / "archive" / _INDEX):
+    if any(_present(paths.root / "archive" / name) for name in ("segments", _INDEX, _RECEIPT_MANIFEST)):
         _ensure_gw_seg_ready(paths)
         return True
     return os.path.exists(kept_files.db_path_for_root(paths.root, "gateway"))
+
+
+# 函数用途: 旧版封存回执的位置能不能直接在网关库里查；不能就照旧打开原来的位置库。
+def receipt_places_in_database(paths: GatewayPaths) -> bool:
+    from ..user_space import kept_files
+
+    if not kept_files.is_enabled(paths.root, scope="gateway") or not _gw_seg_readable(paths):
+        return False
+    with _terminal_loose_roots_lock:
+        return _GW_SEG_READY_ROOTS.get(Path(paths.root), False)
 
 
 def _ensure_gw_seg_ready(paths: GatewayPaths) -> None:
@@ -1093,8 +1115,42 @@ def _ensure_gw_seg_ready(paths: GatewayPaths) -> None:
     kept_files.register_close_hook(_forget_gw_seg_ready)
     if not _gw_seg_complete(paths):
         _build_gw_seg_tables(paths)
+    receipts = _take_over_receipt_places(paths)
     with _terminal_loose_roots_lock:
-        _GW_SEG_READY_ROOTS.add(Path(paths.root))
+        _GW_SEG_READY_ROOTS[Path(paths.root)] = receipts
+
+
+# LLM: 新版的请求满期归进 archive/segments，旧版那份封存回执不再增长。位置表只是段文件的投影：原来的库、清单和段文件都原样
+#   留着，换回旧版照常能读；旧版又封存过，清单就变了，整张重新并入。
+# 函数用途: 把旧回执的位置表并进网关库；并好了、或者没有旧回执，返回真；还不能并返回假，照旧逐次去读原来的库。
+def _take_over_receipt_places(paths: GatewayPaths) -> bool:
+    from ..user_space import kept_files
+    from .owner_retention import receipt_manifest_digest, sealed_receipt_places
+
+    if not _present(paths.root / "archive" / _RECEIPT_MANIFEST):
+        return True
+    if not kept_files.is_writable_process():
+        return False
+    try:
+        digest = receipt_manifest_digest(paths)
+        with kept_files._borrow_read_connection(paths.root, "gateway") as conn:
+            if _receipts_taken_from(conn) == digest:
+                return True
+        with sealed_receipt_places(paths) as rows, kept_files.transaction(paths.root, durable=True) as db:
+            if rows is not None and _receipts_taken_from(db) != digest:
+                db.execute("DELETE FROM gw_seg_receipts")
+                db.executemany("INSERT INTO gw_seg_receipts VALUES(?,?,?,?,?)", rows)
+                db.execute("INSERT OR REPLACE INTO gw_seg_receipts_source VALUES(1,?)", (digest,))
+            return rows is not None
+    # keep: 旧归档坏了只影响查旧回执：照旧去读原来的库，由那里报出原来的诊断；按天的归档照常能查。
+    except (OSError, ValueError, StoreSchemaNewerError, sqlite3.Error) as exc:
+        logger.warning("GATEWAY_RECEIPT_PLACES_NOT_TAKEN_OVER path=%s reason=%s: %s", paths.root / "archive", type(exc).__name__, exc)
+        return False
+
+
+def _receipts_taken_from(conn) -> str | None:
+    row = conn.execute("SELECT manifest FROM gw_seg_receipts_source WHERE id=1").fetchone()
+    return None if row is None else row[0]
 
 
 def _build_gw_seg_tables(paths: GatewayPaths) -> None:

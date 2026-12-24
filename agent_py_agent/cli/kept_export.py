@@ -16,7 +16,7 @@ PERSON_PROJECTIONS = (
 GATEWAY_PROJECTIONS = (
     "ch_delivery_pending", "ch_delivery_meta", "gw_ingress_entries", "gw_ingress_lanes", "gw_ingress_lane_heads",
     "gw_ingress_auth", "gw_ingress_correlation", "gw_ingress_quarantine", "gw_ingress_meta",
-    "gateway_inbox_reservations", "gateway_inbox_usage",
+    "gateway_inbox_reservations", "gateway_inbox_usage", "gw_seg_receipts", "gw_seg_receipts_source",
 )
 
 
