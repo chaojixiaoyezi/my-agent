@@ -18,12 +18,19 @@ from agent_py_agent.agent.gateway_parts import request_worker as rw
 from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.loop_health import evaluate_dispatcher_stall, loop_health
 from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.cli import gateway_loops
 from agent_py_agent.tests.test_gateway_dispatcher_resilience import (
     _enqueue,
     _paths,
     _stub_dispatcher,
 )
+
+
+@pytest.fixture(autouse=True)
+def _legacy_file_mode():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 def _clear_receipt_caches() -> None:

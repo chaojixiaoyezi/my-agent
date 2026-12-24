@@ -185,59 +185,66 @@ def test_inbox_fairness_no_stale_answer_after_reservation_insert(tmp_path, monke
 
 
 def test_input_reconcile_regression_guard_steady_zero_opens_and_hot_coalescing(tmp_path, monkeypatch):
+    from agent_py_agent.agent.io.sqlite_scope import sqlite_lane_read_scope
+
     verified_read_cache.clear_verified_read_cache()
     monkeypatch.setattr(verified_read_cache, "cache_entry_trustworthy", lambda _ns: True)
     paths, agent, receipt_dir = _make_settled_receipt_env(tmp_path)
 
-    # Warm both caches (first read creates .generation.lock sidecar, second caches steady-state idle proof).
-    assert inbox_fairness.reconcile_gateway_inbox(paths, limit=16, slice_ms=75) is None
-    assert inbox_fairness.reconcile_gateway_inbox(paths, limit=16, slice_ms=75) is None
-    s1 = input_delivery_service.reconcile_gateway_input_receipts(
-        paths, agent, limit=16, deadline=time.monotonic() + 5.0,
-    )
-    assert s1["receipt_domain_settled"] is True
+    with sqlite_lane_read_scope():
+        # Linux 上 SQLite 首次打开 WAL 可能改变 ctime，按常驻车道寿命预热物理连接并写入缓存。
+        assert inbox_fairness.reconcile_gateway_inbox(paths, limit=16, slice_ms=75) is None
+        assert inbox_fairness.reconcile_gateway_inbox(paths, limit=16, slice_ms=75) is None
+        s1 = input_delivery_service.reconcile_gateway_input_receipts(
+            paths, agent, limit=16, deadline=time.monotonic() + 5.0,
+        )
+        assert s1["receipt_domain_settled"] is True
+        s1b = input_delivery_service.reconcile_gateway_input_receipts(
+            paths, agent, limit=16, deadline=time.monotonic() + 5.0,
+        )
+        assert s1b["receipt_domain_settled"] is True
 
-    # Spy on inbox_fairness._connect and recovery_pending_index.readonly_sqlite_connection.
-    inbox_opens = [0]
-    real_inbox_connect = inbox_fairness._connect
+        # Spy on inbox_fairness._connect and recovery_pending_index.readonly_sqlite_connection.
+        inbox_opens = [0]
+        real_inbox_connect = inbox_fairness._connect
 
-    @contextmanager
-    def spy_inbox(*args, **kwargs):
-        inbox_opens[0] += 1
-        with real_inbox_connect(*args, **kwargs) as conn:
-            yield conn
+        @contextmanager
+        def spy_inbox(*args, **kwargs):
+            inbox_opens[0] += 1
+            with real_inbox_connect(*args, **kwargs) as conn:
+                yield conn
 
-    ro_opens = [0]
-    real_ro = recovery_pending_index.readonly_sqlite_connection
+        ro_opens = [0]
+        real_ro = recovery_pending_index.readonly_sqlite_connection
 
-    @contextmanager
-    def spy_ro(*args, **kwargs):
-        ro_opens[0] += 1
-        with real_ro(*args, **kwargs) as db:
-            yield db
+        @contextmanager
+        def spy_ro(*args, **kwargs):
+            ro_opens[0] += 1
+            with real_ro(*args, **kwargs) as db:
+                yield db
 
-    monkeypatch.setattr(inbox_fairness, "_connect", spy_inbox)
-    monkeypatch.setattr(recovery_pending_index, "readonly_sqlite_connection", spy_ro)
+        monkeypatch.setattr(inbox_fairness, "_connect", spy_inbox)
+        monkeypatch.setattr(recovery_pending_index, "readonly_sqlite_connection", spy_ro)
 
-    # Steady-state cut: 0 opens on inbox_fairness AND 0 opens on recovery_pending.sqlite3.
-    assert inbox_fairness.reconcile_gateway_inbox(paths, limit=16, slice_ms=75) is None
-    assert inbox_opens[0] == 0, f"expected 0 inbox_fairness opens on steady hit, got {inbox_opens[0]}"
-    s2 = input_delivery_service.reconcile_gateway_input_receipts(
-        paths, agent, limit=16, deadline=time.monotonic() + 5.0,
-    )
-    assert s2["receipt_domain_settled"] is True
-    assert ro_opens[0] == 0, f"expected 0 recovery_pending opens on steady hit, got {ro_opens[0]}"
+        # Steady-state cut: 0 opens on inbox_fairness AND 0 opens on recovery_pending.sqlite3.
+        assert inbox_fairness.reconcile_gateway_inbox(paths, limit=16, slice_ms=75) is None
+        assert inbox_opens[0] == 0, f"expected 0 inbox_fairness opens on steady hit, got {inbox_opens[0]}"
+        s2 = input_delivery_service.reconcile_gateway_input_receipts(
+            paths, agent, limit=16, deadline=time.monotonic() + 5.0,
+        )
+        assert s2["receipt_domain_settled"] is True
+        assert ro_opens[0] == 0, f"expected 0 recovery_pending opens on steady hit, got {ro_opens[0]}"
 
-    # Hot-path cut: trigger a non-idle audit scan with existing unchanged receipts (no writes needed).
-    # Baseline does 4+ readonly opens (refresh_snapshot + refresh_recheck + page + quarantined_count);
-    # with cut, recheck+page+quarantined coalesce into <= 2 opens (no separate page or quarantine open).
-    with recovery_pending_index.RecoveryPendingIndex(paths.root).connect() as db:
-        db.execute("UPDATE meta SET value='stale-dir-stamp' WHERE key='directory_receipt'")
-    ro_opens[0] = 0
-    input_delivery_service.reconcile_gateway_input_receipts(
-        paths, agent, limit=16, deadline=time.monotonic() + 5.0,
-    )
-    assert ro_opens[0] <= 2, f"expected <=2 readonly SQLite opens on hot read-only pass, got {ro_opens[0]}"
+        # Hot-path cut: trigger a non-idle audit scan with existing unchanged receipts (no writes needed).
+        # Baseline does 4+ readonly opens (refresh_snapshot + refresh_recheck + page + quarantined_count);
+        # with cut, recheck+page+quarantined coalesce into <= 2 opens (no separate page or quarantine open).
+        with recovery_pending_index.RecoveryPendingIndex(paths.root).connect() as db:
+            db.execute("UPDATE meta SET value='stale-dir-stamp' WHERE key='directory_receipt'")
+        ro_opens[0] = 0
+        input_delivery_service.reconcile_gateway_input_receipts(
+            paths, agent, limit=16, deadline=time.monotonic() + 5.0,
+        )
+        assert ro_opens[0] <= 2, f"expected <=2 readonly SQLite opens on hot read-only pass, got {ro_opens[0]}"
 
 
 def test_due_reservation_finishes_read_scope_before_reconciliation(tmp_path, monkeypatch):

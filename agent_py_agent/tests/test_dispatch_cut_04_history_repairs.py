@@ -113,14 +113,18 @@ def test_waiting_history_equivalence_writes_renames_deletions_and_recovery_inten
 
 
 def test_waiting_history_regression_guard_steady_zero_opens(tmp_path, monkeypatch):
+    from agent_py_agent.agent.io.sqlite_scope import sqlite_lane_read_scope
+
     verified_read_cache.clear_verified_read_cache()
     monkeypatch.setattr(verified_read_cache, "cache_entry_trustworthy", lambda _ns: True)
     paths = _make_ready_env(tmp_path)
 
-    # Warm verified read cache.
-    assert request_ready_index.waiting_history_page(paths.inbox) == ((), "")
+    with sqlite_lane_read_scope():
+        # Linux 上 SQLite 首次打开 WAL 可能改变 ctime，按常驻车道寿命预热物理连接并写入缓存。
+        assert request_ready_index.waiting_history_page(paths.inbox) == ((), "")
+        assert request_ready_index.waiting_history_page(paths.inbox) == ((), "")
 
-    # Steady unchanged DB must perform 0 readonly SQLite opens.
-    opens = _spy_ro_opens(monkeypatch)
-    assert request_ready_index.waiting_history_page(paths.inbox) == ((), "")
-    assert opens[0] == 0, f"expected 0 readonly SQLite opens on steady waiting_history_page, got {opens[0]}"
+        # Steady unchanged DB must perform 0 readonly SQLite opens.
+        opens = _spy_ro_opens(monkeypatch)
+        assert request_ready_index.waiting_history_page(paths.inbox) == ((), "")
+        assert opens[0] == 0, f"expected 0 readonly SQLite opens on steady waiting_history_page, got {opens[0]}"
