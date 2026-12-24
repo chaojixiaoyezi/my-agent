@@ -851,6 +851,7 @@ def build_retention_plan(
         scan_partial=context.scan_partial,
         scan_cursor=context.scan_cursor,
         uncurated_threads=context.uncurated_threads,
+        held_conversations=dict(context.held_conversations),
         curator_switch=context.curator_facts[0] if context.curator_facts is not None else None,
     )
 
@@ -881,6 +882,7 @@ class _RetentionScanContext:
     retry_scan_path: Path | None = None
     # 本轮过期但整理游标之后仍有可学习消息（或读不完/读不出）的会话数，进报告 uncurated_threads。
     uncurated_threads: int = 0
+    held_conversations: Counter = field(default_factory=Counter)
     # 只读打开的会话库，按会话根缓存，供探查整理游标之后的消息。
     conversation_stores: dict = field(default_factory=dict)
 
@@ -5235,7 +5237,9 @@ def _conversation_actions(
     errors: list[MemoryRetentionError],
     context: _RetentionScanContext | None = None,
 ) -> list[MemoryRetentionAction]:
+    from ..conversation.store import ConversationStore
     from ..user_space import kept_files
+    from .conversation_rows import conversation_hold, open_session_task_parties
 
     if policy.conversation_days <= 0:
         return []
@@ -5259,6 +5263,15 @@ def _conversation_actions(
             paths = (sorted(threads_dir.glob("*.json")) if context is None or context.scan_budget is None else
                      _budgeted_scan_paths(context, threads_dir, _scan_cursor_key(home, "conversation", root)))
         wake_index = _WakeFamilyIndex(root / "wake_queue")
+        store = ConversationStore(root, initialize=False)
+        parties = None
+
+        def session_parties():
+            nonlocal parties
+            if parties is None:
+                parties = open_session_task_parties(store)
+            return parties
+
         for thread_path in paths:
             report = read_json_object_report(
                 thread_path,
@@ -5312,6 +5325,13 @@ def _conversation_actions(
                 action_cutoff = sub_cutoff
                 reason = f"terminal_subagent_thread_older_than_{policy.subagent_thread_days}_days"
             if thread.updated_at >= action_cutoff:
+                continue
+            hold = conversation_hold(store, thread, session_parties)
+            if hold is not None:
+                if context is not None:
+                    context.held_conversations[hold.code] += 1
+                if hold.detail:
+                    errors.append(MemoryRetentionError(hold.code, str(thread_path), hold.detail))
                 continue
             if thread.metadata.get("thread_kind") == "scheduled":
                 from ..conversation.thread_read_index import scheduled_thread_terminal_proof

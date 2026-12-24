@@ -17,6 +17,7 @@ from agent_py_agent.tests.test_rework_r9_conversation_transcript_retention impor
     _apply_completed,
     _conversation_action,
     _owner,
+    _plan_completed,
 )
 
 
@@ -122,3 +123,10 @@ def test_database_only_fact_is_pinned_by_its_internal_task_id(tmp_path):
     assert retention_scan._RetentionPins(owner, ids={"held-task"}).protects(fact, errors)
     assert not retention_scan._RetentionPins(owner, ids={"other-task"}).protects(fact, errors)
     assert errors == []
+
+def test_pending_guidance_preserves_an_old_unbound_conversation(tmp_path):
+    _, service, store, thread = _unbound_conversation(tmp_path)
+    store.guidance.append({"target_type": "thread", "target_id": thread.thread_id, "message": "继续核对"})
+    report = _plan_completed(service, now=NOW)
+    assert all(action.record_id != thread.thread_id for action in report.actions)
+    assert report.held_conversations["pending_guidance"] == 1

@@ -222,6 +222,11 @@ def execute_retention_plan(
                                         allowed=direct_check)
         stopped = direct_check is not None and not direct_check()
     scan_partial |= stopped
+    held_conversations = plan.held_conversations.copy()
+    for outcome in results:
+        if outcome.preservation_reason:
+            reason = outcome.preservation_reason
+            held_conversations[reason] = held_conversations.get(reason, 0) + 1
     report = MemoryRetentionReport(
         applied=True,
         actions=tuple(results),
@@ -231,6 +236,7 @@ def execute_retention_plan(
         scan_partial=scan_partial,
         scan_cursor=scan_cursor,
         uncurated_threads=plan.uncurated_threads,
+        held_conversations=held_conversations,
         curator_switch=plan.curator_switch,
     )
     _commit_step(lambda: _append_retention_audit(home, report=report, now=now), audit_transition)
@@ -1195,7 +1201,9 @@ def _trash_conversation(
     pins=None,
     wake_indexes: dict[Path, _WakeFamilyIndex] | None = None,
 ) -> MemoryRetentionAction:
+    from ..conversation.store import ConversationStore
     from ..user_space import kept_files
+    from .conversation_rows import conversation_hold, open_session_task_parties
 
     action_is_kept = kept_files.active_ref(action.path) is not None
     if not (kept_files.exists(action.path) if action_is_kept else action.path.exists()):
@@ -1224,6 +1232,11 @@ def _trash_conversation(
             or thread.updated_at >= action.cutoff_timestamp
         ):
             return replace(action, status="state_changed")
+        store = ConversationStore(root, initialize=False)
+        hold = conversation_hold(store, thread, lambda: open_session_task_parties(store))
+        if hold is not None:
+            return replace(action, status="state_changed", preservation_reason=hold.code,
+                           reason=hold.detail or hold.code)
         if thread.metadata.get("thread_kind") == "scheduled":
             from ..conversation.thread_read_index import scheduled_thread_terminal_proof
 
