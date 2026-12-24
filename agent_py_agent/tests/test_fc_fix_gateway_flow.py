@@ -24,3 +24,25 @@ def test_idle_compact_reads_one_kept_name_and_releases_owner(tmp_path, monkeypat
     ]
     assert [c.args[0] for c in threads.load_report.call_args_list] == ["thread-a", "thread-b"]
     assert compact_operations._compact_snapshot(SimpleNamespace(), None, [], cursor, None)["checked"] == 0
+
+
+def test_recheck_rotates_existing_same_owner_rows_and_honors_slice(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import inbox_fairness
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    paths.root.mkdir(parents=True)
+    with kept_files.transaction(paths.root) as conn:
+        conn.executemany(
+            "INSERT INTO gateway_inbox_reservations(request_id,owner_key,source,created_at,bytes) VALUES (?,?,?,?,?)",
+            [("one", "local", "request", 1, 1), ("two", "local", "request", 2, 1)],
+        )
+    monkeypatch.setattr(inbox_fairness, "time", SimpleNamespace(time=lambda: 100, monotonic=lambda: 10))
+    seen = Mock(return_value=True)
+    monkeypatch.setattr(inbox_fairness, "_has_source", seen)
+    monkeypatch.setattr(kept_files, "is_enabled", lambda root, *, scope: True)
+    inbox_fairness._reap_page(paths, 1, {}, 0)
+    seen.assert_not_called()
+    inbox_fairness._reap_page(paths, 1, {}, 1000)
+    inbox_fairness._reap_page(paths, 1, {}, 1000)
+    assert [c.args[1] for c in seen.call_args_list] == ["one", "two"]
