@@ -66,6 +66,8 @@ def _insert_chunks(s, raw, *, issue="", chunk_bytes=30001):
             c.execute("CREATE TABLE ls_body(record_id,revision,chunk_no,bytes,"
                       "PRIMARY KEY(record_id,revision,chunk_no)) WITHOUT ROWID")
             stamp_schema(c, hashlib.sha256(b"j4-forward-fixture").hexdigest())
+        c.execute("DELETE FROM ls_body WHERE record_id=?", (row["id"],))
+        c.execute("DELETE FROM ls_body_revision WHERE record_id=?", (row["id"],))
         sha = "0" * 64 if issue == "hash" else hashlib.sha256(raw).hexdigest()
         c.execute("INSERT INTO ls_body_revision VALUES(?,?,?,?,?,?,?)", (
             row["id"], rev, len(raw) + (issue == "length"), len(expected) + (issue == "chars"),
@@ -101,18 +103,19 @@ def _positive_export(owner, s):
         witness = short_body_export.workspace_value(s.db_path, c)
     workspace = SimpleNamespace(key=short_body_export.workspace_key(owner, s.db_path), revision=1, value=witness)
     sizes = []
+    body_path = s._content_file(row["id"])
     short_body_export.workspace_capacity(owner, workspace, "test", lambda path: SimpleNamespace(add_file=sizes.append))
-    assert not s._content_file(row["id"]).exists()
+    assert not body_path.exists()
     assert short_body_export.export_workspace(owner, workspace, "j4fixture", epoch="test",
                                              verify_only=False)["restored"] == 1
     short_body_export.export_workspace(owner, workspace, "j4fixture", epoch="test", verify_only=True)
-    return s._content_file(row["id"]).read_bytes(), sizes
+    return body_path.read_bytes(), sizes
 
 
 def test_native_schema_empty_file_writes_unchanged(owner):
     s = _store(owner)
     result = _write(s)
-    assert s._content_file(result.id).read_bytes() == LONG.encode()
+    assert s._resolve_content_path(result.content_path).read_bytes() == LONG.encode()
     with s._connection() as c:
         tables = [r[0] for r in c.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name GLOB 'ls_body*'")]
         assert set(tables) == {"ls_body", "ls_body_revision"}
@@ -125,7 +128,8 @@ def test_exact_chunk_text_across_all_foreground_readers_and_doctor(owner):
     s = _store(owner)
     p = _write(s)
     _insert_chunks(s, LONG.encode())
-    s._content_file(p.id).unlink()
+    body_file = s._resolve_content_path(p.content_path)
+    body_file.unlink()
     result = s.get_record(p.id)
     assert len(LONG) == 60000 and result.content == LONG and result.content_path == ""
     assert s.record_matches(LocalRecordInput("note", "keep", "FindableFixture", LONG, record_id=p.id))
@@ -133,15 +137,17 @@ def test_exact_chunk_text_across_all_foreground_readers_and_doctor(owner):
     assert [(v.content, v.content_path) for v in s.list_recent()] == [(LONG, "")]
     assert _doctor(s)["ok"]
     _status(s)
-    assert not s._content_file(p.id).exists()
+    assert not body_file.exists()
 
 
 def test_positive_inventory_export_supplies_original_bytes_and_capacity(owner):
     s = _store(owner)
     raw = ("开头\r\n" + LONG + "\r结尾").encode()
     p = _write(s, raw.decode())
+    s._resolve_content_path(p.content_path).unlink()
+    with s._connection() as c, c:
+        c.execute("UPDATE records SET content_path=? WHERE id=?", (s._stored_path(s._content_file(p.id)), p.id))
     _insert_chunks(s, raw)
-    s._content_file(p.id).unlink()
     read = s.get_record(p.id)
     assert read.content == raw.decode().replace("\r\n", "\n").replace("\r", "\n") and not read.content_path
     data, sizes = _positive_export(owner, s)
@@ -154,7 +160,8 @@ def test_four_byte_character_boundary(owner, size):
     body = "🙂" * size
     p = _write(s, body)
     _insert_chunks(s, body.encode(), chunk_bytes=16001)
-    s._content_file(p.id).unlink()
+    if p.content_path:
+        s._resolve_content_path(p.content_path).unlink()
     assert (s.get_record(p.id).content, s.get_record(p.id).content_path) == (body, "")
     assert not s.missing_content_files()
 
@@ -170,7 +177,8 @@ def test_bad_body_never_returns_preview(owner, issue, reason):
     body = ("needle界🙂" * 1500)[:12000]
     p = _write(s, body)
     _insert_chunks(s, body.encode(), issue=issue, chunk_bytes=512)
-    s._content_file(p.id).unlink()
+    if p.content_path:
+        s._resolve_content_path(p.content_path).unlink()
     for read in (lambda: s.get_record(p.id), lambda: s.search("needle"),
                  lambda: s.record_matches(LocalRecordInput("note", "keep", "FindableFixture", body, record_id=p.id))):
         with pytest.raises(ValueError, match=reason):
@@ -183,9 +191,11 @@ def test_body_file_wins_even_over_invalid_manifest_then_error_if_gone(owner):
     s = _store(owner)
     p = _write(s)
     _insert_chunks(s, LONG.encode(), issue="hash")
-    assert s.get_record(p.id).content == LONG and s.get_record(p.id).content_path == p.content_path
-    assert _doctor(s)["ok"]
-    s._content_file(p.id).unlink()
+    # 新布局读取顺序为先库后盘，坏库清单立即暴露而不是被旧盘文件掩盖。
+    with pytest.raises(ValueError, match="LS_BODY_HASH_MISMATCH"):
+        s.get_record(p.id)
+    assert not _doctor(s)["ok"]
+    s._resolve_content_path(p.content_path).unlink()
     with pytest.raises(ValueError, match="LS_BODY_HASH_MISMATCH"):
         s.get_record(p.id)
 
@@ -194,7 +204,7 @@ def test_no_manifest_keeps_existing_preview_and_path_contract(owner):
     s = _store(owner)
     p = _write(s)
     assert s.get_record(p.id).content_path == p.content_path and s.search("needle")[0].content == LONG
-    s._content_file(p.id).unlink()
+    s._resolve_content_path(p.content_path).unlink()
     assert s.get_record(p.id).content == LONG[:12000] and not s.get_record(p.id).content_path
     assert s.missing_content_files()[0]["id"] == p.id
     _status(s)
@@ -204,7 +214,7 @@ def test_legacy_replacement_and_universal_newlines_match_file(owner):
     s = _store(owner)
     p = _write(s)
     raw = b"header\xff\r\n" + LONG.encode() + b"\rend"
-    file = s._content_file(p.id)
+    file = s._resolve_content_path(p.content_path)
     # A pre-existing raw-bytes record: bind its actual hash, not the result of replacement decoding.
     file.write_bytes(raw)
     with s._connection() as c, c:
@@ -220,7 +230,7 @@ def test_legacy_replacement_and_universal_newlines_match_file(owner):
     s = _store(owner / "windows")
     canonical = "a" * 32767 + "\n" + LONG
     p = _write(s, canonical)
-    file = s._content_file(p.id)
+    file = s._resolve_content_path(p.content_path)
     raw = canonical.replace("\n", "\r\n").encode()
     file.write_bytes(raw)
     assert s.get_record(p.id).content == canonical
@@ -236,7 +246,7 @@ def test_same_id_new_row_revision_cannot_reuse_old_body(owner):
     _insert_chunks(s, LONG.encode())
     with s._connection() as c, c:
         c.execute("UPDATE records SET updated_at=updated_at+1 WHERE id=?", (p.id,))
-    s._content_file(p.id).unlink()
+    s._resolve_content_path(p.content_path).unlink()
     with pytest.raises(ValueError, match="LS_BODY_REVISION_MISMATCH"):
         s.get_record(p.id)
 
@@ -244,7 +254,7 @@ def test_same_id_new_row_revision_cannot_reuse_old_body(owner):
 def test_explicit_no_file_does_not_open_the_workspace_directory(owner):
     s = _store(owner)
     p = _write(s)
-    s._content_file(p.id).unlink()
+    s._resolve_content_path(p.content_path).unlink()
     with s._connection() as c, c:
         c.execute("UPDATE records SET content_path='' WHERE id=?", (p.id,))
     _insert_chunks(s, LONG.encode())
@@ -265,10 +275,11 @@ def test_offline_shadow_preserves_its_original_file_decoding(owner):
     for kind in ("on-disk", "in-db"):
         s = _store(owner / kind)
         p = _write(s, text)
-        raw = s._content_file(p.id).read_bytes()
+        body_file = s._resolve_content_path(p.content_path)
+        raw = body_file.read_bytes()
         _insert_chunks(s, raw)
         if kind == "in-db":
-            s._content_file(p.id).unlink()
+            body_file.unlink()
         with s._connection() as c:
             records = shadow._OfflineRecords(s.root, s.files_dir)
             shadow._prepare_realign(c, True)
@@ -284,7 +295,7 @@ def test_offline_shadow_uses_db_snapshot_not_historical_fts_or_preview(owner):
     s = _store(owner)
     p = _write(s)
     _insert_chunks(s, LONG.encode())
-    s._content_file(p.id).unlink()
+    s._resolve_content_path(p.content_path).unlink()
     with s._connection() as c:
         records = shadow._OfflineRecords(s.root, s.files_dir)
         shadow._prepare_realign(c, True)
@@ -328,7 +339,7 @@ def _observe_reads(store, monkeypatch):
 def test_private_missing_uses_record_selection_snapshot(owner, monkeypatch, when):
     s = _store(owner)
     p = _write(s)
-    path = s._content_file(p.id)
+    path = s._resolve_content_path(p.content_path)
     original_open, live = s._open_content, []
     if when == "already_missing":
         path.unlink()
@@ -355,7 +366,7 @@ def test_nonprivate_keeps_legacy_results_without_any_table_lookup(owner, monkeyp
 
     s = _store(owner)
     p = _write(s)
-    s._content_file(p.id).unlink()
+    s._resolve_content_path(p.content_path).unlink()
     s.root.chmod(0o755)
     obs = _observe_reads(s, monkeypatch)
     assert (s.get_record(p.id).content, s.list_recent()[0].content) == (LONG[:12000], LONG[:12000])
@@ -380,14 +391,14 @@ def test_nonprivate_export_retains_existing_directory_refusal(owner):
                 lambda: short_body_export.export_workspace(owner, ws, "test", epoch="test", verify_only=True)):
         with pytest.raises(OSError):
             run()
-    assert s._content_file(p.id).exists() and s.root.stat().st_mode & 0o777 == 0o755
+    assert s._resolve_content_path(p.content_path).exists() and s.root.stat().st_mode & 0o777 == 0o755
 
 
 @pytest.mark.parametrize("damage", ("orphan_chunk", "incomplete_schema"))
 def test_uncertain_chunk_store_is_not_an_empty_store(owner, damage):
     s = _store(owner)
     p = _write(s)
-    s._content_file(p.id).unlink()
+    s._resolve_content_path(p.content_path).unlink()
     with s._connection() as conn, conn:
         if damage == "orphan_chunk":
             conn.execute("INSERT INTO ls_body VALUES (?,?,?,?)", (p.id, b"fixture", 0, b"chunk"))
@@ -403,7 +414,7 @@ def test_only_background_workspace_observation_counts_nonprivate_store(owner):
 
     s = _store(owner)
     p = _write(s)
-    s._content_file(p.id).unlink()
+    s._resolve_content_path(p.content_path).unlink()
     s.root.chmod(0o755)
 
     def count():

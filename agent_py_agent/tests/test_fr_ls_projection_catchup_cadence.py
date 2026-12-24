@@ -23,6 +23,8 @@ MAIN = "local/main"
 FEISHU = "providers/feishu/users/synthetic"
 THIRD = "providers/feishu/users/another"
 NOW = datetime.now(timezone.utc)
+WATER = "water" * 2500
+WATER_BYTES = WATER.encode()
 
 
 class Clock:
@@ -50,7 +52,7 @@ def _fixture(tmp, key, n=307):
     view = owner_retention_view(root)
     write_private_json_file_atomic(view.owner_retention_json, default_retention_payload())
     db = LocalStore(root / "workspace/runtime/workspaces/garden/local_store/local.db", enable_fts=False)
-    entry = db.upsert_record(source_type="memory", source_id="live", title="plant", content="water")
+    entry = db.upsert_record(source_type="memory", source_id="live", title="plant", content=WATER)
     with db._connection() as conn:
         conn.executemany("INSERT INTO records(id, source_type, source_id, title, content_path, content_hash, "
                          "created_at, updated_at) VALUES(?, 'note', ?, 'plant', ?, '', 1, 1)",
@@ -105,7 +107,7 @@ def test_completed_normal_reset_gets_an_index_only_visit_after_ten_seconds(tmp_p
     _fast(lane, clock, 10)
     after, remaining, after_state = _state(db)
     assert after["position"] > before["position"] and after_state == state
-    assert remaining == n and not after["signature"] and body.read_bytes() == b"water"
+    assert remaining == n and not after["signature"] and body.read_bytes() == WATER_BYTES
 
 
 @pytest.mark.parametrize("key", [MAIN, FEISHU])
@@ -169,7 +171,7 @@ def test_unpublished_boundary_never_wakes_k2a_but_normal_publication_queues_rech
             fast_advanced |= _state(db)[0]["position"] > before["position"]
     job, n, _ = _state(db)
     assert fast_advanced and job["position"] == job["upper_rowid"] and not job["signature"]
-    assert n == 308 and body.read_bytes() == b"water" and queue() == [] and lane.catchup_at is None
+    assert n == 308 and body.read_bytes() == WATER_BYTES and queue() == [] and lane.catchup_at is None
     for _ in range(64):
         _ordinary(ctrl, root, index_only=False)  # genuine complete pin view, original pruning path, original notification
         if queue():
@@ -208,7 +210,7 @@ def test_a_stale_positive_page_cannot_reopen_a_scan_closed_by_ordinary_maintenan
     before = _state(db)
     assert before[0]["phase"] == "complete"
     _fast(lane, clock, 10)
-    assert lane.catchup_at is None and _state(db) == before and body.read_bytes() == b"water"
+    assert lane.catchup_at is None and _state(db) == before and body.read_bytes() == WATER_BYTES
 
 
 @pytest.mark.parametrize("key", [MAIN, FEISHU])

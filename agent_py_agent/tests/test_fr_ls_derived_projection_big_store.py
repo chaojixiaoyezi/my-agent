@@ -113,7 +113,8 @@ def test_large_old_index_resets_in_one_unproved_tick_without_clearing_fifo(owner
 
 def test_cold_pin_scan_advances_index_but_cannot_publish_delete_or_settle_files(owner, monkeypatch):
     store = LocalStore(owner.owner_home_dir / "local_store/local.db", enable_fts=False)
-    target = store.upsert_record(source_type="gateway_request", source_id="normal", title="item", content="body",
+    long_body = "body" * 3500
+    target = store.upsert_record(source_type="gateway_request", source_id="normal", title="item", content=long_body,
                                  metadata={"status": "done", "run_id": "ordinary-group"})
     _note_rows(store, 376)
     with store._connection() as db:
@@ -133,7 +134,7 @@ def test_cold_pin_scan_advances_index_but_cannot_publish_delete_or_settle_files(
     for _ in range(2):
         _pending_tick(owner)
         assert _job(store) == job and _all_ids(store) == ids
-    assert (store.root / target.content_path).read_text() == "body"
+    assert (store.root / target.content_path).read_text() == long_body
 
 
 @pytest.mark.parametrize("display_first", [False, True])
@@ -157,7 +158,7 @@ def test_settled_view_covers_discovered_workspace_and_default_in_either_order(ow
 def test_real_late_pin_or_ordinary_updated_record_protects_its_group(owner, late):
     store = LocalStore(owner.owner_home_dir / "local_store/local.db", enable_fts=False)
     pair = [store.upsert_record(source_type="gateway_request", source_id=f"member-{i}", title="ordinary",
-            content=f"body {i}", metadata={"status": "done", "run_id": "ordinary-group"}) for i in range(2)]
+            content=f"body {i} " * 2000, metadata={"status": "done", "run_id": "ordinary-group"}) for i in range(2)]
     _note_rows(store, 350)
     with store._connection() as db:
         db.execute("UPDATE records SET created_at=1,updated_at=1")
@@ -169,7 +170,7 @@ def test_real_late_pin_or_ordinary_updated_record_protects_its_group(owner, late
         _run_source(owner, pair[0].id)
     else:
         store.upsert_record(source_type="gateway_request", source_id="member-0", title="still running",
-                            content="current body", metadata={"status": "running", "run_id": "ordinary-group"})
+                            content="current body " * 1000, metadata={"status": "running", "run_id": "ordinary-group"})
     pins = _finish(owner)
     if late == "pin":
         assert pair[0].id in pins.ids
@@ -178,13 +179,13 @@ def test_real_late_pin_or_ordinary_updated_record_protects_its_group(owner, late
         if not result["partial"]:
             break
     assert not result["partial"] and {item.id for item in pair} <= _all_ids(store)
-    assert all((store.root / item.content_path).is_file() for item in pair)
+    assert all((store.root / store.get_record(item.id).content_path).is_file() for item in pair)
 
 
 def test_unpublished_prefix_replays_all_refs_and_reconciles_post_cursor_edits(owner, monkeypatch):
     store = LocalStore(owner.owner_home_dir / "local_store/local.db", enable_fts=False)
     rows = [store.upsert_record(source_type="gateway_request", source_id=f"source-{i}", title="ordinary",
-            content=f"payload {i}", metadata={"status": "done", "run_id": f"group-{i // 2}"}) for i in range(5)]
+            content=f"payload {i} " * 1500, metadata={"status": "done", "run_id": f"group-{i // 2}"}) for i in range(5)]
     _note_rows(store, 305)
     with store._connection() as db:
         db.execute("UPDATE records SET created_at=1,updated_at=1")
@@ -200,7 +201,7 @@ def test_unpublished_prefix_replays_all_refs_and_reconciles_post_cursor_edits(ow
         assert not job or (job["phase"] == "scan" and not job["signature"])
         _run_source(owner, rows[0].content_path)
         store.upsert_record(source_type="gateway_request", source_id="source-2", title="changed",
-                            content="current", metadata={"status": "running", "run_id": "group-1"})
+                            content="current " * 2000, metadata={"status": "running", "run_id": "group-1"})
     verified = _finish(owner)
     assert rows[0].content_path in verified.ids
     for _ in range(64):
