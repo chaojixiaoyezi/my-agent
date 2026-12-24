@@ -123,8 +123,8 @@ def test_status_and_notices_read_published_files_during_writer_gates(gateway, mo
     thread = bind(agent, "wire-reader")
     row = append(agent, thread, "提交后仍可读取")
     message = agent.conversation_store.storage.message_path(thread)
-    index = recovery.RecoveryPendingIndex(server.paths.root)
     with kept_files.writable_process_scope(False):
+        index = recovery.RecoveryPendingIndex(server.paths.root / "legacy_recovery")
         index.begin("receipt", "held")
     audit = _ReadAudit(monkeypatch, agent.home_paths.root)
     with locked_json_path(message), locked_json_path(index.path), audit.observe():
