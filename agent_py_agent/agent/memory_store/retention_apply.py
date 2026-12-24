@@ -734,8 +734,6 @@ def _workspace_pin_move(owner: Path, revision: bytes | None, source: Path, targe
 # LLM: 补偿不能覆盖重新出现的源路径；逐件尽力恢复，任何失败都保留目标副本和未完成状态。
 # 函数用途: 逆序还原本次确已原子移走的文件，返回是否全部补偿成功。
 def _rollback_retention_moves(moved):
-    from ..user_space import kept_files
-
     restored = True
     for source, target in reversed(moved):
         try:
@@ -1592,8 +1590,6 @@ def _legacy_restore_members(payload, root, thread_path, started):
 
 
 def _curator_restore_transfers(payload, root, thread, members, started, *, has_intent):
-    from ..user_space import kept_files
-
     if not isinstance(members, dict) or str(thread) not in members:
         raise _restore_unresolved("member manifest does not contain the thread metadata")
     remaining, transfers = set(), []
