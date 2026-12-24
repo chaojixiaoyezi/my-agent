@@ -216,7 +216,7 @@ def _token_summary(root: Path, session_id: str) -> dict[str, Any]:
         "invalid_count": invalid,
         "turn_count": total_turns,
         "cumulative_tokens": cumulative,
-        "total_bytes": _total_size([Path(item["file_path"]) for item in payloads]),
+        "total_bytes": sum(item["size_bytes"] for item in payloads),
         "latest": payloads[:5],
     }
 
@@ -234,12 +234,8 @@ def _read_json_files(
 
     for path in files:
         try:
-            raw_text = (
-                kept_files.read(path).decode("utf-8")
-                if kept_files.active_ref(path) is not None
-                else path.read_text(encoding="utf-8")
-            )
-            payload = json.loads(raw_text)
+            raw = kept_files.read(path) if kept_files.active_ref(path) is not None else path.read_bytes()
+            payload = json.loads(raw.decode("utf-8"))
         except (OSError, json.JSONDecodeError):
             invalid += 1
             continue
@@ -251,17 +247,17 @@ def _read_json_files(
         if options and not _payload_matches_scope(payload, options):
             continue
         try:
-            payloads.append(_manifest_payload(path, payload))
+            payloads.append(_manifest_payload(path, payload, len(raw)))
         except (TypeError, ValueError):
             invalid += 1
     payloads.sort(key=lambda item: (item.get("created_at", ""), item["file_path"]), reverse=True)
     return payloads, invalid
 
 
-def _manifest_payload(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
+def _manifest_payload(path: Path, payload: dict[str, Any], size_bytes: int) -> dict[str, Any]:
     return {
         "file_path": str(path),
-        "size_bytes": _safe_size(path),
+        "size_bytes": size_bytes,
         "session_id": str(payload.get("session_id", "") or ""),
         "snapshot_id": str(payload.get("snapshot_id", "") or ""),
         "turn_count": _safe_int(payload.get("turn_count", 0)),
