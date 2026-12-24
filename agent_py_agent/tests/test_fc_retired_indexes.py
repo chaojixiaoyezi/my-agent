@@ -7,14 +7,17 @@ from contextlib import closing
 import pytest
 
 from agent_py_agent.agent.io.sqlite_schema import _SQLITE_SCHEMA_FINGERPRINT_KEY
+from agent_py_agent.agent.runtime_db.current_obligations import rare_event
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.schema import _RETIRED_INDEX_NAMES, runtime_db_path
 from agent_py_agent.agent.user_space import kept_files
 
 OLD = {
     "idx_agent_attempts_run": "agent_attempts(agent_run_id)",
+    "idx_agent_runs_active_tree": "agent_runs(task_run_id, current_attempt_id) WHERE status IN ('', 'created')",
     "idx_agent_runs_parent": "agent_runs(parent_agent_run_id)",
     "idx_runtime_events_type": "runtime_events(event_type, created_at)",
+    "idx_runtime_events_type_identity": "runtime_events(event_type, agent_run_id, attempt_id, seq)",
     "idx_runtime_events_type_seq": "runtime_events(event_type, seq)",
     "idx_task_runs_closed_at": "task_runs(closed_at)",
     "idx_telemetry_task_owner": "telemetry_task_calls(owner_id)",
@@ -25,8 +28,10 @@ OLD = {
 LOOKUPS = {
     "agent_attempts WHERE agent_run_id=?": "sqlite_autoindex_agent_attempts_2",
     "agent_runs WHERE parent_agent_run_id=? AND status IN ('created','running','unknown','')": "idx_agent_runs_parent_task_status",
-    "runtime_events WHERE event_type=? ORDER BY seq LIMIT 50": "idx_runtime_events_type_identity",
-    "runtime_events WHERE event_type=? AND agent_run_id=? AND attempt_id=? AND seq>?": "idx_runtime_events_type_identity",
+    f"runtime_events WHERE event_type=? AND {rare_event()} ORDER BY seq LIMIT 50": "idx_runtime_events_rare_type",
+    f"runtime_events WHERE event_type=? AND {rare_event()} AND agent_run_id=? AND attempt_id=? AND seq>?":
+        "idx_runtime_events_rare_type",
+    "runtime_events WHERE event_type='agent_run.completed' AND agent_run_id=?": "idx_runtime_events_agent_run_seq",
     "task_runs WHERE closed_at=0 ORDER BY created_at, task_run_id LIMIT 50": "idx_task_runs_open_page",
     "telemetry_task_calls WHERE status=? ORDER BY started_at, task_id LIMIT 50": "idx_telemetry_task_order",
     "tool_operations WHERE agent_run_id=?": "idx_tool_operations_run_status",

@@ -220,7 +220,7 @@ def _readonly_look_spoiled_at_exit(monkeypatch):
         @contextmanager
         def _runtime_connection(self, **_options):
             yield sqlite3.connect(":memory:")
-            raise ProjectionReadUnavailableError("readonly SQLite cold snapshot changed")
+            raise ProjectionReadUnavailableError("readonly SQLite cold snapshot changed", retryable=True)
 
     monkeypatch.setattr(kept_files, "_user_repo", lambda root, *, writable: real(root, writable=True) if writable else Spoiled())
 

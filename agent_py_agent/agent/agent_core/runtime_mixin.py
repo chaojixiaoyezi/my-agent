@@ -31,7 +31,7 @@ from ..conversation.background_shutdown import (
     BackgroundCommitRefused,
     commit_background_slice,
 )
-from ..conversation.task_run_closeout import settle_terminal_task_run
+from ..conversation.task_run_closeout import settle_run_and_task_together, settle_terminal_task_run
 from ..model_request_selection import first_model_checkpoint
 from ..owner_activity_index import orphan_changes
 from ..runtime_context import (
@@ -43,6 +43,7 @@ from ..runtime_context import (
     current_task_attributes,
     run_scope_for_owner,
 )
+from ..runtime_db.current_obligations import rare_event
 from ..runtime_db.repository import AGENT_RUN_TERMINAL_STATUSES
 from ..runtime_db.run_takeover import TAKEOVER_RUNTIME_SOURCE
 from ..settings.live_switches import refresh_live_switches
@@ -392,7 +393,7 @@ def _pending_foreground_recovery_attempts(repo, row, params: RunParams) -> tuple
         return ()
     with repo._runtime_connection() as conn:
         rows = conn.execute(
-            "SELECT e.attempt_id FROM runtime_events e WHERE e.event_type='attempt_recovered' "
+            f"SELECT e.attempt_id FROM runtime_events e WHERE e.event_type='attempt_recovered' AND {rare_event('e.')} "
             "AND json_extract(e.payload_json, '$.operator')='foreground-user-turn' "
             "AND ((e.agent_run_id=? AND ?!='') OR ("
             "json_extract(e.payload_json, '$.recovery_target')='child_agent_run' "
@@ -960,19 +961,26 @@ def _settle_main_agent_run(agent, params: RunParams, result) -> None:
         return
     if _task_local_continuation_keeps_attempt_open(agent, params, result):
         return
-    runtime_status = str(getattr(result, "runtime_status", "") or "").strip()
-    _settle_main_agent_run_status(
-        agent,
-        run_id=str(params.run_id or "").strip(),
-        attempt_id=str(params.attempt_id or "").strip(),
-        facts=RunCloseoutFacts(
-            runtime_status=runtime_status,
-            runtime_reason=str(getattr(result, "runtime_reason", "") or "").strip(),
-            runtime_source=str(getattr(result, "runtime_source", "") or "").strip(),
-            tool_rounds=int(getattr(result, "tool_rounds", 0) or 0),
-        ),
+    facts = RunCloseoutFacts(
+        runtime_status=str(getattr(result, "runtime_status", "") or "").strip(),
+        runtime_reason=str(getattr(result, "runtime_reason", "") or "").strip(),
+        runtime_source=str(getattr(result, "runtime_source", "") or "").strip(),
+        tool_rounds=int(getattr(result, "tool_rounds", 0) or 0),
     )
-    if str(getattr(result, 'runtime_source', '') or '') == 'input_dependency':
+    run_id = str(params.run_id or "").strip()
+
+    def settle_run() -> None:
+        _settle_main_agent_run_status(agent, run_id=run_id, attempt_id=str(params.attempt_id or "").strip(), facts=facts)
+
+    # 等输入的片还要先拿配额锁再核对原输入，不能和收口合成一笔。
+    waits_for_input = facts.runtime_source == 'input_dependency'
+    if not waits_for_input and settle_run_and_task_together(
+        getattr(getattr(agent, "subagents", None), "runtime_db", None), getattr(agent, "conversation_store", None),
+        settle_run, run_id=run_id, task_id=str(getattr(params, "task_id", "") or run_id),
+    ):
+        return
+    settle_run()
+    if waits_for_input:
         from ..conversation.input_dependencies import input_dependency_access
         from ..conversation.task_run_closeout import settle_retired_input_run
 

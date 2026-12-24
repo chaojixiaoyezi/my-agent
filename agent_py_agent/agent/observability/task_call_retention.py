@@ -1744,7 +1744,7 @@ def _read_round_rows(owner, db, row, *, after=0, limit=None, parts=None):
                 raise ValueError('TASK_PACK_ROUNDS_MISSING')
             chunks = db.execute(
                 'SELECT * FROM rounds WHERE task_id=? AND generation=? AND last_seq>? AND pos<? '
-                'ORDER BY last_seq,pos',
+                'ORDER BY pos',  # 轮次只往后追加，位置和序号同序；顺主键边读边交，不用再排
                 (task_id, generation, after, part['stamp'][2]),
             )
             blocks = (_round_chunk(owner, chunk, task_id, generation, part is not ref) for chunk in chunks)

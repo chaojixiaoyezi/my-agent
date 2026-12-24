@@ -218,12 +218,6 @@ TOOL_OPERATION_EQUIVALENT_INDEX_SQL = (
 )
 
 
-_AGENT_RUNS_ACTIVE_TREE_INDEX_SQL = (
-    "CREATE INDEX IF NOT EXISTS idx_agent_runs_active_tree ON agent_runs(task_run_id, current_attempt_id) "
-    "WHERE status IN ('', 'created')"
-)
-
-
 # 投递排期的定位行：网关自己的投递在 gateway_state.sqlite3，个人主动投递在本人 runtime.db，两处同一份建表语句。
 CH_DELIVERY_SQL = (
     """CREATE TABLE IF NOT EXISTS ch_delivery_pending (
@@ -319,7 +313,6 @@ _BASE_RUNTIME_SQL = (
     "CREATE TABLE IF NOT EXISTS thread_stop_fences ("
     "attempt_id TEXT PRIMARY KEY REFERENCES agent_attempts(attempt_id) ON DELETE CASCADE, "
     "thread_id TEXT NOT NULL, stop_id TEXT NOT NULL)",
-    _AGENT_RUNS_ACTIVE_TREE_INDEX_SQL,
     """
     CREATE TABLE IF NOT EXISTS delegations (
         delegation_id TEXT PRIMARY KEY,
@@ -376,8 +369,6 @@ _BASE_RUNTIME_SQL = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_runtime_events_attempt ON runtime_events(attempt_id, created_at)",
-    # 恢复页、消费与重复事实按类型和精确执行身份查找，不反复扫描全历史；只按类型翻页的几种事件都很少，取出来再按序号排。
-    "CREATE INDEX IF NOT EXISTS idx_runtime_events_type_identity ON runtime_events(event_type, agent_run_id, attempt_id, seq)",
     # 单个 AgentRun 的最近事件窗口按 agent_run_id 定位后沿 seq 倒序取，不再整表扫描；存量库随结构摘要变化补建。
     "CREATE INDEX IF NOT EXISTS idx_runtime_events_agent_run_seq ON runtime_events(agent_run_id, seq)",
     # ---------------------------------------------------------------- R2（G/H 节）
@@ -775,7 +766,7 @@ _BASE_RUNTIME_SQL = (
         started_at REAL,
         ended_at REAL,
         partial INTEGER NOT NULL
-    )
+    ) WITHOUT ROWID
     """,
     "CREATE INDEX IF NOT EXISTS idx_telemetry_partial_tasks ON telemetry_task_calls(task_id) WHERE partial=1",
     "CREATE INDEX IF NOT EXISTS idx_telemetry_task_order ON telemetry_task_calls(started_at, task_id)",
@@ -796,9 +787,8 @@ _BASE_RUNTIME_SQL = (
         updated_at INTEGER NOT NULL,
         packed_at REAL NOT NULL,
         PRIMARY KEY(task_id, generation, pos)
-    )
+    ) WITHOUT ROWID
     """,
-    "CREATE INDEX IF NOT EXISTS idx_telemetry_round_page ON telemetry_rounds(task_id, generation, last_seq)",
     "CREATE INDEX IF NOT EXISTS idx_telemetry_round_segment ON telemetry_rounds(segment, task_id)",
     """
     CREATE TABLE IF NOT EXISTS telemetry_legacy (
@@ -1203,9 +1193,9 @@ _RUNTIME_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
 # LLM: 每问一句，事件、执行、用量这几张表都要写好几次，多一个索引就每次多改一页。这些索引的列是别的索引或唯一约束的开头几列
 #   （用量表那三个只服务后台列表的筛选，沿时间索引过滤就够），查得到同样的行。1208 打开时会照自己的定义补建。
 _RETIRED_INDEX_NAMES = (
-    "idx_agent_attempts_run", "idx_agent_runs_parent", "idx_runtime_events_type", "idx_runtime_events_type_seq",
-    "idx_task_runs_closed_at", "idx_telemetry_task_owner", "idx_telemetry_task_status", "idx_telemetry_task_trigger",
-    "idx_tool_operations_run",
+    "idx_agent_attempts_run", "idx_agent_runs_active_tree", "idx_agent_runs_parent", "idx_runtime_events_type",
+    "idx_runtime_events_type_identity", "idx_runtime_events_type_seq", "idx_task_runs_closed_at",
+    "idx_telemetry_task_owner", "idx_telemetry_task_status", "idx_telemetry_task_trigger", "idx_tool_operations_run",
 )
 
 
@@ -1850,12 +1840,7 @@ class RuntimeSchemaMixin:
                 conn.rollback()
                 return False
             new_database = conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None
-            # 同名旧索引若已存在，继续由 SQLite 维护。存量库沿既有 current-run partial
-            # 索引做退役核验，无须同步扫描历史 agent_runs 补建此索引。
-            schema_sql = _BASE_RUNTIME_SQL if new_database else tuple(
-                statement for statement in _BASE_RUNTIME_SQL if statement != _AGENT_RUNS_ACTIVE_TREE_INDEX_SQL
-            )
-            self._execute_runtime_schema(conn, schema_sql)
+            self._execute_runtime_schema(conn, _BASE_RUNTIME_SQL)
             self._apply_runtime_migrations(conn)
             # 存量库只在明确维护窗口扫旧历史，新建空库可在原事务内直接建索引。
             if new_database:

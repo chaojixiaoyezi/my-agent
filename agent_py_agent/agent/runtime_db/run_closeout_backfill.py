@@ -28,6 +28,7 @@ from typing import Any
 
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
 from ..common.owner_write_errors import ToolWriteContextUnavailable
+from .current_obligations import _RUN_OPEN
 from .operations import AGENT_RUN_TERMINAL_STATUSES, ATTEMPT_STATUS_RECOVERED
 from .repository import _QUIESCENT_ATTEMPT_STATUSES, RuntimeRepository
 
@@ -84,12 +85,13 @@ def _backfill_target_status(runtime_status: str, runtime_reason: str, runtime_so
 #   不在这里排除，交给逐条分类（unknown 在静止集之外，会被 attempt_not_quiescent 跳过）。
 # 函数用途: 列出可能悬挂的 run 行，供逐条分类。
 def _scan_candidates(conn: Any, *, cutoff: float) -> list[Any]:
+    still_open = _RUN_OPEN.replace("status", "r.status")
     return conn.execute(
-        """
+        f"""
         SELECT r.agent_run_id, r.run_id, r.status AS run_status, r.task_run_id,
                r.current_attempt_id, a.status AS attempt_status, a.ended_at AS attempt_ended_at
         FROM agent_runs r JOIN agent_attempts a ON a.attempt_id = r.current_attempt_id
-        WHERE r.status IN ('', 'created') AND a.ended_at > 0 AND a.ended_at <= ?
+        WHERE {still_open} AND r.status IN ('', 'created') AND a.ended_at > 0 AND a.ended_at <= ?
         ORDER BY a.ended_at
         """,
         (cutoff,),

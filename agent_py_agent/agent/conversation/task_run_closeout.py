@@ -3,6 +3,8 @@
 # 模块用途: 结束有证据的执行账，不把输入取消或本次执行结束变成长久TaskLink终态；callback和原完成边共同防race。
 from __future__ import annotations
 
+import sqlite3
+from collections.abc import Callable
 from typing import Any
 
 from ..runtime_db.operations import AGENT_RUN_TERMINAL_STATUSES
@@ -16,9 +18,10 @@ from .task_state import conversation_task_link_is_terminal
 # Only a real absence counts: missing store, empty task id, an unreadable link (DataCorruptionError) or a non-terminal link keep
 # it open. Unknown attempts still block via the repository's tree rule. Side effect: may write task_run.closed.
 # 函数用途: 在代理执行收口或显式恢复之后核对会话任务状态，并幂等关闭整棵任务执行总账；没有会话任务的请求在代理树结束后同样关闭。
-def settle_terminal_task_run(repo: Any, store: Any, *, run_id: str = "", task_id: str = "", _task_guard_held: bool = False) -> None:
+def settle_terminal_task_run(repo: Any, store: Any, *, run_id: str = "", task_id: str = "", _task_guard_held: bool = False,
+                             _held_guard: tuple[str, Any] | None = None) -> str:
     if repo is None or store is None:
-        return
+        return "proof_unavailable"
     run_id = str(run_id or "").strip()
     task_id = str(task_id or "").strip()
     try:
@@ -38,18 +41,42 @@ def settle_terminal_task_run(repo: Any, store: Any, *, run_id: str = "", task_id
                         row = roots[0]
                         break
         if row is None or str(row["status"] or "") not in AGENT_RUN_TERMINAL_STATUSES:
-            return
+            return "run_not_terminal"
         task_run_id = str(row["task_run_id"] or "").strip()
         task_run = repo.get_task_run(task_run_id)
         if task_run is None:
-            return
-        reconcile_task_run_closeout(repo, store, task_run_id=task_run_id, apply=True, _task_guard_held=_task_guard_held)
+            return "no_such_task_run"
+        outcome = reconcile_task_run_closeout(repo, store, task_run_id=task_run_id, apply=True,
+                                              _task_guard_held=_task_guard_held, _held_guard=_held_guard)
+        return str(outcome["reason_code"])
     except Exception:  # noqa: BLE001 审计投影失败不反噬已完成的用户任务
-        return
+        return "proof_read_failed"
+
+
+_OTHER_TASK_GUARD = "other_task_guard_required"
+
+
+# LLM: 一轮正常结束要记两笔账：本轮运行、整棵任务。挨着分开写时，后一笔把前一笔刚改过的事件页全部再写一遍。
+#   先拿任务换代锁再开写事务，次序与别处一致；两笔各立自己的保存点，一笔失败只撤自己的。
+# 函数用途: 把本轮运行的收口和整棵任务的收口写成一次提交。返回 False 表示没有写成，调用方照旧分两笔写（两笔都以第一次为准）。
+def settle_run_and_task_together(
+    repo: Any, store: Any, settle_run: Callable[[], None], *, run_id: str, task_id: str,
+) -> bool:
+    if repo is None or store is None or not task_id:
+        return False
+    try:
+        with store.tasks.transition_guard(task_id) as transition, repo.transaction():
+            settle_run()
+            reason = settle_terminal_task_run(repo, store, run_id=run_id, task_id=task_id,
+                                              _held_guard=(task_id, transition))
+    except (OSError, sqlite3.Error, RuntimeError, ValueError):  # keep: 合成一笔没写成，调用方按原来的两笔重写，不丢账
+        return False
+    return reason != _OTHER_TASK_GUARD
 
 
 def reconcile_task_run_closeout(repo, store, *, task_run_id: str, apply: bool = False,
-                               commit_transition=None, empty_reference_guard=None, _task_guard_held: bool = False) -> dict[str, object]:
+                               commit_transition=None, empty_reference_guard=None, _task_guard_held: bool = False,
+                               _held_guard: tuple[str, Any] | None = None) -> dict[str, object]:
     """精确执行账预览/收口；读取失败保留保护，写入在任务锁内复核。"""
     result = {"task_run_id": task_run_id, "task_id": "", "decision": "protected",
               "reason_code": "proof_unavailable", "applied": False, "effect_outcome": "not_started"}
@@ -113,6 +140,14 @@ def reconcile_task_run_closeout(repo, store, *, task_run_id: str, apply: bool = 
             return {**result, "reason_code": "no_such_task_run"}
         if _task_guard_held:
             return assess()
+        if _held_guard is not None:
+            held_task_id, transition = _held_guard
+            if held_task_id != str(row["task_id"] or ""):
+                return {**result, "reason_code": _OTHER_TASK_GUARD}
+            outcome = assess()
+            if outcome["applied"]:
+                transition.finished()
+            return outcome
         with store.tasks.transition_guard(str(row["task_id"] or "")) as transition:
             outcome = assess()
             if outcome["applied"]:

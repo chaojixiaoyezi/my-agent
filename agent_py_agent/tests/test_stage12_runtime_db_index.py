@@ -187,7 +187,7 @@ def test_existing_runtime_opens_without_active_tree_index_build(tmp_path, monkey
         ).fetchone()[0]
         assert (current_fingerprint != before) is older_catalog
         names = {row[1] for row in conn.execute("PRAGMA index_list(agent_runs)")}
-        assert ("idx_agent_runs_active_tree" in names) is not older_catalog
+        assert "idx_agent_runs_active_tree" not in names
         assert conn.execute("SELECT 1 FROM sqlite_schema WHERE name='thread_stop_fences'").fetchone()
         active_query = (
             "SELECT agent_run_id FROM agent_runs INDEXED BY idx_agent_runs_current_run "

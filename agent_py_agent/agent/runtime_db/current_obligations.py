@@ -21,7 +21,16 @@ _WAKE_OPEN = "status IS NOT 'consumed' AND status IS NOT 'cancelled' AND status 
 NEVER_STARTED = "never_started_parent_ended"
 
 # 声明由RuntimeSchemaMixin统一安装并进入原schema指纹；读侧INDEXED BY缺失时只能未知保留。
+# LLM: 这四种事件每问一句都写，查它们的语句都带着运行号，走 agent_run_seq 就够；按类型翻找的都是少见的事件。只给少见的建类型索引，
+#   每次开跑和收口就少改几页。查少见事件的语句必须原样带上这一段，SQLite 才会用这个只管一部分行的索引。
+# 函数用途: 给出“不是每问都写的那四种事件”这一段条件，建索引和查询用同一句。
+def rare_event(alias: str = "") -> str:
+    return f"{alias}event_type NOT IN ('agent_run.completed','agent_run.created','task.created','task_run.closed')"
+
+
 CURRENT_OBLIGATION_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_runtime_events_rare_type ON runtime_events(event_type, agent_run_id, attempt_id, seq) "
+    f"WHERE {rare_event()}",
     f'CREATE INDEX IF NOT EXISTS idx_task_runs_current_task ON task_runs(task_id,task_run_id) WHERE {_RUN_OPEN}',
     f'CREATE INDEX IF NOT EXISTS idx_agent_runs_current_run ON agent_runs(run_id,task_run_id) WHERE {_RUN_OPEN}',
     f'CREATE INDEX IF NOT EXISTS idx_wake_queue_current_task ON wake_queue(root_task_id) WHERE {_WAKE_OPEN}',

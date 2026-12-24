@@ -98,6 +98,7 @@ from .current_obligations import (
     ChildBinding,
     has_orphan_obligations,
     quiet_child_status,
+    rare_event,
 )
 from .delivery_operations import RuntimeDeliveryMixin, conn_row_to_event
 from .executor_liveness import executor_exit_reason
@@ -1733,7 +1734,7 @@ class RuntimeRepository(
                       "at.status AS attempt_status, {time} AS started_at, at.metadata_json ")
         unsettled = (" AND (at.status='unknown' OR NOT EXISTS (SELECT 1 FROM runtime_events ev "
                      "WHERE ev.agent_run_id=ar.agent_run_id AND ev.attempt_id=COALESCE(ar.current_attempt_id,'') "
-                     "AND ev.event_type='agent_run.operational_settlement')) ")
+                     f"AND ev.event_type='agent_run.operational_settlement' AND {rare_event('ev.')})) ")
         page_limit = int(limit) + 1 if limit else -1
         rows = conn.execute(
             projection.format(time="at.started_at") +
@@ -1780,7 +1781,8 @@ class RuntimeRepository(
                         "WHERE ar.agent_run_id=? AND (at.status='unknown' OR NOT EXISTS "
                         "(SELECT 1 FROM runtime_events ev WHERE ev.agent_run_id=ar.agent_run_id "
                         "AND ev.attempt_id=COALESCE(ar.current_attempt_id,'') "
-                        "AND ev.event_type='agent_run.operational_settlement'))", (candidate["agent_run_id"],),
+                        f"AND ev.event_type='agent_run.operational_settlement' AND {rare_event('ev.')}))",
+                        (candidate["agent_run_id"],),
                     ).fetchone()
                     if row is None or dict(row) != dict(candidate):
                         continue
@@ -2381,7 +2383,7 @@ class RuntimeRepository(
             "OR json_type(d.payload_json,'$.handoff_ref') IS NULL) ORDER BY d.rowid DESC LIMIT 1) AS delivered_event_id "
             "FROM runtime_events e JOIN agent_runs ar ON ar.agent_run_id=e.agent_run_id "
             "JOIN task_runs tr ON tr.task_run_id=ar.task_run_id JOIN tasks t ON t.task_id=tr.task_id "
-            "WHERE e.event_type='attempt_recovered' "
+            f"WHERE e.event_type='attempt_recovered' AND {rare_event('e.')} "
             "AND json_extract(e.payload_json,'$.operator')='foreground-user-turn' AND " + where + " ORDER BY e.rowid", values,
         ).fetchall()
 
@@ -3467,8 +3469,8 @@ class RuntimeRepository(
         """只从非终态运行/尝试部分索引点查仍未结清的 run_id；不扫描已终态历史行。"""
         sql = (
             "SELECT DISTINCT run_id FROM ("
-            "SELECT run_id FROM agent_runs "
-            "WHERE status IN ('', 'created') AND run_id != '' AND current_attempt_id != '' "
+            "SELECT run_id FROM agent_runs INDEXED BY idx_agent_runs_current_run "
+            f"WHERE {_RUN_OPEN} AND status IN ('', 'created') AND run_id != '' AND current_attempt_id != '' "
             "UNION "
             "SELECT r.run_id FROM agent_attempts a JOIN agent_runs r ON r.agent_run_id = a.agent_run_id "
             "WHERE a.status IN ('created', ?, 'running') AND r.run_id != ''"
@@ -4111,8 +4113,15 @@ class RuntimeRepository(
                 (event_id, "agent_run.completed", attempt_id, agent_run_id, task_run_id,
                  json.dumps(payload or {}, ensure_ascii=False), now),
             )
-        note_orphan_change(self.db_path.parent)
+        self._note_orphan_change_after_commit()
         return {"settled": True, "event_id": event_id, "attempt_id": attempt_id}
+
+    def _note_orphan_change_after_commit(self) -> None:
+        """并在别人的写事务里时，等最外层提交后再叫醒巡检；早叫会读到旧状态。"""
+        from ..user_space import kept_files
+
+        home = self.db_path.parent
+        kept_files.after_commit(home, lambda: note_orphan_change(home), scope="user")
 
     def runner_closeout_evidence_revision(
         self, *, agent_run_id: str, kind: str, ref: str, file_revision: tuple[int, ...],
@@ -5006,7 +5015,8 @@ class RuntimeRepository(
         with self._runtime_connection() as conn:
             rows = conn.execute(
                 "SELECT seq, payload_json, created_at FROM runtime_events "
-                "WHERE event_type = 'plugin_gate.decided' AND json_extract(payload_json, '$.plugin_id') = ? "
+                f"WHERE event_type = 'plugin_gate.decided' AND {rare_event()} "
+                "AND json_extract(payload_json, '$.plugin_id') = ? "
                 "ORDER BY seq DESC LIMIT ?",
                 (str(plugin_id), max(1, int(limit))),
             ).fetchall()
@@ -5018,7 +5028,7 @@ class RuntimeRepository(
     def plugin_gate_unavailable_count(self, plugin_id: str) -> int:
         with self._runtime_connection() as conn:
             row = conn.execute(
-                "SELECT count(*) FROM runtime_events WHERE event_type = 'plugin_gate.decided' "
+                f"SELECT count(*) FROM runtime_events WHERE event_type = 'plugin_gate.decided' AND {rare_event()} "
                 "AND json_extract(payload_json, '$.plugin_id') = ? "
                 "AND json_extract(payload_json, '$.final_status') = ?",
                 (str(plugin_id), PLUGIN_GATE_APPROVAL_UNAVAILABLE),
@@ -5035,15 +5045,15 @@ class RuntimeRepository(
         with self.transaction() as conn:
             saved = conn.execute("SELECT value FROM metadata WHERE key = ?", (key,)).fetchone()
             cursor = int(saved["value"]) if saved is not None else 0
-            query = """
+            query = f"""
                 SELECT e.* FROM runtime_events e
-                WHERE e.event_type = ? AND e.seq > ?
+                WHERE e.event_type = ? AND {rare_event('e.')} AND e.seq > ?
                   AND NOT EXISTS (
-                    SELECT 1 FROM runtime_events c WHERE c.event_type = ?
+                    SELECT 1 FROM runtime_events c WHERE c.event_type = ? AND {rare_event('c.')}
                     AND c.agent_run_id = e.agent_run_id AND c.attempt_id = e.attempt_id
                   )
                   AND NOT EXISTS (
-                    SELECT 1 FROM runtime_events n WHERE n.event_type = e.event_type
+                    SELECT 1 FROM runtime_events n WHERE n.event_type = e.event_type AND {rare_event('n.')}
                     AND n.agent_run_id = e.agent_run_id AND n.attempt_id = e.attempt_id
                     AND n.seq > e.seq
                   )

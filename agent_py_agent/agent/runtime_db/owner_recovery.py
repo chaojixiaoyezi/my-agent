@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .child_recovery import CHILD_RECOVERY_TARGET, ROOT_RECOVERY_TARGET
+from .current_obligations import rare_event
 from .operation_reconciliation_authority import (
     _ISOLATED_TASK_SQL,
     _PENDING_OPERATION_SQL,
@@ -332,7 +333,8 @@ def _append_batch_event(
 # 函数用途: 读取已完成的同一 owner 恢复批次，支持重复确认幂等返回。
 def _completed_outcome(conn: Any, request: OwnerRecoveryRequest) -> dict[str, Any] | None:
     rows = conn.execute(
-        "SELECT payload_json FROM runtime_events WHERE event_type=? AND payload_json LIKE ? ORDER BY seq DESC LIMIT 8",
+        f"SELECT payload_json FROM runtime_events WHERE event_type=? AND {rare_event()} AND payload_json LIKE ? "
+        "ORDER BY seq DESC LIMIT 8",
         (_BATCH_EVENT_TYPE, f'%"confirmation_code": "{request.confirmation_code}"%'),
     ).fetchall()
     for row in rows:
