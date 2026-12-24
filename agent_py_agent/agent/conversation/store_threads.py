@@ -544,6 +544,11 @@ def _read_thread_record_report(
                 _drop_thread_overlay(path)
                 _drop_cached_thread(path)
                 return None, None
+            except OSError as exc:
+                report = runtime_error_report(exc, context="conversation.thread.read")
+                report["thread_id"] = actual_thread_id
+                report["path"] = key
+                return None, report
             overlay = _THREAD_OVERLAYS.get(path_key)
             if overlay is not None and overlay.base_revision != st.revision:
                 _THREAD_OVERLAYS.pop(path_key, None)
@@ -565,7 +570,13 @@ def _read_thread_record_report(
                             hit = cached.thread
                 if hit is not None:
                     return (_clone_cached_thread(hit) if clone else hit), None
-        found = kept_files.read_with_stat(path)
+        try:
+            found = kept_files.read_with_stat(path)
+        except OSError as exc:
+            report = runtime_error_report(exc, context="conversation.thread.read")
+            report["thread_id"] = actual_thread_id
+            report["path"] = key
+            return None, report
         if found is None:
             _drop_thread_overlay(path)
             _drop_cached_thread(path)
