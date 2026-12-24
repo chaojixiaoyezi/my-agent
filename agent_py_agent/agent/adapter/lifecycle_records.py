@@ -43,7 +43,7 @@ def adapter_lifecycle_records(spool_root: Path, *, allowed_owners: frozenset[str
                               limit: int = 20, cursor: str = '') -> dict:
     """每页至多核读100条/8MiB/25ms；稀疏授权页也推进位置，不建立任何目录或锁。"""
     from ..user_space import kept_files
-    from .ingress_index import refresh_gateway_kept_db_identity
+    from .ingress_index import KeptIngressIndex, refresh_gateway_kept_db_identity
 
     deadline = monotonic() + 0.025
     root = Path(spool_root)
@@ -109,7 +109,9 @@ def adapter_lifecycle_records(spool_root: Path, *, allowed_owners: frozenset[str
                     ' ORDER BY ingress_id LIMIT ?',
                     (*args, limit + 1),
                 ).fetchall()
-                incomplete = False
+                incomplete = not KeptIngressIndex.current_coverage(db) or db.execute(
+                    "SELECT 1 FROM gw_ingress_meta WHERE key GLOB 'unindexed:*' LIMIT 1"
+                ).fetchone() is not None
                 for key, projected_owner in rows[:limit]:
                     if monotonic() >= deadline or budget['bytes'] <= 0:
                         stopped = True
