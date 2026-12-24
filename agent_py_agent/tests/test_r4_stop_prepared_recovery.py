@@ -20,6 +20,7 @@ from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_fil
 from agent_py_agent.agent.gateway_parts.queue_service import claim_request
 from agent_py_agent.agent.gateway_parts.request_binding import GatewayTaskBindingWriter
 from agent_py_agent.agent.runtime_db.operations import RuntimeStopFenced
+from agent_py_agent.tests.kept_helpers import drop_kept, kept_bytes, kept_mtime_ns, put_kept
 from agent_py_agent.tests.test_r3_stop_runner_proofs import (
     _hold_pending_write,
     _track_inventory_reads,
@@ -132,7 +133,7 @@ def test_prepared_stop_recovers_its_original_attempt_after_single_write_failure(
             assert _obligations(gateway) == ([] if window == "after_prepared" else [operation_id])
             assert cancelled.is_set() == already_delivered and bool(read_json_file(claim.path).get("cancel_requested")) == already_delivered
             later = _queued(gateway, thread, "later")
-            later_bytes = later.read_bytes()
+            later_bytes = kept_bytes(later)
             sidecar = paths.root / "stop_obligations" / (operation_id + ".json")
             monkeypatch.setattr(stop_convergence, "_INDEXES", {})
             if discovery in {"get", "retention", "legacy_without_file_fence"}:
@@ -146,7 +147,7 @@ def test_prepared_stop_recovers_its_original_attempt_after_single_write_failure(
                 receipt["stop_manifest"].pop("stop_started_at", None)
                 receipt["stop_manifest"].pop("stop_request_generations", None)
                 write_json_file_atomic(receipt_path, receipt)
-            before = receipt_path.read_bytes()
+            before = kept_bytes(receipt_path)
             if discovery == "retention":
                 summary = operations.prune_terminal_control_operations(paths, now=time.time(), retention_days=1, max_ms=1000)
                 assert summary["kept_nonterminal"] == 1 and sidecar.exists()
@@ -154,7 +155,7 @@ def test_prepared_stop_recovers_its_original_attempt_after_single_write_failure(
                 assert stop_convergence.due_stop_obligations(paths)[0] == [operation_id]
             code, projected = _request(gateway, "GET", f"/control-status/{operation_id}")
             assert code == 200 and projected["control_state"] == expected_state, projected
-            assert receipt_path.read_bytes() == before and sidecar.exists()
+            assert kept_bytes(receipt_path) == before and sidecar.exists()
             if discovery in {"get", "retention", "legacy_without_file_fence"}:
                 assert read_json_file(sidecar)["noted_at"] == receipt["updated_at"]
             assert cancelled.is_set() == already_delivered and bool(read_json_file(claim.path).get("cancel_requested")) == already_delivered
@@ -164,11 +165,11 @@ def test_prepared_stop_recovers_its_original_attempt_after_single_write_failure(
                 code, projected = _request(gateway, "GET", f"/control-status/{operation_id}")
                 assert code == 200 and projected["control_state"] == "physical_exit_unconfirmed"
                 assert not all(projected["details"]["convergence"]["proofs"].values())
-                assert receipt_path.read_bytes() == before and cancelled.is_set() == already_delivered
+                assert kept_bytes(receipt_path) == before and cancelled.is_set() == already_delivered
             if discovery == "expired_missing":
                 # 原执行仍在内存中；规范记录暂时缺失时无法核对 transport，更不能凭同名中断它。
-                suspended = paths.root / "original-claim.held"
-                claim.path.rename(suspended)
+                suspended_claim_bytes = kept_bytes(claim.path)
+                drop_kept(claim.path)
                 lane_time = time.time()
                 monkeypatch.setattr(stop_convergence, "time", SimpleNamespace(time=lambda: lane_time, monotonic=time.monotonic))
                 for _ in range(stop_convergence._STOP_OBLIGATION_FAILURE_LIMIT_COUNT + 1):
@@ -183,16 +184,16 @@ def test_prepared_stop_recovers_its_original_attempt_after_single_write_failure(
                 assert uncertainty["proofs"] == dict.fromkeys(_ALL_PROVEN, False)
                 assert any(item["id"] == claim.request_id for item in uncertainty["pending"])
                 assert uncertain["stop_manifest"]["pending_first_delivery"] is True
-                before_retention = receipt_path.read_bytes(), sidecar.read_bytes()
-                retention_now = max(uncertain["updated_at"], receipt_path.stat().st_mtime) + 2 * 86400
+                before_retention = kept_bytes(receipt_path), sidecar.read_bytes()
+                retention_now = max(uncertain["updated_at"], kept_mtime_ns(receipt_path) / 1e9) + 2 * 86400
                 retained = operations.prune_terminal_control_operations(paths, now=retention_now, retention_days=1, max_ms=1000)
                 assert retained["kept_referenced"] == 1 and retained["removed"] == 0
-                assert (receipt_path.read_bytes(), sidecar.read_bytes()) == before_retention
-                assert not cancelled.is_set() and later.read_bytes() == later_bytes
-                suspended.rename(claim.path)
+                assert (kept_bytes(receipt_path), sidecar.read_bytes()) == before_retention
+                assert not cancelled.is_set() and kept_bytes(later) == later_bytes
+                put_kept(claim.path, suspended_claim_bytes)
                 # 保持同一进程的退避索引，无需重启、重新 POST 或 GET。
                 assert stop_convergence.due_stop_obligations(paths)[0] == [operation_id]
-            target_before = claim.path.read_bytes()
+            target_before = kept_bytes(claim.path)
             operations.drain_stop_obligations(agent, paths)
             driven = read_json_file(receipt_path)
             pending_state = "physical_exit_unconfirmed" if expired else "stop_convergence_pending"
@@ -200,17 +201,17 @@ def test_prepared_stop_recovers_its_original_attempt_after_single_write_failure(
             assert not driven["result"]["details"]["convergence"]["proofs"]["physical_exit"]
             assert cancelled.is_set() and read_json_file(claim.path)["cancel_requested"]
             if already_delivered:
-                assert claim.path.read_bytes() == target_before
+                assert kept_bytes(claim.path) == target_before
             assert driven["stop_manifest"]["candidates"] == receipt["stop_manifest"]["candidates"]
             assert driven["stop_manifest"]["acted"]["requests"] == [claim.request_id]
             assert read_json_file(claim.path)["execution_attempt_id"] == claim.execution_attempt_id
-            assert later.read_bytes() == later_bytes
+            assert kept_bytes(later) == later_bytes
             if expired:
                 # 第二次处理时原代已收到取消，即使仍存活也不得重发首次取消。
-                marked = claim.path.read_bytes()
+                marked = kept_bytes(claim.path)
                 code, repeated = _stop(gateway, "stop-single-eio")
                 assert code == 202 and repeated["operation_id"] == operation_id
-                assert repeated["control_state"] == "physical_exit_unconfirmed" and claim.path.read_bytes() == marked
+                assert repeated["control_state"] == "physical_exit_unconfirmed" and kept_bytes(claim.path) == marked
         finally:
             exit_allowed.set()
         future.result(5)
@@ -227,7 +228,7 @@ def test_prepared_stop_recovers_its_original_attempt_after_single_write_failure(
     code, completed = _request(gateway, "GET", f"/control-status/{operation_id}")
     assert code == 200 and completed["control_state"] == "completed", completed
     assert completed["details"]["convergence"]["proofs"] == _ALL_PROVEN
-    assert not _obligations(gateway) and later.read_bytes() == later_bytes
+    assert not _obligations(gateway) and kept_bytes(later) == later_bytes
 
 
 @pytest.mark.parametrize("manifest", [None, {"schema": "corrupt"}], ids=["plain_prepared", "bad_manifest"])
@@ -246,7 +247,7 @@ def test_unfrozen_or_corrupt_prepared_stop_cannot_authorize_recovery(gateway, mo
     write_json_file_atomic(receipt_path, row)
     monkeypatch.setattr(stop_convergence, "_INDEXES", {})
     later = _queued(gateway, thread, "untouched")
-    before = receipt_path.read_bytes(), later.read_bytes()
+    before = kept_bytes(receipt_path), kept_bytes(later)
 
     code, projected = _request(gateway, "GET", f"/control-status/{operation_id}")
     if manifest is None:
@@ -259,7 +260,7 @@ def test_unfrozen_or_corrupt_prepared_stop_cannot_authorize_recovery(gateway, mo
     operations.prune_terminal_control_operations(paths, now=time.time(), retention_days=1, max_ms=1000)
     assert _obligations(gateway) == []
     operations.drain_stop_obligations(agent, paths)
-    assert (receipt_path.read_bytes(), later.read_bytes()) == before
+    assert (kept_bytes(receipt_path), kept_bytes(later)) == before
 
 
 @pytest.mark.parametrize("legacy", [False, True], ids=["generation_witness", "legacy"])
@@ -318,11 +319,11 @@ def test_prepared_stop_preserves_same_request_id_successor(gateway, monkeypatch,
     else:
         successor = claim
         new = advance_runtime(successor)
-    before = successor.path.read_bytes()
+    before = kept_bytes(successor.path)
     code, _ = _request(gateway, "GET", f"/control-status/{operation_id}")
     assert code == 200 and _obligations(gateway) == [operation_id]
     operations.drain_stop_obligations(agent, paths)
-    assert successor.path.read_bytes() == before
+    assert kept_bytes(successor.path) == before
     if legacy:
         refused = read_json_file(original_path)
         assert refused["state"] != "completed"
@@ -340,11 +341,11 @@ def test_prepared_stop_preserves_same_request_id_successor(gateway, monkeypatch,
     with closing(sqlite3.connect(repo.db_path)) as conn:
         assert conn.execute("SELECT stop_id FROM thread_stop_fences WHERE attempt_id=?", (new["attempt_id"],)).fetchone() is None
 
-    successor_bytes = successor.path.read_bytes()
+    successor_bytes = kept_bytes(successor.path)
     final = _retention_after_deadline(gateway, operation_id)
     assert final["stop_manifest"]["fence_errors"]["request_delivery"] in {
         "original_generation_changed", "original_generation_unproven"}
-    assert successor.path.read_bytes() == successor_bytes
+    assert kept_bytes(successor.path) == successor_bytes
 
 
 def test_stop_draft_for_queued_request_protects_first_claim_and_late_runtime_binding(gateway, monkeypatch):
@@ -365,16 +366,16 @@ def test_stop_draft_for_queued_request_protects_first_claim_and_late_runtime_bin
         assert _stop(gateway, "queued-before-claim")[0] == 500
     operation_id, = saved
     receipt_path = _receipt_path(gateway, operation_id)
-    prepared = receipt_path.read_bytes()
+    prepared = kept_bytes(receipt_path)
     manifest = read_json_file(receipt_path)["stop_manifest"]
     assert manifest["stop_request_generations"] == {"first-claim": ["", 0, "", ""]}
     assert manifest["stop_attempts"] == [] and manifest["stop_requests"] == ["first-claim"]
     claim = claim_request(paths, source)
     assert claim and claim.lease_epoch == 1 and not read_json_file(claim.path).get("runtime_authority")
     repo, run = _bind_run(agent, claim, thread)
-    before = claim.path.read_bytes()
+    before = kept_bytes(claim.path)
     assert _request(gateway, "GET", f"/control-status/{operation_id}")[0] == 200
-    assert claim.path.read_bytes() == before and receipt_path.read_bytes() == prepared
+    assert kept_bytes(claim.path) == before and kept_bytes(receipt_path) == prepared
     operations.drain_stop_obligations(agent, paths)
     stopped = read_json_file(claim.path)
     assert stopped["tool_stop_fence"] == operation_id and stopped["cancel_requested"]
@@ -415,11 +416,11 @@ def test_expired_runner_inventory_keeps_missing_stop_obligation_discoverable(gat
     monkeypatch.setattr(stop_convergence, "_INDEXES", {})
     monkeypatch.setattr(stop_convergence, "STOP_CONVERGENCE_DEADLINE_SECONDS", 0)
     reads = _track_inventory_reads(agent, monkeypatch)
-    before = path.read_bytes(), claim.path.read_bytes()
+    before = kept_bytes(path), kept_bytes(claim.path)
     assert stop_convergence.due_stop_obligations(paths)[0] == []
     code, projected = _request(gateway, "GET", f"/control-status/{operation_id}")
     assert code == 200 and projected["control_state"] == "physical_exit_unconfirmed"
-    assert (path.read_bytes(), claim.path.read_bytes()) == before and reads == []
+    assert (kept_bytes(path), kept_bytes(claim.path)) == before and reads == []
     assert sidecar.is_file() and stop_convergence.due_stop_obligations(paths)[0] == [operation_id]
     assert not read_json_file(claim.path).get("cancel_requested")
     operations.drain_stop_obligations(agent, paths)
@@ -445,7 +446,13 @@ def test_truncated_empty_freeze_recovers_without_stopping_later_input(gateway, m
             raise OSError(errno.EIO, "interrupted before executing receipt publication")
         return original_write(paths, receipt)
 
+    from agent_py_agent.agent.gateway_parts import request_active_index
+
+    def _unreadable_shards(inbox, shards, *, limit=None, include_pending=False, include_cold=False, stop_deadline=None):
+        return request_active_index.ActiveShardRead((), (), "STATUS_ACTIVE_INDEX_UNREADABLE")
+
     with monkeypatch.context() as fault:
+        fault.setattr(request_active_index, "read_active_shards", _unreadable_shards)
         fault.setattr(stop_convergence, "_STOP_MANIFEST_TARGET_LIMIT_RECORDS", 1)
         fault.setattr(operations, "_stop_receipt_write", interrupt_executing)
         assert _stop(gateway, "empty-truncated-stop")[0] == 500
@@ -466,7 +473,7 @@ def test_truncated_empty_freeze_recovers_without_stopping_later_input(gateway, m
             operations.GatewayControlOperationReceipt.from_dict({**prepared, "stop_manifest": forged})
 
     later = _ask(gateway, "later-after-empty-stop")
-    preserved = {path: path.read_bytes() for path in [*others, later]}
+    preserved = {path: kept_bytes(path) for path in [*others, later]}
     code, replay = _stop(gateway, "empty-truncated-stop")
     assert code == 202 and replay["operation_id"] == operation_id
     assert replay["control_state"] == "physical_exit_unconfirmed"
@@ -478,4 +485,4 @@ def test_truncated_empty_freeze_recovers_without_stopping_later_input(gateway, m
     operations.drain_stop_obligations(agent, paths)
     assert not _obligations(gateway)
     assert read_json_file(receipt_path)["stop_manifest"]["candidates"] == original_scope["candidates"]
-    assert all(path.read_bytes() == before for path, before in preserved.items())
+    assert all(kept_bytes(path) == before for path, before in preserved.items())
