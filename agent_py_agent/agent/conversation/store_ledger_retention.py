@@ -163,7 +163,7 @@ class _LedgerPass:
             if st.st_size > STORAGE_LANE_SLICE_BYTES:
                 raise _Keep("oversize")
             if self.budget is not None:
-                if self.budget.remaining_ms() <= 0 or self.result["bytes"] + st.st_size > self.budget.max_bytes:
+                if (self.result["items"] > 1 and self.budget.remaining_ms() <= 0) or self.result["bytes"] + st.st_size > self.budget.max_bytes:
                     raise _SliceEnd
             body = kept_files.peek(ref.root, lambda conn: conn.execute(
                 "SELECT body FROM kept_files WHERE family=? AND key=? AND revision=?",
@@ -184,7 +184,7 @@ class _LedgerPass:
         if info.st_size > STORAGE_LANE_SLICE_BYTES:
             raise _Keep("oversize")
         if self.budget is not None:
-            if self.budget.remaining_ms() <= 0 or self.result["bytes"] + info.st_size > self.budget.max_bytes:
+            if (self.result["items"] > 1 and self.budget.remaining_ms() <= 0) or self.result["bytes"] + info.st_size > self.budget.max_bytes:
                 raise _SliceEnd
         report = read_json_object_report(path, context=context)
         self.result["bytes"] += info.st_size
