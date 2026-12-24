@@ -5211,11 +5211,16 @@ def _thread_inbound_marker(scheduler, thread_id: str) -> str | None:
 
 def _background_thread_deleted(scheduler, thread_id: str) -> bool:
     """只把规范线程文件确实缺失视为删除，损坏、权限错误和未发布继任线程仍走原诊断。"""
+    from ..agent.conversation.store_io import kept_dir_read_active
+    from ..agent.user_space import kept_files
+
     path_for = getattr(getattr(getattr(scheduler, "store", None), "storage", None), "thread_path", None)
     if not callable(path_for):
         return False
     path = path_for(thread_id)
     if not isinstance(path, Path):
+        return False
+    if kept_dir_read_active(path.parent) and kept_files.exists(path):
         return False
     try:
         path.lstat()
