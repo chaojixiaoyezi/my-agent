@@ -469,7 +469,7 @@ def claim_request(
                 try:
                     claimed_payload = _gateway_claim_payload(paths, report.payload, processing_path)
                     claimed_bytes = serialize_private_json_no_newline(claimed_payload, sort_keys=True).encode("utf-8")
-                    with kept_files.transaction(paths.root, scope="gateway", durable=False):
+                    with kept_files.transaction(paths.root, scope="gateway", durable=True):
                         kept_files.move(request_path, processing_path, data=claimed_bytes, durable=False)
                         inbox_released = release_gateway_inbox(paths, request_path.stem)
                     indexed = True

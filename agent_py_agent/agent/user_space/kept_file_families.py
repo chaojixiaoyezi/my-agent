@@ -36,22 +36,14 @@ def _is_input_receipt_pending(body: bytes, _conn: Any, _key: str) -> int:
     return 0 if payload.get("status") in {"delivered", "cancelled", "abandoned", "expired", "failed"} else 1
 
 
-def _is_terminal_request_pending(_body: bytes, conn: Any, key: str) -> int:
-    if conn is None:
+def _is_terminal_request_pending(_body: bytes, conn: Any, key: str, *, published_marker: Any = None) -> int:
+    # 写新一版规范终答须重新核对；只有发表了三份证据的收尾标记才可直接清待办。
+    if published_marker is None:
         return 1
-    row = conn.execute(
-        "SELECT body FROM kept_files WHERE family=? AND key=?",
-        ("gateway_terminal_complete", key),
-    ).fetchone()
-    if row is None:
-        return 1
-    try:
-        marker = json.loads(bytes(row[0]))
-    except (ValueError, TypeError, UnicodeDecodeError):  # keep: malformed marker leaves terminal pending
-        return 1
-    if not isinstance(marker, dict):
-        return 1
-    return 1 if marker.get("capability_closeout_pending", False) or marker.get("settlement_pending") else 0
+    from ..gateway_parts.recovery import _kept_terminal_marker_current
+
+    return int(not (_kept_terminal_marker_current(conn, key, published_marker)
+                    and published_marker["capability_closeout_pending"] is False))
 
 
 def _valid_dir_segment(part: str) -> bool:

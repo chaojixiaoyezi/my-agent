@@ -3394,6 +3394,8 @@ def _finish_claimed_gateway_request_impl(
 def _retain_and_publish_claimed_terminal(
     paths, processing_path, request_id, response, attempt_id, lease_epoch, publish, *, owner_epoch,
 ):
+    from sqlite3 import OperationalError
+
     with terminal_closeout_intent.terminal_closeout_attempt(paths, request_id, attempt_id) as acquired:
         if not acquired:
             return
@@ -3420,8 +3422,13 @@ def _retain_and_publish_claimed_terminal(
                 intent = terminal_closeout_intent.retain_terminal_closeout(paths, payload, response, owner_epoch=owner_epoch)
         except _TerminalCloseoutIntentConflict:
             raise
-        except (OSError, ValueError, DataCorruptionError) as error:
-            if isinstance(error, OSError) and payload is not None:
+        except terminal_closeout_intent.TerminalCloseoutContentConflict as error:
+            raise _TerminalCloseoutIntentConflict(str(error)) from error
+        except (OSError, OperationalError, ValueError, DataCorruptionError) as error:
+            deferred = terminal_closeout_intent.closeout_storage_deferred(error)
+            if isinstance(error, OperationalError) and not deferred:
+                raise
+            if deferred and payload is not None:
                 # 磁盘写不进：原结果由本进程保管，登记到期重试，空间恢复后由恢复车道补交。
                 terminal_closeout_due.note_deferred_terminal_closeout(paths, payload)
             raise _TerminalCloseoutIntentUnavailable(

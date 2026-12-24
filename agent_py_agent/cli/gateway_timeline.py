@@ -10,7 +10,18 @@ from pathlib import Path
 # LLM: 未给编号时只在done/failed里取最近修改的一条；不扫描归档或其它状态目录。
 # 函数用途: 选出最近结束的请求编号。
 def _latest_request_id(root: Path) -> str:
-    newest: tuple[float, str] | None = None
+    from ..agent.user_space import kept_files
+
+    newest: tuple[int, str] | None = None
+    with kept_files.readonly_probe_scope(root, scope="gateway") as open_db:
+        for state in ("done", "failed"):
+            family = kept_files.FAMILIES[f"gateway_request_{state}"]
+            if kept_files.is_family_marked(root, family):
+                row = open_db().execute(
+                    "SELECT mtime_ns,key FROM kept_files WHERE family=? ORDER BY mtime_ns DESC,key LIMIT 1",
+                    (family.name,)).fetchone()
+                if row is not None and (newest is None or row[0] > newest[0]):
+                    newest = (row[0], Path(row[1]).stem)
     for state in ("done", "failed"):
         try:
             entries = list((root / "requests" / state).glob("*.json"))
@@ -18,7 +29,7 @@ def _latest_request_id(root: Path) -> str:
             continue
         for entry in entries:
             try:
-                modified = entry.stat().st_mtime
+                modified = entry.stat().st_mtime_ns
             except OSError:
                 continue
             if newest is None or modified > newest[0]:

@@ -201,6 +201,7 @@ class GatewayJsonReadReport:
     # LLM: B5A：读取因暂时性故障失败（见 _transient_read_failure）时置位，稍后重读可能成功；load_error 照常给出。
     transient: bool = False
     source_error: Exception | None = field(default=None, compare=False, repr=False)
+    kept_stamp: tuple[int, int, int] | None = field(default=None, compare=False, repr=False)
 
 
 # LLM: Gateway 指纹包含 owner、会话、提示、任务及不可变媒体引用等执行选项，不含可变租约/状态/投影；以调用方文件名 ID 覆盖正文别名，修改须联查幂等入队。
@@ -528,16 +529,17 @@ def read_json_file_report(path: Path, *, context: str = "gateway.json.read", blo
         deadline = cleanup_deadline if deadline is None else min(deadline, cleanup_deadline)
     check_io_deadline(deadline)
     archive_budget = {} if deadline is None else {"deadline": deadline}
+    kept_stamp = None
     try:
         if _kept_files().active_ref(path) is not None:
-            kept = _kept_files()
-            try:
-                raw = kept.read(path)
-            except FileNotFoundError:  # absent: live kept record missing; fall through to sealed archive lookup
-                archived = lookup_gateway_receipt_bytes(path, no_repair=True, **archive_budget)
-                if archived is None:
+            found = _kept_files().read_with_stat(path)
+            if found is None:
+                raw = lookup_gateway_receipt_bytes(path, no_repair=True, **archive_budget)
+                if raw is None:
                     return GatewayJsonReadReport({})
-                raw = archived
+            else:
+                raw, info = found
+                kept_stamp = (info.st_size, info.st_mtime_ns, info.revision)
             payload = json.loads(raw)
         elif not path.exists():
             archived = lookup_gateway_receipt_bytes(path, no_repair=True, **archive_budget)
@@ -569,7 +571,7 @@ def read_json_file_report(path: Path, *, context: str = "gateway.json.read", blo
                                      transient=_transient_read_failure(exc), source_error=exc)
     check_io_deadline(deadline)
     if isinstance(payload, dict):
-        return GatewayJsonReadReport(payload)
+        return GatewayJsonReadReport(payload, kept_stamp=kept_stamp)
     return GatewayJsonReadReport(
         {},
         _gateway_json_load_error(
@@ -791,12 +793,30 @@ def _skip_write_is_safe(path: Path, read_version: os.stat_result | None) -> bool
 #   一致地上抛，不在此处吞掉。
 #   首先nonblocking/nofollow打开并核实FD普通文件，最多1MiB；超限或特殊文件拒写，不能以缺失降级覆盖未知header。
 # 函数用途: 有界读回路径上的 JSON 对象、是否"存在且可正常解析为对象"，以及磁盘原文。
+def read_bounded_kept_record(path, ref, limit: int, *, excess_reason: str):
+    """先看长度，仅点读同一代次；缺失与读到一半换代分开。"""
+    kept = _kept_files()
+    try:
+        info = kept.stat_file(path)
+    except FileNotFoundError:  # absent: optional record does not exist
+        return None
+    if info.st_size > limit:
+        raise ValueError(excess_reason)
+    with kept.read_connection(ref.root, scope=ref.family.scope) as conn:
+        row = conn.execute("SELECT body FROM kept_files WHERE family=? AND key=? AND revision=?",
+                           (ref.family.name, ref.key, info.revision)).fetchone()
+    if row is None:
+        raise ValueError("gateway JSON source changed during bounded read")
+    return bytes(row[0]), info
+
+
 def _read_json_dict_unlocked_report(
     path: Path, *, require_existing: bool = False,
 ) -> tuple[dict, bool, str, os.stat_result | None]:
     kept = _kept_files()
-    if kept.active_ref(path) is not None:
-        found = kept.read_with_stat(path)
+    if (ref := kept.active_ref(path)) is not None:
+        found = read_bounded_kept_record(path, ref, GATEWAY_RECORD_MAX_BYTES,
+                                         excess_reason="gateway JSON header exceeds bounded read limit")
         if found is None:
             if require_existing:
                 raise FileNotFoundError(path) from None
@@ -2598,11 +2618,8 @@ def write_gateway_request(paths: GatewayPaths, payload: dict) -> Path:
 
     request_id = str(payload["id"])
     target = paths.inbox / f"{request_id}.json"
-    kept = _kept_files()
-    tx_scope = kept.transaction(paths.root, scope="gateway", durable=True) if kept.is_enabled(paths.root, scope="gateway") else nullcontext()
-    with tx_scope:
-        with reserve_gateway_inbox(paths, payload, source="request"):
-            write_json_file_atomic(target, payload, sort_keys=True, durability="admission")
+    with reserve_gateway_inbox(paths, payload, source="request"):
+        write_json_file_atomic(target, payload, sort_keys=True, durability="admission")
     from ..observability.concurrency_metrics import gateway_request_enqueued
 
     gateway_request_enqueued()  # §6-A 进队计数(与 claimed 对比:排队饿死 vs 认领后卡首轮一眼可分)
@@ -2647,19 +2664,17 @@ def write_gateway_request_once(paths: GatewayPaths, payload: dict, *, commit_tra
         )
         return queue_gateway_input_locked(paths, receipt)
 
-    kept = _kept_files()
     with gateway_input_transition(paths, request_id):
-        tx_scope = kept.transaction(paths.root, scope="gateway", durable=True) if kept.is_enabled(paths.root, scope="gateway") else nullcontext()
-        with tx_scope:
-            window[0] = True
-            try:
-                receipt, created = commit() if commit_transition is None else commit_transition(commit)
-            finally:
-                window[0] = False
+        window[0] = True
+        try:
+            receipt, created = commit() if commit_transition is None else commit_transition(commit)
+        finally:
+            window[0] = False
+    kept = _kept_files()
     if created:
         from .request_event_hub import notify_committed
-        notify_committed(paths, request_id, "written", payload=payload)
-    kept = _kept_files()
+
+        kept.after_commit(paths.root, lambda: notify_committed(paths, request_id, "written", payload=payload))
     for folder in (paths.inbox, paths.processing, paths.done, paths.failed):
         candidate = folder / f"{request_id}.json"
         present = kept.exists(candidate) if kept.active_ref(candidate) is not None else candidate.is_file()
