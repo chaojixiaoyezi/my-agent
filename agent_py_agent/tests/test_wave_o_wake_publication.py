@@ -7,6 +7,15 @@ import pytest
 
 from agent_py_agent.agent.conversation import store_wake_publication as publication
 from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.agent.user_space import kept_files
+
+KEPT_VIEW = False
+
+
+@pytest.fixture(autouse=True)
+def _legacy_loose_wake_files():
+    with kept_files.writable_process_scope(False):
+        yield
 
 pytestmark = pytest.mark.parametrize(
     "owner_id",
