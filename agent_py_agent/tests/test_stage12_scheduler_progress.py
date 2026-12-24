@@ -751,6 +751,7 @@ def test_gateway_learning_repair_does_not_block_other_owner_and_keeps_wake(tmp_p
     )
     scheduler = LearningScheduler()
     scheduler.runtime = SimpleNamespace(agent=host)
+    scheduler.store = host.conversation_store
     supervisor = _BackgroundMainSupervisor.__new__(_BackgroundMainSupervisor)
     supervisor._base_agent = object()
     supervisor._learning_repair_future = None

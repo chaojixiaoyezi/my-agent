@@ -4,7 +4,7 @@ import json
 import sqlite3
 import time
 from contextlib import closing
-from dataclasses import asdict, dataclass, fields, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -395,6 +395,7 @@ class _PlainReport:
     durability_pending: bool = False
     transient: bool = False
     source_error: Exception | None = None
+    kept_stamp: tuple[int, int, int] | None = field(default=None, compare=False, repr=False)
 
 
 def test_slotted_report_matches_plain_and_real_consumer(tmp_path):
