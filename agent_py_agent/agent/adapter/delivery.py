@@ -3016,6 +3016,9 @@ def _ensure_kept_delivery_tables(spool_root, db_root, scope, pending_fam, sent_f
         with kept_files.transaction(db_root, scope=scope, durable=False) as conn:
             for stmt in _CH_DELIVERY_DDL:
                 conn.execute(stmt)
+    # 新用户的文件夹和库到这里才有：两类记录在这之后接手，下面才读得到它们的改动号。
+    kept_files.active_dir(spool_root / "pending")
+    kept_files.active_dir(spool_root / "sent")
 
     def source_token(conn):
         changes = dict(conn.execute("SELECT family,changes FROM kept_families WHERE family IN (?,?)",
@@ -3100,9 +3103,6 @@ def _resolve_kept_delivery_target(spool_root: Path | None, *, create: bool = Tru
                                                  reason="projection_incomplete", retryable=True)
         return None if spool_root.exists() else (db_root, scope, p_ref.family, s_ref.family, False)
     if p_marked and s_marked:
-        if kept_files.is_writable_process():
-            kept_files.active_dir(p_dir)
-            kept_files.active_dir(s_dir)
         _ensure_kept_delivery_tables(spool_root, db_root, scope, p_ref.family, s_ref.family)
         return db_root, scope, p_ref.family, s_ref.family, True
     if p_marked != s_marked:
@@ -3118,8 +3118,6 @@ def _resolve_kept_delivery_target(spool_root: Path | None, *, create: bool = Tru
         return None
     if not create and not p_marked and not s_marked and not spool_root.exists():
         return db_root, scope, p_ref.family, s_ref.family, False
-    kept_files.active_dir(p_dir)
-    kept_files.active_dir(s_dir)
     _ensure_kept_delivery_tables(spool_root, db_root, scope, p_ref.family, s_ref.family)
     return db_root, scope, p_ref.family, s_ref.family, True
 
