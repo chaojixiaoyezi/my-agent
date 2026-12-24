@@ -53,7 +53,8 @@ from ..common.nofollow_fs import (
     unlink_file_beneath,
     write_text_atomic_beneath,
 )
-from ..common.sharded_dir_routing import confirm_and_mark_legacy_flat_empty, ensure_routing_manifest
+from ..common.sharded_dir_routing import confirm_and_mark_legacy_flat_empty
+from ..common.sharded_dir_routing import ensure_routing_manifest as ensure_routing_manifest
 from ..settings.defaults import DEFAULT_RETENTION_SCAN_SLICE_ENTRIES
 from .body_chunks import (
     SelectedBodyRow,
@@ -75,7 +76,11 @@ from .short_body_ticket import (
     EXPORT_KEY,
     SHORT_BODY_CURSOR,
     ForegroundReadTicket,
+)
+from .short_body_ticket import (
     complete_preview as complete_preview,
+)
+from .short_body_ticket import (
     managed_body as managed_body,
 )
 
@@ -1085,8 +1090,8 @@ def _short_body_inventory_active(conn: sqlite3.Connection) -> bool:
 
 def _write_record_in_tx(store, conn, prepared: _PreparedRecord, *, ticket=None, witness=None) -> Path | None:
     """在同一 SQLite 事务内写入 records、ls_body/删除旧库正文、回导清单与 FTS，并返回待提交后清理的无引用旧摘要路径。"""
-    from .maintenance import _fts_managed_write_finish
     from . import short_body_inventory
+    from .maintenance import _fts_managed_write_finish
 
     with local_store_stage("local_store_record_sql_ms"):
         store._upsert_record_row(conn, prepared)
@@ -1245,7 +1250,7 @@ def _upsert_records_batch(store, records: Sequence[LocalRecordInput]) -> list[Lo
             locks.enter_context(record_lock.lock)
         _wait_for_local_shadow_fence(store.db_path)
         prepared_list: list[_PreparedRecord] = []
-        stale_digests: list[Path] = []
+        stale_digests: dict[Path, str] = {}
         with store._connection() as conn:
             if ticket:
                 ticket.check_local(store, conn)
@@ -1264,7 +1269,7 @@ def _upsert_records_batch(store, records: Sequence[LocalRecordInput]) -> list[Lo
                     )
                 stale = _write_record_in_tx(store, conn, prepared, ticket=ticket, witness=witness)
                 if stale is not None:
-                    stale_digests.append(stale)
+                    stale_digests[stale] = prepared.record_id
                 prepared_list.append(prepared)
                 event_entries.append((
                     "record_upserted",
@@ -1277,6 +1282,16 @@ def _upsert_records_batch(store, records: Sequence[LocalRecordInput]) -> list[Lo
                         "content_hash": prepared.content_hash,
                     },
                 ))
+            # 批末仍被引用的不入账。其他候选留给已有的独占维护按最终引用和字节处理，
+            # 共享写阶段不擦文件：另一位写者可能已选用同一份长正文，还没提交记录。
+            unreferenced = [
+                {"id": rid, "content_path": store._stored_path(path), "content_hash": path.stem}
+                for path, rid in stale_digests.items()
+                if conn.execute("SELECT 1 FROM records WHERE content_path=? LIMIT 1",
+                                (store._stored_path(path),)).fetchone() is None
+            ]
+            if unreferenced:
+                _derived_write_pending(conn, _derived_pending_files(conn) + unreferenced)
             store._record_events(conn, tuple(event_entries))
             with local_store_stage("local_store_commit_ms"):
                 conn.commit()
@@ -1287,8 +1302,6 @@ def _upsert_records_batch(store, records: Sequence[LocalRecordInput]) -> list[Lo
                         store._unlink_body(cleanup_path)
                     except OSError:  # keep: 记录已经提交；留下的旧副本在删除记录时按 ID 一并擦除（T8-04）
                         pass
-        for stale in stale_digests:
-            store._scrub_and_unlink_digest_body(stale)
         return [store._prepared_record_result(prepared) for prepared in prepared_list]
 
 
