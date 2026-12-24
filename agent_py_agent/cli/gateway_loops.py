@@ -4249,6 +4249,7 @@ class _GatewayStorageMigrationController:
         self._audit = OrderedDict()
         self._period_cache = None
         self._calendar = self._period_key() if self._budget else None
+        self._audit_day = self._period_cache[0] if self._budget else None
         self._rollover = False
         self._backlog = OrderedDict()
         self._retry = OrderedDict()
@@ -4497,7 +4498,9 @@ class _GatewayStorageMigrationController:
 
         now = time.monotonic()
         calendar = self._period_key()
-        if calendar != self._calendar:
+        # 按周归档时，同一周内跨日也要结束昨天的巡视冷却；归档凭据仍使用原周桶。
+        if calendar != self._calendar or self._period_cache[0] != self._audit_day:
+            self._audit_day = self._period_cache[0]
             self._calendar, self._rollover = calendar, True
             self._audit_at, self._audit_cursor = now, None
             self._audit_base_due = True
