@@ -72,8 +72,11 @@ def delegation_preference(agent: object, channel: str, actor_id: str, *, now: fl
 def delegation_preference_by_paths(
     home_paths: MyAgentHomePaths, timezone: str, channel: str, actor_id: str, *, now: float | None = None,
 ) -> dict:
+    from ..user_space import kept_files
+
     key = preference_key(channel, actor_id)
-    report = read_json_object_report(_preference_path(home_paths), context="settings.im_preferences.read")
+    with kept_files.readonly_probe_scope(home_paths.owner_home_dir, scope="user"):
+        report = read_json_object_report(_preference_path(home_paths), context="settings.im_preferences.read")
     if report.load_error is not None:
         raise DataCorruptionError("IM 偏好记录不可读")
     payload = _validated(report.payload or {}, str(home_paths.owner_id))

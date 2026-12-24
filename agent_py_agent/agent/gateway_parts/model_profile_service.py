@@ -75,19 +75,31 @@ def handle_client_models(handler, server) -> None:
             read_only = is_delegated_read_only()
             operation = str(body.get("operation") or "")
             list_snapshot = operation == "list"
-            config_host, thread = _scoped_model_host(server.agent, scope, list_snapshot=list_snapshot)
-            thread_id = thread.thread_id if thread is not None else ""
-            # 向量模型是全局设置；后台辅助模型统一用于记忆整理与技能自学习。
-            if operation in AUXILIARY_MODEL_OPERATIONS:
-                result = execute_auxiliary_model_operation(config_host, operation, body)
-            elif operation in EMBEDDING_OPERATIONS:
-                result = execute_embedding_operation(config_host, operation, body)
-            else:
-                result = scoped_model_operation(config_host, operation, body, thread_id, scope,
-                                                blocking=operation not in {"list", "select"},
-                                                list_snapshot=list_snapshot)
-            if list_snapshot:
-                result["model_execution"] = _model_execution_snapshot(server.agent, scope, config_host, thread_id)
+            from contextlib import ExitStack
+
+            from ..user_space import kept_files
+
+            with ExitStack() as probe_stack:
+                if read_only:
+                    owner = resolve_gateway_scope_owner(server.agent, scope)
+                    base_home = server.agent.home_paths
+                    owner_home = resolve_owner_home(base_home.root, owner).home_dir
+                    probe_stack.enter_context(kept_files.readonly_probe_scope(owner_home, scope="user"))
+                    if base_home.owner_home_dir != owner_home:
+                        probe_stack.enter_context(kept_files.readonly_probe_scope(base_home.owner_home_dir, scope="user"))
+                config_host, thread = _scoped_model_host(server.agent, scope, list_snapshot=list_snapshot)
+                thread_id = thread.thread_id if thread is not None else ""
+                # 向量模型是全局设置；后台辅助模型统一用于记忆整理与技能自学习。
+                if operation in AUXILIARY_MODEL_OPERATIONS:
+                    result = execute_auxiliary_model_operation(config_host, operation, body)
+                elif operation in EMBEDDING_OPERATIONS:
+                    result = execute_embedding_operation(config_host, operation, body)
+                else:
+                    result = scoped_model_operation(config_host, operation, body, thread_id, scope,
+                                                    blocking=operation not in {"list", "select"},
+                                                    list_snapshot=list_snapshot)
+                if list_snapshot:
+                    result["model_execution"] = _model_execution_snapshot(server.agent, scope, config_host, thread_id)
     except (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable) as exc:
         handler._send_json(503, {
             "ok": False, "error_code": exc.error_code, "error_type": type(exc).__name__, "error_stage": "execution",

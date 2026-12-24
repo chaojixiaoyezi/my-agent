@@ -660,8 +660,8 @@ def _borrow_read_connection(
             yield conn
         return
     writable = _WRITABLE_PROCESS if writable_hint is None else writable_hint
-    if not writable and db_key not in _USER_REPOS:
-        with _user_repo(root, writable=False)._runtime_connection() as conn:
+    if not writable:
+        with _user_repo(root, writable=False)._runtime_connection(readonly_shm=True) as conn:
             yield conn
         return
     repo = _user_repo(root, writable=True)

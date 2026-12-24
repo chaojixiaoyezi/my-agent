@@ -285,6 +285,7 @@ def test_h17c04_enametoolong_attachment_does_not_wedge_lane_head(tmp_path):
 
 @pytest.fixture
 def sealed_without_index(tmp_path):
+    from agent_py_agent.agent.user_space import kept_files
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
     from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
     from agent_py_agent.tests.test_gateway_receipt_archive import _settled
@@ -292,8 +293,9 @@ def sealed_without_index(tmp_path):
 
     home = ensure_my_agent_home(tmp_path / 'home')
     paths = gateway_paths_from_root(runtime_paths_for_agent(None, home.owner_home_dir, home)['gateway_workspace'])
-    _settled(paths)
-    assert archive.seal_gateway_receipts_slice(paths, before=100, max_ms=1000)['sealed_requests'] == 1
+    with kept_files.writable_process_scope(False):
+        _settled(paths)
+        assert archive.seal_gateway_receipts_slice(paths, before=100, max_ms=1000)['sealed_requests'] == 1
     for path in paths.terminal.iterdir():
         path.unlink()
     paths.terminal.rmdir()

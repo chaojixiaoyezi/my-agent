@@ -106,9 +106,12 @@ def test_bad_active_link_stays_blocking_in_both_contexts(case, fault):
     assert any(row.get("task_id") == "live" for row in errors)
 
 
-def test_torn_observation_with_workspace_lineage_is_only_a_warning(case, caplog):
+def test_torn_observation_with_workspace_lineage_is_only_a_warning(case, caplog, tmp_path):
+    from agent_py_agent.agent.conversation.observation_index import export_observations_to_files
+
     _link(case, "live", "active")
     path = case.store.storage.observation_path(case.thread.thread_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("{torn observation\n", encoding="utf-8")
     with caplog.at_level(logging.WARNING):
         context = _context(case)
@@ -116,7 +119,13 @@ def test_torn_observation_with_workspace_lineage_is_only_a_warning(case, caplog)
     assert context.load_errors == ()
     assert any(row.get("context") == "conversation.observations.window" for row in context.load_warnings)
     assert len(_events(caplog, "GATEWAY_CONTEXT_DEGRADED")) == 1
-    assert path.read_text(encoding="utf-8") == "{torn observation\n"
+    if path.exists():
+        assert path.read_text(encoding="utf-8") == "{torn observation\n"
+    else:
+        exported_root = tmp_path / "obs_export"
+        export_observations_to_files(case.agent.home_paths.owner_home_dir, target_root=exported_root)
+        rel = path.relative_to(case.agent.home_paths.owner_home_dir)
+        assert (exported_root / rel).read_text(encoding="utf-8") == "{torn observation\n"
     _require_gateway_conversation_ready(case.request, context)
 
 

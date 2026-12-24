@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from agent_py_agent.agent.core import SimpleAgent
 
+import json
 import math
 import sqlite3
 import stat
@@ -35,7 +36,6 @@ from .io import (
     gateway_response_path,
     gateway_turn_transition,
     read_json_file_report,
-    read_json_snapshot,
     release_moved_lock_sidecar,
     write_json_file_atomic,
 )
@@ -812,9 +812,32 @@ def observe_pending_request(paths: GatewayPaths, request_id: str, *, blocking: b
             'coverage': observed['coverage']}
 
 
+# 函数用途: 观察一份在库里的排队记录：读不出、解不开或者是空的都如实报出来，库里没有再问封存件。
+def _kept_observation_report(path: Path, deadline):
+    from .io import (
+        GatewayJsonReadReport,
+        _gateway_json_load_error,
+        _transient_read_failure,
+        lookup_gateway_receipt_bytes,
+    )
+
+    try:
+        found = kept_files.read_with_stat(path)
+        raw = found[0] if found is not None else lookup_gateway_receipt_bytes(path, no_repair=True, deadline=deadline)
+        if raw is None:
+            return GatewayJsonReadReport({})
+        payload = json.loads(raw)
+        if not isinstance(payload, dict) or not payload:
+            raise ValueError("pending observation JSON root must be a non-empty object")
+    except (OSError, sqlite3.Error, ValueError, DataCorruptionError) as exc:
+        return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, "gateway.pending.observe"),
+                                     lock_busy=isinstance(exc, BlockingIOError),
+                                     transient=_transient_read_failure(exc), source_error=exc)
+    return GatewayJsonReadReport(payload)
+
+
 def _pending_observation_report(path, *, deadline=None):
     """原子 JSON 的只读快照；不创建读锁侧车，单条过大或换代返回不可观察。"""
-    import json
     import os
     import stat
 
@@ -822,7 +845,7 @@ def _pending_observation_report(path, *, deadline=None):
     from .io import GatewayJsonReadReport, lookup_gateway_receipt_bytes
     check_io_deadline(deadline)
     if kept_files.active_ref(Path(path)) is not None:
-        return read_json_snapshot(Path(path), context="gateway.pending.observe", deadline=deadline)
+        return _kept_observation_report(Path(path), deadline)
     try:
         try:
             descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)

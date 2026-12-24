@@ -13,6 +13,7 @@ from ..conversation.channels import supports_transcript_delivery
 from ..conversation.route_mode import route_setting_for_paths, route_thread_for_paths
 from ..runtime_errors import DataCorruptionError
 from ..settings.config import AgentConfig
+from ..user_space import kept_files
 from ..user_space.home_layout import MyAgentHomePaths
 from ..user_space.home_layout import home_paths as resolve_home_paths
 from ..user_space.owner_policy import resolve_effective_owner_policy
@@ -49,24 +50,25 @@ def capture_gateway_input_context(base_agent, scope) -> dict | None:
             scope=replace(scope, resolved_owner=owner), capability_root=base_agent.root,
             capability_config_path=getattr(base_agent, 'capability_config_path', None))
     store = getattr(agent, "conversation_store", None)
-    try:
-        if store is not None:
-            thread, error = store.threads.resolve_report(channel=scope.channel,
-                channel_conversation_id=scope.conversation_id, channel_user_id=scope.user_id)
-            if error:
-                raise ValueError("route thread binding is unreadable")
-        else:
-            thread = route_thread_for_paths(agent.home_paths, agent.config, scope)
-    except (DataCorruptionError, OSError, PermissionError, ValueError):
-        # 本地通道原先不读线程；读不到时保持原无快照受理，IM 通道仍按原合同报错。
-        if local_transcript:
-            return None
-        raise
+    with kept_files.readonly_probe_scope(agent.home_paths.owner_home_dir, scope="user"):
+        try:
+            if store is not None:
+                thread, error = store.threads.resolve_report(channel=scope.channel,
+                    channel_conversation_id=scope.conversation_id, channel_user_id=scope.user_id)
+                if error:
+                    raise ValueError("route thread binding is unreadable")
+            else:
+                thread = route_thread_for_paths(agent.home_paths, agent.config, scope)
+        except (DataCorruptionError, OSError, PermissionError, ValueError):
+            # 本地通道原先不读线程；读不到时保持原无快照受理，IM 通道仍按原合同报错。
+            if local_transcript:
+                return None
+            raise
 
-    return None if local_transcript and not _local_route_requested(agent.home_paths, thread, scope) else _capture_snapshot(
-        agent.home_paths, agent.config, scope, capability_config_for_agent(agent),
-        live_policy=getattr(agent, "owner_policy", None), thread=thread,
-    )
+        return None if local_transcript and not _local_route_requested(agent.home_paths, thread, scope) else _capture_snapshot(
+            agent.home_paths, agent.config, scope, capability_config_for_agent(agent),
+            live_policy=getattr(agent, "owner_policy", None), thread=thread,
+        )
 
 
 # LLM: 只接受宿主已解析且与完整规范 home 一致的 owner；配置只缩小能力，不签权。capability 来源必须显式沿原构造 root/准确覆盖路径，不从 owner home 推断。
@@ -78,17 +80,18 @@ def capture_gateway_input_context_for_owner(
     _require_scope_owner(home_paths, scope)
 
     local_transcript = supports_transcript_delivery(scope.channel)
-    try:
-        thread = route_thread_for_paths(home_paths, config, scope)
-    except (DataCorruptionError, OSError, PermissionError, ValueError):
-        if local_transcript:
-            return None
-        raise
-    return None if local_transcript and not _local_route_requested(home_paths, thread, scope) else _capture_snapshot(
-        home_paths, config, scope,
-        capability_config_for_paths(root=capability_root, user_path=capability_config_path),
-        thread=thread,
-    )
+    with kept_files.readonly_probe_scope(home_paths.owner_home_dir, scope="user"):
+        try:
+            thread = route_thread_for_paths(home_paths, config, scope)
+        except (DataCorruptionError, OSError, PermissionError, ValueError):
+            if local_transcript:
+                return None
+            raise
+        return None if local_transcript and not _local_route_requested(home_paths, thread, scope) else _capture_snapshot(
+            home_paths, config, scope,
+            capability_config_for_paths(root=capability_root, user_path=capability_config_path),
+            thread=thread,
+        )
 
 
 # LLM: 不能从模型、role、原始 channel 或配置补造 owner；完整路径集合必须匹配纯规范工厂，避免只比较显示 ID 后读到别人的策略。

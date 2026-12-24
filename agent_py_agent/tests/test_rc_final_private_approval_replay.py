@@ -85,12 +85,12 @@ def test_first_current_private_card_keeps_synchronous_decision(tmp_path, monkeyp
                                     metadata={'message_id': f'private-approval:{reference_hash}'})
         operation_id, _ = ops.gateway_control_operation_identity(scope, 'private_tool_approval')
         real_transition = ops.gateway_control_operation_transition
+        transition = _turn_transition_path(world.paths, f'control-operation:{operation_id}')
         if existing_lock:
-            with real_transition(world.paths, operation_id):
-                pass
+            transition.parent.mkdir(parents=True, exist_ok=True)
+            transition.with_name(transition.name + '.lock').touch()
         transitions = world.paths.root / 'turn_transitions'
         original_transitions = set(transitions.glob('*.transition.lock'))
-        transition = _turn_transition_path(world.paths, f'control-operation:{operation_id}')
         assert (transition.with_name(transition.name + '.lock') in original_transitions) is existing_lock
         acquired = []
 

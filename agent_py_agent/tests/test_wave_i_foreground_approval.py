@@ -187,10 +187,12 @@ def test_legacy_approval_expires_only_with_exact_request_proof(tmp_path, monkeyp
 
     archived = paths.done / chunk.name
     wrong_request = replace(request, binding={**request.binding, "args_hash": "other"})
-    write_chunk_event(archived, {"kind": "permission_requested", "permission": wrong_request.to_dict()})
+    first_event = json.dumps({"kind": "permission_requested", "permission": wrong_request.to_dict()}, ensure_ascii=False) + "\n"
+    archived.write_text(first_event, encoding="utf-8")
     permission_bridge.write_gateway_permission_decision(chunk, next_request, next_decision)
     assert target.is_file()
-    write_chunk_event(archived, {"kind": "permission_requested", "permission": request.to_dict()})
+    second_event = json.dumps({"kind": "permission_requested", "permission": request.to_dict()}, ensure_ascii=False) + "\n"
+    archived.write_text(first_event + second_event, encoding="utf-8")
     permission_bridge.write_gateway_permission_decision(chunk, next_request, next_decision)
     assert not target.parent.exists()
 
