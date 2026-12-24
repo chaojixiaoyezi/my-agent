@@ -5,6 +5,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from unittest.mock import patch
 
+from agent_py_agent.agent.assets import workspace_assets
+from agent_py_agent.agent.assets.descriptor import AssetDescriptor
+from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.memory_store import _jsonl_indexing
 from agent_py_agent.agent.memory_store.generation_manifest import MemoryGenerationStore
 from agent_py_agent.agent.memory_store.jsonl import JsonlMemory, MemoryRecord
@@ -69,3 +72,31 @@ def test_next_wakeup_reads_legacy_record_published_by_another_thread(tmp_path):
         rows, coverage = _jsonl_indexing.bounded_authority_records(memory, max_records=10, max_bytes=16384)
     assert [(row.entry_id, row.content) for row in rows] == [("orchard-id", "orchard map")]
     assert coverage["partial"] is False and coverage["scanned_bytes"] == memory.path.stat().st_size
+
+
+def test_empty_display_does_not_consult_unused_generation_marker(tmp_path):
+    overlay = workspace_assets.WorkspaceAssetOverlay(owner_home=tmp_path)
+    with patch.object(workspace_assets, "asset_generation_marker", wraps=workspace_assets.asset_generation_marker) as markers:
+        assert overlay.committed_catalog_view("script") == ([], True)
+        assert workspace_assets.committed_monitor_badges(tmp_path, allow_stale=True) == []
+        assert markers.call_count == 0
+        assert overlay.catalog_assets("script") == []
+        assert workspace_assets.committed_monitor_badges(tmp_path) == []
+        assert markers.call_count == 2
+
+
+def test_display_reads_newly_committed_script_next_wakeup(tmp_path):
+    overlay = workspace_assets.WorkspaceAssetOverlay(owner_home=tmp_path)
+    with sqlite_wakeup():
+        assert overlay.committed_catalog_view("script") == ([], True)
+
+    def publish():
+        ScriptStore(tmp_path).save_script(AssetDescriptor("orchard", "script", "Orchard notes"), "print('orchard')\n")
+
+    with ThreadPoolExecutor(max_workers=1) as writer:
+        writer.submit(publish).result()
+    with sqlite_wakeup(), patch.object(workspace_assets, "asset_generation_marker",
+                                       wraps=workspace_assets.asset_generation_marker) as markers:
+        rows, complete = overlay.committed_catalog_view("script")
+    assert complete and [row["id"] for row in rows] == ["orchard"] and "code" not in rows[0]
+    assert markers.call_count == 1
