@@ -1187,6 +1187,7 @@ class _JsonlMemorySearchMixin:
                 max_records=_AUTHORITY_SCAN_MAX_RECORDS,
                 max_bytes=_AUTHORITY_SCAN_MAX_BYTES,
                 continuation=resume_cont,
+                observed=stamp,
             )
         except Exception:
             with cache_lock:
@@ -1292,7 +1293,7 @@ class _JsonlMemorySearchMixin:
             from ._jsonl_indexing import bounded_authority_records
 
             source, scanned = bounded_authority_records(self, max_records=_AUTHORITY_SCAN_MAX_RECORDS,
-                max_bytes=_AUTHORITY_SCAN_MAX_BYTES)
+                max_bytes=_AUTHORITY_SCAN_MAX_BYTES, observed=revision)
             projected = list({row.entry_id: row for row in [*(projected or []), *source]}.values())
             coverage = {**coverage, **scanned}
         from .read_index import record_index_scope
@@ -1586,8 +1587,8 @@ def _search_authority_revision(path):
     from .generation_manifest import MemoryGenerationStore
 
     store = MemoryGenerationStore(path)
-    return tuple(_scan_stamp(source) for source in (
-        path, _tombstone_path(path), store.manifest_path, store.tombstones.path, store.tombstones.index.path))
+    return {source: _scan_stamp(source) for source in (
+        path, _tombstone_path(path), store.manifest_path, store.tombstones.path, store.tombstones.index.path)}
 
 
 # LLM: 生命周期治理与检索投影分离:Lifecycle 只做访问信号、总量闸与健康快照,不直接召回。

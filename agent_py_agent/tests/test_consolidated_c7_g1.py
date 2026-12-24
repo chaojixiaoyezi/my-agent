@@ -2249,8 +2249,8 @@ def test_scope_pairs_1001_records_two_pages_degrades_then_completes_and_warm_hit
     scan_logs: list[tuple[object, dict[str, object]]] = []
     orig_scan = indexing_module.bounded_authority_records
 
-    def spy_scan(mem, *, max_records, max_bytes, continuation=None):
-        rows, cov = orig_scan(mem, max_records=max_records, max_bytes=max_bytes, continuation=continuation)
+    def spy_scan(mem, *, max_records, max_bytes, continuation=None, observed=None):
+        rows, cov = orig_scan(mem, max_records=max_records, max_bytes=max_bytes, continuation=continuation, observed=observed)
         scan_logs.append((continuation, cov))
         return rows, cov
 
@@ -2347,9 +2347,9 @@ def test_scope_pairs_3001_records_four_segments_converges_and_preserves_scope_bo
         current_reads.append(tuple(parts))
         return orig_read(root, parts, *args, **kwargs)
 
-    def spy_scan(mem, *, max_records, max_bytes, continuation=None):
+    def spy_scan(mem, *, max_records, max_bytes, continuation=None, observed=None):
         current_reads.clear()
-        rows, cov = orig_scan(mem, max_records=max_records, max_bytes=max_bytes, continuation=continuation)
+        rows, cov = orig_scan(mem, max_records=max_records, max_bytes=max_bytes, continuation=continuation, observed=observed)
         page_stats.append((continuation, cov, list(current_reads)))
         return rows, cov
 
@@ -2426,8 +2426,8 @@ def test_mid_segment_offset_resumption_and_byte_limit_never_move_cursor_backward
     cursors: list[list[int] | None] = []
     orig_scan = indexing_module.bounded_authority_records
 
-    def spy_scan(mem, *, max_records, max_bytes, continuation=None):
-        rows, cov = orig_scan(mem, max_records=max_records, max_bytes=max_bytes, continuation=continuation)
+    def spy_scan(mem, *, max_records, max_bytes, continuation=None, observed=None):
+        rows, cov = orig_scan(mem, max_records=max_records, max_bytes=max_bytes, continuation=continuation, observed=observed)
         cont = cov.get("continuation")
         cursors.append(cont["cursor"] if cont else None)
         return rows, cov
@@ -2572,9 +2572,9 @@ def test_scope_pairs_invalidates_partial_progress_on_delete_generation_change_an
     orig_scan = indexing_module.bounded_authority_records
     bumped = False
 
-    def interleave_on_resume(mem, *, max_records, max_bytes, continuation=None):
+    def interleave_on_resume(mem, *, max_records, max_bytes, continuation=None, observed=None):
         nonlocal bumped
-        rows, cov = orig_scan(mem, max_records=max_records, max_bytes=max_bytes, continuation=continuation)
+        rows, cov = orig_scan(mem, max_records=max_records, max_bytes=max_bytes, continuation=continuation, observed=observed)
         if continuation is not None and not bumped:
             bumped = True
             writer.add(

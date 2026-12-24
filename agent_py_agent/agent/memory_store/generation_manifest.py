@@ -126,8 +126,8 @@ class StorageTombstones:
 
     # LLM: 冻结全量dict合同供retention使用；热召回走snapshot，不按历史删除数耗尽live预算。
     # 函数用途: 完整读取当前永久删除账，旧格式保持兼容且绝不把坏账当空。
-    def load(self, *, max_bytes=None, on_read=None, _read=None, on_record=None):
-        body, marker = self._marker(max_bytes=max_bytes, _read=_read)
+    def load(self, *, max_bytes=None, on_read=None, _read=None, on_record=None, _parsed=None):
+        body, marker = _parsed if _parsed is not None else self._marker(max_bytes=max_bytes, _read=_read)
         if marker.get("index_file") is None:
             return self._load_legacy(max_bytes=max_bytes, on_read=on_read,
                 _read=lambda path: body if path == self.path else (_read(path) if _read else read_bytes_beneath(path.parent, (path.name,), max_bytes=max_bytes)),
@@ -141,9 +141,9 @@ class StorageTombstones:
                 on_record()
         return records
 
-    # LLM: 只读JSON小marker；其版本独立于可回退内容根，格式损坏不允许降级。
+    # LLM: 只读JSON小marker；其版本独立于可回退内容根，格式损坏不允许降级。_no_index 是调用方刚看过、没有索引库，收尾会再核对。
     # 函数用途: 校验旧账或指向永久索引的耐久标记。
-    def _marker(self, *, max_bytes=None, _read=None, _allow_migration=False):
+    def _marker(self, *, max_bytes=None, _read=None, _allow_migration=False, _no_index=False):
         body = _read(self.path) if _read else read_bytes_beneath(self.path.parent, (self.path.name,), max_bytes=max_bytes)
         record_parsed_pin_bytes(self.path, body)
         marker = json.loads(body) if body is not None else {"schema_version": TOMBSTONE_SCHEMA, "owner": self.owner, "records": {}}
@@ -161,7 +161,7 @@ class StorageTombstones:
         if "barrier_revision" in root and "index_file" not in marker:
             raise ValueError("MEMORY_TOMBSTONES_UNREADABLE")
         # 迁移完成而marker改写失败时，只有回执证明索引恰为未变旧账的导入，才沿旧账读取；下一次正式写会补写marker。
-        if ("index_file" not in marker and not _allow_migration
+        if ("index_file" not in marker and not _allow_migration and not _no_index
                 and self.index.has_committed_authority()):
             receipt = self.index.migration_receipt()
             records = list(self._load_legacy(max_bytes=max_bytes,
@@ -271,10 +271,11 @@ class StorageTombstones:
     # LLM: 索引不完整、丢失或低于已发表marker/根修订均失败关闭；旧小库可兼容只读快照。
     # 函数用途: 把同一次有界候选校验绑定到一个稳定屏障事务。
     @contextmanager
-    def snapshot(self, *, max_bytes=None, _read=None, _marker=None):
-        marker = _marker or self._marker(max_bytes=max_bytes, _read=_read)[1]
+    def snapshot(self, *, max_bytes=None, _read=None, _marker=None, _no_index=False):
+        parsed = (None, _marker) if _marker else self._marker(max_bytes=max_bytes, _read=_read, _no_index=_no_index)
+        marker = parsed[1]
         if marker.get("index_file") is None:
-            yield _LegacyBarrierSnapshot(self.load(max_bytes=max_bytes, _read=_read))
+            yield _LegacyBarrierSnapshot(self.load(max_bytes=max_bytes, _read=_read, _parsed=None if _marker else parsed))
             return
         manifest = self.memory_path.with_name(self.memory_path.name + ".manifest.json")
         body = _read(manifest) if _read else read_bytes_beneath(manifest.parent, (manifest.name,), max_bytes=max_bytes)

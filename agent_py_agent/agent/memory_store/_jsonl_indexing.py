@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
+from ..common import step_looks
 from ..common.global_write_commit import GlobalWriteCommitUnavailable
 from ..common.owner_write_errors import ToolWriteContextUnavailable
 
@@ -258,8 +259,9 @@ def _parse_scan_continuation(continuation: object) -> tuple[str, int, int] | Non
 
 # LLM: 控制源、墓碑与分片累计计费；换代最多重读两次且不重置预算，真损坏拒绝，未核全屏障不暴露正文。
 #   可选 continuation=(operation_id, cursor) 仅在同代同 operation_id 下跳过已扫描分片/偏移，错代或异常游标退回 [0, 0]。
+#   observed 是调用方刚取的指纹（路径到指纹），第一遍就用它；指纹是 None 的就是没有这个文件，收尾时重新核对，中途冒出来的会发现。
 # 函数用途: 有界读取当前权威候选，并报告实际解析条数/字节与停止位置。
-def bounded_authority_records(memory, *, max_records, max_bytes, continuation=None):
+def bounded_authority_records(memory, *, max_records, max_bytes, continuation=None, observed=None):
     import hashlib
     import json
     import time
@@ -290,10 +292,16 @@ def bounded_authority_records(memory, *, max_records, max_bytes, continuation=No
             return cache[path]
         # 控制文件与旧正文已为本次前后核对取过大小；实际读取仍使用剩余字节硬限。
         stamp = stamps[path] if path in stamps else _scan_stamp(path)
-        if stamp is not None and stamp[2] > max_bytes - used:
+        if stamp is None:
+            cache[path] = None
+            return None
+        if stamp[2] > max_bytes - used:
             raise _AuthorityScanLimit()
+        limit = max_bytes - used
         try:
-            value = read_bytes_beneath(path.parent, (path.name,), max_bytes=max_bytes - used, require_dir_fd=True)
+            # 一句话里要搜两遍记忆；同一步里指纹没变的同一个文件只读一次
+            value = step_looks.once(("memory file", str(path), stamp), lambda: read_bytes_beneath(
+                path.parent, (path.name,), max_bytes=limit, require_dir_fd=True))
         except ValueError as exc:
             if str(exc) != "managed file exceeds read limit":
                 raise
@@ -313,11 +321,12 @@ def bounded_authority_records(memory, *, max_records, max_bytes, continuation=No
 
     for attempt in range(3):
         cache.clear()
-        stamps = {path: _scan_stamp(path) for path in controls}
+        stamps = {path: observed[path] if observed is not None and attempt == 0 else _scan_stamp(path) for path in controls}
+        no_index = stamps[store.tombstones.index.path] is None
         records, barrier_ready, root, partial, cursor = [], False, None, False, None
         try:
             root = store.manifest(_read=read)
-            with store.tombstones.snapshot(_read=read):
+            with store.tombstones.snapshot(_read=read, _no_index=no_index):
                 barrier_ready = True
             if barrier_ready:
                 try:
@@ -361,7 +370,7 @@ def bounded_authority_records(memory, *, max_records, max_bytes, continuation=No
                 finally:
                     records = _materialize_memory_events(records)
                     # 文件读取及并发写期间不占SQLite读锁；最终点查再取最新一致快照。
-                    with store.tombstones.snapshot(_read=read) as barrier:
+                    with store.tombstones.snapshot(_read=read, _no_index=no_index) as barrier:
                         blocked = barrier.blocked((r.entry_id, memory_content_hash(r.content)) for r in records)
                     records = [r for r in records if r.entry_id not in blocked]
         except _AuthorityScanLimit:

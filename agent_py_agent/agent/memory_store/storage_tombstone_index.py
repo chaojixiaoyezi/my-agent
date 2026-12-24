@@ -28,6 +28,8 @@ class StorageTombstoneIndex:
     # 函数用途: 打开本次短连接，拒绝链接或异常文件，不留下未初始化的正式库。
     def _connect(self, *, write=False):
         from ..io.sqlite_pool import close_sqlite_on_error, open_budgeted_sqlite
+        if not write:
+            os.lstat(self.path)  # 大多数人从没有过这个库：没有就到此为止，照常抛出 FileNotFoundError
         parent = open_directory_beneath(self.path.parent, (), require_dir_fd=True)
         with ExitStack() as handoff:
             try:
