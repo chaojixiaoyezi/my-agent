@@ -63,6 +63,8 @@ _Answer = TypeVar("_Answer")
 _GATEWAY_SQLITE_TIMEOUT_SECONDS = 3.0
 # measured: 2026-12-23 2 idle pooled connections per gateway DB avoids handle growth across 45+ threads
 _GATEWAY_IDLE_POOL_MAX_COUNT = 2
+# measured: 2026-12-23 16 gateway DBs * 2 idle connections <= 32 stays well below 128 per-process sqlite cap
+_GATEWAY_IDLE_POOL_MAX_DBS = 16
 # measured: 2026-12-23 512 keys per range-scan page stays under 32 KiB per fetch without full-table reads
 _LISTING_DEFAULT_PAGE_ROWS = 512
 
@@ -190,7 +192,7 @@ class _ThreadTxnState(threading.local):
 
 
 _LOCAL = _ThreadTxnState()
-_IDLE_POOLS: dict[str, collections.deque[sqlite3.Connection]] = {}
+_IDLE_POOLS: collections.OrderedDict[str, collections.deque[sqlite3.Connection]] = collections.OrderedDict()
 _GATEWAY_DB_IDENTITIES: dict[str, tuple[int, int]] = {}
 _USER_REPOS: dict[str, RuntimeRepository] = {}
 _ENABLED_ROOTS: dict[str, str] = {}
@@ -354,11 +356,6 @@ def _ensure_gateway_schema(conn: sqlite3.Connection, db_key: str) -> None:
         raise
 
 
-def _pool_for(db_key: str) -> collections.deque[sqlite3.Connection]:
-    pool = _IDLE_POOLS.get(db_key)
-    return pool if pool is not None else _IDLE_POOLS.setdefault(db_key, collections.deque())
-
-
 def _create_gateway_connection(db_path: Path, *, initialize: bool) -> sqlite3.Connection:
     if initialize:
         ensure_private_dir(db_path.parent)
@@ -397,7 +394,9 @@ def _checkout_gateway_connection(db_path: Path, *, initialize: bool) -> tuple[sq
     if active is not None:
         return active, False
     _verify_gateway_db_identity(db_path.parent)
-    pool = _pool_for(key)
+    pool = _IDLE_POOLS.get(key)
+    if pool is None:
+        return _create_gateway_connection(db_path, initialize=initialize), True
     try:
         conn = pool.pop()
     except IndexError:  # absent: no idle gateway connection currently in pool
@@ -415,7 +414,15 @@ def _release_gateway_connection(db_key: str, conn: sqlite3.Connection) -> None:
     if conn.in_transaction:
         conn.close()
         return
-    pool = _pool_for(db_key)
+    pool = _IDLE_POOLS.get(db_key)
+    if pool is None:
+        while len(_IDLE_POOLS) >= _GATEWAY_IDLE_POOL_MAX_DBS:
+            try:
+                _, evicted_pool = _IDLE_POOLS.popitem(last=False)
+            except KeyError:  # absent: another thread drained the idle pool concurrently
+                break
+            _drain_pool(evicted_pool)
+        pool = _IDLE_POOLS.setdefault(db_key, collections.deque())
     if len(pool) < _GATEWAY_IDLE_POOL_MAX_COUNT:
         pool.append(conn)
     else:
