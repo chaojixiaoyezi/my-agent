@@ -1539,7 +1539,7 @@ def export_guidance_to_files(owner_root: Path, *, target_root: Path | None = Non
                     for r in conn.execute(
                         "SELECT conv_scope, queue_name, byte_offset, raw_bytes "
                         "FROM conversation_guidance_errors "
-                        "WHERE queue_name NOT LIKE '.%-observation-acks.jsonl' "
+                        "WHERE queue_name != 'observation_handled.json' AND queue_name NOT LIKE '.%-observation-acks.jsonl' "
                         "ORDER BY conv_scope, queue_name, byte_offset ASC"
                     ).fetchall()
                     if bytes(r[3])
@@ -1633,7 +1633,7 @@ def export_guidance_to_files(owner_root: Path, *, target_root: Path | None = Non
             conn.execute("DELETE FROM conversation_guidance_delivered")
             conn.execute(
                 "DELETE FROM conversation_guidance_errors "
-                "WHERE queue_name NOT LIKE '.%-observation-acks.jsonl'"
+                "WHERE queue_name != 'observation_handled.json' AND queue_name NOT LIKE '.%-observation-acks.jsonl'"
             )
             conn.execute("DELETE FROM conversation_guidance_replies")
             conn.execute("DELETE FROM kept_families WHERE family LIKE 'user_guidance_table:%'")

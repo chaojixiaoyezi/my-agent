@@ -409,7 +409,9 @@ def _interleave_export_lines(
 
 
 def export_observations_to_files(owner_root: Path, *, target_root: Path | None = None) -> list[Path]:
-    """退回 1208 导回：把 runtime.db 中的观察行与确认行还原为 1208 原格式 JSONL 文件。"""
+    """退回 1208 导回：把观察和确认还原到原来的账本位置。"""
+    from .store_io import publish_ledger_copy
+
     owner_root = Path(owner_root)
     dest_root = owner_root if target_root is None else Path(target_root)
     in_place = target_root is None or dest_root.resolve(strict=False) == owner_root.resolve(strict=False)
@@ -442,10 +444,10 @@ def export_observations_to_files(owner_root: Path, *, target_root: Path | None =
                     for r in conn.execute(
                         "SELECT conv_scope, queue_name, byte_offset, raw_bytes "
                         "FROM conversation_guidance_errors "
-                        "WHERE queue_name LIKE '.%-observation-acks.jsonl' "
+                        "WHERE queue_name = 'observation_handled.json' OR queue_name LIKE '.%-observation-acks.jsonl' "
                         "ORDER BY conv_scope, queue_name, byte_offset ASC"
                     ).fetchall()
-                    if bytes(r[3])
+                    if str(r[1]) == "observation_handled.json" or bytes(r[3])
                 ]
         has_markers = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_families' LIMIT 1"
@@ -490,7 +492,20 @@ def export_observations_to_files(owner_root: Path, *, target_root: Path | None =
             (json.dumps({"id": str(oid), "at": float(ts)}, ensure_ascii=False) + "\n").encode("utf-8")
         )
     by_ack_errs: dict[str, list[tuple[int, bytes]]] = {}
-    for scope_val, _qname, boffset, rbytes in ack_error_rows:
+    saved_maps = []
+    map_errors = []
+    for scope_val, qname, boffset, rbytes in ack_error_rows:
+        if qname == "observation_handled.json":
+            dest = dest_root.joinpath(*scope_val.split("/"), qname)
+            try:
+                publish_ledger_copy(dest, rbytes)
+            except OSError as exc:
+                exc.add_note(f"observation_handled_export count=1 destination={dest}")
+                map_errors.append(exc)
+            else:
+                written.append(dest)
+                saved_maps.append((scope_val, qname, boffset, rbytes))
+            continue
         by_ack_errs.setdefault(scope_val, []).append((boffset, rbytes))
     for scope_val in dict.fromkeys([*by_acks.keys(), *by_ack_errs.keys()]):
         conv_dir = dest_root.joinpath(*scope_val.split("/"))
@@ -506,8 +521,18 @@ def export_observations_to_files(owner_root: Path, *, target_root: Path | None =
             conn.execute(
                 "DELETE FROM conversation_guidance_errors WHERE queue_name LIKE '.%-observation-acks.jsonl'"
             )
-            conn.execute("DELETE FROM kept_families WHERE family LIKE 'user_observations_table:%'")
+            conn.executemany(
+                "DELETE FROM conversation_guidance_errors "
+                "WHERE conv_scope=? AND queue_name=? AND byte_offset=? AND raw_bytes=?", saved_maps,
+            )
+            conn.execute(
+                "DELETE FROM kept_families WHERE family LIKE 'user_observations_table:%' AND NOT EXISTS "
+                "(SELECT 1 FROM conversation_guidance_errors WHERE queue_name='observation_handled.json' "
+                "AND family='user_observations_table:' || conv_scope)"
+            )
         kept_files.close_connections(owner_root, scope="user")
+    if map_errors:
+        raise ExceptionGroup(f"observation_handled_export count={len(map_errors)}", map_errors)
     return written
 
 
