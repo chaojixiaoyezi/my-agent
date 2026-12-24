@@ -11,6 +11,7 @@ import pytest
 
 from agent_py_agent.agent.gateway_parts import request_worker
 from agent_py_agent.agent.gateway_parts.io import read_json_file
+from agent_py_agent.tests._kept_view import kept_bytes, kept_exists, kept_glob
 from agent_py_agent.tests.test_approval_retirement_lifecycle import (
     _drive_followup_until,
     _foreground,
@@ -98,7 +99,13 @@ def test_http_post_receive_outer_keeps_cause_and_unaccepted_future(tmp_path, mon
                 assert record['request_id'] == seen['first_request']
                 raise outer
 
+            def fail_kept(paths, request_id, attempt_id, record):
+                assert paths is world.paths or paths.root == world.paths.root
+                assert record['request_id'] == seen['first_request']
+                raise outer
+
             monkeypatch.setattr(terminal_closeout_intent, '_publish_once', fail)
+            monkeypatch.setattr(terminal_closeout_intent, '_publish_once_kept', fail_kept)
         elif phase == 'accept':
             def fail(*args):
                 raise outer
@@ -123,7 +130,7 @@ def test_http_post_receive_outer_keeps_cause_and_unaccepted_future(tmp_path, mon
         if phase == 'closeout':
             assert isinstance(observed, request_worker._TerminalCloseoutIntentUnavailable)
             assert observed.__cause__ is outer
-            assert not (world.paths.terminal / (submitted['request_id'] + '.json')).exists()
+            assert not kept_exists(world.paths.terminal / (submitted['request_id'] + '.json'))
         else:
             assert observed is outer
         assert outer.__cause__ is cause
@@ -133,9 +140,9 @@ def test_http_post_receive_outer_keeps_cause_and_unaccepted_future(tmp_path, mon
         assert seen['handle'].path.exists()
         paths = [world.paths.terminal / (submitted['request_id'] + '.json'),
                  world.paths.processing / (submitted['request_id'] + '.json')]
-        before = {str(path): path.read_bytes() if path.exists() else None for path in paths}
+        before = {str(path): kept_bytes(path) if kept_exists(path) else None for path in paths}
         request_worker.terminalize_unhandled_claimed_gateway_request(world.paths, paths[1], observed, agent=world.agent)
-        assert before == {str(path): path.read_bytes() if path.exists() else None for path in paths}
+        assert before == {str(path): kept_bytes(path) if kept_exists(path) else None for path in paths}
         dispatcher._collect_request_futures()
         assert future in dispatcher._request_futures
         seen.pop('held_lock').__exit__(None, None, None)
@@ -170,10 +177,10 @@ def test_projection_repair_preserves_canonical_approval_and_never_replays(tmp_pa
             future, first = submit('projection-failure')
         request_id = first['request_id']
         canonical = world.paths.terminal / (request_id + '.json')
-        original = canonical.read_bytes()
+        original = kept_bytes(canonical)
         assert json.loads(original)['status'] == 'cancelled'
         response = world.paths.responses / (request_id + '.json')
-        assert failed == [response] and not response.exists()
+        assert failed and set(failed) == {response} and not kept_exists(response)
         native = seen['error']
         assert future.exception() is native and native._retirement_origin.callback_closed
         assert approval.approval_retirement_canonical_received(native, dispatcher._request_futures[future][0])
@@ -182,14 +189,14 @@ def test_projection_repair_preserves_canonical_approval_and_never_replays(tmp_pa
         projected, errors = repair_gateway_terminal_projections(world.paths, agent=world.agent, full_scan=True)
         assert projected == 1 and not errors
         assert read_json_file(response)['id'] == request_id and read_json_file(response)['status'] == 'cancelled'
-        assert canonical.read_bytes() == original and tool.calls == 0
+        assert kept_bytes(canonical) == original and tool.calls == 0
         seen.pop('held_lock').__exit__(None, None, None)
         dispatcher._collect_request_futures()
         assert future not in dispatcher._request_futures
         second, following = submit('next-after-projection-failure')
         assert second is not future and second.exception() is None
         following_path = world.paths.terminal / (following['request_id'] + '.json')
-        _drive_followup_until(dispatcher.tick, following_path.is_file, time.monotonic() + 5,
+        _drive_followup_until(dispatcher.tick, lambda: kept_exists(following_path), time.monotonic() + 5,
                               waiting_for=following['request_id'])
         terminal = read_json_file(following_path)
         assert terminal['status'] == 'done' and terminal['ok']
@@ -224,7 +231,7 @@ def test_actual_http_outer_unknown_preserves_type_and_debt_priority(tmp_path, mo
         assert native._retirement_origin.run_receipts == () and tool.calls == 0
         assert native._retirement_origin.callback_closed
         assert native._retirement_origin.observation.terminal_acceptance is None
-        assert not tuple(world.paths.terminal.glob('*.json'))
+        assert not tuple(kept_glob(world.paths.terminal, '*.json'))
         processing = read_json_file(world.paths.processing / (seen['first_request'] + '.json'))
         assert processing['status'] == 'processing'
         # 只有原调用现场登记过具体观察才可回读；原 Future 和 claim 仍保留未结责任。
