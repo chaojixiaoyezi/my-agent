@@ -121,3 +121,29 @@ def test_next_legacy_observation_page_sees_journal_changed_by_another_writer(tmp
     journal.write_text("external ordinary update")
     assert _ready(scheduler) == ()
     assert observations.planning_pending_page.call_count == 2
+
+
+def _current_write_stamp(monkeypatch):
+    recorded_at = 2_000_000_000
+    monkeypatch.setattr(runtime.time, "time", lambda: recorded_at)
+    stamp_ns = recorded_at * 1_000_000_000
+    return ((1, 2, 3, stamp_ns, stamp_ns),)
+
+
+def test_recent_observation_write_does_not_read_unusable_end_revision(tmp_path, monkeypatch):
+    scheduler, observations, _ = _observation_page(tmp_path, monkeypatch)
+    with patch.object(runtime, "_kept_db_family_stamp", return_value=_current_write_stamp(monkeypatch)) as end_stamp:
+        assert _ready(scheduler) == ()
+    assert end_stamp.call_count == 1
+    assert observations.planning_revision.call_count == 1
+    assert scheduler._gateway_obs_clean_state is None
+
+
+def test_next_page_sees_new_revision_after_a_recent_write(tmp_path, monkeypatch):
+    scheduler, observations, revisions = _observation_page(tmp_path, monkeypatch)
+    with patch.object(runtime, "_kept_db_family_stamp", return_value=_current_write_stamp(monkeypatch)):
+        assert _ready(scheduler) == ()
+    revisions.write_text("3")
+    assert _ready(scheduler) == ()
+    assert observations.planning_pending_page.call_count == 2
+    assert scheduler._gateway_obs_clean_state[1] == 3

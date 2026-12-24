@@ -4995,12 +4995,12 @@ def _ready_background_thread_ids(
                         db_path = tick_db.db_path if tick_db is not None else None
                         after_db_stamp = _kept_db_family_stamp(db_path) if db_path is not None else None
                         after_mem_rev = _runtime_wake_db_revision(db_path) if db_path is not None else 0
-                        rev_now = obs_store.planning_revision(db_stamp=after_db_stamp)
                         if (
                             after_db_stamp is not None
                             and any(entry is not None for entry in after_db_stamp)
                             and _planner_stamps_trustworthy(after_db_stamp)
-                            and (not obs_in_db or rev_now == rev_before)
+                            and ((rev_now := obs_store.planning_revision(db_stamp=after_db_stamp)) == rev_before
+                                 or not obs_in_db)
                         ):
                             scheduler._gateway_obs_clean_state = ("db", rev_now, after_mem_rev, after_db_stamp)
                             if tick_db is not None and after_db_stamp != tick_db.db_stamp:
