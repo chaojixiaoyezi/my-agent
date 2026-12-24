@@ -3161,9 +3161,11 @@ def test_http_control_endpoint_returns_immediate_conversation_status(tmp_path, m
     from agent_py_agent.agent.gateway_parts.request_active_index import _database
 
     # 固定已建投影的 SQLite 伴随文件生命周期，避免后台连接关闭扰动只读断言。
-    ready_reader = sqlite3.connect(_database(paths.inbox).as_uri() + "?mode=ro", uri=True)
+    ready_db = _database(paths.inbox)
+    ready_reader = sqlite3.connect(ready_db.as_uri() + "?mode=ro", uri=True) if ready_db.exists() else None
     try:
-        ready_reader.execute("SELECT name FROM sqlite_master LIMIT 1").close()
+        if ready_reader is not None:
+            ready_reader.execute("SELECT name FROM sqlite_master LIMIT 1").close()
         server.start()
         body = json.dumps(
             {
@@ -3209,7 +3211,8 @@ def test_http_control_endpoint_returns_immediate_conversation_status(tmp_path, m
     finally:
         release.set()
         server.stop()
-        ready_reader.close()
+        if ready_reader is not None:
+            ready_reader.close()
 
 
 

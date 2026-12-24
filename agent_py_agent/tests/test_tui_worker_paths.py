@@ -217,11 +217,14 @@ def test_thin_tui_initial_gateway_job_carries_client_workspace(tmp_path, monkeyp
                     from agent_py_agent.agent.gateway_parts.standalone_lifecycle import (
                         standalone_lifecycle_guard,
                     )
+                    from agent_py_agent.agent.user_space import kept_files
                     from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import (
                         _old_birth,
                         _write_stop_fact,
                     )
 
+                    # 封存切片只处理旧松散文件布局；先将库中登记行导出为松散文件再封存。
+                    kept_files.export_all(paths.root, scope="gateway")
                     _, identity = _old_birth(True)
                     _write_stop_fact(paths, identity=identity)
                     with standalone_lifecycle_guard(paths.root) as held, gateway_lock_retirement_scope(paths, held) as drained:
