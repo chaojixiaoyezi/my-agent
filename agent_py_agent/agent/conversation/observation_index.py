@@ -869,8 +869,16 @@ class _ConversationOlderFiles(kept_files.OlderFiles):
         return bool(self._files or self._databases)
 
     def finish(self) -> None:
-        if not self.retire():
-            raise ObservationIndexIncomplete("legacy_source_changed count>=1; newer source retained")
+        retained = 0
+        # 通用 retire 对整组只返回真假。逐个交给它做相同的版本核对和退休，直接得到实际保留数。
+        for field in ("_files", "_databases"):
+            for path, version in getattr(self, field).items():
+                item = kept_files.OlderFiles()
+                getattr(item, field)[path] = version
+                if not item.retire():
+                    retained += 1
+        if retained:
+            raise ObservationIndexIncomplete(f"legacy_source_changed count={retained}; newer sources retained")
 
 
 def _store_legacy_error(conn, scope, name, offset, text, raw, incomplete):

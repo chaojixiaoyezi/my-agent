@@ -406,3 +406,19 @@ def test_cold_guidance_budget_is_measured_after_source_preparation(tmp_path, mon
             assert waits == [500, 250]
         finally:
             kept_files.close_connections(owner, scope="user")
+
+
+def test_retirement_counts_two_newer_sources_and_only_removes_the_unchanged_one(tmp_path):
+    from agent_py_agent.agent.conversation.observation_index import _ConversationOlderFiles
+
+    sources = _ConversationOlderFiles()
+    first, second, unchanged = (tmp_path / name for name in ("first", "second", "unchanged"))
+    for path in (first, second, unchanged):
+        path.write_bytes(b"original")
+        assert sources.read(path) == b"original"
+    for path in (first, second):
+        path.write_bytes(b"new local version")
+    with pytest.raises(ObservationIndexIncomplete, match="legacy_source_changed count=2"):
+        sources.finish()
+    assert first.read_bytes() == second.read_bytes() == b"new local version"
+    assert not unchanged.exists()
