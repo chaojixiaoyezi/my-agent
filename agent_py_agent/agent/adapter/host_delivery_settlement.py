@@ -220,17 +220,33 @@ def _settle_one(io, root, directory, name, now, deadline, expected=None, meter=N
     return _commit_one(io, root, directory, name, raw, version, row, reason, now, deadline, meter)
 
 
-def _matching_kept_receipt(sent_path, receipt, meter):
+def _bounded_kept_record(path, limit, meter):
     from ..user_space import kept_files
 
-    snap = kept_files.read_with_stat(sent_path)
+    ref = kept_files.resolve_kept_path(path)
+    assert ref is not None
+    with kept_files.read_connection(ref.root, scope=ref.family.scope) as db:
+        row = db.execute(
+            'SELECT length(body), mtime_ns, revision, CASE WHEN length(body)<=? THEN body END '
+            'FROM kept_files WHERE family=? AND key=?', (limit, ref.family.name, ref.key)
+        ).fetchone()
+    if row is None:
+        kept_files._note_observed_revision(path, 0)
+        return None
+    size, mtime, revision, raw = row
+    kept_files._note_observed_revision(path, revision)
+    if raw is not None and meter is not None:
+        meter[0] += len(raw)
+    return raw, kept_files.KeptStat(st_size=size, st_mtime_ns=mtime, revision=revision)
+
+
+def _matching_kept_receipt(sent_path, receipt, meter):
+    snap = _bounded_kept_record(sent_path, _RECORD_BYTES, meter)
     if snap is None:
         return 'absent'
-    raw, info = snap
-    if info.st_size > _RECORD_BYTES:
-        return 'different'
-    if meter is not None:
-        meter[0] += len(raw)
+    raw, _info = snap
+    if raw is None:
+        raise ValueError('terminal receipt exceeds settlement read budget')
     existing = decode_strict_json(raw)
     if isinstance(existing, dict) and _stamp(existing.get('sent_at')):
         if existing == {**receipt, 'sent_at': existing['sent_at']}:
@@ -246,23 +262,23 @@ def _settle_one_kept(io, root, kept_target, name, now, deadline, expected=None, 
         return False
     pending_path = root / 'pending' / name
     sent_path = root / 'sent' / name
-    snap = kept_files.read_with_stat(pending_path)
-    if snap is None or snap[1].st_size > _RECORD_BYTES:
+    snap = _bounded_kept_record(pending_path, _RECORD_BYTES, meter)
+    if snap is None:
         return False
     raw, info = snap
-    if meter is not None:
-        meter[0] += len(raw)
+    if raw is None:
+        raise ValueError('pending record exceeds settlement read budget')
     decision = _pending(io, raw, name, now)
     if decision is None or (expected is not None and decision[0] != expected):
         return False
     row, reason = decision
     with io.terminal_path(pending_path, blocking=False):
-        fresh_snap = kept_files.read_with_stat(pending_path)
+        fresh_snap = _bounded_kept_record(pending_path, _RECORD_BYTES, meter)
         if fresh_snap is None:
             return False
         fresh_raw, fresh_info = fresh_snap
-        if meter is not None:
-            meter[0] += len(fresh_raw)
+        if fresh_raw is None:
+            raise ValueError('pending record exceeds settlement read budget')
         if fresh_raw != raw or fresh_info.revision != info.revision:
             return False
         receipt = _receipt(io, row, reason, now)
@@ -293,15 +309,12 @@ def _settle_one_kept(io, root, kept_target, name, now, deadline, expected=None, 
 
 
 def _reclaim_or_count_kept(io, root, name, now, counters, meter):
-    from ..user_space import kept_files
-
-    snap = kept_files.read_with_stat(root / 'sent' / name)
+    snap = _bounded_kept_record(root / 'sent' / name, _RECORD_BYTES, meter)
     if snap is None:
         return False
-    raw, info = snap
-    if info.st_size > _RECORD_BYTES:
-        raise ValueError('unverified terminal receipt; count is partial')
-    meter[0] += len(raw)
+    raw, _info = snap
+    if raw is None:
+        raise ValueError('terminal receipt exceeds settlement read budget')
     payload = decode_strict_json(raw)
     if not isinstance(payload, dict):
         raise ValueError('unverified terminal receipt; count is partial')
@@ -316,9 +329,8 @@ def _reclaim_or_count_kept(io, root, name, now, counters, meter):
     deleted = False
     if _stamp(payload.get('sent_at')) and payload['sent_at'] <= now - io.retention_seconds:
         outcome, _, _ = io.reclaim(
-            root, _RECORD_BYTES, name, now - io.retention_seconds, only_host_reasons=_REASON_MESSAGES
+            root, _RECORD_BYTES, name, now - io.retention_seconds, only_host_reasons=_REASON_MESSAGES, meter=meter
         )
-        meter[0] += len(raw)
         if outcome == 'lock_busy':
             raise BlockingIOError('discarded receipt busy')
         deleted = outcome.startswith('deleted')

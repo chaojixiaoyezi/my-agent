@@ -3237,8 +3237,10 @@ def _maintain_kept_spool_receipt(
     *,
     diagnostics: dict | None = None,
     only_host_reasons=None,
+    meter=None,
 ) -> tuple[str, int, float]:
     from ..user_space import kept_files
+    from .host_delivery_settlement import _bounded_kept_record
 
     db_root, scope, _p_fam, _s_fam, active = kept_target
     if not active:
@@ -3252,7 +3254,8 @@ def _maintain_kept_spool_receipt(
         if before.st_size > read_limit:
             return "oversized", 0, 0.0
         with _delivery_terminal_path(pending, blocking=False):
-            snap = kept_files.read_with_stat(path)
+            snap = (kept_files.read_with_stat(path) if only_host_reasons is None
+                    else _bounded_kept_record(path, read_limit, meter))
             if snap is None:
                 return "missing", 0, 0.0
             raw, cur = snap
@@ -3316,12 +3319,12 @@ def _maintain_kept_spool_receipt(
         return reason, 0, 0.0
 
 
-def _maintain_spool_receipt(root, read_limit, name, cutoff, *, diagnostics=None, only_host_reasons=None):
+def _maintain_spool_receipt(root, read_limit, name, cutoff, *, diagnostics=None, only_host_reasons=None, meter=None):
     kept_target = _resolve_kept_delivery_target(Path(root), create=False)
     if kept_target is not None:
         return _maintain_kept_spool_receipt(
             Path(root), kept_target, read_limit, name, cutoff,
-            diagnostics=diagnostics, only_host_reasons=only_host_reasons,
+            diagnostics=diagnostics, only_host_reasons=only_host_reasons, meter=meter,
         )
     path, pending = root / "sent" / name, root / "pending" / name
     deleted_size = None

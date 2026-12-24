@@ -106,3 +106,15 @@ def test_normal_census_checkpoint_requests_a_nonblocking_write(tmp_path, monkeyp
         saved = settlement._publish_kept_shared_cursor(tmp_path, "gateway", "", {"phase": "pending"},
                                                       settlement.time.monotonic() + 5)
         assert saved and waits == [0]
+
+def test_saved_content_budget_reads_metadata_and_only_meters_materialized_bodies(tmp_path):
+    store = GatewayReplyDeliveryStore(tmp_path / "channel-delivery")
+    path = store._sent_path("request")
+    meter = [0]
+    with kept_files.writable_process_scope():
+        body = b"ordinary text receipt"
+        put_kept(path, body)
+        omitted, metadata = settlement._bounded_kept_record(path, len(body) - 1, meter)
+        assert omitted is None and metadata.st_size == len(body) and meter == [0]
+        exact, current = settlement._bounded_kept_record(path, len(body), meter)
+        assert exact == body and current == metadata and meter == [len(body)]
