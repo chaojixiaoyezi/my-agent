@@ -51,7 +51,7 @@ def _kept_files():
 
 def path_exists_kept_or_file(path: Path) -> bool:
     kept = _kept_files()
-    if kept.active_ref(path) is not None:
+    if kept.active_ref(path, for_write=False) is not None:
         return kept.exists(path)
     return path.exists()
 
@@ -86,15 +86,13 @@ def storage_has_turn_or_batch_rows(storage: ConversationStorage) -> bool:
         return True
     owner_root, conv_scope = resolved
     if not is_conv_table_marked(owner_root, guidance_table_marker(conv_scope)):
-        if not _kept_files().is_writable_process():
-            return True
-        GuidanceLedger(storage).pending_index().ensure_db_active()
+        return True
     return query_conv_turn_flags(owner_root, conv_scope, storage=storage).has_guidance_turn_or_batches
 
 
 def list_kept_or_dir_json_paths(directory: Path) -> list[Path]:
     kept = _kept_files()
-    if kept.active_dir(directory) is not None:
+    if kept.active_dir(directory, for_write=False) is not None:
         return [directory / name for name in kept.listing(directory, "*.json")]
     if not directory.is_dir():
         return []
