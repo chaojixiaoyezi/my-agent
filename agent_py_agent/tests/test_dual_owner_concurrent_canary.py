@@ -568,16 +568,18 @@ def test_configured_owner_capacity_keeps_request_in_inbox(tmp_path, monkeypatch)
     monkeypatch.setattr(requests, "admission", admission)
     paths = gateway_paths_from_root(tmp_path / "gateway")
     requests.ensure_gateway_folders(paths)
+    from agent_py_agent.tests.kept_helpers import kept_exists, kept_json, put_kept
+
     path = paths.inbox / "queued.json"
     payload = {"id": "queued", "user_id": "b", "kind": "ask", "created_at": 1}
-    path.write_text(json.dumps(payload))
+    put_kept(path, payload)
     claimed = []
     admission.try_acquire_report("a", 8, 500)
     try:
         request = SimpleNamespace(path=path, payload=payload)
         assert requests._admit_and_submit(paths, request, (limits, lambda *args: claimed.append(args))) == "blocked"
-        assert not claimed and path.exists()
-        assert json.loads(path.read_text())["admission_wait_reason"] == "owner_capacity"
+        assert not claimed and kept_exists(path)
+        assert kept_json(path)["admission_wait_reason"] == "owner_capacity"
     finally:
         admission.release("a")
 
@@ -681,16 +683,18 @@ def test_retired_pool_capacity_keeps_request_in_inbox(tmp_path, monkeypatch):
     limits = requests.AdmissionLimits.from_config(config, agent=agent)
     paths = gateway_paths_from_root(tmp_path / 'gateway')
     requests.ensure_gateway_folders(paths)
+    from agent_py_agent.tests.kept_helpers import kept_exists, kept_json, put_kept
+
     path = paths.inbox / 'queued.json'
     payload = {'id': 'queued', 'kind': 'ask', 'user_id': 'a', 'created_at': 1}
-    path.write_text(json.dumps(payload))
+    put_kept(path, payload)
     claimed = []
     request = SimpleNamespace(path=path, payload=payload)
     with pool.pin(old):
         pool.evict_soft_agent_id(id(old))
         assert requests._admit_and_submit(paths, request, (limits, lambda *a: claimed.append(a))) == 'blocked'
-        assert not claimed and path.exists()
-        assert json.loads(path.read_text())['admission_wait_reason'] == 'owner_capacity'
+        assert not claimed and kept_exists(path)
+        assert kept_json(path)['admission_wait_reason'] == 'owner_capacity'
     assert requests._admit_and_submit(paths, request, (limits, lambda *a: claimed.append(a))) == 'claimed'
     assert len(claimed) == 1
     requests.admission.release('a')
@@ -758,12 +762,14 @@ def test_post_precheck_capacity_race_requeues_and_retries(tmp_path, monkeypatch)
     old = pool.get(OwnerIdentity.provider_user('test', 'retired'), hard=False)
     competing, release_business = threading.Event(), threading.Event()
     executed, claims = [], []
+    from agent_py_agent.tests.kept_helpers import kept_json, kept_paths, put_kept
+
     payloads = {}
     for name in ('owner-a', 'owner-b'):
         payload = {'id': name, 'kind': 'ask', 'goal': 'original prompt', 'user_id': name,
                    'created_at': 1, 'metadata': {'channel': 'test', 'nested': {'keep': name}}}
         payloads[name] = payload
-        (paths.inbox / f'{name}.json').write_text(json.dumps(payload))
+        put_kept(paths.inbox / f'{name}.json', payload)
 
     def business(context):
         executed.append(context.request_id)
@@ -795,9 +801,9 @@ def test_post_precheck_capacity_race_requeues_and_retries(tmp_path, monkeypatch)
             futures.append(executor.submit(run, *claims[1]))
             loser = next(as_completed(futures, timeout=10))
             assert loser.result(timeout=10) is True
-            waiting = list(paths.inbox.glob('*.json'))
+            waiting = kept_paths(paths.inbox, '*.json')
             assert len(waiting) == 1, 'capacity race was permanently failed instead of requeued'
-            queued = json.loads(waiting[0].read_text())
+            queued = kept_json(waiting[0])
             request_id = queued['id']
             assert request_id not in executed
             assert queued['status'] == 'pending'
@@ -806,15 +812,15 @@ def test_post_precheck_capacity_race_requeues_and_retries(tmp_path, monkeypatch)
             assert not queued.get('execution_attempt_id') and not queued.get('lease_owner')
             for key, value in payloads[request_id].items():
                 assert queued[key] == value
-            assert not list(paths.terminal.glob('*.json'))
-            assert not list(paths.failed.glob('*.json'))
+            assert not kept_paths(paths.terminal, '*.json')
+            assert not kept_paths(paths.failed, '*.json')
             assert requests.admission.snapshot()['total'] == 1
             assert pool.gauges()['total_live_instances'] == 2
             leases.close()  # Keep the first request running: only release the retired instance's budget.
             retried = []
             assert requests.dispatch_pending_requests(paths, limits, lambda *args: retried.append(args)) == 1
             assert run(*retried[0]) is True
-            terminal = json.loads((paths.terminal / f'{request_id}.json').read_text())
+            terminal = kept_json(paths.terminal / f'{request_id}.json')
             assert terminal['status'] == 'ok'
         finally:
             release_business.set()
@@ -822,8 +828,8 @@ def test_post_precheck_capacity_race_requeues_and_retries(tmp_path, monkeypatch)
     assert sorted(executed) == sorted(payloads)
     assert requests.admission.snapshot()['total'] == 0
     assert pool.pinned_count == 0 and pool.retired_count == 0
-    assert not list(paths.inbox.glob('*.json'))
-    assert not list(paths.processing.glob('*.json'))
+    assert not kept_paths(paths.inbox, '*.json')
+    assert not kept_paths(paths.processing, '*.json')
 
 
 # LLM: Real queue/claim IO and pool, without model or network execution; preserves the canonical request fence for negative checks.
@@ -842,40 +848,44 @@ def _capacity_canary_claim(tmp_path):
     base = SimpleNamespace(config=config, _owner_pool=pool)
     paths = gateway_paths_from_root(tmp_path / 'gateway')
     requests.ensure_gateway_folders(paths)
+    from agent_py_agent.tests.kept_helpers import kept_json, put_kept
+
     path = paths.inbox / 'capacity.json'
-    path.write_text(json.dumps({'id': 'capacity', 'kind': 'ask', 'goal': 'original', 'user_id': 'a',
-                               'metadata': {'channel': 'test'}, 'created_at': 1}))
+    put_kept(path, {'id': 'capacity', 'kind': 'ask', 'goal': 'original', 'user_id': 'a',
+                    'metadata': {'channel': 'test'}, 'created_at': 1})
     claim = requests.claim_request(paths, path)
     assert claim is not None
-    return base, paths, claim, json.loads(claim.path.read_text())
+    return base, paths, claim, kept_json(claim.path)
 
 
 @pytest.mark.parametrize('changed', ['attempt', 'epoch', 'lease_owner', 'prompt', 'cancel', 'pending', 'terminal'])
 def test_capacity_requeue_rejects_stale_claim_or_existing_target(tmp_path, changed):
-    import json
+    from agent_py_agent.tests.kept_helpers import kept_bytes, kept_exists, kept_text, put_kept
 
     base, paths, claim, payload = _capacity_canary_claim(tmp_path)
     if changed in {'pending', 'terminal'}:
         folder = paths.inbox if changed == 'pending' else paths.terminal
-        (folder / claim.path.name).write_text('existing target bytes')
+        put_kept(folder / claim.path.name, 'existing target bytes')
     else:
         current = dict(payload)
         key = {'attempt': 'execution_attempt_id', 'epoch': 'lease_epoch', 'lease_owner': 'lease_owner',
                'prompt': 'goal', 'cancel': 'cancel_requested'}[changed]
         current[key] = 999 if changed == 'epoch' else True if changed == 'cancel' else 'changed'
-        claim.path.write_text(json.dumps(current))
-    before = claim.path.read_bytes()
+        put_kept(claim.path, current)
+    before = kept_bytes(claim.path)
     with pytest.raises((requests.DataCorruptionError, InterruptedError)):
         requests._requeue_owner_capacity(paths, claim.path, payload)
-    assert claim.path.read_bytes() == before
+    assert kept_bytes(claim.path) == before
     if changed in {'pending', 'terminal'}:
-        assert (folder / claim.path.name).read_text() == 'existing target bytes'
+        assert kept_text(folder / claim.path.name) == 'existing target bytes'
     else:
-        assert not (paths.inbox / claim.path.name).exists()
+        assert not kept_exists(paths.inbox / claim.path.name)
     assert base._owner_pool.pinned_count == 0
 
 
 def test_business_capacity_exception_is_not_requeued(tmp_path, monkeypatch):
+    from agent_py_agent.tests.kept_helpers import kept_exists
+
     base, paths, claim, payload = _capacity_canary_claim(tmp_path)
     effects = []
 
@@ -888,6 +898,6 @@ def test_business_capacity_exception_is_not_requeued(tmp_path, monkeypatch):
     with pytest.raises(PoolCapacityExceededError, match='after side effect'):
         requests._process_claimed_gateway_request_path(base, paths, claim.path, 'worker', claim=claim)
     assert effects == [claim.request_id]
-    assert claim.path.exists() and not (paths.inbox / claim.path.name).exists()
+    assert kept_exists(claim.path) and not kept_exists(paths.inbox / claim.path.name)
     assert read_json_file(claim.path)['execution_attempt_id'] == payload['execution_attempt_id']
     assert base._owner_pool.pinned_count == 0
