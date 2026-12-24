@@ -114,17 +114,31 @@ def _encode(text, *, kind="assistant_commentary"):
 @pytest.mark.skipif(os.name == "nt", reason="松散流物理清退需原生 POSIX")
 @pytest.mark.parametrize("legacy", [False, True], ids=["done", "legacy-response"])
 def test_wire_progress_and_sse_resume_after_seal(tmp_path, monkeypatch, legacy):
+    from contextlib import nullcontext
+
+    from agent_py_agent.agent.user_space import kept_files
+    from agent_py_agent.tests.kept_helpers import put_kept
+
+    scope = kept_files.writable_process_scope(False) if legacy else nullcontext()
+    with scope:
+        _run_wire_progress_and_sse_resume_after_seal(tmp_path, monkeypatch, legacy, put_kept)
+
+
+def _run_wire_progress_and_sse_resume_after_seal(tmp_path, monkeypatch, legacy, put_kept):
     paths = gateway_paths_from_root(tmp_path / "gateway")
     loose = _settled_replay(paths)
-    loose.touch()
-    if legacy:
-        loose = loose.replace(paths.responses / loose.name)
     original = [_encode("第 1 行"), _encode("不应公开", kind="thinking"), _encode("第 3 行")]
     original += [_encode("内部账", kind="thinking") for _ in range(4, 201)]
     original += [_encode(f"公开第 {row} 行") for row in range(201, 207)]
     original += [_encode("末尾内部事件", kind="thinking")]
     content = b"".join(original) + b'{"kind":"assistant_commentary","text":"half'
-    loose.write_bytes(content)
+    if legacy:
+        loose.parent.mkdir(parents=True, exist_ok=True)
+        loose.touch()
+        loose = loose.replace(paths.responses / loose.name)
+        loose.write_bytes(content)
+    else:
+        put_kept(loose, content)
     monkeypatch.setattr(request_event_routes, "STREAM_CHUNK_READ_MAX_BYTES", 1024)
 
     with _running_http(paths) as port:
@@ -187,9 +201,11 @@ def test_wire_progress_and_sse_resume_after_seal(tmp_path, monkeypatch, legacy):
 
 @pytest.mark.skipif(os.name == "nt", reason="松散流物理清退需原生 POSIX")
 def test_sealed_sse_cursor_pins_verified_record_and_corrupt_index_defers(tmp_path, monkeypatch):
+    from agent_py_agent.tests.kept_helpers import put_kept
+
     paths = gateway_paths_from_root(tmp_path / "gateway")
     loose = _settled_replay(paths)
-    loose.write_bytes(b"".join(_encode(str(row)) for row in range(40)))
+    put_kept(loose, b"".join(_encode(str(row)) for row in range(40)))
     _seal(paths)
     observed = []
     original = owner_retention.lookup_sealed_receipt
@@ -229,11 +245,13 @@ def test_unfinished_terminal_reference_keeps_loose_stream(tmp_path):
 
 
 def test_oversize_archive_source_stays_loose_and_read_is_bounded(tmp_path, monkeypatch):
+    from agent_py_agent.tests.kept_helpers import put_kept
+
     paths = gateway_paths_from_root(tmp_path / "gateway")
     _, _, loose = _settled(paths, REQUEST)
     row = _encode("进度" * 30)
     offset = owner_retention._RECEIPT_MAX_FILE_BYTES // len(row) + 1
-    loose.write_bytes(row * offset)
+    put_kept(loose, row * offset)
     report = owner_retention.seal_gateway_receipts_slice(paths, before=100, max_entries=8, max_ms=1000)
     assert report["sealed_requests"] == 0 and loose.exists()
     assert report["deferred_requests"][0]["reason"] == "source_exceeds_read_limit"
