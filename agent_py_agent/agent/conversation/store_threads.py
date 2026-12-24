@@ -1751,7 +1751,7 @@ class ThreadStore:
             lock_scope = (
                 nullcontext()
                 if thread_locked
-                else locked_json_path(path, **({} if blocking else {"blocking": False}))
+                else locked_file_transition(path, blocking=blocking)
             )
             with lock_scope:
                 db_key = str(kept_files.db_path_for_root(ref.root, "user"))

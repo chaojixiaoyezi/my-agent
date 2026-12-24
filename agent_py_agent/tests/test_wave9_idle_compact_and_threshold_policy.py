@@ -13,6 +13,7 @@ from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.gateway_parts import compact_operations as idle
 from agent_py_agent.agent.gateway_parts import control_service as control
 from agent_py_agent.agent.settings.config import AgentConfig
+from agent_py_agent.tests.kept_helpers import kept_bytes
 from agent_py_agent.tests.test_gateway_conversation_compact import (
     _agent,
     _context,
@@ -64,7 +65,7 @@ def test_gateway_status_is_read_only_without_model_or_generation(conversation, m
     monkeypatch.setattr(control, "_request_agent_for_scope", lambda *_: agent)
     monkeypatch.setattr(control, "_conversation_thread_for_scope", lambda *_: store.threads.require(row.thread_id))
     monkeypatch.setattr(control, "_execute_registered_compact_control", lambda *_: pytest.fail("status ran summary"))
-    before = store.storage.thread_path(row.thread_id).read_bytes()
+    before = kept_bytes(store.storage.thread_path(row.thread_id))
     result = control._execute_compact_control(agent, None, parse_conversation_control("/compact status"),
         control.GatewayControlScope("user", "chat", "conversation"))
     assert result.ok
@@ -73,7 +74,7 @@ def test_gateway_status_is_read_only_without_model_or_generation(conversation, m
         "thread_override": 71, "user_override": None, "admin_default": 80}
     assert result.details["idle_auto_compact"]["last_idle_compacted_activity_gen"] == 3
     assert result.details["compact_generation"] == row.compact_generation
-    assert store.storage.thread_path(row.thread_id).read_bytes() == before
+    assert kept_bytes(store.storage.thread_path(row.thread_id)) == before
 
 
 # LLM: 本地压缩回归；副作用仅限测试数据，替身不代表真实供应商，保留原Store/CAS及错误断言。
@@ -87,11 +88,11 @@ def test_cli_status_dispatch_is_read_only(conversation):
 
     store, row = conversation
     agent = SimpleNamespace(config=AgentConfig(), conversation_store=store)
-    before = store.storage.thread_path(row.thread_id).read_bytes()
+    before = kept_bytes(store.storage.thread_path(row.thread_id))
     result = execute_chat_control(ChatControlExecution(agent, False,
         ChatControlState(False, 0, "", 0, row.thread_id)), parse_conversation_control("/compact status"))
     assert result.ok and result.details["compact_policy"]["effective_percent"] == 80
-    assert store.storage.thread_path(row.thread_id).read_bytes() == before
+    assert kept_bytes(store.storage.thread_path(row.thread_id)) == before
 
 
 # LLM: 状态读取走真实策略，不写会话，不用展示文字计算阈值。
@@ -103,13 +104,13 @@ def test_status_reports_relative_idle_window(conversation, trigger):
     store, row = conversation
     row = store.threads.update_atomic(row.thread_id, lambda t: replace(t,
         metadata={"settings": {"compact_trigger_percent": trigger}}))
-    before = store.storage.thread_path(row.thread_id).read_bytes()
+    before = kept_bytes(store.storage.thread_path(row.thread_id))
     result = compact_status_result(SimpleNamespace(config=AgentConfig()), row)
     policy = result.details["idle_policy"]
     assert policy.get("trigger_percent_of_compact_window") == 60
     assert policy.get("effective_compact_trigger_percent") == trigger
     assert policy.get("effective_window_percent") == round(trigger * 60 / 100, 2)
-    assert store.storage.thread_path(row.thread_id).read_bytes() == before
+    assert kept_bytes(store.storage.thread_path(row.thread_id)) == before
 
 
 # LLM: 本地压缩回归；副作用仅限测试数据，替身不代表真实供应商，保留原Store/CAS及错误断言。
@@ -238,9 +239,9 @@ def test_ineligible_native_maintenance_never_migrates_empty_model(tmp_path, monk
         agent.config.memory_compact_idle_trigger_percent = 0
     monkeypatch.setattr(idle, "idle_compact_busy_state", lambda *_: "pending_approval" if scenario == "busy" else "")
     monkeypatch.setattr(idle, "inspect_conversation_context", lambda *_: SimpleNamespace(projected_tokens=1, context_window_tokens=1000000))
-    before = store.storage.thread_path(row.thread_id).read_bytes()
+    before = kept_bytes(store.storage.thread_path(row.thread_id))
     idle.idle_compact_maintenance_tick(agent, cursor={}, now=101.0 if scenario == "not_idle" else 7400.0)
-    assert store.storage.thread_path(row.thread_id).read_bytes() == before
+    assert kept_bytes(store.storage.thread_path(row.thread_id)) == before
 
 
 # LLM: 本地压缩回归；副作用仅限测试数据，替身不代表真实供应商，保留原Store/CAS及错误断言。
@@ -594,12 +595,12 @@ def test_idle_failure_store_refuses_stale_baseline(summary_case, change):
         path = store.storage.message_path(row.thread_id)
         data = path.read_bytes()
         path.write_bytes(data.replace("原始".encode(), "改写".encode()) if change == "rewrite" else data + b"{broken\n")
-    before = store.storage.thread_path(row.thread_id).read_bytes()
+    before = kept_bytes(store.storage.thread_path(row.thread_id))
     with pytest.raises(IdleCompactActivityChanged):
         store.threads.record_compact_failure(row.thread_id, failure_code="COMPACT_CANDIDATE_TOO_LARGE",
             expected_generation=row.compact_generation, expected_user_activity_generation=row.metadata["user_activity_generation"],
             expected_message_tail=marker, now=7402.0)
-    assert store.storage.thread_path(row.thread_id).read_bytes() == before
+    assert kept_bytes(store.storage.thread_path(row.thread_id)) == before
     latest = store.threads.require(row.thread_id)
     assert latest.compact_consecutive_failures == 2 and latest.compact_failure_code == "COMPACT_PREVIOUS_FAILURE"
 
@@ -609,30 +610,27 @@ def test_idle_failure_store_refuses_stale_baseline(summary_case, change):
 def _append_with_held_message_lock(root, thread_id, written, release):
     from contextlib import contextmanager
 
-    from agent_py_agent.agent.common import json_io
-
     store = ConversationStore(root)
-    message_path = store.storage.message_path(thread_id)
-    original = json_io._locked_json_path
+    original = store.messages._thread_and_tx_scope
 
-    # LLM: 包装原锁但不替换其线程锁或OS排他锁；只在真实写入结束、原锁退出之前暂停。
-    # 函数用途: 暴露消息已落盘且追加锁仍被持有的确定观察点。
+    # LLM: 包装原追加写事务但不替换其线程锁或跨进程事务锁；只在真实写入结束、原锁退出之前暂停。
+    # 函数用途: 暴露消息已落盘且追加写锁仍被持有的确定观察点。
     @contextmanager
-    def hold_after_write(path, **kwargs):
-        with original(path, **kwargs):
-            yield
-            if path == message_path:
+    def hold_after_write(tid, path):
+        with original(tid, path) as scope:
+            yield scope
+            if tid == thread_id:
                 written.set()
                 assert release.wait(20), "父进程未按约释放真实消息锁"
 
-    json_io._locked_json_path = hold_after_write
+    store.messages._thread_and_tx_scope = hold_after_write
     try:
         store.messages.append({"thread_id": thread_id, "role": "assistant", "content": "跨进程持锁追加"})
     finally:
-        json_io._locked_json_path = original
+        store.messages._thread_and_tx_scope = original
 
 
-# LLM: spawn进程走真实append，父进程非阻塞探针确认OS锁确实繁忙后再等待原阻塞锁；不用sleep猜竞争时序。
+# LLM: spawn进程走真实append，父进程非阻塞探针确认跨进程写事务确实繁忙后再等待原阻塞锁；不用sleep猜竞争时序。
 # 函数用途: 证明失败记录等到消息写者放锁后会重读指纹并拒绝旧候选，原有失败数不增不清零。
 def test_idle_failure_cas_waits_for_real_message_append_lock(summary_case, monkeypatch):
     import multiprocessing
@@ -640,8 +638,8 @@ def test_idle_failure_cas_waits_for_real_message_append_lock(summary_case, monke
     from concurrent.futures import ThreadPoolExecutor
     from contextlib import contextmanager
 
-    from agent_py_agent.agent.common import json_io
     from agent_py_agent.agent.conversation.store_threads import IdleCompactActivityChanged
+    from agent_py_agent.agent.user_space import kept_files
 
     _agent_value, store, row = summary_case
     marker, errors = store.messages.tail_marker_report(row.thread_id)
@@ -652,24 +650,24 @@ def test_idle_failure_cas_waits_for_real_message_append_lock(summary_case, monke
     contended = threading.Event()
     writer = context.Process(target=_append_with_held_message_lock,
         args=(str(store.storage.root), row.thread_id, written, release))
-    original = json_io.locked_json_path
+    original = kept_files.transaction
 
-    # LLM: 探针与真正等待都调用原双层锁，只有非阻塞取得真实OS锁失败后才通知主线程释放写者。
-    # 函数用途: 记录本次失败存储确实遇到了另一进程持有的消息锁。
+    # LLM: 探针与真正等待都调用原写事务，只有非阻塞取得跨进程SQLite写锁失败后才通知主线程释放写者。
+    # 函数用途: 记录本次失败存储确实遇到了另一进程持有的消息追加写事务锁。
     @contextmanager
-    def observe_contention(path, **kwargs):
-        if path == store.storage.message_path(row.thread_id):
+    def observe_contention(root, *, scope="gateway", durable=True, wait_ms=None):
+        if scope == "user" and wait_ms is None and not contended.is_set():
             with pytest.raises(BlockingIOError):
-                with original(path, blocking=False):
+                with original(root, scope=scope, durable=durable, wait_ms=0):
                     pass
             contended.set()
-        with original(path, **kwargs):
-            yield
+        with original(root, scope=scope, durable=durable, wait_ms=wait_ms) as conn:
+            yield conn
 
     writer.start()
     try:
         assert written.wait(15), "子进程未完成真实append"
-        monkeypatch.setattr(json_io, "locked_json_path", observe_contention)
+        monkeypatch.setattr(kept_files, "transaction", observe_contention)
         with ThreadPoolExecutor(max_workers=1) as executor:
             future = executor.submit(store.threads.record_compact_failure, row.thread_id,
                 failure_code="COMPACT_CANDIDATE_TOO_LARGE", expected_generation=row.compact_generation,

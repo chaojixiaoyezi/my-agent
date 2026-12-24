@@ -112,13 +112,13 @@ def _build(kind, base):
             assert identity in {row.agent_id for row in store.agents()}
 
         return store, store.path, write
-    store = GatewayIngressStore(base / 'channel-delivery')
+    store = GatewayIngressStore(base / 'ingress-spool')
 
     def write(number):
         row, new, conflict = store.put_if_absent(_record(number))
         assert row.ingress_id == _record(number).ingress_id and new and not conflict
 
-    return store, base / 'channel-delivery' / 'ingress' / 'index.sqlite3', write
+    return store, base / 'ingress-spool' / 'ingress' / 'index.sqlite3', write
 
 
 @pytest.mark.parametrize('kind,fault,portable', [
@@ -514,7 +514,7 @@ def test_local_schema_recheck_ends_initializer_transaction(tmp_path, monkeypatch
 
 
 def test_ingress_maintenance_reprojects_and_canonical_record_still_deduplicates(tmp_path):
-    store = GatewayIngressStore(tmp_path / 'channel-delivery')
+    store = GatewayIngressStore(tmp_path / 'ingress-spool')
     record = _record(0)
     assert store.put_if_absent(record)[1] is True
     index = store._index

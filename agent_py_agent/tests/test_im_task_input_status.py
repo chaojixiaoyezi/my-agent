@@ -98,7 +98,9 @@ def test_bad_referenced_state_is_unavailable_instead_of_zero(background,damage):
         path = background.store.tasks.storage.task_path(background.task_id)
     else:
         path = background.store.threads.storage.thread_path(background.thread.thread_id)
-    path.write_text('not-json')
+    from agent_py_agent.tests.kept_helpers import put_kept
+
+    put_kept(path, 'not-json')
     facts = im_task_status_facts(background.agent,source,scope)
     assert facts == {'available':False}
     text = render_conversation_task_status(ConversationTaskStatus(im_task_status=facts))

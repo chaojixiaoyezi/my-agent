@@ -640,15 +640,18 @@ def test_every_host_state_item_is_read_only_for_file_tools(tmp_path, monkeypatch
     home = _home(tmp_path)
     main = home["main"]
     target = main / relative
-    before = target.read_bytes()
     policy = _admin_policy(home, monkeypatch)
+    registries = (_registry(home["ws"]), _registry(main, owner_scope=main, roots=[main]))
+    if not target.exists():
+        _put(target, "HOST")
+    before = target.read_bytes()
 
     decision = policy.check_write(target)
     managed = policy.host_managed_store(target) is not None
     expected = "PATH_HOST_MANAGED_STORE_BLOCKED" if managed else STATE_CODE
     assert (decision.allowed, decision.code) == (False, expected)
     assert policy.check(target).allowed is not managed, "整机服务队列拒读写，其余状态只拒写"
-    for tools in (_registry(home["ws"]), _registry(main, owner_scope=main, roots=[main])):
+    for tools in registries:
         outcome = tools["write_file"].execute({"path": str(target), "content": "x"})
         assert (outcome.ok, outcome.error_code) == (False, expected), outcome.output
     assert target.read_bytes() == before
