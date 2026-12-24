@@ -747,6 +747,22 @@ def _kept_source_page(root, pattern, cursor, count):
     return names, {} if complete else {"kept_after": next_after}, complete
 
 
+class _InvalidPublicationPosition(ValueError):
+    """已发布页头的普通位置字段不是可解析的整数，不改写原行。"""
+
+
+def _unavailable_published_pages(pages, error):
+    detail = {"code": "SESSION_LIST_PROJECTION_UNAVAILABLE", "reason": type(error).__name__,
+              "effect_outcome": "not_started", "next_action": "retry after index maintenance"}
+    if isinstance(error, _InvalidPublicationPosition):
+        detail.update(code="SESSION_LIST_PUBLICATION_POSITION_INVALID", field="task_change_position",
+                      reason=str(error), count=1, next_action="repair the retained publication header")
+        logger.warning("SESSION_LIST_PUBLICATION_POSITION_INVALID field=task_change_position reason=%s count=1", error)
+    for page in pages.values():
+        page.update(coverage="unavailable", load_errors=[detail.copy()])
+    return pages
+
+
 class SessionListIndex:
     """每次查询内存与正文读取有界，SQLite只作检索；删除索引不会删除或改变业务记录。"""
 
@@ -2911,6 +2927,33 @@ class SessionListIndex:
                 keyed[row["filter_key"]].append(row)
         return keyed
 
+    def _page_meta_values(self, conn, keys, *, runtime):
+        """在调用方自己的连接上一次取齐普通页头字段，不改变连接或事务。"""
+        slots = ",".join("?" for key in keys)
+        if runtime:
+            t = self._rt_info
+            assert t is not None
+            rows = conn.execute(
+                f"SELECT key, value FROM conv_list_meta WHERE index_kind=? AND conv_scope=? AND key IN ({slots})",
+                (t.index_kind, t.conv_scope, *keys),
+            )
+            return {key: str(value) for key, value in rows}
+        return dict(conn.execute(f"SELECT key, value FROM meta WHERE key IN ({slots})", keys))
+
+    def _published_head(self, conn, *, runtime):
+        version = "generation" if self._tracks_task_changes else "revision"
+        meta = self._page_meta_values(
+            conn, ("page_epoch", version, "task_change_position", "complete", "directory"), runtime=runtime,
+        )
+        epoch = meta.get("page_epoch")
+        if not epoch:
+            return None  # 尚未发表任何一页；调用方保留 initializing 状态。
+        try:
+            position = int(meta.get("task_change_position", "0"))
+        except (OverflowError, TypeError, ValueError) as exc:
+            raise _InvalidPublicationPosition(f"expected an integer; {type(exc).__name__}") from exc
+        return f"{epoch}:{meta.get(version, '0')}", position, meta.get("complete") == "1", meta.get("directory", "")
+
     def refresh_page(self, *, budget) -> dict:
         """维护方显式推进一片，不等待前台持有的索引写锁。"""
         if self._rt_active(wait_ms=0):
@@ -2918,9 +2961,10 @@ class SessionListIndex:
             assert t is not None
             cutoff = time.time() - _LIST_CURSOR_TTL_SECONDS
             with kept_files._borrow_read_connection(t.owner_root, "user") as ro_conn:
-                epoch = self._rt_meta(ro_conn, "page_epoch")
-                complete_now = self._rt_meta(ro_conn, "complete") == "1"
-                dir_matches = self._rt_meta(ro_conn, "directory") == self._rt_kept_dir_stamp(ro_conn)
+                meta = self._page_meta_values(ro_conn, ("page_epoch", "complete", "directory"), runtime=True)
+                epoch = meta.get("page_epoch")
+                complete_now = meta.get("complete") == "1"
+                dir_matches = meta.get("directory", "") == self._rt_kept_dir_stamp(ro_conn)
                 has_expired_tombstones = (
                     t.index_kind == "sessiontasklist"
                     and ro_conn.execute(
@@ -2979,15 +3023,11 @@ class SessionListIndex:
         pages = {key: {"items": [], "next_cursor": None, "coverage": "initializing", "load_errors": [],
                        "generation": None, "publication_position": 0} for key in keys}
         rows_by_key = {}
+
         try:
             runtime = self._rt_active(wait_ms=0)
         except (OSError, sqlite3.Error) as error:
-            for page in pages.values():
-                page.update(coverage="unavailable", load_errors=[{
-                    "code": "SESSION_LIST_PROJECTION_UNAVAILABLE", "reason": type(error).__name__,
-                    "effect_outcome": "not_started", "next_action": "retry after index maintenance",
-                }])
-            return pages
+            return _unavailable_published_pages(pages, error)
         if runtime:
             t = self._rt_info
             assert t is not None
@@ -2999,12 +3039,11 @@ class SessionListIndex:
                     conn.row_factory = sqlite3.Row
                     conn.execute("BEGIN")
                     source = self._rt_kept_dir_stamp(conn)
-                    if not self._rt_meta(conn, "page_epoch"):
+                    head = self._published_head(conn, runtime=True)
+                    if head is None:
                         return pages
-                    generation = self._rt_page_generation(conn)
-                    publication = int(self._rt_meta(conn, "task_change_position", "0"))
-                    complete = self._rt_meta(conn, "complete") == "1"
-                    stale = self._rt_meta(conn, "directory") != source
+                    generation, publication, complete, directory = head
+                    stale = directory != source
                     now = time.time()
                     for key, page in pages.items():
                         page.update(generation=generation, publication_position=publication)
@@ -3022,13 +3061,8 @@ class SessionListIndex:
                         rows = self._rt_read_page_rows(conn, key, after, position, limit + 1)
                         rows_by_key[key] = (rows, position, issued)
                         page["coverage"] = "stale" if stale else "complete" if complete else "partial"
-            except (OSError, sqlite3.Error) as error:
-                for page in pages.values():
-                    page.update(coverage="unavailable", load_errors=[{
-                        "code": "SESSION_LIST_PROJECTION_UNAVAILABLE", "reason": type(error).__name__,
-                        "effect_outcome": "not_started", "next_action": "retry after index maintenance",
-                    }])
-                return pages
+            except (OSError, sqlite3.Error, _InvalidPublicationPosition) as error:
+                return _unavailable_published_pages(pages, error)
         else:
             try:
                 if not self.path.is_file():
@@ -3045,12 +3079,11 @@ class SessionListIndex:
                         return int(ticks_left <= 0 or (deadline is not None and time.monotonic() >= deadline))
                     conn.set_progress_handler(meter, 256)
                     conn.execute("BEGIN")
-                    if not self._meta(conn, "page_epoch"):
+                    head = self._published_head(conn, runtime=False)
+                    if head is None:
                         return pages
-                    generation = self._page_generation(conn)
-                    publication = int(self._meta(conn, "task_change_position", "0"))
-                    complete = self._meta(conn, "complete") == "1"
-                    stale = self._meta(conn, "directory") != source
+                    generation, publication, complete, directory = head
+                    stale = directory != source
                     now = time.time()
                     for key, page in pages.items():
                         page.update(generation=generation, publication_position=publication)
@@ -3065,13 +3098,8 @@ class SessionListIndex:
                         rows = self._read_page_rows(conn, key, after, position, limit + 1)
                         rows_by_key[key] = (rows, position, issued)
                         page["coverage"] = "stale" if stale else "complete" if complete else "partial"
-            except (OSError, sqlite3.Error) as error:
-                for page in pages.values():
-                    page.update(coverage="unavailable", load_errors=[{
-                        "code": "SESSION_LIST_PROJECTION_UNAVAILABLE", "reason": type(error).__name__,
-                        "effect_outcome": "not_started", "next_action": "retry after index maintenance",
-                    }])
-                return pages
+            except (OSError, sqlite3.Error, _InvalidPublicationPosition) as error:
+                return _unavailable_published_pages(pages, error)
 
         payloads = {}
         remaining = _LIST_PAGE_SOURCE_MAX_BYTES
