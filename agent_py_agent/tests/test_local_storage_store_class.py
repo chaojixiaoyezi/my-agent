@@ -85,19 +85,33 @@ class TestLocalStoreRecords:
             assert result.title == "Test Title"
 
     def test_upsert_record_creates_content_file(self) -> None:
-        """测试 upsert_record 创建正文文件。"""
+        """测试 upsert_record 短正文入库、长正文落盘摘要文件。"""
+        from agent_py_agent.agent.local_storage.models import PREVIEW_CHARS
+
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = Path(tmpdir) / "test.db"
             store = LocalStore(db_path, enable_fts=False)
-            result = store.upsert_record(
+            short_result = store.upsert_record(
                 source_type="memory",
                 source_id="mem-001",
                 title="Memory Title",
                 content="Memory Content Here",
             )
-            bucket = hashlib.sha256(result.id.encode()).hexdigest()[:2]
-            content_path = Path(store.files_dir) / bucket / f"{result.id}.txt"
-            assert content_path.read_text(encoding="utf-8") == "Memory Content Here"
+            short_fetched = store.get_record(short_result.id)
+            assert short_fetched is not None
+            assert short_fetched.content == "Memory Content Here"
+            assert short_fetched.content_path == ""
+
+            long_content = "Memory Content Here " * (PREVIEW_CHARS // 20 + 10)
+            result = store.upsert_record(
+                source_type="memory",
+                source_id="mem-002",
+                title="Long Memory Title",
+                content=long_content,
+            )
+            digest = hashlib.sha256(long_content.encode("utf-8")).hexdigest()
+            content_path = Path(store.files_dir) / digest[:2] / f"{digest}.txt"
+            assert content_path.read_text(encoding="utf-8") == long_content
             assert store.get_record(result.id).content_path == content_path.relative_to(store.root).as_posix()
 
     def test_get_record_by_id(self) -> None:

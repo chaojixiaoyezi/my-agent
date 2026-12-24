@@ -719,7 +719,11 @@ def _advance(store, ticket, now, idle, *, catchup=None):
     lock = records._derived_lock_path(store)
     fd = open_directory_beneath(root, lock.parent.relative_to(root).parts, require_dir_fd=True)
     try:
-        sidecar = state._private_leaf(fd, lock.name + ".lock")
+        lock_name = lock.name + ".lock"
+        sidecar = state._private_leaf(fd, lock_name)
+        if sidecar is None:
+            os.close(os.open(lock_name, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=fd))
+            sidecar = state._private_leaf(fd, lock_name)
         if not sidecar or sidecar[2]:
             return _refused("LOCAL_STORE_MUTATION_GATE_UNAVAILABLE")
         with (state._existing_sidecar(lock, fd, _Existing(sidecar), _lock_deadline(budget)) as verify,

@@ -29,6 +29,8 @@ from agent_py_agent.tests.test_fr_ls_body_read import (
 def _attach(conn, row, text):
     data = text.encode()
     revision = inventory.version(row)
+    conn.execute("DELETE FROM ls_body WHERE record_id=?", (row["id"],))
+    conn.execute("DELETE FROM ls_body_revision WHERE record_id=?", (row["id"],))
     conn.execute("INSERT INTO ls_body_revision VALUES (?,?,?,?,?,?,?)",
                  (row["id"], revision, len(data), len(text), hashlib.sha256(data).hexdigest(), 1, "committed"))
     conn.execute("INSERT INTO ls_body VALUES (?,?,?,?)", (row["id"], revision, 0, data))
@@ -47,7 +49,7 @@ def test_committed_source_presence_changes_between_snapshots(tmp_path, monkeypat
         _attach(conn, flag, "other")   # The global body store is nonempty in both snapshots.
         if change == "removed":
             _attach(conn, row, text)
-    s._content_file(item.id).unlink()
+    s._resolve_content_path(item.content_path).unlink()
     original, transitions = s._passive_connection, []
 
     def next_snapshot():
@@ -62,6 +64,9 @@ def test_committed_source_presence_changes_between_snapshots(tmp_path, monkeypat
         return original()
 
     monkeypatch.setattr(s, "_passive_connection", next_snapshot)
+    from agent_py_agent.agent.local_storage import records as records_module
+    # 私有目录普通路径已复用同事务连接，通过未核实目录分支触发被动连接快照比对。
+    monkeypatch.setattr(records_module, "body_folder_private", lambda _folder: None)
     with pytest.raises(BlockingIOError, match="LS_BODY_READ_SNAPSHOT_CHANGED"):
         s.get_record(item.id)
     assert transitions == [change]
@@ -75,7 +80,7 @@ def test_fts_prepare_uses_its_own_store_and_selection(tmp_path, monkeypatch, own
     item = _write(s)
     if mode == "private-body":
         _insert_chunks(s, LONG.encode())
-    s._content_file(item.id).unlink()
+    s._resolve_content_path(item.content_path).unlink()
     if mode == "legacy-folder":
         s.root.chmod(0o755)
     obs = _observe_reads(s, monkeypatch)
@@ -93,7 +98,7 @@ def test_fts_prepare_uses_its_own_store_and_selection(tmp_path, monkeypatch, own
 def test_absent_or_unrecognized_body_catalog_is_not_a_legacy_preview(tmp_path, owner, layout):
     store = _store(tmp_path / "owners" / owner)
     item = _write(store)
-    store._content_file(item.id).unlink()
+    store._resolve_content_path(item.content_path).unlink()
     with closing(sqlite3.connect(store.db_path)) as conn:
         conn.row_factory = sqlite3.Row
         with conn:

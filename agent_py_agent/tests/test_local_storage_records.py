@@ -185,15 +185,29 @@ class TestUpsertRecordUpdate:
 
 class TestUpsertRecordContent:
     def test_upsert_record_saves_content_to_file(self, tmp_path):
+        from agent_py_agent.agent.local_storage.models import PREVIEW_CHARS
+
         store = MinimalStore(tmp_path)
+        short = store.upsert_record(
+            source_type="test",
+            source_id="file-test-short",
+            title="T",
+            content="file content here",
+        )
+        assert short.content == "file content here"
+        assert short.content_path == ""
+        assert store.get_record(short.id).content == "file content here"
+
+        long_content = "file content here " * (PREVIEW_CHARS // 18 + 10)
         result = store.upsert_record(
             source_type="test",
             source_id="file-test",
             title="T",
-            content="file content here",
+            content=long_content,
         )
-        assert result.content == "file content here"
+        assert result.content == long_content
         assert result.content_path
+        assert store._resolve_content_path(result.content_path).read_text(encoding="utf-8") == long_content
 
     def test_upsert_record_long_content(self, tmp_path):
         store = MinimalStore(tmp_path)
@@ -254,17 +268,30 @@ class TestLogRecord:
 
 class TestContentFilePath:
     def test_content_file_path_format(self, tmp_path):
+        from agent_py_agent.agent.local_storage.models import PREVIEW_CHARS
+
         store = MinimalStore(tmp_path)
+        short = store.upsert_record(
+            source_type="test",
+            source_id="path-short",
+            title="T",
+            content="c",
+        )
+        assert short.id.startswith("rec-")
+        assert store.get_record(short.id).content == "c"
+        assert store.get_record(short.id).content_path == ""
+
+        long_content = "c" * (PREVIEW_CHARS + 1)
         record = store.upsert_record(
             source_type="test",
             source_id="path",
             title="T",
-            content="c",
+            content=long_content,
         )
-        bucket = hashlib.sha256(record.id.encode()).hexdigest()[:2]
-        relative_path = Path(bucket) / f"{record.id}.txt"
+        digest = hashlib.sha256(long_content.encode("utf-8")).hexdigest()
+        relative_path = Path(digest[:2]) / f"{digest}.txt"
         assert record.id.startswith("rec-")
-        assert (store.files_dir / relative_path).read_text(encoding="utf-8") == "c"
+        assert (store.files_dir / relative_path).read_text(encoding="utf-8") == long_content
         assert Path(store.get_record(record.id).content_path) == Path("files") / relative_path
 
 
@@ -281,16 +308,19 @@ class TestStoredPath:
         assert not stored.startswith("/")
 
     def test_resolve_content_path_absolute(self, tmp_path):
+        from agent_py_agent.agent.local_storage.models import PREVIEW_CHARS
+
         store = MinimalStore(tmp_path)
+        long_content = "c" * (PREVIEW_CHARS + 1)
         result = store.upsert_record(
             source_type="test",
             source_id="abs",
             title="T",
-            content="c",
+            content=long_content,
         )
         resolved = store._resolve_content_path(result.content_path)
         assert resolved.exists()
-        assert resolved.read_text() == "c"
+        assert resolved.read_text(encoding="utf-8") == long_content
 
 
 class TestEdgeCases:
