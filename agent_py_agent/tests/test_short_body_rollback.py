@@ -30,6 +30,51 @@ def _stamp(path):
     return st.st_ino, st.st_mode, st.st_ctime_ns, path.read_bytes()
 
 
+def _snapshot_inventory(store):
+    with store._connection() as conn:
+        raw_cursor = _read_local_state(conn, records.SHORT_BODY_CURSOR)
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='maintenance_short_bodies'"
+        ).fetchone() is not None
+        rows = conn.execute("SELECT rid, version, present FROM maintenance_short_bodies").fetchall() if has_table else None
+    return raw_cursor, rows
+
+
+def _materialize_legacy_short(store, row, *, prior_inventory=None):
+    from agent_py_agent.agent.local_storage.body_chunks import delete_stored_body_in
+
+    path = local._path(store, row)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(row.content, encoding="utf-8")
+    path.chmod(0o600)
+    lock_path = path.with_suffix(".txt.lock")
+    lock_path.touch(mode=0o600)
+    lock_path.chmod(0o600)
+    gate = records._derived_lock_path(store)
+    gate_lock = gate.with_name(gate.name + ".lock")
+    gate_lock.touch(mode=0o600)
+    gate_lock.chmod(0o600)
+    with store._connection() as conn:
+        delete_stored_body_in(conn, row.id)
+        if prior_inventory is not None:
+            raw_cursor, rows = prior_inventory
+            if raw_cursor is not None:
+                _write_local_state(conn, records.SHORT_BODY_CURSOR, raw_cursor)
+            if rows is not None:
+                conn.execute("DELETE FROM maintenance_short_bodies")
+                conn.executemany(
+                    "INSERT INTO maintenance_short_bodies(rid, version, present) VALUES(?, ?, ?)",
+                    [tuple(r) for r in rows],
+                )
+        conn.commit()
+    return row
+
+
+def _write_legacy(store, source, content="needle 正文", status="done", **extra):
+    prior = _snapshot_inventory(store)
+    return _materialize_legacy_short(store, local._write(store, source, content, status, **extra), prior_inventory=prior)
+
+
 def _home(base, patch, stale):
     ctx = wiring.setup_toy(base.resolve(), patch)
     domains = wiring.core.DOMAINS + (state.LOCAL_STORE_SHORT_BODY,)
@@ -47,7 +92,7 @@ def _home(base, patch, stale):
             assert state.activate(root, fixed, ready=True).state == "imported"
         (root / "data/runtime.db").touch(mode=0o644)
         store = LocalStore(root / "workspace/runtime/workspaces/ws/local_store/local.db")
-        rows = [local._write(store, f"sample{i}", "" if stale and i == 2 else "abc") for i in range(10)]
+        rows = [_write_legacy(store, f"sample{i}", "" if stale and i == 2 else "abc") for i in range(10)]
         paths = [local._path(store, r) for r in rows]
         unchanged = {}
         if stale:
@@ -102,8 +147,8 @@ def _cursor(store):
 @pytest.mark.parametrize("point", ["pending", "body", "sidecar", "committed", "stage", "lowered"])
 def test_resume_retirement_and_export(tmp_path, monkeypatch, feishu, point):
     env = local._fixture(tmp_path, monkeypatch, feishu=feishu)
-    item = local._write(env.store, "retired")
-    never = local._path(env.store, local._write(env.store, "never"))
+    item = _write_legacy(env.store, "retired")
+    never = local._path(env.store, _write_legacy(env.store, "never"))
     never.unlink()
     receipt = local._activate(env)
     spec = local._spec(env, receipt)
@@ -147,16 +192,17 @@ def test_resume_retirement_and_export(tmp_path, monkeypatch, feishu, point):
 def test_positive_writes_follow_current_version_not_reused_rowid(tmp_path, monkeypatch):
     env = local._fixture(tmp_path, monkeypatch)
     store = env.store
-    prior = [local._write(store, key) for key in ("updated", "grown", "removed")]
+    prior = [_write_legacy(store, key) for key in ("updated", "grown", "removed")]
     receipt = local._activate(env)
     assert local._complete(env)["retired"] == 3
     assert store.delete_record(prior[-1].id)
     fresh = local._write(store, "new", "distinct short")
     updated = local._write(store, "updated", "second")
     grown = local._write(store, "grown", "文" * 12001)
-    stamp = _stamp(local._path(store, grown))
+    grown_path = store.root / grown.content_path
+    stamp = _stamp(grown_path)
     assert local._export(local._spec(env, receipt)) == 1
-    assert _stamp(local._path(store, grown)) == stamp
+    assert _stamp(grown_path) == stamp
     for item in (fresh, updated):
         assert local._path(store, item).read_bytes() == item.content.encode()
     assert not local._path(store, prior[-1]).exists()
@@ -164,7 +210,7 @@ def test_positive_writes_follow_current_version_not_reused_rowid(tmp_path, monke
 
 def test_existing_reappeared_leaf_is_not_opened_or_rewritten(tmp_path, monkeypatch):
     env = local._fixture(tmp_path, monkeypatch)
-    old = local._write(env.store, "retire")
+    old = _write_legacy(env.store, "retire")
     receipt = local._activate(env)
     assert local._complete(env)["retired"] == 1
     path = local._path(env.store, old)
@@ -177,7 +223,7 @@ def test_existing_reappeared_leaf_is_not_opened_or_rewritten(tmp_path, monkeypat
 
 def test_legacy_cursor_is_not_an_inventory(tmp_path, monkeypatch):
     env = local._fixture(tmp_path, monkeypatch)
-    old = local._write(env.store, "retire")
+    old = _write_legacy(env.store, "retire")
     receipt = local._activate(env)
     assert local._complete(env)["retired"] == 1
     saved = _cursor(env.store)
@@ -192,7 +238,7 @@ def test_legacy_cursor_is_not_an_inventory(tmp_path, monkeypatch):
 
 def test_multiple_pages_resume_without_recreating_first_page(tmp_path, monkeypatch):
     env = local._fixture(tmp_path, monkeypatch)
-    rows = [local._write(env.store, str(i)) for i in range(6)]
+    rows = [_write_legacy(env.store, str(i)) for i in range(6)]
     receipt = local._activate(env)
     assert local._complete(env)["retired"] == 6
     assert env.store.delete_record(rows[-1].id)

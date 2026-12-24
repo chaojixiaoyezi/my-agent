@@ -131,23 +131,27 @@ def test_same_day_8mib_stays_active_and_64mib_threshold_rotates_with_manifest(tm
 
 
 def test_distinct_record_upserts_run_concurrently_under_shared_lock(tmp_path, monkeypatch):
+    from agent_py_agent.agent.local_storage import PREVIEW_CHARS
+
     db_path = tmp_path / "local.db"
     store_a = LocalStore(db_path, enable_fts=False)
     store_b = LocalStore(db_path, enable_fts=False)
+    body_a = "body-a-" + ("A" * (PREVIEW_CHARS + 128))
+    body_b = "body-b-" + ("B" * (PREVIEW_CHARS + 128))
 
     entered_a = threading.Event()
     release_a = threading.Event()
     finished_b = threading.Event()
     errors: list[BaseException] = []
 
-    orig_write_a = store_a._write_body_locked
+    orig_write_a = store_a._write_digest_body_if_absent
 
     def paused_write_a(path: Path, body: str) -> None:
         entered_a.set()
         assert release_a.wait(5), "timed out waiting to release first writer"
         orig_write_a(path, body)
 
-    monkeypatch.setattr(store_a, "_write_body_locked", paused_write_a)
+    monkeypatch.setattr(store_a, "_write_digest_body_if_absent", paused_write_a)
 
     def run_a() -> None:
         try:
@@ -155,7 +159,7 @@ def test_distinct_record_upserts_run_concurrently_under_shared_lock(tmp_path, mo
                 source_type="note",
                 source_id="a",
                 title="A",
-                content="body-a",
+                content=body_a,
                 record_id="rec-a",
             )
         except BaseException as exc:
@@ -167,7 +171,7 @@ def test_distinct_record_upserts_run_concurrently_under_shared_lock(tmp_path, mo
                 source_type="note",
                 source_id="b",
                 title="B",
-                content="body-b",
+                content=body_b,
                 record_id="rec-b",
             )
         except BaseException as exc:
@@ -179,11 +183,11 @@ def test_distinct_record_upserts_run_concurrently_under_shared_lock(tmp_path, mo
     thread_b = threading.Thread(target=run_b)
     thread_a.start()
     try:
-        assert entered_a.wait(5), "store_a did not pause inside _write_body_locked"
+        assert entered_a.wait(5), "store_a did not pause inside _write_digest_body_if_absent"
         thread_b.start()
         # 共享锁下不同 record_id 的 upsert 必须无需等待 store_a 即可完成。
         assert finished_b.wait(5), "distinct record_id upsert blocked on another upsert"
-        assert LocalStore(db_path, enable_fts=False).get_record("rec-b").content == "body-b"
+        assert LocalStore(db_path, enable_fts=False).get_record("rec-b").content == body_b
     finally:
         release_a.set()
         thread_a.join(5)
@@ -191,15 +195,19 @@ def test_distinct_record_upserts_run_concurrently_under_shared_lock(tmp_path, mo
 
     assert not errors, errors
     reader = LocalStore(db_path, enable_fts=False)
-    assert reader.get_record("rec-a").content == "body-a"
-    assert reader.get_record("rec-b").content == "body-b"
+    assert reader.get_record("rec-a").content == body_a
+    assert reader.get_record("rec-b").content == body_b
 
 
 def test_delete_exclusive_blocks_upsert_and_writer_preference_blocks_new_readers(tmp_path, monkeypatch):
+    from agent_py_agent.agent.local_storage import PREVIEW_CHARS
+
     db_path = tmp_path / "local.db"
     deleter = LocalStore(db_path, enable_fts=False)
     upserter = LocalStore(db_path, enable_fts=False)
-    deleter.upsert_record(source_type="note", source_id="target", title="t", content="secret", record_id="rec-target")
+    secret_body = "secret-" + ("S" * (PREVIEW_CHARS + 128))
+    fresh_body = "fresh-body-" + ("F" * (PREVIEW_CHARS + 128))
+    deleter.upsert_record(source_type="note", source_id="target", title="t", content=secret_body, record_id="rec-target")
 
     before_unlink = threading.Event()
     allow_unlink = threading.Event()
@@ -209,7 +217,7 @@ def test_delete_exclusive_blocks_upsert_and_writer_preference_blocks_new_readers
     errors: list[BaseException] = []
 
     orig_unlink = deleter._unlink_body
-    orig_write = upserter._write_body_locked
+    orig_write = upserter._write_digest_body_if_absent
 
     def paused_unlink(path: Path) -> None:
         before_unlink.set()
@@ -223,7 +231,7 @@ def test_delete_exclusive_blocks_upsert_and_writer_preference_blocks_new_readers
         orig_write(path, body)
 
     monkeypatch.setattr(deleter, "_unlink_body", paused_unlink)
-    monkeypatch.setattr(upserter, "_write_body_locked", observed_write)
+    monkeypatch.setattr(upserter, "_write_digest_body_if_absent", observed_write)
 
     def run_delete() -> None:
         try:
@@ -237,7 +245,7 @@ def test_delete_exclusive_blocks_upsert_and_writer_preference_blocks_new_readers
                 source_type="note",
                 source_id="target",
                 title="recreated",
-                content="fresh-body",
+                content=fresh_body,
                 record_id="rec-target",
             )
         except BaseException as exc:
@@ -261,23 +269,25 @@ def test_delete_exclusive_blocks_upsert_and_writer_preference_blocks_new_readers
 
     assert not errors, errors
     assert upsert_body_started.is_set()
-    assert LocalStore(db_path, enable_fts=False).get_record("rec-target").content == "fresh-body"
+    assert LocalStore(db_path, enable_fts=False).get_record("rec-target").content == fresh_body
 
 
 def test_same_record_id_concurrent_upserts_keep_hash_and_body_consistent(tmp_path, monkeypatch):
+    from agent_py_agent.agent.local_storage import PREVIEW_CHARS
+
     db_path = tmp_path / "local.db"
     store_1 = LocalStore(db_path, enable_fts=False)
     store_2 = LocalStore(db_path, enable_fts=False)
 
-    body_1 = "first-payload-" + ("A" * 8000)
-    body_2 = "second-payload-" + ("B" * 8000)
+    body_1 = "first-payload-" + ("A" * (PREVIEW_CHARS + 1000))
+    body_2 = "second-payload-" + ("B" * (PREVIEW_CHARS + 1000))
 
     first_writing = threading.Event()
     second_entered = threading.Event()
     allow_first = threading.Event()
     errors: list[BaseException] = []
 
-    orig_write_1 = store_1._write_body_locked
+    orig_write_1 = store_1._write_digest_body_if_absent
     orig_lock = records_module._derived_mutation_lock
 
     def paused_write_1(path: Path, body: str) -> None:
@@ -285,12 +295,12 @@ def test_same_record_id_concurrent_upserts_keep_hash_and_body_consistent(tmp_pat
         assert allow_first.wait(5)
         orig_write_1(path, body)
 
-    def observed_lock(store):
+    def observed_lock(store, *, blocking: bool = True, create_file: bool = True):
         if store is store_2:
             second_entered.set()
-        return orig_lock(store)
+        return orig_lock(store, blocking=blocking, create_file=create_file)
 
-    monkeypatch.setattr(store_1, "_write_body_locked", paused_write_1)
+    monkeypatch.setattr(store_1, "_write_digest_body_if_absent", paused_write_1)
     monkeypatch.setattr(records_module, "_derived_mutation_lock", observed_lock)
 
     def run_1() -> None:
