@@ -102,3 +102,12 @@ def test_pin_directory_page_reads_each_matching_family_once(tmp_path, monkeypatc
     monkeypatch.setattr(kept_files, "listing_page", observed)
     assert retention_scan._kept_directory_page(directory, "*.json", after="", limit=1) == (["a.json"], False)
     assert calls == [("", 1)]
+
+@pytest.mark.parametrize("relative", ["conversations", "workspace/runtime/workspaces/draft/conversations"])
+def test_root_discovery_includes_database_only_thread(tmp_path, relative):
+    home, _ = _owner(tmp_path)
+    root = Path(home.owner_home_dir) / relative
+    path = root / "threads/sample.json"
+    put_kept(path, {"thread_id": "sample"})
+    assert not path.is_file()
+    assert root.resolve() in retention_scan._conversation_roots(home, ())

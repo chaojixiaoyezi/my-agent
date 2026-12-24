@@ -6074,6 +6074,9 @@ def _trash_actions(
 # LLM: 用scandir传播发现错误；目录与缺失threads也登记pin失效源，新建会话根不能漏掉，链接仍拒绝。
 # 函数用途: 严格发现标准ConversationStore根（含直连与runtime布局），保证pin发现完整性。
 def _conversation_roots(home: object, explicit: tuple[Path, ...]) -> tuple[Path, ...]:
+    from ..user_space import kept_files
+    from ..user_space.kept_file_families import _valid_wildcard_value, resolve_kept_dir_ref
+
     discovered = list(explicit)
     owner_home = getattr(home, "owner_home_dir", None)
     if owner_home is not None:
@@ -6093,16 +6096,33 @@ def _conversation_roots(home: object, explicit: tuple[Path, ...]) -> tuple[Path,
                     raise OSError("retention discovery child is a symlink", entry.path)
                 if entry.is_dir(follow_symlinks=False):
                     discovered.append(Path(entry.path) / "conversations")
+    if owner_home is not None and runtime == Path(owner_home) / "workspace/runtime/workspaces":
+        for name in kept_files.probe_wildcard_prefixes(Path(owner_home), "user_ws_conv_thread"):
+            if not _valid_wildcard_value(name):
+                raise OSError("invalid workspace name in committed thread family")
+            discovered.append(runtime / name / "conversations")
     result: list[Path] = []
-    for raw in discovered:
+    for raw in dict.fromkeys(discovered):
         path = Path(raw).expanduser()
         watch_pin_source(path)
         watch_pin_source(path / "threads")
         try:
             info = (path / "threads").stat(follow_symlinks=False)
         except FileNotFoundError:
-            continue
-        if path == Path(path.anchor) or path.is_symlink() or not stat.S_ISDIR(info.st_mode):
+            ref = resolve_kept_dir_ref(path / "threads")
+            if ref is None or owner_home is None or ref.root != Path(owner_home):
+                continue
+            kept_files.verify_directory_path(ref.root, path / "threads")
+            with kept_files.readonly_probe_scope(ref.root):
+                if not kept_files.is_family_marked(ref.root, ref.family):
+                    continue
+                names, _, _ = kept_files.listing_page(path / "threads", "*.json", limit=1)
+            if not names:
+                continue
+        else:
+            if not stat.S_ISDIR(info.st_mode):
+                raise OSError("retention conversation root is unsafe")
+        if path == Path(path.anchor) or path.is_symlink():
             raise OSError("retention conversation root is unsafe")
         result.append(path.resolve(strict=False))
     return tuple(dict.fromkeys(result))
