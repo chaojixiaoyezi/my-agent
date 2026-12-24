@@ -36,6 +36,7 @@ from ..io.sqlite_pool import open_budgeted_sqlite
 from ..io.sqlite_scope import SQLiteCommitDurability, sqlite_commit_durability
 from ..runtime_db.recovery_guard import (
     classify_sqlite_operational_error,
+    runtime_connection_served_at,
     sqlite_attempt_busy_timeout,
 )
 from ..runtime_errors import DataCorruptionError
@@ -494,6 +495,27 @@ def _user_repo(root: Path, *, writable: bool) -> RuntimeRepository:
     return repo
 
 
+# LLM: 库已经开在本进程里就借那条连接看，不再打开一次文件；没开着的（冷用户、别的进程）才只读打开，用完即关。
+#   借来的取原连接，不经过写门：看的人自己开的 BEGIN 只是读快照，不占写锁。借用不替这个人续期。
+# 函数用途: 给一次只读探针一条连接。
+def _enter_probe_connection(probe: _ReadonlyProbeState) -> sqlite3.Connection:
+    from ..io.readonly_sqlite import _deadline_progress_guard, readonly_sqlite_connection
+
+    enter = probe.stack.enter_context
+    if probe.scope == "gateway":
+        if str(probe.db_path) in _GATEWAY_DB_IDENTITIES:
+            return enter(_borrow_gateway_connection(probe.db_path, initialize=False))
+        return enter(readonly_sqlite_connection(
+            probe.db_path, blocking=False, deadline=probe.deadline, timeout=0.0, require_private_directory=False,
+            stable_wal_snapshot=True, readonly_shm=True,
+        ))
+    if runtime_connection_served_at(probe.db_path) is None:
+        return enter(_user_repo(probe.root, writable=False)._runtime_connection(deadline=probe.deadline, readonly_shm=True))
+    conn = enter(_user_repo(probe.root, writable=True)._kept_read_connection())._connection
+    enter(_deadline_progress_guard(conn, probe.deadline, native_timeout=0.0, reused=True, interrupted_out=[False]))
+    return conn
+
+
 def _open_readonly_probe_conn(probe: _ReadonlyProbeState) -> sqlite3.Connection | None:
     if probe.attempted:
         if probe.error is not None:
@@ -514,11 +536,7 @@ def _open_readonly_probe_conn(probe: _ReadonlyProbeState) -> sqlite3.Connection 
         raise err
     probe.db_identity = (int(info.st_dev), int(info.st_ino))
     try:
-        if probe.scope == "gateway":
-            probe.conn = probe.stack.enter_context(_borrow_gateway_connection(probe.db_path, initialize=False))
-        else:
-            repo = _user_repo(probe.root, writable=False)
-            probe.conn = probe.stack.enter_context(repo._runtime_connection(deadline=probe.deadline))
+        probe.conn = _enter_probe_connection(probe)
     except BaseException as exc:
         probe.error = exc
         raise
