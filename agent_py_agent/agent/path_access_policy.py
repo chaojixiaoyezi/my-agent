@@ -687,11 +687,11 @@ def descriptor_is_at(descriptor: int, path: str | os.PathLike[str]) -> bool:
     return _HAS_PROC_SELF_FD and directory_real_path(descriptor) == os.fsencode(path)
 
 # absent: only Linux has O_PATH; it opens the name alone, so nothing is read and no lock of an open database is touched
-_NAME_ONLY = getattr(os, "O_PATH", 0) if _HAS_PROC_SELF_FD else 0
+NAME_ONLY = getattr(os, "O_PATH", 0) if _HAS_PROC_SELF_FD else 0
 
 
 def _kernel_path(text: str) -> str:
-    descriptor = os.open(text, _NAME_ONLY | os.O_CLOEXEC)
+    descriptor = os.open(text, NAME_ONLY | os.O_CLOEXEC)
     try:
         return os.readlink(f"/proc/self/fd/{descriptor}")
     finally:
@@ -702,7 +702,7 @@ def _kernel_path(text: str) -> str:
 #   没有链接。末尾几级还不存在时往上找到存在的那一级，并确认紧接着的那一级不是断掉的链接。不是 Linux、带 .. 或答不上来都算 False。
 # 函数用途: 问一个路径是不是已经是规范位置，通常只要一次打开；strict 时最后一级也必须存在。
 def is_real_path(target: Path, *, strict: bool = False) -> bool:
-    if not _NAME_ONLY or not target.is_absolute() or ".." in target.parts:
+    if not NAME_ONLY or not target.is_absolute() or ".." in target.parts:
         return False
     try:
         return _kernel_path(str(target)) == str(target)
@@ -725,10 +725,10 @@ def _missing_in_a_real_folder(target: Path) -> bool:
 
 # 函数用途: 一次打开看清规范位置上的一个目录；没有、不是目录、路上有链接或系统答不了都是 None，由逐级查看的老路给准确答案。
 def real_folder_stat(folder: Path) -> os.stat_result | None:
-    if not _NAME_ONLY:
+    if not NAME_ONLY:
         return None
     try:
-        descriptor = os.open(folder, _NAME_ONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        descriptor = os.open(folder, NAME_ONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError:  # absent: missing, no folder or a link; the step-by-step way names which one
         return None
     try:

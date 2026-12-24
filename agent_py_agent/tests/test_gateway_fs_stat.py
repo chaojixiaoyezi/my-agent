@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from agent_py_agent.agent import owner_wake_discovery as discovery
+from agent_py_agent.agent import path_access_policy
 from agent_py_agent.agent.gateway_parts import (
     request_history,
     request_worker,
@@ -44,6 +45,7 @@ def test_warm_gateway_keys_do_not_walk_each_component(tmp_path, monkeypatch, loo
     assert resolve.call_count == 0
     # 环境不再能证明目录位置时，必须重走原解析。
     monkeypatch.setattr(verified_read_cache, "_directory_real_path", lambda _fd: None)
+    monkeypatch.setattr(path_access_policy, "NAME_ONLY", 0)
     assert lookup(paths) is first
     assert resolve.call_count > 0
 

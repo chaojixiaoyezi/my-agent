@@ -214,12 +214,12 @@ def test_regression_guard_lock_open_syscalls(tmp_path: Path, monkeypatch) -> Non
         f"expected 2 open, 0 lstat, <=1 fstatat for _open_existing_lock_handle, got {counts}"
     )
 
-    # 2) json_io._open_private_lock_descriptor: 2 os.open (dir + leaf), 0 lstat, and 1 fstatat before leaf open.
+    # 2) json_io._open_private_lock_descriptor: 先取名字再从它打开（或先看目录里的叶子再打开），不超过两次打开、一次查看。
     counts["open"] = counts["lstat"] = counts["stat"] = 0
     fd2 = json_io._open_private_lock_descriptor(lock_path)
     os.close(fd2)
-    assert counts["open"] == 2 and counts["lstat"] == 0 and counts["stat"] == 1, (
-        f"expected 2 open, 0 lstat, 1 fstatat for _open_private_lock_descriptor, got {counts}"
+    assert counts["open"] <= 2 and counts["lstat"] + counts["stat"] <= 1, (
+        f"expected at most 2 open and 1 look for _open_private_lock_descriptor, got {counts}"
     )
 
 
@@ -239,7 +239,8 @@ def test_p2_1_fifo_lock_leaf_refused_without_opening(tmp_path: Path, monkeypatch
 
         def spy_open(path, flags, mode=0o777, *, dir_fd=None):
             name = os.fsdecode(path) if not isinstance(path, int) else ""
-            if Path(name).name == fifo_lock.name:
+            # 只取名字（O_PATH）不碰管道内容，下面的 select 证明读的一头没有被惊动。
+            if Path(name).name == fifo_lock.name and not flags & getattr(os, "O_PATH", 0):
                 leaf_opens[0] += 1
             return orig_open(path, flags, mode, dir_fd=dir_fd)
 

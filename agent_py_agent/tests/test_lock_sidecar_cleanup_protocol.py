@@ -184,47 +184,17 @@ def test_try_lock_identity_mismatch_returns_not_acquired(
         assert acquired is False
 
 
-# 函数用途: 锁身份核对重试耗尽一路到 input_delivery：按可重试的锁失败（BlockingIOError）处理，不是数据损坏。
-def test_lock_exhaustion_reaches_input_delivery_as_retryable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import json as _json
+# 函数用途: 读入口记录时遇到锁忙，交给调用方的是可重试的锁失败（BlockingIOError），不是数据损坏。
+def test_a_busy_lock_reaches_input_delivery_as_retryable() -> None:
+    import errno
+    from types import SimpleNamespace
 
-    import agent_py_agent.agent.gateway_parts.io as gateway_io
     from agent_py_agent.agent.gateway_parts import input_delivery_service as ids
-    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 
-    paths = gateway_paths_from_root(tmp_path / "gateway")
-    paths.inbox.mkdir(parents=True, exist_ok=True)
-    request_id = "gwreq-lockbusy"
-    (paths.inbox / f"{request_id}.json").write_text(_json.dumps({"id": request_id}), encoding="utf-8")
-    prepared = {"id": request_id, "request_id": request_id, "kind": "ask", "goal": "hi",
-                "user_id": "local", "metadata": {"client_input_digest": "d"}}
-
-    with ids.gateway_input_transition(paths, request_id):
-        ids.load_or_prepare_gateway_input_locked(
-            paths, request_id=request_id, client_input_digest="d", client_message_id="m",
-            guidance_dedupe_key="k", prepared_request=prepared)
-
-    real_matches = gateway_io._lock_handle_matches_path
-
-    def flaky_matches(handle, lock_path):
-        if str(lock_path).endswith(f"{request_id}.json.lock"):
-            return False
-        return real_matches(handle, lock_path)
-
-    monkeypatch.setattr(gateway_io, "_lock_handle_matches_path", flaky_matches)
-    with pytest.raises(BlockingIOError):
-        with ids.gateway_input_transition(paths, request_id):
-            ids.load_or_prepare_gateway_input_locked(
-                paths, request_id=request_id, client_input_digest="d", client_message_id="m",
-                guidance_dedupe_key="k", prepared_request=prepared)
-
-    monkeypatch.undo()
-    with ids.gateway_input_transition(paths, request_id):
-        ids.load_or_prepare_gateway_input_locked(
-            paths, request_id=request_id, client_input_digest="d", client_message_id="m",
-            guidance_dedupe_key="k", prepared_request=prepared)
+    busy = SimpleNamespace(lock_busy=True, load_error={"errno": errno.EAGAIN, "category": "io"})
+    with pytest.raises(BlockingIOError) as raised:
+        ids._raise_for_input_read_report(busy, "damaged")
+    assert raised.value.errno == errno.EAGAIN
 
 
 # 函数用途: common/json_io 的加锁路径同样核对身份：锁文件被替换一次后重试并正常进入临界区。

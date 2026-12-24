@@ -23,29 +23,46 @@ from itertools import islice
 from pathlib import Path
 
 try:
-    from ..path_access_policy import descriptor_is_at, directory_real_path, is_real_path
+    from ..path_access_policy import NAME_ONLY, descriptor_is_at, directory_real_path, is_real_path
 except ImportError:  # pragma: no cover - flat layout in my_agent_plugin_api SDK
-    from .path_access_policy import descriptor_is_at, directory_real_path, is_real_path
+    from .path_access_policy import NAME_ONLY, descriptor_is_at, directory_real_path, is_real_path
 
 # dir_fd 是解释器构建能力；受管文件热路径只读取启动时的布尔结果。
 _DIR_FD_SUPPORTED = all(function in os.supports_dir_fd for function in (os.open, os.stat, os.mkdir, os.rename, os.unlink))
 
 
-# LLM: 直接按完整路径打开一次：系统报出的真实路径与要的路径一字不差，路上就没有链接；再看一次元数据，仍要求是单链接普通文件。
-#   有一条不成立就关掉并返回 None，由逐级核对的老路给出确切的错误，所以放行的标准和逐级核对相同；文件不存在时照常抛出。
-# 函数用途: 一次打开一个已有的受管文件，返回句柄和元数据。
+# LLM: 管道、设备、多链接文件一律不打开：Linux 先只取这个名字（O_PATH，不算打开内容，不惊动管道另一头），确认是单链接普通文件、
+#   系统报出的真实路径与要的一字不差（路上没有链接），再从这个句柄打开，开到的就是看过的那一个。别的系统先看后开，打开后再核一遍。
+#   有一条不成立就返回 None，由逐级核对的老路给出确切的错误，所以放行的标准和逐级核对相同；文件不存在时照常抛出。
+# 函数用途: 按完整路径打开一个已有的受管文件，返回句柄和元数据。
 def _open_regular_directly(target: str, flags: int) -> tuple[int, os.stat_result] | None:
+    name = -1
     try:
+        if NAME_ONLY:
+            name = os.open(target, NAME_ONLY | os.O_NOFOLLOW)
+            info = os.fstat(name)
+            if not _single_regular(info) or not descriptor_is_at(name, target):
+                return None
+            return os.open(f"/proc/self/fd/{name}", flags | os.O_NONBLOCK), info
+        if not _single_regular(os.lstat(target)):
+            return None
         descriptor = os.open(target, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         raise
     except OSError:  # absent: a link, a folder or a missing right; the walk names which one
         return None
+    finally:
+        if name >= 0:
+            os.close(name)
     info = os.fstat(descriptor)
-    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and directory_real_path(descriptor) == os.fsencode(target):
+    if _single_regular(info) and directory_real_path(descriptor) == os.fsencode(target):
         return descriptor, info
     os.close(descriptor)
     return None
+
+
+def _single_regular(info: os.stat_result) -> bool:
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
 
 
 def open_verified_nofollow_directory(directory: str | Path) -> int:

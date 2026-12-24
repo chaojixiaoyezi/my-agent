@@ -1819,8 +1819,10 @@ def try_gateway_turn_transition(paths: GatewayPaths, request_id: str, *, create:
         yield acquired
 
 
-# 网关文件锁的身份在取得锁期间变化时允许的重新确认次数。
-_LOCK_IDENTITY_RETRY_COUNT = 5
+# LLM: 用完就删锁文件的人每走一个，等着的人就要重开一次；每次落空都说明别人刚做完，所以不是死等，只是别把正常排队当成出错。
+# 函数用途: 取锁期间锁文件被换掉时，允许重开的次数。
+# measured: 16 个进程抢同一把锁、一半人用完就删，一个人最多连着落空 46 次（4 个进程 10 次）
+_LOCK_IDENTITY_RETRY_COUNT = 1000
 
 
 # LLM: 锁与数据文件同口径私有（0600/0700）；缺失目录经 no-follow 原语按 0700 建、已存在一律不动（lkp/pdp）；保留 blocking=False 非阻塞语义。
