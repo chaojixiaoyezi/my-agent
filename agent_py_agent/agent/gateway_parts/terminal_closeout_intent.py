@@ -23,6 +23,21 @@ from ..runtime_errors import DataCorruptionError
 from ..user_space import kept_files
 from .io import read_json_snapshot, validated_gateway_request_fingerprint
 
+
+class TerminalCloseoutContentConflict(DataCorruptionError):
+    """同一执行代次已有另一份终答，不能按空间或占锁问题补交。"""
+
+
+def closeout_storage_deferred(error: BaseException) -> bool:
+    if isinstance(error, OSError):
+        return True
+    if not isinstance(error, sqlite3.OperationalError):
+        return False
+    code = getattr(error, "sqlite_errorcode", None)  # absent: errors constructed outside SQLite have no result code
+    return type(code) is int and (code & 0xFF) in {
+        sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_FULL}
+
+
 _SCHEMA = "gateway_terminal_closeout_intent.v1"
 _ATTEMPTS_LOCK = Lock()
 _ACTIVE_ATTEMPTS = set()
@@ -98,7 +113,7 @@ def _publish_once_kept(paths, request_id, attempt_id, record):
         if row is not None:
             existing = json.loads(bytes(row[0]))
             if _digest(existing) != _digest(record):
-                raise DataCorruptionError("existing terminal closeout intent conflicts with the original result")
+                raise TerminalCloseoutContentConflict("existing terminal closeout intent conflicts with the original result")
             return
         conn.execute(
             "INSERT INTO gateway_closeout_intents (request_id, attempt_id, body, mtime_ns) VALUES (?, ?, ?, ?)",
@@ -200,7 +215,7 @@ def _write_complete_intent(descriptor, content):
 
 def _require_same_record(paths, path, record):
     if _digest(_read_snapshot(paths, path)) != _digest(record):
-        raise DataCorruptionError("existing terminal closeout intent conflicts with the original result") from None
+        raise TerminalCloseoutContentConflict("existing terminal closeout intent conflicts with the original result") from None
 
 
 def retain_terminal_closeout(paths, request, response, *, owner_epoch=None):

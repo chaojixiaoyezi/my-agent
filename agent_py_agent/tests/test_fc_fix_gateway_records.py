@@ -150,3 +150,17 @@ def test_record_lock_and_source_commit_callback_precede_writer(paths, monkeypatc
     assert kept_exists(target)
     assert ("record_lock", False) in observations
     assert all(not active for _, active in observations)
+
+
+def test_closeout_storage_disposition_uses_sqlite_type_not_message():
+    import sqlite3
+
+    from agent_py_agent.agent.gateway_parts import terminal_closeout_intent
+
+    for code, deferred in ((sqlite3.SQLITE_BUSY, True), (sqlite3.SQLITE_LOCKED, True),
+                           (sqlite3.SQLITE_FULL, True), (sqlite3.SQLITE_SCHEMA, False)):
+        error = sqlite3.OperationalError("synthetic storage disposition")
+        error.sqlite_errorcode = code
+        assert terminal_closeout_intent.closeout_storage_deferred(error) is deferred
+    assert not terminal_closeout_intent.closeout_storage_deferred(
+        terminal_closeout_intent.TerminalCloseoutContentConflict("content differs"))
