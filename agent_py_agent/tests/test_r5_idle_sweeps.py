@@ -173,7 +173,7 @@ def test_idle_minute_is_bounded_after_first_pass(tmp_path, monkeypatch):
     for migration_cost, sweep_cost, status_cost in results:
         assert all(m <= cap for m, cap in zip(migration_cost, (12, 400, 45), strict=True))
         assert all(m <= cap for m, cap in zip(sweep_cost, (20, 400, 64), strict=True))
-        assert all(m <= cap for m, cap in zip(status_cost, (2, 90, 0), strict=True))
+        assert all(m <= cap for m, cap in zip(status_cost, (2, 90, 0), strict=True)), f"status_cost={status_cost}"
 
 
 @pytest.mark.parametrize("scoped", [False, True])
@@ -250,7 +250,13 @@ def test_status_recounts_only_changed_folder_and_drops_incomplete_results(tmp_pa
     monkeypatch.setattr(os, "scandir", record)
     assert sample().data == {"pending": 3, "processing": 0}
     assert recorded == [paths.inbox]
+    inbox_before = paths.inbox.stat().st_mtime_ns
+    proc_before = paths.processing.stat().st_mtime_ns
     (paths.inbox / "new.json").rename(paths.processing / "new.json")
+    if paths.inbox.stat().st_mtime_ns == inbox_before:
+        os.utime(paths.inbox, ns=(inbox_before + 1_000_000, inbox_before + 1_000_000))
+    if paths.processing.stat().st_mtime_ns == proc_before:
+        os.utime(paths.processing, ns=(proc_before + 1_000_000, proc_before + 1_000_000))
     assert sample().data == {"pending": 2, "processing": 1}
     (paths.processing / "new.json").unlink()
     paths.processing.rmdir()
@@ -266,7 +272,10 @@ def test_status_never_publishes_capped_prefix(tmp_path, monkeypatch):
     sample = _status(context, monkeypatch)
     first = sample()
     assert first.coverage == "partial" and not first.data
+    before_ns = context.paths.inbox.stat().st_mtime_ns
     (context.paths.inbox / "late.json").touch()
+    if context.paths.inbox.stat().st_mtime_ns == before_ns:
+        os.utime(context.paths.inbox, ns=(before_ns + 1_000_000, before_ns + 1_000_000))
     for _ in range(8):
         clock.now += 2.0
         frame = sample()
@@ -336,7 +345,10 @@ def test_status_refuses_changed_or_unreadable_pair(tmp_path, monkeypatch):
 
     def change(*args, **kwargs):
         result = real(*args, **kwargs)
+        before_ns = context.paths.processing.stat().st_mtime_ns
         (context.paths.processing / "late.json").touch()
+        if context.paths.processing.stat().st_mtime_ns == before_ns:
+            os.utime(context.paths.processing, ns=(before_ns + 1_000_000, before_ns + 1_000_000))
         return result
 
     monkeypatch.setattr(http_handlers, "gateway_request_counts", change)

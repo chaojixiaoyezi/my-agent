@@ -27,6 +27,8 @@ from unittest.mock import Mock
 import pytest
 
 from agent_py_agent.agent.agent_core import tool_model_generation as generation
+from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.tests.kept_helpers import kept_bytes, kept_exists
 from agent_py_agent.agent.agent_core.runtime.guidance import (
     has_pending_request_guidance,
     inject_pending_guidance,
@@ -527,14 +529,21 @@ def test_failed_requeue_keeps_its_actor_and_binding(lane, monkeypatch, kind):
     enqueue(lane)
     claim, _, _ = dispatch(lane)
     _, key, exact, _ = bind(lane, claim)
-    original = Path.replace
+    original_replace = Path.replace
+    original_kept_move = kept_files.move
 
     def fail_move(path, target):
         if path == claim.path:
             raise OSError("injected queue move failure")
-        return original(path, target)
+        return original_replace(path, target)
+
+    def fail_kept_move(source, target, *args, **kwargs):
+        if source == claim.path:
+            raise OSError("injected queue move failure")
+        return original_kept_move(source, target, *args, **kwargs)
 
     monkeypatch.setattr(Path, "replace", fail_move)
+    monkeypatch.setattr(kept_files, "move", fail_kept_move)
     monkeypatch.setattr(worker, "archive_request", lambda *_args, **_kwargs:
                         GatewayArchiveResult(GatewayArchiveDisposition.RETRYABLE_IO))
     if kind == "provider":
@@ -545,8 +554,8 @@ def test_failed_requeue_keeps_its_actor_and_binding(lane, monkeypatch, kind):
     drain(lane, key)
     assert lane.scheduler.sequencer.snapshot(key)["active"] == (claim.request_id, claim.execution_attempt_id, 7)
     assert exact in worker._CLAIM_EPOCHS
-    assert claim.path.exists()
-    assert not (lane.paths.terminal / claim.name).exists()
+    assert kept_exists(claim.path)
+    assert not kept_exists(lane.paths.terminal / claim.name)
 
 
 def test_restart_resume_retains_original_responsibility(lane):
@@ -664,18 +673,29 @@ def test_stop_interleaved_with_requeue_preserves_tombstone(lane, monkeypatch, ki
     claim, user, _ = dispatch(lane)
     _, key, exact, _ = bind(lane, claim)
     ready, release = threading.Event(), threading.Event()
-    original = Path.replace
+    original_replace = Path.replace
+    original_kept_move = kept_files.move
 
     def move(path, target):
         if path != claim.path:
-            return original(path, target)
+            return original_replace(path, target)
         if stop_at == "after_move":
-            result = original(path, target)
+            result = original_replace(path, target)
         ready.set()
         assert release.wait(5)
-        return result if stop_at == "after_move" else original(path, target)
+        return result if stop_at == "after_move" else original_replace(path, target)
+
+    def kept_move(source, target, *args, **kwargs):
+        if source != claim.path:
+            return original_kept_move(source, target, *args, **kwargs)
+        if stop_at == "after_move":
+            result = original_kept_move(source, target, *args, **kwargs)
+        ready.set()
+        assert release.wait(5)
+        return result if stop_at == "after_move" else original_kept_move(source, target, *args, **kwargs)
 
     monkeypatch.setattr(Path, "replace", move)
+    monkeypatch.setattr(kept_files, "move", kept_move)
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(requeue, lane, claim, kind, monkeypatch)
         try:
@@ -689,7 +709,7 @@ def test_stop_interleaved_with_requeue_preserves_tombstone(lane, monkeypatch, ki
     assert exact not in worker._CLAIM_EPOCHS
     assert lane.scheduler.sequencer.decide(actor.Admit(user, key, claim.request_id, "later", 7)).action == "rejected"
     assert lane.scheduler.sequencer.decide(actor.Admit(user, key, "next-request", "next", 7)).action == "admit"
-    assert not (lane.paths.terminal / claim.name).exists()
+    assert not kept_exists(lane.paths.terminal / claim.name)
 
 
 def test_owner_capacity_changed_claim_cannot_release_reservation(lane):
@@ -782,12 +802,23 @@ def _resource_count():
     return len(os.listdir(root))
 
 
+def _retire_all_idle_dbs():
+    import time
+
+    from agent_py_agent.agent.io import sqlite_pool
+
+    kept_files.close_connections()
+    sqlite_pool.retire_idle_connections(now=time.monotonic() + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS)
+
+
 @contextmanager
 def _no_resource_growth():
+    _retire_all_idle_dbs()
     before = _resource_count()
     try:
         yield
     finally:
+        _retire_all_idle_dbs()
         assert _resource_count() - before == 0, "request operation leaked descriptors/handles"
 
 
@@ -868,14 +899,15 @@ def test_projection_recovery_hands_off_exact_actor_after_one_io_error(lane, monk
         else:
             finish(lane, claim, response)
         _retire_idle_projection(projection_path)
+        _retire_all_idle_dbs()
         assert _resource_count() == before_failure_resources
         assert failures == [True]
         assert exact in worker._CLAIM_EPOCHS
         canonical = lane.paths.terminal / claim.name
-        before = canonical.read_bytes()
+        before = kept_bytes(canonical)
         repairs = [recovery.repair_gateway_terminal_projections(lane.paths, agent=None) for _ in range(2)]
         assert repairs == [(1, []), (0, [])]
-        assert canonical.read_bytes() == before
+        assert kept_bytes(canonical) == before
         assert read_json_file(lane.paths.responses / claim.name) == response
         if lane.scheduler is not None:
             drain(lane, key)
@@ -1173,6 +1205,7 @@ def test_unsuccessful_recovery_preserves_old_responsibility(lane, monkeypatch, c
         update_json_file_atomic(claim.path, lambda current: dict(current, lease_epoch=claim.lease_epoch + 1))
     else:
         original_replace = Path.replace
+        original_kept_move = kept_files.move
 
         def move(path, target):
             if path == claim.path:
@@ -1181,7 +1214,15 @@ def test_unsuccessful_recovery_preserves_old_responsibility(lane, monkeypatch, c
                 raise error
             return original_replace(path, target)
 
+        def kept_move(source, target, *args, **kwargs):
+            if source == claim.path:
+                error = OSError("simulated recovery move I/O error")
+                errors.append(error)
+                raise error
+            return original_kept_move(source, target, *args, **kwargs)
+
         monkeypatch.setattr(Path, "replace", move)
+        monkeypatch.setattr(kept_files, "move", kept_move)
     with _no_resource_growth():
         assert recovery._recover_and_release_actor(
             lane.paths, claim.path, payload, context, recovery._settle_stale_processing,
@@ -1192,8 +1233,8 @@ def test_unsuccessful_recovery_preserves_old_responsibility(lane, monkeypatch, c
         assert '"operation": "requeue_gateway_request"' in stderr
         assert '"category": "io"' in stderr
         assert str(errors[0]) in stderr
-    assert claim.path.exists()
-    assert not (lane.paths.terminal / claim.name).exists()
+    assert kept_exists(claim.path)
+    assert not kept_exists(lane.paths.terminal / claim.name)
     assert lane.scheduler.sequencer.snapshot(key)["active"] == (claim.request_id, claim.execution_attempt_id, 7)
     assert claim.request_id in lane.scheduler.sequencer._box(key).stopped
     assert exact in worker._CLAIM_EPOCHS and other in worker._CLAIM_EPOCHS

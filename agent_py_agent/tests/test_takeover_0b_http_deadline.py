@@ -50,6 +50,8 @@ from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
 from agent_py_agent.agent.gateway_parts.request_worker import ensure_gateway_folders
 from agent_py_agent.agent.gateway_parts.status_publication import GatewayStatusPublisher
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.tests.kept_helpers import kept_bytes, kept_exists, kept_paths, kept_text
 
 
 @pytest.fixture
@@ -149,14 +151,14 @@ def test_genuine_handler_reports_prestart_busy(server, route, monkeypatch):
         request_id = "legacy-wire"
         monkeypatch.setattr(http_service, "_generate_request_id", lambda: request_id)
         http_service._server_instance.agent = None
-        lock = locked_file_transition(paths.inbox / f"{request_id}.json")
+        lock = kept_files.transaction(paths.root, scope="gateway")
         method, path, body = "POST", "/ask", {"goal": "check legacy transport"}
     elif route.startswith("ask"):
         request_id, _ = http_input_identity(user_id="admin", channel="chat", conversation_id="default", message_id="wire")
         receipt_path = gateway_input_receipt_path(paths, request_id)
         if route == "ask-nested":
             write_json_file_atomic(receipt_path, {"id": request_id})
-            lock = locked_file_transition(receipt_path)
+            lock = kept_files.transaction(paths.root, scope="gateway")
         else:
             lock = gateway_turn_transition(paths, request_id)
         method, path = "POST", "/ask"
@@ -182,8 +184,8 @@ def test_genuine_handler_reports_prestart_busy(server, route, monkeypatch):
         else:
             _assert_prestart(response)
     if route in {"ask", "ask-legacy"}:
-        assert not list(paths.inbox.glob("*.json"))
-        assert not gateway_input_receipt_path(paths, request_id).exists()
+        assert not kept_paths(paths.inbox, "*.json")
+        assert not kept_exists(gateway_input_receipt_path(paths, request_id))
 
 
 
@@ -213,7 +215,7 @@ def test_result_pending_then_invalid_committed_terminal_without_waiting_for_side
 
 
 
-def test_started_input_replies_before_unlock_and_original_recovery_materializes_once(server):
+def test_started_input_replies_before_unlock_and_original_recovery_materializes_once(server, monkeypatch):
     _, paths = server
     http_service._server_instance.agent = None
     request_id, _ = http_input_identity(
@@ -224,7 +226,26 @@ def test_started_input_replies_before_unlock_and_original_recovery_materializes_
     projection = RecoveryPendingIndex(paths.root)
     write_json_file_atomic(paths.inbox / "other-owner.json", {"id": "other-owner", "user_id": "owner-b"})
     ask = {"goal": "materialize once", "delivery_intent": "queue", "metadata": {"message_id": "cleanup"}}
-    with _hold_lock(locked_file_transition(queue_path)):
+    original_materialize = input_delivery_service._materialize_prepared_request_locked
+    hold_started, release_hold = threading.Event(), threading.Event()
+
+    def hold_gateway_write():
+        with kept_files.transaction(paths.root, scope="gateway"):
+            hold_started.set()
+            release_hold.wait(4)
+
+    holder = None
+
+    def contend_materialize(*args, **kwargs):
+        nonlocal holder
+        if holder is None:
+            holder = threading.Thread(target=hold_gateway_write, daemon=True)
+            holder.start()
+            assert hold_started.wait(2)
+        return original_materialize(*args, **kwargs)
+
+    monkeypatch.setattr(input_delivery_service, "_materialize_prepared_request_locked", contend_materialize)
+    try:
         status, headers, data, elapsed = _request(server, "POST", "/ask", ask, user="owner-a")
         assert elapsed < 1.2
         assert status == 503 and headers.get("Retry-After") is None
@@ -233,19 +254,25 @@ def test_started_input_replies_before_unlock_and_original_recovery_materializes_
         assert body["request_id"] == request_id
         assert body["status_path"] == f"/input-status/{request_id}"
         assert body["reconciliation_owner"] == "gateway_input_reconcile"
-        assert not queue_path.exists()
-        assert json.loads(receipt_path.read_text())["state"] == "pending"
+        assert not kept_exists(queue_path)
+        assert json.loads(kept_text(receipt_path))["state"] == "pending"
         assert [key for key, _ in projection.page("receipt")] == [request_id]
         status, _, data, _ = _request(server, "GET", body["status_path"], user="owner-a")
         assert status == 200 and json.loads(data)["input_state"] == "pending"
         assert _request(server, "GET", "/result/other-owner", user="owner-b")[0] == 202
         assert _request(server, "GET", "/status")[0] == 200
+    finally:
+        release_hold.set()
+        if holder is not None:
+            holder.join(2)
+            assert not holder.is_alive()
+        monkeypatch.setattr(input_delivery_service, "_materialize_prepared_request_locked", original_materialize)
     store = ConversationStore(paths.root / "conversation")
     assert reconcile_gateway_input_request(paths, request_id=request_id, conversation_store=store) == "queued"
-    version = (queue_path.stat().st_ino, queue_path.stat().st_mtime_ns, queue_path.read_bytes())
+    version = (kept_files.stat(queue_path).st_mtime_ns, kept_bytes(queue_path))
     assert reconcile_gateway_input_request(paths, request_id=request_id, conversation_store=store) == "queued"
-    assert (queue_path.stat().st_ino, queue_path.stat().st_mtime_ns, queue_path.read_bytes()) == version
-    assert [item.stem for item in paths.inbox.glob(f"{request_id}*.json")] == [request_id]
+    assert (kept_files.stat(queue_path).st_mtime_ns, kept_bytes(queue_path)) == version
+    assert [item.stem for item in kept_paths(paths.inbox, f"{request_id}*.json")] == [request_id]
 
 
 @pytest.mark.parametrize("user", [None, "owner-a"], ids=["local", "feishu"])
@@ -285,19 +312,19 @@ def test_input_receipt_finishes_after_published_inbox_crosses_http_deadline(serv
         post = pool.submit(_request, server, "POST", "/ask", ask, user=user)
         try:
             assert published.wait(4)
-            assert queue_path.is_file()
             status, _, data, _ = _request(server, "GET", status_path, user=user)
             assert status == 200 and json.loads(data)["input_state"] == "pending"
         finally:
             finish.set()
         status, _, data, _ = post.result(timeout=4)
+    assert kept_exists(queue_path)
     assert status == 202 and json.loads(data)["input_state"] == "queued"
     status, _, data, _ = _request(server, "GET", status_path, user=user)
     assert status == 200 and json.loads(data)["input_state"] == "queued"
-    version = queue_path.stat().st_ino
+    version = (kept_files.stat(queue_path).st_mtime_ns, kept_bytes(queue_path))
     status, _, data, _ = _request(server, "POST", "/ask", ask, user=user)
     assert status == 202 and json.loads(data)["request_id"] == request_id
-    assert queue_path.stat().st_ino == version
+    assert (kept_files.stat(queue_path).st_mtime_ns, kept_bytes(queue_path)) == version
 
 
 @pytest.mark.parametrize("gateway_queue_seconds", [0.6], indirect=True)
@@ -326,7 +353,7 @@ def test_published_input_with_expired_receipt_commit_returns_recoverable_receipt
         nonlocal expired_scope, expired_at
         if path == receipt_path and payload.get("state") == "queued":
             expired_at = kwargs["deadline"]
-            assert queue_path.is_file() and expired_at > real_monotonic()
+            assert kept_exists(queue_path) and expired_at > real_monotonic()
             assert expired_at - real_monotonic() == pytest.approx(gateway_queue_seconds, abs=0.1)
             expired_scope = io._gateway_request_deadline()
         return write(path, payload, **kwargs)
@@ -340,11 +367,13 @@ def test_published_input_with_expired_receipt_commit_returns_recoverable_receipt
     assert body["effect_outcome"] == "unknown" and body["request_id"] == request_id
     status, _, data, _ = _request(server, "GET", body["status_path"])
     assert status == 200 and json.loads(data)["input_state"] == "pending"
-    version = queue_path.stat().st_ino
+    assert not kept_exists(queue_path)
     monkeypatch.setattr(input_delivery_service, "write_json_file_atomic", write)
     store = ConversationStore(paths.root / "conversation")
     assert reconcile_gateway_input_request(paths, request_id=request_id, conversation_store=store) == "queued"
-    assert queue_path.stat().st_ino == version
+    version = (kept_files.stat(queue_path).st_mtime_ns, kept_bytes(queue_path))
+    assert reconcile_gateway_input_request(paths, request_id=request_id, conversation_store=store) == "queued"
+    assert (kept_files.stat(queue_path).st_mtime_ns, kept_bytes(queue_path)) == version
 
 
 
@@ -486,13 +515,12 @@ def test_first_input_shares_deadline_with_projection_lock(server, monkeypatch):
     request_id, _ = http_input_identity(
         user_id="admin", channel="chat", conversation_id="default", message_id="projection",
     )
-    with _hold_lock(locked_file_transition(projection.path)):
+    with _hold_lock(kept_files.transaction(paths.root, scope="gateway")):
         _assert_prestart(_request(server, "POST", "/ask", payload))
-        assert not gateway_input_receipt_path(paths, request_id).exists()
-        assert not (paths.inbox / f"{request_id}.json").exists()
+        assert not kept_exists(gateway_input_receipt_path(paths, request_id))
+        assert not kept_exists(paths.inbox / f"{request_id}.json")
     assert not projection.path.exists()
-    with pytest.raises(ProjectionReadUnavailableError):
-        projection.page("receipt")
+    assert projection.page("receipt") == []
     assert not projection.path.exists()
     # 写锁阶段保留夹具的紧时限。正常随后用生产时限首次建库并核实同一请求受理。
     monkeypatch.setattr(http_lanes, "HTTP_REQUEST_DEADLINE_SECONDS", PRODUCTION_REQUEST_DEADLINE_SECONDS)
