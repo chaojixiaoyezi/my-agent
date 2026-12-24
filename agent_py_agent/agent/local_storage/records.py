@@ -1189,11 +1189,14 @@ def _upsert_record_serialized(store, params, *, extra_event: tuple[str, dict[str
                     )
                     prepared = store._prepare_record(normalized, conn)
             witness = None
-            if before is not None and digest_path is not None:
-                witness = _fts_managed_write_begin(
-                    conn, digest_path.parent.name, before,
-                    _fts_body_parent_version(digest_path.parent),
-                )
+            if store.fts_available:
+                if digest_path is None:
+                    witness = _fts_managed_write_begin(conn, None, None, None)
+                elif before is not None:
+                    witness = _fts_managed_write_begin(
+                        conn, digest_path.parent.name, before,
+                        _fts_body_parent_version(digest_path.parent),
+                    )
             stale_digest = _write_record_in_tx(store, conn, prepared, ticket=ticket, witness=witness)
             if extra_event is None:
                 store._record_upsert_event(conn, prepared)
@@ -1270,11 +1273,14 @@ def _upsert_records_batch(store, records: Sequence[LocalRecordInput | LocalRecor
                 with local_store_stage("local_store_body_write_ms"):
                     prepared = store._prepare_record(item, conn, _cpu_prep=cpu)
                 witness = None
-                if before is not None and digest_path is not None:
-                    witness = _fts_managed_write_begin(
-                        conn, digest_path.parent.name, before,
-                        _fts_body_parent_version(digest_path.parent),
-                    )
+                if store.fts_available:
+                    if digest_path is None:
+                        witness = _fts_managed_write_begin(conn, None, None, None)
+                    elif before is not None:
+                        witness = _fts_managed_write_begin(
+                            conn, digest_path.parent.name, before,
+                            _fts_body_parent_version(digest_path.parent),
+                        )
                 stale = _write_record_in_tx(store, conn, prepared, ticket=ticket, witness=witness)
                 if stale is not None:
                     stale_digests[stale] = prepared.record_id

@@ -1837,17 +1837,23 @@ def _fts_seed_witness(conn, job, parts):
 
 
 def _fts_managed_write_begin(conn, name, before, after):
-    if before is None or after is None or before[:2] != after[:2] or name not in _RECORD_BUCKET_NAMES:
+    inline = name is None and before is None and after is None
+    if not inline and (before is None or after is None or before[:2] != after[:2] or name not in _RECORD_BUCKET_NAMES):
         return None
     from .schema import _FTS_REBUILD_PENDING_KEY, _read_local_state
 
     if _read_local_state(conn, _FTS_REBUILD_PENDING_KEY) != 'true' or not _fts_witness_available(conn):
         return None
-    # 按原 SQLite 写锁序读变化代次，正文已在门外写完。
+    # 按原 SQLite 写锁序读变化代次，正文已在门外写完（短正文直接内联在库内，无目录代次变化）。
     conn.execute('UPDATE maintenance_fts_verify_witness SET version=version WHERE name=?', (_FTS_WITNESS_EPOCH,))
     job = conn.execute('SELECT job_id,epoch,verified_epoch,phase FROM maintenance_fts_job WHERE slot=1').fetchone()
     if job is None or job['phase'] not in {'verify', 'map_gc', 'map'}:
         return None
+    if inline:
+        row = conn.execute('SELECT version FROM maintenance_fts_verify_witness WHERE name=?', (_FTS_WITNESS_EPOCH,)).fetchone()
+        if row is None or row[0] != str(job['epoch']):
+            return None
+        return job, None, None
     ledger = dict(conn.execute('SELECT name,version FROM maintenance_fts_verify_witness WHERE name IN (?,?)',
                                (_FTS_WITNESS_EPOCH, name)))
     if ledger.get(_FTS_WITNESS_EPOCH) != str(job['epoch']) or ledger.get(name) != json.dumps(before):
@@ -1874,8 +1880,10 @@ def _fts_managed_write_finish(conn, witness, record_id, fts_rid):
                          'VALUES(?,?,?,?)', (fts_rid, job['job_id'], job['verified_epoch'], record_id))
         finally:
             conn.execute(f'PRAGMA secure_delete={secure_delete:d}')
-    conn.executemany('UPDATE maintenance_fts_verify_witness SET version=? WHERE name=?',
-                     ((str(epoch), _FTS_WITNESS_EPOCH), (json.dumps(after), name)))
+    updates = [(str(epoch), _FTS_WITNESS_EPOCH)]
+    if name is not None:
+        updates.append((json.dumps(after), name))
+    conn.executemany('UPDATE maintenance_fts_verify_witness SET version=? WHERE name=?', updates)
 
 
 # LLM: copied来自持久文档计数，不是尝试次数，也不代表整个业务执行终态。
