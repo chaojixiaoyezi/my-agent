@@ -3260,7 +3260,7 @@ def _budgeted_pin_projection(context):
                 **({"changed": snapshot.last_change} if snapshot.last_change else {}),
             }
             snapshot._change_unreported = False  # The natural budget boundary may already have reported it.
-    except (CandidateStoreCorruptError, OSError, ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
+    except (CandidateStoreCorruptError, OSError, sqlite3.Error, ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
         with _PIN_BUILDS_LOCK:
             _unregister_pin_build(owner, snapshot)
         snapshot.close()
@@ -7085,7 +7085,7 @@ def current_retention_pins(home: object, roots: tuple[Path, ...], errors: list[M
             return _RetentionPins(owner, complete=False), False
         snapshot.verified_batch = batch if result[1] else None
         return result
-    except (CandidateStoreCorruptError, OSError, ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
+    except (CandidateStoreCorruptError, OSError, sqlite3.Error, ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
         with _PIN_BUILDS_LOCK:
             _unregister_pin_build(owner, snapshot)
         if not isinstance(exc, _PinReadChanged):
