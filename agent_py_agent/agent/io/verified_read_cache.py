@@ -14,6 +14,7 @@ from collections.abc import Callable, Hashable, Iterable
 from contextlib import nullcontext
 from pathlib import Path
 
+from ..common import step_looks
 from ..common.cache_freshness import cache_entry_trustworthy
 from ..common.nofollow_fs import directory_real_path as _directory_real_path
 from ..path_access_policy import is_real_path
@@ -187,9 +188,14 @@ def _directory_location(path: Path) -> tuple[tuple[int, int], bytes] | None:
 #   缓存的规范路径此刻（末级不跟随）打开的目录都是记录时的同一 (dev, ino)，且内核给出的该目录真实路径与记录时相同
 #   （父链任何一级被换成链接、改名或搬走都会改变真实路径）；任一不同、不是目录、不可观测或平台没有真实路径接口都
 #   重新解析。不存在的路径不缓存。键是展开后的输入字符串，值不可变；字典读写都在锁内。
+#   同一步里再问同一个路径，用这一步已有的回答（与 step_looks.step_real_path 是同一件事、同一个名字）。
 # 函数用途: 以 O(1) 观测复用目录路径的规范解析结果，避免每次逐级 lstat。
 def resolve_directory_cached(path: Path | str) -> Path:
     raw = Path(path).expanduser()
+    return step_looks.once(("real", os.fspath(raw), False), lambda: _resolve_directory(raw))
+
+
+def _resolve_directory(raw: Path) -> Path:
     if is_real_path(raw):
         return raw
     key = str(raw)

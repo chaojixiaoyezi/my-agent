@@ -914,9 +914,12 @@ def _home_root_from_owner_scope(owner_scope_root: Path) -> Path | None:
 # 函数用途: 从可信 owner home 反推 my-agent 数据根（例如 ~/.my-agent）。
 def agent_home_root_for_owner(owner_home: object) -> Path | None:
     resolved = _normalized_root(owner_home)
-    if resolved is None:
-        return None
-    for candidate in (resolved, *resolved.parents):
+    return _data_root_above(resolved) if resolved is not None else None
+
+
+# 函数用途: 从已经规范化的 owner home 往上找到数据根；只看名字，不碰磁盘。
+def _data_root_above(home: Path) -> Path | None:
+    for candidate in (home, *home.parents):
         if candidate.name == "owners":
             return candidate.parent
     return None
@@ -1518,10 +1521,12 @@ def inheritable_declared_work_roots(
     *,
     owner_home: object = "",
 ) -> list[str]:
+    if not isinstance(raw_roots, (list, tuple)) or not raw_roots:
+        return []
     home = _normalized_root(owner_home)
-    agent_home = agent_home_root_for_owner(home) if home is not None else None
+    agent_home = _data_root_above(home) if home is not None else None
     roots: list[str] = []
-    for raw in raw_roots if isinstance(raw_roots, (list, tuple)) else ():
+    for raw in raw_roots:
         path = _normalized_root(raw)
         if path is None:
             continue
@@ -1545,12 +1550,14 @@ def inheritable_declared_work_roots(
 def granted_external_work_roots(write_boundary: object, owner_scope: object) -> tuple[Path, ...]:
     if not str(owner_scope or "").strip() or not isinstance(write_boundary, dict):
         return ()
-    owner_root = real_path(Path(str(owner_scope)).expanduser())
     values: list[object] = []
     for key in ("allowed_write_roots", "product_write_roots"):
         raw = write_boundary.get(key)
         if isinstance(raw, (list, tuple)):
             values.extend(raw)
+    if not values:
+        return ()
+    owner_root = real_path(Path(str(owner_scope)).expanduser())
     granted: list[Path] = []
     for item in inheritable_declared_work_roots(values, owner_home=owner_root):
         root = real_path(Path(str(item)).expanduser())
@@ -1767,7 +1774,7 @@ def freeze_delegable_scope(write_boundary: object, owner_scope: object, *, owner
     roots = granted_external_work_roots(write_boundary, owner_scope)
     identities = {_path_identity(Path(root)) for root in UNINHERITABLE_ROOT_DIRS}
     home = _normalized_root(owner_scope)
-    data_root = agent_home_root_for_owner(home) if home is not None else None
+    data_root = _data_root_above(home) if home is not None else None
     admitted = [(root, identity) for root in roots
                 if (data_root is None or not _is_relative_to(data_root, root))
                 and (identity := _admitted_directory_identity(root)) is not None and identity not in identities]

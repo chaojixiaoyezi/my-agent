@@ -21,7 +21,8 @@ def test_counted_ordinary_failure_has_typed_bounded_stage(tmp_path, monkeypatch,
         monkeypatch.setattr(inputs, '_reconcile_receipt_path', fail)
     else:
         monkeypatch.setattr(inputs, '_commit_reconcile_cursor', fail)
-    summary = inputs.reconcile_gateway_input_receipts(paths, agent)
+    # 一页正好装满才需要记住扫到哪里
+    summary = inputs.reconcile_gateway_input_receipts(paths, agent, limit=1)
     assert summary['errors'] > 0
     assert summary['last_error']['stage'] == stage
     assert summary['last_error']['error_type'] == 'PermissionError'

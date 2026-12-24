@@ -101,9 +101,7 @@ def deployment_capability_config(home: object) -> CapabilityConfig:
     if root is None or not Path(root).is_absolute():
         raise ValueError("部署配置未绑定共享数据目录。")
     path = default_capability_config_path(root)
-    try:
-        path.lstat()
-    except FileNotFoundError:
+    if step_looks.entry(path) is None:
         path = bundled_capability_config_path()
     config, diagnostics = load_capability_config_report(path)
     if error := next((item for item in diagnostics if item.severity == "error"), None):
@@ -231,7 +229,7 @@ def _legacy_location_warning(root: object) -> str | None:
         return None
     project_root = Path(root)
     legacy = project_root.joinpath("agent_py_agent", "config", "capability_config.yaml")
-    if not legacy.exists():
+    if step_looks.entry(legacy) is None:
         return None
     bundled = bundled_capability_config_path()
     legacy_key, target_key = _config_stat_key(legacy), _config_stat_key(bundled)

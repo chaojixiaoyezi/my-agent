@@ -22,6 +22,7 @@ from io import BytesIO
 from pathlib import Path
 from weakref import WeakValueDictionary
 
+from ..common import step_looks
 from ..common.cache_freshness import CACHE_TRUST_AGE_SECONDS, cache_entry_trustworthy
 from ..common.json_io import check_io_deadline, locked_json_path
 from ..common.nofollow_fs import ensure_private_dir
@@ -216,14 +217,11 @@ def is_conv_table_marked(owner_root: Path, marker_name: str) -> bool:
 
 def query_conv_table_changes(owner_root: Path, marker_name: str) -> int:
     db_path = kept_files.db_path_for_root(owner_root, "user")
-    if not os.path.exists(db_path):
+    # 标记读到过一次就记在进程里；每拍都问目录里有没有这张表，要把库目录的几页重读一遍。
+    if step_looks.entry(db_path) is None or not kept_files.is_name_marked(owner_root, marker_name):
         return 0
 
     def ask(conn: sqlite3.Connection) -> int:
-        if conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_families' LIMIT 1"
-        ).fetchone() is None:
-            return 0
         row = conn.execute(
             "SELECT changes FROM kept_families WHERE family=? AND enabled=1",
             (marker_name,),

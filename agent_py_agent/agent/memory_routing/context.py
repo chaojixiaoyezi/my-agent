@@ -8,10 +8,12 @@ from __future__ import annotations
 读取小票和可注入 prompt 的短正文，但它不修改主循环、不写规则文件、不调用模型。
 """
 
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ..common.step_looks import entry
 from ._context_paths import (
     _append_finding,
     _read_targets_from_matches,
@@ -155,10 +157,11 @@ def _resolve_index_file(context: RoutedMemoryContext, root: Path, index_path: st
     if index_file is None:
         context.findings.append("index_path cannot be resolved")
         return None
-    if not index_file.exists():
+    info = entry(index_file)
+    if info is None:
         context.findings.append(f"memory route index does not exist: {context.index_path}")
         return None
-    if not index_file.is_file():
+    if not stat.S_ISREG(info.st_mode):
         context.findings.append(f"memory route index is not a file: {context.index_path}")
         return None
     return index_file

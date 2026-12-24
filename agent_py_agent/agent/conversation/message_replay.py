@@ -8,7 +8,6 @@ from collections.abc import Callable, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import BinaryIO
 
 from ..runtime_errors import DataCorruptionError
 from .message_scan import _message_from_line, _validate_boundary, message_source_changed
@@ -16,6 +15,31 @@ from .models import MessageLogEntry
 
 # measured: 2026-12-23，两次压缩之间的会话样本只有几百 KB；重放读缓冲上限取 256 KiB，每遍有 1～2 次底层读取就够。
 _REPLAY_BUFFER_MAX_BYTES = 256 * 1024
+
+
+# LLM: 投影一段历史要回头读好几遍。块从要读的那一行读到冻结尾界（有上限），块里的行不再碰文件；短读由调用方逐行核长度和 hash 发现。
+# 类用途: 一次打开里按块读原文件，只有 seek 和 read 两个动作。
+class _ReplayWindow:
+    __slots__ = ("_at", "_block", "_descriptor", "_start", "_through")
+
+    def __init__(self, descriptor: int, start: int, through: int) -> None:
+        self._descriptor, self._through = descriptor, through
+        self._load(start, 0)
+
+    def _load(self, offset: int, length: int) -> None:
+        os.lseek(self._descriptor, offset, os.SEEK_SET)
+        self._block = os.read(self._descriptor, max(length, min(self._through - offset, _REPLAY_BUFFER_MAX_BYTES)))
+        self._at = self._start = offset
+
+    def seek(self, offset: int) -> None:
+        self._at = offset
+
+    def read(self, length: int) -> bytes:
+        if not self._start <= self._at <= self._start + len(self._block) - length:
+            self._load(self._at, length)
+        begin = self._at - self._start
+        self._at += length
+        return self._block[begin:begin + length]
 
 
 # LLM: 地址只是本次读取投影；hash绑定完整原字节，不能用ID/长度相同替代内容一致性。
@@ -40,7 +64,7 @@ class MessageSnapshotRows(Sequence[MessageLogEntry]):
     # 选择时热文件在整段会话中的起点（虚拟坐标）；热inode被合法冷转替换后据此在当前布局中定位原行。
     hot_base: int = 0
     # 只在 opened 范围内有值：那次已经核对过身份和尾界的文件。
-    handle: BinaryIO | None = None
+    handle: _ReplayWindow | None = None
 
     # LLM: 不读文件或正文，条数只来自已验证选择结果。
     # 函数用途: 返回冻结范围的消息数量。
@@ -87,21 +111,24 @@ class MessageSnapshotRows(Sequence[MessageLogEntry]):
             raise_if_compact_interrupted(self.interrupt_check)
 
     # LLM: 投影一段历史要走好几遍，还要按轮回头取信封行；逐遍、逐行重开时，会话越长打开次数越多。这里打开并核对一次，
-    #   范围内各遍共用这个句柄和它的读缓冲，逐行哈希照旧；出范围就关。热文件已换过时 handle 为 None，由每遍按当前布局重放。
+    #   范围内各遍共用这一次打开和读进来的块，逐行哈希照旧；出范围就关。热文件已换过时 handle 为 None，由每遍按当前布局重放。
     # 函数用途: 给出一份绑定在同一次打开上的同一段历史。
     @contextmanager
     def opened(self):
         if self.handle is not None or not self.addresses:
             yield self
             return
-        span = self.through - min(address.offset for address in self.addresses)
-        with self.path.open('rb', buffering=min(max(span, 1), _REPLAY_BUFFER_MAX_BYTES)) as handle:
-            info = os.fstat(handle.fileno())
+        descriptor = os.open(self.path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        try:
+            info = os.fstat(descriptor)
             if self.identity != (info.st_dev, info.st_ino):
                 yield self
                 return
-            _validate_boundary(handle, self.through, info.st_size)
-            yield replace(self, handle=handle)
+            window = _ReplayWindow(descriptor, min(address.offset for address in self.addresses), self.through)
+            _validate_boundary(window, self.through, info.st_size)
+            yield replace(self, handle=window)
+        finally:
+            os.close(descriptor)
 
     # LLM: 值比较仅为原序列调用者兼容；不缓存比较读出的正文，线程/覆盖权不由相等运算决定。
     # 函数用途: 保持与既有tuple/list结果的逐值比较行为。

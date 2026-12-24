@@ -2951,7 +2951,8 @@ def _unique_strings(values: list[str]) -> list[str]:
 def load_subagent_task(workspace: Path, run_id: str) -> SubAgentTask:
     run_id = validate_opaque_id(run_id, kind="run_id")
     path = Path(workspace) / run_id / "task.json"
-    if not path.exists():
+    # 记住的“没有”不算数：这个线程可能刚把整个目录建好，只有记住的“有”才省这一眼。
+    if step_looks.entry(path) is None and not path.exists():
         raise FileNotFoundError(f"子代理记录不存在: {run_id}")
     return task_from_payload(_read_state_payload(path))
 

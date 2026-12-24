@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import TypeVar
 
 from ..path_access_policy import real_path
-from .settled_files import settled_bytes
+from .settled_files import settled_bytes, settled_private_bytes
 
 _Answer = TypeVar("_Answer")
 
@@ -91,17 +91,58 @@ def entry(path: str | os.PathLike[str]) -> os.stat_result | None:
     def look() -> os.stat_result | None:
         try:
             return os.lstat(name)
-        except FileNotFoundError:  # absent: 还没有这个文件或文件夹，“没有”本身就是这一眼的结论
+        except (FileNotFoundError, NotADirectoryError):  # absent: 还没有这个文件或文件夹，“没有”本身就是这一眼的结论
             return None
 
     return once(("entry", name), look)
+
+
+# LLM: 只记“没有”：一条记录可能在几个地方，都找过了才算没有，同一步里不再找。找得到的每次都现读，别人刚改的状态看得见。
+#   自己写了它、或者拿到它的锁要改，用 forget_file(path) 忘掉。
+# 函数用途: 读一条常常不存在的记录；missing 判断这次的回答是不是“没有”。
+def unless_missing(path: str | os.PathLike[str], read: Callable[[], _Answer], missing: Callable[[_Answer], bool]) -> _Answer:
+    key = "missing", os.fspath(path)
+    answer = once(key, read)
+    if not missing(answer):
+        forget(key)
+    return answer
+
+
+# LLM: 看过“没有”不算数，要再看一次：这一步里刚写出来的文件马上就要读得到。
+# 函数用途: 同一步里只看一次、没变过就不打开的小文件；不在时照常抛 FileNotFoundError，不记下来。
+def file_bytes(path: str | os.PathLike[str], read: Callable[[str], bytes]) -> bytes:
+    name = os.fspath(path)
+    return once(name, lambda: settled_bytes(name, read, seen=_file_entry(name)))
+
+
+# 函数用途: 这一步里这个文件的元数据和不晚于看它的时刻；还没有时现在再看，仍然没有就抛 FileNotFoundError。
+def _file_entry(name: str) -> tuple[os.stat_result, int]:
+    looked_at = time.time_ns() if _STEP.since_ns is None else _STEP.since_ns
+    info = _STEP.looks.get(("entry", name)) if _STEP.looks else None
+    return info or look_again(("entry", name), lambda: os.lstat(name)), looked_at
+
+
+# 函数用途: root 底下自己的一个小文件，同一步里只看一次、没变过就不打开；没有是 None（不记下来），路上有链接照常拒绝。
+def private_file(root: str | os.PathLike[str], parts: tuple[str, ...], *, max_bytes: int | None = None) -> bytes | None:
+    name = os.path.join(root, *parts)
+    looks = _STEP.looks
+    if looks is not None and ("private", name) in looks:
+        return looks[("private", name)]
+    try:
+        content = settled_private_bytes(root, parts, max_bytes=max_bytes, seen=_file_entry(name))
+    except FileNotFoundError:  # absent: 还没有这个文件，读的人按“没有”处理
+        return None
+    if looks is not None and content is not None:
+        looks[("private", name)] = content
+    return content
 
 
 # 函数用途: 本线程刚改了这个文件，这一步里再读要读新的；它自己和所在文件夹的元数据也跟着变了。
 def forget_file(path: str | os.PathLike[str]) -> None:
     name = os.fspath(path)
     forget(name)
-    forget(("entry", name))
+    for kind in ("private", "entry", "missing"):
+        forget((kind, name))
     forget(("entry", os.path.dirname(name)))
 
 
@@ -114,7 +155,7 @@ class StepFile:
         self.path, self._read = os.fspath(path), read
 
     def read_bytes(self) -> bytes:
-        return once(self.path, lambda: settled_bytes(self.path, self._read))
+        return file_bytes(self.path, self._read)
 
     def __str__(self) -> str:
         return self.path
@@ -125,4 +166,19 @@ class StepFile:
 # 函数用途: 同一步里反复问一个路径的规范位置，只问系统一次；结果和报错都与 Path.resolve 相同。
 def step_real_path(path: str | os.PathLike[str], *, strict: bool = False) -> Path:
     target = Path(path)
-    return once(("real", os.fspath(target), strict), lambda: real_path(target, strict=strict))
+    return once(("real", os.fspath(target), strict),
+                lambda: target if not strict and _missing_below_a_real_folder(target) else real_path(target, strict=strict))
+
+
+# LLM: 上面某一级在这一步里已经证明就在规范位置，它下面的第一级又还没有，那底下就不可能有链接：不必再从最末一级往上逐级打开。
+# 函数用途: 只问一次系统，就知道一个还不存在的路径是不是已经规范；答不了是 False，由完整的查法给答案。
+def _missing_below_a_real_folder(target: Path) -> bool:
+    looks = _STEP.looks
+    if not looks or not target.is_absolute() or ".." in target.parts:
+        return False
+    first = target
+    for folder in target.parents:
+        if looks.get(("real", os.fspath(folder), False)) == folder:
+            return not os.path.lexists(first)
+        first = folder
+    return False

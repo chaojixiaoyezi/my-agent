@@ -4,7 +4,6 @@ from __future__ import annotations
 import codecs
 import hashlib
 import itertools
-import os
 import re
 import secrets
 import stat
@@ -18,6 +17,7 @@ from dataclasses import dataclass, field, fields, is_dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from ..common import step_looks
 from ..common.log_redaction import (
     _CREDENTIAL_REDACTED,
     _PROTOCOL_CONTROL_KEYS,
@@ -763,10 +763,10 @@ class _TurnHolderBox:
 
 def _scope_path_tag(raw: str) -> str:
     try:
-        info = os.lstat(raw)
+        info = step_looks.entry(raw)
     except OSError:
         return 'missing'
-    return f'{info.st_dev}:{info.st_ino}:{info.st_mode}'
+    return 'missing' if info is None else f'{info.st_dev}:{info.st_ino}:{info.st_mode}'
 
 
 def _normalize_scope_path(value: object) -> str:

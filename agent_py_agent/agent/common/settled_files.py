@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import stat
 import time
@@ -14,6 +15,7 @@ from typing import TypeVar
 
 from .bounded_byte_cache import ShardedByteBudgetCache
 from .cache_freshness import cache_entry_trustworthy, cache_stat_signature, wal_stat_signature
+from .nofollow_fs import read_bytes_beneath
 
 # measured: 实验室里一个人的设置文件都在 1 KB 上下，模型目录几 KB；1,000 个人各 8 个约 2 MB
 _SETTLED_TOTAL_BYTES = 8 * 1024 * 1024
@@ -29,20 +31,42 @@ def _was_settled(signature: tuple[int, ...], looked_at: int) -> bool:
     return cache_entry_trustworthy(max(signature[3:]) + time.time_ns() - looked_at)
 
 
+# LLM: seen 是调用方刚看过的那一眼和看的时刻（时刻只能报早，不能报晚）；不给就现在看。checked 表示 read 会查整条路上没有
+#   链接：它读到的和不查链接的人读到的分开记，后者记下的不能拿来冒充查过的。
 # 函数用途: 文件的内容；和上次读的是同一份就直接给上次的字节，否则交给 read 读。文件不在时照常抛 FileNotFoundError。
-def settled_bytes(path: str | os.PathLike[str], read: Callable[[str], bytes]) -> bytes:
+def settled_bytes(path: str | os.PathLike[str], read: Callable[[str], bytes], *,
+                  seen: tuple[os.stat_result, int] | None = None, checked: bool = False) -> bytes:
     name, looked_at = os.fspath(path), time.time_ns()
-    info = os.lstat(name)
+    if seen is None:
+        info = os.lstat(name)
+    else:
+        info, looked_at = seen
     if not stat.S_ISREG(info.st_mode):
         return read(name)
-    signature = cache_stat_signature(info)
-    kept = _SETTLED.get(name)
+    signature, key = cache_stat_signature(info), f"\0{name}" if checked else name
+    kept = _SETTLED.get(key)
     if kept is not None and kept[0] == signature:
         return kept[1]
     content = read(name)
     if _was_settled(signature, looked_at):
-        _SETTLED.put(name, (signature, content), len(name) + len(content))
+        _SETTLED.put(key, (signature, content), len(key) + len(content))
     return content
+
+
+# LLM: 整条路径由 read_bytes_beneath 证明不经过链接；再问时元数据一点没变，就还是证明过的那个文件。每次都现看一眼，改之前读也可以用。
+# 函数用途: root 底下自己的一个小文件，没变过就不打开；没有是 None，路上有链接照常拒绝。
+def settled_private_bytes(root: str | os.PathLike[str], parts: tuple[str, ...], *, max_bytes: int | None = None,
+                          seen: tuple[os.stat_result, int] | None = None) -> bytes | None:
+    def read(name: str) -> bytes:
+        content = read_bytes_beneath(os.fspath(root), parts, max_bytes=max_bytes)
+        if content is None:
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), name)
+        return content
+
+    try:
+        return settled_bytes(os.path.join(root, *parts), read, seen=seen, checked=True)
+    except FileNotFoundError:  # absent: 还没有这个文件，读的人按“没有”处理
+        return None
 
 
 # 函数用途: 文件夹里的名字；文件夹没变过就直接给上次列出来的。文件夹不在是空的。

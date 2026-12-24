@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ..common import step_looks
 from ..common.bounded_byte_cache import ShardedByteBudgetCache
 from ..common.capacity_profile import derived_cache_budget_bytes
 from ..common.json_io import (
@@ -449,6 +450,11 @@ def _read_task_link(
         report["task_id"] = task_id
         report["path"] = key
         return None, report
+
+
+# 函数用途: 原件和打包件里都没有这个任务；坏账、读不了都不算。
+def _no_task_link(answer: tuple[ThreadTaskLink | None, dict[str, Any] | None]) -> bool:
+    return answer[1] is not None and answer[1].get("error_type") == "FileNotFoundError"
 
 
 # LLM: TaskLink是生命周期权威；原路径/身份拒门不变，同状态重放须补工作区及摘要，已同步则不打开state锁、不更新时间。
@@ -927,6 +933,7 @@ class TaskStore:
         normalized = safe_file_stem(str(task_id or ""))
         if not normalized:
             raise ValueError("task_id is required")
+        step_looks.forget_file(self.storage.task_path(task_id))
         return locked_file_transition(self.storage.tasks_dir / f".{normalized}.transition", blocking=blocking)
 
     # LLM: store_tasks 的持久化合同：按线程、种类和名称持有原命名锁，串行同名任务创建及重启；修改须同步本领域调用方与存储回归。
@@ -1412,8 +1419,8 @@ class TaskStore:
         if not selected:
             return None, None
         path = self.storage.task_path(selected)
-        link, error = _read_task_link(path, selected)
-        if error is not None and error.get("error_type") == "FileNotFoundError":
+        link, error = step_looks.unless_missing(path, lambda: _read_task_link(path, selected), _no_task_link)
+        if _no_task_link((link, error)):
             return None, None
         return link, error
 
@@ -1547,10 +1554,11 @@ class TaskStore:
         self, task_id: str
     ) -> tuple[ConversationThread | None, dict[str, Any] | None]:
         path = self.storage.task_path(task_id)
-        link, error = _read_task_link(path, task_id, context="conversation.thread_for_task")
+        link, error = step_looks.unless_missing(
+            path, lambda: _read_task_link(path, task_id, context="conversation.thread_for_task"), _no_task_link)
+        if _no_task_link((link, error)):
+            return None, None
         if error is not None:
-            if error.get("error_type") == "FileNotFoundError":
-                return None, None
             return None, error
         if link is None:
             return None, None

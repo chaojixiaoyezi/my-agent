@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 
 from ..assets.descriptor import AssetDescriptor
 from ..assets.topology import _connect
-from ..common.nofollow_fs import read_bytes_beneath
+from ..common.step_looks import private_file
 from .inbound_indicators import extract_indicators
 
 # Tier-2 每轮推荐段的估算 token 上限（UTF-8 字节 / 4）。
@@ -291,7 +291,7 @@ def _sidecar(owner_home, parts):
     if owner_home is None:
         return {}
     try:
-        raw = read_bytes_beneath(owner_home, parts, max_bytes=65536)
+        raw = private_file(owner_home, parts, max_bytes=65536)
         value = json.loads(raw) if raw is not None else {}
         return value if isinstance(value, dict) else {}
     except (OSError, ValueError, UnicodeError, TypeError):

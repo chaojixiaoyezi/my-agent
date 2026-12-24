@@ -305,13 +305,24 @@ def test_unknown_after_transient_read_must_not_disable_terminal_recovery(tmp_pat
     assert receipt.state == "queued", (receipt.state, store.guidance.receipt("steer-d").status)
 
 
-# LLM: 回执读取、目录轮转与游标写均真实执行，spy只计数；64条贴近生产单批上限。
+# LLM: 一页已经是全部待结回执时，从哪里开始都一样，不为它写盘；扫完照样全部结清。
+# 函数用途: 验证没有装满的一页扫到底以后不留游标，也不去读不存在的游标。
+def test_page_holding_every_pending_receipt_writes_no_cursor(tmp_path, monkeypatch):
+    paths = _receipts(tmp_path, ["consumed"] * 3)
+    events, writes = _observe_cursor(monkeypatch)
+    summary = delivery.reconcile_gateway_input_receipts(paths, object(), limit=4)
+    assert summary["checked"] == summary["consumed"] == 3 and summary["errors"] == 0
+    assert events == [("read", f"receipt-{i:03d}") for i in range(3)] and writes == []
+    assert not (paths.root / "input_receipts/state/reconcile_cursor.json").exists()
+
+
+# LLM: 回执读取、目录轮转与游标写均真实执行，spy只计数；64条贴近生产单批上限。一页正好装满，后面可能还有。
 # 函数用途: 验证多条consumed回执只在批尾提交一次并写入最后一个名字。
 @pytest.mark.parametrize("count", [1, 3, 64])
 def test_cpu6_cursor_commits_once_at_batch_end(tmp_path, monkeypatch, count):
     paths = _receipts(tmp_path, ["consumed"] * count)
     events, writes = _observe_cursor(monkeypatch)
-    summary = delivery.reconcile_gateway_input_receipts(paths, object())
+    summary = delivery.reconcile_gateway_input_receipts(paths, object(), limit=count)
     last_id = f"receipt-{count - 1:03d}"
     assert summary["checked"] == summary["consumed"] == count and summary["errors"] == 0
     assert events == [("read", f"receipt-{i:03d}") for i in range(count)] + [("cursor", last_id)]
@@ -340,7 +351,7 @@ def test_cpu6_cursor_batch_continues_past_missing_or_bad_receipt(tmp_path, monke
 
     monkeypatch.setattr(delivery, "read_gateway_input_receipt", read)
     events, writes = _observe_cursor(monkeypatch)
-    summary = delivery.reconcile_gateway_input_receipts(paths, object())
+    summary = delivery.reconcile_gateway_input_receipts(paths, object(), limit=3)
     assert summary["checked"] == summary["consumed"] == 2
     assert summary["errors"] == (0 if failure == "missing" else 1)
     assert [event for event in events if event[0] == "cursor"] == [("cursor", "receipt-002")]
@@ -418,10 +429,10 @@ def test_cpu6_cursor_failure_preserves_primary_exception(tmp_path, monkeypatch, 
         assert caught.value is primary and primary.__cause__ is secondary
     elif cursor_failure == "typed":
         with pytest.raises(BoundedCallExitUnconfirmedError) as caught:
-            delivery.reconcile_gateway_input_receipts(paths, object())
+            delivery.reconcile_gateway_input_receipts(paths, object(), limit=2)
         assert caught.value is secondary
     else:
-        summary = delivery.reconcile_gateway_input_receipts(paths, object())
+        summary = delivery.reconcile_gateway_input_receipts(paths, object(), limit=2)
         assert summary["checked"] == summary["consumed"] == 2 and summary["errors"] == 1
     assert writes == [paths.root / "input_receipts/state/reconcile_cursor.json"]
     assert not writes[0].exists()

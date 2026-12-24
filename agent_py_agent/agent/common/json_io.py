@@ -1305,7 +1305,8 @@ def _path_lock_key(path: Path) -> tuple[int, int, str] | str:
     if not leaf_name or leaf_name in (".", ".."):
         return str(path.resolve())
     try:
-        parent = os.stat(parent_str)
+        # 同一步里往同一个文件夹连着写几次，文件夹是哪一个只认一次；真有人把它换掉，跨进程的文件锁照样互斥。
+        parent = step_looks.once(("lock folder", parent_str), lambda: os.stat(parent_str))
     except OSError:
         return str(path.resolve())
     if not stat.S_ISDIR(parent.st_mode):

@@ -12,7 +12,6 @@ import hashlib
 import json
 import logging
 import os
-import stat
 import threading
 import time
 import uuid
@@ -3296,16 +3295,15 @@ def _load_cache_fill(agent, store, thread, scope, located, freshness: _Freshness
     return replace(entry, anchor=anchor), loaded_thread, True
 
 
-# LLM: 只读 [旧尾界, 新尾界) 这段已登记纯追加字节；读取前后热文件代次必须仍是本次戳，否则放弃增量。
+# LLM: 只读 [旧尾界, 新尾界) 这段已登记纯追加字节；读完再看，热文件代次必须仍是读之前那个戳，否则放弃增量。
 # 函数用途: 读取热转写新追加的完整字节段。
 def _load_cache_read_appended(path: Path, start: int, hot: tuple) -> bytes | None:
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    with os.fdopen(fd, "rb") as handle:
-        info = os.fstat(handle.fileno())
-        if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != hot[:2] or info.st_size < hot[2]:
-            return None
-        handle.seek(start)
-        raw = handle.read(hot[2] - start)
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+    try:
+        os.lseek(fd, start, os.SEEK_SET)
+        raw = os.read(fd, hot[2] - start)
+    finally:
+        os.close(fd)
     if len(raw) != hot[2] - start or transcript_generation.path_signature(path) != hot:
         return None
     return raw

@@ -1226,6 +1226,7 @@ def _segment_index(paths, *, write=False, deadline=None, wait_for_index: bool = 
         check_io_deadline(deadline)
         return
     os.close(open_directory_beneath(paths.root, ("archive",), create=True, require_dir_fd=True))
+    kept_files.note_archive(paths.root)
     try:
         _ensure_gw_seg_ready(paths)
         yield _GatewaySegHandle(paths.root)

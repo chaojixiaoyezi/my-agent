@@ -14,6 +14,7 @@ from .common.nofollow_fs import (
     write_text_atomic_beneath,
 )
 from .common.nofollow_tree import remove_tree_beneath
+from .common.settled_files import settled_private_bytes
 from .plugin_activation import PluginActivationRequest, prepare_activation, prepare_release
 from .plugin_configuration import PluginConfigureRequest, prepare_configuration
 from .plugin_content_activation import PluginContentActivation
@@ -67,7 +68,7 @@ class PluginInstallStore:
     # 函数用途: 读取原表及迁移信息，保持只读查询无副作用。
     def _read_state(self) -> PluginInstallationState:
         try:
-            content = read_bytes_beneath(
+            content = settled_private_bytes(
                 self._anchor, (*self._parts, "installations.json"), max_bytes=INSTALLATION_STATE_LIMIT_BYTES
             )
             return decode_installation_state(content, self._owner)

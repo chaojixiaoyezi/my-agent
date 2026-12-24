@@ -170,7 +170,7 @@ def freeze_workspace_ref(root: object, *, roots=()) -> WorkspaceRef | None:
     try:
         path = step_real_path(Path(root).expanduser(), strict=True)
         info = path.stat()
-        if not path.is_dir():
+        if not stat.S_ISDIR(info.st_mode):
             return None
     except (OSError, RuntimeError, ValueError):
         return None
@@ -182,7 +182,7 @@ def freeze_workspace_ref(root: object, *, roots=()) -> WorkspaceRef | None:
             continue
         try:
             candidate = step_real_path(Path(value).expanduser(), strict=True)
-            if candidate.is_dir() and candidate not in selected:
+            if candidate not in selected and candidate.is_dir():
                 candidate_info = candidate.stat()
                 selected.append(candidate)
                 identities.append((candidate_info.st_dev, candidate_info.st_ino))

@@ -75,6 +75,7 @@ def _staged_slice(monkeypatch, dispatcher, *, scan, settle, ack, cursor, rows=2)
 
 def test_slow_single_process_slice_logs_stages_that_sum_to_the_slice(tmp_path, monkeypatch, caplog):
     dispatcher = _dispatcher(tmp_path)
+    dispatcher.bootstrap_agent.config.retention_scan_slice_entries = 2  # 一页正好装满，才有写游标这一段
     summaries = _staged_slice(monkeypatch, dispatcher, scan=0.40, settle=0.30, ack=0.10, cursor=0.20)
     with caplog.at_level(logging.WARNING, logger=gateway_loops.__name__):
         dispatcher._reconcile_lane_step()
@@ -109,6 +110,6 @@ def test_stage_timing_keeps_the_original_errors(tmp_path, monkeypatch, failing):
         raise OSError("disk unavailable")
 
     monkeypatch.setattr(inputs, failing, broken)
-    summary = inputs.reconcile_gateway_input_receipts(dispatcher.paths, None, limit=64)
+    summary = inputs.reconcile_gateway_input_receipts(dispatcher.paths, None, limit=2)
     stage = "discovery" if failing == "_reconcile_receipt_paths" else "cursor_commit"
     assert summary["last_error"]["stage"] == stage

@@ -16,6 +16,7 @@ from contextvars import ContextVar
 from hashlib import sha256
 from pathlib import Path
 
+from ..common import step_looks
 from ..common.json_io import (
     _flock_descriptor,
     _flock_shared_descriptor,
@@ -223,6 +224,10 @@ def check_readonly_asset_lock(root, parts, descriptor, *, label='资产锁'):
 # 函数用途: 校验或创建项目资产根，冷读缺失时仅返回词法位置。
 def workspace_asset_home(workspace_root, *, create=False):
     root = Path(os.path.abspath(workspace_root))
+    if create:
+        step_looks.forget_file(root / '.agent')
+    elif step_looks.entry(root / '.agent') is None:
+        return root / '.agent'
     try:
         _verify_directory_beneath(root, ('.agent',), create=create)
     except FileNotFoundError:

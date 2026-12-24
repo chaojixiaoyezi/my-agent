@@ -236,6 +236,13 @@ def _scan_stamp(path):
     return value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns
 
 
+# LLM: 只给“开搜之前看一眼”用；改库的都拿正式锁，进出锁时忘掉（见 JsonlMemory._locked_memory），本线程刚写的看得见。
+# 函数用途: 同 _scan_stamp，同一步里只问系统一次。
+def _step_stamp(path):
+    value = step_looks.entry(path)
+    return None if value is None else (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
+
+
 # LLM: 仅校验内部续扫游标结构，非法或非整数游标一律忽略并退回从头扫描。
 # 函数用途: 解析可选续扫游标，合法时返回 (operation_id, segment_idx, offset)。
 def _parse_scan_continuation(continuation: object) -> tuple[str, int, int] | None:
@@ -298,6 +305,9 @@ def bounded_authority_records(memory, *, max_records, max_bytes, continuation=No
         if stamp[2] > max_bytes - used:
             raise _AuthorityScanLimit()
         limit = max_bytes - used
+        if stamp[2] == 0:
+            cache[path] = b""
+            return b""
         try:
             # 一句话里要搜两遍记忆；同一步里指纹没变的同一个文件只读一次
             value = step_looks.once(("memory file", str(path), stamp), lambda: read_bytes_beneath(
@@ -321,7 +331,8 @@ def bounded_authority_records(memory, *, max_records, max_bytes, continuation=No
 
     for attempt in range(3):
         cache.clear()
-        stamps = {path: observed[path] if observed is not None and attempt == 0 else _scan_stamp(path) for path in controls}
+        seen = observed if observed is not None and attempt == 0 else None
+        stamps = {path: seen[path] if seen is not None else _scan_stamp(path) for path in controls}
         no_index = stamps[store.tombstones.index.path] is None
         records, barrier_ready, root, partial, cursor = [], False, None, False, None
         try:
@@ -332,7 +343,7 @@ def bounded_authority_records(memory, *, max_records, max_bytes, continuation=No
                 try:
                     segments = root["segments"] if root else [{"path": memory.path.name}]
                     if root is None:
-                        stamps[memory.path] = _scan_stamp(memory.path)
+                        stamps[memory.path] = seen[memory.path] if seen is not None else _scan_stamp(memory.path)
                     resuming = bool(root and resume_op_id and root.get("operation_id") == resume_op_id)
                     for number, segment in enumerate(segments):
                         if resuming and number < resume_seg:
@@ -385,7 +396,9 @@ def bounded_authority_records(memory, *, max_records, max_bytes, continuation=No
             if attempt == 2:
                 raise ValueError("MEMORY_GENERATION_CHANGED") from exc
             continue
-        if any(_scan_stamp(path) != stamp for path, stamp in stamps.items()):
+        # 一个字节也没读、也没开库时没有前后可对：结论就是调用方刚看的那一眼
+        if ((seen is None or not no_index or any(cache.values()))
+                and any(_scan_stamp(path) != stamp for path, stamp in stamps.items())):
             if attempt < 2 and used < max_bytes and scanned < max_records:
                 continue
             records, partial, cursor = [], True, None

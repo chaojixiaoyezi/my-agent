@@ -5112,6 +5112,8 @@ def _gateway_due_progress_page(
         if is_progress_store and not position:
             start_rev = planning_dir_revision(policies_dir)
             start_stamp = _planner_dir_stat_stamp(policies_dir)
+            if scheduler.__dict__.get("_gateway_progress_empty_state", ()) == (start_rev, start_stamp):
+                return []
             idle_state = scheduler.__dict__.get("_gateway_progress_idle_state")
             if idle_state is not None:
                 if len(idle_state) == 4:
@@ -5147,6 +5149,12 @@ def _gateway_due_progress_page(
         )
         scheduler._gateway_ready_progress_position = {} if complete else next_pos
         pending = [name for name in reversed(names) if name.endswith(".json")]
+        if is_progress_store and not position and complete and not pending:
+            # 一次列完、一条策略都没有：目录戳不动就还是没有，跟运行库写了什么无关，不必每拍再打开它。
+            end_stamp = _planner_dir_stat_stamp(policies_dir)
+            if (planning_dir_revision(policies_dir), end_stamp) == (start_rev, start_stamp) and (
+                    end_stamp is None or cache_entry_trustworthy(end_stamp[3])):
+                scheduler._gateway_progress_empty_state = (start_rev, start_stamp)
         scheduler._gateway_ready_progress_names = pending
     due = []
     sweep = scheduler.__dict__.get("_gateway_progress_sweep_start")
@@ -5478,6 +5486,7 @@ class _BackgroundSchedulerThreadLaneMixin:
         self._gateway_wakes_clean_state = None
         self._gateway_obs_clean_state = None
         self._gateway_progress_idle_state = None
+        self.__dict__.pop("_gateway_progress_empty_state", None)
         self._runtime_wake_idle_state = None
         self._learning_repair_checked = False
         self._learning_repair_idle_stamp = None

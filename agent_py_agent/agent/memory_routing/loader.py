@@ -13,6 +13,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from ..common.step_looks import file_bytes
 from .models import MemoryRoute
 
 LIST_FIELDS = frozenset({"trigger_keywords", "related_terms"})
@@ -22,7 +23,7 @@ def load_memory_routes(index_path: str | Path) -> list[MemoryRoute]:
 
     path = Path(index_path)
     try:
-        text = path.read_text(encoding="utf-8")
+        text = file_bytes(path, lambda name: Path(name).read_bytes()).decode("utf-8")
     except OSError as exc:
         raise ValueError(f"cannot read memory route index {path}: {exc}") from exc
     if path.suffix.lower() == ".json":

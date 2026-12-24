@@ -751,7 +751,7 @@ def _permissions_snapshot_from_bytes(path, raw):
 
 def read_owner_network_permissions(home_root: Path, owner_id: str):
     """原 owner 的有效根网络策略和 CAS 摘要来自同一份字节。"""
-    home = _owner_policy_home(home_root, owner_id)
+    home = step_looks.once(("policy home", str(home_root), owner_id), lambda: _owner_policy_home(home_root, owner_id))
     snapshot = _read_permissions_snapshot_at(home.owner_permissions_json, root=home.root, once_per_step=True)
     if snapshot.report.load_error is not None:
         return snapshot, None

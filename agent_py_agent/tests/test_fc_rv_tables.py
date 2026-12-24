@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -94,18 +95,24 @@ def test_closing_hot_replay_after_one_message_closes_its_only_input(tmp_path, mo
     for text in ('first', 'second'):
         case.store.messages.append({'thread_id': case.thread_id, 'role': 'user', 'content': text})
     frozen = select_message_snapshot(case.store.messages, case.thread_id)
-    opened = []
-    open_path = Path.open
+    opened, closed = [], []
+    open_file, close_file = os.open, os.close
 
-    def record(path, mode='r', buffering=-1):
-        handle = open_path(path, mode, buffering)
-        if path == frozen.path:
-            opened.append(handle)
-        return handle
+    def record(path, flags, *args, **kwargs):
+        descriptor = open_file(path, flags, *args, **kwargs)
+        if os.fspath(path) == os.fspath(frozen.path):
+            opened.append(descriptor)
+        return descriptor
+
+    def recorded_close(descriptor):
+        if descriptor in opened:
+            closed.append(descriptor)
+        close_file(descriptor)
 
     with monkeypatch.context() as probe:
-        probe.setattr(Path, 'open', record)
+        probe.setattr(os, 'open', record)
+        probe.setattr(os, 'close', recorded_close)
         with closing(iter_provider_history_messages_from_rows(frozen)) as stream:
             assert next(stream)['content'] == [{'type': 'text', 'text': 'first'}]
-            assert len(opened) == 1 and not opened[0].closed
-        assert opened[0].closed
+            assert len(opened) == 1 and not closed
+        assert closed == opened

@@ -22,6 +22,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..common import step_looks
 from ..common.json_io import (
     formal_pin_publication,
     locked_json_path,
@@ -53,7 +54,7 @@ def _memory_record_from_obj(obj: dict) -> MemoryRecord | None:
     except (TypeError, ValueError):
         return None
 
-from ._jsonl_indexing import JsonlMemoryIndexMixin
+from ._jsonl_indexing import JsonlMemoryIndexMixin, _step_stamp
 from .operations import (
     append_memory_operation_events,
     append_memory_purge_event,
@@ -394,8 +395,14 @@ class _JsonlMemoryIdentityMixin:
 
     # LLM: 只取原formal锁；调用方先quota→policy准入，锁内禁止反取上层锁。
     # 函数用途: 共用普通及协调写入的正式记忆锁。
+    @contextmanager
     def _locked_memory(self):
-        return locked_json_path(self.path)
+        with locked_json_path(self.path):
+            _forget_authority_looks(self.path)
+            try:
+                yield
+            finally:
+                _forget_authority_looks(self.path)
 
     # LLM: add 仍走 add_record/apply_batch 唯一权威提交链；attributes 只承载结构化来源等元数据。
     # 函数用途: 便捷新增一条长期记忆，并返回实际写入或已存在的稳定记录。
@@ -1280,7 +1287,7 @@ class _JsonlMemorySearchMixin:
             return [], {**_scoped_retrieval_facts(None, 0, self._semantic_status),
                         "coverage": {"status": "complete", "result_truncated": False}}
 
-        revision = _search_authority_revision(self.path)
+        revision = _search_authority_revision(self.path, look=_step_stamp)
         embedder = None if lexical_only or not str(query or "").strip() else self._embedder
         latency_safe = latency_safe or (
             bool(getattr(self.quota_enforcer, "max_bytes", 0))
@@ -1582,13 +1589,25 @@ def _store_scope_pairs_lru(cache: OrderedDict[str, tuple[object, ...]], key: str
 
 # LLM: 调用方持formal锁；仅stat固定四个控制源，不读无界manifest/分片，协议写者须原子更新根或legacy。
 # 函数用途: 绑定一次搜索的权威修订及永久屏障，识别根失败但墓碑已提交和未迁移库replace。
-def _search_authority_revision(path):
+def _search_authority_revision(path, *, look=None):
     from ._jsonl_indexing import _scan_stamp
+
+    look = look or _scan_stamp
+    return {source: look(source) for source in _authority_sources(path)}
+
+
+# 函数用途: 决定一次搜索答案的五个文件：正文、两代墓碑和清单。
+def _authority_sources(path):
     from .generation_manifest import MemoryGenerationStore
 
     store = MemoryGenerationStore(path)
-    return {source: _scan_stamp(source) for source in (
-        path, _tombstone_path(path), store.manifest_path, store.tombstones.path, store.tombstones.index.path)}
+    return path, _tombstone_path(path), store.manifest_path, store.tombstones.path, store.tombstones.index.path
+
+
+# 函数用途: 拿着正式锁要读要改，这一步里先前看过的不作数。
+def _forget_authority_looks(path):
+    for source in _authority_sources(path):
+        step_looks.forget_file(source)
 
 
 # LLM: 生命周期治理与检索投影分离:Lifecycle 只做访问信号、总量闸与健康快照,不直接召回。
@@ -1632,12 +1651,11 @@ class _JsonlMemoryLifecycleMixin:
     # LLM: 配置只读唯一memory_policy.json，坏政策不降级默认；构造本身不迁移或写配置。
     # 函数用途: 取得本库实际生效的类型化库存及注入预算。
     def memory_policy(self):
-        from ..common.nofollow_fs import read_text_beneath
         from .generation_manifest import MemoryPolicyV2
 
         root = self.path.parents[2] if tuple(self.path.parts[-3:]) == ("memory", "long_term", "memory.jsonl") else self.path.parent
-        raw = read_text_beneath(root, ("memory_policy.json",))
-        return MemoryPolicyV2.from_payload(json.loads(raw) if raw is not None else {})
+        raw = step_looks.private_file(root, ("memory_policy.json",))
+        return MemoryPolicyV2.from_payload(json.loads(raw.decode("utf-8")) if raw is not None else {})
 
     # LLM: 物理热层不是事实全集；公开检索、删除和CAS必须继续使用all的逻辑库。
     # 函数用途: 提供热工作集的单独视图供预算检查与维护。

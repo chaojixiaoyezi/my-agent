@@ -32,10 +32,10 @@ from ..common.nofollow_fs import (
     NoFollowPathError,
     ensure_private_dir,
     inspect_file_snapshot_beneath,
-    read_bytes_beneath,
     read_bytes_snapshot_beneath,
     read_text_beneath,
 )
+from ..common.step_looks import private_file
 from .candidate_models import (
     MemoryCandidate,
     normalize_lesson_asset_refs,
@@ -1685,7 +1685,7 @@ def _render_hot(records: list[HotRuleRecord]) -> str:
 # 函数用途: 恢复正式 HOT records。
 def _read_hot_records(path: Path, *, for_recall: bool = False) -> list[HotRuleRecord]:
     if for_recall:
-        raw = read_bytes_beneath(path.parent, (path.name,))
+        raw = private_file(path.parent, (path.name,))
         # 保留坏字节的位置，避免一行解码失败抹掉其他有效元数据。
         text = raw.decode("utf-8", errors="surrogateescape") if raw is not None else ""
     else:

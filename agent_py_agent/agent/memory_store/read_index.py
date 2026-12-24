@@ -10,6 +10,7 @@ import stat
 import time
 from contextlib import closing
 
+from ..common import step_looks
 from ..common.nofollow_fs import NoFollowPathError, unlink_file_beneath
 from ..common.text_norm import fold_key
 from .generation_manifest import MemoryGenerationStore
@@ -21,6 +22,12 @@ _READ_INDEX_FORMAT_VERSION = 6
 
 def _unmigrated_coverage():
     return {"status": "unmigrated", "indexed_records": 0, "total_records": None}
+
+
+# LLM: 只给查询开头用：清单换代由 Conflict 和调用方末尾的重核发现；改清单的拿正式锁，进出锁时忘掉这一眼。
+# 函数用途: 清单的字节，同一步里只看一次、没变过就不打开；没有清单是 None。
+def _manifest_bytes(path):
+    return None if step_looks.entry(path) is None else step_looks.private_file(path.parent, (path.name,))
 
 
 def _segment_key(segment):
@@ -268,7 +275,7 @@ class MemoryReadIndex:
     # LLM: 同一只读事务取水位及OR候选；短词/bigram编码成trigram可检索token，不丢英文关键词。
     # 函数用途: 从冷热读索引选取有界候选并附实际coverage。
     def query(self, query, *, limit=64, scopes=None, include_semantic=False):
-        root = self.store.manifest()
+        root = self.store.manifest(_read=_manifest_bytes)
         if root is None:
             return [], _unmigrated_coverage()
         if not 1 <= limit <= 1000:

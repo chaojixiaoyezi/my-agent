@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 from agent_py_agent.agent.conversation import runtime
 from agent_py_agent.agent.conversation.store_progress import ProgressStore
+from agent_py_agent.agent.user_space.directory_paging import directory_page
 
 
 def _progress_page(tmp_path):
@@ -27,7 +28,27 @@ def test_changed_progress_page_reads_one_start_and_one_end_stamp(tmp_path):
     scheduler._gateway_progress_idle_state = (rev, None, inf, None)
     with patch.object(runtime, "_planner_dir_stat_stamp", wraps=runtime._planner_dir_stat_stamp) as stamp:
         assert _due(scheduler) == []
-    assert [call.args for call in stamp.call_args_list] == [(policies,), (policies,)]
+    assert set(call.args for call in stamp.call_args_list) == {(policies,)} and stamp.call_count == 3
+
+
+def test_empty_policy_folder_is_not_listed_again_until_it_changes(tmp_path):
+    scheduler, policies = _progress_page(tmp_path)
+    os.utime(policies, (1_600_000_000, 1_600_000_000))
+    with patch("agent_py_agent.agent.user_space.directory_paging.directory_page", wraps=directory_page) as listed:
+        assert _due(scheduler) == [] == _due(scheduler)
+        assert listed.call_count == 1
+        (policies / "added.json").write_text("{}")
+        policy = SimpleNamespace(policy_id="added", enabled=True, next_due_at=10.)
+        with patch.object(scheduler.store.progress, "load", return_value=policy):
+            assert _due(scheduler) == [policy]
+        assert listed.call_count == 2
+
+
+def test_policy_folder_that_changed_a_moment_ago_is_listed_again(tmp_path):
+    scheduler, _policies = _progress_page(tmp_path)
+    with patch("agent_py_agent.agent.user_space.directory_paging.directory_page", wraps=directory_page) as listed:
+        assert _due(scheduler) == [] == _due(scheduler)
+    assert listed.call_count == 2
 
 
 def test_next_progress_page_sees_policy_added_without_in_process_notice(tmp_path):

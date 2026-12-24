@@ -125,6 +125,30 @@ def log_gateway_payload(
         _report_gateway_side_effect_error("log_gateway_payload", request_id, exc)
 
 
+# 计时、用量和租约在请求自己的记录里都有，检索时读的也是那份原件；抄进检索正文，每个问题要多写十几页检索库。
+_MEASURED_GROUPS = frozenset({"stages_ms", "model_usage_breakdown", "model_call_status_counts"})
+_MEASURED_PREFIXES = (
+    "model_", "lease_", "provider_http_", "memory_resume_context_", "physical_model_", "logical_model_",
+)
+_MEASURED_SUFFIXES = ("_ms", "_token_estimate")
+_HEADER_KEYS = frozenset({
+    "id", "kind", "status", "ok", "backend", "tool_rounds", "prompt", "response", "error_code", "error",
+})
+
+
+# 函数用途: 检索正文下半部分的字段：去掉上半部分已经写过的和只是计量的，其余原样保留。
+def _searched_payload(payload: dict) -> dict:
+    kept = {
+        key: value for key, value in payload.items()
+        if key not in _HEADER_KEYS and key not in _MEASURED_GROUPS and not (
+            isinstance(value, (int, float)) and (key.startswith(_MEASURED_PREFIXES) or key.endswith(_MEASURED_SUFFIXES)))
+    }
+    delivery = kept.get("channel_delivery")
+    if isinstance(delivery, dict) and delivery.get("content") == payload.get("response"):
+        kept["channel_delivery"] = {key: value for key, value in delivery.items() if key != "content"}
+    return kept
+
+
 def _gateway_payload_content(context: _GatewayPayloadRenderContext) -> str:
     payload = context.payload
     return "\n".join(
@@ -144,7 +168,7 @@ def _gateway_payload_content(context: _GatewayPayloadRenderContext) -> str:
             f"response_file: {context.response_path or ''}",
             "",
             "## Payload",
-            json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True),
+            json.dumps(_searched_payload(payload), ensure_ascii=False, sort_keys=True),
         ]
     )
 

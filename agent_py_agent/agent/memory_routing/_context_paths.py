@@ -3,10 +3,11 @@
 
 from __future__ import annotations
 
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..common.step_looks import step_real_path
+from ..common.step_looks import entry, step_real_path
 from .models import MemoryRouteMatch
 
 
@@ -26,9 +27,10 @@ def _resolve_root(root: str | Path) -> tuple[Path | None, str]:
         resolved = step_real_path(root_path)
     except OSError as exc:
         return None, f"root path cannot be resolved: {root_path} ({exc})"
-    if not resolved.exists():
+    info = entry(resolved)
+    if info is None:
         return None, f"root path does not exist: {root_path}"
-    if not resolved.is_dir():
+    if not stat.S_ISDIR(info.st_mode):
         return None, f"root path is not a directory: {root_path}"
     return resolved, ""
 

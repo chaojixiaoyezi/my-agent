@@ -20,6 +20,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from ..common import step_looks
 from ..common.json_io import (
     append_private_jsonl_records,
     locked_json_path,
@@ -151,10 +152,11 @@ class CollaborationBaseStore:
         self._history_index = index
 
     # LLM: 老版本给每个项目都建过索引；里面一行都没有的，和没建过一样，不必打开。
-    # 函数用途: 有没有协作过；谁写协作账都先写索引，别的进程写的也看得到。
+    # 函数用途: 有没有协作过；谁写协作账都先写索引，别的线程、别的进程写的下一步看得到。
     def has_collaborated(self) -> bool:
+        path = self.root / CollaborationHistoryIndex.filename
         return (self._history_index is not None
-                or not holds_nothing(self.root / CollaborationHistoryIndex.filename, bookkeeping=frozenset({"meta"})))
+                or not step_looks.unless_missing(path, lambda: holds_nothing(path, bookkeeping=frozenset({"meta"})), bool))
 
     # 函数用途: 有没有索引出现以前留下的协作账。
     def _has_older_ledger(self) -> bool:

@@ -208,8 +208,9 @@ class _CatalogRows(tuple):
 
 def _directory_stamp(root, parts):
     try:
-        path = _verify_directory_beneath(root, parts)
-        info = path.lstat()
+        # 没有的文件夹看一眼就够了；有的再证明整条路上没有链接
+        info = os.lstat(os.path.join(root, *parts))
+        _verify_directory_beneath(root, parts)
     except FileNotFoundError:
         return None
     if not stat.S_ISDIR(info.st_mode):
@@ -279,8 +280,8 @@ def _monitor_catalog_stamp(root, make_stamp=_generation_stamp):
     files = []
     for parts in (('data', 'scheduler', 'store.json'), ('data', 'business_v13', 'monitor_rules.json')):
         try:
-            directory = _verify_directory_beneath(root, parts[:-1])
-            info = (directory / parts[-1]).lstat()
+            info = os.lstat(os.path.join(root, *parts))
+            _verify_directory_beneath(root, parts[:-1])
         except FileNotFoundError:
             files.append(None)
             continue
@@ -328,6 +329,8 @@ def _committed_catalog_rows(root, kind, stamp, *, allow_stale=False):
 #   只给展示用；脚本/工作流工具执行仍走 catalog_assets 的严格 AssetCatalogStale/Pending 语义。
 # 函数用途: 读一个来源根的已提交目录行，供展示面使用，不因复核超龄而丢行。
 def _committed_display_rows(root, kind, stamp_reader):
+    if step_looks.entry(root) is None:
+        return ()
     try:
         # 一句话里提示词的几个段落各要一次同样的目录行，来源目录只看一遍。
         stamp = step_looks.once(("asset view", str(root), kind), lambda: stamp_reader(root, _display_stamp))
