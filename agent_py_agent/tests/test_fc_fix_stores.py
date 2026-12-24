@@ -11,9 +11,10 @@ from agent_py_agent.agent.owner_activity_index import (
     OwnerActivityIndex,
     export_owner_activity_to_legacy,
 )
-from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.agent.subagents.services.persistence import locator_hygiene
+from agent_py_agent.agent.user_space import kept_files, owner_maintenance
 from agent_py_agent.tests import test_fc_subagent_stores_on_first_use as first_use
-from agent_py_agent.tests.kept_helpers import kept_bytes
+from agent_py_agent.tests.kept_helpers import kept_bytes, put_kept
 
 
 def _store(tmp_path: Path) -> LocalStore:
@@ -136,3 +137,30 @@ def test_empty_workspace_detects_same_owner_index_created_by_another_process(tmp
     ), str(reader.workspace)], check=True, cwd=Path(__file__).resolve().parents[2])
     assert not reader.workspace_has_no_subagents(verify_disk=False)
     assert reader.run_index.pending_record("one") is not None
+
+
+def test_archive_and_wake_walk_database_pages_once_in_order(tmp_path, monkeypatch):
+    root = tmp_path.resolve() / "owners/local/main"
+    root.mkdir(parents=True, mode=0o700)
+    threads, wakes = root / "conversations/threads", root / "conversations/wake_queue/normal"
+    for name in ("a.json", "b.json", "c.json"):
+        put_kept(threads / name, {"id": name})
+        put_kept(wakes / name, {"task_id": name})
+    page = kept_files.listing_page
+    calls = []
+
+    def small_page(directory, pattern, *, after="", limit=2):
+        calls.append((directory, after))
+        return page(directory, pattern, after=after, limit=limit)
+
+    monkeypatch.setattr(kept_files, "listing_page", small_page)
+    archived = []
+    monkeypatch.setattr(owner_maintenance, "_archive_page",
+                        lambda root, owner, parts, lane, names, failures: archived.extend(names))
+    state = {"index": 0, "stores": [("conversations",)], "lane": "threads", "cursor": {}}
+    following, used = owner_maintenance._archive_store_page(root, "desk", state, {}, 2)
+    assert (following, used) == ({"cursor": {"kept_after": "b.json"}}, 2)
+    end, used = owner_maintenance._archive_store_page(root, "desk", {**state, **following}, {}, 2)
+    assert (end, used) == ({"lane": "session_tasks", "cursor": {}}, 1)
+    assert list(locator_hygiene._kept_wake_names(wakes)) == archived == ["a.json", "b.json", "c.json"]
+    assert calls == [(threads, ""), (threads, "b.json"), (wakes, ""), (wakes, "b.json")]

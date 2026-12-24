@@ -387,6 +387,17 @@ def _pending_obligation(payload: dict[str, Any]) -> bool:
                if isinstance((value := payload.get(key)), dict))
 
 
+def _kept_wake_names(folder):
+    from ....user_space import kept_files
+
+    after = ""
+    while True:
+        names, after, done = kept_files.listing_page(folder, "*.json", after=after)
+        yield from names
+        if done:
+            return
+
+
 # LLM: 会话pending队列仍是未读唤醒的事实源；损坏或超预算不能证明已消费。
 # 函数用途: 保护关联run/父任务有未读父级唤醒的投影，绝不ack队列。
 def _has_parent_wake(
@@ -422,7 +433,7 @@ def _has_parent_wake(
             if folder.is_symlink():
                 return True
             if kept_files.active_dir(folder) is not None:
-                for name in kept_files.listing(folder, "*.json"):
+                for name in _kept_wake_names(folder):
                     checked += 1
                     if checked > _UNTIMED_WAKE_SCAN_MAX_ENTRIES:
                         return True
@@ -546,7 +557,7 @@ def _collect_active_wake_ids(
                     if folder.is_symlink():
                         return None
                     if kept_files.active_dir(folder) is not None:
-                        for name in kept_files.listing(folder, "*.json"):
+                        for name in _kept_wake_names(folder):
                             if time_expired is not None and time_expired():
                                 return None
                             checked += 1
