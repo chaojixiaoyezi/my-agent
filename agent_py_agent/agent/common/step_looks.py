@@ -12,7 +12,10 @@ import os
 import threading
 from collections.abc import Callable, Hashable
 from contextlib import contextmanager
+from pathlib import Path
 from typing import TypeVar
+
+from ..path_access_policy import real_path
 
 _Answer = TypeVar("_Answer")
 
@@ -43,6 +46,20 @@ def once(key: Hashable, look: Callable[[], _Answer]) -> _Answer:
     return looks[key]
 
 
+# 函数用途: 现在重新看一眼，这一步里后面再问就用这一眼。
+def look_again(key: Hashable, look: Callable[[], _Answer]) -> _Answer:
+    answer = look()
+    if _STEP.looks is not None:
+        _STEP.looks[key] = answer
+    return answer
+
+
+# 函数用途: 忘掉这一步里看过的某一样；自己刚改了它，或者正要在锁里改它。
+def forget(key: Hashable) -> None:
+    if _STEP.looks:
+        _STEP.looks.pop(key, None)
+
+
 # 函数用途: 忘掉这一步里看过的全部；等模型、等工具之前调用，等回来重新看。
 def forget_all() -> None:
     if _STEP.looks:
@@ -51,8 +68,7 @@ def forget_all() -> None:
 
 # 函数用途: 本线程刚改了这个文件，这一步里再读要读新的。
 def forget_file(path: str | os.PathLike[str]) -> None:
-    if _STEP.looks:
-        _STEP.looks.pop(os.fspath(path), None)
+    forget(os.fspath(path))
 
 
 class StepFile:
@@ -68,3 +84,11 @@ class StepFile:
 
     def __str__(self) -> str:
         return self.path
+
+
+# LLM: 给"这个文件夹的规范位置是哪里"用：一句话里同一个人的主文件夹要问几十次。只用来拼路径、认身份；马上要按路径打开、改、
+#   删东西的地方，照旧自己带着防链接的打开方式，不能拿这里的回答当证明。
+# 函数用途: 同一步里反复问一个路径的规范位置，只问系统一次；结果和报错都与 Path.resolve 相同。
+def step_real_path(path: str | os.PathLike[str], *, strict: bool = False) -> Path:
+    target = Path(path)
+    return once(("real", os.fspath(target), strict), lambda: real_path(target, strict=strict))

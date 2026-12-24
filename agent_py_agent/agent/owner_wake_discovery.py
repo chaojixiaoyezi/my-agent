@@ -63,6 +63,7 @@ from .common.nofollow_fs import (
     read_text_beneath,
     write_bytes_atomic_beneath,
 )
+from .common.step_looks import step_real_path
 from .contracts.optimization_contracts import StoreSchemaNewerError
 from .contracts.storage_lane_budget import (
     STORAGE_LANE_SLICE_BYTES,
@@ -84,7 +85,6 @@ from .local_storage.owner_read_index import (
 )
 from .memory_store import curator_models as _curator_models
 from .memory_store.curator_state import curator_retry_deadline, curator_source_revision
-from .path_access_policy import real_path
 from .runtime_db.current_obligations import _RUN_OPEN, has_orphan_obligations
 from .runtime_db.operations import EXEC_LOCK_SCOPE_PREFIX, exec_lock_scope
 from .runtime_db.recovery_guard import classify_sqlite_operational_error
@@ -784,7 +784,7 @@ def discover_wake_pending_owner_page(
     「旧位置发现、规范位置消费」的空转。
     """
     with _ACTIVITY_BINDING_LOCK:
-        activity = _ACTIVITY_BINDINGS.get(str(real_path(owners_dir)))
+        activity = _ACTIVITY_BINDINGS.get(str(step_real_path(owners_dir)))
     if activity is not None:
         try:
             provider = getattr(activity, "curator_config_provider", None)
@@ -841,7 +841,7 @@ def discover_owner_home_page(
     if read.status(providers_root) is None and read.status(owners / "local") is None:
         return OwnerHomeDiscoveryPage((), None, 0, incomplete=read.incomplete)
     with _ACTIVITY_BINDING_LOCK:
-        activity = _ACTIVITY_BINDINGS.get(str(real_path(owners_dir)))
+        activity = _ACTIVITY_BINDINGS.get(str(step_real_path(owners_dir)))
     with _owner_home_snapshot(providers_root) as projection:
         read.projection = projection
         rows, cursor, _scanned = projection.page(

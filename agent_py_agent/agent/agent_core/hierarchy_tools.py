@@ -323,7 +323,10 @@ def _decision_children(agent: object, params: dict, prepared: HierarchyScheduleR
 
 
 def _prepare_child_initialization(agent, params, prepared, decision, outcome):
-    from ..capability.subagent_package_entries import prepare_subagent_entry_initialization, subagent_entries_enabled
+    from ..capability.subagent_package_entries import (
+        prepare_subagent_entry_initialization,
+        subagent_entries_enabled,
+    )
 
     children = _decision_children(agent, params, prepared)
     if decision is not None:

@@ -710,7 +710,7 @@ def _owner_policy_home(home_root: Path, owner_id: str):
 # LLM: once_per_step 只给看一眼的读用；改权限的入口在锁里比对摘要，必须直接读。
 def _read_permissions_snapshot_at(path, *, root=None, once_per_step=False):
     try:
-        raw = (step_looks.once((str(path), str(root)), lambda: _read_owner_policy_bytes(path, root=root)) if once_per_step
+        raw = (step_looks.once(("policy", str(path)), lambda: _read_owner_policy_bytes(path, root=root)) if once_per_step
                else _read_owner_policy_bytes(path, root=root))
     except NoFollowPathError as exc:
         code = "OWNER_PERMISSIONS_UNAVAILABLE" if exc.transient_open_race else "OWNER_PERMISSIONS_INVALID"

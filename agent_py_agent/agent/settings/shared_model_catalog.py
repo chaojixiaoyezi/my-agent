@@ -10,7 +10,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
-from ..common.json_io import locked_json_path, write_json_file_atomic_unlocked
+from ..common import step_looks
+from ..common.json_io import (
+    _read_raw_file_bytes,
+    locked_json_path,
+    write_json_file_atomic_unlocked,
+)
 from ..contracts.owner_access import is_permission_admin
 from .model_provider_schema import ModelProfileError, resolved_model, validate_catalog_generation
 
@@ -39,12 +44,14 @@ def shared_catalog_path(home: object) -> Path:
 
 # LLM: v1 只在内存迁移为未知代次；v2 必须有随机代次，损坏不能洗为空表或覆盖，普通读取无写入。
 # 函数用途: 读取原共享引用与发布版本，缺失目录表示从未发布。
-def _read_catalog(home: object) -> dict:
+def _read_catalog(home: object, *, once_per_step: bool = False) -> dict:
     path = shared_catalog_path(home)
-    if not path.exists():
+    try:
+        raw = step_looks.StepFile(path, _read_raw_file_bytes).read_bytes() if once_per_step else _read_raw_file_bytes(path)
+    except (FileNotFoundError, NotADirectoryError):  # absent: 还没有发布过共享模型
         return {"schema": _SCHEMA, "profiles": [], "catalog_generation": None}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(raw.decode("utf-8"))
         if data["schema"] == "shared_model_catalog.v1":
             if "catalog_generation" in data:
                 raise ValueError("legacy generation")
@@ -78,20 +85,20 @@ def _admin_profiles_path(home: object) -> Path:
 
 # LLM: 返回原私有秘密数据，只能由服务端解析或版本复核消费；不能直接公开整个对象。
 # 函数用途: 读取共享目录唯一管理员来源，不创建第二份连接配置。
-def _admin_profiles(home: object) -> dict:
+def _admin_profiles(home: object, *, once_per_step: bool = False) -> dict:
     from .model_profiles import read_model_profiles
 
-    return read_model_profiles(_admin_profiles_path(home))
+    return read_model_profiles(_admin_profiles_path(home), once_per_step=once_per_step)
 
 
 # LLM: 授权和 OAuth 共享禁令只有这一读取路径；代次未知不改变原普通解析的授权语义。
 # 函数用途: 同时读取原发布事实和原模型来源，供普通解析及持久版本快照复用。
 def _shared_source(home: object, profile_id: str) -> tuple[dict, dict]:
-    catalog = _read_catalog(home)
+    catalog = _read_catalog(home, once_per_step=True)
     key = shared_profile_key(profile_id)
     if not key or profile_id not in catalog["profiles"]:
         raise ModelProfileError("共享模型未开放或已撤销，请在 /model 重新选择。")
-    data = _admin_profiles(home)
+    data = _admin_profiles(home, once_per_step=True)
     if key not in data["profiles"]:
         raise ModelProfileError("共享模型原配置已删除，请在 /model 重新选择。")
     if data["providers"][data["profiles"][key]["provider_id"]].get("auth"):
@@ -126,12 +133,12 @@ def shared_model_provider_id(home: object, profile_id: str) -> str:
 # LLM: 公开投影不带代次、其他私有模型或凭据；旧发布目录只读，不触发初始化或改变原 available 语义。
 # 函数用途: 给模型选择框补充已开放选项，已删除来源不再展示。
 def public_shared_profiles(home: object) -> list[dict]:
-    return _public_shared_rows(home, _read_catalog(home))
+    return _public_shared_rows(home, _read_catalog(home, once_per_step=True))
 
 
 def public_status_model_menu(home: object) -> tuple[list[dict], str]:
     """状态展示的一代共享行和初始标签；不返回发布目录、凭据或可执行模型配置。"""
-    catalog = _read_catalog(home)
+    catalog = _read_catalog(home, once_per_step=True)
     return _public_shared_rows(home, catalog), str(catalog.get("initial_profile") or "")
 
 
@@ -141,7 +148,7 @@ def _public_shared_rows(home: object, catalog: dict) -> list[dict]:
         return []
     from .model_profiles import public_model_profiles
 
-    data = _admin_profiles(home)
+    data = _admin_profiles(home, once_per_step=True)
     selected = {key: row for key, row in data["profiles"].items() if key in keys}
     public = public_model_profiles({**data, "profiles": selected}, SimpleNamespace())
     return [{**row, "id": "shared:" + row["id"], "shared": True} for row in public["profiles"] if row["id"] in selected]
@@ -182,7 +189,7 @@ def set_shared_profile(agent: object, profile_id: object, enabled: object) -> No
 # LLM: 只读；目录不存在视为未设置，目录损坏抛 ModelProfileError（不能当作未设置而悄悄换成部署模型）。
 # 函数用途: 返回管理员给其他用户指定的初始模型引用（shared:<id>），没有设置返回空串。
 def initial_profile_key(home: object) -> str:
-    return str(_read_catalog(home).get("initial_profile") or "")
+    return str(_read_catalog(home, once_per_step=True).get("initial_profile") or "")
 
 
 # LLM: 只有管理员可设；只接受管理员自己的 API Key 模型（OAuth 账号不能给别人用），设置时同次发布共享；空值清除。

@@ -6,7 +6,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..path_access_policy import real_path
+from ..common.step_looks import step_real_path
 from .models import MemoryRouteMatch
 
 
@@ -23,7 +23,7 @@ def _resolve_root(root: str | Path) -> tuple[Path | None, str]:
     """Resolve the configured project root before any index or rule reads."""
     root_path = Path(root)
     try:
-        resolved = real_path(root_path)
+        resolved = step_real_path(root_path)
     except OSError as exc:
         return None, f"root path cannot be resolved: {root_path} ({exc})"
     if not resolved.exists():
@@ -42,7 +42,7 @@ def _resolve_relative_path(root: Path, raw_path: str, *, label: str) -> tuple[Pa
     if candidate.is_absolute():
         return None, "", f"{label} must be relative, got {cleaned}"
     try:
-        resolved = real_path(root / candidate)
+        resolved = step_real_path(root / candidate)
     except OSError as exc:
         return None, "", f"{label} cannot be resolved: {cleaned} ({exc})"
     try:

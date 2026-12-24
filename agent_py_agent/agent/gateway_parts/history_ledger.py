@@ -200,7 +200,7 @@ def _read_older_ledger(old: sqlite3.Connection) -> dict | None:
     tables = {row[0] for row in old.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
     if not tables:
         return None
-    if not (_LEDGER_CORE_TABLES <= tables):
+    if not (tables >= _LEDGER_CORE_TABLES):
         raise DataCorruptionError("GATEWAY_HISTORY_REPAIR_SCHEMA_MISSING: preserve original ledger for repair")
     return {
         "repairs": old.execute(
@@ -1068,7 +1068,7 @@ class GatewayHistoryLedger:
 
     def append_index_ready(self, conn, thread, *, progress=None, read_only: bool = False):
         """提交者只追加已经覆盖的账本及紧随原正常提交的小尾段。"""
-        revision = self.store.messages.history_revision(thread)
+        revision = self.store.messages.history_revision(thread, once_per_step=True)
         manifest_rev, hot_rev = (
             revision if isinstance(revision, tuple) and len(revision) == 2 else (object(), None)
         )

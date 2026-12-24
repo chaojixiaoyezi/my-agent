@@ -21,6 +21,7 @@ from typing import Protocol
 from ... import model_request_selection
 from ...capability.config import CapabilityConfig
 from ...capability.runtime_config_reload import capability_config_for_agent
+from ...common.step_looks import step_real_path
 from ...conversation.active_turn_input import (
     active_turn_user_input_texts,
     merge_active_turn_user_inputs,
@@ -49,7 +50,7 @@ from ...memory_store import (
     runtime_recall_predicate,
 )
 from ...memory_store.generation_manifest import ContextBudget, MemoryPolicyV2
-from ...path_access_policy import effective_owner_scope_root, real_path
+from ...path_access_policy import effective_owner_scope_root
 from ...prompting_parts.memory_context import (
     BudgetedMemoryRecords,
     MemoryContextOptions,
@@ -587,14 +588,14 @@ def build_runtime_main_context_bundle(
     from ..run_task_workspace_writer import TOOL_OUTPUT_ARCHIVE_ROOT_ATTR, current_run_task_work_dir
     from .owner_roots import runtime_owner_root
 
-    owner = real_path(runtime_owner_root(agent).expanduser())
+    owner = step_real_path(runtime_owner_root(agent).expanduser())
     sources = [CarriedIndexSource(owner, "owner_index")]
     task_work = current_run_task_work_dir(agent, request)
     attrs = request.task_attributes or {}
     pinned = attrs.get(TOOL_OUTPUT_ARCHIVE_ROOT_ATTR)
     for candidate in (task_work, Path(pinned) if isinstance(pinned, str | Path) and str(pinned) else None):
         if candidate is not None:
-            root = real_path(candidate.expanduser())
+            root = step_real_path(candidate.expanduser())
             if root.is_relative_to(owner):
                 sources.append(CarriedIndexSource(root, "task_index"))
     return build_main_context_bundle(

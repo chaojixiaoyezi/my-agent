@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, BinaryIO, Literal
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
+from ..common import step_looks
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
 from ..common.json_io import complete_jsonl_end
 from ..common.nofollow_fs import (
@@ -72,6 +73,20 @@ _O_BINARY = int(os.__dict__.get("O_BINARY", 0))
 _O_NOFOLLOW = int(os.__dict__.get("O_NOFOLLOW", 0))
 
 
+# 函数用途: 一步之内记着的这份正文是哪一版，用这个名字；拿写锁前后都忘掉，锁里锁外都不会沿用旧版本。
+def transcript_look_key(path: Path) -> tuple[str, str]:
+    return "transcript", str(path)
+
+
+@contextmanager
+def _transcript_changes_here(path: Path):
+    step_looks.forget(transcript_look_key(path))
+    try:
+        yield
+    finally:
+        step_looks.forget(transcript_look_key(path))
+
+
 @contextmanager
 def locked_transcript_path(path: Path, *, blocking: bool = True):
     """进程内复用既有按路径互斥锁，不再创建或 flock 磁盘 .lock 旁文件。"""
@@ -91,12 +106,12 @@ def transcript_write_lock(path: Path, *, blocking: bool = True):
     """获取热正文外层写锁：索引在个人库里时用进程内路径锁（跨进程靠个人库的写事务），否则用跨进程文件锁。"""
     resolved = resolve_transcript_owner_dedupe(path)
     if resolved is not None and ensure_owner_message_dedupe(resolved[0], for_write=True):
-        with locked_transcript_path(path, blocking=blocking):
+        with locked_transcript_path(path, blocking=blocking), _transcript_changes_here(path):
             yield True
         return
     from ..common.json_io import locked_json_path
 
-    with locked_json_path(path, blocking=blocking):
+    with locked_json_path(path, blocking=blocking), _transcript_changes_here(path):
         yield False
 
 
@@ -108,14 +123,14 @@ def transcript_write_boundary(path: Path, *, durable: bool = False, blocking: bo
         from ..user_space import kept_files
 
         owner_root, _transcript_key = resolved
-        with locked_transcript_path(path, blocking=blocking), kept_files.transaction(
+        with locked_transcript_path(path, blocking=blocking), _transcript_changes_here(path), kept_files.transaction(
             owner_root, scope="user", durable=durable, wait_ms=None if blocking else 0,
         ) as conn:
             yield conn
         return
     from ..common.json_io import locked_json_path
 
-    with locked_json_path(path, blocking=blocking):
+    with locked_json_path(path, blocking=blocking), _transcript_changes_here(path):
         yield None
 
 

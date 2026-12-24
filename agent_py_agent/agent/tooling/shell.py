@@ -52,12 +52,12 @@ from ..common.cancellation import (
 )
 from ..common.nofollow_fs import ensure_private_dir
 from ..common.process_spawn import SpawnPopen, spawn_popen
+from ..common.step_looks import step_real_path
 from ..common.subprocess_admission import (
     SubprocessAdmissionTimeout,
     global_subprocess_admission,
     record_lease_process_exit,
 )
-from ..path_access_policy import real_path
 from .background_process_launch import (
     BACKGROUND_START_SETTLE_SECONDS,
     BackgroundLaunchError,
@@ -1394,7 +1394,7 @@ class ShellTool(BaseTool):
             shared_workspace=Path(owner_text or target),
             owner_home=Path(owner_text or target),
             protected_persona_root=(
-                real_path(Path(self.protected_persona_root).expanduser())
+                step_real_path(Path(self.protected_persona_root).expanduser())
                 if self.protected_persona_root
                 else None
             ),

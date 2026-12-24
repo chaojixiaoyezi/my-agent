@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..path_access_policy import real_path
+from ..common.step_looks import step_real_path
 from ..user_space.admin_channel_identity import (
     AdminIdentityStoreError,
     list_admin_channel_identities,
@@ -20,7 +20,7 @@ def resolve_message_target(agent: object, channel: str = "") -> tuple[str, str, 
     requested = str(channel or "").strip().lower()
     root = getattr(home, "owner_home_dir", None)
     try:
-        owner_root = real_path(Path(root).expanduser(), strict=True) if root else None
+        owner_root = step_real_path(Path(root).expanduser(), strict=True) if root else None
     except OSError:
         owner_root = None
     if owner_root is None:

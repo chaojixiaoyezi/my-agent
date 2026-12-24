@@ -861,7 +861,7 @@ def _shared_connector(path: Path, read_only: bool, tag, connect: Callable[[], sq
     def shared_connect() -> sqlite3.Connection:
         conn = checkout_parked_runtime_connection(key, renew=park_new)
         if conn is not None:
-            if _parked_header_intact(conn, path, near=getattr(conn, "_header_fd_near", None)):
+            if _parked_header_intact(conn, path, near=conn._header_fd_near):
                 return conn
             suppress_close_checkpoint(conn)
             close_runtime_connection(conn)

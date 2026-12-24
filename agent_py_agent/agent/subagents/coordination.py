@@ -12,6 +12,7 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from pathlib import Path
 
+from ..common import step_looks
 from ..common.json_io import (
     fcntl,
     locked_json_path,
@@ -75,10 +76,8 @@ def _unadmitted_empty_mirror_signature(workspace: str | Path, project: Path) -> 
         return None
     if project.parent != ws:
         return None
-    home = ws.parents[4]
-    for suffix in ("", "-wal", "-shm", "-journal"):
-        if _guard_file_tag(home / f"owner_state.sqlite3{suffix}") != "absent":
-            return None
+    if _guard_file_tag(ws.parents[4] / "owner_state.sqlite3") != "absent":
+        return None
     sig = (
         _guard_file_tag(project),
         _guard_file_tag(project.with_name(project.name + ".lock")),
@@ -92,7 +91,11 @@ def _unadmitted_empty_mirror_signature(workspace: str | Path, project: Path) -> 
 def _guard_path(workspace: str | Path) -> Path:
     if os.name == "nt" or os.path.realpath is not _DEFAULT_OS_REALPATH:
         return (Path(workspace) / ".create-subagents.guard").resolve()
-    raw_key = os.fspath(workspace)
+    # 收口一次要问七八遍同一把锁在哪；锁本身照旧每次真的去取。
+    return step_looks.once(("creation guard", os.fspath(workspace)), lambda: _look_up_guard_path(os.fspath(workspace)))
+
+
+def _look_up_guard_path(raw_key: str) -> Path:
     tag = _workspace_dir_tag(raw_key)
     if tag not in ("missing", "non_dir"):
         with _CREATION_GENERATIONS_LOCK:

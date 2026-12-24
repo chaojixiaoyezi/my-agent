@@ -30,6 +30,7 @@ from ...common.nofollow_fs import (
     open_directory_beneath,
     open_readonly_file_beneath,
 )
+from ...common.step_looks import step_real_path
 from ...common.tool_index_stream import (
     _verified_mark_offset,
     tool_index_prescreen_pattern,
@@ -47,7 +48,6 @@ from ...common.tool_output_paths import (
     sealed_tool_output_index_digests_in,
     sealed_tool_output_index_paths_in,
 )
-from ...path_access_policy import real_path
 from ...settings.defaults import DEFAULT_TOOL_ARTIFACT_INDEX_LOOKUP_TIMEOUT_MS
 from ...user_space import packed_run_tool_output_index_paths
 from ...user_space.tool_output_index import (
@@ -1592,7 +1592,7 @@ def _verified_scope_index_rows(
     """复用原索引代次验证，仅给结构化 scope 查询提供候选。"""
     if not _supports_dir_fd():
         return None
-    anchor = real_path(workspace.expanduser())
+    anchor = step_real_path(workspace.expanduser())
     try:
         relative = path.relative_to(anchor).parts
     except ValueError:

@@ -37,6 +37,7 @@ from ..common.nofollow_fs import (
     read_bytes_snapshot_beneath,
     write_bytes_atomic_beneath,
 )
+from ..common.step_looks import step_real_path
 from ..contracts.storage_lane_budget import cold_segment_bucket
 from ..io.readonly_sqlite import (
     _projection_directory,
@@ -46,7 +47,6 @@ from ..io.sqlite_scope import (
     ensure_private_sqlite_birth,
 )
 from ..local_storage import cold_segment_engine
-from ..path_access_policy import real_path
 from ..runtime_errors import DataCorruptionError
 from ..user_space.directory_paging import directory_page
 from .io import (
@@ -1053,7 +1053,7 @@ def _segments_dir_stamp(paths: GatewayPaths) -> tuple | None:
 def _ensure_gw_seg_ready(paths: GatewayPaths) -> None:
     from ..user_space import kept_files
 
-    root_key = real_path(paths.root)
+    root_key = step_real_path(paths.root)
     legacy_index = paths.root / "archive" / _INDEX
     if _present(legacy_index):
         _migrate_legacy_segment_index(paths)

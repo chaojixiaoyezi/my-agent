@@ -10,8 +10,8 @@ from collections import OrderedDict
 from pathlib import Path
 
 from ..common.host_path_safety import is_real_directory_within
+from ..common.step_looks import step_real_path
 from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_ENTRIES, STORAGE_LANE_SLICE_MS
-from ..path_access_policy import real_path
 from ..settings.defaults import config_value_or_default
 from .directory_paging import directory_page
 from .storage_lane_proof import StorageLaneProofs
@@ -131,7 +131,7 @@ class AutomaticStorageUpgrade:
             self._base_pending = False
             return self.base_home
         discovery = getattr(getattr(self.agent, "_owner_wake_hints", None), "discovery", None)
-        if self._owner_cursor is None and discovery is not None and discovery.key == str(real_path(self.owners_dir)):
+        if self._owner_cursor is None and discovery is not None and discovery.key == str(step_real_path(self.owners_dir)):
             candidate = discovery.upgrade_candidate(self._remaining)
             if candidate is not NotImplemented:
                 home, self._remaining = candidate

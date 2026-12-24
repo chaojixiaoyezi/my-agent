@@ -13,7 +13,8 @@ from ..common.nofollow_fs import (
     read_bytes_beneath,
     write_bytes_atomic_beneath,
 )
-from ..path_access_policy import persona_sources_changed, real_path
+from ..common.step_looks import step_real_path
+from ..path_access_policy import persona_sources_changed
 from ..plugin_host.errors import HostAPIError
 from ..plugin_host.owner_context import reject_constant, unique_object, validate_local_user_id
 from .owner_resolver import OwnerIdentity, resolve_owner_home
@@ -115,7 +116,7 @@ class LocalUserStore:
     # LLM: 只规范化可信宿主输入，不产生文件或推断角色。
     # 函数用途: 绑定账号存储根目录。
     def __init__(self, root):
-        self.root = real_path(root)
+        self.root = step_real_path(root)
 
     # LLM: 复用统一resolver而非另造local路径；不调用ensure_owner_home或物化目录。
     # 函数用途: 冷投影普通本地用户的唯一规范目录。

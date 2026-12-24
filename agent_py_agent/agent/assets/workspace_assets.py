@@ -17,6 +17,7 @@ from itertools import chain, islice
 from pathlib import Path
 
 from ..capability.skills import split_skill_frontmatter
+from ..common import step_looks
 from ..common.json_io import _flock_shared_descriptor, _funlock_descriptor, locked_json_path
 from ..common.nofollow_fs import (
     ManagedFileReadLimitExceeded,
@@ -328,7 +329,8 @@ def _committed_catalog_rows(root, kind, stamp, *, allow_stale=False):
 # 函数用途: 读一个来源根的已提交目录行，供展示面使用，不因复核超龄而丢行。
 def _committed_display_rows(root, kind, stamp_reader):
     try:
-        stamp = stamp_reader(root, _display_stamp)
+        # 一句话里提示词的几个段落各要一次同样的目录行，来源目录只看一遍。
+        stamp = step_looks.once(("asset view", str(root), kind), lambda: stamp_reader(root, _display_stamp))
     except AssetCatalogPending:
         entry = _catalog_entry(root, kind)
         if entry is not None:
@@ -462,11 +464,12 @@ class WorkspaceAssetOverlay:
         self.owner_home = Path(owner_home).absolute() if owner_home is not None else None
         self.builtin_roots = tuple(Path(root).absolute() for root in builtin_roots)
 
-    # LLM: 项目.agent逐段核验；来源顺序唯一，不从描述符source_scope或metadata恢复路径。
+    # LLM: 项目.agent逐段核验；来源顺序唯一，不从描述符source_scope或metadata恢复路径。once_per_step 只给提示词展示用。
     # 函数用途: 枚举当前视图的准确根与优先级。
-    def _layers(self):
+    def _layers(self, *, once_per_step=False):
         if self.workspace_root is not None:
-            yield workspace_asset_home(self.workspace_root), 'workspace'
+            yield (step_looks.once(('asset home', str(self.workspace_root)), lambda: workspace_asset_home(self.workspace_root))
+                   if once_per_step else workspace_asset_home(self.workspace_root)), 'workspace'
         if self.owner_home is not None:
             yield self.owner_home, 'owner'
         for root in self.builtin_roots:
@@ -610,7 +613,7 @@ class WorkspaceAssetOverlay:
             raise ValueError('未知资产kind')
         found = {}
         complete = True
-        for root, layer in self._layers():
+        for root, layer in self._layers(once_per_step=allow_stale):
             if allow_stale:
                 try:
                     rows = _committed_display_rows(

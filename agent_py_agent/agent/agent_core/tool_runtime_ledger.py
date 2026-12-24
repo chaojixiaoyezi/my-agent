@@ -11,6 +11,7 @@ from typing import Any
 
 from ..common.fast_dataclass import fast_replace
 from ..common.mapping_types import is_mapping
+from ..common.step_looks import step_real_path
 from ..common.value_parsing import text_value as _text
 from ..contracts.gates.network_safety import NetworkEgressPolicy, cap_network_egress
 from ..contracts.protocol_status import TOOL_STATUS_DONE, TOOL_STATUS_FAILED
@@ -28,7 +29,6 @@ from ..local_storage import RuntimeGateLedgerRecord
 from ..path_access_policy import (
     effective_owner_scope_root,
     inheritable_declared_work_roots,
-    real_path,
 )
 from ..plugin_events.decision_ledger import (
     GateEventTarget,
@@ -214,8 +214,8 @@ def write_boundary_with_runtime_ledger(
     gateway_root = getattr(config, "gateway_workspace", "")
     merged.pop("host_active_service_root", None)
     if isinstance(gateway_root, (str, Path)) and str(gateway_root) and getattr(agent, "root", None):
-        merged["host_active_service_root"] = str(real_path(Path(agent.root) / gateway_root))
-    custom = {str(real_path(Path(value).expanduser())) for value in getattr(config, "host_exclusive_path_roots", ()) or ()}
+        merged["host_active_service_root"] = str(step_real_path(Path(agent.root) / gateway_root))
+    custom = {str(step_real_path(Path(value).expanduser())) for value in getattr(config, "host_exclusive_path_roots", ()) or ()}
     merged["host_foreground_custom_hidden_roots"] = sorted(custom)
     merged["host_foreground_config_sources"] = [str(path) for path in configured_host_source_paths(config) if str(path) not in custom]
     _attach_canonical_owner_home_root(merged, agent)
@@ -822,7 +822,7 @@ def _resolved_path(raw: object) -> Path | None:
     if not value:
         return None
     try:
-        return real_path(Path(value).expanduser())
+        return step_real_path(Path(value).expanduser())
     except (OSError, RuntimeError, ValueError):
         return None
 

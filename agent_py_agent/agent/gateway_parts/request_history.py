@@ -720,7 +720,8 @@ def _validate_first_user_append_preflight(
     from . import request_context
     from .request_errors import GatewayHistoryPreparationPending
 
-    if needs_revision and store.messages.history_revision(conversation.thread_id) != revision:
+    # 早一点发现、少白干；真正追加时在写锁里还会重新核对。
+    if needs_revision and store.messages.history_revision(conversation.thread_id, once_per_step=True) != revision:
         raise GatewayHistoryPreparationPending(request, conversation.thread_id, {
             **source_progress, "preflight_reason": "canonical_history_changed",
         })

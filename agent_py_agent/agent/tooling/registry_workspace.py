@@ -18,7 +18,7 @@ from ..common.nofollow_fs import (
     _validate_relative_parts,
     open_readonly_file_beneath,
 )
-from ..path_access_policy import real_path
+from ..common.step_looks import step_real_path
 
 _JUNCTION_REPARSE_TAG = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1)
 
@@ -168,7 +168,7 @@ def freeze_workspace_ref(root: object, *, roots=()) -> WorkspaceRef | None:
     if not isinstance(root, (str, Path)) or not str(root).strip():
         return None
     try:
-        path = real_path(Path(root).expanduser(), strict=True)
+        path = step_real_path(Path(root).expanduser(), strict=True)
         info = path.stat()
         if not path.is_dir():
             return None
@@ -181,7 +181,7 @@ def freeze_workspace_ref(root: object, *, roots=()) -> WorkspaceRef | None:
         if not isinstance(value, (str, Path)) or not str(value).strip():
             continue
         try:
-            candidate = real_path(Path(value).expanduser(), strict=True)
+            candidate = step_real_path(Path(value).expanduser(), strict=True)
             if candidate.is_dir() and candidate not in selected:
                 candidate_info = candidate.stat()
                 selected.append(candidate)

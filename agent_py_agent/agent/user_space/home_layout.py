@@ -19,8 +19,8 @@ from ..common.home_paths import home_paths as home_paths
 from ..common.home_paths import resolve_my_agent_home as resolve_my_agent_home
 from ..common.json_io import write_private_json_file_atomic
 from ..common.nofollow_fs import create_private_file_beneath, ensure_private_dir
+from ..common.step_looks import step_real_path
 from ..common.value_parsing import decode_json_document
-from ..path_access_policy import real_path
 from .home_layout_v2 import v2_home_directories, v2_seed_files, v2_seed_jsons
 from .home_memory_seeds import (
     default_memory_hot_md,
@@ -306,8 +306,8 @@ def runtime_route_root_and_index(agent) -> tuple[Path, str]:
     owner_index = getattr(home, "owner_memory_routing_index_md", None)
     if owner_root is None or owner_index is None:
         raise RuntimeError("owner memory routing authority is unavailable")
-    root = real_path(owner_root)
-    index = real_path(owner_index)
+    root = step_real_path(owner_root)
+    index = step_real_path(owner_index)
     try:
         relative_index = index.relative_to(root).as_posix()
     except ValueError as exc:

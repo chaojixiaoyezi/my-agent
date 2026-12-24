@@ -18,6 +18,7 @@ from pathlib import Path
 from types import MethodType
 from typing import Any, TypeVar
 
+from ..common import step_looks
 from ..common.cache_freshness import cache_stat_signature
 from ..common.json_io import complete_jsonl_end, locked_json_path
 from ..common.nofollow_fs import (
@@ -50,6 +51,7 @@ from .message_scan import (
     read_message_page,
     record_direct_message_append,
     recover_transcript_transition,
+    transcript_look_key,
     transcript_manifest,
     transcript_write_boundary,
     transcript_write_lock,
@@ -750,9 +752,14 @@ def _merge_existing_thread_activity(
 
 
 class MessageStore:
-    def history_revision(self, thread_id: str) -> tuple:
-        """短读原文文件和冷热清单身份，缺失作为可核验的布局代次。"""
-        return _transcript_revision(self.storage.message_path(thread_id))
+    def history_revision(self, thread_id: str, *, once_per_step: bool = False) -> tuple:
+        """短读原文文件和冷热清单身份，缺失作为可核验的布局代次。
+
+        once_per_step 用这一步里最近看到的版本：给加载和预先检查用。真正追加前在写锁里还会重新核对，中途变过的照样拒绝。
+        """
+        path = self.storage.message_path(thread_id)
+        look = step_looks.once if once_per_step else step_looks.look_again
+        return look(transcript_look_key(path), lambda: _transcript_revision(path))
 
     # LLM: 与原消息文件同源，不丢错误；此读口不取会创建sidecar的锁，提交端须在原append锁内重核。
     # 函数用途: 只读消息尾部指纹，损坏或并发读变更时返回错误而不是空消息证明。

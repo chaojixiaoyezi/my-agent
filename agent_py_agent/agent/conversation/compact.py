@@ -3135,6 +3135,12 @@ def _load_cache_thread_stamp(thread) -> tuple:
     )
 
 
+# 函数用途: 一个文件夹和它下面几样东西的戳；文件夹还没有，里面的就不用再一个个看。
+def _folder_stamps(folder: Path, *names: str) -> tuple:
+    own = _path_stamp(folder)
+    return own, *(None if own is None else _path_stamp(folder / name) for name in names)
+
+
 # LLM: 目录戳覆盖“删除/新增文件”（目录 mtime 随之变化）；文件戳覆盖原地改写。冷归档段与内容寻址节点只增不改，删除
 #   必然改变所在目录。段库由同 owner 全部会话共写，只认文件身份和本进程写入链：别的会话压缩不作废本会话已核验的结果，
 #   删除、替换、别的进程写入或就地恢复照旧换戳。
@@ -3144,18 +3150,15 @@ def _load_cache_freshness(agent, store, thread, scope, root: Path, path: Path) -
     from .compact_summary_view import _backend_view_key
 
     tid = thread.thread_id
-    revision = tuple(store.messages.history_revision(tid))
-    hot = transcript_generation.path_signature(path)
-    archive = path.parent / "archive" / tid
-    transcript_static = (revision[0] if revision else None, _path_stamp(archive), _path_stamp(archive / "index"))
-    evidence = root / "evidence" / tid
+    revision = store.messages.history_revision(tid, once_per_step=True)
+    hot = revision[1][:5] if revision[1] is not None else None  # 和 path_signature 同样的五项，刚看过，不再看一次
+    archive, evidence = path.parent / "archive" / tid, root / "evidence" / tid
+    transcript_static = (revision[0], *_folder_stamps(archive, "index"))
     compact_static = (
         _path_stamp(root / "conversations" / f"{tid}.jsonl"),
         _path_stamp(root / "conversations" / f"{tid}.meta.json"),
         _path_stamp(root / "archive" / tid),
-        _path_stamp(evidence),
-        _path_stamp(evidence / "indexes"),
-        _path_stamp(evidence / "timeline"),
+        *_folder_stamps(evidence, "indexes", "timeline"),
     )
     segments = segment_identity(root)
     static = (str(path), scope, _load_cache_thread_stamp(thread), _backend_view_key(getattr(agent, "backend", None)),

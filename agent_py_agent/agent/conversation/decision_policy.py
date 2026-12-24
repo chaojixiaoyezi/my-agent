@@ -12,8 +12,8 @@ from ..backends.errors import (
     ProviderQuotaExhaustedError,
     ProviderUsageLimitError,
 )
+from ..common.step_looks import step_real_path
 from ..concurrency.interrupt import InterruptHandle
-from ..path_access_policy import real_path
 from ..settings.connection_revision import connection_revision as connection_revision
 from ..settings.decision_settings_defaults import decision_defaults
 from ..settings.model_profiles import model_profiles_path
@@ -41,7 +41,7 @@ _HOST_SHUTDOWN = False
 # LLM: 只读可信 owner 的原路径并哈希，不接受请求指定 owner，不公开路径或凭据。
 # 函数用途: 生成同进程设置通知和冷却使用的稳定归属摘要。
 def decision_owner_ref(context: object) -> str:
-    return hashlib.sha256(str(real_path(model_profiles_path(context.home_paths))).encode()).hexdigest()
+    return hashlib.sha256(str(step_real_path(model_profiles_path(context.home_paths))).encode()).hexdigest()
 
 
 # LLM: 在途引用只活到 caller 收口，不能据此释放存活 worker 的槽位；上下文不复制到持久文件。

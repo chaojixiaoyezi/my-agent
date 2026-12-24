@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from ..common import step_looks
 from ..settings.config_field_metadata import metadata_keys
 from .config import CapabilityConfig
 from .runtime_config_models import CapabilityConfigSnapshot
@@ -41,9 +42,10 @@ class SelfInstallSwitches:
 # LLM: 现读入口共用原路径优先级和正式加载器；不碰 agent 缓存，读取失败只交回缺失事实，由调用方按默认值处理。
 # 函数用途: 为现读开关和自动装版本回执读取同一份文件快照，不写文件。
 def _read_fresh_capability_snapshot(agent: object) -> CapabilityConfigSnapshot | None:
+    chosen = capability_config_path_for(agent)
     try:
-        path = resolve_capability_config_path(capability_config_path_for(agent))
-        return load_capability_config_snapshot(path)
+        return step_looks.once(("capability switches", str(chosen)),
+                               lambda: load_capability_config_snapshot(resolve_capability_config_path(chosen)))
     except (OSError, TypeError, ValueError):
         return None
 

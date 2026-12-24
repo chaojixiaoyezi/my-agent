@@ -46,17 +46,19 @@ _SCAN_INDEX_REGISTRY_LOCK = threading.Lock()
 # 会换 inode,JSONL 追加会改 size/mtime,原地改写会改 ctime;任一项变化即视为索引条目过期。
 # 函数用途: 取一个台账文件当前指纹;文件不可 stat 时返回 None 表示索引不可用。
 def _file_fingerprint(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        return _look_at_file(path)
+    except OSError:  # absent: 看不到的条目没有指纹，调用方当作没有缓存可用
+        return None
+
+
+# 函数用途: 看一眼这条记录现在是哪一版；不在或看不到时照常抛出。
+def _look_at_file(path: Path) -> tuple[int, int, int, int]:
     kept = _kept_files()
     if kept.active_ref(path) is not None:
-        try:
-            st = kept.stat(path)
-        except FileNotFoundError:  # absent: kept row absent means entry has no fingerprint
-            return None
-        return (st.revision, st.st_size, st.st_mtime_ns, st.revision)
-    try:
-        info = path.stat()
-    except OSError:
-        return None
+        row = kept.stat(path)
+        return (row.revision, row.st_size, row.st_mtime_ns, row.revision)
+    info = path.stat()
     return (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 

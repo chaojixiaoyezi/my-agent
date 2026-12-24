@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from ..path_access_policy import real_path
+from ..common.step_looks import step_real_path
 from .models import MemoryRoute
 
 VALID_INJECT_MODES = frozenset({"always", "on_hit", "never"})
@@ -31,7 +31,7 @@ def validate_routes(routes: list[MemoryRoute], root: str | Path) -> list[str]:
     seen_route_ids: dict[str, int] = {}
     keyword_owners: dict[str, str] = {}
     try:
-        resolved_root = real_path(root)
+        resolved_root = step_real_path(root)
     except OSError as exc:
         return [f"root path cannot be resolved: {root} ({exc})"]
 

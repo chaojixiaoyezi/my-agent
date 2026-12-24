@@ -19,10 +19,10 @@ from ..common.json_io import (
     read_json_object_report,
     write_private_text_file_if_changed,
 )
+from ..common.step_looks import step_real_path
 from ..common.tool_output_paths import tool_output_index_marks, tool_output_root
 from ..common.value_parsing import text_value
 from ..memory_archive.compact_tool_output_refs import CarriedIndexSource
-from ..path_access_policy import real_path
 from . import context_bundle_contracts as contracts
 from . import kept_files
 from .context_bundle_contracts import (
@@ -68,7 +68,7 @@ class _TurnPathResolver:
             return direct, self._exists_by_resolved.get(os.fspath(direct), True)
         anc = next((parent for parent in target.parents if parent in self._resolved_dirs), None)
         if anc is None:
-            real = real_path(target)
+            real = step_real_path(target)
             try:
                 info = os.stat(real)
             except OSError:  # absent: unresolved leaf or root does not exist on disk yet
@@ -102,7 +102,7 @@ class _TurnPathResolver:
                 return candidate.joinpath(*rel_parts[idx + 1:]), False
             if stat.S_ISLNK(info.st_mode):
                 tail_raw = cur_raw.joinpath(*rel_parts[idx + 1:])
-                real = real_path(tail_raw)
+                real = step_real_path(tail_raw)
                 return real, os.path.exists(real)
             cur_real = candidate
             self._exists_by_resolved[os.fspath(cur_real)] = True

@@ -14,7 +14,11 @@ from ..compact_state_run_intent import (
     optional_int,
     successful_read_ref,
 )
-from ..compact_tool_output_refs import packed_tool_source_identity, tool_call_refs, tool_output_artifact_refs
+from ..compact_tool_output_refs import (
+    packed_tool_source_identity,
+    tool_call_refs,
+    tool_output_artifact_refs,
+)
 from ..schema import (
     RuntimeMemorySchemaOptions,
     runtime_memory_schema_payload,

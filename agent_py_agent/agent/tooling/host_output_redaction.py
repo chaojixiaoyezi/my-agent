@@ -1326,14 +1326,14 @@ def _config_credential_fingerprint(config: object) -> tuple | None:
     if not is_dataclass(config) or isinstance(config, type):
         return None
     cred_names, has_limit, has_sources, has_api_key_env = _credential_config_layout(type(config))
-    raw_limit = getattr(config, 'tool_read_max_chars') if has_limit else DEFAULT_TOOL_READ_MAX_CHARS
+    raw_limit = config.tool_read_max_chars if has_limit else DEFAULT_TOOL_READ_MAX_CHARS
     try:
         limit = max(1, int(raw_limit))
     # absent: 配置值不是数就算不出指纹，调用方每次重建遮盖表，不会漏遮
     except (TypeError, ValueError):
         return None
-    sources = (getattr(config, 'config_sources') if has_sources else None) or {}
-    api_key_env = getattr(config, 'api_key_env') if has_api_key_env else ''
+    sources = (config.config_sources if has_sources else None) or {}
+    api_key_env = config.api_key_env if has_api_key_env else ''
     entries: list[tuple[str, str, object]] = []
     for field_name in cred_names:
         raw = getattr(config, field_name)

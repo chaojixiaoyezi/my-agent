@@ -27,8 +27,8 @@ from typing import TYPE_CHECKING, Any
 
 from ..capability.persona_repository import PersonaRepository, PersonaRepositoryError
 from ..common import agent_time
+from ..common.step_looks import step_real_path
 from ..common.text_spans import replace_spans
-from ..path_access_policy import real_path
 from ..settings import AgentConfig
 from ..settings.defaults import context_window_or_default
 from ..user_space.approval_mode import is_permission_admin
@@ -291,7 +291,7 @@ class PromptBuilder:
                 continue
 
             digest = sha256(raw if raw is not None else text.encode("utf-8")).hexdigest()
-            identity = (str(real_path(path)), digest)
+            identity = (str(step_real_path(path)), digest)
             if identity in seen:
                 continue
             seen.add(identity)
@@ -672,7 +672,7 @@ def _safe_builtin_prompt_path(value: str) -> Path:
 # LLM: 按当前模块相对层级定位agent_py_agent包根目录，不依赖进程当前工作目录。
 # 函数用途: 返回内置提示词资源所在的包根目录路径。
 def _builtin_prompt_root() -> Path:
-    return real_path(__file__).parents[2]
+    return step_real_path(__file__).parents[2]
 
 
 # LLM: 优先返回已构造的PromptBuildRequest，否则将内部字段包转换为标准请求对象。
@@ -1020,7 +1020,7 @@ def _workspace_context_text(
 ) -> str:
     # 兼容只构造了 config/root 的轻量测试替身和第三方调用方；正式 PromptBuilder 始终
     # 显式带 workspace_root，回退只等价于旧行为，不会覆盖远程 owner 的结构化值。
-    root = real_path(getattr(builder, "workspace_root", builder.root))
+    root = step_real_path(getattr(builder, "workspace_root", builder.root))
     # 按用户配置时区渲染(审计 #21):env AGENT_TIMEZONE > config.timezone > 服务器本地;周起始随 locale。
     now = agent_time.now(getattr(builder.config, "timezone", "") or "")
     today = now.date()

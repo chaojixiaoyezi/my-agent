@@ -24,13 +24,13 @@ from ..common.nofollow_fs import (
     ensure_private_dir,
     open_directory_beneath,
 )
+from ..common.step_looks import step_real_path
 from ..conversation.authority import (
     CONVERSATION_EXECUTION_WORKSPACE_EXPLICIT_ATTR,
     CONVERSATION_SESSION_TASK_ID_ATTR,
     CONVERSATION_TASK_TURN_ACTIVE_ATTR,
     conversation_execution_cwd,
 )
-from ..path_access_policy import real_path
 from ..user_space.home_indexes import publish_workspace_refs
 from ..user_space.run_workspace import (
     EnsureRunWorkspaceRequest,
@@ -81,7 +81,7 @@ def current_run_task_work_dir(agent, params: object | None = None) -> Path | Non
 # owner-scoped archive root in host task attributes and reject any forged/out-of-owner value.
 # 函数用途: 固定本轮工具大输出的唯一归档根，避免中途创建任务目录后旧 ref 立即失效。
 def current_run_tool_output_archive_root(agent, params: object | None = None) -> Path:
-    owner_root = real_path(runtime_owner_root(agent).expanduser())
+    owner_root = step_real_path(runtime_owner_root(agent).expanduser())
     attrs = getattr(params, "task_attributes", None) if params is not None else None
     stored = (
         str(attrs.get(TOOL_OUTPUT_ARCHIVE_ROOT_ATTR) or "").strip()
@@ -89,12 +89,12 @@ def current_run_tool_output_archive_root(agent, params: object | None = None) ->
         else ""
     )
     if stored:
-        candidate = real_path(Path(stored).expanduser())
+        candidate = step_real_path(Path(stored).expanduser())
         if _path_is_within(candidate, owner_root):
             return candidate
     task_work = current_run_task_work_dir(agent, params)
     candidate = task_work if task_work is not None else owner_root
-    candidate = real_path(candidate.expanduser())
+    candidate = step_real_path(candidate.expanduser())
     if not _path_is_within(candidate, owner_root):
         candidate = owner_root
     if isinstance(attrs, dict):
@@ -1132,7 +1132,7 @@ def _primary_workspace_root(agent, params: object | None = None) -> Path:
             "root",
             ".",
         )
-    return real_path(Path(root).expanduser())
+    return step_real_path(Path(root).expanduser())
 
 
 # LLM: 运行材料仅附加归档引用，不从 artifacts 反推用户意图，也不重写路径或新造 allowed_output_roots。

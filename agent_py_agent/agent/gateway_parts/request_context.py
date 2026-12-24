@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 
 from ..common.fast_dataclass import fast_frozen
 from ..common.json_io import locked_json_path
+from ..common.step_looks import step_real_path
 from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor, job_result
 from ..concurrency.interrupt import is_interrupted
 from ..contracts.subagent_completion import (
@@ -59,7 +60,6 @@ from ..memory_store.learning_exclusions import (
     curator_learning_exclusions,
     thread_is_excluded,
 )
-from ..path_access_policy import real_path
 from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from . import request_binding, request_history
@@ -889,7 +889,7 @@ def _verified_history_progress(store, thread_id, *, revision=None,
             or (hot is not None and coverage is not None and covered_revision == required
                 and coverage[2] == json.dumps(hot[2:5]))
         )
-        if store.messages.history_revision(thread_id) != revision:
+        if store.messages.history_revision(thread_id, once_per_step=True) != revision:
             return None, "canonical_history_changed"
     except (OSError, sqlite3.Error, DataCorruptionError) as exc:
         if (purpose is HistoryReadPurpose.PRE_EXECUTION and isinstance(exc, RuntimeDatabaseDeferred)
@@ -1477,7 +1477,7 @@ def gateway_conversation_context(
                 timing=compact_timing,
             )
         )
-    if store.messages.history_revision(thread.thread_id) != revision:
+    if store.messages.history_revision(thread.thread_id, once_per_step=True) != revision:
         _mark_gateway_history_revision_changed(repair_progress, load_errors)
     if not inputs.defer_compact and repair_progress.get("verified_read_only"):
         thread, history_rows, _history_token_budget, recent_operation_evidence, compact_source, compact_context = (
@@ -2264,7 +2264,7 @@ def _existing_gateway_workspace_path(value: object) -> str:
     if not text:
         return ""
     try:
-        path = real_path(Path(text).expanduser(), strict=True)
+        path = step_real_path(Path(text).expanduser(), strict=True)
     except OSError:
         return ""
     return str(path) if path.is_dir() else ""
@@ -2285,7 +2285,7 @@ def _gateway_recent_task_workspaces(
     thread_id = str(getattr(thread, "thread_id", "") or "").strip()
     owner_home_text = str(getattr(thread, "owner_home", "") or "").strip()
     try:
-        owner_home = real_path(Path(owner_home_text).expanduser(), strict=True)
+        owner_home = step_real_path(Path(owner_home_text).expanduser(), strict=True)
     except (OSError, RuntimeError, ValueError):
         return ()
     if not thread_id or not owner_home.is_dir():

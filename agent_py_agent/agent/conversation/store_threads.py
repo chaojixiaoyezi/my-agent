@@ -19,6 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
+from ..common import step_looks
 from ..common.bounded_byte_cache import ShardedByteBudgetCache
 from ..common.cache_freshness import cache_entry_trustworthy
 from ..common.capacity_profile import derived_cache_budget_bytes
@@ -747,19 +748,25 @@ def _quarantine_thread_resolution_error(store, error, *, blocking=True):
         return True
 
 
+# 函数用途: 这个会话的正文文件在不在；路径不安全就拒绝。
+def _transcript_there(path: Path, thread_id: str) -> bool:
+    try:
+        hot = path.lstat()
+    except FileNotFoundError:  # absent: 新会话还没有正文
+        hot = None
+    if hot is not None and not stat.S_ISREG(hot.st_mode) or path.with_suffix(".manifest.json").is_symlink():
+        raise DataCorruptionError(f"conversation transcript backing path is invalid: {thread_id}")
+    return hot is not None
+
+
 # LLM: bound/latest共用；每候选至多两次不跟随链接的stat，无正文读取；悬链拒绝而非删除，新空线程仍可无正文。
 # 函数用途: 拒绝不安全的正文路径，过滤已丢历史正文的候选，不改旧记录。
 def _usable_thread(store, thread):
     if thread is None:
         return False
     path = store.storage.message_path(thread.thread_id)
-    try:
-        hot = path.lstat()
-    except FileNotFoundError:
-        hot = None
-    if hot is not None and not stat.S_ISREG(hot.st_mode) or path.with_suffix(".manifest.json").is_symlink():
-        raise DataCorruptionError(f"conversation transcript backing path is invalid: {thread.thread_id}")
-    if hot is None and (thread.compact_generation > 0 or thread.compacted_through_byte_offset > 0
+    hot = step_looks.once(("thread transcript", str(path)), lambda: _transcript_there(path, thread.thread_id))
+    if not hot and (thread.compact_generation > 0 or thread.compacted_through_byte_offset > 0
                         or thread.compacted_through_message_id or thread.model_context_usage):
         logger.warning("THREAD_REBOUND_AFTER_DELETION old=%s reason=transcript_missing", thread.thread_id)
         return False

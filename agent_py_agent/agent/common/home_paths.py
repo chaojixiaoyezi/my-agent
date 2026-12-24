@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..path_access_policy import real_path
+from .step_looks import step_real_path
 
 
 # LLM: 每项 owner 持久权威有明确路径字段；插件与自学习 Skill 提案位于原受保护 data 内，调用方不能从包或用户正文重建地址。
@@ -126,7 +126,7 @@ def resolve_my_agent_home(value: str | Path | None = None, env: Mapping[str, str
     source = env if env is not None else os.environ
     env_value = source.get("MY_AGENT_HOME")
     raw = value if value is not None else env_value if env_value else "~/.my-agent"
-    return real_path(Path(raw).expanduser())
+    return step_real_path(Path(raw).expanduser())
 
 
 def home_paths(root: str | Path | None = None) -> MyAgentHomePaths:

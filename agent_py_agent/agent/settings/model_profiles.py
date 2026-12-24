@@ -18,7 +18,8 @@ from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from ..common.json_io import locked_json_path
+from ..common import step_looks
+from ..common.json_io import _read_raw_file_bytes, locked_json_path
 from .model_provider_schema import (
     SCHEMA,
     ModelProfileError,
@@ -134,18 +135,20 @@ def _migrated_profile_data(data: dict) -> dict:
 
 # LLM: v1—v4 只读迁移的代次明确未知，v5 必须有真实随机代次；未知/损坏不覆盖，不能从读取伪造旧事件。
 # 函数用途: 读取原模型目录并校验用途、引用与持久版本，普通读取不会写文件。
-def read_model_profiles(path: Path) -> dict:
+def read_model_profiles(path: Path, *, once_per_step: bool = False) -> dict:
     from .decision_settings_schema import (
         empty_decision_settings,
         migrate_retired_decision_settings,
         validate_decision_settings,
     )
 
-    if not path.exists():
+    try:
+        raw = step_looks.StepFile(path, _read_raw_file_bytes).read_bytes() if once_per_step else _read_raw_file_bytes(path)
+    except (FileNotFoundError, NotADirectoryError):  # absent: 这个人还没有存过自己的模型
         return {"schema": SCHEMA, "selected": "default", "providers": {}, "profiles": {},
                 "decision_settings": empty_decision_settings(), "catalog_generation": None}
     try:
-        data = _migrated_profile_data(json.loads(path.read_text(encoding="utf-8")))
+        data = _migrated_profile_data(json.loads(raw.decode("utf-8")))
         if not isinstance(data["profiles"], dict) or not isinstance(data["providers"], dict):
             raise ModelProfileError("模型配置结构无效。")
         data["decision_settings"] = validate_decision_settings(

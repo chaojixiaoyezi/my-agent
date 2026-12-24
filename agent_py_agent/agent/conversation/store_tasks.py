@@ -35,7 +35,7 @@ from . import task_history
 from .capability_selection_state import TaskCapabilitySelection
 from .host_actor import HostActorError, HostChannelActor
 from .host_message_context import HostMessageContextBinding
-from .store_index import _file_fingerprint
+from .store_index import _file_fingerprint, _look_at_file
 
 
 def _update_thread_file_atomic(
@@ -394,7 +394,11 @@ def _read_task_link(
 ) -> tuple[ThreadTaskLink | None, dict[str, Any] | None]:
     resolved_path = path if isinstance(path, Path) else Path(path)
     key = str(resolved_path)
-    before_fp = _file_fingerprint(resolved_path)
+    gone = False
+    try:
+        before_fp = _look_at_file(resolved_path)
+    except OSError as error:  # absent: 原件不在就去打包件里找；其它错误由下面真正读它的那一步报出来
+        before_fp, gone = None, isinstance(error, FileNotFoundError)
     cache = _TASK_LINK_CACHE
     if before_fp is not None:
         if isinstance(cache, ShardedByteBudgetCache):
@@ -412,8 +416,10 @@ def _read_task_link(
                 return _clone_cached_task_link(cached_link), None
     try:
         try:
-            text = resolved_path.read_text(encoding="utf-8")
+            text = _packed_link_text(resolved_path, packed) if gone else resolved_path.read_text(encoding="utf-8")
         except FileNotFoundError:
+            if gone:
+                raise
             text = _packed_link_text(resolved_path, packed)
         payload = json.loads(text)
         if not isinstance(payload, dict):
@@ -1436,13 +1442,16 @@ class TaskStore:
             if any(type(value) is not str or not value for value in required):
                 raise ValueError('invalid required task identity')
             path = self.storage.thread_path(thread_id)
-            manifest = task_history._read(task_history.history_root(path), ('index.json',))
+            # 从没挂过任务的会话没有历史可读，不去文件夹里找。
+            tasked = bool(thread.task_history_version or thread.task_ids or thread.active_task_ids)
+            manifest = (task_history._read(task_history.history_root(path), ('index.json',), once_per_step=True)
+                        if tasked else None)
             if ((manifest is None and thread.task_history_version == 1)
                     or (manifest is not None and manifest.get('incomplete'))):
                 raise FileNotFoundError('线程历史索引被删除，已知窗口仍可继续新任务但完整历史不可证明')
             count = manifest['count'] if manifest is not None else len(thread.task_ids)
             start = max(0, count - limit)
-            recent = task_history.page(path, thread, cursor=start, limit=limit)[0] if limit else ()
+            recent = task_history.page(path, thread, cursor=start, limit=limit, once_per_step=True)[0] if limit and tasked else ()
             selected = tuple(dict.fromkeys((*required,
                                            *((thread.workspace_task_id,) if thread.workspace_task_id else ()),
                                            *thread.active_task_ids, *recent)))

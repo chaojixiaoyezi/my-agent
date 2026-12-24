@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 
 from ..backends.bounded_call import BoundedCallStillRunningError
 from ..common.owner_write_errors import ToolWriteContextUnavailable
+from ..common.step_looks import step_real_path
 from ..concurrency import daemon_executor, lease_scheduler
 from ..concurrency.interrupt import (
     interrupt_by_name,
@@ -25,7 +26,6 @@ from ..concurrency.interrupt import (
     register_interruptible,
 )
 from ..gateway_parts.request_errors import request_resource_exit_unconfirmed
-from ..path_access_policy import real_path
 from ..runtime_errors import runtime_error_report
 from .store_claims import claim_release_generation, watch_claim_release
 
@@ -183,7 +183,7 @@ class ConversationRunClaimHeartbeat:
         self._queued: Future | None = None
         self._retry = lease_scheduler.RenewalRetryBudget()
         storage = getattr(self.store, "storage", None)
-        self._owner_key = real_path(storage.resolve_compact_root().parent) if storage is not None else id(self.store)
+        self._owner_key = step_real_path(storage.resolve_compact_root().parent) if storage is not None else id(self.store)
 
     def start(self) -> None:
         with self._gate:

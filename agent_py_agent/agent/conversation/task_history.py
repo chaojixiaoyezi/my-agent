@@ -12,6 +12,7 @@ import json
 from itertools import islice
 from pathlib import Path
 
+from ..common import step_looks
 from ..common.json_io import write_private_json_file_atomic_unlocked
 from ..common.nofollow_fs import read_bytes_beneath
 
@@ -23,8 +24,10 @@ def history_root(thread_path: Path) -> Path:
     return thread_path.parent / 'task_history' / thread_path.stem
 
 
-def _read(root: Path, parts: tuple[str, ...]):
-    raw = read_bytes_beneath(root, parts)
+def _read(root: Path, parts: tuple[str, ...], *, once_per_step: bool = False):
+    # once_per_step 只给展示用；线程锁内读了要改回去的必须直接读。
+    raw = (step_looks.once(str(root.joinpath(*parts)), lambda: read_bytes_beneath(root, parts)) if once_per_step
+           else read_bytes_beneath(root, parts))
     if raw is None:
         return None
     value = json.loads(raw)
@@ -127,12 +130,12 @@ def remove(thread_path: Path, thread, task_id: str) -> None:
 
 
 def page(thread_path: Path, thread, *, cursor: int = 0, limit: int = PAGE_SIZE, allow_incomplete: bool = False,
-         with_positions: bool = False):
+         with_positions: bool = False, once_per_step: bool = False):
     """返回 (ids, next_cursor)，游标是稳定物理位置；None表示已到末尾。"""
     if type(cursor) is not int or cursor < 0 or type(limit) is not int or not 0 < limit <= PAGE_SIZE:
         raise ValueError('任务历史分页需要非负游标及1至128的页大小')
     root = history_root(thread_path)
-    manifest = _read(root, ('index.json',))
+    manifest = _read(root, ('index.json',), once_per_step=once_per_step)
     if not allow_incomplete and ((manifest is None and getattr(thread, 'task_history_version', 0) == 1)
                                  or (manifest is not None and manifest.get('incomplete'))):
         raise FileNotFoundError('线程历史索引被删除，已知窗口仍可继续新任务但完整历史不可证明')
@@ -146,12 +149,12 @@ def page(thread_path: Path, thread, *, cursor: int = 0, limit: int = PAGE_SIZE, 
     position = cursor
     while position < stop:
         number = position // PAGE_SIZE
-        rows = _read(root, ('pages', f'{number}.json'))
+        rows = _read(root, ('pages', f'{number}.json'), once_per_step=once_per_step)
         if rows is None:
             raise ValueError('任务历史分页缺失')
         end = min(stop, (number + 1) * PAGE_SIZE)
         chunk = tuple(enumerate(rows[position % PAGE_SIZE:position % PAGE_SIZE + end - position], position))
-        records = {identifier: _read(root, _member_parts(identifier)) for _, identifier in chunk}
+        records = {identifier: _read(root, _member_parts(identifier), once_per_step=once_per_step) for _, identifier in chunk}
         missing = [identifier for identifier, record in records.items() if record is None]
         if missing:
             records.update(_packed_members(root, missing))
