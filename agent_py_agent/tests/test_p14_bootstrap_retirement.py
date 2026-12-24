@@ -146,13 +146,22 @@ def test_committed_turn_waits_for_brief_segment_index_writer_and_fails_closed_on
     locked, release = threading.Event(), threading.Event()
 
     def hold_write_lock():
-        with runtime_file_retention._segment_index(paths, write=True) as db:
-            db.execute("BEGIN EXCLUSIVE")
+        import sqlite3
+
+        from agent_py_agent.agent.user_space import kept_files
+
+        kept_files.close_connections(paths.root, scope="gateway")
+        conn = sqlite3.connect(kept_files.db_path_for_root(paths.root, "gateway"), isolation_level=None)
+        try:
+            conn.execute("PRAGMA locking_mode=EXCLUSIVE")
+            conn.execute("BEGIN EXCLUSIVE")
             locked.set()
             try:
                 release.wait(5)
             finally:
-                db.rollback()
+                conn.execute("ROLLBACK")
+        finally:
+            conn.close()
 
     # 短暂写锁：_committed_turn 应有界等待并在锁释放后正常返回 None，不误抛覆盖不可用。
     holder = threading.Thread(target=hold_write_lock, daemon=True)

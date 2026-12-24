@@ -175,17 +175,15 @@ def test_content_digest_under_the_replacement_gate_keeps_the_gate(tmp_path):
 
 @pytest.mark.parametrize("suffix", ["", "-shm"])
 def test_file_tools_answer_about_a_live_database_without_opening_it(tmp_path, monkeypatch, suffix):
-    from agent_py_agent.agent.tooling._filesystem_read import ReadFileTool
-
     from agent_py_agent.agent.tooling import _filesystem_search as search
-    from agent_py_agent.agent.tooling._filesystem_read_read_file import execute_read_file
+    from agent_py_agent.agent.tooling._filesystem_read import ReadFileTool, execute_read_file
 
     database = tmp_path / "cache" / "owner_read_index.sqlite3"
     database.parent.mkdir()
     notes = tmp_path / "notes.db"
     notes.write_text("facts are plain text here\n", encoding="utf-8")
     reader = search.SearchTextTool(tmp_path, max_matches=20)
-    file_reader = ReadFileTool(tmp_path)
+    file_reader = ReadFileTool(tmp_path, max_chars=4096)
     monkeypatch.setattr(search.shutil, "which", lambda name: None)  # 没装 rg 的机器逐个文件自己读
     with closing(sqlite3.connect(database, isolation_level=None)) as live:
         live.execute("PRAGMA journal_mode=WAL")

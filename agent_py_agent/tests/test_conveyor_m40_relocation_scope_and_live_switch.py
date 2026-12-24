@@ -203,8 +203,6 @@ def test_stable_generation_moves_fully_curated_thread(tmp_path, monkeypatch, ena
 
 
 def test_home_doctor_uses_live_config_for_its_read_only_plan(tmp_path):
-    from agent_py_agent.agent.user_space import kept_files
-
     home, _service = _retention_owner(tmp_path, profile="aux-profile")
     path = tmp_path / "agent.yaml"
     _write_switch(path, False)
@@ -220,8 +218,7 @@ def test_home_doctor_uses_live_config_for_its_read_only_plan(tmp_path):
         }
 
     before = snapshot()
-    with kept_files.writable_process_scope(False):
-        disabled = build_home_doctor_report(home, config=config)["retention"]
+    disabled = build_home_doctor_report(home, config=config)["retention"]
     assert disabled["curator_switch"]["state"] == "disabled"
     assert any(row["record_id"] == thread.thread_id for row in disabled["actions"] if row["category"] == "conversation")
     assert snapshot() == before
@@ -229,8 +226,7 @@ def test_home_doctor_uses_live_config_for_its_read_only_plan(tmp_path):
     _write_switch(path, True)
     assert config.memory_curator_enabled is False
     before = snapshot()
-    with kept_files.writable_process_scope(False):
-        report = build_home_doctor_report(home, config=config)["retention"]
+    report = build_home_doctor_report(home, config=config)["retention"]
     assert report["curator_switch"]["state"] == "enabled"
     assert not any(row["record_id"] == thread.thread_id for row in report["actions"] if row["category"] == "conversation")
     assert snapshot() == before
