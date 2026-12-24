@@ -206,19 +206,30 @@ def test_nested_maintenance_scan_keeps_entry_budget(display_store, monkeypatch):
     assert (bucket.stat().st_dev, bucket.stat().st_ino) == expected
 
 
+from agent_py_agent.agent.local_storage import PREVIEW_CHARS
+
+_OLD_BODY = "committed old body\n" + "旧" * PREVIEW_CHARS
+_NEW_BODY = "committed new body\n" + "新" * PREVIEW_CHARS
+_UNCOMMITTED_BODY = "uncommitted body\n" + "未" * PREVIEW_CHARS
+
+
+def _digest_path(store, body):
+    digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    return store.files_dir / digest[:2] / f"{digest}.txt"
+
+
 # 函数用途: 用实际数据库和正文建立旧版记录，供更新与故障用例复用。
 def _legacy_record(tmp_path):
     store = LocalStore(tmp_path / "index.db", enable_fts=False)
     record_id = "existing-record"
-    entry = _upsert(store, record_id, "committed old body")
-    prefix = hashlib.sha256(record_id.encode()).hexdigest()[:2]
-    bucketed = store.files_dir / prefix / f"{record_id}.txt"
+    entry = _upsert(store, record_id, _OLD_BODY)
+    old_bucketed = _digest_path(store, _OLD_BODY)
     flat = store.files_dir / f"{record_id}.txt"
-    assert store.root / entry.content_path == bucketed and bucketed.is_file()
-    bucketed.rename(flat)
+    assert store.root / entry.content_path == old_bucketed and old_bucketed.is_file()
+    old_bucketed.rename(flat)
     with closing(sqlite3.connect(store.db_path)) as conn, conn:
         conn.execute("UPDATE records SET content_path = ? WHERE id = ?", (str(flat.relative_to(store.root)), record_id))
-    return store, record_id, flat, bucketed
+    return store, record_id, flat
 
 
 # 函数用途: 以同一逻辑身份调用真实 upsert。
@@ -231,15 +242,16 @@ def _upsert(store, record_id, content):
 # 检查已启动和从缺失清单重开的存储都按事务提交后迁移。
 @pytest.mark.parametrize("reopen_without_manifest", [False, True])
 def test_local_store_migrates_committed_flat_path(tmp_path, reopen_without_manifest):
-    store, record_id, flat, bucketed = _legacy_record(tmp_path)
-    assert store.get_record(record_id).content == "committed old body"
+    store, record_id, flat = _legacy_record(tmp_path)
+    bucketed = _digest_path(store, _NEW_BODY)
+    assert store.get_record(record_id).content == _OLD_BODY
     assert not confirm_local_store_files_legacy_empty(store.files_dir)
     if reopen_without_manifest:
-        (store.files_dir / routing.ROUTING_MANIFEST_NAME).unlink()
+        (store.files_dir / routing.ROUTING_MANIFEST_NAME).unlink(missing_ok=True)
         store = LocalStore(store.db_path, enable_fts=False)
-    result = _upsert(store, record_id, "committed new body")
+    result = _upsert(store, record_id, _NEW_BODY)
     assert store.root / result.content_path == bucketed
-    assert bucketed.read_text() == "committed new body"
+    assert bucketed.read_text() == _NEW_BODY
     assert not flat.exists()
     assert confirm_local_store_files_legacy_empty(store.files_dir)
 
@@ -247,42 +259,45 @@ def test_local_store_migrates_committed_flat_path(tmp_path, reopen_without_manif
 # LLM: 触发器让真实数据库在修改路径时拒绝提交，已写到桶中的孤儿正文不能取代权威行。
 # 函数用途: 验证 SQL 提交之前故障保留旧路径和旧正文。
 def test_local_store_failure_before_commit_keeps_flat_authority(tmp_path):
-    store, record_id, flat, bucketed = _legacy_record(tmp_path)
+    store, record_id, flat = _legacy_record(tmp_path)
+    bucketed = _digest_path(store, _UNCOMMITTED_BODY)
     with closing(sqlite3.connect(store.db_path)) as conn, conn:
         conn.execute("""CREATE TRIGGER fail_update BEFORE UPDATE ON records
                      BEGIN SELECT RAISE(ABORT, 'interrupted before commit'); END""")
     with pytest.raises(sqlite3.IntegrityError, match="interrupted before commit"):
-        _upsert(store, record_id, "uncommitted body")
-    assert bucketed.read_text() == "uncommitted body"
+        _upsert(store, record_id, _UNCOMMITTED_BODY)
+    assert bucketed.read_text() == _UNCOMMITTED_BODY
     result = store.get_record(record_id)
     assert store.root / result.content_path == flat
-    assert result.content == "committed old body"
+    assert result.content == _OLD_BODY
     flat.unlink()
-    assert store.get_record(record_id).content != "uncommitted body"
+    assert store.get_record(record_id).content != _UNCOMMITTED_BODY
 
 
 # LLM: 在正文已发表但桶目录项不能确认持久时，SQL 仍须保留旧路径。
 # 函数用途: 注入桶目录刷盘故障，验证提交与旧正文清理均未发生。
 def test_local_store_failed_bucket_sync_keeps_flat_authority(tmp_path, monkeypatch):
-    store, record_id, flat, bucketed = _legacy_record(tmp_path)
+    store, record_id, flat = _legacy_record(tmp_path)
+    bucketed = _digest_path(store, _UNCOMMITTED_BODY)
 
     # 函数用途: 在迁移正文落盘后拒绝继续提交。
     def interrupted():
-        assert bucketed.read_text() == "uncommitted body"
+        assert bucketed.read_text() == _UNCOMMITTED_BODY
         raise OSError("bucket directory sync failed")
 
     monkeypatch.setattr(store, "_sync_migrated_bucket", interrupted)
     with pytest.raises(OSError, match="bucket directory sync failed"):
-        _upsert(store, record_id, "uncommitted body")
+        _upsert(store, record_id, _UNCOMMITTED_BODY)
     result = store.get_record(record_id)
     assert store.root / result.content_path == flat
-    assert result.content == "committed old body"
+    assert result.content == _OLD_BODY
 
 
 # LLM: 删除失败模拟进程在提交以后中断，旧副本仅是孤儿，读者按 SQLite 指向读取；记录已提交，upsert 照常返回（T8-04）。
 # 函数用途: 验证提交后清理失败不恢复旧路径，也不把已提交的写入报成失败。
 def test_local_store_failure_after_commit_leaves_only_orphan(tmp_path, monkeypatch):
-    store, record_id, flat, bucketed = _legacy_record(tmp_path)
+    store, record_id, flat = _legacy_record(tmp_path)
+    bucketed = _digest_path(store, _NEW_BODY)
 
     # 函数用途: 在清理入口读取已提交行，然后模拟旧副本暂时无法移除。
     def interrupted(path):
@@ -291,8 +306,8 @@ def test_local_store_failure_after_commit_leaves_only_orphan(tmp_path, monkeypat
         raise OSError("interrupted after commit")
 
     monkeypatch.setattr(store, "_unlink_body", interrupted)
-    assert store.root / _upsert(store, record_id, "committed new body").content_path == bucketed
-    assert flat.read_text() == "committed old body"
-    assert store.get_record(record_id).content == "committed new body"
+    assert store.root / _upsert(store, record_id, _NEW_BODY).content_path == bucketed
+    assert flat.read_text() == _OLD_BODY
+    assert store.get_record(record_id).content == _NEW_BODY
     bucketed.unlink()
-    assert store.get_record(record_id).content != "committed old body"
+    assert store.get_record(record_id).content != _OLD_BODY

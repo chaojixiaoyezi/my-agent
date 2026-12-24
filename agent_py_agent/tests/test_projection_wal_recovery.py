@@ -20,7 +20,16 @@ from agent_py_agent.agent.runtime_db.recovery_guard import (
     runtime_db_recovery_pending,
 )
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.cli.prepare_runtime_db_rollback import main as rollback_main
+
+KEPT_VIEW = False
+
+
+@pytest.fixture(autouse=True)
+def _legacy_projection_layout():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 @pytest.mark.parametrize("database", ["request-ready.sqlite3", "recovery_pending.sqlite3"])

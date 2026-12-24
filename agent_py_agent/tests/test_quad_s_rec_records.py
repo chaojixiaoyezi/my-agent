@@ -23,6 +23,10 @@ LONG_BODY_CHARS = PREVIEW_CHARS + 4096
 
 
 # LLM: 按生产 API 写完记录后再以 SQL 回写旧平铺布局，不伪造 schema 或绕过表约束。
+def _long_body(prefix: str, fill: str) -> str:
+    return prefix if len(prefix) > PREVIEW_CHARS else f"{prefix}\n{fill * PREVIEW_CHARS}"
+
+
 # 函数用途: 构造一条迁移前仍在旧版平铺路径上的派生记录。
 def _seed_legacy_derived_record(
     tmp_path: Path,
@@ -32,11 +36,12 @@ def _seed_legacy_derived_record(
 ):
     db_path = tmp_path / "index.db"
     seed_store = LocalStore(db_path, enable_fts=True)
+    full_legacy = _long_body(legacy_body, "L")
     created = seed_store.upsert_record(
         source_type="subagent_run",
         source_id=f"src-{record_id}",
         title="legacy",
-        content=legacy_body,
+        content=full_legacy,
         metadata={"status": "done"},
         record_id=record_id,
     )
@@ -68,9 +73,10 @@ def _migrate_leaving_stale_flat(
     monkeypatch: pytest.MonkeyPatch,
     *,
     migrated_body: str = "migrated terminal derived body",
-) -> None:
+) -> Path:
     original_unlink = store._unlink_body
     injected = False
+    full_migrated = _long_body(migrated_body, "M")
 
     # LLM: 首次命中旧平铺路径抛一次 PermissionError，模拟迁移后清理中断。
     # 函数用途: 拦截并注入单次旧平铺正文 unlink 错误。
@@ -83,15 +89,16 @@ def _migrate_leaving_stale_flat(
 
     with monkeypatch.context() as patch:
         patch.setattr(store, "_unlink_body", fail_flat_once)
-        store.upsert_record(
+        migrated = store.upsert_record(
             source_type="subagent_run",
             source_id=f"src-{record_id}",
             title="migrated",
-            content=migrated_body,
+            content=full_migrated,
             metadata={"status": "done"},
             record_id=record_id,
         )
     assert injected is True
+    return store.root / migrated.content_path
 
 
 # LLM: 仅直读测试库的待删清单与记录哈希，不修改状态。
@@ -156,7 +163,7 @@ def test_q06_default_delete_and_concurrent_upsert_preserves_full_long_body(tmp_p
     acquired_before_unlink: list[bool] = []
     original_unlink = deleter._unlink_body
     original_lock = records._derived_mutation_lock
-    original_write_locked = upserter._write_body_locked
+    original_write_digest = upserter._write_digest_body_if_absent
 
     # LLM: 在真实 unlink 之前停住删除线程，并核实 SQL 行此时已提交删除。
     # 函数用途: 确定性打开 SQL 删除提交后、unlink 前的交错窗口。
@@ -170,10 +177,10 @@ def test_q06_default_delete_and_concurrent_upsert_preserves_full_long_body(tmp_p
 
     # LLM: 仅观测 upserter 取派生锁时点，不改变锁本身语义。
     # 函数用途: 记录并发 upsert 进入取锁和真正获锁与 unlink 完成的相对顺序。
-    def observed_lock(store: LocalStore):
+    def observed_lock(store: LocalStore, *, blocking: bool = True, create_file: bool = True):
         if store is upserter:
             upsert_entered_lock.set()
-        cm = original_lock(store)
+        cm = original_lock(store, blocking=blocking, create_file=create_file)
 
         class _Observed:
             def __enter__(self):
@@ -191,11 +198,11 @@ def test_q06_default_delete_and_concurrent_upsert_preserves_full_long_body(tmp_p
     # 函数用途: 确认删除持锁期间 upsert 无法抢先写正文。
     def observed_write(path: Path, body: str) -> None:
         upsert_body_written.set()
-        original_write_locked(path, body)
+        original_write_digest(path, body)
 
     monkeypatch.setattr(deleter, "_unlink_body", paused_unlink)
     monkeypatch.setattr(records, "_derived_mutation_lock", observed_lock)
-    monkeypatch.setattr(upserter, "_write_body_locked", observed_write)
+    monkeypatch.setattr(upserter, "_write_digest_body_if_absent", observed_write)
 
     # LLM: 在独立线程运行真实 delete_record。
     # 函数用途: 执行删除分支并捕获异常。
@@ -265,7 +272,15 @@ def test_q06_default_delete_and_concurrent_upsert_preserves_full_long_body(tmp_p
 def test_q06_delete_ordering_and_orphan_deletion_hold_derived_lock(tmp_path, monkeypatch):
     db_path = tmp_path / "local.db"
     store = LocalStore(db_path)
-    item = store.upsert_record(source_type="memory", source_id="order", title="t", content="secret")
+    item = store.upsert_record(source_type="memory", source_id="order", title="t", content=_long_body("secret", "S"))
+    legacy_sharded = store._content_file(item.id)
+    legacy_sharded.parent.mkdir(parents=True, exist_ok=True)
+    (store.root / item.content_path).rename(legacy_sharded)
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            "UPDATE records SET content_path = ? WHERE id = ?",
+            (legacy_sharded.relative_to(store.root).as_posix(), item.id),
+        )
 
     lock_path = db_path.with_name(db_path.name + ".derived-records")
     events: list[str] = []
@@ -341,20 +356,22 @@ def test_q12_ttl_clears_stale_legacy_flat_plaintext_after_migration_unlink_error
     tmp_path, monkeypatch, bounded
 ):
     record_id = "q12-migrated-rec"
-    store, flat, bucketed = _seed_legacy_derived_record(
+    legacy_body = _long_body("sensitive legacy plaintext before migration", "L")
+    migrated_body = _long_body("newer bucketed body with different hash", "M")
+    store, flat, _old_bucketed = _seed_legacy_derived_record(
         tmp_path,
         record_id,
-        legacy_body="sensitive legacy plaintext before migration",
+        legacy_body=legacy_body,
     )
-    _migrate_leaving_stale_flat(
+    bucketed = _migrate_leaving_stale_flat(
         store,
         flat,
         record_id,
         monkeypatch,
-        migrated_body="newer bucketed body with different hash",
+        migrated_body=migrated_body,
     )
-    assert flat.is_file() and flat.read_text(encoding="utf-8") == "sensitive legacy plaintext before migration"
-    assert bucketed.is_file() and bucketed.read_text(encoding="utf-8") == "newer bucketed body with different hash"
+    assert flat.is_file() and flat.read_text(encoding="utf-8") == legacy_body
+    assert bucketed.is_file() and bucketed.read_text(encoding="utf-8") == migrated_body
 
     _age_records(store.db_path)
     result = _run_ttl(store, bounded=bounded)
@@ -373,12 +390,12 @@ def test_q12_ttl_flat_unlink_failure_scrubs_tracks_pending_and_preserves_recreat
     tmp_path, monkeypatch, bounded
 ):
     record_id = "q12-retry-recreate"
-    store, flat, bucketed = _seed_legacy_derived_record(
+    store, flat, _old_bucketed = _seed_legacy_derived_record(
         tmp_path,
         record_id,
         legacy_body="old flat secret that must be scrubbed",
     )
-    _migrate_leaving_stale_flat(
+    bucketed = _migrate_leaving_stale_flat(
         store,
         flat,
         record_id,
@@ -454,8 +471,8 @@ def test_q12_ttl_flat_unlink_failure_scrubs_tracks_pending_and_preserves_recreat
 def test_q12_ttl_protects_recreated_bucketed_reused_flat_and_symlink_targets(tmp_path, monkeypatch):
     # 子场景 1：两份待删文件均延期后，同名新代落在分桶路径；重试应清掉旧平铺且保住新代分桶正文。
     record_id = "q12-deferred-both"
-    store, flat, bucketed = _seed_legacy_derived_record(tmp_path / "case1", record_id)
-    _migrate_leaving_stale_flat(store, flat, record_id, monkeypatch)
+    store, flat, _old_bucketed = _seed_legacy_derived_record(tmp_path / "case1", record_id)
+    bucketed = _migrate_leaving_stale_flat(store, flat, record_id, monkeypatch)
     _age_records(store.db_path)
     with monkeypatch.context() as patch:
         patch.setattr(records, "_DERIVED_FILE_CLEANUP_MAX_FILES", 0)
@@ -474,7 +491,8 @@ def test_q12_ttl_protects_recreated_bucketed_reused_flat_and_symlink_targets(tmp
     )
     after = LocalStore(store.db_path).prune_derived_records(before=CUTOFF, protected_refs=())
     assert not flat.exists()
-    assert after["pending_files"] == 1
+    assert not bucketed.exists()
+    assert after["pending_files"] == 0
     fresh = store.get_record(record_id)
     assert fresh is not None and fresh.content == new_body
 
