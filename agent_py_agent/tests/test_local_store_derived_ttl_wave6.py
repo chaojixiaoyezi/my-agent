@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.local_storage import LocalStore
+from agent_py_agent.agent.local_storage.body_chunks import delete_stored_body_in, row_revision
 from agent_py_agent.tests.support.fd_lifetime import (
     FdSnapshot,
     capture_fd_snapshot,
@@ -28,12 +29,47 @@ CUTOFF = NOW - 30 * 86400
 
 # LLM: 正文按产品API创建，仅调整测试库的确定时间；不手造FTS或绕过正式schema。
 # 函数用途: 准备已老化记录，metadata=None表示可信终态，空字典专用于缺状态反例。
-def record(store, sid, *, source="subagent_run", metadata=None, stamp=CUTOFF - 100):
+def _sync_revisions(conn, where="1=1", params=()):
+    conn.row_factory = sqlite3.Row
+    for row in conn.execute(
+        f"SELECT id,content_path,content_hash,created_at,updated_at FROM records WHERE {where}", params
+    ).fetchall():
+        rev = row_revision(row)
+        conn.execute("UPDATE ls_body_revision SET revision=? WHERE record_id=?", (rev, row["id"]))
+        conn.execute("UPDATE ls_body SET revision=? WHERE record_id=?", (rev, row["id"]))
+
+
+def _has_body(store, record_id):
+    with closing(sqlite3.connect(store.db_path)) as conn:
+        return (
+            conn.execute("SELECT count(*) FROM ls_body_revision WHERE record_id=?", (record_id,)).fetchone()[0] == 1
+            and conn.execute("SELECT count(*) FROM ls_body WHERE record_id=?", (record_id,)).fetchone()[0] >= 1
+        )
+
+
+def _no_body(store, record_id):
+    with closing(sqlite3.connect(store.db_path)) as conn:
+        db_gone = (
+            conn.execute("SELECT count(*) FROM ls_body_revision WHERE record_id=?", (record_id,)).fetchone()[0] == 0
+            and conn.execute("SELECT count(*) FROM ls_body WHERE record_id=?", (record_id,)).fetchone()[0] == 0
+        )
+    return db_gone and not store._content_file(record_id).exists()
+
+
+def record(store, sid, *, source="subagent_run", metadata=None, stamp=CUTOFF - 100, disk=False):
     item = store.upsert_record(source_type=source, source_id=sid, title=sid,
         content=f"retention marker {sid}", metadata={"status": "done"} if metadata is None else metadata)
     with closing(sqlite3.connect(store.db_path)) as conn, conn:
         conn.execute("UPDATE records SET created_at=?,updated_at=? WHERE id=?", (stamp, stamp, item.id))
-    return item
+        if disk:
+            path = store._content_file(item.id)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(item.content.encode("utf-8"))
+            path.chmod(0o600)
+            delete_stored_body_in(conn, item.id)
+        else:
+            _sync_revisions(conn, "id=?", (item.id,))
+    return store.get_record(item.id) if disk else item
 
 
 def prune(store, **kwargs):
@@ -57,9 +93,8 @@ def test_prune_only_terminal_whitelist_and_keeps_fts_in_sync(tmp_path, fts):
     result = prune(store, before=CUTOFF)
     assert result["deleted_ids"] == [old.id]
     assert ids(store) == {item.id for item in kept}
-    assert not Path(old.content_path).is_absolute()
-    assert not (store.root / old.content_path).exists()
-    assert all((store.root / item.content_path).is_file() for item in kept)
+    assert _no_body(store, old.id)
+    assert all(_has_body(store, item.id) for item in kept)
     assert store.search("expired") == []
     if fts:
         assert store.fts_available, "this fixture must exercise real FTS5"
@@ -135,13 +170,13 @@ def test_trigger_retained_record_keeps_fts_and_body(tmp_path):
     with sqlite3.connect(store.db_path) as conn:
         conn.execute("CREATE TRIGGER keep_record BEFORE DELETE ON records BEGIN SELECT RAISE(IGNORE); END")
     assert prune(store, before=CUTOFF)["deleted_ids"] == []
-    assert ids(store) == {item.id} and (store.root / item.content_path).is_file()
+    assert ids(store) == {item.id} and _has_body(store, item.id)
     assert store.search("retained")[0].id == item.id
 
 
 def test_shared_content_path_is_not_unlinked(tmp_path):
     store = LocalStore(tmp_path / "local.db")
-    old = record(store, "old")
+    old = record(store, "old", disk=True)
     memory = record(store, "memory", source="memory")
     with sqlite3.connect(store.db_path) as conn:
         conn.execute("UPDATE records SET content_path=? WHERE id=?", (old.content_path, memory.id))
@@ -151,7 +186,7 @@ def test_shared_content_path_is_not_unlinked(tmp_path):
 
 def test_pending_file_cleanup_retries_after_committed_deletion(tmp_path, monkeypatch):
     store = LocalStore(tmp_path / "local.db")
-    item = record(store, "retry")
+    item = record(store, "retry", disk=True)
     original = os.unlink
 
     def fail(path, *args, **kwargs):
@@ -227,6 +262,7 @@ def test_gateway_closed_foreground_projection_expires_only_without_pending_autho
     with closing(sqlite3.connect(store.db_path)) as conn, conn:
         conn.execute("UPDATE records SET created_at=?,updated_at=? WHERE source_type='gateway_request'",
                      (CUTOFF - 100, CUTOFF - 100))
+        _sync_revisions(conn, "source_type='gateway_request'")
     assert gateway_rows["expired"].metadata["turn_phase"] == "closed"
     assert gateway_rows["pending-notice"].metadata["completion_notice_pending"] is True
 
@@ -323,7 +359,7 @@ def test_projection_ledger_concurrent_appends_do_not_lose_lines(tmp_path):
 @pytest.mark.parametrize("entry", [{}, {"id": "bad", "source_ids": None}])
 def test_bad_file_debt_is_retained_without_blocking_other_cleanup(tmp_path, entry):
     store = LocalStore(tmp_path / "local.db")
-    item = record(store, "valid-cleanup")
+    item = record(store, "valid-cleanup", disk=True)
     with sqlite3.connect(store.db_path) as conn:
         conn.execute("INSERT INTO metadata(key,value) VALUES('derived_prune_pending_files',?)", (json.dumps([entry]),))
     result = prune(store, before=CUTOFF)
@@ -333,7 +369,7 @@ def test_bad_file_debt_is_retained_without_blocking_other_cleanup(tmp_path, entr
 
 def test_referenced_file_debt_remains_retryable(tmp_path):
     store = LocalStore(tmp_path / "local.db")
-    item = record(store, "shared-old")
+    item = record(store, "shared-old", disk=True)
     memory = record(store, "permanent", source="memory")
     with sqlite3.connect(store.db_path) as conn:
         conn.execute("UPDATE records SET content_path=? WHERE id=?", (item.content_path, memory.id))
@@ -346,7 +382,7 @@ def test_referenced_file_debt_remains_retryable(tmp_path):
 
 def test_changed_file_debt_is_not_silently_acknowledged(tmp_path):
     store = LocalStore(tmp_path / "local.db")
-    item = record(store, "changed")
+    item = record(store, "changed", disk=True)
     path = store.root / item.content_path
     path.write_text("different unowned content")
     result = prune(store, before=CUTOFF)
@@ -357,7 +393,7 @@ def test_reactivated_group_protects_pending_file_debt(tmp_path, monkeypatch):
     from agent_py_agent.agent.local_storage import records
 
     store = LocalStore(tmp_path / "local.db")
-    old = record(store, "run-p:old", source="subagent_work_log", metadata={"status": "ok", "run_id": "run-p"})
+    old = record(store, "run-p:old", source="subagent_work_log", metadata={"status": "ok", "run_id": "run-p"}, disk=True)
     with monkeypatch.context() as m:
         m.setattr(records, "unlink_file_beneath", lambda *args: (_ for _ in ()).throw(OSError("pending")))
         assert prune(store, before=CUTOFF)["pending_files"] == 1
@@ -372,7 +408,7 @@ def test_cleanup_count_and_bytes_have_independent_resource_budget(tmp_path, monk
     from agent_py_agent.agent.local_storage import records
 
     store = LocalStore(tmp_path / "local.db")
-    entries = [record(store, f"budget-{i}") for i in range(3)]
+    entries = [record(store, f"budget-{i}", disk=True) for i in range(3)]
     monkeypatch.setattr(records, "_DERIVED_FILE_CLEANUP_MAX_FILES", 1, raising=False)
     monkeypatch.setattr(records, "_DERIVED_FILE_CLEANUP_MAX_BYTES", 1, raising=False)
     result = prune(store, before=CUTOFF)
@@ -415,13 +451,13 @@ def test_snapshot_version_change_is_not_deleted(tmp_path, monkeypatch, column, v
 
     monkeypatch.setattr(records, "_derived_transaction", concurrent_change)
     assert prune(store, before=CUTOFF)["deleted_ids"] == []
-    assert ids(store) == {item.id} and (store.root / item.content_path).is_file()
+    assert ids(store) == {item.id} and _has_body(store, item.id)
 
 
 @pytest.mark.parametrize("symlink", [False, True])
 def test_outside_content_path_or_link_is_never_unlinked(tmp_path, symlink):
     store = LocalStore(tmp_path / "local.db")
-    item = record(store, "unsafe")
+    item = record(store, "unsafe", disk=True)
     outside = tmp_path / "must-not-delete.txt"
     outside.write_text(item.content)
     path = store.root / item.content_path
@@ -439,7 +475,7 @@ def test_concurrent_memory_upsert_cannot_lose_its_uncommitted_body(tmp_path, mon
     from agent_py_agent.agent.local_storage import records
 
     store = LocalStore(tmp_path / "local.db")
-    item = record(store, "reused")
+    item = record(store, "reused", disk=True)
     started, finished, errors = threading.Event(), threading.Event(), []
     original = records.unlink_file_beneath
     workers = []
@@ -476,7 +512,7 @@ def test_concurrent_memory_upsert_cannot_lose_its_uncommitted_body(tmp_path, mon
 
 def test_prune_removes_record_and_body_from_disk(tmp_path):
     store = LocalStore(tmp_path / "index.db")
-    item = record(store, "expired")
+    item = record(store, "expired", disk=True)
     assert ids(store) == {item.id}
     result = prune(store, before=CUTOFF)
     assert result["deleted_ids"] == [item.id] and result["pending_files"] == 0
@@ -530,6 +566,7 @@ def test_r2_indexed_task_projects_pending_closeout(tmp_path):
     manager.indexing.index_task(task)
     with sqlite3.connect(manager.local_store.db_path) as conn:
         conn.execute("UPDATE records SET created_at=?,updated_at=?", (CUTOFF - 1, CUTOFF - 1))
+        _sync_revisions(conn)
     item = manager.local_store.list_recent()[0]
     assert item.metadata.get("runtime_closeout_pending") is True
     assert prune(manager.local_store, before=CUTOFF)["deleted_ids"] == []
@@ -586,7 +623,7 @@ def test_r2_fts_delete_failure_rolls_back_savepoint_and_keeps_body(tmp_path):
     result = prune(reopened, before=CUTOFF)
     assert result["deleted_ids"] == [] and ids(store) == {item.id}
     assert result["skipped_protected_or_active"] >= 1
-    assert (store.root / item.content_path).is_file()
+    assert _has_body(store, item.id)
     with sqlite3.connect(store.db_path) as conn:
         assert conn.execute("SELECT count(*) FROM records_fts WHERE id=?", (item.id,)).fetchone() == (1,)
 
@@ -627,7 +664,7 @@ def test_r2_oversized_blob_is_streamed_and_one_blob_makes_progress(tmp_path, mon
     from agent_py_agent.agent.local_storage import records
 
     store = LocalStore(tmp_path / "local.db")
-    entries = [record(store, f"huge-{i}") for i in range(2)]
+    entries = [record(store, f"huge-{i}", disk=True) for i in range(2)]
     body = b"x" * (8 * 1024 * 1024 + 1)
     for item in entries:
         (store.root / item.content_path).write_bytes(body)
@@ -678,9 +715,9 @@ def test_r2_owner_maintenance_runs_derived_ttl_cleanup(tmp_path, reference_scan_
     marker_path = home.owner_data_dir / "maintenance.json"
     pending = json.loads(marker_path.read_text())
     assert pending["retention_scan_partial"] and not pending["derived_records_pruned"]["executed"]
-    assert ids(store) == {old.id, permanent.id} and (store.root / old.content_path).is_file()
+    assert ids(store) == {old.id, permanent.id} and _has_body(store, old.id)
     assert run_owner_retention_if_due(home, now=NOW).ran
-    assert ids(store) == {permanent.id} and not (store.root / old.content_path).exists()
+    assert ids(store) == {permanent.id} and _no_body(store, old.id)
     marker = json.loads(marker_path.read_text())
     assert marker["derived_records_pruned"]["deleted_ids"] == [old.id]
 
@@ -727,7 +764,7 @@ def test_r2_owner_retention_gates_also_protect_derived_ttl(tmp_path, reason):
     else:
         (home.owner_data_dir / "maintenance.json").write_text(json.dumps({"last_attempt_at": NOW}))
     run_owner_retention_if_due(home, now=NOW)
-    assert ids(store) == {item.id} and (store.root / item.content_path).is_file()
+    assert ids(store) == {item.id} and _has_body(store, item.id)
 
 
 # LLM: 普通数据库损坏只报告未执行，不能把失败写成裁剪成功或影响原维护。
@@ -788,7 +825,7 @@ def test_r3_nested_pending_containers_protect_related_records(tmp_path, path):
     unrelated = record(store, "unrelated")
     assert prune(store, before=CUTOFF)["deleted_ids"] == [unrelated.id]
     assert ids(store) == {held.id, sibling.id}
-    assert (store.root / held.content_path).is_file() and (store.root / sibling.content_path).is_file()
+    assert _has_body(store, held.id) and _has_body(store, sibling.id)
 
 
 @pytest.mark.parametrize(("key", "value"), [("runtime_closeout_pending", {}), ("pending_closeout", {}),
@@ -799,7 +836,7 @@ def test_r3_pending_aliases_keep_terminal_record(tmp_path, key, value):
     store = LocalStore(tmp_path / "local.db")
     held = record(store, "held", metadata={"status": "done", key: value})
     assert prune(store, before=CUTOFF)["deleted_ids"] == []
-    assert ids(store) == {held.id} and (store.root / held.content_path).is_file()
+    assert ids(store) == {held.id} and _has_body(store, held.id)
 
 
 @pytest.mark.parametrize("key", ["closeout_status", "notification_status", "completion_notification_status", "completion_delivery_status"])
@@ -823,6 +860,7 @@ def test_r3_indexed_task_forwards_present_pending_attributes(tmp_path, key, valu
     manager.indexing.index_task(task)
     with sqlite3.connect(manager.local_store.db_path) as conn:
         conn.execute("UPDATE records SET created_at=?,updated_at=?", (CUTOFF - 1, CUTOFF - 1))
+        _sync_revisions(conn)
     item = manager.local_store.list_recent()[0]
     assert key in item.metadata and item.metadata[key] == value
     assert prune(manager.local_store, before=CUTOFF)["deleted_ids"] == []
@@ -854,7 +892,7 @@ def test_r3_task_and_nested_identity_protects_refs_and_active_groups(tmp_path, p
         expected.add(active.id)
         options = {}
     assert prune(store, before=CUTOFF, **options)["deleted_ids"] == [unrelated.id]
-    assert ids(store) == expected and (store.root / held.content_path).is_file()
+    assert ids(store) == expected and _has_body(store, held.id)
 
 
 # LLM: 先通过真实裁剪提交两条正文欠账，缩小预算但不mock哈希或SQL；失败首项不能饿死后项。
@@ -867,7 +905,7 @@ def test_r3_failed_pending_head_rotates_behind_budget_deferred_file(tmp_path, mo
     from agent_py_agent.agent.local_storage import records
 
     store = LocalStore(tmp_path / "local.db")
-    head, later = sorted([record(store, "first"), record(store, "second")], key=lambda item: item.id)
+    head, later = sorted([record(store, "first", disk=True), record(store, "second", disk=True)], key=lambda item: item.id)
     for item, body in ((head, b"x" * head_size), (later, b"valid")):
         (store.root / item.content_path).write_bytes(body)
         with sqlite3.connect(store.db_path) as conn:
@@ -903,7 +941,7 @@ def test_r3_failed_head_rotates_behind_files_outside_count_limit(tmp_path, monke
     from agent_py_agent.agent.local_storage import records
 
     store = LocalStore(tmp_path / "local.db")
-    head, second, third = sorted([record(store, f"count-{i}") for i in range(3)], key=lambda item: item.id)
+    head, second, third = sorted([record(store, f"count-{i}", disk=True) for i in range(3)], key=lambda item: item.id)
     with monkeypatch.context() as setup:
         setup.setattr(records, "_DERIVED_FILE_CLEANUP_MAX_FILES", 0)
         assert prune(store, before=CUTOFF)["pending_files"] == 3
@@ -947,7 +985,7 @@ def test_h07_maintenance_visits_all_existing_owner_databases(tmp_path, monkeypat
     assert set(calls) == set(paths) and len(calls) == len(paths)
     for store, permanent in zip(stores, kept, strict=True):
         assert ids(store) == {permanent.id}
-        assert (store.root / permanent.content_path).is_file()
+        assert _has_body(store, permanent.id)
     marker = json.loads((home.owner_data_dir / "maintenance.json").read_text())
     assert marker["derived_records_pruned"]["executed"] is True
 
@@ -1196,10 +1234,9 @@ def _assert_reference_records(case):
     for store, explicit, inferred, _expired in case.entries:
         for item in (explicit, inferred):
             current = store.get_record(item.id)
-            body = store.root / item.content_path
-            assert (current is not None, body.is_file()) == (True, True)
+            assert (current is not None, _has_body(store, item.id)) == (True, True)
             assert current.source_id == item.source_id
-            assert body.read_text() == f'retention marker {item.source_id}'
+            assert current.content == f'retention marker {item.source_id}'
     assert all(path.read_bytes() == original for path, original in case.states.items())
     states = [json.loads(path.read_bytes()) for path in case.states]
     assert sum(state['status'] == 'RUNNING' for state in states) == 1
@@ -1222,11 +1259,11 @@ def test_gptpro_r1_real_maintenance_keeps_referenced_results(
     if timing == 'healthy':
         assert not result.retention.load_errors
         assert marker['derived_records_pruned']['deleted_ids'] == [expired.id]
-        assert not (store.root / expired.content_path).exists()
+        assert _no_body(store, expired.id)
     else:
         assert calls
         assert store.get_record(expired.id) is not None
-        assert (store.root / expired.content_path).is_file()
+        assert _has_body(store, expired.id)
         if timing == 'report':
             assert any(error['error_code'] == 'MEMORY_RETENTION_PIN_SOURCE_UNREADABLE'
                        and error['path'] == str(case.state) for error in result.retention.load_errors)
