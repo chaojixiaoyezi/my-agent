@@ -113,8 +113,11 @@ def reconcile_task_run_closeout(repo, store, *, task_run_id: str, apply: bool = 
             return {**result, "reason_code": "no_such_task_run"}
         if _task_guard_held:
             return assess()
-        with store.tasks.transition_guard(str(row["task_id"] or "")):
-            return assess()
+        with store.tasks.transition_guard(str(row["task_id"] or "")) as transition:
+            outcome = assess()
+            if outcome["applied"]:
+                transition.finished()
+            return outcome
     except Exception as exc:  # noqa: BLE001 不将读取失败当作不存在
         from ..backends.bounded_call import BoundedCallExitUnconfirmedError
         from ..common.owner_write_errors import ToolWriteContextUnavailable

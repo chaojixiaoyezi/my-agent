@@ -78,15 +78,19 @@ _WRITER = """
 import json, os, sys
 from pathlib import Path
 from agent_py_agent.agent.agent_core.run_task_workspace_writer import _publish_sandbox_tmp_outputs
-from agent_py_agent.agent.common.nofollow_fs import _openat_file
+from agent_py_agent.agent.common import nofollow_fs as fs
 root, task, kind, owner_home = Path(sys.argv[1]), sys.argv[2], sys.argv[3], Path(sys.argv[4])
 target = 'state.json.lock' if kind == 'child' else 'timeline.jsonl.lock'
 work_ino = (root/'work').stat().st_ino
 opens = 0
+def is_target(code, names):
+    if code is fs._open_regular_directly.__code__:
+        return names['target'] == os.path.realpath(root/'work'/target)
+    return (code in (fs._openat_file.__code__, fs._open_lock_directly.__code__) and names.get('name') == target
+            and os.fstat(names['parent_fd']).st_ino == work_ino)
 def pause(frame, event, function):
     global opens
-    if (event == 'c_return' and function is os.open and frame.f_code is _openat_file.__code__
-            and frame.f_locals.get('name') == target and os.fstat(frame.f_locals['parent_fd']).st_ino == work_ino):
+    if event == 'c_return' and function is os.open and is_target(frame.f_code, frame.f_locals):
         opens += 1
         if opens == 1:
             print('opened', flush=True)

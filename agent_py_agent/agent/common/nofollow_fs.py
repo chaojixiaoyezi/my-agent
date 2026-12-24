@@ -889,19 +889,33 @@ def create_private_file_beneath(root: str | Path, relative_parts: tuple[str, ...
 # 函数用途: 安全创建私有锁目录并打开不截断的锁文件，避免目录预检后再次按路径跟随链接。
 def open_private_lock_beneath(root: str | Path, relative_parts: tuple[str, ...], *, exclusive: bool = False) -> int:
     _validate_relative_parts(relative_parts)
-    if not exclusive and (opened := _open_existing_lock(os.path.join(root, *relative_parts))) is not None:
+    if not exclusive and (opened := _open_lock_directly(os.path.join(root, *relative_parts))) is not None:
         return opened[0]
     return _walk_to_private_lock(root, relative_parts, exclusive=exclusive)
 
 
-# 函数用途: 一次打开一把已有的锁；没有这把锁或不能一次确认时返回 None。只认 *.lock，借同一原语打开的数据文件仍先看后开。
-def _open_existing_lock(lock_path: str) -> tuple[int, os.stat_result] | None:
+# LLM: 只认 *.lock，借同一原语打开的数据文件仍先看后开。新建也只在"系统报出的真实路径就是它"的目录里排他新建；
+#   撞上别人刚建好的、或有一条不成立，都返回 None，由逐级核对的老路处理。
+# 函数用途: 一次打开一把已有的锁，还没有就在它的目录里新建；不能一次确认时返回 None。
+def _open_lock_directly(lock_path: str) -> tuple[int, os.stat_result] | None:
     if not _supports_dir_fd() or not lock_path.endswith(".lock"):
         return None
+    target = os.path.abspath(lock_path)
     try:
-        return _open_regular_directly(os.path.abspath(lock_path), os.O_RDWR)
-    except FileNotFoundError:  # absent: no lock yet; the walk creates it
+        return _open_regular_directly(target, os.O_RDWR)
+    except FileNotFoundError:  # absent: no lock yet, so it is created below
+        pass
+    folder, name = os.path.split(target)
+    parent_fd, _ = _open_directory_directly(folder)
+    if parent_fd is None:
         return None
+    try:
+        descriptor = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent_fd)
+        return descriptor, os.fstat(descriptor)
+    except (FileExistsError, FileNotFoundError):  # absent: somebody was faster, or removed the folder; the walk sorts it out
+        return None
+    finally:
+        os.close(parent_fd)
 
 
 def _walk_to_private_lock(root: str | Path, relative_parts: tuple[str, ...], *, exclusive: bool = False) -> int:
@@ -974,7 +988,7 @@ def _lock_leaf_vanished(error: OSError, parent_fd: int, name: str) -> bool:
 # 函数用途: 打开一把私有锁并把已存在锁文件的权限收紧到仅本人可读写，返回可 flock 的描述符。
 def open_private_lock_beneath_tightened(root: str | Path, relative_parts: tuple[str, ...]) -> int:
     _validate_relative_parts(relative_parts)
-    opened = _open_existing_lock(os.path.join(root, *relative_parts))
+    opened = _open_lock_directly(os.path.join(root, *relative_parts))
     return _tightened_lock(*opened) if opened is not None else _tightened_lock(_walk_to_private_lock(root, relative_parts))
 
 
@@ -991,7 +1005,7 @@ def _tightened_lock(descriptor: int, info: os.stat_result | None = None) -> int:
 
 def open_private_lock_at_path_tightened(lock_path: str | Path) -> int:
     target = Path(os.path.abspath(lock_path))
-    if (opened := _open_existing_lock(str(target))) is not None:
+    if (opened := _open_lock_directly(str(target))) is not None:
         return _tightened_lock(*opened)
     parent = target.parent
     o_dir = getattr(os, "O_DIRECTORY", 0)

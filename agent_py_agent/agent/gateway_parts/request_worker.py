@@ -3592,6 +3592,13 @@ def _try_retire_settled_turn_locks(paths, rid, attempt, store, agent, archive, r
                 or binding.get("gateway_execution_attempt_id") != attempt
                 or (row.get("conversation_runtime") or {}).get("task_id", task) != task):
             return
+        # 与两个既有 writer 的键完全相同；从不把请求名用作任务名，不开门造锁。
+        digest = hashlib.sha256(rid.encode("utf-8")).hexdigest()
+        sidecars = tuple((folder, f".{key}.transition.lock") for folder, key in (
+            (store.storage.guidance_turn_index_dir, digest), (store.storage.tasks_dir, task)))
+        if not any(os.path.lexists(folder / name) for folder, name in sidecars):
+            skip = None  # 收口的人松手时已经把锁删了，没有东西要退休
+            return
         has_pending_intent = (
             terminal_closeout_intent._read_kept_intent(paths, rid, attempt) is not None
             if kept_files.is_enabled(paths.root, scope="gateway")
@@ -3617,15 +3624,13 @@ def _try_retire_settled_turn_locks(paths, rid, attempt, store, agent, archive, r
             return
         if not closed:
             return
-        # 与两个既有 writer 的键完全相同；从不把请求名用作任务名，不开门造锁。
-        digest = hashlib.sha256(rid.encode("utf-8")).hexdigest()
         now = time.time()
         retained = set()  # 精确两键；每个结清回合最多记一次。
-        for folder, key in ((store.storage.guidance_turn_index_dir, digest), (store.storage.tasks_dir, task)):
+        for folder, name in sidecars:
             try:
                 directory = open_directory_beneath(root, folder.relative_to(root).parts, require_dir_fd=True)
                 try:
-                    io._cleanup_orphan_lock_at(directory, f".{key}.transition.lock", current=now,
+                    io._cleanup_orphan_lock_at(directory, name, current=now,
                                                min_age_seconds=0, on_skip=retained.add)
                 finally:
                     os.close(directory)

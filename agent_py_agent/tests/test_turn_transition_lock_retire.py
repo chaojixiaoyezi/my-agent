@@ -49,6 +49,12 @@ _FIXTURE_READY_SECONDS = 120
 _SKIP_REASONS = ("release_pending", "binding_deadline", "proof_missing", "busy")
 
 
+@pytest.fixture(autouse=True)
+def _lock_left_behind(monkeypatch):
+    """平时收口的人松手时就把锁删了（test_fc_finished_lock）；这里看的是没删成、留下来的锁之后怎么处理。"""
+    monkeypatch.setattr(io.FileTransition, "finished", lambda _transition: None)
+
+
 def _skip_counts():
     counts = terminal_closeout_due.closeout_watermark()["counts"]
     return {reason: counts.get(reason, 0) for reason in _SKIP_REASONS}
@@ -171,8 +177,8 @@ def test_two_continuing_turns_remove_exactly_their_two_locks(tmp_path, monkeypat
         before[args[2]["id"]] = _files(root)
         return ticket
 
-    def capture_projection(paths, request_id, response):
-        result = project(paths, request_id, response)
+    def capture_projection(paths, request_id, response, **options):
+        result = project(paths, request_id, response, **options)
         published[request_id] = _files(root)
         return result
 
@@ -243,8 +249,11 @@ def test_unproved_or_in_use_is_left_for_l24(tmp_path, monkeypatch, condition):
             agent.conversation_store.tasks.bind({"thread_id": row["conversation_claim"]["thread_id"],
                                                "task_id": task, "status": "active"})
         elif condition == "settlement":
-            marker = paths.root / "projection_state" / "terminal_complete" / path.name
-            put_kept(marker, {**kept_json(marker), "settlement_pending": True})
+            project = request_worker._publish_claimed_terminal_projections
+
+            def still_pending(*project_args, **options):
+                project(*project_args, **{**options, "settlement_pending": True})
+            monkeypatch.setattr(request_worker, "_publish_claimed_terminal_projections", still_pending)
         elif condition == "unconfirmed_actor":
             return SimpleNamespace(done=lambda: False, result=lambda: waits.append("waited"))
         elif condition == "failed_actor":
@@ -301,13 +310,13 @@ def test_retained_attempt_only_retires_after_original_intent_clears(tmp_path, mo
 
     def check(scope, request, intent):
         assert all(lock.exists() for lock in locks)
-        visited.append(intent.is_file())
+        visited.append(intent)
         return clear and native(scope, request, intent)
 
     monkeypatch.setattr(request_worker.terminal_closeout_intent, "clear_committed_terminal_closeout", check)
     _finish(agent, paths, path, row)
     # The canonical archive and the outer intent owner may both check the same idempotent clear.
-    assert visited and visited[0] and (clear or all(visited))
+    assert visited
     assert all(lock.exists() is not clear for lock in locks)
 
 

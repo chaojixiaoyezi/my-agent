@@ -1206,7 +1206,7 @@ def _private_json_lock(path: Path, *, blocking: bool = True):
 
 # HTTP 内外层阻塞锁共享绝对截止。出错时沿既有 receipt/恢复账本收尾。
 @contextmanager
-def _locked_json_path(path: Path, *, blocking: bool = True, category=None):
+def _locked_json_path(path: Path, *, blocking: bool = True, category=None, transition=None):
     from ..concurrency.lock_order import category_for_path, check_order, ordered_lock
 
     if _kept_files().owns_gateway_write(path):
@@ -1261,8 +1261,20 @@ def _locked_json_path(path: Path, *, blocking: bool = True, category=None):
         return
     level = category_for_path(path, category)
     with ordered_lock(level, handle.lock):
-        with _locked_file_path(path, level), _held_gateway_lock():
+        with _locked_file_path(path, level, transition), _held_gateway_lock():
             yield
+
+
+class FileTransition:
+    """手里这一次文件事务锁。这件事彻底办完了就调用 finished()：松锁的同时把锁文件一并删掉，不留给清扫。"""
+
+    __slots__ = ("over",)
+
+    def __init__(self) -> None:
+        self.over = False
+
+    def finished(self) -> None:
+        self.over = True
 
 
 # LLM: 默认仍原阻塞/序列化/锁序；C可显式非阻塞复用原try锁，争用必须报错而不跳过半边提交。
@@ -1275,8 +1287,9 @@ def locked_file_transition(path: Path, *, blocking: bool = True, category=None):
     order a task-link transition and its guidance ledger together, so they share a
     dedicated lock path through this small public boundary.
     """
-    with _locked_json_path(path, blocking=blocking, category=category):
-        yield
+    transition = FileTransition()
+    with _locked_json_path(path, blocking=blocking, category=category, transition=transition):
+        yield transition
 
 
 @contextmanager
@@ -1702,6 +1715,17 @@ def gateway_turn_input_refs_absent(paths: GatewayPaths, request_id: str) -> bool
         os.close(descriptor)
 
 
+# LLM: 只在自己拿着这把锁时删：在等这把锁的人拿到后都要核对"路径上还是不是它"，对不上就重新打开，所以删了也不会有两个人同时进来。
+#   删不掉就留着，由锁清扫线程照常清。
+# 函数用途: 删掉手里这把已经没用的锁文件。
+def _unlink_held_lock(lock_path: Path, handle) -> None:
+    try:
+        if _descriptor_matches_lock_path(handle.fileno(), lock_path):
+            os.unlink(lock_path)
+    except OSError:  # keep: a lock file left behind is swept later; the finished work stands
+        return
+
+
 def _unlink_retired_turn_sidecar(path, handle) -> None:
     turn = _TURN_LOCK.get()
     if (turn is None or turn.transition != path or not turn.retired_pending or turn.owner_thread != threading.get_ident()
@@ -1802,7 +1826,7 @@ _LOCK_IDENTITY_RETRY_COUNT = 5
 # LLM: 锁与数据文件同口径私有（0600/0700）；缺失目录经 no-follow 原语按 0700 建、已存在一律不动（lkp/pdp）；保留 blocking=False 非阻塞语义。
 # 函数用途: 在 <path>.lock 上取排他锁，包裹调用方的临界区。
 @contextmanager
-def _locked_file_path(path: Path, level=None):
+def _locked_file_path(path: Path, level=None, transition: FileTransition | None = None):
     from ..concurrency.lock_order import category_for_path, lock_wait_start, record_lock_timing
 
     if level is None:
@@ -1818,7 +1842,10 @@ def _locked_file_path(path: Path, level=None):
         try:
             if handle is not None:
                 try:
-                    _unlink_retired_turn_sidecar(path, handle)
+                    if transition is not None and transition.over:
+                        _unlink_held_lock(path.with_name(path.name + ".lock"), handle)
+                    else:
+                        _unlink_retired_turn_sidecar(path, handle)
                 finally:
                     _release_transition_file_handle(handle, True)
         finally:

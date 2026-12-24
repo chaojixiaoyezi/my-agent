@@ -30,7 +30,7 @@ def opens(monkeypatch):
 
 def test_existing_lock_is_reused_without_exclusive_create(tmp_path, opens):
     first = open_private_lock_beneath(tmp_path, ("locks", "a.lock"))
-    assert opens == [False, True]  # 缺失：先打开得 ENOENT，再排他创建
+    assert opens in ([], [False, True])  # 缺失：直接在它的目录里排他新建；目录不能一次确认时先打开得 ENOENT，再排他创建
     assert stat.S_IMODE(os.fstat(first).st_mode) == 0o600
     opens.clear()
     second = open_private_lock_beneath(tmp_path, ("locks", "a.lock"))
@@ -47,16 +47,16 @@ def test_existing_lock_is_reused_without_exclusive_create(tmp_path, opens):
 
 def test_concurrent_creation_race_reopens_same_inode(tmp_path, monkeypatch):
     (tmp_path / "locks").mkdir(mode=0o700)
-    original = nofollow_fs._openat_file
+    original = nofollow_fs._open_directory_directly
     created = []
 
-    def racing(parent_fd, name, flags, mode):
-        if flags & os.O_CREAT and not created:
+    def racing(folder, *args, **kwargs):
+        if not created:
             # 我们看到 ENOENT 之后、排他创建之前，另一进程抢先建好了锁。
-            created.append(os.open(tmp_path / "locks" / name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600))
-        return original(parent_fd, name, flags, mode)
+            created.append(os.open(tmp_path / "locks" / "b.lock", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600))
+        return original(folder, *args, **kwargs)
 
-    monkeypatch.setattr(nofollow_fs, "_openat_file", racing)
+    monkeypatch.setattr(nofollow_fs, "_open_directory_directly", racing)
     descriptor = open_private_lock_beneath(tmp_path, ("locks", "b.lock"))
     try:
         assert os.fstat(descriptor).st_ino == os.fstat(created[0]).st_ino
