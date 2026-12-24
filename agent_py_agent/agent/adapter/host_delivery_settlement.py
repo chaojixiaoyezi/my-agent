@@ -274,7 +274,7 @@ def _settle_one_kept(io, root, kept_target, name, now, deadline, expected=None, 
             return False
         if time.monotonic() >= deadline:
             raise TimeoutError('host delivery settlement page budget expired')
-        with kept_files.transaction(db_root, scope=scope, durable=True) as conn:
+        with kept_files.transaction(db_root, scope=scope, durable=True, wait_ms=0) as conn:
             entry = conn.execute(
                 'SELECT stable_id, watch_kind FROM ch_delivery_pending WHERE key = ?',
                 (pending_path.stem,),
@@ -618,11 +618,13 @@ def _decode_kept_shared_cursor(raw_cookie):
     return raw_cookie, payload['host_settle_v1']
 
 
-def _publish_kept_shared_cursor(db_root, scope, previous, cursor):
+def _publish_kept_shared_cursor(db_root, scope, previous, cursor, deadline):
     from ..user_space import kept_files
 
     encoded = json.dumps({'host_settle_v1': cursor}, separators=(',', ':'))
-    with kept_files.transaction(db_root, scope=scope, durable=False) as conn:
+    if time.monotonic() >= deadline:
+        return None
+    with kept_files.transaction(db_root, scope=scope, durable=False, wait_ms=0) as conn:
         if previous == '':
             cur = conn.execute("SELECT value FROM ch_delivery_meta WHERE key = 'host_settle_cursor'").fetchone()
             if cur is None:
@@ -695,11 +697,11 @@ def advance_shared(io, store, now):
             return
         if not cursor:
             cursor = {'phase': 'pending'}
-            old = _publish_kept_shared_cursor(db_root, scope, old, cursor)
+            old = _publish_kept_shared_cursor(db_root, scope, old, cursor, deadline)
             if old is None:
                 return
         new = advance_page(io, store.root, cursor, now, deadline=deadline)['cursor']
-        if new != cursor and _publish_kept_shared_cursor(db_root, scope, old, new) is None:
+        if new != cursor and _publish_kept_shared_cursor(db_root, scope, old, new, deadline) is None:
             return
         store._host_settle_due = new.get('next_audit_at', 0)
         return

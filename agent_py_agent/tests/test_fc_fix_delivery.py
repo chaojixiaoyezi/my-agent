@@ -92,3 +92,17 @@ def test_new_ordinary_pending_before_cursor_is_visited_in_same_round(tmp_path, m
         second = page(first["cursor"])
         assert second["cursor"]["phase"] == "pending"
         assert second["cursor"]["scan"]["after_key"] == store._pending_path(low.stable_id).name
+
+def test_normal_census_checkpoint_requests_a_nonblocking_write(tmp_path, monkeypatch):
+    store = GatewayReplyDeliveryStore(tmp_path / "channel-delivery")
+    with kept_files.writable_process_scope():
+        store._kept_target()
+        waits = []
+        begin = kept_files._begin_write
+        def observed(conn, path, wait_ms):
+            waits.append(wait_ms)
+            return begin(conn, path, wait_ms)
+        monkeypatch.setattr(kept_files, "_begin_write", observed)
+        saved = settlement._publish_kept_shared_cursor(tmp_path, "gateway", "", {"phase": "pending"},
+                                                      settlement.time.monotonic() + 5)
+        assert saved and waits == [0]

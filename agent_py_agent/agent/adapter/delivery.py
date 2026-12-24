@@ -3295,7 +3295,7 @@ def _maintain_kept_spool_receipt(
             if sent_at > cutoff:
                 return "young", 0, 0.0
             # LLM: 另一个进程（加急结果、补发）可能刚改过这张回执；删除和重核必须在同一个事务里。
-            with kept_files.transaction(db_root, scope=scope, durable=False):
+            with kept_files.transaction(db_root, scope=scope, durable=False, wait_ms=0):
                 if kept_files.stat(path).revision != cur.revision:
                     return "identity_changed", 0, 0.0
                 if kept_files.exists(pending):
