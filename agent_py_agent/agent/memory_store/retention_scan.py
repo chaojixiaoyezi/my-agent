@@ -1450,10 +1450,21 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             stamp = (0, st.revision, stat.S_IFREG, st.st_size, 0, 0)
             if bind_stamp is not None:
                 bind_stamp(stamp)
-            self.budget.charge(size=len(raw))
-            self._remember_file_position(path, verifying, stamp, len(raw), complete=True)
-            yield raw
+            offset = 0
+            total = len(raw)
+            while offset < total:
+                window = min(total - offset, self.budget.max_bytes - self.budget.size,
+                             reference_pins._MAX_PIN_SOURCE_DIGEST_BYTES)
+                if window <= 0:
+                    yield b""
+                    continue
+                block = raw[offset:offset + window]
+                self.budget.charge(size=len(block))
+                offset += len(block)
+                self._remember_file_position(path, verifying, stamp, offset)
+                yield block
             self._remember(path, stamp, hashlib.sha256(raw).digest())
+            self._remember_file_position(path, verifying, stamp, offset, complete=True)
             if verifying:
                 self._remember_scope(path, "settled")
             return
