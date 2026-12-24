@@ -26,7 +26,14 @@ from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import private_projection_connection
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+
+
+@pytest.fixture(autouse=True)
+def _legacy_file_mode():
+    with kept_files.writable_process_scope(False):
+        yield
 
 # 线程交错等待上限（秒）：只作防挂死的兜底，正常路径靠事件推进。
 _INTERLEAVE_WAIT_SECONDS = 20.0

@@ -18,6 +18,7 @@ from agent_py_agent.agent.gateway_parts import recovery_pending_index as recover
 from agent_py_agent.agent.gateway_parts.input_delivery_service import (
     reconcile_gateway_input_receipts,
 )
+from agent_py_agent.agent.user_space import kept_files
 
 
 def test_recovery_read_cold_root_and_writer_gate(tmp_path):
@@ -73,34 +74,35 @@ def test_recovery_read_retains_unavailable_rollback_state_without_writes(tmp_pat
 
 
 def test_off_lock_observation_cannot_overwrite_new_registration(tmp_path, monkeypatch):
-    index = recovery.RecoveryPendingIndex(tmp_path)
-    canonical = tmp_path / "input_receipts" / "original.json"
-    canonical.parent.mkdir()
-    canonical.write_text("{}", encoding="utf-8")
-    version = index.begin("receipt", canonical.stem)
-    entered, release = Event(), Event()
-    original = recovery.projection_file_stamp
+    with kept_files.writable_process_scope(False):
+        index = recovery.RecoveryPendingIndex(tmp_path)
+        canonical = tmp_path / "input_receipts" / "original.json"
+        canonical.parent.mkdir()
+        canonical.write_text("{}", encoding="utf-8")
+        version = index.begin("receipt", canonical.stem)
+        entered, release = Event(), Event()
+        original = recovery.projection_file_stamp
 
-    def stall(path: Path):
-        value = original(path)
-        if path == canonical:
-            entered.set()
-            assert release.wait(5)
-        return value
+        def stall(path: Path):
+            value = original(path)
+            if path == canonical:
+                entered.set()
+                assert release.wait(5)
+            return value
 
-    monkeypatch.setattr(recovery, "projection_file_stamp", stall)
-    with ThreadPoolExecutor(2) as pool:
-        refresh = pool.submit(index.refresh, "receipt", canonical.parent)
-        try:
-            assert entered.wait(5)
-            newer = pool.submit(index.begin, "receipt", canonical.stem).result(timeout=1)
-            assert newer > version
-            assert pool.submit(index.page, "receipt").result(timeout=1) == ((canonical.stem, newer),)
-        finally:
-            release.set()
-        assert refresh.result(timeout=5) == ()
-    assert not index.acknowledge("receipt", canonical.stem, version, original(canonical))
-    assert index.page("receipt") == ((canonical.stem, newer),)
+        monkeypatch.setattr(recovery, "projection_file_stamp", stall)
+        with ThreadPoolExecutor(2) as pool:
+            refresh = pool.submit(index.refresh, "receipt", canonical.parent)
+            try:
+                assert entered.wait(5)
+                newer = pool.submit(index.begin, "receipt", canonical.stem).result(timeout=1)
+                assert newer > version
+                assert pool.submit(index.page, "receipt").result(timeout=1) == ((canonical.stem, newer),)
+            finally:
+                release.set()
+            assert refresh.result(timeout=5) == ()
+        assert not index.acknowledge("receipt", canonical.stem, version, original(canonical))
+        assert index.page("receipt") == ((canonical.stem, newer),)
 
 
 def _http(server, method, path, body=None):
@@ -121,8 +123,9 @@ def test_status_and_notices_read_published_files_during_writer_gates(gateway, mo
     thread = bind(agent, "wire-reader")
     row = append(agent, thread, "提交后仍可读取")
     message = agent.conversation_store.storage.message_path(thread)
-    index = recovery.RecoveryPendingIndex(server.paths.root)
-    index.begin("receipt", "held")
+    with kept_files.writable_process_scope(False):
+        index = recovery.RecoveryPendingIndex(server.paths.root / "legacy_recovery")
+        index.begin("receipt", "held")
     audit = _ReadAudit(monkeypatch, agent.home_paths.root)
     with locked_json_path(message), locked_json_path(index.path), audit.observe():
         status, state = _http(server, "GET", "/status")
@@ -133,7 +136,8 @@ def test_status_and_notices_read_published_files_during_writer_gates(gateway, mo
         assert status == 200 and notice["snapshot_ok"]
         assert notice["binding_state"] == "confirmed"
         assert [item["message_id"] for item in notice["notices"]] == [row.message_id]
-        assert index.page("receipt")[0][0] == "held"
+        with kept_files.writable_process_scope(False):
+            assert index.page("receipt")[0][0] == "held"
 
 
 def test_notices_keep_the_idle_upgrade_generation_while_mutating_control_revokes_it(gateway):
@@ -469,28 +473,29 @@ def test_cold_receipt_reconcile_can_overlap_terminal_projection_birth(tmp_path):
     from agent_py_agent.agent.gateway_parts import input_delivery_service as delivery
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 
-    paths = gateway_paths_from_root(tmp_path)
-    index = recovery.RecoveryPendingIndex(paths.root)
-    with ThreadPoolExecutor(1) as pool, recovery.private_projection_connection(index.path) as db:
-        assert index.path.is_file()
-        assert db.execute("PRAGMA user_version").fetchone() == (0,)
-        assert not (paths.root / "input_receipts").exists()
-        summary = pool.submit(reconcile_gateway_input_receipts, paths, object()).result(timeout=5)
-        delivery.raise_if_input_reconcile_unsettled(summary)
-        assert summary["checked"] == summary["quarantined"] == summary["deferred_busy"] == 0
-        assert not summary["yielded"]
-        assert db.execute("PRAGMA user_version").fetchone() == (0,)
+    with kept_files.writable_process_scope(False):
+        paths = gateway_paths_from_root(tmp_path)
+        index = recovery.RecoveryPendingIndex(paths.root)
+        with ThreadPoolExecutor(1) as pool, recovery.private_projection_connection(index.path) as db:
+            assert index.path.is_file()
+            assert db.execute("PRAGMA user_version").fetchone() == (0,)
+            assert not (paths.root / "input_receipts").exists()
+            summary = pool.submit(reconcile_gateway_input_receipts, paths, object()).result(timeout=5)
+            delivery.raise_if_input_reconcile_unsettled(summary)
+            assert summary["checked"] == summary["quarantined"] == summary["deferred_busy"] == 0
+            assert not summary["yielded"]
+            assert db.execute("PRAGMA user_version").fetchone() == (0,)
 
-    terminal = index.begin("terminal", "first-terminal")
-    assert index.page("terminal") == (("first-terminal", terminal),)
-    receipt_dir = paths.root / "input_receipts"
-    receipt_dir.mkdir()
-    receipt = receipt_dir / "bad-receipt.json"
-    receipt.write_text("{}", encoding="utf-8")
-    index.refresh("receipt", receipt_dir)
-    ((key, version),) = index.page("receipt")
-    assert index.quarantine("receipt", key, version, recovery.projection_file_stamp(receipt))
-    settled = reconcile_gateway_input_receipts(paths, object())
-    delivery.raise_if_input_reconcile_unsettled(settled)
-    assert settled["quarantined"] == 1
-    assert index.quarantined_page("receipt") == ((key, version),)
+        terminal = index.begin("terminal", "first-terminal")
+        assert index.page("terminal") == (("first-terminal", terminal),)
+        receipt_dir = paths.root / "input_receipts"
+        receipt_dir.mkdir()
+        receipt = receipt_dir / "bad-receipt.json"
+        receipt.write_text("{}", encoding="utf-8")
+        index.refresh("receipt", receipt_dir)
+        ((key, version),) = index.page("receipt")
+        assert index.quarantine("receipt", key, version, recovery.projection_file_stamp(receipt))
+        settled = reconcile_gateway_input_receipts(paths, object())
+        delivery.raise_if_input_reconcile_unsettled(settled)
+        assert settled["quarantined"] == 1
+        assert index.quarantined_page("receipt") == ((key, version),)

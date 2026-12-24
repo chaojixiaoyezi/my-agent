@@ -15,6 +15,7 @@ from agent_py_agent.agent.gateway_parts.durable_commit import terminal_confirmat
 from agent_py_agent.agent.gateway_parts.io import write_gateway_request, write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.cli import gateway_loops as loops
 from agent_py_agent.cli.gateway_loop_backoff import LoopErrorBackoff
@@ -22,12 +23,15 @@ from agent_py_agent.cli.gateway_loop_backoff import LoopErrorBackoff
 
 @pytest.fixture
 def dispatcher(tmp_path):
-    worker = object.__new__(loops._RequestDispatcher)
-    worker.paths = gateway_paths_from_root(tmp_path / "gateway", inbox_policy=inbox.GatewayInboxPolicy(1, 1, 0, 0))
-    queue_service.ensure_gateway_folders(worker.paths)
-    worker.bootstrap_agent = SimpleNamespace(config=SimpleNamespace())
-    worker._reconcile_backoff = LoopErrorBackoff()
-    return worker
+    with kept_files.writable_process_scope(False):
+        worker = object.__new__(loops._RequestDispatcher)
+        worker.paths = gateway_paths_from_root(
+            tmp_path / "gateway", inbox_policy=inbox.GatewayInboxPolicy(1, 1, 0, 0),
+        )
+        queue_service.ensure_gateway_folders(worker.paths)
+        worker.bootstrap_agent = SimpleNamespace(config=SimpleNamespace())
+        worker._reconcile_backoff = LoopErrorBackoff()
+        yield worker
 
 
 def _request(owner):

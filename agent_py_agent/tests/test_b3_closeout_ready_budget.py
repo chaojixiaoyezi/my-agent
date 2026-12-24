@@ -16,7 +16,14 @@ from agent_py_agent.agent.backends import provider_backoff
 from agent_py_agent.agent.common.json_io import locked_json_path
 from agent_py_agent.agent.gateway_parts import request_ready_index as ready
 from agent_py_agent.agent.io.sqlite_pool import discard_budgeted_writer
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.test_takeover_l03_request_ready_index import _paths, _payload, _write
+
+
+@pytest.fixture(autouse=True)
+def _legacy_file_mode():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 def _ready_clock(tick):
@@ -546,8 +553,10 @@ import sys
 import time
 from pathlib import Path
 from agent_py_agent.agent.gateway_parts.request_ready_index import reconcile_ready_slice
-for _ in range(12):
-    reconcile_ready_slice(Path(sys.argv[1]), deadline=time.monotonic() + 0.025)
+from agent_py_agent.agent.user_space import kept_files
+with kept_files.writable_process_scope(False):
+    for _ in range(12):
+        reconcile_ready_slice(Path(sys.argv[1]), deadline=time.monotonic() + 0.025)
 """, str(paths.inbox)], check=True, timeout=60)
     resumed, = _sql(db, "SELECT after_name FROM ready_backoff_migration")
     assert resumed > before

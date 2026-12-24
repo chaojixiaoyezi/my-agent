@@ -795,12 +795,29 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
         yield
         return
     if kept_files.active_ref(path) is not None:
+        observe_readiness = after_ready is not None and payload is not None and path.parent.name == "pending"
+        previous_due = None
+        if observe_readiness:
+            existing = kept_files.read_with_stat(path)
+            if existing is not None:
+                try:
+                    prev_payload = json.loads(existing[0])
+                except (ValueError, UnicodeDecodeError):  # keep: malformed previous payload treated as not ready
+                    prev_payload = None
+                if isinstance(prev_payload, dict):
+                    prev_terminal = kept_files.exists(path.parent.parent / "terminal" / path.name)
+                    previous_due, _, _ = _ready_due(prev_payload, "kept", terminal=prev_terminal)
         yield
-        if after_ready is not None and payload is not None and path.parent.name == "pending":
-            from .request_event_hub import notify_dispatch_ready
+        if observe_readiness:
+            now = time.time()
+            terminal_present = kept_files.exists(path.parent.parent / "terminal" / path.name)
+            published_due, _, _ = _ready_due(payload, "kept", terminal=terminal_present)
+            previously_ready = previous_due is not None and previous_due <= now
+            if not previously_ready and published_due <= now:
+                from .request_event_hub import notify_dispatch_ready
 
-            root = path.parents[2]
-            after_ready(kept_files.after_commit, root, lambda: notify_dispatch_ready(root))
+                root = path.parents[2]
+                after_ready(kept_files.after_commit, root, lambda: notify_dispatch_ready(root))
         return
     terminal = path.parent.name == "terminal"
     if terminal:

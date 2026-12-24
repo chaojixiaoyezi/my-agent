@@ -27,6 +27,7 @@ from agent_py_agent.agent.gateway_parts.io import gateway_queue_stats, write_gat
 from agent_py_agent.agent.gateway_parts.loop_health import GatewayLoopHealth, loop_health
 from agent_py_agent.agent.gateway_parts.paths import GatewayPaths
 from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.cli import gateway_loops
 from agent_py_agent.cli.gateway_loop_backoff import LoopErrorBackoff
 from agent_py_agent.tests._gateway_status_sampling import sample_status_once
@@ -624,105 +625,107 @@ def test_native_ready_claim_overlaps_held_legacy_writer_and_wakes_on_repair(tmp_
     from agent_py_agent.agent.gateway_parts import request_ready_index
     from agent_py_agent.agent.gateway_parts.io import gateway_turn_transition, read_json_file
 
-    paths = _paths(tmp_path)
-    ensure_gateway_folders(paths)
-    _enqueue(paths, "already-published", "native", published=True)
-    _enqueue(paths, "legacy-unindexed", "legacy")
-    claims: list[str] = []
-    dispatcher = _stub_dispatcher(paths, claims, threading.Event())
-    for step in ("_closing_lane_step", "_retention_lane_step", "_recovery_lane_step",
-                 "_projection_lane_step", "_reconcile_lane_step", "_history_repair_lane_step"):
-        monkeypatch.setattr(dispatcher, step, lambda: 600.0)
-    lanes = dispatcher.maintenance_lanes = gateway_loops._DispatcherMaintenanceLanes(dispatcher)
-    entered, release, claim_done = threading.Event(), threading.Event(), threading.Event()
-    start_claim = threading.Event()
-    directory_page = request_ready_index.directory_page
+    with kept_files.writable_process_scope(False):
+        paths = _paths(tmp_path)
+        ensure_gateway_folders(paths)
+        _enqueue(paths, "already-published", "native", published=True)
+        _enqueue(paths, "legacy-unindexed", "legacy")
+        claims: list[str] = []
+        dispatcher = _stub_dispatcher(paths, claims, threading.Event())
+        for step in ("_closing_lane_step", "_retention_lane_step", "_recovery_lane_step",
+                     "_projection_lane_step", "_reconcile_lane_step", "_history_repair_lane_step"):
+            monkeypatch.setattr(dispatcher, step, lambda: 600.0)
+        lanes = dispatcher.maintenance_lanes = gateway_loops._DispatcherMaintenanceLanes(dispatcher)
+        entered, release, claim_done = threading.Event(), threading.Event(), threading.Event()
+        start_claim = threading.Event()
+        directory_page = request_ready_index.directory_page
 
-    def hold_legacy_page(directory, cookie, *, limit):
-        # 前台的有界原件补核也读目录页，屏障只停后台发布者。
-        if threading.current_thread().name == "gateway-lane-ready-index":
-            entered.set()
-            assert release.wait(10)
-        return directory_page(directory, cookie, limit=limit)
+        def hold_legacy_page(directory, cookie, *, limit):
+            # 前台的有界原件补核也读目录页，屏障只停后台发布者。
+            if threading.current_thread().name == "gateway-lane-ready-index":
+                entered.set()
+                assert release.wait(10)
+            return directory_page(directory, cookie, limit=limit)
 
-    monkeypatch.setattr(request_ready_index, "directory_page", hold_legacy_page)
+        monkeypatch.setattr(request_ready_index, "directory_page", hold_legacy_page)
 
-    def claim_published():
-        assert start_claim.wait(10)
-        dispatcher.tick()
-        claim_done.set()
-
-    consumer = threading.Thread(target=claim_published, name="test-ready-consumer", daemon=True)
-    lanes.start()
-    try:
-        assert entered.wait(5)
-        consumer.start()
-        # 允许前台发现旧请求，同时用真实单请求锁让它在后台发布前留在 inbox。
-        with gateway_turn_transition(paths, "legacy-unindexed"):
-            start_claim.set()
-            assert claim_done.wait(5), "持有后台旧目录页的线程不能阻塞已发布请求的领取"
-        assert claims == ["already-published"]
-        assert (paths.processing / "already-published.json").exists()
-        assert read_json_file(paths.inbox / "legacy-unindexed.json")["id"] == "legacy-unindexed"
-        release.set()
-
-        assert dispatcher._scan_gate._ready_index_changed.wait(5), "旧入口发布后应唤醒派发"
-
-        def legacy_is_published():
-            try:
-                page = request_ready_index.select_ready_requests(paths.inbox)
-            except BlockingIOError:
-                return False
-            return any(path.name == "legacy-unindexed.json" for path, _ in page.candidates)
-
-        _wait_until(legacy_is_published, "旧请求已进入后台就绪索引")
-
-        def advance_legacy():
+        def claim_published():
+            assert start_claim.wait(10)
             dispatcher.tick()
-            return "legacy-unindexed" in claims
+            claim_done.set()
 
-        _wait_until(advance_legacy, "旧目录页发表后唤醒派发")
-        assert claims == ["already-published", "legacy-unindexed"]
-    finally:
-        release.set()
-        start_claim.set()
-        if consumer.ident is not None:
-            consumer.join(5)
-        lanes.stop(5)
-    assert not any(thread.is_alive() for thread in lanes._threads)
-    assert not dispatcher._scan_gate.ready_reconcile_in_background
-    assert dispatcher._scan_gate.note_ready_stale is None
+        consumer = threading.Thread(target=claim_published, name="test-ready-consumer", daemon=True)
+        lanes.start()
+        try:
+            assert entered.wait(5)
+            consumer.start()
+            # 允许前台发现旧请求，同时用真实单请求锁让它在后台发布前留在 inbox。
+            with gateway_turn_transition(paths, "legacy-unindexed"):
+                start_claim.set()
+                assert claim_done.wait(5), "持有后台旧目录页的线程不能阻塞已发布请求的领取"
+            assert claims == ["already-published"]
+            assert (paths.processing / "already-published.json").exists()
+            assert read_json_file(paths.inbox / "legacy-unindexed.json")["id"] == "legacy-unindexed"
+            release.set()
+
+            assert dispatcher._scan_gate._ready_index_changed.wait(5), "旧入口发布后应唤醒派发"
+
+            def legacy_is_published():
+                try:
+                    page = request_ready_index.select_ready_requests(paths.inbox)
+                except BlockingIOError:
+                    return False
+                return any(path.name == "legacy-unindexed.json" for path, _ in page.candidates)
+
+            _wait_until(legacy_is_published, "旧请求已进入后台就绪索引")
+
+            def advance_legacy():
+                dispatcher.tick()
+                return "legacy-unindexed" in claims
+
+            _wait_until(advance_legacy, "旧目录页发表后唤醒派发")
+            assert claims == ["already-published", "legacy-unindexed"]
+        finally:
+            release.set()
+            start_claim.set()
+            if consumer.ident is not None:
+                consumer.join(5)
+            lanes.stop(5)
+        assert not any(thread.is_alive() for thread in lanes._threads)
+        assert not dispatcher._scan_gate.ready_reconcile_in_background
+        assert dispatcher._scan_gate.note_ready_stale is None
 
 
 def test_background_ready_writer_recovers_dirty_and_preserves_legacy_not_before(tmp_path, monkeypatch, fresh_admission):
     from agent_py_agent.agent.gateway_parts import request_ready_index
     from agent_py_agent.agent.gateway_parts.io import read_json_file
 
-    paths = _paths(tmp_path)
-    ensure_gateway_folders(paths)
-    _enqueue(paths, "dirty", "former", published=True)
-    dirty = paths.inbox / "dirty.json"
-    replacement = {**read_json_file(dirty), "goal": "survives the failed publisher"}
-    # 模拟写前标记已耐久、原文件已替换、进程在确认投影前退出。
-    with pytest.raises(RuntimeError, match="publisher exited"):
-        with request_ready_index.pending_ready_change(dirty, replacement):
-            dirty.write_text(json.dumps(replacement))
-            raise RuntimeError("publisher exited")
-    due = time.time() + 600
-    later = {"id": "later", "kind": "ask", "goal": "legacy", "user_id": "future", "not_before_at": due}
-    (paths.inbox / "later.json").write_text(json.dumps(later))
-    dispatcher = _stub_dispatcher(paths, [], threading.Event())
-    dispatcher._scan_gate.ready_reconcile_in_background = True
-    for _ in range(35):
-        dispatcher._ready_index_lane_step(())
+    with kept_files.writable_process_scope(False):
+        paths = _paths(tmp_path)
+        ensure_gateway_folders(paths)
+        _enqueue(paths, "dirty", "former", published=True)
+        dirty = paths.inbox / "dirty.json"
+        replacement = {**read_json_file(dirty), "goal": "survives the failed publisher"}
+        # 模拟写前标记已耐久、原文件已替换、进程在确认投影前退出。
+        with pytest.raises(RuntimeError, match="publisher exited"):
+            with request_ready_index.pending_ready_change(dirty, replacement):
+                dirty.write_text(json.dumps(replacement))
+                raise RuntimeError("publisher exited")
+        due = time.time() + 600
+        later = {"id": "later", "kind": "ask", "goal": "legacy", "user_id": "future", "not_before_at": due}
+        (paths.inbox / "later.json").write_text(json.dumps(later))
+        dispatcher = _stub_dispatcher(paths, [], threading.Event())
+        dispatcher._scan_gate.ready_reconcile_in_background = True
+        for _ in range(35):
+            dispatcher._ready_index_lane_step(())
+            candidate = request_ready_index.select_ready_requests(paths.inbox, now=due + 1)
+            if (any(path.name == "later.json" for path, _ in candidate.candidates)
+                    and read_json_file(paths.inbox / "later.json").get("admission_wait_reason") == "retry_backoff"):
+                break
+        assert request_ready_index.select_ready_requests(paths.inbox).candidates == ((dirty, replacement),)
         candidate = request_ready_index.select_ready_requests(paths.inbox, now=due + 1)
-        if (any(path.name == "later.json" for path, _ in candidate.candidates)
-                and read_json_file(paths.inbox / "later.json").get("admission_wait_reason") == "retry_backoff"):
-            break
-    assert request_ready_index.select_ready_requests(paths.inbox).candidates == ((dirty, replacement),)
-    candidate = request_ready_index.select_ready_requests(paths.inbox, now=due + 1)
-    assert any(path.name == "later.json" and payload["not_before_at"] == due for path, payload in candidate.candidates)
-    assert read_json_file(paths.inbox / "later.json")["admission_wait_reason"] == "retry_backoff"
+        assert any(path.name == "later.json" and payload["not_before_at"] == due for path, payload in candidate.candidates)
+        assert read_json_file(paths.inbox / "later.json")["admission_wait_reason"] == "retry_backoff"
 
 
 def test_ready_index_errors_do_not_replace_foreground_dispatch_health(tmp_path, monkeypatch, fresh_admission):
@@ -808,99 +811,100 @@ def test_dispatch_wakes_for_durable_native_publication_and_legacy_repair(
     )
     from agent_py_agent.agent.settings import AgentConfig
 
-    paths = _paths(tmp_path)
-    another = _paths(tmp_path / "different-root")
-    ensure_gateway_folders(paths)
-    ensure_gateway_folders(another)
-    hub = hub_from_config(AgentConfig(gateway_event_hub_ring_events=ring_events))
-    claims: list[str] = []
-    notifications = []
-    waiting = threading.Event()
-    fallback_released = threading.Event()
+    with kept_files.writable_process_scope(False):
+        paths = _paths(tmp_path)
+        another = _paths(tmp_path / "different-root")
+        ensure_gateway_folders(paths)
+        ensure_gateway_folders(another)
+        hub = hub_from_config(AgentConfig(gateway_event_hub_ring_events=ring_events))
+        claims: list[str] = []
+        notifications = []
+        waiting = threading.Event()
+        fallback_released = threading.Event()
 
-    class ControlledStop(threading.Event):
-        wake = None
+        class ControlledStop(threading.Event):
+            wake = None
 
-        def subscribe_dispatch_stop(self, wake):
-            signal = wake.__self__
-            original_wait = signal.wait
+            def subscribe_dispatch_stop(self, wake):
+                signal = wake.__self__
+                original_wait = signal.wait
 
-            def hold_fallback(_original_timeout):
-                if original_wait(0):
-                    return True  # 已到达的唤醒照常立即消费；只有无待处理唤醒、真正停下时才算在等兜底。
+                def hold_fallback(_original_timeout):
+                    if original_wait(0):
+                        return True  # 已到达的唤醒照常立即消费；只有无待处理唤醒、真正停下时才算在等兜底。
+                    waiting.set()
+                    signalled = original_wait(10)
+                    if not signalled:
+                        fallback_released.set()
+                    return signalled
+
+                monkeypatch.setattr(signal, "wait", hold_fallback)
+                self.wake = wake
+                return lambda: None
+
+            def set(self):
+                super().set()
+                if self.wake is not None:
+                    self.wake()
+
+        if hub is not None:
+            bind_hub(paths, hub)
+            original_wait = SignalView.wait
+
+            def hold_ring_fallback(signal, _original_timeout, stop):
+                if original_wait(signal, 0, stop):
+                    return True  # 环里留下的领取等事件先消费掉，派发器真正停下后才通知测试。
                 waiting.set()
-                signalled = original_wait(10)
-                if not signalled:
+                signalled = original_wait(signal, 10, stop)
+                if not signalled and not stop.is_set():
                     fallback_released.set()
                 return signalled
 
-            monkeypatch.setattr(signal, "wait", hold_fallback)
-            self.wake = wake
-            return lambda: None
+            monkeypatch.setattr(SignalView, "wait", hold_ring_fallback)
 
-        def set(self):
-            super().set()
-            if self.wake is not None:
-                self.wake()
+        stop = ControlledStop()
+        dispatcher = _stub_dispatcher(paths, claims, stop)
+        dispatcher._scan_gate.ready_reconcile_in_background = True
 
-    if hub is not None:
-        bind_hub(paths, hub)
-        original_wait = SignalView.wait
+        def record_claim(claim, *_):
+            claims.append(claim.request_id)
 
-        def hold_ring_fallback(signal, _original_timeout, stop):
-            if original_wait(signal, 0, stop):
-                return True  # 环里留下的领取等事件先消费掉，派发器真正停下后才通知测试。
-            waiting.set()
-            signalled = original_wait(signal, 10, stop)
-            if not signalled and not stop.is_set():
-                fallback_released.set()
-            return signalled
+        dispatcher._submit = record_claim
+        unregister = subscribe_dispatch_ready(paths, lambda: notifications.append("ready"))
+        worker = threading.Thread(target=gateway_loops._run_request_dispatch, args=(dispatcher, stop), daemon=True)
+        worker.start()
+        try:
+            assert waiting.wait(5)
+            _enqueue(another, "other-root", "native", published=True)
+            assert not claims and not notifications
+            waiting.clear()
+            _enqueue(paths, "native", "native", published=True)
+            _wait_until(lambda: claims == ["native"], "原生发布主动唤醒并领取")
+            assert waiting.wait(5)
+            assert notifications == ["ready"]  # 原领取移动不回发通知。
+            assert (paths.processing / "native.json").exists()
+            assert not fallback_released.is_set()
 
-        monkeypatch.setattr(SignalView, "wait", hold_ring_fallback)
-
-    stop = ControlledStop()
-    dispatcher = _stub_dispatcher(paths, claims, stop)
-    dispatcher._scan_gate.ready_reconcile_in_background = True
-
-    def record_claim(claim, *_):
-        claims.append(claim.request_id)
-
-    dispatcher._submit = record_claim
-    unregister = subscribe_dispatch_ready(paths, lambda: notifications.append("ready"))
-    worker = threading.Thread(target=gateway_loops._run_request_dispatch, args=(dispatcher, stop), daemon=True)
-    worker.start()
-    try:
-        assert waiting.wait(5)
-        _enqueue(another, "other-root", "native", published=True)
-        assert not claims and not notifications
-        waiting.clear()
-        _enqueue(paths, "native", "native", published=True)
-        _wait_until(lambda: claims == ["native"], "原生发布主动唤醒并领取")
-        assert waiting.wait(5)
-        assert notifications == ["ready"]  # 原领取移动不回发通知。
-        assert (paths.processing / "native.json").exists()
-        assert not fallback_released.is_set()
-
-        _enqueue(paths, "legacy", "legacy")
-        assert claims == ["native"]
-        # 车道一片只有 75 ms：负载下可在提交后、通知前用完（名字留作重试提示），生产车道按节拍续跑；测试同样续跑到发出提示。
-        deadline = time.monotonic() + 5
-        dispatcher._ready_index_lane_step(())
-        while len(notifications) < 2:
-            assert time.monotonic() < deadline, "等待旧文件补发发出就绪提示超时"
-            time.sleep(0.01)
+            _enqueue(paths, "legacy", "legacy")
+            assert claims == ["native"]
+            # 车道一片只有 75 ms：负载下可在提交后、通知前用完（名字留作重试提示），生产车道按节拍续跑；测试同样续跑到发出提示。
+            deadline = time.monotonic() + 5
             dispatcher._ready_index_lane_step(())
-        _wait_until(lambda: claims == ["native", "legacy"], "旧文件补发唤醒并领取")
-        assert notifications == ["ready", "ready"] and not fallback_released.is_set()
-    finally:
-        fallback_released.set()
-        stop.set()
-        worker.join(5)
-        unregister()
-        if hub is not None:
-            unbind_hub(paths, hub)
-            hub.close()
-    assert not worker.is_alive()
+            while len(notifications) < 2:
+                assert time.monotonic() < deadline, "等待旧文件补发发出就绪提示超时"
+                time.sleep(0.01)
+                dispatcher._ready_index_lane_step(())
+            _wait_until(lambda: claims == ["native", "legacy"], "旧文件补发唤醒并领取")
+            assert notifications == ["ready", "ready"] and not fallback_released.is_set()
+        finally:
+            fallback_released.set()
+            stop.set()
+            worker.join(5)
+            unregister()
+            if hub is not None:
+                unbind_hub(paths, hub)
+                hub.close()
+        assert not worker.is_alive()
 
 
 def test_ready_hint_uses_committed_effective_due_for_future_cancel(tmp_path):

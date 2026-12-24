@@ -22,7 +22,14 @@ from agent_py_agent.agent.gateway_parts import (
 )
 from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.cli import gateway_loops
+
+
+@pytest.fixture(autouse=True)
+def _legacy_file_mode():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 class _FakeClock:

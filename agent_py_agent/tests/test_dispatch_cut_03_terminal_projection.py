@@ -16,6 +16,13 @@ from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.io import readonly_sqlite, verified_read_cache
 from agent_py_agent.agent.runtime_db.recovery_guard import request_runtime_db_recovery
 from agent_py_agent.agent.settings.config import AgentConfig
+from agent_py_agent.agent.user_space import kept_files
+
+
+@pytest.fixture(autouse=True)
+def _legacy_file_mode():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 def _write_settled_terminal(paths, req_id: str, *, owner_id: str) -> tuple[Path, str]:
@@ -192,32 +199,38 @@ def test_terminal_projection_no_stale_answer_after_pending_begin(tmp_path, monke
 
 
 def test_terminal_projection_regression_guard_steady_zero_opens_and_empty_audit_coalescing(tmp_path, monkeypatch):
+    from agent_py_agent.agent.io.sqlite_scope import sqlite_lane_read_scope
+
     verified_read_cache.clear_verified_read_cache()
     monkeypatch.setattr(verified_read_cache, "cache_entry_trustworthy", lambda _ns: True)
     paths, agent = _make_settled_terminal_env(tmp_path)
 
-    # Warm steady idle cache.
-    assert recovery.repair_gateway_terminal_projections(
-        paths, agent=agent, limit=16, full_scan=False, page_report={}, deadline=time.monotonic() + 5.0,
-    ) == (0, [])
+    with sqlite_lane_read_scope():
+        # Linux 上 SQLite 首次打开 WAL 可能改变 ctime，按常驻车道寿命预热物理连接并写入缓存。
+        assert recovery.repair_gateway_terminal_projections(
+            paths, agent=agent, limit=16, full_scan=False, page_report={}, deadline=time.monotonic() + 5.0,
+        ) == (0, [])
+        assert recovery.repair_gateway_terminal_projections(
+            paths, agent=agent, limit=16, full_scan=False, page_report={}, deadline=time.monotonic() + 5.0,
+        ) == (0, [])
 
-    # Steady-state cut: 0 readonly SQLite opens when terminal dir & DB are unchanged and audit not due.
-    opens = _spy_ro_opens(monkeypatch)
-    assert recovery.repair_gateway_terminal_projections(
-        paths, agent=agent, limit=16, full_scan=False, page_report={}, deadline=time.monotonic() + 5.0,
-    ) == (0, [])
-    assert opens[0] == 0, f"expected 0 readonly SQLite opens on steady terminal pass, got {opens[0]}"
+        # Steady-state cut: 0 readonly SQLite opens when terminal dir & DB are unchanged and audit not due.
+        opens = _spy_ro_opens(monkeypatch)
+        assert recovery.repair_gateway_terminal_projections(
+            paths, agent=agent, limit=16, full_scan=False, page_report={}, deadline=time.monotonic() + 5.0,
+        ) == (0, [])
+        assert opens[0] == 0, f"expected 0 readonly SQLite opens on steady terminal pass, got {opens[0]}"
 
-    # Hot-path cut: audit_due=True with 0 pending items coalesces page() + terminal_work_state().
-    # Baseline does 5 opens (maintenance_page + refresh_snapshot + refresh_recheck + page + terminal_work_state);
-    # with cut, page + terminal_work_state share 1 open -> <= 4 opens.
-    with recovery._TERMINAL_MARKER_AUDIT_LOCK:
-        recovery._TERMINAL_AUDIT_AFTER[paths.terminal] = 0.0
-    opens[0] = 0
-    assert recovery.repair_gateway_terminal_projections(
-        paths, agent=agent, limit=16, full_scan=False, page_report={}, deadline=time.monotonic() + 5.0,
-    ) == (0, [])
-    assert opens[0] <= 4, f"expected <=4 readonly SQLite opens on empty audit-due pass, got {opens[0]}"
+        # Hot-path cut: audit_due=True with 0 pending items coalesces page() + terminal_work_state().
+        # Baseline does 5 opens (maintenance_page + refresh_snapshot + refresh_recheck + page + terminal_work_state);
+        # with cut, page + terminal_work_state share 1 open -> <= 4 opens.
+        with recovery._TERMINAL_MARKER_AUDIT_LOCK:
+            recovery._TERMINAL_AUDIT_AFTER[paths.terminal] = 0.0
+        opens[0] = 0
+        assert recovery.repair_gateway_terminal_projections(
+            paths, agent=agent, limit=16, full_scan=False, page_report={}, deadline=time.monotonic() + 5.0,
+        ) == (0, [])
+        assert opens[0] <= 4, f"expected <=4 readonly SQLite opens on empty audit-due pass, got {opens[0]}"
 
 
 def test_pending_terminal_page_finishes_read_scope(tmp_path, monkeypatch):

@@ -465,7 +465,9 @@ def _ask(paths, agent, owner: str, prompt: str):
 
 
 def _closeout(path: Path) -> dict | None:
-    return read_model_wait_closeout(read_json_file(path)) if path.exists() else None
+    from agent_py_agent.tests.kept_helpers import kept_exists
+
+    return read_model_wait_closeout(read_json_file(path)) if kept_exists(path) else None
 
 
 # 函数用途: 旧 Gateway 的真实回合（真实 SimpleAgent、请求续片与 worker 入口，只替换供应商传输与慢工具），停到 hold 处再返回。
@@ -546,6 +548,9 @@ def _interrupt_old_gateway(old, restart: str) -> None:
 
 def _old_gateway_process_main(root: Path, owner: str, hold: str, restart: str) -> None:
     """子进程入口：旧代被打断后在回合返回前退出（真实进程死亡），线程与在途调用随进程消失。"""
+    from agent_py_agent.agent.user_space import kept_files
+
+    kept_files.declare_writable_process()
     old = _start_old_gateway(root, owner, hold, setattr)
     _interrupt_old_gateway(old, restart)
     print(json.dumps({"old_gateway_request_id": old.request_id}), flush=True)

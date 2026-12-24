@@ -18,6 +18,7 @@ from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
 )
 from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.test_steer_delivery_recovery import _background_input
 
 
@@ -33,10 +34,11 @@ def _clear_receipt_caches() -> None:
 @pytest.fixture(autouse=True)
 def _isolated_receipt_caches():
     _clear_receipt_caches()
-    try:
-        yield
-    finally:
-        _clear_receipt_caches()
+    with kept_files.writable_process_scope(False):
+        try:
+            yield
+        finally:
+            _clear_receipt_caches()
 
 
 def _valid_receipt_dict(request_id: str = "gwreq-msg-w2", *, state: str = "consumed") -> dict:

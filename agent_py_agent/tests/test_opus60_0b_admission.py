@@ -9,6 +9,7 @@ import json
 import socket
 import threading
 import time
+from contextlib import nullcontext
 from contextvars import copy_context
 from http.server import BaseHTTPRequestHandler
 from types import SimpleNamespace
@@ -475,35 +476,37 @@ def test_continuous_fresh_load_cannot_starve_aged_recovery(tmp_path, clock, admi
 @pytest.mark.parametrize("held_lock", ["record_json", "turn_transition"])
 def test_held_record_lock_does_not_block_unrelated_owner(tmp_path, admission, held_lock):
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.agent.user_space import kept_files
 
-    paths = gateway_paths_from_root(tmp_path / "gateway")
-    rw.ensure_gateway_folders(paths)
-    now = time.time()
-    busy_path = _enqueue(paths, _ask("x-busy", now - 10, owner="owner-x", session="sx"))
-    _enqueue(paths, _ask("y-free", now - 5, owner="owner-y", session="sy"))
-    held, release = threading.Event(), threading.Event()
+    with (kept_files.writable_process_scope(False) if held_lock == "record_json" else nullcontext()):
+        paths = gateway_paths_from_root(tmp_path / "gateway")
+        rw.ensure_gateway_folders(paths)
+        now = time.time()
+        busy_path = _enqueue(paths, _ask("x-busy", now - 10, owner="owner-x", session="sx"))
+        _enqueue(paths, _ask("y-free", now - 5, owner="owner-y", session="sy"))
+        held, release = threading.Event(), threading.Event()
 
-    def hold():
-        lock = (gateway_io._locked_json_path(busy_path) if held_lock == "record_json"
-                else gateway_turn_transition(paths, "x-busy"))
-        with lock:
-            held.set()
-            release.wait(10)
+        def hold():
+            lock = (gateway_io._locked_json_path(busy_path) if held_lock == "record_json"
+                    else gateway_turn_transition(paths, "x-busy"))
+            with lock:
+                held.set()
+                release.wait(10)
 
-    holder = threading.Thread(target=hold, daemon=True)
-    holder.start()
-    assert held.wait(5)
-    executor = _Executor()
-    try:
-        started = time.monotonic()
-        assert _dispatch(paths, executor) == 1
-        elapsed = time.monotonic() - started
-    finally:
-        release.set()
-        holder.join(5)
-    assert list(executor.claims) == ["y-free"] and elapsed < 1.0
-    assert busy_path.exists() and admission.snapshot()["per_user"] == {"owner-y": 1}
-    assert _dispatch(paths, executor) == 1 and "x-busy" in executor.claims  # 锁释放后下一轮照常认领
+        holder = threading.Thread(target=hold, daemon=True)
+        holder.start()
+        assert held.wait(5)
+        executor = _Executor()
+        try:
+            started = time.monotonic()
+            assert _dispatch(paths, executor) == 1
+            elapsed = time.monotonic() - started
+        finally:
+            release.set()
+            holder.join(5)
+        assert list(executor.claims) == ["y-free"] and elapsed < 1.0
+        assert busy_path.exists() and admission.snapshot()["per_user"] == {"owner-y": 1}
+        assert _dispatch(paths, executor) == 1 and "x-busy" in executor.claims  # 锁释放后下一轮照常认领
 
 
 def test_queued_steer_facts_are_read_outside_admission_mutex(tmp_path, admission, monkeypatch):

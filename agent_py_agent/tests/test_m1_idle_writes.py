@@ -28,6 +28,7 @@ from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionSca
 from agent_py_agent.agent.owner_activity_index import OwnerActivityIndex, next_hint_revision
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.scheduler.due_index import SchedulerDueIndex
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.cli import adapter, gateway_loops
 from agent_py_agent.tests.kept_helpers import kept_json
 
@@ -144,29 +145,30 @@ def test_runtime_discovery_does_not_heat_cold_wal(tmp_path):
 
 
 def test_inbox_empty_probe_then_new_ticket(tmp_path, monkeypatch):
-    paths = gateway_paths_from_root(tmp_path / "gateway")
-    ensure_gateway_folders(paths)
-    with inbox._connect(paths, create=True) as db:
-        assert db is not None
-    parent = inbox._ledger(paths).parent
-    before = _mark(parent)
-    opens = []
-    connect = sqlite3.connect
+    with kept_files.writable_process_scope(False):
+        paths = gateway_paths_from_root(tmp_path / "gateway")
+        ensure_gateway_folders(paths)
+        with inbox._connect(paths, create=True) as db:
+            assert db is not None
+        parent = inbox._ledger(paths).parent
+        before = _mark(parent)
+        opens = []
+        connect = sqlite3.connect
 
-    def observe(database, *args, **kwargs):
-        if inbox._ledger(paths).name in str(database):
-            opens.append(str(database))
-        return connect(database, *args, **kwargs)
+        def observe(database, *args, **kwargs):
+            if inbox._ledger(paths).name in str(database):
+                opens.append(str(database))
+            return connect(database, *args, **kwargs)
 
-    with monkeypatch.context() as mp:
-        mp.setattr(sqlite3, "connect", observe)
-        assert inbox.reconcile_gateway_inbox(paths, limit=4, slice_ms=200) is None
-    assert opens and all("mode=ro" in uri for uri in opens)
-    assert parent.stat().st_mtime_ns == before
-    with inbox._connect(paths) as db:
-        db.execute("INSERT INTO inbox_reservations VALUES(?,?,?,?,?,?,?,?)",
-                   ("first", "ticket", "fixture", 1, "test", 0, "", time.time() + 3600))
-    assert 0 < inbox.reconcile_gateway_inbox(paths, limit=4, slice_ms=200) <= 3600
+        with monkeypatch.context() as mp:
+            mp.setattr(sqlite3, "connect", observe)
+            assert inbox.reconcile_gateway_inbox(paths, limit=4, slice_ms=200) is None
+        assert opens and all("mode=ro" in uri for uri in opens)
+        assert parent.stat().st_mtime_ns == before
+        with inbox._connect(paths) as db:
+            db.execute("INSERT INTO inbox_reservations VALUES(?,?,?,?,?,?,?,?)",
+                       ("first", "ticket", "fixture", 1, "test", 0, "", time.time() + 3600))
+        assert 0 < inbox.reconcile_gateway_inbox(paths, limit=4, slice_ms=200) <= 3600
 
 
 def test_session_task_change_observation_leaves_no_sidecars(tmp_path):
@@ -231,60 +233,61 @@ def test_adapter_heartbeat_period(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("expire_checkpoint", [False, True])
 def test_terminal_rotates_during_coalescing_and_flushes_debt_change(tmp_path, monkeypatch, expire_checkpoint):
-    paths = gateway_paths_from_root(tmp_path / "gateway")
-    ensure_gateway_folders(paths)
-    position = paths.root / "projection_state/terminal_cursor.json"
-    now = [time.time()]
-    clock = [time.monotonic()]
-    after = []
-    drained = [False]
-    fake = NS(blocking=False, discovery_advanced=False, terminal_work_state=lambda: (drained[0], 0))
+    with kept_files.writable_process_scope(False):
+        paths = gateway_paths_from_root(tmp_path / "gateway")
+        ensure_gateway_folders(paths)
+        position = paths.root / "projection_state/terminal_cursor.json"
+        now = [time.time()]
+        clock = [time.monotonic()]
+        after = []
+        drained = [False]
+        fake = NS(blocking=False, discovery_advanced=False, terminal_work_state=lambda: (drained[0], 0))
 
-    def page(index, directory, **options):
-        after.append(options["after"])
-        if len(after) > 4:
-            return (), 0
-        return ((f"test-{len(after)}", 1),), None
+        def page(index, directory, **options):
+            after.append(options["after"])
+            if len(after) > 4:
+                return (), 0
+            return ((f"test-{len(after)}", 1),), None
 
-    # 位置合并看墙钟；单独的末次写入预算与底层原子写必须共用单调钟。
-    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(recovery, "time", NS(monotonic=time.monotonic, time=lambda: now[0]))
-    monkeypatch.setattr(recovery, "RecoveryPendingIndex", lambda *a, **kw: fake)
-    monkeypatch.setattr(recovery, "_recorded_terminal_page", page)
-    monkeypatch.setattr(recovery, "_refresh_terminal_discovery", lambda *a, **kw: True)
-    monkeypatch.setattr(recovery, "_ack_terminal_projection", lambda *a: True)
+        # 位置合并看墙钟；单独的末次写入预算与底层原子写必须共用单调钟。
+        monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(recovery, "time", NS(monotonic=time.monotonic, time=lambda: now[0]))
+        monkeypatch.setattr(recovery, "RecoveryPendingIndex", lambda *a, **kw: fake)
+        monkeypatch.setattr(recovery, "_recorded_terminal_page", page)
+        monkeypatch.setattr(recovery, "_refresh_terminal_discovery", lambda *a, **kw: True)
+        monkeypatch.setattr(recovery, "_ack_terminal_projection", lambda *a: True)
 
-    def tick(*, deferred=False):
-        report = {}
-        assert recovery.repair_gateway_terminal_projections(paths, agent=None, slice_ms=5000, page_report=report) == (0, [])
-        assert report["cursor_contended"] is deferred
-        assert report.get("budget_exhausted", False) is deferred
-        assert report["scan_pending"] is (not drained[0] or deferred)
-        return json.loads(position.read_text())
+        def tick(*, deferred=False):
+            report = {}
+            assert recovery.repair_gateway_terminal_projections(paths, agent=None, slice_ms=5000, page_report=report) == (0, [])
+            assert report["cursor_contended"] is deferred
+            assert report.get("budget_exhausted", False) is deferred
+            assert report["scan_pending"] is (not drained[0] or deferred)
+            return json.loads(position.read_text())
 
-    first = tick()
-    assert first["settlement_pending"] is True
-    now[0] += 5
-    assert tick() == first
-    now[0] += 55
-    third = tick()
-    assert third["last_name"] == "test-3.json"
-    assert after == ["", "test-1", "test-2"]
-    drained[0] = True
-    if expire_checkpoint:
-        write = recovery._write_terminal_projection_cursor
+        first = tick()
+        assert first["settlement_pending"] is True
+        now[0] += 5
+        assert tick() == first
+        now[0] += 55
+        third = tick()
+        assert third["last_name"] == "test-3.json"
+        assert after == ["", "test-1", "test-2"]
+        drained[0] = True
+        if expire_checkpoint:
+            write = recovery._write_terminal_projection_cursor
 
-        def slow_write(path, state, **kwargs):
-            assert state.settlement_pending is False
-            clock[0] += recovery._TERMINAL_RECOVERY_FINAL_IO_SECONDS
-            return write(path, state, **kwargs)
+            def slow_write(path, state, **kwargs):
+                assert state.settlement_pending is False
+                clock[0] += recovery._TERMINAL_RECOVERY_FINAL_IO_SECONDS
+                return write(path, state, **kwargs)
 
-        # 精确耗尽末次写入预算：旧盘面不得冒充已清账，下一拍即使空页也要补写。
-        with monkeypatch.context() as mp:
-            mp.setattr(recovery, "_write_terminal_projection_cursor", slow_write)
-            assert tick(deferred=True) == third
-    assert tick()["settlement_pending"] is False
-    assert after[3:] == (["test-3", "test-4"] if expire_checkpoint else ["test-3"])
+            # 精确耗尽末次写入预算：旧盘面不得冒充已清账，下一拍即使空页也要补写。
+            with monkeypatch.context() as mp:
+                mp.setattr(recovery, "_write_terminal_projection_cursor", slow_write)
+                assert tick(deferred=True) == third
+        assert tick()["settlement_pending"] is False
+        assert after[3:] == (["test-3", "test-4"] if expire_checkpoint else ["test-3"])
 
 
 def test_terminal_archive_scan_progress_is_not_rewritten_each_page(tmp_path):
@@ -484,48 +487,49 @@ def test_terminal_retry_wrap_survives_loss_of_in_memory_progress(tmp_path, monke
     from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
     from agent_py_agent.tests.test_b3_stream_recovery_progress import _claim, _terminalize
 
-    paths = gateway_paths_from_root(tmp_path / "gateway")
-    ensure_gateway_folders(paths)
-    first = _terminalize(paths, _claim(paths, "a-slow"), ok=True)
-    last = _terminalize(paths, _claim(paths, "b-ready"), ok=True)
-    for canonical in (first, last):
-        recovery._project_recovered_terminal_response(paths, canonical.stem, True)
-    index = RecoveryPendingIndex(paths.root)
-    index.refresh("terminal", paths.terminal, force=True)
-    pending, _ = index.page("terminal")
-    assert pending[0] == first.stem
-    clock = [time.monotonic()]
-    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
-    recovery._defer_terminal_projection(first, pending[1])
-    due = recovery._TERMINAL_RETRY[first][2]
-    cursor = paths.root / "projection_state/terminal_cursor.json"
-
-    def advance(limit):
-        report = {}
-        assert recovery.repair_gateway_terminal_projections(
-            paths, agent=None, limit=limit, slice_ms=5000, page_report=report,
-        ) == (0, [])
-        return json.loads(cursor.read_text())["last_name"], report
-
-    assert advance(2)[0] == last.name
-    assert index.page("terminal") == (pending,)
-    position, report = advance(1)
-    assert position == last.name and report["retry_due_at"] == due
-    assert recovery._TERMINAL_VISIT_PROGRESS[cursor][1] == first.name
-    assert index.page("terminal") == (pending,)
-    if restart:
-        # 只丢掉进程内两项临时状态，重新打开磁盘待核索引和游标。
-        with recovery._TERMINAL_RETRY_GATE:
-            recovery._TERMINAL_VISIT_PROGRESS.pop(cursor, None)
-            recovery._TERMINAL_RETRY.pop(first)
+    with kept_files.writable_process_scope(False):
+        paths = gateway_paths_from_root(tmp_path / "gateway")
+        ensure_gateway_folders(paths)
+        first = _terminalize(paths, _claim(paths, "a-slow"), ok=True)
+        last = _terminalize(paths, _claim(paths, "b-ready"), ok=True)
+        for canonical in (first, last):
+            recovery._project_recovered_terminal_response(paths, canonical.stem, True)
         index = RecoveryPendingIndex(paths.root)
-    else:
-        clock[0] = due - 0.001
-        assert advance(1)[1]["retry_due_at"] == due
+        index.refresh("terminal", paths.terminal, force=True)
+        pending, _ = index.page("terminal")
+        assert pending[0] == first.stem
+        clock = [time.monotonic()]
+        monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+        recovery._defer_terminal_projection(first, pending[1])
+        due = recovery._TERMINAL_RETRY[first][2]
+        cursor = paths.root / "projection_state/terminal_cursor.json"
+
+        def advance(limit):
+            report = {}
+            assert recovery.repair_gateway_terminal_projections(
+                paths, agent=None, limit=limit, slice_ms=5000, page_report=report,
+            ) == (0, [])
+            return json.loads(cursor.read_text())["last_name"], report
+
+        assert advance(2)[0] == last.name
         assert index.page("terminal") == (pending,)
-        clock[0] = due
-    assert advance(1)[1]["retry_due_at"] is None
-    assert not index.page("terminal")
+        position, report = advance(1)
+        assert position == last.name and report["retry_due_at"] == due
+        assert recovery._TERMINAL_VISIT_PROGRESS[cursor][1] == first.name
+        assert index.page("terminal") == (pending,)
+        if restart:
+            # 只丢掉进程内两项临时状态，重新打开磁盘待核索引和游标。
+            with recovery._TERMINAL_RETRY_GATE:
+                recovery._TERMINAL_VISIT_PROGRESS.pop(cursor, None)
+                recovery._TERMINAL_RETRY.pop(first)
+            index = RecoveryPendingIndex(paths.root)
+        else:
+            clock[0] = due - 0.001
+            assert advance(1)[1]["retry_due_at"] == due
+            assert index.page("terminal") == (pending,)
+            clock[0] = due
+        assert advance(1)[1]["retry_due_at"] is None
+        assert not index.page("terminal")
 
 
 def test_due_minimum_index_exists_after_v1_migration_and_same_version_restore(tmp_path):
@@ -603,24 +607,25 @@ def test_terminal_durability_publishes_closeout_debt_before_derived_work(tmp_pat
 
 
 def test_terminal_discovery_keeps_committed_page_if_next_read_expires(tmp_path, monkeypatch):
-    paths = gateway_paths_from_root(tmp_path / "gateway")
-    ensure_gateway_folders(paths)
-    index = recovery.RecoveryPendingIndex(paths.root)
-    with index.connect():
-        pass
-    now = [time.monotonic()]
-    refresh = recovery.RecoveryPendingIndex.refresh
+    with kept_files.writable_process_scope(False):
+        paths = gateway_paths_from_root(tmp_path / "gateway")
+        ensure_gateway_folders(paths)
+        index = recovery.RecoveryPendingIndex(paths.root)
+        with index.connect():
+            pass
+        now = [time.monotonic()]
+        refresh = recovery.RecoveryPendingIndex.refresh
 
-    def observed(self, *args, **kwargs):
-        result = refresh(self, *args, **kwargs)
-        now[0] += 0.030
-        return result
+        def observed(self, *args, **kwargs):
+            result = refresh(self, *args, **kwargs)
+            now[0] += 0.030
+            return result
 
-    monkeypatch.setattr(time, "monotonic", lambda: now[0])
-    monkeypatch.setattr(recovery.RecoveryPendingIndex, "refresh", observed)
-    page = {}
-    assert recovery.repair_gateway_terminal_projections(
-        paths, agent=None, full_scan=True, slice_ms=25, page_report=page,
-    ) == (0, [])
-    assert page["budget_exhausted"] and page["scan_pending"]
-    assert page["discovery_advanced"] and not page["discovery_pending"]
+        monkeypatch.setattr(time, "monotonic", lambda: now[0])
+        monkeypatch.setattr(recovery.RecoveryPendingIndex, "refresh", observed)
+        page = {}
+        assert recovery.repair_gateway_terminal_projections(
+            paths, agent=None, full_scan=True, slice_ms=25, page_report=page,
+        ) == (0, [])
+        assert page["budget_exhausted"] and page["scan_pending"]
+        assert page["discovery_advanced"] and not page["discovery_pending"]

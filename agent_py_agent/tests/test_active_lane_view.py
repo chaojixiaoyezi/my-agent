@@ -381,7 +381,9 @@ def test_cross_process_write_and_delete_take_effect_on_next_check(tmp_path, monk
 import json, sys
 from pathlib import Path
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+from agent_py_agent.agent.user_space import kept_files
 
+kept_files.declare_writable_process()
 target = Path(sys.argv[1])
 payload = json.loads(sys.argv[2])
 write_json_file_atomic(target, payload)
@@ -400,9 +402,11 @@ write_json_file_atomic(target, payload)
 import sys
 from pathlib import Path
 from agent_py_agent.agent.gateway_parts.request_active_index import forget_finished_active_request
+from agent_py_agent.agent.user_space import kept_files
 
+kept_files.declare_writable_process()
 target = Path(sys.argv[1])
-target.unlink()
+kept_files.remove(target)
 forget_finished_active_request(target.parent.with_name("pending"), target.name)
 """
     subprocess.run(
@@ -413,7 +417,7 @@ forget_finished_active_request(target.parent.with_name("pending"), target.name)
     )
     assert user_input_turn_on_lane(store_a, target_thread, agent=agent_a) is False
 
-    # 即使外部进程刚 unlink 原件、尚未调 forget_finished_active_request，下一次检查也必须立即不算占用。
+    # 即使外部进程刚删掉原件、尚未调 forget_finished_active_request，下一次检查也必须立即不算占用。
     cross_unlinked = paths.processing / "cross-proc-raw-unlink.json"
     raw_payload = json.dumps(_processing_payload("cross-proc-raw-unlink", owner_a, thread_id=target_thread))
     subprocess.run(
@@ -423,8 +427,13 @@ forget_finished_active_request(target.parent.with_name("pending"), target.name)
         timeout=30,
     )
     assert user_input_turn_on_lane(store_a, target_thread, agent=agent_a) is True
+    raw_deleter_code = (
+        "import sys; from pathlib import Path; "
+        "from agent_py_agent.agent.user_space import kept_files; "
+        "kept_files.declare_writable_process(); kept_files.remove(Path(sys.argv[1]))"
+    )
     subprocess.run(
-        [sys.executable, "-c", "import sys; from pathlib import Path; Path(sys.argv[1]).unlink()", str(cross_unlinked)],
+        [sys.executable, "-c", raw_deleter_code, str(cross_unlinked)],
         check=True,
         env=env,
         timeout=30,

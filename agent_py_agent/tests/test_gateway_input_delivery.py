@@ -13,6 +13,13 @@ from agent_py_agent.agent.gateway_parts import input_delivery_service as deliver
 from agent_py_agent.agent.gateway_parts.io import GatewayJsonReadReport, write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
+from agent_py_agent.agent.user_space import kept_files
+
+
+@pytest.fixture(autouse=True)
+def _legacy_file_mode():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 # LLM: 只在临时目录写真实v2回执，摘要沿正式函数生成；不伪造owner或授予执行身份。

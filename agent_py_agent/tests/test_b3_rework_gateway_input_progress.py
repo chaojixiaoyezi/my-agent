@@ -12,9 +12,16 @@ from agent_py_agent.agent.common.json_io import shared_json_file_lock
 from agent_py_agent.agent.gateway_parts import input_delivery_service as inputs
 from agent_py_agent.agent.gateway_parts import io
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.cli.gateway_loops import _RequestDispatcher
 from agent_py_agent.tests.test_pp1118_w2_receipt_diagnostics import _valid_receipt_dict
 from agent_py_agent.tests.test_takeover_l03_request_ready_index import _paths
+
+
+@pytest.fixture(autouse=True)
+def _legacy_file_mode():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 def _write_receipts(paths, states):

@@ -9,6 +9,7 @@ from agent_py_agent.agent.gateway_parts import control_operation_service as oper
 from agent_py_agent.agent.gateway_parts import control_service, io
 from agent_py_agent.agent.gateway_parts.io import gateway_turn_transition, read_json_file
 from agent_py_agent.agent.gateway_parts.request_binding import persist_gateway_request_task_binding
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.test_r4_stop_prepared_recovery import _bound_request
 from agent_py_agent.tests.test_stop_convergence_state_machine import (
     _receipt_path,
@@ -134,8 +135,16 @@ def test_original_request_delivery_returns_while_turn_taken_after_fence(gateway,
     assert read_json_file(claim.path)["cancel_requested"] is True
 
 
+@pytest.fixture()
+def _legacy_kept_files():
+    with kept_files.writable_process_scope(False):
+        yield
+
+
 @pytest.mark.parametrize("stage", ["publish", "cancel"])
-def test_linked_stop_retries_only_original_when_canonical_request_json_is_busy(gateway, monkeypatch, stage):
+def test_linked_stop_retries_only_original_when_canonical_request_json_is_busy(
+    _legacy_kept_files, gateway, monkeypatch, stage,
+):
     agent, paths, _ = gateway
     thread = _thread(gateway)
     claim, _, run = _bound_request(gateway, thread)
