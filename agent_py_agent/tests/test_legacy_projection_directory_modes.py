@@ -20,6 +20,7 @@ from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.schema import runtime_db_path
 from agent_py_agent.agent.scheduler.repository import SchedulerRepository
 from agent_py_agent.agent.settings.config import AgentConfig
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.home_indexes import (
     _read_current_task_ref,
     lookup_task_ref,
@@ -38,7 +39,8 @@ pytestmark = pytest.mark.skipif(os.name != "posix", reason="该合同使用 POSI
 
 @pytest.fixture(params=(OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "ou_legacy")),
                 ids=("local-main", "feishu-user"))
-def owner(request, tmp_path):
+def owner(request, tmp_path, monkeypatch):
+    monkeypatch.setattr(kept_files, "_WRITABLE_PROCESS", False)
     return ensure_owner_home(tmp_path / ".my-agent", request.param)
 
 

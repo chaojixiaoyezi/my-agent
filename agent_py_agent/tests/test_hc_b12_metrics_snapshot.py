@@ -112,7 +112,29 @@ def test_series_budget_preserves_registered_labels_and_additive_overflow(monkeyp
 
 @pytest.mark.parametrize("owner_id", [_OWNER, "local/main"])
 def test_timeline_rotation_and_late_tool_preserve_summary(tmp_path, monkeypatch, owner_id):
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+
     gateway, owners, home = _seed(tmp_path, owner=owner_id)
+    (home / "runtime.db").unlink()
+    RuntimeRepository(home / "runtime.db")
+    with sqlite3.connect(home / "runtime.db") as connection:
+        connection.execute(
+            "INSERT INTO task_runs (task_run_id, task_id, status, created_at, updated_at, closed_at) "
+            "VALUES ('tr1', ?, 'COMPLETED', ?, ?, ?)",
+            (_REQUEST, _T0 + 0.13, _T0 + 0.13, _T0 + 4.1),
+        )
+        connection.execute(
+            "INSERT INTO agent_runs (agent_run_id, task_run_id, created_at, updated_at) "
+            "VALUES ('ar1', 'tr1', ?, ?)",
+            (_T0 + 0.13, _T0 + 0.13),
+        )
+        connection.execute(
+            "INSERT INTO tool_operations "
+            "(operation_id, agent_run_id, attempt_id, attempt_generation, tool_operation_generation, "
+            "operation_type, status, created_at, updated_at, handler_started_at, settled_at) "
+            "VALUES ('op1', 'ar1', 'att1', 1, 1, 'run_command', 'SUCCEEDED', ?, ?, ?, ?)",
+            (_T0 + 2.25, _T0 + 2.3, _T0 + 2.26, _T0 + 2.3),
+        )
     home.joinpath(*task_rounds._parts(_REQUEST)).unlink()
     monkeypatch.setattr(task_call_retention, "TELEMETRY_VOLUME_MAX_BYTES", 300)
     inspector = TaskCallInspector(home, owner_id=owner_id)
@@ -134,8 +156,13 @@ def test_timeline_rotation_and_late_tool_preserve_summary(tmp_path, monkeypatch,
     assert "rounds" not in first["coverage"]
     assert first["summary"]["model_rounds"] == 8 and first["summary"]["managed_tool_count"] == 1
     with sqlite3.connect(home / "runtime.db") as connection:
-        connection.execute("INSERT INTO tool_operations VALUES ('op2', 'ar1', 'late', 'SUCCEEDED', ?, ?, ?)",
-                           (_T0 + 3.0, _T0 + 3.01, _T0 + 3.1))
+        connection.execute(
+            "INSERT INTO tool_operations "
+            "(operation_id, agent_run_id, attempt_id, attempt_generation, tool_operation_generation, "
+            "operation_type, status, created_at, updated_at, handler_started_at, settled_at) "
+            "VALUES ('op2', 'ar1', 'att1', 1, 2, 'late', 'SUCCEEDED', ?, ?, ?, ?)",
+            (_T0 + 3.0, _T0 + 3.1, _T0 + 3.01, _T0 + 3.1),
+        )
 
     result = message_stage_timeline(**args)
     summary = message_stage_timeline(**args, summary_only=True)
