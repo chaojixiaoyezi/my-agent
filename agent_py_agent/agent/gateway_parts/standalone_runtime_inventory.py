@@ -147,7 +147,10 @@ def runtime_inventory_connection(owner, origin, *, deadline=None, prepare_read_f
         _reject("runtime_read_facilities_missing", path.name)
     repo = RuntimeRepository(path, read_only=True, existing_only=True)
     try:
-        with repo._runtime_connection(deadline=deadline, prepare_read_facilities=prepare_read_facilities) as conn:
+        with repo._runtime_connection(
+            deadline=deadline, prepare_read_facilities=prepare_read_facilities,
+            readonly_shm=not prepare_read_facilities,
+        ) as conn:
             _same_database(owner, origin)
             header = _opened_sqlite_header(path)
             if header[:16] != b"SQLite format 3\x00":

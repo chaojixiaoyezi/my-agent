@@ -672,7 +672,7 @@ def _conversation_sources(home, owner, root, runtime, namespaces, files):
 
     base = tuple(root.relative_to(home).parts)
     links, threads = {}, set()
-    with kept_files.readonly_probe_scope(owner.home_dir, scope="user"):
+    with kept_files.readonly_probe_scope(owner.home_dir, scope="user", readonly_shm=True):
         for kind in ("tasks", "session_tasks", "threads", "session_tasks/inputs"):
             parts = (*base, *kind.split("/"))
             dir_path = home.joinpath(*parts)

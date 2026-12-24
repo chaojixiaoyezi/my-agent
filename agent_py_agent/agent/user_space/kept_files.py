@@ -167,6 +167,7 @@ class _ReadonlyProbeState:
     db_path: Path
     deadline: float | None
     stack: ExitStack
+    readonly_shm: bool = False
     attempted: bool = False
     conn: sqlite3.Connection | None = None
     error: BaseException | None = None
@@ -465,7 +466,9 @@ def _open_readonly_probe_conn(probe: _ReadonlyProbeState) -> sqlite3.Connection 
             probe.conn = probe.stack.enter_context(_borrow_gateway_connection(probe.db_path, initialize=False))
         else:
             repo = _user_repo(probe.root, writable=False)
-            probe.conn = probe.stack.enter_context(repo._runtime_connection(deadline=probe.deadline))
+            probe.conn = probe.stack.enter_context(
+                repo._runtime_connection(deadline=probe.deadline, readonly_shm=probe.readonly_shm)
+            )
     except BaseException as exc:
         probe.error = exc
         raise
@@ -496,6 +499,7 @@ def readonly_probe_scope(
     *,
     scope: KeptScope = "user",
     deadline: float | None = None,
+    readonly_shm: bool = False,
 ) -> Iterator[Callable[[], sqlite3.Connection | None]]:
     """冷用户/只读探针作用域：不切换未标记类、不常驻句柄，同一作用域至多只读打开库一次、退出即关。"""
     resolved_root = Path(root)
@@ -515,6 +519,7 @@ def readonly_probe_scope(
         db_path=db_path,
         deadline=deadline,
         stack=stack,
+        readonly_shm=readonly_shm,
     )
     _LOCAL.readonly_probes[db_key] = probe
     try:
