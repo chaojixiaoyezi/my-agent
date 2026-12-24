@@ -108,3 +108,35 @@ def test_nonblocking_thread_update_and_published_page_use_the_callers_boundaries
     result = index._published_pages([task.target_thread_id], limit=1)
     assert snapshots == [True]
     assert result[task.target_thread_id]["items"][0]["task_id"] == task.task_id
+
+
+def test_idle_summary_checks_canonical_messages_inside_owner_write_boundary(tmp_path, monkeypatch):
+    from agent_py_agent.agent.conversation import ConversationStore, store_messages
+    from agent_py_agent.agent.conversation.models import ConversationCompactCommit
+    from agent_py_agent.agent.user_space.home_layout import home_paths
+
+    home = home_paths(tmp_path)
+    store = ConversationStore(home.owner_home_dir / "conversations")
+    thread = store.threads.create(owner_id="local/main")
+    entry = store.messages.append({"thread_id": thread.thread_id, "role": "user", "content": "普通消息"})
+    hot = store.storage.message_path(thread.thread_id)
+    original = store_messages.canonical_message_tail_marker
+    marker = original(hot, thread.thread_id)
+    observed = []
+
+    def read_marker(path, thread_id):
+        conn = kept_files.open_transaction(kept_files.db_path_for_root(home.owner_home_dir, "user"))
+        observed.append(conn is not None and conn.in_transaction)
+        return original(path, thread_id)
+
+    monkeypatch.setattr(store_messages, "canonical_message_tail_marker", read_marker)
+    current = store.threads.require(thread.thread_id)
+    updated = store.threads.update_compact_state(
+        thread.thread_id, commit=ConversationCompactCommit("摘要", {}, "checkpoint-one", entry.message_id,
+                                                           marker["byte_size"], 1, 0),
+        expected_generation=current.compact_generation, idle_compact=True,
+        expected_user_activity_generation=current.metadata.get("user_activity_generation", 0),
+        expected_message_tail=marker,
+    )
+    assert observed == [True]
+    assert updated.summary == "摘要"

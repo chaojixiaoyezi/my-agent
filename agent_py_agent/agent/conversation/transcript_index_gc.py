@@ -13,6 +13,7 @@ from pathlib import Path
 
 from ..common.json_io import locked_json_path
 from ..common.nofollow_fs import unlink_file_beneath
+from ..user_space import kept_files
 from ..user_space.storage_lanes import (
     STORAGE_LANE_CURSOR_MAX_BYTES,
     StorageLaneRequest,
@@ -31,7 +32,7 @@ from .hamt_reachability import (
     mark_reachable_nodes,
 )
 from .immutable_node_store import ImmutableNodeStore
-from .message_scan import locked_transcript_path, transcript_manifest
+from .message_scan import transcript_manifest, transcript_write_boundary, transcript_write_lock
 from .transcript_position_index import (
     quiesce_transcript_derived,
     transcript_derived_hot,
@@ -135,7 +136,7 @@ def _thread_slice(work, messages, tid, pending):
     packed = _packed_due(nodes, result.reachable, cutoff)
     if not packed and not work.preview(namespace, result.reachable, started):
         return pending if work.sweep_state is not None else None
-    with locked_transcript_path(
+    with transcript_write_boundary(
         messages / (tid + ".jsonl"), blocking=False
     ):
         _owner_path(work.request.home, namespace)
@@ -333,8 +334,6 @@ def _finish_conversation(cursor):
 
 
 def _exists(path):
-    from ..user_space import kept_files
-
     if kept_files.active_ref(path) is not None:
         return kept_files.exists(path)
     try:
@@ -369,11 +368,13 @@ def _try_derived_orphan(work, hot):
         if not proof:
             return
         with ExitStack() as locks:
-            locks.enter_context(locked_transcript_path(hot, blocking=False))
+            in_owner_db = locks.enter_context(transcript_write_lock(hot, blocking=False))
             if _exists(thread.parent):
                 _owner_path(work.request.home, thread.parent)
                 locks.enter_context(locked_json_path(thread, blocking=False, birth_commit=work.request.run_write))
             locks.enter_context(quiesce_transcript_derived(hot))
+            if in_owner_db:
+                locks.enter_context(kept_files.transaction(owner, scope="user", durable=False, wait_ms=0))
             if _derived_orphan_proof(hot, thread, cutoff) != proof:
                 work.skip("transcript_derived_changed")
                 return

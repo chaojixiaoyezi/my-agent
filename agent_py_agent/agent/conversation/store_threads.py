@@ -1366,14 +1366,13 @@ class ThreadStore:
                 updated_at=current,
             )
 
-        from ..common.json_io import locked_json_path
-        from .message_scan import recover_transcript_transition, rotate_committed_transcript
+        from .message_scan import recover_transcript_transition, rotate_committed_transcript, transcript_write_lock
         from .store_messages import canonical_message_tail_marker
 
         path = self.storage.message_path(thread_id)
         if idle_compact:
             # 闲置提交仅在“复核消息尾 + 原子写 thread head”窗口内持消息锁，避免把索引/冷转 I/O 拖进外层锁。
-            with locked_json_path(path):
+            def guarded_apply(thread):
                 recover_transcript_transition(path)
                 try:
                     unchanged = canonical_message_tail_marker(path, thread_id) == expected_message_tail
@@ -1381,7 +1380,10 @@ class ThreadStore:
                     raise IdleCompactActivityChanged("canonical messages unreadable before idle commit") from exc
                 if not unchanged:
                     raise IdleCompactActivityChanged("canonical messages changed before idle commit")
-                updated = self.update_atomic(thread_id, apply)
+                return apply(thread)
+
+            with transcript_write_lock(path):
+                updated = self.update_atomic(thread_id, guarded_apply)
         else:
             updated = self.update_atomic(thread_id, apply)
         if compact_root is not None:
@@ -1516,18 +1518,21 @@ class ThreadStore:
             )
 
         if guarded:
-            from ..common.json_io import locked_json_path
+            from .message_scan import transcript_write_lock
             from .store_messages import canonical_message_tail_marker
 
             path = self.storage.message_path(thread_id)
-            with locked_json_path(path):
+            def guarded_apply(thread):
                 try:
                     unchanged = canonical_message_tail_marker(path, thread_id) == expected_message_tail
                 except (OSError, ValueError, TypeError, DataCorruptionError) as exc:
                     raise IdleCompactActivityChanged("canonical messages unreadable before idle failure recording") from exc
                 if not unchanged:
                     raise IdleCompactActivityChanged("canonical messages changed before idle failure recording")
-                return self.update_atomic(thread_id, apply)
+                return apply(thread)
+
+            with transcript_write_lock(path):
+                return self.update_atomic(thread_id, guarded_apply)
         return self.update_atomic(thread_id, apply)
 
     # LLM: 详细输出级别是线程本地控制字段，必须只原子更新它本身，不覆盖其它线程状态。
