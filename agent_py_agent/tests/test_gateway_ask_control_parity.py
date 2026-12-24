@@ -22,6 +22,7 @@ from agent_py_agent.agent.gateway_parts.http_service import (
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.tests.test_nonblocking_model_switch import post_model
 
@@ -305,6 +306,7 @@ def test_live_stop_invalidates_own_status_without_waiting_for_blocked_refresh(tm
 
     agent = SimpleAgent(AgentConfig(model_backend="echo", gateway_per_user_owner_scoping=False), tmp_path)
     paths = gateway_paths_from_root(tmp_path / "gateway")
+    kept_files.enable_gateway_on_startup(paths.root)
     processing = paths.processing / "same-request.json"
     write_json_file_atomic(processing, _pending("same-request", "alice", "control-session", status="processing"))
     server = GatewayHTTPServer(0, paths, params=GatewayHTTPServerParams(agent=agent))

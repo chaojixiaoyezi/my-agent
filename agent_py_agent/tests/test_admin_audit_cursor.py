@@ -13,6 +13,7 @@ from agent_py_agent.agent.gateway_parts.request_audit_records import (
     request_outcome_records,
     request_queue_records,
 )
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.gateway_projections import backfill_audit_step
 
 
@@ -25,6 +26,7 @@ def _one_line_is_a_group(monkeypatch):
 def seed(tmp_path, count=7):
     paths = gateway_paths_from_root(tmp_path / "gateway")
     paths.terminal.mkdir(parents=True)
+    kept_files.enable_gateway_on_startup(paths.root)  # 网关启动时就把这些记录收进库，查账的人不是第一个用它的
     index = GatewayHistoryIndex(paths)
     for i in range(count):
         payload = {"id": f"r{i:05}", "status": "done", "owner_id": "local/main", "ended_at": 100,
@@ -171,6 +173,11 @@ def test_archived_terminal_point_lookup_does_not_rebuild_missing_locator(tmp_pat
         page = request_outcome_records(paths, query(request_id="r00000"))
     assert page["entries"][0]["source"] == "terminal"
     locator.unlink()
+    page = request_outcome_records(paths, query(request_id="r00000"))
+    assert page["entries"][0]["source"] == "terminal", "the first look has taken the old index into the gateway database"
+    with sqlite3.connect(paths.root / "gateway_state.sqlite3") as conn:
+        conn.execute("DELETE FROM gw_seg_receipts")
+        conn.execute("DELETE FROM gw_seg_receipts_source")
     before = {str(path) for path in paths.root.rglob("*")}
     page = request_outcome_records(paths, query(request_id="r00000"))
     assert page["coverage"]["status"] == "partial"

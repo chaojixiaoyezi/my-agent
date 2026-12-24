@@ -17,8 +17,17 @@ from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.delivery import DeliveryService, build_default_channel_registry
 from agent_py_agent.agent.scheduler.tool import ScheduleTool
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.identity_store import remember_feishu_display_name
 from agent_py_agent.tests.test_scheduler_claim_projection_receipts import claim_projected_wake
+
+KEPT_VIEW = False
+
+
+@pytest.fixture(autouse=True)
+def _legacy_loose_wake_files():
+    with kept_files.writable_process_scope(False):
+        yield
 
 _FIRST, _PEER = "首轮自己的例行检查", "同户另一项例行检查"
 _OWNER_ID = "ou_own_scope_synthetic"

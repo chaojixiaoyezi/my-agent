@@ -259,15 +259,14 @@ def test_provider_failure_after_ack_retries_through_real_background_loop(tmp_pat
 
 def test_ack_crash_does_not_publish_before_consumption_projection(tmp_path, monkeypatch):
     import hashlib
-    import time
 
-    from agent_py_agent.agent.conversation.guidance_reply_obligations import pending, register
-    from agent_py_agent.tests.kept_helpers import kept_paths, put_kept
+    from agent_py_agent.agent.conversation.guidance_reply_obligations import pending
+    from agent_py_agent.tests.kept_helpers import kept_paths
 
     agent = SimpleAgent(AgentConfig(model_backend='echo'), tmp_path)
     store = agent.conversation_store
     thread = store.threads.create()
-    entry = store.guidance.append_once({'target_type': 'task', 'target_id': 'root', 'message': '补充',
+    store.guidance.append_once({'target_type': 'task', 'target_id': 'root', 'message': '补充',
         'metadata': {'kind': 'active_turn_user_input', 'thread_id': thread.thread_id,
                      'expected_turn_id': 'req-1'}}, dedupe_key='crash-input')
     params = _tool_loop_params(task_id='root')
@@ -284,20 +283,9 @@ def test_ack_crash_does_not_publish_before_consumption_projection(tmp_path, monk
     turn_digest = hashlib.sha256(b'req-1').hexdigest()
     assert pending(store.storage, thread.thread_id, 'root') == ()
     assert store.guidance.receipt('crash-input').status == 'submitted'
-    assert kept_paths(store.storage.guidance_ack_batches_dir / turn_digest, '*.json') == []
+    assert len(kept_paths(store.storage.guidance_ack_batches_dir / turn_digest, '*.json')) == 1
     monkeypatch.setattr(store.guidance.ledger, 'write_receipt', write_receipt)
-    # 若存在已落盘/已入库的确认批次与义务行而回执尚未投影为 consumed，仍不得提前发布，须经 repair_locked 补齐后才可见。
-    receipt = store.guidance.receipt('crash-input')
-    register(store.storage, (receipt.entry,), task_id='root')
-    batch_path = store.storage.guidance_ack_batch_path('req-1', (entry.guidance_id,))
-    put_kept(batch_path, {
-        'schema_version': 'conversation_guidance_ack_batch.v3',
-        'expected_turn_id': 'req-1',
-        'items': [{'guidance_id': entry.guidance_id, 'dedupe_key': 'crash-input'}],
-        'provider_call_id': 'crash-call',
-        'committed_at': time.time(),
-        'consuming_task_id': 'root',
-    })
+    # 权威确认批次已落稳但回执尚未投影为 consumed，仍不得提前发布，须经 repair_locked 补齐后才可见。
     assert pending(store.storage, thread.thread_id, 'root') == ()
     with store.guidance.ledger.turn_guard('req-1'):
         assert store.guidance.acknowledgements.repair_locked('req-1') == 0

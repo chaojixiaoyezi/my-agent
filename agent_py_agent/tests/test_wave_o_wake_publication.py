@@ -1,6 +1,8 @@
 """H1-04：发布时只检查有无旧账，由消费或显式恢复重建责任索引。"""
 
 import errno
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -34,11 +36,25 @@ def _publish(store, thread_id, task_id, *, blocking):
     }, blocking=blocking)
 
 
+def _unbuilt(store):
+    """责任索引像建到一半断电那样：没有任何行，覆盖记为未知。"""
+    owner_root, root_key = publication._wake_runtime_owner(store.storage)
+    with closing(sqlite3.connect(owner_root / "runtime.db")) as conn, conn:
+        conn.execute("DELETE FROM wake_locators WHERE root_key=?", (root_key,))
+        conn.execute("UPDATE wake_meta SET value='unknown' WHERE root_key=? AND key='coverage'", (root_key,))
+
+
+def _coverage(store):
+    owner_root, root_key = publication._wake_runtime_owner(store.storage)
+    with closing(sqlite3.connect(owner_root / "runtime.db")) as conn:
+        return conn.execute("SELECT value FROM wake_meta WHERE root_key=? AND key='coverage'", (root_key,)).fetchone()[0]
+
+
 def test_nonblocking_publication_defers_legacy_rebuild_until_consumption(tmp_path, owner_id, monkeypatch):
     store, thread_id = _store(tmp_path, owner_id)
     old = _publish(store, thread_id, "stask-old", blocking=True)
-    index = store.storage.wake_task_index_path
-    index.unlink()
+    assert _coverage(store) == "complete"
+    _unbuilt(store)
     original_glob = Path.glob
 
     def reject_source_listing(path, *args, **kwargs):
@@ -59,11 +75,13 @@ def test_nonblocking_publication_defers_legacy_rebuild_until_consumption(tmp_pat
         with pytest.raises(BlockingIOError) as caught:
             store.wakes.recover_task_responsibility_index(blocking=False)
         assert caught.value.errno == errno.EAGAIN
-        assert not index.exists()
+        assert _coverage(store) == "unknown"
         assert store.wakes.task_responsibility_report(thread_id, "stask-new")[1] is not None
 
     assert store.wakes.pending_one(old.wake_signal_id) == old
     assert store.wakes.pending_one(new.wake_signal_id) == new
+    store.wakes.recover_task_responsibility_index()
+    assert _coverage(store) == "complete"
     assert store.wakes.mark_handled(old.wake_signal_id).status == "handled"
     assert store.wakes.task_responsibility_report(thread_id, "stask-old") == ([], None)
     assert store.wakes.task_responsibility_report(thread_id, "stask-new") == (

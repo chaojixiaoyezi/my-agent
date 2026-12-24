@@ -270,15 +270,17 @@ def test_partial_durable_source_cannot_cancel_or_enter_failure_retry(tmp_path, o
     import sqlite3
     from contextlib import closing
 
+    from agent_py_agent.agent.runtime_db.schema import runtime_db_path
+
     agent, repo, job, run = _round(tmp_path, owner, readonly=True)
     _legacy_cancelled(agent, _child(agent, run), pid=_dead_pid(), fresh_session_id=False)
     clock = run['waiting_since'] + 4000
     _tick(agent, clock, steps=3)
-    path = (agent.conversation_store.storage.wake_task_index_path if source == 'wake' else agent.subagents.runtime_db.db_path)
-    table = 'locators' if source == 'wake' else 'tool_operations'
+    path = (runtime_db_path(agent.home_paths.owner_home_dir) if source == 'wake' else agent.subagents.runtime_db.db_path)
+    table = 'wake_locators' if source == 'wake' else 'tool_operations'
     if source == 'wake':
         with closing(sqlite3.connect(path)) as conn, conn:
-            conn.execute("UPDATE metadata SET value='unknown' WHERE key='coverage'")
+            conn.execute("UPDATE wake_meta SET value='unknown' WHERE key='coverage'")
     else:
         # 破坏读者依赖的规范表，下一拍恢复同一事实；没有模型或外部工具执行。
         with closing(sqlite3.connect(path)) as conn, conn:
@@ -293,7 +295,7 @@ def test_partial_durable_source_cannot_cancel_or_enter_failure_retry(tmp_path, o
     finally:
         with closing(sqlite3.connect(path)) as conn, conn:
             if source == 'wake':
-                conn.execute("UPDATE metadata SET value='complete' WHERE key='coverage'")
+                conn.execute("UPDATE wake_meta SET value='complete' WHERE key='coverage'")
             else:
                 conn.execute('ALTER TABLE temporarily_unreadable RENAME TO task_runs')
     _advance(agent, clock + 605)
@@ -814,11 +816,11 @@ def test_transient_projection_deadline_keeps_the_original_observation_window(tmp
     original = RuntimeRepository._runtime_connection
     expires = [True]
 
-    def bounded_read(reader, *, deadline=None):
+    def bounded_read(reader, *, deadline=None, **options):
         if reader.read_only and deadline is not None and expires:
             expires.pop()
             deadline = time.monotonic() - 1
-        return original(reader, deadline=deadline)
+        return original(reader, deadline=deadline, **options)
 
     monkeypatch.setattr(RuntimeRepository, '_runtime_connection', bounded_read)
     initial = run['watchdog']['check_at']

@@ -38,7 +38,7 @@ def _processing(paths, request_id: str, **extra):
     path = paths.processing / f"{request_id}.json"
     put_kept(path, {"id": request_id, "kind": "ask", "prompt": "长任务", "attempts": 1,
                     "status": "processing", "turn_phase": "open",
-                    "lease_started_at": time.time() - 10,
+                    "lease_epoch": 1, "lease_owner": "resume-worker", "lease_started_at": time.time() - 10,
                     "execution_attempt_id": f"attempt-{uuid.uuid4().hex}", **extra})
     return path
 

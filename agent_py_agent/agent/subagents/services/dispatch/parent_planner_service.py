@@ -23,6 +23,7 @@ class SubAgentParentPlannerService:
         self.manager = manager
 
     def write_parent_planner_exchange(self, prompt: str, response: str = "") -> tuple[str, str]:
+        self.manager.persistence.open_subagent_stores()
         prompt_path = self.manager.workspace / "parent_planner_prompt.md"
         response_path = self.manager.workspace / "parent_planner_response.md"
         prompt_path.write_text(prompt, encoding="utf-8")
@@ -64,6 +65,7 @@ class SubAgentParentPlannerService:
     ) -> ParentPlannerReport:
         from ...rendering import render_parent_planner_markdown
 
+        self.manager.persistence.open_subagent_stores()
         (self.manager.workspace / "parent_planner_report.json").write_text(
             json.dumps(asdict(report), ensure_ascii=False, indent=2),
             encoding="utf-8",

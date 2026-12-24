@@ -6,6 +6,17 @@ import time
 from pathlib import Path
 
 
+# 函数用途: 记录在这个人的库里时，用行的代次认它；修好（重写）以后代次会变，唤醒才会再试。
+def _row_generation(path) -> tuple[int, ...]:
+    from ..user_space import kept_files
+
+    source = Path(path) if path else None
+    if source is None or kept_files.active_ref(source) is None or not kept_files.exists(source):
+        return ()
+    row = kept_files.stat(source)
+    return row.revision, row.st_size, row.st_mtime_ns
+
+
 class _WakeSourceReadError(ValueError):
     def __init__(self, report):
         self.error_type = str(report.get('error_type') or 'DataCorruptionError')
@@ -18,7 +29,7 @@ class _WakeSourceReadError(ValueError):
         # 仅持久化摘要，避免将本机路径或坏记录内容写入 RuntimeDB。
         self.generation = (
             (path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-            if stat is not None else (path,)
+            if stat is not None else (path, *_row_generation(path))
         )
         super().__init__('唤醒转换来源不可读')
 

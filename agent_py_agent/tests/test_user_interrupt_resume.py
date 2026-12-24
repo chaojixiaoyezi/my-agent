@@ -358,6 +358,7 @@ def _real_agent(tmp_path: Path) -> SimpleAgent:
 def _ask(agent: SimpleAgent, paths, request_id: str, prompt: str) -> dict:
     owner = agent.home_paths.owner_id
     request = {"id": request_id, "kind": "ask", "prompt": prompt, "status": "processing", "turn_phase": "open",
+               "lease_epoch": 1, "lease_owner": "ir-worker",
                "execution_attempt_id": f"ir-attempt-{request_id}",
                "conversation": {"canonical_user_id": owner, "channel": "chat",
                                 "channel_conversation_id": "ir-session", "channel_user_id": owner}}

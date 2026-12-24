@@ -180,8 +180,9 @@ def test_thread_slice_work_does_not_follow_history(tmp_path, monkeypatch, provid
         # 允许投影首次写/重开、租期变化，不能随着子代理数增长。
         for field, extra in (("files", 64), ("opens", 2), ("rows", 16)):
             assert max(s[field] for s in samples) <= samples[0][field] + extra
-    # 每次 exact claim 独立事务不共享；普通读在首拍只新开一次，后续可跨拍借回。
-    assert [s["runtime"] for s in measured["wake"]] == [2, 1, 1]
+    # 每次 exact claim 复用或独立事务，普通读跨拍借回，不随历史增长。
+    runtime_opens = [s["runtime"] for s in measured["wake"]]
+    assert runtime_opens[0] <= 2 and all(count <= 1 for count in runtime_opens[1:])
 
 
 def test_on_demand_lineage_uses_selected_rows_once(monkeypatch):

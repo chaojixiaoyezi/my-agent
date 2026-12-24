@@ -315,6 +315,20 @@ def _query_curator_tool_references(
 # LLM: 候选、正式记忆和人格从规范owner路径只装配一次；AGENTS来源共用同一实例，不覆盖主线Skill与媒体能力。
 #   同一时刻记下默认对话模型主机快照（agent.embedding_chat_host_snapshot，只读目录），供 my-agent 自配向量模型比对。
 # 函数用途: 分阶段委托真实记忆构造叶，并在原时点记录聊天快照、接原AGENTS来源。
+# LLM: 后面每一步都先看一眼这个库里的记录；看的人只读，碰到坏库修不了，这个人就一直起不来。
+#   打开仓库会当场抢救坏库：读得出的都留下，坏的那份另存，不重做坏掉以前的事。
+# 函数用途: 建这个人的助手之前，先把他的库打开一次。
+def _open_person_database(agent: SimpleAgent) -> None:
+    from .runtime_db.execution_mode import ExecutionMode, resolve_execution_mode
+    from .runtime_db.repository import RuntimeRepository
+    from .runtime_db.schema import runtime_db_path
+
+    home = agent.home_paths.owner_home_dir
+    explicit = str(getattr(agent.config, "execution_mode", "") or "")  # absent: 没写执行方式的配置按有没有用户目录推断，与子代理管理器一致
+    if resolve_execution_mode(explicit, has_home_dir=bool(home)) is ExecutionMode.MANAGED:
+        RuntimeRepository(runtime_db_path(home))
+
+
 def _wire_memory_authorities(
     agent: object,
     config: AgentConfig,
@@ -633,6 +647,7 @@ class SimpleAgent(
         paths = self.runtime_path_resolution.paths
         apply_runtime_paths_to_config(config, self.runtime_path_resolution)
         with measure_restart_startup("db_open"):
+            _open_person_database(self)
             _wire_memory_authorities(self, config, paths)
         self.prompts = PromptBuilder(
             config,

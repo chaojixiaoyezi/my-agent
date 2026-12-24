@@ -15,6 +15,7 @@ import sqlite3
 import sys
 import time
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,11 @@ _TESTS = str(Path(__file__).resolve().parent) + os.sep
 _REAL: dict[tuple[Any, str], Callable[..., Any]] = {}
 _WRAPPED: dict[tuple[Any, str], Callable[..., Any]] = {}
 _UNREADABLE = (OSError, sqlite3.Error, RuntimeError, ValueError)
+
+
+# 函数用途: 看一眼一条记录：用产品自己的只读看法，没人开着的库不留下日志文件，目录的时间也不动。
+def _look(ref: KeptFileRef | None) -> Any:
+    return nullcontext() if ref is None else kept_files.readonly_probe_scope(ref.root, scope=ref.family.scope)
 
 
 def _from_test(owner: Any, name: str) -> bool:
@@ -49,13 +55,23 @@ def _ref(path: Any) -> KeptFileRef | None:
     full = Path(os.path.abspath(os.fspath(path)))
     ref = resolve_kept_path(full)
     try:
-        return ref if ref is not None and kept_files.is_family_marked(ref.root, ref.family) else None
+        with _look(ref):
+            return ref if ref is not None and kept_files.is_family_marked(ref.root, ref.family) else None
     except _UNREADABLE:
         return None
 
 
 def _has_row(path: Any) -> bool:
-    return _ref(path) is not None and kept_files.exists(Path(os.path.abspath(path)))
+    ref = _ref(path)
+    if ref is None:
+        return False
+    with _look(ref):
+        return kept_files.exists(_full(path))
+
+
+def _row_body(path: Path) -> bytes:
+    with _look(resolve_kept_path(path)):
+        return kept_files.read(path)
 
 
 def _full(path: Any) -> Path:
@@ -99,7 +115,7 @@ def _rows_below(directory: Path, *, below: bool) -> list[Path]:
     found = []
     for root, scope in _roots(directory, below=below):
         try:
-            with kept_files._borrow_read_connection(root, scope) as conn:
+            with kept_files.readonly_probe_scope(root, scope=scope), kept_files._borrow_read_connection(root, scope) as conn:
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE name='kept_files'").fetchone() is None:
                     continue
                 rows = conn.execute("SELECT family, key FROM kept_files").fetchall()
@@ -114,7 +130,8 @@ def _rows_below(directory: Path, *, below: bool) -> list[Path]:
 
 
 def _stat_result(path: Path) -> os.stat_result:
-    info = kept_files.stat_file(path)
+    with _look(resolve_kept_path(path)):
+        info = kept_files.stat_file(path)
     ns = info.st_mtime_ns
     second = ns / 1_000_000_000
     return os.stat_result(
@@ -145,7 +162,7 @@ def _open_row(path: Path, mode: str, encoding, errors, newline):
     if kind == "x" and kept_files.exists(path):
         raise FileExistsError(path)
     if kind == "r":
-        raw: Any = io.BytesIO(kept_files.read(path))
+        raw: Any = io.BytesIO(_row_body(path))
     else:
         body = kept_files.read(path) if kind in {"a", "a+", "r+"} and kept_files.exists(path) else b""
         raw = _RowWriter(path, body, len(body) if kind.startswith("a") else 0)
@@ -186,7 +203,7 @@ def _write(path: Any, data: bytes) -> bool:
 def _reader(real):
     def read(path, *args, **kwargs):
         if _has_row(path):
-            data = kept_files.read(_full(path))
+            data = _row_body(_full(path))
             if real.__name__ == "read_bytes":
                 return data
             encoding = kwargs.get("encoding", args[0] if args else None) or "utf-8"

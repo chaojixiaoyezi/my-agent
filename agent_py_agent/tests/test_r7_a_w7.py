@@ -68,14 +68,17 @@ def test_inventory_link_keeps_real_derived_and_fast_lane_gates_open(tmp_path, qu
                                  metadata={"status": "done"})
     with sqlite3.connect(store.db_path) as connection:
         connection.execute("UPDATE records SET created_at=?,updated_at=?", (1, 1))
+    settled_retention = False
     for tick in range(64):
         result = owner_maintenance.run_owner_retention_if_due(home, now=NOW.timestamp() + tick,
             include_global_indexes=False, quota_max_ms=5000)
-        if result.retention is not None:
+        if result.retention is not None and not result.retention.scan_partial:
             assert owner_maintenance._retention_deletion_safe(result.retention)
+            settled_retention = True
         marker = json.loads((home.owner_data_dir / "maintenance.json").read_text())
         if not marker.get("maintenance_partial") and store.get_record(record.id) is None:
             break
+    assert settled_retention
     assert store.get_record(record.id) is None
     assert marker["derived_records_pruned"]["executed"]
     # 工作流回执已经退役；确认当前维护轮实际发布了保留放行裁决。

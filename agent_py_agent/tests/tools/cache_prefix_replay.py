@@ -258,20 +258,21 @@ def replay(channel, sessions, turns, server, *, child_wake_timeout=None):
             )
             if errors or not request_history.history_repair_ready(progress):
                 raise RuntimeError(f"历史索引未就绪，请核对本线程历史 {progress} {errors}")
+            from agent_py_agent.agent.common.json_io import write_json_file_atomic
+
             rid = f"rc-{label.lower()}-{next(self.asks)}"
             path = self.paths.processing / f"{rid}.json"
-            path.write_bytes(
-                encode(
-                    dict(
-                        id=rid,
-                        kind="ask",
-                        prompt=prompt,
-                        status="processing",
-                        turn_phase="open",
-                        execution_attempt_id=f"rc-attempt-{rid}",
-                        conversation=self._conversation(label),
-                    )
-                )
+            write_json_file_atomic(
+                path,
+                dict(
+                    id=rid,
+                    kind="ask",
+                    prompt=prompt,
+                    status="processing",
+                    turn_phase="open",
+                    execution_attempt_id=f"rc-attempt-{rid}",
+                    conversation=self._conversation(label),
+                ),
             )
             with register_interruptible(conversation_request_interrupt_name(rid)):
                 response = request_execution._handle_gateway_request(self.agent, path)

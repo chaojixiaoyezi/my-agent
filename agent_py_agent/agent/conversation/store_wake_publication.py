@@ -33,6 +33,7 @@ from ..common.opaque_id import validate_opaque_id
 from ..gateway_parts.io import locked_file_transition
 from ..io.verified_read_cache import registry_directory_key
 from ..runtime_db.recovery_guard import sqlite_attempt_busy_timeout
+from ..runtime_db.schema import RuntimeWriteFence
 from ..runtime_errors import (
     DataCorruptionError,
     RecoverableRuntimeError,
@@ -226,8 +227,10 @@ def _runtime_wake_read_conn(owner_root: Path, *, blocking: bool = True):
             if not conn.in_transaction:
                 if not blocking:
                     snapshot.enter_context(sqlite_attempt_busy_timeout(conn, 0))
-                conn.execute("BEGIN")
-                snapshot.callback(conn.execute, "ROLLBACK")  # 与显式 BEGIN 配对；不关闭外层写事务。
+                # 写门会把 BEGIN 换成拿写锁；这里只要一份前后一致的读快照，直接在原连接上开，不等写的人，也不挡他们。
+                native = conn._connection if isinstance(conn, RuntimeWriteFence) else conn
+                native.execute("BEGIN")
+                snapshot.callback(native.rollback)  # 与上面的 BEGIN 配对；不关闭外层写事务。
             yield conn
     except sqlite3.OperationalError as exc:
         if not blocking and is_sqlite_busy(exc):
@@ -1116,7 +1119,7 @@ def _advance_root_page(storage, conn, directories, limit, debt, *, root_key: str
     if debt is not None and debt.following is not None:
         position = debt.following
         faults = {fault.source: fault for fault in debt.failures}
-    elif inspection is not None and _same_failed_sources(debt.failures):
+    elif debt is not None and inspection is not None and _same_failed_sources(debt.failures):
         # 本轮已经完成清点，确证同一坏件时保留证据，不必重读原件。
         return _RootPageAdvance(False, debt.failures, checkpoint, inspection=inspection)
     if inspection is None:

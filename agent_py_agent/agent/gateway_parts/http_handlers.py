@@ -103,6 +103,7 @@ from ..tooling.delegated_scope import delegated_read_only_scope, is_delegated_re
 from ..tooling.operation_verification import public_operation_verification
 from ..turn_end import TURN_END_REASONS, result_turn_end_reason
 from ..user_space import kept_files
+from ..user_space.kept_file_families import resolve_kept_path
 from ..user_space.owner_resolver import (
     _owner_id,
     home_paths_with_owner,
@@ -532,8 +533,6 @@ class _StatusRequestCounts(ReadView):
             cursor, self._cursor = self._cursor, None
         if cursor is not None:
             cursor[2].close()
-        from ..user_space import kept_files
-
         kept_files.close_connections(self.paths.root, scope="gateway")
 
     def _continue_build_locked(self, entry):
@@ -2638,8 +2637,6 @@ def _notice_path_stamp(path: Path | None) -> tuple | None:
     """只做单次 os.stat（不打开 fd，不破坏 SQLite POSIX fcntl 锁）；未知错误返回 None 强制回退全读。"""
     if path is None:
         return None
-    from ..user_space import kept_files
-
     try:
         if kept_files.active_ref(path) is not None:
             st = kept_files.stat(path)
@@ -3412,8 +3409,6 @@ def _gateway_notice_failure_kind(error, default="corrupt_or_unknown"):
 def _user_readonly_probe(store: object):
     if not isinstance(store, ConversationStore):
         return nullcontext()
-    from ..user_space.kept_file_families import resolve_kept_path
-
     ref = resolve_kept_path(store.storage.bindings_path)
     return nullcontext() if ref is None else kept_files.readonly_probe_scope(ref.root, scope="user")
 

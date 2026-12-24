@@ -164,24 +164,24 @@ def test_restart_with_last_published_cursor_after_dedupe_unlink(tmp_path, provid
         pass
 
     tripped = False
-    real_remove = kept_files.remove
+    real_delete = kept_files.delete_row_cas
 
     def interrupt_kept(path, *args, **kwargs):
         nonlocal tripped
-        result = real_remove(path, *args, **kwargs)
+        result = real_delete(path, *args, **kwargs)
         if Path(path) == pair[2] and not tripped:
             tripped = True
             raise LostPage
         return result
 
     with monkeypatch.context() as patch:
-        patch.setattr(kept_files, 'remove', interrupt_kept)
+        patch.setattr(kept_files, 'delete_row_cas', interrupt_kept)
         for n in range(60):
             try:
                 req, _ = visit(req, busy, n)
             except LostPage:
                 break
-    assert tripped and kept_exists(pair[0]) and not kept_exists(pair[2])
+    assert tripped and kept_exists(pair[0]) and kept_exists(pair[2])
     for n in range(100):
         req, _ = visit(req, busy, f'restarted-{n}')
     assert sample([pair]) == (0,) * 4 and sample([fresh]) == (1,) * 4

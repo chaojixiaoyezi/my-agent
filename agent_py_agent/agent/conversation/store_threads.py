@@ -530,6 +530,11 @@ def _clear_cached_threads() -> None:
         _THREAD_RECORD_CACHE_TOTAL_BYTES = 0
 
 
+# 函数用途: 磁盘或这个人的库读不出这条会话时，给出跟读坏文件一样的结构化错误，由调用方按「暂时读不到」处理，不当成会话不存在。
+def _thread_storage_error(exc: BaseException, thread_id: str, key: str) -> dict[str, Any]:
+    return {**runtime_error_report(exc, context="conversation.thread.read"), "thread_id": thread_id, "path": key}
+
+
 # LLM: 默认克隆保持公开隔离；clone=False仅供模块内只读筛选排序，返回前必须克隆最终切片，错误及磁盘校验不变。
 # 函数用途: 读取稳定线程快照，内部列表扫描可避免对不会返回的线程深拷贝。
 def _read_thread_record_report(
@@ -546,6 +551,8 @@ def _read_thread_record_report(
                 _drop_thread_overlay(path)
                 _drop_cached_thread(path)
                 return None, None
+            except (OSError, sqlite3.Error) as exc:
+                return None, _thread_storage_error(exc, actual_thread_id, key)
             overlay = _THREAD_OVERLAYS.get(path_key)
             if overlay is not None and overlay.base_revision != st.revision:
                 _THREAD_OVERLAYS.pop(path_key, None)
@@ -567,7 +574,10 @@ def _read_thread_record_report(
                             hit = cached.thread
                 if hit is not None:
                     return (_clone_cached_thread(hit) if clone else hit), None
-        found = kept_files.read_with_stat(path)
+        try:
+            found = kept_files.read_with_stat(path)
+        except (OSError, sqlite3.Error) as exc:
+            return None, _thread_storage_error(exc, actual_thread_id, key)
         if found is None:
             _drop_thread_overlay(path)
             _drop_cached_thread(path)

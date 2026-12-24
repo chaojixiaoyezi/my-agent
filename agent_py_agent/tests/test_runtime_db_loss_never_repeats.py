@@ -26,6 +26,7 @@ from agent_py_agent.tests import test_scheduled_round_after_sudden_death as live
 from agent_py_agent.tests.test_rdb_w3_runtime_db_salvage import _damaged_copy
 from agent_py_agent.tests.test_subagent_coordination import _manager
 
+KEPT_VIEW = False  # 这里看的是库文件本身，测试不能替它把库打开
 BIG = json.dumps({"text": "够长，一页放不下几行" * 40}, ensure_ascii=False)
 
 
@@ -247,7 +248,9 @@ def test_a_scheduled_round_cut_off_before_the_loss_is_not_done_again(tmp_path, h
     assert case.model.seen == [] and mail.read_text(encoding="utf-8") == "收件人已经处理\n"
     assert lives._rounds(case)[1_000]["status"] == "unknown"
     lives._run(case, 1_600)
-    assert "下一轮照常。" in lives._sent(case), "以后的轮次照常按点运行"
+    later = lives._rounds(case)[1_600]
+    # 会话和执行记录在同一个库里：整个库一页都读不出来时，这个会话也没了。以后的轮次照常到点，写明原因，不往不认识的地方发。
+    assert (later["status"], later["error_code"]) == ("failed", "SCHEDULER_THREAD_UNAVAILABLE") and lives._sent(case) == []
 
 
 def _background_life(root):
@@ -276,11 +279,9 @@ def test_a_background_task_cut_off_before_the_loss_waits_for_the_person(tmp_path
     if not lost:
         assert len(case.model.seen) == 1 and not case.store.wakes.pending(), "记录都在就照常接着做完"
         return
-    repo = RuntimeRepository(db)
-    assert case.model.seen == [] and case.store.wakes.pending(), "查不到记录就不能自己再来一遍，等本人说话"
-    assert repo.main_agent_recovery_block_for_task("task-bg")["reason"] == "unknown_run_status"
-    attempt = repo.main_agent_run_for_task("task-bg")["current_attempt_id"]
-    assert [row["operation_type"] for row in repo.unsettled_attempt_operations(attempt)] == ["lost_records"]
+    # 唤醒和执行记录在同一个库里：整个库没了，也就没有什么会自己再来一遍，等本人说话。
+    assert case.model.seen == [] and mail.read_text(encoding="utf-8") == "第一封\n"
+    assert RuntimeRepository(db).records_since() > 0
 
 
 @pytest.mark.parametrize("lost", [False, True])

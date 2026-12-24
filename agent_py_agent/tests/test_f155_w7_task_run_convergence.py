@@ -153,16 +153,13 @@ def test_empty_wrapper_requires_certified_absence(world, complete):
 
 def test_cold_readonly_repository_creates_no_application_lock_or_schema(world, tmp_path):
     import sqlite3
+    from contextlib import closing
 
     directory = tmp_path / 'cold'
     directory.mkdir(mode=0o700)
     path = directory / 'runtime.db'
-    with world.repo._runtime_connection() as source:
-        destination = sqlite3.connect(path)
-        try:
-            source.backup(destination)
-        finally:
-            destination.close()
+    with closing(sqlite3.connect(world.repo.db_path)) as source, closing(sqlite3.connect(path)) as destination:
+        source.backup(destination)
     before = path.read_bytes()
     reader = RuntimeRepository(path, read_only=True)
     assert reader.get_task_run(world.run['task_run_id']) is not None

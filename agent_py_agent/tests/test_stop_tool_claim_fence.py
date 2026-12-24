@@ -241,6 +241,9 @@ def test_sqlite_busy_fence_recovers_on_original_stop_lane(gateway, monkeypatch, 
         "agent_run_id": run["agent_run_id"], "attempt_id": run["attempt_id"],
     })
 
+    # 真实的人早就用过领取记录和插话的几张表；停止不是第一个用它们的，不会在这时候才搬。
+    agent.conversation_store.claims.load_report(thread.thread_id)
+    agent.conversation_store.guidance.recovery.reject_pending("earlier-turn")
     ready, cancel, exit_allowed = Event(), Event(), Event()
     begin, locked, attempted = Event(), Event(), Event()
     execute = RuntimeWriteFence.execute
