@@ -340,3 +340,42 @@ def test_publication_resumes_after_device_renumbering(tmp_path, phase, replaced,
         assert result["published_identity"] == candidate_identity
         assert not marker.exists() and not candidate.exists()
         assert _counts(db)["runtime_events"] == 17
+
+
+def _wipe_a_middle_leaf(path, table):
+    """抹掉这张表中间的一个叶子页；叶子页 0x0D 属于有行号的表，0x0A 属于按主键存的表。"""
+    with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True)) as conn:
+        size = conn.execute("PRAGMA page_size").fetchone()[0]
+        page = conn.execute("SELECT rootpage FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()[0]
+    with path.open("r+b") as stream:
+        while True:
+            stream.seek((page - 1) * size)
+            body = stream.read(size)
+            if body[0] in (0x0D, 0x0A):
+                break
+            assert body[0] in (0x05, 0x02)
+            middle = int.from_bytes(body[3:5], "big") // 2
+            cell = int.from_bytes(body[12 + 2 * middle:14 + 2 * middle], "big")
+            page = int.from_bytes(body[cell:cell + 4], "big")
+        stream.seek((page - 1) * size)
+        stream.write(bytes(size))
+
+
+@pytest.mark.parametrize("table", ["tasks", "tok_turns"])
+def test_one_damaged_page_loses_only_that_page(tmp_path, table):
+    """有行号的表按行号、没有行号的表（用量账这类）按主键一行行抢救：坏一页只少那一页上的行。"""
+    source = _source(tmp_path / "source/runtime.db")
+    with closing(sqlite3.connect(source)) as conn:
+        conn.executemany("INSERT INTO tasks(task_id,owner_id,title,goal,created_at,updated_at) VALUES(?,?,?,?,?,?)", (
+            (f"task-{number:05d}", "local/main", "样本", "x" * 200, number, number) for number in range(1000)))
+        conn.executemany("INSERT INTO tok_turns VALUES(?,?,?,?,?,?)", (
+            ("root", f"session-{number // 100:03d}", number, f"turn-{number}", "7", "x" * 200) for number in range(1000)))
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        whole = set(conn.execute(f"SELECT * FROM {table}"))
+    _wipe_a_middle_leaf(source, table)
+    result = salvage.salvage_runtime_db(source, tmp_path / "recovered/runtime.db")
+    with closing(sqlite3.connect(result.target)) as conn:
+        kept = set(conn.execute(f"SELECT * FROM {table}"))
+    assert result.tables[table]["error"] and result.tables[table]["copied"] == len(kept)
+    assert kept < whole and 0 < len(whole) - len(kept) < 40

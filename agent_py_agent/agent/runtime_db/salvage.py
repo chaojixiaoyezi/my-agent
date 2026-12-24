@@ -134,25 +134,37 @@ def _read_batch(conn, sql, parameters):
     return batch, ""
 
 
+def _row_order(conn, table):
+    """一行行读时按什么排：有行号的表按 rowid，WITHOUT ROWID 的表按它的主键。"""
+    if not _rows(conn, "SELECT wr FROM pragma_table_list WHERE schema='src' AND name=?", (table,))[0][0]:
+        return ("rowid",)
+    columns = _rows(conn, f"PRAGMA src.table_info({_quote(table)})")
+    return tuple(_quote(row[1]) for row in sorted(columns, key=lambda row: row[5]) if row[5])
+
+
 def _copy_readable_rows(conn, table):
     """坏一页只丢那一页：从头读到坏处，再从尾倒着读到坏处，两段都留下。先读完一批再写，坏页的读错不落在写事务里。"""
     from ..memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
 
     names = ",".join(map(_quote, _columns(conn, table)))
     insert = f"INSERT OR IGNORE INTO main.{_quote(table)}({names}) VALUES({','.join('?' * (names.count(',') + 1))})"
-    before, edges = conn.total_changes, {"ASC": -(1 << 63), "DESC": (1 << 63) - 1}
-    for order in edges:
+    keys = _row_order(conn, table)
+    marks = ",".join("?" * len(keys))
+    before, edges = conn.total_changes, {}
+    for order, beyond in (("ASC", ">"), ("DESC", "<")):
         damaged = ""
         while not damaged:
+            unread = " AND ".join(f"({','.join(keys)}) {sign} ({marks})" for sign in edges) or "1"
             batch, damaged = _read_batch(
-                conn, f"SELECT rowid,{names} FROM src.{_quote(table)} NOT INDEXED WHERE rowid > ? AND rowid < ? "
-                f"ORDER BY rowid {order} LIMIT ?", (*edges.values(), RETENTION_SCAN_SLICE_ENTRIES))
+                conn, f"SELECT {','.join(keys)},{names} FROM src.{_quote(table)} NOT INDEXED WHERE {unread} "
+                f"ORDER BY {','.join(f'{key} {order}' for key in keys)} LIMIT ?",
+                (*(value for edge in edges.values() for value in edge), RETENTION_SCAN_SLICE_ENTRIES))
             if not batch:
                 break
-            with closing(conn.executemany(insert, (row[1:] for row in batch))):
+            with closing(conn.executemany(insert, (row[len(keys):] for row in batch))):
                 pass
             conn.commit()
-            edges[order] = batch[-1][0]
+            edges[beyond] = tuple(batch[-1][:len(keys)])
     return conn.total_changes - before
 
 
