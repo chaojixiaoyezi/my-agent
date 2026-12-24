@@ -11,6 +11,7 @@ import sqlite3
 import stat
 import time
 import uuid
+from collections import Counter
 from contextlib import ExitStack, closing
 from decimal import Decimal, DecimalException
 from pathlib import Path
@@ -204,7 +205,7 @@ def _observe(fd, name):
                              info.st_size, info.st_mtime_ns, info.st_ctime_ns])
 
 
-def _export_source(conn, row, *, size_only=False, admitted=False):
+def _export_evidence(conn, row, *, size_only=False, admitted=False):
     # 调用者已从本轮正向清单（容量预检也可来自已验版本的 pending）选中当前行；
     # 这不是开户或给无票行补正文的入口。
     with body_read_view(conn):
@@ -218,17 +219,53 @@ def _export_source(conn, row, *, size_only=False, admitted=False):
                 raise
             body = None  # 1217.1 旧短件登记仅证明这一行；完整预览仍须逐字节验哈希。
         if body is not None:
-            return body.length if size_only else body.raw
+            return (body.length if size_only else body.raw), True
         raw = complete_preview(row)
         _require(raw is not None, "INVENTORY_CHANGED")
-        return len(raw) if size_only else raw
+        return (len(raw) if size_only else raw), False
+
+
+def _export_source(conn, row, *, size_only=False, admitted=False):
+    value, _stored = _export_evidence(conn, row, size_only=size_only, admitted=admitted)
+    return value
+
+
+class BodyExportIncomplete(ValueError):
+    def __init__(self, retained, reasons):
+        self.retained = retained
+        self.reasons = dict(reasons)
+        unaccounted = retained - sum(reasons.values())
+        if unaccounted > 0:
+            self.reasons["unverified"] = unaccounted
+        super().__init__(f"LOCAL_STORE_EXPORT_INCOMPLETE: retained_versions={retained} reasons={self.reasons}")
+
+
+def _body_tables(conn):
+    return tuple(r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('ls_body','ls_body_revision')"))
+
+
+def _body_version_count(conn, tables):
+    if not tables:
+        return 0
+    union = " UNION ".join(f"SELECT DISTINCT record_id,revision FROM {table}" for table in tables)
+    return conn.execute(f"SELECT count(*) FROM ({union})").fetchone()[0]
+
+
+def _settle_verified(conn, tables, keys, *, clear):
+    # keys 只来自本次按记录版本取出的精确字节，并已经逐字节重读发布的文件。
+    if clear:
+        for table in tables:
+            conn.executemany(f"DELETE FROM {table} WHERE record_id=? AND revision=?", keys)
+        return 0
+    return len(keys)
 
 
 def _restore_page(conn, store, rows, token, pending, writing, digest, result):
     # 页内复用桶 fd；登记时见到的旧件只做不跟随的 stat，绝不开正文、改权限或动链接。
     # 旧件身份随页意图先于任何暂存提交，续做不能把自己先前暂存的件重归为旧件。
     fresh = writing and pending is None
-    directories, missing = {}, []
+    directories, missing, verified, skipped_keys = {}, [], [], []
     with ExitStack() as stack:
         for row in rows:
             rid = row["rowid"]
@@ -239,9 +276,7 @@ def _restore_page(conn, store, rows, token, pending, writing, digest, result):
             current = inventory.version(row)
             changed = current != row["version"]
             path = managed_body(store, row)
-            raw = None if changed else complete_preview(row)
-            _require(path is not None and (changed or raw is not None or stored_byte_length(conn, row) is not None),
-                     "INVENTORY_CHANGED")
+            _require(path is not None, "INVENTORY_CHANGED")
             if path.parent not in directories:
                 try:
                     fd = open_directory_beneath(store.root, path.parent.relative_to(store.root).parts,
@@ -267,11 +302,15 @@ def _restore_page(conn, store, rows, token, pending, writing, digest, result):
                     present = stamp
             if present is not None:
                 _require(present == stamp, "PRESENT_CHANGED")
-                # A pre-existing leaf is never opened or overwritten. Do not claim byte equality
-                # from its size when the legacy short-preview proof does not apply.
-                reason = ("reexternalized" if changed else "preexisting_unverified" if raw is None
-                          else inventory.reason_for(target, raw))
+                # 原有文件只看元数据。使用实际库中字节长度，不把换行归一化的预览当物理长度。
+                reason = "reexternalized"
+                if not changed:
+                    raw = _export_source(conn, row, admitted=True)
+                    reason = inventory.reason_for(target, raw)
+                    if reason == "present":
+                        reason = "preexisting_unverified"
                 inventory.note(result, reason, rid)
+                skipped_keys.append(((row["id"], current), reason))
             else:
                 missing.append((rid, fd, path.name, row, target))
             # 未改写行保持旧批次的摘要格式；跳过的改写行另绑定当前记录版本。
@@ -283,16 +322,28 @@ def _restore_page(conn, store, rows, token, pending, writing, digest, result):
         if writing:
             nonce = _intent(conn, token, page_digest, rows, pending)
         for rid, fd, name, row, target in missing:
-            raw = _export_source(conn, row, admitted=True)
+            raw, stored = _export_evidence(conn, row, admitted=True)
             temp = None
             if writing:
                 key = f"{token}:{nonce}:{page_digest}:{rid}".encode()
                 temp = ".export-local-" + hashlib.sha256(key).hexdigest()
-            _publish(fd, name, raw, temp, target, row["updated_at"])
+            if not writing and stored:
+                reason = "missing" if target is None else inventory.reason_for(target, raw)
+                if reason == "present" and _read(fd, name, target, 1, raw) != raw:
+                    reason = "differs"
+                if reason != "present":
+                    inventory.note(result, reason, rid)
+                    skipped_keys.append(((row["id"], row["version"]), reason))
+                    continue
+            else:
+                _publish(fd, name, raw, temp, target, row["updated_at"])
             result["restored"] += 1
+            if stored:
+                verified.append((row["id"], row["version"]))
+    return verified, skipped_keys
 
 
-def _restore_pages(conn, store, token, cursor, verify_only):
+def _restore_pages(conn, store, token, cursor, verify_only, *, clear=False):
     saved = _read_local_state(conn, _EXPORT_KEY)
     pending = None if saved is None else json.loads(saved)
     _require(pending is None or pending.get("token") == token, "INTENT_CHANGED")
@@ -305,13 +356,20 @@ def _restore_pages(conn, store, token, cursor, verify_only):
         inventory.clear_pending(cursor)
         _write_local_state(conn, SHORT_BODY_CURSOR, json.dumps(cursor, sort_keys=True))
     result = dict(restored=0, skipped=cursor["skipped"], samples=cursor["samples"])
-    after, seen = None, 0
+    after, seen, verified_count = None, 0, 0
+    tables = _body_tables(conn)
+    reasons = Counter()
     digest = hashlib.sha256()
     while rows := _page(conn, after):
         # 续做时重验此前每页，页摘要串接前缀，不能只靠最后一个 rowid 证明完整性。
         before = pending is not None and rows[0]["rowid"] < pending["first"]
         writing = not done and not before
-        _restore_page(conn, store, rows, token, pending, writing, digest, result)
+        keys, skipped_keys = _restore_page(conn, store, rows, token, pending, writing, digest, result)
+        verified_count += _settle_verified(conn, tables, keys, clear=clear)
+        if "ls_body_revision" in tables:
+            for key, reason in skipped_keys:
+                if conn.execute("SELECT 1 FROM ls_body_revision WHERE record_id=? AND revision=?", key).fetchone():
+                    reasons[reason] += 1
         if writing:
             pending = None
         after = rows[-1]["rowid"]
@@ -320,7 +378,10 @@ def _restore_pages(conn, store, token, cursor, verify_only):
     receipt = dict(token=token, complete=digest.hexdigest())
     if done:
         _require(done == receipt, "INVENTORY_CHANGED")
-    else:
+    retained = _body_version_count(conn, tables) - verified_count
+    if retained:
+        raise BodyExportIncomplete(retained, reasons)
+    if not done:
         _write_local_state(conn, _EXPORT_KEY, json.dumps(receipt))
         conn.commit()
     return result
@@ -340,17 +401,12 @@ def _run(conn, store, token, epoch, verify_only, lowered, cleanup):
     # runtime.db 已成功降代，才在 local.db 同一次提交中撤销写票、删除清单并签收。
     # 两库之间中断，原清单仍在，原批次可复验并补收尾；清单不在时必须核对同批签收。
     conn.execute("BEGIN IMMEDIATE")
-    receipt = json.loads(_read_local_state(conn, _EXPORT_KEY) or "{}")
-    _require(lowered and receipt.get("token") == token and "complete" in receipt, "INTENT_CHANGED")
+    _require(lowered, "INTENT_CHANGED")
     _require(_read_local_state(conn, SHORT_BODY_CURSOR) == saved, "INVENTORY_CHANGED")
+    _restore_pages(conn, store, token, cursor, verify_only=True, clear=True)
     if inventory.due_layout(conn, cursor):
         conn.execute("DROP TABLE maintenance_short_body_due")
     conn.execute("DROP TABLE maintenance_short_bodies")
-    for body_table in ("ls_body", "ls_body_revision"):
-        if conn.execute(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (body_table,),
-        ).fetchone() is not None:
-            conn.execute(f"DELETE FROM {body_table}")
     conn.execute("DELETE FROM metadata WHERE key IN (?,?)", (SHORT_BODY_CURSOR, _EXPORT_KEY))
     _write_local_state(conn, inventory.CLOSED_KEY, token)
     conn.commit()
@@ -375,6 +431,11 @@ def export_local_store_bodies(db_path: str | Path, *, clear_db_bodies: bool = Fa
             conn.execute("PRAGMA synchronous=FULL")
             if downgrade_pending(conn):
                 raise ValueError(FTS_PENDING)
+            if clear_db_bodies:
+                conn.execute("BEGIN IMMEDIATE")
+            tables = _body_tables(conn)
+            reasons = {}
+            verified_count = 0
             nonce = uuid.uuid4().hex
             after = None
             while True:
@@ -387,6 +448,7 @@ def export_local_store_bodies(db_path: str | Path, *, clear_db_bodies: bool = Fa
                 if not rows:
                     break
                 directories: dict[Path, int] = {}
+                verified = []
                 with ExitStack() as stack:
                     for row in rows:
                         path = managed_body(store, row)
@@ -417,23 +479,28 @@ def export_local_store_bodies(db_path: str | Path, *, clear_db_bodies: bool = Fa
                                 "NOT_PRIVATE",
                             )
                             present += 1
+                            if stored is not None:
+                                reason = inventory.reason_for(target, raw)
+                                if reason == "present":
+                                    reason = "preexisting_unverified"
+                                reasons[reason] = reasons.get(reason, 0) + 1
                             continue
                         temp = ".export-local-" + hashlib.sha256(
                             f"standalone:{nonce}:{row['rowid']}".encode(),
                         ).hexdigest()
                         _publish(fd, path.name, raw, temp, None, row["updated_at"])
                         restored += 1
+                        if stored is not None:
+                            verified.append((row["id"], inventory.version(row)))
+                verified_count += _settle_verified(conn, tables, verified, clear=clear_db_bodies)
                 after = rows[-1]["rowid"]
-            if clear_db_bodies:
-                conn.execute("BEGIN IMMEDIATE")
-                for body_table in ("ls_body", "ls_body_revision"):
-                    if conn.execute(
-                        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (body_table,),
-                    ).fetchone() is not None:
-                        conn.execute(f"DELETE FROM {body_table}")
-                conn.commit()
+            retained = _body_version_count(conn, tables) - verified_count
             verify()
             _require(os.path.samestat(before, _regular_file_stat(db, require_owner=True)), "DATABASE")
+            if clear_db_bodies:
+                conn.commit()
+            if retained:
+                raise BodyExportIncomplete(retained, reasons)
     return {"restored": restored, "present": present}
 
 
