@@ -89,6 +89,7 @@ from ..conversation.message_stream import NoticeDisplayCapabilities
 from ..conversation.store import ConversationStore
 from ..conversation.store_usage import unknown_purpose_key_counts
 from ..delivery.registry import NOTIFY_CHANNEL, notify_bot_facts
+from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..io.sqlite_pool import sqlite_capacity_class
 from ..observability.concurrency_metrics import gateway_request_enqueued
 from ..owner_scoped_pool import _config_with_owner
@@ -2346,9 +2347,17 @@ def handle_client_turn_stop(handler, server) -> None:
         # 预分配编号早于回执落盘。只有已进入执行且由网关负责对账的操作才能切到只读查询。
         reference = gateway_http_effect_reference()
         bound = reference if reference and reference.kind == "control" and reference.reconciliation_owner else None
-        handler._send_json(500, {"ok": False, "error_code": getattr(error, "error_code", type(error).__name__),
-                                 "message": "停止回执暂时无法确认，客户端将自动核对原请求。",
-                                 **_effect_status_details(bound)})
+        retryable_read = isinstance(error, ProjectionReadUnavailableError) and bool(error.retryable)
+        status = 503 if retryable_read else 500
+        payload = {
+            "ok": False,
+            "error_code": getattr(error, "error_code", type(error).__name__),
+            "message": "停止回执暂时无法确认，客户端将自动核对原请求。",
+            **_effect_status_details(bound),
+        }
+        if retryable_read:
+            payload.update(retryable=True, effect_outcome=error.effect_outcome)
+        handler._send_json(status, payload)
         return
     except ValueError as error:
         handler._send_json(400, {"error": str(error), "error_code": "INVALID_ARGUMENTS"})
