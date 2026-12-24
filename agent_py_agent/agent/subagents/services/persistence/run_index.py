@@ -695,7 +695,7 @@ class SubagentRunIndex:
         db.execute("CREATE TABLE IF NOT EXISTS skill_reference_fingerprints ("
                    "run_id TEXT PRIMARY KEY, digest TEXT NOT NULL)")
         db.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('skill_reference_revision',?)",
-                   (secrets.randbits(62) + 1,))
+                   (secrets.randbits(62) + 2,))
 
     def skill_reference_generation(self) -> list[int]:
         """Read the committed reference generation only when canonical coverage is complete."""
@@ -785,7 +785,7 @@ class SubagentRunIndex:
     def _ensure_membership_revision(db):
         # 首次建立用随机持久代次，缺失不等同旧缓存中的零；不改变原覆盖完成证明。
         db.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('current_membership_revision',?)",
-                   (secrets.randbits(62) + 1,))
+                   (secrets.randbits(62) + 2,))
 
     def current_membership_revision(self):
         """短事务读取当前选择集合的持久代次；未知迁移/pending绝不返回默认零。"""
@@ -1108,6 +1108,9 @@ class SubagentRunIndex:
         db = sqlite3.connect(":memory:", cached_statements=0, factory=_RunIndexConnection)
         try:
             self._install(db)
+            db.execute(
+                "UPDATE meta SET value=1 WHERE key IN ('current_membership_revision', 'skill_reference_revision')"
+            )
             db.commit()
             db.execute("PRAGMA query_only=ON").close()
             yield db
