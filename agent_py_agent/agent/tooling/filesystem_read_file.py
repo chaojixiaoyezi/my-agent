@@ -5,18 +5,21 @@ from __future__ import annotations
 import hashlib
 import io
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Protocol, TextIO
 
 from ..common.file_version import StaleFileVersionError, check_file_version, file_version
 from ..common.text_file_window import (
+    _CHUNK_BYTES,
     TextFileIndex,
     text_file_fingerprint,
     text_file_index,
     text_file_index_from_checkpoint,
 )
 from ..path_recovery_hints import suggest_workspace_typo_target
+from ..user_space import kept_files
 from ._filesystem_helpers import (
     _canonical_agent_final_report_target,
     _cursor_identity_is_valid,
@@ -76,6 +79,7 @@ class ReadFileRequest:
     max_chars: int
     raw_path: str
     target: Path
+    policy: Any
 
 
 @dataclass(frozen=True)
@@ -84,6 +88,7 @@ class CharWindowFileRequest:
     target: Path
     params: dict[str, Any]
     default_max_chars: int
+    policy: Any
 
 
 @dataclass(frozen=True)
@@ -120,14 +125,15 @@ def execute_read_file(tool, params: dict[str, Any], max_chars: int) -> ToolHandl
         )
     except ValueError as exc:
         return path_resolution_error_outcome("read_file", exc)
+    policy = getattr(tool, '_host_output_redaction', None)  # absent: 直接构造的读取工具可以没有宿主注入的凭据脱敏策略。
     outcome = _execute_read_file_request(ReadFileRequest(
         tool=tool,
         params=params,
         max_chars=max_chars,
         raw_path=raw_path,
         target=target,
+        policy=policy,
     ))
-    policy = getattr(tool, '_host_output_redaction', None)
     if policy is not None:
         snapshot = policy.snapshot
         withheld = any(status.source_path == target for status in snapshot.unavailable_sources)
@@ -143,86 +149,138 @@ def execute_read_file(tool, params: dict[str, Any], max_chars: int) -> ToolHandl
     return outcome
 
 
-class _InMemoryTextSnapshot:
-    """数据库保管文本的内存快照视图，复用 read_file 的行/字符分页与脱敏链路。"""
+class _KeptByteReader(io.RawIOBase):
+    """将已定位行的字节窗口交给普通文本索引；不把整行 BLOB 留在内存。"""
 
-    def __init__(self, text: str) -> None:
-        self._text = text
-        self.total_chars = len(text)
-        self.total_lines = len(text.splitlines()) if text else 0
+    def __init__(self, path: Path, size: int):
+        self.path, self.size, self.pos = path, size, 0
 
-    def open(self) -> TextIO:
-        return io.StringIO(self._text)
+    def readable(self):
+        return True
 
-    def read(self, offset: int, limit: int) -> str:
-        return self._text[offset: offset + limit]
+    def seekable(self):
+        return True
 
-    def check_current(self) -> None:
-        return None
+    def tell(self):
+        return self.pos
+
+    def seek(self, offset, whence=io.SEEK_SET):
+        if whence == io.SEEK_CUR:
+            offset += self.pos
+        elif whence == io.SEEK_END:
+            offset += self.size
+        elif whence != io.SEEK_SET:
+            raise ValueError("invalid seek origin")
+        if offset < 0:
+            raise ValueError("negative seek offset")
+        self.pos = offset
+        return offset
+
+    def readinto(self, buffer):
+        count = min(len(buffer), self.size - self.pos, _CHUNK_BYTES)
+        if count <= 0:
+            return 0
+        chunk, start = kept_files.read_slice(self.path, self.pos, count)
+        if start != self.pos or not chunk:
+            raise StaleFileVersionError("入库正文在读取期间发生变化")
+        buffer[:len(chunk)] = chunk
+        self.pos += len(chunk)
+        return len(chunk)
 
 
-class _KeptSnapshotToolProxy:
-    """仅向 _stream_numbered_result / _char_window_file_result 提供保管行快照。"""
+class _KeptTextPath:
+    """普通文本索引只需要 stat/open；名称和 revision 共同标识当前来源。"""
 
-    def __init__(self, tool: Any, snapshot: _InMemoryTextSnapshot) -> None:
-        self._tool = tool
-        self.snapshot_provider = lambda _target: snapshot
+    def __init__(self, logical: Path, path: Path, start: kept_files.KeptStat):
+        self.logical, self.path, self.start = logical, path, start
+        self.rendered = None
+        self.device = -int.from_bytes(hashlib.sha256(bytes(logical) + b"\0" + bytes(path)).digest()[:8], "big") - 1
 
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._tool, name)
+    def __str__(self):
+        return str(self.logical)
+
+    def stat(self):
+        current = kept_files.stat_file(self.path)
+        if current != self.start:
+            raise StaleFileVersionError("入库正文在读取期间发生变化")
+        return replace(current, st_dev=self.device, st_size=(
+            current.st_size if self.rendered is None else len(self.rendered)
+        ))
+
+    def open(self, mode, *, encoding=None, newline=None):
+        raw = (io.BufferedReader(_KeptByteReader(self.path, self.start.st_size))
+               if self.rendered is None else io.BytesIO(self.rendered))
+        if mode == "rb":
+            return raw
+        # 保管行仍是严格 UTF-8 文本；不能因换成普通文件索引就将任意二进制按别的编码读出。
+        return io.TextIOWrapper(raw, encoding="utf-8-sig" if encoding == "utf-8-sig" else "utf-8", newline=newline)
 
 
-def _read_kept_file_bytes(target: Path) -> tuple[bytes, str] | None:
-    from ..user_space import kept_files
+def _kept_read_result(request: ReadFileRequest) -> ToolHandlerOutcome | None:
+    from ..user_space.context_bundle import _kept_day_latest_bundle_path, render_markdown_bundle
     from ..user_space.kept_file_families import resolve_kept_path
-    from ..user_space.turn_file_pack import _read_kept_turn_file
+    from ..user_space.turn_file_pack import BUNDLE_STREAM, _locate
 
-    turn_hit = _read_kept_turn_file(target)
-    if turn_hit is not None:
-        digest = hashlib.sha256(turn_hit.data).hexdigest()[:16]
-        return turn_hit.data, f"kept:{turn_hit.mtime_ns}:{len(turn_hit.data)}:{digest}"
-    ref = resolve_kept_path(target)
-    if ref is not None and kept_files.is_family_marked(ref.root, ref.family):
-        hit = kept_files.read_with_stat(target)
-        if hit is not None:
-            data, st = hit
-            digest = hashlib.sha256(data).hexdigest()[:16]
-            return data, f"kept:{st.st_mtime_ns}:{len(data)}:{digest}"
-    return None
-
-
-def _execute_kept_file_request(request: ReadFileRequest, raw: bytes, version: str) -> ToolHandlerOutcome:
-    if isinstance(checkpoint := request.params.get("checkpoint"), dict):
-        return _cursor_source_changed(
-            "read_file", _CursorSourceChanged("source_unavailable", _checkpoint_last_line(checkpoint)),
+    target = request.target
+    path = target
+    ref = resolve_kept_path(path)
+    markdown = False
+    latest_alias = None
+    if ref is None:
+        location = _locate(path) if path.suffix == ".md" else None
+        if location is None or location[0] != BUNDLE_STREAM:
+            return None
+        markdown = True
+    refused = _file_surface_refusal(target, request.raw_path)
+    if refused is not None:
+        return refused
+    try:
+        if markdown:
+            path = request.tool.resolve_path(str(target.with_suffix(".json")))
+        if path.name == "latest_context_bundle.json":
+            latest_alias = path
+            latest = _kept_day_latest_bundle_path(path)
+            if latest is not None and latest != path:
+                path = request.tool.resolve_path(str(latest))
+        if path != target:
+            refused = _file_surface_refusal(path, request.raw_path)
+            if refused is not None:
+                return refused
+            ref = resolve_kept_path(path)
+    except ToolOutputArtifactRedirectError as exc:
+        return ToolHandlerOutcome("read_file", False, str(exc), error_code="TOOL_OUTPUT_REQUIRES_READ_ARTIFACT")
+    except ValueError as exc:
+        return path_resolution_error_outcome("read_file", exc)
+    if ref is None or not kept_files.is_family_marked(ref.root, ref.family):
+        return None
+    policy = request.policy
+    if path != target and policy is not None and any(row.source_path == path for row in policy.snapshot.unavailable_sources):
+        return ToolHandlerOutcome(
+            "read_file", True, "(凭据来源正文当前无法安全投影；来源坐标保留。)",
+            result_envelope={"credential_redaction": credential_projection_receipt(policy.snapshot, withheld=True)},
         )
     try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return _non_text_file_result()
-    snapshot = _InMemoryTextSnapshot(text)
-    proxied = ReadFileRequest(
-        tool=_KeptSnapshotToolProxy(request.tool, snapshot),
-        params=request.params,
-        max_chars=request.max_chars,
-        raw_path=request.raw_path,
-        target=request.target,
-    )
-    if _has_char_window_params(proxied.params):
-        outcome = _char_window_file_result(CharWindowFileRequest(
-            tool=proxied.tool,
-            target=proxied.target,
-            params=proxied.params,
-            default_max_chars=proxied.max_chars,
-        ))
-    else:
-        try:
-            outcome = _stream_numbered_result(proxied)
-        except ValueError as exc:
-            outcome = ToolHandlerOutcome("read_file", False, str(exc), error_code="TOOL_INVALID_ARGUMENTS")
+        info = kept_files.stat_file(path)
+    except FileNotFoundError:  # absent: 不是已保管的行，沿原路径处理缺失或磁盘件。
+        return None
+    source = _KeptTextPath(target, path, info)
+    if markdown:
+        # Markdown 是现有 JSON 的派生版，不是独立保管行；按原渲染合同生成这个视图。
+        with source.open("r", encoding="utf-8") as handle:
+            bundle = json.load(handle)
+        if not isinstance(bundle, dict):
+            raise ValueError("turn_json_not_object")
+        source.rendered = render_markdown_bundle(bundle, json_path=str(path)).encode("utf-8")
+    outcome = _ordinary_file_result(request, source=source)
     if outcome.ok:
+        visible = source.stat()
+        if latest_alias is not None and (_kept_day_latest_bundle_path(latest_alias) or latest_alias) != path:
+            raise StaleFileVersionError("本日最新快照在读取期间变化")
+        version = f"kept:{visible.st_mtime_ns}:{visible.st_size}:{visible.revision}:{visible.st_dev}"
         outcome.result_envelope["file_version"] = version
         outcome.output += f"\nfile_version={version}"
+    if path != target and policy is not None and path in policy.snapshot.declared_source_paths:
+        return redact_host_tool_outcome(outcome, snapshot=policy.snapshot, force_default=True)
     return outcome
 
 
@@ -232,14 +290,20 @@ def _execute_kept_file_request(request: ReadFileRequest, raw: bytes, version: st
 def _execute_read_file_request(request: ReadFileRequest) -> ToolHandlerOutcome:
     target = request.target
     redirected_from = ""
-    if target.name.startswith("latest_context_bundle"):
-        kept_latest = _read_kept_file_bytes(target)
-        if kept_latest is not None:
-            return _execute_kept_file_request(request, kept_latest[0], kept_latest[1])
-    if not target.exists():
-        kept_hit = _read_kept_file_bytes(target)
-        if kept_hit is not None:
-            return _execute_kept_file_request(request, kept_hit[0], kept_hit[1])
+    present = target.exists()
+    if not present or target.name.startswith("latest_context_bundle"):
+        try:
+            kept = _kept_read_result(request)
+        except StaleFileVersionError as exc:
+            if isinstance(checkpoint := request.params.get("checkpoint"), dict):
+                return _cursor_source_changed("read_file", _CursorSourceChanged("file_id", _checkpoint_last_line(checkpoint)))
+            return ToolHandlerOutcome("read_file", False, str(exc), error_code="STALE_VERSION", read_only_call=True)
+        except OSError as exc:
+            return os_error_outcome("read_file", exc, action_label="读取文件", effect_outcome="not_started",
+                                    stage="read", is_mutating=False)
+        if kept is not None:
+            return kept
+    if not present:
         canonical = _canonical_agent_final_report_target(target)
         if canonical is not None:
             try:
@@ -254,6 +318,7 @@ def _execute_read_file_request(request: ReadFileRequest) -> ToolHandlerOutcome:
                     max_chars=request.max_chars,
                     raw_path=request.raw_path,
                     target=canonical,
+                    policy=request.policy,
                 )
                 target = canonical
     if not target.exists():
@@ -285,21 +350,9 @@ def _execute_read_file_request(request: ReadFileRequest) -> ToolHandlerOutcome:
                 "read_file", _CursorSourceChanged("file_id", _checkpoint_last_line(checkpoint)),
             )
         return _not_file_result(request.tool, target)
-    if is_tool_output_artifact_path(target):
-        return ToolHandlerOutcome(
-            "read_file",
-            False,
-            tool_output_artifact_read_redirect(request.raw_path, target),
-            error_code="TOOL_OUTPUT_REQUIRES_READ_ARTIFACT",
-        )
-    internal_ref = _internal_agent_status_ref(target)
-    if internal_ref and not _readable_agent_final_report(target):
-        return ToolHandlerOutcome(
-            "read_file",
-            False,
-            json.dumps(internal_ref, ensure_ascii=False, indent=2),
-            error_code="WRONG_STATUS_SURFACE",
-        )
+    refused = _file_surface_refusal(target, request.raw_path)
+    if refused is not None:
+        return refused
     try:
         version = file_version(target)
         outcome = _ordinary_file_result(request)
@@ -329,11 +382,30 @@ def _execute_read_file_request(request: ReadFileRequest) -> ToolHandlerOutcome:
     return outcome
 
 
+def _file_surface_refusal(target: Path, raw_path: str) -> ToolHandlerOutcome | None:
+    if is_tool_output_artifact_path(target):
+        return ToolHandlerOutcome(
+            "read_file",
+            False,
+            tool_output_artifact_read_redirect(raw_path, target),
+            error_code="TOOL_OUTPUT_REQUIRES_READ_ARTIFACT",
+        )
+    internal_ref = _internal_agent_status_ref(target)
+    if internal_ref and not _readable_agent_final_report(target):
+        return ToolHandlerOutcome(
+            "read_file",
+            False,
+            json.dumps(internal_ref, ensure_ascii=False, indent=2),
+            error_code="WRONG_STATUS_SURFACE",
+        )
+    return None
+
+
 # LLM: 行读取不再 read_bytes 整文件；行/字符页共享解码失败说明，不猜格式、不自动转文件或发视觉请求。
 # 函数用途: 返回可续读文本窗口；非文本结果引导模型选择已配置的合适能力。
-def _ordinary_file_result(request: ReadFileRequest) -> ToolHandlerOutcome:
-    target = request.target
-    if request.tool.is_sqlite_file(target):
+def _ordinary_file_result(request: ReadFileRequest, *, source: _KeptTextPath | None = None) -> ToolHandlerOutcome:
+    target = request.target if source is None else source
+    if source is None and request.tool.is_sqlite_file(target):
         # 库不是文本，结论不变；但不能为了得出它而打开一个宿主可能正连着的库。
         return _non_text_file_result()
     if _has_char_window_params(request.params):
@@ -344,18 +416,21 @@ def _ordinary_file_result(request: ReadFileRequest) -> ToolHandlerOutcome:
             )
         return _char_window_file_result(CharWindowFileRequest(
             tool=request.tool,
-            target=target,
+            target=request.target,
             params=request.params,
             default_max_chars=request.max_chars,
-        ))
+            policy=request.policy,
+        ), source=source)
     try:
-        return _stream_numbered_result(request)
+        return _stream_numbered_result(request, source=source)
     except _CursorSourceChanged as exc:
         return _cursor_source_changed("read_file", exc)
     except UnicodeDecodeError:
         return _non_text_file_result()
     except ValueError as exc:
         return ToolHandlerOutcome("read_file", False, str(exc), error_code="TOOL_INVALID_ARGUMENTS")
+    except StaleFileVersionError:
+        raise
     except OSError as exc:
         if isinstance(checkpoint := request.params.get("checkpoint"), dict):
             try:
@@ -397,21 +472,28 @@ def _read_decode_checkpoint(target: Path, checkpoint: object) -> dict[str, Any]:
     return checkpoint
 
 
+def _text_index(tool, path):
+    # 派生 Markdown 的临时正文不用作跨请求缓存；原始行与磁盘共用工具原有的有界索引。
+    owner = SimpleNamespace() if isinstance(path, _KeptTextPath) and path.rendered is not None else tool
+    return text_file_index(owner, path)
+
+
 # LLM: 每次 readline 自带长度上限；半行续读 offset 使用原正文坐标，不包含展示行号。
 # 函数用途: 只保留请求行的有限文字，遇到超长行切换为字符游标，不跳过剩余部分。
-def _stream_numbered_result(request: ReadFileRequest) -> ToolHandlerOutcome:
+def _stream_numbered_result(request: ReadFileRequest, *, source: _KeptTextPath | None = None) -> ToolHandlerOutcome:
     params = request.params
-    checkpoint = _read_decode_checkpoint(request.target, params["checkpoint"]) if "checkpoint" in params else None
-    policy = getattr(request.tool, "_host_output_redaction", None)
+    path = request.target if source is None else source
+    checkpoint = _read_decode_checkpoint(path, params["checkpoint"]) if "checkpoint" in params else None
+    policy = request.policy
     secrets = tuple(value for value in (policy.snapshot.secret_values if policy is not None else ()) if value)
     lookbehind = max((len(value) for value in secrets), default=1) - 1
-    provider = getattr(request.tool, "snapshot_provider", None)
-    if provider is not None:
+    provider = request.tool.snapshot_provider
+    if source is None and provider is not None:
         index = provider(request.target)
     else:
-        restored = (text_file_index_from_checkpoint(request.target, checkpoint, lookbehind=lookbehind)
+        restored = (text_file_index_from_checkpoint(path, checkpoint, lookbehind=lookbehind)
                     if checkpoint is not None else None)
-        index = restored if restored is not None else text_file_index(request.tool, request.target)
+        index = restored if restored is not None else _text_index(request.tool, path)
     start = _int_param(params.get("start_line"), name="start_line",
                        default=checkpoint["line"] if checkpoint else 1, min_value=1)
     if checkpoint is not None:
@@ -562,15 +644,16 @@ def _line_max_chars(params: dict[str, Any], default_max_chars: int) -> int:
 
 # LLM: 字符页复用有版本的编码/检查点索引；解码错误返回统一非文本说明，不落入 ValueError 参数分支。
 # 函数用途: 有界读取文本并返回真实续读位置；失败不会触发额外模型或转换工具。
-def _char_window_file_result(request: CharWindowFileRequest) -> ToolHandlerOutcome:
+def _char_window_file_result(request: CharWindowFileRequest, *, source: _KeptTextPath | None = None) -> ToolHandlerOutcome:
     try:
         offset, limit = _char_window_values(request.params, request.default_max_chars)
-        provider = getattr(request.tool, "snapshot_provider", None)
-        index = provider(request.target) if provider is not None else text_file_index(request.tool, request.target)
+        provider = request.tool.snapshot_provider
+        index = (provider(request.target) if source is None and provider is not None
+                 else _text_index(request.tool, request.target if source is None else source))
         total_chars = index.total_chars
         if offset > total_chars or (offset == total_chars and total_chars > 0):
             return _offset_out_of_range_result(offset, total_chars)
-        policy = getattr(request.tool, '_host_output_redaction', None)
+        policy = request.policy
         window_limit = min(limit, request.default_max_chars)
         window = (redact_source_window(index.read, offset=offset, limit=window_limit,
             total_chars=total_chars, secret_values=policy.snapshot.secret_values)
@@ -579,6 +662,8 @@ def _char_window_file_result(request: CharWindowFileRequest) -> ToolHandlerOutco
         return _non_text_file_result()
     except ValueError as exc:
         return ToolHandlerOutcome("read_file", False, str(exc), error_code="TOOL_INVALID_ARGUMENTS")
+    except StaleFileVersionError:
+        raise
     except OSError as exc:
         return os_error_outcome(
             "read_file",

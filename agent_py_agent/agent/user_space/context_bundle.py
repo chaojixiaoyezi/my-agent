@@ -20,7 +20,9 @@ from ..common.json_io import (
     write_private_text_file_if_changed,
 )
 from ..common.tool_output_paths import tool_output_index_marks, tool_output_root
+from ..common.value_parsing import text_value
 from ..memory_archive.compact_tool_output_refs import CarriedIndexSource
+from . import context_bundle_contracts as contracts
 from . import kept_files
 from .context_bundle_contracts import (
     finalize_context_bundle_contracts,
@@ -222,26 +224,41 @@ def build_main_context_bundle(request: MainContextBundleRequest) -> MainContextB
     kept_ref = None if has_symlink else kept_files.active_ref(candidate_json)
 
     if kept_ref is not None:
-        kept_files.active_ref(archive / "snapshots" / "tool_manifests" / ("0" * 64 + ".json"))
-        with kept_files.transaction(kept_ref.root, scope="user", durable=False):
-            bundle = _bundle_payload(
-                request,
-                path_resolver=resolver,
-                archive_clean=snapshots_absent,
-            )
-            if "tool_index_marks" in bundle:
-                bundle = _carried_tool_index_window(
-                    bundle,
-                    candidate_json,
-                    archive_clean=snapshots_absent,
-                )
-            prompt_section = render_prompt_section(bundle, json_path=str(candidate_json))
-            bundle = finalize_context_bundle_contracts(bundle, prompt_section, path_resolver=resolver)
-            prompt_section = render_prompt_section(bundle, json_path=str(candidate_json))
-            bundle = finalize_context_bundle_contracts(bundle, prompt_section, path_resolver=resolver)
-            prompt_section = render_prompt_section(bundle, json_path=str(candidate_json))
-            json_text = json.dumps(bundle, ensure_ascii=False, indent=2, sort_keys=True)
-            write_private_text_file_if_changed(candidate_json, json_text, ensure_parent_private=False)
+        manifest, manifest_path, manifest_ref, manifest_raw = _prepare_kept_manifest(request, archive, snapshots_absent)
+        bundle = _bundle_payload(request, path_resolver=resolver, archive_clean=snapshots_absent, manifest=manifest)
+        explicit = bundle.get("tool_index_sources_complete") is True
+        incoming_marks = bundle.get("tool_index_marks")
+        zeros = json.dumps({key: [0, 0, 0] for key in incoming_marks}) if explicit else ""
+        if incoming_marks is not None:
+            bundle = _carried_tool_index_window(bundle, candidate_json, archive_clean=snapshots_absent)
+        prompt_section = render_prompt_section(bundle, json_path=str(candidate_json))
+        bundle = finalize_context_bundle_contracts(bundle, prompt_section, path_resolver=resolver)
+        prompt_section = render_prompt_section(bundle, json_path=str(candidate_json))
+        bundle = finalize_context_bundle_contracts(bundle, prompt_section, path_resolver=resolver)
+        prompt_section = render_prompt_section(bundle, json_path=str(candidate_json))
+        fields = {key: json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True)
+                  for key, value in bundle.items()}
+        prepared = _join_bundle_fields(fields)
+        yesterday = date.fromisoformat(today) - timedelta(days=1)
+        prior_key = f"{yesterday.isoformat()}/{candidate_json.name}"
+        with kept_files.transaction(kept_ref.root, scope="user", durable=False) as conn:
+            if manifest_ref is not None:
+                _write_prepared_row(conn, manifest_path, manifest_ref, manifest_raw)
+            patches = _current_bundle_fields(conn, kept_ref, prior_key, bundle, fields, incoming_marks, explicit, zeros)
+            if patches:
+                for key, raw in patches.items():
+                    if raw is None:
+                        fields.pop(key, None)
+                    else:
+                        fields[key] = raw
+                prepared = _join_bundle_fields(fields)
+            _write_prepared_row(conn, candidate_json, kept_ref, prepared)
+        if patches:
+            for key, raw in patches.items():
+                if raw is None:
+                    bundle.pop(key, None)
+                else:
+                    bundle[key] = json.loads(raw)
         return MainContextBundleResult(
             prompt_section=prompt_section,
             json_path=str(candidate_json),
@@ -268,6 +285,108 @@ def build_main_context_bundle(request: MainContextBundleRequest) -> MainContextB
         markdown_path=str(markdown_path),
         bundle=bundle,
     )
+
+
+def _prepare_kept_manifest(request, archive, archive_clean):
+    from ..contracts.tool_manifest_contract import tool_manifest_payload
+    from ..tooling.models import ToolRuntimeSnapshot
+    from .context_bundle_tool_manifest import (
+        _assert_manifest_owner_boundary,
+        _encoded_failure_fields,
+        _manifest_summary,
+        _store_manifest_text,
+        manifest_content_text,
+        tool_manifest_file_content,
+    )
+
+    snapshot = request.tool_runtime_snapshot
+    if not isinstance(snapshot, ToolRuntimeSnapshot):
+        snapshot = ToolRuntimeSnapshot(run_id=text_value(request.run_id), runtimes=(),
+                                       available_tool_names=frozenset(), unavailable_tools=(),
+                                       allowed_tools=None, owner_type=contracts._owner_type(request))
+    payload = tool_manifest_payload(snapshot, include_failure_catalog=False)
+    payload["tool_load_errors"] = [dict(item) for item in contracts._sequence(request.tool_runtime_errors) if isinstance(item, dict)]
+    content = tool_manifest_file_content(payload)
+    catalog = _encoded_failure_fields()
+    # 与工具清单相同的规范字节；复用现有不变目录，不在持写事务时编码工具定义。
+    encoded = [manifest_content_text(key).encode() + b":" +
+               (catalog[key] if key in catalog else manifest_content_text(content[key]).encode())
+               for key in sorted(content.keys() | catalog.keys())]
+    raw = b"{" + b",".join(encoded) + b"}"
+    summary = _manifest_summary(payload, None, [raw], save=False)
+    archive = Path(os.path.abspath(archive))
+    path = archive / "snapshots/tool_manifests" / (summary["manifest_sha256"] + ".json")
+    _assert_manifest_owner_boundary(archive, path, str(path), archive_clean=archive_clean)
+    ref = kept_files.active_ref(path)
+    summary["manifest_ref"] = (str(path) if ref is not None else
+                               _store_manifest_text(request.home_paths, summary["manifest_sha256"], [raw], archive_clean=archive_clean))
+    return summary, path, ref, raw
+
+
+def _write_prepared_row(conn, path, ref, raw):
+    # 清单的键就是正文摘要，键相同正文不同只会是坏了，照原来的做法重写。
+    match = conn.execute("SELECT body = ? FROM kept_files WHERE family=? AND key=?",
+                         (raw, ref.family.name, ref.key)).fetchone()
+    if match is None or not match[0]:
+        kept_files.write(path, raw, durable=False)
+
+
+def _join_bundle_fields(fields):
+    # 各顶层键来自固定的快照合同；值已分别编码。普通路径的缩进、键序、换行与整包 dumps 相同。
+    text = "{\n" + ",\n".join(f'  "{key}": ' + fields[key].replace("\n", "\n  ")
+                                 for key in sorted(fields)) + "\n}"
+    return text.replace("\n", os.linesep).encode("utf-8")
+
+
+def _current_bundle_fields(conn, ref, prior_key, bundle, fields, incoming_marks, explicit, zeros):
+    # 只取这个 scope 可能同时更新的字段；现存的包坏了或属于别的 scope，照原来的做法用新包盖掉。
+    rows = conn.execute(
+        """WITH saved AS (
+              SELECT key, mtime_ns, CASE WHEN json_valid(CAST(body AS TEXT)) THEN CAST(body AS TEXT) END AS doc
+              FROM kept_files WHERE family=? AND key IN (?,?)
+           ) SELECT key, mtime_ns, json_type(doc), doc -> '$.scope',
+                    doc -> '$.artifact_refs', doc -> '$.tool_index_marks',
+                    doc -> '$.tool_index_since_ns', doc -> '$.tool_index_sources_complete'
+             FROM saved ORDER BY key DESC""",
+        (ref.family.name, ref.key, prior_key if incoming_marks is not None else ref.key),
+    )
+    for key, mtime, kind, scope, artifacts, marks, since, complete in rows:
+        if kind != "object" or scope is None or json.loads(scope) != bundle["scope"]:
+            continue
+        patch = {}
+        if key == ref.key and artifacts is not None and json.loads(artifacts) != bundle["artifact_refs"]:
+            # 收尾已经附上的引用优先；同一次请求新增加的引用仍按请求次序附后。
+            merged = conn.execute(
+                """WITH old(v) AS (SELECT value FROM json_each(?, '$.items')),
+                        fresh(v) AS (SELECT value FROM json_each(?, '$.items')),
+                        items(v) AS (SELECT v FROM old UNION ALL SELECT f.v FROM fresh f
+                                     WHERE NOT EXISTS (SELECT 1 FROM old WHERE old.v->>'$.ref' IS f.v->>'$.ref'))
+                   SELECT json_set(?, '$.items', json_group_array(json(v))) FROM items""",
+                (artifacts, fields["artifact_refs"], artifacts),
+            ).fetchone()[0]
+            patch["artifact_refs"] = merged
+        has_marks = marks is not None and isinstance(json.loads(marks), dict)
+        if explicit:
+            if has_marks:
+                patch["tool_index_marks"] = conn.execute(
+                    """WITH present(k,v) AS (SELECT key, ? -> fullkey FROM json_each(?)),
+                            joined(k,v) AS (SELECT k,v FROM present UNION ALL SELECT n.key, n.value
+                                            FROM json_each(?) n WHERE NOT EXISTS (SELECT 1 FROM present WHERE k=n.key))
+                       SELECT json_group_object(k,json(v)) FROM joined""", (marks, marks, zeros)
+                ).fetchone()[0]
+            else:
+                patch["tool_index_marks"] = zeros
+            patch["tool_index_sources_complete"] = "true" if complete == "true" and has_marks else "false"
+        elif incoming_marks is not None or key == ref.key and has_marks:
+            patch["tool_index_marks"] = marks if has_marks else None
+        if not explicit and key == ref.key and complete is not None:
+            patch["tool_index_sources_complete"] = complete
+        if incoming_marks is not None or key == ref.key and has_marks:
+            valid_since = since is not None and type(json.loads(since)) is int
+            patch["tool_index_since_ns"] = (since if valid_since else str(mtime)) if (has_marks or explicit) else None
+        return {name: raw for name, raw in patch.items() if
+                (name in bundle if raw is None else name not in bundle or json.loads(raw) != bundle[name])}
+    return {}
 
 
 # LLM: Compact 自动续跑按同一 stem 重写快照（跨零点则落到新日期目录）；同 scope 旧快照在时沿用其标记与起点，
@@ -417,6 +536,7 @@ def _bundle_payload(
     *,
     path_resolver: _TurnPathResolver | None = None,
     archive_clean: bool = False,
+    manifest: dict | None = None,
 ) -> dict[str, object]:
     home_paths = request.home_paths
     resolver = path_resolver if path_resolver is not None else _TurnPathResolver()
@@ -437,14 +557,15 @@ def _bundle_payload(
             "explanation": "Use refs first, read bodies only when needed.",
         },
     }
-    payload.update(
-        main_context_contract_sections(
-            request,
-            home_paths,
-            path_resolver=resolver,
-            archive_clean=archive_clean,
-        )
-    )
+    if manifest is None:
+        payload.update(main_context_contract_sections(request, home_paths, path_resolver=resolver, archive_clean=archive_clean))
+    else:
+        payload.update({
+            "schema_policy": contracts._schema_policy(), "owner_model": contracts._owner_model(request, home_paths, path_resolver=resolver),
+            "run_scope": contracts._run_scope(request, path_resolver=resolver), "tool_manifest": manifest,
+            "artifact_refs": contracts._artifact_refs(request), "acceptance_contract": contracts._acceptance_contract(request),
+            "prompt_budget": contracts._prompt_budget(0),
+        })
     if request.tool_index_sources is not None:
         paths = tuple(tool_output_root(source.root) / "index.jsonl" for source in request.tool_index_sources)
         payload["tool_index_marks"] = tool_output_index_marks(request.root, index_paths=paths)

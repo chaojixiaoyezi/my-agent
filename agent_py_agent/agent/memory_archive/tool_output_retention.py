@@ -473,6 +473,8 @@ def _retire_runtime_facts(request, days, cursor=None):
             )
     has_disk_dir = facts_dir.is_dir()
     if not has_kept_rows and not has_disk_dir:
+        if after:
+            report['cursor'] = {'facts_after': '', 'facts_due_at': request.now + _TOOL_OUTPUT_PASS_INTERVAL_SECONDS}
         return report
     kept_root = owner_home if has_kept_rows else None
     rows, locator_errors = read_locator(facts_dir, limit=_MAX_FACT_FILES)
@@ -571,11 +573,13 @@ def _retire_runtime_facts(request, days, cursor=None):
         report['cursor'] = {'facts_after': '', 'facts_due_at': request.now + _TOOL_OUTPUT_PASS_INTERVAL_SECONDS}
         return report
 
+    report['cursor'] = {'facts_after': f'disk:{disk_after}'}
     disk_examined, disk_removed, seeking = [], set(), bool(disk_after)
     try:
         parent = open_directory_beneath(request.home.owner_home_dir, parts, require_dir_fd=True)
     except (OSError, ValueError):
         _error(report['errors'], 'runtime_facts_unreadable')
+        report['complete'] = False
         return report
     try:
         with os.scandir(parent) as entries:
@@ -624,8 +628,7 @@ def _retire_runtime_facts(request, days, cursor=None):
     _pin_error_rows(pin_errors, report['errors'])
     if seeking or not finished:
         raw_anchor = '' if seeking else next((name for name in reversed(disk_examined) if name not in disk_removed), disk_after)
-        anchor = (f'disk:{raw_anchor}' if (kept_root is not None and raw_anchor) else raw_anchor)
-        report.update(complete=False, cursor={'facts_after': anchor})
+        report.update(complete=False, cursor={'facts_after': f'disk:{raw_anchor}'})
     else:
         report['cursor'] = {'facts_after': '', 'facts_due_at': request.now + _TOOL_OUTPUT_PASS_INTERVAL_SECONDS}
     return report

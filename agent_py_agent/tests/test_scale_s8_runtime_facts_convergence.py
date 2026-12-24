@@ -352,7 +352,7 @@ def test_missing_saved_fact_anchor_restarts_and_converges(home):
     fill_locator(home)
     rows = drain(home, cursor={'facts_after': 'removed-anchor', 'next_pass_at': time.time() + 3600})
     assert rows[0]['items'] == 0 and rows[0]['complete'] is False
-    assert rows[0]['cursor']['facts_after'] == ''
+    assert rows[0]['cursor']['facts_after'] == 'disk:'
     assert rows[-1]['complete'] and not target.exists()
     assert sum(row.get('deleted_items', 0) for row in rows) == 1
 
