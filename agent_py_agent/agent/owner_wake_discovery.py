@@ -526,27 +526,6 @@ class _ActivityDiscovery:
         with kept_files.readonly_probe_scope(target.home_dir, scope="user"):
             return self._probe(key, target, stamp)
 
-    # LLM: 主身份不进发现页，由 base 维护拍在动手之前叫这里记一次。依据和别人的一样：签名取在读事实之前，隔着读缓存的最长复用时间
-    #   见过两次相同的才留下单子；这一拍自己写过文件，下一拍的单子就对不上，再从头记。
-    # 函数用途: 记下主身份的文件此刻的样子，供以后的抽查证明没动过。
-    def note_base(self, key, home) -> None:
-        old, sources = self._settled.pop(key, None), _ProofSources()
-        with step_looks.one_step():
-            started, now = time.time_ns() - step_looks.looked_ago_ns(), time.monotonic()
-            stamp = _owner_fact_signature_or_none(home, partial(_owner_proof_digest, sources=sources))
-            if stamp is None:
-                return
-            since = old.since if old is not None and old.stamp == stamp else now
-            watched = _watch_sources(home, sources, started, soft=False) if now - since >= _HISTORY_REVERIFY_SECONDS else None
-        self._settled[key] = _SettledOwner(stamp, since, "none", 0.0, now + _SETTLED_RECHECK_SECONDS, watched)
-
-    # LLM: 依据是发现页留下的那份单子，磁盘由这里自己看，不靠发现页还在转。只证明文件没动过；随时间变的结论由调用方按期限另判。
-    # 函数用途: 从上次完整看过这个人到现在，他的文件一个都没动过；没有单子、说不准的答 False。
-    def untouched(self, key, home) -> bool:
-        old = self._settled.get(key)
-        with step_looks.one_step():
-            return old is not None and old.watched is not None and _paths_unchanged(home, old.watched)
-
     def _note_quiet_facts(self, looks):
         if looks.rows:
             try:

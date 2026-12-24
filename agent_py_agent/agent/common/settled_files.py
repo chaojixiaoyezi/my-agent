@@ -116,6 +116,12 @@ def settled_answer(
     return answer
 
 
+# LLM: 只拿来比“是不是还是同一个”。刚改过的、已经不记得的每次都给新的，比的人就会重算一遍，不会误当成没变。
+# 函数用途: 这几个文件此刻这一代的记号：一个都没变过就还是上次那个对象。
+def settled_generation(question: str, files: Sequence[str | os.PathLike[str]]) -> object:
+    return settled_answer(question, files, object)
+
+
 class SettledFile:
     """没变过就不再打开的小文件，可以直接交给 json_io.read_json_object_report。"""
 

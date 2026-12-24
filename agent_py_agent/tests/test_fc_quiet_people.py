@@ -1,6 +1,8 @@
-"""没动过的人：维护抽查和会话列表的维护也凭文件的时间放过他，不打开他的库；一有改动就照旧。"""
+"""没动过的人：维护抽查凭期限依据的几个文件放过他，会话列表的维护凭库文件的时间放过他，都不打开他的库；一有改动就照旧。"""
 from __future__ import annotations
 
+import builtins
+import io
 import os
 import sqlite3
 import time
@@ -30,6 +32,13 @@ def _settled(rig):
     return rig.hints.maintenance_settled(rig.key, rig.home, time.time() + rig.shift)
 
 
+def _maintained(rig, monkeypatch, rest=3600):
+    """算过一次期限，而且还没到。"""
+    monkeypatch.setattr(settled_files, "cache_entry_trustworthy", lambda _changed: True)
+    rig.hints.note_maintenance(rig.key, rig.home)
+    rig.hints._armed[rig.key, "maintenance"] = time.time() + rig.shift + rest
+
+
 def _grown(rig):
     with open(rig.home / "quota.json", "a", encoding="utf-8") as stream:
         stream.write(" ")
@@ -39,17 +48,30 @@ def _policy(rig):
     (rig.home / "retention.json").write_text("{}", encoding="utf-8")
 
 
-CHANGES = {"commit": _runtime_wake, "commit-in-the-log": _logged_runtime_wake, "new-file": _policy, "changed-in-place": _grown}
+def _state(rig):
+    (rig.home / "data").mkdir(exist_ok=True)
+    (rig.home / "data" / "maintenance.json").write_text('{"maintenance_epoch": 3}', encoding="utf-8")
+
+
+def _rows(rig):
+    with sqlite3.connect(rig.home / "owner_state.sqlite3") as connection:
+        connection.execute("CREATE TABLE core_maintenance_rows(key TEXT)")
+
+
+def _ledger(rig):
+    (rig.home / ".owner-quota-ledger.json").write_text("{}", encoding="utf-8")
+
+
+CHANGES = {"new-file": _policy, "changed-in-place": _grown, "state": _state, "state-rows": _rows, "ledger": _ledger}
+TALK = {"commit": _runtime_wake, "commit-in-the-log": _logged_runtime_wake, "question": lambda rig: rig.say("one more question")}
 
 
 @RIG
 @pytest.mark.parametrize("change", CHANGES.values(), ids=CHANGES)
-def test_maintenance_of_a_person_is_settled_until_something_moves(rig, change, monkeypatch):
+def test_maintenance_of_a_person_is_settled_until_a_source_of_its_deadline_moves(rig, change, monkeypatch):
     (rig.home / "quota.json").write_text("{}", encoding="utf-8")
-    assert not _settled(rig)
-    rig.settle("soft")
     assert not _settled(rig)  # 从没维护过，早就到期
-    rig.hints._armed[rig.key, "maintenance"] = time.time() + rig.shift + 3600
+    _maintained(rig, monkeypatch)
     answer, seen = _file_operations(monkeypatch, lambda: _settled(rig))
     assert answer and not (seen["connect"] or seen["open"] or seen["scandir"])
     change(rig)
@@ -57,8 +79,50 @@ def test_maintenance_of_a_person_is_settled_until_something_moves(rig, change, m
 
 
 @RIG
-def test_a_deadline_or_an_unfinished_round_is_never_settled(rig):
-    rig.settle("soft")
+@pytest.mark.parametrize("talk", TALK.values(), ids=TALK)
+def test_a_person_who_talks_costs_maintenance_a_glance(rig, talk, monkeypatch):
+    _maintained(rig, monkeypatch)
+    armed = dict(rig.hints._armed)
+    talk(rig)
+    due, seen = _file_operations(monkeypatch, lambda: rig.hints.note_maintenance(rig.key, rig.home))
+    assert due is False and rig.hints._armed == armed
+    assert not (seen["connect"] or seen["open"] or seen["scandir"]) and sum(seen.values()) <= 9
+
+
+@RIG
+def test_the_deadline_reads_nothing_beside_its_listed_sources(rig, monkeypatch):
+    from agent_py_agent.agent.common import settled_files as files
+    from agent_py_agent.agent.user_space import owner_maintenance
+
+    for name in ("retention.json", "quota.json", ".owner-quota-ledger.json"):
+        (rig.home / name).write_text("{}", encoding="utf-8")
+    listed, read = [], set()
+    monkeypatch.setattr(files, "settled_generation", lambda _question, paths: listed.extend(map(os.fspath, paths)))
+    owner_maintenance.maintenance_deadline_generation(rig.home)
+    with monkeypatch.context() as patch:
+        for module, name in ((os, "open"), (builtins, "open"), (io, "open"), (sqlite3, "connect")):
+            real = getattr(module, name)
+            patch.setattr(module, name, lambda path, *args, _real=real, **options: (
+                read.add(str(path).removeprefix("file:").split("?")[0]), _real(path, *args, **options))[1])
+        rig.hints._maintenance_deadline(rig.key, rig.home, time.time(), None)
+    inside = {path for path in read if path.startswith(f"{rig.home}{os.sep}") and os.path.isfile(path)}
+    route = {str(rig.home / "runtime.db"), str(rig.home / "runtime.db.generation.lock")}  # 只问状态在旧文件还是在库里
+    assert inside and inside - route <= set(listed)
+
+
+@RIG
+def test_the_deadline_is_computed_again_after_half_an_hour(rig, monkeypatch):
+    _maintained(rig, monkeypatch)
+    assert _settled(rig)
+    generation, until = rig.hints._deadline_proofs[rig.key]
+    assert until - time.monotonic() <= 1800
+    rig.hints._deadline_proofs[rig.key] = generation, time.monotonic()
+    assert not _settled(rig)
+
+
+@RIG
+def test_a_deadline_or_an_unfinished_round_is_never_settled(rig, monkeypatch):
+    _maintained(rig, monkeypatch)
     now = time.time() + rig.shift
     armed = rig.key, "maintenance"
     rig.hints._armed[armed] = now + 5

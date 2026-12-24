@@ -24,7 +24,7 @@ import weakref
 from collections import OrderedDict, deque
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import partial
 from itertools import islice
@@ -3172,6 +3172,8 @@ class _OwnerWakeHints:
         self._continuation_pause = None
         # owner -> (维护代次, 各存储通道游标, 本代次的续片决定)；只在通知锁内读写，owner 不再部分维护或被遗忘即丢弃。
         self._continuation_seen = {}
+        # owner -> (算维护期限时所依据文件的代次, 单调时钟里最迟何时重算)；只在通知锁内读写。
+        self._deadline_proofs = {}
         self.timer = TimerService(resample_seconds=self.backstop)
         gw_paths = getattr(context, "paths", None)
         gw_root = getattr(gw_paths, "root", None) if gw_paths is not None else None
@@ -3703,6 +3705,7 @@ class _OwnerWakeHints:
                 self._runtime_verified.pop(owner, None)
                 self.timer.cancel((owner, "runtime_wake"))
             self._continuation_seen.pop(owner, None)
+            self._deadline_proofs.pop(owner, None)
             for kind in self.events:
                 if kind == "runtime_wake":
                     continue
@@ -3766,24 +3769,22 @@ class _OwnerWakeHints:
                 self._publish(owner, "scheduler_due", due)
             return dues
 
-    # LLM: 只给到点的抽查用；到期、有提示、上一拍没做完的都不走这里。没有依据时先记下文件此刻的样子，照常维护，下次才有得比。
-    # 函数用途: base 的维护没到期、文件没动过，不打开它的任何文件就能证明。
+    # 函数用途: base 的维护没到期，看一眼期限依据的文件就能证明；只给到点的抽查用，到期、有提示、上一拍没做完的都不走这里。
     def base_untouched(self, now) -> bool:
-        key, home = ("local", "main", "main"), self.home.owner_home_dir
-        if self.maintenance_settled(key, home, now):
-            return True
-        self.discovery.note_base(key, home)
-        return False
+        return self.maintenance_settled(("local", "main", "main"), self.home.owner_home_dir, now)
 
-    # LLM: 与 note_quiet_owners 同一个依据：期限算自已签名的文件，文件一个都没动、布防的时刻没到，重算也还是没到期。
-    #   续片中的 owner 期限随时间移动，照旧重算。
+    # LLM: 期限只由 maintenance_deadline_generation 列出的文件算出：一个都没变、布防的时刻没到，重算也还是没到期。他提问、
+    #   聊天、被唤醒都不动这些文件。续片中的 owner 期限随时间移动，照旧重算；到点才变的退避由半小时一次的重算补上。
     # 函数用途: 这个人的维护没到期，不打开他的任何文件就能证明；证明不了时答 False。
     def maintenance_settled(self, owner, home, now) -> bool:
+        from ..agent.user_space.owner_maintenance import maintenance_deadline_generation
+
         with self._notice_lock:
-            due = self._armed.get((owner, "maintenance"))
-            if self._closed or owner in self._continuation_seen or due is not None and due <= now:
+            due, proof = self._armed.get((owner, "maintenance")), self._deadline_proofs.get(owner)
+            if (self._closed or proof is None or time.monotonic() >= proof[1] or owner in self._continuation_seen
+                    or due is not None and due <= now):
                 return False
-        return self.discovery.untouched(owner, home)
+        return maintenance_deadline_generation(Path(home)) is proof[0]
 
     def _source_current(self):
         if (not self._source_repair_failed and self._source_repair_epoch == self.due_index.source_projection_epoch()
@@ -3807,15 +3808,21 @@ class _OwnerWakeHints:
         self._source_repair_failed = False
 
     def note_maintenance(self, owner, home, *, not_before=None, startup_not_before=None):
+        from ..agent.owner_wake_discovery import _SETTLED_RECHECK_SECONDS
         from ..agent.user_space import kept_files
+        from ..agent.user_space.owner_maintenance import maintenance_deadline_generation
 
         current = time.time()
+        if not_before is None and startup_not_before is None and self.maintenance_settled(owner, home, current):
+            return False
         with owner_maintenance_target(home, writing=False) as current_owner:
             if not current_owner:
                 with self._notice_lock:
                     if not self._closed:
                         self._publish(owner, "maintenance", None)
                 return
+        # 代次先于读取拿到：算的途中有人改，下一次就对不上。
+        proof = maintenance_deadline_generation(Path(home)), time.monotonic() + _SETTLED_RECHECK_SECONDS
         # 期限的几处来源各自要问本人库里的见证，这一次只开一回库。
         with kept_files.readonly_probe_scope(Path(home), scope="user"):
             due = self._maintenance_deadline(owner, Path(home), current, not_before)
@@ -3824,6 +3831,7 @@ class _OwnerWakeHints:
         with self._notice_lock:
             if not self._closed:
                 self._publish(owner, "maintenance", due)
+                self._deadline_proofs[owner] = proof
         # 复用刚读出的同一份期限，不为优先队列再读一次策略、配额和维护回执。
         return due is not None and due <= current
 
@@ -4930,12 +4938,27 @@ def _owner_steps(supervisor) -> OwnerSteps:
     return steps
 
 
+# 上次规划没有任何唤醒在等，这以后他的库里有了新提交、但没有新唤醒也没有新观察（多半是他自己在说话）：最迟这么久再规划一次。
+# measured: 12-24 逐条账单：一句 1.2 秒的问答引出 5 次规划，每次 12～24 次文件调用，其中 2 次只因为这句话自己写了库。
+_PLAN_AFTER_COMMIT_SECONDS = 4.0
+
+
+@dataclass(frozen=True)
+class _PlannerSignature:
+    """一个人此刻有没有新的事可做：facts 和 activity 变了就重新规划。"""
+
+    facts: tuple
+    activity: float
+    # 本人运行库的日志长到哪里；唤醒和观察都在库里时才有。它没动，facts 里的这两样就没动，不用重新算。
+    database: tuple | None = field(default=None, compare=False)
+
+
 class _BackgroundOwnerPlannerMixin:
     # LLM: 只读取原store/数据库已声明路径的stat和登记本活动代次；未知或拒读时禁用退避，不扫描正文或创建新权威。
     #   S4-5g：活动代次取登记表的活动时刻（真实入站、到期调度认领），Gateway 自己的周期发现补登记不算新活动；
     #   没有活动时刻表的旧登记表替身沿用登记时刻。新唤醒落在 wake_queue/urgent|normal 子目录，两者的 stat 也进签名。
     # 函数用途: 发现新唤醒、请求、策略与数据库写入，使空闲owner在下一拍立即恢复规划。
-    def _owner_planner_signature(self, scheduler: object) -> tuple | None:
+    def _owner_planner_signature(self, scheduler: object) -> _PlannerSignature | None:
         from ..agent.conversation.observation_index import resolve_conv_db_scope
         from ..agent.conversation.store_wakes import _kept_db_family_stamp
         from ..agent.user_space import kept_files
@@ -4984,7 +5007,6 @@ class _BackgroundOwnerPlannerMixin:
             getattr(store, "background_claims_dir", None),
         ]
         revisions: list[tuple[str, int]] = []
-        database_stamps: list[tuple[str, tuple | None]] = []
         if callable(planning_rev_fn):
             try:
                 rev_val = int(planning_rev_fn(db_stamp=shared_db_stamp))
@@ -4996,9 +5018,11 @@ class _BackgroundOwnerPlannerMixin:
             paths.extend(wake_queue_path / lane for lane in ("urgent", "normal"))
         if obs_in_db and callable(obs_rev_fn):
             revisions.append(("obs_planning_revision", int(obs_rev_fn(db_stamp=shared_db_stamp))))
+        database = shared_db_stamp if wakes_in_db and obs_in_db and shared_db_stamp is not ... else None
+        database_stamps: list[tuple[str, tuple | None]] = []
         for repo in (getattr(getattr(agent, "subagents", None), "runtime_db", None), getattr(agent, "store", None)):
             db_path = getattr(repo, "db_path", None)
-            if db_path is not None:
+            if db_path is not None and database is None:
                 database_stamps.append((str(db_path), _kept_db_family_stamp(Path(db_path))))
         service_repo = getattr(getattr(scheduler, "scheduler_service", None), "repository", None)
         paths.append(getattr(service_repo, "store_path", None))
@@ -5028,7 +5052,19 @@ class _BackgroundOwnerPlannerMixin:
         signatures.extend(database_stamps)
         if not signatures:
             return None
-        return tuple(signatures), self._owner_activity(scheduler)
+        return _PlannerSignature(tuple(signatures), self._owner_activity(scheduler), database)
+
+    # LLM: 只在上次算签名时唤醒和观察都在本人库里才用。库外的调度账本和协作目录不在这一眼里，下一次规划（最多隔十秒）会看。
+    # 函数用途: 本人的运行库从上次算签名到现在没有新提交，不用重新算签名。
+    def _owner_database_rests(self, scheduler: object, previous: _PlannerSignature) -> bool:
+        from ..agent.conversation.observation_index import resolve_conv_db_scope
+        from ..agent.conversation.store_wakes import _kept_db_family_stamp
+        from ..agent.user_space import kept_files
+
+        if previous.database is None:
+            return False
+        scope = resolve_conv_db_scope(scheduler.store.storage.root)
+        return scope is not None and _kept_db_family_stamp(kept_files.db_path_for_root(scope[0], "user")) == previous.database
 
     def _owner_activity(self, scheduler):
         registry, activity = getattr(self, "_registry", None), 0.0
@@ -5054,25 +5090,35 @@ class _BackgroundOwnerPlannerMixin:
         cap = self._owner_backoff_cap()
         now = time.monotonic()
         probes = self.__dict__.setdefault("_owner_signature_probes", {})
+        waits = self.__dict__.setdefault("_owner_signals_wait", {})
         previous = signatures.get(key)
         wake = getattr(self, "_wake_event", None)
         # 退避时已提交最早截止点。复查过但不在候选里的旧失败，不能反复推翻更新的计划。
         check = checks.get(key, 0.0)
-        if (cap and not active and previous is not None
-                and now < check and now < probes.get(key, 0.0)
+        if (cap and not active and previous is not None and now < check
                 and wake is not None and not wake.is_set()
-                and self._owner_activity(scheduler) == previous[1]):
-            return True, cap, previous, False
+                and self._owner_activity(scheduler) == previous.activity):
+            looked = now < probes.get(key, 0.0)
+            if looked or self._owner_database_rests(scheduler, previous):
+                if not looked:
+                    with changing_loop_tables():
+                        probes[key] = now + 2.0
+                return True, cap, previous, False
         signature = self._owner_planner_signature(scheduler) if cap else None
         if retries is None:
             retries = self._lane_retry.snapshot(str(key))
         with changing_loop_tables():
             probes[key] = now + 2.0
-            changed = key in signatures and previous != signature
+            moved = previous is not None and signature is not None and signature.database != previous.database
+            # 有唤醒在等（例如等他这句话说完）时，每次提交都可能放行它，照旧马上规划。
+            changed = key in signatures and (previous != signature or moved and waits.get(key, True))
             retry_due = check <= now and any(check <= row.deadline <= now for row in retries.values())
             reset = active or changed or not cap or signature is None or retry_due
             if reset:
                 streaks[key], checks[key] = 0, 0.0
+            elif moved:
+                checks[key] = min(checks.get(key, 0.0), now + _PLAN_AFTER_COMMIT_SECONDS)
+                signatures[key] = signature
         wait = not reset and time.monotonic() < checks.get(key, 0.0)
         return wait, cap, signature, reset
 
@@ -5080,7 +5126,7 @@ class _BackgroundOwnerPlannerMixin:
     # 函数用途: 将指数退避限制在原有待办的最早可行动时间以内。
     def _owner_plan_idle_delay(
         self, scheduler: object, delay: float, planned_at: float, vetoed: frozenset[str],
-        *, paged: bool = False, deadline: float | None = None, retry_delay: float | None = None,
+        *, paged: bool = False, deadline: float | None = None, retry_delay: float | None = None, owner_key: object = None,
     ) -> float:
         if vetoed:
             # 分页已跳过未获准入的车道，只有最早复查时刻已知时才能安全退避。
@@ -5110,6 +5156,8 @@ class _BackgroundOwnerPlannerMixin:
             if (type(complete) is not bool or type(has_signals) is not bool
                     or due is not None and (type(due) not in (int, float) or not math.isfinite(due))):
                 return 0.0
+            with changing_loop_tables():
+                self.__dict__.setdefault("_owner_signals_wait", {})[owner_key] = has_signals or not complete
             if complete and not has_signals:
                 return min(delay, max(0.0, due - planned_at)) if due is not None else delay
             if complete and paged:
@@ -5167,7 +5215,7 @@ class _BackgroundOwnerPlannerMixin:
 
     # LLM: 空规划只改变进程内下次检查时刻，不修改wake/claim/任务；有活动或新代次时保持零退避。
     # 函数用途: 记录本owner本拍结果并递增封顶的空闲等待。
-    def _note_owner_plan(self, key: object, signature: tuple | None, delay: float, planned_mono: float) -> None:
+    def _note_owner_plan(self, key: object, signature: _PlannerSignature | None, delay: float, planned_mono: float) -> None:
         with changing_loop_tables():
             self._owner_plan_signatures[key] = signature
             next_at = planned_mono + delay
@@ -5247,6 +5295,7 @@ class _BackgroundOwnerPlannerMixin:
             getattr(self, "_owner_next_check_at", {}),
             getattr(self, "_owner_plan_signatures", {}),
             getattr(self, "_owner_signature_probes", {}),
+            self.__dict__.setdefault("_owner_signals_wait", {}),
         ):
             for key in tuple(state):
                 if key not in owner_keys:
@@ -5352,7 +5401,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
     def _replace_planner_owner(self, ready, key, scheduler, now):
         if key in ready.links:
             ready.remove(key)
-            for name in ("_owner_idle_streaks", "_owner_next_check_at", "_owner_plan_signatures",
+            for name in ("_owner_idle_streaks", "_owner_next_check_at", "_owner_plan_signatures", "_owner_signals_wait",
                          "_owner_signature_probes", "_leftovers_checked"):
                 getattr(self, name, {}).pop(key, None)
             self._lane_retry.discard_owner(str(key))
@@ -5723,7 +5772,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                     if delay:
                         delay = self._owner_plan_idle_delay(
                             scheduler, delay, planned_at, vetoed, paged=callable(incomplete), deadline=deadline,
-                            retry_delay=retry_delay,
+                            retry_delay=retry_delay, owner_key=owner_key,
                         )
             self._note_owner_plan(owner_key, signature, delay, planned_mono)
         except BackgroundCommitRefused:
@@ -6128,7 +6177,8 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         self._owner_planner_scope_used_at: dict[object, float] = OrderedDict()
         self._owner_idle_streaks: dict[object, int] = {}
         self._owner_next_check_at: dict[object, float] = {}
-        self._owner_plan_signatures: dict[object, tuple | None] = {}
+        self._owner_plan_signatures: dict[object, _PlannerSignature | None] = {}
+        self._owner_signals_wait: dict[object, bool] = {}
         self._leftovers_checked: dict[object, object] = {}
         self._next_owner_retire_at = 0.0
         # 后台整合按 owner + thread 分车道。持久 run claim 保证同会话单飞，
@@ -6753,6 +6803,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
 
     def _close_owner_scheduler(self, identity, scheduler):
         for name in ("_owner_idle_streaks", "_owner_next_check_at", "_owner_plan_signatures", "_owner_signature_probes",
+                     "_owner_signals_wait",
                      "_leftovers_checked"):
             getattr(self, name, {}).pop(identity, None)
         try:

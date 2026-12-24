@@ -658,6 +658,21 @@ def _owner_retention_schedule(home: Path, *, now, marker) -> tuple[float | None,
     return min(at for at in (daily_at, partial_at, quota_at, pressure_at) if at is not None), ''
 
 
+# LLM: 期限只由这里列出的文件算出：维护状态（状态库连它的 -wal，或还没迁移的旧文件）、留存策略、配额设置和账本、退役收据，
+#   以及有没有项目目录可做索引升级。给 _owner_retention_schedule、next_upgrade_at、retirement_retry_at 加新来源时要同步这里。
+#   提问、对话、任务、唤醒都不在其中。本进程的索引升级提示另有到期检查（_note_due_owners）。
+# 函数用途: 下次维护时刻所依据的文件此刻这一代的记号；都没变过就还是上次那个，期限不必重算。
+def maintenance_deadline_generation(home: Path) -> object:
+    from ..common.settled_files import settled_generation
+    from ..local_storage.fts_upgrade import _WORKSPACES
+    from .owner_quota import _QUOTA_LEDGER
+
+    rows = home / "owner_state.sqlite3"
+    return settled_generation(f"maintenance deadline\0{home}", (
+        rows, rows.with_name(rows.name + "-wal"), _maintenance_state_path(home), home / "retention.json",
+        home / "quota.json", home / _QUOTA_LEDGER, home.joinpath(*_RECEIPT), home.joinpath(*_WORKSPACES)))
+
+
 def _maintenance_pressure_at(marker: dict, last_attempt: float) -> float:
     pressure_attempt = max(last_attempt, _timestamp(marker.get('maintenance_independent_attempt_at')))
     return pressure_attempt + _OWNER_MAINTENANCE_PRESSURE_REDUE_SECONDS

@@ -7,6 +7,7 @@ import time
 import pytest
 
 from agent_py_agent.agent import owner_activity_index as activity
+from agent_py_agent.agent.common import settled_files
 from agent_py_agent.agent.gateway_parts import status_publication
 from agent_py_agent.agent.gateway_parts.status_publication import GatewayStatusPublisher
 from agent_py_agent.cli import gateway_loops as loops
@@ -89,17 +90,24 @@ def test_nothing_to_wake_holds_until_the_database_of_this_person_moves(rig, monk
 
 
 @BASE
-def test_the_base_owner_is_left_alone_while_its_files_do_not_move(rig, monkeypatch):
+def test_the_base_owner_is_left_alone_while_the_files_of_its_deadline_do_not_move(rig, monkeypatch):
     def ask(after=61.0):
         rig.shift += after
         return rig.hints.base_untouched(time.time() + rig.shift)
 
-    rig.hints._armed[BASE_KEY, "maintenance"] = time.time() + 3 * 86400
-    assert not ask() and not ask()  # 见过两次一样的才算数
+    def maintained():
+        rig.hints.note_maintenance(BASE_KEY, rig.home)
+        rig.hints._armed[BASE_KEY, "maintenance"] = time.time() + 3 * 86400
+
+    monkeypatch.setattr(settled_files, "cache_entry_trustworthy", lambda _changed: True)
+    maintained()
     answer, seen = _file_operations(monkeypatch, ask)
     assert answer and not (seen["connect"] or seen["open"] or seen["scandir"])
     _runtime_wake(rig)
+    assert ask()  # 被唤醒、被提问都不改维护期限
+    (rig.home / "retention.json").write_text("{}", encoding="utf-8")
     assert not ask()
-    assert not ask() and ask()
+    maintained()
+    assert ask()
     rig.hints._armed[BASE_KEY, "maintenance"] = time.time() + rig.shift
     assert not ask()  # 到期了
