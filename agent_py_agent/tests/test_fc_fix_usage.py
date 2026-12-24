@@ -1,0 +1,34 @@
+"""普通合成历史：迁移、个人会话汇总及回退导出。"""
+from __future__ import annotations
+
+import pytest
+
+from agent_py_agent.agent.conversation.store_usage import ModelUsageStore
+from agent_py_agent.agent.user_space import kept_files
+
+
+@pytest.fixture
+def usage(tmp_path):
+    owner = tmp_path / "home" / "owners" / "local" / "sample"
+    directory = owner / "conversations" / "model_usage"
+    directory.mkdir(parents=True)
+    with kept_files.writable_process_scope(True):
+        try:
+            yield ModelUsageStore(directory, require_thread=lambda tid: tid, update_thread_atomic=None), owner
+        finally:
+            kept_files.close_connections(owner, scope="user")
+
+
+def request(thread, ordinal):
+    return {
+        "thread_id": thread, "event_id": f"e{ordinal}", "request_id": "r",
+        "source": "main", "now": float(ordinal + 1), "model_calls": {"physical_model_attempt_count": 1},
+    }
+
+
+def test_thread_summaries_are_independent(usage):
+    store, _ = usage
+    store.append_once(request("first", 1))
+    store.append_once(request("second", 1))
+    store.append_once(request("second", 2))
+    assert [store.summary(tid)["event_count"] for tid in ("first", "second")] == [1, 2]

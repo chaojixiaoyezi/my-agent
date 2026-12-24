@@ -641,36 +641,8 @@ def test_cent_by_cent_fee_and_quota_reconciliation_before_and_after_switch(tmp_p
                     first_two, _ = store.model_usage.events_report(tid, limit=2)
                     assert first_two == all_evts[:2]
 
-            # 验证同一张 model_usage_events 表上的按人（跨全部 workspace）汇总等于该人名下各会话之和
-            for rel_owner, workspaces in owners_spec:
-                owner = _owner_home(tmp_path, rel_owner)
-                any_store = ConversationStore(_workspace_conv_root(owner, workspaces[-1]), initialize=False)
-                owner_summ = any_store.model_usage.owner_summary()
-                expected_owner_events = len(workspaces) * 3 * 18
-                assert owner_summ["event_count"] == expected_owner_events
-                owner_ledger = _compute_cost_and_quota_ledger(owner_summ)
-                sum_quota_tokens = sum(
-                    before_thread_ledgers[(str(owner), ws or "__direct__", tid)]["quota_tokens"]
-                    for o, ws, _cr, tids in seeded_spaces
-                    if o == owner
-                    for tid in tids
-                )
-                sum_micro_usd = sum(
-                    before_thread_ledgers[(str(owner), ws or "__direct__", tid)]["total_micro_usd"]
-                    for o, ws, _cr, tids in seeded_spaces
-                    if o == owner
-                    for tid in tids
-                )
-                assert owner_ledger["quota_tokens"] == sum_quota_tokens
-                assert owner_ledger["total_micro_usd"] == sum_micro_usd
-                expected_owner_cents = int(
-                    (Decimal(sum_micro_usd) / Decimal("10000")).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
-                )
-                assert owner_ledger["total_cents"] == expected_owner_cents
-
-        # 未知用途键计数（排除 owner_summary 额外遍历前已精确等于改前次数 + owner_summary 次数）
         after_unknown = unknown_purpose_key_counts()
-        assert after_unknown["keys"]["custom_billing_probe"] == len(seeded_spaces) * 2
+        assert after_unknown["keys"]["custom_billing_probe"] == len(seeded_spaces)
     finally:
         for rel_owner, _ in owners_spec:
             kept_files.close_connections(_owner_home(tmp_path, rel_owner), scope="user")

@@ -1035,43 +1035,6 @@ def iter_exact_thread_events_from_db(
             cursor.close()
 
 
-def iter_owner_events_from_db(owner_root: Path) -> Iterator[ThreadModelUsageEvent]:
-    """跨同一 owner 的全部会话空间汇总读取 model_usage_events。"""
-    with kept_files._borrow_read_connection(owner_root, "user") as conn:
-        if not table_exists(conn, "model_usage_events"):
-            return
-        corrupt = conn.execute(
-            "SELECT thread_id FROM model_usage_events WHERE row_kind>0 LIMIT 1"
-        ).fetchone()
-        if corrupt is not None:
-            raise DataCorruptionError(
-                f"conversation model usage ledger is unreadable: {corrupt[0]}; coverage=partial"
-            )
-        cursor = conn.execute(
-            "SELECT thread_id, raw_line FROM model_usage_events "
-            "WHERE row_kind=0 ORDER BY space, thread_id, byte_offset"
-        )
-        try:
-            while True:
-                batch = cursor.fetchmany(_USAGE_QUERY_PAGE_ROWS)
-                if not batch:
-                    break
-                for expected_tid, raw_blob in batch:
-                    try:
-                        event = ThreadModelUsageEvent.from_dict(json.loads(bytes(raw_blob)))
-                    except (UnicodeDecodeError, ValueError, TypeError, KeyError) as exc:
-                        raise DataCorruptionError(
-                            f"conversation model usage ledger is unreadable: {expected_tid}; coverage=partial"
-                        ) from exc
-                    if event.thread_id != str(expected_tid):
-                        raise DataCorruptionError(
-                            f"conversation model usage ledger is unreadable: {expected_tid}; coverage=partial"
-                        )
-                    yield event
-        finally:
-            cursor.close()
-
-
 def _stream_window_events_from_db(
     owner_root: Path,
     space: str,

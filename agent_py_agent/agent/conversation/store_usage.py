@@ -42,7 +42,6 @@ from .usage_index import (
     collect_events_report_from_db,
     ensure_space_for_read,
     iter_exact_thread_events_from_db,
-    iter_owner_events_from_db,
     iter_window_events_from_db,
     query_thread_revision,
     resolve_usage_space,
@@ -589,36 +588,6 @@ class ModelUsageStore:
                     _fold_usage_summary(state, event)
                 return _usage_summary_result(normalized, state)
         return self._exact_summary(normalized)
-
-    # 函数用途: 在同一张 model_usage_events 表上按人（跨全部工作区会话空间）汇总全部模型消耗。
-    def owner_summary(self) -> dict[str, Any]:
-        if self._resolved_space is None:
-            raise ValueError("owner_summary requires an owner-scoped usage directory")
-        owner_root, space = self._resolved_space
-        ensure_space_for_read(
-            owner_root,
-            space,
-            self._directory,
-            scope_fn=_model_usage_scope,
-            identity_fn=_model_usage_identity_payload,
-        )
-        state = _usage_summary_state()
-        for event in iter_owner_events_from_db(owner_root):
-            _fold_usage_summary(state, event)
-        purposes = state["calls"].get("purpose_breakdown")
-        return {
-            "schema": "owner_model_usage_summary.v1",
-            "owner_root": str(owner_root),
-            "event_count": state["count"],
-            "provider": dict(state["provider"]),
-            "estimated": dict(state["estimated"]),
-            **_model_usage_projection(state["calls"]),
-            **(
-                {"purpose_breakdown": purposes, "purpose_totals_known": state["known"]}
-                if purposes
-                else {}
-            ),
-        }
 
     # 函数用途: 完整重算当前线程数字（已切换读 model_usage_events，未切换只读态读原文件）。
     def _exact_summary(self, thread_id):
