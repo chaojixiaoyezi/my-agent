@@ -8,7 +8,8 @@ GPT 否决项）。
 - IdleBackoff 从段的平常节拍倍增到 30 s 封顶，带抖动且不越过域给的下一笔到期，reset 回到平常节拍；
 - 车道收到 LaneIdle 时按空载退避等待，普通秒数、事件提前唤醒都回到平常节拍；LaneContinue（一轮分片续扫中）按节拍
   续扫且保留空载档位——空载诊断里退役目录一轮要好几片，没有它车道永远退不下来；
-- closing 车道按整轮累计判空：扫描游标跨片续读，单片“0 条且到尾”不算空（scanned=0 陷阱）；
+- closing 车道按整轮累计判空：扫描游标跨片续读，单片“0 条且到尾”不算空（scanned=0 陷阱）；只有正在停止的请求算有活，
+  正常在跑的请求再久也不让它按 0.2 秒空转；
 - retention 车道只在本片扫到目录尾（未耗尽预算）时空载；拿不到结果（替身返回 None）按有活处理；
 - 终态投影的空转倍增不再调用 LoopErrorBackoff.record_failure。
 """
@@ -21,6 +22,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.cli import gateway_loops
 from agent_py_agent.cli.gateway_loop_backoff import (
     GATEWAY_IDLE_BACKOFF_CAP_SECONDS,
@@ -30,7 +32,7 @@ from agent_py_agent.cli.gateway_loop_backoff import (
     LaneIdle,
     LoopErrorBackoff,
 )
-from agent_py_agent.tests.support.directory_clock import wait_for_later_tick
+from agent_py_agent.tests.kept_helpers import put_kept
 
 POLL = gateway_loops.GATEWAY_REQUEST_POLL_INTERVAL_SECONDS
 LOW = 1.0 - GATEWAY_IDLE_BACKOFF_JITTER_PERCENT / 100.0
@@ -142,18 +144,20 @@ def _closing_dispatcher(tmp_path, summaries=None):
 
 def test_closing_lane_needs_a_whole_empty_pass(tmp_path):
     dispatcher = _closing_dispatcher(tmp_path, [
-        {"checked": 3, "errors": 0, "complete": False},
-        {"checked": 0, "errors": 0, "complete": True},
-        {"checked": 0, "errors": 0, "complete": False},
-        {"checked": 0, "errors": 0, "complete": True},
-        {"checked": 0, "errors": 1, "complete": True},
+        {"checked": 3, "stopping": 3, "errors": 0, "complete": False},
+        {"checked": 0, "stopping": 0, "errors": 0, "complete": True},
+        {"checked": 0, "stopping": 0, "errors": 0, "complete": False},
+        {"checked": 0, "stopping": 0, "errors": 0, "complete": True},
+        {"checked": 5, "stopping": 0, "errors": 0, "complete": True},
+        {"checked": 0, "stopping": 0, "errors": 1, "complete": True},
         None,
     ])
     first = dispatcher._closing_lane_step()
-    assert not isinstance(first, (LaneIdle, LaneContinue)), "看到在途请求：有活"
+    assert not isinstance(first, (LaneIdle, LaneContinue)), "看到正在停止的请求：有活"
     assert not isinstance(dispatcher._closing_lane_step(), LaneIdle), "本轮前一片看过 3 条，不算空"
     assert isinstance(dispatcher._closing_lane_step(), LaneContinue), "本轮未到尾且尚无条目：续扫"
     assert isinstance(dispatcher._closing_lane_step(), LaneIdle)
+    assert isinstance(dispatcher._closing_lane_step(), LaneIdle), "5 条都在正常跑，没有人要停：不算有活"
     assert not isinstance(dispatcher._closing_lane_step(), LaneIdle), "读错不算空"
     assert not isinstance(dispatcher._closing_lane_step(), LaneIdle), "拿不到摘要按有活处理"
 
@@ -165,13 +169,13 @@ def test_closing_lane_real_scanner_resumed_tail_is_not_idle(tmp_path):
     processing = dispatcher.paths.processing
     processing.mkdir(parents=True)
     for index in range(_DeadlineScan._ENTRY_LIMIT):
-        (processing / f"req-{index:03d}.json").write_text(json.dumps({"id": f"req-{index:03d}",
-                                                                      "status": "processing"}))
+        (processing / f"req-{index:03d}.json").write_text(json.dumps({
+            "id": f"req-{index:03d}", "status": "processing", "control_status": "stopping"}))
     try:
         first = dispatcher._closing_lane_step()
         second = dispatcher._closing_lane_step()
         assert not isinstance(first, LaneIdle)
-        assert not isinstance(second, LaneIdle), "续读到尾的一片看了 0 条，但本轮看过 64 条在途请求"
+        assert not isinstance(second, LaneIdle), "续读到尾的一片看了 0 条，但本轮看过 64 条正在停止的请求"
         for path in processing.iterdir():
             path.unlink()
         # 若前两片因墙钟预算没扫到尾，第三片会先续完旧游标（看到已删条目的读错），下一整轮才是真空。
@@ -205,9 +209,11 @@ def test_projection_idle_delay_does_not_record_failures(tmp_path, monkeypatch):
     delays = [dispatcher._projection_idle_delay() for _ in range(5)]
     assert delays[0] == 0.0 and delays[1] == 0.75
     assert delays[4] >= 0.75 * 8 * LOW - 1e-9
-    wait_for_later_tick(dispatcher.paths.terminal)
-    (dispatcher.paths.terminal / "fresh.json").write_text("{}")
-    assert dispatcher._projection_idle_delay() == 0.0, "终态目录一变立即回到平常节拍"
+    kept_files.enable_gateway_on_startup(dispatcher.paths.root)
+    dispatcher._projection_page_active = True
+    assert [dispatcher._projection_idle_delay() for _ in range(3)][-1] > 0.75, "还是那一批没有进展的终态：接着退避"
+    put_kept(dispatcher.paths.terminal / "fresh.json", {"id": "fresh"})
+    assert dispatcher._projection_idle_delay() == 0.0, "有新的终态立即回到平常节拍"
 
 
 @pytest.mark.parametrize("step", ["_closing_lane_step", "_retention_lane_step"])

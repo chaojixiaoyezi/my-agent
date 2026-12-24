@@ -208,7 +208,7 @@ def test_reconcile_lane_with_an_event_hub_still_wakes_on_receipt_writes(tmp_path
 
 
 # T4-18：hub 终态提示提前唤醒投影车道时，复位派发器上终态投影段自己的空载档位（步返回的推迟秒数来自它）。
-def test_a_terminal_hub_wake_resets_the_projection_idle_streak(tmp_path):
+def test_a_terminal_hub_wake_runs_the_projection_step_and_keeps_its_idle_streak(tmp_path):
     paths = gateway_paths_from_root((tmp_path / "gateway").resolve())
     paths.root.mkdir(parents=True)
     hub = _hub()
@@ -227,7 +227,7 @@ def test_a_terminal_hub_wake_resets_the_projection_idle_streak(tmp_path):
         assert idle.idle_streak == 4
         assert hub.publish(("terminal",), "terminal", "req-1", {}) > 0
         assert _until(lambda: len(steps) >= 2), "终态提示唤醒投影车道"
-        assert idle.idle_streak == 0, "终态投影段的空载档位随唤醒复位"
+        assert idle.idle_streak == 4, "终态在库里：提示来时这一步就看得到全部，有没有新欠账由它自己判断，档位不凭提示复位"
     finally:
         lanes.stop(5)
         worker.join(5)

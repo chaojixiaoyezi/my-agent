@@ -36,7 +36,7 @@ def evaluate_closing_deadlines(paths, agent, *, now: float,
                                closing_hard_timeout_seconds: float = 120.0) -> dict:
     if not math.isfinite(now) or not math.isfinite(closing_hard_timeout_seconds) or closing_hard_timeout_seconds < 0:
         raise ValueError("closing deadline must be finite and nonnegative")
-    summary = {"checked": 0, "timed_out": 0, "retired": 0, "errors": 0, "complete": True}
+    summary = {"checked": 0, "stopping": 0, "timed_out": 0, "retired": 0, "errors": 0, "complete": True}
     deadline = time.monotonic() + _DeadlineScan._MAX_MS / 1000.0
 
     def visit(path):
@@ -54,7 +54,9 @@ def evaluate_closing_deadlines(paths, agent, *, now: float,
                 raise
             except (OSError, RuntimeError, ValueError):
                 summary["errors"] += 1
-        return report.payload.get("control_status") == "stopping"
+        stopping = report.payload.get("control_status") == "stopping"
+        summary["stopping"] += stopping
+        return stopping
     if kept_files.active_dir(paths.processing) is not None:
         if time.monotonic() >= deadline:
             summary["complete"] = False

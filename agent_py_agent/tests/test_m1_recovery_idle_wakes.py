@@ -14,10 +14,12 @@ from agent_py_agent.agent.gateway_parts.request_event_hub import (
     publish_request_wake,
     unbind_hub,
 )
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.owner_resolver import resolve_owner_home
 from agent_py_agent.cli import gateway_loop_backoff
 from agent_py_agent.cli import gateway_loops as loops
 from agent_py_agent.cli.gateway_loop_backoff import IdleBackoff, LaneIdle
+from agent_py_agent.tests.kept_helpers import put_kept
 from agent_py_agent.tests.test_m1_idle_dispatch import OWNERS, _Clock
 from agent_py_agent.tests.test_perf_r2_w2_projection_idle_backoff import _run, _setup
 from agent_py_agent.tests.test_s4_5f_projection_stall_idle import _dispatcher
@@ -32,10 +34,11 @@ def test_inline_tick_does_not_wait_for_the_next_audit(root, monkeypatch):
     monkeypatch.setattr(gateway_loop_backoff, "random", SimpleNamespace(random=lambda: 0))
     dispatcher, terminal, clock, calls = _setup(root, monkeypatch, [(0, [])])
     dispatcher._scan_gate = SimpleNamespace(_last_mtime_ns=None)
+    kept_files.enable_gateway_on_startup(root)
     _run(dispatcher, clock, 120, calls)
     assert dispatcher._next_terminal_projection_at - clock[0] > 30
     assert not _run(dispatcher, clock, 5, calls)
-    (terminal / "fixture.json").write_text("{}")
+    put_kept(terminal / "fixture.json", "{}")
     assert _run(dispatcher, clock, 1, calls) >= 1
     assert not dispatcher.tick_failed
 
@@ -60,15 +63,14 @@ def test_full_page_transition_and_wake_revoke_stale_retry(root, monkeypatch):
 
 
 @pytest.mark.parametrize("projection", [False, True])
-@pytest.mark.parametrize("change", ["file", "replace", "missing", "stop"])
-def test_idle_directory_changes_and_stop_interrupt_the_wait(root, monkeypatch, projection, change):
+@pytest.mark.parametrize("change", ["first", "added", "replaced", "stop"])
+def test_records_of_another_process_and_stop_interrupt_the_wait(root, monkeypatch, projection, change):
+    """记录在库里：别的进程写进第一条、加一条或改一条，长等待都在一个观察间隔内结束，不等 90 秒的审计；停止立刻结束。"""
     paths = gateway_paths_from_root(root)
-    paths.terminal.mkdir(parents=True)
-    receipts = root / "input_receipts"
-    receipts.mkdir()
-    directory = paths.terminal if projection else receipts
-    if change == "missing":
-        receipts.rmdir()
+    kept_files.enable_gateway_on_startup(root)
+    directory = paths.terminal if projection else root / "input_receipts"
+    if change != "first":
+        put_kept(directory / "earlier.json", "{}")
     dispatcher = object.__new__(loops._RequestDispatcher)
     dispatcher.paths = paths
     lanes = loops._DispatcherMaintenanceLanes(dispatcher)
@@ -94,20 +96,13 @@ def test_idle_directory_changes_and_stop_interrupt_the_wait(root, monkeypatch, p
         changed.append(clock.now)
         if change == "stop":
             lanes._stop.set()
-        elif change == "replace":
-            directory.rename(root / "previous")
-            directory.mkdir()
-        elif change == "missing":
-            receipts.mkdir()
-            if projection:
-                paths.terminal.rmdir()
         else:
-            (directory / "new.json").write_text("{}")
+            put_kept(directory / ("earlier.json" if change == "replaced" else "new.json"), '{"later": true}')
 
     clock.after = change_during_wait
     lanes._run(site, step)
     assert 60 <= arrivals[10] - arrivals[9] <= 90
-    assert clock.now - changed[0] <= 0.75
+    assert clock.now - changed[0] <= (0.75 if change == "stop" else loops._RECOVERY_OBSERVE_SECONDS)
     assert len(arrivals) == (11 if change == "stop" else 12)
 
 
@@ -153,7 +148,8 @@ def test_mid_step_writes_survive_a_full_hub_and_shutdown(root, kind):
         worker.start()
         worker.join(2)
         assert not worker.is_alive()
-        assert len(checks) == 3 and checks[-1] == (0 if projection else None)
+        # 记录在库里：提示让车道马上再跑一步；档位和回执轮转靠签名自己判断，不凭提示从头来。
+        assert len(checks) == 3 and checks[-1] == (1 if projection else ("previous", True))
     finally:
         lanes.stop(0)
         worker.join(5)

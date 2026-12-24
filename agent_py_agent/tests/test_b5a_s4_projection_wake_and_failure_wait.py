@@ -49,7 +49,7 @@ def _until(predicate, timeout=5.0):
     return True
 
 
-# LLM: 派发器只装终态投影段的空载档位（已退避四档）；车道被唤醒时经 _note_projection_woken 复位它。
+# LLM: 派发器只装终态投影段的空载档位（已退避四档）；终态在库里，唤醒只让车道立刻跑一步，档位由那一步自己决定。
 # 函数用途: 跑一条终态投影车道，断言本进程终态写前登记唤醒它、停止及时、退出后注销钩子。
 def _assert_terminal_write_wakes_projection_lane(paths):
     dispatcher = object.__new__(gateway_loops._RequestDispatcher)
@@ -70,7 +70,7 @@ def _assert_terminal_write_wakes_projection_lane(paths):
         pending.record_canonical_change(paths.root / "requests" / "terminal" / "fresh.json")
         assert _until(lambda: len(steps) >= 2), "本进程终态写前登记应唤醒退避中的终态投影车道"
         assert steps[1] - written < 2.0
-        assert idle.idle_streak == 0, "终态投影段的空载档位随唤醒复位"
+        assert idle.idle_streak == 4, "有没有新欠账由这一步自己判断，档位不凭提示复位"
     finally:
         stopped = time.monotonic()
         lanes.stop(5)

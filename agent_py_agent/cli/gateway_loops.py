@@ -640,6 +640,11 @@ def _kept_in_rows(directory) -> bool:
     return kept_files.will_use_kept(directory / "probe.json")
 
 
+# 函数用途: 恢复车道比对“这个文件夹变过没有”的戳；东西都在库里时是固定值，看不出来的是 None。
+def _recovery_folder_stamp(directory):
+    return _ROWS_STAMP if _kept_in_rows(directory) else _maintenance_directory_stamp(directory)
+
+
 # LLM: 锁 sidecar 清扫只在独立线程跑，绝不占派发线程（60-TUI 实测整轮同步清扫让派发停了 775 秒）。枚举本身也分片：每个登记
 #   目录用 scandir 迭代器跨片续读，每片枚举的条目数（锁与非锁条目都算）和墙钟都有上限，不再一次列全目录再排序。续扫游标
 #   （目录序号、已读条数、本轮最早到龄时刻、下一轮墙钟时刻）落在 projection_state/lock_sidecar_sweep.json，重启后跳过已读条数
@@ -1433,8 +1438,7 @@ class _DispatcherMaintenanceLanes:
     def _recovery_idle_stamp(self, site):
         """只看固定目录的身份与代次，不开库，不枚举回执、请求或 owner。"""
         try:
-            stamps = tuple(_ROWS_STAMP if _kept_in_rows(path) else _maintenance_directory_stamp(path)
-                           for path in self._recovery_directories(site))
+            stamps = tuple(_recovery_folder_stamp(path) for path in self._recovery_directories(site))
             return None if None in stamps else stamps
         except (AttributeError, TypeError, ValueError):
             return None
@@ -1742,7 +1746,8 @@ class _DispatcherMaintenanceLanes:
                         woken = True
                 else:
                     current_dir = None
-                if woken:
+                # 记录都在库里时提示总在提交之后才来，这一步就看得到全部；没有欠账就回到原来的空档，不从头再密集看一遍。
+                if woken and (current_dir is None or set(current_dir) != {_ROWS_STAMP}):
                     idle.reset()
                     if site is _PROJECTION_SITE:
                         note_woken = getattr(self._dispatcher, "_note_projection_woken", None)
@@ -1758,11 +1763,6 @@ class _DispatcherMaintenanceLanes:
                 if topic is not None and time.monotonic() >= next_audit_at:
                     audit_due = True
                 pre_dir = current_dir
-                pre_db = (
-                    self._recovery_database_stamp(site)
-                    if topic is not None and (baseline_db is None or observe or woken or audit_due or not baseline_checked)
-                    else None
-                )
                 if site is _PROJECTION_SITE:
                     self._projection_step_woken = woken
                     self._projection_step_audit_due = audit_due
@@ -1773,6 +1773,12 @@ class _DispatcherMaintenanceLanes:
                     self._reconcile_step_full_checked = True
                 try:
                     with sqlite_wakeup():
+                        pre_db = (
+                            self._recovery_database_stamp(site)
+                            if topic is not None and (
+                                baseline_db is None or observe or woken or audit_due or not baseline_checked)
+                            else None
+                        )
                         wait = step()
                 except BackgroundCommitRefused:
                     wait = poll
@@ -2161,10 +2167,10 @@ class _RequestDispatcher:
     # LLM: 车道版维护步与上面的内联版用同一段函数、同一退避与站点；返回本段距下次执行应等的秒数（从本段实际结束时刻起算）。
     #   车道上的段起止记在 loop_health 的车道账上，不改写派发 tick 的在途段名。
     # LLM: S4-5：processing 扫描跨片续读（游标跨步保留），单片“看了 0 条且到尾”不能证明目录为空，所以按整轮累计：
-    #   从上一轮到尾之后起算的各片看过的条数与读错之和都为 0、本片到尾，才声明空载；本轮未到尾且尚未看到条目时声明续扫
-    #   （保留空载档位）。催收债务只来自在途请求，新请求出现到硬期限（120 秒起）之间远长于空载封顶，退避不会让催收迟到。
-    #   段失败或拿不到摘要时扫描器已丢弃游标，累计清零。
-    # 函数用途: closing 催收车道的一步，按派发轮询节奏推进，整轮无在途请求时进入空载退避。
+    #   从上一轮到尾之后起算的各片里正在停止的请求与读错之和都为 0、本片到尾，才声明空载；本轮未到尾且尚未看到时声明续扫
+    #   （保留空载档位）。催收债务只来自正在停止的请求，停止写下到硬期限（120 秒起）之间远长于空载封顶，退避不会让催收迟到；
+    #   正常在跑的请求不算有活，否则模型想多久这里就每 0.2 秒白看多久。段失败或拿不到摘要时扫描器已丢弃游标，累计清零。
+    # 函数用途: closing 催收车道的一步，按派发轮询节奏推进，整轮没有正在停止的请求时进入空载退避。
     def _closing_lane_step(self) -> float:
         closing_backoff = self.__dict__.setdefault("_closing_backoff", LoopErrorBackoff())
         delay, summary = self._run_lane_segment_result(
@@ -2173,7 +2179,7 @@ class _RequestDispatcher:
         if delay or not isinstance(summary, dict):
             self._closing_pass_seen = 0
             return delay
-        seen = self.__dict__.get("_closing_pass_seen", 0) + int(summary.get("checked") or 0) + int(
+        seen = self.__dict__.get("_closing_pass_seen", 0) + int(summary.get("stopping") or 0) + int(
             summary.get("errors") or 0)
         if summary.get("complete") is not True:
             self._closing_pass_seen = seen
@@ -2318,7 +2324,7 @@ class _RequestDispatcher:
         if probe is None or now < probe[0]:
             return False
         self._inline_projection_probe = (now + 0.75, probe[1])
-        stamp = _maintenance_directory_stamp(self.paths.terminal)
+        stamp = _recovery_folder_stamp(self.paths.terminal)
         if stamp is not None and stamp == self._projection_stamp and self._projection_progress_signature() == probe[1]:
             return False
         self._note_projection_woken()
@@ -2363,8 +2369,9 @@ class _RequestDispatcher:
                               publishing_in_progress: bool = False) -> float:
         self._projection_last_full_checked = False
         if not periodic_audit and not overflow and not external_wake and not self._terminal_projection_startup:
+            # 答完的请求正由它自己的执行线程发布：隔一拍再看，不算欠账，空载档位保留。
             if publishing_in_progress and not target_ids:
-                return 0.75
+                return LaneContinue(0.75)
             if woken or target_ids:
                 effective_targets = target_ids
                 if not effective_targets:
@@ -2384,7 +2391,7 @@ class _RequestDispatcher:
                             rid for rid in debt_ids if not is_terminal_projection_publishing(self.paths.root, rid)
                         )
                         if not ready_debt and debt_ids:
-                            return 0.75
+                            return LaneContinue(0.75)
                         effective_targets = ready_debt
                 if effective_targets:
                     batch = tuple(effective_targets)[:16]
@@ -2408,7 +2415,7 @@ class _RequestDispatcher:
                         and (parked_rem is None or parked_rem > 0.0)
                         and not self.__dict__.get("_projection_page_active", False)
                         and not self.__dict__.get("_projection_page_deferred", False)):
-                    stamp = _maintenance_directory_stamp(self.paths.terminal)
+                    stamp = _recovery_folder_stamp(self.paths.terminal)
                     if stamp is not None and stamp == self.__dict__.get("_projection_stamp"):
                         idle = self.__dict__.get("_projection_idle_backoff")
                         if idle is None:
@@ -2823,7 +2830,7 @@ class _RequestDispatcher:
         idle = self.__dict__.get("_projection_idle_backoff")
         if idle is None:
             self._projection_idle_backoff = idle = IdleBackoff(cap_seconds=_RECOVERY_IDLE_AUDIT_SECONDS)
-        stamp = _maintenance_directory_stamp(self.paths.terminal)
+        stamp = _recovery_folder_stamp(self.paths.terminal)
         same_directory = stamp is not None and stamp == self.__dict__.get("_projection_stamp")
         if self.__dict__.get("_projection_page_deferred", False):
             self._projection_progress = None
