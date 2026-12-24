@@ -851,6 +851,7 @@ def build_retention_plan(
         scan_partial=context.scan_partial,
         scan_cursor=context.scan_cursor,
         uncurated_threads=context.uncurated_threads,
+        held_conversations=dict(context.held_conversations),
         curator_switch=context.curator_facts[0] if context.curator_facts is not None else None,
     )
 
@@ -881,6 +882,7 @@ class _RetentionScanContext:
     retry_scan_path: Path | None = None
     # 本轮过期但整理游标之后仍有可学习消息（或读不完/读不出）的会话数，进报告 uncurated_threads。
     uncurated_threads: int = 0
+    held_conversations: Counter = field(default_factory=Counter)
     # 只读打开的会话库，按会话根缓存，供探查整理游标之后的消息。
     conversation_stores: dict = field(default_factory=dict)
 
@@ -1156,6 +1158,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         # Published by replacement, never patched in place. This immutable set
         # is a routing hint only; sharing requires a fresh, complete commit below.
         self.covered_roots = frozenset()
+        self.committed_workspace_roots = (None, ())
         self.token = secrets.token_hex(16)
         self.lock = threading.Lock()
         self.settled = False
@@ -1807,9 +1810,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 if self._stamp(path) != stamp:
                     raise _PinReadChanged(11, "pin directory changed", str(path))
                 limit = self._directory_page_limit()
-                page_names = [name for name in kept_files.listing(path, pattern) if name > after_name][:limit + 1]
-                complete = len(page_names) <= limit
-                names = page_names[:limit]
+                names, complete = _kept_directory_page(path, pattern, after=after_name, limit=limit)
                 if self._stamp(path) != stamp:
                     raise _PinReadChanged(11, "pin directory changed", str(path))
                 for name in names:
@@ -2194,6 +2195,10 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
     # LLM: 发布前提交扫：同一同步调用内重核全部已登记来源；只stat不解析正文故不计条目，单元失配即回到重读。
     # 函数用途: 关闭跨片已核冷源在发布前变化的窗口。
     def _sweep(self):
+        observed = _workspace_thread_roots(self.home, self.committed_workspace_roots)
+        if observed[1] != self.committed_workspace_roots[1]:
+            raise _PinReadChanged(11, "stored workspace thread roots changed", str(self.workspace_inventory))
+        self.committed_workspace_roots = observed
         current = self.contents["pass_token"]
         clean = True
         confirmed_parents = set()  # local to this synchronous commit; never reuse across calls
@@ -2866,21 +2871,28 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             pins.curator_sources[path] = self.sources[path][0]
         pins.curator_complete &= not starts and not ends
 
+    def _include_workspace_root(self, conversation):
+        if conversation not in self.roots:
+            self.roots = (*self.roots, conversation)
+            self.thread_directories.add(conversation / "threads")
+            self.pin_roots.add(conversation / "threads")
+            self._remember_pin_ancestors(conversation / "threads")
+
     def _build(self, policy):
         owner = Path(self.home.owner_home_dir)
         with closing(self._entries(owner)) as stream:
             for _ in stream:
                 yield 1
+        self.committed_workspace_roots = _workspace_thread_roots(self.home, self.committed_workspace_roots)
+        for conversation in self.committed_workspace_roots[1]:
+            self.inventory.add(conversation.parent)
+            self._include_workspace_root(conversation)
+            yield 1
         with closing(self._entries(self.workspace_inventory)) as stream:
             for workspace, directory in stream:
                 if directory:
                     self.inventory.add(workspace)
-                    conversation = workspace / "conversations"
-                    if conversation not in self.roots:
-                        self.roots = (*self.roots, conversation)
-                        self.thread_directories.add(conversation / "threads")
-                        self.pin_roots.add(conversation / "threads")
-                        self._remember_pin_ancestors(conversation / "threads")
+                    self._include_workspace_root(workspace / "conversations")
                     with closing(self._entries(workspace)) as stream:
                         for _ in stream:
                             yield 1
@@ -3987,18 +3999,6 @@ def _is_iso_day(name: str) -> bool:
     return 1 <= day <= max_day
 
 
-def _kept_day_latest_json_key(conn, day: str) -> str | None:
-    row = conn.execute(
-        "SELECT key FROM kept_files "
-        "WHERE family='user_context_bundle' AND key >= ? AND key < ? AND key LIKE '%.json' "
-        "ORDER BY mtime_ns DESC, "
-        "(substr(key, instr(key, '/') + 1) = 'latest_context_bundle.json') DESC, "
-        "key DESC LIMIT 1",
-        (f"{day}/", f"{day}0"),
-    ).fetchone()
-    return None if row is None else str(row[0])
-
-
 def _kept_snapshot_sha256(conn, key: str, body_len: int) -> str | None:
     digest = hashlib.sha256()
     if body_len <= 0:
@@ -4084,6 +4084,7 @@ def _snapshot_retention_actions(
     root: Path,
 ) -> tuple[list[MemoryRetentionAction], tuple[Path, ...]]:
     from ..user_space import kept_files
+    from ..user_space.context_bundle import _kept_day_latest_bundle_path
     from ..user_space.kept_file_families import resolve_kept_path
 
     cursor_key = _scan_cursor_key(context.home, "snapshot", root)
@@ -4107,7 +4108,7 @@ def _snapshot_retention_actions(
             after_key = raw_cursor.get("kept_after", "") if isinstance(raw_cursor, dict) else ""
             if not isinstance(after_key, str):
                 after_key = ""
-            day_latest: dict[str, str | None] = {}
+            day_latest: dict[str, Path | None] = {}
             budget = context.scan_budget
             if budget is not None:
                 if budget.exhausted():
@@ -4143,8 +4144,8 @@ def _snapshot_retention_actions(
                         after_key = key_text
                         day, sep, _ = key_text.partition("/")
                         if sep and _is_iso_day(day) and day not in day_latest:
-                            day_latest[day] = _kept_day_latest_json_key(conn, day)
-                        is_day_latest = bool(sep and day_latest.get(day) == key_text)
+                            day_latest[day] = _kept_day_latest_bundle_path(root / day / "latest_context_bundle.json")
+                        is_day_latest = bool(sep and day_latest.get(day) == root / key_text)
                         _plan_kept_snapshot_row(
                             context,
                             actions,
@@ -4176,8 +4177,8 @@ def _snapshot_retention_actions(
                             after_key = key_text
                             day, sep, _ = key_text.partition("/")
                             if sep and _is_iso_day(day) and day not in day_latest:
-                                day_latest[day] = _kept_day_latest_json_key(conn, day)
-                            is_day_latest = bool(sep and day_latest.get(day) == key_text)
+                                day_latest[day] = _kept_day_latest_bundle_path(root / day / "latest_context_bundle.json")
+                            is_day_latest = bool(sep and day_latest.get(day) == root / key_text)
                             _plan_kept_snapshot_row(
                                 context,
                                 actions,
@@ -5162,6 +5163,22 @@ def _subagent_scratch_actions(
     return actions
 
 
+def _kept_directory_page(path: Path, pattern: str, *, after: str, limit: int):
+    from ..user_space import kept_files
+    from ..user_space.kept_file_families import resolve_kept_dirs
+
+    # A physical directory can host multiple disjoint filename families (e.g. requests/done).
+    names = []
+    all_complete = True
+    for ref in kept_files._select_dir_refs(resolve_kept_dirs(path), pattern):
+        batch, _, complete = kept_files.listing_page(
+            path, pattern, after=after, limit=limit, families={ref.family.name: ref.family},
+        )
+        names.extend(batch)
+        all_complete = all_complete and complete
+    return sorted(names)[:limit], all_complete and len(names) <= limit
+
+
 def _kept_budgeted_thread_paths(context: _RetentionScanContext, threads_dir: Path, key: str):
     from ..user_space import kept_files
 
@@ -5193,22 +5210,27 @@ def _kept_budgeted_thread_paths(context: _RetentionScanContext, threads_dir: Pat
     )
     if valid_cache:
         selected = sorted(set(cached))
+        complete_window = cursor["window_complete"]
     else:
-        selected = [name for name in kept_files.listing(threads_dir, "*.json") if name > after][:limit + 1]
-    complete_window = cursor["window_complete"] if valid_cache else len(selected) <= limit
+        selected, _, complete_window = kept_files.listing_page(threads_dir, "*.json", after=after, limit=limit)
     for index, name in enumerate(selected[:limit]):
         if budget.exhausted():
             context.scan_partial = True
             context.scan_cursor[key] = {
                 "after": after,
-                "window": selected[index:],
+                "window": list(selected[index:]),
                 "window_complete": complete_window,
             }
             return
         budget.charge(entries=1)
         after = name
         yield threads_dir / name
-    if complete_window:
+    if len(selected) > limit:
+        context.scan_partial = True
+        context.scan_cursor[key] = {
+            "after": after, "window": list(selected[limit:]), "window_complete": complete_window,
+        }
+    elif complete_window:
         context.scan_cursor.pop(key, None)
     else:
         context.scan_partial = True
@@ -5227,7 +5249,9 @@ def _conversation_actions(
     errors: list[MemoryRetentionError],
     context: _RetentionScanContext | None = None,
 ) -> list[MemoryRetentionAction]:
+    from ..conversation.store import ConversationStore
     from ..user_space import kept_files
+    from .conversation_rows import conversation_hold, open_session_task_parties
 
     if policy.conversation_days <= 0:
         return []
@@ -5251,6 +5275,15 @@ def _conversation_actions(
             paths = (sorted(threads_dir.glob("*.json")) if context is None or context.scan_budget is None else
                      _budgeted_scan_paths(context, threads_dir, _scan_cursor_key(home, "conversation", root)))
         wake_index = _WakeFamilyIndex(root / "wake_queue")
+        store = ConversationStore(root, initialize=False)
+        parties = None
+
+        def session_parties():
+            nonlocal parties
+            if parties is None:
+                parties = open_session_task_parties(store)
+            return parties
+
         for thread_path in paths:
             report = read_json_object_report(
                 thread_path,
@@ -5304,6 +5337,13 @@ def _conversation_actions(
                 action_cutoff = sub_cutoff
                 reason = f"terminal_subagent_thread_older_than_{policy.subagent_thread_days}_days"
             if thread.updated_at >= action_cutoff:
+                continue
+            hold = conversation_hold(store, thread, session_parties)
+            if hold is not None:
+                if context is not None:
+                    context.held_conversations[hold.code] += 1
+                if hold.detail:
+                    errors.append(MemoryRetentionError(hold.code, str(thread_path), hold.detail))
                 continue
             if thread.metadata.get("thread_kind") == "scheduled":
                 from ..conversation.thread_read_index import scheduled_thread_terminal_proof
@@ -6063,9 +6103,47 @@ def _trash_actions(
     return actions
 
 
+def _workspace_thread_roots(home, previous=None):
+    """Remember membership only within the existing pin snapshot, bound to this database's identity and revision."""
+    from ..user_space import kept_files
+    from ..user_space.kept_file_families import _valid_wildcard_value
+
+    owner = Path(home.owner_home_dir)
+    workspace = Path(home.owner_workspace_dir)
+    if workspace != owner / "workspace":
+        return None, ()
+    try:
+        with kept_files.readonly_probe_scope(owner) as connection:
+            conn = connection()
+            if conn is None or not kept_files.is_name_marked(owner, "user_ws_conv_thread"):
+                return None, ()
+            row = conn.execute(
+                "SELECT changes FROM kept_families WHERE family='user_ws_conv_thread' AND enabled=1"
+            ).fetchone()
+            if row is None:
+                raise OSError("committed workspace thread family lost its revision")
+            info = kept_files.db_path_for_root(owner, "user").stat(follow_symlinks=False)
+            stamp = (info.st_dev, info.st_ino, int(row[0]))
+            if previous is not None and stamp == previous[0]:
+                return previous
+            roots = []
+            for name in kept_files.probe_wildcard_prefixes(owner, "user_ws_conv_thread"):
+                if not _valid_wildcard_value(name):
+                    raise OSError("invalid workspace name in committed thread family")
+                root = workspace / "runtime/workspaces" / name / "conversations"
+                kept_files.verify_directory_path(owner, root / "threads")
+                roots.append(root)
+            return stamp, tuple(roots)
+    except sqlite3.Error as exc:
+        raise OSError("committed workspace thread scope is unreadable") from exc
+
+
 # LLM: 用scandir传播发现错误；目录与缺失threads也登记pin失效源，新建会话根不能漏掉，链接仍拒绝。
 # 函数用途: 严格发现标准ConversationStore根（含直连与runtime布局），保证pin发现完整性。
 def _conversation_roots(home: object, explicit: tuple[Path, ...]) -> tuple[Path, ...]:
+    from ..user_space import kept_files
+    from ..user_space.kept_file_families import resolve_kept_dir_ref
+
     discovered = list(explicit)
     owner_home = getattr(home, "owner_home_dir", None)
     if owner_home is not None:
@@ -6085,16 +6163,31 @@ def _conversation_roots(home: object, explicit: tuple[Path, ...]) -> tuple[Path,
                     raise OSError("retention discovery child is a symlink", entry.path)
                 if entry.is_dir(follow_symlinks=False):
                     discovered.append(Path(entry.path) / "conversations")
+    if owner_home is not None:
+        _, committed = _workspace_thread_roots(home)
+        discovered.extend(committed)
     result: list[Path] = []
-    for raw in discovered:
+    for raw in dict.fromkeys(discovered):
         path = Path(raw).expanduser()
         watch_pin_source(path)
         watch_pin_source(path / "threads")
         try:
             info = (path / "threads").stat(follow_symlinks=False)
         except FileNotFoundError:
-            continue
-        if path == Path(path.anchor) or path.is_symlink() or not stat.S_ISDIR(info.st_mode):
+            ref = resolve_kept_dir_ref(path / "threads")
+            if ref is None or owner_home is None or ref.root != Path(owner_home):
+                continue
+            kept_files.verify_directory_path(ref.root, path / "threads")
+            with kept_files.readonly_probe_scope(ref.root):
+                if not kept_files.is_family_marked(ref.root, ref.family):
+                    continue
+                names, _, _ = kept_files.listing_page(path / "threads", "*.json", limit=1)
+            if not names:
+                continue
+        else:
+            if not stat.S_ISDIR(info.st_mode):
+                raise OSError("retention conversation root is unsafe")
+        if path == Path(path.anchor) or path.is_symlink():
             raise OSError("retention conversation root is unsafe")
         result.append(path.resolve(strict=False))
     return tuple(dict.fromkeys(result))
@@ -6609,7 +6702,7 @@ class _RetentionPins:
         try:
             with closing(_pin_rows(content_path or path, jsonl=path.suffix == ".jsonl")) as rows:
                 return any(_row_has_pinned_id(row, self.ids) for row in rows)
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError, sqlite3.Error):
             errors.append(_state_error("MEMORY_RETENTION_PIN_SOURCE_UNREADABLE", path))
             return True
 
@@ -6684,6 +6777,17 @@ class _PinDigestReader(io.RawIOBase):
 #   目标复核只容同inode非缩短的打开前追加并重置来源，解析流与读后都须验证。
 # 函数用途: 流式严格读取pin来源，防止把旧解析结果与读后新摘要组成缓存。
 def _pin_rows(path: Path, *, required: bool = False, jsonl: bool | None = None):
+    if path.name == "task.json":
+        from ..user_space import kept_files
+        from ..user_space.kept_file_families import resolve_kept_path
+
+        ref = resolve_kept_path(path)
+        if ref is not None and ref.family.name == "user_runtime_fact_task" and kept_files.is_family_marked(ref.root, ref.family):
+            row = json.loads(kept_files.read(path))
+            if not isinstance(row, dict):
+                raise ValueError("stored runtime fact is not an object")
+            yield row
+            return
     try:
         before = path.stat(follow_symlinks=False)
     except FileNotFoundError:

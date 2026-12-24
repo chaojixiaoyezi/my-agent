@@ -31,6 +31,7 @@ from agent_py_agent.agent.memory_store.retention import (
 )
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionAction
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+from agent_py_agent.tests.kept_helpers import put_kept
 
 NOW = datetime(2026, 11, 5, tzinfo=timezone.utc)
 
@@ -89,7 +90,7 @@ def _thread(home, identity='old', *, bound=False, days=400):
         for name in ('channel_bindings.json', 'user_latest_threads.json'):
             path = root / name
             payload = read_json_object_report(path).payload
-            write_private_json_file_atomic(path, {key: value for key, value in payload.items() if value != thread.thread_id})
+            put_kept(path, {key: value for key, value in payload.items() if value != thread.thread_id})
     return store, store.threads.require(thread.thread_id)
 
 
@@ -192,7 +193,7 @@ def test_bound_old_thread_is_kept_and_unbound_control_is_trashed(tmp_path, monke
     store, bound = _thread(home, 'bound')
     _store, unbound = _thread(home, 'unbound')
     binding_path = store.storage.root / index_name
-    write_private_json_file_atomic(binding_path, {'binding': bound.thread_id})
+    put_kept(binding_path, {'binding': bound.thread_id})
     bound_path = store.storage.thread_path(bound.thread_id)
     original_thread, original_binding = kept_bytes(bound_path), kept_json(binding_path)
     original_budget, budgets = RetentionScanBudget.default, []
@@ -240,7 +241,7 @@ def test_late_binding_keeps_thread_and_index(tmp_path, index_name):
     plan = service.plan(now=NOW)
     assert any(action.record_id == thread.thread_id for action in plan.actions)
     path = store.storage.root / index_name
-    write_private_json_file_atomic(path, {'binding': thread.thread_id})
+    put_kept(path, {'binding': thread.thread_id})
     report = apply.execute_retention_plan(home=home, candidates=service.candidates, plan=plan, now=NOW)
     assert any(action.record_id == thread.thread_id and action.status == 'state_changed' for action in report.actions)
     assert store.threads.load(thread.thread_id) is not None
@@ -251,8 +252,6 @@ def test_late_binding_keeps_thread_and_index(tmp_path, index_name):
 # 函数用途: 验证不可读取的绑定索引保护该根全部线程。
 @pytest.mark.parametrize('index_name', ['channel_bindings.json', 'user_latest_threads.json'])
 def test_unreadable_binding_index_keeps_root(tmp_path, index_name):
-    from agent_py_agent.tests.kept_helpers import put_kept
-
     home, service = _runtime(tmp_path)
     store, thread = _thread(home)
     put_kept(store.storage.root / index_name, '{')
@@ -282,7 +281,7 @@ def test_journal_tracks_retirement_and_restoration(tmp_path, monkeypatch):
     shutil.rmtree(action.destination)
     assert journal.retired_thread_state(home, row) == 'purged'
     assert journal.retired_thread_state(home, row) == "purged"
-    write_private_json_file_atomic(store.storage.thread_path(thread.thread_id), thread.to_dict())
+    put_kept(store.storage.thread_path(thread.thread_id), thread.to_dict())
     assert journal.retired_thread_state(home, row) == 'restored'
     assert journal.retired_thread_state(home, row) != "purged"
     for update in ({'trash_container': '/outside/container'}, {'conversation_root': '../other'},
@@ -445,7 +444,7 @@ def test_failed_retirement_has_no_journal_row(tmp_path, monkeypatch):
     for name in ("channel_bindings.json", "user_latest_threads.json"):
         path = store.storage.root / name
         payload = kept_json(path)
-        write_private_json_file_atomic(path, {key: value for key, value in payload.items() if value != thread.thread_id})
+        put_kept(path, {key: value for key, value in payload.items() if value != thread.thread_id})
     service = MemoryRetentionService(
         home_paths=home,
         candidates=CandidateService(home.owner_memory_candidates_jsonl),

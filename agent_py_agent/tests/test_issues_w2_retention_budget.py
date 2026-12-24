@@ -23,6 +23,7 @@ from agent_py_agent.agent.memory_store.retention import (
 )
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+from agent_py_agent.tests.kept_helpers import kept_exists, put_kept
 
 NOW = datetime(2026, 11, 5, tzinfo=timezone.utc)
 
@@ -92,8 +93,10 @@ def _thread(home, thread_id="thread-old", *, days=400, active=()):
     thread = ConversationThread(thread_id=thread_id, canonical_user_id="test",
         updated_at=(NOW - timedelta(days=days)).timestamp(), active_task_ids=tuple(active))
     path = root / "threads" / f"{thread_id}.json"
-    write_private_json_file_atomic(path, thread.to_dict())
-    os.utime(path, (NOW.timestamp(), NOW.timestamp()))
+    stamp = int(NOW.timestamp() * 1_000_000_000)
+    put_kept(path, thread.to_dict(), mtime_ns=stamp)
+    if kept_files.active_ref(path) is None:
+        os.utime(path, ns=(stamp, stamp))
     return thread, path
 
 
@@ -902,7 +905,7 @@ def test_f06_before_first_pause_policy_publication_defers_and_converges_under_de
         assert drift_apply.scan_partial and drift_apply.actions == () and not drift_apply.errors
         assert drift_apply.scan_cursor[scan._PIN_CURSOR_KEY]["phase"] == "restart_required"
         assert owner not in scan._PIN_BUILDS
-        assert all(p.exists() for p in (pinned_trash, unpinned_trash, expired_thread, expired_cache))
+        assert all(kept_exists(p) for p in (pinned_trash, unpinned_trash, expired_thread, expired_cache))
 
         final_actions = []
         for _ in range(512):
@@ -916,7 +919,7 @@ def test_f06_before_first_pause_policy_publication_defers_and_converges_under_de
 
         assert pinned_trash.exists()
         assert not unpinned_trash.exists()
-        assert not expired_thread.exists()
+        assert not kept_exists(expired_thread)
         assert not expired_cache.exists()
         assert any(a.path == unpinned_trash and a.status == 'deleted' for a in final_actions)
         assert not any(a.path == pinned_trash for a in final_actions)
@@ -1058,7 +1061,7 @@ def test_f06_after_pause_policy_publication_defers_and_converges(tmp_path, monke
         assert drift_apply.scan_cursor[scan._PIN_CURSOR_KEY]["phase"] == "restart_required"
         assert owner not in scan._PIN_BUILDS
         assert paused_apply_snapshot.closed
-        assert all(p.exists() for p in (pinned_trash, unpinned_trash, expired_thread, expired_cache))
+        assert all(kept_exists(p) for p in (pinned_trash, unpinned_trash, expired_thread, expired_cache))
 
         final_actions = []
         for _ in range(512):
@@ -1072,7 +1075,7 @@ def test_f06_after_pause_policy_publication_defers_and_converges(tmp_path, monke
 
         assert pinned_trash.exists()
         assert not unpinned_trash.exists()
-        assert not expired_thread.exists()
+        assert not kept_exists(expired_thread)
         assert not expired_cache.exists()
         assert any(a.path == unpinned_trash and a.status == 'deleted' for a in final_actions)
         assert not any(a.path == pinned_trash for a in final_actions)
@@ -1139,7 +1142,7 @@ def test_cold_inventory_still_rechecks_new_workspace_references(tmp_path):
     source = inventory / "new-workspace/conversations/threads/new-thread.json"
     thread = ConversationThread(thread_id="new-thread", canonical_user_id="test",
         updated_at=NOW.timestamp(), metadata={"source_refs": [str(target)]})
-    write_private_json_file_atomic(source, thread.to_dict())
+    put_kept(source, thread.to_dict())
     for _ in range(128):
         pins, complete = scan.current_retention_pins(home, (), [], now=NOW,
             scan_budget=RetentionScanBudget(128, 8 * 1024 * 1024, float("inf")))
@@ -1161,7 +1164,7 @@ def test_own_retirement_delta_does_not_hide_a_concurrent_new_reference(tmp_path,
         if result.path == first and result.status == "trashed":
             active = ConversationThread(thread_id="thread-new", canonical_user_id="test",
                 updated_at=NOW.timestamp(), metadata={"source_refs": [str(second)]})
-            write_private_json_file_atomic(second.with_name("thread-new.json"), active.to_dict())
+            put_kept(second.with_name("thread-new.json"), active.to_dict())
             published.append(True)
         return result
 

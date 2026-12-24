@@ -158,6 +158,9 @@ class MemoryRetentionAction:
     curator_enabled: bool | None = None
     curator_switch: ExtractionSwitchRead | None = field(default=None, kw_only=True)
 
+    preservation_reason: str = field(default="", kw_only=True)
+    removed_usage_rows: int = field(default=0, kw_only=True)
+
     # LLM: 报告不得包含候选/对话正文；related_paths 只暴露管理员本地路径。
     # 函数用途: 将一条计划或结果转成 JSON 友好对象。
     def to_dict(self) -> dict[str, object]:
@@ -169,6 +172,10 @@ class MemoryRetentionAction:
             "reason": self.reason,
             "status": self.status,
         }
+        if self.removed_usage_rows:
+            payload["removed_usage_rows"] = self.removed_usage_rows
+        if self.preservation_reason:
+            payload["preservation_reason"] = self.preservation_reason
         if self.destination is not None:
             payload["destination"] = str(self.destination)
         if self.authority_path is not None:
@@ -202,6 +209,7 @@ class MemoryRetentionReport:
     # 本轮超过保留期、但后台整理游标之后仍有可学习消息（或读不完、读不出）的会话数：
     #   后台提取开启时这些会话被保护不回收；关闭时照常回收，这里只计数。0 时不进报告 JSON。
     uncurated_threads: int = 0
+    held_conversations: dict[str, int] = field(default_factory=dict, kw_only=True)
     curator_switch: ExtractionSwitchRead | None = field(default=None, kw_only=True)
 
     # LLM: 任一策略/状态/动作错误都使报告不成功；legal hold 是安全停止而非错误。
@@ -232,6 +240,7 @@ class MemoryRetentionReport:
             "scan_partial": self.scan_partial,
             "scan_cursor": self.scan_cursor,
             **({"uncurated_threads": self.uncurated_threads} if self.uncurated_threads else {}),
+            **({"held_conversations": self.held_conversations} if self.held_conversations else {}),
             **({"curator_switch": asdict(self.curator_switch)} if self.curator_switch is not None else {}),
         }
 

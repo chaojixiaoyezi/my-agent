@@ -222,6 +222,11 @@ def execute_retention_plan(
                                         allowed=direct_check)
         stopped = direct_check is not None and not direct_check()
     scan_partial |= stopped
+    held_conversations = plan.held_conversations.copy()
+    for outcome in results:
+        if outcome.preservation_reason:
+            reason = outcome.preservation_reason
+            held_conversations[reason] = held_conversations.get(reason, 0) + 1
     report = MemoryRetentionReport(
         applied=True,
         actions=tuple(results),
@@ -231,6 +236,7 @@ def execute_retention_plan(
         scan_partial=scan_partial,
         scan_cursor=scan_cursor,
         uncurated_threads=plan.uncurated_threads,
+        held_conversations=held_conversations,
         curator_switch=plan.curator_switch,
     )
     _commit_step(lambda: _append_retention_audit(home, report=report, now=now), audit_transition)
@@ -644,10 +650,13 @@ class _ConversationProofChanged(Exception):
     pass
 
 
-def _commit_trash(destination, *, action, payload, now, confirm=None, members=None, workspace_identity=None):
+def _commit_trash(destination, *, action, payload, now, confirm=None, members=None, workspace_identity=None,
+                  usage_rows=None):
     if confirm is not None and not confirm():
         raise _ConversationProofChanged
     options = {"workspace_identity": workspace_identity} if workspace_identity is not None else {}
+    if usage_rows is not None:
+        options["usage_rows"] = usage_rows
     _write_tombstone(destination, action=action, payload=payload, now=now, status="trashed", members=members, **options)
     if confirm is not None and not confirm():
         raise _ConversationProofChanged
@@ -1079,6 +1088,8 @@ def _prune_empty_ephemeral_dirs(root: Path, *, now: float, min_age_seconds: floa
 # 函数用途: 永久删除超过 trash_days 的 retention 容器。
 def _delete_tree(action: MemoryRetentionAction, *, home=None, pins=None, config=None,
                  workspace_revision=None) -> MemoryRetentionAction:
+    from .conversation_rows import ConversationHold, finish_usage_purge, usage_purge_case
+
     if not action.path.exists():
         return replace(action, status="missing")
     if not _authority_still_eligible(action) or not _fingerprint_matches(action.source_fingerprint, tree_fingerprint(action.path)):
@@ -1088,6 +1099,7 @@ def _delete_tree(action: MemoryRetentionAction, *, home=None, pins=None, config=
     tombstone = read_json_object_report(action.path / "tombstone.json", context="memory_retention.trash")
     if tombstone.load_error is not None:
         return replace(action, status="state_changed")
+    usage_case = None
     with ExitStack() as locks:
         if tombstone.payload.get("category") == "conversation":
             if not curator_dependency_proof_current(pins, read_live_extraction_switch(home, config)):
@@ -1109,6 +1121,10 @@ def _delete_tree(action: MemoryRetentionAction, *, home=None, pins=None, config=
             locks.enter_context(quiesce_transcript_derived(archived))
             if not _authority_still_eligible(action):
                 return replace(action, status="state_changed")
+            try:
+                usage_case = usage_purge_case(home, action.path, tombstone.payload, thread)
+            except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RuntimeError) as exc:  # keep: 不可确认同行恢复与属主时不授予删行权，记录种类。
+                usage_case = ConversationHold("retirement_row_proof_unreadable", type(exc).__name__)
         completed_proof = tombstone.payload.get("workspace_identity")
         if (tombstone.payload.get("category") in {"subagent_scratch", "tool_output"}
                 or tombstone.payload.get("category") == "completed_task"
@@ -1125,6 +1141,13 @@ def _delete_tree(action: MemoryRetentionAction, *, home=None, pins=None, config=
             if detached.exists():
                 shutil.rmtree(detached)
         shutil.rmtree(action.path)
+        if usage_case is not None:
+            try:
+                count, hold = finish_usage_purge(home, usage_case)
+            except (OSError, sqlite3.Error, ValueError, TypeError, RuntimeError) as exc:  # keep: 文件容器已清，但未提交的用量事务不等于成功；单独保留计数。
+                count, hold = 0, ConversationHold("usage_transaction_not_confirmed", type(exc).__name__)
+            return replace(action, status="deleted", removed_usage_rows=count, preservation_reason=hold.code,
+                           reason=f"{action.reason}; {hold.detail}" if hold.detail else action.reason)
     return replace(action, status="deleted")
 
 
@@ -1195,7 +1218,9 @@ def _trash_conversation(
     pins=None,
     wake_indexes: dict[Path, _WakeFamilyIndex] | None = None,
 ) -> MemoryRetentionAction:
+    from ..conversation.store import ConversationStore
     from ..user_space import kept_files
+    from .conversation_rows import conversation_hold, open_session_task_parties, usage_at_retirement
 
     action_is_kept = kept_files.active_ref(action.path) is not None
     if not (kept_files.exists(action.path) if action_is_kept else action.path.exists()):
@@ -1224,6 +1249,11 @@ def _trash_conversation(
             or thread.updated_at >= action.cutoff_timestamp
         ):
             return replace(action, status="state_changed")
+        store = ConversationStore(root, initialize=False)
+        hold = conversation_hold(store, thread, lambda: open_session_task_parties(store))
+        if hold is not None:
+            return replace(action, status="state_changed", preservation_reason=hold.code,
+                           reason=hold.detail or hold.code)
         if thread.metadata.get("thread_kind") == "scheduled":
             from ..conversation.thread_read_index import scheduled_thread_terminal_proof
 
@@ -1284,6 +1314,11 @@ def _trash_conversation(
         payload_root = destination / "payload"
         moved: list[tuple[Path, Path]] = []
         moved_kept: list[tuple[Path, Path, bytes, int]] = []
+        try:
+            usage_rows = usage_at_retirement(home, root, thread.thread_id)
+        except (OSError, sqlite3.Error, ValueError, TypeError, RuntimeError) as exc:  # keep: 用量权威读错时保持原线程，不把空见证写入墓碑。
+            return replace(action, status="state_changed", preservation_reason="usage_witness_unreadable",
+                           reason=type(exc).__name__)
         _begin_trash(destination, action=action, payload=payload_root, now=now)
         try:
             fingerprints = {}
@@ -1311,9 +1346,6 @@ def _trash_conversation(
                     or not conversation_extraction_proof_current(home, config, action, root, thread,
                                                                   budget=scan_budget, pins=pins)):
                 raise _ConversationProofChanged
-            if usage_index.path.exists() or usage_index.path.is_symlink():
-                with usage_index._connection() as connection:
-                    usage_index.drop_thread_projection(connection)
             for source in action.related_paths:
                 relative = source.relative_to(root)
                 target = payload_root / relative
@@ -1329,7 +1361,11 @@ def _trash_conversation(
                     moved_kept.append((source, target, raw_kept, st_kept.st_mtime_ns))
                     if source == action.path:
                         from ..conversation.store_layout import ConversationStorage
-                        from ..conversation.store_threads import ThreadStore, _drop_cached_thread, _drop_thread_overlay
+                        from ..conversation.store_threads import (
+                            ThreadStore,
+                            _drop_cached_thread,
+                            _drop_thread_overlay,
+                        )
                         from ..conversation.thread_read_index import publish_thread
 
                         _drop_thread_overlay(source)
@@ -1344,7 +1380,7 @@ def _trash_conversation(
             index_update_pending = False
             members = {str(source.relative_to(root)): digest for source, digest in fingerprints.items()}
             _commit_trash(destination, action=action, payload=payload_root, now=now, confirm=still_current,
-                          members=members)
+                          members=members, usage_rows=usage_rows)
         except Exception as exc:
             restored = _rollback_retention_moves(moved)
             for source, target, raw_kept, mtime_ns in reversed(moved_kept):
@@ -1381,6 +1417,8 @@ def _trash_conversation(
 
 
 def _restore_curator_conversation(home, action, pins, *, config):
+    from ..user_space import kept_files
+
     owner = Path(home.owner_home_dir)
     row = pins.curator_retirements.get(action.path)
     if row is None:
@@ -1392,6 +1430,8 @@ def _restore_curator_conversation(home, action, pins, *, config):
     _assert_safe_target(root, (owner,))
     thread = Path("threads") / f"{action.record_id}.json"
     payload = action.path / "payload"
+    if kept_files.open_transaction(kept_files.db_path_for_root(owner, "user")) is not None:
+        raise _restore_unresolved("outer owner transaction has not committed")
     with ExitStack() as locks:
         hot = root / "messages" / f"{action.record_id}.jsonl"
         locks.enter_context(locked_json_path(hot))
@@ -1427,7 +1467,7 @@ def _restore_curator_conversation(home, action, pins, *, config):
         _drain_node_store(locks, hot, payload=payload)
         if intent is None and "members" not in meta:
             members = _legacy_restore_members(payload, root, thread, started)
-        transfers = _curator_restore_transfers(payload, root, thread, members, started)
+        transfers = _curator_restore_transfers(payload, root, thread, members, started, has_intent=intent is not None)
         if action.path in pins.curator_unpublished and pins.curator_journal_source is not None:
             # Reuse the bounded journal scan under the append lock. A lost acknowledgment
             # changes the stamp, so the next pass sees the existing row instead of duplicating it.
@@ -1440,7 +1480,6 @@ def _restore_curator_conversation(home, action, pins, *, config):
         if intent is None:
             meta["restore"] = {"action_id": action.action_id, "members": members}
             write_private_json_file_atomic(tombstone, meta)
-        from ..user_space import kept_files
 
         moved = []
         moved_kept_restore: list[tuple[Path, Path, bytes, int]] = []
@@ -1454,13 +1493,6 @@ def _restore_curator_conversation(home, action, pins, *, config):
                     kept_files.write(target, raw_source, mtime_ns=st_source.st_mtime_ns)
                     source.unlink()
                     moved_kept_restore.append((source, target, raw_source, st_source.st_mtime_ns))
-                    if target == root / thread:
-                        from ..conversation.store_layout import ConversationStorage
-                        from ..conversation.store_threads import ThreadStore, _drop_cached_thread
-                        from ..conversation.thread_read_index import publish_thread
-
-                        _drop_cached_thread(target)
-                        publish_thread(ThreadStore(ConversationStorage(root, initialize=False)), target)
                 else:
                     ensure_private_dir(target.parent)
                     _move_retention_payload(source, target)
@@ -1477,8 +1509,15 @@ def _restore_curator_conversation(home, action, pins, *, config):
             raise
 
         # Keep the intent until all canonical files are verified and trash cleanup is done.
-        if _curator_restore_transfers(payload, root, thread, members, True):
+        if _curator_restore_transfers(payload, root, thread, members, True, has_intent=True):
             raise _restore_unresolved("the canonical family is incomplete after moving")
+        if kept_files.active_ref(root / thread) is not None:
+            from ..conversation.store_layout import ConversationStorage
+            from ..conversation.store_threads import ThreadStore, _drop_cached_thread
+            from ..conversation.thread_read_index import publish_thread
+
+            _drop_cached_thread(root / thread)
+            publish_thread(ThreadStore(ConversationStorage(root, initialize=False)), root / thread)
         lock = tombstone.with_suffix(tombstone.suffix + ".lock")
         marker = action.path / _TRASH_COMMIT_PENDING
         if any(path not in {tombstone, lock, marker, payload} for path in action.path.iterdir()):
@@ -1536,7 +1575,9 @@ def _legacy_restore_members(payload, root, thread_path, started):
     return members
 
 
-def _curator_restore_transfers(payload, root, thread, members, started):
+def _curator_restore_transfers(payload, root, thread, members, started, *, has_intent):
+    from ..user_space import kept_files
+
     if not isinstance(members, dict) or str(thread) not in members:
         raise _restore_unresolved("member manifest does not contain the thread metadata")
     remaining, transfers = set(), []
@@ -1555,6 +1596,9 @@ def _curator_restore_transfers(payload, root, thread, members, started):
         if old == digest and new == "missing":
             remaining.add(source)
             transfers.append((source, target))
+        elif has_intent and old == digest and new == digest and kept_files.active_ref(target) is not None:
+            # The committed copy arrived. Keep its verified archive twin until final container cleanup.
+            remaining.add(source)
         elif not (started and old == "missing" and new == digest):
             raise _restore_unresolved(f"member is missing, changed or duplicated at {relative}")
     if remaining != set(_walk_files(payload)):
@@ -1682,6 +1726,7 @@ def _write_tombstone(
     status: str,
     members: dict[str, str] | None = None,
     workspace_identity: dict | None = None,
+    usage_rows: dict | None = None,
 ) -> None:
     # 回收墓碑属宿主运行数据：私有原子写（0600/0700）；内容逐字节不变。
     write_private_json_file_atomic(
@@ -1699,6 +1744,7 @@ def _write_tombstone(
             "status": status,
             **({"members": members} if members is not None else {}),
             **({"workspace_identity": workspace_identity} if workspace_identity is not None else {}),
+            **({"usage_rows": usage_rows} if usage_rows is not None else {}),
         },
     )
 
