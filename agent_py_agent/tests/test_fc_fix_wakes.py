@@ -2,10 +2,15 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from types import SimpleNamespace
 
+import pytest
+
+from agent_py_agent.agent.conversation import store_ledger_retention as retention
 from agent_py_agent.agent.conversation.process_events import owner_has_pending_process_completions
 from agent_py_agent.agent.tooling.process_session_store import ProcessSessionStore, process_session_store_root
 from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.tests.kept_helpers import kept_exists, put_kept
 from agent_py_agent.tests.test_process_session_store import _running
 from agent_py_agent.tests.test_wave_o_wake_publication import _store
 
@@ -41,3 +46,19 @@ def test_unkeyed_publication_preserves_the_callers_wait_budget(tmp_path, monkeyp
         result = store.wakes.raise_signal({"thread_id": thread, "summary": "ordinary"}, blocking=blocking)
         assert result.thread_id == thread
         assert seen and seen[0] == budget
+
+def test_receipt_read_budget_and_revision_delete_do_not_load_body(tmp_path, monkeypatch):
+    store, _ = _store(tmp_path, "local/main")
+    path = store.storage.wake_queue_dir / "handled" / "wake-receipt.json"
+    put_kept(path, {"summary": "receipt"})
+    stat = kept_files.stat_file(path)
+    lane = retention._LedgerPass(store.storage, 0, None, budget=SimpleNamespace(remaining_ms=lambda: 100, max_bytes=0))
+    monkeypatch.setattr(kept_files, "read_with_stat", lambda *a, **kw: pytest.fail("unbudgeted body read"))
+    with pytest.raises(retention._SliceEnd):
+        lane.read(path, "receipt")
+    put_kept(path, {"summary": "new receipt"})
+    with pytest.raises(retention._Keep, match="changed"):
+        lane.unlink(path, stat)
+    assert kept_exists(path)
+    lane.unlink(path, kept_files.stat_file(path))
+    assert not kept_exists(path)

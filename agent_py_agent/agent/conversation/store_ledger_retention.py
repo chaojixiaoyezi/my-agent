@@ -24,11 +24,9 @@ from ..gateway_parts.io import (
     try_existing_file_transition_at,
 )
 from ..memory_store.retired_thread_journal import iter_retired_threads, retired_thread_state
-from ..runtime_db.repository import RuntimeRepository
 from ..runtime_errors import DataCorruptionError
 from ..user_space import kept_files
 from ..user_space.directory_paging import directory_page
-from ..user_space.kept_file_families import resolve_kept_dir_ref
 from ..user_space.storage_lanes import (
     STORAGE_LANE_CURSOR_MAX_BYTES,
     STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT,
@@ -156,16 +154,24 @@ class _LedgerPass:
     # LLM: 单个JSON读取也服从字节/时间封顶；解析器不迁移；读取期间换inode或内容则保护。
     # 函数用途: 读一个安全普通JSON文件并计量，坏内容与缺失分开返回。
     def read(self, path, context):
-        if kept_files.active_ref(path) is not None:
-            found = kept_files.read_with_stat(path)
-            if found is None:
+        ref = kept_files.active_ref(path)
+        if ref is not None:
+            try:
+                st = kept_files.stat_file(path)
+            except FileNotFoundError:  # absent: 该回执已不存在
                 return None, None
-            raw_bytes, st = found
             if st.st_size > STORAGE_LANE_SLICE_BYTES:
                 raise _Keep("oversize")
             if self.budget is not None:
                 if self.budget.remaining_ms() <= 0 or self.result["bytes"] + st.st_size > self.budget.max_bytes:
                     raise _SliceEnd
+            body = kept_files.peek(ref.root, lambda conn: conn.execute(
+                "SELECT body FROM kept_files WHERE family=? AND key=? AND revision=?",
+                (ref.family.name, ref.key, st.revision),
+            ).fetchone(), scope=ref.family.scope)
+            if body is None:
+                raise _Keep("changed")
+            raw_bytes = bytes(body[0])
             self.result["bytes"] += st.st_size
             try:
                 parsed = json.loads(raw_bytes.decode("utf-8"))
@@ -191,15 +197,12 @@ class _LedgerPass:
     # 函数用途: 再核身份后删除单个普通文件。
     def unlink(self, path, expected):
         if kept_files.active_ref(path) is not None:
-            found = kept_files.read_with_stat(path)
-            if found is None:
+            if not kept_files.delete_row_cas(path, expected_revision=expected.revision, durable=True):
+                if kept_files.exists(path):
+                    raise _Keep("changed")
                 return
-            latest_st = found[1]
-            if latest_st != expected:
-                raise _Keep("changed")
-            if kept_files.remove(path, missing_ok=True):
-                self.result["deleted_items"] += 1
-                self.result["freed_bytes"] += latest_st.st_size
+            self.result["deleted_items"] += 1
+            self.result["freed_bytes"] += expected.st_size
             return
         latest = self.info(path)
         if latest is None:
