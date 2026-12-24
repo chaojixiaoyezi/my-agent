@@ -58,13 +58,13 @@ def _store_watermark(case, value):
 
 def _observe(monkeypatch):
     visited = []
-    actual = history_index._build_conversation_record
+    actual = history_index.conversation_record
 
     def visit(agent, store, row):
         visited.append(row.message_id)
         return actual(agent, store, row)
 
-    monkeypatch.setattr(history_index, "_build_conversation_record", visit)
+    monkeypatch.setattr(history_index, "conversation_record", visit)
     return visited
 
 
@@ -267,7 +267,7 @@ def test_failure_preserves_watermark_and_retries_pending_rows(tmp_path, monkeypa
     extra = _append(case, 3)
     good = case.path.read_bytes()
     agent = _agent(case)
-    actual = history_index._build_conversation_record
+    actual = history_index.conversation_record
     calls = []
 
     def visit(agent, store, row):
@@ -276,7 +276,7 @@ def test_failure_preserves_watermark_and_retries_pending_rows(tmp_path, monkeypa
             raise RuntimeError("visitor failed")
         return actual(agent, store, row)
 
-    monkeypatch.setattr(history_index, "_build_conversation_record", visit)
+    monkeypatch.setattr(history_index, "conversation_record", visit)
     if fault != "visitor":
         broken = {"json": b"not-json\n", "model": b'{"created_at":"invalid"}\n', "utf8": b"\xff\n"}
         with case.path.open("ab") as handle:
@@ -288,7 +288,7 @@ def test_failure_preserves_watermark_and_retries_pending_rows(tmp_path, monkeypa
     if fault != "visitor":
         assert calls == []
     case.path.write_bytes(good)
-    monkeypatch.setattr(history_index, "_build_conversation_record", actual)
+    monkeypatch.setattr(history_index, "conversation_record", actual)
     seen = _observe(monkeypatch)
     _ensure(case, agent)
     assert seen == [row.message_id for row in extra]
@@ -353,7 +353,7 @@ def test_rotation_during_visit_keeps_watermark_and_retries_new_layout(tmp_path, 
     _ensure(case)
     before = _watermark(case)
     _append(case, 3)
-    actual = history_index._build_conversation_record
+    actual = history_index.conversation_record
     rotated = False
 
     def visit(agent, store, row):
@@ -364,13 +364,13 @@ def test_rotation_during_visit_keeps_watermark_and_retries_new_layout(tmp_path, 
             _rotate(case, 2)
         return record
 
-    monkeypatch.setattr(history_index, "_build_conversation_record", visit)
+    monkeypatch.setattr(history_index, "conversation_record", visit)
     agent = _agent(case)
     with pytest.raises(OSError, match="could not be indexed reliably"):
         _ensure(case, agent)
     assert _watermark(case) == before
     assert case.thread_id not in agent._conversation_indexed_threads
-    monkeypatch.setattr(history_index, "_build_conversation_record", actual)
+    monkeypatch.setattr(history_index, "conversation_record", actual)
     _ensure(case, agent)
     assert _watermark(case)["cold_segments"] == 1
     hits = agent.local_store.search("searchable", source_type="conversation_message", limit=100)
