@@ -345,28 +345,28 @@ def test_append_existing_8mb_utf8_reads_at_most_single_pass(
     [
         (
             "notes.md",
-            "标题\n第一行\n保留行\n结尾\n".encode("utf-8"),
+            "标题\n第一行\n保留行\n结尾\n".encode(),
             "overwrite",
             "标题\n修改后的第一行\n保留行\n新增行\n结尾\n",
             False,
         ),
         (
             "notes.md",
-            "标题\n第一行\n".encode("utf-8"),
+            "标题\n第一行\n".encode(),
             "append",
             "\n## 续写章节\n正文内容\n",
             False,
         ),
         (
             "bom_crlf.ini",
-            codecs.BOM_UTF8 + "key_a=1\r\nkey_b=2\r\n".encode("utf-8"),
+            codecs.BOM_UTF8 + b"key_a=1\r\nkey_b=2\r\n",
             "overwrite",
             "key_a=1\nkey_b=3\n",
             False,
         ),
         (
             "bom_crlf.ini",
-            codecs.BOM_UTF8 + "key_a=1\r\nkey_b=2\r\n".encode("utf-8"),
+            codecs.BOM_UTF8 + b"key_a=1\r\nkey_b=2\r\n",
             "append",
             "key_c=4\n",
             False,
@@ -559,10 +559,10 @@ def test_concurrent_modification_between_read_and_write_reports_stale_conflict(
     ref_ws.mkdir()
     target = actual_ws / "shared.txt"
     ref_target = ref_ws / "shared.txt"
-    initial_bytes = "初始第一行\n初始第二行\n".encode("utf-8")
+    initial_bytes = "初始第一行\n初始第二行\n".encode()
     target.write_bytes(initial_bytes)
     ref_target.write_bytes(initial_bytes)
-    external_bytes = "外部写者在读后写前抢先写入的新内容\n第二行\n第三行\n".encode("utf-8")
+    external_bytes = "外部写者在读后写前抢先写入的新内容\n第二行\n第三行\n".encode()
 
     def modify_actual_between_read_and_write() -> None:
         rival = actual_ws / "rival.swap"

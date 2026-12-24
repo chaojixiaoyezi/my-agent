@@ -6,14 +6,17 @@ import pytest
 
 from agent_py_agent.agent.conversation.control_commands import parse_conversation_control
 from agent_py_agent.agent.core import SimpleAgent
-from agent_py_agent.agent.gateway_parts import control_operation_service as operations, stop_convergence
+from agent_py_agent.agent.gateway_parts import control_operation_service as operations
+from agent_py_agent.agent.gateway_parts import stop_convergence
 from agent_py_agent.agent.gateway_parts.control_service import GatewayControlScope
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensure_gateway_folders
 from agent_py_agent.agent.gateway_parts.request_client import GatewayAskParams, submit_gateway_ask
 from agent_py_agent.agent.gateway_parts.request_execution import _handle_gateway_request
 from agent_py_agent.agent.gateway_parts.request_worker import _finish_claimed_gateway_request
-from agent_py_agent.agent.gateway_parts.response_renderer import read_gateway_terminal_envelope_report
+from agent_py_agent.agent.gateway_parts.response_renderer import (
+    read_gateway_terminal_envelope_report,
+)
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.settings.model_profiles import execute_model_profile_operation
 

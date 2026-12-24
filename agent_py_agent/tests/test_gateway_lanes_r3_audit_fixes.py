@@ -23,12 +23,12 @@ from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
 from agent_py_agent.agent.gateway_parts.request_worker import GatewayInboxScanGate
 from agent_py_agent.cli import gateway_loops
 from agent_py_agent.cli.gateway_loops import (
-    LaneIdle,
-    LoopErrorBackoff,
-    _DispatcherMaintenanceLanes,
     _PROJECTION_SITE,
     _RECONCILE_SITE,
     _RECOVERY_IDLE_AUDIT_SECONDS,
+    LaneIdle,
+    LoopErrorBackoff,
+    _DispatcherMaintenanceLanes,
     _RequestDispatcher,
 )
 

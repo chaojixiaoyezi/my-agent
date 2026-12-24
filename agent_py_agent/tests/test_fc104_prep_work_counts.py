@@ -434,7 +434,7 @@ def test_credential_redaction_reuses_table_until_credentials_change(
         turn_fs_checks = fs_checks
         reused_redaction = ctx2.redaction
         stream = HostOutputStreamRedactor(secret_values=reused_redaction.snapshot.secret_values)
-        out_chunk = stream.feed(f"key={secret_v1}\n".encode("utf-8")) + stream.finish()
+        out_chunk = stream.feed(f"key={secret_v1}\n".encode()) + stream.finish()
         ctx2.register_values(["sk-turn-dynamic-credential-555566667777"])
         scoped = active_turn_redactions_for_scope(
             conversation_root=agent.conversation_store.storage.root,

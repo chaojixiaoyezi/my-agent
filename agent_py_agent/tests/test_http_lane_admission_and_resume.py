@@ -14,7 +14,10 @@ import pytest
 
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts import conversation_status_view, http_lanes
-from agent_py_agent.agent.gateway_parts.http_service import GatewayHTTPServer, GatewayHTTPServerParams
+from agent_py_agent.agent.gateway_parts.http_service import (
+    GatewayHTTPServer,
+    GatewayHTTPServerParams,
+)
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
 from agent_py_agent.agent.settings import AgentConfig

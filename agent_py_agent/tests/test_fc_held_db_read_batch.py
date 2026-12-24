@@ -104,9 +104,7 @@ def test_existing_owner_lane_retains_its_lease_and_closes_on_exit(tmp_path, monk
     opened = _track_opens(monkeypatch)
     with sqlite_owner_lane(tmp_path):
         for keys in ((1, 2), (3,)):
-            assert verified_read_cache.read_verified_projection_keys(db, keys, lambda _key: _read_label(db)) == {
-                key: "owner" for key in keys
-            }
+            assert verified_read_cache.read_verified_projection_keys(db, keys, lambda _key: _read_label(db)) == dict.fromkeys(keys, "owner")
         assert len(opened) == 1
     with pytest.raises(sqlite3.ProgrammingError):
         opened[0].execute("SELECT 1")

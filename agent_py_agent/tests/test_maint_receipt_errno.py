@@ -11,7 +11,11 @@ import pytest
 from agent_py_agent.agent.local_storage import LocalStore
 from agent_py_agent.agent.user_space import owner_maintenance as maintenance
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
-from agent_py_agent.agent.user_space.storage_lanes import StorageLaneBudget, StorageLaneRequest, validate_lane_receipt
+from agent_py_agent.agent.user_space.storage_lanes import (
+    StorageLaneBudget,
+    StorageLaneRequest,
+    validate_lane_receipt,
+)
 
 _NOW = 1_000_000.0
 _WORKSPACES = "workspace/runtime/workspaces"

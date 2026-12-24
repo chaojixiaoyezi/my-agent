@@ -147,7 +147,10 @@ def test_sensitive_shape_is_not_recorded_in_failure_code(tmp_path, caplog, field
 
 
 def test_timed_out_call_row_names_its_timeout_stage(tmp_path):
-    from agent_py_agent.agent.agent_core.model.call_runtime import ModelCallTimeoutFacts, record_model_call_timeout
+    from agent_py_agent.agent.agent_core.model.call_runtime import (
+        ModelCallTimeoutFacts,
+        record_model_call_timeout,
+    )
 
     agent = SimpleNamespace(
         config=SimpleNamespace(llm_call_records_enabled=True),

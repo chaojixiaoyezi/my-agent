@@ -9,7 +9,9 @@ import pytest
 
 from agent_py_agent.agent.conversation import store_wakes
 from agent_py_agent.agent.conversation.store import ConversationStore
-from agent_py_agent.agent.conversation.task_promotion import conversation_task_has_unseen_lifecycle_wakes
+from agent_py_agent.agent.conversation.task_promotion import (
+    conversation_task_has_unseen_lifecycle_wakes,
+)
 
 
 def _store_with_two_windows(tmp_path):

@@ -44,7 +44,6 @@ from agent_py_agent.agent.user_space.context_bundle import (
     build_main_context_bundle,
     read_context_bundle_markdown,
 )
-from agent_py_agent.agent.user_space.turn_file_pack import TurnFileSource
 from agent_py_agent.agent.user_space.context_bundle_artifacts import (
     MainContextBundleArtifactUpdateRequest,
     update_main_context_bundle_artifacts,
@@ -54,6 +53,7 @@ from agent_py_agent.agent.user_space.context_bundle_tool_manifest import (
     load_bundle_tool_manifest,
 )
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+from agent_py_agent.agent.user_space.turn_file_pack import TurnFileSource
 from agent_py_agent.cli.parser import build_parser
 from agent_py_agent.tests._tool_runtime_harness import (
     make_test_model_spec,

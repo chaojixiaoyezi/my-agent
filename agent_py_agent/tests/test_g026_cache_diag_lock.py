@@ -1,9 +1,9 @@
 """026 回归测试：热缓存下 cache_diagnostics 全局锁获取次数为 O(1)，且对外诊断字段逐字节不变。"""
 from __future__ import annotations
 
-from collections import OrderedDict
 import json
 import threading
+from collections import OrderedDict
 
 import pytest
 

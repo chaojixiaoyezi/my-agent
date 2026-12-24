@@ -32,6 +32,8 @@ from agent_py_agent.agent.scheduler.repository import (
 from agent_py_agent.agent.scheduler.service import SchedulerService
 from agent_py_agent.tests.support.sqlite_cache import (
     isolated_sqlite_cache as isolated_sqlite_cache,
+)
+from agent_py_agent.tests.support.sqlite_cache import (
     sqlite_cache_state,
 )
 

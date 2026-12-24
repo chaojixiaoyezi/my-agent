@@ -216,7 +216,7 @@ def test_legacy_file_and_coexisting_db_both_counted_in_discovery_schedule_and_re
         kept_files.close_connections()
 
     # 先验证仅库里有唤醒时：日程报告有待办，退役判定为 PRESENT
-    owner_id = f"local/u_dual" if layout == "local" else "providers/feishu/users/u_dual"
+    owner_id = "local/u_dual" if layout == "local" else "providers/feishu/users/u_dual"
     complete, has_signals, _due = owner_wake_schedule(dual_home, owner_id, dual_store_root)
     assert complete is True and has_signals is True
     assert owner_retirement_readiness(dual_home) == OwnerRetirementState.PRESENT

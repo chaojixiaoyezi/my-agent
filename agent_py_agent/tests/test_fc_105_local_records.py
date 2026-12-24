@@ -474,9 +474,9 @@ def test_export_back_restores_txt_for_1208_readers(tmp_path: Path) -> None:
     )
 
     for rec, expected_bytes in (
-        (s1, "导回短正文一 rollback_1208_one\r\n带换行".encode("utf-8")),
-        (s2_new, "激活后更新短正文 rollback_1208_two_v2".encode("utf-8")),
-        (s3, "激活后新增短正文 rollback_1208_three".encode("utf-8")),
+        (s1, "导回短正文一 rollback_1208_one\r\n带换行".encode()),
+        (s2_new, "激活后更新短正文 rollback_1208_two_v2".encode()),
+        (s3, "激活后新增短正文 rollback_1208_three".encode()),
     ):
         txt_path = store._content_file(rec.id)
         assert txt_path.is_file() and txt_path.read_bytes() == expected_bytes

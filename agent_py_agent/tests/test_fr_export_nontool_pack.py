@@ -8,7 +8,14 @@ import pytest
 
 from agent_py_agent.agent.user_space.fr_export_old import FrozenReaders
 from agent_py_agent.agent.user_space.run_dir_pack import read_packed_run_files
-from agent_py_agent.tests.test_fr_monitor_run_pack import CHANNELS, R1208, _bodies, _maintain, _run, _toy_env
+from agent_py_agent.tests.test_fr_monitor_run_pack import (
+    CHANNELS,
+    R1208,
+    _bodies,
+    _maintain,
+    _run,
+    _toy_env,
+)
 
 _READ_1208 = """
 import json, sys

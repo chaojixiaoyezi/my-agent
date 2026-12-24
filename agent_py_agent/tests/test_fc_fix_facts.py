@@ -121,7 +121,7 @@ def test_normal_multibyte_kept_pages_resume_with_the_same_version(tmp_path, monk
         chars = tool.execute({"path": str(path), "offset": 5, "max_chars": 4})
         assert chars.ok and "一行正文" in chars.output
         assert not any(call.args and call.args[0] == path for call in full.call_args_list)
-        put_kept(path, raw + "更新\n".encode("utf-8"))
+        put_kept(path, raw + "更新\n".encode())
         changed = tool.execute({"path": str(path), "checkpoint": checkpoint, "end_line": 2})
         assert changed.error_code == "CURSOR_SOURCE_CHANGED"
         assert changed.result_envelope["reason"] == "file_id"
@@ -130,7 +130,7 @@ def test_normal_multibyte_kept_pages_resume_with_the_same_version(tmp_path, monk
 def test_scoped_fact_checks_length_then_reads_its_one_window(tmp_path, monkeypatch):
     root = (tmp_path / "owners/local/main").resolve()
     path = root / "memory_archive/runtime_facts/fact-1/task.json"
-    raw = '{"title":"合成记录"}'.encode("utf-8")
+    raw = '{"title":"合成记录"}'.encode()
     with kept_files.writable_process_scope():
         put_kept(path, raw)
         calls_seen = []

@@ -282,7 +282,7 @@ def test_token_ledger_round_trip_through_1203(token_owner, tokens_1203, original
 
     from agent_py_agent.agent.memory_archive import tokens
     from agent_py_agent.agent.user_space import kept_files
-    from agent_py_agent.tests.kept_helpers import kept_bytes, kept_json, kept_mtime_ns
+    from agent_py_agent.tests.kept_helpers import kept_bytes, kept_mtime_ns
 
     session_id = "session"
     expected_ids = ["t1", "t2", "t3", "t4", "t5"]
@@ -344,7 +344,6 @@ def test_token_ledger_round_trip_through_1203(token_owner, tokens_1203, original
 def test_legacy_ledger_migrates_and_remains_readable(token_owner, monkeypatch):
     from agent_py_agent.agent.memory_archive import tokens
     from agent_py_agent.agent.memory_archive.compact import _token_summary
-    from agent_py_agent.tests.kept_helpers import kept_json
 
     path = tokens.token_ledger_dir(token_owner) / "session.json"
     path.parent.mkdir(parents=True)
@@ -387,7 +386,6 @@ def test_legacy_ledger_migrates_and_remains_readable(token_owner, monkeypatch):
 
 def test_concurrent_turns_are_committed_once_per_owner(token_owner, monkeypatch):
     from agent_py_agent.agent.memory_archive import tokens
-    from agent_py_agent.tests.kept_helpers import kept_json
 
     publish = tokens.write_private_text_file_if_changed_unlocked
     acquire = tokens.locked_json_path
@@ -434,7 +432,6 @@ def test_concurrent_turns_are_committed_once_per_owner(token_owner, monkeypatch)
 def test_failed_token_projection_preserves_committed_history(token_owner, monkeypatch):
     from agent_py_agent.agent.memory_archive import tokens
     from agent_py_agent.agent.user_space import kept_files
-    from agent_py_agent.tests.kept_helpers import kept_json, kept_text
 
     path = tokens.token_ledger_dir(token_owner) / "session.json"
     path.parent.mkdir(parents=True)

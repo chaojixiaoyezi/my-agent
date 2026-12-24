@@ -47,9 +47,8 @@ from agent_py_agent.agent.gateway_parts import (
     request_execution,
 )
 from agent_py_agent.agent.gateway_parts.http_handlers import _public_result
-from agent_py_agent.agent.gateway_parts.progress_reader import read_progress_lines
-from agent_py_agent.tests.kept_helpers import kept_exists
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
+from agent_py_agent.agent.gateway_parts.progress_reader import read_progress_lines
 from agent_py_agent.agent.gateway_parts.request_worker import _finish_claimed_gateway_request
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.settings.model_profiles import (
@@ -58,6 +57,7 @@ from agent_py_agent.agent.settings.model_profiles import (
     read_model_profiles,
 )
 from agent_py_agent.cli.chat_parts import tui_runtime
+from agent_py_agent.tests.kept_helpers import kept_exists
 from agent_py_agent.tests.test_gateway_safe_restart import _agent as _echo_agent
 
 _CLOSURE = ModelCallAdmissionClosure("HostShutdownInterrupted", MODEL_CALL_INTERRUPTED_ERROR_CODE)

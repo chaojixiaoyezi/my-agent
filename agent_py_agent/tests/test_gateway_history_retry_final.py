@@ -5,8 +5,8 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.conversation.store import ConversationStore
-from agent_py_agent.tests.kept_helpers import kept_exists, kept_text
 from agent_py_agent.agent.gateway_parts import request_history as history
+from agent_py_agent.tests.kept_helpers import kept_exists, kept_text
 from agent_py_agent.tests.support.slice_clock import module_clock
 
 

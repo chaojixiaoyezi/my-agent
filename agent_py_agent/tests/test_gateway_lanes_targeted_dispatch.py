@@ -17,10 +17,10 @@ from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
-    RecoveryPendingIndex,
     _INPROC_CLEAN_STATE,
     _INPROC_PENDING_DEBT,
     _INPROC_SCAN_CURSORS_LOCK,
+    RecoveryPendingIndex,
     _resolved_db_key,
     record_canonical_change,
     register_recovery_target_waker,

@@ -19,12 +19,7 @@ from agent_py_agent.cli.kept_export import (
 )
 
 # 旧版（1208）的个人库里就有的表，它自己会读，不用导。
-_TABLES_OF_1208 = frozenset("""
-agent_attempts agent_runs artifact_records attempt_tool_generations delegations id_path_mapping inbox_entries
-llm_call_records memory_feedback_receipts metadata outbox_entries publish_operations resource_locks
-resource_mutations root_claims runtime_events task_runs tasks thread_stop_fences tool_operation_result_blob_orphans
-tool_operation_result_blobs tool_operation_tombstones tool_operations wake_queue workspace_bindings
-""".split())
+_TABLES_OF_1208 = frozenset(["agent_attempts", "agent_runs", "artifact_records", "attempt_tool_generations", "delegations", "id_path_mapping", "inbox_entries", "llm_call_records", "memory_feedback_receipts", "metadata", "outbox_entries", "publish_operations", "resource_locks", "resource_mutations", "root_claims", "runtime_events", "task_runs", "tasks", "thread_stop_fences", "tool_operation_result_blob_orphans", "tool_operation_result_blobs", "tool_operation_tombstones", "tool_operations", "wake_queue", "workspace_bindings"])
 
 
 # 函数用途: 建一个有一条插话、一条观察的人，返回他的目录。

@@ -11,9 +11,15 @@ import pytest
 
 from agent_py_agent.agent.backends.base import EchoBackend
 from agent_py_agent.agent.core import SimpleAgent
-from agent_py_agent.agent.gateway_parts import control_operation_service as operations, stop_convergence
-from agent_py_agent.agent.gateway_parts.http_service import GatewayHTTPServer, GatewayHTTPServerParams
-from agent_py_agent.agent.gateway_parts.input_delivery_service import reconcile_gateway_input_request
+from agent_py_agent.agent.gateway_parts import control_operation_service as operations
+from agent_py_agent.agent.gateway_parts import stop_convergence
+from agent_py_agent.agent.gateway_parts.http_service import (
+    GatewayHTTPServer,
+    GatewayHTTPServerParams,
+)
+from agent_py_agent.agent.gateway_parts.input_delivery_service import (
+    reconcile_gateway_input_request,
+)
 from agent_py_agent.agent.gateway_parts.io import gateway_turn_transition, read_json_file
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensure_gateway_folders
