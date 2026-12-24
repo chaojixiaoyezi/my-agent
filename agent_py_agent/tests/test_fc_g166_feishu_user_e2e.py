@@ -37,12 +37,12 @@ def test_feishu_user_with_four_damaged_legacy_files_still_chats_and_logs_four_ho
     home_root = tmp_path / "home"
     alice_home = resolve_owner_home(
         home_root,
-        OwnerIdentity(provider="feishu", kind="user", owner_id="alice"),
-    )
+        OwnerIdentity.provider_user("feishu", "alice"),
+    ).home_dir
     bob_home = resolve_owner_home(
         home_root,
-        OwnerIdentity(provider="feishu", kind="user", owner_id="bob"),
-    )
+        OwnerIdentity.provider_user("feishu", "bob"),
+    ).home_dir
 
     # 1. 对话绑定（user_conv_channel_bindings）坏一个
     bad_binding = alice_home / "conversations" / "channel_bindings.json"
