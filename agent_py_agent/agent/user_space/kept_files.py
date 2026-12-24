@@ -1725,9 +1725,14 @@ def probe_dir_generation(
         probe = _in_readonly_probe(resolved.root, resolved.family.scope)
         db_part: tuple[int, int, int, int] | None = None
         try:
-            marked = is_family_marked(resolved.root, resolved.family)
-            if marked:
+            if probe is not None:
+                # 只读探针里的启用标记与代次来自同一张图；0 是已启用，None 才表示未启用。
                 tok = change_token(directory, families=families)
+                marked = tok is not None
+            else:
+                marked = is_family_marked(resolved.root, resolved.family)
+                tok = change_token(directory, families=families) if marked else None
+            if marked:
                 dev, ino = probe.db_identity if probe is not None else (0, 0)
                 if dev == 0 and ino == 0:
                     try:
