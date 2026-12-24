@@ -196,13 +196,18 @@ class _LedgerPass:
     # LLM: 只在成功unlink后计物理释放；ENOENT是已消失而不是本片删除，其他错误原样传播。
     # 函数用途: 再核身份后删除单个普通文件。
     def unlink(self, path, expected):
-        if kept_files.active_ref(path) is not None:
+        ref = kept_files.active_ref(path)
+        if ref is not None:
             if not kept_files.delete_row_cas(path, expected_revision=expected.revision, durable=True):
                 if kept_files.exists(path):
                     raise _Keep("changed")
                 return
-            self.result["deleted_items"] += 1
-            self.result["freed_bytes"] += expected.st_size
+
+            def count_removed():
+                self.result["deleted_items"] += 1
+                self.result["freed_bytes"] += expected.st_size
+
+            kept_files.after_commit(ref.root, count_removed, scope=ref.family.scope)
             return
         latest = self.info(path)
         if latest is None:
@@ -986,7 +991,8 @@ def _monitor_apply(scope, job, since):
     if job[2][2] + job[3][2] > scope.budget.max_bytes:
         raise _Keep('monitor_item_exceeds_budget')
 
-    if kept_files.active_ref(paths[0]) is not None:
+    kept_ref = kept_files.active_ref(paths[0])
+    if kept_ref is not None:
         def write_kept():
             before = [scope.entry_info(paths[0]), scope.entry_info(paths[1])]
             if any(info is not None and _monitor_mark(info) != job[2 + i] for i, info in enumerate(before)):
@@ -1009,13 +1015,14 @@ def _monitor_apply(scope, job, since):
                         if i == 1 and before[1] is None:
                             continue
                         locks.enter_context(locked_file_transition(paths[i], blocking=False))
-                    _, hi, derived, di = _monitor_pair(scope, paths[0], since, recovering=True)
-                    if (derived != paths[1] or _monitor_mark(hi) != job[2]
-                            or (di is not None and _monitor_mark(di) != job[3])):
-                        raise _Keep('changed')
-                    if di is not None:
-                        scope.unlink(paths[1], di)
-                    scope.unlink(paths[0], hi)
+                    with kept_files.transaction(kept_ref.root, scope=kept_ref.family.scope, durable=True, wait_ms=0):
+                        _, hi, derived, di = _monitor_pair(scope, paths[0], since, recovering=True)
+                        if (derived != paths[1] or _monitor_mark(hi) != job[2]
+                                or (di is not None and _monitor_mark(di) != job[3])):
+                            raise _Keep('changed')
+                        if di is not None:
+                            scope.unlink(paths[1], di)
+                        scope.unlink(paths[0], hi)
             for i, path in enumerate(paths):
                 lock_candidate = path.with_name(path.name + '.lock')
                 if not os.path.lexists(lock_candidate) or scope.entry_info(path) is not None:

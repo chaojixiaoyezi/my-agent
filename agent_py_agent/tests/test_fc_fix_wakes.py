@@ -145,3 +145,15 @@ def test_outer_commit_retires_the_original_locator_only_after_new_rows_exist(tmp
     rows, errors = intents.read_locator(facts, limit=8)
     assert not errors and [r["directory"] for r in rows] == ["later", "new", "old"]
     assert not page.exists()
+
+def test_coverage_reads_use_a_snapshot_and_join_the_retirement_transaction(tmp_path):
+    owner = tmp_path / "owners/local/main"
+    with kept_files.transaction(owner, scope="user") as writer:
+        writer.execute("SELECT 1")
+    with publication._runtime_wake_read_conn(owner, blocking=False) as snapshot:
+        assert snapshot.in_transaction
+        assert snapshot.execute("SELECT count(*) FROM wake_root_locators").fetchone()[0] == 0
+    with kept_files.transaction(owner, scope="user") as writer:
+        with publication._runtime_wake_read_conn(owner, blocking=False) as snapshot:
+            assert snapshot is writer and snapshot.in_transaction
+        assert writer.in_transaction

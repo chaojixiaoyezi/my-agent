@@ -222,12 +222,13 @@ def _runtime_wake_write_tx(owner_root: Path, *, blocking: bool = True, durable: 
 def _runtime_wake_read_conn(owner_root: Path, *, blocking: bool = True):
     kept = _kept_files()
     try:
-        with kept._borrow_read_connection(owner_root, "user") as conn:
-            if not blocking and not conn.in_transaction:
-                with sqlite_attempt_busy_timeout(conn, 0):
-                    yield conn
-            else:
-                yield conn
+        with kept._borrow_read_connection(owner_root, "user") as conn, ExitStack() as snapshot:
+            if not conn.in_transaction:
+                if not blocking:
+                    snapshot.enter_context(sqlite_attempt_busy_timeout(conn, 0))
+                conn.execute("BEGIN")
+                snapshot.callback(conn.execute, "ROLLBACK")  # 与显式 BEGIN 配对；不关闭外层写事务。
+            yield conn
     except sqlite3.OperationalError as exc:
         if not blocking and is_sqlite_busy(exc):
             raise BlockingIOError(errno.EAGAIN, "wake locator runtime.db is busy") from exc
