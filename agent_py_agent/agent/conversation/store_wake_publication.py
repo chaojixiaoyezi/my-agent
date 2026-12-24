@@ -1144,8 +1144,15 @@ def _advance_root_page(storage, conn, directories, limit, debt, *, root_key: str
     debt = debt if debt is not None and debt.checkpoint == checkpoint else None
     inspection = debt.inspection if debt is not None else None
     stamps = tuple(_wake_dir_generation(directory) for directory in directories)
-    if inspection is not None and stamps != inspection.stamps:
-        return _refresh_root_page(storage, conn, directories, limit, stamps, inspection, debt.failures, root_key=root_key)
+    changed = inspection is not None and stamps != inspection.stamps
+    if changed and root_key is None:
+        return _refresh_root_page(storage, conn, directories, limit, stamps, inspection, debt.failures)
+    if changed and debt.failures and debt.following is None:
+        # 旧完整清点的错误不再证明新代次；从起点分页，按版本重读变化的记录。
+        checkpoint, debt = _ROOT_UPGRADE_START, None
+        _save_root_cursor(conn, checkpoint, root_key=root_key)
+        inspection = _RootInspection(stamps, inspection.examined)
+        changed = False
 
     position, faults = checkpoint, {}
     if debt is not None and debt.following is not None:
@@ -1172,9 +1179,9 @@ def _advance_root_page(storage, conn, directories, limit, debt, *, root_key: str
     if current is None:
         done, next_cookie = True, ''
     elif kept.active_dir(directory) is not None:
-        start_after = cookie if generation == stamp else ''
-        all_names = [n for n in kept.listing(directory, '*.json') if n > start_after]
-        batch = all_names[:limit]
+        # 数据库续点是有序键，不因同一目录的另一条记录变化而失效。
+        start_after = cookie if root_key is not None or generation == stamp else ''
+        batch, after_page, at_end = kept.listing_page(directory, "*.json", after=start_after, limit=limit)
         consumed = 0
         for name in batch:
             if time.monotonic() >= deadline:
@@ -1196,8 +1203,8 @@ def _advance_root_page(storage, conn, directories, limit, debt, *, root_key: str
                 first_error = first_error or failure.error
             else:
                 examined.append((part, name, rev))
-        done = consumed == len(batch) and len(all_names) <= limit
-        next_cookie = '' if done else (batch[consumed - 1] if consumed > 0 else start_after)
+        done = consumed == len(batch) and at_end
+        next_cookie = after_page if consumed == len(batch) else (batch[consumed - 1] if consumed else start_after)
     else:
         page = directory_entry_page(directory, cookie if generation == stamp else '', limit=limit)
         consumed = 0
@@ -1222,7 +1229,22 @@ def _advance_root_page(storage, conn, directories, limit, debt, *, root_key: str
     following = (part + int(done), '' if done else next_cookie, '' if done else stamp)
     # 三个目录代次均未换，每张原生页属于同一个完整目录清点。
     finished = following[0] == len(directories)
+    if finished and changed:
+        # 到页尾才回头补扫上一轮越过的键；未经过一个稳定代次不能宣告完整。
+        _save_root_cursor(conn, _ROOT_UPGRADE_START, root_key=root_key)
+        fresh = _RootInspection(stamps, inspection.examined)
+        return _RootPageAdvance(False, (), _ROOT_UPGRADE_START, error=first_error, inspection=fresh,
+                                examined=tuple(examined))
     return _settle_root_page(conn, checkpoint, following, finished, faults, first_error, inspection, examined, root_key=root_key)
+
+
+def _kept_root_names(kept, directory, limit):
+    after = ""
+    while True:
+        names, after, done = kept.listing_page(directory, "*.json", after=after, limit=limit)
+        yield from names
+        if done:
+            return
 
 
 def _root_names(directories, stamps, inspection, limit, previous_faults):
@@ -1237,7 +1259,7 @@ def _root_names(directories, stamps, inspection, limit, previous_faults):
         # 设备或目录身份换了，原 d_ino 不属于新目录；沿原 native 页的 no-follow 打开。
         checked = inspection.examined[part] if previous is not None and previous[:2] == stamp[:2] else {}
         if kept.active_dir(directory) is not None:
-            for name in kept.listing(directory, '*.json'):
+            for name in _kept_root_names(kept, directory, limit):
                 path = directory / name
                 try:
                     rev = kept.stat(path).revision

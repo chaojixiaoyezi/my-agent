@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -103,3 +104,23 @@ def test_export_distinguishes_active_empty_from_never_used(tmp_path):
     (page,) = intents.export_runtime_fact_locators(owner)
     assert json.loads(page.read_text()) == {"schema_version": "run_intent_locator.v1", "entries": []}
     assert not kept_files.is_name_marked(owner, intents._LOCATOR_MARKER_FAMILY.name)
+
+def test_planning_cursor_reads_bounded_key_pages(tmp_path, monkeypatch):
+    store, thread = _store(tmp_path, "local/main")
+    expected = {store.wakes.raise_signal({"thread_id": thread}).wake_signal_id for _ in range(5)}
+    list_page = kept_files.listing_page
+    reads = []
+
+    def record(directory, pattern, *, after, limit):
+        reads.append((directory.name, after, limit))
+        return list_page(directory, pattern, after=after, limit=limit)
+
+    monkeypatch.setattr(kept_files, "listing", lambda *a, **kw: pytest.fail("whole-directory listing"))
+    monkeypatch.setattr(kept_files, "listing_page", record)
+    cursor = store.wakes.planning_pending_cursor()
+    seen = []
+    while not cursor.done:
+        seen.extend(w.wake_signal_id for w in cursor.page(limit=2, deadline=time.monotonic() + 10))
+    assert sorted(seen) == sorted(expected)
+    assert reads and max(n for _, _, n in reads) == 2
+    assert any(after for _, after, _ in reads)

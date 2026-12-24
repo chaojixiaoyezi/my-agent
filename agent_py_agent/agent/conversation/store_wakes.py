@@ -419,9 +419,10 @@ class WakePlanningCursor:
             kept = _kept_files()
             if not self._remaining:
                 if kept.active_dir(directory) is not None:
-                    names = list(kept.listing(directory, "*.json"))
-                    self._position = {}
-                    self._complete_kind = True
+                    names, after, self._complete_kind = kept.listing_page(
+                        directory, "*.json", after=self._position.get("after", ""), limit=limit - len(signals),
+                    )
+                    self._position = {"after": after}
                 else:
                     names, self._position, self._complete_kind = directory_page(
                         root, parts, self._position, 16, require_dir_fd=False,
