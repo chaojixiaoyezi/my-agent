@@ -1,4 +1,9 @@
-"""g166: 老用户升级时单个旧文件损坏，其余好文件照常迁入库，坏文件原样保留并记 OLDER_SOURCE_HELD，修好后下次启动接进库。"""
+"""g166: 老用户升级时单个旧文件损坏的行为验证：
+- 内容损坏（半截 JSON / 空文件 / 非 UTF-8）：原样字节迁入 kept_files 并删掉磁盘原件，不报 OLDER_SOURCE_HELD；
+- 权限不可读（permission_denied）：留在磁盘原地并记 OLDER_SOURCE_HELD，修好后下次启动接进库；
+- 同名目录（is_directory）：忽略并原样留在原地，不影响同批其他文件；
+- 任何情况下，同类的好文件及其他用户均正常迁移与读取。
+"""
 from __future__ import annotations
 
 import errno
@@ -30,6 +35,8 @@ _OTHER_FOUR_DAMAGE_KINDS: tuple[str, ...] = (
     "is_directory",
     "permission_denied",
 )
+
+_CONTENT_DAMAGE_KINDS: frozenset[str] = frozenset({"truncated_json", "empty_file", "non_utf8"})
 
 _ALL_FAMILY_NAMES: tuple[str, ...] = tuple(sorted(FAMILIES))
 
@@ -148,50 +155,74 @@ def _run_family_damage_check(
             kept_files.writable_process_scope(True),
             caplog.at_level(logging.ERROR, logger="agent_py_agent.agent.user_space.kept_files"),
         ):
-            # 规矩 2：坏文件不阻塞本用户/本网关切换，也不影响其他用户/网关。
+            # 坏文件不阻塞本用户/本网关切换，也不影响其他用户/网关。
             kept_files.switch_family(root, family)
             kept_files.switch_family(other_root, family)
 
             assert not other_good_path.exists()
             assert kept_files.read(other_good_path) == other_bytes
 
-            # 规矩 1：同类的好文件照常搬完且可读；日志必须记录 OLDER_SOURCE_HELD。
+            # 同类的好文件照常搬完且可读。
             if good_path is not None:
                 assert not good_path.exists(), f"{family_name}({damage_kind}): 好文件未收走"
                 assert kept_files.read(good_path) == good_bytes
 
             held_logs = _held_records_for(caplog, bad_path)
-            assert held_logs, (
-                f"{family_name}({damage_kind}): 缺少针对 {bad_path.name} 的 OLDER_SOURCE_HELD 日志"
-            )
 
-            # 规矩 1 + 3：坏文件没有被搬进库，且原样留在原地（一字节未改、未删）。
-            assert not kept_files.exists(bad_path), (
-                f"{family_name}({damage_kind}): 坏文件不应被导入 kept_files"
-            )
-            if damage_kind == "is_directory":
-                assert bad_path.is_dir(), f"{family_name}({damage_kind}): 坏目录应原样留在原地"
-                assert (bad_path / "keep.txt").read_bytes() == b"dir-untouched"
-            else:
-                assert bad_path.is_file(), f"{family_name}({damage_kind}): 坏文件被误删或丢失"
-                assert real_read_bytes(bad_path) == bad_bytes_before, (
-                    f"{family_name}({damage_kind}): 坏文件内容被篡改"
+            if damage_kind in _CONTENT_DAMAGE_KINDS:
+                # 内容损坏：原样字节迁入 kept_files，不报 OLDER_SOURCE_HELD，磁盘原件已删。
+                assert not held_logs, (
+                    f"{family_name}({damage_kind}): 内容损坏不应记 OLDER_SOURCE_HELD: "
+                    f"{[r.getMessage() for r in held_logs]}"
                 )
+                assert kept_files.exists(bad_path), (
+                    f"{family_name}({damage_kind}): 内容损坏文件应迁入 kept_files"
+                )
+                assert kept_files.read(bad_path) == bad_bytes_before, (
+                    f"{family_name}({damage_kind}): kept_files 读回字节与原损坏内容不一致"
+                )
+                assert not bad_path.exists(), (
+                    f"{family_name}({damage_kind}): 迁入后磁盘原件未删除"
+                )
+            elif damage_kind == "is_directory":
+                # 同名目录：忽略，原样留在原地，不影响同批其他文件。
+                assert not held_logs, (
+                    f"{family_name}({damage_kind}): 同名目录不应记 OLDER_SOURCE_HELD"
+                )
+                assert not kept_files.exists(bad_path), (
+                    f"{family_name}({damage_kind}): 同名目录不应导入 kept_files"
+                )
+                assert bad_path.is_dir(), f"{family_name}({damage_kind}): 同名目录应原样留在原地"
+                assert (bad_path / "keep.txt").read_bytes() == b"dir-untouched"
 
-            # 规矩 4：把坏文件修好以后，下一次启动能把它接进库并收走原件。
-            if damage_kind == "is_directory":
+                # 移除目录并换成正常文件后，下一次启动能接进库并收走原件。
                 shutil.rmtree(bad_path)
                 bad_path.write_bytes(repaired_bytes)
-            elif damage_kind == "permission_denied":
-                blocked[0] = False
+                repaired_ns = time.time_ns() + 1_000_000_000
+                os.utime(bad_path, ns=(repaired_ns, repaired_ns))
+                kept_files.close_connections(root, scope=family.scope)
+                assert kept_files.read(bad_path) == repaired_bytes
+                assert not bad_path.exists(), f"{family_name}({damage_kind}): 替换正常文件后原件未收走"
             else:
-                bad_path.write_bytes(repaired_bytes)
-            repaired_ns = time.time_ns() + 1_000_000_000
-            os.utime(bad_path, ns=(repaired_ns, repaired_ns))
+                # permission_denied：留在磁盘原地并记 OLDER_SOURCE_HELD，修好后下次启动接进库。
+                assert held_logs, (
+                    f"{family_name}({damage_kind}): 缺少针对 {bad_path.name} 的 OLDER_SOURCE_HELD 日志"
+                )
+                assert not kept_files.exists(bad_path), (
+                    f"{family_name}({damage_kind}): 不可读文件不应导入 kept_files"
+                )
+                assert bad_path.is_file(), f"{family_name}({damage_kind}): 不可读文件被误删或丢失"
+                assert real_read_bytes(bad_path) == bad_bytes_before, (
+                    f"{family_name}({damage_kind}): 不可读文件内容被篡改"
+                )
 
-            kept_files.close_connections(root, scope=family.scope)
-            assert kept_files.read(bad_path) == repaired_bytes
-            assert not bad_path.exists(), f"{family_name}({damage_kind}): 修好接进库后原件未收走"
+                blocked[0] = False
+                repaired_ns = time.time_ns() + 1_000_000_000
+                os.utime(bad_path, ns=(repaired_ns, repaired_ns))
+
+                kept_files.close_connections(root, scope=family.scope)
+                assert kept_files.read(bad_path) == repaired_bytes
+                assert not bad_path.exists(), f"{family_name}({damage_kind}): 修好接进库后原件未收走"
     finally:
         kept_files.close_connections(root, scope=family.scope)
         kept_files.close_connections(other_root, scope=family.scope)

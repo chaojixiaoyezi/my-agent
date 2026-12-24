@@ -1,4 +1,4 @@
-"""g166: 飞书用户家目录中对话绑定、对话记录、唤醒、定时任务状态各坏一个时，SimpleAgent 照常启动并完成对话且记录四条 OLDER_SOURCE_HELD。"""
+"""g166: 飞书用户家目录中对话绑定、对话记录、唤醒、定时任务状态各坏一个时，内容损坏文件原样迁入 kept_files 并删掉磁盘原件，SimpleAgent 照常启动并完成对话，其他用户不受影响。"""
 from __future__ import annotations
 
 import json
@@ -31,7 +31,7 @@ def _feishu_req(user_id: str) -> dict[str, object]:
     }
 
 
-def test_feishu_user_with_four_damaged_legacy_files_still_chats_and_logs_four_holds(
+def test_feishu_user_with_four_damaged_legacy_files_migrates_and_still_chats(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -141,7 +141,7 @@ def test_feishu_user_with_four_damaged_legacy_files_still_chats_and_logs_four_ho
             assert kept_files.read(bob_thread) == bob_thread_bytes
             assert not bob_thread.exists()
 
-        # 四份完好的旧文件均已迁入库，磁盘原件已收走
+        # 完好的旧文件均已迁入库，磁盘原件已收走
         assert not good_thread.exists()
         assert not good_wake.exists()
         assert not good_task.exists()
@@ -149,7 +149,7 @@ def test_feishu_user_with_four_damaged_legacy_files_still_chats_and_logs_four_ho
         assert kept_files.read(good_wake) == good_wake_bytes
         assert kept_files.read(good_task) == good_task_bytes
 
-        # 四份损坏文件原样留在原地，一字节未改、未删，且均未导入库
+        # 四份内容损坏的旧文件原样字节迁入 kept_files，磁盘原件已删
         damaged_pairs = (
             (bad_binding, bad_binding_bytes),
             (bad_thread, bad_thread_bytes),
@@ -157,21 +157,19 @@ def test_feishu_user_with_four_damaged_legacy_files_still_chats_and_logs_four_ho
             (bad_task, bad_task_bytes),
         )
         for bad_path, expected_bytes in damaged_pairs:
-            assert bad_path.is_file(), f"损坏文件应留在原地: {bad_path.name}"
-            assert bad_path.read_bytes() == expected_bytes, f"损坏文件内容不应被修改: {bad_path.name}"
-            assert not kept_files.exists(bad_path), f"损坏文件不应导入库: {bad_path.name}"
+            assert not bad_path.exists(), f"迁入后磁盘原件应已删除: {bad_path.name}"
+            assert kept_files.exists(bad_path), f"损坏文件应迁入 kept_files: {bad_path.name}"
+            assert kept_files.read(bad_path) == expected_bytes, (
+                f"kept_files 读回字节与原损坏内容不一致: {bad_path.name}"
+            )
 
-        # 日志中应有四条 OLDER_SOURCE_HELD（对应四份损坏文件）
+        # 内容损坏文件不报 OLDER_SOURCE_HELD
         held_logs = [
             record.getMessage()
             for record in caplog.records
             if "OLDER_SOURCE_HELD" in record.getMessage()
         ]
-        assert len(held_logs) == 4, f"期望 4 条 OLDER_SOURCE_HELD，实际 {len(held_logs)} 条: {held_logs}"
-        for bad_path, _ in damaged_pairs:
-            assert any(bad_path.name in msg for msg in held_logs), (
-                f"日志缺少 {bad_path.name} 的 OLDER_SOURCE_HELD: {held_logs}"
-            )
+        assert not held_logs, f"内容损坏文件不应记 OLDER_SOURCE_HELD，实际: {held_logs}"
     finally:
         kept_files.close_connections(alice_home, scope="user")
         kept_files.close_connections(bob_home, scope="user")
