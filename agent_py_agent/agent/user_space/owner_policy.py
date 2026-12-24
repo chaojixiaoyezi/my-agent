@@ -376,7 +376,7 @@ def owner_egress_record(agent: object, policy: NetworkEgressPolicy | None, *,
 # LLM: lstat 区分真正不存在与坏链接/不可读；原 JSON 报告保留原因字段并明确权限失败码，禁止空 payload 补授权或自动重试。
 # 函数用途: 只读检查原 permissions 文件及 network 布尔合同，不初始化或覆盖坏文件。
 def _read_permissions_report(path: Path) -> JsonObjectReadReport:
-    return _read_permissions_snapshot_at(path, once_per_step=True).report
+    return _read_permissions_snapshot_at(path).report
 
 
 def _validate_permissions_document(path, payload):
@@ -719,11 +719,11 @@ def _owner_policy_home(home_root: Path, owner_id: str):
     return home_paths_with_owner(home_paths(owner.root), owner)
 
 
-# LLM: once_per_step 只给看一眼的读用；改权限的入口在锁里比对摘要，必须直接读。
-def _read_permissions_snapshot_at(path, *, root=None, once_per_step=False):
+# LLM: 联网授权是执行前当场核对的：工具跑到一半时撤回，下一次核对就要看得见，所以每次都现看，不用这一步里记下的那一眼。
+#   文件没变过时只多一次 lstat，不再打开。
+def _read_permissions_snapshot_at(path, *, root=None):
     try:
-        raw = (step_looks.once(("policy", str(path)), lambda: _read_owner_policy_bytes(path, root=root)) if once_per_step
-               else _read_owner_policy_bytes(path, root=root))
+        raw = _read_owner_policy_bytes(path, root=root)
     except NoFollowPathError as exc:
         code = "OWNER_PERMISSIONS_UNAVAILABLE" if exc.transient_open_race else "OWNER_PERMISSIONS_INVALID"
         return OwnerPermissionsSnapshot("", JsonObjectReadReport({}, _permissions_error(path, code)))
@@ -752,7 +752,7 @@ def _permissions_snapshot_from_bytes(path, raw):
 def read_owner_network_permissions(home_root: Path, owner_id: str):
     """原 owner 的有效根网络策略和 CAS 摘要来自同一份字节。"""
     home = step_looks.once(("policy home", str(home_root), owner_id), lambda: _owner_policy_home(home_root, owner_id))
-    snapshot = _read_permissions_snapshot_at(home.owner_permissions_json, root=home.root, once_per_step=True)
+    snapshot = _read_permissions_snapshot_at(home.owner_permissions_json, root=home.root)
     if snapshot.report.load_error is not None:
         return snapshot, None
     return snapshot, _effective_network_egress(snapshot.report.payload, home, None)
