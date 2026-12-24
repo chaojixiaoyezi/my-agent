@@ -9,6 +9,7 @@ import sqlite3
 import stat
 import time
 from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
@@ -104,52 +105,94 @@ def _gateway_process(paths, coverage):
     return record, running
 
 
-def _queue_count(folder):
+@contextmanager
+def _gateway_count_store(root):
+    from ..agent.user_space.kept_files import db_path_for_root
+
+    path = db_path_for_root(root, "gateway")
+    try:
+        path.lstat()
+    except FileNotFoundError:  # absent: a file-only gateway has no kept store to open
+        yield None
+    else:
+        with readonly_sqlite_connection(path, blocking=False, stable_wal_snapshot=True) as connection:
+            yield connection
+
+
+def _queue_count(folder, connection, root):
+    from ..agent.user_space import kept_files
+
     path = Path(os.path.abspath(folder))
     descriptor = None
     try:
-        if _SCANDIR_BY_FD:
-            descriptor = open_directory_beneath(Path(path.anchor), path.parts[1:])
-            source = descriptor
-        else:
-            source = _portable_directory(Path(path.anchor), path.parts[1:], create=False)
-            if os.name == "nt" and any(
-                leaf.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
-                for leaf in (source, *source.parents)
-            ):
-                raise NoFollowPathError("Gateway 队列目录链含重解析点")
-        with os.scandir(source) as entries:
-            count = sum(entry.name.endswith(".json") and entry.is_file(follow_symlinks=False)
-                        for entry in islice(entries, _STATUS_SCAN_ENTRIES))
-            return count, next(entries, None) is not None
-    except FileNotFoundError:
-        return 0, False
+        try:
+            if _SCANDIR_BY_FD:
+                descriptor = open_directory_beneath(Path(path.anchor), path.parts[1:])
+                source = descriptor
+            else:
+                source = _portable_directory(Path(path.anchor), path.parts[1:], create=False)
+                if os.name == "nt" and any(
+                    leaf.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    for leaf in (source, *source.parents)
+                ):
+                    raise NoFollowPathError("Gateway 队列目录链含重解析点")
+        except FileNotFoundError:  # absent: migrated records need not have a physical queue directory
+            if os.name == "nt" and connection is not None:
+                # 虚拟队列没有实体叶；上面的整链重解析点判断未执行，仍须核实已存在的祖先。
+                kept_files.verify_directory_path(Path(path.anchor), path)
+            source = None
+        if connection is not None:
+            observed = kept_files.marked_gateway_queue_stats(connection, root, path, count_limit=_STATUS_SCAN_ENTRIES + 1)
+            if observed is not None:
+                count, _ = observed
+                return min(count, _STATUS_SCAN_ENTRIES), count > _STATUS_SCAN_ENTRIES
+        if source is None:
+            return 0, False
+        try:
+            with os.scandir(source) as entries:
+                count = sum(entry.name.endswith(".json") and entry.is_file(follow_symlinks=False)
+                            for entry in islice(entries, _STATUS_SCAN_ENTRIES))
+                return count, next(entries, None) is not None
+        except FileNotFoundError:  # absent: legacy queue disappeared before scanning
+            return 0, False
     finally:
         if descriptor is not None:
             os.close(descriptor)
+
+
+def _queue_read_error(key, exc):
+    return _status_load_issue("STATUS_QUEUE_UNAVAILABLE", runtime_error_report(
+        exc, context=f"cli.status.gateway_queue.{key}.read",
+    ))
 
 
 def read_gateway_status_counts(paths, coverage, *, active_only=False):
     """统计指定队列目录，各目录超预算则报告未知及已观测下界。"""
     counts = {}
     errors = {}
+    root = Path(os.path.abspath(paths.root))
     folders = [("pending", paths.inbox), ("processing", paths.processing)]
     if not active_only:
         folders += [("done", paths.done), ("failed", paths.failed), ("responses", paths.responses)]
-    for key, folder in folders:
-        try:
-            count, partial = _queue_count(folder)
-            if partial:
-                errors[key] = snapshot_issue(
-                    "partial", "STATUS_QUEUE_ENTRY_BUDGET", "使用 Gateway 队列查询按页核对。",
-                    facts={"lower_bound": count, "entry_limit": _STATUS_SCAN_ENTRIES},
-                )
-            counts[key] = None if partial else count
-        except (OSError, ValueError) as exc:
+    try:
+        with _gateway_count_store(root) as connection:
+            for key, folder in folders:
+                try:
+                    count, partial = _queue_count(folder, connection, root)
+                    if partial:
+                        errors[key] = snapshot_issue(
+                            "partial", "STATUS_QUEUE_ENTRY_BUDGET", "使用 Gateway 队列查询按页核对。",
+                            facts={"lower_bound": count, "entry_limit": _STATUS_SCAN_ENTRIES},
+                        )
+                    counts[key] = None if partial else count
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    counts[key] = None
+                    errors[key] = _queue_read_error(key, exc)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        # 打开或退出共享只读快照失败，不能把同一代的数当作已核实。
+        for key, _folder in folders:
             counts[key] = None
-            errors[key] = _status_load_issue("STATUS_QUEUE_UNAVAILABLE", runtime_error_report(
-                exc, context=f"cli.status.gateway_queue.{key}.read",
-            ))
+            errors[key] = _queue_read_error(key, exc)
     if errors:
         coverage["gateway_queues"] = snapshot_issue(
             "partial", "STATUS_QUEUE_COUNTS_INCOMPLETE", "按分项原因核查相应队列。", facts={"queues": errors},
