@@ -856,6 +856,10 @@ class _ConversationOlderFiles(kept_files.OlderFiles):
         self._files[path] = snapshots[path]
         return body
 
+    @property
+    def found(self) -> bool:
+        return bool(self._files or self._databases)
+
     def finish(self) -> None:
         if not self.retire():
             raise ObservationIndexIncomplete("legacy_source_changed count>=1; newer source retained")
@@ -1088,20 +1092,22 @@ class ObservationIndex:
         owner_root, conv_scope = self._obs_db_scope
         marker = observations_table_marker(conv_scope)
         imported = 0
-        obs_files = []
+        prepared: tuple
 
         def found():
-            obs_files.extend(self._collect_legacy_obs_files())
-            return bool(obs_files or _identity(self.journal_path) or
-                        _identity(self.storage.observation_handled_path) or _identity(self.path))
-
-        def install(conn, _first, older):
-            nonlocal imported
+            nonlocal prepared
             sources = _ConversationOlderFiles()
+            obs_files = self._collect_legacy_obs_files()
             ack_pairs, ack_errors = self._collect_legacy_obs_acks(sources)
             rows = self._read_legacy_observations(obs_files, sources)
             if _identity(self.path) is not None:
                 sources.drop_database(self.path)
+            prepared = sources, ack_pairs, ack_errors, rows
+            return sources.found
+
+        def install(conn, _first, older):
+            nonlocal imported
+            sources, ack_pairs, ack_errors, rows = prepared
             imported = self._import_legacy_obs_in_tx(conn, conv_scope, ack_pairs, rows, ack_errors=ack_errors)
             older.afterwards(sources.finish)
             older.afterwards(lambda: note_conv_db_mutation(owner_root, conv_scope))

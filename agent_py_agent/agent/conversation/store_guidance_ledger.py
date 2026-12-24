@@ -118,6 +118,7 @@ class GuidanceLedger:
         ref = kept.active_ref(path)
         if ref is not None and (writer is None or writer is write_json_file_atomic):
             check_io_deadline(deadline)
+            self._pending.ensure_db_active()
             with kept.transaction(ref.root, scope="user", durable=True):
                 write_json_file_atomic(path, payload, **options)
                 self.repair_projections(GuidanceOnceReceipt.from_dict(payload), **options)

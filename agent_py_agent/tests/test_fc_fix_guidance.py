@@ -196,3 +196,32 @@ def test_dirty_receipt_restores_three_projections_and_keeps_unknown_marker(tmp_p
             assert [entry.guidance_id for entry in entries] == ["g"] and errors == []
         finally:
             kept_files.close_connections(owner, scope="user")
+
+def test_each_domain_reads_only_its_own_legacy_sources_before_begin(tmp_path, monkeypatch):
+    from agent_py_agent.agent.conversation.observation_index import _ConversationOlderFiles
+
+    owner = tmp_path / "home/owners/local/alice"
+    store = ConversationStore(owner / "conversations", initialize=False)
+    gpath = store.storage.guidance_path("thread", "t")
+    opath = store.storage.observation_path("t")
+    for path in (gpath, opath):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"")
+    seen = []
+    read = _ConversationOlderFiles.read
+
+    def inspect(files, path):
+        assert kept_files.open_transaction(kept_files.db_path_for_root(owner, "user")) is None
+        seen.append(path)
+        return read(files, path)
+
+    monkeypatch.setattr(_ConversationOlderFiles, "read", inspect)
+    with kept_files.writable_process_scope():
+        try:
+            store.guidance.ledger.pending_index().ensure_db_active()
+            assert gpath in seen and opath not in seen and opath.exists() and not gpath.exists()
+            seen.clear()
+            store.observations._index.ensure_obs_db_active()
+            assert opath in seen and gpath not in seen and not opath.exists()
+        finally:
+            kept_files.close_connections(owner, scope="user")

@@ -408,34 +408,39 @@ class GuidancePendingIndex(ObservationIndex):
         owner_root, conv_scope = self._db_scope
         marker = guidance_table_marker(conv_scope)
         imported = 0
-        queues, dirty = [], []
+        prepared: tuple
 
         def found():
+            nonlocal prepared
             self._switch_json_families(owner_root, conv_scope)
-            queues.extend(self._collect_legacy_queue_files())
-            if self.dirty_dir.is_dir():
-                dirty.extend(sorted(self.dirty_dir.glob("*.json")))
-            return bool(queues or dirty or _identity(self.journal_path) or
-                        _identity(self.storage.guidance_delivered_path) or
-                        _identity(self.storage.guidance_reply_obligations_path) or _identity(self.path))
+            sources = _ConversationOlderFiles()
+            retired, errors = self._collect_legacy_delivered_pairs(sources)
+            entries = self._read_legacy_queues(self._collect_legacy_queue_files(), sources, errors)
+            replies = self._read_legacy_replies(sources)
+            if _identity(self.path) is not None:
+                sources.drop_database(self.path)
+            dirty = []
+            failures = []
+            for old_marker in sorted(self.dirty_dir.glob("*.json")):
+                source = _ConversationOlderFiles()
+                try:
+                    path = self._read_dirty_marker(old_marker, source)
+                except (OSError, ValueError, KeyError, TypeError, DataCorruptionError) as exc:
+                    failures.append(f"{old_marker.name}: {type(exc).__name__}: {exc}")
+                else:
+                    dirty.append((old_marker, path, source))
+            prepared = sources, retired, errors, entries, replies, dirty, failures
+            return bool(sources.found or dirty or failures)
 
         def install(conn, _first, older):
             nonlocal imported
-            sources = _ConversationOlderFiles()
-            retired, errors = self._collect_legacy_delivered_pairs(sources)
-            entries = self._read_legacy_queues(queues, sources, errors)
-            replies = self._read_legacy_replies(sources)
+            sources, retired, errors, entries, replies, dirty, failures = prepared
             imported = self._import_legacy_guidance_in_tx(conn, conv_scope, retired, entries, replies,
                                                           journal_errors=errors)
-            if _identity(self.path) is not None:
-                sources.drop_database(self.path)
             older.afterwards(sources.finish)
-            failures = []
-            for old_marker in dirty:
-                source = _ConversationOlderFiles()
+            for old_marker, path, source in dirty:
                 try:
-                    receipt_path = self._read_dirty_marker(old_marker, source)
-                    self._install_dirty_receipt(conn, owner_root, conv_scope, receipt_path)
+                    self._install_dirty_receipt(conn, owner_root, conv_scope, path)
                 except (OSError, ValueError, KeyError, TypeError, DataCorruptionError) as exc:
                     failures.append(f"{old_marker.name}: {type(exc).__name__}: {exc}")
                 else:
