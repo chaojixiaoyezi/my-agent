@@ -12,6 +12,8 @@ from agent_py_agent.agent.common import nofollow_fs as fs
 def replace_at_open(monkeypatch, root, window, *, every=False, action=None):
     supported = fs._supports_dir_fd()
     monkeypatch.setattr(fs, '_supports_dir_fd', lambda: supported)
+    # 这些用例量的是逐级打开那条路；一次直接打开的窗口在 test_fc_direct_open.py
+    monkeypatch.setattr(fs, '_open_regular_directly', lambda *_args: None)
     original = os.open
     attempts, parents = [], []
 

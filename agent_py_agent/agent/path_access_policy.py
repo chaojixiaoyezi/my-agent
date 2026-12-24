@@ -679,6 +679,13 @@ def directory_real_path(descriptor: int) -> bytes | None:
 
 _directory_real_path = directory_real_path
 
+
+# LLM: Linux 报出的是这个句柄现在的名字：被删掉、被别的文件顶替的带 (deleted)，被改名的是新名字，所以一次就能答"现在这个路径就是它"。
+#   macOS 报的可能是旧名字，答不了，一律 False，由调用方按路径再看一次。
+# 函数用途: 问系统，已打开的文件此刻是不是正好在这个路径上。
+def descriptor_is_at(descriptor: int, path: str | os.PathLike[str]) -> bool:
+    return _HAS_PROC_SELF_FD and directory_real_path(descriptor) == os.fsencode(path)
+
 # absent: only Linux has O_PATH; it opens the name alone, so nothing is read and no lock of an open database is touched
 _NAME_ONLY = getattr(os, "O_PATH", 0) if _HAS_PROC_SELF_FD else 0
 

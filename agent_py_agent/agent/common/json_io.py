@@ -28,7 +28,7 @@ from .fast_dataclass import fast_frozen
 from .home_paths import canonical_task_root
 from .nofollow_fs import (
     NoFollowPathError,
-    directory_real_path,
+    descriptor_is_at,
     ensure_private_dir,
     open_directory_beneath,
     open_private_lock_at_path_tightened,
@@ -1516,26 +1516,6 @@ def terminal_json_path(path: Path, *, blocking: bool = True):
                         lock_path.unlink()
 
 
-# LLM: 锁文件还是刚打开的那一个：没被删、没被改名；真实路径由系统报，不再按路径重新查一遍。
-# 函数用途: 取到锁以后确认这把锁仍是这个路径上的锁。
-def lock_descriptor_still_current(
-    descriptor: int,
-    lock_path: Path,
-    opened_real_path: bytes | None,
-) -> bool:
-    if opened_real_path is not None:
-        try:
-            fd_stat = os.fstat(descriptor)
-        except OSError:  # absent: closed or unreadable descriptor cannot certify lock ownership
-            return False
-        return (
-            stat.S_ISREG(fd_stat.st_mode)
-            and fd_stat.st_nlink == 1
-            and directory_real_path(descriptor) == opened_real_path
-        )
-    return _descriptor_matches_lock_path(descriptor, lock_path)
-
-
 # LLM: 取锁重试循环独立成函数（压平临界区的嵌套）：每轮"打开→取锁→核对身份"；身份不符说明锁文件
 #   被清理器换掉，关闭后重开重试；取锁本身异常时关闭描述符再冒泡；超上限抛 BlockingIOError。
 # LLM: 每轮重开都重新调用原birth_commit；不扩大原5次身份重试、不在callback内flock或校验。
@@ -1590,6 +1570,8 @@ def _flock_until(descriptor: int, deadline_s: float, *, acquire=None) -> None:
 #   不看 mtime/权限；路径缺失或不可 stat 一律视为不匹配（fail-closed），由调用方重开重试。
 # 函数用途: 核对锁描述符与锁路径当前指向同一个 inode。
 def _descriptor_matches_lock_path(descriptor: int, lock_path: Path, *, directory_fd: int | None = None) -> bool:
+    if directory_fd is None and descriptor_is_at(descriptor, lock_path):
+        return True
     try:
         fd_stat = os.fstat(descriptor)
         path_stat = (os.lstat(lock_path) if directory_fd is None

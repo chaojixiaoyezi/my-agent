@@ -25,7 +25,7 @@ def test_fifo_swap_during_open_is_nonblocking_and_rejected(tmp_path, monkeypatch
     original = os.open
 
     def swap(name, flags, mode=0o777, **kwargs):
-        if name == "source":
+        if os.path.basename(name) == "source":
             assert flags & os.O_NONBLOCK  # 缺标记立即失败，测试本身不能挂在 FIFO 上。
             path.unlink()
             os.mkfifo(path)

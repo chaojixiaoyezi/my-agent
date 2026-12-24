@@ -35,7 +35,7 @@ def test_existing_lock_is_reused_without_exclusive_create(tmp_path, opens):
     opens.clear()
     second = open_private_lock_beneath(tmp_path, ("locks", "a.lock"))
     try:
-        assert opens == [False]
+        assert opens in ([], [False])  # 一次直接打开就够，或先按目录打开；都不再试排他创建
         assert os.fstat(first).st_ino == os.fstat(second).st_ino
         fcntl.flock(first, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with pytest.raises(BlockingIOError):

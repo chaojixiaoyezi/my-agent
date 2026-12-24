@@ -30,7 +30,8 @@ def test_project_default_label_uses_selection_observation(tmp_path, monkeypatch)
     monkeypatch.setattr(Path, "resolve", observe_resolve)
     monkeypatch.setattr(Path, "read_bytes", observe_read)
     assert reader.read_prompt_files() == [f"# Prompt File: {label}\nproject"]
-    assert events == ["resolve", "read", "resolve"]
+    # 能一次问系统"这条路径是不是已经是真路径"的平台，标签不必再展开一遍
+    assert events[:2] == ["resolve", "read"] and events[2:] in ([], ["resolve"])
 
 
 def test_new_project_default_is_visible_on_next_read(tmp_path, monkeypatch):

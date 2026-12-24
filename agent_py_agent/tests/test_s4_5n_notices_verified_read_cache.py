@@ -311,6 +311,7 @@ def test_result_read_while_the_stamp_changed_is_never_stored(tmp_path, monkeypat
 def test_platform_without_a_real_path_api_never_reuses(tmp_path, monkeypatch, settled):
     """给不出已打开目录真实路径的平台（无 F_GETPATH、无 /proc/self/fd）：两份缓存都不复用，行为同原读口。"""
     monkeypatch.setattr(verified_read_cache, "_directory_real_path", lambda _descriptor: None)
+    monkeypatch.setattr(verified_read_cache, "is_real_path", lambda _path, **_strict: False)
     store = _store(tmp_path / "owner", {"task-a": 1})
     assert _ids(store, {"task-a"}) == ["task-a-run-0"]
     with _count_fs(monkeypatch) as counts:

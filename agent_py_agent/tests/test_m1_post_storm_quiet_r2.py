@@ -63,7 +63,7 @@ def test_reconcile_still_repairs_noncanonical_cursor(owner, cursor):
 
 
 def _directories(home):
-    root = home / "conversations" / "workspace"
+    root = home / "conversations"
     for name in ("urgent", "normal", "attempts"):
         (root / "wake_queue" / name).mkdir(parents=True)
     (root / "progress_policies").mkdir()

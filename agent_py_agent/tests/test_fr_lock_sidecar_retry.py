@@ -34,7 +34,7 @@ def _once(name, *, create, action):
     done = []
 
     def hook(path, flags, dir_fd):
-        if done or path != name or bool(flags & os.O_CREAT) != create:
+        if done or os.path.basename(path) != name or bool(flags & os.O_CREAT) != create:
             return
         done.append(True)
         action(path, dir_fd)
@@ -103,7 +103,7 @@ def test_lock_created_by_another_writer_then_retired_heals(monkeypatch, data):
     events = []
 
     def before(path, flags, dir_fd):
-        if path != lock.name:
+        if os.path.basename(path) != lock.name:
             return
         if flags & os.O_CREAT and not events:
             events.append("other_writer_created")
@@ -123,7 +123,7 @@ def test_retry_is_bounded(monkeypatch, data):
     lock = data.name + ".lock"
 
     def always(path, flags, dir_fd):
-        if path == lock:
+        if os.path.basename(path) == lock:
             os.unlink(path, dir_fd=dir_fd)
 
     racing = _RacingOs(after=always)
@@ -131,9 +131,9 @@ def test_retry_is_bounded(monkeypatch, data):
     with pytest.raises(OSError):
         nofollow_fs.open_private_lock_at_path_tightened(data.with_name(lock))
     monkeypatch.undo()
-    attempts = [flags for path, flags in racing.opens if path == lock]
-    # 每轮至多两次 open（复用失败 + 排他新建），共 5 轮。
-    assert 1 < len(attempts) <= 10
+    attempts = [flags for path, flags in racing.opens if os.path.basename(path) == lock]
+    # 先按完整路径直接打开一次；之后每轮至多两次 open（复用失败 + 排他新建），共 5 轮。
+    assert 2 < len(attempts) <= 11
 
 
 def test_symlinked_lock_is_still_refused(data, tmp_path):

@@ -23,12 +23,29 @@ from itertools import islice
 from pathlib import Path
 
 try:
-    from ..path_access_policy import directory_real_path
+    from ..path_access_policy import descriptor_is_at, directory_real_path, is_real_path
 except ImportError:  # pragma: no cover - flat layout in my_agent_plugin_api SDK
-    from .path_access_policy import directory_real_path
+    from .path_access_policy import descriptor_is_at, directory_real_path, is_real_path
 
 # dir_fd 是解释器构建能力；受管文件热路径只读取启动时的布尔结果。
 _DIR_FD_SUPPORTED = all(function in os.supports_dir_fd for function in (os.open, os.stat, os.mkdir, os.rename, os.unlink))
+
+
+# LLM: 直接按完整路径打开一次：系统报出的真实路径与要的路径一字不差，路上就没有链接；再看一次元数据，仍要求是单链接普通文件。
+#   有一条不成立就关掉并返回 None，由逐级核对的老路给出确切的错误，所以放行的标准和逐级核对相同；文件不存在时照常抛出。
+# 函数用途: 一次打开一个已有的受管文件，返回句柄和元数据。
+def _open_regular_directly(target: str, flags: int) -> tuple[int, os.stat_result] | None:
+    try:
+        descriptor = os.open(target, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        raise
+    except OSError:  # absent: a link, a folder or a missing right; the walk names which one
+        return None
+    info = os.fstat(descriptor)
+    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and directory_real_path(descriptor) == os.fsencode(target):
+        return descriptor, info
+    os.close(descriptor)
+    return None
 
 
 def open_verified_nofollow_directory(directory: str | Path) -> int:
@@ -203,6 +220,19 @@ def read_bytes_beneath(
         if require_dir_fd:
             raise NoFollowPathError("strict no-follow reading is unavailable")
         return _read_bytes_portable(root, relative_parts, max_bytes)
+    target = os.path.join(os.path.abspath(root), *relative_parts)
+    try:
+        opened = _open_regular_directly(target, os.O_RDONLY)
+    except FileNotFoundError:
+        if is_real_path(Path(target).parent, strict=True):
+            return None
+        opened = None
+    if opened is not None:
+        descriptor, info = opened
+        try:
+            return _read_descriptor(descriptor, max_bytes, expected=info.st_size)
+        finally:
+            os.close(descriptor)
     try:
         parent_fd = open_directory_beneath(root, relative_parts[:-1], require_dir_fd=require_dir_fd)
     except FileNotFoundError:
@@ -859,6 +889,22 @@ def create_private_file_beneath(root: str | Path, relative_parts: tuple[str, ...
 # 函数用途: 安全创建私有锁目录并打开不截断的锁文件，避免目录预检后再次按路径跟随链接。
 def open_private_lock_beneath(root: str | Path, relative_parts: tuple[str, ...], *, exclusive: bool = False) -> int:
     _validate_relative_parts(relative_parts)
+    if not exclusive and (opened := _open_existing_lock(os.path.join(root, *relative_parts))) is not None:
+        return opened[0]
+    return _walk_to_private_lock(root, relative_parts, exclusive=exclusive)
+
+
+# 函数用途: 一次打开一把已有的锁；没有这把锁或不能一次确认时返回 None。只认 *.lock，借同一原语打开的数据文件仍先看后开。
+def _open_existing_lock(lock_path: str) -> tuple[int, os.stat_result] | None:
+    if not _supports_dir_fd() or not lock_path.endswith(".lock"):
+        return None
+    try:
+        return _open_regular_directly(os.path.abspath(lock_path), os.O_RDWR)
+    except FileNotFoundError:  # absent: no lock yet; the walk creates it
+        return None
+
+
+def _walk_to_private_lock(root: str | Path, relative_parts: tuple[str, ...], *, exclusive: bool = False) -> int:
     root = resolve_existing_symlink_anchor(root)
     if not _supports_dir_fd():
         return _open_private_lock_portable(root, relative_parts, exclusive=exclusive)
@@ -927,19 +973,26 @@ def _lock_leaf_vanished(error: OSError, parent_fd: int, name: str) -> bool:
 #   目录权限由 open_private_lock_beneath 负责（新建 0700、已存在的目录一律不动）。
 # 函数用途: 打开一把私有锁并把已存在锁文件的权限收紧到仅本人可读写，返回可 flock 的描述符。
 def open_private_lock_beneath_tightened(root: str | Path, relative_parts: tuple[str, ...]) -> int:
-    descriptor = open_private_lock_beneath(root, relative_parts)
+    _validate_relative_parts(relative_parts)
+    opened = _open_existing_lock(os.path.join(root, *relative_parts))
+    return _tightened_lock(*opened) if opened is not None else _tightened_lock(_walk_to_private_lock(root, relative_parts))
+
+
+# Windows 3.13+虽有fchmod，但不清除POSIX组/其他用户位；该平台不按这些位收紧。
+# POSIX有fchmod时仍把存量0644锁收紧到0600，缺能力时跳过自愈。
+def _tightened_lock(descriptor: int, info: os.stat_result | None = None) -> int:
     try:
-        # Windows 3.13+虽有fchmod，但不清除POSIX组/其他用户位；该平台不按这些位收紧。
-        # POSIX有fchmod时仍把存量0644锁收紧到0600，缺能力时跳过自愈。
-        if os.name != "nt" and hasattr(os, "fchmod") and stat.S_IMODE(os.fstat(descriptor).st_mode) & 0o077:
+        if os.name != "nt" and hasattr(os, "fchmod") and stat.S_IMODE((info or os.fstat(descriptor)).st_mode) & 0o077:
             os.fchmod(descriptor, 0o600)
-    except OSError:
+    except OSError:  # keep: tightening an old lock is a bonus; taking the lock must not fail over it
         pass
     return descriptor
 
 
 def open_private_lock_at_path_tightened(lock_path: str | Path) -> int:
     target = Path(os.path.abspath(lock_path))
+    if (opened := _open_existing_lock(str(target))) is not None:
+        return _tightened_lock(*opened)
     parent = target.parent
     o_dir = getattr(os, "O_DIRECTORY", 0)
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
@@ -951,17 +1004,11 @@ def open_private_lock_at_path_tightened(lock_path: str | Path) -> int:
             parent_fd = -1
         if parent_fd >= 0:
             try:
-                descriptor = _open_lock_leaf(parent_fd, target.name, exclusive=False)
-                try:
-                    if os.name != "nt" and hasattr(os, "fchmod") and stat.S_IMODE(os.fstat(descriptor).st_mode) & 0o077:
-                        os.fchmod(descriptor, 0o600)
-                except OSError:
-                    pass
-                return descriptor
+                return _tightened_lock(_open_lock_leaf(parent_fd, target.name, exclusive=False))
             finally:
                 os.close(parent_fd)
     anchor, missing = split_existing_anchor(parent)
-    return open_private_lock_beneath_tightened(anchor, (*missing, target.name))
+    return _tightened_lock(_walk_to_private_lock(anchor, (*missing, target.name)))
 
 
 # LLM: 缺少 dir_fd 时仍检查父链、锁叶子与打开后身份；无法承诺 POSIX 的目录替换竞态强度。
@@ -1417,13 +1464,16 @@ def _read_tail_descriptor(descriptor, max_bytes):
 
 
 # LLM: 以剩余预算加一字节检测超限，不能因为文件大小在打开后改变而无界分配。
+#   expected 是刚取的元数据里的大小：多要一个字节却正好只给这么多，就是读完了，不再为了看到结尾多读一次。
 # 函数用途: 读取已验证的描述符，供 POSIX/portable 和文本/二进制共用。
-def _read_descriptor(descriptor: int, max_bytes: int | None) -> bytes:
+def _read_descriptor(descriptor: int, max_bytes: int | None, *, expected: int | None = None) -> bytes:
     chunks = []
     count = 0
-    # os.read 先按请求大小开缓冲：按文件现有大小要，读小文件不再为正文和末尾各占一次 1 MB 地址（见 bounded_read）。
-    expected = os.lseek(descriptor, 0, os.SEEK_END)
-    os.lseek(descriptor, 0, os.SEEK_SET)
+    measured = expected is not None
+    if expected is None:
+        # os.read 先按请求大小开缓冲：按文件现有大小要，读小文件不再为正文和末尾各占一次 1 MB 地址（见 bounded_read）。
+        expected = os.lseek(descriptor, 0, os.SEEK_END)
+        os.lseek(descriptor, 0, os.SEEK_SET)
     while True:
         size = min(1024 * 1024, max(expected - count, 4095) + 1)
         if max_bytes is not None:
@@ -1439,6 +1489,8 @@ def _read_descriptor(descriptor: int, max_bytes: int | None) -> bytes:
                 observed = count
             raise ManagedFileReadLimitExceeded(max_bytes, observed)
         chunks.append(chunk)
+        if measured and count == expected and len(chunk) < size:
+            return b"".join(chunks)
 
 
 # LLM: 临时文件创建即为指定私有权限；原子替换前拒绝链接，异常可能发生在替换后，不能推断未提交。
@@ -1525,6 +1577,7 @@ __all__ = [
     "ensure_private_dir",
     "tighten_private_dir",
     "create_private_file_beneath",
+    "descriptor_is_at",
     "directory_real_path",
     "resolve_existing_symlink_anchor",
     "split_existing_anchor",

@@ -38,7 +38,6 @@ from ..common.json_io import (
     _descriptor_matches_lock_path,
     _read_raw_file_bytes,
     check_io_deadline,
-    lock_descriptor_still_current,
     path_thread_lock,
     serialize_private_json_no_newline,
     write_private_json_file_atomic_no_newline_unlocked,
@@ -128,11 +127,10 @@ _O_BINARY = int(os.__dict__.get("O_BINARY", 0))
 class _LockDescriptorHandle:
     """轻量原始锁文件描述符包装，省去每次取锁的 os.fdopen(io.open) 缓冲分配。"""
 
-    __slots__ = ("_fd", "opened_real_path")
+    __slots__ = ("_fd",)
 
-    def __init__(self, descriptor: int, opened_real_path: bytes | None = None) -> None:
+    def __init__(self, descriptor: int) -> None:
         self._fd = int(descriptor)
-        self.opened_real_path = opened_real_path
 
     def fileno(self) -> int:
         if self._fd < 0:
@@ -1848,8 +1846,6 @@ def _acquire_verified_lock(path: Path):
 # LLM: 身份核对只比较 (st_dev, st_ino)，不看 mtime/权限；路径缺失或不可 stat 一律视为不匹配（fail-closed）。
 # 函数用途: 核对锁句柄与锁路径当前指向同一个 inode。
 def _lock_handle_matches_path(handle, lock_path: Path) -> bool:
-    if isinstance(handle, _LockDescriptorHandle) and handle.opened_real_path is not None:
-        return lock_descriptor_still_current(handle.fileno(), lock_path, handle.opened_real_path)
     return _descriptor_matches_lock_path(handle.fileno(), lock_path)
 
 
@@ -1877,7 +1873,7 @@ def _open_lock_handle(path: Path):
                     descriptor = open_private_lock_at_path_tightened(lock_path)
     else:
         descriptor = open_private_lock_at_path_tightened(lock_path)
-    return _LockDescriptorHandle(descriptor, directory_real_path(descriptor))
+    return _LockDescriptorHandle(descriptor)
 
 
 def _open_existing_lock_handle(lock_path: Path):
@@ -1902,7 +1898,7 @@ def _open_existing_lock_handle(lock_path: Path):
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise OSError(errno.EINVAL, "gateway lock is not a single-linked regular file")
-        return _LockDescriptorHandle(descriptor, directory_real_path(descriptor))
+        return _LockDescriptorHandle(descriptor)
     except BaseException:
         os.close(descriptor)
         raise
