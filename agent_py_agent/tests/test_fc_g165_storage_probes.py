@@ -174,6 +174,7 @@ def test_3_gateway_db_replaced_while_running_is_detected_on_next_read(tmp_path):
             if sidecar.exists():
                 sidecar.unlink()
 
+        kept_files._GATEWAY_DB_SEEN_AT.clear()  # 只读的沿用两秒内的核对，这里当作两秒已经过了
         with recovery_guard.sqlite_wakeup(True):
             observed = kept_files.read(target_req)
         assert observed == b'{"version":"replaced-db"}'

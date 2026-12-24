@@ -21,6 +21,7 @@ from io import DEFAULT_BUFFER_SIZE
 from itertools import islice
 from pathlib import Path
 
+from ..common import settled_files
 from ..common.json_io import (
     check_io_deadline,
     locked_json_path,
@@ -401,22 +402,18 @@ def _index(paths, *, writable=False, deadline=None):
 
     check_io_deadline(deadline)
     archive = paths.root / 'archive'
-    if archive.is_symlink():
-        raise DataCorruptionError('runtime_archive_symlink')
     path = archive / _RUNTIME_LOCATOR
-    if path.is_symlink():
+    folder, (index, *published) = settled_files.kinds_now(
+        archive, (_RUNTIME_LOCATOR, 'runtime-files-published.json', *_RUNTIME_DIRECTORIES))
+    if folder == stat.S_IFLNK:
+        raise DataCorruptionError('runtime_archive_symlink')
+    if index == stat.S_IFLNK:
         raise DataCorruptionError('runtime_archive_index_symlink')
-    if (archive / 'runtime-files-published.json').is_symlink():
+    if published[0] == stat.S_IFLNK:
         raise DataCorruptionError('runtime_archive_marker_symlink')
-    try:
-        path.lstat()
-    except FileNotFoundError:
-        for published in ('runtime-files-published.json', *_RUNTIME_DIRECTORIES):
-            try:
-                (archive / published).lstat()
-            except FileNotFoundError:
-                continue
-            raise DataCorruptionError('runtime_archive_index_missing') from None
+    if index is None:
+        if any(found is not None for found in published):
+            raise DataCorruptionError('runtime_archive_index_missing')
         if not writable:
             return None
         ensure_private_sqlite_birth(path)

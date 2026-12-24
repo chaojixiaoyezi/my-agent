@@ -219,6 +219,72 @@ def test_a_look_that_meets_an_opening_uses_an_ordinary_connection(tmp_path, monk
             look()
 
 
+def _write_and_leave(person: Path) -> None:
+    """别的连接写一笔就关库：没有人在用时，关库会把日志并进主库。"""
+    conn = sqlite3.connect(person / "runtime.db", timeout=5)
+    with conn:
+        conn.execute("UPDATE kept_files SET mtime_ns=mtime_ns+1")
+    conn.close()
+
+
+# 没人在用的库，看到一半有人写完走了：这一遍作废，重做的那一遍要看得见刚写进去的。
+def test_work_that_met_a_writer_is_done_once_more(tmp_path):
+    person = _person(tmp_path)
+    kept_files.write(_task_path(person, "task-1"), b"{}")
+    kept_files.close_connections(person)
+    seen = []
+
+    def question():
+        with kept_files.readonly_probe_scope(person) as look:
+            seen.append(look().execute("SELECT mtime_ns FROM kept_files").fetchone()[0])
+            if len(seen) == 1:
+                _write_and_leave(person)
+        return seen[-1]
+
+    assert kept_files.look(question) == seen[0] + 1
+    assert len(seen) == 2
+    kept_files.close_connections(person)
+
+    # 从不写库的进程没有平常的连接可换，照实报错
+    seen.clear()
+    with kept_files.writable_process_scope(False), pytest.raises(readonly_sqlite.ProjectionReadUnavailableError):
+        kept_files.look(question)
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize("error", [
+    PermissionError(errno.EACCES, "no"), ValueError("bad"),
+    readonly_sqlite.ProjectionReadUnavailableError("no", reason="projection_path_access_denied"),
+])
+def test_work_that_was_refused_is_not_repeated(error):
+    tried = []
+
+    def question():
+        tried.append(error)
+        raise error
+
+    with pytest.raises(type(error)):
+        kept_files.look(question)
+    assert len(tried) == 1
+
+
+def test_work_is_repeated_only_once_also_when_nested():
+    busy = readonly_sqlite.ProjectionReadUnavailableError("busy", reason="sqlite_read_busy", retryable=True)
+    tried = []
+
+    def question():
+        tried.append(1)
+        raise busy
+
+    with pytest.raises(readonly_sqlite.ProjectionReadUnavailableError):
+        kept_files.look(lambda: kept_files.look(question))
+    assert len(tried) == 3  # 里层自己重做一遍，外层再整件重做一遍，到此为止
+    tried.clear()
+    with pytest.raises(readonly_sqlite.ProjectionReadUnavailableError):
+        kept_files.look(question)
+    assert len(tried) == 2
+
+
 def test_a_look_keeps_a_refusal(tmp_path, monkeypatch):
     person = _person(tmp_path)
     kept_files.write(_task_path(person, "task-1"), b"{}")

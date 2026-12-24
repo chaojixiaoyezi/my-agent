@@ -239,7 +239,7 @@ def _scan_stamp(path):
 # LLM: 只给“开搜之前看一眼”用；改库的都拿正式锁，进出锁时忘掉（见 JsonlMemory._locked_memory），本线程刚写的看得见。
 # 函数用途: 同 _scan_stamp，同一步里只问系统一次。
 def _step_stamp(path):
-    value = step_looks.entry(path)
+    value = None if step_looks.kind(path) is None else step_looks.entry(path)
     return None if value is None else (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
 
 

@@ -15,6 +15,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ..common import step_looks
 from ..common.json_io import append_private_jsonl_records
 from ..common.nofollow_fs import (
     NoFollowPathError,
@@ -1029,6 +1030,12 @@ def _subagent_run_workspace(agent, params: object | None) -> str:
     manager = getattr(agent, "subagents", None)
     if manager is None or not callable(getattr(manager, "load", None)):
         return ""
+    return step_looks.once(("run workspace", id(manager), run_id), lambda: _load_run_workspace(manager, run_id))
+
+
+# LLM: 正在跑的这一轮要么一开始就是子代理，要么一直不是；同一步里几处都来问，只读一次它的记录。
+# 函数用途: 这一轮如果是子代理，返回它记录里的工作目录；不是子代理或读不到就是空。
+def _load_run_workspace(manager, run_id: str) -> str:
     try:
         task = manager.load(run_id)
     except Exception:

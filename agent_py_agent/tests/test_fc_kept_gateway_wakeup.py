@@ -33,8 +33,46 @@ def test_identity_of_the_gateway_database_is_checked_once_per_wakeup(paths, monk
     for _ in range(3):
         with sqlite_wakeup():
             for _again in range(5):
+                _put(paths.inbox, "a.json")
                 assert kept_files.exists(paths.inbox / "a.json")
     assert len(checks) == 3
+
+
+def _three_wakeups_that_only_read(paths, monkeypatch):
+    checks = []
+    real = kept_files._stat_db_identity
+    monkeypatch.setattr(kept_files, "_stat_db_identity", lambda path: checks.append(path) or real(path))
+    for _ in range(3):
+        with sqlite_wakeup():
+            for _again in range(5):
+                assert kept_files.exists(paths.inbox / "a.json")
+    return len(checks)
+
+
+def test_threads_that_only_read_share_the_latest_check(paths, monkeypatch):
+    _put(paths.inbox, "a.json")
+    assert _three_wakeups_that_only_read(paths, monkeypatch) <= 1
+
+
+def test_a_reader_checks_again_after_the_trusted_time(paths, monkeypatch):
+    _put(paths.inbox, "a.json")
+    monkeypatch.setattr(kept_files, "CACHE_TRUST_AGE_SECONDS", 0)
+    assert _three_wakeups_that_only_read(paths, monkeypatch) == 3
+
+
+def test_a_writer_notices_a_replaced_database_at_once(paths, monkeypatch):
+    """只读的刚核对过，也不能让要写的接着写进已经被换掉的旧库。"""
+    _put(paths.inbox, "a.json")
+    assert kept_files.exists(paths.inbox / "a.json")
+    db = paths.root / "gateway_state.sqlite3"
+    kept_files.close_connections(paths.root, scope="gateway")
+    assert kept_files.exists(paths.inbox / "a.json")
+    old = db.with_name("old.sqlite3")
+    db.rename(old)
+    for suffix in ("-wal", "-shm"):
+        db.with_name(db.name + suffix).unlink(missing_ok=True)
+    _put(paths.inbox, "b.json")
+    assert db.exists() and kept_files.exists(paths.inbox / "b.json")
 
 
 def test_statistics_from_the_database_wait_for_the_heartbeat_interval(paths, monkeypatch):

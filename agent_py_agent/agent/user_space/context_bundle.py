@@ -13,6 +13,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from ..common import step_looks
 from ..common.json_io import (
     PrivateDirectoryChainResult,
     ensure_private_directory_chain,
@@ -94,19 +95,19 @@ class _TurnPathResolver:
             if self._exists_by_resolved.get(os.fspath(candidate)) is False:
                 return candidate.joinpath(*rel_parts[idx + 1:]), False
             try:
-                info = os.lstat(candidate)
-            except FileNotFoundError:  # absent: missing subdirectory or file means remainder is not on disk
-                self._exists_by_resolved[os.fspath(candidate)] = False
-                return candidate.joinpath(*rel_parts[idx + 1:]), False
+                found = step_looks.kind(candidate)
             except OSError:  # absent: inaccessible component treated as non-existent without following symlinks
                 return candidate.joinpath(*rel_parts[idx + 1:]), False
-            if stat.S_ISLNK(info.st_mode):
+            if found is None:  # missing subdirectory or file means remainder is not on disk
+                self._exists_by_resolved[os.fspath(candidate)] = False
+                return candidate.joinpath(*rel_parts[idx + 1:]), False
+            if stat.S_ISLNK(found):
                 tail_raw = cur_raw.joinpath(*rel_parts[idx + 1:])
                 real = step_real_path(tail_raw)
                 return real, os.path.exists(real)
             cur_real = candidate
             self._exists_by_resolved[os.fspath(cur_real)] = True
-            if stat.S_ISDIR(info.st_mode):
+            if stat.S_ISDIR(found):
                 self._resolved_dirs[cur_raw] = cur_real
         return cur_real, True
 

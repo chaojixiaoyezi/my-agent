@@ -18,6 +18,7 @@ from .operations import (
     RUN_STATUS_LEGACY_CREATED,
     attempt_status_is_terminal,
 )
+from .recovery_guard import runtime_connection_served_at
 
 _WAKE_LISTENER_LOCK = threading.Lock()
 _WAKE_LISTENERS = {}
@@ -197,7 +198,16 @@ class RuntimeInputLifecycleMixin:
             return _next_runtime_wake(conn, deadline)
 
     def runtime_wake_page(self, *, cursor=None, deadline):
-        """通知端按有界页推进退避字条，只读旧库原索引；通知有自己的线程，撞上短暂独占时在时限内等。"""
+        """通知端按有界页推进退避字条，只读旧库原索引；通知有自己的线程，撞上短暂独占时在时限内等。
+
+        这个人正被服务时借他停放着的连接看，不为每次提交的一眼另开一次库。
+        """
+        from ..user_space import kept_files
+
+        if runtime_connection_served_at(self.db_path) is not None:
+            with kept_files.readonly_snapshot(Path(self.db_path).parent, deadline=deadline) as conn:
+                if conn is not None:
+                    return _runtime_wake_page(conn, cursor, _RUNTIME_WAKE_READ_PAGE_COUNT)
         with self._runtime_read_snapshot(deadline=deadline, busy_wait=True) as conn:
             return _runtime_wake_page(conn, cursor, _RUNTIME_WAKE_READ_PAGE_COUNT)
 

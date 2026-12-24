@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from ..common import step_looks
+from ..common.cache_freshness import CACHE_TRUST_AGE_SECONDS
 from ..common.nofollow_fs import NoFollowPathError, ensure_private_dir
 from ..common.packed_body import PACKED_HEAD_SIZE_BYTES
 from ..io.projection_read_error import ProjectionReadUnavailableError
@@ -237,11 +238,14 @@ class _ThreadTxnState(threading.local):
         self.lock_scopes: dict[str, int] = {}
         self.observed_revisions: dict[str, int] = {}
         self.readonly_probes: dict[str, _ReadonlyProbeState] = {}
+        self.plain_looks = False  # look() 正在重做那一遍：不再把冷库当成不会变的文件来读
 
 
 _LOCAL = _ThreadTxnState()
 _IDLE_POOLS: dict[str, collections.deque[sqlite3.Connection]] = {}
 _GATEWAY_DB_IDENTITIES: dict[str, tuple[int, int]] = {}
+# 每个网关库最近一次核对无误的时刻，只读的共用
+_GATEWAY_DB_SEEN_AT: dict[str, float] = {}
 _USER_REPOS: dict[str, RuntimeRepository] = {}
 _ENABLED_ROOTS: dict[str, str] = {}
 _ENABLED_FAMILIES: set[str] = set()
@@ -367,7 +371,9 @@ def _stat_db_identity(db_path: Path) -> tuple[int, int] | None:
     return int(info.st_dev), int(info.st_ino)
 
 
-def _verify_gateway_db_identity(root: Path) -> bool:
+# LLM: 换库只发生在停机恢复、回退的时候。要写的每次唤醒都核对，绝不写进已经被换掉的旧库；只读的几十个车道和线程共用最近的一次，
+#   隔多久由 cache_freshness 的可信时限定，和别处“刚看过就算数”是同一把尺子。
+def _verify_gateway_db_identity(root: Path, *, for_write: bool = True) -> bool:
     """每次拿连接之前核对网关库 (dev, ino)，同一次唤醒一次；被换掉时关旧连接、忘掉"哪些类已启用"，返回 True。
 
     只问"这一类启用了没有"的不核对：启用是单向的，库真被换掉时，接下来的读写在这里就会发现。"""
@@ -382,8 +388,13 @@ def _verify_gateway_db_identity(root: Path) -> bool:
     if wakeup is not None:
         if db_key in wakeup.checked:
             return False
+    now = time.monotonic()
+    if not for_write and now - _GATEWAY_DB_SEEN_AT.get(db_key, now - CACHE_TRUST_AGE_SECONDS) < CACHE_TRUST_AGE_SECONDS:
+        return False
+    if wakeup is not None:
         wakeup.checked.add(db_key)
     if _stat_db_identity(db_path) == recorded:
+        _GATEWAY_DB_SEEN_AT[db_key] = now
         return False
     close_connections(root, scope="gateway")
     return True
@@ -451,7 +462,7 @@ def _checkout_gateway_connection(db_path: Path, *, initialize: bool) -> tuple[sq
     active = _LOCAL.conns.get(key)
     if active is not None:
         return active, False
-    if _verify_gateway_db_identity(db_path.parent) and _WRITABLE_PROCESS:
+    if _verify_gateway_db_identity(db_path.parent, for_write=initialize) and _WRITABLE_PROCESS:
         # 新换上来的可能是空库：先把表建好，这一次读到的就是"没有"，不是报错
         initialize = True
     pool = _pool_for(key)
@@ -524,7 +535,7 @@ def _enter_probe_connection(probe: _ReadonlyProbeState) -> sqlite3.Connection:
             probe.db_path, blocking=False, deadline=probe.deadline, timeout=0.0, require_private_directory=False,
             stable_wal_snapshot=True, readonly_shm=may_keep_shm_readonly(),
         ))
-    if runtime_connection_served_at(probe.db_path) is None:
+    if not _LOCAL.plain_looks and runtime_connection_served_at(probe.db_path) is None:
         try:
             return enter(_user_repo(probe.root, writable=False)._runtime_connection(
                 deadline=probe.deadline, readonly_shm=may_keep_shm_readonly()))
@@ -614,6 +625,21 @@ def readonly_probe_scope(
     finally:
         _LOCAL.readonly_probes.pop(db_key, None)
         stack.close()
+
+
+# LLM: 这个人正被服务时借他停放着的连接，不为一眼另开一次库；没有人在用他时只读打开、看完就关。从不建库，也不延长他的闲置期限。
+# 函数用途: 看一眼某个库在同一时刻的样子；库还没有时给 None。
+@contextmanager
+def readonly_snapshot(
+    root: Path, *, scope: KeptScope = "user", deadline: float | None = None,
+) -> Iterator[sqlite3.Connection | None]:
+    from ..runtime_db.schema import one_read_snapshot
+
+    with readonly_probe_scope(root, scope=scope, deadline=deadline) as look, ExitStack() as snapshot:
+        conn = look()
+        if conn is not None:
+            snapshot.enter_context(one_read_snapshot(conn))
+        yield conn
 
 
 def current_readonly_probe_connection(
@@ -707,6 +733,23 @@ def _look_met_an_opening(exc: ProjectionReadUnavailableError | sqlite3.Operation
     transient = (exc.retryable if isinstance(exc, ProjectionReadUnavailableError)
                  else classify_sqlite_operational_error(exc) == "bounded_backoff")
     return transient and _WRITABLE_PROCESS
+
+
+# LLM: 没人在用的库是当成不会变的文件来读的；看的中途有人写完并关库，这一遍读到的全部作废，到最后才知道。
+#   会写库的进程就改用平常的连接从头再看一遍，它看得见刚写进去的，也不会再作废。所以 question 只能是只读的活，它可能被做两遍。
+# 函数用途: 做一件只读的活；中途撞上别人开库、关库，换平常的连接重做一遍。
+def look(question: Callable[[], _Answer]) -> _Answer:
+    try:
+        return question()
+    except (ProjectionReadUnavailableError, sqlite3.OperationalError) as exc:
+        # keep: 正好有人在开或关这个库，下面换平常的连接重做
+        if _LOCAL.plain_looks or not _look_met_an_opening(exc):
+            raise
+    _LOCAL.plain_looks = True
+    try:
+        return question()
+    finally:
+        _LOCAL.plain_looks = False
 
 
 def peek(root: Path, question: Callable[[sqlite3.Connection], _Answer], *, scope: KeptScope = "user") -> _Answer:

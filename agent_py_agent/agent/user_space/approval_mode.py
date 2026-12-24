@@ -118,7 +118,7 @@ def take_damaged_tool_policy_copy(home: object) -> str:
     """换过审批文件、还没告诉本人时，返回另存的文件名并记为已告诉。"""
     from .group_authorization_context import group_policy_write_lock
 
-    if "damaged_copy" not in read_owner_tool_policy(home):
+    if "damaged_copy" not in read_owner_tool_policy(home, once_per_step=True):
         return ""
     with group_policy_write_lock(home):
         data = read_owner_tool_policy(home)

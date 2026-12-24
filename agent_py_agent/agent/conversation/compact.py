@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 from ..backends.request_content import compact_source_supported
+from ..common import step_looks
 from ..common.cache_freshness import cache_entry_trustworthy
 from ..common.cancellation import ToolCancelled
 from ..common.continuation import finish_immediate_steps
@@ -3136,8 +3137,14 @@ def _load_cache_thread_stamp(thread) -> tuple:
 
 # 函数用途: 一个文件夹和它下面几样东西的戳；文件夹还没有，里面的就不用再一个个看。
 def _folder_stamps(folder: Path, *names: str) -> tuple:
-    own = _path_stamp(folder)
+    own = _stamp_if_there(folder)
     return own, *(None if own is None else _path_stamp(folder / name) for name in names)
+
+
+# LLM: 压缩一建出这些东西就会换掉会话记录里的代次，下面的戳跟着换；这一步里晚看见它们，最多多加载一次。
+# 函数用途: 同 _path_stamp；没有的名字由所在文件夹这一步里那一眼回答，不单独问。
+def _stamp_if_there(path: Path):
+    return None if step_looks.kind(path) is None else _path_stamp(path)
 
 
 # LLM: 目录戳覆盖“删除/新增文件”（目录 mtime 随之变化）；文件戳覆盖原地改写。冷归档段与内容寻址节点只增不改，删除
@@ -3154,9 +3161,9 @@ def _load_cache_freshness(agent, store, thread, scope, root: Path, path: Path) -
     archive, evidence = path.parent / "archive" / tid, root / "evidence" / tid
     transcript_static = (revision[0], *_folder_stamps(archive, "index"))
     compact_static = (
-        _path_stamp(root / "conversations" / f"{tid}.jsonl"),
-        _path_stamp(root / "conversations" / f"{tid}.meta.json"),
-        _path_stamp(root / "archive" / tid),
+        _stamp_if_there(root / "conversations" / f"{tid}.jsonl"),
+        _stamp_if_there(root / "conversations" / f"{tid}.meta.json"),
+        _stamp_if_there(root / "archive" / tid),
         *_folder_stamps(evidence, "indexes", "timeline"),
     )
     segments = segment_identity(root)

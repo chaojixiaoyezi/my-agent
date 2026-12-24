@@ -765,7 +765,7 @@ def _transcript_there(path: Path, thread_id: str) -> bool:
         hot = path.lstat()
     except FileNotFoundError:  # absent: 新会话还没有正文文件，按没有正文处理
         hot = None
-    if hot is not None and not stat.S_ISREG(hot.st_mode) or path.with_suffix(".manifest.json").is_symlink():
+    if hot is not None and not stat.S_ISREG(hot.st_mode) or step_looks.kind(path.with_suffix(".manifest.json")) == stat.S_IFLNK:
         raise DataCorruptionError(f"conversation transcript backing path is invalid: {thread_id}")
     return hot is not None
 

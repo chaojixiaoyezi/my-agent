@@ -20,6 +20,7 @@ from itertools import islice
 from pathlib import Path
 from weakref import WeakValueDictionary
 
+from ..common import step_looks
 from ..common.cache_freshness import CACHE_TRUST_AGE_SECONDS, cache_entry_trustworthy
 from ..common.nofollow_fs import NoFollowPathError, read_bytes_beneath
 from ..common.step_looks import step_real_path
@@ -1369,8 +1370,10 @@ def _error(root: SkillRoot, path: Path, code: str, message: str) -> SkillLoadErr
 
 def _dir_anchor_tag(raw_path: str) -> str:
     try:
-        info = os.lstat(raw_path)
+        info = step_looks.entry(raw_path)
     except OSError:
+        return "missing"
+    if info is None:
         return "missing"
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
         return "non_dir"
@@ -1382,12 +1385,13 @@ def _subpath_entry_kind(target: Path, stat_memo: dict[Path, str]) -> str:
     if cached is not None:
         return cached
     try:
-        mode = target.lstat().st_mode
-    except OSError as exc:
-        kind = "enoent" if exc.errno == errno.ENOENT else "other"
-        stat_memo[target] = kind
-        return kind
-    if stat.S_ISLNK(mode):
+        mode = step_looks.kind(target)
+    except OSError:  # absent: 看不了的那一级由完整的解析给出准确的报错
+        stat_memo[target] = "other"
+        return "other"
+    if mode is None:
+        kind = "enoent"
+    elif stat.S_ISLNK(mode):
         kind = "symlink"
     elif stat.S_ISDIR(mode):
         kind = "dir"

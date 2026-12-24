@@ -321,6 +321,8 @@ def subagent_root_creation_guard(workspace: str | Path, root_id: str, *, blockin
 
 
 def _root_sidecars_present(path: Path) -> bool:
+    if not os.path.lexists(path.parent):
+        return False  # 这个项目还没有业务根派生过子代理
     return _guard_stamp(path) is not None or _guard_stamp(path.with_suffix(".lock")) is not None
 
 

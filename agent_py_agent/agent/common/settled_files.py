@@ -24,6 +24,8 @@ _SETTLED_ENTRIES_COUNT = 16384
 _SETTLED = ShardedByteBudgetCache("settled_files", max_entries=_SETTLED_ENTRIES_COUNT, max_bytes=_SETTLED_TOTAL_BYTES)
 # measured: 单条文件签名的内存占用估算；一个文件的签名是五个整数的元组，sys.getsizeof 合计约 200 字节
 _SIGNATURE_SIZE_BYTES = 200
+# measured: 12-24 逐条账单里一句话单独问到的名字，最多的一个文件夹是 11 个；每句话一个的记录名会一直多出来，记满就从头记
+_KNOWN_KINDS_COUNT = 64
 
 _Answer = TypeVar("_Answer")
 
@@ -90,7 +92,44 @@ def settled_names(directory: str | os.PathLike[str]) -> tuple[str, ...]:
     return names
 
 
+# 函数用途: 一个名字现在是什么：stat.S_IFMT 的类型位，没有是 None。
+def kind_now(name: str) -> int | None:
+    try:
+        return stat.S_IFMT(os.lstat(name).st_mode)
+    except (FileNotFoundError, NotADirectoryError):  # absent: “没有”本身就是这一眼的结论
+        return None
+
+
+# LLM: 名字的增、删、改名、替换都会动所在文件夹自己的时间：文件夹和上次一模一样、那时又已经放稳，底下这个名字就还是那样东西。
+#   只管“有没有、是哪一种”；就地改内容、改权限都不动文件夹，要这些的人照旧自己看文件。
+# 函数用途: 文件夹底下一个名字是什么，文件夹没变过就不再单独问它；seen 是刚看到的文件夹和不晚于看它的时刻。
+def settled_kind(folder: str, leaf: str, seen: tuple[os.stat_result, int],
+                 look: Callable[[str], int | None] = kind_now) -> int | None:
+    signature, key = cache_stat_signature(seen[0]), f"{folder}\0kinds"
+    kept = _SETTLED.get(key)
+    known = kept[1] if kept is not None and kept[0] == signature else {}
+    if leaf in known:
+        return known[leaf]
+    found = look(os.path.join(folder, leaf))
+    if _was_settled(signature, seen[1]):
+        known = {**(known if len(known) < _KNOWN_KINDS_COUNT else {}), leaf: found}
+        _SETTLED.put(key, (signature, known), len(key) + _SIGNATURE_SIZE_BYTES + 2 * sum(map(len, known)))
+    return found
+
+
 # 函数用途: 一个文件此刻的代次；没有这个文件是 None。
+# 函数用途: 现在看一眼文件夹，回答它自己和底下几个固定名字各是什么；文件夹没变过就不再一个一个问。
+def kinds_now(folder: str | os.PathLike[str], leaves: Sequence[str]) -> tuple[int | None, tuple[int | None, ...]]:
+    name, looked_at = os.fspath(folder), time.time_ns()
+    try:
+        info = os.lstat(name)
+    except (FileNotFoundError, NotADirectoryError):  # absent: 文件夹都没有，底下的名字也就都没有
+        return None, (None,) * len(leaves)
+    if not stat.S_ISDIR(info.st_mode):
+        return stat.S_IFMT(info.st_mode), tuple(kind_now(os.path.join(name, leaf)) for leaf in leaves)
+    return stat.S_IFDIR, tuple(settled_kind(name, leaf, (info, looked_at)) for leaf in leaves)
+
+
 def _signature_or_none(name: str) -> tuple[int, ...] | None:
     try:
         info = os.lstat(name)

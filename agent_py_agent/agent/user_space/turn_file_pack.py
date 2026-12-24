@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
+from ..common import step_looks
 from ..common.bounded_read import read_at_most
 from ..common.json_io import locked_json_path, terminal_json_path
 from ..common.nofollow_fs import open_directory_beneath
@@ -178,6 +179,12 @@ def read_packed_turn_file(path: str | Path) -> TurnFile | None:
     return read_packed_turn_files((path,)).get(Path(path))
 
 
+# LLM: 绝大多数人没有打包过；同一步里几处都来问，只看一眼。打包一页的人自己收尾时忘掉（见 step_looks.forget_all 的调用）。
+# 函数用途: 这个人有没有某个流的月段文件夹。
+def has_packed_stream(root: Path, stream: str) -> bool:
+    return step_looks.kind(root / _SEGMENT_ROOT / "segments" / stream) in (stat.S_IFDIR, stat.S_IFLNK)
+
+
 def read_packed_turn_files(paths) -> dict[Path, TurnFile]:
     """同户同流的几个路径只开一次 owner_state；已在 runtime.db 的行直接返回，老月段照旧可读。"""
     groups: dict[tuple[str, Path], list[tuple[Path, str]]] = {}
@@ -188,7 +195,7 @@ def read_packed_turn_files(paths) -> dict[Path, TurnFile]:
             found[path] = kept_hit
             continue
         located = _locate(path)
-        if (located is not None and os.path.isdir(located[1] / _SEGMENT_ROOT / "segments" / located[0])
+        if (located is not None and has_packed_stream(located[1], located[0])
                 and path.parent.is_dir()):
             groups.setdefault(located[:2], []).append((path, located[2]))
     for (stream, root), items in groups.items():
@@ -689,6 +696,7 @@ def _write_page(root, page):
                     page.keep("lock_busy", count=False)
                     continue
                 counts["locks"] += 1
+    step_looks.forget_all()  # 月段文件夹可能就是这一页建的
     return counts
 
 

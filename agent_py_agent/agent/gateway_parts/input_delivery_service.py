@@ -2081,6 +2081,8 @@ def _write_active_turn_ref(paths: GatewayPaths, receipt: GatewayInputReceipt) ->
 # 函数用途: 返回精确回合的可读请求ID，并保留坏引用的补交欠账。
 # LLM: 原by_turn只是查找投影；坏行计原errors，不能因为漏读输入就宣布结算追平，不新建索引权威。
 def _turn_input_request_ids(paths: GatewayPaths, target_turn_id: str, summary: dict[str, int]) -> tuple[str, ...]:
+    if not os.path.lexists(paths.root / "input_receipts" / "by_turn"):
+        return ()  # 从没有人往进行中的回合里补过话，不必逐级打开
     with turn_ref_birth(paths, blocking=True):
         turn_id = str(target_turn_id or "").strip()
         if not turn_id:

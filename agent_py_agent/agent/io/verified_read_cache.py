@@ -17,7 +17,6 @@ from pathlib import Path
 from ..common import step_looks
 from ..common.cache_freshness import cache_entry_trustworthy
 from ..common.nofollow_fs import directory_real_path as _directory_real_path
-from ..path_access_policy import is_real_path
 
 _STAT_BY_DIR_FD = os.stat in os.supports_dir_fd
 
@@ -196,7 +195,7 @@ def resolve_directory_cached(path: Path | str) -> Path:
 
 
 def _resolve_directory(raw: Path) -> Path:
-    if is_real_path(raw):
+    if step_looks.step_is_real(raw):
         return raw
     key = str(raw)
     with _LOCK:

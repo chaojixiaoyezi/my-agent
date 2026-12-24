@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import threading
 import time
 from collections.abc import Callable, Hashable
@@ -16,8 +17,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import TypeVar
 
-from ..path_access_policy import real_path
-from .settled_files import settled_bytes, settled_private_bytes
+from ..path_access_policy import is_real_path, real_path
+from .settled_files import kind_now, settled_bytes, settled_kind, settled_private_bytes
 
 _Answer = TypeVar("_Answer")
 
@@ -97,6 +98,40 @@ def entry(path: str | os.PathLike[str]) -> os.stat_result | None:
     return once(("entry", name), look)
 
 
+# LLM: 一句话要问几十个固定的名字有没有，多半一直没有。同一步里它们的文件夹只看一眼，文件夹没变过就都不必再问。
+#   本线程在这一步里自己建出来、又没走公用写入函数的名字，用 forget_file 忘掉才看得见。
+# 函数用途: 这个名字是什么：stat.S_IFMT 的类型位（不跟链接走），没有是 None。
+def kind(path: str | os.PathLike[str]) -> int | None:
+    name = os.fspath(path)
+    folder, leaf = os.path.split(name)
+    if not folder or leaf in ("", ".", ".."):
+        return kind_now(name)
+    info = _folder_entry(folder)
+    if info is None:
+        return None
+    if not stat.S_ISDIR(info.st_mode):
+        return kind_now(name)
+    return settled_kind(folder, leaf, (info, time.time_ns() - looked_ago_ns()))
+
+
+# 函数用途: 文件夹那一眼；上一级这一步里已经看过、它底下没有这个文件夹，就不用再看。
+def _folder_entry(folder: str) -> os.stat_result | None:
+    above, leaf = os.path.split(folder)
+    looks = _STEP.looks
+    if looks is None or ("entry", folder) in looks or ("entry", above) not in looks:
+        return entry(folder)
+    info = looks[("entry", above)]
+    if info is None or (stat.S_ISDIR(info.st_mode)
+                        and settled_kind(above, leaf, (info, time.time_ns() - looked_ago_ns()), _kind_by_entry) is None):
+        return None
+    return entry(folder)
+
+
+def _kind_by_entry(name: str) -> int | None:
+    info = entry(name)
+    return None if info is None else stat.S_IFMT(info.st_mode)
+
+
 # LLM: 只记“没有”：一条记录可能在几个地方，都找过了才算没有，同一步里不再找。找得到的每次都现读，别人刚改的状态看得见。
 #   自己写了它、或者拿到它的锁要改，用 forget_file(path) 忘掉。
 # 函数用途: 读一条常常不存在的记录；missing 判断这次的回答是不是“没有”。
@@ -137,13 +172,19 @@ def private_file(root: str | os.PathLike[str], parts: tuple[str, ...], *, max_by
     return content
 
 
+# LLM: 所在的文件夹可能也是这次才建的：原来没有的、没看过的那几级一起忘掉，到原来就有的那一级为止，再上面的没有变。
 # 函数用途: 本线程刚改了这个文件，这一步里再读要读新的；它自己和所在文件夹的元数据也跟着变了。
 def forget_file(path: str | os.PathLike[str]) -> None:
     name = os.fspath(path)
     forget(name)
-    for kind in ("private", "entry", "missing"):
-        forget((kind, name))
-    forget(("entry", os.path.dirname(name)))
+    for look in ("private", "entry", "missing"):
+        forget((look, name))
+    looks = _STEP.looks
+    while looks:
+        folder = os.path.dirname(name)
+        if folder == name or looks.pop(("entry", folder), None) is not None:
+            return
+        name = folder
 
 
 class StepFile:
@@ -166,19 +207,56 @@ class StepFile:
 # 函数用途: 同一步里反复问一个路径的规范位置，只问系统一次；结果和报错都与 Path.resolve 相同。
 def step_real_path(path: str | os.PathLike[str], *, strict: bool = False) -> Path:
     target = Path(path)
-    return once(("real", os.fspath(target), strict),
-                lambda: target if not strict and _missing_below_a_real_folder(target) else real_path(target, strict=strict))
+    return once(("real", os.fspath(target), strict), lambda: _look_up_real_path(target, strict))
 
 
-# LLM: 上面某一级在这一步里已经证明就在规范位置，它下面的第一级又还没有，那底下就不可能有链接：不必再从最末一级往上逐级打开。
-# 函数用途: 只问一次系统，就知道一个还不存在的路径是不是已经规范；答不了是 False，由完整的查法给答案。
-def _missing_below_a_real_folder(target: Path) -> bool:
+def _look_up_real_path(target: Path, strict: bool) -> Path:
+    if _no_link_below_a_real_folder(target, strict):
+        return target
+    found = real_path(target, strict=strict)
+    if os.fspath(found) == os.fspath(target):
+        _note_real(target)
+    return found
+
+
+# 函数用途: 整条路上没有链接，它上面的每一级也就都在规范位置；记下来给这一步里后面的路径用。
+def _note_real(target: Path) -> None:
+    if _STEP.looks is not None:
+        for folder in target.parents:
+            _STEP.looks.setdefault(("real", os.fspath(folder), False), folder)
+
+
+# 函数用途: 这个路径本身是不是就在规范位置（整条路上没有链接）；先靠各级文件夹那一眼，答不了才打开它证明。
+def step_is_real(target: Path) -> bool:
+    if _no_link_below_a_real_folder(target, False):
+        return True
+    if not is_real_path(target):
+        return False
+    _note_real(target)
+    return True
+
+
+# LLM: 上面某一级在这一步里已经证明就在规范位置，从它往下每一级都不是链接，整条路就是规范的；某一级还没有，底下也就不可能有链接。
+#   Windows 会把已有的名字改成磁盘上的大小写，那里只认“还没有”。
+# 函数用途: 靠各级文件夹那一眼判断一个路径是不是已经规范；答不了是 False，由完整的查法给答案或报错。
+def _no_link_below_a_real_folder(target: Path, strict: bool) -> bool:
     looks = _STEP.looks
     if not looks or not target.is_absolute() or ".." in target.parts:
         return False
-    first = target
+    below = [target]
     for folder in target.parents:
         if looks.get(("real", os.fspath(folder), False)) == folder:
-            return not os.path.lexists(first)
-        first = folder
-    return False
+            break
+        below.append(folder)
+    else:
+        return False
+    for level in reversed(below):
+        try:
+            found = kind(level)
+        except OSError:  # absent: 看不了的那一级由完整的查法给出准确的报错
+            return False
+        if found is None:
+            return not strict
+        if stat.S_ISLNK(found) or os.name == "nt":
+            return False
+    return True

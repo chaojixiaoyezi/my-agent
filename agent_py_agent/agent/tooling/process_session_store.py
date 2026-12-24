@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
+from ..common import step_looks
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
 from ..common.cancellation import raise_if_cancelled
 from ..common.directory_lock import locked_private_directory
@@ -208,12 +209,8 @@ _ProcessFileEntries = dict[str, tuple[tuple[int, ...], _CachedProcessRecord]]
 
 
 def process_root_has_sessions(root: Path) -> bool:
-    """仅在本次核对确认记录目录不存在时跳过；其他情况交给权威查询。"""
-    try:
-        root.lstat()
-    except FileNotFoundError:  # absent: 此次读取时还没有后台会话目录
-        return False
-    return True
+    """仅在这一步里看到记录目录不存在时跳过；其他情况交给权威查询。自己刚写的会话记录会让这一眼作废。"""
+    return step_looks.kind(root) is not None
 
 
 # LLM: 逐文件投影通常只存指纹和未结清正文；完整历史扫描暂停期间，原表暂存已核验的历史正文供续扫。

@@ -2195,7 +2195,8 @@ def _prepare_http_gateway_input(server, scope, payload):
     if server.agent is not None and admin_private_host_paths(
             server.agent.config, server.agent.home_paths.root, prepared):
         prepared = {**prepared, "metadata": {**prepared["metadata"], "host_path_display": "full"}}
-    snapshot = capture_gateway_input_context(server.agent, replace(scope, resolved_owner=frozen_request_owner(prepared)))
+    owned_scope = replace(scope, resolved_owner=frozen_request_owner(prepared))
+    snapshot = kept_files.look(lambda: capture_gateway_input_context(server.agent, owned_scope))
     if snapshot is not None:
         prepared[IM_DISPATCH_KEY] = snapshot
     return prepared
@@ -2740,10 +2741,10 @@ def _build_notice_page(agent, paths, scope, read_options, owner, version, *, pub
             binding_fact = publication.current()
             if binding_fact is None or binding_fact.version != version:
                 raise PermissionError("notice owner binding changed")
-        page = read_gateway_client_notices(
+        page = kept_files.look(lambda: read_gateway_client_notices(
             agent, paths=paths, scope=fast_replace(scope, resolved_owner=owner), **read_options,
             notice_watch=capture,
-        )
+        ))
         if binding is not None:
             store, thread_id = binding
             thread = _resolve_gateway_notice_thread(store, scope)
@@ -3393,10 +3394,14 @@ def _gateway_notice_failure_kind(error, default="corrupt_or_unknown"):
         values = [error.get("error_code"), error.get("reason_code")]
         number = error.get("errno")
         permission = error.get("error") == "PermissionError"
+        if error.get("category") == "runtime_busy":
+            return "projection_transient"
     else:
         values = [getattr(error, "error_code", None), getattr(error, "reason_code", None)]
         number = error.errno if isinstance(error, OSError) else None
         permission = isinstance(error, PermissionError)
+        if isinstance(error, ProjectionReadUnavailableError) and error.retryable:
+            return "projection_transient"
     if "OWNER_MISMATCH" in values:
         return "owner_mismatch"
     if permission or "PERMISSION_DENIED" in values or (type(number) is int and number in {errno.EACCES, errno.EPERM}):
@@ -3414,12 +3419,15 @@ def _user_readonly_probe(store: object):
 
 
 def _resolve_gateway_notice_thread(store: object, scope: GatewayControlScope) -> object | None:
-    with _user_readonly_probe(store):
-        thread, load_error = store.threads.resolve_report(
-            channel=str(scope.channel or "").strip(),
-            channel_conversation_id=str(scope.conversation_id or "").strip(),
-            channel_user_id=str(scope.user_id or "").strip(),
-        )
+    def ask():
+        with _user_readonly_probe(store):
+            return store.threads.resolve_report(
+                channel=str(scope.channel or "").strip(),
+                channel_conversation_id=str(scope.conversation_id or "").strip(),
+                channel_user_id=str(scope.user_id or "").strip(),
+            )
+
+    thread, load_error = kept_files.look(ask)
     if load_error is not None:
         error = LookupError("thread index unavailable")
         error.failure_kind = _gateway_notice_failure_kind(load_error, "binding_invalid")
@@ -3669,7 +3677,7 @@ def _read_cold_owner_notice_projection(
     if resolve_failed:
         payload["ok"] = False
         payload["snapshot_ok"] = False
-        payload["binding_state"] = "invalid"
+        payload["binding_state"] = _unproven_binding_state(resolve_failure_kind)
         payload["failure_kind"] = resolve_failure_kind
         payload["error"] = "thread resolve failed"
         return payload
@@ -3719,6 +3727,12 @@ def _gateway_notice_cursor_reset(store, thread_id, cursor_thread_id, after):
     }
 
 
+# LLM: 正好撞上别人写库而没读成，说明不了绑定对不对；报成 invalid 的话，窗口会停掉后台进程的显示并弹出范围未确认的提示。
+# 函数用途: 没能核对会话绑定时，回包里的绑定状态写哪一种。
+def _unproven_binding_state(failure_kind: str | None) -> str:
+    return "unavailable" if failure_kind == "projection_transient" else "invalid"
+
+
 # LLM: 空或失败快照共享稳定传输形状，客户端无需猜测缺失审批及活动字段；空投影回显进程游标，不声明新流或创建任务状态。
 # 函数用途: 构造无线程或失败快照，保留独立机器原因，未知旧错误不得假装是正常空绑定。
 def _empty_gateway_notice_response(
@@ -3732,6 +3746,8 @@ def _empty_gateway_notice_response(
     binding_state: str | None = None,
     failure_kind: str | None = None,
 ) -> dict[str, object]:
+    if binding_state == "invalid":
+        binding_state = _unproven_binding_state(failure_kind)
     payload: dict[str, object] = {
         "ok": bool(ok),
         "snapshot_ok": bool(ok),

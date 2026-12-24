@@ -1602,6 +1602,21 @@ _JOINED_SERIAL = itertools.count(1)
 # LLM: 同一线程对同一个库只能有一笔写事务，另开连接去写就是自己等自己。读直接用外层那条连接，看得到外层还没提交的改动；
 #   写先立一个保存点，commit 只释放保存点，rollback 只撤到保存点，真正的提交与落盘等级归最外层。
 # 类用途: 本线程已在这个库里开着写事务时，再借到的连接。
+# LLM: 写门会把 BEGIN 换成拿写锁；读快照直接在原连接上开，不等写的人，也不挡他们。已经在事务里的照原样用，不替外层收尾。
+# 函数用途: 让几条查询看到同一时刻的库。
+@contextmanager
+def one_read_snapshot(conn: sqlite3.Connection | RuntimeWriteFence) -> Iterator[None]:
+    native = conn._connection if isinstance(conn, RuntimeWriteFence) else conn
+    if native.in_transaction:
+        yield
+        return
+    native.execute("BEGIN")
+    try:
+        yield
+    finally:
+        native.rollback()
+
+
 class JoinedRuntimeTransaction(RuntimeWriteFence):
     def __init__(self, outer):
         super().__init__(outer._connection)
@@ -2003,15 +2018,8 @@ class RuntimeSchemaMixin:
         with connection as conn:
             if isinstance(conn, JoinedRuntimeTransaction):
                 conn.begin_outer()
-            if conn.in_transaction:
+            with one_read_snapshot(conn):
                 yield conn
-                return
-            native = conn._connection if isinstance(conn, RuntimeWriteFence) else conn
-            native.execute("BEGIN")
-            try:
-                yield conn
-            finally:
-                native.rollback()
 
     # 函数用途: 返回本线程正在这个库上开着的写事务连接；只读借用不并入，仍读已提交的内容。
     def _open_thread_transaction(self) -> RuntimeWriteFence | None:

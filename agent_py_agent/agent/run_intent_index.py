@@ -6,6 +6,7 @@ import os
 import sqlite3
 from pathlib import Path
 
+from .common import step_looks
 from .common.bounded_read import read_at_most
 from .common.json_io import locked_json_path, write_private_text_file_atomic_unlocked
 from .common.nofollow_fs import open_readonly_file_beneath
@@ -82,7 +83,7 @@ def _read_disk_locator(facts_dir: Path, *, limit: int):
 
 def _adopt_locator(owner_root: Path, path: Path, limit: int, *, for_write: bool) -> bool:
     name = _LOCATOR_MARKER_FAMILY.name
-    found = os.path.lexists(path)
+    found = step_looks.kind(path) is not None
     if found:
         kept_files.look_again(owner_root, name)
 

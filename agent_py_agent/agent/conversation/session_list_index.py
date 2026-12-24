@@ -784,8 +784,11 @@ class SessionListIndex:
             return "sessiontasklist"
         return None
 
+    # LLM: 多数人从来没有旧小库，而这个问题每句话要问好几遍：名字增减都会动文件夹的时间，文件夹没变过就还是上次的回答。
+    # 函数用途: 旧版的列表小库（连同它的伴生文件）还在不在原处。
     def _has_older_list(self) -> bool:
-        return any(os.path.lexists(f"{self.path}{ext}") for ext in _RT_LEGACY_SIDECAR_EXTS)
+        return settled_answer(f"older-list:{self.path}", [self.path.parent], lambda: any(
+            os.path.lexists(f"{self.path}{ext}") for ext in _RT_LEGACY_SIDECAR_EXTS))
 
     def _rt_active(self, *, write: bool = False, wait_ms: int | None = None) -> bool:
         t = self._rt_info
@@ -3042,12 +3045,9 @@ class SessionListIndex:
             t = self._rt_info
             assert t is not None
             try:
-                with readonly_sqlite_connection(
-                    kept_files.db_path_for_root(t.owner_root, "user"), blocking=False,
-                    deadline=deadline, stable_wal_snapshot=True, require_private_directory=False,
-                ) as conn:
-                    conn.row_factory = sqlite3.Row
-                    conn.execute("BEGIN")
+                with kept_files.readonly_snapshot(t.owner_root, deadline=deadline) as conn:
+                    if conn is None:
+                        return pages
                     source = self._rt_kept_dir_stamp(conn)
                     head = self._published_head(conn, runtime=True)
                     if head is None:

@@ -171,8 +171,11 @@ def read_gateway_client_history_from_store(
 ) -> GatewayClientHistoryResult:
     ref = resolve_kept_path(store.storage.bindings_path)
     # 只看历史不建库：没说过话的人不会因为被看了一眼就多出一个数据库。
-    with nullcontext() if ref is None else kept_files.readonly_probe_scope(ref.root, scope="user"):
-        return _client_history_page(store, scope, max_turns, before_message_cursor)
+    def page():
+        with nullcontext() if ref is None else kept_files.readonly_probe_scope(ref.root, scope="user"):
+            return _client_history_page(store, scope, max_turns, before_message_cursor)
+
+    return kept_files.look(page)
 
 
 # 函数用途: 从会话库取一页历史；读不出时带着明确的原因返回。

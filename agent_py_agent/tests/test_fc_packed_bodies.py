@@ -150,14 +150,16 @@ def test_only_known_places_read_stored_bodies_directly():
         "agent/memory_store/retention_scan.py", "agent/observability/message_stage_timeline.py",
         "agent/user_space/context_bundle.py", "agent/user_space/kept_files.py",
     }
+    own_table = {"agent/observability/waiting_rounds.py"}  # 查的是自己的等候表，放进去和取出来都在那个文件里
     query = re.compile(r"SELECT\b[^;]{0,400}?\bbody\b[^;]{0,400}?\bkept_files\b", re.S)
     found = {
         path.relative_to(_SOURCE).as_posix()
         for folder in ("agent", "cli") for path in (_SOURCE / folder).rglob("*.py")
         if query.search(path.read_text(encoding="utf-8"))
     }
-    assert found == plain_only | unpacks
+    assert found == plain_only | unpacks | own_table
     assert all(".plain(" in (_SOURCE / name).read_text(encoding="utf-8") for name in unpacks)
+    assert all("unpack(" in (_SOURCE / name).read_text(encoding="utf-8") for name in own_table)
 
 
 def test_no_product_code_switches_writing_off_for_the_whole_process():

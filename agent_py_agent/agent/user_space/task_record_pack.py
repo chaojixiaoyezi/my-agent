@@ -26,6 +26,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..common import step_looks
 from ..common.json_io import (
     locked_json_path,
     terminal_json_path,
@@ -51,6 +52,7 @@ from .turn_file_pack import (
     _read_leaf,
     _revision,
     _sorted_names,  # noqa: F401 发现不再全列目录；保留此名，供观察“每页列了多少名字”的审查测试替换
+    has_packed_stream,
     parse_revision,
 )
 
@@ -94,7 +96,7 @@ def read_packed_task_files(paths) -> dict[Path, TurnFile]:
     groups: dict[tuple[str, Path], list[tuple[Path, str]]] = {}
     for path in map(Path, paths):
         located = _locate(path)
-        if located is not None and os.path.isdir(located[1] / _SEGMENT_ROOT / "segments" / located[0]):
+        if located is not None and has_packed_stream(located[1], located[0]):
             groups.setdefault(located[:2], []).append((path, located[2]))
     found: dict[Path, TurnFile] = {}
     for (stream, root), items in groups.items():
@@ -441,6 +443,7 @@ def _write_page(root, page, borrow):
                     counts["locks_kept"] += 1
                     continue
                 counts["locks"] += 1
+    step_looks.forget_all()  # 月段文件夹可能就是这一页建的
     return counts
 
 
