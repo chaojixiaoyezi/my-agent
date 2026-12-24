@@ -243,9 +243,16 @@ def test_archive_only_http_reads_are_pure_until_owner_maintenance(tmp_path, inde
 
     from agent_py_agent.agent.user_space import kept_files
 
-    with _running_http(paths) as port:
-        kept_files.enable_gateway_on_startup(paths.root)
+    def _settle_gateway_db():
         kept_files.close_connections(paths.root)
+        db_path = paths.root / 'gateway_state.sqlite3'
+        if db_path.is_file():
+            with closing(sqlite3.connect(db_path)) as conn:
+                conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+
+    kept_files.enable_gateway_on_startup(paths.root)
+    _settle_gateway_db()
+    with _running_http(paths) as port:
         before = _tree(paths.root)
         for _ in range(2):
             status, pending = _get_json(port, '/result/request-a', user='admin')
@@ -276,7 +283,7 @@ def test_archive_only_http_reads_are_pure_until_owner_maintenance(tmp_path, inde
             pytest.fail('维护未恢复已提交的终态回执定位')
         assert index.is_file() and not paths.terminal.exists()
         assert _cold_bytes(paths) == cold
-        kept_files.close_connections(paths.root)
+        _settle_gateway_db()
         after = _tree(paths.root)
         status, terminal = _get_json(port, '/result/request-a', user='alice')
         assert status == 200 and terminal['status'] == 'done' and terminal['ok']
