@@ -777,6 +777,11 @@ def has_legacy_archive(root: Path) -> bool:
     return exists_now
 
 
+def note_legacy_archive(root: Path) -> None:
+    """新发布 archive 归档段后清除该根的无旧档负缓存，确保后续冷段读取立即可见。"""
+    _NO_LEGACY_ARCHIVE_ROOTS.discard(_root_cache_key(root, "gateway"))
+
+
 def _ensure_family_active(root: Path, family: KeptFileFamily) -> bool:
     """确保指定类可用：已打标则每进程至多巡检一次回退遗留旧文件；未打标仅在会写的进程中当场切换。"""
     probe = _in_readonly_probe(root, family.scope)

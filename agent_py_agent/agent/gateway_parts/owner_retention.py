@@ -2252,6 +2252,9 @@ def _publish_receipt_segment(paths, bundles, source_proof=None, *, partition_tim
     finally:
         if connection is not None:
             connection.close()
+    from ..user_space import kept_files
+
+    kept_files.note_legacy_archive(paths.root)
     # 只保留最后一份固定位置的发表意图。manifest 前移后旧意图自然失效，下次发表原子替换。
     return _receipt_archive_generation(paths), segment, _snapshot_generation(published), index_rows
 
