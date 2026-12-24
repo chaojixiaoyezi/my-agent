@@ -462,7 +462,18 @@ def _open_readonly_probe_conn(probe: _ReadonlyProbeState) -> sqlite3.Connection 
     probe.db_identity = (int(info.st_dev), int(info.st_ino))
     try:
         if probe.scope == "gateway":
-            probe.conn = probe.stack.enter_context(_borrow_gateway_connection(probe.db_path, initialize=False))
+            from ..io.readonly_sqlite import readonly_sqlite_connection
+
+            probe.conn = probe.stack.enter_context(
+                readonly_sqlite_connection(
+                    probe.db_path,
+                    blocking=False,
+                    deadline=probe.deadline,
+                    timeout=_GATEWAY_SQLITE_TIMEOUT_SECONDS,
+                    require_private_directory=False,
+                    stable_wal_snapshot=True,
+                )
+            )
         else:
             repo = _user_repo(probe.root, writable=False)
             probe.conn = probe.stack.enter_context(repo._runtime_connection(deadline=probe.deadline))
@@ -579,6 +590,8 @@ def _borrow_read_connection(
         yield conn
         return
     if scope == "gateway":
+        if not os.path.lexists(db_path):
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(db_path))
         with _borrow_gateway_connection(db_path, initialize=False) as conn:
             yield conn
         return

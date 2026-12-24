@@ -30,6 +30,7 @@ from ..subagents.services.agent_run_state import canonical_state_path_from_paylo
 from ..subagents.services.persistence.service import SubAgentPersistenceService, task_from_payload
 from ..tooling.process_session_cleanup import ProcessSessionCleanupError, stop_process_session
 from ..tooling.process_session_store import ProcessSessionStore, process_session_store_root
+from ..user_space import kept_files
 from ..user_space.home_layout import home_paths
 from ..user_space.owner_resolver import home_paths_with_owner
 from ..user_space.runtime_paths import runtime_paths_for_agent
@@ -148,24 +149,25 @@ def _project(task, profiles=None, *, agent=None):
 def list_subagents(context, payload, *, agent=None, store=None):
     if not payload.get("thread_id"):
         raise HostAPIError("INVALID_SCHEMA")
-    profiles = _owner_model_profiles(context)
-    rows = []
-    for reader in _readers(context, agent, payload=payload, store=store):
-        # 冷/热查询都只消费现存索引；读者不能顺带回填 pending 或启动后台维护。
-        current = SubAgentPersistenceService(reader, read_only=True)
-        statuses = () if payload.get("include_finished", True) else tuple(
-            status.value for status in TaskStatus if status.value not in SUBAGENT_TERMINAL_STATUSES)
-        report = current.list_current_runs_report(thread_id=payload["thread_id"], statuses=statuses)
-        if report.load_errors:
-            raise HostAPIError("STORE_UNAVAILABLE", 503)
-        for task in report.runs:
-            try:
-                _check(context, task, payload)
-            except HostAPIError:
-                continue
-            if payload.get("include_finished", True) or task.status not in SUBAGENT_TERMINAL_STATUSES:
-                rows.append(_project(task, profiles, agent=agent))
-    return {"items": rows}
+    with kept_files.readonly_probe_scope(context.owner_home.home_dir, scope="user"):
+        profiles = _owner_model_profiles(context)
+        rows = []
+        for reader in _readers(context, agent, payload=payload, store=store):
+            # 冷/热查询都只消费现存索引；读者不能顺带回填 pending 或启动后台维护。
+            current = SubAgentPersistenceService(reader, read_only=True)
+            statuses = () if payload.get("include_finished", True) else tuple(
+                status.value for status in TaskStatus if status.value not in SUBAGENT_TERMINAL_STATUSES)
+            report = current.list_current_runs_report(thread_id=payload["thread_id"], statuses=statuses)
+            if report.load_errors:
+                raise HostAPIError("STORE_UNAVAILABLE", 503)
+            for task in report.runs:
+                try:
+                    _check(context, task, payload)
+                except HostAPIError:
+                    continue
+                if payload.get("include_finished", True) or task.status not in SUBAGENT_TERMINAL_STATUSES:
+                    rows.append(_project(task, profiles, agent=agent))
+        return {"items": rows}
 # LLM: 原FD固定尾窗按JSONL的LF分行、兼容CRLF，Unicode正文不拆开；超窗首行保守丢弃，绝不按路径重开。
 # 函数用途: 从同一个流取得有界末尾行。
 def _tail_lines(stream, max_bytes):
@@ -244,11 +246,12 @@ def _steps(home, path):
 # LLM: 原时间线有界nofollow尾读并稳定时间排序；消息沿同一FD读取/脱敏，模型名仅解析本owner原档案。
 # 函数用途: 返回目标指令、真实时间线、消息和结果摘要。
 def get_subagent(context, payload, *, agent=None, store=None):
-    task = _load(context, payload, agent)
-    steps = _steps(context.owner_home.home_dir, task.agent_run_timeline_jsonl)
-    messages = _messages(context, task, store)
-    return {**_project(task, _owner_model_profiles(context), agent=agent), "instruction": task.goal, "steps": steps,
-            "messages": redact_sensitive_value([row.to_dict() for row in messages]), "output_summary": task.result or task.latest_summary}
+    with kept_files.readonly_probe_scope(context.owner_home.home_dir, scope="user"):
+        task = _load(context, payload, agent)
+        steps = _steps(context.owner_home.home_dir, task.agent_run_timeline_jsonl)
+        messages = _messages(context, task, store)
+        return {**_project(task, _owner_model_profiles(context), agent=agent), "instruction": task.goal, "steps": steps,
+                "messages": redact_sensitive_value([row.to_dict() for row in messages]), "output_summary": task.result or task.latest_summary}
 # LLM: mutation用原canonical CAS；有副作用后异常保unknown，不把队列已写伪装未执行。
 # 函数用途: 在原创建锁内执行一个窄修改，映射原修订冲突。
 def _mutate(context, payload, agent, reducer):

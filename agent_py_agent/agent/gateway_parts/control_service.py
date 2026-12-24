@@ -4855,8 +4855,10 @@ def build_gateway_status_snapshot(paths, scope, config, home_root, owner, confir
     gaps: list[str] = []
     token = _STATUS_COVERAGE_GAPS.set(gaps)
     try:
-        result, coverage = _build_gateway_status_snapshot(
-            paths, scope, config, home_root, owner, confirmed_request_ids)
+        with ExitStack() as probe_scopes:
+            probe_scopes.enter_context(kept_files.readonly_probe_scope(paths.root, scope="gateway"))
+            result, coverage = _build_gateway_status_snapshot(
+                paths, scope, config, home_root, owner, confirmed_request_ids, probe_scopes)
     finally:
         _STATUS_COVERAGE_GAPS.reset(token)
     if coverage == "unknown":
@@ -4873,7 +4875,7 @@ def authenticated_control_store(config, home_root, owner):
     return owner_conversation_store_from_config(path_config, home, initialize=False)
 
 
-def _build_gateway_status_snapshot(paths, scope, config, home_root, owner, confirmed_request_ids):
+def _build_gateway_status_snapshot(paths, scope, config, home_root, owner, confirmed_request_ids, probe_scopes: ExitStack):
     scoped = fast_replace(scope, resolved_owner=owner)
     active, thread, claim = None, None, None
     task_status = {}
@@ -4887,6 +4889,7 @@ def _build_gateway_status_snapshot(paths, scope, config, home_root, owner, confi
     background_roots = []
     try:
         home = home_paths_with_owner(home_paths(home_root), resolve_owner_home(home_root, owner))
+        probe_scopes.enter_context(kept_files.readonly_probe_scope(home.owner_home_dir, scope="user"))
         store = authenticated_control_store(config, home_root, owner)
         lineage, lineage_gap = status_lineage(store.threads, scoped, home)
         thread = lineage[0] if lineage else None

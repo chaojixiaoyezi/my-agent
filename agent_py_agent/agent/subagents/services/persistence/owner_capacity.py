@@ -1911,6 +1911,25 @@ def _tighten_legacy_capacity_directory(service, directory):
         verify()
 
 
+def _owner_capacity_converged(projection, directory: Path, index: SubagentRunIndex) -> bool:
+    with projection.committed() as db:
+        discovered = db.execute("SELECT complete FROM coverage").fetchone() == (1,)
+        registered = db.execute(
+            "SELECT generation,complete FROM projects WHERE path=?",
+            (_workspace_key(index.workspace),),
+        ).fetchone()
+        incomplete = db.execute("SELECT 1 FROM projects WHERE complete=0 LIMIT 1").fetchone()
+        intents = db.execute("SELECT 1 FROM occupancy WHERE intent IS NOT NULL LIMIT 1").fetchone()
+    return (
+        discovered
+        and registered == (_index_generation(index), 1)
+        and not incomplete
+        and not intents
+        and not index.has_pending_capacity_outbox()
+        and not _has_expired_reservations(directory, min_expires_at=1_000_000_000.0)
+    )
+
+
 def initialize_owner_capacity(service):
     directory = service.run_index.capacity_directory
     if directory is None:
@@ -1922,29 +1941,18 @@ def initialize_owner_capacity(service):
         logger.warning("CAPACITY_DIRECTORY_PERMISSION_UNCONVERGED error_type=%s", type(error).__name__)
     try:
         projection = _capacity_index(directory)
+        if _owner_capacity_converged(projection, directory, service.run_index):
+            return
         with projection.committed() as db:
             discovered = db.execute("SELECT complete FROM coverage").fetchone() == (1,)
-            registered = db.execute("SELECT generation,complete FROM projects WHERE path=?",
-                                    (_workspace_key(service.workspace),)).fetchone()
-            incomplete = db.execute("SELECT 1 FROM projects WHERE complete=0 LIMIT 1").fetchone()
-            intents = db.execute("SELECT 1 FROM occupancy WHERE intent IS NOT NULL LIMIT 1").fetchone()
-        has_outbox = service.run_index.has_pending_capacity_outbox()
-        has_expired = _has_expired_reservations(directory, min_expires_at=1_000_000_000.0)
-        if (
-            discovered
-            and registered == (_index_generation(service.run_index), 1)
-            and not incomplete
-            and not intents
-            and not has_outbox
-            and not has_expired
-        ):
-            return
         # 新 owner 的空目录可在固定小页内完成首次证明；旧库后台跑原迁移。
         if not discovered:
             _portable_discovery(projection, first_page_only=True)
         if _capacity_for_workspace(service.workspace.resolve()) != directory:
             service.run_index.bind_capacity_directory(directory)
-        _seed_project_capacity(projection, service.run_index)
+        seed_more = _seed_project_capacity(projection, service.run_index)
+        if not seed_more and _owner_capacity_converged(projection, directory, service.run_index):
+            return
     except (OSError, sqlite3.Error, SubagentRunIndexUnavailable, OwnerCapacityUnavailable) as error:
         logger.warning("subagent capacity initialization deferred: %s", type(error).__name__)
     _start_owner_capacity_maintenance(directory, ensure_followup=True)
