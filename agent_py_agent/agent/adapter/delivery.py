@@ -22,7 +22,7 @@ import uuid
 from collections import deque
 from collections.abc import Callable, Iterable
 from concurrent.futures import wait
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, fields, replace
 from functools import partial
 from itertools import islice
@@ -40,7 +40,14 @@ from ..gateway_parts.recovery_pending_index import directory_page, private_proje
 from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..io.readonly_sqlite import _regular_identity
 from ..runtime_db.schema import CH_DELIVERY_SQL
-from .ingress_index import open_retired_sqlite, refresh_gateway_kept_db_identity, unlink_legacy_sqlite_and_empty_dirs
+from .ingress_index import (
+    RetainedLegacyProjection,
+    adopt_projection,
+    projection_batch,
+    projection_pages,
+    refresh_gateway_kept_db_identity,
+    stale_projection_pages,
+)
 from .reply_lanes import ReplyLanes
 
 _LOGGER = logging.getLogger(__name__)
@@ -459,14 +466,17 @@ class _UnreadablePending:
 def _pending_from_bytes(raw: bytes, stem: str) -> PendingGatewayReply | _UnreadablePending:
     try:
         data = json.loads(raw.decode("utf-8"))
-        if not isinstance(data, dict):
-            return _UnreadablePending("expected_object")
+    except (ValueError, RecursionError) as exc:
+        return _UnreadablePending("invalid_json:" + type(exc).__name__)
+    if not isinstance(data, dict):
+        return _UnreadablePending("expected_object")
+    try:
         record = PendingGatewayReply.from_dict(data)
-        if stem != _record_key(record.stable_id):
-            return _UnreadablePending("canonical_key_mismatch")
-        return record
     except (ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
-        return _UnreadablePending(type(exc).__name__)
+        return _UnreadablePending("invalid_pending_record:" + type(exc).__name__)
+    if stem != _record_key(record.stable_id):
+        return _UnreadablePending("canonical_key_mismatch")
+    return record
 
 
 # LLM: Input/control receipt polling and placeholder cleanup form one post-submit reconciliation
@@ -906,7 +916,7 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ch_delivery_pending' LIMIT 1"
                 ).fetchone() is None or conn.execute(
                     "SELECT 1 FROM ch_delivery_meta m JOIN kept_families f ON f.family=? "
-                    "WHERE m.key='synced_pending_changes' AND m.value=CAST(f.changes AS TEXT)",
+                    "WHERE m.key='indexed_pending_v2' AND m.value=CAST(f.changes AS TEXT)",
                     (pending_fam.name,),
                 ).fetchone() is None:
                     raise ProjectionReadUnavailableError("pending projection is not current",
@@ -919,7 +929,7 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                     "WHERE " + " AND ".join(terms) + f" ORDER BY {order_cols} LIMIT ?",
                     (pending_fam.name, sent_fam.name, *args, limit),
                 ).fetchall()
-            sent_in_db = kept_files.is_family_marked(db_root, sent_fam)
+            sent_in_db = kept_files.is_writable_process() or kept_files.is_family_marked(db_root, sent_fam)
             page: list[PendingGatewayReply] = []
             for row in rows:
                 stem = str(row[0])
@@ -928,8 +938,8 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                 record = self._decode_pending_bytes(bytes(row[1]), stem, self.root / 'pending' / f'{stem}.json')
                 if record is None:
                     continue
-                already_sent = (bool(row[2]) if sent_in_db else self._sent_path(record.stable_id).exists()
-                                ) or record.stable_id in self._volatile_sent
+                saved_receipt = bool(row[2]) if sent_in_db else self._sent_path(record.stable_id).exists()
+                already_sent = saved_receipt or record.stable_id in self._volatile_sent
                 if not cleanup and already_sent:
                     continue
                 if (record.watch_kind == _INTERRUPTED_CLEANUP) == cleanup and (
@@ -1010,8 +1020,8 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
     ) -> None:
         from ..user_space import kept_files
 
-        kept_files.remove(path, missing_ok=missing_ok, durable=durable)
-        _settle_kept_delivery_pending_in_tx(conn, pending_family_name, path.stem, None)
+        removed = kept_files.remove(path, missing_ok=missing_ok, durable=durable)
+        _settle_kept_delivery_pending_in_tx(conn, pending_family_name, path.stem, None, update_sync_token=removed)
 
     def _begin_pending(self, key: str) -> None:
         assert self.root is not None
@@ -2943,28 +2953,6 @@ class _SentReceiptName(str):
 # 函数用途: 大目录按预算续扫，选好的窗口来不及清理时留到下一拍，避免反复零进展。
 _CH_DELIVERY_DDL = CH_DELIVERY_SQL
 
-_KEPT_DELIVERY_READY: dict[str, tuple[int, int]] = {}
-_DELIVERY_CLOSE_HOOK_REGISTERED = False
-
-
-def _on_delivery_kept_close(root: Path | None) -> None:
-    if root is None:
-        _KEPT_DELIVERY_READY.clear()
-        return
-    from ..user_space import kept_files
-
-    for sc in ("gateway", "user"):
-        _KEPT_DELIVERY_READY.pop(f"{sc}:{kept_files.db_path_for_root(root, sc)}", None)
-
-
-def _ensure_delivery_close_hook() -> None:
-    global _DELIVERY_CLOSE_HOOK_REGISTERED
-    if not _DELIVERY_CLOSE_HOOK_REGISTERED:
-        from ..user_space import kept_files
-
-        kept_files.register_close_hook(_on_delivery_kept_close)
-        _DELIVERY_CLOSE_HOOK_REGISTERED = True
-
 
 @contextmanager
 def _delivery_terminal_path(path: Path, *, blocking: bool = True):
@@ -2987,7 +2975,8 @@ def _settle_kept_delivery_pending_in_tx(
     update_sync_token: bool = True,
 ) -> None:
     if update_sync_token:
-        conn.execute("DELETE FROM ch_delivery_meta WHERE key = ?", ("unreadable_pending:" + stem,))
+        conn.execute("DELETE FROM ch_delivery_meta WHERE key IN (?,?)",
+                     ("unreadable_pending:" + stem, "retained_pending:" + stem))
     if record is None:
         conn.execute("DELETE FROM ch_delivery_pending WHERE key = ?", (stem,))
     else:
@@ -2996,116 +2985,89 @@ def _settle_kept_delivery_pending_in_tx(
             (stem, record.stable_id, record.created_at, _reply_due_at(record), record.watch_kind, record.request_id),
         )
     if update_sync_token:
-        row = conn.execute("SELECT changes FROM kept_families WHERE family = ?", (pending_family_name,)).fetchone()
-        changes = int(row[0]) if row is not None else 0
-        conn.execute(
-            "INSERT OR REPLACE INTO ch_delivery_meta(key, value) VALUES ('synced_pending_changes', ?)",
-            (str(changes),),
-        )
+        changes = conn.execute("SELECT changes FROM kept_families WHERE family=?", (pending_family_name,)).fetchone()[0]
+        conn.execute("UPDATE ch_delivery_meta SET value=? WHERE key='indexed_pending_v2' AND value IN (?,?)",
+                     (str(changes), str(changes - 1), str(changes)))
 
 
-def _read_legacy_pending_db_cookie(old_db: Path) -> str | None:
-    source = open_retired_sqlite(old_db)
-    if source is None:
-        return None
-    with closing(source) as db:
-        has_mig = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='migration'").fetchone()
-        if has_mig is None:
-            return None
-        row = db.execute("SELECT legacy, cookie FROM migration LIMIT 1").fetchone()
-        if row is not None and int(row[0]) == 0 and isinstance(row[1], str):
-            return row[1]
-    return None
+def _adopt_delivery_cookie(old_db, conn, _first, older):
+    with older.database(old_db) as old:
+        if old is None or old.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='migration'").fetchone() is None:
+            return
+        rows = old.execute("SELECT legacy,cookie FROM migration LIMIT 2").fetchall()
+        if len(rows) > 1:
+            raise RetainedLegacyProjection("ambiguous_settlement_cookie", len(rows))
+        if rows and rows[0][0] == 0 and rows[0][1]:
+            cookie = rows[0][1]
+            current = conn.execute("SELECT value FROM ch_delivery_meta WHERE key='host_settle_cursor'").fetchone()
+            if current is not None and current[0] not in ("", cookie):
+                raise RetainedLegacyProjection("settlement_cookie_conflict", 1)
+            conn.execute("INSERT OR REPLACE INTO ch_delivery_meta VALUES ('host_settle_cursor',?)", (cookie,))
 
 
-def _ensure_kept_delivery_tables(
-    spool_root: Path,
-    db_root: Path,
-    scope: str,
-    pending_fam,
-    sent_fam,
-    *,
-    cur_id: tuple[int, int] | None = None,
-) -> None:
+def _ensure_kept_delivery_tables(spool_root, db_root, scope, pending_fam, sent_fam):
     from ..user_space import kept_files
 
-    _ensure_delivery_close_hook()
-    db_path = kept_files.db_path_for_root(db_root, scope)
-    ready_key = f"{scope}:{db_path}"
-    if cur_id is None:
-        if kept_files._LOCAL.txn_depth.get(str(db_path), 0) > 0 and ready_key in _KEPT_DELIVERY_READY:
-            return
-        try:
-            st = os.stat(db_path)
-            cur_id = (st.st_dev, st.st_ino)
-        except FileNotFoundError:  # absent: target sqlite database not created yet
-            cur_id = None
-    if cur_id is not None and _KEPT_DELIVERY_READY.get(ready_key) == cur_id:
-        return
     if not kept_files.is_writable_process():
         return
+    adoption = pending_fam.name + "_ledger"
     old_db = spool_root / "pending.sqlite3"
-    old_exists = os.path.lexists(old_db)
-    old_cookie = _read_legacy_pending_db_cookie(old_db) if old_exists else None
-    with kept_files.transaction(db_root, scope=scope, durable=True) as conn:
-        for stmt in _CH_DELIVERY_DDL:
-            conn.execute(stmt)
-        fam_row = conn.execute("SELECT changes FROM kept_families WHERE family = ?", (pending_fam.name,)).fetchone()
-        cur_changes = str(int(fam_row[0]) if fam_row is not None else 0)
-        sync_row = conn.execute("SELECT value FROM ch_delivery_meta WHERE key = 'synced_pending_changes'").fetchone()
-        synced = str(sync_row[0]) if sync_row is not None else None
-        if synced != cur_changes or old_exists:
-            sent_keys = {
-                str(r[0])
-                for r in conn.execute("SELECT key FROM kept_files WHERE family = ?", (sent_fam.name,)).fetchall()
-            }
-            conn.execute("DELETE FROM ch_delivery_pending")
-            conn.execute("DELETE FROM ch_delivery_meta WHERE key GLOB 'unreadable_pending:*'")
-            stale_pending_keys: list[str] = []
-            for key, body in conn.execute(
-                "SELECT key, body FROM kept_files WHERE family = ? ORDER BY key",
-                (pending_fam.name,),
-            ).fetchall():
-                kstr = str(key)
-                stem = kstr[:-5] if kstr.endswith(".json") else kstr
-                rec = _pending_from_bytes(bytes(body), stem)
-                if isinstance(rec, _UnreadablePending):
-                    conn.execute("INSERT OR REPLACE INTO ch_delivery_meta VALUES (?, ?)",
-                                 ("unreadable_pending:" + stem, rec.reason))
-                    continue
-                if rec.watch_kind != _INTERRUPTED_CLEANUP and kstr in sent_keys:
-                    stale_pending_keys.append(kstr)
-                    continue
-                _settle_kept_delivery_pending_in_tx(conn, pending_fam.name, stem, rec, update_sync_token=False)
-            for skey in stale_pending_keys:
-                conn.execute("DELETE FROM kept_files WHERE family = ? AND key = ?", (pending_fam.name, skey))
-            if stale_pending_keys:
-                conn.execute(
-                    "UPDATE kept_families SET changes = changes + ? WHERE family = ?",
-                    (len(stale_pending_keys), pending_fam.name),
-                )
-            if old_cookie is not None:
-                conn.execute(
-                    "INSERT OR IGNORE INTO ch_delivery_meta(key, value) VALUES ('host_settle_cursor', ?)",
-                    (old_cookie,),
-                )
-            fam_after = conn.execute(
-                "SELECT changes FROM kept_families WHERE family = ?", (pending_fam.name,)
-            ).fetchone()
-            final_changes = str(int(fam_after[0]) if fam_after is not None else 0)
-            conn.execute(
-                "INSERT OR REPLACE INTO ch_delivery_meta(key, value) VALUES ('synced_pending_changes', ?)",
-                (final_changes,),
-            )
-    unlink_legacy_sqlite_and_empty_dirs(
-        old_db,
-        (spool_root / "pending", spool_root / "sent", spool_root),
-    )
-    try:
-        post_st = os.stat(db_path)
-        _KEPT_DELIVERY_READY[ready_key] = (post_st.st_dev, post_st.st_ino)
-    except FileNotFoundError:  # absent: db file removed concurrently
-        pass
+    if not kept_files.is_name_marked(db_root, adoption, scope=scope):
+        with kept_files.transaction(db_root, scope=scope, durable=False) as conn:
+            for stmt in _CH_DELIVERY_DDL:
+                conn.execute(stmt)
+
+    def source_token(conn):
+        changes = dict(conn.execute("SELECT family,changes FROM kept_families WHERE family IN (?,?)",
+                                    (pending_fam.name, sent_fam.name)))
+        return changes[pending_fam.name], changes[sent_fam.name]
+
+    adopt = partial(adopt_projection, db_root, scope, adoption, old_db, partial(_adopt_delivery_cookie, old_db), source_token)
+    with kept_files.read_connection(db_root, scope=scope) as conn:
+        expected = source_token(conn)
+        covered = conn.execute("SELECT value FROM ch_delivery_meta WHERE key='indexed_pending_v2'").fetchone()
+    if covered is not None and covered[0] == str(expected[0]):
+        adopt(expected)
+        return
+    for names in projection_pages(spool_root / "pending", limit=_SENT_RECEIPT_MAINTENANCE_SLICE_FILES):
+        marks = ",".join("?" for _ in names)
+        with kept_files.read_connection(db_root, scope=scope) as conn:
+            records = [(key.removesuffix(".json"), _pending_from_bytes(bytes(raw), key.removesuffix(".json")), sent, retained)
+                       for key, raw, sent, retained in conn.execute(
+                           "SELECT p.key,p.body,s.key IS NOT NULL,m.key IS NOT NULL FROM kept_files p "
+                           "LEFT JOIN kept_files s ON s.family=? AND s.key=p.key "
+                           "LEFT JOIN ch_delivery_meta m ON m.key='retained_pending:'||substr(p.key,1,length(p.key)-5) "
+                           f"WHERE p.family=? AND p.key IN ({marks})", (sent_fam.name, pending_fam.name, *names))]
+        with projection_batch(db_root, scope, source_token, expected) as conn:
+            for key, record, sent, retained in records:
+                issue_key = "unreadable_pending:" + key
+                if isinstance(record, _UnreadablePending):
+                    conn.execute("INSERT OR REPLACE INTO ch_delivery_meta VALUES (?,?)", (issue_key, record.reason))
+                    _settle_kept_delivery_pending_in_tx(conn, pending_fam.name, key, None, update_sync_token=False)
+                else:
+                    conn.execute("DELETE FROM ch_delivery_meta WHERE key=?", (issue_key,))
+                    if record.watch_kind != _INTERRUPTED_CLEANUP and (sent or retained):
+                        # 只有同名回执，不能证明可丢原件：不排重发，原件原样保留，一键记一项。
+                        conn.execute("INSERT OR IGNORE INTO ch_delivery_meta VALUES (?, 'receipt_key_present')",
+                                     ("retained_pending:" + key,))
+                        record = None
+                    _settle_kept_delivery_pending_in_tx(conn, pending_fam.name, key, record, update_sync_token=False)
+    for table, raw_name, condition in (
+        ("ch_delivery_pending", "p.key||'.json'", ""),
+        ("ch_delivery_meta", "substr(p.key,instr(p.key,':')+1)||'.json'",
+         "AND (p.key GLOB 'unreadable_pending:*' OR p.key GLOB 'retained_pending:*')"),
+    ):
+        query = (f"SELECT p.key FROM {table} p WHERE p.key>? {condition} AND NOT EXISTS "
+                 f"(SELECT 1 FROM kept_files k WHERE k.family=? AND k.key={raw_name}) ORDER BY p.key LIMIT ?")
+        for keys in stale_projection_pages(db_root, scope, query, (pending_fam.name,),
+                                           limit=_SENT_RECEIPT_MAINTENANCE_SLICE_FILES):
+            with projection_batch(db_root, scope, source_token, expected) as conn:
+                conn.executemany(f"DELETE FROM {table} WHERE key=?", ((key,) for key in keys))
+
+    def publish(conn):
+        conn.execute("INSERT OR REPLACE INTO ch_delivery_meta VALUES ('indexed_pending_v2',?)", (str(expected[0]),))
+
+    adopt(expected, publish)
 
 
 def _family_in_db(path: Path) -> bool:
@@ -3115,7 +3077,7 @@ def _family_in_db(path: Path) -> bool:
     return ref is not None and kept_files.is_family_marked(ref.root, ref.family)
 
 
-def _resolve_kept_delivery_target(spool_root: Path | None, *, create: bool = True, read_family=None):
+def _resolve_kept_delivery_target(spool_root: Path | None, *, create: bool = True, read_family=None, snapshot=False):
     if spool_root is None:
         return None
     from ..user_space import kept_files
@@ -3127,14 +3089,21 @@ def _resolve_kept_delivery_target(spool_root: Path | None, *, create: bool = Tru
     if p_ref is None or s_ref is None:
         return None
     db_root, scope = p_ref.root, p_ref.family.scope
-    cur_id = refresh_gateway_kept_db_identity(db_root) if scope == "gateway" else None
     p_marked = kept_files.is_family_marked(db_root, p_ref.family)
     s_marked = kept_files.is_family_marked(db_root, s_ref.family)
+    if snapshot:
+        # 清点的 25ms 页只读现成介质；首次建索引归原来的 store 维护，不在这一页抢默认写锁。
+        if p_marked and s_marked and kept_files.is_name_marked(db_root, p_ref.family.name + "_ledger", scope=scope):
+            return db_root, scope, p_ref.family, s_ref.family, True
+        if p_marked or s_marked:
+            raise ProjectionReadUnavailableError("settlement projection is not ready",
+                                                 reason="projection_incomplete", retryable=True)
+        return None if spool_root.exists() else (db_root, scope, p_ref.family, s_ref.family, False)
     if p_marked and s_marked:
         if kept_files.is_writable_process():
             kept_files.active_dir(p_dir)
             kept_files.active_dir(s_dir)
-        _ensure_kept_delivery_tables(spool_root, db_root, scope, p_ref.family, s_ref.family, cur_id=cur_id)
+        _ensure_kept_delivery_tables(spool_root, db_root, scope, p_ref.family, s_ref.family)
         return db_root, scope, p_ref.family, s_ref.family, True
     if p_marked != s_marked:
         if read_family is not None:
@@ -3151,7 +3120,7 @@ def _resolve_kept_delivery_target(spool_root: Path | None, *, create: bool = Tru
         return db_root, scope, p_ref.family, s_ref.family, False
     kept_files.active_dir(p_dir)
     kept_files.active_dir(s_dir)
-    _ensure_kept_delivery_tables(spool_root, db_root, scope, p_ref.family, s_ref.family, cur_id=cur_id)
+    _ensure_kept_delivery_tables(spool_root, db_root, scope, p_ref.family, s_ref.family)
     return db_root, scope, p_ref.family, s_ref.family, True
 
 
@@ -3320,7 +3289,7 @@ def _maintain_kept_spool_receipt(
 
 
 def _maintain_spool_receipt(root, read_limit, name, cutoff, *, diagnostics=None, only_host_reasons=None, meter=None):
-    kept_target = _resolve_kept_delivery_target(Path(root), create=False)
+    kept_target = _resolve_kept_delivery_target(Path(root), create=False, snapshot=only_host_reasons is not None)
     if kept_target is not None:
         return _maintain_kept_spool_receipt(
             Path(root), kept_target, read_limit, name, cutoff,
@@ -3543,7 +3512,7 @@ class _HostSettlementIO:
     terminal_path = staticmethod(_delivery_terminal_path)
     projection = staticmethod(private_projection_connection)
     reclaim = staticmethod(_maintain_spool_receipt)
-    resolve_kept_target = staticmethod(_resolve_kept_delivery_target)
+    resolve_kept_target = staticmethod(partial(_resolve_kept_delivery_target, snapshot=True))
     settle_kept_pending_in_tx = staticmethod(_settle_kept_delivery_pending_in_tx)
 
     @staticmethod
@@ -3570,24 +3539,23 @@ def read_shared_host_discard_summary(index):
     index_path = Path(index)
     spool_root = index_path.parent
     p_ref = kept_files.resolve_kept_dir_ref(spool_root / "pending")
-    s_ref = kept_files.resolve_kept_dir_ref(spool_root / "sent")
-    if p_ref is not None and s_ref is not None:
+    if p_ref is not None:
         db_root, scope = p_ref.root, p_ref.family.scope
         if scope == "gateway":
             refresh_gateway_kept_db_identity(db_root)
-        if kept_files.is_family_marked(db_root, p_ref.family) or kept_files.is_family_marked(db_root, s_ref.family):
-            with kept_files._borrow_read_connection(db_root, scope, writable_hint=False) as conn:
-                has_meta = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ch_delivery_meta' LIMIT 1"
-                ).fetchone()
-                if has_meta is None:
-                    return _summary({})
-                row = conn.execute(
-                    "SELECT value FROM ch_delivery_meta WHERE key = 'host_settle_cursor'"
-                ).fetchone()
-                raw_cookie = str(row[0]) if row is not None else ""
-                return _summary(_decode_kept_shared_cursor(raw_cookie)[1])
+        pending_in_db = kept_files.is_family_marked(db_root, p_ref.family)
+        if pending_in_db:
+            with kept_files.read_connection(db_root, scope=scope) as conn:
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ch_delivery_meta'").fetchone():
+                    state = dict(conn.execute("SELECT key,value FROM ch_delivery_meta "
+                                              "WHERE key IN ('host_settle_cursor','indexed_pending_v2')"))
+                    if 'host_settle_cursor' in state:
+                        return _summary(_decode_kept_shared_cursor(state['host_settle_cursor'])[1])
+                    if 'indexed_pending_v2' in state:
+                        return _summary({})
         if not index_path.is_file():
+            if pending_in_db:
+                return {"state": "unavailable"}
             raise FileNotFoundError(str(index_path))
     with private_projection_connection(index_path, read_only=True, blocking=False) as db:
         return _summary(_shared_cursor(db)[1])

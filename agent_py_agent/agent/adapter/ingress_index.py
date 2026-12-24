@@ -8,9 +8,11 @@ import os
 import re
 import sqlite3
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 
 from ..gateway_parts.recovery_pending_index import private_projection_connection
+from ..io.projection_read_error import ProjectionReadUnavailableError
 
 logger = logging.getLogger(__name__)
 INGRESS_PENDING_AUTH = "pending_auth"
@@ -402,19 +404,7 @@ class IngressIndex:
 _KEPT_INGRESS_RETENTION_SECONDS = 7 * 24 * 60 * 60
 _KEPT_INGRESS_RECORD_FAMILY = "gateway_channel_ingress_record"
 _KEPT_INGRESS_QUARANTINE_FAMILY = "gateway_channel_ingress_quarantine"
-_LEGACY_SQLITE_SIDECAR_SUFFIXES = (
-    "",
-    "-wal",
-    "-shm",
-    "-journal",
-    ".lock",
-    ".generation.lock",
-    ".recovery-intent.json",
-    ".recovery-intent.json.lock",
-)
-
 _LAST_GW_DB_IDENTITY: dict[str, tuple[int, int]] = {}
-_KEPT_INGRESS_READY: dict[str, tuple[int, int]] = {}
 _CLOSE_HOOK_REGISTERED = False
 
 _GW_INGRESS_DDL = (
@@ -488,13 +478,11 @@ _GW_INGRESS_DDL = (
 def _on_kept_close(root: Path | None) -> None:
     if root is None:
         _LAST_GW_DB_IDENTITY.clear()
-        _KEPT_INGRESS_READY.clear()
         return
     from ..user_space import kept_files
 
     db_key = str(kept_files.db_path_for_root(root, "gateway"))
     _LAST_GW_DB_IDENTITY.pop(db_key, None)
-    _KEPT_INGRESS_READY.pop(db_key, None)
 
 
 def _ensure_close_hook() -> None:
@@ -523,7 +511,6 @@ def refresh_gateway_kept_db_identity(gw_root: Path) -> tuple[int, int] | None:
     prev_id = _LAST_GW_DB_IDENTITY.get(db_key)
     if prev_id is not None and cur_id != prev_id:
         kept_files.close_connections(gw_root, scope="gateway")
-        _KEPT_INGRESS_READY.pop(db_key, None)
     if cur_id is not None:
         _LAST_GW_DB_IDENTITY[db_key] = cur_id
     else:
@@ -542,18 +529,73 @@ def open_retired_sqlite(db_file: Path) -> sqlite3.Connection | None:
         return None  # absent: the other process has already moved and removed it
 
 
-def unlink_legacy_sqlite_and_empty_dirs(db_file: Path, empty_dirs: tuple[Path, ...]) -> None:
-    for suffix in _LEGACY_SQLITE_SIDECAR_SUFFIXES:
-        target = Path(f"{db_file}{suffix}")
-        try:
-            target.unlink()
-        except FileNotFoundError:  # absent: legacy sqlite file or sidecar does not exist
-            pass
-    for directory in empty_dirs:
-        try:
-            os.rmdir(directory)
-        except OSError:  # absent: directory missing or still contains unmigrated files
-            pass
+class RetainedLegacyProjection(ValueError):
+    """原始投影含有与目标不同的独立事实，事务回滚，旧库不退役。"""
+
+    def __init__(self, reason: str, count: int) -> None:
+        self.reason, self.count = reason, count
+        super().__init__(f"{reason}: retained {count} legacy value(s)")
+
+
+def projection_pages(directory, *, limit):
+    from ..user_space import kept_files
+
+    after = ""
+    while True:
+        names, after, complete = kept_files.listing_page(directory, after=after, limit=limit)
+        if names:
+            yield names
+        if complete:
+            return
+
+
+@contextmanager
+def projection_batch(root, scope, source_token, expected, *, durable=False):
+    from ..user_space import kept_files
+
+    with kept_files.transaction(root, scope=scope, durable=durable) as conn:
+        if source_token(conn) != expected:
+            raise ProjectionReadUnavailableError("projection source changed before batch publication",
+                                                 reason="source_changed", retryable=True)
+        yield conn
+
+
+def adopt_projection(root, scope, name, path, install, source_token, expected, publish=None):
+    """首装的最后一批与接管同一提交；没有旧投影可接时只发布本次核完的代数。"""
+    from ..user_space import kept_files
+
+    installed = False
+
+    def install_checked(conn, first, older):
+        nonlocal installed
+        if source_token(conn) != expected:
+            raise ProjectionReadUnavailableError("projection source changed before adoption",
+                                                 reason="source_changed", retryable=True)
+        install(conn, first, older)
+        if publish is not None:
+            publish(conn)
+        installed = True
+
+    kept_files.adopt_tables(root, name, scope=scope, for_write=True, found=path.exists, install=install_checked)
+    if publish is not None and not installed:
+        with projection_batch(root, scope, source_token, expected, durable=True) as conn:
+            publish(conn)
+
+
+def stale_projection_pages(root, scope, query, params, *, limit):
+    """只分页返回已经没有原件的索引键，不触碰 kept_files 原件。"""
+    from ..user_space import kept_files
+
+    after = ""
+    while True:
+        with kept_files.read_connection(root, scope=scope) as conn:
+            rows = [str(row[0]) for row in conn.execute(query, (after, *params, limit))]
+        if not rows:
+            return
+        yield rows
+        after = rows[-1]
+        if len(rows) < limit:
+            return
 
 
 def resolve_kept_ingress_root(
@@ -590,33 +632,6 @@ def resolve_kept_ingress_root(
     return gw_root, True, cur_id
 
 
-def _read_legacy_ingress_db(
-    old_db: Path,
-) -> tuple[dict[str, str], dict[str, tuple[str, str, float]], dict[str, float]]:
-    from contextlib import closing
-
-    old_meta: dict[str, str] = {}
-    old_auth: dict[str, tuple[str, str, float]] = {}
-    old_quarantine: dict[str, float] = {}
-    source = open_retired_sqlite(old_db)
-    if source is None:
-        return old_meta, old_auth, old_quarantine
-    with closing(source) as db:
-        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if "meta" in tables:
-            for k, v in db.execute(
-                "SELECT key, value FROM meta WHERE key='auth_expiry_cursor' OR key LIKE 'auth_cursor:%'"
-            ):
-                old_meta[str(k)] = str(v)
-        if "ingress_auth" in tables:
-            for iid, ch, uid, cat in db.execute("SELECT ingress_id, channel, user_id, created_at FROM ingress_auth"):
-                old_auth[str(iid)] = (str(ch), str(uid), float(cat))
-        if "quarantine" in tables:
-            for qname, exp in db.execute("SELECT name, expires_at FROM quarantine"):
-                old_quarantine[str(qname)] = float(exp)
-    return old_meta, old_auth, old_quarantine
-
-
 class KeptIngressIndex:
     """存入 gateway_state.sqlite3 的入站索引表族，与 kept_files 入站记录行同事务提交。"""
 
@@ -635,90 +650,126 @@ class KeptIngressIndex:
         return f"{int(rows.get(_KEPT_INGRESS_RECORD_FAMILY, 0))}:{int(rows.get(_KEPT_INGRESS_QUARANTINE_FAMILY, 0))}"
 
     @staticmethod
-    def _sync_token_in_tx(conn: sqlite3.Connection) -> None:
+    def _sync_token_in_tx(conn: sqlite3.Connection, family: str) -> None:
         token = KeptIngressIndex._changes_token_in_tx(conn)
-        conn.execute("INSERT OR REPLACE INTO gw_ingress_meta(key, value) VALUES ('indexed_changes_v2', ?)", (token,))
+        records, quarantine = map(int, token.split(":"))
+        previous = (f"{records - 1}:{quarantine}" if family == _KEPT_INGRESS_RECORD_FAMILY
+                    else f"{records}:{quarantine - 1}")
+        conn.execute("UPDATE gw_ingress_meta SET value=? WHERE key='indexed_changes_v2' AND value IN (?,?)",
+                     (token, previous, token))
 
     @staticmethod
     def current_coverage(conn: sqlite3.Connection) -> bool:
         row = conn.execute("SELECT value FROM gw_ingress_meta WHERE key='indexed_changes_v2'").fetchone()
         return row is not None and str(row[0]) == KeptIngressIndex._changes_token_in_tx(conn)
 
-    def refresh_coverage(self, decode_record) -> None:
+    def _adopt_old_index(self, conn, first, older):
+        old_path = self.spool_root / "ingress" / "index.sqlite3"
+        with older.database(old_path) as old:
+            if old is None:
+                return
+            tables = {row[0] for row in old.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "meta" in tables:
+                for key, value in old.execute(
+                    "SELECT key,value FROM meta WHERE key='auth_expiry_cursor' OR key LIKE 'auth_cursor:%'"
+                ):
+                    existing = conn.execute("SELECT value FROM gw_ingress_meta WHERE key=?", (key,)).fetchone()
+                    if existing is not None and existing[0] != value:
+                        raise RetainedLegacyProjection("ingress_cursor_conflict", 1)
+                    conn.execute("INSERT OR IGNORE INTO gw_ingress_meta VALUES (?, ?)", (key, value))
+            if "ingress_auth" in tables:
+                # 能解码的记录始终用规范记录；只有未解出的键需要原先已占的名额。
+                for (marker,) in conn.execute("SELECT key FROM gw_ingress_meta WHERE key GLOB 'unindexed:*'"):
+                    key = marker.removeprefix("unindexed:")
+                    old_slot = old.execute("SELECT channel,user_id,created_at FROM ingress_auth WHERE ingress_id=?",
+                                           (key,)).fetchone()
+                    if old_slot is None:
+                        continue
+                    reserved = conn.execute("SELECT channel,user_id,created_at FROM gw_ingress_auth WHERE ingress_id=?",
+                                            (key,)).fetchone()
+                    if reserved is not None and tuple(reserved) != tuple(old_slot):
+                        raise RetainedLegacyProjection("ingress_reservation_conflict", 1)
+                    conn.execute("INSERT OR IGNORE INTO gw_ingress_auth VALUES (?,?,?,?)", (key, *old_slot))
+            if "quarantine" in tables:
+                for key, expires in old.execute("SELECT name,expires_at FROM quarantine"):
+                    current = conn.execute("SELECT q.expires_at,k.mtime_ns FROM gw_ingress_quarantine q "
+                                           "JOIN kept_files k ON k.family=? AND k.key=q.name WHERE q.name=?",
+                                           (_KEPT_INGRESS_QUARANTINE_FAMILY, key)).fetchone()
+                    if current is not None and current[0] != expires:
+                        derived = current[1] / 1_000_000_000.0 + _KEPT_INGRESS_RETENTION_SECONDS
+                        if not first or current[0] != derived:
+                            raise RetainedLegacyProjection("ingress_retention_conflict", 1)
+                        conn.execute("UPDATE gw_ingress_quarantine SET expires_at=? WHERE name=?", (expires, key))
+
+    def ensure_ready(self, decode_record) -> None:
         from ..user_space import kept_files
 
-        if kept_files.is_writable_process() and not kept_files.peek(
-            self.gw_root, self.current_coverage, scope="gateway"
-        ):
-            self.ensure_ready(decode_record, source_changed=True)
-
-    def ensure_ready(self, decode_record, *, cur_id: tuple[int, int] | None = None, source_changed=False) -> None:
-        from ..user_space import kept_files
-
-        db_path = kept_files.db_path_for_root(self.gw_root, "gateway")
-        db_key = str(db_path)
-        if cur_id is None:
-            cur_id = refresh_gateway_kept_db_identity(self.gw_root)
-        if not source_changed and cur_id is not None and _KEPT_INGRESS_READY.get(db_key) == cur_id:
-            return
+        root = self.gw_root
+        adoption = "gateway_channel_ingress_ledger"
         if not kept_files.is_writable_process():
+            if not kept_files.peek(root, lambda conn: self._has_table(conn, "gw_ingress_meta") and
+                                   self.current_coverage(conn), scope="gateway"):
+                raise ProjectionReadUnavailableError("ingress index is not current", reason="projection_incomplete",
+                                                     retryable=True)
             return
-        old_db = self.spool_root / "ingress" / "index.sqlite3"
-        old_exists = os.path.lexists(old_db)
-        old_meta, old_auth, old_quarantine = _read_legacy_ingress_db(old_db) if old_exists else ({}, {}, {})
-        with kept_files.transaction(self.gw_root, scope="gateway", durable=True) as conn:
-            for stmt in _GW_INGRESS_DDL:
-                conn.execute(stmt)
-            token = self._changes_token_in_tx(conn)
-            synced_row = conn.execute("SELECT value FROM gw_ingress_meta WHERE key='indexed_changes_v2'").fetchone()
-            synced = str(synced_row[0]) if synced_row is not None else None
-            if synced != token or old_exists:
-                conn.execute("DELETE FROM gw_ingress_entries")
-                conn.execute("DELETE FROM gw_ingress_lanes")
-                conn.execute("DELETE FROM gw_ingress_lane_heads")
-                conn.execute("DELETE FROM gw_ingress_auth")
-                conn.execute("DELETE FROM gw_ingress_correlation")
-                conn.execute("DELETE FROM gw_ingress_meta WHERE key GLOB 'unindexed:*'")
-                conn.execute("DELETE FROM gw_ingress_quarantine")
-                for key, body in conn.execute(
-                    "SELECT key, body FROM kept_files WHERE family=? ORDER BY key",
-                    (_KEPT_INGRESS_RECORD_FAMILY,),
-                ).fetchall():
-                    stem = str(key)[:-5] if str(key).endswith(".json") else str(key)
-                    record = decode_record(bytes(body), stem)
+        if not kept_files.is_name_marked(root, adoption, scope="gateway"):
+            with kept_files.transaction(root, scope="gateway", durable=False) as conn:
+                for stmt in _GW_INGRESS_DDL:
+                    conn.execute(stmt)
+
+        adopt = partial(adopt_projection, root, "gateway", adoption, self.spool_root / "ingress" / "index.sqlite3",
+                        self._adopt_old_index, self._changes_token_in_tx)
+        with kept_files.read_connection(root, scope="gateway") as conn:
+            expected = self._changes_token_in_tx(conn)
+            covered = conn.execute("SELECT value FROM gw_ingress_meta WHERE key='indexed_changes_v2'").fetchone()
+        if covered is not None and covered[0] == expected:
+            adopt(expected)
+            return
+        directory = self.spool_root / "ingress"
+        for names in projection_pages(directory / "records", limit=128):
+            marks = ",".join("?" for _ in names)
+            with kept_files.read_connection(root, scope="gateway") as conn:
+                records = [(key.removesuffix(".json"), decode_record(bytes(body), key.removesuffix(".json")))
+                           for key, body in conn.execute(
+                               f"SELECT key,body FROM kept_files WHERE family=? AND key IN ({marks})",
+                               (_KEPT_INGRESS_RECORD_FAMILY, *names))]
+            with projection_batch(root, "gateway", self._changes_token_in_tx, expected) as conn:
+                for key, record in records:
                     if isinstance(record, str):
-                        conn.execute("INSERT OR REPLACE INTO gw_ingress_meta VALUES (?, ?)", ("unindexed:" + stem, record))
-                        if stem in old_auth:
-                            ch, uid, cat = old_auth[stem]
-                            conn.execute(
-                                "INSERT OR REPLACE INTO gw_ingress_auth VALUES (?, ?, ?, ?)",
-                                (stem, ch, uid, cat),
-                            )
+                        self.settle_in_tx(conn, key, None, unreadable_reason=record, update_token=False)
                     else:
-                        self.settle_in_tx(conn, stem, record, update_token=False)
-                for qkey, mtime_ns in conn.execute(
-                    "SELECT key, mtime_ns FROM kept_files WHERE family=? ORDER BY key",
-                    (_KEPT_INGRESS_QUARANTINE_FAMILY,),
-                ).fetchall():
-                    qname = str(qkey)
-                    exp = old_quarantine.get(qname, int(mtime_ns) / 1_000_000_000.0 + _KEPT_INGRESS_RETENTION_SECONDS)
-                    conn.execute("INSERT OR REPLACE INTO gw_ingress_quarantine VALUES (?, ?)", (qname, exp))
-                for mk, mv in old_meta.items():
-                    conn.execute("INSERT OR REPLACE INTO gw_ingress_meta(key, value) VALUES (?, ?)", (mk, mv))
-                conn.execute("INSERT OR REPLACE INTO gw_ingress_meta(key, value) VALUES ('auth_coverage', '1')")
-                conn.execute("INSERT OR REPLACE INTO gw_ingress_meta(key, value) VALUES ('indexed_changes_v2', ?)", (token,))
-        unlink_legacy_sqlite_and_empty_dirs(
-            old_db,
-            (
-                self.spool_root / "ingress" / "records",
-                self.spool_root / "ingress" / "quarantine",
-                self.spool_root / "ingress",
-                self.spool_root,
-            ),
-        )
-        post_id = refresh_gateway_kept_db_identity(self.gw_root)
-        if post_id is not None:
-            _KEPT_INGRESS_READY[db_key] = post_id
+                        self.settle_in_tx(conn, key, record, update_token=False)
+        for names in projection_pages(directory / "quarantine", limit=128):
+            marks = ",".join("?" for _ in names)
+            with projection_batch(root, "gateway", self._changes_token_in_tx, expected) as conn:
+                conn.execute("INSERT OR IGNORE INTO gw_ingress_quarantine(name,expires_at) "
+                             f"SELECT key,mtime_ns/1000000000.0+? FROM kept_files WHERE family=? AND key IN ({marks})",
+                             (_KEPT_INGRESS_RETENTION_SECONDS, _KEPT_INGRESS_QUARANTINE_FAMILY, *names))
+
+        # 清旧的定位行也分批；核对源代数，原件同时有改动就不宣布完整。
+        for table in ("gw_ingress_entries", "gw_ingress_correlation", "gw_ingress_lanes", "gw_ingress_auth"):
+            query = (f"SELECT ingress_id FROM {table} p WHERE ingress_id>? AND NOT EXISTS "
+                     "(SELECT 1 FROM kept_files k WHERE k.family=? AND k.key=p.ingress_id||'.json') "
+                     "ORDER BY ingress_id LIMIT ?")
+            for keys in stale_projection_pages(root, "gateway", query, (_KEPT_INGRESS_RECORD_FAMILY,), limit=128):
+                with projection_batch(root, "gateway", self._changes_token_in_tx, expected) as conn:
+                    for key in keys:
+                        self.settle_in_tx(conn, key, None, update_token=False)
+        for table, col, source_key, family, condition in (
+            ("gw_ingress_quarantine", "name", "p.name", _KEPT_INGRESS_QUARANTINE_FAMILY, ""),
+            ("gw_ingress_meta", "key", "substr(p.key,11)||'.json'", _KEPT_INGRESS_RECORD_FAMILY,
+             "AND p.key GLOB 'unindexed:*'"),
+        ):
+            query = (f"SELECT {col} FROM {table} p WHERE {col}>? {condition} AND NOT EXISTS "
+                     f"(SELECT 1 FROM kept_files k WHERE k.family=? AND k.key={source_key}) ORDER BY {col} LIMIT ?")
+            for keys in stale_projection_pages(root, "gateway", query, (family,), limit=128):
+                with projection_batch(root, "gateway", self._changes_token_in_tx, expected) as conn:
+                    conn.executemany(f"DELETE FROM {table} WHERE {col}=?", ((key,) for key in keys))
+        def publish(conn):
+            conn.execute("INSERT OR REPLACE INTO gw_ingress_meta VALUES ('auth_coverage','1')")
+            conn.execute("INSERT OR REPLACE INTO gw_ingress_meta VALUES ('indexed_changes_v2',?)", (expected,))
+
+        adopt(expected, publish)
 
     @staticmethod
     def _lane_head_in_tx(conn: sqlite3.Connection, scope: str):
@@ -752,9 +803,12 @@ class KeptIngressIndex:
         record,
         *,
         update_token: bool = True,
+        unreadable_reason: str | None = None,
     ) -> None:
-        if update_token:
+        if unreadable_reason is None:
             conn.execute("DELETE FROM gw_ingress_meta WHERE key = ?", ("unindexed:" + ingress_id,))
+        else:
+            conn.execute("INSERT OR REPLACE INTO gw_ingress_meta VALUES (?,?)", ("unindexed:" + ingress_id, unreadable_reason))
         awaiting_auth = record is not None and record.state == INGRESS_PENDING_AUTH
         auth = (record.channel, record.user_id, record.created_at) if awaiting_auth else None
         ingress = correlation = lane = None
@@ -784,7 +838,8 @@ class KeptIngressIndex:
         ).fetchone()
         scopes = {row[0] for row in (old_lane, lane) if row is not None}
         if auth is None:
-            conn.execute("DELETE FROM gw_ingress_auth WHERE ingress_id = ?", (ingress_id,))
+            if unreadable_reason is None:
+                conn.execute("DELETE FROM gw_ingress_auth WHERE ingress_id = ?", (ingress_id,))
         else:
             conn.execute(
                 "INSERT OR REPLACE INTO gw_ingress_auth VALUES (?, ?, ?, ?)",
@@ -820,15 +875,17 @@ class KeptIngressIndex:
             else:
                 conn.execute("INSERT OR REPLACE INTO gw_ingress_lane_heads VALUES (?, ?, ?, ?)", head)
         if update_token:
-            self._sync_token_in_tx(conn)
+            self._sync_token_in_tx(conn, _KEPT_INGRESS_RECORD_FAMILY)
 
-    def quarantine_put_in_tx(self, conn: sqlite3.Connection, name: str, expires_at: float) -> None:
+    def quarantine_put_in_tx(self, conn: sqlite3.Connection, name: str, expires_at: float, *, update_token=True) -> None:
         conn.execute("INSERT OR REPLACE INTO gw_ingress_quarantine VALUES (?, ?)", (name, expires_at))
-        self._sync_token_in_tx(conn)
+        if update_token:
+            self._sync_token_in_tx(conn, _KEPT_INGRESS_QUARANTINE_FAMILY)
 
-    def quarantine_drop_in_tx(self, conn: sqlite3.Connection, name: str) -> None:
+    def quarantine_drop_in_tx(self, conn: sqlite3.Connection, name: str, *, update_token=True) -> None:
         conn.execute("DELETE FROM gw_ingress_quarantine WHERE name = ?", (name,))
-        self._sync_token_in_tx(conn)
+        if update_token:
+            self._sync_token_in_tx(conn, _KEPT_INGRESS_QUARANTINE_FAMILY)
 
     @staticmethod
     def _has_table(conn: sqlite3.Connection, table_name: str) -> bool:

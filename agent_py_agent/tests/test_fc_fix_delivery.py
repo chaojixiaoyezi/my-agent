@@ -1,8 +1,17 @@
 """单一虚构用户的本地收发账；不用飞书服务。"""
+import json
+import sqlite3
+from contextlib import closing
+from types import SimpleNamespace
+
 import pytest
 
 from agent_py_agent.agent.adapter import host_delivery_settlement as settlement
-from agent_py_agent.agent.adapter.delivery import GatewayReplyDeliveryStore, PendingGatewayReply, _HostSettlementIO
+from agent_py_agent.agent.adapter.delivery import (
+    GatewayReplyDeliveryStore,
+    PendingGatewayReply,
+    _HostSettlementIO,
+)
 from agent_py_agent.agent.adapter.ingress import GatewayIngressStore, build_gateway_ingress_record
 from agent_py_agent.agent.adapter.lifecycle_records import adapter_lifecycle_records
 from agent_py_agent.agent.io.projection_read_error import ProjectionReadUnavailableError
@@ -27,14 +36,16 @@ def test_pending_index_and_single_read_agree_on_saved_records(tmp_path):
                 "SELECT value, count(*) FROM ch_delivery_meta WHERE key GLOB 'unreadable_pending:*' GROUP BY value"
             )] == [("expected_object", 1)]
 
+
 def test_ingress_coverage_tracks_saved_items_until_each_is_indexed(tmp_path):
     root = tmp_path / "channel-delivery"
     store = GatewayIngressStore(root)
     records = [
         build_gateway_ingress_record(channel="feishu", user_id="owner", conversation_id="room",
-                                     provider_message_id=key, content="hello", metadata={}, timestamp=1, now=1)
+                                     provider_message_id=key, content="hello", metadata={"owner_id": "owner"}, timestamp=1, now=1)
         for key in ("one", "two")
     ]
+
     def coverage():
         return adapter_lifecycle_records(root, allowed_owners=frozenset({"owner"}))["coverage"]["state"]
 
@@ -53,6 +64,7 @@ def test_ingress_coverage_tracks_saved_items_until_each_is_indexed(tmp_path):
             assert issues == ([("expected_object", left)] if left else [])
             assert coverage() == ("partial" if left else "complete")
 
+
 def test_half_migrated_ledger_reads_each_family_from_its_own_source(tmp_path):
     store = GatewayReplyDeliveryStore(tmp_path / "channel-delivery")
     row = PendingGatewayReply("request", "feishu", "owner", "message")
@@ -67,6 +79,7 @@ def test_half_migrated_ledger_reads_each_family_from_its_own_source(tmp_path):
             store.pending()
         assert status.value.reason == "projection_incomplete"
 
+
 def test_directory_to_key_cursor_keeps_published_counts_not_the_running_subtotal(tmp_path):
     published = {"as_of": 12, "by_reason": {"DELIVERY_RECIPIENT_REJECTED": 2}, "count_complete": True}
     old = {**published, "phase": "sent", "scan": {"directory_identity": [1, 2], "offset": 3},
@@ -75,17 +88,20 @@ def test_directory_to_key_cursor_keeps_published_counts_not_the_running_subtotal
     assert not result["complete"]
     assert result["cursor"] == {**published, "phase": "pending"}
 
+
 def test_new_ordinary_pending_before_cursor_is_visited_in_same_round(tmp_path, monkeypatch):
     store = GatewayReplyDeliveryStore(tmp_path / "channel-delivery")
     low, high = sorted((PendingGatewayReply(key, "feishu", "owner", key) for key in ("first", "second")),
                        key=lambda r: store._pending_path(r.stable_id).name)
-    monkeypatch.setattr(settlement.time, "monotonic", lambda: 1.0)
+    monkeypatch.setattr(settlement, "time", SimpleNamespace(monotonic=lambda: 1.0))
     with kept_files.writable_process_scope():
         store.put_if_absent(high)
         target = store._kept_target()
+
         def page(cursor):
             return settlement._advance_kept_page(_HostSettlementIO, store.root, target, cursor, 100,
                                                   items=1, size=4 * settlement._RECORD_BYTES, deadline=None)
+
         first = page({"phase": "pending"})
         assert first["cursor"]["scan"]["after_key"] == store._pending_path(high.stable_id).name
         store.put_if_absent(low)
@@ -93,19 +109,23 @@ def test_new_ordinary_pending_before_cursor_is_visited_in_same_round(tmp_path, m
         assert second["cursor"]["phase"] == "pending"
         assert second["cursor"]["scan"]["after_key"] == store._pending_path(low.stable_id).name
 
+
 def test_normal_census_checkpoint_requests_a_nonblocking_write(tmp_path, monkeypatch):
     store = GatewayReplyDeliveryStore(tmp_path / "channel-delivery")
     with kept_files.writable_process_scope():
         store._kept_target()
         waits = []
         begin = kept_files._begin_write
+
         def observed(conn, path, wait_ms):
             waits.append(wait_ms)
             return begin(conn, path, wait_ms)
+
         monkeypatch.setattr(kept_files, "_begin_write", observed)
         saved = settlement._publish_kept_shared_cursor(tmp_path, "gateway", "", {"phase": "pending"},
                                                       settlement.time.monotonic() + 5)
         assert saved and waits == [0]
+
 
 def test_saved_content_budget_reads_metadata_and_only_meters_materialized_bodies(tmp_path):
     store = GatewayReplyDeliveryStore(tmp_path / "channel-delivery")
@@ -118,3 +138,78 @@ def test_saved_content_budget_reads_metadata_and_only_meters_materialized_bodies
         assert omitted is None and metadata.st_size == len(body) and meter == [0]
         exact, current = settlement._bounded_kept_record(path, len(body), meter)
         assert exact == body and current == metadata and meter == [len(body)]
+
+def test_multipage_backfill_publishes_after_the_last_outbound_and_inbound_page(tmp_path, monkeypatch):
+    root = tmp_path / "channel-delivery"
+    outbound = GatewayReplyDeliveryStore(root)
+    inbound = GatewayIngressStore(root)
+    pages = {"records": [], "pending": []}
+    listing = kept_files.listing_page
+
+    def counted(directory, *, after, limit):
+        result = listing(directory, after=after, limit=limit)
+        if directory.name in pages:
+            table, key = (("gw_ingress_meta", "indexed_changes_v2") if directory.name == "records"
+                          else ("ch_delivery_meta", "indexed_pending_v2"))
+            with kept_files.read_connection(tmp_path) as db:
+                assert db.execute(f"SELECT value FROM {table} WHERE key=?", (key,)).fetchone() is None
+            pages[directory.name].append(len(result[0]))
+        return result
+
+    with kept_files.writable_process_scope():
+        for n in range(129):
+            name = str(n)
+            reply = PendingGatewayReply(name, "feishu", "owner", name)
+            put_kept(outbound._pending_path(name), reply.to_dict())
+            incoming = build_gateway_ingress_record(channel="feishu", user_id="owner", conversation_id="room",
+                                                    provider_message_id=name, content="hello", metadata={"owner_id": "owner"},
+                                                    timestamp=1, now=1)
+            put_kept(inbound._record_path(incoming.ingress_id), incoming.to_dict())
+        monkeypatch.setattr(kept_files, "listing_page", counted)
+        first, after = outbound.pending_page(limit=128)
+        last, _ = outbound.pending_page(limit=128, after=after)
+        inbound.maintenance()
+        assert pages == {"pending": [128, 1], "records": [128, 1]}
+        assert len(first) == 128 and len(last) == 1
+        with kept_files.read_connection(tmp_path) as db:
+            assert db.execute("SELECT count(*) FROM gw_ingress_correlation").fetchone()[0] == 129
+
+
+def test_adoption_preserves_the_previous_published_census(tmp_path):
+    root = tmp_path / "channel-delivery"
+    root.mkdir()
+    old = root / "pending.sqlite3"
+    cookie = json.dumps({"host_settle_v1": {"as_of": 10, "by_reason": {"DELIVERY_RECIPIENT_REJECTED": 2},
+                                           "count_complete": True}})
+    with closing(sqlite3.connect(old)) as db, db:
+        db.execute("CREATE TABLE migration(legacy INTEGER,cookie TEXT)")
+        db.execute("INSERT INTO migration VALUES (0,?)", (cookie,))
+    with kept_files.writable_process_scope():
+        store = GatewayReplyDeliveryStore(root)
+        store._kept_target()
+        with kept_files.read_connection(tmp_path) as db:
+            assert db.execute("SELECT value FROM ch_delivery_meta WHERE key='host_settle_cursor'").fetchone()[0] == cookie
+        assert not old.exists()
+
+
+def test_existing_receipt_excludes_ordinary_duplicate_and_preserves_the_saved_pending(tmp_path):
+    store = GatewayReplyDeliveryStore(tmp_path / "channel-delivery")
+    pending = PendingGatewayReply("request", "feishu", "owner", "message")
+    with kept_files.writable_process_scope():
+        put_kept(store._pending_path(pending.stable_id), pending.to_dict())
+        put_kept(store._sent_path(pending.stable_id), {"request_id": "request", "disposition": "sent"})
+        assert store.pending() == [] and store.was_sent("request")
+        assert kept_json(store._pending_path("request")) == pending.to_dict()
+        with kept_files.read_connection(tmp_path) as db:
+            assert db.execute("SELECT count(*) FROM ch_delivery_meta WHERE value='receipt_key_present'").fetchone()[0] == 1
+
+def test_census_waits_for_first_publication_without_building_the_ledger(tmp_path):
+    store = GatewayReplyDeliveryStore(tmp_path / "channel-delivery")
+    row = PendingGatewayReply("request", "feishu", "owner", "message")
+    with kept_files.writable_process_scope():
+        put_kept(store._pending_path(row.stable_id), row.to_dict())
+        state = {"phase": "pending"}
+        result = settlement.advance_page(_HostSettlementIO, store.root, state, 100)
+        assert result["cursor"] == state and not result["complete"]
+        assert result["deferred_reason"] == "projection_incomplete"
+        assert not kept_files.is_name_marked(tmp_path, "gateway_channel_delivery_pending_ledger", scope="gateway")

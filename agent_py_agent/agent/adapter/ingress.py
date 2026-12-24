@@ -892,11 +892,12 @@ class GatewayIngressStore:
                 with locked_json_path(path), kept_files.transaction(gw_root, scope="gateway", durable=False) as conn:
                     exists = kept_files.exists(path)
                     record = self._read_record(path) if exists else None
+                    retired = False
                     if record is not None and record.state == "completed" and record.updated_at < cutoff:
-                        kept_files.remove(path, missing_ok=True, durable=False)
+                        retired = kept_files.remove(path, missing_ok=True, durable=False)
                         exists, record = False, None
                     if not exists or record is not None:
-                        kidx.settle_in_tx(conn, ingress_id, record)
+                        kidx.settle_in_tx(conn, ingress_id, record, update_token=retired)
             for ingress_id in kidx.expired_auth_keys(cutoff):
                 path = self._record_path(ingress_id)
                 try:
@@ -906,7 +907,7 @@ class GatewayIngressStore:
                             terminal = replace(record, state="completed", updated_at=current_time, auth_expired=True)
                             self._write_kept_indexed_in_tx(conn, kidx, path, terminal)
                         elif not kept_files.exists(path):
-                            kidx.settle_in_tx(conn, ingress_id, None)
+                            kidx.settle_in_tx(conn, ingress_id, None, update_token=False)
                 except (OSError, ValueError) as exc:  # keep: unreadable or busy pending-auth row stays preserved for next prune pass
                     _LOGGER.warning("cannot expire pending gateway ingress id=%r error=%s", ingress_id, exc)
             for name in kidx.quarantine_expired(current_time):
@@ -917,14 +918,14 @@ class GatewayIngressStore:
                     try:
                         st = kept_files.stat(path)
                     except FileNotFoundError:  # absent: quarantine row already removed
-                        kidx.quarantine_drop_in_tx(conn, name)
+                        kidx.quarantine_drop_in_tx(conn, name, update_token=False)
                     else:
                         mtime_s = st.st_mtime_ns / 1_000_000_000.0
                         if mtime_s < cutoff:
-                            kept_files.remove(path, missing_ok=True, durable=False)
-                            kidx.quarantine_drop_in_tx(conn, name)
+                            retired = kept_files.remove(path, missing_ok=True, durable=False)
+                            kidx.quarantine_drop_in_tx(conn, name, update_token=retired)
                         else:
-                            kidx.quarantine_put_in_tx(conn, name, mtime_s + _TERMINAL_RETENTION_SECONDS)
+                            kidx.quarantine_put_in_tx(conn, name, mtime_s + _TERMINAL_RETENTION_SECONDS, update_token=False)
             return
         self._ensure_dirs()
         assert self._index is not None
@@ -963,9 +964,6 @@ class GatewayIngressStore:
             return
         kept_ctx = self._resolve_kept(create=False)
         if kept_ctx is not None:
-            _, index = kept_ctx
-            if index is not None:
-                index.refresh_coverage(self._stored_record)
             return
         self._ensure_dirs()
         with self._scan_lock:
@@ -1185,14 +1183,17 @@ class GatewayIngressStore:
     def _stored_record(raw: bytes, expected_stem: str) -> GatewayIngressRecord | str:
         try:
             payload = json.loads(raw.decode("utf-8"))
-            if not isinstance(payload, dict):
-                return "expected_object"
+        except (ValueError, RecursionError) as exc:
+            return "invalid_json:" + type(exc).__name__
+        if not isinstance(payload, dict):
+            return "expected_object"
+        try:
             record = GatewayIngressRecord.from_dict(payload)
-            if record.ingress_id != expected_stem:
-                return "canonical_key_mismatch"
-            return record
         except (ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
-            return type(exc).__name__
+            return "invalid_ingress_record:" + type(exc).__name__
+        if record.ingress_id != expected_stem:
+            return "canonical_key_mismatch"
+        return record
 
     def _decode_record_bytes(self, raw: bytes, expected_stem: str) -> GatewayIngressRecord | None:
         record = self._stored_record(raw, expected_stem)
@@ -1232,14 +1233,14 @@ class GatewayIngressStore:
         resolved = resolve_kept_ingress_root(self.root, create=create)
         if resolved is None:
             return None
-        gw_root, active, cur_id = resolved
+        gw_root, active, _cur_id = resolved
         if not active:
             return gw_root, None
         with self._lock:
             if self._kept_idx is None or self._kept_idx.gw_root != gw_root:
                 self._kept_idx = KeptIngressIndex(gw_root, self.root)
             kidx = self._kept_idx
-        kidx.ensure_ready(self._stored_record, cur_id=cur_id)
+        kidx.ensure_ready(self._stored_record)
         return gw_root, kidx
 
     def _read_record(self, path: Path) -> GatewayIngressRecord | None:

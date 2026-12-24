@@ -17,6 +17,7 @@ from ..common.nofollow_fs import (
     write_bytes_atomic_beneath,
 )
 from ..common.strict_json import decode_strict_json
+from ..io.projection_read_error import ProjectionReadUnavailableError
 from .feishu_receipt_policy import FEISHU_NATIVE_WINDOW_SECONDS, recipient_rejection
 
 # 目录描述符支持由解释器决定，分页时不再重复查询同一个可变集合。
@@ -373,7 +374,8 @@ def _advance_kept_page(io, root, kept_target, cursor, now, *, items, size, deadl
         if expected_changes is not None and start_changes != expected_changes:
             after_key = ''
             counts = _counts()
-            unreadable = False
+            if phase == 'pending':
+                unreadable = False
         rows = conn.execute(
             'SELECT key FROM kept_files WHERE family = ? AND key > ? ORDER BY key LIMIT ?',
             (fam_name, after_key, count),
@@ -396,14 +398,14 @@ def _advance_kept_page(io, root, kept_target, cursor, now, *, items, size, deadl
             raise
         except FileNotFoundError:  # absent: kept row disappeared between key listing and visit
             changed = False
-        except (OSError, sqlite3.Error) as exc:  # keep: busy schedules minute recheck; other errors mark count partial
+        except (OSError, sqlite3.Error) as exc:  # keep: an unverified row stays put; busy keeps the minute recheck, both phases report partial
             code = exc.sqlite_errorcode if isinstance(exc, sqlite3.Error) and 'sqlite_errorcode' in exc.__dict__ else 0
             busy = isinstance(exc, (BlockingIOError, TimeoutError)) or (code & 255) in (
                 sqlite3.SQLITE_BUSY,
                 sqlite3.SQLITE_LOCKED,
             )
             retry_soon |= busy
-            unreadable |= phase == 'sent' or not busy
+            unreadable = True
             changed = False
         except (ValueError, TypeError, OverflowError, RecursionError):  # keep: malformed payload stays in DB and marks count partial
             unreadable = True
@@ -455,7 +457,10 @@ def settle_before_explicit_retry(io, store, expected, now):
                 store._volatile_sent.add(expected.stable_id)
                 store._volatile_pending.pop(expected.stable_id)
     else:
-        kept_target = io.resolve_kept_target(store.root, create=False)
+        try:
+            kept_target = io.resolve_kept_target(store.root, create=False)
+        except ProjectionReadUnavailableError:
+            return 'settle_unverified'
         if kept_target is not None:
             try:
                 _settle_one_kept(
@@ -529,7 +534,10 @@ def _verified_directory_available():
 
 def advance_page(io, root, cursor, now, *, items=_PAGE_NAME_COUNT, size=8 * 1024 * 1024, deadline=None):
     """One physical domain, one phase/page. Native cursor rechecks a mutated directory before declaring it complete."""
-    kept_target = io.resolve_kept_target(Path(root), create=False)
+    try:
+        kept_target = io.resolve_kept_target(Path(root), create=False)
+    except ProjectionReadUnavailableError as exc:
+        return {**_result(cursor, False), 'deferred_reason': exc.reason}
     if kept_target is not None:
         return _advance_kept_page(
             io, Path(root), kept_target, cursor, now, items=items, size=size, deadline=deadline
@@ -597,7 +605,10 @@ def advance_owner(io, request):
     if request.legal_hold or Path(request.home.owner_data_dir) != owner / 'data':
         return _result(request.cursor, True)
     root = owner / 'data' / 'channel-delivery'
-    kept_target = io.resolve_kept_target(root, create=False)
+    try:
+        kept_target = io.resolve_kept_target(root, create=False)
+    except ProjectionReadUnavailableError as exc:
+        return {**_result(request.cursor, False), 'deferred_reason': exc.reason}
     if kept_target is not None:
         if not kept_target[4]:
             return _result(request.cursor, True)
@@ -635,7 +646,7 @@ def _publish_kept_shared_cursor(db_root, scope, previous, cursor, deadline):
 
     encoded = json.dumps({'host_settle_v1': cursor}, separators=(',', ':'))
     if time.monotonic() >= deadline:
-        return None
+        raise TimeoutError('host delivery checkpoint page budget expired')
     with kept_files.transaction(db_root, scope=scope, durable=False, wait_ms=0) as conn:
         if previous == '':
             cur = conn.execute("SELECT value FROM ch_delivery_meta WHERE key = 'host_settle_cursor'").fetchone()
@@ -681,7 +692,10 @@ def advance_shared(io, store, now):
     """The adapter owns this store. Only use the already-completed legacy migration's idle cookie, via CAS."""
     if store.root is None:
         return
-    kept_target = io.resolve_kept_target(store.root, create=False)
+    try:
+        kept_target = io.resolve_kept_target(store.root, create=False)
+    except ProjectionReadUnavailableError as exc:
+        return {**_result({}, False), 'deferred_reason': exc.reason}
     if kept_target is not None:
         from ..user_space import kept_files
 
@@ -707,14 +721,19 @@ def advance_shared(io, store, now):
                 return
         if old is None:
             return
-        if not cursor:
-            cursor = {'phase': 'pending'}
-            old = _publish_kept_shared_cursor(db_root, scope, old, cursor, deadline)
-            if old is None:
+        try:
+            if not cursor:
+                cursor = {'phase': 'pending'}
+                old = _publish_kept_shared_cursor(db_root, scope, old, cursor, deadline)
+                if old is None:
+                    return
+            new = advance_page(io, store.root, cursor, now, deadline=deadline)['cursor']
+            if new != cursor and _publish_kept_shared_cursor(db_root, scope, old, new, deadline) is None:
                 return
-        new = advance_page(io, store.root, cursor, now, deadline=deadline)['cursor']
-        if new != cursor and _publish_kept_shared_cursor(db_root, scope, old, new, deadline) is None:
-            return
+        except BlockingIOError:
+            return {**_result(cursor, False), 'deferred_reason': 'checkpoint_busy'}
+        except TimeoutError:
+            return {**_result(cursor, False), 'deferred_reason': 'page_budget_expired'}
         store._host_settle_due = new.get('next_audit_at', 0)
         return
     if not _verified_directory_available():
