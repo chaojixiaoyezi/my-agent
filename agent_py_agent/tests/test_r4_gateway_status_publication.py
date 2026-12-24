@@ -240,10 +240,9 @@ def test_status_counts_wake_once_for_new_complete_frame_without_maintenance(tmp_
     from agent_py_agent.agent.gateway_parts import http_handlers, read_views
     from agent_py_agent.agent.gateway_parts.io import write_gateway_request
     from agent_py_agent.agent.gateway_parts.read_views import ReadView
+    from agent_py_agent.agent.user_space import kept_files
     from agent_py_agent.tests.test_gateway_identity_trust import _server
     from agent_py_agent.tests.test_v13_w2_status_result_contract import _wire
-
-    from agent_py_agent.agent.user_space import kept_files
 
     with kept_files.writable_process_scope(False):
         server = _server(tmp_path)

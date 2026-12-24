@@ -12,8 +12,6 @@ from agent_py_agent.agent.gateway_parts.io import (
     gateway_lock_sidecar_dirs,
 )
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
-
-
 from agent_py_agent.agent.user_space import kept_files
 
 
