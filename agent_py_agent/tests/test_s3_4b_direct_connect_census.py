@@ -50,10 +50,23 @@ _REGISTERED = {
     ("agent/local_storage/schema.py", "_connect"): (2, "scoped_connection 工厂（常规连接与只读回退分支）"),
     ("agent/common/runtime_manifest.py", "_static_manifest"): (1, ":memory: 读 SQLite 版本"),
     ("agent/common/native_repairs.py", "loaded_sqlite_source_id"): (1, ":memory: 读 SQLite 源码标识"),
+    ("agent/subagents/services/persistence/run_index.py", "_no_runs_yet"): (1, ":memory: 空工作区只读空索引，不落盘不共用"),
     ("agent/user_space/storage_export.py", "_scratch"): (1, ":memory: 仅反序列化并只读核验独立的导回页像，不打开共享库"),
     ("agent/user_space/owner_directory_index.py", "__init__"): (1, "匿名临时库，SQLite 自建自删，不落 owner 目录"),
     ("agent/conversation/thread_ready_index.py", "put"): (1, "空文件名的 SQLite 匿名临时库，连接关闭即删除"),
     ("agent/conversation/claim_activity_projection.py", "_connection"): (1, "进程私有临时目录里的单条缓存连接，无人共用"),
+    # 2026-12-23 fc 合并存储：一次性只读搬迁旧小库与退回 1208 离线导回旧文件，不走运行时共享池。
+    ("agent/user_space/kept_files.py", "database"): (1, "一次性只读打开待退役的旧小库完成搬迁"),
+    ("agent/adapter/ingress_index.py", "open_retired_sqlite"): (1, "一次性打开待退役的旧入站索引库完成搬迁"),
+    ("agent/gateway_parts/runtime_file_retention.py", "_migrate_legacy_segment_index"): (1, "一次性只读打开旧段索引库完成搬迁"),
+    ("agent/gateway_parts/runtime_file_retention.py", "export_terminal_segments_to_legacy"): (1, "退回 1208 离线导出旧段索引库"),
+    ("agent/conversation/guidance_pending_index.py", "export_guidance_to_files"): (1, "退回 1208 离线导出旧插话索引库"),
+    ("agent/conversation/session_list_index.py", "export_session_task_list_projections"): (1, "退回 1208 离线导出旧会话列表投影库"),
+    ("agent/gateway_parts/history_ledger.py", "export_gateway_history_for_1208"): (1, "退回 1208 离线导出旧网关历史账本库"),
+    ("agent/observability/task_call_retention.py", "export_task_calls_sqlite_for_rollback"): (1, "退回 1208 离线导出旧工具调用库"),
+    ("agent/owner_activity_index.py", "_export_owner_activity"): (1, "退回 1208 离线导出旧活跃索引库"),
+    ("agent/user_space/fr_export_fc_e.py", "_existing_export"): (1, "退回 1208 离线只读核验已有导回库"),
+    ("agent/user_space/fr_export_fc_e.py", "_write_legacy_session_sqlite"): (1, "退回 1208 离线写出旧会话 SQLite"),
 }
 
 
@@ -76,7 +89,10 @@ def _direct_connects():
                 if (relative, owner) == ("agent/conversation/thread_ready_index.py", "put"):
                     # 这项登记只覆盖匿名临时库；改成持久路径就必须重新走预算审查。
                     assert node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == ""
-                if (relative, owner) == ("agent/user_space/storage_export.py", "_scratch"):
+                if (relative, owner) in {
+                    ("agent/user_space/storage_export.py", "_scratch"),
+                    ("agent/subagents/services/persistence/run_index.py", "_no_runs_yet"),
+                }:
                     assert node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == ":memory:"
                 found[(relative, owner)] += 1
     return found

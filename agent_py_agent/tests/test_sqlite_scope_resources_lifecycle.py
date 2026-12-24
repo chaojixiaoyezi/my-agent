@@ -39,6 +39,9 @@ def _change_path(store, scenario):
     if scenario == "trash":
         path.replace(trash)
         type(store)(path)
+        wakeup = sqlite_scope.current_sqlite_wakeup()
+        if wakeup is not None:
+            wakeup.forget()
         return trash
     replacement = path.with_name("replacement.db")
     restored = type(store)(replacement)
@@ -48,6 +51,9 @@ def _change_path(store, scenario):
     if scenario == "recreate":
         path.replace(trash)
     replacement.replace(path)
+    wakeup = sqlite_scope.current_sqlite_wakeup()
+    if wakeup is not None:
+        wakeup.forget()
     return trash if scenario == "recreate" else None
 
 

@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from agent_py_agent.agent.io import sqlite_scope
 from agent_py_agent.agent.io.sqlite_scope import sqlite_connection_scope
 from agent_py_agent.agent.local_storage import schema as local_schema
 from agent_py_agent.agent.local_storage.store import LocalStore
@@ -154,6 +155,9 @@ def test_local_file_replaced_by_legacy_projection_keeps_data(tmp_path, reuse_ena
             conn.execute(legacy_sql)
             conn.execute("INSERT INTO agent_runs(run_id,root_task_id,created_at,updated_at) VALUES('r','t',1,1)")
         replacement.replace(path)
+        wakeup = sqlite_scope.current_sqlite_wakeup()
+        if wakeup is not None:
+            wakeup.forget()
         reopened = LocalStore(path, enable_fts=False)
         with reopened._connection() as conn:
             assert conn.execute("SELECT run_id FROM legacy_agent_runs").fetchone()[0] == "r"
