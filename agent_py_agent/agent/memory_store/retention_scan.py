@@ -1158,6 +1158,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         # Published by replacement, never patched in place. This immutable set
         # is a routing hint only; sharing requires a fresh, complete commit below.
         self.covered_roots = frozenset()
+        self.committed_workspace_roots = (None, ())
         self.token = secrets.token_hex(16)
         self.lock = threading.Lock()
         self.settled = False
@@ -2194,6 +2195,10 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
     # LLM: 发布前提交扫：同一同步调用内重核全部已登记来源；只stat不解析正文故不计条目，单元失配即回到重读。
     # 函数用途: 关闭跨片已核冷源在发布前变化的窗口。
     def _sweep(self):
+        observed = _workspace_thread_roots(self.home, self.committed_workspace_roots)
+        if observed[1] != self.committed_workspace_roots[1]:
+            raise _PinReadChanged(11, "stored workspace thread roots changed", str(self.workspace_inventory))
+        self.committed_workspace_roots = observed
         current = self.contents["pass_token"]
         clean = True
         confirmed_parents = set()  # local to this synchronous commit; never reuse across calls
@@ -2866,21 +2871,28 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             pins.curator_sources[path] = self.sources[path][0]
         pins.curator_complete &= not starts and not ends
 
+    def _include_workspace_root(self, conversation):
+        if conversation not in self.roots:
+            self.roots = (*self.roots, conversation)
+            self.thread_directories.add(conversation / "threads")
+            self.pin_roots.add(conversation / "threads")
+            self._remember_pin_ancestors(conversation / "threads")
+
     def _build(self, policy):
         owner = Path(self.home.owner_home_dir)
         with closing(self._entries(owner)) as stream:
             for _ in stream:
                 yield 1
+        self.committed_workspace_roots = _workspace_thread_roots(self.home, self.committed_workspace_roots)
+        for conversation in self.committed_workspace_roots[1]:
+            self.inventory.add(conversation.parent)
+            self._include_workspace_root(conversation)
+            yield 1
         with closing(self._entries(self.workspace_inventory)) as stream:
             for workspace, directory in stream:
                 if directory:
                     self.inventory.add(workspace)
-                    conversation = workspace / "conversations"
-                    if conversation not in self.roots:
-                        self.roots = (*self.roots, conversation)
-                        self.thread_directories.add(conversation / "threads")
-                        self.pin_roots.add(conversation / "threads")
-                        self._remember_pin_ancestors(conversation / "threads")
+                    self._include_workspace_root(workspace / "conversations")
                     with closing(self._entries(workspace)) as stream:
                         for _ in stream:
                             yield 1
@@ -6091,11 +6103,46 @@ def _trash_actions(
     return actions
 
 
+def _workspace_thread_roots(home, previous=None):
+    """Remember membership only within the existing pin snapshot, bound to this database's identity and revision."""
+    from ..user_space import kept_files
+    from ..user_space.kept_file_families import _valid_wildcard_value
+
+    owner = Path(home.owner_home_dir)
+    workspace = Path(home.owner_workspace_dir)
+    if workspace != owner / "workspace":
+        return None, ()
+    try:
+        with kept_files.readonly_probe_scope(owner) as connection:
+            conn = connection()
+            if conn is None or not kept_files.is_name_marked(owner, "user_ws_conv_thread"):
+                return None, ()
+            row = conn.execute(
+                "SELECT changes FROM kept_families WHERE family='user_ws_conv_thread' AND enabled=1"
+            ).fetchone()
+            if row is None:
+                raise OSError("committed workspace thread family lost its revision")
+            info = kept_files.db_path_for_root(owner, "user").stat(follow_symlinks=False)
+            stamp = (info.st_dev, info.st_ino, int(row[0]))
+            if previous is not None and stamp == previous[0]:
+                return previous
+            roots = []
+            for name in kept_files.probe_wildcard_prefixes(owner, "user_ws_conv_thread"):
+                if not _valid_wildcard_value(name):
+                    raise OSError("invalid workspace name in committed thread family")
+                root = workspace / "runtime/workspaces" / name / "conversations"
+                kept_files.verify_directory_path(owner, root / "threads")
+                roots.append(root)
+            return stamp, tuple(roots)
+    except sqlite3.Error as exc:
+        raise OSError("committed workspace thread scope is unreadable") from exc
+
+
 # LLM: 用scandir传播发现错误；目录与缺失threads也登记pin失效源，新建会话根不能漏掉，链接仍拒绝。
 # 函数用途: 严格发现标准ConversationStore根（含直连与runtime布局），保证pin发现完整性。
 def _conversation_roots(home: object, explicit: tuple[Path, ...]) -> tuple[Path, ...]:
     from ..user_space import kept_files
-    from ..user_space.kept_file_families import _valid_wildcard_value, resolve_kept_dir_ref
+    from ..user_space.kept_file_families import resolve_kept_dir_ref
 
     discovered = list(explicit)
     owner_home = getattr(home, "owner_home_dir", None)
@@ -6116,11 +6163,9 @@ def _conversation_roots(home: object, explicit: tuple[Path, ...]) -> tuple[Path,
                     raise OSError("retention discovery child is a symlink", entry.path)
                 if entry.is_dir(follow_symlinks=False):
                     discovered.append(Path(entry.path) / "conversations")
-    if owner_home is not None and runtime == Path(owner_home) / "workspace/runtime/workspaces":
-        for name in kept_files.probe_wildcard_prefixes(Path(owner_home), "user_ws_conv_thread"):
-            if not _valid_wildcard_value(name):
-                raise OSError("invalid workspace name in committed thread family")
-            discovered.append(runtime / name / "conversations")
+    if owner_home is not None:
+        _, committed = _workspace_thread_roots(home)
+        discovered.extend(committed)
     result: list[Path] = []
     for raw in dict.fromkeys(discovered):
         path = Path(raw).expanduser()

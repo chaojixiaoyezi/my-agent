@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from agent_py_agent.agent.conversation import ConversationStore
+from agent_py_agent.agent.conversation.models import ConversationThread
 from agent_py_agent.agent.memory_store import conversation_rows, retention_apply, retention_scan
 from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionScanBudget
 from agent_py_agent.agent.user_space import kept_files
@@ -180,3 +181,12 @@ def test_permanent_purge_only_consumes_the_witnessed_threads_usage(tmp_path, wit
     assert report.held_conversations[purge.preservation_reason] == 1
     assert store.model_usage.events_report(thread.thread_id) == ([] if witnessed else [event], [])
     assert store.model_usage.events_report(sibling.thread_id) == ([sibling_event], [])
+
+def test_live_plan_finds_an_expired_thread_in_a_database_only_workspace(tmp_path):
+    home, service = _owner(tmp_path)
+    root = Path(home.owner_workspace_dir) / "runtime/workspaces/records-only/conversations"
+    thread = ConversationThread(thread_id="thread-retired", canonical_user_id="sample", updated_at=OLD)
+    put_kept(root / "threads/thread-retired.json", thread.to_dict())
+    assert not (root / "threads/thread-retired.json").exists()
+    report = _plan_completed(service, now=NOW)
+    assert any(action.path == root / "threads/thread-retired.json" for action in report.actions), report.errors
