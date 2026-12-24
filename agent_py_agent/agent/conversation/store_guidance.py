@@ -141,9 +141,7 @@ class GuidanceStore:
             raise ValueError("guidance dedupe_key is required")
         digest = _guidance_input_digest(request)
         receipt_path = self.storage.guidance_dedupe_path(key)
-        self.ledger.pending_index().ensure_db_active(blocking=blocking, deadline=deadline)
-        check_io_deadline(deadline)
-        with self.ledger.receipt_guard(receipt_path, blocking=blocking):
+        with self.ledger.receipt_guard(receipt_path, **options):
             check_io_deadline(deadline)
             receipt = self.ledger.read_receipt(receipt_path, **options)
             check_io_deadline(deadline)
@@ -333,6 +331,7 @@ class GuidanceStore:
         input_request_id = str(gateway_input_request_id or "").strip()
         if not input_request_id:
             return None, ""
+        self.ledger.pending_index().ensure_db_active()
         index_path = self.storage.guidance_input_index_path(input_request_id)
         report = read_json_file_report(index_path, context="conversation.guidance_input_index.read")
         if report.load_error is not None:

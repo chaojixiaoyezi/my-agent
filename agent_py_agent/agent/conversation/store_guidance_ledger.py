@@ -133,10 +133,10 @@ class GuidanceLedger:
     def write_receipt(self, path, payload, *, writer=None, blocking=True, deadline=None):
         options = {} if blocking and deadline is None else {"blocking": blocking, **({} if deadline is None else {"deadline": deadline})}
         kept = _kept_files()
+        self._pending.ensure_db_active(blocking=blocking, deadline=deadline)
         ref = kept.active_ref(path)
         if ref is not None and (writer is None or writer is write_json_file_atomic):
             check_io_deadline(deadline)
-            self._pending.ensure_db_active(blocking=blocking, deadline=deadline)
             with self._db_record_write(ref, path, payload, options):
                 self.repair_projections(GuidanceOnceReceipt.from_dict(payload), **options)
             note_storage_guidance_mutation(self.storage)
@@ -163,7 +163,10 @@ class GuidanceLedger:
 
     # 函数用途: 为单条 guidance 回执提供进程内有序锁与数据库乐观版本作用域，登记类启用时不落伴生锁文件。
     @contextmanager
-    def receipt_guard(self, receipt_path: Path, *, blocking: bool = True):
+    def receipt_guard(self, receipt_path: Path, *, blocking: bool = True, deadline: float | None = None):
+        # 通用 active_ref 也会触发首次搬家；先走本域旧件冲突规则，不让直接查询先收掉另一份。
+        self._pending.ensure_db_active(blocking=blocking, deadline=deadline)
+        check_io_deadline(deadline)
         kept = _kept_files()
         if kept.active_ref(receipt_path) is not None:
             lock_key = receipt_path.with_name(f"__transition_{receipt_path.name}")
@@ -181,6 +184,7 @@ class GuidanceLedger:
         turn_id = str(expected_turn_id or "").strip()
         if not turn_id:
             raise ValueError("guidance turn transition requires expected_turn_id")
+        self._pending.ensure_db_active(blocking=blocking)
         digest = hashlib.sha256(turn_id.encode("utf-8")).hexdigest()
         kept = _kept_files()
         turn_probe = self.storage.guidance_turn_index_dir / digest / "__turn_transition.json"

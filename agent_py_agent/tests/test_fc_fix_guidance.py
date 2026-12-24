@@ -425,3 +425,28 @@ def test_retirement_counts_two_newer_sources_and_only_removes_the_unchanged_one(
         sources.finish()
     assert first.read_bytes() == second.read_bytes() == b"new local version"
     assert not unchanged.exists() and later.read_bytes() == b"created after preparation"
+
+
+def test_direct_receipt_lookup_keeps_both_different_versions_after_reopen(tmp_path):
+    owner = tmp_path / "home/owners/local/alice"
+    store = ConversationStore(owner / "conversations", initialize=False)
+    path = store.storage.guidance_dedupe_path("same")
+    with kept_files.writable_process_scope():
+        try:
+            store.guidance.append_once({"target_type": "thread", "target_id": "t", "message": "current"},
+                                       dedupe_key="same")
+            native = kept_bytes(path)
+            kept_files.close_connections(owner, scope="user")
+            record = json.loads(native)
+            record["entry"]["message"] = "different old copy"
+            record["input_digest"] = _guidance_input_digest(record["entry"])
+            older = json.dumps(record).encode()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(older)
+            with pytest.raises(GuidanceIndexIncomplete, match="legacy_json_content_conflict count=1"):
+                store.guidance.receipt("same")
+            assert path.read_bytes() == older
+            with kept_files.writable_process_scope(False):
+                assert kept_bytes(path) == native
+        finally:
+            kept_files.close_connections(owner, scope="user")
