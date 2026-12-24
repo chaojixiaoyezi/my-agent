@@ -961,26 +961,21 @@ def _settle_main_agent_run(agent, params: RunParams, result) -> None:
         return
     if _task_local_continuation_keeps_attempt_open(agent, params, result):
         return
-    facts = RunCloseoutFacts(
-        runtime_status=str(getattr(result, "runtime_status", "") or "").strip(),
-        runtime_reason=str(getattr(result, "runtime_reason", "") or "").strip(),
-        runtime_source=str(getattr(result, "runtime_source", "") or "").strip(),
-        tool_rounds=int(getattr(result, "tool_rounds", 0) or 0),
+    runtime_status = str(getattr(result, "runtime_status", "") or "").strip()
+    settle_run = partial(
+        _settle_main_agent_run_status,
+        agent,
+        run_id=str(params.run_id or "").strip(),
+        attempt_id=str(params.attempt_id or "").strip(),
+        facts=RunCloseoutFacts(
+            runtime_status=runtime_status,
+            runtime_reason=str(getattr(result, "runtime_reason", "") or "").strip(),
+            runtime_source=str(getattr(result, "runtime_source", "") or "").strip(),
+            tool_rounds=int(getattr(result, "tool_rounds", 0) or 0),
+        ),
     )
-    run_id = str(params.run_id or "").strip()
-
-    def settle_run() -> None:
-        _settle_main_agent_run_status(agent, run_id=run_id, attempt_id=str(params.attempt_id or "").strip(), facts=facts)
-
-    # 等输入的片还要先拿配额锁再核对原输入，不能和收口合成一笔。
-    waits_for_input = facts.runtime_source == 'input_dependency'
-    if not waits_for_input and settle_run_and_task_together(
-        getattr(getattr(agent, "subagents", None), "runtime_db", None), getattr(agent, "conversation_store", None),
-        settle_run, run_id=run_id, task_id=str(getattr(params, "task_id", "") or run_id),
-    ):
-        return
-    settle_run()
-    if waits_for_input:
+    if str(getattr(result, 'runtime_source', '') or '') == 'input_dependency':
+        settle_run()  # 等输入的片还要先拿配额锁再核对原输入，不能和收口合成一笔
         from ..conversation.input_dependencies import input_dependency_access
         from ..conversation.task_run_closeout import settle_retired_input_run
 
@@ -991,6 +986,10 @@ def _settle_main_agent_run(agent, params: RunParams, result) -> None:
             if isinstance(dependency, dict) and isinstance(dependency.get('input_id'), str):
                 settle_retired_input_run(inputs, inputs.runtime_db, dependency['input_id'],
                     run_id=params.run_id, attempt_id=params.attempt_id)
+    elif _settle_terminal_conversation_task_run(agent, params, partial(settle_run_and_task_together, settle_run)):
+        return
+    else:
+        settle_run()
     _settle_terminal_conversation_task_run(agent, params)
 
 
@@ -998,8 +997,8 @@ def _settle_main_agent_run(agent, params: RunParams, result) -> None:
 # 根终态、任务链接终态或确实不存在、代理树终态或静止等裁决只属于 conversation/task_run_closeout.settle_terminal_task_run；
 # Gateway 的 /recover 子代理分支也调用它，gateway_parts 不可导入 agent_core，两个调用方必须保持共用该函数。
 # 函数用途: 在任一代理执行收口后核对持久会话任务状态，并幂等关闭整棵任务执行总账；没有会话任务的请求在代理树结束后同样关闭。
-def _settle_terminal_conversation_task_run(agent: object, params: object) -> None:
-    settle_terminal_task_run(
+def _settle_terminal_conversation_task_run(agent: object, params: object, settle=settle_terminal_task_run) -> bool | None:
+    return settle(
         getattr(getattr(agent, "subagents", None), "runtime_db", None),
         getattr(agent, "conversation_store", None),
         run_id=str(getattr(params, "run_id", "") or ""),

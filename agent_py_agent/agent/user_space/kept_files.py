@@ -229,6 +229,7 @@ class _ThreadTxnState(threading.local):
         self.conns: dict[str, sqlite3.Connection] = {}
         self.txn_depth: dict[str, int] = {}
         self.after_commits: dict[str, list[Callable[[], None]]] = {}
+        self.undone: dict[str, sqlite3.Error] = {}  # SQLite 出错时自己撤掉了整笔：最外层照这个错误报，不能当作写成了
         self.lock_scopes: dict[str, int] = {}
         self.observed_revisions: dict[str, int] = {}
         self.readonly_probes: dict[str, _ReadonlyProbeState] = {}
@@ -1015,6 +1016,21 @@ def _begin_write(
             health_metrics.SQLITE_DB_WRITE_WAIT.observe(health_metrics.monotonic() - asked, str(db_path))
 
 
+# LLM: 磁盘满、读写出错时，SQLite 会自己撤掉整笔。里层把错误报上去，中间要是有人咽下了，最外层再提交就是空的，也不报错；
+#   接着去删旧文件、去通知别人，东西就丢了。
+# 函数用途: 里层记过“整笔已经被撤”时，最外层在提交之前把原来的错误报出来。
+def refuse_undone(db_path: Path) -> None:
+    error = _LOCAL.undone.pop(os.path.abspath(db_path), None)
+    if error is not None:
+        raise error
+
+
+# 函数用途: 并进外层的那一段出了错：整笔还在就什么都不记，已经被 SQLite 撤掉才记下来。
+def note_if_undone(db_path: Path, conn: sqlite3.Connection, error: sqlite3.Error) -> None:
+    if not conn.in_transaction:
+        _LOCAL.undone[os.path.abspath(db_path)] = error
+
+
 @contextmanager
 def transaction(
     root: Path,
@@ -1037,6 +1053,9 @@ def transaction(
         _LOCAL.txn_depth[db_key] = depth + 1
         try:
             yield conn
+        except sqlite3.Error as error:
+            note_if_undone(db_path, conn, error)
+            raise
         finally:
             _LOCAL.txn_depth[db_key] = depth
         return
@@ -1055,10 +1074,12 @@ def transaction(
         _LOCAL.after_commits[db_key] = []
         try:
             yield conn
+            refuse_undone(db_path)
         except BaseException:
             _LOCAL.txn_depth.pop(db_key, None)
             _LOCAL.conns.pop(db_key, None)
             _LOCAL.after_commits.pop(db_key, None)
+            _LOCAL.undone.pop(db_key, None)
             broken = False
             try:
                 if conn.in_transaction:
@@ -1143,6 +1164,7 @@ def registered_transaction(db_path: Path) -> Iterator[Callable[[RuntimeWriteFenc
         yield register
     except BaseException:
         after_commits.pop(db_key, None)
+        _LOCAL.undone.pop(db_key, None)
         raise
     finally:
         conns.pop(db_key, None)

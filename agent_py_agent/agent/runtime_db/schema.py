@@ -1599,6 +1599,10 @@ class JoinedRuntimeTransaction(RuntimeWriteFence):
         if not self._connection.in_transaction:
             self._outer.execute('BEGIN IMMEDIATE')
 
+    @property
+    def has_written(self) -> bool:
+        return bool(self._savepoint)
+
     def _begin_write(self, command):
         cursor = None
         if not self._savepoint:
@@ -1629,11 +1633,17 @@ class JoinedRuntimeTransaction(RuntimeWriteFence):
 
 # 函数用途: 并进本线程已经开着的写事务；离开时没提交的改动只撤自己的，行工厂还给外层。
 @contextmanager
-def joined_runtime_transaction(outer) -> Iterator[JoinedRuntimeTransaction]:
+def joined_runtime_transaction(outer, db_path: Path) -> Iterator[JoinedRuntimeTransaction]:
+    from ..user_space import kept_files
+
     conn, row_factory = JoinedRuntimeTransaction(outer), outer.row_factory
     conn.row_factory = sqlite3.Row
     try:
         yield conn
+    except sqlite3.Error as error:
+        if conn.has_written:
+            kept_files.note_if_undone(db_path, conn, error)
+        raise
     finally:
         conn.rollback()
         outer.row_factory = row_factory
@@ -2010,7 +2020,7 @@ class RuntimeSchemaMixin:
     ) -> Iterator[sqlite3.Connection]:
         outer = self._open_thread_transaction()
         if outer is not None:
-            with joined_runtime_transaction(outer) as conn:
+            with joined_runtime_transaction(outer, self.db_path) as conn:
                 yield conn
             return
         if not self.read_only:

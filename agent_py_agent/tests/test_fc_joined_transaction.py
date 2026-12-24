@@ -5,10 +5,11 @@ import json
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 
 import pytest
 
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.io.projection_read_error import ProjectionReadUnavailableError
 from agent_py_agent.agent.io.sqlite_pool import SQLITE_POOL_IDLE_TIMEOUT_SECONDS
 from agent_py_agent.agent.io.sqlite_scope import sqlite_connection_scope
@@ -277,3 +278,38 @@ def test_old_token_ledger_stays_until_the_outermost_transaction_commits(home):
     assert not old.exists()
     with kept_files.read_connection(home, scope="user") as conn:
         assert [tuple(row) for row in conn.execute("SELECT session_id, turn_id FROM tok_turns")] == [("session-a", "t1")]
+
+
+@pytest.mark.parametrize("inner", ["small file", "ledger", "ledger inside a small file"])
+def test_transaction_undone_by_sqlite_is_never_reported_as_saved(home, inner):
+    repo, path, followups = _repo(home), _thread(home), []
+    outer = kept_files.transaction(home, scope="user") if inner.endswith("small file") else repo.transaction()
+    nested = repo.transaction if inner.startswith("ledger") else lambda: kept_files.transaction(home, scope="user")
+    with pytest.raises(sqlite3.OperationalError, match="full"), outer as conn:
+        kept_files.write(path, b'{"n": 1}')
+        kept_files.after_commit(home, lambda: followups.append(1), scope="user")
+        with suppress(sqlite3.OperationalError), nested() as joined:  # 中间有人把错误咽下了
+            _mark(joined, "one")
+            conn.rollback()
+            raise sqlite3.OperationalError("database or disk is full")
+        _mark(conn, "two")
+    assert not followups and not kept_files.exists(path) and _marks(repo) == {}
+    with repo.transaction() as conn:
+        _mark(conn, "three")
+    assert _marks(repo) == {"joined.three": "1"}
+
+
+def test_gateway_transaction_undone_by_sqlite_is_never_reported_as_saved(tmp_path):
+    root, followups = tmp_path / "gateway", []
+    root.mkdir(mode=0o700)
+    kept_files.enable_gateway_on_startup(root)
+    path = gateway_paths_from_root(root).inbox / "req-1.json"
+    with pytest.raises(sqlite3.OperationalError, match="full"), kept_files.transaction(root) as conn:
+        kept_files.write(path, b'{"id": "req-1"}')
+        kept_files.after_commit(root, lambda: followups.append(1))
+        with suppress(sqlite3.OperationalError), kept_files.transaction(root):
+            conn.rollback()
+            raise sqlite3.OperationalError("database or disk is full")
+    assert not followups and not kept_files.exists(path)
+    kept_files.write(path, b'{"id": "req-1"}')
+    assert kept_files.exists(path)

@@ -109,6 +109,7 @@ WORKSPACE_STORE_FILES = frozenset({
     ".create-subagents.guard.lock",
     ".creation-exclusive-generation.lock",
     ".creation-exclusive-generation.lock.lock",
+    "subagent_orphan_supervision.lock",
     ".DS_Store",
 })
 

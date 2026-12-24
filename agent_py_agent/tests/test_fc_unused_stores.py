@@ -137,6 +137,14 @@ def test_a_person_whose_old_stores_are_empty_costs_nothing_at_the_next_start(old
     assert not {"capacity.sqlite3", ".run-index.sqlite3"} & set(opened)
 
 
+def test_the_supervision_lock_of_an_older_version_is_no_subagent(old):
+    """老版本每次巡检都在这个目录里留一个锁文件。"""
+    lock = first_use._project(old, "demo").workspace / "subagent_orphan_supervision.lock"
+    lock.write_text("{}", encoding="utf-8")
+    _a_tick_later()
+    assert first_use._project(old, "demo").workspace_has_no_subagents(verify_disk=True) is True
+
+
 def test_the_first_subagent_uses_the_old_stores(old):
     waiting, other = first_use._project(old, "demo"), first_use._project(old, "demo")
     assert waiting.workspace_has_no_subagents(verify_disk=True) is True

@@ -995,7 +995,7 @@ class RuntimeRepository(
 
         outer = self._open_thread_transaction()
         if outer is not None:
-            with joined_runtime_transaction(outer) as conn:
+            with joined_runtime_transaction(outer, self.db_path) as conn:
                 yield conn
                 conn.commit()
             return
@@ -1007,6 +1007,7 @@ class RuntimeRepository(
                     register(conn)
                 try:
                     yield conn
+                    kept_files.refuse_undone(self.db_path)
                     conn.commit()
                 except BaseException as error:
                     try:

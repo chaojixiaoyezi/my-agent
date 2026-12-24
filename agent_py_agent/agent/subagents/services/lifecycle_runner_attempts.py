@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from ...common.id_generator import new_id as _framework_new_id
+from ...common.step_looks import step_real_path
 from ...runtime_db.operations import RuntimeConflictError
 from ...runtime_errors import DataCorruptionError
 from ..model_capabilities import capability_request_requires_parent_resolution
@@ -766,7 +767,7 @@ def advance_stale_eligibility(agent, *, deadline, limit=_STALE_ELIGIBILITY_PAGE_
     cursor = None if raw_cursor == "absent" else raw_cursor
     if cursor is None and _service_workspace_empty(service):
         return False
-    if not Path(manager.workspace).resolve().is_relative_to(home.resolve()):
+    if not step_real_path(manager.workspace).is_relative_to(step_real_path(home)):
         return False
     if cursor is None:
         cursor = _StaleEligibilityCursor()
