@@ -51,73 +51,75 @@ def _kept_owner_root(facts_dir: Path, *, switch: bool = False) -> Path | None:
     return split[0]
 
 
+def _disk_locator_rows(path: Path, limit: int):
+    descriptor = open_readonly_file_beneath(path.parent, (path.name,))
+    with os.fdopen(descriptor, "rb") as handle:
+        data = read_at_most(handle, 262145)
+    if len(data) > 262144:
+        raise ValueError("run intent locator exceeds byte budget")
+    payload = json.loads(data)
+    if (not isinstance(payload, dict) or payload.get("schema_version") != "run_intent_locator.v1"
+            or not isinstance(payload.get("entries"), list) or len(payload["entries"]) > limit
+            or any(not isinstance(row, dict) or not _directory(row.get("directory")) for row in payload["entries"])):
+        raise ValueError("invalid run intent locator")
+    return payload["entries"]
+
+
+def _locator_read_error(path: Path, exc):
+    error = runtime_error_report(exc, context="run_intent.runtime_fact.read")
+    error.update(path=str(path), source_status="unknown",
+                 error_code="RUN_INTENT_LOCATOR_MISSING" if isinstance(exc, FileNotFoundError) else "RUN_INTENT_LOCATOR_INVALID")
+    return [], [error]
+
+
 def _read_disk_locator(facts_dir: Path, *, limit: int):
     path = _locator_path(facts_dir)
     try:
-        descriptor = open_readonly_file_beneath(path.parent, (path.name,))
-        with os.fdopen(descriptor, "rb") as handle:
-            data = read_at_most(handle, 262145)
-        if len(data) > 262144:
-            raise ValueError("run intent locator exceeds byte budget")
-        payload = json.loads(data)
-        if (not isinstance(payload, dict) or payload.get("schema_version") != "run_intent_locator.v1"
-                or not isinstance(payload.get("entries"), list) or len(payload["entries"]) > limit
-                or any(not isinstance(row, dict) or not _directory(row.get("directory")) for row in payload["entries"])):
-            raise ValueError("invalid run intent locator")
-        return payload["entries"], []
+        return _disk_locator_rows(path, limit), []
     except (OSError, UnicodeError, ValueError) as exc:
-        error = runtime_error_report(exc, context="run_intent.runtime_fact.read")
-        error.update(path=str(path), source_status="unknown",
-                     error_code="RUN_INTENT_LOCATOR_MISSING" if isinstance(exc, FileNotFoundError) else "RUN_INTENT_LOCATOR_INVALID")
-        return [], [error]
+        return _locator_read_error(path, exc)
 
 
-def _unlink_legacy_locator(path: Path) -> None:
-    for candidate in (path, path.with_name(path.name + ".lock")):
+def _adopt_locator(owner_root: Path, path: Path, limit: int, *, for_write: bool) -> bool:
+    name = _LOCATOR_MARKER_FAMILY.name
+    found = os.path.lexists(path)
+    if found:
+        kept_files._CHECKED_LEGACY_FAMILIES.discard(kept_files._family_cache_key(owner_root, _LOCATOR_MARKER_FAMILY))
+
+    def install(conn, _first, older):
+        if not found:
+            return
+        # 普通 OlderFiles.read 会把整页读入且不保留原 no-follow 读法；登记原身份，仍从原有界文件句柄读取。
+        older.note(path)
         try:
-            candidate.unlink()
-        except FileNotFoundError:  # absent: legacy locator or sidecar lock already removed
-            pass
+            rows = _disk_locator_rows(path, limit)
+        except FileNotFoundError:  # absent: 旧页在登记前后被正常收走
+            return
+        for row in rows:
+            key = row["directory"]
+            fields = (str(row.get("request_id") or ""), str(row.get("run_id") or ""), int(row.get("updated_at_ns") or 0))
+            added = conn.execute(
+                "INSERT OR IGNORE INTO runtime_fact_locators(directory, request_id, run_id, updated_at_ns) "
+                "VALUES (?, ?, ?, ?)", (key, *fields),
+            )
+            if not added.rowcount:
+                current = conn.execute("SELECT request_id, run_id, updated_at_ns FROM runtime_fact_locators WHERE directory=?",
+                                       (key,)).fetchone()
+                if tuple(current) != fields:
+                    raise FileExistsError(f"run intent adoption retained 1 conflicting legacy page: {path}")
+
+    return kept_files.adopt_tables(owner_root, name, found=lambda: found, install=install, for_write=for_write)
 
 
 def _import_legacy_locator_if_present(owner_root: Path, facts_dir: Path, *, limit: int):
     path = _locator_path(facts_dir)
-    if not kept_files.is_writable_process() or not os.path.lexists(path):
-        return None
-    rows, errors = _read_disk_locator(facts_dir, limit=limit)
-    if errors:
-        if errors[0].get("error_code") == "RUN_INTENT_LOCATOR_MISSING":
-            return None
-        return [], errors
-    with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
-        marked = conn.execute(
-            "SELECT enabled FROM kept_families WHERE family=?",
-            (_LOCATOR_MARKER_FAMILY.name,),
-        ).fetchone()
-        if marked is None or int(marked[0]) != 1:
-            conn.execute("DELETE FROM runtime_fact_locators")
-            for entry in rows[:limit]:
-                conn.execute(
-                    """INSERT OR REPLACE INTO runtime_fact_locators(directory, request_id, run_id, updated_at_ns)
-                       VALUES (?, ?, ?, ?)""",
-                    (
-                        str(entry["directory"]),
-                        str(entry.get("request_id") or ""),
-                        str(entry.get("run_id") or ""),
-                        int(entry.get("updated_at_ns") or 0),
-                    ),
-                )
-            conn.execute(
-                """INSERT INTO kept_families(family, enabled, changes)
-                   VALUES (?, 1, ?)
-                   ON CONFLICT(family) DO UPDATE SET
-                       enabled = 1,
-                       changes = kept_families.changes + excluded.changes""",
-                (_LOCATOR_MARKER_FAMILY.name, max(1, len(rows))),
-            )
-    kept_files._mark_family_cached(owner_root, _LOCATOR_MARKER_FAMILY)
-    _unlink_legacy_locator(path)
-    return rows, []
+    try:
+        _adopt_locator(owner_root, path, limit, for_write=False)
+    except (OSError, UnicodeError, ValueError, sqlite3.Error) as exc:
+        return _locator_read_error(path, exc)
+    if kept_files.is_name_marked(owner_root, _LOCATOR_MARKER_FAMILY.name):
+        return _read_db_locator(owner_root, facts_dir, limit=limit)
+    return None
 
 
 def _read_db_locator(owner_root: Path, facts_dir: Path, *, limit: int):
@@ -154,8 +156,6 @@ def read_locator(facts_dir: Path, *, limit: int):
     owner_root = _kept_owner_root(facts_dir)
     if owner_root is None:
         return _read_disk_locator(facts_dir, limit=limit)
-    if kept_files.is_family_marked(owner_root, _LOCATOR_MARKER_FAMILY):
-        return _read_db_locator(owner_root, facts_dir, limit=limit)
     imported = _import_legacy_locator_if_present(owner_root, facts_dir, limit=limit)
     if imported is not None:
         return imported
@@ -177,39 +177,13 @@ def update_locator(
         raise ValueError("invalid runtime fact directory")
     owner_root = _kept_owner_root(facts_dir, switch=True)
     if owner_root is not None:
-        legacy_path = _locator_path(facts_dir)
-        legacy_rows: list[dict] = []
-        already_marked = kept_files.is_family_marked(owner_root, _LOCATOR_MARKER_FAMILY)
-        if not already_marked and os.path.lexists(legacy_path):
-            parsed, errors = _read_disk_locator(facts_dir, limit=limit)
-            if not errors:
-                legacy_rows = parsed
         stamp = (
             int(updated_at_ns)
             if updated_at_ns is not None
             else kept_files.stat(facts_dir / directory / "task.json").st_mtime_ns
         )
         with kept_files.transaction(owner_root, scope="user", durable=durable) as conn:
-            if not already_marked:
-                marked = conn.execute(
-                    "SELECT enabled FROM kept_families WHERE family=?",
-                    (_LOCATOR_MARKER_FAMILY.name,),
-                ).fetchone()
-                if marked is None or int(marked[0]) != 1:
-                    conn.execute("DELETE FROM runtime_fact_locators")
-                    for old in legacy_rows:
-                        if old["directory"] != directory:
-                            conn.execute(
-                                """INSERT OR REPLACE INTO runtime_fact_locators(
-                                       directory, request_id, run_id, updated_at_ns
-                                   ) VALUES (?, ?, ?, ?)""",
-                                (
-                                    str(old["directory"]),
-                                    str(old.get("request_id") or ""),
-                                    str(old.get("run_id") or ""),
-                                    int(old.get("updated_at_ns") or 0),
-                                ),
-                            )
+            _adopt_locator(owner_root, _locator_path(facts_dir), limit, for_write=True)
             conn.execute(
                 """INSERT INTO runtime_fact_locators(directory, request_id, run_id, updated_at_ns)
                    VALUES (?, ?, ?, ?)
@@ -234,14 +208,11 @@ def update_locator(
                 (limit,),
             )
             kept_files._bump_family_changes_in_tx(conn, _LOCATOR_MARKER_FAMILY.name)
-        kept_files._mark_family_cached(owner_root, _LOCATOR_MARKER_FAMILY)
-        if not already_marked and os.path.lexists(legacy_path):
-            _unlink_legacy_locator(legacy_path)
         return
 
     path = _locator_path(facts_dir)
     with locked_json_path(path):
-        rows, _errors = _read_disk_locator(facts_dir, limit=limit)
+        rows = _disk_locator_rows(path, limit) if os.path.lexists(path) else []
         stamp = (
             int(updated_at_ns)
             if updated_at_ns is not None
@@ -284,29 +255,14 @@ def bootstrap_locator(facts_dir: Path, *, limit: int):
             if _directory(dir_name):
                 parsed_rows.append((dir_name, int(mtime_ns)))
         parsed_rows.sort(key=lambda item: item[1], reverse=True)
-        with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
-            marked = conn.execute(
-                "SELECT enabled FROM kept_families WHERE family=?",
-                (_LOCATOR_MARKER_FAMILY.name,),
-            ).fetchone()
-            if marked is None or int(marked[0]) != 1:
-                conn.execute("DELETE FROM runtime_fact_locators")
-                for dir_name, mtime_ns in parsed_rows:
-                    conn.execute(
-                        """INSERT OR REPLACE INTO runtime_fact_locators(
-                               directory, request_id, run_id, updated_at_ns
-                           ) VALUES (?, '', '', ?)""",
-                        (dir_name, mtime_ns),
-                    )
-                conn.execute(
-                    """INSERT INTO kept_families(family, enabled, changes)
-                       VALUES (?, 1, ?)
-                       ON CONFLICT(family) DO UPDATE SET
-                           enabled = 1,
-                           changes = kept_families.changes + excluded.changes""",
-                    (_LOCATOR_MARKER_FAMILY.name, max(1, len(parsed_rows))),
+        def install(conn, first, _older):
+            if first:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO runtime_fact_locators(directory, request_id, run_id, updated_at_ns) "
+                    "VALUES (?, '', '', ?)", parsed_rows,
                 )
-        kept_files._mark_family_cached(owner_root, _LOCATOR_MARKER_FAMILY)
+
+        kept_files.adopt_tables(owner_root, _LOCATOR_MARKER_FAMILY.name, found=lambda: False, install=install)
         return
 
     if not facts_dir.is_dir() or _locator_path(facts_dir).exists():

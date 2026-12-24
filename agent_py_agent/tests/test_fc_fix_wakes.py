@@ -124,3 +124,24 @@ def test_planning_cursor_reads_bounded_key_pages(tmp_path, monkeypatch):
     assert sorted(seen) == sorted(expected)
     assert reads and max(n for _, _, n in reads) == 2
     assert any(after for _, after, _ in reads)
+
+def test_outer_commit_retires_the_original_locator_only_after_new_rows_exist(tmp_path):
+    owner = tmp_path / "owners/local/main"
+    facts = owner / "memory_archive/runtime_facts"
+    put_kept(facts / "new/task.json", {"run_id": "new"})
+    page = intents._locator_path(facts)
+    page.parent.mkdir(parents=True, exist_ok=True)
+    old = {"directory": "old", "request_id": "req", "run_id": "old", "updated_at_ns": 1}
+    page.write_text(json.dumps({"schema_version": "run_intent_locator.v1", "entries": [old]}))
+    with kept_files.transaction(owner, scope="user"):
+        intents.update_locator(facts, "new", {"run_id": "new"}, limit=8, updated_at_ns=2)
+        assert page.is_file()
+    assert not page.exists()
+    rows, errors = intents.read_locator(facts, limit=8)
+    assert not errors and [r["directory"] for r in rows] == ["new", "old"]
+
+    reappeared = {**old, "directory": "later", "updated_at_ns": 3}
+    page.write_text(json.dumps({"schema_version": "run_intent_locator.v1", "entries": [reappeared]}))
+    rows, errors = intents.read_locator(facts, limit=8)
+    assert not errors and [r["directory"] for r in rows] == ["later", "new", "old"]
+    assert not page.exists()
