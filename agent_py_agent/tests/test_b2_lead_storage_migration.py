@@ -1575,7 +1575,12 @@ def test_idle_upgrade_paces_owners_and_rechecks_changed_index(tmp_path, monkeypa
     (scoped / "runtime.db-wal").touch()
     worker._store_progress.clear()
     assert worker._advance_owner(scoped, lambda: True)
-    assert calls == [local, scoped, scoped]
+    assert calls == [local, scoped], "an index that is in the file stays there, however often the file is written"
+    (scoped / "runtime.db.new").touch()
+    os.replace(scoped / "runtime.db.new", scoped / "runtime.db")
+    worker._store_progress.clear()
+    assert worker._advance_owner(scoped, lambda: True)
+    assert calls == [local, scoped, scoped], "another file has to be looked at again"
 
 
 def test_idle_shadow_rechecks_on_wal_and_audit_but_keeps_backup_expiration(tmp_path, monkeypatch):

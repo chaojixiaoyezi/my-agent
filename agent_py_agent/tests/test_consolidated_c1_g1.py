@@ -1291,7 +1291,8 @@ def test_controller_retains_unserved_owner_and_future_hint(tmp_path):
     controller = _GatewayOwnerMaintenanceController(SimpleNamespace(agent=agent))
     controller._startup_started_at = time.monotonic() - STARTUP_GRACE_WINDOW_SECONDS - 1
     hints = []
-    controller._wake_hints = SimpleNamespace(note_maintenance=lambda *args, **kwargs: hints.append((args, kwargs)))
+    controller._wake_hints = SimpleNamespace(note_maintenance=lambda *args, **kwargs: hints.append((args, kwargs)),
+                                             maintenance_settled=lambda *_args: False)
     with upgrade.fts_upgrade_tick_scope(deadline=time.monotonic() + 20, max_steps=1):
         controller.tick(now=1000)
     second_key = (identities[1].provider, identities[1].owner_kind, identities[1].owner_id)
