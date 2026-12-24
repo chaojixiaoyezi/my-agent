@@ -12,12 +12,21 @@ from agent_py_agent.agent.gateway_parts import queued_steer_expiry as expiry
 from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.test_gateway_prepared_route_immutability import context as context
 from agent_py_agent.tests.test_gateway_receipt_archive import _settled
 from agent_py_agent.tests.test_v13_w4_conversation_steer_stop import (
     _queued_prepared_steer,
     _terminal_target,
 )
+
+KEPT_VIEW = False
+
+
+@pytest.fixture(autouse=True)
+def _legacy_loose_gateway_receipts():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 def _corrupt_index(tmp_path, damage='header'):

@@ -15,6 +15,15 @@ from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
     ProjectionReadUnavailableError,
     private_projection_connection,
 )
+from agent_py_agent.agent.user_space import kept_files
+
+KEPT_VIEW = False
+
+
+@pytest.fixture(autouse=True)
+def _legacy_loose_gateway_receipts():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 def test_duplicate_retirement_preserves_canonical(tmp_path):
