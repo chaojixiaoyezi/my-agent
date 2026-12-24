@@ -1,11 +1,13 @@
 """普通用户的后台完成、定位页和唤醒通知回归。"""
 from __future__ import annotations
 
+import json
 from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent import run_intent_index as intents
 from agent_py_agent.agent.conversation import store_ledger_retention as retention
 from agent_py_agent.agent.conversation import store_observations as observations
 from agent_py_agent.agent.conversation import store_wake_publication as publication
@@ -92,3 +94,12 @@ def test_paired_publication_holds_one_observation_lock_before_write(tmp_path, mo
     assert first.wake_signal_id == wake.wake_signal_id
     assert trace.count("observation") == 1
     assert trace.index("observation") < trace.index("write")
+
+def test_export_distinguishes_active_empty_from_never_used(tmp_path):
+    owner = tmp_path / "owners/local/main"
+    assert intents.export_runtime_fact_locators(owner) == []
+    with kept_files.transaction(owner, scope="user") as conn:
+        kept_files._bump_family_changes_in_tx(conn, intents._LOCATOR_MARKER_FAMILY.name)
+    (page,) = intents.export_runtime_fact_locators(owner)
+    assert json.loads(page.read_text()) == {"schema_version": "run_intent_locator.v1", "entries": []}
+    assert not kept_files.is_name_marked(owner, intents._LOCATOR_MARKER_FAMILY.name)

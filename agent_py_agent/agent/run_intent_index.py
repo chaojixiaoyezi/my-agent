@@ -387,37 +387,44 @@ def export_runtime_fact_locators(owner_home: Path) -> list[Path]:
         ).fetchone()
         if has_tbl is None:
             return []
-        raw_rows = conn.execute(
-            """SELECT directory, request_id, run_id, updated_at_ns
-                 FROM runtime_fact_locators
-             ORDER BY updated_at_ns DESC, rowid DESC"""
-        ).fetchall()
-    marked = kept_files.is_family_marked(owner_root, _LOCATOR_MARKER_FAMILY)
-    if not raw_rows and not marked:
+        present = conn.execute(
+            "SELECT 1 FROM runtime_fact_locators UNION ALL "
+            "SELECT 1 FROM kept_families WHERE family=? AND enabled=1 LIMIT 1",
+            (_LOCATOR_MARKER_FAMILY.name,),
+        ).fetchone()
+    if present is None:
         return []
-    entries = [
-        {
-            "directory": str(directory),
-            "request_id": str(request_id or ""),
-            "run_id": str(run_id or ""),
-            "updated_at_ns": int(updated_at_ns),
-        }
-        for directory, request_id, run_id, updated_at_ns in raw_rows
-        if _directory(directory)
-    ]
-    written: list[Path] = []
-    if entries:
-        facts_dir = owner_root / "memory_archive" / "runtime_facts"
-        path = _locator_path(facts_dir)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        write_private_text_file_atomic_unlocked(
-            path,
-            json.dumps({"schema_version": "run_intent_locator.v1", "entries": entries}, ensure_ascii=False),
-            durable=True,
-        )
-        written.append(path)
-    with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
+
+    facts_dir = owner_root / "memory_archive" / "runtime_facts"
+    path = _locator_path(facts_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with locked_json_path(path), kept_files.transaction(owner_root, scope="user", durable=True) as conn:
+        rows = conn.execute(
+            "SELECT directory, request_id, run_id, updated_at_ns FROM runtime_fact_locators "
+            "ORDER BY updated_at_ns DESC, rowid DESC"
+        ).fetchall()
+        if not rows and conn.execute(
+            "SELECT 1 FROM kept_families WHERE family=? AND enabled=1", (_LOCATOR_MARKER_FAMILY.name,),
+        ).fetchone() is None:
+            return []
+        entries = []
+        for directory, request_id, run_id, updated_at_ns in rows:
+            if not _directory(directory):
+                raise ValueError(f"run intent export retained {len(rows)} rows: invalid directory")
+            entries.append({"directory": directory, "request_id": request_id, "run_id": run_id,
+                            "updated_at_ns": updated_at_ns})
+        if os.path.lexists(path):
+            existing, errors = _read_disk_locator(facts_dir, limit=len(entries))
+            if errors or existing != entries:
+                raise FileExistsError(f"run intent export retained 1 differing locator: {path}")
+        else:
+            write_private_text_file_atomic_unlocked(
+                path, json.dumps({"schema_version": "run_intent_locator.v1", "entries": entries}, ensure_ascii=False),
+                durable=True,
+            )
         conn.execute("DELETE FROM runtime_fact_locators")
         conn.execute("DELETE FROM kept_families WHERE family=?", (_LOCATOR_MARKER_FAMILY.name,))
-    kept_files._ENABLED_FAMILIES.discard(kept_files._family_cache_key(owner_root, _LOCATOR_MARKER_FAMILY))
-    return written
+        key = kept_files._family_cache_key(owner_root, _LOCATOR_MARKER_FAMILY)
+        kept_files.after_commit(owner_root, lambda: kept_files._ENABLED_FAMILIES.discard(key), scope="user")
+        kept_files.after_commit(owner_root, lambda: kept_files._CHECKED_LEGACY_FAMILIES.discard(key), scope="user")
+    return [path]
