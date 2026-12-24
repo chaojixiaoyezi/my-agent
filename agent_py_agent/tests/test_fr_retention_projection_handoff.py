@@ -145,4 +145,5 @@ def test_real_multislice_pins_and_index_eventually_publish_one_ready_handoff(own
         pytest.fail("body preflight did not finish its own bounded reference check")
     with store._connection() as db:
         assert db.execute("SELECT COUNT(*) FROM records").fetchone()[0] == 258
-    assert body.read_text() == "kept body"
+    reloaded = store.get_record(item.id)
+    assert reloaded is not None and reloaded.content == "kept body"

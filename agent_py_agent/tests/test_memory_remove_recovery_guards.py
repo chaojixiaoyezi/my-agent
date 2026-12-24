@@ -60,8 +60,10 @@ def test_projection_failure_remains_retryable_from_entry(tmp_path, monkeypatch):
     agent, removed = _crashed_agent(tmp_path, indexed=True)
     store = agent.memory.local_store
     [hit] = store.search('备份', source_type='memory')
-    body = store._resolve_content_path(hit.content_path)
-    assert body.read_text()
+    body = store._resolve_content_path(hit.content_path) if hit.content_path else None
+    assert hit.content
+    if body is not None:
+        assert body.read_text()
     delete = store.delete_record
     def failed_delete(*args):
         raise OSError('injected cleanup failure')
@@ -75,7 +77,8 @@ def test_projection_failure_remains_retryable_from_entry(tmp_path, monkeypatch):
     result = json.loads(ConfirmedRememberWorkflow(agent).execute(operation).output)
     assert result['saved'] and not result['active_memory_changed']
     assert not store.search('备份', source_type='memory')
-    assert not body.exists() or not body.read_bytes()
+    assert store.get_record(hit.id) is None
+    assert body is None or not body.exists() or not body.read_bytes()
 
 
 # LLM: 停用embedding或旧候选已标终态都不能留下持久向量正文；坏文件必须保留待恢复失败。

@@ -315,18 +315,21 @@ def test_legal_hold_keeps_cursor_and_every_byte_without_discovery_or_commit(owne
 
 
 def test_expiry_reduces_exact_logical_usage_but_counts_tombstones(owners):
-    home, roots = owners[0]
-    reference = write_archive(roots[0], age=15, text="配额中的真实正文" * 6000)
-    before = owner_logical_usage_bytes(home.owner_home_dir, exact=True)
-    row = maintenance.maintain_display_archives_lane(
-        request(home, {"root": str(roots[0]), "phase": "expire"}),
-    )
-    after = owner_logical_usage_bytes(home.owner_home_dir, exact=True)
-    assert row["deleted_items"] == 1 and row["bytes"] == 0
-    assert "freed_bytes" not in row and 0 < after < before
-    tombstone = archive_dir(roots[0], reference["archive_id"]) / "manifest.json"
-    assert owner_logical_usage_bytes(tombstone.parent, exact=True) == tombstone.stat().st_size > 0
-    assert after == sum(path.stat().st_size for path in home.owner_home_dir.rglob("*") if path.is_file())
+    from agent_py_agent.agent.user_space import kept_files
+
+    with kept_files.writable_process_scope(False):
+        home, roots = owners[0]
+        reference = write_archive(roots[0], age=15, text="配额中的真实正文" * 6000)
+        before = owner_logical_usage_bytes(home.owner_home_dir, exact=True)
+        row = maintenance.maintain_display_archives_lane(
+            request(home, {"root": str(roots[0]), "phase": "expire"}),
+        )
+        after = owner_logical_usage_bytes(home.owner_home_dir, exact=True)
+        assert row["deleted_items"] == 1 and row["bytes"] == 0
+        assert "freed_bytes" not in row and 0 < after < before
+        tombstone = archive_dir(roots[0], reference["archive_id"]) / "manifest.json"
+        assert owner_logical_usage_bytes(tombstone.parent, exact=True) == tombstone.stat().st_size > 0
+        assert after == sum(path.stat().st_size for path in home.owner_home_dir.rglob("*") if path.is_file())
 
 
 def test_interrupted_expiry_retries_same_phase_and_finishes_next_slice(owners, monkeypatch):

@@ -3,6 +3,7 @@ import json
 import pytest
 
 from agent_py_agent.agent.memory_store.curator_state import new_curator_date_work
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.test_mem_wave1_s4_bounded_reads_retention import (
     _NOW,
     _ROWS,
@@ -11,6 +12,12 @@ from agent_py_agent.tests.test_mem_wave1_s4_bounded_reads_retention import (
     _retention_owner,
     _write_curator_state,
 )
+
+
+@pytest.fixture(autouse=True)
+def _disk_layout():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 @pytest.mark.parametrize("dependency", ["ordinary_audit", "detached_audit", "detached_message"])

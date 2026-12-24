@@ -40,6 +40,12 @@ pytestmark = pytest.mark.skipif(os.name != "posix", reason="需要 dirfd 和 POS
 _CURSOR = "snapshot:memory_archive/snapshots/context_bundles"
 
 
+@pytest.fixture(autouse=True)
+def _disk_layout():
+    with kept_files.writable_process_scope(False):
+        yield
+
+
 def _sidecar(body):
     return body.with_name(body.name + ".lock")
 
@@ -155,7 +161,7 @@ def test_interruption_just_after_commit_leaves_recoverable_orphan(tmp_path, monk
 
 
 def _resume_in_fresh_process(root, pipe):
-    with pipe:
+    with pipe, kept_files.writable_process_scope(False):
         service = _service(home_paths(root))
         # 单独进程没有测试时钟；只放宽墙钟，条数和字节仍是生产默认。
         service.config = SimpleNamespace(retention_scan_slice_ms=60_000)

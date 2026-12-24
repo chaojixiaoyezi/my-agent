@@ -13,6 +13,7 @@ import pytest
 
 from agent_py_agent.agent.memory_store import retention_scan as scan
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.test_memory_retention_wave5 import NOW, old_file, runtime
 
 
@@ -21,6 +22,8 @@ def deterministic_retention_clock(monkeypatch):
     # 此文件验证安全与状态，不把宿主磁盘吞吐纳入25ms时钟合同；条目/字节上界保持原值。
     from agent_py_agent.agent.memory_store import retention_scan_budget as budgets
     monkeypatch.setattr(budgets, "time", SimpleNamespace(monotonic=lambda: 0.0))
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 def _complete_plan(service, *, now):

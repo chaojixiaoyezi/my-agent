@@ -463,14 +463,18 @@ def _retire_runtime_facts(request, days, cursor=None):
     after = str(cursor.get('facts_after') or '')
     if cursor.get('facts_due_at', 0) > request.now or not _supports_dir_fd():
         return report
-    kept_marked = kept_files.is_family_marked(owner_home, FAMILIES['user_runtime_fact_task'])
-    has_kept_rows = False
-    if kept_marked:
-        with kept_files._borrow_read_connection(owner_home, 'user', writable_hint=False) as conn:
-            has_kept_rows = (
-                conn.execute("SELECT 1 FROM kept_files WHERE family='user_runtime_fact_task' LIMIT 1").fetchone()
-                is not None
-            )
+    try:
+        kept_marked = kept_files.is_family_marked(owner_home, FAMILIES['user_runtime_fact_task'])
+        has_kept_rows = False
+        if kept_marked:
+            with kept_files._borrow_read_connection(owner_home, 'user', writable_hint=False) as conn:
+                has_kept_rows = (
+                    conn.execute("SELECT 1 FROM kept_files WHERE family='user_runtime_fact_task' LIMIT 1").fetchone()
+                    is not None
+                )
+    except (sqlite3.Error, OSError):
+        _error(report['errors'], 'runtime_db_unreadable')
+        return report
     has_disk_dir = facts_dir.is_dir()
     if not has_kept_rows and not has_disk_dir:
         if after:

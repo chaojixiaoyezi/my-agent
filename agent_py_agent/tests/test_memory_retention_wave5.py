@@ -19,9 +19,16 @@ from agent_py_agent.agent.memory_store.candidates import CandidateService
 from agent_py_agent.agent.memory_store.jsonl import JsonlMemory
 from agent_py_agent.agent.memory_store.retention import MemoryRetentionService
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionAction
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 
 NOW = datetime(2026, 10, 26, tzinfo=timezone.utc)
+
+
+@pytest.fixture(autouse=True)
+def _disk_layout():
+    with kept_files.writable_process_scope(False):
+        yield
 
 class _ProjectionSnapshot:
     """测试端只推进正式的有界投影；partial 和来源错误都不能当作已发布快照。"""

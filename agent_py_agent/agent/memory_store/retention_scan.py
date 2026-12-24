@@ -1440,20 +1440,47 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 if required:
                     raise
                 return
-            found = kept_files.read_with_stat(path)
-            if found is None:
+            st = kept_files.stat(path)
+            if st is None:
                 self._remember(path, None, None)
                 if required:
                     raise FileNotFoundError(2, "pin source missing", str(path))
                 return
-            raw, st = found
             stamp = (0, st.revision, stat.S_IFREG, st.st_size, 0, 0)
             if bind_stamp is not None:
                 bind_stamp(stamp)
-            self.budget.charge(size=len(raw))
-            self._remember_file_position(path, verifying, stamp, len(raw), complete=True)
-            yield raw
-            self._remember(path, stamp, hashlib.sha256(raw).digest())
+            digest = hashlib.sha256()
+            offset = 0
+            checked = False
+            while True:
+                if checked and offset == stamp[3]:
+                    self._check_parents(path)
+                    if self._stamp(path) != stamp:
+                        raise _PinReadChanged(11, "pin source changed before completion", str(path))
+                    break
+                window = min(stamp[3] - offset, self.budget.max_bytes - self.budget.size,
+                             reference_pins._MAX_PIN_SOURCE_DIGEST_BYTES)
+                if window <= 0 and offset != stamp[3]:
+                    yield b""
+                    continue
+                self._check_parents(path)
+                found = kept_files.read_with_stat(path)
+                if found is None:
+                    raise _PinReadChanged(11, "pin source missing while reading", str(path))
+                raw, after = found
+                if (0, after.revision, stat.S_IFREG, after.st_size, 0, 0) != stamp:
+                    raise _PinReadChanged(11, "pin source changed while reading", str(path))
+                block = raw[offset:offset + window]
+                self.budget.charge(size=len(block))
+                checked = True
+                if not block:
+                    break
+                offset += len(block)
+                digest.update(block)
+                self._remember_file_position(path, verifying, stamp, offset)
+                yield block
+            self._remember(path, stamp, digest.digest())
+            self._remember_file_position(path, verifying, stamp, offset, complete=True)
             if verifying:
                 self._remember_scope(path, "settled")
             return

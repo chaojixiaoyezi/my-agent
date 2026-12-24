@@ -20,6 +20,7 @@ import pytest
 
 from agent_py_agent.agent.memory_store.candidates import CandidateService
 from agent_py_agent.agent.memory_store.retention import MemoryRetentionService
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.context_bundle_tool_manifest import (
     build_tool_manifest_summary,
 )
@@ -32,12 +33,17 @@ FRESH = NOW.timestamp() - 29 * DAY
 
 
 @pytest.fixture(autouse=True)
-def complete_slice_clock(monkeypatch):
+def complete_slice_clock(monkeypatch, request):
     from agent_py_agent.agent.memory_store import retention_scan_budget as budgets
 
     # 引用保护与并发变更的用例使用固定时钟，避免依赖机器吞吐。
     # 预算暂停用例会推进自己的时钟，验证达到默认截止时间时的行为。
     monkeypatch.setattr(budgets, 'time', SimpleNamespace(monotonic=lambda: 0.0))
+    if request.node.name == 'test_reused_manifest_is_touched_and_survives_cleanup':
+        yield
+        return
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 def _runtime(tmp_path: Path, name: str = "home"):

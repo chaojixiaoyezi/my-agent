@@ -553,92 +553,98 @@ def _fds():
 @pytest.mark.parametrize("store_ref", ["conversations", "data/conversations",
     "workspace/runtime/workspaces/work-one/conversations"])
 def test_reader_sees_only_unhandled_observations_and_new_ack(tmp_path, store_ref):
-    home, store, thread = _case(tmp_path, store_ref)
-    first = _r4_append(store, thread, "acked")
-    pending = _r4_append(store, thread, "pending", requires_main_agent=False, requires_llm_report=True)
-    _r4_append(store, thread, "ordinary", requires_main_agent=False)
-    raw = store.storage.observation_path(thread).read_bytes()
-    store.observations.mark_handled([first.observation_id], now=10)
-    assert not store.storage.observation_handled_path.exists()
-    # 观察索引的只读查询会停放一条可复用只读连接（perf d475d6507 的设计，空闲回收）；前后都先回收停放连接，
-    #   只断言读路径没有停放之外的 FD 泄漏。
-    from agent_py_agent.agent.runtime_db import recovery_guard
+    from agent_py_agent.agent.user_space import kept_files
 
-    recovery_guard.retire_parked_runtime_connections(store.observations._index.path)
-    before = _fds()
-    steady = None
-    for round_index in range(5):
-        assert [row.observation_id for row in store.observations.unhandled_requiring_main(thread_id=thread)] == [pending.observation_id]
-        if round_index == 1:
-            steady = _fds()
-    # 前两次读取后停放连接已就位；之后重复读取复用它们，FD 不随读取次数增长。
-    assert _fds() == steady
-    store.observations.mark_handled([pending.observation_id], now=20)
-    assert store.observations.unhandled_requiring_main(thread_id=thread) == []
-    store.observations.mark_handled([pending.observation_id], now=30)
-    assert store.observations.unhandled_requiring_main(thread_id=thread) == []
-    assert store.storage.observation_path(thread).read_bytes() == raw
-    assert not store.storage.wake_task_index_path.exists()
-    assert not store.storage.wake_queue_dir.exists()
-    assert {path.name for path in store.storage.root.iterdir() if path.is_dir()} == {"threads", "observations"}
-    recovery_guard.retire_parked_runtime_connections(store.observations._index.path)
-    fd_delta = _fds() - before
-    assert fd_delta == 0
-    assert home.is_dir()
+    with kept_files.writable_process_scope(False):
+        home, store, thread = _case(tmp_path, store_ref)
+        first = _r4_append(store, thread, "acked")
+        pending = _r4_append(store, thread, "pending", requires_main_agent=False, requires_llm_report=True)
+        _r4_append(store, thread, "ordinary", requires_main_agent=False)
+        raw = store.storage.observation_path(thread).read_bytes()
+        store.observations.mark_handled([first.observation_id], now=10)
+        assert not store.storage.observation_handled_path.exists()
+        # 观察索引的只读查询会停放一条可复用只读连接（perf d475d6507 的设计，空闲回收）；前后都先回收停放连接，
+        #   只断言读路径没有停放之外的 FD 泄漏。
+        from agent_py_agent.agent.runtime_db import recovery_guard
+
+        recovery_guard.retire_parked_runtime_connections(store.observations._index.path)
+        before = _fds()
+        steady = None
+        for round_index in range(5):
+            assert [row.observation_id for row in store.observations.unhandled_requiring_main(thread_id=thread)] == [pending.observation_id]
+            if round_index == 1:
+                steady = _fds()
+        # 前两次读取后停放连接已就位；之后重复读取复用它们，FD 不随读取次数增长。
+        assert _fds() == steady
+        store.observations.mark_handled([pending.observation_id], now=20)
+        assert store.observations.unhandled_requiring_main(thread_id=thread) == []
+        store.observations.mark_handled([pending.observation_id], now=30)
+        assert store.observations.unhandled_requiring_main(thread_id=thread) == []
+        assert store.storage.observation_path(thread).read_bytes() == raw
+        assert not store.storage.wake_task_index_path.exists()
+        assert not store.storage.wake_queue_dir.exists()
+        assert {path.name for path in store.storage.root.iterdir() if path.is_dir()} == {"threads", "observations"}
+        recovery_guard.retire_parked_runtime_connections(store.observations._index.path)
+        fd_delta = _fds() - before
+        assert fd_delta == 0
+        assert home.is_dir()
 
 
 def test_observation_ack_refuses_linked_source(tmp_path):
-    _, store, thread = _case(tmp_path)
-    _r4_append(store, thread, "pending")
-    store.observations.mark_handled(["other"], now=10)
-    index = store.observations._index
-    assert index.handled(("pending",)) == {}
+    from agent_py_agent.agent.user_space import kept_files
 
-    def fd_bindings():
-        if os.name == "nt":
-            import ctypes
+    with kept_files.writable_process_scope(False):
+        _, store, thread = _case(tmp_path)
+        _r4_append(store, thread, "pending")
+        store.observations.mark_handled(["other"], now=10)
+        index = store.observations._index
+        assert index.handled(("pending",)) == {}
 
-            descriptors = range(ctypes.CDLL("ucrtbase")._getmaxstdio())
-        else:
-            directory = Path("/dev/fd") if Path("/dev/fd").is_dir() else Path("/proc/self/fd")
-            descriptors = map(int, os.listdir(directory))
-        opened = {}
-        for descriptor in descriptors:
-            try:
-                info = os.fstat(descriptor)
-            except OSError:
-                continue  # 忽略已关闭的 FD，包括 listdir 本身临时使用的描述符。
-            opened[descriptor] = (info.st_dev, info.st_ino)
-        return opened
+        def fd_bindings():
+            if os.name == "nt":
+                import ctypes
 
-    path = index.journal_path
-    outside = tmp_path / "outside-ack"
-    outside.write_bytes(b'{"id":"pending","at":20}\n')
-    old = outside.read_bytes()
-    path.unlink(missing_ok=True)
-    path.symlink_to(outside)
-    before = fd_bindings()
-    source = outside.stat()
-    assert (source.st_dev, source.st_ino) not in before.values()
-    releasable = set()
-    for suffix in ("-wal", ".generation.lock"):
-        sidecar = Path(str(index.path) + suffix)
-        if sidecar.exists():
-            info = sidecar.stat()
-            releasable.add((info.st_dev, info.st_ino))
+                descriptors = range(ctypes.CDLL("ucrtbase")._getmaxstdio())
+            else:
+                directory = Path("/dev/fd") if Path("/dev/fd").is_dir() else Path("/proc/self/fd")
+                descriptors = map(int, os.listdir(directory))
+            opened = {}
+            for descriptor in descriptors:
+                try:
+                    info = os.fstat(descriptor)
+                except OSError:
+                    continue  # 忽略已关闭的 FD，包括 listdir 本身临时使用的描述符。
+                opened[descriptor] = (info.st_dev, info.st_ino)
+            return opened
 
-    def refused():
-        with pytest.raises(ValueError, match="single regular file"):
-            index.handled(("pending",))
-        assert path.is_symlink() and outside.read_bytes() == old
+        path = index.journal_path
+        outside = tmp_path / "outside-ack"
+        outside.write_bytes(b'{"id":"pending","at":20}\n')
+        old = outside.read_bytes()
+        path.unlink(missing_ok=True)
+        path.symlink_to(outside)
+        before = fd_bindings()
+        source = outside.stat()
+        assert (source.st_dev, source.st_ino) not in before.values()
+        releasable = set()
+        for suffix in ("-wal", ".generation.lock"):
+            sidecar = Path(str(index.path) + suffix)
+            if sidecar.exists():
+                info = sidecar.stat()
+                releasable.add((info.st_dev, info.st_ino))
 
-    refused()
-    steady = fd_bindings()
-    assert steady.items() <= before.items()
-    assert {binding for _, binding in before.items() - steady.items()} <= releasable
-    for _ in range(5):
+        def refused():
+            with pytest.raises(ValueError, match="single regular file"):
+                index.handled(("pending",))
+            assert path.is_symlink() and outside.read_bytes() == old
+
         refused()
-        assert fd_bindings() == steady
+        steady = fd_bindings()
+        assert steady.items() <= before.items()
+        assert {binding for _, binding in before.items() - steady.items()} <= releasable
+        for _ in range(5):
+            refused()
+            assert fd_bindings() == steady
 
 
 # ============================================================================

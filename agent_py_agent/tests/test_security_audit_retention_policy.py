@@ -12,7 +12,13 @@ import pytest
 
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
 from agent_py_agent.agent.user_space.owner_policy_seed_payloads import default_retention_payload
-from agent_py_agent.tests.test_memory_retention_v2 import NOW, _runtime, _set_policy
+from agent_py_agent.tests.test_memory_retention_v2 import (
+    NOW,
+    _apply_complete,
+    _plan_complete,
+    _runtime,
+    _set_policy,
+)
 
 
 # LLM: seed与typed合同必须一致，旧策略缺新增字段按明确默认迁移，不误用audit_days。
@@ -56,14 +62,14 @@ def test_security_audit_retention_never_cleans_raw_curator_audit(tmp_path):
     os.utime(raw, (stamp, stamp))
     before = path.read_bytes()
     _set_policy(home, security_audit_days=180)
-    actions = retention.plan(now=NOW).actions
+    actions = _plan_complete(retention, now=NOW).actions
     assert any(action.path == path and action.category == "security_audit" for action in actions)
     assert all(action.path != raw for action in actions)
     assert path.read_bytes() == before
     _set_policy(home, security_audit_days=0)
-    assert all(action.path != path for action in retention.plan(now=NOW).actions)
+    assert all(action.path != path for action in _plan_complete(retention, now=NOW).actions)
     _set_policy(home, security_audit_days=180)
-    report = retention.apply(now=NOW)
+    report = _apply_complete(retention, now=NOW)
     assert report.ok
     assert [json.loads(line)["entry_id"] for line in path.read_text().splitlines()] == ["new"]
     assert raw.read_bytes() == b'{}\n'
@@ -81,12 +87,12 @@ def test_security_audit_compaction_preserves_append_and_unknown_lines(tmp_path):
     old = json.dumps({"timestamp": (NOW - timedelta(days=200)).timestamp(), "id": "old"}) + "\n"
     unknown = '{broken\n' + json.dumps({"id": "unknown", "future_field": {"a": 1}}) + "\n"
     path.write_text(old + unknown, encoding="utf-8")
-    plan = retention.plan(now=NOW)
+    plan = _plan_complete(retention, now=NOW)
     assert any(action.path == path for action in plan.actions)
     fresh = json.dumps({"timestamp": NOW.timestamp(), "id": "new"}) + "\n"
     append_private_text(path, fresh)
     result = execute_retention_plan(home=home, candidates=candidates, plan=plan, now=NOW)
     assert any(action.path == path and action.status == "state_changed" for action in result.actions)
     assert path.read_text() == old + unknown + fresh
-    assert retention.apply(now=NOW).ok
+    assert _apply_complete(retention, now=NOW).ok
     assert path.read_text() == unknown + fresh

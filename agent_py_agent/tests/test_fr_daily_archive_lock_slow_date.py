@@ -13,6 +13,7 @@ from agent_py_agent.agent.gateway_parts.io import try_existing_file_transition_a
 from agent_py_agent.agent.memory_archive.models import RawMemoryEvent
 from agent_py_agent.agent.memory_archive.storage import append_raw_event
 from agent_py_agent.agent.user_space import daily_archive_locks as archive
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.directory_paging import directory_page
 
 
@@ -26,7 +27,8 @@ def test_two_budget_misses_defer_until_fresh_round(tmp_path, monkeypatch, parts,
     if source != "audit":
         bundle = owner / "memory_archive" / "snapshots" / "context_bundles" / "2001-01-01" / "latest_context_bundle.json"
         bundle.parent.mkdir(parents=True)
-        write_private_text_file_atomic(bundle, "{}")
+        with kept_files.writable_process_scope(False):
+            write_private_text_file_atomic(bundle, "{}")
         bodies.append(bundle)
     if source != "bundle":
         bodies.append(append_raw_event(owner, RawMemoryEvent("one", "sample", created_at="2001-01-01T12:00:00Z")))
@@ -242,7 +244,8 @@ def test_unsynced_namespace_change_uses_this_slices_one_group(tmp_path, monkeypa
         else:
             body = owner / "memory_archive" / "snapshots" / "context_bundles" / day / "latest_context_bundle.json"
             body.parent.mkdir(parents=True)
-            write_private_text_file_atomic(body, "{}")
+            with kept_files.writable_process_scope(False):
+                write_private_text_file_atomic(body, "{}")
         bodies.append(body)
     original = [p.read_bytes() for p in bodies]
     locks = [p.with_name(p.name + ".lock") for p in bodies]

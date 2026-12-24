@@ -95,9 +95,9 @@ def test_actual_audit_attributes_derived_lock_wait_before_body_and_sql(tmp_path,
     stages = {}
     failures = []
 
-    def observed_lock(value):
+    def observed_lock(value, *, blocking=True, create_file=True):
         attempted.set()
-        return original_lock(value)
+        return original_lock(value, blocking=blocking, create_file=create_file)
 
     monkeypatch.setattr(records, '_derived_mutation_lock', observed_lock)
     monkeypatch.setattr(diagnostics, 'time', SimpleNamespace(monotonic=lambda: clock[0]))

@@ -2419,34 +2419,36 @@ def test_scaling_d_nonempty_seen_is_frozen_once(tmp_path, monkeypatch):
 def test_scaling_d_terminal_queued_receipt_settles(tmp_path, hot):
     from agent_py_agent.agent.gateway_parts import input_delivery_service as delivery
     from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+    from agent_py_agent.agent.user_space import kept_files
     from agent_py_agent.tests.test_steer_delivery_recovery import _background_input
 
-    agent, paths, request_id = _background_input(tmp_path, "scaling-task")
-    agent.conversation_store.tasks.update_status({"task_id": "scaling-task", "status": "completed"})
-    delivery.reconcile_gateway_input_receipts(paths, agent)
-    source = paths.inbox / f"{request_id}.json"
-    payload = json.loads(source.read_text())
-    if hot is None:
-        source.unlink()
-    elif hot == "processing":
-        source.replace(paths.processing / source.name)
-    write_json_file_atomic(paths.terminal / source.name, {**payload, "status": "completed", "turn_phase": "closed"})
-    summary = delivery.reconcile_gateway_input_receipts(paths, agent)
-    expected = "terminal_unknown" if hot is None else "queued"
-    settled = delivery.read_gateway_input_receipt(paths, request_id)
-    assert settled.state == expected
-    assert summary[expected] == 1 and summary["errors"] == 0
-    receipt_path = delivery.gateway_input_receipt_path(paths, request_id)
-    first_bytes = receipt_path.read_bytes()
-    for tick in range(3):
-        again = delivery.reconcile_gateway_input_receipts(paths, agent)
-        current = delivery.read_gateway_input_receipt(paths, request_id)
-        assert current.state == expected
-        assert current.updated_at == settled.updated_at
-        assert receipt_path.read_bytes() == first_bytes
-        # 状态写者登记了新版本，原页旧版本不能提前确认；下一拍复核后退出，热区 queued 则一直保留。
-        assert again[expected] == (1 if hot is not None or tick == 0 else 0)
-        assert again["errors"] == again["terminal_unknown_errors"] == 0
+    with kept_files.writable_process_scope(False):
+        agent, paths, request_id = _background_input(tmp_path, "scaling-task")
+        agent.conversation_store.tasks.update_status({"task_id": "scaling-task", "status": "completed"})
+        delivery.reconcile_gateway_input_receipts(paths, agent)
+        source = paths.inbox / f"{request_id}.json"
+        payload = json.loads(source.read_text())
+        if hot is None:
+            source.unlink()
+        elif hot == "processing":
+            source.replace(paths.processing / source.name)
+        write_json_file_atomic(paths.terminal / source.name, {**payload, "status": "completed", "turn_phase": "closed"})
+        summary = delivery.reconcile_gateway_input_receipts(paths, agent)
+        expected = "terminal_unknown" if hot is None else "queued"
+        settled = delivery.read_gateway_input_receipt(paths, request_id)
+        assert settled.state == expected
+        assert summary[expected] == 1 and summary["errors"] == 0
+        receipt_path = delivery.gateway_input_receipt_path(paths, request_id)
+        first_bytes = receipt_path.read_bytes()
+        for tick in range(3):
+            again = delivery.reconcile_gateway_input_receipts(paths, agent)
+            current = delivery.read_gateway_input_receipt(paths, request_id)
+            assert current.state == expected
+            assert current.updated_at == settled.updated_at
+            assert receipt_path.read_bytes() == first_bytes
+            # 状态写者登记了新版本，原页旧版本不能提前确认；下一拍复核后退出，热区 queued 则一直保留。
+            assert again[expected] == (1 if hot is not None or tick == 0 else 0)
+            assert again["errors"] == again["terminal_unknown_errors"] == 0
 
 
 # LLM: 真实目录和游标文件，glob spy透传；state子目录写入不应失效父目录投影。
@@ -2457,35 +2459,37 @@ def test_scaling_d_receipt_directory_cache_rotates_without_reglob(tmp_path, monk
     from agent_py_agent.agent.gateway_parts import input_delivery_service as delivery
     from agent_py_agent.agent.gateway_parts import recovery_pending_index as recovery_index
     from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+    from agent_py_agent.agent.user_space import kept_files
     from agent_py_agent.tests.test_steer_delivery_recovery import _gateway_agent
 
-    _agent, paths = _gateway_agent(tmp_path)
-    root = paths.root / "input_receipts"
-    (root / "state").mkdir(parents=True, exist_ok=True)
-    for name in ("a", "b", "c"):
-        (root / f"{name}.json").write_text("{}")
-    os.utime(root, (1, 1))
-    calls = []
-    original = recovery_index.directory_page
+    with kept_files.writable_process_scope(False):
+        _agent, paths = _gateway_agent(tmp_path)
+        root = paths.root / "input_receipts"
+        (root / "state").mkdir(parents=True, exist_ok=True)
+        for name in ("a", "b", "c"):
+            (root / f"{name}.json").write_text("{}")
+        os.utime(root, (1, 1))
+        calls = []
+        original = recovery_index.directory_page
 
-    # 观察真正的有界目录游标；每拍最多一页128项，不再要求回退os.scandir全枚举。
-    def scan(path, *args, **kwargs):
-        page = original(path, *args, **kwargs)
-        if path == root:
-            calls.append(path)
-            assert len(page[0]) <= 128
-        return page
+        # 观察真正的有界目录游标；每拍最多一页128项，不再要求回退os.scandir全枚举。
+        def scan(path, *args, **kwargs):
+            page = original(path, *args, **kwargs)
+            if path == root:
+                calls.append(path)
+                assert len(page[0]) <= 128
+            return page
 
-    monkeypatch.setattr(recovery_index, "directory_page", scan)
-    assert [p.name for p in delivery._reconcile_receipt_paths(paths, limit=2)] == ["a.json", "b.json"]
-    before = root.stat().st_mtime_ns
-    delivery._commit_reconcile_cursor(paths, root / "b.json")
-    assert root.stat().st_mtime_ns == before
-    assert [p.name for p in delivery._reconcile_receipt_paths(paths, limit=2)] == ["c.json", "a.json"]
-    assert calls == [root, root]  # 第二拍确认原生游标到EOF。
-    # 正常写入先登记 pending；已有完整目录覆盖时，新键本拍可见且不重扫。
-    write_json_file_atomic(root / "d.json", {})
-    assert [p.name for p in delivery._reconcile_receipt_paths(paths, limit=2)] == ["c.json", "d.json"]
+        monkeypatch.setattr(recovery_index, "directory_page", scan)
+        assert [p.name for p in delivery._reconcile_receipt_paths(paths, limit=2)] == ["a.json", "b.json"]
+        before = root.stat().st_mtime_ns
+        delivery._commit_reconcile_cursor(paths, root / "b.json")
+        assert root.stat().st_mtime_ns == before
+        assert [p.name for p in delivery._reconcile_receipt_paths(paths, limit=2)] == ["c.json", "a.json"]
+        assert calls == [root, root]  # 第二拍确认原生游标到EOF。
+        # 正常写入先登记 pending；已有完整目录覆盖时，新键本拍可见且不重扫。
+        write_json_file_atomic(root / "d.json", {})
+        assert [p.name for p in delivery._reconcile_receipt_paths(paths, limit=2)] == ["c.json", "d.json"]
     assert calls == [root, root]
 
     # 离线落入的未登记文件仍须由周期审计找回，不实际等待一个审计周期。

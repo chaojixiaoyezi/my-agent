@@ -6,6 +6,8 @@
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from agent_py_agent.agent.agent_core.model import context_calibration_carry as carry
 from agent_py_agent.agent.agent_core.model.context_pressure import (
     frozen_compact_request_calibration,
@@ -18,8 +20,15 @@ from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.local_storage import LocalStore
 from agent_py_agent.agent.memory_store.owner_resources import build_owner_local_store
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.tests._tool_runtime_harness import make_test_protocol_snapshot
+
+
+@pytest.fixture(autouse=True)
+def _disk_layout():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 class _World:
