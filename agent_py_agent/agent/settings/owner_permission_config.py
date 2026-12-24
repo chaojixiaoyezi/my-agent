@@ -6,6 +6,8 @@ from dataclasses import replace
 from json import JSONDecodeError
 from pathlib import Path
 
+from ..common import step_looks
+from ..common.json_io import _read_raw_file_bytes
 from ..common.value_parsing import decode_json_document
 from ..contracts.owner_access import is_permission_admin
 
@@ -28,20 +30,21 @@ class DamagedToolPolicyError(ApprovalModeError):
 
 
 # LLM: home 由宿主解析；缺字段保留为继承，未知 schema/模式和坏 JSON 均拒绝，不能按默认值掩盖坏账。
+#   once_per_step 只给看一眼的读用；拿着锁读了要改回去的入口必须直接读。
 # 函数用途: 读取本用户原有工具策略，保留其他字段，不创建文件。
-def read_owner_tool_policy(home: object) -> dict:
+def read_owner_tool_policy(home: object, *, once_per_step: bool = False) -> dict:
     path = Path(home.owner_tool_policy_json)
     try:
-        payload = decode_json_document(path.read_bytes())
+        data = decode_json_document(step_looks.StepFile(path, _read_raw_file_bytes).read_bytes() if once_per_step
+                                    else path.read_bytes())
     except FileNotFoundError:
-        payload = {}
+        data = default_tool_policy_payload()
     except (JSONDecodeError, UnicodeDecodeError):
         raise DamagedToolPolicyError("工具审批配置无法读取，未放宽权限。") from None
     except OSError:
         raise ApprovalModeError("工具审批配置无法读取，未放宽权限。") from None
-    if not isinstance(payload, dict):
+    if not isinstance(data, dict):
         raise DamagedToolPolicyError("工具审批配置无法读取，未放宽权限。")
-    data = payload if path.exists() else default_tool_policy_payload()
     mode = data.get("permission_mode", "ask")
     if data.get("schema_version") != "tool-policy.v1" or not isinstance(mode, str) or mode not in APPROVAL_MODES:
         raise ApprovalModeError("工具审批配置无效，未放宽权限。")
@@ -64,7 +67,7 @@ def default_tool_policy_payload() -> dict[str, object]:
 def permission_config(config: object, home: object, *, inherited: bool = False):
     if not hasattr(home, "owner_tool_policy_json"):
         return config
-    return _apply_permission_mode(config, read_owner_tool_policy(home), inherited=inherited)
+    return _apply_permission_mode(config, read_owner_tool_policy(home, once_per_step=True), inherited=inherited)
 
 
 def host_tool_config(config: object, home: object, tool: str, action: str):

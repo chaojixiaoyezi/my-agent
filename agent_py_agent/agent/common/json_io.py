@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Protocol
 
 from ..observability.gateway_exec_stall import mark_wait, restore_wait
-from . import cache_freshness, text_file_window
+from . import cache_freshness, step_looks, text_file_window
 from .cache_freshness import cache_stat_signature
 from .fast_dataclass import fast_frozen
 from .home_paths import canonical_task_root
@@ -247,6 +247,12 @@ def read_json_object_report(
         {},
         _json_object_load_error(path, ValueError(f"JSON root is {type(payload).__name__}, expected object"), context),
     )
+
+
+# LLM: 只给看一眼的读用。拿着锁读了要改回去的，用 read_json_object_report 直接读，否则会把别人刚写的盖掉。
+# 函数用途: 读一个配置类的小文件，同一步里只读一次。
+def read_json_object_once_per_step(path: Path, *, context: str) -> JsonObjectReadReport:
+    return read_json_object_report(step_looks.StepFile(path, _read_raw_file_bytes), context=context)
 
 
 def _json_object_load_error(path: _JsonByteSource, exc: BaseException, context: str) -> dict[str, object]:
@@ -1693,6 +1699,7 @@ def _replace_with_retry(tmp: Path, path: Path, *, keep_mode: bool = True, deadli
         check_io_deadline(deadline)
         try:
             tmp.replace(path)
+            step_looks.forget_file(path)
             return
         except PermissionError as exc:
             if replace_once or deadline is not None:

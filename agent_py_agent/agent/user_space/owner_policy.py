@@ -18,12 +18,13 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from ..common import hot_json
+from ..common import hot_json, step_looks
 from ..common.directory_lock import locked_private_directory
 from ..common.fast_dataclass import fast_frozen, fast_replace
 from ..common.json_io import (
     JsonObjectReadReport,
     locked_json_path,
+    read_json_object_once_per_step,
     read_json_object_report,
     write_private_json_file_atomic_unlocked,
 )
@@ -149,11 +150,11 @@ def read_owner_policy_bundle(home: MyAgentHomePaths) -> OwnerPolicyBundle:
 # 函数用途: 读取 owner 的原策略与错误，让调用方明确区分初次缺失和已存授权损坏。
 def read_owner_policy_bundle_report(home: MyAgentHomePaths) -> OwnerPolicyBundleReport:
     permissions = _read_permissions_report(home.owner_permissions_json)
-    quota = read_owner_quota_policy_report(home.owner_quota_json)
-    retention = read_json_object_report(home.owner_retention_json, context="owner_policy.retention")
-    memory_policy = read_json_object_report(home.owner_memory_policy_json, context="owner_policy.memory_policy")
-    skill_policy = read_json_object_report(home.owner_skill_policy_json, context="owner_policy.skill_policy")
-    tool_policy = read_json_object_report(home.owner_tool_policy_json, context="owner_policy.tool_policy")
+    quota = read_owner_quota_policy_report(home.owner_quota_json, once_per_step=True)
+    retention = read_json_object_once_per_step(home.owner_retention_json, context="owner_policy.retention")
+    memory_policy = read_json_object_once_per_step(home.owner_memory_policy_json, context="owner_policy.memory_policy")
+    skill_policy = read_json_object_once_per_step(home.owner_skill_policy_json, context="owner_policy.skill_policy")
+    tool_policy = read_json_object_once_per_step(home.owner_tool_policy_json, context="owner_policy.tool_policy")
     return OwnerPolicyBundleReport(
         bundle=OwnerPolicyBundle(
             permissions=permissions.payload,
@@ -249,7 +250,9 @@ def resolve_effective_owner_policy(
         ),
         disabled_skills=_string_tuple(skill_policy.get("disabled_skills")),
         load_errors=report.load_errors + parent_quota_errors,
-        active_grants=tuple(_grant_payload(grant) for grant in list_temporary_grants(home, status="active")),
+        active_grants=step_looks.once(
+            ("active grants", str(home.owner_temporary_grants_dir)),
+            lambda: tuple(_grant_payload(grant) for grant in list_temporary_grants(home, status="active"))),
         network_egress=network_egress,
         _live_root_network=(network_enabled, network_egress) if parent_policy is None else None,
         _network_only_disabled=network_only_disabled,
@@ -372,7 +375,7 @@ def owner_egress_record(agent: object, policy: NetworkEgressPolicy | None, *,
 # LLM: lstat 区分真正不存在与坏链接/不可读；原 JSON 报告保留原因字段并明确权限失败码，禁止空 payload 补授权或自动重试。
 # 函数用途: 只读检查原 permissions 文件及 network 布尔合同，不初始化或覆盖坏文件。
 def _read_permissions_report(path: Path) -> JsonObjectReadReport:
-    return _read_permissions_snapshot_at(path).report
+    return _read_permissions_snapshot_at(path, once_per_step=True).report
 
 
 def _validate_permissions_document(path, payload):
@@ -476,7 +479,7 @@ class LearningExclusionEntry:
 def read_learning_exclusions(
     home: MyAgentHomePaths,
 ) -> tuple[tuple[LearningExclusionEntry, ...], dict[str, object] | None]:
-    report = read_json_object_report(
+    report = read_json_object_once_per_step(
         home.owner_memory_policy_json,
         context="owner_policy.memory_policy",
     )
@@ -704,9 +707,11 @@ def _owner_policy_home(home_root: Path, owner_id: str):
     return home_paths_with_owner(home_paths(owner.root), owner)
 
 
-def _read_permissions_snapshot_at(path, *, root=None):
+# LLM: once_per_step 只给看一眼的读用；改权限的入口在锁里比对摘要，必须直接读。
+def _read_permissions_snapshot_at(path, *, root=None, once_per_step=False):
     try:
-        raw = _read_owner_policy_bytes(path, root=root)
+        raw = (step_looks.once((str(path), str(root)), lambda: _read_owner_policy_bytes(path, root=root)) if once_per_step
+               else _read_owner_policy_bytes(path, root=root))
     except NoFollowPathError as exc:
         code = "OWNER_PERMISSIONS_UNAVAILABLE" if exc.transient_open_race else "OWNER_PERMISSIONS_INVALID"
         return OwnerPermissionsSnapshot("", JsonObjectReadReport({}, _permissions_error(path, code)))
@@ -735,7 +740,7 @@ def _permissions_snapshot_from_bytes(path, raw):
 def read_owner_network_permissions(home_root: Path, owner_id: str):
     """原 owner 的有效根网络策略和 CAS 摘要来自同一份字节。"""
     home = _owner_policy_home(home_root, owner_id)
-    snapshot = _read_permissions_snapshot_at(home.owner_permissions_json, root=home.root)
+    snapshot = _read_permissions_snapshot_at(home.owner_permissions_json, root=home.root, once_per_step=True)
     if snapshot.report.load_error is not None:
         return snapshot, None
     return snapshot, _effective_network_egress(snapshot.report.payload, home, None)
@@ -862,6 +867,8 @@ def cas_update_owner_network_permissions(home_root: Path, owner_id: str, *, expe
                           "not_started" if observed == before.digest else "unknown")
                 # 即使 replace 后同步失败，意图仍可从同一摘要进行审计恢复。
                 raise OwnerNetworkUpdateError("OWNER_PERMISSIONS_WRITE_UNCERTAIN", effect, digest=observed) from exc
+            finally:
+                step_looks.forget_all()
             _publish_network_intent(home.root, parts, intent, append_audit)
             return after, True, False
     except BlockingIOError as exc:

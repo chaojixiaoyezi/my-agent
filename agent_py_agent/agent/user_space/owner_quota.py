@@ -37,7 +37,12 @@ from ..common.bounded_walk import (
 )
 from ..common.cancellation import ToolCancelled, cancellation_requested
 from ..common.global_write_commit import GlobalWriteCommitUnavailable
-from ..common.json_io import JsonObjectReadReport, locked_json_path, read_json_object_report
+from ..common.json_io import (
+    JsonObjectReadReport,
+    locked_json_path,
+    read_json_object_once_per_step,
+    read_json_object_report,
+)
 from ..common.nofollow_fs import (
     open_directory_beneath,
     read_bytes_beneath,
@@ -814,9 +819,10 @@ def parse_owner_quota_disk_mb(raw: object) -> int | None:
     return raw if type(raw) is int and raw >= 0 else None
 
 
-def read_owner_quota_policy_report(path: Path) -> JsonObjectReadReport:
-    """在同一策略读取口报告语法错误和磁盘上限类型错误。"""
-    report = read_json_object_report(path, context="owner_policy.quota")
+def read_owner_quota_policy_report(path: Path, *, once_per_step: bool = False) -> JsonObjectReadReport:
+    """在同一策略读取口报告语法错误和磁盘上限类型错误。once_per_step 只给看一眼的读用，拿着锁要改的直接读。"""
+    read = read_json_object_once_per_step if once_per_step else read_json_object_report
+    report = read(path, context="owner_policy.quota")
     raw = report.payload.get("max_disk_mb", 0)
     if report.load_error is not None or parse_owner_quota_disk_mb(raw) is not None:
         return report

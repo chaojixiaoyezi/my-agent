@@ -10,6 +10,7 @@ import threading
 from collections import OrderedDict
 from pathlib import Path
 
+from ..common import step_looks
 from .capability_config import (
     CapabilityConfig,
     InvalidCapabilityPolicySwitch,
@@ -160,7 +161,8 @@ def capability_config_for_agent(agent: object):
     user_path = _capability_user_path(
         root=root or ".", user_path=getattr(agent, "capability_config_path", ""),
     )
-    loaded, snapshot, selected_user = _read_capability_config(user_path, root)
+    loaded, snapshot, selected_user = step_looks.once(
+        ("capability config", str(user_path), str(root)), lambda: _read_capability_config(user_path, root))
     if snapshot is not None:
         try:
             agent._capability_config_runtime_snapshot = snapshot

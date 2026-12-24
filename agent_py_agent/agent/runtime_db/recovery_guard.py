@@ -17,7 +17,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
-from ..common import json_io
+from ..common import json_io, step_looks
 from ..common.nofollow_fs import NoFollowPathError
 from ..io.sqlite_gauges import GaugeFeed
 from ..observability import health_metrics
@@ -435,7 +435,7 @@ class SqliteWakeup:
     """一次唤醒（一次请求、车道一拍、一步）。这期间同一个库文件只看一眼，再看就用这一眼的结果：
 
     checked 是核对过没被换掉、文件头完好的库；identities 是库文件和代次锁的身份；stamps 是库文件和日志的大小、时间。
-    等模型、等工具之前全部忘掉，等回来重新看。
+    等模型、等工具之前全部忘掉，等回来重新看。普通小文件的那一份在 common/step_looks，同时开始、同时忘掉。
     """
 
     __slots__ = ("checked", "identities", "stamps")
@@ -447,6 +447,7 @@ class SqliteWakeup:
         self.checked.clear()
         self.identities.clear()
         self.stamps.clear()
+        step_looks.forget_all()
 
 
 @contextmanager
@@ -460,7 +461,8 @@ def sqlite_wakeup(enabled=True):
     _CONNECTIONS.intent_samples = {} if enabled else None
     _CONNECTIONS.wakeup = SqliteWakeup() if enabled else None
     try:
-        yield
+        with step_looks.one_step(enabled):
+            yield
     finally:
         _CONNECTIONS.intent_samples = previous
         _CONNECTIONS.wakeup = outer
