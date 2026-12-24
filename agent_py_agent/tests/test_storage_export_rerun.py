@@ -1,6 +1,8 @@
 """交接后的重试只报告历史回执；命令既不能续写，也不能替旧运行时担保正文。"""
 from __future__ import annotations
 
+KEPT_VIEW = False
+
 import hashlib
 import json
 import sqlite3

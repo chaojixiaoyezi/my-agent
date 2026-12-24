@@ -1,6 +1,8 @@
 """只测合成离线安装拒绝及断点缺证；所有程序入口都是记录替身。"""
 from __future__ import annotations
 
+KEPT_VIEW = False
+
 from types import SimpleNamespace
 
 import pytest

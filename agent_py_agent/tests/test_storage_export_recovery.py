@@ -1,6 +1,8 @@
 """停服和安装均记调用；真实注册的三户只使用 pytest 各自的合成根。"""
 from __future__ import annotations
 
+KEPT_VIEW = False
+
 import json
 import sqlite3
 from contextlib import closing
@@ -238,12 +240,25 @@ def _rewrite(ctx, case):
     cursor = rollback._cursor(store)
     rid, key = cursor["pending"][:2]
     assert rid == 1
+    with store._connection() as db:
+        saved_cursor = short_body_inventory._read_local_state(db, short_body_inventory.SHORT_BODY_CURSOR)
+        saved_msb = db.execute("SELECT rid, version, present FROM maintenance_short_bodies WHERE rid=?", (rid,)).fetchone()
     if case == "reuse":
         assert store.delete_record(key)
     item = _write(store, "原文" if case == "same" else "新文")
     assert item.id == key
     with store._connection() as db:
         assert db.execute("SELECT rowid FROM records WHERE id=?", (key,)).fetchone()[0] == rid
+        # fc-117 后无票据写入也会同步刷新 maintenance_short_bodies 并清空 pending；
+        # 恢复这两项以精确模拟旧版无票据写者在退役暂停期间改写外置短正文。
+        if saved_cursor is not None:
+            short_body_inventory._write_local_state(db, short_body_inventory.SHORT_BODY_CURSOR, saved_cursor)
+        if saved_msb is None:
+            db.execute("DELETE FROM maintenance_short_bodies WHERE rid=?", (rid,))
+        else:
+            db.execute("INSERT OR REPLACE INTO maintenance_short_bodies(rid, version, present) VALUES (?, ?, ?)",
+                       tuple(saved_msb))
+        db.commit()
     return store._content_file(item.id), item.content
 
 
