@@ -334,15 +334,16 @@ def write_json_file_atomic(
         current, _readable, _raw, _version = _read_json_dict_unlocked_report(path)
         require_schema_generation(current)
         kept = _kept_files()
-        is_kept = kept.active_ref(path) is not None
+        kept_ref = kept.active_ref(path)
+        is_kept = kept_ref is not None
         if (prepared_path is not None or gateway_initial_write_path.get() == path) and (
             _version is not None or (kept.exists(path) if is_kept else (os.name == "nt" and os.path.lexists(path)))
         ):
             raise GatewayInitialWriteConflict(path)
         check_io_deadline(deadline)
-        if not is_kept:
-            from .recovery_pending_index import record_canonical_change
+        from .recovery_pending_index import record_canonical_change
 
+        if not is_kept:
             armed = _armed_request_deadline() if blocking else None
             if armed is not None and (armed.http or armed.cleanup):
                 armed_deadline = _effective_request_lock_deadline(armed)
@@ -354,6 +355,12 @@ def write_json_file_atomic(
                     raise GatewayLockDeadlineExpired() from error
             else:
                 record_canonical_change(path, blocking=blocking, deadline=deadline)
+        else:
+            ready.callback(
+                lambda _root=kept_ref.root, _path=path: kept.after_commit(
+                    _root, lambda: record_canonical_change(_path),
+                )
+            )
         with _ready_projection_scope(path, payload, blocking=blocking, deadline=deadline, after_ready=ready.callback,
                                      directory_before=directory_before):
             # 先完成两种索引的可恢复登记，再标记进入 canonical 写入。
