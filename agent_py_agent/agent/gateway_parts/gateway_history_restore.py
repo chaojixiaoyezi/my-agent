@@ -35,13 +35,18 @@ def _advance_terminal(cursor):
 
 
 def _next_source_page(index, cursor) -> bool:
+    from ..user_space import kept_files
+
     stage = cursor["stage"]
     directory = index.paths.root / "history_segments" if stage == 0 else index.paths.terminal
     mask = _EXPORT_NAME if stage == 0 else _TERMINAL_NAME
-    try:
-        names, cookie, eof = directory_page(directory, cursor["cookie"])
-    except FileNotFoundError:
-        names, cookie, eof = (), "", True
+    if stage == 1 and kept_files.active_dir(directory, for_write=False) is not None:
+        names, cookie, eof = kept_files.listing_page(directory, "*.json", after=cursor["cookie"], limit=_FILE_LIMIT)
+    else:
+        try:
+            names, cookie, eof = directory_page(directory, cursor["cookie"])
+        except FileNotFoundError:
+            names, cookie, eof = (), "", True
     cursor["cookie"] = cookie
     cursor["names"] = [name for name in names if mask.fullmatch(name)]
     cursor["eof"] = eof

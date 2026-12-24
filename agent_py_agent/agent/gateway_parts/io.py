@@ -87,7 +87,7 @@ def _kept_files():
 
 def gateway_record_exists(path: Path) -> bool:
     kept = _kept_files()
-    if kept.active_ref(path) is not None:
+    if kept.active_ref(path, for_write=False) is not None:
         return kept.exists(path)
     return path.is_file()
 
@@ -95,14 +95,14 @@ def gateway_record_exists(path: Path) -> bool:
 # 函数用途: 返回请求、终态或收据最近一次写入的时间（秒）；没有这份记录时抛 FileNotFoundError。
 def gateway_record_mtime(path: Path) -> float:
     kept = _kept_files()
-    return (kept.stat_file(path) if kept.active_ref(path) is not None else path.stat()).st_mtime
+    return (kept.stat_file(path) if kept.active_ref(path, for_write=False) is not None else path.stat()).st_mtime
 
 
 # 函数用途: 读网关根下一份请求、终态或收据的原始字节；没有时返回 None，超过上限时拒绝。
 def read_gateway_record_bytes(root: Path, parts: tuple[str, ...], *, max_bytes: int) -> bytes | None:
     kept = _kept_files()
     path = root.joinpath(*parts)
-    if kept.active_ref(path) is None:
+    if kept.active_ref(path, for_write=False) is None:
         return read_bytes_beneath(root, parts, max_bytes=max_bytes)
     found = kept.read_with_stat(path)
     if found is not None and found[1].st_size > max_bytes:
@@ -112,7 +112,7 @@ def read_gateway_record_bytes(root: Path, parts: tuple[str, ...], *, max_bytes: 
 
 def list_gateway_json_files(directory: Path) -> list[Path]:
     kept = _kept_files()
-    if kept.active_dir(directory) is not None:
+    if kept.active_dir(directory, for_write=False) is not None:
         return [directory / name for name in kept.listing(directory, "*.json")]
     if not directory.exists():
         return []
@@ -529,7 +529,7 @@ def read_json_file_report(path: Path, *, context: str = "gateway.json.read", blo
     archive_budget = {} if deadline is None else {"deadline": deadline}
     kept_stamp = None
     try:
-        if _kept_files().active_ref(path) is not None:
+        if _kept_files().active_ref(path, for_write=False) is not None:
             found = _kept_files().read_with_stat(path)
             if found is None:
                 raw = lookup_gateway_receipt_bytes(path, no_repair=True, **archive_budget)
@@ -603,7 +603,7 @@ def read_json_snapshot(path: Path, *, context: str = "gateway.json.snapshot", tr
                        deadline: float | None = None, wait_for_archive_index: bool = False) -> GatewayJsonReadReport:
     check_io_deadline(deadline)
     kept = _kept_files()
-    if kept.active_ref(path) is not None:
+    if kept.active_ref(path, for_write=False) is not None:
         try:
             found = kept.read_with_stat(path)
             raw = None if found is None else found[0]
@@ -2288,7 +2288,7 @@ def gateway_request_counts(
         try:
             if count_directory is not None:
                 return count_directory(path)
-            if kept.active_dir(path) is not None:
+            if kept.active_dir(path, for_write=False) is not None:
                 return kept.count_dir(path, "*.json")
             with os.scandir(path) as entries:
                 return sum(1 for item in entries if item.name.endswith(".json") and item.is_file())
