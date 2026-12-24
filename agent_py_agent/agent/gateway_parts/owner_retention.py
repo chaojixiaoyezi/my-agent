@@ -1319,7 +1319,7 @@ def lookup_sealed_receipt(paths, relative: str, *, no_repair: bool = True, deadl
 
     deadline = _receipt_read_deadline(deadline)
     check_io_deadline(deadline)
-    if kept_files.is_enabled(paths.root, scope="gateway") and not kept_files.has_legacy_archive(paths.root):
+    if kept_files.is_enabled(paths.root, scope="gateway") and not kept_files.has_archive(paths.root):
         return None
     wait_options = {"wait_for_index": True} if wait_for_index else {}
     try:
@@ -1430,7 +1430,7 @@ def gateway_terminal_exists(
     if kept_files.active_ref(canonical) is not None:
         if kept_files.exists(canonical):
             return True
-        if not include_sealed or not kept_files.has_legacy_archive(paths.root):
+        if not include_sealed or not kept_files.has_archive(paths.root):
             return False
         archive_options = {} if archive_wait_deadline is None else {"archive_wait_deadline": archive_wait_deadline}
         return sealed_receipt_exists(
@@ -1519,6 +1519,7 @@ def _matching_reconciled_archived_chunks(paths, chunks, deadline):
 
 
 def _retire_archived_turn_record(paths, relative, request_id, before, deadline, result):
+    from ..user_space import kept_files
     from .io import (
         gateway_terminal_references_drained,
         retire_gateway_turn_transition,
@@ -1528,6 +1529,8 @@ def _retire_archived_turn_record(paths, relative, request_id, before, deadline, 
     deadline = _receipt_read_deadline(deadline)
     chunks = tuple(candidate for candidate in _loose_terminal_chunks(paths, request_id)
                    if os.path.lexists(candidate))
+    kept_chunks = tuple(candidate for candidate in _loose_terminal_chunks(paths, request_id)
+                        if kept_files.active_ref(candidate) is not None and kept_files.exists(candidate))
 
     def read_terminal():
         # 定位器故障仍由车道重试。只隔离明确行的物化或正文解码错误。
@@ -1542,19 +1545,47 @@ def _retire_archived_turn_record(paths, relative, request_id, before, deadline, 
         return row, raw, packed is not None
 
     def retire_chunks(row, packed):
-        if (not chunks or packed or not supports_sealed_chunk_replay(row)
+        if (not (chunks or kept_chunks) or packed or not supports_sealed_chunk_replay(row)
                 or not gateway_terminal_references_drained(paths, request_id, row)):
             return
         # 先核完本行关联段。任何一份归档证明未决时保留整行的锁与原件。
-        matching = tuple(_matching_reconciled_archived_chunks(paths, chunks, deadline))
-        check_io_deadline(deadline)
-        for parts in matching:
-            directory = open_directory_beneath(paths.root, parts[:-1], require_dir_fd=True)
-            try:
-                os.unlink(parts[-1], dir_fd=directory)
-            finally:
-                os.close(directory)
-            result['retired_chunks'] += 1
+        if chunks:
+            matching = tuple(_matching_reconciled_archived_chunks(paths, chunks, deadline))
+            check_io_deadline(deadline)
+            for parts in matching:
+                directory = open_directory_beneath(paths.root, parts[:-1], require_dir_fd=True)
+                try:
+                    os.unlink(parts[-1], dir_fd=directory)
+                finally:
+                    os.close(directory)
+                result['retired_chunks'] += 1
+        if kept_chunks:
+            kept_refs = []
+            for candidate in kept_chunks:
+                ref = kept_files.active_ref(candidate)
+                if ref is not None:
+                    kept_refs.append((candidate, ref))
+            snapshot = kept_files.read_batch(
+                paths.root, [(ref.family.name, ref.key) for _, ref in kept_refs], scope='gateway',
+            )
+            cas_items = []
+            for candidate, ref in kept_refs:
+                entry = snapshot.get((ref.family.name, ref.key))
+                if entry is None:
+                    continue
+                chunk_relative = candidate.relative_to(paths.root).as_posix()
+                sealed = _read_packed_maintenance_receipt(paths, chunk_relative, deadline)
+                if sealed is None:
+                    locator_row = _sealed_receipt_row(paths, chunk_relative, deadline=deadline)
+                    if locator_row is None:
+                        continue
+                    sealed = _read_maintenance_receipt_record(paths, chunk_relative, locator_row, deadline=deadline)
+                if sealed == entry[0]:
+                    cas_items.append((ref.family.name, ref.key, entry[2]))
+            check_io_deadline(deadline)
+            if cas_items:
+                deleted = kept_files.delete_batch_cas(paths.root, cas_items, scope='gateway', durable=True)
+                result['retired_chunks'] += len(deleted)
 
     with try_gateway_turn_transition(paths, request_id, create=False) as existing:
         if existing:
@@ -1565,7 +1596,7 @@ def _retire_archived_turn_record(paths, relative, request_id, before, deadline, 
                 if retire_gateway_turn_transition(paths, request_id):
                     result['retired_locks'] += 1
             return
-    if not chunks:
+    if not (chunks or kept_chunks):
         return
     # 未取到的原门也可能持线程锁，离开后才能尝试固定回放门。
     row, raw, packed = read_terminal()
@@ -1746,7 +1777,9 @@ class _ReceiptBundle:
 
 
 def _receipt_source_in_flight(paths, canonical):
-    return os.path.lexists(paths.inbox / canonical.name) or os.path.lexists(paths.processing / canonical.name)
+    from .io import gateway_record_exists
+
+    return gateway_record_exists(paths.inbox / canonical.name) or gateway_record_exists(paths.processing / canonical.name)
 
 
 def _receipt_source_eligible(paths, bundle, before):
@@ -2630,12 +2663,225 @@ def _bind_published_receipt_proof(publishing, publication):
         bundle.records = {relative: rows[relative] for relative in bundle.captured}
 
 
+def _kept_terminal_marker_valid(marker, request_id, t_raw, t_mtime, snapshot, key):
+    if not isinstance(marker, dict):
+        return False
+    if (marker.get('schema_version') != 'gateway_terminal_projection_complete.v1'
+            or marker.get('display_derivation_version') != 1
+            or marker.get('settlement_pending', False) is not False
+            or marker.get('capability_closeout_pending', False) is not False
+            or str(marker.get('request_id') or '').strip() != request_id):
+        return False
+    folder = str(marker.get('projection_folder') or '').strip()
+    proj_fam = 'gateway_request_done' if folder == 'done' else 'gateway_request_failed' if folder == 'failed' else None
+    if proj_fam is None:
+        return False
+    proj_entry = snapshot.get((proj_fam, key))
+    resp_entry = snapshot.get(('gateway_response', key))
+    if proj_entry is None or resp_entry is None:
+        return False
+    return (marker.get('canonical_stamp') == {'size': len(t_raw), 'mtime_ns': t_mtime}
+            and marker.get('projection_stamp') == {'size': len(proj_entry[0]), 'mtime_ns': proj_entry[1]}
+            and marker.get('response_stamp') == {'size': len(resp_entry[0]), 'mtime_ns': resp_entry[1]})
+
+
+def _kept_input_receipt_aged(raw, before):
+    try:
+        payload = json.loads(raw)
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(payload, dict) or payload.get('state') != 'consumed' or payload.get('reconcile_error'):
+        return False
+    updated = payload.get('updated_at')
+    return type(updated) in (int, float) and math.isfinite(updated) and 0 < updated < before
+
+
+def _seal_kept_gateway_receipts_slice(paths, *, locator, before, max_entries, max_bytes, deadline, remove_loose,
+                                      resume_after, partition_time, staging_time, result):
+    from ..user_space import kept_files
+    from .io import (
+        gateway_lock_writers_drained,
+        gateway_terminal_references_drained,
+        validated_gateway_request_fingerprint,
+    )
+    from .runtime_file_retention import gateway_terminal_packing_policy
+
+    after_mtime_ns, after_key = -1, ''
+    if resume_after.startswith('kept:'):
+        parts = resume_after.split(':', 2)
+        if len(parts) == 3 and parts[1].lstrip('-').isdigit():
+            after_mtime_ns, after_key = int(parts[1]), parts[2]
+    before_ns = int(before * 1_000_000_000)
+    byte_budget = min(max_bytes, _RECEIPT_MAX_SEGMENT_BYTES // 2)
+    packing_policy = gateway_terminal_packing_policy(paths) if remove_loose else None
+    writers_drained = None
+    last_mtime_ns, last_key = after_mtime_ns, after_key
+    reached_end = False
+    hit_budget = False
+    while result['scanned_entries'] < max_entries and time.monotonic() < deadline:
+        page_limit = min(max_entries - result['scanned_entries'], 64)
+        page, page_reached_end = kept_files.older_than_page(
+            paths.terminal, before_ns, after_mtime_ns=last_mtime_ns, after_key=last_key,
+            limit=page_limit, pattern='*.json',
+        )
+        if not page:
+            reached_end = True
+            break
+        read_items = []
+        for key, _, _ in page:
+            req_id = key[:-5]
+            chunk_key = f'{req_id}.chunks.jsonl'
+            for fam in ('gateway_request_terminal', 'gateway_request_done', 'gateway_request_failed',
+                        'gateway_response', 'gateway_terminal_complete', 'gateway_input_receipt',
+                        'gateway_request_pending', 'gateway_request_processing'):
+                read_items.append((fam, key))
+            read_items.append(('gateway_chunk_done', chunk_key))
+            read_items.append(('gateway_chunk_failed', chunk_key))
+        snapshot = kept_files.read_batch(paths.root, read_items, scope='gateway')
+        to_publish = []
+        to_publish_meta = []
+        to_delete_only = []
+        batch_bytes = 0
+        for key, mtime_ns, _ in page:
+            if time.monotonic() >= deadline:
+                hit_budget = True
+                break
+            req_id = key[:-5]
+            chunk_key = f'{req_id}.chunks.jsonl'
+            if ('gateway_request_pending', key) in snapshot or ('gateway_request_processing', key) in snapshot:
+                result['scanned_entries'] += 1
+                last_mtime_ns, last_key = mtime_ns, key
+                continue
+            t_entry = snapshot.get(('gateway_request_terminal', key))
+            if t_entry is None:
+                result['scanned_entries'] += 1
+                last_mtime_ns, last_key = mtime_ns, key
+                continue
+            t_raw, t_mtime, t_rev = t_entry
+            try:
+                row = json.loads(t_raw)
+                validated_gateway_request_fingerprint(row, req_id)
+            except (ValueError, TypeError, DataCorruptionError):
+                _receipt_deferral(result, req_id, f'requests/terminal/{key}', 'receipt_source_unreadable')
+                result['scanned_entries'] += 1
+                last_mtime_ns, last_key = mtime_ns, key
+                continue
+            if not _aged_archived_terminal(row, req_id, before):
+                result['scanned_entries'] += 1
+                last_mtime_ns, last_key = mtime_ns, key
+                continue
+            m_entry = snapshot.get(('gateway_terminal_complete', key))
+            if m_entry is None:
+                result['scanned_entries'] += 1
+                last_mtime_ns, last_key = mtime_ns, key
+                continue
+            try:
+                marker = json.loads(m_entry[0])
+            except (ValueError, TypeError):
+                result['scanned_entries'] += 1
+                last_mtime_ns, last_key = mtime_ns, key
+                continue
+            if not _kept_terminal_marker_valid(marker, req_id, t_raw, t_mtime, snapshot, key):
+                result['scanned_entries'] += 1
+                last_mtime_ns, last_key = mtime_ns, key
+                continue
+            members = [(f'requests/terminal/{key}', t_raw)]
+            cas = [('gateway_request_terminal', key, t_rev)]
+            for fam, rel in (('gateway_request_done', f'requests/done/{key}'),
+                             ('gateway_request_failed', f'requests/failed/{key}'),
+                             ('gateway_response', f'responses/{key}'),
+                             ('gateway_terminal_complete', f'projection_state/terminal_complete/{key}')):
+                entry = snapshot.get((fam, key))
+                if entry is not None:
+                    members.append((rel, entry[0]))
+                    cas.append((fam, key, entry[2]))
+            chunk_cas = []
+            for fam, rel in (('gateway_chunk_done', f'requests/done/{chunk_key}'),
+                             ('gateway_chunk_failed', f'requests/failed/{chunk_key}')):
+                entry = snapshot.get((fam, chunk_key))
+                if entry is not None:
+                    members.append((rel, entry[0]))
+                    chunk_cas.append((fam, chunk_key, entry[2], rel))
+            ir_entry = snapshot.get(('gateway_input_receipt', key))
+            if ir_entry is not None and _kept_input_receipt_aged(ir_entry[0], before):
+                members.append((f'input_receipts/{key}', ir_entry[0]))
+                cas.append(('gateway_input_receipt', key, ir_entry[2]))
+            if any(len(body) > _RECEIPT_MAX_FILE_BYTES for _, body in members):
+                _receipt_deferral(result, req_id, f'requests/terminal/{key}', 'receipt_member_exceeds_limit')
+                result['scanned_entries'] += 1
+                last_mtime_ns, last_key = mtime_ns, key
+                continue
+            bundle_bytes = sum(len(body) for _, body in members)
+            if to_publish and batch_bytes + bundle_bytes > byte_budget:
+                hit_budget = True
+                break
+            result['scanned_entries'] += 1
+            last_mtime_ns, last_key = mtime_ns, key
+            existing_matches = 0
+            conflict = False
+            if locator is not None:
+                for rel, body in members:
+                    loc_row = _receipt_locator_row(locator, rel)
+                    if loc_row is None:
+                        continue
+                    if loc_row[3] == hashlib.sha256(body).hexdigest():
+                        existing_matches += 1
+                    else:
+                        conflict = True
+                        break
+            if conflict or (0 < existing_matches < len(members)):
+                _receipt_deferral(result, req_id, f'requests/terminal/{key}', 'receipt_archive_coverage_conflict')
+                continue
+            if existing_matches == len(members):
+                to_delete_only.append((req_id, row, cas, chunk_cas))
+            else:
+                to_publish.append((req_id, members))
+                to_publish_meta.append((req_id, row, cas, chunk_cas, bundle_bytes))
+                batch_bytes += bundle_bytes
+                if result['bytes'] + batch_bytes >= byte_budget:
+                    hit_budget = True
+                    break
+        published_ok = []
+        if to_publish:
+            _publish_receipt_segment(
+                paths, to_publish, partition_time=partition_time, certify_locator=staging_time is not None,
+                rebuild_budget=(max_entries, max_bytes, deadline),
+            )
+            result['archived_requests'] += len(to_publish)
+            result['bytes'] += batch_bytes
+            published_ok = [(req_id, row, cas, chunk_cas) for req_id, row, cas, chunk_cas, _ in to_publish_meta]
+        delete_candidates = [*to_delete_only, *published_ok]
+        if remove_loose and packing_policy is None and delete_candidates:
+            cas_items = []
+            for req_id, row, cas, chunk_cas in delete_candidates:
+                cas_items.extend(cas)
+                if chunk_cas:
+                    if writers_drained is None:
+                        writers_drained = gateway_lock_writers_drained(paths)
+                    if (writers_drained and supports_sealed_chunk_replay(row)
+                            and gateway_terminal_references_drained(paths, req_id, row)):
+                        cas_items.extend((fam, ck, rev) for fam, ck, rev, _ in chunk_cas)
+                    else:
+                        for _, _, _, rel in chunk_cas:
+                            _receipt_deferral(result, req_id, rel, 'receipt_chunk_replay_not_ready')
+            deleted = kept_files.delete_batch_cas(paths.root, cas_items, scope='gateway', durable=True)
+            result['sealed_requests'] += sum(1 for fam, _ in deleted if fam == 'gateway_request_terminal')
+        if hit_budget or page_reached_end:
+            if not hit_budget:
+                reached_end = True
+            break
+    result['complete'] = reached_end and not hit_budget
+    result['resume_after'] = '' if result['complete'] else f'kept:{last_mtime_ns}:{last_key}'
+
+
 def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128, max_ms: float = 50,
                                 max_bytes: int = 4 * 1_048_576, remove_loose: bool = True, rebuild_only: bool = False,
                                 resume_after: str = '', partition_time: float | None = None,
                                 staging_time: float | None = None, deadline: float | None = None,
                                 owner_root: Path | None = None, quota_config=None) -> dict:
     """先恢复已提交段的索引，再按原目录锚点发现、封存及退休有界回执页。"""
+    from ..user_space import kept_files
+
     if (type(max_entries) is not int or max_entries < 1 or type(max_bytes) is not int or max_bytes < 1
             or type(max_ms) not in (int, float) or not math.isfinite(max_ms) or max_ms <= 0
             or type(before) not in (int, float) or not math.isfinite(before) or type(resume_after) is not str):
@@ -2650,8 +2896,10 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
     owner_root = paths.root if owner_root is None else Path(owner_root)
     if not paths.root.absolute().is_relative_to(owner_root.absolute()):
         raise ValueError('gateway_archive_capture_owner_root_mismatch')
+    kept_enabled = kept_files.is_enabled(paths.root, scope='gateway')
     checkpoint = _ReceiptCaptureCheckpoint(paths, owner_root, quota_config)
-    if (not paths.terminal.is_dir() and not (paths.root / 'archive' / 'receipts-manifest.json').exists()
+    if (not paths.terminal.is_dir() and not kept_enabled
+            and not (paths.root / 'archive' / 'receipts-manifest.json').exists()
             and not os.path.lexists(owner_root.joinpath(*_RECEIPT_CAPTURE_DIRECTORY))):
         return {**result, 'complete': True, 'resume_after': ''}
     anchor = paths.root / 'archive' / 'receipts-maintenance'
@@ -2669,6 +2917,22 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
                 if time.monotonic() >= deadline:
                     return result
                 raise
+        if not rebuild_only and kept_enabled:
+            _seal_kept_gateway_receipts_slice(
+                paths, locator=locator, before=before, max_entries=max_entries, max_bytes=max_bytes,
+                deadline=deadline, remove_loose=remove_loose, resume_after=resume_after,
+                partition_time=partition_time, staging_time=staging_time, result=result,
+            )
+            if not result['complete']:
+                return result
+            if not paths.terminal.is_dir():
+                reason = checkpoint.save(None)
+                if reason:
+                    return {**result, 'continuation_deferred_reason': reason}
+                return {**result, 'complete': True, 'resume_after': ''}
+            result['complete'] = False
+            if resume_after.startswith('kept:'):
+                resume_after = ''
         if rebuild_only or not paths.terminal.is_dir():
             if not paths.terminal.is_dir():
                 reason = checkpoint.save(None)
