@@ -49,6 +49,7 @@ from .observation_index import (
     _remember_schema,
     _schema_installed,
     _schema_slot,
+    _store_legacy_error,
     guidance_table_marker,
     is_conv_table_marked,
     note_conv_db_mutation,
@@ -294,13 +295,7 @@ class GuidancePendingIndex(ObservationIndex):
     ) -> int:
         changed = 0
         for qname, boffset, etext, rbytes in journal_errors:
-            conn.execute(
-                """INSERT OR REPLACE INTO conversation_guidance_errors(
-                       conv_scope, queue_name, byte_offset, error_text, raw_bytes)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (conv_scope, qname, boffset, etext, sqlite3.Binary(rbytes)),
-            )
-            changed += 1
+            changed += _store_legacy_error(conn, conv_scope, qname, boffset, etext, rbytes, GuidanceIndexIncomplete)
         for gid, ts in delivered_pairs:
             conn.execute(
                 """INSERT INTO conversation_guidance_delivered(conv_scope, guidance_id, delivered_at)
@@ -323,14 +318,15 @@ class GuidancePendingIndex(ObservationIndex):
                     "SELECT body FROM kept_files WHERE family=? AND key=?",
                     (dedupe_fam, rkey),
                 ).fetchone()
-                if rrow is not None:
-                    try:
-                        parsed_receipt = GuidanceOnceReceipt.from_dict(json.loads(bytes(rrow[0])))
-                        status = parsed_receipt.status if parsed_receipt.entry.guidance_id == entry.guidance_id else "unknown"
-                    except (ValueError, TypeError, KeyError, DataCorruptionError):  # keep: corrupt receipt surfaces unknown status for read-time report
-                        status = "unknown"
-                else:
-                    status = "unknown"
+                if rrow is None:
+                    raise GuidanceIndexIncomplete("legacy_queue_receipt_missing count=1; source retained")
+                receipt_payload = json.loads(bytes(rrow[0]))
+                if not isinstance(receipt_payload, dict):
+                    raise GuidanceIndexIncomplete("legacy_queue_receipt_invalid count=1; source retained")
+                parsed_receipt = GuidanceOnceReceipt.from_dict(receipt_payload)
+                if not _guidance_queue_entry_matches_receipt(entry, parsed_receipt.entry):
+                    raise GuidanceIndexIncomplete("legacy_queue_receipt_conflict count=1; source retained")
+                status = parsed_receipt.status
             else:
                 drow = conn.execute(
                     "SELECT delivered_at FROM conversation_guidance_delivered WHERE conv_scope=? AND guidance_id=?",
@@ -354,6 +350,13 @@ class GuidancePendingIndex(ObservationIndex):
                     float(entry.created_at or 0.0),
                 ),
             )
+            if not cur.rowcount:
+                old = conn.execute(
+                    "SELECT entry_json FROM conversation_guidance_entries WHERE conv_scope=? AND guidance_id=?",
+                    (conv_scope, entry.guidance_id),
+                ).fetchone()
+                if old is None or not _guidance_queue_entry_matches_receipt(GuidanceEntry.from_dict(json.loads(old[0])), entry):
+                    raise GuidanceIndexIncomplete("legacy_queue_content_conflict count=1; source retained")
             changed += cur.rowcount
 
         for input_id, thread_id, task_id, dkey, committed in reply_rows:
@@ -363,6 +366,18 @@ class GuidancePendingIndex(ObservationIndex):
                    VALUES (?, ?, ?, ?, ?, ?)""",
                 (conv_scope, input_id, thread_id, task_id, dkey, committed),
             )
+            if not cur.rowcount:
+                old = conn.execute(
+                    "SELECT thread_id,task_id,dedupe_key,delivery_committed FROM conversation_guidance_replies "
+                    "WHERE conv_scope=? AND input_id=?", (conv_scope, input_id),
+                ).fetchone()
+                if old is None or tuple(old[:3]) != (thread_id, task_id, dkey):
+                    raise GuidanceIndexIncomplete("legacy_reply_identity_conflict count=1; database retained")
+                if committed and not old[3]:
+                    changed += conn.execute(
+                        "UPDATE conversation_guidance_replies SET delivery_committed=? WHERE conv_scope=? AND input_id=?",
+                        (committed, conv_scope, input_id),
+                    ).rowcount
             changed += cur.rowcount
         return changed
 

@@ -17,6 +17,10 @@ from agent_py_agent.agent.conversation.observation_index import (
     export_observations_to_files,
 )
 from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.agent.conversation.store_guidance_records import (
+    GUIDANCE_INPUT_DIGEST_VERSION,
+    _guidance_input_digest,
+)
 from agent_py_agent.agent.conversation.store_io import LedgerArchiveConflict, archive_ledger_file
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.kept_helpers import kept_bytes, kept_exists, put_kept
@@ -175,10 +179,11 @@ def test_dirty_receipt_restores_three_projections_and_keeps_unknown_marker(tmp_p
     store = ConversationStore(owner / "conversations", initialize=False)
     idx = store.guidance.ledger.pending_index()
     path = store.storage.guidance_dedupe_path("once")
-    record = {"schema_version": "conversation_guidance_once.v4", "dedupe_key": "once", "input_digest": "abc",
+    record = {"schema_version": "conversation_guidance_once.v4", "dedupe_key": "once", "input_digest_version": GUIDANCE_INPUT_DIGEST_VERSION,
               "status": "pending", "updated_at": 1, "entry": {"guidance_id": "g", "target_type": "thread",
               "target_id": "t", "message": "hello", "created_at": 1,
               "metadata": {"dedupe_key": "once", "expected_turn_id": "turn", "gateway_input_request_id": "req"}}}
+    record["input_digest"] = _guidance_input_digest(record["entry"])
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(record))
     marker = idx.dirty_path(path)
@@ -287,5 +292,24 @@ def test_guidance_nonblocking_and_absolute_budget_reach_outer_writes(tmp_path, m
                 patch.setattr(time, "monotonic", lambda: 1.)
                 store.guidance.append(req, deadline=1.25)
             assert captured == [250]
+        finally:
+            kept_files.close_connections(owner, scope="user")
+
+def test_reappeared_queue_with_different_content_keeps_source_and_committed_row(tmp_path):
+    owner = tmp_path / "home/owners/local/alice"
+    store = ConversationStore(owner / "conversations", initialize=False)
+    with kept_files.writable_process_scope():
+        try:
+            entry = store.guidance.append({"target_type": "thread", "target_id": "t", "message": "committed"})
+            kept_files.close_connections(owner, scope="user")
+            path = store.storage.guidance_path("thread", "t")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            old = json.dumps({**entry.to_dict(), "message": "different old content"}).encode() + b"\n"
+            path.write_bytes(old)
+            with pytest.raises(GuidanceIndexIncomplete, match="legacy_queue_content_conflict count=1"):
+                store.guidance.ledger.pending_index().ensure_db_active()
+            assert path.read_bytes() == old
+            events, errors = store.guidance.recent_readonly_report("thread", "t")
+            assert events == [entry] and errors == []
         finally:
             kept_files.close_connections(owner, scope="user")

@@ -847,6 +847,22 @@ class _ConversationOlderFiles(kept_files.OlderFiles):
             raise ObservationIndexIncomplete("legacy_source_changed count>=1; newer source retained")
 
 
+def _store_legacy_error(conn, scope, name, offset, text, raw, incomplete):
+    stored = conn.execute(
+        "INSERT OR IGNORE INTO conversation_guidance_errors"
+        "(conv_scope,queue_name,byte_offset,error_text,raw_bytes) VALUES (?,?,?,?,?)",
+        (scope, name, offset, text, raw),
+    )
+    if not stored.rowcount:
+        previous = conn.execute(
+            "SELECT raw_bytes FROM conversation_guidance_errors WHERE conv_scope=? AND queue_name=? AND byte_offset=?",
+            (scope, name, offset),
+        ).fetchone()
+        if previous is None or previous[0] != raw:
+            raise incomplete(f"legacy_error_evidence_conflict count=1: {name}:{offset}; source retained")
+    return stored.rowcount
+
+
 def _older_lines(body: bytes):
     stream = BytesIO(body)
     while raw := stream.readline():
@@ -1004,13 +1020,7 @@ class ObservationIndex:
     ) -> int:
         changed = 0
         for qname, boffset, etext, rbytes in ack_errors:
-            conn.execute(
-                """INSERT OR REPLACE INTO conversation_guidance_errors(
-                       conv_scope, queue_name, byte_offset, error_text, raw_bytes)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (conv_scope, qname, boffset, etext, sqlite3.Binary(rbytes)),
-            )
-            changed += 1
+            changed += _store_legacy_error(conn, conv_scope, qname, boffset, etext, rbytes, ObservationIndexIncomplete)
         for oid, ts in ack_pairs:
             conn.execute(
                 """INSERT INTO conversation_observation_acks(conv_scope, observation_id, handled_at)
@@ -1032,7 +1042,7 @@ class ObservationIndex:
             if event is None:
                 corrupt_id = f"__corrupt__:{thread_fallback}:{cur_offset}"
                 present = conn.execute(
-                    "SELECT 1 FROM conversation_observations WHERE conv_scope=? AND observation_id=? LIMIT 1",
+                    "SELECT is_corrupt, event_json FROM conversation_observations WHERE conv_scope=? AND observation_id=? LIMIT 1",
                     (conv_scope, corrupt_id),
                 ).fetchone()
                 if present is None:
@@ -1044,6 +1054,8 @@ class ObservationIndex:
                         (conv_scope, corrupt_id, thread_fallback, sqlite3.Binary(raw)),
                     )
                     changed += 1
+                elif present[0] != 1 or present[1] != raw:
+                    raise ObservationIndexIncomplete("legacy_observation_bad_row_conflict count=1; source retained")
                 continue
             ack_row = conn.execute(
                 "SELECT handled_at FROM conversation_observation_acks WHERE conv_scope=? AND observation_id=?",
@@ -1064,7 +1076,7 @@ class ObservationIndex:
                     (conv_scope, event.observation_id, eff_handled),
                 )
             present = conn.execute(
-                "SELECT 1 FROM conversation_observations WHERE conv_scope=? AND observation_id=? LIMIT 1",
+                "SELECT is_corrupt, event_json FROM conversation_observations WHERE conv_scope=? AND observation_id=? LIMIT 1",
                 (conv_scope, event.observation_id),
             ).fetchone()
             if present is None:
@@ -1088,6 +1100,12 @@ class ObservationIndex:
                     ),
                 )
                 changed += 1
+            else:
+                if present[0]:
+                    raise ObservationIndexIncomplete("legacy_observation_identity_conflict count=1; source retained")
+                previous = ObservationEvent.from_dict(json.loads(present[1]))
+                if replace(previous, handled_at=0.).to_dict() != replace(event, handled_at=0.).to_dict():
+                    raise ObservationIndexIncomplete("legacy_observation_content_conflict count=1; source retained")
         return changed
 
     def switch_obs_to_runtime_db(self) -> dict[str, int]:
