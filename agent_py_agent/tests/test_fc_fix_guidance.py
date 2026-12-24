@@ -418,7 +418,10 @@ def test_retirement_counts_two_newer_sources_and_only_removes_the_unchanged_one(
         assert sources.read(path) == b"original"
     for path in (first, second):
         path.write_bytes(b"new local version")
+    later = tmp_path / "new-index.sqlite3"
+    sources.drop_database(later)
+    later.write_bytes(b"created after preparation")
     with pytest.raises(ObservationIndexIncomplete, match="legacy_source_changed count=2"):
         sources.finish()
     assert first.read_bytes() == second.read_bytes() == b"new local version"
-    assert not unchanged.exists()
+    assert not unchanged.exists() and later.read_bytes() == b"created after preparation"

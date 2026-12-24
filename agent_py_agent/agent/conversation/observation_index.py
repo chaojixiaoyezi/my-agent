@@ -864,6 +864,12 @@ class _ConversationOlderFiles(kept_files.OlderFiles):
         self._files[path] = snapshots[path]
         return body
 
+    def drop_database(self, path: Path) -> None:
+        super().drop_database(path)
+        if self._databases[path][0] is None:
+            # 登记时已不存在的索引没有可退休的版本，不把之后新建的同名索引交给退休器。
+            del self._databases[path]
+
     @property
     def found(self) -> bool:
         return bool(self._files or self._databases)
