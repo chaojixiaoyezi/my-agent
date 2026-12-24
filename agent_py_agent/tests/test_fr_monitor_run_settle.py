@@ -89,21 +89,38 @@ def test_known_pending_thread_wake_still_waits(monitor):
 
 
 def test_quiet_scheduled_claim_without_shared_stop_coverage_is_retained(monitor):
+    from agent_py_agent.agent.user_space import kept_files
+
     r = monitor
     finish(r)
     current = 904 + ledger_gc.THREAD_SETTLE_GRACE_SECONDS + 2
     task_path = r.store.storage.task_path(r.task_id)
-    paths = (r.path, r.path.with_name(r.path.name + '.lock'), task_path,
-             task_path.with_name(task_path.name + '.lock'),
-             task_path.with_name(f'.{r.task_id}.transition.lock'))
-    before = {p: (p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes()) for p in paths}
+
+    def _snap():
+        state = {}
+        for p in (r.path, task_path):
+            if kept_files.active_ref(p) is not None:
+                data, st = kept_files.read_with_stat(p)
+            else:
+                st = p.stat()
+                data = p.read_bytes()
+            state[p] = (st.st_ino, st.st_mtime_ns, data)
+        for p in (r.path.with_name(r.path.name + '.lock'),
+                  task_path.with_name(task_path.name + '.lock'),
+                  task_path.with_name(f'.{r.task_id}.transition.lock')):
+            if p.exists():
+                st = p.stat()
+                state[p] = (st.st_ino, st.st_mtime_ns, p.read_bytes())
+        return state
+
+    before = _snap()
     # Reject the old selector before asking a live store to enter its commit callback.
     assert selected(r, current) is None
     result = dict(archived_claims=0, settled_thread_files=0)
     ledger_gc._settle_or_move_claim(r.store, r.path, current, 7 * 86400, lambda fn: fn(),
                                     r.store.storage.root.parent, result)
     assert result == {'archived_claims': 0, 'settled_thread_files': 0}
-    assert before == {p: (p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes()) for p in paths}
+    assert before == _snap()
     entry = r.store.guidance.append({'target_type': 'task', 'target_id': r.task_id,
                                      'message': 'Later fixture note'})
     assert [item.guidance_id for item in r.store.guidance.pending('task', r.task_id)] == [entry.guidance_id]

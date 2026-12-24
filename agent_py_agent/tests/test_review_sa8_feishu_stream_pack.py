@@ -27,9 +27,16 @@ from agent_py_agent.agent.gateway_parts.progress_reader import (
     read_request_progress_lines,
 )
 from agent_py_agent.agent.gateway_parts.request_event_routes import RequestReplayReader
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.fr_export_old import FrozenReaders
 from agent_py_agent.cli.gateway_loops import owner_storage_activated_at
 from agent_py_agent.tests.helper_reviewed_git_source import has_local_review_commit
+
+
+@pytest.fixture(autouse=True)
+def _legacy_loose_stream_pack():
+    with kept_files.writable_process_scope(False):
+        yield
 
 PRE = "ffdbb38402178abfbf07f523db04e5ed55a1b181"
 REVIEWED = "b75f446744fcae4f5012098cddb20fa04ce0d8e6"

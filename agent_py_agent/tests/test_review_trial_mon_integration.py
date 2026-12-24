@@ -34,10 +34,20 @@ from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.conversation.store_ledger_retention import HANDLED_WAKE_RETENTION_DAYS
 from agent_py_agent.agent.local_storage.segment_store import SegmentStore, initialize_segments
 from agent_py_agent.agent.local_storage.stream_frames import SegmentRecord
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space import run_dir_pack as work
 from agent_py_agent.agent.user_space import task_record_pack as task
 from agent_py_agent.agent.user_space import wake_ledger_pack as wake
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
+
+KEPT_VIEW = False
+
+
+@pytest.fixture(autouse=True)
+def _legacy_loose_snapshot():
+    with kept_files.writable_process_scope(False):
+        yield
+
 
 CHANNELS = ("local", "feishu")
 THREAD, OLD, NEW = "thread-graphite", "run-older", "run-newer"
