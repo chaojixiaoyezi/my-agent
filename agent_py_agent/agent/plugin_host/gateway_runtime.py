@@ -103,18 +103,22 @@ def runtime_rows(home, directory, *, after=0, with_position=False):
 # LLM: claim是当前执行占用观察，不等价OS进程存活；磁盘没有完整测量，不伪造complete。
 # 函数用途: 读取指定普通用户的原claim与请求状态。
 def runtime_usage(resources, uid):
+    from ..user_space import kept_files
+
     home = resources.users.owner_home(uid)
     context = SimpleNamespace(owner_home=home)
     paths = resources.paths_for(context)
-    with closing(runtime_rows(home, resources.store_for(context).storage.background_claims_dir)) as claims:
-        active = sum(row.get("status") in {"running", "claimed"} for row in claims)
+    with kept_files.readonly_probe_scope(home.home_dir, scope="user"):
+        with closing(runtime_rows(home, resources.store_for(context).storage.background_claims_dir)) as claims:
+            active = sum(row.get("status") in {"running", "claimed"} for row in claims)
     busy = bool(active)
     if not busy:
-        for folder in (paths.inbox, paths.processing):
-            with closing(runtime_rows(home, folder)) as requests:
-                if any(row.get("cancel_requested") is not True for row in requests):
-                    busy = True
-                    break
+        with kept_files.readonly_probe_scope(paths.root, scope="gateway"):
+            for folder in (paths.inbox, paths.processing):
+                with closing(runtime_rows(home, folder)) as requests:
+                    if any(row.get("cancel_requested") is not True for row in requests):
+                        busy = True
+                        break
     return UserRuntimeUsage(active, 0, busy, complete=False)
 
 
@@ -131,10 +135,21 @@ def stop_owner_requests(resources, uid, revision):
                 if not isinstance(request_id, str) or not request_id.startswith("plugin-"):
                     continue
                 with inputs.gateway_input_transition(paths, request_id):
-                    raw = read_bytes_beneath(home.root, (folder / (request_id + ".json")).relative_to(home.root).parts,
-                                             max_bytes=RUNTIME_RECORD_MAX_BYTES, require_dir_fd=True)
-                    if raw is None:
-                        continue
+                    from ..user_space import kept_files
+
+                    target = folder / (request_id + ".json")
+                    if kept_files.active_ref(target) is not None:
+                        try:
+                            raw = kept_files.read(target)
+                        except FileNotFoundError:  # absent: concurrently finalized kept request
+                            continue
+                        if len(raw) > RUNTIME_RECORD_MAX_BYTES:
+                            raise ValueError("RUNTIME_RECORD_TOO_LARGE")
+                    else:
+                        raw = read_bytes_beneath(home.root, target.relative_to(home.root).parts,
+                                                 max_bytes=RUNTIME_RECORD_MAX_BYTES, require_dir_fd=True)
+                        if raw is None:
+                            continue
                     current = strict_json(raw, RUNTIME_RECORD_MAX_BYTES)
                     if current.get("id") != request_id or current.get("host_request_owner.v1") != asdict(home.identity):
                         raise HostAPIError("TARGET_DENIED", 403)
@@ -331,7 +346,14 @@ class GatewayPluginRequests:
         claim = claim_request(paths, paths.inbox / (request_id + ".json"), claim_mode="inline_direct")
         if claim is None:
             raise HostAPIError("OUTCOME_UNKNOWN", 503, "unknown")
-        row = strict_json(claim.path.read_bytes(), RUNTIME_RECORD_MAX_BYTES)
+        from ..user_space import kept_files
+
+        raw_claim = (
+            kept_files.read(claim.path)
+            if kept_files.active_ref(claim.path) is not None
+            else claim.path.read_bytes()
+        )
+        row = strict_json(raw_claim, RUNTIME_RECORD_MAX_BYTES)
         try:
             fence.check()
             ok, error_code = self._run_execution_plan(context, plan, payload, fence)
