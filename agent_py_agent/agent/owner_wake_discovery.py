@@ -916,8 +916,7 @@ def _owner_directory_status(owners: Path, directory: Path) -> os.stat_result | N
             status = step_looks.entry(current)
             if status is None or not S_ISDIR(status.st_mode):
                 return None
-            # keep: 只有 Windows 的 stat 带这个属性，别的系统没有重解析点
-            if getattr(status, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
+            if getattr(status, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:  # keep: 只有 Windows 的 stat 带这个属性，别的系统没有重解析点
                 return None
     except NotADirectoryError:  # absent: 上级不是文件夹，下面就不会有这个人的文件夹
         return None
