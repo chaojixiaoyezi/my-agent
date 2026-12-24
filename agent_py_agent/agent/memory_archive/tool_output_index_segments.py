@@ -1027,7 +1027,13 @@ def _retire_segments(directory: int, manifest: dict, request, audit_days: int, r
         _append_report_error(report, 'MEMORY_RETENTION_POLICY_UNREADABLE')
         return deleted_total, freed_total
 
-    roots = _owner_conversation_roots_safe(request.home)
+    from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
+
+    try:
+        roots = _owner_conversation_roots_safe(request.home)
+    except (sqlite3.Error, RuntimeDatabaseDeferred):
+        _append_report_error(report, 'runtime_db_unreadable')
+        return deleted_total, freed_total
     now_dt = datetime.fromtimestamp(request.now, timezone.utc)
     pin_snapshot = ReferencePinSnapshot(
         request.home,
