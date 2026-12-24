@@ -4,6 +4,8 @@ from pathlib import Path
 import pytest
 
 from agent_py_agent.agent.local_storage import PREVIEW_CHARS, LocalRecordInput, LocalStore, short_body_export
+from agent_py_agent.agent.owner_activity_index import ActivityMergeConflict, OwnerActivityIndex
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.kept_helpers import kept_bytes
 
 
@@ -68,3 +70,36 @@ def test_workspace_export_counts_same_size_preexisting_copy_without_overwriting(
     assert kept_bytes(previous) == "旧".encode()
     with store._connection() as conn:
         assert bytes(conn.execute("SELECT bytes FROM ls_body WHERE record_id=?", ("same",)).fetchone()[0]) == "新".encode()
+
+
+def test_activity_copies_facts_and_independently_newest_deadline(tmp_path):
+    legacy_path = tmp_path / "old" / "owner_activity.sqlite3"
+    gateway_path = tmp_path / "gw" / "gateway_state.sqlite3"
+    owner = ("local", "user", "desk")
+    legacy, live = OwnerActivityIndex(legacy_path), OwnerActivityIndex(gateway_path)
+    legacy.note_facts(owner, True, False, revision=8)
+    live.note_facts(owner, False, True, revision=2)
+    legacy.note_deadline(owner, "scheduler_due", 100, revision=4)
+    live.note_deadline(owner, "scheduler_due", None, revision=6)
+    legacy.note_activity(owner, 50)
+    live.note_activity(owner, 60)
+    with kept_files.transaction(gateway_path.parent, scope="gateway") as conn:
+        index = OwnerActivityIndex(gateway_path, legacy_path=legacy_path)
+        assert legacy_path.exists()
+        assert conn.execute("SELECT facts_revision FROM gw_owner_activity").fetchone()[0] == 8
+    row = index.row(owner)
+    assert row["hard_facts"] == 1 and row["next_job_due_at"] is None
+    assert row["deadline_revisions"]["scheduler_due"] == 6 and row["last_activity_at"] == 60
+    assert not legacy_path.exists()
+
+
+def test_activity_keeps_source_for_two_observations_at_the_same_revision(tmp_path):
+    legacy_path, gateway_path = tmp_path / "activity.sqlite3", tmp_path / "gw/gateway_state.sqlite3"
+    owner = ("local", "user", "desk")
+    legacy, live = OwnerActivityIndex(legacy_path), OwnerActivityIndex(gateway_path)
+    legacy.note_facts(owner, True, False, revision=9)
+    live.note_facts(owner, False, True, revision=9)
+    with pytest.raises(ActivityMergeConflict) as caught:
+        OwnerActivityIndex(gateway_path, legacy_path=legacy_path)
+    assert caught.value.reasons == {"facts_equal_revision": 1}
+    assert legacy.row(owner)["hard_facts"] == 1 and live.row(owner)["hard_facts"] == 0

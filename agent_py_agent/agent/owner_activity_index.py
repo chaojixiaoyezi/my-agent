@@ -7,7 +7,7 @@ import os
 import sqlite3
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -79,13 +79,13 @@ ORPHAN_JOURNAL_PAGE = 256
 
 
 def _ensure_gw_orphan_schema(conn: sqlite3.Connection, gw_root: Path) -> None:
-    with _REVISION_LOCK:
-        if gw_root in _ORPHAN_SCHEMA_READY:
-            return
+    from .user_space import kept_files
+
+    if gw_root in _ORPHAN_SCHEMA_READY:
+        return
     for statement in _GW_ORPHAN_JOURNAL_SCHEMA:
         conn.execute(statement)
-    with _REVISION_LOCK:
-        _ORPHAN_SCHEMA_READY.add(gw_root)
+    kept_files.after_commit(gw_root, lambda: _ORPHAN_SCHEMA_READY.add(gw_root), scope="gateway")
 
 
 def orphan_owner_ref(home):
@@ -357,6 +357,97 @@ def _create_activity_schema(conn: sqlite3.Connection, table: str, rev_table: str
             ON {table}({column}) WHERE {_DEADLINE_READY_FACTS} AND {column} IS NOT NULL""")
 
 
+_ACTIVITY_FIELDS = ("provider", "owner_kind", "owner_id", "next_wake_at", "next_job_due_at",
+                    "next_maintenance_at", "hard_facts", "soft_facts", "facts_revision",
+                    "facts_checked_at", "last_activity_at")
+_LEGACY_ACTIVITY = ("owner_activity", "deadline_revisions", "orphan_journal_meta", "orphan_changes")
+_GATEWAY_ACTIVITY = ("gw_owner_activity", "gw_deadline_revisions", "gw_orphan_meta", "gw_orphan_changes")
+
+
+class ActivityMergeConflict(ValueError):
+    def __init__(self, reasons):
+        self.reasons = dict(reasons)
+        super().__init__(f"OWNER_ACTIVITY_MERGE_CONFLICT: {self.reasons}")
+
+
+def _merge_activity(src, dst, source, destination):
+    activity, revisions, meta, orphans = source
+    dest_activity, dest_revisions, dest_meta, dest_orphans = destination
+    tables = {r[0] for r in src.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+    if source == _LEGACY_ACTIVITY:
+        known = dict(zip(source, (_ACTIVITY_FIELDS, (*_ACTIVITY_FIELDS[:3], "kind", "revision"),
+                                  ("id", "seq"), ("owner_ref", "seq"))))
+        unknown = sum(not t.startswith("sqlite_") and t not in known for t in tables)
+        extra = sum(r[1] not in known[t] for t in tables.intersection(known)
+                    for r in src.execute(f"PRAGMA table_info({t})"))
+        if not tables.intersection(known):
+            raise ActivityMergeConflict({"unrecognized_activity_database": 1})
+        if unknown or extra:
+            raise ActivityMergeConflict({"unmapped_tables": unknown, "unmapped_columns": extra})
+    source_revs = {tuple(r[:4]): r[4] for r in src.execute(
+        f"SELECT provider,owner_kind,owner_id,kind,revision FROM {revisions}")} if revisions in tables else {}
+    invalid = sum(type(v) is not int for v in source_revs.values())
+    if invalid:
+        raise ActivityMergeConflict({"deadline_revision": invalid})
+    revision_owners = Counter(k[:3] for k in source_revs)
+    conflicts = Counter()
+    columns = ",".join(_ACTIVITY_FIELDS)
+    key_match = "provider=? AND owner_kind=? AND owner_id=?"
+    values = ",".join("?" for _ in _ACTIVITY_FIELDS)
+    processed = 0
+    if activity in tables:
+        for r in src.execute(f"SELECT {columns} FROM {activity}"):
+            key = tuple(r[:3])
+            revision_owners.pop(key, None)
+            current = dst.execute(f"SELECT {columns} FROM {dest_activity} WHERE {key_match}", key).fetchone()
+            processed += 1
+            if current is None:
+                dst.execute(f"INSERT INTO {dest_activity}({columns}) VALUES({values})", tuple(r))
+                continue
+            merged = list(current)
+            if type(r[8]) is not int or type(current[8]) is not int:
+                conflicts["facts_revision"] += 1
+            elif r[8] > current[8]:
+                merged[6:10] = r[6:10]
+            elif r[8] == current[8] and tuple(r[6:10]) != tuple(current[6:10]):
+                conflicts["facts_equal_revision"] += 1
+            if any(v is not None and type(v) not in (int, float) for v in (r[10], current[10])):
+                conflicts["activity_timestamp"] += 1
+            elif r[10] is not None and (current[10] is None or r[10] > current[10]):
+                merged[10] = r[10]
+            current_revs = dict(dst.execute(
+                f"SELECT kind,revision FROM {dest_revisions} WHERE {key_match}", key))
+            for idx, kind in enumerate(_DEADLINES, start=3):
+                incoming, existing = source_revs.get((*key, kind)), current_revs.get(kind)
+                if any(v is not None and type(v) is not int for v in (incoming, existing)):
+                    conflicts["deadline_revision"] += 1
+                    continue
+                if r[idx] == current[idx] or (r[idx] is None and incoming is None):
+                    continue
+                if current[idx] is None and existing is None:
+                    merged[idx] = r[idx]
+                elif type(incoming) is not int or type(existing) is not int or incoming == existing:
+                    conflicts["deadline_unordered"] += 1
+                elif incoming > existing:
+                    merged[idx] = r[idx]
+            if merged != list(current):
+                updates = ",".join(f"{field}=?" for field in _ACTIVITY_FIELDS[3:])
+                dst.execute(f"UPDATE {dest_activity} SET {updates} WHERE {key_match}", (*merged[3:], *key))
+    if revision_owners:
+        conflicts["deadline_without_activity"] = sum(revision_owners.values())
+    if conflicts:
+        raise ActivityMergeConflict(conflicts)
+    dst.executemany(f"INSERT INTO {dest_revisions}(provider,owner_kind,owner_id,kind,revision) VALUES(?,?,?,?,?) "
+                    "ON CONFLICT(provider,owner_kind,owner_id,kind) DO UPDATE SET revision=max(revision,excluded.revision)",
+                    ((*key, rev) for key, rev in source_revs.items()))
+    for src_table, dest_table, key_column in ((meta, dest_meta, "id"), (orphans, dest_orphans, "owner_ref")):
+        if src_table in tables:
+            dst.executemany(f"INSERT INTO {dest_table}({key_column},seq) VALUES(?,?) "
+                            f"ON CONFLICT({key_column}) DO UPDATE SET seq=max(seq,excluded.seq)",
+                            src.execute(f"SELECT {key_column},seq FROM {src_table}"))
+    return processed
+
+
 def _unlink_sqlite_family(path: Path) -> None:
     for suffix in ("", "-wal", "-shm", "-journal"):
         Path(f"{path}{suffix}").unlink(missing_ok=True)
@@ -366,7 +457,6 @@ class OwnerActivityIndex:
     """持久化期限和事实，供发现路径筛选候选。"""
 
     def __init__(self, path, *, legacy_path: Path | str | None = None):
-        global _REVISION
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._use_gateway_db = self.path.name == "gateway_state.sqlite3"
@@ -379,10 +469,6 @@ class OwnerActivityIndex:
 
         if self._use_gateway_db:
             persisted = self._initialize_gateway()
-            if self._legacy_path is not None:
-                migrated_rev = self._migrate_legacy_owner_activity(self._legacy_path)
-                if migrated_rev is not None:
-                    persisted = max(int(persisted or 0), int(migrated_rev))
             status = self.path.stat()
             self._cached_identity = (status.st_dev, status.st_ino)
         else:
@@ -414,15 +500,45 @@ class OwnerActivityIndex:
                 if empty:
                     logging.getLogger(__name__).warning("OWNER_ACTIVITY_EMPTY_SNAPSHOT path=%s", self.path)
         # 重启恰遇墙钟回退时，也不能用较低的进程序号覆盖已持久化修订。
-        with _REVISION_LOCK:
-            _REVISION = max(_REVISION, int(persisted or 0))
+        def publish_revision():
+            global _REVISION
+            with _REVISION_LOCK:
+                _REVISION = max(_REVISION, int(persisted or 0))
+
+        if self._use_gateway_db:
+            from .user_space import kept_files
+
+            kept_files.after_commit(self._gateway_root, publish_revision, scope="gateway")
+        else:
+            publish_revision()
 
     def _initialize_gateway(self):
+        from .io.readonly_sqlite import _regular_file_stat
         from .user_space import kept_files
 
-        with kept_files.transaction(self._gateway_root, scope="gateway", durable=False) as conn:
+        has_older = self._legacy_path is not None and _regular_file_stat(self._legacy_path, require_owner=True) is not None
+        with kept_files.transaction(self._gateway_root, scope="gateway", durable=has_older) as conn:
             _create_activity_schema(conn, self._table, self._rev_table, self._idx_prefix)
             _ensure_gw_orphan_schema(conn, self._gateway_root)
+            if has_older:
+                installed = False
+
+                def install(conn, first, older):
+                    nonlocal installed
+                    self._adopt_older_activity(conn, first, older)
+                    installed = True
+
+                if not kept_files.adopt_tables(self._gateway_root, "gw_owner_activity", found=lambda: has_older,
+                                              install=install, scope="gateway", for_write=False):
+                    raise ActivityMergeConflict({"legacy_not_adopted": 1})
+                if not installed:
+                    # b547d0c1b adopt_tables 在 found 前命中本进程旧标记。也可能是同一外层事务里
+                    # 已排了收尾：只在未调用安装器时，等它提交后再报告仍未接入的原件。
+                    def report_unadopted():
+                        if _regular_file_stat(self._legacy_path, require_owner=True) is not None:
+                            raise ActivityMergeConflict({"legacy_not_adopted": 1})
+
+                    kept_files.after_commit(self._gateway_root, report_unadopted, scope="gateway")
             row = conn.execute(
                 f"SELECT MAX(revision) FROM ("
                 f"SELECT MAX(facts_revision) AS revision FROM {self._table} "
@@ -430,98 +546,10 @@ class OwnerActivityIndex:
             ).fetchone()
             return row[0] if row else 0
 
-    def _migrate_legacy_owner_activity(self, legacy_path: Path) -> int | None:
-        from .io.sqlite_connection import sqlite_error_details
-        from .io.sqlite_scope import rebuild_damaged_projection
-        from .user_space import kept_files
-
-        try:
-            st = legacy_path.lstat()
-        # absent: 旧 owner_activity.sqlite3 不存在，无需迁移。
-        except FileNotFoundError:
-            return None
-
-        def source():
-            return {"source": "owner_homes_and_scheduler_ledgers"}
-
-        if st.st_size == 0:
-            rebuild_damaged_projection(legacy_path, ValueError("preexisting_empty_projection"), source,
-                                       keep_empty_source=True)
-            logging.getLogger(__name__).warning("OWNER_ACTIVITY_EMPTY_SNAPSHOT path=%s", legacy_path)
-            _unlink_sqlite_family(legacy_path)
-            return None
-
-        activity_rows = []
-        revision_rows = []
-        orphan_meta_seq = None
-        orphan_change_rows = []
-        try:
-            with closing(sqlite3.connect(str(legacy_path), timeout=_ORPHAN_JOURNAL_TIMEOUT_SECONDS)) as src:
-                tables = {
-                    row[0]
-                    for row in src.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-                }
-                if "owner_activity" in tables:
-                    activity_rows = src.execute(
-                        "SELECT provider, owner_kind, owner_id, next_wake_at, next_job_due_at, "
-                        "next_maintenance_at, hard_facts, soft_facts, facts_revision, "
-                        "facts_checked_at, last_activity_at FROM owner_activity"
-                    ).fetchall()
-                if "deadline_revisions" in tables:
-                    revision_rows = src.execute(
-                        "SELECT provider, owner_kind, owner_id, kind, revision FROM deadline_revisions"
-                    ).fetchall()
-                if "orphan_journal_meta" in tables:
-                    meta_row = src.execute("SELECT seq FROM orphan_journal_meta WHERE id=1").fetchone()
-                    if meta_row is not None:
-                        orphan_meta_seq = int(meta_row[0])
-                if "orphan_changes" in tables:
-                    orphan_change_rows = src.execute(
-                        "SELECT owner_ref, seq FROM orphan_changes"
-                    ).fetchall()
-        except sqlite3.DatabaseError as error:
-            if sqlite_error_details(error).get("category") != "structural":
-                raise
-            rebuild_damaged_projection(legacy_path, error, source)
-            logging.getLogger(__name__).warning("OWNER_ACTIVITY_INDEX_REBUILT path=%s reason=%s", legacy_path, error)
-            _unlink_sqlite_family(legacy_path)
-            return None
-
-        with kept_files.transaction(self._gateway_root, scope="gateway", durable=True) as conn:
-            if activity_rows:
-                conn.executemany(
-                    f"INSERT OR IGNORE INTO {self._table}("
-                    "provider, owner_kind, owner_id, next_wake_at, next_job_due_at, "
-                    "next_maintenance_at, hard_facts, soft_facts, facts_revision, "
-                    "facts_checked_at, last_activity_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                    activity_rows,
-                )
-            if revision_rows:
-                conn.executemany(
-                    f"INSERT OR IGNORE INTO {self._rev_table}("
-                    "provider, owner_kind, owner_id, kind, revision) VALUES(?,?,?,?,?)",
-                    revision_rows,
-                )
-            if orphan_meta_seq is not None:
-                conn.execute(
-                    "INSERT INTO gw_orphan_meta(id, seq) VALUES(1, ?) "
-                    "ON CONFLICT(id) DO UPDATE SET seq=MAX(seq, excluded.seq)",
-                    (orphan_meta_seq,),
-                )
-            if orphan_change_rows:
-                conn.executemany(
-                    "INSERT INTO gw_orphan_changes(owner_ref, seq) VALUES(?, ?) "
-                    "ON CONFLICT(owner_ref) DO UPDATE SET seq=MAX(seq, excluded.seq)",
-                    orphan_change_rows,
-                )
-            row = conn.execute(
-                f"SELECT MAX(revision) FROM ("
-                f"SELECT MAX(facts_revision) AS revision FROM {self._table} "
-                f"UNION ALL SELECT MAX(revision) FROM {self._rev_table})"
-            ).fetchone()
-            persisted = row[0] if row else 0
-        _unlink_sqlite_family(legacy_path)
-        return int(persisted or 0)
+    def _adopt_older_activity(self, conn, _first, older):
+        with older.database(self._legacy_path, timeout=0) as src:
+            if src is not None:
+                _merge_activity(src, conn, _LEGACY_ACTIVITY, _GATEWAY_ACTIVITY)
 
     def _initialize(self):
         with closing(self._connect()) as conn, conn:
