@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2187,
+  "count": 2204,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -466,6 +466,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "入站记录保留 7 天：足够排查与审计，又不长期占用存储。"
+    },
+    {
+      "name": "_KEPT_INGRESS_RETENTION_SECONDS",
+      "file": "agent_py_agent/agent/adapter/ingress_index.py",
+      "value": 604800,
+      "unit": "秒",
+      "category": "其它",
+      "description": "measured: 2026-12-23 通道入站去重与隔离清理保留 7 天，与 _TERMINAL_RETENTION_SECONDS 对齐"
     },
     {
       "name": "_REPLY_WORKERS_COUNT",
@@ -4108,6 +4116,30 @@
       "description": "部署后等待旧运行时自然退出的最长秒数；未排空时保持旧布局。"
     },
     {
+      "name": "_SETTLED_ENTRIES_COUNT",
+      "file": "agent_py_agent/agent/common/settled_files.py",
+      "value": 16384,
+      "unit": "个",
+      "category": "其它",
+      "description": "measured: 已放稳小文件缓存的条目上限；一个人不到 12 个这样的小文件，1,000 个人约 12,000 个"
+    },
+    {
+      "name": "_SETTLED_TOTAL_BYTES",
+      "file": "agent_py_agent/agent/common/settled_files.py",
+      "value": 8388608,
+      "unit": "字节",
+      "category": "其它",
+      "description": "measured: 实验室里一个人的设置文件都在 1 KB 上下，模型目录几 KB；1,000 个人各 8 个约 2 MB"
+    },
+    {
+      "name": "_SIGNATURE_SIZE_BYTES",
+      "file": "agent_py_agent/agent/common/settled_files.py",
+      "value": 200,
+      "unit": "字节",
+      "category": "其它",
+      "description": "measured: 单条文件签名的内存占用估算；一个文件的签名是五个整数的元组，sys.getsizeof 合计约 200 字节"
+    },
+    {
       "name": "_ROUTING_CACHE_MAX_ENTRIES_COUNT",
       "file": "agent_py_agent/agent/common/sharded_dir_routing.py",
       "value": 128,
@@ -5510,10 +5542,10 @@
     {
       "name": "_FLUSH_SECONDS",
       "file": "agent_py_agent/agent/conversation/decision_reach_counts.py",
-      "value": 60.0,
+      "value": 900.0,
       "unit": "秒",
       "category": "其它",
-      "description": "决策触达计数每 60 秒刷一次盘：控制写放大。"
+      "description": "measured: 12-24 连问 20 句的精确账单里合并一次约 330 次文件调用，60 秒一次等于平均每句多 55 次。"
     },
     {
       "name": "_HOUR_SECONDS",
@@ -5836,6 +5868,14 @@
       "description": "小文件沿原定位缓存即可，不为其建立大位图。"
     },
     {
+      "name": "_REPLAY_BUFFER_MAX_BYTES",
+      "file": "agent_py_agent/agent/conversation/message_replay.py",
+      "value": 262144,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "measured: 2026-12-23，两次压缩之间的会话样本只有几百 KB；重放读缓冲上限取 256 KiB，每遍有 1～2 次底层读取就够。"
+    },
+    {
       "name": "TRANSCRIPT_MAX_SEGMENT_BYTES",
       "file": "agent_py_agent/agent/conversation/message_scan.py",
       "value": 67108864,
@@ -6026,14 +6066,6 @@
       "unit": "个",
       "category": "上限预算",
       "description": "只保留短的未决批；长批每次仍按原分片预算核验。"
-    },
-    {
-      "name": "OWNER_USAGE_CACHE_BYTES",
-      "file": "agent_py_agent/agent/conversation/owner_usage_index.py",
-      "value": 2097152,
-      "unit": "字节",
-      "category": "其它",
-      "description": "每条用量投影连接的 SQLite 页缓存预算。"
     },
     {
       "name": "_PROCESS_COMPLETION_PRUNE_INTERVAL_SECONDS",
@@ -6556,38 +6588,6 @@
       "description": "线程记录只读缓存当前累计估算字节数，只在测试替换成普通 OrderedDict 的回退路径上维护。"
     },
     {
-      "name": "USAGE_SOURCE_DRAIN_IDLE_SECONDS",
-      "file": "agent_py_agent/agent/conversation/store_usage.py",
-      "value": 1.0,
-      "unit": "秒",
-      "category": "其它",
-      "description": "用量来源落账执行线程空闲后回收前的等待时间。"
-    },
-    {
-      "name": "USAGE_SOURCE_DRAIN_WORKERS_COUNT",
-      "file": "agent_py_agent/agent/conversation/store_usage.py",
-      "value": 2,
-      "unit": "个",
-      "category": "其它",
-      "description": "一个慢索引不阻塞其他 owner，忙库回退不占用物理工位。所有写后义务仍由持久凭据承担。"
-    },
-    {
-      "name": "USAGE_SOURCE_PENDING_PER_PATH_COUNT",
-      "file": "agent_py_agent/agent/conversation/store_usage.py",
-      "value": 32768,
-      "unit": "个",
-      "category": "其它",
-      "description": "单个用量记录路径可积压的写入意图数。"
-    },
-    {
-      "name": "USAGE_SOURCE_PENDING_PROCESS_COUNT",
-      "file": "agent_py_agent/agent/conversation/store_usage.py",
-      "value": 65536,
-      "unit": "个",
-      "category": "其它",
-      "description": "进程内所有用量记录路径合计可积压的写入意图数。"
-    },
-    {
       "name": "_UNKNOWN_PURPOSE_KEY_MAX_CHARS",
       "file": "agent_py_agent/agent/conversation/store_usage.py",
       "value": 64,
@@ -6754,6 +6754,38 @@
       "unit": "秒",
       "category": "其它",
       "description": "消息、线程和清单均已缺失时，派生文件删除前仍须达到的最小年龄。"
+    },
+    {
+      "name": "_MAX_USAGE_ROW_BYTES",
+      "file": "agent_py_agent/agent/conversation/usage_index.py",
+      "value": 1048576,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "measured: 2026-12-23 合法用量 JSONL 单行最大长度（1 MiB），防止损坏文件引起无界内存分配"
+    },
+    {
+      "name": "_MAX_USAGE_ROW_READ_BYTES",
+      "file": "agent_py_agent/agent/conversation/usage_index.py",
+      "value": 1048577,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "measured: 2026-12-23 用量 JSONL 单行读取上限（1 MiB + 1 字节），与历史单行规范 JSONL 损坏检测边界对齐"
+    },
+    {
+      "name": "_USAGE_IMPORT_BATCH_ROWS",
+      "file": "agent_py_agent/agent/conversation/usage_index.py",
+      "value": 256,
+      "unit": "行",
+      "category": "其它",
+      "description": "measured: 2026-12-23，多段用量账本每批导入 256 行时，Python 进程的常驻内存增量小于 4 MiB。"
+    },
+    {
+      "name": "_USAGE_QUERY_PAGE_ROWS",
+      "file": "agent_py_agent/agent/conversation/usage_index.py",
+      "value": 128,
+      "unit": "行",
+      "category": "其它",
+      "description": "measured: 2026-12-23，用量查询每页取 128 行时，每页的行对象小于 128 KiB，不必一次载入整个线程的记录。"
     },
     {
       "name": "WAKE_POISON_BACKOFF_BASE_SECONDS",
@@ -7148,6 +7180,14 @@
       "description": "历史索引写者单次运行可从队列连续取走的批次数。"
     },
     {
+      "name": "_EXPORT_GROUP_ROWS",
+      "file": "agent_py_agent/agent/gateway_parts/gateway_history_index.py",
+      "value": 32,
+      "unit": "行",
+      "category": "其它",
+      "description": "measured: 2026-12-24 每问单独写一行副本要多 1 次提交和 9 次文件调用"
+    },
+    {
       "name": "_BYTE_LIMIT",
       "file": "agent_py_agent/agent/gateway_parts/gateway_history_restore.py",
       "value": 262144,
@@ -7470,10 +7510,10 @@
     {
       "name": "_LOCK_IDENTITY_RETRY_COUNT",
       "file": "agent_py_agent/agent/gateway_parts/io.py",
-      "value": 5,
+      "value": 1000,
       "unit": "个",
       "category": "重试",
-      "description": "网关文件锁的身份在取得锁期间变化时允许的重新确认次数。"
+      "description": "measured: 16 个进程抢同一把锁、一半人用完就删，一个人最多连着落空 46 次（4 个进程 10 次）"
     },
     {
       "name": "_ORPHAN_LOCK_MIN_AGE_SECONDS",
@@ -7482,6 +7522,46 @@
       "unit": "秒",
       "category": "其它",
       "description": "孤儿锁 sidecar 的最小年龄：24 小时宽限，避开“文件刚删、别的进程还握着旧句柄读写”的窗口，又让清理每天都能收掉积压；纯维护动作，不加配置开关。"
+    },
+    {
+      "name": "_BATCH_BYTES",
+      "file": "agent_py_agent/agent/gateway_parts/kept_archive.py",
+      "value": 4194304,
+      "unit": "字节",
+      "category": "其它",
+      "description": "measured: 2026-12-24 归档单批字节上限；同上，正文特别大的请求按字节提前收成一批"
+    },
+    {
+      "name": "_LEFTOVER_INTERVAL_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/kept_archive.py",
+      "value": 86400.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "measured: 2026-12-24 库里有 14 万次请求时找一遍只翻索引，共 1.1 秒，分 1377 页"
+    },
+    {
+      "name": "_LEFTOVER_PAGE_ROWS",
+      "file": "agent_py_agent/agent/gateway_parts/kept_archive.py",
+      "value": 512,
+      "unit": "行",
+      "category": "其它",
+      "description": "measured: 2026-12-24 遗留终态扫描每页行数；一页平均 0.8 毫秒，最长 1.7 毫秒"
+    },
+    {
+      "name": "_PAGE_ROWS",
+      "file": "agent_py_agent/agent/gateway_parts/kept_archive.py",
+      "value": 32,
+      "unit": "行",
+      "category": "其它",
+      "description": "measured: 2026-12-24 一次请求的全部记录 40-45 KB，32 次约 1.4 MB"
+    },
+    {
+      "name": "_ROUND_INTERVAL_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/kept_archive.py",
+      "value": 3600.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "measured: 2026-12-24 测试机上 800 次请求（1000 人一小时的量）分 25 批共 2.1 秒，一批 80 毫秒，其中占着库不到 55 毫秒"
     },
     {
       "name": "GATEWAY_HEARTBEAT_INTERVAL_SECONDS",
@@ -7954,6 +8034,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "无实质进展时，终态游标仅记录遍历位置的最短间隔。"
+    },
+    {
+      "name": "KEPT_CLOSEOUT_PARKED",
+      "file": "agent_py_agent/agent/gateway_parts/recovery_pending_index.py",
+      "value": 3,
+      "unit": "",
+      "category": "其它",
+      "description": "网关终态记录停放状态值：等能力收尾到期，非完成、非隔离。"
     },
     {
       "name": "_DISCOVERY_CONFIRMED_MAX_ENTRIES",
@@ -11196,6 +11284,14 @@
       "description": "内存里最多保留多少个 owner 的安静依据；装不下的 owner 每轮照旧完整探测。"
     },
     {
+      "name": "_SETTLED_RECHECK_SECONDS",
+      "file": "agent_py_agent/agent/owner_wake_discovery.py",
+      "value": 1800.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "签名一直没变的 owner 隔多久兜底完整重看一次；签名核对的是全部读源的代次，真有改动下一轮就看得到，不等它。"
+    },
+    {
       "name": "_SNAPSHOT_MAX_ENTRY_COUNT",
       "file": "agent_py_agent/agent/owner_wake_discovery.py",
       "value": 4,
@@ -11218,6 +11314,14 @@
       "unit": "个目录",
       "category": "上限预算",
       "description": "owner 唤醒发现单次查询子代理投影时允许扫描的最大目录数。"
+    },
+    {
+      "name": "_WATCHED_PATH_MAX_COUNT",
+      "file": "agent_py_agent/agent/owner_wake_discovery.py",
+      "value": 256,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "一户的安静依据最多记住多少个路径供下一轮逐个看；更多时照旧每轮重算签名。"
     },
     {
       "name": "AGENTS_PROTECTION_CONFIG_MAX_BYTES",
@@ -15398,10 +15502,18 @@
     {
       "name": "_GATEWAY_IDLE_POOL_MAX_COUNT",
       "file": "agent_py_agent/agent/user_space/kept_files.py",
-      "value": 2,
+      "value": 4,
       "unit": "个",
       "category": "上限预算",
-      "description": ""
+      "description": "measured: 2026-12-24 一句话里网关库最多三处同时在读写，池里只留 2 个时会关掉再开，每次 14 个文件调用；4 个就不再重开，最多多 4 个句柄"
+    },
+    {
+      "name": "_GATEWAY_PAGE_BYTES",
+      "file": "agent_py_agent/agent/user_space/kept_files.py",
+      "value": 8192,
+      "unit": "字节",
+      "category": "其它",
+      "description": "measured: 2026-12-23 网关库页大小 8 KB；在途请求 4-8 KB，用 4 KB 页每次更新要重写 13 页，8 KB 页可留在单页内"
     },
     {
       "name": "_GATEWAY_SQLITE_TIMEOUT_SECONDS",
@@ -15409,7 +15521,7 @@
       "value": 3.0,
       "unit": "秒",
       "category": "超时",
-      "description": ""
+      "description": "measured: 2026-12-23 网关库 SQLite 忙等待超时 3.0 秒，吸收本地网关 WAL 争用且不拖死车道"
     },
     {
       "name": "_LISTING_DEFAULT_PAGE_ROWS",
@@ -15417,7 +15529,7 @@
       "value": 512,
       "unit": "行",
       "category": "其它",
-      "description": ""
+      "description": "measured: 2026-12-23 目录范围扫描默认每页 512 条键，单次读取控制在 32 KiB 以内且不扫全表"
     },
     {
       "name": "_BODY_AGE_SECONDS",
@@ -17316,6 +17428,14 @@
       "description": "单进程 owner 维护每拍最多使用的单调时钟秒数。"
     },
     {
+      "name": "_OWNER_STORAGE_REVISIT_SECONDS",
+      "file": "agent_py_agent/cli/gateway_loops.py",
+      "value": 3600,
+      "unit": "秒",
+      "category": "其它",
+      "description": "measured: 12-23 的逐次账单里，看一遍约 200 次文件调用；旧数据按天归档，晚一小时没有差别"
+    },
+    {
       "name": "_OWNER_SYNC_SLICE_COUNT",
       "file": "agent_py_agent/cli/gateway_loops.py",
       "value": 16,
@@ -17356,12 +17476,28 @@
       "description": "measured: 12-22 真网关、21 个用户，停机期限之后到进程结束最多 1 秒；留十倍。接班的进程最多等 60 秒。"
     },
     {
+      "name": "_FOLDER_TICK_SECONDS",
+      "file": "agent_py_agent/cli/gateway_process.py",
+      "value": 0.02,
+      "unit": "秒",
+      "category": "其它",
+      "description": "measured: 文件夹时间放稳判定阈值；Linux 上文件夹的时间一格是 4 毫秒"
+    },
+    {
       "name": "_NONBLOCKING_DRAIN_SECONDS",
       "file": "agent_py_agent/cli/gateway_process.py",
       "value": 2.0,
       "unit": "秒",
       "category": "其它",
       "description": "这个等待只是防止丢掉最后一行结果和用量。"
+    },
+    {
+      "name": "_SERVICE_POLL_SECONDS",
+      "file": "agent_py_agent/cli/gateway_process.py",
+      "value": 0.5,
+      "unit": "秒",
+      "category": "其它",
+      "description": "measured: 网关主循环空转轮询间隔；空着的网关每看一次是一次文件调用；停止请求最多晚半秒看到"
     },
     {
       "name": "PREDECESSOR_EXIT_WAIT_SECONDS",

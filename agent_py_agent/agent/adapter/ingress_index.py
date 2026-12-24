@@ -400,7 +400,7 @@ class IngressIndex:
             db.execute("DELETE FROM quarantine WHERE name = ?", (name,))
 
 
-# measured: 2026-12-23 7 days matches _TERMINAL_RETENTION_SECONDS for ingress dedupe and quarantine pruning
+# measured: 2026-12-23 通道入站去重与隔离清理保留 7 天，与 _TERMINAL_RETENTION_SECONDS 对齐
 _KEPT_INGRESS_RETENTION_SECONDS = 7 * 24 * 60 * 60
 _KEPT_INGRESS_RECORD_FAMILY = "gateway_channel_ingress_record"
 _KEPT_INGRESS_QUARANTINE_FAMILY = "gateway_channel_ingress_quarantine"
