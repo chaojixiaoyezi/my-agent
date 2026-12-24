@@ -141,6 +141,10 @@ def test_recent_budget_excludes_sentinel_and_older_corruption(tmp_path, monkeypa
             result, errors = store.observations.recent_report(tid, limit=1)
             assert result == [event] and errors == []
             assert len(returned) == 1
+            returned.clear()
+            result, errors = store.observations.recent_report(tid, limit=1, include_handled=False)
+            assert result == [event] and len(errors) == 1 and errors[0]["line_number"] == 1
+            assert len(returned) == 2
         finally:
             kept_files.close_connections(owner, scope="user")
 

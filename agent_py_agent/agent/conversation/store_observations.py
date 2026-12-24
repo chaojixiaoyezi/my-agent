@@ -373,36 +373,32 @@ class ObservationStore:
         include_handled: bool,
     ) -> tuple[list[ObservationEvent], list[dict[str, Any]]]:
         handled_filter = "" if include_handled else " AND handled_at <= 0"
-        # 只用键找到足量有效观察的起点；更早的坏行不扩大请求的近期窗口。
+        n = limit if limit > 0 else -1
         with kept_files._borrow_read_connection(owner_root, "user") as conn:
             rows = conn.execute(
-                "WITH tail AS (SELECT seq FROM conversation_observations "
-                "WHERE conv_scope=? AND thread_id=? AND is_corrupt=0" + handled_filter +
-                " ORDER BY seq DESC LIMIT ?), "
-                "head AS (SELECT CASE WHEN count(*)=? THEN min(seq) ELSE 0 END AS first_seq FROM tail) "
-                "SELECT seq, is_corrupt, handled_at, event_json FROM conversation_observations "
-                "WHERE conv_scope=? AND thread_id=? AND seq >= (SELECT first_seq FROM head)" +
-                handled_filter + " ORDER BY seq",
-                (conv_scope, thread_id, limit if limit > 0 else -1, limit if limit > 0 else -1,
-                 conv_scope, thread_id),
+                "WITH wanted AS (SELECT seq FROM conversation_observations WHERE conv_scope=? AND thread_id=? "
+                "AND is_corrupt=0" + handled_filter + " ORDER BY seq DESC LIMIT ?), "
+                "tail AS (SELECT is_corrupt FROM conversation_observations WHERE conv_scope=? AND thread_id=? "
+                "ORDER BY seq DESC LIMIT ?), keys AS (SELECT seq FROM wanted UNION ALL "
+                "SELECT seq FROM conversation_observations WHERE conv_scope=? AND thread_id=? AND is_corrupt=1 "
+                "AND (? OR EXISTS (SELECT 1 FROM tail WHERE is_corrupt=1))) "
+                "SELECT o.is_corrupt,o.handled_at,o.event_json,CASE WHEN o.is_corrupt THEN "
+                "(SELECT count(*) FROM conversation_observations p WHERE p.conv_scope=o.conv_scope "
+                "AND p.thread_id=o.thread_id AND p.seq<=o.seq) END AS line_no "
+                "FROM keys JOIN conversation_observations o ON o.seq=keys.seq ORDER BY o.seq",
+                (conv_scope, thread_id, n, conv_scope, thread_id, n, conv_scope, thread_id, not include_handled or n < 0),
             ).fetchall()
-            if any(row[1] for row in rows):
-                prefix = conn.execute(
-                    "SELECT count(*) FROM conversation_observations WHERE conv_scope=? AND thread_id=? AND seq < ?",
-                    (conv_scope, thread_id, rows[0][0]),
-                ).fetchone()[0]
-            else:
-                prefix = 0
         events = []
         errors: list[dict[str, Any]] = []
-        valid_idx = prefix
-        for line_no, (_seq, is_c, h_at, ej) in enumerate(rows, start=prefix + 1):
+        non_objects = 0
+        for is_c, h_at, ej, line_no in rows:
             if int(is_c):
                 clean_line, decode_err = _decode_corrupt_obs_json(ej)
                 if decode_err is not None:
                     err = runtime_error_report(decode_err, context="conversation.observations.read")
                     err.update(path=str(path), line_number=line_no)
                     errors.append(err)
+                    non_objects += 1
                     continue
                 assert clean_line is not None
                 row_obj, row_err = json_row(
@@ -410,15 +406,14 @@ class ObservationStore:
                 )
                 if row_err is not None:
                     errors.append(row_err)
+                    non_objects += 1
                 elif row_obj is not None:
-                    valid_idx += 1
                     parsed_evs, parse_errs = _observation_events([row_obj], {})
                     for pe in parse_errs:
-                        pe["row_index"] = valid_idx
+                        pe["row_index"] = line_no - non_objects
                         errors.append(pe)
                     events.extend(parsed_evs)
                 continue
-            valid_idx += 1
             ev = ObservationEvent.from_dict(json.loads(str(ej)))
             eff = float(h_at or ev.handled_at or 0.0)
             ev = ev if eff == ev.handled_at else replace(ev, handled_at=eff)
@@ -576,7 +571,7 @@ class ObservationStore:
             body_bytes_returned = 0
             with kept_files._borrow_read_connection(owner_root, "user") as conn:
                 rows = conn.execute(
-                    "WITH tail AS (SELECT seq, is_corrupt, handled_at, length(CAST(event_json AS BLOB))+1 AS size "
+                    "WITH tail AS (SELECT seq, is_corrupt, handled_at, octet_length(event_json)+1 AS size "
                     "FROM conversation_observations WHERE conv_scope=? AND thread_id=? ORDER BY seq DESC LIMIT ?), "
                     "budget AS (SELECT tail.*, row_number() OVER (ORDER BY seq DESC) AS n, "
                     "sum(size) OVER (ORDER BY seq DESC) AS used FROM tail) "
