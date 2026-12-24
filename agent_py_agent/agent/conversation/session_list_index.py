@@ -1442,10 +1442,12 @@ class SessionListIndex:
             self._rt_put_meta(conn, "revision", int(self._rt_meta(conn, "revision", "0")) + 1)
         return complete
 
-    def _rt_page_generation(self, conn: sqlite3.Connection) -> str:
-        epoch = self._rt_meta(conn, "page_epoch")
+    def _rt_page_receipt(self, conn: sqlite3.Connection, *, complete: bool) -> dict:
         key = "generation" if self._tracks_task_changes else "revision"
-        return f"{epoch}:{self._rt_meta(conn, key, '0')}"
+        meta = self._page_meta_values(conn, ("page_epoch", key, "task_change_position"), runtime=True)
+        return {"coverage": "complete" if complete else "partial",
+                "generation": f"{meta.get('page_epoch', '')}:{meta.get(key, '0')}",
+                "publication_position": int(meta.get("task_change_position", "0"))}
 
     def _rt_legacy_page_rows(self, conn: sqlite3.Connection, revision: str, filter_key: str | None, cursor: str | None, limit: int):
         t = self._rt_info
@@ -2978,8 +2980,7 @@ class SessionListIndex:
                 "SELECT 1 FROM sessiontasklist_publications WHERE conv_scope=? AND deleted=1 LIMIT 1", (t.conv_scope,),
             ).fetchone() is not None:
                 return None
-            return {"coverage": "complete", "generation": self._rt_page_generation(conn),
-                    "publication_position": int(self._rt_meta(conn, "task_change_position", "0"))}
+            return self._rt_page_receipt(conn, complete=True)
 
     def refresh_page(self, *, budget) -> dict:
         """维护方显式推进一片，不等待前台持有的索引写锁。"""
@@ -3005,11 +3006,7 @@ class SessionListIndex:
                         "ORDER BY published_at, path LIMIT ?)",
                         (t.conv_scope, t.conv_scope, cutoff, _REBUILD_BATCH),
                     )
-                return {
-                    "coverage": "complete" if complete else "partial",
-                    "generation": self._rt_page_generation(conn),
-                    "publication_position": int(self._rt_meta(conn, "task_change_position", "0")),
-                }
+                return self._rt_page_receipt(conn, complete=complete)
 
         with self._connection(blocking=False, projection_page=True) as conn:
             generation = self._meta(conn, "page_epoch")
