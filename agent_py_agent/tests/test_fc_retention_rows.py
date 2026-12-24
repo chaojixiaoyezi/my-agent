@@ -1,5 +1,6 @@
 """同一临时用户的已入库会话：可恢复回收、续扫及正常恢复。"""
 import hashlib
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -152,3 +153,30 @@ def test_schema_thread_references_have_an_explicit_owner_or_exclusion(tmp_path):
         if any(k in {"thread", "thread_id", "target_id", "transcript_key"} or k.endswith("_thread_id") for k in fields)
     }
     assert candidates <= registered.keys() | conversation_rows.NON_CONVERSATION_TABLES.keys()
+
+@pytest.mark.parametrize("witnessed", [True, False], ids=["current-receipt", "older-file-only-receipt"])
+def test_permanent_purge_only_consumes_the_witnessed_threads_usage(tmp_path, witnessed):
+    _, service, store, thread = _unbound_conversation(tmp_path)
+    event = store.model_usage.append_once(_request(thread.thread_id, 1))
+    sibling = store.threads.get_or_create({
+        "canonical_user_id": "sample", "channel": "internal", "channel_conversation_id": "current-chat",
+        "channel_user_id": "sample", "now": NOW.timestamp(),
+    })
+    sibling_event = store.model_usage.append_once(_request(sibling.thread_id, 2))
+    moved = _conversation_action(_apply_completed(service, now=NOW), thread.thread_id)
+    assert moved.status == "trashed" and store.model_usage.events_report(thread.thread_id) == ([event], [])
+    if not witnessed:
+        marker = moved.destination / "tombstone.json"
+        older = kept_json(marker)
+        del older["usage_rows"]
+        put_kept(marker, older)
+    report = _apply_completed(service, now=NOW + timedelta(days=31))
+    [purge] = [action for action in report.actions if action.path == moved.destination]
+    assert purge.status == "deleted" and not moved.destination.exists()
+    assert purge.removed_usage_rows == int(witnessed)
+    assert purge.preservation_reason == (
+        "other_row_families_not_witnessed" if witnessed else "retirement_has_no_usage_row_witness"
+    )
+    assert report.held_conversations[purge.preservation_reason] == 1
+    assert store.model_usage.events_report(thread.thread_id) == ([] if witnessed else [event], [])
+    assert store.model_usage.events_report(sibling.thread_id) == ([sibling_event], [])

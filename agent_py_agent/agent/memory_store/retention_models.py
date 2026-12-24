@@ -159,6 +159,7 @@ class MemoryRetentionAction:
     curator_switch: ExtractionSwitchRead | None = field(default=None, kw_only=True)
 
     preservation_reason: str = field(default="", kw_only=True)
+    removed_usage_rows: int = field(default=0, kw_only=True)
 
     # LLM: 报告不得包含候选/对话正文；related_paths 只暴露管理员本地路径。
     # 函数用途: 将一条计划或结果转成 JSON 友好对象。
@@ -171,6 +172,8 @@ class MemoryRetentionAction:
             "reason": self.reason,
             "status": self.status,
         }
+        if self.removed_usage_rows:
+            payload["removed_usage_rows"] = self.removed_usage_rows
         if self.preservation_reason:
             payload["preservation_reason"] = self.preservation_reason
         if self.destination is not None:

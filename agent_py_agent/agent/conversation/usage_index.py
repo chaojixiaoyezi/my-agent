@@ -1206,7 +1206,7 @@ def build_window_plan_from_db(
 
 
 class UsageIndex:
-    """供 retention_apply 会话过期回收清理单个会话在 runtime.db 中的 model_usage_events 行。"""
+    """定位当前用量空间及其旧索引；可恢复回收绝不退役明细行。"""
 
     def __init__(self, path: Path, thread_id: str) -> None:
         self.source = Path(path)
@@ -1229,14 +1229,3 @@ class UsageIndex:
             return
         with kept_files.transaction(self._owner_root, scope="user", durable=True) as conn:
             yield conn
-
-    def drop_thread_projection(self, conn: sqlite3.Connection | None) -> None:
-        if conn is None or self._owner_root is None or self._space is None:
-            return
-        if table_exists(conn, "model_usage_events"):
-            cursor = conn.execute(
-                "DELETE FROM model_usage_events WHERE space=? AND thread_id=?",
-                (self._space, self.thread_id),
-            )
-            if cursor.rowcount:
-                kept_files._bump_family_changes_in_tx(conn, family_name_for_space(self._space))

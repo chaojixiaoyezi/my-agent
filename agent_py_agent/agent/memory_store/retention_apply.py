@@ -650,10 +650,13 @@ class _ConversationProofChanged(Exception):
     pass
 
 
-def _commit_trash(destination, *, action, payload, now, confirm=None, members=None, workspace_identity=None):
+def _commit_trash(destination, *, action, payload, now, confirm=None, members=None, workspace_identity=None,
+                  usage_rows=None):
     if confirm is not None and not confirm():
         raise _ConversationProofChanged
     options = {"workspace_identity": workspace_identity} if workspace_identity is not None else {}
+    if usage_rows is not None:
+        options["usage_rows"] = usage_rows
     _write_tombstone(destination, action=action, payload=payload, now=now, status="trashed", members=members, **options)
     if confirm is not None and not confirm():
         raise _ConversationProofChanged
@@ -1085,6 +1088,8 @@ def _prune_empty_ephemeral_dirs(root: Path, *, now: float, min_age_seconds: floa
 # 函数用途: 永久删除超过 trash_days 的 retention 容器。
 def _delete_tree(action: MemoryRetentionAction, *, home=None, pins=None, config=None,
                  workspace_revision=None) -> MemoryRetentionAction:
+    from .conversation_rows import ConversationHold, finish_usage_purge, usage_purge_case
+
     if not action.path.exists():
         return replace(action, status="missing")
     if not _authority_still_eligible(action) or not _fingerprint_matches(action.source_fingerprint, tree_fingerprint(action.path)):
@@ -1094,6 +1099,7 @@ def _delete_tree(action: MemoryRetentionAction, *, home=None, pins=None, config=
     tombstone = read_json_object_report(action.path / "tombstone.json", context="memory_retention.trash")
     if tombstone.load_error is not None:
         return replace(action, status="state_changed")
+    usage_case = None
     with ExitStack() as locks:
         if tombstone.payload.get("category") == "conversation":
             if not curator_dependency_proof_current(pins, read_live_extraction_switch(home, config)):
@@ -1115,6 +1121,10 @@ def _delete_tree(action: MemoryRetentionAction, *, home=None, pins=None, config=
             locks.enter_context(quiesce_transcript_derived(archived))
             if not _authority_still_eligible(action):
                 return replace(action, status="state_changed")
+            try:
+                usage_case = usage_purge_case(home, action.path, tombstone.payload, thread)
+            except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RuntimeError) as exc:  # keep: 不可确认同行恢复与属主时不授予删行权，记录种类。
+                usage_case = ConversationHold("retirement_row_proof_unreadable", type(exc).__name__)
         completed_proof = tombstone.payload.get("workspace_identity")
         if (tombstone.payload.get("category") in {"subagent_scratch", "tool_output"}
                 or tombstone.payload.get("category") == "completed_task"
@@ -1131,6 +1141,13 @@ def _delete_tree(action: MemoryRetentionAction, *, home=None, pins=None, config=
             if detached.exists():
                 shutil.rmtree(detached)
         shutil.rmtree(action.path)
+        if usage_case is not None:
+            try:
+                count, hold = finish_usage_purge(home, usage_case)
+            except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:  # keep: 文件容器已清，但未提交的用量事务不等于成功；单独保留计数。
+                count, hold = 0, ConversationHold("usage_transaction_not_confirmed", type(exc).__name__)
+            return replace(action, status="deleted", removed_usage_rows=count, preservation_reason=hold.code,
+                           reason=f"{action.reason}; {hold.detail}" if hold.detail else action.reason)
     return replace(action, status="deleted")
 
 
@@ -1203,7 +1220,7 @@ def _trash_conversation(
 ) -> MemoryRetentionAction:
     from ..conversation.store import ConversationStore
     from ..user_space import kept_files
-    from .conversation_rows import conversation_hold, open_session_task_parties
+    from .conversation_rows import conversation_hold, open_session_task_parties, usage_at_retirement
 
     action_is_kept = kept_files.active_ref(action.path) is not None
     if not (kept_files.exists(action.path) if action_is_kept else action.path.exists()):
@@ -1297,6 +1314,11 @@ def _trash_conversation(
         payload_root = destination / "payload"
         moved: list[tuple[Path, Path]] = []
         moved_kept: list[tuple[Path, Path, bytes, int]] = []
+        try:
+            usage_rows = usage_at_retirement(home, root, thread.thread_id)
+        except (OSError, sqlite3.Error, ValueError, TypeError, RuntimeError) as exc:  # keep: 用量权威读错时保持原线程，不把空见证写入墓碑。
+            return replace(action, status="state_changed", preservation_reason="usage_witness_unreadable",
+                           reason=type(exc).__name__)
         _begin_trash(destination, action=action, payload=payload_root, now=now)
         try:
             fingerprints = {}
@@ -1354,7 +1376,7 @@ def _trash_conversation(
             index_update_pending = False
             members = {str(source.relative_to(root)): digest for source, digest in fingerprints.items()}
             _commit_trash(destination, action=action, payload=payload_root, now=now, confirm=still_current,
-                          members=members)
+                          members=members, usage_rows=usage_rows)
         except Exception as exc:
             restored = _rollback_retention_moves(moved)
             for source, target, raw_kept, mtime_ns in reversed(moved_kept):
@@ -1700,6 +1722,7 @@ def _write_tombstone(
     status: str,
     members: dict[str, str] | None = None,
     workspace_identity: dict | None = None,
+    usage_rows: dict | None = None,
 ) -> None:
     # 回收墓碑属宿主运行数据：私有原子写（0600/0700）；内容逐字节不变。
     write_private_json_file_atomic(
@@ -1717,6 +1740,7 @@ def _write_tombstone(
             "status": status,
             **({"members": members} if members is not None else {}),
             **({"workspace_identity": workspace_identity} if workspace_identity is not None else {}),
+            **({"usage_rows": usage_rows} if usage_rows is not None else {}),
         },
     )
 
