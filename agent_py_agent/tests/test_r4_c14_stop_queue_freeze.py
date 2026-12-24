@@ -14,6 +14,7 @@ from agent_py_agent.agent.gateway_parts.client_credentials import GatewayClientC
 from agent_py_agent.agent.gateway_parts.input_delivery_service import read_gateway_input_receipt
 from agent_py_agent.agent.gateway_parts.io import read_json_file
 from agent_py_agent.agent.gateway_parts.queue_service import claim_request
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.test_gateway_client_history_healthy20 import case as case
 from agent_py_agent.tests.test_stop_convergence_state_machine import (
     _ALL_PROVEN,
@@ -22,6 +23,12 @@ from agent_py_agent.tests.test_stop_convergence_state_machine import (
     _settled,
 )
 from agent_py_agent.tests.test_stop_convergence_state_machine import gateway as gateway
+
+
+@pytest.fixture(autouse=True)
+def _legacy_kept_files():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 def _ask(gateway, request_label, conversation="c-1"):
