@@ -2620,9 +2620,15 @@ def _original_execution_snapshot(context) -> dict:
     """一次观察只认原运输、原租约；无代次的旧件也不能借用现代领取的停止。"""
     report = read_json_snapshot(context["request_path"], context="gateway.model_wait.interruption")
     current, request = report.payload, context["request"]
+    cur_owner, req_owner = current.get("lease_owner"), request.get("lease_owner")
+    owner_matches = (
+        (type(cur_owner) is type(req_owner) and cur_owner == req_owner)
+        or (req_owner is None and cur_owner == "")
+    )
     if (report.load_error or current.get("id") != context["request_id"]
             or any(type(current.get(k)) is not type(request.get(k)) or current.get(k) != request.get(k)
-                   for k in ("execution_attempt_id", "lease_epoch", "lease_owner"))):
+                   for k in ("execution_attempt_id", "lease_epoch"))
+            or not owner_matches):
         return {}
     return current
 
