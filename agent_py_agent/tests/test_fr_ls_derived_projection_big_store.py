@@ -210,7 +210,7 @@ def test_unpublished_prefix_replays_all_refs_and_reconciles_post_cursor_edits(ow
             break
     assert not result["partial"] and {r.id for r in rows[:4]} <= _all_ids(store)
     assert rows[4].id not in _all_ids(store)
-    assert all((store.root / r.content_path).exists() for r in rows[:4])
+    assert all((store.root / store.get_record(r.id).content_path).exists() for r in rows[:4])
 
 
 def test_new_workspace_is_not_authorized_by_a_preexisting_narrow_view(owner):

@@ -221,7 +221,7 @@ def test_index_only_cannot_delete_or_publish_even_at_upper_bound(tmp_path, monke
     for i in range(48):
         _ordinary(ctrl, root) if lane.catchup_at is None else _fast(lane, clock, lane.catchup_at)
         job, count, state = _state(db)
-        assert n == count and body.read_bytes() == b"water"
+        assert n == count and body.read_bytes() == WATER_BYTES
         assert not job.get("signature") and state is records._ProjectionState.UNBUILT
         if job.get("phase") == "scan" and job["position"] == job["upper_rowid"]:
             break
