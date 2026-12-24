@@ -164,3 +164,15 @@ def test_closeout_storage_disposition_uses_sqlite_type_not_message():
         assert terminal_closeout_intent.closeout_storage_deferred(error) is deferred
     assert not terminal_closeout_intent.closeout_storage_deferred(
         terminal_closeout_intent.TerminalCloseoutContentConflict("content differs"))
+
+
+def test_activity_limit_has_overflow_witness_and_unknown_is_not_empty(paths):
+    from agent_py_agent.agent.gateway_parts.request_active_index import read_active_shards
+
+    for name in ("a", "b"):
+        put_kept(paths.inbox / f"{name}.json", {"id": name, "user_id": "test-user"})
+    view = read_active_shards(paths.inbox, ("user:test-user",), limit=1)
+    assert view.names == ("a.json", "b.json")
+    put_kept(paths.processing / "ordinary-unreadable.json", b"")
+    view = read_active_shards(paths.inbox, ("user:test-user",), limit=3)
+    assert view.gap == "STATUS_ACTIVE_INDEX_UNREADABLE"

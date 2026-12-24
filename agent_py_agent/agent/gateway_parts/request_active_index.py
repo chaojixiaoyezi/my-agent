@@ -424,12 +424,14 @@ def read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int | Non
                     continue
                 try:
                     payload = json.loads(body)
-                except (ValueError, UnicodeDecodeError):  # absent: malformed active JSON skipped in shard scan
-                    continue
-                if isinstance(payload, dict) and active_request_shard(payload) in shard_set:
+                except (ValueError, UnicodeDecodeError):  # keep: unreadable activity cannot establish an empty view
+                    return ActiveShardRead(tuple(names), frontiers, "STATUS_ACTIVE_INDEX_UNREADABLE", generation)
+                if not isinstance(payload, dict):
+                    return ActiveShardRead(tuple(names), frontiers, "STATUS_ACTIVE_INDEX_UNREADABLE", generation)
+                if active_request_shard(payload) in shard_set:
                     seen.add(name)
                     names.append(name)
-                    if limit is not None and len(names) >= limit:
+                    if limit is not None and len(names) > limit:
                         return ActiveShardRead(tuple(names), frontiers, "", generation=generation)
         return ActiveShardRead(tuple(names), frontiers, "", generation=generation)
     view = _read_active_shards(inbox, shards, limit=limit, deadline=None, include_pending=include_pending,
