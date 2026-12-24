@@ -2,7 +2,7 @@
 import pytest
 
 from agent_py_agent.agent.adapter import host_delivery_settlement as settlement
-from agent_py_agent.agent.adapter.delivery import GatewayReplyDeliveryStore, PendingGatewayReply
+from agent_py_agent.agent.adapter.delivery import GatewayReplyDeliveryStore, PendingGatewayReply, _HostSettlementIO
 from agent_py_agent.agent.adapter.ingress import GatewayIngressStore, build_gateway_ingress_record
 from agent_py_agent.agent.adapter.lifecycle_records import adapter_lifecycle_records
 from agent_py_agent.agent.io.projection_read_error import ProjectionReadUnavailableError
@@ -74,3 +74,21 @@ def test_directory_to_key_cursor_keeps_published_counts_not_the_running_subtotal
     result = settlement._advance_kept_page(None, tmp_path, None, old, 20, items=0, size=0, deadline=None)
     assert not result["complete"]
     assert result["cursor"] == {**published, "phase": "pending"}
+
+def test_new_ordinary_pending_before_cursor_is_visited_in_same_round(tmp_path, monkeypatch):
+    store = GatewayReplyDeliveryStore(tmp_path / "channel-delivery")
+    low, high = sorted((PendingGatewayReply(key, "feishu", "owner", key) for key in ("first", "second")),
+                       key=lambda r: store._pending_path(r.stable_id).name)
+    monkeypatch.setattr(settlement.time, "monotonic", lambda: 1.0)
+    with kept_files.writable_process_scope():
+        store.put_if_absent(high)
+        target = store._kept_target()
+        def page(cursor):
+            return settlement._advance_kept_page(_HostSettlementIO, store.root, target, cursor, 100,
+                                                  items=1, size=4 * settlement._RECORD_BYTES, deadline=None)
+        first = page({"phase": "pending"})
+        assert first["cursor"]["scan"]["after_key"] == store._pending_path(high.stable_id).name
+        store.put_if_absent(low)
+        second = page(first["cursor"])
+        assert second["cursor"]["phase"] == "pending"
+        assert second["cursor"]["scan"]["after_key"] == store._pending_path(low.stable_id).name

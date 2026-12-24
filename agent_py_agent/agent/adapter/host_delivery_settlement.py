@@ -358,7 +358,7 @@ def _advance_kept_page(io, root, kept_target, cursor, now, *, items, size, deadl
     with kept_files._borrow_read_connection(db_root, scope) as conn:
         fam_row = conn.execute('SELECT changes FROM kept_families WHERE family = ?', (fam_name,)).fetchone()
         start_changes = int(fam_row[0]) if fam_row is not None else 0
-        if phase == 'sent' and expected_changes is not None and start_changes != expected_changes:
+        if expected_changes is not None and start_changes != expected_changes:
             after_key = ''
             counts = _counts()
             unreadable = False
@@ -397,13 +397,11 @@ def _advance_kept_page(io, root, kept_target, cursor, now, *, items, size, deadl
             unreadable = True
             changed = False
         removed += int(changed)
-    end_changes = start_changes
-    if phase == 'sent':
-        with kept_files._borrow_read_connection(db_root, scope) as conn:
-            end_row = conn.execute('SELECT changes FROM kept_families WHERE family = ?', (fam_name,)).fetchone()
-            end_changes = int(end_row[0]) if end_row is not None else 0
+    with kept_files._borrow_read_connection(db_root, scope) as conn:
+        end_row = conn.execute('SELECT changes FROM kept_families WHERE family = ?', (fam_name,)).fetchone()
+        end_changes = int(end_row[0]) if end_row is not None else 0
     census = {k: cursor[k] for k in ('as_of', 'by_reason', 'count_complete') if k in cursor}
-    if phase == 'sent' and end_changes != start_changes + removed:
+    if end_changes != start_changes + removed:
         counts = _counts()
         position = {'after_key': '', 'changes': end_changes}
         complete = False
