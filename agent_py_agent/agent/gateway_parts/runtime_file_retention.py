@@ -648,6 +648,7 @@ def _archive_kept_inputs_slice(paths, *, cutoff, max_entries, max_bytes, deadlin
     after_mtime_ns, after_key = -1, ''
     reached_end = False
     hit_budget = False
+    kept_diag = None
     marker_parts = ('archive', 'runtime-files-published.json')
     marker = b'{"schema_version":"gateway_runtime_files_published.v1"}\n'
     while result['scanned_entries'] < max_entries and time.monotonic() < deadline:
@@ -676,14 +677,23 @@ def _archive_kept_inputs_slice(paths, *, cutoff, max_entries, max_bytes, deadlin
             raw, _, rev = entry
             if len(raw) > _RuntimeScans.max_file_bytes:
                 result['kept_entries'] += 1
+                if kept_diag is None:
+                    kept_diag = {'directory': 'input_receipts', 'code': 'INPUT_RECEIPT_UNREADABLE',
+                                 'name': name, 'error_type': 'ManagedFileReadLimitExceeded', 'entries': 0}
+                kept_diag['entries'] += 1
                 continue
             try:
                 row = json.loads(raw)
                 if not isinstance(row, dict):
                     raise DataCorruptionError('runtime_retention_invalid_object')
                 timestamp = _terminal_timestamp(paths, 'input_receipts', folder / name, row)
-            except (ValueError, DataCorruptionError, StandaloneSourceUnproven):
+            except (ValueError, DataCorruptionError, StandaloneSourceUnproven) as exc:
+                code = getattr(exc, 'reason_code', '') or getattr(exc, 'error_code', '') or 'INPUT_RECEIPT_UNREADABLE'
                 result['kept_entries'] += 1
+                if kept_diag is None:
+                    kept_diag = {'directory': 'input_receipts', 'code': code, 'name': name,
+                                 'error_type': type(exc).__name__, 'entries': 0}
+                kept_diag['entries'] += 1
                 continue
             if timestamp is None or timestamp >= cutoff:
                 continue
@@ -692,40 +702,62 @@ def _archive_kept_inputs_slice(paths, *, cutoff, max_entries, max_bytes, deadlin
                 break
             month = datetime.fromtimestamp(timestamp, timezone.utc).strftime('%Y%m')
             parts = ('archive', 'input_receipts', month, name)
-            existing = read_bytes_beneath(paths.root, parts, max_bytes=_RuntimeScans.max_file_bytes, require_dir_fd=True)
+            try:
+                existing = read_bytes_beneath(paths.root, parts, max_bytes=_RuntimeScans.max_file_bytes, require_dir_fd=True)
+            except (OSError, DataCorruptionError) as exc:
+                result['errors'].append({'name': name, 'error_type': type(exc).__name__})
+                continue
             if existing is not None and existing != raw:
                 result['errors'].append({'name': name, 'error_type': 'DataCorruptionError'})
                 continue
             pending_index.append((name, month, parts, raw, existing is None, rev))
             result['bytes'] += len(raw)
         if pending_index:
-            check_io_deadline(deadline)
-            connection = _index(paths, writable=True, deadline=deadline)
             try:
-                published = read_bytes_beneath(
-                    paths.root, marker_parts, max_bytes=_RuntimeScans.max_file_bytes, require_dir_fd=True,
-                )
-                if published is None:
-                    write_bytes_atomic_beneath(paths.root, marker_parts, marker)
-                elif published != marker:
-                    raise DataCorruptionError('runtime_archive_marker_invalid')
-                rows_to_insert = []
-                for name, month, parts, raw, need_write, rev in pending_index:
-                    if need_write:
-                        write_bytes_atomic_beneath(paths.root, parts, raw)
-                    rows_to_insert.append(('input_receipts', name, month, cold_segment_engine.sha256_hex(raw)))
-                    cas_items.append(('gateway_input_receipt', name, rev))
-                with connection:
-                    connection.executemany('INSERT OR REPLACE INTO files VALUES(?,?,?,?)', rows_to_insert)
-            finally:
-                connection.close()
-            deleted = kept_files.delete_batch_cas(paths.root, cas_items, scope='gateway', durable=True)
-            result['archived_entries'] += len(deleted)
+                check_io_deadline(deadline)
+                connection = _index(paths, writable=True, deadline=deadline)
+            except BlockingIOError:
+                hit_budget = True
+                break
+            except (OSError, ValueError, DataCorruptionError, sqlite3.Error) as exc:
+                result['errors'].append({'name': pending_index[0][0], 'error_type': type(exc).__name__})
+            else:
+                try:
+                    published = read_bytes_beneath(
+                        paths.root, marker_parts, max_bytes=_RuntimeScans.max_file_bytes, require_dir_fd=True,
+                    )
+                    if published is None:
+                        write_bytes_atomic_beneath(paths.root, marker_parts, marker)
+                    elif published != marker:
+                        raise DataCorruptionError('runtime_archive_marker_invalid')
+                    rows_to_insert = []
+                    for name, month, parts, raw, need_write, rev in pending_index:
+                        try:
+                            if need_write:
+                                write_bytes_atomic_beneath(paths.root, parts, raw)
+                        except (OSError, ValueError, DataCorruptionError) as exc:
+                            result['errors'].append({'name': name, 'error_type': type(exc).__name__})
+                            continue
+                        rows_to_insert.append(('input_receipts', name, month, cold_segment_engine.sha256_hex(raw)))
+                        cas_items.append(('gateway_input_receipt', name, rev))
+                    if rows_to_insert:
+                        with connection:
+                            connection.executemany('INSERT OR REPLACE INTO files VALUES(?,?,?,?)', rows_to_insert)
+                except (OSError, ValueError, DataCorruptionError, sqlite3.Error) as exc:
+                    result['errors'].append({'name': pending_index[0][0], 'error_type': type(exc).__name__})
+                    cas_items.clear()
+                finally:
+                    connection.close()
+                if cas_items:
+                    deleted = kept_files.delete_batch_cas(paths.root, cas_items, scope='gateway', durable=True)
+                    result['archived_entries'] += len(deleted)
         if hit_budget or page_reached_end:
             if not hit_budget:
                 reached_end = True
             break
     result['complete'] = reached_end and not hit_budget
+    if result['complete'] and kept_diag is not None:
+        result['kept'] = kept_diag
 
 
 def archive_terminal_slice(paths, *, directory: str, before: float, max_entries: int = 128,
