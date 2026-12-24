@@ -166,35 +166,48 @@ def read_gateway_client_history_from_store(
     max_turns: int,
     before_message_cursor: int | None = None,
 ) -> GatewayClientHistoryResult:
-    try:
-        thread, thread_error = store.threads.resolve_report(
-            channel=scope.channel,
-            channel_conversation_id=scope.conversation_id,
-            channel_user_id=scope.user_id,
-        )
-    except Exception as exc:  # noqa: BLE001 读取失败必须成为显式 typed error
-        return GatewayClientHistoryResult(False, load_errors=(_safe_load_error(exc),))
-    if thread_error is not None:
-        return GatewayClientHistoryResult(
-            False,
-            load_errors=(_safe_load_error(thread_error),),
-        )
-    if thread is None:
-        return GatewayClientHistoryResult(True)
-    thread_id = str(getattr(thread, "thread_id", "") or "")
-    limit = _bounded_limit(max_turns, maximum=200)
-    try:
-        page = store.messages.history_page_report(
-            thread_id,
-            before=before_message_cursor,
-            limit=max(16, limit * 4),
-        )
-    except Exception as exc:  # noqa: BLE001 同上
-        return GatewayClientHistoryResult(
-            False,
-            thread_id=thread_id,
-            load_errors=(_safe_load_error(exc),),
-        )
+    from contextlib import nullcontext
+
+    from ..user_space import kept_files
+    from ..user_space.kept_file_families import resolve_kept_path
+
+    bindings_path = getattr(getattr(store, "storage", None), "bindings_path", None)
+    kept_ref = resolve_kept_path(bindings_path) if bindings_path is not None else None
+    probe_ctx = (
+        kept_files.readonly_probe_scope(kept_ref.root, scope=kept_ref.family.scope)
+        if kept_ref is not None
+        else nullcontext()
+    )
+    with probe_ctx:
+        try:
+            thread, thread_error = store.threads.resolve_report(
+                channel=scope.channel,
+                channel_conversation_id=scope.conversation_id,
+                channel_user_id=scope.user_id,
+            )
+        except Exception as exc:  # noqa: BLE001 读取失败必须成为显式 typed error
+            return GatewayClientHistoryResult(False, load_errors=(_safe_load_error(exc),))
+        if thread_error is not None:
+            return GatewayClientHistoryResult(
+                False,
+                load_errors=(_safe_load_error(thread_error),),
+            )
+        if thread is None:
+            return GatewayClientHistoryResult(True)
+        thread_id = str(getattr(thread, "thread_id", "") or "")
+        limit = _bounded_limit(max_turns, maximum=200)
+        try:
+            page = store.messages.history_page_report(
+                thread_id,
+                before=before_message_cursor,
+                limit=max(16, limit * 4),
+            )
+        except Exception as exc:  # noqa: BLE001 同上
+            return GatewayClientHistoryResult(
+                False,
+                thread_id=thread_id,
+                load_errors=(_safe_load_error(exc),),
+            )
     safe_errors = tuple(_safe_load_error(item) for item in page.errors)
     return GatewayClientHistoryResult(
         not safe_errors,
