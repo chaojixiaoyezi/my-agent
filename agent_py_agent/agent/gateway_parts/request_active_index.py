@@ -404,7 +404,8 @@ def _kept_active_frontiers(inbox: Path, shards: tuple[str, ...]) -> tuple[str, t
     processing = inbox.with_name("processing")
     t_pending = kept_files.change_token(inbox)
     t_processing = kept_files.change_token(processing)
-    gen = f"kept:{t_pending}:{t_processing}"
+    db_stat = os.stat(kept_files.db_path_for_root(inbox.parents[1], "gateway"))
+    gen = f"kept:{db_stat.st_dev}:{db_stat.st_ino}"
     seq = t_pending + t_processing
     return gen, (seq,) * len(shards)
 
@@ -547,7 +548,10 @@ def _database_missing(error: BaseException, db_path: Path) -> bool:
 # 函数用途: 复读索引代次与若干分片的提交前沿（核读原文件之后的比对用）；读不到返回 None。
 def read_active_frontiers(inbox: Path, shards: tuple[str, ...]) -> tuple[str, tuple[int, ...]] | None:
     if kept_files.active_dir(inbox) is not None:
-        return _kept_active_frontiers(inbox, shards)
+        try:
+            return _kept_active_frontiers(inbox, shards)
+        except _READ_FAILURES:
+            return None
     frontiers = _read_active_frontiers(inbox, shards, deadline=None)
     if frontiers is not None:
         return frontiers
