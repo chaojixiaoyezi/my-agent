@@ -1311,9 +1311,6 @@ def _trash_conversation(
                     or not conversation_extraction_proof_current(home, config, action, root, thread,
                                                                   budget=scan_budget, pins=pins)):
                 raise _ConversationProofChanged
-            if usage_index.path.exists() or usage_index.path.is_symlink():
-                with usage_index._connection() as connection:
-                    usage_index.drop_thread_projection(connection)
             for source in action.related_paths:
                 relative = source.relative_to(root)
                 target = payload_root / relative
