@@ -24,11 +24,9 @@ from ..gateway_parts.io import (
     try_existing_file_transition_at,
 )
 from ..memory_store.retired_thread_journal import iter_retired_threads, retired_thread_state
-from ..runtime_db.repository import RuntimeRepository
 from ..runtime_errors import DataCorruptionError
 from ..user_space import kept_files
 from ..user_space.directory_paging import directory_page
-from ..user_space.kept_file_families import resolve_kept_dir_ref
 from ..user_space.storage_lanes import (
     STORAGE_LANE_CURSOR_MAX_BYTES,
     STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT,
@@ -156,16 +154,24 @@ class _LedgerPass:
     # LLM: 单个JSON读取也服从字节/时间封顶；解析器不迁移；读取期间换inode或内容则保护。
     # 函数用途: 读一个安全普通JSON文件并计量，坏内容与缺失分开返回。
     def read(self, path, context):
-        if kept_files.active_ref(path) is not None:
-            found = kept_files.read_with_stat(path)
-            if found is None:
+        ref = kept_files.active_ref(path)
+        if ref is not None:
+            try:
+                st = kept_files.stat_file(path)
+            except FileNotFoundError:  # absent: 该回执已不存在
                 return None, None
-            raw_bytes, st = found
             if st.st_size > STORAGE_LANE_SLICE_BYTES:
                 raise _Keep("oversize")
             if self.budget is not None:
                 if self.budget.remaining_ms() <= 0 or self.result["bytes"] + st.st_size > self.budget.max_bytes:
                     raise _SliceEnd
+            body = kept_files.peek(ref.root, lambda conn: conn.execute(
+                "SELECT body FROM kept_files WHERE family=? AND key=? AND revision=?",
+                (ref.family.name, ref.key, st.revision),
+            ).fetchone(), scope=ref.family.scope)
+            if body is None:
+                raise _Keep("changed")
+            raw_bytes = bytes(body[0])
             self.result["bytes"] += st.st_size
             try:
                 parsed = json.loads(raw_bytes.decode("utf-8"))
@@ -190,16 +196,18 @@ class _LedgerPass:
     # LLM: 只在成功unlink后计物理释放；ENOENT是已消失而不是本片删除，其他错误原样传播。
     # 函数用途: 再核身份后删除单个普通文件。
     def unlink(self, path, expected):
-        if kept_files.active_ref(path) is not None:
-            found = kept_files.read_with_stat(path)
-            if found is None:
+        ref = kept_files.active_ref(path)
+        if ref is not None:
+            if not kept_files.delete_row_cas(path, expected_revision=expected.revision, durable=True):
+                if kept_files.exists(path):
+                    raise _Keep("changed")
                 return
-            latest_st = found[1]
-            if latest_st != expected:
-                raise _Keep("changed")
-            if kept_files.remove(path, missing_ok=True):
+
+            def count_removed():
                 self.result["deleted_items"] += 1
-                self.result["freed_bytes"] += latest_st.st_size
+                self.result["freed_bytes"] += expected.st_size
+
+            kept_files.after_commit(ref.root, count_removed, scope=ref.family.scope)
             return
         latest = self.info(path)
         if latest is None:
@@ -983,7 +991,8 @@ def _monitor_apply(scope, job, since):
     if job[2][2] + job[3][2] > scope.budget.max_bytes:
         raise _Keep('monitor_item_exceeds_budget')
 
-    if kept_files.active_ref(paths[0]) is not None:
+    kept_ref = kept_files.active_ref(paths[0])
+    if kept_ref is not None:
         def write_kept():
             before = [scope.entry_info(paths[0]), scope.entry_info(paths[1])]
             if any(info is not None and _monitor_mark(info) != job[2 + i] for i, info in enumerate(before)):
@@ -1006,13 +1015,14 @@ def _monitor_apply(scope, job, since):
                         if i == 1 and before[1] is None:
                             continue
                         locks.enter_context(locked_file_transition(paths[i], blocking=False))
-                    _, hi, derived, di = _monitor_pair(scope, paths[0], since, recovering=True)
-                    if (derived != paths[1] or _monitor_mark(hi) != job[2]
-                            or (di is not None and _monitor_mark(di) != job[3])):
-                        raise _Keep('changed')
-                    if di is not None:
-                        scope.unlink(paths[1], di)
-                    scope.unlink(paths[0], hi)
+                    with kept_files.transaction(kept_ref.root, scope=kept_ref.family.scope, durable=True, wait_ms=0):
+                        _, hi, derived, di = _monitor_pair(scope, paths[0], since, recovering=True)
+                        if (derived != paths[1] or _monitor_mark(hi) != job[2]
+                                or (di is not None and _monitor_mark(di) != job[3])):
+                            raise _Keep('changed')
+                        if di is not None:
+                            scope.unlink(paths[1], di)
+                        scope.unlink(paths[0], hi)
             for i, path in enumerate(paths):
                 lock_candidate = path.with_name(path.name + '.lock')
                 if not os.path.lexists(lock_candidate) or scope.entry_info(path) is not None:

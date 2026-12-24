@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import errno
 import json
 import os
 import stat
@@ -66,11 +67,13 @@ _SHARD_MAIN_EVENTS_CACHE_MAX_ENTRIES_COUNT = 512
 
 
 @contextmanager
-def _in_process_observation_guard(path: Path):
+def _in_process_observation_guard(path: Path, *, blocking: bool = True):
     category_for_path, ordered_lock, _, _ = _lock_order_entry_points()
     handle = path_thread_lock(path)
     level = category_for_path(path, None)
-    with ordered_lock(level, handle.lock, blocking=True, observed_path=path):
+    with ordered_lock(level, handle.lock, blocking=blocking, observed_path=path) as acquired:
+        if not acquired:
+            raise BlockingIOError(errno.EAGAIN, "observation thread lock busy")
         yield
 
 

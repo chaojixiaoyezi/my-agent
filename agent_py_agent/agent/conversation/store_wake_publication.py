@@ -61,33 +61,15 @@ _CURRENT_WAKE_ROOT_KEY: ContextVar[str | None] = ContextVar("wake_locator_root_k
 _LOG = logging.getLogger(__name__)
 _KEPT_FILES_MOD = None
 _WAKE_LOCATOR_MARK_PREFIX = "wake_task_responsibility:"
-_ENABLED_WAKE_LOCATOR_ROOTS: set[str] = set()
-_CLEANED_LEGACY_LOCATOR_ROOTS: set[str] = set()
-_CLOSE_HOOK_REGISTERED = False
 
 
 def _kept_files():
-    global _KEPT_FILES_MOD, _CLOSE_HOOK_REGISTERED
+    global _KEPT_FILES_MOD
     if _KEPT_FILES_MOD is None:
         from ..user_space import kept_files as mod
 
         _KEPT_FILES_MOD = mod
-    if not _CLOSE_HOOK_REGISTERED:
-        _CLOSE_HOOK_REGISTERED = True
-        _KEPT_FILES_MOD.register_close_hook(_on_kept_close)
     return _KEPT_FILES_MOD
-
-
-def _on_kept_close(root: Path | None) -> None:
-    if root is None:
-        _ENABLED_WAKE_LOCATOR_ROOTS.clear()
-        _CLEANED_LEGACY_LOCATOR_ROOTS.clear()
-        return
-    prefix = f"{Path(os.path.abspath(root))}:"
-    for key in [k for k in _ENABLED_WAKE_LOCATOR_ROOTS if k.startswith(prefix)]:
-        _ENABLED_WAKE_LOCATOR_ROOTS.discard(key)
-    for key in [k for k in _CLEANED_LEGACY_LOCATOR_ROOTS if k.startswith(prefix)]:
-        _CLEANED_LEGACY_LOCATOR_ROOTS.discard(key)
 
 
 class _InProcessRWGuard:
@@ -197,22 +179,12 @@ def _wake_runtime_owner(storage: ConversationStorage) -> tuple[Path, str] | None
     return owner_root, "/".join(remainder)
 
 
-def _wake_locator_cache_key(owner_root: Path, root_key: str) -> str:
-    return f"{Path(os.path.abspath(owner_root))}:{root_key}"
-
-
 def _wake_locator_mark_name(root_key: str) -> str:
     return f"{_WAKE_LOCATOR_MARK_PREFIX}{root_key}"
 
 
 def _is_wake_locator_marked(owner_root: Path, root_key: str) -> bool:
-    cache_key = _wake_locator_cache_key(owner_root, root_key)
-    if cache_key in _ENABLED_WAKE_LOCATOR_ROOTS:
-        return True
-    if not _kept_files().is_name_marked(owner_root, _wake_locator_mark_name(root_key)):
-        return False
-    _ENABLED_WAKE_LOCATOR_ROOTS.add(cache_key)
-    return True
+    return _kept_files().is_name_marked(owner_root, _wake_locator_mark_name(root_key))
 
 
 def _will_use_runtime_wake_locator(storage: ConversationStorage) -> bool:
@@ -222,22 +194,6 @@ def _will_use_runtime_wake_locator(storage: ConversationStorage) -> bool:
     if _kept_files().is_writable_process():
         return True
     return _is_wake_locator_marked(*resolved)
-
-
-def _unlink_legacy_locator_files(storage: ConversationStorage, cache_key: str) -> None:
-    _CLEANED_LEGACY_LOCATOR_ROOTS.add(cache_key)
-    base = storage.wake_task_index_path
-    for candidate in (
-        base,
-        Path(f"{base}-wal"),
-        Path(f"{base}-shm"),
-        Path(f"{base}-journal"),
-        storage.wake_task_index_lock_path,
-    ):
-        try:
-            candidate.unlink()
-        except FileNotFoundError:  # absent: legacy wake locator sqlite or guard file is not present
-            pass
 
 
 def _has_legacy_locator_or_wake_files(storage: ConversationStorage) -> bool:
@@ -266,16 +222,62 @@ def _runtime_wake_write_tx(owner_root: Path, *, blocking: bool = True, durable: 
 def _runtime_wake_read_conn(owner_root: Path, *, blocking: bool = True):
     kept = _kept_files()
     try:
-        with kept._borrow_read_connection(owner_root, "user") as conn:
-            if not blocking and not conn.in_transaction:
-                with sqlite_attempt_busy_timeout(conn, 0):
-                    yield conn
-            else:
-                yield conn
+        with kept._borrow_read_connection(owner_root, "user") as conn, ExitStack() as snapshot:
+            if not conn.in_transaction:
+                if not blocking:
+                    snapshot.enter_context(sqlite_attempt_busy_timeout(conn, 0))
+                conn.execute("BEGIN")
+                snapshot.callback(conn.execute, "ROLLBACK")  # 与显式 BEGIN 配对；不关闭外层写事务。
+            yield conn
     except sqlite3.OperationalError as exc:
         if not blocking and is_sqlite_busy(exc):
             raise BlockingIOError(errno.EAGAIN, "wake locator runtime.db is busy") from exc
         raise
+
+
+def _reset_wake_locator(conn, root_key):
+    conn.execute("DELETE FROM wake_locators WHERE root_key=?", (root_key,))
+    conn.execute("DELETE FROM wake_root_locators WHERE root_key=?", (root_key,))
+    conn.execute("DELETE FROM wake_meta WHERE root_key=?", (root_key,))
+    conn.executemany(
+        "INSERT INTO wake_meta(root_key, key, value) VALUES (?, ?, ?)",
+        ((root_key, "schema", "wake-task-locators.v2"), (root_key, "coverage", "unknown")),
+    )
+
+
+def _project_runtime_locator(storage, conn, root_key):
+    _reset_wake_locator(conn, root_key)
+    with closing(_task_projection_sources(storage)) as sources, _bound_wake_root_key(root_key):
+        faults, first_error = _project_wake_sources(storage, conn, sources)
+    if faults:
+        _start_root_cursor(conn, root_key=root_key)
+    else:
+        conn.execute("UPDATE wake_meta SET value='complete' WHERE root_key=? AND key='coverage'", (root_key,))
+    return faults, first_error
+
+
+def _adopt_wake_locator(storage, owner_root, root_key, *, blocking, populate=None):
+    kept = _kept_files()
+    name = _wake_locator_mark_name(root_key)
+    base, guard = storage.wake_task_index_path, storage.wake_task_index_lock_path
+    old_index, old_guard = os.path.lexists(base), os.path.lexists(guard)
+    if old_index or old_guard:
+        kept._CHECKED_LEGACY_FAMILIES.discard(f"user:{owner_root}:{name}")
+
+    def install(conn, first, older):
+        if first and populate is not None:
+            populate(conn)
+        if old_index or old_guard:
+            coverage = conn.execute("SELECT value FROM wake_meta WHERE root_key=? AND key='coverage'",
+                                    (root_key,)).fetchone()
+            if coverage is not None and coverage[0] == "complete":
+                if old_index:
+                    older.drop_database(base)
+                if old_guard:
+                    older.note(guard)
+
+    return kept.adopt_tables(owner_root, name, found=lambda: old_index or old_guard,
+                             install=install, for_write=True, wait_ms=None if blocking else 0)
 
 
 def _ensure_runtime_wake_locator_active(
@@ -287,58 +289,24 @@ def _ensure_runtime_wake_locator_active(
     if resolved is None:
         return None
     owner_root, root_key = resolved
-    cache_key = _wake_locator_cache_key(owner_root, root_key)
     kept = _kept_files()
-    if cache_key in _ENABLED_WAKE_LOCATOR_ROOTS or _is_wake_locator_marked(owner_root, root_key):
-        if kept.is_writable_process() and cache_key not in _CLEANED_LEGACY_LOCATOR_ROOTS:
-            _unlink_legacy_locator_files(storage, cache_key)
-        return owner_root, root_key
     if not kept.is_writable_process():
-        return None
-    has_legacy = _has_legacy_locator_or_wake_files(storage)
-    if has_legacy:
+        return resolved if _is_wake_locator_marked(owner_root, root_key) else None
+    if not _is_wake_locator_marked(owner_root, root_key) and _has_legacy_locator_or_wake_files(storage):
         for sub in ("urgent", "normal", "dedupe", "handled"):
             kept.active_dir(storage.wake_queue_dir / sub)
-    mark_name = _wake_locator_mark_name(root_key)
-    faults: dict[Path, _WakeSourceFailure] = {}
-    first_error: _WakeSourceError | None = None
-    with _runtime_wake_write_tx(owner_root, blocking=blocking, durable=has_legacy) as conn:
-        row = conn.execute(
-            "SELECT enabled FROM kept_families WHERE family=?",
-            (mark_name,),
-        ).fetchone()
-        if row is None or int(row[0]) != 1:
-            conn.execute("DELETE FROM wake_locators WHERE root_key=?", (root_key,))
-            conn.execute("DELETE FROM wake_root_locators WHERE root_key=?", (root_key,))
-            conn.execute("DELETE FROM wake_meta WHERE root_key=?", (root_key,))
-            conn.executemany(
-                "INSERT INTO wake_meta(root_key, key, value) VALUES (?, ?, ?)",
-                ((root_key, "schema", "wake-task-locators.v2"), (root_key, "coverage", "unknown")),
-            )
-            with closing(_task_projection_sources(storage)) as sources, _bound_wake_root_key(root_key):
-                faults, first_error = _project_wake_sources(storage, conn, sources)
-            if faults:
-                _save_root_cursor(conn, _ROOT_UPGRADE_START, root_key=root_key)
-            else:
-                conn.execute(
-                    "UPDATE wake_meta SET value='complete' WHERE root_key=? AND key='coverage'",
-                    (root_key,),
-                )
-            conn.execute(
-                """INSERT INTO kept_families(family, enabled, changes)
-                   VALUES (?, 1, 1)
-                   ON CONFLICT(family) DO UPDATE SET
-                       enabled = 1,
-                       changes = kept_families.changes + 1""",
-                (mark_name,),
-            )
-    _ENABLED_WAKE_LOCATOR_ROOTS.add(cache_key)
-    _unlink_legacy_locator_files(storage, cache_key)
-    if faults:
-        _remember_index_rebuild(storage, faults.values())
+    first_error = None
+
+    def populate(conn):
+        nonlocal first_error
+        faults, first_error = _project_runtime_locator(storage, conn, root_key)
+        if faults:
+            kept.after_commit(owner_root, lambda: _remember_index_rebuild(storage, faults.values()), scope="user")
+
+    _adopt_wake_locator(storage, owner_root, root_key, blocking=blocking, populate=populate)
     if first_error is not None:
         raise first_error
-    return owner_root, root_key
+    return resolved
 
 
 @dataclass(frozen=True)
@@ -478,8 +446,11 @@ def session_task_identity(signal: WakeSignal) -> tuple[str, str] | None:
 
 def _task_index_ready_fast(storage: ConversationStorage) -> bool:
     resolved = _wake_runtime_owner(storage)
-    if resolved is not None and (_kept_files().is_writable_process() or _is_wake_locator_marked(*resolved)):
-        return _wake_locator_cache_key(*resolved) in _ENABLED_WAKE_LOCATOR_ROOTS
+    if resolved is not None:
+        if _is_wake_locator_marked(*resolved):
+            return True
+        if _kept_files().is_writable_process():
+            return False
     return storage.wake_task_index_path.is_file()
 
 
@@ -654,7 +625,7 @@ def _create_task_index(connection, coverage: str) -> None:
 # 函数用途: 为空库发布complete覆盖，为旧库或unknown覆盖从canonical升级。
 def initialize_task_responsibility_index(storage: ConversationStorage) -> None:
     resolved = _wake_runtime_owner(storage)
-    if resolved is not None and _wake_locator_cache_key(*resolved) in _ENABLED_WAKE_LOCATOR_ROOTS:
+    if resolved is not None and _is_wake_locator_marked(*resolved):
         if _task_index_coverage(storage, blocking=True) == "complete":
             return
     try:
@@ -1064,37 +1035,24 @@ def advance_root_wake_index_report(storage, limit, *, rebuild=False):
                     _kept_files().active_dir(storage.wake_queue_dir / sub)
             state = _root_index_state(storage)
             if state == 'complete' and not rebuild:
-                _remember_index_rebuild(storage)
+                _kept_files().after_commit(owner_root, lambda: _remember_index_rebuild(storage), scope="user")
                 return _RootPageAdvance(True, (), _ROOT_UPGRADE_START)
             debt = None if state in ('rebuild', 'complete') else _unknown_index_rebuild(storage)
-            mark_name = _wake_locator_mark_name(root_key)
             with _runtime_wake_write_tx(owner_root, blocking=False, durable=True) as conn:
                 if state in ('rebuild', 'complete'):
-                    conn.execute("DELETE FROM wake_locators WHERE root_key=?", (root_key,))
-                    conn.execute("DELETE FROM wake_root_locators WHERE root_key=?", (root_key,))
-                    conn.execute("DELETE FROM wake_meta WHERE root_key=?", (root_key,))
-                    conn.executemany(
-                        "INSERT INTO wake_meta(root_key, key, value) VALUES (?, ?, ?)",
-                        ((root_key, "schema", "wake-task-locators.v2"), (root_key, "coverage", "unknown")),
-                    )
+                    _reset_wake_locator(conn, root_key)
                     _start_root_cursor(conn, root_key=root_key)
-                    conn.execute(
-                        """INSERT INTO kept_families(family, enabled, changes)
-                           VALUES (?, 1, 1)
-                           ON CONFLICT(family) DO UPDATE SET
-                               enabled = 1,
-                               changes = kept_families.changes + 1""",
-                        (mark_name,),
-                    )
                 page = _advance_root_page(storage, conn, directories, limit, debt, root_key=root_key)
-            cache_key = _wake_locator_cache_key(owner_root, root_key)
-            _ENABLED_WAKE_LOCATOR_ROOTS.add(cache_key)
-            _unlink_legacy_locator_files(storage, cache_key)
-            if page.inspection is not None:
-                for part, name, inode in page.examined:
-                    page.inspection.examined[part][name] = inode
-            _remember_index_rebuild(storage, page.faults, checkpoint=page.checkpoint,
-                                    following=page.following, inspection=page.inspection)
+                _adopt_wake_locator(storage, owner_root, root_key, blocking=False)
+
+                def remember_page():
+                    if page.inspection is not None:
+                        for part, name, inode in page.examined:
+                            page.inspection.examined[part][name] = inode
+                    _remember_index_rebuild(storage, page.faults, checkpoint=page.checkpoint,
+                                            following=page.following, inspection=page.inspection)
+
+                _kept_files().after_commit(owner_root, remember_page, scope="user")
             return page
     with _publication_guard(storage.root, blocking=False), _task_index_guard(storage, exclusive=True, blocking=False):
         state = _root_index_state(storage)
@@ -1144,8 +1102,15 @@ def _advance_root_page(storage, conn, directories, limit, debt, *, root_key: str
     debt = debt if debt is not None and debt.checkpoint == checkpoint else None
     inspection = debt.inspection if debt is not None else None
     stamps = tuple(_wake_dir_generation(directory) for directory in directories)
-    if inspection is not None and stamps != inspection.stamps:
-        return _refresh_root_page(storage, conn, directories, limit, stamps, inspection, debt.failures, root_key=root_key)
+    changed = inspection is not None and stamps != inspection.stamps
+    if changed and root_key is None:
+        return _refresh_root_page(storage, conn, directories, limit, stamps, inspection, debt.failures)
+    if changed and debt.failures and debt.following is None:
+        # 旧完整清点的错误不再证明新代次；从起点分页，按版本重读变化的记录。
+        checkpoint, debt = _ROOT_UPGRADE_START, None
+        _save_root_cursor(conn, checkpoint, root_key=root_key)
+        inspection = _RootInspection(stamps, inspection.examined)
+        changed = False
 
     position, faults = checkpoint, {}
     if debt is not None and debt.following is not None:
@@ -1172,9 +1137,9 @@ def _advance_root_page(storage, conn, directories, limit, debt, *, root_key: str
     if current is None:
         done, next_cookie = True, ''
     elif kept.active_dir(directory) is not None:
-        start_after = cookie if generation == stamp else ''
-        all_names = [n for n in kept.listing(directory, '*.json') if n > start_after]
-        batch = all_names[:limit]
+        # 数据库续点是有序键，不因同一目录的另一条记录变化而失效。
+        start_after = cookie if root_key is not None or generation == stamp else ''
+        batch, after_page, at_end = kept.listing_page(directory, "*.json", after=start_after, limit=limit)
         consumed = 0
         for name in batch:
             if time.monotonic() >= deadline:
@@ -1196,8 +1161,8 @@ def _advance_root_page(storage, conn, directories, limit, debt, *, root_key: str
                 first_error = first_error or failure.error
             else:
                 examined.append((part, name, rev))
-        done = consumed == len(batch) and len(all_names) <= limit
-        next_cookie = '' if done else (batch[consumed - 1] if consumed > 0 else start_after)
+        done = consumed == len(batch) and at_end
+        next_cookie = after_page if consumed == len(batch) else (batch[consumed - 1] if consumed else start_after)
     else:
         page = directory_entry_page(directory, cookie if generation == stamp else '', limit=limit)
         consumed = 0
@@ -1222,7 +1187,22 @@ def _advance_root_page(storage, conn, directories, limit, debt, *, root_key: str
     following = (part + int(done), '' if done else next_cookie, '' if done else stamp)
     # 三个目录代次均未换，每张原生页属于同一个完整目录清点。
     finished = following[0] == len(directories)
+    if finished and changed:
+        # 到页尾才回头补扫上一轮越过的键；未经过一个稳定代次不能宣告完整。
+        _save_root_cursor(conn, _ROOT_UPGRADE_START, root_key=root_key)
+        fresh = _RootInspection(stamps, inspection.examined)
+        return _RootPageAdvance(False, (), _ROOT_UPGRADE_START, error=first_error, inspection=fresh,
+                                examined=tuple(examined))
     return _settle_root_page(conn, checkpoint, following, finished, faults, first_error, inspection, examined, root_key=root_key)
+
+
+def _kept_root_names(kept, directory, limit):
+    after = ""
+    while True:
+        names, after, done = kept.listing_page(directory, "*.json", after=after, limit=limit)
+        yield from names
+        if done:
+            return
 
 
 def _root_names(directories, stamps, inspection, limit, previous_faults):
@@ -1237,7 +1217,7 @@ def _root_names(directories, stamps, inspection, limit, previous_faults):
         # 设备或目录身份换了，原 d_ino 不属于新目录；沿原 native 页的 no-follow 打开。
         checked = inspection.examined[part] if previous is not None and previous[:2] == stamp[:2] else {}
         if kept.active_dir(directory) is not None:
-            for name in kept.listing(directory, '*.json'):
+            for name in _kept_root_names(kept, directory, limit):
                 path = directory / name
                 try:
                     rev = kept.stat(path).revision
@@ -1844,6 +1824,7 @@ def _install(
     *,
     blocking: bool = True,
     obs_db_scope: tuple[Path, str] | None = None,
+    obs_conn: sqlite3.Connection | None = None,
 ) -> tuple[ObservationEvent | None, WakeSignal]:
     observation, frozen = _frozen_pair(record, record["thread_id"], record["dedupe_key"])
     installed = _installed_signal(storage, frozen)
@@ -1858,29 +1839,18 @@ def _install(
         installed = frozen
     if observation is not None:
         if obs_db_scope is not None:
-            from ..common.json_io import _lock_order_entry_points, path_thread_lock
             from .observation_index import (
                 insert_observation_in_tx,
                 mark_obs_direct_db_write,
                 note_conv_db_mutation,
             )
 
-            ledger = storage.observation_path(frozen.thread_id)
-            cat_fn, ordered_lock, _, _ = _lock_order_entry_points()
-            handle = path_thread_lock(ledger)
-            with ordered_lock(cat_fn(ledger, None), handle.lock, blocking=blocking, observed_path=ledger) as acquired:
-                if not acquired:
-                    raise BlockingIOError(errno.EAGAIN, "observation thread lock busy")
-                with _runtime_wake_write_tx(obs_db_scope[0], blocking=blocking, durable=True) as conn:
-                    observation = insert_observation_in_tx(
-                        conn,
-                        obs_db_scope[0],
-                        obs_db_scope[1],
-                        observation,
-                        allow_existing_identical=True,
-                    )
-            mark_obs_direct_db_write(*obs_db_scope)
-            note_conv_db_mutation(*obs_db_scope)
+            observation = insert_observation_in_tx(
+                obs_conn, *obs_db_scope, observation, allow_existing_identical=True,
+            )
+            kept = _kept_files()
+            kept.after_commit(obs_db_scope[0], lambda: mark_obs_direct_db_write(*obs_db_scope), scope="user")
+            kept.after_commit(obs_db_scope[0], lambda: note_conv_db_mutation(*obs_db_scope), scope="user")
         else:
             # 查找与追加在同一把观察账写锁内完成：兄弟发布者的在途追加不会被读成半行坏账，检查后也不会被别人抢先追加同一行。
             ledger = storage.observation_path(frozen.thread_id)
@@ -1914,6 +1884,7 @@ def publish_deduped(storage: ConversationStorage, signal: WakeSignal, *, observa
                      retain_handled: bool = False, blocking: bool = True,
                      supersedes: str = "") -> tuple[ObservationEvent | None, WakeSignal]:
     from .observation_index import ensure_storage_obs_db_active
+    from .store_observations import _in_process_observation_guard
 
     if type(retain_handled) is not bool:
         raise ValueError("wake retain_handled must be boolean")
@@ -1927,7 +1898,9 @@ def publish_deduped(storage: ConversationStorage, signal: WakeSignal, *, observa
             if ref is not None and (observation is None or obs_db_scope is not None)
             else ExitStack()
         )
-        with tx_ctx:
+        guard = (_in_process_observation_guard(storage.observation_path(signal.thread_id), blocking=blocking)
+                 if obs_db_scope is not None else ExitStack())
+        with guard, tx_ctx as conn:
             record = _read_record(path)
             if record is not None and _is_retired_wake_receipt(record):
                 # 旧收据保留原键占位，禁止覆盖或重新投递。
@@ -1940,7 +1913,7 @@ def publish_deduped(storage: ConversationStorage, signal: WakeSignal, *, observa
                     raise DataCorruptionError("wake publication retention or pair contract conflicts")
                 if record["phase"] == "prepared":
                     register_task_locator(storage, frozen, blocking=blocking)
-                    return _install(storage, path, record, blocking=blocking, obs_db_scope=obs_db_scope)
+                    return _install(storage, path, record, blocking=blocking, obs_db_scope=obs_db_scope, obs_conn=conn)
                 existing = _installed_signal(storage, frozen)
                 if existing is None:
                     raise DataCorruptionError("published wake signal is missing")
@@ -1971,7 +1944,7 @@ def publish_deduped(storage: ConversationStorage, signal: WakeSignal, *, observa
                 remove_task_locator(storage, old_to_retire)
             register_task_locator(storage, signal, blocking=blocking)
             write_private_json_file_atomic_unlocked(path, record)
-            return _install(storage, path, record, blocking=blocking, obs_db_scope=obs_db_scope)
+            return _install(storage, path, record, blocking=blocking, obs_db_scope=obs_db_scope, obs_conn=conn)
 
 
 # LLM: 回执只读原子快照，不取写锁、不迁移或补安装；prepared 不算完整交付，坏账不能退化为空。
@@ -2197,36 +2170,10 @@ def _rebuild_task_index_locked(storage: ConversationStorage) -> None:
         owner_root, root_key = resolved
         for sub in ("urgent", "normal", "dedupe", "handled"):
             _kept_files().active_dir(storage.wake_queue_dir / sub)
-        mark_name = _wake_locator_mark_name(root_key)
         with _runtime_wake_write_tx(owner_root, blocking=True, durable=True) as conn:
-            conn.execute("DELETE FROM wake_locators WHERE root_key=?", (root_key,))
-            conn.execute("DELETE FROM wake_root_locators WHERE root_key=?", (root_key,))
-            conn.execute("DELETE FROM wake_meta WHERE root_key=?", (root_key,))
-            conn.executemany(
-                "INSERT INTO wake_meta(root_key, key, value) VALUES (?, ?, ?)",
-                ((root_key, "schema", "wake-task-locators.v2"), (root_key, "coverage", "unknown")),
-            )
-            with closing(_task_projection_sources(storage)) as sources, _bound_wake_root_key(root_key):
-                faults, first_error = _project_wake_sources(storage, conn, sources)
-            if faults:
-                _start_root_cursor(conn, root_key=root_key)
-            else:
-                conn.execute(
-                    "UPDATE wake_meta SET value='complete' WHERE root_key=? AND key='coverage'",
-                    (root_key,),
-                )
-            conn.execute(
-                """INSERT INTO kept_families(family, enabled, changes)
-                   VALUES (?, 1, 1)
-                   ON CONFLICT(family) DO UPDATE SET
-                       enabled = 1,
-                       changes = kept_families.changes + 1""",
-                (mark_name,),
-            )
-        cache_key = _wake_locator_cache_key(owner_root, root_key)
-        _ENABLED_WAKE_LOCATOR_ROOTS.add(cache_key)
-        _unlink_legacy_locator_files(storage, cache_key)
-        _remember_index_rebuild(storage, faults.values())
+            faults, first_error = _project_runtime_locator(storage, conn, root_key)
+            _adopt_wake_locator(storage, owner_root, root_key, blocking=True)
+            _kept_files().after_commit(owner_root, lambda: _remember_index_rebuild(storage, faults.values()), scope="user")
         if first_error is not None:
             raise first_error
         return

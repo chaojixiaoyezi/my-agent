@@ -5204,27 +5204,34 @@ def _has_unfinished_task_ledger(home, *, deadline_out=None, read=None):
 
 
 def _store_roots(owner_home: Path, *, probe_db: bool = True):
+    from .user_space.kept_file_families import _valid_wildcard_value
+
     seen: set[Path] = set()
     for pattern in _STORE_ROOT_PATTERNS:
         for found in owner_home.glob(pattern):
-            seen.add(found)
-            yield found
+            if found.is_dir() and found not in seen:
+                seen.add(found)
+                yield found
     if not probe_db:
         return
     err_cb = _DISCOVERY_DB_ERROR_HANDLER.get()
     try:
         with kept_files.readonly_probe_scope(owner_home, scope="user"):
             direct_conv = owner_home / "conversations"
-            if direct_conv not in seen and (
-                kept_files.is_family_marked(owner_home, FAMILIES["user_wake_urgent"])
-                or kept_files.is_family_marked(owner_home, FAMILIES["user_wake_normal"])
+            families = ("conv_thread", "wake_urgent", "wake_normal", "wake_handled", "wake_dedupe")
+            if direct_conv not in seen and any(
+                kept_files.is_family_marked(owner_home, FAMILIES[f"user_{family}"]) for family in families
             ):
+                kept_files.verify_directory_path(owner_home, direct_conv)
                 seen.add(direct_conv)
                 yield direct_conv
-            for fam_name in ("user_ws_wake_urgent", "user_ws_wake_normal"):
-                for ws_name in kept_files.probe_wildcard_prefixes(owner_home, fam_name):
+            for family in families:
+                for ws_name in kept_files.probe_wildcard_prefixes(owner_home, f"user_ws_{family}"):
+                    if not _valid_wildcard_value(ws_name):
+                        raise ValueError("invalid conversation workspace component")
                     ws_conv = owner_home / "workspace" / "runtime" / "workspaces" / ws_name / "conversations"
                     if ws_conv not in seen:
+                        kept_files.verify_directory_path(owner_home, ws_conv)
                         seen.add(ws_conv)
                         yield ws_conv
     except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error) as exc:
@@ -5244,8 +5251,7 @@ def existing_conversation_store_roots(owner_home: str | Path) -> tuple[Path, ...
     resolved_home = Path(owner_home)
     unique: dict[str, Path] = {}
     for store_root in _store_roots(resolved_home):
-        if not store_root.is_dir():
-            continue
+        # 实体候选已筛过目录；库内根已用同户家族键和原有路径验证确认，不要求实体叶还在。
         unique.setdefault(str(resolve_directory_cached(store_root)), store_root)
     return tuple(unique[key] for key in sorted(unique))
 

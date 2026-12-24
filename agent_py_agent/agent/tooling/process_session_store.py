@@ -202,71 +202,17 @@ class _ProcessRecordsProjection:
 _PROCESS_RECORDS_PROJECTION_FULL_READ_INTERVAL_SECONDS = 60.0
 _PROCESS_RECORDS_PROJECTION_CACHE: OrderedDict[str, _ProcessRecordsProjection] = OrderedDict()
 _PROCESS_RECORDS_PROJECTION_LOCK = threading.Lock()
-_EMPTY_PROCESS_ROOTS: OrderedDict[str, bool] = OrderedDict()
 _CachedProcessRecord = dict[str, object] | Literal["settled"]
 _ProcessFileEntries = dict[str, tuple[tuple[int, ...], _CachedProcessRecord]]
 
 
-def note_process_root_active(root: str | Path) -> None:
-    key = str(Path(root).expanduser().resolve(strict=False))
-    with _PROCESS_RECORDS_PROJECTION_LOCK:
-        _EMPTY_PROCESS_ROOTS.pop(key, None)
-
-
-def _finished_dir_has_entries(directory: Path) -> str:
-    try:
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                if not entry.name.startswith("."):
-                    return "present"
-    except FileNotFoundError:
-        return "absent"
-    except OSError:
-        return "unreadable"
-    return "absent"
-
-
-def _inspect_process_root_once(root: Path) -> str:
-    try:
-        info = root.lstat()
-    except FileNotFoundError:
-        return "empty"
-    except OSError:
-        return "active"
-    if not stat.S_ISDIR(info.st_mode):
-        return "active"
-    try:
-        with os.scandir(root) as entries:
-            for entry in entries:
-                name = entry.name
-                if name in {".process-sessions.lock", ".DS_Store"}:
-                    continue
-                if name == "finished":
-                    if _finished_dir_has_entries(root / name) != "absent":
-                        return "active"
-                    continue
-                return "active"
-    except FileNotFoundError:
-        return "empty"
-    except OSError:
-        return "active"
-    return "empty"
-
-
 def process_root_has_sessions(root: Path) -> bool:
-    key = str(root)
-    with _PROCESS_RECORDS_PROJECTION_LOCK:
-        if _EMPTY_PROCESS_ROOTS.get(key) is True:
-            _EMPTY_PROCESS_ROOTS.move_to_end(key)
-            return False
-    if _inspect_process_root_once(root) != "empty":
-        return True
-    with _PROCESS_RECORDS_PROJECTION_LOCK:
-        _EMPTY_PROCESS_ROOTS[key] = True
-        _EMPTY_PROCESS_ROOTS.move_to_end(key)
-        while len(_EMPTY_PROCESS_ROOTS) > _process_records_capacity():
-            _EMPTY_PROCESS_ROOTS.popitem(last=False)
-    return False
+    """仅在本次核对确认记录目录不存在时跳过；其他情况交给权威查询。"""
+    try:
+        root.lstat()
+    except FileNotFoundError:  # absent: 此次读取时还没有后台会话目录
+        return False
+    return True
 
 
 # LLM: 逐文件投影通常只存指纹和未结清正文；完整历史扫描暂停期间，原表暂存已核验的历史正文供续扫。
@@ -1219,14 +1165,12 @@ class ProcessSessionStore:
     # 函数用途: 获取可选有界等待的原互斥，补齐待恢复提交后开放一次短临界区。
     @contextmanager
     def transaction(self, *, wait_check: Callable[[], None] | None = None) -> Iterator[ProcessSessionTransaction]:
-        note_process_root_active(self.root)
         if wait_check is None and _PROCESS_COMPLETION_DEADLINE.get() is not None:
             wait_check = _process_completion_wait_check
         options = {"wait_check": wait_check} if wait_check is not None else {}
         seed = False
         changed = False
         with locked_private_directory(self.root, lock_name=".process-sessions.lock", **options):
-            note_process_root_active(self.root)
             before = _process_list_stamp(self.root)
             recovered = recover_process_commit(self.root)
             transaction = ProcessSessionTransaction(self.root)
