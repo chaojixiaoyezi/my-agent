@@ -93,3 +93,33 @@ def test_targeted_receipt_page_requires_a_separate_domain_proof(tmp_path, monkey
     assert type(dispatcher._reconcile_lane_step(target_ids=("first",))) is float
     assert isinstance(dispatcher._reconcile_lane_step(target_ids=("first",)), LaneIdle)
     assert [c.args for c in index.settled.call_args_list] == [("receipt", tmp_path / "input_receipts")] * 2
+
+
+def test_processing_stats_and_legacy_tail_do_not_select_the_body(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import permission_bridge, request_context
+    from agent_py_agent.tests.kept_helpers import put_kept
+
+    paths = SimpleNamespace(processing=tmp_path / "requests" / "processing")
+    path = paths.processing / "one.json"
+    payload = b'{"id":"one"}'
+    put_kept(path, payload)
+    chunks = tmp_path / "requests" / "done" / "one.chunks.jsonl"
+    put_kept(chunks, b"first\nlast\n")
+    monkeypatch.setattr(permission_bridge, "gateway_chunk_path_candidates", lambda chunk: (chunks,))
+    monkeypatch.setattr(permission_bridge, "_APPROVAL_LEGACY_CHUNK_TAIL_BYTES", 5)
+    queries = []
+    with kept_files.transaction(tmp_path) as conn:
+        conn.set_trace_callback(queries.append)
+        try:
+            observed = request_context._observe_processing_candidates(paths, None)
+            tail, info = kept_files.read_with_stat(chunks, tail_bytes=5)
+            assert permission_bridge._legacy_approval_deadline(tmp_path / "receipt", {"request_id": "one"}) is None
+        finally:
+            conn.set_trace_callback(None)
+    stamp = kept_files.stat_file(path)
+    assert observed == [(path, (0, 0, len(payload), stamp.st_mtime_ns, stamp.revision))]
+    assert (tail, info.st_size) == (b"last\n", 11)
+    selects = [q.lower() for q in queries if " from kept_files where " in q.lower()]
+    assert any("key, mtime_ns, revision, length(body)" in q for q in selects)
+    assert any("substr(body" in q for q in selects)
+    assert not any("select body," in q or "revision, body from" in q for q in selects)

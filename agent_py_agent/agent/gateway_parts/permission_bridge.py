@@ -172,12 +172,11 @@ def _legacy_approval_deadline(target: Path, receipt: Mapping[str, object]) -> fl
         content: bytes
         total_size: int
         if kept_files.active_ref(candidate) is not None:
-            kept_entry = kept_files.read_with_stat(candidate)
+            kept_entry = kept_files.read_with_stat(candidate, tail_bytes=_APPROVAL_LEGACY_CHUNK_TAIL_BYTES)
             if kept_entry is None:
                 continue
-            body, info = kept_entry
+            content, info = kept_entry
             total_size = info.st_size
-            content = body[max(0, total_size - _APPROVAL_LEGACY_CHUNK_TAIL_BYTES):]
         else:
             try:
                 snapshot = read_tail_snapshot_beneath(
