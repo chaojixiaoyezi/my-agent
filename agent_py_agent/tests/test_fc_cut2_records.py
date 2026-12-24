@@ -2,11 +2,14 @@
 
 import json
 import os
-from unittest.mock import patch
+from contextlib import nullcontext
+from pathlib import Path
+from unittest.mock import Mock, patch
 
 import pytest
 
 from agent_py_agent.agent.common.json_io import append_private_jsonl_records_unlocked
+from agent_py_agent.agent.memory_archive.storage import _read_tail_jsonl_text, _verify_record_exists
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX JSONL append uses a native positional read")
@@ -35,3 +38,30 @@ def test_jsonl_next_append_sees_external_complete_json_without_final_lf(tmp_path
     assert [json.loads(line) for line in path.read_bytes().splitlines()] == [
         {"id": 1}, {"id": 2, "title": "另一个写者"}, {"id": 3},
     ]
+
+
+def test_small_archive_reads_identical_bytes_with_one_size_or_position_call(tmp_path):
+    path = tmp_path / "archive.jsonl"
+    text = '{"event_id":"a","text":"正常归档"}\n'
+    path.write_text(text, encoding="utf-8")
+    with path.open("rb") as file:
+        observed = Mock(wraps=file)
+        with (
+            patch.object(Path, "open", return_value=nullcontext(observed)),
+            patch.object(os, "fstat", wraps=os.fstat) as stat_file,
+        ):
+            actual = _read_tail_jsonl_text(path, min_bytes=256 * 1024)
+    assert actual == text
+    assert observed.seek.call_count + observed.tell.call_count + stat_file.call_count == 1
+    assert observed.read.call_count == 1
+
+
+def test_archive_verification_reads_next_writers_full_record(tmp_path):
+    path = tmp_path / "archive.jsonl"
+    first = {"event_id": "a", "text": "先写"}
+    later = {"event_id": "b", "text": "后写", "part": [17, 23]}
+    append_private_jsonl_records_unlocked(path, [first])
+    _verify_record_exists(path, key="event_id", value="a", expected=first)
+    append_private_jsonl_records_unlocked(path, [later])
+    _verify_record_exists(path, key="event_id", value="b", expected=later)
+    _verify_record_exists(path, key="event_id", value="a", expected=first)
