@@ -44,6 +44,11 @@ def later(monkeypatch):
     return ahead
 
 
+def _a_tick_later():
+    """文件系统的时间一格是几毫秒：同一格里改两次，时间看不出来（产品靠“放稳 2 秒”躲开，这里拨了钟，就真的等一格）。"""
+    time.sleep(0.02)
+
+
 class _Reads(list):
     def __call__(self, name):
         self.append(name)
@@ -55,11 +60,13 @@ def test_an_unchanged_file_is_not_opened_again_and_every_change_is_seen(tmp_path
     path.write_bytes(b"one")
     assert settled_files.settled_bytes(path, reads) == settled_files.settled_bytes(path, reads) == b"one"
     assert len(reads) == 1
+    _a_tick_later()
     path.write_bytes(b"two")  # 原地改写，大小没变
     assert settled_files.settled_bytes(path, reads) == b"two" and len(reads) == 2
     (tmp_path / "new").write_bytes(b"six")
     os.replace(tmp_path / "new", path)  # 换了一个文件
     assert settled_files.settled_bytes(path, reads) == b"six" and len(reads) == 3
+    _a_tick_later()
     path.chmod(0o600)  # 内容没变，权限变了：由读的人重新判断
     assert settled_files.settled_bytes(path, reads) == b"six" and len(reads) == 4
     path.unlink()
@@ -109,6 +116,7 @@ def test_a_folder_is_listed_again_only_after_it_changed(tmp_path, later, monkeyp
     (folder / "a").touch()
     assert settled_files.settled_names(folder) == settled_files.settled_names(folder) == ("a", "b")
     assert len(listed) == 1
+    _a_tick_later()
     (folder / "c").touch()
     assert settled_files.settled_names(folder) == ("a", "b", "c") and len(listed) == 2
 
@@ -134,8 +142,10 @@ def test_a_grant_added_changed_or_removed_counts_at_once(tmp_path, later):
     path.write_text(json.dumps(row), encoding="utf-8")
     for _ in range(2):
         assert [grant.status for grant in temporary_grants.grants_report_for_dir(folder).grants] == ["active"]
+    _a_tick_later()
     path.write_text(json.dumps({**row, "status": "revokd"}), encoding="utf-8")
     assert [grant.status for grant in temporary_grants.grants_report_for_dir(folder).grants] == ["revokd"]
+    _a_tick_later()
     path.write_text("{", encoding="utf-8")
     broken = temporary_grants.grants_report_for_dir(folder)
     assert broken.grants == [] and len(broken.load_errors) == 1

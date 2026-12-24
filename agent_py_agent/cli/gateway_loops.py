@@ -629,6 +629,16 @@ def _maintenance_directory_stamp(path):
     return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
 
 
+_ROWS_STAMP = ("rows",)
+
+
+# 函数用途: 这个文件夹里的东西已经由库保管：旧文件夹里不会再多出什么，不用反复去看它。
+def _kept_in_rows(directory) -> bool:
+    from ..agent.user_space import kept_files
+
+    return kept_files.will_use_kept(directory / "probe.json")
+
+
 # LLM: 锁 sidecar 清扫只在独立线程跑，绝不占派发线程（60-TUI 实测整轮同步清扫让派发停了 775 秒）。枚举本身也分片：每个登记
 #   目录用 scandir 迭代器跨片续读，每片枚举的条目数（锁与非锁条目都算）和墙钟都有上限，不再一次列全目录再排序。续扫游标
 #   （目录序号、已读条数、本轮最早到龄时刻、下一轮墙钟时刻）落在 projection_state/lock_sidecar_sweep.json，重启后跳过已读条数
@@ -1420,7 +1430,8 @@ class _DispatcherMaintenanceLanes:
         try:
             directories = ((paths.terminal,) if site is _PROJECTION_SITE else
                            (paths.root / "input_receipts", paths.inbox, paths.processing, paths.terminal))
-            stamps = tuple(_maintenance_directory_stamp(path) for path in directories)
+            stamps = tuple(_ROWS_STAMP if _kept_in_rows(path) else _maintenance_directory_stamp(path)
+                           for path in directories)
             return None if None in stamps else stamps
         except (AttributeError, TypeError, ValueError):
             return None
@@ -2540,7 +2551,7 @@ class _RequestDispatcher:
 
         def maintain() -> None:
             nonlocal incomplete
-            if not self.paths.inbox.is_dir():
+            if not _kept_in_rows(self.paths.inbox) and not self.paths.inbox.is_dir():
                 return
             try:
                 incomplete = reconcile_ready_slice(

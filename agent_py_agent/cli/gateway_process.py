@@ -114,6 +114,7 @@ from ..agent.gateway_parts.request_worker import AdmissionLimits
 from ..agent.gateway_parts.restart_service import _POLL_SECONDS as _RESTART_POLL_SECONDS
 from ..agent.gateway_parts.restart_service import (
     measure_restart_startup,
+    restart_request_path,
     update_checkpoint_requested,
 )
 from ..agent.gateway_parts.restart_service import (
@@ -1359,6 +1360,26 @@ def _gateway_context_process_identity(context: GatewayRunContext) -> dict[str, o
     return identity or build_process_identity()
 
 
+# LLM: 停止和重启的请求都是往网关文件夹里放一个文件。文件夹自己的时间没变，里面就没有多出、换掉或拿走任何名字，不用再逐个去看。
+#   心跳每 2 秒换一次文件：同一个时间刻度里万一错过一次，下一次心跳就会让它重新看。请求文件还在时每一拍都看，到期、取消照旧。
+#   Windows 上的文件夹时间不可靠，每次都看。
+# 类用途: 主循环每一拍只看网关文件夹一眼，有请求文件时才去读它们。
+class _RequestFilesWatch:
+    def __init__(self, paths: GatewayPaths) -> None:
+        self._names = (paths.stop_request, restart_request_path(paths))
+        self._seen: tuple[int, int, int, int] | None = None
+        self._waiting = True
+
+    # 函数用途: 现在有没有停止或重启的请求文件。
+    def waiting(self) -> bool:
+        info = os.stat(self._names[0].parent)
+        stamp = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+        if self._waiting or stamp != self._seen or os.name == "nt":
+            self._seen = stamp
+            self._waiting = any(os.path.lexists(name) for name in self._names)
+        return self._waiting
+
+
 # LLM: Service wait accepts only a stop marker matching this exact process generation. Stale or
 # malformed files remain observable on disk but cannot terminate a freshly started Gateway.
 # A safe-restart request targeting this pid is drained here (stop requests win over restarts).
@@ -1372,6 +1393,7 @@ def _run_gateway_service_loop(context: GatewayRunContext, *, memory_tracing=None
     records, so the service thread only waits for the explicit stop record.
     """
     process_identity = _gateway_context_process_identity(context)
+    requests = _RequestFilesWatch(context.paths)
     memory_refresh_error = None
     # 这里不冻结启动对象：3.14t 只要冻结过，之后每次回收都跳过带预取的存活标记，服务期间长出来的对象（占绝大多数）改走慢路径，
     #   全停顿在 400 万对象时长一倍（1.5 s 对 0.7 s）。
@@ -1390,17 +1412,18 @@ def _run_gateway_service_loop(context: GatewayRunContext, *, memory_tracing=None
                 memory_refresh_error = error_type
             else:
                 memory_refresh_error = None
-        if context.paths.stop_request.exists():
-            payload = read_json_file(context.paths.stop_request)
-            if stop_request_targets_process(
-                payload,
-                process_identity,
-                process_started_at=context.process_started_at,
-            ):
-                return {"summary": "stop requested", "stop_request": payload}
-        restart_report = drain_for_requested_restart(context, process_identity)
-        if restart_report is not None:
-            return restart_report
+        if requests.waiting():
+            if context.paths.stop_request.exists():
+                payload = read_json_file(context.paths.stop_request)
+                if stop_request_targets_process(
+                    payload,
+                    process_identity,
+                    process_started_at=context.process_started_at,
+                ):
+                    return {"summary": "stop requested", "stop_request": payload}
+            restart_report = drain_for_requested_restart(context, process_identity)
+            if restart_report is not None:
+                return restart_report
         time.sleep(_RESTART_POLL_SECONDS)
 
 

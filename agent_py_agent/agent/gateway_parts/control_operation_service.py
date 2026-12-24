@@ -665,6 +665,8 @@ def prune_terminal_control_operations(
     if max_entries <= 0 or max_ms <= 0:
         result["budget_exhausted"] = True
         return result
+    if not os.path.lexists(paths.root / "control_operations"):
+        return result  # 还没有人发过控制命令
     # S4-5g：上一轮干净整轮证明仍成立（目录未变、还没有回执到龄）时本片无事可做，不重扫全部回执。
     proof = _control_retention_proven(paths, cutoff=now - retention_days * 86400, now=now)
     if proof is not None and not proof.recheck:
