@@ -1,5 +1,6 @@
 """普通合成记录：结构调用预算和独立写者的可见性，不按耗时判定。"""
 
+import hashlib
 import json
 import os
 from contextlib import nullcontext
@@ -8,14 +9,18 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from agent_py_agent.agent.common.json_io import append_private_jsonl_records_unlocked
-from agent_py_agent.agent.gateway_parts.gateway_history_index import GatewayHistoryIndex
+from agent_py_agent.agent.common.json_io import (
+    append_private_jsonl_records,
+    append_private_jsonl_records_unlocked,
+)
+from agent_py_agent.agent.gateway_parts.gateway_history_index import GatewayHistoryIndex, _Append
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.local_storage.store import LocalStore
 from agent_py_agent.agent.memory_archive.storage import _read_tail_jsonl_text, _verify_record_exists
 from agent_py_agent.agent.observability import task_call_retention as pack
 from agent_py_agent.agent.observability.task_call_inspector import TaskCallInspector
 from agent_py_agent.agent.observability.telemetry_ledger import _lock
+from agent_py_agent.agent.runtime_db.recovery_guard import sqlite_wakeup
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX JSONL append uses a native positional read")
@@ -37,10 +42,12 @@ def test_clean_jsonl_append_checks_tail_in_one_file_call(tmp_path):
 
 def test_jsonl_next_append_sees_external_complete_json_without_final_lf(tmp_path):
     path = tmp_path / "records.jsonl"
-    append_private_jsonl_records_unlocked(path, [{"id": 1}])
+    with sqlite_wakeup():
+        append_private_jsonl_records(path, [{"id": 1}])
     with path.open("ab") as other:
         other.write('{"title":"另一个写者","id":2}'.encode())
-    append_private_jsonl_records_unlocked(path, [{"id": 3}])
+    with sqlite_wakeup():
+        append_private_jsonl_records(path, [{"id": 3}])
     assert [json.loads(line) for line in path.read_bytes().splitlines()] == [
         {"id": 1}, {"id": 2, "title": "另一个写者"}, {"id": 3},
     ]
@@ -66,11 +73,14 @@ def test_archive_verification_reads_next_writers_full_record(tmp_path):
     path = tmp_path / "archive.jsonl"
     first = {"event_id": "a", "text": "先写"}
     later = {"event_id": "b", "text": "后写", "part": [17, 23]}
-    append_private_jsonl_records_unlocked(path, [first])
-    _verify_record_exists(path, key="event_id", value="a", expected=first)
-    append_private_jsonl_records_unlocked(path, [later])
-    _verify_record_exists(path, key="event_id", value="b", expected=later)
-    _verify_record_exists(path, key="event_id", value="a", expected=first)
+    with sqlite_wakeup():
+        append_private_jsonl_records(path, [first])
+        _verify_record_exists(path, key="event_id", value="a", expected=first)
+    with sqlite_wakeup():
+        append_private_jsonl_records(path, [later])
+    with sqlite_wakeup():
+        _verify_record_exists(path, key="event_id", value="b", expected=later)
+        _verify_record_exists(path, key="event_id", value="a", expected=first)
 
 
 def test_gateway_compat_offset_queries_file_size_once(tmp_path):
@@ -89,26 +99,26 @@ def test_gateway_compat_offset_queries_file_size_once(tmp_path):
 def test_gateway_export_keeps_another_writers_committed_line(tmp_path):
     paths = gateway_paths_from_root(tmp_path)
     prefix = b'{"id":"first"}\n'
-    other = b'{"id":"another-writer"}\n'
+    other = {"id": "another-writer"}
     paths.history.write_bytes(prefix)
     index = GatewayHistoryIndex(paths)
-    body = '{"id":"our-turn"}'
-    with index.connection() as conn:
+    payload = {"id": "our-turn"}
+    body = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    encoded = body.encode()
+    entry = _Append("our-turn", payload, body, len(encoded) + 1, hashlib.sha256(encoded).hexdigest())
+    with sqlite_wakeup(), index.connection() as conn:
         index._set_meta(conn, "compat", 1)
-        name, offset, mode = index._export_location(conn, None, len(body) + 1, {})
-        conn.execute(
-            "INSERT INTO history(request_id,body,digest,origin,export_pending,export_path,"
-            "export_offset,export_mode) VALUES (?,?,?,?,1,?,?,?)",
-            ("our-turn", body, "test-digest", "test", name, offset, mode),
-        )
-        row = conn.execute("SELECT * FROM history WHERE request_id='our-turn'").fetchone()
-        with paths.history.open("ab") as independent:
-            independent.write(other)
+        name, offset, mode = index._export_location(conn, None, entry.size, {})
+        index._stage_export(conn, entry, None, name, offset, mode)
+    with sqlite_wakeup():
+        append_private_jsonl_records(paths.history, [other])
+    with sqlite_wakeup(), index.connection() as conn:
+        row = index._history_row(conn, "our-turn")
         index._flush_export(conn, row)
         saved = conn.execute("SELECT export_path,export_pending FROM history WHERE request_id='our-turn'").fetchone()
         assert saved["export_pending"] == 0
         assert (paths.root / saved["export_path"]).read_text() == body + "\n"
-    assert paths.history.read_bytes() == prefix + other
+    assert paths.history.read_bytes() == prefix + (json.dumps(other) + "\n").encode()
 
 
 def test_packed_append_prepares_version_and_anchor_with_one_index_read(tmp_path):
@@ -136,10 +146,13 @@ def test_packed_append_prepares_version_and_anchor_with_one_index_read(tmp_path)
 def test_packed_next_writer_adds_to_the_current_round_head(tmp_path):
     first = TaskCallInspector(tmp_path, owner_id="local/main")
     other = TaskCallInspector(tmp_path, owner_id="local/main")
-    first.upsert_task_call({"task_id": "shared"})
-    first.append_round("shared", {"round_id": "one"}, include_rounds=False)
-    other.append_round("shared", {"round_id": "two"}, include_rounds=False)
-    first.append_round("shared", {"round_id": "three"}, include_rounds=False)
+    with sqlite_wakeup():
+        first.upsert_task_call({"task_id": "shared"})
+        first.append_round("shared", {"round_id": "one"}, include_rounds=False)
+    with sqlite_wakeup():
+        other.append_round("shared", {"round_id": "two"}, include_rounds=False)
+    with sqlite_wakeup():
+        first.append_round("shared", {"round_id": "three"}, include_rounds=False)
     assert [r["round_id"] for r in other.get_task_call("shared")["rounds"]] == ["one", "two", "three"]
 
 
@@ -175,7 +188,7 @@ def test_local_event_transactions_preserve_independent_writer_order(tmp_path):
     first = LocalStore(tmp_path / "local.db", enable_fts=False)
     second = LocalStore(tmp_path / "local.db", enable_fts=False)
     for store, name in ((first, "first"), (second, "second"), (first, "third")):
-        with store._connection() as conn:
+        with sqlite_wakeup(), store._connection() as conn:
             store._record_event(conn, "record_note", name, {"source": name})
             conn.commit()
     with first._connection() as conn:
