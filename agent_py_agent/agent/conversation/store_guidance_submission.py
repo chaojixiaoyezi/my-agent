@@ -86,7 +86,7 @@ class GuidanceSubmissions:
             "status": "submitted",
             "committed_at": submitted_at,
         }
-        with self.ledger.turn_guard(turn_id):
+        with self.ledger.turn_guard(turn_id), self.ledger.batch_receipt_guard(items):
             if accepting is not None and not accepting():
                 return ()
             batch_path = self.storage.guidance_submission_batch_path(turn_id, call_id)
@@ -120,13 +120,13 @@ class GuidanceSubmissions:
                 if batch_ref is not None:
                     with kept.transaction(batch_ref.root, scope="user", durable=True):
                         write_json_file_atomic(batch_path, batch)
-                        self.apply_locked(batch)
+                        self._apply_guarded(batch)
                     note_storage_guidance_mutation(self.storage)
                 else:
                     write_json_file_atomic(batch_path, batch)
-                    self.apply_locked(batch)
+                    self._apply_guarded(batch)
             if report.payload:
-                self.apply_locked(batch)
+                self._apply_guarded(batch)
             if commit is not None and not commit():
                 # 本次物理调用确定未获发送资格。在释放邮箱锁前退回原批次，避免重试看到旧提交。
                 self._reject_locked(batch_path, batch)
@@ -164,7 +164,8 @@ class GuidanceSubmissions:
                     or str(batch.get("provider_call_id") or "") != call_id
                 ):
                     raise DataCorruptionError("guidance retry submission batch mismatch")
-                self._reject_locked(batch_path, batch)
+                with self.ledger.batch_receipt_guard(batch["items"]):
+                    self._reject_locked(batch_path, batch)
             for entry in entries:
                 metadata = entry.metadata if isinstance(entry.metadata, dict) else {}
                 dedupe_key = str(metadata.get("dedupe_key") or "").strip()
@@ -215,14 +216,14 @@ class GuidanceSubmissions:
                     batch["status"] = "rejected"
                     batch["rejected_at"] = time.time()
                     write_json_file_atomic(batch_path, batch)
-                self.apply_locked(batch)
+                self._apply_guarded(batch)
             note_storage_guidance_mutation(self.storage)
             return
         if str(batch.get("status") or "") == "submitted":
             batch["status"] = "rejected"
             batch["rejected_at"] = time.time()
             write_json_file_atomic(batch_path, batch)
-        self.apply_locked(batch)
+        self._apply_guarded(batch)
 
     # LLM: 新提交严格校验原预留；恢复旧 rejected 批次时，已释放/换尝试的同一回执不再归它所有，不能据此回退状态。
     # 函数用途: 校验模型提交整批身份，区分新提交与已被合法后继取代的旧拒绝投影。
@@ -266,6 +267,10 @@ class GuidanceSubmissions:
     # LLM: 原提交批次可修复回执；已拒绝批次只拥有原 attempt，不能覆盖释放后的 pending 或后来 attempt/submission。
     # 函数用途: 幂等修复仍属于该批次的回执，旧失败记录保留但不反复阻挡新一轮消费。
     def apply_locked(self, batch: dict[str, Any]) -> None:
+        with self.ledger.batch_receipt_guard(batch["items"]):
+            self._apply_guarded(batch)
+
+    def _apply_guarded(self, batch: dict[str, Any]) -> None:
         self._validate_locked(batch, allow_projected=True)
         call_id = str(batch.get("provider_call_id") or "").strip()
         batch_status = str(batch.get("status") or "")
@@ -275,38 +280,37 @@ class GuidanceSubmissions:
             if not key:
                 continue
             receipt_path = self.storage.guidance_dedupe_path(key)
-            with self.ledger.receipt_guard(receipt_path):
-                receipt = self.ledger.read_receipt(receipt_path)
-                if receipt.status in {"consumed", "rejected"}:
+            receipt = self.ledger.read_receipt(receipt_path)
+            if receipt.status in {"consumed", "rejected"}:
+                continue
+            if batch_status == "rejected" and receipt.attempt_id != batch["attempt_id"]:
+                continue
+            if batch_status == "submitted":
+                if receipt.status == "submitted" and receipt.submission_id != call_id:
                     continue
-                if batch_status == "rejected" and receipt.attempt_id != batch["attempt_id"]:
+                if receipt.status not in {"reserved", "submitted"}:
+                    raise DataCorruptionError("guidance submission projection state is invalid")
+                updated = replace(
+                    receipt,
+                    status="submitted",
+                    submission_id=call_id,
+                    submitted_at=submitted_at,
+                    updated_at=submitted_at,
+                )
+            else:
+                if receipt.status == "submitted" and receipt.submission_id != call_id:
                     continue
-                if batch_status == "submitted":
-                    if receipt.status == "submitted" and receipt.submission_id != call_id:
-                        continue
-                    if receipt.status not in {"reserved", "submitted"}:
-                        raise DataCorruptionError("guidance submission projection state is invalid")
-                    updated = replace(
-                        receipt,
-                        status="submitted",
-                        submission_id=call_id,
-                        submitted_at=submitted_at,
-                        updated_at=submitted_at,
-                    )
-                else:
-                    if receipt.status == "submitted" and receipt.submission_id != call_id:
-                        continue
-                    if receipt.status == "reserved" and receipt.submission_id not in {"", call_id}:
-                        continue
-                    updated = replace(
-                        receipt,
-                        status="reserved",
-                        submission_id="",
-                        submitted_at=0.0,
-                        updated_at=float(batch.get("rejected_at") or time.time()),
-                    )
-                if updated != receipt:
-                    self.ledger.write_receipt(receipt_path, updated.to_dict(), writer=write_json_file_atomic)
+                if receipt.status == "reserved" and receipt.submission_id not in {"", call_id}:
+                    continue
+                updated = replace(
+                    receipt,
+                    status="reserved",
+                    submission_id="",
+                    submitted_at=0.0,
+                    updated_at=float(batch.get("rejected_at") or time.time()),
+                )
+            if updated != receipt:
+                self.ledger.write_receipt(receipt_path, updated.to_dict(), writer=write_json_file_atomic)
 
     # LLM: GuidanceSubmissions：调用方持回合锁；按原提交次序修批次后才能解释回执，坏批次计数且不影响其它回合。
     # 函数用途: 修复精确回合的模型提交批次投影，并返回发现的损坏批次数。

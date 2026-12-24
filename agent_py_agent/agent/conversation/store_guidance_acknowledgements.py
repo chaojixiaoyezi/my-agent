@@ -101,48 +101,49 @@ class GuidanceAcknowledgements:
                 ):
                     raise DataCorruptionError("guidance provider ack has no submitted batch")
                 self.submissions.apply_locked(submission)
-            batch_path = self.storage.guidance_ack_batch_path(turn_id, guidance_ids)
-            report = read_json_file_report(batch_path, context="conversation.guidance_ack_batch.read")
-            if report.load_error is not None:
-                raise DataCorruptionError("conversation guidance ack batch is unreadable")
-            if report.payload:
-                stable_existing = {
-                    key: report.payload.get(key)
-                    for key in (
-                        "schema_version",
-                        "expected_turn_id",
-                        "items",
-                        "provider_call_id",
-                    )
-                }
-                stable_batch = {key: batch.get(key) for key in stable_existing}
-                if stable_existing != stable_batch:
-                    raise DataCorruptionError("conversation guidance ack batch conflicts")
-                batch = dict(report.payload)
-                committed_at = float(batch.get("committed_at") or committed_at)
-                self._apply_locked(batch)
-                self.ledger.mark_delivered(guidance_ids, now=committed_at)
-            else:
-                self._validate_locked(batch)
-                kept = _kept_files()
-                batch_ref = kept.active_ref(batch_path)
-                if batch_ref is not None:
-                    entries_to_project: list[GuidanceEntry] = []
-                    self._tx_local.project_out = entries_to_project
-                    try:
-                        with kept.transaction(batch_ref.root, scope="user", durable=True):
-                            write_json_file_atomic(batch_path, batch)
-                            self._apply_locked(batch)
-                            self.ledger.mark_delivered(guidance_ids, now=committed_at)
-                    finally:
-                        self._tx_local.project_out = None
-                    note_storage_guidance_mutation(self.storage)
-                    for entry in entries_to_project:
-                        self.project_transcript(entry)
-                    return guidance_ids
-                write_json_file_atomic(batch_path, batch)
-                self._apply_locked(batch)
-                self.ledger.mark_delivered(guidance_ids, now=committed_at)
+            with self.ledger.batch_receipt_guard(items):
+                batch_path = self.storage.guidance_ack_batch_path(turn_id, guidance_ids)
+                report = read_json_file_report(batch_path, context="conversation.guidance_ack_batch.read")
+                if report.load_error is not None:
+                    raise DataCorruptionError("conversation guidance ack batch is unreadable")
+                if report.payload:
+                    stable_existing = {
+                        key: report.payload.get(key)
+                        for key in (
+                            "schema_version",
+                            "expected_turn_id",
+                            "items",
+                            "provider_call_id",
+                        )
+                    }
+                    stable_batch = {key: batch.get(key) for key in stable_existing}
+                    if stable_existing != stable_batch:
+                        raise DataCorruptionError("conversation guidance ack batch conflicts")
+                    batch = dict(report.payload)
+                    committed_at = float(batch.get("committed_at") or committed_at)
+                    self._apply_locked(batch)
+                    self.ledger.mark_delivered(guidance_ids, now=committed_at)
+                else:
+                    self._validate_locked(batch)
+                    kept = _kept_files()
+                    batch_ref = kept.active_ref(batch_path)
+                    if batch_ref is not None:
+                        entries_to_project: list[GuidanceEntry] = []
+                        self._tx_local.project_out = entries_to_project
+                        try:
+                            with kept.transaction(batch_ref.root, scope="user", durable=True):
+                                write_json_file_atomic(batch_path, batch)
+                                self._apply_locked(batch)
+                                self.ledger.mark_delivered(guidance_ids, now=committed_at)
+                        finally:
+                            self._tx_local.project_out = None
+                        note_storage_guidance_mutation(self.storage)
+                        for entry in entries_to_project:
+                            kept.after_commit(batch_ref.root, lambda e=entry: self.project_transcript(e), scope="user")
+                        return guidance_ids
+                    write_json_file_atomic(batch_path, batch)
+                    self._apply_locked(batch)
+                    self.ledger.mark_delivered(guidance_ids, now=committed_at)
         return guidance_ids
 
     # LLM: GuidanceAcknowledgements：调用方持回合锁；逐条核对消息、幂等键和已提交状态，禁止提交一份不可修复的确认批次。
@@ -186,20 +187,19 @@ class GuidanceAcknowledgements:
             if not key:
                 continue
             receipt_path = self.storage.guidance_dedupe_path(key)
-            with self.ledger.receipt_guard(receipt_path):
-                receipt = self.ledger.read_receipt(receipt_path)
-                from .guidance_reply_obligations import register
+            receipt = self.ledger.read_receipt(receipt_path)
+            from .guidance_reply_obligations import register
 
-                # ACK 批次已原子提交；先发表欠账，再补消费投影，崩溃重放不丢义务。
-                register(self.storage, (receipt.entry,), task_id=str(batch.get("consuming_task_id") or ""),
-                         delivered=receipt.reply_delivered)
-                if receipt.status != "consumed":
-                    receipt = replace(receipt, status="consumed", updated_at=time.time())
-                    self.ledger.write_receipt(receipt_path, receipt.to_dict(), writer=write_json_file_atomic)
-                if project_out is not None:
-                    project_out.append(receipt.entry)
-                else:
-                    self.project_transcript(receipt.entry)
+            # ACK 批次已原子提交；先发表欠账，再补消费投影，崩溃重放不丢义务。
+            register(self.storage, (receipt.entry,), task_id=str(batch.get("consuming_task_id") or ""),
+                     delivered=receipt.reply_delivered)
+            if receipt.status != "consumed":
+                receipt = replace(receipt, status="consumed", updated_at=time.time())
+                self.ledger.write_receipt(receipt_path, receipt.to_dict(), writer=write_json_file_atomic)
+            if project_out is not None:
+                project_out.append(receipt.entry)
+            else:
+                self.project_transcript(receipt.entry)
 
     # LLM: GuidanceAcknowledgements：只由已消费回执投影消息；沿 guidance ID 幂等追加原 transcript，失败返回 False 保留恢复路径。
     # LLM: 只投影原已校验媒体小引用，不在 transcript 存图片字节或引入第二份消费账本。
@@ -272,7 +272,8 @@ class GuidanceAcknowledgements:
                     or str(payload.get("expected_turn_id") or "") != turn_id
                 ):
                     raise DataCorruptionError("conversation guidance ack batch is invalid")
-                self._apply_locked(payload)
+                with self.ledger.batch_receipt_guard(payload["items"]):
+                    self._apply_locked(payload)
                 self.ledger.mark_delivered(
                     tuple(
                         str(item.get("guidance_id") or "")

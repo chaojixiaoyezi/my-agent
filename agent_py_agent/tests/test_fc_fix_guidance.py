@@ -130,3 +130,33 @@ def test_recent_budget_excludes_sentinel_and_older_corruption(tmp_path, monkeypa
             assert len(returned) == 1
         finally:
             kept_files.close_connections(owner, scope="user")
+
+def test_submission_and_ack_take_sorted_receipts_before_write_transaction(tmp_path, monkeypatch):
+    owner = tmp_path / "home/owners/local/alice"
+    with kept_files.writable_process_scope():
+        try:
+            guidance = ConversationStore(owner / "conversations").guidance
+            entries = [guidance.append_once({"target_type": "thread", "target_id": "t", "message": key,
+                        "metadata": {"expected_turn_id": "turn"}}, dedupe_key=key) for key in ("z", "a")]
+            for entry in entries:
+                assert guidance.claim_for_turn(entry, expected_turn_id="turn", attempt_id="try")
+            entered = []
+            guard = guidance.ledger.receipt_guard
+
+            @contextmanager
+            def observed(path):
+                assert kept_files.open_transaction(kept_files.db_path_for_root(owner, "user")) is None
+                entered.append(path)
+                with guard(path):
+                    yield
+
+            monkeypatch.setattr(guidance.ledger, "receipt_guard", observed)
+            ids = tuple(event.guidance_id for event in entries)
+            expected = sorted(guidance.storage.guidance_dedupe_path(key) for key in ("a", "z"))
+            assert guidance.submissions.mark_submitted("turn", entries, attempt_id="try", provider_call_id="call") == ids
+            assert entered == expected
+            entered.clear()
+            assert guidance.acknowledgements.consume_submitted("turn", entries, provider_call_id="call") == ids
+            assert entered == expected * 2
+        finally:
+            kept_files.close_connections(owner, scope="user")

@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from ..common.json_io import check_io_deadline, write_private_text_file_atomic_unlocked
@@ -315,8 +315,22 @@ class GuidanceLedger:
     def ensure_queue_entry(self, entry: GuidanceEntry, *, blocking: bool = True, deadline: float | None = None) -> None:
         self._pending.ensure_queue_entry(entry, blocking=blocking, deadline=deadline)
 
+    @contextmanager
+    def batch_receipt_guard(self, items):
+        paths = set()
+        for item in items:
+            if not isinstance(item, dict):
+                raise DataCorruptionError("conversation guidance batch item is invalid")
+            key = str(item.get("dedupe_key") or "").strip()
+            if key:
+                paths.add(self.storage.guidance_dedupe_path(key))
+        with ExitStack() as stack:
+            for path in sorted(paths):
+                stack.enter_context(self.receipt_guard(path))
+            yield
+
     def validate_batch_receipts(self, items, *, label: str, validate) -> None:
-        # 逐条在原回执锁内核验，任何错误均先释放锁再退出批次。
+        # 调用方已按路径顺序持有整批回执锁。
         seen_ids: set[str] = set()
         seen_keys: set[str] = set()
         for item in items:
@@ -333,14 +347,13 @@ class GuidanceLedger:
                 raise DataCorruptionError(f"conversation guidance {label} receipt key conflicts")
             seen_keys.add(dedupe_key)
             receipt_path = self.storage.guidance_dedupe_path(dedupe_key)
-            with self.receipt_guard(receipt_path):
-                receipt = self.read_receipt(receipt_path)
-                metadata = (
-                    receipt.entry.metadata
-                    if receipt is not None and isinstance(receipt.entry.metadata, dict)
-                    else {}
-                )
-                validate(guidance_id, receipt, metadata)
+            receipt = self.read_receipt(receipt_path)
+            metadata = (
+                receipt.entry.metadata
+                if receipt is not None and isinstance(receipt.entry.metadata, dict)
+                else {}
+            )
+            validate(guidance_id, receipt, metadata)
 
     # LLM: GuidanceLedger：原子更新原送达索引；这是内部无幂等消息的退休事实，不能替代幂等回执的消费确认。
     # 函数用途: 原子更新非幂等内部消息的送达投影，并供确认批次修复使用。
