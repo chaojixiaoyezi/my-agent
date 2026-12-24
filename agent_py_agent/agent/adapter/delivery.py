@@ -451,6 +451,24 @@ class PendingGatewayReply:
         return str(card_id) if card_id and card_id != self.message_id else ""
 
 
+@dataclass(frozen=True)
+class _UnreadablePending:
+    reason: str
+
+
+def _pending_from_bytes(raw: bytes, stem: str) -> PendingGatewayReply | _UnreadablePending:
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            return _UnreadablePending("expected_object")
+        record = PendingGatewayReply.from_dict(data)
+        if stem != _record_key(record.stable_id):
+            return _UnreadablePending("canonical_key_mismatch")
+        return record
+    except (ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
+        return _UnreadablePending(type(exc).__name__)
+
+
 # LLM: Input/control receipt polling and placeholder cleanup form one post-submit reconciliation
 # capability; bundling them keeps worker construction small without creating a second execution path.
 # 类用途: 组合输入回执、控制回执和占位清理回调，未配置的能力保持显式 None。
@@ -934,15 +952,12 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
         return page, tuple(rows[-1][1:]) if len(rows) == limit else None
 
     def _decode_pending_bytes(self, raw: bytes, stem: str, path: Path) -> PendingGatewayReply | None:
-        try:
-            record = PendingGatewayReply.from_dict(json.loads(raw.decode("utf-8")))
-            if stem != _record_key(record.stable_id):
-                raise ValueError('reply pending canonical key mismatch')
-            return record
-        except (ValueError, TypeError, KeyError, UnicodeDecodeError, OverflowError, RecursionError) as exc:  # keep: corrupt pending payload logs anonymized ref and returns None without crashing scan
-            _LOGGER.error("pending channel reply record unreadable record_ref=%s error_type=%s",
-                hashlib.sha256(str(path).encode()).hexdigest()[:12], type(exc).__name__)
+        record = _pending_from_bytes(raw, stem)
+        if isinstance(record, _UnreadablePending):
+            _LOGGER.error("pending channel reply record unreadable record_ref=%s reason=%s",
+                hashlib.sha256(str(path).encode()).hexdigest()[:12], record.reason)
             return None
+        return record
 
     def _read_pending(self, path: Path, *, include_sent: bool = False) -> PendingGatewayReply | None:
         from ..user_space import kept_files
@@ -952,13 +967,11 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                 raw = kept_files.read(path)
             else:
                 raw = path.read_bytes()
-            record = PendingGatewayReply.from_dict(json.loads(raw.decode("utf-8")))
-            if path.stem != _record_key(record.stable_id):
-                raise ValueError('reply pending canonical key mismatch')
-            return None if not include_sent and self.was_sent(record.stable_id) else record
-        except FileNotFoundError:
+            record = self._decode_pending_bytes(raw, path.stem, path)
+            return None if record is not None and not include_sent and self.was_sent(record.stable_id) else record
+        except FileNotFoundError:  # absent: this pending key has no stored row
             return None
-        except Exception as exc:
+        except (OSError, sqlite3.Error) as exc:  # keep: unreadable storage is logged; the original stays untouched
             errno_part = f" errno={exc.errno}" if isinstance(exc, OSError) and exc.errno is not None else ""
             _LOGGER.error("pending channel reply record unreadable record_ref=%s error_type=%s%s",
                 hashlib.sha256(str(path).encode()).hexdigest()[:12], type(exc).__name__, errno_part)
@@ -2981,6 +2994,8 @@ def _settle_kept_delivery_pending_in_tx(
     *,
     update_sync_token: bool = True,
 ) -> None:
+    if update_sync_token:
+        conn.execute("DELETE FROM ch_delivery_meta WHERE key = ?", ("unreadable_pending:" + stem,))
     if record is None:
         conn.execute("DELETE FROM ch_delivery_pending WHERE key = ?", (stem,))
     else:
@@ -3053,6 +3068,7 @@ def _ensure_kept_delivery_tables(
                 for r in conn.execute("SELECT key FROM kept_files WHERE family = ?", (sent_fam.name,)).fetchall()
             }
             conn.execute("DELETE FROM ch_delivery_pending")
+            conn.execute("DELETE FROM ch_delivery_meta WHERE key GLOB 'unreadable_pending:*'")
             stale_pending_keys: list[str] = []
             for key, body in conn.execute(
                 "SELECT key, body FROM kept_files WHERE family = ? ORDER BY key",
@@ -3060,11 +3076,10 @@ def _ensure_kept_delivery_tables(
             ).fetchall():
                 kstr = str(key)
                 stem = kstr[:-5] if kstr.endswith(".json") else kstr
-                try:
-                    rec = PendingGatewayReply.from_dict(json.loads(bytes(body).decode("utf-8")))
-                    if stem != _record_key(rec.stable_id):
-                        continue
-                except (ValueError, TypeError, UnicodeDecodeError):  # keep: malformed pending row stays untouched in kept_files without projection
+                rec = _pending_from_bytes(bytes(body), stem)
+                if isinstance(rec, _UnreadablePending):
+                    conn.execute("INSERT OR REPLACE INTO ch_delivery_meta VALUES (?, ?)",
+                                 ("unreadable_pending:" + stem, rec.reason))
                     continue
                 if rec.watch_kind != _INTERRUPTED_CLEANUP and kstr in sent_keys:
                     stale_pending_keys.append(kstr)
