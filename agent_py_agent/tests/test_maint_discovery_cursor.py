@@ -82,6 +82,8 @@ def _seed_store(
             )
             fresh_ids.append(rec.id)
         with store._connection() as conn:
+            from agent_py_agent.agent.local_storage.body_chunks import row_revision
+
             if expired_ids:
                 placeholders = ",".join("?" for _ in expired_ids)
                 conn.execute(
@@ -94,6 +96,24 @@ def _seed_store(
                     f"UPDATE records SET created_at = ?, updated_at = ? WHERE id IN ({placeholders})",
                     (_RECENT_TS, _RECENT_TS, *fresh_ids),
                 )
+            all_ids = [*expired_ids, *fresh_ids]
+            if all_ids:
+                placeholders = ",".join("?" for _ in all_ids)
+                rows = conn.execute(
+                    f"SELECT id, content_path, content_hash, created_at, updated_at "
+                    f"FROM records WHERE id IN ({placeholders})",
+                    all_ids,
+                ).fetchall()
+                for row in rows:
+                    rev = row_revision(row)
+                    conn.execute(
+                        "UPDATE ls_body_revision SET revision = ? WHERE record_id = ?",
+                        (rev, row["id"]),
+                    )
+                    conn.execute(
+                        "UPDATE ls_body SET revision = ? WHERE record_id = ?",
+                        (rev, row["id"]),
+                    )
             conn.execute(
                 "UPDATE events SET created_at = ? WHERE event_type != 'maint_test'",
                 (_RECENT_TS,),

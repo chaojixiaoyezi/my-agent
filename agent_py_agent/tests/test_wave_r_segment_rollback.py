@@ -143,6 +143,8 @@ def _compact_archive(compact):
 
 
 def _gateway_archive(gateway, request_id, identity):
+    from agent_py_agent.agent.user_space import kept_files
+
     paths = gateway_paths_from_root(gateway)
     submitted = {
         "id": request_id, "kind": "ask", "user_id": identity.owner_id,
@@ -154,21 +156,22 @@ def _gateway_archive(gateway, request_id, identity):
     canonical = paths.terminal / filename
     projected = recovery.gateway_terminal_projection_folder(paths, response) / filename
     response_path = paths.responses / filename
-    write_json_file_atomic(canonical, terminal)
-    write_json_file_atomic(projected, terminal)
-    write_json_file_atomic(response_path, response)
-    recovery.mark_gateway_terminal_projection_complete(paths, request_id, response)
-    originals = {path: kept_bytes(path) for path in (canonical, response_path)}
-    for stamp in (_NOW, _NOW + _GRACE):
-        for _ in range(32):
-            receipt = runtime_file_retention.compact_legacy_gateway_terminal_slice(
-                paths, now=stamp, max_ms=500, unlink_grace_seconds=_GRACE,
-            )
-            assert not receipt["errors"], receipt
-            if receipt["complete"]:
-                break
-        else:
-            pytest.fail(f"Gateway 封段游标未完成：{receipt}")
+    with kept_files.writable_process_scope(False):
+        write_json_file_atomic(canonical, terminal)
+        write_json_file_atomic(projected, terminal)
+        write_json_file_atomic(response_path, response)
+        recovery.mark_gateway_terminal_projection_complete(paths, request_id, response)
+        originals = {path: kept_bytes(path) for path in (canonical, response_path)}
+        for stamp in (_NOW, _NOW + _GRACE):
+            for _ in range(32):
+                receipt = runtime_file_retention.compact_legacy_gateway_terminal_slice(
+                    paths, now=stamp, max_ms=500, unlink_grace_seconds=_GRACE,
+                )
+                assert not receipt["errors"], receipt
+                if receipt["complete"]:
+                    break
+            else:
+                pytest.fail(f"Gateway 封段游标未完成：{receipt}")
     assert all(not path.exists() for path in originals)
     discard_budgeted_writer(ready_index_database(paths.inbox))
     discard_budgeted_writer(RecoveryPendingIndex(paths.root).path)
@@ -272,7 +275,7 @@ def test_gateway_rollback_refuses_incorrect_indexed_digest(tmp_path, capsys):
     paths = gateway_paths_from_root(gateway)
     with runtime_file_retention._segment_index(paths, write=True) as index, index:
         changed = index.execute(
-            "UPDATE files SET sha256 = ? WHERE directory = ? AND name = ?",
+            "UPDATE gw_seg_files SET sha256 = ? WHERE directory = ? AND name = ?",
             ("0" * 64, "requests/terminal", f"{request_id}.json"),
         )
         assert changed.rowcount == 1
@@ -283,7 +286,7 @@ def test_gateway_rollback_refuses_incorrect_indexed_digest(tmp_path, capsys):
     assert pack["restored"] + pack["unchanged"] == pack["indexed"]
     assert pack["invalid"] == pack["conflicts"] == 0
     assert pack["reason"] == "gateway_terminal_loose_digest_mismatch"
-    assert all(kept_bytes(path) == raw for path, raw in originals.items())
+    assert all(path.read_bytes() == raw for path, raw in originals.items())
 
 
 def test_every_cold_segment_slice_is_registered_for_1203_rollback():

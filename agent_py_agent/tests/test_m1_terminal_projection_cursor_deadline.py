@@ -15,7 +15,14 @@ from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensu
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
 from agent_py_agent.agent.io.readonly_sqlite import ProjectionReadUnavailableError
 from agent_py_agent.agent.runtime_db.recovery_guard import runtime_db_generation_guard
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.kept_helpers import kept_bytes
+
+
+def _cursor_payload(paths, cursor):
+    if kept_files.is_enabled(paths.root, scope="gateway"):
+        return dict(recovery._KEPT_TERMINAL_CURSORS.get(cursor, {}))
+    return io.read_json_snapshot(cursor).payload
 
 
 def _existing_generation(index):
@@ -117,6 +124,11 @@ def test_unbounded_reads_retain_generation_contract(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("owner", ["local/main", "providers/feishu/users/fixture"])
 def test_cursor_timeout_keeps_successor_and_one_reply_across_restart(tmp_path, monkeypatch, owner):
+    with kept_files.writable_process_scope(False):
+        _run_cursor_timeout_keeps_successor_and_one_reply_across_restart(tmp_path, monkeypatch, owner)
+
+
+def _run_cursor_timeout_keeps_successor_and_one_reply_across_restart(tmp_path, monkeypatch, owner):
     paths = gateway_paths_from_root(tmp_path / owner / "gateway")
     ensure_gateway_folders(paths)
     channel = "local" if owner == "local/main" else "feishu"
@@ -161,7 +173,7 @@ def test_cursor_timeout_keeps_successor_and_one_reply_across_restart(tmp_path, m
         ) == (0, [])
     assert waits == [[0.015625]]
     assert page["budget_exhausted"] and page["scan_pending"] and not page["cursor_contended"]
-    saved = io.read_json_snapshot(cursor).payload
+    saved = _cursor_payload(paths, cursor)
     assert saved["last_name"] == "a-first.json" and not saved["caught_up"] and saved["settlement_pending"]
     assert index.page("terminal") == (second,)
 
@@ -175,7 +187,7 @@ def test_cursor_timeout_keeps_successor_and_one_reply_across_restart(tmp_path, m
         assert resume["selected"] == expected_rows and resume["scan_pending"]
         assert RecoveryPendingIndex(paths.root).page("terminal") == ()
         # 全扫首块含目录项，下一次原生空读才是 EOF。仅清空待核行不能宣告追平。
-        scanning = io.read_json_snapshot(cursor).payload
+        scanning = _cursor_payload(paths, cursor)
         assert not scanning["caught_up"] and scanning["settlement_pending"]
         if expected_rows:
             assert scanning["last_name"] == "b-next.json"
@@ -184,7 +196,7 @@ def test_cursor_timeout_keeps_successor_and_one_reply_across_restart(tmp_path, m
             paths, agent=None, limit=1, slice_ms=125, page_report=eof,
         ) == (0, [])
         assert eof["selected"] == 0 and not eof["scan_pending"]
-        complete = io.read_json_snapshot(cursor).payload
+        complete = _cursor_payload(paths, cursor)
         assert complete["caught_up"] and not complete["settlement_pending"]
     assert [json.loads(line)["id"] for line in paths.history.read_bytes().splitlines()] == list(keys)
     assert not list(paths.inbox.glob("*.json")) and not list(paths.processing.glob("*.json"))

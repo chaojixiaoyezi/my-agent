@@ -1851,7 +1851,8 @@ def _kept_terminal_marker_current(conn, key: str, marker: dict) -> bool:
     fields = ("canonical_stamp", "projection_stamp", "response_stamp")
     revisions = marker.get("kept_revisions")
     if not (isinstance(revisions, dict) and all(type(revisions.get(field)) is int for field in fields)
-            and folder in ("done", "failed") and isinstance(token, str) and token
+            # 有提交标记以前写下的终态没有它，收尾证明里也就没有；两边都没有才算对得上。
+            and folder in ("done", "failed") and (token is None or (isinstance(token, str) and token))
             and marker.get("schema_version") == _TERMINAL_PROJECTION_MARKER_SCHEMA
             and marker.get("display_derivation_version") == 1
             and marker.get("request_id") == key[:-5]

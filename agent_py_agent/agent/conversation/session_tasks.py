@@ -864,9 +864,10 @@ class SessionTaskStore:
 
             options = {} if deadline is None else {"deadline": deadline}
             saved = update_json_file_atomic(path, prepare, require_existing=True, **options)
-            if after_write is not None:
-                after_write(saved)
-            return saved
+        # 放开任务列表的锁再通知别的索引：它们有自己的锁，两把互相等就谁也走不了。
+        if after_write is not None:
+            after_write(saved)
+        return saved
 
     def _update_task_if_present(self, task_id, updater) -> SessionTask | None:
         try:

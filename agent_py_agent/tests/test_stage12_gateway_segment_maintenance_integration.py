@@ -34,6 +34,7 @@ from agent_py_agent.agent.settings.live_switches import (
     live_config_write_scope,
     refresh_live_switches,
 )
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_maintenance import (
     _partial_retry_at,
@@ -67,6 +68,12 @@ _DAY = 86400
 _MIGRATION_ENTRIES = 512
 _RECORDS = _MIGRATION_ENTRIES + 1
 _TASKS = 65
+
+
+@pytest.fixture(autouse=True)
+def _legacy_loose_layout():
+    with kept_files.writable_process_scope(False):
+        yield
 
 
 @pytest.mark.parametrize("publish_hold", [False, True], ids=["deployed-grace", "owner-hold"])
@@ -617,7 +624,7 @@ def test_host_pack_turn_keeps_both_channels_under_legal_hold(tmp_path, monkeypat
                        for path, raw in files.items())
             assert all(_turn_lock(paths, key).is_file() for key in primary)
             with terminal._segment_index(paths) as db:
-                assert set(db.execute("SELECT name,stream_only FROM terminal_cohort")) == {
+                assert set(db.execute("SELECT name,stream_only FROM gw_seg_cohort")) == {
                     (f"{key}.json", 0) for key in primary
                 }
 
@@ -626,7 +633,7 @@ def test_host_pack_turn_keeps_both_channels_under_legal_hold(tmp_path, monkeypat
         assert thawed["unlinked"] == 6 and thawed["cohort_unlinked"] == 12
         assert all(not _turn_lock(paths, key).exists() for key in primary)
         with terminal._segment_index(paths) as db:
-            assert list(db.execute("SELECT name FROM terminal_cohort")) == []
+            assert list(db.execute("SELECT name FROM gw_seg_cohort")) == []
 
     for path, raw in originals.items():
         assert not path.exists()
@@ -735,7 +742,7 @@ def test_external_gateway_uses_startup_owner_policy_for_both_channels(tmp_path, 
     gateway_fixtures._verify(paths, legacy | native)
     assert all(lookup_sealed_receipt(paths, relative) == raw for relative, raw in projections.items())
     with terminal._segment_index(paths) as db:
-        assert db.execute("SELECT name FROM terminal_cohort").fetchall() == []
+        assert db.execute("SELECT name FROM gw_seg_cohort").fetchall() == []
 
 
 @pytest.mark.parametrize(

@@ -5,6 +5,7 @@ import json
 
 import pytest
 
+from agent_py_agent.agent.gateway_parts import recovery as _recovery_mod
 from agent_py_agent.agent.gateway_parts.durable_commit import TERMINAL_COMMIT_TOKEN
 from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_chunk_path
@@ -20,6 +21,8 @@ from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
     RecoveryPendingIndex,
     projection_file_stamp,
 )
+from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.tests.kept_helpers import kept_bytes
 from agent_py_agent.tests.test_hc65_terminal_replay_and_request_episodes import _claim
 
 
@@ -48,7 +51,10 @@ def _cycle(paths, agent):
 
 
 def _cursor(paths):
-    return read_json_file(paths.root / "projection_state" / "terminal_cursor.json")
+    cursor_path = paths.root / "projection_state" / "terminal_cursor.json"
+    if kept_files.is_enabled(paths.root, scope="gateway"):
+        return dict(_recovery_mod._KEPT_TERMINAL_CURSORS.get(cursor_path, {}))
+    return read_json_file(cursor_path)
 
 
 @pytest.mark.parametrize(("originally_tokenless", "error_code"), [
@@ -57,6 +63,13 @@ def _cursor(paths):
     (False, "TRANSIENT_ERROR"),
 ])
 def test_old_isolated_version_retries_matcher_once_and_preserves_original_authority(
+    tmp_path, monkeypatch, originally_tokenless, error_code,
+):
+    with kept_files.writable_process_scope(False):
+        _run_old_isolated_version_retries_matcher_once(tmp_path, monkeypatch, originally_tokenless, error_code)
+
+
+def _run_old_isolated_version_retries_matcher_once(
     tmp_path, monkeypatch, originally_tokenless, error_code,
 ):
     from agent_py_agent.agent.gateway_parts import recovery
@@ -110,7 +123,7 @@ def test_old_isolated_version_retries_matcher_once_and_preserves_original_author
     assert metadata["input_settlement_errors"] == 1
     assert metadata["chunk_stream_path"] == str(destination)
     assert metadata["previous_sha256"] != metadata["verified_sha256"]
-    assert destination.read_text(encoding="utf-8") == '{"seq":1}\n'
+    assert kept_bytes(destination).decode("utf-8") == '{"seq":1}\n'
     assert index.quarantined_page("terminal") == ()
     _, errors = _cycle(paths, agent)
     assert not errors
@@ -181,7 +194,11 @@ def test_same_bad_version_is_not_reported_twice_and_unsettled_authority_stays_vi
 
     # 文件变化由原有审计发现。新版本必须重新裁决，旧版本仍不能被重新报告。
     changed = dict(bad, terminal_response=dict(response, input_settlement_errors="invalid"))
-    canonical.write_text(json.dumps(changed, ensure_ascii=False), encoding="utf-8")
+    raw_changed = json.dumps(changed, ensure_ascii=False).encode("utf-8")
+    if kept_files.will_use_kept(canonical):
+        kept_files.write(canonical, raw_changed)
+    else:
+        canonical.write_bytes(raw_changed)
     _, errors = _cycle(paths, agent)
     assert len(errors) == 1 and errors[0]["quarantined"] is True
     [(same, new_version)] = index.quarantined_page("terminal")

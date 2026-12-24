@@ -17,6 +17,7 @@ from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
 from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.owner_resolver import owner_identity_from_owner_id
 
 _OWNERS = ("local/main", "providers/feishu/users/sample")
@@ -24,9 +25,10 @@ _OWNERS = ("local/main", "providers/feishu/users/sample")
 
 @pytest.fixture(params=_OWNERS)
 def paths(tmp_path, request):
-    paths = gateway_paths_from_root(tmp_path / "owners" / request.param / "workspace/runtime/services/gateway")
-    ensure_gateway_folders(paths)
-    return paths
+    with kept_files.writable_process_scope(False):
+        paths = gateway_paths_from_root(tmp_path / "owners" / request.param / "workspace/runtime/services/gateway")
+        ensure_gateway_folders(paths)
+        yield paths
 
 
 def _settled(paths, key):

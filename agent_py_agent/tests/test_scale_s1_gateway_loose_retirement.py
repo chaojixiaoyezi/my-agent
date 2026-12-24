@@ -151,10 +151,14 @@ def test_a_record_that_cannot_be_read_right_now_is_never_answered_as_forbidden(t
     write_json_file_atomic((paths.terminal if moment == 'archived' else paths.inbox) / 'request-a.json',
                            {'id': 'request-a', 'user_id': 'alice'})
     if moment == 'progress':
+        from agent_py_agent.agent.user_space import kept_files
+
         def moved(*_args, **_kwargs):
             raise FileNotFoundError(2, 'moved to processing')
 
         monkeypatch.setattr(http_handlers.Path, 'read_text', moved)
+        monkeypatch.setattr(kept_files, 'read', lambda *_a, **_k: None)
+        monkeypatch.setattr(kept_files, 'read_with_stat', lambda *_a, **_k: None)
         assert _can_read_finished_request(paths, access) is _FinishedRequestAccess.BUSY
         return
     busy = GatewayJsonReadReport({}, {'error': 'busy'}, transient=True)
@@ -306,6 +310,8 @@ def steer_dispatch(tmp_path, monkeypatch):
     assert all(count <= 1 for count in active_counts)
     # 临时 Gateway 没有维护循环，在核对全部 FD 前按正常空闲时钟退役这四个库。
     cutoff = time.monotonic() + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS
+    from agent_py_agent.agent.user_space import kept_files
+
     for database in (
         inbox_fairness._ledger(paths),
         request_ready_index._database(paths.inbox),
@@ -316,6 +322,7 @@ def steer_dispatch(tmp_path, monkeypatch):
         assert held.get("in_use", 0) == 0, (database, held)
         sqlite_pool.retire_idle_connections(path=database, now=cutoff)
         assert str(database) not in sqlite_pool.held_connections_by_db()
+    kept_files.close_connections(paths.root)
     after = _live_fds()
     if before is not None:
         assert after == before, ('fd_delta', after - before, before - after)

@@ -29,6 +29,13 @@ from agent_py_agent.agent.gateway_parts.runtime_file_retention import (
     lookup_runtime_file,
     unpack_segments_to_legacy,
 )
+from agent_py_agent.agent.user_space import kept_files
+
+
+@pytest.fixture(autouse=True)
+def _legacy_loose_layout():
+    with kept_files.writable_process_scope(False):
+        yield
 
 _COUNT = 301
 _NOW = 1770000000
@@ -154,10 +161,12 @@ def test_new_completions_and_index_independent_unpack(paths, record_property):
     assert read_gateway_terminal_response_file(paths.terminal / (key + ".json"))["output"] == key
     assert read_json_snapshot(paths.responses / (key + ".json")).payload["output"] == key
     assert delivery.read_gateway_input_receipt(paths, key, snapshot_only=True).state == "consumed"
-    with closing(sqlite3.connect(paths.receipt_archive / "terminal-segments.sqlite3")) as db:
-        assert db.execute("SELECT is_legacy,count(*) FROM files GROUP BY is_legacy").fetchall() == [(0, 3 * _COUNT)]
+    with segments._segment_index(paths) as db:
+        assert db.execute("SELECT is_legacy,count(*) FROM gw_seg_files GROUP BY is_legacy").fetchall() == [(0, 3 * _COUNT)]
         assert db.execute("PRAGMA auto_vacuum").fetchone() == (2,)
-    (paths.receipt_archive / "terminal-segments.sqlite3").unlink()
+    kept_files.close_connections(paths.root)
+    for suffix in ("", "-wal", "-shm"):
+        (paths.root / f"gateway_state.sqlite3{suffix}").unlink(missing_ok=True)
     assert unpack_segments_to_legacy(paths, since_ts=10**10)["restored"] == 0
     assert unpack_segments_to_legacy(paths) == dict(restored=len(expected), unchanged=0, conflicts=0, invalid=0)
     assert unpack_segments_to_legacy(paths) == dict(restored=0, unchanged=len(expected), conflicts=0, invalid=0)
@@ -261,8 +270,8 @@ def test_changed_hot_corrupt_segment_and_utc_rotation(paths):
     hot = paths.root / "input_receipts/first.json"
     hot.write_bytes(first["input_receipts/first.json"] + b" ")
     bad = paths.root / "input_receipts/second.json"
-    with closing(sqlite3.connect(paths.receipt_archive / "terminal-segments.sqlite3")) as db:
-        segment, offset = db.execute("SELECT segment,offset FROM files WHERE directory=? AND name=?",
+    with segments._segment_index(paths) as db:
+        segment, offset = db.execute("SELECT segment,offset FROM gw_seg_files WHERE directory=? AND name=?",
                                      ("input_receipts", bad.name)).fetchone()
     with (paths.receipt_archive / "segments" / segment).open("r+b") as stream:
         stream.seek(offset)
@@ -456,8 +465,9 @@ def test_terminal_segment_cohort_retirement_at_366_days(paths, record_property):
     assert sum(page["cohort_unlinked"] for page in _pages(paths, _NOW + _WEEK - 1)) == 0
 
     # 回放旧索引已经丢失热主件的状态，原主键续点必须找到所有候选。
-    with closing(sqlite3.connect(paths.receipt_archive / "terminal-segments.sqlite3")) as db, db:
-        db.executescript("DROP TABLE terminal_cohort; DELETE FROM scan; PRAGMA user_version=1;")
+    with segments._segment_index(paths, write=True) as db, db:
+        db.execute("DELETE FROM gw_seg_cohort")
+        db.execute("DELETE FROM gw_seg_scan")
     write_json_file_atomic(paths.processing / "active.json", {"id": "active"})
     _finish(paths, "unsettled", new=False, settlement_pending=True)
     unsettled_marker = recovery._terminal_projection_marker_path(paths, "unsettled")
@@ -668,9 +678,8 @@ def test_aged_large_native_cohort_does_not_starve_other_channel(
         projections[key] = {path: path.read_bytes() for path in members}
     assert 13_500_000 <= len(projections["large"][paths.done / "large.json"]) <= 13_700_000
     assert not _hot_files(paths)
-    index = paths.receipt_archive / "terminal-segments.sqlite3"
-    with closing(sqlite3.connect(index)) as db:
-        assert db.execute("SELECT name FROM terminal_cohort ORDER BY completed_at, name").fetchall() == [
+    with segments._segment_index(paths) as db:
+        assert db.execute("SELECT name FROM gw_seg_cohort ORDER BY completed_at, name").fetchall() == [
             ("large.json",), ("small.json",),
         ]
 
@@ -731,8 +740,8 @@ def test_aged_large_native_cohort_does_not_starve_other_channel(
     if expire_large:
         assert expiry_turns and expiry_turns[-1] < retired_at["small"] < retired_at["large"]
     assert sum(receipt["cohort_unlinked"] for receipt in receipts) == 4
-    with closing(sqlite3.connect(index)) as db:
-        assert db.execute("SELECT COUNT(*) FROM terminal_cohort").fetchone() == (0,)
+    with segments._segment_index(paths) as db:
+        assert db.execute("SELECT COUNT(*) FROM gw_seg_cohort").fetchone() == (0,)
     for members in projections.values():
         for path, raw in members.items():
             assert lookup_sealed_receipt(paths, path.relative_to(paths.root).as_posix()) == raw
@@ -826,11 +835,11 @@ def test_terminal_cohort_replay_isolates_only_bad_request_and_recovers(paths, fa
     from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth, _write_stop_fact
 
     def inspect(sql, args=()):
-        with closing(sqlite3.connect(paths.receipt_archive / "terminal-segments.sqlite3")) as db:
+        with segments._segment_index(paths) as db:
             return db.execute(sql, args).fetchone()
 
     def scan_state():
-        return json.loads(inspect("SELECT state FROM scan WHERE id=1")[0])
+        return json.loads(inspect("SELECT state FROM gw_seg_scan WHERE id=1")[0])
 
     def sweep_page():
         return compact_legacy_gateway_terminal_slice(paths, now=aged, unlink_grace_seconds=0, max_ms=900)
@@ -876,7 +885,7 @@ def test_terminal_cohort_replay_isolates_only_bad_request_and_recovers(paths, fa
                 patch.setattr(segments, "_remove_verified", delay_healthy_marker)
                 initial = sweep_page()
             assert healthy_marker.exists()
-            assert inspect("SELECT stream_only FROM terminal_cohort WHERE name=?", (good + ".json",)) == (0,)
+            assert inspect("SELECT stream_only FROM gw_seg_cohort WHERE name=?", (good + ".json",)) == (0,)
         else:
             initial = sweep_page()
         assert not initial["errors"] and initial["cohort_replay_published"] == 0, initial
@@ -916,7 +925,7 @@ def test_terminal_cohort_replay_isolates_only_bad_request_and_recovers(paths, fa
             assert not healthy_marker.exists()
             assert owner_retention._lookup_legacy_sealed_receipt(paths, relative[good], deadline=None) == original[good]
             assert hot[bad].read_bytes() == original[bad]
-            assert inspect("SELECT stream_only FROM terminal_cohort WHERE name=?", (bad + ".json",)) == (1,)
+            assert inspect("SELECT stream_only FROM gw_seg_cohort WHERE name=?", (bad + ".json",)) == (1,)
             if failure in ("busy_read", "wrapped_busy_read"):
                 assert partial["errors"] == []
                 assert state["replay_pending"] == {bad: {relative[bad]: 2 * len(original[bad]) + 512}}
@@ -940,4 +949,4 @@ def test_terminal_cohort_replay_isolates_only_bad_request_and_recovers(paths, fa
         assert not hot[bad].exists()
         assert owner_retention._lookup_legacy_sealed_receipt(paths, relative[bad], deadline=None) == original[bad]
         assert scan_state()["replay_pending"] == {}
-        assert inspect("SELECT stream_only FROM terminal_cohort WHERE name=?", (bad + ".json",)) is None
+        assert inspect("SELECT stream_only FROM gw_seg_cohort WHERE name=?", (bad + ".json",)) is None

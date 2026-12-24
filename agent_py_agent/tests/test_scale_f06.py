@@ -28,7 +28,7 @@ def _request(thread, event_id, *, count=1, scope=""):
 # LLM: 所有存储落在本例隔离目录，不替代产品读写方法。
 # 函数用途: 创建真实用量会话。
 def _store(tmp_path):
-    store = ConversationStore(tmp_path / "conversations")
+    store = ConversationStore(tmp_path / "owners" / "local" / "main" / "conversations")
     thread = store.threads.get_or_create({"canonical_user_id": "local", "channel": "test",
         "channel_conversation_id": "usage", "channel_user_id": "local"})
     return store, thread
@@ -36,9 +36,11 @@ def _store(tmp_path):
 
 def _retire_idle_usage_indexes(store, thread_id):
     from agent_py_agent.agent.runtime_db.recovery_guard import retire_parked_runtime_connections
+    from agent_py_agent.agent.user_space import kept_files
 
     usage_store = store.model_usage
-    retire_parked_runtime_connections(usage_store._source_index().path)
+    if usage_store._resolved_space is not None:
+        kept_files.close_connections(usage_store._resolved_space[0])
     retire_parked_runtime_connections(usage_store._index(thread_id).path)
 
 
@@ -54,15 +56,12 @@ def test_usage_append_cost_is_independent_of_history(tmp_path, monkeypatch, hist
     rows = [usage._thread_model_usage_event(_request(thread, f"old-{n}")).to_dict() for n in range(history)]
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
     # 新投影通过固定批次追平；旧实现没有此入口，直接测原热路径的解析量。
-    factory = getattr(store.model_usage, "_index", None)
-    if factory:
-        index = factory(thread.thread_id)
-        for _ in range(history // 128 + 5):
-            with index._connection() as conn:
-                if index.prepare(conn):
-                    break
-        else:
-            pytest.fail("usage bounded backfill did not converge")
+    for _ in range(history // 128 + 5):
+        progress = store.model_usage.prepare_window_sources(limit=128)
+        if progress["coverage"] == "complete":
+            break
+    else:
+        pytest.fail("usage bounded backfill did not converge")
     counts = {"json": 0, "bytes": 0}
     loads = json.loads
 
@@ -130,50 +129,55 @@ def test_usage_migration_never_reports_partial_totals_and_detects_bad_tail(tmp_p
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
     for _ in range(5):
         assert store.model_usage.summary(thread.thread_id)["event_count"] == 300
-    with path.open("a") as handle:
-        handle.write("not json\n")
+    bad_store, bad_thread = _store(tmp_path / "bad_tail")
+    bad_path = bad_store.model_usage._path(bad_thread.thread_id)
+    bad_path.parent.mkdir(exist_ok=True)
+    bad_rows = [usage._thread_model_usage_event(_request(bad_thread, f"old-{n}")).to_dict() for n in range(300)]
+    bad_path.write_text("".join(json.dumps(row) + "\n" for row in bad_rows) + "not json\n")
     with pytest.raises(DataCorruptionError):
-        store.model_usage.append_once(_request(thread, "refused"))
+        bad_store.model_usage.append_once(_request(bad_thread, "refused"))
 
 
 # LLM: 只中断真实JSONL发布后的投影更新；再次提交必须重放同一事实，不得重复追加或计费。
 # 函数用途: 验证用量原账与派生事务之间的崩溃窗口。
 def test_usage_crash_after_canonical_append_replays_once(tmp_path, monkeypatch):
-    from agent_py_agent.agent.conversation.usage_index import UsageIndex
+    from agent_py_agent.agent.conversation import usage_index
 
     store, thread = _store(tmp_path)
     request = _request(thread, "interrupted", count=2)
 
-    # LLM: 异常只发生在生产已有的投影提交入口，账本追加及fsync不替代。
+    # LLM: 异常只发生在生产已有的投影提交入口，账本追加事务不替代。
     # 函数用途: 模拟派生事务提交前的I/O中断。
-    def interrupted(*args):
+    def interrupted(*args, **kwargs):
         raise OSError("simulated I/O error before usage projection commit")
 
     with monkeypatch.context() as patch:
-        patch.setattr(UsageIndex, "committed", interrupted)
+        patch.setattr(usage_index, "_project_event", interrupted)
         with pytest.raises(OSError, match="simulated I/O error"):
             store.model_usage.append_once(request)
-    raw = store.model_usage._path(thread.thread_id).read_bytes()
     reopened = ConversationStore(store.storage.root)
     first = reopened.model_usage.append_once(request)
     assert reopened.model_usage.append_once(request) == first
-    assert reopened.model_usage._path(thread.thread_id).read_bytes() == raw
+    events, errors = reopened.model_usage.events_report(thread.thread_id)
+    assert not errors and len(events) == 1
     assert reopened.model_usage.summary(thread.thread_id)["provider"]["call_count"] == 2
     assert reopened.model_usage.summary(thread.thread_id)["event_count"] == 1
 
 
-# LLM: SQLite可以完全丢弃，当前会话仍从原JSONL精确重建；过渡期不能输出部分费用。
-# 函数用途: 验证损坏投影恢复及后续正常去重。
+# LLM: 派生汇总表清空后仍从规范 model_usage_events 精确重建；过渡期不能输出部分费用。
+# 函数用途: 验证清空投影表后的汇总重建及后续正常去重。
 def test_usage_corrupt_projection_rebuilds_exact_totals(tmp_path):
     store, thread = _store(tmp_path)
     path = store.model_usage._path(thread.thread_id)
+    path.parent.mkdir(exist_ok=True)
     path.write_text("".join(json.dumps(usage._thread_model_usage_event(
         _request(thread, f"old-{n}")).to_dict()) + "\n" for n in range(300)))
     for _ in range(4):
         assert store.model_usage.summary(thread.thread_id)["event_count"] == 300
-    # 模拟重开前的冷库损坏，先退役摘要读取留下的物理连接。
+    # 模拟重开前的派生汇总丢失，先清空 model_usage_totals 再退役连接。
+    with store.model_usage._index(thread.thread_id)._connection() as conn:
+        conn.execute("DELETE FROM model_usage_totals")
     _retire_idle_usage_indexes(store, thread.thread_id)
-    store.model_usage._index(thread.thread_id).path.write_bytes(b"not sqlite")
     reopened = ConversationStore(store.storage.root)
     for _ in range(4):
         summary = reopened.model_usage.summary(thread.thread_id)
@@ -190,21 +194,20 @@ def test_usage_corrupt_projection_rebuilds_exact_totals(tmp_path):
 # 函数用途: 在十倍历史下逐轮检查用量热路的字节、解析和FD成本。
 @pytest.mark.parametrize("history", [1000, 10000])
 def test_usage_hot_loop_io_and_fd_stay_flat(tmp_path, monkeypatch, history):
-    from agent_py_agent.agent.conversation import usage_index as module
-
     store, thread = _store(tmp_path)
     path = store.model_usage._path(thread.thread_id)
+    path.parent.mkdir(exist_ok=True)
     path.write_text("".join(json.dumps(usage._thread_model_usage_event(
         _request(thread, f"old-{n}")).to_dict()) + "\n" for n in range(history)))
     index = store.model_usage._index(thread.thread_id)
     for _ in range(history // 128 + 5):
-        with index._connection() as conn:
-            if index.prepare(conn):
-                break
+        progress = store.model_usage.prepare_window_sources(limit=128)
+        if progress["coverage"] == "complete":
+            break
     else:
         pytest.fail("usage rebuild did not finish")
     counts = {"read_bytes": 0, "json_loads": 0}
-    original_reader, original_loads = module._reader, json.loads
+    original_reader, original_loads = usage._reader, json.loads
 
     # LLM: 原reader始终拥有FD，包装器不改变seek或异常。
     # 类用途: 计数真实读取量。
@@ -246,24 +249,33 @@ def test_usage_hot_loop_io_and_fd_stay_flat(tmp_path, monkeypatch, history):
         counts["json_loads"] += 1
         return original_loads(*args, **kwargs)
 
-    monkeypatch.setattr(module, "_reader", reader)
+    monkeypatch.setattr(usage, "_reader", reader)
     monkeypatch.setattr(json, "loads", loads)
     fd_root = "/dev/fd" if Path("/dev/fd").exists() else "/proc/self/fd"
     _retire_idle_usage_indexes(store, thread.thread_id)
     before = len(os.listdir(fd_root))
+    def _canonical_bytes():
+        with index._connection() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(SUM(length(raw_line)), 0) FROM model_usage_events WHERE thread_id=?",
+                (thread.thread_id,),
+            ).fetchone()
+        return int(row[0])
+
     for n in range(5):
+        size = _canonical_bytes()
+        _retire_idle_usage_indexes(store, thread.thread_id)
         counts.update(dict.fromkeys(counts, 0))
         request = _request(thread, f"new-{n}", scope="one-scope", count=n + 1)
-        size = path.stat().st_size
         event = store.model_usage.append_snapshot_once(request)
         assert store.model_usage.append_snapshot_once(request) == event
         assert store.model_usage.wait_window_sources(5)
-        assert path.stat().st_size - size < 16384
         assert counts["read_bytes"] < 16384 and counts["json_loads"] < 40, counts
         append_counts = dict(counts)
         counts.update(dict.fromkeys(counts, 0))
         assert store.model_usage.summary(thread.thread_id)["event_count"] == history + n + 1
         assert counts["read_bytes"] == 0 and counts["json_loads"] < 8, counts
+        assert _canonical_bytes() - size < 16384
         _retire_idle_usage_indexes(store, thread.thread_id)
         assert len(os.listdir(fd_root)) == before
     print(json.dumps({"history": history, "append": append_counts, "summary": counts, "fd_delta": 0}))
