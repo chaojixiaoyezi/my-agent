@@ -1894,11 +1894,11 @@ def _select_ready_requests_kept(
     terminal_dir = inbox.parent / "terminal"
     for name, mtime_ns, _rev, body in entries:
         try:
-            payload = json.loads(body)
-        except (ValueError, UnicodeDecodeError):  # absent: malformed pending JSON skipped by ready selector
-            continue
-        if not isinstance(payload, dict):
-            continue
+            parsed = json.loads(body)
+        except (ValueError, UnicodeDecodeError):  # absent: malformed pending JSON handed to claim_request to seal
+            payload: dict = {}
+        else:
+            payload = parsed if isinstance(parsed, dict) else {}
         path = inbox / name
         stamp = f"kept:{_rev}:{len(body)}:{mtime_ns}"
         rank, queued, _owner = _ready_order(path, payload, stamp)
