@@ -5,7 +5,7 @@ import json
 import multiprocessing
 import os
 import sqlite3
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing, contextmanager
 from threading import Event
 
@@ -20,11 +20,17 @@ from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _one_line_is_a_group(monkeypatch):
+    # 这里核对的是 JSONL 副本本身，每写一行就发表；攒组由 test_fc_history_line_groups 核对。
+    monkeypatch.setattr("agent_py_agent.agent.gateway_parts.gateway_history_index._EXPORT_GROUP_ROWS", 1)
+
+
 def _ids(path):
     return [json.loads(line)["id"] for line in path.read_text().splitlines()]
 
 
-def test_full_groups_reuse_connection_and_ack_after_export(tmp_path, monkeypatch):
+def test_full_groups_are_acknowledged_with_the_commit_and_exported_behind_it(tmp_path, monkeypatch):
     paths = gateway_paths_from_root(tmp_path)
     index = history.GatewayHistoryIndex(paths)
     assert index.append({"id": "initial"})
@@ -62,8 +68,9 @@ def test_full_groups_reuse_connection_and_ack_after_export(tmp_path, monkeypatch
         second = workers.submit(history.GatewayHistoryIndex(paths).append, {"id": "a"})
         try:
             assert first_export.wait(10)
-            assert not first.done()
-            assert not second.done()
+            # 行已提交，跟随者已拿到回执；写副本的那一个还在写。
+            done, _ = wait((first, second), timeout=10, return_when=FIRST_COMPLETED)
+            assert len(done) == 1
             with sqlite3.connect(index.path) as reader:
                 assert reader.execute("SELECT count(*) FROM history WHERE export_pending=1").fetchone() == (2,)
             later = [workers.submit(index.append, {"id": ident}) for ident in ("n", "b")]
@@ -73,8 +80,8 @@ def test_full_groups_reuse_connection_and_ack_after_export(tmp_path, monkeypatch
             allow_export.set()
         assert all(future.result(timeout=10) is True for future in [first, second, *later])
 
-    assert opened == [2]
-    assert statements.count("COMMIT") == 3
+    assert opened == [2, 2]
+    assert statements.count("COMMIT") == 4
     assert not any(statement.startswith(("CREATE", "DROP")) for statement in statements)
     assert [set(batch) for batch in exported] == [{"z", "a"}, {"n", "b"}]
     assert _ids(paths.history) == ["initial", *exported[0], *exported[1]]
@@ -402,7 +409,7 @@ def test_handoff_crash_recovers_multiple_export_targets(tmp_path, phase):
     early = {"first-a", "first-b"}
     late = {"late-a", "late-b"}
     if phase == "before_commit":
-        assert state == {"initial": 0, **dict.fromkeys(early, 1)}
+        assert state == {"initial": 0, **dict.fromkeys(early, 0)}
     else:
         assert state == {"initial": 0, **dict.fromkeys(early, 0), **dict.fromkeys(late, 1)}
 

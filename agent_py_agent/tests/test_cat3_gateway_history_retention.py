@@ -23,6 +23,12 @@ from agent_py_agent.agent.user_space.storage_lanes import (
 from agent_py_agent.tests.gateway_projections import prune_history_step
 
 
+@pytest.fixture(autouse=True)
+def _one_line_is_a_group(monkeypatch):
+    # 这里核对的是 JSONL 副本本身，每写一行就发表；攒组由 test_fc_history_line_groups 核对。
+    monkeypatch.setattr("agent_py_agent.agent.gateway_parts.gateway_history_index._EXPORT_GROUP_ROWS", 1)
+
+
 @pytest.fixture
 def clock(monkeypatch):
     now = datetime(2026, 11, 7, 12, tzinfo=timezone.utc).timestamp()
@@ -136,8 +142,7 @@ def test_daily_export_replays_at_durable_offset(tmp_path, clock, monkeypatch, wr
 
     with monkeypatch.context() as patch:
         patch.setattr(history, "append_private_jsonl_records", interrupted)
-        with pytest.raises(OSError, match="模拟导出中断"):
-            index.append(pending)
+        assert index.append(pending)  # 行已提交，副本断在半路由后面补齐
     assert _row(index, "pending")["export_pending"] == 1
     assert _row(index, "pending")["export_offset"] == len(prefix)
     # 重开对象先重放原意图，再接纳下一个请求；不重复完整行，不破坏前缀。
@@ -149,7 +154,7 @@ def test_daily_export_replays_at_durable_offset(tmp_path, clock, monkeypatch, wr
     assert _row(index, "pending")["export_pending"] == 0
 
 
-def test_daily_replay_does_not_fill_a_missing_committed_prefix(tmp_path, clock, monkeypatch):
+def test_daily_replay_goes_on_after_somebody_removed_the_file(tmp_path, clock, monkeypatch):
     index = _index(tmp_path)
     index.append(_payload("first", clock))
     segment = index.paths.root / _row(index, "first")["export_path"]
@@ -159,13 +164,13 @@ def test_daily_replay_does_not_fill_a_missing_committed_prefix(tmp_path, clock, 
 
     with monkeypatch.context() as patch:
         patch.setattr(history, "append_private_jsonl_records", fail)
-        with pytest.raises(OSError):
-            index.append(_payload("pending", clock))
+        assert index.append(_payload("pending", clock))
     segment.unlink()
-    with pytest.raises(ValueError, match="prefix is missing"):
-        index.append(_payload("next", clock))
-    assert not segment.exists()
-    assert _row(index, "pending")["export_pending"] == 1
+    assert index.append(_payload("next", clock))
+    # 不补造被删掉的那一行，后面的行照样写出；库里三条都在。
+    assert [json.loads(line)["id"] for line in segment.read_text().splitlines()] == ["pending", "next"]
+    assert _row(index, "pending")["export_pending"] == 0
+    assert index.get("first") is not None
 
 
 def test_old_single_request_export_is_read_without_rewrite_then_pruned(tmp_path, clock):

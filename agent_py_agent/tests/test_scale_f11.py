@@ -23,6 +23,12 @@ from agent_py_agent.tests.test_sqlite_scope_checkpoint_reset import (
 
 
 @pytest.fixture(autouse=True)
+def _one_line_is_a_group(monkeypatch):
+    # 这里核对的是 JSONL 副本本身，每写一行就发表；攒组由 test_fc_history_line_groups 核对。
+    monkeypatch.setattr("agent_py_agent.agent.gateway_parts.gateway_history_index._EXPORT_GROUP_ROWS", 1)
+
+
+@pytest.fixture(autouse=True)
 def _legacy_loose_recovery_layout():
     with kept_files.writable_process_scope(False):
         yield

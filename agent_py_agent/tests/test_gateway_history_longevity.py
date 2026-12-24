@@ -18,6 +18,12 @@ from agent_py_agent.agent.gateway_parts import gateway_history_index, io
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 
 
+@pytest.fixture(autouse=True)
+def _one_line_is_a_group(monkeypatch):
+    # 这里核对的是 JSONL 副本本身，每写一行就发表；攒组由 test_fc_history_line_groups 核对。
+    monkeypatch.setattr("agent_py_agent.agent.gateway_parts.gateway_history_index._EXPORT_GROUP_ROWS", 1)
+
+
 # LLM: 观察真实解析和历史正文读取，不替代产品查重或存储逻辑。
 # 函数用途: 固定规模历史超过缓存边界后，每次追加仍保持预算。
 @pytest.mark.parametrize("rows", [1000, 20000])
@@ -141,7 +147,7 @@ def test_settled_history_follower_returns_while_later_export_is_paused(tmp_path,
             assert later.wait(5)
             done, _ = wait(two, timeout=1, return_when=FIRST_COMPLETED)
             assert len(done) == 1 and next(iter(done)).result() is True
-            assert not third.done()
+            assert third.result(timeout=5) is True
         finally:
             admit_later.set()
             release_later.set()
@@ -270,8 +276,7 @@ def test_interrupted_export_replays_durable_intent(tmp_path, monkeypatch, publis
     payload = {"id": "interrupted", "content": "keep canonical summary"}
     with monkeypatch.context() as patch:
         patch.setattr(module, "append_private_jsonl_records", interrupted)
-        with pytest.raises(OSError, match="simulated I/O error"):
-            io.append_gateway_history_once(paths, payload)
+        assert io.append_gateway_history_once(paths, payload)  # 行已提交，副本由后面补上
     assert _index(paths).get(payload["id"]) == payload
     assert io.append_gateway_history_once(paths, payload) is False
     assert [json.loads(row) for row in paths.history.read_text().splitlines()] == [payload]
@@ -298,10 +303,11 @@ def test_partial_export_is_repaired_before_next_request(tmp_path, monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(module, "append_private_jsonl_records", partial)
-        with pytest.raises(OSError, match="partial write"):
-            io.append_gateway_history_once(paths, payload)
+        assert io.append_gateway_history_once(paths, payload)
     assert io.append_gateway_history_once(paths, {"id": "after-partial"})
-    assert [json.loads(line)["id"] for line in paths.history.read_text().splitlines()] == ["partial", "after-partial"]
+    daily = next((paths.root / "history_segments").glob("*.jsonl"))
+    assert [json.loads(line)["id"] for path in (paths.history, daily)
+            for line in path.read_text().splitlines()] == ["partial", "after-partial"]
     assert _index(paths).get("partial") == payload
 
 

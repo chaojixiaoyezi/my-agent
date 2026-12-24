@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from ..common.nofollow_fs import open_readonly_file_beneath
+from ..user_space import kept_files
 from .recovery_pending_index import directory_page
 
 _RESTORE_KEY = "history_restore.v1"
@@ -38,10 +39,13 @@ def _next_source_page(index, cursor) -> bool:
     stage = cursor["stage"]
     directory = index.paths.root / "history_segments" if stage == 0 else index.paths.terminal
     mask = _EXPORT_NAME if stage == 0 else _TERMINAL_NAME
-    try:
-        names, cookie, eof = directory_page(directory, cursor["cookie"])
-    except FileNotFoundError:
-        names, cookie, eof = (), "", True
+    if stage and kept_files.active_dir(directory) is not None:
+        names, cookie, eof = kept_files.listing_page(directory, "*.json", after=cursor["cookie"], limit=_FILE_LIMIT)
+    else:
+        try:
+            names, cookie, eof = directory_page(directory, cursor["cookie"])
+        except FileNotFoundError:
+            names, cookie, eof = (), "", True
     cursor["cookie"] = cookie
     cursor["names"] = [name for name in names if mask.fullmatch(name)]
     cursor["eof"] = eof

@@ -15,6 +15,12 @@ from agent_py_agent.agent.gateway_parts.queue_service import (
     ensure_gateway_folders,
 )
 
+
+@pytest.fixture(autouse=True)
+def _one_line_is_a_group(monkeypatch):
+    # 这里核对的是 JSONL 副本本身，每写一行就发表；攒组由 test_fc_history_line_groups 核对。
+    monkeypatch.setattr("agent_py_agent.agent.gateway_parts.gateway_history_index._EXPORT_GROUP_ROWS", 1)
+
 pytestmark = pytest.mark.skipif(not history_restore_supported(), reason="原生有界目录游标")
 
 

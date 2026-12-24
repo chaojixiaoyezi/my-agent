@@ -42,6 +42,9 @@ from .request_audit_records import _outcome_entry, _record_owner
 _SCHEMA_VERSION = 1
 # 历史索引单批可包含的索引记录数。
 _BATCH_LIMIT = 32
+# 攒够这么多行再把给旧版和人看的 JSONL 副本写一次盘；不够的由例行维护补上。
+# measured: 2026-12-24 每问单独写一行副本要多 1 次提交和 9 次文件调用
+_EXPORT_GROUP_ROWS = 32
 # 历史索引写入一个批次所收集的来源数据字节预算。
 _BATCH_BYTES = 1024 * 1024
 # 历史索引写者单次运行可从队列连续取走的批次数。
@@ -135,7 +138,7 @@ class _HistoryWriter:
             with index._writer_connection(deadline=deadline) as conn:
                 index._write_appends(conn, batch, take_next, settle)
         except BaseException as exc:
-            # 同批记录可能已留下耐久导出责任，未清完的一律由原入口恢复。
+            # 没提交的行由调用方重试；已提交、只差发表 JSONL 的行留着，由后面的写入或例行维护补上。
             if not admitted:
                 with self.ready:
                     self.pending.popleft()
@@ -345,37 +348,19 @@ class GatewayHistoryIndex:
         return _history_writer(self.path).submit(self, entry, deadline=deadline)
 
     def _write_appends(self, conn, batch, take_next, settle):
-        previous = []
-        while batch or previous:
-            staged = []
-            preparing = False
-            try:
-                with self._transaction(conn):
-                    self._flush_pending(conn)
-                    if not batch:
-                        batch = take_next()
-                    if batch:
-                        preparing = True
-                        staged = self._stage_appends(conn, batch)
-            except BaseException:
-                if previous and preparing:
-                    # 下一批失败会回滚合并事务。单独结算前批已发表的导出，再报告新批失败。
-                    with self._transaction(conn):
-                        self._flush_pending(conn)
-                    settle(previous)
-                raise
-            # 本批导出与确认已提交，即可唤醒调用方；其他请求的后续批不占住这些工位。
-            settle(previous)
-            previous = []
-            if not staged:
-                break
-            batch = batch[len(staged):]
-            if any(changed for _, changed in staged):
-                previous = staged
-            else:
-                settle(staged)
-                if not batch:
-                    batch = take_next()
+        while batch:
+            with self._transaction(conn):
+                staged = self._stage_appends(conn, batch)
+            # 行已提交就是记成了，马上唤醒调用方。给旧版和人看的 JSONL 是副本，攒够一组再发表。
+            settle(staged)
+            batch = batch[len(staged):] or take_next()
+        if self._waiting_lines(conn) >= _EXPORT_GROUP_ROWS:
+            with self._transaction(conn):
+                self._flush_pending(conn)
+
+    def _waiting_lines(self, conn) -> int:
+        return conn.execute("SELECT COUNT(*) FROM history INDEXED BY history_export_order "
+                            "WHERE export_pending=1").fetchone()[0]
 
     def _stage_appends(self, conn, batch):
         offsets = {}
@@ -384,7 +369,6 @@ class GatewayHistoryIndex:
         migrated = False
         for entry in batch:
             request_id = entry.request_id
-            # 同键更新和兼容段整段替换必须先发表前一批，避免覆盖未决责任或移动已预留字节。
             if request_id in seen:
                 break
             row = self._history_row(conn, request_id)
@@ -392,6 +376,13 @@ class GatewayHistoryIndex:
                 staged.append((entry, False))
                 seen.add(request_id)
                 continue
+            if row is not None and self._waiting_lines(conn):
+                # 同键更新和兼容段整段替换必须先发表还在等的行，避免覆盖未决责任或移动已预留字节。
+                if offsets:
+                    break
+                while self._flush_pending(conn):
+                    pass
+                row = self._history_row(conn, request_id)
             if not migrated:
                 self._migrate_batch(conn)
                 migrated = True
@@ -425,7 +416,7 @@ class GatewayHistoryIndex:
         if (row is None or row["export_path"] == "@history") and self._meta(conn, "compat") == "1":
             current = offsets.get("@history")
             if current is None:
-                current = _export_file_size(self.paths.history)
+                current = self._export_end(conn, "@history", self.paths.history)
             if current + size <= 256 * 1024:
                 if row is not None and row["export_path"] == "@history":
                     return "@history", 0, "replace"
@@ -437,11 +428,18 @@ class GatewayHistoryIndex:
         export_path = f"history_segments/{_day_key(time.time())}.jsonl"
         offset = offsets.get(export_path)
         if offset is None:
-            offset = _export_file_size(self.paths.root / export_path)
+            offset = self._export_end(conn, export_path, self.paths.root / export_path)
         return export_path, offset, "append"
 
+    def _export_end(self, conn, export_path, target) -> int:
+        """下一行的起点：前面还有行在等时排在它们后面，否则就是文件末尾。"""
+        waiting = conn.execute(
+            "SELECT export_offset+octet_length(body)+1 FROM history INDEXED BY history_export_order "
+            "WHERE export_pending=1 AND export_path=? ORDER BY export_offset DESC LIMIT 1", (export_path,)).fetchone()
+        return waiting[0] if waiting is not None else _export_file_size(target)
+
     def _append_daily_export(self, row, payload):
-        """只重放原意图拥有的日段尾部；已提交的前缀缺失时保留意图并报错。"""
+        """只重放原意图拥有的日段尾部；文件被人删短时接着它现有的末尾写，不补造缺掉的前缀，也不挡住后面的行。"""
         parts = Path(row["export_path"]).parts
         data = (row["body"] + "\n").encode("utf-8")
         offset = row["export_offset"]
@@ -457,9 +455,7 @@ class GatewayHistoryIndex:
         if existing == data:
             return
         current_size = info.st_size if info is not None else 0
-        if current_size < offset:
-            raise ValueError("daily history export prefix is missing")
-        if current_size != offset:
+        if current_size > offset:
             parent = open_directory_beneath(self.paths.root, parts[:-1], require_dir_fd=True)
             try:
                 descriptor = os.open(parts[-1], os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent)
@@ -477,8 +473,8 @@ class GatewayHistoryIndex:
                 os.close(parent)
         append_private_jsonl_records(self.paths.root / row["export_path"], [payload], sort_keys=True)
 
-    def _flush_pending(self, conn):
-        # 顺序沿持久位置，确保同一文件的前缀先于后续意图发表。旧版最多留一个意图。
+    def _flush_pending(self, conn) -> int:
+        # 顺序沿持久位置，确保同一文件的前缀先于后续意图发表。返回这次发表的行数。
         rows = conn.execute("SELECT * FROM history WHERE export_pending=1 "
                             "ORDER BY export_path,export_offset,request_id LIMIT ?", (_BATCH_LIMIT,)).fetchall()
         for path, pending in groupby(rows, key=lambda row: row["export_path"]):
@@ -491,6 +487,7 @@ class GatewayHistoryIndex:
             else:
                 for row in group:
                     self._flush_export(conn, row)
+        return len(rows)
 
     def _append_export_group(self, path, rows):
         # 只有连续、尚未写入的尾部可在一次 fsync 中发表。已有前缀或半行仍走精确重放。
