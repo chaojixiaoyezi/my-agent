@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from agent_py_agent.agent.conversation import ConversationStore
-from agent_py_agent.agent.memory_store import retention_apply, retention_scan
+from agent_py_agent.agent.memory_store import conversation_rows, retention_apply, retention_scan
 from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionScanBudget
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.context_bundle import _kept_day_latest_bundle_path
@@ -130,3 +130,25 @@ def test_pending_guidance_preserves_an_old_unbound_conversation(tmp_path):
     report = _plan_completed(service, now=NOW)
     assert all(action.record_id != thread.thread_id for action in report.actions)
     assert report.held_conversations["pending_guidance"] == 1
+
+def test_schema_thread_references_have_an_explicit_owner_or_exclusion(tmp_path):
+    home, _ = _owner(tmp_path)
+    owner = Path(home.owner_home_dir)
+    put_kept(owner / "conversations/threads/schema-sample.json", {"thread_id": "schema-sample"})
+
+    def schema_columns(conn):
+        return conn.execute(
+            "SELECT t.name,p.name FROM sqlite_schema AS t,pragma_table_info(t.name) AS p WHERE t.type='table'"
+        ).fetchall()
+
+    columns = {}
+    for table, column in kept_files.peek(owner, schema_columns):
+        columns.setdefault(table, set()).add(column)
+    registered = conversation_rows.CONVERSATION_TABLES
+    for name, family in registered.items():
+        assert {family.scope_column, family.identity_column} <= columns[name]
+    candidates = {
+        name for name, fields in columns.items()
+        if any(k in {"thread", "thread_id", "target_id", "transcript_key"} or k.endswith("_thread_id") for k in fields)
+    }
+    assert candidates <= registered.keys() | conversation_rows.NON_CONVERSATION_TABLES.keys()
