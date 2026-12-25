@@ -23,8 +23,9 @@ def holds_nothing(path: Path, *, bookkeeping: frozenset[str]) -> bool:
         # 老版本建的文件夹有的是 0755；这里只看有没有行，不因此当作读不了。
         with readonly_sqlite_connection(path, blocking=False, stable_wal_snapshot=True, require_private_directory=False) as db:
             names = [name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
-            return all(db.execute(f'SELECT 1 FROM "{name}" LIMIT 1').fetchone() is None
-                       for name in names if name not in bookkeeping)
+            # 一张表都没有的是建到一半停下的，不算“没用过”：照旧打开，把它建全。
+            return bool(names) and all(db.execute(f'SELECT 1 FROM "{name}" LIMIT 1').fetchone() is None
+                                       for name in names if name not in bookkeeping)
 
     try:
         return settled_answer(f"holds only {sorted(bookkeeping)} {path}", (path, f"{path}-wal"), look, first=info)

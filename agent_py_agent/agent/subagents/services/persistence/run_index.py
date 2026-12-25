@@ -122,6 +122,13 @@ WORKSPACE_STORE_FILES = frozenset({
 _RUN_INDEX_SIDECARS = frozenset({".run-index.sqlite3-wal", ".run-index.sqlite3-shm", ".run-index.sqlite3-journal"})
 
 
+# 本进程正在第一次建的运行索引。建好之前里面不会有子代理：要写的线程都等它建完，来读的照“还没有过子代理”回答。
+_BEING_BUILT: dict[str, bool] = {}
+
+
+# LLM: 子代理的目录名只有字母、数字、横线和下划线。点开头的普通文件是我们自己的锁和索引，或者它们写到一半、还没改成正式
+#   名字的样子（原子写的 .tmp、建库的 .birth-）；这几毫秒里来看的停止和收尾不能把它当成一个子代理。
+# 函数用途: 子代理目录现在是什么样：不在、没有过子代理、有别的东西、索引删到一半，或者读不了。
 def directory_state(directory: Path, allowed_files: frozenset[str]) -> str:
     seen = set()
     try:
@@ -131,7 +138,7 @@ def directory_state(directory: Path, allowed_files: frozenset[str]) -> str:
                     continue
                 if entry.is_symlink() or entry.is_dir(follow_symlinks=False):
                     return "non_empty"
-                if entry.name not in allowed_files:
+                if entry.name not in allowed_files and not entry.name.startswith("."):
                     return "non_empty"
                 seen.add(entry.name)
     except FileNotFoundError:
@@ -415,6 +422,8 @@ class SubagentRunIndex:
         额度库把“有目录没索引”的项目算作没盘点过，所以目录跟库一起建，不提前留空目录。"""
         self.workspace.mkdir(mode=0o700, parents=True, exist_ok=True)
         opening = self._main_inode()
+        if opening is None:
+            _BEING_BUILT[str(self.path)] = True
         try:
             with self.connect():
                 pass
@@ -430,6 +439,9 @@ class SubagentRunIndex:
             logger.warning("SUBAGENT_RUN_INDEX_REBUILT path=%s reason=%s", self.path, error)
             with self.connect():
                 pass
+        finally:
+            if opening is None:
+                _BEING_BUILT.pop(str(self.path), None)  # 两个线程一起建时，先建完的那个已经把库建全了
 
     def _main_inode(self):
         try:
@@ -1110,8 +1122,10 @@ class SubagentRunIndex:
             ) from exc
 
     def _connect_existing(self):
-        # 没有过子代理的项目按空索引回答，不为了看一眼就建库；目录里有运行却没有索引的照旧报读不出。
-        if type(self) is SubagentRunIndex and step_looks.entry(self.path) is None and holds_no_runs(self.workspace):
+        # 没有过子代理的项目按空索引回答，不为了看一眼就建库；正在第一次建的也一样。目录里有运行却没有索引的照旧报读不出。
+        # 先看文件、再看是不是正在建：登记早于建文件，反过来就可能两样都没看到。
+        if type(self) is SubagentRunIndex and (
+                step_looks.entry(self.path) is None or str(self.path) in _BEING_BUILT) and holds_no_runs(self.workspace):
             return self._no_runs_yet()
         return self._pool.checkout()
 

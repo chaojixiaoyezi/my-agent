@@ -558,7 +558,7 @@ class SubAgentPersistenceService:
             info = step_looks.entry(self.run_index.path)
             if info is None:
                 if holds_no_runs(self.workspace):
-                    return None  # 还没有过子代理；中途建了索引，前后两次就不一样
+                    return None  # 还没有过子代理
                 info = os.lstat(self.run_index.path)  # 记住的“没有”可能早于别的线程建第一个子代理，要报错之前现在再看
         except OSError as exc:
             raise SubagentRunIndexUnavailable(
@@ -568,8 +568,12 @@ class SubAgentPersistenceService:
         return info.st_dev, info.st_ino
 
     def _require_run_index_identity(self, identity):
-        if self._run_index_identity() != identity:
-            raise SubagentRunIndexUnavailable("subagent run index identity changed")
+        if self._run_index_identity() == identity:
+            return
+        if identity is None and holds_no_runs(self.workspace):
+            return  # 看的中途刚建好的空索引：里面还没有子代理，前面答的“没有”照旧成立
+        # 看之前还没有过、看完有了：别的线程正好派出这个人的第一个子代理，再看一次就全了。换过索引的才是真的对不上。
+        raise SubagentRunIndexUnavailable("subagent run index identity changed", pending_canonical_commit=identity is None)
 
     # LLM: 只有显式维护和后台线程可建立库存；与创建共用原锁，每批 canonical 复核和 pending 点查均有上界。
     # 函数用途: 执行一批旧运行迁移与中断提交恢复并报告实际覆盖。

@@ -16,6 +16,7 @@ from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsT
 from agent_py_agent.agent.collaboration.coordinator import CollaborationCoordinator
 from agent_py_agent.agent.collaboration.models import AgentCapability
 from agent_py_agent.agent.collaboration.store import CollaborationStore
+from agent_py_agent.agent.common import json_io
 from agent_py_agent.agent.conversation.agent_activity import persist_creation_root_retirement_intent
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
@@ -23,12 +24,14 @@ from agent_py_agent.agent.runtime_db.schema import runtime_db_path
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.subagents.coordination import (
     creation_root_sidecars_exist,
+    note_creation_commit,
     subagent_creation_guard,
     subagent_root_creation_guard,
 )
-from agent_py_agent.agent.subagents.services.persistence import owner_capacity
+from agent_py_agent.agent.subagents.services.persistence import owner_capacity, run_index
 from agent_py_agent.agent.subagents.services.persistence.run_index import (
     SubagentRunIndex,
+    SubagentRunIndexUnavailable,
     holds_no_runs,
 )
 from agent_py_agent.agent.subagents.services.persistence.service import SubAgentPersistenceService
@@ -110,6 +113,94 @@ def test_a_run_beside_the_lock_or_a_link_in_its_place_is_seen(home, tmp_path):
     other.mkdir(parents=True, exist_ok=True)
     (other / ".creation-roots").symlink_to(tmp_path)
     assert not holds_no_runs(other)
+
+
+def test_a_lock_file_in_the_writing_is_not_a_subagent(home, monkeypatch):
+    """放开创建锁时先写临时文件、落盘、再改名；停止正好在这中间来看，也还是没有过子代理。"""
+    service = _service(home)
+    seen = []
+    real = json_io._replace_with_retry
+
+    def look_first(tmp, path, **options):
+        assert os.path.lexists(tmp)
+        seen.append((holds_no_runs(service.workspace), service._run_index_identity()))
+        return real(tmp, path, **options)
+
+    monkeypatch.setattr(json_io, "_replace_with_retry", look_first)
+    with subagent_creation_guard(service.workspace):
+        note_creation_commit(service.workspace)
+    with subagent_root_creation_guard(service.workspace, "task-1"):
+        note_creation_commit(service.workspace)
+    assert seen == [(True, None)] * 4
+    # 子代理的名字不会以点开头；没见过的普通文件、点开头的文件夹照旧不能说成没有过子代理。
+    (service.workspace / ".unknown").mkdir()
+    assert not holds_no_runs(service.workspace)
+    (service.workspace / ".unknown").rmdir()
+    assert holds_no_runs(service.workspace)
+    (service.workspace / "run-1.json").write_text("{}", encoding="utf-8")
+    assert not holds_no_runs(service.workspace)
+
+
+@pytest.mark.parametrize("moment", ["born", "before the tables", "tables not committed"])
+def test_reading_while_the_index_is_built_for_the_first_time(home, monkeypatch, moment):
+    """停止正好在第一次建索引的那十几毫秒里来看：照还没有过子代理回答，不报读不出，也不用再看一次。"""
+    service, reader = _service(home), _service(home)
+    never, answers = reader._run_index_identity(), []
+    assert never is None
+
+    def look():
+        current = reader.list_current_runs_report(statuses=("RUNNING",), tolerate_pending=True)
+        reader._require_run_index_identity(never)
+        answers.append((current.runs, current.complete, reader.run_index.readiness(), reader.root_run_statuses(["root-1"], limit=10)))
+
+    def look_from_another_thread():
+        thread = threading.Thread(target=look)
+        thread.start()
+        thread.join(20)
+
+    born, install = run_index.ensure_private_sqlite_birth, SubagentRunIndex._install
+
+    def birth(path, **options):
+        made = born(path, **options)
+        if made and moment == "born" and path == service.run_index.path:
+            assert path.stat().st_size == 0
+            look_from_another_thread()
+        return made
+
+    def tables(index, db):
+        if index.path.parent == service.workspace and db.execute("PRAGMA database_list").fetchone()[2]:
+            if moment == "before the tables":
+                look_from_another_thread()
+            install(index, db)
+            if moment == "tables not committed":
+                look_from_another_thread()
+            return
+        install(index, db)
+
+    monkeypatch.setattr(run_index, "ensure_private_sqlite_birth", birth)
+    monkeypatch.setattr(SubagentRunIndex, "_install", tables)
+    service.open_subagent_stores()
+    empty = ([], True, {"complete": True, "pending": 0}, [])
+    assert answers == [empty]
+    look()
+    assert answers[1:] == [empty]
+    assert not run_index._BEING_BUILT
+    _finish_maintenance(service)
+
+
+@pytest.mark.parametrize("left", [(SubagentRunIndex.filename,),
+                                  (SubagentRunIndex.filename, "..run-index.sqlite3.birth-0123456789abcdef0123456789abcdef"),
+                                  ("..run-index.sqlite3.birth-0123456789abcdef0123456789abcdef",)])
+def test_an_index_left_half_made_is_built_at_the_next_start(home, left):
+    """第一次建索引的中途被杀：留下的空文件下次启动时补建完，不会让这个人以后每次都读不出。"""
+    workspace = _service(home).workspace
+    workspace.mkdir(parents=True, mode=0o700)
+    for name in left:
+        (workspace / name).touch(mode=0o600)
+    service = _service(home)
+    _finish_maintenance(service)
+    current = service.list_current_runs_report(statuses=("RUNNING",), tolerate_pending=True)
+    assert (current.runs, current.complete, service.run_index.readiness()) == ([], True, {"complete": True, "pending": 0})
 
 
 def test_a_task_that_ends_while_it_is_being_stopped_can_be_closed(home, tmp_path):
@@ -230,6 +321,30 @@ def test_agent_builds_the_stores_with_its_first_subagent(tmp_path):
     assert {".run-index.sqlite3", "capacity.sqlite3"} <= set(_stores(home))
     assert len(agent.subagents.list_runs()) == 1
     assert owner_capacity.owner_active_count(agent.subagents) == 1
+
+
+def test_the_first_subagent_during_a_look_is_read_again_and_a_changed_index_is_not(tmp_path):
+    """停止正在看的时候，另一个线程派出这个人的第一个子代理：这次作废、再看一次；换了索引文件的照旧报对不上。"""
+    project = tmp_path / "project"
+    project.mkdir()
+    agent = SimpleAgent(AgentConfig(model_backend="echo", my_agent_home=str(tmp_path / "home"), max_subagents=20,
+                                    access_mode="full-access"), project)
+    persistence = agent.subagents.persistence
+    never = persistence._run_index_identity()
+    assert never is None
+    answers = []
+    maker = threading.Thread(target=lambda: answers.append(
+        CreateSubagentsTool(agent).execute({"items": [{"goal": "look"}], "defer_start": True})))
+    maker.start()
+    maker.join(60)
+    assert answers and answers[0].ok, answers
+    with pytest.raises(SubagentRunIndexUnavailable) as first:
+        persistence._require_run_index_identity(never)
+    assert first.value.pending_canonical_commit is True
+    persistence._require_run_index_identity(persistence._run_index_identity())
+    with pytest.raises(SubagentRunIndexUnavailable) as changed:
+        persistence._require_run_index_identity((1, 2))
+    assert changed.value.pending_canonical_commit is False
 
 
 def test_project_without_collaboration_has_no_index_until_the_first_entry(home, monkeypatch):
