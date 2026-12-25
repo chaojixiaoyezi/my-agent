@@ -8,18 +8,18 @@ from __future__ import annotations
 
 import json
 import os
-import sqlite3
 import statistics
 import subprocess
 import sys
 import time
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from agent_py_agent.agent.gateway_parts import input_delivery_service as delivery
+from agent_py_agent.agent.gateway_parts import kept_archive
 from agent_py_agent.agent.gateway_parts import runtime_file_retention as segments
 from agent_py_agent.agent.gateway_parts.io import (
     gateway_lock_retirement_scope,
@@ -36,6 +36,8 @@ from agent_py_agent.agent.gateway_parts.progress_reader import (
 )
 from agent_py_agent.agent.gateway_parts.request_client import GatewayAskExecutionOptions
 from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
+from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.tests.kept_helpers import kept_bytes, kept_exists, put_kept
 from agent_py_agent.tests.test_stage12_gateway_loose_file_packing import _finish
 from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth, _write_stop_fact
 
@@ -53,9 +55,10 @@ def paths(tmp_path, request):
     root = tmp_path / "owners" / request.param / "workspace/runtime/services/gateway"
     root.mkdir(parents=True, mode=0o700)
     paths = gateway_paths_from_root(root)
-    # 先建索引与续点，此后完成的请求在结清时直接发表主件对并登记 cohort。
+    kept_archive._ROUNDS.clear()
     assert not segments.compact_legacy_gateway_terminal_slice(
         paths, now=_NOW - 600, max_ms=5000, unlink_grace_seconds=_WEEK)["errors"]
+    kept_archive._ROUNDS.clear()
     return paths
 
 
@@ -80,7 +83,7 @@ def _request(paths, key, *, created_at=_NOW - 60, completed_at=_NOW, raw=_RAW, s
     _finish(paths, key, new=True, values=_values(paths, key, created_at=created_at, completed_at=completed_at,
                                                  sealed=sealed, **flags))
     stream = paths.done / f"{key}.chunks.jsonl"
-    stream.write_bytes(raw)
+    put_kept(stream, raw, mtime_ns=int(completed_at * 1_000_000_000))
     return stream
 
 
@@ -90,6 +93,7 @@ def _pass(paths, now, *, since=_ACTIVATED, calls=None, max_entries=31):
             calls.append(now)
         return since
 
+    kept_archive._ROUNDS.clear()
     reports = []
     for _ in range(200):
         report = segments.compact_legacy_gateway_terminal_slice(
@@ -111,9 +115,11 @@ def _drained(paths):
         yield
 
 
-def _cohort(paths):
-    with closing(sqlite3.connect(paths.receipt_archive / "terminal-segments.sqlite3")) as db:
-        return dict(db.execute("SELECT name,stream_only FROM terminal_cohort").fetchall())
+def _archived_keys(paths):
+    if not kept_files.has_archive(paths.root):
+        return set()
+    with segments._segment_index(paths) as db:
+        return {(directory, name) for directory, name in db.execute("SELECT directory, name FROM gw_seg_files").fetchall()}
 
 
 def _read(paths, key):
@@ -195,25 +201,27 @@ def test_maintenance_lane_packs_new_nonsealed_stream_after_seven_days(owner_home
     env = owner_home
     paths = env.gateway
     _activate(env)
+    kept_archive._ROUNDS.clear()
     assert not segments.compact_legacy_gateway_terminal_slice(
         paths, max_ms=5000, unlink_grace_seconds=_WEEK)["errors"]
     created = time.time()
     stream = _request(paths, "new-turn", created_at=created, completed_at=created + 1)
     members = [paths.done / "new-turn.json", stream]
-    assert all(path.is_file() for path in members) and _cohort(paths) == {"new-turn.json": 0}
+    assert all(kept_exists(path) for path in members) and not _archived_keys(paths)
 
+    kept_archive._ROUNDS.clear()
     controller, clock = _controller(env, tmp_path, monkeypatch, created + 1 + 8 * _DAY)
     with _drained(paths):
         for _ in range(12):
             clock[0] += 61
             controller.tick()
-            if not stream.exists():
+            if not kept_exists(stream):
                 break
-    assert not any(path.exists() for path in members)
+    assert not any(kept_exists(path) for path in members)
     assert _read(paths, "new-turn") == _RAW
     assert read_request_progress_lines(paths, "new-turn", 1) == (tuple(_RAW.decode().splitlines()[1:]), 3)
     assert lookup_sealed_receipt(paths, _relative(paths, stream)) == _RAW
-    assert _cohort(paths) == {}
+    assert {("requests/done", "new-turn.json"), ("requests/done", "new-turn.chunks.jsonl")} <= _archived_keys(paths)
     # 飞书等非 sealed_v1 客户端不按旧定位器回放：不另写逐请求回执。
     assert _lookup_legacy_sealed_receipt(paths, _relative(paths, stream), deadline=None) is None
 
@@ -244,107 +252,105 @@ def test_young_inflight_and_pending_requests_keep_their_streams(paths):
     write_json_file_atomic(paths.processing / "inflight.json", {"id": "inflight"})
     pending = {flag: _request(paths, flag.replace("_", "-"), **{flag: True})
                for flag in ("delivery_pending", "replay_pending", "outbox_pending", "unconsumed")}
-    originals = {path: path.read_bytes() for path in (young, inflight, *pending.values())}
+    originals = {path: kept_bytes(path) for path in (young, inflight, *pending.values())}
     with _drained(paths):
         _pass(paths, _NOW + 8 * _DAY)
     for path, raw in originals.items():
-        assert path.read_bytes() == raw
+        assert kept_bytes(path) == raw
         assert lookup_sealed_receipt(paths, _relative(paths, path)) is None
-    assert _cohort(paths).get("young.json") == 0
-    assert (paths.done / "young.json").is_file()
+    assert not {entry for entry in _archived_keys(paths) if entry[0] != "input_receipts"}
+    assert kept_exists(paths.done / "young.json")
 
 
-def test_old_stock_stream_stays_loose_and_readable(paths):
+def test_old_stock_stream_is_archived_like_every_other_and_stays_readable(paths):
+    """过程记录进库以后不再分新旧：满七天一样收进归档，读回来一个字节不差。"""
     stream = _request(paths, "old-stock", created_at=_ACTIVATED - 60, raw=_OLD_RAW)
     with _drained(paths):
-        totals = _pass(paths, _NOW + 8 * _DAY)
-    assert totals["cohort_unlinked"] == 2 and totals["cohort_streams_ambiguous"] == 0
-    assert stream.read_bytes() == _OLD_RAW and _read(paths, "old-stock") == _OLD_RAW
-    assert lookup_sealed_receipt(paths, _relative(paths, stream)) is None
-    assert _cohort(paths) == {}
+        _pass(paths, _NOW + 8 * _DAY)
+    assert not kept_exists(stream)
+    assert _read(paths, "old-stock") == _OLD_RAW
+    assert lookup_sealed_receipt(paths, _relative(paths, stream)) == _OLD_RAW
 
 
-def test_unknown_activation_keeps_stream_loose(paths):
+def test_unknown_activation_does_not_hold_a_stream_back(paths):
     stream = _request(paths, "unknown")
     with _drained(paths):
         _pass(paths, _NOW + 8 * _DAY, since=None)
-    assert stream.read_bytes() == _RAW and _cohort(paths) == {}
+    assert not kept_exists(stream) and _read(paths, "unknown") == _RAW
+    assert lookup_sealed_receipt(paths, _relative(paths, stream)) == _RAW
 
 
 @pytest.mark.parametrize("other", ["loose_response", "published_failed"])
-def test_second_stream_candidate_keeps_everything(paths, other):
+def test_second_copy_elsewhere_is_never_touched_and_nothing_is_lost(paths, other):
     stream = _request(paths, "twin")
     other_raw = b'{"event":"delta","text":"other copy"}\n'
     if other == "loose_response":
+        paths.responses.mkdir(parents=True, exist_ok=True)
         (paths.responses / "twin.chunks.jsonl").write_bytes(other_raw)
     else:
         segments._publish(paths, [("requests/failed", "twin.chunks.jsonl", other_raw, None)], legacy=False,
                           now=_NOW, period="day", max_bytes=50 * 1024 * 1024)
     with _drained(paths):
-        totals = _pass(paths, _NOW + 8 * _DAY)
-    assert totals["cohort_streams_ambiguous"] == 1
-    assert stream.read_bytes() == _RAW and _read(paths, "twin") == _RAW
-    assert lookup_sealed_receipt(paths, _relative(paths, stream)) is None
+        _pass(paths, _NOW + 8 * _DAY)
+    assert not kept_exists(stream)
+    assert lookup_sealed_receipt(paths, _relative(paths, stream)) == _RAW
+    # 早年放在 responses/ 的散件照旧排在归档前面读；现在没有代码再往那里写，真有一份也原样留着。
+    assert _read(paths, "twin") == (other_raw if other == "loose_response" else _RAW)
     if other == "loose_response":
         assert (paths.responses / "twin.chunks.jsonl").read_bytes() == other_raw
 
 
-def test_writers_not_drained_keep_stream_until_a_drained_pass(paths):
+def test_closed_stream_has_no_writers_to_wait_for(paths):
+    """在库里的过程记录是收尾时一次写好的，没有别的进程还拿着文件在追加：不必等旧进程都退出。"""
     stream = _request(paths, "later")
-    totals = _pass(paths, _NOW + 8 * _DAY)
-    assert totals["cohort_unlinked"] == 2 and stream.read_bytes() == _RAW
-    assert _cohort(paths) == {"later.json": 1}
-    with _drained(paths):
-        totals = _pass(paths, _NOW + 9 * _DAY)
-    assert totals["cohort_unlinked"] == 1 and not stream.exists()
-    assert _read(paths, "later") == _RAW and _cohort(paths) == {}
+    _pass(paths, _NOW + 8 * _DAY)
+    assert not kept_exists(stream)
+    assert _read(paths, "later") == _RAW
+    assert lookup_sealed_receipt(paths, _relative(paths, stream)) == _RAW
 
 
-def test_sealed_tui_stream_keeps_todays_path(paths):
+def test_sealed_tui_stream_is_found_in_the_archive(paths):
     stream = _request(paths, "tui", sealed=True)
     with _drained(paths):
-        totals = _pass(paths, _NOW + 8 * _DAY)
-    assert totals["cohort_unlinked"] == 3 and totals["cohort_replay_published"] == 1
-    assert not stream.exists() and _read(paths, "tui") == _RAW
-    assert _lookup_legacy_sealed_receipt(paths, _relative(paths, stream), deadline=None) == _RAW
-    assert _cohort(paths) == {}
+        _pass(paths, _NOW + 8 * _DAY)
+    assert not kept_exists(stream) and _read(paths, "tui") == _RAW
+    assert lookup_sealed_receipt(paths, _relative(paths, stream)) == _RAW
 
 
 class _Killed(BaseException):
     pass
 
 
-@pytest.mark.parametrize("stage", ["after_publish", "after_unlink", "before_row_commit"])
+@pytest.mark.parametrize("stage", ["after_append_before_commit", "during_delete", "after_commit_before_confirm"])
 def test_crash_at_each_step_then_rerun(paths, monkeypatch, stage):
     stream = _request(paths, "crash")
-    if stage == "after_publish":
-        name, real = "_verify_publication", segments._verify_publication
+    if stage == "after_append_before_commit":
+        target, name, real = kept_files, "revisions", kept_files.revisions
 
         def killed(*args, **kwargs):
             raise _Killed(stage)
-    elif stage == "after_unlink":
-        name, real = "_remove_verified", segments._remove_verified
+    elif stage == "during_delete":
+        target, name, real = kept_files, "delete_batch_cas", kept_files.delete_batch_cas
 
-        def killed(paths_, parts, before):
-            real(paths_, parts, before)
-            if parts[-1].endswith(".chunks.jsonl"):
-                raise _Killed(stage)
+        def killed(*args, **kwargs):
+            real(*args, **kwargs)
+            raise _Killed(stage)
     else:
-        name, real = "retire_gateway_turn_transition", segments.retire_gateway_turn_transition
+        target, name, real = kept_archive, "_confirm", kept_archive._confirm
 
         def killed(*args, **kwargs):
             raise _Killed(stage)
-    monkeypatch.setattr(segments, name, killed)
+    monkeypatch.setattr(target, name, killed)
     with _drained(paths), pytest.raises(_Killed):
         _pass(paths, _NOW + 8 * _DAY)
-    monkeypatch.setattr(segments, name, real)
-    assert _cohort(paths) == {"crash.json": 0}
+    monkeypatch.setattr(target, name, real)
     assert _read(paths, "crash") == _RAW
     with _drained(paths):
         _pass(paths, _NOW + 8 * _DAY + 60)
-    assert not stream.exists() and _read(paths, "crash") == _RAW
+    assert not kept_exists(stream) and _read(paths, "crash") == _RAW
     assert lookup_sealed_receipt(paths, _relative(paths, stream)) == _RAW
-    assert _cohort(paths) == {}
+    archived = {entry for entry in _archived_keys(paths) if entry[1].startswith("crash.")}
+    assert len(archived) == 6
 
 
 def test_idle_pass_cost_within_one_millisecond(paths):
