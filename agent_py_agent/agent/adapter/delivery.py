@@ -555,7 +555,9 @@ class _GatewayReplyClaimStoreMixin:
 
             db_root, scope, pending_fam, _sent_fam, _active = kept_target
             path = self._pending_path(stable_id)
-            with locked_json_path(path), kept_files.transaction(db_root, scope=scope, durable=cleanup) as conn:
+            # 领取时可一起写下外发意图。调用渠道前必须先把它落盘。
+            durable = cleanup or then is not None
+            with locked_json_path(path), kept_files.transaction(db_root, scope=scope, durable=durable) as conn:
                 if not cleanup and self.was_sent(stable_id):
                     return None
                 current = self._read_pending(path, include_sent=cleanup)
@@ -574,7 +576,7 @@ class _GatewayReplyClaimStoreMixin:
                     claim_expires_at=expires_at,
                 )
                 claimed = claimed if then is None else then(claimed)
-                self._write_kept_pending_in_tx(conn, pending_fam.name, path, claimed, durable=cleanup)
+                self._write_kept_pending_in_tx(conn, pending_fam.name, path, claimed, durable=durable)
                 return claimed
         self._ensure_dirs()
         path = self._pending_path(stable_id)
@@ -645,13 +647,14 @@ class _GatewayReplyClaimStoreMixin:
 
             db_root, scope, pending_fam, _sent_fam, _active = kept_target
             path = self._pending_path(stable_id)
-            with locked_json_path(path), kept_files.transaction(db_root, scope=scope, durable=cleanup) as conn:
+            durable = cleanup or committed.dispatch.get("state") == "dispatch-started"
+            with locked_json_path(path), kept_files.transaction(db_root, scope=scope, durable=durable) as conn:
                 if not cleanup and self.was_sent(stable_id):
                     return None
                 current = self._read_pending(path, include_sent=cleanup)
                 if not _same_record(current, expected):
                     return None
-                self._write_kept_pending_in_tx(conn, pending_fam.name, path, committed, durable=cleanup)
+                self._write_kept_pending_in_tx(conn, pending_fam.name, path, committed, durable=durable)
                 return committed
         self._ensure_dirs()
         path = self._pending_path(stable_id)
