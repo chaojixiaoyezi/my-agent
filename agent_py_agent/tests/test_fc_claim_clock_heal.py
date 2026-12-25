@@ -23,7 +23,10 @@ from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.io import sqlite_pool, sqlite_recovery, sqlite_scope
 from agent_py_agent.agent.io.sqlite_scope import sqlite_owner_lane
-from agent_py_agent.agent.runtime_db.recovery_guard import RuntimeDatabaseDeferred, RuntimeDatabaseRecoveryRequired
+from agent_py_agent.agent.runtime_db.recovery_guard import (
+    RuntimeDatabaseDeferred,
+    RuntimeDatabaseRecoveryRequired,
+)
 from agent_py_agent.agent.scheduler import due_index
 from agent_py_agent.agent.scheduler.dispatch import SchedulerTickPage
 from agent_py_agent.agent.scheduler.due_index import SchedulerClaimClock, SchedulerDueIndexError
