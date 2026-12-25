@@ -32,6 +32,7 @@ from agent_py_agent.agent.owner_activity_index import (
     register_gateway_root_for_home,
 )
 from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.tests._old_release_trees import release_1208
 
 
 def _make_gateway_paths(root: Path) -> GatewayPaths:
@@ -303,17 +304,16 @@ def test_rollback_export_to_legacy_and_1208_readback(tmp_path: Path):
         assert conn.execute("SELECT sha256 FROM files WHERE directory='requests/terminal' AND name='rb1.json'").fetchone() == ("d" * 64,)
         assert conn.execute("SELECT period, max_bytes FROM policy WHERE id=1").fetchone() == ("day", 52428800)
 
-    # If 1208 source exists on host, also verify 1208 code reads back the exported owner_activity DB directly
-    src_1208 = Path("/private/tmp/xh/1208src")
-    if src_1208.is_dir():
-        probe = (
-            "import sys; sys.path.insert(0, %r); "
-            "from agent_py_agent.agent.owner_activity_index import OwnerActivityIndex; "
-            "r = OwnerActivityIndex(%r).row(('feishu', 'users', 'u_rollback')); "
-            "assert r and r['last_activity_at'] == 999.0 and r['next_wake_at'] == 1234.0"
-        ) % (str(src_1208), str(legacy_act))
-        proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
-        assert proc.returncode == 0, f"1208 readback failed: {proc.stderr}"
+    # 再用 1208 原样源码在子进程里直接读导回的 owner_activity 库
+    src_1208 = release_1208()
+    probe = (
+        "import sys; sys.path.insert(0, %r); "
+        "from agent_py_agent.agent.owner_activity_index import OwnerActivityIndex; "
+        "r = OwnerActivityIndex(%r).row(('feishu', 'users', 'u_rollback')); "
+        "assert r and r['last_activity_at'] == 999.0 and r['next_wake_at'] == 1234.0"
+    ) % (str(src_1208), str(legacy_act))
+    proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"1208 readback failed: {proc.stderr}"
 
 
 def test_two_process_concurrent_writes_all_three_stores(tmp_path: Path):
