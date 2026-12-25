@@ -25,8 +25,12 @@ from ..common.cache_freshness import cache_entry_trustworthy
 from ..common.capacity_profile import derived_cache_budget_bytes
 from ..common.json_io import locked_json_path
 from ..common.opaque_id import validate_opaque_id
+from ..contracts.optimization_contracts import require_schema_generation
 from ..gateway_parts.io import (
+    GATEWAY_RECORD_MAX_BYTES,
+    _mark_gateway_request_started,
     locked_file_transition,
+    read_bounded_kept_record,
     update_json_file_atomic,
     write_json_file_atomic,
 )
@@ -245,6 +249,7 @@ def flush_staged_thread_path(path: Path, *, threads_store: ThreadStore | None = 
             from .thread_read_index import publish_thread
 
             dir_before = _stamp(path.parent)
+            _mark_gateway_request_started()
             new_rev = kept_files.write(path, encoded, durable=False)
             def committed():
                 if _THREAD_OVERLAYS.get(path_key) is overlay:
@@ -298,9 +303,7 @@ def _update_locked_kept_row(path, updater):
         check_io_deadline,
         write_private_json_file_atomic_no_newline_unlocked,
     )
-    from ..contracts.optimization_contracts import require_schema_generation
     from ..gateway_parts.io import (
-        _mark_gateway_request_started,
         _read_json_dict_unlocked_report,
         _serialized_matches,
         gateway_cleanup_deadline,
@@ -1775,7 +1778,9 @@ class ThreadStore:
                     else kept_files.transaction(ref.root, scope="user", durable=False, wait_ms=None if blocking else 0)
                 )
                 with tx_outer:
-                    found = kept_files.read_with_stat(path)
+                    found = read_bounded_kept_record(
+                        path, GATEWAY_RECORD_MAX_BYTES, excess_reason="gateway JSON header exceeds bounded read limit",
+                    )
                     if found is None:
                         if not already_in_tx:
                             _drop_thread_overlay(path)
@@ -1801,6 +1806,7 @@ class ThreadStore:
                             raise DataCorruptionError(f"conversation thread is unreadable: {thread_id}")
                         base_payload = parsed
                         prior_publish = False
+                    require_schema_generation(base_payload)
                     base_thread = ConversationThread.from_dict(base_payload)
                     step_publish = True
                     step_noop = False
@@ -1817,6 +1823,7 @@ class ThreadStore:
                         publish_index=publish_index,
                         on_publish_decision=on_kept_decision,
                     )
+                    require_schema_generation(result_payload)
                     updated_thread = ConversationThread.from_dict(result_payload)
                     if step_noop and overlay is None:
                         return _clone_cached_thread(updated_thread)
@@ -1841,6 +1848,7 @@ class ThreadStore:
                         from .thread_read_index import publish_thread
 
                         dir_before = _stamp(self.storage.threads_dir)
+                        _mark_gateway_request_started()
                         new_rev = kept_files.write(path, encoded, durable=False)
                         def committed():
                             if overlay is not None and _THREAD_OVERLAYS.get(path_key) is overlay:
