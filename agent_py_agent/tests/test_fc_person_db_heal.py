@@ -13,22 +13,31 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.capability.config import CapabilityConfig
-from agent_py_agent.agent.conversation import BackgroundMainAgentRuntime, BackgroundMainAgentScheduler
+from agent_py_agent.agent.conversation import (
+    BackgroundMainAgentRuntime,
+    BackgroundMainAgentScheduler,
+)
 from agent_py_agent.agent.conversation.channels import DeliveryContext
 from agent_py_agent.agent.conversation.control_commands import parse_conversation_control
 from agent_py_agent.agent.conversation.host_actor import actor_from_scope
 from agent_py_agent.agent.conversation.models import ConversationThread
 from agent_py_agent.agent.conversation.runtime import BackgroundRunRequest
 from agent_py_agent.agent.conversation.store import ConversationStore
-from agent_py_agent.agent.conversation.store_threads import _clear_cached_threads, _evict_binding_cache_for_path
+from agent_py_agent.agent.conversation.store_threads import (
+    _clear_cached_threads,
+    _evict_binding_cache_for_path,
+)
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts.control_service import GatewayControlScope
 from agent_py_agent.agent.gateway_parts.schedule_control import execute_schedule_control
 from agent_py_agent.agent.io.sqlite_pool import open_budgeted_sqlite
 from agent_py_agent.agent.io.sqlite_probe import _require_no_local_database_handles
 from agent_py_agent.agent.io.sqlite_scope import sqlite_connection_scope
-from agent_py_agent.agent.runtime_db.recovery_guard import retire_idle_runtime_connections, sqlite_wakeup
-from agent_py_agent.agent.scheduler.execution import validate_delivery_origin
+from agent_py_agent.agent.runtime_db.recovery_guard import (
+    retire_idle_runtime_connections,
+    sqlite_wakeup,
+)
+from agent_py_agent.agent.scheduler.execution import prepare_execution, validate_delivery_origin
 from agent_py_agent.agent.scheduler.tool import ScheduleTool
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.user_space import kept_files
@@ -87,7 +96,7 @@ def _chat(case, kind):
 
 
 # 函数用途: 通过正式工具创建向来源会话报告的监控。
-def _monitor(case, thread, identity):
+def _monitor(case, thread, identity, *, mode='followup'):
     agent = case.agent
     actor = actor_from_scope(agent, SimpleNamespace(**identity), thread.thread_id, 'create')
     agent._current_run_params = SimpleNamespace(request_id='create', task_id='', host_channel_actor=actor,
@@ -96,7 +105,7 @@ def _monitor(case, thread, identity):
         grant_synthetic_group_monitor_capability(agent, actor, members={actor.actor_id})
     created = ScheduleTool(agent).execute({'action': 'create', 'name': '水位提醒', 'prompt': '检查水位',
         'description': '每十分钟向本聊天报告水位', 'schedule_kind': 'every', 'every_seconds': 600,
-        'delivery': {'mode': 'origin'}, 'execution': {'mode': 'followup'}})
+        'delivery': {'mode': 'origin'}, 'execution': {'mode': mode}})
     assert created.ok, created.output
     return case.repo.get_job(json.loads(created.output)['job']['job_id'])
 
@@ -277,3 +286,103 @@ def test_unproven_origin_tells_owner_once_and_shows_reason(tmp_path):
     for text in ('/schedule', '/schedule ' + job['alias']):
         result = execute_schedule_control(case.agent, parse_conversation_control(text), scope)
         assert result.ok and '原聊天' in result.message
+    history, errors = case.repo.history(job_id=job['job_id'])
+    assert not errors and len(history) == 2 and all('原聊天' in row['error_message'] for row in history)
+
+
+# 函数用途: 第一轮前整个会话表损坏，没有别的对话也只通知登记过的本人或原群创建人。
+@pytest.mark.parametrize('kind', ['user', 'group'])
+def test_no_chat_remains_only_the_creator_gets_the_notice(tmp_path, kind):
+    case = _start(tmp_path, kind)
+    _old_threads(case)
+    thread, identity = _chat(case, kind)
+    job = _monitor(case, thread, identity)
+    _damage(case, 'root', thread)
+    for n in range(2):
+        case = _start(tmp_path, kind)
+        due = case.repo.get_job(job['job_id'])['next_run_at']
+        case.scheduler.tick(now=due)
+        case.scheduler.tick(now=due + 1)
+        assert not case.agent.backend.prompts
+        assert not case.store.threads.resolve(**identity)
+        if n == 0:
+            [(sent, message, _)] = case.sent
+            assert sent.target == identity['channel_user_id']
+            assert '水位提醒' in message.content and '原聊天' in message.content and message.content.count('。') == 1
+        else:
+            assert not case.sent
+
+
+# 函数用途: 在唤醒前损坏时，直接使用本轮已经冻结的来源；下次重启再到期仍然发送一次。
+@pytest.mark.parametrize('kind,mode', [('user', 'followup'), ('group', 'isolated')])
+def test_current_queued_proof_survives_repeat_damage(tmp_path, kind, mode):
+    case = _start(tmp_path, kind)
+    _old_threads(case)
+    source, identity = _chat(case, kind)
+    job = _monitor(case, source, identity, mode=mode)
+    due = job['next_run_at']
+    [queued] = case.repo.reserve_due_runs(now=due)
+    frozen = prepare_execution(case.agent.scheduler_service, queued, now=due)
+    assert frozen['execution_context']['origin_thread_id'] == source.thread_id
+    for damage in ('root', 'both'):
+        _damage(case, damage, source)
+        case = _start(tmp_path, kind)
+        case.scheduler.tick(now=due)
+        case.scheduler.tick(now=due)
+        [(sent, message, _)] = case.sent
+        assert sent.target == ('oc_group' if kind == 'group' else 'ou_home')
+        assert '已按计划完成' in message.content
+        assert sent.thread_id != source.thread_id
+        source = case.store.threads.resolve(**identity)
+        assert sent.thread_id == source.thread_id
+        due = case.repo.get_job(job['job_id'])['next_run_at']
+
+
+# 函数用途: 冻结记录与创建人、原会话或原群冲突时，不能向旁观者或别的聊天发送结果。
+@pytest.mark.parametrize('kind,changed', [
+    ('user', {'channel_user_id': 'ou_witness'}),
+    ('user', {'thread_id': 'other'}),
+    ('group', {'channel_conversation_id': 'oc_different'}),
+    ('group', {'channel_user_id': 'ou_witness'}),
+])
+def test_conflicting_frozen_address_never_authorizes_a_result(tmp_path, kind, changed):
+    witness = _start(tmp_path, 'witness')
+    other, _ = _chat(witness, 'witness')
+    case = _start(tmp_path, kind)
+    _old_threads(case)
+    thread, identity = _chat(case, kind)
+    job = _monitor(case, thread, identity)
+    due = job['next_run_at']
+    [queued] = case.repo.reserve_due_runs(now=due)
+    binding = {**thread.channel_bindings[0].to_dict(), **changed}
+    case.repo.prepare_run_context(queued['run_id'], {'origin_thread_id': thread.thread_id,
+        'origin_bindings': [binding], 'defined_model_policy': 'inherit',
+        'source_selection_revision': thread.model_selection_revision})
+    _damage(case, 'root', thread)
+    case = _start(tmp_path, kind)
+    case.scheduler.tick(now=due)
+    witness.scheduler.tick(now=due)
+    assert not witness.sent and not witness.store.messages.recent(other.thread_id)
+    assert not case.agent.backend.prompts
+    assert all(context.target == identity['channel_user_id'] and '已按计划完成' not in envelope.content
+               for context, envelope, _ in case.sent)
+    history, errors = case.repo.history(job_id=job['job_id'])
+    assert not errors and len(history) == 1 and '原聊天' in history[0]['error_message']
+
+
+# 函数用途: 先写原聊天，再写大量历史，截断后保留下来的老行必须继续沿用，不能一律另开。
+def test_cut_with_readable_origin_keeps_its_identity(tmp_path):
+    case = _start(tmp_path, 'user')
+    source, identity = _chat(case, 'user')
+    job = _monitor(case, source, identity)
+    case.scheduler.tick(now=job['next_run_at'])
+    due = case.repo.get_job(job['job_id'])['next_run_at']
+    _old_threads(case)
+    kept_files.remove(case.store.storage.bindings_path)
+    _damage(case, 'half', source)
+    case = _start(tmp_path, 'user')
+    case.scheduler.tick(now=due)
+    [(sent, message, _)] = case.sent
+    assert '已按计划完成' in message.content
+    assert sent.thread_id == source.thread_id == case.store.threads.resolve(**identity).thread_id
+    assert list(case.db.parent.glob('runtime.db.damaged-*'))

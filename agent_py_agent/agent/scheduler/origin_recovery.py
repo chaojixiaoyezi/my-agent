@@ -96,15 +96,22 @@ def _open_threads(agent, job, address):
         validate(source)
     if plan_id != source_id:
         plan, error = threads.load_report_uncached(plan_id)
-        if error or (plan is not None and (source is not None or plan.owner_id != home.owner_id
-                or plan.owner_home != owner['owner_home'] or plan.channel_bindings
-                or plan.metadata.get(EXECUTION_ORIGIN_KEY) != {'kind': 'scheduled', 'binding': binding,
-                    'source_thread_id': source_id, 'operation_key': job['source_request_id']})):
-            raise KeyError('监控执行会话与冻结来源不一致')
+        if error:
+            raise KeyError('监控执行会话读取失败')
+        if plan is not None:
+            reference = plan.metadata.get(EXECUTION_ORIGIN_KEY)
+            if (source is not None or plan.owner_id != home.owner_id or plan.owner_home != owner['owner_home']
+                    or plan.channel_bindings or not isinstance(reference, dict)
+                    or not reference.get('operation_key') or reference['operation_key'] not in (
+                        job['source_request_id'], job['job_id'])
+                    or reference != {'kind': 'scheduled', 'binding': binding,
+                        'source_thread_id': source_id, 'operation_key': reference['operation_key']}):
+                raise KeyError('监控执行会话与冻结来源不一致')
     if source is None:
         source = threads.get_or_create({**owner, **address}, validate_existing=validate)
     if plan_id == source_id:
         return source, source.thread_id
+    # 重新建档用计划编号标识本次宿主操作，不冒用创建时的请求。
     plan = ensure_execution_thread(agent, source.thread_id, job['job_id'], kind='scheduled', source_binding=binding)
     return source, plan.thread_id
 

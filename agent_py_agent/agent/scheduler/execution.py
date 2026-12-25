@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING
 from . import watchdog
 from .delivery_policy import TARGET_DELIVERY_MODES
 from .effect_scope import _canonical_scheduled_root
-from .monitor_attention import reports_to_chat
 from .execution_policy import (
     freeze_fallback_actor,
     local_execution_origin,
@@ -24,6 +23,7 @@ from .execution_policy import (
     owner_managed_monitor,
     scheduled_execution_metadata,
 )
+from .monitor_attention import reports_to_chat
 
 if TYPE_CHECKING:
     from ..conversation.models import ConversationThread

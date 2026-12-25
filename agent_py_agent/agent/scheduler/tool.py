@@ -56,7 +56,12 @@ from .execution_policy import (
     normalize_execution,
     validate_execution_for_agent,
 )
-from .monitor_attention import NoticePolicyError, notice_switch_patch, notice_switch_settings, origin_problem
+from .monitor_attention import (
+    NoticePolicyError,
+    notice_switch_patch,
+    notice_switch_settings,
+    origin_problem,
+)
 from .monitor_state import (
     MonitorAssetChange,
     MonitorAssetInputError,
