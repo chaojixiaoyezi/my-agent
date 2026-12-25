@@ -1137,6 +1137,8 @@ class SubagentRunIndex:
             db.execute(
                 "UPDATE meta SET value=1 WHERE key IN ('current_membership_revision', 'skill_reference_revision')"
             )
+            # 这份临时的空索引没有自己的编号：正在建的那个还没定，问的人不能把这里随机生成的当成它的记下来。
+            db.execute("DELETE FROM meta WHERE key='index_generation_id'")
             db.commit()
             db.execute("PRAGMA query_only=ON").close()
             yield db

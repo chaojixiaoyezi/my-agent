@@ -145,12 +145,13 @@ def test_a_lock_file_in_the_writing_is_not_a_subagent(home, monkeypatch):
 def test_reading_while_the_index_is_built_for_the_first_time(home, monkeypatch, moment):
     """停止正好在第一次建索引的那十几毫秒里来看：照还没有过子代理回答，不报读不出，也不用再看一次。"""
     service, reader = _service(home), _service(home)
-    never, answers = reader._run_index_identity(), []
+    never, answers, numbers = reader._run_index_identity(), [], []
     assert never is None
 
     def look():
         current = reader.list_current_runs_report(statuses=("RUNNING",), tolerate_pending=True)
         reader._require_run_index_identity(never)
+        numbers.append(owner_capacity._index_generation(reader.run_index))
         answers.append((current.runs, current.complete, reader.run_index.readiness(), reader.root_run_statuses(["root-1"], limit=10)))
 
     def look_from_another_thread():
@@ -184,6 +185,10 @@ def test_reading_while_the_index_is_built_for_the_first_time(home, monkeypatch, 
     assert answers == [empty]
     look()
     assert answers[1:] == [empty]
+    # 建的中途问到的编号只是按文件临时给的，建好以后大家拿到的都是写在库里的那一个。
+    assert numbers[0].split(":")[0] in ("empty", "legacy-ino")
+    assert numbers[1] == service.run_index.index_generation_id() == owner_capacity._index_generation(service.run_index)
+    assert numbers[1].startswith("uuid:")
     assert not run_index._BEING_BUILT
     _finish_maintenance(service)
 
