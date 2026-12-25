@@ -243,9 +243,10 @@ def test_cold_segments_restore_through_1203_readers(tmp_path, capsys, legacy_sou
 
     code, repeated = _run_cli(capsys, owner, *gateway_args, "--apply")
     assert code == 0 and repeated["state"] == "ready", repeated
+    # 再做一遍也是同样的结果；网关那一份会重新核一遍再写回，所以只看总数和文件本身。
     for lane in ("compact_evidence_pack", "gateway_terminal_pack"):
-        assert repeated[lane]["restored"] == 0
-        assert repeated[lane]["unchanged"] == applied[lane]["indexed"]
+        assert repeated[lane]["restored"] + repeated[lane]["unchanged"] == applied[lane]["indexed"]
+    assert all(path.read_bytes() == expected for path, expected in original_bytes.items())
 
 
 @pytest.mark.parametrize("missing", ["index", "volume"])

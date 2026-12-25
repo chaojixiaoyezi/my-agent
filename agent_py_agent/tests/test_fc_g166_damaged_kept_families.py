@@ -6,7 +6,6 @@
 """
 from __future__ import annotations
 
-import errno
 import json
 import logging
 import os
@@ -91,7 +90,6 @@ def _held_records_for(caplog: pytest.LogCaptureFixture, target: Path) -> list[lo
 
 def _run_family_damage_check(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     family_name: str,
     damage_kind: str,
@@ -121,7 +119,6 @@ def _run_family_damage_check(
     _write_legacy(other_good_path, other_bytes)
 
     bad_bytes_before: bytes | None = None
-    blocked = [False]
     real_read_bytes = Path.read_bytes
 
     if damage_kind == "truncated_json":
@@ -137,16 +134,11 @@ def _run_family_damage_check(
         bad_path.mkdir(parents=True, exist_ok=True)
         (bad_path / "keep.txt").write_bytes(b"dir-untouched")
     elif damage_kind == "permission_denied":
+        if os.name == "nt" or os.geteuid() == 0:
+            pytest.skip("权限位拦不住 root，Windows 没有这种权限位")
         bad_bytes_before = repaired_bytes
         _write_legacy(bad_path, bad_bytes_before)
-        blocked[0] = True
-
-        def guarded_read_bytes(self: Path) -> bytes:
-            if blocked[0] and self == bad_path:
-                raise PermissionError(errno.EACCES, "Permission denied", str(self))
-            return real_read_bytes(self)
-
-        monkeypatch.setattr(Path, "read_bytes", guarded_read_bytes)
+        os.chmod(bad_path, 0)
     else:
         raise AssertionError(f"unexpected damage_kind: {damage_kind}")
 
@@ -212,11 +204,11 @@ def _run_family_damage_check(
                     f"{family_name}({damage_kind}): 不可读文件不应导入 kept_files"
                 )
                 assert bad_path.is_file(), f"{family_name}({damage_kind}): 不可读文件被误删或丢失"
+                os.chmod(bad_path, 0o600)
                 assert real_read_bytes(bad_path) == bad_bytes_before, (
                     f"{family_name}({damage_kind}): 不可读文件内容被篡改"
                 )
 
-                blocked[0] = False
                 repaired_ns = time.time_ns() + 1_000_000_000
                 os.utime(bad_path, ns=(repaired_ns, repaired_ns))
 
@@ -235,20 +227,18 @@ def test_families_count_matches_all_57_registered_families() -> None:
 @pytest.mark.parametrize("family_name", _ALL_FAMILY_NAMES)
 def test_truncated_json_all_57_families(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     family_name: str,
 ) -> None:
-    _run_family_damage_check(tmp_path, monkeypatch, caplog, family_name, "truncated_json")
+    _run_family_damage_check(tmp_path, caplog, family_name, "truncated_json")
 
 
 @pytest.mark.parametrize("damage_kind", _OTHER_FOUR_DAMAGE_KINDS)
 @pytest.mark.parametrize("family_name", _FIVE_SAMPLE_FAMILIES)
 def test_other_four_damage_modes_across_five_families(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     family_name: str,
     damage_kind: str,
 ) -> None:
-    _run_family_damage_check(tmp_path, monkeypatch, caplog, family_name, damage_kind)
+    _run_family_damage_check(tmp_path, caplog, family_name, damage_kind)

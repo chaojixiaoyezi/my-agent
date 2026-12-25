@@ -90,7 +90,9 @@ def _claim_transfer_receipt(old: dict, new: dict, proof: object) -> dict | None:
     """原 claim 锁内将请求端的明确接续证据和本地持久代次做 CAS。"""
     if not isinstance(proof, dict):
         return None
-    previous = _gateway_claim_generation(old.get("gateway_execution_identity"))
+    # 1117 的 claim 上没有代次，死去的那一代只记在原请求里；原执行者是不是真的退出了，仍由调用方按登记的进程核对。
+    recorded = old if "gateway_execution_identity" in old else {"gateway_execution_identity": proof.get("predecessor")}
+    previous = _gateway_claim_generation(recorded["gateway_execution_identity"])
     successor = _gateway_claim_generation(new.get("gateway_execution_identity"))
     request_id = proof.get("request_id")
     thread_id = new["thread_id"]

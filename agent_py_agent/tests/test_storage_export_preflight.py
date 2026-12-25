@@ -39,6 +39,7 @@ def test_required_export_needs_the_installed_version(tmp_path, selected, monkeyp
     before = generation._metadata(path)
     package = tmp_path / "older.run"
     package.write_bytes(b"inert")
+    wiring.take_shells_for_older_packages(monkeypatch)
 
     def unavailable(*args):
         raise ValueError("synthetic detail")

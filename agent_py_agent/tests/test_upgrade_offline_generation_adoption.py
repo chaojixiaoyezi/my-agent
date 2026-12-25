@@ -625,9 +625,9 @@ def test_busy_owner_and_future_generation_block_switch_and_retry_succeeds(
     assert "schema_generation" not in _metadata(cold_a / "runtime.db")
     assert "schema_generation" not in _metadata(cold_b / "runtime.db")
 
-    # 场景 2：某个 owner 存在未来代际 (> 2) -> 拒绝，current 不切，zero mutation
+    # 场景 2：某个 owner 存在这一版不认识的代际 (> 3) -> 拒绝，current 不切，zero mutation
     with closing(sqlite3.connect(cold_b / "runtime.db")) as conn:
-        conn.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES('schema_generation', '3')")
+        conn.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES('schema_generation', '4')")
         conn.commit()
     with pytest.raises(adoption.RuntimeGenerationAdoptionError) as future_err:
         installer.install(_bundle(tmp_path / "v2b", "v2b"), prefix)
@@ -646,6 +646,26 @@ def test_busy_owner_and_future_generation_block_switch_and_retry_succeeds(
     assert ok["runtime_db_generation_adoption"]["state"] == "completed"
     assert _metadata(cold_a / "runtime.db")["schema_generation"] == "2"
     assert _metadata(cold_b / "runtime.db")["schema_generation"] == "2"
+
+
+def test_owners_already_on_the_new_layout_do_not_block_the_next_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """2026-12-25 用真的安装包演练：换到新存储布局（代际 3）以后，下一次更新、重装同一版都被这里拒绝。"""
+    monkeypatch.setattr(installer, "active_processes", lambda _: [])
+    prefix = tmp_path / "install"
+    installer.install(_bundle(tmp_path / "pre", "v1"), prefix)
+    switched, cold = prefix / "data/owners/local/alice", prefix / "data/owners/providers/feishu/users/bob"
+    _seed_local_externalized_owner(switched)
+    _seed_local_externalized_owner(cold)
+    with closing(sqlite3.connect(switched / "runtime.db")) as conn:
+        conn.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES('schema_generation', '3')")
+        conn.commit()
+    before = _metadata(switched / "runtime.db")
+
+    done = installer.install(_bundle(tmp_path / "v2", "v2"), prefix)["runtime_db_generation_adoption"]
+    assert (prefix / "current").resolve() == prefix / "releases/v2" and done["state"] == "completed"
+    assert {row["owner"]: (row["status"], row["reason"]) for row in done["owners"] if row["status"] != "missing"} == {
+        "local/alice": ("verified", "already_storage_layout"), "providers/feishu/users/bob": ("adopted", "adopted_tool_result_blob_v1")}
+    assert _metadata(switched / "runtime.db") == before
 
 
 def test_incomplete_enumeration_blocks_upgrade(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

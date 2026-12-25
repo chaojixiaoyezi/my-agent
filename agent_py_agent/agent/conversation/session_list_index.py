@@ -729,8 +729,11 @@ class _OlderTaskList(NamedTuple):
         def rows(table: str, columns: str) -> list:
             return old.execute(f"SELECT {columns} FROM {table}").fetchall() if table in tables else []
 
+        meta = {str(key): str(value) for key, value in rows("meta", "key, value")}
+        for name in ("generation", "revision", "task_change_position"):
+            int(meta.get(name) or 0)  # 不是整数就在这里报错，整份旧小库按读不出来处理
         return cls(
-            {str(key): str(value) for key, value in rows("meta", "key, value")},
+            meta,
             {str(path) for (path,) in rows("entries", "path")},
             [(str(path), int(position)) for path, position in rows("task_changes", "path, position")],
             [(str(path), int(position), int(birth), int(deleted), float(at))
@@ -1045,6 +1048,8 @@ class SessionListIndex:
             try:
                 with older.database(self.path) as old:
                     known = None if old is None else _OlderTaskList.read(old)
+            except (ValueError, TypeError) as exc:  # keep: 里面的值认不得，和读不出来一样：只从会话记录重建
+                logger.warning("SESSION_TASK_LIST_OLDER_INDEX_SKIPPED path=%s error=%s", self.path, exc)
             except sqlite3.DatabaseError as exc:  # keep: 旧列表库读不出来就只从会话记录重建，外面拿着的续点作废
                 if sqlite_error_details(exc).get("category") in {"busy", "locked"}:
                     raise

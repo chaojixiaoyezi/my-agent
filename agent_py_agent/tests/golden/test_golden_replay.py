@@ -144,7 +144,7 @@ def test_replayer_reads_committed_terminal_after_loose_file_is_packed(tmp_path):
     canonical = recovery._commit_gateway_terminal_request(paths, paths.processing / name, paths.done, request_id, terminal)
     write_json_file_atomic(paths.responses / name, response)
     recovery.mark_gateway_terminal_projection_complete(paths, request_id, response)
-    assert not canonical.exists()
+    assert not os.path.lexists(canonical)
 
     player = SimpleNamespace(gateway=SimpleNamespace(paths=lambda: paths))
     observed = Replayer.payload(player, request_id, terminal=True)

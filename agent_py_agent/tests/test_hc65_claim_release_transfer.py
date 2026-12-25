@@ -225,6 +225,38 @@ def test_native_process_exit_or_cross_process_release(lane, release):
         process.close()
 
 
+def test_claim_of_1117_without_a_generation_goes_to_the_same_request_once_its_process_is_gone(lane):
+    """1117 的 claim 上没有执行代次。原进程还在就不让；进程没了，同一请求拿着自己记的上一代就能接着做，别的请求不行。"""
+    store, thread_id = lane
+    context = multiprocessing.get_context("spawn")
+    parent, child = context.Pipe()
+    process = context.Process(target=_child_claim, args=(store.storage.root, thread_id, child), kwargs={"release": False})
+    process.start()
+    child.close()
+    try:
+        assert parent.poll(35), "子进程未发布原 claim"
+        predecessor_id = parent.recv()
+        path = store.storage.background_claim_path(thread_id)
+        update_json_file_atomic(path, lambda row: {key: value for key, value in row.items() if key != "gateway_execution_identity"})
+        successor = {**_request(thread_id, _NEW), "claim_transfer": _proof(thread_id)}
+        assert store.claims.acquire(successor) is None
+        parent.send("leave")
+        process.join(15)
+        assert process.exitcode == 0
+        other = {**successor, "task_id": "gateway:another", "claim_transfer": {**_proof(thread_id), "request_id": "another"}}
+        for refused in (_request(thread_id, _NEW), other, {**successor, "claim_transfer": {**_proof(thread_id), "predecessor": None}}):
+            assert store.claims.acquire(refused) is None
+        taken = store.claims.acquire(successor)
+        assert taken["transfer"] == {**_proof(thread_id), "predecessor_claim_id": predecessor_id}
+    finally:
+        parent.close()
+        process.join(5)
+        if process.is_alive():
+            process.terminate()
+            process.join(5)
+        process.close()
+
+
 def test_expired_pinned_claim_from_unverifiable_source_is_not_replaced(lane):
     store, thread_id = lane
     with conversation_run_lane(_runner(

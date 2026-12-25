@@ -9,11 +9,11 @@ import hashlib
 import logging
 import math
 import uuid
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from ..backends.reasoning_control import normalize_reasoning_level
-from ..common.fast_dataclass import fast_frozen, slot_setter
+from ..common.fast_dataclass import fast_frozen, fast_replace, slot_setter
 from ..settings.decision_settings_schema import empty_decision_settings
 from .business_contracts import BusinessExecutionContext
 from .capability_selection_state import (
@@ -804,7 +804,7 @@ def with_user_activity(thread: ConversationThread, request_id: str, current: flo
     generation = generation if type(generation) is int and generation >= 0 else 0
     metadata.update(last_user_activity_at=current, user_activity_generation=generation + 1,
                     last_user_activity_request_id=request_id)
-    return replace(thread, metadata=metadata, updated_at=max(thread.updated_at, current))
+    return fast_replace(thread, metadata=metadata, updated_at=max(thread.updated_at, current))
 
 
 # LLM: 旧记录没有这个键时为空；只接受非空字符串列表，形状不符整体按空处理（状态查询回落为逐条核读），不从活动集推断。

@@ -138,7 +138,7 @@ def test_context_bundle_first_write_is_private_and_byte_stable(tmp_path: Path, o
 
     assert json_path.name == "bundle-private.json"
     assert markdown_path.name == "bundle-private.md"
-    assert not json_path.exists() and not markdown_path.exists()
+    assert not os.path.lexists(json_path) and not os.path.lexists(markdown_path)
     assert not latest_json.exists() and not latest_markdown.exists()
     assert _mode(archive) == archive_mode
     assert _mode(archive.parent) == owner_home_mode

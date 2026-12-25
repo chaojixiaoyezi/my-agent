@@ -494,7 +494,7 @@ class _StatusRequestCounts(ReadView):
         if seeded is None:
             return
         data, published_at, coverage = seeded
-        encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        encoded = hot_json.dumps(data, ensure_ascii=False, compact=True).encode("utf-8")
         with self._published:
             if entry.snapshot is not None or self._scopes.get(entry.key) is not entry:
                 return

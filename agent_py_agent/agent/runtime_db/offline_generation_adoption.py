@@ -809,8 +809,12 @@ def _inspect_target(target: RuntimeDbAdoptionTarget) -> tuple[dict[str, Any], bo
                         ),
                         False,
                     )
-                metadata_present, generation, raw_value = _read_adoption_generation(conn)
+                metadata_present, generation, raw_value = read_runtime_schema_generation(conn)
                 has_blobs = has_live_tool_result_blobs(conn)
+                if generation == RUNTIME_DB_SCHEMA_GENERATION_STORAGE:
+                    # 已经是新的存储布局：核对用的就是要装的这一版，它认得，没有什么要接管。更旧的包用自己的核对拒绝。
+                    return _owner_record(target, status="verified", reason="already_storage_layout", generation=generation,
+                                         has_live_blobs=has_blobs), False
                 if not metadata_present:
                     if has_blobs:
                         raise _AdoptionFailure(
