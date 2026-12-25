@@ -89,7 +89,7 @@ export PATH="$HOME/.local/bin:$PATH"
 
 1. 等当前任务结束，退出本安装的所有 TUI；上传新版 `.run` 和配套 `SHA256SUMS`。
 2. 执行 `sha256sum -c SHA256SUMS`，然后 `bash 新包.run --update --prefix /app/.my-agent`。
-3. 用同一固定入口查看 `--version` 并进入 TUI。更新器自动保存并恢复原先开启的 Gateway 和 adapter，不必提前手工停止它们；原来关闭的服务继续保持关闭。
+3. 用同一固定入口查看 `--version` 并进入 TUI。更新器自动停下并重新启动 Gateway 和 adapter，不必提前手工停止它们。更新成功后 Gateway 一定会启动；配置好的飞书适配器和已启用的 Supervisor 用户服务即使更新前是关着的，也会一起启动，不需要的请在更新后停掉。
 
 更新前请确认旧数据来源可信、数据目录内没有挂载的其他目录，并暂停本安装之外仍可写入数据目录的程序。更新器确认停服、候选包校验通过后，会在 `<prefix>/data` 内移除当前账户所属目录和单链接普通文件的同组/他人写权限；不跟随链接、不改文件内容，并打印处理和跳过的条目数。未展开目录只计一次，不代表已检查其后代；原有完整性盘点仍会拒绝不能读取的必需目录。收紧模式位不证明旧内容的历史来源；对来源存疑的数据，先隔离并与可信备份核对。新启动器使用 `umask 077` 防止再生成这类文件。
 
@@ -99,8 +99,8 @@ export PATH="$HOME/.local/bin:$PATH"
 省略 `--prefix` 时自动识别当前账户的原安装；存在多个安装时要求明确选原路径，填成新的路径会拒绝建立第二套 Gateway。
 深层自定义安装目录用显式 `--prefix` 更新，仍校验同一账户、路径与原安装标记，不要求登录 HOME 或环境变量保持不变。
 从 `.20261012.8` 更新须使用新包的 `bash … --update` 入口；旧 CLI 不具备新版的离线 update 子命令。
-旧版未声明排空协议，更新器沿原 CLI 执行 `gateway stop --stop-background --background-timeout 30`；因此先等任务结束。
-新版 `drain.v1` 版本先排空请求再停止。更新器复用 canonical owner/runtime 服务目录，不用当前工作目录或安装器的 HOME 猜 PID 地址。
+更新器不等正在进行的任务：它马上执行 `gateway stop --timeout 3 --kill`，没说完的那一轮在新版启动后续上或给出说明。不想打断谁，就先等任务结束再更新。
+更新器复用 canonical owner/runtime 服务目录，不用当前工作目录或安装器的 HOME 猜 PID 地址。
 旧版心跳丢失启动通道时，更新器明确从原 registry 的 `channels[].name` 快照迁移；空、非法或冲突记录会在停服务前拒绝更新。
 
 从 `20261222.2` 或更早的版本升上来时，第一次启动要先把旧的小文件接进数据库：普通机器几秒，几十万个旧文件的机器一两分钟。更新器最多等 10 分钟，就绪了马上往下走。每个人第一次说话时还会接一次自己的旧文件，普通用户不到一秒，只有他自己等。手工启动时用 `gateway start --ready-timeout 600`。
@@ -112,6 +112,22 @@ export PATH="$HOME/.local/bin:$PATH"
 同版本不同内容拒绝覆盖；传输损坏不切换当前版本。更新保留 data 内的配置、历史和工作文件原字节。
 不自动变更 Linux HOME、不迁移其它 my-agent 安装；安装服务器只切换该 prefix 的发行版本，不操作开发仓库。
 保留旧程序不等于数据库降级方案；本临时更新流程不承诺跨任意未来数据 schema 的自动回退。
+
+### 更新时自动换掉的旧出厂值
+
+配置文件里明写着旧版出厂值的几项，更新时换成新版的出厂值，注释和用户自己改过的值都不动，换了哪些会打印出来。
+1117 出厂关着的事件中心（`gateway_event_hub_ring_events`、`gateway_event_fallback_poll_seconds`）换成 `auto`，
+维护分片 `retention_scan_slice_ms` 从 25 换成 75；1208 让空闲线程留 30 秒的 `gateway_worker_idle_retire_seconds` 换成 1 秒，空闲时少占内存。
+下面这些旧值照旧保留，功能和容量与更新前一样，想要新出厂值的自己改：
+
+| 配置项 | 1117 写在文件里的值 | 新版出厂值 |
+|---|---|---|
+| `enable_memory_search_tool` | false | true |
+| `enable_file_syntax_diagnostics` | false | true |
+| `tool_discovery_cache_pin_enabled` | false | true |
+| `compact_landmark_max_tokens` | 20000 | 4000 |
+| `gateway_stop_timeout` | 20 | 5 |
+| 并发和排队的上限（`gateway_*_inflight_limit`、`gateway_http_*`、`gateway_native_stream_max`、`owner_agent_pool_max_agents`） | 固定数字 | auto（按机器算，不会比旧数字小） |
 
 ### 从 1117 或 1203 更新时核对审批开关
 

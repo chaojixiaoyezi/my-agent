@@ -439,6 +439,12 @@ _UPGRADEABLE_DEFAULTS = (
     ("background_admin_threads_per_owner", ("16",), "64"),
     ("background_threads_per_owner", ("4",), "2"),
     ("background_owner_workers", ("8", "32"), "128"),
+    # 1117 出厂关着事件中心、维护分片 25 毫秒，1208 出厂让空闲线程留 30 秒；旧值留着，新版会反复轮询、多占内存。
+    # 退回 1117 时它不认识 auto，会记一条提醒并用自己的出厂值，也就是这里换掉的旧值。
+    ("gateway_event_hub_ring_events", ("0",), "auto"),
+    ("gateway_event_fallback_poll_seconds", ("0.0", "0"), "auto"),
+    ("retention_scan_slice_ms", ("25",), "75"),
+    ("gateway_worker_idle_retire_seconds", ("30.0", "30"), "1.0"),
 )
 # 缺失键的值及中文说明取自发行模板，不复制一套出厂默认。
 _NEW_CONCURRENCY_KEYS = (

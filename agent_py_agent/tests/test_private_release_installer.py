@@ -149,6 +149,25 @@ def test_initialize_data_migrates_old_defaults_and_adds_new_keys(tmp_path):
     assert config.read_text(encoding="utf-8") == text
 
 
+# LLM: 压测用的是新出厂值，老机器的配置文件里却明写着旧出厂值；不换掉，升上来的机器和测过的就不是同一个样子。
+# 函数用途: 1117、1208 写进配置的旧节奏值换成现在随包模板的值，用户自己改过的不动。
+def test_upgrade_brings_the_old_pace_to_the_packaged_one(tmp_path):
+    template = (Path(__file__).resolve().parents[1] / "config" / "agent_config.yaml").read_text(encoding="utf-8")
+    old = {"gateway_event_hub_ring_events": "0", "gateway_event_fallback_poll_seconds": "0.0",
+           "retention_scan_slice_ms": "25", "gateway_worker_idle_retire_seconds": "30.0"}
+    text = "".join(f"{key}: {value}  # 说明\n" for key, value in old.items())
+    prefix, release, config = _prepare(tmp_path, config_text=text, template=template)
+    installer.initialize_data(prefix, release)
+    migrated = config.read_text(encoding="utf-8")
+    assert {key: _value(migrated, key) for key in old} == {key: _value(template, key) for key in old}
+    assert migrated.count("# 说明") == len(old)
+    own = {"gateway_event_hub_ring_events": "512", "gateway_event_fallback_poll_seconds": "5",
+           "retention_scan_slice_ms": "40", "gateway_worker_idle_retire_seconds": "12.5"}
+    config.write_text("".join(f"{key}: {value}\n" for key, value in own.items()), encoding="utf-8")
+    installer.upgrade_existing_config_defaults(config, template)
+    assert {key: _value(config.read_text(encoding="utf-8"), key) for key in own} == own
+
+
 # LLM: 自定义值不属于已知旧出厂值，保持原字节；带引号旧默认的行内注释也保留。
 # 函数用途: 验证有限迁移不覆盖用户自定义容量或其它内容。
 def test_upgrade_keeps_custom_values_and_inline_comments(tmp_path):
