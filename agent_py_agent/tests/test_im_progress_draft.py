@@ -202,11 +202,11 @@ def test_snapshot_replaces_previous_candidate_without_flooding(tmp_path):
         _claim_owner='owner'
         store=None
 
-        def _dispatch_message(self,record,text,message):
+        def _dispatch_message(self,record,text,message,*,draft,last):
             assert text=='新候选内容'
-            return record,True
+            return replace(record,progress_draft=draft),True
 
-        def _commit_progress(self,record,cursor):
+        def _commit_progress(self,record,cursor,last=False):
             return replace(record,progress_cursor=cursor)
 
     worker=Worker()

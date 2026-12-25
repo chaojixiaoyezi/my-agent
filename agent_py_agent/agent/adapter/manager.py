@@ -888,10 +888,9 @@ class _ChannelIngressCoordinator:
             return
         adapter = self._manager._adapters.get(record.channel)
         if adapter is not None:
-            adapter.clear_progress_placeholder(
-                record.user_id,
-                record.progress_handle,
-            )
+            # 要等渠道回应的事不放进写账的那一笔里。
+            self._manager._reply_delivery.store.after_commit(
+                partial(adapter.clear_progress_placeholder, record.user_id, record.progress_handle))
 
 
 # LLM: 启动前用原 Agent 数据根与部署 token 同次绑定提交及对账；开关开且凭据不可读时拒绝启动，

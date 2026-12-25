@@ -51,8 +51,8 @@ from .models import AdapterOptions
 
 # 适配器常驻进程每隔多久把自己的状态写进 adapter_state.json（channel_health 按 30 秒判陈旧）。
 ADAPTER_STATE_WRITE_INTERVAL_SECONDS = 10.0
-# 停止请求独立短轮询，不把状态心跳提高到每秒多次写盘。
-ADAPTER_STOP_POLL_INTERVAL_SECONDS = 0.2
+# 停止请求独立短轮询，不把状态心跳提高到每秒多次写盘；和网关自己看停止文件一样，每半秒看一眼。
+ADAPTER_STOP_POLL_INTERVAL_SECONDS = 0.5
 # 状态写入失败的进程内记录：只记内存，不做 IO；下一次写成功时一并写进状态文件，让恢复过程可见。
 _ADAPTER_STATE_WRITE_HEALTH: dict[str, object] = {"failures": 0, "last_error": {}}
 _adapter_logger = logging.getLogger("agent_py_agent.adapter")
@@ -379,9 +379,7 @@ def _wait_for_adapter_shutdown(manager: ChannelManager, gpaths, stop_event: thre
     try:
         while not stop_event.is_set() and not _stop_request_matches_current_process(stop_path):
             timeout = min(ADAPTER_STOP_POLL_INTERVAL_SECONDS, max(0.0, next_state_write - time.monotonic()))
-            if stop_event.wait(timeout) or _stop_request_matches_current_process(stop_path):
-                break
-            if time.monotonic() < next_state_write:
+            if stop_event.wait(timeout) or time.monotonic() < next_state_write:
                 continue
             extra = {"channels": manager.runtime_channel_statuses()}
             if requested_channel is not None:

@@ -579,12 +579,12 @@ def test_post_claim_failure_does_not_abort_sibling_delivery_or_clear_claim(tmp_p
         polled.add(record.stable_id)
         return None if record.stable_id == pending.stable_id else 'ready response'
 
-    def claim_then_break_lock(record, *, owner, now, ttl):
-        claimed = real_claim(record, owner=owner, now=now, ttl=ttl)
+    def claim_then_break_lock(record, *, owner, now, ttl, then):
+        claimed = real_claim(record, owner=owner, now=now, ttl=ttl, then=then)
         if claimed is not None and claimed.stable_id == bad.stable_id:
             lock = store._pending_path(record.stable_id).with_suffix('.json.lock')
             lock.unlink()
-            lock.mkdir()  # 真实 claim 已落盘，外发意图的 CAS 将遇到目录锁。
+            lock.mkdir()  # 领取和“正要外发”已经一起落盘；发出去以后，写“已发”会遇到目录锁。
         return claimed
 
     monkeypatch.setattr(store, 'claim', claim_then_break_lock)
@@ -594,13 +594,14 @@ def test_post_claim_failure_does_not_abort_sibling_delivery_or_clear_claim(tmp_p
     worker.enqueue(good)
     worker.enqueue(pending)
     assert worker.run_once() == 1
-    assert deliveries == [good.stable_id]
+    assert deliveries == [bad.stable_id, good.stable_id]
     current = PendingGatewayReply.from_dict(json.loads(store._pending_path(bad.stable_id).read_text()))
     assert current.claim_owner == worker._claim_owner and current.claim_epoch == 1
+    assert current.dispatch["state"] == "dispatch-started"  # 留着这一项，谁也不会再发一遍
+    assert worker.run_once() == 0 and deliveries == [bad.stable_id, good.stable_id]
     assert not store.was_sent(bad.stable_id)
     assert pending.stable_id in polled
     current_pending = PendingGatewayReply.from_dict(json.loads(store._pending_path(pending.stable_id).read_text()))
     assert current_pending.claim_owner == '' and current_pending.claim_epoch == 0
-    messages = [item.message for item in caplog.records if 'GATEWAY_REPLY_RECORD_PROCESSING_FAILED' in item.message]
-    assert len(messages) == 1 and 'delivery_outcome=unknown' in messages[0]
-    assert 'storage_outcome=unknown' in messages[0]
+    messages = [item.message for item in caplog.records if 'receipt persistence failed' in item.message]
+    assert len(messages) == 1 and bad.request_id in messages[0]

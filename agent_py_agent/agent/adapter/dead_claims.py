@@ -21,12 +21,13 @@ _LOGGER = logging.getLogger(__name__)
 
 
 # LLM: 进程号用完会再发给别人，所以主机和起始时间一起写进名字，重启后的适配器凭这三样认得出它死没死。
+#   起始时间这一刻问不出来就空着：空的认不出死活，照旧等租约到期。
 # 函数用途: 给本进程的一个工作者起认领用的名字。
 def claimant_name(kind: str) -> str:
     from ..gateway_parts.daemon_metadata import build_process_identity
 
     identity = build_process_identity()
-    return f"{kind}:{identity['pid']}:{uuid.uuid4().hex}:{identity['host_id']}:{identity['start_time']}"
+    return f"{kind}:{identity['pid']}:{uuid.uuid4().hex}:{identity['host_id']}:{identity['start_time'] or ''}"
 
 
 # LLM: 只有查实了才算死：别的主机、认不出的名字（上一版写的、配置里自己起的）、系统不让问的，都不算。

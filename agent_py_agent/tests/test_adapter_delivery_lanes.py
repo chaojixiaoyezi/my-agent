@@ -162,7 +162,7 @@ def test_sender_interrupt_reaches_the_background_loop_without_writing_a_sent_rec
     observed = []
     ended = threading.Event()
 
-    def interrupted(record, *, owner, now, ttl):
+    def interrupted(record, *, owner, now, ttl, then):
         raise InterruptedError('local sender stopped')
 
     def note_signal(args):

@@ -45,7 +45,7 @@ def test_wait_consumes_existing_stop_request_without_waiting(wait_case, monkeypa
 
 
 # LLM: 请求在一次短等待中出现须立刻收起循环；真实文件不mock，虚拟时钟避免墙钟抖动。
-# 函数用途: 验证运行中发布停止请求最多经过一个0.2秒等待片。
+# 函数用途: 验证运行中发布停止请求最多经过一个等待片。
 def test_wait_observes_stop_request_within_one_short_slice(wait_case, monkeypatch):
     case = wait_case
     clock, delays = [0.0], []
@@ -54,7 +54,7 @@ def test_wait_observes_stop_request_within_one_short_slice(wait_case, monkeypatc
     # LLM: 只替代Event等待，推进时钟并真实写入停止文件；禁止无限循环或长等待。
     # 函数用途: 在首个等待片中发布停止请求。
     def publish(timeout):
-        assert 0 < timeout <= 0.2
+        assert 0 < timeout <= adapter.ADAPTER_STOP_POLL_INTERVAL_SECONDS
         assert not delays
         delays.append(timeout)
         clock[0] += timeout
@@ -63,7 +63,7 @@ def test_wait_observes_stop_request_within_one_short_slice(wait_case, monkeypatc
 
     monkeypatch.setattr(case.event, "wait", publish)
     adapter._wait_for_adapter_shutdown(case.manager, case.paths, case.event, requested_channel="feishu")
-    assert delays == [0.2]
+    assert delays == [adapter.ADAPTER_STOP_POLL_INTERVAL_SECONDS]
     case.writes.assert_not_called()
     assert not case.stop_path.exists()
 
@@ -79,7 +79,7 @@ def test_short_polling_preserves_state_write_interval(wait_case, monkeypatch):
     # LLM: 虚拟等待有次数上限，不能靠永不返回的替身掩盖产品忙循环。
     # 函数用途: 推进二十秒正常等待后设置停止事件。
     def advance(timeout):
-        assert 0 < timeout <= 0.2
+        assert 0 < timeout <= adapter.ADAPTER_STOP_POLL_INTERVAL_SECONDS
         assert len(delays) < 110
         delays.append(timeout)
         clock[0] += timeout

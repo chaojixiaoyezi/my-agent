@@ -1,7 +1,7 @@
 """单一虚构用户的本地收发账；不用飞书服务。"""
 import json
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -221,7 +221,7 @@ def test_census_waits_for_first_publication_without_building_the_ledger(tmp_path
         assert not kept_files.is_name_marked(tmp_path, "gateway_channel_delivery_pending_ledger", scope="gateway")
 
 
-def _worker(tmp_path, **steps):
+def _worker(tmp_path, facts=None, **steps):
     store = GatewayIngressStore(tmp_path / "channel-delivery")
     calls = {"prepare_payload": lambda record: {"goal": record.content},
              "submit_payload": lambda record: {"ok": True, "request_id": "request"},
@@ -229,35 +229,110 @@ def _worker(tmp_path, **steps):
              "handoff_reply": lambda record: None, **steps}
     worker = GatewayAdapterDeliveryWorker(store, reply_worker=SimpleNamespace(), **calls)
     record = build_gateway_ingress_record(channel="feishu", user_id="owner", conversation_id="room", provider_message_id="message",
-                                          content="hello", metadata={"owner_id": "owner"}, timestamp=1, now=1)
+                                          content="hello", metadata={"owner_id": "owner", **(facts or {})}, timestamp=1, now=1)
     assert store.put_if_absent(record)[1]
     return worker, store, record
 
 
-def _changes(store):
-    return kept_files.change_token(store.root / "ingress" / "records")
+@contextmanager
+def _written_states():
+    """这段时间里，入站记录各写成了什么状态，一次写入一项。"""
+    real, seen = GatewayIngressStore._write_kept_indexed_in_tx, []
+
+    def note(conn, kidx, path, row):
+        seen.append(row.state)
+        real(conn, kidx, path, row)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(GatewayIngressStore, "_write_kept_indexed_in_tx", staticmethod(note))
+        yield seen
 
 
-def test_a_message_is_claimed_again_only_before_it_waits_for_the_channel(tmp_path):
+def test_a_plain_message_is_written_three_times_after_it_was_accepted(tmp_path):
     held = []
     with kept_files.writable_process_scope():
         worker, store, record = _worker(tmp_path, handoff_reply=lambda row: held.append(row))
-        before = _changes(store)
-        assert worker._process_record(record, 10.0) == 1
-        assert _changes(store) == before + 6  # 四步各写一次，领了两次
+        with _written_states() as written:
+            assert worker._process_record(record, 10.0) == 1
+        assert written == ["payload_ready", "submitted", "completed"]  # 领取和备好正文一笔；交给回复和办完一笔
         done = store._read_record(store._record_path(record.ingress_id))
-    assert (done.state, done.claim_owner, done.claim_expires_at, done.claim_epoch) == ("completed", "", 0.0, 2)
-    assert held[0].claim_owner == worker._claim_owner and held[0].claim_epoch == 2
+    assert (done.state, done.claim_owner, done.claim_expires_at, done.claim_epoch) == ("completed", "", 0.0, 1)
+    assert (held[0].state, held[0].claim_owner, held[0].claim_epoch) == ("placeholder_ready", worker._claim_owner, 1)
+    assert held[0].progress_handle == done.progress_handle == "card"
+
+
+@pytest.mark.parametrize("facts", [{"media": [{"kind": "image"}]}, {"feishu_parent_id": "om_parent"}, {"feishu_chat_type": "group"}])
+def test_a_message_that_needs_more_than_its_own_text_is_claimed_before_anything_is_fetched(tmp_path, facts):
+    with kept_files.writable_process_scope():
+        def prepare(row):
+            stored = store._read_record(store._record_path(row.ingress_id))
+            assert (stored.state, stored.claim_owner) == ("prepared", worker._claim_owner)
+            return {"goal": row.content}
+
+        worker, store, record = _worker(tmp_path, facts=facts, prepare_payload=prepare)
+        with _written_states() as written:
+            assert worker._process_record(record, 10.0) == 1
+        assert written == ["prepared", "payload_ready", "submitted", "completed"]
 
 
 def test_messages_that_arrive_together_are_all_submitted_before_anyone_waits_for_the_channel(tmp_path):
     with kept_files.writable_process_scope():
         worker, store, record = _worker(tmp_path, advance_submission=lambda record: pytest.fail("the channel comes later"))
-        assert worker._process_record(record, 10.0, one_turn=True) == 0
+        assert worker._process_record(record, 10.0, crowded=lambda: True) == 0
         left = store._read_record(store._record_path(record.ingress_id))
         assert (left.state, left.claim_owner) == ("submitted", "")
         worker._advance_submission = lambda record: GatewayIngressAdvance(state="placeholder_ready", progress_handle="card")
-        assert worker._process_record(left, left.updated_at, one_turn=True) == 1
+        assert worker._process_record(left, left.updated_at, crowded=lambda: True) == 1
+
+
+def test_a_message_goes_on_to_the_channel_while_a_place_is_free(tmp_path):
+    with kept_files.writable_process_scope():
+        worker, store, record = _worker(tmp_path)
+        assert worker._process_record(record, 10.0, crowded=lambda: False) == 1
+        assert store._read_record(store._record_path(record.ingress_id)).claim_epoch == 1
+
+
+@pytest.mark.parametrize("failing", ["handoff", "completion"])
+def test_a_reply_that_could_not_be_registered_keeps_its_placeholder_for_the_next_try(tmp_path, monkeypatch, failing):
+    registered = []
+
+    def handoff(row):
+        if failing == "handoff" and not registered:
+            registered.append("refused")
+            raise OSError("disk full")
+        with kept_files.transaction(kept_files.resolve_kept_dir_ref(store.root / "pending").root) as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS handed (handle TEXT)")
+            conn.execute("INSERT INTO handed VALUES (?)", (row.progress_handle,))
+
+    with kept_files.writable_process_scope():
+        worker, store, record = _worker(tmp_path, handoff_reply=handoff,
+                                        advance_submission=_only_once(GatewayIngressAdvance("placeholder_ready", progress_handle="card")))
+        if failing == "completion":
+            real = store.commit_claim
+
+            def commit(expected, replacement, **options):
+                if replacement.state == "completed" and not registered:
+                    registered.append("refused")
+                    raise OSError("disk full")
+                return real(expected, replacement, **options)
+
+            monkeypatch.setattr(store, "commit_claim", commit)
+        assert worker._process_record(record, 10.0) == 1  # 原来的两步：先记住占位编号，再登记
+        done = store._read_record(store._record_path(record.ingress_id))
+        with kept_files.read_connection(kept_files.resolve_kept_dir_ref(store.root / "pending").root) as conn:
+            handed = [row[0] for row in conn.execute("SELECT handle FROM handed")]
+    assert registered == ["refused"] and handed == ["card"]
+    assert (done.state, done.progress_handle) == ("completed", "card")
+
+
+def _only_once(answer):
+    given = []
+
+    def step(_record):
+        assert not given, "the placeholder is sent only once"
+        given.append(answer)
+        return answer
+    return step
 
 
 def test_a_stop_command_leaves_the_stop_lane_before_its_answer_is_sent(tmp_path):
@@ -269,9 +344,7 @@ def test_a_stop_command_leaves_the_stop_lane_before_its_answer_is_sent(tmp_path)
 
     with kept_files.writable_process_scope():
         worker, store, record = _worker(tmp_path, advance_submission=advance)
-        assert worker._process_record(record, 10.0, one_turn=True) == 0
-        submitted = store._read_record(store._record_path(record.ingress_id))
-        assert worker._process_record(submitted, submitted.updated_at, one_turn=True) == 0
+        assert worker._process_record(record, 10.0, crowded=lambda: False) == 0
         left = store._read_record(store._record_path(record.ingress_id))
         assert (left.state, left.claim_owner, asked) == (INGRESS_STOP_REPLY_PENDING, "", ["submitted"])
 
@@ -294,10 +367,36 @@ def test_every_step_renews_the_claim_it_keeps(tmp_path, monkeypatch):
         return {"ok": True, "request_id": "request"}
 
     with kept_files.writable_process_scope():
-        worker, store, record = _worker(tmp_path, prepare_payload=slow({"goal": "hello"}), submit_payload=note, handoff_reply=note,
-                                        advance_submission=slow(GatewayIngressAdvance(state="placeholder_ready")))
+        def submit(row):
+            answer = note(row)
+            clock[0] += worker._claim_ttl - 1
+            return answer
+
+        def advance(row):
+            seen.append(row.claim_expires_at - clock[0])
+            return GatewayIngressAdvance(state="placeholder_ready")
+
+        worker, store, record = _worker(tmp_path, facts={"media": [{"kind": "image"}]}, prepare_payload=slow({"goal": "hello"}),
+                                        submit_payload=submit, advance_submission=advance)
         assert worker._process_record(record, clock[0]) == 1
     assert seen == [worker._claim_ttl, worker._claim_ttl]
+
+
+def test_a_claim_that_still_has_time_is_not_written_again_only_to_move_its_end(tmp_path):
+    ends = []
+
+    def submit(row):
+        ends.append(row.claim_expires_at)
+        return {"ok": True, "request_id": "request"}
+
+    def advance(row):
+        ends.append(row.claim_expires_at)
+        return GatewayIngressAdvance(state="placeholder_ready")
+
+    with kept_files.writable_process_scope():
+        worker, _store, record = _worker(tmp_path, submit_payload=submit, advance_submission=advance)
+        assert worker._process_record(record, 10.0) == 1
+    assert len(ends) == 2 and ends[0] == ends[1]
 
 
 def test_a_stop_between_two_steps_gives_the_message_back_at_once(tmp_path):
@@ -306,7 +405,7 @@ def test_a_stop_between_two_steps_gives_the_message_back_at_once(tmp_path):
         return {"goal": "hello"}
 
     with kept_files.writable_process_scope():
-        worker, store, record = _worker(tmp_path, prepare_payload=prepare)
+        worker, store, record = _worker(tmp_path, facts={"media": [{"kind": "image"}]}, prepare_payload=prepare)
         assert worker._process_record(record, 10.0) == 0
         left = store._read_record(store._record_path(record.ingress_id))
         assert (left.state, left.claim_owner) == ("payload_ready", "")

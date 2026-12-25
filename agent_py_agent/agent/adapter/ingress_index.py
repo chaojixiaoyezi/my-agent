@@ -407,6 +407,8 @@ _KEPT_INGRESS_QUARANTINE_FAMILY = "gateway_channel_ingress_quarantine"
 _LAST_GW_DB_IDENTITY: dict[str, tuple[int, int]] = {}
 _CLOSE_HOOK_REGISTERED = False
 
+# LLM: 一条飞书消息要写好几笔，每多一棵树就多写一页：主键就是表本身，不另带一棵；state 只分“没办完 / completed”，
+#   中间走到哪一步看原件，步骤变了就不必动按它筛的索引；还没有请求号的行，请求号留空，不进那条索引。
 _GW_INGRESS_DDL = (
     """CREATE TABLE IF NOT EXISTS gw_ingress_entries (
         ingress_id TEXT PRIMARY KEY,
@@ -414,7 +416,7 @@ _GW_INGRESS_DDL = (
         created_at REAL NOT NULL,
         due_at REAL NOT NULL,
         expires_at REAL
-    )""",
+    ) WITHOUT ROWID""",
     """CREATE INDEX IF NOT EXISTS idx_gw_ingress_pending
         ON gw_ingress_entries(created_at, ingress_id) WHERE state != 'completed'""",
     """CREATE INDEX IF NOT EXISTS idx_gw_ingress_due
@@ -427,7 +429,7 @@ _GW_INGRESS_DDL = (
         urgent INTEGER NOT NULL,
         due_at REAL NOT NULL,
         created_at REAL NOT NULL
-    )""",
+    ) WITHOUT ROWID""",
     """CREATE INDEX IF NOT EXISTS idx_gw_ingress_lane_order
         ON gw_ingress_lanes(scope, created_at, ingress_id)""",
     """CREATE TABLE IF NOT EXISTS gw_ingress_lane_heads (
@@ -435,7 +437,7 @@ _GW_INGRESS_DDL = (
         ingress_id TEXT NOT NULL,
         urgent INTEGER NOT NULL,
         due_at REAL NOT NULL
-    )""",
+    ) WITHOUT ROWID""",
     """CREATE INDEX IF NOT EXISTS idx_gw_ingress_lane_due
         ON gw_ingress_lane_heads(urgent, due_at, ingress_id)""",
     """CREATE TABLE IF NOT EXISTS gw_ingress_auth (
@@ -443,7 +445,7 @@ _GW_INGRESS_DDL = (
         channel TEXT NOT NULL,
         user_id TEXT NOT NULL,
         created_at REAL NOT NULL
-    )""",
+    ) WITHOUT ROWID""",
     """CREATE INDEX IF NOT EXISTS idx_gw_ingress_auth_scope
         ON gw_ingress_auth(channel, user_id, created_at, ingress_id)""",
     """CREATE INDEX IF NOT EXISTS idx_gw_ingress_auth_age
@@ -452,27 +454,52 @@ _GW_INGRESS_DDL = (
         ingress_id TEXT PRIMARY KEY,
         owner_id TEXT NOT NULL,
         message_ref TEXT NOT NULL,
-        request_id TEXT NOT NULL,
-        request_ref TEXT NOT NULL,
+        request_id TEXT,
+        request_ref TEXT,
         target_turn_id TEXT NOT NULL
-    )""",
+    ) WITHOUT ROWID""",
     """CREATE INDEX IF NOT EXISTS idx_gw_ingress_corr_message_ref
         ON gw_ingress_correlation(message_ref, ingress_id)""",
-    """CREATE INDEX IF NOT EXISTS idx_gw_ingress_corr_request_id
-        ON gw_ingress_correlation(request_id, ingress_id)""",
     """CREATE INDEX IF NOT EXISTS idx_gw_ingress_corr_request_ref
-        ON gw_ingress_correlation(request_ref, ingress_id)""",
+        ON gw_ingress_correlation(request_ref, ingress_id) WHERE request_ref IS NOT NULL""",
     """CREATE TABLE IF NOT EXISTS gw_ingress_quarantine (
         name TEXT PRIMARY KEY,
         expires_at REAL NOT NULL
-    )""",
+    ) WITHOUT ROWID""",
     """CREATE INDEX IF NOT EXISTS idx_gw_ingress_quarantine_expires
         ON gw_ingress_quarantine(expires_at, name)""",
     """CREATE TABLE IF NOT EXISTS gw_ingress_meta (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
-    )""",
+    ) WITHOUT ROWID""",
 )
+# 定位表各列的名字，头一个是主键；写入值按这里的先后给。
+_INDEX_COLUMNS = {
+    "gw_ingress_entries": ("ingress_id", "state", "created_at", "due_at", "expires_at"),
+    "gw_ingress_lanes": ("ingress_id", "scope", "urgent", "due_at", "created_at"),
+    "gw_ingress_lane_heads": ("scope", "ingress_id", "urgent", "due_at"),
+    "gw_ingress_auth": ("ingress_id", "channel", "user_id", "created_at"),
+    "gw_ingress_correlation": ("ingress_id", "owner_id", "message_ref", "request_id", "request_ref", "target_turn_id"),
+    "ch_delivery_pending": ("key", "stable_id", "created_at", "due_at", "watch_kind", "request_id"),
+}
+
+
+# LLM: 整行重写会把这一行的每条索引都删掉再插一遍，值没变也照写；这里先看一眼，只把变了的几列写进去，没动到的索引就不动。
+# 函数用途: 让定位表里的这一行变成给定的样子（None 表示不该有这一行）；已经是了就一个字也不写。
+def settle_index_row(conn: sqlite3.Connection, table: str, key: str, values: tuple | None) -> None:
+    key_column, *columns = _INDEX_COLUMNS[table]
+    stored = conn.execute(f"SELECT {','.join(columns)} FROM {table} WHERE {key_column}=?", (key,)).fetchone()
+    if values is None:
+        if stored is not None:
+            conn.execute(f"DELETE FROM {table} WHERE {key_column}=?", (key,))
+        return
+    if stored is None:
+        conn.execute(f"INSERT INTO {table}({key_column},{','.join(columns)}) VALUES (?{',?' * len(columns)})", (key, *values))
+        return
+    changed = [(column, new) for column, old, new in zip(columns, stored, values, strict=True) if old != new]
+    if changed:
+        conn.execute(f"UPDATE {table} SET {','.join(column + '=?' for column, _new in changed)} WHERE {key_column}=?",
+                     (*(new for _column, new in changed), key))
 
 
 def _on_kept_close(root: Path | None) -> None:
@@ -598,10 +625,10 @@ def stale_projection_pages(root, scope, query, params, *, limit):
             return
 
 
-def resolve_kept_ingress_root(
-    spool_root: Path | None, *, create: bool = True
-) -> tuple[Path, bool, tuple[int, int] | None] | None:
-    """判断入站 spool 是否归 gateway_state.sqlite3 保管，返回 (gw_root, initialized, db_id) 或 None。"""
+def resolve_kept_ingress_root(spool_root: Path | None, *, create: bool = True) -> tuple[Path, bool] | None:
+    """判断入站 spool 是否归 gateway_state.sqlite3 保管，返回 (gw_root, initialized) 或 None。
+
+    库文件是不是被换掉了不在这里看：接下来每次拿连接都会核对。"""
     if spool_root is None:
         return None
     from ..user_space import kept_files
@@ -613,23 +640,22 @@ def resolve_kept_ingress_root(
     if rec_ref is None or quar_ref is None:
         return None
     gw_root = rec_ref.root
-    cur_id = refresh_gateway_kept_db_identity(gw_root)
     rec_marked = kept_files.is_family_marked(gw_root, rec_ref.family)
     quar_marked = kept_files.is_family_marked(gw_root, quar_ref.family)
     if rec_marked and quar_marked:
         if kept_files.is_writable_process():
             kept_files.active_dir(records_dir)
             kept_files.active_dir(quarantine_dir)
-        return gw_root, True, cur_id
+        return gw_root, True
     if not kept_files.is_writable_process():
         if rec_marked or quar_marked:
-            return gw_root, True, cur_id
+            return gw_root, True
         return None
     if not create and not rec_marked and not quar_marked and not (spool_root / "ingress").exists():
-        return gw_root, False, cur_id
+        return gw_root, False
     kept_files.active_dir(records_dir)
     kept_files.active_dir(quarantine_dir)
-    return gw_root, True, cur_id
+    return gw_root, True
 
 
 class KeptIngressIndex:
@@ -790,10 +816,8 @@ class KeptIngressIndex:
             full = conn.execute("SELECT 1 FROM gw_ingress_auth LIMIT 1 OFFSET ?", (total - 1,)).fetchone()
             if scoped or full:
                 return False
-            conn.execute(
-                "INSERT OR REPLACE INTO gw_ingress_auth VALUES (?, ?, ?, ?)",
-                (record.ingress_id, record.channel, record.user_id, record.created_at),
-            )
+            settle_index_row(conn, "gw_ingress_auth", record.ingress_id,
+                             (record.channel, record.user_id, record.created_at))
         return True
 
     def settle_in_tx(
@@ -814,8 +838,9 @@ class KeptIngressIndex:
         ingress = correlation = lane = None
         if record is not None and not awaiting_auth:
             due = max(record.created_at, record.next_attempt_at, record.claim_expires_at if record.claim_owner else 0.0)
-            expires = record.updated_at + _KEPT_INGRESS_RETENTION_SECONDS if record.state == "completed" else None
-            ingress = (record.state, record.created_at, due, expires)
+            done = record.state == "completed"
+            expires = record.updated_at + _KEPT_INGRESS_RETENTION_SECONDS if done else None
+            ingress = (record.state if done else "open", record.created_at, due, expires)
             if not record.auth_expired:
                 from .protocol import provider_message_reference
 
@@ -824,8 +849,8 @@ class KeptIngressIndex:
                 correlation = (
                     record.owner_id,
                     provider_message_reference(record.provider_message_id),
-                    request_id,
-                    provider_message_reference(request_id),
+                    request_id or None,
+                    provider_message_reference(request_id) or None,
                     str(submission.get("target_turn_id") or ""),
                 )
             if record.state != "completed":
@@ -837,43 +862,14 @@ class KeptIngressIndex:
             (ingress_id,),
         ).fetchone()
         scopes = {row[0] for row in (old_lane, lane) if row is not None}
-        if auth is None:
-            if unreadable_reason is None:
-                conn.execute("DELETE FROM gw_ingress_auth WHERE ingress_id = ?", (ingress_id,))
-        else:
-            conn.execute(
-                "INSERT OR REPLACE INTO gw_ingress_auth VALUES (?, ?, ?, ?)",
-                (ingress_id, *auth),
-            )
-        if ingress is None:
-            conn.execute("DELETE FROM gw_ingress_entries WHERE ingress_id = ?", (ingress_id,))
-        else:
-            conn.execute(
-                "INSERT INTO gw_ingress_entries(ingress_id, state, created_at, due_at, expires_at) "
-                "VALUES (?, ?, ?, ?, ?) ON CONFLICT(ingress_id) DO UPDATE SET "
-                "state=excluded.state, created_at=excluded.created_at, "
-                "due_at=excluded.due_at, expires_at=excluded.expires_at",
-                (ingress_id, *ingress),
-            )
-        if correlation is None:
-            conn.execute("DELETE FROM gw_ingress_correlation WHERE ingress_id = ?", (ingress_id,))
-        else:
-            conn.execute(
-                "INSERT OR REPLACE INTO gw_ingress_correlation"
-                "(ingress_id, owner_id, message_ref, request_id, request_ref, target_turn_id) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (ingress_id, *correlation),
-            )
-        if lane is None:
-            conn.execute("DELETE FROM gw_ingress_lanes WHERE ingress_id = ?", (ingress_id,))
-        else:
-            conn.execute("INSERT OR REPLACE INTO gw_ingress_lanes VALUES (?, ?, ?, ?, ?)", (ingress_id, *lane))
+        if auth is not None or unreadable_reason is None:
+            settle_index_row(conn, "gw_ingress_auth", ingress_id, auth)
+        settle_index_row(conn, "gw_ingress_entries", ingress_id, ingress)
+        settle_index_row(conn, "gw_ingress_correlation", ingress_id, correlation)
+        settle_index_row(conn, "gw_ingress_lanes", ingress_id, lane)
         for scope in scopes:
             head = self._lane_head_in_tx(conn, scope)
-            if head is None:
-                conn.execute("DELETE FROM gw_ingress_lane_heads WHERE scope = ?", (scope,))
-            else:
-                conn.execute("INSERT OR REPLACE INTO gw_ingress_lane_heads VALUES (?, ?, ?, ?)", head)
+            settle_index_row(conn, "gw_ingress_lane_heads", scope, None if head is None else tuple(head)[1:])
         if update_token:
             self._sync_token_in_tx(conn, _KEPT_INGRESS_RECORD_FAMILY)
 

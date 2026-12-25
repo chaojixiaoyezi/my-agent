@@ -16486,10 +16486,10 @@
     {
       "name": "ADAPTER_STOP_POLL_INTERVAL_SECONDS",
       "file": "agent_py_agent/cli/adapter.py",
-      "value": 0.2,
+      "value": 0.5,
       "unit": "秒",
       "category": "其它",
-      "description": "停止请求独立短轮询，不把状态心跳提高到每秒多次写盘。"
+      "description": "停止请求独立短轮询，不把状态心跳提高到每秒多次写盘；和网关自己看停止文件一样，每半秒看一眼。"
     },
     {
       "name": "_CLI_AUDIT_COUNT",

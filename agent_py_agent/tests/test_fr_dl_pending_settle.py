@@ -304,33 +304,40 @@ def test_shared_restart_keeps_typed_totals_in_original_cursor_not_another_file(t
     assert not case.calls
 
 
-@pytest.mark.parametrize('state', ('unsettled_intent', 'not_yet_indexed'))
-def test_projection_uncertainty_keeps_the_same_pending_record(tmp_path, state):
+def test_projection_uncertainty_keeps_the_same_pending_record(tmp_path):
+    now = time.time()
+    case = fixture(tmp_path, 'local')
+    row = example('not_yet_indexed', now)
+    pending = case.store._pending_path(row.stable_id)
+    case.store.put_if_absent(row)
+    before = kept_bytes(pending)
+    with kept_files.transaction(case.home.owner_home_dir, scope='user') as db:
+        db.execute('DELETE FROM ch_delivery_pending WHERE key=?', (pending.stem,))
+    for _ in range(8):
+        tick(case, now)
+    assert kept_bytes(pending) == before and not case.store.was_sent(row.stable_id)
+
+
+def test_records_from_before_the_update_are_settled_without_another_message(tmp_path):
+    """旧小库里没结清的标记只说明那份索引可能过时；接进库时按原件重建了索引，就照常了结，这个人不用再发一次主动消息。"""
     from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
         private_projection_connection,
     )
 
     now = time.time()
     case = fixture(tmp_path, 'local')
-    row = example(state, now)
-    pending = case.store._pending_path(row.stable_id)
-    if state == 'unsettled_intent':
-        # 旧小库中未结清的意图确实存在，不能在切换后虚构一项新表里的 intent。
-        kept_files.close_connections(case.home.owner_home_dir, scope='user')
-        with kept_files.writable_process_scope(False):
+    rows = [example(str(i), now) for i in range(3)]
+    kept_files.close_connections(case.home.owner_home_dir, scope='user')
+    with kept_files.writable_process_scope(False):
+        for row in rows:
             case.store.put_if_absent(row)
-            before = pending.read_bytes()
-            with private_projection_connection(case.root / 'pending.sqlite3') as db:
-                db.execute('INSERT INTO intents VALUES (?)', (pending.stem,))
-        discard_budgeted_writer(case.root / 'pending.sqlite3')
-    else:
-        case.store.put_if_absent(row)
-        before = kept_bytes(pending)
-        with kept_files.transaction(case.home.owner_home_dir, scope='user') as db:
-            db.execute('DELETE FROM ch_delivery_pending WHERE key=?', (pending.stem,))
+        with private_projection_connection(case.root / 'pending.sqlite3') as db:
+            db.execute('INSERT INTO intents VALUES (?)', (case.store._pending_path(rows[0].stable_id).stem,))
+    discard_budgeted_writer(case.root / 'pending.sqlite3')
     for _ in range(8):
         tick(case, now)
-    assert kept_bytes(pending) == before and not case.store.was_sent(row.stable_id)
+    assert not any(kept_exists(case.store._pending_path(row.stable_id)) for row in rows)
+    assert case.cursor['by_reason'] == {REJECTED: 0, EXPIRED: 3} and not case.calls
 
 
 def test_transient_busy_is_rechecked_on_the_existing_minute_tick(tmp_path, monkeypatch):

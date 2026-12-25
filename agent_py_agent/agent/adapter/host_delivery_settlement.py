@@ -45,6 +45,10 @@ _COMPONENT_FIELDS = frozenset(('component_id', 'message_key', 'first_dispatch_at
                               'upload_ref', 'provider_message_id', 'provider_code', 'payload_sha256'))
 
 
+class _PageBudgetExpired(TimeoutError):
+    """这一页的时间用完了，轮到的这一条还没有动过。"""
+
+
 def _stamp(value):
     return (type(value) is int and value > 0) or (type(value) is float and math.isfinite(value) and value > 0)
 
@@ -290,7 +294,7 @@ def _settle_one_kept(io, root, kept_target, name, now, deadline, expected=None, 
         if len(data) > _RECORD_BYTES:
             return False
         if time.monotonic() >= deadline:
-            raise TimeoutError('host delivery settlement page budget expired')
+            raise _PageBudgetExpired('host delivery settlement page budget expired')
         with kept_files.transaction(db_root, scope=scope, durable=True, wait_ms=0) as conn:
             entry = conn.execute(
                 'SELECT stable_id, watch_kind FROM ch_delivery_pending WHERE key = ?',
@@ -389,13 +393,17 @@ def _advance_kept_page(io, root, kept_target, cursor, now, *, items, size, deadl
         if not re.fullmatch(r'[a-f0-9]{64}\.json', name):
             continue
         try:
+            # 每页的头一条一定办完，再慢也往前走；后面的到点就停，下一页从它开始。
             changed = (
-                _settle_one_kept(io, root, kept_target, name, now, deadline, meter=meter)
+                _settle_one_kept(io, root, kept_target, name, now, deadline if len(visited) > 1 else math.inf, meter=meter)
                 if phase == 'pending'
                 else _reclaim_or_count_kept(io, root, name, now, counts, meter)
             )
         except InterruptedError:
             raise
+        except _PageBudgetExpired:  # absent: 这一条还没动过，下一页接着从它开始
+            visited.pop()
+            break
         except FileNotFoundError:  # absent: kept row disappeared between key listing and visit
             changed = False
         except (OSError, sqlite3.Error) as exc:  # keep: an unverified row stays put; busy keeps the minute recheck, both phases report partial
@@ -606,7 +614,8 @@ def advance_owner(io, request):
         return _result(request.cursor, True)
     root = owner / 'data' / 'channel-delivery'
     try:
-        kept_target = io.resolve_kept_target(root, create=False)
+        # 升级上来的人可能再也不发主动消息，没有别处会替他接管旧记录、建索引：先办好这件，下面才有得翻。
+        kept_target = io.prepare_kept_target(root)
     except ProjectionReadUnavailableError as exc:
         return {**_result(request.cursor, False), 'deferred_reason': exc.reason}
     if kept_target is not None:

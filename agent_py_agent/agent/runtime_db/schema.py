@@ -227,14 +227,11 @@ CH_DELIVERY_SQL = (
         due_at REAL NOT NULL,
         watch_kind TEXT NOT NULL,
         request_id TEXT NOT NULL
-    )""",
+    ) WITHOUT ROWID""",
     """CREATE INDEX IF NOT EXISTS idx_ch_delivery_pending_order
         ON ch_delivery_pending(created_at, stable_id)""",
-    """CREATE INDEX IF NOT EXISTS idx_ch_delivery_pending_request
-        ON ch_delivery_pending(request_id, created_at, stable_id)""",
-    """CREATE INDEX IF NOT EXISTS idx_ch_delivery_pending_due
-        ON ch_delivery_pending(due_at, created_at, stable_id)
-        WHERE watch_kind != 'host_delivery'""",
+    """CREATE INDEX IF NOT EXISTS idx_ch_delivery_pending_host
+        ON ch_delivery_pending(request_id) WHERE request_id GLOB 'host-delivery:*'""",
     """CREATE INDEX IF NOT EXISTS idx_ch_delivery_pending_cleanup_due
         ON ch_delivery_pending(due_at, created_at, stable_id)
         WHERE watch_kind = 'interrupted_cleanup'""",
@@ -244,7 +241,7 @@ CH_DELIVERY_SQL = (
     """CREATE TABLE IF NOT EXISTS ch_delivery_meta (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
-    )""",
+    ) WITHOUT ROWID""",
 )
 
 _BASE_RUNTIME_SQL = (

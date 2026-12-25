@@ -74,6 +74,11 @@ def _advance(manager, message_id, state):
     worker._process_record(head, now, steps=1)
 
 
+def _steps(chat_type):
+    # 单聊的纯文字在领取时就备好了正文；群里的要先领取，再看话题资料。
+    return ("prepared", "submitted") if chat_type == "p2p" else ("prepared", "payload_ready", "submitted")
+
+
 @pytest.mark.parametrize("chat_type", ["p2p", "group"])
 @pytest.mark.parametrize(("status", "code", "reason", "action"), [
     (409, "IDEMPOTENCY_CONFLICT", "标识", "冲突"),
@@ -84,8 +89,8 @@ def test_refused_head_replies_and_releases_queued_new(tmp_path, chat_type, statu
     with _ask_gateway(status, code) as (port, posts):
         manager, adapter = _enqueue_pair(tmp_path, port, chat_type)
         store = manager._delivery_worker.store
-        _advance(manager, "om_head", "prepared")
-        _advance(manager, "om_head", "payload_ready")
+        for state in _steps(chat_type)[:-1]:
+            _advance(manager, "om_head", state)
         head, tail = store.records()
         assert (head.state, tail.state) == ("submitted", "prepared")
         receipt = head.submission
@@ -96,7 +101,7 @@ def test_refused_head_replies_and_releases_queued_new(tmp_path, chat_type, statu
         assert "/status" not in message and "/new" not in message
         _advance(manager, "om_head", "submitted")
         assert [reply.content for _, reply in adapter._send_calls] == [message]
-        for state in ("prepared", "payload_ready", "submitted"):
+        for state in _steps(chat_type):
             _advance(manager, "om_tail", state)
         assert [row.state for row in store.records()] == ["completed", "completed"]
         assert [(path, payload["prompt"]) for path, payload in posts] == [
@@ -138,7 +143,7 @@ def test_wait_keeps_head_and_logs_http_diagnostics(tmp_path, caplog, status, cod
 def test_auth_and_unstructured_refusals_use_safe_receipts(tmp_path, status, code, kind, expected):
     with _ask_gateway(status, code) as (port, _):
         manager, adapter = _enqueue_pair(tmp_path, port, "p2p")
-        for state in ("prepared", "payload_ready", "submitted"):
+        for state in _steps("p2p"):
             _advance(manager, "om_head", state)
         head, _ = manager._delivery_worker.store.records()
         assert head.state == "completed"

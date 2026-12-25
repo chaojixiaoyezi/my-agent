@@ -1282,9 +1282,10 @@ def _bump_family_changes_in_tx(conn: sqlite3.Connection, family_name: str, delta
 
 # LLM: 没人看变更号的类（counted=False）只保证“已进库”的标记在，不改它，就不多写一页。新行的版本号用当前时间起头：
 #   删掉再建的同名记录，版本也不会倒退到别人手里拿着的旧号。
+#   变更号还有一个用处：别人改了原件而定位表没跟上时看得出来。indexed=True 的写者在同一笔里把定位表也写好了，用不着它。
 # 函数用途: 在写事务里记下这一类又变了，返回新行版本号的下限。
-def _note_row_change_in_tx(conn: sqlite3.Connection, family: KeptFileFamily) -> int:
-    if family.counted:
+def _note_row_change_in_tx(conn: sqlite3.Connection, family: KeptFileFamily, indexed: bool = False) -> int:
+    if family.counted and not indexed:
         return _bump_family_changes_in_tx(conn, family.name)
     conn.execute("INSERT OR IGNORE INTO kept_families(family, enabled, changes) VALUES (?, 1, 0)", (family.name,))
     return time.time_ns()
@@ -1309,10 +1310,11 @@ def _save_gateway_row(
     mtime_ns: int,
     *,
     expected: int | None = None,
+    indexed: bool = False,
 ) -> int | None:
     pending = int(family.is_pending(payload, conn, key))
     stored = family.stored(payload)
-    next_rev = _note_row_change_in_tx(conn, family)
+    next_rev = _note_row_change_in_tx(conn, family, indexed)
     saved = conn.execute(
         """UPDATE kept_files SET body=?, mtime_ns=?, revision=MAX(revision + 1, ?)
             WHERE family=? AND key=? AND revision=coalesce(?, revision) RETURNING revision, pending""",
@@ -1340,9 +1342,10 @@ def _save_user_row(
     mtime_ns: int,
     *,
     expected: int | None = None,
+    indexed: bool = False,
 ) -> int | None:
     stored = family.stored(payload)
-    next_rev = _note_row_change_in_tx(conn, family)
+    next_rev = _note_row_change_in_tx(conn, family, indexed)
     saved = conn.execute(
         """UPDATE kept_files SET body=?, mtime_ns=?, revision=MAX(revision + 1, ?)
             WHERE family=? AND key=? AND revision=coalesce(?, revision) RETURNING revision""",
@@ -1486,6 +1489,7 @@ def write(
     mtime_ns: int | None = None,
     durable: bool = True,
     wait_ms: int | None = None,
+    indexed: bool = False,
     families: Mapping[str, KeptFileFamily] = FAMILIES,
 ) -> int:
     if not isinstance(data, (bytes, bytearray)):
@@ -1501,10 +1505,8 @@ def write(
         if expected_rev == 0 and conn.execute(
                 "SELECT 1 FROM kept_files WHERE family=? AND key=?", (ref.family.name, ref.key)).fetchone() is not None:
             raise BlockingIOError(errno.EAGAIN, "kept_files concurrent creation conflict", str(path))
-        if ref.family.scope == "gateway":
-            new_rev = _save_gateway_row(conn, ref.family, ref.key, payload, stamp, expected=expected_rev or None)
-        else:
-            new_rev = _save_user_row(conn, ref.family, ref.key, payload, stamp, expected=expected_rev or None)
+        save = _save_gateway_row if ref.family.scope == "gateway" else _save_user_row
+        new_rev = save(conn, ref.family, ref.key, payload, stamp, expected=expected_rev or None, indexed=indexed)
         if new_rev is None:
             raise BlockingIOError(errno.EAGAIN, "kept_files concurrent revision conflict", str(path))
         after_commit(ref.root, lambda _r=ref.root, _f=ref.family: _mark_family_cached(_r, _f), scope=ref.family.scope)

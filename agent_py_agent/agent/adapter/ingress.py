@@ -12,12 +12,15 @@ import logging
 import os
 import random
 import re
+import sqlite3
 import stat
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, replace
+from functools import partial
 from pathlib import Path
 from queue import Empty, Queue
 from typing import TYPE_CHECKING
@@ -541,6 +544,7 @@ class GatewayIngressStore:
             return True
 
     # LLM: 原跨进程 CAS 持续保护 owner/epoch，过期接管只能增加 epoch；锁内不执行运输回调。
+    #   ahead 是不碰外面就已经做完的下一步：核对的仍是 observed，核对过了，领取和这一步写在同一笔里。
     # 函数用途: 为一次外部 IO 阶段领取跨进程租约，返回带 owner/epoch/expiry 的权威快照。
     def claim(
         self,
@@ -549,10 +553,13 @@ class GatewayIngressStore:
         owner: str,
         now: float,
         ttl: float,
+        ahead: GatewayIngressRecord | None = None,
     ) -> GatewayIngressRecord | None:
         normalized_owner = str(owner or "").strip()
         if not normalized_owner:
             raise ValueError("gateway ingress claim owner is required")
+        ahead = observed if ahead is None else ahead
+        _ensure_same_ingress_identity(observed, ahead)
         expires_at = float(now) + max(1.0, float(ttl))
         if self.root is None:
             with self._lock:
@@ -562,7 +569,7 @@ class GatewayIngressStore:
                 if current.claim_owner and current.claim_expires_at > now:
                     return None
                 claimed = replace(
-                    current,
+                    ahead,
                     claim_owner=normalized_owner,
                     claim_epoch=current.claim_epoch + 1,
                     claim_expires_at=expires_at,
@@ -583,7 +590,7 @@ class GatewayIngressStore:
                 if current.claim_owner and current.claim_expires_at > now:
                     return None
                 claimed = replace(
-                    current,
+                    ahead,
                     claim_owner=normalized_owner,
                     claim_epoch=current.claim_epoch + 1,
                     claim_expires_at=expires_at,
@@ -599,7 +606,7 @@ class GatewayIngressStore:
             if current.claim_owner and current.claim_expires_at > now:
                 return None
             claimed = replace(
-                current,
+                ahead,
                 claim_owner=normalized_owner,
                 claim_epoch=current.claim_epoch + 1,
                 claim_expires_at=expires_at,
@@ -1235,8 +1242,17 @@ class GatewayIngressStore:
         from ..user_space import kept_files
 
         encoded = json.dumps(record.to_dict(), ensure_ascii=False, sort_keys=True).encode("utf-8")
-        kept_files.write(path, encoded, durable=True)
-        kidx.settle_in_tx(conn, record.ingress_id, record)
+        kept_files.write(path, encoded, durable=True, indexed=True)
+        kidx.settle_in_tx(conn, record.ingress_id, record, update_token=False)
+
+    # 函数用途: 记录在网关的库里时，把接下来的几笔账并成一笔提交，要么都在要么都不在；旧文件布局照旧一件一件写。
+    @contextmanager
+    def one_commit(self) -> Iterator[None]:
+        from ..user_space import kept_files
+
+        kept_ctx = self._resolve_kept(create=True)
+        with nullcontext() if kept_ctx is None else kept_files.one_commit(kept_ctx[0], durable=True):
+            yield
 
     def _resolve_kept(self, *, create: bool = True) -> tuple[Path, KeptIngressIndex | None] | None:
         if self.root is None:
@@ -1249,7 +1265,7 @@ class GatewayIngressStore:
         resolved = resolve_kept_ingress_root(self.root, create=create)
         if resolved is None:
             return None
-        gw_root, active, _cur_id = resolved
+        gw_root, active = resolved
         if not active:
             return gw_root, None
         with self._lock:
@@ -1457,9 +1473,12 @@ class GatewayAdapterDeliveryWorker:
 
     # LLM: A record may cross all successful stages in one wakeup. Each external call precedes a
     # CAS, so response loss leaves the prior durable stage available for exact-body replay.
-    #   下一步只在本机时不放手，接着做完；要等渠道回应的那一步之前先放手，one_turn 就把工位让给同时进来的别的消息。
+    #   下一步只在本机时不放手，接着做完。要等渠道回应的那一步之前看一眼 crowded：工位都占着就先放手，让给同时进来的别的消息，
+    #   还有空工位就没有人在等，拿着接着做，少领一次。停止命令的回话不占停止工位，照旧先放手。
     # 函数用途: 按状态推进单条记录；失败只退避，不把瞬时错误写成用户最终消息。
-    def _process_record(self, record: GatewayIngressRecord, now: float, *, steps: int = 5, one_turn: bool = False) -> int:
+    def _process_record(
+        self, record: GatewayIngressRecord, now: float, *, steps: int = 5, crowded: Callable[[], bool] | None = None,
+    ) -> int:
         if self._stop.is_set() or record.next_attempt_at > now:
             return 0
         current = record
@@ -1469,11 +1488,13 @@ class GatewayAdapterDeliveryWorker:
                 if claimed is not None:
                     self.store.release_claim(claimed, owner=self._claim_owner, epoch=claimed.claim_epoch)
                 return 0
+            ahead = self._prepared_ahead(current) if claimed is None else None
             claimed = claimed or self.store.claim(
                 current,
                 owner=self._claim_owner,
                 now=time.time(),
                 ttl=self._claim_ttl,
+                ahead=ahead,
             )
             if claimed is None:
                 return 0
@@ -1504,14 +1525,17 @@ class GatewayAdapterDeliveryWorker:
                     epoch=claimed.claim_epoch,
                 )
                 return 1 if claimed.state == "completed" else 0
-            hold = step + 1 < steps and replacement.state in _NEXT_STEP_IS_LOCAL_STATES
+            if replacement.state == "placeholder_ready" and self._handed_over(claimed, replacement):
+                return 1
+            hold = step + 1 < steps and (replacement.state in _NEXT_STEP_IS_LOCAL_STATES or (
+                replacement.state == "submitted" and not (crowded is not None and crowded())))
             committed = self.store.commit_claim(
                 claimed,
                 replacement,
                 owner=self._claim_owner,
                 epoch=claimed.claim_epoch,
                 release=not hold,
-                hold_until=time.time() + max(1.0, self._claim_ttl),
+                hold_until=self._held_until(claimed),
             )
             if committed is None:
                 return 0
@@ -1519,9 +1543,39 @@ class GatewayAdapterDeliveryWorker:
             if current.state == "completed":
                 return 1
             claimed = committed if hold else None
-            if one_turn and not hold:
+            if crowded is not None and not hold:
                 return 0
         return 0
+
+    # LLM: 附件、引用、群话题要下载或留下资料，必须先领取再动手。纯文字的正文只由记录本身算出来，谁来算都一样，
+    #   所以先算好再领取，“领取”和“正文备好”就是一笔。
+    # 函数用途: 不碰外面就能备好正文的消息，给出备好以后的样子；别的返回 None，照旧先领取再准备。
+    def _prepared_ahead(self, record: GatewayIngressRecord) -> GatewayIngressRecord | None:
+        facts = record.metadata
+        if (record.state != "prepared" or record.kind != "message" or facts.get("media") or facts.get("feishu_parent_id")
+                or facts.get("feishu_chat_type") == "group"):
+            return None
+        return replace(record, state="payload_ready", gateway_payload=self._prepare_payload(record),
+                       updated_at=time.time(), processing_attempts=0, next_attempt_at=0.0)
+
+    # 函数用途: 接着做下一步时租期续到哪；剩下的还过半就不动，省得只为改个时间多写几页。
+    def _held_until(self, claimed: GatewayIngressRecord) -> float:
+        now, ttl = time.time(), max(1.0, self._claim_ttl)
+        return claimed.claim_expires_at if claimed.claim_expires_at - now > ttl / 2 else now + ttl
+
+    # LLM: 占位已经发给对方，剩下的全是本机的账：回复登记和“这条消息办完了”写成一笔。没写成就一样也没留下，
+    #   返回 False 由调用方照原来的两步走，先把占位编号记住，下一轮接着登记，不会再发一个占位。
+    # 函数用途: 把消息交给回复这一头并收尾，一笔写成返回 True。
+    def _handed_over(self, claimed: GatewayIngressRecord, ready: GatewayIngressRecord) -> bool:
+        try:
+            with self.store.one_commit():
+                self._handoff_reply(ready)
+                return self.store.commit_claim(claimed, replace(ready, state="completed"), owner=self._claim_owner,
+                                               epoch=claimed.claim_epoch) is not None
+        except (OSError, sqlite3.Error, RuntimeError, ValueError) as exc:  # keep: 占位编号随后照原来的两步记下，消息不丢
+            _LOGGER.warning("gateway ingress handoff left to the next step ingress_id=%s error_type=%s",
+                            claimed.ingress_id, type(exc).__name__)
+            return False
 
     # LLM: prepare确定的媒体错误只冻结原input_error协议回执；暂态/权限/路径错误仍原样退避，所有阶段沿原CAS。
     # 函数用途: 推进原入站状态，坏图片不提交模型任务，也不在prepared无限重试或丢图继续文字。
@@ -1668,7 +1722,8 @@ class GatewayAdapterDeliveryWorker:
                                 key, _ = ingress_lane(record)
                                 if key in running:
                                     continue
-                                future = executor.submit(self._process_record, record, ready_at, one_turn=True)
+                                future = executor.submit(self._process_record, record, ready_at,
+                                                         crowded=partial(_all_taken, running, slots))
                                 running[key] = future
                                 future.add_done_callback(lambda _: self._wake.set())
                                 free -= 1
@@ -1680,6 +1735,11 @@ class GatewayAdapterDeliveryWorker:
         finally:
             auth_stop.set()
             self.store.close()
+
+
+# 函数用途: 工位是不是都占着；都占着才可能有消息在等。
+def _all_taken(running: dict[str, object], slots: int) -> bool:
+    return len(running) >= slots
 
 
 _FILENAME_TOO_LONG_MESSAGE = '附件文件名过长，无法保存，本条消息没有提交。请缩短附件文件名后重新发送。'

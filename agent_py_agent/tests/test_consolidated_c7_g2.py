@@ -1784,7 +1784,8 @@ def _completed(worker):
 def test_claim_publication_failure_keeps_the_sole_poller_progressing(tmp_path, monkeypatch):
     callbacks = _Callbacks()
     worker = _worker(tmp_path, callbacks)
-    failures = _fail_write_once(monkeypatch, lambda row: row.get("state") == "prepared" and row.get("claim_owner"))
+    # 纯文字的消息先备好再领取，领取和“已备好”是同一次写入。
+    failures = _fail_write_once(monkeypatch, lambda row: row.get("state") == "payload_ready" and row.get("claim_owner"))
     worker.enqueue(_record())
     worker.start()
     thread = worker._thread
@@ -1798,7 +1799,7 @@ def test_claim_publication_failure_keeps_the_sole_poller_progressing(tmp_path, m
     assert len(failures) == 1 and failures[0]["claim_epoch"] == 1
     assert len(callbacks.submits) == 1 and callbacks.handoffs == [_record().ingress_id]
     record, = worker.store.records()
-    assert record.claim_owner == "" and record.claim_epoch > failures[0]["claim_epoch"]
+    assert record.claim_owner == "" and record.claim_epoch == failures[0]["claim_epoch"]
 
 
 def test_post_submit_publication_failure_keeps_original_lease_before_replay(tmp_path, monkeypatch):

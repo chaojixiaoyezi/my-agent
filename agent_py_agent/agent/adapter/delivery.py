@@ -46,6 +46,7 @@ from .ingress_index import (
     projection_batch,
     projection_pages,
     refresh_gateway_kept_db_identity,
+    settle_index_row,
     stale_projection_pages,
 )
 from .reply_lanes import ReplyLanes
@@ -203,6 +204,11 @@ def _dispatch_marker(record: PendingGatewayReply, text: str, message: tuple[str,
         'component_receipts': list(record.dispatch.get('component_receipts',
             record.progress_draft.get('component_receipts', ()) if phase == 'progress' and record.progress_draft.get('reconcile_pending') else ())),
     }
+
+
+# 函数用途: 在已领取的记录上写下“正要外发这条”。
+def _with_dispatch(claimed: PendingGatewayReply, *, text: str, message: tuple[str, int]) -> PendingGatewayReply:
+    return replace(claimed, dispatch=_dispatch_marker(claimed, text, message))
 
 
 def _correlation_fields(record) -> dict[str, object]:
@@ -492,11 +498,21 @@ class GatewayReplyReceiptCallbacks:
     cleanup_interrupted: Callable[[PendingGatewayReply], tuple[bool, bool]] | None = None
 
 
+# LLM: 外发返回的时刻只有诊断要看，跟着下一笔（已发、退避、不再重发）一起落库；这之前库里的原件还没有这一项，
+#   别的字段，包括领取人、代次、正文摘要，一个都不能差。
+# 函数用途: 库里的记录是不是手里拿着的这一条。
+def _same_record(stored: PendingGatewayReply | None, held: PendingGatewayReply) -> bool:
+    if stored == held or stored is None or "completed_at" not in held.dispatch:
+        return stored == held
+    return stored == replace(held, dispatch={key: value for key, value in held.dispatch.items() if key != "completed_at"})
+
+
 # LLM: This mixin contains only per-record lease transitions. The concrete store supplies paths,
 # locks, and receipt lookups; no network or provider callback belongs in these methods.
 # 类用途: 把 claim/commit/release/退避集中成独立的跨进程 fencing 能力，缩短主存储类但不新增状态源。
 class _GatewayReplyClaimStoreMixin:
     # LLM: claim 在原文件锁内递增 epoch；dispatch-started 即使已过期也要旧进程明确死亡才可接管。
+    #   then 只在本机的账上再添一步（比如“正要外发”），和领取写在同一笔里。
     # 函数用途: 核验旧外发执行者后领取回送租约，不在锁内执行渠道 IO。
     def claim(
         self,
@@ -505,6 +521,7 @@ class _GatewayReplyClaimStoreMixin:
         owner: str,
         now: float,
         ttl: float,
+        then: Callable[[PendingGatewayReply], PendingGatewayReply] | None = None,
     ) -> PendingGatewayReply | None:
         normalized_owner = str(owner or "").strip()
         if not normalized_owner:
@@ -529,6 +546,7 @@ class _GatewayReplyClaimStoreMixin:
                     claim_epoch=current.claim_epoch + 1,
                     claim_expires_at=expires_at,
                 )
+                claimed = claimed if then is None else then(claimed)
                 self._volatile_pending[stable_id] = claimed
                 return claimed
         kept_target = self._kept_target(create=True)
@@ -555,6 +573,7 @@ class _GatewayReplyClaimStoreMixin:
                     claim_epoch=current.claim_epoch + 1,
                     claim_expires_at=expires_at,
                 )
+                claimed = claimed if then is None else then(claimed)
                 self._write_kept_pending_in_tx(conn, pending_fam.name, path, claimed, durable=cleanup)
                 return claimed
         self._ensure_dirs()
@@ -580,6 +599,7 @@ class _GatewayReplyClaimStoreMixin:
                 claim_epoch=current.claim_epoch + 1,
                 claim_expires_at=expires_at,
             )
+            claimed = claimed if then is None else then(claimed)
             self._write_pending(path, claimed)
             return claimed
 
@@ -615,7 +635,7 @@ class _GatewayReplyClaimStoreMixin:
                 if not cleanup and self.was_sent(stable_id):
                     return None
                 current = self._volatile_pending.get(stable_id)
-                if current != expected:
+                if not _same_record(current, expected):
                     return None
                 self._volatile_pending[stable_id] = committed
                 return committed
@@ -629,7 +649,7 @@ class _GatewayReplyClaimStoreMixin:
                 if not cleanup and self.was_sent(stable_id):
                     return None
                 current = self._read_pending(path, include_sent=cleanup)
-                if current != expected:
+                if not _same_record(current, expected):
                     return None
                 self._write_kept_pending_in_tx(conn, pending_fam.name, path, committed, durable=cleanup)
                 return committed
@@ -639,7 +659,7 @@ class _GatewayReplyClaimStoreMixin:
             if not cleanup and self.was_sent(stable_id):
                 return None
             current = self._read_pending(path, include_sent=cleanup)
-            if current != expected:
+            if not _same_record(current, expected):
                 return None
             self._write_pending(path, committed, durable=cleanup)
             return committed
@@ -716,6 +736,17 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
         self._sent_window: list[str] | None = None
         self._sent_window_complete = False
         self._lock = threading.RLock()
+
+    # LLM: 登记回复可能和收下消息并在同一笔里：这时别的线程还看不见它，叫早了等于白跑一趟，真正写完时反倒没人叫。
+    # 函数用途: 等眼下这笔账写完再做；没有开着的事务就马上做。
+    def after_commit(self, action: Callable[[], object]) -> None:
+        from ..user_space import kept_files
+
+        ref = None if self.root is None else kept_files.resolve_kept_dir_ref(self.root / "pending")
+        if ref is None:
+            action()
+        else:
+            kept_files.after_commit(ref.root, action, scope=ref.family.scope)
 
     @property
     def durable(self) -> bool:
@@ -1547,7 +1578,7 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                 if self.was_sent(stable_id):
                     return False
                 current = self._volatile_pending.get(stable_id)
-                if current != record:
+                if not _same_record(current, record):
                     return False
                 self._volatile_sent.add(stable_id)
                 self._volatile_receipts[stable_id] = dict(receipt)
@@ -1567,7 +1598,7 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                 if self.was_sent(stable_id):
                     return False
                 current = self._read_pending(pending_path) if kept_files.exists(pending_path) else None
-                if current != record:
+                if not _same_record(current, record):
                     return False
                 kept_files.write(sent_path, encoded_sent, durable=True)
                 self._remove_kept_pending_in_tx(conn, pending_fam.name, pending_path, missing_ok=True, durable=True)
@@ -1582,7 +1613,7 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
             if self.was_sent(stable_id):
                 return False
             current = self._read_pending(pending_path) if pending_path.exists() else None
-            if current != record:
+            if not _same_record(current, record):
                 return False
             self._begin_pending(pending_path.stem)
             _atomic_write_json(self._sent_path(stable_id), receipt)
@@ -1891,6 +1922,10 @@ class _PendingStopCleanup(partial):
     """只撤消已停止回合的本地待发项并释放领取，不调用渠道发送。"""
 
 
+class _FinalInHand(partial):
+    """要说的话已经在手（text），领到就发；领取和“正要外发”因此写成一笔。"""
+
+
 # LLM: Control receipt reconciliation is separated from input receipt transitions only to keep
 # each capability auditable; both remain methods of the single concrete delivery worker loop.
 # 类用途: 集中处理控制操作轮询、目标绑定和明确终态投递，不创建线程或第二份状态源。
@@ -2056,9 +2091,13 @@ class _GatewayReplyDispatchWorkerMixin:
         return self.store.commit_claim(record, updated, owner=self._claim_owner, epoch=record.claim_epoch, release=False), 0
 
     # LLM: 重放必须保持同一逻辑序号和正文摘要；新 epoch 只替换本地 owner，不改变 provider message key。
+    #   draft 是这次要发的新草稿，和“正要外发”写在同一笔里。领取时已经写下的意图和现在算出来的一样，就不再写第二遍。
     # 函数用途: 同 epoch 持久写 dispatch-started；落盘失败或旧 claim 失权时不触发外发。
-    def _start_dispatch(self, record: PendingGatewayReply, text: str, message: tuple[str, int]) -> PendingGatewayReply | None:
-        marker = _dispatch_marker(record, text, message)
+    def _start_dispatch(
+        self, record: PendingGatewayReply, text: str, message: tuple[str, int], draft: dict[str, object] | None = None,
+    ) -> PendingGatewayReply | None:
+        drafted = record if draft is None else replace(record, progress_draft=draft)
+        marker = _dispatch_marker(drafted, text, message)
         if record.dispatch and (
             record.dispatch["message_sequence"] != marker["message_sequence"]
             or record.dispatch["payload_sha256"] != marker["payload_sha256"]
@@ -2066,15 +2105,20 @@ class _GatewayReplyDispatchWorkerMixin:
         ):
             self._terminalize_without_reply(record, disposition="unknown", reason="channel_dispatch_payload_changed")
             return None
-        return self.store.commit_claim(
-            record, replace(record, dispatch=marker), owner=self._claim_owner,
+        started = replace(drafted, dispatch=marker)
+        return record if started == record else self.store.commit_claim(
+            record, started, owner=self._claim_owner,
             epoch=record.claim_epoch, release=False,
         )
 
     # LLM: callback 不持 store 锁；已知 ID 编辑有界恢复，未知卡片仅在提供方窗口内沿原键续收，BaseException 保留原冻结意图。
+    #   进度条发完，结果和游标写成一笔（last 说明这一轮就到这里，连租约也一起放掉）；最终回复的返回时刻随“已发”一起写。
     # 函数用途: 先写外发意图，再调用原渠道 callback，返回实际使用的 claim 快照。
-    def _dispatch_message(self, record: PendingGatewayReply, text: str, message: tuple[str, int]) -> tuple[PendingGatewayReply | None, bool]:
-        started = self._start_dispatch(record, text, message)
+    def _dispatch_message(
+        self, record: PendingGatewayReply, text: str, message: tuple[str, int], *,
+        draft: dict[str, object] | None = None, last: bool = False,
+    ) -> tuple[PendingGatewayReply | None, bool]:
+        started = self._start_dispatch(record, text, message, draft)
         if started is None:
             return None, False
         from ..delivery.registry import ComponentDeliveryState, component_delivery_scope
@@ -2110,7 +2154,7 @@ class _GatewayReplyDispatchWorkerMixin:
                 failures = 0 if result.ok else int(started.progress_draft.get("failures") or 0) + 1
                 reconcile_pending = not identity and result.reconcile_pending and failures < 3
                 recoverable = (bool(identity) or reconcile_pending) and result.failure_kind != "permanent" and failures < 3
-                updated = replace(started, progress_draft={**started.progress_draft,
+                updated = replace(started, progress_cursor=message[1], dispatch={}, progress_draft={**started.progress_draft,
                     "message_id": identity, "disabled": not result.ok and not recoverable,
                     'display_message_id': identity, 'render_kind': started.progress_draft.get('render_kind', result.render_kind),
                     'component_receipts': list(components.snapshot()),
@@ -2119,16 +2163,11 @@ class _GatewayReplyDispatchWorkerMixin:
                     "error_code": result.error_code, "sent_at": time.time(),
                     "retry_at": 0 if result.ok else time.time() + min(30, 2 ** failures)})
                 try:
-                    committed = self.store.commit_claim(started, updated, owner=self._claim_owner, epoch=started.claim_epoch, release=False)
+                    committed = self.store.commit_claim(started, updated, owner=self._claim_owner, epoch=started.claim_epoch, release=last)
                 except OSError:
-                    committed = self.store.commit_claim(started, updated, owner=self._claim_owner, epoch=started.claim_epoch, release=False)
-                if committed is None:
-                    return None, bool(result)
-                started = committed
-            finished = replace(started, dispatch={**started.dispatch, 'completed_at': time.time()})
-            committed = self.store.commit_claim(started, finished, owner=self._claim_owner,
-                                                epoch=started.claim_epoch, release=False)
-            return committed, bool(result)
+                    committed = self.store.commit_claim(started, updated, owner=self._claim_owner, epoch=started.claim_epoch, release=last)
+                return committed, bool(result)
+            return replace(started, dispatch={**started.dispatch, 'completed_at': time.time()}), bool(result)
         except Exception as exc:
             errno_part = f" errno={exc.errno}" if isinstance(exc, OSError) and exc.errno is not None else ""
             _LOGGER.warning("gateway reply dispatch failed request_id=%s error_type=%s%s", record.request_id, type(exc).__name__, errno_part)
@@ -2162,13 +2201,16 @@ class _GatewayReplyDispatchWorkerMixin:
         return int(self._record_sent(started))
 
     # LLM: 已发送进度的游标写入偶发失败时，仅原 attempt 立即重试同 epoch 本地提交一次，不再调用 provider。
+    #   last 说明这一轮到此为止，租约在同一笔里放掉。
     # 函数用途: 原子推进进度游标并清除当前外发意图；持续写失败仍保留可恢复标记。
-    def _commit_progress(self, record: PendingGatewayReply, next_cursor: int) -> PendingGatewayReply | None:
+    def _commit_progress(self, record: PendingGatewayReply, next_cursor: int, *, last: bool = False) -> PendingGatewayReply | None:
+        if record.progress_cursor == next_cursor and not record.dispatch:
+            return record  # 外发结果那一笔已经带上了
         updated = replace(record, progress_cursor=next_cursor, dispatch={})
         try:
-            return self.store.commit_claim(record, updated, owner=self._claim_owner, epoch=record.claim_epoch, release=False)
+            return self.store.commit_claim(record, updated, owner=self._claim_owner, epoch=record.claim_epoch, release=last)
         except OSError:
-            return self.store.commit_claim(record, updated, owner=self._claim_owner, epoch=record.claim_epoch, release=False)
+            return self.store.commit_claim(record, updated, owner=self._claim_owner, epoch=record.claim_epoch, release=last)
 
 
 # LLM: Worker 永久轮询既有 request_id，模型耗时不设 60 秒终止窗；外发恢复沿 dispatch 合同而非盲目退避。
@@ -2240,7 +2282,7 @@ class GatewayReplyDeliveryWorker(
         record: PendingGatewayReply,
     ) -> tuple[PendingGatewayReply | None, bool]:
         current, created = self.store.put_if_absent(record)
-        self._wake.set()
+        self.store.after_commit(self._wake.set)
         return current, created
 
     def discard_interrupted(self, scope: PendingGatewayReply) -> None:
@@ -2250,7 +2292,7 @@ class GatewayReplyDeliveryWorker(
     def attach_interrupted_placeholder(self, record: PendingGatewayReply) -> bool:
         if not self.store.attach_interrupted_placeholder(record):
             return False
-        self._wake_cleanup.set()
+        self.store.after_commit(self._wake_cleanup.set)
         return True
 
     def start(self) -> None:
@@ -2413,12 +2455,14 @@ class GatewayReplyDeliveryWorker(
     def _run_observed(self, record, now, dispatch_observation, work):
         if self._stop.is_set():
             return 0
+        fresh_final = isinstance(work, _FinalInHand) and not record.dispatch
         try:
             claimed = self.store.claim(
                 record,
                 owner=self._claim_owner,
                 now=max(now, time.time()),
                 ttl=self._claim_ttl,
+                then=partial(_with_dispatch, text=work.keywords["text"], message=("final", 0)) if fresh_final else None,
             )
         except InterruptedError:
             raise
@@ -2459,12 +2503,12 @@ class GatewayReplyDeliveryWorker(
                     # 回执已结算不代表没有答案。仍在原 claim 上交付，不从旁路发送或切换请求。
                     response = self._poll_response(record)
                     if response is not None:
-                        return partial(self._deliver_final, text=response)
+                        return _FinalInHand(self._deliver_final, text=response)
                     if not record.created_at or time.time() - record.created_at < 180:
                         return None
                     state = "input_unconfirmed"
                 if state == "input_unconfirmed":
-                    return partial(self._deliver_final, text="暂时无法确认这条消息的处理结果，系统不会重复提交。")
+                    return _FinalInHand(self._deliver_final, text="暂时无法确认这条消息的处理结果，系统不会重复提交。")
                 return lambda claimed: self._process_input_receipt(claimed, state)
             if record.watch_kind == "control_receipt":
                 return self._observe_control(record, initial_controls=initial_controls)
@@ -2479,6 +2523,8 @@ class GatewayReplyDeliveryWorker(
                 batch = self._read_progress(record, force=final_first)
             if batch is None and (response is None or str(record.dispatch.get("message_sequence") or "").startswith("progress:")):
                 return None
+            if batch is None:
+                return _FinalInHand(self._deliver_final, text=response)
             return partial(self._deliver_observed_reply, response=response, batch=batch, final_update=final_first)
         except GatewayReplyQuarantineError as exc:
             return partial(self._deliver_observed_quarantine, reason=exc.reason,
@@ -2526,7 +2572,7 @@ class GatewayReplyDeliveryWorker(
 
                 # 本次仍先读原回执；只有读不到时才在原投递领取权内回送一次未确认结论。
                 if time.time() >= record.created_at + STOP_CONVERGENCE_DEADLINE_SECONDS:
-                    return partial(self._deliver_final, text=unreadable_stop_message())
+                    return _FinalInHand(self._deliver_final, text=unreadable_stop_message())
             return None
         if ((result.control_kind and result.control_kind != record.control_kind)
                 or (result.target_turn_id and result.target_turn_id != record.request_id)):
@@ -2607,7 +2653,7 @@ class GatewayReplyDeliveryWorker(
     def _deliver_observed_reply(self, record: PendingGatewayReply, *, response, batch, final_update: bool) -> int:
         if batch is not None:
             try:
-                progressed = self._deliver_available_progress(record, batch, final_update=final_update)
+                progressed = self._deliver_available_progress(record, batch, final_update=final_update, last=response is None)
             except GatewayReplyQuarantineError as exc:
                 return self._deliver_observed_quarantine(record, reason=exc.reason,
                     denial_code=exc.denial_code, category=exc.category)
@@ -2623,7 +2669,8 @@ class GatewayReplyDeliveryWorker(
                 return 0
             record = progressed
         if response is None:
-            self.store.release_claim(record, owner=self._claim_owner, epoch=record.claim_epoch)
+            if record.claim_owner:
+                self.store.release_claim(record, owner=self._claim_owner, epoch=record.claim_epoch)
             return 0
         if self.store.was_sent(record.stable_id):
             return 0
@@ -2633,7 +2680,7 @@ class GatewayReplyDeliveryWorker(
         self,
         record: PendingGatewayReply,
         batch,
-        *, final_update: bool = False,
+        *, final_update: bool = False, last: bool = False,
     ) -> PendingGatewayReply | None:
         from .progress_draft import GatewayProgressBatch, deliver_stream_progress
 
@@ -2645,7 +2692,7 @@ class GatewayReplyDeliveryWorker(
                 )
             )
         ):
-            return deliver_stream_progress(self, record, batch, force=final_update)
+            return deliver_stream_progress(self, record, batch, force=final_update, last=last)
         messages, next_cursor = batch
         if messages:
             record, _sent = self._dispatch_message(record, "\n".join(messages), (f"progress:{record.progress_cursor}", next_cursor))
@@ -2654,7 +2701,7 @@ class GatewayReplyDeliveryWorker(
             # 原 attempt 收到返回后按原 at-most-once 合同消费进度，不因 False 反复刷屏。
         if next_cursor <= record.progress_cursor:
             return record
-        return self._commit_progress(record, next_cursor)
+        return self._commit_progress(record, next_cursor, last=last)
 
     # LLM: sent 只提交实际 dispatch 快照；失败保留 dispatch，活进程/未知进程不能重领并再次发送。
     # 函数用途: 持久写同 epoch sent 回执；写失败不丢外发意图，不把旧回执覆盖到新状态。
@@ -2980,13 +3027,8 @@ def _settle_kept_delivery_pending_in_tx(
     if update_sync_token:
         conn.execute("DELETE FROM ch_delivery_meta WHERE key IN (?,?)",
                      ("unreadable_pending:" + stem, "retained_pending:" + stem))
-    if record is None:
-        conn.execute("DELETE FROM ch_delivery_pending WHERE key = ?", (stem,))
-    else:
-        conn.execute(
-            "INSERT OR REPLACE INTO ch_delivery_pending VALUES (?, ?, ?, ?, ?, ?)",
-            (stem, record.stable_id, record.created_at, _reply_due_at(record), record.watch_kind, record.request_id),
-        )
+    settle_index_row(conn, "ch_delivery_pending", stem, None if record is None else (
+        record.stable_id, record.created_at, _reply_due_at(record), record.watch_kind, record.request_id))
     if update_sync_token:
         changes = conn.execute("SELECT changes FROM kept_families WHERE family=?", (pending_family_name,)).fetchone()[0]
         conn.execute("UPDATE ch_delivery_meta SET value=? WHERE key='indexed_pending_v2' AND value IN (?,?)",
@@ -3519,6 +3561,7 @@ class _HostSettlementIO:
     projection = staticmethod(private_projection_connection)
     reclaim = staticmethod(_maintain_spool_receipt)
     resolve_kept_target = staticmethod(partial(_resolve_kept_delivery_target, snapshot=True))
+    prepare_kept_target = staticmethod(partial(_resolve_kept_delivery_target, create=False))
     settle_kept_pending_in_tx = staticmethod(_settle_kept_delivery_pending_in_tx)
 
     @staticmethod

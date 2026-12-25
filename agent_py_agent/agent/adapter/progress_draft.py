@@ -31,10 +31,11 @@ class GatewayProgressBatch:
 
 
 # LLM: mode/ID沿原记录；新批次先脱敏再在页脚预算内按完整行裁剪，单行保留尾部语义；冻结dispatch与final全文不改。
+#   新草稿和“正要外发”写在同一笔里；last 说明这一轮只有这条进度，发完的那一笔把租约也放掉。
 # 函数用途: 去除增量旧时间戳并合并发送一条有界进度，失败沿原dispatch恢复，不另建预览。
 def deliver_stream_progress(worker: object, record: object, batch: GatewayProgressBatch, *, force: bool = False,
-                            max_step_identities: int = 4096):
-    draft = dict(record.progress_draft)
+                            max_step_identities: int = 4096, last: bool = False):
+    draft, drafted = dict(record.progress_draft), None
     if batch.verbose_level in {'off', 'on', 'full', 'stream'} and draft.get('verbose_level') != batch.verbose_level:
         draft['verbose_level'] = batch.verbose_level
         record = worker.store.commit_claim(record, replace(record, progress_draft=draft),
@@ -45,7 +46,7 @@ def deliver_stream_progress(worker: object, record: object, batch: GatewayProgre
     # 首发类型先冻结到原 pending；旧 message_id 没有类型字段时只能继续 text。
     render_kind = str(draft.get('render_kind') or ('text' if draft.get('message_id') or draft.get('verbose_level') == 'off' else batch.render_kind))
     if draft.get("disabled"):
-        return worker._commit_progress(record, batch.next_cursor)
+        return worker._commit_progress(record, batch.next_cursor, last=last)
     if not record.dispatch and not draft.get('reconcile_pending') and render_kind == 'card' and batch.next_cursor <= record.progress_cursor and (
             batch.source_revision <= int(draft.get('source_revision') or 0)):
         return record
@@ -63,7 +64,7 @@ def deliver_stream_progress(worker: object, record: object, batch: GatewayProgre
         if not force and 0 <= elapsed < 1.0:
             return record
         if not batch.messages and not (render_kind == 'card' and batch.steps):
-            return worker._commit_progress(record, batch.next_cursor) if batch.next_cursor != record.progress_cursor else record
+            return worker._commit_progress(record, batch.next_cursor, last=last) if batch.next_cursor != record.progress_cursor else record
         prefix = "" if batch.replace_content else str(draft.get("content") or "")
         if not batch.replace_content:
             prefix = re.sub(r"(?:\n|^)更新于 \d{2}:\d{2}:\d{2}\s*$", "", prefix)
@@ -113,12 +114,10 @@ def deliver_stream_progress(worker: object, record: object, batch: GatewayProgre
                 text = '执行记录更新'
                 draft['content'] = text
         draft['render_kind'] = render_kind
-        updated = replace(record, progress_draft=draft)
-        record = worker.store.commit_claim(record, updated, owner=worker._claim_owner, epoch=record.claim_epoch, release=False)
-        if record is None:
-            return None
-    sent_record, _sent = worker._dispatch_message(record, text, (f"progress:{record.progress_cursor}", next_cursor))
-    return worker._commit_progress(sent_record, next_cursor) if sent_record is not None else None
+        drafted = draft
+    sent_record, _sent = worker._dispatch_message(record, text, (f"progress:{record.progress_cursor}", next_cursor),
+                                                  draft=drafted, last=last)
+    return worker._commit_progress(sent_record, next_cursor, last=last) if sent_record is not None else None
 
 
 # LLM: 原 pending 提供可信回复路由与已发送 ID；所有净化、目标校验和 provider 调用留在唯一 DeliveryService。

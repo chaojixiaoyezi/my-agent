@@ -85,8 +85,9 @@ def adapter_lifecycle_records(spool_root: Path, *, allowed_owners: frozenset[str
             return {'matches': [], 'next_cursor': '', 'coverage': {'state': 'complete', 'visited': 0}}
     for field, value in filters.items():
         if value:
-            clauses.append(field + ' = ?')
-            args.append(value)
+            # 按请求号找也走摘要那条索引，查到的每条下面都再核对请求号原文。
+            clauses.append(('request_ref' if field == 'request_id' else field) + ' = ?')
+            args.append(provider_message_reference(value) if field == 'request_id' else value)
             break
     budget = {'bytes': 8 * 1024 * 1024}
     stopped = False
