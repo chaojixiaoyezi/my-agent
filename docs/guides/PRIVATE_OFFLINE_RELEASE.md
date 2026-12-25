@@ -167,6 +167,19 @@ systemctl --user show "$unit" -p OOMPolicy   # 应显示 OOMPolicy=continue
 
 ## 离线版本回退与数据降级边界
 
+### 退回 1208：一条命令
+
+1. 退出所有 TUI 窗口。网关和飞书适配器不用先停，命令自己会停。
+2. 先看一眼能不能退（只看，不停服务，不改任何东西）：`<prefix>/bin/my-agent-preview update --package 1208的包.run --check`。显示需要多少空间；空间够就可以往下走。已经换过存储布局的机器，这一步的退出码总是 1，不代表退不了。
+3. 执行 `<prefix>/bin/my-agent-preview update --package 1208的包.run`。它依次停服务、把数据导回旧布局、去掉旧版不认识的监控设置、装旧包、启动服务。
+4. 屏幕上会逐条列出哪些监控去掉了什么设置（现在只有“每轮最长时间”）。这些监控照常按时跑，只是每轮不再限时；请把清单留好，告诉监控的主人。
+
+更新以后的对话、监控、记忆、文件都会带回去。旧版看不到的只有：更新以后完成、又过了一小时被打包归档的旧回合（显示找不到，不会重跑、重发），重新升级后都读得回来。中途断电或被杀，再执行一次同一条命令，会接着做完。
+
+同一版重装、换成更新的包，用同一条命令或 `bash 新包.run --update` 都行，数据不用导来导去。
+
+下面的 (a) 到 (c) 是这条命令用不了时的备用做法。
+
 当线上需要从新版本（如含外置大结果 `tool_result_blob.v1` 的 Wave 2 发行）回退到旧版（如 `3db9d1300` 基线）时，必须先停止该安装的全部写端（Gateway、adapter、定时/后台任务及全部 TUI），并完整留存当前升级盘与对应程序目录（保留 `runtime.db`、`-wal`/`-shm`、回执引用及 `data/tool_operation_results/` 正文目录）作为恢复与对账依据。正式离线升级（`--update`）会在宣布切换前覆盖既有冷 owner：凡 `runtime.db` 存在 `tool_result_blob.v1` 外置引用的 owner（含从未写入新数据的冷 owner），均会按 R1 事务记录 `tool_result_blob_prior_schema_generation`、`tool_result_blob_generation_owner='tool_result_blob.v1'` 并将 `schema_generation` 置为 `2`；空库或仅含内联结果的 owner 保持原代际（`absent`/`0`/`1`）。数据代际保护由 `runtime.db` 的 `schema_generation`（`2`）独立执行：即使跳过更新器直接启动旧程序包，旧运行时也会在读/写入口返回 `STORE_SCHEMA_NEWER` 拒绝误读。若待回退副本来自早期未设代际门的快照，也必须通过下方离线转换工具检查；仅当转换工具返回 `"state": "ready"` 且 `"remaining": 0` 时，才可确认该 owner 不含外置引用或已完整还原。
 
 **严禁操作（红线）：**
@@ -175,7 +188,7 @@ systemctl --user show "$unit" -p OOMPolicy   # 应显示 OOMPolicy=continue
 - 严禁通过随意调大 owner 磁盘配额来掩盖可重建投影占用。
 - 严禁在旧版看到空结果或不确定终态后重新执行原业务副作用。
 - 严禁手工直接修改 `runtime.db` 的 `metadata.schema_generation` 等 schema 头字段。
-- 严禁删除 owner 下的 `archive/segments/` 与 `owner_state.sqlite3`：更新后的新回合在结算一小时后打包进去，回退到 1208 或 1117 时旧版看不到这些新回合（只显示找不到，不报错、不重跑、不重发），更新前的旧回合照常可见；重新升级后新版全部读回。
+- 严禁删除 owner 下的 `archive/segments/` 与 `owner_state.sqlite3`：更新后的新回合在结算一小时后打包进去，回退到 1208 时旧版看不到这些新回合（只显示找不到，不报错、不重跑、不重发），更新前的旧回合照常可见；重新升级后新版全部读回。
 
 根据是否需要保留升级后产生的新写入，运维人员应严格按以下三条路径之一操作：
 
@@ -201,20 +214,12 @@ systemctl --user show "$unit" -p OOMPolicy   # 应显示 OOMPolicy=continue
    - `partial`（退出码 `0`）：已按预算或页间中断提交部分页，`remaining > 0`，`runtime.db` 仍保持 `schema_generation=2` 代际门保护以阻止旧版误读。**严禁在 `partial` 状态下启动旧程序**；直接重跑 `--apply` 命令续传，直到全部外置引用清零。
    - `refused`（退出码 `2`）：存在阻断条件（如 `ACTIVE_WRITER_PRESENT` 活跃写端/文件锁、`RECOVERY_PENDING` 未结恢复意图、`BLOB_REHYDRATE_FAILED` / `BLOB_REF_MISMATCH` / `ORPHAN_EXTERNALIZED_ENVELOPE` 正文缺失或损坏、`STORE_SCHEMA_NEWER` 未知高代际、`UNSAFE_PATH_SYMLINK` / `OWNER_HOME_INVALID` / `RUNTIME_DB_MISSING` 路径异常或 `INVALID_BUDGET` 参数错误）。**严禁切换旧程序**；须保留原升级盘，按 `error_code`、`effect_outcome` 与 `next_action` 排查修复（例如确认停尽写端、从留存升级盘补齐缺失文件或改走路径 (b)）后再重新预览并 `--apply`。
    - `ready`（退出码 `0` 且 `remaining == 0`）：全部外置引用已在同事务内还原为原 `output`、`result_envelope`、`redacted_input`，全表流式扫描确认零残留 `externalized` 信封，且仅在持有独占离线锁并确认 `tool_result_blob_generation_owner == 'tool_result_blob.v1'` 时恢复原记录的 `schema_generation`（对本就无外置引用的低代际 owner 则直接确认就绪）。仅此状态允许交由旧程序读取。
-   - 有监控设了“每轮最长时间”（`policy.run_timeout_seconds`）时返回 `refused` / `SCHEDULER_RUN_LIMIT_UNSUPPORTED`，并在 `monitors_with_run_limit` 逐条列出：1208 和 1117 不认识这个设置，会把这些监控整条停用。加上 `--drop-run-limits` 再执行，时限去掉，监控照常按时跑，只是每轮不再限时。把清单留好，告诉监控的主人。
+   - 有监控设了“每轮最长时间”（`policy.run_timeout_seconds`）时返回 `refused` / `SCHEDULER_RUN_LIMIT_UNSUPPORTED`，并在 `monitors_losing_settings` 逐条列出：1208 不认识这个设置，会把这些监控整条停用。加上 `--drop-run-limits` 再执行，时限去掉，监控照常按时跑，只是每轮不再限时。把清单留好，告诉监控的主人。
 5. **放行条件与多 owner 逐一核验**：若存在多个受影响 owner（如 `data/owners/<provider>/<user_id>` 下的多个目录），须为每个 owner 制作离线副本并**逐一**执行上述预览与 `--apply` 流程。只要任意一个 owner 处于 `partial` 或 `refused`，整套安装**严禁**放行切换，必须将全部 `partial` owner 续传至 `ready` 并妥善处置每个 `refused` owner（或对个别不可恢复 owner 保留原升级盘并改按路径 (b) 切回升级前快照）。当且仅当**全部**待迁移 owner 均返回 `"state": "ready"` 且 `"remaining": 0` 后，方可切回旧程序读取对应副本。切换后必须使用真实旧程序按受影响 owner 逐个执行只读操作重放与历史读抽验（核验 `output`、`result_envelope`、`redacted_input`、`effect_source_ref` 四字段完整一致且 `handler_executed` / handler 执行次数为 `0`），不能只凭 Gateway `/status` 返回 HTTP 200 判断回退成功。原路径下如有随文件身份绑定的派生投影，需保持原安装路径/owner 绑定，或在切换后按路径 (b)/(c) 重建已确认的可丢弃派生索引。
 
-### 目标是 1117：保留新写入的附加门槛（未全面验收，不是启动许可）
+### 1208 以前的版本
 
-1. 先比对两个版本的审批开关、逐户逐工作区的归属、调度定义、在途任务与投递义务。保留相应权限、原始清单和只读参照。**不要**手工删策略字段来使旧版读过；非零 `policy.run_timeout_seconds` 会让整个监控报 `SCHEDULER_JOB_INVALID`，只用 (a) 里的 `--drop-run-limits` 去掉；前置脚本、通知策略等即使未报错也不代表旧版会遵守。若有无法证明等价的定义、凭据绑定、任务/回执或独占归档，停在新版；不能承诺无损回退。
-2. 在真实更新窗口排空所有写端，停 Gateway、各 adapter、定时/后台进程和 TUI。封存同一时点的**全部** owner、共享 Gateway、配置、程序与 SQLite 伴随文件。在已核验的新版安装执行 `<prefix>/bin/my-agent-preview storage export-back --all --json`，保留全部回执；只在退出 0 且最后一步为 `handoff`（`ok`、`handed_off` 或有证据的 `nothing_to_export`）时继续。拒绝、未确认停写、未知域、容量不足或旧版读回缺失均不切换。这个命令本身不是 1117 全域验收；导回后仍保持停写。
-3. 使用**导回后**的冻结映像制作转换副本；按上方 (a)，用新版随包解释器对每个 owner 执行 `-I -B -m agent_py_agent.cli.prepare_runtime_db_rollback --owner-home <副本owner> --gateway-root <对应冻结共享队列的转换副本>`，先预览，再加 `--apply`，必要时续页。所有 owner 均须 `state=ready, remaining=0`，共享队列也要核对；`--skip-gateway` 仅证明单户。不要手改代际、复活删除项或清理规范原件。
-4. 1117 读取平铺正文。逐库用隔离且无写者的**副本**核对全文、搜索和存在位；凡需 1117 专用 FTS 转换，保留完整正文目录，先在离线工作副本完成 WAL checkpoint（`PRAGMA wal_checkpoint(TRUNCATE)` 的 busy=0、无未归并 WAL），再制作互不包含的源与目标副本。两份必须来自同一未完成 FTS 任务。配置应指向目标副本所在的正确物理 owner、工作区；执行：
-   ```bash
-   <prefix>/bin/my-agent-preview --config <该owner的副本配置> local-rebuild --workspace-root <目标工作区> --prepare-fts-downgrade 1117 --source-fts-db <另一份冻结工作区的local.db> --target-fts-source <干净的1117-Git工作树> --target-fts-python <1117实际解释器>
-   ```
-   核对提交为 `3db9d1300851c18e5ef0d3d45e9e5d9f801b3d1c`。仅 `retry`（退出 75）时，带同一 `--expected-fts-job <job_id>` 在同一对副本续跑，直到 `ready=true`。缺任务、不同任务、无准确源码/解释器、仍有写者或只知道索引有行均不能证明正文可读；不要造任务、强制改库或用 `--reset`。
-5. 不启服务，先在转换副本用**独立的该提交 1117 原生读者**逐户比对聊天、任务、全部监控及历史、脚本、记忆、全文、授权与原终态凭据；所有 ID、顺序、状态、应有内容和数量要对上。额外核对旧版不会把已结算项重新入队/漏掉待办，再验证 1117 在隔离副本中新写的样本仍能被新版读回。任一未覆、读错或少项就不要启动 1117；保留原新版盘。只接受丢弃升级后新写入时，才另选 (b) 的完整一致快照。
+退不回去：它们读不懂现在的数据，装上以后网关起不来。`update --package` 会在停服务之前直接拒绝，并说明最早能退回哪一版。真要回到更早的版本，只能用 (b) 的更新前快照，更新以后的新内容不在里面。
 
 ### (b) 恢复升级前停写快照备份
 

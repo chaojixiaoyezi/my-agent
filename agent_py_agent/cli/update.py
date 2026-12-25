@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import sqlite3
 from pathlib import Path
 
 from ..agent.common import installation_maintenance
@@ -12,6 +13,7 @@ from ..agent.common.installation_maintenance import (
     rollback_update_steps,
     update_status,
 )
+from . import older_package
 
 
 def add_update_subcommand(sub: argparse._SubParsersAction) -> None:
@@ -40,7 +42,16 @@ def cmd_update(args, *, rehearsal=None) -> int:
                 scope = package_scope(prefix)
             except Exception:
                 return "storage_inventory_unknown"
+            try:
+                # 先问清楚旧包读得懂什么，再停服务：装不了的包不该让人先断线。
+                older = older_package.older_than_installed(package, prefix)
+            except older_package.PackageUnusable as error:
+                reported = True
+                print(f"{error}本次未停服、未导回、未安装。")
+                return "invalid_package"
             reason = _check_package_storage(prefix, expected=scope)
+            if older is None and reason == "storage_export_required":
+                reason = _without_going_back(scope)
             if check_only and reason in ("storage_export_required", "storage_wal_incomplete"):
                 from .storage_export import _capacity_check
 
@@ -56,7 +67,9 @@ def cmd_update(args, *, rehearsal=None) -> int:
                 if rollback(args, prefix=prefix, expected=scope) != 0:
                     return reason
                 reported = False
-                return _check_package_storage(prefix, expected=scope)
+                reason = _check_package_storage(prefix, expected=scope)
+            if older is not None and not check_only and reason == "ready":
+                _fit_monitors(older, args, prefix, scope)
             return reason
 
         reason = installation_maintenance.apply_offline_update(package, storage_check=prepare, check_only=check_only)
@@ -91,6 +104,28 @@ def cmd_update(args, *, rehearsal=None) -> int:
     if bool(getattr(args, "check", False)):
         return _check_update(source.repo)
     return _apply_update(source.repo)
+
+
+def _without_going_back(scope) -> str:
+    """同一版或更新的包认得现在的数据，不用先导回旧布局；上一次导回没做完的，仍要先接着做完。"""
+    from ..agent.user_space.storage_control import pending
+
+    try:
+        return "storage_export_required" if any(pending(home) for home in scope.roots) else "ready"
+    except (OSError, ValueError, sqlite3.Error):  # keep: 进度读不清就不装，和原来的盘点一样交代为无法核实
+        return "storage_inventory_unknown"
+
+
+# LLM: 走到这里数据已经导回旧布局，或者从来没切换过。停服务由这里做完，装旧版的安装器只管装和启动。
+# 函数用途: 退回旧版前停好服务，把旧版不认识的监控设置去掉，并告诉管理员去掉了什么。
+def _fit_monitors(older: older_package.OlderPackage, args, prefix: Path, scope) -> None:
+    from .storage_export import _record_services
+
+    services = _record_services(prefix, scope)
+    if services.members or services.active:
+        services.stop(args, prefix, lambda: None)
+    for line in older_package.fit_monitors(older, scope.roots):
+        print(line)
 
 
 def _check_package_storage(prefix: Path, *, expected=None) -> str:

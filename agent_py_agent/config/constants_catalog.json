@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2217,
+  "count": 2218,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -17714,6 +17714,14 @@
       "unit": "个",
       "category": "其它",
       "description": "memory-route 默认最多返回 5 条，--limit 优先"
+    },
+    {
+      "name": "_PACKAGE_HEAD_SIZE_BYTES",
+      "file": "agent_py_agent/cli/older_package.py",
+      "value": 65536,
+      "unit": "字节",
+      "category": "其它",
+      "description": "启动头只有十几行脚本，标记一定在最前面这一段里。"
     },
     {
       "name": "_RESUME_MAX_ROUND_COUNT",

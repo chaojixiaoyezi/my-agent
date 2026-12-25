@@ -66,6 +66,9 @@ from ..agent.user_space.runtime_paths import runtime_paths_for_agent
 from .bootstrap import configure_stdio
 
 _TASK_CALL_ARCHIVE_NAME = re.compile(r"task_calls_rollback\.[0-9a-f]{32}")
+# 1208 的监控策略认得的设置。退回旧版的一条命令不看这里，由旧包自己说（cli/older_package.py）。
+_MONITOR_SETTINGS_OF_1208 = frozenset(
+    ("misfire", "queue_timeout_seconds", "failure_pause_after", "failure_backoff_seconds", "on_failure"))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -672,19 +675,21 @@ _ROLLBACK_SEGMENT_HANDLERS = {
 _SCHEDULER_STORE = ("data", "scheduler", "store.json")
 
 
-# LLM: 旧版的监控解析器不认识“每轮最长跑多久”，策略里带着它的监控在旧版里整条停用；已排好的轮次多出来的字段旧版不看，不用动。
-# 函数用途: 逐个给出一条监控里带每轮时限的策略；前面是规则号，整条监控自己的策略规则号为空。
-def _limited_policies(job: object) -> list[tuple[str, dict]]:
+# LLM: 旧版的监控解析器遇到不认识的设置，会把整条监控停用，哪怕那个设置是空的。
+#   已排好的轮次上多出来的字段旧版不看，不用动。
+# 函数用途: 逐个给出一条监控里旧版不认识的设置：规则号（整条监控自己的为空）、所在的策略、不认识的设置和值。
+def _foreign_settings(job: object, known: frozenset[str]) -> list[tuple[str, dict, dict]]:
     if not isinstance(job, dict):
         return []
     rules = job.get("rules")
     holders = [("", job), *((str(rule.get("id")), rule) for rule in (rules if isinstance(rules, list) else ())
                             if isinstance(rule, dict))]
-    return [(rule_id, holder["policy"]) for rule_id, holder in holders
-            if isinstance(holder.get("policy"), dict) and holder["policy"].get("run_timeout_seconds")]
+    found = [(rule_id, holder["policy"], {key: value for key, value in holder["policy"].items() if key not in known})
+             for rule_id, holder in holders if isinstance(holder.get("policy"), dict)]
+    return [row for row in found if row[2]]
 
 
-# 函数用途: 读停写副本的监控账本；没有账本、或账本本来就坏得两个版本都读不了时，返回空和原因，不拦别的数据退回。
+# 函数用途: 读停写后的监控账本；没有账本、或账本本来就坏得两个版本都读不了时，返回空和原因，不拦别的数据退回。
 def _scheduler_store(owner_home: Path) -> tuple[dict, str]:
     raw = read_bytes_beneath(owner_home, _SCHEDULER_STORE)
     if raw is None:
@@ -697,24 +702,30 @@ def _scheduler_store(owner_home: Path) -> tuple[dict, str]:
     return (store, "") if isinstance(jobs, dict) else ({}, "jobs")
 
 
-# 函数用途: 列出带每轮时限的监控，连同是哪几条规则，给执行退版的人看。
-def _monitors_with_a_run_limit(store: dict) -> list[dict]:
+# 函数用途: 列出真的用上了这些设置的监控，给执行退版的人看；空着的设置去掉没有影响，不列。
+def _monitors_losing_settings(store: dict, known: frozenset[str]) -> list[dict]:
     found = []
     for job_id, job in store.get("jobs", {}).items():
-        if limited := _limited_policies(job):
+        used = [(rule_id, {key: value for key, value in foreign.items() if value})
+                for rule_id, _policy, foreign in _foreign_settings(job, known)]
+        if used := [row for row in used if row[1]]:
             found.append({"job_id": job_id, "name": job.get("name"),
-                          "whole_monitor": any(not rule_id for rule_id, _policy in limited),
-                          "rule_ids": [rule_id for rule_id, _policy in limited if rule_id]})
+                          "settings": [{"rule_id": rule_id, **settings} for rule_id, settings in used]})
     return found
 
 
 # LLM: 放在最后做：前面哪一步没过，账本原样不动；做到一半被杀，再来一次仍列得出同一份清单。
-# 函数用途: 从停写副本的监控账本里去掉每轮时限并写回，其余字段一个不动；监控照常按时跑，只是每轮不再限时。
-def _drop_run_limits(owner_home: Path, store: dict) -> None:
-    for job in store["jobs"].values():
-        for _rule_id, policy in _limited_policies(job):
-            del policy["run_timeout_seconds"]
-    write_text_atomic_beneath(owner_home, _SCHEDULER_STORE, json.dumps(store, ensure_ascii=False))
+# 函数用途: 从停写后的监控账本里去掉旧版不认识的设置，其余字段一个不动，监控照常按时跑；返回真的用上了这些设置的监控。
+def drop_foreign_settings(owner_home: Path, known: frozenset[str]) -> list[dict]:
+    store, _problem = _scheduler_store(owner_home)
+    losing = _monitors_losing_settings(store, known)
+    foreign = [row for job in store.get("jobs", {}).values() for row in _foreign_settings(job, known)]
+    for _rule_id, policy, settings in foreign:
+        for key in settings:
+            del policy[key]
+    if foreign:
+        write_text_atomic_beneath(owner_home, _SCHEDULER_STORE, json.dumps(store, ensure_ascii=False))
+    return losing
 
 
 def _prepare_rollback(args, budget) -> dict:
@@ -748,12 +759,12 @@ def _prepare_rollback(args, budget) -> dict:
         gateway["root"] = str(gateway_root)
 
     store, store_problem = _scheduler_store(owner_home)
-    limited = _monitors_with_a_run_limit(store)
-    if limited and not args.drop_run_limits:
+    losing = _monitors_losing_settings(store, _MONITOR_SETTINGS_OF_1208)
+    if losing and not args.drop_run_limits:
         return {**refuse("SCHEDULER_RUN_LIMIT_UNSUPPORTED",
                          "这些监控设了每轮最长时间，旧版不认识，会把它们整条停用。加上 --drop-run-limits 再执行："
                          "去掉时限，监控照常按时跑，只是每轮不再限时。"),
-                "monitors_with_run_limit": limited}
+                "monitors_losing_settings": losing}
 
     apply = args.apply
     allowed_states = {"ready"} if apply else {"ready", "preview"}
@@ -825,13 +836,14 @@ def _prepare_rollback(args, budget) -> dict:
             export_gateway(gateway_root)
     if store_problem:
         receipt["scheduler_store_unreadable"] = store_problem
-    if limited and receipt["state"] in allowed_states:
+    if apply and receipt["state"] in allowed_states:
+        drop_foreign_settings(owner_home, _MONITOR_SETTINGS_OF_1208)
+    if losing and receipt["state"] in allowed_states:
         if apply:
-            _drop_run_limits(owner_home, store)
             receipt["effect_outcome"] = "committed"
         else:
             receipt["state"] = "preview"
-        receipt["monitors_with_run_limit"] = limited
+        receipt["monitors_losing_settings"] = losing
     if args.skip_gateway and receipt["state"] in allowed_states:
         receipt["next_action"] += " 本次已明确跳过共享 Gateway，请单独核验其回退状态。"
     return receipt

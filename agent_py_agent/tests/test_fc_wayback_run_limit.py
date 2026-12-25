@@ -76,8 +76,8 @@ def test_monitors_with_a_run_limit_are_listed_and_nothing_is_changed(tmp_path, o
     assert (code, receipt['state'], receipt['error_code'], receipt['effect_outcome']) == (
         2, 'refused', 'SCHEDULER_RUN_LIMIT_UNSUPPORTED', 'not_started')
     assert '--drop-run-limits' in receipt['next_action']
-    assert {row['name']: (row['whole_monitor'], row['rule_ids']) for row in receipt['monitors_with_run_limit']} == {
-        '作业时限': (True, []), '双规则': (False, ['first'])}
+    assert {row['name']: row['settings'] for row in receipt['monitors_losing_settings']} == {
+        '作业时限': [{'rule_id': '', 'run_timeout_seconds': 22}], '双规则': [{'rule_id': 'first', 'run_timeout_seconds': 43}]}
     assert scheduler.store_path.read_bytes() == before
 
 
@@ -88,11 +88,11 @@ def test_dropping_the_limits_lets_1208_run_every_monitor(tmp_path):
     refused = read_by_1208(before)
     assert refused['作业时限'] == refused['双规则'] == ['SCHEDULER_JOB_INVALID', None] and refused['无时限'][0] == ''
     code, preview = offline(home, '--drop-run-limits')
-    assert (code, preview['state'], len(preview['monitors_with_run_limit'])) == (0, 'preview', 2)
+    assert (code, preview['state'], len(preview['monitors_losing_settings'])) == (0, 'preview', 2)
     assert scheduler.store_path.read_bytes() == before
     code, receipt = offline(home, '--drop-run-limits', '--apply')
     assert (code, receipt['state'], receipt['effect_outcome']) == (0, 'ready', 'committed')
-    assert receipt['monitors_with_run_limit'] == preview['monitors_with_run_limit']
+    assert receipt['monitors_losing_settings'] == preview['monitors_losing_settings']
     old, new = json.loads(before), json.loads(scheduler.store_path.read_bytes())
     assert read_by_1208(scheduler.store_path.read_bytes()) == {
         job['name']: ['', [job['job_id'], job['status'], job['next_run_at']]] for job in old['jobs'].values()}
@@ -101,7 +101,7 @@ def test_dropping_the_limits_lets_1208_run_every_monitor(tmp_path):
             (holder.get('policy') or {}).pop('run_timeout_seconds', None)
     assert new == old
     code, again = offline(home, '--apply')
-    assert (code, again['state']) == (0, 'ready') and 'monitors_with_run_limit' not in again
+    assert (code, again['state']) == (0, 'ready') and 'monitors_losing_settings' not in again
 
 
 @pytest.mark.parametrize('options', [(), ('--apply',)], ids=['preview', 'apply'])
@@ -110,7 +110,7 @@ def test_plain_job_keeps_existing_behavior_and_can_still_be_read(tmp_path, optio
     before = scheduler.store_path.read_bytes()
     code, receipt = offline(home, *options)
     assert code == 0 and receipt['state'] in {'ready', 'preview'}
-    assert 'monitors_with_run_limit' not in receipt and scheduler.store_path.read_bytes() == before
+    assert 'monitors_losing_settings' not in receipt and scheduler.store_path.read_bytes() == before
     assert scheduler.get_job(job_id)['name'] == '无时限'
 
 

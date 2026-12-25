@@ -68,10 +68,20 @@ def seed(home, owner, generation):
     return markers(root)
 
 
+def take_shells_for_older_packages(patch):
+    """测试里的 .run 是空壳：当作认得全部监控设置的旧包，真的拆包另有 test_fc_older_package 测。"""
+    from agent_py_agent.agent.scheduler.policy import POLICY_DEFAULTS
+    from agent_py_agent.cli import older_package
+
+    patch.setattr(older_package, "older_than_installed",
+                  lambda package, prefix: older_package.OlderPackage("旧包", frozenset(POLICY_DEFAULTS)))
+
+
 def setup_toy(prefix, patch):
     from agent_py_agent.agent.user_space import storage_activation as activation
     from agent_py_agent.agent.user_space import storage_control as control
 
+    take_shells_for_older_packages(patch)
     events = []
     target = prefix / "runtime-toy"
     target.mkdir(parents=True)
@@ -126,6 +136,7 @@ def finish(ctx):
 def test_passive_update_validates_only(tmp_path, monkeypatch):
     package = tmp_path / "older.run"
     package.write_bytes(b"inert")
+    take_shells_for_older_packages(monkeypatch)
     monkeypatch.setattr(install, "_private_release_marker", lambda: (tmp_path, True))
     monkeypatch.setattr(install.os, "execvp", lambda *a: pytest.fail("check must not exec"))
     monkeypatch.setattr(process_spawn, "spawn_run", lambda *a, **kw: pytest.fail("check must not stop"))
@@ -295,6 +306,41 @@ def test_rollback_steps_and_installer(toy, via_package, fail, monkeypatch, capsy
         else:
             assert all(markers(toy.home / "owners" / key)[0] == "3" for key in toy.before)
             return
+    assert not control.pending(toy.home)
+    assert all(markers(toy.home / "owners" / key) == old for key, old in toy.before.items())
+
+
+def test_a_newer_package_goes_on_with_the_layout_of_today(toy, monkeypatch, capsys):
+    """同一版或更新的包认得现在的数据：不停服务、不导回，直接交给安装器；上次导回没做完时仍先接着做完。"""
+    from agent_py_agent.agent.user_space import storage_control as control
+    from agent_py_agent.cli import older_package
+
+    finish(toy)
+    monkeypatch.setattr(older_package, "older_than_installed", lambda package, prefix: None)
+    package = toy.prefix / "newer.run"
+    package.write_bytes(b"inert")
+
+    class HandedOff(Exception):
+        pass
+
+    def handoff(program, argv):
+        assert (program, argv) == ("bash", ["bash", str(package), "--update", "--prefix", str(toy.prefix)])
+        raise HandedOff
+
+    monkeypatch.setattr(install.os, "execvp", handoff)
+    toy.events.clear()
+    assert update.cmd_update(SimpleNamespace(package=package, check=True)) == 0
+    with pytest.raises(HandedOff):
+        update.cmd_update(SimpleNamespace(package=package, check=False))
+    assert toy.events == [] and "导回" not in capsys.readouterr().out
+    assert all(markers(toy.home / "owners" / key)[0] == "3" for key in toy.before)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(export, "restore_storage_generation", Mock(side_effect=InterruptedError))
+        assert main(["storage", "export-back", "--all"]) == 1
+    assert control.pending(toy.home)
+    with pytest.raises(HandedOff):
+        update.cmd_update(SimpleNamespace(package=package, check=False))
     assert not control.pending(toy.home)
     assert all(markers(toy.home / "owners" / key) == old for key, old in toy.before.items())
 

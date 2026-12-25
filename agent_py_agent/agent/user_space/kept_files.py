@@ -2696,7 +2696,7 @@ def _file_stamp(path: Path) -> _FileStamp | None:
     try:
         with _older_place(path) as place:
             return _stamp_in(place, path)
-    except FileNotFoundError:  # absent: 连它所在的文件夹都没有
+    except FileNotFoundError:  # absent: 连它所在的文件夹都没有，自然也没有这份旧文件
         return None
 
 
