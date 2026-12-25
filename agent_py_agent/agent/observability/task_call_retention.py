@@ -47,6 +47,7 @@ from ..local_storage.owner_read_index import (
     OwnerReadIndex,
 )
 from ..memory_store.retention_models import MemoryRetentionPolicy
+from ..runtime_db.schema import one_read_snapshot
 from ..user_space import kept_files
 from ..user_space.directory_paging import directory_page
 from ..user_space.kept_file_families import KeptFileFamily, extract_user_owner_root
@@ -1437,9 +1438,10 @@ def indexed_task_page(owner, owner_id, filters, limit, cursor, groups, diagnosti
     """健康的合包 owner 只展开本页；混合旧目录或变动的封段继续逐源给出完整诊断。"""
 
     legacy_names = list_names_beneath(owner, _LEGACY)
-    with _pack_db(owner) as db:
+    with _pack_db(owner) as db, ExitStack() as snapshot:
         if db is None:
             return None if groups or legacy_names else ([], 0)
+        snapshot.enter_context(one_read_snapshot(db.connection))
 
         if owner_id and (
             db.execute('SELECT 1 FROM task_calls WHERE owner_id<? LIMIT 1', (owner_id,)).fetchone()
