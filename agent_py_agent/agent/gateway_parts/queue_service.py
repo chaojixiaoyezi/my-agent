@@ -481,6 +481,7 @@ def claim_request(
                         _mark_gateway_request_started()  # 写进库就归本进程了，后面的收尾不能再按派发那一点时间等锁
                         kept_files.move(request_path, processing_path, data=claimed_bytes, durable=False)
                         inbox_released = release_gateway_inbox(paths, request_path.stem)
+                        source_identity = claimed_file_identity(processing_path)
                     indexed = True
                 except (OSError, sqlite3.Error) as exc:
                     _report_gateway_side_effect_error("claim_gateway_request", request_path.stem, exc)
@@ -511,6 +512,7 @@ def claim_request(
                         if processing_path.exists() and not request_path.exists():
                             put_back_unclaimed_request(processing_path, request_path)
                     return None
+                source_identity = claimed_file_identity(processing_path)
             claim = GatewayClaim(
                 path=processing_path,
                 request_id=str(claimed_payload.get("id") or processing_path.stem),
@@ -519,7 +521,7 @@ def claim_request(
                 ).strip(),
                 lease_epoch=_gateway_claim_epoch(claimed_payload),
                 lease_owner=str(claimed_payload.get("lease_owner") or "").strip(),
-                source_identity=claimed_file_identity(processing_path),
+                source_identity=source_identity,
                 source_payload=claimed_payload,
                 contended=indexed is False,
             )
@@ -534,26 +536,31 @@ def claim_request(
         notify_committed(paths, request_path.stem, "terminal")
         _publish_claimed_terminal_projections(paths, request_path.stem, malformed_response)
     if claim is not None:
-        from ..observability.concurrency_metrics import gateway_request_claimed
-
-        # §6-A 认领计数(enqueued 涨而这个不跟=worker 槽饿死排队)。只计真实领取；claimed 与 enqueued 同为"每请求一次"：
-        # 首次领取(lease_epoch<=1)计 claimed，退避延期/恢复/车道让路重排后的再次领取计 reclaimed——重排不经入队计数，
-        # 否则同一请求每次重领都让 claimed 涨（60-TUI 2026-11-27：claimed 89 > enqueued 70，w39 单请求领取 47 次）。
-        gateway_request_claimed(reclaim=claim.lease_epoch > 1)
-        release_moved_lock_sidecar(request_path)
-        committed_payload = locals().get("claimed_payload")
-        if isinstance(committed_payload, dict):
-            from ..observability.concurrency_metrics import record_gateway_queue_wait
-            from . import request_timeline
-
-            if _claim_created_at(committed_payload) > 0:
-                record_gateway_queue_wait(committed_payload["lease_started_at"] - committed_payload["attempt_ready_at"])
-            request_timeline.stamp_claim(claim.request_id, committed_payload)
-        from .request_event_hub import notify_committed
-
-        notify_committed(paths, claim.request_id, "claimed", payload=committed_payload,
-                         ref={"attempt_id": claim.execution_attempt_id})
+        try:
+            _note_claimed(paths, request_path, claim, claimed_payload)
+        except (OSError, sqlite3.Error) as exc:  # keep: 已经写成“处理中”，记账和通知没做成也要交给执行器，否则这句话没人接手
+            _report_gateway_side_effect_error("note_claimed_gateway_request", request_path.stem, exc)
     return claim
+
+
+# LLM: 走到这里请求已经写成“处理中”，租约跟着本进程。这里只记数、清旧锁文件、通知看进度的人，没有一件决定它归谁做；
+#   这里出错时由调用方照常把它交给执行器。
+# 函数用途: 领到一条请求以后的记账和通知。
+def _note_claimed(paths: GatewayPaths, request_path: Path, claim: GatewayClaim, claimed_payload: dict) -> None:
+    from ..observability.concurrency_metrics import gateway_request_claimed, record_gateway_queue_wait
+    from . import request_timeline
+    from .request_event_hub import notify_committed
+
+    # §6-A 认领计数(enqueued 涨而这个不跟=worker 槽饿死排队)。只计真实领取；claimed 与 enqueued 同为"每请求一次"：
+    # 首次领取(lease_epoch<=1)计 claimed，退避延期/恢复/车道让路重排后的再次领取计 reclaimed——重排不经入队计数，
+    # 否则同一请求每次重领都让 claimed 涨（60-TUI 2026-11-27：claimed 89 > enqueued 70，w39 单请求领取 47 次）。
+    gateway_request_claimed(reclaim=claim.lease_epoch > 1)
+    release_moved_lock_sidecar(request_path)
+    if _claim_created_at(claimed_payload) > 0:
+        record_gateway_queue_wait(claimed_payload["lease_started_at"] - claimed_payload["attempt_ready_at"])
+    request_timeline.stamp_claim(claim.request_id, claimed_payload)
+    notify_committed(paths, claim.request_id, "claimed", payload=claimed_payload,
+                     ref={"attempt_id": claim.execution_attempt_id})
 
 
 def _terminalize_unreadable_pending(paths: GatewayPaths, request_path: Path) -> dict | None:
