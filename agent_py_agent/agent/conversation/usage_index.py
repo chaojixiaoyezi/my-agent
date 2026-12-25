@@ -14,11 +14,13 @@ import math
 import os
 import sqlite3
 import time
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from functools import partial
+from itertools import chain
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from ..common.packed_body import pack, size_sql, unpack
 from ..io.sqlite_connection import sqlite_error_details
@@ -144,6 +146,19 @@ class _StagedUsageRow:
     created_at: float
     row_kind: int
     raw_line: bytes
+    stored: bytes
+    event: ThreadModelUsageEvent | None
+
+
+class _OlderLedger(NamedTuple):
+    """读好、核对过、压好、累计也算好，还没写进库的一份旧账本；fault 是没读懂的原因。"""
+
+    stem: str
+    seen: kept_files.OlderFiles
+    rows: list[_StagedUsageRow]
+    totals: list[tuple[str, int, bytes]]
+    stamps: list[tuple[Path, tuple[Any, ...]]]
+    fault: Exception | None = None
 
 
 def _legacy_source_names(directory: Path):
@@ -362,6 +377,8 @@ def _iter_validated_stem_rows(
                     created_at=float(event.created_at),
                     row_kind=0,
                     raw_line=raw,
+                    stored=pack(raw),
+                    event=event,
                 )
             )
         elif row_kind == -1:
@@ -375,6 +392,8 @@ def _iter_validated_stem_rows(
                     created_at=0.0,
                     row_kind=-1,
                     raw_line=raw,
+                    stored=pack(raw),
+                    event=None,
                 )
             )
         else:
@@ -388,41 +407,41 @@ def _iter_validated_stem_rows(
                     created_at=0.0,
                     row_kind=1,
                     raw_line=raw,
+                    stored=pack(raw),
+                    event=None,
                 )
             )
     return staged, observed_stamps
 
 
+# 函数用途: 把一个库里还没有账的会话的一批旧行写进库，返回写了几行。
 def _insert_staged_batch_in_tx(conn: sqlite3.Connection, batch: list[_StagedUsageRow]) -> int:
-    inserted = 0
-    for row in batch:
-        existing = conn.execute(
-            "SELECT event_id, raw_line FROM model_usage_events WHERE space=? AND thread_id=? AND byte_offset=?",
-            (row.space, row.thread_id, row.byte_offset),
-        ).fetchone()
-        if existing is not None:
-            if str(existing[0]) == row.event_id and unpack(existing[1]) == row.raw_line:
-                continue
-            raise LegacyUsageConflict("offset_conflict", row.thread_id)
-        cursor = conn.execute(
-            """INSERT INTO model_usage_events(
-                   space, thread_id, byte_offset, event_id, scope_key, created_at, row_kind, raw_line
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                row.space,
-                row.thread_id,
-                row.byte_offset,
-                row.event_id,
-                row.scope_key,
-                row.created_at,
-                row.row_kind,
-                pack(row.raw_line),
-            ),
-        )
-        if row.row_kind == 0:
-            _project_event(conn, row.space, row.scope_key, ThreadModelUsageEvent.from_dict(json.loads(row.raw_line)), row.byte_offset)
-        inserted += cursor.rowcount
-    return inserted
+    return conn.executemany(
+        """INSERT INTO model_usage_events(
+               space, thread_id, byte_offset, event_id, scope_key, created_at, row_kind, raw_line
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        [(row.space, row.thread_id, row.byte_offset, row.event_id, row.scope_key, row.created_at, row.row_kind, row.stored)
+         for row in batch],
+    ).rowcount
+
+
+# LLM: 用得久的人有十万行旧账；一行一行地读累计、加一行、再写回，要七分多钟，而且全程锁着他的库。这里只读旧文件、不碰库，
+#   累计也在内存里一次加完，所以可以几个读者同时做，写库的只管写。读完再核对一遍文件没有变过。
+# 函数用途: 读一份旧账本，连同它的封存段，逐行核对、压好，算出累计。
+def _read_older_ledger(space: str, directory: Path, names: dict[str, bool], stem: str, *,
+                       scope_fn: Callable, identity_fn: Callable) -> _OlderLedger | None:
+    if not names[stem]:
+        return None
+    seen = kept_files.OlderFiles()
+    try:
+        rows, stamps = _iter_validated_stem_rows(space, directory, stem, seen, scope_fn=scope_fn, identity_fn=identity_fn)
+        for path, stamp in stamps:
+            if file_stamp(path) != stamp:
+                raise LegacyUsageConflict("source_changed", stem)
+        totals = _totals_of((row.byte_offset, row.scope_key, row.event) for row in rows if row.event is not None)
+    except (DataCorruptionError, OSError) as exc:  # keep: 一份读不懂只影响它自己；原因交给写库的线程去登记，原件留着
+        return _OlderLedger(stem, seen, [], [], [], exc)
+    return _OlderLedger(stem, seen, rows, totals, stamps)
 
 
 def _rmdir_if_empty(directory: Path) -> None:
@@ -489,7 +508,6 @@ def switch_usage_space(
     result = {"imported": 0, "removed": 0, "sources_examined": 0}
     retry = held = False
     unsettled: list[str] = []
-    installed = False
 
     def record_issue(conn, stem, reason, count):
         nonlocal held
@@ -500,25 +518,18 @@ def switch_usage_space(
             (space, stem, reason, count),
         )
 
-    def adopt_stem(conn, stem, parent):
-        observed = kept_files.OlderFiles()
-        try:
-            rows, stamps = _iter_validated_stem_rows(
-                space, directory, stem, observed, scope_fn=scope_fn, identity_fn=identity_fn
-            )
-            for path, stamp in stamps:
-                if file_stamp(path) != stamp:
-                    raise LegacyUsageConflict("source_changed", stem)
-        except (DataCorruptionError, OSError) as exc:
+    def adopt_ledger(conn, ledger, parent):
+        stem, observed, rows, totals, stamps, exc = ledger
+        if exc is not None:
             if isinstance(exc, OSError) and exc.errno in {errno.ENOSPC, errno.EAGAIN}:
-                raise
+                raise exc
             reason, count = (exc.reason, exc.count) if isinstance(exc, LegacyUsageConflict) else (type(exc).__name__, 1)
             record_issue(conn, stem, reason, count)
             return
         if rows:
             conn.execute("SAVEPOINT usage_stem")
             try:
-                added = _merge_legacy_rows(conn, rows, batch_size, _crash_hook)
+                added = _merge_legacy_rows(conn, rows, totals, batch_size, _crash_hook)
             except DataCorruptionError as exc:
                 conn.execute("ROLLBACK TO usage_stem")
                 conn.execute("RELEASE usage_stem")
@@ -536,11 +547,10 @@ def switch_usage_space(
             else:
                 retry = True
                 unsettled.append(stem)
-        parent.afterwards(retire_observed)
+        parent.afterwards(retire_observed, files=observed.file_count())
 
     def install(conn, first, older):
-        nonlocal retry, installed
-        installed = True
+        nonlocal retry
         names = {}
         for stem, regular in _legacy_source_names(directory):
             names[stem] = names.get(stem, True) and regular
@@ -550,20 +560,26 @@ def switch_usage_space(
                 "SELECT stem FROM model_usage_source_issues WHERE space=? AND reason!='pending_adoption'", (space,)
             )}
             stems.sort(key=lambda stem: stem in failures)
-        for pos, stem in enumerate(stems):
-            if (limit is not None and pos >= limit) or (deadline is not None and time.monotonic() >= deadline):
-                retry = True
-                conn.executemany(
-                    "INSERT OR IGNORE INTO model_usage_source_issues VALUES(?,?,'pending_adoption',1)",
-                    ((space, pending) for pending in stems[pos:]),
-                )
-                break
-            conn.execute("DELETE FROM model_usage_source_issues WHERE space=? AND stem=?", (space, stem))
-            if names[stem]:
-                adopt_stem(conn, stem, older)
-            else:
-                record_issue(conn, stem, "invalid_source_type", 1)
-            result["sources_examined"] += 1
+        read = partial(_read_older_ledger, space, directory, names, scope_fn=scope_fn, identity_fn=identity_fn)
+        # 要一次接完的才请几个读者同时读；限了份数、限了时间的一份一份读，到点就停。
+        at_once = limit is None and deadline is None
+        with closing(kept_files.older_piles(stems if at_once else (), lambda pile: [read(stem) for stem in pile])) as piles:
+            ledgers = chain.from_iterable(piles) if at_once else map(read, stems)
+            for pos, stem in enumerate(stems):
+                if (limit is not None and pos >= limit) or (deadline is not None and time.monotonic() >= deadline):
+                    retry = True
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO model_usage_source_issues VALUES(?,?,'pending_adoption',1)",
+                        ((space, pending) for pending in stems[pos:]),
+                    )
+                    break
+                conn.execute("DELETE FROM model_usage_source_issues WHERE space=? AND stem=?", (space, stem))
+                ledger = next(ledgers)
+                if ledger is not None:
+                    adopt_ledger(conn, ledger, older)
+                else:
+                    record_issue(conn, stem, "invalid_source_type", 1)
+                result["sources_examined"] += 1
         conn.execute("DELETE FROM model_usage_source_issues WHERE space=? AND stem=''", (space,))
         if not retry and not held:
             older.afterwards(lambda: _drop_source_projection(directory))
@@ -580,20 +596,16 @@ def switch_usage_space(
                 if not database.retire():
                     retry = True
                     unsettled.append("")
-            older.afterwards(retire_database)
+            older.afterwards(retire_database, files=database.file_count())
         conn.execute("RELEASE usage_retirements")
         older.afterwards(lambda: _rmdir_if_empty(directory / "archive"))
+        older.afterwards(publish_coverage)
         if _crash_hook is not None:
             _crash_hook("after_import")
             kept_files.after_commit(owner_root, lambda: _crash_hook("after_marker"), scope="user")
             kept_files.after_commit(owner_root, lambda: _crash_hook("before_unlink"), scope="user")
-    try:
-        kept_files.adopt_tables(
-            owner_root, family_name_for_space(space), found=lambda: _has_legacy_usage_artifacts(directory),
-            install=install, scope="user", for_write=True,
-        )
-    except (sqlite3.OperationalError, OSError) as exc:
-        _raise_clear_usage_switch_error(space, exc)
+
+    # 排在收走原件的最后一步：哪几份没能收走，这时才知道。
     def publish_coverage():
         if retry:
             kept_files._CHECKED_LEGACY_FAMILIES.discard(_family_cache_key(owner_root, space))
@@ -602,14 +614,19 @@ def switch_usage_space(
                 for stem in unsettled:
                     record_issue(conn, stem, "source_changed", 1)
                 kept_files._bump_family_changes_in_tx(conn, family_name_for_space(space))
-    if installed:
-        kept_files.after_commit(owner_root, publish_coverage, scope="user")
+
+    try:
+        kept_files.adopt_tables(
+            owner_root, family_name_for_space(space), found=lambda: _has_legacy_usage_artifacts(directory),
+            install=install, scope="user", for_write=True,
+        )
+    except (sqlite3.OperationalError, OSError) as exc:
+        _raise_clear_usage_switch_error(space, exc)
     return result
 
 
-def _merge_legacy_rows(conn, rows, batch_size, hook):
+def _merge_legacy_rows(conn, rows, totals, batch_size, hook):
     space, thread_id = rows[0].space, rows[0].thread_id
-    _prepare_thread_totals(conn, space, thread_id)
     tail = conn.execute(
         "SELECT byte_offset,raw_line FROM model_usage_events WHERE space=? AND thread_id=? "
         "ORDER BY byte_offset DESC LIMIT 1", (space, thread_id),
@@ -620,7 +637,9 @@ def _merge_legacy_rows(conn, rows, batch_size, hook):
             inserted += _insert_staged_batch_in_tx(conn, rows[start:start + batch_size])
             if hook is not None and start == 0:
                 hook("after_first_batch")
+        _write_totals(conn, space, thread_id, totals)
         return inserted
+    _prepare_thread_totals(conn, space, thread_id)
     previous = unpack(tail[1])
     offset = tail[0] + len(previous)
     for row in rows:
@@ -648,7 +667,7 @@ def _merge_legacy_rows(conn, rows, batch_size, hook):
             raise LegacyUsageConflict("unterminated_existing_tail", thread_id)
         conn.execute(
             "INSERT INTO model_usage_events VALUES (?,?,?,?,?,?,?,?)",
-            (space, thread_id, offset, row.event_id, row.scope_key, row.created_at, row.row_kind, pack(row.raw_line)),
+            (space, thread_id, offset, row.event_id, row.scope_key, row.created_at, row.row_kind, row.stored),
         )
         if row.row_kind == 0:
             _project_event(conn, space, row.scope_key, ThreadModelUsageEvent.from_dict(json.loads(row.raw_line)), offset)
@@ -729,7 +748,8 @@ def _load_state(stored: bytes) -> dict[str, Any]:
     return json.loads(unpack(stored))
 
 
-def _project_event(conn, space, scope, event, offset):
+# 函数用途: 把一行账加进一份累计。scope 为空的是整个会话的累计，不为空的是某一种范围的；state 为空表示还没有累计。
+def _with_event(scope, state, event):
     from .store_usage import (
         _PURPOSES,
         _accumulate_usage_summary,
@@ -738,21 +758,25 @@ def _project_event(conn, space, scope, event, offset):
         _sum_model_call_summaries,
         _usage_summary_state,
     )
+    if scope:
+        return _sum_model_call_summaries([event.model_calls] if state is None else [state, event.model_calls], count_unknown=False)
+    if state is None:
+        state = {**_usage_summary_state(), "unknown": {}}
+    _accumulate_usage_summary(state, event)
+    for purpose in _purpose_rows(event.model_calls):
+        if purpose not in _PURPOSES:
+            name = _display_purpose_key(purpose)
+            state["unknown"][name] = state["unknown"].get(name, 0) + 1
+    return state
+
+
+def _project_event(conn, space, scope, event, offset):
     for key in ("", scope):
         row = conn.execute(
             "SELECT state FROM model_usage_totals WHERE space=? AND thread_id=? AND scope_key=?",
             (space, event.thread_id, key),
         ).fetchone()
-        if key:
-            calls = [_load_state(row[0]), event.model_calls] if row is not None else [event.model_calls]
-            state = _sum_model_call_summaries(calls, count_unknown=False)
-        else:
-            state = _load_state(row[0]) if row is not None else {**_usage_summary_state(), "unknown": {}}
-            _accumulate_usage_summary(state, event)
-            for purpose in _purpose_rows(event.model_calls):
-                if purpose not in _PURPOSES:
-                    name = _display_purpose_key(purpose)
-                    state["unknown"][name] = state["unknown"].get(name, 0) + 1
+        state = _with_event(key, None if row is None else _load_state(row[0]), event)
         conn.execute(
             "INSERT INTO model_usage_totals VALUES(?,?,?,?,?) ON CONFLICT(space,thread_id,scope_key) "
             "DO UPDATE SET last_offset=excluded.last_offset, state=excluded.state",
@@ -772,16 +796,33 @@ def _prepare_thread_totals(conn, space, thread_id):
     tail, offset, _ = _total_position(conn, space, thread_id)
     if tail == offset:
         return
-    # 旧版本已把原账搬入库、却还没有本版累计；每个会话第一次写入时从原账建立。
+    # 累计丢了或者落后了（旧版本搬进来的账、清掉重算的）：从原账算一遍，算完才写。
+    def events():
+        for offset, scope, raw in conn.execute(
+            "SELECT byte_offset,scope_key,raw_line FROM model_usage_events WHERE space=? AND thread_id=? AND row_kind=0 "
+            "ORDER BY byte_offset", (space, thread_id),
+        ):
+            event = ThreadModelUsageEvent.from_dict(json.loads(unpack(raw)))
+            if event.thread_id != thread_id:
+                raise LegacyUsageConflict("thread_identity_mismatch", thread_id)
+            yield offset, scope, event
+
+    _write_totals(conn, space, thread_id, _totals_of(events()))
+
+
+# 函数用途: 按先后把一个会话的账加成累计：整个会话一份，每种范围一份，各带最后一行的位置。
+def _totals_of(events: Iterable[tuple[int, str, ThreadModelUsageEvent]]) -> list[tuple[str, int, bytes]]:
+    totals: dict[str, tuple[int, dict[str, Any]]] = {}
+    for offset, scope, event in events:
+        for key in ("", scope):
+            totals[key] = offset, _with_event(key, totals[key][1] if key in totals else None, event)
+    return [(key, offset, _dump_state(state)) for key, (offset, state) in totals.items()]
+
+
+def _write_totals(conn, space, thread_id, totals):
     conn.execute("DELETE FROM model_usage_totals WHERE space=? AND thread_id=?", (space, thread_id))
-    for offset, scope, raw in conn.execute(
-        "SELECT byte_offset,scope_key,raw_line FROM model_usage_events WHERE space=? AND thread_id=? AND row_kind=0 "
-        "ORDER BY byte_offset", (space, thread_id),
-    ):
-        event = ThreadModelUsageEvent.from_dict(json.loads(unpack(raw)))
-        if event.thread_id != thread_id:
-            raise LegacyUsageConflict("thread_identity_mismatch", thread_id)
-        _project_event(conn, space, scope, event, offset)
+    conn.executemany("INSERT INTO model_usage_totals VALUES(?,?,?,?,?)",
+                     [(space, thread_id, key, offset, state) for key, offset, state in totals])
 
 
 def read_thread_total(owner, space, thread_id):

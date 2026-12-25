@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import collections
+import contextvars
 import errno
 import hashlib
 import json
@@ -29,7 +30,7 @@ from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from functools import partial
-from itertools import batched, islice
+from itertools import batched, chain, islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
@@ -1242,6 +1243,11 @@ def one_commit(
 # 函数用途: 返回本线程正在这个库上开着的写事务连接；没有则返回 None。
 def open_transaction(db_path: Path) -> sqlite3.Connection | None:
     return _LOCAL.conns.get(os.path.abspath(db_path))
+
+
+# 函数用途: 本线程正开着的这笔写事务，是不是还套在更外面的一笔里。
+def is_nested_transaction(root: Path, scope: KeptScope = "user") -> bool:
+    return _LOCAL.txn_depth.get(str(db_path_for_root(Path(root), scope)), 0) > 1
 
 
 # LLM: 库的写事务开着时，别的写者（别的线程、别的进程）都进不来，这条记录已经归本线程独占。
@@ -2690,7 +2696,7 @@ class OlderFiles:
     def __init__(self) -> None:
         self._files: dict[Path, _FileStamp] = {}
         self._databases: dict[Path, tuple[_FileStamp | None, ...]] = {}
-        self._afterwards: list[Callable[[], None]] = []
+        self._afterwards: list[tuple[Callable[[], None], int]] = []
         self._sources: list[OlderFiles] = []
         self._undo: list[tuple[dict[Path, object], Path, object]] | None = None
         self.removed = 0
@@ -2798,11 +2804,12 @@ class OlderFiles:
         """登记一份不用读的旧小库（能从别处重建出来的索引），提交以后连同旁边的文件一起收走。"""
         self._keep(self._databases, path, _database_stamp(path))
 
-    def afterwards(self, action: Callable[[], None]) -> None:
-        self._afterwards.append(action)
+    def afterwards(self, action: Callable[[], None], *, files: int = 0) -> None:
+        """内容提交以后要做的收尾，按登记的先后做；files 是它会收走几份原件。"""
+        self._afterwards.append((action, files))
 
     def holds_nothing(self) -> bool:
-        return not (self._files or self._databases) and all(source.holds_nothing() for source in self._sources)
+        return self.file_count() == 0
 
     # LLM: 外层是不等落盘的轻量提交时，刚接进来的行还只在系统缓存里；这时删掉原件再断电，两边都没有了。
     #   先补一笔落盘的提交：WAL 里排在它前面的内容一起刷下去。值没变的 UPDATE 一页都不写、也就不落盘，所以真的把计数加一。
@@ -2822,21 +2829,21 @@ class OlderFiles:
         return self.retire()
 
     def file_count(self) -> int:
-        return len(self._files) + len(self._databases) + sum(source.file_count() for source in self._sources)
+        return (len(self._files) + len(self._databases) + sum(files for _, files in self._afterwards)
+                + sum(source.file_count() for source in self._sources))
 
     # LLM: 网关的类在开门以前收完，那时还没有人在等，别的收拾散文件的后台也还没开始；个人的类是有人等着用的时候才接手。
     # 函数用途: 接进来的内容提交以后收走原件。一个人的原件很多时交给后台，这一类当场就算接完；没能全部收走的，下次再看。
     def go_away(self, root: Path, scope: KeptScope, name: str, landed: bool, key: str) -> None:
-        if scope == "gateway" or self.file_count() <= _OLDER_REMOVED_AT_ONCE_COUNT:
-            if self.retire_from(root, scope, name, landed):
-                _CHECKED_LEGACY_FAMILIES.add(key)
-            return
-
         def work() -> None:
             if not self.retire_from(root, scope, name, landed):
                 _CHECKED_LEGACY_FAMILIES.discard(key)
+
         _CHECKED_LEGACY_FAMILIES.add(key)
-        _OLDER_REMOVER.later(work)
+        if scope == "gateway" or self.file_count() <= _OLDER_REMOVED_AT_ONCE_COUNT:
+            work()
+        else:
+            _OLDER_REMOVER.later(work)
 
     def retire(self) -> bool:
         settled = True
@@ -2856,7 +2863,7 @@ class OlderFiles:
             with _held_when_bad(path):
                 for suffix in ("", "-wal", "-shm", "-journal", ".lock", ".generation.lock", ".recovery-intent.json"):
                     Path(f"{path}{suffix}").unlink(missing_ok=True)
-        for action in self._afterwards:
+        for action, _ in self._afterwards:
             with _held_when_bad("afterwards"):
                 action()
         return settled
@@ -2997,11 +3004,29 @@ def older_piles(items: Iterable[_Older], read: Callable[[tuple[_Older, ...]], _R
     if len(ahead) <= _OLDER_PILES_AHEAD_COUNT:
         yield from map(read, ahead)
         return
+    # 每一叠用一个空的上下文：来接手的这个请求自己的期限、它正借着的连接，都不带给读者。
     with ThreadPoolExecutor(_OLDER_READERS_COUNT, thread_name_prefix="older-files") as readers:
-        waiting = collections.deque(readers.submit(read, pile) for pile in ahead)
+        waiting = collections.deque(readers.submit(contextvars.Context().run, read, pile) for pile in ahead)
         while waiting:
             yield waiting.popleft().result()
-            waiting.extend(readers.submit(read, pile) for pile in islice(piles, 1))
+            waiting.extend(readers.submit(contextvars.Context().run, read, pile) for pile in islice(piles, 1))
+
+
+# LLM: 读者各用自己的只读连接，看到的是最近一次提交，不搬旧文件、不写库，所以不会反过来等正在写库的线程。
+#   没提交的行他们看不到，这笔事务里已经改过的他们看到的是旧样子；调用方要么核对版本，要么确认这笔事务还没改过，
+#   读者说没有的、读不懂的，一律在自己的事务里再看一遍才算数，漏看才不会变成丢行。
+# 函数用途: 接手一份旧索引时，把库里的几万条记录逐条重看一遍：请几个读者同时看，按原来的顺序交回。
+def rows_side_by_side(root: Path, items: Iterable[_Older], look: Callable[[_Older], _ReadPile]) -> Iterator[tuple[_Older, _ReadPile]]:
+    here = db_path_for_root(root, "user")
+
+    def look_at(pile: tuple[_Older, ...]) -> list[tuple[_Older, _ReadPile]]:
+        if open_transaction(here) is not None:  # 份数少，没有另请读者：就用这个事务自己的连接看
+            return [(item, look(item)) for item in pile]
+        with working_on(root), readonly_probe_scope(root, scope="user"):
+            return [(item, look(item)) for item in pile]
+
+    with closing(older_piles(items, look_at)) as piles:
+        yield from chain.from_iterable(piles)
 
 
 # LLM: 哪一份读不懂，只撤它自己那一行，原件留着，别的照常接。不看内容的类除了读不会再出错，一叠一起写；

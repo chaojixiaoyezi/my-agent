@@ -407,7 +407,7 @@ def _stamp(path: Path) -> str:
             st = kept_files.stat(path)
         except FileNotFoundError:  # absent: kept_files 中记录不存在时返回 missing 戳记
             return "missing"
-        return f"kept:1:{st.st_size}:{st.st_mtime_ns}:{st.revision}"
+        return _kept_version(st.st_size, st.st_mtime_ns, st.revision)
     if kept_files.active_dir(path) is not None:
         tok = kept_files.change_token(path) or "0"
         return f"keptdir:1:0:{tok}:{tok}"
@@ -418,6 +418,11 @@ def _stamp(path: Path) -> str:
     if stat.S_ISLNK(item.st_mode) or (not stat.S_ISREG(item.st_mode) and not stat.S_ISDIR(item.st_mode)):
         raise ValueError("list projection source is not a regular file/directory")
     return f"{item.st_dev}:{item.st_ino}:{item.st_size}:{item.st_mtime_ns}:{item.st_ctime_ns}"
+
+
+# 函数用途: 库里一条记录的版本写成文字；记录换过一次，这串字就不同。
+def _kept_version(size: int, mtime_ns: int, revision: int) -> str:
+    return f"kept:1:{size}:{mtime_ns}:{revision}"
 
 
 def _disk_only_stamp(path: Path) -> str:
@@ -802,9 +807,17 @@ class SessionListIndex:
         if t is None or (not write and not os.path.isdir(t.owner_root)):
             return False
         return kept_files.adopt_tables(
-            t.owner_root, t.marker_family, found=self._has_older_list, install=self._adopt_older_list,
-            for_write=write, wait_ms=wait_ms,
+            t.owner_root, t.marker_family, found=self._older_list_waits if wait_ms is None else self._has_older_list,
+            install=self._adopt_older_list, for_write=write, wait_ms=wait_ms,
         )
+
+    # LLM: 会话记录自己先进库、先提交，重建名单时几个读者才看得见它们。不肯等写库的调用方不走这里：切换要拿写锁。
+    # 函数用途: 有旧的列表小库要接手时，先把它列的那些记录接进库。
+    def _older_list_waits(self) -> bool:
+        waits = self._has_older_list()
+        if waits:
+            kept_files.active_dir(self.root)
+        return waits
 
     def _rt_kept_dir_stamp(self, conn: sqlite3.Connection) -> str:
         assert self._rt_info is not None
@@ -918,15 +931,20 @@ class SessionListIndex:
         else:
             conn.execute("DELETE FROM learningpending_entries WHERE conv_scope=? AND path=?", (conv_scope, relative))
 
-    def _rt_record(self, conn: sqlite3.Connection, path: Path, generation: int) -> None:
+    # 函数用途: 看一条记录现在的版本和内容，不写库。
+    def _rt_look(self, path: Path) -> tuple[str, dict, object]:
+        version = _stamp(path)
+        return (version, {}, None) if version == "missing" else (version, *self.reader(path))
+
+    # 函数用途: 按一条记录现在的样子写好它在名单里的那一行；记录没有了就删掉那一行。seen 是已经看好的版本和内容。
+    def _rt_record(self, conn: sqlite3.Connection, path: Path, generation: int, seen: tuple | None = None) -> None:
         t = self._rt_info
         assert t is not None
         relative = str(path.relative_to(self.root))
-        version = _stamp(path)
+        version, payload, error = seen or self._rt_look(path)
         if version == "missing":
             self._rt_delete_entry_row(conn, relative)
             return
-        payload, error = self.reader(path)
         if t.index_kind == "learningpending":
             self._rt_record_learning_row(conn, t.conv_scope, relative, version, payload, error, generation)
             return
@@ -1034,8 +1052,9 @@ class SessionListIndex:
         old_meta, old_entries, old_changes, old_pubs = known or _OlderTaskList({}, set(), [], [])
 
         kept_files.active_dir(self.root)
-        names = list(kept_files.listing(self.root, "*.json"))
-        names_set = set(names)
+        versions = {name: _kept_version(size, mtime_ns, revision)
+                    for name, mtime_ns, revision, size in kept_files.list_stats(self.root, "*.json")}
+        names_set = set(versions)
         conn.execute(
             "DELETE FROM conv_list_meta WHERE index_kind=? AND conv_scope=?",
             (t.index_kind, t.conv_scope),
@@ -1055,14 +1074,16 @@ class SessionListIndex:
 
         generation = max(1, int(old_meta.get("generation") or 1))
         revision = max(1, int(old_meta.get("revision") or 1))
-        for name in names:
-            self._rt_record(conn, self.root / name, generation)
+        paths = [self.root / name for name in versions]
+        for path, seen in kept_files.rows_side_by_side(t.owner_root, paths, self._rt_look):
+            # 读者看到的是最近一次提交；和这个事务里的版本对不上（他没看到、这里已经改过），就在这里自己再看一遍。
+            self._rt_record(conn, path, generation, seen if seen[0] == versions[path.name] else None)
 
         current_dir = self._rt_kept_dir_stamp(conn)
         page_epoch = old_meta.get("page_epoch") or uuid.uuid4().hex
         self._rt_put_meta(conn, "directory", current_dir)
         self._rt_put_meta(conn, "directory_cursor", "{}")
-        self._rt_put_meta(conn, "offset", len(names))
+        self._rt_put_meta(conn, "offset", len(versions))
         self._rt_put_meta(conn, "complete", 1)
         self._rt_put_meta(conn, "generation", generation)
         self._rt_put_meta(conn, "revision", revision)

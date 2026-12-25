@@ -14,6 +14,7 @@ import weakref
 from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -260,8 +261,13 @@ def _reset_wake_locator(conn, root_key):
 
 def _project_runtime_locator(storage, conn, root_key):
     _reset_wake_locator(conn, root_key)
+    owner_root, _ = _wake_runtime_owner(storage)
+    kept = _kept_files()
     with closing(_task_projection_sources(storage)) as sources, _bound_wake_root_key(root_key):
-        faults, first_error = _project_wake_sources(storage, conn, sources)
+        # 套在外面一笔写事务里时，读者看不到那一笔已经改过的；这时全部由本线程自己看。
+        looked = (((source, None) for source in sources) if kept.is_nested_transaction(owner_root)
+                  else kept.rows_side_by_side(owner_root, sources, partial(_look_at_source, storage)))
+        faults, first_error = _project_wake_sources(storage, conn, looked)
     if faults:
         _start_root_cursor(conn, root_key=root_key)
     else:
@@ -2162,10 +2168,25 @@ def _project_wake_source(storage, conn, path, *, receipt):
     return None
 
 
-def _project_wake_sources(storage, conn, sources):
+# 函数用途: 替写库的线程先看一份原件要登记什么；看不懂、看不到的交回 None。
+def _look_at_source(storage, source):
+    path, receipt = source
+    try:
+        return (_projection_source(storage, path, receipt=receipt),)
+    except _WakeSourceError:  # keep: 写库的线程会在自己的事务里重看这一份，真有错在那里登记
+        return None
+
+
+# LLM: 用得久的人有五万多份回执，绝大多数早已处理完、不用登记；一份一份地看要半分钟，所以先由几个读者同时看。
+# 函数用途: 把看过的原件登记进定位表；没有人替它看过的、读者没看懂的，在这里自己看，错误也在这里记。
+def _project_wake_sources(storage, conn, looked):
     faults = {}
     first_error = None
-    for path, receipt in sources:
+    for (path, receipt), seen in looked:
+        if seen is not None:
+            if seen[0] is not None:
+                _index_signal(conn, *seen[0])
+            continue
         fault = _project_wake_source(storage, conn, path, receipt=receipt)
         if fault is not None:
             faults[path] = fault
@@ -2201,7 +2222,7 @@ def _rebuild_task_index_locked(storage: ConversationStorage) -> None:
         with closing(open_budgeted_sqlite(temporary, timeout=5.0)) as connection, connection:
             # 取消的回溯会保留扫描帧；本次迁移拥有目录游标，退出时直接关闭。
             with closing(_task_projection_sources(storage)) as sources:
-                faults, first_error = _project_wake_sources(storage, connection, sources)
+                faults, first_error = _project_wake_sources(storage, connection, ((source, None) for source in sources))
             if faults:
                 _start_root_cursor(connection)
             else:
