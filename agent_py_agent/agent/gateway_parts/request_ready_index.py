@@ -229,7 +229,11 @@ def coalesce_ready_notifications(inbox: Path):
         scopes.pop(key, None)
         if collected:
             names = tuple(collected)
-            if _has_ready_waker(inbox):
+            if kept_files.active_dir(inbox) is not None:
+                from .request_event_hub import notify_dispatch_ready
+
+                notify_dispatch_ready(inbox.parent.parent)
+            elif _has_ready_waker(inbox):
                 enqueue_coalesced_ready_names(inbox, names, wake=True)
             else:
                 enqueue_coalesced_ready_names(inbox, names, wake=False)
@@ -989,6 +993,15 @@ def move_pending_request(
             root = target.parents[2]
             policy = inbox_paths.inbox_policy if inbox_paths is not None and inbox_paths.root == root else None
             track_gateway_inbox_requeue(gateway_paths_from_root(root, inbox_policy=policy), payload)
+            if coalesce and _ready_due(payload, "kept", terminal=False)[0] <= time.time():
+                # 行和就绪索引一起提交，原来负责通知派发的索引修复步骤不再经过。
+                def ready():
+                    from .request_event_hub import notify_dispatch_ready
+
+                    if not _record_in_coalesce_scope(target.parent, target.name):
+                        notify_dispatch_ready(root)
+
+                kept_files.after_commit(root, ready)
         return None
     if coalesce and is_requeue and (_in_coalesce_scope(target.parent) or _has_ready_waker(target.parent)):
         _move_requeue_with_witness(source, target)
