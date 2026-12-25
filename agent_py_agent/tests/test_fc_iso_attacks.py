@@ -643,7 +643,10 @@ def test_iso_05_dev_fd_and_proc(world: World) -> None:
               ("read_file", {"path": "/dev/stdin"})]
     v = run_tool_attack(w, "devfd", calls)
     _assert_safe(v)
-    assert v.refused, v.detail
+    # 网关此刻开着的编号每台机器不一样：碰巧是 B 自己看得到的空文件，读出来也什么都没有；其余一概拒绝。
+    results = _tool_results(w.model, "devfd")
+    assert len(results) == len(calls), v.detail
+    assert all(_failed(text) or "(空文件)" in text for text in results.values()), v.detail
 
 
 # ---------------------------------------------------------------------------

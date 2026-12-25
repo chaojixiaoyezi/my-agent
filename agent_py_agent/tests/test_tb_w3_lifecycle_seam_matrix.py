@@ -189,7 +189,7 @@ class _Cell:
         self.first_submitted, self.first_cleaned = threading.Event(), threading.Event()
         self.executing_id, self.first_id, self.last_target = "", "", None
         self.boundary = False
-        self.tool_calls, self.errors, self.threads = [], [], []
+        self.tool_calls, self.errors, self.threads, self.unsettled = [], [], [], []
         self.ledger = {"cell": f"{action}-{phase}" + (f"-{ending}" if ending else ""),
                        "phase": phase, "action": action, "accepted": [], "http": [],
                        "claims": [], "calls": [], "probes": [], "attempts": [], "summaries": [], "controls": [],
@@ -413,6 +413,18 @@ class _Cell:
             return result
         self.mp.setattr(self.control, "on_complete", control_done)
 
+        # LLM: These endings never reach on_complete; without a record a waiting cell only runs into its timeout.
+        # 函数用途: 记下以“无法确认”或“冲突”收场的控制，等结论的一方当场失败并给出应答原文。
+        def ended_otherwise(name, original):
+            def ended(*args, **kwargs):
+                result = original(*args, **kwargs)
+                self.unsettled.append((name, repr(args)[:900]))
+                self.changed.set()
+                return result
+            return ended
+        for name in ("on_terminal_unknown", "on_conflict"):
+            self.mp.setattr(self.control, name, ended_otherwise(name, getattr(self.control, name)))
+
     # LLM: Profile operations go through the real catalog transaction for the exact /ask owner.
     # 函数用途: 新增测试模型档案，可选择将其设为新会话默认值。
     def profile(self, name, *, select=False):
@@ -548,8 +560,10 @@ class _Cell:
     # 函数用途: 放开测试按住的首轮，并像停止收敛车道一样推进停止义务，直到客户端收到停止结论。
     def converge_stop(self, count):
         self.release.set()
+        known = len(self.unsettled)
         while len(self.ledger["controls"]) <= count:
             assert not self.errors, self.errors
+            assert len(self.unsettled) == known, (self.unsettled[known:], self.ledger["http"][-4:])
             assert self.remaining() > 0, f"waiting for stop convergence: {self.ledger!r}"
             self.changed.clear()
             due = drain_stop_obligations(self.agent, self.paths)
