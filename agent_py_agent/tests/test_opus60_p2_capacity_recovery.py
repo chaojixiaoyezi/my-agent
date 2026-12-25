@@ -165,8 +165,7 @@ def test_two_projects_with_owner_limit_50_never_admit_more_than_50(tmp_path, mon
     assert _reservations(managers[0]) == {}, "原批次预留必须释放或在过期后结清"
 
 
-def test_real_create_subagents_admits_owner_limit_across_two_projects(tmp_path):
-    from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsTool
+def _two_real_agents(tmp_path):
     from agent_py_agent.agent.core import SimpleAgent
     from agent_py_agent.agent.settings import AgentConfig
 
@@ -179,6 +178,12 @@ def test_real_create_subagents_admits_owner_limit_across_two_projects(tmp_path):
         agent.owner_policy = replace(agent.owner_policy, max_subagents=4)
         agents.append(agent)
     assert agents[0].subagents.workspace != agents[1].subagents.workspace, "两个项目的子代理目录分开"
+    return agents
+
+
+def _three_each_at_once(agents):
+    from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsTool
+
     barrier = threading.Barrier(2)
     results = [None, None]
 
@@ -192,6 +197,33 @@ def test_real_create_subagents_admits_owner_limit_across_two_projects(tmp_path):
         thread.start()
     for thread in threads:
         thread.join(120)
+    return results
+
+
+def test_two_projects_using_helpers_for_the_first_time_at_once_stay_within_the_limit(tmp_path):
+    """两个项目在同一瞬间第一次建子代理：绝不超过上限；另一个项目还没登记完时可能被拒这一次，什么都没建，再来一次就行。"""
+    from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsTool
+
+    agents = _two_real_agents(tmp_path)
+    results = _three_each_at_once(agents)
+    managers = [agent.subagents for agent in agents]
+    refused = [result for result in results if not result.ok]
+    assert refused and {result.effect_outcome for result in refused} == {"not_started"}, [result.output[:200] for result in results]
+    assert {result.error_code for result in refused} <= {"SUBAGENT_CAPACITY_EXCEEDED", "SUBAGENT_CAPACITY_UNAVAILABLE"}
+    assert _active(*managers) == 3 * (2 - len(refused))
+    for agent, result in zip(agents, results, strict=True):
+        if result.error_code == "SUBAGENT_CAPACITY_UNAVAILABLE" and _active(*managers) < 4:
+            assert CreateSubagentsTool(agent).execute({"items": [{"goal": "补位模块"}], "defer_start": True}).ok
+    assert _active(*managers) <= 4 and _reservations(managers[0]) == {}
+
+
+def test_real_create_subagents_admits_owner_limit_across_two_projects(tmp_path):
+    from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsTool
+
+    agents = _two_real_agents(tmp_path)
+    for agent in agents:
+        agent.subagents.persistence.open_subagent_stores()  # 两个项目都用过子代理；第一次用到就撞在一起的见上一条
+    results = _three_each_at_once(agents)
     managers = [agent.subagents for agent in agents]
     assert sorted(result.ok for result in results) == [False, True], [result.output[:200] for result in results]
     refused = next(result for result in results if not result.ok)

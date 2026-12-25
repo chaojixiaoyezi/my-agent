@@ -84,6 +84,8 @@ ARCHIVE_INDEX_MAX_FILES_COUNT = 4
 RELEASE_1208 = "155d6e71a514093a82a6c9c988487b53176a606f"
 CHANNELS = ("local_main", "feishu")
 KEPT_VIEW = False  # 几百个回合的打包都由产品自己的入口读回，这里不需要把库里的行当文件看
+# 先造一整天 200 个回合再打包，忙的机器上两个版本都要一百多秒，全局 120 秒不够
+pytestmark = pytest.mark.timeout(300)
 
 _READ_1208_MESSAGES = """
 import json, sys

@@ -318,7 +318,7 @@ def _build_used_home(
                     owner_home,
                     f"task-tel-{uid}",
                     {"round": 1, "model": "echo", "tokens_in": 10, "tokens_out": 5},
-                    {},
+                    {"owner_id": owner_home.relative_to(home_root / "owners").as_posix()},
                 )
                 if last_req_id:
                     GatewayHistoryIndex(gw_paths).hold(last_req_id)
@@ -540,6 +540,9 @@ def test_g176_03_unflushed_waiting_rows_exported_without_loss(tmp_path: Path) ->
     with closing(sqlite3.connect(u["local_db"])) as lconn:
         titles = [r[0] for r in lconn.execute("SELECT title FROM records").fetchall()]
     assert any(u["keywords"][4] in t for t in titles)
+    calls = owner_home / "data" / "telemetry" / "task_calls"
+    asked = [*(row["req_id"] for row in u["requests"]), "task-tel-u_wait"]
+    assert [name for name in asked if not (calls / f"{name}.rounds.jsonl").is_file()] == [], "排着队的几轮明细也要回到旧文件"
 
 
 def test_g176_04_kill9_mid_apply_resumes_cleanly_to_identical_result(tmp_path: Path) -> None:

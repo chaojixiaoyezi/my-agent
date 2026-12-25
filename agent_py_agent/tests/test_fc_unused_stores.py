@@ -174,8 +174,8 @@ def test_daily_maintenance_builds_no_store_for_a_project_that_only_has_lock_file
         pass
     assert any(service.workspace.iterdir())
     assert owner_capacity.owner_capacity_source_page(service.manager, {}) == (False, {})
-    (service.workspace / "run-1").mkdir(mode=0o700)
     _a_tick_later()
+    (service.workspace / "run-1").mkdir(mode=0o700)
     found, cursor = owner_capacity.owner_capacity_source_page(service.manager, {})
     assert found[0] == service.workspace and cursor == {}
     assert first_use._stores(home) == []

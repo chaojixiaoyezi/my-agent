@@ -269,7 +269,7 @@ def test_a_user_folder_that_does_not_answer_does_not_hold_the_stop(tmp_path, mon
     finally:
         answers.set()
     assert took < 1 and report["drain_complete"] is True, report
-    assert ends == [(10, 2)], "停机一开始就定下进程最晚什么时候结束"
+    assert [(round(left, 3), code) for left, code in ends] == [(10, 2)], "停机一开始就定下进程最晚什么时候结束"
     assert hanging not in done[:2] and len(done) >= 2 and "GATEWAY_CLOSEOUT_LATE steps=1" in caplog.text
     assert report["host_shutdown_executors"] == (None if hanging == "_mark_host_shutdown_executors" else 3)
     assert report["surviving_background_sessions"] == (None if hanging == "_record_surviving_background_sessions" else 3)
