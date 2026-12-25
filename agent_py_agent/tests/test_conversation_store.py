@@ -2490,15 +2490,15 @@ def test_scaling_d_receipt_directory_cache_rotates_without_reglob(tmp_path, monk
         # 正常写入先登记 pending；已有完整目录覆盖时，新键本拍可见且不重扫。
         write_json_file_atomic(root / "d.json", {})
         assert [p.name for p in delivery._reconcile_receipt_paths(paths, limit=2)] == ["c.json", "d.json"]
-    assert calls == [root, root]
+        assert calls == [root, root]
 
-    # 离线落入的未登记文件仍须由周期审计找回，不实际等待一个审计周期。
-    delivery._commit_reconcile_cursor(paths, root / "d.json")
-    (root / "e.json").write_text("{}")
-    audit_at = time.time() + recovery_index._RECOVERY_FULL_AUDIT_SECONDS + 1
-    monkeypatch.setattr(recovery_index, "time", SimpleNamespace(time=lambda: audit_at, monotonic=time.monotonic))
-    assert [p.name for p in delivery._reconcile_receipt_paths(paths, limit=2)] == ["e.json", "a.json"]
-    assert calls == [root, root, root]
+        # 离线落入的未登记文件仍须由周期审计找回，不实际等待一个审计周期。
+        delivery._commit_reconcile_cursor(paths, root / "d.json")
+        (root / "e.json").write_text("{}")
+        audit_at = time.time() + recovery_index._RECOVERY_FULL_AUDIT_SECONDS + 1
+        monkeypatch.setattr(recovery_index, "time", SimpleNamespace(time=lambda: audit_at, monotonic=time.monotonic))
+        assert [p.name for p in delivery._reconcile_receipt_paths(paths, limit=2)] == ["e.json", "a.json"]
+        assert calls == [root, root, root]
 
 
 # LLM: 回执和canonical文件真实落盘，仅在新helper读取guidance的边界注入消费证明或typed未知；不伪装真实端到端鉴权。

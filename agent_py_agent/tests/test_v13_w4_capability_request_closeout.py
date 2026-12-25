@@ -304,13 +304,20 @@ def test_count0_real_stop_and_completion_finish_without_lock_cycle(request, tmp_
     assert sqlite_pool.held_connections_by_db().get(str(run_index), {}).get("in_use", 0) == 0
     sqlite_pool.invalidate(run_index)
     assert str(run_index) not in sqlite_pool.held_connections_by_db()
-    # 终态修复已完成，分别沿三个已确认归属的原池生命周期释放空闲句柄。
+    # 终态修复已完成，分别沿已确认归属的原池生命周期释放空闲句柄。
+    from agent_py_agent.agent.user_space import kept_files
+
     _retire_idle_gateway_fixture_path(RecoveryPendingIndex(hot.paths.root).path)
     _retire_idle_gateway_fixture_path(GatewayHistoryIndex(hot.paths).path)
+    kept_files.close_connections(hot.paths.root, scope="gateway")
+    kept_files.close_connections(hot.agent.home_paths.owner_home_dir, scope="user")
+    assert sqlite_pool.held_connections_by_db().get(str(hot.repo.db_path), {}).get("in_use", 0) == 0
+    retire_idle_runtime_connections(hot.repo.db_path)
     guidance_path = hot.agent.conversation_store.guidance.ledger.pending_index().path
     assert sqlite_pool.held_connections_by_db().get(str(guidance_path), {}).get("in_use", 0) == 0
     assert retire_idle_runtime_connections(guidance_path)
     assert str(guidance_path) not in sqlite_pool.held_connections_by_db()
+    _retire_idle_gateway_fixture_path(hot.agent.conversation_store.storage.root.parent / "local_store" / "local.db")
     gc.collect()
     assert len(_fd_snapshot()) <= before
     assert _fd_snapshot() <= before_fds
@@ -556,9 +563,17 @@ def test_headless_stream_steer_stop_new_restart_next_conversation(tmp_path, monk
                if Path(path).is_relative_to(paths.root))
     _retire_idle_gateway_fixture_path(admission_path)
     _retire_idle_gateway_fixture_path(recovery_path)
-    # 就绪索引在重启接管与下一轮派发时按时机打开，归还后同样是池里的空闲连接。
+    # 就绪索引与 kept_files/runtime.db 同样在归还后退役本夹具的空闲连接。
     from agent_py_agent.agent.gateway_parts.request_ready_schema import ready_index_database
+    from agent_py_agent.agent.runtime_db.recovery_guard import retire_idle_runtime_connections
+    from agent_py_agent.agent.user_space import kept_files
+
     _retire_idle_gateway_fixture_path(ready_index_database(paths.inbox))
+    kept_files.close_connections(paths.root, scope="gateway")
+    kept_files.close_connections(restarted.home_paths.owner_home_dir, scope="user")
+    runtime_db_file = restarted.subagents.runtime_db.db_path
+    assert sqlite_pool.held_connections_by_db().get(str(runtime_db_file), {}).get("in_use", 0) == 0
+    retire_idle_runtime_connections(runtime_db_file)
     # 仍用严格身份集合校验所有 FD，包含本库未归还或其他来源的新增句柄。
     after_fds = _wait_for_fd_convergence(original_fds)
     assert after_fds <= original_fds, ('new live descriptors', after_fds - original_fds)

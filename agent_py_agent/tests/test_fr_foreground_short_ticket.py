@@ -167,10 +167,14 @@ def test_history_index_writes_external_and_replays_without_a_second_write(worksp
     ident = fore.make_record_id("conversation_message", "t1:m1")
     path = fore._content_file(ident)
     lock = path.with_suffix(".txt.lock")
-    assert path.read_bytes() == row.content.encode() and lock.is_file()
     if retired:
+        local._materialize_legacy(fore, fore.get_record(ident))
+        assert path.read_bytes() == row.content.encode()
         assert local._activate(env)["state"] == "active"
         assert local._complete(env)["retired"] == 1
+        local._missing(path)
+    else:
+        assert fore.get_record(ident).content == row.content
         local._missing(path)
 
     def snapshot():

@@ -24,6 +24,7 @@ from ..local_storage.cold_segment_engine import file_stamp, unlink_verified_leaf
 from ..user_space import kept_files
 from ..user_space.directory_paging import directory_page
 from . import task_history
+from .message_scan import locked_transcript_path
 from .run_claim import detached_task_claim_scope_id
 from .store_claims import _FINISH_STATUSES, _read_claim_report, _stale_finished_claim, float_value
 from .store_io import safe_file_stem
@@ -34,7 +35,11 @@ from .store_wake_quarantine_archive import (
     _archive_loose,
     _archive_record,
 )
-from .transcript_position_index import quiesce_transcript_derived, transcript_derived_paths
+from .transcript_position_index import (
+    dedupe_uses_runtime_db,
+    quiesce_transcript_derived,
+    transcript_derived_paths,
+)
 
 COUNTERS = ('archived_policies', 'archived_claims', 'archived_wake_quarantine',
             'cleaned_orphan_locks', 'quarantined_task_links', 'pruned_task_ids', 'settled_thread_files')
@@ -185,7 +190,13 @@ class _Retire:
         names = [member.name for member in transcript_derived_paths(hot)]
         if all(_stamp_at(directory, name) is None for name in names):
             return
-        if self.hold(directory, hot) is None:
+        if dedupe_uses_runtime_db(hot):
+            try:
+                self.stack.enter_context(locked_transcript_path(hot, blocking=False))
+            except BlockingIOError as exc:
+                raise _Busy(hot.name) from exc
+            self.hold(directory, hot)
+        elif self.hold(directory, hot) is None:
             raise _Busy(hot.name)
         try:
             self.stack.enter_context(quiesce_transcript_derived(hot))
