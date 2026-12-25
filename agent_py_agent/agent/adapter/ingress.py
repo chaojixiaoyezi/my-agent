@@ -1736,7 +1736,7 @@ class GatewayAdapterDeliveryWorker:
                                 free -= 1
                                 if not free:
                                     break
-                    except OSError as exc:
+                    except (OSError, sqlite3.Error) as exc:  # keep: 这一趟作罢，消息都还在库里；循环停了就要等下一条新消息才有人接着办
                         _LOGGER.warning("gateway adapter delivery pass failed error_type=%s", type(exc).__name__)
                     self._wake.wait(self._poll_interval)
         finally:
