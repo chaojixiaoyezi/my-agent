@@ -194,7 +194,8 @@ def test_shutdown_releases_parked_or_inflight_directory(env, monkeypatch, during
 def test_retry_unfinished_store_before_disk_rotation(env, owner, busy, monkeypatch):
     views = loops._GatewayViewMaintenance(env, env.paths)
     views._owner_next = env.clock.now + 30
-    store = SimpleNamespace(storage=SimpleNamespace(root=env.homes[owner]))
+    store = SimpleNamespace(storage=SimpleNamespace(
+        root=env.homes[owner], session_tasks_dir=env.homes[owner] / "workspace/session_tasks"))
     calls = []
     monkeypatch.setattr(owner_conversation_store, "owner_conversation_store_from_config", lambda *a: store)
 
