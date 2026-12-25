@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from ..common.packed_body import pack, size_sql, unpack
+from ..runtime_db.schema import one_read_snapshot
 from ..runtime_errors import DataCorruptionError
 from ..user_space import kept_files
 from ..user_space.kept_file_families import extract_user_owner_root
@@ -1155,7 +1156,7 @@ class RuntimeUsageWindowPlan:
 
     def rows(self) -> Iterator[tuple[str, tuple[int, ...]]]:
         # 一次读完再交出去：调用方拿着一行去做别的事时，这里不占着连接和快照。
-        with kept_files._borrow_read_connection(self.owner_root, "user") as conn:
+        with kept_files._borrow_read_connection(self.owner_root, "user") as conn, one_read_snapshot(conn):
             self._require_unchanged(conn)
             corrupt = conn.execute(
                 "SELECT 1 FROM model_usage_events WHERE space=? AND row_kind>0 LIMIT 1",
@@ -1202,7 +1203,7 @@ def build_window_plan_from_db(
     since: float,
     until: float,
 ) -> RuntimeUsageWindowPlan:
-    with kept_files._borrow_read_connection(owner_root, "user") as conn:
+    with kept_files._borrow_read_connection(owner_root, "user") as conn, one_read_snapshot(conn):
         if usage_coverage(conn, space):
             raise ValueError("usage source index incomplete; coverage=unknown")
         generation = _usage_generation(conn, space)

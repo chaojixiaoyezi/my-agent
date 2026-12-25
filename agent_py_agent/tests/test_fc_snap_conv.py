@@ -38,6 +38,8 @@ def db(tmp_path, monkeypatch):
         for sql in _BASE_RUNTIME_SQL:
             if sql.strip().startswith(tuple(f"CREATE TABLE IF NOT EXISTS {table} (" for table in tables)):
                 writer.execute(sql)
+            if "CREATE INDEX IF NOT EXISTS idx_model_usage_events_space_time " in sql:
+                writer.execute(sql)
         reader.row_factory = sqlite3.Row
         monkeypatch.setattr(kept_files, "_borrow_read_connection", lambda root, scope: nullcontext(reader))
         yield reader, writer
@@ -134,6 +136,22 @@ def test_threads_do_not_report_a_current_directory_as_partial(db, tmp_path, monk
     assert index.report(limit=2) == ([], [])
 
 
+def test_window_plan_does_not_bless_a_pending_generation(db, tmp_path):
+    reader, writer = db
+    space = "conversations/model_usage"
+    with writer:
+        writer.execute("INSERT INTO kept_families(family,enabled,changes) VALUES (?,1,1)",
+                       (usage_index.family_name_for_space(space),))
+
+    def publish(conn):
+        conn.execute("UPDATE kept_families SET changes=2")
+        conn.execute("INSERT INTO model_usage_source_issues VALUES (?, 'second', 'pending_adoption', 1)", (space,))
+
+    interleave(reader, writer, "SELECT changes, (SELECT COALESCE(MAX(rowid)", publish)
+    plan = usage_index.build_window_plan_from_db(tmp_path, space, since=0, until=1)
+    assert plan.generation == (1, 0)
+    with pytest.raises(ValueError, match="coverage=unknown"):
+        usage_index.build_window_plan_from_db(tmp_path, space, since=0, until=1)
 
 
 
@@ -153,3 +171,22 @@ def busy_sqlite(path):
 
 
 
+
+
+def test_window_plan_rows_do_not_emit_a_new_generation(db, tmp_path):
+    reader, writer = db
+    space = "conversations/model_usage"
+    with writer:
+        writer.execute("INSERT INTO kept_families(family,enabled,changes) VALUES (?,1,1)",
+                       (usage_index.family_name_for_space(space),))
+        writer.execute("INSERT INTO model_usage_events VALUES (?, 'old',0,'one','',2,0,x'31')", (space,))
+    plan = usage_index.build_window_plan_from_db(tmp_path, space, since=0, until=4)
+
+    def publish(conn):
+        conn.execute("INSERT INTO model_usage_events VALUES (?, 'new',0,'two','',1,0,x'32')", (space,))
+
+    interleave(reader, writer, "WITH matching AS", publish)
+    rows = plan.rows()
+    assert next(rows)[0] == "old"
+    with pytest.raises(usage_index.UsageSourceChanged, match="coverage=unknown"):
+        list(rows)
