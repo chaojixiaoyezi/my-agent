@@ -82,7 +82,9 @@ def take(store: LocalStore) -> None:
                 _LOG.warning("SEARCH_ROWS_UNREADABLE store=%s seq=%s error=%s", store.db_path, seq, type(exc).__name__)
         store.upsert_records(rows)
         with kept_files.transaction(owner_root, scope="user", durable=False) as conn:
-            conn.execute("DELETE FROM search_rows_waiting WHERE store=? AND seq<=?", (name, waiting[-1][0]))
+            # 另一位读者可能已收完这一页，队空后 SQLite 会复用行号。
+            conn.executemany("DELETE FROM search_rows_waiting WHERE store=? AND seq=? AND body=?",
+                             ((name, seq, body) for seq, body in waiting))
 
 
 # LLM: 旧版不认得排队的表，退回去之前必须收完；工作区已经删掉的，排着的行没有地方可去，跟着清掉。
