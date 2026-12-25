@@ -49,7 +49,12 @@ from ....io.sqlite_pool import (
 from ....io.sqlite_scope import ensure_private_sqlite_birth, rebuild_damaged_projection
 from ....io.unused_store import holds_nothing
 from ....runtime_errors import RecoverableRuntimeError
-from ...coordination import active_creation_root, creation_guard_held, note_creation_commit
+from ...coordination import (
+    CREATION_ROOTS_DIRECTORY,
+    active_creation_root,
+    creation_guard_held,
+    note_creation_commit,
+)
 from ...direct_parent_lifecycle import parent_wait_blocks_dispatch
 from ...model_capabilities import capability_request_requires_parent_resolution
 from ...models import (
@@ -95,8 +100,9 @@ def _install_capacity_inventory_index(db):
     )
 
 
-# 子代理目录里的索引和锁文件；每次收尾都会留下创建锁，目录里只有这些就是还没有过子代理。
+# 子代理目录里的索引和锁；每次收尾都会留下创建锁，目录里只有这些就是还没有过子代理。
 WORKSPACE_STORE_FILES = frozenset({
+    CREATION_ROOTS_DIRECTORY,
     ".run-index.sqlite3",
     ".run-index.sqlite3-wal",
     ".run-index.sqlite3-shm",
@@ -121,6 +127,8 @@ def directory_state(directory: Path, allowed_files: frozenset[str]) -> str:
     try:
         with os.scandir(directory) as entries:
             for entry in entries:
+                if entry.name == CREATION_ROOTS_DIRECTORY and entry.is_dir(follow_symlinks=False):
+                    continue
                 if entry.is_symlink() or entry.is_dir(follow_symlinks=False):
                     return "non_empty"
                 if entry.name not in allowed_files:

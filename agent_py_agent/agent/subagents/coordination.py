@@ -35,6 +35,8 @@ from ..concurrency.creation_scope import (
 )
 from ..concurrency.lock_order import LockLevel
 
+# 每个业务任务自己的创建锁放在这个目录里。停止和回合收尾撞在同一刻就会留下它，和有没有过子代理无关。
+CREATION_ROOTS_DIRECTORY = ".creation-roots"
 # 本进程创建锁代次表最多保留的锁路径条数；超出时只淘汰没有活动引用、最久未用的条目。
 _CREATION_GENERATION_MAX_ENTRIES = 1024
 # A18：锁路径 -> [代次, 活动引用数]。代次取自进程内单调序列，只在持锁事务真实写入后推进；
@@ -83,7 +85,7 @@ def _look_up_guard_path(raw_key: str) -> Path:
 
 def _root_guard_path_at(project: Path, root_id: str) -> Path:
     digest = hashlib.sha256(root_id.encode("utf-8")).hexdigest()
-    return project.parent / ".creation-roots" / digest[:2] / digest
+    return project.parent / CREATION_ROOTS_DIRECTORY / digest[:2] / digest
 
 
 def _root_guard_path(workspace: str | Path, root_id: str) -> Path:

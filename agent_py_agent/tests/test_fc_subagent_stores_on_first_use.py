@@ -16,12 +16,21 @@ from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsT
 from agent_py_agent.agent.collaboration.coordinator import CollaborationCoordinator
 from agent_py_agent.agent.collaboration.models import AgentCapability
 from agent_py_agent.agent.collaboration.store import CollaborationStore
+from agent_py_agent.agent.conversation.agent_activity import persist_creation_root_retirement_intent
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.schema import runtime_db_path
 from agent_py_agent.agent.settings import AgentConfig
-from agent_py_agent.agent.subagents.coordination import subagent_creation_guard
+from agent_py_agent.agent.subagents.coordination import (
+    creation_root_sidecars_exist,
+    subagent_creation_guard,
+    subagent_root_creation_guard,
+)
 from agent_py_agent.agent.subagents.services.persistence import owner_capacity
+from agent_py_agent.agent.subagents.services.persistence.run_index import (
+    SubagentRunIndex,
+    holds_no_runs,
+)
 from agent_py_agent.agent.subagents.services.persistence.service import SubAgentPersistenceService
 
 
@@ -76,6 +85,45 @@ def test_reading_the_index_answers_as_an_empty_one_and_leaves_no_store(home):
     assert (page.run_ids, page.pending_ids, page.after, page.complete) == ((), (), "", True)
     assert service.root_run_statuses(["root-1"], limit=10) == []
     assert _stores(home) == []
+
+
+def test_the_lock_of_a_task_is_not_a_subagent(home):
+    service = _service(home)
+    with subagent_root_creation_guard(service.workspace, "task-1"):
+        pass
+    assert creation_root_sidecars_exist(service.workspace, "task-1")
+    assert holds_no_runs(service.workspace)
+    assert service.run_index.readiness() == {"complete": True, "pending": 0}
+    assert _stores(home) == []
+    # 以后第一次派子代理：库里什么都不缺，不用先把目录盘点一遍。
+    service.run_index.mark_pending("run-1")
+    assert service.run_index.readiness() == {"complete": True, "pending": True}
+    _finish_maintenance(service)
+
+
+def test_a_run_beside_the_lock_or_a_link_in_its_place_is_seen(home, tmp_path):
+    workspace = _service(home).workspace
+    with subagent_root_creation_guard(workspace, "task-1"):
+        (workspace / "run-1").mkdir()
+    assert not holds_no_runs(workspace)
+    other = _service(home, "others").workspace
+    other.mkdir(parents=True, exist_ok=True)
+    (other / ".creation-roots").symlink_to(tmp_path)
+    assert not holds_no_runs(other)
+
+
+def test_a_task_that_ends_while_it_is_being_stopped_can_be_closed(home, tmp_path):
+    """停止和收尾撞在一起时，这个任务的创建锁已经在盘上；从没派过子代理的人照样收得了尾。"""
+    service = _service(home)
+    link = SimpleNamespace(task_id="task-1", thread_id="thread-1", run_epoch=1)
+    tasks = SimpleNamespace(storage=SimpleNamespace(root=tmp_path))
+    with subagent_root_creation_guard(service.workspace, link.task_id):
+        persist_creation_root_retirement_intent(service.workspace, tasks, link)
+    index = SubagentRunIndex(service.workspace)
+    assert index.readiness() == {"complete": True, "pending": False}
+    assert index.due_creation_root_retirements(1.0, limit=5) == [("task-1", "thread-1", 1, str(tmp_path.resolve()))]
+    assert index.creation_root_has_live_references(link.task_id) is False
+    _finish_maintenance(service)
 
 
 def test_supervision_of_a_person_without_subagents_leaves_no_store(tmp_path):
