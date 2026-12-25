@@ -198,7 +198,8 @@ def _private_sqlite_files(path, *, create=False):
             if create and not suffix:
                 raise
             continue
-        if not stat.S_ISREG(st.st_mode):
+        # 主库只能有一个名字，和 runtime.db 同一口径：多一个硬链接，就可能是别人家的那个库。
+        if not stat.S_ISREG(st.st_mode) or (not suffix and st.st_nlink != 1):
             raise ValueError("SQLite storage must be a regular file")
         if stat.S_IMODE(st.st_mode) & 0o077:
             os.chmod(target, 0o600)
