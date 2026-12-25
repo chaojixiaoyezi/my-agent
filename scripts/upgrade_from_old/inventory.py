@@ -66,7 +66,8 @@ def deliveries(root):
         sent[leaf] = service.terminal_receipt(stable)
         if sent[leaf] is None:
             raise ValueError((leaf, stable))
-    return {"pending": service.pending(), "sent": sent}
+    pending_by_name = {leaf: service._read_pending(root / "pending" / leaf) for leaf in filenames(root / "pending")}
+    return {"pending": service.pending(), "by_name": pending_by_name, "sent": sent}
 
 
 def scheduler(oh):
@@ -77,6 +78,18 @@ def scheduler(oh):
         owner_id=oh.owner_id,
         default_timezone="UTC",
     )
+
+
+def journal(repo):
+    # 复制会使按文件身份建的索引暂不可用，规范日志独立用本版解析器逐条校验。
+    rows = []
+    with repo.history_path.open("rb") as stream:
+        for n, line in enumerate(stream, 1):
+            parsed, error = repo._parse_run(json.loads(line), terminal=True)
+            if error:
+                raise ValueError((repo.history_path, n, error))
+            rows.append(parsed)
+    return rows
 
 
 def inventory(home, who):
@@ -95,7 +108,8 @@ def inventory(home, who):
     store = ConversationStore(work / "conversations", initialize=False)
     used = defaultdict(Counter)
     threads = {}
-    for t in checked("threads", store.threads.list_report(limit=1000)):
+    listed = checked("threads", store.threads.list_report(limit=1000))
+    for t in checked("full_threads", store.threads.list_report(limit=0)):
         tid = t.thread_id
         hashes = []
         issues = store.messages.visit_all_report(tid, lambda msg: hashes.append(digest(msg)))
@@ -148,10 +162,12 @@ def inventory(home, who):
     return plain(
         dict(
             threads=threads,
-            order=list(threads),
+            order=[t.thread_id for t in listed],
+            full_order=list(threads),
             helpers=helpers,
             jobs=jobs,
             history=history,
+            journal=journal(repo),
             active=active,
             background=bg,
             files=files,

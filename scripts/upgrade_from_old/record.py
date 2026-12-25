@@ -151,8 +151,31 @@ def age(lab):
             "responses",
         ):
             for p in (root / folder).glob(rid + ".*"):
-                old = p.stat().st_mtime - seconds
-                os.utime(p, (old, old))
+                stamp = p.stat().st_mtime_ns - seconds * 10**9
+                os.utime(p, ns=(stamp, stamp))
+        bind_aged(root, rid)
+
+
+def bind_aged(root, rid):
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.agent.gateway_parts.recovery import (
+        mark_gateway_terminal_projection_complete,
+    )
+
+    # 文件时间是完成凭据的一部分，旧版按三份原件重新核验并记录，不手工拼标记。
+    paths = gateway_paths_from_root(root)
+    marker = root / "projection_state/terminal_complete" / (rid + ".json")
+    stamp = marker.stat().st_mtime_ns
+    instant = json.loads(marker.read_bytes())["updated_at"]
+    raw = json.loads((paths.terminal / (rid + ".json")).read_bytes())
+    now = time.time
+    try:
+        time.time = lambda: instant
+        written = mark_gateway_terminal_projection_complete(paths, rid, raw["terminal_response"])
+    finally:
+        time.time = now
+    assert written == marker
+    os.utime(marker, ns=(stamp, stamp))
 
 
 def beginning(lab, who):
@@ -292,6 +315,7 @@ def ending(lab, mode):
     finally:
         if mode == "crash":
             from agent_py_agent.agent.tooling.process_session_cleanup import stop_process_session
+
             stop_process_session(store, running[0])
         lab.release.set()
     wait_until(lambda: all(r["status"] != "running" for r in store.list_records()[0]), 30, 0.2)
