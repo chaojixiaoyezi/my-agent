@@ -161,7 +161,7 @@ def test_check_omits_command_if_paths_are_uncertain(monkeypatch, capsys, prefix,
 
 def test_export_still_required_after_real_mode_retry(monkeypatch, capsys):
     text = _offline_refusal(monkeypatch, capsys, Path("/app"), Path("/old.run"), check=False)
-    assert text == "storage_export_required：已有第三代运行库或待完成交接，须由已安装的新版先执行 export-back，暂不能回退。\n"
+    assert text == "storage_export_required：本次导回后仍有第三代运行库或待完成交接，未启动安装器。请保留当前版本和输出，核对交接进度后，从同一新版入口重试。\n"
 
 
 def test_wal_check_keeps_its_own_repair_step(monkeypatch, capsys):

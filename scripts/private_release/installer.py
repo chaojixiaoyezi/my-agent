@@ -1071,7 +1071,7 @@ def install(bundle: Path, prefix: Path, *, settle_background_on_update: bool = F
         raise ValueError("安装目录属于另一个账户，请使用目录所属账户安装和更新")
     marker = prefix / MARKER
     if not marker.exists() and any(path.name != ".install.lock" for path in prefix.iterdir()):
-        raise ValueError("目标目录非空且不属于本安装器，请使用空目录")
+        raise ValueError("目标目录非空且不属于本安装器。首装请选择空目录；更新请核对原账号和原安装目录，不要清空现有目录。")
     with (prefix / ".install.lock").open("a") as lock, ExitStack() as held:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if pids := active_processes(prefix):
@@ -2123,7 +2123,7 @@ def main() -> int:
                     raise
                 raise ValueError(
                     f"安装未完成（运行库代际接管已提交或处于半采用状态，已阻止不兼容旧版本恢复服务；"
-                    f"请修复阻断后重试更新，或按 docs/guides/PRIVATE_OFFLINE_RELEASE.md 完成离线回退转换后再恢复）：{error}"
+                    f"请保持停写，修复阻断后用原路径和同一新包重试；不能继续时，按离线指南恢复升级前停写快照）：{error}"
                 ) from error
             restore_errors = []
             if unit_plan is not None and _current_release_dir(prefix) == prior_current_dir:
@@ -2150,7 +2150,7 @@ def main() -> int:
     if summary := result.get("config_upgrade_summary"):
         print(summary)
     print(f"首次配置模型：{command} --configure-model\n启动后台：{command} gateway start --ready-timeout 30\n进入 TUI：{command}")
-    print(f"更新：退出 TUI 后，执行 {command} update --package 新包.run；也可 bash 新包.run --update（自动识别原目录）")
+    print(f"更新：退出 TUI 后，执行 {command} update --package 新包.run。退回旧版也用这个已安装的新版入口，不要直接运行旧包。")
     if warning := _linux_bwrap_preflight(Path(result["prefix"])):
         print(warning)
     if notice := _unattended_gateway_notice(Path(result["prefix"]), command):

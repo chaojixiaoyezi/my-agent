@@ -25,7 +25,7 @@ _MESSAGES = {
     "nothing_to_export": "没有待导回的用户。",
     "handed_off": "此前已交接，无需重复导回。以下仅为当时的交接记录。",
     "disabled": "迁移域未启用，未开始导回。",
-    "install_unverified": "未核实安装身份或运行版本。须由已安装的新版先执行 export-back，暂不能回退。",
+    "install_unverified": "未核实安装身份或运行版本。请先核对原运行账号和安装目录，使用已安装新版的固定入口；不要直接运行旧包。",
     "service_record_unusable": "本次未停止任何服务，未开始导回。当前版本仍按原状态提供服务。",
     "fast_stop_failed": "快速停服未获确认，未开始导回。",
     "discover_failed": "未确认只有导回程序在运行，未开始导回。",
@@ -790,7 +790,7 @@ def _capacity_check(scope, *, pending=None, domain_errors=False):
         return detail, detail, None
     except OwnerStateError as exc:  # keep: 说清是哪一项核对没过，不让人去腾一块并不缺的磁盘
         why = (f"数据目录的核对没有通过（{exc.code}），还没有轮到看磁盘空间。本次未停服、未导回、未安装。"
-               "从备份恢复或整个复制过来的数据目录会停在这一步：请在原来的数据目录上退回，或保留当前版本。")
+               "从备份恢复或复制目录可能改变文件身份，但不是唯一原因。请核对原安装的数据目录和上述错误；未核实前保留当前版本。")
         return why, "导回容量：" + why, None
     except Exception:
         plan = None

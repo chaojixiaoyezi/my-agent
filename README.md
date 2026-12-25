@@ -138,6 +138,8 @@ my-agent 把这些当成底座问题来解：
 
 ### 安装
 
+已有 Linux 离线 `.run` 安装时，不需要再装下面的容器或开发环境。请按[离线更新和回退指南](docs/guides/PRIVATE_OFFLINE_RELEASE.md)使用原安装目录；1208 上的 `update --package … --check` 不是预检。
+
 推荐一键容器安装（Linux，或已装 Docker/Podman 的 macOS/WSL）：
 
 ```bash

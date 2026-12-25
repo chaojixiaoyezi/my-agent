@@ -86,6 +86,8 @@
 
 ## 4. 管理员：agent 这边的三个设置
 
+离线包（.run）用原安装目录的 `data/config/agent_config.yaml`。退回 1208 后，普通飞书通道仍可使用，但该版没有本节的独立通知机器人，也不会显示 `notify bot` 状态。不必因为这一行消失而重填密钥。程序更新和回退见[离线指南](PRIVATE_OFFLINE_RELEASE.md)。
+
 写在 Gateway 实际使用的 `agent_config.yaml` 里，改完要重启 Gateway（`my-agent gateway restart`）才生效：
 
 ```yaml

@@ -113,12 +113,12 @@ def test_non_git_and_offline_error_outputs_unchanged(monkeypatch, capsys, tmp_pa
     assert capsys.readouterr().out == ('⚠️ my-agent 不是从 git 检出安装的(可能是 pip 包)。'
         '请用 `pip install --upgrade ...` 或重跑安装脚本更新。\n')
     assert U.cmd_update(SimpleNamespace(check=True, package=tmp_path / 'missing.run')) == 1
-    assert capsys.readouterr().out == '请指定存在的离线 .run 更新包。\n'
+    assert capsys.readouterr().out == '离线包不存在、不是 .run 文件，或检查后文件已改变；未启动安装器。请核对原包的文件名和发布摘要。\n'
     package = tmp_path / 'bundle.run'
     package.write_text('offline fixture', encoding='utf-8')
     monkeypatch.setattr(M.sys, 'executable', str(tmp_path / 'runtime' / 'bin' / 'python'))
     assert U.cmd_update(SimpleNamespace(check=True, package=package)) == 1
-    assert capsys.readouterr().out == '当前程序不是离线安装实例，请用 bash 新包.run --update 识别已有实例。\n'
+    assert capsys.readouterr().out == '当前程序不是离线安装实例，未启动安装器。请用原安装目录的 bin/my-agent-preview --version 核对入口和版本，不要用安装命令代替检查。\n'
 
 
 def test_offline_marker_and_package_precedence_unchanged(monkeypatch, capsys, tmp_path):
@@ -131,10 +131,10 @@ def test_offline_marker_and_package_precedence_unchanged(monkeypatch, capsys, tm
     package = tmp_path / 'bundle.run'
     package.write_text('offline fixture', encoding='utf-8')
     assert U.cmd_update(SimpleNamespace(check=True, package=package)) == 1
-    assert capsys.readouterr().out == '当前离线安装标记不一致，未更新。\n'
+    assert capsys.readouterr().out == '当前离线安装标记不一致，未启动安装器。请核对原安装目录与所属账号，并查看服务状态；不要改写标记。\n'
     marker.write_text('not-json', encoding='utf-8')
     assert U.cmd_update(SimpleNamespace(check=True, package=package)) == 1
-    assert capsys.readouterr().out == '当前离线安装标记不一致，未更新。\n'
+    assert capsys.readouterr().out == '当前离线安装标记不一致，未启动安装器。请核对原安装目录与所属账号，并查看服务状态；不要改写标记。\n'
     marker.write_text(json.dumps({'schema': 'my-agent.private-release.v1',
         'owner_uid': M.os.getuid(), 'prefix': str(prefix)}), encoding='utf-8')
 

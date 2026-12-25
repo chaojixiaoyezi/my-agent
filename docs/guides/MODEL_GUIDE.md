@@ -12,7 +12,7 @@
 
 默认复用同一路线的 TCP/TLS 连接，避免每轮重复建连。每个进程的每条线路最多保留 64 条空闲连接，不会预先建满，也不限制并发请求数。取用时会丢弃已关闭或空闲满 60 秒的连接。
 
-部署配置 `model_http_max_idle_connections` 取值为 0～256。随包配置、全新安装、Cell 和 Kubernetes 模板默认都是 64。升级保留已有配置：没写这个键时用 64，已有的 0 仍关闭复用（包括旧安装从模板复制的 0）。要启用可删除该键或填入正数，修改后重启 Gateway。决策模型和 Responses WebSocket 的连接池由各自配置控制。
+部署配置 `model_http_max_idle_connections` 取值为 0～256。随包配置、全新安装、Cell 和 Kubernetes 模板默认都是 64。没写这个键时用 64。离线包更新会核对旧发行模板：只有原厂说明和紧邻的唯一一行 `model_http_max_idle_connections: 0` 都未改过，且旧模板能核实，才一次性把 0 改为 64；其他已有的 0 保持关闭。要继续关闭，可在更新后明确设为 0 并重启 Gateway。决策模型和 Responses WebSocket 的连接池由各自配置控制。
 
 ## 一、新增模型
 

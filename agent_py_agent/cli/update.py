@@ -84,7 +84,7 @@ def cmd_update(args, *, rehearsal=None) -> int:
                 f"{capacity} 存储切换完成后，预检总会停在这里。本次未验证能否回退，不代表回退会失败。\n"
                 "请管理员决定是否安排停服回退；正式回退会先自动导回数据（export-back），成功后再安装已确认的旧包。"
                 if check_only else
-                "storage_export_required：已有第三代运行库或待完成交接，须由已安装的新版先执行 export-back，暂不能回退。"
+                "storage_export_required：本次导回后仍有第三代运行库或待完成交接，未启动安装器。请保留当前版本和输出，核对交接进度后，从同一新版入口重试。"
             ),
             "storage_wal_incomplete": (
                 "storage_wal_incomplete：数据库日志与索引缺少一项。本次只检查，未停服或安装。"
@@ -92,9 +92,9 @@ def cmd_update(args, *, rehearsal=None) -> int:
                 "storage_wal_incomplete：停服后仍有数据库缺少日志或索引，未启动安装器。"
             ),
             "storage_inventory_unknown": "无法核实所有运行库的代际，未启动安装器。请保留当前版本，待配置或数据可用后重试。",
-            "invalid_package": "请指定存在的离线 .run 更新包。",
-            "offline_install_not_found": "当前程序不是离线安装实例，请用 bash 新包.run --update 识别已有实例。",
-            "offline_marker_invalid": "当前离线安装标记不一致，未更新。",
+            "invalid_package": "离线包不存在、不是 .run 文件，或检查后文件已改变；未启动安装器。请核对原包的文件名和发布摘要。",
+            "offline_install_not_found": "当前程序不是离线安装实例，未启动安装器。请用原安装目录的 bin/my-agent-preview --version 核对入口和版本，不要用安装命令代替检查。",
+            "offline_marker_invalid": "当前离线安装标记不一致，未启动安装器。请核对原安装目录与所属账号，并查看服务状态；不要改写标记。",
         }[reason])
         return 1
     source = detect_install_source()
