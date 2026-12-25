@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import stat
 import time
 from collections.abc import Mapping
@@ -909,8 +910,8 @@ def delete_thread(handler, params, *, operation_id=None, commit=None):
         from ..conversation.thread_read_index import publish_thread
         from ..user_space import kept_files
 
-        metadata_is_kept = kept_files.active_ref(metadata) is not None
         try:
+            metadata_is_kept = kept_files.active_ref(metadata) is not None
             state = _marker(root, marker)
             if metadata_is_kept:
                 try:
@@ -919,7 +920,7 @@ def delete_thread(handler, params, *, operation_id=None, commit=None):
                     observed = None
             else:
                 observed = _identity(root, metadata_parts)
-        except (OSError, ValueError):
+        except (OSError, ValueError, sqlite3.Error):
             raise HostAPIError("THREAD_DELETE_STATE_UNREADABLE", 503, "unknown",
                                "无法确认线程删除状态。请修复存储后使用原请求重试。") from None
         if state is not None:
@@ -992,7 +993,7 @@ def delete_thread(handler, params, *, operation_id=None, commit=None):
                 if not _remove_empty(root, (*archive, "index")) or not _remove_empty(root, archive):
                     raise NoFollowPathError("unproven transcript archive members remain")
             _unlink(root, manifest_parts)
-        except (OSError, ValueError):
+        except (OSError, ValueError, sqlite3.Error):
             with suppress(OSError):
                 _save(root, marker, state)
             return _pending(thread_id, "THREAD_DELETE_STORAGE_BLOCKED", "请核查线程存储后使用原请求重试。")
