@@ -288,6 +288,15 @@ def test_unproven_origin_tells_owner_once_and_shows_reason(tmp_path):
     for text in ('/schedule', '/schedule ' + job['alias']):
         result = execute_schedule_control(case.agent, parse_conversation_control(text), scope)
         assert result.ok and '原聊天' in result.message
+    actor = actor_from_scope(case.agent, SimpleNamespace(**owner_chat), owner.thread_id, 'read')
+    case.agent._current_run_params = SimpleNamespace(request_id='read', task_id='', host_channel_actor=actor,
+        task_attributes={'conversation_thread_id': owner.thread_id})
+    for request in ({'action': 'list'}, {'action': 'get', 'job_id': job['job_id']}):
+        result = ScheduleTool(case.agent).execute(request)
+        assert result.ok, result.output
+        payload = json.loads(result.output)
+        row = payload['job'] if request['action'] == 'get' else payload['jobs'][0]
+        assert '原聊天' in row['last_error_message']
     history, errors = case.repo.history(job_id=job['job_id'])
     assert not errors and len(history) == 2 and all('原聊天' in row['error_message'] for row in history)
 
@@ -518,3 +527,71 @@ def test_gateway_preparation_freezes_one_wake(tmp_path, damage):
     [(sent, message, _)] = case.sent
     assert sent.target == 'ou_home' and sent.thread_id == current.thread_id
     assert '已按计划完成' in message.content
+
+
+# 函数用途: 别人已接管登记的地址，旧监控即便有历史快照也不能发送正文或提醒。
+def test_provider_identity_changed_after_the_last_round(tmp_path):
+    case = _start(tmp_path, 'user')
+    _old_threads(case)
+    thread, identity = _chat(case, 'user')
+    job = _monitor(case, thread, identity)
+    case.scheduler.tick(now=job['next_run_at'])
+    due = case.repo.get_job(job['job_id'])['next_run_at']
+    _damage(case, 'root', thread)
+    seed_provider_identity(case.home, ProviderIdentityRecord(provider='feishu', provider_subject_id='ou_home',
+        owner_kind='user', owner_id='ou_witness'))
+    case = _start(tmp_path, 'user')
+    case.scheduler.tick(now=due)
+    assert not case.sent and not case.agent.backend.prompts
+    assert case.store.threads.resolve(**identity) is None
+    job = case.repo.get_job(job['job_id'])
+    assert job['last_error_code'] == 'SCHEDULER_THREAD_UNAVAILABLE'
+    [notice] = job['attention']['notices']
+    assert notice['last_status'] == 'no_route' and '原聊天' in notice['text']
+
+
+# 函数用途: 原聊天与执行线程相同的监控也应重开同一绑定，不能在修复时改成后台执行。
+def test_same_thread_monitor_keeps_its_execution_mode(tmp_path):
+    case = _start(tmp_path, 'user')
+    case.agent._capability_config_runtime_snapshot = SimpleNamespace(
+        config=CapabilityConfig(im_scheduled_tasks_background=False))
+    _old_threads(case)
+    thread, identity = _chat(case, 'user')
+    job = _monitor(case, thread, identity)
+    assert job['thread_id'] == thread.thread_id
+    case.scheduler.tick(now=job['next_run_at'])
+    due = case.repo.get_job(job['job_id'])['next_run_at']
+    _damage(case, 'both', thread)
+    case = _start(tmp_path, 'user')
+    case.scheduler.tick(now=due)
+    [(sent, message, _)] = case.sent
+    job = case.repo.get_job(job['job_id'])
+    assert '已按计划完成' in message.content and sent.target == identity['channel_user_id']
+    assert sent.thread_id != thread.thread_id
+    assert sent.thread_id == job['thread_id'] == job['source_thread_id']
+
+
+# 函数用途: 恢复草稿生成后，另一窗口暂停监控；迟到的提交不能覆盖版本或发出唤醒。
+def test_job_changed_while_reopening_does_not_publish_a_stale_wake(tmp_path, monkeypatch):
+    from agent_py_agent.agent.scheduler.origin_recovery import ReopenedOrigin
+
+    case = _start(tmp_path, 'user')
+    _old_threads(case)
+    source, identity = _chat(case, 'user')
+    job = _monitor(case, source, identity)
+    case.scheduler.tick(now=job['next_run_at'])
+    due = case.repo.get_job(job['job_id'])['next_run_at']
+    _damage(case, 'both', source)
+    case = _start(tmp_path, 'user')
+    publish = ReopenedOrigin.publish
+
+    # 函数用途: 让真实的暂停事务先于旧的排队快照提交。
+    def pause_first(draft, repo, run, context):
+        repo.pause_job(run['job_id'], expected_version=draft.job['version'], now=due)
+        return publish(draft, repo, run, context)
+
+    monkeypatch.setattr(ReopenedOrigin, 'publish', pause_first)
+    case.agent.scheduler_service.enqueue_ready_runs(now=due)
+    paused = case.repo.get_job(job['job_id'])
+    assert paused['status'] == 'paused' and paused['source_thread_id'] == source.thread_id
+    assert not case.store.wakes.pending() and not case.sent
