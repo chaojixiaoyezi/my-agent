@@ -152,36 +152,29 @@ def manifest_absent_in_settled_dir(path: Path) -> bool:
     return False
 
 
-_unsettled_manifest_dirs: dict[str, float] = {}
-
-
+# LLM: 没有清单的会话直接读热正文，所以“没有清单”只能对真目录下结论：父目录被换成链接时，读到的是别人目录里的正文，必须在这里拒绝。
+#   已记住的目录由 manifest_absent_in_settled_dir 每次核对身份，链接不会被当成原目录。
+# 函数用途: 确认父目录是真目录；目录够旧才记住“这里没有清单”。
 def _note_manifest_absent(path: Path) -> None:
     parent = path.parent
-    dir_key = str(parent)
-    now_mono = time.monotonic()
-    retry_at = _unsettled_manifest_dirs.get(dir_key, 0.0)
-    if now_mono < retry_at:
-        return
     try:
         info = parent.lstat()
     except FileNotFoundError:  # absent: transcript directory not created yet
         return
+    if stat.S_ISLNK(info.st_mode):
+        raise NoFollowPathError(f"transcript parent directory must not be a symlink: {parent}")
     if (
         stat.S_ISDIR(info.st_mode)
         and cache_entry_trustworthy(info.st_mtime_ns)
         and cache_entry_trustworthy(info.st_ctime_ns)
     ):
-        _unsettled_manifest_dirs.pop(dir_key, None)
         _settled_absent_manifests.put(
             str(path.with_suffix(".manifest.json")),
             (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns),
         )
-    else:
-        _unsettled_manifest_dirs[dir_key] = now_mono + 0.25
 
 
 def invalidate_manifest_dir(path: Path) -> None:
-    _unsettled_manifest_dirs.pop(str(path.parent), None)
     _settled_absent_manifests.put(str(path.with_suffix(".manifest.json")), None)
 
 

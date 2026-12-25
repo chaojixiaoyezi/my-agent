@@ -226,7 +226,7 @@ def test_adapter_heartbeat_period(tmp_path, monkeypatch):
     monkeypatch.setattr(adapter, "time", NS(monotonic=lambda: now[0]))
     monkeypatch.setattr(adapter, "_write_adapter_state_guarded", lambda *args: writes.append(now[0]))
     adapter._wait_for_adapter_shutdown(
-        NS(runtime_channel_statuses=lambda: {}), NS(root=tmp_path), NS(is_set=lambda: False, wait=wait),
+        NS(runtime_channel_statuses=lambda: {}), NS(root=tmp_path), NS(is_set=lambda: now[0] >= 21, wait=wait),
     )
     assert writes == [10., 20.]
 

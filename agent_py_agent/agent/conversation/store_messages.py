@@ -1100,12 +1100,7 @@ class MessageStore:
         limit: int = 20,
     ) -> tuple[list[MessageLogEntry], list[dict[str, Any]]]:
         message_path = self.storage.message_path(thread_id)
-        try:
-            manifest = transcript_manifest(message_path)
-        except (OSError, ValueError, TypeError, DataCorruptionError) as exc:
-            if not message_path.exists() and not os.path.lexists(message_path.with_suffix(".manifest.json")):
-                return [], []
-            return [], [jsonl_error(exc, _READ_CONTEXT, path=message_path)]
+        manifest = transcript_manifest(message_path)
         if manifest is None and not message_path.exists():
             return [], []
         return self._recent_report(
@@ -1180,12 +1175,7 @@ class MessageStore:
         path = self.storage.message_path(thread_id)
         from .message_selection import cached_recent_projection
 
-        try:
-            manifest = transcript_manifest(path)
-        except (OSError, ValueError, TypeError, DataCorruptionError) as exc:
-            if not path.exists() and not os.path.lexists(path.with_suffix(".manifest.json")):
-                return [], []
-            return [], [jsonl_error(exc, _READ_CONTEXT, path=path)]
+        manifest = transcript_manifest(path)
         if manifest is not None:
             rows, errors = self._recent_report(path, thread_id, limit=limit, segmented=True, manifest=manifest)
             return [project(entry) for entry in reversed(rows)], errors
@@ -1208,12 +1198,7 @@ class MessageStore:
     # 函数用途: 顺序访问全部消息而不驻留全量正文，供搜索索引逐条投影；返回错误列表，非空时未访问任何条目。
     def visit_all_report(self, thread_id: str, visitor: Callable[[MessageLogEntry], object]) -> list[dict[str, Any]]:
         path = self.storage.message_path(thread_id)
-        try:
-            manifest = transcript_manifest(path)
-        except (OSError, ValueError, TypeError, DataCorruptionError) as exc:
-            if not path.exists() and not os.path.lexists(path.with_suffix(".manifest.json")):
-                return []
-            return [jsonl_error(exc, _READ_CONTEXT, path=path)]
+        manifest = transcript_manifest(path)
         if manifest is not None:
             try:
                 reader = TranscriptReader(path, complete_only=False, manifest=manifest)
