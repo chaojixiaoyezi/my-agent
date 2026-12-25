@@ -24,7 +24,10 @@ from agent_py_agent.agent.backends.errors import ProviderRequestRejectedError
 from agent_py_agent.agent.gateway_parts import input_delivery_service as inputs
 from agent_py_agent.agent.gateway_parts import request_context, request_http_client
 from agent_py_agent.agent.gateway_parts import request_worker as worker
-from agent_py_agent.agent.gateway_parts.control_operation_service import drain_stop_obligations
+from agent_py_agent.agent.gateway_parts.control_operation_service import (
+    _STOP_IN_PROGRESS_STATES,
+    drain_stop_obligations,
+)
 from agent_py_agent.agent.gateway_parts.io import read_json_file
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.gateway_parts.request_errors import gateway_client_error_message
@@ -537,13 +540,14 @@ class _Cell:
         tui_enter(self.params, text)
         if locally_refused:
             return
-        if action == "stop" and self.reached.is_set() and not self.release.is_set():
-            # D-4 (S1-4): a stop completes only once its frozen targets exit, and this cell still holds the first
-            # turn at its boundary. Wait for the first real answer; a converging stop goes to converge_stop.
+        if action == "stop":
+            # D-4 (S1-4): a stop completes only once its frozen targets exit, and a cell may still hold the first
+            # turn at its boundary. Wait for the first real answer; a stop still in progress goes to converge_stop
+            # (on a slow machine the first answer can come before the delivery itself is confirmed: "executing").
             self.until(lambda: len(self.ledger["controls"]) > count
                        or any(body.get("control_state") for body in self.stop_answers()[answered:]),
                        "stop HTTP answer")
-            if any(body.get("control_state") == "stop_convergence_pending" for body in self.stop_answers()[answered:]):
+            if any(body.get("control_state") in _STOP_IN_PROGRESS_STATES for body in self.stop_answers()[answered:]):
                 self.converge_stop(count)
                 return
         self.until(lambda: len(self.ledger["controls"]) > count, f"{action} control completion")
