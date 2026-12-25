@@ -848,46 +848,6 @@ def test_feishu_user_walks_out_via_group_chat_after_thread_damage(
         rig_after = G180ChannelRig(harness, harness.ctrl_dir / "delivery_state_after")
         rig_after.start()
         try:
-            post_status, post_body = harness.http_json(
-                "POST",
-                "/ask",
-                jia,
-                {
-                    "kind": "ask",
-                    "prompt": "after restart probe",
-                    "conversation_id": "oc_p2p_damaged",
-                    "channel_conversation_id": "oc_p2p_damaged",
-                    "metadata": {
-                        "channel": "feishu",
-                        "user_id": jia.user_id,
-                        "message_id": "om_restart_probe_1",
-                        "adapter": "feishu",
-                        "channel_conversation_id": "oc_p2p_damaged",
-                    },
-                },
-            )
-            assert post_status == 409
-            assert post_body.get("error") == "route thread binding is unreadable"
-            assert post_body.get("error_code") == "IDEMPOTENCY_CONFLICT"
-
-            _, post_damaged_reply = rig_after.send_feishu_and_wait_reply(
-                user_id=jia.user_id,
-                conversation_id="oc_p2p_damaged",
-                content="重启后再试原私聊",
-                chat_type="p2p",
-            )
-            assert post_damaged_reply.content == (
-                "本次提交未受理（IDEMPOTENCY_CONFLICT）。消息标识与现有记录冲突，系统没有再次处理。"
-            )
-
-            _, post_new_reply = rig_after.send_feishu_and_wait_reply(
-                user_id=jia.user_id,
-                conversation_id="oc_p2p_damaged",
-                content="/new",
-                chat_type="p2p",
-            )
-            assert post_new_reply.content == "会话绑定不可读，未切换。"
-
             tok_post_grp = "TOK_G180_RESTART_GRP"
             post_grp_target, post_grp_reply = rig_after.send_feishu_and_wait_reply(
                 user_id=jia.user_id,
@@ -897,6 +857,46 @@ def test_feishu_user_walks_out_via_group_chat_after_thread_damage(
             )
             assert post_grp_target == "oc_group_walkout"
             assert f"G180_REPLY[{tok_post_grp}]" in post_grp_reply.content
+
+            probe = {
+                "kind": "ask",
+                "prompt": "after restart probe",
+                "conversation_id": "oc_p2p_damaged",
+                "channel_conversation_id": "oc_p2p_damaged",
+                "metadata": {
+                    "channel": "feishu",
+                    "user_id": jia.user_id,
+                    "message_id": "om_restart_probe_1",
+                    "adapter": "feishu",
+                    "channel_conversation_id": "oc_p2p_damaged",
+                },
+            }
+            post_status, post_body = harness.http_json("POST", "/ask", jia, probe)
+            # 重启后坏会话两版都不受理，先读到哪条坏记录就说哪条：说收件记录不可用（503）时适配器会一直重试，
+            # 三分钟后才告诉用户，这里不等。
+            refused = post_status, post_body.get("error"), post_body.get("error_code")
+            assert refused in (
+                (409, "route thread binding is unreadable", "IDEMPOTENCY_CONFLICT"),
+                (503, "gateway input receipt is temporarily unavailable", "DataCorruptionError"),
+            )
+            if post_status == 409:
+                _, post_damaged_reply = rig_after.send_feishu_and_wait_reply(
+                    user_id=jia.user_id,
+                    conversation_id="oc_p2p_damaged",
+                    content="重启后再试原私聊",
+                    chat_type="p2p",
+                )
+                assert post_damaged_reply.content == (
+                    "本次提交未受理（IDEMPOTENCY_CONFLICT）。消息标识与现有记录冲突，系统没有再次处理。"
+                )
+
+                _, post_new_reply = rig_after.send_feishu_and_wait_reply(
+                    user_id=jia.user_id,
+                    conversation_id="oc_p2p_damaged",
+                    content="/new",
+                    chat_type="p2p",
+                )
+                assert post_new_reply.content == "会话绑定不可读，未切换。"
         finally:
             rig_after.stop()
 

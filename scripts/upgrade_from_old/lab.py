@@ -60,7 +60,7 @@ def marker(messages):
 
 
 class Peer(BaseHTTPRequestHandler):
-    def log_message(self, *args):
+    def log_request(self, code="-", size="-"):
         return
 
     def respond(self, payload):

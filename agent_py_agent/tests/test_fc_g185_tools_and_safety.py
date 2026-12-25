@@ -139,7 +139,8 @@ def test_g185_03_background_command_contract(tmp_path: Path) -> None:
             return tool_calls_reply(
                 [("run_command", {"command": "sleep 1 && echo G185_BG_FINISHED", "run_in_background": True})]
             )
-        if "G185_BG_FINISHED" in all_text:
+        # 命令结束后宿主另开一轮通知模型：只说哪条命令结束了、日志在哪，不带输出正文（两版一样）。
+        if "reason: managed_process_exited" in all_text:
             state["followup_seen"] = True
             return text_reply("ITEM3_BG_HANDLED")
         return text_reply("ITEM3_LAUNCHED_OK")
