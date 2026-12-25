@@ -93,6 +93,8 @@ from .protocol import (
 
 logger = logging.getLogger(__name__)
 _SENSITIVE_COMMAND_UNAVAILABLE = "服务暂时不可用，命令没有执行，请稍后重试。"
+# 一条命令的回话在自己的车道里最多试几次；每次最多隔 60 秒，加起来约 50 分钟。
+_COMMAND_REPLY_MAX_ATTEMPT_COUNT = 55  # measured: 1+2+4+8+16+32 秒加 49 个 60 秒约 3,000 秒，正好是同一投递键还能重发的时长，再试平台也收不到
 
 
 # LLM: 这是原 ingress/submission 的脱敏日志投影，不写第二账；禁止正文、错误描述、用户 ID 或凭据进入字段。
@@ -670,6 +672,20 @@ def _control_submission_needs_watcher(submission: GatewayAskSubmission) -> bool:
     }
 
 
+# LLM: 命令早已办完，差的只是这句回话。第一次没送出去就换到自己的车道，后面的消息先走；平台一直拒收
+#   （比如原消息已经撤回）时，试到同一投递键不能再重发为止，留一行日志后放下。命令不会再执行一次。
+# 函数用途: 回话送过一次以后，这条记录接下来是什么状态。
+def _after_command_reply(record: GatewayIngressRecord, sent: bool) -> GatewayIngressAdvance:
+    if not sent and record.state != INGRESS_STOP_REPLY_PENDING:
+        return GatewayIngressAdvance(INGRESS_STOP_REPLY_PENDING)
+    if not sent and record.processing_attempts < _COMMAND_REPLY_MAX_ATTEMPT_COUNT:
+        raise RuntimeError("gateway command reply delivery was not accepted")
+    if not sent:
+        logger.warning("COMMAND_REPLY_GIVEN_UP ingress_id=%s channel=%s attempts=%d",
+                       record.ingress_id, record.channel, record.processing_attempts)
+    return GatewayIngressAdvance("completed")
+
+
 # LLM: 只适配原 durable worker 四阶段，G3 凭据故障返回结构化拒绝以收口，不重试未发送的 POST 或新建状态机。
 # 类用途: 把媒体、Gateway、控制回复和 watcher 移交组装成入站 worker 可调用的阶段动作。
 class _ChannelIngressCoordinator:
@@ -771,9 +787,8 @@ class _ChannelIngressCoordinator:
         if isinstance(record.submission, dict) and record.submission.get("kind") in {"credential_error", "input_error"}:
             if ingress_lane(record)[1]:
                 return GatewayIngressAdvance(INGRESS_STOP_REPLY_PENDING)
-            if not self._manager._send_gateway_reply(_gateway_ingress_message(record), record.ingress_id, record.submission["message"]):
-                raise RuntimeError("gateway rejection reply delivery was not accepted")
-            return GatewayIngressAdvance("completed")
+            return _after_command_reply(record, self._manager._send_gateway_reply(
+                _gateway_ingress_message(record), record.ingress_id, record.submission["message"]))
         submission = _gateway_ingress_submission(record)
         _log_feishu_ingress_stage(record, 'submission', submission=submission)
         msg = _gateway_ingress_message(record)
@@ -819,9 +834,7 @@ class _ChannelIngressCoordinator:
                 reply_id,
                 message or "系统命令没有返回结果。",
             )
-            if not sent:
-                raise RuntimeError("gateway control reply delivery was not accepted")
-            return GatewayIngressAdvance("completed")
+            return _after_command_reply(record, sent)
         if not request_id:
             raise ValueError("gateway ask submission is missing request_id")
         _gateway_submission_watch_kind(submission)

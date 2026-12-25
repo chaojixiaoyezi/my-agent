@@ -27,8 +27,12 @@ def ingress_stop_control(content):
 
 
 def ingress_lane(record) -> tuple[str, bool]:
+    # 命令已经办完，只差把回话送出去：自己一条车道，送不出去也不挡同会话后面的消息。
+    if record.state == INGRESS_STOP_REPLY_PENDING:
+        return json.dumps((record.channel, record.conversation_id or record.user_id, record.ingress_id, False),
+                          separators=(',', ':')), False
     urgent = (record.kind == "message" and ingress_stop_control(record.content) is not None
-              and record.state not in {INGRESS_STOP_REPLY_PENDING, "placeholder_ready", "completed"})
+              and record.state not in {"placeholder_ready", "completed"})
     scope = json.dumps((record.channel, record.conversation_id or record.user_id, urgent), separators=(',', ':'))
     return scope, urgent
 

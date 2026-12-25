@@ -39,9 +39,9 @@ def test_a_question_waits_for_an_earlier_stop(store):
     _message(store, 3, "别的会话", 12.0, chat="oc_two")
     assert _due(store) == ["别的会话"] and _due(store, urgent=True) == []
     assert _due(store, urgent=True, now=131.0) == ["/stop"] and _due(store, now=131.0) == ["别的会话"]
-    # 停止已经被受理，只剩它自己的回话没送出去：不再挡后面的问题。
+    # 停止已经被受理，只剩它自己的回话没送出去：回话走自己的车道，不再挡后面的问题。
     assert store.compare_and_swap(stop, replace(stop, state=INGRESS_STOP_REPLY_PENDING, next_attempt_at=0.0))
-    assert "别的会话" in _due(store) and _due(store, urgent=True) == []
+    assert _due(store) == ["/stop", "新问题", "别的会话"] and _due(store, urgent=True) == []
     accepted = next(row for row in store.pending() if row.content == "/stop")
     assert store.compare_and_swap(accepted, replace(accepted, state="completed"))
     assert _due(store) == ["新问题", "别的会话"]
