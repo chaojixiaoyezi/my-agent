@@ -37,6 +37,7 @@ from agent_py_agent.agent.gateway_parts.progress_reader import (
 from agent_py_agent.agent.gateway_parts.request_client import GatewayAskExecutionOptions
 from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
 from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.cli.kept_export import export_gateway
 from agent_py_agent.tests.kept_helpers import kept_bytes, kept_exists, put_kept
 from agent_py_agent.tests.test_stage12_gateway_loose_file_packing import _finish
 from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth, _write_stop_fact
@@ -450,11 +451,15 @@ def test_rollback_reads_or_skips_packed_stream_without_rerun_or_resend(paths, re
     old = _request(paths, "old-stock", created_at=_ACTIVATED - 60, raw=_OLD_RAW)
     with _drained(paths):
         _pass(paths, _NOW + 8 * _DAY)
-    assert not new.exists() and old.is_file()
+    # 自 bec289b16 起旧存量也和新流一样满七天进归档。
+    assert not kept_exists(new) and not kept_exists(old)
+    # 退回前先把网关库里的记录写回旧文件；旧版自己不读库。
+    export_gateway(paths.root)
     before = _hot_inventory(paths)
     assert not any(name.startswith(("inbox/", "processing/")) for name in before)
 
     result = _old(releases[release], paths, ["new-turn", "old-stock"], _NOW + 9 * _DAY)
+    kept_files.close_connections(paths.root, scope="gateway")
     assert result["reads"]["old-stock"] == _OLD_RAW.decode()
     if release == "1208":
         assert result["reads"]["new-turn"] == _RAW.decode()
@@ -465,7 +470,7 @@ def test_rollback_reads_or_skips_packed_stream_without_rerun_or_resend(paths, re
     assert result["projected"] == 0
     assert _hot_inventory(paths) == before
     # 重新升级：新版仍从冷段逐字节读回，旧存量原样。
-    assert _read(paths, "new-turn") == _RAW and old.read_bytes() == _OLD_RAW
+    assert _read(paths, "new-turn") == _RAW and _read(paths, "old-stock") == _OLD_RAW
     with _drained(paths):
         _pass(paths, _NOW + 10 * _DAY)
-    assert _read(paths, "new-turn") == _RAW and old.read_bytes() == _OLD_RAW
+    assert _read(paths, "new-turn") == _RAW and _read(paths, "old-stock") == _OLD_RAW
