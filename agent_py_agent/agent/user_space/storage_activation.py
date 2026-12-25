@@ -571,7 +571,12 @@ class Activation:
             return
         self._settled = None
         try:
-            self._tick(self._wake)
+            try:
+                self._tick(self._wake)
+            except control.DamagedProjection as damage:
+                # 查待办或排期时才读到坏页。已经退出旧连接，按新库的主户起点接着盘点。
+                control._rebuild(damage)
+                self._tick(self._wake)
         except (OSError, sqlite3.Error) as exc:
             # 账本自身正忙时也不能把进程内游标标成完成；下一片重读持久化进度。
             if not state._activation_interrupted(exc):

@@ -2,17 +2,19 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import sqlite3
 import stat
 import time
 from collections.abc import Callable
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..io.sqlite_scope import DamagedProjection, raise_projection_damage, rebuild_damaged_projection
 from . import CoreStateMigration
 from .owner_state import LOCAL_STORE_SHORT_BODY
 
@@ -184,9 +186,29 @@ def _path(home):
     return Path(home) / "system" / "storage-control.sqlite3"
 
 
+# 函数用途: 控制库只记进度，换库后从主户重新盘点，不能沿用旧队列的迁移凭据。
+def _rebuild(damage):
+    kept = rebuild_damaged_projection(damage.path, damage.error, lambda: {"source": "owner_storage_ledgers"},
+                                      expected_identity=damage.identity)
+    if kept is not None:
+        logging.getLogger(__name__).warning("STORAGE_CONTROL_DAMAGED kept_as=%s reason=%s", kept, damage.error)
+
+
 @contextmanager
 def ledger(home):
     """独立进度库；不在业务回调、进程盘点或文件回导期间持有写事务。"""
+    with ExitStack() as stack:
+        try:
+            db = stack.enter_context(_open_ledger(home))
+        except DamagedProjection as damage:
+            _rebuild(damage)
+            db = stack.enter_context(_open_ledger(home))
+        yield db
+
+
+# 函数用途: 在原目录和文件核验下开库，先关报错连接，再让上层处理损坏。
+@contextmanager
+def _open_ledger(home):
     from ..io.readonly_sqlite import _projection_directory, _regular_file_stat, _verify_sidefiles
     from ..io.sqlite_pool import open_budgeted_sqlite
     from ..io.sqlite_scope import ensure_private_sqlite_birth
@@ -215,8 +237,9 @@ def ledger(home):
             _verify_sidefiles(path)
 
         check()
-        with closing(open_budgeted_sqlite(path, path.as_uri() + "?mode=rw", uri=True,
-                                          before_connect=check, timeout=0)) as db:
+        db = None
+        try:
+            db = open_budgeted_sqlite(path, path.as_uri() + "?mode=rw", uri=True, before_connect=check, timeout=0)
             check()
             _configure(db, born)
             db.execute("PRAGMA trusted_schema=OFF")
@@ -234,6 +257,11 @@ def ledger(home):
             db.execute("CREATE INDEX IF NOT EXISTS owner_rechecks_start ON owner_rechecks(due-delay)")
             yield db
             check()
+        except sqlite3.DatabaseError as error:
+            raise_projection_damage(path, main, error, db)
+        finally:
+            if db is not None:
+                db.close()
 
 
 def read(db, key, default=None):
