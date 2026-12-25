@@ -109,14 +109,23 @@ def test_old_files_are_read_once_each(tmp_path, monkeypatch, count):
 
 
 def test_bodies_are_not_collected_in_memory(tmp_path, monkeypatch):
-    person = _person(tmp_path)
-    _old_tasks(person, 3)
-    steps = []
-    real_read, real_insert = kept_files.OlderFiles.read, kept_files._insert_older_row
-    monkeypatch.setattr(kept_files.OlderFiles, "read", lambda older, path: steps.append("read") or real_read(older, path))
-    monkeypatch.setattr(kept_files, "_insert_older_row", lambda *args: steps.append("store") or real_insert(*args))
+    """读在前面、还没写进库的只有固定的几叠：旧文件再多，内存里也不会越堆越高。"""
+    ahead = (kept_files._OLDER_PILES_AHEAD_COUNT + 2) * kept_files._OLDER_PILE_FILES_COUNT
+    person, total = _person(tmp_path), ahead + 200
+    _old_tasks(person, total)
+    read, stored, waiting = [], [], []
+    real_read, real_insert = kept_files.OlderFiles.read, kept_files._insert_older_pile
+
+    def insert(conn, family, pile, older):
+        waiting.append(len(read) - len(stored))
+        stored.extend(pile)
+        return real_insert(conn, family, pile, older)
+
+    monkeypatch.setattr(kept_files.OlderFiles, "read", lambda older, path: read.append(path) or real_read(older, path))
+    monkeypatch.setattr(kept_files, "_insert_older_pile", insert)
     kept_files.switch_family(person, FAMILIES["user_ws_conv_session_task"])
-    assert steps == ["read", "store"] * 3
+    assert len(read) == len(stored) == total
+    assert max(waiting) <= ahead
 
 
 def test_a_rolled_back_take_over_is_not_remembered(tmp_path):
@@ -332,9 +341,12 @@ def test_looks_and_openings_at_the_same_time(tmp_path):
             count += 1
         return count
 
-    def look_once():
+    def count_rows():
         with kept_files.readonly_probe_scope(person) as look:
             return look().execute("SELECT count(*) FROM kept_files").fetchone()[0]
+
+    def look_once():
+        return kept_files.look(count_rows)  # 看到一半正好有人写完，就换平常的连接再看一遍
 
     with ThreadPoolExecutor(5) as pool:
         writer = pool.submit(open_write_close)

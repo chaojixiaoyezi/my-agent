@@ -605,7 +605,11 @@ def test_first_switch_thousands_of_files_synthetic_timing(tmp_path):
                 summary = kept_files.switch_family(owner, fam, _crash_hook=mark_commit)
                 t_end = time.perf_counter()
 
-                assert summary == {"imported": total_files, "removed": total_files}
+                at_once = total_files <= kept_files._OLDER_REMOVED_AT_ONCE_COUNT  # 更多的由后台线程去删，不让人等
+                assert summary == {"imported": total_files, "removed": total_files if at_once else 0}
+                until = time.monotonic() + 20
+                while any(any(d.iterdir()) for d in ws_dirs) and time.monotonic() < until:
+                    time.sleep(0.01)
                 assert kept_files.change_token(ws_dirs[0], families=fams) == total_files
                 assert len(kept_files.listing(ws_dirs[0], "*.json", families=fams)) == per_ws
                 for d in ws_dirs:

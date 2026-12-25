@@ -146,11 +146,12 @@ def test_only_known_places_read_stored_bodies_directly():
         "agent/user_space/fr_export_fc_e.py",
     }
     unpacks = {
-        "agent/conversation/store_ledger_retention.py", "agent/gateway_parts/io.py", "agent/gateway_parts/recovery.py",
+        "agent/conversation/store_ledger_retention.py", "agent/gateway_parts/recovery.py",
         "agent/memory_store/retention_scan.py", "agent/observability/message_stage_timeline.py",
         "agent/user_space/context_bundle.py", "agent/user_space/kept_files.py",
     }
-    own_table = {"agent/observability/waiting_rounds.py"}  # 查的是自己的等候表，放进去和取出来都在那个文件里
+    # 查的是自己的等候表，放进去和取出来都在那个文件里
+    own_table = {"agent/local_storage/waiting_rows.py", "agent/observability/waiting_rounds.py"}
     query = re.compile(r"SELECT\b[^;]{0,400}?\bbody\b[^;]{0,400}?\bkept_files\b", re.S)
     found = {
         path.relative_to(_SOURCE).as_posix()

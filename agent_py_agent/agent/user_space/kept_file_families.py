@@ -78,6 +78,11 @@ class KeptFileFamily:
         if not self.filename_suffix or "/" in self.filename_suffix or "\\" in self.filename_suffix:
             raise ValueError("KEPT_FAMILY_INVALID_SUFFIX")
 
+    @property
+    def looks_inside(self) -> bool:
+        """接进一份旧记录时，除了存正文，还要看它的内容（算待办标记、改别的行）。"""
+        return self.is_pending is not _always_settled or self.terminal_marker_settles_canonical
+
     def stored(self, body: bytes) -> bytes:
         """正文在库里的样子。"""
         return pack(body) if self.packed else body
@@ -216,6 +221,7 @@ _DEFAULT_FAMILIES: tuple[KeptFileFamily, ...] = (
         relative_dir=("requests", "done"),
         filename_suffix=".chunks.jsonl",
         move_group="gateway_chunk",
+        packed=True,
     ),
     KeptFileFamily(
         name="gateway_chunk_failed",
@@ -223,6 +229,7 @@ _DEFAULT_FAMILIES: tuple[KeptFileFamily, ...] = (
         relative_dir=("requests", "failed"),
         filename_suffix=".chunks.jsonl",
         move_group="gateway_chunk",
+        packed=True,
     ),
     KeptFileFamily(
         name="user_context_calibration",
