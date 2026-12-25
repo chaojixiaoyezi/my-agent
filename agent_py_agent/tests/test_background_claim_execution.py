@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import threading
 import time
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -121,7 +122,7 @@ def _claim_fixture(monkeypatch):
             load_report=lambda _: (thread, None),
             require=lambda thread_id: {thread.thread_id: thread}[thread_id],
         ),
-        claims=SimpleNamespace(acquire=acquire, finish=finish),
+        claims=SimpleNamespace(acquire=acquire, finish=finish, holding=lambda _scope: nullcontext()),
         tasks=SimpleNamespace(link_report=link_report),
         wakes=SimpleNamespace(mark_handled=retire, pending_one=lambda _wake_id: None),
         progress=SimpleNamespace(disable=retire),

@@ -18,6 +18,7 @@ test_thread_interrupt::test_background_main_run_registers_the_durable_task_contr
 from __future__ import annotations
 
 import time
+from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -64,6 +65,9 @@ def _scheduler(observed: dict):
             return "done"
 
     class Claims:
+        def holding(self, _claim_scope_id):
+            return nullcontext()
+
         def finish(self, payload):
             observed["finish"] = payload
 

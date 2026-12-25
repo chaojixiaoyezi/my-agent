@@ -7354,6 +7354,7 @@ def _background_claim_dependencies(
         ),
         recovery_block=scheduler._recovery_guard.block_for_task,
         recovery_claim_scope=getattr(repository, "recovery_claim_scope", None),
+        claim_lane=scheduler.store.claims.holding,
         register_lost_attempt=repository and partial(
             repository.register_lost_attempt, owner_id=scheduler.runtime.agent.home_paths.owner_id),
         restart_pending_wake=scheduler.store.wakes.pending_one,

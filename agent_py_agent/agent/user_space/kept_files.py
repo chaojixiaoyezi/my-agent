@@ -1239,15 +1239,21 @@ def open_transaction(db_path: Path) -> sqlite3.Connection | None:
     return _LOCAL.conns.get(os.path.abspath(db_path))
 
 
-# LLM: 网关库的写事务开着时，别的写者（别的线程、别的进程）都进不来，这条记录已经归本线程独占。
-#   这时再等它的线程锁，会和“先拿锁、再等写库”的写者互等；先拿了锁的那位随后写入时版本已变，收到 BlockingIOError，按锁忙处理。
-# 函数用途: 判断本线程是否正开着这条网关记录所在库的写事务，是就不必再取这条记录的锁。
-def owns_gateway_write(path: Path) -> bool:
+# LLM: 库的写事务开着时，别的写者（别的线程、别的进程）都进不来，这条记录已经归本线程独占。
+#   这时再等它的线程锁，会和“先拿锁、再等写库”的写者互等，一直等到对方的耐心用完；这段时间这个库谁也写不了，排在后面的一起停。
+#   先拿了锁的那位随后写入时版本已变，收到 BlockingIOError，按锁忙处理。所以会撞上的地方仍要先取锁、再开写事务，这里只兜底。
+# 函数用途: 判断本线程是否正开着这条记录所在库的写事务，是就不必再取这条记录的锁。
+def owns_write(path: Path) -> bool:
     if not _LOCAL.conns:
         return False
     ref = resolve_kept_path(path)
-    return (ref is not None and ref.family.scope == "gateway"
-            and str(db_path_for_root(ref.root, "gateway")) in _LOCAL.conns)
+    if ref is None:
+        return False
+    conn = open_transaction(db_path_for_root(ref.root, ref.family.scope))
+    if conn is None or not conn.in_transaction:
+        return False
+    # 这个人的这一类还是独立文件时，库的写权管不住写文件的人，仍要取锁。
+    return ref.family.scope == "gateway" or is_family_marked(ref.root, ref.family)
 
 
 # LLM: 个人库的写事务不论从账目入口还是小文件入口开，都登记在这里：同一线程里再读写这个库就并进来，不另开连接自己等自己。

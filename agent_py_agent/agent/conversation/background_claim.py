@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, replace
 from functools import partial
 from types import SimpleNamespace
@@ -104,6 +104,8 @@ class BackgroundClaimDependencies:
     close_out_source: Callable[[dict, str], None] | None = None
     bound_delivery_turn: Callable[[str], str] | None = None
     recovery_claim_scope: Callable | None = field(default=None, kw_only=True)
+    # 核对恢复事实要开着写事务，在那之前先占住 claim 记录。
+    claim_lane: Callable[[str], AbstractContextManager[None]] | None = field(default=None, kw_only=True)
     claim_clock: Callable[[], float] | None = field(default=None, kw_only=True)
     pending_delivery: Callable[[dict], bool] | None = field(default=None, kw_only=True)
     after_slice: Callable[[str], None] | None = field(default=None, kw_only=True)
@@ -194,7 +196,10 @@ def run_claimed(
         scope = (dependencies.recovery_claim_scope(task_id,
             expected_revision=kwargs.get("recovery_source_revision"))
             if dependencies.recovery_claim_scope is not None else nullcontext(None))
-        with scope as eligibility:
+        # 不核对恢复事实就不开写事务，由 acquire 自己取锁；这里再占一次就是自己等自己。
+        lane = (dependencies.claim_lane(claim_scope_id)
+            if None not in (dependencies.recovery_claim_scope, dependencies.claim_lane) else nullcontext())
+        with lane, scope as eligibility:
             if eligibility is not None and not eligibility["eligible"]:
                 return None
             eligibility_attempt_id = (

@@ -58,8 +58,9 @@ def _update_thread_file_atomic(
     if kept_files.active_ref(path) is not None:
         from .session_list_index import _stamp
 
-        with _owner_kept_tx(path, durable=False):
-            flush_staged_thread_path(path)
+        # 先拿这条会话的锁再开写事务，和会话自己的写入同一个次序；反过来，两边会各占一样、互相等。
+        with locked_file_transition(path), _owner_kept_tx(path, durable=False):
+            flush_staged_thread_path(path, thread_locked=True)
             dir_before = _stamp(path.parent)
             changed = False
 

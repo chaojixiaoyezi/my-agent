@@ -1268,7 +1268,7 @@ def _private_json_lock(path: Path, *, blocking: bool = True):
 def _locked_json_path(path: Path, *, blocking: bool = True, category=None, transition=None):
     from ..concurrency.lock_order import category_for_path, check_order, ordered_lock
 
-    if _kept_files().owns_gateway_write(path):
+    if _kept_files().owns_write(path):
         with _held_gateway_lock(), _kept_files().locked_path_scope(path):
             yield
         return

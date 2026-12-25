@@ -488,6 +488,18 @@ class ClaimStore:
             return owner_live is not False
         return self._expired_running_claim_holder_live(claim, owner_live)
 
+    # LLM: 后台领取要在个人库的写事务里核对恢复事实、再写 claim。续租和收尾都是先拿 claim 的锁再写库，领取也得照这个次序：
+    #   先开着写事务再来等锁，两边就各占一样、互相等。记录还是独立文件时不会这样，由 acquire 自己取锁。
+    # 函数用途: 领取前先占住这条车道的 claim 记录。
+    @contextmanager
+    def holding(self, claim_scope_id: str) -> Iterator[None]:
+        path = self.storage.background_claim_path(claim_scope_id)
+        if kept_files.active_ref(path) is None:
+            yield
+            return
+        with locked_file_transition(path):
+            yield
+
     # LLM: Atomically acquire a claim; only the original host-bound task can resume a pinned claim.
     #   替换前在同一claim锁内把旧终态claim仍被原取消需要的证明存回原SessionTask（claim→task锁序）；失败则不替换。
     #   只有请求代次与 claim 能相互对证，且旧车道确证退出，才允许接续钉住记录。

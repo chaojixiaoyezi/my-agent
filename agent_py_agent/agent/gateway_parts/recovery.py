@@ -1725,7 +1725,7 @@ def mark_gateway_terminal_projection_complete(
             raise previous.source_error
         raise DataCorruptionError("gateway terminal confirmation cannot be verified")
     if token and previous.payload.get(TERMINAL_COMMIT_TOKEN) != token:
-        if kept_files.owns_gateway_write(marker):
+        if kept_files.owns_write(marker):
             # 正开着网关写事务，不能再等回合锁；这一行留给后台 projector 按原顺序补确认。
             raise BlockingIOError("gateway terminal confirmation is missing")
         with gateway_turn_transition(paths, selected):

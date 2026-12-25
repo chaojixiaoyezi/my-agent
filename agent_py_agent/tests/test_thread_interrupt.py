@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import threading
 import time
+from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -243,6 +244,9 @@ def test_background_main_run_registers_the_durable_task_control_name(monkeypatch
             return "done"
 
     class Claims:
+        def holding(self, _claim_scope_id):
+            return nullcontext()
+
         def acquire(self, _payload):
             observed["registered_before_claim"] = is_interruptible_registered(
                 "conversation-request:req-background"
@@ -303,6 +307,9 @@ def test_background_main_user_interrupt_closes_claim_without_runtime_failure(mon
             raise InterruptedError("user stopped the current task")
 
     class Claims:
+        def holding(self, _claim_scope_id):
+            return nullcontext()
+
         def finish(self, payload):
             observed["finish"] = payload
 
