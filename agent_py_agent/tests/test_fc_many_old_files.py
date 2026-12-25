@@ -4,11 +4,14 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sqlite3
 import threading
 import time
+from contextlib import closing
 
 import pytest
 
+from agent_py_agent.agent.conversation import message_scan
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.kept_file_families import FAMILIES
 from agent_py_agent.tests.kept_helpers import kept_bytes
@@ -137,11 +140,55 @@ def test_a_large_pile_is_removed_behind_the_scenes(person, monkeypatch):
     assert kept_files.switch_family(person, FAMILIES["user_ws_wake_handled"]) == {"imported": _MANY, "removed": 0}
     first = next(iter(made))
     assert kept_files.read(first) == made[first]
-    until = time.monotonic() + 20
-    while any(first.parent.iterdir()) and time.monotonic() < until:
-        time.sleep(0.01)
-    assert list(first.parent.iterdir()) == [] and who == {"older-files-away"}
+    _wait_until_empty(first.parent)
+    assert who == {"older-files-away"}
     assert {path: kept_bytes(path) for path in made} == made
+
+
+def _wait_until_empty(folder):
+    until = time.monotonic() + 20
+    while any(folder.iterdir()) and time.monotonic() < until:
+        time.sleep(0.01)
+    assert list(folder.iterdir()) == []
+
+
+def _old_dedupe(folder, number):
+    with closing(sqlite3.connect(folder / f".thread-{number:04d}.jsonl.dedupe.sqlite3")) as conn, conn:
+        conn.execute("CREATE TABLE dedupe_head (id INTEGER PRIMARY KEY, slot INTEGER NOT NULL, source TEXT NOT NULL)")
+        conn.execute("CREATE TABLE dedupe_rows (slot INTEGER NOT NULL, key BLOB NOT NULL, start INTEGER NOT NULL, "
+                     "size INTEGER NOT NULL, digest BLOB NOT NULL, PRIMARY KEY(slot,key))")
+        conn.execute("INSERT INTO dedupe_head VALUES (1, 0, ?)", (f"source {number}",))
+        conn.execute("INSERT INTO dedupe_rows VALUES (0, ?, 0, 10, ?)", (b"k" * 32, b"d" * 32))
+
+
+def test_many_old_little_databases_are_read_side_by_side_too(person, monkeypatch, caplog):
+    """一份聊天一个旧去重小库：两万个要一起读；读不懂的那一个丢掉，别的照接，原件由后台收走。"""
+    monkeypatch.setattr(kept_files, "_OLDER_REMOVED_AT_ONCE_COUNT", 100)
+    folder = person / "conversations" / "messages"
+    folder.mkdir(parents=True)
+    for n in range(_MANY):
+        _old_dedupe(folder, n)
+    (folder / ".thread-0007.jsonl.dedupe.sqlite3").write_bytes(b"not a database " * 400)
+    names, read = set(), message_scan._read_older_dedupe
+
+    def noted(old):
+        names.add(threading.current_thread().name)
+        return read(old)
+
+    monkeypatch.setattr(message_scan, "_read_older_dedupe", noted)
+    with caplog.at_level(logging.WARNING, logger=message_scan.__name__):
+        assert message_scan.ensure_owner_message_dedupe(person)
+    assert len(names) > 1 and all(name.startswith("older-files") for name in names)
+    said = [record.getMessage().split()[0] for record in caplog.records if record.name == message_scan.__name__]
+    assert said == ["TRANSCRIPT_LEGACY_DEDUPE_SKIPPED"]
+    with kept_files.read_connection(person, scope="user") as conn:
+        heads = conn.execute("SELECT transcript_key, source_json FROM message_dedupe_state "
+                             "WHERE kind='head' ORDER BY transcript_key").fetchall()
+        rows = conn.execute("SELECT count(*) FROM message_dedupe").fetchone()[0]
+    assert [tuple(row) for row in heads] == [
+        (f"conversations/messages/thread-{n:04d}.jsonl", f"source {n}") for n in range(_MANY) if n != 7]
+    assert rows == _MANY - 1
+    _wait_until_empty(folder)
 
 
 def test_an_original_that_changed_meanwhile_is_not_thrown_away(person, monkeypatch):

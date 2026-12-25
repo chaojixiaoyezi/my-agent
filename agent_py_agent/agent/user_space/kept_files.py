@@ -73,6 +73,8 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 _Answer = TypeVar("_Answer")
+_Older = TypeVar("_Older")
+_ReadPile = TypeVar("_ReadPile")
 
 # measured: 2026-12-24 五十个新用户同时进来时，等满 3.0 秒就失败会丢 6 句话；改成和个人库一样的 30 秒，磁盘卡几秒也只是晚一点
 _GATEWAY_SQLITE_TIMEOUT_SECONDS = 30.0
@@ -2820,7 +2822,7 @@ class OlderFiles:
         return self.retire()
 
     def file_count(self) -> int:
-        return len(self._files) + sum(source.file_count() for source in self._sources)
+        return len(self._files) + len(self._databases) + sum(source.file_count() for source in self._sources)
 
     # LLM: 网关的类在开门以前收完，那时还没有人在等，别的收拾散文件的后台也还没开始；个人的类是有人等着用的时候才接手。
     # 函数用途: 接进来的内容提交以后收走原件。一个人的原件很多时交给后台，这一类当场就算接完；没能全部收走的，下次再看。
@@ -2987,19 +2989,19 @@ def _read_older_pile(family: KeptFileFamily, pile: Iterable[tuple[str, Path]]) -
 
 
 # LLM: 老用户一类就有几万份，旧文件多半不在系统缓存里，一份一份读要等几十秒，而这几十秒里他的库一直锁着。
-#   读者只读文件、压正文，不碰数据库；顺序不变，读在前面还没写的最多 _OLDER_PILES_AHEAD_COUNT 叠，不会全堆在内存里。
-# 函数用途: 把一类旧文件读出来，一叠一叠按原来的顺序交回；多的时候请几个读者同时读。
-def _older_piles(family: KeptFileFamily, items: Iterable[tuple[str, Path]]) -> Iterator[list[_OlderRecord]]:
+#   读者只读旧文件、旧小库，不碰正在写的数据库；顺序不变，读在前面还没写的最多 _OLDER_PILES_AHEAD_COUNT 叠，不会全堆在内存里。
+# 函数用途: 把一长串旧东西读出来，一叠一叠按原来的顺序交回；多的时候请几个读者同时读。read 收一叠、交回读好的一叠。
+def older_piles(items: Iterable[_Older], read: Callable[[tuple[_Older, ...]], _ReadPile]) -> Iterator[_ReadPile]:
     piles = batched(items, _OLDER_PILE_FILES_COUNT)
     ahead = list(islice(piles, _OLDER_PILES_AHEAD_COUNT + 1))
     if len(ahead) <= _OLDER_PILES_AHEAD_COUNT:
-        yield from (_read_older_pile(family, pile) for pile in ahead)
+        yield from map(read, ahead)
         return
     with ThreadPoolExecutor(_OLDER_READERS_COUNT, thread_name_prefix="older-files") as readers:
-        waiting = collections.deque(readers.submit(_read_older_pile, family, pile) for pile in ahead)
+        waiting = collections.deque(readers.submit(read, pile) for pile in ahead)
         while waiting:
             yield waiting.popleft().result()
-            waiting.extend(readers.submit(_read_older_pile, family, pile) for pile in islice(piles, 1))
+            waiting.extend(readers.submit(read, pile) for pile in islice(piles, 1))
 
 
 # LLM: 哪一份读不懂，只撤它自己那一行，原件留着，别的照常接。不看内容的类除了读不会再出错，一叠一起写；
@@ -3009,7 +3011,7 @@ def _insert_switched_family_rows(
     conn: sqlite3.Connection, family: KeptFileFamily, items: Iterable[tuple[str, Path]], older: OlderFiles,
 ) -> int:
     imported = 0
-    with closing(_older_piles(family, items)) as piles:
+    with closing(older_piles(items, partial(_read_older_pile, family))) as piles:
         for pile in piles:
             if not family.looks_inside:
                 imported += _insert_older_pile(conn, family, pile, older)

@@ -15,6 +15,7 @@ from collections import OrderedDict
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
+from itertools import chain
 from json import dumps
 from pathlib import Path
 from types import TracebackType
@@ -671,16 +672,31 @@ def _import_older_dedupe(conn: sqlite3.Connection, transcript_key: str, snap: di
     )
 
 
-def _adopt_older_dedupe(owner_root: Path, conn: sqlite3.Connection, _first: bool, older: OlderFiles) -> None:
-    for transcript_key, db_file in _iter_owner_legacy_dedupe_dbs(owner_root):
+def _read_older_dedupes(pile: tuple[tuple[str, Path], ...]) -> list[tuple[str, dict | None, OlderFiles]]:
+    from ..user_space import kept_files
+
+    got = []
+    for transcript_key, db_file in pile:
+        seen, snap = kept_files.OlderFiles(), None
         try:
-            with older.database(db_file, timeout=1.0) as old:
+            with seen.database(db_file, timeout=1.0) as old:
                 snap = None if old is None else _read_older_dedupe(old)
         except sqlite3.DatabaseError as exc:  # keep: 旧索引读不出来就不要了，下次用到时从聊天原文重建
             logger.warning("TRANSCRIPT_LEGACY_DEDUPE_SKIPPED path=%s error=%s", db_file, exc)
-            continue
-        if snap is not None:
-            _import_older_dedupe(conn, transcript_key, snap)
+        got.append((transcript_key, snap, seen))
+    return got
+
+
+# LLM: 一份聊天一个旧小库，聊得多的人有两万多个；一个一个打开要半分钟，所以和旧文件一样几个读者同时读，写库的只管写。
+# 函数用途: 把这个人所有聊天的旧去重索引接进他的库；读过的旧小库提交以后收走，读不懂的也收走。
+def _adopt_older_dedupe(owner_root: Path, conn: sqlite3.Connection, _first: bool, older: OlderFiles) -> None:
+    from ..user_space import kept_files
+
+    with closing(kept_files.older_piles(_iter_owner_legacy_dedupe_dbs(owner_root), _read_older_dedupes)) as piles:
+        for transcript_key, snap, seen in chain.from_iterable(piles):
+            older.also(seen)
+            if snap is not None:
+                _import_older_dedupe(conn, transcript_key, snap)
 
 
 def ensure_owner_message_dedupe(owner_root: Path, *, for_write: bool = True) -> bool:
