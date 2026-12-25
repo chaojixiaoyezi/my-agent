@@ -28,6 +28,7 @@ from ..common.json_io import check_io_deadline
 from ..common.nofollow_fs import open_directory_beneath
 from ..common.settled_files import settled_answer
 from ..common.step_looks import step_real_path
+from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..io.sqlite_connection import sqlite_error_details
 from ..io.sqlite_scope import (
     current_sqlite_owner,
@@ -222,9 +223,19 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                 "FROM scheduler_due_owners WHERE projection_at IS NOT updated_at"
             )
 
+        def soonest(conn):
+            return min((float(due) for due, in conn.execute(query, args) if due is not None), default=None)
+
         def look():
-            with self._read_connection(deadline=deadline) as conn:
-                return min((float(due) for due, in conn.execute(query, args) if due is not None), default=None)
+            try:
+                with self._read_connection(deadline=deadline) as conn:
+                    return soonest(conn)
+            except ProjectionReadUnavailableError as exc:
+                if exc.retryable is not True:
+                    raise
+            # 没有别的连接开着这个库时只能看快照，看的当口有人提交，这一眼就作废。换成平常的连接再看一遍，不受别人提交影响。
+            with self._projection_writer(deadline=deadline) as conn:
+                return soonest(conn)
 
         # 只由库里的行决定，不随时间变；库和它的 -wal 都没动过，上次读到的就还算数。
         return settled_answer(f"scheduler next due {self.path} {args} {query}", (self.path, f"{self.path}-wal"), look)

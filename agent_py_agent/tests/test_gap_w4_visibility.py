@@ -58,7 +58,8 @@ def test_policy_digest_retries_real_atomic_replace(tmp_path, monkeypatch, window
             replaced.set()
 
     def interleaved_open(name, flags, *args, **kwargs):
-        selected = name == path.name and kwargs.get('dir_fd') is not None
+        # 先按完整路径直接打开这个名字；看到不对劲才逐级走到最后一级再打开一次。
+        selected = os.path.basename(os.fspath(name)) == path.name
         if selected:
             reads.append(name)
             first = len(reads) == 1
@@ -82,7 +83,8 @@ def test_policy_digest_retries_real_atomic_replace(tmp_path, monkeypatch, window
         ready.set()
         thread.join(10)
     assert not thread.is_alive() and not failures
-    assert len(reads) == 2
+    # 打开之前就换好了：第一次打开的就是新文件。打开以后才换掉：手里的旧文件已经没有名字，重新找一遍。
+    assert len(reads) == (1 if window == 'before_open' else 2)
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='需要 POSIX dir_fd 来控制真实原子替换窗口')
@@ -90,9 +92,12 @@ def test_policy_digest_retries_real_atomic_replace(tmp_path, monkeypatch, window
 def test_policy_digest_rejects_detached_stat_then_rechecks_leaf(tmp_path, monkeypatch, new_leaf):
     import hashlib
 
+    from agent_py_agent.agent.common import nofollow_fs
     from agent_py_agent.agent.common.nofollow_fs import NoFollowPathError
     from agent_py_agent.agent.user_space import owner_policy
 
+    # 直接打开时看到旧文件已经没有名字，就交给逐级核对。这里考的就是逐级核对遇到同一个窗口怎么办。
+    monkeypatch.setattr(nofollow_fs, '_open_regular_directly', lambda target, flags: None)
     path, replacement = tmp_path / 'tool_policy.json', tmp_path / 'replacement.json'
     _write_json(path, {'disabled_tools': []})
     _write_json(replacement, {'disabled_tools': ['web_fetch']})

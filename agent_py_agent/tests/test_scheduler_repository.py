@@ -824,7 +824,7 @@ def test_store_snapshot_open_to_fstat_atomic_replace_retries_transient_race(tmp_
 
     def race_open(name, flags, mode=0o777, **kwargs):
         fd = original_open(name, flags, mode, **kwargs)
-        if name == "store.json" and not calls:
+        if os.path.basename(os.fspath(name)) == "store.json" and not calls:
             calls.append(1)
             replacement = tmp_path / "store.json.tmp"
             replacement.write_bytes(b'{"v":2}')
@@ -840,7 +840,7 @@ def test_store_snapshot_open_to_fstat_atomic_replace_retries_transient_race(tmp_
 
     def hardlink_open(name, flags, mode=0o777, **kwargs):
         fd = original_open(name, flags, mode, **kwargs)
-        if name == "store.json" and not hard_calls:
+        if os.path.basename(os.fspath(name)) == "store.json" and not hard_calls:
             hard_calls.append(1)
             try:
                 os.link(store, extra)
@@ -866,6 +866,8 @@ def test_two_quick_replacements_are_read_again_and_not_refused(tmp_path, monkeyp
     if not fs._supports_dir_fd():
         pytest.skip("只有逐段打开的平台会看到链接数为 0 的旧文件")
     monkeypatch.setattr(fs, "_supports_dir_fd", lambda: True)
+    # 直接打开时看到旧文件已经没有名字，就交给逐级核对；这里考的是逐级核对。
+    monkeypatch.setattr(fs, "_open_regular_directly", lambda target, flags: None)
     store, original, seen = tmp_path / "store.json", os.stat, []
     store.write_bytes(b'{"v":2}')
 

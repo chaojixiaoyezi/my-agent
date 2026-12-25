@@ -684,10 +684,21 @@ class KeptIngressIndex:
         conn.execute("UPDATE gw_ingress_meta SET value=? WHERE key='indexed_changes_v2' AND value IN (?,?)",
                      (token, previous, token))
 
+    # LLM: 改动号和目录写到的号是同一笔提交一起改的，要用一条语句一起看：分两条看，中间别人提交一笔，好好的目录就被当成过期的。
+    # 函数用途: 返回记录现在的改动号，和目录写到的改动号（还没建过就是 None）。
+    @staticmethod
+    def _changes_and_covered(conn: sqlite3.Connection) -> tuple[str, str | None]:
+        records, quarantine, covered = conn.execute(
+            "SELECT COALESCE((SELECT changes FROM kept_families WHERE family=?),0),"
+            "COALESCE((SELECT changes FROM kept_families WHERE family=?),0),"
+            "(SELECT value FROM gw_ingress_meta WHERE key='indexed_changes_v2')",
+            (_KEPT_INGRESS_RECORD_FAMILY, _KEPT_INGRESS_QUARANTINE_FAMILY)).fetchone()
+        return f"{records}:{quarantine}", covered
+
     @staticmethod
     def current_coverage(conn: sqlite3.Connection) -> bool:
-        row = conn.execute("SELECT value FROM gw_ingress_meta WHERE key='indexed_changes_v2'").fetchone()
-        return row is not None and str(row[0]) == KeptIngressIndex._changes_token_in_tx(conn)
+        token, covered = KeptIngressIndex._changes_and_covered(conn)
+        return covered == token
 
     def _adopt_old_index(self, conn, first, older):
         old_path = self.spool_root / "ingress" / "index.sqlite3"
@@ -746,9 +757,8 @@ class KeptIngressIndex:
         adopt = partial(adopt_projection, root, "gateway", adoption, self.spool_root / "ingress" / "index.sqlite3",
                         self._adopt_old_index, self._changes_token_in_tx)
         with kept_files.read_connection(root, scope="gateway") as conn:
-            expected = self._changes_token_in_tx(conn)
-            covered = conn.execute("SELECT value FROM gw_ingress_meta WHERE key='indexed_changes_v2'").fetchone()
-        if covered is not None and covered[0] == expected:
+            expected, covered = self._changes_and_covered(conn)
+        if covered == expected:
             adopt(expected)
             return
         directory = self.spool_root / "ingress"

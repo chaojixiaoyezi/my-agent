@@ -883,6 +883,7 @@ class MessageStore:
                     expected_hot=expected_hot,
                     in_owner_tx=in_owner_tx,
                     thread_locked=thread_locked,
+                    defer_activity=False,
                     after_append_in_tx=after_append_in_tx,
                     durable=durable,
                 )
@@ -908,7 +909,7 @@ class MessageStore:
         expected_hot=_EXPECTED_UNSET,
         in_owner_tx: bool = False,
         thread_locked: bool = False,
-        defer_activity: bool = False,
+        defer_activity: bool,
         after_append_in_tx: Callable[..., None] | None = None,
         durable: bool = False,
     ) -> MessageLogEntry:

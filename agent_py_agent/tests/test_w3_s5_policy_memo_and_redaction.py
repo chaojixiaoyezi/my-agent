@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import pickle
+import time
 
 import pytest
 
@@ -94,6 +95,7 @@ def test_w3_s5_changed_policy_is_picked_up_on_next_call(tmp_path, monkeypatch, t
     assert runtime_guard_config.runtime_guard_policy(trusted_host_paths=paths).repeat_fail_threshold == 22
     target = paths.config_dir / "deployment_policy.json"
     before = target.stat()
+    time.sleep(0.02)  # Linux 的文件时间约 4 毫秒走一格；正式运行时不到 2 秒的新文件每次都重读，这里为了考缓存把那道保险关了
     _write_policy(paths, 33, atomic=False)
     os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
     assert runtime_guard_config.runtime_guard_policy(trusted_host_paths=paths).repeat_fail_threshold == 33

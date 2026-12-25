@@ -5402,6 +5402,8 @@ class _BackgroundSchedulerThreadLaneMixin:
             options = {} if deadline is None else {"deadline": deadline}
             repair_pending_completed_task_learning_wakes(self.runtime.agent, **options)
             completed = True
+        except BlockingIOError as exc:  # 这个人的库这一刻正有人在写：这一片让开，下一轮从原处接着补，不算出错
+            logging.getLogger(__name__).info("原完成任务的学习唤醒让给正在写库的人，下一轮再补：%s", exc.strerror)
         except Exception:
             logging.getLogger(__name__).exception("原完成任务的学习唤醒发布待重试")
         if completed and deadline is not None and tasks_dir is not None:

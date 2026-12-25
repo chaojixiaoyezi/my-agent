@@ -3050,11 +3050,28 @@ def _adopt_delivery_cookie(old_db, conn, _first, older):
             conn.execute("INSERT OR REPLACE INTO ch_delivery_meta VALUES ('host_settle_cursor',?)", (cookie,))
 
 
+# LLM: 每次收发都从这里过，好多人同一秒一起进来。目录真过期了才重建；重建到一半有人存了新的一份，这一遍就作废，
+#   换成拿着写锁再来一遍，别人插不进来，一定做得完。不能把"作废"报给正在送结果的人：那一份结果会晚 30 秒才到。
+# 函数用途: 保证送达清单的定位表是齐的。
 def _ensure_kept_delivery_tables(spool_root, db_root, scope, pending_fam, sent_fam):
     from ..user_space import kept_files
 
     if not kept_files.is_writable_process():
         return
+    try:
+        _settle_kept_delivery_tables(spool_root, db_root, scope, pending_fam, sent_fam)
+    except ProjectionReadUnavailableError as exc:
+        if exc.reason != "source_changed":
+            raise
+    else:
+        return
+    with kept_files.transaction(db_root, scope=scope, durable=True):
+        _settle_kept_delivery_tables(spool_root, db_root, scope, pending_fam, sent_fam)
+
+
+def _settle_kept_delivery_tables(spool_root, db_root, scope, pending_fam, sent_fam):
+    from ..user_space import kept_files
+
     adoption = pending_fam.name + "_ledger"
     old_db = spool_root / "pending.sqlite3"
     if not kept_files.is_name_marked(db_root, adoption, scope=scope):
@@ -3071,10 +3088,14 @@ def _ensure_kept_delivery_tables(spool_root, db_root, scope, pending_fam, sent_f
         return changes[pending_fam.name], changes[sent_fam.name]
 
     adopt = partial(adopt_projection, db_root, scope, adoption, old_db, partial(_adopt_delivery_cookie, old_db), source_token)
+    # 改动号和目录写到的号是同一笔提交一起改的，要用一条语句一起看：分两条看，中间别人提交一笔，好好的目录就被当成过期的。
     with kept_files.read_connection(db_root, scope=scope) as conn:
-        expected = source_token(conn)
-        covered = conn.execute("SELECT value FROM ch_delivery_meta WHERE key='indexed_pending_v2'").fetchone()
-    if covered is not None and covered[0] == str(expected[0]):
+        pending, sent, covered = conn.execute(
+            "SELECT (SELECT changes FROM kept_families WHERE family=?),(SELECT changes FROM kept_families WHERE family=?),"
+            "(SELECT value FROM ch_delivery_meta WHERE key='indexed_pending_v2')",
+            (pending_fam.name, sent_fam.name)).fetchone()
+    expected = pending, sent
+    if covered == str(pending):
         adopt(expected)
         return
     for names in projection_pages(spool_root / "pending", limit=_SENT_RECEIPT_MAINTENANCE_SLICE_FILES):
