@@ -426,23 +426,26 @@ def _wait_until(predicate, *, timeout=10):
 
 
 def _assert_fd_restored(before, *, retire_idle_sqlite=False):
-    if retire_idle_sqlite:
-        from agent_py_agent.agent.io.sqlite_pool import (
-            SQLITE_POOL_IDLE_TIMEOUT_SECONDS,
-            retire_idle_connections,
-        )
-        from agent_py_agent.agent.user_space import kept_files
+    from agent_py_agent.agent.io.sqlite_pool import (
+        SQLITE_POOL_IDLE_TIMEOUT_SECONDS,
+        retire_idle_connections,
+    )
+    from agent_py_agent.agent.user_space import kept_files
 
-        # 测试只启动 HTTP 服务，按实际空闲期限执行正常维护、再收掉网关库常驻的两条连接，然后核全部描述符。
-        retire_idle_connections(now=time.monotonic() + SQLITE_POOL_IDLE_TIMEOUT_SECONDS)
-        kept_files.close_connections()
+    def restored():
+        if retire_idle_sqlite:
+            # 测试只启动 HTTP 服务，按实际空闲期限执行正常维护、再收掉网关库常驻的两条连接，然后核全部描述符。
+            # 核对时网关还在跑，发布状态的线程随时会再打开常驻连接，所以每数一次之前都收一次。
+            retire_idle_connections(now=time.monotonic() + SQLITE_POOL_IDLE_TIMEOUT_SECONDS)
+            kept_files.close_connections()
+        return _fd_count() <= before
+
     try:
-        _wait_until(lambda: _fd_count() <= before, timeout=5)
+        _wait_until(restored, timeout=5)
     except AssertionError:
         after = _fd_count()
         raise AssertionError(f"FD未恢复: before={before}, after={after}, fd_delta={after - before}; "
                              f"threads={[thread.name for thread in threading.enumerate()]}") from None
-    assert _fd_count() <= before
 
 
 def test_fd_restoration_allows_unrelated_descriptor_cleanup(tmp_path):
