@@ -1,6 +1,7 @@
 """另一位读者收完历史队列后，旧回执不能确认刚到的请求。"""
 from agent_py_agent.agent.gateway_parts.gateway_history_index import GatewayHistoryIndex
-from agent_py_agent.tests.test_fc_history_waiting import _copied, _finished, _waiting, gateway as _gateway
+from agent_py_agent.tests.test_fc_history_waiting import _copied, _finished, _waiting
+from agent_py_agent.tests.test_fc_history_waiting import gateway as _gateway
 
 gateway = _gateway
 
