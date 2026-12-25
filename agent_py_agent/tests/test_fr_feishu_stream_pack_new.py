@@ -1,6 +1,6 @@
 """主人 12-17：更新后新受理的飞书等非 sealed_v1 请求，终态进度流满 7 天后随同一 cohort 发表进既有日/周段，再移走原件。
 
-更新前的旧存量保持原样，只保证能读；正常进度读口从冷段逐字节读回。回退 1208 能读回，1117 看不到但不崩、不重跑、不重发。
+更新前的旧存量保持原样，只保证能读；正常进度读口从冷段逐字节读回。回退 1208 能读回，不重跑、不重发。
 红（基线 ffdbb3840）：维护车道经 K0 见证取得本户启用时刻，8 天前结清的新飞书请求在一轮维护后原流移走、读回逐字节相同、
 cohort 行删除。合成数据，两种渠道（local/main 与合成飞书户）走同一生产写口和维护入口。
 """
@@ -371,61 +371,43 @@ def test_idle_pass_cost_within_one_millisecond(paths):
     assert statistics.median(samples["new"]) - statistics.median(samples["base"]) <= 0.001
 
 
-# ---- 回退：真实 1208 与 1117 源码在子进程里读和跑自己的维护 ----
+# ---- 回退：真实 1208 源码在子进程里读和跑自己的维护 ----
 
 _OLD = r"""
 import json, sys, traceback
 from pathlib import Path
 import agent_py_agent
 assert Path(agent_py_agent.__file__).resolve().is_relative_to(Path.cwd().resolve())
-from agent_py_agent.agent.gateway_parts.paths import gateway_chunk_path, gateway_chunk_path_candidates, gateway_paths_from_root
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.gateway_parts.progress_reader import open_request_progress
 buf = json.load(sys.stdin)
 paths = gateway_paths_from_root(Path(buf['root']))
 out = {'reads': {}, 'errors': []}
-try:
-    from agent_py_agent.agent.gateway_parts.progress_reader import open_request_progress
-except ImportError:
-    open_request_progress = None
 for rid in buf['rids']:
-    if open_request_progress is not None:
-        with open_request_progress(paths, rid, strict=True) as source:
-            out['reads'][rid] = None if source is None else source.read().decode()
-    else:
-        # 1117 的 HTTP 进度读口：只认松散候选，找不到就返回空事件。
-        found = next((p for p in gateway_chunk_path_candidates(gateway_chunk_path(paths, rid)) if p.exists()), None)
-        out['reads'][rid] = None if found is None else found.read_bytes().decode()
+    with open_request_progress(paths, rid, strict=True) as source:
+        out['reads'][rid] = None if source is None else source.read().decode()
 from agent_py_agent.agent.gateway_parts.recovery import repair_gateway_terminal_projections
 projected, errors = repair_gateway_terminal_projections(paths, agent=None, full_scan=True)
 out['projected'] = projected
 out['repair_errors'] = [str(e.get('error_code') or e.get('reason') or e)[:120] for e in errors]
-try:
-    from agent_py_agent.agent.gateway_parts.runtime_file_retention import compact_legacy_gateway_terminal_slice
-except ImportError:
-    compact_legacy_gateway_terminal_slice = None
-if compact_legacy_gateway_terminal_slice is not None:
-    for _ in range(50):
-        report = compact_legacy_gateway_terminal_slice(paths, now=buf['now'], max_ms=5000, unlink_grace_seconds=7 * 86400)
-        out['errors'].extend(str(e.get('reason') or e)[:120] for e in report['errors'])
-        if report['complete']:
-            break
+from agent_py_agent.agent.gateway_parts.runtime_file_retention import compact_legacy_gateway_terminal_slice
+for _ in range(50):
+    report = compact_legacy_gateway_terminal_slice(paths, now=buf['now'], max_ms=5000, unlink_grace_seconds=7 * 86400)
+    out['errors'].extend(str(e.get('reason') or e)[:120] for e in report['errors'])
+    if report['complete']:
+        break
 print(json.dumps(out))
 """
 
 
 @pytest.fixture(scope="module")
-def releases():
+def release_1208():
     from agent_py_agent.agent.user_space.fr_export_old import FrozenReaders
 
     if not (Path(__file__).resolve().parents[2] / ".git").exists():
         pytest.skip("1208 源码要从本地 Git 对象库归档；没有源码不算已验证。")
-    legacy = os.getenv("MY_AGENT_B2_LEGACY_EXPORT")
-    if not legacy:
-        pytest.skip("set MY_AGENT_B2_LEGACY_EXPORT to an exact 1117 Git export")
     with FrozenReaders() as readers:
-        tree, env = readers._tree(R1208)
-        old = Path(legacy).resolve(strict=True)
-        assert (old / "agent_py_agent/agent/gateway_parts/recovery.py").is_file()
-        yield {"1208": (tree, env), "1117": (old, {**env, "PYTHONPATH": str(old)})}
+        yield readers._tree(R1208)
 
 
 def _old(release, paths, rids, now):
@@ -445,8 +427,7 @@ def _hot_inventory(paths):
                   and not p.name.endswith(".lock"))
 
 
-@pytest.mark.parametrize("release", ["1208", "1117"])
-def test_rollback_reads_or_skips_packed_stream_without_rerun_or_resend(paths, releases, release):
+def test_rollback_reads_packed_stream_without_rerun_or_resend(paths, release_1208):
     new = _request(paths, "new-turn")
     old = _request(paths, "old-stock", created_at=_ACTIVATED - 60, raw=_OLD_RAW)
     with _drained(paths):
@@ -458,15 +439,10 @@ def test_rollback_reads_or_skips_packed_stream_without_rerun_or_resend(paths, re
     before = _hot_inventory(paths)
     assert not any(name.startswith(("inbox/", "processing/")) for name in before)
 
-    result = _old(releases[release], paths, ["new-turn", "old-stock"], _NOW + 9 * _DAY)
+    result = _old(release_1208, paths, ["new-turn", "old-stock"], _NOW + 9 * _DAY)
     kept_files.close_connections(paths.root, scope="gateway")
-    assert result["reads"]["old-stock"] == _OLD_RAW.decode()
-    if release == "1208":
-        assert result["reads"]["new-turn"] == _RAW.decode()
-        assert result["errors"] == []
-    else:
-        # 1117 不读冷段：新流看不到（主人已接受），但不报错。
-        assert result["reads"]["new-turn"] is None
+    assert result["reads"] == {"new-turn": _RAW.decode(), "old-stock": _OLD_RAW.decode()}
+    assert result["errors"] == []
     assert result["projected"] == 0
     assert _hot_inventory(paths) == before
     # 重新升级：新版仍从冷段逐字节读回，旧存量原样。

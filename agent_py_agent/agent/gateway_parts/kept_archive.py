@@ -184,12 +184,25 @@ def _group(paths: GatewayPaths, request_id: str, before: float) -> _Group | None
                    and bool(rows) and gateway_terminal_exists(paths, name))
     ready = rows if settled else {}
     streams = [item for item in ready if item[0] in _STREAMS]
-    if streams and _stream_still_read(paths, request_id, [paths.root / _STREAMS[family] / leaf for family, leaf in streams]):
+    if streams and (_older_copy_read_first(paths, request_id, ready)
+                    or _stream_still_read(paths, request_id,
+                                          [paths.root / _STREAMS[family] / leaf for family, leaf in streams])):
         for item in streams:
             del ready[item]
     if receipt is not None and _receipt_consumed(paths, name, receipt[0], before):
         ready[("gateway_input_receipt", name)] = receipt
     return _Group(request_id, ready, expected) if ready else None
+
+
+# 函数用途: 归档里先找 done 再找 failed；里面已有一份内容不同的 done 时，failed 这一份一归档就读不到了，留在库里。
+def _older_copy_read_first(paths: GatewayPaths, request_id: str, ready: dict) -> bool:
+    from .progress_reader import _read_sealed_progress
+
+    leaf = f"{request_id}.chunks.jsonl"
+    if (failed := ready.get(("gateway_chunk_failed", leaf))) is None:
+        return False
+    older = _read_sealed_progress(paths, [paths.done / leaf])
+    return older is not None and older[0] != failed[0]
 
 
 # LLM: 续看答复在归档里也读得到；直接读原来位置的只有两处：旧审批回执拿流的末尾算自己的期限，还没消费的输入引用着这个回合。
