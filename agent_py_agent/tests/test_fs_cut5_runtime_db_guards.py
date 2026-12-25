@@ -311,12 +311,12 @@ def test_regression_guard_opens_table_and_scoped_connection_syscalls(tmp_path: P
     monkeypatch.setattr(os, "stat", spy_stat)
     monkeypatch.setattr(os, "lstat", spy_lstat)
 
-    # 1) runtime_db_generation_guard fast lock open: 2 os.open calls instead of anchor walk.
+    # 1) runtime_db_generation_guard fast lock open: at most 2 os.open calls instead of anchor walk.
     counts["open"] = counts["stat"] = 0
     with runtime_db_generation_guard(db_path):
         pass
-    assert counts["open"] == 2, (
-        f"expected 2 os.open calls for runtime_db_generation_guard, got {counts}"
+    assert 1 <= counts["open"] <= 2, (
+        f"expected at most 2 os.open calls for runtime_db_generation_guard, got {counts}"
     )
 
     # 2) runtime_db_recovery_pending(parent_fd=...) checks via dir_fd fstatat with 0 os.open calls.
@@ -488,7 +488,8 @@ def test_p2_1_generation_lock_fifo_refused_without_opening(tmp_path: Path, monke
 
         def spy_open(path, flags, mode=0o777, *, dir_fd=None):
             name = os.fsdecode(path) if not isinstance(path, int) else ""
-            if Path(name).name == fifo_lock.name:
+            # O_PATH 只认名字、不打开管道本身，不会惊动对面的读者。
+            if Path(name).name == fifo_lock.name and not flags & getattr(os, "O_PATH", 0):
                 leaf_opens[0] += 1
             return orig_open(path, flags, mode, dir_fd=dir_fd)
 

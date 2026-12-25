@@ -1052,6 +1052,8 @@ class _GatewayViewMaintenance:
         self._discovered_cycle: int | None = None
         self._discovered_seen = 0
         self._view_marks: OrderedDict[Path, tuple] = OrderedDict()
+        # 名单在库里而且已经齐全的人。
+        self._kept_lists: OrderedDict[OwnerIdentity, None] = OrderedDict()
         self._owner_retry: OrderedDict[OwnerIdentity, float] = OrderedDict()
         self._retry_first = True
         self._failed_roots = deque(maxlen=_GATEWAY_VIEW_MARKS_MAX_COUNT)
@@ -1089,7 +1091,10 @@ class _GatewayViewMaintenance:
         # 活跃与到期重试轮流取首项，既不遍历登记表也不让热点阻塞修复。
         retry_due = self._owner_retry and next(iter(self._owner_retry.values())) <= time.monotonic()
         if not retry_due or not self._retry_first:
-            identity = shared_active_owner_registry(self.agent).take_view_activity()
+            registry = shared_active_owner_registry(self.agent)
+            identity = registry.take_view_activity()
+            while identity is not None and identity in self._kept_lists:
+                identity = registry.take_view_activity()
             if identity is not None:
                 self._retry_first = True
                 return identity
@@ -1230,13 +1235,13 @@ class _GatewayViewMaintenance:
             require_managed_owner_generation("request_admission")
             base_store = getattr(self.agent, "conversation_store", None)
             if identity == self._base_identity and base_store is not None:
-                return self._refresh_store(base_store, self.home.owner_id, stop_event)
+                return self._refresh_store(base_store, self.home.owner_id, stop_event, identity=identity)
             owner = resolve_owner_home_location(self.home.root, identity)
             # 冷读入口以 owner home 为固定工作区；不使用基础 owner 的路径覆盖。
             store = owner_conversation_store_from_config(None, owner)
             root = store.storage.root
             if root.is_dir() and real_path(root) == root and root.is_relative_to(owner.owner_home_dir):
-                return self._refresh_store(store, identity.owner_id, stop_event)
+                return self._refresh_store(store, identity.owner_id, stop_event, identity=identity)
             return True
         except Exception as exc:
             _print_gateway_loop_error("gateway_read_views.owner", identity.owner_id, exc)
@@ -1246,10 +1251,11 @@ class _GatewayViewMaintenance:
     #   publication_position) 与上次访问同一 owner 时相同、没被要求停止。片失败、提交被拒、忙锁（原本就被吞掉）记 None，
     #   一律算有活；首访没有上次标记也算有活。只读结果，不改刷新片本身。
     # 函数用途: 推进会话库当前登记的读视图片，返回本步是否证明该 owner 无事可做。
-    def _refresh_store(self, store, owner, stop_event) -> bool:
+    def _refresh_store(self, store, owner, stop_event, *, identity=None) -> bool:
         import sqlite3
 
         from ..agent.gateway_parts.owner_conversation_store import refresh_owner_conversation_views
+        from ..agent.user_space import kept_files
 
         results: list[object] = []
 
@@ -1278,8 +1284,16 @@ class _GatewayViewMaintenance:
         self._view_marks[root] = marks
         if len(self._view_marks) > _GATEWAY_VIEW_MARKS_MAX_COUNT:
             self._view_marks.popitem(last=False)
-        return (bool(marks) and not stop_event.is_set() and previous == marks
-                and all(mark is not None and mark[0] == "complete" for mark in marks))
+        settled = (bool(marks) and not stop_event.is_set() and previous == marks
+                   and all(mark is not None and mark[0] == "complete" for mark in marks))
+        if identity is not None:
+            # 任务和名单在同一个事务里写进库，他再说话名单也不会落后，不用每句话都来看一趟；轮转照旧会来，发布失败也照旧马上叫醒。
+            self._kept_lists.pop(identity, None)
+            if settled and kept_files.active_dir(store.storage.session_tasks_dir) is not None:
+                self._kept_lists[identity] = None
+                if len(self._kept_lists) > _GATEWAY_VIEW_MARKS_MAX_COUNT:
+                    self._kept_lists.popitem(last=False)
+        return settled
 
 
 # 函数用途: 清扫与读视图刷新共用原后台线程，各自失败不会中断另一维护段。
@@ -5486,6 +5500,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         hints = getattr(self, "_wake_hints", None)
         if callable(getattr(registry, "take_planner_activity", None)):
             activate(registry.take_planner_activity(hint_limit), self._bring_plan_forward)
+            activate(registry.take_planner_due(hint_limit))
         if callable(getattr(pool, "take_planner_pins", None)):
             activate(pool.take_planner_pins(hint_limit), self._bring_plan_forward)
         if callable(getattr(hints, "take_planner_runtime", None)):
@@ -5500,7 +5515,6 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         if overflow or ((consumed or fresh) and not keyed):
             self._invalidate_planner_probes()
         self._planner_event_seen = signaled
-            activate(registry.take_planner_due(hint_limit))
         return full_page, matched
 
     def _expire_planner_scopes(self, now, limit):

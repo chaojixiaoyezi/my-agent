@@ -18,6 +18,7 @@ import pytest
 from agent_py_agent.agent.agent_core.orchestration import lifecycle
 from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsTool
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
+from agent_py_agent.agent.common import settled_files
 from agent_py_agent.agent.concurrency import interrupt
 from agent_py_agent.agent.concurrency.lock_order import LockLevel, held_locks
 from agent_py_agent.agent.conversation import input_resource_retry
@@ -97,6 +98,8 @@ def test_create_subagents_opens_independent_of_siblings(
     tmp_path, monkeypatch, bind_test_subagent_run, channel, root, contract,
 ):
     monkeypatch.setattr(lifecycle, "auto_start_tasks", lambda *_: {"status": "deferred"})
+    # 权限文件两秒内刚写过就重读、放稳了就不再读：准备 200 条历史更慢，正好跨过两秒。两种规模都按“刚写过”量。
+    monkeypatch.setattr(settled_files, "_was_settled", lambda *_: False)
     counts, categories = [], {}
     for size in (2, 200):
         agent = _agent(tmp_path / str(size), channel)

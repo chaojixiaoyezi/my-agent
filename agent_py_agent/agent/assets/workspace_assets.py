@@ -3,6 +3,7 @@
 import base64
 import json
 import logging
+import math
 import os
 import re
 import stat
@@ -18,6 +19,7 @@ from pathlib import Path
 
 from ..capability.skills import split_skill_frontmatter
 from ..common import step_looks
+from ..common.cache_freshness import cache_entry_trustworthy
 from ..common.json_io import _flock_shared_descriptor, _funlock_descriptor, locked_json_path
 from ..common.nofollow_fs import (
     ManagedFileReadLimitExceeded,
@@ -357,6 +359,8 @@ def committed_monitor_badges(root, *, allow_stale=False):
 def _remember_catalog(root, kind, stamp, rows, *, verified_at=None, complete=True):
     key = root, kind
     rows = _CatalogRows(rows)
+    if verified_at is None and complete and not rows and kind != 'monitor' and _stays_empty(root, kind, stamp):
+        verified_at = math.inf
     with _CATALOG_LOCK:
         existing = _CATALOG_SNAPSHOTS.get(key)
         if (not complete and existing is not None and existing[3] and existing[0] == stamp
@@ -380,7 +384,7 @@ def publish_asset_catalog(root, previous_marker, changes):
                 continue
             verified_at = None
             if entry is not None and entry[3] and entry[0][-1] == previous_marker and entry[0][0] == stamp[0]:
-                verified_at = entry[2]
+                verified_at = min(entry[2], time.monotonic())
                 rows = {row['id']: row for row in entry[1]}
                 if not modified and entry[0][1] != stamp[1]:
                     continue
@@ -401,6 +405,13 @@ def publish_asset_catalog(root, previous_marker, changes):
         except (OSError, ValueError, TypeError) as exc:
             _LOGGER.warning('ASSET_CATALOG_PUBLISH_FAILED kind=%s error=%s; canonical commit is retained', kind,
                             type(exc).__name__)
+
+
+# LLM: 定时重看是怕有人就地改了叶文件；一样都没有的集合没有叶文件可改，往里放任何一样都会动这个文件夹自己的时间。
+# 函数用途: 这个集合是不是空的，而且以后只凭它的戳就能认出不再是空的。
+def _stays_empty(root, kind, stamp):
+    return (stamp[1] is not None and cache_entry_trustworthy(max(stamp[1][2:]))
+            and _collection_contains_only(root, kind, ()))
 
 
 def _collection_contains_only(root, kind, ids):

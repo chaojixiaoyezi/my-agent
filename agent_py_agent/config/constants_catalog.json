@@ -9670,10 +9670,10 @@
     {
       "name": "_GROUP_WRITES_COUNT",
       "file": "agent_py_agent/agent/local_storage/waiting_rows.py",
-      "value": 16,
+      "value": 32,
       "unit": "个",
       "category": "其它",
-      "description": "measured: 2026-12-24 逐条账单：一句话的检索行单独写是 88 次文件调用；排队写约 6 次，16 句合起来写一次约 160 次，摊下来约 16 次。"
+      "description": "measured: 2026-12-24 一句话的检索行单独写是 88 次文件调用，排队写约 8 次；整组写一次，16 句 1,201 次，32 句 1,269 次（都算上冷开库），多一句只多 4 次。"
     },
     {
       "name": "_PAGE_WRITES_COUNT",
@@ -11182,10 +11182,10 @@
     {
       "name": "_GROUP_ROUNDS_COUNT",
       "file": "agent_py_agent/agent/observability/waiting_rounds.py",
-      "value": 16,
+      "value": 32,
       "unit": "个",
       "category": "其它",
-      "description": "measured: 2026-12-24 逐条账单：一轮明细单独写进冷段是 38 次文件调用；其中加锁、开目录、刷盘和提交约 26 次，一组只要做一回。"
+      "description": "measured: 2026-12-24 一轮明细单独写进冷段是 38 次文件调用，排队写约 6 次；整组写一次，16 轮 600 次，32 轮 755 次（都算上冷开库），多一轮只多 10 次。"
     },
     {
       "name": "ORPHAN_JOURNAL_PAGE",

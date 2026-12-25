@@ -15,8 +15,8 @@ from .task_call_retention import _pack_db, _runtime_owner_root
 from .telemetry_ledger import _lock
 
 _LOG = logging.getLogger(__name__)
-# measured: 2026-12-24 逐条账单：一轮明细单独写进冷段是 38 次文件调用；其中加锁、开目录、刷盘和提交约 26 次，一组只要做一回。
-_GROUP_ROUNDS_COUNT = 16
+# measured: 2026-12-24 一轮明细单独写进冷段是 38 次文件调用，排队写约 6 次；整组写一次，16 轮 600 次，32 轮 755 次（都算上冷开库），多一轮只多 10 次。
+_GROUP_ROUNDS_COUNT = 32
 
 
 # 函数用途: 这个主文件夹有没有运行库可以排队；没有的（测试、单独的目录、只看不写的进程）给 None。
@@ -25,7 +25,7 @@ def _place(home: Path) -> Path | None:
     return owner_root if owner_root is not None and kept_files.is_enabled(owner_root, scope="user") else None
 
 
-# LLM: 排进去的已经在这个人的运行库里落库，进程中途被杀也不丢；第十六条顺手收一次，收不成的下次再收。
+# LLM: 排进去的已经在这个人的运行库里落库，进程中途被杀也不丢；排满一组顺手收一次，收不成的下次再收。
 # 函数用途: 把一轮明细排进队；没有地方排队时返回假，由调用方直接写。
 def hold(home: Path, task_id: str, round_data: dict, options: dict) -> bool:
     owner_root = _place(home)

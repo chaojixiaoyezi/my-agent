@@ -28,6 +28,7 @@ from typing import Any
 
 from ..common import nofollow_fs as fs
 from ..common.json_io import _flock_descriptor, jsonl_lines, read_jsonl_text_lines
+from ..common.settled_files import settled_answer
 from ..contracts.storage_lane_budget import cold_segment_bucket
 from ..io.readonly_sqlite import _regular_identity, _verify_sidefiles
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
@@ -955,13 +956,19 @@ def segment_identity(root):
     删除、替换任一文件，或索引被别的进程写入、被旧备份就地盖掉，身份都会换；刚被这样改过、还不能证明稳定时链为 None。
     """
     segments = Path(root) / 'segments'
-    try:
+
+    def look():
         with os.scandir(segments) as items:
             found = sorted((item.name, item.inode()) for item in items
                            if item.name.endswith(('.sqlite3', '.cepack', '.parts')))
+        return sha256_hex(repr(found).encode())
+
+    try:
+        # 增、删、替换任何一个文件都会动这个文件夹的时间；没动过就不用再列一遍。
+        found = settled_answer(f'segments {segments}', (segments,), look, first=os.stat(segments))
     except FileNotFoundError:  # absent: 这个 owner 还没有会话压缩过，没有段库可认
         return None
-    return sha256_hex(repr(found).encode()), own_lineage(segments / _INDEX)
+    return found, own_lineage(segments / _INDEX)
 
 
 @contextmanager

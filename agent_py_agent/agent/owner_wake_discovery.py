@@ -4450,7 +4450,7 @@ def _unfinished_task_names(
     workspace_coverage = namespace_coverage if link_dirs is None else None
     try:
         # 将分页锚定在初始目录；同一目录内的并发写入不抹掉已取得的名字。
-        resolved = directory.resolve(strict=True)
+        resolved = real_path(directory, strict=True)
         page_cursor = {}
         while True:
             limit = max(1, min(cursor.remaining, STORAGE_LANE_SLICE_ENTRIES))
@@ -4692,11 +4692,11 @@ def _configured_task_links_dir(links_root: Path, runtime_tasks_dir: Path | None)
     if runtime_tasks_dir is None:
         return None
     folder = Path(runtime_tasks_dir)
-    resolved = folder.resolve(strict=False)
+    resolved = real_path(folder)
     in_default_layout = (
         resolved.name == "tasks"
         and resolved.parent.name == "conversations"
-        and resolved.parent.parent.parent == links_root.resolve(strict=False)
+        and resolved.parent.parent.parent == real_path(links_root)
     )
     return None if in_default_layout else folder
 

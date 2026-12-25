@@ -20,8 +20,8 @@ if TYPE_CHECKING:
     from .store import LocalStore
 
 _LOG = logging.getLogger(__name__)
-# measured: 2026-12-24 逐条账单：一句话的检索行单独写是 88 次文件调用；排队写约 6 次，16 句合起来写一次约 160 次，摊下来约 16 次。
-_GROUP_WRITES_COUNT = 16
+# measured: 2026-12-24 一句话的检索行单独写是 88 次文件调用，排队写约 8 次；整组写一次，16 句 1,201 次，32 句 1,269 次（都算上冷开库），多一句只多 4 次。
+_GROUP_WRITES_COUNT = 32
 # measured: 一次提问排队的几行压着存约 1.5 KB；一页 64 次提问约 100 KB。
 _PAGE_WRITES_COUNT = 64
 
@@ -33,7 +33,7 @@ def _place(store: LocalStore) -> tuple[Path, str] | None:
     return None if found is None else (found[0], "/".join(found[1]))
 
 
-# LLM: 交代过的行在这个人的运行库里已经落库，进程中途被杀也不丢；第十六次顺手收一次，收不成的下次再收。
+# LLM: 交代过的行在这个人的运行库里已经落库，进程中途被杀也不丢；排满一组顺手收一次，收不成的下次再收。
 #   行里带着写它的时间，晚一点收进检索库，先后顺序不变。
 # 函数用途: 把一次提问要写的检索行排进队；这个库不归某个人时返回假，由调用方直接写。
 def hold(store: LocalStore, rows: list[LocalRecordInput | LocalRecordLogInput]) -> bool:

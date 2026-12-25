@@ -67,16 +67,17 @@ def test_a_question_waits_and_every_way_of_looking_finds_it(home):
         assert set(_stored(store)) == {"t1:user-1", "ask-1"} and _waiting(home) == 0
 
 
-def test_the_sixteenth_question_writes_the_whole_group_once(home, monkeypatch):
+def test_the_last_question_of_a_group_writes_the_whole_group_once(home, monkeypatch):
     store, writes = _store(home), []
     real = LocalStore.upsert_records
     monkeypatch.setattr(LocalStore, "upsert_records", lambda self, rows: writes.append(len(rows)) or real(self, rows))
-    for number in range(1, 16):
+    for number in range(1, waiting_rows._GROUP_WRITES_COUNT):
         _ask(store, number)
-    assert writes == [] and _waiting(home) == 15
-    _ask(store, 16)
-    assert writes == [32] and _waiting(home) == 0
-    assert len(_stored(store)) == 32
+    assert writes == [] and _waiting(home) == waiting_rows._GROUP_WRITES_COUNT - 1
+    _ask(store, waiting_rows._GROUP_WRITES_COUNT)
+    # 每次提问两行：提问本身和用户那句话。
+    assert writes == [2 * waiting_rows._GROUP_WRITES_COUNT] and _waiting(home) == 0
+    assert len(_stored(store)) == 2 * waiting_rows._GROUP_WRITES_COUNT
 
 
 def test_the_order_and_the_time_are_those_of_the_questions(home, monkeypatch):

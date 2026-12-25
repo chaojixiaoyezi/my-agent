@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.common import step_looks
 from agent_py_agent.agent.observability import (
     message_stage_timeline,
     task_call_retention,
@@ -67,14 +68,34 @@ def test_a_round_waits_and_every_way_of_looking_finds_it(home, look):
     assert _waiting(home) == 0
 
 
-def test_sixteen_questions_share_one_write_of_the_segment(home, monkeypatch):
+def test_a_group_of_questions_shares_one_write_of_the_segment(home, monkeypatch):
     flushed, real = [], os.fsync
+    group = range(1, waiting_rounds._GROUP_ROUNDS_COUNT + 1)
     monkeypatch.setattr(task_call_retention.os, "fsync", lambda fd: flushed.append(fd) or real(fd))
-    for number in range(1, 17):
+    for number in group:
         assert not flushed, "没攒够一组之前，不碰段文件"
         _inspector(home).note_round(f"ask-{number}", _round(f"ask-{number}", 1))
     assert _waiting(home) == 0 and len(flushed) == 1
-    assert all(_rounds(home, f"ask-{number}") == [f"ask-{number}-1"] for number in range(1, 17))
+    assert all(_rounds(home, f"ask-{number}") == [f"ask-{number}-1"] for number in group)
+
+
+def test_loose_files_of_the_older_version_are_looked_for_once_per_step(home, monkeypatch):
+    looks, real = [], task_call_retention.open_readonly_file_beneath
+    monkeypatch.setattr(task_call_retention, "open_readonly_file_beneath",
+                        lambda root, parts: looks.append(parts) or real(root, parts))
+    for number in range(1, 4):
+        _inspector(home).note_round(f"ask-{number}", _round(f"ask-{number}", 1))
+    with step_looks.one_step():
+        waiting_rounds.take(home)
+    assert _waiting(home) == 0
+    assert [parts for parts in looks if "task_calls" in parts] == []
+    # 旧版留下的文件夹还在，就照旧一个一个认真看。
+    (home / "data/telemetry/task_calls").mkdir(mode=0o700)
+    _inspector(home).note_round("ask-4", _round("ask-4", 1))
+    with step_looks.one_step():
+        waiting_rounds.take(home)
+    assert [parts for parts in looks if "task_calls" in parts]
+    assert _rounds(home, "ask-4") == ["ask-4-1"]
 
 
 def test_waiting_rounds_end_up_exactly_like_rounds_written_at_once(home):

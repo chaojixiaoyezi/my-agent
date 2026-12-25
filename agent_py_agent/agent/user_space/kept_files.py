@@ -610,15 +610,15 @@ def _probe_family_changes_map(probe: _ReadonlyProbeState) -> dict[str, int]:
     if conn is None:
         probe.family_changes = {}
         return probe.family_changes
-    changes: dict[str, int] = {}
-    has_table = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_families' LIMIT 1"
-    ).fetchone()
-    if has_table is not None:
-        for name, cnt in conn.execute("SELECT family, changes FROM kept_families WHERE enabled=1").fetchall():
-            changes[str(name)] = int(cnt)
-    probe.family_changes = changes
-    return changes
+    # 直接问这张表：先查“有没有这张表”，要把库的整份表单从头读一遍。
+    try:
+        rows = conn.execute("SELECT family, changes FROM kept_families WHERE enabled=1").fetchall()
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc):
+            raise
+        rows = []  # 旧版建的库还没有这张表，等于哪一类都没搬进来
+    probe.family_changes = {str(name): int(cnt) for name, cnt in rows}
+    return probe.family_changes
 
 
 @contextmanager
@@ -1692,7 +1692,7 @@ def change_token(
     *,
     families: Mapping[str, KeptFileFamily] = FAMILIES,
 ) -> int | None:
-    """返回该类当前的变更代数 kept_families.changes；未启用或非登记目录返回 None。"""
+    """返回该类当前的变更代数；未启用或非登记目录返回 None。"""
     resolved = resolve_kept_dir_ref(directory, families=families)
     if resolved is None:
         return None

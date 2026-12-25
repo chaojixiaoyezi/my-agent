@@ -1601,7 +1601,11 @@ def _source_look(owner, name):
     return 'telemetry source', str(owner), name
 
 
+# LLM: 散件是旧版写的，新版只收不写；它们的文件夹这一步里看过没有，底下的名字就都没有，一组几十个任务不用各问一遍。
+# 函数用途: 旧版留下的一个散件现在的样子；没有这个散件是 None。
 def _source_stamp(owner, name):
+    if step_looks.entry(Path(owner).joinpath(*_LEGACY)) is None:
+        return None
     try:
         fd = open_readonly_file_beneath(owner, (*_LEGACY, name))
     except FileNotFoundError:
