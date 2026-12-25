@@ -50,6 +50,7 @@ from .store_progress import ProgressStore
 from .store_wake_attempts import WakeAttemptStore
 from .store_wake_publication import (
     attach_root_migration,
+    note_wake_change,
     publication_receipt,
     publish_deduped,
     recover_task_responsibility_index,
@@ -614,9 +615,7 @@ class WakeStore:
                     selected = signal
                     mark_obs_direct_db_write(*obs_db_scope)
                     note_conv_db_mutation(*obs_db_scope)
-                    from ..local_storage.owner_read_index import note_pending_projection_dirty
-
-                    note_pending_projection_dirty(self.storage.root, "schedule")
+                    note_wake_change(self.storage)
                 else:
                     selected = self._write_new(signal)
                     linked = replace(observation, wake_signal_id=selected.wake_signal_id)
@@ -675,9 +674,7 @@ class WakeStore:
                                 write_private_json_file_atomic_no_newline_unlocked(path, signal.to_dict())
                         else:
                             write_json_file_atomic(path, signal.to_dict())
-                from ..local_storage.owner_read_index import note_pending_projection_dirty
-
-                note_pending_projection_dirty(self.storage.root, "schedule")
+                note_wake_change(self.storage)
                 return signal
         finally:
             bump_planning_dir_revision(self.storage.wake_queue_dir)
@@ -887,9 +884,7 @@ class WakeStore:
                         unlink_quietly(path)
                         _discard_orphan_lock(path)
                     remove_task_locator(self.storage, handled)
-            from ..local_storage.owner_read_index import note_pending_projection_dirty
-
-            note_pending_projection_dirty(self.storage.root, "schedule")
+            note_wake_change(self.storage)
             if handled.observation_id:
                 self._mark_observations_handled([handled.observation_id], now=handled.handled_at)
             return handled

@@ -180,6 +180,16 @@ def _wake_runtime_owner(storage: ConversationStorage) -> tuple[Path, str] | None
     return owner_root, "/".join(remainder)
 
 
+def note_wake_change(storage: ConversationStorage) -> None:
+    from ..local_storage.owner_read_index import note_pending_projection_dirty
+
+    owner = _wake_runtime_owner(storage)
+    if owner is None:
+        note_pending_projection_dirty(storage.root, "schedule")
+    else:
+        _kept_files().after_commit(owner[0], lambda: note_pending_projection_dirty(storage.root, "schedule"), scope="user")
+
+
 def _wake_locator_mark_name(root_key: str) -> str:
     return f"{_WAKE_LOCATOR_MARK_PREFIX}{root_key}"
 
@@ -1836,9 +1846,7 @@ def _install(
         target = storage.wake_signal_path(frozen)
         with changing(target):
             write_private_json_file_atomic(target, frozen.to_dict(), **({} if blocking else {"blocking": False}))
-        from ..local_storage.owner_read_index import note_pending_projection_dirty
-
-        note_pending_projection_dirty(storage.root, "schedule")
+        note_wake_change(storage)
         installed = frozen
     if observation is not None:
         if obs_db_scope is not None:
