@@ -57,6 +57,7 @@ from .recovery_guard import (
     SALVAGE_REQUEST_SUFFIX,
     RuntimeDatabaseDeferred,
     _runtime_sqlite_error_details,
+    begin_immediate,
     classify_sqlite_operational_error,
     close_runtime_connection,
     file_identity_this_wakeup,
@@ -1492,7 +1493,7 @@ class RuntimeWriteFence:
             self._apply_commit_durability()
             asked = health_metrics.monotonic()
             try:
-                cursor = self._connection.execute('BEGIN IMMEDIATE')
+                cursor = begin_immediate(self._connection)
             finally:
                 if self._write_key is not None:
                     health_metrics.SQLITE_DB_WRITE_WAIT.observe(health_metrics.monotonic() - asked, self._write_key)

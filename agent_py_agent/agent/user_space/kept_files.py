@@ -26,6 +26,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -35,7 +36,7 @@ from ..common.nofollow_fs import NoFollowPathError, ensure_private_dir
 from ..common.packed_body import PACKED_HEAD_SIZE_BYTES
 from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, sqlite_error_details
-from ..io.sqlite_pool import open_budgeted_sqlite
+from ..io.sqlite_pool import open_budgeted_sqlite, sqlite_writer_turn
 from ..io.sqlite_scope import (
     SQLiteCommitDurability,
     sqlite_commit_durability,
@@ -43,6 +44,7 @@ from ..io.sqlite_scope import (
 )
 from ..observability import health_metrics
 from ..runtime_db.recovery_guard import (
+    begin_immediate,
     classify_sqlite_operational_error,
     runtime_connection_served_at,
     sqlite_attempt_busy_timeout,
@@ -69,8 +71,8 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 _Answer = TypeVar("_Answer")
 
-# measured: 2026-12-23 网关库 SQLite 忙等待超时 3.0 秒，吸收本地网关 WAL 争用且不拖死车道
-_GATEWAY_SQLITE_TIMEOUT_SECONDS = 3.0
+# measured: 2026-12-24 五十个新用户同时进来时，等满 3.0 秒就失败会丢 6 句话；改成和个人库一样的 30 秒，磁盘卡几秒也只是晚一点
+_GATEWAY_SQLITE_TIMEOUT_SECONDS = 30.0
 # measured: 2026-12-24 一句话里网关库最多三处同时在读写，池里只留 2 个时会关掉再开，每次 14 个文件调用；4 个就不再重开，最多多 4 个句柄
 _GATEWAY_IDLE_POOL_MAX_COUNT = 4
 # measured: 2026-12-23 目录范围扫描默认每页 512 条键，单次读取控制在 32 KiB 以内且不扫全表
@@ -336,7 +338,7 @@ def _family_cache_key(root: Path, family: KeptFileFamily) -> str:
 
 
 def _configure_gateway_connection(conn: sqlite3.Connection) -> None:
-    conn.execute("PRAGMA busy_timeout=3000")
+    conn.execute(f"PRAGMA busy_timeout={int(_GATEWAY_SQLITE_TIMEOUT_SECONDS * 1000)}")
     page_count = conn.execute("PRAGMA page_count").fetchone()[0]
     if page_count == 0:
         conn.execute(f"PRAGMA page_size={_GATEWAY_PAGE_BYTES}")
@@ -1066,6 +1068,11 @@ def _require_ref(
     return ref
 
 
+# 函数用途: 个人库的写事务由它自己的护栏开始，核对代际和排队都在那里面。
+def _begin_through_fence(conn: RuntimeWriteFence) -> None:
+    conn.execute("BEGIN IMMEDIATE")
+
+
 # 函数用途: 拿到写权再开始；给了 wait_ms 就最多等这么久，等不到报 BlockingIOError，由调用方留到下一次。
 def _begin_write(
     conn: sqlite3.Connection,
@@ -1073,15 +1080,17 @@ def _begin_write(
     wait_ms: int | None,
     *,
     observe_wait: bool = False,
+    deadline: float | None = None,
 ) -> None:
     asked = health_metrics.monotonic() if observe_wait else 0.0
+    begin = partial(begin_immediate, deadline=deadline) if isinstance(conn, sqlite3.Connection) else _begin_through_fence
     try:
         if wait_ms is None:
-            conn.execute("BEGIN IMMEDIATE")
+            begin(conn)
             return
         with sqlite_attempt_busy_timeout(conn, wait_ms):
             try:
-                conn.execute("BEGIN IMMEDIATE")
+                begin(conn)
             except sqlite3.OperationalError as exc:
                 if exc.sqlite_errorcode & 0xFF != sqlite3.SQLITE_BUSY:
                     raise
@@ -1138,18 +1147,40 @@ def transaction(
 
     durability = SQLiteCommitDurability.PRE_EFFECT if durable else SQLiteCommitDurability.POST_EFFECT
     if scope == "gateway":
+        with _gateway_transaction(db_path, durability, wait_ms) as (conn, after_commits):
+            yield conn
+        for callback in after_commits:
+            callback()
+        return
+
+    with sqlite_commit_durability(durability), _user_repo(root, writable=True).transaction() as conn:
+        _begin_write(conn, db_path, wait_ms)
+        yield conn
+
+
+# LLM: 所有人的消息、投递、收尾都写这一个库，飞书那个进程也写它。先在本进程里排队再借连接：排着的人不占连接，
+#   也不会有几十个线程同时去抢 SQLite 的锁。排队、借连接、拿写权共用同一份耐心；到点没排到的直接去问一次 SQLite，由它说忙不忙。
+# 函数用途: 网关库的一整笔写。给出连接和“提交以后才做的事”，后者由调用方在让出写权以后再做。
+@contextmanager
+def _gateway_transaction(
+    db_path: Path, durability: SQLiteCommitDurability, wait_ms: int | None,
+) -> Iterator[tuple[sqlite3.Connection, list[Callable[[], None]]]]:
+    db_key = str(db_path)
+    patience = _GATEWAY_SQLITE_TIMEOUT_SECONDS if wait_ms is None else max(0, wait_ms) / 1000
+    deadline = time.monotonic() + patience
+    with sqlite_writer_turn(db_path, patience):
         conn, _ = _checkout_gateway_connection(db_path, initialize=True)
         try:
             conn.execute(f"PRAGMA synchronous={durability.value}")
-            _begin_write(conn, db_path, wait_ms, observe_wait=True)
+            _begin_write(conn, db_path, wait_ms, observe_wait=True, deadline=deadline)
         except BaseException:
             _release_gateway_connection(db_key, conn)
             raise
         _LOCAL.conns[db_key] = conn
         _LOCAL.txn_depth[db_key] = 1
-        _LOCAL.after_commits[db_key] = []
+        after_commits = _LOCAL.after_commits[db_key] = []
         try:
-            yield conn
+            yield conn, after_commits
             refuse_undone(db_path)
         except BaseException:
             _LOCAL.txn_depth.pop(db_key, None)
@@ -1171,7 +1202,7 @@ def transaction(
         else:
             _LOCAL.txn_depth.pop(db_key, None)
             _LOCAL.conns.pop(db_key, None)
-            callbacks = _LOCAL.after_commits.pop(db_key, [])
+            _LOCAL.after_commits.pop(db_key, None)
             broken = False
             try:
                 if conn.in_transaction:
@@ -1189,13 +1220,6 @@ def transaction(
                     conn.close()
                 else:
                     _release_gateway_connection(db_key, conn)
-            for callback in callbacks:
-                callback()
-        return
-
-    with sqlite_commit_durability(durability), _user_repo(root, writable=True).transaction() as conn:
-        _begin_write(conn, db_path, wait_ms)
-        yield conn
 
 
 @contextmanager
@@ -1442,6 +1466,31 @@ def read_with_stat(
     if whole and tail_bytes is not None:
         body = body[max(0, size - tail_bytes):]
     return body, KeptStat(st_size=size, st_mtime_ns=int(row[1]), revision=rev)
+
+
+def read_within(
+    path: Path,
+    max_bytes: int,
+    *,
+    families: Mapping[str, KeptFileFamily] = FAMILIES,
+) -> tuple[bytes | None, KeptStat] | None:
+    """大小、版本和正文是同一眼看到的；正文超过 max_bytes 就不取，给 None。没有这条记录时整个是 None。"""
+    ref = _require_ref(path, families=families)
+    if _WRITABLE_PROCESS:
+        _ensure_family_active(ref.root, ref.family)
+    size = ref.family.size_sql()
+    with _borrow_read_connection(ref.root, ref.family.scope) as conn:
+        row = conn.execute(
+            f"SELECT {size}, mtime_ns, revision, CASE WHEN {size}<=? THEN body END FROM kept_files WHERE family=? AND key=?",
+            (int(max_bytes), ref.family.name, ref.key),
+        ).fetchone()
+    if row is None:
+        _note_observed_revision(path, 0)
+        return None
+    rev = int(row[2])
+    _note_observed_revision(path, rev)
+    return (None if row[3] is None else ref.family.plain(row[3])), KeptStat(
+        st_size=int(row[0]), st_mtime_ns=int(row[1]), revision=rev)
 
 
 def read_slice(

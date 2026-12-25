@@ -15,7 +15,14 @@ import time
 from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Hashable, Iterator
 from concurrent.futures import Future
-from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
+from contextlib import (
+    AbstractContextManager,
+    ExitStack,
+    closing,
+    contextmanager,
+    nullcontext,
+    suppress,
+)
 from contextvars import Context, ContextVar
 from dataclasses import dataclass, field
 from functools import partial
@@ -2087,6 +2094,39 @@ def _without_busy_wait(db):
         db.execute(f"PRAGMA busy_timeout={previous:d}").close()
 
 
+# LLM: 一个库同一时刻只有一个写者，跨进程也是。SQLite 不排队：几十个线程都直接去抢它的锁时，刚写完的马上又抢到，老等的人总赶不上。
+#   所以先用按库的这把写锁在进程里排好，每个进程只有排头的那一个去和别的进程抢。同一线程可以重入；没排到的由调用方决定怎么办。
+# 函数用途: 排进一个库的写者队伍，最多等 patience 秒（None 为一直等）；给出有没有排到，离开时让下一位上。
+@contextmanager
+def _writer_turn(state: _PathState, patience: float | None) -> Iterator[bool]:
+    label = str(state.path)
+    asked = health_metrics.monotonic()
+    token = mark_wait("sqlite.writer", "SQLITE", state.path, context_manager=True)
+    try:
+        acquired = state.writer.acquire(timeout=-1 if patience is None else patience)
+    finally:
+        restore_wait(token)
+    granted = health_metrics.monotonic()
+    if not acquired:
+        health_metrics.SQLITE_WRITER_GUARD_REFUSED.observe(granted - asked, label)
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        try:
+            ended = health_metrics.monotonic()
+        finally:
+            state.writer.release()
+        health_metrics.SQLITE_WRITER_GUARD_WAIT.observe(granted - asked, label)
+        health_metrics.SQLITE_WRITER_GUARD_HOLD.observe(ended - granted, label)
+
+
+# 函数用途: 不经这个池子写库的模块也排同一支队伍。
+def sqlite_writer_turn(path: Path, patience: float) -> AbstractContextManager[bool]:
+    return _writer_turn(_REGISTRY.state(_absolute(path)), patience)
+
+
 class PooledSqlite:
     """工厂须使用 check_same_thread=False 和 cached_statements=0，允许异线程复用与及时回收。"""
 
@@ -2131,26 +2171,10 @@ class PooledSqlite:
 
     @contextmanager
     def _writer_guard(self, state: _PathState):
-        label = str(self.path)
-        asked = health_metrics.monotonic()
-        token = mark_wait("sqlite.writer", "SQLITE", self.path, context_manager=True)
-        try:
-            acquired = state.writer.acquire(blocking=sqlite_checkout_may_wait())
-        finally:
-            restore_wait(token)
-        if not acquired:
-            health_metrics.SQLITE_WRITER_GUARD_REFUSED.observe(health_metrics.monotonic() - asked, label)
-            raise BlockingIOError(errno.EWOULDBLOCK, "SQLite pool writer is busy", label)
-        granted = health_metrics.monotonic()
-        try:
+        with _writer_turn(state, None if sqlite_checkout_may_wait() else 0) as acquired:
+            if not acquired:
+                raise BlockingIOError(errno.EWOULDBLOCK, "SQLite pool writer is busy", str(self.path))
             yield
-        finally:
-            try:
-                ended = health_metrics.monotonic()
-            finally:
-                state.writer.release()
-            health_metrics.SQLITE_WRITER_GUARD_WAIT.observe(granted - asked, label)
-            health_metrics.SQLITE_WRITER_GUARD_HOLD.observe(ended - granted, label)
 
     def _open_guard(self, state: _PathState):
         return nullcontext()

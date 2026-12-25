@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2212,
+  "count": 2213,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -12196,6 +12196,14 @@
       "description": "轮询未完成关闭的运行库连接时使用的起始位置。"
     },
     {
+      "name": "_WRITE_TURN_ROUND_MILLISECONDS",
+      "file": "agent_py_agent/agent/runtime_db/recovery_guard.py",
+      "value": 2,
+      "unit": "毫秒",
+      "category": "其它",
+      "description": "measured: 2026-12-24 24 核上两个进程 24 + 4 条线程抢着写、每笔占 1 毫秒：每轮 20 毫秒时最久等 751 毫秒，2 毫秒时最久 80 毫秒，用的 CPU 一样（1.5 核）"
+    },
+    {
       "name": "_ORPHAN_CREATED_AUTO_MIN_AGE_SECONDS",
       "file": "agent_py_agent/agent/runtime_db/repository.py",
       "value": 3600,
@@ -15574,10 +15582,10 @@
     {
       "name": "_GATEWAY_SQLITE_TIMEOUT_SECONDS",
       "file": "agent_py_agent/agent/user_space/kept_files.py",
-      "value": 3.0,
+      "value": 30.0,
       "unit": "秒",
       "category": "超时",
-      "description": "measured: 2026-12-23 网关库 SQLite 忙等待超时 3.0 秒，吸收本地网关 WAL 争用且不拖死车道"
+      "description": "measured: 2026-12-24 五十个新用户同时进来时，等满 3.0 秒就失败会丢 6 句话；改成和个人库一样的 30 秒，磁盘卡几秒也只是晚一点"
     },
     {
       "name": "_LISTING_DEFAULT_PAGE_ROWS",
