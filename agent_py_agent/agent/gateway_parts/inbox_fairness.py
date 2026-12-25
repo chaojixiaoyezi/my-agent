@@ -498,7 +498,8 @@ def _admit(paths, policy, request_id, owner, size, source):
 
 def _remove(paths, request_id: str, ticket: str | None = None) -> None:
     if kept_files.is_enabled(paths.root, scope="gateway"):
-        with kept_files.transaction(paths.root, scope="gateway", durable=False) as conn:
+        with kept_files.transaction(paths.root, scope="gateway", durable=False,
+                                    wait_ms=int(_ledger_return_wait(paths) * 1000)) as conn:
             conn.execute("DELETE FROM gateway_inbox_reservations WHERE request_id=?", (request_id,))
         return
     # 已领取或明确未受理的请求使用独立归还预算，成功删除后继续提交。
@@ -577,7 +578,12 @@ def track_gateway_inbox_requeue(paths: GatewayPaths, payload: dict) -> bool:
                 kstat = kept_files.stat_file(path)
             except FileNotFoundError:  # absent: kept inbox record missing when recording requeue
                 return False
-            with kept_files.transaction(paths.root, scope="gateway", durable=False) as conn:
+            from .io import _armed_request_deadline
+
+            wait = _ledger_return_wait(paths)
+            if (armed := _armed_request_deadline()) is not None:
+                wait = min(wait, max(0.0, armed.deadline - time.monotonic()))
+            with kept_files.transaction(paths.root, scope="gateway", durable=False, wait_ms=int(wait * 1000)) as conn:
                 conn.execute("DELETE FROM gateway_inbox_reservations WHERE request_id=?", (request_id,))
                 conn.execute(
                     "INSERT INTO gateway_inbox_reservations (request_id, owner_key, source, created_at, bytes) VALUES (?, ?, ?, ?, ?)",
