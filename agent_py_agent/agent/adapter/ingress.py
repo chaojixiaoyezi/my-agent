@@ -46,6 +46,7 @@ from .ingress_index import (
     ingress_due_at,
     ingress_lane,
     resolve_kept_ingress_root,
+    stop_lane_of,
 )
 
 if TYPE_CHECKING:
@@ -769,9 +770,11 @@ class GatewayIngressStore:
                 for row in rows:
                     if row.state not in _NON_DISPATCHABLE_STATES:
                         scope, priority = ingress_lane(row)
-                        if priority == urgent:
+                        # 按先后走：轮到普通消息时停止车道已经有人，说明有更早的停止还没交出去，这条先等着。
+                        if priority or stop_lane_of(scope) not in heads:
                             heads.setdefault(scope, row)
-                return sorted((item for item in heads.values() if ingress_due_at(item) <= now),
+                return sorted((item for scope, item in heads.items()
+                               if ingress_lane(item)[1] == urgent and ingress_due_at(item) <= now),
                               key=lambda item: (ingress_due_at(item), item.ingress_id))[:limit]
         kept_ctx = self._resolve_kept(create=False)
         if kept_ctx is not None:

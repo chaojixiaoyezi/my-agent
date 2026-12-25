@@ -33,6 +33,21 @@ def ingress_lane(record) -> tuple[str, bool]:
     return scope, urgent
 
 
+# 函数用途: 同一个会话的停止车道叫什么；普通车道的名字以 false 收尾，停止车道以 true 收尾。
+def stop_lane_of(scope: str) -> str:
+    return scope.removesuffix("false]") + "true]"
+
+
+# LLM: 停止和普通消息走两条车道，停止才不用排在一堆消息后面。但先发的停止要是还没交出去（网关刚重启、正在退避），
+#   后发的新问题就不能抢先：抢先了，那个停止到的时候会把新问题一起停掉。
+# 函数用途: 队头查询里多加的一条：同会话还有更早的停止没交出去时，普通消息先等着。
+def _after_earlier_stop(heads: str, lanes: str) -> str:
+    return (f"AND (h.urgent OR NOT EXISTS (SELECT 1 FROM {heads} s JOIN {lanes} sl ON sl.ingress_id = s.ingress_id "
+            f"JOIN {lanes} l ON l.ingress_id = h.ingress_id "
+            "WHERE s.scope = substr(h.scope, 1, length(h.scope) - length('false]')) || 'true]' "
+            "AND (sl.created_at, sl.ingress_id) < (l.created_at, l.ingress_id))) ")
+
+
 def ingress_due_at(record) -> float:
     return max(record.created_at, record.updated_at, record.next_attempt_at,
                record.claim_expires_at if record.claim_owner else 0.0)
@@ -303,8 +318,9 @@ class IngressIndex:
     def lane_heads(self, *, now: float, urgent: bool, limit: int) -> list[str]:
         with private_projection_connection(self.path, read_only=True) as db:
             return [row[0] for row in db.execute(
-                "SELECT ingress_id FROM ingress_lane_heads WHERE urgent = ? AND due_at <= ? "
-                "ORDER BY due_at, ingress_id LIMIT ?", (urgent, now, limit))]
+                "SELECT h.ingress_id FROM ingress_lane_heads h WHERE h.urgent = ? AND h.due_at <= ? "
+                + _after_earlier_stop("ingress_lane_heads", "ingress_lanes")
+                + "ORDER BY h.due_at, h.ingress_id LIMIT ?", (urgent, now, limit))]
 
     # LLM: 三个查询均使用部分索引，不能在 Python 中筛选全部完成历史。
     # 函数用途: 取至多一批活跃、到期或终态过期候选。
@@ -1003,7 +1019,8 @@ class KeptIngressIndex:
                 "SELECT h.ingress_id, k.body FROM gw_ingress_lane_heads h "
                 "JOIN kept_files k ON k.family = ? AND k.key = h.ingress_id || '.json' "
                 "WHERE h.urgent = ? AND h.due_at <= ? "
-                "ORDER BY h.due_at, h.ingress_id LIMIT ?",
+                + _after_earlier_stop("gw_ingress_lane_heads", "gw_ingress_lanes")
+                + "ORDER BY h.due_at, h.ingress_id LIMIT ?",
                 (_KEPT_INGRESS_RECORD_FAMILY, int(bool(urgent)), now, limit),
             ).fetchall()
             return [(str(r[0]), bytes(r[1])) for r in rows]
