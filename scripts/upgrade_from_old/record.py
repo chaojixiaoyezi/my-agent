@@ -269,8 +269,9 @@ def ending(lab, mode):
     actor = "main" if mode == "normal" else "ou_red"
     root = owner(lab.home, actor).home_dir
     store = ProcessSessionStore(process_session_store_root(root, root))
-    process = "exec /usr/bin/curl --max-time 115 -fsS " + lab.peer + "/audit-input"
-    lab.ask(actor, actor + "-collect", [("run_command", {"command": process, "run_in_background": True})])
+    tag = f"{actor}-collect-{mode}"
+    process = "exec /usr/bin/curl --max-time 150 -fsS " + lab.peer + "/audit-input?batch=" + tag
+    lab.ask(actor, tag, [("run_command", {"command": process, "run_in_background": True})])
     assert lab.collecting.wait(10)
     records, errors = store.list_records()
     running = [r for r in records if r["status"] == "running"]
