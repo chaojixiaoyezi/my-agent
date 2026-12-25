@@ -1564,11 +1564,11 @@ def test_input_reconcile_expired_after_settle_keeps_version_pending(
         def settle_then_expire(*args, **kwargs):
             nonlocal now
             result = actual_settle(*args, **kwargs)
-            now += 0.027
+            now += delivery._FIRST_RECEIPT_SECONDS + 0.002
             return result
 
         with monkeypatch.context() as scope:
-            # 仅在源处理后推进时间，批尾原子写和下一片确认使用各自新的截止点。
+            # 源处理完时连它自己的时间也用完了，批尾原子写和下一片确认使用各自新的截止点。
             scope.setattr(time, 'monotonic', lambda: now)
             with monkeypatch.context() as first_slice:
                 first_slice.setattr(delivery, '_reconcile_receipt_path', settle_then_expire)

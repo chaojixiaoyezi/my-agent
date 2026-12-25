@@ -1687,7 +1687,7 @@ class GatewayAdapterDeliveryWorker:
                 capacity = config.im_ingress_stage_workers
                 active = {False: {}, True: {}}
                 maintenance_at = 0.0
-                while True:
+                while True:  # measured: 每 poll_interval（1 秒）一趟是原来就有的；12-25 连续两趟库出错，第三趟就把积着的消息办完
                     # 后续阶段的提交或新入站可能发生在本轮查询期间，保留这些唤醒到下一轮。
                     self._wake.clear()
                     if self._stop.is_set():
