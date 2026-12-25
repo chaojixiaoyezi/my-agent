@@ -1,0 +1,279 @@
+"""个人运行库受损后，监控照常回原聊天，拿不准时只告诉本人原因。"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import sys
+from collections import Counter
+from contextlib import closing, contextmanager
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+
+from agent_py_agent.agent.capability.config import CapabilityConfig
+from agent_py_agent.agent.conversation import BackgroundMainAgentRuntime, BackgroundMainAgentScheduler
+from agent_py_agent.agent.conversation.channels import DeliveryContext
+from agent_py_agent.agent.conversation.control_commands import parse_conversation_control
+from agent_py_agent.agent.conversation.host_actor import actor_from_scope
+from agent_py_agent.agent.conversation.models import ConversationThread
+from agent_py_agent.agent.conversation.runtime import BackgroundRunRequest
+from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.agent.conversation.store_threads import _clear_cached_threads, _evict_binding_cache_for_path
+from agent_py_agent.agent.core import SimpleAgent
+from agent_py_agent.agent.gateway_parts.control_service import GatewayControlScope
+from agent_py_agent.agent.gateway_parts.schedule_control import execute_schedule_control
+from agent_py_agent.agent.io.sqlite_pool import open_budgeted_sqlite
+from agent_py_agent.agent.io.sqlite_probe import _require_no_local_database_handles
+from agent_py_agent.agent.io.sqlite_scope import sqlite_connection_scope
+from agent_py_agent.agent.runtime_db.recovery_guard import retire_idle_runtime_connections, sqlite_wakeup
+from agent_py_agent.agent.scheduler.execution import validate_delivery_origin
+from agent_py_agent.agent.scheduler.tool import ScheduleTool
+from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.agent.user_space.identity_store import ProviderIdentityRecord
+from agent_py_agent.agent.user_space.owner_resolver import owner_identity_from_owner_id
+from agent_py_agent.tests.support.home_records import seed_provider_identity
+from agent_py_agent.tests.test_group_authorization import grant_synthetic_group_monitor_capability
+from agent_py_agent.tests.test_scheduler_runtime import _Backend, _RetryDelivery
+
+KEPT_VIEW = False  # 要破坏的就是库，不能让文件视图替测试打开它。
+
+
+# 函数用途: 同一台隔离网关上的不同用户，只有模型和外发用替身。
+def _start(tmp_path, kind):
+    subject = {'user': 'ou_home', 'group': 'oc_group', 'witness': 'ou_witness', 'main': 'main'}[kind]
+    config = AgentConfig(my_agent_home=str(tmp_path / 'home'), enable_tools=False, enable_plugins=False,
+        orphan_supervision_interval_seconds=0, my_agent_owner_provider='local' if kind == 'main' else 'feishu',
+        my_agent_owner_kind='user' if kind == 'witness' else kind, my_agent_owner_id=subject)
+    agent = SimpleAgent(config, tmp_path)
+    agent._capability_config_runtime_snapshot = SimpleNamespace(config=CapabilityConfig(im_scheduled_tasks_background=True))
+    agent.backend = _Backend()
+    channels = agent.delivery_service = _RetryDelivery()
+    channels.status = 'sent'
+    store, home = agent.conversation_store, agent.home_paths
+    runtime = BackgroundMainAgentRuntime(agent=agent, store=store, channels=channels)
+    scheduler = BackgroundMainAgentScheduler({'runtime': runtime, 'store': store, 'scheduler_service': agent.scheduler_service})
+    return SimpleNamespace(agent=agent, repo=agent.scheduler_repository, store=store, home=home,
+        db=home.owner_home_dir / 'runtime.db', scheduler=scheduler, sent=channels.attempts)
+
+
+# 函数用途: 让截断切到真实格式的会话页，旧会话不能被拿来顶替监控来源。
+def _old_threads(case):
+    thread = ConversationThread(thread_id='old', canonical_user_id=case.home.owner_id, owner_id=case.home.owner_id,
+        owner_home=str(case.home.owner_home_dir), created_at=100, updated_at=101)
+    path = case.store.storage.thread_path
+    kept_files.active_ref(path(thread.thread_id))
+    payload = thread.to_dict()
+    with kept_files.transaction(case.home.owner_home_dir, scope='user'):
+        for i in range(2048):
+            tid = f'thread-old-{i}'
+            kept_files.write(path(tid), json.dumps({**payload, 'thread_id': tid}).encode())
+
+
+# 函数用途: 登记合成身份，走普通第一句话的建档入口。
+def _chat(case, kind):
+    subject = case.home.owner_id.split('/')[-1]
+    if kind != 'main':
+        seed_provider_identity(case.home, ProviderIdentityRecord(provider='feishu', provider_subject_id=subject,
+            owner_kind=case.home.owner_kind, owner_id=subject))
+    actor = 'ou_creator' if kind == 'group' else subject
+    identity = {'channel': 'chat' if kind == 'main' else 'feishu', 'channel_user_id': actor,
+        'channel_conversation_id': {'main': 'default', 'group': subject, 'user': 'oc_private', 'witness': 'oc_other'}[kind]}
+    thread = case.store.threads.get_or_create({**identity, 'canonical_user_id': actor,
+        'owner_id': case.home.owner_id, 'owner_home': str(case.home.owner_home_dir)})
+    return thread, identity
+
+
+# 函数用途: 通过正式工具创建向来源会话报告的监控。
+def _monitor(case, thread, identity):
+    agent = case.agent
+    actor = actor_from_scope(agent, SimpleNamespace(**identity), thread.thread_id, 'create')
+    agent._current_run_params = SimpleNamespace(request_id='create', task_id='', host_channel_actor=actor,
+        task_attributes={'conversation_thread_id': thread.thread_id})
+    if case.home.owner_kind == 'group':
+        grant_synthetic_group_monitor_capability(agent, actor, members={actor.actor_id})
+    created = ScheduleTool(agent).execute({'action': 'create', 'name': '水位提醒', 'prompt': '检查水位',
+        'description': '每十分钟向本聊天报告水位', 'schedule_kind': 'every', 'every_seconds': 600,
+        'delivery': {'mode': 'origin'}, 'execution': {'mode': 'followup'}})
+    assert created.ok, created.output
+    return case.repo.get_job(json.loads(created.output)['job']['job_id'])
+
+
+# 函数用途: 所有数据库连接都关好以后，离线破坏这一户的一行、半个文件或会话所在表的根页。
+def _damage(case, damage, source):
+    path = case.store.storage.bindings_path
+    assert kept_files.resolve_kept_path(path).family.name == 'user_ws_conv_channel_bindings'
+    if damage == 'bad':
+        kept_files.write(path, b'{')
+    if damage in ('missing', 'both'):
+        kept_files.remove(path)
+    if damage == 'both':
+        kept_files.remove(case.store.storage.thread_path(source.thread_id))
+    kept_files.close_connections(case.home.owner_home_dir, scope='user')
+    _clear_cached_threads()
+    _evict_binding_cache_for_path(str(path))
+    assert retire_idle_runtime_connections(case.db)
+    with closing(open_budgeted_sqlite(case.db)) as db:
+        assert db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0] == 0
+        size = db.execute('PRAGMA page_size').fetchone()[0]
+        root = db.execute("SELECT rootpage FROM sqlite_master WHERE type='table' AND name='kept_files'").fetchone()[0]
+    _require_no_local_database_handles(case.db)
+    if damage == 'half':
+        os.truncate(case.db, case.db.stat().st_size // 2)
+    if damage == 'root':
+        with case.db.open('r+b') as stream:
+            stream.seek(size * (root - 1))
+            stream.write(bytes(size))
+
+
+# 函数用途: 同一到期点再扫一遍，检查外发、历史和旁观者三处都没有重投。
+@pytest.mark.parametrize('kind', ['user', 'group'])
+@pytest.mark.parametrize('damage', ['bad', 'missing', 'half', 'root', 'both'])
+def test_next_round_reaches_only_the_original_chat_once(tmp_path, kind, damage):
+    witness = _start(tmp_path, 'witness')
+    other, _ = _chat(witness, 'witness')
+    original = _start(tmp_path, kind)
+    _old_threads(original)
+    thread, identity = _chat(original, kind)
+    job = _monitor(original, thread, identity)
+    original.scheduler.tick(now=job['next_run_at'])
+    [(first, _, _)] = original.sent
+    assert first.target == ('oc_group' if kind == 'group' else 'ou_home')
+    due = original.repo.get_job(job['job_id'])['next_run_at']
+    _damage(original, damage, thread)
+    case = _start(tmp_path, kind)
+    case.scheduler.tick(now=due)
+    case.scheduler.tick(now=due)
+    witness.scheduler.tick(now=due)
+    assert not witness.sent and not witness.store.messages.recent(other.thread_id)
+    history, errors = case.repo.history(job_id=job['job_id'])
+    assert not errors
+    assert len(case.sent) == 1, [(r['status'], r['error_code'], r['delivery_status']) for r in history]
+    [(sent, envelope, _)] = case.sent
+    assert (sent.channel, sent.target) == (first.channel, first.target)
+    assert '已按计划完成' in envelope.content and len(case.agent.backend.prompts) == 1
+    assert len(history) == 2 and all(row['delivery_status'] == 'sent' for row in history)
+    assert case.store.threads.resolve(**identity).thread_id == sent.thread_id
+    if damage in ('half', 'root'):
+        assert list(case.db.parent.glob('runtime.db.damaged-*'))
+    if damage in ('both', 'root'):
+        assert sent.thread_id != first.thread_id
+    if damage in ('bad', 'missing'):
+        assert sent.thread_id == first.thread_id
+
+
+# 函数用途: 只数当前线程实际调用的文件和数据库操作。
+@contextmanager
+def _looks():
+    counts = Counter()
+    prior = sys.getprofile()
+
+    # 函数用途: 记录文件访问和 SQLite 语句，不替换读写函数。
+    def count(frame, event, func):
+        if event != 'c_call':
+            return
+        if func in (os.stat, os.lstat, os.fstat, os.open, open, os.listdir, os.scandir, os.readlink):
+            counts['files'] += 1
+        elif func.__name__ in ('execute', 'executemany', 'executescript') and isinstance(
+                func.__self__, (sqlite3.Connection, sqlite3.Cursor)):
+            counts['sql'] += 1
+
+    sys.setprofile(count)
+    try:
+        yield counts
+    finally:
+        sys.setprofile(prior)
+
+
+# 函数用途: 用基线上的固定读写次数卡住正常提问和发送前核验。
+@pytest.mark.parametrize('kind', ['user', 'group', 'main'])
+def test_healthy_access(tmp_path, kind):
+    case = _start(tmp_path, kind)
+    _old_threads(case)
+    thread, identity = _chat(case, kind)
+    with sqlite_connection_scope(True), sqlite_wakeup():
+        assert case.store.threads.resolve(**identity) == thread
+        with _looks() as reads:
+            assert case.store.threads.resolve(**identity) == thread
+        assert reads == Counter(files=0, sql=4)
+    if kind == 'main':
+        return
+    job = _monitor(case, thread, identity)
+    case.agent.scheduler_service.enqueue_ready_runs(now=job['next_run_at'])
+    signal, = case.store.wakes.pending()
+    request = BackgroundRunRequest(thread_id=signal.thread_id, task_id=signal.root_task_id, reason=signal.reason)
+    context = DeliveryContext(thread_id=thread.thread_id, channel='feishu', target='oc_group' if kind == 'group' else 'ou_home')
+    with sqlite_connection_scope(True), sqlite_wakeup():
+        assert validate_delivery_origin(case.agent, request, context)
+        with _looks() as sends:
+            assert validate_delivery_origin(case.agent, request, context)
+        assert sends == Counter(files=14, sql=10)
+    assert not validate_delivery_origin(case.agent, request, replace(context, target='ou_witness'))
+
+
+# 函数用途: 只用本人的已发表会话，按每条绑定的活跃时间胜出，坏行和别的工作区都不参与。
+@pytest.mark.parametrize('kind', ['main', 'user', 'group'])
+@pytest.mark.parametrize('damage', ['bad', 'missing'])
+def test_rebuild_whole_workspace_once(tmp_path, kind, damage):
+    case = _start(tmp_path, kind)
+    origin, identity = _chat(case, kind)
+    _old_threads(case)
+    other_id = {**identity, 'channel_conversation_id': 'different'}
+    other = case.store.threads.get_or_create({**other_id, 'canonical_user_id': origin.canonical_user_id,
+        'owner_id': origin.owner_id, 'owner_home': origin.owner_home})
+    store = case.store
+    fresh = ConversationStore(store.storage.root.parents[1] / 'separate' / 'conversations')
+    separate = fresh.threads.get_or_create({**identity, 'canonical_user_id': origin.canonical_user_id,
+        'owner_id': origin.owner_id, 'owner_home': origin.owner_home, 'now': origin.updated_at + 10})
+    for name, changes in (
+        ('older', {}), ('wrong-home', {'owner_home': 'elsewhere'}),
+        ('wrong-id', {'owner_id': 'providers/feishu/users/ou_witness'}),
+        ('unpublished', {'metadata': {'predecessor_thread_id': origin.thread_id}}),
+    ):
+        stamp = origin.updated_at + (-5 if name == 'older' else 5)
+        binding = replace(origin.channel_bindings[0], thread_id=name, last_active_at=stamp)
+        store.threads.write(replace(origin, thread_id=name, channel_bindings=(binding,),
+            updated_at=origin.updated_at + 20, **changes))
+    kept_files.write(store.storage.thread_path('broken'), b'{')
+    _damage(case, damage, origin)
+    reopened = _start(tmp_path, kind)
+    threads = reopened.store.threads
+    current, error = threads.resolve_report(**identity)
+    assert not error and current == origin
+    path = store.storage.bindings_path
+    assert set(json.loads(kept_files.read(path)).values()) == {origin.thread_id, other.thread_id}
+    revision = kept_files.stat(path).revision
+    assert threads.resolve(**other_id) == other
+    assert fresh.threads.resolve(**identity) == separate
+    assert threads.resolve(**{**identity, 'channel_user_id': 'stranger'}) is None
+    assert kept_files.stat(path).revision == revision
+
+
+# 函数用途: 第一轮前连来源也丢了，只向本人另一个已核实的私聊提醒一次，不能把结果改投过去。
+def test_unproven_origin_tells_owner_once_and_shows_reason(tmp_path):
+    original = _start(tmp_path, 'user')
+    _old_threads(original)
+    thread, identity = _chat(original, 'user')
+    job = _monitor(original, thread, identity)
+    kept_files.remove(original.store.storage.thread_path(job['thread_id']))
+    _damage(original, 'both', thread)
+    case = _start(tmp_path, 'user')
+    owner_chat = {**identity, 'channel_conversation_id': 'oc_verified'}
+    owner = case.store.threads.get_or_create({**owner_chat, 'canonical_user_id': thread.canonical_user_id,
+        'owner_id': thread.owner_id, 'owner_home': thread.owner_home})
+    for _ in range(2):
+        due = case.repo.get_job(job['job_id'])['next_run_at']
+        case.scheduler.tick(now=due)
+        case.scheduler.tick(now=due + 1)
+    assert not case.agent.backend.prompts
+    [(context, envelope, _)] = case.sent
+    assert (context.target, context.thread_id) == ('ou_home', owner.thread_id)
+    assert envelope.content.count('。') == 1 and '水位提醒' in envelope.content
+    assert '原聊天' in envelope.content and '请' in envelope.content and '已按计划完成' not in envelope.content
+    scope = GatewayControlScope('ou_home', 'feishu', 'oc_verified', metadata={'channel_chat_type': 'p2p'},
+        resolved_owner=owner_identity_from_owner_id(owner.owner_id))
+    for text in ('/schedule', '/schedule get ' + job['alias']):
+        result = execute_schedule_control(case.agent, parse_conversation_control(text), scope)
+        assert result.ok and '原聊天' in result.message
