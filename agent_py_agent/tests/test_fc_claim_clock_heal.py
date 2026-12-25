@@ -521,3 +521,18 @@ def test_busy_writer_and_deferred_recovery_do_not_replace_file(tmp_path, kind, m
     assert failure.value is deferred
     assert (path.stat().st_ino, path.read_bytes()) == before
     assert not list(path.parent.glob(path.name + ".damaged-*"))
+
+
+# 函数用途: 已经盘点完一户，写结果才遇到坏页，不能把同一户再执行一次。
+def test_late_control_damage_publishes_completed_visit_once(tmp_path, discovery, caplog):
+    main = tmp_path / "owners" / "local" / "main"
+    main.mkdir(parents=True, mode=0o700)
+    path = _seed(tmp_path, "control")
+    before = _break(path, "index", "sqlite_autoindex_results_1")
+    with patch.object(activation, "_activate", autospec=True, side_effect=activation._activate) as visits:
+        activation.Activation(tmp_path).tick()
+    assert [call.args[0] for call in visits.call_args_list] == [main]
+    with control.snapshot(tmp_path) as db:
+        assert db.execute("SELECT owner FROM results").fetchall() == [(OWNERS[0],)]
+        assert control.read(db, "progress")["main_checked"]
+    _check_kept(path, "index", before, caplog, "STORAGE_CONTROL_DAMAGED")
