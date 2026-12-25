@@ -1,12 +1,10 @@
-"""正常停写副本：只建合成定义/预约和读回执，不认领或执行轮次。"""
+"""退回 1208：带“每轮最长时间”的监控先列出来，要求了才去掉时限；不认领、不执行任何轮次。"""
 from __future__ import annotations
 
 import json
 import os
-import sqlite3
 import subprocess
 import sys
-from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -14,7 +12,6 @@ import pytest
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest, SchedulerRepository
 
-OLD = '155d6e71a514093a82a6c9c988487b53176a606f'
 SCHEDULE = {'kind': 'every', 'every_seconds': 60, 'anchor_at': 1000.0, 'timezone': 'UTC'}
 
 
@@ -42,80 +39,85 @@ def records(tmp_path, *, timed):
     return home, scheduler, ordinary['job_id']
 
 
-def offline(home, *, apply=False):
+def offline(home, *options):
     command = [sys.executable, '-B', '-m', 'agent_py_agent.cli.prepare_runtime_db_rollback',
-               '--owner-home', str(home), '--skip-gateway']
-    if apply:
-        command.append('--apply')
+               '--owner-home', str(home), '--skip-gateway', *options]
     proc = subprocess.run(command, text=True, capture_output=True)
     assert proc.stdout.strip(), proc.stderr
     return proc.returncode, json.loads(proc.stdout)
 
 
-@pytest.mark.parametrize('apply', [False, True], ids=['preview', 'apply'])
-def test_nonzero_limits_are_listed_without_changing_definitions_or_reserved_runs(tmp_path, apply):
-    home, scheduler, plain_id = records(tmp_path, timed=True)
-    before = scheduler.store_path.read_bytes()
-    state = json.loads(before)
-    db = home / 'runtime.db'
-    def runtime_rows():
-        with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True)) as connection:
-            return list(connection.iterdump())
-
-    db_before = runtime_rows()
-    code, receipt = offline(home, apply=apply)
-    assert (code, receipt['state'], receipt['error_code'], receipt['effect_outcome']) == (
-        2, 'refused', 'SCHEDULER_RUN_LIMIT_UNSUPPORTED', 'not_started')
-    limits = receipt['scheduler_run_limits']
-    assert limits['job_count'] == 2 and limits['definition_count'] == 2
-    assert {(j['name'], j['job_id']) for j in limits['jobs']} == {
-        (j['name'], j['job_id']) for j in state['jobs'].values() if j['job_id'] != plain_id}
-    assert {j['name']: j['rule_ids'] for j in limits['jobs']} == {'作业时限': [], '双规则': ['first']}
-    frozen = {r['run_id'] for r in state['runs'].values() if r.get('run_timeout_seconds')}
-    assert limits['frozen_run_count'] == len(frozen) == 2
-    assert {r['run_id'] for r in limits['runs']} == frozen
-    assert '1208' in receipt['next_action'] and '保留' in receipt['next_action']
-    assert scheduler.store_path.read_bytes() == before and runtime_rows() == db_before
-    jobs, errors = scheduler.list_jobs()
-    assert not errors
-    assert {(j['job_id'], j['status'], j['next_run_at']) for j in jobs} == {
-        (j['job_id'], j['status'], j['next_run_at']) for j in state['jobs'].values()}
-
-
-@pytest.mark.parametrize('apply', [False, True], ids=['preview', 'apply'])
-def test_plain_job_keeps_existing_behavior_and_can_still_be_read(tmp_path, apply):
-    home, scheduler, job_id = records(tmp_path, timed=False)
-    before = scheduler.store_path.read_bytes()
-    code, receipt = offline(home, apply=apply)
-    assert code == 0 and receipt['state'] in {'ready', 'preview'}
-    assert 'scheduler_run_limits' not in receipt and scheduler.store_path.read_bytes() == before
-    assert scheduler.get_job(job_id)['name'] == '无时限'
-
-
-def test_pinned_1208_rejects_original_limited_definitions_and_reads_plain_job(tmp_path):
-    value = os.environ.get('MY_AGENT_ROLLBACK_SRC')
-    if not value or not Path(value).is_dir():
-        pytest.skip('set MY_AGENT_ROLLBACK_SRC to the clean 1208 checkout')
-    old = Path(value).resolve(strict=True)
-    assert subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=old, text=True).strip() == OLD
-    assert not subprocess.check_output(['git', '--no-optional-locks', 'status', '--porcelain', '--', 'agent_py_agent'], cwd=old)
-    _, scheduler, plain_id = records(tmp_path, timed=True)
-    before = scheduler.store_path.read_bytes()
+def read_by_1208(store: bytes) -> dict:
+    """1208 自己的解析器怎么看这份账本：名字对应（错误，编号、状态、下次时间）。"""
+    old = os.environ.get('MY_AGENT_RELEASE_1208_EXPORT', '').strip()
+    if not old:
+        pytest.fail('需要环境变量 MY_AGENT_RELEASE_1208_EXPORT 指向 1208 的源码目录')
     script = """import json, sys
 from pathlib import Path
 from agent_py_agent.agent.scheduler import repository
-assert Path(repository.__file__).resolve().is_relative_to(Path.cwd())
-s = json.load(sys.stdin)
+assert Path(repository.__file__).resolve().is_relative_to(Path.cwd().resolve())
+store = json.load(sys.stdin)
 rows = {}
-for raw in s['jobs'].values():
-    j, error = repository.parse_scheduler_job(raw, s['owner'])
-    rows[raw['name']] = [error, None if j is None else [j['job_id'], j['status'], j['next_run_at']]]
+for raw in store['jobs'].values():
+    job, error = repository.parse_scheduler_job(raw, store['owner'])
+    rows[raw['name']] = [error, None if job is None else [job['job_id'], job['status'], job['next_run_at']]]
 print(json.dumps(rows))
 """
-    result = subprocess.run([sys.executable, '-B', '-c', script], cwd=old, input=before.decode(),
-                            env={**os.environ, 'PYTHONPATH': str(old)}, capture_output=True, text=True, check=True)
-    rows = json.loads(result.stdout)
-    assert rows['作业时限'] == rows['双规则'] == ['SCHEDULER_JOB_INVALID', None]
-    plain = scheduler.get_job(plain_id)
-    assert rows['无时限'] == ['', [plain_id, plain['status'], plain['next_run_at']]]
+    proc = subprocess.run([sys.executable, '-B', '-c', script], cwd=old, input=store.decode(),
+                          env={**os.environ, 'PYTHONPATH': str(old)}, capture_output=True, text=True, check=True)
+    return json.loads(proc.stdout)
+
+
+@pytest.mark.parametrize('options', [(), ('--apply',)], ids=['preview', 'apply'])
+def test_monitors_with_a_run_limit_are_listed_and_nothing_is_changed(tmp_path, options):
+    home, scheduler, _plain = records(tmp_path, timed=True)
+    before = scheduler.store_path.read_bytes()
+    code, receipt = offline(home, *options)
+    assert (code, receipt['state'], receipt['error_code'], receipt['effect_outcome']) == (
+        2, 'refused', 'SCHEDULER_RUN_LIMIT_UNSUPPORTED', 'not_started')
+    assert '--drop-run-limits' in receipt['next_action']
+    assert {row['name']: (row['whole_monitor'], row['rule_ids']) for row in receipt['monitors_with_run_limit']} == {
+        '作业时限': (True, []), '双规则': (False, ['first'])}
     assert scheduler.store_path.read_bytes() == before
+
+
+# 去掉时限以后，1208 认得每一条监控，编号、状态、下次时间都没变；不去掉时它把这两条整条停用。
+def test_dropping_the_limits_lets_1208_run_every_monitor(tmp_path):
+    home, scheduler, _plain = records(tmp_path, timed=True)
+    before = scheduler.store_path.read_bytes()
+    refused = read_by_1208(before)
+    assert refused['作业时限'] == refused['双规则'] == ['SCHEDULER_JOB_INVALID', None] and refused['无时限'][0] == ''
+    code, preview = offline(home, '--drop-run-limits')
+    assert (code, preview['state'], len(preview['monitors_with_run_limit'])) == (0, 'preview', 2)
+    assert scheduler.store_path.read_bytes() == before
+    code, receipt = offline(home, '--drop-run-limits', '--apply')
+    assert (code, receipt['state'], receipt['effect_outcome']) == (0, 'ready', 'committed')
+    assert receipt['monitors_with_run_limit'] == preview['monitors_with_run_limit']
+    old, new = json.loads(before), json.loads(scheduler.store_path.read_bytes())
+    assert read_by_1208(scheduler.store_path.read_bytes()) == {
+        job['name']: ['', [job['job_id'], job['status'], job['next_run_at']]] for job in old['jobs'].values()}
+    for job in old['jobs'].values():
+        for holder in (job, *(job.get('rules') or ())):
+            (holder.get('policy') or {}).pop('run_timeout_seconds', None)
+    assert new == old
+    code, again = offline(home, '--apply')
+    assert (code, again['state']) == (0, 'ready') and 'monitors_with_run_limit' not in again
+
+
+@pytest.mark.parametrize('options', [(), ('--apply',)], ids=['preview', 'apply'])
+def test_plain_job_keeps_existing_behavior_and_can_still_be_read(tmp_path, options):
+    home, scheduler, job_id = records(tmp_path, timed=False)
+    before = scheduler.store_path.read_bytes()
+    code, receipt = offline(home, *options)
+    assert code == 0 and receipt['state'] in {'ready', 'preview'}
+    assert 'monitors_with_run_limit' not in receipt and scheduler.store_path.read_bytes() == before
+    assert scheduler.get_job(job_id)['name'] == '无时限'
+
+
+# 一份两个版本都读不了的监控账本，不能拦住这个人的对话、文件退回去；回执里要说。
+def test_a_broken_monitor_store_does_not_block_the_way_back(tmp_path):
+    home, scheduler, _plain = records(tmp_path, timed=False)
+    scheduler.store_path.write_bytes(b'{"jobs": ')
+    code, receipt = offline(home, '--apply')
+    assert (code, receipt['state'], receipt['scheduler_store_unreadable']) == (0, 'ready', 'JSONDecodeError')
+    assert scheduler.store_path.read_bytes() == b'{"jobs": '

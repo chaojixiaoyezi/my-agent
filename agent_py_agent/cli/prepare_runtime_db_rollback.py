@@ -16,7 +16,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from ..agent.common.json_io import locked_json_path
-from ..agent.common.nofollow_fs import list_names_beneath, read_bytes_beneath
+from ..agent.common.nofollow_fs import (
+    list_names_beneath,
+    read_bytes_beneath,
+    write_text_atomic_beneath,
+)
 from ..agent.conversation import store_io
 from ..agent.gateway_parts import runtime_file_retention
 from ..agent.gateway_parts.paths import _canonical_gateway_root, gateway_paths_from_root
@@ -90,6 +94,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--apply",
         action="store_true",
         help="分批还原外置结果并恢复 schema_generation，再切回 Gateway 的 DELETE 日志并展开任务调用包（默认仅只读预览）",
+    )
+    parser.add_argument(
+        "--drop-run-limits",
+        action="store_true",
+        help="去掉监控的“每轮最长时间”（旧版不认识，带着它的监控会被整条停用）；监控照常按时跑，清单写在回执里",
     )
     parser.add_argument(
         "--max-pages",
@@ -660,48 +669,52 @@ _ROLLBACK_SEGMENT_HANDLERS = {
 }
 
 
-def _scheduler_run_limits(owner_home: Path) -> dict:
-    """仅盘点停写副本的规范调度账本；不修改作业定义、预约或原时限。"""
-    from ..agent.scheduler.repository import SchedulerRepository, validate_scheduler_store
+_SCHEDULER_STORE = ("data", "scheduler", "store.json")
 
-    raw = read_bytes_beneath(owner_home, ("data", "scheduler", "store.json"))
+
+# LLM: 旧版的监控解析器不认识“每轮最长跑多久”，策略里带着它的监控在旧版里整条停用；已排好的轮次多出来的字段旧版不看，不用动。
+# 函数用途: 逐个给出一条监控里带每轮时限的策略；前面是规则号，整条监控自己的策略规则号为空。
+def _limited_policies(job: object) -> list[tuple[str, dict]]:
+    if not isinstance(job, dict):
+        return []
+    rules = job.get("rules")
+    holders = [("", job), *((str(rule.get("id")), rule) for rule in (rules if isinstance(rules, list) else ())
+                            if isinstance(rule, dict))]
+    return [(rule_id, holder["policy"]) for rule_id, holder in holders
+            if isinstance(holder.get("policy"), dict) and holder["policy"].get("run_timeout_seconds")]
+
+
+# 函数用途: 读停写副本的监控账本；没有账本、或账本本来就坏得两个版本都读不了时，返回空和原因，不拦别的数据退回。
+def _scheduler_store(owner_home: Path) -> tuple[dict, str]:
+    raw = read_bytes_beneath(owner_home, _SCHEDULER_STORE)
     if raw is None:
-        return {}
-    payload = json.loads(raw)
-    owner = payload["owner"]
-    reader = SchedulerRepository(owner_home / "data" / "scheduler", owner_provider=owner["provider"],
-                                 owner_kind=owner["kind"], owner_id=owner["id"], initialize_storage=False)
-    store = validate_scheduler_store(payload, None, reader.owner)
-    def limited(entry):
-        return isinstance(entry, dict) and isinstance(policy := entry.get("policy"), dict) and bool(policy.get("run_timeout_seconds"))
+        return {}, ""
+    try:
+        store = json.loads(raw)
+    except ValueError as error:  # keep: 坏账本在新旧两版里一样读不了，写进回执让人知道，其余数据照常退回
+        return {}, type(error).__name__
+    jobs = store.get("jobs") if isinstance(store, dict) else None
+    return (store, "") if isinstance(jobs, dict) else ({}, "jobs")
 
-    frozen, affected, errors = [], [], []
-    for row in store["runs"].values():
-        if isinstance(row, dict) and (row.get("run_timeout_seconds") or row.get("run_deadline_at")):
-            run, error = reader._parse_run(row)
-            if error:
-                errors.append(error)
-            else:
-                frozen.append({key: run[key] for key in ("run_id", "job_id", "status")})
-    reserved = {run["job_id"] for run in frozen}
-    definitions = 0
-    for job_id, row in store["jobs"].items():
-        rules = row.get("rules") if isinstance(row, dict) else None
-        selected = [r for r in rules if limited(r)] if isinstance(rules, list) else []
-        own = limited(row)
-        if own or selected or job_id in reserved:
-            job, error = reader._parse_job(row)
-            if error:
-                errors.append(error)
-            else:
-                affected.append({"job_id": job["job_id"], "name": job["name"], "has_job_limit": own,
-                                 "rule_ids": [r["id"] for r in selected]})
-                definitions += int(own) + len(selected)
-    if not (affected or frozen or errors):
-        return {}
-    return {"job_count": len(affected), "definition_count": definitions, "jobs": affected,
-            "frozen_run_count": len(frozen), "runs": frozen, "unreadable_count": len(errors),
-            "read_errors": sorted(set(errors))}
+
+# 函数用途: 列出带每轮时限的监控，连同是哪几条规则，给执行退版的人看。
+def _monitors_with_a_run_limit(store: dict) -> list[dict]:
+    found = []
+    for job_id, job in store.get("jobs", {}).items():
+        if limited := _limited_policies(job):
+            found.append({"job_id": job_id, "name": job.get("name"),
+                          "whole_monitor": any(not rule_id for rule_id, _policy in limited),
+                          "rule_ids": [rule_id for rule_id, _policy in limited if rule_id]})
+    return found
+
+
+# LLM: 放在最后做：前面哪一步没过，账本原样不动；做到一半被杀，再来一次仍列得出同一份清单。
+# 函数用途: 从停写副本的监控账本里去掉每轮时限并写回，其余字段一个不动；监控照常按时跑，只是每轮不再限时。
+def _drop_run_limits(owner_home: Path, store: dict) -> None:
+    for job in store["jobs"].values():
+        for _rule_id, policy in _limited_policies(job):
+            del policy["run_timeout_seconds"]
+    write_text_atomic_beneath(owner_home, _SCHEDULER_STORE, json.dumps(store, ensure_ascii=False))
 
 
 def _prepare_rollback(args, budget) -> dict:
@@ -734,20 +747,13 @@ def _prepare_rollback(args, budget) -> dict:
                           f"Gateway 副本目录校验失败（{type(exc).__name__}）。请核对已停写副本的真实目录和权限。")
         gateway["root"] = str(gateway_root)
 
-    from ..agent.scheduler.repository import SchedulerStateError
-
-    try:
-        limits = _scheduler_run_limits(owner_home)
-    except (OSError, ValueError, KeyError, TypeError, SchedulerStateError) as exc:
-        reason = exc.error_code if isinstance(exc, SchedulerStateError) else type(exc).__name__
-        receipt = refuse("SCHEDULER_LIMIT_INVENTORY_UNREADABLE", f"监控时限无法盘点（{reason}）。保留副本，不切换。")
-        return {**receipt, "scheduler_run_limits": {"unreadable_store_count": 1, "read_errors": [reason]}}
-    if limits:
-        incomplete = limits["unreadable_count"] > 0
-        receipt = refuse("SCHEDULER_LIMIT_INVENTORY_UNREADABLE" if incomplete else "SCHEDULER_RUN_LIMIT_UNSUPPORTED",
-                         "监控记录未能逐项确认；保留原账本，不切换。" if incomplete else
-                         "1208 不能执行这些监控的每轮时限。原定义与已排轮次已保留；继续使用支持时限的版本。")
-        return {**receipt, "scheduler_run_limits": limits}
+    store, store_problem = _scheduler_store(owner_home)
+    limited = _monitors_with_a_run_limit(store)
+    if limited and not args.drop_run_limits:
+        return {**refuse("SCHEDULER_RUN_LIMIT_UNSUPPORTED",
+                         "这些监控设了每轮最长时间，旧版不认识，会把它们整条停用。加上 --drop-run-limits 再执行："
+                         "去掉时限，监控照常按时跑，只是每轮不再限时。"),
+                "monitors_with_run_limit": limited}
 
     apply = args.apply
     allowed_states = {"ready"} if apply else {"ready", "preview"}
@@ -817,6 +823,15 @@ def _prepare_rollback(args, budget) -> dict:
         # 前面有一步没过就不写：这次不退，内容留在库里才是现行版本认的地方。
         if any(count_gateway(gateway_root)):
             export_gateway(gateway_root)
+    if store_problem:
+        receipt["scheduler_store_unreadable"] = store_problem
+    if limited and receipt["state"] in allowed_states:
+        if apply:
+            _drop_run_limits(owner_home, store)
+            receipt["effect_outcome"] = "committed"
+        else:
+            receipt["state"] = "preview"
+        receipt["monitors_with_run_limit"] = limited
     if args.skip_gateway and receipt["state"] in allowed_states:
         receipt["next_action"] += " 本次已明确跳过共享 Gateway，请单独核验其回退状态。"
     return receipt
