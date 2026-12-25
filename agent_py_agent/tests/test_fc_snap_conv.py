@@ -121,6 +121,17 @@ def test_changes_head_and_rows_see_same_publication(db, tmp_path, monkeypatch):
     assert (epoch, rows) == ("epoch", [(head, "task")])
 
 
+def test_threads_do_not_report_a_current_directory_as_partial(db, tmp_path, monkeypatch):
+    reader, writer = db
+    threads = SimpleNamespace(storage=SimpleNamespace(threads_dir=tmp_path))
+    index = install_index(ThreadReadIndex(threads), "threadlist", tmp_path, writer, monkeypatch)
+
+    def publish(conn):
+        conn.execute("UPDATE kept_families SET changes=1 WHERE family='records'")
+        conn.execute("UPDATE conv_list_meta SET value='keptdir:1:0:1:1' WHERE key='directory'")
+
+    interleave(reader, writer, "SELECT changes FROM kept_families", publish)
+    assert index.report(limit=2) == ([], [])
 
 
 
