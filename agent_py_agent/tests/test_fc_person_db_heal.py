@@ -274,6 +274,6 @@ def test_unproven_origin_tells_owner_once_and_shows_reason(tmp_path):
     assert '原聊天' in envelope.content and '请' in envelope.content and '已按计划完成' not in envelope.content
     scope = GatewayControlScope('ou_home', 'feishu', 'oc_verified', metadata={'channel_chat_type': 'p2p'},
         resolved_owner=owner_identity_from_owner_id(owner.owner_id))
-    for text in ('/schedule', '/schedule get ' + job['alias']):
+    for text in ('/schedule', '/schedule ' + job['alias']):
         result = execute_schedule_control(case.agent, parse_conversation_control(text), scope)
         assert result.ok and '原聊天' in result.message

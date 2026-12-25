@@ -1333,6 +1333,7 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
                     if not settle_unpublished(service, page, run, now=current):
                         page.resume_phase = True
                         break
+                    page.attention_recheck_due = True
                     continue
                 code, status = failure
                 lost_wake = code in (WAKE_QUARANTINED_CODE, WAKE_MISSING_CODE)
@@ -1420,6 +1421,7 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
         except (KeyError, SchedulerNotFoundError):
             # 显式通知兜底已在prepare_execution经认证目标解析；其余缺失仍失败，不猜源线程。
             from ..conversation.task_resources import _no_execution
+            from .monitor_attention import THREAD_UNAVAILABLE_CODE, reports_to_chat
 
             if failure is not None:
                 raise
@@ -1428,12 +1430,17 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
                     and not run.get("dispatch_admitted") and _no_execution(run)
                     and service.conversation_store.tasks.load_report(run["run_id"]) == (None, None)):
                 progress.phase = "settle"
-                progress.failure = "SCHEDULER_THREAD_UNAVAILABLE", "failed"
+                progress.failure = THREAD_UNAVAILABLE_CODE, "failed"
                 progress.preparation = _OrderedKeySweep()
                 page.resume_phase = True
                 break
             guard = {"expected_queued": run} if progress is not None else {}
-            service._fail_without_execution(run, "SCHEDULER_THREAD_UNAVAILABLE", now=current, **guard)
+            settled = service._fail_without_execution(run, THREAD_UNAVAILABLE_CODE, now=current, **guard)
+            if settled is not None and reports_to_chat(run):
+                if page is None:
+                    _AttentionWake(run["job_id"]).publish(service, now=current)
+                else:
+                    page.attention_recheck_due = True
         except ValueError:
             if failure is not None or run.get('event_source') is None:
                 raise

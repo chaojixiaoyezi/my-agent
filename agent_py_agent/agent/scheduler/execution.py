@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 from . import watchdog
 from .delivery_policy import TARGET_DELIVERY_MODES
 from .effect_scope import _canonical_scheduled_root
+from .monitor_attention import reports_to_chat
 from .execution_policy import (
     freeze_fallback_actor,
     local_execution_origin,
@@ -1169,7 +1170,7 @@ def prepare_execution(service, run: dict, *, now: float, admitted_job=None, page
     # 昂贵的来源解析可以独占一片。续点只保留输入，原事务仍须核对排队记录、定义和事件代次。
     draft = page.after.preparation if page is not None else None
     original = service.conversation_store.threads.load(run['origin_thread_id']) if draft is None else draft.origin
-    if draft is None and original is None and run['delivery']['mode'] == 'origin' and run.get('notification_binding') is None:
+    if draft is None and original is None and reports_to_chat(run):
         from .origin_recovery import reopened_draft
 
         draft = reopened_draft(service, run, execution, admitted_job)

@@ -9,13 +9,9 @@ from ..conversation.execution_threads import EXECUTION_ORIGIN_KEY, ensure_execut
 from ..conversation.task_resources import _no_execution
 from ..runtime_errors import DataCorruptionError
 from .delivery_policy import ScheduleDeliveryTargetUnauthorized, _repository_delivery_agent
+from .monitor_attention import reports_to_chat
 
 logger = logging.getLogger(__name__)
-
-
-# 函数用途: 显式通知和其他目标仍由各自的认证入口处理。
-def reports_to_chat(run):
-    return run['delivery']['mode'] == 'origin' and run.get('notification_binding') is None
 
 
 # 函数用途: 先核本轮已冻结的地址，尚未冻结才读同一监控的最后一份来源记录。

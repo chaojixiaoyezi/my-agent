@@ -56,7 +56,7 @@ from .execution_policy import (
     normalize_execution,
     validate_execution_for_agent,
 )
-from .monitor_attention import NoticePolicyError, notice_switch_patch, notice_switch_settings
+from .monitor_attention import NoticePolicyError, notice_switch_patch, notice_switch_settings, origin_problem
 from .monitor_state import (
     MonitorAssetChange,
     MonitorAssetInputError,
@@ -1235,6 +1235,8 @@ def _monitor_list_row(job, block, active_run, metadata_only):
     else:
         del fields["description"]
     row.update(fields)
+    if reason := origin_problem(job):
+        row["last_error_message"] = reason
     if active_run:
         row["current_run"] = {key: active_run.get(key) for key in ("run_id", "status", "error_code", "delivery_status")}
         row["current_run"]["started_at"] = iso_from_timestamp(active_run.get("started_at"))
@@ -1394,6 +1396,7 @@ def _job_projection(
         "last_run_at": iso_from_timestamp(job.get("last_run_at")),
         "last_run_status": run_state.get("last_run_status") or "",
         "last_error_code": run_state.get("last_error_code") or "",
+        **({"last_error_message": reason} if (reason := origin_problem(job)) else {}),
         "policy": normalize_policy(job.get("policy")),
         **({"pending_rounds": job["pending_rounds"]} if job.get("pending_rounds") else {}),
         "notice_policy": notice_switch_settings(job),

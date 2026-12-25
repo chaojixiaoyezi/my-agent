@@ -234,7 +234,11 @@ def _query_notice(errors):
 # LLM: 状态只根据 job.status，不用名称或回复判断运行；running 表示计划已开启，规则实际开工另有统计。
 # 函数用途: 将监控生命周期投影成用户约定的两种计划状态。
 def _state(job):
-    return 'running' if job['status']=='active' else 'stop'
+    from ..scheduler.monitor_attention import origin_problem
+
+    state = 'running' if job['status']=='active' else 'stop'
+    reason = origin_problem(job)
+    return f'{state}  {reason}' if reason else state
 
 
 def _monitor_owner_context(agent, repository):

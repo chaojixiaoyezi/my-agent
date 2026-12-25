@@ -48,6 +48,15 @@ def prepare_repository(repository, conversation_store, *, now: float):
 _UNSTARTED_MESSAGE = "scheduled run failed before model execution"
 
 
+# 函数用途: 排队失败和分片恢复都给出相同的原聊天错误和下一步。
+def _unstarted_message(run, code):
+    from .monitor_attention import ORIGIN_UNAVAILABLE_TEXT, THREAD_UNAVAILABLE_CODE, reports_to_chat
+
+    if code == THREAD_UNAVAILABLE_CODE and reports_to_chat(run):
+        return ORIGIN_UNAVAILABLE_TEXT
+    return _UNSTARTED_MESSAGE
+
+
 # LLM: 开始前失败仍先领取原 claim 再关闭精确 TaskLink，终态只走原 repository CAS；不能代替已开跑死亡的 unknown。
 # 函数用途: 结算排队过期或执行准备失败，释放原任务车道，不新建或重放工作。
 def fail_unstarted(service, run: dict, error_code: str, *, now: float, status: str, expected_queued=None) -> dict | None:
@@ -62,7 +71,7 @@ def fail_unstarted(service, run: dict, error_code: str, *, now: float, status: s
     if claimed is None:
         return None
     close_unstarted_task(service, claimed, now=now)
-    message = _UNSTARTED_MESSAGE
+    message = _unstarted_message(claimed, error_code)
     if error_code in (WAKE_QUARANTINED_CODE, WAKE_MISSING_CODE):
         message = "本轮唤醒已隔离，执行尚未开始。" if status == "failed" else "本轮唤醒已隔离，原执行结果无法确认。"
         if error_code == WAKE_MISSING_CODE:
@@ -580,7 +589,7 @@ def _observe_recovery(repository, observation, key, current, *, failure=None):
     resolved = None
     if terminal is None and failure is not None:
         code, status = failure
-        result = SchedulerRunFinish(status=status, error_code=code, error_message=_UNSTARTED_MESSAGE, now=current)
+        result = SchedulerRunFinish(status=status, error_code=code, error_message=_unstarted_message(run, code), now=current)
         resolved = _terminal_run_payload(run, result, now=current)
     elif terminal is None and not observation.legacy_unknown:
         resolved = _recovery_transition(repository, observation.source.store, run, current)

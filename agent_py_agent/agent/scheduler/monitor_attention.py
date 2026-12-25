@@ -44,6 +44,8 @@ PARTIAL_RESULT_CODE = 'WORKFLOW_BATCH_PARTIAL_FAILURE'
 # 调度恢复给"执行者进程已死亡"的轮次记的收口码（recovery.settle_dead_run）：这一轮被打断，结果未确认。
 RUNNER_DIED_CODE = 'SCHEDULER_RUNNER_DIED'
 WAKE_QUARANTINED_CODE = 'SCHEDULER_WAKE_QUARANTINED'
+THREAD_UNAVAILABLE_CODE = 'SCHEDULER_THREAD_UNAVAILABLE'
+ORIGIN_UNAVAILABLE_TEXT = '无法核实原聊天，本轮未执行，请在原聊天中重新设置监控。'
 # 重启打断的轮次按已做完的部分结束时的收口原因：正文已写清做了什么，只告诉创建人一句，不计失败、不改后续轮次。
 ROUND_CUT_OFF_REASON = 'round_cut_off_by_restart'
 # 网关正常停止（SIGTERM、重启、部署）时本轮目标已开工被中断、回到队列；重新领取时不重跑，按此码收口：结果未确认。
@@ -180,6 +182,19 @@ def _round_facts(run) -> dict:
     return facts
 
 
+# 函数用途: 只认回到原聊天的策略，另有通知绑定和指定目标沿各自的认证入口处理。
+def reports_to_chat(row):
+    return (row.get('delivery') or {}).get('mode') == 'origin' and row.get('notification_binding') is None
+
+
+# 函数用途: 列表和详情共用本次结算的原因，后续轮次恢复后不再显示。
+def origin_problem(job):
+    if reports_to_chat(job) and any(row.get('last_error_code') == THREAD_UNAVAILABLE_CODE
+                                    for row in job.get('rules') or (job,)):
+        return ORIGIN_UNAVAILABLE_TEXT
+    return ''
+
+
 # 函数用途: 同因键：错误码 + 失败步骤/规则；被前置运行挡住时按那次运行区分。
 def failure_cause_key(run) -> str:
     outcome = _outcome(run)
@@ -188,7 +203,7 @@ def failure_cause_key(run) -> str:
     facts = _round_facts(run)
     code = str(facts.get('reported_error_code') or run.get('error_code') or 'UNKNOWN')
     # 原唤醒隔离是监控的派发故障，同一监控的旧轮次共用一次提醒。
-    step = ('' if code == WAKE_QUARANTINED_CODE else
+    step = ('' if code == WAKE_QUARANTINED_CODE or code == THREAD_UNAVAILABLE_CODE and reports_to_chat(run) else
             str(facts.get('failed_step_id') or (facts.get('failed_step') or {}).get('step_id') or run.get('rule_id') or ''))
     return f"{'effect_unknown' if run_is_uncertain(run) else 'failed'}:{code}:{step}"
 
@@ -705,6 +720,9 @@ def apply_attention(job: dict, run: dict, *, now: float, frozen_notice_ids=(), r
                 pending.update(run_ids=ids[-UNCERTAIN_MAX_ENTRIES:], count=int(pending.get('count', 0)) + 1)
             elif not uncertain and healed['consecutive'] == ESCALATION_COUNT:
                 notices.append(_notice('stall_escalation', cause, stall_decision_text([ref], []), now))
+        elif run.get('error_code') == THREAD_UNAVAILABLE_CODE and reports_to_chat(run):
+            if episode['count'] == 1:
+                tell('delivery_failed', cause, f"监控「{monitor_name(job)}」{ORIGIN_UNAVAILABLE_TEXT}")
         elif episode['count'] == 1:
             if uncertain and not owner_restarted and policy['notify_on_uncertain']:
                 notices.append(_notice('uncertain', cause, _uncertain_text(
