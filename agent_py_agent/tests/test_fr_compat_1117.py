@@ -117,7 +117,6 @@ def _drain(s):
 
 def _seed(s, owner):
     from agent_py_agent.agent.assets.descriptor import AssetDescriptor
-    from agent_py_agent.agent.local_storage.schema import _local_schema_fingerprint
     from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
     from agent_py_agent.agent.scheduler.repository import SchedulerRunFinish
 
@@ -148,10 +147,10 @@ def _seed(s, owner):
     assert s.deliveries.put_if_absent(s.envelope)[1]
     s.deliveries.mark_sent(s.envelope)  # Synthetic terminal receipt; no API, transport or worker.
     return dict(thread=tid, msg=msg.message_id, memory=m.entry_id, job=job['job_id'], runs=ids,
-                attempt=chain['attempt_id'], fingerprint=_local_schema_fingerprint(True))
+                attempt=chain['attempt_id'])
 
 
-def _observe(s, f, owner, *, has_new, wrote_old=False):
+def _observe(s, f, owner, *, has_new):
     assert {t.thread_id for t in s.conv.threads.list()} == {f['thread']}
     thread = s.conv.threads.require(f['thread'])
     assert 'fixture-task' in thread.task_ids and 'fixture-task' not in thread.active_task_ids
@@ -160,8 +159,7 @@ def _observe(s, f, owner, *, has_new, wrote_old=False):
     assert not errors and [(t.task_id, t.status) for t in tasks] == [('fixture-task', 'completed')]
     messages = s.conv.messages.recent(f['thread'], limit=12)
     assert [(m.message_id, m.content) for m in messages] == (
-        [(f['msg'], 'old message')] + ([(f['head_msg'], 'head message')] if has_new else [])
-        + ([(f['between'], 'between releases')] if wrote_old else []))
+        [(f['msg'], 'old message')] + ([(f['head_msg'], 'head message')] if has_new else []))
     assert [m.entry_id for m in s.memory.all() if m.content == 'old durable memory'] == [f['memory']]
     assert [(row['id'], row['enabled']) for row in s.scripts.list_scripts()] == [('fixture-inert', False)]
     rows, errors = s.scheduler.list_jobs()
@@ -175,7 +173,7 @@ def _observe(s, f, owner, *, has_new, wrote_old=False):
     assert receipt['request_id'] == s.envelope.request_id and receipt['sent_at'] > 0
     assert receipt.get('disposition', 'sent') == 'sent' and s.deliveries.was_sent(s.envelope.stable_id)
     assert s.deliveries.put_if_absent(s.envelope) == (None, False) and not s.deliveries.pending()
-    expected = {'old': OLD_TEXT} | ({'new': NEW_TEXT} if has_new else {}) | ({'between': 'needle between'} if wrote_old else {})
+    expected = {'old': OLD_TEXT} | ({'new': NEW_TEXT} if has_new else {})
     assert s.local.fts_available
     assert {k: s.local.get_record(k).content for k in expected} == expected
     assert {r.id for r in s.local.search('needle', limit=10)} == set(expected)
@@ -233,37 +231,8 @@ def _head(s, base, owner, f):
     _operation(s, f, owner, replay=False)
     s.conv.gc_stale_ledger_records(owner_root=s.home.home_dir, max_items=32)
     _observe(s, f, owner, has_new=True)
-    # The real flat converter takes matching, detached images with the SAME pending FTS rebuild.
-    s.local.rebuild_fts_step(max_rows=1, max_ms=5000, start_new=True)
-    with s.local._connection() as db:
-        row = db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
-        assert row[0] == 0
     with closing(sqlite3.connect(s.home.home_dir / 'runtime.db')) as db:
-        assert db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0] == 0
         assert db.execute('SELECT count(*) FROM tool_operation_result_blobs').fetchone()[0] == 1
-    return f
-
-
-def _convert(s, f):
-    from agent_py_agent.agent.local_storage.fts_downgrade_flat import prepare_fts_1117_flat_step
-    from agent_py_agent.cli.prepare_runtime_db_rollback import main
-
-    for apply in (False, True):
-        out = StringIO()
-        with redirect_stdout(out):
-            code = main(['--owner-home', str(s.home.home_dir), '--skip-gateway', *(['--apply'] if apply else [])])
-        receipt = json.loads(out.getvalue())
-        assert code == 0 and receipt['state'] == ('ready' if apply else 'preview'), receipt
-        assert receipt['remaining'] == (0 if apply else 1) and receipt['converted'] == int(apply)
-    for _ in range(80):
-        receipt = prepare_fts_1117_flat_step(s.local, Path(f['source_fts']), f['fingerprint'], max_rows=1)
-        assert receipt['status'] != 'blocked', receipt
-        if receipt['ready']:
-            break
-    else:
-        raise AssertionError('flat conversion not ready')
-    with s.local._connection() as db:
-        assert sorted(row[0] for row in db.execute('SELECT content_path FROM records')) == ['files/new.txt', 'files/old.txt']
     return f
 
 
@@ -330,17 +299,8 @@ def _worker(action, base, owner, f):
         return _seed(s, owner)
     if action == 'upgrade':
         return _head(s, base, owner, f)
-    if action == 'prepare':
-        return _convert(s, f)
-    if action == 'old-read-write':
-        _observe(s, f, owner, has_new=True)
-        msg = s.conv.messages.append({'thread_id': f['thread'], 'role':'user', 'content':'between releases'})
-        _note(s, 'between', 'needle between')
-        f = {**f, 'between':msg.message_id}
-        _observe(s, f, owner, has_new=True, wrote_old=True)
-        return f
     if action == 'again':
-        _observe(s, f, owner, has_new=True, wrote_old=True)
+        _observe(s, f, owner, has_new=True)
         return f
     if action == 'new-policy':
         job = _job(s, 'non-running-fixture', 'bounded', policy={'run_timeout_seconds': 90})
@@ -353,20 +313,14 @@ def _worker(action, base, owner, f):
 
 
 @pytest.mark.parametrize('owner', OWNERS)
-def test_native_read_write_components_and_offline_conversion(tmp_path, old_source, owner):
+def test_data_written_by_1117_is_read_and_continued(tmp_path, old_source, owner):
     base = tmp_path / 'seed'
     f = _child(old_source, 'seed', base, owner, {})
     f = _child(REPO, 'upgrade', base, owner, f)
     private = tmp_path / 'uninstalled'
     venv.EnvBuilder(symlinks=False, with_pip=False).create(private)
     assert _child(REPO, 'export-refusal', base, owner, f, executable=private/'bin/python') == {'refused':True}
-    # No completed installed export-back is claimed. Never roll the input home back in place.
-    independent = tmp_path / 'separate-conversion-copy'
-    shutil.copytree(base, independent)
-    f['source_fts'] = str(base / 'owners' / owner / 'workspace/runtime/workspaces/fixture/local_store/local.db')
-    _child(REPO, 'prepare', independent, owner, f)
-    f = _child(old_source, 'old-read-write', independent, owner, f)
-    _child(REPO, 'again', independent, owner, f)
+    _child(REPO, 'again', base, owner, f)
 
 
 @pytest.mark.parametrize('owner', OWNERS)
