@@ -1316,7 +1316,9 @@ class SessionTaskStore:
                     raise ValueError("IDEMPOTENCY_CONFLICT: task input or business intent changed")
                 self._write_lookup_indexes(key, draft.body_dedupe_key, replayed.task_id)
                 return replayed
-            task_id = self._reserve_creation_id(key, fingerprint)
+            # 记录预留时读到的版本，防止另一进程先创建后被旧读覆盖。
+            with kept_files.locked_path_scope(self._dedupe_path(key)) if key else nullcontext():
+                task_id = self._reserve_creation_id(key, fingerprint)
             metadata = {CONTEXT_KEY: snapshot} if snapshot is not None else {}
             if business_context_intent is not None:
                 context = business_context_factory(task_id)
