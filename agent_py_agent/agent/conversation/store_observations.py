@@ -571,7 +571,6 @@ class ObservationStore:
             kept_db: list[tuple[int, float, object]] = []
             cut_by_bytes = False
             has_more_db = False
-            body_bytes_returned = 0
             with kept_files._borrow_read_connection(owner_root, "user") as conn:
                 rows = conn.execute(
                     "WITH tail AS (SELECT seq, is_corrupt, handled_at, octet_length(event_json)+1 AS size "
@@ -591,7 +590,6 @@ class ObservationStore:
                         cut_by_bytes = True
                         break
                     remaining -= row_len
-                    body_bytes_returned += row_len - 1
                     kept_db.append((int(is_c), float(h_at or 0.0), ej))
             active_events: list[ObservationEvent] = []
             for is_c, h_at, ej in reversed(kept_db):
@@ -679,7 +677,6 @@ class ObservationStore:
                 "history_coverage": "complete" if source_exhausted else "unknown",
                 "limit": limit,
                 "bytes_read_upper_bound": max_bytes - remaining,
-                "sqlite_payload_bytes_returned": body_bytes_returned,  # 正文逻辑字节，不是磁盘页 I/O。
                 "segments_read": segments,
             }
             return [event for chunk in reversed(chunks) for event in chunk][-limit:], errors, coverage
