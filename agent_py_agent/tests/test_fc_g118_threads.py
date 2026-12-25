@@ -4,7 +4,7 @@
 1. 飞书与本地 TUI（含 workspace 会话根）一句话 0 新增文件、0 .lock/.tmp/.dirty、3 个小库不再出现，且不同会话根严格按 conv_scope 隔离；
 2. 进库后单回合对同一会话最多 2 次提交（接单 1 次、收尾 1 次，中间展示更新留内存），Python 层调用次数 ≤ 60，且会话行与最近会话/通道绑定同事务提交；
 3. 提交前后及中途 SIGKILL（os._exit(99)）不丢状态字段、不产生重复行或残留死锁；
-4. O07（混）旧库迁移 + prepare_runtime_db_rollback 导回后用 /private/tmp/xh/1208src 只读 1208 源码读回（含游标、delete 墓碑位置与 published_at）及 salvage rowid 抢救；
+4. O07（混）旧库迁移 + prepare_runtime_db_rollback 导回后用 1208 原样源码（release_1208()）读回（含游标、delete 墓碑位置与 published_at）及 salvage rowid 抢救；
 5. 双进程并发修改同一条记录按 revision CAS 抛出 BlockingIOError；
 6. 审查 936 P2：同字节长度、同 mtime_ns 的即时改写凭行 revision 立即命中最新内容，绝不误判未变。
 """
@@ -42,17 +42,13 @@ from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, ensure_owner_home
 from agent_py_agent.cli import prepare_runtime_db_rollback
+from agent_py_agent.tests._old_release_trees import release_1208
 from agent_py_agent.tests.kept_helpers import (
     drop_kept,
     kept_bytes,
     kept_exists,
     kept_json,
     kept_paths,
-)
-
-_SRC_1208 = next(
-    (p for p in (Path("/private/tmp/xh/1208src"), Path("/content/w/rel1208")) if (p / "agent_py_agent").is_dir()),
-    None,
 )
 
 _FORBIDDEN_SMALL_DB_NAMES = {
@@ -555,9 +551,9 @@ def test_sigkill_preserves_state_fields_and_switch_atomicity(tmp_path: Path) -> 
     kept_files.close_connections()
 
 
-@pytest.mark.skipif(_SRC_1208 is None, reason="1208 source snapshot not mounted")
 def test_o07_rollback_export_1208_readback_and_salvage_rowid(tmp_path: Path) -> None:
     """④ 导回后用只读 1208 源码读回会话、绑定、认领及 O07 游标/delete 位置/发布时刻，且 salvage 按 rowid 完整抢救。"""
+    src_1208 = release_1208()
     home = ensure_my_agent_home(tmp_path / "home")
     owner = home.owner_home_dir
     store = ConversationStore(owner / "conversations", initialize=False)
@@ -705,7 +701,7 @@ print("1208_READBACK_OK")
                 saved_cursor,
                 ep0,
                 f"{task_gone.task_id}.json",
-                str(_SRC_1208),
+                str(src_1208),
             ],
             capture_output=True,
             text=True,

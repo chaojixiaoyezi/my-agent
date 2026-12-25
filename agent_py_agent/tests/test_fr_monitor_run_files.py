@@ -33,6 +33,7 @@ from agent_py_agent.agent.user_space.run_workspace import (
     ensure_run_workspace,
     finish_run_workspace,
 )
+from agent_py_agent.tests._old_release_trees import release_1117, release_1208
 
 NOW = datetime.now(UTC) + timedelta(hours=2)
 BODIES = ("state.json", "task.yaml", "run_workspace.json", "timeline.jsonl", "refs/artifacts/manifest.json",
@@ -299,13 +300,8 @@ def test_idle_page_cost_stays_small(owner):
     assert samples[50] < 25
 
 
-def _old_tree(env_name, default):
-    tree = os.environ.get(env_name, default)
-    return Path(tree) if tree and (Path(tree) / "agent_py_agent" / "agent").is_dir() else None
-
-
-_OLD = [("1208", _old_tree("MY_AGENT_RELEASE_1208_EXPORT", "/private/tmp/xh/exp/rel1208-155d6e71a")),
-        ("1117", _old_tree("MY_AGENT_B2_LEGACY_EXPORT", ""))]
+# 旧版源码树在用例里才取（环境变量优先，否则从 Git 取原样提交）
+_OLD = [("1208", release_1208), ("1117", release_1117)]
 _OLD_SCRIPT = r"""
 import json, sys, time
 from pathlib import Path
@@ -336,8 +332,7 @@ print(json.dumps({"link": link.status, "state": state["status"], "closeout": don
 
 @pytest.mark.parametrize("release,tree", _OLD, ids=[name for name, _ in _OLD])
 def test_old_releases_read_and_write_runs_whose_locks_were_retired(owner, release, tree):
-    if tree is None:
-        pytest.skip(f"{release} source export not available")
+    tree = tree()
     from agent_py_agent.cli.kept_export import export_person
 
     task, work = _run(owner, 11)

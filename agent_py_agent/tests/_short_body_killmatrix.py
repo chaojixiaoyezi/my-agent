@@ -18,9 +18,9 @@ from contextlib import closing, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 
-# 只允许在专用测试目录内运行。换机必须另行核对路径和旧版归档。
-LAB = Path("/private/tmp/xh/316")
-OLD = LAB / "rel1215e"
+# 只允许在专用测试目录内运行，目录由 MY_AGENT_K2A_LAB 给出；没给就整份跳过。换机必须另行核对路径和旧版归档。
+LAB = Path(os.environ["MY_AGENT_K2A_LAB"]) if os.environ.get("MY_AGENT_K2A_LAB") else None
+OLD = LAB / "rel1215e" if LAB is not None else None
 _ISSUED = None
 SOURCE = Path(__file__).resolve().parents[2]
 OWNERS = ("local/main", "providers/feishu/users/ou_synth_0001")

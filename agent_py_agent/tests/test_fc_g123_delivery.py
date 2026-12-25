@@ -48,6 +48,7 @@ from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.cli import prepare_runtime_db_rollback
 from agent_py_agent.cli.local_delivery_status import host_discard_status
+from agent_py_agent.tests._old_release_trees import release_1208
 
 _HOST_CAPS = ChannelCapabilities(
     text=True,
@@ -413,7 +414,7 @@ else:
 
 
 def test_rollback_export_readable_by_1208_without_duplicate_execution_or_send(tmp_path):
-    """④ 导回后用 1208 的读法读得到（含 /private/tmp/xh/1208src 实读），入站不重做、回复不重发。"""
+    """④ 导回后用 1208 的读法读得到（用 1208 原样源码在子进程里实读），入站不重做、回复不重发。"""
     home = ensure_my_agent_home(tmp_path / "home")
     owner = home.owner_home_dir
     gw = tmp_path / "gateway"
@@ -469,8 +470,8 @@ def test_rollback_export_readable_by_1208_without_duplicate_execution_or_send(tm
         assert (gw_spool / "sent" / f"{hashlib.sha256(b'gwreq-done').hexdigest()}.json").is_file()
         assert (user_spool / "sent" / f"{hashlib.sha256(b'host-delivery:u-1208').hexdigest()}.json").is_file()
 
-        src_1208 = Path("/private/tmp/xh/1208src")
-        code_root = src_1208 if (src_1208 / "agent_py_agent").is_dir() else Path(__file__).resolve().parents[2]
+        # 只用 1208 原样源码读，不再退回到当前代码树
+        code_root = release_1208()
         verify_1208 = """
 import sys
 from pathlib import Path
@@ -478,14 +479,6 @@ gw_spool = Path(sys.argv[1])
 user_spool = Path(sys.argv[2])
 from agent_py_agent.agent.adapter.ingress import GatewayIngressStore, build_gateway_ingress_record
 from agent_py_agent.agent.adapter.delivery import GatewayReplyDeliveryStore
-
-# 若跑在当前代码树而非 1208src，关闭可写进程开关以完全模拟旧版纯磁盘读取与索引重建
-try:
-    from agent_py_agent.agent.user_space import kept_files
-    ctx = kept_files.writable_process_scope(False)
-    ctx.__enter__()
-except ImportError:
-    ctx = None
 
 ing = GatewayIngressStore(gw_spool)
 assert len(ing.records()) == 1

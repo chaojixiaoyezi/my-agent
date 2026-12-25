@@ -9,12 +9,14 @@ from agent_py_agent.agent.conversation import (
     BackgroundMainAgentScheduler,
 )
 from agent_py_agent.agent.core import SimpleAgent
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.scheduler.execution_policy import execution_definition_ref
 from agent_py_agent.agent.scheduler.repository import (
     SchedulerConflictError,
     SchedulerJobCreateRequest,
 )
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.workflows.models import redact_bearer_values
 from agent_py_agent.tests.support.sqlite_cache import (
     isolated_sqlite_cache as isolated_sqlite_cache,
@@ -58,6 +60,8 @@ def owner(tmp_path, request):
         yield agent
     finally:
         agent.scheduler_service.monitor_pool.shutdown()
+        # 巡检回执写进本户网关库；用完关掉这条连接，别让它留到下一个用例
+        kept_files.close_connections(gateway_paths(agent).root, scope="gateway")
 
 
 def _enqueue(owner):

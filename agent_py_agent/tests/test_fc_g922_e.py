@@ -25,6 +25,7 @@ from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.salvage import recover_runtime_database
 from agent_py_agent.agent.runtime_db.schema import runtime_db_identity
 from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.tests._old_release_trees import release_1208
 
 _TOKENS_1208_CORE = '''\
 def materialize_session_token_ledger_json(root: str | Path, session_id: str) -> dict[str, Any]:
@@ -102,11 +103,11 @@ def _commit_token_turn(path: Path, session_id: str, turn: dict[str, Any]) -> tup
 
 
 def _load_1208_tokens_module() -> ModuleType:
-    host_file = Path("/private/tmp/xh/1208src/agent_py_agent/agent/memory_archive/tokens.py")
-    if host_file.is_file():
-        host_src = host_file.read_text(encoding="utf-8")
-        assert _TOKENS_1208_CORE in host_src
-        assert _TOKENS_1208_COMMIT in host_src
+    # 每次都和 1208 原样源码逐字核对
+    host_file = release_1208() / "agent_py_agent/agent/memory_archive/tokens.py"
+    host_src = host_file.read_text(encoding="utf-8")
+    assert _TOKENS_1208_CORE in host_src
+    assert _TOKENS_1208_COMMIT in host_src
     header = """
 from __future__ import annotations
 import json, os
@@ -406,7 +407,7 @@ tokens.materialize_session_token_ledger_json(owner, "s_legacy")
 def test_export_1208_readback_append_and_reupgrade(owner_root: Path):
     from agent_py_agent.agent.user_space import fr_export_fc_e
 
-    _ = _load_1208_tokens_module()  # 宿主存在 /private/tmp/xh/1208src 时先校验逐字一致
+    _ = _load_1208_tokens_module()  # 先和 1208 原样源码逐字核对
     huge_val = 10**25 + 7
     archive_tokens.append_session_token_usage(
         owner_root,

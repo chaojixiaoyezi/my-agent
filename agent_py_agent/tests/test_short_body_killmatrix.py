@@ -9,8 +9,8 @@ import pytest
 from agent_py_agent.tests import _short_body_killmatrix as matrix
 
 pytestmark = pytest.mark.skipif(
-    sys.platform != "darwin" or os.environ.get("TMPDIR") != str(matrix.LAB / "tmp"),
-    reason="需要专用临时合成目录和 rel1215e 归档，不能传入现有数据目录",
+    matrix.LAB is None or sys.platform != "darwin" or os.environ.get("TMPDIR") != str(matrix.LAB / "tmp"),
+    reason="需要 MY_AGENT_K2A_LAB 指向专用临时合成目录和 rel1215e 归档，不能传入现有数据目录",
 )
 _RUNS = {"1": 1, "10": 10}[os.environ.get("K2A_MATRIX_RUNS", "1")]
 
