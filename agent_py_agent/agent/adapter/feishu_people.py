@@ -56,8 +56,8 @@ def notify_access(agent: object) -> tuple[bool, str]:
 def notify_refusal(agent) -> tuple[str, str]:
     if not agent.delivery_service.registry.capabilities_for(NOTIFY_CHANNEL).proactive:
         return "FEISHU_NOTIFY_NOT_CONFIGURED", (
-            "还没有配置通知机器人。请管理员填写配置 feishu_notify_app_id 和 feishu_notify_app_secret 并重启 Gateway，"
-            "步骤见 docs/guides/FEISHU_NOTIFY_GUIDE.md")
+            "还没有配置通知机器人。请管理员在 Gateway 实际使用的 agent_config.yaml 中填写通知应用的 "
+            "feishu_notify_app_id 和 feishu_notify_app_secret，然后重启 Gateway。")
     allowed = set(agent.config.feishu_notify_allowed_users)
     if "all" in allowed:
         return "", ""

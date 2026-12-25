@@ -570,7 +570,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     ),
     error_entry(
         'FEISHU_NOTIFY_NOT_CONFIGURED', 'configuration', RecoveryAction.REPORT_BLOCKER,
-        '没有配置通知机器人，不能通知别人，这次什么都没有发。告诉用户：请管理员填写 feishu_notify_app_id 和 feishu_notify_app_secret 并重启 Gateway，步骤见 docs/guides/FEISHU_NOTIFY_GUIDE.md。',
+        '没有配置通知机器人，不能通知别人，这次什么都没有发。告诉用户：请管理员在 Gateway 实际使用的 agent_config.yaml 中填写通知应用的 '
+        'feishu_notify_app_id 和 feishu_notify_app_secret，然后重启 Gateway。',
     ),
     error_entry(
         'FEISHU_NOTIFY_NOT_ALLOWED', 'permission', RecoveryAction.REPORT_BLOCKER,
