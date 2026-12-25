@@ -140,16 +140,7 @@ class ThreadReadIndex(SessionListIndex):
                 else:
                     fallback_candidates = rows
             if fast_candidates is not None:
-                mismatched = [
-                    row["path"]
-                    for row in fast_candidates
-                    if not self._fast_row_still_matches_source(row, self.root / row["path"])
-                ]
-                if not mismatched:
-                    return self._load_candidate_rows(fast_candidates, key=key)
-                result, errors = self._load_candidate_rows(fast_candidates, key=key)
-                errors.append(self._partial_error())
-                return result, errors
+                return self._load_candidate_rows(fast_candidates, key=key)
             if initialized:
                 result, errors = self._load_candidate_rows(fallback_candidates or (), key=key)
                 errors.append(self._partial_error())

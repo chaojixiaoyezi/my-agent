@@ -75,20 +75,21 @@ def test_published_page_reads_header_once_in_existing_snapshot(tmp_path, monkeyp
     try:
         first = _publish_task(root, "first", 1.0)
         index = ConversationStore(root).session_tasks._list_index()
-        original = session_list_index.readonly_sqlite_connection
+        # 在库里的名单从用户库的只读快照里看，旧布局的名单从它自己的小库里看。
+        place, name = (kept_files, "readonly_snapshot") if runtime else (session_list_index, "readonly_sqlite_connection")
+        original = getattr(place, name)
         statements = []
 
         @contextmanager
-        def observe(path, *, blocking, stable_wal_snapshot, deadline=None, require_private_directory=True):
-            with original(path, blocking=blocking, stable_wal_snapshot=stable_wal_snapshot,
-                          deadline=deadline, require_private_directory=require_private_directory) as conn:
+        def observe(path, **options):
+            with original(path, **options) as conn:
                 conn.set_trace_callback(statements.append)
                 try:
                     yield conn
                 finally:
                     conn.set_trace_callback(None)
 
-        monkeypatch.setattr(session_list_index, "readonly_sqlite_connection", observe)
+        monkeypatch.setattr(place, name, observe)
         with sqlite_wakeup():
             page = index.page(limit=1, filter_key="reader", projection_only=True)
         assert [row["task_id"] for row in page["items"]] == [first]

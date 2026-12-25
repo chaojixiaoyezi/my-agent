@@ -438,6 +438,12 @@ class _RuntimeListTarget:
     kept_family_name: str
     item_table: str
 
+    # LLM: 会话记录和名单在同一个事务里写，所以“会话这一类的变更号没有再动”就说明每一行都是对的，不必一条条回去核。
+    #   第一名的时间可以比会话自己的旧（_rt_keeps_first_place），先后不受影响。任务列表不靠这个，照旧一条条核。
+    @property
+    def rows_follow_changes(self) -> bool:
+        return self.index_kind == "threadlist"
+
 
 _RT_ITEM_TABLES = {
     "threadlist": "threadlist_entries",
@@ -1169,23 +1175,13 @@ class SessionListIndex:
                     payload, pre_error = self.reader(path)
                     sort_at = 0.0 if pre_error is not None else float(payload.get("updated_at") or 0.0)
                     filter_key = "" if pre_error is not None else str(payload.get(self._filter_field()) or "")
-                    if existing is not None and (float(existing[0]), str(existing[1]), str(existing[2]), int(existing[3])) == (
-                        sort_at,
-                        filter_key,
-                        version,
-                        generation,
-                    ):
-                        pass
-                    elif (
-                        pre_error is None
-                        and existing is not None
-                        and (float(existing[0]), str(existing[1])) == (sort_at, filter_key)
-                        and (sort_at != 0.0 or filter_key != "")
+                    if pre_error is not None or not (
+                        can_advance_dir and self._rt_keeps_first_place(conn, relative, existing, (sort_at, filter_key, generation))
                     ):
                         self._rt_write_entry(conn, "threadlist_entries", relative, existing, (sort_at, filter_key, version, generation))
-                    else:
-                        self._rt_write_entry(conn, "threadlist_entries", relative, existing, (sort_at, filter_key, version, generation))
-                        self._rt_put_meta(conn, "revision", int(self._rt_meta(conn, "revision", "0")) + 1)
+                        # 只有名次或分组真变了，已经翻到一半的人才要从头再翻。
+                        if pre_error is not None or existing is None or (float(existing[0]), str(existing[1])) != (sort_at, filter_key):
+                            self._rt_put_meta(conn, "revision", int(self._rt_meta(conn, "revision", "0")) + 1)
                 if can_advance_dir and meta_dir != current_dir:
                     self._rt_put_meta(conn, "directory", current_dir)
                 return
@@ -1257,6 +1253,22 @@ class SessionListIndex:
                     or _kept_dir_delta_is_one(l_dir, current_dir)
                 ):
                     self._rt_put_meta(conn, "directory", current_dir, index_kind="learningpending")
+
+    # LLM: 一句话要动会话记录两次，动的多半是同一个会话，而它本来就排在最前面；名次没变，这一行和它的两条索引就不用重写。
+    #   行里记的时间因此会比会话自己的旧，只有第一名会这样。换了第一名，先把原来那个补准，再写新的，名单的先后始终是对的。
+    # 函数用途: 这个会话原来就是第一名，改完还是，分组也没变；不是的话，把欠着的第一名补准。
+    def _rt_keeps_first_place(self, conn: sqlite3.Connection, relative: str, existing, now) -> bool:
+        t = self._rt_info
+        assert t is not None
+        first = conn.execute(
+            f"SELECT path FROM {t.item_table} WHERE conv_scope=? ORDER BY sort_at DESC, path DESC LIMIT 1", (t.conv_scope,),
+        ).fetchone()
+        sort_at, filter_key, generation = now
+        if first is not None and first[0] != relative:
+            self._rt_refresh_entry(conn, self.root / first[0], generation)
+            return False
+        return (existing is not None and float(existing[0]) <= sort_at
+                and (str(existing[1]), int(existing[3])) == (filter_key, generation))
 
     def _rt_start_pass(self, conn: sqlite3.Connection, directory: str) -> None:
         self._rt_put_meta(conn, "directory", directory)
@@ -2684,9 +2696,9 @@ class SessionListIndex:
                     fast_rows = self._rt_legacy_page_rows(ro_conn, fast_revision, filter_key, cursor, limit)
                     if fast_rows is None:
                         return self._expired_legacy_page()
-            if fast_rows is not None and all(
+            if fast_rows is not None and (t.rows_follow_changes or all(
                 self._fast_row_still_matches_source(row, self.root / row["path"]) for row in fast_rows[:limit]
-            ):
+            )):
                 result, errors = [], []
                 for row in fast_rows[:limit]:
                     relative = row["path"]
@@ -2796,19 +2808,8 @@ class SessionListIndex:
                     key: self._merge_first_page_rows(fast_keyed[key], fast_shared, limit + 1)
                     for key in keys
                 }
-                checked_stamps: set[str] = set()
-                stale = False
-                for rows in merged_by_key.values():
-                    for row in rows[:limit]:
-                        rel = row["path"]
-                        if rel not in checked_stamps:
-                            checked_stamps.add(rel)
-                            if not self._fast_row_still_matches_source(row, self.root / rel):
-                                stale = True
-                                break
-                    if stale:
-                        break
-                if not stale:
+                shown = {} if t.rows_follow_changes else {row["path"]: row for rows in merged_by_key.values() for row in rows[:limit]}
+                if all(self._fast_row_still_matches_source(row, self.root / rel) for rel, row in shown.items()):
                     payloads, pages = {}, {}
                     for key in keys:
                         rows = merged_by_key[key]
@@ -3036,6 +3037,7 @@ class SessionListIndex:
         pages = {key: {"items": [], "next_cursor": None, "coverage": "initializing", "load_errors": [],
                        "generation": None, "publication_position": 0} for key in keys}
         rows_by_key = {}
+        rows_are_current = False
 
         try:
             runtime = self._rt_active(wait_ms=0)
@@ -3054,6 +3056,7 @@ class SessionListIndex:
                         return pages
                     generation, publication, complete, directory = head
                     stale = directory != source
+                    rows_are_current = t.rows_follow_changes and not stale
                     now = time.time()
                     for key, page in pages.items():
                         page.update(generation=generation, publication_position=publication)
@@ -3156,7 +3159,7 @@ class SessionListIndex:
                 if error:
                     page["load_errors"].append(error)
                     page["coverage"] = "partial"
-                elif stamp != row["stamp"]:
+                elif stamp in ("missing", "changed") or (stamp != row["stamp"] and not rows_are_current):
                     page["coverage"] = "partial"
                 elif key is None or str(payload.get(self._filter_field()) or "") == key:
                     page["items"].append(payload)
