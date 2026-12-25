@@ -485,7 +485,7 @@ def _gateway_identity_headers(msg: IncomingMessage, credentials: GatewayClientCr
     return headers
 
 
-# 函数用途: 普通消息回包中断时，只按原 HTTP 身份接回受理回执；不推断已入队，也不把控制指令当普通消息。
+# 函数用途: 按原 HTTP 身份算出普通消息的编号，写成“结果未知”的回执；不推断已入队，也不把控制指令当普通消息。
 def _unconfirmed_input(payload, msg):
     from ..conversation.control_commands import parse_conversation_control
     from ..gateway_parts.input_identity import http_input_identity
@@ -1207,6 +1207,24 @@ class _GatewayReplyPollClient:
                                     verbose_level=verbose_level,
                                     source_revision=max(pending.progress_cursor, int(body.get('next') or 0)))
 
+    # LLM: 只认网关对这个编号的正式回答。没有记录、网关不在、回答不完整都给 False：调用方按同一编号再交一次，
+    #   网关按编号认重，已经收下的不会做两遍；说成“有”而其实没有，这条消息就再也没人处理。
+    # 函数用途: 问网关账上有没有这条普通消息。
+    def holds_input(self, request_id: str, msg: IncomingMessage) -> bool:
+        import urllib.parse
+        import urllib.request
+
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self._gateway_port}/input-status/{urllib.parse.quote(request_id, safe='')}",
+            headers={"X-User-Id": msg.user_id, "X-Channel": msg.channel, **self.credentials.headers()},
+        )
+        try:
+            with self._open(req, timeout=5) as resp:
+                body = json.loads(resp.read().decode("utf-8", "replace"))
+        except (OSError, HTTPException, ValueError):  # absent: 没有记录、网关不在或回答不完整，都由调用方按同一编号再交一次
+            return False
+        return isinstance(body, dict) and body.get("request_id") == request_id
+
     # LLM: 稳定输入编号仍只读对账；原身份头加凭据。开关开时读取失败在请求前抛 G1 原因码，
     #   开关关时降级为不带凭据；远端瞬时状态仍等待。
     # 函数用途: 带凭据查询普通消息投递状态，不重复提交。
@@ -1895,6 +1913,15 @@ class ChannelManager:
     def _submit_gateway_ask(self, msg: IncomingMessage) -> GatewayAskSubmission:
         return self._submit_gateway_payload(_gateway_ask_payload(msg), msg)
 
+    # LLM: 回包断了不等于网关收下了：网关可能在记账之前就没了。网关说有，才接着等原请求的结果；否则给 None，
+    #   原错误照旧抛给入站工人，它按同一编号退避重交，网关重启后照常回答。
+    # 函数用途: 回包没收到时，网关已经收下的消息给出它的原回执。
+    def _accepted_input(self, payload: dict[str, object], msg: IncomingMessage) -> GatewayAskSubmission | None:
+        original = _unconfirmed_input(payload, msg)
+        if original is None or not self._reply_poll_client.holds_input(original.request_id, msg):
+            return None
+        return original
+
     # LLM: 原持久正文不变；凭据仅在原身份头附加，失败按 G2b 开关降级或拒绝；不把秘密写入入站/回复记录或日志。
     # 函数用途: 带宿主凭据原样提交 Gateway 正文，再解析原结构化回执。
     def _submit_gateway_payload(
@@ -1927,7 +1954,7 @@ class ChannelManager:
                 or body.get("reason_code") in ("HTTP_ACCEPTANCE_UNCONFIRMED", "HTTP_RESUME_UNAVAILABLE")
                 or body.get("effect_outcome") in ("unknown", "action_committed")
             ):
-                if original := _unconfirmed_input(payload, msg):
+                if original := self._accepted_input(payload, msg):
                     return original
             if exc.code == 503 and body.get("control_state") == "prepared":
                 exc.retry_notice = control_retry_notice(
@@ -1947,17 +1974,17 @@ class ChannelManager:
                 exc.reason, (TimeoutError, ConnectionResetError, ConnectionAbortedError, BrokenPipeError, HTTPException)
             ):
                 raise
-            if original := _unconfirmed_input(payload, msg):
+            if original := self._accepted_input(payload, msg):
                 return original
             raise
         if not isinstance(result, dict):
-            if original := _unconfirmed_input(payload, msg):
+            if original := self._accepted_input(payload, msg):
                 return original
             raise ValueError("invalid gateway response")
         request_id = str(result.get("request_id") or "").strip()
         status = str(result.get("status") or "queued").strip().lower()
         if not request_id and status != "control":
-            if original := _unconfirmed_input(payload, msg):
+            if original := self._accepted_input(payload, msg):
                 return original
             logger.error('gateway /ask 未返回 request_id result_type=%s', type(result).__name__)
         return GatewayAskSubmission(

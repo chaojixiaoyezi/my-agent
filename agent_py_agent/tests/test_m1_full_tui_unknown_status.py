@@ -249,6 +249,8 @@ def test_feishu_post_loss_keeps_original_identity(monkeypatch, drop):
 
     def send(request, **kwargs):
         posts.append(request.selector)
+        if request.selector == f"/input-status/{expected}":
+            return _response(200, request_id=expected, target_turn_id="", input_state="queued")
         if drop == "truncated":
             raise IncompleteRead(b"")
         payload = dict(error_code="INPUT_SUBMISSION_UNCONFIRMED", effect_outcome="unknown", request_id=expected)
@@ -258,7 +260,7 @@ def test_feishu_post_loss_keeps_original_identity(monkeypatch, drop):
 
     monkeypatch.setattr(im, "open_authenticated_request", send)
     receipt = client._submit_gateway_ask(msg)
-    assert posts == ["/ask"] and receipt.request_id == expected
+    assert posts == ["/ask", f"/input-status/{expected}"] and receipt.request_id == expected
     assert im._gateway_submission_watch_kind(receipt) == "input_receipt"
 
 
