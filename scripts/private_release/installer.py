@@ -465,30 +465,31 @@ _NEW_CONCURRENCY_KEYS = (
 _RETIRED_KEYS = ("gateway_worker_process_count",)
 
 
-# LLM: 只取模板中顶层键自己的注释块与键行，不解析或重排其它内容；不存在时交调用方告警。
-# 函数用途: 从发行模板抽取缺失并发键及中文说明。
-def _template_concurrency_block(template_content: str, key: str) -> list[str]:
-    lines = template_content.splitlines()
+# 只取顶层键自己的注释和键行，保留原位置，便于仅替换这一段。
+def _config_block(lines: list[str], key: str) -> slice:
     pattern = re.compile(rf"^{re.escape(key)}[ \t]*:")
     for index in range(len(lines) - 1, -1, -1):
         if pattern.match(lines[index]):
             start = index
             while start > 0 and lines[start - 1].startswith("#"):
                 start -= 1
-            return lines[start:index + 1]
-    return []
+            return slice(start, index + 1)
+    return slice(0, 0)
 
 
 # LLM: 只认 1117 随包的原文整段；换成模板的整段后摘要就对不上了，重复更新不会再动，管理员以后改成什么都保留。
 # 函数用途: 把老机器文件里没人动过的 1117 出厂项换成本发行版的说明和值。
-def _replace_old_factory_blocks(text: str, template_content: str, replaced: list[str]) -> str:
-    newline = "\r\n" if "\r\n" in text else "\n"
+def _replace_old_factory_blocks(lines: list[str], template: list[str], replaced: list[str]) -> None:
     for key, digest in _OLD_FACTORY_BLOCKS.items():
-        old, new = (_template_concurrency_block(source, key) for source in (text, template_content))
-        if new and hashlib.sha256("\n".join(old).encode("utf-8")).hexdigest() == digest:
-            text = text.replace(newline.join(old), newline.join(new), 1)
-            replaced.append(f"{old[-1]} → {new[-1].partition(':')[2].strip()}")
-    return text
+        span = _config_block(lines, key)
+        old = lines[span]
+        bodies = [line.rstrip("\r\n") for line in old]
+        new = template[_config_block(template, key)]
+        if new and hashlib.sha256("\n".join(bodies).encode("utf-8")).hexdigest() == digest:
+            # 同一个配置可混用 LF 和 CRLF：新说明沿用本段的行尾，键行保留原来的终止符（含文件末尾无换行）。
+            newline, ending = old[0][len(bodies[0]):], old[-1][len(bodies[-1]):]
+            lines[span] = [line + newline for line in new[:-1]] + [new[-1] + ending]
+            replaced.append(f"{bodies[-1]} → {new[-1].partition(':')[2].strip()}")
 
 
 # LLM: 同目录临时文件+fsync+os.replace，权限固定0600；异常清理临时文件且原件不动。
@@ -555,12 +556,14 @@ def upgrade_existing_config_defaults(config_path: Path, template_content: str) -
             lines[index] = match.group("prefix") + new_value + tail + line[len(body):]
             replaced.append(f"{key}: {value.strip()} → {new_value}")
     lines = _remove_retired_keys(lines)
-    text = _replace_old_factory_blocks("".join(lines), template_content, replaced)
+    template = template_content.splitlines()
+    _replace_old_factory_blocks(lines, template, replaced)
+    text = "".join(lines)
     appended = False
     for key in _NEW_CONCURRENCY_KEYS:
         if re.search(rf"^{re.escape(key)}[ \t]*:", text, re.M):
             continue
-        block = _template_concurrency_block(template_content, key)
+        block = template[_config_block(template, key)]
         if not block:
             print(f"跳过补齐并发配置项：发行包模板中没有 {key}")
             continue
