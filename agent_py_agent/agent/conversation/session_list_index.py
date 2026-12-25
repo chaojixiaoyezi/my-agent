@@ -43,6 +43,7 @@ from ..runtime_db.recovery_guard import (
     retire_idle_runtime_connections,
     runtime_db_recovery_pending,
 )
+from ..runtime_db.schema import one_read_snapshot
 from ..user_space import kept_files
 from ..user_space.directory_paging import directory_page
 from ..user_space.kept_file_families import resolve_kept_dir_ref, resolve_kept_dirs
@@ -1027,6 +1028,8 @@ class SessionListIndex:
                 with older.database(self.path) as old:
                     known = None if old is None else _OlderTaskList.read(old)
             except sqlite3.DatabaseError as exc:  # keep: 旧列表库读不出来就只从会话记录重建，外面拿着的续点作废
+                if sqlite_error_details(exc).get("category") in {"busy", "locked"}:
+                    raise
                 logger.warning("SESSION_TASK_LIST_OLDER_INDEX_SKIPPED path=%s error=%s", self.path, exc)
         old_meta, old_entries, old_changes, old_pubs = known or _OlderTaskList({}, set(), [], [])
 
@@ -2168,7 +2171,7 @@ class SessionListIndex:
         if self._rt_active():
             t = self._rt_info
             assert t is not None
-            with kept_files._borrow_read_connection(t.owner_root, "user") as ro_conn:
+            with kept_files._borrow_read_connection(t.owner_root, "user") as ro_conn, one_read_snapshot(ro_conn):
                 source = self._rt_kept_dir_stamp(ro_conn)
                 current = self._rt_meta(ro_conn, "task_change_epoch")
                 task_source = self._rt_meta(ro_conn, "task_change_source")
@@ -2690,7 +2693,7 @@ class SessionListIndex:
             assert t is not None
             fast_rows = None
             fast_revision = "0"
-            with kept_files._borrow_read_connection(t.owner_root, "user") as ro_conn:
+            with kept_files._borrow_read_connection(t.owner_root, "user") as ro_conn, one_read_snapshot(ro_conn):
                 if (
                     "_refresh" not in self.__dict__
                     and self._rt_meta(ro_conn, "complete") == "1"
@@ -2799,7 +2802,7 @@ class SessionListIndex:
             fast_keyed = None
             fast_shared: list = []
             fast_revision = "0"
-            with kept_files._borrow_read_connection(t.owner_root, "user") as ro_conn:
+            with kept_files._borrow_read_connection(t.owner_root, "user") as ro_conn, one_read_snapshot(ro_conn):
                 if (
                     "_refresh" not in self.__dict__
                     and self._rt_meta(ro_conn, "complete") == "1"
@@ -3400,7 +3403,7 @@ class SessionListIndex:
             assert t is not None
             fast_candidates = None
             fast_has_errors = False
-            with kept_files._borrow_read_connection(t.owner_root, "user") as ro_conn:
+            with kept_files._borrow_read_connection(t.owner_root, "user") as ro_conn, one_read_snapshot(ro_conn):
                 if (
                     self._rt_meta(ro_conn, "complete") == "1"
                     and self._rt_meta(ro_conn, "directory") == self._rt_kept_dir_stamp(ro_conn)

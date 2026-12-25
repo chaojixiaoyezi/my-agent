@@ -1772,15 +1772,12 @@ class ObservationIndex:
             owner_root, conv_scope = db_scope
             found: dict[str, float] = {}
             with kept_files._borrow_read_connection(owner_root, "user") as conn:
-                for key in ids:
-                    if not key:
-                        continue
-                    row = conn.execute(
-                        "SELECT handled_at FROM conversation_observation_acks WHERE conv_scope=? AND observation_id=?",
-                        (conv_scope, key),
-                    ).fetchone()
-                    if row is not None:
-                        found[key] = float(row[0])
+                for key, at in conn.execute(
+                    "SELECT j.value, a.handled_at FROM json_each(?) j JOIN conversation_observation_acks a "
+                    "ON a.observation_id=j.value WHERE a.conv_scope=? ORDER BY j.key",
+                    (json.dumps([key for key in ids if key]), conv_scope),
+                ):
+                    found[key] = float(at)
             return found
         if self._is_empty_without_db():
             self.last_work = work
@@ -2152,16 +2149,13 @@ class ObservationIndex:
             cursor: tuple[float, str] | None = None
             with kept_files._borrow_read_connection(owner_root, "user") as conn:
                 if observation_ids is not None:
-                    raw_rows = []
-                    for key in dict.fromkeys(observation_ids):
-                        row = conn.execute(
-                            "SELECT observed_at, observation_id, event_json FROM conversation_observations "
-                            "WHERE conv_scope=? AND observation_id=? AND thread_id=? "
-                            "AND handled_at <= 0 AND is_corrupt = 0 AND needs_main = 1",
-                            (conv_scope, key, thread_id),
-                        ).fetchone()
-                        if row is not None:
-                            raw_rows.append(row)
+                    raw_rows = conn.execute(
+                        "SELECT o.observed_at,o.observation_id,o.event_json FROM json_each(?) j "
+                        "JOIN conversation_observations o ON o.seq=(SELECT seq FROM conversation_observations "
+                        "WHERE conv_scope=? AND observation_id=j.value AND thread_id=? "
+                        "AND handled_at <= 0 AND is_corrupt = 0 AND needs_main = 1 LIMIT 1) ORDER BY j.key",
+                        (json.dumps(list(dict.fromkeys(observation_ids))), conv_scope, thread_id),
+                    )
                 else:
                     args: list[object] = [conv_scope]
                     where = "conv_scope=? AND handled_at <= 0 AND is_corrupt = 0"

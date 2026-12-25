@@ -5,6 +5,7 @@ import sqlite3
 from pathlib import Path
 
 from ..io.sqlite_connection import sqlite_error_details
+from ..runtime_db.schema import one_read_snapshot
 from .session_list_index import (
     SessionListIndex,
     _is_readonly_fallback_sqlite_error,
@@ -127,7 +128,7 @@ class ThreadReadIndex(SessionListIndex):
             fast_candidates = None
             fallback_candidates = None
             initialized = False
-            with kept_files._borrow_read_connection(t.owner_root, "user") as ro_conn:
+            with kept_files._borrow_read_connection(t.owner_root, "user") as ro_conn, one_read_snapshot(ro_conn):
                 meta_dir = self._rt_meta(ro_conn, "directory")
                 initialized = bool(meta_dir) and "_refresh" not in self.__dict__
                 ready = (
