@@ -462,10 +462,10 @@ def ledger_gc_page(store, *, current, retention_seconds, cursor=None, max_items=
                    'unreadable': storage.wake_quarantine_unreadable_dir,
                    'loose_ledger': storage.wake_quarantine_ledger_dir,
                    'threads': storage.threads_dir}
+    locks = storage.lock_sidecar_dirs()  # 一片之内不会变；放在循环里，每看一项都要把每个目录归哪一类重算一遍
     while (result['items'] < max_items and (deadline is None or time.monotonic() < deadline)
            and (should_yield is None or not should_yield())):
         phase = state['phase']
-        locks = storage.lock_sidecar_dirs()
         lock_index = state.get('lock_index', 0)
         if type(lock_index) is not int or not 0 <= lock_index <= len(locks):
             raise ValueError('invalid_ledger_gc_lock_cursor')

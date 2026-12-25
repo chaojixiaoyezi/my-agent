@@ -77,6 +77,7 @@ _LOGGER = logging.getLogger(__name__)
 _Answer = TypeVar("_Answer")
 _Older = TypeVar("_Older")
 _ReadPile = TypeVar("_ReadPile")
+_OPEN_BY_DIR_FD = os.open in os.supports_dir_fd
 
 # measured: 2026-12-24 五十个新用户同时进来时，等满 3.0 秒就失败会丢 6 句话；改成和个人库一样的 30 秒，磁盘卡几秒也只是晚一点
 _GATEWAY_SQLITE_TIMEOUT_SECONDS = 30.0
@@ -2660,7 +2661,7 @@ def _stamp_of(info: os.stat_result) -> _FileStamp:
 @contextmanager
 def _older_place(path: Path) -> Iterator[int | None]:
     found = extract_user_owner_root(path.parts)
-    if found is None or not found[1] or os.open not in os.supports_dir_fd:
+    if found is None or not found[1] or not _OPEN_BY_DIR_FD:
         yield None
         return
     root, rest = found
