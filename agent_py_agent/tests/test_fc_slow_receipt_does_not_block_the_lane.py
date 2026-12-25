@@ -14,6 +14,7 @@ from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.cli.gateway_loops import LoopErrorBackoff, _RequestDispatcher
 from agent_py_agent.tests.test_pp1118_w2_receipt_diagnostics import _valid_receipt_dict
+from agent_py_agent.tests.test_steer_delivery_recovery import _background_input
 
 SLICE_MS = 75
 
@@ -149,3 +150,28 @@ def test_an_old_question_that_still_waits_in_the_queue_is_left_alone(lane):
 
     assert kept_files.exists(paths.inbox / "a.json")
     assert inputs.read_gateway_input_receipt(paths, "a").state == "queued"
+
+
+@pytest.mark.parametrize(("days_ago", "state", "guidance"), [
+    (1, "active_pending", "pending"), (4, "terminal_unknown", "rejected")])
+def test_a_message_for_a_task_that_never_reported_its_end_is_settled_after_days(tmp_path, days_ago, state, guidance):
+    agent, paths, _other = _background_input(tmp_path, "persistent-task")
+    metadata = {"expected_turn_id": "gwreq-later", "channel_message_id": "old", "gateway_input_request_id": "gwreq-msg-old",
+                "client_input_digest": "old"}
+    agent.conversation_store.guidance.append_once({
+        "target_type": "task", "target_id": "persistent-task", "message": "补充要求", "sender": "local-agent",
+        "metadata": metadata}, dedupe_key="old")
+    asked = {"id": "gwreq-msg-old", "request_id": "gwreq-msg-old", "kind": "ask", "goal": "补充要求",
+             "user_id": "local-agent", "metadata": metadata, "created_at": time.time() - days_ago * DAY}
+    with inputs.gateway_input_transition(paths, "gwreq-msg-old"):
+        receipt, _ = inputs.load_or_prepare_gateway_input_locked(
+            paths, request_id="gwreq-msg-old", client_input_digest="old", client_message_id="old",
+            guidance_dedupe_key="old", prepared_request=asked)
+        inputs.bind_gateway_input_active_locked(paths, receipt, target_turn_id="gwreq-later", guidance_dedupe_key="old")
+
+    inputs.reconcile_gateway_input_receipts(paths, agent)
+
+    assert inputs.read_gateway_input_receipt(paths, "gwreq-msg-old").state == state
+    assert agent.conversation_store.guidance.receipt("old").status == guidance
+    assert not (paths.inbox / "gwreq-msg-old.json").exists()
+    assert not kept_files.exists(paths.inbox / "gwreq-msg-old.json")

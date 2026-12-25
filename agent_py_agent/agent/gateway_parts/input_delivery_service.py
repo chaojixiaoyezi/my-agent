@@ -992,9 +992,12 @@ def _settle_terminal_queued_input(paths: GatewayPaths, receipt: GatewayInputRece
 # LLM: 只问“要不要补办”：请求还在排队、处理中或已有终态的，不管多久都不归这里。用户自己重发同一条走入口，不受这个限制。
 # 函数用途: 这条输入收下已久、排队请求又不在了，返回 True。调用方持入口锁。
 def _too_late_to_run(paths: GatewayPaths, receipt: GatewayInputReceipt) -> bool:
+    return _asked_long_ago(receipt) and not _prepared_request_exists(paths, receipt)
+
+
+def _asked_long_ago(receipt: GatewayInputReceipt) -> bool:
     asked_at = receipt.prepared_request.get("created_at")
-    return (isinstance(asked_at, (int, float)) and time.time() - asked_at > _LATE_REQUEUE_SECONDS
-            and not _prepared_request_exists(paths, receipt))
+    return isinstance(asked_at, (int, float)) and time.time() - asked_at > _LATE_REQUEUE_SECONDS
 
 
 # 函数用途: 太久以前的输入只结清回执，不执行；日志留下是哪一条、什么时候问的。
@@ -1996,6 +1999,9 @@ def _reconcile_bound_input(
                     from .input_target_observation import input_background_task_guard
                     locks.enter_context(input_background_task_guard(store, target_id))
             lifecycle = _input_target_lifecycle(paths, store, target_id, target_type=target_type)
+            if lifecycle == "unknown" and _asked_long_ago(receipt):
+                # 活着的任务每走一步都会取补充消息；这么多天没人取、又说不清死活的，就是当时没收尾的任务，按已结束结清。
+                lifecycle = "terminal"
             if lifecycle == "terminal":
                 store.guidance.recovery.settle_turn_locked(
                     turn_id, TurnEndSettlement(reject_reserved=True, settle_dead_submissions=False,
