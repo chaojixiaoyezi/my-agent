@@ -588,10 +588,13 @@ def test_guidance_unlink_failure_preserves_journal_retry(tmp_path, monkeypatch):
         cursor = row["cursor"]
         if row.get("errors"):
             break
-    assert failed and _guidance_exists(receipt) and not _guidance_exists(turn) and not _guidance_exists(input_path)
+    assert failed and _guidance_exists(receipt)
+    # 入库后两个引用随回执一起回滚，旧文件仍逐件退休。
+    rolled_back = kept_files.active_ref(receipt) is not None
+    assert _guidance_exists(turn) == rolled_back and _guidance_exists(input_path) == rolled_back
     assert row["cursor"]["journal_offset"] == 0
     _drain(home, time.time() + 31 * DAY, cursor=row["cursor"])
-    assert not _guidance_exists(receipt)
+    assert not _guidance_exists(receipt) and not _guidance_exists(turn) and not _guidance_exists(input_path)
 
 
 # LLM: 恢复batch不能只信游标中的线程ID，必须重新读原退休证明。

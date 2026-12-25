@@ -217,7 +217,7 @@ def retire_settled_thread(store, path, found, *, current, owner_root):
     claim, thread = found
     storage, thread_id = store.storage, thread.thread_id
     work = _Retire(owner_root)
-    if kept_files.active_ref(path) is not None:
+    if (ref := kept_files.active_ref(path)) is not None:
         try:
             with locked_file_transition(path, blocking=False), work.stack:
                 again, error = _read_claim_report(path)
@@ -247,9 +247,12 @@ def retire_settled_thread(store, path, found, *, current, owner_root):
                 if store.claims._retained_for_cancellation(
                         path, current=current, retention_seconds=THREAD_SETTLE_GRACE_SECONDS):
                     return 0
-                work.unlink_all()
-                if kept_files.remove(path, missing_ok=True):
-                    work.removed += 1
+                # 先确认原租约仍在，派生件清理完才提交删除。
+                with kept_files.transaction(ref.root, scope="user", wait_ms=0):
+                    if not kept_files.remove(path, missing_ok=True):
+                        return 0
+                    work.unlink_all()
+                work.removed += 1
         except (_Busy, BlockingIOError, FileNotFoundError):  # keep: busy or concurrently retired claim stays for next pass
             pass
         return work.removed

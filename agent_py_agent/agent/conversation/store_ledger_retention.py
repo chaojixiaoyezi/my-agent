@@ -206,7 +206,7 @@ class _LedgerPass:
     def unlink(self, path, expected):
         ref = kept_files.active_ref(path)
         if ref is not None:
-            if not kept_files.delete_row_cas(path, expected_revision=expected.revision, durable=True):
+            if not kept_files.delete_row_cas(path, expected_revision=expected.revision, durable=True, wait_ms=0):
                 if kept_files.exists(path):
                     raise _Keep("changed")
                 return
@@ -331,7 +331,7 @@ class _LedgerPass:
                 dedupe_path, dedupe_info = self.dedupe_candidate(current)
                 kept_ref = kept_files.active_ref(path)
                 tx_ctx = (
-                    kept_files.transaction(kept_ref.root, scope="user", durable=True)
+                    kept_files.transaction(kept_ref.root, scope="user", durable=True, wait_ms=0)
                     if kept_ref is not None
                     else ExitStack()
                 )
@@ -517,18 +517,18 @@ class _LedgerPass:
 
                     kept_ref = kept_files.active_ref(path)
                     assert kept_ref is not None
-                    for reference, reference_info in references:
-                        self.unlink(reference, reference_info)
-                    self.unlink(path, info)
                     resolved_scope = resolve_conv_db_scope(self.storage.root)
-                    if resolved_scope is not None:
-                        with kept_files.transaction(kept_ref.root, scope="user", durable=True) as conn:
+                    with kept_files.transaction(kept_ref.root, scope="user", durable=True, wait_ms=0) as conn:
+                        for reference, reference_info in references:
+                            self.unlink(reference, reference_info)
+                        self.unlink(path, info)
+                        if resolved_scope is not None:
                             conn.execute(
                                 "DELETE FROM conversation_guidance_entries "
                                 "WHERE conv_scope=? AND guidance_id=? AND status IN ('consumed', 'rejected')",
                                 (resolved_scope[1], current.entry.guidance_id),
                             )
-                        note_conv_db_mutation(*resolved_scope)
+                            note_conv_db_mutation(*resolved_scope)
                     return "retired"
                 for reference, reference_info in references:
                     self.unlink(reference, reference_info)
