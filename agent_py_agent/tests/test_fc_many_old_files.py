@@ -132,9 +132,9 @@ def test_a_large_pile_is_removed_behind_the_scenes(person, monkeypatch):
     monkeypatch.setattr(kept_files, "_OLDER_REMOVED_AT_ONCE_COUNT", 100)
     made, who, unlink = _old_wakes(person, _MANY), set(), kept_files._unlink_legacy_file_and_lock
 
-    def noted(path):
+    def noted(path, stamp):
         who.add(threading.current_thread().name)
-        return unlink(path)
+        return unlink(path, stamp)
 
     monkeypatch.setattr(kept_files, "_unlink_legacy_file_and_lock", noted)
     assert kept_files.switch_family(person, FAMILIES["user_ws_wake_handled"]) == {"imported": _MANY, "removed": 0}

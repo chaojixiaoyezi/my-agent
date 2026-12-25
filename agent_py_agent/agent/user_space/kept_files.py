@@ -36,7 +36,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 from ..common import step_looks
 from ..common.cache_freshness import CACHE_TRUST_AGE_SECONDS
-from ..common.nofollow_fs import NoFollowPathError, ensure_private_dir
+from ..common.nofollow_fs import NoFollowPathError, ensure_private_dir, open_directory_beneath
 from ..common.packed_body import PACKED_HEAD_SIZE_BYTES
 from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, sqlite_error_details
@@ -61,6 +61,7 @@ from .kept_file_families import (
     KeptFileRef,
     KeptScope,
     db_filename_for_scope,
+    extract_user_owner_root,
     families_for_scope,
     resolve_kept_dir_ref,
     resolve_kept_dirs,
@@ -2653,18 +2654,64 @@ def _stamp_of(info: os.stat_result) -> _FileStamp:
     return int(info.st_dev), int(info.st_ino), int(info.st_size), int(info.st_mtime_ns)
 
 
-def _file_stamp(path: Path) -> _FileStamp | None:
-    """旧文件此刻的身份：设备、inode、大小、改动时间；不在了是 None。"""
+# LLM: 个人的旧文件夹归这个人管，列完以后它可能被换成通向别人文件夹的链接。看、读、删都从这个人的根起逐级不跟随链接
+#   打开所在目录，再在目录句柄下按名字做：换成链接的打不开，别人的文件读不进来，也删不掉。
+# 函数用途: 个人目录下的旧文件给出所在目录的句柄；不在个人目录下、或系统没有目录句柄时给 None，按路径做。
+@contextmanager
+def _older_place(path: Path) -> Iterator[int | None]:
+    found = extract_user_owner_root(path.parts)
+    if found is None or not found[1] or os.open not in os.supports_dir_fd:
+        yield None
+        return
+    root, rest = found
+    descriptor = open_directory_beneath(root, rest[:-1], require_dir_fd=True)
     try:
-        return _stamp_of(path.lstat())
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def _look_in(place: int | None, path: Path) -> os.stat_result:
+    return os.stat(path if place is None else path.name, dir_fd=place, follow_symlinks=False)
+
+
+def _stamp_in(place: int | None, path: Path) -> _FileStamp | None:
+    try:
+        return _stamp_of(_look_in(place, path))
     except FileNotFoundError:  # absent: 没有这个旧文件，就没有要收走的东西
         return None
 
 
+def _gone_from(place: int | None, path: Path) -> bool:
+    """在看的那个目录里删一份；本来就不在了返回 False。"""
+    try:
+        os.unlink(path if place is None else path.name, dir_fd=place)
+    except FileNotFoundError:  # absent: 这一份（或它的锁文件）早就没有了
+        return False
+    return True
+
+
+def _file_stamp(path: Path) -> _FileStamp | None:
+    """旧文件此刻的身份：设备、inode、大小、改动时间；不在了是 None。"""
+    try:
+        with _older_place(path) as place:
+            return _stamp_in(place, path)
+    except FileNotFoundError:  # absent: 连它所在的文件夹都没有
+        return None
+
+
+def _database_stamp_in(place: int | None, path: Path) -> tuple[_FileStamp | None, ...]:
+    extras = (_stamp_in(place, Path(f"{path}{suffix}")) for suffix in ("-wal", "-journal"))
+    return _stamp_in(place, path), *(extra if extra is not None and extra[2] else None for extra in extras)
+
+
 def _database_stamp(path: Path) -> tuple[_FileStamp | None, ...]:
     """旧小库此刻的内容身份：主文件，加上不空的 -wal 和 -journal；只读打开会留下空的 -wal 和 -shm，不算变过。"""
-    extras = (_file_stamp(Path(f"{path}{suffix}")) for suffix in ("-wal", "-journal"))
-    return _file_stamp(path), *(extra if extra is not None and extra[2] else None for extra in extras)
+    try:
+        with _older_place(path) as place:
+            return _database_stamp_in(place, path)
+    except FileNotFoundError:  # absent: 连它所在的文件夹都没有
+        return None, None, None
 
 
 # LLM: 内容已经提交在库里，原件只是多余的副本；新版谁也不再看那个文件夹，晚一会儿删完没有人受影响。
@@ -2710,10 +2757,10 @@ def _awaiting_commit(conn: sqlite3.Connection | RuntimeWriteFence) -> list[Calla
 
 # LLM: 看的时候是普通文件，读的时候可能已经被换成链接或另一份文件；换上来的不是他的旧内容，不能接进他的库。
 # 函数用途: 读刚才看过的那一份旧文件；中途被换掉就报错，由外面把这一份留在原处。
-def _read_what_was_seen(path: Path, seen: os.stat_result) -> bytes:
+def _read_what_was_seen(place: int | None, path: Path, seen: os.stat_result) -> bytes:
     flags = os.O_RDONLY | os.__dict__.get("O_NOFOLLOW", 0) | os.__dict__.get("O_CLOEXEC", 0) | os.__dict__.get("O_BINARY", 0)
     try:
-        descriptor = os.open(path, flags)
+        descriptor = os.open(path if place is None else path.name, flags, dir_fd=place)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise NoFollowPathError(f"older file was replaced by a link while it was being read: {path}") from exc
@@ -2785,10 +2832,11 @@ class OlderFiles:
     def read(self, path: Path) -> bytes | None:
         """读一份旧文件；没有，或者不是普通文件，返回 None。"""
         try:
-            info = path.lstat()
-            if not stat_is_regular(info):
-                return None
-            body = _read_what_was_seen(path, info)
+            with _older_place(path) as place:
+                info = _look_in(place, path)
+                if not stat_is_regular(info):
+                    return None
+                body = _read_what_was_seen(place, path, info)
         except FileNotFoundError:  # absent: 旧文件在读之前已经被别处删掉，没有内容可接
             return None
         self._keep(self._files, path, _stamp_of(info))
@@ -2834,6 +2882,9 @@ class OlderFiles:
         conn = sqlite3.connect(f"{Path(os.path.abspath(path)).as_uri()}?mode=ro", uri=True, timeout=timeout)
         try:
             conn.execute("BEGIN")
+            conn.execute("SELECT count(*) FROM sqlite_master").fetchone()  # 到这里才真的打开文件
+            if _database_stamp(path) != stamp:
+                raise NoFollowPathError(f"older database was replaced while it was being opened: {path}")
             yield conn
         finally:
             conn.close()
@@ -2889,19 +2940,13 @@ class OlderFiles:
         for source in self._sources:
             settled = source.retire() and settled
         for path, stamp in self._files.items():
-            current = _file_stamp(path)
-            if current is not None and current != stamp:
-                settled = False
-                continue
             with _stays_when_stuck(path):
-                self.removed += _unlink_legacy_file_and_lock(path)
+                removed = _unlink_legacy_file_and_lock(path, stamp)
+                settled = removed is not None and settled
+                self.removed += bool(removed)
         for path, stamps in self._databases.items():
-            if _database_stamp(path) not in (stamps, (None, None, None)):  # 登记时没有、后来才出现的也不是这一份
-                settled = False
-                continue
             with _stays_when_stuck(path):
-                for suffix in ("", "-wal", "-shm", "-journal", ".lock", ".generation.lock", ".recovery-intent.json"):
-                    Path(f"{path}{suffix}").unlink(missing_ok=True)
+                settled = _unlink_older_database(path, stamps) and settled
         for action, _ in self._afterwards:
             with _held_when_bad("afterwards"), _stays_when_stuck("afterwards"):
                 action()
@@ -2983,19 +3028,30 @@ def look_again(root: Path, name: str, *, scope: KeptScope = "user") -> None:
     _CHECKED_LEGACY_FAMILIES.discard(f"{scope}:{root}:{name}")
 
 
-def _unlink_legacy_file_and_lock(file_path: Path) -> bool:
-    removed = False
+def _unlink_legacy_file_and_lock(file_path: Path, stamp: _FileStamp) -> bool | None:
+    """原件还是读的时候那一份就连同锁文件删掉，返回删没删；变过了不删，返回 None。看和删用同一个目录句柄。"""
     try:
-        file_path.unlink()
-        removed = True
-    except FileNotFoundError:  # absent: legacy file already unlinked
-        pass
-    lock_path = file_path.with_name(file_path.name + ".lock")
+        with _older_place(file_path) as place:
+            if _stamp_in(place, file_path) not in (stamp, None):
+                return None
+            removed = _gone_from(place, file_path)
+            _gone_from(place, file_path.with_name(file_path.name + ".lock"))
+            return removed
+    except FileNotFoundError:  # absent: 连它所在的文件夹都没有了
+        return False
+
+
+def _unlink_older_database(path: Path, stamps: tuple[_FileStamp | None, ...]) -> bool:
+    """旧小库还是读的时候那一份就连同旁边的文件删掉；变过了、或登记时没有后来才出现的，不是这一份，不删，返回 False。"""
     try:
-        lock_path.unlink()
-    except FileNotFoundError:  # absent: companion lock sidecar does not exist
+        with _older_place(path) as place:
+            if _database_stamp_in(place, path) not in (stamps, (None, None, None)):
+                return False
+            for suffix in ("", "-wal", "-shm", "-journal", ".lock", ".generation.lock", ".recovery-intent.json"):
+                _gone_from(place, Path(f"{path}{suffix}"))
+    except FileNotFoundError:  # absent: 连它所在的文件夹都没有了
         pass
-    return removed
+    return True
 
 
 # 接旧文件时一叠的份数：一叠读一次、写一次。

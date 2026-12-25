@@ -8,6 +8,7 @@ import os
 import sqlite3
 import threading
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 
@@ -119,10 +120,10 @@ def test_an_original_that_cannot_be_removed_costs_nothing_else(person, monkeypat
     made, unlink, told = _old_wakes(person, 3), kept_files._unlink_legacy_file_and_lock, []
     stuck = next(iter(made))
 
-    def fails_once(path):
+    def fails_once(path, stamp):
         if path == stuck:
             raise OSError(errno.EIO, "input/output error")
-        return unlink(path)
+        return unlink(path, stamp)
 
     monkeypatch.setattr(kept_files, "_unlink_legacy_file_and_lock", fails_once)
     with caplog.at_level(logging.ERROR, logger=kept_files.__name__), kept_files.transaction(person, scope="user"):
@@ -152,7 +153,7 @@ def test_a_file_swapped_while_it_is_read_is_not_taken_in(person, tmp_path, monke
     native = os.open
 
     def swapped(path, *args, **options):
-        if os.fspath(path) == os.fspath(target) and not os.path.lexists(f"{target}.was"):
+        if Path(path).name == target.name and not os.path.lexists(f"{target}.was"):
             os.rename(target, f"{target}.was")
             if put_there == "link":
                 os.symlink(secret, target)
@@ -167,3 +168,34 @@ def test_a_file_swapped_while_it_is_read_is_not_taken_in(person, tmp_path, monke
         kept_files.read(target)
     assert "OLDER_SOURCE_HELD" in caplog.text
     assert secret.read_text(encoding="utf-8") == '{"secret": 1}' and os.path.lexists(target)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="链接要特权")
+@pytest.mark.parametrize("moment", ["before_reading", "before_removing"])
+def test_a_folder_that_becomes_a_link_leads_to_nobody_elses_database(person, tmp_path, moment):
+    """旧小库所在的文件夹中途被换成通向别人文件夹的链接：别人的库读不进来，也删不掉。"""
+    folder, other = person / "conversations" / "messages", tmp_path / "owners" / "local" / "other" / "messages"
+    for place, body in ((folder, "mine"), (other, "theirs")):
+        place.mkdir(parents=True)
+        with closing(sqlite3.connect(place / "small.sqlite3")) as conn, conn:
+            conn.execute("CREATE TABLE notes(body)")
+            conn.execute("INSERT INTO notes VALUES(?)", (body,))
+    older, mine, theirs = kept_files.OlderFiles(), folder / "small.sqlite3", other / "small.sqlite3"
+
+    def swap():
+        folder.rename(folder.with_name("messages-was"))
+        folder.symlink_to(other)
+
+    if moment == "before_reading":
+        native = sqlite3.connect
+        with pytest.MonkeyPatch.context() as patch, pytest.raises(kept_files.NoFollowPathError):
+            patch.setattr(sqlite3, "connect", lambda *args, **options: (swap(), native(*args, **options))[1])
+            with older.database(mine) as conn:
+                conn.execute("SELECT body FROM notes").fetchall()
+    else:
+        with older.database(mine) as conn:
+            assert conn.execute("SELECT body FROM notes").fetchall() == [("mine",)]
+        swap()
+    older.retire()
+    with closing(sqlite3.connect(theirs)) as conn:
+        assert conn.execute("SELECT body FROM notes").fetchall() == [("theirs",)]
