@@ -247,30 +247,37 @@ from ..common.json_io import write_private_text_file_atomic
 """
 
 
+_APPEND_1203 = """
+from agent_py_agent.agent.memory_archive import tokens as old
+assert Path(old.__file__).resolve() == Path.cwd() / 'agent_py_agent/agent/memory_archive/tokens.py'
+root, session_id = Path(sys.argv[1]), sys.argv[2]
+print(json.dumps(old.append_session_token_usage(root, usage=old.TurnTokenUsage(
+    session_id, 't4', 400, 0, 0, '2026-12-04T10:04:00Z'))))
+"""
+
+
+# 1203 的原样源码放在自己的目录里，由子进程去跑，不在新版进程里加载。
 @pytest.fixture(scope="module")
-def tokens_1203():
+def tokens_1203(tmp_path_factory):
+    from agent_py_agent.tests._old_release_trees import archive, has_history
+
     revision = "ab49748e153dcd5cbbd1cb1086f8eb0d6393ae2e"
-    source_path = f"{revision}:agent_py_agent/agent/memory_archive/tokens.py"
     repo = Path(__file__).resolve().parents[2]
-    result = subprocess.run(["git", "show", source_path], cwd=repo, capture_output=True, text=True, check=False)
-    if result.returncode == 0:
-        source = result.stdout
-        assert _TOKENS_1203_USAGE in source
-        assert _TOKENS_1203_APPEND in source
-        source_lines = set(source.splitlines())
-        assert all(line in source_lines for line in _TOKENS_1203_IMPORTS.splitlines() if line)
-    else:
-        if (repo / ".git").exists():
-            shallow = subprocess.check_output(["git", "rev-parse", "--is-shallow-repository"], cwd=repo, text=True)
-            if shallow.strip() != "true":
-                result.check_returncode()
-        source = "\n\n".join((_TOKENS_1203_IMPORTS, _TOKENS_1203_USAGE, _TOKENS_1203_APPEND))
-    module = ModuleType("agent_py_agent.agent.memory_archive._tokens_1203")
-    module.__package__ = "agent_py_agent.agent.memory_archive"
-    with pytest.MonkeyPatch.context() as modules:
-        modules.setitem(sys.modules, module.__name__, module)
-        exec(compile(source, source_path, "exec"), vars(module))
-    return module
+    if not has_history():
+        pytest.skip("the exact 1203 writer needs a local Git checkout; run this whole file there too")
+    found = subprocess.run(["git", "cat-file", "-e", f"{revision}^{{commit}}"], cwd=repo, check=False)
+    if found.returncode != 0:
+        shallow = subprocess.check_output(["git", "rev-parse", "--is-shallow-repository"], cwd=repo, text=True)
+        if shallow.strip() == "true":
+            pytest.skip("shallow checkout has no 1203 object; run this whole file in a full checkout")
+        found.check_returncode()
+    tree = archive(tmp_path_factory.mktemp("writer-1203") / "src", revision)
+    source = (tree / "agent_py_agent/agent/memory_archive/tokens.py").read_text(encoding="utf-8")
+    assert _TOKENS_1203_USAGE in source
+    assert _TOKENS_1203_APPEND in source
+    source_lines = set(source.splitlines())
+    assert all(line in source_lines for line in _TOKENS_1203_IMPORTS.splitlines() if line)
+    return tree
 
 
 @pytest.mark.parametrize(
@@ -282,6 +289,8 @@ def test_token_ledger_round_trip_through_1203(token_owner, tokens_1203, original
 
     from agent_py_agent.agent.memory_archive import tokens
     from agent_py_agent.agent.user_space import kept_files
+    from agent_py_agent.cli.kept_export import export_person
+    from agent_py_agent.tests._old_release_trees import child
     from agent_py_agent.tests.kept_helpers import kept_bytes, kept_mtime_ns
 
     session_id = "session"
@@ -297,30 +306,30 @@ def test_token_ledger_round_trip_through_1203(token_owner, tokens_1203, original
     assert carry["turn_id"] == "__sqlite_carry__"
     assert carry["synthetic_carry"] is True
     assert (carry["turn_total"], latest["turn_id"]) == (300, "t3")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    # 退回：先把库里的账写回旧文件，再让 1203 自己的程序在子进程里记一轮。
+    export_person(token_owner)
+    assert os.path.lexists(path)
     if original_v1_view:
         # e7b3bf0e8 的 v1 读视图只发布末轮，尚未发布合成进位或新版标记。
         path.write_text(json.dumps({
             "session_id": session_id, "turn_count": 3, "cumulative_tokens": 600,
             "created_at": latest["created_at"], "turns": [latest],
         }), encoding="utf-8")
-    else:
-        path.write_bytes(kept_bytes(path))
-    old_receipt = tokens_1203.append_session_token_usage(token_owner, usage=tokens_1203.TurnTokenUsage(
-        session_id, "t4", 400, 0, 0, "2026-12-04T10:04:00Z",
-    ))
+    old_receipt = child(tokens_1203, _APPEND_1203, token_owner, session_id)
+    # 再升上来：关掉连接，新版从 1203 写下的旧文件重新接手。
+    kept_files.close_connections(token_owner, scope="user")
     assert old_receipt["path"] == str(path)
     assert old_receipt["cumulative_tokens"] == expected_1203_total
-    path.unlink(missing_ok=True)
     old_bytes = kept_bytes(path)
     before_append = tokens.materialize_session_token_ledger_json(token_owner, session_id)
     assert (before_append["turn_count"], before_append["cumulative_tokens"]) == (4, 1000)
     assert [turn["turn_id"] for turn in before_append["turns"]] == expected_ids[:4]
     assert kept_bytes(path) == old_bytes
+    # 新版从旧文件接手：1203 记下的 t4 进库，而且只进一次。
     with closing(sqlite3.connect(token_owner / "runtime.db")) as db:
         assert db.execute(
-            "SELECT turn_id FROM tok_turns WHERE session_id = ? AND turn_id = 't4'", (session_id,),
-        ).fetchone() is None
+            "SELECT COUNT(*) FROM tok_turns WHERE session_id = ? AND turn_id = 't4'", (session_id,),
+        ).fetchone() == (1,)
 
     fifth_turn = tokens.TurnTokenUsage(session_id, "t5", 500, 0, 0, "2026-12-04T10:05:00Z")
     receipt = tokens.append_session_token_usage(token_owner, usage=fifth_turn)

@@ -20,10 +20,11 @@ from agent_py_agent.agent.memory_archive.tool_output_externalizer import (
     ExternalizeToolOutputRequest,
     externalize_tool_output_record,
 )
-from agent_py_agent.agent.user_space import owner_maintenance
+from agent_py_agent.agent.user_space import kept_files, owner_maintenance
 from agent_py_agent.agent.user_space.run_dir_pack import read_packed_run_files
 from agent_py_agent.agent.user_space.storage_activation import Activation
 from agent_py_agent.agent.user_space.task_record_pack import read_packed_task_files
+from agent_py_agent.cli.kept_export import export_person
 from agent_py_agent.tests.test_fr_monitor_run_pack import (
     CHANNELS,
     NOW,
@@ -152,11 +153,14 @@ def test_packed_tools_and_promoted_link_visible_to_1208(tmp_path, monkeypatch, c
     assert any(p.endswith(".blob") for p in bodies)
     expected = dict(task="completed", member=True, outputs=refs, calls=["small"], external=list(refs))
 
+    # 退回 1208：先把库里的记录写回旧文件，再让 1208 自己的程序去读；之后新版从旧文件重新接手。
     def read_old():
         tree, child = release_1208
+        export_person(env.root)
         proc = subprocess.run([sys.executable, "-B", "-X", "gil=0", "-c", _READ], cwd=tree, env=child,
                               input=json.dumps([str(env.root), str(store.storage.root), thread, task, list(refs)]),
                               text=True, capture_output=True, timeout=90)
+        kept_files.close_connections(env.root, scope="user")
         assert proc.returncode == 0, proc.stderr
         return json.loads(proc.stdout)
 
