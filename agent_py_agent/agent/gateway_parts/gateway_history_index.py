@@ -368,13 +368,14 @@ class GatewayHistoryIndex:
             if not waiting:
                 return
             after = waiting[-1][0]
-            answers = [(seq, *self._answer_of(request_id)) for seq, request_id in waiting]
+            answers = [(seq, request_id, *self._answer_of(request_id)) for seq, request_id in waiting]
             with self._writer_connection() as conn:
-                self._write_appends(conn, [_entry(response) for _seq, response, _again in answers if response], list,
+                self._write_appends(conn, [_entry(response) for _seq, _rid, response, _again in answers if response], list,
                                     lambda _staged: None)
             with kept_files.transaction(self.paths.root, scope="gateway", durable=False) as conn:
-                conn.executemany("DELETE FROM gateway_history_waiting WHERE seq=?",
-                                 [(seq,) for seq, _response, again in answers if not again])
+                # 队空后行号可被复用，只确认自己刚抄过的请求。
+                conn.executemany("DELETE FROM gateway_history_waiting WHERE seq=? AND request_id=?",
+                                 [(seq, rid) for seq, rid, _response, again in answers if not again])
 
     # 函数用途: 取一个请求的规范答复；读不出来时给 None，并说明下次还值不值得再读。
     def _answer_of(self, request_id: str) -> tuple[dict | None, bool]:
