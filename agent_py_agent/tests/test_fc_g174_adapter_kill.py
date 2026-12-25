@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_py_agent.tests.support import g174_adapter_kill as g174_support
 from agent_py_agent.tests.support.g174_adapter_kill import (
     G174AdapterKillHarness,
     G174MockLLMServer,
@@ -36,8 +37,22 @@ def g174_env(tmp_path: Path, request: pytest.FixtureRequest):
         mock_llm.close()
 
 
-def test_g174_s1_kill_after_put_before_claim(g174_env: G174AdapterKillHarness) -> None:
+def test_g174_s1_kill_after_put_before_claim(
+    g174_env: G174AdapterKillHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """场景 1：消息刚登记（put_if_absent 之后），还没认领时杀适配器。"""
+    orig_template = g174_support._ADAPTER_SITECUSTOMIZE_TEMPLATE
+    patched_template = orig_template.replace(
+        "def _hook_claim(self, observed, *, owner, now, ttl):",
+        "def _hook_claim(self, observed, *, owner, now, ttl, ahead=None):",
+    ).replace(
+        "return _orig_claim(self, observed, owner=owner, now=now, ttl=ttl)",
+        "return _orig_claim(self, observed, owner=owner, now=now, ttl=ttl, ahead=ahead)",
+    )
+    assert patched_template != orig_template
+    monkeypatch.setattr(g174_support, "_ADAPTER_SITECUSTOMIZE_TEMPLATE", patched_template)
+
     target_tok = "TOK_S1_TARGET"
     hook_ready = g174_env.tmp_path / "s1.ready"
     g174_env.start_gateway()

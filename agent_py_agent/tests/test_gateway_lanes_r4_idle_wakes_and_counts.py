@@ -22,14 +22,18 @@ from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
     publishing_terminal_projection,
     register_recovery_target_waker,
 )
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.cli import gateway_loops
 from agent_py_agent.cli.gateway_loops import (
+    _PROJECTION_SITE,
     _RECONCILE_SITE,
+    _RECOVERY_OBSERVE_SECONDS,
     LaneIdle,
     LoopErrorBackoff,
     _DispatcherMaintenanceLanes,
     _RequestDispatcher,
 )
+from agent_py_agent.tests.kept_helpers import kept_exists, put_kept
 
 
 class _FakeClock:
@@ -87,18 +91,18 @@ class TestGatewayLanesR4IdleWakesAndCounts(unittest.TestCase):
             }
             with publishing_terminal_projection(self.root, rid):
                 write_json_file_atomic(canonical, payload, durability="terminal")
-                # Crash-safe: pending=1 is already durably recorded before publish exits,
-                # while premature waker firing is suppressed until marker publish completes.
                 self.assertEqual(received, [])
-                rows = RecoveryPendingIndex(self.root).versions("terminal", (rid,))
-                self.assertEqual([(k, p) for k, _v, p in rows], [(rid, 1)])
-
                 write_json_file_atomic(self.paths.done / f"{rid}.json", payload)
                 display = recovery.gateway_terminal_response_projection(self.paths, rid, response)
                 recovery.publish_terminal_response_projection(self.paths, rid, display)
                 recovery.mark_gateway_terminal_projection_complete(self.paths, rid, response)
 
-            self.assertEqual(received, [rid])
+            # Normal closeout commits in one transaction: no pending debt and no wake.
+            self.assertEqual(received, [])
+            index = RecoveryPendingIndex(self.root)
+            self.assertEqual(index.inproc_pending_state("terminal"), (False, ()))
+            rows_after = index.versions("terminal", (rid,))
+            self.assertEqual([(k, p) for k, _v, p in rows_after], [(rid, 0)])
 
             dispatcher = _RequestDispatcher.__new__(_RequestDispatcher)
             dispatcher.paths = self.paths
@@ -112,12 +116,10 @@ class TestGatewayLanesR4IdleWakesAndCounts(unittest.TestCase):
                 "repair_gateway_terminal_projections",
                 side_effect=lambda *a, **kw: full_repairs.append(1) or (0, []),
             ):
-                wait = dispatcher._projection_lane_step(woken=True, target_ids=(rid,))
+                wait = dispatcher._projection_lane_step(woken=True)
 
             self.assertIsInstance(wait, LaneIdle)
             self.assertEqual(len(full_repairs), 0)
-            rows_after = RecoveryPendingIndex(self.root).versions("terminal", (rid,))
-            self.assertEqual([(k, p) for k, _v, p in rows_after], [(rid, 0)])
         finally:
             unregister()
 
@@ -127,11 +129,98 @@ class TestGatewayLanesR4IdleWakesAndCounts(unittest.TestCase):
         try:
             rid = "gwreq-partial-002"
             canonical = self.paths.terminal / f"{rid}.json"
-            with self.assertRaises(RuntimeError):
-                with publishing_terminal_projection(self.root, rid):
-                    write_json_file_atomic(canonical, {"id": rid}, durability="terminal")
-                    raise RuntimeError("simulated marker failure")
-            self.assertEqual(received, [rid])
+            response = {"id": rid, "ok": True, "status": "completed", "answer": "done"}
+            payload = recovery._terminal_gateway_request_payload(
+                rid,
+                {"id": rid, "kind": "ask", "prompt": "hi"},
+                response,
+            )
+
+            dispatcher = _RequestDispatcher.__new__(_RequestDispatcher)
+            dispatcher.paths = self.paths
+            dispatcher.bootstrap_agent = SimpleNamespace(
+                config=SimpleNamespace(retention_scan_slice_entries=64, retention_scan_slice_ms=500),
+            )
+            dispatcher._commit_background_segment = lambda operation, watermark: operation()
+            dispatcher._terminal_projection_startup = True
+            dispatcher._projection_backoff = LoopErrorBackoff()
+
+            lanes = _DispatcherMaintenanceLanes(dispatcher)
+            clock = _FakeClock(start=100.0)
+            lanes._projection_wake = clock
+            orig_stop_wait = lanes._stop.wait
+            stop_wait_calls = 0
+
+            def fake_stop_wait_guarded(seconds=None):
+                nonlocal stop_wait_calls
+                stop_wait_calls += 1
+                if lanes._stop.is_set() or stop_wait_calls > 1000 or clock.now >= 400.0:
+                    lanes._stop.set()
+                    clock.set()
+                    return True
+                if seconds and seconds > 0:
+                    clock.now += seconds
+                return False
+
+            lanes._stop.wait = fake_stop_wait_guarded
+
+            idle_skips = 0
+            planted_at: list[float] = []
+            repaired_events: list[tuple[float, int]] = []
+            repair_calls: list[tuple[float, int, list[str]]] = []
+            orig_repair = gateway_loops.repair_gateway_terminal_projections
+            orig_step = lanes._projection_step
+
+            def spy_step():
+                nonlocal idle_skips
+                wait = orig_step()
+                if not dispatcher._terminal_projection_startup and not lanes._projection_step_full_checked:
+                    idle_skips += 1
+                return wait
+
+            def spy_repair(*args, **kwargs):
+                kwargs["deadline"] = None
+                projected, errors = orig_repair(*args, **kwargs)
+                repair_calls.append((clock.now, projected, list(errors)))
+                if projected > 0:
+                    repaired_events.append((clock.now, projected))
+                return projected, errors
+
+            def on_wait(_seconds):
+                if clock.now >= 400.0:
+                    lanes._stop.set()
+                    clock.set()
+                    return
+                if not dispatcher._terminal_projection_startup and idle_skips >= 1 and not planted_at:
+                    put_kept(canonical, payload)
+                    kept_files.set_pending_cas(canonical, 1)
+                    planted_at.append(clock.now)
+                elif planted_at and clock.now >= planted_at[0] + _RECOVERY_OBSERVE_SECONDS * 2.5:
+                    lanes._stop.set()
+                    clock.set()
+
+            clock.on_wait = on_wait
+            with (
+                patch.object(gateway_loops, "time", clock),
+                patch.object(gateway_loops, "repair_gateway_terminal_projections", side_effect=spy_repair),
+            ):
+                lanes._run(_PROJECTION_SITE, spy_step)
+            lanes._stop.wait = orig_stop_wait
+
+            self.assertEqual(received, [])
+            self.assertTrue(planted_at, f"unsettled terminal debt should have been planted (idle_skips={idle_skips}, clock={clock.now})")
+            self.assertEqual(
+                len(repaired_events),
+                1,
+                f"expected exactly one repair, got {repaired_events}; repair_calls={repair_calls}",
+            )
+            self.assertEqual(repaired_events[0][1], 1)
+            elapsed = repaired_events[0][0] - planted_at[0]
+            self.assertGreaterEqual(elapsed, 0.0)
+            self.assertLessEqual(elapsed, _RECOVERY_OBSERVE_SECONDS + 2.0)
+            self.assertTrue(kept_exists(self.paths.done / f"{rid}.json"))
+            rows_after = RecoveryPendingIndex(self.root).versions("terminal", (rid,))
+            self.assertEqual([(k, p) for k, _v, p in rows_after], [(rid, 0)])
         finally:
             unregister()
 
@@ -150,20 +239,56 @@ class TestGatewayLanesR4IdleWakesAndCounts(unittest.TestCase):
         dispatcher._reconcile_backoff = LoopErrorBackoff()
 
         lanes = _DispatcherMaintenanceLanes(dispatcher)
+        clock = _FakeClock(start=100.0)
+        lanes._reconcile_wake = clock
+        orig_stop_wait = lanes._stop.wait
+        stop_wait_calls = 0
+
+        def fake_stop_wait(seconds=None):
+            nonlocal stop_wait_calls
+            stop_wait_calls += 1
+            if lanes._stop.is_set() or stop_wait_calls > 1000 or clock.now >= 400.0:
+                lanes._stop.set()
+                clock.set()
+                return True
+            if seconds and seconds > 0:
+                clock.now += seconds
+            return False
+
+        lanes._stop.wait = fake_stop_wait
+
+        idle_skips = 0
         written_at: list[float] = []
         seen_at: list[float] = []
         seen_paths: list[Path] = []
-        processed = threading.Event()
-        wait_calls = 0
+        orig_settle = delivery._settle_receipt_page
+        orig_reconcile = gateway_loops.reconcile_gateway_input_receipts
+        orig_step = lanes._reconcile_step
 
-        orig_wait = lanes._wait_recovery_lane
+        def spy_step():
+            nonlocal idle_skips
+            wait = orig_step()
+            if not dispatcher._input_reconcile_startup and not lanes._reconcile_step_full_checked:
+                idle_skips += 1
+            return wait
 
-        def wait_then_spawn_external(site, wait, database, wake, before):
-            nonlocal wait_calls
-            result = orig_wait(site, wait, database, wake, before)
-            if not dispatcher._input_reconcile_startup and wait_calls == 0 and not lanes._stop.is_set():
-                wait_calls += 1
-                # Spawn a real separate Python process between two idle ticks.
+        def spy_reconcile(*args, **kwargs):
+            kwargs["deadline"] = None
+            return orig_reconcile(*args, **kwargs)
+
+        def spy_settle(paths, agent, page, summary, *args, **kwargs):
+            for item in page:
+                seen_paths.append(item)
+                if item == receipt_path:
+                    seen_at.append(clock.now)
+            return orig_settle(paths, agent, page, summary, *args, **kwargs)
+
+        def on_wait(_seconds):
+            if clock.now >= 400.0:
+                lanes._stop.set()
+                clock.set()
+                return
+            if not dispatcher._input_reconcile_startup and idle_skips >= 1 and not written_at:
                 subprocess.run(
                     [
                         sys.executable,
@@ -171,45 +296,44 @@ class TestGatewayLanesR4IdleWakesAndCounts(unittest.TestCase):
                         (
                             "import pathlib, sys; "
                             "from agent_py_agent.agent.user_space import kept_files; "
+                            "from agent_py_agent.agent.gateway_parts import input_delivery_service as d; "
                             "from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic; "
                             "kept_files.declare_writable_process(); "
-                            "write_json_file_atomic(pathlib.Path(sys.argv[1]), {'id': 'ext-rcpt-001'})"
+                            "p = pathlib.Path(sys.argv[1]); "
+                            "prep = {'id': 'ext-rcpt-001', 'kind': 'ask', 'goal': 'ext', 'metadata': {'client_input_digest': 'dig-ext-001'}}; "
+                            "r = d.GatewayInputReceipt(request_id='ext-rcpt-001', client_input_digest=d._prepared_request_digest(prep), "
+                            "client_message_id='ext-rcpt-001', state='consumed', prepared_request=prep, "
+                            "prepared_payload_digest=d._prepared_payload_digest(prep), guidance_dedupe_key='ext-rcpt-001'); "
+                            "write_json_file_atomic(p, r.to_dict()); "
+                            "kept_files.set_pending_cas(p, 1)"
                         ),
                         str(receipt_path),
                     ],
                     check=True,
                 )
-                written_at.append(time.monotonic())
-            return result
+                written_at.append(clock.now)
+            elif written_at and clock.now >= written_at[0] + _RECOVERY_OBSERVE_SECONDS * 2.5:
+                lanes._stop.set()
+                clock.set()
 
-        def spy_settle(paths, agent, page, summary, *args):
-            for item in page:
-                seen_paths.append(item)
-                if item == receipt_path:
-                    seen_at.append(time.monotonic())
-                    processed.set()
-                    lanes._stop.set()
-            return summary
-
-        lanes._wait_recovery_lane = wait_then_spawn_external
+        clock.on_wait = on_wait
         with (
+            patch.object(gateway_loops, "time", clock),
             patch.object(inbox_fairness, "reconcile_gateway_inbox", return_value=None),
+            patch.object(gateway_loops, "reconcile_gateway_input_receipts", side_effect=spy_reconcile),
             patch.object(delivery, "_settle_receipt_page", side_effect=spy_settle),
         ):
-            worker = threading.Thread(
-                target=lanes._run, args=(_RECONCILE_SITE, lanes._reconcile_step), daemon=True,
-            )
-            worker.start()
-            try:
-                got = processed.wait(timeout=4.0)
-            finally:
-                lanes.stop(2.0)
-                worker.join(timeout=2.0)
+            lanes._run(_RECONCILE_SITE, spy_step)
+        lanes._stop.wait = orig_stop_wait
 
-        self.assertTrue(written_at, "external subprocess should have written between two idle ticks")
-        self.assertTrue(got, "external receipt written between ticks was not processed on the next tick")
-        self.assertIn(receipt_path, seen_paths)
-        self.assertLessEqual(seen_at[0] - written_at[0], 1.0)
+        self.assertTrue(
+            written_at,
+            f"external subprocess should have written between two idle ticks (idle_skips={idle_skips}, clock={clock.now})",
+        )
+        self.assertEqual(seen_paths.count(receipt_path), 1, f"expected receipt to be seen once, got {seen_paths}")
+        elapsed = seen_at[0] - written_at[0]
+        self.assertGreaterEqual(elapsed, 0.0)
+        self.assertLessEqual(elapsed, _RECOVERY_OBSERVE_SECONDS + 2.0)
 
     def test_90s_audit_fallback_runs_real_full_check_without_directory_stamp(self) -> None:
         (self.root / "input_receipts").mkdir(parents=True, exist_ok=True)

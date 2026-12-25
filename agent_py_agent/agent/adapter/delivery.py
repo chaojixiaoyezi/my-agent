@@ -1101,8 +1101,7 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
         """修复有限写前责任，并按原目录游标发现升级前的回送。"""
         if self.root is None:
             return
-        kept_target = self._kept_target(create=False)
-        if kept_target is not None:
+        if self._kept_in_database():
             with self._lock:
                 now = monotonic()
                 if now >= self._pending_storage_due_at:
@@ -1179,6 +1178,15 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
 
     def _kept_target(self, *, create: bool = True, read_family=None):
         return _resolve_kept_delivery_target(self.root, create=create, read_family=read_family)
+
+    # LLM: 只问"这本账归不归库管"，不建目录、不搬旧账、不读库。那些是收发进门时做的；维护是可做可不做的事，
+    #   它读不到库也不能让已经备好的回复晚一拍。
+    # 函数用途: 待回送这本账是不是在库里。
+    def _kept_in_database(self) -> bool:
+        from ..user_space import kept_files
+
+        ref = kept_files.resolve_kept_dir_ref(self.root / "pending")
+        return ref is not None and (kept_files.is_writable_process() or kept_files.is_family_marked(ref.root, ref.family))
 
     def was_sent(self, stable_id: str) -> bool:
         if stable_id in self._volatile_sent:

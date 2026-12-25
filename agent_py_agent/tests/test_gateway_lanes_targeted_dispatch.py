@@ -31,6 +31,7 @@ from agent_py_agent.cli.gateway_loops import (
     LoopErrorBackoff,
     _RequestDispatcher,
 )
+from agent_py_agent.tests.kept_helpers import put_kept
 
 
 def _write_receipt(paths, request_id: str, *, state: str = "consumed", pending: bool = False) -> Path:
@@ -71,23 +72,61 @@ class TestGatewayLanesTargetedDispatch(unittest.TestCase):
         received: list[str] = []
         unregister = register_recovery_target_waker(self.root, "receipt", received.append)
         try:
+            # Normal closeout writes everything in one transaction: no pending debt and no wake.
             _write_receipt(self.paths, "gwreq-001", state="consumed")
-            self.assertEqual(received, ["gwreq-001"])
+            self.assertEqual(received, [])
 
             index = RecoveryPendingIndex(self.root)
+            self.assertEqual(index.inproc_pending_state("receipt"), (False, ()))
+            clean_rows = {rid: pending for rid, _ver, pending in index.versions("receipt", ("gwreq-001",))}
+            self.assertEqual(clean_rows.get("gwreq-001"), 0)
+
+            # Intentionally plant an unsettled debt via put_kept and verify it is tracked and repaired once.
+            debt_prepared = {
+                "id": "gwreq-002",
+                "kind": "ask",
+                "goal": "test input",
+                "metadata": {"client_input_digest": "test-digest-gwreq-002"},
+            }
+            debt_receipt = delivery.GatewayInputReceipt(
+                request_id="gwreq-002",
+                client_input_digest=delivery._prepared_request_digest(debt_prepared),
+                client_message_id="gwreq-002",
+                state="consumed",
+                prepared_request=debt_prepared,
+                prepared_payload_digest=delivery._prepared_payload_digest(debt_prepared),
+                guidance_dedupe_key="gwreq-002",
+            )
+            debt_path = delivery.gateway_input_receipt_path(self.paths, "gwreq-002")
+            put_kept(debt_path, debt_receipt.to_dict())
+            kept_files.set_pending_cas(debt_path, 1)
+            self.assertEqual(received, [])
+
             has_debt, debt_ids = index.inproc_pending_state("receipt")
             self.assertIs(has_debt, True)
-            self.assertIn("gwreq-001", debt_ids)
+            self.assertEqual(debt_ids, ("gwreq-002",))
 
-            delivery.reconcile_gateway_input_receipts(
+            summary = delivery.reconcile_gateway_input_receipts(
                 self.paths,
                 SimpleNamespace(config=SimpleNamespace()),
                 limit=64,
-                target_ids=("gwreq-001",),
+                target_ids=("gwreq-002",),
             )
+            self.assertEqual(summary["checked"], 1)
+            self.assertEqual(summary["errors"], 0)
             has_debt_after, debt_after = index.inproc_pending_state("receipt")
             self.assertNotEqual(has_debt_after, True)
             self.assertEqual(debt_after, ())
+            rows_after = {rid: pending for rid, _ver, pending in index.versions("receipt", ("gwreq-002",))}
+            self.assertEqual(rows_after.get("gwreq-002"), 0)
+
+            second = delivery.reconcile_gateway_input_receipts(
+                self.paths,
+                SimpleNamespace(config=SimpleNamespace()),
+                limit=64,
+                target_ids=("gwreq-002",),
+            )
+            self.assertEqual(second["checked"], 0)
         finally:
             unregister()
 

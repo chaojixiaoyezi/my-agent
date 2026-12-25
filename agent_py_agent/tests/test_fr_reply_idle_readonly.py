@@ -185,39 +185,42 @@ def test_busy_index_does_not_cost_ready_replies_a_pass(tmp_path, monkeypatch, ch
     sent = []
     worker = GatewayReplyDeliveryWorker(store, poll_response=lambda _: "ready",
         deliver_response=lambda row, text: sent.append((row.stable_id, text)) or True)
-    row, created = worker.enqueue(PendingGatewayReply("fixture-ready", channel, user, "fixture-message"))
-    assert created
-    native, busy = delivery.private_projection_connection, []
+    kept_files.close_connections(tmp_path / "gateway", scope="gateway")
+    with kept_files.writable_process_scope(False):
+        row, created = worker.enqueue(PendingGatewayReply("fixture-ready", channel, user, "fixture-message"))
+        assert created
+        native, busy = delivery.private_projection_connection, []
 
-    def close_elsewhere(closer):
-        assert closer.execute("PRAGMA locking_mode=EXCLUSIVE").fetchone() == ("exclusive",)
-        closer.execute("BEGIN IMMEDIATE")
-        busy.append(index)
+        def close_elsewhere(closer):
+            assert closer.execute("PRAGMA locking_mode=EXCLUSIVE").fetchone() == ("exclusive",)
+            closer.execute("BEGIN IMMEDIATE")
+            busy.append(index)
 
-    @contextmanager
-    def projection(path, **options):
-        if options.get("blocking") is not False or busy:
-            with native(path, **options) as db:
-                yield db
-            return
-        if "deadline" in options:
-            options["deadline"] += 60  # 布景自己花的时间不算进产品那几十毫秒的读预算。
-        sqlite_pool.retire_idle_connections(now=float("inf"))
-        with closing(sqlite3.connect(index, isolation_level=None)) as closer:
-            if moment == "before_open":
-                close_elsewhere(closer)
-            with native(path, **options) as db:
-                if moment == "before_first_query":
+        @contextmanager
+        def projection(path, **options):
+            if options.get("blocking") is not False or busy:
+                with native(path, **options) as db:
+                    yield db
+                return
+            if "deadline" in options:
+                options["deadline"] += 60  # 布景自己花的时间不算进产品那几十毫秒的读预算。
+            sqlite_pool.retire_idle_connections(now=float("inf"))
+            with closing(sqlite3.connect(index, isolation_level=None)) as closer:
+                if moment == "before_open":
                     close_elsewhere(closer)
-                yield db
+                with native(path, **options) as db:
+                    if moment == "before_first_query":
+                        close_elsewhere(closer)
+                    yield db
 
-    monkeypatch.setattr(delivery, "private_projection_connection", projection)
-    try:
-        assert worker.run_once() == 1
-        assert busy == [index] and sent == [(row.stable_id, "ready")]
-        assert worker.run_once() == 0 and len(sent) == 1 and not store.pending()
-    finally:
-        store.close()
+        monkeypatch.setattr(delivery, "private_projection_connection", projection)
+        try:
+            assert worker.run_once() == 1
+            assert busy == [index] and sent == [(row.stable_id, "ready")]
+            assert worker.run_once() == 0 and len(sent) == 1 and not store.pending()
+        finally:
+            store.close()
+    sqlite_pool.discard_budgeted_writer(index)
 
 
 @pytest.mark.parametrize("cut", ["reader", "before_open"])
@@ -431,17 +434,14 @@ def test_store_without_private_maintenance_clock_can_complete_census(tmp_path):
         store.close()
 
 
-def test_unreadable_host_record_name_is_named_evidence_not_a_bare_true(tmp_path):
+def test_unreadable_host_record_name_is_named_evidence_not_a_bare_true(tmp_path, monkeypatch):
     store = GatewayReplyDeliveryStore(tmp_path / "channel-delivery")
     try:
         assert store.put_if_absent(PendingGatewayReply("fixture-ordinary", "local", "main", "fixture-message"))[1]
         assert store._has_host_delivery_evidence("host-delivery:fixture-none") is False
-        pending = store.root / "pending"
-        pending.chmod(0o000)
-        try:
+        with monkeypatch.context() as patch:
+            patch.setattr(kept_files, "exists", lambda _path: (_ for _ in ()).throw(PermissionError("fixture pending table refused")))
             assert store._has_host_delivery_evidence("host-delivery:fixture-locked") == "evidence_unreadable"
-        finally:
-            pending.chmod(0o700)
     finally:
         store.close()
 
@@ -456,12 +456,12 @@ def test_explicit_retry_names_an_unverified_local_settle_and_keeps_the_row(tmp_p
     try:
         assert store.put_if_absent(row)[1]
 
-        def refused(path):
-            raise PermissionError("fixture pending folder refused")
+        def refused(*_args, **_kwargs):
+            raise PermissionError("fixture pending record refused")
 
-        monkeypatch.setattr(settlement, "open_verified_nofollow_directory", refused)
+        monkeypatch.setattr(settlement, "_bounded_kept_record", refused)
         assert settlement.settle_before_explicit_retry(
             delivery._HostSettlementIO, store, row, now) == "settle_unverified"
-        assert not store.was_sent(row.stable_id) and store._pending_path(row.stable_id).exists()
+        assert not store.was_sent(row.stable_id) and kept_exists(store._pending_path(row.stable_id))
     finally:
         store.close()

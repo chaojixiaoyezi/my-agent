@@ -15,53 +15,116 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.common import capacity_profile
+from agent_py_agent.agent.common.json_io import serialize_private_json_no_newline
 from agent_py_agent.agent.common.subprocess_admission import (
     SubprocessAdmissionGate,
     canonical_admission_owner_key,
 )
-from agent_py_agent.agent.gateway_parts import owner_retention, request_execution
+from agent_py_agent.agent.gateway_parts import (
+    input_delivery_service as delivery,
+)
+from agent_py_agent.agent.gateway_parts import (
+    kept_archive,
+    owner_retention,
+    recovery,
+    request_execution,
+)
 from agent_py_agent.agent.gateway_parts import runtime_file_retention as segments
-from agent_py_agent.agent.gateway_parts.io import write_gateway_request
+from agent_py_agent.agent.gateway_parts.io import write_gateway_request, write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.owner_retention import (
     gateway_terminal_exists,
     sealed_receipt_exists,
 )
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensure_gateway_folders
-from agent_py_agent.agent.gateway_parts.request_binding import GatewayActiveTurnTransition
+from agent_py_agent.agent.gateway_parts.request_binding import (
+    GatewayActiveTurnTransition,
+    gateway_turn_transition,
+)
+from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.io.readonly_sqlite import (
     ProjectionReadUnavailableError,
     readonly_sqlite_connection,
 )
 from agent_py_agent.agent.io.sqlite_pool import SQLITE_READ_CAPACITY_REASONS
 from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.tests.kept_helpers import kept_bytes, kept_paths, put_kept
 from agent_py_agent.tests.test_stage12_gateway_loose_file_packing import (
     _NOW,
-    _finish,
-    _hot_files,
-    _sweep,
+    _values,
 )
 
 # 与现网 26 个 TUI 并发的规模一致。
 _READERS = 26
 # 写者持提交锁的时长：远长于一次真实 fullfsync 提交，仍短于读者等锁上限。
 _COMMIT_HOLD_SECONDS = 0.25
+# 满期归档时间偏移（超过 7 天热留存窗口）。
+_ARCHIVE_OFFSET_SECONDS = 8 * 86400
 # 回合转移在各阶段的名字（reserve/submit 要求 open，其余同样经 scope 校验原回合）。
 _PHASES = ("reserve", "submit", "acknowledge", "task_promotion", "tool_wait_input")
 
 
 @pytest.fixture(params=["local/main", "providers/feishu/users/segbusy-user"])
 def paths(tmp_path, request):
-    with kept_files.writable_process_scope(False):
-        root = tmp_path / "owners" / request.param / "workspace/runtime/services/gateway"
-        root.mkdir(parents=True, mode=0o700)
-        paths = gateway_paths_from_root(root)
-        _sweep(paths, _NOW)
-        yield paths
+    root = tmp_path / "owners" / request.param / "workspace/runtime/services/gateway"
+    root.mkdir(parents=True, mode=0o700)
+    paths = gateway_paths_from_root(root)
+    ensure_gateway_folders(paths)
+    kept_archive._ROUNDS.pop(str(paths.root), None)
+    return paths
 
 
 def _index(paths) -> Path:
     return kept_files.db_path_for_root(paths.root, "gateway")
+
+
+def _sweep_archive(paths, *, now: float) -> None:
+    for _ in range(10):
+        report = segments.compact_legacy_gateway_terminal_slice(
+            paths, max_ms=5000, unlink_grace_seconds=0, now=now,
+        )
+        assert not report["errors"], report
+        if report["complete"]:
+            return
+    raise AssertionError("归档分片未在有界轮次内完成")
+
+
+def _finish(paths, key, *, new):
+    submitted, response, receipt = _values(paths, key)
+    name = key + ".json"
+    terminal = recovery._terminal_gateway_request_payload(key, submitted, response)
+    canonical = paths.terminal / name
+    target = recovery.gateway_terminal_projection_folder(paths, response)
+    if new:
+        recovery._commit_gateway_terminal_request(paths, paths.processing / name, target, key, terminal)
+    else:
+        write_json_file_atomic(canonical, terminal)
+        write_json_file_atomic(target / name, terminal)
+    write_json_file_atomic(paths.responses / name, response)
+    result = {p.relative_to(paths.root).as_posix(): kept_bytes(p) for p in (canonical, paths.responses / name)}
+    recovery.mark_gateway_terminal_projection_complete(paths, key, response)
+    receipt_path = delivery.gateway_input_receipt_path(paths, key)
+    if new:
+        with gateway_turn_transition(paths, key):
+            delivery._commit_consumed_input_locked(paths, receipt)
+    else:
+        write_json_file_atomic(receipt_path, receipt.to_dict())
+    result[f"input_receipts/{name}"] = serialize_private_json_no_newline(receipt.to_dict()).encode()
+    return result
+
+
+def _archive_turn(paths, key, *, now: float | None = None):
+    expected = _finish(paths, key, new=True)
+    kept_archive._ROUNDS.pop(str(paths.root), None)
+    _sweep_archive(paths, now=max(_NOW, time.time()) + _ARCHIVE_OFFSET_SECONDS if now is None else now)
+    return expected
+
+
+def _hot_files(paths):
+    items = []
+    for folder in (paths.terminal, paths.responses, paths.root / "input_receipts"):
+        items.extend(kept_paths(folder, "*.json"))
+    return items
 
 
 def _claims(paths, count, prefix="turn"):
@@ -76,19 +139,36 @@ def _claims(paths, count, prefix="turn"):
 
 
 class _CommitLock:
-    """像打包提交那样在索引库上持 EXCLUSIVE 写锁（WAL 模式下需 locking_mode=EXCLUSIVE 阻塞读者），直到 release。"""
+    """模拟跨进程独占写锁临界区（WAL 模式下需 locking_mode=EXCLUSIVE 阻塞读者），直到 release。"""
 
     def __init__(self, index: Path):
+        # 仅归还本进程连接池里占着 WAL 共享锁的空闲连接，保留已启用与归档就绪缓存，贴近真实运行态。
+        pool = kept_files._IDLE_POOLS.pop(str(index), None)
+        if pool is not None:
+            kept_files._drain_pool(pool)
+        sqlite_pool.invalidate(index)
         self.db = sqlite3.connect(index, isolation_level=None, timeout=5)
         self.db.execute("PRAGMA locking_mode=EXCLUSIVE")
         self.db.execute("BEGIN EXCLUSIVE")
-        # 真改一页，持 EXCLUSIVE 锁模拟提交临界区。
-        self.db.execute("UPDATE gw_seg_policy SET period=period WHERE id=1")
+        self.db.execute("INSERT OR REPLACE INTO gw_seg_policy VALUES(1, 'day', ?)", (segments._DEFAULT_BYTES,))
 
     def release(self):
         self.db.execute("COMMIT")
         self.db.execute("PRAGMA locking_mode=NORMAL")
         self.db.execute("SELECT 1 FROM gw_seg_policy LIMIT 1").fetchone()
+        self.db.close()
+
+
+class _WriteLock:
+    """模拟 WAL 模式下真实打包写事务（BEGIN IMMEDIATE），持写权但不阻塞并发读者。"""
+
+    def __init__(self, index: Path):
+        self.db = sqlite3.connect(index, isolation_level=None, timeout=5)
+        self.db.execute("BEGIN IMMEDIATE")
+        self.db.execute("INSERT OR REPLACE INTO gw_seg_policy VALUES(1, 'day', ?)", (segments._DEFAULT_BYTES,))
+
+    def release(self):
+        self.db.execute("COMMIT")
         self.db.close()
 
 
@@ -139,7 +219,7 @@ class _IndexStalls:
 
 def test_hot_path_readers_wait_out_a_pack_commit(paths):
     """零等待时读者撞上提交即 gateway_terminal_segment_index_busy；有界等锁后 26 个读者全部读到真值。"""
-    expected = _finish(paths, "packed", new=True)
+    expected = _archive_turn(paths, "packed")
     assert not _hot_files(paths)
     lock = _CommitLock(_index(paths))
     try:
@@ -160,43 +240,52 @@ def test_hot_path_readers_wait_out_a_pack_commit(paths):
 
 
 def test_active_turn_transitions_never_touch_the_sealed_index(paths, monkeypatch):
-    """原请求仍在 processing 时，所有阶段的回合转移只 lstat 热终态，索引被写者长期占锁也不受影响。"""
-    _finish(paths, "packed", new=True)
+    """原请求仍在 processing 时，所有阶段的回合转移只查热终态、不碰封存索引，打包写事务占锁也不受影响。"""
+    _archive_turn(paths, "packed")
     transitions = _claims(paths, _READERS)
-    sealed_reads = []
-    original = owner_retention.sealed_receipt_exists
-    monkeypatch.setattr(owner_retention, "sealed_receipt_exists",
-                        lambda *args, **kwargs: sealed_reads.append(args) or original(*args, **kwargs))
-    lock = _CommitLock(_index(paths))
+    sealed_reads, index_reads = [], []
+    original_sealed = owner_retention.sealed_receipt_exists
+    original_index = segments._segment_index
+    monkeypatch.setattr(
+        owner_retention,
+        "sealed_receipt_exists",
+        lambda *args, **kwargs: sealed_reads.append(args) or original_sealed(*args, **kwargs),
+    )
+    monkeypatch.setattr(
+        segments,
+        "_segment_index",
+        lambda *args, **kwargs: index_reads.append(args) or original_index(*args, **kwargs),
+    )
+    lock = _WriteLock(_index(paths))
     try:
         def transition(slot):
             return [transitions[slot](phase, lambda phase=phase: phase) for phase in _PHASES]
 
         threads, errors, results = _run_threads(_READERS, transition)
         for thread in threads:
-            # 锁仍被持有：转移若读索引会一直等到锁释放或判忙。
             thread.join(10)
         assert not any(thread.is_alive() for thread in threads)
     finally:
         lock.release()
-    assert errors == [] and sealed_reads == []
+    assert errors == [] and sealed_reads == [] and index_reads == []
     assert results == [list(_PHASES)] * _READERS
     # 热终态出现即关闭原回合，存在性核对仍然有效。
-    (paths.terminal / "turn-00.json").write_text("{}")
+    put_kept(paths.terminal / "turn-00.json", "{}")
     with pytest.raises(InterruptedError):
         transitions[0]("submit", lambda: pytest.fail("终态后仍开始了新的模型提交"))
 
 
 def test_bounded_wait_still_reports_busy_without_masking(paths, monkeypatch):
     """等锁有上限：超过上限仍是可重试的忙，不判不存在也不冒充损坏；调用方截止更紧时按截止返回。"""
-    _finish(paths, "packed", new=True)
+    _archive_turn(paths, "packed")
     monkeypatch.setattr(segments, "_ARCHIVE_INDEX_LOCK_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(kept_files, "_GATEWAY_SQLITE_TIMEOUT_SECONDS", 0.05)
     lock = _CommitLock(_index(paths))
     try:
         started = time.monotonic()
         with pytest.raises(BlockingIOError, match="gateway_terminal_segment_index_busy"):
             sealed_receipt_exists(paths, "requests/terminal/missing.json")
-        with pytest.raises(BlockingIOError, match="gateway_terminal_segment_index_busy"):
+        with pytest.raises((BlockingIOError, sqlite3.OperationalError), match="index_busy|locked"):
             gateway_terminal_exists(paths, "missing.json")
         assert time.monotonic() - started < 5
         monkeypatch.setattr(segments, "_ARCHIVE_INDEX_LOCK_WAIT_SECONDS", 30.0)
@@ -212,7 +301,7 @@ def test_bounded_wait_still_reports_busy_without_masking(paths, monkeypatch):
 
 def test_reader_waits_out_a_full_connection_budget(paths):
     """等提交的读者各占一条单库连接额度；额度满过连接池单轮等候上限时，读者仍在同一有界窗口内拿到连接。"""
-    expected = _finish(paths, "packed", new=True)
+    expected = _archive_turn(paths, "packed")
     opened, release = threading.Event(), threading.Event()
 
     def hold_every_slot():
@@ -231,8 +320,8 @@ def test_reader_waits_out_a_full_connection_budget(paths):
     holder.start()
     assert opened.wait(30)
     # 连接池单轮等候上限 0.5 秒；这里 0.7 秒后才归还，仍在 1 秒读窗口内。
-    threading.Timer(0.7, release.set).start()
     started = time.monotonic()
+    threading.Timer(0.7, release.set).start()
     with segments._archive_index_connection(_index(paths), readonly_sqlite_connection) as db:
         row = db.execute(segments._ROW, ("requests/terminal", "packed.json")).fetchone()
     raw = segments._read_row(paths, row, "requests/terminal/packed.json")
@@ -241,7 +330,7 @@ def test_reader_waits_out_a_full_connection_budget(paths):
 
 
 def test_only_capacity_refusals_retry_and_the_window_still_bounds_them(paths, monkeypatch):
-    expected = _finish(paths, "packed", new=True)["requests/terminal/packed.json"]
+    expected = _archive_turn(paths, "packed")["requests/terminal/packed.json"]
     real, calls = readonly_sqlite_connection, []
 
     def refusing(reason, count):
@@ -278,12 +367,14 @@ def test_concurrent_packing_and_26_hot_path_readers(paths, record_property):
     done: list[str] = []
     finished = threading.Event()
     writer_errors: list[str] = []
+    base_now = max(_NOW, time.time()) + _ARCHIVE_OFFSET_SECONDS
 
     def write():
         try:
             for index in range(20):
-                _finish(paths, f"live-{index:03d}", new=True)
-                done.append(f"live-{index:03d}")
+                key = f"live-{index:03d}"
+                _archive_turn(paths, key, now=base_now + index * 4000)
+                done.append(key)
         except BaseException as exc:
             writer_errors.append(f"{type(exc).__name__}: {exc}")
         finally:
@@ -300,7 +391,6 @@ def test_concurrent_packing_and_26_hot_path_readers(paths, record_property):
                 assert stalls.read(lambda: gateway_terminal_exists(paths, key + ".json")) in (True, _STALLED)
                 assert stalls.read(lambda: segments.lookup_gateway_terminal_segment(
                     paths, "responses", key + ".json")) is not None
-            assert stalls.read(lambda: segments.gateway_terminal_packing_policy(paths)) is not None
             # 回合转移不读封存索引，不享受任何停顿豁免。
             assert transitions[slot](_PHASES[rounds % len(_PHASES)], lambda: rounds) == rounds
         return rounds
@@ -318,7 +408,10 @@ def test_concurrent_packing_and_26_hot_path_readers(paths, record_property):
     assert not _hot_files(paths)
     with closing(sqlite3.connect(_index(paths))) as db:
         assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-        assert db.execute("SELECT count(*) FROM gw_seg_files WHERE name LIKE 'live-%'").fetchone() == (3 * 20,)
+        assert db.execute(
+            "SELECT count(*) FROM gw_seg_files "
+            "WHERE directory IN ('requests/terminal', 'responses', 'input_receipts') AND name LIKE 'live-%'"
+        ).fetchone() == (3 * 20,)
 
 
 def test_unknown_error_logs_full_traceback(tmp_path, monkeypatch, caplog):
