@@ -74,6 +74,7 @@ def _finish_input_deadline(inputs, wake, complete):
 # 函数用途: 消费一条已由调用方认领的原字条，成功后仅完成这一条责任。
 def consume_runtime_wake(inputs, wake, *, now, complete, task_link_status):
     task_id = wake['root_task_id']
+    held = inputs.inside_transaction()
 
     # LLM: 先取原quota，再持有SQL claim窗口；admission传入原输入mutate避免重入非重入配额锁。
     # 函数用途: 在准确claim仍有效时提交本行领域效果。
@@ -82,7 +83,6 @@ def consume_runtime_wake(inputs, wake, *, now, complete, task_link_status):
             # LLM: 仅当前claim的同步事务回调，禁止模型/网络及RuntimeDB嵌套写。
             # 函数用途: 复用原输入对账或原业务Wake发布。
             def publish():
-                held = inputs.without_waiting()
                 if wake['kind'] == 'task_input_deadline':
                     held.reconcile(task_id,now=now,schedule=False,admission=admission)
                     return
@@ -96,6 +96,9 @@ def consume_runtime_wake(inputs, wake, *, now, complete, task_link_status):
             return inputs.runtime_db.perform_runtime_wake(wake,publish)
     if not inputs.perform(effect):
         return False
+    # 通知已经提交，配额也放开了，这时才动文件里的引用。中途停下时字条还没消费，会再来，照样做得完。
+    for work in held.afterwards:
+        work(inputs)
     if wake['kind'] == 'task_input_deadline':
         _finish_input_deadline(inputs, wake, complete)
     else:

@@ -5,12 +5,13 @@
 """
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.common.json_io import locked_json_path
 from agent_py_agent.agent.conversation import ConversationStore, background_claim, runtime
 from agent_py_agent.agent.conversation.input_dependencies import InputDependencyAccess
 from agent_py_agent.agent.conversation.runtime_wake import consume_runtime_wake
@@ -121,8 +122,8 @@ def test_whoever_owns_the_database_does_not_wait_for_a_record_lock(person):
     assert (store.threads.require(thread.thread_id).title, len(busy)) == ("先开事务的", 1)
 
 
-# 任务关联仍是独立文件，写权管不住它：到期字条在写事务里只试一次锁，忙就整笔撤掉，过几秒再来，结果一样只有一份。
-def test_a_due_input_gives_way_while_its_task_is_busy(person):
+# 任务关联仍是独立文件，写权管不住它：到期字条在写事务里不碰它，提交、让出写权以后才去等它的锁。
+def test_a_due_input_does_not_hold_the_database_while_its_task_is_busy(person):
     root, store, thread = person
     store.tasks.bind({"thread_id": thread.thread_id, "task_id": "task-one", "goal": "等一个输入", "status": "active"})
     repo, owner = RuntimeRepository(kept_files.db_path_for_root(root, "user")), OwnerIdentity("local", "main", "main")
@@ -136,20 +137,13 @@ def test_a_due_input_gives_way_while_its_task_is_busy(person):
     access.update_refs("task-one", "card")
     row = dict(repo.upsert_wake(root_task_id="task-one", root_thread_id=thread.thread_id, next_due_at=1,
                                 kind="task_input_deadline"))
-    holding, given_up = threading.Event(), []
-
-    def settle(now):
-        claim = repo.claim_runtime_wake(dict(repo.read_runtime_wake(row["wake_id"])), now=now)
-        try:
-            consume_runtime_wake(access, claim, now=now, complete=lambda: repo.settle_runtime_wake(claim),
-                                 task_link_status=lambda *_: "active")
-        except BlockingIOError as error:
-            given_up.append(error)
-            runtime._defer_runtime_wake_failure(repo, claim, error, now=now)
+    holding = threading.Event()
 
     def due():
         assert holding.wait(_BOTH_DONE_SECONDS)
-        settle(now=2.0)
+        claim = repo.claim_runtime_wake(dict(repo.read_runtime_wake(row["wake_id"])), now=2.0)
+        assert consume_runtime_wake(access, claim, now=2.0, complete=lambda: repo.settle_runtime_wake(claim),
+                                    task_link_status=lambda *_: "active")
 
     def closeout():
         def note(data):
@@ -162,12 +156,93 @@ def test_a_due_input_gives_way_while_its_task_is_busy(person):
         update_task_link_file(store.storage.task_path("task-one"), note)
 
     _side_by_side(closeout, due)
-    assert ([signal.reason for signal in store.wakes.pending()], len(given_up)) == (["closeout"], 1)
-    assert repo.read_runtime_wake(row["wake_id"])["retry_after"] == 7.0
-    settle(now=8.0)
     assert sorted(signal.reason for signal in store.wakes.pending()) == ["closeout", "task_input_resolved"]
     assert store.tasks.load("task-one").input_dependency_refs == ()
     assert repo.read_runtime_wake(row["wake_id"]) is None
+
+
+class _OneAtATimeQuota:
+    """和有上限的真配额一样：同一把门不能进两次，拿着它再要一次就永远等自己。"""
+
+    def __init__(self):
+        self.gate = threading.Lock()
+
+    @contextmanager
+    def admission(self, blocking=True):
+        if not self.gate.acquire(blocking=False):
+            raise AssertionError("已经拿着配额的门，又去要了一次")
+        try:
+            yield SimpleNamespace(check=lambda _changes: None)
+        finally:
+            self.gate.release()
+
+
+def _two_due_inputs(person, quota, **first):
+    root, store, thread = person
+    store.tasks.bind({"thread_id": thread.thread_id, "task_id": "task-one", "goal": "等两个输入", "status": "active"})
+    repo, owner = RuntimeRepository(kept_files.db_path_for_root(root, "user")), OwnerIdentity("local", "main", "main")
+    access = InputDependencyAccess(store, owner, quota, None, repo.upsert_wake, runtime_db=repo, owner_home=root)
+    for input_id, extra in (("first", first), ("second", {})):
+        access.mutate(input_id, lambda _row, input_id=input_id, extra=extra: {
+            "schema_version": "task_input.v1", "input_id": input_id, "provider": "synthetic", "owner": asdict(owner),
+            "scope": {"agent_kind": "main", "run_id": "run-one", "root_task_id": "task-one",
+                      "thread_id": thread.thread_id},
+            "expires_at": 1.0, "status": "pending", "armed": True, "result_refs": [], **extra,
+        })
+        access.update_refs("task-one", input_id)
+    row = dict(repo.upsert_wake(root_task_id="task-one", root_thread_id=thread.thread_id, next_due_at=1,
+                                kind="task_input_deadline"))
+
+    def settle(now):
+        claim = repo.claim_runtime_wake(dict(repo.read_runtime_wake(row["wake_id"])), now=now)
+        return consume_runtime_wake(access, claim, now=now, complete=lambda: repo.settle_runtime_wake(claim),
+                                    task_link_status=lambda *_: "active")
+
+    return access, repo, row["wake_id"], settle
+
+
+# 引用在文件里，通知在库里：第二件碰到锁忙，整笔撤回时，第一件的引用不能已经先删掉，不然再也没人知道它要补通知。
+def test_a_batch_that_gives_way_loses_none_of_its_notices(person):
+    _root, store, _thread = person
+    access, repo, wake_id, settle = _two_due_inputs(person, _OneAtATimeQuota())
+    holding, done = threading.Event(), threading.Event()
+
+    def somebody_reads_the_second():
+        with locked_json_path(access.path("second")):
+            holding.set()
+            assert done.wait(_BOTH_DONE_SECONDS)
+
+    reader = threading.Thread(target=somebody_reads_the_second, daemon=True)
+    reader.start()
+    assert holding.wait(_BOTH_DONE_SECONDS)
+    try:
+        with pytest.raises(BlockingIOError) as busy:
+            settle(now=2.0)
+    finally:
+        done.set()
+        reader.join(_BOTH_DONE_SECONDS)
+    assert store.wakes.pending() == []
+    assert store.tasks.load("task-one").input_dependency_refs == ("first", "second")
+    claim = dict(repo.read_runtime_wake(wake_id))
+    runtime._defer_runtime_wake_failure(repo, claim, busy.value, now=2.0)
+    assert settle(now=8.0)
+    assert sorted(signal.metadata["input_id"] for signal in store.wakes.pending()) == ["first", "second"]
+    assert store.tasks.load("task-one").input_dependency_refs == ()
+    assert repo.read_runtime_wake(wake_id) is None
+
+
+# 有磁盘上限的人：到期处理已经拿着配额的门，作废的凭据卡收口时自己也要这道门，放在提交、放门之后做。
+def test_a_cancelled_credential_card_does_not_wait_for_its_own_quota(person, monkeypatch):
+    _root, store, _thread = person
+    access, repo, wake_id, settle = _two_due_inputs(person, _OneAtATimeQuota(), expires_at=time.time() + 3600)
+    card = {"credential_ref": "cred_" + "0" * 32, "input_id": "first", "scope": access.read("first")["scope"]}
+    monkeypatch.setattr(InputDependencyAccess, "_recover_pending_credential_row",
+                        lambda _self, row, _now: ("retire", card, None) if row["input_id"] == "first" else None)
+    assert settle(now=2.0)
+    assert (access.read("first")["status"], access.read("first")["resolution_delivery"]) == ("cancelled", "retire")
+    assert [signal.metadata["input_id"] for signal in store.wakes.pending()] == ["second"]
+    assert store.tasks.load("task-one").input_dependency_refs == ()
+    assert repo.read_runtime_wake(wake_id) is None
 
 
 def test_owning_the_database_counts_only_for_its_own_records(person, tmp_path):

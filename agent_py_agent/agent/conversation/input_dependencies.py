@@ -415,14 +415,24 @@ class InputDependencyAccess:
         self.commit, self.blocking = commit, blocking
         self.runtime_db = runtime_db
         self.owner_home = Path(owner_home) if owner_home is not None else None
+        self.afterwards = None
 
-    # LLM: 已经拿着这个人的库的写权时用。写权在手还去等记录锁，拿锁的一方若正等写库，两边就一起停到超时，
-    #   这个人的其他事也跟着停；锁忙改为立刻报忙，原字条留着，几秒后再来。
-    # 函数用途: 返回同一组资源的一份，里面的记录锁只试一次、不等待。
-    def without_waiting(self):
+    # LLM: 已经拿着这个人的库的写权时用，有两处不同。①写权在手还去等记录锁，拿锁的一方若正等写库，两边就一起停到超时，
+    #   这个人的其他事也跟着停；锁忙改为立刻报忙，原字条留着，几秒后再来。②引用和静默退休写在文件里，库撤回时它们撤不回来：
+    #   先记在 afterwards，由调用方在提交以后照次序做。没提交就一件也不做，引用还在，下次从头再走一遍，通知不丢也不重。
+    # 函数用途: 返回同一组资源的一份，给写事务里的对账用。
+    def inside_transaction(self):
         access = copy.copy(self)
         access.blocking = False
+        access.afterwards = []
         return access
+
+    # 函数用途: 不在写事务里就现在做；在写事务里先记下，提交以后再由调用方拿等得起锁的那一份来做。
+    def _once_committed(self, work):
+        if self.afterwards is None:
+            work(self)
+        else:
+            self.afterwards.append(work)
 
     # LLM: 每次变更都经过调用方提供的提交门，不从对象字段推断许可。
     # 函数用途: 在本次真实提交入口中完成一个原同步RMW。
@@ -583,7 +593,8 @@ class InputDependencyAccess:
                             retire_credential_input_from_access,
                         )
 
-                        retire_credential_input_from_access(self, cred_row)
+                        self._once_committed(
+                            lambda access, card=cred_row: retire_credential_input_from_access(access, card))
                     else:
                         self.resolve(
                             input_id,
@@ -674,7 +685,8 @@ class InputDependencyAccess:
                 'dedupe_key':'task-input:'+row['input_id'],'retain_handled':True}
             self.perform(lambda:self.store.wakes.raise_signal(request, blocking=self.blocking))
         if row['status'] != 'pending':
-            self.update_refs(row['scope']['root_task_id'], row['input_id'], remove=True)
+            self._once_committed(lambda access: access.update_refs(
+                row['scope']['root_task_id'], row['input_id'], remove=True))
             if reschedule:
                 self.schedule(row['scope']['root_task_id'])
         return row
