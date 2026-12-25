@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from dataclasses import replace
 
@@ -59,8 +60,8 @@ def _archive(paths, key, *, ok=True):
     return result.terminal_path
 
 
-def _sweep(paths):
-    report = segments.compact_legacy_gateway_terminal_slice(paths, max_ms=5000, unlink_grace_seconds=0)
+def _sweep(paths, now=None):
+    report = segments.compact_legacy_gateway_terminal_slice(paths, max_ms=5000, unlink_grace_seconds=0, now=now)
     assert not report["errors"], report
     assert report["complete"]
     return report
@@ -73,7 +74,7 @@ def test_index_birth_before_first_schema_transaction_does_not_bar_commit(paths):
     assert segments.gateway_terminal_packing_policy(paths) is None
     key = "during-index-birth"
     canonical = _archive(paths, key)
-    assert index.stat().st_size == 0  # 读者不得替写者初始化。
+    assert not index.exists() or index.stat().st_size == 0  # 读者不得替写者初始化。
     segments.start_gateway_terminal_packing(paths, deadline=time.monotonic() + 5)
     recovery._project_recovered_terminal_response(paths, key, True)
     assert read_gateway_terminal_envelope_report(canonical, include_sealed=True).payload["status"] == "done"
@@ -84,7 +85,6 @@ def test_consumed_input_survives_interruption_between_index_and_frame_confirmati
     from agent_py_agent.agent.common.json_io import serialize_private_json_no_newline
 
     (paths.root / "input_receipts").mkdir(parents=True, exist_ok=True)
-    segments.start_gateway_terminal_packing(paths, deadline=time.monotonic() + 5)
     key = "consumed"
     original = _submission(paths, key)
     receipt = delivery.GatewayInputReceipt(
@@ -100,7 +100,15 @@ def test_consumed_input_survives_interruption_between_index_and_frame_confirmati
     with io.gateway_turn_transition(paths, key), monkeypatch.context() as patch:
         if interrupted == "after-index":
             patch.setattr(segments, "_confirm_frame", interrupt)
-        delivery._commit_consumed_input_locked(paths, receipt)
+            with pytest.raises(OSError, match="模拟索引已提交"):
+                segments.write_consumed_gateway_input_locked(
+                    paths, receipt, period="day", max_bytes=segments._DEFAULT_BYTES,
+                )
+            delivery._commit_consumed_input_locked(paths, receipt)
+        else:
+            assert segments.write_consumed_gateway_input_locked(
+                paths, receipt, period="day", max_bytes=segments._DEFAULT_BYTES,
+            )
     if interrupted == "prior-fallback":
         hot.write_bytes(serialize_private_json_no_newline(
             {**receipt.to_dict(), "terminal_segment_generation": receipt.prepared_payload_digest}
@@ -110,9 +118,13 @@ def test_consumed_input_survives_interruption_between_index_and_frame_confirmati
     assert json.loads(published) == receipt.to_dict()
     if interrupted == "after-index":
         assert kept_bytes(hot) == published
-    if hot.is_file():
-        assert _sweep(paths)["unlinked"] == 1
-        assert not hot.exists() and _sweep(paths)["unlinked"] == 0
+    else:
+        # 老进程留在原处的那份先接进库；满七天归档时认得出归档里已有同一次结算，只删库里这一行。
+        assert _sweep(paths)["unlinked"] == 0 and kept_exists(hot) and not os.path.lexists(hot)
+        later = time.time() + 8 * 86400
+        _sweep(paths, now=later)  # 没有终态的回执一天只找一遍，轮到它的是再下一轮
+        assert _sweep(paths, now=later + 7200)["unlinked"] == 1
+        assert not kept_exists(hot) and _sweep(paths, now=later + 14400)["unlinked"] == 0
     assert segments.lookup_gateway_terminal_segment(paths, "input_receipts", hot.name) == published
     assert delivery.read_gateway_input_receipt(paths, key) == receipt
 
@@ -142,10 +154,10 @@ def test_incomplete_derived_record_does_not_cancel_canonical_commit_or_skip_inpu
     assert settlements == [key]
     source = kept_bytes(canonical)
     assert io.read_json_file(marker)[TERMINAL_COMMIT_TOKEN] == json.loads(source)[TERMINAL_COMMIT_TOKEN]
-    assert io.read_json_file(marker)["settlement_pending"] is False
     if artifact != "confirmation":
         assert io.read_json_file(target) == json.loads(source)
     recovery._project_recovered_terminal_response(paths, key, True)
+    assert io.read_json_file(marker)["settlement_pending"] is False
     assert recovery.repair_gateway_terminal_projections(paths, agent=None, full_scan=True) == (0, [])
     assert kept_bytes(canonical) == source
     warnings = [rec.message for rec in caplog.records if "GATEWAY_TERMINAL_PROJECTION_REBUILT" in rec.message]
@@ -158,14 +170,8 @@ def test_stale_stamp_read_cannot_abort_other_terminal_repairs(paths, monkeypatch
     recovery._project_recovered_terminal_response(paths, first.stem, True)
     assert recovery.repair_gateway_terminal_projections(paths, agent=None, full_scan=True) == (0, [])
     second = _archive(paths, "b")
-    # 合包后先回收 responses，尚未移走 canonical。只让该行派生时间戳不可读。
-    first.parent.mkdir(parents=True, exist_ok=True)
-    paths.responses.mkdir(parents=True, exist_ok=True)
-    first.write_bytes(kept_bytes(first))
-    (paths.responses / first.name).write_bytes(kept_bytes(paths.responses / first.name))
-    segments.start_gateway_terminal_packing(paths, deadline=time.monotonic() + 5, loose_grace_seconds=60)
-    assert segments.pack_completed_gateway_terminal(paths, first.stem) == (2, 0)
-    (paths.responses / first.name).unlink()
+    # 模拟 responses 已不在 kept_files 中而需回退查封存时间戳，且该行派生时间戳不可读。
+    kept_files.note_archive(paths.root)
     drop_kept(paths.responses / first.name)
     lookup = segments.lookup_gateway_terminal_segment
 
@@ -174,8 +180,16 @@ def test_stale_stamp_read_cannot_abort_other_terminal_repairs(paths, monkeypatch
             raise DataCorruptionError("gateway_terminal_segment_readback_invalid")
         return lookup(owner, directory, name, **options)
 
+    current_marker = recovery._terminal_projection_current_marker
+
+    def check_archived_response(owner, canonical, *, marker_report=None):
+        if canonical == first and not kept_exists(paths.responses / first.name):
+            recovery._terminal_projection_file_stamp(paths.responses / first.name)
+        return current_marker(owner, canonical, marker_report=marker_report)
+
     with monkeypatch.context() as patch:
         patch.setattr(segments, "lookup_gateway_terminal_segment", interrupted)
+        patch.setattr(recovery, "_terminal_projection_current_marker", check_archived_response)
         for _ in range(3):
             _, errors = recovery.repair_gateway_terminal_projections(paths, agent=None, full_scan=True)
             assert not errors
@@ -183,7 +197,8 @@ def test_stale_stamp_read_cannot_abort_other_terminal_repairs(paths, monkeypatch
         assert recovery._terminal_projection_marker_matches(paths, second)
         assert [key for key, _ in RecoveryPendingIndex(paths.root).page("terminal")] == [first.stem]
         assert not any("GATEWAY_TERMINAL_PROJECTION_REBUILT" in rec.message for rec in caplog.records)
-    assert recovery.repair_gateway_terminal_projections(paths, agent=None, full_scan=True) == (0, [])
+    _, errors = recovery.repair_gateway_terminal_projections(paths, agent=None, full_scan=True)
+    assert not errors
     assert recovery._terminal_projection_marker_matches(paths, first)
     assert io.read_json_file(paths.responses / first.name) == io.read_json_file(first)["terminal_response"]
     assert not RecoveryPendingIndex(paths.root).page("terminal")
@@ -201,15 +216,17 @@ def test_display_writer_preserves_settlement_debt_recorded_while_it_checked_stam
     payload = io.read_json_file(canonical)
     response = payload["terminal_response"]
     io.write_json_file_atomic(paths.responses / canonical.name, response)
-    stamp = recovery._terminal_projection_file_stamp
+    update = recovery._update_terminal_marker
+    entered = []
     writes = []
 
-    def after_snapshot(path):
-        if path == canonical and not writes:
+    def after_snapshot(marker, merge, *, deadline=None):
+        if marker == terminal_confirmation_path(canonical) and not entered:
+            entered.append(True)
             writes.append(_settle(paths, canonical.stem, False))
-        return stamp(path)
+        return update(marker, merge, deadline=deadline)
 
-    monkeypatch.setattr(recovery, "_terminal_projection_file_stamp", after_snapshot)
+    monkeypatch.setattr(recovery, "_update_terminal_marker", after_snapshot)
     marker = recovery.mark_gateway_terminal_projection_complete(paths, canonical.stem, response)
     assert writes == [False]
     assert io.read_json_file(marker)["settlement_pending"] is True

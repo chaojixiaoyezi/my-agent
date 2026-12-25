@@ -26,6 +26,7 @@ from .runtime_file_retention import (
     _append,
     _frame,
     _legacy_unlink_permission,
+    _matching_consumed_input_payload,
     _read_row,
     _segment_index,
     _terminal_timestamp,
@@ -288,7 +289,7 @@ def _new_frames(paths: GatewayPaths, db, group: _Group, result: dict, now: float
         stored = db.execute(_ROW, (directory, name)).fetchone()
         try:
             if stored is not None:
-                _read_row(paths, stored, f"{directory}/{name}", expected_raw=raw)
+                _confirm_archived(paths, stored, family, f"{directory}/{name}", raw)
                 continue
             _, relative, digest, _, frame = _frame(directory, name, raw, mtime_ns, False, now, max_bytes)
         except (OSError, ValueError, DataCorruptionError) as exc:
@@ -296,6 +297,16 @@ def _new_frames(paths: GatewayPaths, db, group: _Group, result: dict, now: float
             return None
         frames.append((directory, name, relative, digest, frame))
     return frames
+
+
+# LLM: 老进程可能停在“已登记进归档”和“清掉原处那份”之间，留在原处的回执会多一个注记、时间也可能是重试的那一次。同一次结算
+#   以归档里那份为准，口径与 _pack_input_locked 相同；不然升级后这一组每小时都对不上，永远归不了档。
+# 函数用途: 核对归档里已有的就是库里这一条，不是就报错，由调用方把这一组留着不动。
+def _confirm_archived(paths: GatewayPaths, stored, family: str, relative: str, raw: bytes) -> None:
+    if family == "gateway_input_receipt" and _matching_consumed_input_payload(
+            json.loads(raw), _read_row(paths, stored, relative)) is not None:
+        return
+    _read_row(paths, stored, relative, expected_raw=raw)
 
 
 def _items(request_id: str) -> list[tuple[str, str]]:
