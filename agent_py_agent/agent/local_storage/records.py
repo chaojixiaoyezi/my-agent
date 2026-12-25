@@ -1250,7 +1250,8 @@ def _upsert_records_batch(store, records: Sequence[LocalRecordInput | LocalRecor
     items = list(records)
     if not items:
         return []
-    if len(items) == 1:
+    queued = any(item.written_at is not None for item in items)
+    if len(items) == 1 and not queued:
         return [_upsert_record_serialized(store, items[0], extra_event=_logged_event(items[0]))]
     preps = [store._prepare_record_cpu(item) for item in items]
     from .maintenance import _fts_body_parent_version, _fts_managed_write_begin
@@ -1277,6 +1278,16 @@ def _upsert_records_batch(store, records: Sequence[LocalRecordInput | LocalRecor
         prepared_list: list[_PreparedRecord] = []
         stale_digests: dict[Path, str] = {}
         with store._connection() as conn:
+            if queued:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                stored = dict(conn.execute("SELECT id, updated_at FROM records WHERE id IN (SELECT value FROM json_each(?))",
+                                           (json.dumps([str(cpu.record_id) for cpu in preps]),)).fetchall())
+                kept = [(item, cpu) for item, cpu in zip(items, preps, strict=True)
+                        if item.written_at is None or str(cpu.record_id) not in stored or item.written_at >= stored[str(cpu.record_id)]]
+                if not kept:
+                    return []
+                items, preps = map(list, zip(*kept))
             if ticket:
                 ticket.check_local(store, conn)
             event_entries: list[tuple[str, str, dict[str, Any], float | None]] = []
