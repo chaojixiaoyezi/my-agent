@@ -595,3 +595,40 @@ def test_job_changed_while_reopening_does_not_publish_a_stale_wake(tmp_path, mon
     paused = case.repo.get_job(job['job_id'])
     assert paused['status'] == 'paused' and paused['source_thread_id'] == source.thread_id
     assert not case.store.wakes.pending() and not case.sent
+
+
+# 函数用途: 老版本已连续失败许多天，最后一次成功投递的证据早已不在最近一页。
+def test_success_behind_many_unstarted_rounds_is_still_proof(tmp_path):
+    from agent_py_agent.agent.scheduler.repository import (
+        SchedulerRunFinish,
+        _reserved_run,
+        _terminal_run_payload,
+    )
+
+    case = _start(tmp_path, 'user')
+    _old_threads(case)
+    source, identity = _chat(case, 'user')
+    job = _monitor(case, source, identity)
+    case.scheduler.tick(now=job['next_run_at'])
+    job = case.repo.get_job(job['job_id'])
+    due = job['next_run_at']
+    earlier = []
+    for _ in range(1024):
+        queued = _reserved_run(job, trigger='due', scheduled_for=due, dispatch_after=due, now=due)
+        failed = SchedulerRunFinish(status='failed', error_code='SCHEDULER_THREAD_UNAVAILABLE', now=due)
+        earlier.append(_terminal_run_payload(queued, failed, now=due))
+        due += job['schedule']['every_seconds']
+    with case.repo._mutation_scope() as (store, admission):
+        store['jobs'][job['job_id']] = {**job, 'next_run_at': due, 'last_run_at': earlier[-1]['ended_at'],
+            'last_run_status': 'failed', 'last_error_code': earlier[-1]['error_code'],
+            'run_count': job['run_count'] + len(earlier), 'version': job['version'] + len(earlier)}
+        case.repo._write_store_unlocked(store, admission, history_records=earlier)
+    recent, errors = case.repo.history(job_id=job['job_id'])
+    assert not errors and recent and all(not row.get('execution_context') for row in recent)
+    _damage(case, 'root', source)
+    case = _start(tmp_path, 'user')
+    case.scheduler.tick(now=due)
+    case.scheduler.tick(now=due)
+    [(sent, message, _)] = case.sent
+    assert sent.target == identity['channel_user_id'] and '已按计划完成' in message.content
+    assert sent.thread_id == case.store.threads.resolve(**identity).thread_id

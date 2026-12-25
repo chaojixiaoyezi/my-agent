@@ -53,6 +53,9 @@ def _binding(repo, job, run):
     proof = run
     if run.get('execution_context') is None:
         history, errors = repo.history(job_id=job['job_id'])
+        if history and not errors and all(row.get('execution_context') is None for row in history):
+            # 连续未开工的轮次可能占满最近一页，按状态索引直取最后一次完成的原记录，不翻页。
+            history, errors = repo.history(job_id=job['job_id'], statuses=('done',), limit=1)
         proof = next((row for row in history if row.get('execution_context') is not None), None)
         if errors or proof is None:
             raise KeyError('监控没有可核验的原聊天记录')
