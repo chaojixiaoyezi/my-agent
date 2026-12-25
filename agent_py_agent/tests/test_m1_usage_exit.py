@@ -208,6 +208,8 @@ def _child(kind: str, root: Path, folder: Path) -> None:
     from agent_py_agent.agent.gateway_parts.daemon_metadata import build_process_identity
     from agent_py_agent.agent.user_space import kept_files
 
+    # 重新打开的进程和正式的网关、终端一样会写：上一个进程排着队没来得及归档的那几轮，由它先接手再读。
+    kept_files.declare_writable_process()
     if kind == "read":
         print(json.dumps([_read_owner(root / "owners" / owner, owner) for owner in _OWNERS]))
         return
@@ -216,7 +218,6 @@ def _child(kind: str, root: Path, folder: Path) -> None:
         print(json.dumps([summary["provider"], _groups(summary)]))
         return
 
-    kept_files.declare_writable_process()
     identity = build_process_identity()
     assert identity["start_time"] and identity["pid"] == os.getpgrp() == os.getsid(0)
     print(json.dumps([identity["pid"], identity["start_time"]]), flush=True)
