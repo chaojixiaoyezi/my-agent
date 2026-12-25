@@ -272,6 +272,8 @@ def test_processing_recovery_never_requeues_sealed_request(sealed, corrupt):
 
 @pytest.mark.parametrize('corrupt', [False, True])
 def test_worker_does_not_reopen_capability_closeout(sealed, corrupt):
+    # 已封存（或封存未知）的请求在领取时就被拒绝；已领取的在途回合收口只认热终态
+    # （include_sealed=False），热终态一出现即不再重开 capability closeout，且不受封存索引损坏打断。
     path = _processing(sealed)
     before = path.read_bytes()
     blocking_modes = []
@@ -281,15 +283,12 @@ def test_worker_does_not_reopen_capability_closeout(sealed, corrupt):
         return nullcontext()
 
     manager = SimpleNamespace(creation_guard=creation_guard)
-    agent = SimpleNamespace(subagents=manager)
+    agent = SimpleNamespace(subagents=manager, home_paths=SimpleNamespace(owner_id='local:main'))
     if corrupt:
         _corrupt_index(sealed)
-        with pytest.raises(DataCorruptionError):
-            request_worker._close_claimed_parent_capabilities(
-                sealed.paths, path, sealed.key, sealed.response, agent, 'attempt-a', 1)
-    else:
-        request_worker._close_claimed_parent_capabilities(
-            sealed.paths, path, sealed.key, sealed.response, agent, 'attempt-a', 1)
+    write_json_file_atomic(sealed.paths.terminal / path.name, sealed.canonical)
+    request_worker._close_claimed_parent_capabilities(
+        sealed.paths, path, sealed.key, sealed.response, agent, 'attempt-a', 1)
     assert blocking_modes == [False]
     assert path.read_bytes() == before
     assert 'capability_closeout' not in read_json_file_report(path).payload

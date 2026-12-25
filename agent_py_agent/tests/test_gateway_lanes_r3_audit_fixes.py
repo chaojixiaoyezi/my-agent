@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,6 +21,7 @@ from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
     RecoveryPendingIndex,
 )
 from agent_py_agent.agent.gateway_parts.request_worker import GatewayInboxScanGate
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.cli import gateway_loops
 from agent_py_agent.cli.gateway_loops import (
     _PROJECTION_SITE,
@@ -101,6 +102,7 @@ class TestGatewayLanesR3AuditFixes(unittest.TestCase):
 
         def fake_step() -> float:
             audit_flags.append(lanes._reconcile_step_audit_due)
+            lanes._reconcile_step_full_checked = False
             if len(audit_flags) >= 4:
                 lanes._stop.set()
             return LaneIdle(0.75)
@@ -173,55 +175,47 @@ class TestGatewayLanesR3AuditFixes(unittest.TestCase):
 
     def test_p1_04_db_replacement_invalidates_inproc_pending_debt(self) -> None:
         index = RecoveryPendingIndex(self.root)
-        index.begin("receipt", "gwreq-old")
+        _write_receipt(self.paths, "gwreq-old", state="active_pending")
         self.assertEqual(index.inproc_pending_state("receipt"), (True, ("gwreq-old",)))
 
-        # Replace DB with a brand-new empty DB file (different inode).
+        # Replace gateway kept DB with a brand-new empty DB file (different inode).
         fresh_root = Path(self._tmp.name) / "fresh_gateway"
         fresh_paths = gateway_paths_from_root(fresh_root)
         ensure_gateway_folders(fresh_paths)
-        fresh_index = RecoveryPendingIndex(fresh_root)
-        with fresh_index.connect():
-            pass
-        replacement = index.path.with_suffix(".sqlite3.replacement")
-        replacement.write_bytes(fresh_index.path.read_bytes())
-        os.replace(replacement, index.path)
+        kept_files.enable_gateway_on_startup(fresh_root)
+        kept_files.close_connections(fresh_root, scope="gateway")
 
-        self.assertEqual(index.inproc_pending_state("receipt", check_identity=True), (None, ()))
+        db_path = kept_files.db_path_for_root(self.root, "gateway")
+        fresh_db = kept_files.db_path_for_root(fresh_root, "gateway")
+        replacement = db_path.with_suffix(".sqlite3.replacement")
+        replacement.write_bytes(fresh_db.read_bytes())
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(f"{db_path}{suffix}")
+            if sidecar.exists():
+                sidecar.unlink()
+        os.replace(replacement, db_path)
+
+        future_monotonic = time.monotonic() + kept_files.CACHE_TRUST_AGE_SECONDS + 1.0
+        with patch.object(kept_files.time, "monotonic", return_value=future_monotonic):
+            self.assertEqual(index.inproc_pending_state("receipt", check_identity=True), (False, ()))
 
     def test_p1_05_stale_clear_cannot_erase_newer_inproc_debt(self) -> None:
-        idx_setup = RecoveryPendingIndex(self.root)
-        v1 = idx_setup.begin("receipt", "gwreq-race")
+        receipt_path = _write_receipt(self.paths, "gwreq-race", state="active_pending")
+        v1 = kept_files.stat_file(receipt_path).revision
+        # Newer write advances the kept revision before an older clear runs.
+        _write_receipt(self.paths, "gwreq-race", state="active_pending")
+        v2 = kept_files.stat_file(receipt_path).revision
+        self.assertGreater(v2, v1)
 
-        idx_clear = RecoveryPendingIndex(self.root)
-        idx_add = RecoveryPendingIndex(self.root)
-
-        paused = threading.Event()
-        resume = threading.Event()
-        orig_apply = idx_clear._apply_inproc_pending_changes
-
-        def delayed_apply(*args, **kwargs):
-            paused.set()
-            resume.wait(timeout=5.0)
-            return orig_apply(*args, **kwargs)
-
-        idx_clear._apply_inproc_pending_changes = delayed_apply
-
-        def run_clear() -> None:
-            idx_clear.acknowledge("receipt", "gwreq-race", v1, "stamp-1")
-
-        t = threading.Thread(target=run_clear)
-        t.start()
-        self.assertTrue(paused.wait(timeout=5.0))
-
-        # Newer begin commits and applies while older clear is paused after commit.
-        idx_add.begin("receipt", "gwreq-race")
-        resume.set()
-        t.join(timeout=5.0)
+        self.assertFalse(kept_files.set_pending_cas(receipt_path, 0, expected_revision=v1))
+        self.assertFalse(RecoveryPendingIndex(self.root).acknowledge("receipt", "gwreq-race", v1, "stamp-1"))
 
         has_debt, debt_ids = RecoveryPendingIndex(self.root).inproc_pending_state("receipt")
         self.assertIs(has_debt, True)
         self.assertIn("gwreq-race", debt_ids)
+
+        self.assertTrue(kept_files.set_pending_cas(receipt_path, 0, expected_revision=v2))
+        self.assertEqual(RecoveryPendingIndex(self.root).inproc_pending_state("receipt"), (False, ()))
 
     def test_p1_06_projection_retry_does_not_loop_and_overflow_falls_back_to_paged_scan(self) -> None:
         dispatcher = _RequestDispatcher.__new__(_RequestDispatcher)

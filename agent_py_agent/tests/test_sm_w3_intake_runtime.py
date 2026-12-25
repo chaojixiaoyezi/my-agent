@@ -173,8 +173,15 @@ def test_usage_runtime_provider_enforces_execution_mode_isolation(tmp_path: Path
         tmp_path / "ws-managed",
     )
     unmanaged_home = ensure_my_agent_home(tmp_path / "unmanaged-home")
-    # 预先写入遗留 runtime.db 占位文件，验证 LOCAL_UNMANAGED 仍绝对禁止打开该库。
-    runtime_db_path(unmanaged_home.owner_home_dir).write_text("leftover", encoding="utf-8")
+    # 预先放入合法的旧 runtime.db 并建一张无关表，验证 LOCAL_UNMANAGED 启动时虽在同库存放会话，
+    # 但仍不启用技能学习 runtime provider，也不触碰既有无关表。
+    legacy_db = runtime_db_path(unmanaged_home.owner_home_dir)
+    import sqlite3
+
+    with sqlite3.connect(legacy_db) as conn:
+        conn.execute("CREATE TABLE legacy_other (id INTEGER PRIMARY KEY, note TEXT NOT NULL)")
+        conn.execute("INSERT INTO legacy_other (id, note) VALUES (1, 'untouched')")
+        conn.commit()
     unmanaged = SimpleAgent(
         AgentConfig(
             my_agent_home=str(tmp_path / "unmanaged-home"),
@@ -192,6 +199,8 @@ def test_usage_runtime_provider_enforces_execution_mode_isolation(tmp_path: Path
     assert unmanaged.skill_learning is not None
     assert callable(unmanaged.skill_learning.store._usage_runtime_provider)
     assert unmanaged.skill_learning.store._usage_runtime_provider() is None
+    with sqlite3.connect(legacy_db) as conn:
+        assert conn.execute("SELECT id, note FROM legacy_other").fetchall() == [(1, "untouched")]
 
 
 def test_live_switch_abort_before_commit_writes_zero_skills(tmp_path: Path) -> None:

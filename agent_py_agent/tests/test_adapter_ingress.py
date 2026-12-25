@@ -686,7 +686,7 @@ def test_progress_cursor_commit_failure_once_still_delivers_final(tmp_path: Path
     )
     original_commit = store.commit_claim
     def flaky_commit(expected, replacement, **claim):
-        if not claim.get("release", True) and replacement.progress_cursor == 1 and not state["failed"]:
+        if expected.progress_cursor < replacement.progress_cursor == 1 and not replacement.dispatch and not state["failed"]:
             state["failed"] = True
             raise OSError("cursor persist failed once")
         return original_commit(expected, replacement, **claim)

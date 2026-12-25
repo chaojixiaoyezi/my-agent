@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.capability.skill_service import SkillsService
+from agent_py_agent.agent.common import step_looks
 from agent_py_agent.agent.conversation.process_events import (
     owner_has_pending_process_completions,
     reconcile_process_completions,
@@ -357,7 +358,8 @@ def test_unchanged_skill_dirs_single_stat_and_immediate_next_question_edits_and_
     monkeypatch.setattr(os, "stat", counting_stat)
     monkeypatch.setattr(os, "lstat", counting_lstat)
 
-    snap2 = svc.snapshot_for(ws_dir, primary_workspace_root=ws_dir)
+    with step_looks.one_step():  # 一句话里取技能目录总在一步之内
+        snap2 = svc.snapshot_for(ws_dir, primary_workspace_root=ws_dir)
     monkeypatch.undo()
 
     assert snap2.resolve("workspace:alpha") is not None

@@ -24,7 +24,10 @@ def owner(request):
 
 
 def test_learning_empty_directory_sleeps_but_new_task_and_in_place_writers_do_not(tmp_path, monkeypatch, owner):
-    root = resolve_owner_home_location(tmp_path, owner).owner_home_dir / "tasks"
+    from agent_py_agent.tests.kept_helpers import put_kept
+
+    owner_home = resolve_owner_home_location(tmp_path, owner).owner_home_dir
+    root = owner_home / "conversations" / "session_tasks"
     root.mkdir(parents=True)
     reads = []
     clock = [1.0]
@@ -37,17 +40,19 @@ def test_learning_empty_directory_sleeps_but_new_task_and_in_place_writers_do_no
     tasks = NS(list_page=lambda: None, pending_learning_page=page)
     store = NS(storage=NS(session_tasks_dir=root), session_tasks=tasks)
     host = NS(conversation_store=store, subagents=NS(runtime_db=object()))
-    session_tasks.repair_pending_completed_task_learning_wakes(host, deadline=100.0)
-    for clock[0] in (6.0, 30.0, 60.0):
+    session_tasks.repair_pending_completed_task_learning_wakes(host, deadline=clock[0] + 100.0)
+    for clock[0] in (6.0, 60.0, 1800.0):
         assert not session_tasks.completed_learning_repair_due(host)
     assert reads == [1.0]
-    clock[0] = 61.0
+    clock[0] = 1801.0
     assert session_tasks.completed_learning_repair_due(host)
-    session_tasks.repair_pending_completed_task_learning_wakes(host, deadline=100.0)
-    (root / "published.json").write_text("{}")
+    session_tasks.repair_pending_completed_task_learning_wakes(host, deadline=clock[0] + 100.0)
+    assert not session_tasks.completed_learning_repair_due(host)
+    put_kept(root / "published.json", {"id": "published"})
     assert session_tasks.completed_learning_repair_due(host)
-    session_tasks.repair_pending_completed_task_learning_wakes(host, deadline=100.0)
-    clock[0] += 5
+    session_tasks.repair_pending_completed_task_learning_wakes(host, deadline=clock[0] + 100.0)
+    assert not session_tasks.completed_learning_repair_due(host)
+    put_kept(root / "published.json", {"id": "published", "rev": 2})
     assert session_tasks.completed_learning_repair_due(host)
 
 

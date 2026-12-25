@@ -63,34 +63,38 @@ def test_claimed_worker_always_reuses_connections(tmp_path, monkeypatch, isolate
     paths = gateway_paths(agent)
     ensure_gateway_folders(paths)
     repo = RuntimeRepository(tmp_path / "test-runtime.db")
+    from agent_py_agent.agent.user_space import kept_files
     from agent_py_agent.tests.kept_helpers import kept_exists, put_kept
 
     request_id = "sqlite-config-request"
-    put_kept(paths.inbox / f"{request_id}.json", {
-        "id": request_id, "kind": "ask", "prompt": "本地回合", "created_at": 1,
-    })
-    connections = []
-    opened = _observe_opens(repo, monkeypatch)
+    try:
+        put_kept(paths.inbox / f"{request_id}.json", {
+            "id": request_id, "kind": "ask", "prompt": "本地回合", "created_at": 1,
+        })
+        connections = []
+        opened = _observe_opens(repo, monkeypatch)
 
-    def handle(actual_agent, path, **_kwargs):
-        assert actual_agent is agent
-        assert path.parent == paths.processing
-        for index in range(4):
-            connections.append(_save_record(repo, index))
-        return {"id": request_id, "kind": "ask", "status": "ok", "response": "记录已保存"}
+        def handle(actual_agent, path, **_kwargs):
+            assert actual_agent is agent
+            assert path.parent == paths.processing
+            for index in range(4):
+                connections.append(_save_record(repo, index))
+            return {"id": request_id, "kind": "ask", "status": "ok", "response": "记录已保存"}
 
-    monkeypatch.setattr(request_worker, "_handle_gateway_request", handle)
-    assert request_worker._process_gateway_requests(agent, paths) == 1
-    assert len(opened) == 1
-    assert sqlite_pool.physical_sqlite_close_confirmed(opened[0])
-    assert kept_exists(paths.terminal / f"{request_id}.json")
-    assert not kept_exists(paths.processing / f"{request_id}.json")
-    for conn in connections:
-        with pytest.raises(sqlite3.ProgrammingError) as caught:
-            conn.execute("SELECT 1")
-        assert caught.value.code == "SQLITE_LEASE_EXPIRED"
-    with repo._runtime_connection() as conn:
-        assert conn.execute("SELECT count(*) FROM metadata WHERE value='saved'").fetchone()[0] == 4
+        monkeypatch.setattr(request_worker, "_handle_gateway_request", handle)
+        assert request_worker._process_gateway_requests(agent, paths) == 1
+        assert len(opened) == 1
+        assert sqlite_pool.physical_sqlite_close_confirmed(opened[0])
+        assert kept_exists(paths.terminal / f"{request_id}.json")
+        assert not kept_exists(paths.processing / f"{request_id}.json")
+        for conn in connections:
+            with pytest.raises(sqlite3.ProgrammingError) as caught:
+                conn.execute("SELECT 1")
+            assert caught.value.code == "SQLITE_LEASE_EXPIRED"
+        with repo._runtime_connection() as conn:
+            assert conn.execute("SELECT count(*) FROM metadata WHERE value='saved'").fetchone()[0] == 4
+    finally:
+        kept_files.close_connections(paths.root, scope="gateway")
 
 
 def test_reuse_does_not_bypass_owner_resolution_failure(tmp_path, monkeypatch):
@@ -98,24 +102,28 @@ def test_reuse_does_not_bypass_owner_resolution_failure(tmp_path, monkeypatch):
     agent = SimpleAgent(config, tmp_path)
     paths = gateway_paths(agent)
     ensure_gateway_folders(paths)
+    from agent_py_agent.agent.user_space import kept_files
     from agent_py_agent.tests.kept_helpers import kept_json, put_kept
 
     request_id = "owner-rejected"
-    put_kept(paths.inbox / f"{request_id}.json", {
-        "id": request_id, "kind": "ask", "prompt": "隔离拒绝", "created_at": 1,
-    })
+    try:
+        put_kept(paths.inbox / f"{request_id}.json", {
+            "id": request_id, "kind": "ask", "prompt": "隔离拒绝", "created_at": 1,
+        })
 
-    def reject(*_args):
-        raise request_worker.OwnerScopeUnavailableError("身份不可用")
+        def reject(*_args):
+            raise request_worker.OwnerScopeUnavailableError("身份不可用")
 
-    def forbidden(*_args, **_kwargs):
-        pytest.fail("owner 解析拒绝后不能执行回合")
+        def forbidden(*_args, **_kwargs):
+            pytest.fail("owner 解析拒绝后不能执行回合")
 
-    monkeypatch.setattr(request_worker, "_resolve_request_agent", reject)
-    monkeypatch.setattr(request_worker, "_handle_gateway_request", forbidden)
-    assert request_worker._process_gateway_requests(agent, paths) == 1
-    response = kept_json(paths.terminal / f"{request_id}.json")
-    assert response["error_code"] == "OWNER_SCOPE_UNAVAILABLE"
+        monkeypatch.setattr(request_worker, "_resolve_request_agent", reject)
+        monkeypatch.setattr(request_worker, "_handle_gateway_request", forbidden)
+        assert request_worker._process_gateway_requests(agent, paths) == 1
+        response = kept_json(paths.terminal / f"{request_id}.json")
+        assert response["error_code"] == "OWNER_SCOPE_UNAVAILABLE"
+    finally:
+        kept_files.close_connections(paths.root, scope="gateway")
 
 
 @pytest.mark.parametrize("status", ["ok", "error", "cancelled"])
@@ -130,37 +138,41 @@ def test_worker_terminal_paths_release_reused_connections_without_delaying_commi
     borrowed = []
     opened = _observe_opens(repo, monkeypatch)
 
+    from agent_py_agent.agent.user_space import kept_files
     from agent_py_agent.tests.kept_helpers import kept_exists, kept_json, put_kept
 
     request_id = f"terminal-{status}"
-    put_kept(paths.inbox / f"{request_id}.json", {
-        "id": request_id, "kind": "ask", "prompt": "保存当前事实", "created_at": 1,
-    })
+    try:
+        put_kept(paths.inbox / f"{request_id}.json", {
+            "id": request_id, "kind": "ask", "prompt": "保存当前事实", "created_at": 1,
+        })
 
-    def handle(_actual_agent, _path, **_kwargs):
-        for index in range(2):
-            borrowed.append(_save_record(repo, index))
-            with closing(sqlite3.connect(repo.db_path)) as observer:
-                assert observer.execute("SELECT count(*) FROM metadata WHERE value='saved'").fetchone()[0] == index + 1
-        with repo._runtime_connection() as conn:
-            borrowed.append(conn)
-            conn.execute("INSERT INTO metadata VALUES('uncommitted', 'discard')")
-        return {"id": request_id, "kind": "ask", "status": status, "response": "当前回合事实"}
+        def handle(_actual_agent, _path, **_kwargs):
+            for index in range(2):
+                borrowed.append(_save_record(repo, index))
+                with closing(sqlite3.connect(repo.db_path)) as observer:
+                    assert observer.execute("SELECT count(*) FROM metadata WHERE value='saved'").fetchone()[0] == index + 1
+            with repo._runtime_connection() as conn:
+                borrowed.append(conn)
+                conn.execute("INSERT INTO metadata VALUES('uncommitted', 'discard')")
+            return {"id": request_id, "kind": "ask", "status": status, "response": "当前回合事实"}
 
-    monkeypatch.setattr(request_worker, "_handle_gateway_request", handle)
-    assert request_worker._process_gateway_requests(agent, paths) == 1
-    assert len(opened) == 1
-    assert sqlite_pool.physical_sqlite_close_confirmed(opened[0])
-    terminal = kept_json(paths.terminal / f"{request_id}.json")
-    assert terminal["status"] == status
-    assert not kept_exists(paths.processing / f"{request_id}.json")
-    for conn in borrowed:
-        with pytest.raises(sqlite3.ProgrammingError) as caught:
-            conn.execute("SELECT 1")
-        assert caught.value.code == "SQLITE_LEASE_EXPIRED"
-    with closing(sqlite3.connect(repo.db_path)) as observer:
-        assert observer.execute("SELECT count(*) FROM metadata WHERE value='saved'").fetchone()[0] == 2
-        assert observer.execute("SELECT 1 FROM metadata WHERE key='uncommitted'").fetchone() is None
+        monkeypatch.setattr(request_worker, "_handle_gateway_request", handle)
+        assert request_worker._process_gateway_requests(agent, paths) == 1
+        assert len(opened) == 1
+        assert sqlite_pool.physical_sqlite_close_confirmed(opened[0])
+        terminal = kept_json(paths.terminal / f"{request_id}.json")
+        assert terminal["status"] == status
+        assert not kept_exists(paths.processing / f"{request_id}.json")
+        for conn in borrowed:
+            with pytest.raises(sqlite3.ProgrammingError) as caught:
+                conn.execute("SELECT 1")
+            assert caught.value.code == "SQLITE_LEASE_EXPIRED"
+        with closing(sqlite3.connect(repo.db_path)) as observer:
+            assert observer.execute("SELECT count(*) FROM metadata WHERE value='saved'").fetchone()[0] == 2
+            assert observer.execute("SELECT 1 FROM metadata WHERE key='uncommitted'").fetchone() is None
+    finally:
+        kept_files.close_connections(paths.root, scope="gateway")
 
 
 _OWNERS = (OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "ou_sqlite"))

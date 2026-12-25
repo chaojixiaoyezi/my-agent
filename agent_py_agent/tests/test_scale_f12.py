@@ -102,6 +102,7 @@ def test_poll_cost_flat_with_completed_history(tmp_path, monkeypatch, active):
     for size in (1000, 10000):
         store = GatewayIngressStore(tmp_path / str(size))
         _seed_completed_history(store, size)
+        assert _worker(store).run_once() == 0
         for n in range(active):
             assert store.put_if_absent(_record(size+n))[1]
         reads = []

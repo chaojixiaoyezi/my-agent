@@ -1601,8 +1601,13 @@ def test_scheduled_workflow_single_stat_eio_completes_task_and_guards_missing_or
     from agent_py_agent.agent.runtime_db.recovery_guard import retire_idle_runtime_connections
 
     runtime_path = runtime_db_path(agent.home_paths.owner_home_dir)
-    # 两端都只退役这个合成库已归还的连接；仍借出的连接和所有文件描述符继续计入泄漏断言。
-    assert retire_idle_runtime_connections(runtime_path)
+
+    def retire_idle() -> None:
+        for database in (runtime_path, *tmp_path.rglob("local.db")):
+            assert retire_idle_runtime_connections(database)
+
+    # 两端都只退役这个合成目录里已归还的连接；仍借出的连接和所有文件描述符继续计入泄漏断言。
+    retire_idle()
     fd_before = _task_fds(tmp_path)
     original_stat = os.stat
     stat_fault = {"faults": 0}
@@ -1709,6 +1714,6 @@ def test_scheduled_workflow_single_stat_eio_completes_task_and_guards_missing_or
     assert persisted_active is not None
     assert persisted_active.status == "active"
 
-    assert retire_idle_runtime_connections(runtime_path)
+    retire_idle()
     fd_after = _task_fds(tmp_path)
     assert fd_after == fd_before

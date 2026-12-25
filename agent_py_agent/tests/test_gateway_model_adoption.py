@@ -429,7 +429,16 @@ def test_atomic_write_failure_does_not_guess_submission_or_duplicate_http(tmp_pa
             raise OSError("injected atomic persistence failure")
         return original_write(tmp, path, **kwargs)
 
-    def fail_kept_write(path, data, *, mtime_ns=None, durable=True, families=kept_files.FAMILIES):
+    def fail_kept_write(
+        path,
+        data,
+        *,
+        mtime_ns=None,
+        durable=True,
+        wait_ms=None,
+        indexed=False,
+        families=kept_files.FAMILIES,
+    ):
         if (
             phase == "before_replace"
             and path == thread_path
@@ -438,7 +447,15 @@ def test_atomic_write_failure_does_not_guess_submission_or_duplicate_http(tmp_pa
         ):
             writes.append(path)
             raise OSError("injected atomic persistence failure")
-        return original_kept_write(path, data, mtime_ns=mtime_ns, durable=durable, families=families)
+        return original_kept_write(
+            path,
+            data,
+            mtime_ns=mtime_ns,
+            durable=durable,
+            wait_ms=wait_ms,
+            indexed=indexed,
+            families=families,
+        )
 
     def fail_update_atomic(thread_id, mutator, *, blocking=True, thread_locked=False):
         result = original_update_atomic(thread_id, mutator, blocking=blocking, thread_locked=thread_locked)

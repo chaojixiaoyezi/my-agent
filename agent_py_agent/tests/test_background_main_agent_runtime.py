@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from types import SimpleNamespace as _StoreDomain
@@ -504,6 +505,11 @@ def test_background_scheduler_treats_compact_slice_yield_as_clean_continuation(
             raise BackgroundCompactSliceYield("continue")
 
     class Claims:
+        @contextmanager
+        def holding(self, claim_scope_id: str):
+            del claim_scope_id
+            yield
+
         def finish(self, request):
             finished.append(dict(request))
 

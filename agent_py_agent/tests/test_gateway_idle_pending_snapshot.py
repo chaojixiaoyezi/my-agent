@@ -160,7 +160,7 @@ def test_input_writing_before_rename_cancels_idle_even_without_directory_change(
     assert summary.get("receipt_domain_settled") is True
     version = index.begin("receipt", "writing")
 
-    def settle(paths, agent, page, summary, *args):
+    def settle(paths, agent, page, summary, *args, write_cursor=True, count_quarantined=True, every_pending=False):
         seen.extend(page)
         return summary
 

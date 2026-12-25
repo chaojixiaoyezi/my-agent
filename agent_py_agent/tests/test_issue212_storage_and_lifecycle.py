@@ -621,6 +621,8 @@ def test_h17d03_obligation_connection_keeps_same_process_sqlite_record_locks(tmp
         root=root,
         guidance_dir=root / "guidance",
         guidance_dedupe_dir=root / "guidance_dedupe",
+        guidance_turn_index_dir=root / "guidance_turn_index",
+        observations_dir=root / "observations",
         guidance_reply_obligations_path=root / "guidance_reply_obligations.sqlite3",
         guidance_delivered_path=root / "guidance_delivered.sqlite3",
     )

@@ -19,6 +19,7 @@ from agent_py_agent.agent.gateway_parts.control_operation_service import (
     drain_stop_obligations,
 )
 from agent_py_agent.agent.gateway_parts.io import read_json_file
+from agent_py_agent.tests.kept_helpers import kept_exists
 from agent_py_agent.tests.support.slice_clock import product_clock as product_clock
 from agent_py_agent.tests.test_gateway_unpromoted_stop import _publish
 from agent_py_agent.tests.test_gateway_unpromoted_stop import hot as hot
@@ -295,7 +296,7 @@ def test_stop_lane_freezes_exited_session_after_pending_canonical_commit(gateway
             path = _receipt_path(gateway, op)
             initial = read_json_file(path)["stop_manifest"]
             assert initial["pending_runner_freeze"] and initial["complete"]
-            assert initial["acted"]["requests"] == ["request"] and not queued.exists()
+            assert initial["acted"]["requests"] == ["request"] and not kept_exists(queued)
             before = path.read_bytes()
             code, status = _request(gateway, "GET", f"/control-status/{op}")
             assert code == 200 and status["control_state"] == "stop_convergence_pending"
@@ -400,8 +401,12 @@ def test_expired_stop_never_rereads_runner_inventory(gateway, monkeypatch, with_
     repo = agent.subagents.runtime_db
     with _hold_pending_write(agent.subagents, child, monkeypatch) as finish, monkeypatch.context() as first_post:
         if with_database:
+            from agent_py_agent.agent.gateway_parts.request_ready_index import (
+                _move_claimed_pending_request,
+            )
+
             processing = paths.processing / queued.name
-            queued.rename(processing)
+            assert _move_claimed_pending_request(queued, processing)
             write_json_file_atomic(processing, {**read_json_file(processing), "status": "processing",
                                                 "turn_phase": "open", "execution_attempt_id": "transport"})
             run = repo.record_run_creation(owner_id=agent.home_paths.owner_id, conversation_task_id="task",
@@ -414,7 +419,11 @@ def test_expired_stop_never_rereads_runner_inventory(gateway, monkeypatch, with_
             def contended(*args, **kwargs):
                 with closing(sqlite3.connect(repo.db_path)) as competing_writer:
                     competing_writer.execute("BEGIN IMMEDIATE")
-                    return publish(*args, **kwargs)
+                    product_clock.local.now = kwargs["deadline"]
+                    try:
+                        return publish(*args, **kwargs)
+                    finally:
+                        del product_clock.local.now
             first_post.setattr(repo, "publish_thread_stop", contended)
         record = control_operation_service._stop_receipt_write
         def on_receipt(paths, receipt):
