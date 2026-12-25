@@ -56,7 +56,7 @@ def _product_stack(frame) -> list[tuple[str, int, str]]:
         source = frame.f_code.co_filename.rpartition(_PACKAGE)[2]
         if source.startswith(("agent/", "cli/")):
             stack.append((source, frame.f_lineno, frame.f_code.co_name))
-        elif source.startswith("tests/"):
+        elif source.startswith("tests/") and source != "tests/_kept_view.py":  # 看记录的那层替身只是转手，真正打开的是它的调用者
             break
         frame = frame.f_back
     return stack

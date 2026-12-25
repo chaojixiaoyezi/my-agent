@@ -18,10 +18,11 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import agent_py_agent
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
