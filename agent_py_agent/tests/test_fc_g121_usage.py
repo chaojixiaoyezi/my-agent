@@ -43,6 +43,7 @@ from agent_py_agent.agent.runtime_db.salvage import recover_runtime_database
 from agent_py_agent.agent.runtime_db.schema import runtime_db_identity, runtime_db_path
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
 from agent_py_agent.agent.user_space import fr_export, fr_export_state, kept_files
+from agent_py_agent.tests._old_release_trees import release_1208
 from agent_py_agent.tests.kept_helpers import kept_exists, kept_paths
 
 
@@ -915,52 +916,20 @@ finally:
         expected_json = json.dumps(
             {"provider": expected_summary["provider"], "estimated": expected_summary["estimated"]}
         )
-        ran_1208 = False
-        for candidate_1208 in (
-            os.environ.get("MY_AGENT_RELEASE_1208_EXPORT") or "",
-            "/private/tmp/xh/1208src",
-            "/private/tmp/xh/exp/rel1208-155d6e71a",
-        ):
-            if candidate_1208 and (Path(candidate_1208) / "agent_py_agent" / "agent").is_dir():
-                old_tree = Path(candidate_1208).resolve()
-                env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR") if k in os.environ}
-                env["PYTHONPATH"] = str(old_tree)
-                proc = subprocess.run(
-                    [sys.executable, "-B", "-c", verify_1208_script, str(old_tree), str(conv_root), tid, expected_json],
-                    cwd=tmp_path,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                    check=False,
-                )
-                assert proc.returncode == 0, proc.stderr
-                ran_1208 = True
-                break
-
-        if not ran_1208:
-            from agent_py_agent.agent.user_space.fr_export_old import (
-                FrozenReaders,
-                _FrozenSourceUnavailable,
-            )
-
-            try:
-                with FrozenReaders() as frozen:
-                    old_tree, old_env = frozen._tree("155d6e71a514093a82a6c9c988487b53176a606f")
-                    proc = subprocess.run(
-                        [sys.executable, "-B", "-c", verify_1208_script, str(old_tree), str(conv_root), tid, expected_json],
-                        cwd=tmp_path,
-                        env={**old_env, "PYTHONPATH": str(old_tree)},
-                        capture_output=True,
-                        text=True,
-                        timeout=30,
-                        check=False,
-                    )
-                    assert proc.returncode == 0, proc.stderr
-            except _FrozenSourceUnavailable:
-                with kept_files.writable_process_scope(False):
-                    ro_store = ConversationStore(conv_root, initialize=False)
-                    assert ro_store.model_usage.summary(tid)["provider"] == expected_summary["provider"]
+        # 只用 1208 原样源码在子进程里读（环境变量优先，否则从 Git 取原样提交）
+        old_tree = release_1208()
+        env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR") if k in os.environ}
+        env["PYTHONPATH"] = str(old_tree)
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", verify_1208_script, str(old_tree), str(conv_root), tid, expected_json],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
 
         # 模拟 1208 运行期间继续追加第 4 行，随后再次升级，验证第 4 行无缝并入 runtime.db
         ev4 = ThreadModelUsageEvent(
