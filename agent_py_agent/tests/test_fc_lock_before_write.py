@@ -5,14 +5,21 @@
 """
 import threading
 import time
+from contextlib import nullcontext
+from dataclasses import asdict
+from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.conversation import ConversationStore, background_claim
+from agent_py_agent.agent.conversation import ConversationStore, background_claim, runtime
+from agent_py_agent.agent.conversation.input_dependencies import InputDependencyAccess
+from agent_py_agent.agent.conversation.runtime_wake import consume_runtime_wake
+from agent_py_agent.agent.conversation.store_tasks import update_task_link_file
 from agent_py_agent.agent.gateway_parts.io import update_json_file_atomic
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.home_layout import home_paths
+from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 
 # 正常各写一次只要几毫秒；倒过来取锁时两边要等满三十秒，到这里已经能分清。
 _BOTH_DONE_SECONDS = 5.0
@@ -112,6 +119,55 @@ def test_whoever_owns_the_database_does_not_wait_for_a_record_lock(person):
     _side_by_side(lock_first, database_first)
     # 先看后写的一方发现记录已变，得到明确的“忙”，不能盖掉别人写好的。
     assert (store.threads.require(thread.thread_id).title, len(busy)) == ("先开事务的", 1)
+
+
+# 任务关联仍是独立文件，写权管不住它：到期字条在写事务里只试一次锁，忙就整笔撤掉，过几秒再来，结果一样只有一份。
+def test_a_due_input_gives_way_while_its_task_is_busy(person):
+    root, store, thread = person
+    store.tasks.bind({"thread_id": thread.thread_id, "task_id": "task-one", "goal": "等一个输入", "status": "active"})
+    repo, owner = RuntimeRepository(kept_files.db_path_for_root(root, "user")), OwnerIdentity("local", "main", "main")
+    quota = SimpleNamespace(admission=lambda blocking=True: nullcontext(SimpleNamespace(check=lambda _changes: None)))
+    access = InputDependencyAccess(store, owner, quota, None, repo.upsert_wake, runtime_db=repo, owner_home=root)
+    access.mutate("card", lambda _row: {
+        "schema_version": "task_input.v1", "input_id": "card", "provider": "synthetic", "owner": asdict(owner),
+        "scope": {"agent_kind": "main", "run_id": "run-one", "root_task_id": "task-one", "thread_id": thread.thread_id},
+        "expires_at": 1.0, "status": "pending", "armed": True, "result_refs": [],
+    })
+    access.update_refs("task-one", "card")
+    row = dict(repo.upsert_wake(root_task_id="task-one", root_thread_id=thread.thread_id, next_due_at=1,
+                                kind="task_input_deadline"))
+    holding, given_up = threading.Event(), []
+
+    def settle(now):
+        claim = repo.claim_runtime_wake(dict(repo.read_runtime_wake(row["wake_id"])), now=now)
+        try:
+            consume_runtime_wake(access, claim, now=now, complete=lambda: repo.settle_runtime_wake(claim),
+                                 task_link_status=lambda *_: "active")
+        except BlockingIOError as error:
+            given_up.append(error)
+            runtime._defer_runtime_wake_failure(repo, claim, error, now=now)
+
+    def due():
+        assert holding.wait(_BOTH_DONE_SECONDS)
+        settle(now=2.0)
+
+    def closeout():
+        def note(data):
+            holding.set()
+            time.sleep(0.3)
+            store.wakes.raise_signal({"thread_id": thread.thread_id, "root_task_id": "task-one", "reason": "closeout",
+                                      "dedupe_key": "closeout"})
+            return data
+
+        update_task_link_file(store.storage.task_path("task-one"), note)
+
+    _side_by_side(closeout, due)
+    assert ([signal.reason for signal in store.wakes.pending()], len(given_up)) == (["closeout"], 1)
+    assert repo.read_runtime_wake(row["wake_id"])["retry_after"] == 7.0
+    settle(now=8.0)
+    assert sorted(signal.reason for signal in store.wakes.pending()) == ["closeout", "task_input_resolved"]
+    assert store.tasks.load("task-one").input_dependency_refs == ()
+    assert repo.read_runtime_wake(row["wake_id"]) is None
 
 
 def test_owning_the_database_counts_only_for_its_own_records(person, tmp_path):

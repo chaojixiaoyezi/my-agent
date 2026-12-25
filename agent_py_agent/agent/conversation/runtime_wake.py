@@ -82,8 +82,9 @@ def consume_runtime_wake(inputs, wake, *, now, complete, task_link_status):
             # LLM: 仅当前claim的同步事务回调，禁止模型/网络及RuntimeDB嵌套写。
             # 函数用途: 复用原输入对账或原业务Wake发布。
             def publish():
+                held = inputs.without_waiting()
                 if wake['kind'] == 'task_input_deadline':
-                    inputs.reconcile(task_id,now=now,schedule=False,admission=admission)
+                    held.reconcile(task_id,now=now,schedule=False,admission=admission)
                     return
                 thread, error = inputs.store.tasks.thread_for_report(task_id)
                 if error is not None:
@@ -91,7 +92,7 @@ def consume_runtime_wake(inputs, wake, *, now, complete, task_link_status):
                 if thread is not None and task_link_status(thread.thread_id,task_id) not in {'terminal','missing'}:
                     inputs.store.wakes.raise_signal({'thread_id':thread.thread_id,'urgency':'normal',
                         'reason':'wake_queue_due','root_task_id':task_id,'source_agent_id':'wake-queue',
-                        'summary':task_id,'dedupe_key':f'wake-queue:{task_id}'},blocking=inputs.blocking)
+                        'summary':task_id,'dedupe_key':f'wake-queue:{task_id}'},blocking=held.blocking)
             return inputs.runtime_db.perform_runtime_wake(wake,publish)
     if not inputs.perform(effect):
         return False

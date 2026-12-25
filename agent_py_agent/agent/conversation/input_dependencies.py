@@ -416,6 +416,14 @@ class InputDependencyAccess:
         self.runtime_db = runtime_db
         self.owner_home = Path(owner_home) if owner_home is not None else None
 
+    # LLM: 已经拿着这个人的库的写权时用。写权在手还去等记录锁，拿锁的一方若正等写库，两边就一起停到超时，
+    #   这个人的其他事也跟着停；锁忙改为立刻报忙，原字条留着，几秒后再来。
+    # 函数用途: 返回同一组资源的一份，里面的记录锁只试一次、不等待。
+    def without_waiting(self):
+        access = copy.copy(self)
+        access.blocking = False
+        return access
+
     # LLM: 每次变更都经过调用方提供的提交门，不从对象字段推断许可。
     # 函数用途: 在本次真实提交入口中完成一个原同步RMW。
     def perform(self, operation):
