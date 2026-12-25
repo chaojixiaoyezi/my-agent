@@ -165,14 +165,14 @@ def test_original_record_read_errors_are_preserved_without_new_raise(pid_case, m
     path.write_text('{bad json' if failure == 'json' else '{}')
     before = path.read_bytes()
     if failure == 'read':
-        original_read = Path.read_text
+        original_read = dc._read_raw_file_bytes
 
         def unreadable(target, *args, **kwargs):
-            if target == path:
+            if os.fspath(target) == os.fspath(path):
                 raise PermissionError('synthetic read')
             return original_read(target, *args, **kwargs)
 
-        monkeypatch.setattr(Path, 'read_text', unreadable)
+        monkeypatch.setattr(dc, '_read_raw_file_bytes', unreadable)
     report = dc.get_running_pid_report(path)
     assert report.pid is None and report.load_error['context'] == 'gateway.pid_record.read'
     assert dc.get_running_pid(path) is None

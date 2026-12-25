@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from datetime import date
 from pathlib import Path
 
@@ -373,7 +374,7 @@ def test_saved_run_writes_main_context_bundle_v1(tmp_path: Path, run_day):
     from agent_py_agent.agent.user_space.turn_file_pack import read_turn_file
 
     assert kept_files.exists(bundle_path)
-    assert not bundle_path.exists()
+    assert not os.path.lexists(bundle_path)
     assert str(bundle_path).startswith(str(home / "owners" / "local" / "main" / "memory_archive"))
     assert not (home / "memory_archive" / "snapshots" / "context_bundles").exists()
     turn_row = read_turn_file(bundle_path)
@@ -403,7 +404,7 @@ def test_saved_run_writes_main_context_bundle_v1(tmp_path: Path, run_day):
     assert "workspace_tasks_root" not in payload["owner_model"]["task_workspace_refs"]
     assert payload["task"]["user_prompt_preview"] == "做一个示例网站"
     assert result.main_context_bundle_markdown_path
-    assert not Path(result.main_context_bundle_markdown_path).exists()
+    assert not os.path.lexists(result.main_context_bundle_markdown_path)
     assert "# Main Agent Context Bundle v1" in read_context_bundle_markdown(result.main_context_bundle_markdown_path)
 
 

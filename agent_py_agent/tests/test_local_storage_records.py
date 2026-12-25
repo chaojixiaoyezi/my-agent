@@ -45,6 +45,9 @@ class MinimalStore(
     def _index_report(self, *args, **kwargs):
         pass
 
+    def take_waiting_rows(self) -> None:
+        pass
+
 
 class TestMakeRecordId:
     def test_make_record_id_basic(self):
