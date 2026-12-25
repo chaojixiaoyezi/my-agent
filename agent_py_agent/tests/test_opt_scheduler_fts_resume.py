@@ -598,6 +598,10 @@ def _fts_r1_reach_live_delta(store):
 # 函数用途: 验证发表边界出现大增量时不能用清空delta或忽略预算来宣布完成。
 def test_fts_r1_delta_byte_budget_retains_queue_and_active(tmp_path):
     store = _fts_revision_store(tmp_path, count=3)
+    # 大正文按内容存进 files/<两位>/。先让那个文件夹在，这里试的才是“发表前来了一条大改动”，不是“多了一个文件夹，从头再核一遍”。
+    store.upsert_record(source_type='memory', source_id='twin', record_id='twin',
+                        title='same body', content='budgetdeltaneedle ' * 4096)
+    assert store.delete_record('twin')
     before = _fts_r1_reach_boundary(store, 'map')
     store.upsert_record(source_type='memory', source_id='0', record_id='revision-0',
                         title='large change', content='budgetdeltaneedle ' * 4096)

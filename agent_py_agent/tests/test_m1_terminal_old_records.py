@@ -121,6 +121,9 @@ def test_republished_canonical_wakes_only_its_own_held_version(lane):
 
 
 def test_hourly_discovery_can_observe_late_completion_without_rebuilding_old_answer(lane, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import gateway_history_index
+
+    monkeypatch.setattr(gateway_history_index, "_EXPORT_GROUP_ROWS", 1)
     paths, put, index, cursor = lane
     old = put("late", age=8 * 86400)
     assert len(_drain(paths, cursor)) == 1

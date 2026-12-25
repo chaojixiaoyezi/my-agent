@@ -12,26 +12,30 @@ from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensu
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
 from agent_py_agent.agent.gateway_parts.request_client import GatewayAskParams, submit_gateway_ask
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
+from agent_py_agent.agent.user_space import kept_files
 
 
 @pytest.fixture
 def duplicate_stream(tmp_path):
-    paths = gateway_paths_from_root(tmp_path / "gateway")
-    ensure_gateway_folders(paths)
-    request_id, queued, _ = submit_gateway_ask(paths, params=GatewayAskParams(prompt="原任务", save=False))
-    claim = claim_request(paths, queued)
-    assert claim is not None
-    response = {"id": request_id, "status": "done", "ok": True}
-    canonical = recovery.terminalize_gateway_request_file(
-        paths, claim.path, paths.done, request_id, terminal_response=response,
-    )
-    source = gateway_chunk_path(paths, request_id)
-    target = paths.done / source.name
-    event = b'{"kind":"progress","message":"same historical stream"}\n'
-    content = event * (10 * 1024 * 1024 // len(event))
-    source.write_bytes(content)
-    target.write_bytes(content)
-    return paths, canonical, response, source, target
+    # recovery.repair_gateway_chunk_projection 仅在目标不属于已启用 kept 家族（旧磁盘文件）时
+    # 走 25ms 分片比对路径（_same_gateway_chunk_file / _open_chunk_for_compare），此处按旧文件摆场景。
+    with kept_files.writable_process_scope(False):
+        paths = gateway_paths_from_root(tmp_path / "gateway")
+        ensure_gateway_folders(paths)
+        request_id, queued, _ = submit_gateway_ask(paths, params=GatewayAskParams(prompt="原任务", save=False))
+        claim = claim_request(paths, queued)
+        assert claim is not None
+        response = {"id": request_id, "status": "done", "ok": True}
+        canonical = recovery.terminalize_gateway_request_file(
+            paths, claim.path, paths.done, request_id, terminal_response=response,
+        )
+        source = gateway_chunk_path(paths, request_id)
+        target = paths.done / source.name
+        event = b'{"kind":"progress","message":"same historical stream"}\n'
+        content = event * (10 * 1024 * 1024 // len(event))
+        source.write_bytes(content)
+        target.write_bytes(content)
+        yield paths, canonical, response, source, target
 
 
 def _limit_compare_reads(monkeypatch, source):

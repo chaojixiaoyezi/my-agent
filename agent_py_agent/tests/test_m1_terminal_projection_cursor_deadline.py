@@ -129,6 +129,9 @@ def test_cursor_timeout_keeps_successor_and_one_reply_across_restart(tmp_path, m
 
 
 def _run_cursor_timeout_keeps_successor_and_one_reply_across_restart(tmp_path, monkeypatch, owner):
+    from agent_py_agent.agent.gateway_parts import gateway_history_index
+
+    monkeypatch.setattr(gateway_history_index, "_EXPORT_GROUP_ROWS", 1)
     paths = gateway_paths_from_root(tmp_path / owner / "gateway")
     ensure_gateway_folders(paths)
     channel = "local" if owner == "local/main" else "feishu"
