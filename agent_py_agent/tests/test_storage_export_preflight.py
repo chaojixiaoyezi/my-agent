@@ -50,8 +50,8 @@ def test_required_export_needs_the_installed_version(tmp_path, selected, monkeyp
     monkeypatch.setattr(install.os, "execvp", lambda *a: pytest.fail("no installer"))
     assert update.cmd_update(SimpleNamespace(package=package, check=False)) == 1
     text = capsys.readouterr().out
-    assert "export-back" in text and "暂不能回退" in text
-    assert "已安装" in text and "synthetic detail" not in text
+    assert "未核实安装身份" in text and "使用已安装新版的固定入口" in text and "不要直接运行旧包" in text
+    assert "synthetic detail" not in text
     assert generation._metadata(path) == before
 
 

@@ -132,7 +132,7 @@ def test_package_refused_before_exec_even_with_another_unactivated_owner(tmp_pat
     monkeypatch.setattr(installation_maintenance.os, "execvp", lambda *args: pytest.fail("unexpected handoff"))
     assert update.cmd_update(SimpleNamespace(package=package)) == 1
     text = capsys.readouterr().out
-    assert "export-back" in text and "暂不能回退" in text
+    assert "使用已安装新版的固定入口" in text and "不要直接运行旧包" in text
     assert before == _metadata(db)
     assert restore_storage_generation(db)
     assert update._check_package_storage(prefix) == "ready"
