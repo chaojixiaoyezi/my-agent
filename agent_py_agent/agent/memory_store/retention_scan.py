@@ -5188,6 +5188,16 @@ def _kept_directory_page(path: Path, pattern: str, *, after: str, limit: int):
     return sorted(names)[:limit], all_complete and len(names) <= limit
 
 
+# 函数用途: 一条记录的正文有多少字节，不把正文读进来。
+def _kept_entry_size(path: Path) -> int:
+    from ..user_space import kept_files
+
+    try:
+        return kept_files.stat(path).st_size
+    except FileNotFoundError:  # absent: 列出名字以后被别人删掉了，读它的那一步会按“没有”处理
+        return 0
+
+
 def _kept_budgeted_thread_paths(context: _RetentionScanContext, threads_dir: Path, key: str):
     from ..user_space import kept_files
 
@@ -5231,9 +5241,22 @@ def _kept_budgeted_thread_paths(context: _RetentionScanContext, threads_dir: Pat
                 "window_complete": complete_window,
             }
             return
-        budget.charge(entries=1)
-        before, after = after, name
         path = threads_dir / name
+        size = _kept_entry_size(path)
+        if size > budget.max_bytes:
+            # 一整片都装不下的那一份原样留着，只报出来；读进来解析会把这一片的时间和内存都用光。
+            budget.charge(entries=1)
+            after = name
+            context.errors.append(_state_error("MEMORY_RETENTION_SCAN_ENTRY_TOO_LARGE", path))
+            continue
+        if size > budget.max_bytes - budget.size:
+            context.scan_partial = True
+            context.scan_cursor[key] = {
+                "after": after, "window": list(selected[index:]), "window_complete": complete_window,
+            }
+            return
+        budget.charge(entries=1, size=size)
+        before, after = after, name
         yield path
         if context.retry_scan_path == path:
             # 这一份没看完时间就到了：下一片从它接着看，不能当成已经看过。

@@ -82,14 +82,33 @@ def test_retention_protects_the_snapshot_selected_by_the_reader(tmp_path):
     assert latest in kept and {action.path for action in actions} == {first}
 
 def test_budget_shrinks_before_cached_final_window_is_consumed(tmp_path):
+    threads = Path(_owner(tmp_path)[0].owner_home_dir) / "conversations/threads"
     ctx = retention_scan._RetentionScanContext(None, None, None, (), NOW)
     ctx.scan_cursor["c"] = {"after": "", "window": ["a.json", "b.json"], "window_complete": True}
     ctx.scan_budget = RetentionScanBudget(1, 1, float("inf"))
-    assert list(retention_scan._kept_budgeted_thread_paths(ctx, tmp_path, "c")) == [tmp_path / "a.json"]
+    assert list(retention_scan._kept_budgeted_thread_paths(ctx, threads, "c")) == [threads / "a.json"]
     assert ctx.scan_partial and ctx.scan_cursor["c"]["window"] == ["b.json"]
     ctx.scan_budget = RetentionScanBudget(1, 1, float("inf"))
-    assert list(retention_scan._kept_budgeted_thread_paths(ctx, tmp_path, "c")) == [tmp_path / "b.json"]
+    assert list(retention_scan._kept_budgeted_thread_paths(ctx, threads, "c")) == [threads / "b.json"]
     assert "c" not in ctx.scan_cursor
+
+
+def test_a_slice_reads_no_more_bytes_than_it_may_and_leaves_a_giant_alone(tmp_path):
+    """一片只读得起这么多字节：大到一整片都装不下的那一份原样留着、报出来，其余的分几片看完，一份不漏。"""
+    threads = Path(_owner(tmp_path)[0].owner_home_dir) / "conversations/threads"
+    for name, size in (("a.json", 300), ("b.json", 5000), ("c.json", 300), ("d.json", 300)):
+        put_kept(threads / name, {"title": "x" * size})
+    ctx, seen, slices = retention_scan._RetentionScanContext(None, None, None, (), NOW), [], 0
+    while slices == 0 or "c" in ctx.scan_cursor:
+        slices += 1
+        budget = ctx.scan_budget = RetentionScanBudget(100, 700, float("inf"))
+        page = list(retention_scan._kept_budgeted_thread_paths(ctx, threads, "c"))
+        assert page and sum(len(kept_bytes(path)) for path in page) == budget.size <= budget.max_bytes
+        seen += [path.name for path in page]
+    assert seen == ["a.json", "c.json", "d.json"] and slices == 2
+    assert [(error.error_code, Path(error.path).name) for error in ctx.errors] == [
+        ("MEMORY_RETENTION_SCAN_ENTRY_TOO_LARGE", "b.json")]
+    assert len(kept_bytes(threads / "b.json")) > 5000
 
 
 def test_pin_directory_page_reads_each_matching_family_once(tmp_path, monkeypatch):
