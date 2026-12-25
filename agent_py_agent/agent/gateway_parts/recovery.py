@@ -2266,7 +2266,7 @@ def _cache_terminal_candidates(
 def _ack_kept_terminal_marker(index, key, version):
     canonical = index.root / "requests" / "terminal" / key
     with kept_files.transaction(index.root, scope="gateway", durable=False,
-                                wait_ms=None if index.blocking else 0) as db:
+                                wait_ms=index._kept_wait_ms()) as db:
         row = db.execute("SELECT body FROM kept_files WHERE family='gateway_terminal_complete' AND key=?",
                          (key,)).fetchone()
         if row is None:

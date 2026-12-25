@@ -2419,6 +2419,7 @@ def set_pending_cas(
     *,
     expected_revision: int | None = None,
     durable: bool = False,
+    wait_ms: int | None = None,
     families: Mapping[str, KeptFileFamily] = FAMILIES,
 ) -> bool:
     ref = _require_ref(path, families=families)
@@ -2432,7 +2433,7 @@ def set_pending_cas(
         return False
     if row[1] == int(pending_value):
         return True
-    with transaction(ref.root, scope="gateway", durable=durable) as conn:
+    with transaction(ref.root, scope="gateway", durable=durable, wait_ms=wait_ms) as conn:
         if expected_revision is None:
             cursor = conn.execute(
                 "UPDATE kept_files SET pending=? WHERE family=? AND key=?",
@@ -2451,10 +2452,11 @@ def delete_row_cas(
     *,
     expected_revision: int | None = None,
     durable: bool = False,
+    wait_ms: int | None = None,
     families: Mapping[str, KeptFileFamily] = FAMILIES,
 ) -> bool:
     ref = _require_ref(path, families=families)
-    with transaction(ref.root, scope=ref.family.scope, durable=durable) as conn:
+    with transaction(ref.root, scope=ref.family.scope, durable=durable, wait_ms=wait_ms) as conn:
         if expected_revision is None:
             cursor = conn.execute(
                 "DELETE FROM kept_files WHERE family=? AND key=?",

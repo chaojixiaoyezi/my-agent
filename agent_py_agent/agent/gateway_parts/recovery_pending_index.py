@@ -923,6 +923,12 @@ class RecoveryPendingIndex:
     def _is_kept(self) -> bool:
         return kept_files.is_enabled(self.root, scope="gateway")
 
+    # LLM: blocking=False 说的是不等这一条记录的锁。库是大家轮着写的，一笔几毫秒，遇忙就放弃，同一件事下一轮又得重读重做。
+    # 函数用途: 确认、放回、隔离一条记录时，最多为轮到自己写库等多久（毫秒）：这一轮剩多少等多少，没有期限就按库的统一设置。
+    def _kept_wait_ms(self) -> int | None:
+        check_io_deadline(self.deadline)
+        return None if self.deadline is None else max(0, int((self.deadline - time.monotonic()) * 1000))
+
     def _kept_pending_pair(self, kind: str) -> tuple[int, int]:
         fam = _kept_family_for_kind(kind)
         return (
@@ -1745,7 +1751,7 @@ class RecoveryPendingIndex:
                 from .recovery import _ack_kept_terminal_marker
 
                 return _ack_kept_terminal_marker(self, _to_kept_key(request_id), version)
-            return kept_files.set_pending_cas(_kept_dir_for_kind(self.root, kind) / _to_kept_key(request_id), 0, expected_revision=version)
+            return kept_files.set_pending_cas(_kept_dir_for_kind(self.root, kind) / _to_kept_key(request_id), 0, expected_revision=version, wait_ms=self._kept_wait_ms())
         key = projection_key(request_id)
         with self.connect() as db:
             row = db.execute("SELECT pending FROM entries WHERE kind=? AND request_id=? AND version=?",
@@ -1763,7 +1769,7 @@ class RecoveryPendingIndex:
     def forget_unpublished_terminal(self, request_id: str, version: int) -> bool:
         """只清已缺席的调度引用；不读取正文、不确认终态，也不删除任何锁。"""
         if self._is_kept():
-            return kept_files.delete_row_cas(_kept_dir_for_kind(self.root, "terminal") / _to_kept_key(request_id), expected_revision=version)
+            return kept_files.delete_row_cas(_kept_dir_for_kind(self.root, "terminal") / _to_kept_key(request_id), expected_revision=version, wait_ms=self._kept_wait_ms())
         key = projection_key(request_id)
         canonical = self.root / "requests" / "terminal" / f"{key}.json"
         # 原写者先持 canonical 锁，再经同一索引写门登记，最后发表。已登记未发表的
@@ -1778,7 +1784,7 @@ class RecoveryPendingIndex:
     def forget(self, kind: str, request_id: str, version: int) -> None:
         """调用方在原路径锁内确认松散文件已经不存在。"""
         if self._is_kept():
-            kept_files.delete_row_cas(_kept_dir_for_kind(self.root, kind) / _to_kept_key(request_id), expected_revision=version)
+            kept_files.delete_row_cas(_kept_dir_for_kind(self.root, kind) / _to_kept_key(request_id), expected_revision=version, wait_ms=self._kept_wait_ms())
             return
         key = projection_key(request_id)
         with self.connect() as db:
@@ -1800,7 +1806,7 @@ class RecoveryPendingIndex:
     # 函数用途: 将已知完成投影重新排入有界恢复队列。
     def wake(self, kind: str, request_id: str, version: int) -> None:
         if self._is_kept():
-            kept_files.set_pending_cas(_kept_dir_for_kind(self.root, kind) / _to_kept_key(request_id), 1, expected_revision=version)
+            kept_files.set_pending_cas(_kept_dir_for_kind(self.root, kind) / _to_kept_key(request_id), 1, expected_revision=version, wait_ms=self._kept_wait_ms())
             return
         key = projection_key(request_id)
         with self.connect() as db:
@@ -1821,7 +1827,7 @@ class RecoveryPendingIndex:
         if kind not in {"terminal", "receipt"}:
             raise ValueError("invalid recovery projection kind")
         if self._is_kept():
-            return kept_files.set_pending_cas(_kept_dir_for_kind(self.root, kind) / _to_kept_key(request_id), 2, expected_revision=version)
+            return kept_files.set_pending_cas(_kept_dir_for_kind(self.root, kind) / _to_kept_key(request_id), 2, expected_revision=version, wait_ms=self._kept_wait_ms())
         if kind == "terminal":
             stamp = _TERMINAL_QUARANTINE_RULE + stamp
         key = projection_key(request_id)
