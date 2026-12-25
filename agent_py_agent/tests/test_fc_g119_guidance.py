@@ -279,7 +279,8 @@ def test_empty_and_active_turn_sql_and_file_call_budgets(
             assert commits == [], commits
             assert file_calls == [], file_calls
 
-        # B. 有引导消费 + 有观察确认：单次动作 Python 层文件调用 <= 10、提交 <= 1、新增文件 0
+        # B. 有引导消费 + 有观察确认：单次动作 Python 层文件调用 <= 10、新增文件 0。
+        #    消费分四次提交：权威批次、回复欠账、逐条回执、送达标记。批次先单独落稳，后面三样死在哪一步都能照批次补齐。
         g_act = store.guidance.append_once(
             {
                 "target_type": "thread",
@@ -326,7 +327,7 @@ def test_empty_and_active_turn_sql_and_file_call_budgets(
                 )
 
             consume_commits = [s for s in tx_sql if s.lstrip().upper().startswith("COMMIT")]
-            assert len(consume_commits) <= 1, tx_sql
+            assert len(consume_commits) <= 4, tx_sql
             assert len(file_calls) <= 10, file_calls
 
             tx_sql.clear()

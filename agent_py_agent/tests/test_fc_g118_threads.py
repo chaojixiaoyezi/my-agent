@@ -364,11 +364,11 @@ def test_turn_commit_and_call_budget_and_atomic_binding_transaction(
                 )
                 assert commits == commits_after_intake, "回合中纯展示更新必须留在内存，不触发提交"
 
-                # 助手回复：正文+去重状态提交 1 次事务，会话行本身仍暂存到出车道收尾一起写
+                # 助手回复：正文、去重状态和会话行的活动时间同 1 次提交；写事务里的改动不许只留在内存，撤销时才不会留下没发生过的事
                 thread_rev_before_assistant = kept_files.stat(store.storage.thread_path(thread.thread_id)).revision
                 store.messages.append({"thread_id": thread.thread_id, "role": "assistant", "content": "收到"})
                 assert commits == commits_after_intake + 1
-                assert kept_files.stat(store.storage.thread_path(thread.thread_id)).revision == thread_rev_before_assistant
+                assert kept_files.stat(store.storage.thread_path(thread.thread_id)).revision == thread_rev_before_assistant + 1
             session_total_commits = commits - commits_after_claim
 
             resolved = store.threads.resolve(
