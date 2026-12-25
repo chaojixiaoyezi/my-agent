@@ -18,7 +18,7 @@ from agent_py_agent.agent.conversation import ConversationStore
 from agent_py_agent.agent.conversation import guidance_pending_index as guidance_module
 from agent_py_agent.agent.conversation import observation_index as observation_module
 from agent_py_agent.agent.runtime_db.recovery_guard import retire_idle_runtime_connections
-from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, _owner_home_dir
+from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 
 
 def _index(store, kind):
@@ -359,7 +359,7 @@ def test_empty_recent_report_preserves_errors_without_ack_query(tmp_path, monkey
 ], ids=['local-main', 'feishu'])
 @pytest.mark.parametrize('append', [False, True], ids=['unchanged', 'append'])
 def test_observation_device_remap_keeps_persisted_cursors(tmp_path, monkeypatch, owner, append):
-    store = ConversationStore(_owner_home_dir(tmp_path, owner) / 'conversations')
+    store = ConversationStore(tmp_path / owner.provider / 'conversations')
     index = store.observations._index
     thread = store.threads.get_or_create({'canonical_user_id': 'u', 'channel': owner.provider,
         'channel_conversation_id': 'c', 'channel_user_id': 'u', 'now': 1}).thread_id

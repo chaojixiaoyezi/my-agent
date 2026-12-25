@@ -11,8 +11,9 @@ from pathlib import Path
 
 import pytest
 
-from agent_py_agent.agent.adapter.delivery import GatewayReplyDeliveryStore, PendingGatewayReply
-from agent_py_agent.agent.adapter.ingress import GatewayIngressStore, build_gateway_ingress_record
+from agent_py_agent.agent.adapter.delivery import PendingGatewayReply, _record_key, _reply_due_at
+from agent_py_agent.agent.adapter.ingress import build_gateway_ingress_record
+from agent_py_agent.agent.adapter.ingress_index import IngressIndex
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import private_projection_connection
 from agent_py_agent.agent.io.sqlite_pool import discard_budgeted_writer
 from agent_py_agent.agent.runtime_db.recovery_guard import retire_parked_runtime_connections
@@ -52,9 +53,9 @@ from pathlib import Path
 
 repo, kind, spool, expect_no_gil, *cli_args = sys.argv[1:]
 sys.path.insert(0, repo)
-from agent_py_agent.agent.adapter.delivery import GatewayReplyDeliveryStore, GatewayReplyDeliveryWorker
-from agent_py_agent.agent.adapter.ingress import GatewayIngressStore
+from agent_py_agent.agent.adapter.delivery import _maintain_delivery_projection
 from agent_py_agent.agent.gateway_parts import recovery_pending_index
+from agent_py_agent.agent.io.sqlite_pool import discard_budgeted_writer
 from agent_py_agent.agent.io.sqlite_probe import _require_no_local_database_handles
 
 if expect_no_gil == "1":
@@ -79,13 +80,14 @@ def probe_with_transaction(db):
     finally:
         db.rollback()
 
+target = Path(spool) / ("ingress/index.sqlite3" if kind in {"ingress", "ingress-fence"} else "pending.sqlite3")
 if kind == "ingress-fence":
     checkout = recovery_pending_index.checkout_budgeted_writer
 
     def probe_before_checkout(path, *args, **kwargs):
         if not receipts:
             # 写者已持有路径锁，此时 SQLite 主库仍无本地句柄。
-            assert path == Path(spool) / "ingress" / "index.sqlite3"
+            assert path == target
             _require_no_local_database_handles(path)
             probe()
         return checkout(path, *args, **kwargs)
@@ -93,21 +95,10 @@ if kind == "ingress-fence":
     recovery_pending_index.checkout_budgeted_writer = probe_before_checkout
 else:
     recovery_pending_index.maintain_private_projection = probe_with_transaction
-if kind in {"ingress", "ingress-fence"}:
-    ingress = GatewayIngressStore(Path(spool))
-    try:
-        ingress._index_storage_due_at = 0
-        ingress.maintenance()
-    finally:
-        ingress.close()
-else:
-    store = GatewayReplyDeliveryStore(Path(spool))
-    store._pending_storage_due_at = 0
-    worker = GatewayReplyDeliveryWorker(store, poll_response=lambda _: None, deliver_response=lambda *_: False)
-    try:
-        worker.run_once()
-    finally:
-        worker.stop()
+try:
+    _maintain_delivery_projection(target)
+finally:
+    discard_budgeted_writer(target)
 assert len(receipts) == 1
 print(json.dumps(receipts[0]))
 """
@@ -115,12 +106,17 @@ print(json.dumps(receipts[0]))
 
 @pytest.fixture(scope="module")
 def legacy_source(tmp_path_factory):
-    exact_reader = subprocess.check_output(["git", "show", f"{_1203}:{_READER_SOURCE}"], cwd=_REPO, timeout=10)
     configured = os.environ.get("MY_AGENT_ROLLBACK_SRC")
     if configured:
         candidate = Path(configured).resolve()
-        source_file = candidate / _READER_SOURCE
-        if source_file.is_file() and source_file.read_bytes() == exact_reader:
+        if (candidate / ".git").exists():
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=candidate, text=True, timeout=10)
+            status = subprocess.check_output(
+                ["git", "status", "--porcelain", "--", "agent_py_agent"], cwd=candidate, text=True, timeout=10,
+            )
+            if head.strip() == _1203 and not status:
+                return candidate
+        elif (candidate / _READER_SOURCE).is_file():
             return candidate
 
     destination = tmp_path_factory.mktemp("channel-reader-1203")
@@ -134,6 +130,24 @@ def legacy_source(tmp_path_factory):
         source.extractall(destination, filter="data")
     archive.unlink()
     return destination
+
+
+def _seed_legacy_pending_projection(path: Path, record: PendingGatewayReply) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with private_projection_connection(path) as db:
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS pending (
+                key TEXT PRIMARY KEY, stable_id TEXT NOT NULL, created_at REAL NOT NULL,
+                due_at REAL NOT NULL, watch_kind TEXT NOT NULL, request_id TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS intents (key TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS migration (legacy INTEGER NOT NULL, cookie TEXT NOT NULL);
+        """)
+        db.execute("INSERT INTO migration SELECT 0, '' WHERE NOT EXISTS (SELECT 1 FROM migration)")
+        db.execute(
+            "INSERT OR REPLACE INTO pending VALUES (?, ?, ?, ?, ?, ?)",
+            (_record_key(record.stable_id), record.stable_id, record.created_at,
+             _reply_due_at(record), record.watch_kind, record.request_id),
+        )
 
 
 @pytest.fixture(params=[
@@ -150,10 +164,6 @@ def channel_projections(tmp_path, request):
     # 自定义 Gateway 根也使用同一角色规则，独立于 owner 的目录名。
     gateway = tmp_path / "shared" / "data"
     spool = gateway / "channel-delivery"
-    owner_spool = owner.home_dir / "data" / "channel-delivery"
-    ingress = GatewayIngressStore(spool)
-    shared_reply = GatewayReplyDeliveryStore(spool)
-    owner_reply = GatewayReplyDeliveryStore(owner_spool)
     row = build_gateway_ingress_record(channel="feishu", user_id="ou_rollback", conversation_id="oc_rollback",
                                        provider_message_id="om_rollback", content="入站", metadata={}, timestamp=1)
     shared = PendingGatewayReply("shared-reply", "feishu", "ou_rollback", "om_rollback", created_at=1)
@@ -164,18 +174,15 @@ def channel_projections(tmp_path, request):
         (owner.home_dir / _OWNER_PENDING, "SELECT stable_id FROM pending", host.stable_id),
     )
     try:
-        assert ingress.put_if_absent(row)[1]
-        assert shared_reply.put_if_absent(shared)[1]
-        assert owner_reply.put_if_absent(host)[1]
+        IngressIndex(spool / "ingress", legacy=False).settle(row.ingress_id, row)
+        _seed_legacy_pending_projection(gateway / _PENDING, shared)
+        _seed_legacy_pending_projection(owner.home_dir / _OWNER_PENDING, host)
         for path, query, value in files:
             with private_projection_connection(path) as db:
                 assert db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
                 assert db.execute("PRAGMA synchronous").fetchone() == (1,)
                 assert db.execute(query).fetchall() == [(value,)]
     finally:
-        ingress.close()
-        shared_reply.close()
-        owner_reply.close()
         for path, _, _ in files:
             discard_budgeted_writer(path)
     return owner.home_dir, gateway, files
