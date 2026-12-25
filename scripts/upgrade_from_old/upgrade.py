@@ -10,8 +10,8 @@ import time
 from pathlib import Path
 
 from inventory import ask_all, collect
-from lab import PEOPLE, Lab, owner, save, wait_until
-from record import limit, old_store
+from lab import PEOPLE, Lab, owner, save
+from record import due_round, limit
 
 from agent_py_agent.agent.user_space import kept_files, storage_control
 
@@ -80,23 +80,6 @@ def adoption(home):
             if (who == "gateway") == (f.scope == "gateway") and kept_files.is_family_marked(root, f)
         ]
     return {"progress": progress(home), "families": observed}
-
-
-def due_round(lab, old):
-    (due,) = {j["next_run_at"] for row in old.values() for j in row["jobs"] if j["status"] != "paused"}
-    print("目标到期", due, flush=True)
-    lab.set_clock(due - time.time() + 5)
-
-    def done():
-        for who in PEOPLE:
-            ledger = old_store(lab, who)
-            if ledger["runs"] or any(
-                j["last_run_at"] < due for j in ledger["jobs"].values() if j["status"] != "paused"
-            ):
-                return False
-        return True
-
-    wait_until(done, 145, 0.5)
 
 
 def questions(lab, label):

@@ -130,6 +130,23 @@ def old_jobs(lab, who):
     return list(old_store(lab, who)["jobs"].values())
 
 
+def due_round(lab, old):
+    (due,) = {j["next_run_at"] for row in old.values() for j in row["jobs"] if j["status"] != "paused"}
+    print("目标到期", due, flush=True)
+    lab.set_clock(due - time.time() + 5)
+
+    def done():
+        for who in PEOPLE:
+            ledger = old_store(lab, who)
+            if ledger["runs"] or any(
+                j["last_run_at"] < due for j in ledger["jobs"].values() if j["status"] != "paused"
+            ):
+                return False
+        return True
+
+    wait_until(done, 145, 0.5)
+
+
 def age(lab):
     # 老版本按当时的时钟自行写正文。停服后只补文件系统的修改时间。
     seconds = 9 * 86400
