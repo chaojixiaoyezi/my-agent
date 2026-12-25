@@ -25,6 +25,7 @@ from typing import Any
 
 from ..common.bounded_read import read_at_most
 from ..common.json_io import serialize_private_json_no_newline
+from ..common.value_parsing import float_value
 from ..runtime_errors import DataCorruptionError, RecoverableRuntimeError, runtime_error_report
 from ..user_space import kept_files
 from .inbox_fairness import release_gateway_inbox
@@ -473,6 +474,10 @@ def claim_request(
                     claimed_payload = _gateway_claim_payload(paths, report.payload, processing_path)
                     claimed_bytes = serialize_private_json_no_newline(claimed_payload, sort_keys=True).encode("utf-8")
                     with kept_files.transaction(paths.root, scope="gateway", durable=True):
+                        # 回合锁只管本进程。别的进程可能刚在这条请求上写了停止，或者已经领走：开着写事务再看一眼，变了就留给下一轮。
+                        if (report.kept_stamp is None or kept_files.stat_file(request_path).revision != report.kept_stamp[2]
+                                or kept_files.exists(processing_path)):
+                            return None
                         _mark_gateway_request_started()  # 写进库就归本进程了，后面的收尾不能再按派发那一点时间等锁
                         kept_files.move(request_path, processing_path, data=claimed_bytes, durable=False)
                         inbox_released = release_gateway_inbox(paths, request_path.stem)
@@ -538,7 +543,11 @@ def claim_request(
         release_moved_lock_sidecar(request_path)
         committed_payload = locals().get("claimed_payload")
         if isinstance(committed_payload, dict):
+            from ..observability.concurrency_metrics import record_gateway_queue_wait
             from . import request_timeline
+
+            if _claim_created_at(committed_payload) > 0:
+                record_gateway_queue_wait(committed_payload["lease_started_at"] - committed_payload["attempt_ready_at"])
             request_timeline.stamp_claim(claim.request_id, committed_payload)
         from .request_event_hub import notify_committed
 
@@ -575,6 +584,10 @@ def _terminalize_unreadable_pending(paths: GatewayPaths, request_path: Path) -> 
     return response
 
 
+def _claim_created_at(claimed: dict) -> float:
+    return float_value(claimed.get("created_at") or claimed.get("submitted_at"))
+
+
 # 此围栏与搬运共用请求锁，保留单进程身份、租约代次与初次心跳。
 def _gateway_claim_payload(paths: GatewayPaths, payload: dict, processing_path: Path) -> dict:
     from .daemon_metadata import build_process_identity
@@ -588,17 +601,10 @@ def _gateway_claim_payload(paths: GatewayPaths, payload: dict, processing_path: 
         previous_epoch = max(0, int(claimed.get("lease_epoch") or 0))
     except (TypeError, ValueError):
         previous_epoch = 0
-    try:
-        created_at = float(claimed.get("created_at") or claimed.get("submitted_at") or 0)
-    except (TypeError, ValueError):
-        created_at = 0.0
+    created_at = _claim_created_at(claimed)
     ready_at = max((value for value in (created_at, claimed.get("not_before_at"), claimed.get("deferred_at"),
                                        claimed.get("requeued_at")) if type(value) in (int, float) and 0 < value <= now),
                    default=now)
-    if created_at > 0:
-        from ..observability.concurrency_metrics import record_gateway_queue_wait
-
-        record_gateway_queue_wait(now - ready_at)
     claimed["attempt_ready_at"] = ready_at
     claimed.setdefault("first_claimed_at", claimed.get("lease_started_at") or now)
     claim_id = f"gateway-attempt-{uuid.uuid4().hex}"
