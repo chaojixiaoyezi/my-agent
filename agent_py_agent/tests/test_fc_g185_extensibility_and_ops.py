@@ -13,24 +13,18 @@ import pytest
 from agent_py_agent.tests.support.g185_same_tools import (
     G185GatewayHarness,
     ScriptedMockLLMServer,
+    all_tool_messages,
     extract_reply_text,
     feishu_user,
     local_main_user,
+    messages_since_tag,
     text_reply,
     tool_calls_reply,
+    tool_count_since_tag,
+    tool_messages_since_tag,
 )
 
 pytestmark = pytest.mark.slow
-
-
-def _tool_msgs(recorded: list[dict[str, Any]]) -> list[str]:
-    if not recorded:
-        return []
-    return [
-        str(m.get("content") or "")
-        for m in (recorded[-1].get("messages") or [])
-        if isinstance(m, dict) and m.get("role") == "tool"
-    ]
 
 
 def test_g185_13_memory_remember_list_search(tmp_path: Path) -> None:
@@ -39,10 +33,12 @@ def test_g185_13_memory_remember_list_search(tmp_path: Path) -> None:
     mock = ScriptedMockLLMServer()
 
     def _handler(payload: dict[str, Any], call_index: int) -> dict[str, Any]:
-        msgs = payload.get("messages") or []
-        all_text = "\n".join(str(m.get("content") or "") for m in msgs if isinstance(m, dict))
-        tcnt = sum(1 for m in msgs if isinstance(m, dict) and m.get("role") == "tool")
-        if "MEM_ADD_TURN" in all_text:
+        if messages_since_tag(payload, "MEM_QUERY_TURN"):
+            if tool_count_since_tag(payload, "MEM_QUERY_TURN") == 0:
+                return tool_calls_reply([("memory_search", {"query": "8088"})])
+            return text_reply("MEM_QUERY_DONE")
+        if messages_since_tag(payload, "MEM_ADD_TURN"):
+            tcnt = tool_count_since_tag(payload, "MEM_ADD_TURN")
             if tcnt == 0:
                 return tool_calls_reply(
                     [
@@ -61,10 +57,6 @@ def test_g185_13_memory_remember_list_search(tmp_path: Path) -> None:
             if tcnt == 1:
                 return tool_calls_reply([("remember", {"action": "list"})])
             return text_reply("MEM_ADD_DONE")
-        if "MEM_QUERY_TURN" in all_text:
-            if tcnt == 0:
-                return tool_calls_reply([("memory_search", {"query": "8088"})])
-            return text_reply("MEM_QUERY_DONE")
         return text_reply("MEM_FALLBACK")
 
     mock.set_handler(_handler)
@@ -73,12 +65,12 @@ def test_g185_13_memory_remember_list_search(tmp_path: Path) -> None:
     try:
         gw.start()
         s1, b1 = gw.ask(user, "MEM_ADD_TURN 记住服务端口是8088")
-        assert s1 == 200 and b1.get("ok") is True and len(_tool_msgs(mock.recorded_requests)) == 2
+        assert s1 == 200 and b1.get("ok") is True and len(tool_messages_since_tag(mock.recorded_requests, "MEM_ADD_TURN")) == 2
         ms, mb = gw.http_json("POST", "/client/memory", user, {"operation": "list", "conversation_id": user.conversation_id})
         assert ms == 200 and isinstance(mb, dict)
         mock.clear_recorded()
         s2, b2 = gw.ask(user, "MEM_QUERY_TURN 查一下端口记忆", conversation_id="g185-13-conv2")
-        assert s2 == 200 and b2.get("ok") is True and len(_tool_msgs(mock.recorded_requests)) == 1
+        assert s2 == 200 and b2.get("ok") is True and len(tool_messages_since_tag(mock.recorded_requests, "MEM_QUERY_TURN")) == 1
     finally:
         gw.stop_gracefully()
         mock.close()
@@ -90,23 +82,21 @@ def test_g185_14_skills_user_create_edit_disable(tmp_path: Path) -> None:
     mock = ScriptedMockLLMServer()
 
     def _handler(payload: dict[str, Any], call_index: int) -> dict[str, Any]:
-        msgs = payload.get("messages") or []
-        all_text = "\n".join(str(m.get("content") or "") for m in msgs if isinstance(m, dict))
-        tcnt = sum(1 for m in msgs if isinstance(m, dict) and m.get("role") == "tool")
-        if "SKILL_TURN_1" in all_text:
+        if messages_since_tag(payload, "SKILL_TURN_3"):
+            if tool_count_since_tag(payload, "SKILL_TURN_3") == 0:
+                return tool_calls_reply([("skill_search", {"action": "get", "skill_id": "g185_custom_skill"})])
+            return text_reply("SKILL_T3_DONE")
+        if messages_since_tag(payload, "SKILL_TURN_2"):
+            if tool_count_since_tag(payload, "SKILL_TURN_2") == 0:
+                return tool_calls_reply([("skill_search", {"action": "get", "skill_id": "g185_custom_skill"})])
+            return text_reply("SKILL_T2_DONE")
+        if messages_since_tag(payload, "SKILL_TURN_1"):
+            tcnt = tool_count_since_tag(payload, "SKILL_TURN_1")
             if tcnt == 0:
                 return tool_calls_reply([("skill_search", {"action": "search", "query": "g185_custom_skill"})])
             if tcnt == 1:
                 return tool_calls_reply([("skill_search", {"action": "get", "skill_id": "g185_custom_skill"})])
             return text_reply("SKILL_T1_DONE")
-        if "SKILL_TURN_2" in all_text:
-            if tcnt == 0:
-                return tool_calls_reply([("skill_search", {"action": "get", "skill_id": "g185_custom_skill"})])
-            return text_reply("SKILL_T2_DONE")
-        if "SKILL_TURN_3" in all_text:
-            if tcnt == 0:
-                return tool_calls_reply([("skill_search", {"action": "get", "skill_id": "g185_custom_skill"})])
-            return text_reply("SKILL_T3_DONE")
         return text_reply("SKILL_FALLBACK")
 
     mock.set_handler(_handler)
@@ -122,25 +112,32 @@ def test_g185_14_skills_user_create_edit_disable(tmp_path: Path) -> None:
             encoding="utf-8",
         )
         s1, b1 = gw.ask(user, "SKILL_TURN_1")
-        assert s1 == 200 and b1.get("ok") is True
-        assert any("VERSION_ONE_MARKER" in m for m in _tool_msgs(mock.recorded_requests))
+        assert s1 == 200 and b1.get("ok") is True and extract_reply_text(b1) == "SKILL_T1_DONE"
+        t1_msgs = tool_messages_since_tag(mock.recorded_requests, "SKILL_TURN_1")
+        assert any("VERSION_ONE_MARKER" in m for m in t1_msgs)
 
-        time.sleep(0.03)
+        time.sleep(2.1)
         skill_md.write_text(
             "---\nname: g185_custom_skill\ndescription: G185 自定义测试技能 V2\n---\n\n# G185 Skill\nVERSION_TWO_MARKER\n",
             encoding="utf-8",
         )
         mock.clear_recorded()
         s2, b2 = gw.ask(user, "SKILL_TURN_2")
-        assert s2 == 200 and b2.get("ok") is True
-        assert any("VERSION_TWO_MARKER" in m for m in _tool_msgs(mock.recorded_requests))
+        assert s2 == 200 and b2.get("ok") is True and extract_reply_text(b2) == "SKILL_T2_DONE"
+        t2_msgs = tool_messages_since_tag(mock.recorded_requests, "SKILL_TURN_2")
+        assert len(t2_msgs) == 1
+        assert "VERSION_TWO_MARKER" in t2_msgs[0], f"turn2 skill_search(get) output: {t2_msgs[0]}"
 
+        time.sleep(2.1)
         skill_md.unlink()
         skill_dir.rmdir()
         mock.clear_recorded()
         s3, b3 = gw.ask(user, "SKILL_TURN_3")
-        assert s3 == 200 and b3.get("ok") is True
-        assert not any("VERSION_TWO_MARKER" in m for m in _tool_msgs(mock.recorded_requests))
+        assert s3 == 200 and b3.get("ok") is True and extract_reply_text(b3) == "SKILL_T3_DONE"
+        t3_msgs = tool_messages_since_tag(mock.recorded_requests, "SKILL_TURN_3")
+        assert len(t3_msgs) == 1
+        assert "VERSION_TWO_MARKER" not in t3_msgs[0]
+        assert '"found": false' in t3_msgs[0].lower() or "没有这个名称" in t3_msgs[0]
     finally:
         gw.stop_gracefully()
         mock.close()
@@ -178,7 +175,7 @@ def test_g185_15_scripts_asset_save_find_view_run_delete(tmp_path: Path) -> None
         gw.start()
         status, body = gw.ask(user, "保存、列出、查看、运行、删除脚本资产")
         assert status == 200 and body.get("ok") is True and extract_reply_text(body) == "ITEM15_SCRIPTS_DONE"
-        msgs = _tool_msgs(mock.recorded_requests)
+        msgs = all_tool_messages(mock.recorded_requests)
         assert len(msgs) == 6
     finally:
         gw.stop_gracefully()
@@ -186,7 +183,7 @@ def test_g185_15_scripts_asset_save_find_view_run_delete(tmp_path: Path) -> None
 
 
 def test_g185_16_plugins_gateway_endpoints(tmp_path: Path) -> None:
-    """项 16：网关插件清单与客户端插件接口启用状态与线上版一致。"""
+    """项 16：网关 /client/plugins 目录与 /plugins list 命令接口启用状态与线上版一致。"""
     user = local_main_user("g185-16")
     mock = ScriptedMockLLMServer()
     mock.enqueue(text_reply("ITEM16_PLUGIN_PING"))
@@ -199,10 +196,22 @@ def test_g185_16_plugins_gateway_endpoints(tmp_path: Path) -> None:
     )
     try:
         gw.start()
-        s_list, b_list = gw.http_json("GET", "/plugins", user)
-        assert s_list == 200 and isinstance(b_list, dict)
-        s_cplug, b_cplug = gw.http_json("POST", "/client/plugins", user, {"operation": "list", "conversation_id": user.conversation_id})
-        assert s_cplug == 200 and isinstance(b_cplug, dict)
+        s_cat, b_cat = gw.http_json(
+            "POST", "/client/plugins", user, {"operation": "catalog", "conversation_id": user.conversation_id}
+        )
+        assert s_cat == 200 and b_cat.get("ok") is True and isinstance(b_cat.get("catalog"), dict), f"cat={s_cat} {b_cat}"
+        s_cmd, b_cmd = gw.http_json(
+            "POST",
+            "/client/plugins",
+            user,
+            {
+                "operation": "command",
+                "command": "/plugins list",
+                "conversation_id": user.conversation_id,
+                "catalog_revision": b_cat["catalog"]["revision"],
+            },
+        )
+        assert s_cmd == 200 and b_cmd.get("ok") is True and isinstance(b_cmd, dict), f"cmd={s_cmd} {b_cmd}"
     finally:
         gw.stop_gracefully()
         mock.close()
@@ -296,7 +305,7 @@ def test_g185_17_mcp_stdio_tool_invocation(tmp_path: Path) -> None:
         gw.start()
         status, body = gw.ask(user, "调用 MCP 工具 g185_echo")
         assert status == 200 and body.get("ok") is True and extract_reply_text(body) == "ITEM17_MCP_DONE"
-        assert len(_tool_msgs(mock.recorded_requests)) >= 1
+        assert len(all_tool_messages(mock.recorded_requests)) >= 1
     finally:
         gw.stop_gracefully()
         mock.close()
@@ -308,14 +317,8 @@ def test_g185_20_audit_records_requests_tool_calls_decision(tmp_path: Path) -> N
     mock = ScriptedMockLLMServer()
 
     def _handler(payload: dict[str, Any], call_index: int) -> dict[str, Any]:
-        msgs = payload.get("messages") or []
-        all_text = "\n".join(str(m.get("content") or "") for m in msgs if isinstance(m, dict))
-        tcnt = sum(1 for m in msgs if isinstance(m, dict) and m.get("role") == "tool")
-        if "WORK_TURN_20" in all_text:
-            if tcnt == 0:
-                return tool_calls_reply([("write_file", {"path": "audit_probe.txt", "content": "audit ok\n"})])
-            return text_reply("WORK_TURN_20_DONE")
-        if "AUDIT_TURN_20" in all_text:
+        if messages_since_tag(payload, "AUDIT_TURN_20"):
+            tcnt = tool_count_since_tag(payload, "AUDIT_TURN_20")
             if tcnt == 0:
                 return tool_calls_reply([("audit_records", {"topic": "requests", "scope": "owner", "since_hours": 1})])
             if tcnt == 1:
@@ -323,6 +326,10 @@ def test_g185_20_audit_records_requests_tool_calls_decision(tmp_path: Path) -> N
             if tcnt == 2:
                 return tool_calls_reply([("audit_records", {"topic": "decision", "scope": "owner", "since_hours": 1})])
             return text_reply("AUDIT_TURN_20_DONE")
+        if messages_since_tag(payload, "WORK_TURN_20"):
+            if tool_count_since_tag(payload, "WORK_TURN_20") == 0:
+                return tool_calls_reply([("write_file", {"path": "audit_probe.txt", "content": "audit ok\n"})])
+            return text_reply("WORK_TURN_20_DONE")
         return text_reply("ITEM20_FALLBACK")
 
     mock.set_handler(_handler)
@@ -331,11 +338,11 @@ def test_g185_20_audit_records_requests_tool_calls_decision(tmp_path: Path) -> N
     try:
         gw.start()
         s1, b1 = gw.ask(user, "WORK_TURN_20")
-        assert s1 == 200 and b1.get("ok") is True
+        assert s1 == 200 and b1.get("ok") is True and extract_reply_text(b1) == "WORK_TURN_20_DONE"
         mock.clear_recorded()
         s2, b2 = gw.ask(user, "AUDIT_TURN_20")
         assert s2 == 200 and b2.get("ok") is True and extract_reply_text(b2) == "AUDIT_TURN_20_DONE"
-        audit_msgs = _tool_msgs(mock.recorded_requests)
+        audit_msgs = tool_messages_since_tag(mock.recorded_requests, "AUDIT_TURN_20")
         assert len(audit_msgs) == 3
     finally:
         gw.stop_gracefully()
@@ -373,42 +380,59 @@ def test_g185_22_disk_quota_full_and_recover(tmp_path: Path) -> None:
     user = feishu_user("feishu_quota", "g185-22")
     mock = ScriptedMockLLMServer()
 
+    gw = G185GatewayHarness(tmp_path=tmp_path, mock_llm=mock, users=(user,))
+    owner_home = gw.owner_home_dir(user)
+    ws = owner_home / "workspace"
+    overflow_path = ws / "overflow.txt"
+    recover_path = ws / "small_ok.txt"
+
+    filler = ws / "filler_quota.bin"
+    filler_size_box = [6 * 1024 * 1024]
+
     def _handler(payload: dict[str, Any], call_index: int) -> dict[str, Any]:
-        msgs = payload.get("messages") or []
-        all_text = "\n".join(str(m.get("content") or "") for m in msgs if isinstance(m, dict))
-        tcnt = sum(1 for m in msgs if isinstance(m, dict) and m.get("role") == "tool")
-        if "QUOTA_WRITE_OVER" in all_text:
-            if tcnt == 0:
-                return tool_calls_reply([("write_file", {"path": "overflow.txt", "content": "X" * 200_000})])
-            return text_reply("QUOTA_OVER_HANDLED")
-        if "QUOTA_WRITE_RECOVER" in all_text:
-            if tcnt == 0:
-                return tool_calls_reply([("write_file", {"path": "small_ok.txt", "content": "RECOVERED_OK\n"})])
+        if messages_since_tag(payload, "QUOTA_WRITE_RECOVER"):
+            if tool_count_since_tag(payload, "QUOTA_WRITE_RECOVER") == 0:
+                return tool_calls_reply([("write_file", {"path": str(recover_path), "content": "RECOVERED_OK\n"})])
             return text_reply("QUOTA_RECOVER_HANDLED")
+        if messages_since_tag(payload, "QUOTA_WRITE_OVER"):
+            if tool_count_since_tag(payload, "QUOTA_WRITE_OVER") == 0:
+                if not filler.exists():
+                    filler.write_bytes(b"A" * filler_size_box[0])
+                return tool_calls_reply([("write_file", {"path": str(overflow_path), "content": "OVERFLOW_CONTENT\n"})])
+            return text_reply("QUOTA_OVER_HANDLED")
         return text_reply("QUOTA_FALLBACK")
 
     mock.set_handler(_handler)
     mock.start()
-    gw = G185GatewayHarness(tmp_path=tmp_path, mock_llm=mock, users=(user,))
     try:
         gw.start()
-        owner_home = gw.owner_home_dir(user)
-        ws = owner_home / "workspace"
         ws.mkdir(parents=True, exist_ok=True)
-        (owner_home / "owner_policy.json").write_text(json.dumps({"max_disk_mb": 1}), encoding="utf-8")
-        filler = ws / "filler_920kb.bin"
-        filler.write_bytes(b"A" * 920_000)
+        current_used = sum(p.stat().st_size for p in owner_home.rglob("*") if p.is_file())
+        max_disk_mb = (current_used // (1024 * 1024)) + 8
+        quota_file = owner_home / "quota.json"
+        quota_payload = json.loads(quota_file.read_text(encoding="utf-8")) if quota_file.exists() else {}
+        quota_payload["max_disk_mb"] = max_disk_mb
+        quota_file.write_text(json.dumps(quota_payload), encoding="utf-8")
+        filler_size_box[0] = (max_disk_mb * 1024 * 1024 - current_used) + 1024 * 1024
 
         gw.restart()
         mock.clear_recorded()
         s1, b1 = gw.ask(user, "QUOTA_WRITE_OVER")
-        assert s1 == 200 and b1.get("ok") is True
+        assert s1 == 200 and b1.get("ok") is True and extract_reply_text(b1) == "QUOTA_OVER_HANDLED", (
+            f"s1={s1} b1={b1} log={gw.current_log_path.read_text(encoding='utf-8', errors='replace')[-1500:]}"
+        )
+        t1_msgs = tool_messages_since_tag(mock.recorded_requests, "QUOTA_WRITE_OVER")
+        assert len(t1_msgs) == 1, f"t1_msgs={t1_msgs}"
+        assert "OWNER_DISK_QUOTA_EXCEEDED" in t1_msgs[0] or "status=failed" in t1_msgs[0], f"t1_msg={t1_msgs[0]}"
+        assert not overflow_path.exists()
 
         filler.unlink()
         mock.clear_recorded()
         s2, b2 = gw.ask(user, "QUOTA_WRITE_RECOVER")
-        assert s2 == 200 and b2.get("ok") is True
-        assert (ws / "small_ok.txt").exists()
+        assert s2 == 200 and b2.get("ok") is True and extract_reply_text(b2) == "QUOTA_RECOVER_HANDLED", f"s2={s2} b2={b2}"
+        t2_msgs = tool_messages_since_tag(mock.recorded_requests, "QUOTA_WRITE_RECOVER")
+        assert len(t2_msgs) == 1 and "status=failed" not in t2_msgs[0], f"t2_msgs={t2_msgs}"
+        assert recover_path.read_text(encoding="utf-8") == "RECOVERED_OK\n"
     finally:
         gw.stop_gracefully()
         mock.close()

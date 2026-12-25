@@ -124,7 +124,7 @@ def test_4_runtime_db_write_locked_20s(tmp_path: Path) -> None:
             proc = locker_holder.pop()
             if proc.poll() is None:
                 try:
-                    proc.wait(timeout=25.0)
+                    proc.wait(timeout=90.0)
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=5.0)

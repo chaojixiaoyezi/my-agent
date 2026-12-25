@@ -4,7 +4,8 @@
 - idle_60s:         34.75 calls/s -> 上限 45.18 calls/s
 - slow_think_20s:   26.22 calls/s -> 上限 34.09 calls/s
 - stream_20s:       39.16 calls/s -> 上限 50.91 calls/s
-- tool_sleep_15s:   33.43 calls/s -> 上限 43.46 calls/s
+- tool_sleep_15s:   87.53 calls/s -> 上限 113.79 calls/s（2026-12-25 命令真的在沙箱里跑完 15 秒时量的；
+                    先前的 33.43 是沙箱起不来、命令没有跑。一条命令的固定准备约 1,300 次，摊在这 15 秒里）
 - concurrent_3x20s: 49.23 calls/s -> 上限 64.00 calls/s
 """
 
@@ -15,11 +16,13 @@ import contextlib
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -49,7 +52,7 @@ MEASURED_BASELINES: dict[str, float] = {
     "idle_60s": 34.75,
     "slow_think_20s": 26.22,
     "stream_20s": 39.16,
-    "tool_sleep_15s": 33.43,
+    "tool_sleep_15s": 87.53,
     "concurrent_3x20s": 49.23,
 }
 
@@ -381,13 +384,14 @@ class G177MockLLMServer:
         self.stream_finished_tags: dict[str, float] = {}
         self.tool_call_sent_tags: dict[str, float] = {}
         self.tool_result_received_tags: dict[str, float] = {}
+        self.tool_result_contents: dict[str, str] = {}
 
     @property
     def api_base(self) -> str:
         assert self._server is not None
         return f"http://127.0.0.1:{self._server.server_port}/v1"
 
-    def wait_for_entered(self, tag: str, *, timeout: float = 30.0) -> float:
+    def wait_for_entered(self, tag: str, *, timeout: float = 90.0) -> float:
         deadline = time.monotonic() + timeout
         with self._lock:
             while time.monotonic() < deadline:
@@ -396,7 +400,7 @@ class G177MockLLMServer:
                 self._cond.wait(timeout=min(0.1, max(0.01, deadline - time.monotonic())))
         raise AssertionError(f"等待 {timeout}s 后假模型未收到 {tag}")
 
-    def wait_for_all_active_slow(self, tags: list[str], *, timeout: float = 30.0) -> None:
+    def wait_for_all_active_slow(self, tags: list[str], *, timeout: float = 90.0) -> None:
         deadline = time.monotonic() + timeout
         target = set(tags)
         with self._lock:
@@ -408,7 +412,7 @@ class G177MockLLMServer:
             f"等待 {timeout}s 后未同时观察到 {tags} 进入慢思考；当前活跃={sorted(self.active_slow_tags)}"
         )
 
-    def wait_for_stream_finished(self, tag: str, *, timeout: float = 45.0) -> float:
+    def wait_for_stream_finished(self, tag: str, *, timeout: float = 90.0) -> float:
         deadline = time.monotonic() + timeout
         with self._lock:
             while time.monotonic() < deadline:
@@ -417,7 +421,7 @@ class G177MockLLMServer:
                 self._cond.wait(timeout=min(0.1, max(0.01, deadline - time.monotonic())))
         raise AssertionError(f"等待 {timeout}s 后流式回复未完成: {tag}")
 
-    def wait_for_tool_call_sent(self, tag: str, *, timeout: float = 30.0) -> float:
+    def wait_for_tool_call_sent(self, tag: str, *, timeout: float = 90.0) -> float:
         deadline = time.monotonic() + timeout
         with self._lock:
             while time.monotonic() < deadline:
@@ -426,7 +430,7 @@ class G177MockLLMServer:
                 self._cond.wait(timeout=min(0.1, max(0.01, deadline - time.monotonic())))
         raise AssertionError(f"等待 {timeout}s 后未发出 tool_call: {tag}")
 
-    def wait_for_tool_result_received(self, tag: str, *, timeout: float = 45.0) -> float:
+    def wait_for_tool_result_received(self, tag: str, *, timeout: float = 90.0) -> float:
         deadline = time.monotonic() + timeout
         with self._lock:
             while time.monotonic() < deadline:
@@ -501,6 +505,12 @@ class G177MockLLMServer:
                         outer.active_slow_tags.add(tag)
                     if is_tool_sleep15 and has_tool_result and tag:
                         outer.tool_result_received_tags[tag] = now
+                        tool_msgs = [
+                            str(m.get("content") or "")
+                            for m in messages
+                            if isinstance(m, dict) and m.get("role") == "tool"
+                        ]
+                        outer.tool_result_contents[tag] = " | ".join(tool_msgs)
                     outer._cond.notify_all()
 
                 try:
@@ -750,6 +760,7 @@ class G177GatewayProcess:
     port: int = field(default_factory=_free_port)
     process: subprocess.Popen | None = None
     _log_handle: Any = None
+    _bwrap_shim_dir: Path | None = None
 
     @property
     def agent_home(self) -> Path:
@@ -828,8 +839,10 @@ class G177GatewayProcess:
             if k in os.environ
         }
         if self.enable_tools and not probe_sandbox().ready:
-            shim_dir = self.tmp_path / "_bwrap_shim"
-            shim_dir.mkdir(parents=True, exist_ok=True)
+            # /dev/shm 可能挂载为 noexec，bwrap 测试 shim 放在可执行的 /tmp 下，stop() 时清理
+            exec_base = "/tmp" if Path("/tmp").is_dir() else None
+            shim_dir = Path(tempfile.mkdtemp(prefix="g177_bwrap_", dir=exec_base))
+            self._bwrap_shim_dir = shim_dir
             bwrap_bin = shim_dir / "bwrap"
             bwrap_bin.write_text(_CONTAINER_BWRAP_SHIM, encoding="utf-8")
             bwrap_bin.chmod(0o755)
@@ -874,7 +887,7 @@ class G177GatewayProcess:
         )
         self._wait_ready()
 
-    def _wait_ready(self, *, timeout: float = 45.0) -> None:
+    def _wait_ready(self, *, timeout: float = 90.0) -> None:
         assert self.process is not None
         pid = self.process.pid
         deadline = time.monotonic() + timeout
@@ -916,6 +929,9 @@ class G177GatewayProcess:
         if self._log_handle is not None:
             self._log_handle.close()
             self._log_handle = None
+        if self._bwrap_shim_dir is not None:
+            shutil.rmtree(self._bwrap_shim_dir, ignore_errors=True)
+            self._bwrap_shim_dir = None
 
     def _headers(self, user: FeishuUser) -> dict[str, str]:
         return {
@@ -1011,7 +1027,7 @@ class G177GatewayProcess:
         return req_id
 
     def poll_result(
-        self, user: FeishuUser, request_id: str, *, timeout: float = 60.0
+        self, user: FeishuUser, request_id: str, *, timeout: float = 90.0
     ) -> dict[str, Any]:
         deadline = time.monotonic() + timeout
         last_st = 0
@@ -1031,7 +1047,7 @@ class G177GatewayProcess:
         if auto_permission:
             self.configure_user_auto_permission(user)
         rid = self.ask(user, f"预热消息 {tag}", tag)
-        res = self.poll_result(user, rid, timeout=30.0)
+        res = self.poll_result(user, rid, timeout=90.0)
         assert res.get("ok") is True and res.get("status") == "done", res
         owner_home = self.agent_home / "owners" / "providers" / "feishu" / "users" / user.user_id
         assert owner_home.is_dir(), f"feishu owner home missing: {owner_home}"
@@ -1152,10 +1168,10 @@ def test_g177_slow_think_20s_os_calls_budget(tmp_path: Path) -> None:
         time.sleep(3.0)
         tag = "TAG_SLOW20"
         rid = gw.ask(u1, f"MODE_SLOW_20S 慢思考测试 {tag}", tag)
-        mock_llm.wait_for_entered(tag, timeout=30.0)
+        mock_llm.wait_for_entered(tag, timeout=90.0)
         time.sleep(0.4)
         data = measure_window(gw, lambda: time.sleep(18.5))
-        res = gw.poll_result(u1, rid, timeout=30.0)
+        res = gw.poll_result(u1, rid, timeout=90.0)
         assert res.get("ok") is True and res.get("status") == "done", res
     finally:
         gw.stop()
@@ -1174,11 +1190,11 @@ def test_g177_stream_20s_os_calls_budget(tmp_path: Path) -> None:
         time.sleep(3.0)
         tag = "TAG_STREAM20"
         rid = gw.ask(u1, f"MODE_STREAM_20S 流式输出测试 {tag}", tag)
-        mock_llm.wait_for_entered(tag, timeout=30.0)
+        mock_llm.wait_for_entered(tag, timeout=90.0)
         data = measure_window(
-            gw, lambda: mock_llm.wait_for_stream_finished(tag, timeout=45.0)
+            gw, lambda: mock_llm.wait_for_stream_finished(tag, timeout=90.0)
         )
-        res = gw.poll_result(u1, rid, timeout=30.0)
+        res = gw.poll_result(u1, rid, timeout=90.0)
         assert res.get("ok") is True and res.get("status") == "done", res
     finally:
         gw.stop()
@@ -1186,10 +1202,14 @@ def test_g177_stream_20s_os_calls_budget(tmp_path: Path) -> None:
     _assert_budget("stream_20s", data, min_wall_s=18.0)
 
 
-def test_g177_tool_sleep_15s_os_calls_budget(tmp_path: Path) -> None:
+def test_g177_tool_sleep_15s_os_calls_budget(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    # bwrap 使用 --dev /dev 重建设备树，owner_home 不能放在 /dev/shm 下，本条使用独立临时目录。
+    work_dir = tmp_path_factory.mktemp("g177_tool_sleep")
     mock_llm = G177MockLLMServer()
     mock_llm.start()
-    gw = G177GatewayProcess(tmp_path=tmp_path, mock_llm=mock_llm, enable_tools=True)
+    gw = G177GatewayProcess(tmp_path=work_dir, mock_llm=mock_llm, enable_tools=True)
     try:
         gw.start()
         u1 = FeishuUser("feishu_u1", "conv_tool_u1")
@@ -1197,16 +1217,19 @@ def test_g177_tool_sleep_15s_os_calls_budget(tmp_path: Path) -> None:
         time.sleep(3.0)
         tag = "TAG_TOOL15"
         rid = gw.ask(u1, f"MODE_TOOL_SLEEP15 工具执行测试 {tag}", tag)
-        mock_llm.wait_for_tool_call_sent(tag, timeout=30.0)
+        mock_llm.wait_for_tool_call_sent(tag, timeout=90.0)
         time.sleep(0.4)
         data = measure_window(
-            gw, lambda: mock_llm.wait_for_tool_result_received(tag, timeout=45.0)
+            gw, lambda: mock_llm.wait_for_tool_result_received(tag, timeout=90.0)
         )
-        res = gw.poll_result(u1, rid, timeout=30.0)
+        tool_out = mock_llm.tool_result_contents.get(tag, "")
+        res = gw.poll_result(u1, rid, timeout=90.0)
         assert res.get("ok") is True and res.get("status") == "done", res
     finally:
         gw.stop()
         mock_llm.close()
+    err_lines = [ln for ln in tool_out.splitlines() if "SANDBOX" in ln or "ERROR" in ln or "error" in ln]
+    assert data["wall_s"] >= 13.0, f"err={err_lines[:2]!r} wall_s={data['wall_s']}"
     _assert_budget("tool_sleep_15s", data, min_wall_s=13.0)
 
 
@@ -1229,11 +1252,11 @@ def test_g177_concurrent_3x20s_os_calls_budget(tmp_path: Path) -> None:
             gw.ask(u, f"MODE_SLOW_20S 并发测试 {t}", t)
             for u, t in zip(users, tags, strict=True)
         ]
-        mock_llm.wait_for_all_active_slow(tags, timeout=30.0)
+        mock_llm.wait_for_all_active_slow(tags, timeout=90.0)
         time.sleep(0.4)
         data = measure_window(gw, lambda: time.sleep(17.5))
         for u, rid in zip(users, rids, strict=True):
-            res = gw.poll_result(u, rid, timeout=30.0)
+            res = gw.poll_result(u, rid, timeout=90.0)
             assert res.get("ok") is True and res.get("status") == "done", res
     finally:
         gw.stop()

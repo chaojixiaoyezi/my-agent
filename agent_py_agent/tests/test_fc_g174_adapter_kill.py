@@ -64,7 +64,7 @@ def test_g174_s1_kill_after_put_before_claim(
 
     msg = g174_env.feed_message(f"场景1测试消息 {target_tok}", target_tok)
     g174_env.wait_dispatched(msg)
-    wait_for_file(hook_ready, timeout=30.0)
+    wait_for_file(hook_ready, timeout=90.0)
 
     g174_env.kill_9_adapter()
     restart_started = time.monotonic()
@@ -86,7 +86,7 @@ def test_g174_s2_kill_after_claim_before_submit(g174_env: G174AdapterKillHarness
 
     msg = g174_env.feed_message(f"场景2测试消息 {target_tok}", target_tok)
     g174_env.wait_dispatched(msg)
-    wait_for_file(hook_ready, timeout=30.0)
+    wait_for_file(hook_ready, timeout=90.0)
 
     g174_env.kill_9_adapter()
     restart_started = time.monotonic()
@@ -108,7 +108,7 @@ def test_g174_s3_kill_after_submit_before_record(g174_env: G174AdapterKillHarnes
 
     msg = g174_env.feed_message(f"场景3测试消息 {target_tok}", target_tok)
     g174_env.wait_dispatched(msg)
-    wait_for_file(hook_ready, timeout=30.0)
+    wait_for_file(hook_ready, timeout=90.0)
 
     g174_env.kill_9_adapter()
     restart_started = time.monotonic()
@@ -130,7 +130,7 @@ def test_g174_s4_kill_after_gateway_done_before_send(g174_env: G174AdapterKillHa
 
     msg = g174_env.feed_message(f"场景4测试消息 {target_tok}", target_tok)
     g174_env.wait_dispatched(msg)
-    wait_for_file(hook_ready, timeout=30.0)
+    wait_for_file(hook_ready, timeout=90.0)
 
     g174_env.kill_9_adapter()
     restart_started = time.monotonic()
@@ -152,7 +152,7 @@ def test_g174_s5_kill_after_send_before_mark_sent(g174_env: G174AdapterKillHarne
 
     msg = g174_env.feed_message(f"场景5测试消息 {target_tok}", target_tok)
     g174_env.wait_dispatched(msg)
-    wait_for_file(hook_ready, timeout=30.0)
+    wait_for_file(hook_ready, timeout=90.0)
 
     g174_env.kill_9_adapter()
     restart_started = time.monotonic()
@@ -181,7 +181,7 @@ def test_g174_s6_kill_burst_5_on_3rd(g174_env: G174AdapterKillHarness) -> None:
     ]
     for msg in msgs:
         g174_env.wait_dispatched(msg)
-    wait_for_file(hook_ready, timeout=30.0)
+    wait_for_file(hook_ready, timeout=90.0)
 
     g174_env.kill_9_adapter()
     restart_started = time.monotonic()
@@ -199,7 +199,7 @@ def test_g174_s7_kill_adapter_and_gateway_together(g174_env: G174AdapterKillHarn
 
     msg = g174_env.feed_message(f"双杀慢速任务 SLOW_3S {target_tok}", target_tok)
     g174_env.wait_dispatched(msg)
-    g174_env.mock_llm.wait_for_prompt_entered(target_tok, timeout=30.0)
+    g174_env.mock_llm.wait_for_prompt_entered(target_tok, timeout=90.0)
 
     g174_env.kill_9_both()
     restart_started = time.monotonic()

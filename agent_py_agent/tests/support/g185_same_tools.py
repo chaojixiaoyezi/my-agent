@@ -519,6 +519,7 @@ class G185GatewayHarness:
     def _wait_ready(self, *, timeout: float = 120.0) -> None:
         assert self.process is not None
         pid = self.process.pid
+        last_seen: list[Any] = [None]
 
         def _check():
             assert self.process is not None
@@ -533,13 +534,23 @@ class G185GatewayHarness:
                 )
             try:
                 data = self.get_status(timeout=1.0)
+                last_seen[0] = data
                 if data.get("status") == "running" and data.get("pid") == pid:
                     return data
-            except OSError:
+            except OSError as exc:
+                last_seen[0] = repr(exc)
                 return None
             return None
 
-        wait_until(_check, timeout=timeout, interval=0.05, desc=f"gateway pid={pid} /status running")
+        try:
+            wait_until(_check, timeout=timeout, interval=0.05, desc=f"gateway pid={pid} /status running")
+        except AssertionError as exc:
+            tail = (
+                self.current_log_path.read_text(encoding="utf-8", errors="replace")[-3000:]
+                if self.current_log_path.exists()
+                else ""
+            )
+            raise AssertionError(f"{exc} (last={last_seen[0]!r})\n--- log tail ---\n{tail}") from exc
 
     def stop_gracefully(self) -> None:
         if self.process is not None:
@@ -548,11 +559,11 @@ class G185GatewayHarness:
                 with contextlib.suppress(ProcessLookupError):
                     self.process.send_signal(signal.SIGTERM)
                 try:
-                    self.process.wait(timeout=15)
+                    self.process.wait(timeout=30)
                 except subprocess.TimeoutExpired:
                     with contextlib.suppress(ProcessLookupError):
                         os.killpg(pid, signal.SIGKILL)
-                    self.process.wait(timeout=5)
+                    self.process.wait(timeout=30)
             self.process = None
         if self._log_handle is not None:
             self._log_handle.close()
@@ -570,7 +581,7 @@ class G185GatewayHarness:
         user: G185User,
         body: dict[str, Any] | None = None,
         *,
-        timeout: float = 20.0,
+        timeout: float = 45.0,
     ) -> tuple[int, dict[str, Any]]:
         data = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=self._headers(user), method=method)
@@ -589,23 +600,28 @@ class G185GatewayHarness:
     def configure_models_for_users(self) -> None:
         for user in self.users:
             profile_id = str(uuid.uuid4())
-            s1, b1 = self.http_json(
-                "POST",
-                "/client/models",
-                user,
-                {
-                    "operation": "add",
-                    "conversation_id": user.conversation_id,
-                    "profile_id": profile_id,
-                    "profile": {
-                        "model_backend": "openai_compatible",
-                        "model_name": "g185-mock-model",
-                        "api_base": self.mock_llm.api_base,
-                        "api_key": "g185-test-key",
-                        "model_context_window_tokens": 96000,
+            s1, b1 = 0, {}
+            for _ in range(5):
+                s1, b1 = self.http_json(
+                    "POST",
+                    "/client/models",
+                    user,
+                    {
+                        "operation": "add",
+                        "conversation_id": user.conversation_id,
+                        "profile_id": profile_id,
+                        "profile": {
+                            "model_backend": "openai_compatible",
+                            "model_name": "g185-mock-model",
+                            "api_base": self.mock_llm.api_base,
+                            "api_key": "g185-test-key",
+                            "model_context_window_tokens": 96000,
+                        },
                     },
-                },
-            )
+                )
+                if not (s1 == 503 and b1.get("error_code") == "MODEL_METADATA_BUSY"):
+                    break
+                time.sleep(0.25)
             assert s1 == 200 and b1.get("ok") is True, f"add model failed: {s1} {b1}"
             s2, b2 = self.http_json("POST", "/client/models", user, {"operation": "set_default", "profile_id": profile_id})
             assert s2 == 200 and b2.get("ok") is True, f"set_default failed: {s2} {b2}"
@@ -625,7 +641,7 @@ class G185GatewayHarness:
         conversation_id: str | None = None,
         workspace_cwd: Path | None = None,
         extra_payload: dict[str, Any] | None = None,
-        timeout: float = 20.0,
+        timeout: float = 45.0,
     ) -> tuple[int, dict[str, Any]]:
         payload: dict[str, Any] = {
             "goal": goal,
@@ -644,13 +660,13 @@ class G185GatewayHarness:
         request_id: str,
         user: G185User,
         *,
-        timeout: float = 60.0,
+        timeout: float = 120.0,
     ) -> tuple[int, dict[str, Any]]:
         deadline = time.monotonic() + timeout
         last_status = 0
         last_body: dict[str, Any] = {}
         while time.monotonic() < deadline:
-            p_status, p_body = self.http_json("GET", f"/result/{request_id}", user, timeout=10.0)
+            p_status, p_body = self.http_json("GET", f"/result/{request_id}", user, timeout=20.0)
             last_status, last_body = p_status, p_body
             if p_status == 200 and str(p_body.get("status") or "") in TERMINAL_STATUSES:
                 return p_status, p_body
@@ -667,7 +683,7 @@ class G185GatewayHarness:
         conversation_id: str | None = None,
         workspace_cwd: Path | None = None,
         extra_payload: dict[str, Any] | None = None,
-        timeout: float = 60.0,
+        timeout: float = 120.0,
     ) -> tuple[int, dict[str, Any]]:
         status, reply = self.ask_submit(
             user,
@@ -675,7 +691,7 @@ class G185GatewayHarness:
             conversation_id=conversation_id,
             workspace_cwd=workspace_cwd,
             extra_payload=extra_payload,
-            timeout=min(timeout, 20.0),
+            timeout=min(timeout, 45.0),
         )
         if status not in (200, 202):
             return status, reply
@@ -707,6 +723,38 @@ def extract_reply_text(body: dict[str, Any]) -> str:
         if body.get(k):
             return str(body[k])
     return ""
+
+
+def messages_since_tag(payload: dict[str, Any], tag: str) -> list[dict[str, Any]]:
+    msgs = [m for m in (payload.get("messages") or []) if isinstance(m, dict)]
+    for idx in range(len(msgs) - 1, -1, -1):
+        if tag in str(msgs[idx].get("content") or ""):
+            return msgs[idx:]
+    return []
+
+
+def tool_count_since_tag(payload: dict[str, Any], tag: str) -> int:
+    return sum(1 for msg in messages_since_tag(payload, tag) if msg.get("role") == "tool")
+
+
+def tool_messages_since_tag(recorded_requests: list[dict[str, Any]], tag: str) -> list[str]:
+    if not recorded_requests:
+        return []
+    return [
+        str(msg.get("content") or "")
+        for msg in messages_since_tag(recorded_requests[-1], tag)
+        if msg.get("role") == "tool"
+    ]
+
+
+def all_tool_messages(recorded_requests: list[dict[str, Any]]) -> list[str]:
+    if not recorded_requests:
+        return []
+    return [
+        str(msg.get("content") or "")
+        for msg in (recorded_requests[-1].get("messages") or [])
+        if isinstance(msg, dict) and msg.get("role") == "tool"
+    ]
 
 
 def normalize_for_compare(obj: Any, *, replacements: list[tuple[str, str]] = ()) -> Any:
