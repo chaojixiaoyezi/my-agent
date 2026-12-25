@@ -170,7 +170,9 @@ def test_manual_handoff_only_describes_the_actual_service_choice():
 
 def test_rollback_preflight_wants_a_decision_not_a_generated_shell(monkeypatch, capsys):
     from agent_py_agent.cli import update
+    from agent_py_agent.tests.test_storage_wiring import take_shells_for_older_packages
 
+    take_shells_for_older_packages(monkeypatch)
     prefix = Path('/fixture/install')
     old = Path('/fixture/old.run')
     monkeypatch.setattr(update.installation_maintenance, 'apply_offline_update',

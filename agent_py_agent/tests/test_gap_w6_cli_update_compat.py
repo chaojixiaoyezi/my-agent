@@ -12,6 +12,13 @@ from agent_py_agent.agent.common import installation_maintenance as M
 from agent_py_agent.cli import update as U
 
 
+@pytest.fixture(autouse=True)
+def _packages_are_empty_shells(monkeypatch):
+    from agent_py_agent.tests.test_storage_wiring import take_shells_for_older_packages
+
+    take_shells_for_older_packages(monkeypatch)
+
+
 def test_update_argparse_surface_and_help_snapshot(capsys):
     parser = argparse.ArgumentParser(prog='my-agent')
     sub = parser.add_subparsers(dest='command')
