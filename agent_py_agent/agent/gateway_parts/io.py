@@ -30,7 +30,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from io import TextIOBase
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from ..common import nofollow_fs, step_looks
 from ..common.fast_dataclass import fast_frozen
@@ -827,29 +827,23 @@ def _skip_write_is_safe(path: Path, read_version: os.stat_result | None) -> bool
 #   一致地上抛，不在此处吞掉。
 #   首先nonblocking/nofollow打开并核实FD普通文件，最多1MiB；超限或特殊文件拒写，不能以缺失降级覆盖未知header。
 # 函数用途: 有界读回路径上的 JSON 对象、是否"存在且可正常解析为对象"，以及磁盘原文。
-def read_bounded_kept_record(path, ref, limit: int, *, excess_reason: str):
-    """先看长度，仅点读同一代次；缺失与读到一半换代分开。"""
-    kept = _kept_files()
-    try:
-        info = kept.stat_file(path)
-    except FileNotFoundError:  # absent: optional record does not exist
+def read_bounded_kept_record(path: Path, limit: int, *, excess_reason: str) -> tuple[bytes, Any] | None:
+    """大小和正文同一眼看到，别人正好在改也不会读成两代；没有这条记录是 None，超过 limit 就拒绝。"""
+    found = _kept_files().read_within(path, limit)
+    if found is None:
         return None
-    if info.st_size > limit:
+    body, info = found
+    if body is None:
         raise ValueError(excess_reason)
-    with kept.read_connection(ref.root, scope=ref.family.scope) as conn:
-        row = conn.execute("SELECT body FROM kept_files WHERE family=? AND key=? AND revision=?",
-                           (ref.family.name, ref.key, info.revision)).fetchone()
-    if row is None:
-        raise ValueError("gateway JSON source changed during bounded read")
-    return ref.family.plain(row[0]), info
+    return body, info
 
 
 def _read_json_dict_unlocked_report(
     path: Path, *, require_existing: bool = False,
 ) -> tuple[dict, bool, str, os.stat_result | None]:
     kept = _kept_files()
-    if (ref := kept.active_ref(path)) is not None:
-        found = read_bounded_kept_record(path, ref, GATEWAY_RECORD_MAX_BYTES,
+    if kept.active_ref(path) is not None:
+        found = read_bounded_kept_record(path, GATEWAY_RECORD_MAX_BYTES,
                                          excess_reason="gateway JSON header exceeds bounded read limit")
         if found is None:
             if require_existing:

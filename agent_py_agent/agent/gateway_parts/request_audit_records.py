@@ -278,10 +278,10 @@ def _canonical_payload(paths, request_id, budget=None):
     for folder in (paths.terminal, paths.processing, paths.inbox, paths.done, paths.failed):
         path = folder / (request_id + ".json")
         kept_stamp = None
-        if (ref := kept_files.active_ref(path)) is not None:
+        if kept_files.active_ref(path) is not None:
             from .io import read_bounded_kept_record
 
-            found = read_bounded_kept_record(path, ref, limit, excess_reason="request_record_exceeds_read_limit")
+            found = read_bounded_kept_record(path, limit, excess_reason="request_record_exceeds_read_limit")
             if found is not None:
                 raw, info = found
                 kept_stamp = info.st_mtime_ns / 1_000_000_000
@@ -589,9 +589,9 @@ def _input_receipt_bytes(paths, request_id):
 
     parts = ("input_receipts", request_id + ".json")
     path = paths.root.joinpath(*parts)
-    if (ref := kept_files.active_ref(path)) is None:
+    if kept_files.active_ref(path) is None:
         return read_bytes_beneath(paths.root, parts, max_bytes=GATEWAY_RECORD_MAX_BYTES)
-    found = read_bounded_kept_record(path, ref, GATEWAY_RECORD_MAX_BYTES, excess_reason="input_receipt_exceeds_read_limit")
+    found = read_bounded_kept_record(path, GATEWAY_RECORD_MAX_BYTES, excess_reason="input_receipt_exceeds_read_limit")
     return None if found is None else found[0]
 
 

@@ -1603,9 +1603,9 @@ class RecoveryPendingIndex:
             page = self.page(kind, after=after, limit=limit)
             if page or (kind == "terminal" and audit_due):
                 return page, None
-            _pending, quarantined = self._kept_pending_pair(kind)
+            pending, quarantined = self._kept_pending_pair(kind)
             self._last_quarantined_count = quarantined
-            return (), quarantined
+            return (), None if pending else quarantined  # 刚看完空页又来了一条：不能说已经都结清
         # 回执先发现再领取，非空时沿用同一次快照推进发现；终态先领取，不能让慢审计饿死已登记页。
         if kind == "receipt":
             snapshot = None

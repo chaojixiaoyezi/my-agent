@@ -236,10 +236,10 @@ def _read_request_record(folder, name: str, remaining: int):
     from ..user_space import kept_files
 
     target = folder / name
-    if (ref := kept_files.active_ref(target)) is not None:
+    if kept_files.active_ref(target) is not None:
         from .io import read_bounded_kept_record
 
-        kept_entry = read_bounded_kept_record(target, ref, remaining, excess_reason="active request snapshot exceeds byte budget")
+        kept_entry = read_bounded_kept_record(target, remaining, excess_reason="active request snapshot exceeds byte budget")
         if kept_entry is None:
             return None, remaining
         raw, _info = kept_entry
