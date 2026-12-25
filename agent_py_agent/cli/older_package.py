@@ -74,6 +74,7 @@ def _asked(package: Path) -> dict:
 
 def older_than_installed(package: Path, prefix: Path) -> OlderPackage | None:
     """包比装着的版本旧时，返回它认得什么；同一版或更新的包返回 None，它认得现在的数据。"""
+    package = package.expanduser()  # 路径写在引号里时，波浪号由程序自己展开
     try:
         version = _version_of(package)
         installed = json.loads((prefix / "current" / "release.json").read_text(encoding="utf-8"))["version"]
@@ -99,10 +100,12 @@ def fit_monitors(older: OlderPackage, roots: Sequence[Path]) -> Iterator[str]:
     for home, person in homes:
         losing, problem = drop_foreign_settings(home, older.monitor_settings)
         for job in losing:
-            yield f"{person} 的监控“{job['name']}”去掉了 {older.version} 没有的设置 {_told(job['settings'])}，照常按时跑。"
+            yield f"{person} 的监控“{job['name']}”去掉了 {older.version} 没有的设置 {_told(job['settings'])}，原来的定时不变。"
         if problem:
             yield f"{person} 的监控账本读不出来（{problem}），原样留着没有动，请退回后看看这个人的监控还在不在跑。"
 
 
+# 函数用途: 写清去掉的设置和原值；一条监控有几条规则时，说出每个值是哪条规则的。
 def _told(settings: list[dict]) -> str:
-    return "、".join(f"{key}={value}" for row in settings for key, value in row.items() if key != "rule_id")
+    return "、".join(f"{key}={value}" + (f"（规则 {row['rule_id']}）" if row["rule_id"] and len(settings) > 1 else "")
+                    for row in settings for key, value in row.items() if key != "rule_id")

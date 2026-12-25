@@ -1758,8 +1758,10 @@ def _reused_update_pids(prefix, targets):
     return targets.keys() & excluded
 
 
+# LLM: 12-25 实测：磁盘被写满带宽时旧适配器卡在内核里约 35 秒不退。此时还没换版本，原服务会恢复，重来一次就行。
 def _update_stop_error(command, detail):
-    return ValueError('原实例服务控制未完成：' + ' '.join(command) + f"（{detail}；遗留进程清理后仍在运行）")
+    return ValueError('原实例服务控制未完成：' + ' '.join(command) + f"（{detail}；遗留进程清理后仍在运行）。"
+                      '版本没有更换，数据没有改动；等机器不忙时再执行一次同样的命令')
 
 
 # LLM: 旧 CLI 和历史补等/诊断仍是主路径；只在固定原代 pidfd 且旧 CLI 失败后用该句柄接手。
