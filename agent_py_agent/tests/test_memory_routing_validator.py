@@ -135,7 +135,10 @@ class TestValidateRoutesEmpty:
 
     def test_validate_routes_root_unresolvable(self):
         route = MemoryRoute(route_id="r1", topic="t", source_file="p.md")
-        with patch("pathlib.Path.resolve", side_effect=OSError("cannot resolve")):
+        with patch(
+            "agent_py_agent.agent.memory_routing.validator.step_real_path",
+            side_effect=OSError("cannot resolve"),
+        ):
             findings = validate_routes([route], "/tmp")
         assert len(findings) >= 1
         assert any("root path cannot be resolved" in f for f in findings)

@@ -55,11 +55,10 @@ def test_unknown_counts_are_marked_never_zero_and_drive_the_footer():
 
 
 def test_gateway_snapshot_renders_known_facts_through_the_single_renderer(spool):  # noqa: F811
-    paths, _wakes, root = spool
-    write = paths.processing / "mine.json"
-    import json
+    from agent_py_agent.tests.kept_helpers import put_kept
 
-    write.write_text(json.dumps(_record("mine", "alice", status="processing")), encoding="utf-8")
+    paths, _wakes, root = spool
+    put_kept(paths.processing / "mine.json", _record("mine", "alice", status="processing"))
     _drain(paths)
     result, coverage = _snapshot(paths, root)
     assert result["ok"] is True and coverage == "partial", result

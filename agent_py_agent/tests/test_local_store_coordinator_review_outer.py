@@ -1,4 +1,5 @@
 """验证真实 SQLite 回滚、事件/正文的部分写入以及分桶边界。"""
+import hashlib
 import json
 import sqlite3
 
@@ -75,7 +76,9 @@ def test_record_buckets_coexist_with_legacy_bodies_and_reset(tmp_path):
     updated_bucket = store._resolve_content_path(updated.content_path)
     new_bucket = store._resolve_content_path(new.content_path)
     assert updated.id == first.id
-    assert updated_bucket.parent == bucket.parent
+    assert updated_bucket == store._digest_content_file(hashlib.sha256(updated_body.encode("utf-8")).hexdigest())
+    assert updated_bucket.parent.parent == store.files_dir
+    assert len(updated_bucket.parent.name) == 2
     assert store.get_record(first.id).content_path == updated.content_path == store._stored_path(updated_bucket)
     assert updated_bucket.read_text() == updated_body and not legacy.exists()
     assert new_bucket.parent.parent == store.files_dir
@@ -91,14 +94,15 @@ def test_record_bucket_symlink_is_neither_followed_nor_cleaned(tmp_path):
     from agent_py_agent.agent.local_storage import LocalStore
 
     store = LocalStore(tmp_path / "index.sqlite")
-    path = store._content_file(store.make_record_id("test", "new"))
+    body = "不得越界" + _LONG_PAD
+    path = store._digest_content_file(hashlib.sha256(body.encode("utf-8")).hexdigest())
     outside = tmp_path / "outside"
     outside.mkdir()
     sentry = outside / path.name
     sentry.write_text("隔离正文")
     path.parent.symlink_to(outside, target_is_directory=True)
     with pytest.raises(OSError):
-        store.upsert_record(source_type="test", source_id="new", title="新", content="不得越界" + _LONG_PAD)
+        store.upsert_record(source_type="test", source_id="new", title="新", content=body)
     store.reset(remove_content_files=True)
     assert sentry.read_text() == "隔离正文"
 
