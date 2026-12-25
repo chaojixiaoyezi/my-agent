@@ -182,20 +182,23 @@ def update_locator(
             if updated_at_ns is not None
             else kept_files.stat(facts_dir / directory / "task.json").st_mtime_ns
         )
+        wanted = (directory, str(payload.get("request_id") or ""), str(payload.get("run_id") or ""))
         with kept_files.transaction(owner_root, scope="user", durable=durable) as conn:
             _adopt_locator(owner_root, _locator_path(facts_dir), limit, for_write=True)
+            newest = conn.execute(
+                "SELECT directory, request_id, run_id, updated_at_ns FROM runtime_fact_locators "
+                "ORDER BY updated_at_ns DESC, publish_order DESC, directory DESC LIMIT 1"
+            ).fetchone()
+            if newest is not None and tuple(newest)[:3] == wanted and int(newest[3]) <= stamp:
+                return  # 它本来就排在最前面，名单的先后不变；行里记的时间旧一点不影响谁先谁后
             conn.execute(
-                """INSERT INTO runtime_fact_locators(directory,request_id,run_id,updated_at_ns,publish_order) VALUES (?,?,?,?,?)
+                """INSERT INTO runtime_fact_locators(directory,request_id,run_id,updated_at_ns,publish_order)
+                   VALUES (?,?,?,?,(SELECT COALESCE(MAX(publish_order), 0) + 1 FROM runtime_fact_locators))
                    ON CONFLICT(directory) DO UPDATE SET
                        request_id = excluded.request_id,
                        run_id = excluded.run_id,
                        updated_at_ns = excluded.updated_at_ns, publish_order = excluded.publish_order""",
-                (
-                    directory,
-                    str(payload.get("request_id") or ""),
-                    str(payload.get("run_id") or ""),
-                    stamp, kept_files._bump_family_changes_in_tx(conn, _LOCATOR_MARKER_FAMILY.name),
-                ),
+                (*wanted, stamp),
             )
             conn.execute(
                 """DELETE FROM runtime_fact_locators

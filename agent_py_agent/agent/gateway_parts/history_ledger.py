@@ -218,10 +218,12 @@ def _read_older_ledger(old: sqlite3.Connection) -> dict | None:
 
 
 def _import_legacy_gateway_ledger_into_tx(conn: sqlite3.Connection, scope_key: str, snap: dict) -> None:
+    revisions, covered = dict(snap["revisions"]), {row[0]: tuple(row[1:]) for row in snap["coverage"]}
+    coverage = [(thread, *covered.get(thread, (None, None, None)), revisions.get(thread))
+                for thread in dict.fromkeys((*covered, *revisions))]
     for table, columns, rows in (
         ("gateway_history_repairs", "source,thread,request,final,queued,payload", snap["repairs"]),
-        ("gateway_history_coverage", "thread,identity,cursor,stamp", snap["coverage"]),
-        ("gateway_history_coverage_revision", "thread,revision", snap["revisions"]),
+        ("gateway_history_coverage", "thread,identity,cursor,stamp,revision", coverage),
         ("gateway_history_facts", "thread,request,role,part,attempt,reason,channel_message", snap["facts"]),
     ):
         marks = ",".join("?" * (columns.count(",") + 2))
@@ -297,7 +299,8 @@ def export_gateway_history_for_1208(owner_root: Path, *, target_root: Path | Non
                     [
                         tuple(r)
                         for r in conn.execute(
-                            "SELECT thread,identity,cursor,stamp FROM gateway_history_coverage WHERE conv_scope=?",
+                            "SELECT thread,identity,cursor,stamp FROM gateway_history_coverage "
+                            "WHERE conv_scope=? AND identity IS NOT NULL",
                             (sc,),
                         ).fetchall()
                     ]
@@ -308,11 +311,11 @@ def export_gateway_history_for_1208(owner_root: Path, *, target_root: Path | Non
                     [
                         tuple(r)
                         for r in conn.execute(
-                            "SELECT thread,revision FROM gateway_history_coverage_revision WHERE conv_scope=?",
+                            "SELECT thread,revision FROM gateway_history_coverage WHERE conv_scope=? AND revision IS NOT NULL",
                             (sc,),
                         ).fetchall()
                     ]
-                    if "gateway_history_coverage_revision" in tables
+                    if "gateway_history_coverage" in tables
                     else []
                 ),
                 "facts": (
@@ -387,7 +390,6 @@ def export_gateway_history_for_1208(owner_root: Path, *, target_root: Path | Non
             for tbl in (
                 "gateway_history_repairs",
                 "gateway_history_coverage",
-                "gateway_history_coverage_revision",
                 "gateway_history_facts",
             ):
                 if tbl in tables:
@@ -461,26 +463,18 @@ class _RuntimeGatewayHistoryAdapter:
             return self._exec("SELECT 1")
         if "name='coverage_revision'" in normalized and upper.startswith("SELECT 1 FROM SQLITE_"):
             return self._exec("SELECT 1")
-        if normalized == "SELECT identity,cursor,stamp FROM coverage WHERE thread=?":
-            return self._exec(
-                "SELECT identity,cursor,stamp FROM gateway_history_coverage WHERE conv_scope=? AND thread=?",
-                (self._scope, *tup),
-            )
+        # 覆盖到哪里和当时的修订证明同在一行：每条消息两样都改，只写一页。identity 为空就是还没有覆盖记录。
         if normalized == "INSERT OR REPLACE INTO coverage VALUES(?,?,?,?)":
             return self._exec(
-                "INSERT OR REPLACE INTO gateway_history_coverage(conv_scope,thread,identity,cursor,stamp) "
-                "VALUES(?,?,?,?,?)",
+                "INSERT INTO gateway_history_coverage(conv_scope,thread,identity,cursor,stamp) VALUES(?,?,?,?,?) "
+                "ON CONFLICT(conv_scope,thread) DO UPDATE SET "
+                "identity=excluded.identity,cursor=excluded.cursor,stamp=excluded.stamp",
                 (self._scope, *tup),
             )
-        if normalized == "DELETE FROM coverage WHERE thread=?":
-            return self._exec(
-                "DELETE FROM gateway_history_coverage WHERE conv_scope=? AND thread=?",
-                (self._scope, *tup),
-            )
-        if " FROM coverage WHERE " in normalized:
+        if normalized.startswith("SELECT ") and " FROM coverage WHERE " in normalized:
             rewritten = normalized.replace(
                 " FROM coverage WHERE ",
-                " FROM gateway_history_coverage WHERE conv_scope=? AND ",
+                " FROM gateway_history_coverage WHERE conv_scope=? AND identity IS NOT NULL AND ",
                 1,
             )
             return self._exec(rewritten, (self._scope, *tup))
@@ -497,18 +491,18 @@ class _RuntimeGatewayHistoryAdapter:
             )
         if normalized == "SELECT revision FROM coverage_revision WHERE thread=?":
             return self._exec(
-                "SELECT revision FROM gateway_history_coverage_revision WHERE conv_scope=? AND thread=?",
+                "SELECT revision FROM gateway_history_coverage WHERE conv_scope=? AND thread=? AND revision IS NOT NULL",
                 (self._scope, *tup),
             )
         if normalized == "INSERT OR REPLACE INTO coverage_revision VALUES(?,?)":
             return self._exec(
-                "INSERT OR REPLACE INTO gateway_history_coverage_revision(conv_scope,thread,revision) "
-                "VALUES(?,?,?)",
+                "INSERT INTO gateway_history_coverage(conv_scope,thread,revision) VALUES(?,?,?) "
+                "ON CONFLICT(conv_scope,thread) DO UPDATE SET revision=excluded.revision",
                 (self._scope, *tup),
             )
         if normalized == "DELETE FROM coverage_revision WHERE thread=?":
             return self._exec(
-                "DELETE FROM gateway_history_coverage_revision WHERE conv_scope=? AND thread=?",
+                "UPDATE gateway_history_coverage SET revision=NULL WHERE conv_scope=? AND thread=?",
                 (self._scope, *tup),
             )
         if normalized == (
@@ -1235,7 +1229,7 @@ class GatewayHistoryLedger:
             if conn.execute('SELECT 1 FROM facts WHERE thread=? AND request=? AND role=? LIMIT 1', base).fetchone():
                 return True
             return bool(channel_message_id and conn.execute(
-                'SELECT 1 FROM facts WHERE thread=? AND role=? AND channel_message=? LIMIT 1',
+                "SELECT 1 FROM facts WHERE thread=? AND role=? AND channel_message=? AND channel_message<>'' LIMIT 1",
                 (thread, role, channel_message_id)).fetchone())
         # 每个分支使用精确复合索引，不随当前请求的历史尝试数线性扫描。
         completed_sql = "SELECT 1 FROM facts WHERE thread=? AND request=? AND role=? AND part='final' AND reason='completed'"

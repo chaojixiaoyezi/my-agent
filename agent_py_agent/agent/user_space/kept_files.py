@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import collections
 import errno
+import hashlib
 import json
 import logging
 import os
@@ -1276,6 +1277,25 @@ def _bump_family_changes_in_tx(conn: sqlite3.Connection, family_name: str, delta
     return int(row[0])
 
 
+# LLM: 没人看变更号的类（counted=False）只保证“已进库”的标记在，不改它，就不多写一页。新行的版本号用当前时间起头：
+#   删掉再建的同名记录，版本也不会倒退到别人手里拿着的旧号。
+# 函数用途: 在写事务里记下这一类又变了，返回新行版本号的下限。
+def _note_row_change_in_tx(conn: sqlite3.Connection, family: KeptFileFamily) -> int:
+    if family.counted:
+        return _bump_family_changes_in_tx(conn, family.name)
+    conn.execute("INSERT OR IGNORE INTO kept_families(family, enabled, changes) VALUES (?, 1, 0)", (family.name,))
+    return time.time_ns()
+
+
+# 函数用途: 这一类现在的变更号；平时不记的类按行数和最新的版本现算，每次写入两者至少变一个。
+def _family_token(conn: sqlite3.Connection, family: KeptFileFamily, changes: int) -> int:
+    if family.counted:
+        return changes
+    rows, newest = conn.execute(
+        "SELECT COUNT(*), COALESCE(MAX(revision), 0) FROM kept_files WHERE family=?", (family.name,)).fetchone()
+    return int.from_bytes(hashlib.blake2b(f"{rows}:{newest}".encode(), digest_size=7).digest())
+
+
 # LLM: 「没办完」的标记上有部分索引：把没变的标记也写进 SET，SQLite 会把索引项删掉再插一遍，每次更新白写一页。
 # 函数用途: 在调用方的写事务里存一行网关记录，返回新版本号；给了 expected 就只覆盖那一版，对不上返回 None。
 def _save_gateway_row(
@@ -1289,7 +1309,7 @@ def _save_gateway_row(
 ) -> int | None:
     pending = int(family.is_pending(payload, conn, key))
     stored = family.stored(payload)
-    next_rev = _bump_family_changes_in_tx(conn, family.name)
+    next_rev = _note_row_change_in_tx(conn, family)
     saved = conn.execute(
         """UPDATE kept_files SET body=?, mtime_ns=?, revision=MAX(revision + 1, ?)
             WHERE family=? AND key=? AND revision=coalesce(?, revision) RETURNING revision, pending""",
@@ -1319,7 +1339,7 @@ def _save_user_row(
     expected: int | None = None,
 ) -> int | None:
     stored = family.stored(payload)
-    next_rev = _bump_family_changes_in_tx(conn, family.name)
+    next_rev = _note_row_change_in_tx(conn, family)
     saved = conn.execute(
         """UPDATE kept_files SET body=?, mtime_ns=?, revision=MAX(revision + 1, ?)
             WHERE family=? AND key=? AND revision=coalesce(?, revision) RETURNING revision""",
@@ -1555,7 +1575,7 @@ def remove(
             )
             if cursor.rowcount == 0:
                 raise BlockingIOError(errno.EAGAIN, "kept_files concurrent revision conflict", str(path))
-        _bump_family_changes_in_tx(conn, ref.family.name)
+        _note_row_change_in_tx(conn, ref.family)
         after_commit(ref.root, lambda _r=ref.root, _f=ref.family: _mark_family_cached(_r, _f), scope=ref.family.scope)
     _advance_observed_revision(path, 0)
     return True
@@ -1599,7 +1619,7 @@ def move(
         new_rev = save(conn, dst_ref.family, dst_ref.key, payload, stamp)
         if src_ref != dst_ref:
             conn.execute("DELETE FROM kept_files WHERE family=? AND key=?", (src_ref.family.name, src_ref.key))
-            _bump_family_changes_in_tx(conn, src_ref.family.name)
+            _note_row_change_in_tx(conn, src_ref.family)
         after_commit(
             src_ref.root,
             lambda _r=src_ref.root, _sf=src_ref.family, _df=dst_ref.family: (
@@ -1681,7 +1701,7 @@ def change_token(
         changes_map = _probe_family_changes_map(probe)
         if resolved.family.name not in changes_map:
             return None
-        return changes_map[resolved.family.name]
+        return _family_token(probe.conn, resolved.family, changes_map[resolved.family.name])
     if not _ensure_family_active(resolved.root, resolved.family):
         return None
     with _borrow_read_connection(resolved.root, resolved.family.scope) as conn:
@@ -1689,7 +1709,7 @@ def change_token(
             "SELECT changes FROM kept_families WHERE family=?",
             (resolved.family.name,),
         ).fetchone()
-    return int(row[0]) if row is not None else 0
+        return _family_token(conn, resolved.family, int(row[0]) if row is not None else 0)
 
 
 def change_tokens(directories: Sequence[Path]) -> tuple[int, ...] | None:
@@ -1702,7 +1722,7 @@ def change_tokens(directories: Sequence[Path]) -> tuple[int, ...] | None:
     with _borrow_read_connection(root, first.scope) as conn:
         found = dict(conn.execute(
             f"SELECT family, changes FROM kept_families WHERE family IN ({','.join('?' * len(names))})", names).fetchall())
-    return tuple(int(found.get(name, 0)) for name in names)
+        return tuple(_family_token(conn, family, int(found.get(family.name, 0))) for _root, family in refs)
 
 
 def _page_of_ref(
@@ -2385,7 +2405,7 @@ def delete_row_cas(
                 (ref.family.name, ref.key, int(expected_revision)),
             )
         if cursor.rowcount > 0:
-            _bump_family_changes_in_tx(conn, ref.family.name)
+            _note_row_change_in_tx(conn, ref.family)
             return True
         return False
 
@@ -2821,7 +2841,7 @@ def _insert_switched_family_rows(
 
 def _insert_older_row(conn: sqlite3.Connection, family: KeptFileFamily, key: str, body: bytes, mtime_ns: int) -> int:
     stored = family.stored(body)
-    next_rev = _bump_family_changes_in_tx(conn, family.name)
+    next_rev = _note_row_change_in_tx(conn, family)
     if family.scope == "user":
         return conn.execute(
             "INSERT OR IGNORE INTO kept_files(family, key, body, mtime_ns, revision) VALUES (?, ?, ?, ?, ?)",

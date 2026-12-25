@@ -385,8 +385,7 @@ def test_cold_gateway_index_defers_same_request_then_executes_once(tmp_path, mon
     ledger = GatewayHistoryLedger(store)
     if ledger.uses_runtime_db:
         with ledger.connection() as conn:
-            conn.execute("DELETE FROM coverage_revision WHERE thread=?", (thread.thread_id,))
-            conn.execute("DELETE FROM coverage WHERE thread=?", (thread.thread_id,))
+            conn.execute("DELETE FROM gateway_history_coverage WHERE thread=?", (thread.thread_id,))
             conn.execute("DELETE FROM facts WHERE rowid IN (SELECT rowid FROM facts WHERE thread=? LIMIT 500)", (thread.thread_id,))
     else:
         for suffix in ('', '-wal', '-shm'):

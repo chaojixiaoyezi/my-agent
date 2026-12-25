@@ -67,6 +67,8 @@ class KeptFileFamily:
     terminal_marker_settles_canonical: bool = False
     # 大记录压缩后存：正文超出一页，每改一次就要连溢出页、空闲页清单和库头页一起写；压到一页以内只写它自己那一页。
     packed: bool = False
+    # 有没有人靠“这一类又变了”的变更号来发现新内容。每问一句都写、又没有人看的几类写 False：不为它多写一页；真有人问，按行现算。
+    counted: bool = True
 
     def __post_init__(self) -> None:
         if not self.name or self.scope not in ("user", "gateway"):
@@ -228,6 +230,7 @@ _DEFAULT_FAMILIES: tuple[KeptFileFamily, ...] = (
         relative_dir=("data", "context"),
         filename_suffix="calibration.json",
         move_group=None,
+        counted=False,
     ),
     KeptFileFamily(
         name="user_token_ledger",
@@ -235,6 +238,7 @@ _DEFAULT_FAMILIES: tuple[KeptFileFamily, ...] = (
         relative_dir=("memory_archive", "tokens"),
         filename_suffix=".json",
         move_group=None,
+        counted=False,
     ),
     KeptFileFamily(
         name="user_guidance_ack_batch",
@@ -355,6 +359,7 @@ _DEFAULT_FAMILIES: tuple[KeptFileFamily, ...] = (
         filename_suffix=".json",
         move_group=None,
         packed=True,
+        counted=False,
     ),
     KeptFileFamily(
         name="user_runtime_fact_task",
@@ -363,6 +368,7 @@ _DEFAULT_FAMILIES: tuple[KeptFileFamily, ...] = (
         filename_suffix="task.json",
         move_group=None,
         packed=True,
+        counted=False,
     ),
     KeptFileFamily(
         name="user_tool_manifest",

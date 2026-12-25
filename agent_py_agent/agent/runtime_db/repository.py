@@ -97,6 +97,8 @@ from .current_obligations import (
     NEVER_STARTED,
     ChildBinding,
     has_orphan_obligations,
+    has_parent,
+    open_attempt,
     quiet_child_status,
     rare_event,
 )
@@ -280,7 +282,8 @@ def _orphan_created_has_no_execution(conn, row) -> bool:
         ("SELECT 1 FROM agent_attempts WHERE agent_run_id=?", run_id),
         ("SELECT 1 FROM tool_operations WHERE agent_run_id=?", run_id),
         ("SELECT 1 FROM resource_locks WHERE canonical_scope=?", exec_lock_scope(run_id)),
-        ("SELECT 1 FROM agent_runs WHERE parent_agent_run_id=? AND status IN ('created','running','unknown','')", run_id),
+        (f"SELECT 1 FROM agent_runs WHERE parent_agent_run_id=? AND {has_parent()} AND status IN ('created','running','unknown','')",
+         run_id),
     ))
 
 
@@ -1691,12 +1694,12 @@ class RuntimeRepository(
         recovered: list[str] = []
         with self._runtime_connection() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT ar.agent_run_id, ar.current_attempt_id,
                        at.metadata_json, at.status AS attempt_status
-                FROM agent_runs ar
-                JOIN agent_attempts at ON at.attempt_id = ar.current_attempt_id
-                WHERE at.status IN ('running', 'created')
+                FROM agent_attempts at INDEXED BY idx_agent_attempts_open_time
+                CROSS JOIN agent_runs ar ON ar.agent_run_id = at.agent_run_id AND ar.current_attempt_id = at.attempt_id
+                WHERE {open_attempt('at.')} AND at.status IN ('running', 'created')
                 """,
             ).fetchall()
             for row in rows:
@@ -1739,9 +1742,9 @@ class RuntimeRepository(
         page_limit = int(limit) + 1 if limit else -1
         rows = conn.execute(
             projection.format(time="at.started_at") +
-            "FROM agent_attempts at INDEXED BY idx_agent_attempts_stale_time "
+            "FROM agent_attempts at INDEXED BY idx_agent_attempts_open_time "
             "JOIN agent_runs ar ON ar.agent_run_id=at.agent_run_id AND ar.current_attempt_id=at.attempt_id "
-            "WHERE at.status IN ('running','created','unknown') "
+            f"WHERE {open_attempt('at.')} AND at.status IN ('running','created','unknown') "
             "AND (at.started_at,at.agent_run_id) > (?,?) " + unsettled +
             "ORDER BY at.started_at,at.agent_run_id LIMIT ?", (*after, page_limit),
         ).fetchall()
@@ -2053,10 +2056,10 @@ class RuntimeRepository(
         with self._runtime_connection() as conn:
             rows = conn.execute(
                 "SELECT ar.agent_run_id, ar.run_id, at.attempt_id, tr.task_id "
-                "FROM agent_attempts at INDEXED BY idx_agent_attempts_stale_time "
+                "FROM agent_attempts at INDEXED BY idx_agent_attempts_open_time "
                 "JOIN agent_runs ar ON ar.agent_run_id=at.agent_run_id AND ar.current_attempt_id=at.attempt_id "
                 "JOIN task_runs tr ON tr.task_run_id=ar.task_run_id "
-                "WHERE at.status IN ('running','created','unknown') AND at.status='unknown' AND ar.role='main' "
+                f"WHERE {open_attempt('at.')} AND at.status='unknown' AND ar.role='main' "
                 "AND substr(ar.run_id,1,5)!='srun_' AND CASE WHEN json_valid(at.metadata_json) "
                 "THEN json_extract(at.metadata_json,'$.invocation_source') END='background_main_agent'").fetchall()
             return [{**row, "attempts": _executions_of_the_step(conn, row["agent_run_id"])} for row in rows]
@@ -2113,9 +2116,9 @@ class RuntimeRepository(
             runs = conn.execute(
                 "SELECT DISTINCT ar.agent_run_id, ar.current_attempt_id, "
                 "ar.current_attempt_generation, ar.task_run_id "
-                "FROM agent_runs ar JOIN agent_attempts aa "
+                "FROM agent_attempts aa INDEXED BY idx_agent_attempts_open_time CROSS JOIN agent_runs ar "
                 "ON aa.agent_run_id = ar.agent_run_id "
-                "WHERE ar.current_attempt_id != '' "
+                f"WHERE {open_attempt('aa.')} AND ar.current_attempt_id != '' "
                 "AND aa.attempt_id != ar.current_attempt_id "
                 "AND aa.status IN (?, 'running') AND aa.ended_at = 0",
                 (ATTEMPT_STATUS_PENDING,),
@@ -2147,9 +2150,9 @@ class RuntimeRepository(
         placeholders = ",".join("?" for _ in terminal)
         with self._runtime_connection() as conn:
             stale_attempt = conn.execute(
-                "SELECT 1 FROM agent_runs ar JOIN agent_attempts aa "
+                "SELECT 1 FROM agent_attempts aa INDEXED BY idx_agent_attempts_open_time CROSS JOIN agent_runs ar "
                 "ON aa.agent_run_id = ar.agent_run_id "
-                "WHERE ar.current_attempt_id != '' "
+                f"WHERE {open_attempt('aa.')} AND ar.current_attempt_id != '' "
                 "AND aa.attempt_id != ar.current_attempt_id "
                 "AND aa.status IN (?, 'running') AND aa.ended_at = 0 LIMIT 1",
                 (ATTEMPT_STATUS_PENDING,),
@@ -2322,11 +2325,12 @@ class RuntimeRepository(
         for event in raw_pending:
             ev_attempt_id = str(event["attempt_id"] or "")
             ev_thread_id = str(event["thread_id"] or facts.get("thread_id") or "")
+            # 从任务表往下找：只有它是小表，CROSS JOIN 不让规划器倒过来从全部执行记录里翻。
             newer_terminal = conn.execute(
-                "SELECT at.attempt_id FROM agent_attempts at "
-                "JOIN agent_runs ar ON ar.agent_run_id=at.agent_run_id "
-                "JOIN task_runs tr ON tr.task_run_id=ar.task_run_id "
-                "JOIN tasks t ON t.task_id=tr.task_id "
+                "SELECT at.attempt_id FROM tasks t "
+                "CROSS JOIN task_runs tr ON tr.task_id=t.task_id "
+                "CROSS JOIN agent_runs ar ON ar.task_run_id=tr.task_run_id "
+                "CROSS JOIN agent_attempts at ON at.agent_run_id=ar.agent_run_id "
                 "WHERE (t.task_id=? OR t.thread_id=?) "
                 "AND ar.role='main' "
                 "AND at.started_at > (SELECT COALESCE(e_at.started_at, 0) FROM agent_attempts e_at WHERE e_at.attempt_id=?) "
@@ -3473,8 +3477,9 @@ class RuntimeRepository(
             "SELECT run_id FROM agent_runs INDEXED BY idx_agent_runs_current_run "
             f"WHERE {_RUN_OPEN} AND status IN ('', 'created') AND run_id != '' AND current_attempt_id != '' "
             "UNION "
-            "SELECT r.run_id FROM agent_attempts a JOIN agent_runs r ON r.agent_run_id = a.agent_run_id "
-            "WHERE a.status IN ('created', ?, 'running') AND r.run_id != ''"
+            "SELECT r.run_id FROM agent_attempts a INDEXED BY idx_agent_attempts_open_time "
+            "CROSS JOIN agent_runs r ON r.agent_run_id = a.agent_run_id "
+            f"WHERE {open_attempt('a.')} AND a.status IN ('created', ?, 'running') AND r.run_id != ''"
             ") ORDER BY run_id"
         )
         params: list[object] = [ATTEMPT_STATUS_PENDING]

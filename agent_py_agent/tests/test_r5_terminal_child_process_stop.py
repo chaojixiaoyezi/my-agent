@@ -527,7 +527,7 @@ def test_open_subagent_attempt_run_ids_discovers_pending_attempt_under_unknown_o
     assert limited_complete is False
     assert limited_ids == frozenset({"run-done-pending"})
 
-    # 确认实际 SQL 查询计划继续走 idx_agent_attempts_status_ended 索引而不全表扫描。
+    # 确认实际 SQL 查询计划继续走 idx_agent_attempts_open_time 索引而不全表扫描。
     statements: list[str] = []
     orig_connect = repo._runtime_connect
 
@@ -543,4 +543,4 @@ def test_open_subagent_attempt_run_ids_discovers_pending_attempt_under_unknown_o
     select_sql = next(sql for sql in statements if "agent_attempts" in sql and "UNION" in sql)
     with sqlite3.connect(repo.db_path) as conn:
         plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + select_sql)]
-    assert any("idx_agent_attempts_status_ended" in detail for detail in plan), plan
+    assert any("idx_agent_attempts_open_time" in detail for detail in plan), plan

@@ -6,6 +6,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime, timezone
 
+from ..runtime_db.current_obligations import has_parent
 from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from ..runtime_errors import DataCorruptionError
 from .session_tasks import SESSION_TASK_TERMINAL_STATUSES
@@ -60,7 +61,7 @@ def _child_activity(runtime, task, *, owner_id, thread_id, limit=20):
                 'SELECT ar.status,aa.status AS attempt_status FROM agent_runs pa '
                 'JOIN task_runs ptr ON ptr.task_run_id=pa.task_run_id '
                 'JOIN tasks pt ON pt.task_id=ptr.task_id '
-                'JOIN agent_runs ar ON ar.parent_agent_run_id=pa.agent_run_id '
+                f'JOIN agent_runs ar ON ar.parent_agent_run_id=pa.agent_run_id AND {has_parent("ar.")} '
                 'JOIN task_runs tr ON tr.task_run_id=ar.task_run_id '
                 'JOIN tasks t ON t.task_id=tr.task_id '
                 'LEFT JOIN agent_attempts aa ON aa.attempt_id=ar.current_attempt_id AND aa.agent_run_id=ar.agent_run_id '

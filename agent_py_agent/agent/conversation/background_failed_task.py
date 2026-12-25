@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 
 from ..common.nofollow_fs import read_bytes_beneath
+from ..runtime_db.current_obligations import has_parent
 
 
 def closed_failure_without_handlers(agent, task, identity):
@@ -33,7 +34,8 @@ def closed_failure_without_handlers(agent, task, identity):
         metadata = json.loads(row['metadata_json'])
         if metadata.get('session_task_ref') != task.task_id or metadata.get('business_context') != task.metadata.get('business_context'):
             return False
-        if conn.execute('SELECT 1 FROM agent_runs WHERE parent_agent_run_id=? LIMIT 1', (row['agent_run_id'],)).fetchone():
+        if conn.execute(f'SELECT 1 FROM agent_runs WHERE parent_agent_run_id=? AND {has_parent()} LIMIT 1',
+                        (row['agent_run_id'],)).fetchone():
             return False
         if conn.execute('SELECT 1 FROM tool_operations WHERE agent_run_id=? LIMIT 1', (row['agent_run_id'],)).fetchone():
             return False

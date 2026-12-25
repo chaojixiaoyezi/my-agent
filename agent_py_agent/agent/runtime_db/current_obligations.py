@@ -28,7 +28,23 @@ def rare_event(alias: str = "") -> str:
     return f"{alias}event_type NOT IN ('agent_run.completed','agent_run.created','task.created','task_run.closed')"
 
 
+# LLM: 每问一句都有一次新的执行开始又结束，绝大多数还没有上级。只给没结束的执行和真有上级的执行建索引，开跑和收口就少改几页，
+#   历史再多也不拖慢。查它们的语句要原样带上这两段条件，SQLite 才会用这种只管一部分行的索引。
+# 函数用途: 给出“这一轮执行还没有结束”这一段条件。
+def open_attempt(alias: str = "") -> str:
+    return f"{alias}status IN ('created','pending','running','unknown')"
+
+
+# 函数用途: 给出“这个执行有上级”这一段条件，查谁的孩子时用。
+def has_parent(alias: str = "") -> str:
+    return f"{alias}parent_agent_run_id<>''"
+
+
 CURRENT_OBLIGATION_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_agent_attempts_open_time ON agent_attempts(started_at, agent_run_id, attempt_id, status) "
+    f"WHERE {open_attempt()}",
+    "CREATE INDEX IF NOT EXISTS idx_agent_runs_child_of ON agent_runs(parent_agent_run_id, task_run_id, status, agent_run_id) "
+    f"WHERE {has_parent()}",
     "CREATE INDEX IF NOT EXISTS idx_runtime_events_rare_type ON runtime_events(event_type, agent_run_id, attempt_id, seq) "
     f"WHERE {rare_event()}",
     f'CREATE INDEX IF NOT EXISTS idx_task_runs_current_task ON task_runs(task_id,task_run_id) WHERE {_RUN_OPEN}',
@@ -42,8 +58,8 @@ def has_orphan_obligations(conn) -> bool:
     """只决定是否继续巡检；旧 schema 缺索引、读失败交调用方按未知保留。"""
     return bool(conn.execute(
         f"SELECT EXISTS(SELECT 1 FROM agent_runs INDEXED BY idx_agent_runs_current_run WHERE {_RUN_OPEN}) "
-        "OR EXISTS(SELECT 1 FROM agent_attempts INDEXED BY idx_agent_attempts_status_ended "
-        "WHERE status IN ('created', ?, 'running')) "
+        "OR EXISTS(SELECT 1 FROM agent_attempts INDEXED BY idx_agent_attempts_open_time "
+        f"WHERE {open_attempt()} AND status IN ('created', ?, 'running')) "
         "OR EXISTS(SELECT 1 FROM tool_operations INDEXED BY idx_tool_operations_status "
         "WHERE status=? OR (status=? AND handler_started_at>0))",
         (ATTEMPT_STATUS_PENDING, OP_EXECUTING, OP_CLAIMED),
@@ -239,7 +255,7 @@ def _unlaunched_child(conn, run, binding, parent):
         "OR EXISTS(SELECT 1 FROM tool_operations WHERE agent_run_id=? OR attempt_id=?) "
         "OR EXISTS(SELECT 1 FROM attempt_tool_generations WHERE attempt_id=?) "
         "OR EXISTS(SELECT 1 FROM runtime_events WHERE attempt_id=? AND agent_run_id<>?) "
-        "OR EXISTS(SELECT 1 FROM agent_runs WHERE parent_agent_run_id=?)",
+        f"OR EXISTS(SELECT 1 FROM agent_runs WHERE parent_agent_run_id=? AND {has_parent()})",
         (exec_lock_scope(key), attempt, attempt, key, attempt, key, attempt, attempt, attempt, key, key),
     ).fetchone()
 
@@ -278,7 +294,7 @@ def quiet_child_status(conn, binding: ChildBinding):
             if row and "planning_outcome" in str(row[0]):
                 if json.loads(row[0]).get("planning_outcome") == NEVER_STARTED:
                     return None
-    children = conn.execute("SELECT status FROM agent_runs WHERE parent_agent_run_id=? LIMIT 65",
+    children = conn.execute(f"SELECT status FROM agent_runs WHERE parent_agent_run_id=? AND {has_parent()} LIMIT 65",
                             (binding.agent_run_id,)).fetchall()
     if len(children) > 64 or any(row["status"] not in AGENT_RUN_TERMINAL_STATUSES for row in children):
         return None

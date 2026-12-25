@@ -862,18 +862,18 @@ def test_stage_b_5_checked_legacy_families_not_cached_on_failure(tmp_path, monke
         fresh_ns = switched_ns + 10_000_000_000
         os.utime(tok_path, ns=(fresh_ns, fresh_ns))
 
-        real_bump = kept_files._bump_family_changes_in_tx
+        real_note = kept_files._note_row_change_in_tx
         state = {"failed": False}
 
         def fail_once(*args, **kwargs):
             if not state["failed"]:
                 state["failed"] = True
                 raise sqlite3.OperationalError("transient-reconcile-error")
-            return real_bump(*args, **kwargs)
+            return real_note(*args, **kwargs)
 
         with kept_files.writable_process_scope():
             with monkeypatch.context() as mp:
-                mp.setattr(kept_files, "_bump_family_changes_in_tx", fail_once)
+                mp.setattr(kept_files, "_note_row_change_in_tx", fail_once)
                 with pytest.raises(sqlite3.OperationalError, match="transient-reconcile-error"):
                     kept_files.read(tok_path)
             fam_key = f"user:{owner.absolute()}:user_token_ledger"

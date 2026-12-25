@@ -295,7 +295,6 @@ _BASE_RUNTIME_SQL = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_agent_runs_task_run ON agent_runs(task_run_id)",
-    "CREATE INDEX IF NOT EXISTS idx_agent_runs_parent_task_status ON agent_runs(parent_agent_run_id, task_run_id, status, agent_run_id)",
     "CREATE INDEX IF NOT EXISTS idx_agent_runs_run_id ON agent_runs(run_id, created_at DESC)",
     """
     CREATE TABLE IF NOT EXISTS agent_attempts (
@@ -736,7 +735,6 @@ _BASE_RUNTIME_SQL = (
         updated_at_ns INTEGER NOT NULL
     ) WITHOUT ROWID
     """,
-    "CREATE INDEX IF NOT EXISTS idx_runtime_fact_locators_updated ON runtime_fact_locators(updated_at_ns DESC)",
     """
     CREATE TABLE IF NOT EXISTS telemetry_segments (
         name TEXT PRIMARY KEY,
@@ -936,14 +934,7 @@ _BASE_RUNTIME_SQL = (
         identity TEXT,
         cursor INTEGER,
         stamp TEXT,
-        PRIMARY KEY(conv_scope, thread)
-    ) WITHOUT ROWID
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS gateway_history_coverage_revision (
-        conv_scope TEXT NOT NULL,
-        thread TEXT NOT NULL,
-        revision TEXT NOT NULL,
+        revision TEXT,
         PRIMARY KEY(conv_scope, thread)
     ) WITHOUT ROWID
     """,
@@ -961,7 +952,7 @@ _BASE_RUNTIME_SQL = (
     ) WITHOUT ROWID
     """,
     "CREATE INDEX IF NOT EXISTS idx_gateway_history_channel "
-    "ON gateway_history_facts(conv_scope, thread, role, channel_message)",
+    "ON gateway_history_facts(conv_scope, thread, role, channel_message) WHERE channel_message<>''",
     """
     CREATE TABLE IF NOT EXISTS gateway_history_repairs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1209,7 +1200,8 @@ _RUNTIME_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
 # LLM: 每问一句，事件、执行、用量这几张表都要写好几次，多一个索引就每次多改一页。这些索引的列是别的索引或唯一约束的开头几列
 #   （用量表那三个只服务后台列表的筛选，沿时间索引过滤就够），查得到同样的行。1208 打开时会照自己的定义补建。
 _RETIRED_INDEX_NAMES = (
-    "idx_agent_attempts_run", "idx_agent_runs_active_tree", "idx_agent_runs_parent", "idx_runtime_events_type",
+    "idx_agent_attempts_run", "idx_agent_attempts_stale_time", "idx_agent_attempts_status_ended", "idx_agent_runs_active_tree",
+    "idx_agent_runs_current_attempt", "idx_agent_runs_parent", "idx_agent_runs_parent_task_status", "idx_runtime_events_type",
     "idx_runtime_events_type_identity", "idx_runtime_events_type_seq", "idx_task_runs_closed_at",
     "idx_telemetry_task_owner", "idx_telemetry_task_status", "idx_telemetry_task_trigger", "idx_tool_operations_run",
 )
@@ -1220,11 +1212,7 @@ _RUNTIME_MIGRATION_SQL = (
     "CREATE INDEX IF NOT EXISTS idx_wake_queue_lease ON wake_queue(status, lease_until)",
     "CREATE INDEX IF NOT EXISTS idx_task_runs_open_page ON task_runs(closed_at, created_at, task_run_id)",
     "CREATE INDEX IF NOT EXISTS idx_agent_runs_run_id ON agent_runs(run_id, created_at DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_agent_runs_current_attempt ON agent_runs(current_attempt_id)",
-    "CREATE INDEX IF NOT EXISTS idx_agent_attempts_status_ended ON agent_attempts(status, ended_at)",
     # 候选只遍历非终态attempt与created运行，历史done行不参与维护页及排序。
-    "CREATE INDEX IF NOT EXISTS idx_agent_attempts_stale_time ON agent_attempts(started_at, agent_run_id, attempt_id) "
-    "WHERE status IN ('running','created','unknown')",
     "CREATE INDEX IF NOT EXISTS idx_agent_runs_created_time ON agent_runs(created_at, agent_run_id) WHERE status='created'",
     "CREATE INDEX IF NOT EXISTS idx_tool_operations_status ON tool_operations(status)",
     "CREATE INDEX IF NOT EXISTS idx_resource_locks_attempt ON resource_locks(attempt_id)",

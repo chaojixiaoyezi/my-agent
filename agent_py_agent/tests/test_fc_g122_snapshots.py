@@ -626,7 +626,7 @@ def test_5_two_processes_concurrent_revision_conflict(tmp_path: Path):
                 durable=True,
             )
         )
-        assert kept_files.stat(fact_path).revision == 1
+        first = kept_files.stat(fact_path).revision
         kept_files.close_connections(owner, scope="user")
 
         ready_flag = tmp_path / "proc_a_read_rev1"
@@ -694,7 +694,7 @@ sys.exit(0)
         final_doc = json.loads(kept_files.read(fact_path).decode("utf-8"))
         assert final_doc["run_status"]["status"] == "cancelled"
         assert final_doc.get("final_output") != "stale-writer-A"
-        assert kept_files.stat(fact_path).revision == 2
+        assert kept_files.stat(fact_path).revision > first
     finally:
         kept_files.close_connections(owner, scope="user")
 

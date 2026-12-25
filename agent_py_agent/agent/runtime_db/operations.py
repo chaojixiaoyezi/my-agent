@@ -800,8 +800,9 @@ class RuntimeOperationsMixin:
         lease_until = now + max(1, int(lease_seconds))
         with self._runtime_connection() as conn:
             run = conn.execute(
-                "SELECT current_attempt_id, current_attempt_generation FROM agent_runs "
-                "WHERE current_attempt_id = ?",
+                "SELECT r.current_attempt_id, r.current_attempt_generation FROM agent_attempts a "
+                "JOIN agent_runs r ON r.agent_run_id = a.agent_run_id AND r.current_attempt_id = a.attempt_id "
+                "WHERE a.attempt_id = ?",
                 (attempt_id,),
             ).fetchone()
             if run is None or int(run["current_attempt_generation"]) != int(attempt_generation):

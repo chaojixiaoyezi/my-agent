@@ -857,7 +857,6 @@ def append_event_in_db(
     delta_fn: Callable[[ThreadModelUsageEvent, dict[str, Any] | None, list[dict[str, Any]]], ThreadModelUsageEvent],
     require_thread: Callable[[str], Any],
 ) -> ThreadModelUsageEvent:
-    family_name = family_name_for_space(space)
     is_snap = snapshot_request is not None
     checked = _family_cache_key(owner_root, space) in kept_files._CHECKED_LEGACY_FAMILIES
     if checked and kept_files.open_transaction(kept_files.db_path_for_root(owner_root, "user")) is None:
@@ -933,7 +932,6 @@ def append_event_in_db(
             ),
         )
         _project_event(conn, space, scope_key, committed, next_offset)
-        kept_files._bump_family_changes_in_tx(conn, family_name)
 
     return committed
 
@@ -1130,19 +1128,21 @@ class UsageSourceChanged(ValueError):
     """已建计划的来源在读取前或读取过程中发生了变化。"""
 
 
-def _usage_generation(conn: sqlite3.Connection, space: str) -> int:
+def _usage_generation(conn: sqlite3.Connection, space: str) -> tuple[int, int]:
+    """平常追加一行，明细表的行号就往前走；接进旧账、标出坏账和清掉会话另记在变更号上。"""
     row = conn.execute(
-        "SELECT changes FROM kept_families WHERE family=? AND enabled=1", (family_name_for_space(space),)
+        "SELECT changes, (SELECT COALESCE(MAX(rowid), 0) FROM model_usage_events) FROM kept_families "
+        "WHERE family=? AND enabled=1", (family_name_for_space(space),)
     ).fetchone()
     if row is None:
         raise UsageSourceChanged("usage source index changed; coverage=unknown")
-    return int(row[0])
+    return int(row[0]), int(row[1])
 
 
 class RuntimeUsageWindowPlan:
     """基于 model_usage_events 单表索引的时间窗会话定位计划。"""
 
-    def __init__(self, owner_root: Path, space: str, since: float, until: float, generation: int) -> None:
+    def __init__(self, owner_root: Path, space: str, since: float, until: float, generation: tuple[int, int]) -> None:
         self.owner_root = owner_root
         self.space = space
         self.since = since

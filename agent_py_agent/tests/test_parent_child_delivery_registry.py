@@ -199,7 +199,7 @@ def test_child_lookup_query_is_indexed_and_does_not_sort_historical_children(tmp
     query = next(sql for sql in statements if sql.startswith('SELECT candidates.run_id'))
     with original() as db:
         details = [row['detail'] for row in db.execute('EXPLAIN QUERY PLAN ' + query)]
-    assert any('idx_agent_runs_parent_task_status' in detail for detail in details)
+    assert any('idx_agent_runs_child_of' in detail for detail in details)
     assert not any('TEMP B-TREE' in detail for detail in details)
     assert 'LIMIT 65' in query
 

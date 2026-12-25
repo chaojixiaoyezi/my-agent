@@ -7,15 +7,20 @@ from contextlib import closing
 import pytest
 
 from agent_py_agent.agent.io.sqlite_schema import _SQLITE_SCHEMA_FINGERPRINT_KEY
-from agent_py_agent.agent.runtime_db.current_obligations import rare_event
+from agent_py_agent.agent.runtime_db.current_obligations import has_parent, open_attempt, rare_event
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.schema import _RETIRED_INDEX_NAMES, runtime_db_path
 from agent_py_agent.agent.user_space import kept_files
 
 OLD = {
     "idx_agent_attempts_run": "agent_attempts(agent_run_id)",
+    "idx_agent_attempts_stale_time": "agent_attempts(started_at, agent_run_id, attempt_id) "
+                                     "WHERE status IN ('running','created','unknown')",
+    "idx_agent_attempts_status_ended": "agent_attempts(status, ended_at)",
     "idx_agent_runs_active_tree": "agent_runs(task_run_id, current_attempt_id) WHERE status IN ('', 'created')",
+    "idx_agent_runs_current_attempt": "agent_runs(current_attempt_id)",
     "idx_agent_runs_parent": "agent_runs(parent_agent_run_id)",
+    "idx_agent_runs_parent_task_status": "agent_runs(parent_agent_run_id, task_run_id, status, agent_run_id)",
     "idx_runtime_events_type": "runtime_events(event_type, created_at)",
     "idx_runtime_events_type_identity": "runtime_events(event_type, agent_run_id, attempt_id, seq)",
     "idx_runtime_events_type_seq": "runtime_events(event_type, seq)",
@@ -27,7 +32,10 @@ OLD = {
 }
 LOOKUPS = {
     "agent_attempts WHERE agent_run_id=?": "sqlite_autoindex_agent_attempts_2",
-    "agent_runs WHERE parent_agent_run_id=? AND status IN ('created','running','unknown','')": "idx_agent_runs_parent_task_status",
+    f"agent_attempts WHERE {open_attempt()} AND status IN ('created', ?, 'running')": "idx_agent_attempts_open_time",
+    f"agent_attempts WHERE {open_attempt()} AND (started_at, agent_run_id) > (?,?) ORDER BY started_at, agent_run_id":
+        "idx_agent_attempts_open_time",
+    f"agent_runs WHERE parent_agent_run_id=? AND {has_parent()} AND status IN ('created','running','unknown','')": "idx_agent_runs_child_of",
     f"runtime_events WHERE event_type=? AND {rare_event()} ORDER BY seq LIMIT 50": "idx_runtime_events_rare_type",
     f"runtime_events WHERE event_type=? AND {rare_event()} AND agent_run_id=? AND attempt_id=? AND seq>?":
         "idx_runtime_events_rare_type",

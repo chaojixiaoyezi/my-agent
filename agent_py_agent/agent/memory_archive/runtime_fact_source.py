@@ -117,8 +117,9 @@ def _kept_progress_unchanged(
     if existing_bytes is None or existing_mtime_ns is None or existing_bytes != target_bytes:
         return False
     rows, errors = read_locator(facts_dir, limit=_MAX_FACT_FILES)
-    return not errors and any(
-        row.get("directory") == dir_name and row.get("updated_at_ns") == existing_mtime_ns for row in rows
+    return not errors and any(  # 排在最前面的那一行可以比事实自己的时间旧（见 update_locator）
+        row.get("directory") == dir_name and (place == 0 or row.get("updated_at_ns") == existing_mtime_ns)
+        for place, row in enumerate(rows)
     )
 
 

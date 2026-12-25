@@ -15,6 +15,7 @@ import sqlite3
 import time
 from pathlib import Path
 
+from .current_obligations import has_parent
 from .history_retention import (
     _RETIRE_SETTLED_ATTEMPTS,
     _advance_retire_cycle,
@@ -198,7 +199,7 @@ def _judge_tree(conn, task_id, *, cutoff, held, owner_home, tails, cap):
     if agent_run_ids:
         # T5：子 run 都在本树（子代理共用父 TaskRun）。
         children = conn.execute(
-            f"SELECT agent_run_id FROM agent_runs WHERE parent_agent_run_id IN ({_slots(agent_run_ids)}) LIMIT ?",
+            f"SELECT agent_run_id FROM agent_runs WHERE parent_agent_run_id IN ({_slots(agent_run_ids)}) AND {has_parent()} LIMIT ?",
             (*agent_run_ids, cap + 1)).fetchall()
         tree.read += len(children)
         if any(row[0] not in run_ids for row in children):

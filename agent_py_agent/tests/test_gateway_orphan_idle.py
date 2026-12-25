@@ -224,14 +224,13 @@ def test_committed_run_and_exit_publish_but_rollback_does_not(tmp_path, monkeypa
         db.executescript("""
             CREATE TABLE agent_runs(agent_run_id PRIMARY KEY, task_run_id, parent_agent_run_id, delegation_id,
                 run_id, role, status, current_attempt_id, current_attempt_generation, workspace_epoch, created_at, updated_at);
-            CREATE TABLE agent_attempts(attempt_id PRIMARY KEY, agent_run_id, status, ended_at);
+            CREATE TABLE agent_attempts(attempt_id PRIMARY KEY, agent_run_id, status, started_at, ended_at);
             CREATE TABLE tool_operations(status, handler_started_at);
-            CREATE INDEX idx_agent_attempts_status_ended ON agent_attempts(status, ended_at);
             CREATE INDEX idx_tool_operations_status ON tool_operations(status);
             CREATE TABLE runtime_events(event_id PRIMARY KEY,event_type,attempt_id,agent_run_id,
                 task_run_id,payload_json,created_at);
         """)
-        db.execute(next(sql for sql in CURRENT_OBLIGATION_INDEX_SQL if "idx_agent_runs_current_run" in sql))
+        _obligation_indexes(db, CURRENT_OBLIGATION_INDEX_SQL)
         repo = object.__new__(repository.RuntimeRepository)
         repo.db_path = tmp_path / "owners/local/main/runtime.db"
         repo._runtime_connection = lambda: nullcontext(db)
@@ -245,7 +244,7 @@ def test_committed_run_and_exit_publish_but_rollback_does_not(tmp_path, monkeypa
             repo.create_agent_run(task_run_id="task", run_id="run")
         db.rollback()
         db.execute("UPDATE agent_runs SET status='done'")
-        db.execute("INSERT INTO agent_attempts VALUES ('attempt','synthetic','pending',0)")
+        db.execute("INSERT INTO agent_attempts VALUES ('attempt','synthetic','pending',0,0)")
         assert repo.has_orphan_obligations()
         assert repo.remember_runner_session_exit(
             {"run_id": "run", "attempt_id": "attempt", "session_id": "session", "ended_at": 8})
@@ -381,12 +380,18 @@ def test_cold_pages_do_not_burst_on_continuation(tmp_path, monkeypatch):
     assert len(admissions) == 2
 
 
+
+def _obligation_indexes(db, statements):
+    for sql in statements:
+        if "ON agent_runs(run_id" in sql or "ON agent_attempts(" in sql:
+            db.execute(sql)
+
+
 _SCHEMA = """
     CREATE TABLE agent_runs(agent_run_id PRIMARY KEY, task_run_id, parent_agent_run_id, delegation_id,
         run_id, role, status, current_attempt_id, current_attempt_generation, workspace_epoch, created_at, updated_at);
-    CREATE TABLE agent_attempts(attempt_id PRIMARY KEY, agent_run_id, status, ended_at);
+    CREATE TABLE agent_attempts(attempt_id PRIMARY KEY, agent_run_id, status, started_at, ended_at);
     CREATE TABLE tool_operations(status, handler_started_at);
-    CREATE INDEX idx_agent_attempts_status_ended ON agent_attempts(status, ended_at);
     CREATE INDEX idx_tool_operations_status ON tool_operations(status);
     CREATE TABLE runtime_events(event_id PRIMARY KEY,event_type,attempt_id,agent_run_id,
         task_run_id,payload_json,created_at);
@@ -402,7 +407,9 @@ from agent_py_agent.agent.runtime_db.current_obligations import CURRENT_OBLIGATI
 db = sqlite3.connect(":memory:")
 db.row_factory = sqlite3.Row
 db.executescript(sys.argv[2])
-db.execute(next(sql for sql in CURRENT_OBLIGATION_INDEX_SQL if "idx_agent_runs_current_run" in sql))
+for sql in CURRENT_OBLIGATION_INDEX_SQL:
+    if "ON agent_runs(run_id" in sql or "ON agent_attempts(" in sql:
+        db.execute(sql)
 repo = object.__new__(repository.RuntimeRepository)
 repo.db_path = Path(sys.argv[1]) / "runtime.db"
 repo._runtime_connection = lambda: nullcontext(db)
@@ -543,7 +550,7 @@ def _runtime_db(path, *, open_run):
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(path)) as db, db:
         db.executescript(_SCHEMA)
-        db.execute(next(sql for sql in CURRENT_OBLIGATION_INDEX_SQL if "idx_agent_runs_current_run" in sql))
+        _obligation_indexes(db, CURRENT_OBLIGATION_INDEX_SQL)
         if open_run:
             db.execute("INSERT INTO agent_runs(agent_run_id, run_id, task_run_id, status) "
                        "VALUES('synthetic', 'run', 'task', 'created')")

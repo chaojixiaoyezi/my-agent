@@ -6,6 +6,7 @@ import sqlite3
 from pathlib import Path
 
 from ..artifacts.registry import latest_artifact_records_report
+from ..runtime_db.current_obligations import has_parent
 from ..subagents.models import TaskStatus, task_status_in
 
 # 每次收口最多复核64个直属成功子代；超量报告partial，不扫描整个Owner。
@@ -38,7 +39,7 @@ def completed_child_artifact_refs(agent, ctx):
         with repo._runtime_connection() as db:
             rows = db.execute('SELECT candidates.run_id,candidates.current_attempt_id,aa.status AS attempt_status '
                 'FROM (SELECT agent_run_id,run_id,current_attempt_id FROM agent_runs '
-                'WHERE parent_agent_run_id=? AND task_run_id=? AND status=? '
+                f'WHERE parent_agent_run_id=? AND {has_parent()} AND task_run_id=? AND status=? '
                 'ORDER BY agent_run_id LIMIT ?) candidates '
                 'LEFT JOIN agent_attempts aa ON aa.attempt_id=candidates.current_attempt_id '
                 'AND aa.agent_run_id=candidates.agent_run_id',

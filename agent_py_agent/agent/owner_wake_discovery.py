@@ -92,7 +92,8 @@ from .memory_store.curator_state import (
     curator_retry_deadline,
     curator_source_revision,
 )
-from .runtime_db.current_obligations import _RUN_OPEN, has_orphan_obligations
+from .path_access_policy import real_path
+from .runtime_db.current_obligations import _RUN_OPEN, has_orphan_obligations, open_attempt
 from .runtime_db.operations import EXEC_LOCK_SCOPE_PREFIX, exec_lock_scope
 from .runtime_db.recovery_guard import classify_sqlite_operational_error
 from .runtime_db.repository import (
@@ -2050,8 +2051,8 @@ def _runtime_retirement_present(home, read):
             return True
         # 历史未闭合行可能只剩投影。它们只阻止空闲证明，不单独证明当前有人执行。
         unresolved = conn.execute(
-            "SELECT 1 FROM agent_attempts INDEXED BY idx_agent_attempts_status_ended "
-            "WHERE status IN ('pending', 'running') LIMIT 1"
+            "SELECT 1 FROM agent_attempts INDEXED BY idx_agent_attempts_open_time "
+            f"WHERE {open_attempt()} AND status IN ('pending', 'running') LIMIT 1"
         ).fetchone()
         if unresolved is not None:
             return None
