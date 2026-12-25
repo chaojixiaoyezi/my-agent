@@ -85,8 +85,8 @@ def test_monitors_lose_only_what_the_older_version_does_not_know(prefix, tmp_pat
     before = json.loads(scheduler.store_path.read_bytes())
     told = list(older_package.fit_monitors(older, [home.parent.parent.parent]))
     assert sorted(told) == [
-        f"local/main 的监控“{name}”去掉了 {_1208} 没有的设置 run_timeout_seconds={seconds}，原来的定时不变。"
-        for name, seconds in (("作业时限", 22), ("双规则", 43))]
+        f"local/main 的监控“作业时限”去掉了 {_1208} 没有的设置 run_timeout_seconds=22，原来的定时不变。",
+        f"local/main 的监控“双规则”去掉了 {_1208} 没有的设置 run_timeout_seconds=43（规则 first），原来的定时不变。"]
     after = scheduler.store_path.read_bytes()
     assert {name: row[0] for name, row in read_by_1208(after).items()} == {"无时限": "", "作业时限": "", "双规则": ""}
     for job in before["jobs"].values():
@@ -100,7 +100,7 @@ def test_monitors_lose_only_what_the_older_version_does_not_know(prefix, tmp_pat
 def test_each_value_names_its_rule_when_a_monitor_has_several():
     one = [{"rule_id": "rule1", "run_timeout_seconds": 22}]
     two = [*one, {"rule_id": "rule2", "run_timeout_seconds": 43}]
-    assert older_package._told(one) == "run_timeout_seconds=22"
+    assert older_package._told(one) == "run_timeout_seconds=22（规则 rule1）"
     assert older_package._told(two) == "run_timeout_seconds=22（规则 rule1）、run_timeout_seconds=43（规则 rule2）"
 
 

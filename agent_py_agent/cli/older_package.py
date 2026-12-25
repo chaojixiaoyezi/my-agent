@@ -105,7 +105,7 @@ def fit_monitors(older: OlderPackage, roots: Sequence[Path]) -> Iterator[str]:
             yield f"{person} 的监控账本读不出来（{problem}），原样留着没有动，请退回后看看这个人的监控还在不在跑。"
 
 
-# 函数用途: 写清去掉的设置和原值；一条监控有几条规则时，说出每个值是哪条规则的。
+# 这里只收到有变化的规则；其余规则没列出，不代表这项设置属于整条监控。
 def _told(settings: list[dict]) -> str:
-    return "、".join(f"{key}={value}" + (f"（规则 {row['rule_id']}）" if row["rule_id"] and len(settings) > 1 else "")
+    return "、".join(f"{key}={value}" + (f"（规则 {row['rule_id']}）" if row["rule_id"] else "")
                     for row in settings for key, value in row.items() if key != "rule_id")
