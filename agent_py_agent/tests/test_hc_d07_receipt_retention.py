@@ -180,14 +180,18 @@ def test_staging_purge_refuses_live_locator_alias_and_missing_coverage(tmp_path)
 def test_admin_audit_pages_across_flat_and_monthly_receipts_without_writes(tmp_path):
     from dataclasses import replace
 
+    from agent_py_agent.agent.gateway_parts import runtime_file_retention
+    from agent_py_agent.agent.gateway_parts.gateway_history_index import GatewayHistoryIndex
     from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
     from agent_py_agent.agent.gateway_parts.recovery import (
         mark_gateway_terminal_projection_complete,
     )
     from agent_py_agent.agent.gateway_parts.request_audit_records import request_outcome_records
-    from agent_py_agent.tests.test_admin_audit_cursor import query, seed
+    from agent_py_agent.tests.gateway_projections import backfill_audit_step
+    from agent_py_agent.tests.test_admin_audit_cursor import query
 
-    paths = seed(tmp_path, 3)
+    paths = gateway_paths_from_root(tmp_path / 'gateway')
+    history = GatewayHistoryIndex(paths)
     for index, clock in enumerate((None, _time(2026, 1), _time(2026, 2))):
         key = f'r{index:05}'
         canonical, response, _ = _settled(paths, key=key)
@@ -195,25 +199,43 @@ def test_admin_audit_pages_across_flat_and_monthly_receipts_without_writes(tmp_p
         for folder in (paths.terminal, paths.done):
             write_json_file_atomic(folder / (key + '.json'), canonical)
         mark_gateway_terminal_projection_complete(paths, key, response)
+        history.append(canonical)
         result = archive.seal_gateway_receipts_slice(paths, before=100, max_ms=1000,
                                                      partition_time=clock)
         assert result['sealed_requests'] == 1, result
+    backfill_audit_step(history, limit=128)
 
-    def disk_state():
-        return {file.relative_to(paths.root): (file.stat().st_mtime_ns, file.stat().st_size)
-                for file in paths.root.rglob('*')}
+    def disk_state(*, ignore_wal=False):
+        return {
+            file.relative_to(paths.root): (file.stat().st_mtime_ns, file.stat().st_size)
+            for file in paths.root.rglob('*')
+            if not (ignore_wal and file.name.endswith(('-wal', '-shm')))
+        }
+
+    def assert_audit_pages():
+        first = request_outcome_records(paths, query())
+        second = request_outcome_records(paths, query(cursor=first['next_cursor']))
+        ids = {row['request_id'] for page in (first, second) for row in page['entries']}
+        assert ids == {'r00000', 'r00001', 'r00002'}
+        for key in ids:
+            direct = request_outcome_records(paths, query(request_id=key))
+            assert direct['entries'][0]['source'] == 'terminal'
+            denied = request_outcome_records(
+                paths, replace(query(request_id=key), allowed_owners=frozenset({'other'})),
+            )
+            assert denied['entries'] == []
 
     before = disk_state()
-    first = request_outcome_records(paths, query())
-    second = request_outcome_records(paths, query(cursor=first['next_cursor']))
-    ids = {row['request_id'] for page in (first, second) for row in page['entries']}
-    assert ids == {'r00000', 'r00001', 'r00002'}
-    for key in ids:
-        direct = request_outcome_records(paths, query(request_id=key))
-        assert direct['entries'][0]['source'] == 'terminal'
-        denied = request_outcome_records(paths, replace(query(request_id=key), allowed_owners=frozenset({'other'})))
-        assert denied['entries'] == []
+    assert_audit_pages()
     assert disk_state() == before
+
+    with kept_files.writable_process_scope(True):
+        kept_files.enable_gateway_on_startup(paths.root)
+        runtime_file_retention._ensure_gw_seg_ready(paths)
+        assert runtime_file_retention.receipt_places_in_database(paths)
+        before_upgraded = disk_state(ignore_wal=True)
+        assert_audit_pages()
+        assert disk_state(ignore_wal=True) == before_upgraded
 
 def test_partition_rebuild_persists_a_bounded_checkpoint_until_final_publication(tmp_path, monkeypatch):
     from contextlib import closing

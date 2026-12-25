@@ -329,32 +329,51 @@ def test_recovery_pending_index_rollback_safety_and_counter_transitions(tmp_path
     assert index.quarantined_count("terminal") == 0
 
 
-def test_should_yield_processes_one_receipt_commits_cursor_and_resumes_next(tmp_path: Path) -> None:
-    paths = gateway_paths_from_root(tmp_path / "gateway")
-    for idx in range(3):
-        req_id = f"gwreq-yield-{idx}"
-        write_json_file_atomic(
-            delivery.gateway_input_receipt_path(paths, req_id),
-            _valid_receipt_dict(req_id, state="consumed"),
+@pytest.mark.parametrize("kept_mode", [False, True], ids=["legacy_disk", "gateway_db"])
+def test_should_yield_processes_one_receipt_commits_cursor_and_resumes_next(
+    tmp_path: Path, kept_mode: bool
+) -> None:
+    with kept_files.writable_process_scope(kept_mode):
+        _clear_receipt_caches()
+        paths = gateway_paths_from_root(tmp_path / "gateway")
+        if kept_mode:
+            kept_files.enable_gateway_on_startup(paths.root)
+        for idx in range(3):
+            req_id = f"gwreq-yield-{idx}"
+            receipt_path = delivery.gateway_input_receipt_path(paths, req_id)
+            write_json_file_atomic(
+                receipt_path,
+                _valid_receipt_dict(req_id, state="consumed"),
+            )
+            if kept_mode:
+                assert kept_files.set_pending_cas(receipt_path, 1)
+        if kept_mode:
+            assert not (paths.root / "input_receipts/state").exists()
+
+        first = delivery.reconcile_gateway_input_receipts(
+            paths, object(), limit=2, should_yield=lambda: True
         )
+        assert first["checked"] == 1
+        assert first["consumed"] == 1
+        assert first["yielded"] is True
+        cursor_file = paths.root / "input_receipts/state/reconcile_cursor.json"
+        cursor = json.loads(cursor_file.read_text(encoding="utf-8"))
+        assert cursor["last_name"] == "gwreq-yield-0.json"
 
-    first = delivery.reconcile_gateway_input_receipts(paths, object(), should_yield=lambda: True)
-    assert first["checked"] == 1
-    assert first["consumed"] == 1
-    assert first["yielded"] is True
-    cursor = json.loads((paths.root / "input_receipts/state/reconcile_cursor.json").read_text(encoding="utf-8"))
-    assert cursor["last_name"] == "gwreq-yield-0.json"
+        second = delivery.reconcile_gateway_input_receipts(
+            paths, object(), limit=2, should_yield=lambda: False
+        )
+        assert second["checked"] == 2
+        assert second["consumed"] == 2
+        assert second["yielded"] is False
+        cursor2 = json.loads(cursor_file.read_text(encoding="utf-8"))
+        assert cursor2["last_name"] == "gwreq-yield-2.json"
 
-    second = delivery.reconcile_gateway_input_receipts(paths, object(), should_yield=lambda: False)
-    assert second["checked"] == 2
-    assert second["consumed"] == 2
-    assert second["yielded"] is False
-    cursor2 = json.loads((paths.root / "input_receipts/state/reconcile_cursor.json").read_text(encoding="utf-8"))
-    assert cursor2["last_name"] == "gwreq-yield-2.json"
-
-    empty = delivery.reconcile_gateway_input_receipts(paths, object(), should_yield=lambda: True)
-    assert empty["checked"] == 0
-    assert empty["yielded"] is False
+        empty = delivery.reconcile_gateway_input_receipts(
+            paths, object(), limit=2, should_yield=lambda: True
+        )
+        assert empty["checked"] == 0
+        assert empty["yielded"] is False
 
 
 def test_periodic_reconcile_skips_busy_target_locks_without_blocking_or_error(tmp_path: Path) -> None:

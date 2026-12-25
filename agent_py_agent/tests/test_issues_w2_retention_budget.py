@@ -170,35 +170,93 @@ def test_subagent_projection_changed_after_plan_is_kept(tmp_path):
     assert next(action for action in report.actions if action.path == path).status == "state_changed"
 
 
-# LLM: usage家族按精确安全线程名整体移动，不搬共享锁及append-once侧车；永久清除只在宽限后。
-# 函数用途: 验证模型usage的完整清单、字节保持和31天后真实purge。
+# LLM: usage在runtime.db按墓碑见证宽限保留、满期真删；遗留磁盘usage家族仍按精确安全线程名整体移动且不搬共享侧车。
+# 函数用途: 验证模型usage的完整清单、宽限期见证与31天后真实purge。
 def test_retirement_moves_usage_family_and_purges_after_grace(tmp_path, entry_budget_clock):
+    from agent_py_agent.agent.user_space.owner_resolver import (
+        OwnerIdentity,
+        ensure_owner_home,
+        home_paths_with_owner,
+    )
+
     # 本例核完整退休清单与宽限期，不把25ms磁盘吞吐当作单拍完成的前提。
     home, service = _runtime(tmp_path)
     thread, path = _thread(home)
     root = path.parent.parent
-    usage = root / "model_usage"
-    usage.mkdir()
-    paths = [usage / f"{thread.thread_id}.jsonl", *[usage / f".{thread.thread_id}-usage.sqlite3{suffix}"
-        for suffix in ("", "-wal", "-shm", "-journal")]]
-    for index, item in enumerate(paths):
-        item.write_bytes(f"usage-{index}\n".encode())
-    sidecars = [usage / f"{thread.thread_id}.jsonl.lock", usage / f"{thread.thread_id}.jsonl.append-once"]
-    for item in sidecars:
-        item.write_bytes(b"shared sidecar")
-    before = {item.relative_to(root): item.read_bytes() for item in paths}
+    store = ConversationStore(root)
+    event = store.model_usage.append_once({
+        "event_id": "usage-family-db",
+        "thread_id": thread.thread_id,
+        "request_id": "request-db",
+        "run_id": "run-db",
+        "task_id": "task-db",
+        "source": "main_agent",
+        "model_calls": {
+            "schema": "model_call_summary.v1",
+            "physical_model_attempt_count": 1,
+            "accounted_input_tokens": 4,
+            "output_tokens": 3,
+            "total_tokens": 7,
+        },
+        "now": 1.0,
+    })
+    assert store.model_usage.wait_window_sources(5)
+    usage_dir = root / "model_usage"
+    db_usage_files = [
+        usage_dir / f"{thread.thread_id}.jsonl",
+        *[
+            usage_dir / f".{thread.thread_id}-usage.sqlite3{suffix}"
+            for suffix in ("", "-wal", "-shm", "-journal")
+        ],
+    ]
+    assert not any(item.exists() for item in db_usage_files)
     report = service.apply(now=NOW)
     assert not report.scan_partial, report.scan_cursor
     moved = next(action for action in report.actions if action.record_id == thread.thread_id)
-    assert moved.status == "trashed"
-    assert not any(item.exists() for item in paths)
-    assert {relative: (moved.destination / "payload" / relative).read_bytes() for relative in before} == before
-    assert all(item.exists() for item in sidecars)
+    assert moved.status == "trashed" and not kept_exists(path)
+    assert not any(item.exists() for item in db_usage_files)
+    tombstone = kept_json(moved.destination / "tombstone.json")
+    assert tombstone["usage_rows"]["state"] == "witnessed" and tombstone["usage_rows"]["count"] == 1
+    assert store.model_usage.events_report(thread.thread_id) == ([event], [])
     assert not [action for action in service.plan(now=NOW).actions if action.path == moved.destination]
     later = service.apply(now=NOW + timedelta(days=31))
     assert not later.scan_partial, later.scan_cursor
-    assert any(action.path == moved.destination and action.status == "deleted" for action in later.actions)
+    purge = next(action for action in later.actions if action.path == moved.destination)
+    assert purge.status == "deleted" and purge.removed_usage_rows == 1
     assert not moved.destination.exists()
+    assert not any(item.exists() for item in db_usage_files)
+    assert store.model_usage.events_report(thread.thread_id) == ([], [])
+
+    legacy_owner = ensure_owner_home(home.root, OwnerIdentity.local_user("legacy-files"))
+    legacy_home = home_paths_with_owner(home, legacy_owner)
+    legacy_service = MemoryRetentionService(
+        home_paths=legacy_home,
+        candidates=CandidateService(legacy_home.owner_memory_candidates_jsonl),
+    )
+    legacy_thread, legacy_path = _thread(legacy_home)
+    legacy_root = legacy_path.parent.parent
+    usage = legacy_root / "model_usage"
+    usage.mkdir(parents=True, exist_ok=True)
+    paths = [usage / f"{legacy_thread.thread_id}.jsonl", *[usage / f".{legacy_thread.thread_id}-usage.sqlite3{suffix}"
+        for suffix in ("", "-wal", "-shm", "-journal")]]
+    for index, item in enumerate(paths):
+        item.write_bytes(f"usage-{index}\n".encode())
+    sidecars = [usage / f"{legacy_thread.thread_id}.jsonl.lock", usage / f"{legacy_thread.thread_id}.jsonl.append-once"]
+    for item in sidecars:
+        item.write_bytes(b"shared sidecar")
+    before = {item.relative_to(legacy_root): item.read_bytes() for item in paths}
+    legacy_report = legacy_service.apply(now=NOW)
+    assert not legacy_report.scan_partial, legacy_report.scan_cursor
+    legacy_moved = next(action for action in legacy_report.actions if action.record_id == legacy_thread.thread_id)
+    assert legacy_moved.status == "trashed"
+    assert not any(item.exists() for item in paths)
+    assert {relative: (legacy_moved.destination / "payload" / relative).read_bytes() for relative in before} == before
+    assert all(item.exists() for item in sidecars)
+    assert not [action for action in legacy_service.plan(now=NOW).actions if action.path == legacy_moved.destination]
+    legacy_later = legacy_service.apply(now=NOW + timedelta(days=31))
+    assert not legacy_later.scan_partial, legacy_later.scan_cursor
+    assert any(action.path == legacy_moved.destination and action.status == "deleted" for action in legacy_later.actions)
+    assert not legacy_moved.destination.exists()
 
 
 # LLM: 观察真实thread解析上下文；不能把mtime当预筛选，不能用跳过或替身删除凑出分片通过。
@@ -539,8 +597,17 @@ def test_slow_name_enumeration_keeps_a_resumable_window(tmp_path, monkeypatch):
 
     original_listing = kept_files.listing_page
 
-    def slow_listing(directory, pattern="*", *, after="", limit=None):
-        names, next_after, complete = original_listing(directory, pattern, after=after, limit=limit)
+    def slow_listing(
+        directory,
+        pattern="*",
+        *,
+        after="",
+        limit=kept_files._LISTING_DEFAULT_PAGE_ROWS,
+        families=kept_files.FAMILIES,
+    ):
+        names, next_after, complete = original_listing(
+            directory, pattern, after=after, limit=limit, families=families
+        )
         if names:
             clock[0] += len(names)
         return names, next_after, complete
@@ -646,8 +713,8 @@ def test_unreadable_snapshot_branch_preserves_other_progress(tmp_path, monkeypat
         assert not any(action.category == "tool_manifest" for action in report.actions)
 
 
-# LLM: 用真实公共writer生成canonical JSONL及合法SQLite，回收后仍能校验库；不是用占位文本冒充用量库。
-# 函数用途: 验证真实模型账本、索引及原锁侧车的退休链路。
+# LLM: 用真实公共writer写入runtime.db用量表，回收期按墓碑保留可恢复行，宽限期满后彻底清除且SQLite保持健康。
+# 函数用途: 验证真实模型账本与runtime.db在可恢复回收及宽限期后purge全链路的完整性。
 def test_real_usage_writer_ledger_and_sqlite_survive_retirement(tmp_path, entry_budget_clock):
     import sqlite3
 
@@ -665,13 +732,30 @@ def test_real_usage_writer_ledger_and_sqlite_survive_retirement(tmp_path, entry_
     usage = root / "model_usage"
     ledger = usage / f"{thread.thread_id}.jsonl"
     database = store.model_usage._index(thread.thread_id).path
-    assert not ledger.exists() and database.is_file()
+    assert (not usage.exists() or list(usage.iterdir()) == []) and not ledger.exists() and database.is_file()
     events_before, errors_before = store.model_usage.events_report(thread.thread_id)
     assert not errors_before and [item.event_id for item in events_before] == [event.event_id]
     report = service.apply(now=NOW)
     assert not report.scan_partial, report.scan_cursor
     moved = next(action for action in report.actions if action.record_id == thread.thread_id)
-    assert moved.status == "trashed" and not ledger.exists() and database.is_file()
+    assert moved.status == "trashed" and not kept_exists(thread_path)
+    assert not ledger.exists() and database.is_file()
+    tombstone = kept_json(moved.destination / "tombstone.json")
+    assert tombstone["usage_rows"]["state"] == "witnessed" and tombstone["usage_rows"]["count"] == 1
+    connection = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
+    try:
+        assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert connection.execute("SELECT count(*) FROM model_usage_events WHERE thread_id=?",
+                                  (thread.thread_id,)).fetchone() == (1,)
+    finally:
+        connection.close()
+    assert store.model_usage.events_report(thread.thread_id) == ([event], [])
+
+    later = service.apply(now=NOW + timedelta(days=31))
+    assert not later.scan_partial, later.scan_cursor
+    purge = next(action for action in later.actions if action.path == moved.destination)
+    assert purge.status == "deleted" and purge.removed_usage_rows == 1
+    assert not moved.destination.exists()
     connection = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
     try:
         assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
@@ -689,6 +773,7 @@ def test_linked_usage_keeps_the_whole_thread(tmp_path, kind):
     home, service = _runtime(tmp_path)
     thread, path = _thread(home)
     usage = path.parent.parent / "model_usage"
+    usage.parent.mkdir(parents=True, exist_ok=True)
     outside = tmp_path / "outside-usage"
     outside.mkdir()
     original = outside / f"{thread.thread_id}.jsonl"
@@ -1191,8 +1276,15 @@ def test_own_retirement_delta_does_not_hide_a_concurrent_new_reference(tmp_path,
 
 
 
+def _prepare_owner_pin_top_dirs(home) -> None:
+    """预建执行回收时必然落盘的顶层祖先空目录，使直接调用 snapshot._verify() 只聚焦线程叶自身的跨 pass/代次门。"""
+    (Path(home.owner_home_dir) / "conversations").mkdir(parents=True, exist_ok=True)
+    Path(home.owner_audit_dir).mkdir(parents=True, exist_ok=True)
+
+
 def test_cold_leaf_metadata_from_a_previous_pass_cannot_authorize_publication(tmp_path, monkeypatch):
     home, service = _runtime(tmp_path)
+    _prepare_owner_pin_top_dirs(home)
     _, leaf = _thread(home, "thread-active", days=0)
     _, gone = _thread(home, "thread-retired")
     plan, _ = _reach_discovery(service)
@@ -1202,7 +1294,12 @@ def test_cold_leaf_metadata_from_a_previous_pass_cannot_authorize_publication(tm
     # 单独验证只提供观测、不消费叶工作时的fallback；性能优化不可替代此跨pass关闭门。
     monkeypatch.setattr(snapshot, "_verify_directory_leaf", lambda path, member: None)
     before = snapshot._stamp(leaf)
-    parent_before = leaf.parent.stat() if leaf.parent.exists() else None
+    is_kept = kept_files.active_ref(leaf) is not None
+    parent_before = (
+        kept_files.listing(leaf.parent)
+        if is_kept
+        else (leaf.parent.stat() if leaf.parent.exists() else None)
+    )
     stream = snapshot._verify()
     try:
         for _ in range(128):
@@ -1215,7 +1312,9 @@ def test_cold_leaf_metadata_from_a_previous_pass_cannot_authorize_publication(tm
         payload = kept_json(leaf)
         payload["metadata"]["source_refs"] = ["evidence/new-reference"]
         put_kept(leaf, payload)
-        if parent_before is not None:
+        if is_kept:
+            assert kept_files.listing(leaf.parent) == parent_before
+        elif parent_before is not None:
             after = leaf.parent.stat()
             assert (after.st_ino, after.st_mtime_ns, after.st_ctime_ns) == (
                 parent_before.st_ino, parent_before.st_mtime_ns, parent_before.st_ctime_ns)
@@ -1228,9 +1327,9 @@ def test_cold_leaf_metadata_from_a_previous_pass_cannot_authorize_publication(tm
     assert _republished_pins(home).protects(Path(home.owner_home_dir) / "evidence/new-reference", [])
 
 
-
 def test_directory_leaf_generation_is_checked_before_yielding_its_budget_step(tmp_path, monkeypatch):
     home, service = _runtime(tmp_path)
+    _prepare_owner_pin_top_dirs(home)
     _, leaf = _thread(home, "thread-active", days=0)
     _, gone = _thread(home, "thread-retired")
     plan, _ = _reach_discovery(service)
