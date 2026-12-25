@@ -269,15 +269,21 @@ def test_each_domain_reads_only_its_own_legacy_sources_and_the_ledgers_before_be
     rpath.parent.mkdir(parents=True, exist_ok=True)
     rpath.write_bytes(legacy.storage.guidance_dedupe_path("original").read_bytes())
     seen = []
-    read = _ConversationOlderFiles.read
+    read, read_record = _ConversationOlderFiles.read, kept_files._read_what_was_seen
 
     def inspect(files, path):
-        # 账本先读好再拿写锁；一条一个文件的回执在写事务里一份一份读，不把几千份先攒进内存。
-        assert path == rpath or kept_files.open_transaction(kept_files.db_path_for_root(owner, "user")) is None
+        # 账本先读好再拿写锁。
+        assert kept_files.open_transaction(kept_files.db_path_for_root(owner, "user")) is None
         seen.append(path)
         return read(files, path)
 
+    def inspect_record(place, path, info):
+        # 一条一个文件的回执在写事务里一批一批读，不把几千份先攒进内存。
+        seen.append(path)
+        return read_record(place, path, info)
+
     monkeypatch.setattr(_ConversationOlderFiles, "read", inspect)
+    monkeypatch.setattr(kept_files, "_read_what_was_seen", inspect_record)
     with kept_files.writable_process_scope():
         try:
             store.guidance.ledger.pending_index().ensure_db_active()
