@@ -195,6 +195,24 @@ def test_exact_observation_ids_are_one_read_in_request_order(db, tmp_path, monke
                                                       observation_ids=["a", "missing", "z", "a"])] == ["a", "z"]
 
 
+def test_summary_coverage_matches_its_total(db, tmp_path):
+    reader, writer = db
+    space = "conversations/model_usage"
+    with writer:
+        writer.execute("INSERT INTO model_usage_events VALUES (?, 'sample', 0, 'one','',1,0,x'31')", (space,))
+        writer.execute("INSERT INTO model_usage_totals VALUES (?, 'sample','',0,?)",
+                       (space, usage_index._dump_state({"event_count": 1})))
+
+    def publish(conn):
+        conn.execute("INSERT INTO model_usage_events VALUES (?, 'sample', 1, 'two','',2,0,x'32')", (space,))
+        conn.execute("INSERT INTO model_usage_events VALUES (?, 'sample', 2, 'bad','',3,1,x'33')", (space,))
+        conn.execute("UPDATE model_usage_totals SET last_offset=1,state=? WHERE space=?",
+                     (usage_index._dump_state({"event_count": 2}), space))
+
+    interleave(reader, writer, "SELECT (SELECT byte_offset FROM model_usage_events", publish)
+    assert usage_index.read_thread_total(tmp_path, space, "sample") == {"event_count": 1}
+    with pytest.raises(usage_index.LegacyUsageConflict, match="malformed_hot_rows"):
+        usage_index.read_thread_total(tmp_path, space, "sample")
 
 
 @contextmanager

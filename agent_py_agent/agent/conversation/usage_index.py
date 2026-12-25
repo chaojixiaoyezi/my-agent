@@ -780,7 +780,7 @@ def _prepare_thread_totals(conn, space, thread_id):
 
 def read_thread_total(owner, space, thread_id):
     from .store_usage import _usage_summary_state
-    with kept_files._borrow_read_connection(owner, "user") as conn:
+    with kept_files._borrow_read_connection(owner, "user") as conn, one_read_snapshot(conn):
         _require_thread_source(conn, space, thread_id)
         if not table_exists(conn, "model_usage_totals"):
             return None  # Only the old reader's exact path can serve a read-only pre-upgrade database.
