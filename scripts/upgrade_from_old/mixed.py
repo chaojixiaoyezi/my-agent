@@ -210,5 +210,6 @@ if __name__ == "__main__":
             elif phase in ("normal", "crash"):
                 resume_clock(lab, "day2")
                 ending(lab, phase)
+                shutil.copy2(lab.clock, root / (phase + ".clock"))
             else:
                 raise ValueError(phase)

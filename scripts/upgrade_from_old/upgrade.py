@@ -4,7 +4,6 @@ import hashlib
 import json
 import shutil
 import signal
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -40,10 +39,7 @@ def clone(root, snapshot, prior):
     data = root / "data"
     if data.exists():
         data.rename(prior)
-    if sys.platform == "darwin":
-        subprocess.run(["/bin/cp", "-cpR", root / snapshot, data], check=True)
-    else:
-        shutil.copytree(root / snapshot, data, symlinks=True)
+    shutil.copytree(root / snapshot, data, symlinks=True)
 
 
 def progress(home):
@@ -106,6 +102,34 @@ def readback(lab, q):
     return saved
 
 
+def aged_locations(lab):
+    from agent_py_agent.agent.gateway_parts.owner_retention import lookup_sealed_receipt
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.agent.gateway_parts.recovery import _terminal_projection_current_marker
+
+    paths = gateway_paths_from_root(lab.home / "owners/local/main/workspace/runtime/services/gateway")
+    names = [rid + ".json" for rid in json.loads((lab.root / "aged.json").read_bytes())]
+    versions = kept_files.row_versions(paths.root, "gateway_request_terminal", names)
+    result = {}
+    for name in names:
+        canonical = paths.terminal / name
+        ledger = {}
+        for folder in ("requests/terminal", "requests/done", "responses", "projection_state/terminal_complete"):
+            path = paths.root / folder / name
+            sealed = lookup_sealed_receipt(paths, folder + "/" + name)
+            ledger[folder] = {
+                "file": path.is_file(),
+                "row": kept_files.active_ref(path) is not None and kept_files.exists(path),
+                "archive": sealed is not None,
+            }
+        result[name] = {
+            "version": versions.get(name),
+            "current": _terminal_projection_current_marker(paths, canonical) is not None,
+            "locations": ledger,
+        }
+    return result
+
+
 def exercise(lab, snapshot, label):
     old = json.loads((lab.root / (snapshot + "-old.json")).read_bytes())
     save(lab.root / (label + "-imports.json"), old_files(lab.home))
@@ -127,6 +151,8 @@ def exercise(lab, snapshot, label):
                     stage["due_error"] = str(exc)
                     print("到期未全结算", str(exc), flush=True)
             stage["http"] = readback(lab, q)
+            if step != "restart":
+                save(lab.root / (point + "-status.json"), {who: lab.control(who, "/status") for who in PEOPLE})
             stage["exit"] = lab.stop(kill=step == "restart")
             if step == "restart":
                 assert stage["exit"] == -signal.SIGKILL
@@ -137,6 +163,7 @@ def exercise(lab, snapshot, label):
             save(lab.root / (label + "-stages.json"), stages)
             if step != "restart":
                 stage["adoption"] = adoption(lab.home)
+                stage["aged"] = aged_locations(lab)
                 save(lab.root / (label + "-stages.json"), stages)
                 collect(lab.root, point)
             # 强杀之后不先用离线读者打开数据库，跨进程恢复由下一次网关启动承担。
@@ -155,4 +182,9 @@ if __name__ == "__main__":
     assert layout in {"installed", "source"}
     clone(root, snapshot, root / ("before-" + label))
     python = install(root) if layout == "installed" else sys.executable
-    exercise(Lab(root, int(port), python=python), snapshot, label)
+    lab = Lab(root, int(port), python=python)
+    if (root / (snapshot + ".clock")).is_file():
+        from mixed import resume_clock
+
+        resume_clock(lab, snapshot)
+    exercise(lab, snapshot, label)
