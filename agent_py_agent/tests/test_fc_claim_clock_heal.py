@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -21,8 +21,9 @@ from agent_py_agent.agent.conversation import (
 )
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
-from agent_py_agent.agent.io import sqlite_pool, sqlite_scope
+from agent_py_agent.agent.io import sqlite_pool, sqlite_recovery, sqlite_scope
 from agent_py_agent.agent.io.sqlite_scope import sqlite_owner_lane
+from agent_py_agent.agent.runtime_db.recovery_guard import RuntimeDatabaseDeferred, RuntimeDatabaseRecoveryRequired
 from agent_py_agent.agent.scheduler.dispatch import SchedulerTickPage
 from agent_py_agent.agent.scheduler.due_index import SchedulerClaimClock, SchedulerDueIndexError
 from agent_py_agent.agent.scheduler.repository import SchedulerRunFinish
@@ -30,6 +31,7 @@ from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space import storage_activation as activation
 from agent_py_agent.agent.user_space import storage_control as control
+from agent_py_agent.agent.user_space.owner_quota import OwnerQuotaAdmission
 from agent_py_agent.tests.support.sqlite_cache import (
     isolated_sqlite_cache as isolated_sqlite_cache,
 )
@@ -455,3 +457,67 @@ def test_rebuilding_storage_index_preserves_readable_pending_handoff(tmp_path, d
         assert control.read(db, "handoff") == receipt
         assert db.execute("PRAGMA page_size").fetchone() == size
     _check_kept(path, "index", before, caplog, "STORAGE_CONTROL_DAMAGED")
+
+
+# 函数用途: 健康写沿用现有的文件检查和一次开库，不进恢复、不额外落盘。
+@pytest.mark.parametrize(("kind", "checks"), [("clock", 1), ("control", 5)])
+def test_healthy_write_keeps_file_checks_and_one_open(tmp_path, kind, checks):
+    path = _seed(tmp_path, kind)
+    files = set(path.parent.iterdir())
+    with (patch.object(Path, "lstat", autospec=True, side_effect=Path.lstat) as stats,
+          patch.object(sqlite_pool._ConnectionTicket, "opened", autospec=True,
+                       side_effect=sqlite_pool._ConnectionTicket.opened) as opened,
+          patch.object(sqlite_recovery, "recover_sqlite_database", autospec=True) as recovery):
+        _write(tmp_path, kind, "healthy")
+    assert sum(call.args[0] == path for call in stats.call_args_list) == checks
+    assert opened.call_count == 1 and not recovery.called
+    assert set(path.parent.iterdir()) == files
+
+
+# 函数用途: 坏库留在旁边仍占空间，换库后不能拿它的大小抵消新库的配额。
+def test_reseed_checks_quota_even_when_damaged_file_was_large(monitor):
+    repo = monitor.repo
+    key, claim = _running(repo)
+    path = repo._claim_clock.path
+    _break(path, "header", "claim_clock_due")
+    with patch.object(OwnerQuotaAdmission, "check", autospec=True, side_effect=OwnerQuotaAdmission.check) as check:
+        assert repo.heartbeat_run(key, claim, lease_seconds=120, now=1011)
+    assert any(change.path == path and change.final_size == path.stat().st_size
+               for call in check.call_args_list for change in call.args[1])
+
+
+# 函数用途: 复用同一纳秒的名字也不许覆盖先前保全的坏件。
+@pytest.mark.parametrize("kind", ["clock", "control"])
+def test_kept_name_collision_cannot_replace_earlier_evidence(tmp_path, kind, monkeypatch):
+    path = _seed(tmp_path, kind)
+    before = _break(path, "header", "claim_clock_due" if kind == "clock" else "sqlite_autoindex_control_1")
+    stamp = time.time_ns()
+    kept = path.with_name(f"{path.name}.damaged-{stamp}")
+    kept.write_bytes(b"earlier")
+    monkeypatch.setattr(sqlite_recovery, "time", SimpleNamespace(time_ns=lambda: stamp))
+    with pytest.raises(RuntimeDatabaseDeferred):
+        _write(tmp_path, kind, "later")
+    assert kept.read_bytes() == b"earlier" and path.read_bytes() == before
+
+
+# 函数用途: 真实写锁与代次门转述的损坏码都不能触发换库。
+@pytest.mark.parametrize("kind", ["clock", "control"])
+def test_busy_writer_and_deferred_recovery_do_not_replace_file(tmp_path, kind, monkeypatch):
+    path = _seed(tmp_path, kind)
+    before = path.stat().st_ino, path.read_bytes()
+    with closing(sqlite_pool.open_budgeted_sqlite(path)) as writer:
+        writer.execute("BEGIN EXCLUSIVE")
+        with pytest.raises(sqlite3.OperationalError) as caught:
+            if kind == "clock":
+                with SchedulerClaimClock(path).write_scope(timeout=0):
+                    pytest.fail("写锁不应放行")
+            else:
+                activation.Activation(tmp_path).notify(OWNERS[0])
+        assert caught.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+    deferred = RuntimeDatabaseRecoveryRequired("generation_changed")
+    monkeypatch.setattr(sqlite_pool, "open_budgeted_sqlite", Mock(side_effect=deferred))
+    with pytest.raises(RuntimeDatabaseRecoveryRequired) as failure:
+        _write(tmp_path, kind, "blocked")
+    assert failure.value is deferred
+    assert (path.stat().st_ino, path.read_bytes()) == before
+    assert not list(path.parent.glob(path.name + ".damaged-*"))
