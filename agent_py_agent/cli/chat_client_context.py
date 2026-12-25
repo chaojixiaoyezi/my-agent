@@ -706,6 +706,11 @@ def _active_turn_input_result(
     if disposition == "active_turn_input" and delivery_status == "unknown":
         # 服务端回执已收成 terminal_unknown：目标回合结束、确认无从证明，之后不会再变，客户端据此停止对账。
         terminal = str(body.get("input_state") or "").strip() == "terminal_unknown"
+        if terminal and request_id and body.get("target_turn_id") == "":
+            # 没有并进别的回合：这句话自己就是一轮，而且已经答完。按排队的认，界面凭请求号去取原来的回答。
+            return ActiveTurnInputResult(
+                ActiveTurnInputDelivery.QUEUED, request_id=request_id, disposition=disposition,
+            )
         return ActiveTurnInputResult(
             ActiveTurnInputDelivery.UNCONFIRMED if terminal else ActiveTurnInputDelivery.UNKNOWN,
             request_id=request_id,

@@ -767,14 +767,21 @@ def test_input_status_terminal_unknown_is_a_final_unconfirmed_result(monkeypatch
         SimpleNamespace(),
     )
     base = {"request_id": "gwreq-msg-1", "disposition": "active_turn_input", "delivery_status": "unknown"}
-    payloads.extend([{**base, "input_state": "terminal_unknown"}, {**base, "input_state": "active_pending"}])
+    payloads.extend([{**base, "input_state": "terminal_unknown"}, {**base, "input_state": "active_pending"},
+                     {**base, "input_state": "terminal_unknown", "target_turn_id": "turn-of-somebody"},
+                     {**base, "input_state": "terminal_unknown", "target_turn_id": ""}])
 
     final = client.request_active_turn_input_status("gwreq-msg-1")
     pending = client.request_active_turn_input_status("gwreq-msg-1")
+    merged = client.request_active_turn_input_status("gwreq-msg-1")
+    own_turn = client.request_active_turn_input_status("gwreq-msg-1")
 
     # 服务端回执已终态未知：不是拒绝（不重发），但不会再变，客户端停止对账；仍在途的继续按未知对账。
     assert (final.delivery, final.request_id) == (ActiveTurnInputDelivery.UNCONFIRMED, "gwreq-msg-1")
     assert pending.delivery is ActiveTurnInputDelivery.UNKNOWN
+    assert merged.delivery is ActiveTurnInputDelivery.UNCONFIRMED
+    # 第一次的回答在网络上丢了，这句话却已经自己成了一轮并答完：要去取回答，不能说“没有确认”。
+    assert (own_turn.delivery, own_turn.request_id) == (ActiveTurnInputDelivery.QUEUED, "gwreq-msg-1")
 
 
 # LLM: G2b 拒绝路径：401/403 是确定性鉴权拒绝。客户端必须按 REJECTED 收口（带结构化原因码），
