@@ -112,9 +112,12 @@ WORKSPACE_STORE_FILES = frozenset({
     "subagent_orphan_supervision.lock",
     ".DS_Store",
 })
+# 索引自己的三种日志文件。主库不在、日志还在，是删到一半或被人动过的样子，不能说成“从来没有过子代理”。
+_RUN_INDEX_SIDECARS = frozenset({".run-index.sqlite3-wal", ".run-index.sqlite3-shm", ".run-index.sqlite3-journal"})
 
 
 def directory_state(directory: Path, allowed_files: frozenset[str]) -> str:
+    seen = set()
     try:
         with os.scandir(directory) as entries:
             for entry in entries:
@@ -122,11 +125,12 @@ def directory_state(directory: Path, allowed_files: frozenset[str]) -> str:
                     return "non_empty"
                 if entry.name not in allowed_files:
                     return "non_empty"
+                seen.add(entry.name)
     except FileNotFoundError:
         return "absent"
     except OSError:
         return "unavailable"
-    return "empty"
+    return "index_remains" if seen & _RUN_INDEX_SIDECARS and ".run-index.sqlite3" not in seen else "empty"
 
 
 def holds_no_runs(workspace: Path) -> bool:

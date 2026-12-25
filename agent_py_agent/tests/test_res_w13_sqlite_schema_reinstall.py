@@ -463,11 +463,18 @@ def test_projection_reinstall_precedes_first_read_transaction(tmp_path, monkeypa
     else:
         _family(path)
     if kind == 'subagent_run_index':
-        with pytest.raises(SubagentRunIndexUnavailable, match='FileNotFoundError'):
-            read()
-        assert not path.exists()
-        if not abort_first:
-            index.prepare_inventory()
+        if survivors:
+            with pytest.raises(SubagentRunIndexUnavailable, match='FileNotFoundError'):
+                read()
+            assert not path.exists()
+            if not abort_first:
+                index.prepare_inventory()
+        else:
+            # 无运行目录且索引整族已清时，读口按空索引直接应答，不为了读一眼而在盘上建库。
+            assert read() == expected
+            assert not path.exists()
+            if not abort_first:
+                index.prepare_inventory()
     if abort_first:
         with pytest.raises(RuntimeError, match='injected business failure'):
             with index.connect() as db:
