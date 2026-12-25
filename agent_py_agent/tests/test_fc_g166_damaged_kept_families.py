@@ -141,12 +141,14 @@ def _run_family_damage_check(
         _write_legacy(bad_path, bad_bytes_before)
         blocked[0] = True
 
-        def guarded_read_bytes(self: Path) -> bytes:
-            if blocked[0] and self == bad_path:
-                raise PermissionError(errno.EACCES, "Permission denied", str(self))
-            return real_read_bytes(self)
+        real_open = os.open
 
-        monkeypatch.setattr(Path, "read_bytes", guarded_read_bytes)
+        def guarded_open(path, *args, **options):
+            if blocked[0] and isinstance(path, (str, Path)) and Path(path) == bad_path:
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            return real_open(path, *args, **options)
+
+        monkeypatch.setattr(os, "open", guarded_open)
     else:
         raise AssertionError(f"unexpected damage_kind: {damage_kind}")
 

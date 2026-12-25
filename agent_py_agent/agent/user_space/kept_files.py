@@ -2683,11 +2683,46 @@ class _OlderRemover:
 
     def _work(self) -> None:
         for job in iter(self._jobs.get, None):
-            with _held_when_bad("older-files-away"):
+            with _held_when_bad("older-files-away"), _stays_when_stuck("older-files-away"):
                 job()
 
 
 _OLDER_REMOVER = _OlderRemover()
+
+
+# LLM: 原件不在本来就是要的结果；删不掉多半是只读盘、坏盘。抛出去会让后面排着的收尾（叫醒别人、收走别的原件）都不做。
+# 函数用途: 收走一份原件；收不走只记一条日志，那份多余的副本留着，下次启动再收。
+@contextmanager
+def _stays_when_stuck(what: object) -> Iterator[None]:
+    try:
+        yield
+    except OSError as exc:  # keep: 内容已经提交在库里，留下的只是多余的副本；日志写明是哪一份、为什么
+        _LOGGER.error("OLDER_SOURCE_HELD source=%s reason=%s: %.300s", what, type(exc).__name__, exc)
+
+
+# 函数用途: 这条写连接上排着的“提交以后才做的事”；保存点撤掉时，排在保存点以后的要一起撤。
+def _awaiting_commit(conn: sqlite3.Connection | RuntimeWriteFence) -> list[Callable[[], None]]:
+    for db_key, opened in _LOCAL.conns.items():
+        if opened is conn:
+            return _LOCAL.after_commits[db_key]
+    return conn.after_commits if isinstance(conn, RuntimeWriteFence) else []
+
+
+# LLM: 看的时候是普通文件，读的时候可能已经被换成链接或另一份文件；换上来的不是他的旧内容，不能接进他的库。
+# 函数用途: 读刚才看过的那一份旧文件；中途被换掉就报错，由外面把这一份留在原处。
+def _read_what_was_seen(path: Path, seen: os.stat_result) -> bytes:
+    flags = os.O_RDONLY | os.__dict__.get("O_NOFOLLOW", 0) | os.__dict__.get("O_CLOEXEC", 0) | os.__dict__.get("O_BINARY", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise NoFollowPathError(f"older file was replaced by a link while it was being read: {path}") from exc
+        raise
+    with open(descriptor, "rb", buffering=0) as opened:
+        now = os.fstat(descriptor)
+        if (now.st_dev, now.st_ino) != (seen.st_dev, seen.st_ino):
+            raise NoFollowPathError(f"older file was replaced while it was being read: {path}")
+        return opened.read()
 
 
 class OlderFiles:
@@ -2711,14 +2746,17 @@ class OlderFiles:
         """单独接一份旧来源。它的内容坏了只影响它自己：撤掉它刚写进库的行，原件不动，记一条日志，然后接着往下走。"""
         outer, self._undo = self._undo, []
         afterwards, sources = len(self._afterwards), len(self._sources)
+        waiting = [] if conn is None else _awaiting_commit(conn)
+        waited = len(waiting)
         if conn is not None:
             conn.execute("SAVEPOINT older_source")
         try:
             yield
-        except OLDER_CONTENT_ERRORS as exc:
+        except OLDER_CONTENT_ERRORS as exc:  # keep: 一份坏的旧来源只影响它自己；它写的行、它排下的收尾一起撤，原件不动
             hold_older(what, exc)
             if conn is not None:
                 conn.execute("ROLLBACK TO older_source")
+                del waiting[waited:]  # 顺带接进来的别的旧文件也撤了，收走它们原件的那一步不能留下
             for stamps, path, before in reversed(self._undo):
                 if before is None:
                     del stamps[path]
@@ -2750,7 +2788,7 @@ class OlderFiles:
             info = path.lstat()
             if not stat_is_regular(info):
                 return None
-            body = path.read_bytes()
+            body = _read_what_was_seen(path, info)
         except FileNotFoundError:  # absent: 旧文件在读之前已经被别处删掉，没有内容可接
             return None
         self._keep(self._files, path, _stamp_of(info))
@@ -2833,8 +2871,8 @@ class OlderFiles:
                 + sum(source.file_count() for source in self._sources))
 
     # LLM: 网关的类在开门以前收完，那时还没有人在等，别的收拾散文件的后台也还没开始；个人的类是有人等着用的时候才接手。
-    # 函数用途: 接进来的内容提交以后收走原件。一个人的原件很多时交给后台，这一类当场就算接完；没能全部收走的，下次再看。
-    def go_away(self, root: Path, scope: KeptScope, name: str, landed: bool, key: str) -> None:
+    # 函数用途: 接进来的内容提交以后收走原件，返回当场收走几份。一个人的原件很多时交给后台，这一类当场就算接完；没能全部收走的，下次再看。
+    def go_away(self, root: Path, scope: KeptScope, name: str, landed: bool, key: str) -> int:
         def work() -> None:
             if not self.retire_from(root, scope, name, landed):
                 _CHECKED_LEGACY_FAMILIES.discard(key)
@@ -2842,8 +2880,9 @@ class OlderFiles:
         _CHECKED_LEGACY_FAMILIES.add(key)
         if scope == "gateway" or self.file_count() <= _OLDER_REMOVED_AT_ONCE_COUNT:
             work()
-        else:
-            _OLDER_REMOVER.later(work)
+            return self.removed
+        _OLDER_REMOVER.later(work)
+        return 0
 
     def retire(self) -> bool:
         settled = True
@@ -2854,17 +2893,17 @@ class OlderFiles:
             if current is not None and current != stamp:
                 settled = False
                 continue
-            with _held_when_bad(path):
+            with _stays_when_stuck(path):
                 self.removed += _unlink_legacy_file_and_lock(path)
         for path, stamps in self._databases.items():
-            if stamps[0] is not None and _database_stamp(path) not in (stamps, (None, None, None)):
+            if _database_stamp(path) not in (stamps, (None, None, None)):  # 登记时没有、后来才出现的也不是这一份
                 settled = False
                 continue
-            with _held_when_bad(path):
+            with _stays_when_stuck(path):
                 for suffix in ("", "-wal", "-shm", "-journal", ".lock", ".generation.lock", ".recovery-intent.json"):
                     Path(f"{path}{suffix}").unlink(missing_ok=True)
         for action, _ in self._afterwards:
-            with _held_when_bad("afterwards"):
+            with _held_when_bad("afterwards"), _stays_when_stuck("afterwards"):
                 action()
         return settled
 
@@ -3138,8 +3177,7 @@ def switch_family(
                         _crash_hook("after_marker")
                     if _crash_hook is not None:
                         _crash_hook("before_unlink")
-                    older.go_away(root, family.scope, family.name, landed, fam_key)
-                    removed_box[0] = older.removed
+                    removed_box[0] = older.go_away(root, family.scope, family.name, landed, fam_key)
                 after_commit(root, _LegacyLook(fam_key, _finish_switch), scope=family.scope)
     except (sqlite3.OperationalError, OSError) as exc:
         _raise_clear_switch_error(family, exc)

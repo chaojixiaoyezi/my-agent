@@ -696,7 +696,9 @@ def _adopt_older_dedupe(owner_root: Path, conn: sqlite3.Connection, _first: bool
         for transcript_key, snap, seen in chain.from_iterable(piles):
             older.also(seen)
             if snap is not None:
-                _import_older_dedupe(conn, transcript_key, snap)
+                # 一份聊天的旧索引里有认不得的值，只丢这一份，用到时从聊天原文重建；别的聊天照常接。
+                with older.one_source(transcript_key, conn):
+                    _import_older_dedupe(conn, transcript_key, snap)
 
 
 def ensure_owner_message_dedupe(owner_root: Path, *, for_write: bool = True) -> bool:
