@@ -23,9 +23,11 @@ from .execution_policy import (
     owner_managed_monitor,
     scheduled_execution_metadata,
 )
+from .monitor_attention import reports_to_chat
 
 if TYPE_CHECKING:
     from ..conversation.models import ConversationThread
+    from .origin_recovery import ReopenedOrigin
 
 
 class ScheduledModelDeferred(InterruptedError):
@@ -1141,6 +1143,7 @@ class _ExecutionDraft:
     origin: ConversationThread | None
     context: dict
     marker: dict | None = None
+    reopened: ReopenedOrigin | None = None
 
 
 # LLM: 来源按原creator冻结；缺源只沿认证目标固定同一actor，旧work仍须双引用且queued未claim，owner/topic门不放宽。
@@ -1167,6 +1170,10 @@ def prepare_execution(service, run: dict, *, now: float, admitted_job=None, page
     # 昂贵的来源解析可以独占一片。续点只保留输入，原事务仍须核对排队记录、定义和事件代次。
     draft = page.after.preparation if page is not None else None
     original = service.conversation_store.threads.load(run['origin_thread_id']) if draft is None else draft.origin
+    if draft is None and original is None and reports_to_chat(run):
+        from .origin_recovery import reopened_draft
+
+        draft = reopened_draft(service, run, execution, admitted_job)
     if draft is None and original is None:
         identifier, marker = resolve_scheduler_execution_thread(service.conversation_store, run,
             owner_fields={'owner_id': service.repository.owner['id'],
@@ -1179,7 +1186,12 @@ def prepare_execution(service, run: dict, *, now: float, admitted_job=None, page
             for row in repository_delivery_targets(service.repository)}
         draft = _ExecutionDraft(None, context, marker)
     elif draft is None:
-        draft = _origin_draft(service, run, original, execution, admitted_job)
+        try:
+            draft = _origin_draft(service, run, original, execution, admitted_job)
+        except KeyError:
+            from .origin_recovery import reopened_draft
+
+            draft = reopened_draft(service, run, execution, admitted_job)
     if page is not None:
         page.after.preparation = draft
         if page.expired():
@@ -1188,10 +1200,13 @@ def prepare_execution(service, run: dict, *, now: float, admitted_job=None, page
     origin, context, marker = draft.origin, draft.context, draft.marker
     if origin is None:
         return service.repository.prepare_thread_fallback(run['run_id'], context, marker, **queued_guard)
-    migration = context.get('origin_migration')
-    run = service.repository.prepare_run_context(
-        str(run["run_id"]), context, origin_migration=migration, **queued_guard,
-    )
+    if draft.reopened is not None:
+        run = draft.reopened.publish(service.repository, run, context)
+    else:
+        migration = context.get('origin_migration')
+        run = service.repository.prepare_run_context(
+            str(run["run_id"]), context, origin_migration=migration, **queued_guard,
+        )
     if run is None or execution["mode"] != "isolated":
         return run
     identity = {"thread_kind": "scheduled", "scheduler_run_id": run["run_id"],
