@@ -4888,6 +4888,25 @@ def _request_still_in_gateway(owner_home: Path, attempt) -> bool:
     return any(gateway_record_exists(requests / place / f"{request_id}.json") for place in ("processing", "pending", "processing"))
 
 
+# 被外面打断的一轮在收尾事件里写的原因：普通停机写异常名，更新交接写停放。孤儿回收和明确取消写的是别的原因。
+_CUT_OFF_REASONS = frozenset({"InterruptedError", "gateway_restart_park"})
+
+
+# LLM: 普通停机把正在跑的后台轮（例如汇总子代理的结果）记成 cancelled，叫它起来的唤醒仍在待办，重启后由它自己接着做；
+#   旧版本停机留下的同样认，第一次升级就有用。只认当前代次自己的收尾事件；用户停止会先收掉任务链接或留下停止栅栏，
+#   孤儿回收写的是别的原因，都按原规则收口。唤醒结案以后不再拦，任务照原规则收成取消。只读。
+# 函数用途: 判断被停机打断的这次后台执行，叫它起来的唤醒是否还在排队。
+def _cut_off_turn_has_wake(store, repo: RuntimeRepository, task_id: str, thread_id: str, run) -> bool:
+    attempt_id = run["current_attempt_id"]
+    stop = repo.runner_attempt_stop_status(run["run_id"], attempt_id)
+    if stop is None or stop["stop_requested"]:
+        return False
+    ended = repo.events_for_agent_run(run["agent_run_id"], event_type="agent_run.completed", limit=1)
+    if not ended or ended[0]["attempt_id"] != attempt_id or ended[0]["payload"].get("runtime_reason") not in _CUT_OFF_REASONS:
+        return False
+    return any(signal.root_task_id == task_id for signal in store.wakes.pending(limit=0, thread_id=thread_id))
+
+
 # LLM: 扫描快照不是写权限；与执行器换代共用 task transition 锁，重新核对当前 attempt 与 Goal。
 # 函数用途: 防止旧取消记录盖掉已续接的执行，或把有持续目标的一轮中断升级成整项任务取消。
 def _project_task_ledger_terminal(
@@ -4919,6 +4938,8 @@ def _project_task_ledger_terminal(
             return True  # 重启收回了执行权的定时轮次还在调度账里：由调度重新领取并收口，不能当成取消。
         if _request_still_in_gateway(owner_home, repo.get_attempt(current["current_attempt_id"])):
             return True  # 重启打断的请求正排队等着续跑：由它自己接着做并收口，不能当成取消。
+        if _cut_off_turn_has_wake(store, repo, task_id, link.thread_id, current):
+            return True  # 停机打断的后台轮，叫它起来的唤醒还在排队：由它自己接着做并收口，不能当成取消。
         try:
             goal = (
                 store.goals.load(link.thread_id, task_id=task_id)

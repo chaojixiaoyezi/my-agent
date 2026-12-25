@@ -203,9 +203,13 @@ def test_ordinary_stop_refuses_new_delivery_and_releases_original_claim(backgrou
         finally:
             release_model.set()
         assert job.result(timeout=3) == []
-    assert store.claims.load(background.thread)["status"] == "cancelled"
+    claim = store.claims.load(background.thread)
+    assert (claim["status"], claim["last_runtime_facts"]["admission"]) == ("cancelled", WAKE_ADMISSION_HOST_RESTART_PARK)
     assert store.wakes.pending_one(background.wake) is not None
     assert not background.channels.adapter("feishu").sent_messages
+    background.control = BackgroundShutdown()  # 接班进程：停机不是这条来源自己失败，不罚等，马上接着做
+    assert len(_slice_tick(background)) == 1
+    assert len(background.channels.adapter("feishu").sent_messages) == 1
 
 
 @pytest.mark.parametrize("late", ["result", "error"])

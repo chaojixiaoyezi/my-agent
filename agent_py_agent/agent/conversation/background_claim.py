@@ -550,7 +550,9 @@ class _SliceEnd:
 #   异常结束的尝试由调用方（唤醒车道的记账）拿异常自己记。claim 是 (claim_id, claim_scope_id)。副作用：写 claim 账、策略失败账。
 # 函数用途: 一片后台工作结束时写认领结果、结原输入并按旧顺序记策略与通知。
 def _cancel_slice(dependencies, kwargs, claim):
-    admission = WAKE_ADMISSION_HOST_RESTART_PARK if current_slice_restart_parked() else ""
+    # 停机打断和更新交接都不是这条来源自己失败：不罚等，重启后原唤醒马上接着做。
+    parked = current_slice_restart_parked() or current_slice_stopping()
+    admission = WAKE_ADMISSION_HOST_RESTART_PARK if parked else ""
     end = _SliceEnd("cancelled", WAKE_CLAIM_CANCELLED, admission=admission)
     _finish_slice(dependencies, kwargs, claim, end, release_only=True)
 

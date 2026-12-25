@@ -187,6 +187,39 @@ def test_cancelled_turn_is_not_cancelled_active_goal(stale_owner):
     assert not store.wakes.pending()  # 扫描不得自己创建续跑授权。
 
 
+@pytest.mark.parametrize("reason", ["InterruptedError", "gateway_restart_park", "attached_without_renewal"])
+@pytest.mark.parametrize("fenced", [False, True])
+def test_turn_cut_off_by_a_stop_is_left_to_its_waiting_wake(stale_owner, reason, fenced):
+    """停机打断的后台轮（例如汇总子代理结果）由仍在排队的唤醒接着做；用户停掉的、孤儿回收的照旧收成取消。"""
+    from agent_py_agent.agent.conversation.store import ConversationStore
+    from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+
+    repo, task_id = stale_owner["repo"], stale_owner["task_id"]
+    store = ConversationStore(stale_owner["link_path"].parent.parent)
+    thread_id = store.threads.get_or_create(
+        {"canonical_user_id": "test", "channel": "chat", "channel_conversation_id": "report"}).thread_id
+    write_json_file_atomic(stale_owner["link_path"], {**_read_json(stale_owner["link_path"]), "thread_id": thread_id})
+    run = repo.main_agent_run_for_task(task_id)
+    turn = repo.create_attempt(run["agent_run_id"], invocation_source="background_main_agent")
+    repo.settle_agent_run(agent_run_id=run["agent_run_id"], status="cancelled", attempt_id=turn["attempt_id"],
+                          payload={"status": "cancelled", "runtime_status": "cancelled", "runtime_reason": reason})
+    if fenced:
+        with repo.transaction() as conn:
+            conn.execute("INSERT INTO thread_stop_fences(attempt_id, thread_id, stop_id) VALUES (?, ?, 'stop-1')",
+                         (turn["attempt_id"], thread_id))
+    other = store.wakes.raise_signal({"thread_id": thread_id, "root_task_id": "another-task", "reason": "progress"})
+    wake = store.wakes.raise_signal({"thread_id": thread_id, "root_task_id": task_id, "reason": "subagent_runner_finished"})
+
+    waits = reason != "attached_without_renewal" and not fenced
+    assert task_id not in unfinished_task_ids(stale_owner["home"])
+    assert store.tasks.load(task_id).status == ("active" if waits else "cancelled")
+    if waits:
+        store.wakes.mark_handled(wake.wake_signal_id)
+        unfinished_task_ids(stale_owner["home"])
+        assert store.tasks.load(task_id).status == "cancelled", "唤醒结案以后没有人再做它，照旧收口"
+    assert store.wakes.pending_one(other.wake_signal_id) is not None
+
+
 def test_non_terminal_run_keeps_driving(tmp_path):
     """run 非终态（created）→ 不投影账本，任务照旧返回驱动（保护既有行为）。"""
     home = tmp_path / "home"
