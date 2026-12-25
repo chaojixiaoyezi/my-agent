@@ -39,6 +39,7 @@ from ..local_storage.owner_read_index import OwnerReadUnavailable
 from ..workflows.models import redact_bearer_values as redact_sensitive_value
 from .task_call_retention import (
     SEGMENT_BYTES,
+    TaskMetadataWaiting,
     _check_segment_options,
     _pack_db,
     _skipped_task,
@@ -363,7 +364,11 @@ class TaskCallInspector:
     def get_task_call_page(self, task_id: str, *, limit: int = 20, cursor: str = '') -> dict:
         """只读一个任务及有限轮次，不自动关联全量工具历史。"""
         take_before_reading(self._home)
-        row = self._read(task_id)
+        try:
+            row = read_task_metadata(self._home, task_id, owner_id=self._owner_id, report_waiting=True)
+        except TaskMetadataWaiting:
+            return dict(task=None, rows=[], rounds=[], next_cursor=None, total_count=None,
+                        coverage=dict(status='partial', reason='rounds_still_waiting'))
         if row is None:
             return dict(task=None, rows=[], rounds=[], next_cursor=None, total_count=None,
                         coverage=dict(status='unavailable', reason='task_metadata_missing'))
