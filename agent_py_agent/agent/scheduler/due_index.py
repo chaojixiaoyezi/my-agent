@@ -1010,15 +1010,15 @@ class SchedulerClaimClock:
             yield conn
 
     # 函数用途: 索引坏页可能到写入才发现。只在换库后按主账播种，不重做主账提交。
-    def write_projection(self, apply, old_size, *, timeout=None):
+    def write_projection(self, apply, *, timeout=None):
         options = {} if timeout is None else {"timeout": timeout}
         try:
             with self.write_scope(**options) as conn:
-                return apply(conn, old_size)
+                return apply(conn)
         except DamagedProjection as damage:
             self._rebuild(damage)
         with self.write_scope(**options) as conn:
-            return apply(conn, self.path.stat().st_size)
+            return apply(conn)
 
     @staticmethod
     def logical_bytes(conn: sqlite3.Connection) -> int:
