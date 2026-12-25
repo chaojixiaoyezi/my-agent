@@ -154,6 +154,45 @@ def test_window_plan_does_not_bless_a_pending_generation(db, tmp_path):
         usage_index.build_window_plan_from_db(tmp_path, space, since=0, until=1)
 
 
+@pytest.mark.parametrize("mode", ["handled", "pending"])
+def test_exact_observation_ids_are_one_read_in_request_order(db, tmp_path, monkeypatch, mode):
+    reader, writer = db
+    idx = observation_index.ObservationIndex(SimpleNamespace(root=tmp_path))
+    monkeypatch.setattr(idx, "ensure_obs_db_active", lambda: (tmp_path, "conv"))
+    monkeypatch.setattr(observation_index, "query_conv_turn_flags",
+                        lambda owner, scope, storage: SimpleNamespace(has_unhandled_observations=True))
+    with writer:
+        for key in ("a", "z"):
+            event = ObservationEvent(key, "thread", "record", key, observed_at=1)
+            writer.execute("INSERT INTO conversation_observations(conv_scope,observation_id,thread_id,needs_main,"
+                           "observed_at,event_json) VALUES ('conv',?,'thread',1,1,?)", (key, json.dumps(event.to_dict())))
+    calls = []
+    table = "conversation_observation_acks" if mode == "handled" else "conversation_observations"
+
+    def acknowledge_after_first(sql, args):
+        if table not in sql:
+            return
+        calls.append(sql)
+        if len(calls) == 2:
+            with writer:
+                writer.executemany("INSERT INTO conversation_observation_acks VALUES ('conv', ?, 2)", [("a",), ("z",)])
+                writer.execute("UPDATE conversation_observations SET handled_at=2 WHERE conv_scope='conv'")
+
+    reader.before = acknowledge_after_first
+    ids = ["z", "a", "z"]
+    if mode == "handled":
+        assert idx.handled(ids) == {}
+    else:
+        assert [e.observation_id for e in idx.pending(3, thread_id="thread", observation_ids=ids)] == ["z", "a"]
+    assert len(calls) == 1
+    reader.before = None
+    if mode == "handled":
+        with writer:
+            writer.executemany("INSERT INTO conversation_observation_acks VALUES ('conv', ?, 2)", [("a",), ("z",)])
+        assert list(idx.handled(["z", "missing", "a", "z", ""]).items()) == [("z", 2.0), ("a", 2.0)]
+    else:
+        assert [e.observation_id for e in idx.pending(4, thread_id="thread",
+                                                      observation_ids=["a", "missing", "z", "a"])] == ["a", "z"]
 
 
 
