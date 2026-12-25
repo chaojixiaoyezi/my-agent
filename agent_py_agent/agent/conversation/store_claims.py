@@ -7,11 +7,12 @@ import logging
 import math
 import threading
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..common.nofollow_fs import write_chunks_atomic_beneath
 from ..gateway_parts.daemon_metadata import build_process_identity, process_identity_is_live
 from ..gateway_parts.io import locked_file_transition, update_json_file_atomic
 from ..runtime_errors import DataCorruptionError, runtime_error_report
@@ -837,12 +838,20 @@ class ClaimStore:
         try:
             with locked_file_transition(path, blocking=blocking):
                 if not self._retained_for_cancellation(path, current=current, retention_seconds=retention_seconds):
-                    archive_dir.mkdir(parents=True, exist_ok=True)
-                    if kept_files.active_ref(path) is not None:
+                    ref = kept_files.active_ref(path)
+                    if ref is not None:
                         raw = kept_files.read(path)
-                        (archive_dir / path.name).write_bytes(raw)
-                        kept_files.remove(path, missing_ok=True)
+                        parts = (archive_dir / path.name).relative_to(ref.root).parts
+                        with ExitStack() as changes:
+                            # 临时件落稳再核原版。替换失败时随事务还原租约。
+                            def retire():
+                                changes.enter_context(kept_files.transaction(
+                                    ref.root, scope="user", wait_ms=None if blocking else 0))
+                                kept_files.remove(path)
+
+                            write_chunks_atomic_beneath(ref.root, parts, (raw,), before_replace=retire)
                     else:
+                        archive_dir.mkdir(parents=True, exist_ok=True)
                         path.rename(archive_dir / path.name)
                     moved = True
         except Exception as exc:  # noqa: BLE001 - 维护失败只保留原claim，不丢证据也不中断其它归档
