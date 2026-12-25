@@ -757,7 +757,7 @@ def connect_projection_sqlite(path, *, read_only=False, timeout=5, budgeted=Fals
         raise
 
 
-# 函数用途: 把原生损坏码绑到报错的那一代，等事务和连接都退出后再换库。
+# 类用途: 把原生损坏码绑到报错的那一代，等事务和连接都退出后再换库。
 class DamagedProjection(sqlite3.DatabaseError):
     # 函数用途: 保留开库时已有的身份和原始报错，不在出错后猜它开过哪个文件。
     def __init__(self, path, info, error):
@@ -767,10 +767,15 @@ class DamagedProjection(sqlite3.DatabaseError):
         self.error = error
 
 
+# 函数用途: 代次门的拒绝也可能带损坏码，不能据此换库。
+def sqlite_reported_damage(error: sqlite3.DatabaseError) -> bool:
+    return (not isinstance(error, RuntimeDatabaseDeferred)
+            and sqlite_error_details(error)["sqlite_primary_code"] in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB))
+
+
 # 函数用途: 仅 SQLite 自己报库坏时禁止关库合并日志，其他错误交还原调用者。
 def raise_projection_damage(path, info, error, conn=None):
-    if (info is None or isinstance(error, RuntimeDatabaseDeferred)
-            or sqlite_error_details(error)["sqlite_primary_code"] not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)):
+    if info is None or not sqlite_reported_damage(error):
         raise error
     if conn is not None:
         suppress_close_checkpoint(conn._target if isinstance(conn, SQLiteConnectionLease) else conn)
@@ -789,21 +794,26 @@ def _retire_damaged_projection(path):
 
 
 def rebuild_damaged_projection(path: Path, error: BaseException, rebuild_projection, *, keep_empty_source=False,
-                               expected_identity: tuple[int, int] | None = None) -> Path | None:
+                               expected_identity: tuple[int, int] | None = None, initialize_projection=None) -> Path | None:
     """结构损坏的可重建投影先保全四文件，再发表空库，由调用方按规范来源重放；恢复不了时沿 error 报告原因。"""
     from .sqlite_recovery import recover_sqlite_database
 
+    if expected_identity is None:
+        request_runtime_db_recovery(path, reason="sqlite_structural_error")
     if expected_identity is not None:
         _retire_damaged_projection(path)
+        report = recover_sqlite_database(path, automatic=True, rebuild_projection=rebuild_projection,
+                                         expected_identity=expected_identity, initialize_projection=initialize_projection)
+    elif keep_empty_source:
+        report = recover_sqlite_database(path, automatic=True, rebuild_projection=rebuild_projection,
+                                         keep_empty_source=True)
     else:
-        request_runtime_db_recovery(path, reason="sqlite_structural_error")
-    report = recover_sqlite_database(path, automatic=True, rebuild_projection=rebuild_projection,
-                                     keep_empty_source=keep_empty_source, expected_identity=expected_identity)
+        report = recover_sqlite_database(path, automatic=True, rebuild_projection=rebuild_projection)
     if report['status'] not in {'healthy', 'recovered', 'superseded'}:
         deferred = RuntimeDatabaseDeferred(str(report.get('reason', report['status'])))
         deferred.sqlite_recovery = report
         raise deferred from error
-    if report['status'] == 'recovered':
+    if expected_identity is not None and report['status'] == 'recovered':
         return path.with_name(report['backup'])
     if expected_identity is not None and report['status'] == 'healthy':
         # 回调也可能操作别的库，本库无损就保留原错误。

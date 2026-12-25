@@ -124,11 +124,15 @@ def _discard_unpublished_candidate(db, state):
             json_io._sync_parent_directory(candidate)
 
 
-def _build_projection_candidate(candidate):
+def _build_projection_candidate(candidate, *, source=None, initialize=None):
     """仅显式可重建投影使用；空定位库必须由原canonical游标重新追平，绝非业务恢复完成。"""
     descriptor = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     os.close(descriptor)
     with _candidate_connection(candidate) as conn:
+        if initialize is not None:
+            # 原件已备份，候选尚未发表。必须先写入不能靠重新盘点恢复的记录。
+            with salvage._recovery_connection(source) as original:
+                initialize(original, conn)
         # Q-19：VACUUM 写出首页后就只能整库重写才能改回收模式；先设增量回收，与各投影新建库一致。
         conn.execute('PRAGMA auto_vacuum=INCREMENTAL')
         conn.execute('VACUUM')
@@ -155,7 +159,7 @@ def _main_header_valid(db: Path) -> bool:
 
 
 def recover_sqlite_database(path: Path, *, automatic: bool = False, rebuild_projection=False, keep_empty_source=False,
-                            expected_identity: tuple[int, int] | None = None) -> dict:
+                            expected_identity: tuple[int, int] | None = None, initialize_projection=None) -> dict:
     """按原代次非阻塞恢复；无法完整读取时永久保留源/四文件备份和操作说明。"""
     db, state = Path(path).absolute(), {}
     try:
@@ -240,8 +244,9 @@ def recover_sqlite_database(path: Path, *, automatic: bool = False, rebuild_proj
                 _discard_unpublished_candidate(db, state)
                 salvage._save_state(db, state, 'building_candidate')
                 try:
-                    state['receipt'] = (_build_projection_candidate(salvage._artifact(db, state, 'candidate'))
-                                        if rebuild_projection else _build_candidate(db, salvage._artifact(db, state, 'candidate')))
+                    candidate = salvage._artifact(db, state, 'candidate')
+                    state['receipt'] = (_build_projection_candidate(candidate, source=db, initialize=initialize_projection)
+                                        if rebuild_projection else _build_candidate(db, candidate))
                 except (sqlite3.Error, ValueError) as error:
                     state.update(status='requires_recovery', reason=type(error).__name__,
                         next_action='保留原库及四文件备份；由操作者提供完整备份或离线修复后重新核验，禁止创建空库。')

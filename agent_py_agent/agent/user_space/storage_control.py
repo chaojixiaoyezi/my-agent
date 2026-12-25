@@ -14,7 +14,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ..io.sqlite_scope import DamagedProjection, raise_projection_damage, rebuild_damaged_projection
+from ..io.sqlite_scope import (
+    DamagedProjection,
+    raise_projection_damage,
+    rebuild_damaged_projection,
+    sqlite_reported_damage,
+)
 from . import CoreStateMigration
 from .owner_state import LOCAL_STORE_SHORT_BODY
 
@@ -186,12 +191,41 @@ def _path(home):
     return Path(home) / "system" / "storage-control.sqlite3"
 
 
-# 函数用途: 控制库只记进度，换库后从主户重新盘点，不能沿用旧队列的迁移凭据。
+# 函数用途: 首写和换库使用同一张控制表。
+def _control_table(db):
+    db.execute("CREATE TABLE IF NOT EXISTS control(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+
+
+# 函数用途: 换库后从主户重新盘点，不能沿用旧队列的迁移凭据。
 def _rebuild(damage):
+    from .owner_state import _configure
+
+    handoff = []
+
+    # 函数用途: 交接批次和回执不能靠重新发现补齐。绕开坏索引，在发表前原样保存仍能读到的记录。
+    def restore(source, target):
+        _configure(target, True)
+        _control_table(target)
+        retained = []
+        try:
+            source.execute("PRAGMA trusted_schema=OFF")
+            if source.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='control'").fetchone():
+                retained.extend(source.execute(
+                    "SELECT key,value FROM control NOT INDEXED WHERE key IN ('pending','handoff')"
+                ))
+        except sqlite3.DatabaseError as error:
+            if not sqlite_reported_damage(error):
+                raise
+            handoff.append("unreadable")
+        with target:
+            target.executemany("INSERT INTO control VALUES(?,?)", retained)
+        handoff.extend(key for key, _ in retained)
+
     kept = rebuild_damaged_projection(damage.path, damage.error, lambda: {"source": "owner_storage_ledgers"},
-                                      expected_identity=damage.identity)
+                                      expected_identity=damage.identity, initialize_projection=restore)
     if kept is not None:
-        logging.getLogger(__name__).warning("STORAGE_CONTROL_DAMAGED kept_as=%s reason=%s", kept, damage.error)
+        logging.getLogger(__name__).warning("STORAGE_CONTROL_DAMAGED kept_as=%s reason=%s handoff=%s",
+                                            kept, damage.error, handoff)
 
 
 # 函数用途: 入队索引出错时事务已回滚，只把当前通知写进新库。
@@ -254,7 +288,7 @@ def _open_ledger(home):
             check()
             _configure(db, born)
             db.execute("PRAGMA trusted_schema=OFF")
-            db.execute("CREATE TABLE IF NOT EXISTS control(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            _control_table(db)
             db.execute("""CREATE TABLE IF NOT EXISTS results(owner TEXT PRIMARY KEY,kind TEXT NOT NULL,
                           outcome TEXT NOT NULL,reason TEXT NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS totals(kind TEXT,outcome TEXT,n INTEGER NOT NULL,

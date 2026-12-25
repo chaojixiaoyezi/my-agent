@@ -433,12 +433,17 @@ def test_rebuilding_storage_index_preserves_readable_pending_handoff(tmp_path, d
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
     saved = {"roots": [str(home)], "owners": list(OWNERS)}
+    receipt = {"owners": 2, "at": 1000, "batch": "1" * 64}
     with control.ledger(home) as db, db:
         control.write(db, "pending", saved)
+        control.write(db, "handoff", receipt)
+        size = db.execute("PRAGMA page_size").fetchone()
     path = control._path(home)
     before = _break(path, "index", "sqlite_autoindex_control_1")
     activation.Activation(home).tick()
     assert control.pending(home)
     with control.snapshot(home) as db:
         assert control.read(db, "pending") == saved and control.read(db, "progress") is None
+        assert control.read(db, "handoff") == receipt
+        assert db.execute("PRAGMA page_size").fetchone() == size
     _check_kept(path, "index", before, caplog, "STORAGE_CONTROL_DAMAGED")
