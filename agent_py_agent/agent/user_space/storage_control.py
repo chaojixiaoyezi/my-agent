@@ -228,15 +228,25 @@ def _rebuild(damage):
                                             kept, damage.error, handoff)
 
 
-# 函数用途: 入队索引出错时事务已回滚，只把当前通知写进新库。
-def enqueue(home, sql, values):
+# 函数用途: 语句才碰到坏页时，先退旧库再按新库的进度写本拍结果。
+def write_step(home, apply):
     try:
-        with _open_ledger(home) as db, db:
-            return db.execute(sql, values).rowcount
+        with ledger(home) as db:
+            return apply(db)
     except DamagedProjection as damage:
         _rebuild(damage)
-    with _open_ledger(home) as db, db:
-        return db.execute(sql, values).rowcount
+    with ledger(home) as db:
+        return apply(db)
+
+
+# 函数用途: 入队索引出错时事务已回滚，只把当前通知写进新库。
+def enqueue(home, sql, values):
+    # 函数用途: 提交成功才返回入队行数。
+    def insert(db):
+        with db:
+            return db.execute(sql, values).rowcount
+
+    return write_step(home, insert)
 
 
 @contextmanager

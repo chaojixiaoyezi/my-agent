@@ -569,19 +569,18 @@ class Activation:
             return
         self._settled = None
         try:
-            try:
-                self._tick(self._wake)
-            except control.DamagedProjection as damage:
-                # 查待办或排期时才读到坏页。已经退出旧连接，按新库的主户起点接着盘点。
-                control._rebuild(damage)
-                self._tick(self._wake)
+            self._tick(self._wake)
         except (OSError, sqlite3.Error) as exc:
             # 账本自身正忙时也不能把进程内游标标成完成；下一片重读持久化进度。
             if not state._activation_interrupted(exc):
                 raise
 
     def _tick(self, token):
-        with control.ledger(self.home) as db:
+        completed = ()
+
+        # 函数用途: 保留本拍已执行的发现页，换库只重新核对排期和写结果。
+        def step(db):
+            nonlocal completed
             if control.has_pending(db):
                 self._settled_at = time.time()
                 self._wake_at = self._settled_at + fence.STORAGE_FENCE_RECHECK_SECONDS
@@ -627,7 +626,10 @@ class Activation:
                 progress["reason"] = progress["discovery"]
                 self._not_before = time.monotonic() + fence.STORAGE_FENCE_RECHECK_SECONDS
             else:
-                self._advance(db, progress, queued, layout)
+                page = self._advance(db, progress, queued, layout, completed)
+                if page is not None:
+                    first, completed = page
+                    self._record_page(db, progress, first, completed)
             if progress.get("done"):
                 progress.setdefault("repass_at", time.time() + _STORAGE_ACTIVATION_REPASS_SECONDS)
             else:
@@ -640,7 +642,9 @@ class Activation:
                 if not active.fetchone():
                     self._settle(db, progress, token)
 
-    def _advance(self, db, progress, queued, layout):
+        control.write_step(self.home, step)
+
+    def _advance(self, db, progress, queued, layout, completed):
         from ..owner_wake_discovery import OwnerHomeDiscoveryPage, OwnerHomeDiscoveryTarget
 
         owners = self.home / "owners"
@@ -706,6 +710,10 @@ class Activation:
                                       (owner, time.time())).fetchone():
                 return None
             proofs = json.loads(row[1]) if row else {}
+            # 只复用本拍已执行的结果，不消费后来通知的 rowid，也不移植旧凭据。
+            for item in completed:
+                if item and item[0] == owner and item[1] is not None:
+                    return owner, item[1], proofs, None, item[4]
             if time.monotonic() >= deadline:
                 # 发现页已越过本户；以原队列承接未执行项，保留原证明和已发布的状态。
                 return owner, None, proofs, row[0] if row else None, {}
@@ -747,6 +755,11 @@ class Activation:
         progress["reason"] = "ready"
         if not retry:
             progress.update(main_checked=following.main_checked, after=following.after, done=following.done)
+        return first, results
+
+    # 函数用途: 只登记已返回的结果，不能因控制库坏页重新执行用户域维护。
+    def _record_page(self, db, progress, first, results):
+        main = self.home / "owners" / _MAIN
         for item in results:
             if not item:
                 continue
