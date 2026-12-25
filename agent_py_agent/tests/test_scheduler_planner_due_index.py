@@ -216,6 +216,7 @@ def _fake_notices():
     hints._runtime_work_event = NS(set=lambda: None)
     hints._due_work_limit = 1
     hints.events = {"runtime_wake": NS(set=lambda: None)}
+    hints.planner_bell = NS(set=lambda: None)
     return hints
 
 

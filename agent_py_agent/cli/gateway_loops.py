@@ -3171,6 +3171,20 @@ class _RuntimeWakeNotice:
     restarted: bool = False
 
 
+# LLM: 只给主循环的唤醒事件用。事件本身照旧由发现方清，铃由歇着的主循环收，两件事互不相干。
+# 类用途: 置位时顺手响铃的事件。
+class _RingingEvent(threading.Event):
+    # 函数用途: 记住要响的那只铃。
+    def __init__(self, bell: threading.Event) -> None:
+        super().__init__()
+        self._bell = bell
+
+    # 函数用途: 先置位再响铃，被叫醒的一方一定看得到。
+    def set(self) -> None:
+        super().set()
+        self._bell.set()
+
+
 class _OwnerWakeHints:
     """后台组合根只维护提示；通知锁不参与权威写事务，堆锁永不跨I/O。"""
 
@@ -3211,6 +3225,9 @@ class _OwnerWakeHints:
         if self.due_index is None:
             self.due_index = SchedulerDueIndex(self.home.global_index_dir / "scheduler_due.sqlite3")
         self.events = {kind: threading.Event() for kind in ("scheduler_due", "runtime_wake", "maintenance")}
+        # 有人的日程到点、有人被叫醒，就响一声，主循环不用歇满那一秒。该规划谁仍看各自的表，铃声里没有名字。
+        self.planner_bell = threading.Event()
+        self.events["runtime_wake"] = _RingingEvent(self.planner_bell)
         for kind, event in self.events.items():
             self.timer.bind(kind, event)
         self._notice_lock = threading.RLock()
@@ -3539,6 +3556,7 @@ class _OwnerWakeHints:
                 self._runtime_discovered.pop(owner, None)
                 self._runtime_notices[owner] = _RuntimeWakeNotice(path, revision)
                 self._planner_runtime[owner] = None
+                self.planner_bell.set()
                 if len(self._planner_runtime) > self._due_work_limit:
                     self._planner_runtime.popitem(last=False)
                     self._planner_overflow = True
@@ -4101,7 +4119,7 @@ def _gateway_background_main_loop(context: GatewayRunContext, stop_event: thread
         if hints is not None:
             hints.close()
         hints = context.agent._owner_wake_hints = None
-        supervisor._wake_hints = None
+        supervisor._wake_hints = supervisor._wake_event = None
     reconcile_thread = _start_lane(_start_orphan_reconcile_loop, context, stop_event, "orphan-reconcile")
     maintenance_thread = _start_lane(_start_owner_maintenance_loop, context, stop_event, "owner-maintenance")
     migration_thread = _start_lane(_start_storage_migration_loop, context, stop_event, "storage-migration")
@@ -6480,6 +6498,19 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             delay = min(delay, next(iter(ready.probes.values()))[1] - now)
         return delay
 
+    # LLM: 忙时一拍之后也要歇，原来谁也叫不醒它，日程刚到点的人白等一秒。响一声只早起一次：铃在这里收，
+    #   那一拍没有空位取人时，下一次照样歇满，不会不停地转。
+    # 函数用途: 忙时歇一拍；有人要马上规划，或者要停机，就提前起来。
+    def _rest_until_called(self, subscribe, seconds):
+        bell = self._wake_hints.planner_bell
+        release = subscribe(bell.set)
+        try:
+            bell.wait(seconds)
+        finally:
+            release()
+            bell.clear()
+        return True
+
     def _wait_for_idle_change(self, stop_event, poll):
         # 只在无在途且具备可中断等待时跳拍。先登记停止，再读到期与脏位，绝不清除发现方的事件。
         event = getattr(self, "_wake_event", None)
@@ -6491,13 +6522,14 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             return False
         delay = self._idle_dispatch_delay(now)
         if delay <= 0:
-            return False
+            return self._rest_until_called(subscribe, poll)
         deadline = now + delay
-        release = subscribe(event.set)
+        bell = self._wake_hints.planner_bell
+        release = subscribe(bell.set)
         try:
-            while not stop_event.is_set():
+            while not (stop_event.is_set() or event.is_set()):
                 remaining = deadline - time.monotonic()
-                if remaining <= 0 or event.wait(min(poll, remaining)):
+                if remaining <= 0 or bell.wait(min(poll, remaining)):
                     break
                 now = time.monotonic()
                 remaining = self._idle_dispatch_delay(now)
@@ -6507,6 +6539,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             return True
         finally:
             release()
+            bell.clear()
 
     def _maybe_seed_wake_pending_owners(self) -> None:
         """只消费已完成的发现页。本拍从不等 owner 磁盘读。"""
@@ -9269,6 +9302,13 @@ class _GatewaySchedulerDueController:
         if hints is not None:
             hints.timer.schedule(("scheduler-projection-repair", "scheduler_due"), self._projection_repair_at)
 
+    # LLM: 等这一批人全部登记好才叫，被叫醒的那一拍一次就能取齐。
+    # 函数用途: 有人的日程到点了，叫主循环马上来规划。
+    def _call_the_planner(self, rows) -> None:
+        hints = getattr(self, "_wake_hints", None)  # absent: 提示设施没有建起来，主循环按自己的一秒节拍看
+        if rows and hints is not None:
+            hints.planner_bell.set()
+
     # LLM: 每行只查询同一身份键，不物化全表；主身份也须唤醒，但不进入 scoped 登记或宣告。
     # 函数用途: 先唤醒已索引 owner，再于保护期后补旧索引，不重复刷屏宣告。
     def tick(self, *, now: float | None = None) -> int:
@@ -9294,6 +9334,7 @@ class _GatewaySchedulerDueController:
             self._registry.record(owner)
             if not already_active:
                 announced += 1
+        self._call_the_planner(rows)
         if announced:
             print(
                 f"[gateway-scheduler-due] due owners announced: {announced}",

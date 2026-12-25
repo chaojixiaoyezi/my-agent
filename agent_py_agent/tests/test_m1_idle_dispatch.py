@@ -118,8 +118,8 @@ def _planner(clock, owner, monkeypatch):
     sup = object.__new__(loops._BackgroundMainSupervisor)
     sup._base_agent = SimpleNamespace(config=SimpleNamespace(background_idle_owner_max_backoff_seconds=120))
     sup._registry = ActiveOwnerRegistry()
-    sup._wake_event = clock
-    sup._wake_hints = SimpleNamespace(planner_pending=lambda: False)
+    sup._wake_event = loops._RingingEvent(clock)
+    sup._wake_hints = SimpleNamespace(planner_pending=lambda: False, planner_bell=clock)
     sup._shutdown_control = SimpleNamespace(stopping=False)
     sup._wake_rescan_interval = 120
     sup._owner_schedulers = OwnerSchedulers()
@@ -148,7 +148,7 @@ def test_main_dispatch_skips_empty_passes_and_preserves_hints(tmp_path, monkeypa
             stop.set()
             callback()
         elif change == "published":
-            clock.set()
+            sup._wake_event.set()
         return subscriptions.pop
 
     stop.subscribe_wake = subscribe
@@ -167,7 +167,7 @@ def test_main_dispatch_skips_empty_passes_and_preserves_hints(tmp_path, monkeypa
             owner_read_index.note_pending_projection_dirty(tmp_path, "schedule")
         elif change == "timer":
             clock.now += 0.125
-            clock.set()
+            sup._wake_event.set()
 
     clock.after = publish
     assert sup._wait_for_idle_change(stop, 1)
@@ -179,7 +179,7 @@ def test_main_dispatch_skips_empty_passes_and_preserves_hints(tmp_path, monkeypa
     elif change == "schedule":
         assert owner_read_index.take_schedule_changes(1) == [str(tmp_path)]
     elif change in {"timer", "published"}:
-        assert clock.is_set()
+        assert sup._wake_event.is_set()
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="native vnode observation")
