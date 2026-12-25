@@ -271,8 +271,13 @@ def ending(lab, mode):
     store = ProcessSessionStore(process_session_store_root(root, root))
     tag = f"{actor}-collect-{mode}"
     process = "exec /usr/bin/curl --max-time 150 -fsS " + lab.peer + "/audit-input?batch=" + tag
+    if mode == "crash":
+        # 飞书成员的命令没有回环 HTTP 权限。跟踪刚才亲自写下的文件。
+        process = "exec /usr/bin/tail -f sample.txt"
+        tag = actor + "-follow"
     lab.ask(actor, tag, [("run_command", {"command": process, "run_in_background": True})])
-    assert lab.collecting.wait(10)
+    if mode == "normal":
+        assert lab.collecting.wait(10)
     records, errors = store.list_records()
     running = [r for r in records if r["status"] == "running"]
     assert len(running) == 1 and not errors, (errors, [r["status"] for r in records])
@@ -282,6 +287,19 @@ def ending(lab, mode):
         "session": running[0]["session_id"],
         "background_pid": running[0]["pid"],
     }
+    try:
+        freeze(lab, mode, receipt)
+    finally:
+        if mode == "crash":
+            from agent_py_agent.agent.tooling.process_session_cleanup import stop_process_session
+            stop_process_session(store, running[0])
+        lab.release.set()
+    wait_until(lambda: all(r["status"] != "running" for r in store.list_records()[0]), 30, 0.2)
+    save(lab.root / (mode + ".json"), receipt)
+    print(mode, receipt)
+
+
+def freeze(lab, mode, receipt):
     if mode == "crash":
         tags = ("ou_blue-mon-every", "ou_gold-extra-child", "ou_red-interrupt")
         lab.hold.update({key: threading.Event() for key in tags})
@@ -296,13 +314,9 @@ def ending(lab, mode):
         assert lab.stop(kill=True) == -signal.SIGKILL
     else:
         assert lab.stop() == 0
-    # 仍在等回环 HTTP 的命令由旧版宿主收尾，冻结副本只收录停机时的状态。
+    # 后台命令等副本冻结以后才收尾。
     snapshot = lab.root / mode
     shutil.copytree(lab.home, snapshot, symlinks=True)
-    lab.release.set()
-    wait_until(lambda: all(r["status"] != "running" for r in store.list_records()[0]), 30, 0.2)
-    save(lab.root / (mode + ".json"), receipt)
-    print(mode, receipt)
 
 
 def limit(signum, frame):
