@@ -1114,6 +1114,7 @@ class ActiveOwnerRegistry:
         # S4-5g：owner 新活动时刻（真实入站、到期调度认领等），后台发现补登记不推进；后台规划器的空闲退避只看它。
         self._activity_at: dict[tuple, float] = {}
         self._planner_activity = OrderedDict()
+        self._planner_due = OrderedDict()  # 日程到点的人：马上规划，不像他自己说话那样可以再等几秒
         # 低频维护车道各自消费真实活动提示，不复制整张登记表。丢失只延至原磁盘轮转。
         self._view_activity = OrderedDict()
         self._migration_activity = OrderedDict()
@@ -1139,6 +1140,9 @@ class ActiveOwnerRegistry:
         with self._lock:
             previous = self._scheduler_due_checks.pop(key, None)
             self._scheduler_due_checks[key] = _SchedulerDueCheck((*projection[:2], lease_until))
+            self._planner_due[key] = None
+            if len(self._planner_due) > self._max_owners + 1:
+                self._planner_due.popitem(last=False)
             if len(self._scheduler_due_checks) > self._max_owners + 1:
                 self._scheduler_due_checks.popitem(last=False)
             return previous is not None and previous.empty and previous.projection == projection
@@ -1346,6 +1350,12 @@ class ActiveOwnerRegistry:
             pending = self._planner_activity
             return [pending.popitem(last=False)[0] for _ in range(min(limit, len(pending)))]
 
+    def take_planner_due(self, limit):
+        """日程刚到点、还没有规划的人。"""
+        with self._lock:
+            due = self._planner_due
+            return [due.popitem(last=False)[0] for _ in range(min(limit, len(due)))]
+
     def _forget_scheduler(self, key):
         self._settling.discard(key)
         self._arrivals.pop(key, None)
@@ -1378,7 +1388,7 @@ class ActiveOwnerRegistry:
     def planner_pending(self):
         """补登记也可能要求接管硬成员，不能只看用户活动代次。"""
         with self._lock:
-            return bool(self._main_pending or self._planner_activity or self._arrivals or self._checks
+            return bool(self._main_pending or self._planner_activity or self._planner_due or self._arrivals or self._checks
                         or self._scheduler_exits.gone or (self._recheck_due() and self._settlement_room()))
 
     def activity_revision(self):

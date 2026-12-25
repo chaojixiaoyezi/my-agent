@@ -10,11 +10,12 @@ import pytest
 
 from agent_py_agent.agent.conversation.models import ConversationThread
 from agent_py_agent.agent.conversation.store import ConversationStore
-from agent_py_agent.agent.owner_scoped_pool import _missing_owner_home
+from agent_py_agent.agent.owner_scoped_pool import ActiveOwnerRegistry, _missing_owner_home
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.schema import runtime_db_path
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.cli import gateway_loops as loops
+from agent_py_agent.cli.gateway_planner_ready import OwnerReadiness
 
 KEPT_VIEW = False
 HOMES = {
@@ -175,3 +176,23 @@ def test_while_a_wake_waits_any_activity_plans_at_once(hot):
 def test_nobody_planned_yet_is_planned_at_once(hot):
     _talk(hot)
     assert _look(hot) == (False, False)
+
+
+@pytest.mark.parametrize("due", [True, False])
+def test_a_schedule_that_comes_due_is_planned_at_once(hot, due):
+    provider, kind, name = hot.key
+    registry = hot.supervisor._registry = ActiveOwnerRegistry(max_owners=4)
+    ready = OwnerReadiness()
+    ready.attach(hot.key, hot.scheduler)
+    _plan(hot, 10)
+    hot.clock[0] += 2.5
+    if due:
+        registry.claim_scheduler_due(hot.key, (1002.0, 1.0, 0.0), 1032.0)
+        assert registry.planner_pending()
+    if kind == "main":
+        registry.note_main_activity()
+    else:
+        registry.record(SimpleNamespace(provider=provider, owner_kind=kind, owner_id=name))
+    hot.supervisor._wake_planner_owners(ready, 4)
+    assert _look(hot) == (not due, False)
+    assert registry.take_planner_due(4) == []

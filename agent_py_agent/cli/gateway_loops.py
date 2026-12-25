@@ -5500,6 +5500,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         if overflow or ((consumed or fresh) and not keyed):
             self._invalidate_planner_probes()
         self._planner_event_seen = signaled
+            activate(registry.take_planner_due(hint_limit))
         return full_page, matched
 
     def _expire_planner_scopes(self, now, limit):
