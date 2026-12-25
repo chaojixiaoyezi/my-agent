@@ -4,11 +4,11 @@ import itertools
 import json
 import mmap
 import os
-import signal
-import threading
 import runpy
+import signal
 import struct
 import sys
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -48,12 +48,15 @@ def cut_at(action, directory, position, log):
     # 使用审计事件定位真实 I/O，指令只杀收到该事件的演练进程。
     counter = itertools.count(1)
     first = []
+    # dir_fd 下审计事件只带文件名，按放大清单精确定位这批原件。
+    manifest = Path(log).with_name("enlarged.json")
+    names = json.loads(manifest.read_bytes())[Path(directory).name]
 
     def observe(event, args):
         if event != action:
             return
         name = args[0]
-        if not (isinstance(name, str) and directory in name and name.endswith(".json")):
+        if not (isinstance(name, str) and name.rsplit("/", 1)[-1] in names):
             return
         current = next(counter)
         if current == 1:

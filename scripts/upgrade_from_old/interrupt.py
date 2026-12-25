@@ -49,6 +49,10 @@ def check(lab):
     lab.start()
     for who in PEOPLE:
         assert lab.ask(who, who + "-after-cuts")["status"] == "done"
+    statuses = {who: lab.control(who, "/status") for who in PEOPLE}
+    cuts = list(map(json.loads, (lab.root / "cut-times.jsonl").read_bytes().splitlines()))
+    turns = {row["rid"]: lab.request("ou_red", "/result/" + row["rid"]) for row in cuts if "rid" in row}
+    save(lab.root / "cuts-queries.json", {"statuses": statuses, "turns": turns})
     assert lab.stop() == 0
     hashes = json.loads((lab.root / "enlarged.json").read_bytes())
     counts = {}
@@ -71,6 +75,13 @@ def check(lab):
         print(family, [len(keys), len(counts[family][1]), len(changed), len(counts[family][-1])])
     save(lab.root / "cuts-audit.json", counts)
     assert all(row == [20000, [], [], []] for row in counts.values())
+    from compare import compare_user
+    from inventory import collect
+
+    collect(lab.root, "cuts-inventory")
+    prior = json.loads((lab.root / "normal-old.json").read_bytes())
+    after = json.loads((lab.root / "cuts-inventory.json").read_bytes())
+    save(lab.root / "cuts-diff.json", {who: compare_user(prior[who], after[who]) for who in PEOPLE})
 
 
 if __name__ == "__main__":
