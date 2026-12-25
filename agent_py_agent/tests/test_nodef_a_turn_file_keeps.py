@@ -9,7 +9,15 @@ import time
 
 import pytest
 
-from agent_py_agent.tests.test_fr_pack_bundles_facts import CHANNELS, GRACE, _env, _maintain, _turn
+# 打包只走盘上的散件（老版本写下的）；和原测试一样让本进程按老写法写散件，不然包件已是库里的行，打包根本不碰。
+from agent_py_agent.tests.test_fr_pack_bundles_facts import (
+    CHANNELS,
+    GRACE,
+    _env,
+    _legacy_loose_turn_pack_fixture,  # noqa: F401
+    _maintain,
+    _turn,
+)
 
 
 @pytest.mark.parametrize("channel", CHANNELS)
