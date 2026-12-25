@@ -120,12 +120,23 @@ def test_registered_legacy_path_progresses_through_three_existing_windows(tmp_pa
     virtual = 0.0
     inspected = []
 
+    def _called_from_root_index() -> bool:
+        frame = sys._getframe(1)
+        for _ in range(5):
+            if frame is None:
+                return False
+            if frame.f_code is root_index_code:
+                return True
+            frame = frame.f_back
+        return False
+
     def metered(path, *args, **kwargs):
         nonlocal virtual
         # Same original scan metadata access, deterministic duration without changing the budget.
-        if path in root_paths and sys._getframe(2).f_code is root_index_code:
+        candidate = Path(path) if isinstance(path, (str, os.PathLike)) else None
+        if candidate in root_paths and _called_from_root_index():
             virtual += 0.170
-            inspected.append(path)
+            inspected.append(candidate)
         return original(path, *args, **kwargs)
 
     request = reader.ReadToolOutputArtifactRequest(env.root, str(subject.path.with_suffix(extension)),

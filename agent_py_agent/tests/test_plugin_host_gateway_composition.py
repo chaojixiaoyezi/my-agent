@@ -351,10 +351,7 @@ def test_plugin_reads_closed_foreground_outcome_over_http(production_host, shape
     from types import SimpleNamespace
 
     from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
-    from agent_py_agent.agent.gateway_parts.owner_retention import (
-        lookup_sealed_receipt,
-        seal_gateway_receipts_slice,
-    )
+    from agent_py_agent.agent.gateway_parts.owner_retention import lookup_sealed_receipt
     from agent_py_agent.agent.gateway_parts.queue_service import claim_request
     from agent_py_agent.agent.gateway_parts.recovery import (
         _commit_gateway_terminal_request,
@@ -367,6 +364,10 @@ def test_plugin_reads_closed_foreground_outcome_over_http(production_host, shape
         project_gateway_terminal_outcome,
         read_gateway_terminal_response_file,
     )
+    from agent_py_agent.agent.gateway_parts.runtime_file_retention import (
+        compact_legacy_gateway_terminal_slice,
+    )
+    from agent_py_agent.agent.user_space import kept_files
     from agent_py_agent.tests.test_plugin_host_v2_grants import http_request
 
     server, token, owner, _ = production_host
@@ -450,17 +451,26 @@ def test_plugin_reads_closed_foreground_outcome_over_http(production_host, shape
     old_stream_cursor = assert_observation(before)
     assert_controls(before["request"], "terminal_cancel_0001")
     assert terminal_path.read_bytes() == original
+    assert kept_files.exists(terminal_path)
 
-    sealed = seal_gateway_receipts_slice(paths, before=now - 30 * 86400, max_entries=4, max_ms=1000)
-    assert sealed["sealed_requests"] == 1 and sealed["errors"] == []
-    assert not terminal_path.exists()
+    sealed = compact_legacy_gateway_terminal_slice(
+        paths, now=now + 3601, max_ms=20_000, unlink_grace_seconds=0
+    )
+    assert sealed["complete"] is True and sealed["errors"] == []
+    assert sealed["packed"] == 4 and sealed["unlinked"] == 4
+    assert not kept_files.exists(terminal_path) and not terminal_path.exists()
     relative = terminal_path.relative_to(paths.root).as_posix()
     assert lookup_sealed_receipt(paths, relative) == original
     core = project_gateway_result_for_delivery(read_gateway_terminal_response_file(terminal_path, include_sealed=True))
     assert core["status"] == ("done" if expected == "succeeded" else expected)
     assert (core.get("error_code") or None) == error_code
     archive = paths.root / "archive"
-    archive_before = {path.name: path.read_bytes() for path in archive.iterdir() if path.is_file()}
+    archive_before = {
+        path.relative_to(archive).as_posix(): path.read_bytes()
+        for path in sorted(archive.rglob("*"))
+        if path.is_file()
+    }
+    assert any(key.startswith("segments/") and key.endswith(".jsonl") for key in archive_before)
 
     after = production_call(production_host, "conversations.requests.poll", target)
     assert after["request"] == before["request"] and after["events"] == before["events"]
@@ -483,8 +493,13 @@ def test_plugin_reads_closed_foreground_outcome_over_http(production_host, shape
             for selected_token, identity in ((observer_token, {}), (token, {"as_user": {"user_id": "alice"}})):
                 status, denied = http_request(server, selected_token, {**envelope, **identity})
                 assert status == 404 and denied["error"]["code"] == "RESOURCE_NOT_FOUND", (action, identity, denied)
-    assert {path.name: path.read_bytes() for path in archive.iterdir() if path.is_file()} == archive_before
-    assert lookup_sealed_receipt(paths, relative) == original and not terminal_path.exists()
+    assert {
+        path.relative_to(archive).as_posix(): path.read_bytes()
+        for path in sorted(archive.rglob("*"))
+        if path.is_file()
+    } == archive_before
+    assert lookup_sealed_receipt(paths, relative) == original
+    assert not kept_files.exists(terminal_path) and not terminal_path.exists()
 
 def test_declared_minimum_execution_capabilities_are_sufficient(production_host):
     from agent_py_agent.agent.plugin_host.authorization import authorize_call
