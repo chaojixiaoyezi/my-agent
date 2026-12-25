@@ -98,6 +98,9 @@ def cmd_update(args, *, rehearsal=None) -> int:
         }[reason])
         return 1
     source = detect_install_source()
+    if source.kind == "offline":
+        print('当前是离线安装，尚未检查或安装更新。请从原安装目录运行 bin/my-agent-preview update --package "/路径/新包.run" --check。')
+        return 1
     if source.kind != "git" or source.repo is None:
         print("⚠️ my-agent 不是从 git 检出安装的(可能是 pip 包)。请用 `pip install --upgrade ...` 或重跑安装脚本更新。")
         return 1
