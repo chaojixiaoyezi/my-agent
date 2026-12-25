@@ -1,9 +1,10 @@
 """L07 使用真实 Gateway handler、TCP 请求与原文件锁验证回执。"""
 import json
+import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from http.client import HTTPConnection
 from types import SimpleNamespace
 
@@ -324,6 +325,17 @@ def test_input_receipt_finishes_after_published_inbox_crosses_http_deadline(serv
     status, _, data, _ = _request(server, "POST", "/ask", ask, user=user)
     assert status == 202 and json.loads(data)["request_id"] == request_id
     assert (kept_files.stat(queue_path).st_mtime_ns, kept_bytes(queue_path)) == version
+
+
+def test_a_first_input_waits_for_the_gateway_database_no_longer_than_its_request(server):
+    _, paths = server
+    http_service._server_instance.agent = None
+    ask = {"goal": "verify a busy database", "delivery_intent": "queue", "metadata": {"message_id": "busy-database"}}
+    with closing(sqlite3.connect(paths.root / "gateway_state.sqlite3", isolation_level=None)) as other:
+        other.execute("BEGIN IMMEDIATE")
+        _assert_prestart(_request(server, "POST", "/ask", ask))
+    status, _, data, _ = _request(server, "POST", "/ask", ask)
+    assert status == 202 and kept_exists(paths.inbox / f"{json.loads(data)['request_id']}.json")
 
 
 @pytest.mark.parametrize("gateway_queue_seconds", [0.6], indirect=True)

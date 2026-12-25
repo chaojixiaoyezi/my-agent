@@ -154,3 +154,41 @@ def test_deleting_the_first_conversation_leaves_the_others_in_order(store):
     kept_files.remove(path)
     publish_thread(store.threads, path)
     assert _shown(store) == [b, a]
+
+
+@pytest.mark.parametrize("gone", ["moved", "deleted"])
+def test_a_conversation_that_leaves_while_the_list_is_read_is_not_silently_missing(store, monkeypatch, gone):
+    a, b = _open(store, "a"), _open(store, "b")
+    base = time.time() + 100
+    _speak(store, a, base)
+    _speak(store, b, base + 1)
+    index = store.threads._get_read_index()
+    here = store.threads.require(a).workspace_root
+
+    def leave():
+        if gone == "moved":
+            store.threads.write(replace(store.threads.require(b), workspace_root=f"{here}/elsewhere"))
+        else:
+            kept_files.remove(store.storage.thread_path(b))
+
+    def leaving_once(name):
+        real, left = getattr(type(index), name), []
+
+        def read(self, *args, **options):
+            if not left:
+                left.append(1)
+                leave()
+            return real(self, *args, **options)
+        monkeypatch.setattr(type(index), name, read)
+
+    # 名单里先取到 b，还没读它的正文，它就走了：要么重取出 a，要么说明这份名单不完整。
+    leaving_once("_append_legacy_page_item")
+    page = index.page(limit=1, filter_key=here)
+    assert [item["thread_id"] for item in page["items"]] == [a] or page["coverage"] == "partial"
+    store.threads.write(replace(store.threads.require(a), workspace_root=here, updated_at=base + 2))
+
+    b = _open(store, "c")
+    _speak(store, b, base + 3)
+    leaving_once("_oversize")
+    listed, errors = index.report(limit=1, workspace_dir=here)
+    assert [item.thread_id for item in listed] == [a] or [error["error_code"] for error in errors] == ["THREAD_INDEX_PARTIAL"]

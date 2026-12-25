@@ -355,30 +355,37 @@ class GatewayHistoryIndex:
         return held % _EXPORT_GROUP_ROWS == 0
 
     # LLM: 先抄进历史库再从队里去掉；中间被杀，下次同一批再抄一遍，内容相同的不会重复。
+    #   终态这一次没读出来（磁盘抖了一下、锁正忙）的请求留在队里，下次收队再读；每次收队对每条只读一遍，不在这里等它。
     # 函数用途: 把排着的请求全部抄进历史库。
     def take(self) -> None:
         if not kept_files.is_enabled(self.paths.root, scope="gateway"):
             return
+        after = 0
         while True:
             with kept_files.read_connection(self.paths.root) as conn:
-                waiting = conn.execute("SELECT seq, request_id FROM gateway_history_waiting ORDER BY seq LIMIT ?",
-                                       (_BATCH_LIMIT,)).fetchall()
+                waiting = conn.execute("SELECT seq, request_id FROM gateway_history_waiting WHERE seq>? ORDER BY seq LIMIT ?",
+                                       (after, _BATCH_LIMIT)).fetchall()
             if not waiting:
                 return
-            entries = [_entry(response) for _seq, request_id in waiting if (response := self._answer_of(request_id))]
+            after = waiting[-1][0]
+            answers = [(seq, *self._answer_of(request_id)) for seq, request_id in waiting]
             with self._writer_connection() as conn:
-                self._write_appends(conn, entries, list, lambda _staged: None)
+                self._write_appends(conn, [_entry(response) for _seq, response, _again in answers if response], list,
+                                    lambda _staged: None)
             with kept_files.transaction(self.paths.root, scope="gateway", durable=False) as conn:
-                conn.execute("DELETE FROM gateway_history_waiting WHERE seq<=?", (waiting[-1][0],))
+                conn.executemany("DELETE FROM gateway_history_waiting WHERE seq=?",
+                                 [(seq,) for seq, _response, again in answers if not again])
 
-    def _answer_of(self, request_id: str) -> dict | None:
+    # 函数用途: 取一个请求的规范答复；读不出来时给 None，并说明下次还值不值得再读。
+    def _answer_of(self, request_id: str) -> tuple[dict | None, bool]:
         report = read_json_file_report(self.paths.terminal / f"{request_id}.json", context="gateway.history.waiting")
         response = report.payload.get("terminal_response")
         if report.load_error is None and isinstance(response, dict):
-            return response
-        # 规范终态读不出来，恢复车道自己会报；这一条不抄，别的照抄。
-        _LOG.warning("GATEWAY_HISTORY_SOURCE_UNREADABLE request_id=%s", request_id)
-        return None
+            return response, False
+        # 规范终态坏了或没了，恢复车道自己会报；这一条不抄，别的照抄。
+        again = report.transient or report.lock_busy
+        _LOG.warning("GATEWAY_HISTORY_SOURCE_UNREADABLE request_id=%s retry=%s", request_id, again)
+        return None, again
 
     # LLM: 每个查历史的入口先走这里，刚结束的请求也查得到。
     # 函数用途: 查之前，把排着的抄进来。

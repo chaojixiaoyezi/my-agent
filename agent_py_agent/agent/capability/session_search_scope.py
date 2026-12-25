@@ -395,6 +395,7 @@ def scoped_dispatch(agent, store, params, scope):
 
         partial = False
         if mode == "around":
+            store.take_waiting_rows()  # 锚点可能刚写下、还在排队
             with store._connection() as db:
                 raw = db.execute(
                     "SELECT id,source_type,source_id,created_at,updated_at FROM records WHERE id=?",

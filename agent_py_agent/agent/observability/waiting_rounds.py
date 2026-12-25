@@ -87,6 +87,21 @@ def take_before_reading(home: Path) -> None:
         _LOG.warning("TASK_ROUNDS_STILL_WAITING error=%s", type(exc).__name__)
 
 
+# LLM: 只看不写的命令收不了队。它先读成段的、再来看这里：收队时出队和登记成段是同一笔提交，所以还排着的一定不在刚读到的里面，不会数两遍。
+# 函数用途: 给只看不写的命令看这个任务还排着的几轮，按先后。
+def still_waiting(home: Path, task_id: str) -> list[dict]:
+    owner_root = None if kept_files.is_writable_process() else _runtime_owner_root(home)
+    if owner_root is None or not kept_files.is_enabled(owner_root, scope="user"):
+        return []
+
+    def question(conn):
+        known = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='telemetry_rounds_waiting'").fetchone()
+        return [] if known is None else [tuple(row) for row in conn.execute(
+            "SELECT seq, task_id, body FROM telemetry_rounds_waiting WHERE task_id=? ORDER BY seq", (task_id,))]
+
+    return [data for rounds in _by_task(kept_files.peek(owner_root, question)).values() for data in rounds]
+
+
 # 函数用途: 退回旧版之前把排着的明细全部写进冷段，旧版不认得排队的表；没有另外的旧文件要写。
 def export_waiting_rounds(owner_home: Path) -> list[Path]:
     take(owner_home)

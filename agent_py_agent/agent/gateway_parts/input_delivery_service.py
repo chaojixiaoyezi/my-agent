@@ -20,7 +20,7 @@ import stat
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -431,7 +431,7 @@ def _commit_fresh_gateway_input(paths, receipt, payload, prepare_request, *, res
     reservation = reserve_gateway_inbox(paths, prepared, source="receipt") if reserve_first else nullcontext()
     with reservation:
         if direct:
-            with all_or_nothing_gateway_effect() as only_commit_left, kept_files.one_commit(paths.root):
+            with all_or_nothing_gateway_effect() as only_commit_left, _one_commit_in_time(paths):
                 # 中途出错整笔退回，等于没有受理；写完以后只剩提交本身，那一步报错才是结果待核实。
                 updated = _queue_prepared_request(paths, updated, create=not exists)
                 _record_input_submission_outcome(receipt.request_id, "unknown")
@@ -2153,22 +2153,29 @@ def _prepared_request_exists(paths: GatewayPaths, receipt: GatewayInputReceipt) 
     return False
 
 
+# 函数用途: 开一笔网关提交；等写权最多等到这次请求的时限，等不到就答“没有执行，请稍后再试”。
+@contextmanager
+def _one_commit_in_time(paths: GatewayPaths) -> Iterator[None]:
+    armed_remaining = gateway_request_remaining_seconds()
+    wait_ms = None if armed_remaining is None else max(0, int(armed_remaining * 1000))
+    try:
+        with kept_files.one_commit(paths.root, wait_ms=wait_ms):
+            yield
+    except BlockingIOError as exc:
+        if armed_remaining is not None and not isinstance(exc, GatewayLockDeadlineExpired):
+            raise GatewayLockDeadlineExpired() from exc
+        raise
+
+
 # 函数用途: 写下排队请求；给了 in_same_commit 就和它同一笔提交。调用方已核对过没有同号请求。
 def _write_prepared_request(
     paths: GatewayPaths, receipt: GatewayInputReceipt, *, in_same_commit: Callable[[], None] | None = None,
 ) -> None:
     target = paths.inbox / f"{receipt.request_id}.json"
-    armed_remaining = gateway_request_remaining_seconds()
-    wait_ms = None if armed_remaining is None else max(0, int(armed_remaining * 1000))
-    try:
-        with kept_files.one_commit(paths.root, wait_ms=wait_ms):
-            write_json_file_atomic(target, receipt.prepared_request, durability="state")
-            if in_same_commit is not None:
-                in_same_commit()
-    except BlockingIOError as exc:
-        if armed_remaining is not None and not isinstance(exc, GatewayLockDeadlineExpired):
-            raise GatewayLockDeadlineExpired() from exc
-        raise
+    with _one_commit_in_time(paths):
+        write_json_file_atomic(target, receipt.prepared_request, durability="state")
+        if in_same_commit is not None:
+            in_same_commit()
     if receipt.state != "pending":
         from .inbox_fairness import track_gateway_inbox_requeue
 

@@ -92,7 +92,8 @@ class ThreadReadIndex(SessionListIndex):
             "message": "线程读索引尚未追平；使用线程索引后台维护继续回填，完整导出显式调用limit=0。",
         }
 
-    def _load_candidate_rows(self, candidate_rows, *, key: str | None):
+    # 函数用途: 按名单读出会话；whole 为假，或者有会话在取名单之后被删掉、挪走，都注明名单不完整。
+    def _load_candidate_rows(self, candidate_rows, *, key: str | None, whole: bool = True):
         from .store_threads import _clone_cached_thread
 
         result, errors = [], []
@@ -106,6 +107,10 @@ class ThreadReadIndex(SessionListIndex):
                 errors.append(error)
             elif thread is not None and (key is None or _workspace(thread.workspace_root) == key):
                 result.append(_clone_cached_thread(thread))
+            else:
+                whole = False
+        if not whole:
+            errors.append(self._partial_error())
         result.sort(key=lambda item: (item.updated_at, item.thread_id))
         return result, errors
 
@@ -142,9 +147,7 @@ class ThreadReadIndex(SessionListIndex):
             if fast_candidates is not None:
                 return self._load_candidate_rows(fast_candidates, key=key)
             if initialized:
-                result, errors = self._load_candidate_rows(fallback_candidates or (), key=key)
-                errors.append(self._partial_error())
-                return result, errors
+                return self._load_candidate_rows(fallback_candidates or (), key=key, whole=False)
             try:
                 with kept_files.transaction(t.owner_root, scope="user", durable=False) as conn:
                     complete = self._rt_refresh(conn)

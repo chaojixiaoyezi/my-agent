@@ -9,7 +9,7 @@ import pytest
 
 from agent_py_agent.agent.gateway_parts import gateway_history_index as history
 from agent_py_agent.agent.gateway_parts import recovery, request_worker
-from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+from agent_py_agent.agent.gateway_parts.io import GatewayJsonReadReport, write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.cli import kept_export
@@ -110,6 +110,24 @@ def test_an_answer_that_cannot_be_read_does_not_hold_up_the_others(gateway, capl
         history.GatewayHistoryIndex(gateway).take()
     assert "GATEWAY_HISTORY_SOURCE_UNREADABLE request_id=lost" in caplog.text
     assert _copied(gateway) == ["one", "two"] and _waiting(gateway) == []
+
+
+def test_an_answer_that_could_not_be_read_this_time_comes_with_the_next_look(gateway, monkeypatch):
+    for name in ("one", "shaky", "two"):
+        _finished(gateway, name)
+    read = history.read_json_file_report
+
+    def shaky(path, **options):
+        if path.name == "shaky.json":
+            return GatewayJsonReadReport({}, {"error_type": "OSError"}, transient=True)
+        return read(path, **options)
+
+    with monkeypatch.context() as disk:
+        disk.setattr(history, "read_json_file_report", shaky)
+        history.GatewayHistoryIndex(gateway).take()
+        assert _copied(gateway) == ["one", "two"] and _waiting(gateway) == ["shaky"]
+    assert history.GatewayHistoryIndex(gateway).get("shaky")["response"] == "答复shaky"
+    assert _copied(gateway) == ["one", "two", "shaky"] and _waiting(gateway) == []
 
 
 def test_a_history_that_cannot_be_written_keeps_the_requests_waiting(gateway, monkeypatch, caplog):

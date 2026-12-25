@@ -22,7 +22,7 @@ from ..local_storage.owner_read_index import (
 from .task_call_retention import read_packed_round_timeline
 from .task_rounds import _parts, _segment_parts, _snapshot, _validate_frame, add_timeline_round
 from .telemetry_ledger import TASK_CALL_SCHEMA, TELEMETRY_TOTAL_MAX_BYTES, _path
-from .waiting_rounds import take_before_reading
+from .waiting_rounds import still_waiting, take_before_reading
 
 # 与任务遥测文件名同一白名单：请求编号直接参与文件名，禁止路径分隔与特殊段。
 _request_id_pattern = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
@@ -150,7 +150,26 @@ def delivery_times(gateway_root: Path, request_id: str) -> dict:
     return {key: value for key, value in times.items() if value is not None}
 
 
+# 函数用途: 已经成段的轮次，加上只看不写的命令收不了、还排在本人库里的那几轮。
 def _round_source(owner_home, request_id, *, summary_only, owner_id=""):
+    rows, summary, coverage = _stored_rounds(owner_home, request_id, summary_only=summary_only, owner_id=owner_id)
+    if not _request_id_pattern.fullmatch(request_id):
+        return rows, summary, coverage
+    try:
+        waiting = still_waiting(Path(owner_home), request_id)
+    except (OSError, sqlite3.Error):  # keep: 库正忙时照给已经成段的，说明里写明缺了哪一部分
+        return rows, summary, coverage or "partial:rounds_still_waiting"
+    if not waiting:
+        return rows, summary, coverage
+    rows, summary = list(rows), dict(summary)
+    for data in waiting:
+        add_timeline_round(summary, data)
+        if not summary_only and _instant(data.get("started_at")) is not None:
+            rows.append((summary["model_rounds"], data))
+    return rows, summary, "" if coverage == "missing" else coverage
+
+
+def _stored_rounds(owner_home, request_id, *, summary_only, owner_id=""):
     """优先读取已选中的合包版本，松散格式沿原 manifest 和水位读取。"""
     if not _request_id_pattern.fullmatch(request_id):
         return [], {}, "missing"

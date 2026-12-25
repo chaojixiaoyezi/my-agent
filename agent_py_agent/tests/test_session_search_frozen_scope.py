@@ -10,6 +10,8 @@ from agent_py_agent.agent.capability.session_search_tool import SessionSearchToo
 from agent_py_agent.agent.conversation.business_contracts import BusinessExecutionContext
 from agent_py_agent.agent.conversation.history_index import index_conversation_message
 from agent_py_agent.agent.core import SimpleAgent
+from agent_py_agent.agent.local_storage import waiting_rows
+from agent_py_agent.agent.local_storage.records import LocalRecordInput
 from agent_py_agent.agent.memory_store.recall import MemoryRecallScope
 from agent_py_agent.agent.settings import AgentConfig
 
@@ -243,6 +245,18 @@ def test_around_preserves_both_sides_anchor_and_recent_preview(world):
     assert not call(agent, mode="around", around_id=anchor, source_type="memory")["messages"]
     recent = call(agent, mode="recent")
     assert all("preview" in row and "content" not in row for row in recent["results"])
+
+
+def test_an_anchor_that_still_waits_to_be_indexed_is_visible_in_its_own_scope(world):
+    agent, threads, _ = world
+    row = agent.conversation_store.messages.append({
+        "thread_id": threads[0].thread_id, "role": "user", "content": "projectneedle waiting",
+        "metadata": {"gateway_request_id": "gwreq-A"}})
+    source = f"{threads[0].thread_id}:{row.message_id}"
+    assert waiting_rows.hold(agent.local_store, [LocalRecordInput(
+        "conversation_message", source, "waiting", row.content, {"thread_id": threads[0].thread_id, **row.metadata})])
+    page = call(agent, mode="around", around_id=agent.local_store.make_record_id("conversation_message", source))
+    assert [item["content"] for item in page["messages"] if item.get("anchor")] == ["projectneedle waiting"]
 
 
 def test_hidden_rows_and_same_id_changes_never_reopen_after_authorization(world, monkeypatch):

@@ -197,6 +197,23 @@ def test_a_process_that_only_looks_changes_nothing(home):
     assert _waiting(home) == 1
 
 
+def test_a_command_that_only_looks_still_shows_the_newest_rounds(home):
+    _inspector(home).append_round("ask-1", _round("ask-1", 1), create_if_missing=True)
+    for task, number in (("ask-1", 2), ("ask-2", 3)):
+        _inspector(home).note_round(task, _round(task, number))
+
+    def shown(task, *, summary_only=False):
+        rows, summary, coverage = message_stage_timeline._round_source(home, task, summary_only=summary_only, owner_id="o1")
+        return [(place, row["round_id"]) for place, row in rows], summary.get("model_rounds"), coverage
+
+    with kept_files.writable_process_scope(False):
+        assert shown("ask-1") == ([(1, "ask-1-1"), (2, "ask-1-2")], 2, "")
+        assert shown("ask-2") == ([(1, "ask-2-3")], 1, "")
+        assert shown("ask-1", summary_only=True) == ([], 2, "")
+        assert shown("ask-3") == ([], None, "missing")
+    assert _waiting(home) == 2
+
+
 def test_a_home_without_a_database_is_written_directly(tmp_path):
     folder = tmp_path / "somewhere"
     folder.mkdir(mode=0o700)

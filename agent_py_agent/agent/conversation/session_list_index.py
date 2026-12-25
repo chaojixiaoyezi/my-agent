@@ -2659,9 +2659,10 @@ class SessionListIndex:
             "load_errors": errors,
         }
 
-    def _append_legacy_page_item(self, relative, path, filter_key, items, errors, *, payloads=None):
+    # 函数用途: 读出一行对应的会话放进这一页；返回假说明它在取名单之后被删掉或挪去了别的组，这一页要重取。
+    def _append_legacy_page_item(self, relative, path, filter_key, items, errors, *, payloads=None) -> bool:
         if not _source_exists(path):
-            return
+            return False
         if payloads is None:
             payload, error = self.reader(path)
         else:
@@ -2672,6 +2673,9 @@ class SessionListIndex:
             errors.append(error)
         elif filter_key is None or str(payload.get(self._filter_field()) or "") == filter_key:
             items.append(payload)
+        else:
+            return False
+        return True
 
     def page(self, *, limit: int = 50, cursor: str | None = None, filter_key: str | None = None,
              projection_only: bool = False, deadline: float | None = None) -> dict:
@@ -2700,10 +2704,10 @@ class SessionListIndex:
                 self._fast_row_still_matches_source(row, self.root / row["path"]) for row in fast_rows[:limit]
             )):
                 result, errors = [], []
-                for row in fast_rows[:limit]:
-                    relative = row["path"]
-                    self._append_legacy_page_item(relative, self.root / relative, filter_key, result, errors)
-                return self._legacy_page_report(fast_rows, limit, fast_revision, filter_key, result, errors)
+                there = [self._append_legacy_page_item(row["path"], self.root / row["path"], filter_key, result, errors)
+                         for row in fast_rows[:limit]]
+                if all(there):
+                    return self._legacy_page_report(fast_rows, limit, fast_revision, filter_key, result, errors)
             with kept_files.transaction(t.owner_root, scope="user", durable=False) as conn:
                 complete = self._rt_refresh(conn)
                 revision = self._rt_meta(conn, "revision", "0")
@@ -2810,15 +2814,16 @@ class SessionListIndex:
                 }
                 shown = {} if t.rows_follow_changes else {row["path"]: row for rows in merged_by_key.values() for row in rows[:limit]}
                 if all(self._fast_row_still_matches_source(row, self.root / rel) for rel, row in shown.items()):
-                    payloads, pages = {}, {}
+                    payloads, pages, there = {}, {}, True
                     for key in keys:
                         rows = merged_by_key[key]
                         result, errors = [], []
                         for row in rows[:limit]:
                             relative = row["path"]
-                            self._append_legacy_page_item(relative, self.root / relative, key, result, errors, payloads=payloads)
+                            there &= self._append_legacy_page_item(relative, self.root / relative, key, result, errors, payloads=payloads)
                         pages[key] = self._legacy_page_report(rows, limit, fast_revision, key, result, errors)
-                    return pages
+                    if there:
+                        return pages
             with kept_files.transaction(t.owner_root, scope="user", durable=False) as conn:
                 complete = self._rt_refresh(conn)
                 revision = self._rt_meta(conn, "revision", "0")
