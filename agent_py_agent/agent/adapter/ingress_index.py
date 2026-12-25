@@ -587,7 +587,7 @@ def projection_batch(root, scope, source_token, expected, *, durable=False):
         yield conn
 
 
-def adopt_projection(root, scope, name, path, install, source_token, expected, publish=None):
+def adopt_projection(root, scope, name, path, install, source_token, expected, publish=None, *, tables):
     """首装的最后一批与接管同一提交；没有旧投影可接时只发布本次核完的代数。"""
     from ..user_space import kept_files
 
@@ -603,7 +603,7 @@ def adopt_projection(root, scope, name, path, install, source_token, expected, p
             publish(conn)
         installed = True
 
-    kept_files.adopt_tables(root, name, scope=scope, for_write=True, found=path.exists, install=install_checked)
+    kept_files.adopt_tables(root, name, scope=scope, for_write=True, found=path.exists, install=install_checked, tables=tables)
     if publish is not None and not installed:
         with projection_batch(root, scope, source_token, expected, durable=True) as conn:
             publish(conn)
@@ -755,7 +755,7 @@ class KeptIngressIndex:
                     conn.execute(stmt)
 
         adopt = partial(adopt_projection, root, "gateway", adoption, self.spool_root / "ingress" / "index.sqlite3",
-                        self._adopt_old_index, self._changes_token_in_tx)
+                        self._adopt_old_index, self._changes_token_in_tx, tables=_GW_INGRESS_DDL)
         with kept_files.read_connection(root, scope="gateway") as conn:
             expected, covered = self._changes_and_covered(conn)
         if covered == expected:

@@ -233,8 +233,10 @@ def _cmd_gateway_run_timed(args, cli, *, load_host=None) -> int:
                     host._install_health_meters()
                     from ..agent.common.capacity_profile import gateway_hosted_scope
                     from ..agent.gateway_parts.io import gateway_startup_retirement_scope
+                    from ..agent.user_space.gateway_db_rescue import open_gateway_records
 
                     stack.enter_context(gateway_hosted_scope())
+                    open_gateway_records(paths.root)
                     stack.enter_context(gateway_startup_retirement_scope(
                         paths, lifecycle, recheck_inventory=partial(host.recheck_stop_inventory, paths, frozen),
                     ))

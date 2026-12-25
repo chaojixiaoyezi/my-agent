@@ -3098,7 +3098,8 @@ def _settle_kept_delivery_tables(spool_root, db_root, scope, pending_fam, sent_f
                                     (pending_fam.name, sent_fam.name)))
         return changes[pending_fam.name], changes[sent_fam.name]
 
-    adopt = partial(adopt_projection, db_root, scope, adoption, old_db, partial(_adopt_delivery_cookie, old_db), source_token)
+    adopt = partial(adopt_projection, db_root, scope, adoption, old_db, partial(_adopt_delivery_cookie, old_db), source_token,
+                    tables=_CH_DELIVERY_DDL)
     # 改动号和目录写到的号是同一笔提交一起改的，要用一条语句一起看：分两条看，中间别人提交一笔，好好的目录就被当成过期的。
     with kept_files.read_connection(db_root, scope=scope) as conn:
         pending, sent, covered = conn.execute(

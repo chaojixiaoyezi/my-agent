@@ -2987,6 +2987,7 @@ def adopt_tables(
     scope: KeptScope = "user",
     for_write: bool = True,
     wait_ms: int | None = None,
+    tables: Sequence[str] = (),
 ) -> bool:
     key = f"{scope}:{root}:{name}"
     probe = _in_readonly_probe(root, scope)
@@ -3011,6 +3012,8 @@ def adopt_tables(
         return True
     with transaction(root, scope=scope, durable=has_older, wait_ms=wait_ms) as conn:
         first = not _query_family_enabled_in_db(conn, name, scope)
+        for statement in tables:  # 和标记同一笔：库刚被换掉时，绝不留下“已接手”而没有表的新库
+            conn.execute(statement)
         if readable:
             with older.one_source(name, conn):
                 install(conn, first, older)
@@ -3168,6 +3171,25 @@ def _insert_older_record(conn: sqlite3.Connection, family: KeptFileFamily, one: 
     if added:
         _after_gateway_upsert_in_tx(conn, family, one.key, one.body)
     return added
+
+
+# LLM: 坏库里抢救出来的行和升级时读旧文件走同一条路：定位表、“没办完”的标记跟着一起建好，新库里已经有的不动。
+# 函数用途: 把 (类, 键, 库里的内容, 改动时间) 放进网关的新库，返回放回了几条；看不懂的那一条跳过并记日志。
+def put_back_rows(
+    root: Path, rows: Iterable[tuple[str, str, bytes, int]], *, families: Mapping[str, KeptFileFamily] = FAMILIES,
+) -> int:
+    known = {family.name: family for family in families_for_scope("gateway", families)}
+    older, back = OlderFiles(), 0
+    with transaction(root, scope="gateway", durable=True) as conn:
+        for name, key, stored, mtime_ns in rows:
+            if name not in known:
+                continue
+            with older.one_source(f"{name}/{key}", conn):
+                body = known[name].plain(stored)
+                for whole in body.splitlines() if key.endswith(".jsonl") else (body,):
+                    json.loads(whole)  # 一条记录可能只剩前半截，库自己看不出来；残缺的不放回去
+                back += _insert_older_record(conn, known[name], _OlderRecord(key, Path(root), (0, 0, 0, mtime_ns), body, stored))
+    return back
 
 
 def _raise_clear_switch_error(family: KeptFileFamily, exc: BaseException) -> None:
