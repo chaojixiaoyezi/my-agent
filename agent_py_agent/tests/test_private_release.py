@@ -563,7 +563,7 @@ def test_update_fast_stop_decides_by_gateway_pid_after_cleanup(update_installati
                 installer.update_services(case.prefix)
             assert '遗留进程清理后仍在运行' in str(error.value)
             assert commands[:2] == [stop_command, ['cleanup']]
-            assert commands[2:] == [['gateway', 'start', '--ready-timeout', '60']]
+            assert commands[2:] == [['gateway', 'start', '--ready-timeout', '600']]
             assert (case.service / 'gateway.pid').exists() and stop_request.exists()
             assert not (case.service / 'maintenance_lock.json').exists()
         assert stop_timeouts == [installer._UPDATE_STOP_COMMAND_TIMEOUT_SECONDS]
@@ -580,7 +580,7 @@ def test_legacy_restore_tuple_always_removes_maintenance_lock(update_installatio
     monkeypatch.setattr(installer.subprocess, 'run', lambda command, **kwargs:
         commands.append(command) or subprocess.CompletedProcess(command, 0))
     assert installer.update_services(case.prefix, restore=(True, False, 'feishu')) == (True, False, 'feishu')
-    assert not lock.exists() and commands == [[str(case.prefix / 'bin/my-agent-preview'), 'gateway', 'start', '--ready-timeout', '60']]
+    assert not lock.exists() and commands == [[str(case.prefix / 'bin/my-agent-preview'), 'gateway', 'start', '--ready-timeout', '600']]
 
 
 @pytest.mark.parametrize('failed_component', ['gateway', 'adapter'])

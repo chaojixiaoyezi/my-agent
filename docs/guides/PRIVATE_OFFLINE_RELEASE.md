@@ -103,6 +103,8 @@ export PATH="$HOME/.local/bin:$PATH"
 新版 `drain.v1` 版本先排空请求再停止。更新器复用 canonical owner/runtime 服务目录，不用当前工作目录或安装器的 HOME 猜 PID 地址。
 旧版心跳丢失启动通道时，更新器明确从原 registry 的 `channels[].name` 快照迁移；空、非法或冲突记录会在停服务前拒绝更新。
 
+从 `20261222.2` 或更早的版本升上来时，第一次启动要先把旧的小文件接进数据库：普通机器几秒，几十万个旧文件的机器一两分钟。更新器最多等 10 分钟，就绪了马上往下走。每个人第一次说话时还会接一次自己的旧文件，普通用户不到一秒，只有他自己等。手工启动时用 `gateway start --ready-timeout 600`。
+
 `gateway stop` 不等于 `adapter stop`；通道是独立进程，停止 Gateway 后可能继续占用旧版运行时。自动更新分别控制两者。若已手工停止服务，更新后按需执行 `gateway start --ready-timeout 30`、`adapter start --channel feishu --daemon`。更新期间连接暂时中断，停止不删除飞书配置/凭据或记忆，恢复后须实测收发。
 
 安装器先核对包 SHA256 与逐文件清单，再复制到新的版本目录，最后原子切换 current。

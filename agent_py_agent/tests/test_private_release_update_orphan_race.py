@@ -381,18 +381,19 @@ def test_update_success_starts_stopped_gateway_and_configured_feishu_daemon(stop
     assert (case.prefix / 'current').resolve().name == 'test.2'
     assert case.commands == [
         ['gateway', 'stop', '--timeout', '3', '--kill'],
-        ['gateway', 'start', '--ready-timeout', '60'],
+        ['gateway', 'start', '--ready-timeout', '600'],
         ['adapter', 'start', '--daemon', '--channel', 'feishu']]
     assert not (case.service / 'maintenance_lock.json').exists()
     out = capsys.readouterr().out
     assert '离线更新完成，已在后台启动：Gateway、feishu 通道适配器（--daemon）' in out
+    assert out.index('数据多的机器要几分钟') < out.index('离线更新步骤：gateway start')
 
 
 def test_update_success_without_feishu_starts_gateway_only(stopped_installation, capsys):
     case = stopped_installation
     assert installer.main() == 0
     assert case.commands == [['gateway', 'stop', '--timeout', '3', '--kill'],
-                             ['gateway', 'start', '--ready-timeout', '60']]
+                             ['gateway', 'start', '--ready-timeout', '600']]
     assert '离线更新完成，已在后台启动：Gateway\n' in capsys.readouterr().out
 
 
@@ -421,7 +422,7 @@ def test_update_success_starts_enabled_supervisor_unit_only_for_this_prefix(stop
     unit.parent.mkdir(parents=True)
     unit.write_text(f'[Service]\nExecStart=:{target}/bin/my-agent gateway supervisor\n[Install]\nWantedBy=default.target\n')
     assert installer.main() == 0
-    assert case.commands[-1] == ['gateway', 'start', '--ready-timeout', '60']
+    assert case.commands[-1] == ['gateway', 'start', '--ready-timeout', '600']
     started = [command for command in case.systemctl if command[1] == 'start']
     assert started == ([['--user', 'start', 'my-agent-gw-supervisor.service']] if owned else [])
 
