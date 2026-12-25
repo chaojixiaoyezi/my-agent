@@ -339,7 +339,15 @@ _current_approval_roots_lock = threading.RLock()
 
 def _run_membership_stamp(index):
     revision = index.current_membership_revision()
-    info = index.path.stat(follow_symlinks=False)
+    try:
+        info = index.path.stat(follow_symlinks=False)
+    except FileNotFoundError:
+        from ..subagents.services.persistence.run_index import holds_no_runs
+
+        # 未派过子代理时读到的是虚拟空索引，没有 inode；有运行痕迹的缺库不能报空。
+        if holds_no_runs(index.workspace):
+            return None, None, revision
+        raise
     return info.st_dev, info.st_ino, revision
 
 
