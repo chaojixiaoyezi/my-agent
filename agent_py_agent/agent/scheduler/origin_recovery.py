@@ -107,7 +107,25 @@ def _verify_owner(home, run, address):
         raise KeyError('原聊天与当前身份登记不一致')
 
 
-# 函数用途: 仅允许丢失的那一行重建，尚未发表、指向别处或暂时读不出的会话不能顶替。
+# 函数用途: 坏掉的正文交给普通建档入口隔离；未发表的会话、前驱出错或暂时读不到都不能当成丢失。
+def _read_thread(threads, identifier):
+    from ..user_space import kept_files
+
+    row, error = threads.load_report_uncached(identifier)
+    if error:
+        if error.get('thread_id') == identifier and error['error_type'] in ('JSONDecodeError', 'UnicodeDecodeError'):
+            logger.warning('SCHEDULER_CHAT_UNREADABLE thread=%s path=%s error=%s',
+                           identifier, error['path'], error['error_type'])
+            return None
+        raise KeyError('监控会话读取失败')
+    if row is None:
+        path = threads.storage.thread_path(identifier)
+        if kept_files.active_ref(path) is not None and kept_files.exists(path):
+            raise KeyError('监控会话尚未发表')
+    return row
+
+
+# 函数用途: 只补缺失的那一行，保留下来的来源和执行会话都要与冻结记录一致。
 def _open_threads(agent, job, address):
     threads = agent.conversation_store.threads
     home = agent.home_paths
@@ -123,15 +141,11 @@ def _open_threads(agent, job, address):
                 or not any(all(getattr(row, k) == v for k, v in address.items()) for row in thread.channel_bindings)):
             raise KeyError('原聊天的当前绑定不一致')
 
-    source, error = threads.load_report_uncached(source_id)
-    if error:
-        raise KeyError('监控来源会话读取失败')
+    source = _read_thread(threads, source_id)
     if source is not None:
         validate(source)
     if plan_id != source_id:
-        plan, error = threads.load_report_uncached(plan_id)
-        if error:
-            raise KeyError('监控执行会话读取失败')
+        plan = _read_thread(threads, plan_id)
         if plan is not None:
             reference = plan.metadata.get(EXECUTION_ORIGIN_KEY)
             if (source is not None or plan.owner_id != home.owner_id or plan.owner_home != owner['owner_home']
@@ -189,6 +203,8 @@ def reopened_draft(service, run, execution, admitted_job):
         raise KeyError('监控与本轮来源不一致或已开工')
     try:
         agent = _repository_delivery_agent(repo)
+        if agent.conversation_store.storage.root != service.conversation_store.storage.root:
+            raise KeyError('监控会话不属于本工作区')
         address = _binding(repo, job, run)
         _verify_owner(agent.home_paths, run, address)
         source, plan_id = _open_threads(agent, job, address)

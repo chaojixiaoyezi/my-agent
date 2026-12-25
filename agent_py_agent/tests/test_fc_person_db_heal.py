@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.capability.config import CapabilityConfig
+from agent_py_agent.agent.contracts.local_channel import LOCAL_AGENT_USER_ID
 from agent_py_agent.agent.conversation import (
     BackgroundMainAgentRuntime,
     BackgroundMainAgentScheduler,
@@ -37,6 +38,7 @@ from agent_py_agent.agent.runtime_db.recovery_guard import (
     retire_idle_runtime_connections,
     sqlite_wakeup,
 )
+from agent_py_agent.agent.scheduler.dispatch import SchedulerTickPage, _dispatch_queued_runs
 from agent_py_agent.agent.scheduler.execution import prepare_execution, validate_delivery_origin
 from agent_py_agent.agent.scheduler.tool import ScheduleTool
 from agent_py_agent.agent.settings import AgentConfig
@@ -60,7 +62,7 @@ def _start(tmp_path, kind):
     agent._capability_config_runtime_snapshot = SimpleNamespace(config=CapabilityConfig(im_scheduled_tasks_background=True))
     agent.backend = _Backend()
     channels = agent.delivery_service = _RetryDelivery()
-    channels.status = 'sent'
+    channels.status = 'not_applicable' if kind == 'main' else 'sent'
     store, home = agent.conversation_store, agent.home_paths
     runtime = BackgroundMainAgentRuntime(agent=agent, store=store, channels=channels)
     scheduler = BackgroundMainAgentScheduler({'runtime': runtime, 'store': store, 'scheduler_service': agent.scheduler_service})
@@ -87,8 +89,8 @@ def _chat(case, kind):
     if kind != 'main':
         seed_provider_identity(case.home, ProviderIdentityRecord(provider='feishu', provider_subject_id=subject,
             owner_kind=case.home.owner_kind, owner_id=subject))
-    actor = 'ou_creator' if kind == 'group' else subject
-    identity = {'channel': 'chat' if kind == 'main' else 'feishu', 'channel_user_id': actor,
+    actor = 'ou_creator' if kind == 'group' else LOCAL_AGENT_USER_ID if kind == 'main' else subject
+    identity = {'channel': 'tui' if kind == 'main' else 'feishu', 'channel_user_id': actor,
         'channel_conversation_id': {'main': 'default', 'group': subject, 'user': 'oc_private', 'witness': 'oc_other'}[kind]}
     thread = case.store.threads.get_or_create({**identity, 'canonical_user_id': actor,
         'owner_id': case.home.owner_id, 'owner_home': str(case.home.owner_home_dir)})
@@ -462,3 +464,57 @@ def test_a_simultaneous_binding_write_wins(tmp_path, monkeypatch):
     monkeypatch.setattr(binding_recovery, '_scan', interleave)
     assert case.store.threads.resolve(**identity) is None
     assert kept_files.read(path) == b'{}'
+
+
+# 函数用途: 本机使用 TUI 的原通道和本地消息账；同一轮不能多记或改发给飞书。
+@pytest.mark.parametrize('damage', ['bad', 'both', 'root'])
+def test_local_tui_keeps_delivering_to_its_transcript(tmp_path, damage):
+    case = _start(tmp_path, 'main')
+    _old_threads(case)
+    source, identity = _chat(case, 'main')
+    job = _monitor(case, source, identity)
+    case.scheduler.tick(now=job['next_run_at'])
+    due = case.repo.get_job(job['job_id'])['next_run_at']
+    _damage(case, damage, source)
+    case = _start(tmp_path, 'main')
+    case.scheduler.tick(now=due)
+    case.scheduler.tick(now=due)
+    history, errors = case.repo.history(job_id=job['job_id'])
+    assert not errors and len(history) == 2
+    assert all(row['status'] == 'done' and row['transcript_delivered'] for row in history)
+    current = case.store.threads.resolve(**identity)
+    assert (current.thread_id == source.thread_id) == (damage == 'bad')
+    texts = [row.content for row in case.store.messages.recent(current.thread_id)]
+    assert texts.count('已按计划完成。') == (2 if damage == 'bad' else 1)
+    assert not any(ctx.channel == 'feishu' for ctx, _, _ in case.sent)
+
+
+# 函数用途: 网关分片派发必须从排队快照交接到唯一唤醒，监控可沿原会话或独立会话执行。
+@pytest.mark.parametrize('damage', ['plan', 'both', 'damaged_source'])
+def test_gateway_preparation_freezes_one_wake(tmp_path, damage):
+    case = _start(tmp_path, 'user')
+    _old_threads(case)
+    source, identity = _chat(case, 'user')
+    job = _monitor(case, source, identity)
+    case.scheduler.tick(now=job['next_run_at'])
+    due = case.repo.get_job(job['job_id'])['next_run_at']
+    if damage == 'plan':
+        kept_files.remove(case.store.storage.thread_path(job['thread_id']))
+    if damage == 'damaged_source':
+        kept_files.write(case.store.storage.thread_path(source.thread_id), b'{')
+    _damage(case, damage, source)
+    case = _start(tmp_path, 'user')
+    [queued] = case.repo.reserve_due_runs(now=due)
+    page = SchedulerTickPage(float('inf'), 1)
+    ready = _dispatch_queued_runs(case.agent.scheduler_service, now=due, limit=1, page=page)
+    [wake] = case.store.wakes.pending()
+    assert ready == [wake.wake_signal_id] and wake.root_task_id == queued['run_id']
+    run = case.repo.get_active_run(wake.root_task_id)
+    current = case.store.threads.resolve(**identity)
+    assert run and current and run['execution_context']['origin_thread_id'] == current.thread_id
+    assert (current.thread_id == source.thread_id) == (damage == 'plan')
+    case.scheduler.tick(now=due)
+    case.scheduler.tick(now=due)
+    [(sent, message, _)] = case.sent
+    assert sent.target == 'ou_home' and sent.thread_id == current.thread_id
+    assert '已按计划完成' in message.content
