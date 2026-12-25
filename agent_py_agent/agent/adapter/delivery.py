@@ -18,7 +18,6 @@ import stat
 import sys
 import threading
 import time
-import uuid
 from collections import deque
 from collections.abc import Callable, Iterable
 from concurrent.futures import wait
@@ -40,6 +39,7 @@ from ..gateway_parts.recovery_pending_index import directory_page, private_proje
 from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..io.readonly_sqlite import _regular_identity
 from ..runtime_db.schema import CH_DELIVERY_SQL
+from .dead_claims import claimant_name, release_dead_claims
 from .ingress_index import (
     RetainedLegacyProjection,
     adopt_projection,
@@ -869,6 +869,10 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
 
     def due_page(self, now: float, *, after: tuple[float, float, str] | None = None):
         return self._pending_page(limit=128, after=after, now=now)
+
+    # 函数用途: 从续点往后取一页还没到点的记录（认领着的、退避着的）。
+    def waiting_page(self, after: tuple[float, float, str]):
+        return self._pending_page(limit=128, after=after, now=float("inf"))
 
     def due_cleanup(self, now: float, *, after: tuple[float, float, str] | None = None):
         return self._pending_page(limit=1, now=now, after=after, cleanup=True)
@@ -2204,9 +2208,7 @@ class GatewayReplyDeliveryWorker(
         self._cleanup_interrupted = receipt_callbacks.cleanup_interrupted
         self._poll_interval = max(0.01, float(poll_interval))
         self.stream_preview_max_chars = 100
-        self._claim_owner = lease.owner or (
-            f"adapter-reply:{os.getpid()}:{uuid.uuid4().hex}"
-        )
+        self._claim_owner = lease.owner or claimant_name("adapter-reply")
         self._claim_ttl = lease.ttl_seconds
         self._stop = threading.Event()
         self._wake = threading.Event()
@@ -2694,6 +2696,7 @@ class GatewayReplyDeliveryWorker(
     # 函数用途: 有通知提前对账，无通知按原间隔兜底，结束时释放全部订阅。
     def _run(self) -> None:
         try:
+            release_dead_claims(self.store)
             while True:
                 self._wake.clear()
                 if self._send_signals:

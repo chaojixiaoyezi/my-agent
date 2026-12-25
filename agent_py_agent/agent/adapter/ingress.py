@@ -15,7 +15,6 @@ import re
 import stat
 import threading
 import time
-import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
@@ -29,6 +28,7 @@ from ..common.nofollow_fs import ensure_private_dir
 from ..gateway_parts.recovery_pending_index import directory_page
 from ..gateway_parts.request_owner_binding import REQUEST_OWNER_KEY, frozen_request_owner
 from ..settings.defaults import DEFAULT_RETENTION_SCAN_SLICE_MS
+from .dead_claims import claimant_name, release_dead_claims
 from .delivery import (
     GatewayClaimLeaseConfig,
     GatewayReplyDeliveryWorker,
@@ -737,6 +737,18 @@ class GatewayIngressStore:
         page = [record for record in records if record is not None and record.state not in _NON_DISPATCHABLE_STATES]
         return page, keys[-1] if len(keys) == limit else None
 
+    # LLM: 只有库里的记录才翻得了页；内存里的随进程一起没了，旧布局照旧等租约到期。
+    # 函数用途: 从续点往后取一页还没到点的记录（认领着的、退避着的）。
+    def waiting_page(
+        self, after: tuple[float, float, str],
+    ) -> tuple[list[GatewayIngressRecord], tuple[float, float, str] | None]:
+        kept_ctx = None if self.root is None else self._resolve_kept(create=False)
+        if kept_ctx is None or kept_ctx[1] is None:
+            return [], None
+        rows, next_after = kept_ctx[1].waiting_rows(after=after)
+        records = (self._decode_record_bytes(raw, key) for key, raw in rows)
+        return [record for record in records if record is not None], next_after
+
     # LLM: 调度使用独立 due 部分索引，前一批退避或有效租约不能饿死后面的活跃行。
     # 函数用途: 返回当前可尝试推进的有界候选，执行前仍走原 claim CAS。
     def due(self, now: float) -> list[GatewayIngressRecord]:
@@ -1370,9 +1382,7 @@ class GatewayAdapterDeliveryWorker:
         self._recover_auth = recover_auth
         self._config = config
         self._poll_interval = max(0.01, float(poll_interval))
-        self._claim_owner = lease.owner or (
-            f"adapter-ingress:{os.getpid()}:{uuid.uuid4().hex}"
-        )
+        self._claim_owner = lease.owner or claimant_name("adapter-ingress")
         self._claim_ttl = lease.ttl_seconds
         self._stop = threading.Event()
         self._wake = threading.Event()
@@ -1586,6 +1596,7 @@ class GatewayAdapterDeliveryWorker:
 
         config = self._runtime_config()
         self.store.audit_slice_ms = config.retention_scan_slice_ms
+        release_dead_claims(self.store)
         # 跨会话并发上限跟随宿主停止池。同一会话仍只派发一个队头，普通入站热调不占用停止槽。
         control_capacity = http_stop_lane_workers()
         auth_jobs: Queue[Callable[[Callable[[], bool]], None]] = Queue(maxsize=1)

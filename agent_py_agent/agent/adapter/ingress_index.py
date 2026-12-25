@@ -1066,6 +1066,26 @@ class KeptIngressIndex:
                 return []
             return [(str(r[0]), bytes(r[1]) if r[1] is not None else b"") for r in conn.execute(sql, args).fetchall()]
 
+    # LLM: 沿到点先后的索引翻页，只读还没到点的那一段；到点的、办完的一条也不碰。
+    # 函数用途: 从续点往后取一页还没到点的未完成记录。
+    def waiting_rows(
+        self, *, after: tuple[float, float, str], limit: int = 128,
+    ) -> tuple[list[tuple[str, bytes]], tuple[float, float, str] | None]:
+        from ..user_space import kept_files
+
+        with kept_files._borrow_read_connection(self.gw_root, "gateway") as conn:
+            if not self._has_table(conn, "gw_ingress_entries"):
+                return [], None
+            rows = conn.execute(
+                "SELECT e.due_at, e.created_at, e.ingress_id, k.body FROM gw_ingress_entries e "
+                "LEFT JOIN kept_files k ON k.family = ? AND k.key = e.ingress_id || '.json' "
+                "WHERE e.state != 'completed' AND (e.due_at, e.created_at, e.ingress_id) > (?, ?, ?) "
+                "ORDER BY e.due_at, e.created_at, e.ingress_id LIMIT ?",
+                (_KEPT_INGRESS_RECORD_FAMILY, *after, limit),
+            ).fetchall()
+        return ([(str(row[2]), bytes(row[3])) for row in rows if row[3] is not None],
+                (float(rows[-1][0]), float(rows[-1][1]), str(rows[-1][2])) if len(rows) == limit else None)
+
     def quarantine_expired(self, now: float) -> list[str]:
         from ..user_space import kept_files
 
