@@ -3219,14 +3219,14 @@ def _wake_reconcile_discovery_executor():
         return _WAKE_RECONCILE_DISCOVERY_EXECUTOR
 
 
-def _with_one_set_of_connections(work, *args):
+def _with_one_set_of_connections(work, args: tuple = ()):
     with sqlite_connection_scope(True):
         return work(*args)
 
 
 # 函数用途: 把一片维护工作交给上面那条线程。这一片里反复读写同一个人的库只开一次，做完就关，不给冷用户留连接。
-def submit_maintenance_slice(work, *args):
-    return _wake_reconcile_discovery_executor().submit(partial(_with_one_set_of_connections, work, *args))
+def submit_maintenance_slice(work, args: tuple = ()):
+    return _wake_reconcile_discovery_executor().submit(partial(_with_one_set_of_connections, work, args))
 
 
 # 冷观察索引沿原迁移事务补齐；规划拍至多投递一个维护片，不在读路径拿重建锁。
@@ -3257,7 +3257,7 @@ def _submit_observation_planning_repair(scheduler, after) -> None:
     if not slot.acquire(blocking=False):
         return
     try:
-        future = submit_maintenance_slice(_repair_observation_planning_page, scheduler.store.observations, after)
+        future = submit_maintenance_slice(_repair_observation_planning_page, (scheduler.store.observations, after))
     except Exception:
         slot.release()
         _HEARTBEAT_LOGGER.warning("observation planning repair submit failed", exc_info=True)
@@ -5644,7 +5644,7 @@ class _BackgroundSchedulerTickMixin:
             subagents, getattr(getattr(agent, "config", None), "lease_stale_without_heartbeat_seconds", None))
         try:
             future = submit_maintenance_slice(
-                _run_orphan_reclaim_slice, owner_home, sweep or _OrphanReclaimSweep(now), budget, *extra,
+                _run_orphan_reclaim_slice, (owner_home, sweep or _OrphanReclaimSweep(now), budget, *extra),
             )
         except Exception:
             _ORPHAN_RECLAIM_SLOT.release()
@@ -5867,7 +5867,7 @@ class _BackgroundSchedulerTickMixin:
             self._wake_reconcile_job = None
 
     def _submit_wake_reconcile_discovery(self, context, cursor):
-        return submit_maintenance_slice(_scan_wake_reconcile, context, cursor)
+        return submit_maintenance_slice(_scan_wake_reconcile, (context, cursor))
 
     # 函数用途: 沿作业游标对账一片候选；条数与墙钟双上限先到先停，但至少处理一个候选。
     def _apply_wake_reconcile_slice(self, agent, repo, job: _WakeReconcileJob, *, now: float, deadline: float) -> None:

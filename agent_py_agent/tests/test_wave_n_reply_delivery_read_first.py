@@ -65,7 +65,7 @@ def durable_io(reply_case, monkeypatch):
     begin, fsync = kept_files._begin_write, delivery.os.fsync
     statements, writes, connections = [], [], set()
 
-    def record_begin(db, path, wait_ms):
+    def record_begin(db, path, wait_ms, **options):
         if path == target:
             before = db.total_changes
 
@@ -77,7 +77,7 @@ def durable_io(reply_case, monkeypatch):
 
             connections.add(db)
             db.set_trace_callback(trace)
-        return begin(db, path, wait_ms)
+        return begin(db, path, wait_ms, **options)
 
     def record_fsync(fd):
         fsync(fd)

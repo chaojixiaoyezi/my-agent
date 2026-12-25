@@ -24,7 +24,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -311,6 +311,32 @@ def _return_inbox_after_receipt(
     release_gateway_inbox(gateway_paths_from_root(root, inbox_policy=policy), path.stem)
 
 
+# LLM: 库里的记录没有自己的锁文件，等的是整个网关库的写权。带着期限的请求先在期限内拿到写权，拿到了才算已经动手；
+#   拿不到就按“还没开始”拒绝。期限只管等锁：请求自己走得慢、锁却空着的，照样写。没有期限的写不多开一层。
+# 函数用途: 在期限内取得库的写权再写。
+@contextmanager
+def _kept_write_in_time(ref, deadline: float | None, *, blocking: bool, durable: bool) -> Iterator[None]:
+    armed = _armed_request_deadline() if blocking and ref is not None else None
+    if armed is not None and (armed.http or armed.cleanup):
+        armed_deadline = _effective_request_lock_deadline(armed)
+        limit = armed_deadline if deadline is None else min(armed_deadline, deadline)
+    else:
+        armed, limit = None, deadline
+    writing = ExitStack()
+    if ref is not None and limit is not None:
+        try:
+            writing.enter_context(_kept_files().transaction(
+                ref.root, scope=ref.family.scope, durable=durable,
+                wait_ms=max(0, int((limit - time.monotonic()) * 1000)),
+            ))
+        except BlockingIOError as error:
+            if armed is not None:
+                raise GatewayLockDeadlineExpired() from error
+            raise
+    with writing:
+        yield
+
+
 def write_json_file_atomic(
     path: Path, payload: dict, *, blocking: bool = True, deadline: float | None = None, sort_keys: bool = True,
     durability: str = "", inbox_paths: GatewayPaths | None = None,
@@ -333,7 +359,8 @@ def write_json_file_atomic(
         current, _readable, _raw, _version = _read_json_dict_unlocked_report(path)
         require_schema_generation(current)
         kept = _kept_files()
-        is_kept = kept.active_ref(path) is not None
+        ref = kept.active_ref(path)
+        is_kept = ref is not None
         if (prepared_path is not None or gateway_initial_write_path.get() == path) and (
             _version is not None or (kept.exists(path) if is_kept else (os.name == "nt" and os.path.lexists(path)))
         ):
@@ -355,9 +382,6 @@ def write_json_file_atomic(
                 record_canonical_change(path, blocking=blocking, deadline=deadline)
         with _ready_projection_scope(path, payload, blocking=blocking, deadline=deadline, after_ready=ready.callback,
                                      directory_before=directory_before):
-            # 先完成两种索引的可恢复登记，再标记进入 canonical 写入。
-            _mark_gateway_request_started()
-            check_io_deadline(deadline)
             options = {} if deadline is None else {"deadline": deadline}
             scoped = _GATEWAY_DURABILITY_WRITE.get()
             if not durability and scoped is not None and path == scoped[0]:
@@ -366,23 +390,32 @@ def write_json_file_atomic(
                 from .durable_commit import durable_writer_options
 
                 options.update(durable_writer_options(durability))
+            durable = "durable" in options or prepared_path is not None
             if write_stage is not None:
-                write_stage("write")
+                write_stage("write")  # 调用方可能在这一步开一笔更大的事务，函数返回后还接着用，所以排在自己取写权之前
             try:
-                if prepared_path is None:
-                    write_private_json_file_atomic_no_newline_unlocked(path, payload, sort_keys=sort_keys, **options)
-                elif is_kept:
-                    family_name = kept.active_ref(path).family.name
-                    kept.write(path, prepared_path.read_bytes(), mtime_ns=_kept_payload_mtime_ns(family_name, payload))
-                    _unlink_tmp_file(prepared_path)
-                else:
-                    # 首次发布的私有文件已经刷盘，仍通过原事务核对目标、代次和截止时间。
-                    prepared_path.replace(path)
+                with _kept_write_in_time(ref, deadline, blocking=blocking, durable=durable):
+                    # 先完成两种索引的可恢复登记，也拿到库的写权，再标记进入 canonical 写入。
+                    _mark_gateway_request_started()
+                    check_io_deadline(deadline)
+                    if prepared_path is None:
+                        write_private_json_file_atomic_no_newline_unlocked(path, payload, sort_keys=sort_keys, **options)
+                    elif is_kept:
+                        family_name = ref.family.name
+                        kept.write(path, prepared_path.read_bytes(), mtime_ns=_kept_payload_mtime_ns(family_name, payload))
+                        _unlink_tmp_file(prepared_path)
+                    else:
+                        # 首次发布的私有文件已经刷盘，仍通过原事务核对目标、代次和截止时间。
+                        prepared_path.replace(path)
             finally:
                 if write_stage is not None:
                     write_stage("release")
     # 唤醒是提交后的提示，消费者此时才可取得原请求文件锁。
     ready.close()
+    if is_kept and ref.family.name == "gateway_request_terminal":
+        from .recovery_pending_index import wake_terminal_waiters
+
+        kept.after_commit(ref.root, lambda: wake_terminal_waiters(ref.root, path.stem))
     _return_inbox_after_receipt(path, payload, inbox_paths=inbox_paths)
 
 
@@ -723,7 +756,8 @@ def update_json_file_atomic(
     ready = ExitStack()
     directory_before = pending_ready_directory_stamp(path)
     kept = _kept_files()
-    is_kept = kept.active_ref(path) is not None
+    ref = kept.active_ref(path)
+    is_kept = ref is not None
     with _locked_json_path(path, blocking=blocking):
         check_io_deadline(deadline)
         current, current_readable, raw_text, read_version = _read_json_dict_unlocked_report(
@@ -746,10 +780,11 @@ def update_json_file_atomic(
         check_io_deadline(deadline)
         with _ready_projection_scope(path, updated, blocking=blocking, deadline=deadline, after_ready=ready.callback,
                                      directory_before=directory_before):
-            _mark_gateway_request_started()
-            # 可选提交门只包最后的真实替换；原始读取、严格代次校验及写入去重保持原语义。
-            with commit_scope() if commit_scope is not None else nullcontext():
-                write_private_json_file_atomic_no_newline_unlocked(path, updated, sort_keys=True, **options)
+            with _kept_write_in_time(ref, deadline, blocking=blocking, durable=False):
+                _mark_gateway_request_started()
+                # 可选提交门只包最后的真实替换；原始读取、严格代次校验及写入去重保持原语义。
+                with commit_scope() if commit_scope is not None else nullcontext():
+                    write_private_json_file_atomic_no_newline_unlocked(path, updated, sort_keys=True, **options)
     ready.close()
     _return_inbox_after_receipt(path, updated)
     return updated
@@ -1112,6 +1147,29 @@ def _armed_request_deadline() -> _GatewayRequestDeadline | None:
 def gateway_request_effect_started() -> bool:
     record = _gateway_request_deadline()
     return record is not None and record.started
+
+
+# LLM: 要么全有要么全无的一笔写，提交之前出错会整笔退回，等于没有动过手；“已经动手”的标记要跟着退回，
+#   否则客户端被告知结果待确认，去查的却是一条不存在的回执。提交那一步自己报错时结果未知，标记留着。
+# 函数用途: 包住这样的一笔写；交出的函数在只剩提交时调用。
+@contextmanager
+def all_or_nothing_gateway_effect() -> Iterator[Callable[[], None]]:
+    record = _gateway_request_deadline()
+    started, only_commit_left = record is not None and record.started, False
+
+    def reach_commit() -> None:
+        nonlocal only_commit_left
+        only_commit_left = True
+
+    try:
+        yield reach_commit
+    except GatewayLockDeadlineExpired as error:
+        if not started and not only_commit_left:
+            error.effect_outcome = "not_started"
+        raise
+    finally:
+        if record is not None and not only_commit_left:
+            record.started = started
 
 
 def bind_gateway_http_effect_reference(reference: GatewayHTTPEffectReference) -> None:

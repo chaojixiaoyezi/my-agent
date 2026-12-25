@@ -55,6 +55,7 @@ from .io import (
     GatewayLockDeadlineExpired,
     _json_file_version,
     _read_json_dict_unlocked_report,
+    all_or_nothing_gateway_effect,
     bind_gateway_http_effect_reference,
     gateway_cleanup_deadline,
     gateway_post_action_commit_scope,
@@ -430,10 +431,11 @@ def _commit_fresh_gateway_input(paths, receipt, payload, prepare_request, *, res
     reservation = reserve_gateway_inbox(paths, prepared, source="receipt") if reserve_first else nullcontext()
     with reservation:
         if direct:
-            with kept_files.one_commit(paths.root):
+            with all_or_nothing_gateway_effect() as only_commit_left, kept_files.one_commit(paths.root):
                 # 中途出错整笔退回，等于没有受理；写完以后只剩提交本身，那一步报错才是结果待核实。
                 updated = _queue_prepared_request(paths, updated, create=not exists)
                 _record_input_submission_outcome(receipt.request_id, "unknown")
+                only_commit_left()
         else:
             # 原子写入可能在替换目标文件后报错，进入写入后保留未知态，等原回执对账。
             _record_input_submission_outcome(receipt.request_id, "unknown")
@@ -2156,10 +2158,17 @@ def _write_prepared_request(
     paths: GatewayPaths, receipt: GatewayInputReceipt, *, in_same_commit: Callable[[], None] | None = None,
 ) -> None:
     target = paths.inbox / f"{receipt.request_id}.json"
-    with kept_files.one_commit(paths.root):
-        write_json_file_atomic(target, receipt.prepared_request, durability="state")
-        if in_same_commit is not None:
-            in_same_commit()
+    armed_remaining = gateway_request_remaining_seconds()
+    wait_ms = None if armed_remaining is None else max(0, int(armed_remaining * 1000))
+    try:
+        with kept_files.one_commit(paths.root, wait_ms=wait_ms):
+            write_json_file_atomic(target, receipt.prepared_request, durability="state")
+            if in_same_commit is not None:
+                in_same_commit()
+    except BlockingIOError as exc:
+        if armed_remaining is not None and not isinstance(exc, GatewayLockDeadlineExpired):
+            raise GatewayLockDeadlineExpired() from exc
+        raise
     if receipt.state != "pending":
         from .inbox_fairness import track_gateway_inbox_requeue
 

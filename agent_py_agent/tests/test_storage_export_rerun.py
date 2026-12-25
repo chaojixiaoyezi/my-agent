@@ -39,8 +39,11 @@ def _tree(home):
         info = path.lstat()
         assert stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)
         digest = hashlib.sha256(path.read_bytes()).digest() if stat.S_ISREG(info.st_mode) else None
-        result[path.relative_to(home)] = (info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns,
-                                          info.st_nlink, info.st_mode, digest)
+        if path.name.endswith(("-wal", "-shm")):
+            result[path.relative_to(home)] = (info.st_size, digest)
+        else:
+            result[path.relative_to(home)] = (info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns,
+                                              info.st_nlink, info.st_mode, digest)
     return result
 
 

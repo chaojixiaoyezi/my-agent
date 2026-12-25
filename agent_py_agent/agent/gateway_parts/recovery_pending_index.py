@@ -131,6 +131,7 @@ def publishing_terminal_projection(root: Path, request_id: str):
                 waker()
             for waker in _CHANGE_WAKERS.get((key[0], "terminal_target"), ()):
                 waker(request_id)
+            wake_terminal_waiters(Path(root), request_id)
 
 
 def is_terminal_projection_publishing(root: Path, request_id: str) -> bool:
@@ -373,7 +374,7 @@ def register_recovery_target_waker(root: Path, kind: str, waker: Callable[[str],
 
 def register_terminal_target_waker(root: Path, waker: Callable[[str], None]) -> Callable[[], None]:
     """与原投影通知共用锁和注销协议；只给需要精确提示的消费者传原请求文件名。"""
-    return register_recovery_target_waker(root, "terminal", waker)
+    return register_ordered_waker(_CHANGE_WAKERS_LOCK, _CHANGE_WAKERS, (str(Path(root)), "terminal_waiter"), waker)
 
 
 # LLM: B5B：写等待“含失败”。with 体在拿到写权之前抛出（锁等待截止、忙、连接前核验失败）时，按请求到失败的时长
@@ -1964,3 +1965,12 @@ def record_canonical_change(path: Path, *, blocking: bool = True, deadline: floa
         waker()
     for waker in _CHANGE_WAKERS.get((str(root), f"{kind}_target"), ()):
         waker(path.stem)
+    if kind == "terminal":
+        wake_terminal_waiters(root, path.stem)
+
+
+# LLM: 停止车道等某条终态时登记在这里。旧布局写前就提示；记录在库里时只在最外层提交之后提示，投影和对账两条车道另有提交后的提示。
+# 函数用途: 告诉等着这条终态的一方，它已经写下。
+def wake_terminal_waiters(root: Path, request_id: str) -> None:
+    for waker in _CHANGE_WAKERS.get((str(root), "terminal_waiter"), ()):
+        waker(request_id)

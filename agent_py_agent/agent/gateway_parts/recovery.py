@@ -4528,6 +4528,7 @@ def _unlink_source_chunk_after_commit(source: Path) -> None:
         source.unlink(missing_ok=True)
     except OSError:  # keep: chunk bytes are already durable in kept_files; cleanup retries on next pass
         pass
+    release_moved_lock_sidecar(source)
 
 
 def repair_gateway_chunk_projection(

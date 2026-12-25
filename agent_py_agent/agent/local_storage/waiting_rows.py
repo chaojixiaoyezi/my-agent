@@ -55,7 +55,7 @@ def hold(store: LocalStore, rows: list[LocalRecordInput | LocalRecordLogInput]) 
     return True
 
 
-def _asked(owner_root: Path, question: str, *values: object) -> list[tuple]:
+def _asked(owner_root: Path, question: str, values: tuple[object, ...] = ()) -> list[tuple]:
     with kept_files.read_connection(owner_root, scope="user") as conn:
         return [tuple(row) for row in conn.execute(question, values)]
 
@@ -73,7 +73,7 @@ def take(store: LocalStore) -> None:
         return  # 还没有运行库，就没有排着的；查一下不能替他建一个
     owner_root, name = place
     while waiting := _asked(owner_root, "SELECT seq, body FROM search_rows_waiting WHERE store=? ORDER BY seq LIMIT ?",
-                            name, _PAGE_WRITES_COUNT):
+                            (name, _PAGE_WRITES_COUNT)):
         rows: list[LocalRecordInput | LocalRecordLogInput] = []
         for seq, body in waiting:
             try:

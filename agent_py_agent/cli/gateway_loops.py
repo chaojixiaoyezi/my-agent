@@ -7020,7 +7020,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         # 完整遍历会使规划游标回到首位，学习工位单独保留活跃 owner 的到达顺序。
         key, selected = pending.popitem(last=False)
         self._learning_repair_future = submit_maintenance_slice(
-            self._run_learning_repair, selected, min(budget, STORAGE_LANE_SLICE_MS / 1000.0),
+            self._run_learning_repair, (selected, min(budget, STORAGE_LANE_SLICE_MS / 1000.0)),
         )
         self._learning_repair_scheduler = selected
 
