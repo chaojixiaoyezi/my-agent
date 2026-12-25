@@ -982,7 +982,7 @@ def _settle_terminal_queued_input(paths: GatewayPaths, receipt: GatewayInputRece
 # 函数用途: 没有引导认领过的输入随它的请求结束。调用方持着入口锁，已核实终态在、热区空。
 def _write_unclaimed_input_settled(paths: GatewayPaths, receipt: GatewayInputReceipt) -> None:
     # 这正是 _is_settled_terminal_unknown 的结清条件，写下这一版的同时就确认。
-    with kept_files.one_commit(paths.root):
+    with _one_commit_in_time(paths):
         _write_terminal_unknown(paths, receipt, None)
         written = gateway_input_receipt_path(paths, receipt.request_id)
         if kept_files.active_ref(written) is not None:
