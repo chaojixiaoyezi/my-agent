@@ -1,6 +1,7 @@
 """后台来源共用路由合同：精确线程绑定优先，owner 按需读取，真实调用携带所选地址。"""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -170,7 +171,7 @@ def test_run_wake_signal_passes_owner_route(monkeypatch):
             run_once=lambda _params: None,
         ),
         "store": SimpleNamespace(
-            claims=SimpleNamespace(),
+            claims=SimpleNamespace(holding=lambda _scope_id: nullcontext()),
             # 7.10 起执行前按 id 重读原待处理信封；此处信封仍 pending，原样返回。
             wakes=SimpleNamespace(
                 mark_handled=lambda *a, **k: None,

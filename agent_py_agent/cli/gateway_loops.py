@@ -3176,12 +3176,12 @@ class _RuntimeWakeNotice:
 class _RingingEvent(threading.Event):
     # 函数用途: 记住要响的那只铃。
     def __init__(self, bell: threading.Event) -> None:
-        super().__init__()
+        threading.Event.__init__(self)
         self._bell = bell
 
     # 函数用途: 先置位再响铃，被叫醒的一方一定看得到。
     def set(self) -> None:
-        super().set()
+        threading.Event.set(self)
         self._bell.set()
 
 

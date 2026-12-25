@@ -102,7 +102,7 @@ def test_gateway_client_memory_uses_resolved_owner_agent(monkeypatch) -> None:
     assert saved.ok is True and saved.records[0]["entry_id"] == "m-2"
 
 
-def test_gateway_client_history_returns_only_complete_foreground_turns(monkeypatch) -> None:
+def test_gateway_client_history_returns_only_complete_foreground_turns(monkeypatch, tmp_path) -> None:
     rows = [
         SimpleNamespace(
             role="user",
@@ -137,6 +137,7 @@ def test_gateway_client_history_returns_only_complete_foreground_turns(monkeypat
 
     class Store:
         def __init__(self, *args, **kwargs):
+            self.storage = SimpleNamespace(bindings_path=tmp_path / "bindings.json")
             self.threads = _StoreDomain(resolve_report=self._fake_resolve_thread_report)
             self.messages = _StoreDomain(history_page_report=self._fake_history_page_report)
 

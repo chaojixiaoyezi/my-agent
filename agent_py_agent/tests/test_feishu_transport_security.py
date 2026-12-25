@@ -192,7 +192,7 @@ def test_gateway_reply_watcher_error_diagnostic_has_no_raw_text(tmp_path, caplog
     def fail(*_):
         raise ValueError('OWNED_PRIVATE_SENTINEL')
     worker = GatewayReplyDeliveryWorker(store, poll_response=lambda _: None, deliver_response=fail)
-    worker._start_dispatch = lambda record, _text, _message: record
+    worker._start_dispatch = lambda record, _text, _message, _draft=None: record
     pending = PendingGatewayReply('owned-request', 'feishu', 'ou_owned', 'om_owned')
     assert worker._dispatch_message(pending, '合成回复', ('final', 0))[1] is False
     assert 'OWNED_PRIVATE_SENTINEL' not in caplog.text
