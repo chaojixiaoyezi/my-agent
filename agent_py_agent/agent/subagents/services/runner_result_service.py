@@ -116,9 +116,20 @@ def _abandon_inactive_duplicate_attempt(manager, task, params) -> None:
             current.runner_abandoned_attempt_ids.append(attempt_id)
 
     try:
+        if _still_reserved(manager.runtime_db, attempt_id):
+            return
         manager.mutate(task.id, reducer)
     except Exception:
         return
+
+
+# LLM: 只读 RuntimeDB 的准确执行轮：pending 且未结束 = 预留了、从没激活过。数据库被锁、句柄用尽时启动失败，派工池会带着这个编号
+#   交回一份 BLOCKED 结果；孤儿监督随后沿用同一预留重派（reserve_runner_start）。这时把编号写进放弃名单，重派出来的执行轮
+#   一激活就被自己的停止核对拦下，任务永远停在 RUNNING（12-25 锁库 30 秒实测两个子代理）。读不到时由调用方原样放过，也不放弃。
+# 函数用途: 判断一份“非在途”结果说的执行轮其实还没启动过，编号仍留给重派使用。
+def _still_reserved(repo, attempt_id: str) -> bool:
+    attempt = repo.get_attempt(attempt_id) if repo is not None else None
+    return attempt is not None and attempt["status"] == "pending" and not attempt["ended_at"]
 
 
 # 函数用途: 判断一个 attempt 结果是否属于“无在途 attempt 且尚未登记放弃”的重复结果。

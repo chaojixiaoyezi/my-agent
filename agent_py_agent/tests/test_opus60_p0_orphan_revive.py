@@ -178,6 +178,8 @@ def test_dispatch_cli_catches_model_profile_error_and_blocks_runs(tmp_path, monk
 
 
 class _Manager:
+    runtime_db = None  # 显式无库的文件模式，和真实管理器同名
+
     def __init__(self, task):
         self.task, self.mutations = task, 0
 

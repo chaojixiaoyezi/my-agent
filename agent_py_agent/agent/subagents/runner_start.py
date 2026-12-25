@@ -91,8 +91,28 @@ def reserve_runner_start(
         run = repo.agent_run_for_run_id(run_id)
         if run is None:
             raise RuntimeConflictError("子代理缺少原 RuntimeDB run，不能预留执行轮")
+        _close_half_started_attempt(repo, task, run)
         attempt = repo.queue_pending_attempt(str(run["agent_run_id"]), source="runner_dispatch")
         return str(attempt["attempt_id"])
+
+
+# LLM: 激活分两步，都在 prepare_runner_attempt 的 creation guard 里：RuntimeDB 记 running 并取得执行锁，再把 RUNNING 和活动编号写进任务。
+#   第二步写不进去（硬盘满、打不开文件、库忙）时，这一轮在账上"运行中"、持锁的是活着的本进程，任务却还在待派，重派每次都被
+#   RuntimeExecutionBusyError 拒绝，要等到网关重启。调用方持 creation guard，所以没有人正走在两步之间；任务没有活动编号、没有待补的
+#   收口、本进程没有这一轮的线程登记，就是从没开工。别的进程持的锁不碰（活着的让它自己收，死了的归孤儿回收）。
+# 函数用途: 收掉只激活了一半、从没开工的执行轮，让这次重派拿到新编号。
+def _close_half_started_attempt(repo: object, task: object, run: object) -> None:
+    from ..concurrency.interrupt import is_interruptible_registered
+    from .services.runtime_closeout import pending_closeout
+
+    agent_run_id, attempt_id = str(run["agent_run_id"]), str(run["current_attempt_id"] or "")
+    lock = repo.get_agent_run_exec_lock(agent_run_id)
+    if (lock is None or lock["holder_instance"] != repo.instance_id or lock["attempt_id"] != attempt_id
+            or task.runner_active_attempt_id or pending_closeout(task) is not None
+            or is_interruptible_registered(f"subagent-runner-attempt:{task.id}:{attempt_id}")):
+        return
+    repo.settle_agent_attempt(agent_run_id=agent_run_id, attempt_id=attempt_id,
+                              payload={"reason": "start_not_published"})
 
 
 # LLM: 此检查服务于短锁内接纳/标记；实际激活必须继续在 DB 事务核对，不能把本次读取当激活权。
