@@ -547,7 +547,10 @@ def claim_request(
 #   这里出错时由调用方照常把它交给执行器。
 # 函数用途: 领到一条请求以后的记账和通知。
 def _note_claimed(paths: GatewayPaths, request_path: Path, claim: GatewayClaim, claimed_payload: dict) -> None:
-    from ..observability.concurrency_metrics import gateway_request_claimed, record_gateway_queue_wait
+    from ..observability.concurrency_metrics import (
+        gateway_request_claimed,
+        record_gateway_queue_wait,
+    )
     from . import request_timeline
     from .request_event_hub import notify_committed
 
