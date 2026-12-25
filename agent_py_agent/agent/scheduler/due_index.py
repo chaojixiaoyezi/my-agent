@@ -31,8 +31,10 @@ from ..common.step_looks import step_real_path
 from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..io.sqlite_connection import sqlite_error_details
 from ..io.sqlite_scope import (
+    DamagedProjection,
     current_sqlite_owner,
     ensure_private_sqlite_birth,
+    raise_projection_damage,
     rebuild_damaged_projection,
     scoped_budgeted_connection,
     sqlite_connection_factory,
@@ -912,27 +914,45 @@ class SchedulerClaimClock:
         self.path = path
 
     def exists(self) -> bool:
+        return self._file_info() is not None
+
+    # 函数用途: 沿用开库前的检查，留下报错时要核对的文件身份。
+    def _file_info(self):
         try:
             info = self.path.lstat()
+        # absent: 未播种的时钟本来就没有文件，首写才建。
         except FileNotFoundError:
-            return False
-        if not S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return None
+        if (not S_ISREG(info.st_mode) or info.st_nlink != 1
+                or os.name != "nt" and info.st_uid != os.geteuid()):
             raise SchedulerDueIndexError("scheduler claim clock is not a private regular file")
-        return True
+        return info
 
     def connect(
         self, *, write: bool = False, timeout: float = 5.0, deadline: float | None = None,
     ) -> sqlite3.Connection:
         from ..io.sqlite_pool import open_budgeted_sqlite
-        exists = self.exists()
-        if write and not exists:
+        info = self._file_info()
+        if write and info is None:
             ensure_private_sqlite_birth(self.path)
         uri = self.path.as_uri() + ("?mode=rw" if write else "?mode=ro")
         check_io_deadline(deadline)
         options = _open_options(deadline)
         if deadline is not None:
             timeout = max(0.0, min(timeout, deadline - time.monotonic()))
-        return open_budgeted_sqlite(self.path, uri, uri=True, isolation_level=None, timeout=timeout, **options)
+        try:
+            db = open_budgeted_sqlite(self.path, uri, uri=True, isolation_level=None, timeout=timeout, **options)
+        except sqlite3.DatabaseError as error:
+            raise_projection_damage(self.path, info, error)
+        db._clock_file = info
+        return db
+
+    # 函数用途: 损坏的时钟只留证据，身份和阶段仍取自主账，首写按原流程播种。
+    def _rebuild(self, damage):
+        kept = rebuild_damaged_projection(self.path, damage.error, lambda: {"source": "owner_scheduler_ledger"},
+                                          expected_identity=damage.identity)
+        if kept is not None:
+            _LOGGER.warning("SCHEDULER_CLAIM_CLOCK_DAMAGED kept_as=%s reason=%s", kept, damage.error)
 
     @contextmanager
     def _connection(self, *, write=False, timeout=5.0, deadline=None):
@@ -941,11 +961,25 @@ class SchedulerClaimClock:
         connect = partial(self.connect, write=write, timeout=timeout, deadline=deadline)
         with scoped_budgeted_connection(self.path, "clock_rw" if write else "clock_ro", connect,
                                         prepare=lambda db: _reset_timeout(db, timeout, deadline)) as db:
-            yield db
+            try:
+                yield db
+            except sqlite3.DatabaseError as error:
+                raise_projection_damage(self.path, db._clock_file, error, db)
 
     @contextmanager
     def write_scope(self, *, timeout: float = 5.0):
         """初始化与首次数据写共用事务，配额拒绝时不提交新 schema。"""
+        with ExitStack() as stack:
+            try:
+                conn = stack.enter_context(self._writer(timeout))
+            except DamagedProjection as damage:
+                self._rebuild(damage)
+                conn = stack.enter_context(self._writer(timeout))
+            yield conn
+
+    # 函数用途: 只在把连接交给调用方之前建表，不能在换库后重放调用方的业务。
+    @contextmanager
+    def _writer(self, timeout):
         with self._connection(write=True, timeout=timeout) as conn, conn:
             initialize = conn.execute("PRAGMA user_version").fetchone()[0] == 0
             if initialize:
@@ -975,12 +1009,31 @@ class SchedulerClaimClock:
                 conn.execute("PRAGMA user_version=1")
             yield conn
 
+    # 函数用途: 索引坏页可能到写入才发现。只在换库后按主账播种，不重做主账提交。
+    def write_projection(self, apply, old_size, *, timeout=None):
+        options = {} if timeout is None else {"timeout": timeout}
+        try:
+            with self.write_scope(**options) as conn:
+                return apply(conn, old_size)
+        except DamagedProjection as damage:
+            self._rebuild(damage)
+        with self.write_scope(**options) as conn:
+            return apply(conn, self.path.stat().st_size)
+
     @staticmethod
     def logical_bytes(conn: sqlite3.Connection) -> int:
         return conn.execute("PRAGMA page_count").fetchone()[0] * conn.execute("PRAGMA page_size").fetchone()[0]
 
     def apply_renewals(self, store: Mapping[str, Any]) -> Mapping[str, Any]:
         """只从已存在的权威时间表读取，并按当前活动身份叠合。"""
+        try:
+            return self._apply_renewals(store)
+        except DamagedProjection as damage:
+            self._rebuild(damage)
+            return store
+
+    # 函数用途: 读完本代续租再改事务里的行，坏页前读到的半份结果不能进入主账。
+    def _apply_renewals(self, store):
         from .repository import _claim_matches, _TrackedTable
 
         runs = store["runs"]
@@ -990,7 +1043,7 @@ class SchedulerClaimClock:
         if _sole_unleased_run(runs) is not None:
             return store
         # 只有写事务独占的行表可直接叠合，转成普通字典会丢失变更键和编码基座。
-        result = runs if isinstance(runs, _TrackedTable) else None
+        result = None
         with self._connection() as conn:
             # 安全创建空文件后，首个 schema 事务可能尚未提交。
             if not conn.execute("PRAGMA user_version").fetchone()[0]:
@@ -1002,12 +1055,15 @@ class SchedulerClaimClock:
                 if (isinstance(row, Mapping) and row.get("status") in {"claimed", "running"}
                         and _claim_matches(row, identity)):
                     if result is None:
-                        result = dict(runs)
+                        result = {} if isinstance(runs, _TrackedTable) else dict(runs)
                     result[key] = {
                         **row, "claim_expires_at": expiry,
                         "updated_at": max(updated, _positive_timestamp(row.get("updated_at"))),
                     }
-        if result is runs or result is None:
+        if result is None:
+            return store
+        if isinstance(runs, _TrackedTable):
+            runs.update(result)
             return store
         return {**store, "runs": result}
 
@@ -1016,6 +1072,14 @@ class SchedulerClaimClock:
         static_projection: tuple[str, float] | None = None,
     ) -> Mapping[str, Any]:
         """复核当前恢复片中的原 claim，一次连接内按主键查询。"""
+        try:
+            return self._selected_renewals(runs, claim_ids, deadline, static_projection)
+        except DamagedProjection as damage:
+            self._rebuild(damage)
+            return runs
+
+    # 函数用途: 只读本页领取，静态时间只写回同一代。
+    def _selected_renewals(self, runs, claim_ids, deadline, static_projection):
         from .repository import _claim_matches, _thaw_store_payload
 
         check_io_deadline(deadline)
@@ -1070,6 +1134,14 @@ class SchedulerClaimClock:
 
     def round_check_page(self, source, limit, deadline, *, now):
         """与 claim 原代次同事务维护的只读索引；旧代或未播种交给维护工位。"""
+        try:
+            return self._round_check_page(source, limit, deadline, now)
+        except DamagedProjection as damage:
+            self._rebuild(damage)
+            return None
+
+    # 函数用途: 在同一读事务内核对主账代次并挑出到期轮次。
+    def _round_check_page(self, source, limit, deadline, now):
         if not self.exists():
             return None
         with self._connection(timeout=0, deadline=deadline) as conn:

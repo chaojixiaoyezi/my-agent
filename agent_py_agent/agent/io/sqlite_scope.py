@@ -757,20 +757,58 @@ def connect_projection_sqlite(path, *, read_only=False, timeout=5, budgeted=Fals
         raise
 
 
-def rebuild_damaged_projection(path: Path, error: BaseException, rebuild_projection, *, keep_empty_source=False) -> None:
+# 函数用途: 把原生损坏码绑到报错的那一代，等事务和连接都退出后再换库。
+class DamagedProjection(sqlite3.DatabaseError):
+    # 函数用途: 保留开库时已有的身份和原始报错，不在出错后猜它开过哪个文件。
+    def __init__(self, path, info, error):
+        super().__init__(str(error))
+        self.path = path
+        self.identity = info.st_dev, info.st_ino
+        self.error = error
+
+
+# 函数用途: 仅 SQLite 自己报库坏时禁止关库合并日志，其他错误交还原调用者。
+def raise_projection_damage(path, info, error, conn=None):
+    if (info is None or isinstance(error, RuntimeDatabaseDeferred)
+            or sqlite_error_details(error)["sqlite_primary_code"] not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)):
+        raise error
+    if conn is not None:
+        suppress_close_checkpoint(conn._target if isinstance(conn, SQLiteConnectionLease) else conn)
+    raise DamagedProjection(path, info, error) from error
+
+
+# 函数用途: 清退同一路径的读写租期和池中空闲连接，不碰仍在使用的事务。
+def _retire_damaged_projection(path):
+    scope = current_connection_scope()
+    if scope is not None and _scope_owned(scope):
+        for key, entry in tuple(scope.entries.items()):
+            if key[2] == path and not entry.in_use:
+                suppress_close_checkpoint(entry.conn)
+                _discard_entry(scope, key)
+    sqlite_pool.invalidate(path)
+
+
+def rebuild_damaged_projection(path: Path, error: BaseException, rebuild_projection, *, keep_empty_source=False,
+                               expected_identity: tuple[int, int] | None = None) -> Path | None:
     """结构损坏的可重建投影先保全四文件，再发表空库，由调用方按规范来源重放；恢复不了时沿 error 报告原因。"""
-    request_runtime_db_recovery(path, reason="sqlite_structural_error")
     from .sqlite_recovery import recover_sqlite_database
 
-    if keep_empty_source:
-        report = recover_sqlite_database(path, automatic=True, rebuild_projection=rebuild_projection,
-                                         keep_empty_source=True)
+    if expected_identity is not None:
+        _retire_damaged_projection(path)
     else:
-        report = recover_sqlite_database(path, automatic=True, rebuild_projection=rebuild_projection)
+        request_runtime_db_recovery(path, reason="sqlite_structural_error")
+    report = recover_sqlite_database(path, automatic=True, rebuild_projection=rebuild_projection,
+                                     keep_empty_source=keep_empty_source, expected_identity=expected_identity)
     if report['status'] not in {'healthy', 'recovered', 'superseded'}:
         deferred = RuntimeDatabaseDeferred(str(report.get('reason', report['status'])))
         deferred.sqlite_recovery = report
         raise deferred from error
+    if report['status'] == 'recovered':
+        return path.with_name(report['backup'])
+    if expected_identity is not None and report['status'] == 'healthy':
+        # 回调也可能操作别的库，本库无损就保留原错误。
+        raise error
+    return None
 
 
 # LLM: 结构错误只对可重建写投影在 yield 之前恢复重试一次；shared（S3-11a）只改变物理连接的去向（停放复用），
