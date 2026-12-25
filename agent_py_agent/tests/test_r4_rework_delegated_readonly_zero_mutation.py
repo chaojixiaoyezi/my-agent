@@ -49,7 +49,8 @@ from pathlib import Path
 root = Path(sys.argv[1])
 files = {}
 for path in root.rglob("*"):
-    if path.is_file():
+    # -shm 是读者在共享内存里的登记，任何只读打开都会动它；内容在主文件和 -wal 里，一个字节都不许变。
+    if path.is_file() and not path.name.endswith("-shm"):
         with path.open("rb") as source:
             if sys.platform == "win32" and os.fstat(source.fileno()).st_size:
                 # 只读映射可读取 Windows 锁定的字节，也保留这些字节的原始摘要。
