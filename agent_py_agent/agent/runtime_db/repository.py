@@ -3940,7 +3940,7 @@ class RuntimeRepository(
                 task_run_id=str(row["task_run_id"] or ""),
                 payload={"status": "done", "run_status": run_status, **(payload or {})},
             )
-        note_orphan_change(self.db_path.parent)
+        self._note_orphan_change_after_commit()
         return {"settled": True, "attempt_id": normalized_attempt_id}
 
     # LLM: 终态与精确 attempt/status CAS 同事务；未启动回执另要求原 attempt 无 operation，UNKNOWN 锁不清除。
