@@ -58,6 +58,9 @@ _REGISTERED = {
     ("agent/conversation/claim_activity_projection.py", "_connection"): (1, "进程私有临时目录里的单条缓存连接，无人共用"),
     # 2026-12-23 fc 合并存储：一次性只读搬迁旧小库与退回 1208 离线导回旧文件，不走运行时共享池。
     ("agent/user_space/kept_files.py", "database"): (1, "一次性只读打开待退役的旧小库完成搬迁"),
+    # 2026-12-25：网关主库坏了自己换新。两处都在单实例启动锁里、连接池还没有打开这个库之前，用完即关。
+    ("agent/user_space/gateway_db_rescue.py", "_intact"): (1, "启动时整库查一遍，关上时不许把 WAL 并进坏库"),
+    ("agent/user_space/gateway_db_rescue.py", "_readable_rows"): (1, "启动时只读打开已改名留在旁边的坏库，读出还看得见的记录"),
     ("agent/adapter/ingress_index.py", "open_retired_sqlite"): (1, "一次性打开待退役的旧入站索引库完成搬迁"),
     ("agent/gateway_parts/runtime_file_retention.py", "_migrate_legacy_segment_index"): (1, "一次性只读打开旧段索引库完成搬迁"),
     ("agent/gateway_parts/runtime_file_retention.py", "export_terminal_segments_to_legacy"): (1, "退回 1208 离线导出旧段索引库"),

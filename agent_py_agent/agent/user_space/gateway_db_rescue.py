@@ -98,11 +98,11 @@ def _readable_rows(aside: Path) -> Iterator[tuple[str, str, bytes, int]]:
         for statement in _WAYS_THROUGH:
             try:
                 conn.execute("PRAGMA writable_schema=ON")  # 文件比开头写的页数短时默认整份拒读，这样前半段仍读得出来
-                numbers.update(number for (number,) in _until_damaged(conn, statement))
+                numbers.update(number for (number,) in _until_damaged(conn, statement, ()))
             except sqlite3.DatabaseError as error:  # keep: 这条路一步也走不通，换下一条；都走不通就是一条也没有
                 _LOGGER.warning("GATEWAY_DATABASE_WAY_CLOSED reason=%s", error)
         for number in sorted(numbers):
-            row = next(_until_damaged(conn, "SELECT family,key,body,mtime_ns FROM kept_files WHERE rowid=?", number), None)
+            row = next(_until_damaged(conn, "SELECT family,key,body,mtime_ns FROM kept_files WHERE rowid=?", (number,)), None)
             if row is None:
                 lost += 1
             else:
@@ -110,7 +110,7 @@ def _readable_rows(aside: Path) -> Iterator[tuple[str, str, bytes, int]]:
     _LOGGER.error("GATEWAY_DATABASE_READ kept_as=%s records_seen=%d records_unreadable=%d", aside, len(numbers), lost)
 
 
-def _until_damaged(conn: sqlite3.Connection, statement: str, *values: int) -> Iterator[tuple]:
+def _until_damaged(conn: sqlite3.Connection, statement: str, values: tuple[int, ...]) -> Iterator[tuple]:
     """逐行交回，走到坏页就停；不是坏页的错照样抛出。"""
     try:
         yield from conn.execute(statement, values)
