@@ -69,11 +69,14 @@ def take(home: Path) -> None:
         waiting = [tuple(row) for row in conn.execute(
             "SELECT seq, task_id, body FROM telemetry_rounds_waiting ORDER BY seq")]
         for (task_id, options), rounds in _by_task(waiting).items():
+            # 任务头没写成时，轮次水位也要退回，别让下次追加误判断档。
+            conn.execute("SAVEPOINT waiting_task")
             try:
-                with kept_files.transaction(owner_root, scope="user", durable=False):
-                    TaskCallInspector(home, **json.loads(options)).add_held_rounds(task_id, rounds, pack_db)
+                TaskCallInspector(home, **json.loads(options)).add_held_rounds(task_id, rounds, pack_db)
             except (ValueError, TypeError, KeyError, RecursionError) as exc:  # keep: 只少这个任务的几轮，别的任务照写
+                conn.execute("ROLLBACK TO waiting_task")
                 _LOG.warning("TASK_ROUNDS_NOT_KEPT task=%s rounds=%s error=%s", task_id, len(rounds), type(exc).__name__)
+            conn.execute("RELEASE waiting_task")
         if waiting:
             conn.execute("DELETE FROM telemetry_rounds_waiting WHERE seq<=?", (waiting[-1][0],))
 
