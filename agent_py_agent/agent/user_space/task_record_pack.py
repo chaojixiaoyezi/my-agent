@@ -443,7 +443,7 @@ def _write_page(root, page, borrow):
                     counts["locks_kept"] += 1
                     continue
                 counts["locks"] += 1
-    step_looks.forget_all()  # 月段文件夹可能就是这一页建的
+    step_looks.forget_all()  # 这一页收走了一些原件，这一步里早先看过的不再算数
     return counts
 
 

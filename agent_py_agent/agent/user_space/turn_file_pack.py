@@ -29,6 +29,7 @@ from ..common.bounded_read import read_at_most
 from ..common.json_io import locked_json_path, terminal_json_path
 from ..common.nofollow_fs import open_directory_beneath
 from ..common.safe_id import safe_id
+from ..common.settled_files import kind_now
 from ..io.sqlite_scope import sqlite_owner_lane
 from ..local_storage.cold_segment_engine import file_stamp, unlink_verified_leaf
 from ..local_storage.segment_store import SegmentStore
@@ -179,10 +180,11 @@ def read_packed_turn_file(path: str | Path) -> TurnFile | None:
     return read_packed_turn_files((path,)).get(Path(path))
 
 
-# LLM: 绝大多数人没有打包过；同一步里几处都来问，只看一眼。打包一页的人自己收尾时忘掉（见 step_looks.forget_all 的调用）。
+# LLM: 来问的人都是原件已经不在了才来：别的线程可能刚打完第一包、收走了原件，这一步里早先看到的“没有”答不了这个问题，
+#   所以每次都现在看一眼。
 # 函数用途: 这个人有没有某个流的月段文件夹。
 def has_packed_stream(root: Path, stream: str) -> bool:
-    return step_looks.kind(root / _SEGMENT_ROOT / "segments" / stream) in (stat.S_IFDIR, stat.S_IFLNK)
+    return kind_now(str(root / _SEGMENT_ROOT / "segments" / stream)) in (stat.S_IFDIR, stat.S_IFLNK)
 
 
 def read_packed_turn_files(paths) -> dict[Path, TurnFile]:
@@ -696,7 +698,7 @@ def _write_page(root, page):
                     page.keep("lock_busy", count=False)
                     continue
                 counts["locks"] += 1
-    step_looks.forget_all()  # 月段文件夹可能就是这一页建的
+    step_looks.forget_all()  # 这一页收走了一些原件，这一步里早先看过的不再算数
     return counts
 
 

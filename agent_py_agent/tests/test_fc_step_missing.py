@@ -16,6 +16,7 @@ from agent_py_agent.agent.runtime_db.recovery_guard import sqlite_wakeup
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.schema import runtime_db_path
 from agent_py_agent.agent.subagents.services.persistence.service import SubAgentPersistenceService
+from agent_py_agent.agent.user_space import task_record_pack, turn_file_pack
 
 KEPT_VIEW = False
 
@@ -93,6 +94,30 @@ def test_a_history_index_built_by_another_thread_is_not_called_lost(tmp_path):
 
         _elsewhere(build)
         assert task_history.read_manifest(root, thread, once_per_step=True)["count"] == 3
+
+
+def test_a_history_index_finished_by_another_thread_is_not_called_unfinished(tmp_path):
+    root, thread = tmp_path / "task_history" / "talk", SimpleNamespace(task_history_version=1)
+    root.mkdir(parents=True)
+
+    def write(incomplete):
+        (root / "index.json").write_text(json.dumps({"version": 1, "count": 3, "incomplete": incomplete}), encoding="utf-8")
+
+    write(True)
+    with sqlite_wakeup(True):
+        assert task_history.read_manifest(root, thread, once_per_step=True)["incomplete"] is True
+        _elsewhere(lambda: write(False))
+        assert task_history.read_manifest(root, thread, once_per_step=True)["incomplete"] is False
+
+
+def test_the_first_pack_made_by_another_thread_is_found_in_the_same_step(owner_home):
+    owner_home.mkdir(parents=True)
+    streams = task_record_pack.TASK_RECORD_STREAM, task_record_pack.TASK_MEMBER_STREAM, turn_file_pack.BUNDLE_STREAM
+    with sqlite_wakeup(True):
+        assert step_looks.entry(owner_home) is not None and step_looks.entry(owner_home / "archive") is None
+        assert not any(turn_file_pack.has_packed_stream(owner_home, stream) for stream in streams)
+        _elsewhere(lambda: [(owner_home / "archive" / "segments" / stream).mkdir(parents=True) for stream in streams])
+        assert all(turn_file_pack.has_packed_stream(owner_home, stream) for stream in streams)
 
 
 def _helpers(owner_home):

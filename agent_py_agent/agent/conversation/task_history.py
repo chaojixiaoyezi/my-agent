@@ -45,11 +45,11 @@ def _read(root: Path, parts: tuple[str, ...], *, once_per_step: bool = False):
     return value
 
 
-# LLM: 线程记录说已经有索引，这一步里记住的却是“没有”：多半是别的线程刚建好。现在再看一眼仍然没有，才是真的丢了。
+# LLM: 线程记录说已经有索引，这一步里记住的却是“没有”或“还没建完”：多半是别的线程刚建好。现在再看一眼仍然这样，才照着下结论。
 # 函数用途: 这个会话的历史索引清单；没建过索引的会话是 None。
 def read_manifest(root: Path, thread, *, once_per_step: bool = False):
     manifest = _read(root, ('index.json',), once_per_step=once_per_step)
-    if manifest is None and once_per_step and thread.task_history_version == 1:
+    if once_per_step and (thread.task_history_version == 1 if manifest is None else manifest.get('incomplete')):
         step_looks.forget_file(root / 'index.json')
         manifest = _read(root, ('index.json',), once_per_step=True)
     return manifest
