@@ -254,6 +254,7 @@ class Lab:
         self.peer = f"http://127.0.0.1:{port + 1}"
         self.config = self.root / "agent_config.yaml"
         self.calls, self.plans, self.hold = [], {}, {}
+        self.receipts = {}
         self.plans["oc_club-mon-script"] = [("run_command", {"command": "python3 ledger.py"})]
         self.offline = False
         self.collecting, self.release = threading.Event(), threading.Event()
@@ -439,15 +440,26 @@ class Lab:
             body["delivery_intent"] = "queue"
         code, data = self.request(person, "/ask", body, conversation=conversation)
         assert code < 300 and "request_id" in data, (code, data)
+        self.receipts[data["request_id"]] = data
         return data["request_id"]
+
+    def route(self, rid):
+        disposition = self.receipts[rid]["disposition"]
+        return ("/input-status/" if disposition == "active_turn_input" else "/result/") + rid
 
     def result(self, person, rid, timeout=60):
         def finished():
-            status, data = self.request(person, "/result/" + rid)
+            status, data = self.request(person, self.route(rid))
             # 旧网关从排队到运行的交接窗口可能短暂查不到结果，只观察同一请求，不重发。
             if status == 404:
                 return None
             assert status < 400, (person, rid, status, data)
+            if self.receipts[rid]["disposition"] == "active_turn_input":
+                if data["input_state"] in {"consumed", "terminal_unknown"}:
+                    return data
+                if data["input_state"] == "queued":
+                    self.receipts[rid] = data | {"disposition": "queued"}
+                return None
             return (
                 data
                 if data.get("status")

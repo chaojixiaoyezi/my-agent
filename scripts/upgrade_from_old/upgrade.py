@@ -107,7 +107,7 @@ def questions(lab, label):
         rid = record["request"]
         if rid:
             guest = "ou_red" if origin == "ou_blue" else "ou_blue"
-            code, data = lab.request(guest, "/result/" + rid)
+            code, data = lab.request(guest, lab.route(rid))
             checks[origin] = {"as": guest, "code": code, "value": data}
     save(lab.root / (label + "-isolation.json"), checks)
     return q
@@ -119,7 +119,7 @@ def readback(lab, q):
         now = q[who]["request"]
         saved[who] = {"aged": lab.request(who, "/result/" + rid)}
         if now:
-            saved[who]["recent"] = lab.request(who, "/result/" + now)
+            saved[who]["recent"] = lab.request(who, lab.route(now))
     return saved
 
 
