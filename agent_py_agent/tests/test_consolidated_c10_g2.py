@@ -893,7 +893,7 @@ def test_projection_recovery_hands_off_exact_actor_after_one_io_error(lane, monk
             original_write(claim.path, recovery._terminal_gateway_request_payload(
                 claim.request_id, read_json_file(claim.path), response,
             ))
-            first = recovery.recover_gateway_processing_requests_report(lane.paths, agent=None)
+            first = recovery.recover_gateway_processing_requests_report(lane.paths, agent=lane.agent)
             assert first.load_errors
         else:
             finish(lane, claim, response)
@@ -903,11 +903,26 @@ def test_projection_recovery_hands_off_exact_actor_after_one_io_error(lane, monk
         assert failures == [True]
         assert exact in worker._CLAIM_EPOCHS
         canonical = lane.paths.terminal / claim.name
+        assert not kept_exists(canonical)
+        assert not kept_exists(lane.paths.done / claim.name)
+        assert not kept_exists(lane.paths.responses / claim.name)
+        assert kept_exists(claim.path)
+
+        monkeypatch.setattr(
+            worker,
+            "_handle_gateway_request",
+            lambda *_a, **_kw: pytest.fail("model must not be called again during recovery"),
+        )
+        recovered = recovery.recover_gateway_processing_requests_report(lane.paths, agent=lane.agent)
+        assert recovered.load_errors == []
+        assert recovered.summary["archived"] == 1
+        assert not kept_exists(claim.path)
+        assert kept_exists(canonical)
         before = kept_bytes(canonical)
-        repairs = [recovery.repair_gateway_terminal_projections(lane.paths, agent=None) for _ in range(2)]
-        assert repairs == [(1, []), (0, [])]
-        assert kept_bytes(canonical) == before
+        assert read_json_file(canonical)["terminal_response"] == response
         assert read_json_file(lane.paths.responses / claim.name) == response
+        assert recovery.repair_gateway_terminal_projections(lane.paths, agent=lane.agent) == (0, [])
+        assert kept_bytes(canonical) == before
         if lane.scheduler is not None:
             drain(lane, key)
             assert lane.scheduler.sequencer.snapshot(key)["active"] is None

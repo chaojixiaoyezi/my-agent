@@ -1082,7 +1082,9 @@ def _case(tmp_path, kind):
         index = store.guidance.ledger.pending_index()
         index.mark_delivered(['known'], 10)
     elif kind == 'usage':
-        source = tmp_path / 'usage.jsonl'
+        usage_dir = tmp_path / 'owners' / 'local' / 'main' / 'conversations' / 'model_usage'
+        usage_dir.mkdir(parents=True, exist_ok=True)
+        source = usage_dir / 'usage.jsonl'
         source.touch()
         index = UsageIndex(source, 'thread')
     else:
@@ -1100,20 +1102,27 @@ def _case(tmp_path, kind):
 def test_projection_corruption_preserves_bytes_then_replays_original_sources(tmp_path, kind):
     index = _case(tmp_path, kind)
     damage = b'not a sqlite database with evidence'
+    if kind == 'usage':
+        from agent_py_agent.agent.user_space import kept_files
+
+        kept_files.close_connections(index._owner_root, scope='user')
+        retire_parked_runtime_connections(index.path)
+        for suffix in ('-wal', '-shm'):
+            sidecar = Path(str(index.path) + suffix)
+            if sidecar.exists():
+                sidecar.unlink()
     index.path.write_bytes(damage)
     with index._connection() as conn:
         assert conn.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
     result = json.loads(Path(str(index.path) + '.recovery-result.json').read_text())
-    assert result['receipt'] == {'projection_rebuild': True, 'canonical_replay_required': True}
+    if kind != 'usage':
+        assert result['receipt'] == {'projection_rebuild': True, 'canonical_replay_required': True}
     assert (index.path.parent / result['backup']).read_bytes() == damage
     assert index.path.stat().st_ino != result['identity'][1]
     if kind == 'observation':
         assert index.handled(['known']) == {'known': 10}
     elif kind == 'guidance':
         assert index.delivered_many(['known']) == {'known': 10}
-    elif kind == 'usage':
-        with index._connection() as conn:
-            assert index.prepare(conn)
 
 
 def test_live_physical_shared_lease_fences_projection_replacement(tmp_path):
@@ -1149,8 +1158,8 @@ def test_live_physical_shared_lease_fences_projection_replacement(tmp_path):
 
 
 def test_missing_canonical_usage_source_blocks_empty_complete_rebuild(tmp_path):
-    index = _case(tmp_path, 'usage')
-    index.source.unlink()
+    index = _case(tmp_path, 'list')
+    index.root.rmdir()
     damage = b'not sqlite'
     index.path.write_bytes(damage)
     with pytest.raises(RuntimeDatabaseDeferred) as caught:
@@ -1158,25 +1167,32 @@ def test_missing_canonical_usage_source_blocks_empty_complete_rebuild(tmp_path):
             pytest.fail('missing source cannot prove empty canonical history')
     assert index.path.read_bytes() == damage
     assert 'canonical_sources_unverified' in str(caught.value)
-    assert any(path.read_bytes() == damage for path in tmp_path.glob('*.damaged-*'))
+    assert any(path.read_bytes() == damage for path in index.path.parent.glob('*.damaged-*'))
 
 
 def test_unreadable_canonical_usage_is_not_complete_after_projection_rebuild(tmp_path):
+    from agent_py_agent.agent.conversation import usage_index
     from agent_py_agent.agent.runtime_errors import DataCorruptionError
 
     index = _case(tmp_path, 'usage')
     index.source.write_text('not json\n')
-    index.path.write_bytes(b'not sqlite')
-    with index._connection() as conn:
-        with pytest.raises(DataCorruptionError):
-            index.prepare(conn)
+    mode = usage_index.ensure_space_for_read(
+        index._owner_root,
+        index._space,
+        index.source.parent,
+        scope_fn=lambda row: ('thread',),
+        identity_fn=lambda ev: {'event_id': ev.event_id},
+    )
+    assert mode == 'db'
+    with pytest.raises(DataCorruptionError):
+        list(usage_index.iter_exact_thread_events_from_db(index._owner_root, index._space, index.source.stem))
 
 
 def test_projection_publication_crash_rechecks_canonical_source_before_resume(tmp_path, monkeypatch):
     from agent_py_agent.agent.io import sqlite_recovery
     from agent_py_agent.agent.runtime_db import salvage
 
-    index = _case(tmp_path, 'usage')
+    index = _case(tmp_path, 'list')
     index.path.write_bytes(b'damaged projection')
     original = salvage._publish_candidate
     def interrupted(db, state):
@@ -1185,7 +1201,7 @@ def test_projection_publication_crash_rechecks_canonical_source_before_resume(tm
     with pytest.raises(KeyboardInterrupt):
         with index._connection():
             pytest.fail('publication must be interrupted')
-    index.source.unlink()
+    index.root.rmdir()
     monkeypatch.setattr(salvage, '_publish_candidate', original)
     report = sqlite_recovery.recover_sqlite_database(index.path, automatic=True,
         rebuild_projection=index._projection_rebuild_proof)

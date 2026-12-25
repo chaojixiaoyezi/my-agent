@@ -11,7 +11,6 @@ import pytest
 from agent_py_agent.agent.gateway_parts import http_handlers, read_views
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.owner_scoped_pool import ActiveOwnerRegistry, discovery_record_scope
-from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space import storage_migration as migration
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.owner_resolver import (
@@ -19,14 +18,6 @@ from agent_py_agent.agent.user_space.owner_resolver import (
     resolve_owner_home_location,
 )
 from agent_py_agent.cli import gateway_loops as loops
-
-KEPT_VIEW = False
-
-
-@pytest.fixture(autouse=True)
-def _legacy_disk_layout():
-    with kept_files.writable_process_scope(False):
-        yield
 
 
 class Clock:
@@ -68,7 +59,9 @@ def _measure(run, patch):
     def wrapped(original, key):
         def count(*args, **kwargs):
             if threading.get_ident() == thread:
-                counts[key] += 1
+                target = str(args[0]) if args else ""
+                if not (key == "open" and target.startswith("/proc/self/fd/")):
+                    counts[key] += 1
             return original(*args, **kwargs)
         return count
 
@@ -221,14 +214,18 @@ def test_sweep_prioritizes_changed_directory_without_resetting_age(tmp_path, mon
         return name == "retired.json.lock", None
 
     monkeypatch.setattr(loops, "sweep_orphan_lock_name", check)
-    (paths.inbox / "young.json.lock").touch()
+    client_outbox = paths.root / "client_outbox"
+    control_ops = paths.root / "control_operations"
+    client_outbox.mkdir(parents=True, exist_ok=True)
+    control_ops.mkdir(parents=True, exist_ok=True)
+    (client_outbox / "young.json.lock").touch()
     assert not sweep.tick(now=10_000)
     assert sweep._next_pass_at == 10_500
-    (paths.processing / "retired.json.lock").touch()
+    (control_ops / "retired.json.lock").touch()
     for step in range(1, 31):
         sweep.tick(now=10_000 + step)
     assert sweep.removed_total == 1
-    assert visits == [(paths.processing, "retired.json.lock")]
+    assert visits == [(control_ops, "retired.json.lock")]
     assert sweep._next_pass_at == 10_500
     sweep.close()
 
@@ -250,7 +247,11 @@ def test_status_recounts_only_changed_folder_and_drops_incomplete_results(tmp_pa
     monkeypatch.setattr(os, "scandir", record)
     assert sample().data == {"pending": 3, "processing": 0}
     assert recorded == [paths.inbox]
+    prev_in, prev_proc = paths.inbox.stat().st_mtime_ns, paths.processing.stat().st_mtime_ns
     (paths.inbox / "new.json").rename(paths.processing / "new.json")
+    for directory, prev_ns in ((paths.inbox, prev_in), (paths.processing, prev_proc)):
+        if directory.stat().st_mtime_ns == prev_ns:
+            os.utime(directory, ns=(prev_ns + 1_000_000, prev_ns + 1_000_000))
     assert sample().data == {"pending": 2, "processing": 1}
     (paths.processing / "new.json").unlink()
     paths.processing.rmdir()
@@ -266,7 +267,10 @@ def test_status_never_publishes_capped_prefix(tmp_path, monkeypatch):
     sample = _status(context, monkeypatch)
     first = sample()
     assert first.coverage == "partial" and not first.data
+    prev_ns = context.paths.inbox.stat().st_mtime_ns
     (context.paths.inbox / "late.json").touch()
+    if context.paths.inbox.stat().st_mtime_ns == prev_ns:
+        os.utime(context.paths.inbox, ns=(prev_ns + 1_000_000, prev_ns + 1_000_000))
     for _ in range(8):
         clock.now += 2.0
         frame = sample()
@@ -336,7 +340,10 @@ def test_status_refuses_changed_or_unreadable_pair(tmp_path, monkeypatch):
 
     def change(*args, **kwargs):
         result = real(*args, **kwargs)
+        prev_ns = context.paths.processing.stat().st_mtime_ns
         (context.paths.processing / "late.json").touch()
+        if context.paths.processing.stat().st_mtime_ns == prev_ns:
+            os.utime(context.paths.processing, ns=(prev_ns + 1_000_000, prev_ns + 1_000_000))
         return result
 
     monkeypatch.setattr(http_handlers, "gateway_request_counts", change)

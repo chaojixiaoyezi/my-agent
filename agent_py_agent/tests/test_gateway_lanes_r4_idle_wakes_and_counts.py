@@ -169,9 +169,11 @@ class TestGatewayLanesR4IdleWakesAndCounts(unittest.TestCase):
                         sys.executable,
                         "-c",
                         (
-                            "import json, pathlib, sys; "
-                            "p = pathlib.Path(sys.argv[1]); "
-                            "p.write_text(json.dumps({'id': 'ext-rcpt-001'}), encoding='utf-8')"
+                            "import pathlib, sys; "
+                            "from agent_py_agent.agent.user_space import kept_files; "
+                            "from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic; "
+                            "kept_files.declare_writable_process(); "
+                            "write_json_file_atomic(pathlib.Path(sys.argv[1]), {'id': 'ext-rcpt-001'})"
                         ),
                         str(receipt_path),
                     ],
