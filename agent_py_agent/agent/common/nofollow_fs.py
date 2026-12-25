@@ -1013,6 +1013,7 @@ def open_private_lock_beneath_tightened(root: str | Path, relative_parts: tuple[
 # POSIX有fchmod时仍把存量0644锁收紧到0600，缺能力时跳过自愈。
 def _tightened_lock(descriptor: int, info: os.stat_result | None = None) -> int:
     try:
+        # absent: a system without fchmod cannot tighten an old lock; it is used as it is
         if os.name != "nt" and hasattr(os, "fchmod") and stat.S_IMODE((info or os.fstat(descriptor)).st_mode) & 0o077:
             os.fchmod(descriptor, 0o600)
     except OSError:  # keep: tightening an old lock is a bonus; taking the lock must not fail over it
@@ -1185,6 +1186,7 @@ def open_directory_beneath(
     expanded = Path(root).expanduser()
     absolute = Path(os.path.abspath(os.path.normpath(str(expanded))))
     descriptor, opened_depth = None, 0
+    # absent: without these two flags a link could be followed unseen, so every level is checked one by one below
     if not verify_identities and _supports_dir_fd() and getattr(os, "O_NOFOLLOW", 0) and getattr(os, "O_DIRECTORY", 0):
         descriptor, opened_depth = _open_deepest_directly(str(absolute), relative_parts)
         if descriptor is not None and opened_depth == len(relative_parts):

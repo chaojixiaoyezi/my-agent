@@ -238,12 +238,12 @@ _WAKE_OBJ_CACHE_MAX_ENTRIES_COUNT = 512
 _PLANNING_DIR_REVISIONS_MAX_DIRS = 8192
 _PLANNING_DIR_REVISIONS_LOCK = threading.Lock()
 _PLANNING_DIR_REVISIONS: OrderedDict[Path, int] = OrderedDict()
-_PLANNING_DIR_REVISION_COUNTER = itertools.count(1)
+_PLANNING_DIR_REVISION_NUMBERS = itertools.count(1)
 
 
 def bump_planning_dir_revision(directory: Path) -> int:
     with _PLANNING_DIR_REVISIONS_LOCK:
-        revision = next(_PLANNING_DIR_REVISION_COUNTER)
+        revision = next(_PLANNING_DIR_REVISION_NUMBERS)
         _PLANNING_DIR_REVISIONS[directory] = revision
         _PLANNING_DIR_REVISIONS.move_to_end(directory)
         while len(_PLANNING_DIR_REVISIONS) > _PLANNING_DIR_REVISIONS_MAX_DIRS:

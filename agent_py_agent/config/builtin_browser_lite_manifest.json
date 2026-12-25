@@ -19,8 +19,8 @@
   "sdk_distribution": "my-agent-plugin-api",
   "sdk_members": {
     "my_agent_plugin_api/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "my_agent_plugin_api/nofollow_fs.py": "cd70fdd19fd6fd4716bf58deb624952a1eff714fdfdaf686a97a4f937d840eb5",
-    "my_agent_plugin_api/path_access_policy.py": "9317ecc0c7d8ee6634a6147abc30717673ca70df45f765f519f42b6ba6776be6",
+    "my_agent_plugin_api/nofollow_fs.py": "6acba55e6293521fdb8585a3eca69ac4eff1044a5905caa6dbe799c384d8d22b",
+    "my_agent_plugin_api/path_access_policy.py": "95ec5b55baec01a388d7dbe5c6f22f04f6f96312df85fa2e862b65808b2c2dbf",
     "my_agent_plugin_api/workspace_read_context.py": "e9160b6888f84f6e7c156a916165004906d4857258a9f00467cd675c945e447f",
     "my_agent_plugin_api/workspace_write_context.py": "9783b614c1d8f15974e2f593d2d639c66c6e464e37eb0a52b80f7d8941e6f03c"
   }

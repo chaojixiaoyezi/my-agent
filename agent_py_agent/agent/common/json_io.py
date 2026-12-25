@@ -782,7 +782,7 @@ def append_private_text_unlocked(path: Path, content: str, *, deadline: float | 
 
 # 函数用途: 锁内私有追加的共用叶；newline="" 时按 content 的 UTF-8 字节原样落盘（不做平台换行转换）。
 def _append_private_unlocked(path: Path, content: str, *, deadline: float | None, newline: str | None) -> None:
-    flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0)
+    flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0)  # absent: only Windows has O_BINARY, elsewhere bytes are written as they are
     try:
         descriptor = os.open(path, flags)
     except FileNotFoundError:  # absent: the first line creates the file, private from birth; a missing folder stays an error
@@ -815,6 +815,7 @@ def append_private_jsonl_records_unlocked(path: Path, records: list[dict[str, ob
     # 尾部完整时一次打开就写完；没有文件、是链接、有半行时走下面原来的路。写用追加模式，不按先前看到的大小定位。
     if os.name != "nt":
         try:
+            # absent: only Windows has O_BINARY, elsewhere bytes are written as they are
             descriptor = os.open(path, os.O_RDWR | os.O_APPEND | _O_NOFOLLOW | getattr(os, "O_BINARY", 0))
         except FileNotFoundError:  # absent: the general way below creates the file
             descriptor = -1

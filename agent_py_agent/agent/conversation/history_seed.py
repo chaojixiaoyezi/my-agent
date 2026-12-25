@@ -107,8 +107,8 @@ def history_source_text_messages(source: ConversationHistorySource) -> tuple[tup
         for row in projected:
             if superseded_gateway_final(row, completed):
                 continue
-            role = str(getattr(row, "role", "") or "").strip().lower()
-            content = str(getattr(row, "content", "") or "")
+            role = str(getattr(row, "role", "") or "").strip().lower()  # absent: 没有角色的行不是对话正文，不进种子
+            content = str(getattr(row, "content", "") or "")  # absent: 没有正文的行按空正文处理，由下一行决定留不留
             if role in {"user", "assistant"} and (content or source.keep_empty_text):
                 messages.append((role, content))
     return tuple(messages)

@@ -713,14 +713,16 @@ def is_real_path(target: Path, *, strict: bool = False) -> bool:
 
 
 def _missing_in_a_real_folder(target: Path) -> bool:
-    missing, folder = str(target), str(target.parent)
-    while True:
+    missing = str(target)
+    for level in target.parents:
+        folder = str(level)
         try:
             return _kernel_path(folder) == folder and not os.path.lexists(missing)
         except FileNotFoundError:  # absent: this level is missing as well, the one above decides
-            missing, folder = folder, os.path.dirname(folder)
+            missing = folder
         except OSError:  # absent: the step-by-step way gives the exact answer or error
             return False
+    return False
 
 
 # 函数用途: 一次打开看清规范位置上的一个目录；没有、不是目录、路上有链接或系统答不了都是 None，由逐级查看的老路给准确答案。

@@ -96,11 +96,13 @@ def iter_provider_history_messages_from_rows(rows: Iterable[object]):
                 envelope = envelopes.get(identity) if identity else None
                 if envelope is not None:
                     if identity not in emitted:
+                        # absent: 没有附加信息的行就没有原生消息，交出空的
                         yield from provider_history_native_messages_from_metadata(getattr(selected[envelope], 'metadata', None))
                         emitted.add(identity)
                     continue
                 anonymous = anonymous_envelopes.get(_anonymous_row_key(row, index))
                 if anonymous is not None:
+                    # absent: 没有附加信息的行就没有原生消息，交出空的
                     yield from provider_history_native_messages_from_metadata(getattr(selected[anonymous], 'metadata', None))
                     continue
                 legacy = _legacy_row_message(row)
