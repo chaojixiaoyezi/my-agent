@@ -1,4 +1,9 @@
-"""Exact-release readback; absence of an authenticated offline tree never authorizes handoff."""
+"""Exact-release readback in a source checkout, where the original programs can be taken from Git.
+
+An installed package has no Git history and no sources. There the proof is the byte-for-byte check
+that fr_export._verify makes of every returned file; that the original releases read these files is
+proven before a release, by the same probes, in the checkout.
+"""
 from __future__ import annotations
 
 import json
@@ -13,6 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import fr_export_state as journal
+
+_CHECKOUT = Path(__file__).resolve().parents[3]
 
 
 class _FrozenSourceUnavailable(Exception):
@@ -71,9 +78,6 @@ class FrozenReaders:
     def _tree(self, release):
         if release in self.trees:
             return self.trees[release]
-        repo = Path(__file__).resolve().parents[3]
-        if not (repo / '.git').exists():
-            raise _FrozenSourceUnavailable
         if self.scratch is None:
             self.scratch = tempfile.TemporaryDirectory(prefix='fr-export-readback-')
         parent = Path(self.scratch.name)
@@ -89,7 +93,7 @@ class FrozenReaders:
             try:
                 subprocess.run(['git', '-c', 'protocol.allow=never', 'archive', '--format=tar', release,
                                 'agent_py_agent/__init__.py', 'agent_py_agent/agent', 'agent_py_agent/cli',
-                                'agent_py_agent/config', 'agent_py_agent/vendor'], cwd=repo, env=env, check=True,
+                                'agent_py_agent/config', 'agent_py_agent/vendor'], cwd=_CHECKOUT, env=env, check=True,
                                stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.DEVNULL, timeout=90)
             except (FileNotFoundError, subprocess.CalledProcessError) as exc:
                 raise _FrozenSourceUnavailable from exc
@@ -105,7 +109,10 @@ class FrozenReaders:
     def check(self, source, domain, old_reader):
         # The publishing path only accepts the mandatory two-release policy, never an optional reader.
         journal.need(type(old_reader) is OldReader, 'REGISTRY', source.watermark.domain)
-        old_reader.check_outputs(self, source, domain)
+        # 安装包里没有 Git 历史，取不出旧版程序。以前在这里拒绝，运行记录一打包（约一小时后）就退不回 1208。
+        # 走到这里时每个写回的文件都已逐字节核对过；旧版读得懂这些文件，由发版前的测试用真正的旧版证明。
+        if (_CHECKOUT / '.git').exists():
+            old_reader.check_outputs(self, source, domain)
 
     def check_release(self, source, domain, old_reader, release):
         name = source.watermark.domain

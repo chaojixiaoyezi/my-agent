@@ -230,6 +230,36 @@ def test_refused_old_reader_never_lowers_or_hands_off(toy, capsys):
     assert control.pending(toy.home)
 
 
+def _installed(toy, monkeypatch, tmp_path):
+    """像安装好的包那样：程序旁边没有 Git 历史，也没有源码。"""
+    monkeypatch.setattr(import_module(MODULE + '_old'), '_CHECKOUT', tmp_path / 'site-packages')
+
+
+def test_an_installed_package_hands_off_after_comparing_every_byte(toy, capsys, monkeypatch, tmp_path):
+    # 以前安装包一律以 EXPORT_READBACK_SOURCE_MISSING 拒绝：运行记录打包后（约一小时）就退不回 1208。
+    _installed(toy, monkeypatch, tmp_path)
+    rc, lines = _run(capsys)
+    assert (rc, lines[-1]['step']) == (0, 'handoff'), lines[-1]
+    assert toy.probes == [] and not control.pending(toy.home)
+    for root in toy.roots:
+        assert [json.loads(p.read_bytes()) for p in _targets(root)] == [
+            {'value': i + 1, 'subject': root.name} for i in range(len(KEYS))]
+        assert all(p.stat().st_mtime_ns == MTIME for p in _targets(root))
+
+
+def test_an_installed_package_still_refuses_a_file_that_differs(toy, capsys, monkeypatch, tmp_path):
+    _installed(toy, monkeypatch, tmp_path)
+    verify, target = toy.api._verify, _targets(toy.roots[0])[1]
+
+    def changed_meanwhile(*args):
+        target.write_bytes(b'{"value": 2, "subject": "somebody else"}')
+        return verify(*args)
+    monkeypatch.setattr(toy.api, '_verify', changed_meanwhile)
+    rc, lines = _run(capsys)
+    assert (rc, lines[-1]['code'], lines[-1]['domain']) == (1, 'EXPORT_DOMAIN_CONFLICT', NAME)
+    assert control.pending(toy.home) and all(wiring.markers(root)[0] == '3' for root in toy.roots)
+
+
 def test_default_registry_refuses_committed_rows_without_an_exporter(tmp_path, monkeypatch, capsys):
     ctx = wiring.setup_toy(tmp_path.resolve(), monkeypatch)
     wiring.seed(ctx.home, wiring.LOCAL, None)

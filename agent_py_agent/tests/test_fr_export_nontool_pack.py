@@ -6,6 +6,7 @@ import sys
 
 import pytest
 
+from agent_py_agent.agent.user_space import fr_export_old
 from agent_py_agent.agent.user_space.fr_export_old import FrozenReaders
 from agent_py_agent.agent.user_space.run_dir_pack import read_packed_run_files
 from agent_py_agent.tests.test_fr_monitor_run_pack import (
@@ -45,10 +46,14 @@ def _packed_nontool(tmp_path, monkeypatch, channel):
     return ctx, env, wiring, task, root, before
 
 
+@pytest.mark.parametrize("installed", [False, True], ids=["checkout", "installed"])
 @pytest.mark.parametrize("channel", CHANNELS)
-def test_1208_reads_nontool_pack_after_export_back(tmp_path, monkeypatch, capsys, channel):
+def test_1208_reads_nontool_pack_after_export_back(tmp_path, monkeypatch, capsys, channel, installed):
     ctx, env, wiring, task, root, before = _packed_nontool(tmp_path, monkeypatch, channel)
-    result = wiring.main(["storage", "export-back", "--all", "--json"])
+    with monkeypatch.context() as patch:
+        if installed:  # 安装包旁边没有 Git 历史；导回照样完成，真正的 1208 照样读得到。
+            patch.setattr(fr_export_old, "_CHECKOUT", tmp_path / "site-packages")
+        result = wiring.main(["storage", "export-back", "--all", "--json"])
     receipt = json.loads(capsys.readouterr().out.splitlines()[-1])
     assert result == 0 and receipt["step"] == "handoff", receipt
     with FrozenReaders() as readers:
