@@ -2691,7 +2691,7 @@ class SessionListIndex:
             assert t is not None
             fast_rows = None
             fast_revision = "0"
-            with kept_files._borrow_read_connection(t.owner_root, "user") as ro_conn:
+            with kept_files._borrow_read_connection(t.owner_root, "user") as ro_conn, one_read_snapshot(ro_conn):
                 if (
                     "_refresh" not in self.__dict__
                     and self._rt_meta(ro_conn, "complete") == "1"
@@ -2800,7 +2800,7 @@ class SessionListIndex:
             fast_keyed = None
             fast_shared: list = []
             fast_revision = "0"
-            with kept_files._borrow_read_connection(t.owner_root, "user") as ro_conn:
+            with kept_files._borrow_read_connection(t.owner_root, "user") as ro_conn, one_read_snapshot(ro_conn):
                 if (
                     "_refresh" not in self.__dict__
                     and self._rt_meta(ro_conn, "complete") == "1"

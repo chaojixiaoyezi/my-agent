@@ -82,6 +82,24 @@ def test_artifact_candidates_and_errors_agree(db, tmp_path, monkeypatch):
     assert writer.execute("SELECT count(*) FROM sessiontasklist_artifact_refs").fetchone()[0] == 1
 
 
+@pytest.mark.parametrize("batch", [False, True])
+def test_page_cursor_revision_matches_page_entries(db, tmp_path, monkeypatch, batch):
+    reader, writer = db
+    index = install_index(SessionListIndex(tmp_path, kind="thread", reader=lambda path: ({"id": path.name}, None)),
+                          "threadlist", tmp_path, writer, monkeypatch)
+    for name in ("a", "b", "c"):
+        (tmp_path / name).write_text("{}")
+    with writer:
+        writer.executemany("INSERT INTO threadlist_entries VALUES ('conv', ?, ?, '', '', 1)", [("a", 1), ("b", 2)])
+
+    def publish(conn):
+        conn.execute("UPDATE conv_list_meta SET value='2' WHERE key='revision'")
+        conn.execute("INSERT INTO threadlist_entries VALUES ('conv', 'c', 3, '', '', 1)")
+
+    interleave(reader, writer, "FROM threadlist_entries", publish)
+    page = index.first_pages([""], limit=1)[""] if batch else index.page(limit=1)
+    revision = json.loads(base64.urlsafe_b64decode(page["next_cursor"]))[1]
+    assert (page["items"][0]["id"], revision) in {("b", "1"), ("c", "2")}
 
 
 
