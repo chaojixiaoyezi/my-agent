@@ -94,7 +94,8 @@ def test_a_second_process_gets_its_turn_while_this_one_never_stops_writing(gatew
             writer.join(60)
 
     assert second.returncode == 0, second.stderr[-1500:]
-    assert float(second.stdout) < 1.5
+    # 写库的耐心是 30 秒，等满就失败。平时最多零点几秒；八组测试挤在四核上的机器量到过 7.4 秒，还是轮到了。
+    assert float(second.stdout) < 15
     assert len(written) > 40
 
 

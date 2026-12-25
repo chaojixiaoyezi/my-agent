@@ -271,7 +271,9 @@ import json, os, signal, sys
 from agent_py_agent.agent.adapter import delivery, feishu
 from agent_py_agent.agent.delivery import DeliveryContext, DeliveryService, ReplyEnvelope, build_default_channel_registry
 from agent_py_agent.agent.settings.config import AgentConfig
+from agent_py_agent.agent.user_space import kept_files
 
+kept_files.declare_writable_process()  # 和真的网关、飞书进程一样：能写这个人的库
 base, home, die_in = sys.argv[1:]
 feishu._FEIHSU_API_BASE = base
 if die_in:

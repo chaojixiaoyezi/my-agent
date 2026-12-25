@@ -30,6 +30,16 @@ def environment_fixture(service, entry, tmp_path):
     return environment, outside
 
 
+def _settled_records(store):
+    # 宿主进程此刻可能正在提交自己的退出记录，读到"提交日志待恢复"就再读；整条用例仍受总时限约束。
+    records, errors = store.list_records()
+    while errors and errors[0]["error_type"] == "ProcessSessionRedoPending":
+        time.sleep(0.01)
+        records, errors = store.list_records()
+    assert not errors, errors
+    return records
+
+
 def test_cancelled_preparation_handler_must_exit_before_environment_is_deleted(tmp_path):
     service = installed_manager(tmp_path)
     with activation_component(service, tmp_path, running=True, preparation=False) as state:
@@ -84,14 +94,14 @@ def test_successful_result_survives_consumption_failure_and_explicit_resubmit_on
         revision = service.catalog().revision
         first = service.command("/plugins disable sample-peek", revision=revision, request_id="disable")
         assert first["state"] == "succeeded" and first["cleanup_consumption"]["state"] == "pending", first
-        assert len(store.list_records()[0]) == 1
+        assert len(_settled_records(store)) == 1
         monkeypatch.setattr(ProcessSessionTransaction, "consume_cleanup", original)
         monkeypatch.setattr(service, "_prepare", lambda *_: pytest.fail("重送不能再执行原 handler"))
         query = service.command("/plugins status disable", revision="", request_id="query")
-        assert query["details"] == first["details"] and len(store.list_records()[0]) == 1
+        assert query["details"] == first["details"] and len(_settled_records(store)) == 1
         replay = service.command("/plugins disable sample-peek", revision=revision, request_id="disable")
         assert replay["details"] == first["details"] and replay["cleanup_consumption"]["state"] == "consumed"
-        assert not store.list_records()[0]
+        assert not _settled_records(store)
 
 
 def test_missing_original_executor_evidence_blocks_release_despite_cancelled_state(tmp_path):
@@ -121,12 +131,8 @@ def test_management_result_persistence_failure_never_consumes_resource_proof(tmp
         result = service.command("/plugins disable sample-peek", revision=service.catalog().revision, request_id="disable")
         assert result["state"] == "outcome_unknown", result
         assert service.installations.snapshot()[0].activation is None
-        # 宿主进程此刻可能正在提交自己的退出记录，读到"提交日志待恢复"就再读；整条用例仍受总时限约束。
-        records, errors = store.list_records()
-        while errors and errors[0]["error_type"] == "ProcessSessionRedoPending":
-            time.sleep(0.01)
-            records, errors = store.list_records()
-        assert not errors and len(records) == 1 and records[0]["termination"]["cleanup"]["confirmed"]
+        records = _settled_records(store)
+        assert len(records) == 1 and records[0]["termination"]["cleanup"]["confirmed"]
         assert "cleanup_consumption" not in result
 
 
@@ -139,7 +145,7 @@ def test_corrupt_persisted_success_does_not_authorize_consumption_on_resubmit(tm
                             lambda *_: (_ for _ in ()).throw(OSError("keep fixture evidence")))
         revision = service.catalog().revision
         first = service.command("/plugins disable sample-peek", revision=revision, request_id="disable")
-        assert first["state"] == "succeeded" and len(store.list_records()[0]) == 1
+        assert first["state"] == "succeeded" and len(_settled_records(store)) == 1
         with state["repo"].transaction() as conn:
             row = conn.execute("SELECT outcome_json FROM tool_operations WHERE operation_id=?",
                                (first["operation_id"],)).fetchone()
@@ -151,7 +157,7 @@ def test_corrupt_persisted_success_does_not_authorize_consumption_on_resubmit(tm
         monkeypatch.setattr(service, "_prepare", lambda *_: pytest.fail("坏结果不能触发 handler 重跑"))
         replay = service.command("/plugins disable sample-peek", revision=revision, request_id="disable")
         assert replay["state"] == "outcome_unknown", replay
-        assert len(store.list_records()[0]) == 1 and "cleanup_consumption" not in replay
+        assert len(_settled_records(store)) == 1 and "cleanup_consumption" not in replay
 
 
 def test_release_cas_and_receipt_roundtrip_cannot_clear_a_newer_installation(tmp_path):
