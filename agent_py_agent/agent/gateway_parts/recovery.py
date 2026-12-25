@@ -4523,11 +4523,15 @@ def _validated_terminal_chunk_target(paths: GatewayPaths, request_id: str, respo
     return target
 
 
-def _unlink_source_chunk_after_commit(source: Path) -> None:
+def _unlink_source_chunk_after_commit(source: Path, version) -> None:
     try:
-        source.unlink(missing_ok=True)
-    except OSError:  # keep: chunk bytes are already durable in kept_files; cleanup retries on next pass
-        pass
+        # 提交期间恢复线程可能又追加了中断事件，只清掉已经入库的那一版。
+        if (current := _chunk_path_version(source)) == version:
+            source.unlink(missing_ok=True)
+        elif current is not None:
+            raise BlockingIOError("gateway chunk stream changed before retirement")
+    except (OSError, DataCorruptionError) as exc:
+        _report_gateway_side_effect_error("retire_gateway_chunk", source.stem, exc)
     release_moved_lock_sidecar(source)
 
 
@@ -4546,16 +4550,20 @@ def repair_gateway_chunk_projection(
     target = _validated_terminal_chunk_target(paths, request_id, terminal_response)
     if kept_files.active_ref(target) is not None:
         close_chunk_stream(source)
-        if not source.is_file():
+        if (version := _chunk_path_version(source)) is None:
             return target if kept_files.exists(target) else None
-        raw = source.read_bytes()
+        with _open_chunk_for_compare(source) as handle:
+            _require_chunk_descriptor_version(handle, version[1])
+            raw = handle.read()
+            _require_chunk_descriptor_version(handle, version[1])
+        check_io_deadline(deadline)
         existing = kept_files.read_with_stat(target)
         if existing is not None:
             if existing[0] != raw:
                 raise DataCorruptionError("gateway chunk projection conflicts with source stream")
         else:
             kept_files.write(target, raw, durable=True)
-        kept_files.after_commit(paths.root, lambda: _unlink_source_chunk_after_commit(source))
+        kept_files.after_commit(paths.root, lambda: _unlink_source_chunk_after_commit(source, version))
         return target
     source_version, target_version = versions = (_chunk_path_version(source), _chunk_path_version(target))
     if source_version is None:
