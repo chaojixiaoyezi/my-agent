@@ -215,6 +215,13 @@ def recover_sqlite_database(path: Path, *, automatic: bool = False, rebuild_proj
                     state = {'identity': list(identity), 'backup': db.name + '.damaged-' + token,
                              'candidate': db.name + '.salvage-' + token,
                              'source_signature': salvage._source_content_signature(db)}
+                    if expected_identity is not None:
+                        # 时钟回拨也不能覆盖以前留下的证据，连同临时文件一起核对。
+                        for key in ('backup', 'candidate'):
+                            artifact = salvage._artifact(db, state, key)
+                            for suffix in salvage._RECOVERY_SUFFIXES:
+                                if os.path.lexists(f'{artifact}{suffix}') or os.path.lexists(f'{artifact}{suffix}.tmp'):
+                                    raise FileExistsError(f'sqlite_recovery_artifact_exists: {artifact}{suffix}')
                     salvage._save_state(db, state, 'backing_up')
                     salvage._copy_backup(db, salvage._artifact(db, state, 'backup'))
                     salvage._save_state(db, state, 'backed_up')
