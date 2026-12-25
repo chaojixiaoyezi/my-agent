@@ -57,16 +57,23 @@ def lane(tmp_path, request):
 
 
 def _step(paths, limit=16):
-    return recovery.repair_gateway_terminal_projections(paths, agent=None, slice_ms=5000, limit=limit)
+    return _visit(paths, limit, {})
+
+
+def _visit(paths, limit, page):
+    return recovery.repair_gateway_terminal_projections(paths, agent=None, slice_ms=5000, limit=limit, page_report=page)
 
 
 def _drain(paths, cursor):
     errors = []
     for _ in range(12):
-        errors.extend(_step(paths, 1)[1])
+        page = {}
+        errors.extend(_visit(paths, 1, page)[1])
         saved = io.read_json_snapshot(cursor).payload
-        if saved.get("caught_up"):
+        # 游标忙时盘上仍是上一轮的完成状态，须同时核对本轮回执。
+        if saved.get("caught_up") and not page["scan_pending"]:
             break
+    assert not page["scan_pending"], page
     assert saved["caught_up"] and not saved["settlement_pending"], saved
     return errors
 
@@ -131,7 +138,18 @@ def test_hourly_discovery_can_observe_late_completion_without_rebuilding_old_ans
     assert _step(paths) == (0, []) and index.quarantined_count("terminal") == 1
     later = time.time() + 3700
     monkeypatch.setattr(time, "time", lambda: later)
+    write_cursor = recovery._write_terminal_projection_cursor
+    deferred = []
+
+    def busy_once(path, state, *, blocking, step):
+        if not deferred:
+            deferred.append(state.quarantined)
+            raise BlockingIOError("游标本轮未写入")
+        return write_cursor(path, state, blocking=blocking, step=step)
+
+    monkeypatch.setattr(recovery, "_write_terminal_projection_cursor", busy_once)
     assert not _drain(paths, cursor)
+    assert deferred == [0]
     assert not index.quarantined_page("terminal")
     assert io.read_json_snapshot(cursor).payload["quarantined"] == 0
     assert len(paths.history.read_bytes().splitlines()) == 1

@@ -2317,6 +2317,52 @@ class _OldTerminalProjectionUnproven(RuntimeError):
     """超过补交窗口的旧投影缺少完整结算证明，不判定原件损坏。"""
 
 
+def _confirm_imported_terminal_marker(paths, canonical, index, version):
+    """旧盘只有三份文件的戳。原文和完整凭据都吻合时，只给凭据补上入库代次。"""
+    from ..contracts.optimization_contracts import require_schema_generation
+    from .response_renderer import project_gateway_terminal_display
+
+    key = canonical.name
+    items = [(family, key) for family in (
+        "gateway_request_terminal", "gateway_request_done", "gateway_request_failed",
+        "gateway_response", "gateway_terminal_complete",
+    )]
+    rows = kept_files.read_batch(paths.root, items)
+    terminal, done, failed, response, complete = items
+    if (terminal not in rows or rows[terminal][2] != version or response not in rows or complete not in rows
+            or (done in rows) == (failed in rows)):
+        return False
+    shown = done if done in rows else failed
+    try:
+        record, display, answer, marker = (json.loads(rows[item][0]) for item in (terminal, shown, response, complete))
+    except ValueError:  # keep: 旧凭据不全仍按原路径隔离，不从残片重造
+        return False
+    for value in (record, display, answer, marker):
+        if not isinstance(value, dict):
+            return False
+        require_schema_generation(value)
+    if ("kept_revisions" in marker or marker.get("capability_closeout_pending") is not False
+            or record.get("id") != canonical.stem or answer.get("id") != canonical.stem
+            or gateway_terminal_projection_folder(paths, answer).name != marker.get("projection_folder")
+            or not _same_gateway_terminal_outcome(record, display, paths=paths)
+            or project_gateway_terminal_display(record) != display
+            or not _same_terminal_response(None, canonical.stem, record.get("terminal_response"), answer)
+            or _capability_closeout_pending(record)):
+        return False
+    _validated_capability_closeout(record, owner_id=record.get("owner_id"), paths=paths)
+    marker["kept_revisions"] = {
+        "canonical_stamp": version, "projection_stamp": rows[shown][2], "response_stamp": rows[response][2],
+    }
+    with kept_files.transaction(paths.root, wait_ms=index._kept_wait_ms()) as db:
+        if kept_files.revisions(paths.root, items) != {item: row[2] for item, row in rows.items()}:
+            raise BlockingIOError("核对旧终态时记录已变更，留待下轮核对")
+        if not _kept_terminal_marker_current(db, key, marker):
+            return False
+        kept_files.write(_terminal_projection_marker_path(paths, canonical.stem),
+                         json.dumps(marker, ensure_ascii=False, sort_keys=True).encode())
+    return True
+
+
 def _check_old_terminal_evidence(paths, canonical, stamp, payload, now, *, cold_unavailable=False):
     # 只在原件和已知完成时间都足够旧时停放。重新发布、锁忙或根本不能核对原件版本时仍留原票。
     cutoff = now - _TERMINAL_UNPROVEN_AGE_SECONDS
@@ -2493,6 +2539,10 @@ def _repair_gateway_terminal_projection_page(
                 observed_stamp = projection_file_stamp(canonical)
                 try:
                     marker_matches = observed_stamp != "missing" and _terminal_projection_settled(paths, canonical)
+                    if (not marker_matches and observed_stamp not in {"missing", "invalid"}
+                            and kept_files.active_ref(canonical) is not None
+                            and gateway_record_mtime(canonical) < now_epoch - _TERMINAL_UNPROVEN_AGE_SECONDS):
+                        marker_matches = _confirm_imported_terminal_marker(paths, canonical, index, version)
                 except _TerminalStampUnavailable:
                     # 冷段失证不能补写热副本。仅对稳定旧版作调度停放，不标坏、不结清。
                     report = read_json_snapshot(canonical, context="gateway.recovery.terminal_projector.read",

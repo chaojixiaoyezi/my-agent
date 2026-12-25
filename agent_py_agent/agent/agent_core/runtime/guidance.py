@@ -1029,6 +1029,10 @@ def _pending_task_events(agent: object, params: object) -> list[WakeSignal]:
         # Filter by the exact durable task before applying the prompt batch cap;
         # another task's backlog must not hide this turn's event behind a global limit.
         signals, load_errors = store.wakes.pending_report(limit=0)
+        if load_errors:
+            from ...conversation.task_follow_up import task_wake_errors
+
+            load_errors = task_wake_errors(store, load_errors, {task_id})
     except Exception:
         return []
     if load_errors:

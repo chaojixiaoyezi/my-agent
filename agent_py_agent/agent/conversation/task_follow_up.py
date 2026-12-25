@@ -183,9 +183,23 @@ def _has_pending_wakes(agent: object, task_id: str, ignored: frozenset[str]) -> 
         return True
     if errors:
         lineage = frozenset(agent.subagent_run_ids_for_request(task_id))
+        errors = task_wake_errors(agent.conversation_store, errors, lineage | {task_id})
         _raise_unscoped(errors, lambda payload: _owned_elsewhere(payload, "root_task_id", task_id)
                         and not _finished_wake_of(payload, lineage))
     return False
+
+
+def task_wake_errors(store, errors, task_ids):
+    """只排除原回执能证明与当前收件人无关的坏件。"""
+    from .store_wake_publication import verified_unreadable_wakes
+
+    paths = {str(error["path"]) for error in errors if isinstance(error, dict) and error.get("path")}
+    if not paths:
+        return errors
+    known = verified_unreadable_wakes(store.storage, paths)
+    elsewhere = {path for path, (roots, signal) in known.items()
+                 if roots.isdisjoint(task_ids) and not _finished_wake_of(signal.to_dict(), task_ids)}
+    return [error for error in errors if not isinstance(error, dict) or str(error.get("path")) not in elsewhere]
 
 
 # LLM: 只看去重键：subagent-finished:<run_id>:… 且 run_id 在本任务血缘里，才算本任务子代理的完成唤醒。
