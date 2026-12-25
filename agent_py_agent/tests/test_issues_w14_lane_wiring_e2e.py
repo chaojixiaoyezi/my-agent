@@ -51,7 +51,6 @@ from agent_py_agent.agent.tooling.process_session_store import (
 )
 from agent_py_agent.agent.user_space import home_retention, storage_lanes
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
-from agent_py_agent.agent.user_space.owner_quota import owner_logical_usage_bytes
 from agent_py_agent.agent.user_space.owner_resolver import (
     OwnerIdentity,
     ensure_owner_home,
@@ -565,10 +564,15 @@ def _lane_service_clock(monkeypatch, *, on_lane=None):
     return wall_clock
 
 
+# 函数用途: 这个人散文件的合计字节。库文件不算：删掉的行把页留给以后用，文件不会马上变小。
+def _loose_bytes(home) -> int:
+    return sum(path.stat().st_size for path in Path(home).rglob("*") if path.is_file() and not path.name.startswith("runtime.db"))
+
+
 def test_controller_wires_all_lanes_and_preserves_second_owner(lane_world, monkeypatch):
     world = lane_world
     controller = _controller(world.home, monkeypatch)
-    before = owner_logical_usage_bytes(world.home.owner_home_dir, exact=True)
+    before = _loose_bytes(world.home.owner_home_dir)
     seen, revisited = set(), set()
     first_round_complete = repeated_all = False
     observed = set()
@@ -628,4 +632,4 @@ def test_controller_wires_all_lanes_and_preserves_second_owner(lane_world, monke
     assert repeated_all, '首轮真正完成后，必须再逐片走完全部车道并完成第二轮'
     assert marker['maintenance_partial'] is False
     _assert_retired(world)
-    assert owner_logical_usage_bytes(world.home.owner_home_dir, exact=True) < before
+    assert _loose_bytes(world.home.owner_home_dir) < before

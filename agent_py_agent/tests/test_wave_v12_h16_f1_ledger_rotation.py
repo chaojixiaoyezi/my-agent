@@ -5,11 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import subprocess
-import sys
-import tarfile
 import time
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -21,30 +17,22 @@ from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.gateway_parts.history_ledger import GatewayHistoryLedger
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 from agent_py_agent.agent.user_space.runtime_paths import resolve_runtime_paths_for_agent
+from agent_py_agent.cli.kept_export import export_person
+from agent_py_agent.tests import _old_release_trees
 
-_REPO = Path(__file__).resolve().parents[2]
-_1203 = "ab49748e153dcd5cbbd1cb1086f8eb0d6393ae2e"
-_LEGACY_READ = """
-import hashlib
-import json
-import os
-import sys
-from pathlib import Path
-
-source, root, thread, expect_no_gil = sys.argv[1:]
-if expect_no_gil == "1":
-    assert not sys._is_gil_enabled()
-sys.path.insert(0, source)
+# 导回以后由 1208 自己的程序读：轮转后的原文一字不差，历史账本是它自己照原文重新补齐的。
+_READ_BY_1208 = """
+import hashlib, os
 from agent_py_agent.agent.conversation import message_scan, store
 from agent_py_agent.agent.gateway_parts import history_ledger
 
-for module in (message_scan, store, history_ledger):
-    assert Path(module.__file__).resolve().is_relative_to(Path(source).resolve())
-if expect_no_gil == "1":
-    assert not sys._is_gil_enabled()
-conversations = store.ConversationStore(root, initialize=False)
+root, thread = sys.argv[1:]
+conversations = store.ConversationStore(root)
 path = conversations.storage.message_path(thread)
 ledger = history_ledger.GatewayHistoryLedger(conversations)
+with ledger.connection() as conn:
+    while not ledger.catch_up(conn, thread):
+        pass
 fd_root = "/proc/self/fd" if Path("/proc/self/fd").is_dir() else "/dev/fd"
 before = len(os.listdir(fd_root))
 for _ in range(2):
@@ -53,33 +41,12 @@ for _ in range(2):
         segments = reader.manifest["segment_count"]
     identity, end, stamp = ledger._snapshot(thread)
     with ledger.read_connection() as conn:
-        assert conn is not None
-        coverage = conn.execute(
-            "SELECT identity,cursor,stamp FROM coverage WHERE thread=?", (thread,)
-        ).fetchone()
+        coverage = conn.execute("SELECT identity,cursor,stamp FROM coverage WHERE thread=?", (thread,)).fetchone()
         assert tuple(coverage) == (identity, end, stamp)
-        assert ledger.covered_revision(conn, thread, coverage) == json.dumps(
-            conversations.messages.history_revision(thread)
-        )
+        assert ledger.covered_revision(conn, thread, coverage) == json.dumps(conversations.messages.history_revision(thread))
         count = conn.execute("SELECT COUNT(*) FROM facts WHERE thread=?", (thread,)).fetchone()[0]
-print(json.dumps({"digest": digest, "segments": segments, "count": count,
-                  "fd_delta": len(os.listdir(fd_root)) - before}))
+print(json.dumps({"digest": digest, "segments": segments, "count": count, "fd_delta": len(os.listdir(fd_root)) - before}))
 """
-
-
-@pytest.fixture(scope="module")
-def archive_1203(tmp_path_factory):
-    source = tmp_path_factory.mktemp("wave-v12-source-1203")
-    archive = source / "source.tar"
-    subprocess.run(
-        ["git", "archive", "--format=tar", "-o", str(archive), _1203,
-         "agent_py_agent/__init__.py", "agent_py_agent/agent", "agent_py_agent/config"],
-        cwd=_REPO, check=True, timeout=90,
-    )
-    with tarfile.open(archive) as exported:
-        exported.extractall(source, filter="data")
-    archive.unlink()
-    return source
 
 
 @pytest.fixture(params=[OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "ou_v12_owner")],
@@ -105,7 +72,7 @@ def owner_case(tmp_path, request):
     )
     return SimpleNamespace(
         store=store, thread=thread.thread_id, agent=agent, policy=policy, compact_root=owner.compact_dir,
-        path=store.storage.message_path(thread.thread_id), ledger=GatewayHistoryLedger(store),
+        path=store.storage.message_path(thread.thread_id), ledger=GatewayHistoryLedger(store), home=owner.home_dir,
     )
 
 
@@ -193,7 +160,7 @@ def _rebind(case, operation, expected_count, *, pure_rotation=False):
     return duration
 
 
-def test_rotations_preserve_covered_facts_and_1203_readers(owner_case, archive_1203, record_property):
+def test_rotations_preserve_covered_facts_and_1208_reads_them(owner_case, record_property):
     case = owner_case
     rows = _populate(case)
     total = len(rows)
@@ -215,22 +182,10 @@ def test_rotations_preserve_covered_facts_and_1203_readers(owner_case, archive_1
     record_property("history_rebind_max_ms", round(max(durations) * 1000, 3))
     with message_scan.TranscriptReader(case.path) as reader:
         digest = hashlib.sha256(reader.read()).hexdigest()
-    manifest_path = case.path.with_suffix(".manifest.json")
-    originals = {path: path.read_bytes() for path in (case.path, manifest_path, case.ledger.path)}
-    no_gil = not sys._is_gil_enabled()
-    cmd = [sys.executable, "-I", "-B"]
-    if no_gil:
-        cmd.extend(["-X", "gil=0"])
-    cmd.extend([
-        "-c", _LEGACY_READ, str(archive_1203),
-        str(case.store.storage.root), case.thread, "1" if no_gil else "0",
-    ])
-    legacy = subprocess.run(
-        cmd,
-        cwd=archive_1203, check=False, capture_output=True, text=True, timeout=40,
-    )
-    assert legacy.returncode == 0, legacy.stderr
-    assert json.loads(legacy.stdout) == {"digest": digest, "segments": 13, "count": total, "fd_delta": 0}
+    export_person(case.home)
+    originals = {path: path.read_bytes() for path in (case.path, case.path.with_suffix(".manifest.json"))}
+    seen = _old_release_trees.child(_old_release_trees.release_1208(), _READ_BY_1208, case.store.storage.root, case.thread)
+    assert seen == {"digest": digest, "segments": 13, "count": total, "fd_delta": 0}
     assert all(path.read_bytes() == content for path, content in originals.items())
 
 

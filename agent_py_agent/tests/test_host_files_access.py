@@ -45,6 +45,7 @@ from agent_py_agent.agent.workspace_read_context import WorkspaceReadContext
 
 IS_MACOS = platform.system() == "Darwin"
 IS_LINUX = platform.system() == "Linux"
+KEPT_VIEW = False
 SECRET = "SECRET-MARKER"
 CONFIG_CODE = "PATH_HOST_CONFIG_WRITE_BLOCKED"
 STATE_CODE = "PATH_HOST_STATE_WRITE_BLOCKED"
@@ -1317,6 +1318,14 @@ def _host_state_bytes(root: Path, owner: Path) -> dict[Path, bytes]:
     return found
 
 
+# 函数用途: 宿主状态原有的文件一个字节不变；只读打开 WAL 库会在旁边留下空日志和索引，只许多出这两样。
+def _assert_host_state_kept(root: Path, owner: Path, before: dict[Path, bytes]) -> None:
+    after = _host_state_bytes(root, owner)
+    added = {path: body for path, body in after.items() if path not in before}
+    assert all(path.name.endswith("-shm") or (path.name.endswith("-wal") and not body) for path, body in added.items()), sorted(added)
+    assert {path: after.get(path) for path in before} == before
+
+
 def test_cli_capacity_metadata_denial_keeps_coverage_unavailable(tmp_path, monkeypatch):
     import errno
 
@@ -1392,13 +1401,13 @@ def test_real_sandbox_cli_cannot_start_and_says_so(tmp_path, monkeypatch, scoped
         assert display["stdout_truncated"] is False
         payload = json.loads(display["stdout"])
         assert payload["coverage"]["active_work"]["effect_outcome"] == "not_started"
-        if IS_MACOS:
-            assert payload["coverage"]["capacity_residual_unsupervised"]["status"] == "unavailable"
-        assert _host_state_bytes(root, main) == before
+        # 容量库第一次派子代理才建，这里还没有，也就没有这一块。
+        assert "capacity_residual_unsupervised" not in payload["coverage"]
+        _assert_host_state_kept(root, main, before)
 
     outcome = shell.execute({"command": f"{python} -m agent_py_agent --config {config} local-store-status",
                              "working_dir": str(work), "timeout": 120, **extra})
 
     assert not outcome.ok
     assert f"error_code={CLI_HOST_STATE_READ_ONLY}" in outcome.output, outcome.output[-2000:]
-    assert _host_state_bytes(root, main) == before
+    _assert_host_state_kept(root, main, before)

@@ -640,6 +640,8 @@ def test_planner_and_capability_sweep_prefilters_consume_agent_frozen_guard(tmp_
         agent.subagents.persistence.run_index.upsert(task)
         tasks.append(task)
     eligible_task, _exhausted_task = tasks
+    # 新索引由后台盘点完才能答话，机器忙时它会落在后面。
+    agent.subagents.persistence._run_index_maintenance_thread.join(timeout=10)
     monkeypatch.setattr(
         agent.subagents,
         "board",

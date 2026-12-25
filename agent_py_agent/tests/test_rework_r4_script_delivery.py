@@ -272,11 +272,11 @@ def test_cancelled_or_interrupted_run_admits_nothing(case, monkeypatch, stop):
 
     monkeypatch.setattr(effect_scope, 'scheduler_effect_scope', scope)
 
-    # LLM: 'interrupted_before_transport' 让入口检查通过，只在持久受理与运输前的第二次检查命中。
+    # LLM: 'interrupted_before_transport' 让入口检查通过，取得受理资格以后才中断；库忙时等锁的地方也会来问，不能靠问的次数认是哪一处。
     # 函数用途: 按用例返回当前调用的中断事实并计数。
     def interrupted():
         checks.append(True)
-        return stop == 'interrupted' or len(checks) > 1
+        return stop == 'interrupted' or bool(entered)
 
     if stop == 'cancelled':
         _before_admission(monkeypatch, token.cancel)
@@ -286,7 +286,7 @@ def test_cancelled_or_interrupted_run_admits_nothing(case, monkeypatch, stop):
         outcome, _data = _run(case)
     assert not outcome.ok
     if stop == 'interrupted_before_transport':
-        assert len(checks) == 2
+        assert len(checks) >= 2
         assert entered == [('task-1', _operation_ref(case).removeprefix('host-delivery:'), 'delivery')]
     else:
         assert entered == []

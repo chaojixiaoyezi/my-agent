@@ -367,15 +367,16 @@ def test_fifty_people_get_one_message_each_after_one_lookup(tmp_path, feishu):
     agent = make_agent(tmp_path)
     start_turn(agent)
     people = [row['mobile'] for row in feishu.people]
-    started = time.monotonic()
     result = call(agent, TOOL, {'people': people, 'message': ALARM, 'urgent': ['phone']})
-    seconds = time.monotonic() - started
 
     assert answer(result)['summary'] == '共 50 人：50 人已发出'
     assert sent(feishu) == [('cli_notify', row['union_id']) for row in feishu.people] and len(feishu.rings()) == 50
     assert len(feishu.of('batch_get_id')) == len(feishu.of('auth')) == 1
-    # 逐个发，每次加急只带一个人，不自己加等待；每人两次飞书调用，本机替身也到不了每秒 50 条。
-    assert 50 / seconds < 50, seconds
+    # 发完一个人（消息、加急）才轮到下一个，不并着发：每人两次飞书往返，自然到不了飞书每秒 50 条的上限。
+    told = [call for call in feishu.calls if call.endpoint not in ('auth', 'batch_get_id')]
+    assert len(told) == 100 and all(message.endpoint == told[0].endpoint and ring.endpoint == told[1].endpoint
+                                    for message, ring in zip(told[::2], told[1::2], strict=True))
+    assert told[0].endpoint != told[1].endpoint
     too_many = call(agent, TOOL, {'people': [*people, '13800001234'], 'message': ALARM})
     assert not too_many.ok and too_many.error_code == 'TOOL_INVALID_ARGUMENTS' and len(sent(feishu)) == 50
 

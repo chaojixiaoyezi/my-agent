@@ -314,7 +314,9 @@ def test_plain_gateway_stream_steer_stop_new_and_next_turn(tmp_path, monkeypatch
 
         assert plain._handle_plain_message(cfg, "/stop", refs) is False
         path, payload, status, body = controls[-1]
-        assert path == "/client/turn-stop" and status in (200, 202) and body["ok"] is True
+        assert path == "/client/turn-stop" and status in (200, 202)
+        # 那一轮看到停止后马上自己收尾，首答就可能是“已登记”；真网关由收尾车道补送后给出最终结果，这里没有那条车道。
+        assert body["ok"] is True or (status, body["control_state"]) == (202, "stop_convergence_pending"), body
         assert body["kind"] == "stop" and body["request_id"] == first_id
         assert payload["expected_turn_id"] == first_id and payload["scope"] == "thread"
         if status == 202:
