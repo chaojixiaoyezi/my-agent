@@ -50,7 +50,10 @@ def test_return_runs_no_checkpoint_and_keeps_business_busy_timeout(tmp_path, iso
             writer.set_trace_callback(statements.append)
             writer.execute("INSERT INTO metadata VALUES('saved', 'new')")
             writer.commit()
-        assert not [statement for statement in statements if 'wal_checkpoint' in statement or 'busy_timeout' in statement]
+        assert not [statement for statement in statements if 'wal_checkpoint' in statement]
+        # 排队写入时等待切成两毫秒一轮，排到了就还原成这条连接自己的耐心。
+        waits = [statement for statement in statements if 'busy_timeout=' in statement]
+        assert waits in ([], ['PRAGMA busy_timeout=2', 'PRAGMA busy_timeout=30000'])
         assert path.with_name('reset.db-wal').stat().st_size > 0
         with repo._runtime_connection() as next_borrow:
             assert_reused_lease(next_borrow, writer)

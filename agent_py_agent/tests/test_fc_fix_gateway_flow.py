@@ -95,7 +95,7 @@ def test_targeted_receipt_page_requires_a_separate_domain_proof(tmp_path, monkey
     assert [c.args for c in index.settled.call_args_list] == [("receipt", tmp_path / "input_receipts")] * 2
 
 
-def test_processing_stats_and_legacy_tail_do_not_select_the_body(tmp_path, monkeypatch):
+def test_processing_stats_do_not_select_the_body_and_the_legacy_tail_is_its_last_line(tmp_path, monkeypatch):
     from agent_py_agent.agent.gateway_parts import permission_bridge, request_context
     from agent_py_agent.tests.kept_helpers import put_kept
 
@@ -120,9 +120,9 @@ def test_processing_stats_and_legacy_tail_do_not_select_the_body(tmp_path, monke
     assert observed == [(path, (0, 0, len(payload), stamp.st_mtime_ns, stamp.revision))]
     assert (tail, info.st_size) == (b"last\n", 11)
     selects = [q.lower() for q in queries if " from kept_files where " in q.lower()]
-    assert any("key, mtime_ns, revision, length(body)" in q for q in selects)
-    assert any("substr(body" in q for q in selects)
-    assert not any("select body," in q or "revision, body from" in q for q in selects)
+    # 流记录是压缩存的，取末尾也要整条解开；数处理中的请求则只看长度，不把正文带出来。
+    processing = [q for q in selects if "gateway_request_processing" in q]
+    assert len(processing) == 1 and "key, mtime_ns, revision, length(body)" in processing[0]
 
 
 def test_kept_terminal_is_evidence_only_while_no_live_request_remains(tmp_path):

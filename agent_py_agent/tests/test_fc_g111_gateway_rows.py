@@ -403,10 +403,10 @@ def test_single_question_lifecycle_zero_files_and_commit_and_syscall_budgets(tmp
         tx_depth = {"n": 0}
 
         @contextmanager
-        def counted_tx(r, *, scope="gateway", durable=None):
+        def counted_tx(r, *, scope="gateway", durable=None, wait_ms=None):
             tx_depth["n"] += 1
             try:
-                with real_tx(r, scope=scope, durable=durable) as conn:
+                with real_tx(r, scope=scope, durable=durable, wait_ms=wait_ms) as conn:
                     yield conn
             finally:
                 tx_depth["n"] -= 1
