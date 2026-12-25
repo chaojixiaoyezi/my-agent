@@ -1253,6 +1253,7 @@ def enqueue_ready_runs(service, *, now=None, limit=32, cheap_checks=True):
 def _dispatch_queued_runs(service, *, now, limit, page=None):
     from ..conversation.task_resources import WAKE_MISSING_CODE, dispatch_wake
     from ..conversation.wake_poison import WAKE_STATUS_FAILED_PERMANENTLY
+    from ..runtime_errors import WakeLocatorSourceUnreadableError
     from .monitor_attention import WAKE_QUARANTINED_CODE
     from .policy import queue_expired
     from .recovery import settle_unpublished, unadmitted_expiry
@@ -1260,6 +1261,7 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
 
     current = now
     wake_ids: list[str] = []
+    unreadable = None
     if page is None:
         candidates = service.repository.queued_runs(
             now=current, limit=max(1, limit * 2), cheap_checks=True, exclude_active_lanes=True,
@@ -1283,7 +1285,18 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
             if not service.repository.event_run_is_current(run):
                 failure = "EVENT_SOURCE_RETIRED", "cancelled"
             else:
-                wake, missing = dispatch_wake(service.conversation_store.storage, run, wake_key)
+                try:
+                    wake, missing = dispatch_wake(service.conversation_store.storage, run, wake_key)
+                except WakeLocatorSourceUnreadableError as exc:
+                    # 只让出本轮候选。保留原预约和同车道占用，下一轮仍按原回执核实。
+                    unreadable = exc
+                    if page is not None:
+                        page.trace_outcome = exc.error_code
+                    _LOGGER.warning(
+                        "%s run_id=%s source=%s effect_outcome=queued next_action=check_wake_source",
+                        exc.error_code, run["run_id"], exc,
+                    )
+                    continue
                 if wake is not None and (not is_scheduler_run_wake(wake)
                                          or wake.metadata["scheduler_job_id"] != run["job_id"]):
                     wake = None
@@ -1426,4 +1439,6 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
                 raise
             guard = {"expected_queued": run} if progress is not None else {}
             service._fail_without_execution(run, 'EVENT_SOURCE_RETIRED', now=current, status='cancelled', **guard)
+    if unreadable is not None and not wake_ids and (page is None or page.after is None):
+        raise unreadable
     return wake_ids

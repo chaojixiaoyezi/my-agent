@@ -224,3 +224,53 @@ def test_first_dispatch_heals_a_persisted_legacy_quarantine(monitor, monkeypatch
     for run in runs:
         _assert_failure_notice(case, run)
     assert len(_history(case)) == len(runs) == 2
+
+
+@pytest.mark.parametrize("sliced", [True, False])
+def test_unreadable_queued_wake_leaves_other_lanes_dispatchable(monitor, sliced, caplog):
+    from agent_py_agent.agent.user_space import kept_files
+
+    agent = monitor.agent
+    repo = agent.scheduler_repository
+    store = agent.conversation_store
+    job = repo.get_job(monitor.job_id)
+    rule = {key: job["rules"][0][key] for key in ("id", "name", "use_llm", "tool", "schedule")}
+    repo.update_job(monitor.job_id, expected_version=job["version"], now=900,
+                    patch={"rules": [rule, {**rule, "id": "peer", "name": "独立规则"}]})
+    repo.reserve_due_runs(now=1000, limit=16)
+    first, peer = repo.queued_runs(now=1000)
+    first_id, peer_id = _dispatch(monitor, 1000)
+    wake = store.wakes.pending_one(first_id)
+    assert wake.root_task_id == first["run_id"]
+    source = store.storage.wake_signal_path(wake)
+    original = kept_files.read(source)
+    kept_files.write(source, original[:len(original) // 2])
+
+    if sliced:
+        ready = _dispatch(monitor, 1001)
+    else:
+        ready = agent.scheduler_service.enqueue_ready_runs(now=1001)
+    assert ready == [peer_id]
+    assert store.wakes.pending_one(peer_id).root_task_id == peer["run_id"]
+    assert repo.get_active_run(first["run_id"])["status"] == "queued"
+    assert not _history(monitor)
+    assert first["run_id"] in caplog.text and "WAKE_LOCATOR_SOURCE_UNREADABLE" in caplog.text
+    kept_files.write(source, original)
+    assert _dispatch(monitor, 1002) == [first_id, peer_id]
+
+
+def test_unreadable_last_wake_keeps_the_run_and_resets_the_dispatch_page(monitor):
+    from agent_py_agent.agent.runtime_errors import WakeLocatorSourceUnreadableError
+    from agent_py_agent.agent.user_space import kept_files
+
+    run, wake = _ready(monitor, 1000)
+    agent = monitor.agent
+    path = agent.conversation_store.storage.wake_signal_path(wake)
+    kept_files.write(path, b"")
+    page = SchedulerTickPage(float("inf"), 1)
+    with pytest.raises(WakeLocatorSourceUnreadableError):
+        _dispatch_queued_runs(agent.scheduler_service, now=1001, limit=1, page=page)
+    assert page.after is None
+    current = agent.scheduler_repository.get_active_run(run["run_id"])
+    assert (current["status"], current["wake_signal_id"]) == ("queued", wake.wake_signal_id)
+    assert not _history(monitor)
