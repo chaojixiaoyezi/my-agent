@@ -22,7 +22,6 @@ from agent_py_agent.agent.conversation.models import ConversationThread
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.conversation.store_wake_publication import root_wake_pending
 from agent_py_agent.agent.user_space import kept_files
-from agent_py_agent.agent.user_space.fr_export_fc_d import export_wake_state_to_1208
 from agent_py_agent.agent.user_space.owner_resolver import (
     OwnerIdentity,
     home_paths_with_owner,
@@ -33,6 +32,7 @@ from agent_py_agent.agent.user_space.storage_lanes import (
     StorageLaneRequest,
     validate_lane_receipt,
 )
+from agent_py_agent.cli.kept_export import export_person
 from agent_py_agent.tests.kept_helpers import kept_bytes, kept_exists, put_kept
 
 DAY, START, THREAD = 86400, 1720000000.0, 'thread-review'
@@ -381,10 +381,12 @@ def test_native_older_readers_distinguish_same_source_item_from_missing_run_rece
         for label, source_root in sources.items():
             # Any old-release local index/caches stay on its own disposable copy; the measured
             # retirement always runs on the original native fixture, never on re-inoded evidence.
-            dest = tmp_path / f'old-read-{arm}-{label}'
+            # 副本保留 owners/... 这一层，新版才认得这是谁的库；旧版读前先把整个人导回旧文件。
+            dest = tmp_path / f'old-read-{arm}-{label}' / req.home.owner_home_dir.relative_to(tmp_path)
             shutil.copytree(req.home.owner_home_dir, dest)
             if label != 'current':
-                export_wake_state_to_1208(dest)
+                export_person(dest)
+                kept_files.close_connections(dest, scope='user')
             params = {**args, 'api': label, 'ledger': str(dest / repo.root.relative_to(req.home.owner_home_dir)),
                       'root': str(dest / store.storage.root.relative_to(req.home.owner_home_dir))}
             result[label] = json.loads(subprocess.check_output([sys.executable, '-B', '-c', _READ], cwd=source_root,

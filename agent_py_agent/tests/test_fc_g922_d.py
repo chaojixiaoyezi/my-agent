@@ -28,6 +28,7 @@ from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.salvage import recover_runtime_database
 from agent_py_agent.agent.runtime_db.schema import runtime_db_identity
 from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.tests._old_release_trees import release_1208
 
 _WAKE_PUB_1208_CORE = '''\
 def _create_task_index(connection, coverage: str) -> None:
@@ -115,11 +116,11 @@ def _rebuild_task_index_locked(storage: ConversationStorage) -> None:
 
 
 def _load_1208_wake_reader() -> ModuleType:
-    host_file = Path("/private/tmp/xh/1208src/agent_py_agent/agent/conversation/store_wake_publication.py")
-    if host_file.is_file():
-        host_src = host_file.read_text(encoding="utf-8")
-        assert _WAKE_PUB_1208_CORE in host_src
-        assert _WAKE_PUB_1208_REPORT in host_src
+    # 每次都和 1208 原样源码逐字核对
+    host_file = release_1208() / "agent_py_agent/agent/conversation/store_wake_publication.py"
+    host_src = host_file.read_text(encoding="utf-8")
+    assert _WAKE_PUB_1208_CORE in host_src
+    assert _WAKE_PUB_1208_REPORT in host_src
     header = """
 from __future__ import annotations
 import json, os, sqlite3

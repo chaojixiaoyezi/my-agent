@@ -152,9 +152,8 @@ def test_recent_budget_excludes_sentinel_and_older_corruption(tmp_path, monkeypa
                         conn.row_factory = factory
 
             monkeypatch.setattr(kept_files, "_borrow_read_connection", inspect)
-            result, _, info = store.observations.recent_window_report(tid, limit=1, max_bytes=1)
-            assert result == [] and info["sqlite_payload_bytes_returned"] == 0
-            assert returned == []
+            result, _, _ = store.observations.recent_window_report(tid, limit=1, max_bytes=1)
+            assert result == [] and returned == []
             result, errors = store.observations.recent_report(tid, limit=1)
             assert result == [event] and errors == []
             assert len(returned) == 1

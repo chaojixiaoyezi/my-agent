@@ -9,6 +9,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -25,8 +26,10 @@ from agent_py_agent.agent.gateway_parts.progress_reader import (
     read_request_progress_lines,
 )
 from agent_py_agent.agent.gateway_parts.request_event_routes import RequestReplayReader
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.fr_export_old import FrozenReaders
 from agent_py_agent.cli.gateway_loops import owner_storage_activated_at
+from agent_py_agent.cli.kept_export import export_gateway
 from agent_py_agent.tests.helper_reviewed_git_source import has_local_review_commit
 
 PRE = "ffdbb38402178abfbf07f523db04e5ed55a1b181"
@@ -191,14 +194,30 @@ def _pages(paths, after, stamp, owner):
 
 
 def _phase(paths, rid):
-    with closing(
-        sqlite3.connect(
-            (paths.receipt_archive / "terminal-segments.sqlite3").as_uri() + "?mode=ro", uri=True
-        )
-    ) as conn:
+    # 新版接手后，终态段位置表在网关库 gateway_state.sqlite3（gw_seg_cohort）；接手前还在旧版自己的 terminal-segments.sqlite3。
+    db = kept_files.db_path_for_root(paths.root, "gateway")
+    if os.path.lexists(db):
+        source, table = db, "gw_seg_cohort"
+    else:
+        source, table = paths.receipt_archive / "terminal-segments.sqlite3", "terminal_cohort"
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as conn:
         return conn.execute(
-            "SELECT stream_only FROM terminal_cohort WHERE name=?", (rid + ".json",)
+            f"SELECT stream_only FROM {table} WHERE name=?", (rid + ".json",)
         ).fetchone()
+
+
+# 今天的约定：旧版留下的原件由网关库接收一次，字节、大小、时间都不变，接收后原件删掉。
+def _taken_over_once(path, raw, size, mtime_ns):
+    assert not os.path.lexists(path), "原件还在：没有被网关库接收"
+    ref = kept_files.active_ref(path)
+    assert ref is not None
+    with closing(
+        sqlite3.connect(kept_files.db_path_for_root(ref.root, "gateway").as_uri() + "?mode=ro", uri=True)
+    ) as conn:
+        assert conn.execute("SELECT count(*) FROM kept_files WHERE key=?", (ref.key,)).fetchone() == (1,)
+    assert kept_files.read(path) == raw
+    info = kept_files.stat_file(path)
+    assert (info.st_size, info.st_mtime_ns) == (size, mtime_ns)
 
 
 def _members(directory, rid, raw):
@@ -229,11 +248,8 @@ def test_post_import_incumbent_can_be_pending_without_changing_original(incumben
     assert _phase(paths, rid) == (0,)
     _pages(paths, prior["ended"] + 8 * DAY, lambda: owner_storage_activated_at(owner), owner)
     assert _phase(paths, rid) == (1,)
-    assert _read(paths, rid) == loose.read_bytes() == BODY
-    after = loose.stat()
-    assert (after.st_ino, after.st_size, after.st_mtime_ns) == (
-        before.st_ino, before.st_size, before.st_mtime_ns
-    )
+    assert _read(paths, rid) == BODY
+    _taken_over_once(loose, BODY, before.st_size, before.st_mtime_ns)
     # Independently published synthetic after-layout. Never repack/rename the incumbent's bytes.
     cold = _root(tmp_path, "local" if "local" in paths.root.parts else "feishu", "cold-reader")
     assert _publish(cold, _members("requests/done", rid, BODY)) == 1
@@ -249,13 +265,8 @@ def test_old_request_admitted_before_first_real_import_stays_unmodified(tmp_path
     assert stamp is not None and prior["created"] < stamp
     _pages(p, prior["ended"] + 8 * DAY, lambda: owner_storage_activated_at(owner), owner)
     assert _phase(p, rid) != (1,)
-    assert _read(p, rid) == stream.read_bytes() == BODY
-    after = stream.stat()
-    assert (after.st_ino, after.st_size, after.st_mtime_ns) == (
-        before.st_ino,
-        before.st_size,
-        before.st_mtime_ns,
-    )
+    assert _read(p, rid) == BODY
+    _taken_over_once(stream, BODY, before.st_size, before.st_mtime_ns)
 
 
 def _root(base, channel, label):
@@ -286,7 +297,8 @@ def test_retirement_must_preserve_normal_reader_with_older_done_locator(tmp_path
     assert before == BODY
     _pages(hot, facts["ended"] + 8 * DAY, lambda: owner_storage_activated_at(owner), owner)
     selected = _phase(hot, rid) == (1,)
-    assert (hot.failed / (rid + ".chunks.jsonl")).read_bytes() == before
+    # 原件可能已被接收或收走；照常的读法必须还是原来的历史，不能变成较老的 done 那份。
+    assert _read(hot, rid) == before
 
     # Construct the native-only read layout independently. No service-stop or writer-drain fact
     # is fabricated, and we do NOT delete the source to get a positive result. Either the
@@ -431,7 +443,10 @@ def test_native_and_old_cursor_readers_across_layouts(frozen, tmp_path, channel,
     rows, _ = replay.read_page()
     tail, _ = RequestReplayReader(p, "new-valid", rows[0][1]).read_page()
     assert [v for v, _ in tail] == lines[1:]
+    # 退回旧版：先把网关库里的记录和段索引写回旧文件，旧版读完再让新版接手。
+    export_gateway(p.root)
     result = _child(frozen, revision, _OLD_READER, {"gw": str(p.root)})
+    kept_files.close_connections(p.root, scope="gateway")
     assert result["old-unmodified"] == [OLDER.decode().splitlines(), []]
     assert result["new-valid"] == ([lines, lines[1:]] if revision == R1208 else [[], []])
 
@@ -698,10 +713,5 @@ def test_current_reads_actual_old_producer_without_rewriting(frozen, tmp_path, r
         )["response"]
         == "old final"
     )
-    stat = before.stat()
-    assert (stat.st_ino, stat.st_size, stat.st_mtime_ns) == (
-        item["inode"],
-        item["size"],
-        item["mtime_ns"],
-    )
+    _taken_over_once(before, raw, item["size"], item["mtime_ns"])
     assert not (p.receipt_archive / "terminal-segments.sqlite3").exists()

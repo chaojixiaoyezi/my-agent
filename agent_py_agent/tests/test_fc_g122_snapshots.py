@@ -4,7 +4,7 @@
 ① 一句话新增文件 0、.lock 0（不写 .md、不写 latest_context_bundle.*、不写 locator 旁文件、不建 task_calls.sqlite3）；
 ② Python 层文件系统调用次数上限 ≤ 20，工具清单内容未变时 0 次重复写库，月段打包跳过已入库行且老月段照旧可读；
 ③ 首次切换在提交前、提交后（删旧件前）各强杀（os._exit）一次，恢复后不丢不重（含未封段开放代、未补发表、水位与主账）；
-④ 导回后按 1208 读法（含 /private/tmp/xh/1208src 只读源码及离线磁盘读口）完整读回，再升级后按 mtime 接管新改动；
+④ 导回后按 1208 读法（含 1208 原样源码子进程及离线磁盘读口）完整读回，再升级后按 mtime 接管新改动；
 ⑤ 双进程并发修改同一条快照/任务事实时按 revision 冲突抛 BlockingIOError，不发生静默覆盖；
 以及坏行隔离报错、保留期按 key 翻页清理、runtime.db 损坏按 rowid 抢救全部新表。
 """
@@ -75,6 +75,7 @@ from agent_py_agent.agent.user_space.turn_file_pack import (
     pack_turn_files_slice,
     read_turn_file,
 )
+from agent_py_agent.tests._old_release_trees import release_1208
 from agent_py_agent.tests._tool_runtime_harness import (
     make_test_model_spec,
     runtime_snapshot_for_model_specs,
@@ -567,19 +568,23 @@ def test_4_rollback_export_readable_by_1208_and_reupgrade(tmp_path: Path, channe
             assert [r["round_id"] for r in old_detail["rounds"]] == ["round-1-1", "round-1-2"]
             assert old_detail["token_usage"]["prompt_tokens"] == 21 + 33
 
-            # 若本机挂载了 /private/tmp/xh/1208src 只读源码树，直接加载 1208 模块交叉核验
-            src_1208 = Path("/private/tmp/xh/1208src/agent_py_agent/agent/user_space/context_bundle_tool_manifest.py")
-            if src_1208.is_file():
-                spec = importlib.util.spec_from_file_location("_m1208_manifest", src_1208)
-                mod = importlib.util.module_from_spec(spec)
-                sys.modules[spec.name] = mod
-                spec.loader.exec_module(mod)
-                assert len(
-                    mod.load_bundle_tool_manifest(
-                        json.loads(json_path.read_text(encoding="utf-8")),
-                        snapshot_path=str(json_path),
-                    )["tools"]
-                ) == 2
+            # 用 1208 原样源码在独立子进程里读导出的快照（不把旧模块载入本进程）
+            tree_1208 = release_1208()
+            probe = (
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                "from agent_py_agent.agent.user_space import context_bundle_tool_manifest as m\n"
+                "assert Path(m.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve())\n"
+                "p = Path(sys.argv[2])\n"
+                "data = json.loads(p.read_text(encoding='utf-8'))\n"
+                "print(len(m.load_bundle_tool_manifest(data, snapshot_path=str(p))['tools']))\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-B", "-c", probe, str(tree_1208), str(json_path)], cwd=tree_1208,
+                env={**os.environ, "PYTHONPATH": str(tree_1208)}, capture_output=True, text=True, timeout=60,
+            )
+            assert proc.returncode == 0, proc.stderr
+            assert proc.stdout.strip() == "2"
 
             # 模拟 1208 运行期间改写了 task.json（更新 mtime）
             updated_fact = json.loads(fact_bytes.decode("utf-8"))

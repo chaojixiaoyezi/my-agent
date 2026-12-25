@@ -671,6 +671,10 @@ def _shadow_source_body(conn, records, row, window):
             body = read_stored_body(conn, row, raw=True, text=False, writer_hint=records.writer_hint,
                                     check=window.check if window is not None else None)
         except BodyReadError as exc:
+            # 库里的正文缺一块时，原文件还在、指纹又和这一行对得上，就用原文件；对不上才算缺正文。
+            content, stamp = _shadow_fts_body(records, row, window)
+            if content is not None:
+                return content, stamp
             raise _ShadowBodyMissing(row["id"], row["content_path"], None, issue=exc.reason) from exc
         if body is not None:
             original, _ = _decode_shadow_source(body.raw, row["content_hash"], None)

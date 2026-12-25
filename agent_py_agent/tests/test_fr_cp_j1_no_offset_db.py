@@ -187,7 +187,13 @@ def reader_source(tmp_path_factory):
 
 @pytest.mark.parametrize('release', _RELEASES, ids=['1208', '1217.1'])
 def test_exact_rollback_reader_without_offset_db(compacted, tmp_path, reader_source, release):
+    from agent_py_agent.agent.user_space import kept_files
+    from agent_py_agent.cli.kept_export import export_person
+
     checkout = reader_source(release)
+    # 退回前先把库里的记录（对话头等）写回旧文件；旧版自己不读库。
+    owner_home = compacted.root.parent
+    export_person(owner_home)
     # The base still writes a projection. Both base and candidate must be readable *without* it.
     data = tmp_path / 'rollback-compact'
     shutil.copytree(compacted.root, data, ignore=shutil.ignore_patterns('*.offsets.sqlite3*'))
@@ -204,6 +210,7 @@ print(answer)
     child = subprocess.run([sys.executable, '-X', 'gil=0', '-c', script, str(data), str(compacted.header),
                             json.dumps(compacted.heads)], cwd=checkout, env=env, capture_output=True,
                            text=True, timeout=90)
+    kept_files.close_connections(owner_home, scope='user')
     assert child.returncode == 0, child.stderr
     assert child.stdout.strip() == expected and not any('.offsets.sqlite3' in f for f in _files(data))
 

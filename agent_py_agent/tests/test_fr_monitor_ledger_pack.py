@@ -40,6 +40,7 @@ from agent_py_agent.agent.user_space.owner_resolver import (
     home_paths_with_owner,
     resolve_owner_home,
 )
+from agent_py_agent.tests._old_release_trees import release_1117, release_1208
 from agent_py_agent.tests.kept_helpers import (
     kept_bytes,
     kept_exists,
@@ -703,13 +704,8 @@ print(json.dumps(out))
 """
 
 
-def _old_tree(env_name, default):
-    tree = os.environ.get(env_name, default)
-    return Path(tree).resolve() if tree and (Path(tree) / "agent_py_agent" / "agent").is_dir() else None
-
-
-_RELEASES = [("1208", _old_tree("MY_AGENT_RELEASE_1208_EXPORT", "/private/tmp/xh/exp/rel1208-155d6e71a")),
-             ("1117", _old_tree("MY_AGENT_B2_LEGACY_EXPORT", ""))]
+# 旧版源码树在用例里才取（环境变量优先，否则从 Git 取原样提交）
+_RELEASES = [("1208", release_1208), ("1117", release_1117)]
 
 
 def _old(tree, env, **data):
@@ -766,8 +762,7 @@ def _segments(root):
 @pytest.mark.parametrize("channel", CHANNELS)
 @pytest.mark.parametrize("name,tree", _RELEASES, ids=[name for name, _ in _RELEASES])
 def test_rollback_resends_nothing_and_reupdate_reads_everything(tmp_path, monkeypatch, channel, name, tree):
-    if tree is None:
-        pytest.skip(f"{name} source export not available")
+    tree = tree()
     ctx, env, wiring = _toy_env(tmp_path, monkeypatch, channel)
     sched = _Sched(env, monkeypatch)
     old = [sched.round()]

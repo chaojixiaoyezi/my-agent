@@ -10,6 +10,7 @@ from agent_py_agent.agent.common.cache_freshness import CACHE_TRUST_AGE_SECONDS
 from agent_py_agent.agent.conversation import history_page, message_cursor, message_scan
 from agent_py_agent.agent.conversation.models import MessageLogEntry
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
+from agent_py_agent.tests._old_release_trees import release_1208
 from agent_py_agent.tests.support.curator_scan_cases import encode_row, observe_reads, settle_files
 
 
@@ -619,11 +620,7 @@ def test_gateway_history_repairs_survive_mid_switch_kill_and_export_back_to_1208
     assert rc == 0
     assert legacy_ledger_path.is_file()
 
-    rel1208 = next(
-        (cand for cand in (Path("/content/w/rel1208"), Path("/private/tmp/xh/1208src")) if cand.is_dir()),
-        None,
-    )
-    assert rel1208 is not None, "1208 source tree is required on test host"
+    rel1208 = release_1208()
     verify_1208 = (
         "import json, sys\n"
         "from pathlib import Path\n"

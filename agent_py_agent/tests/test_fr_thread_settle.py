@@ -427,6 +427,9 @@ def test_maintenance_and_foreground_costs_stay_within_bars(owner, monkeypatch):
     # Idle: nothing left to settle (everything settled first); 100 full lane passes per arm, arms interleaved
     # with alternating order. A tick runs one slice (the lane caps a slice at 25 ms wall), so p50 is per slice.
     now = time.time() + GRACE + 600
+    # 同一个人的别的用例留下了没办完的对话（等着的补充说明、还在跑的领取）；每遍都要重新核它们，不算"没事可做"。
+    for left in agent.conversation_store.storage.background_claims_dir.glob("*.json"):
+        left.unlink()
     _sweep(agent, now)
     idle, passes = {False: [], True: []}, {False: [], True: []}
     for n in range(100):

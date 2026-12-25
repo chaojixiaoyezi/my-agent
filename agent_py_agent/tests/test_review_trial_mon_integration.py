@@ -34,10 +34,12 @@ from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.conversation.store_ledger_retention import HANDLED_WAKE_RETENTION_DAYS
 from agent_py_agent.agent.local_storage.segment_store import SegmentStore, initialize_segments
 from agent_py_agent.agent.local_storage.stream_frames import SegmentRecord
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space import run_dir_pack as work
 from agent_py_agent.agent.user_space import task_record_pack as task
 from agent_py_agent.agent.user_space import wake_ledger_pack as wake
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
+from agent_py_agent.cli.kept_export import export_person
 
 CHANNELS = ("local", "feishu")
 THREAD, OLD, NEW = "thread-graphite", "run-older", "run-newer"
@@ -404,7 +406,12 @@ def test_authentic_old_readers_on_the_same_composed_owner(tmp_path, monkeypatch,
     x = Image(tmp_path, channel)
     x.attach_read_ports(monkeypatch)
     current = x.answers()
-    before = x.control_image()
+
+    # 库里的记录没有 inode，导回旧文件后 inode 必然是新的；时间和内容必须一字不差。
+    def controls():
+        return {p: facts[1:] for p, facts in x.control_image().items()}
+
+    before = controls()
     source, canonical = releases[release]
     for packed in (False, True):
         if packed:
@@ -414,7 +421,10 @@ def test_authentic_old_readers_on_the_same_composed_owner(tmp_path, monkeypatch,
                     x.retain(p)
             archive = x.check_db("RWT")
         inp = [str(x.root), THREAD, OLD, NEW, DAY, WHEN]
+        # 退回旧版：先把库里的记录写回旧文件，旧版自己读完后再让新版从文件接手。
+        export_person(x.root)
         proc = _child(source, _LEGACY, inp)
+        kept_files.close_connections(x.root, scope="user")
         assert proc.returncode == 0, proc.stderr[-1500:]
         data = json.loads(proc.stdout)
         modules = data.pop("modules")
@@ -423,7 +433,7 @@ def test_authentic_old_readers_on_the_same_composed_owner(tmp_path, monkeypatch,
                         "errs": [], "receipts": {OLD: "handled", NEW: "" if packed else "handled"},
                         "states": {OLD: "DONE"} if packed else {OLD: "DONE", NEW: "DONE"},
                         "page": [[OLD] if packed else [OLD, NEW], None], "ready": ["ready"]}
-        assert x.control_image() == before
+        assert controls() == before
         if packed:
             assert x.check_db("RWT") == archive and not any(p.exists() for parts in x.loose.values() for p in parts)
         assert x.answers() == current
