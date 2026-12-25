@@ -47,9 +47,10 @@ def test_the_main_loop_asks_for_the_request_files_only_after_the_folder_changed(
 
 
 def test_a_request_that_arrives_in_the_same_instant_as_another_change_is_still_seen(paths, monkeypatch):
-    watch = gateway_process._RequestFilesWatch(paths)
+    watch, before = gateway_process._RequestFilesWatch(paths), os.stat(paths.root)
+    # 看的那一刻就在上一次变化之后一毫秒；机器再慢，这个测试说的也是同一瞬间。
+    monkeypatch.setattr(gateway_process.time, "time_ns", lambda: max(before.st_mtime_ns, before.st_ctime_ns) + 1_000_000)
     assert not watch.waiting()
-    before = os.stat(paths.root)
     paths.stop_request.write_text("{}", encoding="utf-8")
     monkeypatch.setattr(gateway_process.os, "stat", lambda *_a, **_k: before)  # 时间还停在同一格
     assert watch.waiting()
