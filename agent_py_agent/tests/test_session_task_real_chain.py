@@ -913,6 +913,34 @@ def test_cancel_stops_the_bound_task_turn_during_a_model_call(tmp_path, monkeypa
     assert getattr(body, "status", None) in {"rejected", "consumed"}, f"取消后派活正文回执应已结束，实际 {getattr(body, 'status', None)}"
 
 
+def test_cancel_whose_turn_ends_before_the_task_is_marked_closes_the_wake_when_due(tmp_path, monkeypatch) -> None:
+    """固定先后：B 的这一片在“停止已确认”和“任务记成已取消”之间就收尾。唤醒到点后直接结案，不再开回合、不交付答复。"""
+    chain = _real_chain(tmp_path, monkeypatch)
+    slice_ended = threading.Event()
+    real_tick, real_stop = chain.scheduler.tick, session_task_control._stop_target_turn
+
+    # 函数用途: 照常跑一轮后台调度，跑完记下“B 的这一片已经收尾”。
+    def tick(*, now: float) -> None:
+        try:
+            real_tick(now=now)
+        finally:
+            slice_ended.set()
+
+    # 函数用途: 照常停止目标回合，等它那一片收尾之后才让取消工具去记任务状态。
+    def stop_then_wait(agent: object, task: object) -> object:
+        outcome = real_stop(agent, task)
+        _require(slice_ended.wait(_JOIN_SECONDS), "前提不成立：停止之后 B 的这一片应当先收尾")
+        return outcome
+
+    monkeypatch.setattr(chain.scheduler, "tick", tick)
+    monkeypatch.setattr(session_task_control, "_stop_target_turn", stop_then_wait)
+    stop, final, delivered = _cancel_bound_task_during_hold(chain, "RC-GOAL-HOLD-FIRST")
+    assert stop.get("stop_confirmed") is True, f"停止控制没有确认：{stop}"
+    assert delivered == [], "目标回合被取消后仍交付了放行后的答复"
+    assert final.status == "cancelled" and not final.summary, final
+    assert not chain.agent.conversation_store.wakes.pending(limit=0), "取消后唤醒没有结案"
+
+
 def test_cancel_discards_the_reply_when_the_backend_ignores_the_stop(tmp_path, monkeypatch) -> None:
     """后端不响应停止：停止送到了在途调用但被忽略，放行后模型照常返回答复；这一片仍不得交付，任务保持 cancelled。
 
@@ -1108,9 +1136,12 @@ def _cancel_bound_task_during_hold(chain: RealChain, goal: str) -> tuple[dict, o
     # 取消工具会给发送方 A 发取消通知并唤醒 A；A 的前台取消回合结束前，这条唤醒在忙通道上只能空等，
     # 后台 drain 的 10 轮 tick 可能先用完（542139f95 上实测余量 1–4 轮，门禁因此时过时不过）。
     # B 的派活唤醒必须在这一片结束时就结案，先单独断言；A 的通知唤醒等前台回合结束后在主线程再排空。
-    b_wakes = [wake for wake in chain.agent.conversation_store.wakes.pending(limit=0)
-               if wake.thread_id == chain.threads["B"]]
-    assert not b_wakes, f"取消后 B 的派活唤醒没有结案：{b_wakes}"
+    # 停下 B 的回合和把任务记成已取消是前后两步：B 这一片若正好在两步之间收尾，唤醒 30 秒后到点再看，那时直接结案、不开回合。
+    if _pending_wakes(chain, "B"):
+        before = len(chain.wire.calls_for_task(task.task_id))
+        chain.scheduler.tick(now=time.time() + 31)
+        assert len(chain.wire.calls_for_task(task.task_id)) == before, "任务已取消，到点再看的唤醒仍开了回合"
+    assert not _pending_wakes(chain, "B"), f"取消后 B 的派活唤醒没有结案：{_pending_wakes(chain, 'B')}"
     chain.drain()
 
     cancels = [row for row in chain.tool_outputs("cancel_session_task") if row.get("task_id") == task.task_id]

@@ -1,6 +1,6 @@
 """Verify one-pass fail-closed deferral and next-pass self-healing when a run is packed mid-read.
 
-When the 128-entry retention pin slice pauses inside _read(runs/<day>/<key>/work/state.json) and
+When the retention pin slice uses up its budget inside _read(runs/<day>/<key>/work/state.json) and
 the run page packs that settled run directory on the same tick:
 1. Pass 1 fails closed on the next slice (MEMORY_RETENTION_PIN_SOURCE_UNREADABLE,
    status="policy_unavailable", deferred_reason="retention_not_safe", retention_scan_partial=False),
@@ -18,11 +18,12 @@ from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
+from agent_py_agent.agent.memory_store.retention_scan import _PinProjection
 from agent_py_agent.agent.user_space import owner_maintenance
 from agent_py_agent.tests.test_fr_monitor_run_pack import NOW, _run, env  # noqa: F401
 
 
-def test_run_packed_across_pin_slice_boundary_defers_once_and_heals_next_pass(env):  # noqa: F811
+def test_run_packed_across_pin_slice_boundary_defers_once_and_heals_next_pass(env, monkeypatch):  # noqa: F811
     root = Path(env.home.owner_home_dir)
     policy_path = Path(env.home.owner_retention_json)
     policy = json.loads(policy_path.read_text())
@@ -42,12 +43,22 @@ def test_run_packed_across_pin_slice_boundary_defers_once_and_heals_next_pass(en
     }))
     os.utime(expired_dir / "work" / "state.json", (old_ts, old_ts))
 
-    # 110 old empty directories under runs/2026-12-01 place the default 128-entry slice pause on
-    # tick 1 inside _read of the first settled run's work/state.json.
-    old_day = root / "runs" / "2026-12-01"
-    for idx in range(110):
-        (old_day / f"old_{idx:04d}").mkdir(parents=True)
     settled_roots = [_run(env, idx)[1] for idx in range(4)]
+    settled_states = {run / "work" / "state.json" for run in settled_roots}
+    paused, real_read = [], _PinProjection._read
+
+    # 走到暂停点要多少步随文件系统和建夹具的快慢变化（磁盘上曾是 110 个空目录，内存盘上没有一个数目能停在这里），
+    # 所以不靠数目凑：读到第一个已结算运行的 state.json 中途，把这一片的预算用完。
+    def read_and_pause_once(self, path):
+        steps = real_read(self, path)
+        if not paused and Path(path) in settled_states:
+            paused.append(path)
+            step = next(steps)
+            self.budget.charge(entries=self.budget.max_entries)
+            yield step
+        return (yield from steps)
+
+    monkeypatch.setattr(_PinProjection, "_read", read_and_pause_once)
 
     cfg = SimpleNamespace(retention_scan_slice_ms=60_000)
     # CI 在 23 点起跑时，原先向后约 26 小时跨过两天，页首日跳过运行；两小时已过一小时结算宽限。
@@ -61,6 +72,7 @@ def test_run_packed_across_pin_slice_boundary_defers_once_and_heals_next_pass(en
             break
         pass1_results.append(res)
 
+    assert len(paused) == 1, "the slice must have been paused inside the read of a settled run"
     marker1 = json.loads((root / "data" / "maintenance.json").read_text())
     assert not any(r.exists() for r in settled_roots), "all 4 settled runs should be packed"
     assert pass1_results[0].status == "success"
