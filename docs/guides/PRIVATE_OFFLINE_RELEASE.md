@@ -78,6 +78,8 @@ export PATH="$HOME/.local/bin:$PATH"
 - 模型：`qwen3.7-max`
 - Key：只在服务器本地输入，不在命令行或分发包里保存。
 
+全新安装填完配置以后，还要进一次 TUI，用 `/model` 新增并选中模型，否则第一句话会回“尚未配置模型”；要让飞书的人也用它，在那里一并设为共享的初始模型。更新安装不受影响，原来选好的照旧。
+
 配置入口写原 `model_backend=openai_compatible`、`api_base`、`model_name` 和 `api_key`；
 `/chat/completions` 和 Bearer 请求头由原后端处理。以实际账号开通的模型和允许访问的地址为准。
 接口格式参考[阿里云官方说明](https://help.aliyun.com/zh/model-studio/qwen-api-via-openai-chat-completions/)。
@@ -216,6 +218,8 @@ systemctl --user show "$unit" -p OOMPolicy   # 应显示 OOMPolicy=continue
    - `ready`（退出码 `0` 且 `remaining == 0`）：全部外置引用已在同事务内还原为原 `output`、`result_envelope`、`redacted_input`，全表流式扫描确认零残留 `externalized` 信封，且仅在持有独占离线锁并确认 `tool_result_blob_generation_owner == 'tool_result_blob.v1'` 时恢复原记录的 `schema_generation`（对本就无外置引用的低代际 owner 则直接确认就绪）。仅此状态允许交由旧程序读取。
    - 有监控设了“每轮最长时间”（`policy.run_timeout_seconds`）时返回 `refused` / `SCHEDULER_RUN_LIMIT_UNSUPPORTED`，并在 `monitors_losing_settings` 逐条列出：1208 不认识这个设置，会把这些监控整条停用。加上 `--drop-run-limits` 再执行，时限去掉，监控照常按时跑，只是每轮不再限时。把清单留好，告诉监控的主人。
 5. **放行条件与多 owner 逐一核验**：若存在多个受影响 owner（如 `data/owners/<provider>/<user_id>` 下的多个目录），须为每个 owner 制作离线副本并**逐一**执行上述预览与 `--apply` 流程。只要任意一个 owner 处于 `partial` 或 `refused`，整套安装**严禁**放行切换，必须将全部 `partial` owner 续传至 `ready` 并妥善处置每个 `refused` owner（或对个别不可恢复 owner 保留原升级盘并改按路径 (b) 切回升级前快照）。当且仅当**全部**待迁移 owner 均返回 `"state": "ready"` 且 `"remaining": 0` 后，方可切回旧程序读取对应副本。切换后必须使用真实旧程序按受影响 owner 逐个执行只读操作重放与历史读抽验（核验 `output`、`result_envelope`、`redacted_input`、`effect_source_ref` 四字段完整一致且 `handler_executed` / handler 执行次数为 `0`），不能只凭 Gateway `/status` 返回 HTTP 200 判断回退成功。原路径下如有随文件身份绑定的派生投影，需保持原安装路径/owner 绑定，或在切换后按路径 (b)/(c) 重建已确认的可丢弃派生索引。
+
+退回要在原来的数据目录上做。从备份恢复、或者整个复制过来的目录会在停服务之前被拒绝，提示 `OWNER_STATE_EXPORT_INVENTORY_UNCONFIRMED`；这不是磁盘不够。
 
 ### 1208 以前的版本
 

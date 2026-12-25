@@ -310,14 +310,18 @@ def test_g185_18_oversized_tool_output_recovery(tmp_path: Path) -> None:
     )
     try:
         gw.workspace_dir.mkdir(parents=True, exist_ok=True)
-        big_text = "".join(f"ROW_{i:04d}_PAYLOAD_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789\n" for i in range(600))
+        # 120 行约 7400 字符：小于 read_file 默认 16000 上限（一次读全），远超外置阈值 500（触发外置压缩）
+        big_text = "".join(f"ROW_{i:04d}_PAYLOAD_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789\n" for i in range(120))
         (gw.workspace_dir / "big_data.txt").write_text(big_text, encoding="utf-8")
         gw.start()
         status, body = gw.ask(user, "read big file and recover full content")
         assert status == 200 and body.get("ok") is True and body.get("status") == "done"
+        assert extract_reply_text(body) == "ITEM18_ALL_DONE"
         tool_msgs = _extract_tool_messages(mock.recorded_requests)
-        assert len(tool_msgs) >= 1
-        assert any("ROW_0599_PAYLOAD_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789" in str(m["content"]) for m in tool_msgs)
+        assert len(tool_msgs) == 2
+        assert "[tool-output-archive-anchor]" in str(tool_msgs[0]["content"])
+        assert "ROW_0000_PAYLOAD_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789" in str(tool_msgs[1]["content"])
+        assert "ROW_0119_PAYLOAD_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789" in str(tool_msgs[1]["content"])
     finally:
         gw.stop_gracefully()
         mock.close()

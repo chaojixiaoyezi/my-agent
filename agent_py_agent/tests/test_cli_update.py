@@ -22,6 +22,13 @@ from agent_py_agent.cli import storage_export
 from agent_py_agent.cli import update as U
 
 
+@pytest.fixture(autouse=True)
+def _packages_are_empty_shells(monkeypatch):
+    from agent_py_agent.tests.test_storage_wiring import take_shells_for_older_packages
+
+    take_shells_for_older_packages(monkeypatch)
+
+
 def test_detect_install_source_is_git_in_repo() -> None:
     s = U.detect_install_source()
     assert s.kind == "git" and s.repo is not None and (s.repo / ".git").exists()  # 含 worktree 的 .git 文件

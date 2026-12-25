@@ -197,7 +197,8 @@ def run_claimed(
             expected_revision=kwargs.get("recovery_source_revision"))
             if dependencies.recovery_claim_scope is not None else nullcontext(None))
         # 不核对恢复事实就不开写事务，由 acquire 自己取锁；这里再占一次就是自己等自己。
-        lane = (dependencies.claim_lane(claim_scope_id)
+        # 不单独划车道的，claim 记在会话自己名下（与 acquire 同一条规则）；占错名字等于没占，用户那句话会撞上“别人刚改过”。
+        lane = (dependencies.claim_lane(claim_scope_id or str(kwargs.get("thread_id") or ""))
             if None not in (dependencies.recovery_claim_scope, dependencies.claim_lane) else nullcontext())
         with lane, scope as eligibility:
             if eligibility is not None and not eligibility["eligible"]:

@@ -519,11 +519,23 @@ def test_active_or_unknown_business_preserves_process_exit_evidence(tmp_path):
 
 def test_inherited_stdout_lease_protects_log_after_direct_process_exit(tmp_path):
     owner, folder, log = _case_dispatch_log(tmp_path)
+    due = time.time() + 31 * 86400
+
+    def _drain_round():
+        deleted = 0
+        for _ in range(16):
+            result = retire_dispatch_logs_slice(folder, owner_home=owner, now=due)
+            deleted += result['deleted']
+            if result['complete']:
+                return deleted
+        raise AssertionError('retire_dispatch_logs_slice did not complete within 16 slices')
+
     with log.open('ab') as inherited:
         pin_dispatch_log(inherited)
-        assert retire_dispatch_logs_slice(folder, owner_home=owner, now=time.time() + 31 * 86400)['deleted'] == 0
+        assert _drain_round() == 0
         assert log.exists()
-    assert retire_dispatch_logs_slice(folder, owner_home=owner, now=time.time() + 31 * 86400)['deleted'] == 1
+    assert _drain_round() == 1
+    assert not log.exists()
 
 
 def test_log_modified_after_exit_is_preserved(tmp_path):

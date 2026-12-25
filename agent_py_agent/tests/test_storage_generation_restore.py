@@ -22,6 +22,13 @@ from agent_py_agent.cli import update
 _OWNERS = ("owners/local/main", "owners/providers/feishu/users/synthetic")
 
 
+@pytest.fixture(autouse=True)
+def _packages_are_empty_shells(monkeypatch):
+    from agent_py_agent.tests.test_storage_wiring import take_shells_for_older_packages
+
+    take_shells_for_older_packages(monkeypatch)
+
+
 def _seed(db, generation, markers=False):
     repo = RuntimeRepository(db)
     with repo.transaction() as conn:

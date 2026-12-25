@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.runtime_db.storage_generation import EXPORT_TOKEN_KEY
+from agent_py_agent.agent.user_space import owner_state as state
 from agent_py_agent.agent.user_space import storage_control as control
 from agent_py_agent.agent.user_space import storage_handoff as batch
 from agent_py_agent.cli import update
@@ -38,6 +39,24 @@ def _unfrozen(ctx):
     for root in ctx.roots:
         with control.runtime_snapshot(root / "runtime.db", readonly_shm=True) as db:
             assert not db.execute("SELECT 1 FROM metadata WHERE key=?", (EXPORT_TOKEN_KEY,)).fetchone()
+
+
+# 2026-12-25 用备份恢复出来的目录退版：目录换过了，核对没过，却说成“无法核实磁盘空间”，让人去腾一块并不缺的盘。
+def test_a_check_of_the_data_that_fails_is_named_and_not_called_a_full_disk(switched, monkeypatch, capsys):
+    ctx = switched
+
+    def replaced(*_args, **_kwargs):
+        raise state.OwnerStateError("OWNER_STATE_EXPORT_INVENTORY_UNCONFIRMED")
+
+    monkeypatch.setattr(batch, "_owner_capacity", replaced)
+    before = rerun._tree(ctx.home)
+    rc, output = rerun._json(capsys)
+    message = output[0]["message"]
+    assert (rc, len(output), ctx.events) == (1, 1, [])
+    assert "OWNER_STATE_EXPORT_INVENTORY_UNCONFIRMED" in message and "从备份恢复" in message
+    assert "本次未停服、未导回、未安装" in message and "可用空间" not in message
+    assert rerun._tree(ctx.home) == before
+    _unfrozen(ctx)
 
 
 @pytest.mark.parametrize("failure", ["bytes", "inodes", "statvfs", "estimate"])

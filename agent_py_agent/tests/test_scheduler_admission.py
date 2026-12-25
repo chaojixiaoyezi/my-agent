@@ -48,7 +48,7 @@ def test_idle_wake_before_directory_wrap(tmp_path, owner, monkeypatch):
 
     try:
         for _ in range(105):
-            if thread in visit():
+            if thread in visit() and any(item.get("wake_signal_id") for item in _job_runs(repo, job["job_id"])):
                 break
             wall += 1
         (run,) = _job_runs(repo, job["job_id"])
@@ -63,7 +63,10 @@ def test_idle_wake_before_directory_wrap(tmp_path, owner, monkeypatch):
         old_sidecars()
         wall = job["next_run_at"] + 60
         for _ in range(5):
-            if thread in visit():
+            if thread in visit() and any(
+                item["run_id"] != first_id and item.get("wake_signal_id")
+                for item in _job_runs(repo, job["job_id"])
+            ):
                 break
             wall += 1
         else:

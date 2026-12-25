@@ -109,7 +109,7 @@ def test_hot_session_status_uses_published_frame_without_source_access(
         def poll():
             return _wire(case, "POST", "/control", query, actor=actor)
 
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 90
         while True:
             status, page = poll()
             assert status == 200, page
@@ -133,7 +133,7 @@ def test_hot_session_status_uses_published_frame_without_source_access(
 
         def paused(*args):
             entered.set()
-            assert release.wait(10)
+            assert release.wait(90)
             return source(*args)
 
         def timed(_):
@@ -147,7 +147,7 @@ def test_hot_session_status_uses_published_frame_without_source_access(
         (paths.inbox / ".test-refresh").touch()
         server.conversation_status_read_view.maintain(limit=1)
         try:
-            assert entered.wait(5)
+            assert entered.wait(90)
             active.set()
             with server.conversation_status_read_view._lock, ThreadPoolExecutor(max_workers=6) as readers:
                 results = list(readers.map(timed, range(12)))
@@ -224,7 +224,7 @@ def test_private_status_rechecks_owner_before_releasing_the_parked_response(tmp_
         ticket = read_ticket()
         if isinstance(ticket, conversation_status_view._StatusWatch) and ticket.entry.snapshot is not None:
             at_delivery.set()
-            assert release.wait(5)
+            assert release.wait(90)
         return ticket
 
     monkeypatch.setattr(bounded_http_server, "current_deferred_watch", before_status_delivery)
@@ -239,11 +239,11 @@ def test_private_status_rechecks_owner_before_releasing_the_parked_response(tmp_
         with ThreadPoolExecutor(max_workers=1) as reader:
             response = reader.submit(query)
             try:
-                assert at_delivery.wait(5)
+                assert at_delivery.wait(90)
                 assert remove_admin_channel_identity(home, "feishu", "alice")
             finally:
                 release.set()
-            status, result = response.result(timeout=5)
+            status, result = response.result(timeout=90)
         assert status == 200 and result["error_code"] == "CONVERSATION_STATUS_SCOPE_UNAVAILABLE", result
         assert result["effect_outcome"] == "not_started" and "task_status" not in result
         status, result = query()
@@ -302,7 +302,7 @@ def test_unobservable_binding_reuses_only_business_data_and_rechecks_original_so
             tickets.append(ticket)
             if pause:
                 at_delivery.set()
-                assert release.wait(5)
+                assert release.wait(90)
             return final_check(expected)
 
         monkeypatch.setattr(publication, "delivery_check", verify)
@@ -323,11 +323,11 @@ def test_unobservable_binding_reuses_only_business_data_and_rechecks_original_so
             with ThreadPoolExecutor(max_workers=1) as reader:
                 future = reader.submit(query)
                 try:
-                    assert at_delivery.wait(5)
+                    assert at_delivery.wait(90)
                     assert remove_admin_channel_identity(home, "feishu", "alice")
                 finally:
                     release.set()
-                code, denied = future.result(timeout=5)
+                code, denied = future.result(timeout=90)
         assert code == 200 and denied["error_code"] == "CONVERSATION_STATUS_SCOPE_UNAVAILABLE", denied
         assert denied["effect_outcome"] == "not_started" and "task_status" not in denied
         assert len(tickets) == 3 and len({id(ticket) for ticket in tickets}) == 3

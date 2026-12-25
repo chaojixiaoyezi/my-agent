@@ -778,6 +778,7 @@ def _capacity_message(plan, *, stopped=False):
 
 def _capacity_check(scope, *, pending=None, domain_errors=False):
     from ..agent.user_space.fr_export_state import Refusal
+    from ..agent.user_space.owner_state import OwnerStateError
     from ..agent.user_space.storage_handoff import export_capacity_plan
 
     try:
@@ -787,6 +788,10 @@ def _capacity_check(scope, *, pending=None, domain_errors=False):
             raise
         detail = f"{exc.code} {exc.domain}：{_cause(exc.code, exc.release)}"
         return detail, detail, None
+    except OwnerStateError as exc:  # keep: 说清是哪一项核对没过，不让人去腾一块并不缺的磁盘
+        why = (f"数据目录的核对没有通过（{exc.code}），还没有轮到看磁盘空间。本次未停服、未导回、未安装。"
+               "从备份恢复或整个复制过来的数据目录会停在这一步：请在原来的数据目录上退回，或保留当前版本。")
+        return why, "导回容量：" + why, None
     except Exception:
         plan = None
     return (*_capacity_message(plan), plan)

@@ -79,19 +79,25 @@ def test_task_binding_takes_the_conversation_before_the_database(person):
     assert "task-one" in kept.active_task_ids
 
 
+# 函数用途: 只认领、不真的跑模型的后台依赖；lane 是任务自己的车道编号，平常的任务没有，是空的。
+def _claims_only(root, store, ran, *, lane="", already_done=False):
+    repo = RuntimeRepository(kept_files.db_path_for_root(root, "user"))
+    return background_claim.BackgroundClaimDependencies(
+        claims=store.claims, claim_scope_id=lambda _thread, _task: lane, child_owns_task=lambda _task: False,
+        terminal_task=lambda _kwargs: already_done, recovery_block=lambda _task: None, source_admission=lambda _source: "",
+        retire_source=lambda _kwargs: None, run_once=ran.append, runtime_facts=dict,
+        record_policy_failure=lambda _kwargs: None, lease_seconds=60, heartbeat_interval_seconds=30.0,
+        recovery_claim_scope=repo.recovery_claim_scope, claim_lane=store.claims.holding,
+    )
+
+
 def test_background_claim_takes_its_record_before_the_database(person):
     root, store, thread = person
     path, holding = store.storage.background_claim_path(thread.thread_id), threading.Event()
     first = store.claims.acquire({"thread_id": thread.thread_id, "task_id": "earlier", "reason": "test"})
     assert first is not None
-    repo, ran, until = RuntimeRepository(kept_files.db_path_for_root(root, "user")), [], time.time() + 600
-    dependencies = background_claim.BackgroundClaimDependencies(
-        claims=store.claims, claim_scope_id=lambda thread_id, _task: thread_id, child_owns_task=lambda _task: False,
-        terminal_task=lambda _kwargs: False, recovery_block=lambda _task: None, source_admission=lambda _source: "",
-        retire_source=lambda _kwargs: None, run_once=ran.append, runtime_facts=dict,
-        record_policy_failure=lambda _kwargs: None, lease_seconds=60, heartbeat_interval_seconds=30.0,
-        recovery_claim_scope=repo.recovery_claim_scope, claim_lane=store.claims.holding,
-    )
+    ran, until = [], time.time() + 600
+    dependencies = _claims_only(root, store, ran, lane=thread.thread_id)
 
     def claim():
         assert holding.wait(_BOTH_DONE_SECONDS)
@@ -100,6 +106,25 @@ def test_background_claim_takes_its_record_before_the_database(person):
     _side_by_side(_writer_with_the_lock(path, holding, "expires_at", until), claim)
     kept = store.claims.load(thread.thread_id)
     assert (kept["claim_id"], kept["expires_at"], ran) == (first["claim_id"], until, [])
+
+
+# 2026-12-25 升级演练：后台任务正要接手一条会话，用户的话同时到了。后台占错了记录（空编号），它的改动插进用户这一边
+# “看过、还没写回”的中间，那句话报“库里的版本变了”，用户没有得到回答。线上版大家抢的是同一把锁，后到的排队。
+def test_an_ordinary_background_claim_waits_for_whoever_is_changing_the_same_record(person):
+    root, store, thread = person
+    path, holding = store.storage.background_claim_path(thread.thread_id), threading.Event()
+    earlier = store.claims.acquire({"thread_id": thread.thread_id, "task_id": "earlier", "reason": "test"})
+    store.claims.finish({"thread_id": thread.thread_id, "claim_id": earlier["claim_id"], "task_id": "earlier",
+                         "status": "finished"})
+    dependencies = _claims_only(root, store, [], already_done=True)
+
+    def claim():
+        assert holding.wait(_BOTH_DONE_SECONDS)
+        background_claim.run_claimed(dependencies, {"thread_id": thread.thread_id, "task_id": "later", "reason": "test"})
+
+    _side_by_side(_writer_with_the_lock(path, holding, "reason", "别的线程写的"), claim)
+    kept = store.claims.load(thread.thread_id)
+    assert (kept["task_id"], kept["previous_claim"]["reason"]) == ("later", "别的线程写的")
 
 
 def test_whoever_owns_the_database_does_not_wait_for_a_record_lock(person):

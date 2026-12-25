@@ -60,9 +60,35 @@ def test_5_local_db_corrupted_middle(tmp_path: Path) -> None:
 
 
 def test_6a_corrupt_packed_thread_snapshot_row(tmp_path: Path) -> None:
-    """场景 6a：运行中把甲 runtime.db 里压着存的会话快照行改坏。"""
+    """场景 6a：运行中把甲 runtime.db 里压着存的会话快照行改坏。
 
-    def _damage(harness: G175GatewayHarness) -> None:
+    产品对损坏的会话路由绑定按 fail-closed 返回 HTTP 409（IDEMPOTENCY_CONFLICT）；
+    重启后乙丙继续正常，甲在坏会话上仍清楚返回 409，甲开新会话与监控均正常。
+    """
+    from dataclasses import replace
+
+    from agent_py_agent.agent.conversation.store_layout import ConversationStorage
+    from agent_py_agent.agent.conversation.store_threads import ThreadStore
+    from agent_py_agent.agent.user_space.home_layout import home_paths
+    from agent_py_agent.agent.user_space.owner_resolver import (
+        home_paths_with_owner,
+        resolve_owner_home,
+    )
+    from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
+
+    scenario = "s6a_thread_row"
+    mock_llm = G175MockLLMServer()
+    mock_llm.start()
+    harness = G175GatewayHarness(
+        tmp_path=tmp_path,
+        scenario=scenario,
+        mock_llm=mock_llm,
+        users=default_three_users(scenario),
+    )
+    try:
+        harness.start()
+        harness.seed_two_questions_each()
+        log_offset = current_log_size(harness)
         db_path = harness.owner_runtime_db(harness.jia)
         changed = run_sqlite_sql(
             db_path,
@@ -71,7 +97,44 @@ def test_6a_corrupt_packed_thread_snapshot_row(tmp_path: Path) -> None:
         )
         assert changed >= 1, f"未在 {db_path} 找到 user_conv_thread/user_ws_conv_thread 行"
 
-    _run_scenario(tmp_path, "s6a_thread_row", _damage)
+        live_report = harness.verify_post_damage_while_running(log_offset=log_offset)
+
+        # 重启网关后：乙丙正常；甲在受损会话上仍 fail-closed 返回 409；甲开新会话正常且监控按时跑
+        harness.stop_gracefully()
+        harness.start()
+
+        for user in (harness.yi, harness.bing):
+            tok = f"TOK_{scenario}_RESTART_{user.name.upper()}"
+            harness.ask_expect_done(user, f"重启后新问 {tok}", tok, timeout=90.0)
+
+        damaged_tok = f"TOK_{scenario}_RESTART_JIA_DAMAGED"
+        damaged_http, damaged_body, _ = harness.ask_raw(
+            harness.jia, f"重启后甲旧会话 {damaged_tok}", damaged_tok, timeout=90.0
+        )
+        assert damaged_http == 409, f"期望损坏会话 fail-closed 返回 409，实际 {damaged_http}: {damaged_body}"
+        assert damaged_body.get("error_code") == "IDEMPOTENCY_CONFLICT", damaged_body
+
+        jia_fresh = replace(harness.jia, conversation_id=f"{scenario}-conv-jia-fresh")
+        fresh_tok = f"TOK_{scenario}_RESTART_JIA_FRESH"
+        harness.ask_expect_done(jia_fresh, f"重启后甲新会话 {fresh_tok}", fresh_tok, timeout=90.0)
+
+        main_home = home_paths(harness.agent_home)
+        owner_home = resolve_owner_home(harness.agent_home, jia_fresh.owner)
+        scoped_home = home_paths_with_owner(main_home, owner_home)
+        conv_root = runtime_paths_for_agent(None, owner_home.home_dir, scoped_home)["conversation_workspace"]
+        fresh_thread, fresh_err = ThreadStore(ConversationStorage(conv_root, initialize=False)).resolve_report(
+            channel=jia_fresh.channel,
+            channel_conversation_id=jia_fresh.conversation_id,
+            channel_user_id=jia_fresh.user_id,
+        )
+        assert fresh_thread is not None and not fresh_err, (fresh_thread, fresh_err)
+        harness.create_jia_monitor(delay_seconds=1.0, thread_id=str(fresh_thread.thread_id))
+        monitor_row = harness.verify_jia_monitor_runs(timeout=90.0)
+        assert monitor_row is not None
+        print(f"[G175:{scenario}] live={live_report} damaged_http={damaged_http} monitor_ran=True")
+    finally:
+        harness.stop_gracefully()
+        mock_llm.close()
 
 
 def test_6b_corrupt_usage_event_raw_line_row(tmp_path: Path) -> None:
