@@ -359,7 +359,7 @@ class Lab:
                 server.shutdown()
                 thread.join()
 
-    def start(self, *, ready=True):
+    def start(self, *, ready=True, cut=()):
         assert self.proc is None
         with socket.socket() as s:
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -373,6 +373,7 @@ class Lab:
             Path(__file__).with_name("launch.py"),
             self.peer,
             self.clock,
+            *cut,
             "--config",
             self.config,
             "gateway",

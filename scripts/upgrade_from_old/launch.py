@@ -1,6 +1,11 @@
 """在目标版本进程内只替换外部飞书地址和试验时钟，启动原 CLI。"""
 
+import itertools
+import json
 import mmap
+import os
+import signal
+import threading
 import runpy
 import struct
 import sys
@@ -39,6 +44,32 @@ class LoopbackRequest(urllib.request.Request):
         super()._parse()
 
 
+def cut_at(action, directory, position, log):
+    # 使用审计事件定位真实 I/O，指令只杀收到该事件的演练进程。
+    counter = itertools.count(1)
+    first = []
+
+    def observe(event, args):
+        if event != action:
+            return
+        name = args[0]
+        if not (isinstance(name, str) and directory in name and name.endswith(".json")):
+            return
+        current = next(counter)
+        if current == 1:
+            first.append(time.monotonic())
+        if current == position:
+            item = [os.getpid(), event, name, current, threading.current_thread().name, time.monotonic(), first]
+            with open(log, "a", encoding="utf-8") as output:
+                output.write(json.dumps(item) + "\n")
+            os.kill(os.getpid(), signal.SIGKILL)
+
+    sys.addaudithook(observe)
+
+
+if sys.argv[1] == "--cut":
+    cut_at(sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5])
+    del sys.argv[1:6]
 sys.addaudithook(local_only)
 urllib.request.Request = LoopbackRequest
 time.time = lambda: wall() + seconds()
