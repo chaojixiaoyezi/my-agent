@@ -111,3 +111,12 @@ def test_missing_packed_metadata_does_not_hide_waiting_read_error(tmp_path, monk
     _rows, _summary, coverage = timeline._round_source(tmp_path, 'sample', summary_only=summary_only)
     assert coverage == 'partial:rounds_still_waiting'
 
+
+def test_metadata_not_published_yet_is_distinct_from_a_missing_task(tmp_path):
+    home, inspector = _round_fixture(tmp_path)
+    with kept_files.writable_process_scope(False):
+        queued = inspector.get_task_call_page('sample')
+        missing = inspector.get_task_call_page('not-here')
+    assert queued['coverage'] == {'status': 'partial', 'reason': 'rounds_still_waiting'}
+    assert queued['task'] is None and queued['rounds'] == []
+    assert missing['coverage'] == {'status': 'unavailable', 'reason': 'task_metadata_missing'}

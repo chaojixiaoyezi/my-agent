@@ -37,6 +37,7 @@ from ..common.nofollow_fs import (
     unlink_file_beneath,
     write_chunks_atomic_beneath,
 )
+from ..common.packed_body import unpack
 from ..io.readonly_sqlite import _projection_directory, _regular_identity, _verify_sidefiles
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, sqlite_error_details
 from ..io.sqlite_pool import open_budgeted_sqlite
@@ -1618,19 +1619,30 @@ def _source_stamp(owner, name):
         os.close(fd)
 
 
+class TaskMetadataWaiting(LookupError):
+    """本人的轮次已排队，尚没有任务头。"""
+
+
 def read_task_metadata(owner, task_id, *, max_bytes=_OWNER_INDEX_MAX_DOCUMENT_BYTES, owner_id="",
-                       packed_only=False):
+                       packed_only=False, report_waiting=False):
     _path(task_id)
     owner = Path(owner).absolute()
     name = task_id + '.json'
     error = None
     pointer = progress = None
     try:
-        with _pack_db(owner, timeout=0.0 if packed_only else 1.0) as db:
+        with _pack_db(owner, timeout=0.0 if packed_only else 1.0) as db, ExitStack() as snapshot:
             if db is not None:
+                pending = report_waiting and isinstance(db, _RuntimePackIndex)
+                if pending:
+                    snapshot.enter_context(one_read_snapshot(db.connection))
                 entry = _indexed_head(db, task_id)
                 progress = _head_progress(entry)
                 pointer = entry
+                if pending and pointer is None and db.execute("SELECT 1 FROM sqlite_master WHERE name='telemetry_rounds_waiting' AND type='table'").fetchone():
+                    if any(not owner_id or json.loads(unpack(body))["options"]["owner_id"] == owner_id
+                           for (body,) in db.execute("SELECT body FROM telemetry_rounds_waiting WHERE task_id=?", (task_id,))):
+                        error = TaskMetadataWaiting(task_id)
     except (OSError, sqlite3.Error, ValueError) as exc:
         error = exc
     # 冷静期内旧程序可能更新原件，按版本读第一个校验成功的来源。
