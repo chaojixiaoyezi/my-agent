@@ -446,6 +446,16 @@ _UPGRADEABLE_DEFAULTS = (
     ("retention_scan_slice_ms", ("25",), "75"),
     ("gateway_worker_idle_retire_seconds", ("30.0", "30"), "1.0"),
 )
+# 1117 出厂的五项，1208 起出厂已改，但 1208 的更新没有换掉老机器文件里的旧值：记忆搜索关着，写完文件不查语法，
+# 工具清单一变提示词缓存就作废，压缩后每轮多带一万多 token，重启多等 15 秒。这里记 1117 随包的整段说明加键行的 SHA-256：
+# 一字没动才是没人碰过的出厂值；换上的整段和 1208 随包的相同，所以退回去照样能读，以后管理员自己再关掉也不会被改回来。
+_OLD_FACTORY_BLOCKS = {
+    "enable_memory_search_tool": "cb75be2cfbca0614569fd7c676d851bce1d5543dd872ef511cdc2b94c4afec54",
+    "enable_file_syntax_diagnostics": "69bbcccb077130881dca698e4bae59f423057daed04d68f4d399ad7ce7ec6bf2",
+    "tool_discovery_cache_pin_enabled": "6baa7bf1f89acc154178af9d16643cb583b5dac6c08b00725d176acd742cc898",
+    "compact_landmark_max_tokens": "402a37879a208f7d6be14ae8a412ee85bb8e4ccb505c898397c81aced46ff83f",
+    "gateway_stop_timeout": "a4c84e63aff279914672d5032aa724478368dfc4f9950ea0b82c1d20df7ba4a4",
+}
 # 缺失键的值及中文说明取自发行模板，不复制一套出厂默认。
 _NEW_CONCURRENCY_KEYS = (
     "gateway_http_control_lane_workers",
@@ -467,6 +477,18 @@ def _template_concurrency_block(template_content: str, key: str) -> list[str]:
                 start -= 1
             return lines[start:index + 1]
     return []
+
+
+# LLM: 只认 1117 随包的原文整段；换成模板的整段后摘要就对不上了，重复更新不会再动，管理员以后改成什么都保留。
+# 函数用途: 把老机器文件里没人动过的 1117 出厂项换成本发行版的说明和值。
+def _replace_old_factory_blocks(text: str, template_content: str, replaced: list[str]) -> str:
+    newline = "\r\n" if "\r\n" in text else "\n"
+    for key, digest in _OLD_FACTORY_BLOCKS.items():
+        old, new = (_template_concurrency_block(source, key) for source in (text, template_content))
+        if new and hashlib.sha256("\n".join(old).encode("utf-8")).hexdigest() == digest:
+            text = text.replace(newline.join(old), newline.join(new), 1)
+            replaced.append(f"{old[-1]} → {new[-1].partition(':')[2].strip()}")
+    return text
 
 
 # LLM: 同目录临时文件+fsync+os.replace，权限固定0600；异常清理临时文件且原件不动。
@@ -517,6 +539,7 @@ def upgrade_existing_config_defaults(config_path: Path, template_content: str) -
         print(f"跳过并发配置迁移：{config_path} 不是 UTF-8 文本，原文件保持不变")
         return
     lines = original.splitlines(keepends=True)
+    replaced: list[str] = []
     for key, old_values, new_value in _UPGRADEABLE_DEFAULTS:
         pattern = re.compile(rf"^(?P<prefix>{re.escape(key)}[ \t]*:[ \t]*)(?P<rest>[^\r\n]*)$")
         for index, line in enumerate(lines):
@@ -530,8 +553,9 @@ def upgrade_existing_config_defaults(config_path: Path, template_content: str) -
             # 只替换标量，后面的空白、行内注释与行尾按原样接回。
             tail = match.group("rest")[len(value.rstrip()):]
             lines[index] = match.group("prefix") + new_value + tail + line[len(body):]
+            replaced.append(f"{key}: {value.strip()} → {new_value}")
     lines = _remove_retired_keys(lines)
-    text = "".join(lines)
+    text = _replace_old_factory_blocks("".join(lines), template_content, replaced)
     appended = False
     for key in _NEW_CONCURRENCY_KEYS:
         if re.search(rf"^{re.escape(key)}[ \t]*:", text, re.M):
@@ -548,6 +572,8 @@ def upgrade_existing_config_defaults(config_path: Path, template_content: str) -
         text += "\n".join(block) + "\n"
     if text != original:
         _atomic_write_config(config_path, text)
+    if replaced:
+        print("配置文件里没人改过的旧出厂值已换成新版的：" + "；".join(replaced), flush=True)
 
 
 _FEISHU_PROGRESS_MIGRATION = 'feishu-progress-default-v1'

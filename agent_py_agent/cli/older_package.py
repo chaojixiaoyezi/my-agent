@@ -88,16 +88,20 @@ def older_than_installed(package: Path, prefix: Path) -> OlderPackage | None:
 
 
 # LLM: 旧版遇到不认识的监控设置会把整条监控停用，也不提醒；去掉设置以后监控照常按时跑。数据别的部分由导回那一步负责。
-# 函数用途: 停写以后去掉每个人的监控里旧版不认识的设置，返回要告诉管理员的话；没有这样的监控就什么也不说。
-def fit_monitors(older: OlderPackage, roots: Sequence[Path]) -> list[str]:
+#   改完一个人就说一个人：中途停下，已经改掉的那些管理员手里都有原值。
+# 函数用途: 停写以后去掉每个人的监控里旧版不认识的设置，逐条交出要告诉管理员的话；没有这样的监控就什么也不说。
+def fit_monitors(older: OlderPackage, roots: Sequence[Path]) -> Iterator[str]:
     from ..agent.runtime_db.offline_generation_adoption import discover_runtime_db_targets
     from .prepare_runtime_db_rollback import drop_foreign_settings
 
     homes = dict.fromkeys((target.owner_home, target.owner) for root in roots for target in discover_runtime_db_targets(root)
                           if target.scope in ("primary", "owner"))
-    lines = [f"  {person} 的“{job['name']}”：去掉了 {_told(job['settings'])}"
-             for home, person in homes for job in drop_foreign_settings(home, older.monitor_settings)]
-    return [f"这些监控用了 {older.version} 没有的设置，已经去掉，监控照常按时跑：", *lines] if lines else []
+    for home, person in homes:
+        losing, problem = drop_foreign_settings(home, older.monitor_settings)
+        for job in losing:
+            yield f"{person} 的监控“{job['name']}”去掉了 {older.version} 没有的设置 {_told(job['settings'])}，照常按时跑。"
+        if problem:
+            yield f"{person} 的监控账本读不出来（{problem}），原样留着没有动，请退回后看看这个人的监控还在不在跑。"
 
 
 def _told(settings: list[dict]) -> str:

@@ -715,9 +715,10 @@ def _monitors_losing_settings(store: dict, known: frozenset[str]) -> list[dict]:
 
 
 # LLM: 放在最后做：前面哪一步没过，账本原样不动；做到一半被杀，再来一次仍列得出同一份清单。
-# 函数用途: 从停写后的监控账本里去掉旧版不认识的设置，其余字段一个不动，监控照常按时跑；返回真的用上了这些设置的监控。
-def drop_foreign_settings(owner_home: Path, known: frozenset[str]) -> list[dict]:
-    store, _problem = _scheduler_store(owner_home)
+# 函数用途: 从停写后的监控账本里去掉旧版不认识的设置，其余字段一个不动，监控照常按时跑；
+#   返回真的用上了这些设置的监控，和账本读不出来的原因（读得出时为空）。
+def drop_foreign_settings(owner_home: Path, known: frozenset[str]) -> tuple[list[dict], str]:
+    store, problem = _scheduler_store(owner_home)
     losing = _monitors_losing_settings(store, known)
     foreign = [row for job in store.get("jobs", {}).values() for row in _foreign_settings(job, known)]
     for _rule_id, policy, settings in foreign:
@@ -725,7 +726,7 @@ def drop_foreign_settings(owner_home: Path, known: frozenset[str]) -> list[dict]
             del policy[key]
     if foreign:
         write_text_atomic_beneath(owner_home, _SCHEDULER_STORE, json.dumps(store, ensure_ascii=False))
-    return losing
+    return losing, problem
 
 
 def _prepare_rollback(args, budget) -> dict:

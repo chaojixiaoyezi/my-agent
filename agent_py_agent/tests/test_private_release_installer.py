@@ -168,6 +168,58 @@ def test_upgrade_brings_the_old_pace_to_the_packaged_one(tmp_path):
     assert {key: _value(config.read_text(encoding="utf-8"), key) for key in own} == own
 
 
+# 1117 随包的原文，逐字抄自发行版；1208 的更新没有动过它们。
+_FACTORY_1117 = """# 停止后台服务时最多等它多久自己退出，超时就强制结束。
+# 任务都跑得比较久、希望停止时更温和，可以调大。
+gateway_stop_timeout: 20
+
+# 默认关闭；开启后，write_file/edit_file/apply_patch 沿原回执反馈有界 JSON 语法观察。
+# 不拦截分块或故意无效的文本，不自动修复、不扫描目录，也不决定任务是否完成。
+enable_file_syntax_diagnostics: false
+"""
+
+
+# LLM: 出厂旧值和管理员自己关的开关写法一样，只能靠上面的说明分辨；分不清就会在每次更新时把人家关掉的又打开。
+# 函数用途: 没人动过的 1117 出厂项换成新版的说明和值；管理员改过的、以后又改的都不动，重复更新不写盘。
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_upgrade_replaces_only_untouched_factory_text_of_1117(tmp_path, newline, capsys):
+    template = (Path(__file__).resolve().parents[1] / "config" / "agent_config.yaml").read_text(encoding="utf-8")
+    prefix, release, config = _prepare(tmp_path, template=template)
+    config.write_bytes(_FACTORY_1117.replace("\n", newline).encode("utf-8"))
+    installer.initialize_data(prefix, release)
+    migrated = config.read_bytes().decode("utf-8").replace(newline, "\n")
+    assert _value(migrated, "gateway_stop_timeout") == _value(template, "gateway_stop_timeout") == "5"
+    assert _value(migrated, "enable_file_syntax_diagnostics") == "true"
+    assert "停止或重启后台服务时最多等它多久" in migrated and "默认关闭；开启后" not in migrated
+    assert "gateway_stop_timeout: 20 → 5" in capsys.readouterr().out
+
+    switched_off = migrated.replace("enable_file_syntax_diagnostics: true", "enable_file_syntax_diagnostics: false")
+    config.write_bytes(switched_off.encode("utf-8"))
+    installer.initialize_data(prefix, release)
+    assert config.read_bytes().decode("utf-8") == switched_off and "→" not in capsys.readouterr().out
+
+    chosen = _FACTORY_1117.replace("timeout: 20", "timeout: 45").replace("# 不拦截", "# 我们自己关的。不拦截")
+    config.write_text(chosen, encoding="utf-8")
+    installer.initialize_data(prefix, release)
+    kept = config.read_text(encoding="utf-8")
+    assert _value(kept, "gateway_stop_timeout") == "45" and _value(kept, "enable_file_syntax_diagnostics") == "false"
+
+
+# LLM: 摘要写错一位就悄悄什么都不换；用 1117 真的随包文件走一遍才算数，换完的值 1208 也认得。
+# 函数用途: 1117 发行版的整个配置文件更新后，五项都是新版的值，也都等于 1208 自己的出厂值。
+def test_upgrade_of_the_file_1117_shipped_replaces_all_five(tmp_path):
+    from agent_py_agent.tests._old_release_trees import release_1117, release_1208
+
+    shipped = "agent_py_agent/config/agent_config.yaml"
+    template = (Path(__file__).resolve().parents[1] / "config" / "agent_config.yaml").read_text(encoding="utf-8")
+    old = (release_1117() / shipped).read_text(encoding="utf-8")
+    prefix, release, config = _prepare(tmp_path, config_text=old, template=template)
+    installer.initialize_data(prefix, release)
+    text, online = config.read_text(encoding="utf-8"), (release_1208() / shipped).read_text(encoding="utf-8")
+    for key in installer._OLD_FACTORY_BLOCKS:
+        assert _value(old, key) != _value(text, key) == _value(template, key) == _value(online, key), key
+
+
 # LLM: 自定义值不属于已知旧出厂值，保持原字节；带引号旧默认的行内注释也保留。
 # 函数用途: 验证有限迁移不覆盖用户自定义容量或其它内容。
 def test_upgrade_keeps_custom_values_and_inline_comments(tmp_path):

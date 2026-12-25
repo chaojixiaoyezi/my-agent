@@ -71,6 +71,13 @@ def detect_install_source() -> InstallSource:
     return InstallSource("pip", None)
 
 
+# LLM: 盘点时会把包读一遍，Linux 默认挂载下读取时间随之变化；拿整份 stat 比较，停服、导回都做完了却报“包不对”。
+# 函数用途: 认出还是同一个文件、内容没有被写过。
+def _package_identity(package: Path) -> tuple[int, ...]:
+    info = package.stat()
+    return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def apply_offline_update(
     package: Path, *, storage_check: Callable[[Path], str] | None = None, check_only: bool = False,
 ) -> str:
@@ -87,7 +94,7 @@ def apply_offline_update(
     # 上层用本安装的真实数据根检查代际。无检查或无法证明兼容时不把控制权交给包。
     if storage_check is None:
         return "storage_inventory_unknown"
-    identity = package.stat()
+    identity = _package_identity(package)
     reason = storage_check(prefix)
     if reason != "ready":
         return reason if reason in ("storage_export_required", "storage_wal_incomplete") else "storage_inventory_unknown"
@@ -97,11 +104,11 @@ def apply_offline_update(
     try:
         if _private_release_marker() != marker or package.resolve(strict=True) != package:
             return "offline_marker_invalid"
-        current = package.stat()
-        if current != identity or current.st_ctime_ns != identity.st_ctime_ns:
+        if _package_identity(package) != identity:
             return "invalid_package"
     except OSError:
         return "invalid_package"
+    sys.stdout.flush()  # 换程序不会替 Python 写出缓冲：输出接到日志时，前面说的话会整段丢掉
     os.execvp("bash", ["bash", str(package), "--update", "--prefix", str(prefix)])
 
 

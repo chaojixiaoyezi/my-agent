@@ -7,6 +7,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
 import sys
 import tarfile
 from pathlib import Path
@@ -82,14 +83,57 @@ def test_monitors_lose_only_what_the_older_version_does_not_know(prefix, tmp_pat
     home, scheduler, _plain = records(tmp_path, timed=True)
     older = older_package.older_than_installed(_package(prefix, _1208, tree=_tree("MY_AGENT_RELEASE_1208_EXPORT")), prefix)
     before = json.loads(scheduler.store_path.read_bytes())
-    told = older_package.fit_monitors(older, [home.parent.parent.parent])
-    assert told[0].startswith("这些监控用了") and sorted(told[1:]) == [
-        "  local/main 的“作业时限”：去掉了 run_timeout_seconds=22", "  local/main 的“双规则”：去掉了 run_timeout_seconds=43"]
+    told = list(older_package.fit_monitors(older, [home.parent.parent.parent]))
+    assert sorted(told) == [
+        f"local/main 的监控“{name}”去掉了 {_1208} 没有的设置 run_timeout_seconds={seconds}，照常按时跑。"
+        for name, seconds in (("作业时限", 22), ("双规则", 43))]
     after = scheduler.store_path.read_bytes()
     assert {name: row[0] for name, row in read_by_1208(after).items()} == {"无时限": "", "作业时限": "", "双规则": ""}
     for job in before["jobs"].values():
         for holder in (job, *(job.get("rules") or ())):
             (holder.get("policy") or {}).pop("run_timeout_seconds", None)
     assert json.loads(after) == before
-    assert older_package.fit_monitors(older, [home.parent.parent.parent]) == []
+    assert list(older_package.fit_monitors(older, [home.parent.parent.parent])) == []
     assert scheduler.store_path.read_bytes() == after
+
+
+def test_a_ledger_nobody_can_read_is_named_and_left_alone(prefix, tmp_path):
+    home, scheduler, _plain = records(tmp_path, timed=True)
+    scheduler.store_path.write_bytes(b'{"jobs": ')
+    older = older_package.OlderPackage(_1208, frozenset({"on_failure"}))
+    told = list(older_package.fit_monitors(older, [home.parent.parent.parent]))
+    assert len(told) == 1 and told[0].startswith("local/main 的监控账本读不出来（JSONDecodeError）")
+    assert scheduler.store_path.read_bytes() == b'{"jobs": '
+
+
+_UPDATE = """
+import sys
+from pathlib import Path
+from agent_py_agent.agent.common import installation_maintenance as maintenance
+from agent_py_agent.cli import older_package
+
+package, prefix, swap = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3] == "swap"
+maintenance._private_release_marker = lambda: (prefix, True)
+
+def look(_prefix):
+    assert older_package.older_than_installed(package, prefix) is None
+    if swap:
+        package.write_bytes(package.read_bytes() + b"x")
+    print("监控去掉了设置")
+    return "ready"
+
+print("结果", maintenance.apply_offline_update(package, storage_check=look))
+"""
+
+
+# LLM: Linux 默认挂载下，刚拷来的包第一次读一定会改它的读取时间；真的用一个进程走到换程序那一步，输出接在管道上。
+#   以前这时停服、导回都做完了，却报“包不对”；而且换程序前打印的话（去掉了哪些监控设置）一句也到不了日志里。
+# 函数用途: 盘点时读一遍包不算换了包，前面说的话都留在日志里；真的被换过的包仍然拒绝。
+@pytest.mark.parametrize(("swap", "told"), [("keep", "监控去掉了设置\n安装器开始\n"), ("swap", "监控去掉了设置\n结果 invalid_package\n")])
+def test_reading_the_package_while_checking_it_does_not_make_it_another_one(prefix, swap, told):
+    package = _package(prefix, _INSTALLED)
+    package.write_bytes(package.read_bytes().replace(b"exit 0", "echo 安装器开始; exit 0".encode(), 1))
+    os.utime(package, (0, package.stat().st_mtime))
+    done = subprocess.run([sys.executable, "-c", _UPDATE, str(package), str(prefix), swap], capture_output=True, text=True,
+                          timeout=60, check=True)
+    assert done.stdout == told

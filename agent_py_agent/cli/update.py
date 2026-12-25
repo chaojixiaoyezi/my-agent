@@ -125,7 +125,7 @@ def _fit_monitors(older: older_package.OlderPackage, args, prefix: Path, scope) 
     if services.members or services.active:
         services.stop(args, prefix, lambda: None)
     for line in older_package.fit_monitors(older, scope.roots):
-        print(line)
+        print(line, flush=True)
 
 
 def _check_package_storage(prefix: Path, *, expected=None) -> str:

@@ -91,7 +91,7 @@ export PATH="$HOME/.local/bin:$PATH"
 
 1. 等当前任务结束，退出本安装的所有 TUI；上传新版 `.run` 和配套 `SHA256SUMS`。
 2. 执行 `sha256sum -c SHA256SUMS`，然后 `bash 新包.run --update --prefix /app/.my-agent`。
-3. 用同一固定入口查看 `--version` 并进入 TUI。更新器自动停下并重新启动 Gateway 和 adapter，不必提前手工停止它们。更新成功后 Gateway 一定会启动；配置好的飞书适配器和已启用的 Supervisor 用户服务即使更新前是关着的，也会一起启动，不需要的请在更新后停掉。
+3. 用同一固定入口查看 `--version` 并进入 TUI。更新器自动停下并重新启动 Gateway 和 adapter，不必提前手工停止它们。更新成功后 Gateway 一定会启动；配置好的飞书适配器和已启用的 Supervisor 用户服务即使更新前是关着的，也会一起启动，不需要的请在更新后停掉。最后一行是“安装完成：版本号”才算成功；“离线更新完成，已在后台启动”只列出起来了的服务，后面还可能说哪一个没起来。
 
 更新前请确认旧数据来源可信、数据目录内没有挂载的其他目录，并暂停本安装之外仍可写入数据目录的程序。更新器确认停服、候选包校验通过后，会在 `<prefix>/data` 内移除当前账户所属目录和单链接普通文件的同组/他人写权限；不跟随链接、不改文件内容，并打印处理和跳过的条目数。未展开目录只计一次，不代表已检查其后代；原有完整性盘点仍会拒绝不能读取的必需目录。收紧模式位不证明旧内容的历史来源；对来源存疑的数据，先隔离并与可信备份核对。新启动器使用 `umask 077` 防止再生成这类文件。
 
@@ -120,15 +120,21 @@ export PATH="$HOME/.local/bin:$PATH"
 配置文件里明写着旧版出厂值的几项，更新时换成新版的出厂值，注释和用户自己改过的值都不动，换了哪些会打印出来。
 1117 出厂关着的事件中心（`gateway_event_hub_ring_events`、`gateway_event_fallback_poll_seconds`）换成 `auto`，
 维护分片 `retention_scan_slice_ms` 从 25 换成 75；1208 让空闲线程留 30 秒的 `gateway_worker_idle_retire_seconds` 换成 1 秒，空闲时少占内存。
-下面这些旧值照旧保留，功能和容量与更新前一样，想要新出厂值的自己改：
+
+1117 随包的下面五项，说明和值一个字都没改过的，连说明一起换成新版的；改过说明或值的不动，更新以后再关掉的也不会被改回来：
+
+| 配置项 | 1117 写在文件里的值 | 换成 |
+|---|---|---|
+| `enable_memory_search_tool` | false | true：主会话能自己查一次长期记忆 |
+| `enable_file_syntax_diagnostics` | false | true：写完 JSON 文件当场告诉它语法对不对 |
+| `tool_discovery_cache_pin_enabled` | false | true：临时加载新工具不再让提示缓存作废 |
+| `compact_landmark_max_tokens` | 20000 | 4000：压缩以后每轮少带一万多 token |
+| `gateway_stop_timeout` | 20 | 5：重启少等 15 秒 |
+
+下面这一类旧值照旧保留，容量与更新前一样，想要新出厂值的自己改：
 
 | 配置项 | 1117 写在文件里的值 | 新版出厂值 |
 |---|---|---|
-| `enable_memory_search_tool` | false | true |
-| `enable_file_syntax_diagnostics` | false | true |
-| `tool_discovery_cache_pin_enabled` | false | true |
-| `compact_landmark_max_tokens` | 20000 | 4000 |
-| `gateway_stop_timeout` | 20 | 5 |
 | 并发和排队的上限（`gateway_*_inflight_limit`、`gateway_http_*`、`gateway_native_stream_max`、`owner_agent_pool_max_agents`） | 固定数字 | auto（按机器算，不会比旧数字小） |
 
 ### 从 1117 或 1203 更新时核对审批开关
@@ -172,13 +178,14 @@ systemctl --user show "$unit" -p OOMPolicy   # 应显示 OOMPolicy=continue
 ### 退回 1208：一条命令
 
 1. 退出所有 TUI 窗口。网关和飞书适配器不用先停，命令自己会停。
-2. 先看一眼能不能退（只看，不停服务，不改任何东西）：`<prefix>/bin/my-agent-preview update --package 1208的包.run --check`。显示需要多少空间；空间够就可以往下走。已经换过存储布局的机器，这一步的退出码总是 1，不代表退不了。
+2. 先看一眼能不能退（只看，不停服务，不改任何东西）：`<prefix>/bin/my-agent-preview update --package 1208的包.run --check`。显示需要多少空间；空间够就可以往下走。已经换过存储布局的机器，这一步的退出码总是 1，不代表退不了。**只有新版认得这个“只看”：在 1208 上执行带 `--package` 的 `--check` 会直接开始更新。**
 3. 执行 `<prefix>/bin/my-agent-preview update --package 1208的包.run`。它依次停服务、把数据导回旧布局、去掉旧版不认识的监控设置、装旧包、启动服务。
-4. 屏幕上会逐条列出哪些监控去掉了什么设置（现在只有“每轮最长时间”）。这些监控照常按时跑，只是每轮不再限时；请把清单留好，告诉监控的主人。
+4. 屏幕上会逐条列出哪些监控去掉了什么设置（现在只有“每轮最长时间”），改完一个人就列一个人。这些监控照常按时跑，只是每轮不再限时；请把清单留好，告诉监控的主人。做到一半停下再执行一次，已经列过的不会再列。
+5. 手动启动的守望（`gateway supervisor start`）退回后不会自己起来，需要时再执行一次；用 systemd 用户服务的不用管。
 
 更新以后的对话、监控、记忆、文件都会带回去。旧版看不到的只有：更新以后完成、又过了一小时被打包归档的旧回合（显示找不到，不会重跑、重发），重新升级后都读得回来。中途断电或被杀，再执行一次同一条命令，会接着做完。
 
-同一版重装、换成更新的包，用同一条命令或 `bash 新包.run --update` 都行，数据不用导来导去。
+同一版重装、换成更新的包，用同一条命令或 `bash 新包.run --update` 都行，数据不用导来导去；上一次退回做到一半的，要先接着做完。
 
 下面的 (a) 到 (c) 是这条命令用不了时的备用做法。
 
