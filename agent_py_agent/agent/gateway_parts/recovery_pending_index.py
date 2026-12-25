@@ -100,6 +100,8 @@ _IDLE_PROOF_MAX_AGE_SECONDS = 30.0
 _DISCOVERY_CONFIRMED: OrderedDict[tuple, str] = OrderedDict()
 # 发现确认表的容量上限，超出按最久未用淘汰；淘汰只会让该库回到精确目录戳比对。
 _DISCOVERY_CONFIRMED_MAX_ENTRIES = 512
+# 被唤醒时按名直接核对的待核记录最多这么多条；再多就不点名，按游标整页轮着办。
+_NAMED_DEBT_MAX_COUNT = 8  # measured: 12-25 真实旧账核 8 条 0.05–0.07 秒，正好一片（0.075 秒）
 # 进程内已知待核键集合与已结清库身份，与扫描游标同用 _INPROC_SCAN_CURSORS_LOCK。
 _INPROC_PENDING_DEBT: OrderedDict[tuple[str, str], tuple[tuple[int, int], dict[str, int]]] = OrderedDict()
 _INPROC_CLEAN_STATE: OrderedDict[tuple[str, str], tuple[tuple[int, int], object, object, float | None]] = OrderedDict()
@@ -1083,9 +1085,12 @@ class RecoveryPendingIndex:
                     _WRITE_TOKENS[(f"{kind}_idle", *k[0])] = object()
 
     def inproc_pending_state(self, kind: str, *, check_identity: bool = False) -> tuple[bool | None, tuple[str, ...]]:
-        """返回进程内已知待核状态：(True, ids) 有债，(False, ()) 已确认清零，(None, ()) 未知。"""
+        """返回进程内已知待核状态：(True, ids) 有债且全在这里，(True, ()) 多得点不完名，(False, ()) 已确认清零，(None, ()) 未知。"""
         if self._is_kept():
-            rows = kept_files.pending_page(self.root, _kept_family_for_kind(kind), pending_state=1, limit=8)
+            rows = kept_files.pending_page(self.root, _kept_family_for_kind(kind), pending_state=1,
+                                           limit=_NAMED_DEBT_MAX_COUNT + 1)
+            if len(rows) > _NAMED_DEBT_MAX_COUNT:
+                return True, ()  # 一次点不完名：调用方按游标整页轮着办，前面几条办不完也不挡后面的
             if rows:
                 return True, tuple(_from_kept_key(k) for k, _m, _rev, _b in rows)
             return False, ()

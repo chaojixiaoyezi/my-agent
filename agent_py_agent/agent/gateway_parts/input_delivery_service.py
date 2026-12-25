@@ -86,6 +86,10 @@ from .steer_closeout_replay import (
 )
 
 _INPUT_RECEIPT_SCHEMA = "gateway_input_receipt.v2"
+# 收下超过这么久、排队请求却不在的输入，对账不再替用户补办：周末停机后照常补办，很多天前的旧话不突然执行。
+_LATE_REQUEUE_SECONDS = 3 * 86400.0  # measured: 12-25 真实旧账里这样的 35 条，34 条是 11～20 天前问的；正常的重启后几秒就排上
+# 一片里的第一条回执自己最多能用的时间。一片的时间只决定还要不要再开始下一条，不打断正在办的这一条。
+_FIRST_RECEIPT_SECONDS = 20.0  # measured: 12-25 真实旧账里补充过 31 条的那个回合 0.65 秒，一片只有 0.075 秒
 _RECEIPT_DIR_CACHE_LOCK = threading.Lock()
 # 输入回执目录扫描缓存的最大目录数量。
 _RECEIPT_DIR_CACHE_MAX_COUNT = 32
@@ -865,6 +869,8 @@ def reconcile_gateway_input_request(
         if receipt is None:
             return ""
         if receipt.state == "queued":
+            if _too_late_to_run(paths, receipt):
+                return _settle_too_late(paths, receipt)
             materialized = _materialize_prepared_request_locked(paths, receipt)
             if not materialized and _terminal_request_without_hot(paths, receipt.request_id):
                 return _settle_terminal_queued_input(paths, receipt, conversation_store)
@@ -904,6 +910,8 @@ def reconcile_gateway_input_request(
             return "terminal_unknown"
         if guidance is None:
             if receipt.state == "pending" and not receipt.target_turn_id:
+                if _too_late_to_run(paths, receipt):
+                    return _settle_too_late(paths, receipt)
                 queued, _created = queue_gateway_input_locked(paths, receipt)
                 return queued.state
             # 本次读取未出错：已是终态未知的回执须清掉上次失败留下的对账错误（与下方 pending 分支同义），
@@ -928,6 +936,8 @@ def reconcile_gateway_input_request(
                 if not _materialize_prepared_request_locked(paths, receipt):
                     _write_terminal_unknown(paths, receipt, None)
                     return "terminal_unknown"
+            if _too_late_to_run(paths, receipt):
+                return _settle_too_late(paths, receipt)
             queued, _created = queue_gateway_input_locked(paths, receipt)
             return queued.state
         if target_terminal or receipt.state == "terminal_unknown":
@@ -975,6 +985,23 @@ def _settle_terminal_queued_input(paths: GatewayPaths, receipt: GatewayInputRece
         updated = replace(receipt, state="consumed", updated_at=time.time(), reconcile_error={})
         _commit_consumed_input_locked(paths, updated)
         return "consumed"
+    _write_unclaimed_input_settled(paths, receipt)
+    return "terminal_unknown"
+
+
+# LLM: 只问“要不要补办”：请求还在排队、处理中或已有终态的，不管多久都不归这里。用户自己重发同一条走入口，不受这个限制。
+# 函数用途: 这条输入收下已久、排队请求又不在了，返回 True。调用方持入口锁。
+def _too_late_to_run(paths: GatewayPaths, receipt: GatewayInputReceipt) -> bool:
+    asked_at = receipt.prepared_request.get("created_at")
+    return (isinstance(asked_at, (int, float)) and time.time() - asked_at > _LATE_REQUEUE_SECONDS
+            and not _prepared_request_exists(paths, receipt))
+
+
+# 函数用途: 太久以前的输入只结清回执，不执行；日志留下是哪一条、什么时候问的。
+def _settle_too_late(paths: GatewayPaths, receipt: GatewayInputReceipt) -> str:
+    logging.getLogger(__name__).warning(
+        "GATEWAY_INPUT_TOO_LATE_TO_RUN request_id=%s asked_at=%s receipt_state=%s effect=not_started",
+        receipt.request_id, receipt.prepared_request.get("created_at"), receipt.state)
     _write_unclaimed_input_settled(paths, receipt)
     return "terminal_unknown"
 
@@ -1422,6 +1449,7 @@ def _settle_receipt_page(paths, agent, page, summary, quarantine_after_failures,
             if time_expired():
                 summary["yielded"] = True
                 break
+            own_time = deadline is not None and last_path is None
             observed = _receipt_stat(path)
             stamp = _receipt_failure_stamp_from(observed[0])
             if _receipt_is_quarantined(path, stamp):
@@ -1436,19 +1464,20 @@ def _settle_receipt_page(paths, agent, page, summary, quarantine_after_failures,
             failure_detail: dict[str, str] | None = None
             awaiting_ack = False
             try:
-                check_io_deadline(deadline)
-                with segment_stage("settle"):
-                    cached = _reconcile_receipt_path(paths, agent, path, summary, observed=observed,
-                                                     hot_stamp=hot_stamp)
-                # 已物化 queued 回执快速命中：queued 回执从不被确认，跳过确认步骤，本条只花上面那一次 stat。
-                if cached:
-                    cached_queued += 1
-                elif (summary["errors"], summary["terminal_unknown_errors"]) == before_errors:
-                    awaiting_ack = True
-                    check_io_deadline(deadline)
-                    with segment_stage("ack"):
-                        _ack_reconciled_receipt(paths, agent, path, blocking=False)
-                    awaiting_ack = False
+                with (gateway_request_deadline_scope(_FIRST_RECEIPT_SECONDS, cleanup=True) if own_time else nullcontext()):
+                    check_io_deadline(gateway_cleanup_deadline())
+                    with segment_stage("settle"):
+                        cached = _reconcile_receipt_path(paths, agent, path, summary, observed=observed,
+                                                         hot_stamp=hot_stamp)
+                    # 已物化 queued 回执快速命中：queued 回执从不被确认，跳过确认步骤，本条只花上面那一次 stat。
+                    if cached:
+                        cached_queued += 1
+                    elif (summary["errors"], summary["terminal_unknown_errors"]) == before_errors:
+                        awaiting_ack = True
+                        check_io_deadline(gateway_cleanup_deadline())
+                        with segment_stage("ack"):
+                            _ack_reconciled_receipt(paths, agent, path, blocking=False)
+                        awaiting_ack = False
             except BoundedCallExitUnconfirmedError:
                 raise
             except (BlockingIOError, ProjectionReadUnavailableError, RuntimeDatabaseDeferred) as exc:
@@ -1459,6 +1488,8 @@ def _settle_receipt_page(paths, agent, page, summary, quarantine_after_failures,
                     if awaiting_ack:
                         # 已完成源处理，原版本仍由 pending 索引保管，下一拍可先扫描下一个键。
                         summary["pending_ack"] += 1
+                    if awaiting_ack or own_time:
+                        # 单独给过时间还没办完的，也让位给后面的；它仍在 pending 里，绕回来再领。
                         last_path = path
                     summary["yielded"] = True
                     break
@@ -1775,8 +1806,9 @@ def _reconcile_receipt_path(paths: GatewayPaths, agent: object, path: Path, summ
     summary["checked"] += 1
     if receipt.state == "queued":
         with _bound_input_transition(paths, receipt.request_id, nonblocking=_periodic_reconcile_busy_skip.get()):
-            materialized = _materialize_prepared_request_locked(paths, receipt)
-        if not materialized and _terminal_request_without_hot(paths, receipt.request_id):
+            too_late = _too_late_to_run(paths, receipt)
+            materialized = not too_late and _materialize_prepared_request_locked(paths, receipt)
+        if not materialized and (too_late or _terminal_request_without_hot(paths, receipt.request_id)):
             _reconcile_unsettled_receipt(paths, agent, receipt, summary)
             return False
         if not materialized:

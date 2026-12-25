@@ -214,9 +214,10 @@ def test_expired_25ms_input_prefix_is_saved_before_next_owner_local_slice(tmp_pa
         assert summary["checked"] == len(names) == summary["queued"] + summary["consumed"]
         assert tuple(path.stem for path in visits[visit_start:]) == names
         assert io.read_json_snapshot(_cursor(paths)).payload.get("last_name") == f"{names[-1]}.json"
-        assert index.page("receipt") == before
+        # 每片的第一条用自己的时间办完并确认；只有后面开始的那条会因为这一片到点而留着没确认。
+        assert index.page("receipt") == (before[1:] if limit == 1 else before)
         if page_number == 0:
-            assert summary["pending_ack"] == 1 and not (paths.inbox / "c.json").exists()
+            assert summary["pending_ack"] == (0 if limit == 1 else 1) and not (paths.inbox / "c.json").exists()
 
     assert all(path.parent == paths.root / "input_receipts" for path in visits)
     assert (paths.inbox / "c.json").is_file()
@@ -226,7 +227,7 @@ def test_expired_25ms_input_prefix_is_saved_before_next_owner_local_slice(tmp_pa
         assert blocking is False and remaining == pytest.approx(0.075)
 
 
-def test_source_expiry_before_first_settlement_does_not_advance_cursor(tmp_path, monkeypatch):
+def test_first_receipt_slower_than_the_slice_is_settled_in_the_same_slice(tmp_path, monkeypatch):
     paths = _paths(tmp_path)
     _write_receipts(paths, [("queued", "a"), ("queued", "b")])
     monotonic = time.monotonic()
@@ -241,13 +242,14 @@ def test_source_expiry_before_first_settlement_does_not_advance_cursor(tmp_path,
     with monkeypatch.context() as patch:
         patch.setattr(time, "monotonic", lambda: monotonic)
         patch.setattr(inputs, "read_gateway_input_receipt", expire_before_read)
-        summary = inputs.reconcile_gateway_input_receipts(paths, object(), limit=1, deadline=deadline)
-    assert summary["yielded"] and summary["checked"] == summary["pending_ack"] == summary["errors"] == 0
-    assert not _cursor(paths).exists() and not list(paths.inbox.glob("*.json"))
+        summary = inputs.reconcile_gateway_input_receipts(paths, object(), limit=2, deadline=deadline)
+    # 一条要的时间比一片还长：照样办完它，这一片到此为止，下一片从后面那条接着办。
+    assert summary["yielded"] and summary["checked"] == summary["queued"] == 1 and summary["errors"] == 0
+    assert [path.name for path in paths.inbox.glob("*.json")] == ["a.json"]
+    assert io.read_json_snapshot(_cursor(paths)).payload["last_name"] == "a.json"
 
     summary = inputs.reconcile_gateway_input_receipts(paths, object(), limit=1)
-    assert summary["queued"] == 1 and (paths.inbox / "a.json").is_file()
-    assert io.read_json_snapshot(_cursor(paths)).payload["last_name"] == "a.json"
+    assert summary["queued"] == 1 and (paths.inbox / "b.json").is_file()
 
 
 @pytest.mark.parametrize("folder", ["inbox", "processing"])

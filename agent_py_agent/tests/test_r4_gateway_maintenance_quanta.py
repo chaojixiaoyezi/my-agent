@@ -145,10 +145,11 @@ def test_input_writer_busy_and_expired_budget_keep_receipts_for_next_slice(tmp_p
     monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(inputs, "_reconcile_receipt_path", visit)
     summary = dispatcher._reconcile_inputs_once(yield_to_dispatch=False)
-    assert summary["yielded"] and summary["checked"] == summary["consumed"] == summary["pending_ack"] == 1
+    # 一片的第一条用自己的时间办完并确认；到点只是不再开始后面的。
+    assert summary["yielded"] and summary["checked"] == summary["consumed"] == 1 and summary["pending_ack"] == 0
     cursor_path = paths.root / "input_receipts/state/reconcile_cursor.json"
     assert json.loads(cursor_path.read_bytes())["last_name"] == visits[0].name
-    assert dict(index.page("receipt"))[visits[0].stem] == before[visits[0].stem]
+    assert dict(index.page("receipt")) == {name: version for name, version in before.items() if name != visits[0].stem}
     for _ in range(len(names) * 2):
         dispatcher._reconcile_inputs_once(yield_to_dispatch=False)
         if not index.page("receipt") and index.caught_up("receipt"):
