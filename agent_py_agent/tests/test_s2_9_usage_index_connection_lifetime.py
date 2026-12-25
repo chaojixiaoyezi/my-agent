@@ -36,12 +36,16 @@ def _request(thread_id, number):
                             "purpose_breakdown": {"schema": "model_call_purpose_breakdown.v1", "main": bucket}}}
 
 
-def _open_usage_databases(store):
+def _open_usage_databases(store, owner_root):
     assert store.model_usage.wait_window_sources()
     directory = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
+    # 只数本用例临时目录里的库；同进程别的用例留下的连接不归这里管
+    mine = os.path.realpath(owner_root) + os.sep
     paths = set()
     for name in os.listdir(directory):
         path = sqlite_pool._fd_path(int(name))
+        if not os.path.realpath(path).startswith(mine):
+            continue
         for suffix in (OWNER_USAGE_DB_NAME, "-usage.sqlite3", "runtime.db"):
             if suffix in path:
                 paths.add(path.split(suffix, 1)[0] + suffix)
@@ -77,10 +81,10 @@ def test_usage_connections_close_after_each_call(threads):
     for number, thread_id in enumerate(ids):
         store.model_usage.append_once(_request(thread_id, number))
         assert store.model_usage.summary(thread_id)["event_count"] == 1
-        assert len(_open_usage_databases(store)) <= recovery_guard.parked_process_capacity()
+        assert len(_open_usage_databases(store, owner_root)) <= recovery_guard.parked_process_capacity()
     assert (owner_root / "runtime.db").is_file()
     _retire_after_idle_period(owner_root)
-    assert _open_usage_databases(store) == set()
+    assert _open_usage_databases(store, owner_root) == set()
 
 
 def test_request_scope_bounds_open_usage_connections_and_closes_them(threads):
@@ -90,8 +94,8 @@ def test_request_scope_bounds_open_usage_connections_and_closes_them(threads):
         for number, thread_id in enumerate(ids):
             store.model_usage.append_once(_request(thread_id, number))
             assert store.model_usage.summary(thread_id)["event_count"] == 1
-            widest = max(widest, len(_open_usage_databases(store)))
+            widest = max(widest, len(_open_usage_databases(store, owner_root)))
         assert 0 < widest <= sqlite_scope._SQLITE_SCOPE_MAX_CONNECTIONS_COUNT + recovery_guard.parked_process_capacity()
-    assert len(_open_usage_databases(store)) <= recovery_guard.parked_process_capacity()
+    assert len(_open_usage_databases(store, owner_root)) <= recovery_guard.parked_process_capacity()
     _retire_after_idle_period(owner_root)
-    assert _open_usage_databases(store) == set()
+    assert _open_usage_databases(store, owner_root) == set()
