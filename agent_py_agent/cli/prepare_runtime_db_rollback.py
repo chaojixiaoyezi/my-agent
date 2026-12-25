@@ -660,6 +660,50 @@ _ROLLBACK_SEGMENT_HANDLERS = {
 }
 
 
+def _scheduler_run_limits(owner_home: Path) -> dict:
+    """仅盘点停写副本的规范调度账本；不修改作业定义、预约或原时限。"""
+    from ..agent.scheduler.repository import SchedulerRepository, validate_scheduler_store
+
+    raw = read_bytes_beneath(owner_home, ("data", "scheduler", "store.json"))
+    if raw is None:
+        return {}
+    payload = json.loads(raw)
+    owner = payload["owner"]
+    reader = SchedulerRepository(owner_home / "data" / "scheduler", owner_provider=owner["provider"],
+                                 owner_kind=owner["kind"], owner_id=owner["id"], initialize_storage=False)
+    store = validate_scheduler_store(payload, None, reader.owner)
+    def limited(entry):
+        return isinstance(entry, dict) and isinstance(policy := entry.get("policy"), dict) and bool(policy.get("run_timeout_seconds"))
+
+    frozen, affected, errors = [], [], []
+    for row in store["runs"].values():
+        if isinstance(row, dict) and (row.get("run_timeout_seconds") or row.get("run_deadline_at")):
+            run, error = reader._parse_run(row)
+            if error:
+                errors.append(error)
+            else:
+                frozen.append({key: run[key] for key in ("run_id", "job_id", "status")})
+    reserved = {run["job_id"] for run in frozen}
+    definitions = 0
+    for job_id, row in store["jobs"].items():
+        rules = row.get("rules") if isinstance(row, dict) else None
+        selected = [r for r in rules if limited(r)] if isinstance(rules, list) else []
+        own = limited(row)
+        if own or selected or job_id in reserved:
+            job, error = reader._parse_job(row)
+            if error:
+                errors.append(error)
+            else:
+                affected.append({"job_id": job["job_id"], "name": job["name"], "has_job_limit": own,
+                                 "rule_ids": [r["id"] for r in selected]})
+                definitions += int(own) + len(selected)
+    if not (affected or frozen or errors):
+        return {}
+    return {"job_count": len(affected), "definition_count": definitions, "jobs": affected,
+            "frozen_run_count": len(frozen), "runs": frozen, "unreadable_count": len(errors),
+            "read_errors": sorted(set(errors))}
+
+
 def _prepare_rollback(args, budget) -> dict:
     owner_home = args.owner_home.absolute()
     gateway_root = None if args.skip_gateway else (args.gateway_root or _default_gateway_root(owner_home)).absolute()
@@ -689,6 +733,21 @@ def _prepare_rollback(args, budget) -> dict:
             return refuse("GATEWAY_ROLLBACK_ROOT_INVALID",
                           f"Gateway 副本目录校验失败（{type(exc).__name__}）。请核对已停写副本的真实目录和权限。")
         gateway["root"] = str(gateway_root)
+
+    from ..agent.scheduler.repository import SchedulerStateError
+
+    try:
+        limits = _scheduler_run_limits(owner_home)
+    except (OSError, ValueError, KeyError, TypeError, SchedulerStateError) as exc:
+        reason = exc.error_code if isinstance(exc, SchedulerStateError) else type(exc).__name__
+        receipt = refuse("SCHEDULER_LIMIT_INVENTORY_UNREADABLE", f"监控时限无法盘点（{reason}）。保留副本，不切换。")
+        return {**receipt, "scheduler_run_limits": {"unreadable_store_count": 1, "read_errors": [reason]}}
+    if limits:
+        incomplete = limits["unreadable_count"] > 0
+        receipt = refuse("SCHEDULER_LIMIT_INVENTORY_UNREADABLE" if incomplete else "SCHEDULER_RUN_LIMIT_UNSUPPORTED",
+                         "监控记录未能逐项确认；保留原账本，不切换。" if incomplete else
+                         "1208 不能执行这些监控的每轮时限。原定义与已排轮次已保留；继续使用支持时限的版本。")
+        return {**receipt, "scheduler_run_limits": limits}
 
     apply = args.apply
     allowed_states = {"ready"} if apply else {"ready", "preview"}
