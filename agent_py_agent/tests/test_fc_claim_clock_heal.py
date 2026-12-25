@@ -558,3 +558,33 @@ def test_birth_loser_checks_the_winning_clock_before_open(tmp_path, monkeypatch,
     monkeypatch.setattr(due_index, "ensure_private_sqlite_birth", publish)
     _write(tmp_path, "clock", "new")
     _check_kept(path, "header", before, caplog, "SCHEDULER_CLAIM_CLOCK_DAMAGED")
+
+
+# 函数用途: 新调度进程没有上一个进程的内存状态，原执行者还活着就不能抢占或记成丢失。
+def test_fresh_process_observes_live_runner_after_clock_loss(monitor):
+    repo = monitor.repo
+    key, claim = _running(repo)
+    path = repo._claim_clock.path
+    before = _break(path, "half", "claim_clock_due")
+    script = """
+import os
+import sys
+from agent_py_agent.agent.scheduler.repository import SchedulerRepository
+root, provider, kind, owner, key, claim = sys.argv[1:]
+repo = SchedulerRepository(root, owner_provider=provider, owner_kind=kind, owner_id=owner)
+assert repo.recover_interrupted_executions(now=1010) == []
+assert repo.claim_run(key, lease_seconds=30, now=1010) is None
+run = repo.get_active_run(key)
+assert run["runner_pid"] == os.getppid() and run["claim_id"] == claim
+assert run["status"] == "running" and repo.history() == ([], [])
+"""
+    peer = subprocess.run([sys.executable, "-c", script, str(repo.root), repo.owner["provider"],
+                           repo.owner["kind"], repo.owner["id"], key, claim], check=True, text=True,
+                          stderr=subprocess.PIPE)
+    old, = path.parent.glob(path.name + ".damaged-*")
+    assert old.read_bytes() == before
+    assert peer.stderr.count(f"SCHEDULER_CLAIM_CLOCK_DAMAGED kept_as={old}") == 1
+    assert repo.heartbeat_run(key, claim, lease_seconds=120, now=1011)
+    repo.finish_run(key, claim, SchedulerRunFinish(status="done", now=1012))
+    history, errors = repo.history()
+    assert not errors and [(r["run_id"], r["status"]) for r in history] == [(key, "done")]
