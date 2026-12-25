@@ -22,10 +22,10 @@ from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
     _INPROC_SCAN_CURSORS_LOCK,
     RecoveryPendingIndex,
     _resolved_db_key,
-    record_canonical_change,
     register_recovery_target_waker,
 )
 from agent_py_agent.agent.gateway_parts.request_worker import GatewayInboxScanGate
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.cli.gateway_loops import (
     LaneIdle,
     LoopErrorBackoff,
@@ -33,7 +33,7 @@ from agent_py_agent.cli.gateway_loops import (
 )
 
 
-def _write_receipt(paths, request_id: str, *, state: str = "consumed") -> Path:
+def _write_receipt(paths, request_id: str, *, state: str = "consumed", pending: bool = False) -> Path:
     prepared = {
         "id": request_id,
         "kind": "ask",
@@ -51,6 +51,8 @@ def _write_receipt(paths, request_id: str, *, state: str = "consumed") -> Path:
     )
     path = delivery.gateway_input_receipt_path(paths, request_id)
     write_json_file_atomic(path, receipt.to_dict())
+    if pending:
+        kept_files.set_pending_cas(path, 1)
     return path
 
 
@@ -90,8 +92,8 @@ class TestGatewayLanesTargetedDispatch(unittest.TestCase):
             unregister()
 
     def test_targeted_receipt_reconcile_only_touches_target_and_skips_cursor(self) -> None:
-        _write_receipt(self.paths, "gwreq-a", state="consumed")
-        _write_receipt(self.paths, "gwreq-b", state="consumed")
+        _write_receipt(self.paths, "gwreq-a", state="consumed", pending=True)
+        _write_receipt(self.paths, "gwreq-b", state="consumed", pending=True)
 
         summary = delivery.reconcile_gateway_input_receipts(
             self.paths,
@@ -141,41 +143,45 @@ class TestGatewayLanesTargetedDispatch(unittest.TestCase):
 
     def test_db_replacement_invalidates_clean_cache_on_next_check(self) -> None:
         index = RecoveryPendingIndex(self.root)
-        with index.connect():
-            pass
-        info = index.path.stat()
-        index._note_inproc_clean("terminal", (info.st_dev, info.st_ino))
-        self.assertEqual(index.inproc_pending_state("terminal", check_identity=True), (False, ()))
+        self.assertEqual(index.inproc_pending_state("receipt", check_identity=True), (False, ()))
 
-        db_path = index.path
+        other_root = Path(self._tmp.name) / "other_gateway"
+        other_paths = gateway_paths_from_root(other_root)
+        ensure_gateway_folders(other_paths)
+        _write_receipt(other_paths, "gwreq-replaced", state="consumed", pending=True)
+        write_json_file_atomic(
+            other_paths.inbox / "gwreq-replaced-inbox.json",
+            {"id": "gwreq-replaced-inbox", "status": "pending", "kind": "ask", "goal": "replaced"},
+        )
+        kept_files.close_connections(other_root, scope="gateway")
+        kept_files.close_connections(self.root, scope="gateway")
+
+        db_path = self.root / "gateway_state.sqlite3"
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(str(db_path) + suffix)
+            if sidecar.exists():
+                sidecar.unlink()
         replacement = db_path.with_suffix(".sqlite3.replacement")
-        replacement.write_bytes(db_path.read_bytes())
+        replacement.write_bytes((other_root / "gateway_state.sqlite3").read_bytes())
         os.replace(replacement, db_path)
+        kept_files._GATEWAY_DB_SEEN_AT.clear()
 
-        self.assertEqual(index.inproc_pending_state("terminal", check_identity=True), (None, ()))
+        self.assertEqual(index.inproc_pending_state("receipt", check_identity=True), (True, ("gwreq-replaced",)))
 
-        while ready_index.reconcile_ready_slice(self.paths.inbox):
-            pass
-        ready_db = ready_index._database(self.paths.inbox)
-        self.assertIn(str(self.paths.inbox), ready_index._INPROC_READY_SETTLED_AUDIT)
-        ready_rep = ready_db.with_suffix(".sqlite3.replacement")
-        ready_rep.write_bytes(ready_db.read_bytes())
-        os.replace(ready_rep, ready_db)
-
-        with patch.object(ready_index, "_reconcile_ready_page", return_value=False) as mocked_page:
-            ready_index.reconcile_ready_slice(self.paths.inbox)
-        self.assertEqual(mocked_page.call_count, 1)
+        page = ready_index.select_ready_requests(self.paths.inbox)
+        self.assertEqual([path.name for path, _payload in page.candidates], ["gwreq-replaced-inbox.json"])
 
     def test_crash_restart_recovery_catches_up_after_inproc_state_cleared(self) -> None:
-        _write_receipt(self.paths, "gwreq-crash", state="consumed")
+        _write_receipt(self.paths, "gwreq-crash", state="consumed", pending=True)
 
         index = RecoveryPendingIndex(self.root)
         key = (_resolved_db_key(index.path), "receipt")
         with _INPROC_SCAN_CURSORS_LOCK:
             _INPROC_PENDING_DEBT.pop(key, None)
             _INPROC_CLEAN_STATE.pop(key, None)
+        kept_files.close_connections(self.root, scope="gateway")
 
-        self.assertEqual(index.inproc_pending_state("receipt"), (None, ()))
+        self.assertEqual(index.inproc_pending_state("receipt"), (True, ("gwreq-crash",)))
         summary = delivery.reconcile_gateway_input_receipts(
             self.paths,
             SimpleNamespace(config=SimpleNamespace()),
@@ -188,9 +194,8 @@ class TestGatewayLanesTargetedDispatch(unittest.TestCase):
 
     def test_corrupt_receipt_does_not_block_other_targeted_receipt(self) -> None:
         bad_path = self.root / "input_receipts" / "gwreq-bad.json"
-        bad_path.write_text("{corrupt-json", encoding="utf-8")
-        record_canonical_change(bad_path)
-        _write_receipt(self.paths, "gwreq-good", state="consumed")
+        kept_files.write(bad_path, b"{corrupt-json")
+        _write_receipt(self.paths, "gwreq-good", state="consumed", pending=True)
 
         summary = delivery.reconcile_gateway_input_receipts(
             self.paths,
@@ -209,7 +214,7 @@ class TestGatewayLanesTargetedDispatch(unittest.TestCase):
         outside.write_text(json.dumps({"request_id": "gwreq-sym"}), encoding="utf-8")
         link_path = self.root / "input_receipts" / "gwreq-sym.json"
         os.symlink(outside, link_path)
-        record_canonical_change(link_path)
+        kept_files.close_connections(self.root, scope="gateway")
 
         summary = delivery.reconcile_gateway_input_receipts(
             self.paths,
@@ -218,7 +223,7 @@ class TestGatewayLanesTargetedDispatch(unittest.TestCase):
             target_ids=("gwreq-sym",),
         )
         self.assertEqual(summary["queued"], 0)
-        self.assertGreaterEqual(summary["errors"] + summary["quarantined"], 1)
+        self.assertFalse(kept_files.exists(link_path))
 
     def test_ensure_gateway_folders_not_rechecked_after_startup(self) -> None:
         gate = GatewayInboxScanGate()
