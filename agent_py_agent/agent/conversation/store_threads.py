@@ -2026,7 +2026,7 @@ class ThreadStore:
                     _BINDING_LOOKUP_CACHE.move_to_end(cache_key)
                     return cached[1], None
         if path == self.storage.bindings_path:
-            mapping, error = self._read_bindings_report()
+            mapping, error = self._read_bindings_report(revision=before if is_kept else None)
         else:
             payload, error = read_json_object_report(path, context=context)
             mapping = {str(k): str(v) for k, v in payload.items()} if error is None else {}
@@ -2060,13 +2060,22 @@ class ThreadStore:
             context="conversation.bindings.read",
         )
 
-    # LLM: store_threads 的持久化合同：读回通道到线程索引，损坏时返回错误，禁止静默创建替代绑定；修改须同步本领域调用方与存储回归。
-    # 函数用途: 读回通道到线程索引，损坏时返回错误，禁止静默创建替代绑定。
-    def _read_bindings_report(self) -> tuple[dict[str, str], dict[str, Any] | None]:
+    # 函数用途: 整行缺失或损坏才重建。已有表里查不到单个键仍然是未绑定。
+    def _read_bindings_report(self, *, revision: int | None = None) -> tuple[dict[str, str], dict[str, Any] | None]:
+        if revision == 0:
+            from .binding_recovery import rebuild_bindings
+
+            return rebuild_bindings(self, None)
         payload, error = read_json_object_report(
             self.storage.bindings_path,
             context="conversation.bindings.read",
         )
+        if not payload and kept_read_active(self.storage.bindings_path) and (
+            error is not None or revision is None and not kept_files.exists(self.storage.bindings_path)
+        ):
+            from .binding_recovery import rebuild_bindings
+
+            return rebuild_bindings(self, error)
         if error is not None:
             return {}, error
         return {str(key): str(value) for key, value in payload.items()}, None
