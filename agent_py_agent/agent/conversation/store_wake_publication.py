@@ -358,6 +358,7 @@ class _WakeSourceFailure:
     source: Path  # 本页处理的原件；path 也可能指向回执关联的信号。
     path: Path
     generation: _WakeGeneration | None
+    receipt_generation: _WakeGeneration | None
     error: _WakeSourceError
 
 
@@ -776,6 +777,7 @@ def _remember_index_rebuild(storage: ConversationStorage, failures=(), *,
 def _same_failed_sources(failures) -> bool:
     return bool(failures) and all(
         f.generation is not None and _wake_generation(f.path) == f.generation
+        and (f.source == f.path or _wake_generation(f.source) == f.receipt_generation)
         and all(_wake_generation(p) is None for p in f.error.missing) for f in failures)
 
 
@@ -792,7 +794,8 @@ def _invalid_task_index_source(error: BaseException) -> bool:
 def _note_failed_source(source: Path, error: _WakeSourceError) -> _WakeSourceFailure:
     generation = _wake_generation(error.path) if _invalid_task_index_source(error) else None
     _LOG.warning("%s", str(error))
-    return _WakeSourceFailure(source, error.path, generation, error)
+    receipt = _wake_generation(source) if generation is not None and source != error.path else None
+    return _WakeSourceFailure(source, error.path, generation, receipt, error)
 
 
 # LLM: 显式可写恢复边界，必须在普通task/index共享门外；complete仅点查metadata，unknown才按ownerSH→indexEX重建。
@@ -876,6 +879,33 @@ def _scope_wake_failures(failures):
     for errors in by_path.values():
         bindings = {error.root_binding for error in errors if error.root_binding is not None}
         yield errors[0], next(iter(bindings)) if len(bindings) == 1 else None
+
+
+def verified_unreadable_wakes(storage, paths):
+    """清点只提供回执位置。用原回执复核读不出正文的待办，不替代原件执行。"""
+    debt = _unknown_index_rebuild(storage)
+    if debt is None or debt.following is not None:
+        return {}
+    verified = {}
+    for fault in debt.failures:
+        path = str(fault.path)
+        if (path not in paths or fault.source.parent != storage.wake_dedupe_dir
+                or not isinstance(fault.error.source_reason, (json.JSONDecodeError, UnicodeDecodeError))
+                or fault.generation is None or _wake_generation(fault.path) != fault.generation):
+            continue
+        record = _read_record(fault.source)
+        if (record is None or record.get("phase") != "published" or fault.receipt_generation is None
+                or _wake_generation(fault.source) != fault.receipt_generation):
+            continue
+        _, signal = _frozen_pair(record, record.get("thread_id"), record.get("dedupe_key"))
+        if (signal.status != "pending" or not signal.root_task_id
+                or storage.wake_signal_path(signal) != fault.path
+                or storage.wake_dedupe_path(signal.thread_id, signal.dedupe_key) != fault.source):
+            continue
+        if path in verified:
+            raise DataCorruptionError(f"同一待处理唤醒有多份发布回执，无法确认归属：{path}")
+        verified[path] = _signal_roots(signal, session_task_identity(signal)), signal
+    return verified
 
 
 def _root_source_directories(storage):

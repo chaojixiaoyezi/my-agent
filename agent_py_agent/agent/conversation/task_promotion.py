@@ -1129,7 +1129,10 @@ def conversation_task_has_unseen_lifecycle_wakes(
         if callable(loader):
             signals, load_errors = loader(limit=0)
             if load_errors:
-                return True
+                from .task_follow_up import task_wake_errors
+
+                if task_wake_errors(store, load_errors, {selected}):
+                    return True
         else:
             signals = store.wakes.pending(limit=0)
     except Exception:
