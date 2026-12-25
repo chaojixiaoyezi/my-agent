@@ -1,0 +1,164 @@
+"""会话丢失时，只凭本监控已冻结的地址重开原聊天。"""
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, replace
+
+from ..conversation.channels import LOCAL_PRIVATE_CHANNELS, binding_delivery_target
+from ..conversation.execution_threads import EXECUTION_ORIGIN_KEY, ensure_execution_thread
+from ..conversation.task_resources import _no_execution
+from ..runtime_errors import DataCorruptionError
+from .delivery_policy import ScheduleDeliveryTargetUnauthorized, _repository_delivery_agent
+
+logger = logging.getLogger(__name__)
+
+
+# 函数用途: 显式通知和其他目标仍由各自的认证入口处理。
+def reports_to_chat(run):
+    return run['delivery']['mode'] == 'origin' and run.get('notification_binding') is None
+
+
+# 函数用途: 先核本轮已冻结的地址，尚未冻结才读同一监控的最后一份来源记录。
+def _binding(repo, job, run):
+    proof = run
+    if run.get('execution_context') is None:
+        history, errors = repo.history(job_id=job['job_id'])
+        proof = next((row for row in history if row.get('execution_context') is not None), None)
+        if errors or proof is None:
+            raise KeyError('监控没有可核验的原聊天记录')
+    context = proof['execution_context']
+    if (not isinstance(context, dict) or not reports_to_chat(proof)
+            or context.get('origin_thread_id') != run['origin_thread_id']
+            or any(proof.get(key) != run.get(key) for key in (
+                'owner', 'creator', 'job_id', 'source_task_id', 'source_thread_id', 'origin_thread_id'))
+            or proof.get('thread_fallback') or context.get('origin_migration')):
+        raise KeyError('监控冻结来源不一致')
+    rows = context.get('origin_bindings')
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        raise KeyError('监控没有唯一的原聊天')
+    row = rows[0]
+    fields = ('channel', 'channel_conversation_id', 'channel_user_id', 'canonical_user_id')
+    if (row.get('thread_id') != run['origin_thread_id']
+            or any(not isinstance(row.get(k), str) or '\x1f' in row[k] or row[k] != row[k].strip() for k in fields)
+            or not row['channel'] or not (row['channel_conversation_id'] or row['channel_user_id'])):
+        raise KeyError('监控冻结的聊天地址无效')
+    return {k: row[k] for k in fields}
+
+
+# 函数用途: 私聊核本人，群话题核原群，管理员的外部地址仍须有有效绑定。
+def _verify_owner(home, run, address):
+    from ..user_space.admin_channel_identity import find_admin_channel_identity
+    from ..user_space.home_layout import home_paths
+    from ..user_space.identity_store import lookup_provider_identity_report
+
+    channel = address['channel']
+    actor = address['channel_user_id']
+    if run['owner'] != {'id': home.owner_id, 'provider': home.owner_provider, 'kind': home.owner_kind}:
+        raise KeyError('监控所属目录不一致')
+    if channel in LOCAL_PRIVATE_CHANNELS:
+        if home.owner_provider != 'local' or run.get('creator') not in (None, {'local': True}):
+            raise KeyError('本机会话的所属用户不一致')
+        return
+    if not actor or run.get('creator') != {'channel': channel, 'actor_id': actor}:
+        raise KeyError('监控创建人和原聊天不一致')
+    if home.owner_provider == 'local' and home.owner_kind == 'main':
+        if find_admin_channel_identity(home.root, channel, actor) is None:
+            raise KeyError('原管理员绑定已失效')
+        return
+    group = home.owner_kind == 'group'
+    subject = binding_delivery_target(channel, actor, address['channel_conversation_id'], group=group)
+    if channel != home.owner_provider or not subject:
+        raise KeyError('监控渠道与所属用户不一致')
+    lookup = lookup_provider_identity_report(home_paths(home.root), provider=channel, provider_subject_id=subject)
+    record = lookup.record
+    if lookup.load_errors or (record is None and subject != home.owner_id.split('/')[-1]) or (
+            record is not None and (home.root / record.owner_home != home.owner_home_dir
+                                    or record.owner_kind != home.owner_kind)):
+        raise KeyError('原聊天与当前身份登记不一致')
+
+
+# 函数用途: 仅允许丢失的那一行重建，尚未发表、指向别处或暂时读不出的会话不能顶替。
+def _open_threads(agent, job, address):
+    threads = agent.conversation_store.threads
+    home = agent.home_paths
+    owner = {'owner_id': home.owner_id, 'owner_home': str(home.owner_home_dir)}
+    source_id, plan_id = job['source_thread_id'], job['thread_id']
+    binding = {'channel': address['channel'], 'actor_id': address['channel_user_id'],
+               'conversation_id': address['channel_conversation_id']}
+
+    # 函数用途: 首次建档的锁内也核一次，不能借现有索引把别人的线程改绑过来。
+    def validate(thread):
+        if (thread.owner_id != home.owner_id or thread.owner_home != owner['owner_home']
+                or EXECUTION_ORIGIN_KEY in thread.metadata
+                or not any(all(getattr(row, k) == v for k, v in address.items()) for row in thread.channel_bindings)):
+            raise KeyError('原聊天的当前绑定不一致')
+
+    source, error = threads.load_report_uncached(source_id)
+    if error:
+        raise KeyError('监控来源会话读取失败')
+    if source is not None:
+        validate(source)
+    if plan_id != source_id:
+        plan, error = threads.load_report_uncached(plan_id)
+        if error or (plan is not None and (source is not None or plan.owner_id != home.owner_id
+                or plan.owner_home != owner['owner_home'] or plan.channel_bindings
+                or plan.metadata.get(EXECUTION_ORIGIN_KEY) != {'kind': 'scheduled', 'binding': binding,
+                    'source_thread_id': source_id, 'operation_key': job['source_request_id']})):
+            raise KeyError('监控执行会话与冻结来源不一致')
+    if source is None:
+        source = threads.get_or_create({**owner, **address}, validate_existing=validate)
+    if plan_id == source_id:
+        return source, source.thread_id
+    plan = ensure_execution_thread(agent, source.thread_id, job['job_id'], kind='scheduled', source_binding=binding)
+    return source, plan.thread_id
+
+
+@dataclass(frozen=True)
+class ReopenedOrigin:
+    job: dict
+    plan_id: str
+
+    # 函数用途: 与原排队记录和计划同时比对，一次提交新来源、执行线程和本轮快照，不动历史或已领取的轮次。
+    def publish(self, repo, run, context):
+        source_id = context['origin_thread_id']
+        job_id = self.job['job_id']
+        with repo._mutation_scope() as (store, admission):
+            if repo._queued_preparation_run(store, run['run_id'], run, self.job) is None:
+                return None
+            store['jobs'][job_id] = {**self.job, 'thread_id': self.plan_id, 'source_thread_id': source_id,
+                                     'version': self.job['version'] + 1}
+            prepared = {**run, 'source_thread_id': source_id, 'origin_thread_id': source_id, 'execution_context': context}
+            if run['execution']['mode'] != 'isolated':
+                prepared['thread_id'] = self.plan_id
+            store['runs'][run['run_id']] = prepared
+            repo._write_store_unlocked(store, admission, source_changed_job_ids=(job_id,))
+        logger.warning('SCHEDULER_CHAT_REOPENED job=%s old=%s new=%s', job_id, run['origin_thread_id'], source_id)
+        return prepared
+
+
+# 函数用途: 只接管本人的未开工轮次，沿原入口冻结新会话，发送前仍核全部归属。
+def reopened_draft(service, run, execution, admitted_job):
+    from .execution import _origin_draft
+    from .repository import _current_monitor_definition
+
+    repo = service.repository
+    job = repo.get_job(run['job_id']) if admitted_job is None else admitted_job
+    if (not reports_to_chat(run) or run['owner'] != repo.owner or run['status'] != 'queued'
+            or not _no_execution(run) or not _current_monitor_definition(job, run)
+            or any(run.get(k) for k in ('wake_signal_id', 'claim_epoch', 'claim_id', 'claimed_at', 'dispatch_admitted'))
+            or any(job.get(k) != run.get(k) for k in ('owner', 'creator', 'job_id', 'source_thread_id', 'source_task_id'))
+            or run['origin_thread_id'] != job['source_thread_id']
+            or execution['mode'] != 'isolated' and run['thread_id'] != job['thread_id']):
+        raise KeyError('监控与本轮来源不一致或已开工')
+    try:
+        agent = _repository_delivery_agent(repo)
+        address = _binding(repo, job, run)
+        _verify_owner(agent.home_paths, run, address)
+        source, plan_id = _open_threads(agent, job, address)
+        draft = _origin_draft(service, run, source, execution, {**job, 'thread_id': plan_id})
+        rows = draft.context['origin_bindings']
+        if len(rows) != 1 or any(rows[0][k] != v for k, v in address.items()):
+            raise KeyError('重开的会话不再属于原聊天')
+        return replace(draft, reopened=ReopenedOrigin(job, plan_id))
+    except (DataCorruptionError, ScheduleDeliveryTargetUnauthorized, ValueError) as exc:
+        raise KeyError('监控无法核实原聊天') from exc
