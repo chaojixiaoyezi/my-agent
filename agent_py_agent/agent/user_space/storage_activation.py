@@ -505,10 +505,9 @@ class Activation:
     def notify(self, owner):
         if not control.ENABLED:
             return
-        with control.ledger(self.home) as db, db:
-            # 即便同一户已有重试，片内发生的新通知也要另给 rowid；提交只消费本次已见的那一条。
-            db.execute("""INSERT OR REPLACE INTO queue VALUES(?,COALESCE(
-                          (SELECT proofs FROM queue WHERE owner=?),'{}'))""", (_canonical(owner), owner))
+        # 即便同一户已有重试，片内发生的新通知也要另给 rowid；提交只消费本次已见的那一条。
+        control.enqueue(self.home, """INSERT OR REPLACE INTO queue VALUES(?,COALESCE(
+                        (SELECT proofs FROM queue WHERE owner=?),'{}'))""", (_canonical(owner), owner))
         self._wake = object()
 
     def notify_projection(self, owner):
@@ -516,12 +515,11 @@ class Activation:
         if state.LOCAL_STORE_SHORT_BODY not in control.domains():
             return
         owner = _canonical(owner)
-        with control.ledger(self.home) as db, db:
-            # 一条语句同时核对当前原因、预约和去重；已有排位不换 rowid，也不覆盖在途证明。
-            queued = db.execute("""INSERT INTO queue(owner,proofs)
+        # 一条语句同时核对当前原因、预约和去重；已有排位不换 rowid，也不覆盖在途证明。
+        queued = control.enqueue(self.home, """INSERT INTO queue(owner,proofs)
                 SELECT c.owner,c.proofs FROM owner_rechecks c JOIN results r ON r.owner=c.owner
                 WHERE c.owner=? AND r.reason='LOCAL_STORE_PROJECTION_PENDING'
-                ON CONFLICT(owner) DO NOTHING""", (owner,)).rowcount
+                ON CONFLICT(owner) DO NOTHING""", (owner,))
         if queued == 1:
             self._wake = object()
 

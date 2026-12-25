@@ -194,6 +194,17 @@ def _rebuild(damage):
         logging.getLogger(__name__).warning("STORAGE_CONTROL_DAMAGED kept_as=%s reason=%s", kept, damage.error)
 
 
+# 函数用途: 入队索引出错时事务已回滚，只把当前通知写进新库。
+def enqueue(home, sql, values):
+    try:
+        with _open_ledger(home) as db, db:
+            return db.execute(sql, values).rowcount
+    except DamagedProjection as damage:
+        _rebuild(damage)
+    with _open_ledger(home) as db, db:
+        return db.execute(sql, values).rowcount
+
+
 @contextmanager
 def ledger(home):
     """独立进度库；不在业务回调、进程盘点或文件回导期间持有写事务。"""
