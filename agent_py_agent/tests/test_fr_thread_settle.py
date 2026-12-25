@@ -354,26 +354,40 @@ def tree_1208(tmp_path_factory):
     return archive(tmp_path_factory.mktemp("reader-1208") / "src", _RELEASE_1208)
 
 
-def test_1208_reads_settled_threads_and_reupdate_settles_again(owner, tree_1208):
+# 退回 1208：先把库里的记录写回成旧文件，再让 1208 自己的程序去读写；之后再升上来，从旧文件重新接手。
+def _back_to_1208(agent, tree, *args):
+    from agent_py_agent.cli.kept_export import export_person
     from agent_py_agent.tests._old_release_trees import child
 
+    owner_home = Path(agent.home_paths.owner_home_dir)
+    export_person(owner_home)
+    result = child(tree, _READ_1208, agent.conversation_store.storage.root, *args)
+    kept_files.close_connections(owner_home, scope="user")
+    return result
+
+
+# 升上来以后：维护收掉不再需要的，这个人在别的对话里再说一句话时，旧账本、旧小库都接回他自己的库。
+def _up_again(agent, channel, thread_id, now, other):
+    _sweep(agent, now)
+    _chat(agent, channel, other)
+    return _thread_files(agent, thread_id)
+
+
+def test_1208_reads_settled_threads_and_reupdate_settles_again(owner, tree_1208):
     channel, agent = owner
     thread_id = _chat(agent, channel, "rollback")
     store = agent.conversation_store
     marker = store.messages.append_once({"thread_id": thread_id, "role": "assistant", "content": "kept"},
                                         dedupe_key="rollback-marker")
-    root = store.storage.root
-    unsettled = child(tree_1208, _READ_1208, root, thread_id, "rollback-marker", "read")
-    _sweep(agent, time.time() + GRACE + 600)
-    settled_files = _thread_files(agent, thread_id)
+    unsettled = _back_to_1208(agent, tree_1208, thread_id, "rollback-marker", "read")
+    settled_files = _up_again(agent, channel, thread_id, time.time() + GRACE + 600, "first")
     # 1208 answers the same on the retired layout and rebuilds what it needs (dedupe, claim, locks) itself.
-    assert child(tree_1208, _READ_1208, root, thread_id, "rollback-marker", "read") == unsettled
-    written = child(tree_1208, _READ_1208, root, thread_id, "rollback-marker", "write")
+    assert _back_to_1208(agent, tree_1208, thread_id, "rollback-marker", "read") == unsettled
+    written = _back_to_1208(agent, tree_1208, thread_id, "rollback-marker", "write")
     assert written["dedupe"] == marker.message_id and written["acquired"] is True
     assert {k: v for k, v in written.items() if k not in ("dedupe", "acquired")} == unsettled
-    # Updating again: the next maintenance settles what the old version re-created.
-    _sweep(agent, time.time() + 2 * GRACE + 600)
-    final = _thread_files(agent, thread_id)
+    # Updating again: what the old version re-created is settled again.
+    final = _up_again(agent, channel, thread_id, time.time() + 2 * GRACE + 600, "second")
     long_term = _long_term(agent, thread_id)
     assert all(final[name] == settled_files[name] for name in long_term)
     assert final.keys() == settled_files.keys()
