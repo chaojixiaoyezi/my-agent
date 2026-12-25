@@ -55,14 +55,18 @@ def test_runtime_db_begin_immediate_wait_is_recorded_per_physical_database(tmp_p
     held, release = threading.Event(), threading.Event()
     holder = threading.Thread(target=_hold_write_lock, args=(repo.db_path, held, release))
     holder.start()
+    timer: threading.Timer | None = None
     try:
         assert held.wait(5)
-        threading.Timer(FORCED_HOLD_SECONDS, release.set).start()
         with repo._runtime_connection() as conn:
+            timer = threading.Timer(FORCED_HOLD_SECONDS, release.set)
+            timer.start()
             conn.execute("BEGIN IMMEDIATE")
             conn.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES ('s5_10_probe', '2')")
             conn.commit()
     finally:
+        if timer is not None:
+            timer.cancel()
         release.set()
         holder.join(5)
     wait = db_windows.wait.snapshot()[key]

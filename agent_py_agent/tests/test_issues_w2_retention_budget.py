@@ -23,7 +23,7 @@ from agent_py_agent.agent.memory_store.retention import (
 )
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
-from agent_py_agent.tests.kept_helpers import kept_exists, put_kept
+from agent_py_agent.tests.kept_helpers import kept_exists, kept_json, put_kept
 
 NOW = datetime(2026, 11, 5, tzinfo=timezone.utc)
 
@@ -88,6 +88,10 @@ def _runtime(tmp_path):
 
 # LLM: 线程用生产DTO与私有原子写者落盘；不建立路由，明确模拟已解绑权威记录，mtime不授权TTL。
 # 函数用途: 创建指定ID、业务年龄和可选活跃任务的临时线程。
+def _kept_size(path: Path) -> int:
+    return kept_files.stat(path).st_size if kept_files.active_ref(path) is not None else path.stat().st_size
+
+
 def _thread(home, thread_id="thread-old", *, days=400, active=()):
     root = Path(home.owner_home_dir) / "conversations"
     thread = ConversationThread(thread_id=thread_id, canonical_user_id="test",
@@ -124,8 +128,8 @@ def test_subagent_fast_path_requires_positive_settled_projection(tmp_path, proje
     if projection is not None:
         _projection(home, **projection)
     report = _finish_apply(service)
-    assert path.exists() is not expected
-    assert normal.exists()
+    assert kept_exists(path) is not expected
+    assert kept_exists(normal)
     actions = [action for action in report.actions if action.record_id == thread.thread_id]
     assert bool(actions) is expected
     if expected:
@@ -144,7 +148,7 @@ def test_subagent_policy_zero_and_invalid_values(tmp_path, value):
     policy["subagent_thread_days"] = value
     write_private_json_file_atomic(home.owner_retention_json, policy)
     report = service.apply(now=NOW)
-    assert path.exists()
+    assert kept_exists(path)
     if value != 0:
         assert any(error.error_code == "MEMORY_RETENTION_POLICY_INVALID" for error in report.errors)
     else:
@@ -162,7 +166,7 @@ def test_subagent_projection_changed_after_plan_is_kept(tmp_path):
     assert any(action.path == path for action in plan.actions)
     _projection(home, callback_pending=True)
     report = apply.execute_retention_plan(home=home, candidates=service.candidates, plan=plan, now=NOW)
-    assert path.exists()
+    assert kept_exists(path)
     assert next(action for action in report.actions if action.path == path).status == "state_changed"
 
 
@@ -228,7 +232,7 @@ def test_three_hundred_threads_resume_and_finish(tmp_path, monkeypatch, entry_bu
         if not report.scan_partial:
             break
     assert not report.scan_partial and retired == 300
-    assert not any(path.exists() for path in paths)
+    assert not any(kept_exists(path) for path in paths)
     assert "conversation:conversations" not in json.loads(cursor.read_text())
 
 
@@ -248,7 +252,7 @@ def test_default_budgeted_path_resumes_to_finish(tmp_path, entry_budget_clock):
             break
     assert not report.scan_partial and report.scan_cursor == {}
     assert retired == 300
-    assert not any(path.exists() for path in paths)
+    assert not any(kept_exists(path) for path in paths)
 
 
 def test_explicit_twenty_five_ms_deadline_pauses_before_next_thread(tmp_path, monkeypatch):
@@ -284,7 +288,7 @@ def test_explicit_twenty_five_ms_deadline_pauses_before_next_thread(tmp_path, mo
     cursor = report.scan_cursor["conversation:conversations"]
     assert cursor["after"] == paths[0].name and cursor["window"] == [path.name for path in paths[1:]]
     assert cursor["window_complete"] is True
-    assert all(path.exists() for path in paths)
+    assert all(kept_exists(path) for path in paths)
 
 
 # 公开维护入口可从坏游标续扫；服务接收提交回调时，游标须在回调内持久化。
@@ -347,7 +351,7 @@ def test_custom_budget_plan_is_read_only_and_resumable(tmp_path):
     assert plan.scan_partial
     assert [action.path.name for action in plan.actions] == [f"thread-{index:04d}.json" for index in (1, 2, 3)]
     assert plan.scan_cursor["conversation:conversations"] == {"after": "thread-0003.json"}
-    assert cursor == before and all(path.is_file() for path in paths)
+    assert cursor == before and all(kept_exists(path) for path in paths)
     assert not (Path(home.owner_data_dir) / "retention_scan_cursor.json").exists()
     assert not (Path(home.owner_trash_dir) / ".memory-retention-v2.lock").exists()
 
@@ -361,9 +365,10 @@ def test_custom_deadline_and_byte_budget_stop(tmp_path, kind):
     home, service = _runtime(tmp_path)
     for index in range(5):
         _, path = _thread(home, f"thread-{index:04d}")
-    budget = RetentionScanBudget(100, path.stat().st_size if kind == "bytes" else 1000000,
+    size = _kept_size(path)
+    budget = RetentionScanBudget(100, size if kind == "bytes" else 1000000,
         0.0 if kind == "deadline" else float("inf"))
-    report = service.plan(now=NOW, scan_budget=budget) if kind == "deadline" else _reach_discovery(service, entries=100, size=path.stat().st_size)[0]
+    report = service.plan(now=NOW, scan_budget=budget) if kind == "deadline" else _reach_discovery(service, entries=100, size=size)[0]
     assert report.scan_partial
     assert len(report.actions) == (1 if kind == "bytes" else 0)
     assert budget.entries == 0  # 引用独立计量，原发现预算没有被内部投影占用。
@@ -383,7 +388,7 @@ def test_stopped_plan_does_not_save_cursor(tmp_path, kind):
     write_private_json_file_atomic(home.owner_retention_json, policy)
     report = apply_owner_retention(home, now=NOW, scan_budget=True)
     assert not report.applied and not report.scan_partial
-    assert report.scan_cursor == {} and path.exists() and cursor.read_bytes() == before
+    assert report.scan_cursor == {} and kept_exists(path) and cursor.read_bytes() == before
 
 
 # LLM: 相对路径全序跨目录一致；部分视图不能授权清理仍被先前片保留快照引用的清单。
@@ -462,7 +467,7 @@ def test_budgeted_discovery_precedes_unbudgeted_pin_scan(tmp_path, monkeypatch):
 
     monkeypatch.setattr(scan, "current_retention_pins", pins)
     report = apply_owner_retention(home, now=NOW, scan_budget=True)
-    assert not path.exists()
+    assert not kept_exists(path)
     assert any(action.path == path and action.status == "trashed" for action in report.actions)
     assert not report.scan_partial
 
@@ -472,9 +477,9 @@ def test_budgeted_discovery_precedes_unbudgeted_pin_scan(tmp_path, monkeypatch):
 def test_oversized_authority_is_preserved_without_parsing(tmp_path, monkeypatch):
     home, service = _runtime(tmp_path)
     _, path = _thread(home)
-    payload = json.loads(path.read_text())
+    payload = kept_json(path)
     payload["title"] = "large historical title" * 256
-    write_private_json_file_atomic(path, payload)
+    put_kept(path, payload)
     original, parsed = scan.read_json_object_report, []
 
     # LLM: 只观察真实权威解析，其他读取仍交原实现。
@@ -486,7 +491,7 @@ def test_oversized_authority_is_preserved_without_parsing(tmp_path, monkeypatch)
 
     monkeypatch.setattr(scan, "read_json_object_report", counted)
     report, budget = _reach_discovery(service, size=2048)
-    assert not parsed and not report.actions and path.exists()
+    assert not parsed and not report.actions and kept_exists(path)
     assert any(error.error_code == "MEMORY_RETENTION_SCAN_ENTRY_TOO_LARGE" for error in report.errors)
     assert budget.size <= budget.max_bytes
 
@@ -532,14 +537,23 @@ def test_slow_name_enumeration_keeps_a_resumable_window(tmp_path, monkeypatch):
             clock[0] += 1.0
             yield name
 
+    original_listing = kept_files.listing_page
+
+    def slow_listing(directory, pattern="*", *, after="", limit=None):
+        names, next_after, complete = original_listing(directory, pattern, after=after, limit=limit)
+        if names:
+            clock[0] += len(names)
+        return names, next_after, complete
+
     monkeypatch.setattr(scan, "_scan_entry_names", slow)
+    monkeypatch.setattr(kept_files, "listing_page", slow_listing)
     first = apply_owner_retention(home, now=NOW, scan_budget=True)
-    assert first.scan_partial and all(path.exists() for path in paths)
+    assert first.scan_partial and all(kept_exists(path) for path in paths)
     for _ in range(512):
         report = apply_owner_retention(home, now=NOW, scan_budget=True)
         if not report.scan_partial:
             break
-    assert not report.scan_partial and not any(path.exists() for path in paths)
+    assert not report.scan_partial and not any(kept_exists(path) for path in paths)
 
 
 # LLM: 快路只接受当前所有者内的可读投影；链接或解析器递归失败都不能成为过期证明。
@@ -580,15 +594,15 @@ def test_failed_domain_does_not_block_new_healthy_cycles(tmp_path, monkeypatch):
     monkeypatch.setattr(budgets.RetentionScanBudget, "default", classmethod(lambda cls, config=None: cls(128, 1000000, float("inf"))))
     for _ in range(256):
         first_report = apply_owner_retention(home, now=NOW, scan_budget=True)
-        if not first.exists() and first_report.errors:
+        if not kept_exists(first) and first_report.errors:
             break
-    assert not first.exists() and first_report.scan_partial and first_report.errors
+    assert not kept_exists(first) and first_report.scan_partial and first_report.errors
     _, second = _thread(home, "thread-second")
     for _ in range(256):
         report = apply_owner_retention(home, now=NOW, scan_budget=True)
-        if not second.exists():
+        if not kept_exists(second):
             break
-    assert not second.exists()
+    assert not kept_exists(second)
     assert report.scan_partial and report.errors and bad.exists()
 
 
@@ -685,7 +699,7 @@ def test_linked_usage_keeps_the_whole_thread(tmp_path, kind):
         usage.mkdir()
         (usage / original.name).symlink_to(original)
     report = service.apply(now=NOW)
-    assert path.exists() and original.read_bytes() == b"preserve foreign usage\n"
+    assert kept_exists(path) and original.read_bytes() == b"preserve foreign usage\n"
     assert any(error.error_code == "MEMORY_RETENTION_CONVERSATION_USAGE_UNREADABLE" for error in report.errors)
     assert not any(action.record_id == thread.thread_id for action in report.actions)
 
@@ -740,13 +754,13 @@ def test_budget_factory_signature_compatibility_keeps_real_slice(tmp_path, monke
     report = service.apply(now=NOW, **options)
     assert seen == [None if style == 'legacy' else config] * 2
     assert report.applied and report.scan_partial and report.actions == ()
-    assert all(path.exists() for path in paths)
+    assert all(kept_exists(path) for path in paths)
     for _ in range(512):
         report = service.apply(now=NOW, **options)
         assert len(report.actions) <= 2
         if not report.scan_partial:
             break
-    assert not report.scan_partial and all(not path.exists() for path in paths)
+    assert not report.scan_partial and all(not kept_exists(path) for path in paths)
     assert all(received is (None if style == 'legacy' else config) for received in seen)
     cursor = home.owner_data_dir / 'retention_scan_cursor.json'
     assert json.loads(cursor.read_text()) == report.scan_cursor
@@ -769,7 +783,7 @@ def test_budget_factory_internal_typeerror_is_not_retried(tmp_path, monkeypatch,
     with pytest.raises(TypeError) as raised:
         service.apply(now=NOW, **options)
     assert raised.value is error and calls == [None]
-    assert path.exists() and not (home.owner_data_dir / 'retention_scan_cursor.json').exists()
+    assert kept_exists(path) and not (home.owner_data_dir / 'retention_scan_cursor.json').exists()
 
 
 def _pin_trash_container(home, name, *, source_name):
@@ -1099,7 +1113,7 @@ def test_execution_continuation_loss_restarts_discovery_without_losing_actions(t
         report = service.apply(now=NOW, **options)
         if scan._EXECUTION_CURSOR_KEY in report.scan_cursor:
             break
-    assert report.scan_partial and all(path.exists() for path in paths)
+    assert report.scan_partial and all(kept_exists(path) for path in paths)
     assert any(action.status == "not_started" for action in report.actions)
     # 模拟进程丢失临时执行阶段；持久续点不能把已发现但尚未执行的对象跳过去。
     with scan._PIN_BUILDS_LOCK:
@@ -1109,7 +1123,7 @@ def test_execution_continuation_loss_restarts_discovery_without_losing_actions(t
         if not report.scan_partial:
             break
     assert not report.scan_partial and report.scan_cursor == {}
-    assert not any(path.exists() for path in paths)
+    assert not any(kept_exists(path) for path in paths)
 
 
 def _republished_pins(home):
@@ -1170,10 +1184,10 @@ def test_own_retirement_delta_does_not_hide_a_concurrent_new_reference(tmp_path,
 
     monkeypatch.setattr(apply, "_apply_action", publish)
     report = apply.execute_retention_plan(home=home, candidates=service.candidates, plan=plan, now=NOW)
-    assert published and not first.exists() and second.exists()
+    assert published and not kept_exists(first) and kept_exists(second)
     assert not any(action.path == second and action.status == "trashed" for action in report.actions)
     _finish_apply(service)
-    assert second.exists()
+    assert kept_exists(second)
 
 
 
@@ -1188,7 +1202,7 @@ def test_cold_leaf_metadata_from_a_previous_pass_cannot_authorize_publication(tm
     # 单独验证只提供观测、不消费叶工作时的fallback；性能优化不可替代此跨pass关闭门。
     monkeypatch.setattr(snapshot, "_verify_directory_leaf", lambda path, member: None)
     before = snapshot._stamp(leaf)
-    parent_before = leaf.parent.stat()
+    parent_before = leaf.parent.stat() if leaf.parent.exists() else None
     stream = snapshot._verify()
     try:
         for _ in range(128):
@@ -1198,12 +1212,13 @@ def test_cold_leaf_metadata_from_a_previous_pass_cannot_authorize_publication(tm
         assert leaf in snapshot.metadata_checks
         # 下一次current会更换pass。真实原地更新只改变叶metadata，父成员名字/inode集合完全不变。
         snapshot.contents["pass_token"] = object()
-        payload = json.loads(leaf.read_text())
+        payload = kept_json(leaf)
         payload["metadata"]["source_refs"] = ["evidence/new-reference"]
-        leaf.write_text(json.dumps(payload))
-        after = leaf.parent.stat()
-        assert (after.st_ino, after.st_mtime_ns, after.st_ctime_ns) == (
-            parent_before.st_ino, parent_before.st_mtime_ns, parent_before.st_ctime_ns)
+        put_kept(leaf, payload)
+        if parent_before is not None:
+            after = leaf.parent.stat()
+            assert (after.st_ino, after.st_mtime_ns, after.st_ctime_ns) == (
+                parent_before.st_ino, parent_before.st_mtime_ns, parent_before.st_ctime_ns)
         assert snapshot._stamp(leaf) != before
         # 上一pass的冷叶metadata不能为本次发布作证：所属线程单元失效并遗忘旧观测，核验继续而不整份重启。
         list(stream)
@@ -1222,17 +1237,21 @@ def test_directory_leaf_generation_is_checked_before_yielding_its_budget_step(tm
     report = apply.execute_retention_plan(home=home, candidates=service.candidates, plan=plan, now=NOW)
     assert any(action.path == gone and action.status == "trashed" for action in report.actions)
     snapshot = scan._CURRENT_PIN_BUILDS[Path(home.owner_home_dir)]
-    original, changed = Path.stat, []
+    is_kept = kept_files.active_ref(leaf) is not None
+    original, changed = (kept_files.stat if is_kept else Path.stat), []
 
     def rewrite_before_stat(path, *args, **kwargs):
         if path == leaf and not changed:
-            payload = json.loads(leaf.read_text())
+            payload = kept_json(leaf)
             payload["metadata"]["source_refs"] = ["evidence/new-reference"]
-            leaf.write_text(json.dumps(payload))
+            put_kept(leaf, payload)
             changed.append(True)
         return original(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "stat", rewrite_before_stat)
+    if is_kept:
+        monkeypatch.setattr(kept_files, "stat", rewrite_before_stat)
+    else:
+        monkeypatch.setattr(Path, "stat", rewrite_before_stat)
     stream = snapshot._verify()
     try:
         for _ in range(128):
