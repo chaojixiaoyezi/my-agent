@@ -71,9 +71,14 @@ def _release(env_name, revision):
         if not found:
             pytest.skip(f'{env_name} 未设置，本仓库也没有提交 {revision}，取不到旧版源码')
         root = Path(mkdtemp(prefix='old-release-')).resolve()
-        atexit.register(shutil.rmtree, root, True)
+        atexit.register(_remove_tree, root)
         _SESSION_TREES[revision] = archive(root / revision, revision)
     return _SESSION_TREES[revision]
+
+
+def _remove_tree(root):
+    # 经本模块转一层再删：测试视图包了 shutil.rmtree，要看调用它的那一帧
+    shutil.rmtree(root)
 
 
 def release_1208():
