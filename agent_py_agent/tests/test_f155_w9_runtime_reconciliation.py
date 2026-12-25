@@ -15,6 +15,7 @@ from agent_py_agent.agent.conversation.runtime_reconciliation import (
     reconcile_owner_runtime,
 )
 from agent_py_agent.agent.tooling.runtime_governance_tool import RuntimeGovernanceTool
+from agent_py_agent.tests.kept_helpers import use_every_family
 from agent_py_agent.tests.test_fw41_w2_capability_and_idle_approvals import _make_blocked_run
 from agent_py_agent.tests.test_schedule_control import _agent
 
@@ -152,6 +153,7 @@ def test_explicit_authority_missing_archive_keeps_status_honest_and_unique_artif
         'parent_id': 'terminal-parent', 'status': 'RUNNING', 'updated_at': old}
     (run / 'state.json').write_text(json.dumps(payload))
     os.utime(run / 'state.json', (old, old))
+    use_every_family(home)  # 一类记录第一次被看时会记一笔“已换进库”，那不是预览写的
     with closing(sqlite3.connect(agent.subagents.runtime_db.db_path)) as live:
         live.execute('SELECT * FROM tasks').fetchall()
         before = _files(home)

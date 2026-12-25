@@ -422,14 +422,12 @@ def scheduler_parent_absent_reason(agent, root_id: str) -> str | None:
                                 'JOIN task_runs tr USING(task_run_id) WHERE tr.task_id=? LIMIT 1',
                                 (root_id, root_id)).fetchone() is not None:
                     return None
+        from ..gateway_parts.io import gateway_record_exists
         from ..gateway_parts.paths import gateway_paths
         paths = gateway_paths(agent)
-        for folder in (paths.inbox, paths.processing):
-            try:
-                (folder / (root_id + '.json')).lstat()
-                return None
-            except FileNotFoundError:
-                pass
+        # 请求在网关库里是一行，只看盘上的文件会把还在处理的父级当成已经不在。
+        if any(gateway_record_exists(folder / (root_id + '.json')) for folder in (paths.inbox, paths.processing)):
+            return None
         if _durable_task_block_reason(agent, root_id, ''):
             return None
     except (OSError, ValueError, RuntimeError, sqlite3.Error, AttributeError, KeyError, TypeError):
