@@ -517,6 +517,9 @@ def test_10_three_level_owner_wake_discovery_glance_signature_and_full_probe(tmp
     curator_path.parent.mkdir(parents=True, exist_ok=True)
     curator_path.write_text(json.dumps(curator_state.to_dict()), encoding="utf-8")
     shift[0] += 4 * 3600
+    # 日终整理在整点，到点后头一次查看必须完整核对。下面几轮共拨约六分钟，不让它们跨过整点。
+    if time.localtime(clock.time()).tm_min >= 50:
+        shift[0] += 20 * 60
 
     hints = loops._OwnerWakeHints(SimpleNamespace(agent=agent))
     key = activity.owner_key(identity)
