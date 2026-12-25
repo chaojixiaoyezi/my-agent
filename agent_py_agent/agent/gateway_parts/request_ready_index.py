@@ -985,8 +985,12 @@ def move_pending_request(
         and target.parent.parent.name == "requests"
         and source.parent == target.parent.with_name("processing")
     )
-    if kept_files.active_ref(source) is not None or kept_files.active_ref(target) is not None:
-        kept_files.move(source, target, durable=False)
+    ref = kept_files.active_ref(source) or kept_files.active_ref(target)
+    if ref is not None:
+        from .io import _kept_write_in_time
+
+        with _kept_write_in_time(ref, None, blocking=True, durable=False):
+            kept_files.move(source, target, durable=False)
         if payload is not None and payload.get("id") == target.stem and is_requeue:
             from .inbox_fairness import track_gateway_inbox_requeue
 
