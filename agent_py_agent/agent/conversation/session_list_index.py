@@ -1028,6 +1028,8 @@ class SessionListIndex:
                 with older.database(self.path) as old:
                     known = None if old is None else _OlderTaskList.read(old)
             except sqlite3.DatabaseError as exc:  # keep: 旧列表库读不出来就只从会话记录重建，外面拿着的续点作废
+                if sqlite_error_details(exc).get("category") in {"busy", "locked"}:
+                    raise
                 logger.warning("SESSION_TASK_LIST_OLDER_INDEX_SKIPPED path=%s error=%s", self.path, exc)
         old_meta, old_entries, old_changes, old_pubs = known or _OlderTaskList({}, set(), [], [])
 

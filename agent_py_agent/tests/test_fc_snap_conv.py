@@ -226,6 +226,19 @@ def busy_sqlite(path):
             holder.rollback()
 
 
+def test_busy_older_list_is_not_treated_as_an_empty_index(db, tmp_path, monkeypatch):
+    _, writer = db
+    root = tmp_path / "list"
+    root.mkdir()
+    index = install_index(SessionListIndex(root, kind="session_task", reader=None),
+                          "sessiontasklist", tmp_path, writer, monkeypatch)
+    old = kept_files.OlderFiles()
+    old_read = old.database
+    monkeypatch.setattr(old, "database", lambda path: old_read(path, timeout=0))
+    monkeypatch.setattr(kept_files, "active_dir", lambda path: pytest.fail("transient busy started a rebuild"))
+    with busy_sqlite(index.path), pytest.raises(sqlite3.OperationalError) as result:
+        index._adopt_older_list(writer, True, old)
+    assert result.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
 
 
 
