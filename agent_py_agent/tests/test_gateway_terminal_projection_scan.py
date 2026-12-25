@@ -20,6 +20,8 @@ import threading
 import time
 from pathlib import Path
 
+import pytest
+
 from agent_py_agent.agent.gateway_parts import (
     GatewayAskParams,
     _process_gateway_requests,
@@ -32,10 +34,12 @@ from agent_py_agent.agent.gateway_parts.io import (
     gateway_request_fingerprint,
     read_json_file_report,
 )
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.recovery import (
     _terminal_projection_settled,
     repair_gateway_terminal_projections,
 )
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.cli import gateway_loops
 from agent_py_agent.tests.test_gateway_admission_wait import _paths
 from agent_py_agent.tests.test_gateway_dispatcher_resilience import _stub_dispatcher
@@ -45,6 +49,31 @@ from agent_py_agent.tests.test_local_store_gateway_recovery import (
 )
 
 _CURSOR_RELATIVE = Path("projection_state") / "terminal_cursor.json"
+
+
+@pytest.fixture(params=[False, True], ids=["files", "rows"])
+def stored_in_db(request):
+    with kept_files.writable_process_scope(request.param):
+        yield request.param
+
+
+def _cursor(paths):
+    from agent_py_agent.agent.gateway_parts import recovery
+
+    path = paths.root / _CURSOR_RELATIVE
+    if kept_files.is_enabled(paths.root):
+        return dict(recovery._KEPT_TERMINAL_CURSORS[path])
+    return read_json_file(path)
+
+
+def _replace_cursor(paths, cursor):
+    from agent_py_agent.agent.gateway_parts import recovery
+
+    path = paths.root / _CURSOR_RELATIVE
+    if kept_files.is_enabled(paths.root):
+        recovery._KEPT_TERMINAL_CURSORS[path] = cursor
+    else:
+        write_json_file(path, cursor)
 
 
 def _submit_real_terminal(agent, paths) -> str:
@@ -58,8 +87,6 @@ def _submit_real_terminal(agent, paths) -> str:
 
 def _copy_terminal_as(agent, paths, source_id: str, new_id: str) -> None:
     """经原提交/执行链生成独立终态，再移去投影模拟崩溃，不复制旧执行绑定。"""
-    import pytest
-
     from agent_py_agent.agent.gateway_parts import request_client
     from agent_py_agent.agent.gateway_parts.request_binding import gateway_runtime_authority
 
@@ -101,6 +128,8 @@ def _warm_terminal_locks(paths) -> None:
 
 
 def _directory_stamp(directory: Path) -> tuple[int, int]:
+    if kept_files.active_dir(directory) is not None:
+        return kept_files.change_token(directory), 0
     stat = directory.stat()
     return (int(stat.st_mtime_ns), int(stat.st_size))
 
@@ -182,18 +211,23 @@ def test_new_terminal_file_is_projected_after_directory_change(tmp_path):
     request_id = _seed_terminal_archive(agent, paths, copies=0)
     repair_gateway_terminal_projections(paths, agent=agent, limit=16, full_scan=True)
 
-    # 新到一个终态文件（无投影、无标记）→ 目录变化必须放开节流并补齐。
+    # 行模式必须核对真实标记。游标落在新请求后面时，新请求仍要补齐。
+    assert kept_files.is_enabled(paths.root)
+    cursor = _cursor(paths)
+    assert cursor["caught_up"] is True
+    _replace_cursor(paths, {**cursor, "last_name": "gwreq-probe-001.json"})
     _copy_terminal_as(agent, paths, request_id, "gwreq-probe-000")
 
     projected, errors = _repair_round(paths, agent=agent, limit=16)
     assert (projected, errors) == (1, [])
     assert _marker_path(paths, "gwreq-probe-000").exists()
     assert _projection_path(paths, "gwreq-probe-000").exists()
+    assert _cursor(paths)["caught_up"] is True
 
 
 # LLM: 真实终态跨页改用SQL keyset；保留原每轮数量、总修复数与追平合同，并禁止旧glob。
 # 函数用途: 验证有界页与持久keyset定位，不再要求复用完整目录名称元组。
-def test_backlog_drains_across_rounds_with_stable_directory_stamp(tmp_path, monkeypatch):
+def test_backlog_drains_across_rounds_with_stable_directory_stamp(tmp_path, monkeypatch, stored_in_db):
     from agent_py_agent.agent.gateway_parts import recovery
 
     agent = _make_recovery_agent(tmp_path)
@@ -221,15 +255,18 @@ def test_backlog_drains_across_rounds_with_stable_directory_stamp(tmp_path, monk
         projected, errors = repair_gateway_terminal_projections(paths, agent=agent, limit=2)
         rounds.append((projected, len(errors), _directory_stamp(paths.terminal) == stamp))
 
-    assert rounds == [(1, 0, True), (2, 0, True), (2, 0, True)], (
-        "未追平时必须跨轮继续推进（每轮 limit=2，首轮真实请求占位跳过）；"
-        "撤修复：第二轮起按目录时间戳跳过，5 个待补只补 1 个"
-    )
+    # 文件首轮还要核对已完成原件，库里这一行随完成标记结清，待核页只剩五项。
+    assert kept_files.is_enabled(paths.root) is stored_in_db
+    if stored_in_db:
+        assert rounds == [(2, 0, True), (2, 0, True), (1, 0, True)]
+        assert seeks == [("", 2, 2), ("gwreq-probe-001", 2, 2), ("gwreq-probe-003", 2, 1)]
+    else:
+        assert rounds == [(1, 0, True), (2, 0, True), (2, 0, True)]
+        assert seeks == [("", 2, 2), ("gwreq-probe-000", 2, 2), ("gwreq-probe-002", 2, 2)]
     assert all(_marker_path(paths, f"gwreq-probe-{index:03d}").exists() for index in range(5))
-    cursor = read_json_file(paths.root / _CURSOR_RELATIVE)
+    cursor = _cursor(paths)
     assert cursor["caught_up"] is True
     assert calls == [], "包括首次迁移在内均不允许全量glob"
-    assert seeks == [("", 2, 2), ("gwreq-probe-000", 2, 2), ("gwreq-probe-002", 2, 2)]
     assert all(len(value[1]) <= 128 for value in recovery._TERMINAL_CANDIDATES_CACHE.values())
 
     # 追平后恢复稳态跳过。
@@ -250,11 +287,11 @@ def test_backlog_drains_across_rounds_with_stable_directory_stamp(tmp_path, monk
         assert (_projected, errors) == (0, [])
     assert _marker_path(paths, new_id).exists()
     assert _projection_path(paths, new_id).exists()
-    assert read_json_file(paths.root / _CURSOR_RELATIVE)["caught_up"] is True
+    assert _cursor(paths)["caught_up"] is True
     assert calls == []
 
 
-def test_round_limit_caps_files_examined_per_call(tmp_path):
+def test_round_limit_caps_files_examined_per_call(tmp_path, stored_in_db):
     agent = _make_recovery_agent(tmp_path)
     paths = gateway_paths(agent)
     _ensure_gateway_dirs(paths)
@@ -266,10 +303,8 @@ def test_round_limit_caps_files_examined_per_call(tmp_path):
         projected, errors = repair_gateway_terminal_projections(paths, agent=agent, limit=3)
         per_round.append((projected, len(errors)))
 
-    assert per_round == [(2, 0), (3, 0), (0, 0)], (
-        "limit=3 时 5 个待补分两轮完成（首轮真实请求占位），任何一轮都不允许超过上限；"
-        "撤修复：单轮把全部积压一次做完"
-    )
+    assert kept_files.is_enabled(paths.root) is stored_in_db
+    assert per_round == ([(3, 0), (2, 0), (0, 0)] if stored_in_db else [(2, 0), (3, 0), (0, 0)])
 
 
 def test_missing_projection_is_repaired_on_startup_full_scan(tmp_path):
@@ -315,10 +350,9 @@ def test_missing_projection_is_repaired_by_low_frequency_rescan(tmp_path):
     marker.unlink()
 
     # 推进游标里的全量复核时间（模拟 1 小时窗口到期）→ 必须补齐。
-    cursor_path = paths.root / _CURSOR_RELATIVE
-    cursor = read_json_file(cursor_path)
+    cursor = _cursor(paths)
     cursor["full_scan_at"] = time.time() - 3700.0
-    write_json_file(cursor_path, cursor)
+    _replace_cursor(paths, cursor)
 
     projected, errors = _repair_round(paths, agent=agent, limit=16)
     assert (projected, errors) == (1, [])
@@ -385,9 +419,9 @@ def test_first_projection_tick_forces_full_scan_then_steady(monkeypatch, tmp_pat
     )
 
 
+@kept_files.writable_process_scope(False)
 def test_legacy_wrapped_cursor_cannot_hide_new_prefix(tmp_path, monkeypatch):
     from agent_py_agent.agent.gateway_parts import recovery
-    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 
     # 规范写者只给 requests/terminal 登记新版本，临时目录也要走相同的写前责任入口。
     paths = gateway_paths_from_root(tmp_path)
@@ -407,6 +441,7 @@ def test_legacy_wrapped_cursor_cannot_hide_new_prefix(tmp_path, monkeypatch):
 
     monkeypatch.setattr(recovery, "_terminal_projection_marker_matches", marker)
     monkeypatch.setattr(recovery, "_recover_committed_terminal_processing", repair)
+    assert not kept_files.is_enabled(paths.root)
     cursor_path = tmp_path / _CURSOR_RELATIVE
     for _ in range(20):
         repair_gateway_terminal_projections(paths, agent=None, limit=16)
@@ -425,14 +460,12 @@ def test_legacy_wrapped_cursor_cannot_hide_new_prefix(tmp_path, monkeypatch):
     assert read_json_file(cursor_path)["caught_up"] is True
 
 
-def test_changed_directory_does_not_starve_previous_backlog(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
+def test_changed_directory_does_not_starve_previous_backlog(tmp_path, monkeypatch, stored_in_db):
     from agent_py_agent.agent.gateway_parts import recovery
 
-    terminal = tmp_path / "terminal"
-    terminal.mkdir()
-    paths = SimpleNamespace(root=tmp_path, terminal=terminal)
+    paths = gateway_paths_from_root(tmp_path)
+    terminal = paths.terminal
+    terminal.mkdir(parents=True)
     repaired = set()
     for index in range(100):
         name = f"gwreq-backlog-{index:03d}"
@@ -447,6 +480,7 @@ def test_changed_directory_does_not_starve_previous_backlog(tmp_path, monkeypatc
         name = f"gwreq-added-{index:03d}"
         write_json_file(terminal / f"{name}.json", {"id": name})
         repair_gateway_terminal_projections(paths, agent=None, limit=16)
+    assert kept_files.is_enabled(paths.root) is stored_in_db
     assert "gwreq-backlog-099" in repaired
 
 
