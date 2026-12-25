@@ -145,8 +145,9 @@ def write_runtime_fact_source(request: RuntimeFactSourceRequest) -> str:
                 root.parent, root.name, existing_bytes, existing_mtime_ns, encoded
             ):
                 return str(root)
-            stamp = time.time_ns()
             with kept_files.transaction(kept_ref.root, scope="user", durable=request.durable):
+                # 取得写权后再取时间，等待期间别的运行可能已先发表。
+                stamp = time.time_ns()
                 kept_files.write(task_path, encoded, mtime_ns=stamp, durable=request.durable)
                 update_locator(
                     root.parent,
@@ -217,8 +218,8 @@ def update_runtime_fact_terminal(request: RuntimeFactTerminalRequest) -> str:
             )
             progress.update({"phase": status, "updated_at": _utc_timestamp()})
             payload = {**previous, "run_status": run_status, "runtime_progress": progress}
-            stamp = time.time_ns()
             with kept_files.transaction(kept_ref.root, scope="user", durable=True):
+                stamp = time.time_ns()
                 kept_files.write(path, _fact_text(payload).encode("utf-8"), mtime_ns=stamp, durable=True)
                 update_locator(root.parent, root.name, payload, limit=_MAX_FACT_FILES, updated_at_ns=stamp)
         return str(root)
@@ -266,8 +267,8 @@ def write_approved_runtime_fact_source(request: ApprovedRuntimeFactSourceRequest
             payload = _approved_fact_payload(request, previous)
             if existing_bytes is None or previous.get(TURN_PACK_ORIGIN_KEY) == TURN_PACK_ORIGIN:
                 payload[TURN_PACK_ORIGIN_KEY] = TURN_PACK_ORIGIN
-            stamp = time.time_ns()
             with kept_files.transaction(kept_ref.root, scope="user", durable=True):
+                stamp = time.time_ns()
                 kept_files.write(task_path, _fact_text(payload).encode("utf-8"), mtime_ns=stamp, durable=True)
                 update_locator(root.parent, root.name, payload, limit=_MAX_FACT_FILES, updated_at_ns=stamp)
         return str(root)
