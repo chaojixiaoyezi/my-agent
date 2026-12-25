@@ -57,7 +57,7 @@ COMMAND_CATALOG = (
         conversation_suffix=r"(?:\s+(.*))?$", private_only=True, surfaces=("im",), available_locked=True),
     CommandSpec("agents", "/agents [show|refresh|source|reset|write|confirm|receipt]", "查看规则来源或显式预览确认修改",
         submit_on_enter=True, conversation_suffix=r"(?:\s+(.*))?$"),
-    CommandSpec("dir", "/dir [<路径>|reset]", "查看、切换或重置当前会话的显式工作目录（仅管理员）",
+    CommandSpec("dir", "/dir [<路径>]", "查看或切换当前会话的显式工作目录（仅管理员）",
         submit_on_enter=True, conversation_suffix=r"(?:\s+(.*))?$", admin_only=True),
     CommandSpec("fork", "/fork [--at <序号>] [--title <标题>]", "从当前会话或指定消息序号派生独立分支会话",
         submit_on_enter=True, conversation_suffix=r"(?:\s+(.*))?$"),
