@@ -4,12 +4,16 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from agent_py_agent.tests.support.g170_kill_drill import (
     G170GatewayHarness,
     G170MockLLMServer,
     default_three_users,
     wait_for_hook_file,
 )
+
+pytestmark = pytest.mark.slow  # 真网关反复杀掉再起，一条四五十秒
 
 
 def test_g170_kill_closeout_before_commit(tmp_path: Path) -> None:

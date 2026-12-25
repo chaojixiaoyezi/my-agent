@@ -25,6 +25,8 @@ from contextlib import closing, suppress
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from agent_py_agent.agent.backends import get_backend
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.core import SimpleAgent
@@ -55,6 +57,8 @@ from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, ensure_owner_home
 from agent_py_agent.cli.kept_export import count_gateway, count_person
+
+pytestmark = pytest.mark.slow  # 来回换三个版本的真代码
 
 _USERS: tuple[tuple[str, str], ...] = (
     ("local", "main"),

@@ -31,10 +31,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 import agent_py_agent
 from agent_py_agent.agent.gateway_parts.local_client_token import (
     load_local_client_credential,
 )
+
+pytestmark = pytest.mark.slow  # 真网关开着四个窗口逐段数次数，四五分钟
 
 TERMINAL_STATUSES = frozenset({"done", "failed", "cancelled", "interrupted", "work_pending"})
 

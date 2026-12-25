@@ -24,6 +24,8 @@ from agent_py_agent.tests.support.g175_damage_running import (
     run_sqlite_sql,
 )
 
+pytestmark = pytest.mark.slow  # 真网关边跑边弄坏库，一条半分钟以上
+
 
 def _run_gateway_scenario(tmp_path: Path, scenario: str, damage_fn) -> None:
     mock_llm = G175MockLLMServer()

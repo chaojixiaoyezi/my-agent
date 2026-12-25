@@ -8,6 +8,8 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 from agent_py_agent.tests.support.g175_damage_running import (
     G175GatewayHarness,
     G175MockLLMServer,
@@ -15,6 +17,8 @@ from agent_py_agent.tests.support.g175_damage_running import (
     current_log_size,
     default_three_users,
 )
+
+pytestmark = pytest.mark.slow  # 真网关边跑边弄坏库，一条半分钟以上
 
 
 def _run_scenario(tmp_path: Path, scenario: str, damage_fn, *, post_damage_cleanup=None) -> None:

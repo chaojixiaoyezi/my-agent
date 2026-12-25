@@ -38,6 +38,8 @@ from agent_py_agent.agent.gateway_parts.client_credentials import GatewayClientC
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 from agent_py_agent.tests.support.ci_authenticated_gateway import authenticated_headers
 
+pytestmark = pytest.mark.slow  # 真网关，一条四十秒
+
 
 @dataclass(frozen=True)
 class G180User:

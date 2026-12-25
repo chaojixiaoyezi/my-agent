@@ -5,6 +5,8 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from agent_py_agent.tests.support.g175_damage_running import (
     G175GatewayHarness,
     G175MockLLMServer,
@@ -13,6 +15,8 @@ from agent_py_agent.tests.support.g175_damage_running import (
     default_three_users,
     run_sqlite_sql,
 )
+
+pytestmark = pytest.mark.slow  # 真网关边跑边弄坏库，一条半分钟以上
 
 
 def _run_scenario(tmp_path: Path, scenario: str, damage_fn) -> None:
