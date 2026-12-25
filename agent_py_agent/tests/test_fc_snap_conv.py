@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import json
 import sqlite3
 from contextlib import closing, contextmanager, nullcontext
@@ -11,7 +12,10 @@ import pytest
 
 from agent_py_agent.agent.conversation import observation_index, usage_index
 from agent_py_agent.agent.conversation.models import ObservationEvent
-from agent_py_agent.agent.conversation.session_list_index import SessionListIndex, _RuntimeListTarget
+from agent_py_agent.agent.conversation.session_list_index import (
+    SessionListIndex,
+    _RuntimeListTarget,
+)
 from agent_py_agent.agent.conversation.thread_read_index import ThreadReadIndex
 from agent_py_agent.agent.runtime_db.schema import _BASE_RUNTIME_SQL
 from agent_py_agent.agent.user_space import kept_files
@@ -241,6 +245,11 @@ def test_busy_older_list_is_not_treated_as_an_empty_index(db, tmp_path, monkeypa
     assert result.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
 
 
+def test_busy_older_usage_index_is_not_a_content_conflict(tmp_path):
+    path = tmp_path / ".owner-usage-index.sqlite3"
+    with busy_sqlite(path), pytest.raises(sqlite3.OperationalError) as result:
+        list(usage_index._older_retirements(tmp_path, kept_files.OlderFiles()))
+    assert result.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
 
 
 def test_window_plan_rows_do_not_emit_a_new_generation(db, tmp_path):
@@ -260,3 +269,79 @@ def test_window_plan_rows_do_not_emit_a_new_generation(db, tmp_path):
     assert next(rows)[0] == "old"
     with pytest.raises(usage_index.UsageSourceChanged, match="coverage=unknown"):
         list(rows)
+
+def test_busy_legacy_usage_switch_keeps_the_history_and_can_resume(tmp_path):
+    owner = tmp_path / "home" / "owners" / "local" / "sample"
+    directory = owner / "conversations" / "model_usage"
+    directory.mkdir(parents=True)
+    path = directory / ".owner-usage-index.sqlite3"
+    space = "conversations/model_usage"
+    with closing(sqlite3.connect(path)) as holder, kept_files.writable_process_scope(True):
+        holder.execute("CREATE TABLE legacy_retirements(thread_id, legacy_name, status, event_count, verified_at, files)")
+        holder.execute("BEGIN EXCLUSIVE")
+        try:
+            with pytest.raises(sqlite3.OperationalError) as result:
+                usage_index.switch_usage_space(owner, space, directory,
+                                                scope_fn=lambda request: (), identity_fn=lambda event: {})
+            assert result.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+            assert path.is_file()
+        finally:
+            holder.rollback()
+            kept_files.close_connections(owner, scope="user")
+    with kept_files.writable_process_scope(True):
+        try:
+            usage_index.switch_usage_space(owner, space, directory,
+                                            scope_fn=lambda request: (), identity_fn=lambda event: {})
+            with kept_files.read_connection(owner, scope="user") as conn:
+                assert usage_index.usage_coverage(conn, space) == []
+        finally:
+            kept_files.close_connections(owner, scope="user")
+
+
+def test_temporarily_unreadable_legacy_usage_index_preserves_eagain(tmp_path, monkeypatch):
+    fault = BlockingIOError(errno.EAGAIN, "legacy usage temporarily busy")
+
+    def temporarily_unavailable(path):
+        raise fault
+
+    monkeypatch.setattr(usage_index, "file_stamp", temporarily_unavailable)
+    with pytest.raises(BlockingIOError) as result:
+        list(usage_index._older_retirements(tmp_path, kept_files.OlderFiles()))
+    assert result.value is fault
+
+
+def test_temporarily_unreadable_legacy_usage_stem_is_not_a_persistent_issue(tmp_path, monkeypatch):
+    from agent_py_agent.agent.conversation.store_usage import (
+        ModelUsageStore,
+        _thread_model_usage_event,
+    )
+
+    owner = tmp_path / "home" / "owners" / "local" / "sample"
+    directory = owner / "conversations" / "model_usage"
+    directory.mkdir(parents=True)
+    store = ModelUsageStore(directory, require_thread=lambda tid: tid, update_thread_atomic=None)
+    source = store._path("first")
+    event = _thread_model_usage_event({
+        "thread_id": "first", "event_id": "first-event", "request_id": "r", "source": "main",
+        "now": 1.0, "model_calls": {"schema": "model_call_summary.v1", "physical_model_attempt_count": 1},
+    })
+    body = usage_index.serialize_usage_event_line(event)
+    source.write_bytes(body)
+    fault = BlockingIOError(errno.EAGAIN, "legacy usage temporarily busy")
+
+    def temporarily_unavailable(*args, **kwargs):
+        raise fault
+
+    with kept_files.writable_process_scope(True):
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(usage_index, "_iter_validated_stem_rows", temporarily_unavailable)
+                with pytest.raises(BlockingIOError) as result:
+                    store.summary("first")
+                assert result.value is fault
+            assert source.read_bytes() == body
+            assert store.summary("first")["event_count"] == 1
+            with kept_files.read_connection(owner, scope="user") as conn:
+                assert usage_index.usage_coverage(conn, "conversations/model_usage") == []
+        finally:
+            kept_files.close_connections(owner, scope="user")

@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from ..common.packed_body import pack, size_sql, unpack
+from ..io.sqlite_connection import sqlite_error_details
 from ..runtime_db.schema import one_read_snapshot
 from ..runtime_errors import DataCorruptionError
 from ..user_space import kept_files
@@ -197,6 +198,9 @@ def _older_retirements(directory: Path, older: kept_files.OlderFiles):
                 "SELECT thread_id, legacy_name, status, event_count, verified_at, files FROM legacy_retirements"
             )
     except (sqlite3.Error, OSError) as exc:
+        if (sqlite_error_details(exc).get("category") in {"busy", "locked"}
+                or isinstance(exc, OSError) and exc.errno == errno.EAGAIN):
+            raise
         raise LegacyUsageConflict("unreadable_legacy_database", old_db.name) from exc
 
 
@@ -445,6 +449,8 @@ def _drop_source_projection(directory: Path) -> None:
 
 
 def _raise_clear_usage_switch_error(space: str, exc: BaseException) -> None:
+    if sqlite_error_details(exc).get("category") in {"busy", "locked"}:
+        raise exc
     if isinstance(exc, sqlite3.OperationalError):
         code = exc.sqlite_errorcode if "sqlite_errorcode" in exc.__dict__ else 0
         low = str(exc).lower()
@@ -504,7 +510,7 @@ def switch_usage_space(
                 if file_stamp(path) != stamp:
                     raise LegacyUsageConflict("source_changed", stem)
         except (DataCorruptionError, OSError) as exc:
-            if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+            if isinstance(exc, OSError) and exc.errno in {errno.ENOSPC, errno.EAGAIN}:
                 raise
             reason, count = (exc.reason, exc.count) if isinstance(exc, LegacyUsageConflict) else (type(exc).__name__, 1)
             record_issue(conn, stem, reason, count)
