@@ -1,0 +1,262 @@
+"""停服时损坏一份派生库，下一拍仍按主账办事。"""
+from __future__ import annotations
+
+import os
+import sqlite3
+import time
+from contextlib import closing
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from agent_py_agent.agent.conversation import (
+    BackgroundMainAgentRuntime,
+    BackgroundMainAgentScheduler,
+)
+from agent_py_agent.agent.core import SimpleAgent
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths
+from agent_py_agent.agent.io import sqlite_pool
+from agent_py_agent.agent.io.sqlite_scope import sqlite_owner_lane
+from agent_py_agent.agent.scheduler.dispatch import SchedulerTickPage
+from agent_py_agent.agent.scheduler.due_index import SchedulerClaimClock, SchedulerDueIndexError
+from agent_py_agent.agent.scheduler.repository import SchedulerRunFinish
+from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.agent.user_space import storage_activation as activation
+from agent_py_agent.agent.user_space import storage_control as control
+from agent_py_agent.tests.support.sqlite_cache import (
+    isolated_sqlite_cache as isolated_sqlite_cache,
+)
+from agent_py_agent.tests.test_scheduler_runtime import _Backend, _create_job, _RetryDelivery
+
+pytestmark = pytest.mark.usefixtures("isolated_sqlite_cache")
+DAMAGE = pytest.mark.parametrize("damage", ["half", "header", "index", "wal"])
+OWNERS = ("local/main", "providers/feishu/users/ou_clock")
+
+
+# 函数用途: 在普通终端和飞书各建一个真正的到期任务，只有模型和收件端在内存中。
+@pytest.fixture(params=["tui", "feishu"])
+def monitor(tmp_path, request):
+    local = request.param == "tui"
+    actor = "local" if local else "ou_clock"
+    agent = SimpleAgent(AgentConfig(
+        my_agent_home=str(tmp_path / "home"), my_agent_owner_provider="local" if local else "feishu",
+        my_agent_owner_kind="main" if local else "user", my_agent_owner_id="main" if local else actor,
+        model_backend="echo", enable_tools=False, enable_plugins=False, orphan_supervision_interval_seconds=0,
+    ), tmp_path)
+    try:
+        agent.backend = _Backend()
+        agent.delivery_service = _RetryDelivery()
+        agent.delivery_service.status = "not_applicable" if local else "sent"
+        agent.scheduler_service.monitor_jitter_window_seconds = 0
+        store = agent.conversation_store
+        thread = store.threads.get_or_create({
+            "channel": request.param, "channel_conversation_id": "local" if local else "oc_clock",
+            "channel_user_id": actor, "canonical_user_id": actor, "owner_id": agent.home_paths.owner_id,
+            "owner_home": str(agent.home_paths.owner_home_dir), "workspace_root": str(tmp_path), "now": 900,
+        })
+        _create_job(agent, thread.thread_id, "时钟检查")
+        runtime = BackgroundMainAgentRuntime(agent=agent, store=store, channels=agent.delivery_service)
+        scheduler = BackgroundMainAgentScheduler({
+            "runtime": runtime, "store": store, "scheduler_service": agent.scheduler_service,
+        })
+        yield SimpleNamespace(agent=agent, repo=agent.scheduler_repository, scheduler=scheduler, local=local,
+                              thread=thread.thread_id)
+    finally:
+        agent.scheduler_service.monitor_pool.shutdown()
+        kept_files.close_connections(gateway_paths(agent).root, scope="gateway")
+
+
+# 函数用途: 在关库后截断、涂掉库头、清零真实索引根页，或破坏未并回的日志。
+def _break(path, damage, index):
+    with closing(sqlite_pool.open_budgeted_sqlite(path, isolation_level=None)) as db:
+        size, = db.execute("PRAGMA page_size").fetchone()
+        page, = db.execute("SELECT rootpage FROM sqlite_schema WHERE name=? AND type='index'", (index,)).fetchone()
+        if damage == "wal":
+            assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+            db.execute("REINDEX")
+    if damage == "wal":
+        wal = Path(f"{path}-wal")
+        content = bytearray(wal.read_bytes())
+        assert len(content) > size * 2
+        # 只破坏中间一帧的页头，避免写在本来就全空的页尾。
+        frames = (len(content) - 32) // (size + 24)
+        middle = 32 + (frames // 2) * (size + 24) + 24
+        assert any(content[middle:middle + 64])
+        content[middle:middle + 64] = bytes(64)
+        wal.write_bytes(content)
+    else:
+        content = bytearray(path.read_bytes())
+        if damage == "half":
+            del content[len(content) // 2:]
+        elif damage == "header":
+            content[:16] = b"!" * 16
+        else:
+            assert damage == "index" and page > 1
+            content[(page - 1) * size:page * size] = bytes(size)
+        path.write_bytes(content)
+    return path.read_bytes()
+
+
+# 函数用途: 同一代只留一份原件，只报一次；日志坏帧被 SQLite 自行截掉时没有损坏主码。
+def _check_kept(path, damage, before, caplog, event):
+    kept = [p for p in path.parent.glob(path.name + ".damaged-*")
+            if not p.name.endswith(("-wal", "-shm", "-journal"))]
+    lines = [record.getMessage() for record in caplog.records if record.getMessage().startswith(event)]
+    if damage == "wal":
+        assert not kept and not lines
+    else:
+        old, = kept
+        assert old.name.removeprefix(path.name + ".damaged-").isdigit()
+        assert old.read_bytes() == before
+        assert len(lines) == 1 and lines[0].startswith(f"{event} kept_as={old}")
+    with closing(sqlite_pool.open_budgeted_sqlite(path, path.as_uri() + "?mode=ro", uri=True)) as db:
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+
+
+# 函数用途: 损坏时没有在跑的轮次，第一拍便执行并投递，下一拍不重复。
+@DAMAGE
+def test_due_monitor_runs_and_delivers_once(monitor, damage, caplog):
+    repo = monitor.repo
+    clock = repo._claim_clock
+    with clock.write_scope() as db:
+        clock.sync(db, "before", repo._store_snapshot(include_clock=False), now=900)
+    before = _break(clock.path, damage, "claim_clock_due")
+    monitor.scheduler.tick(now=1000)
+    assert len(monitor.agent.backend.prompts) == 1
+    _check_kept(clock.path, damage, before, caplog, "SCHEDULER_CLAIM_CLOCK_DAMAGED")
+    monitor.scheduler.tick(now=1001)
+    history, errors = repo.history()
+    assert not errors and len(history) == 1 and history[0]["status"] == "done"
+    assert len(monitor.agent.backend.prompts) == 1
+    if monitor.local:
+        rows = monitor.agent.conversation_store.messages.recent(monitor.thread, limit=50)
+        assert [row.content for row in rows].count("已按计划完成。") == 1
+    else:
+        attempt, = monitor.agent.delivery_service.attempts
+        assert attempt[2].delivery_status == "sent" and attempt[2].task_id == history[0]["run_id"]
+
+
+# 函数用途: 主账里原租期已过，只有损坏前的时钟记得心跳。
+def _running(repo):
+    run, = repo.reserve_due_runs(now=1000)
+    key = run["run_id"]
+    claim = repo.claim_run(key, lease_seconds=5, now=1001)["claim_id"]
+    repo.mark_run_running(key, claim, now=1002)
+    assert repo.heartbeat_run(key, claim, lease_seconds=120, now=1003)
+    assert repo.get_active_run(key, include_clock=False)["claim_expires_at"] == 1006
+    assert repo.get_active_run(key)["claim_expires_at"] == 1123
+    return key, claim
+
+
+# 函数用途: 先从恢复页读续租，再走整账恢复和再次领取，活着的原进程仍能续租并正常收尾。
+@DAMAGE
+def test_running_round_survives_missing_renewal(monitor, damage, caplog):
+    repo = monitor.repo
+    key, claim = _running(repo)
+    path = repo._claim_clock.path
+    before = _break(path, damage, "sqlite_autoindex_claim_clock_1")
+    with sqlite_owner_lane(repo.root):
+        page = SchedulerTickPage(time.monotonic() + 5, 1)
+        assert repo.recover_interrupted_executions(now=1010, page=page) == []
+        assert repo.recover_interrupted_executions(now=1010) == []
+        assert repo.claim_run(key, lease_seconds=30, now=1010) is None
+        assert repo.get_active_run(key)["status"] == "running" and repo.history() == ([], [])
+        assert repo.heartbeat_run(key, claim, lease_seconds=120, now=1011)
+        assert repo.get_active_run(key)["claim_expires_at"] == 1131
+        repo.finish_run(key, claim, SchedulerRunFinish(status="done", now=1012))
+    _check_kept(path, damage, before, caplog, "SCHEDULER_CLAIM_CLOCK_DAMAGED")
+    history, errors = repo.history()
+    assert not errors and [(r["run_id"], r["status"]) for r in history] == [(key, "done")]
+
+
+# 函数用途: 第一笔就是续租写，错误也可能到更新最早到期索引时才出现。
+@DAMAGE
+def test_heartbeat_rebuilds_only_the_current_claim(monitor, damage, caplog):
+    repo = monitor.repo
+    key, claim = _running(repo)
+    path = repo._claim_clock.path
+    before = _break(path, damage, "claim_clock_due")
+    assert repo.heartbeat_run(key, claim, lease_seconds=200, now=1010)
+    assert repo.get_active_run(key)["claim_expires_at"] == 1210
+    assert not repo.heartbeat_run(key, "claim_2_stale", lease_seconds=300, now=1011)
+    _check_kept(path, damage, before, caplog, "SCHEDULER_CLAIM_CLOCK_DAMAGED")
+
+
+# 函数用途: 从主户和飞书户的目录重新发现，控制库不能凭空授予迁移或退源权限。
+@DAMAGE
+def test_storage_control_resumes_discovery(tmp_path, monkeypatch, damage, caplog):
+    home = tmp_path / "home"
+    for owner in OWNERS:
+        (home / "owners" / owner).mkdir(parents=True, mode=0o700)
+    with control.ledger(home) as db, db:
+        control.write(db, "progress", {"reason": "not_started"})
+        for owner in OWNERS:
+            control.record(db, owner, "idle", {})
+    path = control._path(home)
+    before = _break(path, damage, "sqlite_autoindex_control_1")
+    monkeypatch.setattr(activation, "current_layout", lambda: object())
+    monkeypatch.setattr(activation, "discover", lambda layout: SimpleNamespace(status="ready"))
+    worker = activation.Activation(home)
+    worker.tick()
+    assert control.status(home)["cursor"]["main_checked"]
+    worker.tick()
+    with control.snapshot(home) as db:
+        assert {row[0] for row in db.execute("SELECT owner FROM results")} == set(OWNERS)
+    _check_kept(path, damage, before, caplog, "STORAGE_CONTROL_DAMAGED")
+
+
+# 函数用途: 用相同错误文案验证只认主码；忙、锁定、只读、盘满、无法打开和 I/O 错误原样上抛。
+@pytest.mark.parametrize("kind", ["clock", "control"])
+@pytest.mark.parametrize("code", [
+    sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_FULL, sqlite3.SQLITE_READONLY,
+    sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_IOERR_READ, None,
+])
+def test_nonstructural_failure_never_moves_database(tmp_path, monkeypatch, kind, code):
+    clock = SchedulerClaimClock(tmp_path / "clock.db")
+    path = clock.path if kind == "clock" else control._path(tmp_path)
+    with clock.write_scope() if kind == "clock" else control.ledger(tmp_path):
+        pass
+    before = path.stat().st_ino, path.read_bytes()
+    failure = sqlite3.OperationalError("database disk image is malformed")
+    failure.sqlite_errorcode = code
+    monkeypatch.setattr(sqlite_pool, "open_budgeted_sqlite", Mock(side_effect=failure))
+    with pytest.raises(sqlite3.OperationalError) as exc:
+        with clock.write_scope() if kind == "clock" else control.ledger(tmp_path):
+            pytest.fail("不应获得连接")
+    assert exc.value is failure
+    assert (path.stat().st_ino, path.read_bytes()) == before
+    assert not list(path.parent.glob(path.name + ".damaged-*"))
+
+
+# 函数用途: 可疑路径保持原样，连指向的坏文件也不准动。
+@pytest.mark.parametrize("kind", ["clock", "control"])
+@pytest.mark.parametrize("leaf", ["symlink", "hardlink", "directory", "foreign"])
+def test_unsafe_file_is_refused(tmp_path, monkeypatch, kind, leaf):
+    clock = SchedulerClaimClock(tmp_path / "clock.db")
+    path = clock.path if kind == "clock" else control._path(tmp_path)
+    path.parent.mkdir(exist_ok=True, mode=0o700)
+    other = tmp_path / "other"
+    other.write_bytes(b"!" * 4096)
+    other.chmod(0o600)
+    if leaf == "symlink":
+        path.symlink_to(other)
+    elif leaf == "hardlink":
+        path.hardlink_to(other)
+    elif leaf == "directory":
+        path.mkdir()
+    else:
+        other.rename(path)
+        uid = os.geteuid()
+        monkeypatch.setattr(os, "geteuid", lambda: uid + 1)
+    before = path.lstat()
+    with pytest.raises((SchedulerDueIndexError, ValueError, PermissionError)):
+        with clock.write_scope() if kind == "clock" else control.ledger(tmp_path):
+            pytest.fail("不应获得连接")
+    assert path.lstat() == before and not list(path.parent.glob(path.name + ".damaged-*"))
+    if leaf != "foreign":
+        assert other.read_bytes() == b"!" * 4096
