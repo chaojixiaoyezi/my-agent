@@ -1,0 +1,109 @@
+"""两条正常连接对同一份合成历史分别读与发布；写者固定在两次读取之间提交。"""
+from __future__ import annotations
+
+import base64
+import json
+import sqlite3
+from contextlib import closing, contextmanager, nullcontext
+from types import SimpleNamespace
+
+import pytest
+
+from agent_py_agent.agent.conversation import observation_index, usage_index
+from agent_py_agent.agent.conversation.models import ObservationEvent
+from agent_py_agent.agent.conversation.session_list_index import SessionListIndex, _RuntimeListTarget
+from agent_py_agent.agent.conversation.thread_read_index import ThreadReadIndex
+from agent_py_agent.agent.runtime_db.schema import _BASE_RUNTIME_SQL
+from agent_py_agent.agent.user_space import kept_files
+
+
+class ReadConnection(sqlite3.Connection):
+    before = None
+
+    def execute(self, statement, args=()):
+        if self.before is not None:
+            self.before(statement, args)
+        return super().execute(statement, args)
+
+
+@pytest.fixture
+def db(tmp_path, monkeypatch):
+    path = tmp_path / "history.db"
+    with closing(sqlite3.connect(path)) as writer, closing(sqlite3.connect(path, factory=ReadConnection)) as reader:
+        writer.execute("PRAGMA journal_mode=WAL")
+        tables = ("kept_families", "conv_list_meta", "threadlist_entries", "sessiontasklist_entries",
+                  "sessiontasklist_artifact_refs", "sessiontasklist_artifact_errors", "sessiontasklist_changes",
+                  "conversation_observations", "conversation_observation_acks", "model_usage_events",
+                  "model_usage_totals", "model_usage_source_issues")
+        for sql in _BASE_RUNTIME_SQL:
+            if sql.strip().startswith(tuple(f"CREATE TABLE IF NOT EXISTS {table} (" for table in tables)):
+                writer.execute(sql)
+        reader.row_factory = sqlite3.Row
+        monkeypatch.setattr(kept_files, "_borrow_read_connection", lambda root, scope: nullcontext(reader))
+        yield reader, writer
+
+
+def install_index(index, name, tmp_path, writer, monkeypatch):
+    index._rt_info = _RuntimeListTarget(tmp_path, name, "conv", "marker", "records", f"{name}_entries")
+    monkeypatch.setattr(index, "_rt_active", lambda: True)
+    with writer:
+        writer.execute("INSERT INTO kept_families(family,enabled,changes) VALUES ('records',1,0)")
+        writer.executemany("INSERT INTO conv_list_meta VALUES (?, 'conv', ?, ?)",
+                           [(name, k, v) for k, v in (("complete", "1"), ("directory", "keptdir:1:0:0:0"),
+                                                      ("revision", "1"), ("artifact_backfill_complete", "1"))])
+    return index
+
+
+def interleave(reader, writer, marker, publish):
+    def before(sql, args):
+        if marker in sql:
+            reader.before = None
+            with writer:
+                publish(writer)
+    reader.before = before
+
+
+def test_artifact_candidates_and_errors_agree(db, tmp_path, monkeypatch):
+    reader, writer = db
+    index = install_index(SessionListIndex(tmp_path, kind="session_task", reader=lambda path: (
+        {"metadata": {"result_artifacts": [{"artifact_id": "result"}]}}, None)),
+        "sessiontasklist", tmp_path, writer, monkeypatch)
+    with writer:
+        writer.execute("INSERT INTO sessiontasklist_artifact_errors VALUES ('conv', 'task')")
+        writer.execute("INSERT INTO sessiontasklist_entries VALUES ('conv','task',1,'','stamp',1)")
+
+    def repair(conn):
+        conn.execute("INSERT INTO sessiontasklist_artifact_refs VALUES ('conv', 'result', 'task')")
+        conn.execute("DELETE FROM sessiontasklist_artifact_errors WHERE conv_scope='conv' AND task_path='task'")
+
+    interleave(reader, writer, "SELECT 1 FROM sessiontasklist_artifact_errors", repair)
+    result = index.artifact_tasks("result")
+    assert (result["coverage"], len(result["items"])) in {("partial", 0), ("complete", 1)}
+    assert writer.execute("SELECT count(*) FROM sessiontasklist_artifact_refs").fetchone()[0] == 1
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+@contextmanager
+def busy_sqlite(path):
+    with closing(sqlite3.connect(path)) as holder:
+        holder.execute("CREATE TABLE legacy(k INTEGER PRIMARY KEY)")
+        holder.execute("BEGIN EXCLUSIVE")
+        try:
+            yield
+        finally:
+            holder.rollback()
+
+
+
+

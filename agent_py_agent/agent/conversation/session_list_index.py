@@ -43,6 +43,7 @@ from ..runtime_db.recovery_guard import (
     retire_idle_runtime_connections,
     runtime_db_recovery_pending,
 )
+from ..runtime_db.schema import one_read_snapshot
 from ..user_space import kept_files
 from ..user_space.directory_paging import directory_page
 from ..user_space.kept_file_families import resolve_kept_dir_ref, resolve_kept_dirs
@@ -3400,7 +3401,7 @@ class SessionListIndex:
             assert t is not None
             fast_candidates = None
             fast_has_errors = False
-            with kept_files._borrow_read_connection(t.owner_root, "user") as ro_conn:
+            with kept_files._borrow_read_connection(t.owner_root, "user") as ro_conn, one_read_snapshot(ro_conn):
                 if (
                     self._rt_meta(ro_conn, "complete") == "1"
                     and self._rt_meta(ro_conn, "directory") == self._rt_kept_dir_stamp(ro_conn)
