@@ -4,8 +4,9 @@ from __future__ import annotations
 import hashlib
 import os
 import sqlite3
+import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
 from ..common import json_io
@@ -15,9 +16,11 @@ from ..runtime_db.recovery_guard import (
     close_runtime_connection,
     guarded_runtime_connect,
     mark_runtime_connection_idle,
+    request_runtime_db_recovery,
     runtime_db_corruption_recovery_pending,
     runtime_db_generation_guard,
     runtime_db_recovery_pending,
+    suppress_close_checkpoint,
 )
 from ..runtime_db.schema import runtime_db_identity
 from .sqlite_probe import (
@@ -122,11 +125,15 @@ def _discard_unpublished_candidate(db, state):
             json_io._sync_parent_directory(candidate)
 
 
-def _build_projection_candidate(candidate):
+def _build_projection_candidate(candidate, *, source=None, initialize=None):
     """仅显式可重建投影使用；空定位库必须由原canonical游标重新追平，绝非业务恢复完成。"""
     descriptor = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     os.close(descriptor)
     with _candidate_connection(candidate) as conn:
+        if initialize is not None:
+            # 原件已备份，候选尚未发表。必须先写入不能靠重新盘点恢复的记录。
+            with salvage._recovery_connection(source) as original:
+                initialize(original, conn)
         # Q-19：VACUUM 写出首页后就只能整库重写才能改回收模式；先设增量回收，与各投影新建库一致。
         conn.execute('PRAGMA auto_vacuum=INCREMENTAL')
         conn.execute('VACUUM')
@@ -152,22 +159,39 @@ def _main_header_valid(db: Path) -> bool:
     return not header or header == b'SQLite format 3\0'
 
 
-def recover_sqlite_database(path: Path, *, automatic: bool = False, rebuild_projection=False, keep_empty_source=False) -> dict:
+def recover_sqlite_database(path: Path, *, automatic: bool = False, rebuild_projection=False, keep_empty_source=False,
+                            expected_identity: tuple[int, int] | None = None, initialize_projection=None) -> dict:
     """按原代次非阻塞恢复；无法完整读取时永久保留源/四文件备份和操作说明。"""
     db, state = Path(path).absolute(), {}
     try:
-        # 自动恢复不签发意图，但成功完成（healthy/recovered/superseded）时消费它已核对过的结构异常意图，
-        # 否则意图永远留着，之后每次打开都 recovery_pending。
-        with runtime_db_generation_guard(db, exclusive=True, create_intent=not automatic, consume_intent=automatic):
+        with ExitStack() as locks:
+            marker = json_io.locked_json_path(salvage._marker_lock(db), blocking=expected_identity is not None)
+            if expected_identity is not None:
+                from .readonly_sqlite import _regular_identity, _verify_sidefiles
+                from .sqlite_pool import invalidate
+
+                # 只在报错后沿原恢复日志排队。代次门仍不等读者，迟到的报错也不能给新库签发意图。
+                locks.enter_context(marker)
+                if _regular_identity(db, require_owner=True) != expected_identity:
+                    raise salvage._RecoveryStopped({'status': 'superseded'})
+                _verify_sidefiles(db)
+                request_runtime_db_recovery(db, reason="sqlite_structural_error")
+                # 最后一条闲置连接关闭时也不能把日志合进待保全的原件。
+                invalidate(db, before_close=suppress_close_checkpoint)
+            locks.enter_context(runtime_db_generation_guard(
+                db, exclusive=True, create_intent=not automatic, consume_intent=automatic,
+            ))
             if automatic:
                 # 锁外selector不是消费权；原控制者可能已完成，或又签发了人工排空意图。
                 if not runtime_db_recovery_pending(db):
                     raise salvage._RecoveryStopped({'status': 'superseded'})
                 if not runtime_db_corruption_recovery_pending(db):
                     raise RuntimeDatabaseDeferred('recovery_intent_requires_original_controller')
-            with json_io.locked_json_path(salvage._marker_lock(db), blocking=False):
+            with marker if expected_identity is None else nullcontext():
                 state = salvage._load_state(db)
                 current_identity = runtime_db_identity(db)
+                if expected_identity is not None and current_identity != expected_identity:
+                    return {'status': 'superseded', 'path': str(db)}
                 if state.get('corruption_confirmed') and current_identity not in (
                         tuple(state.get('identity', ())), tuple(state.get('candidate_identity', ()))):
                     raise ValueError('sqlite_source_generation_changed_requires_operator')
@@ -187,10 +211,17 @@ def recover_sqlite_database(path: Path, *, automatic: bool = False, rebuild_proj
                 identity = runtime_db_identity(db)
                 same_source = tuple(state.get('identity', ())) == identity
                 if not same_source or not state.get('backup'):
-                    token = uuid.uuid4().hex
+                    token = uuid.uuid4().hex if expected_identity is None else str(time.time_ns())
                     state = {'identity': list(identity), 'backup': db.name + '.damaged-' + token,
                              'candidate': db.name + '.salvage-' + token,
                              'source_signature': salvage._source_content_signature(db)}
+                    if expected_identity is not None:
+                        # 时钟回拨也不能覆盖以前留下的证据，连同临时文件一起核对。
+                        for key in ('backup', 'candidate'):
+                            artifact = salvage._artifact(db, state, key)
+                            for suffix in salvage._RECOVERY_SUFFIXES:
+                                if os.path.lexists(f'{artifact}{suffix}') or os.path.lexists(f'{artifact}{suffix}.tmp'):
+                                    raise FileExistsError(f'sqlite_recovery_artifact_exists: {artifact}{suffix}')
                     salvage._save_state(db, state, 'backing_up')
                     salvage._copy_backup(db, salvage._artifact(db, state, 'backup'))
                     salvage._save_state(db, state, 'backed_up')
@@ -224,8 +255,9 @@ def recover_sqlite_database(path: Path, *, automatic: bool = False, rebuild_proj
                 _discard_unpublished_candidate(db, state)
                 salvage._save_state(db, state, 'building_candidate')
                 try:
-                    state['receipt'] = (_build_projection_candidate(salvage._artifact(db, state, 'candidate'))
-                                        if rebuild_projection else _build_candidate(db, salvage._artifact(db, state, 'candidate')))
+                    candidate = salvage._artifact(db, state, 'candidate')
+                    state['receipt'] = (_build_projection_candidate(candidate, source=db, initialize=initialize_projection)
+                                        if rebuild_projection else _build_candidate(db, candidate))
                 except (sqlite3.Error, ValueError) as error:
                     state.update(status='requires_recovery', reason=type(error).__name__,
                         next_action='保留原库及四文件备份；由操作者提供完整备份或离线修复后重新核验，禁止创建空库。')

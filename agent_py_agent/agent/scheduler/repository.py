@@ -3347,8 +3347,11 @@ class _SchedulerStoreSupport:
                 if not self._can_renew_claim(raw, run_id, claim_id):
                     return False
                 admission.check([OwnerQuotaChange(clock.path, clock.BOOTSTRAP_BYTES)])
-            with clock.write_scope() as conn:
-                rebuilding = clock.current_source(conn) != source
+            # 函数用途: 同一主账叶锁内合并续租，重建也须复核原领取。
+            def renew(conn):
+                nonlocal raw, later_publication
+                previous_source = clock.current_source(conn)
+                rebuilding = previous_source != source
                 if rebuilding:
                     if raw is None:
                         raw = self._load_store_unlocked(recover=False, include_clock=False)
@@ -3360,7 +3363,8 @@ class _SchedulerStoreSupport:
                     return False
                 next_due = clock.earliest(conn)
                 size = clock.logical_bytes(conn)
-                if size > old_size:
+                # 旧库已单独保全，首写不能用旧文件的字节抵扣新库。
+                if previous_source is None or size > old_size:
                     admission.check([OwnerQuotaChange(clock.path, size)], bounded_control_growth_bytes=65536)
                 # 续租仍持 owner 账本叶锁，不能让其它 owner 的 SQLite 写事务长时间阻塞它。
                 due_deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000.0
@@ -3373,6 +3377,10 @@ class _SchedulerStoreSupport:
                 if self.due_index is not None and next_due > previous_due:
                     # 本地续租已落盘，偏早的投影仍能唤醒原执行端。排序时间必须在持 owner 锁时记录。
                     later_publication = (next_due, time.time())
+                return True
+
+            if not clock.write_projection(renew):
+                return False
         if later_publication is not None:
             started = time.monotonic()
             later_deadline = started + STORAGE_LANE_SLICE_MS / 1000.0
@@ -3492,8 +3500,10 @@ class _SchedulerStoreSupport:
             if admission is None:
                 return  # 批量恢复不隐式新建时钟账本，旧 claim 由下一写入拍播种。
             admission.check([OwnerQuotaChange(clock.path, clock.BOOTSTRAP_BYTES)])
-        with clock.write_scope(**({} if wait_for_clock else {"timeout": 0.0})) as conn:
-            if clock.current_source(conn) != source:
+        # 函数用途: 只投影已提交的主账，新库无旧代次时由 sync 全量播种。
+        def publish(conn):
+            previous_source = clock.current_source(conn)
+            if previous_source != source:
                 clock.sync(
                     conn,
                     source,
@@ -3505,9 +3515,11 @@ class _SchedulerStoreSupport:
                 )
                 if admission is not None:
                     size = clock.logical_bytes(conn)
-                    if size > old_size:
+                    if previous_source is None or size > old_size:
                         admission.check([OwnerQuotaChange(clock.path, size)], bounded_control_growth_bytes=65536)
             conn.commit()
+
+        clock.write_projection(publish, timeout=None if wait_for_clock else 0.0)
 
     # LLM: 先恢复pending再取实例冷读门；等待后重新核对代次和stat，异常自动释放门且不缓存。
     # 函数用途: 读取校验原账本并缓存稳定代次，缺失与坏内容保留原语义。

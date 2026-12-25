@@ -2,17 +2,24 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import sqlite3
 import stat
 import time
 from collections.abc import Callable
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..io.sqlite_scope import (
+    DamagedProjection,
+    raise_projection_damage,
+    rebuild_damaged_projection,
+    sqlite_reported_damage,
+)
 from . import CoreStateMigration
 from .owner_state import LOCAL_STORE_SHORT_BODY
 
@@ -184,9 +191,79 @@ def _path(home):
     return Path(home) / "system" / "storage-control.sqlite3"
 
 
+# 函数用途: 首写和换库使用同一张控制表。
+def _control_table(db):
+    db.execute("CREATE TABLE IF NOT EXISTS control(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+
+
+# 函数用途: 换库后从主户重新盘点，不能沿用旧队列的迁移凭据。
+def _rebuild(damage):
+    from .owner_state import _configure
+
+    handoff = []
+
+    # 函数用途: 交接批次和回执不能靠重新发现补齐。绕开坏索引，在发表前原样保存仍能读到的记录。
+    def restore(source, target):
+        _configure(target, True)
+        _control_table(target)
+        retained = []
+        try:
+            source.execute("PRAGMA trusted_schema=OFF")
+            if source.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='control'").fetchone():
+                retained.extend(source.execute(
+                    "SELECT key,value FROM control NOT INDEXED WHERE key IN ('pending','handoff')"
+                ))
+        except sqlite3.DatabaseError as error:
+            if not sqlite_reported_damage(error):
+                raise
+            handoff.append("unreadable")
+        with target:
+            target.executemany("INSERT INTO control VALUES(?,?)", retained)
+        handoff.extend(key for key, _ in retained)
+
+    kept = rebuild_damaged_projection(damage.path, damage.error, lambda: {"source": "owner_storage_ledgers"},
+                                      expected_identity=damage.identity, initialize_projection=restore)
+    if kept is not None:
+        logging.getLogger(__name__).warning("STORAGE_CONTROL_DAMAGED kept_as=%s reason=%s handoff=%s",
+                                            kept, damage.error, handoff)
+
+
+# 函数用途: 语句才碰到坏页时，先退旧库再按新库的进度写本拍结果。
+def write_step(home, apply):
+    try:
+        with ledger(home) as db:
+            return apply(db)
+    except DamagedProjection as damage:
+        _rebuild(damage)
+    with ledger(home) as db:
+        return apply(db)
+
+
+# 函数用途: 入队索引出错时事务已回滚，只把当前通知写进新库。
+def enqueue(home, sql, values):
+    # 函数用途: 提交成功才返回入队行数。
+    def insert(db):
+        with db:
+            return db.execute(sql, values).rowcount
+
+    return write_step(home, insert)
+
+
 @contextmanager
 def ledger(home):
     """独立进度库；不在业务回调、进程盘点或文件回导期间持有写事务。"""
+    with ExitStack() as stack:
+        try:
+            db = stack.enter_context(_open_ledger(home))
+        except DamagedProjection as damage:
+            _rebuild(damage)
+            db = stack.enter_context(_open_ledger(home))
+        yield db
+
+
+# 函数用途: 在原目录和文件核验下开库，先关报错连接，再让上层处理损坏。
+@contextmanager
+def _open_ledger(home):
     from ..io.readonly_sqlite import _projection_directory, _regular_file_stat, _verify_sidefiles
     from ..io.sqlite_pool import open_budgeted_sqlite
     from ..io.sqlite_scope import ensure_private_sqlite_birth
@@ -215,12 +292,13 @@ def ledger(home):
             _verify_sidefiles(path)
 
         check()
-        with closing(open_budgeted_sqlite(path, path.as_uri() + "?mode=rw", uri=True,
-                                          before_connect=check, timeout=0)) as db:
+        db = None
+        try:
+            db = open_budgeted_sqlite(path, path.as_uri() + "?mode=rw", uri=True, before_connect=check, timeout=0)
             check()
             _configure(db, born)
             db.execute("PRAGMA trusted_schema=OFF")
-            db.execute("CREATE TABLE IF NOT EXISTS control(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            _control_table(db)
             db.execute("""CREATE TABLE IF NOT EXISTS results(owner TEXT PRIMARY KEY,kind TEXT NOT NULL,
                           outcome TEXT NOT NULL,reason TEXT NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS totals(kind TEXT,outcome TEXT,n INTEGER NOT NULL,
@@ -234,6 +312,11 @@ def ledger(home):
             db.execute("CREATE INDEX IF NOT EXISTS owner_rechecks_start ON owner_rechecks(due-delay)")
             yield db
             check()
+        except sqlite3.DatabaseError as error:
+            raise_projection_damage(path, main, error, db)
+        finally:
+            if db is not None:
+                db.close()
 
 
 def read(db, key, default=None):
