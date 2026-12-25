@@ -1626,6 +1626,10 @@ def deliver_owner_wake_unverified(agent, source):
 def _delivery_failure_routes(agent, job):
     """绑定失效原因只给本人。没有默认会话时仍可使用本人原来的本机会话。"""
     route = _primary_attention_route(agent, job)
+    if route is None and agent.home_paths.owner_provider in PROACTIVE_PUSH_CHANNELS:
+        from ..scheduler.origin_recovery import creator_notice_route
+
+        return {'owner': creator_notice_route(agent, job)}
     if route is None and agent.home_paths.owner_kind == 'main':
         from ..scheduler.thread_fallback import load_attention_thread
         source = load_attention_thread(agent.conversation_store, job.get('source_thread_id') or job['thread_id'])

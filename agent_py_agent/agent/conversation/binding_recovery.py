@@ -65,8 +65,8 @@ def _scan(threads, ref, owner_id):
                         winners[entry] = stamp, tid
                     elif stamp == prior[0] and tid != prior[1]:
                         winners[entry] = stamp, None
+            # keep: BINDING_REBUILD_SKIPPED 记录坏行的路径和原因，保留原行并继续核对其余会话。
             except (DataCorruptionError, ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
-                # keep: 一条坏会话不能挡住同一工作区的其他绑定。
                 logger.warning('BINDING_REBUILD_SKIPPED home=%s key=%s error=%s', ref.root, key, exc)
     return {key: tid for key, (_, tid) in winners.items() if tid}, changes
 

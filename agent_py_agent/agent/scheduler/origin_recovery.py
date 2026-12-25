@@ -4,14 +4,48 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, replace
 
-from ..conversation.channels import LOCAL_PRIVATE_CHANNELS, binding_delivery_target
+from ..conversation.channels import (
+    LOCAL_PRIVATE_CHANNELS,
+    PROACTIVE_PUSH_CHANNELS,
+    binding_delivery_target,
+)
 from ..conversation.execution_threads import EXECUTION_ORIGIN_KEY, ensure_execution_thread
 from ..conversation.task_resources import _no_execution
 from ..runtime_errors import DataCorruptionError
 from .delivery_policy import ScheduleDeliveryTargetUnauthorized, _repository_delivery_agent
-from .monitor_attention import reports_to_chat
+from .monitor_attention import origin_problem, reports_to_chat
 
 logger = logging.getLogger(__name__)
+
+
+# 函数用途: 全部会话都丢失时，仅给核实过的原创建人送故障说明。唤醒需要线程，但不能为提醒虚构聊天绑定。
+def creator_notice_route(agent, job):
+    from ..conversation.models import ConversationThread
+    from ..conversation.unbound_thread_store import ensure_unbound_thread
+    from ..user_space.home_layout import home_paths
+    from ..user_space.identity_store import lookup_provider_identity_report
+
+    home = agent.home_paths
+    creator = job.get('creator')
+    channel = home.owner_provider
+    if (not origin_problem(job) or channel not in PROACTIVE_PUSH_CHANNELS or not creator
+            or creator.get('channel') != channel or not creator.get('actor_id')
+            or job['owner'] != {'id': home.owner_id, 'provider': channel, 'kind': home.owner_kind}):
+        return None
+    subject = home.owner_id.rsplit('/', 1)[-1]
+    if home.owner_kind == 'user' and creator['actor_id'] != subject:
+        return None
+    lookup = lookup_provider_identity_report(home_paths(home.root), provider=channel, provider_subject_id=subject)
+    record = lookup.record
+    if (lookup.load_errors or record is None or record.owner_kind != home.owner_kind
+            or home.root / record.owner_home != home.owner_home_dir):
+        return None
+    identity = {'thread_kind': 'scheduled', 'scheduler_job_id': job['job_id']}
+    seed = ConversationThread(thread_id='scheduler-attention-' + job['job_id'], owner_id=home.owner_id,
+        owner_home=str(home.owner_home_dir), canonical_user_id=home.owner_id, metadata=identity,
+        created_at=job['created_at'], updated_at=job['updated_at'])
+    thread = ensure_unbound_thread(agent.conversation_store.threads, seed, identity=identity)
+    return thread, channel, creator['actor_id']
 
 
 # 函数用途: 先核本轮已冻结的地址，尚未冻结才读同一监控的最后一份来源记录。
