@@ -159,11 +159,14 @@ def _kind_by_entry(name: str) -> int | None:
     return None if info is None else stat.S_IFMT(info.st_mode)
 
 
-# LLM: 只记“没有”：一条记录可能在几个地方，都找过了才算没有，同一步里不再找。找得到的每次都现读，别人刚改的状态看得见。
-#   自己写了它、或者拿到它的锁要改，用 forget_file(path) 忘掉。
+# LLM: 只记“没有”：一条记录可能在几个地方，都找过了才算没有，同一步里不再全找一遍。找得到的每次都现读，别人刚改的状态看得见。
+#   新记录总是先出现在 path，所以记住的“没有”每次用之前先看一眼 path：另一个线程刚把它写出来，拿着旧的“没有”往下走，会把
+#   好好的一句话判成失败。自己写了它、或者拿到它的锁要改，用 forget_file(path) 忘掉。
 # 函数用途: 读一条常常不存在的记录；missing 判断这次的回答是不是“没有”。
 def unless_missing(path: str | os.PathLike[str], read: Callable[[], _Answer], missing: Callable[[_Answer], bool]) -> _Answer:
     key = "missing", os.fspath(path)
+    if _STEP.looks and key in _STEP.looks and os.path.lexists(path):
+        forget_file(path)
     answer = once(key, read)
     if not missing(answer):
         forget(key)

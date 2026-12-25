@@ -45,6 +45,16 @@ def _read(root: Path, parts: tuple[str, ...], *, once_per_step: bool = False):
     return value
 
 
+# LLM: 线程记录说已经有索引，这一步里记住的却是“没有”：多半是别的线程刚建好。现在再看一眼仍然没有，才是真的丢了。
+# 函数用途: 这个会话的历史索引清单；没建过索引的会话是 None。
+def read_manifest(root: Path, thread, *, once_per_step: bool = False):
+    manifest = _read(root, ('index.json',), once_per_step=once_per_step)
+    if manifest is None and once_per_step and thread.task_history_version == 1:
+        step_looks.forget_file(root / 'index.json')
+        manifest = _read(root, ('index.json',), once_per_step=True)
+    return manifest
+
+
 def _member_parts(task_id: str) -> tuple[str, ...]:
     digest = hashlib.sha256(task_id.encode('utf-8')).hexdigest()
     return ('members', digest[:2], digest[2:] + '.json')
@@ -135,7 +145,7 @@ def page(thread_path: Path, thread, *, cursor: int = 0, limit: int = PAGE_SIZE, 
     if type(cursor) is not int or cursor < 0 or type(limit) is not int or not 0 < limit <= PAGE_SIZE:
         raise ValueError('任务历史分页需要非负游标及1至128的页大小')
     root = history_root(thread_path)
-    manifest = _read(root, ('index.json',), once_per_step=once_per_step)
+    manifest = read_manifest(root, thread, once_per_step=once_per_step)
     if not allow_incomplete and ((manifest is None and getattr(thread, 'task_history_version', 0) == 1)
                                  or (manifest is not None and manifest.get('incomplete'))):
         raise FileNotFoundError('线程历史索引被删除，已知窗口仍可继续新任务但完整历史不可证明')

@@ -11,7 +11,6 @@ as warnings instead of corrupting or blocking the canonical save.
 from __future__ import annotations
 
 import copy
-import errno
 import hashlib
 import json
 import logging
@@ -558,10 +557,10 @@ class SubAgentPersistenceService:
         try:
             info = step_looks.entry(self.run_index.path)
             if info is None:
-                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(self.run_index.path))
+                if holds_no_runs(self.workspace):
+                    return None  # 还没有过子代理；中途建了索引，前后两次就不一样
+                info = os.lstat(self.run_index.path)  # 记住的“没有”可能早于别的线程建第一个子代理，要报错之前现在再看
         except OSError as exc:
-            if isinstance(exc, FileNotFoundError) and holds_no_runs(self.workspace):
-                return None  # 还没有过子代理；中途建了索引，前后两次就不一样
             raise SubagentRunIndexUnavailable(
                 f"subagent run index identity unavailable: {type(exc).__name__}; "
                 "effect_outcome=not_started; next_action=retry after run index maintenance"

@@ -787,14 +787,17 @@ def _transcript_there(path: Path, thread_id: str) -> bool:
 
 
 # LLM: bound/latest共用；每候选至多两次不跟随链接的stat，无正文读取；悬链拒绝而非删除，新空线程仍可无正文。
+#   “正文丢了”会让人换到一个新会话：这一步里记住的“没有”可能是别的线程写第一句以前看的，下这个结论前现在再看一眼。
 # 函数用途: 拒绝不安全的正文路径，过滤已丢历史正文的候选，不改旧记录。
 def _usable_thread(store, thread):
     if thread is None:
         return False
     path = store.storage.message_path(thread.thread_id)
-    hot = step_looks.once(("thread transcript", str(path)), lambda: _transcript_there(path, thread.thread_id))
-    if not hot and (thread.compact_generation > 0 or thread.compacted_through_byte_offset > 0
-                        or thread.compacted_through_message_id or thread.model_context_usage):
+    key = "thread transcript", str(path)
+    hot = step_looks.once(key, lambda: _transcript_there(path, thread.thread_id))
+    if (not hot and (thread.compact_generation > 0 or thread.compacted_through_byte_offset > 0
+                     or thread.compacted_through_message_id or thread.model_context_usage)
+            and not step_looks.look_again(key, lambda: _transcript_there(path, thread.thread_id))):
         logger.warning("THREAD_REBOUND_AFTER_DELETION old=%s reason=transcript_missing", thread.thread_id)
         return False
     return True

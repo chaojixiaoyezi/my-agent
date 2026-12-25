@@ -1452,8 +1452,7 @@ class TaskStore:
             path = self.storage.thread_path(thread_id)
             # 从没挂过任务的会话没有历史可读，不去文件夹里找。
             tasked = bool(thread.task_history_version or thread.task_ids or thread.active_task_ids)
-            manifest = (task_history._read(task_history.history_root(path), ('index.json',), once_per_step=True)
-                        if tasked else None)
+            manifest = task_history.read_manifest(task_history.history_root(path), thread, once_per_step=True) if tasked else None
             if ((manifest is None and thread.task_history_version == 1)
                     or (manifest is not None and manifest.get('incomplete'))):
                 raise FileNotFoundError('线程历史索引被删除，已知窗口仍可继续新任务但完整历史不可证明')
