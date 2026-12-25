@@ -935,6 +935,8 @@ class SchedulerClaimClock:
         info = self._file_info()
         if write and info is None:
             ensure_private_sqlite_birth(self.path)
+            # 首写可能由别人先发表，按实际打开的一代留身份。
+            info = self._file_info()
         uri = self.path.as_uri() + ("?mode=rw" if write else "?mode=ro")
         check_io_deadline(deadline)
         options = _open_options(deadline)

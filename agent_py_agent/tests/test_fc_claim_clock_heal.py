@@ -24,6 +24,7 @@ from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.io import sqlite_pool, sqlite_recovery, sqlite_scope
 from agent_py_agent.agent.io.sqlite_scope import sqlite_owner_lane
 from agent_py_agent.agent.runtime_db.recovery_guard import RuntimeDatabaseDeferred, RuntimeDatabaseRecoveryRequired
+from agent_py_agent.agent.scheduler import due_index
 from agent_py_agent.agent.scheduler.dispatch import SchedulerTickPage
 from agent_py_agent.agent.scheduler.due_index import SchedulerClaimClock, SchedulerDueIndexError
 from agent_py_agent.agent.scheduler.repository import SchedulerRunFinish
@@ -536,3 +537,21 @@ def test_late_control_damage_publishes_completed_visit_once(tmp_path, discovery,
         assert db.execute("SELECT owner FROM results").fetchall() == [(OWNERS[0],)]
         assert control.read(db, "progress")["main_checked"]
     _check_kept(path, "index", before, caplog, "STORAGE_CONTROL_DAMAGED")
+
+
+# 函数用途: 首次检查时路径还空，真正开库前别的写者已经放进一代坏库。
+def test_birth_loser_checks_the_winning_clock_before_open(tmp_path, monkeypatch, caplog):
+    folder = tmp_path / "other"
+    folder.mkdir(mode=0o700)
+    other = _seed(folder, "clock")
+    before = _break(other, "header", "claim_clock_due")
+    path = tmp_path / other.name
+
+    # 函数用途: 在首写的独占发表之前，让另一代先到达相同路径。
+    def publish(target):
+        other.rename(target)
+        return sqlite_scope.ensure_private_sqlite_birth(target)
+
+    monkeypatch.setattr(due_index, "ensure_private_sqlite_birth", publish)
+    _write(tmp_path, "clock", "new")
+    _check_kept(path, "header", before, caplog, "SCHEDULER_CLAIM_CLOCK_DAMAGED")
