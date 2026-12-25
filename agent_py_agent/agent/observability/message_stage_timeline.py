@@ -152,17 +152,26 @@ def delivery_times(gateway_root: Path, request_id: str) -> dict:
 
 # 函数用途: 已经成段的轮次，加上只看不写的命令收不了、还排在本人库里的那几轮。
 def _round_source(owner_home, request_id, *, summary_only, owner_id=""):
-    rows, summary, coverage = _stored_rounds(owner_home, request_id, summary_only=summary_only, owner_id=owner_id)
     if not _request_id_pattern.fullmatch(request_id):
-        return rows, summary, coverage
+        return [], {}, "missing"
+    if summary_only:
+        stored = _stored_rounds(owner_home, request_id, summary_only=True, owner_id=owner_id)
+    waiting_coverage = ""
     try:
         waiting = still_waiting(Path(owner_home), request_id)
-    except (OSError, sqlite3.Error):  # keep: 库正忙时照给已经成段的，说明里写明缺了哪一部分
-        return rows, summary, coverage or "partial:rounds_still_waiting"
+    except (OSError, sqlite3.Error):
+        waiting, waiting_coverage = [], "partial:rounds_still_waiting"
+    rows, summary, coverage = stored if summary_only else _stored_rounds(
+        owner_home, request_id, summary_only=False, owner_id=owner_id)
+    if waiting_coverage:
+        return rows, summary, coverage if coverage not in ("", "missing") else waiting_coverage
     if not waiting:
         return rows, summary, coverage
     rows, summary = list(rows), dict(summary)
+    seen = {row["round_id"] for _, row in rows if isinstance(row.get("round_id"), str) and row["round_id"]}
     for data in waiting:
+        if isinstance(data.get("round_id"), str) and data["round_id"] in seen:
+            continue
         add_timeline_round(summary, data)
         if not summary_only and _instant(data.get("started_at")) is not None:
             rows.append((summary["model_rounds"], data))

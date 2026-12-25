@@ -9,10 +9,13 @@ import pytest
 from agent_py_agent.agent.local_storage import waiting_rows
 from agent_py_agent.agent.local_storage.records import LocalRecordInput
 from agent_py_agent.agent.local_storage.store import LocalStore
+from agent_py_agent.agent.observability import message_stage_timeline as timeline
 from agent_py_agent.agent.observability import task_call_retention as pack
+from agent_py_agent.agent.observability import waiting_rounds
 from agent_py_agent.agent.observability.task_call_inspector import TaskCallInspector, TaskCallRecord
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.schema import runtime_db_path
+from agent_py_agent.agent.user_space import kept_files
 
 
 @pytest.mark.parametrize('group_size', [1, 2])
@@ -64,4 +67,47 @@ def test_an_id_first_indexed_during_a_list_occupies_one_slot(tmp_path, monkeypat
         merge_task=lambda native, _calls: native if native is not None else extra)
     assert [row['task_id'] for row in rows] == ['first', 'second']
     assert partial == 0
+
+
+def _round_fixture(tmp_path):
+    home = tmp_path / 'owners/local/main'
+    home.mkdir(parents=True)
+    inspector = TaskCallInspector(home, owner_id='fixture-owner')
+    inspector.append_round('seed', {'round_id': 'seed-1', 'started_at': 1.0}, create_if_missing=True)
+    inspector.note_round('sample', {'round_id': 'sample-1', 'started_at': 5.0, 'duration_ms': 12.0})
+    return home, inspector
+
+
+@pytest.mark.parametrize('after_read', ['_stored_rounds', 'still_waiting'])
+def test_round_moving_between_sources_is_counted_once(tmp_path, monkeypatch, after_read):
+    home, _ = _round_fixture(tmp_path)
+    previous = getattr(timeline, after_read)
+
+    def publish():
+        with kept_files.writable_process_scope(True):
+            waiting_rounds.take(home)
+
+    def read_then_publish(*args, **kwargs):
+        result = previous(*args, **kwargs)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(publish).result()
+        return result
+
+    monkeypatch.setattr(timeline, after_read, read_then_publish)
+    with kept_files.writable_process_scope(False):
+        rows, summary, coverage = timeline._round_source(
+            home, 'sample', summary_only=False, owner_id='fixture-owner')
+    assert summary.get('model_rounds') == 1, (summary, coverage)
+    assert summary['model_total_ms'] == 12.0
+    assert [data['round_id'] for _, data in rows] == ['sample-1']
+
+
+@pytest.mark.parametrize('summary_only', [False, True])
+def test_missing_packed_metadata_does_not_hide_waiting_read_error(tmp_path, monkeypatch, summary_only):
+    def unavailable(_home, _task):
+        raise sqlite3.OperationalError('database is busy')
+
+    monkeypatch.setattr(timeline, 'still_waiting', unavailable)
+    _rows, _summary, coverage = timeline._round_source(tmp_path, 'sample', summary_only=summary_only)
+    assert coverage == 'partial:rounds_still_waiting'
 
