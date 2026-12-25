@@ -19,6 +19,7 @@ from agent_py_agent.agent.memory_archive.tokens import estimate_tokens
 from agent_py_agent.agent.tooling.host_output_redaction import turn_credential_redaction
 from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
 from agent_py_agent.agent.workflows.datasource_runtime import sdk_preload_bootstrap
+from agent_py_agent.tests._old_release_trees import release_1208
 from agent_py_agent.tests.test_space_shared_credential_pool import (
     LOG_ALIAS,
     LOG_PORTAL,
@@ -28,9 +29,6 @@ from agent_py_agent.tests.test_space_shared_credential_pool import (
     _submit,
     _tool,
 )
-
-_BASE_1208_ROOT = Path("/private/tmp/xh/integ/tmp/base155")
-_BASE_1208_PYTHON = Path("/private/tmp/venv-integ-20261209-314t/bin/python")
 
 
 def _digest(value: str) -> str:
@@ -489,10 +487,6 @@ def test_precise_prestart_and_runtime_errors_never_mask_as_outcome_unknown(tmp_p
         assert "fetch_invoices" in fr_body["error_message"]
 
 
-@pytest.mark.skipif(
-    not (_BASE_1208_ROOT.is_dir() and _BASE_1208_PYTHON.is_file()),
-    reason="12-08 base155 export or venv not present on this machine",
-)
 def test_cross_build_save_on_new_tree_loads_and_runs_on_1208_base155(tmp_path):
     space = _space(tmp_path, "user")
     owner_home = Path(space.agent.home_paths.owner_home_dir)
@@ -526,6 +520,11 @@ def test_cross_build_save_on_new_tree_loads_and_runs_on_1208_base155(tmp_path):
     drawer = owner_home / "script_data" / "cross_build_probe"
     (drawer / "note.txt").write_text("persisted", encoding="utf-8")
 
+    # 回到 1208 前先把新版的行写回旧文件，旧版只认文件
+    from agent_py_agent.cli.kept_export import export_person
+
+    export_person(owner_home)
+    base_1208 = release_1208()
     iso_home = tmp_path / "iso_1208_home"
     iso_tmp = tmp_path / "iso_1208_tmp"
     iso_home.mkdir()
@@ -533,6 +532,8 @@ def test_cross_build_save_on_new_tree_loads_and_runs_on_1208_base155(tmp_path):
     probe_code = (
         "import json, sys\n"
         "from pathlib import Path\n"
+        "import agent_py_agent\n"
+        "assert Path(agent_py_agent.__file__).resolve().is_relative_to(Path(sys.argv[2]).resolve())\n"
         "from agent_py_agent.agent.assets.script_store import ScriptStore\n"
         "from agent_py_agent.agent.workflows.script_runner import ScriptRunner\n"
         "owner = Path(sys.argv[1])\n"
@@ -544,13 +545,14 @@ def test_cross_build_save_on_new_tree_loads_and_runs_on_1208_base155(tmp_path):
     )
     env = {
         **os.environ,
-        "PYTHONPATH": str(_BASE_1208_ROOT),
+        "PYTHONPATH": str(base_1208),
         "HOME": str(iso_home),
         "MY_AGENT_HOME": str(iso_home / ".my-agent"),
         "TMPDIR": str(iso_tmp),
     }
     completed = subprocess.run(
-        [str(_BASE_1208_PYTHON), "-c", probe_code, str(owner_home)],
+        [sys.executable, "-B", "-c", probe_code, str(owner_home), str(base_1208)],
+        cwd=base_1208,
         env=env,
         capture_output=True,
         text=True,
