@@ -152,13 +152,15 @@ def test_only_known_places_read_stored_bodies_directly():
     }
     # 查的是自己的等候表，放进去和取出来都在那个文件里
     own_table = {"agent/local_storage/waiting_rows.py", "agent/observability/waiting_rounds.py"}
+    # 从坏掉的网关库里原样取出来，交给 kept_files.put_back_rows 还原、核对以后再放回去
+    hands_over = {"agent/user_space/gateway_db_rescue.py"}
     query = re.compile(r"SELECT\b[^;]{0,400}?\bbody\b[^;]{0,400}?\bkept_files\b", re.S)
     found = {
         path.relative_to(_SOURCE).as_posix()
         for folder in ("agent", "cli") for path in (_SOURCE / folder).rglob("*.py")
         if query.search(path.read_text(encoding="utf-8"))
     }
-    assert found == plain_only | unpacks | own_table
+    assert found == plain_only | unpacks | own_table | hands_over
     assert all(".plain(" in (_SOURCE / name).read_text(encoding="utf-8") for name in unpacks)
     assert all("unpack(" in (_SOURCE / name).read_text(encoding="utf-8") for name in own_table)
 
