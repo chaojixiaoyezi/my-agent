@@ -28,6 +28,7 @@ from ..common.opaque_id import validate_opaque_id
 from ..contracts.optimization_contracts import require_schema_generation
 from ..gateway_parts.io import (
     GATEWAY_RECORD_MAX_BYTES,
+    _kept_write_in_time,
     _mark_gateway_request_started,
     locked_file_transition,
     read_bounded_kept_record,
@@ -139,11 +140,16 @@ def _thread_path_key(path: Path) -> str:
     return os.path.abspath(os.fspath(path))
 
 
+@contextmanager
 def _owner_kept_tx(path: Path, *, durable: bool = False, blocking: bool = True):
     split = extract_user_owner_root(path.parts)
     if split is None or not (kept_files.is_writable_process() or kept_files.is_enabled(split[0], scope="user")):
-        return nullcontext()
-    return kept_files.transaction(split[0], scope="user", durable=durable, wait_ms=None if blocking else 0)
+        yield
+        return
+    ref = kept_files.resolve_kept_path(path)
+    with _kept_write_in_time(ref, None, blocking=blocking, durable=durable):
+        with kept_files.transaction(split[0], scope="user", durable=durable, wait_ms=None if blocking else 0) as conn:
+            yield conn
 
 
 @contextmanager
@@ -245,7 +251,7 @@ def flush_staged_thread_path(path: Path, *, threads_store: ThreadStore | None = 
             _THREAD_OVERLAYS.pop(path_key, None)
             return False
         encoded = json.dumps(overlay.payload, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
-        with kept_files.transaction(ref.root, scope="user", durable=False):
+        with _owner_kept_tx(path):
             from .thread_read_index import publish_thread
 
             dir_before = _stamp(path.parent)
@@ -1775,7 +1781,7 @@ class ThreadStore:
                 tx_outer = (
                     nullcontext()
                     if (already_in_tx or may_stage)
-                    else kept_files.transaction(ref.root, scope="user", durable=False, wait_ms=None if blocking else 0)
+                    else _owner_kept_tx(path, blocking=blocking)
                 )
                 with tx_outer:
                     found = read_bounded_kept_record(
@@ -1844,7 +1850,7 @@ class ThreadStore:
                         _THREAD_OVERLAYS[path_key] = staged
                         return _clone_cached_thread(updated_thread)
                     encoded = json.dumps(result_payload, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
-                    with kept_files.transaction(ref.root, scope="user", durable=False, wait_ms=None if blocking else 0):
+                    with _owner_kept_tx(path, blocking=blocking):
                         from .thread_read_index import publish_thread
 
                         dir_before = _stamp(self.storage.threads_dir)
