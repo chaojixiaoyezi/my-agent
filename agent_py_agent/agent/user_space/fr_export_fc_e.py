@@ -198,16 +198,25 @@ def _token_export_snapshot(conn, has_summary, has_turns, has_kept):
     return [tuple(row) for row in summaries], turns_by_session, kept_json_rows
 
 
+# LLM: 没接进来的旧用量文件（还没轮到它，或者读不懂）一直原样留在原处，旧版自己会读，不用写回，也不能因为它拒绝退回。
+#   升级后头几个小时，总有人的旧用量还没接完。同一个会话库里也有账、旧文件也还在，才分不清以谁为准。
+# 函数用途: 写回模型用量；两边都有账的会话拒绝，并说出是哪一份文件。
 def export_checked_model_usage(owner_root: Path) -> list[Path]:
+    from ..conversation.store_io import safe_file_stem
     from .fr_export_state import export_model_usage
 
     root = Path(owner_root)
     if kept_files.db_path_for_root(root, "user").exists():
         with kept_files._borrow_read_connection(root, "user", writable_hint=False) as conn:
             if conn.execute("SELECT 1 FROM sqlite_master WHERE name='model_usage_source_issues' AND type='table'").fetchone():
-                issue = conn.execute("SELECT reason,SUM(source_count) FROM model_usage_source_issues GROUP BY reason LIMIT 1").fetchone()
-                if issue is not None:
-                    raise TokenLedgerExportConflict(root, str(issue[0]), int(issue[1]))
+                issues = conn.execute("SELECT space, stem, reason, source_count FROM model_usage_source_issues "
+                                      "WHERE stem<>'' ORDER BY space, stem, reason").fetchall()
+                spaces = {str(row[0]) for row in issues}
+                held = {(space, safe_file_stem(str(thread_id))) for space in spaces for (thread_id,) in conn.execute(
+                    "SELECT DISTINCT thread_id FROM model_usage_events WHERE space=?", (space,))}
+                for space, stem, reason, count in issues:
+                    if (space, stem) in held:
+                        raise TokenLedgerExportConflict(root.joinpath(*space.split("/"), f"{stem}.jsonl"), str(reason), int(count))
     return export_model_usage(root)
 
 

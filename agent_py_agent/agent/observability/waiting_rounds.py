@@ -105,7 +105,10 @@ def still_waiting(home: Path, task_id: str) -> list[dict]:
     return [data for rounds in _by_task(kept_files.peek(owner_root, question)).values() for data in rounds]
 
 
+# LLM: 退回命令独占着数据，却没有声明自己会写：一声明，它碰到的旧文件又会被收进库里。只有收队这一步要和网关做得一样——
+#   旧的明细索引可能还没接进库，得先接进来，再把排着的并进去；下一行写回时会整个换掉旧索引，不先接就只剩这几轮。
 # 函数用途: 退回旧版之前把排着的明细全部写进冷段，旧版不认得排队的表；没有另外的旧文件要写。
 def export_waiting_rounds(owner_home: Path) -> list[Path]:
-    take(owner_home)
+    with kept_files.writable_process_scope():
+        take(owner_home)
     return []
