@@ -1247,12 +1247,12 @@ class GatewayIngressStore:
 
     # 函数用途: 记录在网关的库里时，把接下来的几笔账并成一笔提交，要么都在要么都不在；旧文件布局照旧一件一件写。
     @contextmanager
-    def one_commit(self) -> Iterator[None]:
+    def one_commit(self) -> Iterator[bool]:
         from ..user_space import kept_files
 
         kept_ctx = self._resolve_kept(create=True)
         with nullcontext() if kept_ctx is None else kept_files.one_commit(kept_ctx[0], durable=True):
-            yield
+            yield kept_ctx is not None
 
     def _resolve_kept(self, *, create: bool = True) -> tuple[Path, KeptIngressIndex | None] | None:
         if self.root is None:
@@ -1568,10 +1568,14 @@ class GatewayAdapterDeliveryWorker:
     # 函数用途: 把消息交给回复这一头并收尾，一笔写成返回 True。
     def _handed_over(self, claimed: GatewayIngressRecord, ready: GatewayIngressRecord) -> bool:
         try:
-            with self.store.one_commit():
+            with self.store.one_commit() as joined:
+                # 等渠道返回时租约可能已被接手。同一笔里先核实领取人，旧文件仍分两步走。
+                if not joined or self.store.commit_claim(
+                    claimed, replace(ready, state="completed"), owner=self._claim_owner, epoch=claimed.claim_epoch,
+                ) is None:
+                    return False
                 self._handoff_reply(ready)
-                return self.store.commit_claim(claimed, replace(ready, state="completed"), owner=self._claim_owner,
-                                               epoch=claimed.claim_epoch) is not None
+                return True
         except (OSError, sqlite3.Error, RuntimeError, ValueError) as exc:  # keep: 占位编号随后照原来的两步记下，消息不丢
             _LOGGER.warning("gateway ingress handoff left to the next step ingress_id=%s error_type=%s",
                             claimed.ingress_id, type(exc).__name__)
