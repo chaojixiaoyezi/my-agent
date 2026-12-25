@@ -2044,6 +2044,8 @@ class ThreadStore:
                 error is None
                 and before is not None
                 and before == after
+                # 只读探测看见缺表时不能补表，不能把这次空结果留给可写进程。
+                and not (before == 0 and path == self.storage.bindings_path)
                 and sum(len(value.encode("utf-8")) for value in (*cache_key, thread_id))
                 <= _BINDING_LOOKUP_CACHE_MAX_ENTRY_BYTES
             ):

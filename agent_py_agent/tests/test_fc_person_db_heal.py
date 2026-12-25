@@ -386,3 +386,79 @@ def test_cut_with_readable_origin_keeps_its_identity(tmp_path):
     assert '已按计划完成' in message.content
     assert sent.thread_id == source.thread_id == case.store.threads.resolve(**identity).thread_id
     assert list(case.db.parent.glob('runtime.db.damaged-*'))
+
+
+# 函数用途: 只读探测不能写库，也不能把缺表的空结果留给下一次正常提问。
+def test_readonly_miss_does_not_hide_a_later_rebuild(tmp_path):
+    case = _start(tmp_path, 'user')
+    _old_threads(case)
+    source, identity = _chat(case, 'user')
+    _damage(case, 'missing', source)
+    with kept_files.readonly_probe_scope(case.home.owner_home_dir):
+        assert case.store.threads.resolve(**identity) is None
+        assert not kept_files.exists(case.store.storage.bindings_path)
+    assert case.store.threads.resolve(**identity) == source
+
+
+# 函数用途: 表仍完好时，已解绑的键不能按残留会话恢复；其他键也不触发重建。
+def test_an_explicit_unbind_is_not_a_missing_table(tmp_path):
+    case = _start(tmp_path, 'main')
+    source, identity = _chat(case, 'main')
+    _old_threads(case)
+    path = case.store.storage.bindings_path
+    kept_files.write(path, b'{}')
+    revision = kept_files.stat(path).revision
+    assert case.store.threads.resolve(**identity) is None
+    assert not case.store.threads.bound_threads_report()[0]
+    assert kept_files.stat(path).revision == revision
+    assert case.store.threads.require(source.thread_id) == source
+
+
+# 函数用途: 记录正常提问和本轮首次冻结的真实访问数。
+@pytest.mark.parametrize('kind', ['user', 'group', 'main'])
+def test_healthy_question_and_preparation(tmp_path, kind):
+    case = _start(tmp_path, kind)
+    _old_threads(case)
+    thread, identity = _chat(case, kind)
+    request = {**identity, 'canonical_user_id': thread.canonical_user_id,
+               'owner_id': thread.owner_id, 'owner_home': thread.owner_home}
+    with sqlite_connection_scope(True), sqlite_wakeup():
+        case.store.threads.get_or_create(request)
+        with _looks() as question:
+            current = case.store.threads.get_or_create(request)
+        assert current.thread_id == thread.thread_id
+    assert question == Counter(sql=33, files=0)
+    if kind == 'main':
+        return
+    job = _monitor(case, current, identity)
+    due = job['next_run_at']
+    [queued] = case.repo.reserve_due_runs(now=due)
+    with sqlite_connection_scope(True), sqlite_wakeup():
+        with _looks() as preparation:
+            prepared = prepare_execution(case.agent.scheduler_service, queued, now=due)
+        assert prepared['origin_thread_id'] == current.thread_id
+    assert preparation == Counter(sql=15, files=34)
+
+
+# 函数用途: 在最后一行读完之后插入另一个窗口的绑定提交，旧扫描不能盖掉新表。
+def test_a_simultaneous_binding_write_wins(tmp_path, monkeypatch):
+    from agent_py_agent.agent.conversation import binding_recovery
+
+    case = _start(tmp_path, 'user')
+    source, identity = _chat(case, 'user')
+    _old_threads(case)
+    path = case.store.storage.bindings_path
+    mapping = json.loads(kept_files.read(path))
+    _damage(case, 'missing', source)
+    scan = binding_recovery._scan
+
+    # 函数用途: 读写交错只发生一次，写入仍走正常的个人库事务。
+    def interleave(threads, ref, owner_id):
+        scanned = scan(threads, ref, owner_id)
+        assert scanned[0] == mapping
+        kept_files.write(path, b'{}')
+        return scanned
+
+    monkeypatch.setattr(binding_recovery, '_scan', interleave)
+    assert case.store.threads.resolve(**identity) is None
+    assert kept_files.read(path) == b'{}'
