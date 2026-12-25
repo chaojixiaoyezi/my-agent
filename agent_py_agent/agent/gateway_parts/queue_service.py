@@ -31,6 +31,7 @@ from .inbox_fairness import release_gateway_inbox
 from .io import (
     GATEWAY_REQUEST_FINGERPRINT_SCHEMA,
     GatewayLockDeadlineExpired,
+    _mark_gateway_request_started,
     gateway_record_exists,
     gateway_request_fingerprint,
     gateway_response_path,
@@ -472,6 +473,7 @@ def claim_request(
                     claimed_payload = _gateway_claim_payload(paths, report.payload, processing_path)
                     claimed_bytes = serialize_private_json_no_newline(claimed_payload, sort_keys=True).encode("utf-8")
                     with kept_files.transaction(paths.root, scope="gateway", durable=True):
+                        _mark_gateway_request_started()  # 写进库就归本进程了，后面的收尾不能再按派发那一点时间等锁
                         kept_files.move(request_path, processing_path, data=claimed_bytes, durable=False)
                         inbox_released = release_gateway_inbox(paths, request_path.stem)
                     indexed = True

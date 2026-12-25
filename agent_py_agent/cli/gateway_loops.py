@@ -3683,10 +3683,13 @@ class _OwnerWakeHints:
             ):
                 # 已过期又没有新写入，交给原扫描兜底，避免通知自激。
                 return
-        self.index.note_deadline(
-            owner, "runtime_wake", due, revision=revision, timeout=budget, is_current=is_current,
-            clear_existing=not changed and due is None and previous is None,
-        )
+        try:
+            self.index.note_deadline(
+                owner, "runtime_wake", due, revision=revision, timeout=budget, is_current=is_current,
+                clear_existing=not changed and due is None and previous is None,
+            )
+        except BlockingIOError:  # keep: 网关库的写权正被别人拿着，budget 已经等满；提示留在队里接着登记，不丢给一分钟后的兜底扫描
+            return notice
         with self._due_work_lock:
             if self._closed_event.is_set() or self._runtime_notice_inflight != (owner, revision):
                 return

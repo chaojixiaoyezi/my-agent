@@ -961,6 +961,7 @@ class _GatewayRequestDeadline:
     started: bool = False
     response_committed: bool = False
     cleanup: bool = False
+    ended: bool = False
     effect_reference: GatewayHTTPEffectReference | None = None
     post_action_commit_deadline: float | None = None
     post_action_commit_seconds: float | None = None
@@ -971,9 +972,11 @@ _REQUEST_DEADLINE: ContextVar[_GatewayRequestDeadline | None] = ContextVar("gate
 _GATEWAY_LOCK_DEPTH: ContextVar[int] = ContextVar("gateway_lock_depth", default=0)
 
 
+# LLM: 抄走的上下文（续片、修补任务）以后可能又落在同一条线程上，线程号也会被后来的线程重用，所以还要看这一段结束了没有。
+# 函数用途: 本线程此刻正处在哪一段等待预算里；没有就是不限。
 def _gateway_request_deadline() -> _GatewayRequestDeadline | None:
     record = _REQUEST_DEADLINE.get()
-    if record is not None and record.owner_thread == threading.get_ident():
+    if record is not None and not record.ended and record.owner_thread == threading.get_ident():
         return record
     return None
 
@@ -993,6 +996,7 @@ def gateway_request_deadline_scope(seconds: float, *, http: bool = False, enqueu
         with bind_retry_remaining(gateway_request_remaining_seconds):
             yield record
     finally:
+        record.ended = True
         _REQUEST_DEADLINE.reset(token)
 
 

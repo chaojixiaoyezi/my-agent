@@ -8,11 +8,16 @@ import pytest
 
 from agent_py_agent.agent import owner_activity_index as activity
 from agent_py_agent.agent.common import settled_files
-from agent_py_agent.agent.gateway_parts import status_publication
+from agent_py_agent.agent.gateway_parts import queue_service, status_publication
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.status_publication import GatewayStatusPublisher
+from agent_py_agent.agent.io import sqlite_pool
+from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.cli import gateway_loops as loops
 from agent_py_agent.tests.test_quiet_owner_probe import _file_operations, _runtime_wake
 from agent_py_agent.tests.test_quiet_owner_probe import rig as rig
+from agent_py_agent.tests.test_s2w4_due_wakeup import context_for
 
 KEPT_VIEW = False  # 要看的正是库文件本身有没有被打开
 BASE = pytest.mark.parametrize("rig", ("main",), indirect=True)
@@ -111,3 +116,36 @@ def test_the_base_owner_is_left_alone_while_the_files_of_its_deadline_do_not_mov
     assert ask()
     rig.hints._armed[BASE_KEY, "maintenance"] = time.time() + rig.shift
     assert not ask()  # 到期了
+
+
+def test_a_busy_gateway_database_delays_a_wake_hint_and_never_drops_it(tmp_path, monkeypatch, caplog):
+    """别人正往网关的库里写，比提示肯等的时间长：提示晚一点登记，不丢给一分钟一次的兜底扫描。"""
+    context, _, _ = context_for(tmp_path, owner_maintenance_scan_interval_seconds=60)
+    gateway = gateway_paths_from_root(tmp_path / "owners/local/main/workspace/runtime/services/gateway")
+    queue_service.ensure_gateway_folders(gateway)
+    kept_files.enable_gateway_on_startup(gateway.root)
+    context.paths = gateway
+    owner, due = ("feishu", "user", "ou_wake_busy_fixture"), time.time() + 60
+    repo = RuntimeRepository(tmp_path / "owners/providers/feishu/users" / owner[2] / "runtime.db")
+    hints = loops._OwnerWakeHints(context)
+    asked, note = threading.Semaphore(0), hints.index.note_deadline
+
+    def ask(*args, **kwargs):
+        asked.release()
+        return note(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite_pool, "SQLITE_POOLED_CAPACITY_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(hints.index, "note_deadline", ask)
+    try:
+        with caplog.at_level("WARNING"):
+            with kept_files.transaction(gateway.root, scope="gateway", durable=False):
+                repo.upsert_wake(root_task_id="wake-busy-fixture", next_due_at=due)
+                hints.start()
+                assert asked.acquire(timeout=20) and asked.acquire(timeout=20)  # 第一次没等到，还在接着登记
+            until = time.monotonic() + 20
+            while (row := hints.index.row(owner)) is None or row.get("next_wake_at") != due:
+                assert time.monotonic() < until, "the hint was dropped"
+                time.sleep(0.02)
+        assert not [r for r in caplog.records if "RUNTIME_WAKE_NOTICE_REFRESH_FAILED" in r.getMessage()]
+    finally:
+        hints.close()
