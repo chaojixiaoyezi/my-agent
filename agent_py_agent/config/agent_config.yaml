@@ -835,7 +835,7 @@ feishu_app_secret: ""
 # im:message.urgent、im:message.urgent:sms、im:message.urgent:phone；要按姓名找人，再开 contact:contact.base:readonly、
 # contact:user.base:readonly、contact:department.base:readonly，并把通讯录权限范围设成全公司。可用范围设成要通知的人，并发布版本。
 # 短信和电话加急会用公司的加急额度。两项都填才启用；可以写成 `env:变量名` 或 `file:路径`。改完需要重启 Gateway。
-# 一步步的做法见 docs/guides/FEISHU_NOTIFY_GUIDE.md。
+# 重启后，用 my-agent adapter status 查看 notify bot 这一行的状态。
 # （安全边界：只能由用户在配置文件里改，模型不能改）
 feishu_notify_app_id: ""
 # 通知机器人的 App Secret，和上面的 App ID 成对，在它自己的「凭证与基础信息」里获取；不要填 agent 机器人的那一份。
