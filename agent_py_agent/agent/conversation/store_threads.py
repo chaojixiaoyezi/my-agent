@@ -544,6 +544,11 @@ def _read_thread_record_report(
     key = str(path)
     if kept_read_active(path):
         path_key = _thread_path_key(path)
+        # 回滚后同一版号会再用。事务内的读不能发布快照或丢弃回合中已有的展示。
+        owner = extract_user_owner_root(path.parts)
+        writing = owner is not None and kept_files.open_transaction(
+            kept_files.db_path_for_root(owner[0], "user")) is not None
+        use_cache = use_cache and not writing
         if use_cache:
             try:
                 st = kept_files.stat(path)
@@ -579,13 +584,15 @@ def _read_thread_record_report(
         except (OSError, sqlite3.Error) as exc:
             return None, _thread_storage_error(exc, actual_thread_id, key)
         if found is None:
-            _drop_thread_overlay(path)
+            if not writing:
+                _drop_thread_overlay(path)
             _drop_cached_thread(path)
             return None, None
         raw_bytes, found_st = found
         overlay = _THREAD_OVERLAYS.get(path_key)
         if overlay is not None and overlay.base_revision != found_st.revision:
-            _THREAD_OVERLAYS.pop(path_key, None)
+            if not writing:
+                _THREAD_OVERLAYS.pop(path_key, None)
             overlay = None
         if overlay is not None and overlay.thread_id == actual_thread_id:
             return (_clone_cached_thread(overlay.thread) if clone else overlay.thread), None
@@ -1770,13 +1777,15 @@ class ThreadStore:
                 with tx_outer:
                     found = kept_files.read_with_stat(path)
                     if found is None:
-                        _drop_thread_overlay(path)
+                        if not already_in_tx:
+                            _drop_thread_overlay(path)
                         _drop_cached_thread(path)
                         raise FileNotFoundError(path)
                     raw_bytes, st = found
                     overlay = _THREAD_OVERLAYS.get(path_key)
                     if overlay is not None and overlay.base_revision != st.revision:
-                        _THREAD_OVERLAYS.pop(path_key, None)
+                        if not already_in_tx:
+                            _THREAD_OVERLAYS.pop(path_key, None)
                         overlay = None
                     if overlay is not None:
                         base_payload = copy.deepcopy(overlay.payload)
@@ -1812,7 +1821,7 @@ class ThreadStore:
                     if step_noop and overlay is None:
                         return _clone_cached_thread(updated_thread)
                     total_publish = prior_publish or step_publish
-                    if in_lane and blocking and (
+                    if in_lane and blocking and not already_in_tx and (
                         (not publish_index and _is_display_only_thread_change(base_thread, updated_thread))
                         or replace(updated_thread, updated_at=base_thread.updated_at) == base_thread
                     ):
