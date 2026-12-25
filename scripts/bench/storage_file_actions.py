@@ -73,6 +73,7 @@ def _ask(base, kind, step, data):
         GatewayAskParams,
         _process_gateway_requests,
         gateway_paths,
+        read_json_file,
         submit_gateway_ask,
     )
     from agent_py_agent.agent.gateway_parts.request_worker import _resolve_request_agent
@@ -88,7 +89,8 @@ def _ask(base, kind, step, data):
         "-new" if step == "new_thread" else "-original")
     params = GatewayAskParams(prompt="Reply with ready.", save=True, chat_session_id=session, **identity)
     request_id, request, response = submit_gateway_ask(paths, params=params)
-    payload = json.loads(request.read_text())
+    # 请求和答复现在是 gateway_state.sqlite3 里的行，按网关自己的读口读
+    payload = read_json_file(request)
     if payload["id"] != request_id:
         raise ValueError("本次合成请求不一致")
     agent = _resolve_request_agent(base, payload)
@@ -102,7 +104,7 @@ def _ask(base, kind, step, data):
         raise ValueError("只接受本地 Echo")
     if _process_gateway_requests(base, paths) != 1:
         raise RuntimeError("文件队列未精确处理一条")
-    row = json.loads(response.read_text())
+    row = read_json_file(response)
     if (row.get("ok") is not True or row.get("status") not in {"done", "completed"}
             or "这是 echo 后端的本地响应。" not in str(row.get("response"))):
         raise RuntimeError("没有完成 Echo 回合")
