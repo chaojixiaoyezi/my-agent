@@ -782,15 +782,14 @@ def raise_projection_damage(path, info, error, conn=None):
     raise DamagedProjection(path, info, error) from error
 
 
-# 函数用途: 清退同一路径的读写租期和池中空闲连接，不碰仍在使用的事务。
-def _retire_damaged_projection(path):
+# 函数用途: 排队前先清掉本线程同一代的闲置读写连接，免得前面的人无法排空。
+def _retire_damaged_projection(path, identity):
     scope = current_connection_scope()
     if scope is not None and _scope_owned(scope):
         for key, entry in tuple(scope.entries.items()):
-            if key[2] == path and not entry.in_use:
+            if key[2] == path and not entry.in_use and entry.file_identity[-2:] == identity:
                 suppress_close_checkpoint(entry.conn)
                 _discard_entry(scope, key)
-    sqlite_pool.invalidate(path)
 
 
 def rebuild_damaged_projection(path: Path, error: BaseException, rebuild_projection, *, keep_empty_source=False,
@@ -801,7 +800,7 @@ def rebuild_damaged_projection(path: Path, error: BaseException, rebuild_project
     if expected_identity is None:
         request_runtime_db_recovery(path, reason="sqlite_structural_error")
     if expected_identity is not None:
-        _retire_damaged_projection(path)
+        _retire_damaged_projection(path, expected_identity)
         report = recover_sqlite_database(path, automatic=True, rebuild_projection=rebuild_projection,
                                          expected_identity=expected_identity, initialize_projection=initialize_projection)
     elif keep_empty_source:

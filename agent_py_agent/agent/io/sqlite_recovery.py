@@ -20,6 +20,7 @@ from ..runtime_db.recovery_guard import (
     runtime_db_corruption_recovery_pending,
     runtime_db_generation_guard,
     runtime_db_recovery_pending,
+    suppress_close_checkpoint,
 )
 from ..runtime_db.schema import runtime_db_identity
 from .sqlite_probe import (
@@ -167,6 +168,7 @@ def recover_sqlite_database(path: Path, *, automatic: bool = False, rebuild_proj
             marker = json_io.locked_json_path(salvage._marker_lock(db), blocking=expected_identity is not None)
             if expected_identity is not None:
                 from .readonly_sqlite import _regular_identity, _verify_sidefiles
+                from .sqlite_pool import invalidate
 
                 # 只在报错后沿原恢复日志排队。代次门仍不等读者，迟到的报错也不能给新库签发意图。
                 locks.enter_context(marker)
@@ -174,6 +176,8 @@ def recover_sqlite_database(path: Path, *, automatic: bool = False, rebuild_proj
                     raise salvage._RecoveryStopped({'status': 'superseded'})
                 _verify_sidefiles(db)
                 request_runtime_db_recovery(db, reason="sqlite_structural_error")
+                # 最后一条闲置连接关闭时也不能把日志合进待保全的原件。
+                invalidate(db, before_close=suppress_close_checkpoint)
             locks.enter_context(runtime_db_generation_guard(
                 db, exclusive=True, create_intent=not automatic, consume_intent=automatic,
             ))

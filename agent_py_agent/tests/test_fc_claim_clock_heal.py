@@ -387,7 +387,8 @@ def test_supervision_uses_ledger_when_check_page_is_bad(monitor, caplog):
 
 # 函数用途: 已有未合并日志又坏了主库的索引，关连接不得先把日志写回坏件。
 @pytest.mark.parametrize("kind", ["clock", "control"])
-def test_preserves_uncheckpointed_wal_and_shm(tmp_path, kind, discovery, caplog):
+@pytest.mark.parametrize("held", [False, True])
+def test_preserves_uncheckpointed_wal_and_shm(tmp_path, kind, discovery, caplog, held):
     path = _seed(tmp_path, kind)
     index = "claim_clock_renewed" if kind == "clock" else "sqlite_autoindex_control_1"
     with closing(sqlite_pool.open_budgeted_sqlite(path, isolation_level=None)) as db:
@@ -405,6 +406,13 @@ def test_preserves_uncheckpointed_wal_and_shm(tmp_path, kind, discovery, caplog)
     original = bytearray(path.read_bytes())
     original[(page - 1) * size:page * size] = bytes(size)
     path.write_bytes(original)
+    if held:
+        info = path.stat()
+        with sqlite_pool.checkout_budgeted_writer(
+            path, (info.st_dev, info.st_ino), open_connection=lambda: sqlite_pool.open_budgeted_sqlite(path),
+        ) as writer:
+            assert writer.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        assert not sqlite_pool.physical_sqlite_close_confirmed(writer)
     if kind == "clock":
         runs = {"runs": {"current": {"status": "running"}}}
         assert SchedulerClaimClock(path).apply_renewals(runs) is runs

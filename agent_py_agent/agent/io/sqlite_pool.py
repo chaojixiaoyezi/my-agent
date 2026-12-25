@@ -406,7 +406,7 @@ class _Registry:
             return True
         return False
 
-    def invalidate(self, state: _PathState) -> int:
+    def invalidate(self, state: _PathState, *, before_close: Callable[[sqlite3.Connection], None] | None = None) -> int:
         with state.lock:
             state.generation += 1
             generation = state.generation
@@ -414,7 +414,12 @@ class _Registry:
             entries = tuple(self.entries.get(state.path, ()))
         for entry in entries:
             with entry.lock:
-                if entry.closed or entry.leased or entry.generation >= generation:
+                if entry.closed or entry.generation >= generation:
+                    continue
+                # 损坏退役时以保留日志的关闭方式为准，借出中的连接也在归还时执行。
+                if before_close is not None:
+                    entry.prepare_close = before_close
+                if entry.leased:
                     continue
                 entry.closed = True
             self.close(entry)
@@ -465,13 +470,13 @@ def _absolute(path: Path) -> Path:
     return Path(os.path.abspath(path))
 
 
-def invalidate(path: Path) -> None:
+def invalidate(path: Path, *, before_close: Callable[[sqlite3.Connection], None] | None = None) -> None:
     """使该库的连接换代。仍在租期内的连接由归还者关闭。"""
     registry = _REGISTRY
     with registry.lock:
         state = registry.paths.get(_absolute(path))
     if state is not None:
-        registry.invalidate(state)
+        registry.invalidate(state, before_close=before_close)
 
 
 # LLM: 由 Gateway 退役段定期调用；S3-11a 起也清理跨线程停放栈（到期的、库已有恢复意图的）。只关闲置项，不碰借出中的连接。
