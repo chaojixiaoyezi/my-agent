@@ -2169,7 +2169,7 @@ class SessionListIndex:
         if self._rt_active():
             t = self._rt_info
             assert t is not None
-            with kept_files._borrow_read_connection(t.owner_root, "user") as ro_conn:
+            with kept_files._borrow_read_connection(t.owner_root, "user") as ro_conn, one_read_snapshot(ro_conn):
                 source = self._rt_kept_dir_stamp(ro_conn)
                 current = self._rt_meta(ro_conn, "task_change_epoch")
                 task_source = self._rt_meta(ro_conn, "task_change_source")

@@ -102,6 +102,23 @@ def test_page_cursor_revision_matches_page_entries(db, tmp_path, monkeypatch, ba
     assert (page["items"][0]["id"], revision) in {("b", "1"), ("c", "2")}
 
 
+def test_changes_head_and_rows_see_same_publication(db, tmp_path, monkeypatch):
+    reader, writer = db
+    index = install_index(SessionListIndex(tmp_path, kind="session_task", reader=None),
+                          "sessiontasklist", tmp_path, writer, monkeypatch)
+    with writer:
+        writer.executemany("INSERT INTO conv_list_meta VALUES ('sessiontasklist','conv',?,?)",
+                           [("task_change_position", "1"), ("task_change_epoch", "epoch"),
+                            ("task_change_source", "keptdir:1:0:0:0")])
+        writer.execute("INSERT INTO sessiontasklist_changes VALUES ('conv','task',1)")
+
+    def publish(conn):
+        conn.execute("UPDATE sessiontasklist_changes SET position=2 WHERE path='task'")
+        conn.execute("UPDATE conv_list_meta SET value='2' WHERE key='task_change_position'")
+
+    interleave(reader, writer, "FROM sessiontasklist_changes", publish)
+    epoch, head, rows = index.task_change_page("epoch", 0, limit=5)
+    assert (epoch, rows) == ("epoch", [(head, "task")])
 
 
 
