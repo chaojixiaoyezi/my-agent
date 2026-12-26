@@ -69,7 +69,9 @@ class _CloseoutFacts:
     # 函数用途: 同一执行尝试在这一步首次核验工具时才取快照，不改变共享注册表和现场权限门。
     @property
     def tools(self):
+        # absent: 无工具的宿主也会收口，原续跑计数和操作核验都允许注册表缺席。
         registry = getattr(self.agent, "tools", None)
+        # absent: 无快照能力时交回原注册表，让两位消费者沿用各自的未核实判定。
         if not self.ctx.attempt_id or not hasattr(registry, "runtime_snapshot"):
             return registry
         key = ("closeout tools", id(registry), self.ctx.run_id, self.ctx.task_id, self.ctx.attempt_id)

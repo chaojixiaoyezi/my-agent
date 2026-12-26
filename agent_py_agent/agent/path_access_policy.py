@@ -1103,6 +1103,7 @@ def host_exclusive_paths(home_paths: object, config: object | None) -> tuple[Pat
 def custom_hidden_paths(config: object | None) -> list[Path]:
     """配置里点名要藏起来的路径，已换成真实路径。"""
     memo: dict[str, Path] = {}
+    # absent: 配置可缺席，未显式声明额外隐藏根时只应用宿主固有边界。
     return [_host_source_path(value, memo) for value in getattr(config, 'host_exclusive_path_roots', ()) or ()]
 
 
@@ -1120,6 +1121,7 @@ def _host_source_path(value: str | Path, memo: dict[str, Path]) -> Path:
 def configured_host_source_paths(config: object | None) -> tuple[Path, ...]:
     """同一来源解析叶；在 SecretRef 解析前冻结文件名，上界随 config replace 保留，不含凭据值。"""
     memo: dict[str, Path] = {}
+    # absent: 配置没有额外隐藏根时，配置文件和配置字段中的来源仍独立核对。
     for value in getattr(config, 'host_exclusive_path_roots', ()) or ():
         _host_source_path(value, memo)
     config_path = getattr(config, 'config_path', '')
