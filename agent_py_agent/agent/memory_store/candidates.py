@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import pickle
 import re
@@ -17,7 +18,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from functools import partial
@@ -52,7 +53,7 @@ from .candidate_ledger import (
     CandidateRows,
     IndexedBindings,
     ObservationPositions,
-    candidate_node_children,
+    PlannedIndex,
     candidate_node_name,
     candidate_record_path,
     candidate_records_directory,
@@ -110,7 +111,11 @@ from .candidate_source_coverage import (
 )
 from .candidate_target_binding import TargetEvidenceVersionBindings, binding_history
 from .operations import memory_content_hash, normalized_memory_content
-from .retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES, RetentionScanBudget
+from .retention_scan_budget import (
+    RETENTION_SCAN_SLICE_BYTES,
+    RETENTION_SCAN_SLICE_ENTRIES,
+    RetentionScanBudget,
+)
 from .scope_contract import canonical_scope_key
 
 # 保留清理只认合法的未晋升状态；扫描、执行与仓库删除共用同一集合，promoted 永不参与。
@@ -455,6 +460,7 @@ class CandidateService:
         # 目录缺失时逐级按 0700 新建（pbfix 2026-10-04：统一走 nofollow_fs.ensure_private_dir；已存在的目录一律不动）。
         ensure_private_dir(self.path.parent)
         self.quota_enforcer = quota_enforcer
+        self.terminal_compaction_pending = False
 
     # LLM: 重放同一 observation key 只更新时间和 refs，不增加 occurrence_count。
     # 函数用途: 新建或合并一次候选观察，并自动进入 pending/blocked 初审状态。
@@ -1182,7 +1188,9 @@ class CandidateService:
     def _load_unlocked(self, *, checkpoint=None) -> list[MemoryCandidate]:
         manifest = read_manifest(self.path)
         if manifest is not None:
-            return CandidateRows(self.path, manifest)
+            rows = CandidateRows(self.path, manifest)
+            rows.index = _CandidatePlanNodes(self.path)
+            return rows
         probe = _candidate_load_probe(self.path)
         cached = _cached_candidate_rows(self.path, probe, evict_on_miss=True)
         if cached is not None:
@@ -2196,9 +2204,245 @@ def _hydrate_observation_targets(path: Path, rows: list[MemoryCandidate], observ
             for row in rows]
 
 
+# 冷归档只接收这三种仍保留热详情的终态。排序键沿用账本的 UTC 时间与候选编号。
+_HOT_TERMINAL_STATUSES = frozenset({"promoted", "superseded", "rejected"})
+
+
+# 函数用途: 计算热终态排序键；已归档或已抹除的行不占容量。
+def _hot_terminal_key(row):
+    if row is None or row.status not in _HOT_TERMINAL_STATUSES or row.cold_detail_ref or row.content_redacted_at:
+        return None
+    return normalize_iso_time(row.updated_at, allow_empty=False), row.candidate_id
+
+
+# 函数用途: 中和锚点封印和归档页引用后计算规范根，旧版即使签过锚点也不能沿用旧的归档证明。
+def _terminal_digest(index, root):
+    unsigned = index.put(root, "anchor/seal", None)
+    return index.put(unsigned, "pageroot/terminal", None)["ref"]["sha256"]
+
+
+# 函数用途: 按旧到新走已有的排序树，只访问到第一条未到期行。
+def _terminal_keys(index, ref):
+    from .candidate_page_index import _node
+
+    if ref is not None:
+        leaf, values = _node(index, ref)
+        if leaf:
+            yield from values
+        else:
+            for child in values:
+                yield from _terminal_keys(index, child)
+
+
+class _CandidatePlanNodes(PlannedIndex):
+    # 函数用途: 每片只在原锁内共用已核实的节点，不跨事务保留旧头或正文。
+    def __init__(self, path):
+        super().__init__(path)
+        self.remaining = RETENTION_SCAN_SLICE_BYTES
+        self.nodes = {}
+
+    # 函数用途: 读写多个键会经过同一上层节点。排序页会就地调整子项，所以交给写者独立副本。
+    def _load(self, reference):
+        seal = reference["ref"]
+        name = seal["ref"]
+        saved = self.nodes.get(name)
+        if saved is not None and saved[0] == seal:
+            return json.loads(saved[1])
+        node = super()._load(reference)
+        if name not in self.staged and seal["byte_length"] <= self.remaining:
+            # 只暂存有界的编码字节，避免常驻多份展开的子树字典。
+            raw = json.dumps(node, ensure_ascii=False, separators=(",", ":")).encode()
+            if len(raw) <= self.remaining:
+                self.remaining -= len(raw)
+                self.nodes[name] = seal, raw
+        return node
+
+
+class _TerminalPageDamaged(ValueError):
+    """仅指可由正文重建的冷归档排序页，不含候选权威索引。"""
+
+
+@dataclass
+class _TerminalIndex:
+    # 旧账本只剩 [start, stop) 未查；已覆盖位置的修改和后续追加随原事务维护。
+    rows: CandidateRows
+    start: int
+    stop: int
+    hot: dict | None = None
+    damaged: dict | None = None
+    before_damage: tuple[str, str] | None = None
+
+    # 函数用途: 排序页复用账本事务的淘汰记录。
+    @property
+    def obsolete(self):
+        return self.rows.index.obsolete
+
+    # 函数用途: 只隔离排序页的确定性损坏，锁、路径、停机和底层读写故障仍须上抛。
+    def _load(self, reference):
+        from ..common.nofollow_fs import ManagedFileReadLimitExceeded
+
+        try:
+            return self.rows.index._load(reference)
+        except (OSError, ManagedFileReadLimitExceeded) as exc:
+            match exc:
+                case OSError(reason="immutable_index_corrupt") | ManagedFileReadLimitExceeded():
+                    raise _TerminalPageDamaged(f"{reference['ref']['ref']} {exc}") from exc
+                case _:
+                    raise
+
+    # 函数用途: 页内带上写入前的根摘要，使重建的页避开损坏的同名旧文件，绝不覆盖原件。
+    def _save(self, node):
+        root = self.rows.root
+        node["entries"]["terminal/source"] = root["ref"]["sha256"] if root is not None else None
+        return self.rows.index._save(node)
+
+    # 函数用途: 首次出现热终态或坏页换代时，先收下本笔已知行，旧位置仍按原片长续办。
+    @classmethod
+    def from_changes(cls, rows):
+        from .candidate_page_index import _pack
+
+        terminal = cls(rows, 0, rows.manifest["count"])
+        keys = sorted(key for _, row, _ in rows.changed() if (key := _hot_terminal_key(row)) is not None)
+        terminal.hot = _pack(terminal, keys)
+        return terminal
+
+    # 函数用途: 只承认与当前不可变根同代的进度和排序页。
+    @classmethod
+    def load(cls, rows):
+        from .candidate_page_index import _validated_key
+
+        index, root = rows.index, rows.root
+        ref = index.get(root, "pageroot/terminal")
+        if ref is None:
+            return None
+        try:
+            values = cls(rows, 0, len(rows))._load(ref)["entries"]
+        # keep: 派生页损坏时保留权威正文并从未覆盖状态分片重建
+        except _TerminalPageDamaged as exc:
+            logging.getLogger(__name__).warning("CANDIDATE_TERMINAL_REBUILD path=%s node=%s", rows.path, exc)
+            return None
+        if values["terminal/seal"] != _terminal_digest(index, root):
+            return None
+        start, stop, before = values["terminal/window"]
+        if type(start) is not int or type(stop) is not int or not 0 <= start <= stop <= len(rows):
+            raise ValueError("候选冷归档索引续点损坏")
+        return cls(rows, start, stop, values["pageroot/terminal-hot"], values["pageroot/terminal-damaged"],
+                   _validated_key(before) if before is not None else None)
+
+    # 函数用途: 变更行立即入树，旧账本尚未查到的位置以后按同一键幂等更新。
+    def update(self):
+        from .candidate_page_index import _change
+
+        rows = self.rows
+        for position, row, old in rows.changed():
+            before, after = _hot_terminal_key(old), _hot_terminal_key(row)
+            repairing = self.damaged is not None
+            if repairing:
+                self.damaged = _change(self, self.damaged, (str(position), ""), remove=True)
+                self.damaged = _change(self, self.damaged, ("", row.candidate_id), remove=True)
+            if before != after and before is not None:
+                self.hot = _change(self, self.hot, before, remove=True)
+            if after is not None and (before != after or repairing or self.start <= position < self.stop):
+                self.hot = _change(self, self.hot, after)
+
+    # 函数用途: 新旧索引与清单共用原子发表，排序页复用原有的可达性回收规则。
+    def seal(self, root):
+        from .candidate_anchor_index import seal_root
+
+        index = self.rows.index
+        # 同一页内保存证明和两个子根，日常只需替换一条主索引路径。
+        page = self._save({"entries": {
+            "pageroot/terminal-hot": self.hot,
+            "pageroot/terminal-damaged": self.damaged,
+            "terminal/window": [self.start, self.stop, self.before_damage],
+            "terminal/seal": _terminal_digest(index, root),
+        }})
+        return seal_root(index, index.put(root, "pageroot/terminal", page))
+
+    # 函数用途: 旧账本每次核一片，失效的单条保留位置，健康行可以照常前进。
+    def advance(self, checkpoint):
+        from ..conversation.background_shutdown import BackgroundAdmissionClosed
+        from .candidate_page_index import _change, _descending, _pack
+
+        rows = self.rows
+        if self.start < self.stop:
+            end = min(self.stop, self.start + RETENTION_SCAN_SLICE_ENTRIES)
+            work = ((str(position), "") for position in range(self.start, end))
+        else:
+            end = self.start
+            # 坏记录超过一片时继续向后核对，不能让排在前面的坏行永久遮住已修好的后续记录。
+            page = list(islice(_descending(self, self.damaged, self.before_damage), RETENTION_SCAN_SLICE_ENTRIES + 1))
+            work = page[:RETENTION_SCAN_SLICE_ENTRIES]
+            self.before_damage = work[-1] if len(page) > len(work) else None
+        failure, additions = None, []
+        for slot, identifier in work:
+            checkpoint()
+            try:
+                position = rows.index_for(identifier) if identifier else int(slot)
+                row = rows[position]
+            except BackgroundAdmissionClosed:
+                raise
+            except (OSError, ValueError, TypeError, KeyError, CandidateStoreCorruptError) as exc:
+                failure = exc
+                logging.getLogger(__name__).warning("CANDIDATE_TERMINAL_UNREADABLE path=%s position=%s id=%s error=%s",
+                                                    rows.path, slot, identifier, type(exc).__name__)
+                self.damaged = _change(self, self.damaged, (slot, identifier))
+                continue
+            checkpoint()
+            if self.start == self.stop:
+                self.damaged = _change(self, self.damaged, (slot, identifier), remove=True)
+            key = _hot_terminal_key(row)
+            if key is not None:
+                additions.append(key)
+        if self.hot is None:
+            self.hot = _pack(self, sorted(additions))
+        else:
+            for key in additions:
+                self.hot = _change(self, self.hot, key)
+        self.start = end
+        return failure
+
+    # 函数用途: 未覆盖行不计入已证实的容量下限。冷热切换前再按编号读权威正文复核。
+    def select(self, now, cutoff, maximum, checkpoint):
+        from ..conversation.background_shutdown import BackgroundAdmissionClosed
+        from .candidate_page_index import _change, _lower, _size
+
+        if self.hot is None:
+            return [], False
+        rows = self.rows
+        selected = []
+        overflow = _size(self.hot) - maximum
+        cooled = now - timedelta(days=1)
+        # 已封印的下界足以排除整棵树；空闲时无需读取排序页。
+        if datetime.fromisoformat(_lower(self.hot)[0]) >= (cooled if overflow > 0 else min(cooled, cutoff)):
+            return [], False
+        for rank, key in enumerate(_terminal_keys(self, self.hot)):
+            checkpoint()
+            updated = datetime.fromisoformat(key[0])
+            if updated >= cooled or (updated >= cutoff and rank >= overflow):
+                break
+            if rank == RETENTION_SCAN_SLICE_ENTRIES:
+                return selected, True
+            try:
+                position = rows.index_for(key[1])
+                row = rows[position]
+            except BackgroundAdmissionClosed:
+                raise
+            except (OSError, ValueError, TypeError, KeyError, CandidateStoreCorruptError) as exc:
+                logging.getLogger(__name__).warning("CANDIDATE_TERMINAL_UNREADABLE path=%s id=%s error=%s",
+                                                    rows.path, key[1], type(exc).__name__)
+                self.hot = _change(self, self.hot, key, remove=True)
+                self.damaged = _change(self, self.damaged, ("", key[1]))
+                continue
+            if _hot_terminal_key(row) != key:
+                raise ValueError("候选冷归档索引和正文不一致")
+            selected.append(position)
+        return selected, False
+
+
 # LLM: 按最后变更时间冷却；只归档现有schema允许cold_detail_ref的三类终态，withdrawn/expired保原热行；负阈值拒绝。
 # 函数用途: 在调用方允许的终态中，选择超过年龄或容量阈值且至少冷却一天的热行。
-def _terminal_compaction_indices(rows, now, cutoff, maximum, *, checkpoint=None, statuses=frozenset({"promoted", "superseded", "rejected"})):
+def _terminal_compaction_indices(rows, now, cutoff, maximum, *, checkpoint=None, statuses=_HOT_TERMINAL_STATUSES):
     if type(maximum) is not int or maximum < 0:
         raise ValueError("max_hot_terminal must be a nonnegative integer")
     eligible = []
@@ -2219,7 +2463,8 @@ def _terminal_compaction_indices(rows, now, cutoff, maximum, *, checkpoint=None,
 # LLM: 每月保持全版本详情且按ID/hash幂等，归档先于热替换；冻结绑定后清引用，保持去重与schema不变量。
 # 函数用途: 生成私有月归档文本和合法热stub，尚不执行任何写入。
 def _prepare_cold_compaction(path, rows, indices, *, checkpoint=None):
-    result, months = list(rows), {}
+    # 分片账本只替换选中的行，禁止为归档一条而读回所有正文和重建整棵树。
+    result, months = rows if isinstance(rows, CandidateRows) else list(rows), {}
     for index in indices:
         if checkpoint is not None:
             checkpoint()
@@ -2335,10 +2580,15 @@ def _compact_terminal_candidates(service, before, maximum, now):
     from ..conversation.background_shutdown import check_maintenance_admission
 
     check_maintenance_admission()
+    if type(maximum) is not int or maximum < 0:
+        raise ValueError("max_hot_terminal must be a nonnegative integer")
     current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     cutoff = (before or current - timedelta(days=30)).astimezone(timezone.utc)
     with _quota_admission(service.quota_enforcer) as admission, service._locked_candidates():
+        service.terminal_compaction_pending = False
         rows = service._load_unlocked(checkpoint=check_maintenance_admission)
+        if isinstance(rows, CandidateRows):
+            return _compact_indexed_terminals(service, rows, current, cutoff, maximum, admission)
         selected = _terminal_compaction_indices(rows, current, cutoff, maximum, checkpoint=check_maintenance_admission)
         check_maintenance_admission()
         if not selected:
@@ -2347,6 +2597,33 @@ def _compact_terminal_candidates(service, before, maximum, now):
         check_maintenance_admission()
         _write_candidates_unlocked(service.path, rows, admission=admission, cold_changes=archives)
         return len(selected)
+
+
+# 函数用途: 先续查尚未覆盖的旧位置，再只归档排序树中到期的热详情。无变化不发表新头。
+def _compact_indexed_terminals(service, rows, now, cutoff, maximum, admission):
+    from ..conversation.background_shutdown import check_maintenance_admission
+
+    if not rows:
+        return 0
+    original = _TerminalIndex.load(rows)
+    terminal = replace(original) if original is not None else _TerminalIndex(rows, 0, len(rows))
+    try:
+        failure = terminal.advance(check_maintenance_admission)
+        selected, pending = terminal.select(now, cutoff, maximum, check_maintenance_admission)
+    except _TerminalPageDamaged as exc:
+        logging.getLogger(__name__).warning("CANDIDATE_TERMINAL_REBUILD path=%s node=%s", rows.path, exc)
+        terminal, selected, failure, pending = _TerminalIndex(rows, 0, len(rows)), [], None, True
+    check_maintenance_admission()
+    if not selected and failure is not None and (terminal == original or original is None and terminal.start == terminal.stop):
+        # 无可提交的健康工作时保留原账本，不能把不完整的核验记成归档完成。
+        raise failure
+    if selected or terminal != original:
+        rows, archives = _prepare_cold_compaction(service.path, rows, selected, checkpoint=check_maintenance_admission)
+        check_maintenance_admission()
+        _write_incremental_candidates(service.path, rows, admission=admission, cold_changes=archives,
+                                      cold_redaction=None, terminal=terminal)
+    service.terminal_compaction_pending = terminal.start < terminal.stop or pending
+    return len(selected)
 
 
 # LLM: 原quota/锁内提交精确删除与冷清理；统一使用传入now，只顺手冷归档未晋升终态，promoted不变。
@@ -2372,14 +2649,13 @@ def _candidate_snapshot_matches(path: Path, current: MemoryCandidate, expected: 
     return bool(current.cold_detail_ref and _hydrate_candidate(path, current) == expected)
 
 
-def _candidate_node_family(index, root):
-    """显式全表维护回收旧根家族；常规单条提交不调用此遍历。"""
+# 函数用途: 全表维护只需列出主索引中的旧正文。排序页和其他索引由可达性清扫回收。
+def _candidate_body_family(index, root):
     pending = [root] if root is not None else []
     while pending:
         reference = pending.pop()
-        yield reference['ref']['ref']
         node = index._load(reference)
-        pending.extend(candidate_node_children(node))
+        pending.extend(node.get('children', {}).values())
         if 'entries' in node:
             for key, value in node['entries'].items():
                 if key.startswith('row/') and value:
@@ -2455,8 +2731,28 @@ def _finish_candidate_cleanup(path, manifest, *, admissions=(), commit=None):
             commit(operation)
 
 
+# 函数用途: 单笔修改与跨文件事务都在同一份候选根上维护热终态页。
+def _plan_with_terminals(rows, terminal=None):
+    if terminal is None:
+        terminal = _TerminalIndex.load(rows)
+    root, writes, cleanup = rows.plan()
+    if terminal is None:
+        terminal = _TerminalIndex.from_changes(rows)
+        if terminal.hot is None:
+            return root, writes, cleanup
+    elif rows.root is not None:
+        try:
+            terminal.update()
+        except _TerminalPageDamaged as exc:
+            logging.getLogger(__name__).warning("CANDIDATE_TERMINAL_REBUILD path=%s node=%s", rows.path, exc)
+            terminal = _TerminalIndex.from_changes(rows)
+    root = terminal.seal(root)
+    writes, cleanup = rows.index.finish(root)
+    return root, writes, cleanup
+
+
 def _write_incremental_candidates(
-    path, candidates, *, admission, cold_changes, cold_redaction, projection_only=False, commit=None,
+    path, candidates, *, admission, cold_changes, cold_redaction, projection_only=False, commit=None, terminal=None,
 ):
     from ..common.nofollow_fs import write_bytes_atomic_beneath
     from ..conversation.store_io import _touch_node
@@ -2468,7 +2764,11 @@ def _write_incremental_candidates(
                 or cold_changes or cold_redaction or not hasattr(candidates, "page_build_end")):
             raise ValueError("candidate projection publication accepts only an unchanged indexed source")
         rows, archives = candidates, {}
+        terminal = _TerminalIndex.load(rows)
         root, writes = rows.plan_page_backfill()
+        if terminal is not None:
+            root = terminal.seal(root)
+            writes, _ = rows.index.finish(root)
         # 既有清理义务原样转交：排序索引维护不得清理或碰触历史正文。
         # 本次替换的纯索引路径交给本来的有界可达性回收。
         cleanup = previous["cleanup"]
@@ -2490,11 +2790,15 @@ def _write_incremental_candidates(
         archives = dict(cold_changes or {})
         archives.update(_cold_redaction_plan(path, options, archives))
         if isinstance(candidates, CandidateRows) and not rows.changed() and not archives and not hasattr(rows, "anchor_build_end") and not hasattr(rows, "page_build_end"):
-            return
-        root, writes, cleanup = rows.plan()
+            if terminal is None:
+                return
+        if not isinstance(candidates, CandidateRows) and previous is not None:
+            # 保留清理已掌握重排后的全部行，不把它们留给下一轮逐片查第二遍。
+            terminal = _TerminalIndex.from_changes(rows)
+        root, writes, cleanup = _plan_with_terminals(rows, terminal)
         if not isinstance(candidates, CandidateRows) and previous is not None:
             old = CandidateRows(path, previous)
-            family = set(_candidate_node_family(old.index, previous['root']))
+            family = set(_candidate_body_family(old.index, previous['root']))
             cleanup = sorted(family - set(writes))
         cleanup = seal_cleanup(writes, cleanup)
     text = manifest_text(root, len(rows), cleanup)
@@ -2561,10 +2865,10 @@ def candidate_incremental_plan(path, records):
         rows = CandidateRows(path, {'root': None, 'count': 0})
         for record in records:
             rows.append(record)
-    root, writes, cleanup = rows.plan()
+    root, writes, cleanup = _plan_with_terminals(rows)
     if not isinstance(records, CandidateRows) and (previous := read_manifest(path)) is not None:
         old = CandidateRows(path, previous)
-        cleanup = sorted(set(_candidate_node_family(old.index, previous['root'])) - set(writes))
+        cleanup = sorted(set(_candidate_body_family(old.index, previous['root'])) - set(writes))
     cleanup = seal_cleanup(writes, cleanup)
     directory = candidate_records_directory(path)
     changes = {candidate_record_path(directory, name): raw.decode() for name, raw in writes.items()}
