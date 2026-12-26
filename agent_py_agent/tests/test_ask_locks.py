@@ -241,6 +241,7 @@ def test_new_and_damaged_records(person):
         reopened.threads.write(row)
         assert reopened.threads.require(path.stem).title == "起点"
 
+
 # 函数用途: 借用刚查过的版本不再查第二次，另一连接提交后仍能看到新引导。
 def test_observation_version(person):
     from agent_py_agent.agent.conversation import observation_index as obs
@@ -356,6 +357,7 @@ def test_unmarked_observations(person):
         assert not physical.in_transaction
         assert count == 1
 
+
 # 函数用途: 同一临界区的去向核对只批查一次，新的一次加锁、正文和复核从库中重读。
 def test_locked_locations(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
@@ -408,7 +410,10 @@ def test_question(tmp_path, monkeypatch, channel):
     from agent_py_agent.agent.gateway_parts import io, request_worker
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths
     from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
-    from agent_py_agent.agent.gateway_parts.request_client import GatewayAskParams, submit_gateway_ask
+    from agent_py_agent.agent.gateway_parts.request_client import (
+        GatewayAskParams,
+        submit_gateway_ask,
+    )
     from agent_py_agent.agent.runtime_db import schema
     from agent_py_agent.agent.settings import AgentConfig
     from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
@@ -486,6 +491,7 @@ def test_question(tmp_path, monkeypatch, channel):
     # 起点每次至少 354 笔，这两个库的借用读应减半。全线程系统锁另由整机测量。
     assert max(counts) <= 175
 
+
 # 函数用途: 用原版 1208 进程在同一个合成用户目录改写会话，重新接管后不沿用回退前的版本。
 def test_reopen_after_1208_write(person):
     from queue import SimpleQueue
@@ -523,6 +529,7 @@ assert old.threads.require(current.thread_id).title == "旧版写入"
     kept_files._OLDER_REMOVER.later(lambda: finished.put(True))
     assert finished.get()
     assert not path.exists()
+
 
 # 函数用途: 同一步访问两个用户的同名会话和两个网关的同名请求，版本和正文都按根目录隔离。
 def test_same_key_different_roots(person, tmp_path):
