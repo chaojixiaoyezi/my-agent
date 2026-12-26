@@ -4315,7 +4315,10 @@ class WakeReconcileQueue:
 
 
 class _UnfinishedTaskSourceChanged(OSError):
-    pass
+    # 函数用途: 已读的旧代正文不能用于唤醒，仍按实耗扣减分片。
+    def __init__(self, path, bytes_read):
+        super().__init__(f"唤醒记录读取时换代 {path}")
+        self.bytes_read = bytes_read
 
 
 def unfinished_task_ids_slice(
@@ -4462,6 +4465,7 @@ def _unfinished_task_scan_steps(cursor, queue):
             if path is None:
                 continue
             task_id = path.stem
+            link = None
             try:
                 link_generation, link = yield from _unfinished_task_read(home, path, "link", task_id)
                 if link is None or link["status"].strip().lower() != THREAD_TASK_LINK_ACTIVE_STATUS:
@@ -4484,7 +4488,8 @@ def _unfinished_task_scan_steps(cursor, queue):
                 leaf_coverage.changed()
                 deferred.add(task_id)
             except (OSError, ValueError, OverflowError, RecursionError, sqlite3.Error) as exc:
-                if task_id in candidates or task_id in closeout_ids or task_id in matches:
+                # 首次看到的活动关联可能还没有主执行。账本读错也要随本页留下复核位置。
+                if link is not None or task_id in candidates or task_id in closeout_ids or task_id in matches:
                     deferred.add(task_id)
                 leaf_coverage.unreadable()
                 if _OwnerHomeDiagnosticLedger.claim(f"wake-task:{path}:{type(exc).__name__}"):
@@ -4538,11 +4543,9 @@ def _unfinished_task_scan_steps(cursor, queue):
     # 缺页时不交付完成日期。已读页的续点、待复核编号仍在本户库中，下一轮从缺页接上。
     if queue is not None and complete and not runtime_db_busy:
         # 只留缺少主执行行的未结任务和暂时无法核实的旧候选，下一轮仍须重读文件。
-        revisit = (set(filtered) - main_tasks).union(busy_tasks)
-        revisit.update((matches.keys() & deferred) - main_tasks)
-        revisit.update((candidates.keys() & deferred) - main_tasks)
-        if previous_sweep is not None:
-            revisit.update(previous_sweep.revisit & deferred)
+        # 旧版的关联与账本分开发布。暂缺的账本即使没有排队字条，也要在下一次常规对账点查。
+        revisit = (set(filtered) | deferred | (unlocated.keys() - matches.keys())) - main_tasks
+        revisit.update(busy_tasks)
         queue.finished = _WakeSweep(
             min(sweep_times, default=queue.started_at) if sweep else previous_sweep.started_at, frozenset(revisit),
         )
@@ -4556,8 +4559,11 @@ def _unfinished_task_scan_steps(cursor, queue):
 def _unfinished_task_read(home, path, mode, task_id):
     try:
         generation, record = _unfinished_task_record(home, path, mode, task_id)
-    except (ValueError, RecursionError, _UnfinishedTaskSourceChanged):
-        # 内容损坏或读时换代，无法用已核实的长度记账，本片不再读下一份。
+    except _UnfinishedTaskSourceChanged as exc:
+        yield exc.bytes_read
+        raise
+    except (ValueError, RecursionError):
+        # 内容损坏，无法用已核实的长度记账，本片不再读下一份。
         yield STORAGE_LANE_SLICE_BYTES
         raise
     yield generation[2] if generation else None
@@ -4575,9 +4581,15 @@ def _unfinished_task_record(home, path, mode, task_id):
     if not generation:
         return (), None
     root = home if path.is_relative_to(home) else path.parent
-    data = read_bytes_beneath(root, path.relative_to(root).parts)
-    if data is None or _unfinished_task_state_fp(path, mode) != generation:
-        raise _UnfinishedTaskSourceChanged()
+    data = read_bytes_beneath(root, path.relative_to(root).parts, max_bytes=None)
+    if data is None:
+        raise _UnfinishedTaskSourceChanged(path, 0)
+    try:
+        observed = _unfinished_task_state_fp(path, mode)
+    except _UnfinishedTaskSourceChanged as exc:
+        raise _UnfinishedTaskSourceChanged(path, len(data)) from exc
+    if observed != generation:
+        raise _UnfinishedTaskSourceChanged(path, len(data))
     record = json.loads(data)
     if task_id is None and isinstance(record, dict):
         task_id = record.get("task_id")
@@ -4791,7 +4803,7 @@ def _unfinished_task_state_fp(path, mode):
         st = path.lstat()
     except FileNotFoundError:
         if mode != "ledger":
-            raise _UnfinishedTaskSourceChanged() from None
+            raise _UnfinishedTaskSourceChanged(path, 0) from None
         return ()
     if not S_ISREG(st.st_mode) or st.st_nlink != 1:
         raise OSError(f"任务记录不是独立普通文件 {path}")

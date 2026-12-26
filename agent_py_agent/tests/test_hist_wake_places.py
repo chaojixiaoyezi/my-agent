@@ -1,0 +1,94 @@
+"""核对每日唤醒发现的目录续点，保留本轮已核清的任务。"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import time
+
+import pytest
+
+from agent_py_agent.agent import owner_wake_discovery as discovery
+from agent_py_agent.agent.common import cache_freshness
+from agent_py_agent.tests import test_hist_sweep as wakes
+from agent_py_agent.tests import test_hist_tidy as tidy
+from agent_py_agent.tests._old_release_trees import child, release_1208
+from agent_py_agent.tests.support.slice_clock import module_clock
+
+# 直接使用磁盘上的关联文件和运行库。
+KEPT_VIEW = False
+
+
+# 函数用途: 在 5000 或 50000 棵已结树外放置对应的两档关联历史，目录先移出粗时间窗口。
+def _history(tmp_path, owner, count):
+    home = tmp_path / str(count) / "owners" / owner
+    agent = tidy._finished_runs(home, owner, count)
+    links = agent.conversation_store.storage.tasks_dir
+    for i in range(count):
+        task_id = f"old-{i}"
+        (links / f"{task_id}.json").write_text(json.dumps({"task_id": task_id, "status": "completed"}))
+    return home, wakes._scheduler(home, owner), agent.subagents.runtime_db
+
+
+# 函数用途: 从实际持久化的目录位置读取任务号，检查续点和正文同时提交。
+def _place(repo, folder):
+    key = "wake.reconcile.links." + hashlib.sha256(os.fsencode(folder.absolute())).hexdigest()
+    with repo._runtime_connection() as conn:
+        row = conn.execute("SELECT value FROM metadata WHERE key=?", (key,)).fetchone()
+    body, checksum = json.loads(row[0])
+    assert hashlib.sha256(body.encode()).hexdigest() == checksum
+    return json.loads(body)
+
+
+# 函数用途: 移除进程内提示并重建调度器，保留磁盘上同一户的进度。
+def _restart(home, owner):
+    discovery._WAKE_SWEEPS.pop((os.getpid(), home), None)
+    return wakes._scheduler(home, owner)
+
+
+# 函数用途: 旧版只恢复账本不碰关联，普通轮和重启都要找回，已核清的旧任务不用重读。
+@pytest.mark.parametrize("owner", wakes._OWNERS)
+@pytest.mark.parametrize("restart", [False, True], ids=["regular", "restart"])
+def test_unreadable_active_state(tmp_path, monkeypatch, owner, restart):
+    module_clock(monkeypatch, cache_freshness, time=lambda: time.time() + 10)
+    costs, results = [], []
+    for count in wakes._COUNTS:
+        home, scheduler, repo = _history(tmp_path, owner, count)
+        links = scheduler.store.storage.tasks_dir
+        states = {key: wakes._files(scheduler, key, "active")[1] for key in ("missing", "denied", "broken")}
+        states["missing"].unlink()
+        states["broken"].write_text("{")
+        _, done = wakes._files(scheduler, "settled", "active")
+        done.write_text('{"task_id":"settled","status":"DONE"}')
+        (links / "damaged.json").write_text("{")
+        read = discovery._unfinished_task_record
+
+        # 函数用途: 关联有效，只有读取运行账本时发生一次权限错误。
+        def unavailable(root, path, mode, task_id):
+            if path == states["denied"]:
+                raise PermissionError(path)
+            return read(root, path, mode, task_id)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(discovery, "_unfinished_task_record", unavailable)
+            wakes._round(scheduler, 1000, restart)
+        assert not repo.list_pending_wakes()
+        place = _place(repo, links)
+        generation = discovery._unfinished_task_dir_fp(links)
+        assert child(release_1208(), """
+from agent_py_agent.agent.common.json_io import write_private_json_file_atomic_no_newline
+for key, path in json.loads(sys.argv[1]).items():
+    write_private_json_file_atomic_no_newline(Path(path), {"task_id": key, "status": "RUNNING"})
+print(json.dumps(True))
+""", json.dumps({key: str(path) for key, path in states.items()}))
+        assert discovery._unfinished_task_dir_fp(links) == generation
+        if restart:
+            scheduler = _restart(home, owner)
+        with wakes._measure(monkeypatch, home) as (calls, _):
+            wakes._round(scheduler, 1300, restart)
+        ids = sorted(w["root_task_id"] for w in repo.list_pending_wakes())
+        results.append((place["active"], ids, calls["ledger"], calls["task_pages"]))
+        costs.append(calls["total"])
+    print("账本恢复 保存/找回/账本/目录页", owner, restart, results, costs)
+    assert results == [(sorted(states), sorted(states), len(states), 0)] * 2
+    assert costs[1] <= costs[0] + 12
