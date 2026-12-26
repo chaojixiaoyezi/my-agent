@@ -2141,12 +2141,18 @@ def validity_conflict_result(candidate_id: str, target: MemoryRecord | None, *,
                                  promotion_ref)
 
 
-def _replay_validity_conflict(service, candidate: MemoryCandidate) -> MemoryPromotionResult | None:
+def current_add_conflict_record(memory, candidate: MemoryCandidate) -> MemoryRecord | None:
+    """只按已登记的唯一冲突编号回查，重新核对正式条目的主题与范围。"""
     if (candidate.status != "blocked_conflict" or candidate.proposed_action != "add"
             or _promotion_target(candidate) != "long_term" or len(candidate.conflicts_with) != 1):
         return None
-    existing = _same_subject_scope(service.long_term.read_ids(candidate.conflicts_with), candidate)
-    target = _same_content_in(existing, candidate)
+    existing = _same_subject_scope(memory.read_ids(candidate.conflicts_with), candidate)
+    return existing[0] if len(existing) == 1 else None
+
+
+def _replay_validity_conflict(service, candidate: MemoryCandidate) -> MemoryPromotionResult | None:
+    current = current_add_conflict_record(service.long_term, candidate)
+    target = _same_content_in([current], candidate) if current else None
     if target is not None and not long_term_validity_matches(target, candidate):
         return validity_conflict_result(candidate.candidate_id, target)
     return None

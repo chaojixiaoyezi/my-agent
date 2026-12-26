@@ -25,6 +25,7 @@ from ..memory_store.candidate_models import (
 from ..memory_store.candidates import CandidateValidityConflictError
 from ..memory_store.promotion import (
     MemoryPromotionResult,
+    current_add_conflict_record,
     current_promoted_add_record,
     long_term_validity_matches,
     validity_conflict_result,
@@ -355,7 +356,11 @@ class RememberTool(BaseTool):
             _remember_promote_prepared(promote_prepared, promotion, candidate, memory, scope, isolated=isolated)
             for candidate in observed
         ]
-        for result in promotion_results:
+        for operation, candidate, result in zip(operations, observed, promotion_results, strict=True):
+            if result.get("reason_code") in {"SUBJECT_SCOPE_CONFLICT_REQUIRES_REPLACE", "AUTO_POLICY_CONFLICT_UNRESOLVED"}:
+                if not isolated and isinstance(candidate, MemoryCandidate) and candidate.proposed_action == "add":
+                    _suggest_conflict_replace(result, operation, candidate, candidates, memory, scope)
+                continue
             if result.get("reason_code") != MEMORY_VALIDITY_CONFLICT:
                 continue
             memory_scope = result.get("memory_scope", {})
@@ -366,6 +371,32 @@ class RememberTool(BaseTool):
                 result.pop("target_entry_id", None)
                 result.pop("target_entry_version", None)
         return _remember_write_result(action, promotion_results)
+
+
+def _suggest_conflict_replace(result, operation, candidate, candidates, memory, scope):
+    # 晋升后冲突编号才落盘。先核对调用方范围，再对回查的正式行执行与 list 相同的可见性检查。
+    if scope is not None and not scope.allows(candidate.scope["scope_type"], candidate.scope["scope_key"]):
+        return
+    try:
+        blocked = candidates.get(candidate.candidate_id)
+        if (blocked.review_note != "SUBJECT_SCOPE_CONFLICT_REQUIRES_REPLACE"
+                or blocked.subject_key != candidate.subject_key or blocked.scope != candidate.scope):
+            return
+        target = current_add_conflict_record(memory, blocked)
+    except (KeyError, OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+        result["conflict_lookup_error"] = type(exc).__name__
+        result["hint"] = '冲突目标暂时无法核验，未执行替换。请调 remember {"action":"list"} 重新核对。'
+        return
+    if target is None or (scope is not None and not recall.long_term_record_matches_scope(target, scope)):
+        return
+    result["conflicting_entry"] = {
+        "entry_id": target.entry_id, "version": target.version, "content": redact_memory_quote(target.content)[:80],
+    }
+    # replace 由编号继承正式范围并冻结当前版本，version 是 correct 专用参数。
+    call, = _memory_operations(operation, "replace")
+    call.pop("scope", None)
+    call["entry_id"] = target.entry_id
+    result["next_call"] = call
 
 
 def _visible_promoted_add_record(candidate, memory, scope, *, isolated):
@@ -545,6 +576,8 @@ def _remember_write_result(
             hint += " 更新有效期请对原条目用 remember(action=replace)，传入对应 target_entry_id 作为 entry_id 和新的时间区间。"
         else:
             hint += " 原候选的有效期不一致。请核对当前可见条目；已有正式条目时用 remember(action=replace) 更新有效期。"
+    if any(item.get("conflicting_entry") for item in promotion_results):
+        hint += " 查看冲突项的 conflicting_entry 和 next_call。用户这次说的是更正，就马上照这个再调一次；不是更正就如实告诉用户没记上。"
     if batch_incomplete:
         hint += " 其余操作尚未写入候选，请单独重新提交。"
     pending_bindings = [item for item in promotion_results if item.get("project_binding_status") == "pending"]
@@ -820,6 +853,7 @@ def _validated_domain_fields(
         return _memory_error(
             f"第 {index} 个操作缺少稳定 subject_key",
             "TOOL_INVALID_ARGUMENTS",
+            hint='先调 remember {"action":"list"} 核对已有主题。更正用原 entry_id 和 action=replace，新增请填稳定 subject_key。',
             not_started=True,
         )
     try:
@@ -1353,9 +1387,10 @@ def _remember_result_hint(
     copy_commands = _remember_copy_commands(promotion_results)
     if active_changed and unsaved:
         suffix = f"；待本人预览确认的候选请发送：{' ； '.join(copy_commands)}" if copy_commands else ""
+        repair = "按 required_repairs 补真实来源，" if required_repairs else ""
         return (
-            f"部分记上了：有 {unsaved} 条没记上（看 results 的 reason_code），不要对用户说全部记下了；"
-            f"没记上的按 required_repairs 或 reason_code 处理，处理不了就如实告诉用户。{suffix}"
+            f"部分记上了：有 {unsaved} 条没记上，不要对用户说全部记下了；"
+            f"只处理未保存项，{repair}无法处理就如实告诉用户。{suffix}"
         )
     if promotion_results and not unsaved and not active_changed:
         return "这些内容早就在正式记忆里了（这次没有重复写入），可以如实告诉用户已经记着。"
@@ -1390,7 +1425,8 @@ def _remember_result_hint(
         )
     return (
         f"没记上（正式记忆没变）：{action} 只记成了候选，不要对用户说“已记下”或“记住了”。"
-        "请依据 reason_code 补证据、修正精确目标或解决冲突；处理不了就如实告诉用户没记上。"
+        + ("" if any(item.get("conflicting_entry") for item in promotion_results) else
+           '可在有权的普通会话中调 remember {"action":"list"} 核对正式条目，无法确认就如实告诉用户没记上。')
     )
 
 
