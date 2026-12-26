@@ -271,9 +271,12 @@ class LocalStoreMaintenanceMixin:
         options = (float(before), max(0, int(keep_last)), min(STEADY_STATE_EVENTS_MAX_DELETE, max(1, int(max_delete))),
                    None if age_before is None else float(age_before))
         deadline = event_maintenance_deadline()
+        idle = None
         if deadline is not None:
-            options = (*options[:2], min(options[2], _EVENT_PRUNE_SQL_ROWS_PER_SLICE), options[3])
-        selected, deleted = 0, set()
+            from ..user_space.storage_migration import idle_foreground_window
+
+            idle = idle_foreground_window()
+        selected = deleted = 0
         progress = dict.fromkeys((
             "removed_segments", "removed_bytes", "scanned_bytes",
             "expired_by_age", "quarantined_segments", "failed_segments",
@@ -282,24 +285,47 @@ class LocalStoreMaintenanceMixin:
         reason = None
         free = pages = None
         try:
-            if event_maintenance_expired():
-                raise _EventStepBudgetExhausted
-            # 顺序仍为维护片锁、SQLite、提交，SQL 释放后才能消耗封存段预算。
-            with locked_json_path(self.events_path.with_name(self.events_path.name + ".prune"),
-                                  blocking=deadline is None):
-                selected, deleted, targets = _event_step_transaction(
-                    self, lambda conn: _event_step_prepare(conn, options),
-                    commit_gate=commit_gate, deadline=deadline,
-                )
-                if not event_maintenance_expired():
-                    progress = _event_jsonl_step(self, targets, max_bytes, age_before=options[3],
-                                                 commit_gate=commit_gate)
-                else:
-                    reason = "budget_exhausted"
-            if not event_maintenance_expired():
+            # 首批仍给旧游标和封存段一次机会。每个后续批次从已提交的前缀接续，
+            # 重新拿片锁、开启短事务并过写门。短请求即使已经结束，也让出本片剩余时间。
+            lock_path = self.events_path.with_name(self.events_path.name + ".prune")
+            while selected < options[2]:
+                if event_maintenance_expired():
+                    raise _EventStepBudgetExhausted
+                limit = options[2] if deadline is None else min(options[2] - selected, _EVENT_PRUNE_SQL_ROWS_PER_SLICE)
+                batch = (*options[:2], limit, options[3])
+                with locked_json_path(lock_path, blocking=deadline is None):
+                    if deadline is not None and (idle is None or not idle()):
+                        reason = "foreground"
+                        break
+                    chosen, removed, targets = _event_step_transaction(
+                        self, lambda conn: _event_step_prepare(conn, batch),
+                        commit_gate=commit_gate, deadline=deadline,
+                    )
+                    first = selected == 0
+                    selected += chosen
+                    deleted += len(removed)
+                    if event_maintenance_expired():
+                        raise _EventStepBudgetExhausted
+                    if idle is not None and not idle():
+                        reason = "foreground"
+                        break
+                    if first:
+                        progress = _event_jsonl_step(self, targets, max_bytes, age_before=options[3],
+                                                     commit_gate=commit_gate)
+                if len(removed) != chosen:
+                    progress["complete"] = False
+                    break
+                if chosen < limit or progress["errors"] or deadline is None:
+                    break
+            if reason is None and not event_maintenance_expired():
                 with self._connection() as conn:
                     free = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
                     pages = int(conn.execute("PRAGMA page_count").fetchone()[0])
+        except LocalEventsDeletionVetoed as veto:
+            # 否决的是当前批次，之前的提交不能报成零。
+            veto.progress = {**(veto.progress or {}), "selected": selected, "deleted_db": deleted,
+                             "deleted_jsonl": progress["removed_segments"], "scanned_bytes": progress["scanned_bytes"]}
+            raise
         except _EventStepBudgetExhausted:
             reason = "budget_exhausted"
         except BlockingIOError:
@@ -320,7 +346,7 @@ class LocalStoreMaintenanceMixin:
             progress["complete"] = False
         return {**_event_prune_result(selected, deleted, progress["removed_segments"]),
                 "partial": not progress["complete"], "cursor": progress["cursor"],
-                "scanned_bytes": progress["scanned_bytes"], "expired_rows": {"deleted": len(deleted)},
+                "scanned_bytes": progress["scanned_bytes"], "expired_rows": {"deleted": deleted},
                 "removed_segments": progress["removed_segments"], "removed_bytes": progress["removed_bytes"],
                 "expired_by_age": progress["expired_by_age"], "quarantined_segments": progress["quarantined_segments"],
                 "failed_segments": progress["failed_segments"],
@@ -338,14 +364,14 @@ class LocalStoreMaintenanceMixin:
             _read_pending_event_ids(conn)
             selected = _select_prunable_event_ids(conn, *options)
         if dry_run:
-            return _event_prune_result(len(selected), set(), 0, dry_run=bool(dry_run))
+            return _event_prune_result(len(selected), 0, 0, dry_run=bool(dry_run))
         step_lock = (locked_json_path(self.events_path.with_name(self.events_path.name + ".prune")))
         with step_lock:
             selected_count, deleted, targets = _event_step_transaction(
                 self, lambda conn: _prepare_event_prune(conn, options))
             # SQL 已提交；封存段 unlink 不持 SQLite 写锁，也不改活动文件。
             removed = self._prune_event_jsonl(set(targets))
-        return _event_prune_result(selected_count, deleted, removed)
+        return _event_prune_result(selected_count, len(deleted), removed)
 
     # LLM: 只由显式/后台维护周期调用，每次至多max_delete；不在单事件热路径扫描，不VACUUM或清理records正文。
     # 函数用途: 按默认保留两万条、每批最多五千条执行一次可恢复维护。
@@ -811,6 +837,7 @@ def _local_events_advance(
         with store._connection() as conn:
             snapshot = _local_events_snapshot(conn, store.db_path, age_before)
     backlog, resumable = snapshot[:2]
+    receipt["backlog"] = backlog
     deleted_db = deleted_jsonl = 0
     scanned_bytes = receipt['bytes']
     segments_pending = segments_due
@@ -1137,8 +1164,13 @@ def _maintain_local_events_database(request, db_path, prior, budget, receipt, ag
         original = exc.__cause__
         raise original from original.__cause__
     except LocalEventsDeletionVetoed as veto:
+        progress = veto.progress or {}
+        committed = progress.get("deleted_db", 0)
         return {
             **receipt,
+            "deleted_items": receipt["deleted_items"] + committed,
+            "bytes": receipt["bytes"] + progress.get("scanned_bytes", 0),
+            "backlog": max(0, receipt["backlog"] - committed),
             "cursor": prior,
             "complete": veto.reason in {"legal_hold", "legal_hold_task"},
             "deferred_reason": veto.reason,
@@ -1553,8 +1585,8 @@ def _delete_prunable_events(conn, before: float, keep_last: int, max_delete: int
 
 # LLM: deleted_jsonl沿旧键返回封存段数，不再代表行数；不把跨介质partial伪装成全事务回滚。
 # 函数用途: 生成有界事件裁剪的稳定公开回执。
-def _event_prune_result(selected: int, deleted: set[str], removed: int, *, dry_run: bool = False) -> dict[str, int | bool]:
-    return {"ok": True, "dry_run": dry_run, "selected": selected, "deleted_db": len(deleted), "deleted_jsonl": removed}
+def _event_prune_result(selected: int, deleted: int, removed: int, *, dry_run: bool = False) -> dict[str, int | bool]:
+    return {"ok": True, "dry_run": dry_run, "selected": selected, "deleted_db": deleted, "deleted_jsonl": removed}
 
 
 # LLM: 正文仅活于本批调用栈，持久manifest只存代次与摘要，不保存提交来源。

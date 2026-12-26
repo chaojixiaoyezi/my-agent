@@ -2674,10 +2674,11 @@ def _backfill_hung_runs(home: MyAgentHomePaths, *, now: float) -> dict[str, Any]
 
 
 def _run_owner_event_slice(home, *, now, config, cursor):
+    from ..io.sqlite_scope import sqlite_connection_scope
     from ..local_storage.events import event_maintenance_slice
 
     slice_ms = getattr(config, 'retention_scan_slice_ms', _OWNER_LANE_SLICE_MS)
-    with event_maintenance_slice(time.monotonic() + slice_ms / 1000):
+    with event_maintenance_slice(time.monotonic() + slice_ms / 1000), sqlite_connection_scope(enabled=True):
         return _maintain_local_store_events(home, now=now, cursor=cursor, config=config)
 
 
@@ -2801,7 +2802,7 @@ def _maintain_local_store_event_page(home, *, now, cursor, config):
         return summary
 
 
-# LLM: 共用本owner单次候选发现，不再重复扫描同一workspace/DB；保留JSONL-only恢复和每库一批，四类未知原抛。
+# LLM: 共用本owner单次候选发现，不再重复扫描同一workspace/DB；保留JSONL-only恢复，逐库共用当拍剩余时间，四类未知原抛。
 #   Q-15：普通（非协调者）路径为每次破坏性提交挂上只读策略小 JSON 的写门，被否决立即停止并保留可续游标；
 #   Q-22：每个无库事件目录的下一候选与段内进度持久化在 maintenance.json 的 cursor.segment_cursors。
 #   executed=False表示没有完整返回成功，非未写入证明；异常后的副作用未知及不完整计数须单列。
