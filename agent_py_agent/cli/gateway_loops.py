@@ -2962,14 +2962,48 @@ class _RequestDispatcher:
             summary["deadline_yield"] = True
         return summary
 
+    # 函数用途: 回执目录外只剩一处登记或损坏原件时，核对这两处即可。仍按原节拍再看，不延后停止恢复。
+    @staticmethod
+    def _control_receipt_pause(paths, days, now):
+        from ..agent.common.cache_freshness import cache_entry_trustworthy
+        from ..agent.gateway_parts import control_operation_service as operations
+
+        if days <= 0 or not isinstance(getattr(paths, "root", None), Path):
+            return None
+        with operations._CONTROL_RETENTION_SCAN_LOCK:
+            proof = operations._CONTROL_RETENTION_PROOFS.get(paths.root)
+            if proof is None:
+                return None
+            # 轮转表会被扫描者取走，只在原锁内截取一个不可变的文件戳，不在锁内查盘。
+            registered = proof.registration_stamp is not None
+            if len(proof.recheck) + int(registered) > 1:
+                return None
+            damaged = next(iter(proof.recheck.items()), None)
+        if not registered and damaged is None:
+            remaining = operations.control_retention_idle_seconds(paths, now=now, retention_days=days)
+            return None if remaining is None else {"receipt_idle_seconds": remaining, "budget_exhausted": False}
+        if operations._control_retention_proven(paths, cutoff=now - days * operations.DAY_SECONDS, now=now) is not proof:
+            return None
+        if damaged is not None:
+            name, stamp = damaged
+            # 无戳的是未结义务、读失败或锁忙，必须照常推进。
+            if stamp is None or not cache_entry_trustworthy(stamp[3]):
+                return None
+            try:
+                info = (paths.root / "control_operations" / name).lstat()
+            except OSError:
+                # keep: 原件已换代或不可核验，仍走原扫描与恢复入口。
+                return None
+            if (not stat_mode.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or operations._control_retention_stamp(info) != stamp):
+                return None
+        return {"budget_exhausted": False}
+
     # LLM: 控制操作回执退役段：每个维护轮跑一片 prune（天数、条数、毫秒预算都取自已加载配置），并回收一次空闲 SQLite 连接。
     #   prune 抛错时 retire 仍在 finally 里照跑；异常交给段守卫记账、限流打印并按本段退避推迟（两步都失败时以 retire 的为准，prune 的挂在 __context__）。
     # 函数用途: 按配置预算退役一片超龄终态控制回执，并回收空闲 SQLite 连接；返回本片退役结果（车道据此判断空载）。
     def _retain_control_operations_once(self) -> dict:
-        from ..agent.gateway_parts.control_operation_service import (
-            control_retention_idle_seconds,
-            prune_terminal_control_operations,
-        )
+        from ..agent.gateway_parts.control_operation_service import prune_terminal_control_operations
         from ..agent.io.sqlite_pool import schedule_idle_retirement
 
         config = getattr(self.bootstrap_agent, "config", None)
@@ -2979,13 +3013,11 @@ class _RequestDispatcher:
         try:
             now = time.time()
             days = getattr(config, "gateway_control_operation_retention_days", AgentConfig.gateway_control_operation_retention_days)
-            remaining = control_retention_idle_seconds(self.paths, now=now, retention_days=days)
-            if remaining is None:
+            result = self._control_receipt_pause(self.paths, days, now)
+            if result is None:
                 result = prune_terminal_control_operations(
                     self.paths, now=now, retention_days=days, max_entries=max_entries, max_ms=max_ms,
                 )
-            else:
-                result = {"receipt_idle_seconds": remaining, "budget_exhausted": False}
         finally:
             # 独立的一片保证回执持续耗尽预算时，仍会轮转连接退休。
             continuing = schedule_idle_retirement(max_entries=max_entries, max_ms=max_ms)

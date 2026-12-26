@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 import subprocess
@@ -9,6 +10,7 @@ import sys
 import threading
 import time
 from contextlib import closing
+from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -22,6 +24,7 @@ from agent_py_agent.agent.gateway_parts import control_operation_service as ops
 from agent_py_agent.agent.gateway_parts import control_service
 from agent_py_agent.agent.gateway_parts import stop_convergence as stops
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.memory_store import retention_scan
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
 from agent_py_agent.agent.runtime_db.recovery_guard import retire_idle_runtime_connections
@@ -336,3 +339,55 @@ def test_pack_directory_probe(tmp_path, relative, finished):
     with patch.object(os, "stat", wraps=os.stat) as stats, patch.object(os, "lstat", wraps=os.lstat) as links:
         assert probe(home)
     assert stats.call_count + links.call_count == (2 if os.name == "nt" else 1)
+
+
+# 函数用途: 退役时只需核对目录和未结登记或损坏原件，登记消失或原地修好时立即交还原扫描。
+@pytest.mark.parametrize("finished", [1000, 10000])
+@pytest.mark.parametrize("registered", [False, True])
+def test_control_proof_checks_each_source_once(tmp_path, finished, registered, monkeypatch):
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    for folder in ("control_operations", "stop_obligations"):
+        (paths.root / folder).mkdir(parents=True)
+    for number in range(finished):
+        receipts._store(paths, receipts._receipt(number))
+    clock = SimpleNamespace(time=lambda: receipts._NOW, monotonic=time.monotonic)
+    for module in (ops, stops, loops):
+        monkeypatch.setattr(module, "time", clock)
+    monkeypatch.setattr(stops, "_INDEXES", {})
+    if registered:
+        waiting = receipts._waiting(paths, finished)
+        name = waiting.operation_id
+        assert stops.due_stop_obligations(paths)[0]
+        stops.mark_stop_obligation_state(paths, name, receipts._NOW - receipts.DAY, manifest=waiting.stop_manifest)
+        stops.defer_stop_obligation(paths, name, now=receipts._NOW, quiet_until=math.inf)
+        changed = paths.root / "stop_obligations" / (name + ".json")
+        os.utime(changed.parent, (30, 30))
+    else:
+        broken = replace(receipts._receipt(finished), updated_at=receipts._NOW - 9 * receipts.DAY)
+        changed = receipts._store(paths, broken)
+        changed.write_text("{")
+        os.utime(changed, (30, 30))
+    receipts._settle_directory(paths)
+    assert receipts._pass(paths) == 0
+    proof = ops._CONTROL_RETENTION_PROOFS[paths.root]
+    assert bool(proof.registration_stamp) == registered and bool(proof.recheck) != registered
+    dispatcher = object.__new__(loops._RequestDispatcher)
+    dispatcher.paths = paths
+    dispatcher.bootstrap_agent = SimpleNamespace(config=AgentConfig(
+        gateway_control_operation_retention_days=7, retention_scan_slice_entries=128, retention_scan_slice_ms=75))
+    dispatcher._log_connection_budget = lambda background: None
+    with patch.object(sqlite_pool, "schedule_idle_retirement", return_value=False) as retire:
+        with receipts._fs_calls() as counts:
+            assert not dispatcher._retain_control_operations_once()["budget_exhausted"]
+        if registered:
+            changed.unlink()
+        else:
+            changed.write_text(json.dumps(broken.to_dict()))
+        with patch.object(ops, "_scan_control_receipts", wraps=ops._scan_control_receipts) as scan:
+            dispatcher._retain_control_operations_once()
+            assert scan.called
+        assert retire.call_count == 2
+        if not registered:
+            assert not changed.exists()
+    receipts._cold(paths)
+    assert counts.total() == 2, counts
