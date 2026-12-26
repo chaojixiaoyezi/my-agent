@@ -243,3 +243,74 @@ def test_append_replace_and_truncate(tmp_path, owner, monkeypatch):
         del expected["run-a"][1:]
         _recover(root, path, expected, monkeypatch)
     assert abs(costs[0] - costs[1]) <= 5
+
+
+# 函数用途: 以原有编码器和旧顶层字段集生成 1208 的清单与页，不借用新版嵌套规则。
+def _old_projection(path):
+    info = path.stat()
+    doc = offset_pages._fresh_doc(path.name, info, "", 1)
+    name = offset_pages.pages_doc_name(path.name)
+    with path.open("rb") as handle:
+        build = offset_pages._scan_run(handle.fileno(), 0, info.st_size, info.st_size, offset_index.tolerant_json,
+                                       reader._ARTIFACT_OFFSETS._references, None)
+    meta, chunks = offset_pages._encode_run(build, name + ".1.run")
+    doc.update(generation=list(offset_index.index_generation(info)), runs=[meta], covered=build.end, next_seq=2)
+    path.with_name(meta["name"]).write_bytes(b"".join(chunks))
+    path.with_name(name).write_bytes(offset_pages._doc_bytes(doc))
+
+
+# 函数用途: 回滚写者留下的页缺少嵌套键，不能因同个运行已有顶层命中就漏收它。
+def test_old_projection_requires_complete_scope(tmp_path, owner, monkeypatch):
+    costs = []
+    for count in (5_000, 50_000):
+        root = resolve_owner_home(tmp_path / str(count), owner).home_dir
+        path = tool_output_root(root) / "index.jsonl"
+        expected = _write(path, count, "rollback")
+        _old_projection(path)
+        costs.append(_recover(root, path, expected, monkeypatch))
+    assert abs(costs[0] - costs[1]) <= 5
+
+
+# 函数用途: 冻结起点的物理行、严格解码、顶层优先及按运行截断规则，逐行对照快读结果。
+def _original_rows(path, run_ids, limit):
+    buckets = {key: [] for key in run_ids}
+    pattern = control_plane._tool_ref_prescreen_pattern(run_ids)
+    for number, text in control_plane.iter_prescreened_tool_index_lines(path, pattern):
+        row = control_plane._decode_line(path, number, text)
+        scope = row.get("scope") if isinstance(row.get("scope"), dict) else {}
+        key = str(row.get("run_id") or scope.get("run_id") or "")
+        if key in buckets and (limit <= 0 or len(buckets[key]) < limit):
+            buckets[key].append(row)
+    return buckets
+
+
+# 函数用途: 验证空键的真实坏行投影、已有错误记录、转义、空白、非字符串值与单独 CR。
+def test_control_plane_contract(tmp_path, owner, monkeypatch):
+    costs = []
+    for count in (5_000, 50_000):
+        root = resolve_owner_home(tmp_path / str(count), owner).home_dir
+        path = tool_output_root(root) / "index.jsonl"
+        _write(path, count, "contract")
+        with path.open("ab") as handle:
+            handle.write(b'{"run_id":"run-a","kind":"control_plane_decode_error","line_number":17}\n'
+                         b'{"run_id":" run-a "}\n{"run_id":false,"scope":{"run_id":"run-b"}}\n'
+                         b'{"scope":{"run_id":"\\u0072un-a"}}\n{"run_id":true}\n{"run_id":1e2}\n')
+        _build(root, [path])
+        keys = ("run-a", "run-b", " run-a ", "True", "100.0")
+        expected = _original_rows(path, keys, -1)
+        assert expected["run-a"][-2]["kind"] == "control_plane_decode_error"
+        costs.append(_query(root, path, expected, monkeypatch)["reads"])
+        with_empty = _original_rows(path, (*keys, ""), 0)
+        errors = [row["line_number"] for row in with_empty[""] if row.get("kind") == "control_plane_decode_error"]
+        assert errors == [5, 6]
+        _query(root, path, with_empty, monkeypatch)
+        with path.open("ab") as handle:
+            handle.write(b'{"run_id":"run-a"}\r{"run_id":"run-b"}\n{"run_id":\r"run-a"}\n')
+        _build(root, [path])
+        _query(root, path, _original_rows(path, keys, 0), monkeypatch)
+        with path.open("ab") as handle:
+            handle.write(b"\xff\n")
+        with pytest.raises(UnicodeDecodeError):
+            control_plane.query_tool_output_refs_for_runs(root, run_ids=keys, limit_per_run=1)
+        reader._ARTIFACT_PAGES.drain()
+    assert abs(costs[0] - costs[1]) <= 5
