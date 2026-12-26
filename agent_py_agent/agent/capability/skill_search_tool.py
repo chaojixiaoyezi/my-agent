@@ -148,7 +148,7 @@ class SkillSearchTool(BaseTool):
     def _search(self, params: dict[str, object]) -> ToolHandlerOutcome:
         query = str(params.get("query") or "").strip()
         if not query:
-            return _invalid("query 不能为空", hint="用一句话描述要做的事")
+            return _invalid("query 不能为空", hint='用一句话描述实际需求。示例 skill_search({"action":"search","query":"整理会议纪要"})。')
         router = _router_for(self.agent)
         if router is None:
             return _unavailable()
@@ -273,7 +273,7 @@ class SkillSearchTool(BaseTool):
     def _get(self, params: dict[str, object]) -> ToolHandlerOutcome:
         skill_id = str(params.get("skill_id") or "").strip()
         if not skill_id:
-            return _invalid("skill_id 不能为空", hint="先 search，再逐字使用返回的 skill_id")
+            return _invalid("skill_id 不能为空", hint='可先调 self_map({"section":"skills"}) 核对可见技能，再把准确编号填入 skill_id。')
         try:
             snapshot = _snapshot_for(self.agent)
         except SkillSnapshotError as exc:

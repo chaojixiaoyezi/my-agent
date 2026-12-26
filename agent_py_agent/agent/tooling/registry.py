@@ -464,7 +464,7 @@ class ToolSearchTool(BaseTool):
             else None
         )
         if action_enum == ["catalog"] and action != "catalog":
-            return _tool_search_invalid_arguments("旧目录授权只允许catalog，不允许搜索或加载")
+            return _tool_search_invalid_arguments("旧目录授权只允许catalog，不允许搜索或加载", catalog=True)
         if isinstance(action_enum, list) and action not in action_enum:
             return _tool_search_invalid_arguments(
                 f"当前工具发现授权只允许动作: {', '.join(str(item) for item in action_enum)}"
@@ -482,7 +482,7 @@ class ToolSearchTool(BaseTool):
             return read_schema_detail(snapshot, params["schema_request"], page_bytes=page_bytes)
         if action == "catalog":
             if set(params) != {"action"}:
-                return _tool_search_invalid_arguments("catalog只接受action，不接受搜索参数")
+                return _tool_search_invalid_arguments("catalog只接受action，不接受搜索参数", catalog=True)
             return tool_catalog_result(self.registry, snapshot, context)
         if action != "search" or set(params) - {"action", "query", "names", "category", "limit"}:
             return _tool_search_invalid_arguments("未知动作或字段")
@@ -513,13 +513,14 @@ class ToolSearchTool(BaseTool):
 
 # LLM: 参数错误不产生加载信封或触发检索；所有调用入口共用此失败分类。
 # 函数用途: 返回可修正的工具发现参数错误。
-def _tool_search_invalid_arguments(message: str) -> ToolHandlerOutcome:
+def _tool_search_invalid_arguments(message: str, *, catalog: bool = False) -> ToolHandlerOutcome:
     return ToolHandlerOutcome(
         "tool_search",
         False,
         hot_json.dumps({"error": message}, ensure_ascii=False),
         error_code="TOOL_INVALID_ARGUMENTS", effect_outcome="not_started",
-        next_action='使用 action=catalog、query、names 或 schema_request 对应的独立参数。',
+        next_action=('目录查询只传 tool_search({"action":"catalog"})。' if catalog else
+                     '先调 tool_search({"schema_request":{"name":"tool_search"}}) 核对参数，搜索时填写非空 query 或 names。'),
     )
 
 
@@ -1825,6 +1826,7 @@ def _registry_runtime_snapshot(registry, allowed_tools, run_id, owner_scope_root
 # 函数用途: 为保存的旧目录白名单生成最窄规范合同。
 def _catalog_only_model_spec(spec):
     return fast_replace(spec, schema_hash="", description="只读本人完整工具目录，不允许搜索或加载。",
+        hints=fast_replace(spec.hints, schema_error_hint='目录查询只传 tool_search({"action":"catalog"})。'),
         input_schema={"type": "object", "properties": {"action": {"type": "string", "enum": ["catalog"]}},
             "required": ["action"], "additionalProperties": False})
 
