@@ -9,6 +9,7 @@ import hashlib
 import time
 from pathlib import Path
 
+from ..path_access_policy import resolve_access_path
 from .authority import (
     CONVERSATION_BACKGROUND_WAKE_SIGNAL_IDS_ATTR,
     CONVERSATION_CANCELLATION_SCOPE_ATTR,
@@ -203,7 +204,7 @@ def _materialize_promoted_workspace(
         _set_current_task_workspace(
             agent,
             attrs,
-            Path(workspace).expanduser().resolve(strict=False),
+            resolve_access_path(Path(workspace).expanduser()),
         )
     store = getattr(agent, "conversation_store", None)
     if store is None:
@@ -1212,7 +1213,7 @@ def _selected_task_workspace(value: object) -> Path | None:
     if not text:
         return None
     try:
-        path = Path(text).expanduser().resolve(strict=False)
+        path = resolve_access_path(Path(text).expanduser())
     except OSError:
         return None
     return path if path.exists() else None

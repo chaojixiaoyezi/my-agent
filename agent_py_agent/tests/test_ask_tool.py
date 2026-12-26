@@ -293,3 +293,47 @@ def test_inherited_root_calls(homes, monkeypatch):
             assert policy.inheritable_declared_work_roots(
                 declared, owner_home=home.owner_home_dir) == [str(old), str(home.owner_workspace_dir)]
     _bounded("系统目录别名", totals, 90)
+
+
+# 函数用途: 交付声明共用目录与文件时只核一遍，同一物理文件仍可从不同声明抵达。
+def test_delivery_root_calls(homes, monkeypatch):
+    from agent_py_agent.agent.agent_core._finalization_service import _declared_delivery_targets
+
+    totals = []
+    for home in homes:
+        base = home.owner_workspace_dir / "dest"
+        base.mkdir()
+        target = base / "result"
+        attrs = {"run_workspace": {"output_dir": str(base), "user_requested_output_dir": str(base),
+                                   "user_requested_output_path": str(target)}}
+        contract = {"task_workspace": {"output_dir": str(base)}, "artifacts": [
+            {"allowed_output_roots": [str(base)], "path": str(target), "target_path": str(target)}
+            for _ in range(4)
+        ]}
+        with step_looks.one_step(), _count_calls(monkeypatch) as calls:
+            assert _declared_delivery_targets(attrs, contract) == ((base,), frozenset([target]))
+            totals.append(calls.total())
+            print(home.owner_id, "交付", calls)
+    _bounded("交付声明", totals, 32)
+
+
+# 函数用途: 晋升和续接各自现查任务目录。上一轮在原处的目录被换掉后，下一轮看到新位置或缺失。
+def test_selection_calls(homes, monkeypatch):
+    from agent_py_agent.agent.conversation.task_promotion import _selected_task_workspace
+
+    totals = []
+    for home in homes:
+        base = home.owner_workspace_dir
+        task = base / "selected"
+        task.mkdir()
+        with step_looks.one_step(), _count_calls(monkeypatch) as calls:
+            assert _selected_task_workspace(task) == task
+            assert _selected_task_workspace(task / "absent") is None
+            print(home.owner_id, "续接", calls)
+            totals.append(calls.total())
+        target = task.rename(base / "relocated")
+        task.symlink_to(target, target_is_directory=True)
+        with step_looks.one_step():
+            assert _selected_task_workspace(task) == target
+            assert _selected_task_workspace(task / ".." / task.name) == target
+    _bounded("续接任务目录", totals, 12)

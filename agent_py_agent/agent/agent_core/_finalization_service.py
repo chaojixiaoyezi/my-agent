@@ -17,6 +17,7 @@ from ..memory_archive import (
 from ..memory_archive.runtime.turn_archiver import ArchiveRunTurnParams, ArchiveTurnContext
 from ..memory_archive.runtime_fact_source import RuntimeFactSourceRequest, write_runtime_fact_source
 from ..memory_archive.tokens import TurnTokenUsage, append_session_token_usage
+from ..path_access_policy import resolve_access_path, resolve_access_paths
 from ..prompting_parts.runtime_injection import runtime_injection_texts
 from ..runtime_errors import DataCorruptionError, ProgrammerBug
 from ..tooling.operation_verification import (
@@ -792,7 +793,7 @@ def _structured_delivery_artifacts(ctx: FinalizeContext, *, agent=None) -> list[
             text = str(ref.get('path') or '')
             if not text:
                 continue
-            path = Path(text).expanduser().resolve(strict=False)
+            path = resolve_access_path(Path(text).expanduser())
             if path not in exact_paths and not any(_path_is_within(path, root) for root in roots):
                 continue
             key = (str(ref.get('artifact_id') or ''), str(path))
@@ -913,28 +914,28 @@ def _declared_delivery_targets(task_attributes: object, contract: object = None)
     for key in ("output_dir", "user_requested_output_dir"):
         text = str(workspace.get(key) or "").strip()
         if text:
-            roots.append(Path(text).expanduser().resolve(strict=False))
-    exact: set[Path] = set()
+            roots.append(Path(text).expanduser())
+    exact: list[Path] = []
     if isinstance(contract, dict):
         delivery_workspace = contract.get("task_workspace")
         output = delivery_workspace.get("output_dir") if isinstance(delivery_workspace, dict) else None
         if isinstance(output, str) and output.strip():
-            roots.append(Path(output.strip()).expanduser().resolve(strict=False))
+            roots.append(Path(output.strip()).expanduser())
         artifacts = contract.get("artifacts")
         for artifact in artifacts if isinstance(artifacts, (list, tuple)) else ():
             if isinstance(artifact, dict):
                 allowed = artifact.get("allowed_output_roots")
                 for root in allowed if isinstance(allowed, (list, tuple)) else ():
                     if isinstance(root, str) and root.strip():
-                        roots.append(Path(root).expanduser().resolve(strict=False))
+                        roots.append(Path(root).expanduser())
                 for key in ("path", "preferred_path", "target_path", "output_path"):
                     path = artifact.get(key)
                     if isinstance(path, str) and path.strip():
-                        exact.add(Path(path).expanduser().resolve(strict=False))
+                        exact.append(Path(path).expanduser())
     text = str(workspace.get("user_requested_output_path") or "").strip()
     if text:
-        exact.add(Path(text).expanduser().resolve(strict=False))
-    return tuple(dict.fromkeys(roots)), frozenset(exact)
+        exact.append(Path(text).expanduser())
+    return resolve_access_paths(roots), frozenset(resolve_access_paths(exact))
 
 
 def _delivery_artifact_from_registry_ref(
@@ -947,7 +948,7 @@ def _delivery_artifact_from_registry_ref(
     text = str(ref.get("path") or "").strip()
     if not text:
         return None
-    path = Path(text).expanduser().resolve(strict=False)
+    path = resolve_access_path(Path(text).expanduser())
     if path not in exact_paths and not any(_path_is_within(path, root) for root in roots):
         return None
     return {
