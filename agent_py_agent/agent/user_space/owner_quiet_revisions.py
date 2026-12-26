@@ -9,7 +9,6 @@ import sys
 from collections import OrderedDict
 from dataclasses import dataclass, field
 
-from ..common import step_looks
 from ..common.cache_freshness import cache_stat_signature
 from ..common.keyed_heap import KeyedHeap
 from ..common.nofollow_fs import open_directory_beneath
@@ -116,13 +115,11 @@ class QuietOwnerRevisions:
         self.queue.control([change], 0, 0)
         return os.fstat(fd)
 
-    def cover(self, home, paths, live, stamp):
+    def cover(self, home, paths, live, stamp, *, local_volume, entry):
         """同一个零等待队列、同一份句柄额度。订阅后重新核每一级，防止把新名字签给旧内容。"""
-        from .admin_binding_publication import _darwin_local_volume
-
         if len(paths) + len(self.handles) > self.capacity:
             return None
-        info = step_looks.entry(home)
+        info = entry(home)
         if info is None:
             return None
         watch = SourceWatch(self, live, stamp, (info.st_dev, info.st_ino))
@@ -131,7 +128,7 @@ class QuietOwnerRevisions:
             home_fd = open_directory_beneath(self.owners, home.relative_to(self.owners).parts, require_dir_fd=True)
             try:
                 root = os.fstat(home_fd)
-                if not _darwin_local_volume(home_fd) or not os.path.samestat(info, root):
+                if not local_volume(home_fd) or not os.path.samestat(info, root):
                     return None
                 parents = {(): home_fd}
                 for relative in paths:
@@ -143,7 +140,7 @@ class QuietOwnerRevisions:
                         if len(self.handles) >= self.capacity or prefix[-1] in ("", ".", ".."):
                             return None
                         path = home.joinpath(*prefix)
-                        before = step_looks.entry(path)
+                        before = entry(path)
                         if before is None or before.st_dev != root.st_dev:
                             return None
                         flags = os.O_EVTONLY | os.O_NONBLOCK | os.O_NOFOLLOW

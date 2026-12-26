@@ -372,8 +372,11 @@ class _ActivityDiscovery:
                 paths.append(name)
         if not paths:
             return watched
+        from .user_space.admin_binding_publication import _darwin_local_volume
+
         stamp = _stamps_digest(_watched_stamp(os.path.join(home, path)) for path in live)
-        subscription = feed.cover(home, paths, tuple(live), stamp)
+        subscription = feed.cover(home, paths, tuple(live), stamp, local_volume=_darwin_local_volume,
+                                  entry=step_looks.entry)
         return replace(watched, subscription=subscription) if subscription is not None else watched
 
     def _forget_settled(self, key):
