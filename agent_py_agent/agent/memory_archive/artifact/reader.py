@@ -67,7 +67,7 @@ from .offset_index import (
     index_generation,
     tolerant_json,
 )
-from .offset_pages import ArtifactOffsetPages
+from .offset_pages import ArtifactOffsetPages, pages_doc_name
 from .read_modes import (
     ArtifactContentReadRequest,
     ArtifactContentReadResult,
@@ -1712,6 +1712,25 @@ class _HashedArtifactIndexRead:
         block = self.handle.read(size)
         self.digest.update(block)
         return block
+
+
+# 函数用途: 仅用本户主索引及封存段的认证句柄批查运行，保留小文件和缺失原件的原读取路径。
+def _verified_owner_run_rows(
+    workspace: Path, path: Path, run_ids: frozenset[str],
+) -> tuple[dict[str, Any], ...] | None:
+    if not _supports_dir_fd() or not run_ids or "" in run_ids:
+        return None
+    try:
+        info = path.lstat()
+        if (info.st_size <= ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES
+                and not os.path.lexists(path.with_name(pages_doc_name(path.name)))):
+            return None
+        source = _ArtifactIndexSource(workspace.expanduser(), path, ("blobs", "tool_outputs", path.name))
+        with source.open("rb") as handle:
+            return _ARTIFACT_PAGES.lookup_runs(source, handle, run_ids, source_stat=os.fstat(handle.fileno()))
+    # absent: 索引尚未写入或已经打包，沿用原读取器对缺失文件的处理。
+    except FileNotFoundError:
+        return None
 
 
 def _verified_scope_index_rows(
