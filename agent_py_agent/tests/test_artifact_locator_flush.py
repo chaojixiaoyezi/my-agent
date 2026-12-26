@@ -115,3 +115,64 @@ def test_missing_empty_and_conflicting_artifact_evidence(tmp_path, monkeypatch, 
     with pytest.raises(ValueError, match="CONFLICT"):
         locator.lookup(home, record.artifact_id)
     retire_parked_runtime_connections(home.joinpath(*locator._PARTS))
+
+
+@pytest.mark.parametrize("owner", _OWNERS)
+def test_empty_projection_installation(tmp_path, monkeypatch, owner):
+    home = tmp_path / "owners" / owner
+    request = _request(home, owner, "install")
+    connect = locator.connect_projection_sqlite
+    sql = []
+
+    def trace(path, *, timeout):
+        db = connect(path, timeout=timeout)
+        db.set_trace_callback(sql.append)
+        return db
+
+    monkeypatch.setattr(locator, "connect_projection_sqlite", trace)
+    record = registry.register_artifact(request)
+    path = home.joinpath(*locator._PARTS)
+    retire_parked_runtime_connections(path)
+    first = list(sql)
+    sql.clear()
+    assert locator.lookup(home, record.artifact_id)[1] == "install"
+    with locator.connection(home) as db:
+        assert db.execute("PRAGMA synchronous").fetchone() == (1,)
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    retire_parked_runtime_connections(path)
+    assert "PRAGMA synchronous=OFF" not in sql
+    start = first.index("PRAGMA synchronous=OFF")
+    end = first.index("PRAGMA synchronous=NORMAL")
+    assert start < first.index("PRAGMA journal_mode=WAL") < end
+    assert not any(s.startswith(("INSERT", "UPDATE", "DELETE")) for s in first[start:end])
+    assert any(s.startswith("INSERT INTO refs") for s in first[end:])
+
+
+@pytest.mark.parametrize("owner", _OWNERS)
+def test_projection_loses_unflushed_wal(tmp_path, owner):
+    from agent_py_agent.tests.test_ask_flush import _cut_wal
+
+    home = tmp_path / "owners" / owner
+    path = home.joinpath(*locator._PARTS)
+    for start, stop in ((0, 0), (0, 45_000), (45_000, 450_000)):
+        if stop:
+            _history(home, start, stop)
+            with locator.connection(home) as db:
+                assert db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0)
+        request = _request(home, owner, str(stop))
+        record = registry.register_artifact(request)
+        # 模拟未做关闭检查点就断电，新库连建表的 WAL 也可能一起消失。
+        assert retire_parked_runtime_connections(path, damaged=True) == 1
+        assert path.with_name(path.name + "-wal").stat().st_size > 0
+        _cut_wal(path, 0)
+        assert locator.lookup(home, record.artifact_id) is None
+        found = registry.resolve_artifact_record(request.workspace_root, record.artifact_id)
+        assert found == record
+        locator.repair_record(request.workspace_root, found)
+        assert locator.lookup(home, record.artifact_id)[1] == str(stop)
+        with locator.connection(home) as db:
+            assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+            if stop:
+                assert db.execute("SELECT run_id FROM refs WHERE artifact_id=?", (f"old-{stop - 1}",)).fetchone() == (
+                    f"run-{stop - 1}",)
+        retire_parked_runtime_connections(path)

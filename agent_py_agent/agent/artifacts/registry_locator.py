@@ -36,12 +36,20 @@ def connection(owner):
     def factory():
         db = connect_projection_sqlite(path, timeout=5)
         try:
+            # 只在空投影安装表时免去回滚日志和 WAL 头同步。已有库绝不降级，
+            # 第一条定位和游标也必须在恢复 NORMAL 后才写入。
+            empty = db.execute("PRAGMA page_count").fetchone()[0] == 0
+            if empty:
+                db.execute('PRAGMA synchronous=OFF')
             # 822真实写文件：产物定位库在模式已为2时重复设置，仍多交一笔写事务。
             if db.execute("PRAGMA auto_vacuum").fetchone()[0] != 2:
                 db.execute('PRAGMA auto_vacuum=INCREMENTAL')
             db.execute('PRAGMA journal_size_limit=1048576')
             db.execute('PRAGMA journal_mode=WAL')
-            db.execute('PRAGMA synchronous=NORMAL')
+            if empty:
+                db.execute('BEGIN')
+            else:
+                db.execute('PRAGMA synchronous=NORMAL')
             db.execute('CREATE TABLE IF NOT EXISTS refs (artifact_id TEXT NOT NULL, root TEXT NOT NULL, '
                        'run_id TEXT NOT NULL, task_id TEXT NOT NULL, PRIMARY KEY(artifact_id,root))')
             db.execute('CREATE INDEX IF NOT EXISTS refs_task ON refs(task_id,artifact_id,root)')
@@ -49,6 +57,9 @@ def connection(owner):
             db.execute('CREATE TABLE IF NOT EXISTS discovery_failures (source TEXT NOT NULL, position INTEGER NOT NULL, '
                        'attempts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(source,position))')
             db.execute('CREATE INDEX IF NOT EXISTS discovery_failure_retry ON discovery_failures(source,attempts,position)')
+            if empty:
+                db.commit()
+                db.execute('PRAGMA synchronous=NORMAL')
             return db
         except BaseException:
             db.close()
