@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import heapq
 import json
+import math
 import os
 import sqlite3
 import stat
@@ -224,13 +225,16 @@ class MemoryReadIndex:
     # 函数用途: 只有独立的已追平维护步才给旧库补索引，事务中断后仍能使用原主题索引。
     def maintain_scope_index(self, admission):
         with closing(self._connect()) as conn:
-            if conn.execute("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='entries_scope_recent'").fetchone():
+            if conn.execute("SELECT count(*) FROM sqlite_schema WHERE type='index' "
+                            "AND name IN ('entries_scope_recent','entries_scope_coordinates')").fetchone()[0] == 2:
                 return
-            # 仅有限配额需要估算。覆盖索引中两列字节加行号、记录头和分裂余量，不读取正文。
+            # 仅有限配额需要估算。两个索引的键、行号、记录头和分裂余量，不读取正文。
             key_bytes = 0
             if admission is not None and admission.enabled:
                 key_bytes = conn.execute(
-                    "SELECT total(length(CAST(scope_type AS BLOB))+length(CAST(scope_key AS BLOB))+24) FROM entries"
+                    "SELECT total(2*(length(CAST(scope_type AS BLOB))+length(CAST(scope_key AS BLOB)))"
+                    "+length(CAST(id AS BLOB))+length(CAST(content_hash AS BLOB))"
+                    "+length(CAST(segment_path AS BLOB))+96) FROM entries"
                 ).fetchone()[0]
         db_limit = self._admit_sqlite(admission, 65536 + 2 * int(key_bytes))
         with closing(self._connect(write=True)) as conn, conn:
@@ -298,6 +302,73 @@ class MemoryReadIndex:
             return False
         return True
 
+    # 函数用途: 整个范围能放进候选窗口时只取坐标，关闭读事务后再核验正文，交给调用方重排。
+    def scoped_page(self, query, scopes, limit, include_semantic):
+        folded = fold_key(query)[:512]
+        terms = _query_terms(folded)
+        if not terms:
+            return None
+        root = self.store.manifest(_read=_manifest_bytes)
+        if root is None:
+            return None
+        try:
+            connection = self._connect()
+        # absent: 旧库尚未建立索引，仍由原查询返回实际水位
+        except FileNotFoundError:
+            return None
+        with closing(connection) as conn:
+            conn.execute("BEGIN")
+            coverage = self.coverage(root, connection=conn, details=True)
+            if coverage["status"] != "complete":
+                return None
+            watermark = coverage.pop("watermark")
+            coverage.pop("completed_paths")
+            coverage.pop("pending_deltas")
+            scope_sql, args = _scope_filter(scopes)
+            windows = step_looks.once(("memory-index-window", self.path.absolute()), dict)
+            request = (root["operation_id"], watermark, args)
+            if "scope" not in windows or windows["scope"][0] != request:
+                # 先截行数再核有效期，避免为过期或脱代历史无界翻页。旧库可用主题索引。
+                rows = conn.execute(
+                    "SELECT e.rowid,e.id,e.version,e.content_hash,e.segment,e.row_no,e.segment_path,e.expires_at"
+                    " FROM entries e WHERE e.id IS NOT NULL" + scope_sql + " LIMIT ?",
+                    (*args, limit + 1)).fetchall()
+                if len(rows) > limit:
+                    return None
+                paths = {key for segment in root["segments"]
+                         for key in (_segment_key(segment), *segment.get("index_previous_keys", ()))}
+                rows = sorted((row for row in rows if row["segment_path"] in paths), key=lambda row: row[0])
+                windows["scope"] = request, rows
+            else:
+                rows = windows["scope"][1]
+                if len(rows) > limit:
+                    return None
+        now = time.time()
+        candidates = [dict(row, operation_id=root["operation_id"]) for row in rows
+                      if not row["expires_at"] or row["expires_at"] > now]
+        records = self.resolve(candidates, operation_id=root["operation_id"])
+        # 只复用同批核验过的身份次序，绝不缓存正文。过期、墓碑或缺行使次序失效。
+        key = (request, tuple(record.entry_id for record in records))
+        if "order" in windows and windows["order"][0] == key:
+            _, lengths, hits, order = windows["order"]
+        else:
+            lengths, hits, order = [], {}, []
+        if tuple(hits) != terms:
+            # 上一轮预览与本轮常有部分词重合，只补新词，不累积过往查询。
+            if hits.keys() >= set(terms):
+                hits = {term: hits[term] for term in terms}
+            else:
+                lengths, hits = _scope_frequencies(records, terms, hits)
+            order = _scoped_word_order(lengths, hits)
+            windows["order"] = key, lengths, hits, order
+        selected = [records[i] for i in order]
+        coverage["result_truncated"] = False
+        if include_semantic:
+            coverage["semantic_window_truncated"] = False
+            matched = set(order)
+            selected.extend(records[i] for i in reversed(range(len(records))) if i not in matched)
+        return selected, coverage
+
     # LLM: 同一只读事务取水位及OR候选；短词/bigram编码成trigram可检索token，不丢英文关键词。
     # 函数用途: 从冷热读索引选取有界候选并附实际coverage。
     def query(self, query, *, limit=64, scopes=None, include_semantic=False):
@@ -307,10 +378,7 @@ class MemoryReadIndex:
         if not 1 <= limit <= _MAX_QUERY_WINDOW_ROWS:
             return [], self.coverage(root)
         folded = fold_key(query)[:512]
-        from ..retrieval.lexical import tokenize
-
-        terms = list(dict.fromkeys([*("z" + token.encode().hex() for token in tokenize(folded)),
-            *(term for term in [folded, *folded.split()] if len(term) >= 3)]))[:64]
+        terms = _query_terms(folded)
         try:
             connection = self._connect()
         except FileNotFoundError:
@@ -335,7 +403,9 @@ class MemoryReadIndex:
             # 函数用途: 只有同代同范围且取够了本次窗口才复用。语义窗口按最新行选取，不依赖查询词。
             def select_window(text):
                 semantic = text is None
-                request = (root["operation_id"], watermark, scope_args, text)
+                # 不同原文可能生成完全相同的 MATCH。保留词序，无词元的 instr 仍按原文区分。
+                lookup = terms if not semantic and terms else text
+                request = (root["operation_id"], watermark, scope_args, lookup)
                 if semantic in windows:
                     observed, at, expires, size, rows = windows[semantic]
                     if (observed == request and now >= at and (expires is None or now < expires)
@@ -786,6 +856,10 @@ def _word_window(conn, coordinates, expression, expiry, now, paths, scopes, scop
 # 函数用途: 固定范围后可用索引隐含的行号从最新记录开始读。
 def _create_scope_index(conn):
     conn.execute("CREATE INDEX IF NOT EXISTS entries_scope_recent ON entries(scope_type,scope_key)")
+    # 只给需要可核验身份的整页查询使用，不抢按行号倒读的语义查询。
+    conn.execute("CREATE INDEX IF NOT EXISTS entries_scope_coordinates ON entries("
+                 "scope_type,scope_key,id,version,content_hash,segment,row_no,segment_path,expires_at) "
+                 "WHERE id IS NOT NULL")
 
 
 # 函数用途: 每个范围只取最新一页再按原行号合并，过滤到期和旧分片后才截断。
@@ -811,6 +885,54 @@ def _scope_filter(scopes):
     return (" AND (e.scope_type,e.scope_key) IN ("
             "SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?))",
             (json.dumps(sorted(scopes)),))
+
+
+# 函数用途: 倒排查询和完整范围的词面匹配使用相同的短词编码和短语上限。
+def _query_terms(folded):
+    from ..retrieval.lexical import tokenize
+
+    return tuple(dict.fromkeys([*("z" + token.encode().hex() for token in tokenize(folded)),
+        *(term for term in [folded, *folded.split()] if len(term) >= 3)]))[:64]
+
+
+# 函数用途: 每个词只保留当前页上的命中位置和次数。trigram 允许重叠短语。
+def _scope_frequencies(records, terms, previous):
+    hits = {term: previous.get(term, {}) for term in terms}
+    missing = [term for term in terms if term not in previous]
+    lengths = []
+    for index, record in enumerate(records):
+        text = _lexical_projection(record)
+        lengths.append(max(0, len(text) - 2))
+        for term in missing:
+            pos = text.find(term)
+            if pos < 0:
+                continue
+            count = 0
+            while pos >= 0:
+                count += 1
+                pos = text.find(term, pos + 1)
+            hits[term][index] = count
+    return lengths, hits
+
+
+# 函数用途: 在完整可见范围内按 trigram 短语频率和文长排序，同分保持原行号先后。
+def _scoped_word_order(lengths, hits):
+    from ..retrieval.lexical import K1, B
+
+    if not any(hits.values()):
+        return []
+    average = sum(lengths) / len(lengths)
+    scores = {}
+    for counts in hits.values():
+        documents = len(counts)
+        weight = math.log((len(lengths) - documents + 0.5) / (documents + 0.5))
+        # SQLite FTS5 对超过半数文档的词仍保留微小的正权重。
+        if weight <= 0:
+            weight = 1e-6
+        for index, n in counts.items():
+            norm = K1 * (1 - B + B * lengths[index] / average)
+            scores[index] = scores.get(index, 0.0) + weight * (n * (K1 + 1) / (n + norm))
+    return sorted(scores, key=lambda index: (-scores[index], index))
 
 
 def _lexical_projection(record):
