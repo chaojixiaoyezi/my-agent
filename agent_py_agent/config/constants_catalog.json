@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2225,
+  "count": 2223,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -1546,22 +1546,6 @@
       "unit": "个",
       "category": "上限预算",
       "description": "未闭合工具开始标记的最大个数，防流解析失配。"
-    },
-    {
-      "name": "_DISCOVERY_MAX_RECORDS",
-      "file": "agent_py_agent/agent/artifacts/registry_locator.py",
-      "value": 4,
-      "unit": "条",
-      "category": "上限预算",
-      "description": "每页至多检查的运行记录数，剩余项从持久游标继续。"
-    },
-    {
-      "name": "_REGISTRY_DISCOVERY_MAX_BYTES",
-      "file": "agent_py_agent/agent/artifacts/registry_locator.py",
-      "value": 2097152,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": "读取单个原登记簿时允许解码的最大字节数。"
     },
     {
       "name": "CACHE_MAX_BYTES",

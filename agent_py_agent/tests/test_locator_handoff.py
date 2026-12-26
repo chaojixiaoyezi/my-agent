@@ -7,9 +7,28 @@ from agent_py_agent.agent.artifacts import registry
 from agent_py_agent.agent.artifacts import registry_locator as locator
 from agent_py_agent.agent.runtime_db.recovery_guard import retire_parked_runtime_connections
 from agent_py_agent.tests import test_storage_wiring as wiring
-from agent_py_agent.tests.test_artifact_locator_flush import _request
+from agent_py_agent.tests.test_artifact_locator_flush import _history, _ref, _request
 
 KEPT_VIEW = False
+
+
+@pytest.mark.parametrize("size", [45_000, 450_000])
+def test_export_leaves_locator_database_closed(tmp_path, monkeypatch, capsys, size):
+    ctx = wiring.setup_toy(tmp_path.resolve(), monkeypatch)
+    for owner in (wiring.LOCAL, wiring.USER):
+        home = ctx.home / "owners" / owner
+        _history(home, 0, size)
+        retire_parked_runtime_connections(home.joinpath(*locator._PARTS))
+    opened = []
+    connect = locator.connect_projection_sqlite
+
+    def observe(path, *, timeout):
+        opened.append(path)
+        return connect(path, timeout=timeout)
+
+    monkeypatch.setattr(locator, "connect_projection_sqlite", observe)
+    assert wiring.main(["storage", "export-back", "--all", "--json"]) == 0, capsys.readouterr().out
+    assert opened == []
 
 
 @pytest.mark.parametrize("owner", [wiring.LOCAL, wiring.USER])
@@ -41,6 +60,6 @@ def test_stopped_export_settles_only_empty_pointers(tmp_path, monkeypatch, capsy
     else:
         assert rc == 0, steps
         assert not pointer.exists()
-        assert locator.lookup(home, record.artifact_id)[1] == "late"
+        assert _ref(home, record.artifact_id)[1] == "late"
         assert registry.resolve_artifact_record(root, record.artifact_id) == record
         retire_parked_runtime_connections(home.joinpath(*locator._PARTS))

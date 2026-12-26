@@ -504,7 +504,7 @@ def _append_record(
 
         prepare_record(workspace_root, record)
     except (OSError, ValueError, sqlite3.Error) as error:
-        logging.getLogger(__name__).warning('ARTIFACT_LOCATOR_PREPARE_FAILED error_type=%s next_action=bounded_locator_recovery', type(error).__name__)
+        logging.getLogger(__name__).warning('ARTIFACT_LOCATOR_PREPARE_FAILED error_type=%s next_action=check_original_run_registry', type(error).__name__)
     if publish_line is not None:
         publish_line(line.encode("utf-8"))
     elif atomic_publish:
@@ -512,13 +512,13 @@ def _append_record(
         write_bytes_atomic_beneath(anchor, parts, previous + line.encode("utf-8"))
     else:
         append_text_beneath(anchor, parts, line)
-    # 索引失败不把已成功原登记谎报成未执行；正式查询沿原run索引有界自愈，miss始终不作确定不存在。
+    # 索引失败不把已成功原登记谎报成未执行；按任务根读取仍核对原登记。
     try:
         from .registry_locator import publish_record
 
         publish_record(workspace_root, record)
     except (OSError, ValueError, sqlite3.Error) as error:
-        logging.getLogger(__name__).warning('ARTIFACT_LOCATOR_UPDATE_FAILED canonical_registry_committed=true error_type=%s next_action=bounded_locator_recovery', type(error).__name__)
+        logging.getLogger(__name__).warning('ARTIFACT_LOCATOR_UPDATE_FAILED canonical_registry_committed=true error_type=%s next_action=check_original_run_registry', type(error).__name__)
 
 
 # LLM: The workspace path is host-owned but its leaf may be replaced by shell. Normalize only

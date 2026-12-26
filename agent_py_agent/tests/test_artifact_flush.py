@@ -15,7 +15,7 @@ from agent_py_agent.agent.owner_activity_index import register_gateway_root_for_
 from agent_py_agent.agent.runtime_db.recovery_guard import retire_parked_runtime_connections
 from agent_py_agent.agent.user_space import run_workspace as workspace
 from agent_py_agent.tests import test_ask_flush as ask
-from agent_py_agent.tests.test_artifact_locator_flush import _OWNERS, _history
+from agent_py_agent.tests.test_artifact_locator_flush import _OWNERS, _history, _ref
 from agent_py_agent.tests.test_decisive_gateway_stop_restart import _FEISHU_USER
 
 
@@ -98,18 +98,7 @@ def test_question(tmp_path, monkeypatch, channel):
             assert root.is_relative_to(home)
             record, = registry.latest_artifact_records(root).values()
             assert Path(record.path).read_text().endswith(f"第{i}行\n")
-            assert locator.lookup(home, record.artifact_id) == (str(root.relative_to(home)), record.run_id, record.task_id)
+            assert _ref(home, record.artifact_id) == (str(root.relative_to(home)), record.run_id, record.task_id)
         print(channel, results)
-        person = ask.request_worker._resolve_request_agent(agent, terminal)
-        with locator.connection(home) as db:
-            db.execute("DELETE FROM refs WHERE artifact_id=?", (record.artifact_id,))
-        assert locator.lookup(home, record.artifact_id) is None
-        for _ in range(2):
-            page = locator.discover_main(home, person.conversation_store, person.home_paths.owner_id,
-                                         person.subagents.runtime_db)
-            assert page["examined"] <= 4
-            if page["coverage"] != "partial":
-                break
-        assert locator.lookup(home, record.artifact_id) == (str(root.relative_to(home)), record.run_id, record.task_id), page
         assert results == [(8, 4 if os.name != "nt" else 3)] * 4
         retire_parked_runtime_connections(home.joinpath(*locator._PARTS))

@@ -936,10 +936,7 @@ def rollback(args, *, prefix=None, expected=None):
             fence.check()
 
         batch.restore_memory_migration_backups(roots, check_backup_handoff)
-        from ..agent.artifacts.registry_locator import (
-            restore_refs_for_handoff,
-            settle_pending_for_handoff,
-        )
+        from ..agent.artifacts.registry_locator import settle_pending_for_handoff
         from ..agent.runtime_db.offline_generation_adoption import discover_runtime_db_targets
         from .kept_export import count_gateway, count_person, export_gateway, export_person
 
@@ -964,7 +961,6 @@ def rollback(args, *, prefix=None, expected=None):
                     settle_pending_for_handoff(db_target.owner_home, check_backup_handoff)
                 except (ValueError, RecursionError) as exc:
                     raise _ServiceRefusal("ARTIFACT_LOCATOR_PENDING_INVALID") from exc
-                restore_refs_for_handoff(db_target.owner_home, check_backup_handoff)
                 if count_person(db_target.owner_home) != (0, 0):
                     export_person(db_target.owner_home)
                     kept_exported = True
