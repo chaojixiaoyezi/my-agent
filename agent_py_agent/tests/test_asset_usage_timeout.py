@@ -1,7 +1,6 @@
 """使用账维护：可定位的单轮超时与共享目录发现失败不是同一件事。"""
 from __future__ import annotations
 
-import os
 import time
 
 import pytest
@@ -114,22 +113,17 @@ def test_due_attempts_only_terminal_error_after_three_and_later_batches_drain(ho
 
 def test_shared_group_generation_change_is_not_a_bad_round(home, monkeypatch, caplog):
     slow, good, _job_id = _prepare(home)
-    group = home.owner_home_dir / "runs" / "fixture"
-    group.mkdir(parents=True)
-    original = paths._historical_group_roots
     reads = []
 
+    # 函数用途: 模拟读取本户共享封存清单时文件换代，整批都还不能判定。
     def changing(directory):
-        yield from original(directory)
-        if directory == group:
-            reads.append(1)
-            (directory / f"attempt-{len(reads)}").mkdir()
-            stamp = directory.stat().st_mtime + 1
-            os.utime(directory, (stamp, stamp))
+        assert directory == paths.tool_output_root(home.owner_home_dir)
+        reads.append(directory)
+        raise paths.ToolOutputIndexLookupTimeout
 
     assert paths.TOOL_OUTPUT_INDEX_DEADLINE.get() is None
     with monkeypatch.context() as scoped:
-        scoped.setattr(paths, "_historical_group_roots", changing)
+        scoped.setattr(paths, "sealed_tool_output_index_paths_in", changing)
         for turn in range(4):
             result = store.run_owner_usage_maintenance_isolated(home, now=NOW + 900 * turn)
             assert result["executed"] and result["partial"] and result["lookup_errors"] == 0
@@ -158,22 +152,22 @@ def test_outer_deadline_is_not_extended_or_used_as_a_round_strike(home, caplog):
 
 
 def test_busy_shared_discovery_is_not_deadline_expiry(home, caplog, monkeypatch):
-    _prepare(home)
-    original = paths._finish_historical_discovery
-    nested = []
+    slow, good, _job_id = _prepare(home)
 
-    def overlap(root, state, **options):
-        # 让现有发现器持锁时同步进入同一 owner 的维护，复现非阻塞争用，不造睡眠与新锁。
-        nested.append(store.run_owner_usage_maintenance_isolated(home, now=NOW))
-        return original(root, state, **options)
+    # 函数用途: 共享清单忙时立即让出，外层截止时间仍有余量。
+    def busy(directory):
+        assert directory == paths.tool_output_root(home.owner_home_dir)
+        paths.check_tool_output_index_deadline()
+        raise paths.ToolOutputIndexLookupTimeout
 
     token = paths.TOOL_OUTPUT_INDEX_DEADLINE.set(time.monotonic() + 300)
     try:
         with monkeypatch.context() as scoped:
-            scoped.setattr(paths, "_finish_historical_discovery", overlap)
-            paths.historical_tool_output_index_paths(home.owner_home_dir)
-        result, = nested
+            scoped.setattr(paths, "sealed_tool_output_index_paths_in", busy)
+            result = store.run_owner_usage_maintenance_isolated(home, now=NOW)
         assert result["executed"] and result["partial"] and result["pruned"] == 1
+        assert result["lookup_errors"] == 0
+        assert _coverage(home) == [(slow, "pending", 0), (good, "pending", 0)]
         assert "cause=context_discovery" in _warnings(caplog)[0]
     finally:
         paths.TOOL_OUTPUT_INDEX_DEADLINE.reset(token)
