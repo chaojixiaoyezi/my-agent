@@ -3702,10 +3702,13 @@ def _schedule_evidence(home, root, parts, known=None):
 # 已核对同代库，含尚未接管的类。只剩旧目录可能有新记录，目录缺失也须查新建。
 def _same_schedule_directory(path, saved):
     disk = saved[4:] if saved is not None and len(saved) == 10 else saved
+    if disk is None or disk[0] == -1:
+        return step_looks.entry(path) is None
+    # 旧目录戳还在保护期内，即使相同也得完整核验，省去这次预读。
+    if not _directory_stamp_trusted(disk):
+        return False
     info = step_looks.entry(path)
-    if info is None:
-        return disk is None or disk[0] == -1
-    return S_ISDIR(info.st_mode) and disk == _directory_metadata(info) and _directory_stamp_trusted(disk)
+    return info is not None and S_ISDIR(info.st_mode) and disk == _directory_metadata(info)
 
 
 def _schedule_view(pending, due, backoff, now):
