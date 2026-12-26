@@ -206,3 +206,29 @@ def test_new_and_damaged_records(person):
         assert reopened.threads.load_report(path.stem) == (None, None)
         reopened.threads.write(row)
         assert reopened.threads.require(path.stem).title == "起点"
+
+# 函数用途: 借用刚查过的版本不再查第二次，另一连接提交后仍能看到新引导。
+def test_observation_version(person):
+    from agent_py_agent.agent.conversation import observation_index as obs
+
+    owner, store, path = person
+    scope = obs.resolve_conv_db_scope(store.storage.root)[1]
+    store.observations.planning_pending_page(limit=1)
+    with sqlite_connection_scope(True), _trace(owner) as (physical, sql):
+        before = obs.query_conv_turn_flags(owner, scope, storage=store.storage)
+        assert not physical.in_transaction
+        checks = sum(s.upper() == "PRAGMA DATA_VERSION" for s in sql)
+        with closing(sqlite3.connect(runtime_db_path(owner))) as writer, writer:
+            writer.execute(
+                "INSERT INTO conversation_guidance_errors(conv_scope,queue_name,byte_offset,error_text,raw_bytes) VALUES(?,?,0,'broken',?)",
+                (scope, path.name, b"{"),
+            )
+        after = obs.query_conv_turn_flags(owner, scope, storage=store.storage)
+        assert before != after
+        with pytest.raises(ValueError, match="观察回滚"):
+            with kept_files.transaction(owner, scope="user") as conn:
+                conn.execute("DELETE FROM conversation_guidance_errors WHERE conv_scope=?", (scope,))
+                assert obs.query_conv_turn_flags(owner, scope, storage=store.storage) == before
+                raise ValueError("观察回滚")
+        assert obs.query_conv_turn_flags(owner, scope, storage=store.storage) == after
+        assert checks == 1

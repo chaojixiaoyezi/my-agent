@@ -30,7 +30,6 @@ from ..io.sqlite_connection import TrackedSQLiteConnection, sqlite_error_details
 from ..io.sqlite_lease import SQLiteConnectionLease
 from ..io.sqlite_pool import open_budgeted_sqlite
 from ..io.sqlite_scope import (
-    _GuardedKey,
     connect_projection_sqlite,
     current_connection_scope,
     owns_connection_scope,
@@ -39,11 +38,10 @@ from ..io.sqlite_scope import (
     sqlite_connection_factory,
 )
 from ..runtime_db.recovery_guard import (
-    RUNTIME_PARKED_TAG,
     RuntimeDatabaseDeferred,
     runtime_db_corruption_recovery_pending,
 )
-from ..runtime_db.schema import RuntimeWriteFence
+from ..runtime_db.schema import RuntimeWriteFence, one_read_snapshot
 from ..runtime_errors import DataCorruptionError
 from ..user_space import kept_files
 from ..user_space.kept_file_families import (
@@ -150,6 +148,8 @@ def _physical_conn_version(conn: sqlite3.Connection) -> tuple[object, int]:
             physical.__dict__["_conv_conn_token"] = token
     else:
         token = object()
+    if isinstance(conn, RuntimeWriteFence) and conn.read_data_version is not None:
+        return token, conn.read_data_version
     with closing(conn.execute("PRAGMA data_version")) as cur:
         row = cur.fetchone()
         dv = int(row[0]) if row is not None else 0
@@ -196,7 +196,7 @@ def conv_db_watermark_stamp(watermark: ConvDbWatermark) -> tuple[object, ...] | 
     try:
         if kept_files.is_writable_process() or db_key in kept_files._USER_REPOS:
             repo = kept_files._user_repo(owner_root, writable=True)
-            with repo._short_parked_runtime_connection(_CONV_WATERMARK_OPENER) as conn:
+            with repo._short_parked_runtime_connection(_CONV_WATERMARK_OPENER, read_scope=one_read_snapshot) as conn:
                 conn_tok, dv = _physical_conn_version(conn)
                 if g_fam not in kept_files._ENABLED_FAMILIES and o_fam not in kept_files._ENABLED_FAMILIES:
                     kept_files._note_marked_families(conn, owner_root, "user")
@@ -521,30 +521,6 @@ def _turn_batch_family_query_params(conv_scope: str) -> tuple[tuple[str, str, st
     )
 
 
-def _peek_scoped_conv_db_version(owner_root: Path, scope) -> tuple[object, int] | None:
-    db_path = kept_files.db_path_for_root(owner_root, "user")
-    active = kept_files._LOCAL.conns.get(str(db_path))
-    if active is not None:
-        return _physical_conn_version(active)
-    abs_path = Path(os.path.abspath(db_path))
-    key = _GuardedKey(scope.pid, scope.thread_id, abs_path, False, RUNTIME_PARKED_TAG, None)
-    entry = scope.entries.get(key)
-    if (
-        entry is None
-        or entry.in_use
-        or not entry.cacheable
-        or not isinstance(entry.conn, TrackedSQLiteConnection)
-        or entry.conn._lease_error is not None
-    ):
-        return None
-    try:
-        version = _physical_conn_version(entry.conn)
-        entry.conn.close_lease_cursors()
-    except sqlite3.Error:  # keep: connection unusable; caller falls through to fresh borrow and re-query
-        return None
-    return version
-
-
 def query_conv_turn_flags(
     owner_root: Path,
     conv_scope: str,
@@ -557,18 +533,16 @@ def query_conv_turn_flags(
     local_mark = local_conv_mutation_mark(owner_root, conv_scope)
     scope = current_connection_scope() if owns_connection_scope() else None
     cache_key = ("fc119_turn_flags", str(owner_root), conv_scope)
-    if scope is not None:
-        cached = scope.directories.get(cache_key)
-        if cached is not None:
-            peeked = _peek_scoped_conv_db_version(owner_root, scope)
-            if peeked is not None:
-                conn_tok, dv = peeked
-                if conn_tok is cached[0] and cached[1] == (local_mark, dv, obs_plan_rev, obs_marked):
-                    return cached[2]
-
     fams, prefix, upper = _turn_batch_family_query_params(conv_scope)
-    with kept_files._borrow_read_connection(owner_root, "user") as conn:
+    with kept_files.read_leaf(owner_root, "user") as conn:
         conn_tok, dv = _physical_conn_version(conn)
+        # 持有写事务时的改动还可能回滚，不能复用或发布已提交视图的结论。
+        if not isinstance(conn, RuntimeWriteFence) or conn.read_data_version is None:
+            scope = None
+        if scope is not None:
+            cached = scope.directories.get(cache_key)
+            if cached is not None and conn_tok is cached[0] and cached[1] == (local_mark, dv, obs_plan_rev, obs_marked):
+                return cached[2]
         if upper is not None:
             row = conn.execute(
                 """SELECT

@@ -1471,17 +1471,17 @@ def require_runtime_schema_generation(
     return _read_runtime_schema_generation(conn, metadata_present=metadata_present)
 
 
-def _verify_runtime_borrow(conn, identity, *, metadata_present=None):
+def _verify_runtime_borrow(conn, identity, *, metadata_present=None) -> int | None:
     # data_version 只能在同一物理连接内比较。先取版本再读 header，避免把旧结论盖到并发提交的新版本。
     physical = getattr(conn, "_target", conn)
     if identity is None or not isinstance(physical, TrackedSQLiteConnection):
         require_runtime_schema_generation(conn, metadata_present=metadata_present)
-        return
+        return None
     stamp = identity, conn.total_changes, conn.execute("PRAGMA data_version").fetchone()[0]
-    if getattr(physical, "_verified_runtime_schema", None) == stamp:
-        return
-    present, _, _ = require_runtime_schema_generation(conn, metadata_present=metadata_present)
-    physical._verified_runtime_schema = stamp if present else None
+    if getattr(physical, "_verified_runtime_schema", None) != stamp:
+        present, _, _ = require_runtime_schema_generation(conn, metadata_present=metadata_present)
+        physical._verified_runtime_schema = stamp if present else None
+    return stamp[2]
 
 
 _ROLLBACK_TO = re.compile(r'ROLLBACK\s+(?:TRANSACTION\s+)?TO\b', re.I)
@@ -1495,6 +1495,8 @@ class RuntimeWriteFence:
     def __init__(self, connection, db_path=None):
         self._connection = connection
         self._write_key = None if db_path is None else str(db_path)
+        # 只在这次借用自己开启的读快照里有效。写事务和下次借用都不沿用。
+        self.read_data_version: int | None = None
         # 等这笔事务提交后才做的事；回滚就不做了。
         self.after_commits: list[Callable[[], None]] = []
 
@@ -2069,10 +2071,12 @@ class RuntimeSchemaMixin:
         return None if self.read_only else kept_files.open_transaction(self.db_path)
 
     @contextmanager
-    def _short_parked_runtime_connection(self, opener: object = RUNTIME_PARKED_TAG) -> Iterator[sqlite3.Connection]:
+    def _short_parked_runtime_connection(
+        self, opener: object = RUNTIME_PARKED_TAG, *, read_scope=nullcontext,
+    ) -> Iterator[sqlite3.Connection]:
         """独立短租，退出即归还停放栈；不能并入调用者可能跨网络等待的连接缓存。"""
         with (sqlite_connection_scope(enabled=False), parked_runtime_connection_reuse(opener),
-              self._runtime_connection() as conn):
+              self._kept_read_connection(read_scope=read_scope) as conn):
             yield conn
 
     # LLM: 原F1只按path/read_only缓存；新增C existing_only须独立短连接，不能继承或污染原30秒rw预算。
@@ -2185,6 +2189,9 @@ class RuntimeSchemaMixin:
                 # 外层已有事务时仍逐次核对代际，不把它的快照记成最新版本。
                 checked_identity = None if conn.in_transaction else identity
                 with read_scope(conn):
+                    borrow = RuntimeWriteFence(conn, self.db_path)
                     if not fresh:
-                        _verify_runtime_borrow(conn, checked_identity)
-                    yield RuntimeWriteFence(conn, self.db_path)
+                        version = _verify_runtime_borrow(conn, checked_identity)
+                        if read_scope is one_read_snapshot:
+                            borrow.read_data_version = version
+                    yield borrow
