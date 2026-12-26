@@ -362,7 +362,7 @@ def _configure_gateway_connection(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA wal_autocheckpoint=0")
 
 
-def _checkpoint_gateway(path: Path) -> None:
+def _checkpoint_gateway(path: Path) -> bool | None:
     # 只借已打开的空闲连接。关库或换库后，迟到的通知不能重新建库。
     key = str(path)
     pool = _IDLE_POOLS.get(key)
@@ -370,7 +370,7 @@ def _checkpoint_gateway(path: Path) -> None:
         return
     try:
         conn = pool.pop()
-    except IndexError:  # absent: 连接都已借出，下一笔提交会重新检查。
+    except IndexError:  # absent: 连接都已借出，归还时唤起。
         return
     reusable = False
     try:
@@ -378,8 +378,9 @@ def _checkpoint_gateway(path: Path) -> None:
         if identity is None or _stat_db_identity(path) != identity:
             return
         with sqlite_attempt_busy_timeout(conn, 0):
-            sqlite_pool.checkpoint_wal(conn)
+            complete = sqlite_pool.checkpoint_wal(conn)
         reusable = True
+        return complete
     finally:
         if reusable and pool is _IDLE_POOLS.get(key) and len(pool) < _GATEWAY_IDLE_POOL_MAX_COUNT:
             pool.append(conn)
@@ -531,6 +532,7 @@ def _release_gateway_connection(db_key: str, conn: sqlite3.Connection) -> None:
     pool = _pool_for(db_key)
     if len(pool) < _GATEWAY_IDLE_POOL_MAX_COUNT:
         pool.append(conn)
+        sqlite_pool.resume_wal_checkpoint(db_key)
     else:
         conn.close()
 

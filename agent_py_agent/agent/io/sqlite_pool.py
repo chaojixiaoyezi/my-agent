@@ -186,7 +186,10 @@ class _Registry:
         self.retirement_future = None
         self.retirement_failure: BaseException | None = None
         self.retirement_source = 0
-        self.checkpoints: set[Path] = set()
+        # 只登记尚未收完的库。同一库在复制中收到新通知，仍只排下一份。
+        self.checkpoints: OrderedDict[Path, Callable[[Path], bool | None]] = OrderedDict()
+        self.checkpoint_ready: OrderedDict[Path, None] = OrderedDict()
+        self.checkpoint_active: Path | None = None
 
     def state(self, path: Path) -> _PathState:
         with self.lock:
@@ -504,6 +507,7 @@ def retire_idle_connections(
 
 def schedule_idle_retirement(*, max_entries: int, max_ms: int) -> bool:
     """在原存储清退工位提交至多一片；物理关闭可能进入不可抢占的 fsync。"""
+    resume_wal_checkpoint()
     return _schedule_idle_retirement(_REGISTRY, max_entries=max_entries, max_ms=max_ms)
 
 
@@ -1726,55 +1730,94 @@ def _storage_retirement_clock_locked():
     return _EXTERNAL_IDLE_CLOCK
 
 
-def checkpoint_wal(conn: sqlite3.Connection) -> None:
-    """不等读者或写者。全部回填后才尝试截短，否则由下次提交或常规维护接手。"""
+def checkpoint_wal(conn: sqlite3.Connection) -> bool:
+    """不等读者或写者。只有全部回填且 SQLite 允许截短才销账。"""
     busy, frames, copied = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
-    if not busy and frames == copied and frames >= 0:
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    if busy or frames != copied or frames < 0:
+        return False
+    return conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
 
 
-def _run_checkpoint(registry: _Registry, path: Path, maintain: Callable[[Path], None]) -> None:
+def _wal_bytes(path: Path) -> int:
     try:
-        maintain(path)
-    except (sqlite3.Error, OSError, RuntimeError, ValueError) as exc:  # keep: 保留已提交的日志，交回原维护路径。
-        logging.getLogger(__name__).warning("SQLITE_WAL_CHECKPOINT_DEFERRED path=%s 已提交，保留日志待下次维护：%s", path, exc)
-    finally:
-        with _EXTERNAL_POOL_LOCK:
-            registry.checkpoints.discard(path)
+        return os.stat(f"{path}-wal").st_size
+    except FileNotFoundError:  # absent: 尚未切换到 WAL 或最后一个连接已经收完日志。
+        return 0
 
 
 def wal_checkpoint_due(path: Path) -> bool:
+    return _wal_bytes(path) >= SQLITE_JOURNAL_SIZE_LIMIT_BYTES
+
+
+def _run_checkpoint(registry: _Registry, path: Path) -> None:
+    complete = False
     try:
-        return os.stat(f"{path}-wal").st_size >= SQLITE_JOURNAL_SIZE_LIMIT_BYTES
-    except FileNotFoundError:  # absent: 尚未切换到 WAL 或最后一个连接已经收完日志。
-        return False
+        with _EXTERNAL_POOL_LOCK:
+            maintain = registry.checkpoints[path]
+        # 排队期间另一连接可能已经回填、关库或退役。
+        complete = not _wal_bytes(path) or maintain(path)
+    except (sqlite3.Error, OSError, RuntimeError, ValueError) as exc:  # keep: 留在本库待办中，由归还或维护唤起。
+        logging.getLogger(__name__).warning("SQLITE_WAL_CHECKPOINT_DEFERRED path=%s 已提交，保留日志待下次维护：%s", path, exc)
+    finally:
+        with _EXTERNAL_POOL_LOCK:
+            registry.checkpoint_active = None
+            if complete and path not in registry.checkpoint_ready:
+                del registry.checkpoints[path]
+            else:
+                registry.checkpoints.move_to_end(path)
+        _dispatch_checkpoint(registry)
 
 
-def request_wal_checkpoint(path: Path, maintain: Callable[[Path], None]) -> None:
-    """写完只看大小。与空闲清退共用工位，同库只排一份，不等历史清理车道腾空。"""
+def _dispatch_checkpoint(registry: _Registry) -> None:
     from ..concurrency.daemon_executor import DeferredCall
 
+    with _EXTERNAL_POOL_LOCK:
+        if registry.checkpoint_active is not None or not registry.checkpoint_ready:
+            return
+        path, _ = registry.checkpoint_ready.popitem(last=False)
+        registry.checkpoint_active = path
+        clock = _storage_retirement_clock_locked()
+    call = Context().run(DeferredCall, partial(_run_checkpoint, registry, path))
+    try:
+        clock.start(call, 0)
+    except (OSError, RuntimeError) as exc:  # keep: 调度失败保留待办，不能让调用方重做已提交的业务。
+        call.cancel()
+        with _EXTERNAL_POOL_LOCK:
+            registry.checkpoint_active = None
+            registry.checkpoint_ready[path] = None
+        logging.getLogger(__name__).warning("SQLITE_WAL_SUBMIT_DEFERRED path=%s 已提交，保留日志待下次维护：%s", path, exc)
+
+
+def resume_wal_checkpoint(path: Path | str | None = None) -> None:
+    """借用结束只唤起本库。常规清退每片只取一库，兼顾其他进程的读者。"""
+    registry = _REGISTRY
+    if not registry.checkpoints:
+        return
+    with _EXTERNAL_POOL_LOCK:
+        if path is None:
+            if not registry.checkpoints:
+                return
+            path = next(iter(registry.checkpoints))
+        elif isinstance(path, str):
+            path = Path(path)
+        if path not in registry.checkpoints:
+            return
+        registry.checkpoint_ready[path] = None
+    _dispatch_checkpoint(registry)
+
+
+def request_wal_checkpoint(path: Path, maintain: Callable[[Path], bool | None]) -> None:
+    """只登记库路径和入口。工位满时保留先后次序，不占连接名额。"""
     try:
         if not wal_checkpoint_due(path):
             return
-        registry = _REGISTRY
-        with _EXTERNAL_POOL_LOCK:
-            if path in registry.checkpoints:
-                return
-            if len(registry.checkpoints) >= sqlite_capacity_limits()["per_process"]:
-                health_metrics.SQLITE_ADMISSION.add("wal_checkpoint_deferred")
-                return
-            clock = _storage_retirement_clock_locked()
-            registry.checkpoints.add(path)
-        try:
-            call = Context().run(DeferredCall, partial(_run_checkpoint, registry, path, maintain))
-            clock.start(call, 0)
-        except BaseException:
-            with _EXTERNAL_POOL_LOCK:
-                registry.checkpoints.discard(path)
-            raise
-    except (OSError, RuntimeError) as exc:  # keep: 业务事务已提交，调度失败不能让调用方重做业务。
-        logging.getLogger(__name__).warning("SQLITE_WAL_SUBMIT_DEFERRED path=%s 已提交，保留日志待下次维护：%s", path, exc)
+    except OSError as exc:  # keep: 本次提交已成功，大小不明也必须交给后台核对。
+        logging.getLogger(__name__).warning("SQLITE_WAL_STAT_FAILED path=%s 已提交，交后台核对日志：%s", path, exc)
+    registry = _REGISTRY
+    with _EXTERNAL_POOL_LOCK:
+        registry.checkpoints[path] = maintain
+        registry.checkpoint_ready[path] = None
+    _dispatch_checkpoint(registry)
 
 
 def schedule_external_pool_retirement(deadline: float) -> None:

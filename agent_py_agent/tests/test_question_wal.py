@@ -46,7 +46,7 @@ def test_foreground_commit_never_backfills_another_writers_pages(tmp_path, scope
         entered.set()
         try:
             assert release.wait(10)
-            original(db)
+            return original(db)
         finally:
             finished.set()
 

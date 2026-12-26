@@ -1495,7 +1495,7 @@ _ROLLBACK_TO = re.compile(r'ROLLBACK\s+(?:TRANSACTION\s+)?TO\b', re.I)
 class RuntimeWriteFence:
     # 生命周期由原连接上下文负责，不在构造阶段抢写锁。
     # 函数用途: 为当前借用绑定原始连接与库路径。
-    def __init__(self, connection, db_path: Path, checkpoint: Callable[[Path], None]):
+    def __init__(self, connection, db_path: Path, checkpoint: Callable[[Path], bool | None]):
         self._connection = connection
         self._db_path = db_path
         self._checkpoint = checkpoint
@@ -1845,10 +1845,10 @@ class RuntimeSchemaMixin:
     """连接与建表。模式对齐 local_storage.schema（WAL+外键+busy_timeout）。"""
 
     @classmethod
-    def _checkpoint_runtime(cls, path: Path) -> None:
+    def _checkpoint_runtime(cls, path: Path) -> bool:
         # 只把打开方式和路径交给后台，不能带走问答的仓储实例、连接或租约。
         with cls(path, existing_only=True)._runtime_connection() as conn:
-            sqlite_pool.checkpoint_wal(conn)
+            return sqlite_pool.checkpoint_wal(conn)
 
     def _heal_runtime_db_before_open(self) -> None:
         if self.read_only or self.existing_only or runtime_db_exclusive_owned(self.db_path):

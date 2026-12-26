@@ -278,7 +278,7 @@ def _configure_local_wal_connection(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA foreign_keys=ON")
 
 
-def _checkpoint_search(path: Path) -> None:
+def _checkpoint_search(path: Path) -> bool | None:
     # 遇到清退或影子库切换，保留原日志。不初始化目录、不装表，也不代替业务发起修复。
     if not _ordinary_store(path):
         return
@@ -290,7 +290,7 @@ def _checkpoint_search(path: Path) -> None:
     conn = guarded_runtime_connect(path, connect, admission_wait_seconds=0)
     try:
         conn.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
-        sqlite_pool.checkpoint_wal(conn)
+        return sqlite_pool.checkpoint_wal(conn)
     finally:
         close_runtime_connection(conn)
 
