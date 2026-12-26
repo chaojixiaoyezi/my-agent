@@ -250,6 +250,19 @@ def _task_ref_source_stamp(info: os.stat_result) -> str:
     return ":".join(str(v) for v in (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
 
 
+# 函数用途: 首次预检和持久续扫按同一合同区分本户引用、异户行和损坏行。
+def _task_publication(raw, owner_id):
+    row = json.loads(raw)
+    if not isinstance(row, dict) or not isinstance(row.get("owner_id"), str) or not row["owner_id"]:
+        raise ValueError("invalid task reference owner_id")
+    if row["owner_id"] != owner_id:
+        return None
+    task_id, path = row.get("task_id"), row.get("task_path")
+    if not isinstance(task_id, str) or not task_id or not isinstance(path, str) or not path:
+        raise ValueError("invalid task reference task_id or task_path")
+    return task_id, path
+
+
 def _sync_task_ref_source(scope: TaskRefLookupScope, conn: sqlite3.Connection, max_records: int) -> dict:
     """沿现成 active_tasks.jsonl 的准确字节位置增量消费，不全读/反序列化历史。"""
     previous = task_ref_meta(conn, "index.stamp")
@@ -305,22 +318,14 @@ def _sync_task_ref_source(scope: TaskRefLookupScope, conn: sqlite3.Connection, m
                 break
             scanned += 1
             try:
-                row = json.loads(raw)
-            except (ValueError, UnicodeError):
+                publication = _task_publication(raw, scope.owner_id)
+            # keep: 保留发布原件，坏行计入累计错误，继续核验后面的任务。
+            except (ValueError, RecursionError):
                 errors += 1
                 continue
-            if not isinstance(row, dict):
-                errors += 1
+            if publication is None:
                 continue
-            if not isinstance(row.get("owner_id"), str) or not row["owner_id"]:
-                errors += 1
-                continue
-            if row.get("owner_id") != scope.owner_id:
-                continue
-            task_id, path = row.get("task_id"), row.get("task_path")
-            if not isinstance(task_id, str) or not task_id or not isinstance(path, str) or not path:
-                errors += 1
-                continue
+            task_id, path = publication
             conn.execute("DELETE FROM task_refs WHERE owner_id=? AND task_id=? AND origin='publisher'",
                          (scope.owner_id, task_id))
             conn.execute("INSERT INTO task_refs VALUES (?,?,?,'publisher')", (scope.owner_id, task_id, path))
@@ -441,15 +446,46 @@ def _read_current_task_ref(scope: TaskRefLookupScope, task_id: str) -> dict | No
     return found[task_id] if found is not None else None
 
 
+# 函数用途: 首次维护时，能在一个行长预算内确定整页与本批无关，就不为该户创建定位库。
+def _needs_task_projection(scope, task_ids, limit):
+    from ..common.settled_files import settled_private_bytes
+
+    try:
+        info = scope.source.lstat()
+    # absent: 还没有发布源也没有定位库，未定位的任务留待下一轮核对。
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise OSError(f"unsafe task reference source: {scope.source}")
+    if info.st_size > 65536:
+        return True
+    raw = settled_private_bytes(scope.source.parent, (scope.source.name,), max_bytes=65536)
+    if not raw:
+        return False
+    # 半行、坏行和超出一页的来源仍交给原游标处理，不能把不完整的读取当成没有任务。
+    if not raw.endswith(b"\n") or raw.count(b"\n") > limit:
+        return True
+    for line in raw[:-1].split(b"\n"):
+        try:
+            publication = _task_publication(line, scope.owner_id)
+        # keep: 交给持久定位游标逐条登记错误，不能跳过坏行之后的有效发布。
+        except (ValueError, RecursionError):
+            return True
+        if publication is not None and publication[0] in task_ids:
+            return True
+    return False
+
+
 # 函数用途: 仅维护方可沿原发布游标推进一片，不在事务内打开任务目录。
 def maintain_task_refs(scope: TaskRefLookupScope, task_ids) -> dict | None:
-    if not scope.projection.is_file() and not (scope.source.is_file() and scope.source.stat().st_size):
+    limit = 128
+    if not scope.projection.is_file() and not _needs_task_projection(scope, task_ids, limit):
         return None
     found = read_current_task_refs(scope, task_ids)
     if found is not None:
         return found
     with task_ref_projection(scope.owner_root, timeout_seconds=0) as (current, conn):
-        coverage = _sync_task_ref_source(current, conn, 128)
+        coverage = _sync_task_ref_source(current, conn, limit)
         if not coverage["index_complete"]:
             return None
         return {task_id: _projected_task_ref(current, conn, task_id, coverage) for task_id in task_ids}
@@ -889,6 +925,11 @@ def workspace_index_statuses(state: dict, run_id: str) -> tuple[str, str]:
     return task_status, run_status
 
 
+# 函数用途: 初次核对和后续打开使用同一个投影位置。
+def workspace_checks_path(home):
+    return home.global_index_dir / "workspace_checks.sqlite3"
+
+
 # 每种索引只存当前键的位置。新行和待核行暂存原字节，终态在日期变化或轮到复核时按位置回读。
 # 函数用途: 在共享索引目录下借用短连接，沿原写门创建可重建的对账投影。
 @contextmanager
@@ -904,7 +945,7 @@ def workspace_checks(request):
     )
 
     home = request.home
-    path = home.global_index_dir / "workspace_checks.sqlite3"
+    path = workspace_checks_path(home)
     try:
         require_plain_sqlite_files(path, beneath=home.root)
         info = path.lstat()
