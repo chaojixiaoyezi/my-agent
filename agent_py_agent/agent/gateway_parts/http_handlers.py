@@ -457,9 +457,7 @@ class _StatusRequestCounts(ReadView):
     # 两只目录都在网关库里时，冷启动直接数行：计数不再另存一份，也就没有要写回的种子。
     def _counted_rows(self) -> dict[str, int] | None:
         folders = {"pending": self.paths.inbox, "processing": self.paths.processing}
-        if any(kept_files.active_dir(folder) is None for folder in folders.values()):
-            return None
-        return {name: kept_files.count_dir(folder, "*.json") for name, folder in folders.items()}
+        return kept_files.gateway_queue_counts(self.paths.root, folders)
 
     def _seed_from_export(self, entry) -> None:
         from ..common.nofollow_fs import read_bytes_beneath

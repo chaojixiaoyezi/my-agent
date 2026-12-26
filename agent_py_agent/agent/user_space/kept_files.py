@@ -2453,6 +2453,23 @@ def dir_stats(
     return total, oldest
 
 
+def gateway_queue_counts(root: Path, folders: Mapping[str, Path]) -> dict[str, int] | None:
+    """队列间的移动由一次提交完成，首屏也必须在同一条语句中数完各队列。"""
+    names = {}
+    for label, directory in folders.items():
+        ref = resolve_kept_dir_ref(directory)
+        if (ref is None or ref.root != root or ref.key_prefix or ref.family.scope != "gateway"
+                or ref.family.filename_suffix != ".json" or not _ensure_family_active(root, ref.family)):
+            return None
+        names[label] = ref.family.name
+    with read_leaf(root, "gateway") as conn:
+        counts = dict(conn.execute(
+            f"SELECT family, COUNT(*) FROM kept_files WHERE family IN ({','.join('?' * len(names))}) GROUP BY family",
+            tuple(names.values()),
+        ))
+    return {label: counts.get(name, 0) for label, name in names.items()}
+
+
 def marked_gateway_queue_stats(
     conn: sqlite3.Connection, root: Path, directory: Path, *, count_limit: int | None = None,
 ) -> tuple[int, int | None] | None:
