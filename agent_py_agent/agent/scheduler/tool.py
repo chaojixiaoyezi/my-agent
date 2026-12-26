@@ -201,11 +201,11 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                 "policy": {
                     "type": "object",
                     "additionalProperties": False,
-                    "description": "逾期失败策略",
+                    "description": "逾期失败策略，用户明说才填",
                     "properties": {
                         "misfire": {"type": "string", "enum": ["skip", "coalesce"], "description": "逾期策略"},
                         "queue_timeout_seconds": {"type": "integer", "description": "排队超时秒"},
-                        "run_timeout_seconds": {"type": "integer", "description": "每轮开工后总时限秒，含等子代理；0不限"},
+                        "run_timeout_seconds": {"type": "integer", "description": "每轮总秒数含子代理，0不限"},
                         "failure_pause_after": {"type": "integer", "description": "连败N次暂停"},
                         "failure_backoff_seconds": {"type": "integer", "description": "失败退避秒"},
                         "on_failure": {"type": ["object", "null"], "description": "retry_once/investigate/after_failures/prompt"},
