@@ -1132,6 +1132,24 @@ def _owner_home_quick_signature(providers_root: Path, read: _OwnerDirectoryRead 
                   for _provider, _kind, bucket in read.buckets(providers_root)))
 
 
+# 函数用途: 只复用已完整发现的身份顺序。人员增删会改变所属桶，查库仍由各户的原入口准入。
+def owner_home_list_stamp(owners: Path, *, starting: bool):
+    providers = owners / "providers"
+    read = _OwnerDirectoryRead(owners)
+    with step_looks.one_step(), _owner_home_snapshot(providers) as projection:
+        read.projection = projection
+        signature = _owner_home_quick_signature(providers, read)
+        # 已有排序页在新一代枚举期间仍能返回旧行，新人可能排在游标之前。该轮只用于推进，下一轮才可留存。
+        if starting and projection.ready and (projection.iterator is not None
+                                              or projection.signature not in (signature, (signature, True))):
+            return None
+        if (not read.incomplete and len(signature[3]) <= _WATCHED_PATH_MAX_COUNT
+                and all(_directory_stamp_trusted(stamp) for stamp in (
+                    *signature[:3], *(stamp for _, stamp in signature[3])))):
+            return signature
+    return None
+
+
 def _quiet_topology(owners):
     """目录项增删只补读新身份；上级目录换代、共享的进程账本或读失败则不授票。"""
     providers = owners / "providers"
