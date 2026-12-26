@@ -24,16 +24,21 @@ from agent_py_agent.agent.user_space import storage_lanes
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 
 
-# 函数用途: 让每份样本在一个构建单元内发布，计数只包括读者本次查询。
+# 函数用途: 两个渠道均使用项目实际的用户根解析，计量主测试保留默认的后台分片额度。
 @pytest.fixture(params=[OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "ou_hist_index")],
                 ids=["tui", "feishu"])
-def owner(request, monkeypatch):
-    monkeypatch.setattr(storage_lanes, "STORAGE_LANE_SLICE_BYTES", 1 << 30)
-    monkeypatch.setattr(storage_lanes, "STORAGE_LANE_SLICE_MS", 60_000)
+def owner(request):
     try:
         yield request.param
     finally:
         reader._ARTIFACT_PAGES.drain()
+
+
+# 函数用途: 故障测试固定一次发布，避免造坏页与后台下一片交错。
+@pytest.fixture
+def whole_unit(monkeypatch):
+    monkeypatch.setattr(storage_lanes, "STORAGE_LANE_SLICE_BYTES", 1 << 30)
+    monkeypatch.setattr(storage_lanes, "STORAGE_LANE_SLICE_MS", 60_000)
 
 
 # 函数用途: 分开计量主索引、封存段的实际读和所有页的定位读，包含旧读取器的缓冲填充。
@@ -182,6 +187,7 @@ def _recover(root, path, expected, monkeypatch):
 
 
 # 函数用途: 覆盖缺清单、丢失页文件、坏页头和损坏清单，封存段同样需要主动补建。
+@pytest.mark.usefixtures("whole_unit")
 @pytest.mark.parametrize("leaf", ["index.jsonl", "index.sealed-20260101-20260102-000001.jsonl"])
 def test_missing_and_broken_pages(tmp_path, owner, monkeypatch, leaf):
     costs = []
@@ -207,6 +213,7 @@ def test_missing_and_broken_pages(tmp_path, owner, monkeypatch, leaf):
 
 
 # 函数用途: 有见证只读一次小尾部，超额尾部、无见证写入、替换与截断立即重核。
+@pytest.mark.usefixtures("whole_unit")
 def test_append_replace_and_truncate(tmp_path, owner, monkeypatch):
     monkeypatch.setattr(tool_output_externalizer, "ARTIFACT_OFFSET_MIN_BYTES", 64 * 1024)
     costs = []
@@ -260,6 +267,7 @@ def _old_projection(path):
 
 
 # 函数用途: 回滚写者留下的页缺少嵌套键，不能因同个运行已有顶层命中就漏收它。
+@pytest.mark.usefixtures("whole_unit")
 def test_old_projection_requires_complete_scope(tmp_path, owner, monkeypatch):
     costs = []
     for count in (5_000, 50_000):
@@ -285,6 +293,7 @@ def _original_rows(path, run_ids, limit):
 
 
 # 函数用途: 验证空键的真实坏行投影、已有错误记录、转义、空白、非字符串值与单独 CR。
+@pytest.mark.usefixtures("whole_unit")
 def test_control_plane_contract(tmp_path, owner, monkeypatch):
     costs = []
     for count in (5_000, 50_000):

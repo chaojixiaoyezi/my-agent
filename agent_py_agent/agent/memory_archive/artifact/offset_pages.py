@@ -396,6 +396,7 @@ class _Validated:
 class _SourceBuild:
     changed: threading.Condition
     source: tuple[int, int] | None = None
+    start: int | None = None
     covered: int = 0
     finished: bool = False
 
@@ -826,11 +827,18 @@ class ArtifactOffsetPages:
                         loaded = None
                     latest = os.fstat(descriptor)
                     if loaded is not None:
+                        doc = loaded[0]
                         with self._lock:
-                            work.source = tuple(loaded[0]["source"])
-                            work.covered = loaded[0]["covered"]
+                            if work.source != tuple(doc["source"]):
+                                work.start = doc["covered"] - read
+                            work.source = tuple(doc["source"])
+                            work.covered = doc["covered"]
                             work.changed.notify_all()
                         if read > 0 and work.covered < latest.st_size:
+                            return "progress"
+                        # 扫描用完时间片时没有机会归并。首建或覆盖翻倍才另排一片，零星追加不重写大表。
+                        if (read > 0 and work.start * 2 <= work.covered
+                                and _can_fold_runs(doc, STORAGE_LANE_SLICE_BYTES)):
                             return "progress"
                     if read == 0 and index_generation(latest) != version:
                         return "retry"
@@ -958,6 +966,13 @@ def _extend_locked(directory, leaf, descriptor, sealed, decode, references, budg
         written += _append_run(directory, leaf, doc, build, proof)
         return size, written + _publish(directory, pages_doc_name(leaf), [_doc_bytes(doc)])
     start = doc["covered"]
+    if start == size and _can_fold_runs(doc, merge_bytes):
+        # 已追平的收尾片只读派生表，按原清单顺序一次归并，原子发布前旧页仍有效。
+        merged = _merged_build(directory, doc["runs"])
+        doc["retire"].extend(run["name"] for run in doc["runs"])
+        doc["runs"] = []
+        written = _append_run(directory, leaf, doc, merged, proof)
+        return 0, written + _publish(directory, pages_doc_name(leaf), [_doc_bytes(doc)])
     while doc["covered"] < size and (budget is None or doc["covered"] - start < budget):
         if deadline is not None and doc["covered"] > start and time.monotonic() >= deadline:
             break
@@ -980,7 +995,7 @@ def _extend_locked(directory, leaf, descriptor, sealed, decode, references, budg
                     or cost > merge_bytes or cost > _ARTIFACT_OFFSET_BUILD_ARRAY_BYTES):
                 break
             merge_bytes -= cost
-            merged = _merged_build(directory, previous, last)
+            merged = _merged_build(directory, (previous, last))
             doc["runs"] = doc["runs"][:-2]
             doc["retire"] = doc["retire"] + [previous["name"], last["name"]]
             written += _append_run(directory, leaf, doc, merged, proof)
@@ -999,20 +1014,30 @@ def _run_table_bytes(run: dict) -> int:
     return _run_layout(run["bits"], run["rows"], run["refs"])[-1]
 
 
+# 函数用途: 归并只占一片已有的表字节预算，不扩大构建数组上限。
+def _can_fold_runs(doc: dict, budget: int) -> bool:
+    return (len(doc["runs"]) > 1
+            and sum(map(_run_table_bytes, doc["runs"])) <= min(budget, _ARTIFACT_OFFSET_BUILD_ARRAY_BYTES))
+
+
 # LLM: 合并只信任通过头摘要与逐桶摘要整体核验的 run；行号平移后按分区重排，行地址与原字节摘要原样搬运。
-# 函数用途: 读出两个相邻 run 的表并合并成一个 run 构建结果。
-def _merged_build(directory: int, first: dict, second: dict) -> _RunBuild:
-    left, right = _load_run(directory, first), _load_run(directory, second)
-    shift = len(left.offsets)
+# 函数用途: 顺序合并连续的页，逐页读一次，避免反复复制已合并的前缀。
+def _merged_build(directory: int, runs) -> _RunBuild:
     partitions = [array("Q") for _ in range(256)]
-    for refs, delta in ((left.partitions[0], 0), (right.partitions[0], shift)):
+    merged = _RunBuild(runs[0]["start"], runs[-1]["end"], array("Q"), array("I"), bytearray(), partitions, True)
+    for run in runs:
+        page = _load_run(directory, run)
+        refs, delta = page.partitions[0], len(merged.offsets)
+        merged.offsets.extend(page.offsets)
+        merged.lengths.extend(page.lengths)
+        merged.digests.extend(page.digests)
+        merged.lf_only = merged.lf_only and page.lf_only
         for partition in range(256):
             low = bisect_left(refs, partition << 56)
             high = bisect_left(refs, (partition + 1) << 56) if partition < 255 else len(refs)
             chunk = refs[low:high]
             partitions[partition].extend(chunk if not delta else array("Q", (value + delta for value in chunk)))
-    return _RunBuild(first["start"], second["end"], left.offsets + right.offsets, left.lengths + right.lengths,
-                     left.digests + right.digests, partitions, left.lf_only and right.lf_only)
+    return merged
 
 
 # 函数用途: 整体读入并核验一个 run（头、桶表与逐桶摘要），返回其表（引用放在 partitions[0]）。
