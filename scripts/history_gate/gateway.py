@@ -138,6 +138,9 @@ class Client:
             status, receipt = self.post(body)
             if status == 200 and receipt.get("control_state") == "completed":
                 return receipt
+            # 正好停在子代理起步的一刻，产品两分钟后答“退出无法确认”，此后不再变。这也是真实历史的一种。
+            if receipt.get("error_code") == "STOP_PHYSICAL_EXIT_UNCONFIRMED":
+                return receipt
             if status != 202 or time.monotonic() >= deadline:
                 raise ValueError(f"{command} 未完成，HTTP {status}，{receipt}")
             # measured: 测试机上停两个子代理加一条后台命令，0.5 秒问一次约 3 到 20 次
