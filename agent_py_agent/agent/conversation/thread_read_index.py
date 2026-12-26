@@ -142,7 +142,10 @@ class ThreadReadIndex(SessionListIndex):
         target = self._rt_info
         key = "work:" + path.stem
         state = ""
-        if error:
+        if error and error.get("error_code") == "THREAD_INDEX_RECORD_TOO_LARGE":
+            # 这里只知道单步配额不足。交给后台完整读口，核实前不计入任何一类。
+            self._rt_put_meta(conn, "check:" + path.stem, 1)
+        elif error:
             state = "unreadable"
         elif thread and public_thread(thread.get("metadata"), thread.get("owner_home"), str(target.owner_root)):
             state = "visible"
@@ -225,6 +228,46 @@ class ThreadReadIndex(SessionListIndex):
         self._rt_put_meta(conn, "work_prune", after)
         return after == "work;"
 
+    # 函数用途: 超额项有自己的主键范围，普通发布不必重扫所有会话。
+    def _pending_checks(self, conn, limit):
+        return conn.execute(
+            "SELECT key FROM conv_list_meta WHERE index_kind='threadlist' AND conv_scope=? "
+            "AND key>'check:' AND key<'check;' ORDER BY key LIMIT ?",
+            (self._rt_info.conv_scope, limit),
+        ).fetchall()
+
+    # 函数用途: 用完整读者区分真坏件和大会话，同事务补准活动顺序、归属与计数。
+    def _check_deferred(self, conn, budget):
+        pending = self._pending_checks(conn, _REBUILD_BATCH)
+        if not pending:
+            return True
+        generation = int(self._rt_meta(conn, "generation"))
+        changed = False
+        for (key,) in pending:
+            if budget is not None and budget.exhausted():
+                break
+            name = key[6:]
+            if budget is not None:
+                budget.charge(entries=1)
+            if is_opaque_id(name, kind="thread_id"):
+                path = self.root / (name + ".json")
+                version = _stamp(path)
+                if version != "missing":
+                    if budget is not None:
+                        budget.charge(size=_source_size(path))
+                    thread, error = self.threads._load_path_report(path, clone=False, use_cache=False)
+                    payload = thread.to_dict() if thread else {}
+                    if thread:
+                        payload["workspace_root"] = _workspace(thread.workspace_root)
+                    self._rt_record(conn, path, generation, (version, payload, error))
+                    changed = True
+            conn.execute("DELETE FROM conv_list_meta WHERE index_kind='threadlist' AND conv_scope=? AND key=?",
+                         (self._rt_info.conv_scope, key))
+        if changed:
+            self._rt_put_meta(conn, "revision", int(self._rt_meta(conn, "revision")) + 1)
+            self._rt_put_meta(conn, "work_ready", self._work_source(conn))
+        return not self._pending_checks(conn, 1)
+
     # 函数用途: 旧名单未记录可见条数，沿原维护配额按文件名续建；并发发布单独更新自己的成员。
     def _backfill_work(self, conn, budget):
         source = self._work_source(conn)
@@ -236,10 +279,10 @@ class ThreadReadIndex(SessionListIndex):
             self._rt_put_meta(conn, "work_build", build)
         pruned = self._prune_work(conn, prune, budget)
         rows = conn.execute(
-            "SELECT path FROM threadlist_entries WHERE conv_scope=? AND path>? ORDER BY path LIMIT ?",
+            "SELECT path,sort_at FROM threadlist_entries WHERE conv_scope=? AND path>? ORDER BY path LIMIT ?",
             (self._rt_info.conv_scope, after, _REBUILD_BATCH),
         ).fetchall()
-        for (name,) in rows:
+        for name, sort_at in rows:
             if budget is not None and budget.exhausted():
                 break
             after = name
@@ -251,6 +294,9 @@ class ThreadReadIndex(SessionListIndex):
                     budget.charge(size=_source_size(path))
                 thread, error = self.threads._load_path_report(path, clone=False, use_cache=False)
                 self._work_member(conn, path, thread.to_dict() if thread else None, error)
+                # 不认识待核标记的旧写者会把超额项的活动时间写成零。
+                if sort_at == 0 and thread and thread.updated_at and self._oversize(path):
+                    self._rt_put_meta(conn, "check:" + path.stem, 1)
         else:
             if len(rows) < _REBUILD_BATCH and pruned:
                 self._rt_put_meta(conn, "work_build", "")
@@ -276,15 +322,12 @@ class ThreadReadIndex(SessionListIndex):
                     thread, error = self.threads.load_report(name)
                     if thread is not None and not error:
                         selected.append((thread.updated_at, name + ".json", name))
-            if scope is not None and self._work_current(conn):
+            if scope is not None:
                 unreadable = int(self._rt_meta(conn, "work_unreadable", "0"))
                 available = bool(selected) or int(self._rt_meta(conn, "work_visible", "0")) > 0
             else:
-                # 未升级的索引把损坏记录放在时间零，合法的零时间会话要逐条排除。
-                paths = (conn.execute("SELECT path FROM entries WHERE sort_at=0") if scope is None else
-                         conn.execute("SELECT path FROM threadlist_entries WHERE conv_scope=? AND sort_at=0", (scope,)))
-                unreadable = sum(1 for (name,) in paths if name.endswith(".json")
-                                 and is_opaque_id(name[:-5], kind="thread_id") and self.threads.load_report(name[:-5])[1])
+                # 旧库的坏件和超额项都记在时间零，快照已经排除了这类库。
+                unreadable = 0
                 available = bool(selected)
             if not available:
                 available = any(row is not None for _, row, error in _activity_rows(self.threads, conn, scope))
@@ -296,8 +339,6 @@ class ThreadReadIndex(SessionListIndex):
             if source is None or source[1] is None or owner_home != os.path.realpath(self._rt_info.owner_root):
                 return None
             conn, scope = source
-            if not self._work_current(conn):
-                return None
             size = int(self._rt_meta(conn, "work_visible", "0"))
             errors = int(self._rt_meta(conn, "work_unreadable", "0"))
             version = (self._rt_meta(conn, "page_epoch"), self._rt_meta(conn, "directory"),
@@ -343,7 +384,8 @@ class ThreadReadIndex(SessionListIndex):
                 conn = stack.enter_context(kept_files.readonly_snapshot(target.owner_root))
                 if conn is not None and kept_files._query_family_enabled_in_db(conn, target.marker_family, "user"):
                     if (self._rt_meta(conn, "complete") == "1"
-                            and self._rt_meta(conn, "directory") == self._rt_kept_dir_stamp(conn)):
+                            and self._rt_meta(conn, "directory") == self._rt_kept_dir_stamp(conn)
+                            and self._work_current(conn) and not self._pending_checks(conn, 1)):
                         yield conn, target.conv_scope
                     else:
                         yield None
@@ -353,7 +395,8 @@ class ThreadReadIndex(SessionListIndex):
                     ready, changed = self._readonly_index_ready(conn)
                     if changed:
                         _record_probe_repair_hints(self.path, changed)
-                    if ready:
+                    # 旧独立库没有待核标记，零时间行可能是超额的最新会话。
+                    if ready and conn.execute("SELECT 1 FROM entries WHERE sort_at=0 LIMIT 1").fetchone() is None:
                         yield conn, None
                         return
             yield None
@@ -366,7 +409,7 @@ class ThreadReadIndex(SessionListIndex):
                 rows.sort(key=lambda row: row.updated_at, reverse=True)
                 return [row for row in rows if include(row)][:limit], len(errors)
             conn, scope = source
-            indexed = scope is not None and self._work_current(conn)
+            indexed = scope is not None
             unreadable = int(self._rt_meta(conn, "work_unreadable", "0")) if indexed else 0
             result = []
             for name, thread, error in _activity_rows(self.threads, conn, scope):
@@ -586,6 +629,7 @@ class ThreadReadIndex(SessionListIndex):
                     self._rt_meta(ro_conn, "complete") == "1"
                     and self._rt_meta(ro_conn, "directory") == self._rt_kept_dir_stamp(ro_conn)
                     and self._work_current(ro_conn)
+                    and not self._pending_checks(ro_conn, 1)
                 ):
                     return {"coverage": "complete", "side_effects": "projection_only"}
             with kept_files.transaction(t.owner_root, scope="user", durable=False) as conn:
@@ -595,6 +639,8 @@ class ThreadReadIndex(SessionListIndex):
                     complete = self._rt_refresh(conn, budget=budget)
                     if complete and not self._work_current(conn):
                         complete = self._backfill_work(conn, budget)
+                    if complete:
+                        complete = self._check_deferred(conn, budget)
                 finally:
                     self._uncached_refresh = False
                 ended = self._rt_meta(conn, "passes_completed", "0") != passes

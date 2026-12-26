@@ -17,6 +17,7 @@ from agent_py_agent.agent.conversation.models import ConversationThread
 from agent_py_agent.agent.conversation.self_map_work import register_work_section, work_projection
 from agent_py_agent.agent.conversation.session_list_index import SessionListIndex
 from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.agent.conversation.thread_read_index import publish_thread
 from agent_py_agent.agent.tooling import self_map_tool as maps
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.home_layout import home_paths
@@ -25,7 +26,7 @@ from agent_py_agent.agent.user_space.owner_resolver import (
     ensure_owner_home,
     home_paths_with_owner,
 )
-from agent_py_agent.tests.test_hist_lists import _home, _measure, _public_page
+from agent_py_agent.tests.test_hist_lists import _home, _measure, _old_list, _public_page
 
 
 # 函数用途: 两种户根各跑一遍相同的存储合同。
@@ -164,3 +165,53 @@ def test_work_generation(tmp_path, identity):
         counts.append(calls)
     print("stale_actual_expected", stale, "work_page", counts)
     assert not stale and counts == [5, 5]
+
+
+# 函数用途: 正常大会话和同样超额的坏记录同时存在，完整读口和工具需返回同一排序和坏件数。
+def test_large_thread_is_not_unreadable(tmp_path, identity):
+    counts = []
+    wrong = []
+    for size in (200, 2000):
+        agent = _home(tmp_path / str(size), size, identity)
+        store = agent.conversation_store
+        large = replace(store.threads.require("here"), thread_id="aaa-large", updated_at=25000.0,
+                        metadata={"text": "x" * 1_048_576})
+        store.threads.write(large)
+        assert store.threads.require(large.thread_id).updated_at == large.updated_at
+        broken = store.storage.thread_path("bad-large")
+        kept_files.write(broken, b'{"bad":' + b" " * 1_048_576)
+        publish_thread(store.threads, broken)
+        tool = listing.ListOwnerSessionsTool(agent)
+        expected = _old_list(agent, 5)
+        assert expected["sessions"][0]["thread_id"] == large.thread_id and expected["unreadable_records"] == 1
+        before = json.loads(tool.execute({"limit": 5}).output)
+        if before != expected:
+            page = _work_rows(agent)
+            wrong.append((size, before["sessions"][0]["thread_id"], before["unreadable_records"],
+                          page[1:3] if page else None))
+            continue
+        _check_projection(agent)
+        done, repaired = _measure(store.threads, store.threads._get_read_index().maintain)
+        assert done["coverage"] == "complete" and repaired == 2
+        page, work = _settle(agent, size)
+        assert page[1:3] == (size + 3, 1) and page[0][0].thread_id == large.thread_id
+        threads = agent.conversation_store.threads
+        outcome, listed = _measure(threads, lambda: tool.execute({"limit": 5}))
+        assert outcome.ok and json.loads(outcome.output) == expected
+        assert threads.audit_candidates([large.thread_id]) == ([large.thread_id], 1, True)
+        _check_projection(agent)
+        # 旧版只能发布零时间占位，没有待核标记，同样要能补准。
+        owner = agent.home_paths.owner_home_dir
+        store = agent.conversation_store
+        path = store.storage.thread_path(large.thread_id)
+        old = SessionListIndex(store.storage.threads_dir, kind="thread", reader=threads._get_read_index()._read)
+        with kept_files.transaction(owner, scope="user"):
+            kept_files.write(path, json.dumps(replace(large, updated_at=26000.0).to_dict()).encode())
+            old.publish(path)
+        expected = _old_list(agent, 5)
+        assert json.loads(tool.execute({"limit": 5}).output) == expected
+        assert _settle(agent, size)[0][1:3] == (size + 3, 1)
+        assert json.loads(tool.execute({"limit": 5}).output) == expected
+        counts.append((work, listed, repaired))
+    print("large_wrong", wrong, "work_list_repair", counts)
+    assert not wrong and counts[0] == counts[1] and counts[0][0] == 5 and counts[0][1] <= 24
