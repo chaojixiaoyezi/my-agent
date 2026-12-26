@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import os
+import sqlite3
 import stat
 import threading
 import time
@@ -19,11 +20,13 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
 from errno import ELOOP
 from pathlib import Path
 from typing import Any
 
 from ...artifacts.registry_projection_cache import _retained_tree_bytes
+from ...common.home_paths import owner_run_storage_key
 from ...common.nofollow_fs import (
     _openat_file,
     _supports_dir_fd,
@@ -410,6 +413,116 @@ def _discard_artifact_source_scan(key, scan):
             _ARTIFACT_SOURCE_SCANS.pop(key)
 
 
+# 函数用途: 仅接受本户唯一的运行绑定，按工作区写者使用的任务号和日期定位。
+def _run_index_hints(scope, run_id, task_id):
+    from ...user_space import kept_files
+    from ...user_space.home_indexes import _read_current_task_ref
+
+    root = scope.owner_root
+    dates = set()
+    with kept_files.readonly_snapshot(root, deadline=TOOL_OUTPUT_INDEX_DEADLINE.get()) as conn:
+        if conn is not None:
+            rows = conn.execute(
+                "SELECT t.task_id,t.created_at,a.created_at FROM agent_runs a INDEXED BY idx_agent_runs_run_id "
+                "CROSS JOIN task_runs r ON r.task_run_id=a.task_run_id "
+                "CROSS JOIN tasks t ON t.task_id=r.task_id WHERE a.run_id=? AND t.owner_id=?",
+                (run_id, scope.owner_id),
+            )
+            row = rows.fetchone()
+            if row is not None:
+                if rows.fetchone() is not None or (task_id and task_id != row[0]):
+                    return None
+                task_id = row[0]
+                dates.update((row[1], row[2]))
+            elif task_id:
+                row = conn.execute("SELECT created_at FROM tasks WHERE task_id=? AND owner_id=?",
+                                   (task_id, scope.owner_id)).fetchone()
+                if row is not None:
+                    dates.add(row[0])
+    if not task_id:
+        return None
+    located = _read_current_task_ref(scope, task_id)
+    folders = set()
+    if located is not None:
+        if len(located["paths"]) > 1 or located["coverage"]["index_errors_total"]:
+            return None
+        folders.update(root / path for path in located["paths"])
+    # 旧 tasks 的目录名不含任务号，不能用运行日期排除同名旧来源。
+    if _index_path_generation(root / "tasks") is not None:
+        if os.scandir not in os.supports_fd:
+            return None
+        descriptor = open_directory_beneath(root, ("tasks",), require_dir_fd=True)
+        try:
+            with os.scandir(descriptor) as entries:
+                if next(entries, None) is not None:
+                    return None
+        finally:
+            os.close(descriptor)
+    key = owner_run_storage_key(task_id)
+    for stamp in dates:
+        day = datetime.fromtimestamp(stamp).date()
+        for date in (day - timedelta(days=1), day, day + timedelta(days=1)):
+            folders.add(root / "runs" / date.isoformat() / key)
+    return task_id, folders
+
+
+# 函数用途: 定位线索不授予读取权，复核原状态、户根、规范目录及唯一性后才读索引。
+def _target_run_index(root, trusted_root, request, query):
+    from ...conversation.task_locator import validate_task_location
+    from ...user_space.home_indexes import task_ref_lookup_scope
+
+    run_id = query.artifact_ref.partition(":")[0] if query.resolved_ref is None else request.run_id
+    if not run_id or trusted_root != root or _verify_trusted_artifact_root(trusted_root):
+        return None
+    task_id = request.task_id if run_id in (request.run_id, request.task_id) else ""
+    try:
+        scope = task_ref_lookup_scope(trusted_root)
+        hints = _run_index_hints(scope, run_id, task_id)
+        if hints is None:
+            return None
+        task_id, folders = hints
+        target = None
+        for folder in folders:
+            check_tool_output_index_deadline()
+            relative = folder.relative_to(root)
+            if len(relative.parts) != 3 or relative.parts[0] != "runs" or ".." in relative.parts:
+                return None
+            if validate_task_location(root, folder, task_id) is not None:
+                if target is not None:
+                    return None
+                target = folder / "work" / "blobs" / "tool_outputs" / "index.jsonl"
+        if target is not None:
+            return target, task_id, run_id
+    # keep: 运行绑定缺失、库不可用或日期损坏时仍由原游标逐源核验
+    except (OSError, ValueError, OverflowError, TypeError, sqlite3.Error):
+        return None
+
+
+# 函数用途: 只提前返回完整匹配且无冲突的行，重复、别名及未命中继续走原来的有界查找。
+def _target_run_record(scan, root, trusted_root, request):
+    hint = _target_run_index(root, trusted_root, request, scan.query)
+    if hint is None:
+        return None
+    path, task_id, run_id = hint
+    scan.refresh(root, trusted_root, path)
+    rows = scan.records.get(path, ())
+    if len(rows) != 1 or scan.errors or not rows[0].exact_match or rows[0].error is not None:
+        return None
+    record = rows[0].record
+    if (record.get("task_id") != task_id or (record.get("run_id") or task_id) != run_id
+            or not _record_allowed_for_read_scope(record, request)):
+        return None
+    registered = Path(str(record.get("path") or ""))
+    if registered.parent != path.parent:
+        return None
+    if scan.query.resolved_ref is None:
+        if record.get("scoped_call_id") != scan.query.artifact_ref:
+            return None
+    elif registered != scan.query.resolved_ref or not _exact_scope_matches([record], request):
+        return None
+    return path, deepcopy(record)
+
+
 def _scan_exact_artifact_sources(root, trusted_root, primary, hint, request, artifact_ref, *, query=None):
     directory = primary.parent
     manifest = directory / TOOL_OUTPUT_SEALED_MANIFEST_NAME
@@ -435,8 +548,6 @@ def _scan_exact_artifact_sources(root, trusted_root, primary, hint, request, art
                 raise ToolOutputIndexLookupTimeout
             scan.update_owner(sealed, witness)
         scan.scan(root, trusted_root, scan.owner_pending, "owner_position")
-        if scan.history is None:
-            scan.history = historical_tool_output_index_paths(root)
         absent_binding = None
         if hint is False:
             primary_before = _index_path_generation(primary)
@@ -457,6 +568,17 @@ def _scan_exact_artifact_sources(root, trusted_root, primary, hint, request, art
                 scan.errors.pop(primary, None)
                 scan.observations[primary] = primary_before, None
                 absent_binding = binding
+        if scan.history is None:
+            if not scan.records and not scan.errors:
+                scan.refresh(root, trusted_root, primary)
+                if not scan.records and not scan.errors:
+                    targeted = _target_run_record(scan, root, trusted_root, request)
+                    if targeted is not None:
+                        path, record = targeted
+                        if (generations == generations_now() and witness == owner_witness_now()
+                                and all(scan.observations[p][0] == _index_path_generation(p) for p in (primary, path))):
+                            return PreparedToolOutputArtifactRead(request, root, artifact_ref, (path,), record)
+            scan.history = historical_tool_output_index_paths(root)
         scan.scan_history(root, trusted_root)
         scan.validate(root, trusted_root)
         refreshed = revalidate_historical_tool_output_index_paths(scan.history)

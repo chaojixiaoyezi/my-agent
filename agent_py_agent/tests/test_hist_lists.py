@@ -207,3 +207,79 @@ def test_decision_window(tmp_path, identity):
             assert current["owners"][0]["usage"]["calls"] == 3 and not current["observations"]["entries"]
     print("audit_records", counts)
     assert counts[0] == counts[1] and max(counts[1]) <= 6
+
+
+# 函数用途: 模拟同一日期已结束的运行，留一个主索引找不到的真实输出，其他运行没有大输出。
+def _archive(root, size, identity):
+    from datetime import datetime
+
+    from agent_py_agent.agent.common.home_paths import owner_run_storage_key
+    from agent_py_agent.agent.memory_archive.artifact import reader
+    from agent_py_agent.tests.test_memory_artifact_read import _write_externalized_tool_output
+
+    base = home_paths(root / "home")
+    home = home_paths_with_owner(base, ensure_owner_home(base.root, identity))
+    owner = home.owner_home_dir
+    at = datetime.fromisoformat("2026-05-01T12:00:00").timestamp()
+    day = owner / "runs" / "2026-05-01"
+    task, run = "task-at-end", "run-at-end"
+    with kept_files.transaction(owner, scope="user") as conn:
+        for i in range(size + 1):
+            tid, rid = (task, run) if i == size else (f"t-{i}", f"r-{i}")
+            (day / owner_run_storage_key(tid)).mkdir(parents=True)
+            conn.execute("INSERT INTO tasks(task_id,owner_id,created_at,updated_at) VALUES(?,?,?,?)",
+                         (tid, home.owner_id, at, at))
+            conn.execute("INSERT INTO task_runs(task_run_id,task_id,status,created_at,updated_at) "
+                         "VALUES(?,?,'completed',?,?)", (tid, tid, at, at))
+            conn.execute("INSERT INTO agent_runs(agent_run_id,task_run_id,run_id,status,created_at,updated_at) "
+                         "VALUES(?,?,?,'completed',?,?)", (rid, tid, rid, at, at))
+    target = day / owner_run_storage_key(task) / "work"
+    target.mkdir()
+    state = {"owner_id": home.owner_id, "task_id": task, "run_id": run, "status": "DONE"}
+    (target / "state.json").write_text(json.dumps(state))
+    path = _write_externalized_tool_output(target, run_id=run, task_id=task, content="完整制品正文" * 50)
+    request = reader.ReadToolOutputArtifactRequest(
+        owner, f"{run}:call-artifact", run_id=run, task_id=task, scope_mode="current_run", index_lookup_timeout_ms=30000,
+    )
+    return owner, path, request
+
+
+# 函数用途: 数实际探测的索引路径，校验旧选择器、物理引用、同名冲突、晚发布、跨户及读取权限。
+@pytest.mark.parametrize("identity", [OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "ou_archive")])
+def test_artifact_target(tmp_path, identity):
+    from agent_py_agent.agent.memory_archive.artifact import reader
+    from agent_py_agent.tests.test_memory_artifact_read import _write_externalized_tool_output
+
+    counts = []
+    for size in (200, 2000):
+        owner, path, request = _archive(tmp_path / str(size), size, identity)
+        index = path.with_name("index.jsonl")
+        primary = owner / "blobs/tool_outputs/index.jsonl"
+        old_paths = (primary, index)
+        samples = []
+        for query in (request, replace(request, artifact_ref=str(path)), replace(request, run_id="", task_id="", scope_mode="")):
+            with patch.object(reader, "_index_path_generation", wraps=reader._index_path_generation) as probes:
+                result = reader.read_tool_output_artifact(query)
+            samples.append(probes.call_count)
+            expected = reader._find_index_record(owner, query.artifact_ref, query, index_paths=old_paths)
+            plan = reader.PreparedToolOutputArtifactRead(query, owner, query.artifact_ref, old_paths, expected)
+            assert result == reader.read_tool_output_artifact(query, prepared=plan)
+            assert result["ok"] and result["content"] == "完整制品正文" * 50
+        counts.append(samples)
+        denied = reader.read_tool_output_artifact(replace(request, run_id="other-run"))
+        assert denied["error_code"] == "tool_permission_denied"
+        # 同一引用在旧目录也有，任务登记有冲突时仍按旧顺序解析。
+        legacy = owner / "tasks" / "2026-05-01" / "former" / "work"
+        legacy_path = _write_externalized_tool_output(legacy, task_id=request.task_id, run_id=request.run_id,
+                                                       content="旧版新发布" * 30)
+        with index.open("ab") as output:
+            output.write(index.read_bytes())
+        assert reader.read_tool_output_artifact(request)["content"] == "旧版新发布" * 30
+        remote = tmp_path / str(size) / "outsider"
+        outside = _write_externalized_tool_output(remote, task_id=request.task_id, run_id=request.run_id,
+                                                  content="不能读到其他人的制品" * 50)
+        index.unlink()
+        index.symlink_to(outside.with_name("index.jsonl"))
+        assert legacy_path.exists() and reader.read_tool_output_artifact(request)["content"] == "旧版新发布" * 30
+    print("artifact", counts)
+    assert counts[0] == counts[1] and max(counts[1]) <= 30
