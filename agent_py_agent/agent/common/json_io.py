@@ -465,6 +465,7 @@ def write_private_text_file_atomic_unlocked(
     replace_once: bool = False,
     preserve_bytes: bool = False,
     durable: bool = True,
+    sync_parent: bool = True,
 ) -> None:
     kept = _kept_files()
     if kept.active_ref(path) is not None:
@@ -489,7 +490,7 @@ def write_private_text_file_atomic_unlocked(
         else:
             _replace_with_retry(tmp, path, keep_mode=False)
         replaced = True
-        if durable:
+        if durable and sync_parent:
             _sync_parent_directory(path)
     finally:
         if not replaced:
@@ -659,11 +660,25 @@ def write_private_json_file_atomic(path: Path, payload: object, *, sort_keys: bo
 # 函数用途: 持锁场景下以仅本人可读写的权限原子替换一个 JSON 文件。
 def write_private_json_file_atomic_unlocked(path: Path, payload: object, *, sort_keys: bool = True,
                                             durable: bool = True) -> None:
-    write_private_text_file_atomic_unlocked(
-        path,
-        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=sort_keys) + "\n",
-        durable=durable,
-    )
+    write_private_text_file_atomic_unlocked(path, _private_json_text(payload, sort_keys), durable=durable)
+
+
+def _private_json_text(payload: object, sort_keys: bool) -> str:
+    return json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=sort_keys) + "\n"
+
+
+def write_private_json_siblings_unlocked(files: dict[Path, object]) -> None:
+    """调用方已持各文件锁。逐个同步和替换，后一个失败也要同步已发表的目录项。"""
+    if len({path.parent for path in files}) > 1:
+        raise ValueError("合并同步的文件必须在同一目录")
+    published = None
+    try:
+        for path, payload in files.items():
+            write_private_text_file_atomic_unlocked(path, _private_json_text(payload, True), sync_parent=False)
+            published = path
+    finally:
+        if published is not None:
+            _sync_parent_directory(published)
 
 
 # LLM: 少数既有入口（Gateway 队列文件）原来不带尾换行；要把它们改成私有写又不改内容，

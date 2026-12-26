@@ -4,7 +4,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from agent_py_agent.agent.artifacts import registry, registry_locator as locator
+from agent_py_agent.agent.artifacts import registry
+from agent_py_agent.agent.artifacts import registry_locator as locator
 from agent_py_agent.agent.runtime_db.recovery_guard import retire_parked_runtime_connections
 from agent_py_agent.tests.test_ask_flush import _sync_count
 

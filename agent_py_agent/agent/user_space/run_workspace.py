@@ -17,6 +17,7 @@ from ..common.json_io import (
     workspace_pin_publication,
     write_private_json_file_atomic,
     write_private_json_file_atomic_unlocked,
+    write_private_json_siblings_unlocked,
     write_private_text_file_atomic,
     write_private_text_file_atomic_unlocked,
 )
@@ -335,7 +336,18 @@ def activate_run_workspace(
         # 每次工作工具都会重新晋升。仅同一已激活执行、冻结合同及私有身份文件完全一致时，
         # updated_at 仍表示上次投影变更；不把每次工具调用变成一次新激活。
         repeated = _same_workspace_projection(paths, request, current, payload) if same_activation else None
-        if repeated is None:
+        created = False
+        if not existing and not paths.state_json.exists():
+            # 只合并首次发布。续作仍须逐字段核实并保留已有引用，不能拿初始状态替换。
+            with locked_json_path(paths.state_json):
+                if not paths.state_json.exists():
+                    with workspace_pin_publication(paths.state_json):
+                        write_private_json_siblings_unlocked({
+                            paths.workspace_json: payload,
+                            paths.state_json: _task_state_payload(request),
+                        })
+                    created = True
+        if not created and repeated is None:
             # 同一任务原先冻结的交付位置和会话库不能从重启后的配置推断。
             write_private_json_file_atomic_unlocked(paths.workspace_json, payload)
     paths = replace(paths, delivery_contract=payload.get("delivery_contract"))
@@ -343,10 +355,10 @@ def activate_run_workspace(
     _write_seed_file(paths.collab_messages_jsonl, "")
     _write_seed_file(paths.collab_findings_jsonl, "")
     _activate_artifact_manifest(paths.artifact_manifest_json, request)
-    if repeated is None:
-        _activate_task_state(paths.state_json, request)
-    else:
+    if repeated is not None:
         _activate_task_state(paths.state_json, request, repeated=repeated)
+    elif not created:
+        _activate_task_state(paths.state_json, request)
     if not same_activation:
         append_private_jsonl_records(paths.timeline_jsonl, [_timeline_payload(request)], sort_keys=True)
     return paths

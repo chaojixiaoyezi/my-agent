@@ -427,8 +427,8 @@ def test_workspace_cut_preserves_contract_and_recovers_seeds(tmp_path, monkeypat
     )
     calls = _sync_count(monkeypatch)
     paths = workspace.activate_run_workspace(root, request)
-    # 身份和首次状态各等两次（文件和目录）。空的状态文件会让这个人以后每轮整理都停住，所以它不能省。
-    assert 0 < len(calls) <= 4
+    # 身份和首次状态各同步一次正文，共用一次目录同步。
+    assert len(calls) == (2 if os.name == 'nt' else 3)
     updated = replace(request, delivery_contract={"task_workspace": {"output_dir": str(home / "changed")}})
     old = paths.workspace_json.read_bytes()
     seeds = [paths.state_json, paths.artifact_manifest_json, paths.task_yaml, paths.collab_blackboard_md,
