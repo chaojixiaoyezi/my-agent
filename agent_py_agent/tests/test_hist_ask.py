@@ -195,3 +195,89 @@ def test_memory_window(tmp_path, monkeypatch):
                 report["semantic_window_truncated"]) == expected
     print("memory 50 queries identical, VM", work)
     assert work[1] <= work[0] + 500
+
+
+# 函数用途: 针对旧版大绑定文件，确保一次通知只查覆盖索引，不读取排在正文后面的字段。
+@pytest.mark.parametrize("kind", ["local", "feishu"])
+def test_notice_version(tmp_path, kind):
+    import subprocess
+    import sys
+
+    from agent_py_agent.agent.conversation.store import ConversationStore
+    from agent_py_agent.agent.gateway_parts import http_handlers as handlers
+    from agent_py_agent.agent.user_space import kept_files
+    from agent_py_agent.tests.test_asset_usage_store import _owners
+
+    probes = []
+    for n in (5_000, 50_000):
+        root = _owners(tmp_path / str(n))[kind].owner_home_dir
+        store = ConversationStore(root / "conversations", initialize=False)
+        path = store.storage.bindings_path
+        body = json.dumps({f"key-{i}": f"thread-{i}" for i in range(n)}).encode()
+        try:
+            with kept_files.writable_process_scope():
+                kept_files.write(path, body, mtime_ns=17)
+                first = handlers._capture_notice_path_stamps((path,))
+                with kept_files.transaction(root, scope="user") as conn:
+                    statements = []
+                    conn.set_trace_callback(statements.append)
+                    try:
+                        assert first is not None and first == handlers._capture_notice_path_stamps((path,))
+                    finally:
+                        conn.set_trace_callback(None)
+                    plans = [r[3] for sql in statements if "kept_files" in sql
+                             for r in conn.execute("EXPLAIN QUERY PLAN " + sql)]
+                    assert plans
+                    print("notice plan", kind, n, plans)
+                    probes.append(sum("kept_files" in row and "COVERING" not in row for row in plans))
+                subprocess.run([sys.executable, "-B", "-c", """
+from pathlib import Path
+import sys
+from agent_py_agent.agent.user_space import kept_files
+with kept_files.writable_process_scope():
+    kept_files.write(Path(sys.argv[1]), sys.stdin.buffer.read(), mtime_ns=17)
+""", str(path)], input=body.replace(b"thread-1", b"thread-2"), check=True)
+                second = handlers._capture_notice_path_stamps((path,))
+                assert second is not None and second != first
+                kept_files.remove(path)
+                assert handlers._capture_notice_path_stamps((path,)) != second
+        finally:
+            kept_files.close_connections(root)
+    assert probes == [0, 0]
+
+
+# 函数用途: 同一个根底下有大量非直属历史，查直属子代理不能再展开孙辈的正文。
+def test_notice_tree(tmp_path, monkeypatch):
+    from agent_py_agent.agent.local_storage import control_plane
+    from agent_py_agent.agent.local_storage.control_plane_models import AgentRunRecord
+    from agent_py_agent.agent.local_storage.store import LocalStore
+    from agent_py_agent.tests.test_s4_5n_notices_verified_read_cache import _ids
+
+    decoded = []
+    original = control_plane.agent_run_from_row
+
+    # 函数用途: 记录曾经为通知读取的完整子代理数。
+    def read(row):
+        decoded.append(row["run_id"])
+        return original(row)
+
+    counts = []
+    for n in (1_000, 10_000):
+        store = LocalStore(tmp_path / str(n) / "local_store" / "local.db")
+        with store._connection() as conn:
+            conn.executemany(control_plane.AGENT_RUN_UPSERT_SQL, (
+                control_plane._run_values(AgentRunRecord(
+                    run_id=f"deep-{i}", root_task_id="task", parent_run_id="child", depth=2, status="DONE",
+                )) for i in range(n)))
+            conn.commit()
+        child = AgentRunRecord(run_id="child", root_task_id="task", parent_run_id="task", depth=1)
+        store.upsert_agent_run(child)
+        decoded.clear()
+        with monkeypatch.context() as watch:
+            watch.setattr(control_plane, "agent_run_from_row", read)
+            assert _ids(store, {"task"}) == ["child"]
+        counts.append(len(decoded))
+        store.upsert_agent_run(AgentRunRecord(run_id="next", root_task_id="task", parent_run_id="task", depth=1))
+        assert set(_ids(LocalStore(store.db_path), {"task"})) == {"child", "next"}
+    print("notice decoded", counts)
+    assert max(counts) <= 1
