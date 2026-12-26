@@ -429,3 +429,43 @@ def test_host_pack_keeps_the_original_due_time(tmp_path, finished, monkeypatch):
         assert (calls.total(), pack.call_count) == (0, 0)
     finally:
         kept_files.close_connections(paths.root, scope="gateway")
+
+
+# 函数用途: 通过到期索引的真实提交通知核实期限，只有上次已经发表的未来期限可以免重写。
+@HISTORY
+@OWNERS
+def test_scheduler_same_future_due(tmp_path, relative, finished):
+    context, _, index = context_for(tmp_path)
+    path = _history(tmp_path / "owners" / relative, finished)
+    hints = loops._OwnerWakeHints(context)
+    owner = hints._runtime_owner(path)
+    identity = dict(zip(("provider", "kind", "id"), owner, strict=True))
+
+    # 函数用途: 按投影工位领取本次通知，不论一轮里发了几次都只有最新一项。
+    def deliver():
+        notice = hints._due_notices.popitem(last=False)
+        hints._due_notice_inflight = notice
+        hints._refresh_due_notice(*notice, 1)
+
+    future = time.time() + 600
+    try:
+        index.publish_due(identity, future, now=1)
+        deliver()
+        assert hints.index.row(owner)["next_job_due_at"] == future
+        index.publish_due(identity, future, now=2)
+        with patch.object(hints.index, "note_deadline", wraps=hints.index.note_deadline) as write:
+            deliver()
+        earlier = future - 60
+        index.publish_due(identity, earlier, now=3)
+        with patch.object(hints.index, "note_deadline", side_effect=BlockingIOError("busy")):
+            deliver()
+        assert hints._hint_failures == 1
+        index.publish_due(identity, earlier, now=4)
+        deliver()
+        assert hints.index.row(owner)["next_job_due_at"] == earlier
+        index.publish_due(identity, 0, now=5)
+        deliver()
+        assert hints.index.row(owner)["next_job_due_at"] is None
+        assert write.call_count == 0
+    finally:
+        hints.close()

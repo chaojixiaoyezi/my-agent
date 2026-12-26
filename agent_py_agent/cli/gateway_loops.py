@@ -3590,6 +3590,7 @@ class _OwnerWakeHints:
         return self.due_index.next_due_at(owner, deadline=deadline)
 
     def _refresh_due_notice(self, owner, generation, budget):
+        publishing = False
         try:
             due = self._read_owner_due(owner, budget)
             with self._notice_lock:
@@ -3599,7 +3600,11 @@ class _OwnerWakeHints:
                     if self._due_notice_inflight != (owner, generation):
                         return  # 读期间有新提交或 owner 已退役，旧观察不布防。
                     key = (owner, "scheduler_due")
-                    if self._armed.get(key) != due:
+                    previous = self._armed.get(key)
+                    # 仍读权威到期行。只省去已经布防且尚未到点的同一时刻，过期、撤销照常传递。
+                    if due is not None and previous == due and due > time.time():
+                        return
+                    if previous != due:
                         self._note_scheduler_warmup(owner, due)
                     self.timer.schedule(key, due)
                     revision = next_hint_revision()
@@ -3607,8 +3612,14 @@ class _OwnerWakeHints:
                         self._armed.pop(key, None)
                     else:
                         self._armed[key] = due
+                        publishing = True
             self.index.note_deadline(owner, "scheduler_due", due, revision=revision)
         except Exception as exc:
+            if publishing:
+                # 定时器照常叫醒，只撤回没有成功登记的去重依据。
+                with self._notice_lock:
+                    if self._armed.get(key) == due:
+                        self._armed.pop(key, None)
             self._hint_failures += 1
             logging.getLogger(__name__).warning(
                 "SCHEDULER_DUE_NOTICE_REFRESH_FAILED error_type=%s effect_outcome=projection_committed "
