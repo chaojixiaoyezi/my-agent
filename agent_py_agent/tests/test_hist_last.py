@@ -44,6 +44,9 @@ def test_finish_started_owner(history, monkeypatch, product_clock):
         released.extend(retire._verify_owner_retirement(rows, OrderedDict())[0])
     assert (len(checked), len(released)) == (2, 2)
     assert released == expected
+    repo = RuntimeRepository(history / "runtime.db")
+    repo.upsert_wake(root_task_id="t1", next_due_at=1)
+    assert wake.owner_retirement_readiness(history) is wake.OwnerRetirementState.PRESENT
 
 
 # 函数用途: 损坏的调度记录留在池内，复查越等越久，收到活动立即再核实。
@@ -227,11 +230,12 @@ def test_storage_current(stores, capsys):
 
 # 函数用途: 原有复核节拍上不空转，五分钟对账和新唤醒仍然逐一进入规划。
 def test_idle_step(paths, monkeypatch, product_clock, capsys):
+    import os
     import time
     from threading import Event
     from unittest.mock import patch
 
-    from agent_py_agent.agent.common import cache_freshness
+    from agent_py_agent.agent.common import cache_freshness, step_looks
     from agent_py_agent.agent.conversation.models import ConversationThread
     from agent_py_agent.agent.conversation.runtime import BackgroundMainAgentScheduler
     from agent_py_agent.agent.conversation.store import ConversationStore
@@ -263,26 +267,33 @@ def test_idle_step(paths, monkeypatch, product_clock, capsys):
         # 函数用途: 每次都走到上一轮规划确定的复查点。
         def step(tick):
             product_clock.now = origin + tick
-            return supervisor._plan_owner_threads(key, scheduler, 2, active_threads=set(), active_agents=set(),
-                                                  planned_at=start + tick, planned_mono=product_clock.now,
-                                                  deadline=product_clock.now + 2)
+            with step_looks.one_step():
+                return supervisor._plan_owner_threads(key, scheduler, 2, active_threads=set(), active_agents=set(),
+                                                      planned_at=start + tick, planned_mono=product_clock.now,
+                                                      deadline=product_clock.now + 2)
 
         try:
             for i in range(6):
                 step(i * 10)
-            with (patch.object(scheduler, "prepare_tick", wraps=scheduler.prepare_tick) as prepare,
+            with (patch.object(os, "stat", wraps=os.stat) as stat,
+                  patch.object(os, "lstat", wraps=os.lstat) as lstat,
+                  patch.object(os, "scandir", wraps=os.scandir) as scan,
+                  patch.object(scheduler, "prepare_tick", wraps=scheduler.prepare_tick) as prepare,
                   patch.object(scheduler, "ready_thread_ids", wraps=scheduler.ready_thread_ids) as ready,
                   patch.object(loops, "owner_wake_schedule", wraps=loops.owner_wake_schedule) as schedule):
                 for i in range(6, 18):
                     step(i * 10)
                 counts = prepare.call_count, ready.call_count, schedule.call_count
+                file_calls = stat.call_count + lstat.call_count + scan.call_count
                 with capsys.disabled():
-                    print("idle", counts)
-                assert not scheduler.gateway_ready_planning_incomplete()
-                store.wakes.raise_signal({"thread_id": "t", "urgency": "normal", "reason": "timer_due", "summary": "tick"})
-                assert step(173) == ["t"]
+                    print("idle", counts, "stat+lstat+scandir", file_calls)
                 # 两次原定的整分钟重验保留，其他十拍不重复打开规划。
                 assert counts == (2, 2, 2)
+                assert file_calls <= 340
+                assert scheduler.gateway_step_idle(start + 171)
+                assert not scheduler.gateway_step_idle(start + 300)
+                store.wakes.raise_signal({"thread_id": "t", "urgency": "normal", "reason": "timer_due", "summary": "tick"})
+                assert step(173) == ["t"]
         finally:
             supervisor._drop_owner_planner_scope(key)
             scheduler.close_gateway_ready_planning()
