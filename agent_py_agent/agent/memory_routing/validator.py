@@ -1,10 +1,11 @@
 
 from __future__ import annotations
 
+import stat
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from ..common.step_looks import step_real_path
+from ..common.step_looks import entry, step_real_path
 from .models import MemoryRoute
 
 VALID_INJECT_MODES = frozenset({"always", "on_hit", "never"})
@@ -114,14 +115,16 @@ def _validate_authority_path(
         findings.append(f"route '{route_label}': source_file must be relative, got {raw_path}")
         return
     try:
-        resolved_candidate = (resolved_root / candidate).resolve()
+        # 清单诊断可以共用这一步的观察。实际命中的路径在打开前独立核对。
+        resolved_candidate = step_real_path(resolved_root / candidate)
+        if not resolved_candidate.is_relative_to(resolved_root):
+            findings.append(f"route '{route_label}': source_file escapes root: {raw_path}")
+            return
+        info = entry(resolved_candidate)
     except OSError as exc:
         findings.append(f"route '{route_label}': source_file cannot be resolved ({exc})")
         return
-    if not resolved_candidate.is_relative_to(resolved_root):
-        findings.append(f"route '{route_label}': source_file escapes root: {raw_path}")
-        return
-    if not resolved_candidate.exists():
+    if info is None:
         findings.append(f"route '{route_label}': authority_path does not exist: {raw_path}")
-    elif not resolved_candidate.is_file():
+    elif not stat.S_ISREG(info.st_mode):
         findings.append(f"route '{route_label}': authority_path is not a file: {raw_path}")
