@@ -472,7 +472,7 @@ class _ActivityDiscovery:
                 self._priority_refresh = True
             # 一页就是一步：大家共用的上级文件夹只看一次，同一个库只开一次。
             with step_looks.one_step(), sqlite_request_scope():
-                if str(step_real_path(owners_dir)) != self.key:
+                if str(step_looks.step_real_directory(owners_dir)) != self.key:
                     raise ValueError(f"发现目录已换址，未使用旧登记表，请核对目录和上级链接后重新登记 {owners_dir}")
                 return self._page(owners_dir, limit=limit, after_cursor=after_cursor)
 

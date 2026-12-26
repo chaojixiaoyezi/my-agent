@@ -160,8 +160,8 @@ class QuietOwnerRevisions:
                 return watch
             finally:
                 os.close(home_fd)
+        # keep: OWNER_SOURCE_WATCH_FAILED 记录订阅失败，保留该户全路径复核，不能据此排除待办。
         except (OSError, ValueError) as exc:
-            # keep: 目录切换或无法订阅时保留全路径复核，不据此判断用户没有待办。
             logging.getLogger(__name__).warning("OWNER_SOURCE_WATCH_FAILED home=%s reason=%r 已保留逐路径检查，请检查目录权限", home, exc)
             return None
         finally:
