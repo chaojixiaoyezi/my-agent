@@ -2059,7 +2059,9 @@ class RuntimeSchemaMixin:
                 conn.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
                 conn.execute("PRAGMA wal_autocheckpoint=0")
             conn.execute("PRAGMA foreign_keys=ON")
-            conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+            # 普通读写在 connect 时已设足等待时间。短读要恢复原预算，现存库仍按精确毫秒值设置。
+            if read_only or existing_only or remaining is not None:
+                conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
         except BaseException as error:
             _close_runtime_after_error(conn, error)
             raise
