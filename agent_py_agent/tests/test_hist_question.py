@@ -188,3 +188,38 @@ def test_activation_records(tmp_path, monkeypatch):
     client.activation_ref.scope = scope
     with pytest.raises(ValueError, match="清理"):
         require(client)
+
+
+# 函数用途: 采用未运行 ANALYZE 的正式运行库表和索引。
+@contextmanager
+def _runtime_db(path):
+    from contextlib import closing
+
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+
+    repository = RuntimeRepository(path)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.row_factory = sqlite3.Row
+        assert not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='sqlite_stat1'").fetchone()
+        yield repository, conn
+
+
+# 函数用途: 轮次去重只读命中的最早一行，旧版补账不重复计数，不穿透其他根或会话。
+def test_token_lookup(tmp_path):
+    from agent_py_agent.agent.memory_archive.tokens import _first_runtime_token_total, _missing_runtime_token_turns
+
+    counts = []
+    for n in (5_000, 50_000):
+        with _runtime_db(tmp_path / f"{n}.db") as (_, conn):
+            conn.executemany("INSERT INTO tok_turns VALUES('root','session',?,?,?,'{')",
+                             ((i, str(i), str(i)) for i in range(n)))
+            conn.executemany("INSERT INTO tok_turns VALUES(?,?,?,?,?,'{}')", [
+                ("root", "session", n, "last", "101"), ("root", "session", n + 1, "last", "202"),
+                ("other", "session", n, "new", "1"), ("root", "other", n, "new", "1"),
+            ])
+            turns = [{"turn_id": tid} for tid in ("last", "new", "new")]
+            with _sql_work(conn) as work:
+                assert _first_runtime_token_total(conn, "root", "session", "last")[0] == "101"
+                assert list(_missing_runtime_token_turns(conn, "root", "session", {"turns": turns})) == turns[1:2]
+            counts.append(work[0])
+    _bounded("token turns", counts, 5)
