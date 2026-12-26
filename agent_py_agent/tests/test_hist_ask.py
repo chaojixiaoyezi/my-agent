@@ -72,3 +72,126 @@ def test_activation_after_idle(tmp_path, monkeypatch, owner):
         assert query() == [path.stem] and seen == [path.name]
     print("activation", owner, counts)
     assert counts == [0, 0]
+
+
+# 函数用途: 写入中英文、相同得分和不同范围的记忆，沿正式迁移和分批发布路径建表。
+def _memories(path, n):
+    from agent_py_agent.agent.memory_store.jsonl import JsonlMemory, MemoryRecord
+    from agent_py_agent.agent.memory_store.read_index import MemoryReadIndex
+
+    path.parent.mkdir()
+    memory = JsonlMemory(path)
+    with path.open("w", encoding="utf-8") as stream:
+        for i in range(n):
+            project = "project:archive" if i % 5 == 0 else "project:here"
+            content = f"past 旧档 {i}"
+            if i >= n - 128:
+                content = f"蓝天 月 光 apple pear AI a? café {i % 16}"
+            fact = MemoryRecord("user", content, kind="fact", entry_id=f"m-{i}",
+                                attributes={"scope_type": "project", "scope_key": project,
+                                            "subject_key": f"k-{n - i}"})
+            stream.write(fact.to_json() + "\n")
+    memory.migrate_tiers()
+    for _ in range(n // 1000 + 1):
+        if memory.rebuild_read_index()["status"] == "complete":
+            break
+    index = MemoryReadIndex(path)
+    assert index.coverage()["indexed_records"] == n
+    return index
+
+
+# 函数用途: 保留旧版检索的排序、过滤和拼接次序，独立核对每个候选身份。
+def _original_window(conn, paths, query, scopes, limit, semantic):
+    from agent_py_agent.agent.common.text_norm import fold_key
+    from agent_py_agent.agent.retrieval.lexical import tokenize
+
+    text = fold_key(query)
+    terms = list(dict.fromkeys(["z" + token.encode().hex() for token in tokenize(text)]
+                               + [t for t in (text, *text.split()) if len(t) >= 3]))[:64]
+    filters = (" AND (e.expires_at IS NULL OR e.expires_at=0 OR e.expires_at>?)"
+               " AND e.segment_path IN (SELECT value FROM json_each(?))")
+    params = [time.time(), paths]
+    if scopes is not None:
+        filters += (" AND (e.scope_type,e.scope_key) IN (SELECT json_extract(value,'$[0]'),"
+                    "json_extract(value,'$[1]') FROM json_each(?))")
+        params.append(json.dumps(sorted(scopes)))
+    params.append(limit + 1)
+    if terms:
+        expr = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
+        order = " ORDER BY +f.rank LIMIT ?" if scopes is not None else " ORDER BY rank LIMIT ?"
+        rows = conn.execute("SELECT e.id FROM entries_fts f JOIN entries e ON e.rowid=f.rowid "
+                            "WHERE entries_fts MATCH ?" + filters + order, (expr, *params)).fetchall()
+    else:
+        rows = conn.execute("SELECT e.id FROM entries e WHERE instr(e.search_text,?)>0"
+                            + filters + " ORDER BY e.id LIMIT ?", (text, *params)).fetchall()
+    recent = conn.execute("SELECT e.id FROM entries e WHERE 1=1" + filters + " ORDER BY e.rowid DESC LIMIT ?",
+                          params).fetchall() if semantic else []
+    return list(dict.fromkeys(r[0] for r in rows[:limit] + recent[:limit])), len(rows) > limit, len(recent) > limit
+
+
+# 函数用途: 比较五十问的词面和语义窗口，计数时单独观察无命中但要取最新语义候选的请求。
+def test_memory_window(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    from agent_py_agent.agent.memory_store import read_index
+
+    scopes = frozenset({("project", "project:here")})
+    questions = ["月", "光", "蓝天", "a", "AI", "pear", "apple", "café", "9+4?", "absolutely_missing",
+                 "?", "", "旧档", "past", "库存", "蓝天 apple", "!", "ai?", "ＡＩ", 'a"b']
+    questions.extend(f"蓝天 {i}" for i in range(15))
+    questions.extend(f"PEAR {i}" for i in range(15))
+    assert len(set(questions)) == 50
+    work = []
+    for n in (2_000, 20_000):
+        index = _memories(tmp_path / str(n) / "memory.jsonl", n)
+        paths = json.dumps([read_index._segment_key(seg) for seg in index.store.manifest()["segments"]])
+        statements, steps, starts = [], [0], []
+        connect = index._connect
+
+        # 函数用途: 保留实际检索语句和虚拟机工作量，避免时间波动。
+        def measured():
+            conn = connect()
+            conn.set_progress_handler(lambda: steps.__setitem__(0, steps[0] + 1), 1)
+            # 函数用途: 区分全文索引自身的分段寻址与取最新语义候选的代价。
+            def trace(sql):
+                statements.append(sql)
+                if "ORDER BY e.rowid DESC LIMIT" in sql:
+                    starts.append(steps[0])
+
+            conn.set_trace_callback(trace)
+            return conn
+
+        with monkeypatch.context() as watch:
+            watch.setattr(index, "_connect", measured)
+            rows, _ = index.query("absolutely_missing", scopes=scopes, include_semantic=True)
+            assert len(rows) == 64
+            work.append(steps[0] - starts[0])
+            print("memory total VM", n, steps[0])
+        with closing(connect()) as conn:
+            assert not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='sqlite_stat1'").fetchone()
+            for sql in statements:
+                if sql.startswith("SELECT") and " FROM entries" in sql:
+                    plan = [r[3] for r in conn.execute("EXPLAIN QUERY PLAN " + sql)]
+                    print("memory plan", n, plan)
+                    if "entries_fts MATCH" in sql:
+                        assert "VIRTUAL TABLE INDEX" in plan[0] and "INTEGER PRIMARY KEY" in plan[1]
+            for i, query in enumerate(questions):
+                selected = (scopes, None, scopes | {("project", "project:archive")}, list(scopes) * 2)[i % 4]
+                semantic = bool((i + i // 4) % 2)
+                expected = _original_window(conn, paths, query, selected, 31, semantic)
+                rows, coverage = index.query(query, limit=31, scopes=selected, include_semantic=semantic)
+                actual = ([r["id"] for r in rows], coverage["result_truncated"],
+                          coverage.get("semantic_window_truncated", False))
+                assert actual == expected, (query, actual, expected)
+        # 旧版的水位兼容，库内还没有按范围倒读的索引，过期行和脱代分片都不能占名额。
+        with closing(index._connect(write=True)) as conn, conn:
+            conn.execute("DROP INDEX IF EXISTS entries_scope_recent")
+            conn.execute("UPDATE entries SET expires_at=1 WHERE rowid=(SELECT max(rowid) FROM entries)")
+            conn.execute("UPDATE entries SET segment_path='old' WHERE rowid=(SELECT max(rowid)-1 FROM entries)")
+            expected = _original_window(conn, paths, "光", scopes, 31, True)
+        rows, report = read_index.MemoryReadIndex(index.store.path).query(
+            "光", limit=31, scopes=scopes, include_semantic=True)
+        assert ([r["id"] for r in rows], report["result_truncated"],
+                report["semantic_window_truncated"]) == expected
+    print("memory 50 queries identical, VM", work)
+    assert work[1] <= work[0] + 500
