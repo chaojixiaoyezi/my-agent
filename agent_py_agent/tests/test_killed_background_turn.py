@@ -24,10 +24,32 @@ FINISHED = "subagent_runner_finished"
 GOAL = "thread_goal_continue"
 
 
+_CLOSING = {"task_closed": ("tasks", "update_status", lambda request: request["status"] == "completed"),
+            "answer_kept": ("wakes", "cache_delivery", lambda _wake: True),
+            "answer_in_the_conversation": ("messages", "append_once", lambda request: request["role"] == "assistant")}
+
+
+def _die_after(case, part, name, this_one):
+    """这一步说完话以后，正好在做完某一件收尾的事时断电。"""
+    owner = getattr(case.store, part)
+    original = getattr(owner, name)
+
+    def last(request, *args, **kwargs):
+        result = original(request, *args, **kwargs)
+        if this_one(request):
+            os._exit(9)
+        return result
+
+    setattr(owner, name, last)
+
+
 def _first_life(root, moment, reason):
-    case = lives._open(Path(root), *(("die",) if moment == "thinking" else (lives._write(root), "die")))
+    case = lives._open(Path(root), *(("die",) if moment == "thinking" else (lives.ANSWER,) if moment in _CLOSING
+                                     else (lives._write(root), "die")))
     if moment == "tool_running":
         case.agent.tools.tools["write_file"].execute = lambda *_args, **_kwargs: os._exit(9)
+    if moment in _CLOSING:
+        _die_after(case, *_CLOSING[moment])
     thread = case.store.threads.get_or_create({
         "canonical_user_id": "user-1", "channel": "feishu", "channel_conversation_id": "chat-1", "channel_user_id": "open-1"})
     case.store.messages.append({"thread_id": thread.thread_id, "role": "user", "content": "寄信", "channel": "feishu",
@@ -67,6 +89,19 @@ def test_a_killed_background_step_is_done_after_the_start(tmp_path, clean, momen
     if moment == "tool_done":
         assert "mail.txt" in case.model.seen[0], "做完的工具要让接着做的这一步看得到"
         assert (tmp_path / "owners/local/main/mail.txt").read_text(encoding="utf-8") == "第一封\n"
+
+
+@pytest.mark.parametrize("moment", list(_CLOSING))
+def test_a_step_killed_while_closing_still_gives_its_answer_once(tmp_path, moment):
+    _die(tmp_path, moment, FINISHED)
+    case = lives._open(tmp_path, "重新汇总一遍")
+    _check_what_the_last_process_left(case.agent)
+    _later(case)
+    thread = case.store.tasks.load("task-bg").thread_id
+    said = [message.content for message in case.store.messages.recent(thread) if message.role == "assistant" and message.content]
+    assert said == ["重新汇总一遍" if moment == "task_closed" else lives.ANSWER]
+    assert len(case.model.seen) == (moment == "task_closed") and not case.store.wakes.pending()
+    assert case.store.tasks.load("task-bg").status == "completed"
 
 
 def test_a_step_that_might_be_done_twice_waits_for_the_person(tmp_path):

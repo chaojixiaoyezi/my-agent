@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -310,6 +311,12 @@ def _system_path_fields(home: Path) -> dict[str, Path]:
         "system_doctor_dir": system_dir / "doctor",
         "system_backups_dir": system_dir / "backups",
     }
+
+
+# LLM: 新目录由运行归档建立，记账按编号反查；两处必须用同一条算法，所以只写在这里。
+# 函数用途: 由运行身份算出它在 runs/<日期>/ 下的目录名，不含任何可读的用户文字。
+def owner_run_storage_key(identity: str) -> str:
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
 
 
 # LLM: 恢复材料只认这三类规范任务根（新版 runs 第二层、旧版 tasks 第二层、audits 第一层）；深度差异在这里

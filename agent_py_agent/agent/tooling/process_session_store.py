@@ -286,6 +286,13 @@ def _process_dir_stat_key(root: Path) -> tuple[int, int, int] | None:
     return (status.st_dev, status.st_ino, status.st_mtime_ns) if stat.S_ISDIR(status.st_mode) else None
 
 
+# LLM: 每条记录都整份写好再换上去，所以任何一条变了目录时间都会变；两秒内动过的目录说不准，返回空。
+# 函数用途: 给“整个目录看过一遍”的结论取依据，目录还是这个样子就不用重读每一条。
+def settled_process_folder_stamp(root: Path) -> tuple[int, int, int] | None:
+    key = _process_dir_stat_key(root)
+    return key if key is not None and cache_entry_trustworthy(key[2]) else None
+
+
 # LLM: 便宜命中(一期候选③): 只做一次 stat。条件与设计逐字对应:
 #   ① 目录身份与缓存一致;② mtime 已离开 2 秒粗粒度保护窗口(cache_freshness 唯一实现);
 #   ③ 距最近一次全量读取不足 60 秒。命中不刷新 verified_at;未命中返回 None(调用方走原路径)。

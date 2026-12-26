@@ -2055,7 +2055,7 @@ class RuntimeRepository(
         """进程已证实死亡、还没核对清楚的后台一步，和同一步里在它之前的执行；定时轮次由调度恢复核对，不在内。"""
         with self._runtime_connection() as conn:
             rows = conn.execute(
-                "SELECT ar.agent_run_id, ar.run_id, at.attempt_id, tr.task_id "
+                "SELECT ar.agent_run_id, ar.run_id, at.attempt_id, at.started_at, tr.task_id "
                 "FROM agent_attempts at INDEXED BY idx_agent_attempts_open_time "
                 "JOIN agent_runs ar ON ar.agent_run_id=at.agent_run_id AND ar.current_attempt_id=at.attempt_id "
                 "JOIN task_runs tr ON tr.task_run_id=ar.task_run_id "

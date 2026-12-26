@@ -34,7 +34,30 @@ def _hand_back(agent, repo, step) -> dict:
     records = killed_step_carry(told).records if told else ()
     facts = {row["operation_id"]: {"status": row["tool_operation_status"], "operation_type": row["tool"]}
              for row in records if "operation_id" in row}
-    return repo.recover_recorded_active_turn_attempt(
+    result = repo.recover_recorded_active_turn_attempt(
         task_id=step["task_id"], run_id=step["run_id"], operator="background-killed-turn",
         recorded_operation_facts=facts, expected_attempt_id=step["attempt_id"], expected_agent_run_id=step["agent_run_id"],
         next_step_is_told={**told, "operations": list(facts)} if told else None, unless_stopped=True)
+    if result["status"] == "recovered" and link is not None and link.status == "completed":
+        _reopen_if_unanswered(agent, step, link)
+    return result
+
+
+def _reopen_if_unanswered(agent, step, link) -> None:
+    """这一步先把任务记成完成、再存答复，断在两者之间：任务改回进行中，原来的唤醒才会接着做，不然它会被当成过期的丢掉。
+
+    答复已经存下的不动：冻结在唤醒上的由原来的重投补完，进了会话的只剩收尾。
+    """
+    from .background_delivery import cached_owner_delivery
+    from .process_events import process_completion_delivery_state
+
+    store = agent.conversation_store
+    waiting = [wake for wake in store.wakes.pending(limit=0, thread_id=link.thread_id) if wake.root_task_id == link.task_id]
+    if any(cached_owner_delivery(wake) is not None for wake in waiting):
+        return
+    if all(process_completion_delivery_state(agent, wake) for wake in waiting):
+        return  # 任务结束以后也照样处理的唤醒（后台命令退出）不靠任务状态；一条都没有的更不用改。
+    if any(message.role == "assistant" and message.created_at >= step["started_at"]
+           and message.metadata.get("task_id") == link.task_id for message in store.messages.recent(link.thread_id)):
+        return
+    store.tasks.update_status({"task_id": link.task_id, "status": "active", "expected_status": "completed"})

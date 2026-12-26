@@ -5276,7 +5276,7 @@ class _BackgroundSchedulerThreadLaneMixin:
         self._process_completions_checked = True
         if deadline is not None and agent_vars.get("_process_completion_sweep") is None:
             process_root = self._resolve_cached_process_root(agent)
-            if process_root is None:
+            if process_root is None or agent_vars.get("_process_completion_rest") is not None:
                 self._process_completions_idle_stamp = None
                 return
             stamp = _planner_dir_stat_stamp(process_root)

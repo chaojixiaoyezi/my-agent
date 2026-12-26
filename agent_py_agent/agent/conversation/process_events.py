@@ -35,6 +35,7 @@ from ..tooling.process_session_store import (
     process_completion_deadline,
     process_root_has_sessions,
     process_session_store_root,
+    settled_process_folder_stamp,
 )
 
 PROCESS_COMPLETION_REASON = "managed_process_exited"
@@ -279,6 +280,42 @@ class _ProcessCompletionSweep:
     cursor: dict = field(default_factory=dict)
     names: deque = field(default_factory=deque)
     complete: bool = False
+    stamp: tuple[int, ...] | None = None
+    open_names: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class _ProcessCompletionRest:
+    """一轮把整个目录看完的结论：目录之后没再变过，就只有这几条还可能要通知。"""
+
+    root: Path
+    stamp: tuple[int, ...]
+    names: tuple[str, ...]
+
+
+def _begin_completion_sweep(agent, store, root: Path) -> _ProcessCompletionSweep:
+    """早已结束的记录会留在目录里越积越多。目录没变就不再逐条重读；五分钟一次的清理照旧整个看一遍。"""
+    prune, stamp = _completion_prune_due(store), settled_process_folder_stamp(root)
+    # absent: 第一轮看完之前还没有结论。
+    rest = getattr(agent, "_process_completion_rest", None)
+    if not prune and rest is not None and (rest.root, rest.stamp) == (root, stamp):
+        return _ProcessCompletionSweep(root, False, names=deque(rest.names), complete=True, stamp=stamp)
+    return _ProcessCompletionSweep(root, prune, stamp=stamp)
+
+
+def _end_completion_sweep(agent, progress: _ProcessCompletionSweep) -> None:
+    unchanged = progress.stamp is not None and progress.stamp == settled_process_folder_stamp(progress.root)
+    agent._process_completion_rest = (
+        _ProcessCompletionRest(progress.root, progress.stamp, tuple(progress.open_names)) if unchanged else None)
+    agent._process_completion_sweep = None
+
+
+def _may_still_notify(store, payload) -> bool:
+    """记录文件不改写就不会再变的条件：没有收件人、已经通知过、属于插件激活或者别的会话库的，永远不用通知。"""
+    target = payload.get("completion_target") or {}
+    return bool(target) and (payload.get("activation_scope") is None and payload.get("status") != "unknown"
+                             and not payload.get("completion_notice_id")
+                             and str(target.get("store_root") or "") == str(store.storage.root))
 
 
 def _reconcile_process_completions_slice(agent, store, authority, *, enabled, deadline) -> int:
@@ -289,8 +326,7 @@ def _reconcile_process_completions_slice(agent, store, authority, *, enabled, de
         return 0
     progress = getattr(agent, "_process_completion_sweep", None)
     if progress is None or progress.root != authority.root:
-        progress = _ProcessCompletionSweep(authority.root, _completion_prune_due(store))
-        agent._process_completion_sweep = progress
+        progress = agent._process_completion_sweep = _begin_completion_sweep(agent, store, authority.root)
     if not enabled and not progress.prune:
         agent._process_completion_sweep = None
         return 0
@@ -315,6 +351,8 @@ def _reconcile_process_completions_slice(agent, store, authority, *, enabled, de
                     return sent
                 if payload is not None and enabled:
                     sent += _reconcile_process_record(store, authority, payload, root=authority.root, deadline=deadline)
+                if payload is not None and _may_still_notify(store, payload):
+                    progress.open_names.append(name)
                 if (progress.prune and payload is not None and payload["status"] in PROCESS_TERMINAL_STATUSES):
                     if time.monotonic() >= deadline:
                         return sent
@@ -322,22 +360,19 @@ def _reconcile_process_completions_slice(agent, store, authority, *, enabled, de
             except BlockingIOError:
                 return sent
             except (OSError, ValueError, TypeError, RuntimeError):
+                progress.open_names.append(name)
                 _LOG.warning("PROCESS_COMPLETION_RECORD_DEFERRED name=%s next_action=recheck_canonical_record",
                              name, exc_info=True)
             progress.names.popleft()
     if not progress.names and progress.complete:
-        agent._process_completion_sweep = None
+        _end_completion_sweep(agent, progress)
     return sent
 
 
 def _reconcile_process_record(store, authority, payload, *, root, deadline=None) -> int:
-    if payload.get("activation_scope") is not None or payload.get("status") == "unknown":
+    if not _may_still_notify(store, payload):
         return 0
-    target = payload.get("completion_target") or {}
-    if not target or payload.get("completion_notice_id"):
-        return 0
-    if str(target.get("store_root") or "") != str(store.storage.root):
-        return 0
+    target = payload["completion_target"]
     scope = payload["access_scope"]
     if target.get("thread_id") != scope.get("conversation_id"):
         _LOG.error("PROCESS_COMPLETION_SCOPE_CONFLICT session=%s", payload["session_id"])

@@ -13,9 +13,10 @@ import stat
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+from ..common.home_paths import owner_run_storage_key
 from .usage_fingerprints import SHELL_TOOL_NAMES, classify_shell_call, command_mix_bucket
 
 _LOGGER = logging.getLogger(__name__)
@@ -224,6 +225,24 @@ def _sealed_before(name: str, floor: float) -> bool:
     return last + 2 * 86400.0 < floor
 
 
+# LLM: 一轮的工具行只写进它自己的运行目录（目录名由编号算出，见 owner_run_storage_key），或者写进本户的总索引和封存段。
+#   所以按编号直接去取，不翻全部历史目录：翻一遍的开销随运行总数增长，一户几万个目录时一次要几十万次文件调用。
+#   日期目录取轮次起止日，前后各宽一天：开工前后跨零点、改时区都落在里面。
+# 函数用途: 列出一批轮次的工具行可能在的索引文件，总索引在前。
+def _round_index_paths(owner_home: Path, rounds) -> tuple[Path, ...]:
+    from ..common.tool_output_paths import check_tool_output_index_deadline, tool_output_index_paths_for_lookup, tool_output_root
+
+    check_tool_output_index_deadline()
+    runs, own = owner_home / "runs", []
+    for item in rounds:
+        first = date.fromtimestamp(item["started_at"]) - timedelta(days=1)
+        last = date.fromtimestamp(item.get("ended_at") or item["started_at"]) + timedelta(days=1)
+        for offset in range((last - first).days + 1):
+            folder = runs / (first + timedelta(days=offset)).isoformat() / owner_run_storage_key(item["run_id"])
+            own.append(tool_output_root(folder / "work") / "index.jsonl")
+    return (*tool_output_index_paths_for_lookup(owner_home, include_history=False), *dict.fromkeys(own))
+
+
 # LLM: 摘要只覆盖偏移前至多 4 KiB，用来识别"同一 inode 被原地改写"；偏移为 0 时为空串。
 # 函数用途: 计算索引文件某偏移之前一小段字节的短摘要。
 def _anchor(descriptor: int, offset: int) -> str:
@@ -328,7 +347,6 @@ def _page_rows(owner_home, path, run_ids, deadline):
 def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False, deadline=None,
                         margin_seconds=300.0, rewind_bytes=64 * 1024, track_bytes=1024 * 1024, timed_out=None):
     from ..common.tool_output_paths import ToolOutputIndexLookupTimeout
-    from ..user_space.tool_output_index import tool_output_index_paths_for_lookup
 
     wanted = frozenset(item["run_id"] for item in rounds)
     found: dict[str, dict[str, dict]] = {run_id: {} for run_id in wanted}
@@ -341,7 +359,7 @@ def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False
     wanted_bytes = frozenset(run_id.encode() for run_id in wanted)
     anchor = Path(owner_home).expanduser().resolve(strict=False)
     marks = marks if isinstance(marks, dict) else {}
-    for path in tool_output_index_paths_for_lookup(Path(owner_home)):
+    for path in _round_index_paths(anchor, rounds):
         if _sealed_before(path.name, floor):
             continue
         try:

@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
@@ -16,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ..common import step_looks
+from ..common.home_paths import owner_run_storage_key
 from ..common.json_io import append_private_jsonl_records
 from ..common.nofollow_fs import (
     NoFollowPathError,
@@ -919,10 +919,9 @@ def _run_workspace_request(agent, params, user_prompt: str) -> EnsureRunWorkspac
         raise ValueError("run workspace requires an explicit runtime identity")
     runs_root = Path(getattr(home_paths, "owner_runs_dir", target_home / "runs"))
     relative_root = runs_root.resolve(strict=False).relative_to(target_home.resolve(strict=False))
-    storage_key = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
     return EnsureRunWorkspaceRequest(
         home=target_home,
-        template=str(relative_root / "{date}" / storage_key),
+        template=str(relative_root / "{date}" / owner_run_storage_key(identity)),
         task_name=concise_task_title(user_prompt),
         user_prompt=user_prompt,
         request_id=request_id,
