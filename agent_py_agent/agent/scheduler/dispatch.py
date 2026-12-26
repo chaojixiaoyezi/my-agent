@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import time
 from collections import OrderedDict
 from collections.abc import Mapping
@@ -27,6 +28,8 @@ from .repository import (
     SchedulerStateError,
     SchedulerStoreBusyError,
     SchedulerTickBudgetExhausted,
+    _check_scheduler_write_budget,
+    _claim_matches,
     scheduler_tick_deadline,
 )
 from .schedule import log_scheduler_latency, monitor_dispatch_after, scheduler_due_owner_key
@@ -119,6 +122,7 @@ class _OrderedKeySweep:
     draft: object = None
     reservation_limit: int | None = None
     retired_generation: str | None = None
+    attention_generation: str | None = None
     reviewed_retry: tuple[str, _CancelRetry] | None = None
 
 
@@ -147,6 +151,22 @@ class _PhaseIndex:
     event: bool
     dispatch: float
     queue_deadline: float
+    local_claims: dict | None
+
+    # 函数用途: 只留一页本进程已开工的领取字段，不能跨拍持有任务正文或整本账。
+    @staticmethod
+    def _local_claims(runs):
+        if len(runs) > STORAGE_LANE_SLICE_ENTRIES:
+            return None
+        claims = {}
+        for key, run in runs.items():
+            if (run.get("status") != "running" or run.get("runner_pid") != os.getpid()
+                    or run.get("run_id") != key or not _claim_matches(run, run.get("claim_id"))):
+                return None
+            claims[key] = {name: run.get(name) for name in (
+                "status", "claim_id", "claim_epoch", "claim_expires_at", "updated_at",
+            )}
+        return claims
 
     @classmethod
     def select(cls, source, jitter, previous):
@@ -193,11 +213,12 @@ class _PhaseIndex:
                     return None
         except (TypeError, ValueError, OverflowError):
             return None
-        return cls(identity, trusted, waiting, cancel, bool(runs), due, event, dispatch, queue_deadline)
+        return cls(identity, trusted, waiting, cancel, bool(runs), due, event, dispatch, queue_deadline,
+                   cls._local_claims(runs) if trusted else None)
 
     def still_empty(self, repo, witness, jitter, now):
-        # 监督未提供本拍证据时自己复核同一代；不接受有冲突的证据，也不越过到期或活动运行。
-        if (not self.trusted or self.recover or self.cancel or self.event or now >= self.due
+        # 监督未提供本拍证据时自己复核同一代。本进程已开工的领取另在恢复阶段核实。
+        if (not self.trusted or self.local_claims is None or self.cancel or self.event or now >= self.due
                 or tuple(sorted(repo.owner.items())) != self.identity[1] or jitter != self.identity[2]):
             return False
         try:
@@ -237,6 +258,7 @@ class SchedulerTickProgress:
         self.attention_request = self._attention_seen = None
         self._healthy_channels = None
         self._retired_generation = self._attention_start_generation = None
+        self._attention_empty_generation = None
         self._reviewed_retry = None
         self.cancel_retries = OrderedDict()
         self.deleted_recheck = None
@@ -467,13 +489,14 @@ class SchedulerTickProgress:
         supervisor = getattr(service, "round_supervision", None)
         if self.phase == 0:
             self._history_offered = False
-            if self.after.get("attention") is None:
-                # 提醒要分几片看完时，开头认下的那一代留到最后一片。中途换代，收尾比对就不相等。
+            scan_attention = self.after.get("attention") is None and (
+                self.attention_request is not self._attention_seen or time.monotonic() >= self._attention_scan_after
+            )
+            if scan_attention:
+                # 下一次提醒扫描才换掉代次。历史晚几拍补齐也要能核对已经看完的同一代。
                 self._attention_start_generation = None
             if (not idle and supervisor is not None and callable(getattr(service, "_gateway_history_repair", None))
-                    and self.after.get("attention") is None and time.monotonic() < deadline
-                    and (self.attention_request is not self._attention_seen
-                         or time.monotonic() >= self._attention_scan_after)):
+                    and scan_attention and time.monotonic() < deadline):
                 self._attention_start_generation = self._trusted_attention_start(repo)
         # 让出一个分片不代表上一页已提交。保留下一阶段的游标，不能让本拍
         # 自己的监督写入把到期预留送进锁忙退避。其它 owner 仍可继续。
@@ -526,10 +549,15 @@ class SchedulerTickProgress:
                     if (name in _DISCOVERY_PHASES and page.after is None and not retrying
                             and not interval and isinstance(repo, SchedulerRepository)):
                         if name == "waiting" and self._phase_index is not None and not (
-                            self._phase_waits or self.cancel_retries or self.history_pending or any(self.after.values())
+                            self._phase_waits or self.cancel_retries or any(self.after.values())
                         ):
                             known_empty = self._phase_index.still_empty(
                                 repo, witness, service.monitor_jitter_window_seconds, now,
+                            )
+                        if known_empty and name == "recover" and self._phase_index.recover:
+                            # 同代运行没有等待、取消和派发候选。续租和历史仍须本拍现查。
+                            known_empty = repo._local_runs_current(
+                                self._phase_index.identity[0], self._phase_index.local_claims, now, page,
                             )
                         if not known_empty and (discovery is None or discovery is not repo._bounded_store_source):
                             discovery = repo._tick_store_source(asset_lock=False)
@@ -548,6 +576,9 @@ class SchedulerTickProgress:
                         if (not skip and name == "recover" and index is not None and not index.waiting
                                 and now < index.queue_deadline):
                             skip = repo._tick_history_is_new()
+                        if name == "recover" and not skip:
+                            # 缺历史证明时冷读可能用完整片。不能把尚未开始的恢复页当作已检查。
+                            _check_scheduler_write_budget(deadline)
                     elif name == "attention":
                         page.discovery = discovery
                     result = () if skip else operation(page)
@@ -635,6 +666,13 @@ class SchedulerTickProgress:
             request = self.attention_request
             if request is self._attention_seen and time.monotonic() < self._attention_scan_after:
                 return
+            if (request is self._attention_seen and not self.cancel_retries
+                    and self._attention_empty_generation is not None
+                    and self._attention_empty_generation == self._attention_start_generation
+                    and self._idle_store_generation(service.repository) == self._attention_empty_generation):
+                # 上次连暂扣的提醒也没有。独立请求、取消复查和账本换代都仍走原扫描。
+                self._attention_scan_after = time.monotonic() + _ATTENTION_WAKE_SCAN_INTERVAL_SECONDS
+                return
             page.after = _OrderedKeySweep(inputs=request)
         sweep = page.after
         repo = service.repository
@@ -642,11 +680,12 @@ class SchedulerTickProgress:
         def load_jobs():
             store = repo._tick_store_view(page)
             source = getattr(repo, "_bounded_store_source", None)
-            if (self._attention_start_generation is not None and getattr(source, "store", None) is store
-                    and getattr(source, "generation", None) == self._attention_start_generation
-                    and not store.get("runs") and not store.get("stall_batch")
-                    and not store.get("health_dispatch") and not store.get("health_due")):
-                sweep.retired_generation = getattr(source, "generation", None)
+            if (self._attention_start_generation is not None and source is not None and source.store is store
+                    and source.generation == self._attention_start_generation):
+                sweep.attention_generation = self._attention_start_generation
+                if (not store.get("runs") and not store.get("stall_batch")
+                        and not store.get("health_dispatch") and not store.get("health_due")):
+                    sweep.retired_generation = self._attention_start_generation
             return store["jobs"].items()
 
         def attention_keys(job_id, raw):
@@ -700,6 +739,7 @@ class SchedulerTickProgress:
                         continue
         if page.after is None:
             self._attention_seen = sweep.inputs
+            self._attention_empty_generation = sweep.attention_generation if sweep.draft is None else None
             self._retired_generation = sweep.retired_generation
             self._reviewed_retry = sweep.reviewed_retry if sweep.retired_generation is not None else None
             self._attention_scan_after = time.monotonic() + _ATTENTION_WAKE_SCAN_INTERVAL_SECONDS

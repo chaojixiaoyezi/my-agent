@@ -887,3 +887,173 @@ def workspace_index_statuses(state: dict, run_id: str) -> tuple[str, str]:
                     "needs_user_input": "blocked", "approval_required": "blocked"}
         run_status = outcomes.get(runtime, "unknown")
     return task_status, run_status
+
+
+# 每种索引只存当前键的位置。新行和待核行暂存原字节，终态在日期变化或轮到复核时按位置回读。
+# 函数用途: 在共享索引目录下借用短连接，沿原写门创建可重建的对账投影。
+@contextmanager
+def workspace_checks(request):
+    from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
+    from ..io.sqlite_probe import require_plain_sqlite_files
+    from ..io.sqlite_scope import (
+        DamagedProjection,
+        connect_projection_sqlite,
+        ensure_private_sqlite_beneath,
+        raise_projection_damage,
+        rebuild_damaged_projection,
+    )
+
+    home = request.home
+    path = home.global_index_dir / "workspace_checks.sqlite3"
+    try:
+        require_plain_sqlite_files(path, beneath=home.root)
+        info = path.lstat()
+    except FileNotFoundError:
+        info = request.run_write(lambda: ensure_private_sqlite_beneath(home.root, path.relative_to(home.root).parts))
+        require_plain_sqlite_files(path, beneath=home.root)
+    conn = None
+    try:
+        try:
+            conn = connect_projection_sqlite(path, timeout=0, budgeted=True)
+            conn.execute("PRAGMA trusted_schema=OFF")
+            conn.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
+            if conn.execute("PRAGMA user_version").fetchone()[0] < 2:
+                request.run_write(lambda: _install_workspace_checks(conn))
+            yield conn
+        except sqlite3.DatabaseError as exc:
+            raise_projection_damage(path, info, exc, conn)
+        finally:
+            if conn is not None:
+                conn.close()
+    except DamagedProjection as damage:
+        # 原库已关闭，沿宿主的代次门保全坏库。下片从共享原件重放，不在本片重试。
+        error, identity = damage.error, damage.identity
+        request.run_write(lambda: rebuild_damaged_projection(
+            path, error, lambda: {"source": "active_tasks.jsonl,active_runs.jsonl"}, expected_identity=identity,
+        ))
+        raise
+
+
+# 函数用途: 共享文件的消费位置、每个键的最新行和每户各日期已核到的字节位置分别建索引。
+def _install_workspace_checks(conn):
+    conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+    conn.execute("PRAGMA journal_mode=WAL")
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("""CREATE TABLE IF NOT EXISTS sources(
+            phase INTEGER PRIMARY KEY, generation INTEGER NOT NULL, token TEXT NOT NULL, stamp TEXT NOT NULL,
+            position INTEGER NOT NULL, anchor BLOB NOT NULL, discard INTEGER NOT NULL, tail INTEGER NOT NULL)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS refs(
+            phase INTEGER NOT NULL, generation INTEGER NOT NULL, owner TEXT NOT NULL, entity TEXT NOT NULL,
+            day TEXT NOT NULL, position INTEGER NOT NULL, length INTEGER NOT NULL, pending BLOB,
+            PRIMARY KEY(phase,generation,owner,entity))""")
+        conn.execute("CREATE INDEX IF NOT EXISTS by_day ON refs(phase,generation,owner,day,position)")
+        conn.execute("""CREATE INDEX IF NOT EXISTS pending_by_day ON refs(phase,generation,owner,day,position)
+                        WHERE pending IS NOT NULL""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS checked_days(
+            phase INTEGER NOT NULL, generation INTEGER NOT NULL, owner TEXT NOT NULL, day TEXT NOT NULL,
+            stamp TEXT NOT NULL, position INTEGER NOT NULL, PRIMARY KEY(phase,generation,owner,day))""")
+        # 单独建空表，升级时不在旧引用全表上建索引。首次核过的页逐片排期。
+        conn.execute("""CREATE TABLE IF NOT EXISTS reviews(
+            phase INTEGER NOT NULL, generation INTEGER NOT NULL, owner TEXT NOT NULL, day TEXT NOT NULL,
+            position INTEGER NOT NULL, due INTEGER NOT NULL, PRIMARY KEY(phase,generation,position)) WITHOUT ROWID""")
+        conn.execute("""CREATE INDEX IF NOT EXISTS due_by_day ON reviews(phase,generation,owner,day,due,position)""")
+        conn.execute("""CREATE TRIGGER IF NOT EXISTS forget_replaced_review
+            AFTER UPDATE OF position,pending ON refs WHEN OLD.pending IS NULL AND
+            (NEW.position!=OLD.position OR NEW.pending IS NOT NULL) BEGIN
+            DELETE FROM reviews WHERE phase=OLD.phase AND generation=OLD.generation AND position=OLD.position;
+            END""")
+        conn.execute("""CREATE TRIGGER IF NOT EXISTS forget_retired_review
+            AFTER DELETE ON refs WHEN OLD.pending IS NULL BEGIN
+            DELETE FROM reviews WHERE phase=OLD.phase AND generation=OLD.generation AND position=OLD.position;
+            END""")
+        conn.execute("PRAGMA user_version=2")
+
+
+# 函数用途: 拿到同一文件的共享读取进度。令牌还区分投影库被删除后从头编号的两代。
+def workspace_source(conn, phase):
+    return conn.execute("SELECT generation,token,stamp,position,anchor,discard,tail FROM sources WHERE phase=?",
+                        (phase,)).fetchone()
+
+
+# 函数用途: 读盘、解析和核对均在事务外，核实起点没被其他维护者推进才一起提交位置和行。
+def save_workspace_source(conn, phase, previous, current, rows):
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if workspace_source(conn, phase) != previous:
+            return False
+        conn.executemany("""INSERT INTO refs VALUES(?,?,?,?,?,?,?,?)
+            ON CONFLICT(phase,generation,owner,entity) DO UPDATE SET day=excluded.day,
+                position=excluded.position,length=excluded.length,pending=excluded.pending""", rows)
+        conn.execute("INSERT OR REPLACE INTO sources VALUES(?,?,?,?,?,?,?,?)", (phase, *current))
+    return True
+
+
+# 函数用途: 没有旧代时不进写门，不为每个路过的用户开启写事务。
+def outdated_workspace_checks(conn, phase, generation):
+    return conn.execute("""SELECT 1 FROM refs WHERE phase=? AND generation<?
+        UNION ALL SELECT 1 FROM checked_days WHERE phase=? AND generation<? LIMIT 1""",
+                        (phase, generation, phase, generation)).fetchone()
+
+
+# 函数用途: 按原分片上限清理已换代的位置和日期，不为替换一个文件重写整表。
+def retire_workspace_checks(conn, phase, generation, limit):
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        removed = conn.execute("""DELETE FROM refs WHERE rowid IN (
+            SELECT rowid FROM refs WHERE phase=? AND generation<? LIMIT ?)""", (phase, generation, limit)).rowcount
+        removed += conn.execute("""DELETE FROM checked_days WHERE rowid IN (
+            SELECT rowid FROM checked_days WHERE phase=? AND generation<? LIMIT ?)""",
+                                (phase, generation, limit - removed)).rowcount
+        if removed:
+            conn.execute("PRAGMA incremental_vacuum(1)")
+        return removed
+
+
+# 函数用途: 用日期键直接跨到下一组，不枚举这一天所有已确认的引用。
+def next_workspace_day(conn, scope, after):
+    return conn.execute("""SELECT day FROM refs WHERE phase=? AND generation=? AND owner=? AND day>?
+                           ORDER BY day LIMIT 1""", (*scope, after)).fetchone()
+
+
+# 函数用途: 得到曾经完整核过的日期指纹及该日最后一个本户键的字节位置。
+def workspace_day_check(conn, group):
+    return conn.execute("""SELECT stamp,position FROM checked_days
+                           WHERE phase=? AND generation=? AND owner=? AND day=?""", group).fetchone()
+
+
+# 函数用途: 已核前缀只找未结项，新增部分按字节顺序取。日期变过时前缀长度为零。
+def workspace_day_rows(conn, group, after, checked, end, limit):
+    return conn.execute("""SELECT position,length,pending FROM refs
+        WHERE phase=? AND generation=? AND owner=? AND day=? AND position>? AND position<=?
+            AND pending IS NOT NULL
+        UNION ALL SELECT position,length,pending FROM refs
+        WHERE phase=? AND generation=? AND owner=? AND day=? AND position>? AND position<=?
+        ORDER BY position LIMIT ?""", (*group, after, min(checked, end),
+                                       *group, max(after, checked), end, limit))
+
+
+# 函数用途: 先按到期日取本户一小片，再逐个按位置读行长。待核和新行已由日核查处理。
+def due_workspace_rows(conn, group, today, after, checked, limit):
+    return conn.execute("""SELECT q.due,r.position,r.length,r.pending FROM reviews q
+        CROSS JOIN refs r ON r.phase=q.phase AND r.generation=q.generation AND r.owner=q.owner
+            AND r.day=q.day AND r.position=q.position
+        WHERE q.phase=? AND q.generation=? AND q.owner=? AND q.day=?
+            AND (q.due,q.position)>(?,?) AND q.due<=? AND q.position<=?
+        ORDER BY q.due,q.position LIMIT ?""", (*group, *after, today, checked, limit))
+
+
+# 函数用途: 只收下仍指向原行的检查结果。后到的旧页不能覆盖另一个维护者刚消费的新引用。
+def save_workspace_checks(conn, scope, token, updates, days, reviews):
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        source = workspace_source(conn, scope[0])
+        if source is None or source[:2] != (scope[1], token):
+            return False
+        conn.executemany("""UPDATE refs SET pending=?
+            WHERE phase=? AND generation=? AND owner=? AND day=? AND position=?""", updates)
+        conn.executemany("""INSERT OR REPLACE INTO reviews
+            SELECT phase,generation,owner,day,position,? FROM refs
+            WHERE phase=? AND generation=? AND owner=? AND day=? AND position=? AND pending IS NULL""", reviews)
+        conn.executemany("INSERT OR REPLACE INTO checked_days VALUES(?,?,?,?,?,?)", days)
+    return True
