@@ -76,3 +76,72 @@ def test_retire_stalled_owner(history, product_clock):
     assert step() == (1, 1)
     assert 2 <= len(calls) <= 24
     assert calls[-1] - calls[-2] > calls[1] - calls[0]
+
+
+# 函数用途: 用真实用户布局恢复当天的持久续点，重启后也不能丢掉完成集。
+@pytest.fixture
+def paths(history, tmp_path):
+    from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+    from agent_py_agent.agent.user_space.owner_resolver import (
+        ensure_owner_home,
+        home_paths_with_owner,
+        owner_identity_from_owner_id,
+    )
+
+    base = ensure_my_agent_home(tmp_path)
+    identity = owner_identity_from_owner_id(history.relative_to(base.owners_dir).as_posix())
+    return home_paths_with_owner(base, ensure_owner_home(base.root, identity))
+
+
+# 函数用途: 只剩归档锁续页时，停用的全局索引不能再拉起全部存储通道和配额。
+def test_archive_only_continuation(paths):
+    from unittest.mock import patch
+
+    from agent_py_agent.agent.memory_store.retention_scan import file_fingerprint
+    from agent_py_agent.agent.user_space import owner_maintenance as work
+
+    now = 2_000_000_000
+    marker = dict(schema_generation=1, maintenance_epoch=1, last_attempt_at=now, last_daily_cleanup_at=now,
+                  apply_outcome="applied", status="success", legal_hold=False, isolated_error_count=0,
+                  retention_policy_fingerprint=file_fingerprint(paths.owner_retention_json),
+                  retention_scan_partial=False, maintenance_partial=True,
+                  daily_archive_locks={"partial": True, "cursor": {}},
+                  storage_maintenance=dict(schema_generation=1, maintenance_epoch=1, pass_started_at=now,
+                                           partial=True, continuation_pending=False, retention_deletion_safe=True,
+                                           pending_kinds=["global_indexes"], errors=[], cursors={}))
+    state = paths.owner_data_dir / "maintenance.json"
+    work._publish_marker(state, marker, (1, 0))
+    with (patch.object(work, "run_owner_storage_maintenance_slice", wraps=work.run_owner_storage_maintenance_slice) as all_stores,
+          patch.object(work, "_deferred_quota_reconciliation", wraps=work._deferred_quota_reconciliation) as quota,
+          patch.object(work, "_daily_archive_lock_page", wraps=work._daily_archive_lock_page) as page):
+        report = work.run_owner_retention_if_due(paths, now=now + 3, include_global_indexes=False)
+        assert report.carried
+        assert (all_stores.call_count, quota.call_count, page.call_count) == (0, 0, 1)
+    assert work.owner_retention_maintenance_at(paths.owner_home_dir, now=now + 6) == now + 86400
+
+
+# 函数用途: 保留取证还要读下一页，已经走完的本库清理和打包不能重开一轮。
+def test_retention_page_keeps_completed_lanes(paths):
+    from unittest.mock import patch
+
+    from agent_py_agent.agent import user_space
+    from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionReport
+    from agent_py_agent.agent.memory_store.retention_scan import file_fingerprint
+    from agent_py_agent.agent.user_space import owner_maintenance as work
+
+    now = 2_000_000_000
+    fingerprint = file_fingerprint(paths.owner_retention_json)
+    retention = MemoryRetentionReport(applied=True, actions=(), scan_partial=True, policy_fingerprint=fingerprint)
+    previous = dict(maintenance_partial=True, retention_scan_partial=True, last_attempt_at=now,
+                    last_daily_cleanup_at=now, retention_policy_fingerprint=fingerprint, legal_hold=False,
+                    storage_maintenance=dict(pass_started_at=now, continuation_pending=False, retention_deletion_safe=False,
+                                             pending_kinds=[], preservation_lanes={"pending_kinds": []},
+                                             turn_file_pack={"pending": False}, wake_ledger_pack={"pending": False},
+                                             task_record_pack={"pending": False}, quota_reconciliation={"complete": True},
+                                             deferred_reason="retention_not_safe"))
+    with patch.object(user_space, "pack_turn_files_slice", wraps=user_space.pack_turn_files_slice) as pack:
+        result = work.run_owner_storage_maintenance_slice(paths, previous, retention, now=now + 5, state_locked=True)
+        ran = set(result["preservation_lanes"]["ran"])
+        assert (len(ran & {"runtime_history", "local_events"}), pack.call_count) == (0, 0)
+    next_day = work.run_owner_storage_maintenance_slice(paths, previous, retention, now=now + 86400, state_locked=True)
+    assert {"runtime_history", "local_events"} <= set(next_day["preservation_lanes"]["ran"])
