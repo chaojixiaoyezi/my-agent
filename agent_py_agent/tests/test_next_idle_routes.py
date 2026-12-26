@@ -39,6 +39,16 @@ def test_route_witness_once_and_activation(tmp_path, relative, history, monkeypa
             print("route", relative, history, "tickets", calls.count("_read_ticket"), "chain",
                   calls.count("_chain_level_stat"), "file", sum(counts.values()), flush=True)
         assert calls.count("_read_ticket") == 1
+        # 尚未建状态库时，运行库在同一步内丢掉私有写权限也必须识别为拒绝。
+        runtime = root / "runtime.db"
+        mode = runtime.stat().st_mode
+        runtime.chmod(0o666)
+        try:
+            refused = owner_state.domain_moved(root, core_state.CURSOR)
+            assert isinstance(refused, owner_state.Refusal)
+            assert refused.code == "OWNER_STATE_PERMISSION_DENIED"
+        finally:
+            runtime.chmod(mode)
         assert raise_storage_generation(root / "runtime.db")
         source = root / "data/maintenance.json"
         source.parent.mkdir(mode=0o700, exist_ok=True)

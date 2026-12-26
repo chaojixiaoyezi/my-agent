@@ -1336,11 +1336,14 @@ def _moved_key(root, directory, runtime, main):
     return (os.getpid(), root, _identity(directory), _identity(runtime), _identity(main), main.st_ctime_ns)
 
 
-def _observe_moved(root):
+def _observe_moved(root, *, include_missing=False):
     # 这里只提供读路由提示，不授权写入。身份不明时原精确路径决定具体拒绝原因。
     try:
         main = _regular_file_stat(root / _FILE, require_owner=True)
-        if not main or not main.st_size or stat.S_IMODE(main.st_mode) != 0o600:
+        if main is None:
+            if not include_missing:
+                return None
+        elif not main.st_size or stat.S_IMODE(main.st_mode) != 0o600:
             return None
         directory = root.lstat()
         if (not stat.S_ISDIR(directory.st_mode) or directory.st_mode & 0o022
@@ -1348,6 +1351,9 @@ def _observe_moved(root):
             return None
         runtime = _regular_file_stat(runtime_db_path(root), require_owner=True)
         if runtime and runtime.st_size and not runtime.st_mode & 0o022:
+            if main is None:
+                # 缺库和无权查看不能共用 None。仅给一步内的读路由，绝不作为已迁移提示。
+                return os.getpid(), root, _identity(directory), _identity(runtime), None, None
             return _moved_key(root, directory, runtime, main)
     except (OSError, ValueError):
         return None
@@ -1403,25 +1409,28 @@ def domain_moved(owner_root: Path, domain: Domain) -> bool | Refusal:
 
 def _route(owner_root, domain):
     root = owner_root if isinstance(owner_root, Path) else Path(owner_root)
-    key = _observe_moved(root) if os.name == "posix" and root.is_absolute() and ".." not in root.parts else None
+    share = step_looks.in_step()
+    key = (_observe_moved(root, include_missing=share)
+           if os.name == "posix" and root.is_absolute() and ".." not in root.parts else None)
     item = domain.name, domain.layout_version
     hit = _MOVED.get(key)
     if hit and item in hit[1]:
         return True
-    if step_looks.in_step():
-        family = _route, root
-        step_key = os.getpid(), key
-        witness = step_looks.known_record(family, step_key)
+    if share and key is not None:
+        witness = step_looks.known_record((_route, root), key)
         if witness is not None:
             ticket, rows = witness
             row = rows.get(domain.name)
             # 已导回还要核对令牌是否消费，始终走完整现读。
             if row is None or row[2] != "exported":
+                # 共用的是迁移元数据，日志旁件的权限仍按本次读口检查。
+                _runtime_info(root)
+                _verify_sidefiles(root / _FILE)
                 moved = _movement(ticket, domain, row)
                 if not moved and domain.unversioned_delta is not None:
                     _legacy_source(root, domain.sources[0].pattern)
                 return moved
-        epoch = _moved_epoch(root, domain, step_key=step_key)
+        epoch = _moved_epoch(root, domain, step_key=key)
     else:
         epoch = _moved_epoch(root, domain)
     if epoch is None and domain.unversioned_delta is not None:
