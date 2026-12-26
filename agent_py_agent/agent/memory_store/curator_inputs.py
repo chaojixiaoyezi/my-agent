@@ -781,8 +781,8 @@ def checked_thread_revision(root, current):
         if current.dev == 0 and ref is not None:
             info = kept_files.db_path_for_root(ref.root, ref.family.scope).lstat()
             signature.append((info.st_dev, info.st_ino))
+    # keep: 来源身份不完整不生成空闲证明，原消息页仍按原有读错规则推进。
     except OSError:
-        # keep: 来源身份不完整不生成空闲证明，原消息页仍按原有读错规则推进。
         return ""
     return hashlib.blake2b(repr(signature).encode("utf-8", "surrogatepass"), digest_size=16).hexdigest()
 

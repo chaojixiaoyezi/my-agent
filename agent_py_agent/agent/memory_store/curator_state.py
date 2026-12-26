@@ -135,7 +135,7 @@ class MemoryCuratorStateStore:
     # 函数用途: 复用权威状态锁签收空日终。新请求和租约优先，不写提取游标、运行时间或额度。
     @classmethod
     def settle_idle(cls, home, *, config, timezone_name, now, commit):
-        from .curator_idle import idle_window, policy_enabled
+        from .curator_dispatch import idle_window, policy_enabled
 
         try:
             window = idle_window(home, config, timezone_name, now)
@@ -161,8 +161,8 @@ class MemoryCuratorStateStore:
                     return True
 
             return deadline if commit(advance) else None
+        # keep: 出错时不推进调度期限，仍由原策展服务处理损坏和恢复。
         except (CuratorStateCorruptError, OSError, ValueError, TypeError, KeyError, sqlite3.Error):
-            # keep: 出错时不推进调度期限，仍由原策展服务处理损坏和恢复。
             return None
 
     def defer_dispatch(self, expected, *, revision, config, now):
@@ -635,8 +635,8 @@ def curator_source_revision(home, state=None):
     try:
         owner = _model_catalog_owner(home)
         return dispatch_stamp(Path(home), state, model_catalog_generation(owner) if owner is not None else "")
+    # keep: 读不出来源版本时不延长退避，仍由原入口核实。
     except (OSError, ValueError, sqlite3.Error):
-        # keep: 读不出来源版本时不延长退避，仍由原入口核实。
         return ""
 
 
