@@ -138,11 +138,12 @@ from .runtime.guidance import (
 from .subagent import model_selection
 from .tool_ir_guidance import unforwarded_runtime_guidance
 from .tool_ir_history import (
+    ANSWER_BEFORE_INPUT_KEY,
+    DELIVERY_SEGMENTS_KEY,
     native_tool_ir_history,
     project_native_provider_messages,
     record_runtime_facts_turn_ir,
 )
-from .tool_loop import response_decision
 from .tool_loop.model_turn import (
     ModelTurnRequest,
     _stream_incomplete_retryable,
@@ -180,8 +181,6 @@ _PROVIDER_TIMEOUT_RESUME_STATE_KEY = "_provider_timeout_resume_turns"
 #     序号上, 交给下一次真正交付, 绝不能被"本轮还没交付"的中间态吞掉。
 # 消费一次即 pop; 序号不紧邻(中间插了别的模型轮)一律 fail-closed 丢弃。
 _PROVIDER_TIMEOUT_RESUME_PROBE_STATE_KEY = "_provider_timeout_resume_probe"
-# 长度续写只暂存本次 run 的原响应引用，不占用或改写超时探针槽。
-_OUTPUT_LIMIT_RESUME_SEGMENTS_STATE_KEY = "_output_limit_resume_segments"
 # 交付归属: 一次交付可能由多个 model turn 的合法答复段落合成(探针场景)。段落顺序与每段来源
 # (turn_id + 序号 + 用量 + 是否被排除)登记在这里, 供审计与验收读取;
 # 它不参与任何裁决——交付对象本身只从当前轮派生, prompt/response/usage 因此结构性同一来源。
@@ -617,6 +616,7 @@ class ProviderTimeoutProbeRollback:
     response: object
     turn_id: str = ""
     sequence: int = 0
+    finished: bool = False
 
 
 # LLM: 仅保存有可见正文、具有本轮身份的原响应；与原截断预算同上限，不改变探针登记。
@@ -628,8 +628,8 @@ def arm_output_limit_resume_segment(params: object, response: object) -> bool:
     sequence = _model_turn_sequence(params)
     if not isinstance(state, dict) or sequence <= 0 or not str(getattr(response, "text", "") or "").strip():
         return False
-    entries = state.setdefault(_OUTPUT_LIMIT_RESUME_SEGMENTS_STATE_KEY, [])
-    if not isinstance(entries, list) or len(entries) >= _TRUNCATED_OUTPUT_RESUME_COUNT:
+    entries = state.setdefault(DELIVERY_SEGMENTS_KEY, [])
+    if not isinstance(entries, list) or sum(not row.get("finished") for row in entries) >= _TRUNCATED_OUTPUT_RESUME_COUNT:
         return False
     if any(isinstance(row, dict) and row.get("sequence") == sequence for row in entries):
         return False
@@ -638,20 +638,33 @@ def arm_output_limit_resume_segment(params: object, response: object) -> bool:
     return True
 
 
-# LLM: pop 后不能再次交付；只接受当前模型轮之前的有界候选，保持原产生顺序。
-# 函数用途: 一次性取出长度续写候选及其真实来源。
+# LLM: 只在模型刚返回、后到的消息还没进入本轮时登记，覆盖上一稿；None 表示这一稿不能直接交付。
+# 函数用途: 记下被后到消息赶上的那一稿答复。
+def note_answer_before_input(params: ToolLoopExecuteParams, response: object | None) -> None:
+    state = params.live_archive_state
+    if response is None:
+        state.pop(ANSWER_BEFORE_INPUT_KEY, None)
+        return
+    state[ANSWER_BEFORE_INPUT_KEY] = {
+        "response": response, "turn_id": str(state.get("_current_model_turn_id") or ""),
+        "sequence": _model_turn_sequence(params), "finished": True,
+    }
+
+
+# LLM: pop 后不能再次交付；只接受当前模型轮之前的候选，次数上限由登记处把守，保持原产生顺序。
+# 函数用途: 一次性取出长度续写候选、已写完的前一段答复及其真实来源。
 def take_output_limit_resume_segments(params: object) -> tuple[ProviderTimeoutProbeRollback, ...]:
 
     state = getattr(params, "live_archive_state", None)
     if not isinstance(state, dict):
         return ()
-    entries = state.pop(_OUTPUT_LIMIT_RESUME_SEGMENTS_STATE_KEY, ())
+    entries = state.pop(DELIVERY_SEGMENTS_KEY, ())
     if not isinstance(entries, (tuple, list)):
         return ()
     current = _model_turn_sequence(params)
     return tuple(ProviderTimeoutProbeRollback(response=row["response"], turn_id=str(row.get("turn_id") or ""),
-                                             sequence=row["sequence"])
-                 for row in entries[:response_decision._TRUNCATED_OUTPUT_RESUME_COUNT]
+                                             sequence=row["sequence"], finished=row.get("finished") is True)
+                 for row in entries
                  if isinstance(row, dict) and type(row.get("sequence")) is int
                  and 0 < row["sequence"] <= current and row.get("response") is not None)
 

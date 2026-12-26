@@ -352,6 +352,7 @@ def test_i4_foreign_owner_media_never_enters_guidance(tmp_path, monkeypatch):
 # 函数用途: 防止一批插话被合成一个无图片归属的大包。
 def test_i3_two_inputs_keep_separate_media_ownership():
     from agent_py_agent.agent.agent_core.runtime.guidance import _inject_claimed_guidance
+    from agent_py_agent.agent.backends.tool_ir import UserTurn
     from agent_py_agent.agent.tooling.runtime_contracts import (
         ProviderToolCapability,
         ToolProtocolSnapshot,
@@ -365,8 +366,9 @@ def test_i3_two_inputs_keep_separate_media_ownership():
             "channel_message_id": f"message-{index}",
             "input_media": [{**_media_packet()["input_media"][0], "name": f"{index}.png"}]}) for index in range(2)]
     _inject_claimed_guidance(params, entries, [])
-    assert [row.input_ids for row in params.tool_ir_history] == [("guidance-0",), ("guidance-1",)]
-    assert [row.media[0]["name"] for row in params.tool_ir_history] == ["0.png", "1.png"]
+    turns = [row for row in params.tool_ir_history if isinstance(row, UserTurn)]
+    assert [row.input_ids for row in turns] == [("guidance-0",), ("guidance-1",)]
+    assert [row.media[0]["name"] for row in turns] == ["0.png", "1.png"]
     assert len(params.active_turn_user_inputs) == 2
 
 

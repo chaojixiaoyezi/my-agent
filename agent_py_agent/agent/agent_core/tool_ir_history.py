@@ -1335,6 +1335,28 @@ def record_unexecuted_response_ir(
         native_tool_ir_history(params).append(AssistantTurn(text=response_text, content_blocks=blocks))
 
 
+# 本轮已经产生、等最终答复一起交付的有序前段（原响应引用，只活在本次 run；不占用超时探针槽）。
+DELIVERY_SEGMENTS_KEY = "_output_limit_resume_segments"
+# 已经写完、却被后到的消息赶上的那一稿；消息真正进入本轮时才转成上面的前段。
+ANSWER_BEFORE_INPUT_KEY = "_answer_before_input"
+
+
+# LLM: 与长度续写共用同一份有序前段和同一个交付出口；助手轮排在后到消息之前，模型接着只需答后一句。
+#   消息没有进入本轮时不调用本函数，那一稿随下一次组装作废。副作用：写原生历史与交付前段，各一次。
+# 函数用途: 后到消息进入本轮时，把已经写完的答复留作本轮交付的前一段。
+def keep_answer_before_input(params: ToolLoopExecuteParams) -> bool:
+    state = params.live_archive_state
+    row = state.pop(ANSWER_BEFORE_INPUT_KEY, None)
+    if row is None:
+        return False
+    state.setdefault(DELIVERY_SEGMENTS_KEY, []).append(row)
+    response = row["response"]
+    record_unexecuted_response_ir(
+        params, response_text=response.text, response_content_blocks=list(response.assistant_content_blocks or []),
+    )
+    return True
+
+
 def record_tool_call_ir(
     params: object,
     *,

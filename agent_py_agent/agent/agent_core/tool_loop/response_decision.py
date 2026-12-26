@@ -192,6 +192,7 @@ _PROVIDER_TIMEOUT_RESUME_COUNT = 1
 # 与另一段写了什么、写了多长完全无关；宿主不得再引入任何"哪一段更像终答"的判断。
 _PRIOR_SEGMENT_ORIGIN = "provider_timeout_probe_prior"
 _OUTPUT_LIMIT_SEGMENT_ORIGIN = "output_limit_resume_prefix"
+_FINISHED_SEGMENT_ORIGIN = "answer_before_new_input"
 _TERMINAL_SEGMENT_ORIGIN = "terminal_response"
 _SEGMENT_TRUNCATED = "output_limit_truncated"
 _SEGMENT_EMPTY_TEXT = "empty_text"
@@ -433,6 +434,23 @@ def _take_provider_timeout_probe_rollback(params: object) -> object | None:
     from ..tool_model_generation import take_provider_timeout_resume_probe
 
     return take_provider_timeout_resume_probe(params)
+
+
+# LLM: 判据沿用正式收口：宿主状态、截断、空正文、受保护标记、来源不符、工具调用或协议错误都不算写完。
+#   文本工具协议没有助手轮历史，仍按原样整稿重写。只读，不登记、不改计数。
+# 函数用途: 判断后到消息赶上的这一稿是不是可以直接发给用户的完整答复。
+def answer_is_finished(request: ToolLoopResponseDecisionRequest) -> bool:
+    from ..model.response_provenance import response_provenance_error
+
+    response = request.response
+    if not _native_tool_use_active(request.params) or _is_runtime_status_response(response) or response.truncated:
+        return False
+    if not response.text.strip() or contains_protected_tool_marker(response.text):
+        return False
+    if response_provenance_error(request.params, response):
+        return False
+    adapted = _tool_calls_from_response(request)
+    return not adapted.calls and not adapted.violations
 
 
 def _tool_calls_from_response(
@@ -1685,7 +1703,7 @@ def _delivery_segment_rows(
     *, prefixes: tuple = (), allow_prefixes: bool = True,
 ) -> list[dict[str, object]]:
     completed = allow_prefixes and not _is_runtime_status_response(terminal) and not bool(getattr(terminal, "truncated", False))
-    sources = [(part, _OUTPUT_LIMIT_SEGMENT_ORIGIN) for part in prefixes]
+    sources = [(part, _FINISHED_SEGMENT_ORIGIN if part.finished else _OUTPUT_LIMIT_SEGMENT_ORIGIN) for part in prefixes]
     if rollback is not None:
         sources.append((rollback, _PRIOR_SEGMENT_ORIGIN))
     sources.sort(key=lambda item: int(getattr(item[0], "sequence", 0) or 0))

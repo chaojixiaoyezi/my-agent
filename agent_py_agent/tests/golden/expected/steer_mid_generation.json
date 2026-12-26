@@ -2198,7 +2198,7 @@
     "timestamp": 4,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "41fac8059678f0a1acf343d0fe3f41df6b0feddd877570d20c83bc5776f3c16f",
+    "body_hash": "a3d5e2d320740cc2f1494a7fa023454c50c07e60264ecedeb40ac539e5aa5762",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -2239,6 +2239,10 @@
         {
           "role": "user",
           "content": "# Conversation Runtime State\n{\"authority\":\"conversation_history_seed.compact_generation\",\"compact_generation\":0,\"current\":true,\"schema\":\"conversation_runtime_state.v1\",\"supersedes_prior_runtime_state\":true}"
+        },
+        {
+          "role": "assistant",
+          "content": "fixture-answer"
         },
         {
           "role": "user",
@@ -4151,6 +4155,7 @@
       "user",
       "user",
       "user",
+      "assistant",
       "user"
     ],
     "raw_index": 10
@@ -4223,7 +4228,7 @@
     "timestamp": 3,
     "event_id": "event_id#3",
     "role": "assistant",
-    "content": "fixture-answer",
+    "content": "fixture-answer\n\nfixture-answer",
     "channel": "chat",
     "created_at": 6,
     "turn_end_reason": "completed",
@@ -4258,7 +4263,7 @@
     "timestamp": 2,
     "state": "done",
     "disposition": "committed",
-    "response": "fixture-answer",
+    "response": "fixture-answer\n\nfixture-answer",
     "ok": true,
     "tool_calls": 0,
     "tool_rounds": 0,

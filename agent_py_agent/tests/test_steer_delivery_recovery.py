@@ -319,7 +319,7 @@ def test_tui_steer_survives_a_transient_failure_through_an_isolated_gateway(tmp_
 
     response = json.loads(response_path.read_text(encoding="utf-8"))
     assert backend.ingress[0].delivery in {ActiveTurnInputDelivery.ACCEPTED, ActiveTurnInputDelivery.UNKNOWN}
-    assert response["ok"] and response["response"] == "已按插话调整。"
+    assert response["ok"] and response["response"] == "第一轮回复\n\n已按插话调整。"  # 插话前已写完的答复一起交付
     assert len(backend.wires) == 3 and [wire.count(_TEXT) for wire in backend.wires] == [0, 1, 1]
     assert status.delivery is ActiveTurnInputDelivery.ACCEPTED  # 入口回执收成 consumed，TUI 不再轮询
     assert read_gateway_input_receipt(paths, backend.ingress[0].request_id).state == "consumed"

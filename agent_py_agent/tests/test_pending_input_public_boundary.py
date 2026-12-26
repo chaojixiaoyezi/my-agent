@@ -124,7 +124,9 @@ def test_consumed_pending_turn_inputs_reset_invalidation_counter_across_long_ses
     assert agent.backend.calls == total_events + 1
     assert result.runtime_status == "ok"
     assert result.runtime_reason in ("", None)
-    assert result.response == final_text
+    # 每条插话赶上的都是写完的答复，逐一留在前面；后台进程事件赶上的那一稿照旧重写。
+    kept = [f"过期的中间候选 #{call}" for call in range(2, total_events + 1, 2)]
+    assert result.response == "\n\n".join((*kept, final_text))
 
 
 # LLM: 原 claim 拒绝且 lookup 持续告警时，仍执行真实注入、生成和作废上限；第十次调用立即断言防止测试失控。

@@ -211,6 +211,7 @@ from .tool_model_generation import (
     ModelGenerateParams,
     generate_model_response,
     generate_model_response_steps,
+    note_answer_before_input,
 )
 from .tool_request_projection import tool_loop_prompt_request
 from .tool_runtime_ledger import persist_tool_runtime_ledger, write_boundary_with_runtime_ledger
@@ -491,6 +492,7 @@ def build_tool_loop_prompt(agent, params: ToolLoopExecuteParams) -> str:
     if params.consume_pending_turn_input:
         if inject_pending_turn_input(agent, params) and not _pending_turn_input_invalidates_response(agent, params):
             _reset_pending_turn_input_invalidations(params)
+        note_answer_before_input(params, None)
     assembly_started = time.monotonic()
     window_tool_context_params(agent, params)
     prompt = _render_tool_loop_prompt(agent, params)
@@ -3091,6 +3093,9 @@ def execute_tool_loop_steps(agent, params: ToolLoopExecuteParams, *, park: bool 
                         turn_end_reason="",
                     )
                     break
+                # 用户连发两句时第一句的答复常常已经写完：先留住，等后一句进入本轮再决定去留。
+                note_answer_before_input(params, final_response if response_decision.answer_is_finished(
+                    ToolLoopResponseDecisionRequest(agent, params, final_response, repair_counters)) else None)
                 continue
             natural_reply_verdict, final_response = _natural_user_reply_step(agent, params, final_response)
             if natural_reply_verdict == "retry":

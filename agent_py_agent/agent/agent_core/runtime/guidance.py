@@ -790,7 +790,15 @@ def _run_active_turn_transition(params: object, phase: str, operation):
     return operation()
 
 
+# 前一条还没答完、后一条又到时附给模型的说明：真实模型不加说明时，两条里只答一条。
+_UNANSWERED_NOTE = (
+    "【插话说明】用户在你发出答复之前又发来下面的消息。答复只发一次：前面还没有答的要求和下面的消息，"
+    "都要在这次答复里答完；下面的消息若改变或取消了前面的要求，就以它为准。"
+)
+
+
 # LLM: 精确回合锁覆盖认领到注入；每条输入独立写 UserTurn 和携带包，保留图片归属；批次仍只发一次回复分段事件。
+#   前一稿已写完时先进历史并留作交付前一段；没有写完的答复才附说明，一批只附一次。
 # 函数用途: 把已认领补充消息加入当前模型提示和原生历史，并登记稍后的消费确认。
 def _inject_claimed_guidance(
     params: object,
@@ -799,6 +807,14 @@ def _inject_claimed_guidance(
 ) -> None:
     if not entries:
         return
+    from ...conversation.guidance_reply_obligations import direct_user_input
+    from ..native_tool_protocol import native_tool_use_active
+    from ..tool_ir_history import keep_answer_before_input, native_tool_ir_history
+
+    if not keep_answer_before_input(params) and native_tool_use_active(params) and any(map(direct_user_input, entries)):
+        from ...backends.tool_ir import RuntimeFactsTurn
+
+        native_tool_ir_history(params).append(RuntimeFactsTurn(_UNANSWERED_NOTE, source="conversation.unanswered_input"))
     for entry in entries:
         _inject_guidance_user_turn(params, entry, tool_context)
     _begin_active_turn_user_reply_segment(params, _guidance_client_message_ids(entries))
