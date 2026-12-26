@@ -449,6 +449,8 @@ def test_workspace_cut_preserves_contract_and_recovers_seeds(tmp_path, monkeypat
 @pytest.mark.parametrize("owner", ["local/main", "providers/feishu/users/synthetic"])
 # 函数用途: 库内单页按旧的完整列表表达；历史迁移或要求打包时先发表独立成员，此后不再降回列表。
 def test_short_history_and_pack_boundary(tmp_path, monkeypatch, owner):
+    from dataclasses import replace
+
     from agent_py_agent.agent.conversation import ConversationStore, task_history
     from agent_py_agent.agent.conversation.models import TASK_LINK_PACK_ORIGIN
     from agent_py_agent.agent.user_space.home_layout import home_paths
@@ -481,6 +483,19 @@ def test_short_history_and_pack_boundary(tmp_path, monkeypatch, owner):
         store.tasks.bind(dict(request, task_id="last"))
         assert tuple(task_history.iter_all(path, after)) == ("second", "packed", "last")
         assert not task_history.selected_members(path, after, {"first"})
+
+        current = store.threads.create(owner_id=owner, owner_home=str(root), title="随消息晋升")
+        store.threads.write(replace(current, last_user_message_id="message", last_user_request_id="current"))
+        store.tasks.bind(dict(request, thread_id=current.thread_id, task_id="current"), pack_origin=TASK_LINK_PACK_ORIGIN)
+        store.tasks.update_status({"task_id": "current", "status": "completed"})
+        saved = reopened.threads.require(current.thread_id)
+        assert saved.task_history_version == 0 and saved.task_ids == ("current",)
+        assert reopened.tasks.heal_broken_links(saved)["complete"]
+        migrated = store.threads.require(current.thread_id)
+        assert migrated.task_history_version == 1
+        target = store.storage.thread_path(current.thread_id)
+        assert task_history.selected_members(target, migrated, {"current"}) == ("current",)
+        assert task_history.history_root(target).joinpath(*task_history._member_parts("current")).is_file()
 
 
 # 函数用途: 旧分页的追加与总量无关。清单发表前中断，旧成员都可读，再写时覆盖未发表的位置。
@@ -677,3 +692,18 @@ def test_missing_public_copy_is_not_a_replay_request(tmp_path, monkeypatch):
             display_archive.read_display_archive_page(store, ref, 0)
         assert error.value.code == "DISPLAY_ARCHIVE_UNAVAILABLE"
         assert display_archive.read_display_archive_page(store, prior, 0)["rows"][0]["text"] == "旧页"
+
+
+# 函数用途: 个人库已经存在也可能仍有未接管的散件，收尾是否单独同步以这一条事实的实际去向为准。
+def test_final_fact_waits_outside_managed_rows(tmp_path, monkeypatch):
+    from agent_py_agent.agent.memory_archive.runtime_fact_source import RuntimeFactSourceRequest, write_runtime_fact_source
+
+    calls = _sync_count(monkeypatch)
+    for phase in ("tool_loop", "final"):
+        calls.clear()
+        root = write_runtime_fact_source(RuntimeFactSourceRequest(
+            root=tmp_path, request_id="original", run_id="run", task_id="task", phase=phase,
+            response_text="独立终答", durable=False,
+        ))
+        assert bool(calls) == (phase == "final")
+        assert json.loads((Path(root) / "task.json").read_bytes())["runtime_progress"]["phase"] == phase

@@ -24,7 +24,6 @@ from ..tooling.operation_verification import (
     redact_executed_operation_labels,
 )
 from ..turn_end import TurnEndReason, infer_turn_end_reason
-from ..user_space import kept_files
 from ..user_space.context_bundle_artifacts import (
     MainContextBundleArtifactUpdateRequest,
     update_main_context_bundle_artifacts,
@@ -167,8 +166,7 @@ class FinalizationService:
                     source=ctx.source,
                     phase="final",
                     # 受管主回合的事实和定位页随同一份运行库的收口提交落盘。独立文件仍当场同步。
-                    durable=not (ctx.attempt_id and ctx.context_scope != "task_local"
-                                 and kept_files.is_enabled(root, scope="user")),
+                    durable=not ctx.attempt_id or ctx.context_scope == "task_local",
                     tool_rounds=ctx.tool_rounds,
                     executed_tools=list(ctx.executed_tools or []),
                     latest_archive_refs=_latest_archive_refs(ctx.archive_tool_calls or []),

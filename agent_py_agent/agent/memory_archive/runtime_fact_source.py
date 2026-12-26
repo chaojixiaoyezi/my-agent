@@ -162,17 +162,19 @@ def write_runtime_fact_source(request: RuntimeFactSourceRequest) -> str:
     with locked_json_path(_runtime_fact_fence_path(root.parent)):
         # 目录退休后再获准的写者在同一互斥边界内重建目录，再发布事实与locator。
         ensure_private_dir(root)
+        # 按这条记录实际落在哪判断。一个人已启用运行库，并不表示这类事实已完成接管。
+        durable = request.durable or request.phase == "final"
         previous = _read_json_dict(task_path) if request.incremental else None
         fact_doc = _runtime_fact_payload(request, previous=previous)
         if _turn_pack_origin(task_path, previous):
             fact_doc[TURN_PACK_ORIGIN_KEY] = TURN_PACK_ORIGIN
-        if request.durable:
+        if durable:
             _write_json_atomic(task_path, fact_doc)
         elif _progress_unchanged(root, _fact_text(fact_doc)):
             return str(root)
         else:
             _write_json_atomic(task_path, fact_doc, durable=False)
-        update_locator(root.parent, root.name, fact_doc, limit=_MAX_FACT_FILES, durable=request.durable)
+        update_locator(root.parent, root.name, fact_doc, limit=_MAX_FACT_FILES, durable=durable)
     return str(root)
 
 
