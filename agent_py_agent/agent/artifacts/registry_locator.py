@@ -1,9 +1,11 @@
 """原产物登记簿的派生定位索引；路径不是授权，读取仍重核原登记及运行归属。"""
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
+import re
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -108,20 +110,28 @@ def publish_record(root, record):
     with connection(owner) as db:
         _put(db, owner, root, record)
     parts = _pending_parts(record.artifact_id, root)
+    unlink_file_beneath(owner, parts, durable=False)
+    _remove_empty_folder(owner, parts[:-1])
+
+
+def _remove_empty_folder(owner, parts):
+    # 枚举后同一编号仍可能增加待办，只由 rmdir 判断此刻是否为空。
     try:
-        unlink_file_beneath(owner, parts, durable=False)
         if _supports_dir_fd():
-            descriptor = open_directory_beneath(owner, parts[:-2])
+            descriptor = open_directory_beneath(owner, parts[:-1])
             try:
-                os.rmdir(parts[-2], dir_fd=descriptor)
+                os.rmdir(parts[-1], dir_fd=descriptor)
             finally:
                 os.close(descriptor)
         else:
-            _portable_directory(owner, parts[:-1], create=False).rmdir()
-    except FileNotFoundError:
-        pass
-    except OSError:
-        pass  # 目录中仍有同ID的其它根待核，不删除其pending。
+            _portable_directory(owner, parts, create=False).rmdir()
+    except FileNotFoundError:  # absent: 已由其他发表者移除，不能再计一次
+        return False
+    except OSError as exc:
+        if exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
+            return False
+        raise
+    return True
 
 
 def _put(db, owner, root, record):
@@ -150,8 +160,10 @@ def settle_pending_for_handoff(owner, check, counts):
     """停服交接才按固定目录层级检查遗留待办。1208 会逐个解码，不能交给它空文件。"""
     parent = ('data', 'artifacts', 'locator_pending')
     for shard in list_names_beneath(owner, parent):
+        empty_shard = bool(re.fullmatch('[0-9a-f]{2}', shard))
         for key in list_names_beneath(owner, (*parent, shard)):
             folder = (*parent, shard, key)
+            empty = shard == key[:2] and bool(re.fullmatch('[0-9a-f]{64}', key))
             for name in list_names_beneath(owner, folder):
                 parts = (*folder, name)
                 raw = read_bytes_beneath(owner, parts, max_bytes=16385)
@@ -163,6 +175,17 @@ def settle_pending_for_handoff(owner, check, counts):
                             counts["empty_pointers"] += 1
                         continue
                 if raw is not None:
+                    empty = False
                     item = _pending_item(raw)
                     if key != hashlib.sha256(item['artifact_id'].encode()).hexdigest() or shard != key[:2]:
                         raise ValueError('ARTIFACT_LOCATOR_PENDING_ID_MISMATCH')
+            if empty:
+                check()
+                if _remove_empty_folder(owner, folder):
+                    counts["empty_folders"] += 1
+                    continue
+            empty_shard = False
+        if empty_shard:
+            check()
+            if _remove_empty_folder(owner, (*parent, shard)):
+                counts["empty_folders"] += 1

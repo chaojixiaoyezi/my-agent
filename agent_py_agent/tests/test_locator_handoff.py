@@ -1,5 +1,6 @@
 """停服交接后，1208 可以直接解析遗留的定位提示。"""
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -19,6 +20,7 @@ def test_export_leaves_locator_database_closed(tmp_path, monkeypatch, capsys, si
         home = ctx.home / "owners" / owner
         _history(home, 0, size)
         retire_parked_runtime_connections(home.joinpath(*locator._PARTS))
+        _empty_pointer(home, "leftover")
     opened = []
     connect = locator.connect_projection_sqlite
 
@@ -27,7 +29,22 @@ def test_export_leaves_locator_database_closed(tmp_path, monkeypatch, capsys, si
         return connect(path, timeout=timeout)
 
     monkeypatch.setattr(locator, "connect_projection_sqlite", observe)
-    assert wiring.main(["storage", "export-back", "--all", "--json"]) == 0, capsys.readouterr().out
+    listed = []
+    names = locator.list_names_beneath
+
+    def observe_listing(home, parts):
+        if len(parts) == 5:
+            listed.append((home, parts))
+        return names(home, parts)
+
+    monkeypatch.setattr(locator, "list_names_beneath", observe_listing)
+    first = _export(capsys)
+    assert len(listed) == 2
+    listed.clear()
+    again = _export(capsys)
+    assert listed == []
+    assert first["locator_cleanup"] == {"empty_pointers": 2, "empty_folders": 4}
+    assert "locator_cleanup" not in again
     assert opened == []
 
 
@@ -60,6 +77,7 @@ def test_stopped_export_settles_only_empty_pointers(tmp_path, monkeypatch, capsy
     else:
         assert rc == 0, steps
         assert not pointer.exists()
+        assert not pointer.parent.exists() and untouched.parent.exists()
         assert steps[-1]["reason"] == "ok" and steps[-1]["locator_cleanup"]["empty_pointers"] == 1
         assert all("没有待导回" not in step["message"] for step in steps)
         assert _ref(home, record.artifact_id)[1] == "late"
@@ -101,3 +119,34 @@ def test_cleanup_counts_current_handoff_separately_from_history(tmp_path, monkey
     assert "本次" in current["message"] and "上次" in current["message"]
     assert current["batch"] == prior["batch"] and current["at"] == prior["at"]
     assert _export(capsys) == prior
+
+
+@pytest.mark.parametrize("owner", [wiring.LOCAL, wiring.USER])
+def test_cleanup_keeps_new_pointer_and_unmanaged_folder(tmp_path, monkeypatch, capsys, owner):
+    ctx = wiring.setup_toy(tmp_path.resolve(), monkeypatch)
+    home = ctx.home / "owners" / owner
+    request = replace(_request(home, owner, "current"), artifact_id="current")
+    record = registry.register_artifact(request)
+    retire_parked_runtime_connections(home.joinpath(*locator._PARTS))
+    locator.prepare_record(request.workspace_root, record)
+    pointer = home.joinpath(*locator._pending_parts(record.artifact_id, request.workspace_root))
+    valid = pointer.read_bytes()
+    pointer.write_bytes(b"")
+    unknown = pointer.parent.with_name("other")
+    unknown.mkdir()
+    old = _empty_pointer(home, "already_empty")
+    old.unlink()
+    unlink = locator.unlink_file_beneath
+
+    def replace_after_removal(home, parts):
+        removed = unlink(home, parts)
+        assert removed and home.joinpath(*parts) == pointer
+        pointer.write_bytes(valid)
+        return removed
+
+    monkeypatch.setattr(locator, "unlink_file_beneath", replace_after_removal)
+    result = _export(capsys)
+    assert not old.parent.exists()
+    assert result["locator_cleanup"] == {"empty_pointers": 1, "empty_folders": 2}
+    assert pointer.read_bytes() == valid and unknown.is_dir()
+    assert "locator_cleanup" not in _export(capsys)

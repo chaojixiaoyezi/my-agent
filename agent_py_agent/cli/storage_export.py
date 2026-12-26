@@ -180,8 +180,9 @@ def _emit(args, step, reason="ok", *, short_bodies=None, receipt=None, code=None
             payload["release"] = release
         payload.update(message=text, code=code, gateway=gateway, pending=pending)
     if locator_cleanup:
-        payload["locator_cleanup"] = dict(locator_cleanup)
-        note = f"本次清理了 {locator_cleanup['empty_pointers']} 个空产物定位提示。"
+        cleared, folders = locator_cleanup["empty_pointers"], locator_cleanup["empty_folders"]
+        payload["locator_cleanup"] = {"empty_pointers": cleared, "empty_folders": folders}
+        note = f"本次清理了 {cleared} 个空产物定位提示和 {folders} 个空目录。"
         if receipt is not None:
             note += "以下为上次交接记录。"
         text += note
