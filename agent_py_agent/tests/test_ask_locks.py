@@ -482,3 +482,41 @@ def test_question(tmp_path, monkeypatch, channel):
     assert 0 < counts[1] <= counts[0] + 8
     # 起点每次至少 354 笔，这两个库的借用读应减半。全线程系统锁另由整机测量。
     assert max(counts) <= 175
+
+# 函数用途: 用原版 1208 进程在同一个合成用户目录改写会话，重新接管后不沿用回退前的版本。
+def test_reopen_after_1208_write(person):
+    from queue import SimpleQueue
+
+    from agent_py_agent.tests._old_release_trees import release_1208
+
+    owner, store, path = person
+    release = release_1208()
+    with sqlite_connection_scope(True):
+        assert store.threads.require(path.stem).title == "起点"
+    kept_files.close_connections(owner, scope="user")
+    assert path in kept_files.export_all(owner, scope="user")
+    kept_files.close_connections(owner, scope="user")
+    change = """
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+from agent_py_agent.agent.conversation.store import ConversationStore
+
+old = ConversationStore(Path(sys.argv[2]), initialize=False)
+current = old.threads.require(sys.argv[3])
+assert current.title == "起点"
+old.threads.write(replace(current, title="旧版写入"))
+assert old.threads.require(current.thread_id).title == "旧版写入"
+"""
+    subprocess.run([sys.executable, "-I", "-c", change, str(release), str(store.storage.root), path.stem], check=True)
+    reopened = ConversationStore(store.storage.root)
+    with sqlite_connection_scope(True):
+        assert reopened.threads.require(path.stem).title == "旧版写入"
+        assert json.loads(kept_files.read(path))["title"] == "旧版写入"
+    # 大批原件由同一个后台队列在提交后收走，接管成功时尚未删完。
+    finished = SimpleQueue()
+    kept_files._OLDER_REMOVER.later(lambda: finished.put(True))
+    assert finished.get()
+    assert not path.exists()
