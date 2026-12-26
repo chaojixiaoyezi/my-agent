@@ -1,0 +1,202 @@
+"""按真实路径查询次数验证人格权限、工具根和任务投影，计数窗口不含造数。"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import threading
+from collections import Counter
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from agent_py_agent.agent.capability._agents_contract_fields import AgentsContractError
+from agent_py_agent.agent.capability.agents_source_host import build_agents_source_repository
+from agent_py_agent.agent.capability.persona_repository import PersonaRepository
+from agent_py_agent.agent.common import step_looks
+from agent_py_agent.agent.common.home_paths import home_paths
+from agent_py_agent.agent.conversation.models import ThreadTaskLink
+from agent_py_agent.agent.conversation.store_layout import ConversationStorage
+from agent_py_agent.agent.path_access_policy import DEFAULT_DANGEROUS_PATH_ROOTS, PathAccessPolicy
+from agent_py_agent.agent.user_space.owner_resolver import (
+    OwnerIdentity,
+    ensure_owner_home,
+    home_paths_with_owner,
+)
+
+_watch = threading.local()
+
+
+# 函数用途: 系统审计补齐内置 open 和目录枚举，os.open 由包装器单计。
+def _audit(event, args):
+    if (event in {"os.scandir", "os.listdir", "sqlite3.connect"} or
+            (event == "open" and args[1] is not None)) and hasattr(_watch, "calls"):
+        _watch.calls[event] += 1
+
+
+sys.addaudithook(_audit)
+
+
+# 函数用途: 仅在被测线程、被测操作内计数，保持 dir_fd 等系统能力判断。
+@contextmanager
+def _count_calls(monkeypatch):
+    calls = Counter()
+    original_stat, original_lstat, original_open, original_link = os.stat, os.lstat, os.open, os.readlink
+
+    # 函数用途: 统计跟随和不跟随链接的查询。
+    def counted_stat(path, *, dir_fd=None, follow_symlinks=True):
+        if hasattr(_watch, "calls"):
+            calls["stat"] += 1
+        return original_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+    # 函数用途: 统计逐级解析和链接检查。
+    def counted_lstat(path, *, dir_fd=None):
+        if hasattr(_watch, "calls"):
+            calls["lstat"] += 1
+        return original_lstat(path, dir_fd=dir_fd)
+
+    # 函数用途: 统计目录、文件和只取名字的打开。
+    def counted_open(path, flags, mode=0o777, *, dir_fd=None):
+        if hasattr(_watch, "calls"):
+            calls["os.open"] += 1
+        return original_open(path, flags, mode, dir_fd=dir_fd)
+
+    # 函数用途: 统计链接和内核句柄路径查询。
+    def counted_link(path, *, dir_fd=None):
+        if hasattr(_watch, "calls"):
+            calls["readlink"] += 1
+        return original_link(path, dir_fd=dir_fd)
+
+    with monkeypatch.context() as patch:
+        wrappers = {original_stat: counted_stat, original_lstat: counted_lstat,
+                    original_open: counted_open, original_link: counted_link}
+        for attr in ("supports_dir_fd", "supports_fd", "supports_follow_symlinks"):
+            supported = getattr(os, attr)
+            patch.setattr(os, attr, supported | {wrappers[key] for key in supported if key in wrappers})
+        for original, wrapped in wrappers.items():
+            patch.setattr(os, original.__name__, wrapped)
+        _watch.calls = calls
+        try:
+            yield calls
+        finally:
+            del _watch.calls
+
+
+# 函数用途: 两类使用者都保留旧任务链接和一条坏记录，新增操作用同一份真实目录布局。
+@pytest.fixture(scope="module", params=["local", "feishu"])
+def homes(request, tmp_path_factory):
+    identity = (OwnerIdentity.local_main() if request.param == "local"
+                else OwnerIdentity.provider_user("feishu", "ou_ask"))
+    pair = []
+    for count in (200, 2_000):
+        root = tmp_path_factory.mktemp(f"ask-{request.param}-{count}").resolve() / "home"
+        home = home_paths_with_owner(home_paths(root), ensure_owner_home(root, identity))
+        storage = ConversationStorage(home.owner_home_dir / "conversations", initialize=False)
+        storage.tasks_dir.mkdir(exist_ok=True, parents=True)
+        for number in range(count):
+            link = ThreadTaskLink("history", f"closed-{number}", "历史记录", status="completed")
+            storage.task_path(link.task_id).write_text(json.dumps(link.to_dict()), encoding="utf-8")
+        storage.task_path("damaged").write_bytes(b"{")
+        pair.append(home)
+    return pair
+
+
+# 函数用途: 原宿主装配实时授权，配置无网络依赖。
+def _repository(home, roots):
+    config = SimpleNamespace(access_mode="workspace-write", path_access_mode="normal",
+                             path_dangerous_roots=roots, agents_source_enabled=True)
+    repository = PersonaRepository.from_home_paths(home)
+    repository.agents_source = build_agents_source_repository(SimpleNamespace(home_paths=home, config=config))
+    return repository
+
+
+# 函数用途: 限制每次操作总次数，历史放大十倍也只允许很小的固定差异。
+def _bounded(name, totals, limit):
+    print(name, totals)
+    assert max(totals) <= limit
+    assert totals[1] <= totals[0] + 5
+
+
+# 函数用途: 冻结前后均核对真实权限和完整路径，同一步内重复核对不再遍历所有根。
+def test_persona_policy_calls(homes, monkeypatch):
+    totals = []
+    for home in homes:
+        base = home.root.parent / "system"
+        base.mkdir()
+        monkeypatch.setenv("HOME", str(base))
+        repository = _repository(home, DEFAULT_DANGEROUS_PATH_ROOTS)
+        source = repository.agents_source
+        home.owner_agents_md.write_text("按原文处理。", encoding="utf-8")
+        with step_looks.one_step():
+            assert repository.load("agents").content == "按原文处理。"
+        with step_looks.one_step(), _count_calls(monkeypatch) as calls:
+            doc = repository.load("agents")
+            assert doc.content == "按原文处理。"
+            source.require_active_permission(doc.agents_source_metadata)
+            totals.append(calls.total())
+        print(home.owner_id, calls)
+    _bounded("本地来源加载和消费", totals, 160)
+
+
+# 函数用途: 由独立进程就地修改授权，坏权限拒绝后在新步骤和新仓库中恢复。
+def test_policy_changes_and_paths(homes, monkeypatch):
+    for home in homes:
+        owner = home.owner_home_dir
+        other = home.root / "owners/local/peer"
+        other.mkdir(parents=True)
+        blocked, moved = home.root.parent / "denied", home.root.parent / "moved"
+        blocked.mkdir()
+        monkeypatch.setenv("HOME", str(home.root.parent))
+        workspace = home.owner_workspace_dir
+        workspace.mkdir(exist_ok=True)
+        (workspace / "escape").symlink_to(other, target_is_directory=True)
+        (workspace / "inside").symlink_to(owner, target_is_directory=True)
+        (workspace / "dangling").symlink_to(other / "missing")
+        config = home.root / "config" / "synth.yaml"
+        config.parent.mkdir(exist_ok=True)
+        config.write_bytes(b"{}")
+        alias = workspace / "alias"
+        os.link(config, alias)
+        source = _repository(home, (blocked,)).agents_source
+        table = [
+            (workspace / "missing", ""),
+            (workspace / "inside/AGENTS.md", ""),
+            (workspace / "../SOUL.md", ""),
+            (workspace / "escape/file", "PATH_CROSS_OWNER_BLOCKED"),
+            (workspace / "escape/../peer/file", "PATH_CROSS_OWNER_BLOCKED"),
+            (workspace / "dangling", "PATH_CROSS_OWNER_BLOCKED"),
+            (other / "doc", "PATH_CROSS_OWNER_BLOCKED"),
+            (owner / "Data/Plugins/p", "PATH_HOST_MANAGED_STORE_BLOCKED"),
+            (home.root / "admin_grants/a", "PATH_ADMIN_GRANTS_BLOCKED"),
+            (home.root / "shared/demo", ""),
+            (blocked / "a", "PATH_OWNER_SCOPE_BLOCKED"),
+        ]
+        original = home.owner_permissions_json.read_bytes()
+        with step_looks.one_step():
+            for policy in (source.path_policy, source.path_policy):
+                assert policy.dangerous_roots[0] == blocked
+                for path, code in table:
+                    answer = policy.check(path)
+                    assert (answer.allowed, answer.code) == (not code, code), (path, answer)
+                assert policy.check_write(alias).code == "PATH_HOST_CONFIG_WRITE_BLOCKED"
+            assert not PathAccessPolicy.from_values(dangerous_roots=[blocked], agent_home_root=home.root).check(blocked / "a").allowed
+        blocked.rename(moved)
+        blocked.symlink_to(moved, target_is_directory=True)
+        with step_looks.one_step():
+            assert source.path_policy.dangerous_roots[0] == moved
+            policy = PathAccessPolicy.from_values(dangerous_roots=[blocked], agent_home_root=home.root)
+            assert policy.check(moved / "a").code == "PATH_DANGEROUS_ROOT_BLOCKED"
+        subprocess.run([sys.executable, "-I", "-c",
+                        "import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(b'{')",
+                        str(home.owner_permissions_json)], check=True)
+        with step_looks.one_step(), pytest.raises(AgentsContractError) as denied:
+            source.require_permission(source._default_configuration())
+        assert denied.value.code == "AGENTS_SOURCE_PERMISSION_REVOKED"
+        home.owner_permissions_json.write_bytes(original)
+        with step_looks.one_step():
+            fresh = _repository(home, (blocked,)).agents_source
+            fresh.require_permission(fresh._default_configuration())
+            assert fresh.path_policy.dangerous_roots[0] == moved

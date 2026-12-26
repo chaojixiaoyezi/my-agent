@@ -1,6 +1,9 @@
 # LLM: 构造仅绑定规范owner/home身份锚点；每次来源使用仍读原活权限，坏权限保持拒绝，不能阻断closed宿主恢复。
 # 模块用途: 将唯一AGENTS来源服务接进现有宿主身份和实时权限裁决，不签权或新增网络许可。
-from ..path_access_policy import PathAccessPolicy
+import os
+
+from ..common.step_looks import once
+from ..path_access_policy import PathAccessPolicy, _normalized_root
 from ..user_space.owner_access import resolve_owner_scope_and_access
 from ..user_space.owner_policy import resolve_effective_owner_policy
 from ._agents_contract_fields import AgentsContractError
@@ -18,9 +21,21 @@ def build_agents_source_repository(agent, *, file_commit=None):
             raise AgentsContractError("AGENTS_SOURCE_PERMISSION_REVOKED", "locator")
         scope, access = resolve_owner_scope_and_access(agent.home_paths, agent.config, policy)
         mode = "full" if access == "full-access" and not scope else agent.config.path_access_mode
-        return PathAccessPolicy.from_values(mode=mode, owner_scope_root=scope,
-                                            dangerous_roots=(*agent.config.path_dangerous_roots, *policy.dangerous_paths),
-                                            agent_home_root=agent.home_paths.root)
+        root = agent.home_paths.root
+        dangerous = (*agent.config.path_dangerous_roots, *policy.dangerous_paths)
+        # 授权文件、模式和 owner 每次现取。只复用这一步同一组声明的解析，目标和来源身份仍逐次核验。
+        # 函数用途: 由同一个策略入口展开危险根，不把缺失或无法解析的 owner 墙记成授权。
+        def build():
+            return PathAccessPolicy.from_values(mode=mode, owner_scope_root=scope,
+                                                dangerous_roots=dangerous, agent_home_root=root)
+
+        if _normalized_root(root) != root or (scope and str(_normalized_root(scope)) != scope):
+            return build()
+        declarations = tuple(str(value or "").strip() for value in dangerous)
+        names = tuple(os.path.expanduser(os.path.expandvars(value)) for value in declarations)
+        if not all(os.path.isabs(name) for name in names):
+            return build()
+        return once(("agents source policy", str(mode), scope, str(root), declarations, names, os.path.expanduser("~")), build)
 
     # LLM: 来源专用网络开关不授予HTTP工具权限；owner禁网、禁web_fetch或相关坏配置全部立即拒绝。
     # 函数用途: 将当前正常网络许可交给逐跳来源抓取和缓存复核。

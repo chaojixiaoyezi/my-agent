@@ -356,7 +356,7 @@ class PathAccessPolicy:
         return self._check_target(path)[1]
 
     def _resolve_target(self, path: str | Path) -> Path:
-        return _canonical_host_path(Path(path).expanduser().resolve(strict=False), self.agent_home_root)
+        return _canonical_host_path(resolve_access_path(Path(path).expanduser()), self.agent_home_root)
 
     def _check_target(self, path: str | Path) -> tuple[Path | None, PathAccessDecision]:
         """保留读门核验的同一目标，写门和墙外授权不再用原拼写重新解析。"""
@@ -743,6 +743,29 @@ def real_folder_stat(folder: Path) -> os.stat_result | None:
 def real_path(path: str | os.PathLike[str], *, strict: bool = False) -> Path:
     target = Path(path)
     return target if is_real_path(target, strict=strict) else target.resolve(strict=strict)
+
+
+# 函数用途: 现场解析权限目标。macOS 只打开目录，核实目录的磁盘拼写，再从同一句柄看末级是不是链接。
+def resolve_access_path(target: Path) -> Path:
+    if (_F_GETPATH is None or target.anchor != "/" or not target.name or ".." in target.parts
+            or os.stat not in os.supports_dir_fd or os.stat not in os.supports_follow_symlinks):
+        return real_path(target)
+    parent = target.parent
+    try:
+        descriptor = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if directory_real_path(descriptor) == os.fsencode(parent):
+                try:
+                    leaf = os.stat(target.name, dir_fd=descriptor, follow_symlinks=False)
+                except FileNotFoundError:  # absent: 已核实父目录，缺少末级时非严格解析保留原拼写。
+                    return target
+                if not stat.S_ISLNK(leaf.st_mode):
+                    return target
+        finally:
+            os.close(descriptor)
+    except OSError:  # keep: 无法直接证明目录和末级时，仍由原解析逐级给出结果或错误。
+        return target.resolve(strict=False)
+    return target.resolve(strict=False)
 
 
 def _verified_dir_location(path: Path) -> tuple[tuple[int, int], bytes] | None:
