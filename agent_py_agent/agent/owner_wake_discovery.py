@@ -4512,8 +4512,8 @@ def _unfinished_task_scan_steps(cursor, queue):
                             yield folder / f"{task_id}.json"
 
         for path in paths():
-            yield
             if path is None:
+                yield
                 continue
             task_id = path.stem
             local = local_names.get(path.parent)
@@ -4628,6 +4628,10 @@ def _unfinished_task_read(home, path, mode, task_id):
         generation, record = _unfinished_task_record(home, path, mode, task_id)
     except _UnfinishedTaskSourceChanged as exc:
         yield exc.bytes_read
+        raise
+    except OSError:
+        # 读不到正文也占一条，连续坏路径不能越过分片上限。
+        yield
         raise
     except (ValueError, RecursionError):
         # 内容损坏，无法用已核实的长度记账，本片不再读下一份。
