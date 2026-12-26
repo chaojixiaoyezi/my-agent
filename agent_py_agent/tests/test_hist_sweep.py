@@ -47,17 +47,24 @@ def _audit(event, args):
 sys.addaudithook(_audit)
 
 
-# 函数用途: 补计 CPython 不上报的 Path.stat 和原生目录页，收集实际查询的执行计划。
+# 函数用途: 补计 CPython 不上报的 Path.stat、Path.lstat 和原生目录页，收集实际查询的执行计划。
 @contextmanager
 def _measure(monkeypatch, home):
     calls, plans = Counter(), set()
     original, page, execute = Path.stat, discovery.directory_page, RuntimeWriteFence.execute
+    original_lstat = Path.lstat
 
     # 函数用途: 只计这一户的元数据调用。
     def stat(path, *, follow_symlinks=True):
         if path.is_relative_to(home):
             calls["stat"] += 1
         return original(path, follow_symlinks=follow_symlinks)
+
+    # 函数用途: Python 3.14 直接调用 os.lstat，不经过 Path.stat。
+    def lstat(path):
+        if path.is_relative_to(home):
+            calls["lstat"] += 1
+        return original_lstat(path)
 
     # 函数用途: 区分工作区枚举与任务历史枚举。
     def read_page(root, parts, cursor, limit, *, require_dir_fd):
@@ -79,6 +86,7 @@ def _measure(monkeypatch, home):
 
     with monkeypatch.context() as patch:
         patch.setattr(Path, "stat", stat)
+        patch.setattr(Path, "lstat", lstat)
         patch.setattr(discovery, "directory_page", read_page)
         patch.setattr(RuntimeWriteFence, "execute", explained)
         _ACTIVE.append((str(home), calls))
@@ -86,7 +94,9 @@ def _measure(monkeypatch, home):
             yield calls, plans
         finally:
             _ACTIVE.pop()
-    calls["total"] = sum(calls[key] for key in ("open", "sqlite3.connect", "os.scandir", "os.listdir", "stat", "page"))
+    calls["total"] = sum(calls[key] for key in (
+        "open", "sqlite3.connect", "os.scandir", "os.listdir", "stat", "lstat", "page",
+    ))
 
 
 # 函数用途: 按写入器的本地日期和目录键放入同户关联和运行状态。
