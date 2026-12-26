@@ -17,7 +17,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TypeVar
 
-from ..path_access_policy import is_real_path, real_path
+from ..path_access_policy import is_real_path, real_path, resolve_access_path
 from .settled_files import (
     kind_now,
     settled_bytes,
@@ -319,7 +319,8 @@ def step_real_path(path: str | os.PathLike[str], *, strict: bool = False) -> Pat
 def _look_up_real_path(target: Path, strict: bool) -> Path:
     if _no_link_below_a_real_folder(target, strict):
         return target
-    found = real_path(target, strict=strict)
+    # 步内遇到新分支先现场核父目录和末级。严格解析仍须由系统报告缺失的那一级。
+    found = resolve_access_path(target) if in_step() and not strict else real_path(target, strict=strict)
     if os.fspath(found) == os.fspath(target):
         _note_real(target)
     return found

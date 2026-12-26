@@ -41,7 +41,7 @@ from ..common.nofollow_fs import (
 from ..common.step_looks import step_real_path
 from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ..io.sqlite_pool import open_budgeted_sqlite
-from ..path_access_policy import real_path
+from ..path_access_policy import resolve_access_path
 from ..runtime_errors import RecoverableRuntimeError, runtime_error_report
 from ..settings.defaults import (
     DEFAULT_RETENTION_SCAN_SLICE_BYTES,
@@ -1449,7 +1449,7 @@ class ProcessSessionStore:
     # LLM: 构造只规范路径，不创建目录；缺失目录的纯查询保持无副作用。
     # 函数用途: 绑定一个后台会话权威目录。
     def __init__(self, root: str | Path) -> None:
-        self.root = real_path(Path(root).expanduser())
+        self.root = resolve_access_path(Path(root).expanduser())
 
     # LLM: 文件地址只由已校验句柄生成，不能接受分隔符、相对路径或不匹配正文的别名。
     # 函数用途: 返回 session 的原 JSON 路径。
