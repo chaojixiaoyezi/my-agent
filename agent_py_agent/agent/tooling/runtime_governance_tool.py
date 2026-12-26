@@ -121,12 +121,31 @@ def _exempt_cursor(value):
     return value if redact_bearer_values(rest) == rest else None
 
 
+def _cancellation_guidance(row):
+    """只投影本轮已有事实。历史查询须在原属空间发起，不能代管理员切换身份。"""
+    reason = {
+        "OLDER_THAN_FILTER": "轮次未达到指定天数，请等满原定期限。",
+        "SOURCE_CHANGED": "原记录已变化，须重新核对。",
+        "SCHEDULED_TASK_UNREADABLE": "任务记录无法读取，请先修复原记录。",
+        "SCHEDULER_CLAIM_LIVE_OR_UNKNOWN": "执行租约仍有效或无法核实，请等宿主确认退出。",
+        "CHILD_RUNNER_STILL_ALIVE": "子代理进程仍在运行，请等它退出。",
+        "SCHEDULER_ROUND_CLEANUP_ACKNOWLEDGED": "该轮已确认过，无需重复确认。",
+    }.get(row["reason_code"], "尚不能确认该轮资源已释放，请先核对执行状态。")
+    call = ({"action": "history", "job_id": row["job_id"], "metadata_only": True}
+            if row.get("job_id") else {"action": "status"})
+    return {"hint": f"本次未结清。{reason}在原监控所属空间用 schedule 的 next_call 只读核对，不要重跑或强制结清。",
+            "next_call": call}
+
+
 # LLM: 所有公开字段走工作流共用的递归脱敏；宿主结果使用现有ToolHandlerOutcome，不引入平行ToolResult协议。
 #   唯一例外是通过文法核验的next_cursor（见 _exempt_cursor），否则第二页永远验不过绑定摘要。
 # 函数用途: 生成结构化治理回执和明确失败状态。
 def _reply(data, error='', *, effect='not_started', next_action=''):
     cursor = _exempt_cursor(data.get('next_cursor')) if isinstance(data, dict) else None
     data = redact_bearer_values(data)
+    for row in data.get("scheduler_cancellations", ()):
+        if row.get("settled") is False:
+            row.update(_cancellation_guidance(row))
     if cursor is not None:
         data['next_cursor'] = cursor
     return ToolHandlerOutcome(TOOL_NAME, not error, json.dumps(data, ensure_ascii=False),
@@ -629,8 +648,8 @@ class RuntimeGovernanceTool(BaseTool):
         result = settle_scoped_scheduler_cancellation(target, repository, run_id, older_than_seconds=days * 86400)
         report = {'owner_id': owner_id, 'scheduler_cancellations': [result]}
         if not result['settled']:
-            report['next_action'] = '请根据轮次原因码核对年龄范围、运行账及清理进度，再决定是否确认。'
-            return _reply(report, result['reason_code'])
+            report['next_action'] = _cancellation_guidance(result)['hint']
+            return _reply(report, result['reason_code'], next_action=report['next_action'])
         return _reply(report, effect='succeeded')
 
     # LLM: PID/state/heartbeat任何记录中的角色PID都排除；控制时损坏记录拒绝，不把未读到角色当作孤儿。
