@@ -313,3 +313,56 @@ def test_foreground_recovery(tmp_path):
     print("pending handoff", pending)
     _bounded("delivered handoff", counts, 10)
     _bounded("pending handoff", pending, 10)
+
+
+# 函数用途: 查看查询计划。只走主键覆盖索引就不会为正文之后的列追读溢出页。
+def test_binding_lookup(tmp_path):
+    import json
+    import subprocess
+    import sys
+
+    from agent_py_agent.agent.conversation.store import ConversationStore
+    from agent_py_agent.agent.user_space import kept_files
+
+    probes = []
+    for n in (5_000, 50_000):
+        root = tmp_path / str(n) / "owners" / "local" / "main"
+        root.mkdir(parents=True)
+        store = ConversationStore(root / "conversations", initialize=False)
+        path = store.storage.bindings_path
+        body = json.dumps({f"key-{i}": f"thread-{i}" for i in range(n)}).encode()
+
+        # 函数用途: 按真实会话入口查询同一绑定，第二次应直接命中。
+        def lookup():
+            return store.threads._read_index_entry_report(path, "key-1", context="conversation.bindings.read")
+
+        try:
+            with kept_files.writable_process_scope():
+                kept_files.write(path, body, mtime_ns=17)
+                assert lookup() == ("thread-1", None)
+                with kept_files.transaction(root, scope="user") as conn:
+                    statements = []
+                    conn.set_trace_callback(statements.append)
+                    try:
+                        assert lookup() == ("thread-1", None)
+                    finally:
+                        conn.set_trace_callback(None)
+                    plan = [row[3] for sql in statements if "kept_files" in sql
+                            for row in conn.execute("EXPLAIN QUERY PLAN " + sql)]
+                    print("binding plan", n, plan)
+                    assert plan
+                    probes.append(sum("kept_files" in op and "COVERING" not in op for op in plan))
+                subprocess.run([sys.executable, "-B", "-c", """
+import sys
+from pathlib import Path
+from agent_py_agent.agent.user_space import kept_files
+with kept_files.writable_process_scope():
+    kept_files.write(Path(sys.argv[1]), sys.stdin.buffer.read(), mtime_ns=17)
+""", str(path)], input=body.replace(b'"thread-1"', b'"thread-2"'), check=True)
+                assert lookup() == ("thread-2", None)
+                kept_files.remove(path)
+                assert lookup() == ("", None)
+        finally:
+            kept_files.close_connections(root)
+    _bounded("binding table probes", probes)
+    assert probes == [0, 0]

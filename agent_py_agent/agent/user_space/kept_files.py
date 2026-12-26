@@ -1761,6 +1761,25 @@ def stat_file(
 stat = stat_file
 
 
+# 函数用途: 供每次改写都会推进类变更号的查询缓存判新。锁内仍登记准确的单行版本，供后续条件写。
+def lookup_version(path: Path) -> int:
+    ref = _require_ref(path)
+    if not ref.family.counted or os.path.abspath(os.fspath(path)) in _LOCAL.lock_scopes:
+        return stat_file(path).revision
+    if _WRITABLE_PROCESS:
+        _ensure_family_active(ref.root, ref.family)
+    # revision 在大正文后面，旧库为读它会逐页追到末尾。只从主键确认存在，变更号从小表取。
+    with _borrow_read_connection(ref.root, ref.family.scope) as conn:
+        row = conn.execute(
+            "SELECT changes FROM kept_families JOIN kept_files USING(family) WHERE family=? AND key=?",
+            (ref.family.name, ref.key),
+        ).fetchone()
+    if row is None:
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
+    # 类变更号从零起，用负数和缺失的零、单行的正版本区分。
+    return -1 - int(row[0])
+
+
 def change_token(
     directory: Path,
     *,
