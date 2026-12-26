@@ -461,7 +461,10 @@ def test_healthy_question_and_preparation(tmp_path, kind):
 
 @pytest.mark.parametrize('count', (2048, 20480))
 def test_runtime_open_preserves_timeout_and_wal_policy(tmp_path, count):
-    from agent_py_agent.agent.runtime_db.recovery_guard import close_runtime_connection, model_read_budget
+    from agent_py_agent.agent.runtime_db.recovery_guard import (
+        close_runtime_connection,
+        model_read_budget,
+    )
     from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 
     case = _start(tmp_path, 'main')
