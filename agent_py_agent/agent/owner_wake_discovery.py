@@ -54,7 +54,7 @@ from typing import Any, Literal
 
 from .common import nofollow_fs, step_looks
 from .common.bounded_byte_cache import ShardedByteBudgetCache
-from .common.cache_freshness import CACHE_TRUST_AGE_SECONDS, cache_stat_signature
+from .common.cache_freshness import CACHE_TRUST_AGE_SECONDS, cache_entry_trustworthy, cache_stat_signature
 from .common.capacity_profile import derived_cache_budget_bytes
 from .common.cleanup_calendar import DAY_SECONDS
 from .common.directory_lock import locked_private_directory
@@ -1500,7 +1500,8 @@ def _owner_proof_digest(owner_home: Path, sources: _ProofSources | None = None) 
         parts.append((str(root), _dir_own_signature(see(root / "messages")), _dir_own_signature(see(root / "threads")),
                       _wake_planning_rev_for_root(root), urgent, normal,
                       *(_entries_stamp(root / name, "", deadline, sources) for name in (
-                          "wake_queue/attempts", "progress_policies", "tasks"))))
+                          "wake_queue/attempts", "progress_policies")),
+                      _task_entries_stamp(owner_home, root / "tasks", deadline, sources)))
     if step_looks.kind(owner_home / "memory/curator/state.json") is not None:
         parts.append(_soft_revision(owner_home))
     return hashlib.blake2b(repr(parts).encode("utf-8", "surrogatepass"), digest_size=16).hexdigest(), len(parts)
@@ -5243,7 +5244,73 @@ def _has_task_discovery_sources(home):
     return _is_folder(home / "tasks") or _is_folder(home / "runs")
 
 
-def _task_discovery_names(home, parts):
+@dataclass
+class _ClosedLinks:
+    """只证明本户本代关联目录中，游标以前的任务都已结束。"""
+
+    receipt: tuple
+    generation: tuple
+    previous: dict | None
+    cursor: dict = field(default_factory=dict)
+    complete: bool = False
+
+    # 函数用途: 游标和结束位一起校验，旧格式或局部损坏时重新按原预算取页。
+    def payload(self, cursor, complete):
+        body = {"schema": _OWNER_SCAN_RECEIPT_SCHEMA, "generation": list(self.generation),
+                "cursor": cursor, "complete": complete}
+        digest = hashlib.blake2b(json.dumps((self.receipt, body), sort_keys=True).encode(), digest_size=16)
+        return {**body, "digest": digest.hexdigest()}
+
+    # 函数用途: 只在整页都是已核实终态、游标仍属于这代目录时，用原游标锁提交。
+    def save(self, home, deadline):
+        updated = self.payload(self.cursor, self.complete)
+        try:
+            if _publish_scan_receipt(home, self.receipt, self.previous, updated, deadline=deadline):
+                self.previous = updated
+        except (OSError, ValueError) as exc:
+            _link_receipt_error(home, self.receipt, exc)
+
+
+# 函数用途: 游标坏了只影响重用，不能拦住后面的活任务。每户每类故障只报一次。
+def _link_receipt_error(home, receipt, exc):
+    path = home.joinpath(*receipt)
+    if _OwnerHomeDiagnosticLedger.claim(f"link-receipt:{path}:{type(exc).__name__}"):
+        _LOGGER.warning("OWNER_LINK_RECEIPT_UNAVAILABLE path=%s reason=%s 关联未改动，继续分页，请检查回执和目录权限",
+                        path, exc)
+
+
+# 函数用途: 两代关联写者都在原目录内原子换名。刚改过、带链接或缺少完整目录证据时仍逐条核实。
+def _closed_links(home, directory, info):
+    if (os.name == "nt" or info is None or not S_ISDIR(info.st_mode)
+            or not cache_entry_trustworthy(max(info.st_mtime_ns, info.st_ctime_ns) + step_looks.looked_ago_ns())):
+        return None
+    relative = directory.relative_to(home)
+    if relative.parts[:3] != _TASK_DISCOVERY_WORKSPACE or _owner_directory_status(home, directory) is None:
+        return None
+    name = hashlib.sha256(os.fsencode(relative)).hexdigest()
+    receipt = (*_OWNER_SCAN_RECEIPT_DIR, f"links-{name}.json")
+    try:
+        old = _scan_receipt(home, receipt) if step_looks.entry_if_there(home.joinpath(*receipt)) is not None else None
+    except (OSError, ValueError, RecursionError) as exc:
+        _link_receipt_error(home, receipt, exc)
+        return None
+    coverage = _ClosedLinks(receipt, _directory_metadata(info), old)
+    if old and isinstance(old.get("cursor"), dict) and type(old.get("complete")) is bool:
+        if old == coverage.payload(old["cursor"], old["complete"]):
+            coverage.cursor, coverage.complete = old["cursor"], old["complete"]
+    return coverage
+
+
+# 函数用途: 已读到末页的终态目录只签目录代次，未完成的页绝不据此给整户签发安静结论。
+def _task_entries_stamp(home, directory, deadline, sources):
+    info = step_looks.entry_if_there(directory)
+    coverage = _closed_links(home, directory, info)
+    if coverage is not None and coverage.complete:
+        return (_dir_own_signature(sources.see(directory)),)
+    return _entries_stamp(directory, "", deadline, sources)
+
+
+def _task_discovery_names(home, parts, *, coverage=None):
     directory = home.joinpath(*parts)
     info = step_looks.entry_if_there(directory)
     if info is None:
@@ -5259,16 +5326,24 @@ def _task_discovery_names(home, parts):
     generation = _retirement_source_stamp(directory, directory=True)
     if generation is None:
         return
-    cursor = {}
+    cursor = coverage.cursor if coverage is not None and coverage.generation == generation else {}
+    changed = False
     while True:
         names, following, complete = directory_page(home, parts, cursor, STORAGE_LANE_SLICE_ENTRIES,
                                                    require_dir_fd=False)
-        if generation != _retirement_source_stamp(directory, directory=True):
-            raise BlockingIOError("owner task discovery directory changed")
+        current = _retirement_source_stamp(directory, directory=True)
+        if current is None or current[:2] != generation[:2]:
+            raise BlockingIOError("owner task discovery directory replaced")
         yield from names
-        if generation != _retirement_source_stamp(directory, directory=True):
-            raise BlockingIOError("owner task discovery directory changed")
+        # 同一目录里有新写入仍走完本圈，途中只采信正事实，不让持续写入饿死后面的记录。
+        changed |= current != generation or generation != _retirement_source_stamp(directory, directory=True)
+        # 单页目录保留逐文件戳，能看见小目录里不换名的手工恢复。
+        if not changed and coverage is not None and coverage.generation == generation and (cursor or not complete):
+            coverage.cursor, coverage.complete = following, complete
+            yield coverage
         if complete:
+            if changed:
+                raise BlockingIOError("owner task discovery directory changed")
             return
         if not names and following == cursor:
             raise BlockingIOError("owner task discovery cursor stalled")
@@ -5282,8 +5357,15 @@ def _task_discovery_paths(home, *, links):
             if not _is_folder(home.joinpath(*_TASK_DISCOVERY_WORKSPACE, workspace)):
                 continue
             folder = (*_TASK_DISCOVERY_WORKSPACE, workspace, "conversations", "tasks")
-            for name in _task_discovery_names(home, folder):
-                yield (*folder, name) if name.endswith(".json") else None
+            directory = home.joinpath(*folder)
+            coverage = _closed_links(home, directory, step_looks.entry_if_there(directory))
+            if coverage is not None and coverage.complete:
+                continue
+            for name in _task_discovery_names(home, folder, coverage=coverage):
+                if isinstance(name, _ClosedLinks):
+                    yield name
+                else:
+                    yield (*folder, name) if name.endswith(".json") else None
     else:
         for family in ("runs", "tasks"):
             for date in _task_discovery_names(home, (family,)):
@@ -5304,6 +5386,7 @@ class _TaskDiscoveryScan:
     links_exhausted: bool = False
     incomplete: bool = False
     active: bool = False  # 本圈见过在册关联：结论还取决于任务账本，读源签名不覆盖那里
+    unverified: bool = False
     retry_at: float = 0.0
     pending_path: tuple | None = None
 
@@ -5336,8 +5419,23 @@ def _read_discovery_task_authority(home, task_id, deadline):
         return None if locked else True
 
 
-def _active_discovery_link(home, path, read):
+def _active_discovery_link(home, path, read, *, scan=None):
+    # 小目录还逐个确认原地恢复。只记住已核对的终态，不缓存可执行的链接正文。
+    if scan is not None:
+        source = home.joinpath(*path)
+        key = f"\0closed-link:{source}"
+        known = _TASK_STATUS_CACHE.get(key)
+        if known is not None and known == read.stamp(source):
+            return None
     link = read.json_object(home, path)
+    if scan is not None:
+        if (link is None or link.get("task_id") != source.stem
+                or not conversation_task_link_is_terminal(link.get("status"))):
+            scan.unverified = True
+        else:
+            stamp = read.stamps[source, False]
+            if cache_entry_trustworthy(max(stamp[2:4]) + step_looks.looked_ago_ns()):
+                _TASK_STATUS_CACHE.put(key, stamp, size_bytes=len(key) + _TASK_STATUS_CACHE_ENTRY_OVERHEAD_BYTES)
     if link is not None and link.get("status") == THREAD_TASK_LINK_ACTIVE_STATUS:
         task_id = link.get("task_id")
         if isinstance(task_id, str) and task_id and task_id == Path(path[-1]).stem:
@@ -5421,6 +5519,7 @@ def _probe_task_discovery_page(home, scan, read):
                 scan.links_exhausted = False
                 incomplete, scan.incomplete = scan.incomplete, False
                 active, scan.active = scan.active, False
+                scan.unverified = False
                 if active:
                     _FACTS_UNSETTLED.set(True)
                 return None if incomplete else False
@@ -5442,6 +5541,10 @@ def _probe_task_discovery_page(home, scan, read):
                 raise
             if path is None:
                 continue
+            if isinstance(path, _ClosedLinks):
+                if read.home is None and not (scan.active or scan.incomplete or scan.unverified):
+                    path.save(home, read.deadline)
+                continue
             scan.pending_path = path
         path = scan.pending_path
         try:
@@ -5454,7 +5557,7 @@ def _probe_task_discovery_page(home, scan, read):
                         scan.positive = (link_path, path)
                         return True
                     scan.incomplete |= present is None
-            elif (link := _active_discovery_link(home, path, read)) is not None:
+            elif (link := _active_discovery_link(home, path, read, scan=scan)) is not None:
                 scan.active = True
                 state_path = _discovery_state_path(home, link.get("task_path"))
                 if state_path is None:

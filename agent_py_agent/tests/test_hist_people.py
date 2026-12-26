@@ -100,3 +100,132 @@ def test_same_page_is_read_only_and_rechecks_external_hints(tmp_path):
             assert not hints.discovery._sweep_failed
     print("activity-commits", writes)
     assert writes == [0, 0]
+
+
+# 函数用途: 生成原子发布的已关关联，任务状态放在真实工作区目录外的旧账本位置。
+def _links(home, count):
+    folder = home / "workspace/runtime/workspaces/default/conversations/tasks"
+    folder.mkdir(parents=True, exist_ok=True)
+    (home / "tasks").mkdir(exist_ok=True)
+    for number in range(count):
+        key = f"srun_{number:05}"
+        (folder / f"{key}.json").write_text('{"task_id":"' + key + '","status":"completed"}')
+    return folder
+
+
+# 函数用途: 走完一轮有界任务分页，未决页不能算作已经读完。
+def _finish_links(home):
+    for _ in range(128):
+        found = discovery._has_unfinished_task_ledger(home)
+        if found is not None:
+            return found
+    raise AssertionError("任务发现没有走到末页")
+
+
+# 函数用途: 真实计量按路径打开关联、枚举页和元数据调用，冷启动后仍能利用上次的终态证明。
+def test_closed_links_once_then_new_work_after_restart(tmp_path, monkeypatch):
+    from collections import OrderedDict
+    from pathlib import Path
+
+    from agent_py_agent.agent.common import cache_freshness
+
+    clock = SimpleNamespace(time=lambda: time.time() + 10, monotonic=time.monotonic, time_ns=lambda: time.time_ns() + 10**10)
+    monkeypatch.setattr(cache_freshness, "time", clock)
+    monkeypatch.setattr(discovery, "time", clock)
+    costs = []
+    for bucket in ("local/main", "providers/feishu/users/people"):
+        for count in (200, 2_000):
+            home = tmp_path / str(count) / "owners" / bucket
+            folder = _links(home, count)
+            assert _finish_links(home) is False
+            reads, listed, metadata = [], [], []
+            raw, metadata_of, native = discovery.read_bytes_beneath, Path.lstat, discovery.directory_page
+
+            # 函数用途: 只收会话关联正文的读取次数。
+            def read(parent, parts, *, max_bytes):
+                if parts[-2] == "tasks":
+                    reads.append(parts[-1])
+                return raw(parent, parts, max_bytes=max_bytes)
+
+            # 函数用途: 除目录页以外，逐个看文件时间也计入开销。
+            def stat(path):
+                if path.parent == folder:
+                    metadata.append(path.name)
+                return metadata_of(path)
+
+            # 函数用途: 覆盖原生目录游标，避免只计 Python scandir。
+            def page(root, parts, cursor, limit, *, require_dir_fd):
+                if parts[-1] == "tasks":
+                    listed.append(parts)
+                return native(root, parts, cursor, limit, require_dir_fd=require_dir_fd)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(discovery, "_TASK_DISCOVERY_SCANS", OrderedDict())
+                patch.setattr(discovery, "read_bytes_beneath", read)
+                patch.setattr(Path, "lstat", stat)
+                patch.setattr(discovery, "directory_page", page)
+                assert _finish_links(home) is False
+            costs.append((len(reads), len(listed), len(metadata)))
+            (folder / "bad.json").write_text("{")
+            state = home / "tasks/2026-12-24/later/work/state.json"
+            state.parent.mkdir(parents=True)
+            state.write_text('{"task_id":"later","status":"RUNNING"}')
+            staged = home / "staged"
+            staged.write_text('{"task_id":"later","status":"active","task_path":"tasks/2026-12-24/later"}')
+            staged.replace(folder / "later.json")
+            with monkeypatch.context() as patch:
+                patch.setattr(discovery, "_TASK_DISCOVERY_SCANS", OrderedDict())
+                assert _finish_links(home) is True
+    print("closed-links", costs)
+    assert costs == [(0, 0, 0)] * len(costs)
+
+
+# 函数用途: 读完一页后丢掉进程内所有位置，下一次从已签收的游标接续；损坏的结束位不可冒充完整。
+def test_interrupted_link_page_and_damaged_receipt(tmp_path, monkeypatch):
+    import json
+    from collections import OrderedDict
+
+    from agent_py_agent.agent.common import cache_freshness
+
+    clock = SimpleNamespace(time=lambda: time.time() + 10, monotonic=time.monotonic, time_ns=lambda: time.time_ns() + 10**10)
+    monkeypatch.setattr(cache_freshness, "time", clock)
+    monkeypatch.setattr(discovery, "time", clock)
+    costs = []
+    for count in (200, 2_000):
+        home = tmp_path / str(count) / "owners/local/main"
+        folder = _links(home, count)
+        visited = []
+        real = discovery._active_discovery_link
+
+        # 函数用途: 记录即使正文缓存已命中的检查。
+        def visit(root, parts, read, *, scan=None):
+            visited.append(parts[-1])
+            return real(root, parts, read) if scan is None else real(root, parts, read, scan=scan)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(discovery, "_active_discovery_link", visit)
+            patch.setattr(discovery, "_TASK_DISCOVERY_SCANS", OrderedDict())
+            size = discovery.STORAGE_LANE_SLICE_ENTRIES
+            read = discovery._RetirementRead(float("inf"), entries=size + 2)
+            assert discovery._has_unfinished_task_ledger(home, read=read) is None
+            assert len(visited) == size
+            patch.setattr(discovery, "_TASK_DISCOVERY_SCANS", OrderedDict())
+            assert _finish_links(home) is False
+            costs.append(len(visited) - len(set(visited)))
+            assert len(set(visited)) == count
+            receipt, = home.joinpath(*discovery._OWNER_SCAN_RECEIPT_DIR).glob("links-*.json")
+            assert json.loads(receipt.read_text())["complete"] is True
+            receipt.write_text("{")
+            patch.setattr(discovery, "_TASK_DISCOVERY_SCANS", OrderedDict())
+            assert _finish_links(home) is False
+            assert len(visited) == 2 * count
+            assert json.loads(receipt.read_text())["complete"] is True
+            visited.clear()
+            patch.setattr(discovery, "_TASK_DISCOVERY_SCANS", OrderedDict())
+            (folder / "new.lock").touch()
+            assert discovery._has_unfinished_task_ledger(home) is None
+            (folder / "later.lock").touch()
+            assert discovery._has_unfinished_task_ledger(home) is None
+            assert len(set(visited)) > size
+    print("links-replayed", costs)
+    assert costs == [0, 0]
