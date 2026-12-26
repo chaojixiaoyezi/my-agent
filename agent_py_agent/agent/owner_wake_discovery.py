@@ -1133,13 +1133,17 @@ def _owner_home_quick_signature(providers_root: Path, read: _OwnerDirectoryRead 
 
 
 # 函数用途: 只复用已完整发现的身份顺序。人员增删会改变所属桶，查库仍由各户的原入口准入。
-def owner_home_list_stamp(owners: Path):
+def owner_home_list_stamp(owners: Path, *, starting: bool):
     providers = owners / "providers"
     read = _OwnerDirectoryRead(owners)
     with step_looks.one_step(), _owner_home_snapshot(providers) as projection:
         read.projection = projection
         signature = _owner_home_quick_signature(providers, read)
-        if (not read.incomplete and len(signature[3]) <= 256
+        # 已有排序页在新一代枚举期间仍能返回旧行，新人可能排在游标之前。该轮只用于推进，下一轮才可留存。
+        if starting and projection.ready and (projection.iterator is not None
+                                              or projection.signature not in (signature, (signature, True))):
+            return None
+        if (not read.incomplete and len(signature[3]) <= _WATCHED_PATH_MAX_COUNT
                 and all(_directory_stamp_trusted(stamp) for stamp in (
                     *signature[:3], *(stamp for _, stamp in signature[3])))):
             return signature

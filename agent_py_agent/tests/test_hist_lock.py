@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 from contextlib import closing
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -17,10 +20,13 @@ from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.runtime_db.schema import _BASE_RUNTIME_SQL
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.home_layout import home_paths
-from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home_location
+from agent_py_agent.agent.user_space.owner_resolver import (
+    OwnerIdentity,
+    resolve_owner_home_location,
+)
 from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
 from agent_py_agent.cli import gateway_loops as loops
-from agent_py_agent.tests.support.slice_clock import module_clock
+from agent_py_agent.tests.support.slice_clock import module_clock, slice_clock
 from agent_py_agent.tests.test_quiet_owner_probe import _file_operations
 
 KEPT_VIEW = False
@@ -107,9 +113,10 @@ def test_lock_cleanup(tmp_path, count):
 
 
 # 函数用途: 按原发现游标走到最后一个人，准备页也要推进，不能预填轮转名单。
-def _first_lap(views, stop, count):
+def _first_lap(views, stop, count, clock):
     for step in range(3 * (count + 100)):
-        views._owner_pause(views._tick_owner(stop))
+        with loops.sqlite_wakeup():
+            clock.now += max(loops._LOCK_SIDECAR_SLICE_PAUSE_SECONDS, views._owner_pause(views._tick_owner(stop)))
         if views._discovered_cycle is not None and not views._discovered:
             assert len(views._view_marks) == count
             return
@@ -121,7 +128,8 @@ def _first_lap(views, stop, count):
 def test_cold_lap(tmp_path, count, monkeypatch, capsys):
     context, paths, people = _people(tmp_path, count, monkeypatch)
     views, stop = loops._GatewayViewMaintenance(context, paths), threading.Event()
-    _first_lap(views, stop, count)
+    clock = slice_clock(monkeypatch, loops)
+    _first_lap(views, stop, count, clock)
     seen = set()
     databases = {path for _, path in people.values()}
     original = os.lstat
@@ -135,15 +143,111 @@ def test_cold_lap(tmp_path, count, monkeypatch, capsys):
     # 函数用途: 让轮转自己交付本轮每个人，超过旧轮转步数就失败。
     def lap():
         for step in range(3 * (count + 100)):
-            views._owner_pause(views._tick_owner(stop))
+            with loops.sqlite_wakeup():
+                clock.now += max(loops._LOCK_SIDECAR_SLICE_PAUSE_SECONDS, views._owner_pause(views._tick_owner(stop)))
             if len(seen) == count:
                 return step + 1
         pytest.fail(f"一轮只看到 {len(seen)} 人")
 
-    with monkeypatch.context() as patch:
-        patch.setattr(os, "lstat", observe)
-        steps, calls = _file_operations(patch, lap)
+    with monkeypatch.context() as scope:
+        scope.setattr(os, "lstat", observe)
+        steps, calls = _file_operations(scope, lap)
     with capsys.disabled():
         print("冷巡", count, steps, sum(calls.values()), dict(calls), flush=True)
-    assert calls["connect"] == 0 and sum(calls.values()) <= count + 16
+    assert calls["connect"] == 0 and sum(calls.values()) <= count
     assert views._owner_idle.idle_streak
+    assert steps == count and not views._owner_retry
+
+    # 同一轮内每人只查一个文件。主库、日志两轮合计不能超过以前每人三拍的时限。
+    def rotation():
+        for _ in range(count):
+            clock.now += max(loops._LOCK_SIDECAR_SLICE_PAUSE_SECONDS, views._owner_pause(views._tick_owner(stop)))
+
+    started = clock.now
+    _, logs = _file_operations(monkeypatch, rotation)
+    assert logs["lstat"] >= count and sum(logs.values()) <= count + 16
+    assert views._owner_idle.idle_streak == 2
+    rotation()
+    assert clock.now - started <= 3 * count * loops._LOCK_SIDECAR_SLICE_PAUSE_SECONDS
+
+    # 独立进程提交后关闭，旁件随之消失。只靠主库代次也要找到排在最后的改动。
+    changed = next(reversed(people))
+    workspace, database = people[changed]
+    subprocess.run([sys.executable, "-I", "-c", """
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+with db:
+    db.execute("UPDATE conv_list_meta SET value='10' WHERE key='task_change_position'")
+db.close()
+""", str(database)], check=True)
+    with patch.object(views, "_finished_view", wraps=views._finished_view) as checked:
+        rotation()
+        rotation()
+        assert checked.call_count == 1
+    assert views._view_marks[workspace] == (("complete", "done:7", 10),)
+    assert not views._owner_idle.idle_streak
+
+    # 持有写连接时新提交只在 WAL。另一人的坏计数不应挡住它，也不能让损坏者拿到证明。
+    broken = list(people)[1]
+    damaged = people[broken][1]
+    with closing(sqlite3.connect(damaged)) as db, db:
+        db.execute("UPDATE kept_families SET changes='bad'")
+    main_before = database.stat().st_mtime_ns
+    with closing(sqlite3.connect(database)) as writer, patch.object(loops, "_print_gateway_loop_error") as errors:
+        with writer:
+            writer.execute("UPDATE conv_list_meta SET value='11' WHERE key='task_change_position'")
+        assert database.stat().st_mtime_ns == main_before
+        for _ in range(3 * count):
+            views._owner_pause(views._tick_owner(stop))
+        assert views._view_marks[workspace] == (("complete", "done:7", 11),)
+        assert broken in views._owner_retry and broken not in views._kept_lists
+        assert any("bad" in str(call.args[2]) for call in errors.call_args_list)
+
+    restarted = loops._GatewayViewMaintenance(context, paths)
+    restarted._visit(changed, stop)
+    assert restarted._view_marks[workspace] == (("complete", "done:7", 11),)
+
+
+# 函数用途: 没有会话的老户只查原会话根。目录新增和旧户首次建立会话都能被原轮转接住。
+@pytest.mark.parametrize("count", (200, 2000))
+def test_new_and_empty_owners(tmp_path, count, monkeypatch, capsys):
+    from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft
+
+    home = home_paths(tmp_path)
+    module_clock(monkeypatch, cache_freshness, time=lambda: time.time() + 10)
+    identities = [OwnerIdentity.provider_user("feishu", f"person-{i:04}") for i in range(count)]
+    for identity in identities:
+        resolve_owner_home_location(tmp_path, identity).owner_home_dir.mkdir(parents=True)
+    agent = SimpleNamespace(home_paths=home, conversation_store=None,
+                            config=SimpleNamespace(retention_scan_slice_ms=250))
+    views = loops._GatewayViewMaintenance(SimpleNamespace(agent=agent), gateway_paths_from_root(tmp_path / "gateway"))
+    stop = threading.Event()
+    for _ in range(3 * (count + 100)):
+        if views._discovered_cycle is not None and not views._discovered:
+            break
+        views._owner_pause(views._tick_owner(stop))
+    assert views._discovered_cycle == count
+    _, calls = _file_operations(monkeypatch, lambda: [views._tick_owner(stop) for _ in range(count)])
+    with capsys.disabled():
+        print("无会话目录", count, sum(calls.values()), dict(calls), flush=True)
+    assert sum(calls.values()) == count and calls["lstat"] == count
+
+    # 函数用途: 通过真实写者创建第一条任务，连同该人的正式名单一起核对。
+    def activate(identity):
+        location = resolve_owner_home_location(tmp_path, identity)
+        folder = location.owner_home_dir
+        workspace = runtime_paths_for_agent(None, folder, location)["conversation_workspace"]
+        store = ConversationStore(workspace)
+        store.session_tasks.create(SessionTaskDraft("source", "target", "first"))
+        return workspace
+
+    late = activate(identities[-1])
+    for _ in range(count):
+        views._tick_owner(stop)
+    assert late in views._view_marks
+    extra = activate(OwnerIdentity.provider_group("feishu", "group"))
+    for _ in range(3 * (count + 100)):
+        if extra in views._view_marks:
+            break
+        views._tick_owner(stop)
+    assert extra in views._view_marks

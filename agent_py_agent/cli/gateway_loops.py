@@ -1062,6 +1062,7 @@ class _GatewayViewMaintenance:
         self._cold_stamp = None
         self._cold_position: int | None = None
         self._cold_wal = False
+        self._missing_roots: OrderedDict[OwnerIdentity, Path] = OrderedDict()
         self._view_marks: OrderedDict[Path, tuple] = OrderedDict()
         # 写穿的名单不必接收入站提示。另有放稳的主库和日志指纹时，连冷访也不必开库。
         self._kept_lists: OrderedDict[OwnerIdentity, tuple | None] = OrderedDict()
@@ -1209,7 +1210,7 @@ class _GatewayViewMaintenance:
     # 函数用途: 一轮看主库，下一轮看写前日志。两轮之间只核对共用人员目录，不逐户重走路径。
     def _next_cold_owner(self):
         if self._cold_position == len(self._cold_order):
-            if self._cold_stamp != owner_home_list_stamp(self.home.owners_dir):
+            if self._cold_stamp != owner_home_list_stamp(self.home.owners_dir, starting=False):
                 self._cold_position = self._discovered_cycle = None
                 self._cold_order.clear()
                 self._base_due = True
@@ -1221,13 +1222,18 @@ class _GatewayViewMaintenance:
         self._cold_position += 1
         return identity
 
+    # 函数用途: 第一页之前记下人员目录，避免把枚举中途才出现的目录戳当作起点。
+    def _begin_owner_list(self):
+        self._cold_stamp = owner_home_list_stamp(self.home.owners_dir, starting=True)
+        self._cold_order.clear()
+        if getattr(self.agent, "conversation_store", None) is not None:
+            if self._base_identity is None:
+                self._cold_stamp = None
+            else:
+                self._cold_order.append(self._base_identity)
+
     # 函数用途: 只在原分页从头走到底、覆盖完整且没有超容量时复用这一轮。
     def _remember_page(self, page):
-        if self._cursor is None:
-            self._cold_stamp = owner_home_list_stamp(self.home.owners_dir)
-            self._cold_order.clear()
-            if self._base_identity is not None and getattr(self.agent, "conversation_store", None) is not None:
-                self._cold_order.append(self._base_identity)
         if self._cold_stamp is None:
             return
         if page.incomplete or len(self._cold_order) + len(page.targets) > _GATEWAY_VIEW_MARKS_MAX_COUNT:
@@ -1265,6 +1271,8 @@ class _GatewayViewMaintenance:
             self._active_cycle = int(identity is not None)
         else:
             if not self._discovered:
+                if self._cursor is None:
+                    self._begin_owner_list()
                 page = discover_owner_home_page(
                     self.home.owners_dir, limit=_OWNER_MAINTENANCE_PAGE_OWNERS_COUNT, after_cursor=self._cursor,
                 )
@@ -1279,7 +1287,8 @@ class _GatewayViewMaintenance:
                     return False
             identity = self._discovered.popleft() if self._discovered else None
             if (not self._discovered and self._cursor is None and self._cold_order
-                    and self._cold_stamp is not None and self._cold_stamp == owner_home_list_stamp(self.home.owners_dir)):
+                    and self._cold_stamp is not None
+                    and self._cold_stamp == owner_home_list_stamp(self.home.owners_dir, starting=False)):
                 self._cold_position = 0
                 self._cold_wal = False
                 self._settled_ticks = 0
@@ -1310,11 +1319,27 @@ class _GatewayViewMaintenance:
                     return True
             if identity == self._base_identity and base_store is not None:
                 return self._refresh_store(base_store, self.home.owner_id, stop_event, identity=identity)
+            missing = self._missing_roots.get(identity)
+            if missing is not None and self._cold_position is not None:
+                try:
+                    missing.lstat()
+                except FileNotFoundError:  # absent: 此户还没有会话目录，出现时仍经原入口核对
+                    return True
+                self._missing_roots.pop(identity)
             owner = resolve_owner_home_location(self.home.root, identity)
             # 冷读入口以 owner home 为固定工作区；不使用基础 owner 的路径覆盖。
             store = owner_conversation_store_from_config(None, owner)
             root = store.storage.root
-            if root.is_dir() and real_path(root) == root and root.is_relative_to(owner.owner_home_dir):
+            try:
+                directory = root.lstat()
+            except FileNotFoundError:  # absent: 空户只记缺失的会话目录，不占用已写穿名单的席位
+                if root.is_relative_to(owner.owner_home_dir):
+                    self._missing_roots[identity] = root
+                    if len(self._missing_roots) > _GATEWAY_VIEW_MARKS_MAX_COUNT:
+                        self._missing_roots.popitem(last=False)
+                return True
+            self._missing_roots.pop(identity, None)
+            if stat_mode.S_ISDIR(directory.st_mode) and real_path(root) == root and root.is_relative_to(owner.owner_home_dir):
                 return self._refresh_store(store, identity.owner_id, stop_event, identity=identity)
             return True
         except Exception as exc:
