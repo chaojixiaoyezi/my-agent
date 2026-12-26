@@ -30,6 +30,19 @@ def _local_history(home, count):
         conn.execute("INSERT INTO records(id,source_type,source_id,title,content_path,content_hash,created_at,updated_at) "
                      "WITH RECURSIVE past(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM past WHERE i<?) "
                      "SELECT 'past-'||i,'other',i,'归档','','',1,1 FROM past", (count,))
+        conn.execute("INSERT INTO metadata(key,value) SELECT id,'finished' FROM records WHERE source_type='other'")
+        assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='sqlite_stat1'").fetchone()
+        for sql, parameters, index in (
+            ("SELECT value FROM metadata WHERE key=?", ("daily_index_progress",), "sqlite_autoindex_metadata"),
+            ("SELECT id,source_id,title,metadata_json,content_hash FROM records "
+             "WHERE source_type=? AND source_id>? ORDER BY source_id LIMIT ?", (DAILY_EVENT_SOURCE_TYPE, "", 512),
+             "idx_records_source "),
+            ("SELECT id,source_id,title,metadata_json,content_hash FROM records "
+             "WHERE source_type=? AND source_id IN (SELECT value FROM json_each(?)) LIMIT ?",
+             (DAILY_EVENT_SOURCE_TYPE, '["source"]', 512), "idx_records_source "),
+        ):
+            plan = list(conn.execute("EXPLAIN QUERY PLAN " + sql, parameters))
+            assert any("SEARCH" in row[3] and index in row[3] for row in plan)
         conn.commit()
     return store
 
@@ -75,6 +88,12 @@ def test_deferred_days(tmp_path, monkeypatch, capsys, owner):
         assert last["prune_complete"] and last["backfill_complete"]
         counts[-1] += (store.count_records(source_type=DAILY_EVENT_SOURCE_TYPE), first["backfill_complete"],
                        second["backfill_complete"])
+        # 整天删除再原样放回，先前已核实的字节也不能证明投影还在。
+        original = daily / (days[2] + ".jsonl")
+        saved = original.rename(home / "saved")
+        assert DailyEventIndex(store, daily).maintain()["deleted"] == 1
+        saved.rename(original)
+        assert DailyEventIndex(store, daily).maintain()["backfilled"] == 1
     _show(capsys, "未读日", owner, counts)
     assert all(row[1:] == (1, {days[1]: 1}, False, 3, False, False) for row in counts)
     assert counts[1][0] <= counts[0][0] + 4
@@ -127,7 +146,9 @@ def test_frozen_evidence(tmp_path, monkeypatch, capsys, owner):
     from unittest.mock import patch
 
     from agent_py_agent.agent.subagents import cancellation
-    from agent_py_agent.agent.subagents.services.persistence.service import SubAgentPersistenceService
+    from agent_py_agent.agent.subagents.services.persistence.service import (
+        SubAgentPersistenceService,
+    )
     from agent_py_agent.tests import test_hist_quiet as quiet
 
     costs = []
@@ -185,7 +206,10 @@ def test_list_probe_one_family(tmp_path, monkeypatch, capsys, owner):
     from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
     from agent_py_agent.agent.user_space import kept_files
-    from agent_py_agent.agent.user_space.owner_resolver import owner_identity_from_owner_id, resolve_owner_home_location
+    from agent_py_agent.agent.user_space.owner_resolver import (
+        owner_identity_from_owner_id,
+        resolve_owner_home_location,
+    )
     from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
     from agent_py_agent.cli import gateway_loops as loops
     from agent_py_agent.tests import test_hist_quiet as quiet
@@ -211,7 +235,10 @@ def test_list_probe_one_family(tmp_path, monkeypatch, capsys, owner):
             assert any(views._visit(identity, stop) for _ in range(8))
             kept_files.close_connections(home)
             with closing(sqlite3.connect(path)) as conn, conn:
+                conn.execute("INSERT INTO kept_families(family,enabled,changes) "
+                             "SELECT task_run_id,0,1 FROM task_runs WHERE status='completed'")
                 conn.execute("INSERT INTO kept_families(family,enabled,changes) VALUES('other',1,'broken')")
+                assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='sqlite_stat1'").fetchone()
                 plan = list(conn.execute("EXPLAIN QUERY PLAN SELECT enabled,changes FROM kept_families WHERE family=?",
                                          (family,)))
                 assert any("SEARCH kept_families" in row[3] for row in plan)
@@ -281,3 +308,159 @@ with closing(sqlite3.connect(sys.argv[1])) as conn, conn:
     _show(capsys, "Windows 文件调用/连接/提前", owner, results)
     assert all(early for _, _, early in results)
     assert results[1][0] <= results[0][0] + 4
+
+
+# 函数用途: 在另一个进程用 1208 的正式追加入口原子替换整天，旧进程不更新投影或续点。
+def _append_older(daily, day):
+    from agent_py_agent.tests._old_release_trees import child, release_1208
+
+    return child(release_1208(), """
+from agent_py_agent.agent.memory_store.daily import DailyMemoryEvent, DailyMemoryStore
+event = DailyMemoryStore(Path(sys.argv[1])).append(DailyMemoryEvent(
+    event_type="todo", summary="新事项", request_id="external", actor="user", origin="user_explicit",
+    created_at=sys.argv[2] + "T01:00:00+00:00"))
+print(json.dumps(event.event_id))
+""", daily, day)
+
+
+# 函数用途: 每片换对象，统计整轮两条游标实际解析的行和单条变更的文件调用。
+@pytest.mark.parametrize("owner", sweep._OWNERS)
+def test_day_and_next_event(tmp_path, monkeypatch, capsys, owner):
+    import os
+    from datetime import date
+
+    from agent_py_agent.agent.memory_store.daily import DailyMemoryStore, merge_daily_events
+    from agent_py_agent.agent.memory_store.daily_index import daily_event_record
+
+    module_clock(monkeypatch, cache_freshness, time=lambda: time.time() + 10)
+    day = date.today().isoformat()
+    parse = DailyMemoryEvent.from_record
+    original = os.read
+    counts = []
+    for count in (500, 5000):
+        home = tmp_path / str(count) / "owners" / owner
+        store = _local_history(home, 10 * count)
+        daily = home / "memory/daily"
+        daily.mkdir(parents=True)
+        path = daily / (day + ".jsonl")
+        events, _ = merge_daily_events([], [
+            DailyMemoryEvent(event_type="todo", summary=f"历史 {i}", request_id=str(i), actor="user",
+                             created_at=day + "T00:00:00+00:00") for i in range(count)])
+        path.write_text("".join(json.dumps(event.to_record(), ensure_ascii=False, sort_keys=True) + "\n"
+                                for event in events))
+        store.upsert_records([daily_event_record(store, event) for event in events])
+        reads = 0
+        lengths = []
+
+        # 函数用途: 只计日记本身的实际读取字节，库和目录的调用另由审计钩子计量。
+        def read_bytes(fd, amount):
+            data = original(fd, amount)
+            if data and os.fstat(fd).st_ino == inode:
+                lengths.append(len(data))
+            return data
+
+        # 函数用途: 数实际校验行数，避免只统计入口而漏掉清理或续页的重读。
+        def read(payload):
+            nonlocal reads
+            reads += 1
+            return parse(payload)
+
+        # 函数用途: 两路各按生产页界推进，坏续点或不收尾都不能视为通过。
+        def finish():
+            nonlocal reads
+            reads = 0
+            lengths.clear()
+            for _ in range(count // 64 + 25):
+                report = DailyEventIndex(store, daily).maintain(max_rows=512)
+                assert not report["unreadable"]
+                if report["backfill_complete"] and report["prune_complete"]:
+                    return reads
+            pytest.fail("日记长页未结束")
+
+        inode = path.stat().st_ino
+        monkeypatch.setattr(os, "read", read_bytes)
+        monkeypatch.setattr(DailyMemoryEvent, "from_record", staticmethod(read))
+        full = finish()
+        initial = sum(lengths), path.stat().st_size
+        added = _append_older(daily, day)
+        inode = path.stat().st_ino
+        with sweep._measure(monkeypatch, home) as (cost, _):
+            one = finish()
+        assert store.record_page(DAILY_EVENT_SOURCE_TYPE, source_ids=[f"{day}:{added}"])
+        counts.append((full, one, cost["total"]))
+        external = sum(lengths)
+        with sweep._measure(monkeypatch, home) as (idle, _):
+            assert finish() == 0
+        counts[-1] += (idle["total"],)
+        # 正式写入器还会同步发布投影，不能让本地变更计数又触发一次全日解析。
+        event = DailyMemoryStore(daily).append(DailyMemoryEvent(
+            event_type="todo", summary="已发布", request_id="curator", actor="user",
+            created_at=day + "T02:00:00+00:00"))
+        assert DailyEventIndex(store, daily).index([event])["indexed"] == 1
+        store = LocalStore(store.db_path)
+        inode = path.stat().st_ino
+        with sweep._measure(monkeypatch, home) as (published, _):
+            direct = finish()
+        counts[-1] += (direct, published["total"], initial, external, sum(lengths))
+        assert store.count_records(source_type=DAILY_EVENT_SOURCE_TYPE) == count + 2
+    _show(capsys, "全日解析/新增解析/新增与空闲调用/已发布解析和调用/初读与大小/外部与发布字节", owner, counts)
+    assert [row[0] for row in counts] == [500, 5000]
+    assert all(1 <= row[1] <= 2 for row in counts)
+    assert counts[1][2] <= counts[0][2] + 5 and counts[1][3] <= counts[0][3] + 4
+    assert all(row[4] <= 2 for row in counts) and counts[1][5] <= counts[0][5] + 5
+    assert all(row[6][0] == row[6][1] and row[8] > 0 for row in counts)
+    assert counts[1][8] <= counts[0][8] + 16
+
+
+# 函数用途: 投影提交后续点中断，重开后原文继续增长，旧页不能重做或吞掉追加。末行损坏不删投影。
+@pytest.mark.parametrize("owner", sweep._OWNERS)
+def test_interrupted_growing_day(tmp_path, monkeypatch, capsys, owner):
+    from unittest.mock import patch
+
+    from agent_py_agent.agent.memory_store.daily import DailyMemoryStore, merge_daily_events
+
+    module_clock(monkeypatch, cache_freshness, time=lambda: time.time() + 10)
+    costs = []
+    for count in (5000, 50000):
+        home = tmp_path / str(count) / "owners" / owner
+        store = _local_history(home, count)
+        daily = home / "memory/daily"
+        daily.mkdir(parents=True)
+        path = daily / "2026-12-08.jsonl"
+        events, _ = merge_daily_events([], [
+            DailyMemoryEvent(event_type="todo", actor="user", summary="待核对", request_id=str(i),
+                             created_at="2026-12-08T00:00:00+00:00") for i in range(1025)])
+        path.write_text("".join(json.dumps(event.to_record(), ensure_ascii=False, sort_keys=True) + "\n"
+                                for event in events))
+        with (patch.object(store, "save_daily_index_progress", side_effect=OSError("提交中断")),
+              pytest.raises(OSError, match="提交中断")):
+            DailyEventIndex(store, daily).maintain()
+        assert store.count_records(source_type=DAILY_EVENT_SOURCE_TYPE) == 512
+        store = LocalStore(store.db_path)
+        assert DailyEventIndex(store, daily).maintain()["backfilled"] == 0
+        new = DailyMemoryStore(daily).append(DailyMemoryEvent(
+            event_type="todo", actor="user", summary="续页中新增", request_id="next",
+            created_at="2026-12-08T00:01:00+00:00"))
+        with (patch.object(DailyMemoryEvent, "from_record", wraps=DailyMemoryEvent.from_record) as parsed,
+              sweep._measure(monkeypatch, home) as (calls, _)):
+            for _ in range(12):
+                report = DailyEventIndex(store, daily).maintain(max_rows=512)
+                if report["prune_complete"] and report["backfill_complete"] and not report["backfilled"]:
+                    break
+            else:
+                pytest.fail("重启后的长日没有核对到末页")
+        costs.append((calls["total"], parsed.call_count))
+        assert store.count_records(source_type=DAILY_EVENT_SOURCE_TYPE) == 1026
+        assert store.stats()["event_count"] == 1026
+        assert store.record_page(DAILY_EVENT_SOURCE_TYPE, source_ids=["2026-12-08:" + new.event_id])
+        staged = home / "staged"
+        staged.write_bytes(path.read_bytes() + b"{\n")
+        staged.replace(path)
+        damaged = DailyEventIndex(store, daily).maintain()
+        assert damaged["unreadable"] and not damaged["deleted"] and not damaged["backfill_complete"]
+        with store._connection() as conn:
+            assert not conn.execute("SELECT 1 FROM metadata WHERE key>='daily_index_page:' "
+                                    "AND key<'daily_index_page;' LIMIT 1").fetchone()
+    _show(capsys, "中断恢复后续页文件调用/原文解析", owner, costs)
+    assert all(calls > 0 and rows == 1 for calls, rows in costs)
+    assert costs[1][0] <= costs[0][0] + 4

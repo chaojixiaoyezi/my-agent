@@ -22,12 +22,19 @@ from pathlib import Path
 from ..common.bounded_walk import directory_page
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
 from ..common.cleanup_calendar import DAY_SECONDS
+from ..common.json_io import jsonl_lines
+from ..common.nofollow_fs import (
+    inspect_file_snapshot_beneath,
+    read_bytes_snapshot_beneath,
+    read_tail_snapshot_beneath,
+)
 from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_ENTRIES
 from ..local_storage.records import LocalRecordInput
 from .daily import (
     DailyMemoryEvent,
     DailyMemoryStoreCorruptError,
     _load_daily_unlocked,
+    _validate_daily_chain,
     daily_memory_path,
 )
 
@@ -177,31 +184,49 @@ def _daily_generation(root):
     return list(cache_stat_signature(info))
 
 
+# 函数用途: 日记续点和分日摘要同样带校验，损坏的派生数据不能成为删改投影的依据。
+def _pack(value):
+    body = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps([body, hashlib.sha256(body.encode()).hexdigest()], ensure_ascii=False)
+
+
+# 函数用途: 只解开校验通过的续点或分日摘要。
+def _unpack(raw):
+    body, digest = json.loads(raw)
+    if hashlib.sha256(body.encode()).hexdigest() != digest:
+        raise ValueError("日记续点校验不符")
+    return json.loads(body)
+
+
+# 函数用途: 检查长日暂存页的位置，只有当前日期尚未处理的页才保留正文。
+def _valid_work(work):
+    return work is None or (
+        isinstance(work, dict) and isinstance(work["head"], dict)
+        and isinstance(work["after"], str) and isinstance(work["pages"], list)
+        and all(isinstance(key, str) and len(key) == 64 for key in work["pages"])
+    )
+
+
 # 函数用途: 校验同库保存的核对进度，只重建损坏的续点，不据此处理任何原件。
 def _daily_progress(raw, root):
     if raw is None:
         return None
     try:
-        body, digest = json.loads(raw)
-        if hashlib.sha256(body.encode()).hexdigest() != digest:
-            raise ValueError("续点校验不符")
-        state = json.loads(body)
+        state = _unpack(raw)
         if state["root"] != os.fspath(root.absolute()):
             return None
-        # 旧进度没有记下读错的日期，不能沿用它的完成证明。
-        if "deferred" not in state:
+        # 旧进度没有记下读错的日期，也没有核实过的分日摘要。
+        if "delta" not in state:
             return None
         cursor = state["backfill"]
         if (type(state["epoch"]) is not int or type(state["started"]) not in (int, float)
-                or not isinstance(state["deferred"], dict)
-                or not all(_shard_day(day) and isinstance(item["after"], str)
-                           and (item["prune"] is None or item["prune"].startswith(day + ":"))
-                           for day, item in state["deferred"].items())
+                or type(state["delta"]) is not bool or not isinstance(state["deferred"], dict)
+                or not all(_shard_day(day) and _valid_work(work) for day, work in state["deferred"].items())
                 or state["stamp"] is not None and not isinstance(state["stamp"], list)
                 or state["prune"] is not None and not isinstance(state["prune"], str)
                 or cursor is not None and (
                     not isinstance(cursor["page"], dict) or type(cursor["last"]) is not bool
-                    or not isinstance(cursor["after"], str) or not isinstance(cursor["days"], list)
+                    or not _valid_work(cursor["work"]) or not isinstance(cursor["days"], list)
                     or not all(_shard_day(day) for day in cursor["days"]))):
             raise ValueError("日记续点的日期或页位置无效")
         return state
@@ -209,6 +234,94 @@ def _daily_progress(raw, root):
     except (TypeError, ValueError, KeyError, AttributeError, RecursionError) as exc:
         _LOGGER.warning("DAILY_INDEX_PROGRESS_INVALID path=%s error=%s，重新核对日记", root, exc)
         return None
+
+
+# 函数用途: 只列举在途页的摘要，不把全部历史或日记正文装进进度行。
+def _page_keys(progress):
+    works = list(progress["deferred"].values())
+    if progress["backfill"] is not None:
+        works.append(progress["backfill"]["work"])
+    return {"daily_index_page:" + key for work in works if work for key in work["pages"]}
+
+
+# 类用途: 暂存已验过链但还没应用的检索页。页与续点一起提交，用完即删，不写新的文件。
+class _DailySlice:
+    # 函数用途: 记录本片开始时仍在用的页，以便提交时仅回收已消费的页。
+    def __init__(self, store, state, delete_limit):
+        self.store = store
+        self.delete_limit = delete_limit
+        self.before = _page_keys(state) if state is not None else None
+        self.changes = {}
+        self.removed = set()
+
+    # 函数用途: 在原批次连接按主键读一个摘要或一页。
+    def read(self, key):
+        with self.store._connection() as conn:
+            row = conn.execute("SELECT value FROM metadata WHERE key=?", (key,)).fetchone()
+        return row[0] if row is not None else None
+
+    # 函数用途: 只有仍持有同一进度时才落本片的页和续点。投影已提交但这里中断，重看时逐条比对去重。
+    def save(self, raw, progress):
+        value = _pack(progress)
+        if raw == value and not self.changes and not self.removed:
+            return
+        live = _page_keys(progress)
+        with self.store._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT value FROM metadata WHERE key='daily_index_progress'").fetchone()
+            if (row[0] if row else None) != raw:
+                return
+            if self.before is None:
+                # 进度丢失时只回收本库遗留的在途页，范围由元数据主键限定。
+                conn.execute("DELETE FROM metadata WHERE key>='daily_index_page:' AND key<'daily_index_page;'")
+            else:
+                self.removed.update(self.before - live)
+            conn.executemany("DELETE FROM metadata WHERE key=?", [(key,) for key in self.removed])
+            conn.executemany("INSERT OR REPLACE INTO metadata(key,value) VALUES(?,?)",
+                             [(key, data) for key, data in self.changes.items()
+                              if not key.startswith("daily_index_page:") or key in live])
+            self.store.save_daily_index_progress(raw, value)
+
+
+# 函数用途: 与原读口一样只认物理换行，坏行、非对象、断链都使整天不可用。
+def _daily_payloads(data):
+    for number, line in enumerate(jsonl_lines(data.decode("utf-8")), start=1):
+        if line.strip():
+            payload = json.loads(line)
+            if not isinstance(payload, dict):
+                raise DailyMemoryStoreCorruptError(f"日记第 {number} 行不是对象")
+            yield payload
+
+
+# 函数用途: 只有越过粗时间窗口的文件身份才能跳过读取，刚写的文件仍须核实内容。
+def _file_stamp(info):
+    if cache_entry_trustworthy(max(info.st_mtime_ns, info.st_ctime_ns)):
+        return list(cache_stat_signature(info))
+    return None
+
+
+# 函数用途: 用完整末行作续点边界。无换行的旧格式仍能整片读，但不从行中续接。
+def _tail_anchor(content):
+    if not content.endswith(b"\n"):
+        return None
+    tail = content[content.rfind(b"\n", 0, -1) + 1:]
+    return [len(tail), hashlib.sha256(tail).hexdigest()]
+
+
+# 函数用途: 首次整片摘要之后只合入新增的物理行，旧版改写时仍能复算整个已知前缀。
+def _extend_digest(digest, suffix):
+    for line in suffix.split(b"\n")[:-1]:
+        digest = hashlib.sha256(bytes.fromhex(digest) + line + b"\n").hexdigest()
+    return digest
+
+
+# 函数用途: 无发布回执时不能猜是追加，原子换代也可能同时修改前面的记录。
+def _same_prefix(head, content):
+    if not head["anchor"] or len(content) < head["size"]:
+        return False
+    base, size = head["base"], head["size"]
+    digest = hashlib.sha256(memoryview(content)[:base]).hexdigest()
+    return content[size - 1] == 10 and _extend_digest(digest, content[base:size]) == head["digest"]
 
 
 # 类用途: 绑定 owner 的本地检索库与 Daily 目录，负责 daily_event 投影的写入与有界对账。
@@ -223,6 +336,7 @@ class DailyEventIndex:
     # 函数用途: 把本轮提交的 Daily 经历写进检索索引，返回写入/跳过/失败计数。
     def index(self, events: Iterable[DailyMemoryEvent]) -> dict[str, int]:
         report = {"indexed": 0, "unchanged": 0, "failed": 0}
+        published = []
         for event in events:
             if not event.event_id:
                 continue
@@ -233,14 +347,49 @@ class DailyEventIndex:
                     continue
                 self.local_store.upsert_record(record)
                 report["indexed"] += 1
+                if len(published) < DAILY_INDEX_DAY_PAGE_ROWS:
+                    published.append(event)
             except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
                 report["failed"] += 1
                 _LOGGER.warning("DAILY_EVENT_INDEX_WRITE_FAILED type=%s", type(exc).__name__)
+        if published and not report["failed"] and report["indexed"] == len(published):
+            try:
+                self._note_published(published)
+            # keep: 投影已经提交，未记下发布来源时由原变更号触发完整核对。
+            except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+                _LOGGER.warning("DAILY_INDEX_PUBLICATION_UNRECORDED path=%s error=%s", self.daily_dir, exc)
         return report
 
-    # LLM: 两段各自有界：先按 source_id 续页核对一页投影行（分片里事件已不存在的删、正文或元数据变了的重写、
-    #   分片读不出的这轮跳过不删），再按日期游标补建几个分片里缺失或不一致的投影（漏写、删库重建都靠这一步自愈）。
-    # 函数用途: 有界对账 Daily 原件与检索投影，返回核对、清理、补建计数及两段游标是否各自走完一圈。
+    # 函数用途: 只认放锁后确实写进本库的顺序追加。并发改动、旧事件修订和漏写仍由原变更号唤醒。
+    def _note_published(self, events):
+        day = events[0].created_at[:10]
+        with self.local_store.connection_batch():
+            with self.local_store._connection() as conn:
+                meta = dict(conn.execute("SELECT key,value FROM metadata WHERE key IN "
+                                         "('daily_index_epoch','daily_index_progress')"))
+            raw = meta.get("daily_index_progress")
+            progress = _daily_progress(raw, self.daily_dir)
+            if (progress is None or progress["prune"] is not None or progress["backfill"] is not None
+                    or day in progress["deferred"] or meta.get("daily_index_epoch") != str(progress["epoch"] + len(events))):
+                return
+            batch = _DailySlice(self.local_store, progress, 0)
+            head = self._head(day, progress, batch)
+            if head is None:
+                return
+            ids = head["published"]
+            if len(ids) + len(events) > DAILY_INDEX_DAY_PAGE_ROWS:
+                return
+            for event in events:
+                if (event.created_at[:10] != day or event.sequence != head["sequence"] + len(ids) + 1
+                        or event.previous_event_id != (ids[-1] if ids else head["last"])):
+                    return
+                ids.append(event.event_id)
+            progress["epoch"] += len(events)
+            progress["stamp"] = None
+            batch.changes["daily_index_head:" + day] = _pack(head)
+            batch.save(raw, progress)
+
+    # 函数用途: 两个游标只在首次或每日核对时覆盖历史。目录换代优先检查变更日，投影被外部改动须重核。
     def maintain(
         self,
         *,
@@ -252,122 +401,273 @@ class DailyEventIndex:
         with self.local_store.connection_batch():
             raw, epoch = self.local_store.daily_index_progress()
             progress = _daily_progress(raw, self.daily_dir)
+            row_limit, day_limit = max(1, int(max_rows)), max(1, int(max_shards))
+            batch = _DailySlice(self.local_store, progress, row_limit)
             stamp, now = _daily_generation(self.daily_dir), time.time()
             deferred = progress["deferred"] if progress is not None else {}
-            if progress is not None and progress["prune"] is None and progress["backfill"] is None:
-                if (stamp is not None and progress["stamp"] == stamp and progress["epoch"] == epoch
-                        and 0 <= now - progress["started"] < DAY_SECONDS):
-                    if not progress["deferred"]:
+            if progress is None or (progress["prune"] is None and progress["backfill"] is None):
+                delta = (progress is not None and progress["epoch"] == epoch
+                         and 0 <= now - progress["started"] < DAY_SECONDS)
+                if delta and stamp is not None and progress["stamp"] == stamp:
+                    if not deferred:
                         return dict(report, prune_complete=True, backfill_complete=True)
                 else:
-                    progress = None
-            if progress is None:
-                progress = {"root": os.fspath(self.daily_dir.absolute()), "stamp": stamp, "epoch": epoch, "deferred": deferred,
-                            "started": now, "prune": "", "backfill": {"page": {}, "days": [], "last": False, "after": ""}}
-            row_limit, day_limit = max(1, int(max_rows)), max(1, int(max_shards))
+                    progress = {"root": os.fspath(self.daily_dir.absolute()), "stamp": stamp, "epoch": epoch,
+                                "delta": delta, "started": progress["started"] if delta else now, "deferred": deferred,
+                                "prune": "", "backfill": {"page": {}, "days": [], "last": False, "work": None}}
             # 只处理上拍留下的日期，坏日不能挤占主游标，也不能在同一拍再次进队重读。
             due = list(deferred)[:day_limit]
             initial_prune = progress["prune"] == ""
             if progress["prune"] is not None:
-                progress["prune"] = self._prune_page(progress["prune"], row_limit, report, deferred)
+                progress["prune"] = self._prune_page(progress, row_limit, batch, report)
             if progress["backfill"] is not None:
-                progress["backfill"] = self._backfill(progress["backfill"], day_limit, report, deferred)
+                progress["backfill"] = self._backfill(progress, day_limit, batch, report)
             for day in due:
-                self._resume_day(day, deferred, row_limit, report)
-            report["prune_complete"] = progress["prune"] is None and not any(
-                item["prune"] is not None for item in deferred.values())
+                work = deferred.pop(day)
+                remaining = self._reconcile_day(day, work, progress, batch, report)
+                if remaining:
+                    deferred[day] = remaining
+            report["prune_complete"] = progress["prune"] is None
             report["backfill_complete"] = progress["backfill"] is None and not deferred
             # 只扣本轮自己提交的写入。并发变化留给下一轮，不能把进行中的长扫描打回首页。
             progress["epoch"] += report["deleted"] + report["refreshed"] + report["backfilled"]
             if initial_prune and not report["checked"] and report["backfilled"] and progress["backfill"] is not None:
                 progress["prune"] = ""
-            body = json.dumps(progress)
-            value = json.dumps([body, hashlib.sha256(body.encode()).hexdigest()])
-            if value != raw:
-                self.local_store.save_daily_index_progress(raw, value)
+            batch.save(raw, progress)
         return report
 
-    # 函数用途: 核对一页 daily_event 投影行，删孤儿、刷新已变化的行。
-    def _prune_page(self, after, limit, report, deferred):
-        rows = self.local_store.record_page(DAILY_EVENT_SOURCE_TYPE, after_source_id=after, limit=limit)
-        self._check_rows(rows, report, deferred, {})
-        return rows[-1]["source_id"] if len(rows) >= limit else None
-
-    # 函数用途: 对主游标或单日续页核对投影，未读的日期只在日内重查。
-    def _check_rows(self, rows, report, deferred, shards):
-        report["checked"] += len(rows)
+    # 函数用途: 清理坏身份和整天消失的投影。日期还在时只在补建游标处读一次正文，合并核对日内增删。
+    def _prune_page(self, progress, limit, batch, report):
+        rows = self.local_store.record_page(DAILY_EVENT_SOURCE_TYPE, after_source_id=progress["prune"], limit=limit)
+        report["checked"] = len(rows)
+        present = {}
+        after = None
         for row in rows:
-            metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
-            day, event_id = _projection_identity(metadata)
-            if not day or not event_id:
-                # 元数据坏到无法对应任何 Daily 事件的投影行只是坏派生数据，直接删除。
-                if self.local_store.delete_record(row["id"]):
-                    report["deleted"] += 1
+            day, event_id = _projection_identity(row["metadata"])
+            after = row["source_id"]
+            if day and event_id and after == f"{day}:{event_id}":
+                if day in progress["deferred"]:
+                    continue
+                if day not in present:
+                    try:
+                        present[day] = inspect_file_snapshot_beneath(self.daily_dir, (day + _SHARD_SUFFIX,)) is not None
+                    # keep: 无法核实文件是否存在时保留原投影，登记日期交给下次维护重查。
+                    except OSError as exc:
+                        _LOGGER.warning("DAILY_INDEX_SHARD_UNREADABLE path=%s day=%s error=%s", self.daily_dir, day, exc)
+                        progress["deferred"][day] = None
+                        report["unreadable"] += 1
+                        present[day] = True
+                if present[day]:
+                    # 已有完整核对且库内没有未知写入时，跳到这一天的编号上界。
+                    if progress["delta"]:
+                        after = day + ";"
+                    continue
+                # 整天删除再原样放回时，旧摘要已不能证明投影仍在。
+                batch.removed.add("daily_index_head:" + day)
+            if self.local_store.delete_record(row["id"]):
+                report["deleted"] += 1
+        return after if len(rows) == limit else None
+
+    # 函数用途: 读取同一轮已核实的日期摘要，坏摘要只使这一日重新比对。
+    def _head(self, day, progress, batch):
+        raw = batch.read("daily_index_head:" + day)
+        if raw is None or "daily_index_head:" + day in batch.removed:
+            return None
+        try:
+            head = _unpack(raw)
+            if (head["started"] == progress["started"] and head["root"] == progress["root"]
+                    and type(head["size"]) is int and type(head["sequence"]) is int
+                    and type(head["base"]) is int and 0 <= head["base"] <= head["size"] <= DAILY_VISIBILITY_MAX_BYTES
+                    and (head["anchor"] is None or (type(head["anchor"][0]) is int
+                         and 0 < head["anchor"][0] <= head["size"] and isinstance(head["anchor"][1], str)))
+                    and isinstance(head["last"], str) and isinstance(head["digest"], str)
+                    and isinstance(head["published"], list) and all(isinstance(key, str) for key in head["published"])):
+                return head
+        # keep: 摘要损坏按原日记重新核对，不据此删除任何原件。
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError, RecursionError) as exc:
+            _LOGGER.warning("DAILY_INDEX_HEAD_INVALID path=%s day=%s error=%s", self.daily_dir, day, exc)
+        return None
+
+    # 函数用途: 续页重建的是投影参数，原始事件的校验和解析只在取得整片快照时进行。
+    def _work_page(self, work, batch):
+        if not work["pages"]:
+            return []
+        key = work["pages"].pop(0)
+        body = batch.read("daily_index_page:" + key)
+        if not isinstance(body, str) or hashlib.sha256(body.encode()).hexdigest() != key:
+            raise ValueError("待补建页缺失或校验不符")
+        return [LocalRecordInput(DAILY_EVENT_SOURCE_TYPE, source_id, title, content, metadata,
+                                 record_id=self.local_store.make_record_id(DAILY_EVENT_SOURCE_TYPE, source_id))
+                for source_id, title, content, metadata in json.loads(body)]
+
+    # 函数用途: 整片通过校验后才暂存尚未处理的页，只保留检索投影本来就接收的字段。
+    def _stage(self, records, work, batch):
+        for start in range(0, len(records), DAILY_INDEX_DAY_PAGE_ROWS):
+            page = records[start:start + DAILY_INDEX_DAY_PAGE_ROWS]
+            body = json.dumps([(r.source_id, r.title, r.content, r.metadata) for r in page], ensure_ascii=False)
+            key = hashlib.sha256(body.encode()).hexdigest()
+            work["pages"].append(key)
+            batch.changes["daily_index_page:" + key] = body
+
+    # 函数用途: 一页按同一编号上界合并原件与投影，缺失的补上、不一致的刷新、多出的删除。
+    def _apply_page(self, day, records, work, batch, report):
+        after = work["after"]
+        rows = self.local_store.record_page(DAILY_EVENT_SOURCE_TYPE, after_source_id=after,
+                                            limit=DAILY_INDEX_DAY_PAGE_ROWS)
+        upper = day + ";"
+        if len(rows) == DAILY_INDEX_DAY_PAGE_ROWS:
+            upper = min(upper, rows[-1]["source_id"])
+        if work["pages"]:
+            upper = min(upper, records[-1].source_id)
+        current = {row["source_id"]: row for row in rows
+                   if row["source_id"] <= upper and row["source_id"].startswith(day + ":")}
+        expected = {record.source_id for record in records}
+        left = batch.delete_limit - report["deleted"]
+        boundary = after
+        for key in current:
+            if key not in expected and "growth_stamp" not in work:
+                if left <= 0:
+                    upper = boundary
+                    break
+                left -= 1
+            boundary = key
+        pending = []
+        rest = []
+        for record in records:
+            if record.source_id > upper:
+                rest.append(record)
                 continue
-            if day in deferred:
-                if deferred[day]["prune"] is None:
-                    deferred[day]["prune"] = day + ":"
-                continue
-            if day not in shards:
-                shards[day] = _shard_events(self.daily_dir, day, max_bytes=DAILY_VISIBILITY_MAX_BYTES)[0]
-            events = shards[day]
-            if events is None:
-                report["unreadable"] += 1
-                deferred[day] = {"after": "", "prune": day + ":"}
-                continue
-            event = events.get(event_id) if row["source_id"] == f"{day}:{event_id}" else None
-            if event is None:
-                if self.local_store.delete_record(row["id"]):
-                    report["deleted"] += 1
-                continue
-            record = daily_event_record(self.local_store, event)
+            row = current.pop(record.source_id, None)
             if not _row_is_current(row, record):
-                self.local_store.upsert_record(record)
-                report["refreshed"] += 1
+                pending.append(record)
+                report["backfilled" if row is None else "refreshed"] += 1
+        for key, row in current.items():
+            if key <= upper and "growth_stamp" not in work and self.local_store.delete_record(row["id"]):
+                report["deleted"] += 1
+        if pending:
+            self.local_store.upsert_records(pending)
+        if rest:
+            pages = work["pages"]
+            work["pages"] = []
+            self._stage(rest, work, batch)
+            work["pages"].extend(pages)
+        work["after"] = upper
+        return upper < day + ";"
 
-    # 函数用途: 下一次例行维护只回看未读日期。长日按原页界轮转，永久坏日保留到下拍。
-    def _resume_day(self, day, deferred, limit, report):
-        cursor = deferred.pop(day)
-        events = _shard_events(self.daily_dir, day, max_bytes=DAILY_VISIBILITY_MAX_BYTES)[0]
+    # 函数用途: 只对同一文件代次续页，替换或暂存损坏只重建这一日。
+    def _reconcile_day(self, day, work, progress, batch, report):
         report["shards"] += 1
-        if events is None:
+        try:
+            checked = inspect_file_snapshot_beneath(self.daily_dir, (day + _SHARD_SUFFIX,))
+            stamp = _file_stamp(checked.stat) if checked is not None else ["absent"]
+            head = self._head(day, progress, batch) if work is None else None
+            if work is None and head and not head["published"] and stamp is not None and head["stamp"] == stamp:
+                return None
+            if (work is None and head and head["published"] and head["anchor"] and checked is not None
+                    and head["size"] < checked.stat.st_size <= DAILY_VISIBILITY_MAX_BYTES
+                    and self._published_tail(day, head, checked.stat.st_size, batch)):
+                return None
+            if work is not None and stamp is not None and work.get("growth_stamp", work["head"]["stamp"]) == stamp:
+                records = self._work_page(work, batch)
+            else:
+                data = read_bytes_snapshot_beneath(self.daily_dir, (day + _SHARD_SUFFIX,),
+                                                   max_bytes=DAILY_VISIBILITY_MAX_BYTES)
+                content = data.content if data is not None else b""
+                stamp = _file_stamp(data.stat) if data is not None else ["absent"]
+                digest = hashlib.sha256(content).hexdigest()
+                if work is not None and work["head"]["digest"] == digest:
+                    records = self._work_page(work, batch)
+                    work["head"]["stamp"] = stamp
+                    work.pop("growth_stamp", None)
+                elif work is not None and _same_prefix(work["head"], content):
+                    # 旧页仍有效。新投影可能已先到，未读到新尾部时不能把它当孤项删掉。
+                    work["growth_stamp"] = stamp
+                    records = self._work_page(work, batch)
+                else:
+                    return self._start_day(day, content, stamp, digest, head, progress, batch, report)
+        # keep: 这一天未核清，保留原投影和待核日期，其他日期仍可继续前进。
+        except (OSError, TypeError, ValueError, KeyError, OverflowError, RecursionError, DailyMemoryStoreCorruptError) as exc:
+            _LOGGER.warning("DAILY_INDEX_SHARD_UNREADABLE path=%s day=%s error=%s", self.daily_dir, day, exc)
             report["unreadable"] += 1
-            deferred[day] = cursor
-            return
-        if cursor["prune"] is not None:
-            rows = self.local_store.record_page(DAILY_EVENT_SOURCE_TYPE, after_source_id=cursor["prune"], limit=limit)
-            rows = [row for row in rows if row["source_id"].startswith(day + ":")]
-            self._check_rows(rows, report, deferred, {day: events})
-            cursor["prune"] = rows[-1]["source_id"] if len(rows) == limit else None
-        if self._fill_day(day, events, cursor, report) or cursor["prune"] is not None:
-            deferred[day] = cursor
+            progress["deferred"][day] = None
+            return None
+        if self._apply_page(day, records, work, batch, report):
+            return work
+        batch.changes["daily_index_head:" + day] = _pack(work["head"])
+        if "growth_stamp" in work:
+            progress["deferred"][day] = None
+            progress["stamp"] = None
+        return None
 
-    # 函数用途: 一次只取当前分片中这一页事件的投影，不读取相邻日期或后续页。
-    def _day_rows(self, day, event_ids):
-        page = self.local_store.record_page(
-            DAILY_EVENT_SOURCE_TYPE, source_ids=[f"{day}:{item}" for item in event_ids], limit=DAILY_INDEX_DAY_PAGE_ROWS,
-        )
-        return {row["source_id"]: row for row in page}
+    # 函数用途: 本机发布前写者已在原锁内核对完整顺序链。只读上次末行及尾部，逐条核实本次提交的身份和投影。
+    def _published_tail(self, day, head, size, batch):
+        length, previous = head["anchor"]
+        snapshot = read_tail_snapshot_beneath(self.daily_dir, (day + _SHARD_SUFFIX,),
+                                              max_bytes=size - head["size"] + length)
+        if snapshot is None or snapshot.stat.st_size != size:
+            return False
+        suffix = snapshot.content[length:]
+        if not suffix.endswith(b"\n") or hashlib.sha256(snapshot.content[:length]).hexdigest() != previous:
+            return False
+        events = _validate_daily_chain(_daily_payloads(suffix), head["sequence"], head["last"])
+        if [event.event_id for event in events] != head["published"]:
+            return False
+        records = self._records(day, events)
+        rows = self.local_store.record_page(DAILY_EVENT_SOURCE_TYPE, source_ids=[r.source_id for r in records],
+                                            limit=DAILY_INDEX_DAY_PAGE_ROWS)
+        current = {row["source_id"]: row for row in rows}
+        if not all(_row_is_current(current.get(record.source_id), record) for record in records):
+            return False
+        head.update(size=size, anchor=_tail_anchor(suffix), stamp=_file_stamp(snapshot.stat), published=[],
+                    sequence=events[-1].sequence, last=events[-1].event_id,
+                    digest=_extend_digest(head["digest"], suffix))
+        batch.changes["daily_index_head:" + day] = _pack(head)
+        return True
 
-    # 函数用途: 主游标和未读日共用一页补建逻辑，已提交的记录不重写。
-    def _fill_day(self, day, events, cursor, report):
-        keys = sorted(key for key in events if key > cursor["after"])
-        selected = keys[:DAILY_INDEX_DAY_PAGE_ROWS]
-        if selected:
-            current = self._day_rows(day, selected)
-            pending = []
-            for key in selected:
-                record = daily_event_record(self.local_store, events[key])
-                if not _row_is_current(current.get(record.source_id), record):
-                    pending.append(record)
-            if pending:
-                self.local_store.upsert_records(pending)
-                report["backfilled"] += len(pending)
-            cursor["after"] = selected[-1]
-        return len(selected) < len(keys)
+    # 函数用途: 原子替换可同时改动旧行，先核实已见的字节前缀，再按序号和上一编号只解析新增行。
+    def _start_day(self, day, content, stamp, digest, head, progress, batch, report):
+        new_head = {"stamp": stamp, "size": len(content), "digest": digest, "published": [],
+                    "base": len(content), "anchor": _tail_anchor(content),
+                    "started": progress["started"], "root": progress["root"]}
+        if head and _same_prefix(head, content):
+            events = _validate_daily_chain(_daily_payloads(content[head["size"]:]), head["sequence"], head["last"])
+            if (len(events) <= DAILY_INDEX_DAY_PAGE_ROWS
+                    and [event.event_id for event in events[:len(head["published"])]] == head["published"]):
+                records = self._records(day, events)
+                if records:
+                    found = self.local_store.record_page(DAILY_EVENT_SOURCE_TYPE, source_ids=[r.source_id for r in records],
+                                                         limit=DAILY_INDEX_DAY_PAGE_ROWS)
+                    known = {day + ":" + key for key in head["published"]}
+                    if any(row["source_id"] not in known for row in found):
+                        raise DailyMemoryStoreCorruptError("日记增量与已有事件重号")
+                    current = {row["source_id"]: row for row in found}
+                    missing = [r for r in records if not _row_is_current(current.get(r.source_id), r)]
+                    if missing:
+                        self.local_store.upsert_records(missing)
+                        report["backfilled"] += len(missing)
+                new_head.update(sequence=head["sequence"] + len(events),
+                                last=events[-1].event_id if events else head["last"])
+                batch.changes["daily_index_head:" + day] = _pack(new_head)
+                return None
+        events = _validate_daily_chain(_daily_payloads(content), 0, "")
+        new_head.update(sequence=len(events), last=events[-1].event_id if events else "")
+        records = self._records(day, events)
+        work = {"head": new_head, "after": day + ":", "pages": []}
+        self._stage(records[DAILY_INDEX_DAY_PAGE_ROWS:], work, batch)
+        if self._apply_page(day, records[:DAILY_INDEX_DAY_PAGE_ROWS], work, batch, report):
+            return work
+        batch.changes["daily_index_head:" + day] = _pack(new_head)
+        return None
 
-    # 函数用途: 用原生目录续点和日内事件编号续补，坏分片不阻塞后续日期。
-    def _backfill(self, cursor, limit, report, deferred):
+    # 函数用途: 分片和记录日期必须一致，不允许跨日覆盖另一片的投影。
+    def _records(self, day, events):
+        if any(event.created_at[:10] != day for event in events):
+            raise DailyMemoryStoreCorruptError("日记日期与分片不一致")
+        return [daily_event_record(self.local_store, event) for event in sorted(events, key=lambda event: event.event_id)]
+
+    # 函数用途: 目录按原生续点前进，长日只推进一页，未读日独立轮转。
+    def _backfill(self, progress, limit, batch, report):
+        cursor = progress["backfill"]
         if not cursor["days"] and not cursor["last"]:
             if self.daily_dir.is_symlink() or not self.daily_dir.is_dir():
                 return None
@@ -377,16 +677,12 @@ class DailyEventIndex:
             cursor["days"] = sorted(day for name in names if name.endswith(_SHARD_SUFFIX)
                                     and (day := _shard_day(name[:-len(_SHARD_SUFFIX)])))
         for day in cursor["days"][:limit]:
-            if day not in deferred:
-                events = _shard_events(self.daily_dir, day, max_bytes=DAILY_VISIBILITY_MAX_BYTES)[0]
-                report["shards"] += 1
-                if events is None:
-                    report["unreadable"] += 1
-                    deferred[day] = {"after": "", "prune": None}
-                elif self._fill_day(day, events, cursor, report):
+            if day not in progress["deferred"]:
+                cursor["work"] = self._reconcile_day(day, cursor["work"], progress, batch, report)
+                if cursor["work"] is not None:
                     return cursor
             cursor["days"].pop(0)
-            cursor["after"] = ""
+            cursor["work"] = None
         return None if cursor["last"] and not cursor["days"] else cursor
 
 

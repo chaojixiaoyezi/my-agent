@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -387,22 +388,29 @@ def _load_daily_unlocked(path: Path) -> list[DailyMemoryEvent]:
         raise DailyMemoryStoreCorruptError(
             f"daily ledger contains {len(report.load_errors)} unreadable row(s)"
         )
+    return _validate_daily_chain(report.records, 0, "")
+
+
+# 函数用途: 整片读取和已核实前缀后的增量读取共用顺序链校验，增量调用方另查与前缀重号。
+def _validate_daily_chain(
+    records: Iterable[dict[str, object]], sequence: int, previous: str,
+) -> list[DailyMemoryEvent]:
     events: list[DailyMemoryEvent] = []
     seen_ids: set[str] = set()
-    for index, payload in enumerate(report.records, start=1):
+    for index, payload in enumerate(records, start=sequence + 1):
         try:
             event = DailyMemoryEvent.from_record(payload)
         except ValueError as exc:
             raise DailyMemoryStoreCorruptError(
                 f"daily ledger row {index} failed schema validation"
             ) from exc
-        expected_previous = events[-1].event_id if events else ""
-        if event.sequence != index or event.previous_event_id != expected_previous:
+        if event.sequence != index or event.previous_event_id != previous:
             raise DailyMemoryStoreCorruptError("daily ledger ordering chain is invalid")
         if event.event_id in seen_ids:
             raise DailyMemoryStoreCorruptError("daily ledger contains duplicate event_id")
         seen_ids.add(event.event_id)
         events.append(event)
+        previous = event.event_id
     return events
 
 
