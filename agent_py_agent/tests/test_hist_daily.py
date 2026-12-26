@@ -312,7 +312,10 @@ def test_moved_readers(tmp_path, monkeypatch, provider):
     print("迁入后 静止/变化/含路径检查两列/连接/变化片/静止片", provider, costs)
     assert all(a <= 15 and b <= 600 and q <= 15 and c <= 23 and d == 1 and not e
                for a, b, q, _, c, d, e in costs)
-    assert all(larger <= smaller + 25 for smaller, larger in zip(*costs))
+    # 同一档历史在关 WAL 前后实测相差 92 次路径检查。单列这笔固定差异，开库次数不准增长。
+    assert costs[1][4] <= costs[0][4]
+    assert all(larger <= smaller + margin
+               for (smaller, larger), margin in zip(zip(*costs), (0, 15, 0, 100, 0, 0, 0), strict=True))
 
 
 # 函数用途: 两档已结束主执行，一天静止，另一天外部写入，同一入口累计整轮文件调用。
