@@ -223,3 +223,50 @@ def test_token_lookup(tmp_path):
                 assert list(_missing_runtime_token_turns(conn, "root", "session", {"turns": turns})) == turns[1:2]
             counts.append(work[0])
     _bounded("token turns", counts, 5)
+
+
+# 函数用途: 造完整任务、运行与执行轮，分散到不同线程，加入一条旧坏元数据。
+def _finished_runs(conn, n):
+    conn.execute(
+        "WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<?) "
+        "INSERT INTO tasks(task_id,owner_id,thread_id,created_at,updated_at) "
+        "SELECT 'task-'||i,'local/main','thread-'||i,i,i FROM ids", (n,),
+    )
+    conn.execute("INSERT INTO task_runs(task_run_id,task_id,status,created_at,updated_at,closed_at) "
+                 "SELECT 'tr-'||rowid,task_id,'completed',created_at,updated_at,updated_at FROM tasks")
+    conn.execute("INSERT INTO agent_runs(agent_run_id,task_run_id,run_id,role,status,current_attempt_id,created_at,updated_at) "
+                 "SELECT 'ar-'||rowid,task_run_id,'run-'||rowid,'main','completed','at-'||rowid,created_at,updated_at "
+                 "FROM task_runs")
+    conn.execute("INSERT INTO agent_attempts(attempt_id,agent_run_id,attempt_generation,status,started_at,ended_at) "
+                 "SELECT current_attempt_id,agent_run_id,1,status,created_at,updated_at FROM agent_runs")
+    conn.execute("UPDATE agent_attempts SET metadata_json='{' WHERE attempt_id='at-1'")
+
+
+# 函数用途: 只看本线程未关运行的当前未知子轮，列表和写前复核采用同一范围。
+def test_unknown_child(tmp_path):
+    from contextlib import nullcontext
+
+    from agent_py_agent.agent.runtime_db import child_recovery
+
+    counts = []
+    for n in (5_000, 50_000):
+        with _runtime_db(tmp_path / f"{n}.db") as (_, conn):
+            _finished_runs(conn, n)
+            # 旧库里执行轮和任务都已完成，关账时间仍可能为默认零。
+            conn.execute("UPDATE task_runs SET closed_at=0 WHERE task_run_id!='tr-5'")
+            conn.execute("UPDATE agent_runs SET role='child',parent_agent_run_id='ar-1' "
+                         "WHERE agent_run_id IN ('ar-2','ar-3','ar-5')")
+            conn.execute("UPDATE agent_attempts SET status='unknown' WHERE started_at BETWEEN 2 AND 5")
+            conn.execute("INSERT INTO agent_attempts VALUES('stale','ar-2',0,'unknown',1,0,'{}')")
+            conn.execute("UPDATE tasks SET thread_id='thread-2' WHERE task_id IN ('task-4','task-5')")
+            view = SimpleNamespace(_runtime_connection=lambda: nullcontext(conn))
+            with _sql_work(conn) as work:
+                found = child_recovery.unknown_child_attempts_for_thread(view, "thread-2")
+                assert [row.attempt_id for row in found] == ["at-2"]
+                assert conn.execute(
+                    "SELECT 1 " + child_recovery._THREAD_CHILD_UNKNOWN_SCOPE
+                    + " AND ar.agent_run_id=? AND ar.current_attempt_id=?",
+                    ("thread-2", "unknown", "ar-2", "at-2"),
+                ).fetchone()
+            counts.append(work[0])
+    _bounded("unresolved child", counts, 10)

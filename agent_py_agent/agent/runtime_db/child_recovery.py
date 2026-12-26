@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..common.opaque_id import is_opaque_id
+from .current_obligations import open_attempt
 from .operations import ATTEMPT_EFFECT_DISPOSITIONS, ATTEMPT_STATUS_UNKNOWN, OP_FAILED, OP_UNKNOWN
 from .repository import _recover_unknown_attempt_conn
 
@@ -21,11 +22,11 @@ ROOT_RECOVERY_TARGET = "root_agent_run"
 
 # 线程范围的唯一口径：读投影和写事务复核共用同一段条件，避免两边漂移。
 _THREAD_CHILD_UNKNOWN_SCOPE = (
-    "FROM agent_runs ar "
-    "JOIN task_runs tr ON tr.task_run_id = ar.task_run_id "
-    "JOIN tasks t ON t.task_id = tr.task_id "
-    "JOIN agent_attempts aa ON aa.attempt_id = ar.current_attempt_id "
-    "WHERE t.thread_id = ? AND tr.closed_at = 0 "
+    "FROM agent_attempts aa INDEXED BY idx_agent_attempts_open_time "
+    "CROSS JOIN agent_runs ar ON ar.agent_run_id = aa.agent_run_id AND ar.current_attempt_id = aa.attempt_id "
+    "CROSS JOIN task_runs tr ON tr.task_run_id = ar.task_run_id "
+    "CROSS JOIN tasks t ON t.task_id = tr.task_id "
+    f"WHERE {open_attempt('aa.')} AND t.thread_id = ? AND tr.closed_at = 0 "
     "AND ar.parent_agent_run_id != '' AND aa.status = ?"
 )
 
