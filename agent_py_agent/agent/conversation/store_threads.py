@@ -572,7 +572,7 @@ def _read_thread_record_report(
             if overlay is not None or cached is not None:
                 try:
                     st = kept_files.record_look(ref, lambda: kept_files.stat(path))
-                except FileNotFoundError:  # absent: kept thread record does not exist
+                except FileNotFoundError:  # absent: 库中已经没有这条会话，清掉展示和缓存
                     _drop_thread_overlay(path)
                     _drop_cached_thread(path)
                     return None, None

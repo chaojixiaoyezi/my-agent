@@ -523,3 +523,30 @@ assert old.threads.require(current.thread_id).title == "旧版写入"
     kept_files._OLDER_REMOVER.later(lambda: finished.put(True))
     assert finished.get()
     assert not path.exists()
+
+# 函数用途: 同一步访问两个用户的同名会话和两个网关的同名请求，版本和正文都按根目录隔离。
+def test_same_key_different_roots(person, tmp_path):
+    from dataclasses import replace
+
+    owner, store, path = person
+    other_owner = owner.with_name("another")
+    other_owner.mkdir()
+    other = ConversationStore(other_owner / store.storage.root.relative_to(owner))
+    row = store.threads.require(path.stem)
+    other.threads.write(replace(row, owner_id="another", owner_home=str(other_owner), title="另一个人"))
+    second_path = other.storage.thread_path(path.stem)
+    _history(second_path, 0, 5_000)
+    assert kept_files.active_ref(path).key == kept_files.active_ref(second_path).key
+    first = tmp_path / "one/requests/pending/same.json"
+    second = tmp_path / "two/requests/pending/same.json"
+    for index, request in enumerate((first, second)):
+        request.parent.mkdir(parents=True)
+        kept_files.write(request, json.dumps({"id": "same", "value": index}).encode())
+        _history(request.parent.parent / "done/old.json", 0, 5_000)
+    with sqlite_connection_scope(True), _trace(owner) as (_, one), _trace(other_owner) as (_, two):
+        assert store.threads.require(path.stem).title == "起点"
+        assert other.threads.require(path.stem).title == "另一个人"
+        assert _reads(one) and _reads(two)
+        assert kept_files.exists(first)
+        assert json.loads(kept_files.read_with_stat(second)[0])["value"] == 1
+        assert json.loads(kept_files.read_with_stat(first)[0])["value"] == 0
