@@ -195,10 +195,10 @@ class MemoryReadIndex:
                 if actual.get("format_version") != _READ_INDEX_FORMAT_VERSION:
                     conn.execute("DELETE FROM entries")
                     conn.execute("DELETE FROM entries_fts")
+                    # 新建和重新投影从空表开始，旧库增量则始终只发表本批。
+                    _create_scope_index(conn)
                 elif actual != before["watermark"]:
                     raise ValueError("MEMORY_INDEX_CURSOR_CONFLICT")
-                # 范围相等后按隐含 rowid 倒读。旧库只读时不建表，随下次索引发布补齐。
-                conn.execute("CREATE INDEX IF NOT EXISTS entries_scope_recent ON entries(scope_type,scope_key)")
                 conn.execute("CREATE INDEX IF NOT EXISTS entries_scope_subject ON entries(scope_type,scope_key,subject_key)")
                 conn.execute("CREATE INDEX IF NOT EXISTS entries_content_hash ON entries(content_hash)")
                 conn.execute("CREATE INDEX IF NOT EXISTS entries_segment ON entries(segment_path)")
@@ -216,6 +216,23 @@ class MemoryReadIndex:
                 conn.execute("INSERT OR REPLACE INTO metadata VALUES ('watermark',?)", (json.dumps(state),))
         publish()
         return self.coverage(root)
+
+    # 函数用途: 只有独立的已追平维护步才给旧库补索引，事务中断后仍能使用原主题索引。
+    def maintain_scope_index(self, admission):
+        with closing(self._connect()) as conn:
+            if conn.execute("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='entries_scope_recent'").fetchone():
+                return
+            # 仅有限配额需要估算。覆盖索引中两列字节加行号、记录头和分裂余量，不读取正文。
+            key_bytes = 0
+            if admission is not None and admission.enabled:
+                key_bytes = conn.execute(
+                    "SELECT total(length(CAST(scope_type AS BLOB))+length(CAST(scope_key AS BLOB))+24) FROM entries"
+                ).fetchone()[0]
+        db_limit = self._admit_sqlite(admission, 65536 + 2 * int(key_bytes))
+        with closing(self._connect(write=True)) as conn, conn:
+            self._write_pragmas(conn, db_limit)
+            conn.execute("BEGIN IMMEDIATE")
+            _create_scope_index(conn)
 
     def _admit_sqlite(self, admission, growth):
         from ..user_space.owner_quota import OwnerQuotaChange
@@ -701,25 +718,22 @@ def record_index_scope(record):
         return None
 
 
+# 函数用途: 固定范围后可用索引隐含的行号从最新记录开始读。
+def _create_scope_index(conn):
+    conn.execute("CREATE INDEX IF NOT EXISTS entries_scope_recent ON entries(scope_type,scope_key)")
+
+
 # 函数用途: 每个范围只取最新一页再按原行号合并，过滤到期和旧分片后才截断。
 def _recent_window(conn, coordinates, expiry, now, paths, scopes, size):
     tail = expiry + " ORDER BY e.rowid DESC LIMIT ?"
     if scopes is None:
         return conn.execute("SELECT " + coordinates + " FROM entries e WHERE 1=1" + tail,
                             (now, paths, size)).fetchall()
-    indexed = conn.execute("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='entries_scope_recent'").fetchone()
     merged = []
     for kind, key in scopes:
-        source = " FROM entries e"
-        if not indexed:
-            # 旧版范围索引在行号之前还按主题排序。小范围点查，大范围从表尾倒读，避免整段排序。
-            full_page = conn.execute(
-                "SELECT 1 FROM entries WHERE scope_type=? AND scope_key=? LIMIT 1 OFFSET ?",
-                (kind, key, size - 1)).fetchone()
-            if full_page:
-                source = " FROM entries e NOT INDEXED"
+        # 旧库按已有主题索引先收窄范围，只有本范围的行参加排序。
         rows = conn.execute(
-            "SELECT e.rowid," + coordinates + source + " WHERE e.scope_type=? AND e.scope_key=?" + tail,
+            "SELECT e.rowid," + coordinates + " FROM entries e WHERE e.scope_type=? AND e.scope_key=?" + tail,
             (kind, key, now, paths, size)).fetchall()
         merged = list(heapq.merge(merged, rows, key=lambda row: row[0], reverse=True))[:size]
     return [{key: row[key] for key in row.keys()[1:]} for row in merged]
