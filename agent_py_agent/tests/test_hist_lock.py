@@ -104,3 +104,46 @@ def test_lock_cleanup(tmp_path, count):
         assert {file.name for file in folder.iterdir()} == {"0.json", "0.json.lock", "young.json.lock"}
     finally:
         sweep.close()
+
+
+# 函数用途: 按原发现游标走到最后一个人，准备页也要推进，不能预填轮转名单。
+def _first_lap(views, stop, count):
+    for step in range(3 * (count + 100)):
+        views._owner_pause(views._tick_owner(stop))
+        if views._discovered_cycle is not None and not views._discovered:
+            assert len(views._view_marks) == count
+            return
+    pytest.fail(f"第 {step} 步还没有走完 {count} 人")
+
+
+# 函数用途: 第二轮从轮转入口计费，核对确实看到了所有人的库，另计共用目录本身的固定开销。
+@pytest.mark.parametrize("count", (200, 2000))
+def test_cold_lap(tmp_path, count, monkeypatch, capsys):
+    context, paths, people = _people(tmp_path, count, monkeypatch)
+    views, stop = loops._GatewayViewMaintenance(context, paths), threading.Event()
+    _first_lap(views, stop, count)
+    seen = set()
+    databases = {path for _, path in people.values()}
+    original = os.lstat
+
+    # 函数用途: 从真实系统调用确认是每人一次，不能只看相同的几个人。
+    def observe(path, *, dir_fd=None):
+        if path in databases:
+            seen.add(path)
+        return original(path, dir_fd=dir_fd)
+
+    # 函数用途: 让轮转自己交付本轮每个人，超过旧轮转步数就失败。
+    def lap():
+        for step in range(3 * (count + 100)):
+            views._owner_pause(views._tick_owner(stop))
+            if len(seen) == count:
+                return step + 1
+        pytest.fail(f"一轮只看到 {len(seen)} 人")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "lstat", observe)
+        steps, calls = _file_operations(patch, lap)
+    with capsys.disabled():
+        print("冷巡", count, steps, sum(calls.values()), dict(calls), flush=True)
+    assert calls["connect"] == 0 and sum(calls.values()) <= count + 16
+    assert views._owner_idle.idle_streak

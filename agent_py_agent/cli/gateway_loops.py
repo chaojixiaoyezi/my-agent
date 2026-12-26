@@ -136,6 +136,7 @@ from ..agent.owner_wake_discovery import (
     bind_owner_activity_index,
     discover_owner_home_page,
     discover_wake_pending_owner_page,
+    owner_home_list_stamp,
     owner_needs_orphan_probe,
     owner_schedule_still_empty,
     owner_wake_schedule,
@@ -1056,6 +1057,11 @@ class _GatewayViewMaintenance:
         self._active_cycle = 0
         self._discovered_cycle: int | None = None
         self._discovered_seen = 0
+        # 只缓存身份，不保留连接或授权。人员目录变动时再走原有的分页发现。
+        self._cold_order: list[OwnerIdentity] = []
+        self._cold_stamp = None
+        self._cold_position: int | None = None
+        self._cold_wal = False
         self._view_marks: OrderedDict[Path, tuple] = OrderedDict()
         # 写穿的名单不必接收入站提示。另有放稳的主库和日志指纹时，连冷访也不必开库。
         self._kept_lists: OrderedDict[OwnerIdentity, tuple | None] = OrderedDict()
@@ -1171,7 +1177,7 @@ class _GatewayViewMaintenance:
             settled = False
             _print_gateway_loop_error("gateway_read_views.tick", "owner", exc)
         pause = self._owner_pause(settled is True)
-        if self._owner_idle.idle_streak:
+        if self._cold_position is None and self._owner_idle.idle_streak:
             # 已证明整轮无事，后续外部变更复查每五秒至多一步；同进程发布失败仍立即唤醒。
             pause = max(5.0, pause)
         self._owner_next = time.monotonic() + pause
@@ -1187,16 +1193,63 @@ class _GatewayViewMaintenance:
             return 0.0
         self._settled_ticks += 1
         rotation = 3 * max(1, self._active_cycle, self._discovered_cycle or 0)
+        if self._cold_position is not None:
+            rotation = len(self._cold_order)
+            if self._cold_position != rotation:
+                return 0.0
         if self._discovered_cycle is None or self._settled_ticks < rotation:
             return 0.0
         self._settled_ticks = 0
-        return self._owner_idle.next_wait(LaneIdle(_LOCK_SIDECAR_SLICE_PAUSE_SECONDS))
+        cadence = _LOCK_SIDECAR_SLICE_PAUSE_SECONDS
+        if self._cold_position is None:
+            return self._owner_idle.next_wait(LaneIdle(cadence))
+        # 原来每人三拍。主库、写前日志各用一轮，各留半拍余量给整轮退避。
+        return self._owner_idle.next_wait(LaneIdle(cadence, due_seconds=max(5.0, rotation * cadence / 2)))
+
+    # 函数用途: 一轮看主库，下一轮看写前日志。两轮之间只核对共用人员目录，不逐户重走路径。
+    def _next_cold_owner(self):
+        if self._cold_position == len(self._cold_order):
+            if self._cold_stamp != owner_home_list_stamp(self.home.owners_dir):
+                self._cold_position = self._discovered_cycle = None
+                self._cold_order.clear()
+                self._base_due = True
+                self._owner_pause(False)
+                return None
+            self._cold_position = 0
+            self._cold_wal = not self._cold_wal
+        identity = self._cold_order[self._cold_position]
+        self._cold_position += 1
+        return identity
+
+    # 函数用途: 只在原分页从头走到底、覆盖完整且没有超容量时复用这一轮。
+    def _remember_page(self, page):
+        if self._cursor is None:
+            self._cold_stamp = owner_home_list_stamp(self.home.owners_dir)
+            self._cold_order.clear()
+            if self._base_identity is not None and getattr(self.agent, "conversation_store", None) is not None:
+                self._cold_order.append(self._base_identity)
+        if self._cold_stamp is None:
+            return
+        if page.incomplete or len(self._cold_order) + len(page.targets) > _GATEWAY_VIEW_MARKS_MAX_COUNT:
+            self._cold_stamp = None
+            self._cold_order.clear()
+            return
+        self._cold_order.extend(target.identity for target in page.targets if target.identity != self._base_identity
+                                or getattr(self.agent, "conversation_store", None) is None)
 
     # LLM: 一次只取一个活跃提示，磁盘发现绕回时记录整轮长度。无对象才可空转，未完的准备页不能作证。
     # 函数用途: 按基础、活跃、磁盘三路轮转推进一步 owner 读视图维护，返回本步是否无事。
     def _tick_owner(self, stop_event) -> bool:
         turn = self._turn
         self._turn = (turn + 1) % 3
+        if self._cold_position is not None:
+            if turn == 1:
+                hint = self._take_hint()
+                if hint is not None:
+                    return self._visit(hint, stop_event)
+            identity = self._next_cold_owner()
+            if identity is not None:
+                return self._visit(identity, stop_event)
         if turn == 0:
             # 基础库和发现库同样每轮冷访一次，未完成则走相同重试车道。
             if self._base_due:
@@ -1215,6 +1268,7 @@ class _GatewayViewMaintenance:
                 page = discover_owner_home_page(
                     self.home.owners_dir, limit=_OWNER_MAINTENANCE_PAGE_OWNERS_COUNT, after_cursor=self._cursor,
                 )
+                self._remember_page(page)
                 self._cursor = page.next_cursor
                 self._discovered.extend(target.identity for target in page.targets)
                 self._discovered_seen += len(page.targets)
@@ -1224,6 +1278,11 @@ class _GatewayViewMaintenance:
                 elif not page.targets:
                     return False
             identity = self._discovered.popleft() if self._discovered else None
+            if (not self._discovered and self._cursor is None and self._cold_order
+                    and self._cold_stamp is not None and self._cold_stamp == owner_home_list_stamp(self.home.owners_dir)):
+                self._cold_position = 0
+                self._cold_wal = False
+                self._settled_ticks = 0
             if identity == self._base_identity and getattr(self.agent, "conversation_store", None) is not None:
                 return True
         if identity is not None:
@@ -1245,7 +1304,7 @@ class _GatewayViewMaintenance:
             if proof is not None and not stop_event.is_set():
                 root, database, version = proof
                 same_store = identity != self._base_identity or base_store is None or base_store.storage.root == root
-                if same_store and root in self._view_marks and _runtime_file_version(database) == version:
+                if same_store and root in self._view_marks and self._list_version_matches(database, version):
                     self._kept_lists[identity] = proof
                     self._view_marks.move_to_end(root)
                     return True
@@ -1261,6 +1320,12 @@ class _GatewayViewMaintenance:
         except Exception as exc:
             _print_gateway_loop_error("gateway_read_views.owner", identity.owner_id, exc)
             return False
+
+    # 函数用途: 发现期间两份文件都查，名单齐全后每轮只查一份，空日志出现和消失不算写入。
+    def _list_version_matches(self, database, version):
+        if self._cold_position is None:
+            return _runtime_file_version(database) == version
+        return _runtime_file_stamp(database, wal=self._cold_wal) == version[int(self._cold_wal)]
 
     # 函数用途: 从原名单的持久完成标记核实冷库。旧名单、未收完的删除标记和缺页仍交给原维护片。
     @staticmethod
@@ -3267,23 +3332,25 @@ def _attach_shared_owner_registry(agent: SimpleAgent, context: GatewayRunContext
         _print_gateway_loop_error("gateway_request_worker.owner_registry", "owner-registry", exc)
 
 
-# 函数用途: 只核对主库与写前日志。空日志没有提交，正常开关连接也会让它出现、消失。
-def _runtime_file_version(path):
+# 函数用途: 只看指定文件，不跟随末级链接。空日志没有提交，开关连接也会让它出现、消失。
+def _runtime_file_stamp(path, *, wal):
     from ..agent.common.cache_freshness import cache_stat_signature, wal_stat_signature
 
-    # 函数用途: 不跟随末级链接，不能把异常的日志文件视为没有日志。
-    def identity(target):
-        try:
-            info = target.lstat()
-        except FileNotFoundError:  # absent: 还没有这个库或日志，下次出现时重新取证
-            return None
-        if not stat_mode.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise ValueError(f"运行库或写前日志不是独立普通文件: {target}")
-        if target == path:
-            return cache_stat_signature(info)
-        return wal_stat_signature(info) if info.st_size else None
+    target = path.with_name(path.name + "-wal") if wal else path
+    try:
+        info = target.lstat()
+    except FileNotFoundError:  # absent: 还没有这个库或日志，下次出现时重新取证
+        return None
+    if not stat_mode.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError(f"运行库或写前日志不是独立普通文件: {target}")
+    if not wal:
+        return cache_stat_signature(info)
+    return wal_stat_signature(info) if info.st_size else None
 
-    return identity(path), identity(path.with_name(path.name + "-wal"))
+
+# 函数用途: 只核对主库与写前日志。
+def _runtime_file_version(path):
+    return _runtime_file_stamp(path, wal=False), _runtime_file_stamp(path, wal=True)
 
 
 # 函数用途: 只在读取前已经过了文件系统同一时间刻度的保护期时保留空闲结论。
