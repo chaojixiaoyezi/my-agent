@@ -325,7 +325,10 @@ def read(db, key, default=None):
 
 
 def write(db, key, value):
-    db.execute("INSERT OR REPLACE INTO control VALUES(?,?)", (key, json.dumps(value)))
+    # 版本盘点未通过时，连续几拍可能得到完全相同的进度。只在写事务内与现值比较。
+    db.execute("""INSERT INTO control VALUES(?,?) ON CONFLICT(key)
+                  DO UPDATE SET value=excluded.value WHERE control.value<>excluded.value""",
+               (key, json.dumps(value)))
 
 
 @contextmanager
@@ -368,7 +371,11 @@ def bucket(code):
 def record(db, owner, code, details):
     kind = "local" if owner == "local/main" else "feishu"
     write(db, "domains:" + owner, details)
-    old = db.execute("SELECT outcome FROM results WHERE owner=?", (owner,)).fetchone()
+    old = db.execute("SELECT outcome,reason,kind FROM results WHERE owner=?", (owner,)).fetchone()
+    if old == (bucket(code), code, kind):
+        # 原 REPLACE 会级联清掉上一拍的复查预约，调用方随后按新期限登记。
+        db.execute("DELETE FROM owner_rechecks WHERE owner=?", (owner,))
+        return
     if old:
         db.execute("UPDATE totals SET n=n-1 WHERE kind=? AND outcome=?", (kind, old[0]))
     db.execute("INSERT OR REPLACE INTO results VALUES(?,?,?,?)", (owner, kind, bucket(code), code))

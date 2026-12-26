@@ -6,12 +6,32 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from ..runtime_errors import runtime_error_report
+
+
+def registry_text(raw: bytes) -> str:
+    """登记逐行发表。末个 LF 后的未完成对象不参与投递，完整的旧版无换行对象仍可读。"""
+    if raw and not raw.endswith(b"\n"):
+        start = raw.rfind(b"\n") + 1
+        tail = raw[start:]
+        if tail == b"{" or tail.startswith(b'{"'):
+            try:
+                json.loads(tail.decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                # keep: 只隔离未封口的对象尾部，不改原件，完整坏行仍由原读者诊断。
+                if isinstance(exc, UnicodeDecodeError) and exc.end != len(tail):
+                    raise
+                if not tail.rstrip().endswith(b"}") or isinstance(exc, json.JSONDecodeError) and exc.pos == len(exc.doc):
+                    logging.getLogger(__name__).warning(
+                        "ARTIFACT_REGISTRY_INCOMPLETE_TAIL offset=%d bytes=%d", start, len(tail))
+                    raw = raw[:start]
+    return raw.decode("utf-8")
 
 
 @dataclass

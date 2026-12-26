@@ -36,6 +36,7 @@ _MESSAGES = {
 
 # 只公开已定义的原因和固定记录名，不打印异常原文、主机路径或凭据。
 _CAUSES = {
+    "ARTIFACT_LOCATOR_PENDING_INVALID": "产物定位待办损坏，已保留非空原件。请核对该户 data/artifacts/locator_pending 与原登记后再导回。",
     "capacity_insufficient": ("数据盘的空间或可建文件数不足：{numbers}；本次{actions}。"
                               "管理员可暂缓回退，等容量充足后再决定是否继续。"),
     "EXPORT_DOMAIN_UNREGISTERED": "当前版本还不支持把这类数据写回旧版，系统不会跳过它；管理员可暂缓回退。",
@@ -935,6 +936,10 @@ def rollback(args, *, prefix=None, expected=None):
             fence.check()
 
         batch.restore_memory_migration_backups(roots, check_backup_handoff)
+        from ..agent.artifacts.registry_locator import (
+            restore_refs_for_handoff,
+            settle_pending_for_handoff,
+        )
         from ..agent.runtime_db.offline_generation_adoption import discover_runtime_db_targets
         from .kept_export import count_gateway, count_person, export_gateway, export_person
 
@@ -955,6 +960,11 @@ def rollback(args, *, prefix=None, expected=None):
                     continue
                 seen_owners.add(owner_key)
                 check_backup_handoff()
+                try:
+                    settle_pending_for_handoff(db_target.owner_home, check_backup_handoff)
+                except (ValueError, RecursionError) as exc:
+                    raise _ServiceRefusal("ARTIFACT_LOCATOR_PENDING_INVALID") from exc
+                restore_refs_for_handoff(db_target.owner_home, check_backup_handoff)
                 if count_person(db_target.owner_home) != (0, 0):
                     export_person(db_target.owner_home)
                     kept_exported = True

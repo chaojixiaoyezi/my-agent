@@ -312,7 +312,7 @@ def activate_run_workspace(
     # 续作一个已整目录打包的运行：先按原字节放回缺的正文（state.json 最先；放回到一半死掉的下次补齐），
     # 再照常激活。八份正文都在只多八次 lstat；本户从没打包过运行目录再多一次 stat。
     restore_packed_run(paths.root)
-    previous_identity = _workspace_identity(paths.root)
+    previous_identity = _activation_identity(paths.workspace_json)
     same_activation = _same_run_activation(previous_identity, request)
     for directory in (
         paths.root,
@@ -328,11 +328,16 @@ def activate_run_workspace(
     ):
         ensure_private_dir(directory)
     _write_task_yaml(paths.task_yaml, request)
+    # 状态一经发表即可被查询。先完成所有首次激活的依赖，拒写时不能留下 RUNNING。
+    _write_seed_file(paths.collab_blackboard_md, "# Blackboard\n\n")
+    _write_seed_file(paths.collab_messages_jsonl, "")
+    _write_seed_file(paths.collab_findings_jsonl, "")
+    _activate_artifact_manifest(paths.artifact_manifest_json, request)
     # work/ 下的运行投影走私有写（0600/0700），存量宽权限文件下次写入即收紧；内容逐字节不变。
     # 同一任务的交付合同首写冻结；重试不得因配置或日期变化改交付落点。
     with locked_json_path(paths.workspace_json):
-        existing = paths.workspace_json.exists()
-        current = _read_json_object(paths.workspace_json)
+        current = _activation_identity(paths.workspace_json)
+        existing = bool(current)
         payload = _workspace_identity_payload(request, paths)
         # 本版新建的规范运行根带归属标记（只有带标记的才整目录打包）；已有的只沿用原有的，旧版建的永远不带。
         if run_pack_origin_due(paths.root, request.home, existing=existing, current=current):
@@ -361,14 +366,10 @@ def activate_run_workspace(
             # 同一任务原先冻结的交付位置和会话库不能从重启后的配置推断。
             write_private_json_file_atomic_unlocked(paths.workspace_json, payload)
     paths = replace(paths, delivery_contract=payload.get("delivery_contract"))
-    _write_seed_file(paths.collab_blackboard_md, "# Blackboard\n\n")
-    _write_seed_file(paths.collab_messages_jsonl, "")
-    _write_seed_file(paths.collab_findings_jsonl, "")
-    _activate_artifact_manifest(paths.artifact_manifest_json, request)
-    if repeated is None:
-        _activate_task_state(paths.state_json, request)
-    else:
+    if repeated is not None:
         _activate_task_state(paths.state_json, request, repeated=repeated)
+    else:
+        _activate_task_state(paths.state_json, request)
     if not same_activation:
         append_private_jsonl_records(paths.timeline_jsonl, [_timeline_payload(request)], sort_keys=True)
     return paths
@@ -695,7 +696,7 @@ def _resolve_run_workspace_root(request: EnsureRunWorkspaceRequest) -> Path:
 def _workspace_matches_request(root: Path, request: EnsureRunWorkspaceRequest) -> bool:
     if not root.exists():
         return True
-    state = _workspace_identity(root)
+    state = _activation_identity(root / "work" / "run_workspace.json")
     if not state:
         return False
     request_values = _identity_values(request)
@@ -710,6 +711,24 @@ def _workspace_matches_request(root: Path, request: EnsureRunWorkspaceRequest) -
     request_fingerprint = prompt_fingerprint(request.user_prompt)
     state_fingerprint = str(state.get("prompt_fingerprint") or "").strip()
     return bool(request_fingerprint and state_fingerprint and request_fingerprint == state_fingerprint)
+
+
+def _activation_identity(path: Path) -> dict[str, object]:
+    """只有确实缺席才允许按新配置创建。选目录和落笔前都要核实原约定。"""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:  # absent: 只有初次落盘前没有身份文件时才允许采用本轮约定
+        return {}
+    message = f"RUN_WORKSPACE_IDENTITY_INVALID 文件 {path} 未替换，请核对或恢复原工作区身份后再续作"
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"{message}，期望普通文件")
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError(f"{message}，{exc}") from exc
+    if not isinstance(payload, dict) or not payload:
+        raise ValueError(f"{message}，期望非空 JSON 对象")
+    return payload
 
 
 def _workspace_identity(root: Path) -> dict[str, object]:

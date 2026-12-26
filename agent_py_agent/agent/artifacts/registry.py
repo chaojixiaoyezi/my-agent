@@ -34,7 +34,7 @@ from ..common.nofollow_fs import (
 )
 from ..runtime_errors import runtime_error_report
 from .registry_projection_cache import detached_payload, registry_projection, trusted_root_identity
-from .registry_reader import lookup_record_with_errors
+from .registry_reader import lookup_record_with_errors, registry_text
 
 SCHEMA_VERSION = "artifact_registry.v1"
 REGISTRY_RELATIVE_PATH = Path("data") / "artifacts" / "registry.jsonl"
@@ -288,7 +288,7 @@ def latest_artifact_records_report(workspace_root: str | Path, *, max_bytes: int
             raise ValueError("registry row and diagnostic budgets must be positive integers")
     try:
         if max_bytes is None:
-            text = read_text_beneath(root, tuple(REGISTRY_RELATIVE_PATH.parts))
+            text = read_text_beneath(root, tuple(REGISTRY_RELATIVE_PATH.parts), registry_text)
         else:
             if type(max_bytes) is not int or max_bytes < 1:
                 raise ValueError("artifact registry read budget must be a positive byte count")
@@ -301,7 +301,7 @@ def latest_artifact_records_report(workspace_root: str | Path, *, max_bytes: int
                     "coverage": "partial", "effect_outcome": "not_started",
                     "next_action": "原登记簿超出本次读取字节预算；核验原受限精确引用，不得当作空登记簿。",
                 }])
-            text = raw.decode("utf-8") if raw is not None else None
+            text = registry_text(raw) if raw is not None else None
         identity = trusted_root_identity(root) if text is not None else None
     except (NoFollowPathError, OSError, UnicodeError) as exc:
         error = runtime_error_report(exc, context="artifact_registry.read")
@@ -319,7 +319,7 @@ def bounded_registry_report(raw: bytes, *, max_rows: int = 1024, max_diagnostics
     if not isinstance(raw, bytes) or any(type(value) is not int or value < 1 for value in (max_rows, max_diagnostics)):
         raise ValueError('bounded registry snapshot and budgets are invalid')
     try:
-        text = raw.decode('utf-8')
+        text = registry_text(raw)
     except UnicodeError as error:
         return ArtifactRegistryReadReport(bytes_read=len(raw), errors=[{
             'error_code': 'ARTIFACT_REGISTRY_ENCODING_INVALID', 'exception_type': type(error).__name__,

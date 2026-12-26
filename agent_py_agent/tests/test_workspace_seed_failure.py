@@ -1,0 +1,55 @@
+"""首次激活的依赖未发表时，按任务查询不能出现运行态。"""
+import errno
+import os
+
+import pytest
+
+from agent_py_agent.agent.common import json_io
+from agent_py_agent.agent.user_space import home_runtime_query
+from agent_py_agent.agent.user_space import run_workspace as workspace
+from agent_py_agent.agent.user_space.home_layout import home_paths
+from agent_py_agent.agent.user_space.owner_resolver import (
+    home_paths_with_owner,
+    owner_identity_from_owner_id,
+    resolve_owner_home,
+)
+from agent_py_agent.tests.test_artifact_locator_flush import _OWNERS
+
+
+@pytest.mark.parametrize("owner", _OWNERS)
+@pytest.mark.parametrize("refused", ["blackboard.md", "messages.jsonl", "findings.jsonl", "manifest.json"])
+def test_refused_publish_before_running(tmp_path, monkeypatch, owner, refused):
+    home = tmp_path / "owners" / owner
+    root = home / "runs/2026-12-26/first"
+    request = workspace.EnsureRunWorkspaceRequest(
+        home=home, template="runs/{date}/{task_name}", task_name="first", user_prompt="记录",
+        request_id="request", task_id="task", run_id="run", owner_id=owner, owner_home=str(home),
+    )
+    paths = home_paths_with_owner(home_paths(tmp_path), resolve_owner_home(tmp_path, owner_identity_from_owner_id(owner)))
+    publish = json_io._replace_with_retry
+
+    def reject(stage, path, **options):
+        if path.name == refused:
+            raise OSError(errno.ENOSPC, "no space", str(path))
+        publish(stage, path, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(json_io, "_replace_with_retry", reject)
+        with pytest.raises(OSError) as exc:
+            workspace.activate_run_workspace(root, request)
+        assert exc.value.errno == errno.ENOSPC
+    assert home_runtime_query.home_task_workspace_payload(paths, "task") is None
+    assert not (root / "work/state.json").exists()
+    syncs = []
+    sync = os.fsync
+
+    def count(fd):
+        syncs.append(os.fstat(fd).st_ino)
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", count)
+    restored = workspace.activate_run_workspace(root, request)
+    assert all(path.exists() for path in (restored.collab_blackboard_md, restored.collab_messages_jsonl,
+                                         restored.collab_findings_jsonl, restored.artifact_manifest_json))
+    assert home_runtime_query.home_task_workspace_payload(paths, "task")["status"] == "RUNNING"
+    assert syncs.count(restored.work_dir.stat().st_ino) == int(os.name != "nt")
