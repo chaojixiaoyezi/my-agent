@@ -780,7 +780,13 @@ def _prepare_rollback(args, budget) -> dict:
     receipt["gateway_projections"] = gateway
     # 记在库里的先写回旧文件、旧小库：后面几步（切回 DELETE 日志、展开封段）处理的就是写回来的这些文件。
     if receipt["state"] in allowed_states:
-        from .kept_export import count_gateway, count_person, export_gateway, export_person
+        from .kept_export import (
+            count_gateway,
+            count_person,
+            export_gateway,
+            export_person_files,
+            forget_person_projections,
+        )
 
         owner_rows, owner_fams = count_person(owner_home)
         gw_rows, gw_fams = (
@@ -796,7 +802,7 @@ def _prepare_rollback(args, budget) -> dict:
                     else []
                 )
                 owner_written = (
-                    export_person(owner_home)
+                    export_person_files(owner_home)
                     if (owner_rows or owner_fams)
                     else []
                 )
@@ -839,6 +845,9 @@ def _prepare_rollback(args, budget) -> dict:
         receipt["scheduler_store_unreadable"] = store_problem
     if apply and receipt["state"] in allowed_states:
         drop_foreign_settings(owner_home, _MONITOR_SETTINGS_OF_1208)
+        # 中断后再执行时，前面可能没有文件可导，但封段核对仍可能从原事件重新生成待办。
+        if owner_rows or owner_fams or any(count_person(owner_home)):
+            forget_person_projections(owner_home)
     if losing and receipt["state"] in allowed_states:
         if apply:
             receipt["effect_outcome"] = "committed"

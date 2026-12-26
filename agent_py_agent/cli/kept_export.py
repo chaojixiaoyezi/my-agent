@@ -13,10 +13,10 @@ from ..agent.user_space.storage_lane_proof import EmptyWakeProofs
 TableExport = tuple[tuple[str, ...], Callable[[Path], list[Path]]]
 _Export = TypeVar("_Export", bound=tuple[tuple[str, ...], Callable[[Path], object]])
 
-# 只是定位行、能从小文件重建的表：退回前清空，以后再升级时重建，不留过期的行。
+# 能从原文件或事件重建的表，退回前清掉，以免再次升级时沿用旧结论。
 PERSON_PROJECTIONS = (
     "ch_delivery_pending", "ch_delivery_meta", "message_dedupe", "message_dedupe_state", "message_dedupe_rotations",
-    "kept_legacy_empty",
+    "kept_legacy_empty", "pending_foreground_recoveries",
 )
 GATEWAY_PROJECTIONS = (
     "ch_delivery_pending", "ch_delivery_meta", "gw_ingress_entries", "gw_ingress_lanes", "gw_ingress_lane_heads",
@@ -146,7 +146,13 @@ def _forget_projections(root: Path, scope: str, tables: Iterable[str]) -> None:
     with kept_files.transaction(root, scope=scope, durable=True) as conn:
         present = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         for table in tables:
-            if table in present:
+            if table == "pending_foreground_recoveries":
+                # 表存在就表示已经回填。触发器挂在事件表上，必须一起卸下，旧版才能继续写事件。
+                conn.execute("DROP TRIGGER IF EXISTS sync_foreground_recovery_insert")
+                conn.execute("DROP TRIGGER IF EXISTS sync_foreground_recovery_delete")
+                conn.execute("DROP TRIGGER IF EXISTS sync_foreground_recovery_update")
+                conn.execute("DROP TABLE IF EXISTS pending_foreground_recoveries")
+            elif table in present:
                 conn.execute(f"DELETE FROM {table}")
     kept_files.close_connections(root, scope=scope)
 
@@ -161,9 +167,8 @@ def _with_rows(root: Path, scope: str, exports: Iterable[_Export]) -> Iterator[_
 
 
 # LLM: 定位表和专用表在前，小文件表在后：它在最后一步才擦掉全部“已进库”标记，中途被杀时剩下的下次还会导。
-# 函数用途: 导出一个人的全部内容，返回写回的文件。
-def export_person(owner_home: Path) -> list[Path]:
-    _forget_projections(owner_home, "user", PERSON_PROJECTIONS)
+# 函数用途: 写回个人文件，留到封段核对完成后再卸下派生表。
+def export_person_files(owner_home: Path) -> list[Path]:
     written: list[Path] = []
     for tables, export in person_table_exports():
         written += export(owner_home)
@@ -172,6 +177,18 @@ def export_person(owner_home: Path) -> list[Path]:
     for tables, export in _with_rows(owner_home, "user", person_exports_after_files()):
         written += export(owner_home)
         _forget_projections(owner_home, "user", tables)
+    return written
+
+
+# 函数用途: 核对封段会重新打开个人库并安装待办表，只在交接前的最后一笔事务卸下。
+def forget_person_projections(owner_home: Path) -> None:
+    _forget_projections(owner_home, "user", PERSON_PROJECTIONS)
+
+
+# 函数用途: 单独导回个人库时，写完文件即可交接。
+def export_person(owner_home: Path) -> list[Path]:
+    written = export_person_files(owner_home)
+    forget_person_projections(owner_home)
     return written
 
 

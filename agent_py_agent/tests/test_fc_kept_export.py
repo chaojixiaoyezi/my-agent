@@ -54,11 +54,16 @@ def test_every_new_table_of_a_person_has_an_export_and_goes_back_to_files(tmp_pa
     owner = _person(tmp_path)
     # 空目录证明在首次核实通配目录后才建表，仍要逐表核对登记和清空。
     (owner / "memory_archive/runtime_facts/old").mkdir(parents=True)
-    with monkeypatch.context() as patch:
+    # 普通读不再取写权，空目录证明只在已有写事务中保存。
+    with kept_files.transaction(owner, scope="user", durable=True) as conn, monkeypatch.context() as patch:
         patch.setattr(cache_freshness, "cache_entry_trustworthy", lambda stamp: True)
         assert kept_files._scan_reappeared_legacy_files(owner, kept_files.FAMILIES["user_runtime_fact_task"]) == []
+        conn.execute("""INSERT INTO runtime_events(event_id,event_type,attempt_id,agent_run_id,payload_json,created_at)
+                        VALUES('e','attempt_recovered','attempt','run','{"operator":"foreground-user-turn"}',1)""")
     before = _tables(owner)
     assert before["kept_legacy_empty"] == 1
+    assert "pending_foreground_recoveries" in PERSON_PROJECTIONS
+    assert before["pending_foreground_recoveries"] == 1
     new_tables = set(before) - _TABLES_OF_1208 - {"kept_files", "kept_families"}
     registered = [*PERSON_PROJECTIONS, *(name for tables, _export in (*person_table_exports(), *person_exports_after_files()) for name in tables)]
     assert sorted(registered) == sorted(new_tables)
@@ -67,6 +72,8 @@ def test_every_new_table_of_a_person_has_an_export_and_goes_back_to_files(tmp_pa
     written = export_person(owner)
 
     after = _tables(owner)
+    assert after["runtime_events"] == before["runtime_events"]
+    assert "pending_foreground_recoveries" not in after
     assert not {name: count for name, count in after.items() if count and name not in _TABLES_OF_1208}
     text = b"".join(path.read_bytes() for path in written).decode("utf-8", errors="replace")
     assert "退回后还要看得到" in text and "退回后还要处理" in text
