@@ -264,6 +264,29 @@ def _finished(home, clock, rows, count, *, daily):
     return path
 
 
+# 函数用途: 三个确有工作的用户交给原策展器消费，工作量不记到空闲调度。测试不代写任何成功回执。
+def _run_open_work(home, clock, count):
+    from agent_py_agent.agent.conversation.store import ConversationStore
+    from agent_py_agent.agent.memory_store.curator_models import CURATOR_OUTPUT_SCHEMA_VERSION
+    from agent_py_agent.tests.test_memory_curator_v2 import _service, _StaticStructuredBackend
+
+    backend = _StaticStructuredBackend({
+        "schema_version": CURATOR_OUTPUT_SCHEMA_VERSION, "daily_events": [], "candidates": [],
+        "processed_message_refs": [], "processed_audit_refs": [{"event_id": "new"}],
+        "unresolved_refs": [], "warnings": [],
+        "next_cursor": {"per_thread_cursors": [], "last_audit_event_id": "new"},
+    })
+    service = _service(home, backend, ConversationStore(home / "conversations"), timezone_name="UTC")
+    requested = bool(service.state_store.load().pending_reasons)
+    result = service.run_if_due(now=clock)
+    assert result.status == "succeeded", result
+    if service.state_store.load().pending_reasons:
+        assert service.run_if_due(now=clock).status == "succeeded"
+    state = service.state_store.load()
+    assert not state.pending_reasons and state.processed_count == count + int(not requested)
+    assert requested or state.last_processed_audit_event_id == "new"
+
+
 # 函数用途: 旧版存量上重启，两个冷用户改动审计、一个显式请求。静默复核后由另一进程追加一条。
 def test_restart_and_1144_people(tmp_path, monkeypatch):
     clock = datetime(2026, 12, 25, 23, 10, tzinfo=timezone.utc)
@@ -288,12 +311,19 @@ def test_restart_and_1144_people(tmp_path, monkeypatch):
             _drain(supervisor)
         assert calls["writable"] == 0
         first = sorted(built)
-        # 构造器只计数，三个真待办没有伪造成功回执，另查已核实空闲的人会不会再次被选中。
+        assert set(expected) <= set(first)
+        for i in (7, 582, 1142):
+            _run_open_work(resolve_owner_home(root, owners[i]).home_dir, clock, count)
         tick.now += 301
         built.clear()
         with _meter() as quiet:
             _drain(supervisor)
-        revisited = set(built) - set(expected)
+        revisited = set(built)
+        with _meter() as still:
+            tick.now += 301
+            _drain(supervisor)
+        revisited.update(built)
+        assert still["writable"] == 0
         _append_audit(files[910])
         owner = owners[910]
         home = resolve_owner_home(root, owner).home_dir
@@ -301,7 +331,7 @@ def test_restart_and_1144_people(tmp_path, monkeypatch):
         built.clear()
         _drain(supervisor)
         print("重启", count, "建实例", len(first), "调用", calls.total(), "再访", len(revisited),
-              "再访调用", quiet.total(), "变化", built, "主用户", len(base_runs))
+              "再访调用", quiet.total(), "静默", still.total(), "变化", built, "主用户", len(base_runs))
         results.append((first, calls.total(), revisited, list(built), len(base_runs)))
     for first, cost, revisited, changed, base_count in results:
         assert first == expected
