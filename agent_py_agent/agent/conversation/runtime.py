@@ -3365,26 +3365,18 @@ class _WakeReconcileSnapshot:
     candidates: tuple[str, ...]
 
 
-@dataclass
+@dataclass(frozen=True)
 class _WakeReconcileWork:
     context: tuple
-    started_at: float
-    tasks: dict[str, float | None]
-    pending: dict[str, dict] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class _WakeReconcileWakePage:
-    cursor: tuple[float, int]
-    complete: bool = field(default=False, init=False)
+    queue: Any
 
 
 # 类用途: 运行时对象上唯一在途的唤醒对账作业：发现段 future、应用段快照与游标；运行时重建即丢弃，从头再来。
 class _WakeReconcileJob:
-    __slots__ = ("context", "future", "snapshot", "cursor")
+    __slots__ = ("work", "future", "snapshot", "cursor")
 
-    def __init__(self, context, future) -> None:
-        self.context = context
+    def __init__(self, work, future) -> None:
+        self.work = work
         self.future = future
         self.snapshot: _WakeReconcileSnapshot | None = None
         self.cursor = 0
@@ -3394,7 +3386,7 @@ def _wake_reconcile_snapshot(work, receipt) -> _WakeReconcileSnapshot:
     pending_wakes: dict[str, list[dict]] = {}
     deadline_tasks = set()
     deferred = frozenset(getattr(receipt, "deferred_task_ids", ()))
-    pending = work.pending.values() if receipt.complete else ()
+    pending = work.queue.pending.values() if receipt.complete else ()
     for row in pending:
         task_id = str(row.get("root_task_id") or "")
         if task_id and task_id not in deferred and row.get("status") == "pending":
@@ -3417,14 +3409,8 @@ def _scan_wake_reconcile(work, cursor):
     agent, repo, owner_home, tasks_dir = work.context
     config = getattr(agent, "config", None)
     limit = _wake_reconcile_slice_setting(config, "retention_scan_slice_entries")
-    if cursor is None or isinstance(cursor, tuple):
-        rows, after = repo.pending_wakes_reconcile_page(cursor, limit)
-        for row in rows:
-            work.pending[row["wake_id"]] = row
-            work.tasks.setdefault(row["root_task_id"], row["created_at"])
-        if after is not None:
-            return _WakeReconcileWakePage(after)
-        cursor = None
+    if cursor is None:
+        work.queue.read_page(repo, limit)
     return unfinished_task_ids_slice(
         Path(owner_home),
         cursor=cursor,
@@ -3432,8 +3418,7 @@ def _scan_wake_reconcile(work, cursor):
         entry_limit=limit,
         time_budget=_wake_reconcile_slice_setting(config, "retention_scan_slice_ms") / 1000.0,
         conversation_tasks_dir=tasks_dir,
-        reconcile_at=work.started_at,
-        candidates=work.tasks,
+        queue=work.queue,
     )
 
 
@@ -5876,33 +5861,33 @@ class _BackgroundSchedulerTickMixin:
 
     # 函数用途: 旧任务可能没有运行库行，字条消费后仍需按原任务号复核，才能续排下一次目标唤醒。
     def _wake_reconcile_start(self, context, now):
+        from ..owner_wake_discovery import WakeReconcileQueue
+
         self._wake_reconcile_last_at = now
         previous = self.__dict__.get("_wake_reconcile_open")
-        tasks = dict.fromkeys(previous[1]) if previous is not None and previous[0] == context[2:] else {}
-        return _WakeReconcileWork(context, now, tasks)
+        revisit = set(previous[1]) if previous is not None and previous[0] == context[2:] else set()
+        return _WakeReconcileWork(context, WakeReconcileQueue(now, revisit))
 
     # 函数用途: 两个调度入口共用完成条件，记录仍需按名复核的未结任务。
     def _wake_reconcile_result(self, work, receipt, now):
+        # absent: 完整回执可以不带提前停止原因，此时不用安排下一拍重试。
         reason = getattr(receipt, "stop_reason", None)
-        self._wake_reconcile_retry = reason in _WAKE_RECONCILE_RETRY_REASONS
+        work.queue.finish()
+        self._wake_reconcile_open = work.context[2:], work.queue.revisit
+        self._wake_reconcile_retry = reason in _WAKE_RECONCILE_RETRY_REASONS and not (
+            reason == "source_changed" and work.queue.sweep_key is not None
+        )
         if not receipt.complete:
             self._wake_reconcile_last_at = now
             if reason not in _WAKE_RECONCILE_PARTIAL_REASONS or not receipt.task_ids:
                 return None
-        snapshot = _wake_reconcile_snapshot(work, receipt)
-        revisit = snapshot.unfinished | frozenset(getattr(receipt, "deferred_task_ids", ()))
-        if not receipt.complete:
-            revisit = revisit.union(work.tasks)
-        self._wake_reconcile_open = work.context[2:], revisit
-        return snapshot
+        return _wake_reconcile_snapshot(work, receipt)
 
     def _advance_wake_reconcile(self, *, now: float, deadline: float) -> None:
         context = self._wake_reconcile_context()
         job = self.__dict__.get("_wake_reconcile_job")
-        if job is not None and job.context.context != context:
-            # 旧运行时仍占发现槽时只观察完成状态。
-            if not job.future.done():
-                return
+        if job is not None and job.work.context != context:
+            job.future.cancel()
             self._wake_reconcile_job = None
             job = None
         if context is None:
@@ -5926,7 +5911,7 @@ class _BackgroundSchedulerTickMixin:
                 return
             try:
                 receipt = job_result(job.future)
-                job.snapshot = self._wake_reconcile_result(job.context, receipt, now)
+                job.snapshot = self._wake_reconcile_result(job.work, receipt, now)
                 if job.snapshot is None:
                     self._wake_reconcile_job = None
                     return
