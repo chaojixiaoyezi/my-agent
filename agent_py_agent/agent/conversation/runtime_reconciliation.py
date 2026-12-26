@@ -482,7 +482,12 @@ class RunLinkProof:
 def link_from_run(store, thread, run_id: str, remaining, costs):
     """日常整理只核实已登记的活动编号，不领取执行，也不按目标或相邻任务补身份。"""
     from ..common.opaque_id import is_opaque_id
-    from ..contracts.protocol_status import SUBAGENT_TASK_STATUSES, SUBAGENT_TERMINAL_STATUSES
+    from ..contracts.protocol_status import (
+        SUBAGENT_DISPATCH_READY_STATUSES,
+        SUBAGENT_TASK_STATUSES,
+        SUBAGENT_TERMINAL_STATUSES,
+        TaskStatus,
+    )
     from ..runtime_db.repository import RuntimeRepository
     from ..user_space.kept_file_families import extract_user_owner_root
 
@@ -564,7 +569,14 @@ def link_from_run(store, thread, run_id: str, remaining, costs):
     terminal = status in SUBAGENT_TERMINAL_STATUSES
     if (terminal and payload.get("runner_active_attempt_id") != "") or (row is not None and ended != terminal):
         return None
-    return proof(status.lower() if terminal else "active", str(payload.get("goal") or ""),
+    if terminal or status == TaskStatus.BLOCKED:
+        projected = status.lower()
+    elif status == TaskStatus.RUNNING or status in SUBAGENT_DISPATCH_READY_STATUSES:
+        projected = "active"
+    else:
+        # 仍在活动集合中不代表正在运行，例如 PAUSED 没有唯一对应的会话状态。
+        return None
+    return proof(projected, str(payload.get("goal") or ""),
                  float(payload.get("created_at") or 0), str(payload.get("task_dir") or ""))
 
 
