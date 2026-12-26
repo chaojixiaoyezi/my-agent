@@ -4144,7 +4144,7 @@ class UnfinishedTaskCursor:
     conversation_tasks_dir: Path | None
     # 他正在被答时，读他的执行账就用这个已经开着的仓库；没有就自己只读打开。
     reader: RuntimeRepository | None = field(default=None, repr=False)
-    steps: Generator[None, None, UnfinishedTaskScan] | None = field(default=None, repr=False)
+    steps: Generator[int | None, None, UnfinishedTaskScan] | None = field(default=None, repr=False)
     remaining: int = 0
     deadline: float = 0.0
 
@@ -4230,12 +4230,15 @@ def unfinished_task_ids_slice(
     deadline = time.monotonic() + time_budget
     cursor.deadline = deadline
     cursor.remaining = max(1, entry_limit)
+    remaining_bytes = STORAGE_LANE_SLICE_BYTES
     try:
-        while cursor.remaining > 0:
+        while cursor.remaining > 0 and remaining_bytes > 0:
             if time.monotonic() >= deadline:
                 break
             cursor.remaining -= 1
-            next(cursor.steps)
+            size = next(cursor.steps)
+            if size is not None:
+                remaining_bytes -= size
     except StopIteration as done:
         cursor.steps = None
         return done.value
@@ -4350,15 +4353,13 @@ def _unfinished_task_scan_steps(cursor, queue):
                 continue
             task_id = path.stem
             try:
-                link_generation, link = _unfinished_task_record(home, path, "link", task_id)
+                link_generation, link = yield from _unfinished_task_read(home, path, "link", task_id)
                 if link is None or link["status"].strip().lower() != THREAD_TASK_LINK_ACTIVE_STATUS:
                     continue
-                yield
                 stamps = _unfinished_task_dates(cursor, task_id, link, link_generation, candidates.get(task_id))
                 for state in _unfinished_task_states(cursor, task_id, link, stamps):
-                    generation, ledger = _unfinished_task_record(home, state, "ledger", task_id)
+                    generation, ledger = yield from _unfinished_task_read(home, state, "ledger", task_id)
                     if ledger is None:
-                        yield
                         continue
                     if ledger["status"].strip().upper() in _UNFINISHED_RUN_STATUSES:
                         previous = matches.get(task_id)
@@ -4431,6 +4432,18 @@ def _unfinished_task_scan_steps(cursor, queue):
     )
 
 
+# 函数用途: 读完一个完整的 JSON 再按实耗让出本片，单个大账本也能前进。
+def _unfinished_task_read(home, path, mode, task_id):
+    try:
+        generation, record = _unfinished_task_record(home, path, mode, task_id)
+    except (ValueError, RecursionError, _UnfinishedTaskSourceChanged):
+        # 内容损坏或读时换代，无法用已核实的长度记账，本片不再读下一份。
+        yield STORAGE_LANE_SLICE_BYTES
+        raise
+    yield generation[2] if generation else None
+    return generation, record
+
+
 # 函数用途: 只读本户一个确定位置，先核文件类型，再核读前读后代次、任务号和显式归属。
 def _unfinished_task_record(home, path, mode, task_id):
     if not _wake_task_name_valid(task_id):
@@ -4442,7 +4455,7 @@ def _unfinished_task_record(home, path, mode, task_id):
     if not generation:
         return (), None
     root = home if path.is_relative_to(home) else path.parent
-    data = read_bytes_beneath(root, path.relative_to(root).parts, max_bytes=STORAGE_LANE_SLICE_BYTES)
+    data = read_bytes_beneath(root, path.relative_to(root).parts)
     if data is None or _unfinished_task_state_fp(path, mode) != generation:
         raise _UnfinishedTaskSourceChanged()
     record = json.loads(data)
