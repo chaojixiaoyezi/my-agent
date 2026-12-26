@@ -153,6 +153,7 @@ def test_thread_looks(person):
     from dataclasses import replace
 
     from agent_py_agent.agent.conversation.store_threads import _clear_cached_threads
+    from agent_py_agent.agent.gateway_parts.io import locked_file_transition
 
     owner, store, path = person
     counts = []
@@ -169,6 +170,13 @@ def test_thread_looks(person):
                 row.metadata["private"] = True
             assert not physical.in_transaction
             counts.append(_reads(sql))
+            with locked_file_transition(path):
+                sql.clear()
+                store.threads.require(path.stem)
+                store.threads.require(path.stem)
+                assert _reads(sql) == 2
+            store.threads.require(path.stem)
+            assert _reads(sql) == 2
             store.threads.update_atomic(path.stem, lambda old: replace(old, title=str(end)))
             assert store.threads.require(path.stem).title == str(end)
     print("thread", counts)

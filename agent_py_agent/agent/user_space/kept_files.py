@@ -1847,9 +1847,12 @@ stat = stat_file
 
 # 函数用途: 只复用普通查阅。锁下的改写、独立探针和已有事务都按自己的视图重新读。
 def record_look(ref: KeptFileRef, look: Callable[[], _Answer]) -> _Answer:
-    if _LOCAL.conns or _LOCAL.readonly_probes or _LOCAL.lock_scopes or held_locks():
+    if _LOCAL.conns or _LOCAL.readonly_probes:
         step_looks.forget_records(ref.family.name)
         return look()
+    if _LOCAL.lock_scopes or held_locks():
+        # 锁内每次都读实库，解锁后的普通查阅能用刚核过的版本。写入仍立即清掉它。
+        step_looks.forget_records(ref.family.name)
     answer = step_looks.known_record(ref.family.name, ref)
     if answer is None:
         answer = look()
