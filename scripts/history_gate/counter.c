@@ -73,6 +73,67 @@ __attribute__((constructor)) static void attach(void) {
     close(fd);
 }
 
+extern Obj *PyThreadState_GetDict(void);
+extern Obj *PyDict_GetItemString(Obj *, const char *);
+extern int PyDict_SetItemString(Obj *, const char *, Obj *);
+extern Obj *PyCapsule_New(void *, const char *, void (*)(Obj *));
+extern void *PyCapsule_GetPointer(Obj *, const char *);
+
+// 每个线程只保留固定数量的不可变代码对象，逐次读真实帧，不缓存调用栈或跳采样。
+typedef struct { Obj *code; size_t length; char label[192]; } Symbol;
+typedef struct { Symbol items[256]; } Symbols;
+
+// 函数用途: 随 CPython 线程状态释放最后一批代码引用，不让退出的池线程留下缓存。
+static void release_symbols(Obj *owner) {
+    Symbols *table = PyCapsule_GetPointer(owner, "history.symbols");
+    for (size_t i = 0; i < 256; ++i)
+        if (table->items[i].code) Py_DecRef(table->items[i].code);
+    free(table);
+}
+
+// 函数用途: 线程字典持有缓存，计数时只访问当前线程，不向其他线程取帧。
+static Symbols *thread_symbols(void) {
+    Obj *local = PyThreadState_GetDict();
+    if (!local) return NULL;
+    Obj *owner = PyDict_GetItemString(local, "history.symbols");
+    if (owner) return PyCapsule_GetPointer(owner, "history.symbols");
+    Symbols *table = calloc(1, sizeof(*table));
+    if (!table) return NULL;
+    owner = PyCapsule_New(table, "history.symbols", release_symbols);
+    if (!owner) { free(table); return NULL; }
+    int result = PyDict_SetItemString(local, "history.symbols", owner);
+    Py_DecRef(owner);
+    return result == 0 ? table : NULL;
+}
+
+// 函数用途: 用代码对象身份而非路径哈希判等。相同地址不会在引用释放前被下一段代码复用。
+static Symbol *symbol(Symbols *table, Obj *frame) {
+    Obj *code = PyFrame_GetCode(frame);
+    const uintptr_t address = (uintptr_t)code;
+    Symbol *entry = &table->items[((address >> 4) ^ (address >> 12)) % 256];
+    if (entry->code == code) {
+        Py_DecRef(code);
+        return entry;
+    }
+    if (entry->code) Py_DecRef(entry->code);
+    entry->code = code;
+    entry->length = 0;
+    Obj *file = PyObject_GetAttrString(code, "co_filename");
+    const char *path = file ? PyUnicode_AsUTF8(file) : NULL;
+    if (path && strstr(path, "/agent_py_agent/")) {
+        Obj *name = PyObject_GetAttrString(code, "co_name");
+        const char *fn = name ? PyUnicode_AsUTF8(name) : NULL;
+        if (fn) {
+            int size = snprintf(entry->label, sizeof(entry->label), "%s:%s", strrchr(path, '/') + 1, fn);
+            if (size > 0 && (size_t)size < sizeof(entry->label)) entry->length = (size_t)size;
+            else atomic_fetch_add(&counts->lost, 1);
+        }
+        if (name) Py_DecRef(name);
+    }
+    if (file) Py_DecRef(file);
+    return entry;
+}
+
 // 函数用途: 文件调用常在 Python 脱离线程状态后发生，仅重新附着本线程并保留原异常。
 static void frames(char *out, size_t room) {
     if (!Py_IsInitialized() || Py_IsFinalizing()) return;
@@ -80,28 +141,22 @@ static void frames(char *out, size_t room) {
     if (!state) return;
     int gil = PyGILState_Ensure();
     Obj *error = PyErr_GetRaisedException(), *frame = PyThreadState_GetFrame(state);
+    Symbols *table = thread_symbols();
+    if (!table) atomic_fetch_add(&counts->lost, 1);
     size_t used = 0;
-    while (frame) {
-        Obj *code = PyFrame_GetCode(frame);
-        Obj *file = PyObject_GetAttrString(code, "co_filename");
-        const char *path = file ? PyUnicode_AsUTF8(file) : NULL;
-        if (path && strstr(path, "/agent_py_agent/")) {
-            Obj *name = PyObject_GetAttrString(code, "co_name");
-            const char *fn = name ? PyUnicode_AsUTF8(name) : NULL;
-            if (fn) {
-                const char *base = strrchr(path, '/') + 1;
-                size_t len = strlen(base) + strlen(fn) + 1 + (used != 0);
-                if (len < room - used)
-                    used += snprintf(out + used, room - used, "%s%s:%s", used ? "\n" : "", base, fn);
-            }
-            if (name) Py_DecRef(name);
+    while (frame && table) {
+        Symbol *entry = symbol(table, frame);
+        if (entry->length) {
+            if (used + (used != 0) + entry->length >= room) break;
+            if (used) out[used++] = '\n';
+            memcpy(out + used, entry->label, entry->length);
+            used += entry->length;
         }
-        if (file) Py_DecRef(file);
-        Py_DecRef(code);
         Obj *back = PyFrame_GetBack(frame);
         Py_DecRef(frame);
         frame = back;
     }
+    if (frame) Py_DecRef(frame);
     PyErr_SetRaisedException(error);
     PyGILState_Release(gil);
 }
