@@ -117,6 +117,8 @@ def boot(tmp_path, monkeypatch):
     monkeypatch.setattr(host, "recover_gateway_processing_slice", recover)
     monkeypatch.setattr(host, "_recover_gateway_stale_attempts",
                         lambda _: (interrupt("attempts") or {"count": 0, "error": None, "unidentified": []}))
+    monkeypatch.setattr(host, "older_data_pass", lambda _context: SimpleNamespace(
+        before_opening=lambda checkpoint: (interrupt("older_data"), checkpoint(""))))
     monkeypatch.setattr(host, "_start_gateway_http", lambda *_: interrupt("bind"))
     monkeypatch.setattr(host, "_gateway_heartbeat_loop", lambda *_: phases.append("heartbeat"))
     monkeypatch.setattr(host, "_gateway_background_main_loop", background)
@@ -130,7 +132,7 @@ def boot(tmp_path, monkeypatch):
     return state
 
 
-@pytest.mark.parametrize("phase", ["db", "agent", "preflight", "recovery", "attempts", "bind", "first_tick"])
+@pytest.mark.parametrize("phase", ["db", "agent", "preflight", "recovery", "attempts", "older_data", "bind", "first_tick"])
 def test_stop_at_phase_exits_same_gateway(boot, phase):
     boot.interrupt = phase
     assert boot.invoke("run") == 0

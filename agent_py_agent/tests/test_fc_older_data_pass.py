@@ -20,6 +20,7 @@ from agent_py_agent.agent.gateway_parts.older_data_pass import OlderDataPass
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.kept_file_families import FAMILIES
 from agent_py_agent.agent.user_space.storage_migration import foreground_activity, is_speaking
+from agent_py_agent.cli import kept_export
 
 KEPT_VIEW = False
 _TALKS = "workspace/runtime/workspaces/main-0123456789ab/conversations"
@@ -111,7 +112,7 @@ def test_everybody_is_ready_after_the_first_start_and_the_next_start_only_looks_
     assert _run(gateway, owners, main) == []
 
 
-def _open(gateway, owners, main, checkpoint=lambda: None):
+def _open(gateway, owners, main, checkpoint=lambda _progress: None):
     said = []
     OlderDataPass(gateway, owners, main, said.append).before_opening(checkpoint)
     return said
@@ -170,7 +171,7 @@ def test_a_start_that_is_called_off_leaves_whole_files_and_free_databases(homes,
         time.sleep(0.01)
         return read(older, path)
 
-    def checkpoint():
+    def checkpoint(_progress):
         if begun.is_set():
             raise CalledOff
 
@@ -215,25 +216,78 @@ def test_the_start_says_that_it_is_still_starting_and_goes_on_when_that_cannot_b
     def heartbeat(paths, agent, **facts):
         if broken:
             raise OSError(28, "No space left on device")
-        said.append((clock[0], facts["status"], facts["pid"]))
+        said.append((clock[0], facts["status"], facts["pid"], facts["starting_note"]))
 
     monkeypatch.setattr(gateway_process, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     monkeypatch.setattr(gateway_process, "_write_gateway_heartbeat", heartbeat)
     starting = gateway_process._StartingHeartbeat(SimpleNamespace(paths=None), None, 77)
-    for _ in range(50):  # 每半秒看一次，十秒报一次
-        starting.checkpoint()
+    for n in range(50):  # 每半秒看一次，十秒报一次
+        starting.checkpoint(f"做完了 {n} 步")
         clock[0] += 0.5
-    assert said == [(100.0, "starting", 77), (110.0, "starting", 77), (120.0, "starting", 77)]
+    assert said == [(100.0, "starting", 77, "做完了 0 步"), (110.0, "starting", 77, "做完了 20 步"), (120.0, "starting", 77, "做完了 40 步")]
     broken.append(True)
     clock[0] += 20
-    starting.checkpoint()
+    starting.checkpoint("")
     assert "No space left" in "".join(capsys.readouterr())
 
     def called_off(paced=False):
         raise KeyboardInterrupt
 
     with startup_checks(called_off), pytest.raises(KeyboardInterrupt):
-        starting.checkpoint()
+        starting.checkpoint("")
+
+
+def test_who_waits_for_the_start_sees_how_far_it_is(tmp_path, capsys):
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.cli.gateway_start_command import _StartingProgress
+
+    paths = gateway_paths_from_root(tmp_path)
+    progress = _StartingProgress(paths, 77)
+    progress.show(None)  # 还没有心跳
+    for pid, note in ((76, "上一个网关的"), (77, "共 28 步，做完了 3 步"), (77, "共 28 步，做完了 3 步"), (77, "共 28 步，做完了 9 步"), (77, None)):
+        paths.heartbeat.write_text(json.dumps({"pid": pid, "status": "starting", **({"starting_note": note} if note else {})}))
+        progress.show(None)
+    assert capsys.readouterr().out.splitlines() == ["共 28 步，做完了 3 步", "共 28 步，做完了 9 步"]
+
+
+def _old_tokens(home, turns=3):
+    """1208 的用量账：逐轮的在小库里，旁边一份给人看的汇总。"""
+    folder = home / "memory_archive/tokens"
+    folder.mkdir(parents=True)
+    rows = [{"turn_id": f"turn-{n}", "created_at": f"2026-12-0{n + 1}T00:00:00", "input_tokens": 10, "output_tokens": 5,
+             "tool_tokens": 1, "turn_total": 16} for n in range(turns)]
+    with closing(sqlite3.connect(folder / "myagent.sqlite3")) as conn, conn:
+        conn.executescript("""PRAGMA user_version=1;
+            CREATE TABLE token_summary (id INTEGER PRIMARY KEY CHECK (id=1), turn_count INTEGER NOT NULL, cumulative_tokens TEXT NOT NULL, created_at TEXT NOT NULL);
+            CREATE TABLE token_turns (ordinal INTEGER PRIMARY KEY, turn_id TEXT NOT NULL UNIQUE, turn_total TEXT NOT NULL, payload TEXT NOT NULL);""")
+        conn.execute("INSERT INTO token_summary VALUES (1, ?, ?, ?)", (turns, str(16 * turns), rows[0]["created_at"]))
+        conn.executemany("INSERT INTO token_turns VALUES (?, ?, ?, ?)",
+                         [(n + 1, row["turn_id"], str(row["turn_total"]), json.dumps(row)) for n, row in enumerate(rows)])
+    (folder / "myagent.json").write_text(json.dumps({"session_id": "myagent", "turn_count": turns, "cumulative_tokens": 16 * turns,
+                                                     "created_at": rows[0]["created_at"], "latest": rows[-1]}))
+    return {path: path.read_bytes() for path in folder.iterdir()}
+
+
+@pytest.mark.parametrize("taken_over", ["nothing", "only the summary", "everything"])
+def test_the_way_back_works_for_one_who_has_not_spoken_since_the_upgrade(homes, taken_over):
+    """旧数据替他接好了、他还没说过话，这时退回：账本接了一半的也不能拒绝，逐轮的账一笔不少。"""
+    _gateway, _owners, main, _others = homes
+    made = _old_tokens(main)
+    steps = older_data_pass._needed_to_answer(main)
+    if taken_over == "only the summary":
+        kept_files.take_over_family(main, FAMILIES["user_token_ledger"])
+        assert not (main / "memory_archive/tokens/myagent.json").exists()
+    elif taken_over == "everything":
+        assert len(list(steps)) > len(FAMILIES) / 2
+        assert _rows(main, "SELECT turn_count, cumulative_tokens FROM tok_summary") == [(3, "48")]
+        assert not any(path.exists() for path in made)
+    kept_export.export_person(main)
+    json_path, database = main / "memory_archive/tokens/myagent.json", main / "memory_archive/tokens/myagent.sqlite3"
+    assert json.loads(json_path.read_bytes()) == json.loads(made[json_path])
+    with closing(sqlite3.connect(database)) as conn:
+        assert conn.execute("SELECT turn_count, cumulative_tokens FROM token_summary").fetchall() == [(3, "48")]
+        assert [row[0] for row in conn.execute("SELECT turn_id FROM token_turns ORDER BY ordinal")] == ["turn-0", "turn-1", "turn-2"]
+    assert kept_export.count_person(main) == (0, 0)
 
 
 def test_the_last_one_to_speak_comes_first_and_the_bulky_rest_comes_after_everybody(homes, monkeypatch):

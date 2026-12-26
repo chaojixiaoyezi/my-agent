@@ -21,6 +21,7 @@ from ..agent.gateway_parts.daemon_control import (
 from ..agent.gateway_parts.daemon_control import (
     read_pid_record as read_pid_record,
 )
+from ..agent.gateway_parts.io import read_json_snapshot
 from ..agent.gateway_parts.paths import GatewayPaths
 from ..agent.gateway_parts.paths import gateway_paths as gateway_paths
 from ..agent.gateway_parts.process_control import (
@@ -123,6 +124,19 @@ def _write_gateway_start_files(paths, *, pid: int, command: list[str], spawned_a
     seed_gateway_pid_record(paths.pid, build_process_identity(pid), command, spawned_at)
 
 
+# 函数用途: 网关开门以前要忙几分钟时，把它自己报的进展显示给正在等的人；同一句只显示一次。
+class _StartingProgress:
+    def __init__(self, paths: GatewayPaths, pid: int):
+        self._paths, self._pid, self._shown = paths, pid, ""
+
+    def show(self, _readiness: object) -> None:
+        heartbeat = read_json_snapshot(self._paths.heartbeat, context="gateway.start.progress").payload
+        note = heartbeat.get("starting_note")
+        if heartbeat.get("pid") == self._pid and isinstance(note, str) and note not in ("", self._shown):
+            print(note, flush=True)
+            self._shown = note
+
+
 # LLM: cmd_gateway_start 的就绪等待复用唯一权威：子进程存活事实来自 spawn 方 poll()，代际下界是本函数
 #   记录的时刻。预算、发布顺序与返回语义不变——就绪 True，子进程先死或超时 False（cmd_gateway_start
 #   统一映射成退出码 2）；具体失败分型由 status_rendering 的 state/reason 提供。
@@ -133,6 +147,7 @@ def _wait_for_gateway_start_ready(paths: GatewayPaths, process, *, timeout: floa
         timeout,
         process=process,
         not_before=spawned_at,
+        on_observation=_StartingProgress(paths, process.pid).show,
     )
     return outcome.ready
 

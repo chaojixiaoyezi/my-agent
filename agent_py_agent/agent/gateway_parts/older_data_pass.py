@@ -20,6 +20,7 @@ from ..conversation.observation_index import ensure_storage_obs_db_active
 from ..conversation.store import ConversationStore
 from ..conversation.store_guidance_ledger import GuidanceLedger
 from ..conversation.store_wake_publication import initialize_task_responsibility_index
+from ..memory_archive.tokens import take_over_older_token_ledgers
 from ..owner_wake_discovery import discover_owner_home_page
 from ..runtime_db.schema import runtime_db_path
 from ..runtime_errors import DataCorruptionError
@@ -63,7 +64,7 @@ def _needed_to_answer(home: Path) -> Iterator[None]:
     stores = _stores(home)
     steps: Iterator[Callable[[], object]] = chain(
         (partial(kept_files.take_over_family, home, family) for family in families_for_scope("user")),
-        (partial(ensure_owner_gateway_history, home),),
+        (partial(ensure_owner_gateway_history, home), partial(take_over_older_token_ledgers, home)),
         (GuidanceLedger(store.storage).pending_index().ensure_db_active for store in stores),
         chain.from_iterable((
             partial(initialize_task_responsibility_index, store.storage), store.threads.take_over_older,
@@ -145,12 +146,13 @@ class OlderDataPass:
     # LLM: 开门以前没有人在说话，也没有别的后台跟着抢，几个人的一起转最快；安装程序正等着网关就绪，所以到点就开门，剩下的交给 run。
     #   checkpoint 在有人要取消这次启动时抛出：几个人手上没写完的都整笔撤掉，再往外抛。
     # 函数用途: 第一次从旧版升上来，开门以前替大家转旧数据，最多转 _BEFORE_OPENING_SECONDS 秒；都转过的机器只看一眼标记。
-    def before_opening(self, checkpoint: Callable[[], None]) -> None:
+    def before_opening(self, checkpoint: Callable[[str], None]) -> None:
         if self._is_done():
             return
         started, stop = time.monotonic(), threading.Event()
         people = self._people(stop)
-        waiting, left = _all_work(people), []
+        waiting, done, left = _all_work(people), [], []
+        total = len(waiting)
         self._tell(f"status=before_opening people={len(people)} at_most_seconds={_BEFORE_OPENING_SECONDS}")
 
         def leaving() -> bool:
@@ -162,15 +164,14 @@ class OlderDataPass:
                     one = waiting.popleft()
                 except IndexError:  # absent: 剩下的最后一样刚被另一个线程拿走，这里没有活了
                     return
-                if not self._take_over(one, leaving, lambda _seconds: None):
-                    left.append(one)
+                (done if self._take_over(one, leaving, lambda _seconds: None) else left).append(one)
 
         at_once = min(_PEOPLE_AT_ONCE_COUNT, max(1, (os.process_cpu_count() or 1) // 4))
         with ThreadPoolExecutor(at_once, thread_name_prefix="older-data") as hands:
             working = [hands.submit(work_off) for _ in range(at_once)]
             try:
                 while wait(working, timeout=_LOOK_AGAIN_SECONDS).not_done:
-                    checkpoint()
+                    checkpoint(f"正在把旧版留下的数据接进数据库：{len(people)} 个人，共 {total} 步，做完了 {len(done)} 步")
             finally:
                 stop.set()
         broken = [error for error in (one.exception() for one in working) if error is not None]

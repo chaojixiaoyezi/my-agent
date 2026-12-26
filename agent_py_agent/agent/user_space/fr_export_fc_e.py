@@ -19,7 +19,7 @@ from pathlib import Path
 
 from ..common.nofollow_fs import ensure_private_dir
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
-from ..memory_archive.tokens import _TOKEN_TURNS_MARK_PREFIX, _token_projection
+from ..memory_archive.tokens import _TOKEN_TURNS_MARK_PREFIX, _token_mark_name, _token_projection
 from . import kept_files
 
 
@@ -195,7 +195,8 @@ def _token_export_snapshot(conn, has_summary, has_turns, has_kept):
             "SELECT key, body, mtime_ns FROM kept_files WHERE family='user_token_ledger' ORDER BY key"
         ).fetchall():
             kept_json_rows[str(key)] = (bytes(body), int(mtime_ns))
-    return [tuple(row) for row in summaries], turns_by_session, kept_json_rows
+    turns_taken_over = kept_files._query_family_enabled_in_db(conn, _token_mark_name("memory_archive/tokens"), "user")
+    return [tuple(row) for row in summaries], turns_by_session, kept_json_rows, turns_taken_over
 
 
 # LLM: 没接进来的旧用量文件（还没轮到它，或者读不懂）一直原样留在原处，旧版自己会读，不用写回，也不能因为它拒绝退回。
@@ -253,7 +254,7 @@ def export_token_ledgers_to_1208(
             is not None
         )
         snapshot = _token_export_snapshot(conn, has_summary, has_turns, has_kept)
-    summaries, turns_by_session, kept_json_rows = snapshot
+    summaries, turns_by_session, kept_json_rows, turns_taken_over = snapshot
     orphan_sessions = turns_by_session.keys() - {(r[0], r[1]) for r in summaries}
     if orphan_sessions:
         raise TokenLedgerExportConflict(root, "session_summary_missing", len(orphan_sessions))
@@ -302,7 +303,8 @@ def export_token_ledgers_to_1208(
         if json_key in exported_json_keys:
             continue
         dest_json = dest_root / "memory_archive" / "tokens" / json_key
-        databases[dest_json.with_suffix(".sqlite3")] = None
+        if turns_taken_over:  # 逐轮的账还没接过，旁边那个旧库就是原件，旧版接着用它
+            databases[dest_json.with_suffix(".sqlite3")] = None
         documents[dest_json] = (raw_body, mtime_ns)
 
     # 两边全部比较结束再落第一份；同一会话里 JSON 有分歧时不抢先写另一半 SQLite。

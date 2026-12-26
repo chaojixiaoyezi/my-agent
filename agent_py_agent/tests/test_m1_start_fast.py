@@ -111,7 +111,7 @@ def test_standalone_dispatches_inventory_only_on_successful_publication(tmp_path
     phases = []
 
     def older_data(_context):
-        return SimpleNamespace(before_opening=lambda checkpoint: checkpoint() or phases.append("older data"))
+        return SimpleNamespace(before_opening=lambda checkpoint: checkpoint("") or phases.append("older data"))
 
     def publish(request):
         assert not request.context.cold_start_ready_event.is_set()

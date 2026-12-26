@@ -10720,6 +10720,7 @@ def _write_gateway_heartbeat(
     pid: int,
     context: GatewayRunContext | None = None,
     queue_stats=None,
+    starting_note: str = "",
 ) -> None:
     from ..agent.gateway_parts.io import GatewayQueueStats
 
@@ -10782,6 +10783,8 @@ def _write_gateway_heartbeat(
             "request_counts": counts,
             "queue_ages": ages,
             "queue_stats_sampled_at": sampled_at,
+            # 开门以前在忙什么，等着它就绪的命令会显示出来。
+            **({"starting_note": starting_note} if starting_note else {}),
             # 两层限流在飞快照(全局 total + 每用户计数):压测/排障看"谁占着坑"。
             "inflight": admission.snapshot(),
             # 派发线程存活与最近一次 tick：有 pending 却没人派发时，先看这里而不是只看 pending 数。

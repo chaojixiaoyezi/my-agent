@@ -1903,19 +1903,20 @@ def _heal_runtime_db_before_agent(args) -> None:
 
 
 # LLM: 心跳线程要到开门才起。守望连着几次看不到新鲜心跳就会停掉网关重启，那样旧数据永远转不完；它认得“还在启动”的心跳。
-# 函数用途: 开门以前转旧数据的时候，按心跳的节奏报“还在启动”，顺便看有没有人要取消这次启动。
+# 函数用途: 开门以前转旧数据的时候，按心跳的节奏报“还在启动”和做到了哪里，顺便看有没有人要取消这次启动。
 class _StartingHeartbeat:
     def __init__(self, context, agent, pid):
         self._context, self._agent, self._pid = context, agent, pid
         self._next_at = 0.0
 
-    def checkpoint(self) -> None:
+    def checkpoint(self, progress: str) -> None:
         startup_checkpoint()
         if time.monotonic() < self._next_at:
             return
         self._next_at = time.monotonic() + GATEWAY_HEARTBEAT_INTERVAL_SECONDS
         try:
-            _write_gateway_heartbeat(self._context.paths, self._agent, status="starting", pid=self._pid, context=self._context)
+            _write_gateway_heartbeat(self._context.paths, self._agent, status="starting", pid=self._pid,
+                                     context=self._context, starting_note=progress)
         except (OSError, ValueError, TypeError) as exc:  # keep: 和心跳线程一样，写不成只记日志，下一拍再写
             _print_gateway_loop_error("gateway_heartbeat.write", "heartbeat", exc)
 

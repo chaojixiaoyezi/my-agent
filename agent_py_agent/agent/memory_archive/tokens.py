@@ -324,6 +324,11 @@ def _ensure_token_turns_active(owner_root: Path, root_key: str, tok_dir: Path) -
     )
 
 
+# 函数用途: 升级以后替这个人把旧的用量账接进库；他说完第一句话记账时，走的也是这一条。
+def take_over_older_token_ledgers(owner_home: Path) -> None:
+    _ensure_token_turns_active(owner_home, "memory_archive/tokens", owner_home / "memory_archive/tokens")
+
+
 def append_session_token_usage(
     root: str | Path,
     *,
