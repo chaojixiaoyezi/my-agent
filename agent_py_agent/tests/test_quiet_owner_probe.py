@@ -977,14 +977,15 @@ def test_unwritable_activity_index_keeps_the_answer_and_refuses_the_sweep(rig, m
     assert rig.hints.discovery._sweep_failed
 
 
-def test_page_reports_quiet_owners_and_refreshes_their_fact_time(tmp_path, monkeypatch):
+# 函数用途: 每轮仍返回安静用户，只有完整探测才推进库里最后核对的时间。
+def test_page_reports_quiet_owners_and_keeps_the_full_probe_time(tmp_path, monkeypatch):
     rig = _Rig(tmp_path, "user", monkeypatch)
     try:
         page = lambda: discovery.discover_wake_pending_owner_page(rig.hints.home.owners_dir, limit=16)  # noqa: E731
         evaluated = []
         real = discovery._evaluate_owner_fact_kind
         monkeypatch.setattr(discovery, "_evaluate_owner_fact_kind", lambda *args: evaluated.append(1) or real(*args))
-        for expected in (1, 2, 2, 2):
+        for lap, expected in enumerate((1, 2, 2, 2)):
             rig.shift += LAP
             result = page()
             assert [owner.owner_id for owner in result.soft_owners] == ["ou_quiet"] and result.scanned == 1
@@ -992,7 +993,11 @@ def test_page_reports_quiet_owners_and_refreshes_their_fact_time(tmp_path, monke
             assert len(evaluated) == expected
             row = rig.hints.index.row(rig.key)
             assert (row["hard_facts"], row["soft_facts"]) == (0, 1)
-            assert abs(row["facts_checked_at"] - discovery.time.time()) < 5
+            if lap < 2:
+                assert abs(row["facts_checked_at"] - discovery.time.time()) < 5
+                checked = row["facts_checked_at"]
+            else:
+                assert row["facts_checked_at"] == checked
         _pending_input(rig)
         rig.shift += LAP
         assert [owner.owner_id for owner in page().hard_owners] == ["ou_quiet"]

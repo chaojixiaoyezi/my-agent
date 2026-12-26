@@ -718,15 +718,26 @@ class OwnerActivityIndex:
                 )
 
     def note_facts(self, owner, hard: bool | None, soft: bool | None, *, revision: int):
-        self.note_facts_page([(owner, hard, soft)], revision=revision)
+        self._publish_facts([(*owner_key(owner), hard, soft)], revision)
 
     def note_facts_page(self, rows, *, revision: int):
-        """同一轮核对过的一页 owner 一次提交；各行仍按自己的修订拒绝旧结果。"""
-        rows = list(rows)
+        """复用安静结论时只修差异。上次完整探测的时间留在库里，重启后仍按原时间复查。"""
+        rows = [(*owner_key(owner), hard, soft) for owner, hard, soft in rows]
         if not rows:
             return
+        # 另一进程可能已经改变提示，不能只凭发现器记得的结论跳过。未知、未签收的活动照常发表。
+        query = (f"SELECT 1 FROM {self._table} WHERE provider=? AND owner_kind=? AND owner_id=? "
+                 "AND hard_facts=? AND soft_facts=? AND facts_checked_at IS NOT NULL "
+                 "AND (last_activity_at IS NULL OR last_activity_at<=facts_checked_at)")
+        with self._read_connection() as conn:
+            changed = [row for row in rows if conn.execute(query, row).fetchone() is None]
+        if changed:
+            self._publish_facts(changed, revision)
+
+    # 函数用途: 完整探测、失败退避和被改过的安静行仍按各自的修订拒绝迟到结果。
+    def _publish_facts(self, rows, revision):
         checked = time.time()
-        params = [(*owner_key(owner), hard, soft, revision, checked) for owner, hard, soft in rows]
+        params = [(*row, revision, checked) for row in rows]
         with self._write() as conn:
             conn.executemany(
                 f"INSERT INTO {self._table}(provider,owner_kind,owner_id,hard_facts,soft_facts,facts_revision,facts_checked_at) "

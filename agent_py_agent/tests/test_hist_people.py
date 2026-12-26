@@ -69,3 +69,34 @@ def test_one_verified_source_snapshot_per_page(tmp_path, monkeypatch):
             assert all("SCAN scheduler_due_" not in plan and "TEMP B-TREE" not in plan for plan in plans)
     print("due-opens", results, sorted(plans))
     assert results == [1, 1]
+
+
+# 函数用途: 已核对的一页不改库。外部写来的新事实不能被迟到的旧页抹掉，但下次核对仍能修正。
+def test_same_page_is_read_only_and_rechecks_external_hints(tmp_path):
+    from agent_py_agent.agent.owner_activity_index import next_hint_revision
+
+    writes = []
+    for count in (200, 2_000):
+        with _gateway(tmp_path / str(count), count) as (hints, owners, _):
+            index = hints.index
+            owners[0] = ("local", "main", "main")
+            index.note_facts_page([(("feishu", "user", f"past-{i}"), False, False) for i in range(count)],
+                                  revision=next_hint_revision())
+            rows = [(owner, False, i % 2 == 0) for i, owner in enumerate(owners)]
+            index.note_facts_page(rows, revision=next_hint_revision())
+            looks = discovery._QuietLooks(owners, None, next_hint_revision())
+            looks.rows.update((key, "soft" if soft else "none") for key, _, soft in rows)
+            with closing(sqlite3.connect(index.path)) as reader:
+                before = reader.execute("PRAGMA data_version").fetchone()[0]
+                hints.discovery._note_quiet_facts(looks)
+                writes.append(reader.execute("PRAGMA data_version").fetchone()[0] - before)
+            newer = next_hint_revision()
+            index.note_facts(owners[-1], True, False, revision=newer)
+            hints.discovery._note_quiet_facts(looks)
+            assert index.row(owners[-1])["hard_facts"] == 1
+            looks.revision = next_hint_revision()
+            hints.discovery._note_quiet_facts(looks)
+            assert index.row(owners[-1])["hard_facts"] == 0
+            assert not hints.discovery._sweep_failed
+    print("activity-commits", writes)
+    assert writes == [0, 0]
