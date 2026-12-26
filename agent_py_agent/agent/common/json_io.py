@@ -1819,7 +1819,7 @@ def formal_pin_publication(path: Path, formal: Path, authority: Path):
     owner = formal.absolute().parent.parent.parent
     managed = (path == authority and formal.absolute() == owner / "memory/long_term/memory.jsonl"
                and _managed_pin_owner(owner))
-    return _pin_source_publication(owner if managed else None)
+    return _pin_source_publication(owner if managed else None, durable=True)
 
 
 def _workspace_pin_revision_bytes(owner: Path) -> bytes | None:
@@ -1828,18 +1828,18 @@ def _workspace_pin_revision_bytes(owner: Path) -> bytes | None:
 
 def workspace_pin_publication(state_path: Path):
     """调用方先持源文件锁，再在同一 owner 的提交门内替换正式状态。"""
-    return _pin_source_publication(workspace_pin_owner(state_path))
+    return _pin_source_publication(workspace_pin_owner(state_path), durable=False)
 
 
 @contextmanager
-def _pin_source_publication(owner: Path | None):
+def _pin_source_publication(owner: Path | None, *, durable: bool):
     if owner is None:
         yield
         return
     marker = owner.joinpath(*_WORKSPACE_PIN_REVISION)
     with locked_json_path(marker):
-        # 先持久化代次，再发表源。写入失败最多多一次复核，进程退出也不会复用旧代次。
-        write_private_text_file_atomic_unlocked(marker, uuid.uuid4().hex)
+        # 先换代次再发表源。工作区回收只在一次扫描与移动间比对，重启不会沿用断电前的扫描。
+        write_private_text_file_atomic_unlocked(marker, uuid.uuid4().hex, durable=durable)
         yield
 
 

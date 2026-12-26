@@ -106,7 +106,8 @@ def _read_snapshot(paths, path):
 
 def _publish_once_kept(paths, request_id, attempt_id, record):
     body = json.dumps(record, ensure_ascii=False, sort_keys=True).encode("utf-8")
-    with kept_files.transaction(paths.root, scope="gateway", durable=True) as conn:
+    # 原结果随同库终态提交同步。此前退出仍由 processing 和个人库的原回合接续。
+    with kept_files.transaction(paths.root, scope="gateway", durable=False) as conn:
         row = conn.execute(
             "SELECT body FROM gateway_closeout_intents WHERE request_id = ? AND attempt_id = ?",
             (request_id, attempt_id),

@@ -318,7 +318,8 @@ def _child_ids(agent: Any, parent_id: str, after: str, inclusive: bool, limit: i
     if index is None:
         raise LookupError("subagent run index unavailable")
     identity = manager.persistence._run_index_identity()
-    with index.connect() as db:
+    # 只查已提交的孩子。空项目沿索引原有的只读路径回答，不触发首次写入和额度登记。
+    with index.committed() as db:
         db.execute("BEGIN")
         index._require_complete(db)
         rows = db.execute(

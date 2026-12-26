@@ -1,4 +1,4 @@
-"""线程任务历史的分页权威；线程 JSON 仅保存有界展示窗口。
+"""单页内的库内会话可以沿用完整任务列表；一旦分页，线程 JSON 仅保存有界展示窗口。
 
 写操作必须处于线程 JSON 锁内。每页至多128项，成员定位用散列分片；
 迁移先耐久保存完整旧历史，再发表线程窗口，因此中断不会丢失旧身份。
@@ -146,8 +146,12 @@ def _ensure_member(thread_path, thread, task_id):
     root = history_root(thread_path)
     manifest = _read(root, ('index.json',))
     if manifest is None:
-        initialize(thread_path, thread)
-        manifest = _read(root, ('index.json',))
+        if not thread.task_ids and not thread.active_task_ids and thread.task_history_version == 0:
+            # 首项直接发表非空清单。旧线程和丢过索引的线程仍沿原迁移路径核对。
+            manifest = {'version': 1, 'count': 0, 'generation': 0, 'incomplete': False}
+        else:
+            initialize(thread_path, thread)
+            manifest = _read(root, ('index.json',))
     member = _read_member(root, task_id)
     if _member_visible(member, manifest, task_id):
         return manifest, member
@@ -167,11 +171,23 @@ def _ensure_member(thread_path, thread, task_id):
 
 
 # 函数用途: 绑定和状态更新在同一线程锁内复用这一次的清单和成员，不跨调用保留。
-def add_and_recent(thread_path, thread, task_id):
+def add_and_recent(thread_path, thread, task_id, link):
+    from ..user_space import kept_files
+
+    # 原版也能读写版本 0 的完整列表。只在持有这条会话的库内写事务时合并发布，
+    # 随当前消息晋升的任务已在同一行登记请求，维护分页时再产生可打包成员。
+    # 独立派发的待打包链接仍立即建成员。已有清单时绝不从展示窗口倒推成员。
+    if (thread.task_history_version == 0 and link is not None
+            and (not link.pack_origin or (thread.last_user_message_id and thread.last_user_request_id == task_id))
+            and len(thread.task_ids) <= PAGE_SIZE and len(thread.active_task_ids) <= PAGE_SIZE
+            and kept_files.owns_write(thread_path)):
+        ids = tuple(dict.fromkeys((*thread.task_ids, *thread.active_task_ids, task_id)))
+        if len(ids) <= PAGE_SIZE and _read(history_root(thread_path), ('index.json',)) is None:
+            return ids, 0
     manifest, member = _ensure_member(thread_path, thread, task_id)
     start = max(0, manifest["count"] - PAGE_SIZE)
     rows, _ = _page_rows(history_root(thread_path), manifest, start, PAGE_SIZE, False, False, {task_id: member})
-    return rows
+    return rows, 1
 
 
 def remove(thread_path: Path, thread, task_id: str) -> None:

@@ -349,7 +349,7 @@ def append_session_token_usage(
             owner_root, root_key = target
             _ensure_token_turns_active(owner_root, root_key, path.parent)
             proj_error: OSError | None = None
-            with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
+            with kept_files.transaction(owner_root, scope="user", durable=False) as conn:
                 turn_total, summary = _commit_runtime_token_turn(conn, owner_root, root_key, path, session_id, turn)
                 conn.execute("SAVEPOINT tok_projection")
                 try:

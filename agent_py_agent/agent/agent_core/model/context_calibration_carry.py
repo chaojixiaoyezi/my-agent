@@ -13,7 +13,7 @@ from pathlib import Path
 from ...common.json_io import (
     locked_json_path,
     read_json_object_report,
-    write_json_file_atomic_unlocked,
+    write_private_json_file_atomic_unlocked,
 )
 
 SCHEMA = "owner_context_calibration.v1"
@@ -61,7 +61,8 @@ def record_owner_ratio(agent: object, key: str, raw_tokens: int, provider_tokens
 
         from ...user_space import kept_files
 
-        if kept_files.active_ref(path) is None:
+        standalone = kept_files.active_ref(path) is None
+        if standalone:
             path.parent.mkdir(parents=True, exist_ok=True)
         with locked_json_path(path):
             payload = read_json_object_report(path, context="context_calibration_carry.write").payload
@@ -71,7 +72,7 @@ def record_owner_ratio(agent: object, key: str, raw_tokens: int, provider_tokens
                 return True
             kept[key] = entry
             newest = sorted(kept.items(), key=lambda item: float(item[1]["observed_at"]), reverse=True)[:_MAX_ENTRY_COUNT]
-            write_json_file_atomic_unlocked(path, {"schema": SCHEMA, "entries": dict(newest)})
+            write_private_json_file_atomic_unlocked(path, {"schema": SCHEMA, "entries": dict(newest)}, durable=standalone)
     except (OSError, RuntimeError, TypeError, ValueError, sqlite3.Error):  # keep: calibration carry is advisory telemetry and must not fail model turn
         return False
     return True

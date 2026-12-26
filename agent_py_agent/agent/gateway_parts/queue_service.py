@@ -473,6 +473,7 @@ def claim_request(
                 try:
                     claimed_payload = _gateway_claim_payload(paths, report.payload, processing_path)
                     claimed_bytes = serialize_private_json_no_newline(claimed_payload, sort_keys=True).encode("utf-8")
+                    # 个人库接下来会登记执行。若这里断电退回普通收件，已答的问题也会被当成首问再跑。
                     with kept_files.transaction(paths.root, scope="gateway", durable=True):
                         # 回合锁只管本进程。别的进程可能刚在这条请求上写了停止，或者已经领走：开着写事务再看一眼，变了就留给下一轮。
                         if (report.kept_stamp is None or kept_files.stat_file(request_path).revision != report.kept_stamp[2]

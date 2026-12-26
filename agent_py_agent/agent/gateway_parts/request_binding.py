@@ -1053,7 +1053,11 @@ def persist_gateway_request_task_binding(
         return current
 
     try:
-        update_json_file_atomic(request_path, updater, require_existing=True)
+        # 下一步个人库可以签发工具凭据。先把同代执行、模型等待已结束和任务目录一起落盘，
+        # 否则重启看得见原子发布凭据，却没有这次请求的归属，不能核销已经发生的写入。
+        gateway_root = gateway_paths_from_root(request_path.parent.parent.parent).root
+        with kept_files.one_commit(gateway_root, durable=True):
+            update_json_file_atomic(request_path, updater, require_existing=True)
     except (OSError, FileNotFoundError, TypeError):
         return False
     return updated

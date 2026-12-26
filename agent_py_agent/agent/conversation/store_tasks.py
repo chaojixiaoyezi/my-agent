@@ -990,16 +990,19 @@ class TaskStore:
             actual_status = canonical.status if owned else status
             if error is not None and error.get('error_type') != 'FileNotFoundError':
                 raise DataCorruptionError(f"conversation task link is unreadable: {task_id}")
-            recent = task_history.add_and_recent(self.storage.thread_path(thread_id), latest, task_id)
+            recent, version = task_history.add_and_recent(
+                self.storage.thread_path(thread_id), latest, task_id, canonical if owned else None,
+            )
             updated = (
                 _thread_without_task(latest, task_id, current)
                 if str(actual_status or "").strip().lower() in THREAD_TASK_LINK_INACTIVE_STATUSES
                 else _thread_with_task(latest, task_id, current)
             )
-            updated = replace(updated, task_ids=tuple(dict.fromkeys((*recent, *updated.active_task_ids))), task_history_version=1)
+            updated = replace(updated, task_ids=tuple(dict.fromkeys((*recent, *updated.active_task_ids))), task_history_version=version)
             # 标记只认锁内重读到的本线程 interrupted 链接；链接缺失时不按调用方状态标记，状态查询照常核读。
             marks = _interrupted_marks(updated, task_id, owned and canonical.status == "interrupted")
-            if updated.task_ids == latest.task_ids and updated.active_task_ids == latest.active_task_ids:
+            if (updated.task_ids == latest.task_ids and updated.active_task_ids == latest.active_task_ids
+                    and version == latest.task_history_version):
                 if marks == latest.interrupted_task_ids:
                     return data
                 return replace(latest, interrupted_task_ids=marks).to_dict()

@@ -88,6 +88,7 @@ from ..contracts.effect_settlement import (
     classify_effect_settlement,
 )
 from ..conversation.business_contracts import BusinessExecutionContext, HostParentExecutionRef
+from ..io.sqlite_scope import SQLiteCommitDurability, sqlite_commit_durability
 from ..owner_activity_index import note_orphan_change
 from ..scheduler.repository import (
     _process_state as _proc_state,
@@ -1208,7 +1209,9 @@ class RuntimeRepository(
         def _execute_attempt() -> dict[str, str]:
             committed = False
             timeout_ms = 0 if self.existing_only else RUNTIME_WRITE_BUSY_TIMEOUT_MS
-            with self._runtime_connection() as conn, sqlite_attempt_busy_timeout(conn, timeout_ms):
+            # 另一库马上会绑定这里签发的执行编号。不能让网关记得绑定、个人库却查不到这一轮。
+            with (sqlite_commit_durability(SQLiteCommitDurability.PRE_EFFECT),
+                  self._runtime_connection() as conn, sqlite_attempt_busy_timeout(conn, timeout_ms)):
                 try:
                     conn.execute("BEGIN IMMEDIATE")
                     metadata = json.loads(json.dumps(task_run_metadata or {}, ensure_ascii=False))

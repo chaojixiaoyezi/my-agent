@@ -209,13 +209,15 @@ LLM_RECORDS_PRUNE_BATCH_ROWS = 500
 def _record_database(owner_home):
     """活跃用户沿运行库事务记账。独立调用仍只补记账表及运行库的三个索引。"""
     from ...io.sqlite_pool import close_sqlite_on_error, open_budgeted_sqlite
+    from ...io.sqlite_scope import SQLiteCommitDurability, sqlite_commit_durability
     from ...runtime_db.recovery_guard import sqlite_attempt_busy_timeout
     from ...user_space import kept_files
 
     path = runtime_db_path(Path(owner_home)).absolute()
     repo = kept_files._USER_REPOS.get(str(path))
     if repo is not None:
-        with repo.transaction() as conn, sqlite_attempt_busy_timeout(conn, 5000):
+        with (sqlite_commit_durability(SQLiteCommitDurability.POST_EFFECT),
+              repo.transaction() as conn, sqlite_attempt_busy_timeout(conn, 5000)):
             yield conn
         return
 

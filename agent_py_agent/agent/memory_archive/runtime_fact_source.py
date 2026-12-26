@@ -58,7 +58,7 @@ class RuntimeFactSourceRequest:
     incremental: bool = False
     recent_tests_limit: int | None = None
     cached_run_intent: dict[str, Any] | None = None
-    # 开始/收尾事实是恢复权威，默认耐久；只有工具循环进度投影显式传 False（原子替换、不刷盘、同字节跳过）。
+    # 独立收尾默认耐久。进度和同库另有收口提交的主回合可显式延后同步。
     durable: bool = True
 
 
@@ -124,8 +124,8 @@ def _kept_progress_unchanged(
 
 
 # LLM: 同一owner/task-local根内先发布原子事实，再原子更新有界locator；不改变请求公开签名。
-#   request.durable=False 只用于进度与回合起点投影：与已存行逐字节相同且locator已指向当前版本时整次跳过。
-#   收尾（默认 durable=True）从不跳过，保证非耐久进度之后的权威事实一定重新落盘。坏/缺 task.json 由读者按缺失处理。
+#   延后同步时，与已存行逐字节相同且 locator 已指向当前版本才可整次跳过。
+#   独立耐久写从不跳过。坏/缺 task.json 由读者按缺失处理。
 # 函数用途: 写本轮事实并让写工具能直接定位运行意图。
 def write_runtime_fact_source(request: RuntimeFactSourceRequest) -> str:
     if not request.request_id:
@@ -162,17 +162,19 @@ def write_runtime_fact_source(request: RuntimeFactSourceRequest) -> str:
     with locked_json_path(_runtime_fact_fence_path(root.parent)):
         # 目录退休后再获准的写者在同一互斥边界内重建目录，再发布事实与locator。
         ensure_private_dir(root)
+        # 按这条记录实际落在哪判断。一个人已启用运行库，并不表示这类事实已完成接管。
+        durable = request.durable or request.phase == "final"
         previous = _read_json_dict(task_path) if request.incremental else None
         fact_doc = _runtime_fact_payload(request, previous=previous)
         if _turn_pack_origin(task_path, previous):
             fact_doc[TURN_PACK_ORIGIN_KEY] = TURN_PACK_ORIGIN
-        if request.durable:
+        if durable:
             _write_json_atomic(task_path, fact_doc)
         elif _progress_unchanged(root, _fact_text(fact_doc)):
             return str(root)
         else:
             _write_json_atomic(task_path, fact_doc, durable=False)
-        update_locator(root.parent, root.name, fact_doc, limit=_MAX_FACT_FILES, durable=request.durable)
+        update_locator(root.parent, root.name, fact_doc, limit=_MAX_FACT_FILES, durable=durable)
     return str(root)
 
 
