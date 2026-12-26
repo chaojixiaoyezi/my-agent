@@ -30,7 +30,7 @@ def _scheduler(owner_home, *, entries=128):
 
 
 @pytest.mark.parametrize("owner_id", ["local/main", "feishu/tenant-user"])
-def test_idle_owner_keeps_polling_until_wake_discovery_and_application_finish(tmp_path, monkeypatch, owner_id):
+def test_idle_owner_backs_off_during_discovery_and_applies_finished_pages(tmp_path, monkeypatch, owner_id):
     scheduler = _scheduler(tmp_path / owner_id, entries=1)
     first, final, pending_on_close = Future(), Future(), Future()
     cursor = object()
@@ -38,26 +38,28 @@ def test_idle_owner_keeps_polling_until_wake_discovery_and_application_finish(tm
     futures = iter((first, final, pending_on_close))
     applied = []
 
-    def submit(_context, previous):
-        submissions.append(previous)
+    # 函数用途: 控制每片维护的完成时刻，观察续片是否需要规划器来派。
+    def submit(work, args):
+        submissions.append(work)
         return next(futures)
 
     def apply(_agent, _repo, task_id, _snapshot, *, now):
         applied.append(task_id)
         return True
 
-    monkeypatch.setattr(scheduler, "_submit_wake_reconcile_discovery", submit)
+    monkeypatch.setattr(runtime, "submit_maintenance_slice", submit)
     monkeypatch.setattr(scheduler, "_reconcile_wake_candidate_safely", apply)
 
     assert scheduler.gateway_ready_planning_incomplete() is False
     scheduler._advance_wake_reconcile(now=1000.0, deadline=float("inf"))
-    assert scheduler.gateway_ready_planning_incomplete() is True
+    assert scheduler.gateway_ready_planning_incomplete() is False
     first.set_result(UnfinishedTaskScan(cursor=cursor))
-    assert scheduler.gateway_ready_planning_incomplete() is True
+    assert len(submissions) == 2
+    assert scheduler.gateway_ready_planning_incomplete() is False
 
     scheduler._advance_wake_reconcile(now=1001.0, deadline=float("inf"))
-    assert submissions == [None, cursor]
-    assert scheduler.gateway_ready_planning_incomplete() is True
+    assert len(submissions) == 2
+    assert scheduler.gateway_ready_planning_incomplete() is False
     final.set_result(UnfinishedTaskScan(task_ids=("task-a", "task-b"), complete=True))
     assert scheduler.gateway_ready_planning_incomplete() is True
 
@@ -69,9 +71,12 @@ def test_idle_owner_keeps_polling_until_wake_discovery_and_application_finish(tm
     assert scheduler.gateway_ready_planning_incomplete() is False
 
     scheduler._advance_wake_reconcile(now=2000.0, deadline=float("inf"))
-    assert scheduler.gateway_ready_planning_incomplete() is True
+    assert scheduler.gateway_ready_planning_incomplete() is False
+    pending = scheduler._wake_reconcile_job.future
     scheduler.close_gateway_ready_planning()
-    assert pending_on_close.cancelled()
+    assert pending.cancelled() and submissions[-1]() is None
+    pending_on_close.set_result(UnfinishedTaskScan(cursor=cursor))
+    assert len(submissions) == 3
     assert scheduler.gateway_ready_planning_incomplete() is False
 
 

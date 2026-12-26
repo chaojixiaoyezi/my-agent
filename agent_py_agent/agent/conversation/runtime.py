@@ -3413,6 +3413,38 @@ def _scan_wake_reconcile(context, cursor):
     )
 
 
+# 函数用途: 一片归还连接后再排到维护队尾，规划器只接收整轮结果。
+def _wake_reconcile_queue_slice(context, cursor, result):
+    # 函数用途: 退场时队列里可能还有一片，取到工位后先看本轮是否仍有效。
+    def read():
+        if not result.cancelled():
+            return _scan_wake_reconcile(context, cursor)
+
+    # 函数用途: 续点交给维护线程，末页或读取错误交给下一次规划。
+    def finished(part):
+        if result.cancelled():
+            return
+        if part.cancelled():
+            result.cancel()
+            return
+        error = part.exception()
+        if error is None:
+            receipt = part.result()
+            if not receipt.complete and receipt.cursor is not None:
+                try:
+                    _wake_reconcile_queue_slice(context, receipt.cursor, result)
+                    return
+                except RuntimeError as exc:
+                    error = exc
+        if result.set_running_or_notify_cancel():
+            if error is None:
+                result.set_result(receipt)
+            else:
+                result.set_exception(error)
+
+    submit_maintenance_slice(read, ()).add_done_callback(finished)
+
+
 def _wake_reconcile_write_repo(repo):
     from ..runtime_db.repository import RuntimeRepository
 
@@ -5459,11 +5491,12 @@ class _BackgroundSchedulerThreadLaneMixin:
 
     def gateway_ready_planning_incomplete(self) -> bool:
         cursor = self.__dict__.get("_gateway_ready_wake_cursor")
+        reconcile = self.__dict__.get("_wake_reconcile_job")
         service = self.__dict__.get("scheduler_service")
         scheduler_pending = service.tick_slice_pending if service is not None and "tick_slice_pending" in dir(service) else None
         return (bool(self.__dict__.get("_gateway_prepare_position", 0))
                 or (callable(scheduler_pending) and scheduler_pending())
-                or self.__dict__.get("_wake_reconcile_job") is not None
+                or (reconcile is not None and reconcile.future.done())
                 or self.__dict__.get("_wake_reconcile_retry", False)
                 or bool(self.__dict__.get("_gateway_scheduler_wake_ids", ()))
                 or bool(self.__dict__.get("_gateway_ready_page_due", False))
@@ -5847,9 +5880,6 @@ class _BackgroundSchedulerTickMixin:
                 return
             try:
                 receipt = job_result(job.future)
-                if not receipt.complete and receipt.cursor is not None:
-                    job.future = self._submit_wake_reconcile_discovery(context, receipt.cursor)
-                    return
                 reason = getattr(receipt, "stop_reason", None)
                 # 已核验候选先分片应用，下一拍重新发现并发变动或忙锁项。
                 self._wake_reconcile_retry = reason in _WAKE_RECONCILE_RETRY_REASONS
@@ -5869,7 +5899,11 @@ class _BackgroundSchedulerTickMixin:
             self._wake_reconcile_job = None
 
     def _submit_wake_reconcile_discovery(self, context, cursor):
-        return submit_maintenance_slice(_scan_wake_reconcile, (context, cursor))
+        from concurrent.futures import Future
+
+        result = Future()
+        _wake_reconcile_queue_slice(context, cursor, result)
+        return result
 
     # 函数用途: 沿作业游标对账一片候选；条数与墙钟双上限先到先停，但至少处理一个候选。
     def _apply_wake_reconcile_slice(self, agent, repo, job: _WakeReconcileJob, *, now: float, deadline: float) -> None:
