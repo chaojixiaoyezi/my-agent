@@ -335,7 +335,9 @@ class MemoryReadIndex:
             # 函数用途: 只有同代同范围且取够了本次窗口才复用。语义窗口按最新行选取，不依赖查询词。
             def select_window(text):
                 semantic = text is None
-                request = (root["operation_id"], watermark, scope_args, text)
+                # 不同原文可能生成完全相同的 MATCH。保留词序，无词元的 instr 仍按原文区分。
+                lookup = tuple(terms) if not semantic and terms else text
+                request = (root["operation_id"], watermark, scope_args, lookup)
                 if semantic in windows:
                     observed, at, expires, size, rows = windows[semantic]
                     if (observed == request and now >= at and (expires is None or now < expires)
