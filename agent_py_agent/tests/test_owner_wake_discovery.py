@@ -1800,7 +1800,7 @@ def test_unfinished_task_scan_read_error_discards_coverage(tmp_path, monkeypatch
     read = discovery.read_bytes_beneath
 
     # 函数用途: 拒绝目标账本所在日期的读取，不依赖整目录枚举。
-    def deny_date(root, parts, *, max_bytes):
+    def deny_date(root, parts, *, max_bytes=None):
         if root.joinpath(*parts).is_relative_to(active.parents[2]):
             raise PermissionError("test: date directory temporarily unavailable")
         return read(root, parts, max_bytes=max_bytes)
