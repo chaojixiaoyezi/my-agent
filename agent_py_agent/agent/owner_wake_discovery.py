@@ -448,6 +448,7 @@ class _ActivityDiscovery:
                 try:
                     looks.digests = self.index.quiet_digests(cold)
                     proven.extend(looks.digests)
+                # keep: 摘要损坏不能挡住待办，本页逐户现读且不签收本轮。
                 except (OSError, sqlite3.Error) as exc:
                     self._sweep_failed = True
                     _LOGGER.warning("OWNER_QUIET_INDEX_UNREADABLE path=%s reason=%r "
