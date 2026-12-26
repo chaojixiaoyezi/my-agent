@@ -1623,6 +1623,7 @@ def _refresh_background_watch(agent: object, navigation: object | None, *, threa
     watch_active = bool(getattr(navigation.snapshot(), "background_watch_active", False))
     result = list_background_processes(
         Path(home), thread_id=thread_id, active_only=not watch_active, expected_owner_id=owner_id,
+        watch_limit=128 if watch_active else None,
     )
     if not result["projection_ok"]:
         if _background_watch_hard_projection(result):

@@ -294,8 +294,9 @@ def settled_process_folder_stamp(root: Path) -> tuple[int, int, int] | None:
     return key if key is not None and cache_entry_trustworthy(key[2]) else None
 
 
-# 函数用途: 从同一代列表中取指定会话的非终态和仍欠通知的退出项，观察者仍须自行核验原记录。
-def active_process_ids(root: Path, scopes: tuple[ProcessAccessScope, ...], limit: int) -> tuple[str, ...] | None:
+# 函数用途: 从同一代列表中取指定会话的活动候选或一页历史，观察者仍须自行核验原记录。
+def process_observation_ids(root: Path, scopes: tuple[ProcessAccessScope, ...], limit: int,
+                            *, section: Literal["active", "finished"]) -> tuple[str, ...] | None:
     files = _process_record_files(root)
     if files.validated_at and files.pending is None:
         # 已知有坏记录时需要原观察口的逐条错误及归属诊断。
@@ -311,6 +312,12 @@ def active_process_ids(root: Path, scopes: tuple[ProcessAccessScope, ...], limit
                               "WHERE stamp=?", (stamp,)).fetchone():
                 return None
             for key in keys:
+                if section == "finished":
+                    selected.update(row[0] for row in db.execute(
+                        "SELECT session_id FROM sessions WHERE scope=? AND terminal=1 "
+                        "ORDER BY started_desc, session_id LIMIT ?", (key, limit),
+                    ))
+                    continue
                 selected.update(row[0] for row in db.execute(
                     "SELECT session_id FROM sessions WHERE scope=? AND terminal=0 LIMIT ?",
                     (key, limit + 1 - len(selected)),
@@ -318,10 +325,11 @@ def active_process_ids(root: Path, scopes: tuple[ProcessAccessScope, ...], limit
                 if len(selected) > limit:
                     return None
             # 从待通知表出发，避免按会话反查该会话的全部历史终态。
-            for sid, scope in db.execute(
+            pending = db.execute(
                 "SELECT c.session_id,s.scope FROM completion_tasks c LEFT JOIN sessions s USING(session_id) "
                 "WHERE s.terminal=1 OR s.terminal IS NULL"
-            ):
+            ) if section == "active" else ()
+            for sid, scope in pending:
                 if scope is None:
                     return None
                 if scope in keys:
