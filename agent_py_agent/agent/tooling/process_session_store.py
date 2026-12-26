@@ -234,6 +234,12 @@ class ProcessPruneSweep:
     local_store: Path | None = None
     after: tuple[str, float, str] | None = None
     complete: bool = False
+    failure: bool = False
+
+    # 函数用途: 暂缓的切片保留当前位置，完整结束和异常中止都不再接下一片。
+    @property
+    def pending(self) -> bool:
+        return not self.complete and not self.failure
 
 
 # 函数用途: 用原列表的发表代次和目录戳验证候选覆盖，旧写者换代或未安装的提交都不能沿用。
@@ -1103,9 +1109,9 @@ class ProcessSessionTransaction:
         for kind, finished, sid, digest, notice, destination in rows:
             if deadline is not None and time.monotonic() >= deadline:
                 break
-            sweep.after = (kind, finished, sid)
             try:
                 if kind == "notice" and destination == str(sweep.local_store) and not consumed(notice):
+                    sweep.after = (kind, finished, sid)
                     continue
                 record = _read_completion_candidate(self.root, sid)
                 if record is None or _record_digest(record) != digest:
@@ -1114,12 +1120,14 @@ class ProcessSessionTransaction:
                     removed.extend(self._prune_records([record], {sid: self.root}, None, max_age_seconds, now, consumed))
                 else:
                     records.append(record)
-            except (BlockingIOError, TimeoutError):
-                raise
+            # keep: 提交已处理项的列表变化，忙项保留在游标之后交给原调度下一片。
+            except (BlockingIOError, TimeoutError) as exc:
+                _LOGGER.debug("PROCESS_PRUNE_CANDIDATE_DEFERRED session=%s error=%s", sid, type(exc).__name__)
+                break
             # keep: 单条损坏或消费状态不明时保留原件，继续核对后面的健康候选。
             except (OSError, TypeError, ValueError, OverflowError, RecursionError, sqlite3.Error) as exc:
                 _LOGGER.warning("PROCESS_PRUNE_RECORD_DEFERRED root=%s session=%s error=%s", self.root, sid, type(exc).__name__)
-                continue
+            sweep.after = (kind, finished, sid)
         else:
             sweep.complete = last_page
         if max_finished is None:
