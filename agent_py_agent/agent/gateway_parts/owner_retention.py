@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
+from ..common.cleanup_calendar import DAY_SECONDS
 from ..common.json_io import check_io_deadline, locked_json_path
 from ..common.memory_headroom import memory_admission_gate
 from ..common.nofollow_fs import (
@@ -41,7 +42,6 @@ from ..concurrency.daemon_executor import job_result
 from ..contracts.optimization_contracts import StoreSchemaNewerError, require_schema_generation
 from ..io.bounded_directory import directory_generation, directory_page
 from ..io.projection_read_error import ProjectionReadUnavailableError
-from ..io.sqlite_pool import sqlite_fd_sampling_slice
 from ..owner_scoped_pool import DetachedSettlement, OwnerScopedAgentPool
 from ..runtime_errors import DataCorruptionError
 from ..settings.config import AgentConfig
@@ -164,6 +164,16 @@ _OWNER_RETIRE_PERIOD_SECONDS = 5.0
 _LOG = logging.getLogger(__name__)
 
 
+@dataclass
+class _RetirementPace:
+    generation: tuple
+    since: float | None = None
+
+    # 函数用途: 分页仍有进展，下一轮按原节奏接着读。
+    def advanced(self):
+        self.since = None
+
+
 @dataclass(frozen=True)
 class _OwnerIdleObservation:
     pool: object
@@ -177,6 +187,7 @@ class _OwnerIdleObservation:
     settling: bool = False
     recheck: object = None
     targeted: bool = False
+    pace: _RetirementPace | None = None
 
 
 @dataclass
@@ -187,6 +198,7 @@ class _OwnerRetireMaintenance:
     next_pool: int = 0
     targeted: bool = False
     kept_until: OrderedDict = field(default_factory=OrderedDict)
+    reviews: OrderedDict = field(default_factory=OrderedDict)
     deferred: list[_OwnerIdleObservation] = field(default_factory=list)
     # 单飞工位续办一批已核验的连接；只留路径，不跨批积压或持有 Agent。
     pending_databases: list[tuple[str, Path]] = field(default_factory=list)
@@ -252,11 +264,22 @@ def _scan_owner_retirement(supervisor, maintenance, seconds, started):
         agent = version.agent if index else version
         if _owner_retirement_busy(supervisor, id(agent)):
             continue
-        if maintenance.kept_until.get((owner, used_at), 0) > started:
+        # 只用主拍已经拿到的活动与规划代次，不为决定是否复查再开库。
+        activity = getattr(getattr(supervisor, "_registry", None), "_activity_at", {}).get(owner)
+        plan = getattr(supervisor, "_owner_plan_signatures", {}).get(id(agent))
+        generation = (id(agent), used_at, activity, plan, getattr(plan, "database", None), cold)
+        pace = maintenance.reviews.get(owner)
+        if pace is None or pace.generation != generation:
+            pace = maintenance.reviews[owner] = _RetirementPace(generation)
+            maintenance.kept_until.pop((owner, used_at), None)
+            if len(maintenance.reviews) > 4096:
+                maintenance.reviews.popitem(last=False)
+        elif maintenance.kept_until.get((owner, used_at), 0) > started:
             continue
+        maintenance.reviews.move_to_end(owner)
         # 纯收尾户无用户闲置期：仍要核完原持久事实、忙状态、租用与身份版本。
         observed = _OwnerIdleObservation(
-            pool, key, owner, agent, version, used_at, started, not cold and used_at > started - seconds, cold,
+            pool, key, owner, agent, version, used_at, started, not cold and used_at > started - seconds, cold, pace=pace,
         )
         # 只在主拍确认无在途阶段时看调度续点；异步车道只拿不可变提示和持久快照。
         hint = _cold_recheck(observed)
@@ -335,18 +358,20 @@ def _verify_owner_retirement(observations, kept_until):
         current_store = getattr(getattr(store, "storage", None), "root", None)
         hint = candidate.recheck
         options = {"recheck": hint} if hint else {}
+        pace = candidate.pace
+        if pace is not None:
+            options["on_page"] = pace.advanced
         try:
-            with sqlite_fd_sampling_slice(deadline):
-                state = owner_retirement_readiness(
-                    Path(home), current_store=current_store, deadline=deadline, **options,
-                ) if home else None
+            state = owner_retirement_readiness(
+                Path(home), current_store=current_store, deadline=deadline, **options,
+            ) if home else None
         # keep: 只有这个人的投影此刻读不准。留他到下一轮，同批其他人照常取证。
         except ProjectionReadUnavailableError as exc:
             _LOG.warning("GATEWAY_OWNER_RETIRE_UNREAD owner=%s reason=%s operation=%s",
                          candidate.owner, exc.reason, exc.operation)
             state = OwnerRetirementState.UNKNOWN
         if state is OwnerRetirementState.RECHECK:
-            if hint and _matching_recheck(candidate, hint) and time.monotonic() < deadline:
+            if hint and _matching_recheck(candidate, hint):
                 releasable.append(candidate)
             continue
         if state is OwnerRetirementState.SETTLED:
@@ -356,18 +381,23 @@ def _verify_owner_retirement(observations, kept_until):
             continue
         if state is OwnerRetirementState.UNKNOWN:
             if index and candidate.settling:
-                # 本户只拿到上一户用剩的尾片。下一拍首位给足一片；首位仍未知就回常规轮转。
+                # 冷席位首次读不准时仍优先独立复核一次。
                 observations.extend(regular[index:])
                 break
-            # 取证没下结论（本拍预算用尽、证据分片未完或读错）不等于仍有工作：不进保留冷却，下一轮扫描到时接着取证。
-            continue
-        # 有工作的 owner 进保留冷却，常规空闲与压力逐出共用。新活动更新 used_at 后重新复核。
-        if candidate.settling:
-            # 下次仍按原五秒节拍、每批 75ms 的上限取证，不能让一次看到“尚未收完”白占席位整分钟。
-            continue
+            # 第一次读不准仍给下一轮机会。续页推进会重新清空停滞起点。
+            if pace is None or pace.since is None:
+                if pace is not None:
+                    pace.since = started
+                continue
+        now = time.monotonic()
+        interval = (_OWNER_RETIRE_PERIOD_SECONDS if candidate.settling or state is OwnerRetirementState.UNKNOWN
+                    else OWNER_MEMORY_PRESSURE_RECHECK_SECONDS)
+        if pace is not None and pace.since is None:
+            pace.since = now
+        waited = now - pace.since if pace is not None else 0
         key = (candidate.owner, candidate.used_at)
         kept_until.pop(key, None)
-        kept_until[key] = time.monotonic() + OWNER_MEMORY_PRESSURE_RECHECK_SECONDS
+        kept_until[key] = now + max(interval, min(DAY_SECONDS, waited / 4))
         if len(kept_until) > 4096:
             kept_until.popitem(last=False)
     return releasable, gate, (time.monotonic() - started) * 1000

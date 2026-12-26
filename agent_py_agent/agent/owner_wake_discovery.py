@@ -2158,7 +2158,11 @@ def _runtime_retirement_present(home, read):
     if len(present) > 1:
         raise BlockingIOError("owner retirement runtime authority is ambiguous")
 
-    with _quiescent_probe_connection(home, deadline=read.deadline) as conn:
+    from .io.sqlite_pool import sqlite_fd_sampling_slice
+
+    # FD 采样仍须让出拥挤的工位。只给校准本身计时，不扣掉先前读目录花的时间。
+    with (sqlite_fd_sampling_slice(time.monotonic() + STORAGE_LANE_SLICE_MS / 1000),
+          _quiescent_probe_connection(home, deadline=read.deadline) as conn):
         if conn is None:
             raise BlockingIOError("owner retirement runtime authority unavailable")
         conn.execute("BEGIN")
@@ -2520,18 +2524,18 @@ def _finish_retirement_receipt(home, parts, old, read, now, *, partial=False):
     _publish_scan_receipt(home, parts, old, updated, deadline=read.deadline)
 
 
-def owner_retirement_readiness(home: Path, *, current_store=None, deadline=None, recheck=None) -> OwnerRetirementState:
-    """只读活跃权威及有界旧格式；跨片证据完整且同代才允许退役。"""
+def owner_retirement_readiness(home: Path, *, current_store=None, deadline=None, recheck=None, on_page=None) -> OwnerRetirementState:
+    """批次期限只控制入场。进来后读完一页，条数和字节用完仍按原游标续办。"""
     home = Path(home)
-    if deadline is None:
-        deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000
-    with kept_files.readonly_probe_scope(home, scope="user", deadline=deadline):
+    if deadline is not None and time.monotonic() >= deadline:
+        return OwnerRetirementState.UNKNOWN
+    with kept_files.readonly_probe_scope(home, scope="user"):
         return _owner_retirement_readiness_in_scope(
-            home, current_store=current_store, deadline=deadline, recheck=recheck,
+            home, current_store=current_store, deadline=math.inf, recheck=recheck, on_page=on_page,
         )
 
 
-def _owner_retirement_readiness_in_scope(home: Path, *, current_store=None, deadline: float, recheck=None) -> OwnerRetirementState:
+def _owner_retirement_readiness_in_scope(home: Path, *, current_store=None, deadline: float, recheck=None, on_page=None) -> OwnerRetirementState:
     read = _RetirementRead(deadline, home=home, current_store=Path(current_store) if current_store is not None else None)
     now = time.time()
     parts = _retirement_receipt_parts(current_store)
@@ -2574,10 +2578,14 @@ def _owner_retirement_readiness_in_scope(home: Path, *, current_store=None, dead
             else:
                 result = OwnerRetirementState.SETTLED
         _finish_retirement_receipt(home, parts, old, read, now)
+        if on_page is not None and read.entries <= 0:
+            on_page()
         return result
     except _RetirementSlice:
         try:
             _finish_retirement_receipt(home, parts, old, read, now, partial=True)
+            if on_page is not None:
+                on_page()
         except (OSError, ValueError, TypeError, RuntimeError):
             pass
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RuntimeError, sqlite3.Error):
