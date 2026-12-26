@@ -264,7 +264,7 @@ def test_a_day_with_many_events_is_checked_over_one_connection(tmp_path, monkeyp
     again = DailyEventIndex(store, tmp_path / "daily").maintain()
 
     assert (first["backfilled"], again["checked"], again["backfilled"]) == (12, 12, 0)
-    assert len(opened) == 2, "一页投影行一次、一天的核对一次；不是每条经历一次"
+    assert len(opened) == 1, "投影续页、日记补建和进度提交共用一个连接"
 
 
 def test_simple_agent_wires_the_daily_index_to_the_owner_local_store(tmp_path):

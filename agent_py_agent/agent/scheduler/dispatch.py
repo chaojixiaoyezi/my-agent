@@ -470,11 +470,11 @@ class SchedulerTickProgress:
             if self.after.get("attention") is None:
                 # 提醒要分几片看完时，开头认下的那一代留到最后一片。中途换代，收尾比对就不相等。
                 self._attention_start_generation = None
-                if (not idle and supervisor is not None and callable(getattr(service, "_gateway_history_repair", None))
-                        and time.monotonic() < deadline
-                        and (self.attention_request is not self._attention_seen
-                             or time.monotonic() >= self._attention_scan_after)):
-                    self._attention_start_generation = self._trusted_attention_start(repo)
+            if (not idle and supervisor is not None and callable(getattr(service, "_gateway_history_repair", None))
+                    and self.after.get("attention") is None and time.monotonic() < deadline
+                    and (self.attention_request is not self._attention_seen
+                         or time.monotonic() >= self._attention_scan_after)):
+                self._attention_start_generation = self._trusted_attention_start(repo)
         # 让出一个分片不代表上一页已提交。保留下一阶段的游标，不能让本拍
         # 自己的监督写入把到期预留送进锁忙退避。其它 owner 仍可继续。
         future = getattr(supervisor, "future", None)

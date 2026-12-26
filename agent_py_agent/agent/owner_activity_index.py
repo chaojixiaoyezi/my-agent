@@ -604,6 +604,11 @@ class OwnerActivityIndex:
         has_older = self._legacy_path is not None and _regular_file_stat(self._legacy_path, require_owner=True) is not None
         with kept_files.transaction(self._gateway_root, scope="gateway", durable=has_older) as conn:
             _create_activity_schema(conn, self._table, self._rev_table, self._idx_prefix)
+            # 只留在网关库，不进回退导出。旧活动库只认原有四张表和列。
+            conn.execute("""CREATE TABLE IF NOT EXISTS gw_owner_quiet (
+                provider TEXT NOT NULL, owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL,
+                revision INTEGER NOT NULL, digest TEXT NOT NULL,
+                PRIMARY KEY(provider,owner_kind,owner_id)) WITHOUT ROWID""")
             _ensure_gw_orphan_schema(conn, self._gateway_root)
             if has_older:
                 # 这里只有发现提示，接不成也不耽误启动：没接上的由目录和账本的分页发现补齐，原件留着。
@@ -717,18 +722,41 @@ class OwnerActivityIndex:
                     (*key, due_wall),
                 )
 
-    def note_facts(self, owner, hard: bool | None, soft: bool | None, *, revision: int):
-        self.note_facts_page([(owner, hard, soft)], revision=revision)
+    # 函数用途: 冷启动按本页主键取旧摘要，不从库里恢复任何路径、授权、任务状态或时刻。
+    def quiet_digests(self, owners):
+        if not self._use_gateway_db:
+            return {}
+        query = ("SELECT q.digest FROM gw_owner_quiet q JOIN gw_owner_activity a "
+                 "USING(provider,owner_kind,owner_id) WHERE q.provider=? AND q.owner_kind=? AND q.owner_id=? "
+                 "AND a.facts_revision=q.revision AND a.hard_facts=0 AND a.soft_facts=0 "
+                 "AND a.facts_checked_at IS NOT NULL AND (a.last_activity_at IS NULL OR a.last_activity_at<=a.facts_checked_at)")
+        with self._read_connection() as conn:
+            return {key: row[0] for key in owners if (row := conn.execute(query, key).fetchone()) is not None}
+
+    def note_facts(self, owner, hard: bool | None, soft: bool | None, *, revision: int, digest=None):
+        self._publish_facts([(*owner_key(owner), hard, soft)], revision, digest=digest)
 
     def note_facts_page(self, rows, *, revision: int):
-        """同一轮核对过的一页 owner 一次提交；各行仍按自己的修订拒绝旧结果。"""
-        rows = list(rows)
+        """复用安静结论时只修差异。上次完整探测的时间留在库里，重启后仍按原时间复查。"""
+        rows = [(*owner_key(owner), hard, soft) for owner, hard, soft in rows]
         if not rows:
             return
+        # 另一进程可能已经改变提示，不能只凭发现器记得的结论跳过。未知、未签收的活动照常发表。
+        query = (f"SELECT 1 FROM {self._table} WHERE provider=? AND owner_kind=? AND owner_id=? "
+                 "AND hard_facts=? AND soft_facts=? AND facts_checked_at IS NOT NULL "
+                 "AND (last_activity_at IS NULL OR last_activity_at<=facts_checked_at)")
+        # 网关借公用读连接。独立活动投影沿用原登记租期，单纯 SELECT 不起写事务。
+        with (self._read_connection() if self._use_gateway_db else self._write()) as conn:
+            changed = [row for row in rows if conn.execute(query, row).fetchone() is None]
+        if changed:
+            self._publish_facts(changed, revision)
+
+    # 函数用途: 完整探测、失败退避和被改过的安静行仍按各自的修订拒绝迟到结果。
+    def _publish_facts(self, rows, revision, *, digest=None):
         checked = time.time()
-        params = [(*owner_key(owner), hard, soft, revision, checked) for owner, hard, soft in rows]
+        params = [(*row, revision, checked) for row in rows]
         with self._write() as conn:
-            conn.executemany(
+            updated = conn.executemany(
                 f"INSERT INTO {self._table}(provider,owner_kind,owner_id,hard_facts,soft_facts,facts_revision,facts_checked_at) "
                 "VALUES(?,?,?,?,?,?,?) ON CONFLICT(provider,owner_kind,owner_id) DO UPDATE SET "
                 "hard_facts=excluded.hard_facts,soft_facts=excluded.soft_facts,"
@@ -736,6 +764,9 @@ class OwnerActivityIndex:
                 f"WHERE excluded.facts_revision > {self._table}.facts_revision",
                 params,
             )
+            if self._use_gateway_db and digest is not None and updated.rowcount == 1:
+                conn.execute("INSERT OR REPLACE INTO gw_owner_quiet VALUES (?,?,?,?,?)",
+                             (*rows[0][:3], revision, digest))
 
     def note_activity(self, owner, at):
         key = owner_key(owner)
@@ -881,6 +912,8 @@ class OwnerActivityIndex:
         with self._write() as conn:
             conn.execute(f"DELETE FROM {self._table} WHERE provider=? AND owner_kind=? AND owner_id=?", key)
             conn.execute(f"DELETE FROM {self._rev_table} WHERE provider=? AND owner_kind=? AND owner_id=?", key)
+            if self._use_gateway_db:
+                conn.execute("DELETE FROM gw_owner_quiet WHERE provider=? AND owner_kind=? AND owner_id=?", key)
 
 
 # LLM: 这份索引只是“什么时候去看谁”的提示，旧版自己也会重建；旧目标坏了、合不拢，不能挡住整个回退。

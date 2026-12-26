@@ -313,20 +313,21 @@ def _process_records_capacity() -> int:
 
 # LLM: 进程记录目录投影缓存: 缓存"读到的记录/错误 +
 #   目录身份 + 最近一次全量读取时刻",不含任何"无事"结论——调用方每次重新决定要不要通知。
-#   命中只凭目录身份 (dev, ino, mtime_ns): 记录的新建/改写/删除全走 root 内 rename/unlink,
+#   命中只凭目录身份 (dev, ino, size, mtime_ns, ctime_ns): 记录的新建/改写/删除全走 root 内 rename/unlink,
 #   同一粗时间片可能看不到变化，故加 2 秒保护窗口和 60 秒全量兜底；稳态 flock 不改 mtime。
 #   每个 owner 只有一个记录根，条目按根 LRU，上限跟随本进程 owner 池常驻容量(owner_agent_pool_max_agents)：
 #   配置内常驻的 owner 互不挤掉；被逐出的根下次全读，只变慢不出错。调用方拿到的永远是 deepcopy。
 # 类用途: 保存一代目录中的记录与错误；命中仅提供内容，调用方仍实时决定完成通知。
 @dataclass(frozen=True)
 class _ProcessRecordsProjection:
-    stat_key: tuple[int, int, int]
+    stat_key: tuple[int, int, int, int, int]
     records: tuple[dict[str, object], ...]
     records_complete: bool  # 没有省略已结清正文时，才可直接回答完整历史查询。
     errors: tuple[dict[str, object], ...]
     verified_at: float
     active_records: tuple[dict[str, object], ...]
     pending_records: tuple[dict[str, object], ...]
+    activation_records: tuple[dict[str, object], ...]
 
 
 # 便宜检查下,距最近一次全量读取(事务 + glob + 逐文件读)超过这个秒数就无条件重读一次:
@@ -408,19 +409,19 @@ _LOG_RETIREMENT_DEFAULT_DAYS = 7
 
 # LLM: 仅真实目录可命中优化；链接或类型异常交回原Store事务，原锚点正规化和允许/拒绝语义不变。
 # 函数用途: 取进程记录目录的身份指纹,供便宜检查判定缓存是否仍绑定当前目录状态。
-def _process_dir_stat_key(root: Path) -> tuple[int, int, int] | None:
+def _process_dir_stat_key(root: Path) -> tuple[int, int, int, int, int] | None:
     try:
         status = root.lstat()
     except OSError:
         return None
-    return (status.st_dev, status.st_ino, status.st_mtime_ns) if stat.S_ISDIR(status.st_mode) else None
+    return cache_stat_signature(status) if stat.S_ISDIR(status.st_mode) else None
 
 
 # LLM: 每条记录都整份写好再换上去，所以任何一条变了目录时间都会变；两秒内动过的目录说不准，返回空。
 # 函数用途: 给“整个目录看过一遍”的结论取依据，目录还是这个样子就不用重读每一条。
-def settled_process_folder_stamp(root: Path) -> tuple[int, int, int] | None:
+def settled_process_folder_stamp(root: Path) -> tuple[int, int, int, int, int] | None:
     key = _process_dir_stat_key(root)
-    return key if key is not None and cache_entry_trustworthy(key[2]) else None
+    return key if key is not None and cache_entry_trustworthy(key[3]) else None
 
 
 # 函数用途: 从同一代列表中取指定会话的活动候选或一页历史，观察者仍须自行核验原记录。
@@ -477,26 +478,26 @@ def process_observation_ids(root: Path, scopes: tuple[ProcessAccessScope, ...], 
     return None
 
 
-# LLM: 便宜命中(一期候选③): 只做一次 stat。条件与设计逐字对应:
-#   ① 目录身份与缓存一致;② mtime 已离开 2 秒粗粒度保护窗口(cache_freshness 唯一实现);
-#   ③ 距最近一次全量读取不足 60 秒。命中不刷新 verified_at;未命中返回 None(调用方走原路径)。
-# 函数用途: 判断缓存记录投影能否仅凭目录身份复用;命中时原子提级 LRU。
-def _lookup_process_records_projection(root: Path) -> _ProcessRecordsProjection | None:
-    stat_key = _process_dir_stat_key(root)
+# 函数用途: 只认整轮核验过且原子换名后未再变化的目录，活跃项仍要读原件。
+def _current_process_folder(root: Path) -> _ProcessRecordsProjection | None:
+    stat_key = settled_process_folder_stamp(root)
     if stat_key is None:
         return None
     key = str(root)
-    now = time.time()
     with _PROCESS_RECORDS_PROJECTION_LOCK:
         entry = _PROCESS_RECORDS_PROJECTION_CACHE.get(key)
         if entry is None or entry.stat_key != stat_key:
             return None
-        if not cache_entry_trustworthy(stat_key[2]):
-            return None
-        if not 0 <= now - entry.verified_at < _PROCESS_RECORDS_PROJECTION_FULL_READ_INTERVAL_SECONDS:
-            return None
         _PROCESS_RECORDS_PROJECTION_CACHE.move_to_end(key)
         return entry
+
+
+# 函数用途: 通知和清单直接使用正文，仍按原核验周期重读。
+def _lookup_process_records_projection(root: Path) -> _ProcessRecordsProjection | None:
+    entry = _current_process_folder(root)
+    if entry is not None and 0 <= time.time() - entry.verified_at < _PROCESS_RECORDS_PROJECTION_FULL_READ_INTERVAL_SECONDS:
+        return entry
+    return None
 
 
 # LLM: 全量读取完成后写缓存: 只有"读取前"与"读取后"目录身份一致(读期间没有写者/恢复落盘)
@@ -510,7 +511,7 @@ def _lookup_process_records_projection(root: Path) -> _ProcessRecordsProjection 
 # 函数用途: 把一次完整目录读取的结果绑定到目录身份写入有界缓存(信任判断由调用方读取前冻结)。
 def _store_process_records_projection(
     root: Path,
-    before: tuple[int, int, int] | None,
+    before: tuple[int, int, int, int, int] | None,
     records: list[dict[str, object]],
     errors: list[dict[str, object]],
     *, take_ownership: bool = False, verified_at: float | None = None, omitted_settled: bool = False,
@@ -524,6 +525,7 @@ def _store_process_records_projection(
         stat_key=after, records=stored, records_complete=not omitted_settled and len(stored) == len(records),
         active_records=tuple(r for r in stored if r["status"] not in PROCESS_TERMINAL_STATUSES),
         pending_records=tuple(r for r in stored if _completion_pending(r)),
+        activation_records=tuple(r for r in stored if r.get("activation_scope")),
         errors=tuple(errors) if take_ownership else tuple(deepcopy(error) for error in errors),
         verified_at=time.time() if verified_at is None else verified_at,
     )
@@ -803,7 +805,7 @@ class ProcessSessionTransaction:
     # 函数用途: 在原目录锁内用已核验的列表定位本激活可能欠清理的记录，逐个重读后再交给调用者。
     def activation_records(self, scope: dict) -> list[dict[str, object]]:
         self._require_active()
-        hit = _lookup_process_records_projection(self.root)
+        hit = _current_process_folder(self.root)
         if hit is None or hit.errors:
             before = settled_process_folder_stamp(self.root)
             # 目录变化时核对逐文件指纹。待通知读口的免核 inode 不能证明插件已退出。
@@ -818,7 +820,7 @@ class ProcessSessionTransaction:
                     self.root, before, records, errors, omitted_settled=listing.listed_omitted_settled,
                 )
         else:
-            records = hit.records
+            records = hit.activation_records
         result = []
         for record in records:
             if record.get("activation_scope") != scope:
@@ -2120,7 +2122,7 @@ class ProcessSessionStore:
         # MC4-1201: 在读取这一刻冻结"本次读取是否可信"——读取前目录 mtime 已离开 2 秒窗口才允许
         #   把结果写进缓存;发布处只认这个事实,不用发布时的目录年龄(跨窗口延迟发布时旧结果不得
         #   变成可信缓存)。
-        read_trusted = before is not None and cache_entry_trustworthy(before[2])
+        read_trusted = before is not None and cache_entry_trustworthy(before[3])
         try:
             if not self.root.exists():
                 return [], []
@@ -2143,7 +2145,7 @@ class ProcessSessionStore:
                     return candidates, []
                 _raise_if_process_redo_pending(self.root)
                 before = _process_dir_stat_key(self.root)
-                read_trusted = before is not None and cache_entry_trustworthy(before[2])
+                read_trusted = before is not None and cache_entry_trustworthy(before[3])
             remaining = max_ms - (time.monotonic() - started) * 1000
             if remaining <= 0:
                 raise ProcessSessionScanIncomplete("deadline")

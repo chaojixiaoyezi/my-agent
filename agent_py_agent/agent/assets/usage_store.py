@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+from ..common.cache_freshness import cache_stat_signature
 from ..common.home_paths import owner_run_storage_key
 from .usage_fingerprints import SHELL_TOOL_NAMES, classify_shell_call, command_mix_bucket
 
@@ -233,25 +234,47 @@ def _sealed_before(name: str, floor: float) -> bool:
     return last + 2 * 86400.0 < floor
 
 
-# LLM: 一轮的工具行只写进它自己的运行目录（目录名由编号算出，见 owner_run_storage_key），或者写进本户的总索引和封存段。
-#   所以按编号直接去取，不翻全部历史目录：翻一遍的开销随运行总数增长，一户几万个目录时一次要几十万次文件调用。
-#   日期目录取轮次起止日，前后各宽一天：开工前后跨零点、改时区都落在里面。
-# 函数用途: 列出一批轮次的工具行可能在的索引文件，总索引在前。
-def _round_index_paths(owner_home: Path, rounds) -> tuple[Path, ...]:
+# 函数用途: 在计算整批时间下限前逐行转换，不能让坏时间混入比较或日期运算。
+def _round_days(rounds, errors):
+    days = {}
+    for item in rounds:
+        run_id = item["run_id"]
+        field = "started_at"
+        try:
+            start = item[field]
+            first = date.fromtimestamp(start) - timedelta(days=1)
+            field = "ended_at"
+            # 单独查调用的读者允许只给起始时刻，待办表始终同时提供两个值。
+            end = item.get(field, start)
+            last = date.fromtimestamp(end) + timedelta(days=1)
+            if end < start:
+                raise ValueError("轮次结束时间早于开始时间")
+        except (OSError, ValueError, OverflowError, TypeError) as exc:
+            errors[run_id] = {"reason": f"invalid_{field}", "error_type": type(exc).__name__}
+            continue
+        days[run_id] = first, last
+    return days
+
+
+# 函数用途: 一批只读一次公共来源，优先取实际绑定的工作区，未定位的再按轮次日期找。
+def _round_index_paths(owner_home: Path, days, bound) -> tuple[Path, ...]:
     from ..common.tool_output_paths import (
         check_tool_output_index_deadline,
+        task_tool_output_index,
         tool_output_index_paths_for_lookup,
-        tool_output_root,
     )
 
     check_tool_output_index_deadline()
     runs, own = owner_home / "runs", []
-    for item in rounds:
-        first = date.fromtimestamp(item["started_at"]) - timedelta(days=1)
-        last = date.fromtimestamp(item.get("ended_at") or item["started_at"]) + timedelta(days=1)
+    for run_id, (first, last) in days.items():
+        if run_id in bound:
+            own.append(bound[run_id])
+            continue
+        key = owner_run_storage_key(run_id)
         for offset in range((last - first).days + 1):
-            folder = runs / (first + timedelta(days=offset)).isoformat() / owner_run_storage_key(item["run_id"])
-            own.append(tool_output_root(folder / "work") / "index.jsonl")
+            folder = runs / (first + timedelta(days=offset)).isoformat() / key
+            if (index := task_tool_output_index(owner_home, folder)) is not None:
+                own.append(index)
     return (*tool_output_index_paths_for_lookup(owner_home, include_history=False), *dict.fromkeys(own))
 
 
@@ -357,29 +380,79 @@ def _page_rows(owner_home, path, run_ids, deadline):
 #   deadline 到期时同样不再读并记 deferred。返回 (各轮调用, unreadable, 新扫描标记, deferred)。
 # 函数用途: 为一批轮次收集各自的工具调用，大索引只读增量。
 def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False, deadline=None,
-                        margin_seconds=300.0, rewind_bytes=64 * 1024, track_bytes=1024 * 1024, timed_out=None):
+                        margin_seconds=300.0, rewind_bytes=64 * 1024, track_bytes=1024 * 1024, timed_out=None,
+                        date_errors=None):
+    from ..common.nofollow_fs import open_readonly_file_beneath
     from ..common.tool_output_paths import ToolOutputIndexLookupTimeout
+    from ..memory_archive.control_plane import bound_tool_indexes
+    from ..user_space import read_packed_run_file
 
-    wanted = frozenset(item["run_id"] for item in rounds)
+    errors = {} if date_errors is None else date_errors
+    days = _round_days(rounds, errors)
+    wanted = frozenset(days)
     found: dict[str, dict[str, dict]] = {run_id: {} for run_id in wanted}
-    unreadable: list[str] = []
+    unreadable = [f"{error['reason']}:{error['error_type']}" for error in errors.values()]
     observed: dict[str, dict] = {}
     deferred: set[str] = set()
     if not wanted:
         return {}, unreadable, observed, deferred
-    floor = min(item["started_at"] for item in rounds) - margin_seconds
+    floor = min(item["started_at"] for item in rounds if item["run_id"] in wanted) - margin_seconds
     wanted_bytes = frozenset(run_id.encode() for run_id in wanted)
     anchor = Path(owner_home).expanduser().resolve(strict=False)
     marks = marks if isinstance(marks, dict) else {}
-    for path in _round_index_paths(anchor, rounds):
+
+    # 函数用途: 散件和已归档的同名索引都按原调用身份过滤、去重和隔离超时。
+    def collect(lines):
+        for raw in lines:
+            try:
+                row = json.loads(raw)
+            # absent: 破损的索引行没有可归属的结构化调用，保留原文件并继续读取。
+            except ValueError:
+                continue
+            try:
+                if timed_out and _index_run_id(row, wanted) in timed_out:
+                    continue
+                parsed = _call_from_index_row(row, wanted)
+            # absent: 无法解析的单行不能提供工具事实，不影响其余完整行。
+            except ValueError:
+                continue
+            except ToolOutputIndexLookupTimeout:
+                # 同一轮可能有多行，前面已读到的部分也不能结算。无法证明归属则按共享失败处理。
+                if timed_out is None or not (run_id := _index_run_id(row, wanted)):
+                    raise
+                timed_out.add(run_id)
+                deferred.add(run_id)
+                continue
+            if parsed is not None:
+                run_id, call = parsed
+                found[run_id].setdefault(call["call_id"] or f"anon:{len(found[run_id])}", call)
+
+    bound = bound_tool_indexes(anchor, wanted)
+    by_path = {path: run_id for run_id, path in bound.items()}
+    for path in _round_index_paths(anchor, days, bound):
         if _sealed_before(path.name, floor):
             continue
+        run_id = by_path.get(path)
         try:
-            descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            if run_id is not None and os.name != "nt":
+                try:
+                    descriptor = open_readonly_file_beneath(anchor, path.relative_to(anchor).parts)
+                except FileNotFoundError:
+                    packed = read_packed_run_file(path)
+                    if packed is not None:
+                        collect(packed.splitlines())
+                    continue
+            else:
+                # absent: 部分平台没有禁止跟随链接的打开标志，沿用平台提供的只读标志
+                descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         except FileNotFoundError:
+            if run_id is not None:
+                deferred.add(run_id)
             continue
         except OSError as exc:
             unreadable.append(f"{path.name}:{type(exc).__name__}")
+            if run_id is not None:
+                deferred.add(run_id)
             continue
         try:
             info = os.fstat(descriptor)
@@ -399,31 +472,15 @@ def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False
                 continue
             if tracked:
                 observed[key] = _with_mark(marks.get(key) or {}, info, [seen_at, end, _anchor(descriptor, end)], keep=keep)
-            for raw in lines:
-                try:
-                    row = json.loads(raw)
-                except ValueError:
-                    continue
-                try:
-                    if timed_out and _index_run_id(row, wanted) in timed_out:
-                        continue
-                    parsed = _call_from_index_row(row, wanted)
-                except ValueError:
-                    continue
-                except ToolOutputIndexLookupTimeout:
-                    # 同一轮可能有多行，前面已读到的部分也不能结算。无法证明归属则按共享失败处理。
-                    if timed_out is None or not (run_id := _index_run_id(row, wanted)):
-                        raise
-                    timed_out.add(run_id)
-                    deferred.add(run_id)
-                    continue
-                if parsed is not None:
-                    run_id, call = parsed
-                    found[run_id].setdefault(call["call_id"] or f"anon:{len(found[run_id])}", call)
+            collect(lines)
         except OSError as exc:
             unreadable.append(f"{path.name}:{type(exc).__name__}")
+            if run_id is not None:
+                deferred.add(run_id)
         finally:
             os.close(descriptor)
+    # 缺少可核实的目录且没有任何正证据时，保留原待办，不能固化成 no_calls 或 target。
+    deferred.update(run_id for run_id in wanted - bound.keys() if not found[run_id])
     return ({run_id: sorted(calls.values(), key=lambda call: call["at"]) for run_id, calls in found.items()},
             unreadable, observed, deferred)
 
@@ -431,45 +488,61 @@ def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False
 # LLM: 只哈希常规文件且不跟随最后一级链接；超过上限、疑似凭据路径、读不到都返回空串；同一遍维护内缓存。
 # 函数用途: 生成带缓存的文件内容 sha256 计算器，供指纹抽取使用。
 def file_hasher(*, max_bytes: int = 4 * 1024 * 1024):
-    cache: dict[str, str] = {}
+    cache = {}
 
-    # LLM: 先查缓存；只打开常规文件，读满上限即放弃。
     # 函数用途: 返回单个路径的内容 sha256，失败为空串。
     def digest(path: str, *, registered=None) -> str:
-        if path in cache:
-            return cache[path]
-        value = ""
-        if path and not _SECRET_PATH.search(path):
+        if not path or _SECRET_PATH.search(path):
+            return ""
+        try:
+            info = os.stat(path, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
+                return ""
+            signature = cache_stat_signature(info)
+            if registered is not None:
+                known = registered(path, signature)
+                if known is not None:
+                    return known
+            if path in cache and cache[path][0] == signature:
+                return cache[path][1]
+            # absent: 系统可能不提供禁止跟随链接或非阻塞标志，仍在打开前后核实文件身份
+            descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
             try:
-                if registered is not None:
-                    known = registered(path, max_bytes)
-                    if known is not None:
-                        cache[path] = known
-                        return known
-                descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-                try:
-                    info = os.fstat(descriptor)
-                    if stat.S_ISREG(info.st_mode) and info.st_size <= max_bytes:
-                        hasher = hashlib.sha256()
-                        while chunk := os.read(descriptor, 1 << 20):
-                            hasher.update(chunk)
-                        value = hasher.hexdigest()
-                finally:
-                    os.close(descriptor)
-            except OSError:
-                value = ""
-        cache[path] = value
-        return value
+                if cache_stat_signature(os.fstat(descriptor)) != signature:
+                    return ""
+                hasher = hashlib.sha256()
+                while chunk := os.read(descriptor, 1 << 20):
+                    hasher.update(chunk)
+                if cache_stat_signature(os.fstat(descriptor)) != signature:
+                    return ""
+                value = hasher.hexdigest()
+                cache[path] = signature, value
+                return value
+            finally:
+                os.close(descriptor)
+        # keep: 文件已删除或不可读时保留命令路径，不沿用旧内容指纹
+        except OSError:
+            return ""
 
     return digest
 
 
 # 函数用途: 只在确有脚本内容可比时才枚举登记项，目录读失败不影响原始指纹。
-def _script_hashes(owner_home):
+def _script_hashes(owner_home, *, observed=None):
     from .script_store import ScriptStore
 
+    class ObservedScripts(ScriptStore):
+        # 函数用途: 在原锁内记录正文代次，分页预读后再交给调用者时文件可能已经变化。
+        def _script_digest(self, view, name):
+            entry = super()._script_digest(view, name)
+            if entry is not None and entry[1] is not None:
+                path = entry[1]
+                observed[path] = view, cache_stat_signature(os.lstat(path))
+            return entry
+
     try:
-        yield from ScriptStore(owner_home).iter_code_hashes()
+        store = ScriptStore if observed is None else ObservedScripts
+        yield from store(owner_home).iter_code_hashes()
     # keep: 仅登记归属不可用，保留本轮工具调用、内容指纹和此前已核验的条目
     except (OSError, ValueError, TypeError, KeyError) as exc:
         _LOGGER.warning("ASSET_USAGE_SCRIPT_REGISTRY_UNAVAILABLE error=%s", type(exc).__name__)
@@ -487,8 +560,8 @@ class _PassScripts:
     # 函数用途: 一次维护内各批共享同一个惰性迭代器，下一拍从新文件重新取证。
     def __init__(self, owner_home):
         self.owner = Path(owner_home).absolute()
-        self.seen, self.files = {}, {}
-        self.entries = _script_hashes(self.owner)
+        self.seen, self.files, self.observed = {}, {}, {}
+        self.entries = _script_hashes(self.owner, observed=self.observed)
         self._hash_file = file_hasher()
 
     # 函数用途: 查单个命令文件时才绑定本轮登记表，维护结束不循环引用整张表。
@@ -497,37 +570,67 @@ class _PassScripts:
 
     # 函数用途: 命令直接指向登记入口时，按完整路径共用同一份已核验指纹。
     def _advance(self):
-        for digest, asset_id, path, size in self.entries:
-            self.seen.setdefault(digest, asset_id)
+        for digest, asset_id, path, _size in self.entries:
+            self.seen.setdefault(digest, {})[asset_id] = path
             if path is not None:
-                self.files[path] = digest, size
+                view, signature = self.observed.pop(path)
+                self.files[path] = digest, asset_id, view, signature
             yield digest, asset_id
 
+    # 函数用途: 入口变化时撤销旧摘要的归属，用原来源重新核验这一项，保留同内容的其他登记。
+    def _current(self, path, signature=None):
+        digest, asset_id, view, previous = self.files[path]
+        current = ""
+        try:
+            if signature is None:
+                signature = cache_stat_signature(os.lstat(path))
+            if previous == signature:
+                return digest
+            with view._hash_read():
+                entry = view._script_digest(view, asset_id)
+                if entry is not None and entry[1] == path and cache_stat_signature(os.lstat(path)) == signature:
+                    current = entry[0]
+        # keep: 入口变更后无法重新读取时保留脚本和命令，撤去过期归属并记录原因
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            _LOGGER.warning("ASSET_USAGE_SCRIPT_CHANGED id=%s error=%s", asset_id, type(exc).__name__)
+        self.observed.pop(path, None)
+        self.files[path] = current, asset_id, view, signature
+        if current != digest:
+            if digest:
+                self.seen[digest].pop(asset_id)
+            if current:
+                matches = self.seen.setdefault(current, {})
+                matches[asset_id] = path
+                # 原枚举按 ID 有序，只有改写加入已有组时才可能打乱顺序。
+                if len(matches) > 1:
+                    self.seen[current] = dict(sorted(matches.items()))
+        return current
+
     # 函数用途: 路径形状只用于提前查找，只有原存储安全读出的确切入口才能省去一次打开。
-    def _registered_file(self, path, max_bytes):
+    def _registered_file(self, path, signature):
         directory = Path(path).parent
         if directory.parent.name != "scripts":
             return None
-        info = os.stat(path, follow_symlinks=False)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
-            return ""
         if path not in self.files:
             for _digest, asset_id in self._advance():
                 if asset_id >= directory.name:
                     break
-        known = self.files.get(path)
-        if known is None:
-            return None
-        digest, size = known
-        return digest if size <= max_bytes else ""
+        return self._current(path, signature) if path in self.files else None
 
-    # 函数用途: 命中即停，另一轮需要新指纹时从停下的地方继续。
+    # 函数用途: 副本按摘要命中也需复核原件，失效后继续找下一个同内容的登记。
     def lookup(self, digest):
-        if digest not in self.seen:
-            for code_hash, _asset_id in self._advance():
-                if code_hash == digest:
-                    break
-        return self.seen.get(digest, "")
+        candidates = self.seen.get(digest)
+        while candidates:
+            asset_id = next(iter(candidates))
+            path = candidates[asset_id]
+            if path is None or self._current(path) == digest:
+                return asset_id
+        for code_hash, asset_id in self._advance():
+            if code_hash == digest:
+                path = self.seen[digest][asset_id]
+                if path is None or self._current(path) == digest:
+                    return asset_id
+        return ""
 
 
 # 函数用途: 在使用账事务外完成命令分类与脚本归属，事务内再补同一快照的技能事件。
@@ -694,10 +797,10 @@ def extract_rounds(owner_home, rounds, *, now=None, allow_full_scan=False, deadl
         raise ValueError("脚本指纹属于其他用户，未开始抽取，请按本轮用户重新建立指纹表")
     with usage_connection(owner_home) as conn:
         marks = _state(conn, "index_marks", {})
-    timed_out = set()
+    timed_out, date_errors = set(), {}
     calls, unreadable, observed, deferred = collect_round_calls(
         owner_home, rounds, marks, allow_full_scan=allow_full_scan, deadline=deadline,
-        timed_out=timed_out if pending_only else None)
+        timed_out=timed_out if pending_only else None, date_errors=date_errors)
     timeouts = errors = 0
     if pending_only and any(calls.values()):
         # 工具索引读取期间另一拍可能已结算。先排除失效轮，再在落账时复核一次。
@@ -706,7 +809,7 @@ def extract_rounds(owner_home, rounds, *, now=None, allow_full_scan=False, deadl
     prepared, failed = {}, set()
     for item in rounds:
         run_id = item["run_id"]
-        if run_id in deferred or run_id in timed_out:
+        if run_id in deferred or run_id in timed_out or run_id in date_errors:
             continue
         try:
             prepared[run_id] = build_round_rows(item, calls.get(run_id, []), scripts, now=current)
@@ -726,6 +829,15 @@ def extract_rounds(owner_home, rounds, *, now=None, allow_full_scan=False, deadl
         built = []
         for item in rounds:
             run_id = item["run_id"]
+            if run_id in date_errors:
+                # 保留原值和行号，沿用本轮查找状态保存原因，不再排队、不生成调用或技能结果。
+                if not pending_only:
+                    _insert_pending(conn, item, now=current)
+                changed = conn.execute("UPDATE usage_rounds SET coverage='error',extracted_at=? "
+                                       "WHERE run_id=? AND coverage='pending'", (current, run_id))
+                if changed.rowcount:
+                    _save_state(conn, "lookup_retry:" + run_id, date_errors[run_id])
+                continue
             if run_id in deferred and run_id not in timed_out:
                 _insert_pending(conn, item, now=current)
                 continue

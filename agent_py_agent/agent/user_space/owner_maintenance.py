@@ -94,6 +94,40 @@ _STORAGE_LANE_PASS_MAX_SECONDS = _DEFAULT_INTERVAL_SECONDS
 _REFUSAL_REASONS_MAX_COUNT = 8
 
 
+# 函数用途: 看运行库回收孤儿的三处入口是否还有候选，不读已结执行和旧事件。
+def runtime_cleanup_candidates_sql() -> str:
+    from ..runtime_db.current_obligations import open_attempt
+
+    return ("SELECT EXISTS(SELECT 1 FROM agent_attempts INDEXED BY idx_agent_attempts_open_time WHERE "
+            + open_attempt() + ") OR EXISTS(SELECT 1 FROM agent_runs INDEXED BY idx_agent_runs_created_time "
+            "WHERE status='created') OR EXISTS(SELECT 1 FROM resource_locks)")
+
+
+# 函数用途: 持久索引全空才省去这次写租约。活执行和未到期锁不能凭文件未变而跳过死亡、到期核验。
+def runtime_cleanup_idle(repo) -> bool:
+    from ..common.settled_files import settled_answer
+    from ..runtime_db.repository import RuntimeRepository
+
+    if type(repo) is not RuntimeRepository or repo._open_thread_transaction() is not None:
+        return False
+    database = os.fspath(repo.db_path)
+
+    # 函数用途: 一份只读快照同时检查三处，重启或跨进程写入后直接问持久索引。
+    def idle():
+        reader = RuntimeRepository(database, read_only=True, existing_only=True)
+        with reader._runtime_connection() as conn:
+            return not conn.execute(runtime_cleanup_candidates_sql()).fetchone()[0]
+
+    try:
+        return settled_answer(
+            f"runtime-cleanup:{int(time.time() // _DEFAULT_INTERVAL_SECONDS)}:{database}",
+            (database, database + "-wal", database + ".recovery-intent.json"), idle)
+    # keep: 旧库、恢复中或只读核验失败，由原可写入口检查和修复。
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        _logger.debug("运行清理只读预检未通过 path=%s error=%s，交原回收流程", database, exc)
+        return False
+
+
 # LLM: 只登记本owner使用<数据扩展名>.lock协议的私有目录；不递归、不包含local_users/operations或逻辑锁目录。
 # 函数用途: 列出owner维护可回收伴生锁的固定目录，不创建目录。
 def owner_lock_sidecar_dirs(home: MyAgentHomePaths) -> tuple[Path, ...]:

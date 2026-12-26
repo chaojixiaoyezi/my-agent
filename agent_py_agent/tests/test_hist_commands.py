@@ -101,14 +101,15 @@ def _measure(monkeypatch, scheduler, count):
 
 @pytest.mark.parametrize("kind", ["local", "feishu"])
 @pytest.mark.parametrize("count", [200, 2000])
-# 函数用途: 首轮确实读完所有历史，之后每轮只核对存活项，且不再逐层解析已核实的路径。
+# 函数用途: 首轮确实读完所有历史，未到期时只核对目录，且不再逐层解析已核实的路径。
 def test_only_unsettled_commands_are_opened(tmp_path, monkeypatch, kind, count):
     scheduler, authority, _ = _history(tmp_path, kind, count)
+    slice_clock(monkeypatch, process_events)
     first, _ = _measure(monkeypatch, scheduler, count)
     assert sorted(first) == sorted(["bg-live.json", *(f"bg-old-{i}.json" for i in range(count))])
     for _ in range(3):
         reads, stats = _measure(monkeypatch, scheduler, count)
-        assert reads == ["bg-live.json"]
+        assert reads == []
         if os.name == "posix":
             assert len(stats) <= 5, (count, len(stats), stats)
     assert not scheduler.store.wakes.pending()
@@ -127,13 +128,14 @@ def _publish(root, record):
 # 函数用途: 失败的读取在原目录重试，晚退出和新增命令由另一进程写入，重启后仍只投递一次。
 def test_finished_new_and_unreadable_commands(tmp_path, monkeypatch, kind, count):
     scheduler, authority, live = _history(tmp_path, kind, count)
+    slice_clock(monkeypatch, process_events)
     finished = dict(live, status="exited", exit_code=0, finished_at=time.time())
     damaged = authority.record_path("bg-damaged")
     damaged.write_text("{", encoding="utf-8")
     _age_path(authority.root)
     _sweep(scheduler, count)
     reads, _ = _measure(monkeypatch, scheduler, count)
-    assert sorted(reads) == ["bg-damaged.json", "bg-live.json"]
+    assert reads == ["bg-damaged.json"]
     stamp = authority.root.stat().st_mtime_ns
     damaged.write_text(json.dumps(dict(finished, session_id="bg-damaged")), encoding="utf-8")
     assert authority.root.stat().st_mtime_ns == stamp

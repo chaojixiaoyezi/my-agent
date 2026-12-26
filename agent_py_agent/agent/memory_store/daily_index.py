@@ -9,16 +9,20 @@ from __future__ import annotations
 # 模块用途: Daily 经历检索投影的写入、读取可见性核对与有界对账。
 
 import hashlib
-import heapq
 import json
 import logging
 import os
 import sqlite3
 import stat
+import time
 from collections.abc import Iterable
 from datetime import date
 from pathlib import Path
 
+from ..common.bounded_walk import directory_page
+from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
+from ..common.cleanup_calendar import DAY_SECONDS
+from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_ENTRIES
 from ..local_storage.records import LocalRecordInput
 from .daily import (
     DailyMemoryEvent,
@@ -36,7 +40,7 @@ DAILY_VISIBILITY_MAX_BYTES = 16 * 1024 * 1024
 DAILY_INDEX_PRUNE_SLICE_ROWS = 64
 # 维护节拍每轮最多补建的 Daily 日期分片数，超出部分下一轮从日期游标续补。
 DAILY_INDEX_BACKFILL_SLICE_FILES = 4
-# 核对一天的投影时每页读出的行数，每页开一次库。
+# 核对一天的投影时每页读出的行数，同一维护片共用一次连接。
 # measured: 12-22 本机一个账号一天最多 5,416 条，512 行一页是 11 次开库，原来一条开一次。
 DAILY_INDEX_DAY_PAGE_ROWS = 512
 # 引用只保留这些身份字段，不把引用里可能带的原话片段复制进索引元数据。
@@ -127,7 +131,7 @@ def _shard_events(daily_dir: Path, day: str, *, max_bytes: int) -> tuple[dict[st
         if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
             return None, 0
         return {event.event_id: event for event in _load_daily_unlocked(path)}, int(info.st_size)
-    except (OSError, ValueError, DailyMemoryStoreCorruptError):
+    except (OSError, TypeError, ValueError, OverflowError, RecursionError, DailyMemoryStoreCorruptError):
         return None, 0
 
 
@@ -162,31 +166,50 @@ def visible_daily_hits(daily_dir: str | Path | None, hits: list) -> list:
     return kept
 
 
-# 函数用途: 按名字列出 Daily 目录里日期大于游标的前 limit 个标准分片日期，只保留 limit 个名字在内存里。
-def _next_shard_days(daily_dir: Path, after: str, limit: int) -> list[str]:
-    if daily_dir.is_symlink() or not daily_dir.is_dir():
-        return []
-    days = []
-    with os.scandir(daily_dir) as entries:
-        for entry in entries:
-            name = entry.name
-            if name.endswith(_SHARD_SUFFIX) and (day := _shard_day(name[:-len(_SHARD_SUFFIX)])) and day > after:
-                days.append(day)
-                if len(days) > limit * 8:
-                    days = heapq.nsmallest(limit, days)
-    return heapq.nsmallest(limit, days)
+# 函数用途: 日记按整片原子替换。刚变化的目录不能证明一次核对覆盖了所有提交。
+def _daily_generation(root):
+    try:
+        info = root.lstat()
+    except FileNotFoundError:
+        return ["absent"]
+    if not stat.S_ISDIR(info.st_mode) or not cache_entry_trustworthy(max(info.st_mtime_ns, info.st_ctime_ns)):
+        return None
+    return list(cache_stat_signature(info))
 
 
-# LLM: 维护游标只在进程内（重启后从头再扫一遍也有界）；投影写删都沿 LocalStore 原入口（delete_record 一并清 FTS、
-#   记录和外置正文），不另建账本。
+# 函数用途: 校验同库保存的核对进度，只重建损坏的续点，不据此处理任何原件。
+def _daily_progress(raw, root):
+    if raw is None:
+        return None
+    try:
+        body, digest = json.loads(raw)
+        if hashlib.sha256(body.encode()).hexdigest() != digest:
+            raise ValueError("续点校验不符")
+        state = json.loads(body)
+        if state["root"] != os.fspath(root.absolute()):
+            return None
+        cursor = state["backfill"]
+        if (type(state["epoch"]) is not int or type(state["started"]) not in (int, float)
+                or state["stamp"] is not None and not isinstance(state["stamp"], list)
+                or state["prune"] is not None and not isinstance(state["prune"], str)
+                or cursor is not None and (
+                    not isinstance(cursor["page"], dict) or type(cursor["last"]) is not bool
+                    or not isinstance(cursor["after"], str) or not isinstance(cursor["days"], list)
+                    or not all(_shard_day(day) for day in cursor["days"]))):
+            raise ValueError("日记续点的日期或页位置无效")
+        return state
+    # keep: 派生进度损坏从第一页恢复，原始日记与已提交的投影都保留。
+    except (TypeError, ValueError, KeyError, AttributeError, RecursionError) as exc:
+        _LOGGER.warning("DAILY_INDEX_PROGRESS_INVALID path=%s error=%s，重新核对日记", root, exc)
+        return None
+
+
 # 类用途: 绑定 owner 的本地检索库与 Daily 目录，负责 daily_event 投影的写入与有界对账。
 class DailyEventIndex:
     # 函数用途: 绑定唯一本地检索库和 Daily 权威目录；不读文件、不建目录。
     def __init__(self, local_store: object, daily_dir: str | Path) -> None:
         self.local_store = local_store
         self.daily_dir = Path(daily_dir)
-        self._prune_after = ""
-        self._backfill_after = ""
 
     # LLM: 调用方保证 Curator 事务已提交且锁已释放；正文与元数据都没变时跳过写入（不让事件日志空转）。
     #   单条写失败只计数、不中断其余条目，也不回滚已提交的 Daily 事实；执行未结等其它异常照常上抛。
@@ -219,16 +242,36 @@ class DailyEventIndex:
     ) -> dict[str, object]:
         report: dict[str, object] = {"checked": 0, "deleted": 0, "refreshed": 0, "unreadable": 0,
                                      "backfilled": 0, "shards": 0}
-        self._prune_page(max(1, int(max_rows)), report)
-        self._backfill(max(1, int(max_shards)), report)
-        # 两段游标各自转圈，分别报告本轮是否走完了自己那一圈。
-        report["prune_complete"] = not self._prune_after
-        report["backfill_complete"] = not self._backfill_after
+        with self.local_store.connection_batch():
+            raw, epoch = self.local_store.daily_index_progress()
+            progress = _daily_progress(raw, self.daily_dir)
+            stamp, now = _daily_generation(self.daily_dir), time.time()
+            if progress is not None and progress["prune"] is None and progress["backfill"] is None:
+                if (stamp is not None and progress["stamp"] == stamp and progress["epoch"] == epoch
+                        and 0 <= now - progress["started"] < DAY_SECONDS):
+                    return dict(report, prune_complete=True, backfill_complete=True)
+                progress = None
+            if progress is None:
+                progress = {"root": os.fspath(self.daily_dir.absolute()), "stamp": stamp, "epoch": epoch,
+                            "started": now, "prune": "", "backfill": {"page": {}, "days": [], "last": False, "after": ""}}
+            initial_prune = progress["prune"] == ""
+            if progress["prune"] is not None:
+                progress["prune"] = self._prune_page(progress["prune"], max(1, int(max_rows)), report)
+            if progress["backfill"] is not None:
+                progress["backfill"] = self._backfill(progress["backfill"], max(1, int(max_shards)), report)
+            report["prune_complete"] = progress["prune"] is None
+            report["backfill_complete"] = progress["backfill"] is None
+            # 只扣本轮自己提交的写入。并发变化留给下一轮，不能把进行中的长扫描打回首页。
+            progress["epoch"] += report["deleted"] + report["refreshed"] + report["backfilled"]
+            if initial_prune and not report["checked"] and report["backfilled"] and not report["backfill_complete"]:
+                progress["prune"] = ""
+            body = json.dumps(progress)
+            self.local_store.save_daily_index_progress(raw, json.dumps([body, hashlib.sha256(body.encode()).hexdigest()]))
         return report
 
     # 函数用途: 核对一页 daily_event 投影行，删孤儿、刷新已变化的行。
-    def _prune_page(self, limit: int, report: dict[str, object]) -> None:
-        rows = self.local_store.record_page(DAILY_EVENT_SOURCE_TYPE, after_source_id=self._prune_after, limit=limit)
+    def _prune_page(self, after, limit: int, report: dict[str, object]):
+        rows = self.local_store.record_page(DAILY_EVENT_SOURCE_TYPE, after_source_id=after, limit=limit)
         report["checked"] = len(rows)
         shards: dict[str, dict[str, DailyMemoryEvent] | None] = {}
         for row in rows:
@@ -236,8 +279,8 @@ class DailyEventIndex:
             day, event_id = _projection_identity(metadata)
             if not day or not event_id:
                 # 元数据坏到无法对应任何 Daily 事件的投影行只是坏派生数据，直接删除。
-                self.local_store.delete_record(row["id"])
-                report["deleted"] += 1
+                if self.local_store.delete_record(row["id"]):
+                    report["deleted"] += 1
                 continue
             if day not in shards:
                 shards[day] = _shard_events(self.daily_dir, day, max_bytes=DAILY_VISIBILITY_MAX_BYTES)[0]
@@ -247,43 +290,55 @@ class DailyEventIndex:
                 continue
             event = events.get(event_id) if row["source_id"] == f"{day}:{event_id}" else None
             if event is None:
-                self.local_store.delete_record(row["id"])
-                report["deleted"] += 1
+                if self.local_store.delete_record(row["id"]):
+                    report["deleted"] += 1
                 continue
             record = daily_event_record(self.local_store, event)
             if not _row_is_current(row, record):
                 self.local_store.upsert_record(record)
                 report["refreshed"] += 1
-        self._prune_after = rows[-1]["source_id"] if len(rows) >= limit else ""
+        return rows[-1]["source_id"] if len(rows) >= limit else None
 
-    # 一天可有几千条经历：整页读出来再比，不为每条重开一次库、重读一遍 WAL，也不占着连接等别人。
-    # 函数用途: 返回某一天已有的投影行，键是 source_id。
-    def _day_rows(self, day: str) -> dict[str, dict[str, object]]:
-        prefix, rows = f"{day}:", {}
-        after = prefix
-        while True:
-            page = self.local_store.record_page(DAILY_EVENT_SOURCE_TYPE, after_source_id=after, limit=DAILY_INDEX_DAY_PAGE_ROWS)
-            rows.update({row["source_id"]: row for row in page if row["source_id"].startswith(prefix)})
-            if len(page) < DAILY_INDEX_DAY_PAGE_ROWS or not page[-1]["source_id"].startswith(prefix):
-                return rows
-            after = page[-1]["source_id"]
+    # 函数用途: 一次只取当前分片中这一页事件的投影，不读取相邻日期或后续页。
+    def _day_rows(self, day, event_ids):
+        page = self.local_store.record_page(
+            DAILY_EVENT_SOURCE_TYPE, source_ids=[f"{day}:{item}" for item in event_ids], limit=DAILY_INDEX_DAY_PAGE_ROWS,
+        )
+        return {row["source_id"]: row for row in page}
 
-    # 函数用途: 按日期游标把几个 Daily 分片里缺失或不一致的投影补齐。
-    def _backfill(self, limit: int, report: dict[str, object]) -> None:
-        days = _next_shard_days(self.daily_dir, self._backfill_after, limit)
-        for day in days:
+    # 函数用途: 用原生目录续点和日内事件编号续补，坏分片不阻塞后续日期。
+    def _backfill(self, cursor, limit, report):
+        if not cursor["days"] and not cursor["last"]:
+            if self.daily_dir.is_symlink() or not self.daily_dir.is_dir():
+                return None
+            names, cursor["page"], cursor["last"] = directory_page(
+                self.daily_dir, (), cursor["page"], STORAGE_LANE_SLICE_ENTRIES, require_dir_fd=False,
+            )
+            cursor["days"] = sorted(day for name in names if name.endswith(_SHARD_SUFFIX)
+                                    and (day := _shard_day(name[:-len(_SHARD_SUFFIX)])))
+        for day in cursor["days"][:limit]:
             events = _shard_events(self.daily_dir, day, max_bytes=DAILY_VISIBILITY_MAX_BYTES)[0]
             report["shards"] += 1
             if events is None:
                 report["unreadable"] += 1
-                continue
-            current = self._day_rows(day)
-            for event in events.values():
-                record = daily_event_record(self.local_store, event)
-                if not _row_is_current(current.get(record.source_id), record):
-                    self.local_store.upsert_record(record)
-                    report["backfilled"] += 1
-        self._backfill_after = days[-1] if len(days) >= limit else ""
+            elif events:
+                keys = sorted(key for key in events if key > cursor["after"])
+                selected = keys[:DAILY_INDEX_DAY_PAGE_ROWS]
+                current = self._day_rows(day, selected)
+                pending = []
+                for key in selected:
+                    record = daily_event_record(self.local_store, events[key])
+                    if not _row_is_current(current.get(record.source_id), record):
+                        pending.append(record)
+                if pending:
+                    self.local_store.upsert_records(pending)
+                    report["backfilled"] += len(pending)
+                if len(selected) < len(keys):
+                    cursor["after"] = selected[-1]
+                    return cursor
+            cursor["days"].pop(0)
+            cursor["after"] = ""
+        return None if cursor["last"] and not cursor["days"] else cursor
 
 
 __all__ = [

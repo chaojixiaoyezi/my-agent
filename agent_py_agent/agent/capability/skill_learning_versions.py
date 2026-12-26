@@ -5,8 +5,10 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import logging
 import os
 import stat
+import sys
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass, replace
@@ -16,6 +18,8 @@ try:
     from ..common import cache_capacity
 except ImportError:  # pragma: no cover - 精简测试环境降级兜底
     cache_capacity = None
+from ..common import step_looks
+from ..common.cache_freshness import cache_entry_trustworthy
 from ..common.nofollow_fs import read_text_beneath
 from .learned_metadata_projection import (
     learned_metadata_batch,
@@ -44,6 +48,7 @@ class _LearningStateMemo:
     hidden_names: tuple[str, ...]
     base_digest: str
     default_fingerprint: str
+    revision: tuple | None = None
 
 
 _LEARNING_MEMO_LOCK = threading.RLock()
@@ -274,6 +279,78 @@ def _build_memo(
     )
 
 
+# 函数用途: 只把已无链接打开的本人目录交给系统工具，子进程换工作目录不影响网关其他线程。
+def _enable_directory_stats(fd: int) -> None:
+    from subprocess import DEVNULL
+
+    from ..common.process_spawn import spawn_run
+
+    # apfs.util 需要目录路径。子进程以已核验的目录为锚，不给改名或链接调包留下二次寻址。
+    result = spawn_run((
+        sys.executable, "-I", "-S", "-B", "-c",
+        "import os,sys\nos.fchdir(int(sys.argv[1]))\nos.execv(sys.argv[2],sys.argv[2:])",
+        str(fd), "/System/Library/Filesystems/apfs.fs/Contents/Resources/apfs.util", "-M", ".",
+    ), pass_fds=(fd,), env={}, stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL)
+    if result.returncode:
+        raise OSError(f"apfs.util -M 退出码 {result.returncode}")
+
+
+# 函数用途: 在同一目录句柄上读取 Darwin 递归写代次，内核未返回该属性时不签发凭据。
+def _recursive_generation(fd: int) -> int | None:
+    import ctypes
+    import struct
+
+    # sys/attr.h 的 ATTR_CMN_RETURNED_ATTRS、ATTR_CMNEXT_RECURSIVE_GENCOUNT 和 FSOPT_ATTR_CMN_EXTENDED。
+    attrs = struct.pack("=HHIIIII", 5, 0, 0x80000000, 0, 0, 0, 0x400)
+    data = ctypes.create_string_buffer(32)
+    if ctypes.CDLL(None).fgetattrlist(fd, attrs, data, len(data), 0x20) != 0:
+        return None
+    size, mask, count = struct.unpack("=I16xIQ", data.raw)
+    return count if size == len(data) and mask == 0x400 else None
+
+
+# 函数用途: 对本人托管的展示目录取递归变更凭据。只有可写宿主首次建视图时能登记，零值和不支持时仍逐项核验。
+def managed_tree_revision(owner: Path, directory: Path, *, register: bool) -> tuple | None:
+    # absent: 内核不能逐层禁止跟随链接时，继续使用原来的逐项核验
+    if sys.platform != "darwin" or not hasattr(os, "O_NOFOLLOW_ANY"):
+        return None
+    from ..user_space import kept_files
+
+    if (not directory.is_relative_to(owner) or directory == owner or ".." in directory.parts
+            or str(kept_files.db_path_for_root(owner, "user")) not in kept_files._USER_REPOS):
+        return None
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW_ANY)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != os.geteuid():
+                return None
+            count = _recursive_generation(fd)
+            if count == 0 and register and kept_files.is_writable_process():
+                _enable_directory_stats(fd)
+                count = _recursive_generation(fd)
+            if count and cache_entry_trustworthy(info.st_mtime_ns):
+                return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, count
+            return None
+        finally:
+            os.close(fd)
+    # absent: 目录尚未建立或刚被移走，必须回到逐项发现
+    except FileNotFoundError:
+        return None
+    # absent: 无法证明目录递归代次时记录原因，本次必须逐项核验
+    except OSError as exc:
+        logging.getLogger(__name__).warning("TREE_GENERATION_UNAVAILABLE 逐项核验目录 %s，原因 %s", directory, exc)
+        return None
+
+
+# 函数用途: 活动正文和历史版本分属两棵树，任一缺乏递归代次都不能只相信注册表。
+def _learning_revision(store: SkillLearningStore, *, register: bool) -> tuple | None:
+    owner = store.skills_root.parent
+    active = managed_tree_revision(owner, store.skills_root, register=register)
+    versions = managed_tree_revision(owner, store.versions_dir, register=register)
+    return (active, versions) if active and versions else None
+
+
 def _memo_stats_match(store: SkillLearningStore, cached: _LearningStateMemo, reg_stat: tuple) -> bool:
     if cached.registry_stat != reg_stat:
         return False
@@ -288,6 +365,15 @@ def _memo_stats_match(store: SkillLearningStore, cached: _LearningStateMemo, reg
         if _stat_signature(ver_path) != expected_ver_stat:
             return False
     return True
+
+
+# 函数用途: 宿主要求重新核实根时，即便没有离开这一步也要重查正文与版本。
+def forget_learning_step(home_paths: object) -> None:
+    # absent: 精简宿主没有学习目录时也不会留下学习状态的核验记录
+    if hasattr(home_paths, "owner_skill_learning_dir") and home_paths.owner_skill_learning_dir:
+        store = SkillLearningStore.for_home(home_paths)
+        step_looks.forget((_memo_stats_match, _memo_key(store)))
+        step_looks.forget((learning_catalog_projection, store.directory, store.skills_root))
 
 
 def invalidate_learning_state_cache(home_paths: object) -> None:
@@ -323,8 +409,19 @@ def _load_memo_or_state(
         if cached is not None:
             _LEARNING_STATE_MEMO.move_to_end(key)
 
-    if cached is not None and _memo_stats_match(store, cached, reg_stat):
-        return store, cached, "ok"
+    observed = _learning_revision(store, register=cached is None)
+    trusted = cache_entry_trustworthy(reg_stat[1] + step_looks.looked_ago_ns())
+    # 只有注册表和两棵树的代次同时相同，才可跨请求复用。其他平台只在本步复用。
+    if cached is not None and cached.registry_stat == reg_stat:
+        proof = (_memo_stats_match, key)
+        if trusted and observed is not None and observed == cached.revision:
+            return store, cached, "ok"
+        if trusted and step_looks.once(proof, lambda: None) is cached:
+            return store, cached, "ok"
+        if (not trusted or observed == cached.revision) and _memo_stats_match(store, cached, reg_stat):
+            if trusted:
+                step_looks.look_again(proof, lambda: cached)
+            return store, cached, "ok"
 
     try:
         registry = store.load_registry()
@@ -334,6 +431,10 @@ def _load_memo_or_state(
         return store, None, "unavailable"
 
     memo = _build_memo(store, reg_stat, registry, cached)
+    if (trusted and observed is not None and observed == _learning_revision(store, register=False)
+            and all(sig[0] == "ok" and stat.S_ISREG(sig[9]) for _, sig, _ in memo.active_facts.values())
+            and all(valid and sig[0] == "ok" and stat.S_ISREG(sig[9]) for sig, _, valid in memo.version_facts.values())):
+        memo = replace(memo, revision=observed)
     with _LEARNING_MEMO_LOCK:
         _LEARNING_STATE_MEMO[key] = memo
         _LEARNING_STATE_MEMO.move_to_end(key)
@@ -464,15 +565,19 @@ def _selection_digest(memo: _LearningStateMemo, recommended_limit: int, explore_
 
 # 函数用途: 一次核对供本轮目录指纹、推荐与在役文件验证共用；链接和读错的路径仍由目录现场检查。
 def learning_catalog_projection(home_paths, *, recommended_limit: int, explore_percent: int):
-    _store, memo, status = _load_memo_or_state(home_paths)
+    store, memo, status = _load_memo_or_state(home_paths)
     if memo is None:
         marker = "learning-state-unavailable" if status == "unavailable" else ""
         return marker, marker, {}
-    signatures = {}
-    for path, sig, _marker in memo.active_facts.values():
-        if sig[0] == "ok" and stat.S_ISREG(sig[9]):
-            _, mtime, ctime, size, *identity = sig
-            signatures[str(path)] = (str(path), mtime, size, ctime, *identity)
+    key = (learning_catalog_projection, store.directory, store.skills_root)
+    verified, signatures = step_looks.once(key, lambda: (None, {}))
+    if verified is not memo:
+        signatures = {}
+        for path, sig, _marker in memo.active_facts.values():
+            if sig[0] == "ok" and stat.S_ISREG(sig[9]):
+                _, mtime, ctime, size, *identity = sig
+                signatures[str(path)] = (str(path), mtime, size, ctime, *identity)
+        step_looks.look_again(key, lambda: (memo, signatures))
     return memo.default_fingerprint, _selection_digest(memo, recommended_limit, explore_percent), signatures
 
 

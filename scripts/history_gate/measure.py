@@ -2,8 +2,10 @@
 
 import json
 import shutil
+import sqlite3
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import traceback
@@ -102,6 +104,7 @@ def main():
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+    except (OSError, ValueError, TypeError, KeyError, ImportError, RuntimeError, sqlite3.Error,
+            tarfile.TarError, subprocess.SubprocessError):
         traceback.print_exc()
         raise SystemExit(2) from None

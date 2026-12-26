@@ -215,6 +215,7 @@ class _CatalogRows(tuple):
         self._display = {}
         # 只随本页保存读前的来源戳，不另存正文、任务或文件句柄。
         self.names = None
+        self.revision = None
         self.sources = {}
         self.failed = frozenset()
 
@@ -878,11 +879,22 @@ def _previous_page(root, kind, observed):
     return rows, rows.names if entry[0][1] == observed[1] else None
 
 
+# 函数用途: 绑定只覆盖监控子树，调度定义与批量锁仍随原来源戳逐次核验。
+def _catalog_revision(root, directory, observed, prior):
+    from ..capability.skill_learning_versions import managed_tree_revision
+
+    revision = managed_tree_revision(root, directory, register=not prior and prior.names is None)
+    return (observed, revision) if revision is not None else None
+
+
 # 函数用途: 按原名单顺序发布一页，损坏的高层记录仍遮蔽低层同名项，不充当完整列表。
-def _background_page(names, records, sources, errors, settled):
+def _background_page(names, records, sources, errors, settled, revision):
     rows = _CatalogRows(records[name] for name in names[:_CATALOG_PAGE_ROWS] if name in records)
     rows.names = tuple(names[:_CATALOG_PAGE_ROWS + 1]) if settled else None
     rows.sources = sources
+    # 保留读前代次。读到一半再写入只会使下一次失配，不能把新代次贴到旧行上。
+    if settled and not errors and all(source is not None for source in sources.values()):
+        rows.revision = revision
     rows.failed = frozenset(error['id'] for error in errors)
     for error in errors:
         _LOGGER.warning('ASSET_CATALOG_RECORD_INVALID kind=%s id=%s error=%s',
@@ -910,7 +922,10 @@ def _read_background_monitors(root):
     prior, names = _previous_page(root, 'monitor', observed)
     directory = root / 'data' / 'monitors' if observed[1][0] is not None else None
     settled = all(_settled_at(started, part[2:4]) for part in observed[1] if part is not None)
-    if names is not None and settled and not prior.failed:
+    revision = _catalog_revision(root, directory, observed, prior) if directory is not None else None
+    if names is not None and settled and not prior.failed and revision == prior.revision:
+        if revision is not None:
+            return prior, observed, len(names) <= _CATALOG_PAGE_ROWS
         # 没有绑定的任务只依赖已核过的目录和共享文件，不逐个试打开。
         for name in names[:_CATALOG_PAGE_ROWS]:
             old = prior.sources.get(name)
@@ -952,7 +967,7 @@ def _read_background_monitors(root):
                         sources.pop(name, None)
                         record_asset_load_error(errors, kind='monitor', asset_id=name, exc=exc)
         yield
-    rows = _background_page(names, records, sources, errors, settled)
+    rows = _background_page(names, records, sources, errors, settled, revision)
     return rows, observed, len(names) <= _CATALOG_PAGE_ROWS and not errors
 
 
@@ -981,7 +996,10 @@ def _read_background_catalog(root, kind):
         return (), observed, True
     prior, names = _previous_page(root, kind, observed)
     settled = _settled_at(started, observed[1][2:])
-    same = names is not None and settled
+    revision = _catalog_revision(root, root / view.collection, observed, prior)
+    same = names is not None and settled and revision == prior.revision
+    if same and revision is not None and not prior.failed:
+        return prior, observed, len(names) <= _CATALOG_PAGE_ROWS
     if names is None or not settled:
         # 扫 ID 从不持根锁。多留一个名字辨别是否还有后续页。
         names = []
@@ -1022,7 +1040,7 @@ def _read_background_catalog(root, kind):
         yield
     if same and not prior.failed and len(prior) <= _CATALOG_PAGE_ROWS:
         return prior, observed, len(names) <= _CATALOG_PAGE_ROWS
-    rows = _background_page(names, records, sources, errors, settled)
+    rows = _background_page(names, records, sources, errors, settled, revision)
     return rows, observed, len(names) <= _CATALOG_PAGE_ROWS and not errors
 
 
