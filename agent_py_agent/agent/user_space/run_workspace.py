@@ -327,11 +327,6 @@ def activate_run_workspace(
         paths.summaries_dir,
     ):
         ensure_private_dir(directory)
-    _write_task_yaml(paths.task_yaml, request)
-    # 状态一经发表即可被查询。先完成所有首次激活的依赖，拒写时不能留下 RUNNING。
-    _write_seed_file(paths.collab_blackboard_md, "# Blackboard\n\n")
-    _write_seed_file(paths.collab_messages_jsonl, "")
-    _write_seed_file(paths.collab_findings_jsonl, "")
     # work/ 下的运行投影走私有写（0600/0700），存量宽权限文件下次写入即收紧；内容逐字节不变。
     # 同一任务的交付合同首写冻结；重试不得因配置或日期变化改交付落点。
     with locked_json_path(paths.workspace_json):
@@ -365,13 +360,19 @@ def activate_run_workspace(
             # 同一任务原先冻结的交付位置和会话库不能从重启后的配置推断。
             write_private_json_file_atomic_unlocked(paths.workspace_json, payload)
     paths = replace(paths, delivery_contract=payload.get("delivery_contract"))
+    # 首次拒写后，默认选址仍能核对同一份身份和已冻结的合同。
+    _write_task_yaml(paths.task_yaml, request)
+    # 状态一经发表即可被查询。先完成所有首次激活的依赖，拒写时不能留下 RUNNING。
+    _write_seed_file(paths.collab_blackboard_md, "# Blackboard\n\n")
+    _write_seed_file(paths.collab_messages_jsonl, "")
+    _write_seed_file(paths.collab_findings_jsonl, "")
     # 续作时只有身份发表成功，才把留有旧条目的清单交给新运行。
     _activate_artifact_manifest(paths.artifact_manifest_json, request)
     if repeated is not None:
-        _activate_task_state(paths.state_json, request, repeated=repeated)
+        initial = _activate_task_state(paths.state_json, request, repeated=repeated)
     else:
-        _activate_task_state(paths.state_json, request)
-    if not same_activation:
+        initial = _activate_task_state(paths.state_json, request)
+    if not same_activation or (initial and not paths.timeline_jsonl.exists()):
         append_private_jsonl_records(paths.timeline_jsonl, [_timeline_payload(request)], sort_keys=True)
     return paths
 
@@ -897,8 +898,8 @@ def _same_active_projection(path, owner, state, stamp, repeated: BinaryFileSnaps
 # 函数用途: 写入运行工作区的任务状态文件。
 def _activate_task_state(
     path: Path, request: EnsureRunWorkspaceRequest, *, repeated: BinaryFileSnapshot | None = None,
-) -> None:
-    """Keep the single workspace projection aligned with its current execution."""
+) -> bool:
+    """返回本次是否从空白发表初态，供首次拒写后的续作补记激活事件。"""
 
     incoming = _task_state_payload(request)
     with locked_json_path(path):
@@ -906,12 +907,12 @@ def _activate_task_state(
             with workspace_pin_publication(path):
                 # 冻结身份已经落盘，初态可重建，不让每句话再等一次同步。
                 write_private_json_file_atomic_unlocked(path, incoming, durable=False)
-            return
+            return True
         current = _read_json_object(path)
         if not current:
             # An unreadable projection is evidence worth preserving for doctor/query
             # commands; do not silently erase it while activating a new run.
-            return
+            return False
         current_task_id = str(current.get("task_id") or "").strip()
         incoming_task_id = str(incoming.get("task_id") or "").strip()
         if current_task_id == incoming_task_id:
@@ -936,12 +937,13 @@ def _activate_task_state(
             if repeated is not None and _same_active_projection(
                 path, Path(request.owner_home), current, previous_stamp, repeated,
             ):
-                return
+                return False
             with workspace_pin_publication(path):
                 write_private_json_file_atomic_unlocked(path, current)
-            return
+            return False
         with workspace_pin_publication(path):
             write_private_json_file_atomic_unlocked(path, incoming)
+        return False
 
 
 # LLM: 产物清单 JSON 走私有写（0600/0700）；结构不变。
