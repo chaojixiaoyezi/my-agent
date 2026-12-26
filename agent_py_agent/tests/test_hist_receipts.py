@@ -318,8 +318,9 @@ def test_quiet_proofs_do_not_restart_on_cleanup_or_reboot(tmp_path, monkeypatch,
         assert closed.result["details"]["convergence"]["identity_observation_closed"] is True
         assert not (paths.root / "stop_obligations" / f"{closed.operation_id}.json").exists()
         # 停机跨过到期时刻后应立即核证一次；仍未知的原代继续留在封顶间隔。
+        waited = dict(stops._INDEXES[stops._root_key(paths)].records)
         stops._INDEXES.clear()
-        clock.now += stops._STOP_QUIET_MAX_SECONDS
+        clock.now = max(record["next_check_at"] for record in waited.values())
         urgent = _receipt(size + 1)
         _store(paths, urgent)
         assert stops.note_stop_obligation(paths, urgent.operation_id)
@@ -329,7 +330,8 @@ def test_quiet_proofs_do_not_restart_on_cleanup_or_reboot(tmp_path, monkeypatch,
         assert not (paths.root / "stop_obligations" / f"{urgent.operation_id}.json").exists()
         ops.drain_stop_obligations(agent, paths, page=page)
         index = stops._INDEXES[stops._root_key(paths)]
-        assert all(index.records[op]["next_check_at"] == clock.now + stops._STOP_QUIET_MAX_SECONDS for op in page)
+        assert all(index.records[op]["next_check_at"] == clock.now + min(stops.DAY_SECONDS, 2 * waited[op]["delay"])
+                   for op in page)
         _settle_directory(paths)
         os.utime(paths.root / "stop_obligations", (past, past))
         _pass(paths, clock.now)
@@ -361,9 +363,9 @@ def test_quiet_external_change_and_machine_boot(tmp_path, monkeypatch, capsys):
         first, second = (_waiting(paths, i) for i in (size, size + 1))
         done, visits, archived = set(), Counter(), set()
         agent = _agent(done, visits, archived)
-        for expected in (0.25, 0.5, 1, 2, 4, 8, 16, 30):
+        for expected in (0.25, 0.5, 1, 2, 4, 8, 16, 32):
             assert _drain(agent, paths) == expected
-            if expected < 30:
+            if expected < 32:
                 clock.now += expected
         visits.clear()
         stops._INDEXES.clear()
@@ -377,7 +379,7 @@ def test_quiet_external_change_and_machine_boot(tmp_path, monkeypatch, capsys):
         with calendar.open("ab") as handle:
             handle.write(b"torn")
         with _fs_calls() as replaced:
-            assert _drain(agent, paths) == 30
+            assert _drain(agent, paths) == 32
         assert not visits and not (paths.root / "stop_obligations" / target.name).exists()
         # 外进程用原文件名重新登记，旧的退避不能推迟核验，原代依然没有退出证据。
         registration = paths.root / "stop_obligations" / f"{second.operation_id}.json"
@@ -420,3 +422,35 @@ def test_quiet_external_change_and_machine_boot(tmp_path, monkeypatch, capsys):
         rows.append(dict(replaced=sum(replaced.values()), changed=sum(changed.values()),
                          reboot=sum(reboot.values()), pages=sum(pages.values())))
     _compare(capsys, "identity", rows)
+
+
+# 函数用途: 只等物证的旧停止越看越少，最多一天一次；重启沿用预约，新写入仍在两秒内叫醒。
+def test_old_stops_without_a_proof_are_looked_at_ever_more_rarely(tmp_path, monkeypatch):
+    clock = SimpleNamespace(now=_NOW, monotonic=time.monotonic)
+    clock.time = lambda: clock.now
+    monkeypatch.setattr(stops, "time", clock)
+    monkeypatch.setattr(stops, "_INDEXES", {})
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    for folder in ("control_operations", "stop_obligations"):
+        (paths.root / folder).mkdir(parents=True)
+    receipt = _waiting(paths, 1)
+    looks, end = 0, _NOW + 30 * stops.DAY_SECONDS
+    while clock.now < end:
+        page, wait = stops.due_stop_obligations(paths)
+        if not page:
+            clock.now += wait
+            continue
+        looks += 1
+        stops.defer_stop_obligation(paths, receipt.operation_id, quiet_until=math.inf)
+        if looks == 25:
+            stops.checkpoint_quiet_obligations(paths)
+            stops._INDEXES.clear()
+    assert looks < 60, "三十天里每 30 秒看一次是 86,400 次"
+    record = stops._INDEXES[stops._root_key(paths)].records[receipt.operation_id]
+    assert record["next_check_at"] - record["last_check_at"] == stops.DAY_SECONDS
+
+    stops.mark_stop_obligation_state(paths, receipt.operation_id, 0.0, manifest=receipt.stop_manifest)
+    root = receipt.stop_manifest["acted"]["roots"][0]
+    stops._note_stop_facts_changed(stops._root_key(paths), root)
+    page, wait = stops.due_stop_obligations(paths)
+    assert page == [receipt.operation_id] or wait <= stops._STOP_CHECK_MAX_SECONDS
