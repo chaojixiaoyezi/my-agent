@@ -39,8 +39,8 @@ def test_indexed_row_isolation_advances_original_position(tmp_path):
     assert [row.candidate_id for row in second[0]] == [healthy.candidate_id]
     assert second[3] and not second.partial
     before = service.path.read_bytes(), bad_path.read_bytes()
-    with pytest.raises((ValueError, OSError)):
-        service.compact_terminal_candidates()
+    # 没有可归档的状态就不读正文，坏的待审行不影响归档，也不被改动。
+    assert service.compact_terminal_candidates() == 0
     assert (service.path.read_bytes(), bad_path.read_bytes()) == before
 
 
@@ -99,7 +99,8 @@ def test_public_autonomous_promotion_survives_bad_sibling_with_finite_quota(tmp_
     original = bad_path.read_bytes()
     result = curator.run_if_due(now=datetime(2026, 11, 16, 12, tzinfo=timezone.utc))
     assert result.status == 'succeeded' and result.formal_commits == 1
-    assert any('CURATOR_CANDIDATE_ARCHIVE_FAILED' in item for item in result.warnings)
+    # 坏行照样如实报出；它没有到期要归档，归档一步不再为它整轮失败。
+    assert not any('CURATOR_CANDIDATE_ARCHIVE_FAILED' in item for item in result.warnings)
     assert any('CURATOR_CANDIDATE_READ_PARTIAL' in item for item in result.warnings)
     assert promotion.candidates.get(healthy.candidate_id).status == 'promoted'
     assert [row.content for row in promotion.long_term.all()] == [healthy.content]

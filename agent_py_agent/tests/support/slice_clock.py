@@ -19,8 +19,11 @@ def module_clock(monkeypatch, *modules, **functions):
 
 
 def slice_clock(monkeypatch, *modules):
-    """产品里“一片最多跑多少毫秒”改按 clock.now 计：机器再慢，一片也不会自己到期；要试到期的用例自己推进 clock.now。"""
-    clock = module_clock(monkeypatch, *modules, now=time.monotonic(),
+    """产品里“一片最多跑多少毫秒”改按 clock.now 计：机器再慢，一片也不会自己到期；要试到期的用例自己推进 clock.now。
+
+    从整秒起步：带小数的起点加 300 再减回来可能是 299.99…，“刚好到期”的用例会随开机时长偶发不过。
+    """
+    clock = module_clock(monkeypatch, *modules, now=float(int(time.monotonic())),
                          monotonic=lambda: clock.now, monotonic_ns=lambda: int(clock.now * 1e9))
     return clock
 
