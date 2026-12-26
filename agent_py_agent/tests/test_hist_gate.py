@@ -37,6 +37,7 @@ def test_native_history_gate(tmp_path):
         pytest.skip("原生计数支持 macOS 和 Linux")
     from scripts.history_gate.compare import write_comparison
     from scripts.history_gate.counter import CounterFile, compile_counter
+    from scripts.history_gate.seed import check_log
 
     library = compile_counter(tmp_path)
     profiles = []
@@ -57,6 +58,13 @@ def test_native_history_gate(tmp_path):
         profiles.append(rows)
         calls = sum(n for thread, place, n in rows if thread == "hist-io" and place.endswith(":scan_finished"))
         assert calls >= size + 1
+        log = folder / "gateway.log"
+        stopped = '[gateway-owner-maintenance] {"failed": 0}\n[gateway-run] status=stopped drain_complete=true\n'
+        log.write_text(stopped, encoding="utf-8")
+        check_log(log)
+        log.write_text('[gateway-owner-maintenance] {"failed": 1}\n' + stopped, encoding="utf-8")
+        with pytest.raises(RuntimeError, match='"failed": 1'):
+            check_log(log)
     small, large = profiles
     fixed = [[row for row in rows if row[1].endswith(":read_current")] for rows in profiles]
     assert fixed[0] and sum(row[2] for row in fixed[0]) > 0
