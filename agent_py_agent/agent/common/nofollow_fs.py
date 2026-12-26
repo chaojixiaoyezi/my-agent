@@ -1116,18 +1116,22 @@ def _open_private_lock_portable(root: str | Path, parts: tuple[str, ...], *, exc
 
 # LLM: Managed cleanup unlinks regular leaves only and never follows an attacker-controlled link.
 # 函数用途: 从受信根安全删除一个普通状态文件；文件不存在时视为已经清理。
-def unlink_file_beneath(root: str | Path, relative_parts: tuple[str, ...], *, durable: bool = True) -> None:
+def unlink_file_beneath(root: str | Path, relative_parts: tuple[str, ...], *, durable: bool = True) -> bool:
+    """只有本次确实移除了目录项才返回真。"""
     _validate_relative_parts(relative_parts)
     if not _supports_dir_fd():
         target = _portable_path(root, relative_parts, create=False)
         if target.is_symlink() or (target.exists() and not target.is_file()):
             raise NoFollowPathError("managed file is not regular")
-        target.unlink(missing_ok=True)
-        return
+        try:
+            target.unlink()
+        except FileNotFoundError:  # absent: 目标已不存在，不能重复计入本轮清理数量
+            return False
+        return True
     try:
         parent_fd = open_directory_beneath(root, relative_parts[:-1])
-    except FileNotFoundError:
-        return
+    except FileNotFoundError:  # absent: 父目录已经不存在，本次没有移除文件
+        return False
     try:
         try:
             metadata = os.stat(
@@ -1135,13 +1139,14 @@ def unlink_file_beneath(root: str | Path, relative_parts: tuple[str, ...], *, du
                 dir_fd=parent_fd,
                 follow_symlinks=False,
             )
-        except FileNotFoundError:
-            return
+        except FileNotFoundError:  # absent: 叶子已不存在，本次没有移除文件
+            return False
         if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
             raise NoFollowPathError("managed file is not regular")
         os.unlink(relative_parts[-1], dir_fd=parent_fd)
         if durable:
             os.fsync(parent_fd)
+        return True
     finally:
         os.close(parent_fd)
 

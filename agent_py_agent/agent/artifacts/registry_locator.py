@@ -146,7 +146,7 @@ def _pending_item(raw):
     return item
 
 
-def settle_pending_for_handoff(owner, check):
+def settle_pending_for_handoff(owner, check, counts):
     """停服交接才按固定目录层级检查遗留待办。1208 会逐个解码，不能交给它空文件。"""
     parent = ('data', 'artifacts', 'locator_pending')
     for shard in list_names_beneath(owner, parent):
@@ -159,7 +159,8 @@ def settle_pending_for_handoff(owner, check):
                     check()
                     raw = read_bytes_beneath(owner, parts, max_bytes=16385)
                     if raw == b'':
-                        unlink_file_beneath(owner, parts)
+                        if unlink_file_beneath(owner, parts):
+                            counts["empty_pointers"] += 1
                         continue
                 if raw is not None:
                     item = _pending_item(raw)
