@@ -553,6 +553,7 @@ def redispatch_provider_supply_failures(agent: Any) -> dict[str, object]:
     else:
         tasks = _select_supervision_current_runs(
             manager,
+            # absent: 外接管理器可不提供失败类别，无法确认为供应故障的记录不能重派。
             lambda task: known_failure_type(getattr(task, "failure_type", "")) in PROVIDER_SUPPLY_FAILURE_TYPES,
             statuses=tuple(sorted(SUBAGENT_RETRYABLE_FAILURE_STATUSES)),
             errors_out=load_errors,
@@ -905,8 +906,11 @@ def orphan_supervision_idle(agent: Any, report: dict[str, object] | None = None)
     )
     from ...runner.dispatch import RunnerCandidatePolicy, runner_failure_retry_limit
 
-    failures = manager.list_current_runs_report(
-        statuses=tuple(sorted(SUBAGENT_RETRYABLE_FAILURE_STATUSES)), tolerate_pending=True)
+    if isinstance(manager, SubAgentManager):
+        failures = manager.persistence.supply_failures_report()
+    else:
+        failures = manager.list_current_runs_report(
+            statuses=tuple(sorted(SUBAGENT_RETRYABLE_FAILURE_STATUSES)), tolerate_pending=True)
     if not failures.complete or failures.pending_ids or failures.load_errors:
         return False
     if not failures.runs:

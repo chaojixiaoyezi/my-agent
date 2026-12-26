@@ -3,6 +3,7 @@ from __future__ import annotations
 """Conversation-parent authority for starting or recovering subagent runs."""
 
 from dataclasses import asdict, dataclass
+from functools import partial
 from typing import Any
 
 from ....conversation.models import (
@@ -83,10 +84,9 @@ def conversation_lifecycle_decisions(
         if not callable(report):
             _hold_scopes(decisions, scopes, "conversation_store_unavailable")
             continue
+        # absent: 外接会话存储可能只实现原有的整线程读取接口。
         selected = getattr(store.tasks, "selected_links_report", None)
         if callable(selected):
-            from functools import partial
-
             keys = dict.fromkeys(key for scope in scopes for key in (scope.parent_task_id, scope.run_id))
             snapshot = _load_thread_snapshot(partial(selected, task_ids=keys), thread_id)
         else:
