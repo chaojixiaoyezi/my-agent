@@ -57,7 +57,8 @@ def test_workspace_publication_failure(tmp_path, monkeypatch, owner):
     fresh = workspace.activate_run_workspace(root.with_name("next"), request)
     assert syncs == [fresh.workspace_json.stat().st_ino, fresh.state_json.stat().st_ino] + (
         [] if os.name == "nt" else [fresh.work_dir.stat().st_ino])
-    assert all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in (fresh.workspace_json, fresh.state_json))
+    if os.name != "nt":
+        assert all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in (fresh.workspace_json, fresh.state_json))
 
 
 @pytest.mark.parametrize("channel", ["tui", "feishu"])
@@ -68,6 +69,8 @@ def test_question(tmp_path, monkeypatch, channel):
     with ask.kept_files.writable_process_scope(True), ThreadPoolExecutor(max_workers=4) as pool:
         ask.kept_files.enable_gateway_on_startup(paths.root)
         ask.ensure_gateway_folders(paths)
+        monkeypatch.setattr(ask.http, "post_json", ask._Model(None))
+        ask._question(agent, paths, channel, pool, "准备就绪")
         monkeypatch.setattr(ask.http, "post_json", ask._Append(["首行"]))
         ask._question(agent, paths, channel, pool, "在工作区 fixture.txt 追加首行")
         home = agent.home_paths.root / "owners" / ("local/main" if channel == "tui" else
@@ -76,8 +79,12 @@ def test_question(tmp_path, monkeypatch, channel):
         ask._observe_commits(monkeypatch, commits)
         calls = ask._sync_count(monkeypatch)
         results = []
-        for i, (start, stop) in enumerate(((0, 45_000), (45_000, 450_000)), 1):
-            _history(home, start, stop)
+        # 每档都覆盖大事务触发检查点后的首次写和接下来的常规写。
+        for i in range(1, 5):
+            if i == 1:
+                _history(home, 0, 45_000)
+            if i == 3:
+                _history(home, 45_000, 450_000)
             model = ask._Append([f"第{i}行"], offset=i)
             monkeypatch.setattr(ask.http, "post_json", model)
             commits.clear()
@@ -92,5 +99,16 @@ def test_question(tmp_path, monkeypatch, channel):
             assert Path(record.path).read_text().endswith(f"第{i}行\n")
             assert locator.lookup(home, record.artifact_id) == (str(root.relative_to(home)), record.run_id, record.task_id)
         print(channel, results)
-        assert results == [(8, 5 if os.name != "nt" else 4)] * 2
+        person = ask.request_worker._resolve_request_agent(agent, terminal)
+        with locator.connection(home) as db:
+            db.execute("DELETE FROM refs WHERE artifact_id=?", (record.artifact_id,))
+        assert locator.lookup(home, record.artifact_id) is None
+        for _ in range(2):
+            page = locator.discover_main(home, person.conversation_store, person.home_paths.owner_id,
+                                         person.subagents.runtime_db)
+            assert page["examined"] <= 4
+            if page["coverage"] != "partial":
+                break
+        assert locator.lookup(home, record.artifact_id) == (str(root.relative_to(home)), record.run_id, record.task_id), page
+        assert results == [(8, 5 if os.name != "nt" else 4)] * 4
         retire_parked_runtime_connections(home.joinpath(*locator._PARTS))
