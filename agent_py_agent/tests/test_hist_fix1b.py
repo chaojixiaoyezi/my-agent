@@ -1,11 +1,13 @@
 """第二段回归。用相同待办核验两种用户和十倍历史的工作量。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
 import time
 from datetime import datetime
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -155,3 +157,49 @@ def test_curator_read_only(tmp_path, channel):
     code = "TOOL_INDEX_LOCATION_INCOMPLETE"
     assert states == [(0, False, False, code, [code], 0, [code])] * 2
     assert costs[1] <= costs[0] + 4
+
+
+# 函数用途: 只运行普通副本，旧登记换代后只复核改动项，失去原件证据时留待下一拍核实。
+@pytest.mark.parametrize("provider", ["local", "feishu"])
+def test_changed_copy(tmp_path, provider):
+    now = time.time()
+    costs, states = [], []
+    for count in (5000, 50000):
+        home = history._home(tmp_path / str(count), provider)
+        root = home.owner_home_dir
+        history._seed_usage(home, count, now)
+        directory = history._assets(root, "script", count // 25)
+        target = directory / "item00001/main.py"
+        earlier, copy = root / "old_copy.py", root / "other_copy.py"
+        earlier.write_bytes(target.read_bytes())
+        copy.write_bytes(target.read_bytes())
+        rounds = [history._pending(root, n, now, f"python3 {path}")
+                  for n, path in enumerate((earlier, copy, copy), 50001)]
+        tasks = [item["run_id"] for item in rounds]
+        scripts = usage._PassScripts(root)
+        reads = []
+        for item in rounds:
+            with _file_calls() as calls:
+                outcome = usage.extract_rounds(root, [item], now=now, allow_full_scan=True, scripts=scripts)
+            reads.append(sum(event == "open" and Path(name).suffix == ".py" for event, name in calls))
+            if len(reads) == 1:
+                first._edit_scripts((target, copy))
+            elif len(reads) == 2:
+                target.rename(target.with_suffix(".offline"))
+        costs.append(reads)
+        with usage.usage_connection(root) as db:
+            rows = db.execute("SELECT run_id,asset_id,content_sha256 FROM usage_invocations WHERE run_id IN (?,?,?) "
+                              "ORDER BY run_id", tasks).fetchall()
+            status = usage._state(db, "lookup_retry:" + tasks[2], {}).get("reason")
+            states.append(([(r[1], r[2] == hashlib.sha256(path.read_bytes()).hexdigest())
+                            for r, path in zip(rows, (earlier, copy, copy), strict=True)],
+                           outcome["deferred"] == tasks[2:], status))
+        target.with_suffix(".offline").rename(target)
+        recovered = usage.run_owner_usage_maintenance(home, now=now + 1)
+        with usage.usage_connection(root) as db:
+            asset = db.execute("SELECT asset_id FROM usage_invocations WHERE run_id=?", (tasks[2],)).fetchone()[0]
+        states[-1] += (recovered["rounds"], asset)
+    print(provider, "仅副本反查", costs, states)
+    assert states == [([("item00001", True), ("item00001", True), ("", True)], True,
+                       "script_attribution_unverified", 1, "item00001")] * 2
+    assert costs[0] == costs[1] and costs[0][1:] == [2, 0]

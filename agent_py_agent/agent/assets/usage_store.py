@@ -14,6 +14,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from itertools import islice
 from pathlib import Path
 
 from ..common.cache_freshness import cache_stat_signature
@@ -542,6 +543,14 @@ def file_hasher(*, max_bytes: int = 4 * 1024 * 1024):
     return digest
 
 
+class _RegistryObservations:
+    # 函数用途: 记录当前预读页的文件身份和未能核验的登记，不持有文件句柄。
+    def __init__(self):
+        self.files = {}
+        self.batch = 0
+        self.incomplete = False
+
+
 # 函数用途: 只在确有脚本内容可比时才枚举登记项，目录读失败不影响原始指纹。
 def _script_hashes(owner_home, *, observed=None):
     from .script_store import ScriptStore
@@ -549,17 +558,23 @@ def _script_hashes(owner_home, *, observed=None):
     class ObservedScripts(ScriptStore):
         # 函数用途: 在原锁内记录正文代次，分页预读后再交给调用者时文件可能已经变化。
         def _script_digest(self, view, name):
-            entry = super()._script_digest(view, name)
-            if entry is not None and entry[1] is not None:
-                path = entry[1]
-                observed[path] = view, cache_stat_signature(os.lstat(path))
-            return entry
+            try:
+                entry = super()._script_digest(view, name)
+                if entry is not None and entry[1] is not None:
+                    path = entry[1]
+                    observed.files[path] = view, cache_stat_signature(os.lstat(path)), observed.batch
+                return entry
+            except (OSError, ValueError, TypeError, KeyError):
+                observed.incomplete = True
+                raise
 
     try:
         store = ScriptStore if observed is None else ObservedScripts
         yield from store(owner_home).iter_code_hashes()
     # keep: 仅登记归属不可用，保留本轮工具调用、内容指纹和此前已核验的条目
     except (OSError, ValueError, TypeError, KeyError) as exc:
+        if observed is not None:
+            observed.incomplete = True
         _LOGGER.warning("ASSET_USAGE_SCRIPT_REGISTRY_UNAVAILABLE error=%s", type(exc).__name__)
 
 
@@ -571,13 +586,30 @@ def registered_script_hashes(owner_home) -> dict[str, str]:
     return mapping
 
 
+# 函数用途: 正常发布看资产写代次，外部原地改写还须有子树代次作证。
+def _script_revision(root):
+    from ..capability.skill_learning_versions import managed_tree_revision
+    from . import asset_generation_marker, asset_root_generation
+
+    return (asset_root_generation(root, "scripts"), asset_generation_marker(root),
+            managed_tree_revision(root, root / "scripts", register=False))
+
+
 class _PassScripts:
     # 函数用途: 一次维护内各批共享同一个惰性迭代器，下一拍从新文件重新取证。
     def __init__(self, owner_home):
         self.owner = Path(owner_home).absolute()
-        self.seen, self.files, self.observed = {}, {}, {}
+        self.seen, self.files, self.observed = {}, {}, _RegistryObservations()
         self.entries = _script_hashes(self.owner, observed=self.observed)
         self._hash_file = file_hasher()
+        self.revisions, self.recent = {}, {}
+        self.checked = self.unverified = False
+
+    # 函数用途: 只有新批第一次需要反查陌生摘要时才付复核开销。
+    def begin_batch(self):
+        self.observed.batch += 1
+        self.checked = not self.files
+        self.unverified = False
 
     # 函数用途: 查单个命令文件时才绑定本轮登记表，维护结束不循环引用整张表。
     def hash_file(self, path):
@@ -588,8 +620,12 @@ class _PassScripts:
         for digest, asset_id, path, _size in self.entries:
             self.seen.setdefault(digest, {})[asset_id] = path
             if path is not None:
-                view, signature = self.observed.pop(path)
+                view, signature, batch = self.observed.files.pop(path)
+                if view.owner_home not in self.revisions:
+                    self.revisions[view.owner_home] = _script_revision(view.owner_home)
                 self.files[path] = digest, asset_id, view, signature
+                if batch != self.observed.batch:
+                    digest = self._current(path)
             yield digest, asset_id
 
     # 函数用途: 入口变化时撤销旧摘要的归属，用原来源重新核验这一项，保留同内容的其他登记。
@@ -608,7 +644,9 @@ class _PassScripts:
         # keep: 入口变更后无法重新读取时保留脚本和命令，撤去过期归属并记录原因
         except (OSError, ValueError, TypeError, KeyError) as exc:
             _LOGGER.warning("ASSET_USAGE_SCRIPT_CHANGED id=%s error=%s", asset_id, type(exc).__name__)
-        self.observed.pop(path, None)
+        self.observed.files.pop(path, None)
+        if not current:
+            self.observed.incomplete = True
         self.files[path] = current, asset_id, view, signature
         if current != digest:
             if digest:
@@ -632,20 +670,59 @@ class _PassScripts:
                     break
         return self._current(path, signature) if path in self.files else None
 
-    # 函数用途: 副本按摘要命中也需复核原件，失效后继续找下一个同内容的登记。
-    def lookup(self, digest):
+    # 函数用途: 优先复核曾命中的入口和已读的一页。无法证明整段未变时不签发负结论。
+    def _recheck(self):
+        from .workspace_assets import _ASSET_LIST_CHUNK_ROWS
+
+        if self.checked or not self.files:
+            return
+        self.checked = True
+        revisions = {root: _script_revision(root) for root in self.revisions}
+        changed = {root for root, revision in revisions.items()
+                   if revision[2] is None or revision != self.revisions[root]}
+        if not changed:
+            return
+        paths = dict.fromkeys(self.recent)
+        paths.update(dict.fromkeys(islice(self.files, _ASSET_LIST_CHUNK_ROWS)))
+        for path in paths:
+            if self.files[path][2].owner_home in changed:
+                self._current(path)
+        self.unverified = len(paths) < len(self.files)
+        if not self.unverified:
+            self.revisions = revisions
+
+    # 函数用途: 副本命中也要核验原件，记录最近命中的一页以便新摘要优先反查。
+    def _known(self, digest):
+        from .workspace_assets import _ASSET_LIST_CHUNK_ROWS
+
         candidates = self.seen.get(digest)
         while candidates:
             asset_id = next(iter(candidates))
             path = candidates[asset_id]
-            if path is None or self._current(path) == digest:
+            if path is None:
                 return asset_id
-        for code_hash, asset_id in self._advance():
-            if code_hash == digest:
-                path = self.seen[digest][asset_id]
-                if path is None or self._current(path) == digest:
-                    return asset_id
+            if self._current(path) == digest:
+                self.recent.pop(path, None)
+                self.recent[path] = asset_id
+                if len(self.recent) > _ASSET_LIST_CHUNK_ROWS:
+                    self.recent.pop(next(iter(self.recent)))
+                return asset_id
         return ""
+
+    # 函数用途: 新摘要也可能属于已经越过的登记。无法核全时用 None 区分未登记的空串。
+    def lookup(self, digest):
+        if asset_id := self._known(digest):
+            return asset_id
+        self._recheck()
+        if asset_id := self._known(digest):
+            return asset_id
+        if self.unverified or (digest in self.seen and self.observed.incomplete):
+            return None
+        for code_hash, _asset_id in self._advance():
+            if code_hash == digest:
+                if asset_id := self._known(digest):
+                    return asset_id
+        return None if self.observed.incomplete else ""
 
 
 # 函数用途: 旧版只有公共索引的用户，逐个根看第一项就能证明没有其他来源。
@@ -707,6 +784,7 @@ def _observed_invocations(conn, run_id):
 def build_round_rows(facts, calls, scripts, *, now, coverage=None) -> dict:
     invocations, usage, mix = [], {}, {"fixed_script": 0, "adhoc_inline": 0, "template": 0, "doc_read": 0}
     script_seen: dict[str, int] = {}
+    unverified = []
     first_exit, first_script_seen, shell_calls = None, False, 0
     base = (facts["run_id"], facts["job_id"], facts["rule_id"])
 
@@ -734,6 +812,9 @@ def build_round_rows(facts, calls, scripts, *, now, coverage=None) -> dict:
         for index, record in enumerate(call["records"]):
             asset_id = (scripts.lookup(record["content_sha256"])
                         if record["kind"] == "script" and record["content_sha256"] else "")
+            if asset_id is None:
+                unverified.append(record["content_sha256"])
+                asset_id = ""
             failed = call["exit_code"] not in (None, 0)
             if index == 0:
                 bucket = command_mix_bucket(record["kind"])
@@ -753,7 +834,7 @@ def build_round_rows(facts, calls, scripts, *, now, coverage=None) -> dict:
     target = facts.get("target")
     if target and target["kind"] in {"script", "workflow"} and target["asset_id"]:
         add_usage(target["kind"], target["asset_id"], "scheduled_target", failed=facts["status"] != "done")
-    coverage = coverage or ("complete" if calls else ("target" if target else "no_calls"))
+    coverage = "pending" if unverified else coverage or ("complete" if calls else ("target" if target else "no_calls"))
     round_row = (facts["run_id"], facts["job_id"], facts["rule_id"], facts["status"], first_exit, facts["started_at"],
                  facts["ended_at"], facts["seconds"], len(calls), shell_calls, mix["fixed_script"], mix["adhoc_inline"],
                  mix["template"], mix["doc_read"], sum(count - 1 for count in script_seen.values()), coverage, now,
@@ -761,7 +842,8 @@ def build_round_rows(facts, calls, scripts, *, now, coverage=None) -> dict:
     usage_rows = [(facts["run_id"], kind, ref, source, facts["job_id"], facts["rule_id"], value["count"],
                    value["failures"], facts["status"], facts["ended_at"], value["label"][:64])
                   for (kind, ref, source), value in usage.items()]
-    return {"round": round_row, "invocations": invocations, "usage": usage_rows, "outcomes": []}
+    return {"round": round_row, "invocations": invocations, "usage": usage_rows, "outcomes": [],
+            "unverified": unverified}
 
 
 # 函数用途: 在最终写入事务内聚合技能使用，主动使用按每个技能和任务只记一次效果。
@@ -874,6 +956,7 @@ def extract_rounds(owner_home, rounds, *, now=None, allow_full_scan=False, deadl
         scripts = _PassScripts(owner_home)
     elif scripts.owner != Path(owner_home).absolute():
         raise ValueError("脚本指纹属于其他用户，未开始抽取，请按本轮用户重新建立指纹表")
+    scripts.begin_batch()
     observations, details = {}, {}
     with usage_connection(owner_home) as conn:
         marks = _state(conn, "index_marks", {})
@@ -904,7 +987,11 @@ def extract_rounds(owner_home, rounds, *, now=None, allow_full_scan=False, deadl
             merged = _merge_observations(calls[run_id], observations.get(run_id, {}), details.get(run_id, ()))
             prepared[run_id] = build_round_rows(item, merged, scripts, now=current,
                                                 coverage="pending" if run_id in deferred else None)
-            if run_id in deferred:
+            if unverified := prepared[run_id]["unverified"]:
+                deferred.add(run_id)
+                partial[run_id] = {"reason": "script_attribution_unverified", "digests": unverified,
+                                   "observations": _observations(merged)}
+            elif run_id in deferred:
                 partial[run_id] = {"reason": "incomplete_sources", "observations": _observations(merged)}
         except ToolOutputIndexLookupTimeout:
             if not pending_only:
