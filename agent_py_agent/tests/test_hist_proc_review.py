@@ -15,6 +15,9 @@ from agent_py_agent.agent.conversation import process_events
 from agent_py_agent.agent.tooling import process_session_store as sessions
 from agent_py_agent.agent.tooling.process_registry import capture_process_birth_token
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
+from agent_py_agent.cli.chat_parts.tui_agent_navigation import TuiAgentNavigationState
+from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime
+from agent_py_agent.cli.chat_parts.tui_threading import _refresh_background_watch
 from agent_py_agent.tests.support.slice_clock import slice_clock
 from agent_py_agent.tests.test_background_tick_cheap_checks import _age_path, _running
 from agent_py_agent.tests.test_hist_commands import _publish, _scheduler
@@ -124,4 +127,54 @@ def test_in_place_history_change(tmp_path, kind):
             broken = view.list_background_processes(home, thread_id=thread, watch_limit=128)
         assert all(r["session_id"] != sid for r in broken["items"])
         assert broken["active_count"] == 1
+        path.write_text(json.dumps(dict(done, command="repaired", session_id=sid)), encoding="utf-8")
+        restored = view.list_background_processes(home, thread_id=thread, watch_limit=128)
+        assert any(r["session_id"] == sid and r["command"] == "repaired" for r in restored["items"])
+    _bounded(cost)
+
+
+@pytest.mark.parametrize("kind", ["local", "feishu"])
+# 函数用途: 让本线程历史位于其他会话的多页之后，跨过原 4096 上限后仍能看见运行项并续读。
+def test_large_mixed_history(tmp_path, kind):
+    cost = defaultdict(list)
+    for count in (5000, 500):
+        agent, authority, home, thread, done = _home(tmp_path, kind, count)
+        archive = authority.root / "finished"
+        other = dict(done, access_scope=dict(done["access_scope"], conversation_id="other"),
+                     execution_scope=dict(done["execution_scope"], thread_id="other"))
+        _history(archive, count, other)
+        names = [p for p in archive.iterdir() if p.suffix == ".json"]
+        target = names[-1]
+        target.write_text(json.dumps(dict(done, session_id=target.stem)), encoding="utf-8")
+        _age_path(target)
+        _age_path(archive)
+        nav = TuiAgentNavigationState(TuiRuntime("commands"))
+        _refresh_background_watch(agent, nav, thread_id=thread)
+        assert nav.move_selection(1) and nav.enter_selected()
+        with _measure(cost, "2 开页"):
+            _refresh_background_watch(agent, nav, thread_id=thread)
+        assert nav.snapshot().background_process_count == 1 and nav._background_rows[0]["session_id"] == "bg-live"
+        assert any("历史" in line for line in view.background_watch_text(nav._background_rows, "bg:bg-live"))
+        calls = defaultdict(list)
+        for step in range(count // 64 + 6):
+            with _measure(calls, "片"):
+                # 活动项多占一个位置后，历史仍须继续推进，随后恢复页宽也不能丢失已找到的编号。
+                result = view.list_background_processes(home, thread_id=thread, watch_limit=128 if step == 0 else 127)
+            assert result["projection_ok"] and result["active_count"] == 1
+            assert result["items"][0]["session_id"] == "bg-live"
+            if result["history_complete"]:
+                break
+        assert result["history_complete"] and step < count // 64 + 5
+        assert {row["session_id"] for row in result["items"]} == {"bg-live", target.stem}
+        cost["2 最大单片"].append(max(calls["片"]))
+        with _measure(cost, "2 续看"):
+            again = view.list_background_processes(home, thread_id=thread, watch_limit=128)
+        assert again["history_complete"] and len(again["items"]) == 2
+        foreign = dict(done, session_id=target.stem, access_scope=dict(done["access_scope"], owner_id="other"))
+        target.write_text(json.dumps(foreign), encoding="utf-8")
+        refused = view.list_background_processes(home, thread_id=thread, watch_limit=128)
+        assert not refused["projection_ok"] and refused["errors"][0]["error_code"] == "OWNER_MISMATCH"
+        assert all(row["session_id"] != target.stem for row in refused["items"])
+    for counts in cost.values():
+        counts.reverse()
     _bounded(cost)

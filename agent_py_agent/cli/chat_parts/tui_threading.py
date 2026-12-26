@@ -1648,6 +1648,8 @@ def _refresh_background_watch(agent: object, navigation: object | None, *, threa
                         f"未读取日志，未改变进程状态。{log_error['next_action']}"
                     ]
                 rows[index] = detail
+        if rows and result.get("history_complete") is False:
+            rows[0] = {**rows[0], "history_incomplete": True}
     with getattr(root, "_lock", nullcontext()):
         if (not _background_poll_current(agent, root, _BackgroundPollReport(context))
                 or getattr(navigation, "_background_watch_scope", None) != scope):

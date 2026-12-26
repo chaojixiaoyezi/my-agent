@@ -13,12 +13,13 @@ import time
 from collections import OrderedDict
 from collections.abc import Mapping
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
 from ..common.bounded_byte_cache import ShardedByteBudgetCache
+from ..common.bounded_walk import directory_page
 from ..common.cache_freshness import cache_entry_trustworthy
 from ..common.nofollow_fs import (
     NoFollowPathError,
@@ -100,11 +101,18 @@ class _DirectoryCacheEntry:
     active_names: tuple[str, ...] | None = None
 
 
+@dataclass
+class _HistoryCoverage:
+    complete: bool = True
+    errors: list[dict] = field(default_factory=list)
+
+
 @dataclass(frozen=True)
 class _WatchPage:
     thread_id: str
     limit: int
     scopes: tuple[ProcessAccessScope, ...]
+    coverage: _HistoryCoverage
 
 
 @dataclass(frozen=True)
@@ -112,7 +120,10 @@ class _HistoryPage:
     stamp: tuple[int, ...]
     ids: tuple[str, ...]
     limit: int
-    observed: frozenset[str]
+    names: tuple[str, ...]
+    position: int
+    cursor: dict | None
+    incomplete: bool
 
 
 _Selection = tuple[ProcessAccessScope, ...] | _WatchPage | None
@@ -173,8 +184,9 @@ def list_background_processes(owner_home: Path, *, thread_id: str | None = None,
                 "unrelated_errors": [], "unscoped_error_count": 0}
     now = time.time()
     threads = frozenset((thread_id,)) if thread_id else thread_ids
+    history = _HistoryCoverage()
     for root, snapshot in _owner_session_snapshots(
-        home, active_only=active_only, resolved_home=resolved_home, threads=threads, watch_limit=watch_limit,
+        home, active_only=active_only, resolved_home=resolved_home, threads=threads, watch_limit=watch_limit, history=history,
     ):
         if snapshot.error:
             destination = unrelated_errors if _unrelated_error(snapshot, home, thread_id, now, resolved_home=resolved_home) else errors
@@ -213,6 +225,7 @@ def list_background_processes(owner_home: Path, *, thread_id: str | None = None,
         selected = sorted(selected, key=lambda row: not (row["alive"] or row["wake_pending"]))[:watch_limit]
     return {"items": deepcopy(selected) if selected else [], "active_count": len(active),
             "active_count_is_minimum": bool(errors),
+            **({"history_complete": history.complete, "history_errors": history.errors} if watch_limit is not None else {}),
             "total": len(items), "errors": errors, "projection_ok": not errors,
             "unrelated_errors": unrelated_errors, "unscoped_error_count": len(unrelated_errors)}
 
@@ -268,7 +281,8 @@ def _directory_stat_key(root: Path) -> tuple[int, ...]:
 # LLM: 目录错误与同名坏文件不得去重；仅有效记录按原优先级保留首项，错误保留真实errno，不将未知错误解释为瞬态。
 # 函数用途: 遍历本owner的快照，保留全部只读错误并去重成功展示项。
 def _owner_session_snapshots(home: Path, *, active_only: bool = False, resolved_home: str | None = None,
-                             threads: frozenset[str] | None = None, watch_limit: int | None = None):
+                             threads: frozenset[str] | None = None, watch_limit: int | None = None,
+                             history: _HistoryCoverage):
     seen = set()
     if watch_limit is not None and (not threads or len(threads) != 1 or active_only or not 0 < watch_limit <= 128):
         raise ValueError("观察页需要一个会话，页大小应为 1 至 128")
@@ -284,11 +298,13 @@ def _owner_session_snapshots(home: Path, *, active_only: bool = False, resolved_
     def selections():
         for root in roots:
             yield root, scopes if root == roots[0] or scopes is None else ()
-        if watch_limit is not None and len(seen) < watch_limit:
+        if watch_limit is not None:
             for root in _session_directories(home):
                 if len(seen) >= watch_limit:
+                    history.complete = False
                     break
-                yield root, _WatchPage(next(iter(threads)), watch_limit - len(seen), scopes if root == roots[0] else ())
+                yield root, _WatchPage(next(iter(threads)), watch_limit - len(seen),
+                                       scopes if root == roots[0] else (), history)
 
     for root, selection in selections():
         try:
@@ -297,6 +313,11 @@ def _owner_session_snapshots(home: Path, *, active_only: bool = False, resolved_
             snapshots = (_SessionSnapshot(str(root), error=type(exc).__name__,
                 error_errno=exc.errno if isinstance(exc, OSError) else None),)
         for snapshot in snapshots:
+            if isinstance(selection, _WatchPage) and snapshot.error and not _history_access_denied(snapshot):
+                history.complete = False
+                history.errors.append({"session_id": snapshot.session_id, "error": snapshot.error,
+                                       "error_code": snapshot.error_code})
+                continue
             if snapshot.payload is None and not snapshot.error:
                 continue
             if not snapshot.error and snapshot.session_id in seen:
@@ -387,41 +408,66 @@ def _directory_snapshot_attempt(
             os.close(descriptor)
 
 
-# 函数用途: 目录代次只证明名单未变，正文每次仍核单文件指纹与原复核期限。
-def _history_page(root, home, before, dir_fd, page, trusted, key):
+# 函数用途: 权限、归属和链接拒绝仍交给原观察入口，不能当作普通坏项跳过后推进页码。
+def _history_access_denied(snapshot):
+    return (snapshot.error_code in {"OWNER_MISMATCH", "PERMISSION_DENIED"}
+            or snapshot.error in {"PermissionError", "NoFollowPathError"}
+            or snapshot.error_errno in _PERMISSION_SCAN_ERRNOS)
+
+
+# 函数用途: 未建会话索引的历史沿原目录游标分批取名，换代后先看新到项和前页已显示项。
+def _history_names(root, cursor, previous):
+    entries, resume, complete = directory_page(root, (), cursor, _MAX_DIRECTORY_RECORDS_COUNT, require_dir_fd=False)
+    names = sorted(name[:-5] for name in entries if name.startswith("bg-") and name.endswith(".json"))
+    if previous is not None:
+        known, shown = set(previous.names), set(previous.ids)
+        names.sort(key=lambda sid: (sid in known, sid not in shown))
+    return tuple(names), None if complete else resume
+
+
+# 函数用途: 目录代次只证明名单未变。已选编号仍核单文件，未满一页才从续点核对更多归属。
+def _history_page(root, home, before, dir_fd, page, trusted):
     cache_key = f"page\0{home}\0{root}\0{page.thread_id}"
     cached = _FILE_CACHE.get(cache_key)
     hit = trusted and cached is not None and cached.stamp == before and cached.limit >= page.limit
     if hit:
-        ids = cached.ids[:page.limit]
+        names, position, cursor = cached.names, cached.position, cached.cursor
+        selected = cached.ids[:page.limit]
+        incomplete = cached.incomplete
     else:
-        ids = process_observation_ids(root, page.scopes, page.limit, section="finished") if page.scopes else None
-    observed = cached.observed if hit else frozenset()
-    if ids is None:
-        names = _directory_record_names(root)
+        names = process_observation_ids(root, page.scopes, page.limit + 1, section="finished") if page.scopes else None
+        cursor = None
         if names is None:
-            return _directory_projection_error(root, key, "DIRECTORY_RECORD_LIMIT_EXCEEDED")
-        # 无会话索引的归档只能先选一页文件再核归属。目录变化时先看新增名，再看原来显示的记录。
-        observed = frozenset(names)
-        if cached is not None and cached.observed:
-            shown = {f"{sid}.json" for sid in cached.ids}
-            names.sort(key=lambda name: (name in cached.observed, name not in shown))
-        ids = (name[:-5] for name in names[:page.limit])
+            names, cursor = _history_names(root, {}, cached)
+        position, selected, incomplete = 0, (), False
+    if hit and position == len(names) and cursor is not None and len(selected) < page.limit:
+        names, cursor = _history_names(root, cursor, None)
+        position = 0
+    end = min(len(names), position + page.limit - len(selected))
     rows = []
-    for sid in ids:
+    for sid in (*selected, *names[position:end]):
         snapshot = _file_snapshot(root, sid, home, dir_fd=dir_fd)
-        if snapshot.error or snapshot.thread_id == page.thread_id and not _may_be_active(snapshot.payload):
+        if snapshot.error:
+            # 已显示项可能只坏了这一拍。保留其编号，下拍沿原单文件入口核实修复。
+            if sid not in selected:
+                incomplete = True
             rows.append(snapshot)
-        if len(rows) == page.limit:
-            break
-    result = tuple(rows)
-    if not hit and trusted and all(row.stat_key and not row.error for row in rows) and _directory_stat_key(root) == before:
-        value = _HistoryPage(before, tuple(row.session_id for row in rows), page.limit, observed)
-        size = (sys.getsizeof(cache_key) + sys.getsizeof(value) + sys.getsizeof(vars(value))
-                + sys.getsizeof(value.ids) + sum(map(sys.getsizeof, value.ids))
-                + sys.getsizeof(observed) + sum(map(sys.getsizeof, observed)))
-        _FILE_CACHE.put(cache_key, value, size)
-    return result
+        elif snapshot.thread_id == page.thread_id and not _may_be_active(snapshot.payload):
+            rows.append(snapshot)
+    if incomplete or end < len(names) or cursor is not None or (hit and len(cached.ids) > page.limit):
+        page.coverage.complete = False
+    if (trusted and _directory_stat_key(root) == before and (not hit or len(cached.ids) <= page.limit)
+            and not any(_history_access_denied(row) for row in rows)):
+        ids = tuple(row.session_id for row in rows if not row.error or row.session_id in selected)
+        if not hit or end != cached.position or ids != cached.ids or cursor is not cached.cursor:
+            # 活动数增多会挤压历史页。候选仍来自原页宽，缩窄时也要记下已经查到的位置。
+            value = _HistoryPage(before, ids, cached.limit if hit else page.limit, names, end, cursor, incomplete)
+            size = (sys.getsizeof(cache_key) + sys.getsizeof(value) + sys.getsizeof(vars(value))
+                    + sys.getsizeof(ids) + sum(map(sys.getsizeof, ids))
+                    + sys.getsizeof(names) + sum(map(sys.getsizeof, names))
+                    + sys.getsizeof(cursor) + (len(json.dumps(cursor)) if cursor else 0))
+            _FILE_CACHE.put(cache_key, value, size)
+    return tuple(rows)
 
 
 # 函数用途: 已绑定会话先读相应索引，老目录在完整核验后只复用可信的活动名单。
@@ -435,7 +481,7 @@ def _read_directory_snapshot(
     trusted = cache_entry_trustworthy(before[2])
     if scopes is not None:
         if isinstance(scopes, _WatchPage):
-            snapshots = _history_page(root, home, before, dir_fd, scopes, trusted, key)
+            snapshots = _history_page(root, home, before, dir_fd, scopes, trusted)
         else:
             selected = process_observation_ids(root, scopes, _MAX_DIRECTORY_RECORDS_COUNT, section="active") if scopes else None
             if (selected is None and trusted and entry is not None and entry.dir_stat_key == before
@@ -875,6 +921,8 @@ def background_watch_rows(value: object) -> tuple[dict, ...]:
         if sid in seen:
             continue
         row = {key: raw[key] for key in fields if key in raw and isinstance(raw[key], (str, int, float, bool, type(None)))}
+        if raw.get("history_incomplete") is True:
+            row["history_incomplete"] = True
         tail = raw.get("log_tail")
         row["log_tail"] = "\n".join(str(line) for line in tail[-80:])[-_PROCESS_LOG_TAIL_BYTES:].splitlines() if isinstance(tail, (list, tuple)) else []
         rows.append(row)
@@ -887,6 +935,8 @@ def background_watch_rows(value: object) -> tuple[dict, ...]:
 def background_watch_text(rows: tuple[dict, ...], selected: str, *, active_count: int | None = None) -> tuple[str, ...]:
     active = active_count if active_count is not None else sum(row.get("alive") is True or row.get("wake_pending") is True for row in rows)
     lines = [f"⚡ 后台驻留监控（后台进程 {active} 个运行中） · Ctrl+G / Esc 返回", "当前可见范围 · 只读观察 · 结束或异常时由宿主原通知链唤醒主代理"]
+    if not rows or rows[0].get("history_incomplete") is True:
+        lines.append("仅显示本会话当前页，历史记录可能不完整。")
     for row in rows:
         sid = str(row["session_id"])
         chosen = selected == f"bg:{sid}"
