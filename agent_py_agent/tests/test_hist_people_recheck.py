@@ -227,3 +227,34 @@ def test_cold_maintenance_error_does_not_discard_the_priority_page(tmp_path, mon
             assert len(renewals) == 16
     print("cold-maintenance", fault.__name__, costs)
     assert costs[1] <= costs[0] + 12
+
+
+# 函数用途: 冷摘要与持久期限是两种提示。原运行库已经没有待办时，重启的第一轮只给残留行安排一次对账。
+def test_expired_runtime_deadline_is_cleared_once_after_restart(tmp_path, monkeypatch):
+    from agent_py_agent.tests.test_idle_discovery_revisions import _drain
+
+    clock = _clock(monkeypatch)
+    costs = []
+    for count in (200, 2_000):
+        with _restarted(tmp_path / str(count), count, clock) as (hints, owners):
+            key = owners[0]
+            index = hints.index
+            assert key in index.quiet_digests([key])
+            index.note_deadline(key, "runtime_wake", clock.now - 10, revision=activity.next_hint_revision())
+            assert index.due_owners("runtime_wake", now=clock.now, limit=16) == [key]
+            first = hints.discovery.page(hints.home.owners_dir, limit=16, after_cursor=None)
+            assert first.scanned == 16 and first.next_cursor
+            assert list(hints._runtime_discovered) == [key]
+            _, calls = _file_operations(monkeypatch, lambda: _drain(hints))
+            costs.append(sum(calls.values()))
+            assert index.row(key)["next_wake_at"] is None
+            assert index.due_owners("runtime_wake", now=clock.now, limit=16) == []
+            last = hints.discovery.page(hints.home.owners_dir, limit=16, after_cursor=first.next_cursor)
+            assert last.scanned == 16 and last.next_cursor is None
+            with closing(sqlite3.connect(index.path)) as reader:
+                version = reader.execute("PRAGMA data_version").fetchone()
+                assert _round(hints, clock, 1, wake=True) == 0
+                assert not hints._runtime_discovered
+                assert reader.execute("PRAGMA data_version").fetchone() == version
+    print("expired-runtime", costs)
+    assert costs[1] <= costs[0] + 4

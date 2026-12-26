@@ -771,9 +771,11 @@ class OwnerActivityIndex:
     def quiet_digests(self, owners):
         if not self._use_gateway_db:
             return {}
+        # 运行时期限独立于事实修订。重启时有残留或将来期限的户仍须由原登记路径查库、清除或布防。
         query = ("SELECT q.digest FROM gw_owner_quiet q JOIN gw_owner_activity a "
                  "USING(provider,owner_kind,owner_id) WHERE q.provider=? AND q.owner_kind=? AND q.owner_id=? "
                  "AND a.facts_revision=q.revision AND a.hard_facts=0 AND a.soft_facts=0 "
+                 "AND a.next_wake_at IS NULL "
                  "AND a.facts_checked_at IS NOT NULL AND (a.last_activity_at IS NULL OR a.last_activity_at<=a.facts_checked_at)")
         with self._read_connection() as conn:
             return {key: row[0] for key in owners if (row := conn.execute(query, key).fetchone()) is not None}
